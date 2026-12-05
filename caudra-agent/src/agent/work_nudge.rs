@@ -119,7 +119,7 @@ fn canonical<'a>(aliases: Option<&'a ToolNameAliases>, name: &'a str) -> &'a str
 fn render(mode: &AgentMode, compactions: u32) -> Message {
     let template = match mode {
         AgentMode::Build => WORK_NUDGE_BUILD_PROMPT,
-        AgentMode::Plan(_) | AgentMode::RemotePlan(_) => WORK_NUDGE_PLAN_PROMPT,
+        AgentMode::Plan(_) => WORK_NUDGE_PLAN_PROMPT,
         AgentMode::ReadOnly => WORK_NUDGE_REPORT_PROMPT,
     };
     Message::synthetic(template.replace(COMPACTIONS_SLOT, &compactions.to_string()))

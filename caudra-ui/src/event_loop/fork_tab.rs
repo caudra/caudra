@@ -7,7 +7,6 @@ use std::sync::Arc;
 use caudra_agent::session::persist::SessionWriter;
 use caudra_storage::StateDir;
 use caudra_storage::sessions::{SessionError, SessionLease};
-use caudra_storage::workspace_binding::StoredWorkspaceBinding;
 use caudra_terminal_host::error::HostError;
 use caudra_terminal_host::resume::resume_command_line;
 use caudra_terminal_host::workspaces::{PaneSite, Workspaces};
@@ -22,16 +21,6 @@ pub(super) enum ForkLaunch {
     Elsewhere(String),
     /// The fork opens in this process after all, with the warning why.
     Here(Box<SessionTab>, String),
-}
-
-/// Whether a Caudra in another tab can load the fork: only a local session
-/// in a store that outlives this process.
-pub(super) fn opens_in_host_tab(session: &AppSession, remote: bool, ephemeral: bool) -> bool {
-    !remote
-        && !ephemeral
-        && session
-            .workspace_binding()
-            .is_none_or(StoredWorkspaceBinding::is_local)
 }
 
 /// Saves the fork, opens a tab in `host` and resumes the fork there. The
@@ -124,8 +113,6 @@ mod tests {
     const DRAFT: &str = "edit me";
     const PANE: &str = "w1:p3";
     const REFUSAL: &str = "the host said no";
-    const REMOTE_SOURCE: &str = "https://remote.example";
-    const LOCAL_SOURCE: &str = "caudra:local:v1";
     const NOT_HERE: &str = "the fork should have opened in this process";
     const NOT_ELSEWHERE: &str = "the fork should have left this process";
 
@@ -354,29 +341,5 @@ mod tests {
             joined([first.map(str::to_owned), second.map(str::to_owned)]),
             expected
         );
-    }
-
-    fn remote_session() -> AppSession {
-        let local = StoredWorkspaceBinding::local_from_cwd(CWD);
-        let remote: StoredWorkspaceBinding = serde_json::from_str(
-            &serde_json::to_string(&local)
-                .unwrap()
-                .replace(LOCAL_SOURCE, REMOTE_SOURCE),
-        )
-        .unwrap();
-        AppSession::new_with_workspace(MODEL, CWD, remote)
-    }
-
-    #[test_case(AppSession::new(MODEL, CWD), false, false, true ; "local")]
-    #[test_case(remote_session(), false, false, false ; "remote_binding")]
-    #[test_case(AppSession::new(MODEL, CWD), true, false, false ; "remote_app")]
-    #[test_case(AppSession::new(MODEL, CWD), false, true, false ; "ephemeral_store")]
-    fn only_a_local_lasting_fork_opens_in_a_host_tab(
-        session: AppSession,
-        remote: bool,
-        ephemeral: bool,
-        expected: bool,
-    ) {
-        assert_eq!(opens_in_host_tab(&session, remote, ephemeral), expected);
     }
 }

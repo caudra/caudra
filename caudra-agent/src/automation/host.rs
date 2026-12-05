@@ -18,8 +18,8 @@ use caudra_automation::engine::{
 };
 use caudra_automation::event::Event;
 use caudra_automation::host::{
-    ActionKind, ActionReply, ActionRequest, AutomationHost, CallSite, Failure, FailureKind,
-    GitCompare, HostError, HostResult, Interruption,
+    ActionKind, ActionReply, ActionRequest, AutomationHost, CallSite, Failure, GitCompare,
+    HostError, HostResult, Interruption,
 };
 use caudra_automation::limits::LimitRefusal;
 use caudra_storage::StateDir;
@@ -33,7 +33,6 @@ use workcell_js_runtime::{Journal, StartRecord, StopHandle};
 use super::clock::Clock;
 use super::git;
 use super::handle::Command;
-use crate::scratch::tools_run_locally;
 use crate::script_journal::{ScriptJournalError, StoredJournal};
 
 pub(super) const THREAD_NAME: &str = "automation-firing";
@@ -43,7 +42,6 @@ pub const NOT_IN_THIS_BUILD: &str = "is not available in this build";
 /// Opens the error of a firing whose host side panicked.
 pub const HOST_PANICKED: &str = "the automation host panicked";
 const UNKNOWN_PANIC: &str = "unknown panic";
-const GIT_REMOTE: &str = "git_compare is unavailable when tools do not run locally";
 
 /// Why a running firing must stop. The first reason set wins. The firing reads it before each
 /// request, a script that computes stops at its next interrupt poll, and a request in flight off
@@ -68,7 +66,7 @@ pub(super) struct FiringJob {
 }
 
 pub(super) struct FiringHost {
-    pub(super) cwd: Option<PathBuf>,
+    pub(super) cwd: PathBuf,
     pub(super) fire_id: String,
     pub(super) commands: flume::Sender<Command>,
     pub(super) stop: Arc<Stop>,
@@ -225,12 +223,7 @@ impl AutomationHost for FiringHost {
     }
 
     fn git_compare(&self, base: &str) -> Result<Option<GitCompare>, Failure> {
-        let cwd = self
-            .cwd
-            .as_ref()
-            .filter(|_| tools_run_locally())
-            .ok_or_else(|| Failure::new(FailureKind::Unavailable, GIT_REMOTE))?;
-        git::compare(cwd.clone(), base)
+        git::compare(self.cwd.clone(), base)
     }
 
     fn interrupted(&self) -> Option<Interruption> {

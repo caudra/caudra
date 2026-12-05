@@ -19,7 +19,6 @@ use caudra_agent::AgentMode;
 use caudra_agent::command::{self, CustomCommand};
 use caudra_agent::decisions::{Decisions, resolve_active_decisions};
 use caudra_agent::headless;
-use caudra_agent::load_stored_session_observed;
 use caudra_agent::peers::topics::add_patterns;
 use caudra_agent::peers::{MAX_MEMBERSHIPS, PeerHost, TOO_MANY_MEMBERSHIPS};
 use caudra_agent::permissions::pattern_recognition::{PatternCandidate, RecognitionExclusion};
@@ -43,7 +42,6 @@ use caudra_storage::sessions::{
 };
 use caudra_storage::state::{WorkspaceTabs, read_workspace_tabs};
 use caudra_storage::version::{self, UpdateChannel};
-use caudra_storage::workspace_binding::StoredWorkspaceBinding;
 use caudra_storage::{StateClass, StateDir, hold_instance};
 use caudra_terminal_host::reporter::Reporter;
 use caudra_ui::{
@@ -51,10 +49,10 @@ use caudra_ui::{
     PatternSuggestionLoader, PermissionAuthorityBinding, RunOutcome, SessionRelocationHandoff,
     SessionTab, await_stops,
 };
+use caudra_workcell::PatternObligationKind;
 use caudra_workcell::editor_adapter::{
     PermissionEditorContext, PermissionEditorRuntime, permission_authority_provider,
 };
-use caudra_workcell::{PatternObligationKind, RemoteConnectionStatus};
 
 use super::commissions::OwnerDesk;
 use super::restart::Restart;
@@ -177,8 +175,8 @@ struct PatternSuggestionWorker {
 }
 
 impl PatternSuggestionWorker {
-    fn spawn(storage: &StateDir, remote: bool) -> Option<Self> {
-        if remote || storage.is_ephemeral() {
+    fn spawn(storage: &StateDir) -> Option<Self> {
+        if storage.is_ephemeral() {
             return None;
         }
         Self::spawn_with(
@@ -436,7 +434,6 @@ fn discovery_outcome(report: DiscoveryReport) -> PatternDiscoveryOutcome {
             "Invalid history records skipped",
             report.sample.invalid_records,
         ),
-        ("Nonlocal sessions skipped", report.sample.nonlocal_sessions),
         (
             "Repeated history rows skipped",
             report.processing.duplicate_records,
@@ -722,7 +719,6 @@ fn build_stack(
     cwd: &Path,
     storage: &StateDir,
     fallback: Option<StackFallback>,
-    remote: bool,
 ) -> Result<(Box<Stack>, Vec<String>)> {
     let mut warnings = Vec::new();
 
@@ -739,15 +735,9 @@ fn build_stack(
         }
         None => (None, None),
     };
-    let loaded = load_recorded_settings(&plugin_host, &cli.startup, cwd, remote).and_then(
+    let loaded = load_recorded_settings(&plugin_host, &cli.startup, cwd).and_then(
         |(settings, lua_layers)| {
-            let config = resolve_config(
-                settings,
-                &ConfigFlags::of(cli),
-                &lua_layers.tools,
-                cwd,
-                remote,
-            )?;
+            let config = resolve_config(settings, &ConfigFlags::of(cli), &lua_layers.tools, cwd)?;
             let prompt_profiles = Arc::new(PromptProfileCatalog::discover_user(
                 config.agent.builtin_skills.pstack,
             ));
@@ -767,7 +757,7 @@ fn build_stack(
     );
     let (config, prompt_profiles, default_prompt_profile, lua_layers) =
         config_or_fallback(loaded, fallback_config, &mut warnings)?;
-    let notices = super::settings_notices(cli, cwd, remote);
+    let notices = super::settings_notices(cli, cwd);
     if cli.print {
         for notice in notices {
             eprintln!("warning: {notice}");
@@ -783,10 +773,7 @@ fn build_stack(
     super::install_native_permission_rules(&plugin_host.plugin_rules(), cwd, &config.agent.memory);
     skill::refresh(ToolRegistry::global());
 
-    let commands = discover_commands(
-        cli.no_commands || remote,
-        &config.agent.builtin_skills.packs(),
-    );
+    let commands = discover_commands(cli.no_commands, &config.agent.builtin_skills.packs());
 
     // A fresh session opens in `ui.default_mode`; a resumed one overrides this
     // with the model it stored.
@@ -834,7 +821,6 @@ fn resolve_session(
             .map_err(|e| color_eyre::eyre::eyre!("invalid session id {raw:?}: {e}"))?;
         let lease = Arc::new(SessionLease::acquire(storage, id)?);
         let (session, cursor) = setup::load_session_with_cursor(id, storage)?;
-        StoredWorkspaceBinding::validate_resume(session.workspace_binding(), None)?;
         setup::report_session_start(caudra_otel::emit::START_RESUME, Some(session.id));
         return Ok(SessionTab {
             session,
@@ -852,7 +838,6 @@ fn resolve_session(
         {
             let lease = Arc::new(SessionLease::acquire(storage, summary.id)?);
             let (session, cursor) = setup::load_session_with_cursor(summary.id, storage)?;
-            StoredWorkspaceBinding::validate_resume(session.workspace_binding(), None)?;
             setup::report_session_start(caudra_otel::emit::START_CONTINUE, Some(session.id));
             return Ok(SessionTab {
                 session,
@@ -913,7 +898,7 @@ fn local_runtime_cwd(
 /// A session left in a removed worktree is moved back first, which is also
 /// what the returned messages report.
 fn resumed_session_cwd(cli: &Cli, storage: &StateDir) -> Result<(Option<PathBuf>, Vec<String>)> {
-    if cli.is_sdk_mode() || cli.print || cli.ephemeral || cli.workcell.is_set() {
+    if cli.is_sdk_mode() || cli.print || cli.ephemeral {
         return Ok((None, Vec::new()));
     }
     let Some(id) = cli
@@ -933,30 +918,6 @@ fn resumed_session_cwd(cli: &Cli, storage: &StateDir) -> Result<(Option<PathBuf>
     Ok((cwd.map(PathBuf::from).filter(|path| path.is_dir()), moved))
 }
 
-/// An explicit resume needs the switch of the workspace its session is bound
-/// to, checked before any backend starts or project setting loads. An SDK
-/// fork takes only the history, so its source is never consulted.
-fn require_session_source(cli: &Cli, storage: &StateDir) -> Result<()> {
-    if cli.is_sdk_mode() && cli.fork_session {
-        return Ok(());
-    }
-    let Some(session_id) = cli.session.as_deref() else {
-        return Ok(());
-    };
-    let progress = (!cli.print && !cli.is_sdk_mode()).then(SessionLoadProgress::new);
-    let session = load_stored_session_observed(session_id.parse()?, storage, &|event| {
-        if let Some(progress) = &progress {
-            progress.report(event);
-        }
-    })
-    .context("inspect persisted session")?;
-    drop(progress);
-    Ok(cli
-        .startup
-        .features
-        .require_source(session.workspace_binding())?)
-}
-
 fn project_env_present(cwd: &Path) -> bool {
     match fs::symlink_metadata(cwd.join(PROJECT_ENV_PATH)) {
         Ok(_) => true,
@@ -965,16 +926,12 @@ fn project_env_present(cwd: &Path) -> bool {
 }
 
 /// The messaging host of a `--print` run or an SDK session, linked to the hub
-/// that holds this machine's mail when one does. A run on a remote Workcell messages
-/// no one.
+/// that holds this machine's mail when one does.
 fn linked_messaging(
-    remote: bool,
     config: &Config,
     storage: &StateDir,
 ) -> (Option<Arc<PeerHost>>, Option<MailLink>) {
-    let host = (!remote)
-        .then(|| headless::messaging_host(config.agent.features))
-        .flatten();
+    let host = headless::messaging_host(config.agent.features);
     let mail = host
         .as_deref()
         .and_then(|host| MailLink::start(storage, &config.link, host));
@@ -1120,13 +1077,7 @@ fn relocate_stopped_sessions(
     });
     let mut installed_cwd = false;
     let result = (|| -> Result<SessionRelocationResult> {
-        if storage.is_ephemeral()
-            || tabs.iter().any(|tab| {
-                tab.session
-                    .workspace_binding()
-                    .is_some_and(|binding| !binding.is_local())
-            })
-        {
+        if storage.is_ephemeral() {
             bail!("Relocation requires persistent local sessions");
         }
         let leased: HashSet<_> = tabs
@@ -1310,7 +1261,6 @@ fn restore_workspace_tabs(
             let lease = Arc::new(SessionLease::acquire(storage, id)?);
             let database = SessionDatabase::open_for_session(storage, &retry)?;
             let (session, cursor) = database.load_with_cursor_for_session(id, &retry)?;
-            StoredWorkspaceBinding::validate_resume(session.workspace_binding(), None)?;
             Ok((
                 SessionTab {
                     session,
@@ -1389,18 +1339,7 @@ fn resolve_sessions(
     model: &str,
     cwd: &Path,
     storage: &StateDir,
-    workspace_binding: Option<&caudra_storage::workspace_binding::StoredWorkspaceBinding>,
 ) -> Result<ResolvedSessions> {
-    if let Some(binding) = workspace_binding {
-        return resolve_remote_sessions(
-            continue_session,
-            session_id,
-            model,
-            cwd.to_string_lossy().as_ref(),
-            storage,
-            binding,
-        );
-    }
     let cwd_str = cwd.to_string_lossy();
     if continue_session && session_id.is_none() {
         let mut warnings = Vec::new();
@@ -1434,61 +1373,6 @@ fn resolve_sessions(
         tabs: vec![resolve_session(
             false, session_id, model, &cwd_str, storage,
         )?],
-        focused: 0,
-        warnings: Vec::new(),
-    })
-}
-
-fn resolve_remote_sessions(
-    continue_session: bool,
-    session_id: Option<&str>,
-    model: &str,
-    cwd: &str,
-    storage: &StateDir,
-    binding: &caudra_storage::workspace_binding::StoredWorkspaceBinding,
-) -> Result<ResolvedSessions> {
-    let resume_id = if let Some(raw) = session_id {
-        Some(
-            raw.parse::<SessionId>()
-                .map_err(|error| color_eyre::eyre::eyre!("invalid session id {raw:?}: {error}"))?,
-        )
-    } else if continue_session {
-        SessionDatabase::open_state(storage)?
-            .list_for_workspace_identity(binding)?
-            .first()
-            .map(|session| session.id)
-    } else {
-        None
-    };
-    let tab = if let Some(id) = resume_id {
-        let lease = Arc::new(SessionLease::acquire(storage, id)?);
-        let (session, cursor) = setup::load_session_with_cursor(id, storage)?;
-        StoredWorkspaceBinding::validate_resume_identity(
-            session.workspace_binding(),
-            Some(binding),
-        )?;
-        setup::report_session_start(caudra_otel::emit::START_RESUME, Some(session.id));
-        SessionTab {
-            session,
-            lease,
-            cursor: Some(cursor),
-            link_private: false,
-            stopping: None,
-        }
-    } else {
-        let session = AppSession::new_with_workspace(model, cwd, binding.clone());
-        let lease = Arc::new(SessionLease::acquire(storage, session.id)?);
-        setup::report_session_start(caudra_otel::emit::START_FRESH, Some(session.id));
-        SessionTab {
-            session,
-            lease,
-            cursor: None,
-            link_private: false,
-            stopping: None,
-        }
-    };
-    Ok(ResolvedSessions {
-        tabs: vec![tab],
         focused: 0,
         warnings: Vec::new(),
     })
@@ -1550,24 +1434,15 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
         cwd = session_cwd;
     }
     let startup_project_env = project_env_present(&cwd);
-    require_session_source(&cli, &persistent_storage)?;
 
     let workcell_runtime = Arc::new(super::workcell_runtime::WorkcellRuntime::initialize(
-        &cli.workcell,
         &cwd,
-        &persistent_storage,
         ToolRegistry::global(),
         cli.startup.features,
     )?);
     let workcell_runtime_ms = lap();
 
-    let (mut stack, stack_warnings) = build_stack(
-        &cli,
-        &cwd,
-        &persistent_storage,
-        None,
-        workcell_runtime.is_remote(),
-    )?;
+    let (mut stack, stack_warnings) = build_stack(&cli, &cwd, &persistent_storage, None)?;
     let build_stack_ms = lap();
     let ephemeral = cli.ephemeral || stack.config.storage.ephemeral;
     let (storage, _ephemeral_root) = super::run_storage(persistent_storage, ephemeral)?;
@@ -1577,23 +1452,23 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
     let init_logging_ms = lap();
     cli.startup.upgrade.log();
     let mut config_notices = cli.startup.upgrade_notices();
-    if let Some(host) = workcell_runtime.local_host() {
-        config_notices.extend(host.websearch().apply(&stack.config.websearch).warnings());
-    }
+    config_notices.extend(
+        workcell_runtime
+            .host()
+            .websearch()
+            .apply(&stack.config.websearch)
+            .warnings(),
+    );
     let mut notified_project_files = HashSet::new();
-    if !workcell_runtime.is_remote() {
-        config_notices.extend(project_notices(&cwd, &mut notified_project_files));
-    }
+    config_notices.extend(project_notices(&cwd, &mut notified_project_files));
     setup::apply_storage_limits(&stack.config.storage);
     setup::register_change_stores();
     setup::init_telemetry(&stack.config.telemetry);
     setup::install_panic_log_hook();
     setup::warn_ignored_provider_fields();
     setup::report_startup(setup::MODE_TUI, Some(&stack.model), &cwd);
-    if !workcell_runtime.is_remote() {
-        super::adopt_checkout_state(&storage, &cwd);
-        moved_back.extend(super::reconcile_worktrees(&storage, &cwd));
-    }
+    super::adopt_checkout_state(&storage, &cwd);
+    moved_back.extend(super::reconcile_worktrees(&storage, &cwd));
 
     let seed_permission_mode = permission_mode_override
         .clone()
@@ -1612,8 +1487,7 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
             &SlotContext::new(&stack.model, &AgentMode::Build),
         );
         let timeouts = stack.timeouts();
-        let (peer_host, _mail_link) =
-            linked_messaging(workcell_runtime.is_remote(), &stack.config, &storage);
+        let (peer_host, _mail_link) = linked_messaging(&stack.config, &storage);
         let ran = crate::sdk_mode::run(crate::sdk_mode::SdkParams {
             cli,
             model: stack.model,
@@ -1631,16 +1505,6 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
             thinking,
             model_policy: Arc::new(stack.config.provider.model_policy.clone()),
             plugin_rules: stack.plugin_host.plugin_rules(),
-            workspace_binding: workcell_runtime.stored_binding().cloned(),
-            workspace_session: workcell_runtime.workspace_session().cloned(),
-            remote_project_context: workcell_runtime.remote_project_context().cloned(),
-            local_documents: workcell_runtime.local_documents().cloned(),
-            remote_environment: workcell_runtime.is_remote().then(|| {
-                caudra_agent::headless::RemoteEnvironment {
-                    cwd: workcell_runtime.display().cwd.clone(),
-                    platform: workcell_runtime.display().platform.clone(),
-                }
-            }),
             automations: stack.config.automations,
             autopilot: stack.config.autopilot,
             peer_host,
@@ -1666,8 +1530,7 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
             .map(caudra_providers::ThinkingConfig::from)
             .unwrap_or_default();
         let timeouts = stack.timeouts();
-        let (peer_host, _mail_link) =
-            linked_messaging(workcell_runtime.is_remote(), &stack.config, &storage);
+        let (peer_host, _mail_link) = linked_messaging(&stack.config, &storage);
         let ran = crate::print::run(
             &stack.model,
             initial_prompt,
@@ -1688,15 +1551,6 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
             Arc::clone(&stack.prompt_profiles),
             Arc::new(stack.config.provider.model_policy.clone()),
             stack.plugin_host.plugin_rules(),
-            workcell_runtime
-                .is_remote()
-                .then(|| caudra_agent::headless::RemoteEnvironment {
-                    cwd: workcell_runtime.display().cwd.clone(),
-                    platform: workcell_runtime.display().platform.clone(),
-                }),
-            workcell_runtime.workspace_session().cloned(),
-            workcell_runtime.remote_project_context().cloned(),
-            workcell_runtime.local_documents().cloned(),
             cli.autopilot.then_some(stack.config.autopilot),
             peer_host,
         );
@@ -1704,16 +1558,12 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
         return ran.map(Finish::Exit).context("run print mode");
     }
 
-    let session_cwd = workcell_runtime
-        .is_remote()
-        .then_some(workcell_runtime.display().cwd.as_str());
     let resolved = resolve_sessions(
         cli.continue_session,
         cli.session.as_deref(),
         &stack.model.spec(),
-        session_cwd.map_or(cwd.as_path(), Path::new),
+        &cwd,
         &storage,
-        workcell_runtime.stored_binding(),
     )?;
     let resolve_sessions_ms = lap();
     tracing::info!(
@@ -1755,18 +1605,14 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
     let _history_indexer = HistoryIndexer::spawn(storage.clone());
     let mut committed_relocation: Option<String> = None;
     let messaging_flags = cli.requests_messaging();
-    let peer_host = if workcell_runtime.is_remote() {
-        None
-    } else {
-        match PeerHost::start_listed(cli.startup.features) {
-            Ok(host) => host.map(Arc::new),
-            Err(error) if messaging_flags => {
-                return Err(eyre!("{MESSAGING_UNAVAILABLE}: {error}"));
-            }
-            Err(error) => {
-                warnings.push(format!("{MESSAGING_UNAVAILABLE}: {error}"));
-                None
-            }
+    let peer_host = match PeerHost::start_listed(cli.startup.features) {
+        Ok(host) => host.map(Arc::new),
+        Err(error) if messaging_flags => {
+            return Err(eyre!("{MESSAGING_UNAVAILABLE}: {error}"));
+        }
+        Err(error) => {
+            warnings.push(format!("{MESSAGING_UNAVAILABLE}: {error}"));
+            None
         }
     };
     if messaging_flags {
@@ -1788,17 +1634,14 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
     let mut attach = std::mem::take(&mut cli.attach);
 
     loop {
-        if let Some(host) = workcell_runtime.local_host() {
-            let applied = host.websearch().apply(&stack.config.websearch);
-            if applied.changed {
-                warnings.extend(applied.warnings());
-            }
+        let applied = workcell_runtime
+            .host()
+            .websearch()
+            .apply(&stack.config.websearch);
+        if applied.changed {
+            warnings.extend(applied.warnings());
         }
-        let runtime_cwd = if workcell_runtime.is_remote() {
-            cwd.clone()
-        } else {
-            local_runtime_cwd(&tabs, focused, env::current_dir())?
-        };
+        let runtime_cwd = local_runtime_cwd(&tabs, focused, env::current_dir())?;
         for tab in &mut tabs {
             let session = &mut tab.session;
             if setup::session_history_head(session).is_none() {
@@ -1838,22 +1681,15 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
                 .and_then(|config| Decisions::new(config, &storage))
                 .context("initialize decision engine; check the active decision endpoint in providers.toml, its credential and question overrides")?,
         ));
-        permissions
-            .replace_remote_permission_asset(
-                workcell_runtime
-                    .remote_project_context()
-                    .and_then(|context| context.permissions()),
-            )
-            .context("install initial remote permission policy")?;
         let pattern_suggestions = if stack.config.storage.ephemeral {
             None
         } else {
-            PatternSuggestionWorker::spawn(&storage, workcell_runtime.is_remote())
+            PatternSuggestionWorker::spawn(&storage)
         };
         let permission_authority_factory: caudra_ui::PermissionAuthorityFactory = {
             let runtime = Arc::clone(&workcell_runtime);
             let config = stack.config.agent.clone();
-            Arc::new(move |project, mode, model, workspace, profile, session| {
+            Arc::new(move |project, mode, model, profile, session| {
                 let tool_filter = ToolFilter::from_config(&config, &model, &[]).for_mode(&mode);
                 let registry = ToolRegistry::global();
                 let description = DescriptionContext {
@@ -1872,20 +1708,14 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
                     mode,
                     plan: session.plan,
                     audience: ToolAudience::MAIN,
-                    workspace,
-                    session_id: Some(session.id),
-                    local_documents: session.local_documents,
                 })?);
                 Ok(PermissionAuthorityBinding {
                     provider: permission_authority_provider(
                         Arc::clone(ToolRegistry::global_arc()),
                         context,
-                        runtime.local_host(),
+                        runtime.host(),
                     ),
                     tool_filter,
-                    available: runtime
-                        .connection_status()
-                        .is_none_or(|status| status == RemoteConnectionStatus::Connected),
                     registry_revision: ToolRegistry::global().authority_snapshot().revision(),
                 })
             })
@@ -1946,7 +1776,6 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
                     cli.startup.clone(),
                     ConfigFlags::of(&cli),
                     stack.lua_layers.clone(),
-                    workcell_runtime.is_remote(),
                 ),
                 automations: stack.config.automations.clone(),
                 autopilot: stack.config.autopilot.clone(),
@@ -1964,7 +1793,6 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
                     .as_ref()
                     .map(|worker| Arc::clone(&worker.loader)),
                 permission_authority_factory: Some(permission_authority_factory),
-                shell_environment: workcell_runtime.shell_environment().clone(),
                 timeouts: stack.timeouts(),
                 exit_on_done: cli.exit_on_done,
                 lua_command_reader: stack.plugin_host.command_reader(),
@@ -1981,13 +1809,7 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
                 peer_host: peer_host.clone(),
                 worktrees: worktrees.clone(),
                 host_workspaces,
-                workspace_session: workcell_runtime.workspace_session().cloned(),
-                remote_platform: workcell_runtime
-                    .is_remote()
-                    .then(|| workcell_runtime.display().platform.clone()),
-                websearch: workcell_runtime.local_host().map(|host| host.websearch()),
-                remote_project_context: workcell_runtime.remote_project_context().cloned(),
-                local_documents: workcell_runtime.local_documents().cloned(),
+                websearch: Some(workcell_runtime.host().websearch()),
             },
             initial_prompt.take(),
         );
@@ -2125,7 +1947,7 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
                             tabs.push(fresh_tab(&stack.model.spec(), &runtime_cwd, &storage)?);
                         }
                         stack.commands = discover_commands(
-                            cli.no_commands || workcell_runtime.is_remote(),
+                            cli.no_commands,
                             &stack.config.agent.builtin_skills.packs(),
                         );
                         committed_relocation = None;
@@ -2183,10 +2005,8 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
                     ),
                     None => resolved.warnings,
                 });
-                stack.commands = discover_commands(
-                    cli.no_commands || workcell_runtime.is_remote(),
-                    &stack.config.agent.builtin_skills.packs(),
-                );
+                stack.commands =
+                    discover_commands(cli.no_commands, &stack.config.agent.builtin_skills.packs());
                 committed_relocation = None;
                 continue;
             }
@@ -2251,24 +2071,13 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
                 Instant::now() + STOP_WITHIN,
             ));
         }
-        let reload_cwd = if workcell_runtime.is_remote() {
-            cwd.clone()
-        } else {
-            let local_cwd = local_runtime_cwd(&tabs, focused, env::current_dir())?;
-            super::adopt_checkout_state(&storage, &local_cwd);
-            warnings.extend(super::reconcile_worktrees(&storage, &local_cwd));
-            local_cwd
-        };
+        let reload_cwd = local_runtime_cwd(&tabs, focused, env::current_dir())?;
+        super::adopt_checkout_state(&storage, &reload_cwd);
+        warnings.extend(super::reconcile_worktrees(&storage, &reload_cwd));
         let fallback =
             (committed_relocation.is_none() && reload_cwd == runtime_cwd).then_some(last_good);
-        let (new_stack, new_warnings) = build_stack(
-            &cli,
-            &reload_cwd,
-            &storage,
-            fallback,
-            workcell_runtime.is_remote(),
-        )
-        .wrap_err_with(|| match &committed_relocation {
+        let (new_stack, new_warnings) = build_stack(&cli, &reload_cwd, &storage, fallback)
+            .wrap_err_with(|| match &committed_relocation {
             Some(committed) => format!("{committed}. Runtime initialization failed; reopen the committed sessions at the destination"),
             None => "rebuild runtime".into(),
         })?;
@@ -2278,9 +2087,7 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
         sweeper = RetentionSweeper::spawn(storage.clone(), new_stack.config.storage);
         stack = new_stack;
         warnings.extend(new_warnings);
-        if !workcell_runtime.is_remote() {
-            warnings.extend(project_notices(&reload_cwd, &mut notified_project_files));
-        }
+        warnings.extend(project_notices(&reload_cwd, &mut notified_project_files));
         focused = focused.min(tabs.len() - 1);
         tracing::info!(
             elapsed_ms = started.elapsed().as_millis() as u64,
@@ -2321,18 +2128,17 @@ fn exit_report(summary: &ExitSummary, rich: bool) -> String {
 mod tests {
     use super::*;
     use crate::cmd::load_config;
-    use caudra_agent::StoredSession;
     use caudra_agent::permissions::pattern_recognition::{
         CandidateEvidence, InvocationOutcome, ObservationProvenance, SupportCount,
     };
-    use caudra_config::{FeatureDisabled, FeatureFlags, RawConfig};
+    use caudra_config::RawConfig;
     use caudra_providers::{HistoryItem, HistoryItemKind};
     use caudra_storage::id::{ItemId, MessageId};
     use caudra_storage::permission_patterns::{
         ArgumentRole, PATTERN_SCHEMA_VERSION, PatternContext, PatternDefinition, PatternToken,
         SlotCombinations,
     };
-    use caudra_storage::sessions::{LedgerEntry, PermissionMode, StoredTokenUsage};
+    use caudra_storage::sessions::{LedgerEntry, StoredTokenUsage};
     use caudra_storage::state::write_workspace_tabs;
     use caudra_storage::usage_ledger::{BUCKET_SECONDS, LedgerPurpose};
     use caudra_ui::SessionAddress;
@@ -2356,8 +2162,6 @@ mod tests {
     const PATTERN_FIRST_COMMAND: &str = "cargo check -p alpha";
     const PATTERN_SECOND_COMMAND: &str = "cargo check -p beta";
     const EXIT_RUN_TIME: Duration = Duration::from_secs(90);
-    const REMOTE_ANCHOR: &str = "https://workcell.test";
-    const REMOTE_CWD: &str = ".";
     const SCRIPTABLE: &str = "a redirected stderr gets one line a script can act on";
     const BLOCK: &str = "a terminal gets the full block, not the fallback line";
     const DUPLICATE_TAB_WARNING: &str = "is duplicated";
@@ -2835,16 +2639,11 @@ mod tests {
         assert!(worker.shutdown(PATTERN_TEST_WAIT));
     }
 
-    #[test_case(true, false; "remote_runtime")]
-    #[test_case(false, true; "ephemeral_storage")]
-    fn pattern_suggestion_worker_respects_privacy(remote: bool, ephemeral: bool) {
+    #[test]
+    fn pattern_suggestion_worker_skips_ephemeral_storage() {
         let temp = tempfile::tempdir().unwrap();
-        let storage = if ephemeral {
-            StateDir::split(temp.path().join("volatile"), temp.path().join("persistent"))
-        } else {
-            StateDir::from_path(temp.path().into())
-        };
-        assert!(PatternSuggestionWorker::spawn(&storage, remote).is_none());
+        let storage = StateDir::split(temp.path().join("volatile"), temp.path().join("persistent"));
+        assert!(PatternSuggestionWorker::spawn(&storage).is_none());
         assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 0);
     }
 
@@ -2898,7 +2697,7 @@ mod tests {
             .unwrap()
             .raw_permission_snapshot()
             .unwrap();
-        let mut worker = PatternSuggestionWorker::spawn(&storage, false).unwrap();
+        let mut worker = PatternSuggestionWorker::spawn(&storage).unwrap();
         let outcome = (worker.loader)(root, PatternDiscoveryMode::Cached)
             .recv_timeout(PATTERN_TEST_WAIT)
             .unwrap();
@@ -3193,8 +2992,7 @@ mod tests {
                 .unwrap_err();
         assert_eq!(error.to_string(), INJECTED_CONFIG_FAILURE);
         drop(resolved);
-        let restored =
-            resolve_sessions(true, None, TEST_MODEL, &destination, &storage, None).unwrap();
+        let restored = resolve_sessions(true, None, TEST_MODEL, &destination, &storage).unwrap();
         assert_eq!(
             restored
                 .tabs
@@ -3770,94 +3568,15 @@ mod tests {
         let storage = StateDir::from_path(temp.path().to_path_buf());
         let mut session = AppSession::new(TEST_MODEL, "/project");
         session.save(&storage).unwrap();
-        let first = resolve_sessions(
-            true,
-            None,
-            TEST_MODEL,
-            Path::new("/project"),
-            &storage,
-            None,
-        )
-        .unwrap();
+        let first =
+            resolve_sessions(true, None, TEST_MODEL, Path::new("/project"), &storage).unwrap();
 
-        let error = resolve_sessions(
-            true,
-            None,
-            TEST_MODEL,
-            Path::new("/project"),
-            &storage,
-            None,
-        )
-        .err()
-        .unwrap();
+        let error = resolve_sessions(true, None, TEST_MODEL, Path::new("/project"), &storage)
+            .err()
+            .unwrap();
 
         assert!(error.to_string().contains("already open"), "{error}");
         drop(first);
-    }
-
-    #[test_case(true)]
-    #[test_case(false)]
-    fn tui_resume_rejects_cross_authority(stored_remote: bool) {
-        let temp = tempfile::tempdir().unwrap();
-        let storage = StateDir::from_path(temp.path().to_path_buf());
-        let local = StoredWorkspaceBinding::local_from_cwd("/project");
-        let remote: StoredWorkspaceBinding = serde_json::from_str(
-            &serde_json::to_string(&local)
-                .unwrap()
-                .replace("caudra:local:v1", "https://remote.example"),
-        )
-        .unwrap();
-        let mut session = AppSession::new_with_workspace(
-            TEST_MODEL,
-            ".",
-            if stored_remote { remote.clone() } else { local },
-        );
-        session.save(&storage).unwrap();
-        let result = resolve_sessions(
-            false,
-            Some(&session.id.to_string()),
-            TEST_MODEL,
-            Path::new("/project"),
-            &storage,
-            (!stored_remote).then_some(&remote),
-        );
-        assert!(result.is_err());
-        if stored_remote {
-            assert!(resolve_session(true, None, TEST_MODEL, ".", &storage).is_err());
-        }
-    }
-
-    #[test]
-    fn a_fresh_remote_session_carries_no_local_context_or_grants() {
-        let temp = tempfile::tempdir().unwrap();
-        let storage = StateDir::from_path(temp.path().join("state"));
-        let mut local = AppSession::new(TEST_MODEL, TEST_CWD);
-        local.meta.permission_mode = Some(PermissionMode::Yolo);
-        local.meta.input_draft = Some(INJECTED_CONFIG_FAILURE.into());
-        local.save(&storage).unwrap();
-        let binding = StoredWorkspaceBinding::local_from_cwd(TEST_CWD);
-        let remote: StoredWorkspaceBinding = serde_json::from_str(
-            &serde_json::to_string(&binding)
-                .unwrap()
-                .replace("caudra:local:v1", "https://workcell.test"),
-        )
-        .unwrap();
-        let resolved =
-            resolve_remote_sessions(false, None, TEST_MODEL, ".", &storage, &remote).unwrap();
-        let session = &resolved.tabs[0].session;
-        assert_ne!(session.id, local.id);
-        assert_eq!(session.workspace_binding(), Some(&remote));
-        assert!(session.messages().is_empty());
-        assert_eq!(session.meta.permission_mode, None);
-        assert!(session.meta.input_draft.is_none());
-        assert!(session.meta.structured_permission_rules.is_empty());
-        assert_eq!(
-            crate::setup::load_session(local.id, &storage)
-                .unwrap()
-                .meta
-                .input_draft,
-            local.meta.input_draft
-        );
     }
 
     #[test]
@@ -3882,8 +3601,7 @@ mod tests {
         )
         .unwrap();
 
-        let resolved =
-            resolve_sessions(true, None, TEST_MODEL, &workspace, &storage, None).unwrap();
+        let resolved = resolve_sessions(true, None, TEST_MODEL, &workspace, &storage).unwrap();
 
         assert_eq!(
             resolved
@@ -3982,7 +3700,6 @@ mod tests {
             TEST_MODEL,
             &workspace,
             &storage,
-            None,
         )
         .unwrap();
         assert_eq!(
@@ -3995,39 +3712,6 @@ mod tests {
         );
         assert_eq!(resumed.attach, attached);
         assert!(restored.warnings.is_empty());
-    }
-
-    #[test]
-    fn remote_continue_discovers_nested_cwd_by_durable_identity() {
-        use caudra_workspace::{CwdHandle, ResourceId, ResourceScope, WorkspaceCursor};
-        let temp = tempfile::tempdir().unwrap();
-        let storage = StateDir::from_path(temp.path().into());
-        let local = StoredWorkspaceBinding::local_from_cwd(".");
-        let root: StoredWorkspaceBinding = serde_json::from_str(
-            &serde_json::to_string(&local)
-                .unwrap()
-                .replace("caudra:local:v1", "https://remote.example"),
-        )
-        .unwrap();
-        let nested = root
-            .with_cursor(WorkspaceCursor::new(
-                root.binding(),
-                ResourceScope::new(
-                    vec![ResourceId::new("root").unwrap()],
-                    ResourceId::new("nested").unwrap(),
-                )
-                .unwrap(),
-                0,
-                CwdHandle::new("old-nested-handle").unwrap(),
-            ))
-            .unwrap();
-        let mut session = AppSession::new_with_workspace(TEST_MODEL, "nested", nested.clone());
-        session.save(&storage).unwrap();
-        let resolved =
-            resolve_remote_sessions(true, None, TEST_MODEL, ".", &storage, &root).unwrap();
-        assert_eq!(resolved.tabs[0].session.id, session.id);
-        assert_eq!(resolved.tabs[0].session.cwd, "nested");
-        assert_eq!(resolved.tabs[0].session.workspace_binding(), Some(&nested));
     }
 
     #[test]
@@ -4051,8 +3735,7 @@ mod tests {
         )
         .unwrap();
 
-        let resolved =
-            resolve_sessions(true, None, TEST_MODEL, &workspace, &storage, None).unwrap();
+        let resolved = resolve_sessions(true, None, TEST_MODEL, &workspace, &storage).unwrap();
 
         assert_eq!(resolved.tabs.len(), 1);
         assert_eq!(resolved.tabs[0].session.id, newest);
@@ -4119,17 +3802,15 @@ mod tests {
         assert!(warnings.is_empty());
     }
 
-    #[test_case(false, false; "local_default")]
-    #[test_case(false, true; "local_disabled")]
-    #[test_case(true, false; "remote_default")]
-    #[test_case(true, true; "remote_disabled")]
-    fn shared_config_applies_no_snapshots(remote: bool, disabled: bool) {
+    #[test_case(false; "default")]
+    #[test_case(true; "disabled")]
+    fn shared_config_applies_no_snapshots(disabled: bool) {
         use clap::Parser;
 
         let dir = tempfile::tempdir().unwrap();
         let mut cli = Cli::parse_from(["caudra", "--no-plugins"]);
         cli.no_snapshots = disabled;
-        let config = load_config(&PluginHost::disabled(), &cli, dir.path(), remote).unwrap();
+        let config = load_config(&PluginHost::disabled(), &cli, dir.path()).unwrap();
         assert_eq!(config.storage.snapshots.enabled, !disabled);
     }
 
@@ -4152,7 +3833,7 @@ mod tests {
             "--disallowed-tools",
             "shell",
         ]);
-        let config = load_config(&PluginHost::disabled(), &cli, dir.path(), true).unwrap();
+        let config = load_config(&PluginHost::disabled(), &cli, dir.path()).unwrap();
         assert_eq!(config.agent.max_turns, cli.max_turns);
         assert!(config.permissions.yolo);
         assert_eq!(config.agent.allowed_tools, ["file_index"]);
@@ -4310,91 +3991,6 @@ mod tests {
 
         fn owned(values: &[&str]) -> Vec<String> {
             values.iter().copied().map(str::to_owned).collect()
-        }
-    }
-
-    fn remote_binding() -> StoredWorkspaceBinding {
-        let local = StoredWorkspaceBinding::local_from_cwd(TEST_CWD);
-        serde_json::from_str(
-            &serde_json::to_string(&local)
-                .unwrap()
-                .replace(local.trust_anchor().as_str(), REMOTE_ANCHOR),
-        )
-        .unwrap()
-    }
-
-    #[test_case(true; "a_fork_never_reads_it")]
-    #[test_case(false; "a_resume_reads_it")]
-    fn an_sdk_fork_skips_the_saved_source(fork: bool) {
-        let temp = tempfile::tempdir().unwrap();
-        let storage = StateDir::from_path(temp.path().join("state"));
-        let missing = SessionId::generate().to_string();
-        let mut args = vec![
-            "caudra",
-            "--print",
-            "--input-format",
-            "stream-json",
-            "--session",
-            &missing,
-        ];
-        if fork {
-            args.push("--fork-session");
-        }
-        let cli = Cli::try_parse_from(args).unwrap();
-
-        assert_eq!(require_session_source(&cli, &storage).is_ok(), fork);
-    }
-
-    #[test_case(false; "interactive")]
-    #[test_case(true; "print")]
-    fn source_inspection_does_not_record_a_session_open(print: bool) {
-        let temp = tempfile::tempdir().unwrap();
-        let storage = StateDir::from_path(temp.path().join("state"));
-        let mut session = StoredSession::new(TEST_MODEL, temp.path().to_str().unwrap());
-        session.save(&storage).unwrap();
-        let mut cli =
-            Cli::try_parse_from(["caudra", "--session", &session.id.to_string()]).unwrap();
-        cli.print = print;
-
-        require_session_source(&cli, &storage).unwrap();
-
-        let facts = SessionDatabase::open_state(&storage)
-            .unwrap()
-            .session_facts(None)
-            .unwrap();
-        assert_eq!(facts[0].last_opened_at, None);
-    }
-
-    #[test_case(false, false; "interactive_without_the_switch")]
-    #[test_case(true, false; "print_without_the_switch")]
-    #[test_case(false, true; "interactive_with_the_switch")]
-    #[test_case(true, true; "print_with_the_switch")]
-    fn a_remote_session_needs_its_switch_before_startup(print: bool, enabled: bool) {
-        let temp = tempfile::tempdir().unwrap();
-        let storage = StateDir::from_path(temp.path().join("state"));
-        let mut session =
-            StoredSession::new_with_workspace(TEST_MODEL, REMOTE_CWD, remote_binding());
-        session.save(&storage).unwrap();
-        let mut cli =
-            Cli::try_parse_from(["caudra", "--session", &session.id.to_string()]).unwrap();
-        cli.print = print;
-        cli.startup.features = if enabled {
-            FeatureFlags::NONE.with(Feature::RemoteWorkcell)
-        } else {
-            FeatureFlags::NONE
-        };
-
-        let checked = require_session_source(&cli, &storage);
-
-        match checked {
-            Ok(()) => assert!(enabled),
-            Err(error) => {
-                assert!(!enabled);
-                assert_eq!(
-                    error.to_string(),
-                    FeatureDisabled(Feature::RemoteWorkcell).to_string()
-                );
-            }
         }
     }
 }

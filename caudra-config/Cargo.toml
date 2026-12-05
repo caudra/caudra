@@ -12,7 +12,6 @@ caudra-connect = { workspace = true }
 caudra-proxy = { workspace = true }
 caudra-storage = { workspace = true }
 caudra-terminal-host = { workspace = true }
-caudra-workspace = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }

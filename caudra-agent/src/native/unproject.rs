@@ -89,7 +89,6 @@ mod tests {
     use caudra_providers::{Billing, ContentBlock, TokenUsage};
     use caudra_storage::autopilot::{AutopilotEnd, DecisionOutcome};
     use caudra_storage::sessions::PermissionMode;
-    use caudra_workspace::PlanRef;
     use serde::Serialize;
     use serde_json::{Value, json};
 
@@ -312,9 +311,6 @@ mod tests {
             WireSelectedMode::ReadOnly,
             WireSelectedMode::Plan {
                 path: PathBuf::from(TEXT),
-            },
-            WireSelectedMode::RemotePlan {
-                plan: PlanRef::new(TEXT).expect("a plan reference parses"),
             },
         ];
         each_reverses_to_itself::<SelectedMode>(modes.clone());

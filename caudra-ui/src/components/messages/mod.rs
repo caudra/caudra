@@ -3336,7 +3336,6 @@ impl MessagesPanel {
                 annotation: None,
                 written_path: None,
                 written_paths: Vec::new(),
-                remote_written_paths: false,
                 output_ref: None,
                 output_limits: None,
                 model_suffix: None,
@@ -3841,18 +3840,7 @@ impl MessagesPanel {
         known_task_target: bool,
         cwd: &Path,
     ) {
-        self.hover = self.hover_target_at(row, col, area, known_task_target, cwd, false);
-        self.disarm_unless_over(col, row);
-    }
-
-    pub(crate) fn update_hover_remote(
-        &mut self,
-        row: u16,
-        col: u16,
-        area: Rect,
-        known_task_target: bool,
-    ) {
-        self.hover = self.hover_target_at(row, col, area, known_task_target, Path::new(""), true);
+        self.hover = self.hover_target_at(row, col, area, known_task_target, cwd);
         self.disarm_unless_over(col, row);
     }
 
@@ -3959,11 +3947,11 @@ impl MessagesPanel {
     /// and a path the model happens to spell with an `@` was never a request to
     /// open anything.
     pub(crate) fn mention_at(&self, row: u16, col: u16, area: Rect, cwd: &Path) -> Option<Mention> {
-        self.mention_at_mode(row, col, area, cwd, false)
-    }
-
-    pub(crate) fn mention_at_remote(&self, row: u16, col: u16, area: Rect) -> Option<Mention> {
-        self.mention_at_mode(row, col, area, Path::new(""), true)
+        let (source, offset) = self.source_under(row, col, area)?;
+        mentions::scan_in(&source, cwd, |_, _| false)
+            .into_iter()
+            .find(|(range, _)| range.contains(&offset))
+            .map(|(_, mention)| mention)
     }
 
     /// The commit a sent `#hash` names, under the pointer. Only the reader's
@@ -4049,26 +4037,6 @@ impl MessagesPanel {
         (usize::from(column) < drawn).then(|| span.image.clone())
     }
 
-    fn mention_at_mode(
-        &self,
-        row: u16,
-        col: u16,
-        area: Rect,
-        cwd: &Path,
-        remote: bool,
-    ) -> Option<Mention> {
-        let (source, offset) = self.source_under(row, col, area)?;
-        let mentions = if remote {
-            mentions::scan_remote(&source)
-        } else {
-            mentions::scan_in(&source, cwd, |_, _| false)
-        };
-        mentions
-            .into_iter()
-            .find(|(range, _)| range.contains(&offset))
-            .map(|(_, mention)| mention)
-    }
-
     fn hover_target_at(
         &self,
         row: u16,
@@ -4076,7 +4044,6 @@ impl MessagesPanel {
         area: Rect,
         known_task_target: bool,
         cwd: &Path,
-        remote: bool,
     ) -> Option<HoverTarget> {
         if let Some(target) = self.message_action_at(row, col) {
             return Some(HoverTarget::MessageAction(target.segment_index));
@@ -4108,12 +4075,7 @@ impl MessagesPanel {
         }
         // After the link map, so a markdown link keeps its cell wherever the
         // two somehow overlap.
-        let mention = if remote {
-            self.mention_at_remote(row, col, area)
-        } else {
-            self.mention_at(row, col, area, cwd)
-        };
-        if let Some(mention) = mention {
+        if let Some(mention) = self.mention_at(row, col, area, cwd) {
             return Some(HoverTarget::Mention(mention));
         }
         if let Some(commit) = self.commit_at(row, col, area) {

@@ -142,7 +142,6 @@ pub mod steering;
 pub mod toml_document;
 pub mod web;
 pub mod websearch;
-pub mod workcell;
 
 pub use browser::BrowserConfig;
 pub use caudra_proxy::{ProxyEnv, ProxyRoute, client, user_agent};
@@ -538,7 +537,7 @@ pub const WORKCELL_NATIVE_TOOL_NAMES: &[&str] = &[
     "execution_environment",
 ];
 
-/// Registered only for local sessions, and offered only when `[code_intel] tool` is on.
+/// Offered only when `[code_intel] tool` is on.
 pub const CODE_INTEL_TOOL_NAME: &str = "code_intel";
 
 /// Tools the agent reaches for on its own to page through an oversized result.
@@ -3879,7 +3878,7 @@ impl SnapshotsConfig {
             max: None,
             env: None,
             choices: &[],
-            description: "Record each tool call's file changes so file revert can undo them, locally and remotely. `false` turns recording and file revert off and keeps records already made. `--no-snapshots` overrides this for one run",
+            description: "Record each tool call's file changes so file revert can undo them. `false` turns recording and file revert off and keeps records already made. `--no-snapshots` overrides this for one run",
             ..ConfigField::SHARED
         },
         ConfigField {
@@ -3890,7 +3889,7 @@ impl SnapshotsConfig {
             max: None,
             env: None,
             choices: &[],
-            description: "Most file data one change record may cover, and the size each workspace's change store is trimmed to. A record over it is refused and its call runs unrecorded. Values above the store's limit are lowered to it, and locally that limit is the default",
+            description: "Most file data one change record may cover, and the size each workspace's change store is trimmed to. A record over it is refused and its call runs unrecorded. Values above the store's limit are lowered to it, and that limit is the default",
             ..ConfigField::SHARED
         },
         ConfigField {
@@ -3901,7 +3900,7 @@ impl SnapshotsConfig {
             max: None,
             env: None,
             choices: &[],
-            description: "Most files one change record may cover, counted after ignore rules. A record over it is refused and its call runs unrecorded. Values above the store's limit are lowered to it, and locally that limit is the default",
+            description: "Most files one change record may cover, counted after ignore rules. A record over it is refused and its call runs unrecorded. Values above the store's limit are lowered to it, and that limit is the default",
             ..ConfigField::SHARED
         },
         ConfigField {
@@ -3912,7 +3911,7 @@ impl SnapshotsConfig {
             max: None,
             env: None,
             choices: &[],
-            description: "Largest file a change record stores. A larger file is left unrecorded, and a file revert across a call that changed it stops with a conflict. Values above the store's limit are lowered to it, and locally that limit is the default",
+            description: "Largest file a change record stores. A larger file is left unrecorded, and a file revert across a call that changed it stops with a conflict. Values above the store's limit are lowered to it, and that limit is the default",
             ..ConfigField::SHARED
         },
     ];

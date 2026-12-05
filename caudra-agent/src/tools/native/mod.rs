@@ -44,7 +44,6 @@ use serde_json::json;
 use super::registry::{RegistryError, Tool, ToolEffect, ToolRegistry, ToolSource};
 use super::{DescriptionContext, ToolAudience, ToolFilter};
 use crate::permissions::canonical_json_sha256;
-use crate::remote_project_context::RemoteSkill;
 
 pub const OWNER: &str = "caudra";
 
@@ -85,15 +84,7 @@ pub fn register_in(
 
 /// [`register_in`] with no project, for a registry that only names the tools.
 pub fn register(registry: &ToolRegistry, features: FeatureFlags) -> Result<(), RegistryError> {
-    register_remote(registry, &[], features)
-}
-
-pub fn register_remote(
-    registry: &ToolRegistry,
-    skills: &[RemoteSkill],
-    features: FeatureFlags,
-) -> Result<(), RegistryError> {
-    registry.register_many_audited(entries(skill::SkillTool::remote(skills), features))
+    registry.register_many_audited(entries(skill::SkillTool::global(), features))
 }
 
 fn entries(
@@ -273,17 +264,11 @@ pub(crate) mod tests {
     use std::sync::Arc;
 
     use caudra_config::{Feature, FeatureFlags, ProfileToolDefault, ProfileToolPolicy};
-    use caudra_workspace::{
-        AuthenticatedPrincipalId, AuthorityIdentity, CwdHandle, ProjectIdentity, ProjectKey,
-        ResourceId, ResourceScope, SessionBindingId, SessionWorkspaceBinding, SourceTrustAnchor,
-        WorkspaceCapabilities, WorkspaceCursor, WorkspaceHandle, WorkspaceServices,
-        WorkspaceSession,
-    };
     use serde_json::json;
     use tempfile::{Builder, TempDir};
     use test_case::test_case;
 
-    use super::{entries, peers, register, register_remote, skill, static_description};
+    use super::{entries, peers, register, skill, static_description};
     use crate::AgentMode;
     use crate::agent::tool_dispatch::{Emit, run};
     use crate::template::Vars;
@@ -301,7 +286,6 @@ pub(crate) mod tests {
         "local_document_apply_patch",
     ];
     const UNKNOWN_TOOL: &str = "unknown tool";
-    const PROJECT: &str = "project-a";
     #[cfg(unix)]
     const DIRECTORY_MODE: u32 = 0o700;
 
@@ -315,54 +299,11 @@ pub(crate) mod tests {
             .unwrap()
     }
 
-    pub(super) fn workspace_for_principal(subject: &str) -> WorkspaceSession {
-        let authority = AuthorityIdentity::new(
-            SourceTrustAnchor::new("test-source").expect("trust anchor"),
-            "authority",
-            "workspace",
-            "generation",
-            "namespace",
-        )
-        .expect("authority");
-        let principal =
-            AuthenticatedPrincipalId::new(authority.clone(), subject).expect("principal");
-        let project = ProjectIdentity::new(
-            authority.clone(),
-            ProjectKey::new(PROJECT).expect("project key"),
-        );
-        let binding = SessionWorkspaceBinding::new(
-            SessionBindingId::new("binding").expect("binding id"),
-            authority.clone(),
-            principal,
-            project,
-        )
-        .expect("binding");
-        let cursor = WorkspaceCursor::new(
-            &binding,
-            ResourceScope::root(ResourceId::new("root").expect("resource id")),
-            1,
-            CwdHandle::new("cwd").expect("cwd handle"),
-        );
-        let handle = WorkspaceHandle::new(
-            authority,
-            WorkspaceCapabilities::new([]),
-            WorkspaceServices::default(),
-        )
-        .expect("workspace handle");
-        WorkspaceSession::new(handle, binding, cursor).expect("workspace session")
-    }
-
-    #[test_case(false; "local")]
-    #[test_case(true; "remote")]
-    fn removed_document_tools_are_absent_and_refused(remote: bool) {
+    #[test]
+    fn removed_document_tools_are_absent_and_refused() {
         smol::block_on(async {
-            let mut ctx = stub_ctx(&AgentMode::Build);
-            if remote {
-                ctx.workspace_session = Some(workspace_for_principal("principal"));
-                register_remote(&ctx.registry, &[], FeatureFlags::all()).unwrap();
-            } else {
-                register(&ctx.registry, FeatureFlags::all()).unwrap();
-            }
+            let ctx = stub_ctx(&AgentMode::Build);
+            register(&ctx.registry, FeatureFlags::all()).unwrap();
             for default in [ProfileToolDefault::Eager, ProfileToolDefault::Disabled] {
                 let definitions = ctx.registry.definitions_split_with_policy(
                     &Vars::new(),
@@ -426,7 +367,7 @@ pub(crate) mod tests {
     }
 
     fn every_entry() -> Vec<(Arc<dyn Tool>, ToolSource, ToolEffect)> {
-        entries(skill::SkillTool::remote(&[]), FeatureFlags::all())
+        entries(skill::SkillTool::global(), FeatureFlags::all())
     }
 
     #[test]
@@ -475,7 +416,7 @@ pub(crate) mod tests {
     #[test_case(Feature::Graphs, crate::tools::native::graph::NAME; "graph")]
     fn experimental_tool_registers_only_when_its_experiment_is_on(feature: Feature, name: &str) {
         let registers = |features| {
-            entries(skill::SkillTool::remote(&[]), features)
+            entries(skill::SkillTool::global(), features)
                 .iter()
                 .any(|(tool, ..)| tool.name() == name)
         };
@@ -487,7 +428,7 @@ pub(crate) mod tests {
     #[test_case(FeatureFlags::NONE.with(Feature::Automations), false; "independent_of_automations")]
     #[test_case(FeatureFlags::NONE.with(Feature::AgentMessaging), true; "enabled")]
     fn messaging_registers_only_when_its_experiment_is_on(features: FeatureFlags, enabled: bool) {
-        let entries = entries(skill::SkillTool::remote(&[]), features);
+        let entries = entries(skill::SkillTool::global(), features);
         for name in peers::TOOL_NAMES {
             assert_eq!(
                 entries.iter().any(|(tool, ..)| tool.name() == *name),

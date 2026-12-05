@@ -15,7 +15,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::time::Duration;
 
-use caudra_workspace::PlanRef;
 use rusqlite::{Error as SqliteError, ErrorCode};
 use tracing::warn;
 
@@ -66,10 +65,10 @@ pub use database::{
     HistorySessionReadReport, LedgerEntry, MAX_TITLE_BYTES, RuntimeDatabase, RuntimeRetry,
     SESSIONS_DB_FILE, SESSIONS_DB_LOCK_FILE, SLOW_WRITE_THRESHOLD, SOURCE_CODE_TOOL_RENAMES,
     SessionCursor, SessionDatabase, SessionOpenEvent, SessionOpenRetry, SessionRecreation,
-    SessionStorageStats, StoredCwd, ToolBucket, ToolLedgerEntry, TrimReport, UsageBucket,
+    SessionStorageStats, ToolBucket, ToolLedgerEntry, TrimReport, UsageBucket,
     WAL_RETENTION_LIMIT_BYTES, WORKSPACE_CHANGES_DIR, WalFrames, describe_open_sessions,
-    eager_load_limit, persistent_session_titles, set_eager_load_limit,
-    take_checkpoint_stall, take_sync_time,
+    eager_load_limit, persistent_session_titles, set_eager_load_limit, take_checkpoint_stall,
+    take_sync_time,
 };
 #[cfg(debug_assertions)]
 pub use lease::hold_lease_catalog;
@@ -235,10 +234,6 @@ pub enum SessionError {
     },
     #[error("a session workspace identity cannot be changed after creation")]
     WorkspaceIdentityImmutable,
-    #[error("session workspace identity changed; fork or explicitly rebind the session")]
-    WorkspaceRebindRequired,
-    #[error("remote session cwd must be a bounded logical workspace path")]
-    InvalidRemoteCwd,
     #[error("session relocation selection changed; refresh the confirmation")]
     RelocationSelectionChanged,
     #[error("cannot relocate session {id}: {reason}")]
@@ -775,7 +770,7 @@ pub struct UnrecordedCall {
 /// elsewhere, or not at all.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecordCoverage {
-    /// The local workspace key, or the remote workspace's identity.
+    /// The workspace key.
     pub store: String,
     /// When the store took over, on the clock history ids use. `None` when it
     /// holds every record the session made.
@@ -1203,7 +1198,6 @@ pub enum StoredMode {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum StoredPlanTarget {
     LocalPath { path: String },
-    PlanRef { reference: PlanRef },
 }
 
 impl fmt::Display for StoredMode {
@@ -1598,14 +1592,6 @@ where
     T: Serialize + DeserializeOwned + Send,
 {
     pub fn new(model: &str, cwd: &str) -> Self {
-        Self::new_with_workspace(model, cwd, StoredWorkspaceBinding::local_from_cwd(cwd))
-    }
-
-    pub fn new_with_workspace(
-        model: &str,
-        cwd: &str,
-        workspace_binding: StoredWorkspaceBinding,
-    ) -> Self {
         let now = now_epoch();
         Self {
             version: SESSION_VERSION,
@@ -1613,7 +1599,7 @@ where
             title: DEFAULT_TITLE.into(),
             cwd: cwd.into(),
             model: model.into(),
-            workspace_binding: Some(Box::new(workspace_binding)),
+            workspace_binding: Some(Box::new(StoredWorkspaceBinding::local_from_cwd(cwd))),
             messages: Arc::default(),
             token_usage: U::default(),
             tool_outputs: HashMap::new(),
@@ -2064,41 +2050,6 @@ where
         self.touch();
     }
 
-    pub fn set_workspace_binding(
-        &mut self,
-        binding: StoredWorkspaceBinding,
-    ) -> Result<(), SessionError> {
-        match self.workspace_binding.as_deref() {
-            Some(current) if !current.same_workspace_identity(&binding) => {
-                Err(SessionError::WorkspaceIdentityImmutable)
-            }
-            Some(_) => Ok(()),
-            None => {
-                self.workspace_binding = Some(Box::new(binding));
-                self.touch();
-                Ok(())
-            }
-        }
-    }
-
-    pub fn replace_workspace_cursor(
-        &mut self,
-        binding: StoredWorkspaceBinding,
-    ) -> Result<(), SessionError> {
-        match self.workspace_binding.as_deref() {
-            Some(current) if !current.same_workspace_identity(&binding) => {
-                Err(SessionError::WorkspaceIdentityImmutable)
-            }
-            Some(current) if current == &binding => Ok(()),
-            Some(_) => {
-                self.workspace_binding = Some(Box::new(binding));
-                self.touch();
-                Ok(())
-            }
-            None => self.set_workspace_binding(binding),
-        }
-    }
-
     pub fn set_conversation_state(
         &mut self,
         history_head: Option<ItemId>,
@@ -2283,28 +2234,10 @@ where
         SessionDatabase::open(dir)?.list(cwd)
     }
 
-    pub fn list_for_workspace(
-        binding: &StoredWorkspaceBinding,
-        dir: &StateDir,
-    ) -> Result<Vec<SessionSummary>, SessionError> {
-        SessionDatabase::open(dir)?.list_for_workspace(binding)
-    }
-
     pub fn latest(cwd: &str, dir: &StateDir) -> Result<Option<Self>, SessionError> {
         let database = SessionDatabase::open(dir)?;
         database
             .latest_id(cwd)?
-            .map(|id| database.load(id))
-            .transpose()
-    }
-
-    pub fn latest_for_workspace(
-        binding: &StoredWorkspaceBinding,
-        dir: &StateDir,
-    ) -> Result<Option<Self>, SessionError> {
-        let database = SessionDatabase::open(dir)?;
-        database
-            .latest_id_for_workspace(binding)?
             .map(|id| database.load(id))
             .transpose()
     }

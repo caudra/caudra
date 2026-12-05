@@ -24,16 +24,15 @@ description: "Every TOML config file in full, with each key commented out and de
 # caudra.toml holds the settings only you write. Other files hold what Caudra
 # writes itself, or what needs rules of its own: permissions.toml (permission
 # rules for tools and MCP servers), mcp.toml (MCP servers), providers.toml
-# (model providers, their models, and their accounts), workcell.toml (profiles
-# for direct remote Workcell connections), init.lua (Lua code that sets up
-# plugins), .env (environment variables, such as API keys, for any the
+# (model providers, their models, and their accounts), init.lua (Lua code that
+# sets up plugins), .env (environment variables, such as API keys, for any the
 # environment does not set), commands/ (custom slash commands, one Markdown
 # file each). `caudra config files` shows where each one lives, and
 # `caudra config example FILE` prints the reference of a TOML file.
 #
 # Full reference: https://caudra.ai/docs/configuration/
 
-version = 10
+version = 11
 
 # Start every session with YOLO mode, which skips permission prompts while deny
 # rules still apply. Global config only.
@@ -60,10 +59,6 @@ version = 10
 # Experimental features stay off until you turn them on, and each switch is
 # independent. Only the global caudra.toml may hold this table. Caudra reads it
 # once at startup, so a change needs a restart.
-
-# Turn on direct remote Workcell connections.
-# Type: bool.
-# remote_workcell = false
 
 # Turn on Lua plugins and init.lua.
 # Type: bool.
@@ -895,28 +890,28 @@ version = 10
 # Each tool call that changes files leaves a change record, which file revert
 # undoes. A record over a limit is refused and its call runs unrecorded.
 
-# Record each tool call's file changes so file revert can undo them, locally
-# and remotely. `false` turns recording and file revert off and keeps records
-# already made. `--no-snapshots` overrides this for one run.
+# Record each tool call's file changes so file revert can undo them. `false`
+# turns recording and file revert off and keeps records already made.
+# `--no-snapshots` overrides this for one run.
 # Type: bool.
 # enabled = true
 
 # Most file data one change record may cover, and the size each workspace's
 # change store is trimmed to. A record over it is refused and its call runs
-# unrecorded. Values above the store's limit are lowered to it, and locally
-# that limit is the default.
+# unrecorded. Values above the store's limit are lowered to it, and that limit
+# is the default.
 # Type: u64, at least 1.
 # max_bytes_mb = 512
 
 # Most files one change record may cover, counted after ignore rules. A record
 # over it is refused and its call runs unrecorded. Values above the store's
-# limit are lowered to it, and locally that limit is the default.
+# limit are lowered to it, and that limit is the default.
 # Type: u64, at least 1.
 # max_files = 50000
 
 # Largest file a change record stores. A larger file is left unrecorded, and a
 # file revert across a call that changed it stops with a conflict. Values above
-# the store's limit are lowered to it, and locally that limit is the default.
+# the store's limit are lowered to it, and that limit is the default.
 # Type: u64, at least 1.
 # max_file_bytes_mb = 100
 
@@ -1068,14 +1063,13 @@ version = 10
 # web = true
 
 # What `file_write`, `file_edit` and `file_apply_patch` tell the model about
-# the code they changed, in local sessions: `syntax` reports the syntax errors
-# an edit introduced, and `symbols` also the definitions it added, removed or
-# changed.
+# the code they changed: `syntax` reports the syntax errors an edit introduced,
+# and `symbols` also the definitions it added, removed or changed.
 # Type: string.
 # edit_feedback = "off"
 
-# Give the model the read-only `code_intel` tool in local sessions:
-# diagnostics, definitions, references, hover and symbol search.
+# Give the model the read-only `code_intel` tool: diagnostics, definitions,
+# references, hover and symbol search.
 # Type: bool.
 # tool = false
 
@@ -1265,10 +1259,10 @@ version = 10
 # Type: string.
 # output_pointers = "advise"
 
-# In local sessions, judge the first 64 code-context rows against the task and
-# keep only those judged relevant, best first. Sends the task and each row's
-# symbol name, kind, path, line span, and reference counts, never source text.
-# Modes: off, shadow, enforce.
+# Judge the first 64 code-context rows against the task and keep only those
+# judged relevant, best first. Sends the task and each row's symbol name, kind,
+# path, line span, and reference counts, never source text. Modes: off, shadow,
+# enforce.
 # Type: string.
 # source_code_context = "enforce"
 
@@ -1435,10 +1429,10 @@ version = 10
 # error_retries = 5
 
 [web]
-# How `webfetch` and `websearch` reach the web in local sessions: the private
-# targets `webfetch` may reach besides the public internet, and the User-Agent
-# both send. A redirect may lead to a listed target only from another one. Only
-# the global caudra.toml may hold this table, and a change applies at once.
+# How `webfetch` and `websearch` reach the web: the private targets `webfetch`
+# may reach besides the public internet, and the User-Agent both send. A
+# redirect may lead to a listed target only from another one. Only the global
+# caudra.toml may hold this table, and a change applies at once.
 
 # Exact `HOST:PORT` targets on loopback or private networks that `webfetch` may
 # reach, such as `"localhost:3000"` or `"[fd7a::1]:80"`. The port is required.
@@ -2461,64 +2455,4 @@ version = 2
 # conversation on its provider.
 # Type: string[]. Required.
 # providers = ["anthropic", "openai"]
-```
-
-## workcell.toml
-
-[`workcell.toml`](/docs/remote-workspaces/#configure-a-profile) holds profiles for direct remote Workcell connections. Caudra reads it only when `experimental.remote_workcell` is on. Download this reference as [workcell.example.toml](/docs/workcell.example.toml).
-
-```toml
-# Every workcell.toml setting. Each one is commented out, so this file changes
-# nothing until you edit it. `caudra config example workcell` prints it.
-#
-# Each commented table header starts an example. To use one, copy the header
-# and the lines you need, remove the "#", and put your own names and values in
-# place of the examples. Leave the lines without a "#" as they are. A required
-# key shows a sample value, and any other key shows its default. A value in
-# angle brackets, such as <string>, marks a key with no default to show.
-#
-# The global file is ~/.config/caudra/workcell.toml, or
-# %APPDATA%\caudra\workcell.toml on Windows. There is no project file. It has
-# to be a regular file, not a symlink, that you own and that group and others
-# cannot write, so `chmod 600` suits it. It holds at most 256 KiB.
-#
-# Caudra reads this file only while `remote_workcell` is true under
-# [experimental] in the global caudra.toml.
-#
-# Full reference: https://caudra.ai/docs/remote-workspaces/#configure-a-profile
-
-version = 1
-
-[workcell.profiles]
-# Keep this header, because the file needs it even without profiles.
-
-# [workcell.profiles.dev]
-# Each [workcell.profiles.NAME] table is one profile, which
-# `caudra --workcell-profile NAME` connects to. NAME is 1 to 64 ASCII letters,
-# digits, ".", "-", and "_", and starts with a letter or digit. `endpoint` is
-# at most 2048 bytes, and each expected ID at most 512.
-
-# The Workcell endpoint: HTTPS with any host, or HTTP on a numeric loopback
-# address such as `127.0.0.1`. Caudra refuses `localhost`, user information, a
-# query, and a fragment.
-# Type: string. Required.
-# endpoint = "https://workcell.example/mcp"
-
-# The working directory, relative to the Workcell root, where `.` is the root
-# itself. It cannot start with `/` or hold `..`.
-# Type: string. Required.
-# cwd = "projects/app"
-
-# The saved bearer credential, as `credential:NAME`, which
-# `caudra auth workcell set NAME` creates. A loopback profile needs one too.
-# Type: string. Required.
-# credential_ref = "credential:dev"
-
-# An identity check: the connection fails unless the server reports this ID.
-# Type: string. Default: unset.
-# expected_server_id = <string>
-
-# An identity check: the connection fails unless the workspace reports this ID.
-# Type: string. Default: unset.
-# expected_workspace_id = <string>
 ```

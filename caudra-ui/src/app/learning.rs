@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use caudra_agent::history::HistoryProject;
 use caudra_agent::learning::apply::{self, Dropped, Reverted, RunCounts};
-use caudra_agent::learning::dream::{self, DreamError, Place};
+use caudra_agent::learning::dream::{self, Place};
 use caudra_agent::learning::pump::FAILED;
 use caudra_agent::learning::{LearnerActivity, LearnerHandle, LearnerStep};
 use caudra_agent::memory::store::{MemoryError, MemoryStore, now_ms};
@@ -54,7 +54,6 @@ const OPERATION: &str = " operation";
 const OPERATIONS: &str = " operations";
 const RUN_LEFT_ALONE: &str =
     "Nothing reverted: a note the run changed was changed since, so the whole run was left alone";
-const REMOTE_NOTES: &str = "This session's notes live on another machine";
 const PAUSED: &str = "Learning paused for this project";
 const RESUMED: &str = "Learning resumed for this project";
 const PAUSE_FAILED: &str = "Could not pause learning: ";
@@ -100,8 +99,6 @@ struct LearnPlace {
     cwd: PathBuf,
     /// The learner's own key, when one runs: it already resolved the project.
     project: Option<String>,
-    /// Memory on this machine: a remote session's notes are not ours to revert.
-    local: bool,
     global_dir: Option<PathBuf>,
 }
 
@@ -114,9 +111,6 @@ impl LearnPlace {
 
     /// The project's memory, or the global collection, holding the note at `path`.
     fn memory(&self, path: &str) -> Option<Arc<MemoryStore>> {
-        if !self.local {
-            return None;
-        }
         apply::note_store(path, &self.state, &self.cwd, self.global_dir.as_deref())
             .inspect_err(|error| warn!(%error, "memory not opened to revert a learned note"))
             .ok()
@@ -124,15 +118,6 @@ impl LearnPlace {
 
     fn store(&self, place: &Place) -> Result<Arc<MemoryStore>, MemoryError> {
         place.store(&self.state, &self.cwd, self.global_dir.as_deref())
-    }
-
-    /// Runs a dream's revert when its notes are on this machine, failing
-    /// with the words to show.
-    fn local_notes<T>(&self, revert: impl FnOnce() -> Result<T, DreamError>) -> Result<T, String> {
-        if !self.local {
-            return Err(REMOTE_NOTES.to_owned());
-        }
-        revert().map_err(|error| format!("{REVERT_FAILED}{error}"))
     }
 }
 
@@ -154,7 +139,6 @@ impl App {
             project: self
                 .learner_handle()
                 .map(|handle| handle.project().to_owned()),
-            local: self.workspace_session.is_none(),
             global_dir: self.memory_config.global_dir.clone(),
         }
     }
@@ -433,10 +417,10 @@ fn revert(place: &LearnPlace, store: &LearningStore, edit: &StoredEdit, session:
 /// Undoes dream operation `op` whole.
 fn revert_op(place: &LearnPlace, store: &LearningStore, run_id: i64, op: i64) -> String {
     let label = format!("{OP_LABEL}{}", op + 1);
-    match place.local_notes(|| dream::revert_op(store, run_id, op, &|at| place.store(at))) {
+    match dream::revert_op(store, run_id, op, &|at| place.store(at)) {
         Ok(Reverted::Reverted) => format!("{REVERTED}{label}"),
         Ok(Reverted::Changed) => format!("{label}{LEFT_ALONE}"),
-        Err(error) => error,
+        Err(error) => format!("{REVERT_FAILED}{error}"),
     }
 }
 
@@ -445,23 +429,23 @@ fn revert_op(place: &LearnPlace, store: &LearningStore, run_id: i64, op: i64) ->
 /// the draft was made from.
 fn accept_op(place: &LearnPlace, store: &LearningStore, run_id: i64, op: i64) -> String {
     let label = format!("{OP_LABEL}{}", op + 1);
-    match place.local_notes(|| dream::accept_op(store, run_id, op, &|at| place.store(at))) {
+    match dream::accept_op(store, run_id, op, &|at| place.store(at)) {
         Ok(true) => format!("{ACCEPTED}{label}"),
         Ok(false) => format!("{label}{MOVED_SINCE}"),
-        Err(error) => error,
+        Err(error) => format!("{REVERT_FAILED}{error}"),
     }
 }
 
 /// Undoes every operation of dream run `run_id` together, or none when a
 /// note one changed was changed since.
 fn revert_run(place: &LearnPlace, store: &LearningStore, run_id: i64) -> String {
-    match place.local_notes(|| dream::revert_run(store, run_id, &|at| place.store(at))) {
+    match dream::revert_run(store, run_id, &|at| place.store(at)) {
         Ok((_, changed)) if changed > 0 => RUN_LEFT_ALONE.to_owned(),
         Ok((reverted, _)) => {
             let unit = if reverted == 1 { OPERATION } else { OPERATIONS };
             format!("{REVERTED}{reverted}{unit}")
         }
-        Err(error) => error,
+        Err(error) => format!("{REVERT_FAILED}{error}"),
     }
 }
 

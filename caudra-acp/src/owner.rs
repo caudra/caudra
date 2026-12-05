@@ -30,9 +30,7 @@ use caudra_agent::{AgentConfig, AnswerBroker, CancelMap, GoalHandle};
 use caudra_automation::request::{AutomationError, AutomationRequest, SessionSignal};
 use caudra_storage::StateDir;
 use caudra_storage::id::{ControllerId, MessageId, SessionRef};
-use caudra_storage::local_documents::LocalDocumentStore;
 use caudra_storage::sessions::SessionLease;
-use caudra_workspace::WorkspaceSession;
 use flume::{Receiver, WeakSender};
 use smol::{Task, Timer, future};
 
@@ -49,8 +47,6 @@ pub(crate) type OwnerFuture<T> = Pin<Box<dyn Future<Output = Result<T, AcpError>
 pub struct SessionView {
     pub config: AgentConfig,
     pub registry: Arc<ToolRegistry>,
-    pub workspace_session: Option<WorkspaceSession>,
-    pub local_documents: Option<Arc<LocalDocumentStore>>,
     pub prompt_profiles: Arc<PromptProfileCatalog>,
     /// Runs what only the host's own Lua runs for a controller across a link.
     pub host_lua: Option<Arc<dyn HostLua>>,
@@ -62,8 +58,6 @@ impl From<&AcpRuntime> for SessionView {
         Self {
             config: runtime.config.clone(),
             registry: Arc::clone(&runtime.registry),
-            workspace_session: runtime.workspace_session.clone(),
-            local_documents: runtime.local_documents.clone(),
             prompt_profiles: Arc::clone(&runtime.prompt_profiles),
             host_lua: runtime.host_lua.clone(),
             custom_commands: Arc::clone(&runtime.custom_commands),

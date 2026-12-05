@@ -349,8 +349,8 @@ struct SlotState {
     notices: Vec<PeerNotice>,
 }
 
-/// The session's live peer registration, which follows the session as it moves: a local move
-/// registers it again where the session works, and a move onto a remote workspace closes it.
+/// The session's live peer registration, which follows the session as it moves: a move
+/// registers it again where the session works.
 /// A session that never messages has an empty slot.
 #[derive(Clone, Default)]
 pub struct PeerSlot(Arc<SlotInner>);

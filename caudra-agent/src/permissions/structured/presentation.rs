@@ -214,19 +214,7 @@ pub(super) fn presentation_for(
         resources: resources
             .iter()
             .map(|resource| {
-                let mut summary = if matches!(
-                    resource.kind,
-                    PermissionResourceKind::RemoteFile { .. }
-                        | PermissionResourceKind::RemoteDirectory { .. }
-                        | PermissionResourceKind::RemoteResource { .. }
-                ) {
-                    resource
-                        .attributes
-                        .iter()
-                        .find(|(name, _)| name.starts_with("display_"))
-                        .map(|(_, value)| value)
-                        .map_or_else(|| "remote resource".into(), |path| safe_summary(path))
-                } else if resource.kind == PermissionResourceKind::Url {
+                let mut summary = if resource.kind == PermissionResourceKind::Url {
                     redacted_url_summary(&resource.value)
                 } else {
                     safe_summary(&resource.value)

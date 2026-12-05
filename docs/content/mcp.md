@@ -153,7 +153,7 @@ Variables last for one run. A snippet that fetches once and filters in later run
 
 ### Where snippets run
 
-Snippets always run on this machine, because this Caudra process holds the connections to your MCP servers, even when the session's other tools run on a [remote Workcell](/docs/remote-workspaces/). Each server call passes the same permission check as a direct call would. [Where snippets run](/docs/code/#where-snippets-run) covers the runtime and its limits.
+Snippets always run on this machine, because this Caudra process holds the connections to your MCP servers. Each server call passes the same permission check as a direct call would. [Where snippets run](/docs/code/#where-snippets-run) covers the runtime and its limits.
 
 A run that starts while servers are still making their first connection waits for them, so every server that comes up is in reach.
 
@@ -307,7 +307,7 @@ Open `/mcp` to review a server waiting for trust. The picker shows the command o
 | `p` | Confirm trust for this exact configuration and project |
 | `r` | Confirm rejection and disable the server |
 
-Persistent trust is stored in the user state directory using the canonical project, server name, and SHA-256 configuration digest. Changing the command, arguments, environment, URL, headers, or OAuth client configuration requires review again. The digest covers values after `{env:NAME}` and `{file:PATH}` references expand, so a global server that needs review, such as a local stdio server in a remote workspace, asks again when a variable or file it reads changes.
+Persistent trust is stored in the user state directory using the canonical project, server name, and SHA-256 configuration digest. Changing the command, arguments, environment, URL, headers, or OAuth client configuration requires review again. The digest covers values after `{env:NAME}` and `{file:PATH}` references expand, so a global server that needs review, asks again when a variable or file it reads changes.
 
 MCP and OAuth HTTP requests do not follow redirects. OAuth discovery and token endpoints are resolved and pinned too. A private OAuth endpoint is accepted only on the reviewed MCP origin.
 
@@ -317,7 +317,7 @@ Print, SDK, and ACP sessions fail with an actionable error when project startup 
 
 Open the MCP picker with `/mcp` to turn servers on or off. Caudra saves changes to the project or global config file that defined the server.
 
-A [hub that manages](/docs/serve/#manage-a-node) the machine can add, change, turn on or off, and sign in to the servers of its global `mcp.toml` from the web. A stdio server it adds runs its command on the machine as your user, without review outside a remote workspace. See [Node MCP servers](/docs/serve/#node-mcp-servers).
+A [hub that manages](/docs/serve/#manage-a-node) the machine can add, change, turn on or off, and sign in to the servers of its global `mcp.toml` from the web. A stdio server it adds runs its command on the machine as your user, without review. See [Node MCP servers](/docs/serve/#node-mcp-servers).
 
 A running server's row reads like `stdio · 12 tools via code as my_server`. The model reaches its tools through the `code` tool, and `as` names the [namespace](#naming-and-namespacing) to call when it differs from the server name.
 

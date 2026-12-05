@@ -68,8 +68,7 @@ pub struct ChangeInventory {
 /// The change records of the session directory `cwd`, kept beneath `state`.
 /// The store binds on the first call that needs it, and the next call tries
 /// again after a failed bind. Until it binds, a failure that may clear holds
-/// the call, and any other lets it run unrecorded, as on a remote host
-/// without change records. The store itself is created by the first call that
+/// the call, and any other lets it run unrecorded. The store itself is created by the first call that
 /// needs it: until then, the reads a session makes as it loads or forks
 /// answer as an empty store does.
 pub(crate) fn bound(
@@ -131,8 +130,7 @@ async fn open(
 }
 
 /// A failure that may clear by itself blocks the call, and the next call
-/// opens again. Any other is a refusal: calls run unrecorded, as they do on a
-/// remote host whose store cannot open.
+/// opens again. Any other is a refusal: calls run unrecorded.
 fn open_error(failure: OpenFailure) -> WorkspaceError {
     match failure {
         OpenFailure::Engine(
@@ -175,8 +173,7 @@ fn exclusions(cwd: &Path, state: &StateDir) -> Vec<PathBuf> {
     }
 }
 
-/// What a remote session reads for the same engine error once the host has
-/// sent it and the client has mapped it, so a recorder treats both alike.
+/// The workspace error a recorder reads for an engine error.
 fn change_error(error: SnapshotError) -> WorkspaceError {
     match error {
         SnapshotError::InvalidConfiguration
@@ -652,9 +649,8 @@ impl Prepared {
         }
     }
 
-    /// Settled as a remote host settles the same outcome: a revert that
-    /// failed may have published part of its plan, a cleanup only when it
-    /// was interrupted or failed midway.
+    /// A revert that failed may have published part of its plan, a cleanup
+    /// only when it was interrupted or failed midway.
     async fn execute(
         self,
         engine: &SnapshotManager,

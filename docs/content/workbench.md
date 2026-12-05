@@ -104,10 +104,6 @@ Rows carry three marks. On the left, a `⋮` opens the [context menu](#context-m
 
 Paths the repository ignores are listed but dimmed, so you can still browse a build directory while source files remain more visible.
 
-In a remote workspace, the top-level entries arrive first and the rest of the tree fills in as listing pages arrive. Listing reads file metadata rather than file contents, so a large binary or source map cannot prevent other files from appearing. A partial listing keeps the entries already received and reports that the result is incomplete. Opening or changing a file performs its own checks.
-
-Remote pages use a bounded, short-lived metadata inventory rather than walking the tree again for every page. They describe the tree when that inventory was captured. Watches and manual refresh reconcile later changes, while saves and other mutations still check the selected file's current revision.
-
 `Ctrl+P` opens a fuzzy file picker over the whole project. Type part of a path, `Enter` opens it. Before you type anything it lists your other open tabs first, most recent before the rest, so `Ctrl+P` then `Enter` goes back to the file you came from. The project is walked once and reused, and walked again after `F5`, after `Ctrl+X h`, or when a file appears or disappears on disk.
 
 ### Files outside the project
@@ -129,15 +125,13 @@ A policy file Caudra has loaded opens in the editor that checks it, as [Edit sou
 
 A folder at the top of the section cannot be renamed or deleted, because Caudra decides where it is. Search, `Ctrl+P`, and source control cover only the project.
 
-In a [remote workspace](/docs/remote-workspaces/) these files stay on your machine and are read from there. `Plans` lists this session's plans and `Memories` the workspace's notes, both from the local document store, and there is no `Scratch`. The store names the files in those two folders, so their rows offer no New File, New Folder, Rename, or Delete, and a plan or note opens as the same document `Ctrl+O` and `/memory` open. The agent works in the workspace and cannot read a file of your machine, so no row here offers Send to Composer, and `Ctrl+X Enter` over one of their tabs says so instead.
-
 ### Folders of your own
 
 Any folder on your machine can join the explorer, in a `FOLDERS` section under `CAUDRA`. Press `Ctrl+X d` in the explorer, or pick Add Folder from the context menu of a section header, and type the folder's path in the status row. The path starts at `/`, or at `~` for your home directory. A folder the explorer lists already, in the project or under `CAUDRA`, is shown where it is rather than added a second time.
 
 An added folder is watched, and you can create, rename, and delete inside it as you would in the project. Its files open as ordinary files. The folder's own row offers Remove Folder where other rows offer Rename and Delete. Removing a folder takes it out of the explorer and leaves it on disk, along with any tab open on one of its files. Search, `Ctrl+P`, and source control still cover only the project.
 
-The added folders are [remembered](#what-is-remembered) per project. A folder that has gone is left out of the section and listed again once it is back. A workbench on a [remote workspace](/docs/remote-workspaces/) keeps them only while Caudra runs. The agent there cannot read your machine, so their rows offer no Send to Composer.
+The added folders are [remembered](#what-is-remembered) per project. A folder that has gone is left out of the section and listed again once it is back.
 
 ## Editor
 
@@ -261,11 +255,9 @@ A file with a merge conflict, marked `!`, opens as a merge tab with the caret on
 | `N` / `Shift+N` | Next / previous conflict |
 | `M` | Write the Result and stage it, which closes the tab |
 
-`M` needs a side in every conflict. When one side deleted the file, or the file is not text, `M` opens a menu with **Keep Current**, **Keep Incoming**, and **Delete File**. If the conflict changed on disk after the tab read it, the tab reads it again and says so. When the file has no conflict markers left, the tab says that resolving it here replaces the file. A remote workspace has no merge tab yet, so open the file itself to read its conflict markers.
+`M` needs a side in every conflict. When one side deleted the file, or the file is not text, `M` opens a menu with **Keep Current**, **Keep Incoming**, and **Delete File**. If the conflict changed on disk after the tab read it, the tab reads it again and says so. When the file has no conflict markers left, the tab says that resolving it here replaces the file.
 
 Caudra reads and writes the repository directly with [gix](https://github.com/GitoxideLabs/gitoxide). Only fetch, pull, and push run `git`. Committing and branch operations are not part of this view, so use the terminal or ask the agent.
-
-In a [remote workspace](/docs/remote-workspaces/), the graph shows branch and tag names and the incoming and outgoing rows as it does locally. Fetch, pull, push, and picking the history need a repository on this machine, and the status row says so.
 
 A directory outside a repository says so rather than failing.
 
@@ -306,13 +298,11 @@ Caudra opens its own text here as well. Each tab is named for what it holds, and
 
 The plan and the notes live in the state directory, outside the project, and the explorer lists them under [files outside the project](#files-outside-the-project). When the agent rewrites the plan or saves a note, its tab reloads from that tool call, under the same rules as a [watched file](#when-the-agent-writes-the-same-file).
 
-In a [remote workspace](/docs/remote-workspaces/) the plan and the notes stay on your machine, as documents addressed by reference rather than by path. They open here all the same, and `Ctrl+S` writes them back to where they came from. The plan's status row shows the start of its reference where a local plan shows its file name. A save only goes through when nothing else has written the document since its tab last read it. Otherwise the status bar says the document changed, your edits stay in the tab, and `Ctrl+R` replaces them with the newer copy.
-
 A prompt draft is not a file. Each chat has its own, and a draft only goes back to the composer it came from. Saving one while another chat is in front flashes a reminder, and the tab keeps your edits until you switch back. Leaving the workbench drops a draft with nothing unsaved in it, so the next `Ctrl+X e` starts again from the composer. A draft with unsaved edits stays, and `Ctrl+X e` brings it back as you left it.
 
 ## What is remembered
 
-Open tabs, the active tab, the sidebar view, its width, whether hidden files are shown, how the explorer and source control sections were sized and folded, and the [folders you added](#folders-of-your-own) are stored per project directory. Reopening the workbench in the same checkout restores them once per run. Files that have since been deleted are skipped. Diff tabs are not restored, because they are built from the repository rather than read from a path. Prompt drafts are not stored either, and a restored plan tab is named after its file. A workbench on a [remote workspace](/docs/remote-workspaces/) stores no layout.
+Open tabs, the active tab, the sidebar view, its width, whether hidden files are shown, how the explorer and source control sections were sized and folded, and the [folders you added](#folders-of-your-own) are stored per project directory. Reopening the workbench in the same checkout restores them once per run. Files that have since been deleted are skipped. Diff tabs are not restored, because they are built from the repository rather than read from a path. Prompt drafts are not stored either, and a restored plan tab is named after its file.
 
 Two clones of the same repository keep separate layouts.
 

@@ -635,7 +635,7 @@
         {"name": "billed_to", "kind": "method", "path": "caudra-agent/src/context.rs", "line_start": 646, "line_end": 654, "callers": 1, "calls": 0},
         {"name": "reconciliation_comes_off_every_row_instead_of_emptying_the_last", "kind": "function", "path": "caudra-agent/src/context.rs", "line_start": 1477, "line_end": 1500, "callers": 0, "calls": 2},
         {"name": "load_on", "kind": "function", "path": "caudra-storage/src/sessions/database.rs", "line_start": 4334, "line_end": 4497, "callers": 2, "calls": 19},
-        {"name": "validate_context", "kind": "method", "path": "caudra-workcell/src/remote.rs", "line_start": 2456, "line_end": 2488, "callers": 14, "calls": 4},
+        {"name": "rerank_context_rows", "kind": "function", "path": "caudra-workcell/src/lib.rs", "line_start": 3138, "line_end": 3180, "callers": 1, "calls": 6},
         {"name": "context_with_mode", "kind": "function", "path": "caudra-workcell/src/lib.rs", "line_start": 5792, "line_end": 5834, "callers": 8, "calls": 6},
         {"name": "used_tokens_saturate_instead_of_wrapping", "kind": "function", "path": "caudra-agent/src/context.rs", "line_start": 2113, "line_end": 2120, "callers": 0, "calls": 0},
         {"name": "TOOL_RESULT_PREVIEW_BYTES", "kind": "constant", "path": "caudra-agent/src/autopilot/context.rs", "line_start": 27, "line_end": 27, "callers": 0, "calls": 0},

@@ -6,11 +6,7 @@ use caudra_storage::permission_state::{
     PermissionArgumentConstraint, PermissionExecutorKind, PermissionLifetime,
     PermissionResourceAccess, PermissionResourceConstraint, PermissionResourceKind,
     PermissionResourceSelector, PermissionReview, PermissionReviewResource, PermissionReviewSource,
-    PermissionRuleRecord, PermissionSubject, RemotePermissionIdentity, StructuredPermissionEffect,
-    StructuredPermissionRule,
-};
-use caudra_workspace::{
-    AuthenticatedPrincipalId, AuthorityIdentity, ProjectIdentity, ProjectKey, SourceTrustAnchor,
+    PermissionRuleRecord, PermissionSubject, StructuredPermissionEffect, StructuredPermissionRule,
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::buffer::Buffer;
@@ -402,7 +398,6 @@ fn scope_views_never_show_internal_terms(width: u16) {
         ("fixed", record(false)),
         ("template", record(true)),
         ("risks", mixed_risk_record()),
-        ("remote", remote_record()),
     ] {
         let model = ScopeModel::record(Arc::new(record));
         for name in ["ayu_dark", "ayu_light"] {
@@ -481,40 +476,6 @@ fn sensitive_tokens_are_not_disclosed(role: ArgumentRole) {
         view.disclosure = disclosure;
         assert!(!buffer_text(&render(&model, &mut view, 140, "ayu_dark")).contains(SECRET));
     }
-}
-
-fn remote_record() -> PermissionRuleRecord {
-    let authority = AuthorityIdentity::new(
-        SourceTrustAnchor::new("fixture-ca").unwrap(),
-        "fixture-host",
-        "fixture-workspace",
-        "fixture-root",
-        "fixture-server",
-    )
-    .unwrap();
-    let identity = RemotePermissionIdentity {
-        principal: AuthenticatedPrincipalId::new(authority.clone(), "fixture-principal").unwrap(),
-        project: ProjectIdentity::new(
-            authority.clone(),
-            ProjectKey::new("fixture-project").unwrap(),
-        ),
-        authority,
-    };
-    let mut record = record(false);
-    record.rule.subject = PermissionSubject::RemoteNative {
-        identity: identity.clone(),
-        owner: "workcell".into(),
-        contract: "file.read.v1".into(),
-    };
-    record.rule.resources[0].kind = PermissionResourceKind::RemoteFile {
-        identity: identity.clone(),
-    };
-    record.rule.resources[0].selector = PermissionResourceSelector::RemoteSubtree {
-        identity,
-        scope: vec!["project".into(), "src/one component".into()],
-    };
-    record.rule.resources[0].access = Some(PermissionResourceAccess::Read);
-    record
 }
 
 #[test_case(40; "narrow")]
@@ -628,7 +589,6 @@ fn export_scope_visual_review() {
         ("linked-template", record(true)),
         ("combined-risks", mixed_risk_record()),
         ("alternatives", alternatives),
-        ("remote", remote_record()),
     ];
     for name in ["ayu_dark", "ayu_light"] {
         for width in [40, 80, 140] {

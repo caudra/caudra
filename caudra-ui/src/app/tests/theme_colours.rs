@@ -410,7 +410,7 @@ const SURFACES: &[Surface] = &[
     Surface {
         name: "settings_modal",
         open: |app, _| {
-            let _ = app.settings_modal.open(true);
+            let _ = app.settings_modal.open();
         },
         shown: |app| app.settings_modal.is_open(),
     },

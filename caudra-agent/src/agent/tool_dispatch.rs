@@ -25,10 +25,7 @@ use crate::decisions::{
 };
 use crate::mcp::McpSession;
 use crate::mcp::call::CallScope;
-use crate::permissions::{
-    PermissionAuthorityProfile, PermissionError, RemotePermissionIdentity, canonical_json,
-    guard_tool_call,
-};
+use crate::permissions::{PermissionError, canonical_json, guard_tool_call};
 use crate::shell_eta::{Forecast, ShellEta, eta_label};
 use crate::shell_slots::{self, ShellSlot};
 use crate::task_set::TaskSet;
@@ -41,7 +38,7 @@ use crate::tools::registry::{
     TrustedToolSource,
 };
 use crate::tools::{
-    CHILD_GATED_TOOL_NAMES, CODE_TOOL_NAME, DOOM_LOOP_GUIDANCE, Deadline, LocalToolEntry, LockKey,
+    CHILD_GATED_TOOL_NAMES, CODE_TOOL_NAME, DOOM_LOOP_GUIDANCE, Deadline, LocalToolEntry,
     PLAN_UNVOUCHED_RESTRICTED, PLAN_WRITE_RESTRICTED, PathGuards, PermissionScopes,
     READ_ONLY_CALL_GUIDANCE, READ_ONLY_TOOL_RESTRICTED, TASK_CONTROL_TOOL_NAME, ToolContext,
     ToolEffect, ToolError, ToolExecResult, ToolFailure, ToolSource, humanize_duration,
@@ -923,7 +920,6 @@ async fn run_inner(
             annotation: None,
             written_path: None,
             written_paths: Vec::new(),
-            remote_written_paths: false,
             output_ref: None,
             output_limits: None,
             model_suffix: None,
@@ -1022,15 +1018,6 @@ async fn run_inner(
             None => false,
         };
 
-        // A remote write is prepared against the file as the host sees it now,
-        // and the host refuses to publish it once the file has changed. Taken
-        // after the verdict like the guards below, two writes to one file
-        // would prepare against the same version and the second would always
-        // be refused, so these are taken before preparation instead.
-        let _preparation_guards = ctx
-            .path_locks
-            .acquire(&invocation.preflight_write_keys(ctx), &[])
-            .await;
         let mut prepared_intent = match invocation.preflight(ctx).await {
             Ok(intent) => intent,
             Err(error) => return done_error(error.failure, error.message),
@@ -1109,16 +1096,6 @@ async fn run_inner(
             && matches!(entry.source, ToolSource::Native { trusted: true, .. }))
         .then(|| plan::write_target(ctx))
         .and_then(Result::ok);
-        let remote_plan_target = ctx.mode.plan_ref().is_some() && plan_write.is_some();
-        if ctx.mode.plan_ref().is_some()
-            && !call_effect.is_safe_in_read_only()
-            && !vouched
-            && !remote_plan_target
-        {
-            warn!(tool = %name, "blocked non-plan write in remote plan mode");
-            invocation.abandon(ctx).await;
-            return done_error(ToolFailure::Denied, PLAN_WRITE_RESTRICTED.into());
-        }
         if planning && !call_effect.is_safe_in_read_only() && !vouched && !entry.source.is_trusted()
         {
             warn!(tool = %name, "blocked untrusted effect in plan mode");
@@ -1132,7 +1109,6 @@ async fn run_inner(
             && !call_effect.is_safe_in_read_only()
             && !vouched
             && mutation_targets.is_empty()
-            && !remote_plan_target
         {
             warn!(tool = %name, "blocked unscoped effect in plan mode");
             invocation.abandon(ctx).await;
@@ -1141,10 +1117,7 @@ async fn run_inner(
 
         // Only the target the plan authority verified is exempt, whatever
         // else the same call names.
-        let verified_plan = match &plan_write {
-            Some(PlanTarget::Local(path)) => Some(path),
-            _ => None,
-        };
+        let verified_plan = plan_write.as_ref().map(|PlanTarget::Local(path)| path);
         for target in &mutation_targets {
             let is_plan_target = verified_plan == Some(target)
                 || ctx
@@ -1168,17 +1141,16 @@ async fn run_inner(
             }
         }
 
-        if (!remote_plan_target || plan_write.is_some())
-            && let Err(refusal) = enforce_permission(
-                invocation.as_ref(),
-                prepared_intent.as_ref(),
-                entry,
-                name,
-                input,
-                ctx,
-                &id,
-            )
-            .await
+        if let Err(refusal) = enforce_permission(
+            invocation.as_ref(),
+            prepared_intent.as_ref(),
+            entry,
+            name,
+            input,
+            ctx,
+            &id,
+        )
+        .await
         {
             invocation.abandon(ctx).await;
             return done_error(refusal.failure, refusal.message);
@@ -1228,20 +1200,15 @@ async fn run_inner(
         // a tool's own stale check, write, and mtime record must not interleave
         // with a concurrent call naming the same file. Not gated on
         // `stale_read_check`; turning that off must not re-enable clobbering.
-        // Remote writes are the exception above: their prompt holds back later
-        // writes to the same file, and they wait before their start event.
         let _guards = ctx
             .path_locks
-            .acquire(
-                &local_keys(&mutation_targets),
-                &local_keys(&invocation.read_targets(ctx)),
-            )
+            .acquire(&mutation_targets, &invocation.read_targets(ctx))
             .await;
 
         // Opened under the guards, so no call naming the same path can
         // change it between this record's capture and this call's write.
         let recording = match change_recording::begin(ctx, &id, |root| {
-            (!remote_plan_target && !call_effect.is_safe_in_read_only())
+            (!call_effect.is_safe_in_read_only())
                 .then(|| invocation.record_scope(ctx, root))
                 .flatten()
         })
@@ -1333,7 +1300,7 @@ async fn run_inner(
                         shows_eta,
                         forecast,
                         recording,
-                        guards: (_preparation_guards, _guards),
+                        guards: _guards,
                     },
                     settlement,
                     ctx,
@@ -1356,7 +1323,7 @@ async fn run_inner(
                     ctx.deadline,
                     wait_nudge,
                     move |cancel, provenance| async move {
-                        let _guards = (_preparation_guards, _guards);
+                        let _guards = _guards;
                         let mut settlement = settlement;
                         let observed = shells.observe_job(&provenance.invocation_id);
                         settlement.ctx.cancel = cancel;
@@ -1430,7 +1397,6 @@ async fn run_inner(
                     &id,
                     invocation.permission_input().unwrap_or(input),
                     timeout,
-                    invocation.runs_remotely(),
                     estimate,
                 )
                 .await
@@ -1446,27 +1412,28 @@ async fn run_inner(
         let tracked_ctx = tracked.as_ref().map(|tracked| tracked.context(ctx));
         let execution_ctx = tracked_ctx.as_ref().unwrap_or(ctx);
         let _slot = match invocation.shell_timeout() {
-            Some(_) => match admit_shell(
-                execution_ctx,
-                &id,
-                annotation.as_deref(),
-                invocation.runs_remotely(),
-                future::pending(),
-            )
-            .await
-            {
-                Ok(slot) => slot,
-                Err((failure, message)) => {
-                    invocation.abandon(execution_ctx).await;
-                    let result = ToolExecResult::failed(failure, message);
-                    let done =
-                        finish_invocation(id, tool_id, &entry.source, result, started.elapsed());
-                    if let Some(tracked) = tracked {
-                        tracked.finish(&done);
+            Some(_) => {
+                match admit_shell(execution_ctx, &id, annotation.as_deref(), future::pending())
+                    .await
+                {
+                    Ok(slot) => slot,
+                    Err((failure, message)) => {
+                        invocation.abandon(execution_ctx).await;
+                        let result = ToolExecResult::failed(failure, message);
+                        let done = finish_invocation(
+                            id,
+                            tool_id,
+                            &entry.source,
+                            result,
+                            started.elapsed(),
+                        );
+                        if let Some(tracked) = tracked {
+                            tracked.finish(&done);
+                        }
+                        return DispatchResult::Completed(done, output_label);
                     }
-                    return DispatchResult::Completed(done, output_label);
                 }
-            },
+            }
             None => None,
         };
         let observation = forecast.map(Forecast::begin);
@@ -1521,18 +1488,14 @@ async fn execute_owned_shell(
 }
 
 /// Holds a local foreground shell until `[agent] shell_max_concurrent` has room for it. Its card
-/// says so while it waits and shows `resumed` again once it starts. A remote command counts
-/// against its own host, and one `released` while it waits runs without a slot.
+/// says so while it waits and shows `resumed` again once it starts. One `released` while it waits
+/// runs without a slot.
 async fn admit_shell(
     ctx: &ToolContext,
     id: &str,
     resumed: Option<&str>,
-    remote: bool,
     released: impl Future<Output = ()>,
 ) -> Result<Option<ShellSlot<'static>>, (ToolFailure, String)> {
-    if remote {
-        return Ok(None);
-    }
     let waited = AtomicBool::new(false);
     let stop = future::or(
         released,
@@ -1640,7 +1603,7 @@ struct ForegroundShell {
     shows_eta: bool,
     forecast: Option<Forecast>,
     recording: change_recording::Recording,
-    guards: (PathGuards, PathGuards),
+    guards: PathGuards,
 }
 
 /// Runs a foreground shell for up to `[agent] shell_foreground_limit_secs`,
@@ -1673,14 +1636,7 @@ async fn promote_at_limit(
     let mut owned = settlement.ctx.clone();
     owned.cancel = rooted;
     let tracked = match scope
-        .track_shell(
-            &owned,
-            &id,
-            &permission_input,
-            timeout,
-            invocation.runs_remotely(),
-            estimate,
-        )
+        .track_shell(&owned, &id, &permission_input, timeout, estimate)
         .await
     {
         Ok(tracked) => tracked,
@@ -1706,7 +1662,6 @@ async fn promote_at_limit(
             &execution,
             &call_id,
             start_annotation.as_deref(),
-            invocation.runs_remotely(),
             promoted.cancelled(),
         )
         .await;
@@ -1867,15 +1822,12 @@ fn shell_forecast(
     input: &Value,
     ctx: &ToolContext,
 ) -> Option<Forecast> {
-    if !ctx.config.shell_eta || invocation.runs_remotely() {
+    if !ctx.config.shell_eta {
         return None;
     }
     let shell_eta = ShellEta::shared(ctx.tool_output_store.as_ref()?.state_dir());
     let input = invocation.permission_input().unwrap_or(input);
-    let cwd = ctx
-        .host_cwd
-        .clone()
-        .unwrap_or_else(|| ctx.permissions.project_cwd());
+    let cwd = ctx.permissions.project_cwd();
     let call = Call {
         command: input.get(BASH_COMMAND_FIELD)?.as_str()?,
         workdir: input.get(SHELL_WORKDIR_FIELD).and_then(Value::as_str),
@@ -1917,7 +1869,6 @@ fn finish_invocation(
                 annotation: result.annotation,
                 written_path,
                 written_paths: result.written_paths,
-                remote_written_paths: result.remote_written_paths,
                 output_ref: result.output_ref,
                 output_limits: result.output_limits,
                 model_suffix: result.model_suffix,
@@ -1943,7 +1894,6 @@ fn finish_invocation(
             done.tool = tool;
             set_lua_provenance(&mut done.output, source, true);
             done.annotation = result.annotation;
-            done.remote_written_paths = result.remote_written_paths;
             done.output_limits = result.output_limits;
             done.output_ref = result.output_ref;
             done.model_output = result.model_output;
@@ -1968,10 +1918,6 @@ fn requested_shell_background(request: Option<&Value>, supported: bool) -> Resul
 fn canonical_tool_name<'a>(name: &'a str, ctx: &'a ToolContext) -> &'a str {
     let name = super::streaming::canonical_tool_name(name);
     ctx.resolve_tool_name_alias(name)
-}
-
-fn local_keys(paths: &[PathBuf]) -> Vec<LockKey> {
-    paths.iter().cloned().map(LockKey::Local).collect()
 }
 
 fn set_lua_provenance(
@@ -2079,7 +2025,6 @@ async fn run_local_tool(
         annotation: None,
         written_path: None,
         written_paths: Vec::new(),
-        remote_written_paths: false,
         output_ref: None,
         output_limits: None,
         model_suffix: None,
@@ -2114,21 +2059,7 @@ async fn enforce_permission(
     }
     let input = inv.permission_input().unwrap_or(input);
     let tool_key = ToolKey::native(name);
-    let remote = if matches!(entry.source, ToolSource::Native { .. })
-        && prepared_intent
-            .is_some_and(|intent| intent.authority == PermissionAuthorityProfile::RemoteResource)
-    {
-        let workspace = ctx.workspace_session.as_ref().ok_or_else(|| {
-            ToolError::new(
-                ToolFailure::Other,
-                "remote permission intent has no workspace identity",
-            )
-        })?;
-        Some(RemotePermissionIdentity::from_binding(workspace.binding()))
-    } else {
-        None
-    };
-    let source = TrustedToolSource::from_registered(entry, remote.as_ref());
+    let source = TrustedToolSource::from_registered(entry);
     let identity = source
         .as_ref()
         .map(|source| (source.subject().clone(), source.executor().clone()));
@@ -2275,7 +2206,6 @@ async fn unasked_target(
     };
     if entry.effect_for(invocation) != ToolEffect::ReadOnly
         || invocation.active_plan_access().is_some()
-        || intent.authority == PermissionAuthorityProfile::RemoteResource
     {
         return None;
     }
@@ -2287,7 +2217,7 @@ async fn unasked_target(
         }
     }
     let target = invocation.read_targets(ctx).into_iter().next()?;
-    let source = TrustedToolSource::from_registered(entry, None);
+    let source = TrustedToolSource::from_registered(entry);
     ctx.permissions
         .allows_unasked(
             &ToolKey::native(name),
@@ -2661,8 +2591,8 @@ mod tests {
     use crate::peers::{AssignedWork, PeerHistoryPage, StoredPeerMessage, TopicActivity};
     use crate::permissions::testing::RecordingGuard;
     use crate::permissions::{
-        GuardCall, PERMISSION_DENIED_PREFIX, PermissionManager, PermissionResource,
-        PermissionResourceAccess, PermissionResourceKind, PermissionRisk,
+        GuardCall, PERMISSION_DENIED_PREFIX, PermissionAuthorityProfile, PermissionManager,
+        PermissionResource, PermissionResourceAccess, PermissionResourceKind, PermissionRisk,
     };
     use crate::shell_eta::MIN_TRAINING_RUNS;
     use crate::tools::native::batch::BatchTool;
@@ -2698,8 +2628,7 @@ mod tests {
     const SHELL_COMMAND: &str = "controlled command";
     const SHELL_RESULT: &str = "controlled terminal output";
     const SHELL_RESULT_NAMING_OUTCOMES: &str = "FAIL retry_after_timeout::cancelling";
-    const SHELL_INDETERMINATE: &str =
-        "Remote Workcell outcome is indeterminate; do not retry automatically";
+    const SHELL_INDETERMINATE: &str = "Shell outcome is indeterminate; do not retry automatically";
     const SHELL_RUNNING: &str = "running";
     const SHELL_QUEUED: &str = "queued";
     const SHELL_SUCCEEDED: &str = "succeeded";
@@ -2790,7 +2719,6 @@ mod tests {
         prepared: AtomicUsize,
         executed: AtomicUsize,
         abandoned: AtomicUsize,
-        remote: AtomicBool,
         display_root: Mutex<Option<String>>,
         cleanup: Mutex<Option<(flume::Sender<()>, flume::Receiver<()>)>>,
         prepared_input: Mutex<Option<Value>>,
@@ -2835,9 +2763,6 @@ mod tests {
         fn shell_timeout(&self) -> Option<Duration> {
             self.tool.timeout
         }
-        fn runs_remotely(&self) -> bool {
-            self.tool.trace.remote.load(Ordering::SeqCst)
-        }
         fn start_header(&self, _root: &Path) -> HeaderFuture {
             HeaderFuture::Ready(HeaderResult::plain(CONTROLLED_SHELL.into()))
         }
@@ -2851,9 +2776,6 @@ mod tests {
             Box::pin(std::future::ready(Some(PermissionScopes::single(
                 SHELL_COMMAND.into(),
             ))))
-        }
-        fn preflight_write_keys(&self, _: &ToolContext) -> Vec<LockKey> {
-            vec![LockKey::Local(self.tool.root.join("prepared"))]
         }
         fn mutation_targets(&self, _: &ToolContext) -> Vec<PathBuf> {
             vec![self.tool.root.join(SHELL_WRITTEN)]
@@ -3945,10 +3867,7 @@ mod tests {
             assert_eq!(card.root_call_id, SHELL_ROOT);
             assert_eq!(card.shell.as_ref().unwrap().command, SHELL_COMMAND);
             assert!(fixture.started.recv_async().await.unwrap());
-            let keys = [
-                LockKey::Local(fixture.root.path().join("prepared")),
-                LockKey::Local(fixture.root.path().join(SHELL_WRITTEN)),
-            ];
+            let keys = [fixture.root.path().join(SHELL_WRITTEN)];
             for key in &keys {
                 assert!(
                     futures_lite::future::poll_once(
@@ -4386,19 +4305,13 @@ mod tests {
         });
     }
 
-    #[test_case(true, false, false; "background_request")]
-    #[test_case(false, true, false; "remote_command")]
-    #[test_case(false, false, true; "promoted_while_queued")]
-    fn a_full_cap_never_holds_back_an_uncounted_shell(
-        background: bool,
-        remote: bool,
-        promoted: bool,
-    ) {
+    #[test_case(true, false; "background_request")]
+    #[test_case(false, true; "promoted_while_queued")]
+    fn a_full_cap_never_holds_back_an_uncounted_shell(background: bool, promoted: bool) {
         smol::block_on(async {
             let mut fixture =
                 ShellDispatchFixture::new(Some(DURATION_DEFAULT), Effect::Allow).await;
             fixture.background = background;
-            fixture.trace.remote.store(remote, Ordering::SeqCst);
             if promoted {
                 fixture.ctx.config.shell_foreground_limit_secs = 0;
             }
@@ -5282,8 +5195,7 @@ mod tests {
     #[test_case(&[2, 0, 3, 1]; "shuffled_order")]
     fn path_suggestions_keep_the_earliest_distinct_leaves(order: &[usize]) {
         const FILES: [&str; 4] = ["a.rs", "b.rs", "a.rs", "c.rs"];
-        let observations =
-            ResponseObservations::new(0).with_paths(PathBase::new(PATH_CWD, true, 1));
+        let observations = ResponseObservations::new(0).with_paths(PathBase::new(PATH_CWD, 1));
         let parent = observations.reserve(vec![0], BATCH_TOOL_NAME, &Value::Null);
         parent.expand();
         for &index in order {
@@ -5299,8 +5211,7 @@ mod tests {
         let patch = format!(
             "*** Begin Patch\n*** Delete File: {PATH_CWD}/z.rs\n*** Delete File: {PATH_CWD}/y.rs\n*** Delete File: {PATH_CWD}/x.rs\n*** End Patch"
         );
-        let observations =
-            ResponseObservations::new(0).with_paths(PathBase::new(PATH_CWD, true, 1));
+        let observations = ResponseObservations::new(0).with_paths(PathBase::new(PATH_CWD, 1));
         observations.reserve(vec![1], READ_TOOL, &read_input("a.rs"));
         observations.reserve(vec![0], PATCH_TOOL, &json!({"patchText": patch}));
         assert_eq!(relatives(&observations), ["z.rs", "y.rs"]);
@@ -7333,7 +7244,7 @@ mod tests {
             let mut ctx = crate::tools::test_support::stub_ctx(&AgentMode::Build);
             let changes = Arc::new(FakeChanges::guarding(
                 Arc::clone(&ctx.path_locks),
-                LockKey::Local(RECORDED_TARGET.into()),
+                RECORDED_TARGET.into(),
             ));
             ctx.changes = Some(changes.recorder(Path::new(RECORDED_ROOT)));
 

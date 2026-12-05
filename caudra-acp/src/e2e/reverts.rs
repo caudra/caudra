@@ -87,12 +87,12 @@ impl Stores {
 fn recording(stores: Stores, models: &Models) -> AcpParams {
     let mut params = params(SELECTED_SPEC, models);
     let resolve = Arc::clone(&params.runtime_resolver);
-    params.runtime_resolver = Arc::new(move |cwd, stored| {
+    params.runtime_resolver = Arc::new(move |cwd| {
         let stores = stores.clone();
         let factory: ChangeServiceFactory = Arc::new(move |dir: &Path| Some(stores.service(dir)));
         Ok(AcpRuntime {
             change_stores: ChangeStores::new(Some(factory)),
-            ..resolve(cwd, stored)?
+            ..resolve(cwd)?
         })
     });
     params

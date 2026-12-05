@@ -1783,7 +1783,6 @@ mod tests {
         AgentRequest, ErrorCode, RequestPermissionRequest, ToolCallId, ToolCallUpdate,
         ToolCallUpdateFields,
     };
-    use caudra_agent::headless::RemoteEnvironment;
     use caudra_agent::mcp::call::Elicitor;
     use caudra_agent::mentions::Mention;
     use caudra_agent::permissions::PermissionAnswer;
@@ -1827,7 +1826,6 @@ mod tests {
         META_INTERRUPTED, META_LEAVE_INTERRUPTED, META_MODEL, MODEL_NOT_A_SPEC, NO_DIRECTORY,
         STOP_WITHIN, StartOutcome, StartStep, close_session,
     };
-    use crate::mcp_servers::REMOTE_SESSION_SERVERS;
     use crate::outbound::{
         AskKind, BOUNDARY_METHOD, Frame, LOAD_ADMITTED_BYTES, REQUEST_REFUSED,
         REQUEST_RESOLVED_METHOD, Rendering,
@@ -1881,8 +1879,6 @@ mod tests {
     const END_MARKER: &str = "end of events";
     const RETIRED_TEXT: &str = "a run the boundary retired";
     const ANSWERED_ONCE: &str = "a prompt is answered exactly once";
-    const MCP_COMMAND: &str = "deploys-mcp";
-    const REMOTE_PLATFORM: &str = "linux";
     const STRUCTURED_CALL: &str = "structured-call";
     const STRUCTURED_TEXT: &str = "λ\n";
     const LINKED_FILE: &str = "notes.md";
@@ -4722,7 +4718,7 @@ mod tests {
     fn a_start_past_those_in_flight_is_asked_to_try_again_without_a_thread() {
         let mut test = TestServer::initialized();
         let params = Arc::get_mut(&mut test.server.params).expect("the server's own params");
-        params.runtime_resolver = Arc::new(|_, _| Err(NO_RUNTIME.into()));
+        params.runtime_resolver = Arc::new(|_| Err(NO_RUNTIME.into()));
         let held = HeldStarts::hold(params, |_, step| step == StartStep::Opening);
         let threads = Arc::new(AtomicUsize::new(0));
         let counting = Arc::clone(&threads);
@@ -4951,7 +4947,7 @@ mod tests {
         let params = Arc::get_mut(&mut test.server.params).expect("the server's own params");
         let stops = Arc::new(AtomicUsize::new(0));
         let counting = Arc::clone(&stops);
-        params.runtime_resolver = Arc::new(move |_, _| {
+        params.runtime_resolver = Arc::new(move |_| {
             Ok(AcpRuntime {
                 guard: Some(Box::new(CountingGuard(Arc::clone(&counting)))),
                 ..Default::default()
@@ -5088,40 +5084,40 @@ mod tests {
         assert_eq!(inputs.prompts(), 1, "the other session still takes prompts");
     }
 
-    /// A server whose new session failed past resolving a remote runtime that
-    /// `guard` guards, since its client asked for MCP servers there.
+    /// A server whose new session failed past resolving a runtime that `guard`
+    /// guards, since its directory is gone, and the refusal it answered with.
     fn failed_past_its_runtime(
         guard: impl Fn() -> Box<dyn AcpRuntimeGuard> + Send + Sync + 'static,
-    ) -> TestServer {
+    ) -> (TestServer, String) {
         let mut test = TestServer::initialized();
         let params = Arc::get_mut(&mut test.server.params).expect("the server's own params");
-        params.runtime_resolver = Arc::new(move |_, _| {
+        params.runtime_resolver = Arc::new(move |_| {
             Ok(AcpRuntime {
                 guard: Some(guard()),
-                remote_environment: Some(RemoteEnvironment {
-                    cwd: project_dir().into(),
-                    platform: REMOTE_PLATFORM.into(),
-                }),
                 ..Default::default()
             })
         });
-        let server = json!({"name": MCP_SERVER, "command": MCP_COMMAND, "args": [], "env": []});
+        let gone = Path::new(project_dir()).join(GONE_DIRECTORY);
         test.server.handle_message(request(
             PROMPT_ID,
             SESSION_NEW,
-            json!({"cwd": project_dir(), "mcpServers": [server]}),
+            json!({"cwd": gone, "mcpServers": []}),
         ));
         test.settle_next();
-        test
+        (
+            test,
+            format!("the directory {} {NO_DIRECTORY}", gone.display()),
+        )
     }
 
     #[test]
     fn a_start_that_fails_past_its_runtime_shuts_it_down_once() {
         let stops = Arc::new(AtomicUsize::new(0));
         let counted = Arc::clone(&stops);
-        let test = failed_past_its_runtime(move || Box::new(CountingGuard(Arc::clone(&counted))));
+        let (test, refusal) =
+            failed_past_its_runtime(move || Box::new(CountingGuard(Arc::clone(&counted))));
 
-        assert_eq!(test.next_message()["error"]["data"], REMOTE_SESSION_SERVERS);
+        assert_eq!(test.next_message()["error"]["data"], refusal);
         assert!(test.server.sessions.is_empty(), "the session is let go");
         assert_eq!(stops.load(Ordering::SeqCst), 1);
         assert!(test.server.failed.is_empty());
@@ -5129,9 +5125,9 @@ mod tests {
 
     #[test]
     fn a_failed_start_keeps_a_runtime_that_would_not_stop() {
-        let test = failed_past_its_runtime(|| Box::new(RefusingGuard));
+        let (test, refusal) = failed_past_its_runtime(|| Box::new(RefusingGuard));
 
-        assert_eq!(test.next_message()["error"]["data"], REMOTE_SESSION_SERVERS);
+        assert_eq!(test.next_message()["error"]["data"], refusal);
         let kept: Vec<&str> = test
             .server
             .failed

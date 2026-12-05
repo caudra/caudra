@@ -16,18 +16,17 @@ use caudra_config::ProfileToolPolicy;
 use caudra_config::{Feature, FeatureFlags};
 use caudra_providers::Message;
 use caudra_providers::{Model, ThinkingConfig};
-use caudra_workspace::PlanRef;
 use serde_json::json;
 use test_case::test_case;
 
-use caudra_agent::session::turn::{model_purpose, refreshed_environment, session_tool_filter};
+use caudra_agent::session::turn::{model_purpose, session_tool_filter};
 use caudra_agent::tools::DescriptionContext;
 use caudra_providers::ModelPurpose;
 
 use std::sync::Arc;
 
 use caudra_agent::session::ToolsPreviewSource;
-use caudra_agent::session::turn::{SessionCwd, is_automatic_input};
+use caudra_agent::session::turn::is_automatic_input;
 use caudra_agent::tools::{ToolAudience, ToolFilter, ToolRegistry};
 use caudra_agent::{AgentConfig, AgentInput};
 
@@ -41,33 +40,6 @@ const PREVIEW_OWNER: &str = "caudra";
 const PREVIEW_CONTRACT: &str = "preview-test";
 const PREVIEW_MCP_TOOL: &str = "preview.lookup";
 const PREVIEW_MCP_DESCRIPTION: &str = "Look up preview data";
-const PREVIEW_PLAN_REF: &str = "plan-preview";
-const OLD_DATE: &str = "2025-01-01";
-const CURRENT_DATE: &str = "2026-10-26";
-const REMOTE_PLATFORM: &str = "remote-platform";
-const LOCAL_PLATFORM: &str = "local-platform";
-const LOCAL_CWD: &str = "/host-project";
-
-#[test_case(false, LOCAL_CWD, LOCAL_PLATFORM; "local_environment")]
-#[test_case(true, PREVIEW_CWD, REMOTE_PLATFORM; "remote_identity_is_preserved")]
-fn compaction_refreshes_date_without_replacing_remote_identity(
-    remote: bool,
-    cwd: &str,
-    platform: &str,
-) {
-    let previous = Vars::new()
-        .set("{cwd}", PREVIEW_CWD)
-        .set("{platform}", REMOTE_PLATFORM)
-        .set("{date}", OLD_DATE);
-    let current = Vars::new()
-        .set("{cwd}", LOCAL_CWD)
-        .set("{platform}", LOCAL_PLATFORM)
-        .set("{date}", CURRENT_DATE);
-    let refreshed = refreshed_environment(&previous, current, SessionCwd::Follow, remote);
-    assert_eq!(refreshed.apply("{cwd}"), cwd);
-    assert_eq!(refreshed.apply("{platform}"), platform);
-    assert_eq!(refreshed.apply("{date}"), CURRENT_DATE);
-}
 
 pub(crate) fn tools_preview_source(
     config: AgentConfig,
@@ -98,11 +70,7 @@ fn tools_preview_uses_execution_policy_and_accounting(
     policy.overrides.insert(plan::NAME.into(), exposure);
     let source = tools_preview_source(AgentConfig::default(), policy);
     let model = Model::from_spec(PREVIEW_MODEL).unwrap();
-    for mode in [
-        AgentMode::Plan(PLAN_PATH.into()),
-        AgentMode::RemotePlan(PlanRef::new(PREVIEW_PLAN_REF).unwrap()),
-        AgentMode::Build,
-    ] {
+    for mode in [AgentMode::Plan(PLAN_PATH.into()), AgentMode::Build] {
         let snapshot = source.snapshot(
             &model,
             &model,
@@ -172,7 +140,6 @@ fn tools_preview_cannot_enable_ineligible_plan(mode: AgentMode, disabled: bool, 
 #[test_case(AgentMode::Build, ProfileToolExposure::Disabled, ContextMcpStatus::Disabled, Some(PROFILE_DISABLED); "profile_disables")]
 #[test_case(AgentMode::ReadOnly, ProfileToolExposure::Eager, ContextMcpStatus::Disabled, Some(MODE_DISABLED); "read_only_disables_eager")]
 #[test_case(AgentMode::Plan(PLAN_PATH.into()), ProfileToolExposure::Eager, ContextMcpStatus::Disabled, Some(MODE_DISABLED); "local_plan_disables_eager")]
-#[test_case(AgentMode::RemotePlan(PlanRef::new(PREVIEW_PLAN_REF).unwrap()), ProfileToolExposure::Eager, ContextMcpStatus::Disabled, Some(MODE_DISABLED); "remote_plan_disables_eager")]
 fn tools_preview_reports_mcp_without_declaring_it(
     mode: AgentMode,
     exposure: ProfileToolExposure,

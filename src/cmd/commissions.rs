@@ -23,8 +23,7 @@ use futures_lite::future::Boxed;
 use super::message::{SEPARATOR, local_time};
 use crate::cli::{Cli, CommissionAction, CommissionTarget};
 
-const LOCAL_ONLY: &str =
-    "commissions live on this machine's hub; drop --ephemeral and any remote Workcell selector";
+const LOCAL_ONLY: &str = "commissions live on this machine's hub; drop --ephemeral";
 const NO_COMMISSIONS: &str = "No commissions";
 const ARROW: &str = "→";
 const UNNAMED: &str = "an agent without a name";
@@ -45,7 +44,7 @@ const IN_SESSION: &str = "in session";
 const ENDED_LABEL: &str = "ended";
 
 pub fn run(action: CommissionAction, cli: &Cli) -> Result<()> {
-    if cli.workcell.is_set() || cli.ephemeral {
+    if cli.ephemeral {
         bail!(LOCAL_ONLY);
     }
     let state = StateDir::resolve().context("resolve data directory")?;

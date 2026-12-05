@@ -12,7 +12,6 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 
-use crate::remote_project_context::RemoteSkill;
 use arc_swap::{ArcSwap, ArcSwapOption};
 use caudra_config::ModelPolicy;
 use caudra_terminal_host::skill::SkillSource;
@@ -228,7 +227,6 @@ struct Scanned {
 pub struct SkillTool {
     /// Run again on every scan, so a skills directory created since is read.
     locate: Locate,
-    remote_skills: Option<Arc<[RemoteSkill]>>,
     /// Scanned on first use, not at registration: tools register before the
     /// config that decides whether the builtin skill exists. Kept until
     /// [`refresh`], so a list only changes when the disk is known to have.
@@ -240,22 +238,19 @@ impl SkillTool {
     /// ancestors, never from wherever this process runs.
     pub fn in_project(project: &Path) -> Self {
         let project = project.to_path_buf();
-        Self::new(move || skill_dirs(&project), None)
+        Self::new(move || skill_dirs(&project))
     }
 
-    fn new(
-        locate: impl Fn() -> Vec<SkillDirCandidate> + Send + Sync + 'static,
-        remote_skills: Option<Arc<[RemoteSkill]>>,
-    ) -> Self {
+    /// Only the user's own skills, for a registry bound to no project.
+    pub fn global() -> Self {
+        Self::new(global_skill_dirs)
+    }
+
+    fn new(locate: impl Fn() -> Vec<SkillDirCandidate> + Send + Sync + 'static) -> Self {
         Self {
             locate: Box::new(locate),
-            remote_skills,
             scanned: ArcSwapOption::empty(),
         }
-    }
-
-    pub fn remote(skills: &[RemoteSkill]) -> Self {
-        Self::new(global_skill_dirs, Some(skills.into()))
     }
 
     fn scanned(&self) -> Arc<Scanned> {
@@ -272,18 +267,7 @@ impl SkillTool {
     }
 
     fn catalog(&self, dirs: &[SkillDirCandidate]) -> SkillCatalog {
-        let mut found = discover(dirs, &installed_builtins());
-        for skill in self.remote_skills.iter().flat_map(|skills| skills.iter()) {
-            found.insert(
-                skill.name.clone(),
-                Skill {
-                    name: skill.name.clone(),
-                    description: skill.description.clone(),
-                    location: skill.source.source_label(),
-                    scope: SkillScope::Project,
-                },
-            );
-        }
+        let found = discover(dirs, &installed_builtins());
         SkillCatalog {
             description: format!("{DESCRIPTION}{}", skill_list(&found)),
             entries: found
@@ -354,7 +338,6 @@ pub fn load(registry: &ToolRegistry, name: &str, serve: &SkillServe) -> Result<S
         Some(tool) => SkillCall {
             name: name.into(),
             dirs: tool.dirs(),
-            remote_skills: tool.remote_skills.clone(),
         }
         .load(serve),
         None => load_from(name, &[], &installed_builtins(), serve),
@@ -390,7 +373,6 @@ impl Tool for SkillTool {
         Ok(Box::new(SkillCall {
             name: name.to_owned(),
             dirs: self.dirs(),
-            remote_skills: self.remote_skills.clone(),
         }))
     }
 }
@@ -398,7 +380,6 @@ impl Tool for SkillTool {
 struct SkillCall {
     name: String,
     dirs: Vec<SkillDirCandidate>,
-    remote_skills: Option<Arc<[RemoteSkill]>>,
 }
 
 impl ToolInvocation for SkillCall {
@@ -406,16 +387,8 @@ impl ToolInvocation for SkillCall {
         HeaderFuture::Ready(HeaderResult::plain(self.name.clone()))
     }
 
-    fn execute<'a>(mut self: Box<Self>, ctx: &'a ToolContext) -> ExecFuture<'a> {
+    fn execute<'a>(self: Box<Self>, ctx: &'a ToolContext) -> ExecFuture<'a> {
         Box::pin(async move {
-            if ctx.workspace_session.is_some() || ctx.remote_project_context.is_some() {
-                self.dirs.retain(|dir| dir.scope == SkillScope::User);
-                self.remote_skills = Some(
-                    ctx.remote_project_context
-                        .as_ref()
-                        .map_or_else(|| Arc::from([]), |context| Arc::from(context.skills())),
-                );
-            }
             let serve = SkillServe::of(ctx);
             match smol::unblock(move || self.load(&serve)).await {
                 Ok(skill) => ToolExecResult::from(Ok(ToolOutput::Skill(skill))),
@@ -430,26 +403,12 @@ impl SkillCall {
         self.load_with(&installed_builtins(), serve)
     }
 
-    /// A remote skill shadows the builtin of its name, pages included, just as
-    /// a skill file does.
     fn load_with(
         &self,
         builtins: &[Arc<BuiltinSkill>],
         serve: &SkillServe,
     ) -> Result<SkillOutput, ToolError> {
-        let remote = self.remote_skills.as_deref().unwrap_or_default();
-        if let Some(skill) = remote.iter().find(|skill| skill.name == self.name) {
-            return Ok(SkillOutput {
-                location: skill.source.source_label(),
-                body: skill.content.clone(),
-            });
-        }
-        let unshadowed: Vec<Arc<BuiltinSkill>> = builtins
-            .iter()
-            .filter(|builtin| remote.iter().all(|skill| skill.name != builtin.name))
-            .cloned()
-            .collect();
-        load_from(&self.name, &self.dirs, &unshadowed, serve)
+        load_from(&self.name, &self.dirs, builtins, serve)
     }
 }
 
@@ -712,11 +671,6 @@ fn project_ancestors(project: &Path) -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::remote_project_context::RemoteAssetIdentity;
-    use caudra_workspace::{
-        AuthenticatedPrincipalId, AuthorityIdentity, ProjectIdentity, ProjectKey, ResourceId,
-        ResourceRevision, SourceTrustAnchor, WorkspacePath,
-    };
     use test_case::test_case;
 
     const BUILTIN_NAME: &str = "caudra-plugin-dev";
@@ -724,11 +678,7 @@ mod tests {
     const HOST_SKILL_BODY: &str = "# Host\n\nRun host pane list.";
     const BUILTIN_BODY: &str = "how to write plugins";
     const BUILTIN_DESC: &str = "author plugins";
-    const SHARED_SKILL: &str = "isolation-shared";
-    const LOCAL_ONLY_SKILL: &str = "isolation-local-only";
     const LOCAL_BODY: &str = "local project canary";
-    const GLOBAL_BODY: &str = "global skill body";
-    const REMOTE_BODY: &str = "remote skill body";
     const PAGE_BODY: &str = "page at ";
     const PAGE_ADDRESS: &str = "/tools";
     const MISSING_PAGE: &str = "/missing";
@@ -761,98 +711,6 @@ mod tests {
         assert_eq!(skill.name, "host");
         assert_eq!(body, HOST_SKILL_BODY);
         assert!(reference.is_none());
-    }
-
-    fn remote_skill() -> RemoteSkill {
-        let authority = AuthorityIdentity::new(
-            SourceTrustAnchor::new("test-source").unwrap(),
-            "test-authority",
-            "test-workspace",
-            "test-generation",
-            "test-namespace",
-        )
-        .unwrap();
-        RemoteSkill {
-            source: RemoteAssetIdentity {
-                principal: AuthenticatedPrincipalId::new(authority.clone(), "test-user").unwrap(),
-                project: ProjectIdentity::new(
-                    authority.clone(),
-                    ProjectKey::new("test-project").unwrap(),
-                ),
-                authority,
-                path: WorkspacePath::new(".caudra/skills/isolation-shared/SKILL.md").unwrap(),
-                resource_id: ResourceId::new("skill-resource").unwrap(),
-                revision: ResourceRevision::new("skill-revision").unwrap(),
-            },
-            name: SHARED_SKILL.into(),
-            description: REMOTE_BODY.into(),
-            content: REMOTE_BODY.into(),
-        }
-    }
-
-    #[test_case(false; "global_without_remote_override")]
-    #[test_case(true; "remote_overrides_global")]
-    fn remote_catalog_never_falls_back_to_local_project(include_remote: bool) {
-        let project = tempfile::tempdir().unwrap();
-        let global = tempfile::tempdir().unwrap();
-        let project_dir = skill_dir(&project, SHARED_SKILL, LOCAL_BODY);
-        skill_dir(&project, LOCAL_ONLY_SKILL, LOCAL_BODY);
-        let mut global_dir = skill_dir(&global, SHARED_SKILL, GLOBAL_BODY);
-        global_dir.scope = SkillScope::User;
-        let embedded_dirs = vec![global_dir.clone(), project_dir];
-        let embedded = SkillTool::new(move || embedded_dirs.clone(), None);
-        let skills = if include_remote {
-            vec![remote_skill()]
-        } else {
-            vec![]
-        };
-        assert!(
-            SkillTool::remote(&skills)
-                .dirs()
-                .iter()
-                .all(|dir| dir.scope == SkillScope::User)
-        );
-        let remote = SkillTool::new(
-            move || vec![global_dir.clone()],
-            Some(skills.as_slice().into()),
-        );
-        let call = |tool: &SkillTool, name: &str| {
-            SkillCall {
-                name: name.into(),
-                dirs: tool.dirs(),
-                remote_skills: tool.remote_skills.clone(),
-            }
-            .load(&SkillServe::unrestricted())
-            .map(|skill| skill.model_text())
-        };
-        assert!(call(&embedded, SHARED_SKILL).unwrap().contains(LOCAL_BODY));
-        assert!(
-            call(&embedded, LOCAL_ONLY_SKILL)
-                .unwrap()
-                .contains(LOCAL_BODY)
-        );
-        let expected = if include_remote {
-            REMOTE_BODY
-        } else {
-            GLOBAL_BODY
-        };
-        let loaded = call(&remote, SHARED_SKILL).unwrap();
-        assert!(loaded.contains(expected));
-        assert!(!loaded.contains(LOCAL_BODY));
-        let error = call(&remote, LOCAL_ONLY_SKILL).unwrap_err().message;
-        assert!(error.starts_with(NOT_FOUND));
-        assert!(!error.contains(LOCAL_BODY));
-        assert!(
-            !remote
-                .scanned()
-                .catalog
-                .description
-                .contains(LOCAL_ONLY_SKILL)
-        );
-        assert!(!remote.scanned().catalog.description.contains(LOCAL_BODY));
-        if include_remote {
-            assert!(remote.scanned().catalog.description.contains(REMOTE_BODY));
-        }
     }
 
     fn selected(path: PathBuf) -> SkillDirCandidate {
@@ -928,24 +786,13 @@ mod tests {
         assert!(error.starts_with(NOT_FOUND), "{error}");
     }
 
-    #[test_case(false ; "skill_file")]
-    #[test_case(true ; "remote_skill")]
-    fn a_skill_that_shadows_the_parent_turns_off_its_pages(remote: bool) {
+    #[test]
+    fn a_skill_that_shadows_the_parent_turns_off_its_pages() {
         let temp = tempfile::tempdir().unwrap();
         let shadow = format!("---\nname: {BUILTIN_NAME}\n---\n{LOCAL_BODY}\n");
         let call = SkillCall {
             name: format!("{BUILTIN_NAME}{PAGE_ADDRESS}"),
-            dirs: if remote {
-                Vec::new()
-            } else {
-                vec![skill_dir(&temp, "ondisk", &shadow)]
-            },
-            remote_skills: remote.then(|| {
-                Arc::from([RemoteSkill {
-                    name: BUILTIN_NAME.into(),
-                    ..remote_skill()
-                }])
-            }),
+            dirs: vec![skill_dir(&temp, "ondisk", &shadow)],
         };
         let error = call
             .load_with(&[Arc::new(paged_skill())], &SkillServe::unrestricted())
@@ -1043,7 +890,7 @@ mod tests {
             "deploy",
             "---\ndescription: ship safely\n---\nbody\n",
         );
-        let tool = SkillTool::new(move || vec![root.clone()], None);
+        let tool = SkillTool::new(move || vec![root.clone()]);
 
         let first = tool.inventory();
         skill_dir(&temp, "later", "---\ndescription: added later\n---\nbody\n");
@@ -1104,7 +951,7 @@ mod tests {
                 }]
             }
         };
-        let tool = SkillTool::new(locate, None);
+        let tool = SkillTool::new(locate);
         assert!(tool.inventory().is_empty());
         let skill = root.join(LATE_SKILL);
         std::fs::create_dir_all(&skill).unwrap();
@@ -1274,7 +1121,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let mut root = skill_dir(&temp, "deploy", "---\ndescription: ship it\n---\nbody\n");
         root.scope = SkillScope::User;
-        let tool = SkillTool::new(move || vec![root.clone()], None);
+        let tool = SkillTool::new(move || vec![root.clone()]);
 
         let entry = &tool.inventory()[0];
         assert_eq!(entry.scope, SkillScope::User);

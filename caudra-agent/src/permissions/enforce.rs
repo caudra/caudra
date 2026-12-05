@@ -87,24 +87,13 @@ pub(super) fn active_plan_access(
     let [resource] = intent.resources.as_slice() else {
         return Err(ACTIVE_PLAN_INTENT_MISMATCH);
     };
-    let (kind, value, scope_target) = match target {
-        PlanTarget::Local(path) => {
-            let path = path.to_str().ok_or(ACTIVE_PLAN_INTENT_MISMATCH)?;
-            (PermissionResourceKind::File, Cow::Borrowed(path), path)
-        }
-        PlanTarget::Remote(reference) => (
-            PermissionResourceKind::Custom {
-                name: "local_document".into(),
-            },
-            Cow::Owned(format!("plan:{}", reference.as_str())),
-            reference.as_str(),
-        ),
-    };
-    if resource.kind != kind
-        || resource.value != value
+    let PlanTarget::Local(path) = target;
+    let path = path.to_str().ok_or(ACTIVE_PLAN_INTENT_MISMATCH)?;
+    if resource.kind != PermissionResourceKind::File
+        || resource.value != path
         || resource.access != Some(access.resource_access())
         || resource.attributes.get("operation").map(String::as_str) != Some(operation)
-        || intent.scopes.scopes != [format!("plan:{operation}:{scope_target}")]
+        || intent.scopes.scopes != [format!("plan:{operation}:{path}")]
     {
         return Err(ACTIVE_PLAN_INTENT_MISMATCH);
     }
@@ -211,7 +200,7 @@ pub enum UnaskedStanding {
     Asks,
     /// Nothing settles it, so enforcing it would ask.
     Unsettled,
-    /// The rules, the default or the remote policy refuse it.
+    /// The rules or the default refuse it.
     Denies(PermissionError),
 }
 
@@ -508,15 +497,9 @@ impl PermissionManager {
         context: &EvaluationContext,
         rules: &[PolicyRule],
     ) -> Result<CurrentPolicy, PermissionPolicyError> {
-        if self.configured().remote_policy_invalid {
-            return Err(PermissionPolicyError(
-                "remote permission policy is unavailable".into(),
-            ));
-        }
-        if self.remote_default_denies(&request.tool, request)
-            || rules
-                .iter()
-                .any(|policy| permission_rule_intersects_request(&policy.rule, request))
+        if rules
+            .iter()
+            .any(|policy| permission_rule_intersects_request(&policy.rule, request))
         {
             return Err(PermissionPolicyError(CURRENT_POLICY_DENIES_REQUEST.into()));
         }
@@ -1852,16 +1835,13 @@ pub(super) mod tests {
     use std::collections::BTreeMap;
 
     use crate::tools::native;
-    use crate::tools::native::memory::{self, LOCAL_MEMORY_RESOURCE};
     use crate::tools::native::plan::{self, PlanAccess, PlanTool};
     use crate::tools::registry::Tool;
     use crate::tools::test_support::stub_ctx;
     use crate::tools::{
-        CODE_TOOL_NAME, MEMORY_TOOL_NAME, PermissionIntent, PermissionScopes, SHELL_TOOL_NAME,
-        ToolAudience, ToolContext,
+        CODE_TOOL_NAME, PermissionIntent, PermissionScopes, SHELL_TOOL_NAME, ToolAudience,
+        ToolContext,
     };
-    use caudra_storage::id::SessionRef;
-    use caudra_storage::local_documents::LocalDocumentStore;
     use caudra_storage::plans::PlanFile;
     use caudra_storage::sessions::SessionDatabase;
     use serde_json::{Value, json};
@@ -1885,9 +1865,8 @@ pub(super) mod tests {
         enforce_plan_write_without_prompt, enforce_shell_without_prompt,
         enforce_tool_without_prompt, enforce_without_prompt, legacy_request, log_coverage,
         log_request, log_resource, make_config, mark_confined, mgr_with, pending_scope_enforcement,
-        pending_tool_enforcement, persistent_manager, project_read_request,
-        remote_permission_asset, shell_intent, shell_policy_rule, shell_prompt, shell_request,
-        workcell_shell_subject, workdir_grant,
+        pending_tool_enforcement, persistent_manager, project_read_request, shell_intent,
+        shell_policy_rule, shell_prompt, shell_request, workcell_shell_subject, workdir_grant,
     };
     use crate::permissions::{
         AutoNote, CONFINED_READ_ATTRIBUTE, CONFINED_READ_AUTHORITY, CONFINED_READ_VALUE,
@@ -1897,11 +1876,10 @@ pub(super) mod tests {
         PermissionMode, PermissionPolicyError, PermissionPresentation, PermissionRequest,
         PermissionResource, PermissionResourceAccess, PermissionResourceKind, PermissionRisk,
         PermissionRowGrant, PermissionRuleRecord, PermissionSubject, PromptReason,
-        RemotePermissionIdentity, ResourceCoverage, RevokedRuleScope, RuleOrigin,
-        SESSION_HISTORY_RESOURCE, ShellOpacity, StructuredPermissionDecision,
-        StructuredPermissionEffect, builtin_structured_rules, canonical_json,
-        canonical_json_sha256, filesystem_permission_resource, is_shell_tool, normalize_scope_path,
-        prompt_forcing_reason,
+        ResourceCoverage, RevokedRuleScope, RuleOrigin, SESSION_HISTORY_RESOURCE, ShellOpacity,
+        StructuredPermissionDecision, StructuredPermissionEffect, builtin_structured_rules,
+        canonical_json, canonical_json_sha256, filesystem_permission_resource, is_shell_tool,
+        normalize_scope_path, prompt_forcing_reason,
     };
     use crate::{AgentEvent, AgentMode};
     use caudra_config::{DefaultEffect, Effect, PermissionRule, PermissionsConfig, ToolKey};
@@ -1918,9 +1896,7 @@ pub(super) mod tests {
     const BUILTIN_PUSH_ASK: &str = "git push *";
     const PLAN_DOCUMENT: &str = "active-plan.md";
     const PLAN_CONTENT: &str = "The complete plan";
-    const LOCAL_MEMORY_SCOPE: &str = "local-memory:read:architecture.md";
     const HISTORY_PROJECT: &str = "/work/project";
-    const IMPOSTOR_PLUGIN: &str = "impostor";
     const PRIVILEGED_LINE: &str = "sudo cargo build";
     const WRAPPED_PUSH: &str = "env git push origin";
     const PUSH_PATTERN: &str = "git push *";
@@ -1954,40 +1930,23 @@ pub(super) mod tests {
         MissingAction,
     }
 
-    pub(in crate::permissions) async fn active_plan_fixture(
-        remote: bool,
-    ) -> (TempDir, ToolContext, PermissionIntent, Value) {
+    pub(in crate::permissions) async fn active_plan_fixture()
+    -> (TempDir, ToolContext, PermissionIntent, Value) {
         let builder = &mut Builder::new();
         #[cfg(unix)]
         builder.permissions(Permissions::from_mode(PRIVATE_DIRECTORY_MODE));
         let root = builder
             .tempdir_in(env::temp_dir().canonicalize().unwrap())
             .unwrap();
-        let mut ctx = if remote {
-            let (workspace, _) =
-                crate::stored_session::tests::remote_workspace(CONTROLLED_REQUEST, PLAN_CONTENT);
-            let session = SessionRef::generate();
-            let store = Arc::new(LocalDocumentStore::remote(
-                StateDir::from_path(root.path().join("state")),
-                workspace.binding(),
-            ));
-            let reference = store
-                .create_plan(workspace.binding().project().key(), session.as_str())
-                .unwrap();
-            let mut ctx = stub_ctx(&AgentMode::RemotePlan(reference));
-            ctx.workspace_session = Some(workspace);
-            ctx.local_documents = Some(store);
-            ctx.session_id = Some(session);
-            ctx
-        } else {
-            let path = root.path().join(PLAN_DOCUMENT);
-            PlanFile::new(path.clone())
-                .unwrap()
-                .write(PLAN_CONTENT)
-                .unwrap();
-            stub_ctx(&AgentMode::Plan(path))
-        };
-        ctx.host_cwd = Some(root.path().to_path_buf());
+        let path = root.path().join(PLAN_DOCUMENT);
+        PlanFile::new(path.clone())
+            .unwrap()
+            .write(PLAN_CONTENT)
+            .unwrap();
+        let mut ctx = stub_ctx(&AgentMode::Plan(path));
+        ctx.task_environment = ctx
+            .task_environment
+            .set(plan::CWD, root.path().to_str().unwrap());
         let input = json!({"action": "write", "content": PLAN_CONTENT});
         let intent = PlanTool
             .parse(&input)
@@ -2022,59 +1981,57 @@ pub(super) mod tests {
     #[test_case(DefaultEffect::Allow, Some(Effect::Ask); "ask_beats_default_allow")]
     fn active_plan_approval_preserves_policy(default: DefaultEffect, effect: Option<Effect>) {
         smol::block_on(async {
-            for remote in [false, true] {
-                let (_root, mut ctx, intent, input) = active_plan_fixture(remote).await;
-                let manager = mgr_with(
-                    PermissionsConfig {
-                        default,
-                        rules: effect
-                            .into_iter()
-                            .map(|effect| PermissionRule {
-                                tool: ToolKey::native(plan::NAME),
-                                scope: Some(intent.resources[0].value.clone()),
-                                effect,
-                            })
-                            .collect(),
-                        ..Default::default()
-                    },
-                    ctx.host_cwd.clone().unwrap(),
+            let (root, mut ctx, intent, input) = active_plan_fixture().await;
+            let manager = mgr_with(
+                PermissionsConfig {
+                    default,
+                    rules: effect
+                        .into_iter()
+                        .map(|effect| PermissionRule {
+                            tool: ToolKey::native(plan::NAME),
+                            scope: Some(intent.resources[0].value.clone()),
+                            effect,
+                        })
+                        .collect(),
+                    ..Default::default()
+                },
+                root.path().to_path_buf(),
+            );
+            let (events, receiver) = flume::unbounded();
+            ctx.event_tx = EventSender::new(events, 0);
+            ctx.answers = Some(Arc::default());
+            let mut enforcement = Box::pin(manager.enforce_active_plan(
+                &intent,
+                &input,
+                &ctx,
+                CONTROLLED_REQUEST,
+                None,
+            ));
+            if effect == Some(Effect::Ask) {
+                assert!(
+                    futures_lite::future::poll_once(&mut enforcement)
+                        .await
+                        .is_none()
                 );
-                let (events, receiver) = flume::unbounded();
-                ctx.event_tx = EventSender::new(events, 0);
-                ctx.answers = Some(Arc::default());
-                let mut enforcement = Box::pin(manager.enforce_active_plan(
-                    &intent,
-                    &input,
-                    &ctx,
-                    CONTROLLED_REQUEST,
-                    None,
+                assert!(matches!(
+                    receiver.try_recv().unwrap().event,
+                    AgentEvent::PermissionRequest(_)
                 ));
-                if effect == Some(Effect::Ask) {
-                    assert!(
-                        futures_lite::future::poll_once(&mut enforcement)
-                            .await
-                            .is_none()
-                    );
-                    assert!(matches!(
-                        receiver.try_recv().unwrap().event,
-                        AgentEvent::PermissionRequest(_)
-                    ));
-                    assert!(manager.answer(CONTROLLED_REQUEST, PermissionAnswer::Deny));
-                    assert!(enforcement.await.is_err());
-                } else if effect == Some(Effect::Deny) || default == DefaultEffect::Deny {
-                    let error = enforcement.await.unwrap_err();
-                    let expected = PermissionPolicyError(if effect == Some(Effect::Deny) {
-                        CURRENT_POLICY_DENIES_REQUEST.into()
-                    } else {
-                        CURRENT_DEFAULT_DENIES_REQUEST.into()
-                    })
-                    .to_string();
-                    assert_eq!(error.guidance.map(|guidance| guidance.text), Some(expected));
-                    assert!(receiver.is_empty());
+                assert!(manager.answer(CONTROLLED_REQUEST, PermissionAnswer::Deny));
+                assert!(enforcement.await.is_err());
+            } else if effect == Some(Effect::Deny) || default == DefaultEffect::Deny {
+                let error = enforcement.await.unwrap_err();
+                let expected = PermissionPolicyError(if effect == Some(Effect::Deny) {
+                    CURRENT_POLICY_DENIES_REQUEST.into()
                 } else {
-                    assert!(enforcement.await.is_ok());
-                    assert!(receiver.is_empty());
-                }
+                    CURRENT_DEFAULT_DENIES_REQUEST.into()
+                })
+                .to_string();
+                assert_eq!(error.guidance.map(|guidance| guidance.text), Some(expected));
+                assert!(receiver.is_empty());
+            } else {
+                assert!(enforcement.await.is_ok());
+                assert!(receiver.is_empty());
             }
         });
     }
@@ -2090,43 +2047,41 @@ pub(super) mod tests {
     #[test_case(PlanIntentMismatch::MissingAction; "missing_input_action")]
     fn active_plan_rejects_mismatched_intent(field: PlanIntentMismatch) {
         smol::block_on(async {
-            for remote in [false, true] {
-                let (_root, ctx, mut intent, mut input) = active_plan_fixture(remote).await;
-                match field {
-                    PlanIntentMismatch::Target => intent.resources[0].value.push_str(".other"),
-                    PlanIntentMismatch::Access => intent.resources[0].access = None,
-                    PlanIntentMismatch::Operation => {
-                        intent.resources[0]
-                            .attributes
-                            .insert("operation".into(), "read".into());
-                    }
-                    PlanIntentMismatch::Scope => intent.scopes.scopes.clear(),
-                    PlanIntentMismatch::Kind => {
-                        intent.resources[0].kind = PermissionResourceKind::Directory
-                    }
-                    PlanIntentMismatch::ExtraResource => {
-                        intent.resources.push(intent.resources[0].clone())
-                    }
-                    PlanIntentMismatch::MissingResource => intent.resources.clear(),
-                    PlanIntentMismatch::Action => input["action"] = json!("read"),
-                    PlanIntentMismatch::MissingAction => input = json!({}),
+            let (root, ctx, mut intent, mut input) = active_plan_fixture().await;
+            match field {
+                PlanIntentMismatch::Target => intent.resources[0].value.push_str(".other"),
+                PlanIntentMismatch::Access => intent.resources[0].access = None,
+                PlanIntentMismatch::Operation => {
+                    intent.resources[0]
+                        .attributes
+                        .insert("operation".into(), "read".into());
                 }
-                let manager = mgr_with(
-                    PermissionsConfig {
-                        default: DefaultEffect::Allow,
-                        ..Default::default()
-                    },
-                    ctx.host_cwd.clone().unwrap(),
-                );
-                let error = manager
-                    .enforce_active_plan(&intent, &input, &ctx, CONTROLLED_REQUEST, None)
-                    .await
-                    .unwrap_err();
-                assert_eq!(
-                    error.guidance.map(|guidance| guidance.text).as_deref(),
-                    Some(ACTIVE_PLAN_INTENT_MISMATCH)
-                );
+                PlanIntentMismatch::Scope => intent.scopes.scopes.clear(),
+                PlanIntentMismatch::Kind => {
+                    intent.resources[0].kind = PermissionResourceKind::Directory
+                }
+                PlanIntentMismatch::ExtraResource => {
+                    intent.resources.push(intent.resources[0].clone())
+                }
+                PlanIntentMismatch::MissingResource => intent.resources.clear(),
+                PlanIntentMismatch::Action => input["action"] = json!("read"),
+                PlanIntentMismatch::MissingAction => input = json!({}),
             }
+            let manager = mgr_with(
+                PermissionsConfig {
+                    default: DefaultEffect::Allow,
+                    ..Default::default()
+                },
+                root.path().to_path_buf(),
+            );
+            let error = manager
+                .enforce_active_plan(&intent, &input, &ctx, CONTROLLED_REQUEST, None)
+                .await
+                .unwrap_err();
+            assert_eq!(
+                error.guidance.map(|guidance| guidance.text).as_deref(),
+                Some(ACTIVE_PLAN_INTENT_MISMATCH)
+            );
         });
     }
 
@@ -2134,17 +2089,15 @@ pub(super) mod tests {
     #[test_case(false; "plan_containment")]
     fn active_plan_approval_preserves_prompt_flags(forced: bool) {
         smol::block_on(async {
-            for remote in [false, true] {
-                let (_root, ctx, mut intent, input) = active_plan_fixture(remote).await;
-                intent.scopes.force_prompt = forced;
-                intent.scopes.plan_scoped = !forced;
-                assert!(
-                    default_mgr()
-                        .enforce_active_plan(&intent, &input, &ctx, CONTROLLED_REQUEST, None)
-                        .await
-                        .is_err()
-                );
-            }
+            let (_root, ctx, mut intent, input) = active_plan_fixture().await;
+            intent.scopes.force_prompt = forced;
+            intent.scopes.plan_scoped = !forced;
+            assert!(
+                default_mgr()
+                    .enforce_active_plan(&intent, &input, &ctx, CONTROLLED_REQUEST, None)
+                    .await
+                    .is_err()
+            );
         });
     }
 
@@ -2152,20 +2105,18 @@ pub(super) mod tests {
     #[test_case(true; "subagent_audience")]
     fn active_plan_revalidates_execution_authority(subagent: bool) {
         smol::block_on(async {
-            for remote in [false, true] {
-                let (_root, mut ctx, intent, input) = active_plan_fixture(remote).await;
-                if subagent {
-                    ctx.audience = ToolAudience::GENERAL_SUB;
-                } else {
-                    ctx.mode = AgentMode::Build;
-                }
-                assert!(
-                    default_mgr()
-                        .enforce_active_plan(&intent, &input, &ctx, CONTROLLED_REQUEST, None)
-                        .await
-                        .is_err()
-                );
+            let (_root, mut ctx, intent, input) = active_plan_fixture().await;
+            if subagent {
+                ctx.audience = ToolAudience::GENERAL_SUB;
+            } else {
+                ctx.mode = AgentMode::Build;
             }
+            assert!(
+                default_mgr()
+                    .enforce_active_plan(&intent, &input, &ctx, CONTROLLED_REQUEST, None)
+                    .await
+                    .is_err()
+            );
         });
     }
 
@@ -2179,23 +2130,21 @@ pub(super) mod tests {
         refusal: Option<&str>,
     ) {
         smol::block_on(async {
-            for remote in [false, true] {
-                let (_root, mut ctx, mut intent, mut input) = active_plan_fixture(remote).await;
-                if access == PlanAccess::Read {
-                    (intent, input) = active_plan_read(&ctx).await;
-                }
-                ctx.plan = ctx.mode.plan_target();
-                ctx.mode = AgentMode::Build;
-                ctx.audience = audience;
-                let manager = mgr_with(PermissionsConfig::default(), ctx.host_cwd.clone().unwrap());
-                let guidance = manager
-                    .enforce_active_plan(&intent, &input, &ctx, CONTROLLED_REQUEST, None)
-                    .await
-                    .err()
-                    .and_then(|error| error.guidance)
-                    .map(|guidance| guidance.text);
-                assert_eq!(guidance.as_deref(), refusal);
+            let (root, mut ctx, mut intent, mut input) = active_plan_fixture().await;
+            if access == PlanAccess::Read {
+                (intent, input) = active_plan_read(&ctx).await;
             }
+            ctx.plan = ctx.mode.plan_target();
+            ctx.mode = AgentMode::Build;
+            ctx.audience = audience;
+            let manager = mgr_with(PermissionsConfig::default(), root.path().to_path_buf());
+            let guidance = manager
+                .enforce_active_plan(&intent, &input, &ctx, CONTROLLED_REQUEST, None)
+                .await
+                .err()
+                .and_then(|error| error.guidance)
+                .map(|guidance| guidance.text);
+            assert_eq!(guidance.as_deref(), refusal);
         });
     }
 
@@ -2203,41 +2152,39 @@ pub(super) mod tests {
     #[test_case(true; "legacy_scopes_do_not_gain_approval")]
     fn active_plan_name_does_not_grant_authority(legacy: bool) {
         smol::block_on(async {
-            for remote in [false, true] {
-                let (_root, ctx, intent, input) = active_plan_fixture(remote).await;
-                let manager = default_mgr();
-                let tool = ToolKey::native(plan::NAME);
-                let result = if legacy {
-                    manager
-                        .enforce(
-                            &tool,
-                            &intent.scopes,
-                            &input,
-                            &ctx.event_tx,
-                            None,
-                            CONTROLLED_REQUEST,
-                            &ctx.cancel,
-                            ctx.mode.plan_path(),
-                        )
-                        .await
-                } else {
-                    manager
-                        .enforce_with_intent(
-                            &tool,
-                            &intent,
-                            &input,
-                            &ctx.event_tx,
-                            None,
-                            CONTROLLED_REQUEST,
-                            &ctx.cancel,
-                            ctx.mode.plan_path(),
-                            None,
-                            true,
-                        )
-                        .await
-                };
-                assert!(result.is_err());
-            }
+            let (_root, ctx, intent, input) = active_plan_fixture().await;
+            let manager = default_mgr();
+            let tool = ToolKey::native(plan::NAME);
+            let result = if legacy {
+                manager
+                    .enforce(
+                        &tool,
+                        &intent.scopes,
+                        &input,
+                        &ctx.event_tx,
+                        None,
+                        CONTROLLED_REQUEST,
+                        &ctx.cancel,
+                        ctx.mode.plan_path(),
+                    )
+                    .await
+            } else {
+                manager
+                    .enforce_with_intent(
+                        &tool,
+                        &intent,
+                        &input,
+                        &ctx.event_tx,
+                        None,
+                        CONTROLLED_REQUEST,
+                        &ctx.cancel,
+                        ctx.mode.plan_path(),
+                        None,
+                        true,
+                    )
+                    .await
+            };
+            assert!(result.is_err());
         });
     }
 
@@ -2256,90 +2203,61 @@ pub(super) mod tests {
         forced: bool,
     ) {
         smol::block_on(async {
-            for remote in [false, true] {
-                let (_root, mut ctx, _, _) = active_plan_fixture(remote).await;
-                let (mut intent, input) = active_plan_read(&ctx).await;
-                intent.scopes.force_prompt = forced;
-                let manager = mgr_with(
-                    PermissionsConfig {
-                        default,
-                        rules: effect
-                            .into_iter()
-                            .map(|effect| PermissionRule {
-                                tool: ToolKey::native(plan::NAME),
-                                scope: Some(intent.resources[0].value.clone()),
-                                effect,
-                            })
-                            .collect(),
-                        ..Default::default()
-                    },
-                    ctx.host_cwd.clone().unwrap(),
-                );
-                let (events, receiver) = flume::unbounded();
-                ctx.event_tx = EventSender::new(events, 0);
-                let asks = forced || effect == Some(Effect::Ask);
-                ctx.answers = asks.then(Arc::default);
-                let mut enforcement = Box::pin(manager.enforce_active_plan(
-                    &intent,
-                    &input,
-                    &ctx,
-                    CONTROLLED_REQUEST,
-                    None,
-                ));
-                if asks {
-                    assert!(
-                        futures_lite::future::poll_once(&mut enforcement)
-                            .await
-                            .is_none()
-                    );
-                    assert!(matches!(
-                        receiver.try_recv().unwrap().event,
-                        AgentEvent::PermissionRequest(_)
-                    ));
-                    assert!(manager.answer(CONTROLLED_REQUEST, PermissionAnswer::Deny));
-                    assert!(enforcement.await.is_err());
-                } else if effect == Some(Effect::Deny) {
-                    assert_eq!(
-                        enforcement
-                            .await
-                            .unwrap_err()
-                            .guidance
-                            .map(|guidance| guidance.text),
-                        Some(
-                            PermissionPolicyError(CURRENT_POLICY_DENIES_REQUEST.into()).to_string()
-                        )
-                    );
-                    assert!(receiver.is_empty());
-                } else {
-                    assert!(enforcement.await.is_ok());
-                    assert!(receiver.is_empty());
-                }
-            }
-        });
-    }
-
-    /// The remote project's restrictive default ranks with a deny rule, ahead of
-    /// anything that covers a request, so it refuses the plan read as well.
-    #[test]
-    fn a_remote_restrictive_default_refuses_the_plan_read() {
-        smol::block_on(async {
-            let (_root, ctx, _, _) = active_plan_fixture(true).await;
-            let (intent, input) = active_plan_read(&ctx).await;
-            let manager = mgr_with(PermissionsConfig::default(), ctx.host_cwd.clone().unwrap());
-            manager
-                .configured
-                .write()
-                .unwrap()
-                .remote_restrictive_default = Some(DefaultEffect::Deny);
-            assert_eq!(
-                manager
-                    .enforce_active_plan(&intent, &input, &ctx, CONTROLLED_REQUEST, None)
-                    .await
-                    .unwrap_err()
-                    .guidance
-                    .map(|guidance| guidance.text),
-                Some(PermissionPolicyError(CURRENT_POLICY_DENIES_REQUEST.into()).to_string())
+            let (root, mut ctx, _, _) = active_plan_fixture().await;
+            let (mut intent, input) = active_plan_read(&ctx).await;
+            intent.scopes.force_prompt = forced;
+            let manager = mgr_with(
+                PermissionsConfig {
+                    default,
+                    rules: effect
+                        .into_iter()
+                        .map(|effect| PermissionRule {
+                            tool: ToolKey::native(plan::NAME),
+                            scope: Some(intent.resources[0].value.clone()),
+                            effect,
+                        })
+                        .collect(),
+                    ..Default::default()
+                },
+                root.path().to_path_buf(),
             );
+            let (events, receiver) = flume::unbounded();
+            ctx.event_tx = EventSender::new(events, 0);
+            let asks = forced || effect == Some(Effect::Ask);
+            ctx.answers = asks.then(Arc::default);
+            let mut enforcement = Box::pin(manager.enforce_active_plan(
+                &intent,
+                &input,
+                &ctx,
+                CONTROLLED_REQUEST,
+                None,
+            ));
+            if asks {
+                assert!(
+                    futures_lite::future::poll_once(&mut enforcement)
+                        .await
+                        .is_none()
+                );
+                assert!(matches!(
+                    receiver.try_recv().unwrap().event,
+                    AgentEvent::PermissionRequest(_)
+                ));
+                assert!(manager.answer(CONTROLLED_REQUEST, PermissionAnswer::Deny));
+                assert!(enforcement.await.is_err());
+            } else if effect == Some(Effect::Deny) {
+                assert_eq!(
+                    enforcement
+                        .await
+                        .unwrap_err()
+                        .guidance
+                        .map(|guidance| guidance.text),
+                    Some(PermissionPolicyError(CURRENT_POLICY_DENIES_REQUEST.into()).to_string())
+                );
+                assert!(receiver.is_empty());
+            } else {
+                assert!(enforcement.await.is_ok());
+                assert!(receiver.is_empty());
+            }
         });
     }
 
@@ -2692,59 +2610,6 @@ pub(super) mod tests {
         }
     }
 
-    /// Remote notes are named by an opaque resource no path rule reaches, so
-    /// the builtin rule is what lets browsing them go unasked. It covers the
-    /// memory tool reading and nothing else that presents the same resource.
-    #[test_case(caudra_native(memory::permission_contract()), PermissionExecutorKind::Native, PermissionResourceAccess::Read => vec![true] ; "memory_reads_are_covered")]
-    #[test_case(caudra_native(memory::permission_contract()), PermissionExecutorKind::Native, PermissionResourceAccess::Write => vec![false] ; "memory_changes_are_not")]
-    #[test_case(caudra_native(plan::permission_contract()), PermissionExecutorKind::Native, PermissionResourceAccess::Read => vec![false] ; "another_native_tool_is_not")]
-    #[test_case(
-        PermissionSubject::Lua {
-            plugin: IMPOSTOR_PLUGIN.into(),
-            tool: MEMORY_TOOL_NAME.into(),
-            contract: memory::permission_contract().into(),
-        },
-        PermissionExecutorKind::Lua,
-        PermissionResourceAccess::Read
-        => vec![false] ; "a_plugin_named_memory_is_not"
-    )]
-    fn the_builtin_memory_rule_covers_only_memory_reads(
-        subject: PermissionSubject,
-        executor: PermissionExecutorKind,
-        access: PermissionResourceAccess,
-    ) -> Vec<bool> {
-        let intent = PermissionIntent::new(
-            PermissionScopes::single(LOCAL_MEMORY_SCOPE.into()),
-            vec![PermissionResource {
-                kind: PermissionResourceKind::Custom {
-                    name: LOCAL_MEMORY_RESOURCE.into(),
-                },
-                value: LOCAL_MEMORY_SCOPE.into(),
-                access: Some(access),
-                protected: false,
-                requires_prompt: false,
-                attributes: BTreeMap::new(),
-            }],
-            PermissionRisk::Low,
-        );
-        let request = PermissionRequest::from_intent_with_identity(
-            CONTROLLED_REQUEST.into(),
-            ToolKey::native(MEMORY_TOOL_NAME),
-            &intent,
-            json!({}),
-            Path::new(SHELL_WORKDIR),
-            subject,
-            executor,
-        );
-
-        covered_flags(&coverage_with(
-            &default_mgr(),
-            &request,
-            false,
-            &builtin_structured_rules(),
-        ))
-    }
-
     /// Stored session history goes unasked only as the `code` tool, and only for the project the
     /// history module marked as the session's own.
     #[test_case(caudra_native(native::code::permission_contract()), true => vec![true] ; "this_projects_history_is_covered")]
@@ -2791,55 +2656,6 @@ pub(super) mod tests {
             false,
             &builtin_structured_rules(),
         ))
-    }
-
-    #[test]
-    fn a_local_confined_read_never_covers_a_remote_resource() {
-        let manager = default_mgr();
-        let asset = remote_permission_asset(
-            "revision",
-            "4444444444444444444444444444444444444444444444444444444444444444",
-            "unused",
-        );
-        let identity = RemotePermissionIdentity {
-            authority: asset.source.authority.clone(),
-            principal: asset.source.principal.clone(),
-            project: asset.source.project.clone(),
-        };
-        let intent = PermissionIntent::new(
-            crate::tools::PermissionScopes::single("remote read".into()),
-            vec![PermissionResource {
-                kind: PermissionResourceKind::RemoteFile {
-                    identity: identity.clone(),
-                },
-                value: "root\u{1f}file".into(),
-                access: Some(PermissionResourceAccess::Read),
-                protected: false,
-                requires_prompt: false,
-                attributes: BTreeMap::from([(
-                    CONFINED_READ_ATTRIBUTE.into(),
-                    CONFINED_READ_VALUE.into(),
-                )]),
-            }],
-            PermissionRisk::Low,
-        )
-        .with_authority(PermissionAuthorityProfile::RemoteResource);
-        let request = PermissionRequest::from_intent_with_identity(
-            "remote-confined".into(),
-            ToolKey::native("file_read"),
-            &intent,
-            serde_json::json!({}),
-            Path::new("/tmp"),
-            PermissionSubject::RemoteNative {
-                identity,
-                owner: "caudra".into(),
-                contract: "view-image/v1".into(),
-            },
-            PermissionExecutorKind::Native,
-        );
-
-        let coverage = coverage_with(&manager, &request, false, &builtin_structured_rules());
-        assert_eq!(covered_flags(&coverage), vec![false]);
     }
 
     /// Belt and braces. The shell tool never marks an opaque line, and an opaque
@@ -3416,7 +3232,6 @@ pub(super) mod tests {
         const SCRATCH_NOTE: &str = "note.md";
         const SIBLING_NOTE: &str = "caudra-scratch-sibling.md";
 
-        let _scratch_mode = crate::scratch::ScratchGuard::local();
         let project = tempfile::tempdir().unwrap();
         let manager = mgr_with(PermissionsConfig::default(), project.path().to_path_buf());
         let path = if inside {

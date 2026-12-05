@@ -5,13 +5,12 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::LazyLock;
 
 use caudra_storage::StateDir;
-use caudra_storage::id::SessionRef;
-use caudra_storage::local_documents::{LocalDocumentError, LocalDocumentStore};
+use caudra_storage::local_documents::LocalDocumentError;
 use caudra_storage::plans::{MAX_PLAN_BYTES, PlanFile, validate_content};
 use caudra_storage::private_file::PrivateFileError;
 use caudra_storage::projects::project_subdir;
 use caudra_storage::sessions::StoredPlanTarget;
-use caudra_workspace::{LocalDocumentRef, PlanRef, RecordScope, RecordedPath, WorkspaceSession};
+use caudra_workspace::{RecordScope, RecordedPath};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tracing::warn;
@@ -31,9 +30,6 @@ use crate::types::{TextOutput, ToolOutput};
 pub const NAME: &str = "plan";
 pub const DESCRIPTION: &str = "Read or replace this session's plan. Use action='read' to inspect it or action='write' with the complete content to save it. Any agent may read the plan; only the main agent may replace it. The target is supplied by the host; paths and references are not accepted. Saving does not approve the plan or switch modes.";
 pub const WRITE_RESULT_PREFIX: &str = "caudra_plan_write:";
-/// What a person is shown in place of a remote plan's reference, which means
-/// nothing to them: a session has one plan.
-pub const SESSION_PLAN_LABEL: &str = "this session's plan";
 pub const IMPLEMENT_VERB: &str = "Implement";
 pub const IMPLEMENT_PLAN_PREFIX: &str = "Implement the plan";
 const WRITE_RECEIPT: &str = "Active plan saved.";
@@ -41,8 +37,6 @@ const EMPTY_PLAN: &str = "empty";
 pub(crate) const WRITE_DENIED: &str =
     "only the main agent may replace the session plan, and not in read-only mode";
 const NO_TARGET: &str = "the plan tool requires a session plan";
-const REMOTE_REQUIRED: &str = "local document tools require a remote workspace session";
-const STORE_UNAVAILABLE: &str = "local document store is unavailable";
 const INVALID_TARGET: &str =
     "the active plan target is not a validated host workspace or owned plan path";
 pub(crate) const CWD: &str = "{cwd}";
@@ -76,15 +70,12 @@ impl PlanAccess {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PlanTarget {
     Local(PathBuf),
-    Remote(PlanRef),
 }
 
 impl From<&StoredPlanTarget> for PlanTarget {
     fn from(target: &StoredPlanTarget) -> Self {
-        match target {
-            StoredPlanTarget::LocalPath { path } => Self::Local(PathBuf::from(path)),
-            StoredPlanTarget::PlanRef { reference } => Self::Remote(reference.clone()),
-        }
+        let StoredPlanTarget::LocalPath { path } = target;
+        Self::Local(PathBuf::from(path))
     }
 }
 
@@ -115,18 +106,14 @@ impl PlanWriteResult {
 
 /// The line an implementation of the plan at `target` opens with, before the plan itself.
 pub fn implement_header(target: &PlanTarget) -> String {
-    match target {
-        PlanTarget::Local(path) => format!("{IMPLEMENT_PLAN_PREFIX} from `{}`.", path.display()),
-        PlanTarget::Remote(_) => format!("{IMPLEMENT_VERB} {SESSION_PLAN_LABEL}."),
-    }
+    let PlanTarget::Local(path) = target;
+    format!("{IMPLEMENT_PLAN_PREFIX} from `{}`.", path.display())
 }
 
 /// The plan `written` names as the session holds it now, so an edit saved to its file after the
 /// agent wrote it is what runs. A file that no longer reads keeps what the agent wrote.
 pub async fn held_plan(written: PlanWriteResult) -> PlanWriteResult {
-    let PlanTarget::Local(path) = written.target().clone() else {
-        return written;
-    };
+    let PlanTarget::Local(path) = written.target().clone();
     match smol::unblock(move || PlanFile::new(path)?.read()).await {
         Ok(content) if !content.trim().is_empty() => {
             PlanWriteResult::new(written.target().clone(), content)
@@ -143,14 +130,8 @@ pub fn parse_write_result(annotation: &str) -> Option<PlanWriteResult> {
     let result: PlanWriteResult =
         serde_json::from_str(annotation.strip_prefix(WRITE_RESULT_PREFIX)?).ok()?;
     validate_content(result.content()).ok()?;
-    match result.target() {
-        PlanTarget::Local(path) if !valid_absolute_path(path) => return None,
-        PlanTarget::Remote(reference) => {
-            PlanRef::new(reference.as_str().to_owned()).ok()?;
-        }
-        _ => {}
-    }
-    Some(result)
+    let PlanTarget::Local(path) = result.target();
+    valid_absolute_path(path).then_some(result)
 }
 
 pub struct PlanTool;
@@ -172,9 +153,6 @@ pub struct PlanAuthority<'a> {
     pub plan: Option<&'a PlanTarget>,
     pub host_cwd: &'a Path,
     pub audience: ToolAudience,
-    pub workspace: Option<&'a WorkspaceSession>,
-    pub local_documents: Option<&'a LocalDocumentStore>,
-    pub session_id: Option<&'a SessionRef>,
 }
 
 impl<'a> PlanAuthority<'a> {
@@ -184,9 +162,6 @@ impl<'a> PlanAuthority<'a> {
             plan: ctx.plan.as_ref(),
             host_cwd,
             audience: ctx.audience,
-            workspace: ctx.workspace_session.as_ref(),
-            local_documents: ctx.local_documents.as_deref(),
-            session_id: ctx.session_id.as_ref(),
         }
     }
 
@@ -207,24 +182,12 @@ impl<'a> PlanAuthority<'a> {
     }
 
     fn analyze_call(&self, call: &PlanCall) -> Result<PermissionIntent, ToolError> {
-        let target = self.verified(call.access())?;
-        let (kind, value, locator) = match target {
-            PlanTarget::Local(path) => {
-                let value = path.to_string_lossy().into_owned();
-                (PermissionResourceKind::File, value.clone(), value)
-            }
-            PlanTarget::Remote(reference) => (
-                PermissionResourceKind::Custom {
-                    name: "local_document".to_owned(),
-                },
-                format!("plan:{}", reference.as_str()),
-                reference.as_str().to_owned(),
-            ),
-        };
+        let PlanTarget::Local(path) = self.verified(call.access())?;
+        let value = path.to_string_lossy().into_owned();
         Ok(PermissionIntent::new(
-            PermissionScopes::single(format!("plan:{}:{locator}", call.operation())),
+            PermissionScopes::single(format!("plan:{}:{value}", call.operation())),
             vec![PermissionResource {
-                kind,
+                kind: PermissionResourceKind::File,
                 value,
                 access: Some(call.access().resource_access()),
                 protected: false,
@@ -247,7 +210,6 @@ impl<'a> PlanAuthority<'a> {
         let planning = self.mode.plan_target();
         match planning.as_ref().or(self.plan) {
             Some(PlanTarget::Local(path)) => self.local_target(path).map(PlanTarget::Local),
-            Some(PlanTarget::Remote(reference)) => Ok(PlanTarget::Remote(reference.clone())),
             None => Err(ToolError::new(ToolFailure::Denied, NO_TARGET)),
         }
     }
@@ -258,35 +220,10 @@ impl<'a> PlanAuthority<'a> {
     }
 
     fn read_target(&self, target: &PlanTarget) -> Result<String, ToolError> {
-        match target {
-            PlanTarget::Local(path) => PlanFile::new(path.clone())
-                .and_then(|file| file.read())
-                .map_err(storage_error),
-            PlanTarget::Remote(reference) => {
-                let store = self.remote_store()?;
-                store
-                    .read(
-                        store.project_key(),
-                        self.session_id.map(SessionRef::as_str),
-                        &LocalDocumentRef::Plan(reference.clone()),
-                    )
-                    .map(|document| document.content)
-                    .map_err(storage_error)
-            }
-        }
-    }
-
-    fn remote_store(&self) -> Result<&'a LocalDocumentStore, ToolError> {
-        let workspace = self
-            .workspace
-            .ok_or_else(|| ToolError::new(ToolFailure::Denied, REMOTE_REQUIRED))?;
-        let store = self
-            .local_documents
-            .ok_or_else(|| ToolError::new(ToolFailure::Denied, STORE_UNAVAILABLE))?;
-        store
-            .validate_binding(workspace.binding())
-            .map_err(storage_error)?;
-        Ok(store)
+        let PlanTarget::Local(path) = target;
+        PlanFile::new(path.clone())
+            .and_then(|file| file.read())
+            .map_err(storage_error)
     }
 }
 
@@ -395,9 +332,7 @@ impl ToolInvocation for PlanCall {
         if !self.is_write() {
             return None;
         }
-        let PlanTarget::Local(path) = write_target(ctx).ok()? else {
-            return None;
-        };
+        let PlanTarget::Local(path) = write_target(ctx).ok()?;
         if owned_plan_path(
             &path,
             &host_cwd(ctx),
@@ -454,11 +389,9 @@ fn resolve_target(ctx: &ToolContext, access: PlanAccess) -> Result<PlanTarget, T
 }
 
 fn host_cwd(ctx: &ToolContext) -> PathBuf {
-    let cwd = ctx
-        .host_cwd
-        .clone()
-        .unwrap_or_else(|| PathBuf::from(ctx.task_environment.apply(CWD).as_ref()));
-    cwd.components().collect()
+    PathBuf::from(ctx.task_environment.apply(CWD).as_ref())
+        .components()
+        .collect()
 }
 
 /// The plan file `path` names for a session working in `host_cwd` under `state`, as the plan
@@ -521,26 +454,11 @@ fn execute(call: PlanCall, ctx: &ToolContext) -> Result<ToolExecResult, ToolErro
         };
         return Ok(ToolExecResult::from(Ok(ToolOutput::Markdown(read))));
     };
-    let written_path = match &target {
-        PlanTarget::Local(path) => {
-            PlanFile::new(path.clone())
-                .and_then(|file| file.write(&content))
-                .map_err(storage_error)?;
-            Some(path.to_string_lossy().into_owned())
-        }
-        PlanTarget::Remote(reference) => {
-            let store = authority.remote_store()?;
-            store
-                .write(
-                    store.project_key(),
-                    ctx.session_id.as_ref().map(|session| session.as_str()),
-                    &LocalDocumentRef::Plan(reference.clone()),
-                    &content,
-                )
-                .map_err(storage_error)?;
-            None
-        }
-    };
+    let PlanTarget::Local(path) = &target;
+    PlanFile::new(path.clone())
+        .and_then(|file| file.write(&content))
+        .map_err(storage_error)?;
+    let written_path = Some(path.to_string_lossy().into_owned());
     let saved = PlanWriteResult::new(target, content);
     let state = saved.annotation().map_err(|error| error.to_string())?;
     Ok(ToolExecResult::from(Ok(ToolOutput::Markdown(TextOutput {
@@ -553,10 +471,6 @@ fn execute(call: PlanCall, ctx: &ToolContext) -> Result<ToolExecResult, ToolErro
 
 fn storage_error(error: LocalDocumentError) -> ToolError {
     let failure = match &error {
-        LocalDocumentError::WrongProject
-        | LocalDocumentError::SessionRequired
-        | LocalDocumentError::WrongOwner
-        | LocalDocumentError::Symlink => ToolFailure::Denied,
         LocalDocumentError::PrivateFile(error) => match error {
             PrivateFileError::UnsafePath
             | PrivateFileError::NotRegular
@@ -587,11 +501,9 @@ mod tests {
         DefaultEffect, Effect, FeatureFlags, PermissionRule, PermissionsConfig, ToolKey,
     };
     use caudra_storage::StateDir;
-    use caudra_storage::id::SessionRef;
-    use caudra_storage::local_documents::LocalDocumentStore;
     use caudra_storage::plans::{MAX_PLAN_BYTES, PlanFile};
     use caudra_storage::projects::project_subdir;
-    use caudra_workspace::{LocalDocumentRef, PlanRef, RecordScope};
+    use caudra_workspace::RecordScope;
     use futures_lite::future::poll_once;
     use serde_json::{Value, json};
     use tempfile::TempDir;
@@ -599,9 +511,8 @@ mod tests {
 
     use super::{
         CWD, EMPTY_PLAN, INVALID_TARGET, NAME, NO_TARGET, PLANS_DIR, PlanAccess, PlanAuthority,
-        PlanTarget, PlanTool, PlanWriteResult, STORE_UNAVAILABLE, WRITE_DENIED, WRITE_RECEIPT,
-        WRITE_RESULT_PREFIX, host_cwd, parse_write_result, permission_contract, verified_target,
-        write_target,
+        PlanTarget, PlanTool, PlanWriteResult, WRITE_DENIED, WRITE_RECEIPT, WRITE_RESULT_PREFIX,
+        host_cwd, parse_write_result, permission_contract, verified_target, write_target,
     };
     use crate::agent::tool_dispatch::{self, Emit, TOOL_DISABLED_SUFFIX};
     use crate::permissions::{
@@ -609,7 +520,7 @@ mod tests {
         PermissionManager, PermissionResourceAccess, PermissionResourceKind,
     };
     use crate::tools::native::batch::BatchTool;
-    use crate::tools::native::tests::{tempdir, workspace_for_principal};
+    use crate::tools::native::tests::tempdir;
     use crate::tools::registry::{
         ExecFuture, HeaderFuture, HeaderResult, ParseError, PermissionIntent, Tool, ToolEffect,
         ToolExecResult, ToolFailure, ToolInvocation, ToolSource,
@@ -622,10 +533,7 @@ mod tests {
     const CONTENT: &str = "# Plan\nDo the work.";
     const UPDATED: &str = "# Plan\nVerify the work.";
     const FILE_NAME: &str = "plan.md";
-    const PRINCIPAL: &str = "principal";
-    const OTHER_PRINCIPAL: &str = "other-principal";
     const ABSOLUTE_PLAN: &str = "/workspace/plan.md";
-    const REMOTE_PLAN: &str = "plan-current";
     const ENCODED_FIELDS: [&str; 2] = ["content", "target"];
     const LARGE_CONTENT_REPEATS: usize = 4096;
     const BATCH_ID: &str = "plan-batch";
@@ -636,9 +544,7 @@ mod tests {
 
     enum Session {
         Plan,
-        RemotePlan,
         Build,
-        RemoteBuild,
         Unbound,
         ReadOnly,
     }
@@ -656,9 +562,6 @@ mod tests {
             plan: ctx.plan.as_ref(),
             host_cwd: cwd,
             audience: ctx.audience,
-            workspace: ctx.workspace_session.as_ref(),
-            local_documents: ctx.local_documents.as_deref(),
-            session_id: ctx.session_id.as_ref(),
         }
     }
 
@@ -707,37 +610,30 @@ mod tests {
     #[test_case(DefaultEffect::Prompt; "default_prompt")]
     #[test_case(DefaultEffect::Deny; "default_deny")]
     fn a_dispatched_read_needs_no_answer(default: DefaultEffect) {
-        for remote_target in [false, true] {
-            let (root, mut ctx) = if remote_target {
-                remote()
-            } else {
-                let (root, ctx, _) = local();
-                (root, ctx)
-            };
-            crate::tools::native::register(&ctx.registry, FeatureFlags::all()).unwrap();
-            run(&ctx, json!({"action": "write", "content": CONTENT}))
-                .output
-                .unwrap();
-            ctx.permissions = Arc::new(PermissionManager::new_nonpersistent(
-                PermissionsConfig {
-                    default,
-                    ..Default::default()
-                },
-                root.path().to_path_buf(),
-                Arc::default(),
-            ));
-            let done = smol::block_on(tool_dispatch::run(
-                &ctx.registry,
-                None,
-                NAME.into(),
-                NAME,
-                &json!({"action": PlanAccess::Read.operation()}),
-                &ctx,
-                Emit::Silent,
-            ));
-            assert!(!done.is_error, "{}", done.output.as_text());
-            assert_eq!(done.output.as_text(), CONTENT);
-        }
+        let (root, mut ctx, _) = local();
+        crate::tools::native::register(&ctx.registry, FeatureFlags::all()).unwrap();
+        run(&ctx, json!({"action": "write", "content": CONTENT}))
+            .output
+            .unwrap();
+        ctx.permissions = Arc::new(PermissionManager::new_nonpersistent(
+            PermissionsConfig {
+                default,
+                ..Default::default()
+            },
+            root.path().to_path_buf(),
+            Arc::default(),
+        ));
+        let done = smol::block_on(tool_dispatch::run(
+            &ctx.registry,
+            None,
+            NAME.into(),
+            NAME,
+            &json!({"action": PlanAccess::Read.operation()}),
+            &ctx,
+            Emit::Silent,
+        ));
+        assert!(!done.is_error, "{}", done.output.as_text());
+        assert_eq!(done.output.as_text(), CONTENT);
     }
 
     fn prompted(events: &flume::Receiver<Envelope>) -> bool {
@@ -759,13 +655,8 @@ mod tests {
         rule: Option<Effect>,
         approval: Approval,
     ) {
-        for (session, answering) in [
-            (Session::Build, false),
-            (Session::Build, true),
-            (Session::RemoteBuild, false),
-            (Session::RemoteBuild, true),
-        ] {
-            let ((root, owner), mut ctx) = session_context(session, ToolAudience::MAIN);
+        for answering in [false, true] {
+            let ((root, owner), mut ctx) = session_context(Session::Build, ToolAudience::MAIN);
             crate::tools::native::register(&ctx.registry, FeatureFlags::all()).unwrap();
             ctx.permissions = Arc::new(PermissionManager::new_nonpersistent(
                 PermissionsConfig {
@@ -827,7 +718,6 @@ mod tests {
     /// default that denies everything never gets to answer.
     #[test_case(Session::Unbound, ToolAudience::MAIN, TOOL_DISABLED_SUFFIX; "unbound_main")]
     #[test_case(Session::Build, ToolAudience::GENERAL_SUB, WRITE_DENIED; "build_task")]
-    #[test_case(Session::RemoteBuild, ToolAudience::RESEARCH_SUB, WRITE_DENIED; "remote_build_task")]
     #[test_case(Session::ReadOnly, ToolAudience::GENERAL_SUB, WRITE_DENIED; "read_only_task")]
     fn a_dispatched_write_without_authority_is_refused_before_permissions(
         session: Session,
@@ -1011,50 +901,6 @@ mod tests {
         assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
     }
 
-    #[test_case(false; "read")]
-    #[test_case(true; "write")]
-    fn remote_authority_matches_preflight_without_changing_the_document(write: bool) {
-        let (root, ctx) = remote();
-        let input = if write {
-            json!({"action":"write", "content":CONTENT})
-        } else {
-            json!({"action":"read"})
-        };
-        let analyzed = analyze_with_parity(&ctx, root.path(), &input);
-        let reference = ctx.mode.plan_ref().unwrap();
-        assert_eq!(analyzed.resources.len(), 1);
-        assert_eq!(
-            analyzed.resources[0].kind,
-            PermissionResourceKind::Custom {
-                name: "local_document".to_owned()
-            }
-        );
-        assert_eq!(
-            analyzed.resources[0].value,
-            format!("plan:{}", reference.as_str())
-        );
-        assert_eq!(
-            analyzed.resources[0].access,
-            Some(if write {
-                PermissionResourceAccess::Write
-            } else {
-                PermissionResourceAccess::Read
-            })
-        );
-        let store = ctx.local_documents.as_ref().unwrap();
-        assert!(
-            store
-                .read(
-                    store.project_key(),
-                    ctx.session_id.as_ref().map(SessionRef::as_str),
-                    &LocalDocumentRef::Plan(reference.clone())
-                )
-                .unwrap()
-                .content
-                .is_empty()
-        );
-    }
-
     #[test_case(AgentMode::Build, ToolAudience::MAIN; "build")]
     #[test_case(AgentMode::ReadOnly, ToolAudience::MAIN; "read_only")]
     #[test_case(AgentMode::Plan(PathBuf::from(FILE_NAME)), ToolAudience::GENERAL_SUB; "task")]
@@ -1076,34 +922,11 @@ mod tests {
         assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
     }
 
-    #[test_case(true, false, false; "missing_workspace")]
-    #[test_case(false, true, false; "missing_store")]
-    #[test_case(false, false, true; "missing_session")]
-    fn authority_requires_complete_remote_ownership(workspace: bool, store: bool, session: bool) {
-        let (root, mut ctx) = remote();
-        if workspace {
-            ctx.workspace_session = None;
-        }
-        if store {
-            ctx.local_documents = None;
-        }
-        if session {
-            ctx.session_id = None;
-        }
-        let input = json!({"action":"write", "content":CONTENT});
-        let analyzed = authority(&ctx, root.path()).analyze(&input).unwrap_err();
-        let preflight =
-            smol::block_on(PlanTool.parse(&input).unwrap().preflight(&ctx)).unwrap_err();
-        assert_eq!(analyzed.failure, ToolFailure::Denied);
-        assert_eq!(analyzed.failure, preflight.failure);
-        assert_eq!(analyzed.message, preflight.message);
-    }
-
     #[test_case("relative"; "relative_cwd")]
     #[test_case("/workspace/../other"; "cwd_traversal")]
     fn authority_refuses_unvalidated_host_cwd(cwd: &str) {
         let (root, mut ctx, _) = local();
-        ctx.host_cwd = Some(PathBuf::from(cwd));
+        ctx.task_environment = ctx.task_environment.set(CWD, cwd);
         let input = json!({"action":"write", "content":CONTENT});
         let analyzed = authority(&ctx, Path::new(cwd)).analyze(&input).unwrap_err();
         let preflight =
@@ -1120,24 +943,6 @@ mod tests {
         let mut ctx = stub_ctx(&AgentMode::Plan(path.clone()));
         ctx.task_environment = ctx.task_environment.set(CWD, root.path().to_str().unwrap());
         (root, ctx, path)
-    }
-
-    fn remote() -> (TempDir, ToolContext) {
-        let root = tempdir();
-        let workspace = workspace_for_principal(PRINCIPAL);
-        let session = SessionRef::generate();
-        let store = Arc::new(LocalDocumentStore::remote(
-            StateDir::from_path(root.path().join("state")),
-            workspace.binding(),
-        ));
-        let plan = store
-            .create_plan(store.project_key(), session.as_str())
-            .unwrap();
-        let mut ctx = stub_ctx(&AgentMode::RemotePlan(plan));
-        ctx.session_id = Some(session);
-        ctx.workspace_session = Some(workspace);
-        ctx.local_documents = Some(store);
-        (root, ctx)
     }
 
     fn run(ctx: &ToolContext, input: Value) -> ToolExecResult {
@@ -1184,20 +989,17 @@ mod tests {
         session: Session,
         audience: ToolAudience,
     ) -> ((TempDir, ToolContext), ToolContext) {
-        let owner = match session {
-            Session::RemotePlan | Session::RemoteBuild => remote(),
-            Session::Plan | Session::Build | Session::Unbound | Session::ReadOnly => {
-                let (root, ctx, _) = local();
-                (root, ctx)
-            }
+        let owner = {
+            let (root, ctx, _) = local();
+            (root, ctx)
         };
         run(&owner.1, json!({"action":"write", "content":CONTENT}))
             .output
             .unwrap();
         let mut ctx = owner.1.clone();
         let (mode, plan) = match session {
-            Session::Plan | Session::RemotePlan => (ctx.mode.clone(), None),
-            Session::Build | Session::RemoteBuild => (AgentMode::Build, ctx.session_plan()),
+            Session::Plan => (ctx.mode.clone(), None),
+            Session::Build => (AgentMode::Build, ctx.session_plan()),
             Session::Unbound => (AgentMode::Build, None),
             Session::ReadOnly => (AgentMode::ReadOnly, ctx.session_plan()),
         };
@@ -1210,15 +1012,9 @@ mod tests {
     #[test_case(Session::Plan, ToolAudience::MAIN, None, None; "plan_main")]
     #[test_case(Session::Plan, ToolAudience::RESEARCH_SUB, None, Some(WRITE_DENIED); "plan_research")]
     #[test_case(Session::Plan, ToolAudience::GENERAL_SUB, None, Some(WRITE_DENIED); "plan_general")]
-    #[test_case(Session::RemotePlan, ToolAudience::MAIN, None, None; "remote_plan_main")]
-    #[test_case(Session::RemotePlan, ToolAudience::RESEARCH_SUB, None, Some(WRITE_DENIED); "remote_plan_research")]
-    #[test_case(Session::RemotePlan, ToolAudience::GENERAL_SUB, None, Some(WRITE_DENIED); "remote_plan_general")]
     #[test_case(Session::Build, ToolAudience::MAIN, None, None; "build_main")]
     #[test_case(Session::Build, ToolAudience::RESEARCH_SUB, None, Some(WRITE_DENIED); "build_research")]
     #[test_case(Session::Build, ToolAudience::GENERAL_SUB, None, Some(WRITE_DENIED); "build_general")]
-    #[test_case(Session::RemoteBuild, ToolAudience::MAIN, None, None; "remote_build_main")]
-    #[test_case(Session::RemoteBuild, ToolAudience::RESEARCH_SUB, None, Some(WRITE_DENIED); "remote_build_research")]
-    #[test_case(Session::RemoteBuild, ToolAudience::GENERAL_SUB, None, Some(WRITE_DENIED); "remote_build_general")]
     #[test_case(Session::Unbound, ToolAudience::MAIN, Some(NO_TARGET), Some(NO_TARGET); "unbound_main")]
     #[test_case(Session::Unbound, ToolAudience::RESEARCH_SUB, Some(NO_TARGET), Some(WRITE_DENIED); "unbound_research")]
     #[test_case(Session::Unbound, ToolAudience::GENERAL_SUB, Some(NO_TARGET), Some(WRITE_DENIED); "unbound_general")]
@@ -1318,42 +1114,6 @@ mod tests {
         assert_eq!(run(&ctx, read).output.unwrap_err(), INVALID_TARGET);
     }
 
-    #[test_case(false; "owning_session")]
-    #[test_case(true; "foreign_session")]
-    fn a_task_reads_a_remote_plan_as_its_parent_session(foreign: bool) {
-        let ((_root, owner), mut ctx) =
-            session_context(Session::RemotePlan, ToolAudience::GENERAL_SUB);
-        ctx.plan = owner.session_plan();
-        ctx.mode = AgentMode::ReadOnly;
-        if foreign {
-            ctx.session_id = Some(SessionRef::generate());
-        }
-        let result = run(&ctx, json!({"action":"read"}));
-        if foreign {
-            assert_eq!(result.failure, Some(ToolFailure::Denied));
-        } else {
-            assert_eq!(result.output.unwrap().as_text(), CONTENT);
-        }
-    }
-
-    /// Without a document store a read fails on the store, while a task's
-    /// write is refused before it gets that far.
-    #[test]
-    fn a_task_write_is_refused_before_storage() {
-        let (_root, mut ctx) = remote();
-        ctx.audience = ToolAudience::GENERAL_SUB;
-        ctx.local_documents = None;
-        for (input, message) in [
-            (json!({"action":"read"}), STORE_UNAVAILABLE),
-            (json!({"action":"write", "content":CONTENT}), WRITE_DENIED),
-        ] {
-            let preflight =
-                smol::block_on(PlanTool.parse(&input).unwrap().preflight(&ctx)).unwrap_err();
-            assert_eq!(preflight.message, message);
-            assert_eq!(run(&ctx, input).output.unwrap_err(), message);
-        }
-    }
-
     #[test_case(false, false; "absolute")]
     #[test_case(true, false; "legacy_relative")]
     #[test_case(false, true; "build_binding")]
@@ -1420,51 +1180,7 @@ mod tests {
         assert_eq!(reread.output.unwrap().as_text(), UPDATED);
     }
 
-    #[test]
-    fn remote_round_trip_uses_owned_state_not_workspace_recording() {
-        let (_root, ctx) = remote();
-        let call = PlanTool
-            .parse(&json!({"action":"write", "content":CONTENT}))
-            .unwrap();
-        assert!(call.record_scope(&ctx, Path::new("/")).is_none());
-        assert!(call.mutation_targets(&ctx).is_empty());
-        let intent = smol::block_on(call.preflight(&ctx)).unwrap().unwrap();
-        assert!(matches!(
-            intent.resources[0].kind,
-            PermissionResourceKind::Custom { .. }
-        ));
-        assert_eq!(
-            intent.resources[0].access,
-            Some(PermissionResourceAccess::Write)
-        );
-        let result = smol::block_on(call.execute(&ctx));
-        assert!(!result.is_error);
-        assert!(result.written_path.is_none());
-        assert!(result.annotation.is_none());
-        assert_eq!(result.model_output.as_deref(), Some(WRITE_RECEIPT));
-        let output = result.output.unwrap();
-        let restored: ToolOutput =
-            serde_json::from_value(serde_json::to_value(&output).unwrap()).unwrap();
-        let saved = restored.plan_write_result().unwrap();
-        let reference = ctx.mode.plan_ref().unwrap();
-        assert_eq!(saved.target(), &PlanTarget::Remote(reference.clone()));
-        assert_eq!(saved.content(), CONTENT);
-        let store = ctx.local_documents.as_ref().unwrap();
-        let document = store
-            .read(
-                store.project_key(),
-                ctx.session_id.as_ref().map(SessionRef::as_str),
-                &LocalDocumentRef::Plan(reference.clone()),
-            )
-            .unwrap();
-        assert_eq!(document.content, CONTENT);
-        let read = run(&ctx, json!({"action":"read"}));
-        assert!(read.annotation.is_none());
-        assert_eq!(read.output.unwrap().as_text(), CONTENT);
-    }
-
     #[test_case(PlanTarget::Local(PathBuf::from(ABSOLUTE_PLAN)); "local")]
-    #[test_case(PlanTarget::Remote(PlanRef::new(REMOTE_PLAN).unwrap()); "remote")]
     fn write_result_round_trips_without_a_revision(target: PlanTarget) {
         let written = PlanWriteResult::new(target, CONTENT.to_owned());
         let annotation = written.annotation().unwrap();
@@ -1478,42 +1194,6 @@ mod tests {
             .collect();
         assert_eq!(fields, BTreeSet::from(ENCODED_FIELDS));
         assert_eq!(parse_write_result(&annotation), Some(written));
-    }
-
-    #[test_case(false; "wrong_session")]
-    #[test_case(true; "wrong_binding")]
-    fn remote_owner_validation_is_a_typed_refusal(binding: bool) {
-        let (root, mut ctx) = remote();
-        if binding {
-            ctx.workspace_session = Some(workspace_for_principal(OTHER_PRINCIPAL));
-        } else {
-            ctx.session_id = Some(SessionRef::generate());
-        }
-        let call = PlanTool
-            .parse(&json!({"action":"write", "content":CONTENT}))
-            .unwrap();
-        assert_eq!(
-            authority(&ctx, root.path())
-                .verified_target()
-                .unwrap_err()
-                .failure,
-            ToolFailure::Denied
-        );
-        assert_eq!(
-            authority(&ctx, root.path())
-                .analyze(&json!({"action":"write", "content":CONTENT}))
-                .unwrap_err()
-                .failure,
-            ToolFailure::Denied
-        );
-        assert_eq!(
-            smol::block_on(call.preflight(&ctx)).unwrap_err().failure,
-            ToolFailure::Denied
-        );
-        assert_eq!(
-            smol::block_on(call.execute(&ctx)).failure,
-            Some(ToolFailure::Denied)
-        );
     }
 
     #[test_case(false; "plan_mode")]
@@ -1567,15 +1247,9 @@ mod tests {
         assert_eq!(result.failure, Some(ToolFailure::InvalidInput));
     }
 
-    #[test_case(false; "local")]
-    #[test_case(true; "remote")]
-    fn large_plan_results_reach_the_model_without_state_or_annotations(remote_target: bool) {
-        let (_root, mut ctx) = if remote_target {
-            remote()
-        } else {
-            let (root, ctx, _) = local();
-            (root, ctx)
-        };
+    #[test]
+    fn large_plan_results_reach_the_model_without_state_or_annotations() {
+        let (_root, mut ctx, _) = local();
         let content = CONTENT.repeat(LARGE_CONTENT_REPEATS);
         let result = run(&ctx, json!({"action":"write", "content":content}));
         assert_eq!(result.model_output.as_deref(), Some(WRITE_RECEIPT));

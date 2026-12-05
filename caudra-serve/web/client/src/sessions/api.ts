@@ -136,11 +136,9 @@ export interface SessionSearch {
   indexing: boolean
 }
 
-/** Where the server has a saved session working, and whether that is a
- * remote workspace, which no worktree removal moves. */
+/** Where the server has a saved session working. */
 export interface SessionDirectory {
   cwd: string
-  remote: boolean
 }
 
 export interface SessionsApi {

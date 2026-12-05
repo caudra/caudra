@@ -703,27 +703,6 @@ fn pairing_commands_keep_the_invitation_out_of_history_and_chat(invitation: &str
     assert!(app.state.session.messages().is_empty());
 }
 
-#[test]
-fn remote_control_needs_direct_remote_workcell() {
-    let mut app = test_app();
-    app.state.session = Arc::new(AppSession::new_with_workspace(
-        "test",
-        ".",
-        remote_binding(),
-    ));
-    app.features = FeatureFlags::NONE;
-
-    assert!(app.execute_command(cmd("/remote"), 0).is_empty());
-    let expected = FeatureDisabled(Feature::RemoteWorkcell).to_string();
-    assert_eq!(app.status_bar.flash_text(), Some(expected.as_str()));
-
-    app.features = FeatureFlags::NONE.with(Feature::RemoteWorkcell);
-    assert!(matches!(
-        app.execute_command(cmd("/remote"), 0).as_slice(),
-        [Action::RemoteControl(_)]
-    ));
-}
-
 const OVERLAY_BLOCKED_KEYS: &[KeyEvent] = &[
     kb::EXIT.to_key_event(),
     kb::SCROLL_HALF_UP.to_key_event(),

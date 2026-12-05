@@ -77,7 +77,6 @@ fn opened() -> (App, Buffer) {
                     command: COMMAND.into(),
                     command_truncated: false,
                     workdir: WORKDIR.into(),
-                    remote: Some(false),
                     timeout_ms: None,
                     created_at_ms: STARTED_MS,
                     finished_at_ms: Some(FINISHED_MS),

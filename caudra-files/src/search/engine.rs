@@ -18,7 +18,6 @@ use grep_matcher::Matcher;
 use grep_regex::{RegexMatcher, RegexMatcherBuilder};
 use grep_searcher::{BinaryDetection, Searcher, SearcherBuilder, Sink, SinkMatch};
 
-use crate::fs::backend::ResourceEntry;
 use crate::fs::backend::WorkbenchPath;
 use crate::fs::confined::Root;
 use crate::fs::tree::GIT_DIR;
@@ -45,7 +44,6 @@ pub struct Query {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Hit {
     pub path: WorkbenchPath,
-    pub resource: Option<ResourceEntry>,
     pub line: u64,
     pub text: String,
     /// Char range of the match inside `text`, already clamped to the part of
@@ -292,8 +290,7 @@ impl HitSink<'_> {
         });
         let (text, range) = clamp(text, range);
         Some(Hit {
-            path: WorkbenchPath::Local(self.path.to_path_buf()),
-            resource: None,
+            path: WorkbenchPath(self.path.to_path_buf()),
             line,
             text,
             range,

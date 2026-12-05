@@ -12,7 +12,6 @@
 use crate::AnswerBroker;
 use std::future::Future;
 use std::mem;
-use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
@@ -26,9 +25,8 @@ use caudra_providers::provider::Provider;
 use caudra_providers::{Message, RequestOptions, Timeouts, ToolNameAliases};
 use caudra_storage::history_search::HistoryStream;
 use caudra_storage::id::SessionRef;
-use caudra_storage::local_documents::LocalDocumentStore;
+
 use caudra_storage::tool_outputs::ToolOutputStore;
-use caudra_workspace::WorkspaceSession;
 use jsonschema::Validator;
 use serde_json::Value;
 use tracing::info;
@@ -432,11 +430,7 @@ fn clamp_mode(
     ceiling: &AgentMode,
 ) -> Option<SubagentTaskMode> {
     match (task.is_continuation(), requested, ceiling) {
-        (
-            false,
-            Some(SubagentTaskMode::Build),
-            AgentMode::ReadOnly | AgentMode::Plan(_) | AgentMode::RemotePlan(_),
-        ) => {
+        (false, Some(SubagentTaskMode::Build), AgentMode::ReadOnly | AgentMode::Plan(_)) => {
             info!(ceiling = ?ceiling, "build task clamped to plan under a read-only parent");
             Some(SubagentTaskMode::Plan)
         }
@@ -652,12 +646,6 @@ pub struct TaskHostContext {
     pub tool_output_lines: ToolOutputLines,
     pub session_id: Option<SessionRef>,
     pub secrets: Option<SessionSecrets>,
-    pub workspace_session: Option<WorkspaceSession>,
-    pub remote_project_context: Option<Arc<crate::remote_project_context::RemoteProjectContext>>,
-    /// The directory Caudra itself runs in. Set only in a remote Workcell
-    /// session, where `{cwd}` names a path on the remote host and this one does not.
-    pub host_cwd: Option<PathBuf>,
-    pub local_documents: Option<Arc<LocalDocumentStore>>,
     pub task_environment: Vars,
     pub loaded_instructions: LoadedInstructions,
     /// Read when each task starts; its answer caps that task.
@@ -724,10 +712,6 @@ impl TaskHostContext {
             tool_output_lines: params.tool_output_lines,
             session_id: params.session_id.clone(),
             secrets: params.secrets.clone(),
-            workspace_session: params.workspace_session.clone(),
-            remote_project_context: params.remote_project_context.clone(),
-            host_cwd: params.host_cwd.clone(),
-            local_documents: params.local_documents.clone(),
             task_environment: params.task_environment.clone(),
             loaded_instructions: extras.loaded_instructions,
             mode,
@@ -771,10 +755,6 @@ impl TaskHostContext {
             tool_output_lines: ctx.tool_output_lines,
             session_id: ctx.session_id.clone(),
             secrets: ctx.secrets.clone(),
-            workspace_session: ctx.workspace_session.clone(),
-            remote_project_context: ctx.remote_project_context.clone(),
-            host_cwd: ctx.host_cwd.clone(),
-            local_documents: ctx.local_documents.clone(),
             task_environment: ctx.task_environment.clone(),
             loaded_instructions: ctx.loaded_instructions.clone(),
             mode,
@@ -844,10 +824,6 @@ impl TaskHostContext {
             plan: self.plan.clone(),
             session_id: self.session_id.clone(),
             secrets: self.secrets.clone(),
-            workspace_session: self.workspace_session.clone(),
-            remote_project_context: self.remote_project_context.clone(),
-            host_cwd: self.host_cwd.clone(),
-            local_documents: self.local_documents.clone(),
             task_environment: self.task_environment.clone(),
             context_publisher: self.context_publisher.clone(),
             tool_output_store: self.tool_output_store.clone(),

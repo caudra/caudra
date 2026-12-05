@@ -1081,7 +1081,7 @@ mod tests {
     }
 
     fn idle_params() -> AcpParams {
-        let runtime_resolver: AcpRuntimeResolver = Arc::new(|_, _| Ok(AcpRuntime::default()));
+        let runtime_resolver: AcpRuntimeResolver = Arc::new(|_| Ok(AcpRuntime::default()));
         AcpParams {
             model: Model::from_spec(MODEL_SPEC).unwrap(),
             timeouts: Timeouts::default(),

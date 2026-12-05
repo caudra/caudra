@@ -384,8 +384,7 @@ pub struct CommandPalette {
     /// What the last asynchronous answer offered, and for which ask.
     answered: Option<(PaletteAsk, Vec<SourceValue>)>,
     asking: AsyncAsk<PaletteAsk, Vec<SourceValue>>,
-    /// Where relative paths are read from: `None` for a remote workspace,
-    /// whose directories this machine cannot list.
+    /// Where relative paths are read from, once the app has set it.
     working_directory: Option<PathBuf>,
     home: Option<PathBuf>,
     cycle: Option<Cycle>,
@@ -502,11 +501,10 @@ impl CommandPalette {
         self.reindex();
     }
 
-    /// Where a typed relative path starts, or `None` when the session works
-    /// somewhere this machine cannot list.
-    pub(crate) fn set_working_directory(&mut self, directory: Option<&Path>) {
-        if self.working_directory.as_deref() != directory {
-            self.working_directory = directory.map(Path::to_path_buf);
+    /// Where a typed relative path starts.
+    pub(crate) fn set_working_directory(&mut self, directory: &Path) {
+        if self.working_directory.as_deref() != Some(directory) {
+            self.working_directory = Some(directory.to_path_buf());
         }
     }
 
@@ -1984,13 +1982,6 @@ mod tests {
             disabled_feature(name, FeatureFlags::NONE.with(feature)),
             None
         );
-    }
-
-    #[test_case(FeatureFlags::NONE => false; "neither")]
-    #[test_case(FeatureFlags::NONE.with(Feature::RemoteWorkcell) => true; "direct_remote")]
-    fn remote_follows_its_experiment(features: FeatureFlags) -> bool {
-        const REMOTE: &str = "/remote";
-        synced_with(REMOTE, features).resolve(REMOTE).is_some()
     }
 
     #[test_case("/memory"; "memory")]

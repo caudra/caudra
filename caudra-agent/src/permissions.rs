@@ -1,6 +1,4 @@
 #[cfg(test)]
-use caudra_config::DefaultEffect;
-#[cfg(test)]
 use caudra_storage::StateDir;
 
 mod command_arity;
@@ -31,12 +29,11 @@ pub use structured::{
     PermissionRequest, PermissionResource, PermissionResourceAccess, PermissionResourceConstraint,
     PermissionResourceKind, PermissionResourcePresentation, PermissionResourceSelector,
     PermissionRisk, PermissionRowGrant, PermissionRuleOption, PermissionRuleRecord,
-    PermissionSubject, PolicyRule, PromptReason, READ_ONLY_MCP_TOOL_OPTION,
-    RemotePermissionIdentity, ResourceCoverage, ResourceStanding, RuleOrigin,
-    SESSION_HISTORY_READS_OPTION, SESSION_HISTORY_RESOURCE, ScriptLanguage, SelectedInputError,
-    SelectedPermissionArgument, ShellOpacity, StructuredPermissionDecision,
-    StructuredPermissionEffect, StructuredPermissionRule, UnknownShellOpacity,
-    argument_constraint_matches, canonical_json, canonical_json_sha256,
+    PermissionSubject, PolicyRule, PromptReason, READ_ONLY_MCP_TOOL_OPTION, ResourceCoverage,
+    ResourceStanding, RuleOrigin, SESSION_HISTORY_READS_OPTION, SESSION_HISTORY_RESOURCE,
+    ScriptLanguage, SelectedInputError, SelectedPermissionArgument, ShellOpacity,
+    StructuredPermissionDecision, StructuredPermissionEffect, StructuredPermissionRule,
+    UnknownShellOpacity, argument_constraint_matches, canonical_json, canonical_json_sha256,
     escape_json_pointer_segment, evaluate_structured_permission_rules,
     filesystem_permission_resource, json_pointer, mcp_permission_intent,
     permission_rule_covers_request, permission_rule_covers_resource,

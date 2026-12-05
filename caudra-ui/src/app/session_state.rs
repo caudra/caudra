@@ -87,13 +87,6 @@ impl SessionState {
         let mut warnings = Vec::new();
 
         let mut plan = match &session.meta.plan_target {
-            Some(StoredPlanTarget::PlanRef { reference }) => {
-                if session.meta.plan_written {
-                    PlanState::RemoteReady(reference.clone())
-                } else {
-                    PlanState::RemoteDrafting(reference.clone())
-                }
-            }
             Some(StoredPlanTarget::LocalPath { path }) if Path::new(path).exists() => {
                 if session.meta.plan_written {
                     PlanState::Ready(PathBuf::from(path))
@@ -216,7 +209,6 @@ mod tests {
     use caudra_storage::sessions::SessionActivity;
     use caudra_storage::thinking::StoredThinking;
     use caudra_storage::usage_ledger::LedgerPurpose;
-    use caudra_workspace::PlanRef;
     use std::collections::HashMap;
     use test_case::test_case;
 
@@ -243,7 +235,6 @@ mod tests {
     const FIXTURE_REASONS: &str = "the fixture must be a model that cannot reason";
     const BOUND_PLAN_FILE: &str = "bound-plan.md";
     const BOUND_PLAN_TEXT: &str = "# Bound plan";
-    const BOUND_PLAN_REF: &str = "plan-bound";
 
     fn resumed(session: AppSession, model: &Model) -> SessionState {
         let tmp = tempfile::tempdir().unwrap();
@@ -433,32 +424,22 @@ mod tests {
 
     /// A session keeps its plan through Implement, so one saved in Build
     /// comes back bound to the same plan, drafting or ready as stored.
-    #[test_case(false, false; "local_drafting")]
-    #[test_case(false, true; "local_ready")]
-    #[test_case(true, false; "remote_drafting")]
-    #[test_case(true, true; "remote_ready")]
-    fn a_build_session_restores_its_plan(remote: bool, written: bool) {
+    #[test_case(false; "drafting")]
+    #[test_case(true; "ready")]
+    fn a_build_session_restores_its_plan(written: bool) {
         let tmp = tempfile::tempdir().unwrap();
         let storage = StateDir::from_path(tmp.path().to_path_buf());
         let path = tmp.path().join(BOUND_PLAN_FILE);
         std::fs::write(&path, BOUND_PLAN_TEXT).unwrap();
-        let reference = PlanRef::new(BOUND_PLAN_REF).unwrap();
         let mut session = make_plan_session(Some(StoredMode::Build), None);
-        session.meta.plan_target = Some(if remote {
-            StoredPlanTarget::PlanRef {
-                reference: reference.clone(),
-            }
-        } else {
-            StoredPlanTarget::LocalPath {
-                path: path.to_string_lossy().into_owned(),
-            }
+        session.meta.plan_target = Some(StoredPlanTarget::LocalPath {
+            path: path.to_string_lossy().into_owned(),
         });
         session.meta.plan_written = written;
-        let expected = match (remote, written) {
-            (false, false) => PlanState::Drafting(path),
-            (false, true) => PlanState::Ready(path),
-            (true, false) => PlanState::RemoteDrafting(reference),
-            (true, true) => PlanState::RemoteReady(reference),
+        let expected = if written {
+            PlanState::Ready(path)
+        } else {
+            PlanState::Drafting(path)
         };
 
         let state = SessionState::from_session(

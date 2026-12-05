@@ -359,8 +359,7 @@ mod tests {
     };
     use crate::permissions::{
         AutopilotNote, ComposedRow, PermissionAnswer, PermissionError, PermissionLifetime,
-        PermissionManager, PermissionMode, PermissionRequest, PermissionRowGrant,
-        PermissionRuleRecord,
+        PermissionManager, PermissionRequest, PermissionRowGrant, PermissionRuleRecord,
     };
     use crate::types::Answerer;
     use crate::{AgentEvent, CancelToken, Envelope, EventSender};
@@ -1011,9 +1010,8 @@ mod tests {
         });
     }
 
-    #[test_case(false; "once_remote_invalidated")]
-    #[test_case(true; "remembered_revoked")]
-    fn approval_is_revalidated_before_execution(revoke: bool) {
+    #[test]
+    fn approval_is_revalidated_before_execution() {
         smol::block_on(async {
             let manager = default_mgr();
             let scopes = crate::tools::PermissionScopes::single(FIRST_COMMAND.into());
@@ -1028,20 +1026,9 @@ mod tests {
                     .is_none()
             );
             received.try_recv().unwrap();
-            assert!(manager.answer(
-                CONTROLLED_REQUEST,
-                if revoke {
-                    PermissionAnswer::AllowSession
-                } else {
-                    PermissionAnswer::AllowOnce
-                }
-            ));
-            if revoke {
-                let record = manager.structured_conversation_rules_snapshot().remove(0);
-                manager.revoke_structured_rule(&record.id).unwrap();
-            } else {
-                manager.invalidate_remote_permission_asset();
-            }
+            assert!(manager.answer(CONTROLLED_REQUEST, PermissionAnswer::AllowSession));
+            let record = manager.structured_conversation_rules_snapshot().remove(0);
+            manager.revoke_structured_rule(&record.id).unwrap();
             assert!(
                 futures_lite::future::poll_once(&mut enforcement)
                     .await
@@ -1238,43 +1225,6 @@ mod tests {
                 assert!(manager.answer(CONTROLLED_REQUEST, PermissionAnswer::Deny));
                 assert!(enforcement.await.is_err());
             }
-        });
-    }
-
-    #[test_case(false; "remote_invalid_without_context_change")]
-    #[test_case(true; "remote_default_without_context_change")]
-    fn postwait_rechecks_remote_policy_even_without_a_context_notification(default_deny: bool) {
-        smol::block_on(async {
-            let manager = default_mgr();
-            let scopes = crate::tools::PermissionScopes::single(FIRST_COMMAND.into());
-            let (events, received) = flume::unbounded();
-            let events = EventSender::new(events, 0);
-            let cancel = crate::CancelToken::none();
-            let mut enforcement =
-                Box::pin(controlled_enforcement(&manager, &scopes, &events, &cancel));
-            assert!(
-                futures_lite::future::poll_once(&mut enforcement)
-                    .await
-                    .is_none()
-            );
-            received.try_recv().unwrap();
-            assert!(manager.answer(CONTROLLED_REQUEST, PermissionAnswer::AllowOnce));
-            manager.set_session_mode(Some(PermissionMode::Yolo));
-            {
-                let mut configured = manager.configured.write().unwrap();
-                if default_deny {
-                    configured.remote_restrictive_default =
-                        Some(crate::permissions::DefaultEffect::Deny);
-                } else {
-                    configured.remote_policy_invalid = true;
-                }
-            }
-            assert!(
-                futures_lite::future::poll_once(&mut enforcement)
-                    .await
-                    .unwrap()
-                    .is_err()
-            );
         });
     }
 

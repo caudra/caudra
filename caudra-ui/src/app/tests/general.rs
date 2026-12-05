@@ -569,7 +569,6 @@ fn retry_preserves_partial_output_only_after_injected_settlement(
         annotation: None,
         written_path: None,
         written_paths: Vec::new(),
-        remote_written_paths: false,
         output_ref: None,
         output_limits: None,
         model_suffix: None,
@@ -795,18 +794,13 @@ fn restart_command(ephemeral: bool, exit: ExitRequest, flash: Option<&str>) {
     assert_eq!(app.status_bar.flash_text(), flash);
 }
 
-#[test_case(false; "remote_sessions_do_not_request_local_history")]
-#[test_case(true; "ephemeral_sessions_do_not_request_persistent_history")]
-fn pattern_suggestion_lifecycle_respects_privacy(ephemeral: bool) {
+#[test]
+fn ephemeral_sessions_do_not_request_persistent_history() {
     let mut app = test_app();
-    if ephemeral {
-        app.storage = StateDir::split(
-            app.storage.path().join("volatile"),
-            app.storage.path().into(),
-        );
-    } else {
-        app.workspace_session = Some(remote_workspace_session());
-    }
+    app.storage = StateDir::split(
+        app.storage.path().join("volatile"),
+        app.storage.path().into(),
+    );
     let (request, requested) = flume::unbounded();
     app.set_pattern_suggestion_loader(Some(Arc::new(move |project, _| {
         request.send(project).unwrap();
@@ -1226,23 +1220,6 @@ fn lifecycle_blocker_reads_like_the_notification() {
             .message()
             .as_str()
         )
-    );
-}
-
-/// A second `#` while a read is in flight rides on it. Stacking reads would
-/// hammer a remote workspace for every keystroke that reopens the popup.
-#[test]
-fn a_reload_already_in_flight_is_not_started_again() {
-    let mut app = test_app();
-    app.workspace_session = Some(remote_workspace_session());
-
-    app.update(Msg::Key(key(KeyCode::Char('#'))));
-    app.update(Msg::Key(key(KeyCode::Backspace)));
-    app.update(Msg::Key(key(KeyCode::Char('#'))));
-
-    assert!(
-        matches!(app.commit_reload, CommitReload::Workbench),
-        "{COMMIT_READ_LOCALLY}"
     );
 }
 

@@ -20,7 +20,7 @@ pub use funnel::{
     HistoryResults, HistorySearch, LEXICAL_LIMIT, MAX_LIMIT, MAX_POOL_PER_SESSION, PoolJudgement,
     RERANK_POOL, RERANKED_LIMIT, Ranking, judge_pool, search,
 };
-pub use project::{HistoryProject, remote_identity};
+pub use project::HistoryProject;
 
 /// How long a query waits for the index to catch up with its scope before it searches what is
 /// indexed and counts the rest as unindexed.

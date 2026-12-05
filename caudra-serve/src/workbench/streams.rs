@@ -257,7 +257,7 @@ async fn search(socket: &mut Socket, state: &Arc<NodeState>, id: &str) {
                 for event in search.run.drain() {
                     let output = match event {
                         Event::Hit(hit) => {
-                            let Some(path) = hit.path.local().and_then(|path| path.strip_prefix(&search.root).ok()).and_then(|path| path.to_str()) else { continue; };
+                            let Some(path) = hit.path.as_path().strip_prefix(&search.root).ok().and_then(|path| path.to_str()) else { continue; };
                             let path = path.replace('\\', "/");
                             if confined::validate(&path).is_err() { continue; }
                             Output::Hit { id: search.id, path, line: hit.line, text: hit.text, start: hit.range.0, end: hit.range.1 }

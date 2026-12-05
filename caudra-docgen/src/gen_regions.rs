@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use caudra_agent::automation::catalog::needed_features;
 use caudra_automation::meta::parse_meta;
-use caudra_config::example::{Document, mcp, permissions, workcell};
+use caudra_config::example::{Document, mcp, permissions};
 use caudra_config::files::{self, ConfigFile};
 
 use crate::gen_config::write_entries;
@@ -117,18 +117,6 @@ pub const REGIONS: &[Region] = &[
                 paths: &[mcp::OAUTH_CLIENT],
             }],
             footer: false,
-        },
-    },
-    Region {
-        page: "remote-workspaces",
-        name: "workcell-profile-fields",
-        source: Source::Keys {
-            file: &files::WORKCELL,
-            tables: &[RegionTable {
-                heading: None,
-                paths: &[workcell::PROFILE],
-            }],
-            footer: true,
         },
     },
     Region {

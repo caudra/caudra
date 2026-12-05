@@ -11,10 +11,8 @@ use caudra_storage::permission_patterns::{
 };
 use caudra_storage::permission_state::{
     PermissionArgumentConstraint, PermissionResourceConstraint, PermissionResourceKind,
-    PermissionResourceSelector, PermissionSubject, RemotePermissionIdentity,
-    StructuredPermissionRule,
+    PermissionResourceSelector, PermissionSubject, StructuredPermissionRule,
 };
-use caudra_workspace::AuthorityIdentity;
 use crossterm::event::KeyEvent;
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -114,40 +112,6 @@ impl Facts {
         );
     }
 
-    fn authority(&mut self, prefix: &str, identity: &AuthorityIdentity) {
-        for (label, value) in [
-            ("Trust anchor", identity.trust_anchor().as_str()),
-            ("Server", identity.server_id()),
-            ("Workspace", identity.workspace_id()),
-            ("Generation", identity.workspace_generation()),
-            ("Namespace", identity.resource_namespace_version()),
-        ] {
-            self.literal(format!("{prefix} · {label}"), value, false);
-        }
-    }
-
-    fn remote(&mut self, prefix: &str, identity: &RemotePermissionIdentity) {
-        self.authority(&format!("{prefix} · Authority"), &identity.authority);
-        self.authority(
-            &format!("{prefix} · Principal authority"),
-            identity.principal.authority(),
-        );
-        self.authority(
-            &format!("{prefix} · Project authority"),
-            identity.project.authority(),
-        );
-        self.literal(
-            format!("{prefix} · Principal"),
-            identity.principal.subject(),
-            false,
-        );
-        self.literal(
-            format!("{prefix} · Project key"),
-            identity.project.key().as_str(),
-            false,
-        );
-    }
-
     fn identity(&mut self, rule: &StructuredPermissionRule) {
         self.add("Executor", format!("{:?}", rule.executor));
         self.add(
@@ -184,26 +148,6 @@ impl Facts {
                 self.literal("Contract", contract, false);
                 "MCP"
             }
-            PermissionSubject::RemoteWorkcell {
-                identity,
-                tool,
-                contract,
-            } => {
-                self.remote("Binding", identity);
-                self.literal("Tool", tool, false);
-                self.literal("Contract", contract, false);
-                "Remote Workcell"
-            }
-            PermissionSubject::RemoteNative {
-                identity,
-                owner,
-                contract,
-            } => {
-                self.remote("Binding", identity);
-                self.literal("Owner", owner, false);
-                self.literal("Contract", contract, false);
-                "Remote native"
-            }
             PermissionSubject::UnknownLegacy { identity } => {
                 self.literal("Legacy identity", identity, false);
                 "Unverified legacy"
@@ -228,20 +172,9 @@ impl Facts {
                 PermissionResourceKind::Url => "URL",
                 PermissionResourceKind::Command => "Command",
                 PermissionResourceKind::Query => "Query",
-                PermissionResourceKind::RemoteFile { .. } => "Remote file",
-                PermissionResourceKind::RemoteDirectory { .. } => "Remote directory",
-                PermissionResourceKind::RemoteResource { .. } => "Remote custom resource",
                 PermissionResourceKind::Custom { .. } => "Custom",
             },
         );
-        match &resource.kind {
-            PermissionResourceKind::RemoteFile { identity }
-            | PermissionResourceKind::RemoteDirectory { identity }
-            | PermissionResourceKind::RemoteResource { identity, .. } => {
-                self.remote(&format!("{prefix} · Kind binding"), identity)
-            }
-            _ => {}
-        }
         self.add(
             format!("{prefix} · Access"),
             access_name(resource.access.as_ref()),
@@ -319,14 +252,6 @@ impl Facts {
                 ),
                 _ => self.fixed(format!("{prefix} · Value"), digest),
             },
-            PermissionResourceSelector::RemoteResource { identity, scope }
-            | PermissionResourceSelector::RemoteSubtree { identity, scope } => {
-                self.remote(&format!("{prefix} · Selector binding"), identity);
-                self.add(format!("{prefix} · Scope keys"), scope.len().to_string());
-                for (index, key) in scope.iter().enumerate() {
-                    self.literal(format!("{prefix} · Scope key {}", index + 1), key, false);
-                }
-            }
             PermissionResourceSelector::Any => {
                 self.add(format!("{prefix} · Value"), "UNRESTRICTED")
             }
@@ -1064,11 +989,7 @@ mod tests {
         ArgumentDomain, ArgumentRole, OptionLikePolicy, PatternToken, SlotCombinations, SlotId,
     };
     use caudra_storage::permission_state::{
-        PermissionArgumentConstraint, PermissionResourceConstraint, PermissionResourceKind,
-        PermissionResourceSelector, RemotePermissionIdentity,
-    };
-    use caudra_workspace::{
-        AuthenticatedPrincipalId, AuthorityIdentity, ProjectIdentity, ProjectKey, SourceTrustAnchor,
+        PermissionArgumentConstraint, PermissionResourceConstraint, PermissionResourceSelector,
     };
     use serde_json::{Value, json};
     use std::collections::BTreeMap;
@@ -1092,9 +1013,6 @@ mod tests {
     const SECRET_AFTER: &str = "private-after-payload";
     const QUERY: SlotId = SlotId(1);
     const PATH: SlotId = SlotId(2);
-    const REMOTE_KEY: &str = "opaque/project/component";
-    const REMOTE_PRINCIPAL: &str = "old-principal";
-    const REMOTE_PROJECT: &str = "old-project";
     const IGNORED_INPUT: &str = "unselected-field-is-not-authority";
     const WORKDIR_POINTER: &str = "/workdir";
     const NESTED_POINTER: &str = "/nested";
@@ -1564,83 +1482,6 @@ mod tests {
             assert_eq!(predicate.after, NEW_FIXED_VALUE);
             assert!(predicate.changed);
         }
-    }
-
-    #[test_case("principal"; "principal_identity")]
-    #[test_case("project"; "project_identity")]
-    #[test_case("scope"; "opaque_scope_key")]
-    #[test_case("kind"; "same_kind_label_different_type")]
-    fn remote_predicate_identities_are_not_display_path_aliases(part: &str) {
-        let authority = AuthorityIdentity::new(
-            SourceTrustAnchor::new(WORKDIR).unwrap(),
-            WORKDIR,
-            WORKDIR,
-            WORKDIR,
-            WORKDIR,
-        )
-        .unwrap();
-        let identity = RemotePermissionIdentity {
-            principal: AuthenticatedPrincipalId::new(authority.clone(), REMOTE_PRINCIPAL).unwrap(),
-            project: ProjectIdentity::new(
-                authority.clone(),
-                ProjectKey::new(REMOTE_PROJECT).unwrap(),
-            ),
-            authority,
-        };
-        let mut before = record(false).rule.resources.remove(0);
-        before.kind = PermissionResourceKind::RemoteFile {
-            identity: identity.clone(),
-        };
-        before.selector = PermissionResourceSelector::RemoteSubtree {
-            identity: identity.clone(),
-            scope: vec![REMOTE_KEY.into()],
-        };
-        let mut after = before.clone();
-        let mut changed_identity = identity;
-        match part {
-            "principal" => {
-                changed_identity.principal =
-                    AuthenticatedPrincipalId::new(changed_identity.authority.clone(), NEW_VALUE)
-                        .unwrap()
-            }
-            "project" => {
-                changed_identity.project = ProjectIdentity::new(
-                    changed_identity.authority.clone(),
-                    ProjectKey::new(NEW_VALUE).unwrap(),
-                )
-            }
-            _ => {}
-        }
-        after.kind = if part == "kind" {
-            PermissionResourceKind::RemoteResource {
-                identity: changed_identity.clone(),
-                resource_kind: "file".into(),
-            }
-        } else {
-            PermissionResourceKind::RemoteFile {
-                identity: changed_identity.clone(),
-            }
-        };
-        after.selector = PermissionResourceSelector::RemoteSubtree {
-            identity: changed_identity,
-            scope: vec![
-                if part == "scope" {
-                    NEW_VALUE
-                } else {
-                    REMOTE_KEY
-                }
-                .into(),
-            ],
-        };
-        let review = ChangeReview::new(&resource_change(before, after), None, None);
-        let (_, left, right) = review.summary();
-        assert_ne!(left, right);
-        assert!(
-            review
-                .predicates
-                .iter()
-                .any(|predicate| predicate.changed && predicate.before != predicate.after)
-        );
     }
 
     #[test_case(ArgumentRole::Sensitive; "sensitive")]

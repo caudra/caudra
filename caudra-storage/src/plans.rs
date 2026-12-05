@@ -38,7 +38,7 @@ impl PlanFile {
         self.rewrite(expected, |_| Ok(content.to_owned()))
     }
 
-    pub(crate) fn rewrite(
+    fn rewrite(
         &self,
         expected: &DocumentRevision,
         edit: impl FnOnce(String) -> Result<String, LocalDocumentError>,
@@ -121,12 +121,16 @@ pub(crate) mod tests {
     use std::fs;
     #[cfg(unix)]
     use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::sync::Barrier;
+    use std::thread;
     use tempfile::{Builder, TempDir};
     use test_case::test_case;
 
     const CONTENT: &str = "# Plan\nComplete the work.";
     const UPDATED: &str = "# Plan\nVerify the work.";
     const FILE_NAME: &str = "plan.md";
+    const SAVED: &str = "# Plan\nA reader's edit.";
+    const STALE_REPLACED: &str = "a replace went over a revision it never read";
     #[cfg(unix)]
     const PUBLIC_READ_MODE: u32 = 0o644;
     #[cfg(unix)]
@@ -250,6 +254,60 @@ pub(crate) mod tests {
             ))
         ));
         assert_eq!(fs::read_to_string(path).unwrap(), CONTENT);
+    }
+
+    #[test]
+    fn a_write_invalidates_an_inflight_save() {
+        let root = tempdir();
+        let file = PlanFile::new(root.path().join(FILE_NAME)).unwrap();
+        let first = file.write(CONTENT).unwrap();
+        let barrier = Barrier::new(2);
+        thread::scope(|scope| {
+            let save = scope.spawn(|| {
+                file.rewrite(&first, |_| {
+                    barrier.wait();
+                    barrier.wait();
+                    Ok(SAVED.to_owned())
+                })
+            });
+            barrier.wait();
+            let committed = file.write(UPDATED);
+            barrier.wait();
+            committed.unwrap();
+            assert!(
+                matches!(
+                    save.join().unwrap(),
+                    Err(LocalDocumentError::StaleRevision { .. })
+                ),
+                "{STALE_REPLACED}"
+            );
+        });
+        assert_eq!(file.read().unwrap(), UPDATED);
+    }
+
+    #[test]
+    fn competing_saves_publish_only_one_revision() {
+        let root = tempdir();
+        let file = PlanFile::new(root.path().join(FILE_NAME)).unwrap();
+        let first = file.write(CONTENT).unwrap();
+        let barrier = Barrier::new(2);
+        let results = thread::scope(|scope| {
+            let save = |content: &str| {
+                file.rewrite(&first, |_| {
+                    barrier.wait();
+                    Ok(content.to_owned())
+                })
+            };
+            let left = scope.spawn(move || save(SAVED));
+            let right = scope.spawn(move || save(UPDATED));
+            [left.join().unwrap(), right.join().unwrap()]
+        });
+        assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
+        assert!(results.iter().any(|result| matches!(
+            result,
+            Err(LocalDocumentError::StaleRevision { .. })
+                | Err(LocalDocumentError::PrivateFile(PrivateFileError::Busy))
+        )));
     }
 
     #[test]

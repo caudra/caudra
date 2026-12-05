@@ -15,9 +15,7 @@ use super::{
 };
 
 /// Every root is held canonical, so a path is judged by where it resolves
-/// rather than by how it was spelled. Only roots on this machine are held:
-/// with tools on a remote host the project alone stands, because a local path
-/// of the same spelling names nothing those tools reach.
+/// rather than by how it was spelled.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ReadRoots {
     project: PathBuf,
@@ -31,9 +29,6 @@ impl ReadRoots {
     /// where the scratch root and the project's documents are.
     pub fn discover(cwd: &Path, state_dir: Option<&StateDir>) -> Self {
         let project = canonicalize_clean(cwd);
-        if !crate::scratch::tools_run_locally() {
-            return Self::project(project);
-        }
         let checkouts = checkout::discover(&project)
             .map(|found| {
                 checkout::members(&found.repository)
@@ -236,7 +231,6 @@ mod tests {
 
     #[test]
     fn each_checkout_reads_the_others() {
-        let _scratch_mode = crate::scratch::ScratchGuard::local();
         let repository = repository();
         for (from, other) in [
             (&repository.main, &repository.worktree),
@@ -249,21 +243,11 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_remote_session_reads_no_local_checkout() {
-        let _scratch_mode = crate::scratch::ScratchGuard::remote(None);
-        let repository = repository();
-        let roots = ReadRoots::discover(&repository.main, None);
-        assert_eq!(roots.read_only_roots().count(), 0);
-        assert!(!roots.admits(&repository.worktree.join(NOTE)));
-    }
-
     /// The file tools take the same roots through the built-in rules: a read
     /// in another checkout needs no approval, and a write there still asks.
     #[test_case(READ_TOOL => true ; "a_read")]
     #[test_case(WRITE_TOOL => false ; "a_write")]
     fn another_checkout_is_readable_without_a_prompt(tool: &str) -> bool {
-        let _scratch_mode = crate::scratch::ScratchGuard::local();
         let repository = repository();
         let manager = mgr_with(PermissionsConfig::default(), repository.main.clone());
         let target = repository.worktree.join(NOTE);

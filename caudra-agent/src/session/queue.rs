@@ -1233,20 +1233,13 @@ mod tests {
     use std::thread;
 
     use super::*;
-    use caudra_workspace::PlanRef;
     use test_case::test_case;
 
     const PLAN_PATH: &str = ".caudra/plans/test.md";
     const OTHER_PLAN_PATH: &str = ".caudra/plans/other.md";
-    const REMOTE_PLAN: &str = "plan-1";
-    const OTHER_REMOTE_PLAN: &str = "plan-2";
     const EDITED_PROMPT: &str = "edited prompt";
     const ADOPTION_RELEASED_EARLY: &str =
         "the session must not read as settled while an adoption is outstanding";
-
-    fn remote_plan(reference: &str) -> AgentMode {
-        AgentMode::RemotePlan(PlanRef::new(reference).unwrap())
-    }
 
     #[test_case(PromptAdmission::Interrupt, QueueDelivery::Separate, true, &[&[2, 3], &[0], &[1]]; "replacement_priority")]
     #[test_case(PromptAdmission::Interrupt, QueueDelivery::Separate, false, &[&[2, 3], &[0], &[1]]; "replacement_while_next_held")]
@@ -1347,8 +1340,6 @@ mod tests {
     #[test_case(AgentMode::Build, AgentMode::Plan(PLAN_PATH.into()); "build_then_plan")]
     #[test_case(AgentMode::Plan(PLAN_PATH.into()), AgentMode::Build; "plan_then_build")]
     #[test_case(AgentMode::Plan(PLAN_PATH.into()), AgentMode::Plan(OTHER_PLAN_PATH.into()); "local_targets")]
-    #[test_case(remote_plan(REMOTE_PLAN), remote_plan(OTHER_REMOTE_PLAN); "remote_targets")]
-    #[test_case(AgentMode::Plan(PLAN_PATH.into()), remote_plan(REMOTE_PLAN); "local_and_remote")]
     #[test_case(AgentMode::ReadOnly, AgentMode::Build; "read_only_and_build")]
     fn together_batches_partition_at_captured_mode(first_mode: AgentMode, second_mode: AgentMode) {
         let (sender, receiver) = queue();
@@ -1388,7 +1379,6 @@ mod tests {
     #[test_case(AgentMode::Build, AgentMode::Plan(PLAN_PATH.into()); "build_replacement")]
     #[test_case(AgentMode::Plan(PLAN_PATH.into()), AgentMode::Build; "plan_replacement")]
     #[test_case(AgentMode::Plan(PLAN_PATH.into()), AgentMode::Plan(OTHER_PLAN_PATH.into()); "local_targets")]
-    #[test_case(remote_plan(REMOTE_PLAN), remote_plan(OTHER_REMOTE_PLAN); "remote_targets")]
     fn replacement_batches_only_compatible_guides(mode: AgentMode, other_mode: AgentMode) {
         let (sender, receiver) = queue();
         let next = sender.push(msg_with_mode(false, mode.clone()));
@@ -1489,7 +1479,6 @@ mod tests {
     #[test_case(AgentMode::Build, StoredMode::Build; "build")]
     #[test_case(AgentMode::ReadOnly, StoredMode::Build; "read_only")]
     #[test_case(AgentMode::Plan(PLAN_PATH.into()), StoredMode::Plan; "local_plan")]
-    #[test_case(remote_plan(REMOTE_PLAN), StoredMode::Plan; "remote_target")]
     fn edit_reorder_and_snapshot_preserve_captured_mode(mode: AgentMode, stored: StoredMode) {
         let (sender, _receiver) = queue();
         sender.push(msg(false));

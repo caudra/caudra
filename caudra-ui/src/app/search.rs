@@ -79,10 +79,7 @@ impl App {
     pub(super) fn open_search(&mut self, tab: SearchTab, query: &str) {
         let chat = &self.chats[self.active_chat];
         let (top, auto) = (chat.scroll_top(), chat.auto_scroll());
-        let project = HistoryProject::of_session(
-            &self.permissions.project_cwd(),
-            self.workspace_session.as_ref(),
-        );
+        let project = HistoryProject::local(&self.permissions.project_cwd());
         self.search_modal.open_on(tab, query, top, auto);
         self.search_modal.bind_history(
             (!self.storage.is_ephemeral()).then_some(self.state.session.id),
@@ -491,11 +488,6 @@ impl App {
         if let Some(note) = land(&mut self.chats[self.active_chat], item) {
             self.flash(note.to_owned());
         }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn history_jump_pending(&self) -> bool {
-        self.history_search.jump.is_some()
     }
 
     /// Lands a pending jump once the main transcript has loaded, or gives up when it never does.

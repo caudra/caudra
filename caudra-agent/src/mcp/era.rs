@@ -240,7 +240,6 @@ mod tests {
 
     use crate::cancel::CancelToken;
     use crate::mcp::call::{ElicitRequest, ElicitResponse, Elicitor};
-    use crate::mcp::config::LocalExecutionPolicy;
     use crate::mcp::kind::McpServerKind;
     use crate::mcp::protocol::{
         INVALID_PARAMS, LISTEN_METHOD, META_KEY, METHOD_NOT_FOUND, PROMPTS_GET_METHOD,
@@ -384,8 +383,6 @@ done
                 (DISCOVER_AGAIN_ENV.into(), again.into()),
             ]),
             timeout,
-            LocalExecutionPolicy::Embedded,
-            true,
         )
         .unwrap()
     }

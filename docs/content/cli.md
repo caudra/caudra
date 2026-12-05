@@ -41,7 +41,7 @@ caudra decisions purge --yes
 
 `status` shows effective configuration without contacting the endpoint, including the active `endpoint` name. Reachability is `not_probed`. `stats` prints JSON with counts, errors, latency percentiles and labelled agreement, using the currently configured thresholds. `acted_count` counts the rows whose effect is not `none`, and `last_timestamp` is the newest row's time in epoch seconds. `export` writes JSONL with only labelled questions in laya-evals format. These commands do not enable logging or create a database. The decision log uses tables in `caudra.db`. `purge --yes` deletes recorded decisions and labels from those live tables, leaving sessions, messages, and the shell runs behind shell ETAs intact. It does not erase copies in SQLite free pages, WAL files, or backups.
 
-`stats` and `export` accept `--feature`. Log feature names are `permission`, `auto`, `shell_effect`, `content`, `skill_suggestions`, `code_suggestions`, `goal`, `subagent_routing`, `question_tool_nudge`, `memory_nudge`, `memory_scope`, `todo_nudge`, `memory_search`, `history_search`, `memory_recall`, `memory_duplicates`, `compaction_retention`, `output_pointers`, `source_code_context`, and `code`. They differ from some configuration keys. With no database, statistics are empty and export writes nothing. Administration requires local persistent storage and rejects `--ephemeral` and `--workcell`.
+`stats` and `export` accept `--feature`. Log feature names are `permission`, `auto`, `shell_effect`, `content`, `skill_suggestions`, `code_suggestions`, `goal`, `subagent_routing`, `question_tool_nudge`, `memory_nudge`, `memory_scope`, `todo_nudge`, `memory_search`, `history_search`, `memory_recall`, `memory_duplicates`, `compaction_retention`, `output_pointers`, `source_code_context`, and `code`. They differ from some configuration keys. With no database, statistics are empty and export writes nothing. Administration requires local persistent storage and rejects `--ephemeral`.
 
 Labels are partial evidence, not a complete evaluation dataset. Tool-search actual-use labels and shell-effect observed-filesystem labels are not collected. Effect fields are a partial action record. A value of `none` does not prove that no advice or routing was applied. Redaction is best effort. Review exported states and question text before sharing them. See [decision engine advice](/docs/permissions/#decision-engine-advice) and [configuration](/docs/configuration/#decisions).
 
@@ -91,7 +91,7 @@ Each send prints a receipt with one line per recipient and its [delivery status]
 | `-n`, `--limit <COUNT>` | How many of the newest messages to print, from 1 to 1000 |
 | `--json` | One JSON object per message with `seq`, `message_id`, `sent_ms`, `kind`, `topic`, `sender`, `text`, `reply_to`, and `recipients`. A [thread](/docs/messaging/#threads) reply adds `thread`, with the `seq` and `message_id` of its `root` and `parent` |
 
-The filters cannot be combined. Without one, `log` prints messages of every kind, direct messages included. `log`, `group`, and `work` read the hub's history. JSON output leaves out session ids. `caudra message` rejects `--ephemeral` and remote Workcell selectors.
+The filters cannot be combined. Without one, `log` prints messages of every kind, direct messages included. `log`, `group`, and `work` read the hub's history. JSON output leaves out session ids. `caudra message` rejects `--ephemeral`.
 
 A topic publication that feeds [consumer groups](/docs/messaging/#consumer-groups) also lists the work item it queued for each group. Its `--json` receipt holds them in `queued`.
 
@@ -286,7 +286,6 @@ caudra commissions guide com_01m74j70wseejvse8rx38arjz7 "Deploy to staging first
 | `--max-turns`, `--session-id`, `--fork-session` | no | no | yes |
 | `--permission-mode` | no | no | yes |
 | `--include-partial-messages` | no | no | yes |
-| `--workcell-profile` or direct Workcell selectors | yes | yes | yes |
 
 ### Shared flags (detail)
 
@@ -295,7 +294,7 @@ caudra commissions guide com_01m74j70wseejvse8rx38arjz7 "Deploy to staging first
 | `-p`, `--print` | Non-interactive run. See [Headless Mode](/docs/headless/) |
 | `--prompt <TEXT>` | First message of the session. Piped stdin is appended after it when both are present. Distinct from `-p`, which selects non-interactive output |
 | `--ephemeral` | Store the session, outputs, file change records, input history, and stash in a temporary root removed at exit. Credentials, trust, and preferences remain persistent |
-| `--no-snapshots` | Turn off file change recording and file revert for this process, locally and remotely. Also applies to ACP. Records already made stay stored, and an existing file revert can still be unreverted. See [Disable change recording](/docs/sessions/#disable-change-recording) |
+| `--no-snapshots` | Turn off file change recording and file revert for this process. Also applies to ACP. Records already made stay stored, and an existing file revert can still be unreverted. See [Disable change recording](/docs/sessions/#disable-change-recording) |
 | `--image <PATH>` | Attach an image in `--print` mode (repeatable). Paths must be png, jpeg, gif, or webp |
 | `-m`, `--model <SPEC>` | Model as `provider/model-id`. Falls back to the last used model, then `provider.default_model` in config, then a signed-in built-in provider, then a custom provider with an account. See [Default model](/docs/quick-start/#default-model-optional) |
 | `--account <PROVIDER:NAME>` | Use one [account](/docs/accounts/#choose-the-account) of a provider for this run, or `PROVIDER:auto` to let Caudra choose (repeatable, once per provider). Nothing is saved. `CAUDRA_ACCOUNT` takes the same values separated by commas, and the flag wins over it |
@@ -327,28 +326,6 @@ caudra commissions guide com_01m74j70wseejvse8rx38arjz7 "Deploy to staging first
 | `--append-system-prompt <TEXT>` | Append to the built-in system prompt (SDK only) |
 | `--permission-mode <MODE>` | SDK: `default`, `auto`, `acceptEdits`, `plan`, or `bypassPermissions` |
 | `--include-partial-messages` | Stream partial deltas in SDK mode |
-
-### Remote Workcell selection
-
-Direct Workcell connections are experimental. These flags need `experimental.remote_workcell`.
-
-```bash
-caudra --workcell-profile dev
-caudra --workcell-profile dev --continue
-caudra --workcell-profile dev -p --prompt "summarize the architecture"
-caudra --workcell-profile dev acp
-caudra --workcell-endpoint https://workcell.example/mcp \
-  --workcell-cwd projects/app --workcell-credential-ref credential:dev
-```
-
-| Flag | Description |
-|------|-------------|
-| `--workcell-profile <NAME>` | Select `[workcell.profiles.NAME]` from the local user `workcell.toml` |
-| `--workcell-endpoint <URL>` | Direct endpoint selection. Requires `--workcell-cwd` |
-| `--workcell-cwd <PATH>` | Root-relative remote directory, such as `.` or `projects/app`. Requires `--workcell-endpoint` |
-| `--workcell-credential-ref <credential:NAME>` | Saved bearer credential. Requires both direct endpoint and cwd flags |
-
-These flags are global. A Workcell profile cannot be combined with any direct selector. A fresh run without a selector uses embedded Workcell. Selection errors and remote failures stop the operation without local fallback. See [Remote Workspaces](/docs/remote-workspaces/) for server setup, endpoint restrictions, and resume identity.
 
 ### Tool name lists
 
@@ -384,13 +361,13 @@ Commands start from a cleared environment. They receive only these variables, ea
 
 Commands also get `NO_COLOR=1` and `CLICOLOR=0`, so tools that honor those conventions print no color codes. An explicit flag such as `--color=always` still wins. Other host variables and startup hooks are not forwarded unless you [forward them](#forwarding-more-variables).
 
-`WORKCELL_BASH_EXECUTABLE` selects an absolute Bash path in the execution host's environment. Runtime selection takes precedence over the same build-time variable. With neither set, Workcell tries `/bin/bash`, then `/usr/bin/bash`. An explicit empty, relative, missing, or invalid override fails instead of falling back. The selected executable is bound and revalidated before execution. A changed executable requires restarting the shell host.
+`WORKCELL_BASH_EXECUTABLE` selects an absolute Bash path from Caudra's environment. Runtime selection takes precedence over the same build-time variable. With neither set, Workcell tries `/bin/bash`, then `/usr/bin/bash`. An explicit empty, relative, missing, or invalid override fails instead of falling back. The selected executable is bound and revalidated before execution. A changed executable requires restarting the shell host.
 
 ```bash
 WORKCELL_BASH_EXECUTABLE=/usr/bin/bash caudra
 ```
 
-Set this on the Workcell host for remote execution. It is host configuration, not a model tool argument or a Caudra CLI flag. Nix builds can supply an absolute store path through the build-time variable. See [Shell parsing](/docs/permissions/#shell-parsing) for authorization limits. A predictable shell startup is not a sandbox.
+`WORKCELL_BASH_EXECUTABLE` is host configuration, not a model tool argument or a Caudra CLI flag. Nix builds can supply an absolute store path through the build-time variable. See [Shell parsing](/docs/permissions/#shell-parsing) for authorization limits. A predictable shell startup is not a sandbox.
 
 ### Forwarding more variables
 
@@ -410,7 +387,6 @@ set = { AWS_PROFILE = "readonly", AGENT_TOKEN = "{env:CAUDRA_AGENT_TOKEN}" }
 - Only the global file may hold this table. A project `.caudra/caudra.toml` that holds it fails to load.
 - A change applies from the next shell command, with no restart.
 - The commands [pstack's scripts](/docs/code/#pstack-scripts) run, such as `git` and `gh`, get the same environment.
-- The setting applies to local sessions. A [remote Workcell](/docs/remote-workspaces/) uses the environment its operator gives the server.
 
 The `execution_environment` tool lists the forwarded names without their values, so the agent can tell you when a command needs a variable you have not forwarded. When a command needs a token, the agent can ask for it on a private card instead. See [Secrets](/docs/secrets/).
 
@@ -564,20 +540,6 @@ This is fresh destination authorization. It never transfers project-config trust
 
 Unlike CLI `rebind`, the TUI manager's Copy action leaves all source rules active. Revoking a copied source is a separate reviewed action. The CLI's selected-allow retirement behavior is unchanged.
 
-### `caudra remote`
-
-Inspect or recover the selected remote workspace without running a model:
-
-```bash
-caudra --workcell-profile dev remote status
-caudra --workcell-profile dev remote pending
-caudra --workcell-profile dev remote reconnect
-caudra --workcell-profile dev remote reconcile
-caudra --workcell-profile dev remote acknowledge OPERATION_ID --accept-possible-effects
-```
-
-A remote selector is required, and `remote` needs `experimental.remote_workcell`. With no action, `remote` shows status. Pending operations never block tool calls. Acknowledgement clears an operation from the pending report and accepts that it may have had effects or may still be running. It does not cancel, undo, or resend the operation. See [recovery commands](/docs/remote-workspaces/#recovery-commands) for the TUI and SDK forms and the inspection steps to take first.
-
 ### `caudra auth`
 
 ```bash
@@ -590,9 +552,6 @@ caudra auth logout --embedding <name>
 caudra auth status [--refresh]
 caudra auth use <provider> <NAME|auto>
 caudra auth rename <provider> <FROM> <TO>
-caudra auth workcell set <NAME> [--stdin]
-caudra auth workcell list
-caudra auth workcell delete <NAME>
 ```
 
 `login` stores credentials under the state directory and can write plan or base URL choices into `providers.toml` (see [Configuration](/docs/configuration/#directory-layout) for the platform path). The picker asks for subscription OAuth or an API key when you choose Anthropic, OpenAI, or xAI. Named Anthropic, OpenAI, and xAI logins default to OAuth. Pass `--method api-key` to store a key instead. Key prompts hide what you type.
@@ -608,8 +567,6 @@ Anthropic OAuth is experimental. The command explains the Anthropic terms limita
 `copilot` and `copilot-enterprise` sign in with GitHub through a device code. Pass `--method import` to copy a token from the gh CLI, the Copilot editor plugin, or the system keyring instead. `copilot-enterprise` also needs the GitHub Enterprise host. Pass it with `--hostname company.ghe.com`, or answer the prompt. A name without a dot, such as `company`, means `company.ghe.com`. Without a terminal and without `--hostname`, the command stops with an error. The two providers keep separate credentials, so logging out of one leaves the other signed in. See [Copilot Enterprise](/docs/providers/#copilot-enterprise).
 
 The TUI `/login` command offers the same method choice for Anthropic, OpenAI, and xAI, and starts the GitHub sign-in directly for both Copilot providers. For a provider that has accounts, it asks first whether to add one or sign in again as one of them. `status` distinguishes saved OAuth, saved API keys, saved Copilot tokens with their enterprise host, environment credentials, configured endpoints, and signed-out accounts. A **Decision endpoints** block lists each decision endpoint with its key source and marks the active one with `●`, and an **Embedding endpoints** block does the same for embedding endpoints.
-
-`auth workcell set` reads a bearer token from a hidden terminal prompt, or from stdin with `--stdin`. It stores or replaces a named credential, referenced as `credential:NAME`. `list` shows names and update times without bearer values. Credentials are stored in owner-only local files, without OS-keyring encryption. They are separate from provider login and MCP OAuth credentials. `auth workcell` needs `experimental.remote_workcell`.
 
 ### `caudra models`
 
@@ -850,7 +807,7 @@ caudra storage usage  --prune-older-than DURATION
 
 `sessions --json` gives each session its `model` and its `first_prompt` and `last_prompt`: the first and last prompt you typed, trimmed and cut to 280 characters, without images, file mentions, or Caudra's reminders. Each is `null` when the session has none.
 
-Application state, peer-message history, and decision logs share `caudra.db`. The remote-operation recovery journal remains separate at `recovery/remote-operations.db`.
+Application state, peer-message history, and decision logs share `caudra.db`.
 
 `snapshots` lists the [file change record](/docs/sessions/#file-revert) stores largest first, one row per workspace directory with its size, object count, records, holding sessions, open records, and pending reverts. A store whose directory is gone, or that no session works in any more, shows its key instead, and `--json` always gives both. `--records` also lists each holding session with its record count. A store that no existing session holds is reported as orphaned rather than skipped.
 

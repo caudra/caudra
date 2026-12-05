@@ -16,11 +16,9 @@ use caudra_agent::memory::snapshot::MemorySnapshot;
 use caudra_agent::memory::store::{MemoryStore, collection_dir, note_name};
 use caudra_agent::memory::sync;
 use caudra_storage::StateDir;
-use caudra_storage::local_documents::LocalDocumentStore;
 use caudra_storage::memory_collections::Collection;
 use caudra_storage::memory_journal::EntryOrigin;
 use caudra_storage::projects::{project_document_dirs, state_root};
-use caudra_workspace::MemoryRef;
 use serde_json::json;
 use tracing::warn;
 
@@ -55,11 +53,9 @@ const REPLY_WAIT: Duration = Duration::from_secs(30);
 #[cfg(test)]
 const REPLY_MISSING: &str = "the memory store must answer a request in flight";
 
-/// Where the memory the inspector opened on lives. A remote session's is the
-/// document store's copy and never a directory on this machine.
+/// Where the memory the inspector opened on lives.
 #[derive(Clone)]
 enum MemoryPlace {
-    Documents(Arc<LocalDocumentStore>),
     Project(StateDir, PathBuf),
     /// A global collection the project sees, under `[memory] global_dir`
     /// when set.
@@ -69,7 +65,6 @@ enum MemoryPlace {
 impl MemoryPlace {
     fn open(&self) -> Result<Arc<MemoryStore>, String> {
         match self {
-            Self::Documents(documents) => MemoryStore::for_documents(documents),
             Self::Project(state, cwd) => MemoryStore::for_cwd(state, cwd),
             Self::Collection(state, collection, global_dir) => {
                 MemoryStore::global(state, collection, global_dir.as_deref())
@@ -81,26 +76,17 @@ impl MemoryPlace {
     fn collection(&self) -> Option<&Collection> {
         match self {
             Self::Collection(_, collection, _) => Some(collection),
-            Self::Documents(_) | Self::Project(..) => None,
+            Self::Project(..) => None,
         }
     }
 
-    /// Where the engine would say this note lives now. `None` for a remote
-    /// session's notes, which never move.
-    fn note_scope(&self) -> Option<NoteScope> {
+    /// Where the engine would say this note lives now.
+    fn note_scope(&self) -> NoteScope {
         match self {
-            Self::Documents(_) => None,
-            Self::Project(..) => Some(NoteScope::Project),
-            Self::Collection(_, collection, _) => Some(NoteScope::Collection(collection.clone())),
+            Self::Project(..) => NoteScope::Project,
+            Self::Collection(_, collection, _) => NoteScope::Collection(collection.clone()),
         }
     }
-}
-
-/// Where a note the outline names opens.
-#[derive(Debug, PartialEq, Eq)]
-enum NoteAt {
-    Stored(MemoryRef),
-    File(PathBuf),
 }
 
 /// What the store answered.
@@ -152,30 +138,20 @@ impl MemoryReads {
 
 impl App {
     pub(super) fn open_memory_inspector(&mut self) -> Vec<Action> {
-        self.memory_reads.places = match &self.workspace_session {
-            Some(_) => self
-                .remote_document_store()
-                .cloned()
-                .map(MemoryPlace::Documents)
+        let cwd = PathBuf::from(&self.state.session.cwd);
+        let collections =
+            global::visible(&self.memory_config, &cwd)
                 .into_iter()
-                .collect(),
-            None => {
-                let cwd = PathBuf::from(&self.state.session.cwd);
-                let collections =
-                    global::visible(&self.memory_config, &cwd)
-                        .into_iter()
-                        .map(|collection| {
-                            MemoryPlace::Collection(
-                                self.storage.clone(),
-                                collection,
-                                self.memory_config.global_dir.clone(),
-                            )
-                        });
-                iter::once(MemoryPlace::Project(self.storage.clone(), cwd))
-                    .chain(collections)
-                    .collect()
-            }
-        };
+                .map(|collection| {
+                    MemoryPlace::Collection(
+                        self.storage.clone(),
+                        collection,
+                        self.memory_config.global_dir.clone(),
+                    )
+                });
+        self.memory_reads.places = iter::once(MemoryPlace::Project(self.storage.clone(), cwd))
+            .chain(collections)
+            .collect();
         self.memory_reads.scope = 0;
         self.memory_reads.stale = false;
         let prompt = self.main_prompt();
@@ -214,33 +190,13 @@ impl App {
         Vec::new()
     }
 
-    /// Where a remote workspace keeps its plans and notes, provided it still
-    /// belongs to the workspace in front.
-    pub(super) fn remote_document_store(&self) -> Option<&Arc<LocalDocumentStore>> {
-        let workspace = self.workspace_session.as_ref()?;
-        let store = self.local_documents.as_ref()?;
-        store.validate_binding(workspace.binding()).ok()?;
-        Some(store)
-    }
-
-    /// The memory the inspector opened on, while it is still this session's:
-    /// once the workspace in front belongs to someone else, what the outline
-    /// lists names nothing that may be read or changed.
+    /// The memory the inspector opened on.
     fn memory_place(&self) -> Option<MemoryPlace> {
         self.memory_place_at(self.memory_reads.scope)
     }
 
     fn memory_place_at(&self, scope: usize) -> Option<MemoryPlace> {
-        let place = self.memory_reads.places.get(scope)?;
-        match (place, &self.workspace_session) {
-            (MemoryPlace::Documents(documents), Some(workspace))
-                if documents.validate_binding(workspace.binding()).is_ok() =>
-            {
-                Some(place.clone())
-            }
-            (MemoryPlace::Project(..) | MemoryPlace::Collection(..), None) => Some(place.clone()),
-            _ => None,
-        }
+        self.memory_reads.places.get(scope).cloned()
     }
 
     /// Reads the files first, so an edit made outside Caudra shows, then the
@@ -393,9 +349,7 @@ impl App {
         else {
             return;
         };
-        let Some(current) = place.note_scope() else {
-            return;
-        };
+        let current = place.note_scope();
         if place.collection().is_some() && !self.memory_config.global_decisions {
             return;
         }
@@ -438,20 +392,14 @@ impl App {
 
     fn open_memory_entry(&mut self, name: &str) {
         match self.locate_note(name) {
-            Ok(NoteAt::Stored(reference)) => self.open_stored_note(reference),
-            Ok(NoteAt::File(path)) => self.open_memory_note(&path),
+            Ok(path) => self.open_memory_note(&path),
             Err(error) => self.flash(error),
         }
     }
 
-    /// The note's newest version: the file on this machine, or the copy a
-    /// remote session's store keeps.
-    fn locate_note(&self, name: &str) -> Result<NoteAt, String> {
+    /// The file holding the note's newest version.
+    fn locate_note(&self, name: &str) -> Result<PathBuf, String> {
         match self.memory_place() {
-            Some(MemoryPlace::Documents(documents)) => documents
-                .memory_reference(documents.project_key(), name)
-                .map(NoteAt::Stored)
-                .map_err(|error| error.to_string()),
             Some(MemoryPlace::Project(state, cwd)) => {
                 let [_, notes] = project_document_dirs(&state, &cwd);
                 note_file(&notes, name)
@@ -476,12 +424,11 @@ impl App {
     }
 }
 
-fn note_file(notes: &Path, name: &str) -> Result<NoteAt, String> {
+fn note_file(notes: &Path, name: &str) -> Result<PathBuf, String> {
     note_name(name)
         .ok()
         .map(|name| notes.join(name))
         .filter(|path| path.is_file())
-        .map(NoteAt::File)
         .ok_or_else(|| NOTE_GONE.to_owned())
 }
 
@@ -560,68 +507,23 @@ fn plural<'a>(count: usize, one: &'a str, many: &'a str) -> &'a str {
 mod tests {
     use std::collections::BTreeSet;
     use std::fs;
-    use std::sync::Arc;
 
     use caudra_storage::StateDir;
     use caudra_storage::memory_journal::MemoryJournal;
-    use caudra_storage::projects::project_subdir;
-    use caudra_workspace::{
-        AuthenticatedPrincipalId, AuthorityIdentity, CwdHandle, ProjectIdentity, ProjectKey,
-        ResourceId, ResourceScope, SessionBindingId, SessionWorkspaceBinding, SourceTrustAnchor,
-        WorkspaceCapabilities, WorkspaceCursor, WorkspaceHandle, WorkspaceServices,
-        WorkspaceSession,
-    };
     use test_case::test_case;
 
     use super::{
-        ACCEPTED_FROM_HUB, Collection, DELETED, EntryOrigin, KEPT_ELSEWHERE, LEFT,
-        LocalDocumentStore, MOVED, MemoryAction, MemoryStore, NOT_OFFERED, NOTE_GONE, NoteAt,
-        OFFERED_BY_MANY, UNRESOLVED, collection_dir, membership,
+        ACCEPTED_FROM_HUB, Collection, EntryOrigin, KEPT_ELSEWHERE, LEFT, MOVED, MemoryAction,
+        MemoryStore, NOT_OFFERED, NOTE_GONE, OFFERED_BY_MANY, collection_dir, membership,
     };
     use crate::app::tests::test_app;
 
     const NOTE: &str = "note.md";
     /// The fallback collection every project sees without a rule.
     const COLLECTION_SCOPE: usize = 1;
-    const CANARY: &str = "local legacy secret";
-    const REMOTE_CONTENT: &str = "remote note";
     const MOVED_CONTENT: &str = "moved note";
     const SHARED: &str = "team";
     const HUBS: [&str; 2] = ["hub-one", "hub-two"];
-
-    fn workspace(principal: &str) -> WorkspaceSession {
-        let authority = AuthorityIdentity::new(
-            SourceTrustAnchor::new("origin").expect("anchor"),
-            "server",
-            "workspace",
-            "generation",
-            "namespace",
-        )
-        .expect("authority");
-        let binding = SessionWorkspaceBinding::new(
-            SessionBindingId::new("binding").expect("binding id"),
-            authority.clone(),
-            AuthenticatedPrincipalId::new(authority.clone(), principal).expect("principal"),
-            ProjectIdentity::new(
-                authority.clone(),
-                ProjectKey::new("project").expect("project"),
-            ),
-        )
-        .expect("binding");
-        let cursor = WorkspaceCursor::new(
-            &binding,
-            ResourceScope::root(ResourceId::new("root").expect("root")),
-            1,
-            CwdHandle::new("cwd").expect("cwd"),
-        );
-        let handle = WorkspaceHandle::new(
-            authority,
-            WorkspaceCapabilities::new([]),
-            WorkspaceServices::default(),
-        )
-        .expect("handle");
-        WorkspaceSession::new(handle, binding, cursor).expect("workspace")
-    }
 
     #[test_case(0, NOT_OFFERED, false ; "a_collection_no_hub_shares")]
     #[test_case(1, ACCEPTED_FROM_HUB, true ; "a_collection_one_hub_shares")]
@@ -645,78 +547,6 @@ mod tests {
 
         assert!(report.contains(flashed), "{report}");
         assert_eq!(left.starts_with(LEFT), accepted, "{left}");
-    }
-
-    #[test_case(false; "scoped_delete")]
-    #[test_case(true; "stale_selection_after_principal_change")]
-    fn remote_memory_inspector_never_uses_local_paths(change_principal: bool) {
-        let root = tempfile::tempdir().expect("tempdir");
-        let state = StateDir::from_path(root.path().join("state"));
-        let legacy = state
-            .persistent_path()
-            .join(project_subdir(root.path()))
-            .join("memories");
-        fs::create_dir_all(&legacy).expect("legacy dir");
-        fs::write(legacy.join(NOTE), CANARY).expect("canary");
-        let owner = workspace("owner");
-        let store = Arc::new(LocalDocumentStore::remote(state.clone(), owner.binding()));
-        let reference = store
-            .write_memory(store.project_key(), NOTE, REMOTE_CONTENT)
-            .expect("note");
-        let mut app = test_app();
-        app.state.session_mut().cwd = root.path().to_string_lossy().into_owned();
-        app.storage = state.clone();
-        app.workspace_session = Some(owner);
-        app.local_documents = Some(Arc::clone(&store));
-
-        app.open_memory_inspector();
-        app.await_memory_reply();
-
-        assert_eq!(app.locate_note(NOTE), Ok(NoteAt::Stored(reference)));
-        if change_principal {
-            let other = workspace("other");
-            let other_store = Arc::new(LocalDocumentStore::remote(state, other.binding()));
-            other_store
-                .write_memory(other_store.project_key(), NOTE, CANARY)
-                .expect("other note");
-            app.workspace_session = Some(other);
-            app.local_documents = Some(other_store);
-            assert_eq!(app.locate_note(NOTE), Err(UNRESOLVED.to_owned()));
-        }
-        app.handle_memory_action(MemoryAction::Delete(NOTE.to_owned()));
-        match change_principal {
-            true => assert_eq!(app.status_bar.flash_text(), Some(UNRESOLVED)),
-            false => {
-                app.await_memory_reply();
-                let flash = app.status_bar.flash_text().unwrap_or_default();
-                assert!(flash.starts_with(DELETED), "{flash}");
-            }
-        }
-        assert_eq!(
-            store
-                .list_memories(store.project_key())
-                .expect("owner list")
-                .len(),
-            usize::from(change_principal)
-        );
-        if change_principal {
-            let other = app.local_documents.as_ref().expect("store");
-            assert_eq!(
-                other
-                    .list_memories(other.project_key())
-                    .expect("other list")[0]
-                    .content,
-                CANARY
-            );
-        }
-        app.local_documents = None;
-        app.open_memory_inspector();
-        assert_eq!(app.status_bar.flash_text(), Some(UNRESOLVED));
-        app.handle_memory_action(MemoryAction::Delete(NOTE.to_owned()));
-        assert_eq!(
-            fs::read_to_string(legacy.join(NOTE)).expect("local canary"),
-            CANARY
-        );
     }
 
     #[test]
@@ -747,7 +577,7 @@ mod tests {
         app.handle_memory_action(MemoryAction::Scope(COLLECTION_SCOPE));
         app.await_memory_reply();
         let moved = collection_dir(&state, &Collection::fallback(), None).join(NOTE);
-        assert_eq!(app.locate_note(NOTE), Ok(NoteAt::File(moved.clone())));
+        assert_eq!(app.locate_note(NOTE), Ok(moved.clone()));
         assert_eq!(fs::read_to_string(moved).expect("moved"), MOVED_CONTENT);
     }
 

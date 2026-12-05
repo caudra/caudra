@@ -57,7 +57,7 @@ impl From<io::Error> for PrivateFileError {
     }
 }
 
-/// An explicit client-owned path, never resolved relative to a project or remote workspace.
+/// An explicit client-owned path, never resolved relative to a project.
 pub struct PrivateFile {
     path: PathBuf,
     max_bytes: usize,

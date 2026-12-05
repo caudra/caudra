@@ -698,11 +698,9 @@ mod tests {
     use crate::agent::speculative::{REVISED_INPUT, SpeculativeRuns};
     use crate::agent::tool_dispatch::{ResponseObservations, ToolOutcome};
     use crate::permissions::PermissionManager;
-    use crate::tools::registry::{
-        BoxFuture, PermissionIntent, ToolError, ToolRegistry, ToolSource,
-    };
+    use crate::tools::STALE_READ_MSG;
+    use crate::tools::registry::{ToolRegistry, ToolSource};
     use crate::tools::test_support::{stub_ctx, stub_ctx_with};
-    use crate::tools::{LockKey, STALE_READ_MSG};
     use async_lock::Barrier;
     use caudra_providers::DocumentSource;
     use caudra_storage::sessions::PermissionMode;
@@ -1490,10 +1488,10 @@ mod tests {
     /// finishing at all, since a sequential dispatch would park forever.
     struct BarrierTool {
         name: &'static str,
-        gate: Arc<async_lock::Barrier>,
+        gate: Arc<Barrier>,
     }
 
-    struct BarrierCall(Arc<async_lock::Barrier>);
+    struct BarrierCall(Arc<Barrier>);
 
     impl ToolInvocation for BarrierCall {
         fn start_header(&self, _root: &Path) -> HeaderFuture {
@@ -1933,7 +1931,7 @@ mod tests {
     #[test]
     fn children_really_do_overlap() {
         let registry = Arc::new(ToolRegistry::new());
-        let gate = Arc::new(async_lock::Barrier::new(2));
+        let gate = Arc::new(Barrier::new(2));
         for name in [PARK, RELEASE] {
             registry
                 .register(
@@ -2104,136 +2102,5 @@ mod tests {
             format!("{SEED}{FIRST_MARK}{SECOND_MARK}"),
             "{EXPECT_BOTH_APPLIED}"
         );
-    }
-
-    const PREPARING: &str = "preparing";
-    const KEY_FIELD: &str = "key";
-    const REMOTE_FILE: &str = "/workspace/contended.rs";
-    const OTHER_REMOTE_FILE: &str = "/workspace/other.rs";
-    const EXPECT_PREPARATION_LOCK: &str =
-        "a remote write's key stays locked from preparation through execution";
-
-    /// Stands in for a remote write, whose preparation fixes the version of
-    /// the file it will replace. The gauge counts calls between the start of
-    /// preparation and the end of execution, the span its key has to cover.
-    struct PreparingTool {
-        gauge: Arc<Gauge>,
-        gate: Arc<Barrier>,
-    }
-
-    struct PreparingCall {
-        gauge: Arc<Gauge>,
-        gate: Arc<Barrier>,
-        key: Option<String>,
-    }
-
-    impl PreparingCall {
-        async fn rendezvous(&self, ctx: &ToolContext) {
-            self.gate.wait().await;
-            if let Some(key) = &self.key {
-                assert!(
-                    future::poll_once(ctx.path_locks.acquire(&[LockKey::Remote(key.clone())], &[]))
-                        .await
-                        .is_none(),
-                    "{EXPECT_PREPARATION_LOCK}"
-                );
-            }
-        }
-    }
-
-    impl ToolInvocation for PreparingCall {
-        fn start_header(&self, _root: &Path) -> HeaderFuture {
-            HeaderFuture::Ready(HeaderResult::plain(PREPARING.to_owned()))
-        }
-        fn preflight_write_keys(&self, _ctx: &ToolContext) -> Vec<LockKey> {
-            self.key.iter().cloned().map(LockKey::Remote).collect()
-        }
-        fn preflight<'a>(
-            &'a self,
-            ctx: &'a ToolContext,
-        ) -> BoxFuture<'a, Result<Option<PermissionIntent>, ToolError>> {
-            Box::pin(async move {
-                let depth = self.gauge.inside.fetch_add(1, Ordering::SeqCst) + 1;
-                self.gauge.peak.fetch_max(depth, Ordering::SeqCst);
-                self.rendezvous(ctx).await;
-                Ok(None)
-            })
-        }
-        fn execute<'a>(self: Box<Self>, ctx: &'a ToolContext) -> ExecFuture<'a> {
-            Box::pin(async move {
-                self.rendezvous(ctx).await;
-                self.gauge.inside.fetch_sub(1, Ordering::SeqCst);
-                ToolExecResult::from(Ok::<_, String>(ToolOutput::Plain(BODY.into())))
-            })
-        }
-    }
-
-    impl Tool for PreparingTool {
-        fn name(&self) -> &str {
-            PREPARING
-        }
-        fn description(&self, _ctx: &DescriptionContext) -> Cow<'_, str> {
-            Cow::Borrowed("")
-        }
-        fn schema(&self) -> Value {
-            json!({ "type": "object", "properties": {} })
-        }
-        fn parse(&self, input: &Value) -> Result<Box<dyn ToolInvocation>, ParseError> {
-            Ok(Box::new(PreparingCall {
-                gauge: Arc::clone(&self.gauge),
-                gate: Arc::clone(&self.gate),
-                key: input[KEY_FIELD].as_str().map(str::to_owned),
-            }))
-        }
-    }
-
-    /// A remote write's key is held from before its preparation to the end of
-    /// its execution, so a second write to that file prepares only once the
-    /// first has published. Other files, and calls naming none, such as a
-    /// shell command, run alongside it.
-    #[test_case(Some(REMOTE_FILE), Some(REMOTE_FILE), 1 ; "one_remote_file_is_serialized")]
-    #[test_case(Some(REMOTE_FILE), Some(OTHER_REMOTE_FILE), 2 ; "different_remote_files_overlap")]
-    #[test_case(Some(REMOTE_FILE), None, 2 ; "a_call_naming_no_file_overlaps_a_writer")]
-    fn remote_write_keys_cover_preparation_through_execution(
-        first: Option<&str>,
-        second: Option<&str>,
-        expected_peak: usize,
-    ) {
-        let gauge = Arc::new(Gauge::default());
-        let registry = Arc::new(ToolRegistry::new());
-        registry
-            .register(
-                Arc::new(PreparingTool {
-                    gauge: Arc::clone(&gauge),
-                    gate: Arc::new(Barrier::new(expected_peak)),
-                }),
-                ToolSource::Native {
-                    owner: super::super::OWNER.into(),
-                    contract: PREPARING.into(),
-                    trusted: true,
-                },
-            )
-            .expect("registering a stub child");
-        let mut ctx = stub_ctx(&AgentMode::Build);
-        ctx.registry = Arc::clone(&registry);
-
-        let result = smol::block_on(async {
-            parsed(calls(json!([
-                { "tool": PREPARING, KEY_FIELD: first },
-                { "tool": PREPARING, KEY_FIELD: second },
-            ])))
-            .unwrap()
-            .execute(&ctx)
-            .await
-        });
-
-        let Ok(ToolOutput::Batch { entries, .. }) = result.output else {
-            panic!("expected a batch result");
-        };
-        assert!(
-            entries.iter().all(|e| e.status == BatchToolStatus::Success),
-            "{entries:?}"
-        );
-        assert_eq!(gauge.peak.load(Ordering::SeqCst), expected_peak);
     }
 }

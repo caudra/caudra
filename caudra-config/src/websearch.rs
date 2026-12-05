@@ -497,7 +497,7 @@ mod tests {
     use crate::config_file::{CONFIG_FILE, load_global_config};
 
     const ORIGINAL: &str =
-        "# my settings\nversion = 10\n\n[ui]\n# keep this\ntheme = \"dark\" # trailing\n";
+        "# my settings\nversion = 11\n\n[ui]\n# keep this\ntheme = \"dark\" # trailing\n";
     const URL: &str = "http://100.64.0.2:8787";
     const SECRET: &str = "secret-canary";
     const KEY_REFERENCE: &str = "{env:HOME}";

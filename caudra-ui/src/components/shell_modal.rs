@@ -63,8 +63,6 @@ const MAIN_OWNER: &str = "main";
 const AGENT_OWNER: &str = "agent";
 const FOREGROUND: &str = "foreground";
 const BACKGROUND: &str = "background";
-const LOCAL: &str = "local";
-const REMOTE: &str = "remote";
 const STATE_LABEL: &str = "State";
 const OWNER_LABEL: &str = "Owner";
 const WORKDIR_LABEL: &str = "Workdir";
@@ -868,15 +866,7 @@ fn header_lines(item: &ShellItem, width: u16) -> Vec<Line<'static>> {
     match &item.source {
         ShellSource::Foreground(view) => {
             let record = &view.record;
-            let workdir = match record.remote {
-                Some(remote) => format!(
-                    "{}{SEPARATOR}{}",
-                    record.workdir,
-                    if remote { REMOTE } else { LOCAL }
-                ),
-                None => record.workdir.clone(),
-            };
-            facts.push(fact(WORKDIR_LABEL, &workdir, t.tool));
+            facts.push(fact(WORKDIR_LABEL, &record.workdir, t.tool));
             if let Some(timeout) = record.timeout_ms {
                 facts.push(fact(
                     TIMEOUT_LABEL,
@@ -1119,7 +1109,6 @@ mod tests {
             command: COMMAND.into(),
             command_truncated: false,
             workdir: WORKDIR.into(),
-            remote: Some(false),
             timeout_ms: Some(MILLIS_PER_SECOND),
             created_at_ms,
             finished_at_ms: (!state.is_active()).then_some(created_at_ms + 1),

@@ -15,8 +15,6 @@ const COMMITTED_PLAN_PATH: &str = "/unreadable/committed-plan.md";
 
 const STALE_PLAN_PATH: &str = "/unreadable/stale-plan.md";
 
-const STALE_PLAN_REF: &str = "plan-stale";
-
 const COMMITTED_PLAN_CALL: &str = "committed-plan-write";
 
 const VIEW_DEFAULT_MSG: &str = "an app with no recognized stored mode opens every card";
@@ -54,13 +52,9 @@ const BINDING_OVERRIDDEN: &str = "a bound Plan job must decide what a plan run u
 
 const POLICY_IGNORED: &str = "a model the policy refuses must not be asked for";
 
-#[test_case(false; "local")]
-#[test_case(true; "remote")]
-fn tools_preview_same_model_toggles_are_isolated_and_cached(remote: bool) {
+#[test]
+fn tools_preview_same_model_toggles_are_isolated_and_cached() {
     let mut app = tools_preview_app();
-    if remote {
-        app.state.plan = PlanState::RemoteDrafting(PlanRef::new(COMMITTED_PLAN_REF).unwrap());
-    }
     let plan_before = app.state.plan.clone();
     let mode_before = app.execution_mode.as_ref().unwrap().load_full();
     let applied_before = (app.state.applied_mode, app.state.applied_model.clone());
@@ -355,7 +349,6 @@ fn fresh_session_uses_local_plan_until_matching_tool_completion() {
         annotation: None,
         written_path: None,
         written_paths: vec![plan_path.to_string_lossy().into_owned()],
-        remote_written_paths: false,
         output_ref: None,
         output_limits: None,
         model_suffix: None,
@@ -471,7 +464,6 @@ fn tool_done_transitions_plan_to_ready(
         annotation: None,
         written_path,
         written_paths: Vec::new(),
-        remote_written_paths: false,
         output_ref: None,
         output_limits: None,
         model_suffix: None,
@@ -482,52 +474,6 @@ fn tool_done_transitions_plan_to_ready(
     }))));
 
     assert_eq!(app.state.plan.is_ready(), expect_ready);
-}
-
-#[test]
-fn tool_done_completes_only_the_matching_remote_plan() {
-    let expected =
-        caudra_workspace::PlanRef::new(format!("plan-{}", "a".repeat(32))).expect("plan ref");
-    let other =
-        caudra_workspace::PlanRef::new(format!("plan-{}", "b".repeat(32))).expect("plan ref");
-    let mut app = test_app();
-    app.state.mode = Mode::Plan;
-    app.state.plan = PlanState::RemoteDrafting(expected.clone());
-    app.state.applied_mode = Mode::Plan;
-    app.status = Status::Streaming;
-    app.run_id = 1;
-
-    let event = |reference: &caudra_workspace::PlanRef| {
-        agent_msg(AgentEvent::ToolDone(Box::new(ToolDoneEvent {
-            id: reference.as_str().into(),
-            tool: plan::NAME.into(),
-            output: ToolOutput::Plain("wrote plan".into()),
-            is_error: false,
-            annotation: Some(
-                PlanWriteResult::new(
-                    PlanTarget::Remote(reference.clone()),
-                    HANDOFF_PLAN_CONTENT.into(),
-                )
-                .annotation()
-                .unwrap(),
-            ),
-            written_path: None,
-            written_paths: Vec::new(),
-            remote_written_paths: false,
-            output_ref: None,
-            output_limits: None,
-            model_suffix: None,
-            model_output: None,
-            model_output_from_ref: false,
-            documents: Vec::new(),
-            accounting: ToolAccounting::default(),
-        })))
-    };
-
-    app.update(event(&other));
-    assert_eq!(app.state.plan, PlanState::RemoteDrafting(expected.clone()));
-    app.update(event(&expected));
-    assert_eq!(app.state.plan, PlanState::RemoteReady(expected));
 }
 
 #[test]
@@ -1045,13 +991,9 @@ fn a_press_leaves_the_plan_form_standing() {
 
 // --- Plan form integration tests ---
 
-fn implement_msg(app: &App, remote: bool, parallel: bool) -> String {
-    let header = if remote {
-        format!("{} {}.", plan::IMPLEMENT_VERB, plan::SESSION_PLAN_LABEL)
-    } else {
-        let path = Path::new(&app.state.session.cwd).join(HANDOFF_PLAN_FILE);
-        format!("{} from `{}`.", plan::IMPLEMENT_PLAN_PREFIX, path.display())
-    };
+fn implement_msg(app: &App, parallel: bool) -> String {
+    let path = Path::new(&app.state.session.cwd).join(HANDOFF_PLAN_FILE);
+    let header = format!("{} from `{}`.", plan::IMPLEMENT_PLAN_PREFIX, path.display());
     let hint = if parallel {
         format!(" {IMPLEMENT_PARALLEL_HINT}")
     } else {
@@ -1077,7 +1019,6 @@ fn tool_done_write_opens_plan_form(mode: Mode, expect_form: bool) {
         annotation: None,
         written_path: Some("/tmp/plans/test.md".into()),
         written_paths: Vec::new(),
-        remote_written_paths: false,
         output_ref: None,
         output_limits: None,
         model_suffix: None,
@@ -1118,7 +1059,6 @@ fn re_edit_keeps_plan_form_visible() {
         annotation: None,
         written_path: Some("test-plan.md".into()),
         written_paths: Vec::new(),
-        remote_written_paths: false,
         output_ref: None,
         output_limits: None,
         model_suffix: None,
@@ -1151,7 +1091,7 @@ fn plan_form_menu_options(
         assert_eq!(app.state.mode, Mode::Plan);
         assert!(app.state.plan.is_ready());
         assert!(
-            matches!(&actions[..], [Action::ClearAndImplement(handoff)] if handoff.input.message == implement_msg(&app, false, false))
+            matches!(&actions[..], [Action::ClearAndImplement(handoff)] if handoff.input.message == implement_msg(&app, false))
         );
         return;
     }
@@ -1167,7 +1107,7 @@ fn plan_form_menu_options(
             .any(|a| matches!(a, Action::RequestNewSession)),
         has_new_session
     );
-    let expected_msg = implement_msg(&app, false, PlanForm::new().parallel());
+    let expected_msg = implement_msg(&app, PlanForm::new().parallel());
     assert_eq!(
         actions
             .iter()
@@ -1183,7 +1123,7 @@ fn plan_form_implement_toggled_parallel() {
     app.update(Msg::Key(key(KeyCode::Down)));
     app.update(Msg::Key(key(KeyCode::Down)));
     let actions = app.update(Msg::Key(key(KeyCode::Enter)));
-    let expected_msg = implement_msg(&app, false, !PlanForm::new().parallel());
+    let expected_msg = implement_msg(&app, !PlanForm::new().parallel());
     assert!(
         actions
             .iter()
@@ -1191,20 +1131,14 @@ fn plan_form_implement_toggled_parallel() {
     );
 }
 
-#[test_case(false, false ; "local")]
-#[test_case(false, true ; "local_parallel")]
-#[test_case(true, false ; "remote")]
-#[test_case(true, true ; "remote_parallel")]
-fn implement_message_names_the_plan_and_never_a_revision(remote: bool, parallel: bool) {
-    let mut app = if remote {
-        remote_plan_app()
-    } else {
-        plan_app()
-    };
+#[test_case(false ; "local")]
+#[test_case(true ; "local_parallel")]
+fn implement_message_names_the_plan_and_never_a_revision(parallel: bool) {
+    let mut app = plan_app();
     if parallel {
         app.update(Msg::Key(key(KeyCode::Char(' '))));
     }
-    let expected = implement_msg(&app, remote, parallel);
+    let expected = implement_msg(&app, parallel);
     let actions = app.implement_plan(false);
     let message = actions
         .iter()
@@ -1221,7 +1155,7 @@ fn implement_message_names_the_plan_and_never_a_revision(remote: bool, parallel:
 #[test_case(true ; "clear_and_implement")]
 fn plan_handoff_captures_content_before_consumption(clear: bool) {
     let mut app = plan_app();
-    let expected = implement_msg(&app, false, false);
+    let expected = implement_msg(&app, false);
     let actions = app.implement_plan(clear);
     let path = Path::new(&app.state.session.cwd).join(HANDOFF_PLAN_FILE);
     PlanFile::new(path.clone())
@@ -1260,14 +1194,9 @@ fn plan_handoff_captures_content_before_consumption(clear: bool) {
 
 /// Implement leaves the session bound to its plan, drafting again, so a
 /// return to Plan revises the same document rather than starting another.
-#[test_case(false; "local")]
-#[test_case(true; "remote")]
-fn implement_keeps_the_session_plan_for_a_return_to_plan(remote: bool) {
-    let mut app = if remote {
-        remote_plan_app()
-    } else {
-        plan_app()
-    };
+#[test]
+fn implement_keeps_the_session_plan_for_a_return_to_plan() {
+    let mut app = plan_app();
     let planning = app.agent_mode();
     let bound = app.state.plan.target();
 
@@ -1394,73 +1323,55 @@ fn native_plan_completion_uses_committed_authority(
     error: bool,
     expected: bool,
 ) {
-    for remote in [false, true] {
-        let mut app = test_app();
-        app.state.mode = selected;
-        app.state.plan = if remote {
-            PlanState::RemoteDrafting(PlanRef::new(COMMITTED_PLAN_REF).unwrap())
+    let mut app = test_app();
+    app.state.mode = selected;
+    app.state.plan = PlanState::Drafting(COMMITTED_PLAN_PATH.into());
+    app.execution_mode = Some(Arc::new(ArcSwap::from_pointee(
+        app.agent_mode_for(execution),
+    )));
+    app.status = Status::Streaming;
+    app.run_id = 1;
+    let target = PlanTarget::Local(
+        if stale {
+            STALE_PLAN_PATH
         } else {
-            PlanState::Drafting(COMMITTED_PLAN_PATH.into())
-        };
-        app.execution_mode = Some(Arc::new(ArcSwap::from_pointee(
-            app.agent_mode_for(execution),
-        )));
-        app.status = Status::Streaming;
-        app.run_id = 1;
-        let target = if remote {
-            PlanTarget::Remote(
-                PlanRef::new(if stale {
-                    STALE_PLAN_REF
-                } else {
-                    COMMITTED_PLAN_REF
-                })
-                .unwrap(),
-            )
-        } else {
-            PlanTarget::Local(
-                if stale {
-                    STALE_PLAN_PATH
-                } else {
-                    COMMITTED_PLAN_PATH
-                }
-                .into(),
-            )
-        };
-        let written = PlanWriteResult::new(target, HANDOFF_PLAN_CONTENT.into());
-        let mut done = ToolDoneEvent::error(COMMITTED_PLAN_CALL.into(), HANDOFF_PLAN_CONTENT);
-        done.tool = plan::NAME.into();
-        done.is_error = error;
-        done.output = ToolOutput::Markdown(HANDOFF_PLAN_CONTENT.into());
-        done.annotation = Some(written.annotation().unwrap());
-        let event = AgentEvent::ToolDone(Box::new(done));
-        app.update(if child {
-            subagent_msg(event, "child", None)
-        } else {
-            agent_msg(event)
-        });
-        assert_eq!(app.state.plan.is_ready(), expected);
-        assert_eq!(app.plan_form.is_visible(), expected);
-        assert_eq!(app.main_chat().last_message_is_plan(), expected);
-        if expected {
-            assert_eq!(app.main_chat().last_message_text(), HANDOFF_PLAN_CONTENT);
-            let stored = &app.state.session.tool_outputs()[COMMITTED_PLAN_CALL];
-            let restored: ToolOutput =
-                serde_json::from_str(&serde_json::to_string(stored).unwrap()).unwrap();
-            assert_eq!(restored.plan_write_result(), Some(written.clone()));
-            let messages = app.main_chat().message_count();
-            let mut duplicate =
-                ToolDoneEvent::error(COMMITTED_PLAN_CALL.into(), HANDOFF_PLAN_CHANGED);
-            duplicate.tool = plan::NAME.into();
-            app.update(agent_msg(AgentEvent::ToolDone(Box::new(duplicate))));
-            assert_eq!(app.main_chat().message_count(), messages);
-            assert_eq!(
-                app.state.session.tool_outputs()[COMMITTED_PLAN_CALL].plan_write_result(),
-                Some(written)
-            );
+            COMMITTED_PLAN_PATH
         }
-        if child {
-            assert!(!app.chats[1].last_message_is_plan());
-        }
+        .into(),
+    );
+    let written = PlanWriteResult::new(target, HANDOFF_PLAN_CONTENT.into());
+    let mut done = ToolDoneEvent::error(COMMITTED_PLAN_CALL.into(), HANDOFF_PLAN_CONTENT);
+    done.tool = plan::NAME.into();
+    done.is_error = error;
+    done.output = ToolOutput::Markdown(HANDOFF_PLAN_CONTENT.into());
+    done.annotation = Some(written.annotation().unwrap());
+    let event = AgentEvent::ToolDone(Box::new(done));
+    app.update(if child {
+        subagent_msg(event, "child", None)
+    } else {
+        agent_msg(event)
+    });
+    assert_eq!(app.state.plan.is_ready(), expected);
+    assert_eq!(app.plan_form.is_visible(), expected);
+    assert_eq!(app.main_chat().last_message_is_plan(), expected);
+    if expected {
+        assert_eq!(app.main_chat().last_message_text(), HANDOFF_PLAN_CONTENT);
+        let stored = &app.state.session.tool_outputs()[COMMITTED_PLAN_CALL];
+        let restored: ToolOutput =
+            serde_json::from_str(&serde_json::to_string(stored).unwrap()).unwrap();
+        assert_eq!(restored.plan_write_result(), Some(written.clone()));
+        let messages = app.main_chat().message_count();
+        let mut duplicate = ToolDoneEvent::error(COMMITTED_PLAN_CALL.into(), HANDOFF_PLAN_CHANGED);
+        duplicate.tool = plan::NAME.into();
+        app.update(agent_msg(AgentEvent::ToolDone(Box::new(duplicate))));
+        assert_eq!(app.main_chat().message_count(), messages);
+        assert_eq!(
+            app.state.session.tool_outputs()[COMMITTED_PLAN_CALL].plan_write_result(),
+            Some(written)
+        );
+    }
+    if child {
+        assert!(!app.chats[1].last_message_is_plan());
     }
 }
 
@@ -1481,38 +1392,23 @@ fn plan_handoff_uses_execution_not_selection(selected: Mode, execution: Mode, ex
     }
 }
 
-#[test_case(false, false, false, false, true; "local")]
-#[test_case(true, false, false, false, true; "remote")]
-#[test_case(true, true, false, false, false; "subagent")]
-#[test_case(false, false, true, false, false; "error")]
-#[test_case(false, false, false, true, false; "stale_target")]
-fn batch_plan_completion_checks_authority(
-    remote: bool,
-    child: bool,
-    error: bool,
-    stale: bool,
-    expected: bool,
-) {
+#[test_case(false, false, false, true; "local")]
+#[test_case(true, false, false, false; "subagent")]
+#[test_case(false, true, false, false; "error")]
+#[test_case(false, false, true, false; "stale_target")]
+fn batch_plan_completion_checks_authority(child: bool, error: bool, stale: bool, expected: bool) {
     let mut app = streaming_app();
     app.state.mode = Mode::Plan;
     app.state.applied_mode = Mode::Plan;
-    app.state.plan = if remote {
-        PlanState::RemoteDrafting(PlanRef::new(COMMITTED_PLAN_REF).unwrap())
-    } else {
-        PlanState::Drafting(COMMITTED_PLAN_PATH.into())
-    };
-    let target = if remote {
-        PlanTarget::Remote(PlanRef::new(COMMITTED_PLAN_REF).unwrap())
-    } else {
-        PlanTarget::Local(
-            if stale {
-                STALE_PLAN_PATH
-            } else {
-                COMMITTED_PLAN_PATH
-            }
-            .into(),
-        )
-    };
+    app.state.plan = PlanState::Drafting(COMMITTED_PLAN_PATH.into());
+    let target = PlanTarget::Local(
+        if stale {
+            STALE_PLAN_PATH
+        } else {
+            COMMITTED_PLAN_PATH
+        }
+        .into(),
+    );
     let written = PlanWriteResult::new(target, HANDOFF_PLAN_CONTENT.into());
     let event = || {
         AgentEvent::BatchProgress(Box::new(BatchProgressEvent {
@@ -1570,7 +1466,6 @@ fn rewrite_plan(app: &mut App) {
         annotation: None,
         written_path: Some("test-plan.md".into()),
         written_paths: Vec::new(),
-        remote_written_paths: false,
         output_ref: None,
         output_limits: None,
         model_suffix: None,

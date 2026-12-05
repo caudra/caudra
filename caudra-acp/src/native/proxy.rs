@@ -882,15 +882,15 @@ fn restored(outcome: WireOutcome) -> Result<Restored, ControlError> {
 }
 
 /// The move `transition` names as the host resolves it. A restore is the host's own front
-/// end's, and a remote workspace's move goes by the path its user named.
+/// end's.
 fn wire_transition(transition: Transition) -> Result<WireTransition, ControlError> {
     match transition {
         Transition::Profile { name, .. } => Ok(WireTransition::Profile { name }),
         Transition::Rebind(target) | Transition::HeldRebind { target, .. } => {
             Ok(WireTransition::Rebind {
-                cwd: match *target {
-                    WorkspaceRebindTarget::Local { cwd, .. } => cwd,
-                    WorkspaceRebindTarget::Remote { change, .. } => change.display_path.into(),
+                cwd: {
+                    let WorkspaceRebindTarget::Local { cwd, .. } = *target;
+                    cwd
                 },
             })
         }

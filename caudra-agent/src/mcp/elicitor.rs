@@ -262,7 +262,6 @@ mod tests {
     use super::*;
     use crate::autopilot::{ActionName, AutopilotDecision, ScriptedProvider, Step, engaged_handle};
     use crate::mcp::call::CallScope;
-    use crate::mcp::config::LocalExecutionPolicy;
     use crate::mcp::elicitation::MASKED_ANSWER;
     use crate::mcp::protocol::TOOLS_CALL_METHOD;
     use crate::mcp::stdio::StdioTransport;
@@ -757,8 +756,6 @@ cat >/dev/null
             &["-c".into(), ELICITING_SERVER.into()],
             &HashMap::from([(ELICITATION_ENV.into(), elicitation.to_string())]),
             CALL_TIMEOUT,
-            LocalExecutionPolicy::Embedded,
-            true,
         )
         .unwrap();
         let scope = CallScope::new(

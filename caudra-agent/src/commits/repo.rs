@@ -12,9 +12,9 @@ use caudra_workspace::ScmChangeKind;
 use gix::bstr::ByteSlice;
 use gix::object::tree::diff::{Action, Change as TreeChange};
 
-/// How far back a commit mention can reach. One number governs the local read,
-/// the window a remote workspace is asked for, and the search send-time
-/// resolution runs, so the popup can only ever offer a commit that resolves.
+/// How far back a commit mention can reach. One number governs the read and
+/// the search send-time resolution runs, so the popup can only ever offer a
+/// commit that resolves.
 pub const LOG_WINDOW: usize = 200;
 /// Digits of an abbreviated hash, matching what the workbench displays.
 pub const ID_LENGTH: usize = 7;
@@ -199,8 +199,7 @@ fn subject_of(commit: &gix::Commit<'_>) -> Result<String, CommitError> {
 /// Splits a raw commit message into its subject line and the rest.
 ///
 /// The first line alone is the subject, which is what git's own abbreviation
-/// does and what the remote workspace reports, so local and remote mentions
-/// read the same however the commit was wrapped.
+/// does, so mentions read the same however the commit was wrapped.
 fn split_message(message: &str) -> (String, String) {
     let message = message.trim_end();
     let (subject, body) = message.split_once('\n').unwrap_or((message, ""));

@@ -55,8 +55,8 @@ const ASKED_ONCE: &str = "the first client to respond settles the question, once
 fn asking(models: &Models) -> AcpParams {
     let mut params = params(SELECTED_SPEC, models);
     let resolve = Arc::clone(&params.runtime_resolver);
-    params.runtime_resolver = Arc::new(move |cwd, stored| {
-        let runtime = resolve(cwd, stored)?;
+    params.runtime_resolver = Arc::new(move |cwd| {
+        let runtime = resolve(cwd)?;
         runtime
             .registry
             .register(Arc::new(QuestionTool), NamedMock::source())

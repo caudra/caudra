@@ -1372,7 +1372,7 @@ impl From<&AgentMode> for WireMode {
     fn from(mode: &AgentMode) -> Self {
         match mode {
             AgentMode::Build => Self::Build,
-            AgentMode::Plan(_) | AgentMode::RemotePlan(_) => Self::Plan,
+            AgentMode::Plan(_) => Self::Plan,
             AgentMode::ReadOnly => Self::ReadOnly,
         }
     }
@@ -2103,9 +2103,6 @@ fn validate_descriptor(descriptor: &PeerDescriptor) -> Result<(), String> {
     if descriptor.name.len() > MAX_LABEL_BYTES || descriptor.cwd.as_os_str().len() > MAX_PATH_BYTES
     {
         return Err("Peer name or workspace path exceeds the metadata limit".into());
-    }
-    if matches!(descriptor.mode, AgentMode::RemotePlan(_)) {
-        return Err("Remote workspaces cannot register local peer messaging".into());
     }
     Ok(())
 }

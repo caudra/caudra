@@ -378,7 +378,7 @@ pub fn generate() -> String {
     .unwrap();
     writeln!(
         out,
-        "- **`/restart`**: stop every session and start Caudra again on the same tabs, with the flags it was started with, such as `--yolo` or `--workcell-profile`. It leaves out the flags for the first session, such as `--prompt` and `--model`, because the sessions keep their own. Caudra runs the binary at the path it started from, or the first `caudra` on `PATH` when you started it by name, so a binary you rebuilt or updated there takes over. It first runs that binary with `--version`, and when that fails or takes more than 5 seconds, the sessions reopen with a warning that says why. Work that was running is interrupted, and `agent.resume_interrupted` decides whether it resumes. An `--ephemeral` run refuses, because its sessions end with it."
+        "- **`/restart`**: stop every session and start Caudra again on the same tabs, with the flags it was started with, such as `--yolo` or `--link`. It leaves out the flags for the first session, such as `--prompt` and `--model`, because the sessions keep their own. Caudra runs the binary at the path it started from, or the first `caudra` on `PATH` when you started it by name, so a binary you rebuilt or updated there takes over. It first runs that binary with `--version`, and when that fails or takes more than 5 seconds, the sessions reopen with a warning that says why. Work that was running is interrupted, and `agent.resume_interrupted` decides whether it resumes. An `--ephemeral` run refuses, because its sessions end with it."
     )
     .unwrap();
     writeln!(

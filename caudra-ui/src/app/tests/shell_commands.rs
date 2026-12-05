@@ -169,62 +169,6 @@ fn a_goal_another_controller_clears_is_named() {
     );
 }
 
-#[derive(Default)]
-struct TestRemoteControl(std::sync::Mutex<Vec<caudra_workspace::WorkspaceControlCommand>>);
-
-#[async_trait::async_trait]
-impl caudra_workspace::WorkspaceControlService for TestRemoteControl {
-    async fn execute(
-        &self,
-        command: caudra_workspace::WorkspaceControlCommand,
-    ) -> Result<String, WorkspaceError> {
-        self.0.lock().unwrap().push(command);
-        Ok("Remote control response".to_owned())
-    }
-}
-
-#[test_case("status", true; "status")]
-#[test_case("pending", true; "pending")]
-#[test_case("reconnect", true; "reconnect")]
-#[test_case("reconcile", true; "reconcile")]
-#[test_case("acknowledge operation", false; "confirmation_required")]
-#[test_case("acknowledge operation --accept-possible-effects", true; "confirmed")]
-fn remote_ui_command_uses_the_dedicated_controller(args: &str, dispatched: bool) {
-    let mut app = test_app();
-    let original = remote_workspace_session();
-    let control = Arc::new(TestRemoteControl::default());
-    app.workspace_session = Some(
-        WorkspaceSession::new(
-            WorkspaceHandle::new(
-                original.binding().authority().clone(),
-                WorkspaceCapabilities::default(),
-                WorkspaceServices {
-                    control: Some(control.clone()),
-                    ..Default::default()
-                },
-            )
-            .unwrap(),
-            original.binding().clone(),
-            original.cursor().clone(),
-        )
-        .unwrap(),
-    );
-    let actions = app.execute_command(
-        ParsedCommand {
-            name: "/remote".into(),
-            args: args.into(),
-        },
-        0,
-    );
-    let [Action::RemoteControl(args)] = actions.as_slice() else {
-        panic!("expected dedicated control action");
-    };
-    let (tx, rx) = flume::bounded(1);
-    super::shell::spawn_remote_control(app.workspace_session.clone(), args.clone(), tx);
-    app.handle_shell_event(smol::block_on(rx.recv_async()).unwrap());
-    assert_eq!(!control.0.lock().unwrap().is_empty(), dispatched);
-}
-
 #[test]
 fn reserved_shell_survives_parent_done_until_shell_done() {
     let mut app = streaming_app_with_history();

@@ -961,7 +961,7 @@ pub struct StatusBar {
     cwd_branch: String,
     pub flash_duration: Duration,
     branch_update_rx: Option<flume::Receiver<()>>,
-    cwd: Option<String>,
+    cwd: String,
     marquee: Marquee,
     automations: AutomationChip,
     link: Option<LinkStatus>,
@@ -1048,18 +1048,14 @@ impl Marquee {
 }
 
 impl StatusBar {
-    pub fn new(flash_duration: Duration, cwd: &str, remote: bool) -> Self {
+    pub fn new(flash_duration: Duration, cwd: &str) -> Self {
         Self {
             flash: None,
             started_at: Instant::now(),
-            cwd_branch: if remote {
-                cwd.to_owned()
-            } else {
-                cwd_branch_label(cwd)
-            },
+            cwd_branch: cwd_branch_label(cwd),
             flash_duration,
-            branch_update_rx: (!remote).then(|| spawn_branch_watcher(cwd)).flatten(),
-            cwd: (!remote).then(|| cwd.to_owned()),
+            branch_update_rx: spawn_branch_watcher(cwd),
+            cwd: cwd.to_owned(),
             marquee: Marquee::default(),
             automations: AutomationChip::default(),
             link: None,
@@ -1122,13 +1118,7 @@ impl StatusBar {
     pub fn refresh_cwd(&mut self, cwd: &str) {
         self.cwd_branch = cwd_branch_label(cwd);
         self.branch_update_rx = spawn_branch_watcher(cwd);
-        self.cwd = Some(cwd.to_owned());
-    }
-
-    pub fn set_remote_cwd(&mut self, cwd: String) {
-        self.cwd_branch = cwd;
-        self.branch_update_rx = None;
-        self.cwd = None;
+        self.cwd = cwd.to_owned();
     }
 
     pub fn poll_branch_update(&mut self) -> Dirty {
@@ -1138,10 +1128,7 @@ impl StatusBar {
         if rx.try_iter().next().is_none() {
             return Dirty::NO;
         }
-        let Some(cwd) = &self.cwd else {
-            return Dirty::NO;
-        };
-        let branch = cwd_branch_label(cwd);
+        let branch = cwd_branch_label(&self.cwd);
         let changed = branch != self.cwd_branch;
         self.cwd_branch = branch;
         Dirty::from(changed)
@@ -3156,7 +3143,7 @@ mod tests {
     }
 
     fn draw(ctx: &StatusBarContext<'_>, width: u16, rows: u16) -> Drawn {
-        draw_bar(&mut StatusBar::new(FLASH_TTL, ".", false), ctx, width, rows)
+        draw_bar(&mut StatusBar::new(FLASH_TTL, "."), ctx, width, rows)
     }
 
     fn draw_bar(bar: &mut StatusBar, ctx: &StatusBarContext<'_>, width: u16, rows: u16) -> Drawn {
@@ -3197,7 +3184,7 @@ mod tests {
 
     fn render_fixture(fixture: Fixture<'_>, rows: u16) -> Drawn {
         let width = fixture.width;
-        let mut bar = StatusBar::new(FLASH_TTL, ".", false);
+        let mut bar = StatusBar::new(FLASH_TTL, ".");
         let _ = bar.set_automations(fixture.automations.clone());
         draw_bar(&mut bar, &fixture.into_ctx(), width, rows)
     }
@@ -3228,7 +3215,7 @@ mod tests {
         let fixture = Fixture::default();
         let width = fixture.width;
         let ctx = fixture.into_ctx();
-        let mut bar = StatusBar::new(FLASH_TTL, ".", false);
+        let mut bar = StatusBar::new(FLASH_TTL, ".");
         bar.set_link(Some(link_status(true)));
         let drawn = draw_bar(&mut bar, &ctx, width, rows);
         assert!(drawn.rows.iter().any(|row| row.contains(LINK_LABEL)));
@@ -3260,7 +3247,7 @@ mod tests {
         let fixture = Fixture::default();
         let width = fixture.width;
         let ctx = fixture.into_ctx();
-        let mut bar = StatusBar::new(FLASH_TTL, ".", false);
+        let mut bar = StatusBar::new(FLASH_TTL, ".");
         let shows_chip = |bar: &mut StatusBar, clients_seen: bool| {
             bar.set_link(Some(LinkStatus {
                 condition,
@@ -3968,7 +3955,7 @@ mod tests {
             ..Default::default()
         }
         .into_ctx();
-        let bar = StatusBar::new(FLASH_TTL, ".", false);
+        let bar = StatusBar::new(FLASH_TTL, ".");
         let slot = bar.spinner_slot(&ctx);
         assert_eq!(slot.style, theme::current().status_notice);
         assert_ne!(slot.content, SPINNER_SLOT_BLANK);
@@ -4128,7 +4115,7 @@ mod tests {
 
     #[test]
     fn an_active_marquee_claims_only_its_step_cadence() {
-        let mut bar = StatusBar::new(FLASH_TTL, ".", false);
+        let mut bar = StatusBar::new(FLASH_TTL, ".");
         bar.marquee.active = Some(MarqueeState {
             target: StatusBarHitTarget::ChatName,
             source: "a long chat name".into(),
@@ -4667,7 +4654,7 @@ mod tests {
 
     #[test]
     fn an_unchanged_automation_chip_asks_for_no_repaint() {
-        let mut bar = StatusBar::new(FLASH_TTL, ".", false);
+        let mut bar = StatusBar::new(FLASH_TTL, ".");
         let chip = AutomationChip {
             armed: ARMED_AUTOMATIONS,
             unseen_failures: 0,
@@ -5345,7 +5332,7 @@ mod tests {
     #[test_case(true,  FLASH_TTL      => Dirty::NO  ; "flash_still_visible")]
     #[test_case(true,  Duration::ZERO => Dirty::YES ; "flash_expired")]
     fn clear_expired_hint_owes_the_frame_only_once(flashing: bool, ttl: Duration) -> Dirty {
-        let mut bar = StatusBar::new(ttl, ".", false);
+        let mut bar = StatusBar::new(ttl, ".");
         if flashing {
             bar.flash(FLASH_MSG.into());
         }
@@ -5368,7 +5355,7 @@ mod tests {
         elapsed: Duration,
         expired: bool,
     ) {
-        let mut bar = StatusBar::new(DEFAULT_FLASH_TTL, ".", true);
+        let mut bar = StatusBar::new(DEFAULT_FLASH_TTL, ".");
         match explicit_duration {
             Some(duration) => bar.flash_for(FLASH_MSG.into(), duration),
             None => bar.flash(FLASH_MSG.into()),
@@ -5388,7 +5375,7 @@ mod tests {
     #[test_case(false; "ordinary_replaces_explicit")]
     #[test_case(true; "explicit_replaces_ordinary")]
     fn replacing_a_flash_replaces_its_lifetime(explicit_replacement: bool) {
-        let mut bar = StatusBar::new(DEFAULT_FLASH_TTL, ".", true);
+        let mut bar = StatusBar::new(DEFAULT_FLASH_TTL, ".");
         let lifetime = if explicit_replacement {
             bar.flash(FLASH_MSG.into());
             bar.flash_for(REPLACEMENT_FLASH_MSG.into(), SHORT_FLASH_TTL);
@@ -5433,13 +5420,13 @@ mod tests {
         let cwd = std::env::current_dir().unwrap();
         let label = cwd_branch_label(&cwd.to_string_lossy());
         let (tx, rx) = flume::bounded(1);
-        let mut bar = StatusBar::new(FLASH_TTL, ".", false);
+        let mut bar = StatusBar::new(FLASH_TTL, ".");
         bar.cwd_branch = if stale {
             STALE_BRANCH.into()
         } else {
             label.clone()
         };
-        bar.cwd = Some(cwd.to_string_lossy().into_owned());
+        bar.cwd = cwd.to_string_lossy().into_owned();
         bar.branch_update_rx = Some(rx);
         tx.send(()).unwrap();
 
@@ -5454,7 +5441,7 @@ mod tests {
 
     #[test]
     fn clear_flash_removes_flash() {
-        let mut bar = StatusBar::new(Duration::from_secs(999), ".", false);
+        let mut bar = StatusBar::new(Duration::from_secs(999), ".");
         bar.flash("Copied".into());
         bar.clear_flash();
         assert!(bar.flash.is_none());
@@ -5685,9 +5672,9 @@ mod tests {
 
     fn tip_for(target: StatusBarHitTarget, fixture: Fixture<'_>) -> String {
         let ctx = fixture.into_ctx();
-        StatusBar::new(FLASH_TTL, TIP_CWD, true)
-            .chip_tip(target, &ctx)
-            .expect(TIP_MISSING)
+        let mut bar = StatusBar::new(FLASH_TTL, ".");
+        bar.cwd_branch = TIP_CWD.into();
+        bar.chip_tip(target, &ctx).expect(TIP_MISSING)
     }
 
     #[test_case(StatusBarHitTarget::Model, true, &[MODEL_ID], Some(CLICK_MODEL); "model_on_main")]
@@ -5844,7 +5831,7 @@ mod tests {
 
     #[test]
     fn the_hovered_chip_leaves_its_tip_anchored_on_its_hit() {
-        let mut bar = StatusBar::new(FLASH_TTL, ".", false);
+        let mut bar = StatusBar::new(FLASH_TTL, ".");
         let ctx = Fixture {
             hovered: Some(StatusBarHitTarget::Model),
             ..Default::default()
@@ -5936,7 +5923,7 @@ mod tests {
     #[test]
     fn a_cut_error_keeps_both_ends_and_reads_whole_under_the_pointer() {
         let status = Status::error(LONG_ERROR.into());
-        let mut bar = StatusBar::new(FLASH_TTL, ".", false);
+        let mut bar = StatusBar::new(FLASH_TTL, ".");
         let target = StatusBarHitTarget::Message(MessageKind::Error);
         let ctx = Fixture {
             width: MESSAGES_BAR_WIDTH,
@@ -5960,7 +5947,7 @@ mod tests {
     #[test]
     fn alerts_without_room_fold_into_a_chip_that_counts_them() {
         let problems = [config_problem(INVALID_CONFIG_FILE)];
-        let mut bar = StatusBar::new(FLASH_TTL, ".", false);
+        let mut bar = StatusBar::new(FLASH_TTL, ".");
         let ctx = Fixture {
             width: ALERTS_BAR_WIDTH,
             config_problems: &problems,
@@ -6062,7 +6049,7 @@ mod tests {
     fn a_row_with_no_room_for_an_error_still_counts_it() {
         let status = Status::error(LONG_ERROR.into());
         let goal = active_goal();
-        let mut bar = StatusBar::new(FLASH_TTL, ".", false);
+        let mut bar = StatusBar::new(FLASH_TTL, ".");
         let ctx = Fixture {
             width: MESSAGES_BAR_WIDTH,
             status: &status,

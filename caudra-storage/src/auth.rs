@@ -4,7 +4,6 @@ use std::io::{ErrorKind, Read};
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::str::FromStr;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::de::DeserializeOwned;
@@ -26,17 +25,12 @@ const API_KEY_FIELD: &str = "api_key";
 const EXPIRES_FIELD: &str = "expires";
 const REFRESH_FIELD: &str = "refresh";
 const REDACTED: &str = "<redacted>";
-const WORKCELL_AUTH_DIR: &str = "workcell";
 const JSON_EXTENSION: &str = "json";
 const LOCK_EXTENSION: &str = "lock";
 const DECISION_AUTH_DIR: &str = "decisions";
 const EMBEDDING_AUTH_DIR: &str = "embeddings";
 const IMAGE_AUTH_DIR: &str = "images";
-const WORKCELL_CREDENTIAL_VERSION: u32 = 1;
-const WORKCELL_CREDENTIAL_FILE_MAX_BYTES: usize = MAX_WORKCELL_BEARER_TOKEN_BYTES + 1024;
 
-pub const MAX_WORKCELL_CREDENTIAL_NAME_BYTES: usize = 64;
-pub const MAX_WORKCELL_BEARER_TOKEN_BYTES: usize = 16 * 1024;
 pub const MAX_NAME_BYTES: usize = 64;
 pub const MAX_MCP_SERVER_NAME_BYTES: usize = 64;
 /// Long enough for another process to finish one MCP token renewal.
@@ -109,205 +103,6 @@ pub fn validate_name(name: &str) -> Result<(), NameError> {
         return Err(NameError::InvalidCharacter);
     }
     Ok(())
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-pub enum WorkcellCredentialNameError {
-    #[error("Workcell credential name must not be empty")]
-    Empty,
-    #[error("Workcell credential name exceeds {MAX_WORKCELL_CREDENTIAL_NAME_BYTES} bytes")]
-    TooLong,
-    #[error("Workcell credential name must start with an ASCII letter or digit")]
-    InvalidStart,
-    #[error("Workcell credential name may contain only ASCII letters, digits, '.', '-', and '_'")]
-    InvalidCharacter,
-}
-
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(try_from = "String", into = "String")]
-pub struct WorkcellCredentialName(String);
-
-impl WorkcellCredentialName {
-    pub fn new(name: impl Into<String>) -> Result<Self, WorkcellCredentialNameError> {
-        let name = name.into();
-        if name.is_empty() {
-            return Err(WorkcellCredentialNameError::Empty);
-        }
-        if name.len() > MAX_WORKCELL_CREDENTIAL_NAME_BYTES {
-            return Err(WorkcellCredentialNameError::TooLong);
-        }
-        if !name.as_bytes()[0].is_ascii_alphanumeric() {
-            return Err(WorkcellCredentialNameError::InvalidStart);
-        }
-        if !name
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'))
-        {
-            return Err(WorkcellCredentialNameError::InvalidCharacter);
-        }
-        Ok(Self(name))
-    }
-
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl fmt::Debug for WorkcellCredentialName {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_tuple("WorkcellCredentialName")
-            .field(&self.0)
-            .finish()
-    }
-}
-
-impl fmt::Display for WorkcellCredentialName {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&self.0)
-    }
-}
-
-impl FromStr for WorkcellCredentialName {
-    type Err = WorkcellCredentialNameError;
-
-    fn from_str(name: &str) -> Result<Self, Self::Err> {
-        Self::new(name)
-    }
-}
-
-impl TryFrom<String> for WorkcellCredentialName {
-    type Error = WorkcellCredentialNameError;
-
-    fn try_from(name: String) -> Result<Self, Self::Error> {
-        Self::new(name)
-    }
-}
-
-impl From<WorkcellCredentialName> for String {
-    fn from(name: WorkcellCredentialName) -> Self {
-        name.0
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-pub enum WorkcellCredentialRefError {
-    #[error("Workcell credential reference must use credential:NAME")]
-    InvalidPrefix,
-    #[error(transparent)]
-    InvalidName(#[from] WorkcellCredentialNameError),
-}
-
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(try_from = "String", into = "String")]
-pub struct WorkcellCredentialRef(WorkcellCredentialName);
-
-impl WorkcellCredentialRef {
-    pub fn new(name: WorkcellCredentialName) -> Self {
-        Self(name)
-    }
-
-    pub fn name(&self) -> &WorkcellCredentialName {
-        &self.0
-    }
-}
-
-impl fmt::Debug for WorkcellCredentialRef {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_tuple("WorkcellCredentialRef")
-            .field(&format_args!("credential:{}", self.0))
-            .finish()
-    }
-}
-
-impl fmt::Display for WorkcellCredentialRef {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "credential:{}", self.0)
-    }
-}
-
-impl FromStr for WorkcellCredentialRef {
-    type Err = WorkcellCredentialRefError;
-
-    fn from_str(reference: &str) -> Result<Self, Self::Err> {
-        let name = reference
-            .strip_prefix("credential:")
-            .ok_or(WorkcellCredentialRefError::InvalidPrefix)?;
-        Ok(Self(WorkcellCredentialName::new(name)?))
-    }
-}
-
-impl TryFrom<String> for WorkcellCredentialRef {
-    type Error = WorkcellCredentialRefError;
-
-    fn try_from(reference: String) -> Result<Self, Self::Error> {
-        Self::from_str(&reference)
-    }
-}
-
-impl From<WorkcellCredentialRef> for String {
-    fn from(reference: WorkcellCredentialRef) -> Self {
-        reference.to_string()
-    }
-}
-
-#[derive(PartialEq, Eq)]
-pub struct WorkcellCredential {
-    bearer_token: String,
-}
-
-impl WorkcellCredential {
-    pub fn new(bearer_token: String) -> Result<Self, StorageError> {
-        if bearer_token.is_empty() {
-            return Err(StorageError::InvalidWorkcellCredential(
-                "bearer token must not be empty".into(),
-            ));
-        }
-        if bearer_token.len() > MAX_WORKCELL_BEARER_TOKEN_BYTES {
-            return Err(StorageError::InvalidWorkcellCredential(format!(
-                "bearer token exceeds {MAX_WORKCELL_BEARER_TOKEN_BYTES} bytes"
-            )));
-        }
-        if bearer_token.chars().any(char::is_whitespace) {
-            return Err(StorageError::InvalidWorkcellCredential(
-                "bearer token must not contain whitespace".into(),
-            ));
-        }
-        Ok(Self { bearer_token })
-    }
-
-    pub fn bearer_token(&self) -> &str {
-        &self.bearer_token
-    }
-}
-
-impl fmt::Debug for WorkcellCredential {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("WorkcellCredential")
-            .field("bearer_token", &REDACTED)
-            .finish()
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct WorkcellCredentialMetadata {
-    pub name: WorkcellCredentialName,
-    pub updated_at_millis: u64,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct WorkcellCredentialRecord {
-    version: u32,
-    bearer_token: String,
-}
-
-#[derive(Serialize)]
-struct WorkcellCredentialRecordRef<'a> {
-    version: u32,
-    bearer_token: &'a str,
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -425,20 +220,6 @@ pub fn now_millis() -> u64 {
         .as_millis() as u64
 }
 
-fn workcell_auth_path(dir: &StateDir, name: &WorkcellCredentialName) -> PathBuf {
-    dir.persistent_path()
-        .join(AUTH_DIR)
-        .join(WORKCELL_AUTH_DIR)
-        .join(format!("{name}.json"))
-}
-
-fn workcell_auth_lock_path(dir: &StateDir, name: &WorkcellCredentialName) -> PathBuf {
-    dir.persistent_path()
-        .join(AUTH_DIR)
-        .join(WORKCELL_AUTH_DIR)
-        .join(format!("{name}.lock"))
-}
-
 fn named_auth_path(
     dir: &StateDir,
     kind: &str,
@@ -546,28 +327,6 @@ pub(crate) fn delete_auth(path: &Path) -> Result<bool, StorageError> {
     Ok(false)
 }
 
-pub fn load_workcell_credential(
-    dir: &StateDir,
-    name: &WorkcellCredentialName,
-) -> Result<Option<WorkcellCredential>, StorageError> {
-    let Some(data) = read_private_credential(
-        &workcell_auth_path(dir, name),
-        WORKCELL_CREDENTIAL_FILE_MAX_BYTES,
-        StorageError::InvalidWorkcellCredential,
-    )?
-    else {
-        return Ok(None);
-    };
-    let record: WorkcellCredentialRecord = serde_json::from_str(&data)?;
-    if record.version != WORKCELL_CREDENTIAL_VERSION {
-        return Err(StorageError::InvalidWorkcellCredential(format!(
-            "unsupported credential record version {}",
-            record.version
-        )));
-    }
-    WorkcellCredential::new(record.bearer_token).map(Some)
-}
-
 /// Reads a secret only the current user can reach: never through a symlink,
 /// only from a regular file, owner-only on Unix, and at most `max_bytes`.
 /// `invalid` names the refusal in the caller's own error.
@@ -617,67 +376,6 @@ pub(crate) fn read_private_credential(
         )));
     }
     Ok(Some(data))
-}
-
-pub fn save_workcell_credential(
-    dir: &StateDir,
-    name: &WorkcellCredentialName,
-    credential: &WorkcellCredential,
-) -> Result<(), StorageError> {
-    let _lock = exclusive_state_lock(&workcell_auth_lock_path(dir, name), AUTH_FILE_MODE)?;
-    let record = WorkcellCredentialRecordRef {
-        version: WORKCELL_CREDENTIAL_VERSION,
-        bearer_token: credential.bearer_token(),
-    };
-    save_auth(&workcell_auth_path(dir, name), &record)
-}
-
-pub fn list_workcell_credentials(
-    dir: &StateDir,
-) -> Result<Vec<WorkcellCredentialMetadata>, StorageError> {
-    let directory = dir.persistent_path().join(AUTH_DIR).join(WORKCELL_AUTH_DIR);
-    let entries = match fs::read_dir(directory) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => return Err(error.into()),
-    };
-    let mut credentials = Vec::new();
-    for entry in entries {
-        let entry = entry?;
-        let path = entry.path();
-        if path.extension().and_then(|extension| extension.to_str()) != Some("json") {
-            continue;
-        }
-        let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else {
-            continue;
-        };
-        let Ok(name) = WorkcellCredentialName::new(stem) else {
-            continue;
-        };
-        let metadata = fs::symlink_metadata(&path)?;
-        if metadata.file_type().is_symlink() || !metadata.is_file() {
-            continue;
-        }
-        let updated_at_millis = metadata
-            .modified()
-            .ok()
-            .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
-            .map_or(0, |duration| duration.as_millis() as u64);
-        credentials.push(WorkcellCredentialMetadata {
-            name,
-            updated_at_millis,
-        });
-    }
-    credentials.sort_by(|left, right| left.name.cmp(&right.name));
-    Ok(credentials)
-}
-
-pub fn delete_workcell_credential(
-    dir: &StateDir,
-    name: &WorkcellCredentialName,
-) -> Result<bool, StorageError> {
-    let _lock = exclusive_state_lock(&workcell_auth_lock_path(dir, name), AUTH_FILE_MODE)?;
-    delete_auth(&workcell_auth_path(dir, name))
 }
 
 fn mcp_auth_path(dir: &StateDir, server_name: &McpServerName, extension: &str) -> PathBuf {
@@ -949,53 +647,6 @@ mod tests {
     }
 
     #[test]
-    fn workcell_credential_crud_is_purpose_specific_and_owner_only() {
-        const NAME: &str = "production";
-        const TOKEN: &str = "bearer-private-value";
-        const SESSION_DATABASE: &str = "caudra.db";
-
-        let tmp = TempDir::new().unwrap();
-        let dir = StateDir::from_path(tmp.path().to_path_buf());
-        let name = WorkcellCredentialName::new(NAME).unwrap();
-        let credential = WorkcellCredential::new(TOKEN.to_owned()).unwrap();
-
-        save_workcell_credential(&dir, &name, &credential).unwrap();
-
-        let loaded = load_workcell_credential(&dir, &name).unwrap().unwrap();
-        assert_eq!(loaded.bearer_token(), TOKEN);
-        let listed = list_workcell_credentials(&dir).unwrap();
-        assert_eq!(listed.len(), 1);
-        assert_eq!(listed[0].name, name);
-        let metadata_json = serde_json::to_string(&listed).unwrap();
-        assert!(!metadata_json.contains(TOKEN));
-        assert!(!dir.path().join(SESSION_DATABASE).exists());
-        #[cfg(unix)]
-        assert_eq!(
-            fs::metadata(workcell_auth_path(&dir, &name))
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777,
-            AUTH_FILE_MODE
-        );
-
-        assert!(delete_workcell_credential(&dir, &name).unwrap());
-        assert!(load_workcell_credential(&dir, &name).unwrap().is_none());
-        assert!(!delete_workcell_credential(&dir, &name).unwrap());
-    }
-
-    #[test]
-    fn workcell_credential_debug_and_metadata_redact_bearer() {
-        const TOKEN: &str = "bearer-private-value";
-
-        let credential = WorkcellCredential::new(TOKEN.to_owned()).unwrap();
-        let debug = format!("{credential:?}");
-
-        assert!(!debug.contains(TOKEN));
-        assert!(debug.contains("<redacted>"));
-    }
-
-    #[test]
     fn credentials_never_print_their_secrets() {
         const ACCESS: &str = "access-canary";
         const REFRESH: &str = "refresh-canary";
@@ -1021,59 +672,6 @@ mod tests {
         for secret in [ACCESS, REFRESH, ACCOUNT, KEY] {
             assert!(!printed.contains(secret), "{printed}");
         }
-    }
-
-    #[test]
-    fn workcell_credential_names_refs_and_tokens_are_bounded() {
-        assert_eq!(
-            WorkcellCredentialName::new("x".repeat(MAX_WORKCELL_CREDENTIAL_NAME_BYTES + 1)),
-            Err(WorkcellCredentialNameError::TooLong)
-        );
-        assert!(matches!(
-            WorkcellCredentialRef::from_str("env:WORKCELL_TOKEN"),
-            Err(WorkcellCredentialRefError::InvalidPrefix)
-        ));
-        let reference = WorkcellCredentialRef::from_str("credential:production").unwrap();
-        let serialized = serde_json::to_string(&reference).unwrap();
-        assert_eq!(serialized, r#""credential:production""#);
-        assert!(matches!(
-            WorkcellCredential::new("x".repeat(MAX_WORKCELL_BEARER_TOKEN_BYTES + 1)),
-            Err(StorageError::InvalidWorkcellCredential(_))
-        ));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn workcell_credential_loader_rejects_symlinks_and_exposed_files() {
-        use std::os::unix::fs::symlink;
-
-        const NAME: &str = "production";
-        const TOKEN: &str = "bearer-private-value";
-
-        let tmp = TempDir::new().unwrap();
-        let dir = StateDir::from_path(tmp.path().to_path_buf());
-        let name = WorkcellCredentialName::new(NAME).unwrap();
-        let credential = WorkcellCredential::new(TOKEN.to_owned()).unwrap();
-        save_workcell_credential(&dir, &name, &credential).unwrap();
-        let path = workcell_auth_path(&dir, &name);
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
-        assert!(matches!(
-            load_workcell_credential(&dir, &name),
-            Err(StorageError::InvalidWorkcellCredential(_))
-        ));
-
-        fs::remove_file(&path).unwrap();
-        let target = tmp.path().join("credential-target.json");
-        fs::write(
-            &target,
-            format!(r#"{{"version":1,"bearer_token":"{TOKEN}"}}"#),
-        )
-        .unwrap();
-        symlink(target, path).unwrap();
-        assert!(matches!(
-            load_workcell_credential(&dir, &name),
-            Err(StorageError::InvalidWorkcellCredential(_))
-        ));
     }
 
     #[test]

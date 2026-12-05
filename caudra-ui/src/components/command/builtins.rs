@@ -391,38 +391,10 @@ const THINKING_LEVEL: &[Arg] = &[Arg::value(
     Some(Source::ThinkingLevels),
 )];
 
-const OPERATION_ID: &[Arg] = &[
-    Arg::value("operation-id", "An operation from /remote pending", None).required(),
-    Arg::words(
-        "confirm",
-        "The operation may already have had effects",
-        ACCEPT_EFFECTS,
-    )
-    .required(),
-];
 const MOVE_NOW: &[Choice] = &[Choice::new(
     words::NOW_ARG,
     "Cancel the running turn and background tasks instead of waiting for them",
 )];
-const ACCEPT_EFFECTS: &[Choice] = &[Choice::new(
-    "--accept-possible-effects",
-    "Clear it without cancelling, undoing, or resending it",
-)];
-const REMOTE_SUBS: &[Subcommand] = &[
-    Subcommand::new("status", "Show the remote workspace", LEAF),
-    Subcommand::new("pending", "List operations waiting on the remote", LEAF),
-    Subcommand::new("reconnect", "Connect to the remote again", LEAF),
-    Subcommand::new(
-        "reconcile",
-        "Settle pending operations with the remote",
-        LEAF,
-    ),
-    Subcommand::new(
-        "acknowledge",
-        "Clear an operation from the pending report",
-        Node::args(OPERATION_ID),
-    ),
-];
 
 const GUIDANCE_TEXT: &[Arg] = &[Arg::text(
     "text",
@@ -728,12 +700,5 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
         "Open the file explorer, editor and source control view",
         LEAF,
     ),
-    BuiltinCommand::new(
-        "/remote",
-        "Remote status, pending operations, reconnect, reconcile or explicit acknowledgement",
-        Node::with(REMOTE_SUBS, &[]),
-    )
-    .main_only()
-    .requires(&[Feature::RemoteWorkcell]),
     BuiltinCommand::new("/pair-phone", "Show a QR code to sign the mobile app in", LEAF),
 ];

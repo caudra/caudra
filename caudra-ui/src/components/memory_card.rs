@@ -79,10 +79,12 @@ pub(crate) fn note_path(output: &MemoryOutput, target: RowTarget) -> Option<Path
 /// to each.
 fn paths(output: &MemoryOutput) -> Vec<Option<&str>> {
     match output {
-        MemoryOutput::Notes { notes, .. } => notes.iter().map(|note| note.origin.path()).collect(),
+        MemoryOutput::Notes { notes, .. } => {
+            notes.iter().map(|note| Some(note.origin.path())).collect()
+        }
         MemoryOutput::Index { groups, .. } => groups
             .iter()
-            .flat_map(|group| group.notes.iter().map(|note| note.origin.path()))
+            .flat_map(|group| group.notes.iter().map(|note| Some(note.origin.path())))
             .collect(),
         MemoryOutput::Hits { hits, .. } => hits.iter().map(|hit| hit.path.as_deref()).collect(),
         MemoryOutput::Lines { .. } => Vec::new(),
@@ -149,7 +151,7 @@ impl Card {
             budget.saturating_sub(pinned),
         );
         for (index, (note, body)) in notes.iter().zip(bodies).enumerate() {
-            let target = clickable(note.origin.path(), index);
+            let target = clickable(Some(note.origin.path()), index);
             if index > 0 {
                 self.push(Line::default(), target);
             }
@@ -180,7 +182,7 @@ impl Card {
                 if drawn < room {
                     self.push(
                         index_row(note, name_width, tokens_width),
-                        clickable(note.origin.path(), index),
+                        clickable(Some(note.origin.path()), index),
                     );
                     drawn += 1;
                 }
@@ -408,8 +410,6 @@ mod tests {
     const NOTE: &str = "gotchas.md";
     const OTHER: &str = "architecture.md";
     const TAG: &str = "workcell";
-    const REFERENCE: &str = "memory-aaaa";
-    const REVISION: &str = "bbbb";
     const VIEW_HEADING: &str = "4 entries in 3 lines, oldest first:";
     const QUERY: &str = "flaky";
     const HIDDEN_NOTICE: &str =
@@ -437,16 +437,6 @@ mod tests {
                 path: format!("/notes/{name}"),
             },
             body: BODY.to_owned(),
-        }
-    }
-
-    fn remote(name: &str) -> MemoryNote {
-        MemoryNote {
-            origin: MemoryOrigin::Document {
-                reference: REFERENCE.to_owned(),
-                revision: REVISION.to_owned(),
-            },
-            ..file_note(name)
         }
     }
 
@@ -595,16 +585,15 @@ mod tests {
         }
     }
 
-    #[test_case(file_note(NOTE), Some(RowTarget::Item(0)) ; "a_note_on_this_host")]
-    #[test_case(remote(NOTE), None ; "a_note_held_by_reference")]
-    fn a_row_answers_for_the_note_a_click_could_open(
-        note: MemoryNote,
-        expected: Option<RowTarget>,
-    ) {
-        let output = notes(Vec::from([note]), Vec::new());
+    #[test]
+    fn a_row_answers_for_the_note_a_click_could_open() {
+        let output = notes(Vec::from([file_note(NOTE)]), Vec::new());
         let (_, rows, _) = render(&output, usize::MAX, WIDTH);
 
-        assert!(rows.iter().all(|row| *row == expected), "{CLICK_MSG}");
+        assert!(
+            rows.iter().all(|row| *row == Some(RowTarget::Item(0))),
+            "{CLICK_MSG}"
+        );
     }
 
     #[test]
@@ -775,7 +764,7 @@ mod tests {
     }
 
     #[test]
-    fn a_local_hit_takes_the_click_and_a_remote_one_cannot() {
+    fn a_hit_with_a_path_takes_the_click_and_one_without_cannot() {
         let output = search();
         let (lines, rows, _) = render(&output, usize::MAX, WIDTH);
         let clicked: Vec<(String, Option<RowTarget>)> = lines

@@ -15,7 +15,6 @@ use std::sync::Arc;
 use caudra_config::MemoryConfig;
 use caudra_providers::{HistoryItem, ItemId};
 use caudra_storage::StateDir;
-use caudra_storage::local_documents::LocalDocumentStore;
 use caudra_storage::memory_collections::Collection;
 use caudra_storage::memory_journal::{EntryMeta, EntryOrigin};
 use tracing::warn;
@@ -161,10 +160,9 @@ impl MemoryBaseline {
     }
 
     /// Opens a runtime's memory and takes its view, off the executor. A
-    /// local runtime with a state directory also sees the global collections
-    /// `config` maps its project to; a remote one sees none.
+    /// runtime with a state directory also sees the global collections
+    /// `config` maps its project to.
     pub async fn open(
-        documents: Option<Arc<LocalDocumentStore>>,
         state: Option<StateDir>,
         cwd: PathBuf,
         config: &MemoryConfig,
@@ -173,16 +171,11 @@ impl MemoryBaseline {
         let key = compaction_key(history.active_items());
         let config = config.clone();
         smol::unblock(move || {
-            let global = match (&documents, &state) {
-                (None, Some(state)) => GlobalMemory::open(state, &config, &cwd),
-                _ => GlobalMemory::default(),
+            let global = match &state {
+                Some(state) => GlobalMemory::open(state, &config, &cwd),
+                None => GlobalMemory::default(),
             };
-            Self::adopt(
-                open_store(documents.as_ref(), state.as_ref(), &cwd),
-                global,
-                key,
-                config.index,
-            )
+            Self::adopt(open_store(state.as_ref(), &cwd), global, key, config.index)
         })
         .await
     }
@@ -216,22 +209,13 @@ impl MemoryBaseline {
     }
 }
 
-/// A runtime's memory: a remote session's, kept by its document store, or
-/// else the project's at `cwd`, under the runtime's own state directory so a
-/// test runtime never opens the user's. `None`, logged when it cannot be
-/// opened, and for a local runtime without a state directory.
-pub fn open_store(
-    documents: Option<&Arc<LocalDocumentStore>>,
-    state: Option<&StateDir>,
-    cwd: &Path,
-) -> Option<Arc<MemoryStore>> {
-    match (documents, state) {
-        (Some(documents), _) => MemoryStore::for_documents(documents),
-        (None, Some(state)) => MemoryStore::for_cwd(state, cwd),
-        (None, None) => return None,
-    }
-    .inspect_err(|error| warn!(%error, "project memory unavailable"))
-    .ok()
+/// A runtime's memory: the project's at `cwd`, under the runtime's own state
+/// directory so a test runtime never opens the user's. `None`, logged when it
+/// cannot be opened, and for a runtime without a state directory.
+pub fn open_store(state: Option<&StateDir>, cwd: &Path) -> Option<Arc<MemoryStore>> {
+    MemoryStore::for_cwd(state?, cwd)
+        .inspect_err(|error| warn!(%error, "project memory unavailable"))
+        .ok()
 }
 
 /// What takes the view again: the compaction summary heading the

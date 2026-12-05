@@ -36,7 +36,8 @@ use crate::types::ToolOutput;
 
 pub const NAME: &str = "docs";
 pub const DESCRIPTION: &str = "Reads, inspects and converts Word, PowerPoint and Excel files for the `docs` module of the `code` tool.";
-pub const UNAVAILABLE: &str = "docs is unavailable: it works on this machine's files, and this session's tools run on another host, or the profile or `disabled_tools` turns off the `files` tool group";
+pub const UNAVAILABLE: &str =
+    "docs is unavailable: the profile or `disabled_tools` turns off the `files` tool group";
 const ACTION_FIELD: &str = "action";
 const PATH_FIELD: &str = "path";
 const FORMAT_FIELD: &str = "format";
@@ -103,10 +104,6 @@ impl Tool for DocsTool {
     fn parse(&self, input: &Value) -> Result<Box<dyn ToolInvocation>, ParseError> {
         DocsCall::parse(input).map(|call| Box::new(call) as Box<dyn ToolInvocation>)
     }
-}
-
-pub fn available(ctx: &ToolContext) -> bool {
-    ctx.workspace_session.is_none()
 }
 
 struct DocsCall {
@@ -455,9 +452,6 @@ impl ToolInvocation for DocsCall {
         ctx: &'a ToolContext,
     ) -> BoxFuture<'a, Result<Option<PermissionIntent>, ToolError>> {
         Box::pin(async move {
-            if !available(ctx) {
-                return Err(ToolError::new(ToolFailure::Other, UNAVAILABLE));
-            }
             let files = self.files(ctx).await?;
             let accesses: Vec<(&Path, PermissionResourceAccess)> =
                 [(files.document.as_path(), PermissionResourceAccess::Read)]

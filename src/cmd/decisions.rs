@@ -38,7 +38,7 @@ pub(super) struct DecisionRow {
 }
 
 pub(super) fn run(action: DecisionAction, cli: &Cli) -> Result<()> {
-    if cli.workcell.is_set() || cli.ephemeral {
+    if cli.ephemeral {
         bail!("decision commands require local persistent storage");
     }
     match action {
@@ -134,7 +134,7 @@ fn read_only_storage() -> Result<StateDir> {
 fn configuration(cli: &Cli) -> Result<DecisionsConfig> {
     let host = super::cli_plugin_host(cli, Arc::clone(ToolRegistry::global_arc()))?;
     let cwd = env::current_dir().context("resolve working directory")?;
-    Ok(super::load_config(&host, cli, &cwd, false)?.decisions)
+    Ok(super::load_config(&host, cli, &cwd)?.decisions)
 }
 
 /// `name`'s endpoint, else the active one.

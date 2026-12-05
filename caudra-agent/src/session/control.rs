@@ -19,8 +19,6 @@ use caudra_storage::sessions::{
     StoredQueuedDraft, StoredQueuedPrompt, StoredSubagentTaskSpec,
 };
 use caudra_storage::usage_ledger::LedgerPurpose;
-use caudra_storage::workspace_binding::StoredWorkspaceBinding;
-use caudra_workspace::{WorkspaceCursor, WorkspaceSession};
 use flume::TryRecvError;
 use serde::{Deserialize, Serialize};
 #[cfg(debug_assertions)]
@@ -37,7 +35,6 @@ use crate::headless::{GuideError, RewindError, TitleError};
 use crate::peers::{PeerAnswer, PeerCommand};
 use crate::permissions::PermissionAnswer;
 use crate::prompt::profile::{PromptProfileCatalog, SystemPromptProfile};
-use crate::remote_project_context::RemoteProjectContext;
 use crate::session::anchor::HistoryAnchor;
 use crate::session::changes::RestoreReport;
 use crate::session::query::{QueryAnswer, Revisioned, SessionQuery};
@@ -166,8 +163,6 @@ pub enum UnsupportedControl {
     AsideThreads,
     #[error("rebind a local workspace")]
     LocalWorkspace,
-    #[error("rebind a remote workspace")]
-    RemoteWorkspace,
     #[error("revert conversation or files")]
     Revert,
     #[error("restore a reverted conversation or files")]
@@ -689,22 +684,10 @@ impl AsideRequest {
     }
 }
 
-#[derive(Clone)]
-pub struct RemoteDirectoryChange {
-    pub workspace: WorkspaceSession,
-    pub binding: StoredWorkspaceBinding,
-    pub context: Arc<RemoteProjectContext>,
-    pub display_path: String,
-}
-
 pub enum WorkspaceRebindTarget {
     Local {
         cwd: PathBuf,
         permissions: PermissionsConfig,
-    },
-    Remote {
-        previous: WorkspaceCursor,
-        change: Box<RemoteDirectoryChange>,
     },
 }
 
@@ -745,7 +728,6 @@ impl Transition {
             Self::Restore { .. } => UnsupportedControl::ResetHistory,
             Self::Rebind(target) | Self::HeldRebind { target, .. } => match target.as_ref() {
                 WorkspaceRebindTarget::Local { .. } => UnsupportedControl::LocalWorkspace,
-                WorkspaceRebindTarget::Remote { .. } => UnsupportedControl::RemoteWorkspace,
             },
             Self::Profile { .. } => UnsupportedControl::SwitchProfile,
         }
@@ -870,8 +852,8 @@ pub type HostImplementing =
     Pin<Box<dyn Future<Output = Result<HostImplemented, ControlError>> + Send>>;
 
 /// The session a fork becomes when its caller names it, under the lease the
-/// caller holds for it. `place`, when given, is where the fork runs instead
-/// of where its source does: the directory and the workspace bound there.
+/// caller holds for it. `place`, when given, is the directory the fork runs
+/// in instead of its source's.
 pub struct ForkInto {
     pub session: SessionRef,
     pub lease: Arc<SessionLease>,
@@ -880,7 +862,6 @@ pub struct ForkInto {
 
 pub struct ForkPlace {
     pub cwd: String,
-    pub workspace_binding: Option<StoredWorkspaceBinding>,
 }
 
 #[derive(Clone)]

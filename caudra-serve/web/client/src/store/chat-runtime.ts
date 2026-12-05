@@ -335,7 +335,7 @@ export function createChatRuntime(
     sessions(target)
       .directory(sessionId, ask.signal)
       .then(
-        (directory) => dispatch({ type: "DirectoryAnswered", restoration, cwd: directory.remote ? null : directory.cwd }),
+        (directory) => dispatch({ type: "DirectoryAnswered", restoration, cwd: directory.cwd }),
         (error: unknown) =>
           dispatch(
             error instanceof Refused && error.status === NOT_FOUND
@@ -452,7 +452,7 @@ export function createChatRuntime(
         sessions(effect.target)
           .directory(effect.sessionId)
           .then(
-            (directory) => dispatch({ type: "ReopenPlaced", sessionId: effect.sessionId, cwd: directory.remote ? null : directory.cwd }),
+            (directory) => dispatch({ type: "ReopenPlaced", sessionId: effect.sessionId, cwd: directory.cwd }),
             (error: unknown) => dispatch({ type: "ReopenFailed", sessionId: effect.sessionId, error: failure(error) })
           )
         return

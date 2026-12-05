@@ -108,7 +108,7 @@ pub fn run(
         (Some(ConnectAction::Disable), Claim::Won(_)) => DISABLED_FOR_NEXT.to_owned(),
         (Some(ConnectAction::Forget), claim) => {
             let cwd = env::current_dir().context("read the working directory")?;
-            let config = load_config(&PluginHost::disabled(), cli, &cwd, false)?.connect;
+            let config = load_config(&PluginHost::disabled(), cli, &cwd)?.connect;
             match claim {
                 Claim::Running(running) => {
                     connect_forget(Some(&running), storage.persistent_path(), config)?
@@ -128,7 +128,7 @@ fn enable_preview(
     location: Option<&LocationChoice>,
 ) -> Result<ConnectPreview> {
     let cwd = env::current_dir().context("read the working directory")?;
-    let config = load_config(&PluginHost::disabled(), cli, &cwd, false)?.connect;
+    let config = load_config(&PluginHost::disabled(), cli, &cwd)?.connect;
     let running = match claim {
         Claim::Running(running) => Some(running),
         Claim::Won(_) => None,

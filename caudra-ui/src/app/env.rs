@@ -1,5 +1,5 @@
-//! `/env` from the app's side: which shell target the modal describes, and the reads and writes it
-//! hands to a background thread so the interface never waits on a file.
+//! `/env` from the app's side: the reads and writes the modal hands to a background thread so the
+//! interface never waits on a file.
 
 use std::mem;
 use std::path::{Path, PathBuf};
@@ -7,13 +7,10 @@ use std::path::{Path, PathBuf};
 use caudra_agent::secrets::scope::{delete, forget_to_session, remember, replace};
 use caudra_agent::secrets::{SecretError, SecretScope, SecretVaults, SessionSecrets};
 use caudra_config::shell_env::{GlobalShellEnvFile, ShellEnvEdit};
-use caudra_workcell::ShellEnvironmentTarget;
 use flume::{Receiver, TryRecvError};
 
 use super::App;
-use crate::components::env_modal::{
-    EnvAction, EnvReply, EnvRequest, EnvTarget, LocalEnvironment, SecretEdit,
-};
+use crate::components::env_modal::{EnvAction, EnvReply, EnvRequest, LocalEnvironment, SecretEdit};
 use crate::components::{Action, Overlay};
 use crate::repaint::Dirty;
 
@@ -23,7 +20,6 @@ const WORKER_STOPPED: &str = "The background read stopped before it answered; re
 
 /// What `/env` edits for this session, and the work it has in flight.
 pub(crate) struct ShellEnvLink {
-    pub(crate) target: ShellEnvironmentTarget,
     /// The global `caudra.toml` the modal reads and writes.
     pub(crate) config_path: Option<PathBuf>,
     pub(super) reply: Option<Receiver<Completion>>,
@@ -35,7 +31,6 @@ pub(crate) struct ShellEnvLink {
 impl Default for ShellEnvLink {
     fn default() -> Self {
         Self {
-            target: ShellEnvironmentTarget::Local,
             config_path: caudra_config::global_config_path(),
             reply: None,
             settings_stale: false,
@@ -67,12 +62,12 @@ enum Effect {
 
 impl App {
     pub(super) fn open_env(&mut self) -> Vec<Action> {
-        let action = self.env_modal.open(self.env_target());
+        let action = self.env_modal.open();
         self.handle_env_action(action)
     }
 
     pub(super) fn open_secrets(&mut self) -> Vec<Action> {
-        let action = self.env_modal.open_secrets(self.env_target());
+        let action = self.env_modal.open_secrets();
         self.handle_env_action(action)
     }
 
@@ -85,15 +80,6 @@ impl App {
     /// follows every switch, resume and new session.
     fn session_secrets(&self) -> SessionSecrets {
         SecretVaults::for_session(&self.storage, self.state.session.id)
-    }
-
-    fn env_target(&self) -> EnvTarget {
-        match &self.shell_env.target {
-            ShellEnvironmentTarget::Local => EnvTarget::Local,
-            ShellEnvironmentTarget::Remote { label } => EnvTarget::Remote {
-                label: label.clone(),
-            },
-        }
     }
 
     pub(super) fn handle_env_action(&mut self, action: EnvAction) -> Vec<Action> {
@@ -111,22 +97,21 @@ impl App {
 
     fn start_env_request(&mut self, request: EnvRequest) {
         let link = &self.shell_env;
-        let effect = match (request, &link.target) {
-            (EnvRequest::LoadLocal, _) => Effect::LoadLocal {
+        let effect = match request {
+            EnvRequest::LoadLocal => Effect::LoadLocal {
                 path: link.config_path.clone(),
                 vault: self.session_secrets(),
             },
-            (EnvRequest::EditLocal { file, edit }, _) => Effect::EditLocal {
+            EnvRequest::EditLocal { file, edit } => Effect::EditLocal {
                 file,
                 edit,
                 vault: self.session_secrets(),
             },
-            (EnvRequest::Secret(edit), ShellEnvironmentTarget::Local) => Effect::EditSecret {
+            EnvRequest::Secret(edit) => Effect::EditSecret {
                 path: link.config_path.clone(),
                 vault: self.session_secrets(),
                 edit,
             },
-            (EnvRequest::Secret(_), ShellEnvironmentTarget::Remote { .. }) => return,
         };
         let (sender, receiver) = flume::bounded(1);
         smol::spawn(async move {

@@ -33,7 +33,7 @@ impl App {
     fn sync_command_palette_at(&mut self, text: &str, caret: usize) {
         let task_focused = !self.is_main_chat();
         self.command_palette
-            .set_working_directory(self.local_directory().as_deref());
+            .set_working_directory(&self.local_directory());
         let Some(source) = self.command_palette.sync(text, caret, task_focused) else {
             return;
         };

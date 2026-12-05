@@ -12,7 +12,7 @@ use crate::{
     tools::{
         BATCH_TOOL_NAME, FILE_APPLY_PATCH_TOOL_NAME, FILE_EDIT_TOOL_NAME, FILE_GREP_TOOL_NAME,
         FILE_INDEX_TOOL_NAME, SHELL_TOOL_NAME, TASK_TOOL_NAME, humanize_duration,
-        native::plan::SESSION_PLAN_LABEL, profile_policy::PLAN_TOOL_NAME,
+        profile_policy::PLAN_TOOL_NAME,
     },
 };
 
@@ -36,13 +36,10 @@ const PLAN_RESEARCH_GUIDANCE: &str = "Investigate using only the available read-
 pub fn plan_mode_prompt(mode: &AgentMode, available: impl Fn(&str) -> bool) -> Option<String> {
     let target = match mode {
         AgentMode::Plan(path) => path.display().to_string(),
-        AgentMode::RemotePlan(_) => SESSION_PLAN_LABEL.to_owned(),
         AgentMode::Build | AgentMode::ReadOnly => return None,
     };
     let plan_write_tools = if available(PLAN_TOOL_NAME) {
         PLAN_TOOL_GUIDANCE.to_owned()
-    } else if mode.plan_ref().is_some() {
-        PLAN_UNAVAILABLE_GUIDANCE.to_owned()
     } else {
         let tools: Vec<_> = LOCAL_PLAN_WRITE_TOOLS
             .iter()
@@ -189,12 +186,9 @@ pub const FACTS_SLOT: &str = "{facts}";
 pub const COMMAND_SLOT: &str = "{command}";
 pub const OUTPUT_SLOT: &str = "{output}";
 pub const INTERVAL_SLOT: &str = "{interval}";
-/// Two fragments rather than one with a substituted clause, because the claim
-/// that differs is the useful one: locally the scratch directory is where
-/// `TMPDIR` already points and a command falls into it by itself, and on a
-/// remote host it is a directory Caudra made that nothing else knows about.
+/// The scratch directory is where `TMPDIR` already points, so a command falls
+/// into it by itself.
 pub const SCRATCH_LOCAL_PROMPT: &str = include_str!("prompts/scratch_local.md");
-pub const SCRATCH_REMOTE_PROMPT: &str = include_str!("prompts/scratch_remote.md");
 pub const SCRATCH_DIR_SLOT: &str = "{scratch_dir}";
 /// Instruction files are snapshotted into the system prompt, so a later edit
 /// arrives as a diff against that snapshot rather than by rebuilding it.
@@ -945,7 +939,6 @@ mod tests {
     use super::*;
     use crate::prompt::profile::{PROFILE_DIR, PromptProfileCatalog};
     use crate::tools::ToolFilter;
-    use caudra_workspace::PlanRef;
     use tempfile::TempDir;
     use test_case::test_case;
 
@@ -1012,26 +1005,14 @@ mod tests {
         }
     }
 
-    #[test_case(false, &["plan", "file_write"], &["plan"]; "local_plan_preferred")]
-    #[test_case(true, &["plan", "file_write"], &["plan"]; "remote_plan_preferred")]
-    #[test_case(false, &["file_edit", "shell"], &["file_edit", "shell"]; "local_fallback")]
-    #[test_case(true, &["file_write"], &[]; "file_writer_cannot_write_remote_plan")]
-    #[test_case(false, &["shell"], &["shell"]; "shell_is_not_a_plan_writer")]
-    #[test_case(false, &[], &[]; "local_no_tools")]
-    #[test_case(true, &[], &[]; "remote_no_tools")]
-    fn plan_reminder_uses_only_available_tools(
-        remote: bool,
-        available: &[&str],
-        mentioned: &[&str],
-    ) {
-        let mode = if remote {
-            AgentMode::RemotePlan(PlanRef::new(ACTIVE_PLAN).unwrap())
-        } else {
-            AgentMode::Plan(ACTIVE_PLAN.into())
-        };
+    #[test_case(&["plan", "file_write"], &["plan"]; "plan_preferred")]
+    #[test_case(&["file_edit", "shell"], &["file_edit", "shell"]; "fallback")]
+    #[test_case(&["shell"], &["shell"]; "shell_is_not_a_plan_writer")]
+    #[test_case(&[], &[]; "no_tools")]
+    fn plan_reminder_uses_only_available_tools(available: &[&str], mentioned: &[&str]) {
+        let mode = AgentMode::Plan(ACTIVE_PLAN.into());
         let rendered = plan_mode_prompt(&mode, |name| available.contains(&name)).unwrap();
-        assert_eq!(rendered.contains(ACTIVE_PLAN), !remote);
-        assert_eq!(rendered.contains(SESSION_PLAN_LABEL), remote);
+        assert!(rendered.contains(ACTIVE_PLAN));
         for name in [PLAN_TOOL_NAME, SHELL_TOOL_NAME]
             .iter()
             .chain(LOCAL_PLAN_WRITE_TOOLS)

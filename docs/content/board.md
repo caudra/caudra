@@ -83,7 +83,7 @@ The `board` module of the [`code` tool](/docs/code/#modules) reads and changes t
 | `board.move(id, { lane, before?, after? })` | Moves a card, by default to the end of `lane` |
 | `board.link(id)`, `board.unlink(id)` | Links or unlinks the calling session |
 
-The module's help asks agents to move a card to the review lane when they finish its work, and to leave done lanes to you unless you ask. Caudra does not enforce this. Reads run without a prompt and leave out the private sessions of other processes. Writes ask for the `board` [permission](/docs/permissions/), which an Always rule grants for one repository. Plan mode refuses them. Sessions in a remote workspace and sessions that are not saved cannot reach the board.
+The module's help asks agents to move a card to the review lane when they finish its work, and to leave done lanes to you unless you ask. Caudra does not enforce this. Reads run without a prompt and leave out the private sessions of other processes. Writes ask for the `board` [permission](/docs/permissions/), which an Always rule grants for one repository. Plan mode refuses them. Sessions that are not saved cannot reach the board.
 
 ## API
 

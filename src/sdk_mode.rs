@@ -13,7 +13,6 @@ use std::io::{self, BufRead, Write};
 use std::mem;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
 
 use caudra_agent::automation::catalog::Frontend;
 use caudra_agent::automation::clock::SystemClock;
@@ -70,16 +69,12 @@ use caudra_storage::goal_log::{
     GoalEnd, GoalEvaluationOutcome, StoredGoalEvaluation, StoredGoalRecord,
 };
 use caudra_storage::id::{SessionId, SessionRef};
-use caudra_storage::local_documents::LocalDocumentStore;
 use caudra_storage::permission_state::PermissionRuleRecord;
 use caudra_storage::sessions::{
     PermissionMode as StoredPermissionMode, SessionDatabase, SessionLease, StoredMode,
     StoredPlanTarget, StoredTokenUsage,
 };
-use caudra_storage::workspace_binding::StoredWorkspaceBinding;
 use caudra_workcell::automation_http_client;
-use caudra_workspace::PlanRef;
-use caudra_workspace::WorkspaceSession;
 use color_eyre::Result;
 use color_eyre::eyre::{Context, eyre};
 use flume::{Receiver, Sender};
@@ -1442,27 +1437,6 @@ impl SdkWriter {
             | AutomationEvent::SaveSession => Ok(()),
         }
     }
-
-    fn emit_direct_command_result(
-        &self,
-        output: caudra_agent::headless::RemoteCommandOutput,
-        duration_ms: u128,
-    ) -> Result<()> {
-        self.emit(WireInner::Result(ResultPayload {
-            run: None,
-            background_active: None,
-            subtype: if output.is_error { "error" } else { "success" },
-            is_error: output.is_error,
-            duration_ms,
-            duration_api_ms: 0,
-            num_turns: 0,
-            result: output.output,
-            total_cost_usd: 0.0,
-            subscription_cost_usd: 0.0,
-            usage: TokenUsage::default(),
-            permission_denials: Vec::new(),
-        }))
-    }
 }
 
 pub struct SdkParams {
@@ -1482,12 +1456,6 @@ pub struct SdkParams {
     pub thinking: ThinkingConfig,
     pub model_policy: Arc<ModelPolicy>,
     pub plugin_rules: Arc<PluginRuleStore>,
-    pub workspace_binding: Option<StoredWorkspaceBinding>,
-    pub remote_environment: Option<headless::RemoteEnvironment>,
-    pub workspace_session: Option<WorkspaceSession>,
-    pub remote_project_context:
-        Option<Arc<caudra_agent::remote_project_context::RemoteProjectContext>>,
-    pub local_documents: Option<Arc<LocalDocumentStore>>,
     pub automations: AutomationsConfig,
     pub autopilot: AutopilotConfig,
     pub peer_host: Option<Arc<PeerHost>>,
@@ -1518,7 +1486,6 @@ impl Shared {
 struct PromptContext<'a> {
     shared: &'a Mutex<Shared>,
     cwd: &'a Path,
-    remote: bool,
     thinking: &'a ThinkingConfig,
     fast: bool,
 }
@@ -1526,17 +1493,10 @@ struct PromptContext<'a> {
 impl PromptContext<'_> {
     fn input(&self, prompt: String, images: Vec<ImageSource>) -> AgentInput {
         let mode = self.shared.lock().unwrap().mode.clone();
-        let mentions = if self.remote {
-            caudra_agent::mentions::scan_remote(&prompt)
-                .into_iter()
-                .map(|(_, mention)| mention)
-                .collect()
-        } else {
-            caudra_agent::mentions::scan(&prompt, |path| self.cwd.join(path).exists())
-                .into_iter()
-                .map(|(_, mention)| mention)
-                .collect()
-        };
+        let mentions = caudra_agent::mentions::scan(&prompt, |path| self.cwd.join(path).exists())
+            .into_iter()
+            .map(|(_, mention)| mention)
+            .collect();
         let commits = caudra_agent::commits::scan(&prompt, |_| true)
             .into_iter()
             .map(|(_, commit)| commit)
@@ -1578,11 +1538,6 @@ pub fn run(params: SdkParams) -> Result<()> {
         thinking,
         model_policy,
         plugin_rules,
-        workspace_binding,
-        remote_environment,
-        workspace_session,
-        remote_project_context,
-        local_documents,
         automations,
         autopilot,
         peer_host,
@@ -1591,16 +1546,11 @@ pub fn run(params: SdkParams) -> Result<()> {
     if let Some(max) = cli.max_turns {
         config.max_turns = Some(max);
     }
-    let max_output_lines = config.max_output_lines;
-    let max_output_bytes = config.max_output_bytes;
     let requested_permission_mode =
         PermissionMode::resolve(cli.permission_mode.as_deref(), cli.yolo, cli.auto);
     let system_prompt_override = cli.system_prompt.clone().filter(|s| !s.is_empty());
 
-    let cwd = remote_environment.as_ref().map_or_else(
-        || std::env::current_dir().unwrap_or_else(|_| ".".into()),
-        |environment| environment.cwd.clone().into(),
-    );
+    let cwd = std::env::current_dir().unwrap_or_else(|_| ".".into());
     let working_dir = cwd.to_string_lossy().into_owned();
     let ResolvedSession {
         session_id,
@@ -1611,7 +1561,6 @@ pub fn run(params: SdkParams) -> Result<()> {
         session_permission_mode,
         stored_system_prompt_profile,
         restored_plan,
-        restored_legacy_plan,
         restored_plan_mode,
     } = resolve_session(
         &cli,
@@ -1619,26 +1568,9 @@ pub fn run(params: SdkParams) -> Result<()> {
         &prompt_profiles,
         config.system_prompt_profile.as_deref(),
         system_prompt_override.is_some(),
-        workspace_binding.as_ref(),
     )?;
     let session_permission_mode =
         startup_permission_mode(&cli, requested_permission_mode, session_permission_mode);
-    let restored_plan = restored_plan.or_else(|| {
-        restored_legacy_plan.as_deref().and_then(|path| {
-            workspace_session
-                .as_ref()
-                .zip(local_documents.as_ref())
-                .and_then(|(workspace, store)| {
-                    store
-                        .adopt_legacy_plan(
-                            workspace.binding().project().key(),
-                            session_id.as_str(),
-                            path,
-                        )
-                        .ok()
-                })
-        })
-    });
     let requested_permission_mode =
         resumed_permission_mode(&cli, requested_permission_mode, restored_plan_mode);
     crate::setup::report_session_start(
@@ -1650,11 +1582,7 @@ pub fn run(params: SdkParams) -> Result<()> {
         Some(&session_id),
     );
 
-    let (mcp_handle, mcp_config_errors) = if remote_environment.is_some() {
-        smol::block_on(mcp::start_global_connected(&cwd))
-    } else {
-        smol::block_on(mcp::start_connected(&cwd))
-    };
+    let (mcp_handle, mcp_config_errors) = smol::block_on(mcp::start_connected(&cwd));
     if !mcp_config_errors.is_empty() {
         eprintln!("MCP config error: {mcp_config_errors}");
     }
@@ -1721,7 +1649,6 @@ pub fn run(params: SdkParams) -> Result<()> {
         let shared = Arc::clone(&shared);
         move || shared.lock().unwrap().mode.clone()
     });
-    let plan_documents = local_documents.clone();
     let mut handle = smol::block_on(headless::spawn_persistent_interactive(InteractiveParams {
         model,
         config: config.clone(),
@@ -1776,17 +1703,6 @@ pub fn run(params: SdkParams) -> Result<()> {
             mode: client_mode,
             fast,
         }),
-        workspace_binding: workspace_binding.clone(),
-        remote_environment: remote_environment.clone(),
-        workspace_session,
-        remote_project_context,
-        // `cwd` is the remote Workcell's path once a remote environment exists, so the
-        // host checkout has to be named separately.
-        host_cwd: remote_environment
-            .is_some()
-            .then(|| std::env::current_dir().ok())
-            .flatten(),
-        local_documents,
         peer_host,
         peer_agent: None,
         tab: TabRuntime {
@@ -1799,17 +1715,10 @@ pub fn run(params: SdkParams) -> Result<()> {
     let permission_mode =
         effective_permission_mode(requested_permission_mode, handle.permissions.mode());
     let mode = if permission_mode == PermissionMode::Plan {
-        let workspace = handle.remote_workspace_session();
-        let plan = match restored_plan {
-            Some(reference) => Some(PlanTarget::Remote(reference)),
-            None if workspace.is_none() => restored_legacy_plan.map(PlanTarget::Local),
-            None => None,
-        };
+        let plan = restored_plan.map(PlanTarget::Local);
         PlanPlace {
             cwd: &cwd,
             state_dir: &handle.state_dir,
-            remote: workspace.as_ref().zip(plan_documents.as_deref()),
-            session_id: handle.session_id.as_str(),
         }
         .mode(StoredMode::Plan, plan.as_ref())
         .map_err(|error| eyre!(error))?
@@ -1889,7 +1798,6 @@ pub fn run(params: SdkParams) -> Result<()> {
     let prompts = PromptContext {
         shared: &shared,
         cwd: &cwd,
-        remote: remote_environment.is_some(),
         thinking: &thinking,
         fast,
     };
@@ -1923,56 +1831,6 @@ pub fn run(params: SdkParams) -> Result<()> {
                             continue;
                         }
                     };
-                    if images.is_empty()
-                        && let Some(args) = prompt
-                            .strip_prefix("/remote")
-                            .filter(|args| args.is_empty() || args.starts_with(char::is_whitespace))
-                    {
-                        match smol::block_on(handle.remote_control(args)) {
-                            Ok(status) => writer
-                                .emit_system("remote", serde_json::json!({ "status": status }))?,
-                            Err(error) => writer.emit_system(
-                                "remote_error",
-                                serde_json::json!({ "error": error }),
-                            )?,
-                        }
-                        continue;
-                    }
-                    if remote_environment.is_some()
-                        && images.is_empty()
-                        && let Some(path) = remote_cd_path(&prompt)
-                    {
-                        match smol::block_on(handle.change_remote_directory(path)) {
-                            Ok(cwd) => {
-                                writer.emit_system("cwd", serde_json::json!({ "cwd": cwd }))?
-                            }
-                            Err(error) => writer
-                                .emit_system("cwd_error", serde_json::json!({ "error": error }))?,
-                        }
-                        continue;
-                    }
-                    if remote_environment.is_some()
-                        && images.is_empty()
-                        && let Some(command) = headless::direct_shell_command(&prompt)
-                    {
-                        let started = Instant::now();
-                        let output = match handle.remote_workspace_session() {
-                            Some(workspace) => smol::block_on(headless::execute_remote_command(
-                                &workspace,
-                                command,
-                                &caudra_agent::CancelToken::none(),
-                                max_output_lines,
-                                max_output_bytes,
-                                |_| {},
-                            )),
-                            None => headless::RemoteCommandOutput {
-                                output: "Remote command execution is unavailable".into(),
-                                is_error: true,
-                            },
-                        };
-                        writer.emit_direct_command_result(output, started.elapsed().as_millis())?;
-                        continue;
-                    }
                     if handle.queue.prompt(prompts.input(prompt, images)).is_err() {
                         break;
                     }
@@ -2030,18 +1888,6 @@ pub fn run(params: SdkParams) -> Result<()> {
     input_result
 }
 
-fn remote_cd_path(prompt: &str) -> Option<&str> {
-    let prompt = prompt.trim();
-    if prompt == "/cd" {
-        return Some(".");
-    }
-    prompt
-        .strip_prefix("/cd")
-        .filter(|rest| rest.starts_with(char::is_whitespace))
-        .map(str::trim)
-        .filter(|path| !path.is_empty())
-}
-
 struct ResolvedSession {
     session_id: SessionRef,
     session_lease: Arc<SessionLease>,
@@ -2050,15 +1896,15 @@ struct ResolvedSession {
     structured_permission_rules: Vec<PermissionRuleRecord>,
     session_permission_mode: Option<StoredPermissionMode>,
     stored_system_prompt_profile: Option<String>,
-    restored_plan: Option<PlanRef>,
-    restored_legacy_plan: Option<PathBuf>,
+    restored_plan: Option<PathBuf>,
     restored_plan_mode: bool,
 }
 
-fn restored_plan(session: &StoredSession) -> Option<PlanRef> {
+/// The plan a resumed session was bound to.
+fn restored_plan(session: &StoredSession) -> Option<PathBuf> {
     match &session.meta.plan_target {
-        Some(StoredPlanTarget::PlanRef { reference }) => Some(reference.clone()),
-        _ => None,
+        Some(StoredPlanTarget::LocalPath { path }) => Some(PathBuf::from(path)),
+        None => session.meta.plan_path.as_deref().map(PathBuf::from),
     }
 }
 
@@ -2082,7 +1928,6 @@ fn resolve_session(
     prompt_profiles: &PromptProfileCatalog,
     configured_profile: Option<&str>,
     raw_prompt_override: bool,
-    workspace_binding: Option<&StoredWorkspaceBinding>,
 ) -> Result<ResolvedSession> {
     let storage = StateDir::resolve().context("resolve state dir")?;
     let cli_session_id = cli
@@ -2106,12 +1951,6 @@ fn resolve_session(
         };
         let session = crate::setup::load_session(session_ref.id(), &storage)
             .map_err(|e| eyre!("load session {id}: {e}"))?;
-        if !cli.fork_session {
-            StoredWorkspaceBinding::validate_resume_identity(
-                session.workspace_binding(),
-                workspace_binding,
-            )?;
-        }
         let history = crate::setup::active_session_history(&session)
             .map_err(|e| eyre!("load active history for session {id}: {e}"))?;
         if cli.fork_session {
@@ -2132,7 +1971,6 @@ fn resolve_session(
                 ForkTarget {
                     id: &target,
                     cwd,
-                    workspace_binding,
                     permission_mode: None,
                     start: ForkStart::default(),
                 },
@@ -2146,7 +1984,6 @@ fn resolve_session(
                 session_permission_mode,
                 stored_system_prompt_profile: session.meta.system_prompt_profile.clone(),
                 restored_plan: None,
-                restored_legacy_plan: None,
                 restored_plan_mode: false,
             });
         }
@@ -2170,34 +2007,17 @@ fn resolve_session(
             session_permission_mode,
             stored_system_prompt_profile: session.meta.system_prompt_profile.clone(),
             restored_plan: restored_plan(&session),
-            restored_legacy_plan: session
-                .meta
-                .plan_target
-                .as_ref()
-                .and_then(|target| match target {
-                    StoredPlanTarget::LocalPath { path } => Some(PathBuf::from(path)),
-                    StoredPlanTarget::PlanRef { .. } => None,
-                })
-                .or_else(|| session.meta.plan_path.as_deref().map(PathBuf::from)),
             restored_plan_mode: session.meta.mode == Some(StoredMode::Plan),
         });
     }
 
-    let summaries = if let Some(binding) = workspace_binding {
-        SessionDatabase::open_state(&storage)?.list_for_workspace_identity(binding)?
-    } else {
-        StoredSession::list(cwd, &storage)?
-    };
+    let summaries = StoredSession::list(cwd, &storage)?;
     if cli.continue_session
         && let Some(summary) = summaries.into_iter().next()
     {
         let session_ref = SessionRef::from(summary.id);
         let session_lease = Arc::new(SessionLease::acquire(&storage, summary.id)?);
         let session = crate::setup::load_session(summary.id, &storage)?;
-        StoredWorkspaceBinding::validate_resume_identity(
-            session.workspace_binding(),
-            workspace_binding,
-        )?;
         let history = crate::setup::active_session_history(&session)?;
         let (structured_permission_rules, session_permission_mode) =
             session_permissions(&session, false);
@@ -2210,15 +2030,6 @@ fn resolve_session(
             session_permission_mode,
             stored_system_prompt_profile: session.meta.system_prompt_profile.clone(),
             restored_plan: restored_plan(&session),
-            restored_legacy_plan: session
-                .meta
-                .plan_target
-                .as_ref()
-                .and_then(|target| match target {
-                    StoredPlanTarget::LocalPath { path } => Some(PathBuf::from(path)),
-                    StoredPlanTarget::PlanRef { .. } => None,
-                })
-                .or_else(|| session.meta.plan_path.as_deref().map(PathBuf::from)),
             restored_plan_mode: session.meta.mode == Some(StoredMode::Plan),
         });
     }
@@ -2234,21 +2045,8 @@ fn resolve_session(
         session_permission_mode: None,
         stored_system_prompt_profile: None,
         restored_plan: None,
-        restored_legacy_plan: None,
         restored_plan_mode: false,
     })
-}
-
-#[cfg(test)]
-fn validate_workspace_binding(
-    session: &StoredSession,
-    expected: Option<&StoredWorkspaceBinding>,
-    allow_rebind: bool,
-) -> Result<()> {
-    if !allow_rebind {
-        StoredWorkspaceBinding::validate_resume(session.workspace_binding(), expected)?;
-    }
-    Ok(())
 }
 
 fn resolve_prompt_profile(
@@ -3814,7 +3612,7 @@ mod tests {
     use caudra_config::decisions::FeatureMode;
     use caudra_storage::autopilot::AutopilotBudget;
     use std::iter;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use caudra_agent::{
         AnswerBroker, DEFAULT_GOAL_CONTINUATION_LIMIT, GoalError, MAX_GOAL_CHARS, QueueItemId,
@@ -3850,8 +3648,6 @@ mod tests {
     const PARENT_KEY: &str = "parent_tool_use_id";
     const DECISION_SUMMARY: &str = "engine timed out after 2003 ms; kept going";
     const DECISION_HISTORY_LEN: usize = 38;
-    const WORKSPACE_REBIND_REQUIRED: &str =
-        "session workspace identity changed; fork or explicitly rebind the session";
     const PHRASE_TASK: &str = "happy-cute-tick";
     const TASK_CALL: &str = "task-launch-call";
     const TASK_INVOCATION: &str = "task-runtime-invocation";
@@ -4628,50 +4424,6 @@ mod tests {
     }
 
     #[test]
-    fn remote_session_mismatch_fails_before_permissions_can_be_reused() {
-        let mut session = StoredSession::new("provider/model", "/first");
-        session.meta.permission_mode = Some(StoredPermissionMode::Yolo);
-        let expected = StoredWorkspaceBinding::local_from_cwd("/second");
-        let expected = serde_json::from_str::<StoredWorkspaceBinding>(
-            &serde_json::to_string(&expected)
-                .unwrap()
-                .replace("caudra:local:v1", "https://remote.example"),
-        )
-        .unwrap();
-
-        let error = validate_workspace_binding(&session, Some(&expected), false).unwrap_err();
-
-        assert_eq!(error.to_string(), WORKSPACE_REBIND_REQUIRED);
-    }
-
-    #[test]
-    fn remote_session_mismatch_can_be_explicitly_rebound_by_forking() {
-        let session = StoredSession::new("provider/model", "/first");
-        let expected = StoredWorkspaceBinding::local_from_cwd("/second");
-
-        validate_workspace_binding(&session, Some(&expected), true).unwrap();
-    }
-
-    #[test]
-    fn sdk_resume_remote_to_embedded_requires_explicit_fork() {
-        let local = StoredWorkspaceBinding::local_from_cwd("/remote");
-        let remote = serde_json::from_str::<StoredWorkspaceBinding>(
-            &serde_json::to_string(&local)
-                .unwrap()
-                .replace("caudra:local:v1", "https://remote.example"),
-        )
-        .unwrap();
-        let session = StoredSession::new_with_workspace("provider/model", "/remote", remote);
-        assert_eq!(
-            validate_workspace_binding(&session, None, false)
-                .unwrap_err()
-                .to_string(),
-            WORKSPACE_REBIND_REQUIRED
-        );
-        validate_workspace_binding(&session, None, true).unwrap();
-    }
-
-    #[test]
     fn sdk_profile_precedence_and_raw_override_are_explicit() {
         let catalog = PromptProfileCatalog::default();
 
@@ -5155,31 +4907,6 @@ mod tests {
         assert_eq!(json["subtype"], "success");
         assert_eq!(json["num_turns"], 1);
         assert!(json.get("session_id").is_some());
-    }
-
-    #[test]
-    fn direct_remote_command_emits_a_zero_turn_result() {
-        let (out_tx, out_rx) = flume::unbounded();
-        let writer = SdkWriter {
-            session_id: SessionRef::generate(),
-            out_tx,
-        };
-        writer
-            .emit_direct_command_result(
-                headless::RemoteCommandOutput {
-                    output: "remote output".into(),
-                    is_error: false,
-                },
-                12,
-            )
-            .unwrap();
-        let json: Value = serde_json::from_str(&out_rx.recv().unwrap()).unwrap();
-
-        assert_eq!(json["type"], "result");
-        assert_eq!(json["subtype"], "success");
-        assert_eq!(json["num_turns"], 0);
-        assert_eq!(json["result"], "remote output");
-        assert_eq!(json["duration_ms"], 12);
     }
 
     #[test]
@@ -6024,7 +5751,6 @@ mod tests {
         PromptContext {
             shared,
             cwd: Path::new(GOAL_CWD),
-            remote: false,
             thinking: &GOAL_THINKING,
             fast: false,
         }

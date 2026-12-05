@@ -3,10 +3,10 @@ use super::{
     CONFINED_READ_AUTHORITY, FILESYSTEM_BROWSE_CONTRACTS, FILESYSTEM_READ_CONTRACTS,
     PermissionCapabilityFamily, PermissionRequest, PermissionResource, PermissionResourceAccess,
     PermissionResourceConstraint, PermissionResourceKind, PermissionResourceSelector,
-    PermissionSubject, PolicyRule, RemotePermissionIdentity, ResourceCoverage, ResourceStanding,
+    PermissionSubject, PolicyRule, ResourceCoverage, ResourceStanding,
     StructuredPermissionDecision, StructuredPermissionEffect, StructuredPermissionRule,
     WORKCELL_OWNER, argument_constraint_matches, attribute_kind, canonical_json_sha256,
-    remote_resource_identity, safe_summary,
+    safe_summary,
 };
 use super::{
     COMMAND_OBSERVATION_ATTRIBUTE, NORMALIZED_COMMAND_ATTRIBUTE, OPACITY_ATTRIBUTE,
@@ -92,15 +92,7 @@ pub(super) fn operation_matches(
         // Widens which subject a rule reaches, never which operation, so the
         // constraint still has to name the operation exactly.
         Some(PermissionCapabilityFamily::McpServer) | None => {
-            (constraint.kind == resource.kind
-                || matches!(
-                    (&constraint.kind, &resource.kind),
-                    (
-                        PermissionResourceKind::RemoteDirectory { identity: directory },
-                        PermissionResourceKind::RemoteFile { identity: descendant }
-                            | PermissionResourceKind::RemoteDirectory { identity: descendant }
-                    ) if directory == descendant
-                ))
+            constraint.kind == resource.kind
                 && !constraint
                     .access
                     .as_ref()
@@ -242,26 +234,12 @@ pub(in crate::permissions) fn trusted_command_observation(
 /// user grants arbitrary command execution. Command patterns stay excluded
 /// because the reviewed text of a protected command describes more than the
 /// pattern does.
-///
-/// A remote resource is pinned by the scope its authority issued, and its
-/// attributes only describe it for display, so an exact remote selector clears
-/// the bar on its own. A remote subtree never does. Every mutating remote call
-/// is protected, so without this its own exact option could not be accepted.
 pub(super) fn protected_coverage_allowed(
     constraint: &PermissionResourceConstraint,
     resource: &PermissionResource,
 ) -> bool {
     if resource.kind == PermissionResourceKind::Command
         && matches!(constraint.selector, PermissionResourceSelector::Any)
-    {
-        return true;
-    }
-    if remote_resource_identity(&resource.kind).is_some()
-        && constraint.protected == Some(true)
-        && matches!(
-            constraint.selector,
-            PermissionResourceSelector::RemoteResource { .. }
-        )
     {
         return true;
     }
@@ -327,11 +305,10 @@ pub(super) fn selector_width(selector: &PermissionResourceSelector) -> SelectorW
         PermissionResourceSelector::Subtree { .. }
         | PermissionResourceSelector::FilesystemSubtreeDigest { .. }
         | PermissionResourceSelector::UrlSubtreeDigest { .. }
-        | PermissionResourceSelector::UrlOriginDigest { .. }
-        | PermissionResourceSelector::RemoteSubtree { .. } => SelectorWidth::Region(0, 0),
-        PermissionResourceSelector::Exact { .. }
-        | PermissionResourceSelector::Digest { .. }
-        | PermissionResourceSelector::RemoteResource { .. } => SelectorWidth::Exact,
+        | PermissionResourceSelector::UrlOriginDigest { .. } => SelectorWidth::Region(0, 0),
+        PermissionResourceSelector::Exact { .. } | PermissionResourceSelector::Digest { .. } => {
+            SelectorWidth::Exact
+        }
     }
 }
 
@@ -505,11 +482,9 @@ pub(super) fn selector_authority(
         }
         PermissionResourceSelector::FilesystemSubtreeDigest { .. }
         | PermissionResourceSelector::UrlSubtreeDigest { .. }
-        | PermissionResourceSelector::UrlOriginDigest { .. }
-        | PermissionResourceSelector::RemoteSubtree { .. } => {
+        | PermissionResourceSelector::UrlOriginDigest { .. } => {
             format!("this {} tree", kind_noun(kind))
         }
-        PermissionResourceSelector::RemoteResource { .. } => format!("this {}", kind_noun(kind)),
         PermissionResourceSelector::Any => blanket_authority(kind),
     }
 }
@@ -521,11 +496,6 @@ pub(super) fn blanket_authority(kind: &PermissionResourceKind) -> String {
 pub(in crate::permissions) fn kind_noun(kind: &PermissionResourceKind) -> String {
     match kind {
         PermissionResourceKind::Custom { name } => safe_summary(name),
-        PermissionResourceKind::RemoteFile { .. } => "remote file".into(),
-        PermissionResourceKind::RemoteDirectory { .. } => "remote directory".into(),
-        PermissionResourceKind::RemoteResource { resource_kind, .. } => {
-            format!("remote {}", safe_summary(resource_kind))
-        }
         other => format!("{other:?}").to_lowercase(),
     }
 }
@@ -669,8 +639,6 @@ pub(super) fn mcp_server(subject: &PermissionSubject) -> Option<&str> {
     match subject {
         PermissionSubject::Mcp { server, .. } if !server.is_empty() => Some(server),
         PermissionSubject::Mcp { .. }
-        | PermissionSubject::RemoteWorkcell { .. }
-        | PermissionSubject::RemoteNative { .. }
         | PermissionSubject::Native { .. }
         | PermissionSubject::Lua { .. }
         | PermissionSubject::UnknownLegacy { .. } => None,
@@ -684,8 +652,6 @@ pub(super) fn is_filesystem_read_subject(subject: &PermissionSubject) -> bool {
         }
         PermissionSubject::Lua { .. }
         | PermissionSubject::Mcp { .. }
-        | PermissionSubject::RemoteWorkcell { .. }
-        | PermissionSubject::RemoteNative { .. }
         | PermissionSubject::UnknownLegacy { .. } => false,
     }
 }
@@ -723,12 +689,6 @@ pub(super) fn selector_matches(
         PermissionResourceSelector::CommandPattern { pattern } => {
             matches!(kind, PermissionResourceKind::Command)
                 && crate::permissions::command_pattern::matches(pattern, value)
-        }
-        PermissionResourceSelector::RemoteResource { identity, scope } => {
-            remote_resource_matches(kind, value, identity, scope, false)
-        }
-        PermissionResourceSelector::RemoteSubtree { identity, scope } => {
-            remote_resource_matches(kind, value, identity, scope, true)
         }
         PermissionResourceSelector::Exact { value: expected } => match kind {
             PermissionResourceKind::File | PermissionResourceKind::Directory => {
@@ -768,40 +728,6 @@ pub(super) fn resource_value_digest(value: &str, kind: &PermissionResourceKind) 
         _ => value.to_owned(),
     };
     Some(canonical_json_sha256(&Value::String(canonical)))
-}
-
-pub(super) fn remote_resource_matches(
-    kind: &PermissionResourceKind,
-    value: &str,
-    identity: &RemotePermissionIdentity,
-    scope: &[String],
-    descendants: bool,
-) -> bool {
-    let kind_matches = match kind {
-        PermissionResourceKind::RemoteFile { identity: actual }
-        | PermissionResourceKind::RemoteDirectory { identity: actual }
-        | PermissionResourceKind::RemoteResource {
-            identity: actual, ..
-        } => actual == identity,
-        _ => false,
-    };
-    let Some(actual_scope) = remote_scope(value) else {
-        return false;
-    };
-    kind_matches
-        && if descendants {
-            actual_scope.starts_with(scope)
-        } else {
-            actual_scope == scope
-        }
-}
-
-pub(super) fn remote_scope(value: &str) -> Option<Vec<String>> {
-    let scope = value.split('\u{1f}').map(str::to_owned).collect::<Vec<_>>();
-    (!scope.is_empty()
-        && scope.iter().all(|part| !part.is_empty())
-        && scope.iter().collect::<HashSet<_>>().len() == scope.len())
-    .then_some(scope)
 }
 
 pub(super) fn scoped_digest(domain: &str, value: &str) -> String {
@@ -1011,12 +937,10 @@ mod tests {
         EXPECT_SUBTREE_OPTION, EXPECT_URL_ROOTS, GREP_CONTRACT, MCP_SERVER, MINTED_TOOL,
         NARROW_ALLOW, NARROW_COMMAND, OTHER_SERVER, OTHER_TOOL, PROJECT_ROOT_MARK, READ_CONTRACT,
         SOURCE_DIR, SOURCE_FILE, SUBTREE_DIGEST, SUBTREE_OPTION, WILDCARD_ONLY, WRITE_CONTRACT,
-        any_command_constraint, command_resource, custom_resource, decision_over,
-        default_remote_identity, exact_constraint, explicit_request, flags_in_project,
-        ladder_values, mcp_subject, order_independent_command_decision, pattern_constraint,
-        protected_command_resource, read_subtree_rule, remote_identity, remote_request,
-        remote_request_resource, remote_request_with, request, rule, url_ladder, webfetch_request,
-        workcell_request,
+        any_command_constraint, command_resource, custom_resource, decision_over, exact_constraint,
+        explicit_request, flags_in_project, ladder_values, mcp_subject,
+        order_independent_command_decision, pattern_constraint, protected_command_resource,
+        read_subtree_rule, request, rule, url_ladder, webfetch_request, workcell_request,
     };
     use crate::permissions::structured::{
         PermissionArgumentConstraint, PermissionAuthorityProfile, PermissionCapabilityFamily,
@@ -1034,210 +958,6 @@ mod tests {
     use caudra_config::ToolKey;
     use std::collections::BTreeMap;
     use std::path::{Path, PathBuf};
-
-    const REMOTE_PARENT_SCOPE: &str = "root";
-    const REMOTE_FILE_SCOPE: &str = "root\u{1f}opaque-file";
-
-    #[test_case(false; "ordinary")]
-    #[test_case(true; "mutating")]
-    fn a_remote_call_is_approvable_exactly_and_only_an_ordinary_one_by_reuse(mutating: bool) {
-        let identity = default_remote_identity();
-        let request = remote_request_resource(
-            identity.clone(),
-            PermissionResourceKind::RemoteFile {
-                identity: identity.clone(),
-            },
-            REMOTE_FILE_SCOPE,
-            mutating,
-        );
-        for lifetime in [PermissionLifetime::Once, PermissionLifetime::Conversation] {
-            let exact = request.option_rule("allow_exact", lifetime).unwrap();
-            assert!(permission_rule_covers_request(&exact, &request));
-        }
-        let mut subtree = request
-            .option_rule("allow_exact", PermissionLifetime::Once)
-            .unwrap()
-            .resources[0]
-            .clone();
-        subtree.selector = PermissionResourceSelector::RemoteSubtree {
-            identity,
-            scope: vec![REMOTE_PARENT_SCOPE.into()],
-        };
-        assert_eq!(
-            resource_constraint_matches(&subtree, &request.resources[0]),
-            !mutating
-        );
-        assert_eq!(
-            request
-                .options
-                .iter()
-                .any(|option| option.id == "allow_remote_resources"),
-            !mutating
-        );
-    }
-
-    #[test]
-    fn remote_grants_are_isolated_across_every_subject_identity_dimension() {
-        let request = remote_request();
-        let rule = request
-            .options
-            .iter()
-            .find(|option| option.id == "allow_remote_resources")
-            .expect("remote reusable option")
-            .rule
-            .clone();
-        assert!(permission_rule_covers_request(&rule, &request));
-
-        let identities = [
-            (
-                "origin",
-                remote_identity(
-                    "https://clone.example",
-                    "server",
-                    "workspace",
-                    "generation",
-                    "namespace",
-                    "principal",
-                    "project",
-                ),
-            ),
-            (
-                "server",
-                remote_identity(
-                    "https://workcell.example",
-                    "other-server",
-                    "workspace",
-                    "generation",
-                    "namespace",
-                    "principal",
-                    "project",
-                ),
-            ),
-            (
-                "workspace",
-                remote_identity(
-                    "https://workcell.example",
-                    "server",
-                    "other-workspace",
-                    "generation",
-                    "namespace",
-                    "principal",
-                    "project",
-                ),
-            ),
-            (
-                "generation",
-                remote_identity(
-                    "https://workcell.example",
-                    "server",
-                    "workspace",
-                    "other-generation",
-                    "namespace",
-                    "principal",
-                    "project",
-                ),
-            ),
-            (
-                "namespace",
-                remote_identity(
-                    "https://workcell.example",
-                    "server",
-                    "workspace",
-                    "generation",
-                    "other-namespace",
-                    "principal",
-                    "project",
-                ),
-            ),
-            (
-                "principal",
-                remote_identity(
-                    "https://workcell.example",
-                    "server",
-                    "workspace",
-                    "generation",
-                    "namespace",
-                    "other-principal",
-                    "project",
-                ),
-            ),
-            (
-                "project",
-                remote_identity(
-                    "https://workcell.example",
-                    "server",
-                    "workspace",
-                    "generation",
-                    "namespace",
-                    "principal",
-                    "other-project",
-                ),
-            ),
-        ];
-        for (dimension, identity) in identities {
-            let other = remote_request_with(identity);
-            assert!(
-                !permission_rule_covers_request(&rule, &other),
-                "grant crossed {dimension}"
-            );
-        }
-        for dimension in ["tool", "contract"] {
-            let mut other = request.clone();
-            let PermissionSubject::RemoteWorkcell { tool, contract, .. } = &mut other.subject
-            else {
-                unreachable!("remote request has remote subject")
-            };
-            if dimension == "tool" {
-                *tool = "other".into();
-            } else {
-                *contract = "other".into();
-            }
-            assert!(!permission_rule_covers_request(&rule, &other));
-        }
-    }
-
-    #[test]
-    fn remote_resource_selectors_use_opaque_identity_without_local_path_rules() {
-        let request = remote_request();
-        let option = request
-            .options
-            .iter()
-            .find(|option| option.id == "allow_remote_resources")
-            .expect("remote reusable option");
-        let selector = &option.rule.resources[0].selector;
-        assert!(matches!(
-            selector,
-            PermissionResourceSelector::RemoteResource {
-                identity,
-                scope,
-            } if identity == &default_remote_identity()
-                && scope == &["root".to_owned(), "opaque-file".to_owned()]
-        ));
-        assert_eq!(
-            request.presentation.resources[0].summary,
-            "/path/that/must/not/be/probed"
-        );
-
-        let mut other_scope = request.clone();
-        other_scope.resources[0].value = "root\u{1f}other".into();
-        assert!(!permission_rule_covers_request(&option.rule, &other_scope));
-        let mut other_identity = request.clone();
-        other_identity.resources[0].kind = PermissionResourceKind::RemoteFile {
-            identity: remote_identity(
-                "https://clone.example",
-                "server",
-                "workspace",
-                "generation",
-                "namespace",
-                "principal",
-                "project",
-            ),
-        };
-        assert!(!permission_rule_covers_request(
-            &option.rule,
-            &other_identity
-        ));
-    }
 
     #[test]
     fn explicit_authority_profiles_do_not_depend_on_tool_names() {

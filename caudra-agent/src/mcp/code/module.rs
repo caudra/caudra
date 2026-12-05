@@ -304,7 +304,7 @@ impl McpModule {
         let identity = ctx
             .registry
             .get(CODE_TOOL_NAME)
-            .and_then(|entry| TrustedToolSource::from_registered(&entry, None))
+            .and_then(|entry| TrustedToolSource::from_registered(&entry))
             .map(|source| (source.subject().clone(), source.executor().clone()));
         let intent = PermissionIntent::new(
             PermissionScopes::single(format!("{server}{RESOURCE_SCOPE_SEPARATOR}{uri}")),

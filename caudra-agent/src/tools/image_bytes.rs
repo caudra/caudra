@@ -5,7 +5,6 @@
 //! same guards — decode bombs, oversized files, formats no provider takes — so
 //! the pipeline lives here and the callers only decide how to present it.
 
-use std::collections::BTreeMap;
 use std::io::Cursor;
 
 use base64::Engine;
@@ -13,15 +12,7 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use image::{DynamicImage, ImageFormat, ImageReader};
 
 use caudra_providers::{ImageMediaType, ImageSource};
-use caudra_workspace::{
-    ReadBytesRequest, ResourceId, ResourceKind, ResourceRevision, ResourceScope, ResourceSelector,
-    WorkspacePath, WorkspaceSession,
-};
 
-use crate::permissions::{
-    PermissionResource, PermissionResourceAccess, PermissionResourceKind, RemotePermissionIdentity,
-    canonical_json_sha256,
-};
 use crate::tools::{ToolError, ToolFailure};
 
 /// Anthropic rejects images over 5MB base64; 3MB raw is ~4MB encoded, which
@@ -86,15 +77,6 @@ pub(crate) struct PreparedImage {
     pub bytes: u64,
     /// Empty when the file was shipped untouched, otherwise what was done to it.
     pub note: String,
-}
-
-#[derive(Debug, Clone)]
-pub(crate) struct RemoteImageResource {
-    pub path: WorkspacePath,
-    pub scope: ResourceScope,
-    pub resource_id: ResourceId,
-    pub revision: ResourceRevision,
-    pub size_bytes: u64,
 }
 
 /// A file the call named that no provider would take, however often it retries.
@@ -206,184 +188,6 @@ pub(crate) fn prepare_bytes(path: &str, bytes: &[u8]) -> Result<PreparedImage, T
         bytes: encoded.len() as u64,
         note,
     })
-}
-
-pub(crate) async fn resolve_remote(
-    session: &WorkspaceSession,
-    path: &WorkspacePath,
-) -> Result<RemoteImageResource, ToolError> {
-    let service = session
-        .workspace()
-        .services()
-        .read
-        .as_ref()
-        .ok_or_else(|| "remote image reads are unavailable".to_owned())?;
-    let resource = service
-        .resolve(session.binding(), session.cursor(), path)
-        .await
-        .map_err(|error| {
-            ToolError::new(
-                (&error).into(),
-                format!("cannot resolve remote image {path}: {error}"),
-            )
-        })?;
-    let resolved_path = resource
-        .path
-        .clone()
-        .ok_or_else(|| format!("remote image {path} returned no path"))?;
-    if resource.kind != ResourceKind::File || resource.project != *session.binding().project() {
-        return Err(invalid(format!(
-            "remote image {resolved_path} is not a file"
-        )));
-    }
-    let resource_id = resource.scope.resource_id().clone();
-    let stat = service
-        .stat(
-            session.binding(),
-            session.cursor(),
-            &ResourceSelector::Id(resource_id.clone()),
-        )
-        .await
-        .map_err(|error| {
-            ToolError::new(
-                (&error).into(),
-                format!("cannot inspect remote image {resolved_path}: {error}"),
-            )
-        })?;
-    if stat.kind != ResourceKind::File
-        || stat.project != resource.project
-        || stat.path.as_ref() != Some(&resolved_path)
-        || stat.scope != resource.scope
-        || stat.revision != resource.revision
-        || stat.size_bytes != resource.size_bytes
-    {
-        return Err(
-            format!("remote image {resolved_path} changed while it was being resolved").into(),
-        );
-    }
-    let revision = stat
-        .revision
-        .ok_or_else(|| format!("remote image {resolved_path} has no revision"))?;
-    let size_bytes = stat
-        .size_bytes
-        .ok_or_else(|| format!("remote image {resolved_path} has no size"))?;
-    if size_bytes > MAX_INPUT_BYTES {
-        return Err(invalid(format!(
-            "{resolved_path} is too large to view ({}; limit {})",
-            format_size(size_bytes),
-            format_size(MAX_INPUT_BYTES)
-        )));
-    }
-    Ok(RemoteImageResource {
-        path: resolved_path,
-        scope: stat.scope,
-        resource_id,
-        revision,
-        size_bytes,
-    })
-}
-
-pub(crate) async fn read_remote(
-    session: &WorkspaceSession,
-    resource: &RemoteImageResource,
-) -> Result<PreparedImage, ToolError> {
-    let service = session
-        .workspace()
-        .services()
-        .read
-        .as_ref()
-        .ok_or_else(|| "remote image reads are unavailable".to_owned())?;
-    let max_bytes = resource.size_bytes.max(1);
-    let content = service
-        .read_bytes(
-            session.binding(),
-            session.cursor(),
-            &ReadBytesRequest {
-                resource: ResourceSelector::Id(resource.resource_id.clone()),
-                byte_offset: 0,
-                max_bytes,
-                if_revision: Some(resource.revision.clone()),
-            },
-        )
-        .await
-        .map_err(|error| {
-            ToolError::new(
-                (&error).into(),
-                format!("cannot read remote image {}: {error}", resource.path),
-            )
-        })?;
-    if content.resource_id != resource.resource_id
-        || content.revision != resource.revision
-        || content.range.start != 0
-        || content.range.end_exclusive != content.bytes.len() as u64
-        || content.total_bytes != Some(resource.size_bytes)
-        || content.bytes.len() as u64 != resource.size_bytes
-        || content.truncated
-        || content.next_byte_offset.is_some()
-    {
-        return Err(format!(
-            "remote image {} returned a stale or incomplete byte range",
-            resource.path
-        )
-        .into());
-    }
-    prepare_bytes(resource.path.as_str(), &content.bytes)
-}
-
-pub(crate) fn remote_permission_resource(
-    session: &WorkspaceSession,
-    scope: &ResourceScope,
-    path: &WorkspacePath,
-    access: PermissionResourceAccess,
-    mutating: bool,
-) -> PermissionResource {
-    PermissionResource {
-        kind: PermissionResourceKind::RemoteFile {
-            identity: RemotePermissionIdentity::from_binding(session.binding()),
-        },
-        value: scope
-            .ancestors()
-            .iter()
-            .chain(std::iter::once(scope.resource_id()))
-            .map(ResourceId::as_str)
-            .collect::<Vec<_>>()
-            .join("\u{1f}"),
-        access: Some(access),
-        protected: mutating,
-        requires_prompt: mutating,
-        attributes: BTreeMap::from([("display_path".to_owned(), path.as_str().to_owned())]),
-    }
-}
-
-pub(crate) fn unresolved_remote_permission_resource(
-    session: &WorkspaceSession,
-    path: &WorkspacePath,
-    access: PermissionResourceAccess,
-) -> PermissionResource {
-    let identity = RemotePermissionIdentity::from_binding(session.binding());
-    let opaque_path = canonical_json_sha256(&serde_json::json!({
-        "identity": &identity,
-        "cursor": session.cursor(),
-        "path": path,
-    }));
-    let value = session
-        .cursor()
-        .scope()
-        .ancestors()
-        .iter()
-        .chain(std::iter::once(session.cursor().scope().resource_id()))
-        .map(ResourceId::as_str)
-        .chain(std::iter::once(opaque_path.as_str()))
-        .collect::<Vec<_>>()
-        .join("\u{1f}");
-    PermissionResource {
-        kind: PermissionResourceKind::RemoteFile { identity },
-        value,
-        access: Some(access),
-        protected: true,
-        requires_prompt: true,
-        attributes: BTreeMap::from([("display_path".to_owned(), path.as_str().to_owned())]),
-    }
 }
 
 fn source(media_type: ImageMediaType, bytes: &[u8]) -> ImageSource {

@@ -7,15 +7,13 @@ use caudra_config::{ModelPolicy, SnapshotsConfig};
 use caudra_providers::Timeouts;
 use caudra_providers::model::Model;
 use caudra_storage::id::ControllerId;
-use caudra_storage::local_documents::LocalDocumentStore;
 use caudra_storage::sessions::{PermissionMode, StoredMode};
-use caudra_workspace::WorkspaceSession;
 
 #[cfg(test)]
 use super::ForwardHold;
 #[cfg(debug_assertions)]
 use super::PickHold;
-use super::{Adoption, AdoptionPolicy, Broadcast, RemoteEnvironment, RunStarts, SubmissionRefusal};
+use super::{Adoption, AdoptionPolicy, Broadcast, RunStarts, SubmissionRefusal};
 use crate::agent::change_recording::RecorderSlot;
 use crate::autopilot::AutopilotHandle;
 use crate::decisions::Decisions;
@@ -59,13 +57,6 @@ pub struct HeadlessParams {
     pub model_policy: Arc<ModelPolicy>,
     pub plugin_rules: Arc<PluginRuleStore>,
     pub goal: GoalHandle,
-    pub remote_environment: Option<RemoteEnvironment>,
-    pub workspace_session: Option<WorkspaceSession>,
-    pub remote_project_context: Option<Arc<crate::remote_project_context::RemoteProjectContext>>,
-    /// The directory Caudra itself runs in. Set only in a remote Workcell
-    /// session, where `{cwd}` names a path on the remote host and this one does not.
-    pub host_cwd: Option<PathBuf>,
-    pub local_documents: Option<Arc<LocalDocumentStore>>,
     /// The run's autopilot, which answers the prompts no one is present for.
     pub autopilot: Option<AutopilotHandle>,
     /// What the run messages other sessions through, while it does.

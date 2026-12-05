@@ -1207,8 +1207,6 @@ pub enum Action {
     OpenWorktree(PathBuf),
     InspectWorktreeRemoval(PathBuf),
     RunWorktree(WorktreeRequest),
-    ChangeRemoteWorkingDirectory(caudra_workspace::DirectoryNavigation),
-    RemoteControl(String),
     ChangeModel(String),
     /// Moves one task, running or stopped, to another model.
     SwitchTaskModel {

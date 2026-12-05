@@ -10,9 +10,6 @@ use tracing::warn;
 
 use crate::errors::invalid_params;
 
-pub(crate) const REMOTE_SESSION_SERVERS: &str =
-    "session MCP servers are disabled for remote Workcell sessions";
-
 /// Servers the client injects on `session/new` and `session/load`. A transport we
 /// cannot speak is dropped like a broken `mcp.toml` entry: losing one server beats
 /// losing the session.
@@ -68,16 +65,8 @@ fn pairs<T>(items: &[T], split: impl Fn(&T) -> (&String, &String)) -> HashMap<St
 /// Returns as soon as the config is read, the first prompt waits for the tools.
 /// A session with no servers still holds a manager, which a reread of the
 /// files fills.
-pub(crate) async fn start_mcp(
-    cwd: &Path,
-    servers: &[McpServer],
-    remote: bool,
-) -> Option<McpHandle> {
-    let (handle, errors) = if remote {
-        mcp::start_global(cwd).await
-    } else {
-        mcp::start_with_extra(cwd, injected_servers(servers)).await
-    };
+pub(crate) async fn start_mcp(cwd: &Path, servers: &[McpServer]) -> Option<McpHandle> {
+    let (handle, errors) = mcp::start_with_extra(cwd, injected_servers(servers)).await;
     if !errors.is_empty() {
         warn!(%errors, "MCP config errors");
     }
@@ -98,17 +87,7 @@ pub(crate) async fn start_mcp(
     Some(handle)
 }
 
-pub(crate) async fn preflight_mcp(
-    cwd: &Path,
-    servers: &[McpServer],
-    remote: bool,
-) -> Result<(), AcpError> {
-    if remote {
-        if !servers.is_empty() {
-            return Err(invalid_params(REMOTE_SESSION_SERVERS));
-        }
-        return Ok(());
-    }
+pub(crate) async fn preflight_mcp(cwd: &Path, servers: &[McpServer]) -> Result<(), AcpError> {
     let (awaiting, errors) = mcp::pending_startup_trust(cwd, injected_servers(servers)).await;
     if !errors.is_empty() {
         warn!(%errors, "MCP config errors");

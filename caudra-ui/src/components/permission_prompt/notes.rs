@@ -3,9 +3,8 @@ use std::path::Path;
 
 use caudra_agent::permissions::{
     CONFINED_READ_AUTHORITY, PermissionCaution, PermissionRequest, PermissionResourceKind,
-    PermissionSubject, PromptReason, ResourceCoverage, RuleOrigin,
+    PromptReason, ResourceCoverage, RuleOrigin,
 };
-use caudra_agent::tools::native::plan;
 
 use super::PermissionPrompt;
 use super::details::{mask_secrets, redact_url_query, review_lines, review_text};
@@ -17,7 +16,6 @@ const PROTECTED_NOTE: &str = "Touches protected files such as keys and settings"
 const OUTSIDE_REPOSITORY: &str = "Outside this repository";
 const OUTSIDE_HOME: &str = "Outside your home directory";
 const OUTSIDE_PROJECT: &str = "Outside this project";
-const REMOTE_NOTE: &str = "Runs on a remote workspace";
 pub(super) const READ_ONLY_BADGE: &str = "read-only, as the server describes it";
 /// Every MCP tool is reached through code the `code` tool runs, so a request
 /// for one is a single call out of a snippet that may make many.
@@ -187,13 +185,11 @@ pub(super) fn mcp_note(request: &PermissionRequest) -> Option<String> {
 }
 
 /// The literal request a prompt asks about: the command line with its own
-/// line breaks, the URL, the paths, or the tool and its arguments. A remote
-/// plan's reference means nothing to a person, so it is named by what it is.
+/// line breaks, the URL, the paths, or the tool and its arguments.
 pub(super) fn action_lines(request: &PermissionRequest) -> Vec<String> {
     if is_shell(request) {
         return review_lines(&requested_action(request));
     }
-    let session_plan = plan::is_plan_subject(&request.subject);
     let paths: Vec<String> = request
         .resources
         .iter()
@@ -203,9 +199,6 @@ pub(super) fn action_lines(request: &PermissionRequest) -> Vec<String> {
             }
             PermissionResourceKind::Url => Some(review_text(&redact_url_query(&resource.value))),
             PermissionResourceKind::Query => Some(review_text(&resource.value)),
-            PermissionResourceKind::Custom { .. } if session_plan => {
-                Some(plan::SESSION_PLAN_LABEL.into())
-            }
             _ => None,
         })
         .collect();
@@ -254,12 +247,6 @@ impl PermissionPrompt {
             ) && outside_project(request, &resource.value)
         }) {
             context.push(Note::warning(OUTSIDE_PROJECT));
-        }
-        if matches!(
-            request.subject,
-            PermissionSubject::RemoteWorkcell { .. } | PermissionSubject::RemoteNative { .. }
-        ) {
-            context.push(Note::muted(REMOTE_NOTE));
         }
         context
     }

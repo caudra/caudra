@@ -57,7 +57,7 @@ use caudra_ui::SettingsReloader;
 
 use crate::cli::{
     AuthAction, Cli, Command, McpAction, MessageAction, MobileAction, ServeAction,
-    WorkcellAuthAction, normalize_tool_name,
+    normalize_tool_name,
 };
 use crate::docs;
 use crate::startup::Startup;
@@ -162,13 +162,26 @@ enum InitLua<'a> {
 
 /// Layers the ordinary settings, lowest first: the global `caudra.toml`, the
 /// global `init.lua`, the project `.caudra/caudra.toml`, then the project
-/// `init.lua`. A remote workspace has no local project, so it skips both
-/// project layers. No layer can turn an experiment on: that was settled at
+/// `init.lua`. No layer can turn an experiment on: that was settled at
 /// startup.
 fn layer_settings(
     startup: &Startup,
     cwd: &Path,
-    remote: bool,
+    mut init_lua: impl FnMut(InitLua<'_>) -> Result<Option<RawConfig>>,
+) -> Result<RawConfig> {
+    let mut settings = layer_global_settings(startup, &mut init_lua)?;
+    settings.merge(config_file::load_project_config(
+        &config_file::project_config_path(cwd),
+    )?);
+    if let Some(lua) = init_lua(InitLua::Project)? {
+        settings.merge(lua);
+    }
+    Ok(settings)
+}
+
+/// The global `caudra.toml`, then the global `init.lua`.
+fn layer_global_settings(
+    startup: &Startup,
     mut init_lua: impl FnMut(InitLua<'_>) -> Result<Option<RawConfig>>,
 ) -> Result<RawConfig> {
     let mut settings = RawConfig::default();
@@ -179,24 +192,22 @@ fn layer_settings(
             settings.merge_global(lua);
         }
     }
-    if !remote {
-        settings.merge(config_file::load_project_config(
-            &config_file::project_config_path(cwd),
-        )?);
-        if let Some(lua) = init_lua(InitLua::Project)? {
-            settings.merge(lua);
-        }
-    }
     Ok(settings)
 }
 
-fn load_settings(
-    plugin_host: &PluginHost,
-    startup: &Startup,
-    cwd: &Path,
-    remote: bool,
-) -> Result<RawConfig> {
-    load_recorded_settings(plugin_host, startup, cwd, remote).map(|(settings, _)| settings)
+fn load_settings(plugin_host: &PluginHost, startup: &Startup, cwd: &Path) -> Result<RawConfig> {
+    load_recorded_settings(plugin_host, startup, cwd).map(|(settings, _)| settings)
+}
+
+/// The global layers alone, for a server whose sessions each load their own
+/// project's.
+fn load_global_settings(plugin_host: &PluginHost, startup: &Startup) -> Result<RawConfig> {
+    layer_global_settings(startup, |init| match init {
+        InitLua::Global(config_dir) if plugin_host.is_enabled() => plugin_host
+            .run_global_init(config_dir)
+            .context("run the global init.lua"),
+        _ => Ok(None),
+    })
 }
 
 /// [`layer_settings`], running the `init.lua` layers on a live Lua host and
@@ -205,10 +216,9 @@ fn load_recorded_settings(
     plugin_host: &PluginHost,
     startup: &Startup,
     cwd: &Path,
-    remote: bool,
 ) -> Result<(RawConfig, LuaLayers)> {
     let mut layers = LuaLayers::default();
-    let settings = layer_settings(startup, cwd, remote, |init| {
+    let settings = layer_settings(startup, cwd, |init| {
         if !plugin_host.is_enabled() {
             return Ok(None);
         }
@@ -242,13 +252,8 @@ fn load_recorded_settings(
 
 /// The TOML layers as they are now, with the `init.lua` layers `layers`
 /// recorded. A project's `init.lua` layer applies in its own directory only.
-fn reload_settings(
-    startup: &Startup,
-    cwd: &Path,
-    remote: bool,
-    layers: &LuaLayers,
-) -> Result<RawConfig> {
-    layer_settings(startup, cwd, remote, |init| {
+fn reload_settings(startup: &Startup, cwd: &Path, layers: &LuaLayers) -> Result<RawConfig> {
+    layer_settings(startup, cwd, |init| {
         Ok(match init {
             InitLua::Global(_) => layers.global.clone(),
             InitLua::Project => layers
@@ -262,7 +267,7 @@ fn reload_settings(
 
 /// What a settings load deliberately left out, worded for the user. Finding
 /// an `init.lua` only checks that the file exists; nothing reads it.
-fn settings_notices(cli: &Cli, cwd: &Path, remote: bool) -> Vec<String> {
+fn settings_notices(cli: &Cli, cwd: &Path) -> Vec<String> {
     let mut notices = Vec::new();
     if !cli.startup.features.enabled(Feature::LuaPlugins) {
         let skipped: Vec<String> = cli
@@ -270,7 +275,7 @@ fn settings_notices(cli: &Cli, cwd: &Path, remote: bool) -> Vec<String> {
             .config_dir
             .iter()
             .map(|dir| global_init_lua_path(dir))
-            .chain((!remote).then(|| project_init_lua_path(cwd)))
+            .chain([project_init_lua_path(cwd)])
             .filter(|path| path.is_file())
             .map(|path| path.display().to_string())
             .collect();
@@ -278,7 +283,7 @@ fn settings_notices(cli: &Cli, cwd: &Path, remote: bool) -> Vec<String> {
             notices.push(format!("{INIT_LUA_SKIPPED}: {}", skipped.join(", ")));
         }
     }
-    if let Some(untrusted) = untrusted_project_init(cli, cwd, remote) {
+    if let Some(untrusted) = untrusted_project_init(cli, cwd) {
         notices.push(format!(
             "{INIT_LUA_UNTRUSTED}: {} (sha256 {})",
             untrusted.path.display(),
@@ -294,8 +299,8 @@ fn settings_notices(cli: &Cli, cwd: &Path, remote: bool) -> Vec<String> {
 /// Reads the project Lua to check its trust, without running any of it. A
 /// project whose Lua cannot be read reports nothing here, since the run
 /// itself refuses it with the reason.
-fn untrusted_project_init(cli: &Cli, cwd: &Path, remote: bool) -> Option<UntrustedInit> {
-    if remote || !cli.runs_lua() {
+fn untrusted_project_init(cli: &Cli, cwd: &Path) -> Option<UntrustedInit> {
+    if !cli.runs_lua() {
         return None;
     }
     let state_dir = StateDir::resolve().ok()?;
@@ -340,15 +345,10 @@ impl ConfigFlags {
 
 /// Resolves the settings in `cwd` again under the same flags, merging the
 /// `init.lua` layers recorded at startup rather than running the scripts.
-fn settings_reloader(
-    startup: Startup,
-    flags: ConfigFlags,
-    layers: LuaLayers,
-    remote: bool,
-) -> SettingsReloader {
+fn settings_reloader(startup: Startup, flags: ConfigFlags, layers: LuaLayers) -> SettingsReloader {
     Arc::new(move |cwd: &Path| {
-        let config = reload_settings(&startup, cwd, remote, &layers)
-            .and_then(|settings| resolve_config(settings, &flags, &layers.tools, cwd, remote))
+        let config = reload_settings(&startup, cwd, &layers)
+            .and_then(|settings| resolve_config(settings, &flags, &layers.tools, cwd))
             .map_err(|error| format!("{error:#}"))?;
         configure_native_tools(&config);
         Ok(config)
@@ -357,13 +357,12 @@ fn settings_reloader(
 
 /// Every entry point resolves config here, so the CLI tool flags cannot apply
 /// in the TUI and silently go missing from `caudra tools`.
-fn load_config(plugin_host: &PluginHost, cli: &Cli, cwd: &Path, remote: bool) -> Result<Config> {
+fn load_config(plugin_host: &PluginHost, cli: &Cli, cwd: &Path) -> Result<Config> {
     resolve_config(
-        load_settings(plugin_host, &cli.startup, cwd, remote)?,
+        load_settings(plugin_host, &cli.startup, cwd)?,
         &ConfigFlags::of(cli),
         &plugin_host.tool_names(),
         cwd,
-        remote,
     )
 }
 
@@ -374,17 +373,12 @@ fn resolve_config(
     flags: &ConfigFlags,
     plugin_tools: &[String],
     cwd: &Path,
-    remote: bool,
 ) -> Result<Config> {
     let mut config = settings
         .into_config_with_plugin_tools(flags.no_rtk, plugin_tools)
         .context("invalid config")?;
     config.storage.snapshots.enabled &= !flags.no_snapshots;
-    config.permissions = if remote {
-        caudra_config::load_global_permissions()
-    } else {
-        caudra_config::load_permissions(cwd)
-    };
+    config.permissions = caudra_config::load_permissions(cwd);
     apply_startup_policy(&mut config, flags.features);
 
     if flags.yolo || config.always_yolo {
@@ -542,7 +536,6 @@ fn redirect_temp_dir() {
 /// what stops them running.
 fn require_requested_features(cli: &Cli) -> Result<(), FeatureDisabled> {
     let features = cli.startup.features;
-    cli.workcell.require_features(features)?;
     if cli.requests_messaging() {
         features.require(Feature::AgentMessaging)?;
     }
@@ -550,12 +543,6 @@ fn require_requested_features(cli: &Cli) -> Result<(), FeatureDisabled> {
         features.require(Feature::Automations)?;
     }
     match &cli.command {
-        Some(
-            Command::Auth {
-                action: AuthAction::Workcell { .. },
-            }
-            | Command::Remote { .. },
-        ) => features.require(Feature::RemoteWorkcell),
         Some(Command::Message {
             action: MessageAction::Check,
         }) => Ok(()),
@@ -587,7 +574,7 @@ fn report_settings_notices(cli: &Cli) {
         return;
     }
     let cwd = env::current_dir().unwrap_or_else(|_| ".".into());
-    for notice in settings_notices(cli, &cwd, cli.workcell.is_set()) {
+    for notice in settings_notices(cli, &cwd) {
         eprintln!("warning: {notice}");
     }
 }
@@ -641,7 +628,7 @@ pub fn dispatch(
     apply_account_overrides(&cli.accounts)?;
     match cli.command.take() {
         Some(Command::Permissions { action, database }) => {
-            if cli.workcell.is_set() || cli.ephemeral {
+            if cli.ephemeral {
                 return Err(color_eyre::eyre::eyre!(
                     "permission administration requires local persistent storage"
                 ));
@@ -714,43 +701,17 @@ pub fn dispatch(
                 AuthAction::Rename { provider, from, to } => {
                     accounts::rename(&storage, &slugify(&provider), &from, &to)?
                 }
-                AuthAction::Workcell { action } => match action {
-                    WorkcellAuthAction::Set { name, stdin } => {
-                        subcmd::workcell_credential_set(&name, stdin, &storage)?
-                    }
-                    WorkcellAuthAction::List => subcmd::workcell_credential_list(&storage)?,
-                    WorkcellAuthAction::Delete { name } => {
-                        subcmd::workcell_credential_delete(&name, &storage)?
-                    }
-                },
             }
         }
         Some(Command::Open { files }) => return open::run(&files).map(Finish::Exit),
         Some(Command::Index { path }) => {
             subcmd::index(&cli, &path)?;
         }
-        Some(Command::Remote { args }) => subcmd::remote_control(&cli, &args)?,
         Some(Command::Models { jobs, action }) => subcmd::models(&cli, jobs, action.is_some())?,
         Some(Command::Mcp { action }) => {
             let storage = StateDir::resolve().context("resolve data directory")?;
-            let runtime = if cli.workcell.is_set() {
-                let cwd = std::env::current_dir().unwrap_or_else(|_| ".".into());
-                Some(workcell_runtime::WorkcellRuntime::initialize(
-                    &cli.workcell,
-                    &cwd,
-                    &storage,
-                    caudra_agent::tools::ToolRegistry::global(),
-                    cli.startup.features,
-                )?)
-            } else {
-                None
-            };
             match action {
-                McpAction::Auth { server } => subcmd::mcp_auth(
-                    &server,
-                    &storage,
-                    runtime.as_ref().is_some_and(|r| r.is_remote()),
-                )?,
+                McpAction::Auth { server } => subcmd::mcp_auth(&server, &storage)?,
                 McpAction::Logout { server } => subcmd::mcp_logout(&server, &storage)?,
             }
         }
@@ -855,25 +816,7 @@ pub fn dispatch(
         }) => {
             logs::run(follow, level, lines, json)?;
         }
-        Some(Command::Storage { action }) => {
-            if cli.workcell.is_set() {
-                let storage = StateDir::resolve().context("resolve data directory")?;
-                let cwd = std::env::current_dir().unwrap_or_else(|_| ".".into());
-                let runtime = workcell_runtime::WorkcellRuntime::initialize(
-                    &cli.workcell,
-                    &cwd,
-                    &storage,
-                    caudra_agent::tools::ToolRegistry::global(),
-                    cli.startup.features,
-                )?;
-                if runtime.is_remote() {
-                    return Err(color_eyre::eyre::eyre!(
-                        "storage and snapshot commands are disabled for remote Workcell sessions"
-                    ));
-                }
-            }
-            storage::run(action, &cli)?;
-        }
+        Some(Command::Storage { action }) => storage::run(action, &cli)?,
         Some(Command::Prompt {
             variant,
             plan,
@@ -949,7 +892,7 @@ mod tests {
         );
         let cli = fixture.cli(&[&["caudra"][..], args].concat());
         let mut host = cli_plugin_host(&cli, Arc::new(ToolRegistry::new()))?;
-        let config = load_config(&host, &cli, &fixture.project(), false);
+        let config = load_config(&host, &cli, &fixture.project());
         host.shutdown_checked()?;
         config
     }
@@ -998,18 +941,17 @@ mod tests {
             .unwrap();
         }
 
-        fn settings(&self, remote: bool) -> Result<RawConfig> {
+        fn settings(&self) -> Result<RawConfig> {
             let cli = self.cli(&["caudra"]);
             let mut host = cli_plugin_host(&cli, Arc::new(ToolRegistry::new()))?;
-            let settings = load_settings(&host, &self.startup, &self.project(), remote);
+            let settings = load_settings(&host, &self.startup, &self.project());
             host.shutdown_checked()?;
             settings
         }
     }
 
-    #[test_case(false, Some(true); "local_project_wins")]
-    #[test_case(true, Some(false); "remote_skips_the_project")]
-    fn project_toml_layers_over_global_toml(remote: bool, scrollbar: Option<bool>) {
+    #[test]
+    fn project_toml_layers_over_global_toml() {
         let fixture = Fixture::new(
             FeatureFlags::NONE,
             &[
@@ -1017,9 +959,9 @@ mod tests {
                 (PROJECT_TOML, "[ui]\nscrollbar = true\n"),
             ],
         );
-        let settings = fixture.settings(remote).unwrap();
+        let settings = fixture.settings().unwrap();
         assert_eq!(settings.always_fast, Some(true));
-        assert_eq!(settings.ui.scrollbar, scrollbar);
+        assert_eq!(settings.ui.scrollbar, Some(true));
     }
 
     #[test]
@@ -1035,7 +977,7 @@ mod tests {
                 (PROJECT_TOML, "[ui]\nscrollbar = true\n"),
             ],
         );
-        let settings = fixture.settings(false).unwrap();
+        let settings = fixture.settings().unwrap();
         assert_eq!(settings.always_fast, Some(false));
         assert_eq!(settings.ui.scrollbar, Some(true));
     }
@@ -1050,19 +992,18 @@ mod tests {
         let cli = fixture.cli(args);
         let host = cli_plugin_host(&cli, Arc::new(ToolRegistry::new())).unwrap();
         assert!(!host.is_enabled());
-        let config = load_config(&host, &cli, &fixture.project(), false).unwrap();
+        let config = load_config(&host, &cli, &fixture.project()).unwrap();
         assert_eq!(config.agent.features, features);
     }
 
-    #[test_case(false, false, false; "untrusted_local_is_skipped")]
-    #[test_case(false, true, true; "trusted_local_runs")]
-    #[test_case(true, true, false; "remote_skips_the_project")]
-    fn a_live_host_runs_only_a_trusted_project_init_lua(remote: bool, trusted: bool, runs: bool) {
+    #[test_case(false; "untrusted_is_skipped")]
+    #[test_case(true; "trusted_runs")]
+    fn a_live_host_runs_only_a_trusted_project_init_lua(trusted: bool) {
         let fixture = Fixture::new(LUA_ON, &[(PROJECT_LUA, BROKEN_LUA)]);
         if trusted {
             fixture.trust_project_init();
         }
-        assert_eq!(fixture.settings(remote).is_err(), runs, "{TRUSTED_ONLY}");
+        assert_eq!(fixture.settings().is_err(), trusted, "{TRUSTED_ONLY}");
     }
 
     #[test_case(false, true; "untrusted")]
@@ -1073,7 +1014,7 @@ mod tests {
             fixture.trust_project_init();
         }
         let cli = fixture.cli(&["caudra"]);
-        let notices = settings_notices(&cli, &fixture.project(), false);
+        let notices = settings_notices(&cli, &fixture.project());
         assert_eq!(
             notices
                 .iter()
@@ -1083,7 +1024,7 @@ mod tests {
         );
         let mut host = cli_plugin_host(&cli, Arc::new(ToolRegistry::new())).unwrap();
         let (_, layers) =
-            load_recorded_settings(&host, &fixture.startup, &fixture.project(), false).unwrap();
+            load_recorded_settings(&host, &fixture.startup, &fixture.project()).unwrap();
         host.shutdown_checked().unwrap();
         assert_eq!(layers.untrusted_project.is_some(), reported);
     }
@@ -1095,20 +1036,18 @@ mod tests {
             &[(GLOBAL_LUA, BROKEN_LUA), (PROJECT_LUA, BROKEN_LUA)],
         );
         let cli = fixture.cli(&["caudra"]);
-        let notices = settings_notices(&cli, &fixture.project(), false);
+        let notices = settings_notices(&cli, &fixture.project());
         assert_eq!(notices.len(), 1, "{notices:?}");
         assert!(notices[0].starts_with(INIT_LUA_SKIPPED), "{notices:?}");
         assert!(notices[0].contains(GLOBAL_LUA), "{notices:?}");
         assert!(notices[0].contains(PROJECT_LUA), "{notices:?}");
-        let remote = settings_notices(&cli, &fixture.project(), true);
-        assert!(!remote[0].contains(PROJECT_LUA), "{remote:?}");
     }
 
     #[test_case("[experimental]\nautomations = true\n"; "experimental_table")]
     #[test_case("[experimental]\n"; "empty_experimental_table")]
     fn a_project_cannot_opt_in(project: &str) {
         let fixture = Fixture::new(FeatureFlags::NONE, &[(PROJECT_TOML, project)]);
-        assert!(fixture.settings(false).is_err());
+        assert!(fixture.settings().is_err());
     }
 
     #[test]
@@ -1116,7 +1055,7 @@ mod tests {
         let fixture = Fixture::new(FeatureFlags::NONE, &[(GLOBAL_TOML, "always_auto = true\n")]);
         let cli = fixture.cli(&["caudra"]);
         let host = cli_plugin_host(&cli, Arc::new(ToolRegistry::new())).unwrap();
-        let config = load_config(&host, &cli, &fixture.project(), false).unwrap();
+        let config = load_config(&host, &cli, &fixture.project()).unwrap();
         assert_eq!(permission_mode_seed(&config), PermissionMode::Auto);
     }
 

@@ -54,7 +54,7 @@ impl Default for SettingsLink {
 
 impl App {
     pub(super) fn open_settings(&mut self) -> Vec<Action> {
-        let action = self.settings_modal.open(self.settings.websearch.is_some());
+        let action = self.settings_modal.open();
         self.settings_modal.set_pstack(self.pstack_roles());
         self.handle_settings_action(action)
     }
@@ -138,10 +138,7 @@ impl App {
 
     fn start_settings_request(&mut self, request: SettingsRequest) {
         let path = self.settings.config_path.clone();
-        let project = self
-            .workspace_session
-            .is_none()
-            .then(|| project_config_path(Path::new(&self.state.session.cwd)));
+        let project = Some(project_config_path(Path::new(&self.state.session.cwd)));
         let control = self.settings.websearch.clone();
         let (sender, receiver) = flume::bounded(1);
         smol::spawn(async move {

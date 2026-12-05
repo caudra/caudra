@@ -4,7 +4,6 @@ use std::sync::{Arc, Weak};
 use caudra_storage::commission_spans::CommissionSpan;
 use caudra_storage::id::SessionId;
 use caudra_storage::sessions::PermissionMode;
-use caudra_workspace::PlanRef;
 use serde::Serialize;
 
 use crate::agent::aside::{AsideChange, AsideEvent};
@@ -135,7 +134,6 @@ pub enum SelectedMode {
     Build,
     ReadOnly,
     Plan { path: PathBuf },
-    RemotePlan { plan: PlanRef },
 }
 
 impl From<&AgentMode> for SelectedMode {
@@ -144,7 +142,6 @@ impl From<&AgentMode> for SelectedMode {
             AgentMode::Build => Self::Build,
             AgentMode::ReadOnly => Self::ReadOnly,
             AgentMode::Plan(path) => Self::Plan { path: path.clone() },
-            AgentMode::RemotePlan(plan) => Self::RemotePlan { plan: plan.clone() },
         }
     }
 }
@@ -155,7 +152,6 @@ impl From<SelectedMode> for AgentMode {
             SelectedMode::Build => Self::Build,
             SelectedMode::ReadOnly => Self::ReadOnly,
             SelectedMode::Plan { path } => Self::Plan(path),
-            SelectedMode::RemotePlan { plan } => Self::RemotePlan(plan),
         }
     }
 }

@@ -165,7 +165,6 @@ mod tests {
                 command: String::new(),
                 command_truncated: false,
                 workdir: String::new(),
-                remote: None,
                 timeout_ms: None,
                 created_at_ms: 0,
                 finished_at_ms: None,

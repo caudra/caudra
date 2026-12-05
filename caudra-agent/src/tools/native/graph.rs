@@ -53,7 +53,7 @@ pub const NAME: &str = "graph";
 pub const DESCRIPTION: &str =
     "Creates, reads and patches .cgraph graph files for the `graph` module of the `code` tool.";
 pub const EXPERIMENT_OFF: &str = "graph is unavailable because the `graphs` experiment is off. Set `graphs = true` under [experimental] in caudra.toml to turn it on";
-pub const UNAVAILABLE: &str = "graph is unavailable in this session. It works on this machine's files, so it needs the session's tools to run here and the `files` tool group turned on in the profile and `disabled_tools`";
+pub const UNAVAILABLE: &str = "graph is unavailable in this session. It needs the `files` tool group turned on in the profile and `disabled_tools`";
 /// What names a graph in the project's private folder rather than in the project.
 pub const PRIVATE_PREFIX: &str = "private:";
 const EXTENSION: &str = "cgraph";
@@ -288,10 +288,6 @@ impl Tool for GraphTool {
     fn parse(&self, input: &Value) -> Result<Box<dyn ToolInvocation>, ParseError> {
         GraphCall::parse(input).map(|call| Box::new(call) as Box<dyn ToolInvocation>)
     }
-}
-
-pub fn available(ctx: &ToolContext) -> bool {
-    ctx.workspace_session.is_none()
 }
 
 struct GraphCall {
@@ -951,9 +947,6 @@ impl ToolInvocation for GraphCall {
         ctx: &'a ToolContext,
     ) -> BoxFuture<'a, Result<Option<PermissionIntent>, ToolError>> {
         Box::pin(async move {
-            if !available(ctx) {
-                return Err(ToolError::new(ToolFailure::Other, UNAVAILABLE));
-            }
             self.target(ctx).await?;
             if self.action.writes() {
                 return Ok(None);

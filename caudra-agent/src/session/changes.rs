@@ -18,21 +18,17 @@ use caudra_storage::sessions::change_stores::change_record_holder;
 use caudra_storage::sessions::{
     MAX_UNRECORDED_CALLS, PendingConversationRevert, SessionMeta, UnrecordedCall,
 };
-use caudra_storage::workspace_binding::StoredWorkspaceBinding;
 use caudra_workspace::{
     ChangeOperationPreview, ChangeOperationResult, OperationState, PendingRevert,
     PreparedChangeOperation, RecordHolder, RecordState, RevertConflict, RevertConflictKind,
-    RevertDirection, RevertId, RevertPreview, RevertState, RevertStatus, UNREVEALED_ROOT,
-    WorkspaceChangeService, WorkspaceSession,
+    RevertDirection, RevertId, RevertPreview, RevertState, RevertStatus, WorkspaceChangeService,
 };
 use flume::{Receiver, Sender, TrySendError};
 use serde_json::Value;
 use tracing::warn;
 
 use crate::StoredSession;
-use crate::agent::change_recording::{
-    ChangeRecorder, ChangeSource, RecordClient, RecorderSlot, cover_records,
-};
+use crate::agent::change_recording::{ChangeRecorder, RecordClient, RecorderSlot, cover_records};
 use crate::session::anchor::{AnchorError, HistoryAnchor};
 use crate::session::control::{RestoreMode, RestoreOutcome, RestoreRefusal};
 use crate::session_fork::before_prompt;
@@ -336,8 +332,8 @@ pub struct Reconciled {
 }
 
 /// What one session records through, and its file reverts: the local
-/// store's handle, which a remote session binds per use instead, the recorder
-/// its calls share, and the one revert it holds previewed.
+/// store's handle, the recorder its calls share, and the one revert it holds
+/// previewed.
 #[derive(Default)]
 pub struct SessionChanges {
     pub local: Option<Arc<dyn WorkspaceChangeService>>,
@@ -829,15 +825,13 @@ async fn select_fresh(
 
 impl SessionChanges {
     /// Builds what `session` records through, and keeps its record coverage
-    /// true to it. A local session's records live in its directory's store; a
-    /// remote one's on the host, bound per call.
+    /// true to it. Its records live in its directory's store.
     pub fn open(
         session: &mut StoredSession,
-        workspace: Option<&WorkspaceSession>,
         stores: &ChangeStores,
         config: &SnapshotsConfig,
     ) -> Self {
-        let mut changes = Self::attach(session, workspace, stores, config);
+        let mut changes = Self::attach(session, stores, config);
         changes.first = holder_of(session.id).is_some_and(|holder| stores.claim(&holder));
         changes
     }
@@ -846,35 +840,17 @@ impl SessionChanges {
     /// then.
     pub fn attach(
         session: &mut StoredSession,
-        workspace: Option<&WorkspaceSession>,
         stores: &ChangeStores,
         config: &SnapshotsConfig,
     ) -> Self {
         let holder = holder_of(session.id);
         let cwd = PathBuf::from(&session.cwd);
-        let local = holder
-            .as_ref()
-            .filter(|_| workspace.is_none())
-            .and_then(|_| stores.local(&cwd));
-        let (source, store, root) = match (&local, workspace) {
-            (Some(service), _) => (
-                Some(ChangeSource::Bound(Arc::clone(service))),
-                workspace_key(&cwd).ok(),
-                cwd,
-            ),
-            (None, Some(_)) => (
-                Some(ChangeSource::Remote),
-                session
-                    .workspace_binding()
-                    .map(StoredWorkspaceBinding::change_store_key),
-                PathBuf::from(UNREVEALED_ROOT),
-            ),
-            (None, None) => (None, None, cwd),
-        };
+        let local = holder.as_ref().and_then(|_| stores.local(&cwd));
+        let store = local.as_ref().and_then(|_| workspace_key(&cwd).ok());
         let recorder = holder
             .clone()
-            .zip(source)
-            .and_then(|(holder, source)| ChangeRecorder::new(source, holder, root, config));
+            .zip(local.clone())
+            .and_then(|(holder, service)| ChangeRecorder::new(service, holder, cwd, config));
         cover_records(session, recorder.as_ref().and(store));
         Self {
             recorder,
@@ -886,14 +862,8 @@ impl SessionChanges {
     }
 
     /// The change records of the session's workspace, when it keeps any.
-    pub fn service(
-        &self,
-        workspace: Option<&WorkspaceSession>,
-    ) -> Option<Arc<dyn WorkspaceChangeService>> {
-        match workspace {
-            Some(workspace) => workspace.changes(),
-            None => self.local.clone(),
-        }
+    pub fn service(&self) -> Option<Arc<dyn WorkspaceChangeService>> {
+        self.local.clone()
     }
 
     pub fn has_preview(&self) -> bool {
@@ -930,7 +900,6 @@ impl SessionChanges {
     pub async fn reconcile(
         &self,
         session: &mut StoredSession,
-        workspace: Option<&WorkspaceSession>,
         abandon: bool,
         config: &SnapshotsConfig,
     ) -> Reconciled {
@@ -942,7 +911,7 @@ impl SessionChanges {
         if !files_pending && (!config.enabled || session.messages().is_empty()) {
             return Reconciled::default();
         }
-        let (Some(service), Some(holder)) = (self.service(workspace), holder_of(session.id)) else {
+        let (Some(service), Some(holder)) = (self.service(), holder_of(session.id)) else {
             return Reconciled::default();
         };
         reconcile_pending_revert(session, service.as_ref(), &holder, abandon).await
@@ -954,7 +923,6 @@ impl SessionChanges {
     pub async fn revert(
         &mut self,
         session: &mut StoredSession,
-        workspace: Option<&WorkspaceSession>,
         conversation_source: Option<ItemId>,
         target: &RevertTarget,
         mode: RestoreMode,
@@ -975,7 +943,7 @@ impl SessionChanges {
         if !config.enabled {
             return FileRevert::Blocked(RECORDING_OFF.to_owned());
         }
-        let (Some(service), Some(holder)) = (self.service(workspace), holder_of(session.id)) else {
+        let (Some(service), Some(holder)) = (self.service(), holder_of(session.id)) else {
             return FileRevert::Blocked(NO_CHANGE_RECORDS.to_owned());
         };
         let selection = match boundary_item(session.messages(), target) {
@@ -1069,12 +1037,8 @@ impl SessionChanges {
     }
 
     /// Puts back the files the session's pending reverts changed.
-    pub async fn unrevert(
-        &self,
-        session: &mut StoredSession,
-        workspace: Option<&WorkspaceSession>,
-    ) -> FileUnrevert {
-        let (Some(service), Some(holder)) = (self.service(workspace), holder_of(session.id)) else {
+    pub async fn unrevert(&self, session: &mut StoredSession) -> FileUnrevert {
+        let (Some(service), Some(holder)) = (self.service(), holder_of(session.id)) else {
             return FileUnrevert::Refused(NO_CHANGE_RECORDS.to_owned());
         };
         let pending = match service.status(&holder).await {
@@ -1127,7 +1091,6 @@ impl SessionChanges {
     pub async fn revert_session(
         &mut self,
         session: &mut StoredSession,
-        workspace: Option<&WorkspaceSession>,
         at: &HistoryAnchor,
         mode: RestoreMode,
         config: &SnapshotsConfig,
@@ -1142,10 +1105,7 @@ impl SessionChanges {
         };
         let mut notice = None;
         if mode.restores_files() {
-            match self
-                .revert(session, workspace, source, &target, mode, config)
-                .await
-            {
+            match self.revert(session, source, &target, mode, config).await {
                 FileRevert::Reverted => {
                     return RestoreStep {
                         outcome: RestoreOutcome::Applied,
@@ -1196,11 +1156,7 @@ impl SessionChanges {
 
     /// Undoes the session's pending revert: its files first, then the
     /// conversation, which stays when the files cannot follow.
-    pub async fn unrevert_session(
-        &mut self,
-        session: &mut StoredSession,
-        workspace: Option<&WorkspaceSession>,
-    ) -> RestoreStep {
+    pub async fn unrevert_session(&mut self, session: &mut StoredSession) -> RestoreStep {
         let Some(pending) = session.meta.pending_revert.clone() else {
             return RestoreStep::answered(RestoreOutcome::Unchanged, None);
         };
@@ -1211,7 +1167,7 @@ impl SessionChanges {
             )));
         }
         if files_pending(&pending) {
-            match self.unrevert(session, workspace).await {
+            match self.unrevert(session).await {
                 FileUnrevert::Done => {}
                 FileUnrevert::Refused(reason) => {
                     return RestoreStep::refused(RestoreRefusal::Files(reason));
@@ -1233,12 +1189,8 @@ impl SessionChanges {
 
     /// New work keeps the reverted files as they are, so the store may
     /// forget what the reverts undid.
-    pub async fn acknowledge(
-        &self,
-        session_id: SessionId,
-        workspace: Option<&WorkspaceSession>,
-    ) -> Result<(), String> {
-        let (Some(service), Some(holder)) = (self.service(workspace), holder_of(session_id)) else {
+    pub async fn acknowledge(&self, session_id: SessionId) -> Result<(), String> {
+        let (Some(service), Some(holder)) = (self.service(), holder_of(session_id)) else {
             warn!("no change records to settle reverted files in");
             return Ok(());
         };
@@ -1256,18 +1208,14 @@ impl SessionChanges {
 
     /// A run starts in `session`: the reverted files its work keeps are
     /// settled.
-    pub async fn run_started(
-        &self,
-        session: &StoredSession,
-        workspace: Option<&WorkspaceSession>,
-    ) -> Result<(), String> {
+    pub async fn run_started(&self, session: &StoredSession) -> Result<(), String> {
         if session
             .meta
             .pending_revert
             .as_ref()
             .is_some_and(files_pending)
         {
-            return self.acknowledge(session.id, workspace).await;
+            return self.acknowledge(session.id).await;
         }
         Ok(())
     }
@@ -1279,14 +1227,13 @@ impl SessionChanges {
         &self,
         parent: SessionId,
         child: SessionId,
-        workspace: Option<&WorkspaceSession>,
         config: &SnapshotsConfig,
     ) {
         if !config.enabled {
             return;
         }
         let (Some(service), Some(parent), Some(child)) =
-            (self.service(workspace), holder_of(parent), holder_of(child))
+            (self.service(), holder_of(parent), holder_of(child))
         else {
             return;
         };
@@ -1302,7 +1249,7 @@ impl SessionChanges {
         }
     }
 
-    /// [`Self::release_preview`] without waiting for its service, which may be a remote host.
+    /// [`Self::release_preview`] without waiting for its service.
     /// The next revert or release waits for it, so one session's calls keep their order.
     pub fn release_preview_detached(&mut self) {
         let Some(preview) = self.preview.take() else {
@@ -1354,7 +1301,7 @@ mod tests {
         let mut session = StoredSession::new(MODEL, CWD);
 
         let claimed = [process.bound(None), other].map(|stores| {
-            SessionChanges::open(&mut session, None, &stores, &SnapshotsConfig::default()).first
+            SessionChanges::open(&mut session, &stores, &SnapshotsConfig::default()).first
         });
 
         assert_eq!(claimed, first);

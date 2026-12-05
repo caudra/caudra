@@ -1,8 +1,8 @@
 //! A project's memory as one value: the notes on disk, and the journal and
 //! summary tree the state database keeps over them.
 //!
-//! The files hold each note's current text, so editors, the workbench and
-//! remote sessions keep working on them. The journal holds every version in
+//! The files hold each note's current text, so editors and the workbench keep
+//! working on them. The journal holds every version in
 //! the order they were made. [`MemoryStore::reconcile`] brings changes made
 //! outside the memory tool into the journal, and on a scope's first use it is
 //! the import of the notes already there.
@@ -16,7 +16,7 @@ use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 
 use caudra_storage::anchored::AnchoredDir;
 use caudra_storage::fault::{self, Fault};
-use caudra_storage::local_documents::{LocalDocumentError, LocalDocumentStore, MemoryFileStat};
+use caudra_storage::local_documents::MemoryFileStat;
 use caudra_storage::memory_collections::Collection;
 use caudra_storage::memory_groups::{
     BodyChange, ChangeGroup, Expected, Holds, Ledger, NoteChange, ScopedGroup,
@@ -40,14 +40,12 @@ use super::tree::{self, Block, Leaf, LeafKind, Part, Tree, VIEW};
 const MEMORIES_DIR: &str = "memories";
 const NAME_SEPARATOR: &str = "/";
 const HIDDEN_PREFIX: char = '.';
-const MARKDOWN_SUFFIX: &str = ".md";
 const FRONTMATTER_FENCE: &str = "---";
 const FRONTMATTER_CLOSE: &str = "\n---";
 pub const NAME_REQUIRED: &str = "path is required";
 pub const NAME_MUST_BE_RELATIVE: &str = "path must be relative";
 pub const NAME_TRAVERSAL: &str = "path traversal outside memories directory is not allowed";
 pub const NAME_HIDDEN: &str = "path parts must not start with a dot";
-pub const NAME_NOT_MARKDOWN: &str = "a remote session's notes must end in .md";
 pub const NAME_NOT_CANONICAL: &str = "a note in a group must be named as the journal names it";
 pub const NOTE_THROUGH_LINK: &str = "a group never changes a note reached through a symbolic link";
 const FOLDER_GONE: &str = "the collection's folder went while a Forget ran";
@@ -67,8 +65,6 @@ pub enum MemoryError {
     State(#[from] StorageError),
     #[error(transparent)]
     Journal(#[from] MemoryJournalError),
-    #[error(transparent)]
-    Documents(#[from] LocalDocumentError),
     #[error("memory note access failed: {0}")]
     Io(#[from] io::Error),
     #[error("{reason}")]
@@ -83,9 +79,6 @@ pub enum MemoryError {
 pub enum Source {
     /// A directory on this machine.
     Local(PathBuf),
-    /// A remote session's notes, which the document store keeps on this
-    /// machine.
-    Documents(Arc<LocalDocumentStore>),
     /// A global collection in the state directory, which other machines
     /// change through the hub sync: reached through no symbolic link below
     /// the state directory.
@@ -105,11 +98,10 @@ pub enum NoteFile {
 
 impl Source {
     /// Whether a store already open on `self` may serve for `other`: the same
-    /// directory, or any document store, which a remote session's scope names.
+    /// directory.
     fn serves(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Local(own), Self::Local(other)) => own == other,
-            (Self::Documents(_), Self::Documents(_)) => true,
             (Self::Anchored(own), Self::Anchored(other)) => own == other,
             _ => false,
         }
@@ -120,39 +112,24 @@ impl Source {
     fn list(&self) -> Result<Option<Vec<MemoryFileStat>>, MemoryError> {
         match self {
             Self::Local(dir) => local_listing(dir),
-            Self::Documents(store) => Ok(Some(store.memory_stats(store.project_key())?)),
             Self::Anchored(dir) => Ok(dir.list()?),
         }
     }
 
-    /// The folder the notes live in, for a source on this machine's disk.
-    pub fn dir(&self) -> Option<PathBuf> {
+    /// The folder the notes live in.
+    pub fn dir(&self) -> PathBuf {
         match self {
-            Self::Local(dir) => Some(dir.clone()),
-            Self::Anchored(dir) => Some(dir.path()),
-            Self::Documents(_) => None,
+            Self::Local(dir) => dir.clone(),
+            Self::Anchored(dir) => dir.path(),
         }
     }
 
     fn read(&self, name: &str) -> Result<String, MemoryError> {
         match self {
             Self::Local(dir) => Ok(fs::read_to_string(dir.join(name))?),
-            Self::Documents(store) => Ok(store.read_memory(store.project_key(), name)?),
             Self::Anchored(dir) => dir
                 .read(name, MAX_ENTRY_BODY_BYTES as u64)?
                 .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound).into()),
-        }
-    }
-
-    fn admits(&self, name: &str) -> Result<(), MemoryError> {
-        match self {
-            Self::Documents(_) if !name.ends_with(MARKDOWN_SUFFIX) => {
-                Err(MemoryError::InvalidName {
-                    name: name.to_owned(),
-                    reason: NAME_NOT_MARKDOWN,
-                })
-            }
-            _ => Ok(()),
         }
     }
 
@@ -165,10 +142,6 @@ impl Source {
                 }
                 fs::write(path, content)
             }
-            Self::Documents(store) => store
-                .write_memory(store.project_key(), name, content)
-                .map(drop)
-                .map_err(document_io),
             Self::Anchored(dir) => dir.replace(name, content.as_bytes()),
         }
     }
@@ -176,10 +149,6 @@ impl Source {
     fn remove(&self, name: &str) -> io::Result<()> {
         match self {
             Self::Local(dir) => fs::remove_file(dir.join(name)),
-            Self::Documents(store) => store
-                .delete_memory(store.project_key(), name)
-                .map(drop)
-                .map_err(document_io),
             Self::Anchored(dir) => dir.unlink(name),
         }
     }
@@ -188,10 +157,6 @@ impl Source {
     fn image(&self, name: &str) -> io::Result<Option<String>> {
         let read = match self {
             Self::Local(dir) => fs::read_to_string(confined(dir, name)?),
-            Self::Documents(store) => match store.read_memory(store.project_key(), name) {
-                Err(LocalDocumentError::WrongOwner) => return Ok(None),
-                read => read.map_err(document_io),
-            },
             Self::Anchored(dir) => return dir.read(name, MAX_ENTRY_BODY_BYTES as u64),
         };
         match read {
@@ -210,7 +175,7 @@ impl Source {
                 }
                 atomic_write(&confined(dir, name)?, content.as_bytes()).map_err(io::Error::other)
             }
-            Self::Documents(_) | Self::Anchored(_) => self.write(name, content),
+            Self::Anchored(_) => self.write(name, content),
         }
     }
 
@@ -218,7 +183,7 @@ impl Source {
     fn unlink(&self, name: &str) -> io::Result<()> {
         let removed = match self {
             Self::Local(dir) => fs::remove_file(confined(dir, name)?),
-            Self::Documents(_) | Self::Anchored(_) => self.remove(name),
+            Self::Anchored(_) => self.remove(name),
         };
         match removed {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -308,16 +273,6 @@ impl MemoryStore {
             state,
             joined(&subdir),
             Source::Local(notes_dir(state, &subdir)),
-            Absence::Purge,
-        )
-    }
-
-    /// A remote session's memory, shared by everything in this process.
-    pub fn for_documents(documents: &Arc<LocalDocumentStore>) -> Result<Arc<Self>, MemoryError> {
-        shared(
-            documents.state_dir(),
-            documents.memory_scope()?,
-            Source::Documents(Arc::clone(documents)),
             Absence::Purge,
         )
     }
@@ -443,7 +398,6 @@ impl MemoryStore {
         match &self.source {
             Source::Local(dir) => dir.is_dir(),
             Source::Anchored(dir) => dir.exists().unwrap_or(false),
-            Source::Documents(_) => true,
         }
     }
 
@@ -452,7 +406,7 @@ impl MemoryStore {
     fn intent_folder(&self) -> Option<String> {
         match &self.source {
             Source::Local(dir) => Some(dir.to_string_lossy().into_owned()),
-            Source::Anchored(_) | Source::Documents(_) => None,
+            Source::Anchored(_) => None,
         }
     }
 
@@ -585,7 +539,6 @@ impl MemoryStore {
         effect: fn(&Source, &str, &str) -> io::Result<()>,
     ) -> Result<Option<u64>, MemoryError> {
         let name = note_name(name)?;
-        self.source.admits(&name)?;
         self.ensure_available()?;
         self.finish_forgets()?;
         let change = JournalChange::Note {
@@ -665,7 +618,6 @@ impl MemoryStore {
         origin: &EntryOrigin,
     ) -> Result<Option<[u64; 2]>, MemoryError> {
         let name = note_name(name)?;
-        target.source.admits(&name)?;
         self.ensure_available()?;
         target.ensure_available()?;
         self.reconcile()?;
@@ -838,7 +790,6 @@ impl MemoryStore {
                         reason: NAME_NOT_CANONICAL,
                     });
                 }
-                store.source.admits(&name)?;
             }
             store.ensure_available()?;
             store.reconcile()?;
@@ -1130,9 +1081,10 @@ impl MemoryStore {
     }
 
     fn ensure_available(&self) -> Result<(), MemoryError> {
-        match (self.available(), self.source.dir()) {
-            (false, Some(dir)) => Err(MemoryError::Unavailable(dir)),
-            _ => Ok(()),
+        if self.available() {
+            Ok(())
+        } else {
+            Err(MemoryError::Unavailable(self.source.dir()))
         }
     }
 
@@ -1354,16 +1306,6 @@ pub(super) fn document<'a>(
         body: &entry.body,
         cues: cues.get(&entry.meta.name).map_or(&[], Vec::as_slice),
     }
-}
-
-/// The document store names a missing note `WrongOwner`; forgetting a note
-/// whose file is already gone has to tell that apart.
-fn document_io(error: LocalDocumentError) -> io::Error {
-    let kind = match error {
-        LocalDocumentError::WrongOwner => io::ErrorKind::NotFound,
-        _ => io::ErrorKind::Other,
-    };
-    io::Error::new(kind, error)
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -1594,10 +1536,7 @@ mod tests {
         }
 
         fn dir(&self, store: &MemoryStore) -> PathBuf {
-            store
-                .source()
-                .dir()
-                .expect("a collection is a local folder")
+            store.source().dir()
         }
 
         /// A project's store in the same state directory.

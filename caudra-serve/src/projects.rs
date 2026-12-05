@@ -39,9 +39,7 @@ use caudra_storage::checkout::{self, CheckoutMember, RepositoryKey};
 use caudra_storage::id::{SessionId, SessionRef};
 use caudra_storage::origin_spool::OriginSpool;
 use caudra_storage::paths::home;
-use caudra_storage::sessions::{
-    SessionDatabase, SessionError, SessionLease, SessionLocation, StoredCwd,
-};
+use caudra_storage::sessions::{SessionDatabase, SessionError, SessionLease, SessionLocation};
 use caudra_storage::state::{SCOPE_GLOBAL, StateKey, StateStore};
 use caudra_storage::worktree_origins::WorktreeOrigin as StoredWorktreeOrigin;
 use caudra_storage::worktrees::{self as recorded, LeasedMove};
@@ -644,12 +642,10 @@ impl From<SessionLocation> for ProjectSession {
     }
 }
 
-/// Where a saved session works, and whether that is a remote workspace,
-/// which no removal here moves.
+/// Where a saved session works.
 #[derive(Debug, PartialEq, Eq, Serialize)]
 pub(crate) struct SessionDirectory {
     pub cwd: String,
-    pub remote: bool,
 }
 
 /// A repository to clone. The browser makes up `id`, which a cancel names.
@@ -1119,7 +1115,7 @@ impl SessionDirectories {
     pub(crate) async fn read(
         &self,
         session: SessionId,
-    ) -> Result<Option<StoredCwd>, Unsettled<ProjectError>> {
+    ) -> Result<Option<String>, Unsettled<ProjectError>> {
         let read = || {
             let storage = self.storage.clone();
             let host = Arc::clone(&self.host);
@@ -1132,7 +1128,7 @@ impl SessionDirectories {
                     {
                         return Ok(None);
                     }
-                    Ok(SessionDatabase::open_state(&storage)?.session_cwd(session)?)
+                    Ok(SessionDatabase::open_state(&storage)?.local_session_cwd(session)?)
                 })
                 .await?
             }
@@ -2328,7 +2324,7 @@ impl Projects {
                     Unsettled::Moving => ProjectError::StillMoving(id.to_owned()),
                 })?;
         stored
-            .map(|StoredCwd { cwd, remote }| SessionDirectory { cwd, remote })
+            .map(|cwd| SessionDirectory { cwd })
             .ok_or_else(unknown)
     }
 

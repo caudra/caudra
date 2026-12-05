@@ -264,7 +264,6 @@ pub struct InputBox {
     /// Resolves the relative paths a mention names. Mentions stay inert until
     /// the app hands the composer the session's working directory.
     cwd: PathBuf,
-    remote_workspace: bool,
     /// Resolves the hashes a commit mention names. Empty until the app loads
     /// the session's log, which is what keeps `#` prose in a project that has
     /// no repository.
@@ -401,7 +400,6 @@ impl InputBox {
             scrollbar: Scrollbar::default(),
             hover: None,
             cwd: PathBuf::new(),
-            remote_workspace: false,
             commit_index: CommitIndex::default(),
             mcp: McpSnapshotReader::empty(),
         }
@@ -412,7 +410,6 @@ impl InputBox {
     pub(crate) fn aside(&self) -> Self {
         Self {
             cwd: self.cwd.clone(),
-            remote_workspace: self.remote_workspace,
             commit_index: self.commit_index.clone(),
             mcp: self.mcp.clone(),
             ..Self::new(InputHistory::default(), u32::from(self.max_input_lines))
@@ -425,12 +422,6 @@ impl InputBox {
 
     pub(crate) fn set_cwd(&mut self, cwd: impl Into<PathBuf>) {
         self.cwd = cwd.into();
-        self.remote_workspace = false;
-    }
-
-    pub(crate) fn set_remote_cwd(&mut self) {
-        self.cwd.clear();
-        self.remote_workspace = true;
     }
 
     /// The mentions the composer text resolves, as char ranges into it.
@@ -442,14 +433,10 @@ impl InputBox {
     /// rather than the expanded text also means an `@path` sitting inside
     /// pasted content stays data instead of becoming a request to read a file.
     pub(crate) fn mentions(&self) -> Vec<(Range<usize>, Mention)> {
-        if self.remote_workspace {
-            mentions::scan_remote(&self.buffer.display_text())
-        } else {
-            let snapshot = self.mcp.load();
-            mentions::scan_in(&self.buffer.display_text(), &self.cwd, |server, uri| {
-                snapshot.offers_resource(server, uri)
-            })
-        }
+        let snapshot = self.mcp.load();
+        mentions::scan_in(&self.buffer.display_text(), &self.cwd, |server, uri| {
+            snapshot.offers_resource(server, uri)
+        })
     }
 
     /// The commits the composer text resolves, derived on demand for the same

@@ -1342,14 +1342,14 @@ mod tests {
     use crate::permissions::tests::{
         PLUGIN_EDIT_PATH, SHELL_WORKDIR, allows_without_prompt, answer_enforcement, default_mgr,
         denied_by_rule, deny_rule, enforce_shell_without_prompt, legacy_request, make_config,
-        mgr_with, persistent_manager, plugin_edit_rule, remote_permission_asset, seeded_mgr,
-        shell_request, workcell_shell_subject,
+        mgr_with, persistent_manager, plugin_edit_rule, seeded_mgr, shell_request,
+        workcell_shell_subject,
     };
     use crate::permissions::{
         PermissionAnswer, PermissionLifetime, PermissionManager, PermissionMode, PermissionRequest,
         PermissionRuleRecord, PluginRuleStore,
     };
-    use caudra_config::{DefaultEffect, Effect, PermissionsConfig, ToolKey};
+    use caudra_config::{Effect, PermissionsConfig, ToolKey};
     use caudra_storage::StateDir;
     use caudra_storage::id::SessionId;
     use serde_json::json;
@@ -1502,39 +1502,6 @@ mod tests {
             assert!(denied_by_rule(&mgr, &denied));
             assert!(
                 enforce_shell_without_prompt(&mgr, &["rm -rf /"], false)
-                    .await
-                    .is_err()
-            );
-        });
-    }
-
-    #[test]
-    fn remote_default_denial_is_final_under_yolo() {
-        smol::block_on(async {
-            let temp = tempfile::tempdir().unwrap();
-            let manager = PermissionManager::new_persistent_in(
-                PermissionsConfig {
-                    yolo: true,
-                    ..Default::default()
-                },
-                temp.path().to_path_buf(),
-                Arc::default(),
-                StateDir::from_path(temp.path().join("state")),
-            );
-            let mut asset = remote_permission_asset(
-                "revision",
-                "3333333333333333333333333333333333333333333333333333333333333333",
-                "unused",
-            );
-            asset.declarations.restrictive_rules.clear();
-            asset.declarations.allow_rules.clear();
-            asset.declarations.default = Some(DefaultEffect::Deny);
-            manager
-                .replace_remote_permission_asset(Some(&asset))
-                .unwrap();
-
-            assert!(
-                enforce_shell_without_prompt(&manager, &["echo denied by server"], false)
                     .await
                     .is_err()
             );

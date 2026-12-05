@@ -660,10 +660,10 @@ pub(super) mod tests {
     use crate::event_loop::config_reload::tests::tab_roots_only;
     use crate::event_loop::host_lua::{ForkAdoption, HostAsk};
     use crate::event_loop::tests::{
-        Landed, drive_while, forked, holds_a_key, idle_runtime_configured,
-        idle_runtime_with_context, quiet_event_loop, undrawn_terminal,
+        drive_while, forked, holds_a_key, idle_runtime_configured, idle_runtime_with_context,
+        quiet_event_loop, undrawn_terminal,
     };
-    use crate::event_loop::{EventLoop, SessionAddress, SessionRuntime, SpawnCtx, Wake};
+    use crate::event_loop::{SessionAddress, SessionRuntime, SpawnCtx, Wake};
     use crate::loading_screen::LoadProgress;
     use crate::test_host;
     use crate::{AppSession, SessionTab};
@@ -773,32 +773,6 @@ pub(super) mod tests {
             panic!("{NEVER_CAME} within {DEADLINE:?}");
         })
         .await
-    }
-
-    /// Forks the stored session `id` into a tab as a linked hub asks, which
-    /// shares the tab and leaves the focus where it was.
-    pub(in crate::event_loop) fn fork_for_hub(
-        event_loop: &mut EventLoop<'_>,
-        id: SessionId,
-    ) -> Landed {
-        let served = Served::on(&mut event_loop.ctx);
-        event_loop.linked = Some(served.linked);
-        let (answer, answered) = flume::bounded(1);
-        let session = forked(event_loop, id);
-        event_loop.open_linked_tab(TabRequest::Open(TabOpen::Fork(Box::new(session)), answer));
-        let host = served.host;
-        Box::new(move |event_loop| {
-            let opened = answered.recv_timeout(DEADLINE).expect(UNANSWERED);
-            let hosted = smol::block_on(host.sessions());
-            assert_eq!(opened.unwrap(), id);
-            assert!(hosted.iter().any(|open| open.id == id), "{UNANSWERED}");
-            assert_eq!(event_loop.sessions.len(), 2);
-            assert_eq!(event_loop.focused, 0);
-            for runtime in &mut event_loop.sessions {
-                runtime.link.registration = None;
-            }
-            smol::block_on(Served::stop(host));
-        })
     }
 
     /// Where the tab of a fork asked across a link opens.

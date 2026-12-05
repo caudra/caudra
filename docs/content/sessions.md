@@ -5,10 +5,6 @@ description: "Fork conversation points and revert chat or file changes."
 
 Caudra stores conversation history as parent-linked items. User prompts, assistant text, reasoning, tool calls, and tool results are separate items. A session head selects the active path through those items. Moving the head keeps the abandoned path available for unrevert and later forks.
 
-For remote sessions, transcripts stay on the client and [file change records](#file-revert) stay on the Workcell host. Resume requires the original remote workspace identity and generation. See [Remote session identity and recovery](/docs/remote-workspaces/#cwd-and-resume) before moving an endpoint, replacing a workspace, or recovering an interrupted mutation. Caudra disables the `storage` subcommand when you supply a remote Workcell selector.
-
-Resuming a session bound to a direct remote workspace needs `experimental.remote_workcell`. The rule covers `--continue`, `--session`, the session picker, the SDK, and ACP. Without the switch, resume fails with an error and never falls back to local execution. The session data stays intact, so the session resumes once the switch is on. See [Experimental features](/docs/configuration/#experimental-features).
-
 A session that ran under [autopilot](/docs/autopilot/#resume) resumes engaged, with the budget it has used, and so does one that [moved](#moving-sessions-to-another-directory) to another directory.
 
 ## Active sessions
@@ -260,7 +256,7 @@ Forking does not restore files. The child uses the same working directory and se
 
 Inside a [Herdr](/docs/worktrees/#herdr-integration) pane or an [Orca](/docs/worktrees/#orca-integration) terminal, the child opens in a new tab of that host, which takes focus. Caudra saves the child and starts `caudra --session <id>` in the tab, so the child runs in a Caudra of its own. Herdr labels the tab with the child's title, and Orca titles the terminal with it. The parent stays open in the pane it was in.
 
-Remote sessions, and sessions in an [ephemeral](#ephemeral-sessions) store, still open the child as a tab of the current Caudra, because a separate Caudra cannot load them. So does every fork outside Herdr and Orca. When the host cannot open the tab or start Caudra in it, the child opens in the current Caudra and a warning names the host's error.
+Sessions in an [ephemeral](#ephemeral-sessions) store still open the child as a tab of the current Caudra, because a separate Caudra cannot load them. So does every fork outside Herdr and Orca. When the host cannot open the tab or start Caudra in it, the child opens in the current Caudra and a warning names the host's error.
 
 The new Caudra starts with only `--session` and the environment of the host's shell. Command-line options of the current process, such as `--model` or `--no-plugins`, do not carry over. Neither does a `CAUDRA_NAMESPACE` set for the current process alone, and the new Caudra then looks for the child in another store.
 
@@ -336,7 +332,7 @@ Retention never removes spending records. What a session cost is written to a se
 | Tab | Searches | Matching |
 |-----|----------|----------|
 | This chat | The open transcript as it is drawn | Fuzzy, live. The transcript scrolls behind the modal to the selected match, and `Esc` puts it back |
-| Project | Saved sessions of this checkout and its linked worktrees, or of the remote workspace | Whole words, ranked by relevance |
+| Project | Saved sessions of this checkout and its linked worktrees | Whole words, ranked by relevance |
 | All projects | Every saved session on this machine | Whole words, ranked by relevance |
 
 The two history tabs list each match with its session, project, and age, and a preview pane shows the selected item in full with its neighbours. The preview is dropped when the terminal is too narrow for both panes. `Shift+↑` and `Shift+↓` scroll the preview, and the wheel or the scrollbar scrolls whichever pane the pointer is over without moving the selection. Dragging over text selects and copies it within the pane the drag started in. On every tab, the end of the query row shows the selected match and how many are listed, with `+` while another page can still load.
@@ -388,7 +384,7 @@ Before writing anything, the revert checks every path it would touch. A path is 
 
 Caudra also refuses a file revert, and names the reason, when the records it needs were dropped to keep the store within its [size budget](#limits), when calls of this session are still changing files, or when an earlier file revert did not finish.
 
-A session's records reach back only to the point where its current store took over. That point moves forward when recording comes back on after being off, including after a local `--print`, SDK, or ACP run, and when the session moves to another directory or remote workspace. A session saved by an older version starts at its first load. A fork starts where its parent does. A file revert to a message before that point is refused.
+A session's records reach back only to the point where its current store took over. That point moves forward when recording comes back on after being off, and when the session moves to another directory. A session saved by an older version starts at its first load. A fork starts where its parent does. A file revert to a message before that point is refused.
 
 **Unrevert** puts the reverted files back, then moves the conversation head back. Reverts made one after another stack, and Unrevert undoes all of them. A file that changed since the revert is a conflict, and then nothing is unreverted. New work in the session keeps the reverted files as they are and ends unrevert.
 
@@ -398,11 +394,9 @@ Records are not migrated from the workspace snapshots of earlier versions. A fil
 
 File revert covers regular files and symbolic links in the session directory. It cannot reverse running processes, databases, network calls, Git branches or index state, nested repository state, or changes outside the session directory. `/cd` changes the process workspace for every live session and is blocked while any session is busy or has a pending revert.
 
-A remote session records on the Workcell host. See [Remote workspaces](/docs/remote-workspaces/#file-revert) for what differs.
-
 ### Recording
 
-The TUI records every session. `--print`, the SDK, and ACP record only on a remote workspace. Locally they record nothing.
+Sessions record in the TUI, `--print`, the SDK, and ACP alike, unless [change recording is off](#disable-change-recording).
 
 Before a tool call that may change files, Caudra records what the call can change. After the call it records the same scope again and keeps only what changed, with the content before and after. A call that changes nothing leaves no record.
 
@@ -419,7 +413,7 @@ A glob, a variable, a heredoc, an unlisted option, or any other program sends a 
 
 A whole-directory record cannot tell who made a change. An edit that you or another program make while such a call runs counts as that call's change, and a file revert undoes it. Long background shell commands widen this window.
 
-When a record cannot be made, the reason decides what happens. If the store refuses it, for example because the record would pass a [limit](#limits), the store is full, or the workspace keeps no change records, the call runs without a record. Caudra shows the reason once, and later previews count the call. If the store is busy, the connection to a remote host is lost, or another error occurs, Caudra blocks the call and names the reason, so no change runs without its record. A local store that fails to open with a transient error blocks calls until a later call opens it.
+When a record cannot be made, the reason decides what happens. If the store refuses it, for example because the record would pass a [limit](#limits), the store is full, or the workspace keeps no change records, the call runs without a record. Caudra shows the reason once, and later previews count the call. If the store is busy or another error occurs, Caudra blocks the call and names the reason, so no change runs without its record. A store that fails to open with a transient error blocks calls until a later call opens it.
 
 Records are stored in the Git object format under the Caudra state directory, in `workspace-changes/<workspace-hash>/`. Each workspace has one store, shared by every session that works there. Every new record trims the store back to `max_bytes_mb`, dropping the oldest records first, whichever session made them.
 
@@ -427,7 +421,7 @@ Records never include the Caudra state directory. A session whose directory cont
 
 ### Disable change recording
 
-Run `caudra --no-snapshots` to turn change recording off for one process. The flag applies to local and remote workspaces, including TUI, `--print`, SDK, and ACP sessions.
+Run `caudra --no-snapshots` to turn change recording off for one process. The flag applies to TUI, `--print`, SDK, and ACP sessions.
 
 For a persistent setting, add this to your `caudra.toml`:
 
@@ -436,7 +430,7 @@ For a persistent setting, add this to your `caudra.toml`:
 enabled = false
 ```
 
-`--no-snapshots` overrides the configured value without saving it. Remote sessions read this setting from the client user configuration, not from the remote project.
+`--no-snapshots` overrides the configured value without saving it.
 
 File revert is unavailable while recording is off. Conversation revert still works. Records already made stay in the store, but a file revert cannot reach back past the point where recording comes back on. An existing file revert can still be unreverted.
 
@@ -455,6 +449,6 @@ Each whole-directory record walks the tree twice, before and after its call, and
 
 A record that would cover more is refused, and its call runs without a record. Every covered file counts, changed or not. In a session directory over these limits, only file tools and shell lines with literal paths are recorded, and a named directory over them, such as the target of `rm -r`, is refused too. A file over `max_file_bytes_mb` is not stored. When a call changes one, a revert across that call stops with an `unrecorded` conflict.
 
-A value above what the store accepts is lowered to it. Locally that is the default, and a remote host may accept less. Zero is rejected when the configuration loads.
+A value above the default is lowered to it. Zero is rejected when the configuration loads.
 
 Records keep only the executable bit of a file, as Git does. A reverted file keeps its other permission bits, and a recreated file gets default permissions from your umask. Each file is replaced atomically, but a revert of several files is not atomic as a whole.

@@ -1,6 +1,5 @@
 use std::fmt;
 
-use crate::sessions::SessionError;
 use caudra_workspace::{
     AuthenticatedPrincipalId, AuthorityIdentity, CwdHandle, ProjectIdentity, ProjectKey,
     SessionBindingId, SessionWorkspaceBinding, SourceTrustAnchor, WorkspaceCursor,
@@ -10,7 +9,7 @@ use sha2::{Digest, Sha256};
 
 const BINDING_VERSION: u32 = 2;
 const HASH_DOMAIN: &[u8] = b"caudra.workspace-identity.v1\0";
-const LOCAL_SOURCE: &str = "caudra:local:v1";
+pub(crate) const LOCAL_SOURCE: &str = "caudra:local:v1";
 const MAX_CURSOR_LABEL_BYTES: usize = 128;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -23,6 +22,8 @@ pub enum WorkspaceBindingError {
     IdentityMismatch,
     #[error("unsupported workspace binding version {0}")]
     UnsupportedVersion(u32),
+    #[error("only a local workspace binding can be stored")]
+    NotLocal,
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize)]
@@ -46,42 +47,12 @@ struct StoredWorkspaceBindingWire {
 }
 
 impl StoredWorkspaceBinding {
-    pub fn is_local(&self) -> bool {
-        self.trust_anchor().as_str() == LOCAL_SOURCE
-    }
-
-    pub fn validate_resume(
-        stored: Option<&Self>,
-        expected: Option<&Self>,
-    ) -> Result<(), SessionError> {
-        let stored = stored.filter(|binding| !binding.is_local());
-        let expected = expected.filter(|binding| !binding.is_local());
-        match (stored, expected) {
-            (None, None) => Ok(()),
-            (Some(stored), Some(expected)) if stored.exact_scope_eq(expected) => Ok(()),
-            _ => Err(SessionError::WorkspaceRebindRequired),
-        }
-    }
-
-    pub fn validate_resume_identity(
-        stored: Option<&Self>,
-        expected: Option<&Self>,
-    ) -> Result<(), SessionError> {
-        match (
-            stored.filter(|binding| !binding.is_local()),
-            expected.filter(|binding| !binding.is_local()),
-        ) {
-            (None, None) => Ok(()),
-            (Some(stored), Some(expected)) if stored.same_workspace_identity(expected) => Ok(()),
-            _ => Err(SessionError::WorkspaceRebindRequired),
-        }
-    }
-
     pub fn new(
         binding: SessionWorkspaceBinding,
         cwd_handle: CwdHandle,
         cursor_label: Option<String>,
     ) -> Result<Self, WorkspaceBindingError> {
+        validate_local(&binding)?;
         validate_label(cursor_label.as_deref())?;
         Ok(Self {
             binding,
@@ -99,6 +70,7 @@ impl StoredWorkspaceBinding {
         if cursor.binding_id() != binding.binding_id() || cursor.project() != binding.project() {
             return Err(WorkspaceBindingError::IdentityMismatch);
         }
+        validate_local(&binding)?;
         validate_label(cursor_label.as_deref())?;
         Ok(Self {
             cwd_handle: cursor.cwd_handle().clone(),
@@ -202,25 +174,6 @@ impl StoredWorkspaceBinding {
         self.binding.project().key()
     }
 
-    pub fn exact_scope_eq(&self, other: &Self) -> bool {
-        self.trust_anchor() == other.trust_anchor()
-            && self.binding.authority() == other.binding.authority()
-            && self.principal_id() == other.principal_id()
-            && self.project_key() == other.project_key()
-            && self.cwd_handle() == other.cwd_handle()
-            && self.cursor_label() == other.cursor_label()
-            && match (self.cursor(), other.cursor()) {
-                (Some(left), Some(right)) => {
-                    left.project() == right.project()
-                        && left.scope() == right.scope()
-                        && left.generation() == right.generation()
-                        && left.cwd_handle() == right.cwd_handle()
-                }
-                (None, None) => true,
-                _ => false,
-            }
-    }
-
     pub fn same_workspace_identity(&self, other: &Self) -> bool {
         self.trust_anchor() == other.trust_anchor()
             && self.binding.authority() == other.binding.authority()
@@ -228,9 +181,8 @@ impl StoredWorkspaceBinding {
             && self.project_key() == other.project_key()
     }
 
-    /// Names the change store a remote session records in. Equal exactly
-    /// when [`Self::same_workspace_identity`] holds, so a remote cd, which
-    /// only moves the cursor, keeps the store.
+    /// Names the change store a session records in. Equal exactly when
+    /// [`Self::same_workspace_identity`] holds.
     pub fn change_store_key(&self) -> String {
         opaque_hash(
             "change-store",
@@ -277,10 +229,7 @@ impl<'de> Deserialize<'de> for StoredWorkspaceBinding {
         D: serde::Deserializer<'de>,
     {
         let wire = StoredWorkspaceBindingWire::deserialize(deserializer)?;
-        if wire.version != BINDING_VERSION
-            && !(wire.version == 1
-                && wire.binding.authority().trust_anchor().as_str() == LOCAL_SOURCE)
-        {
+        if !matches!(wire.version, 1 | BINDING_VERSION) {
             return Err(serde::de::Error::custom(
                 WorkspaceBindingError::UnsupportedVersion(wire.version),
             ));
@@ -294,6 +243,14 @@ impl<'de> Deserialize<'de> for StoredWorkspaceBinding {
             None => Self::new(wire.binding, wire.cwd_handle, wire.cursor_label)
                 .map_err(serde::de::Error::custom),
         }
+    }
+}
+
+fn validate_local(binding: &SessionWorkspaceBinding) -> Result<(), WorkspaceBindingError> {
+    if binding.authority().trust_anchor().as_str() == LOCAL_SOURCE {
+        Ok(())
+    } else {
+        Err(WorkspaceBindingError::NotLocal)
     }
 }
 
@@ -328,94 +285,11 @@ pub(crate) fn opaque_hash(purpose: &str, value: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use caudra_workspace::{ResourceId, ResourceScope};
     use test_case::test_case;
 
     const MISSING_CWD: &str = "/definitely/missing/workspace";
     const REMOTE_SOURCE: &str = "https://remote.example";
-    const AUTHORITY: &str = "authority";
-    const PRINCIPAL: &str = "principal";
-    const PROJECT: &str = "project";
-    const CURSOR: &str = "remote-cwd";
-    const OTHER: &str = "other";
     const OLD_SANDBOX_RECORD: &str = "sbx_7Kq2mN4pR8sT1vW3xY5zA6";
-
-    /// `cursor` names both the binding and its cwd, which a reconnect and a
-    /// remote cd move without leaving the workspace.
-    fn remote_binding(
-        authority: &str,
-        principal: &str,
-        project: &str,
-        cursor: &str,
-    ) -> StoredWorkspaceBinding {
-        let authority = AuthorityIdentity::new(
-            SourceTrustAnchor::new(REMOTE_SOURCE).unwrap(),
-            authority,
-            authority,
-            authority,
-            authority,
-        )
-        .unwrap();
-        let binding = SessionWorkspaceBinding::new(
-            SessionBindingId::new(cursor).unwrap(),
-            authority.clone(),
-            AuthenticatedPrincipalId::new(authority.clone(), principal).unwrap(),
-            ProjectIdentity::new(authority, ProjectKey::new(project).unwrap()),
-        )
-        .unwrap();
-        StoredWorkspaceBinding::new(binding, CwdHandle::new(cursor).unwrap(), None).unwrap()
-    }
-
-    #[test_case(AUTHORITY, PRINCIPAL, PROJECT, OTHER, true ; "another_cursor_keeps_the_store")]
-    #[test_case(OTHER, PRINCIPAL, PROJECT, CURSOR, false ; "another_authority_has_its_own_store")]
-    #[test_case(AUTHORITY, OTHER, PROJECT, CURSOR, false ; "another_principal_has_its_own_store")]
-    #[test_case(AUTHORITY, PRINCIPAL, OTHER, CURSOR, false ; "another_project_has_its_own_store")]
-    fn the_change_store_is_named_by_the_workspace_identity(
-        authority: &str,
-        principal: &str,
-        project: &str,
-        cursor: &str,
-        same: bool,
-    ) {
-        let base = remote_binding(AUTHORITY, PRINCIPAL, PROJECT, CURSOR);
-        let other = remote_binding(authority, principal, project, cursor);
-
-        assert_eq!(base.same_workspace_identity(&other), same);
-        assert_eq!(base.change_store_key() == other.change_store_key(), same);
-    }
-
-    fn resume_binding(kind: &str) -> Option<StoredWorkspaceBinding> {
-        if kind == "legacy" {
-            return None;
-        }
-        let local = StoredWorkspaceBinding::local_from_cwd(MISSING_CWD);
-        if kind == "local" {
-            return Some(local);
-        }
-        let serialized = serde_json::to_string(&local)
-            .unwrap()
-            .replace(LOCAL_SOURCE, "https://remote.example");
-        Some(serde_json::from_str(&serialized).unwrap())
-    }
-
-    #[test_case("legacy", "legacy", true)]
-    #[test_case("local", "legacy", true)]
-    #[test_case("legacy", "local", true)]
-    #[test_case("local", "local", true)]
-    #[test_case("remote", "legacy", false)]
-    #[test_case("remote", "local", false)]
-    #[test_case("legacy", "remote", false)]
-    #[test_case("local", "remote", false)]
-    #[test_case("remote", "remote", true)]
-    fn resume_validates_both_sides(stored: &str, expected: &str, allowed: bool) {
-        let stored = resume_binding(stored);
-        let expected = resume_binding(expected);
-        let result = StoredWorkspaceBinding::validate_resume(stored.as_ref(), expected.as_ref());
-        assert_eq!(result.is_ok(), allowed);
-        if !allowed {
-            assert!(matches!(result, Err(SessionError::WorkspaceRebindRequired)));
-        }
-    }
 
     fn downgrade_local_authorities(value: &mut serde_json::Value) {
         match value {
@@ -471,22 +345,32 @@ mod tests {
         assert!(serde_json::from_value::<StoredWorkspaceBinding>(value).is_err());
     }
 
-    #[test_case(1; "old_remote_version")]
-    #[test_case(3; "future_remote_version")]
-    fn unsupported_remote_binding_versions_are_rejected(version: u32) {
-        let mut value = serde_json::to_value(resume_binding("remote").unwrap()).unwrap();
+    #[test_case(1, None; "old_version")]
+    #[test_case(BINDING_VERSION, None; "current_version")]
+    #[test_case(BINDING_VERSION, Some(OLD_SANDBOX_RECORD); "with_a_sandbox_record")]
+    fn a_remote_binding_is_refused(version: u32, sandbox_record: Option<&str>) {
+        let serialized =
+            serde_json::to_string(&StoredWorkspaceBinding::local_from_cwd(MISSING_CWD))
+                .unwrap()
+                .replace(LOCAL_SOURCE, REMOTE_SOURCE);
+        let mut value: serde_json::Value = serde_json::from_str(&serialized).unwrap();
         value["version"] = serde_json::json!(version);
+        if let Some(record) = sandbox_record {
+            value["sandbox_record"] = serde_json::json!(record);
+        }
+
         let error = serde_json::from_value::<StoredWorkspaceBinding>(value).unwrap_err();
+
         assert_eq!(
             error.to_string(),
-            WorkspaceBindingError::UnsupportedVersion(version).to_string()
+            WorkspaceBindingError::NotLocal.to_string()
         );
     }
 
     #[test]
     fn old_local_workspace_bindings_still_load_with_their_existing_storage_key() {
         let binding = StoredWorkspaceBinding::local_from_cwd(MISSING_CWD);
-        let legacy_key = binding.server_id().to_owned();
+        let legacy_key = binding.binding().authority().server_id().to_owned();
         let mut value = serde_json::to_value(binding).unwrap();
         value["version"] = serde_json::json!(1);
         downgrade_local_authorities(&mut value);
@@ -499,71 +383,5 @@ mod tests {
             serde_json::from_str(&serde_json::to_string(&restored).unwrap()).unwrap();
         assert!(rewritten.matches_authority_storage_key(&current_key));
         assert!(restored.same_workspace_identity(&rewritten));
-    }
-
-    #[test]
-    fn remote_cursor_round_trips_and_changes_exact_scope() {
-        let root = StoredWorkspaceBinding::local_from_cwd(MISSING_CWD);
-        let cursor = WorkspaceCursor::new(
-            root.binding(),
-            ResourceScope::root(ResourceId::new("remote-root").unwrap()),
-            4,
-            CwdHandle::new("remote-cwd").unwrap(),
-        );
-        let changed = root.with_cursor(cursor.clone()).unwrap();
-        let restored: StoredWorkspaceBinding =
-            serde_json::from_str(&serde_json::to_string(&changed).unwrap()).unwrap();
-
-        assert_eq!(restored.cursor(), Some(&cursor));
-        assert_eq!(restored.cwd_handle(), cursor.cwd_handle());
-        assert!(restored.exact_scope_eq(&changed));
-        assert!(!restored.exact_scope_eq(&root));
-    }
-
-    #[test]
-    fn a_binding_saved_with_a_sandbox_record_still_loads_as_remote() {
-        let remote = resume_binding("remote").unwrap();
-        let mut value = serde_json::to_value(&remote).unwrap();
-        value["sandbox_record"] = serde_json::json!(OLD_SANDBOX_RECORD);
-
-        let restored: StoredWorkspaceBinding = serde_json::from_value(value).unwrap();
-
-        assert!(!restored.is_local());
-        assert!(restored.exact_scope_eq(&remote));
-    }
-
-    #[test]
-    fn reconnecting_binding_preserves_logical_workspace_and_exact_cursor_scope() {
-        let seed = StoredWorkspaceBinding::local_from_cwd(MISSING_CWD);
-        let first = seed
-            .with_cursor(WorkspaceCursor::new(
-                seed.binding(),
-                ResourceScope::root(ResourceId::new("remote-root").unwrap()),
-                4,
-                CwdHandle::new("remote-cwd").unwrap(),
-            ))
-            .unwrap();
-        let binding = SessionWorkspaceBinding::new(
-            SessionBindingId::new("reconnected-binding").unwrap(),
-            first.binding().authority().clone(),
-            first.binding().principal().clone(),
-            first.binding().project().clone(),
-        )
-        .unwrap();
-        let cursor = WorkspaceCursor::new(
-            &binding,
-            first.cursor().unwrap().scope().clone(),
-            first.cursor().unwrap().generation(),
-            first.cwd_handle().clone(),
-        );
-        let reconnected = StoredWorkspaceBinding::new_with_cursor(
-            binding,
-            cursor,
-            first.cursor_label().map(str::to_owned),
-        )
-        .unwrap();
-
-        assert!(first.same_workspace_identity(&reconnected));
-        assert!(first.exact_scope_eq(&reconnected));
     }
 }

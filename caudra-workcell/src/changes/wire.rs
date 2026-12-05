@@ -1,19 +1,17 @@
 //! Change records as the Workcell host contract spells them, for the engine
-//! run in process and for a remote host alike.
+//! run in process.
 
 use caudra_workspace::{
-    CleanupPreview, CleanupSummary, HolderPage, HolderSummary, OpenRecord, PendingRevert,
-    RecordHolder, RecordLimits, RecordListing, RecordPage, RecordRequest, RecordScope, RecordState,
-    RecordSummary, RecordTicket, ReleaseSelection, ReleaseSummary, RevertChangeKind,
-    RevertConflict, RevertConflictKind, RevertCounts, RevertDirection, RevertId, RevertPath,
-    RevertPreview, RevertState, RevertStatus, UnrecordedReason, WorkspaceError, WorkspacePath,
+    CleanupPreview, CleanupSummary, HolderPage, HolderSummary, InvalidResponseKind, OpenRecord,
+    PendingRevert, RecordHolder, RecordLimits, RecordListing, RecordPage, RecordRequest,
+    RecordScope, RecordState, RecordSummary, RecordTicket, ReleaseSelection, ReleaseSummary,
+    RevertChangeKind, RevertConflict, RevertConflictKind, RevertCounts, RevertDirection, RevertId,
+    RevertPath, RevertPreview, RevertState, RevertStatus, UnrecordedReason, WorkspaceError,
+    WorkspacePath,
 };
 use workcell::host_contract as contract;
 
-use crate::remote::{invalid_response, workspace_path};
-
-/// The code a remote host refuses a change-record request with, so a refusal
-/// reads the same whichever side made it.
+/// The code a refused change-record request carries.
 pub(crate) const REFUSAL_RPC_CODE: i64 = -32_602;
 const INVALID_REQUEST_CODE: &str = "invalid_request";
 
@@ -300,4 +298,16 @@ fn unrecorded_reason(reason: contract::UnrecordedReason) -> UnrecordedReason {
         contract::UnrecordedReason::Special => UnrecordedReason::Special,
         contract::UnrecordedReason::Interleaved => UnrecordedReason::Interleaved,
     }
+}
+
+fn invalid_response() -> WorkspaceError {
+    WorkspaceError::InvalidResponse {
+        violation: InvalidResponseKind::Malformed,
+    }
+}
+
+fn workspace_path(path: &contract::WorkspacePath) -> Result<WorkspacePath, WorkspaceError> {
+    WorkspacePath::new(path.as_str()).map_err(|_| WorkspaceError::InvalidResponse {
+        violation: InvalidResponseKind::InvalidPath,
+    })
 }

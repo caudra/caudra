@@ -21,10 +21,7 @@ use caudra_agent::tools::{
     expand_tilde,
 };
 use caudra_config::{ShellNativeRedirect, ToolKey};
-use caudra_storage::id::SessionRef;
-use caudra_storage::local_documents::LocalDocumentStore;
 use caudra_storage::permission_state::BROWSE_RECURSION_ATTRIBUTE;
-use caudra_workspace::WorkspaceSession;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 use workcell::{
@@ -44,13 +41,9 @@ const MAX_EXAMPLE_BYTES: usize = 256 * 1024;
 const DISABLED: &str = "This tool is disabled for the current agent";
 const READ_ONLY: &str = "This authority is unavailable in strict read-only mode";
 const UNSUPPORTED: &str = "This registration has no audited host editing contract";
-const REMOTE_UNSUPPORTED: &str =
-    "Remote authority editing requires a nonexecuting server analysis and binding lease";
 const PLAN_RESTRICTED: &str = "This example is outside the current plan's execution boundary";
-const NO_HOST: &str = "The local Workcell host is unavailable";
 const NO_TEMPLATE: &str = "Fresh analysis requires one complete, static, reviewable shell command";
 const WORKDIR_ATTRIBUTE: &str = "workdir";
-const LOCAL_IN_REMOTE: &str = "The local Workcell host is not the active remote workspace";
 const OPERATION_ATTRIBUTE: &str = "operation";
 
 #[derive(Clone)]
@@ -61,9 +54,6 @@ pub struct PermissionEditorRuntime {
     pub plan: Option<PlanTarget>,
     pub tool_filter: ToolFilter,
     pub audience: ToolAudience,
-    pub workspace: Option<WorkspaceSession>,
-    pub session_id: Option<SessionRef>,
-    pub local_documents: Option<Arc<LocalDocumentStore>>,
 }
 
 impl PermissionEditorRuntime {
@@ -73,9 +63,6 @@ impl PermissionEditorRuntime {
             plan: self.plan.as_ref(),
             host_cwd: &self.project,
             audience: self.audience,
-            workspace: self.workspace.as_ref(),
-            local_documents: self.local_documents.as_deref(),
-            session_id: self.session_id.as_ref(),
         }
     }
 }
@@ -110,25 +97,25 @@ impl PermissionEditorContext {
 pub fn permission_authority_provider(
     registry: Arc<ToolRegistry>,
     context: Arc<PermissionEditorContext>,
-    host: Option<&WorkcellHost>,
+    host: &WorkcellHost,
 ) -> Arc<dyn PermissionAuthorityProvider> {
     Arc::new(WorkcellAuthorityProvider {
         registry,
         context,
-        host: host.map(|host| Arc::clone(&host.inner)),
+        host: Arc::clone(&host.inner),
     })
 }
 
 struct WorkcellAuthorityProvider {
     registry: Arc<ToolRegistry>,
     context: Arc<PermissionEditorContext>,
-    host: Option<Arc<HostInner>>,
+    host: Arc<HostInner>,
 }
 
 struct WorkcellAuthorityLease<'a> {
     _registry: RegistryAuthoritySnapshot<'a>,
     runtime: RwLockReadGuard<'a, (u64, PermissionEditorRuntime)>,
-    host: Option<&'a Arc<HostInner>>,
+    host: &'a Arc<HostInner>,
     catalog: AuthorityCatalog,
 }
 
@@ -146,16 +133,12 @@ impl PermissionAuthorityProvider for WorkcellAuthorityProvider {
             return Err(PermissionEditError::Conflict);
         }
         let registry = self.registry.authority_snapshot();
-        let specs = self
-            .host
-            .as_ref()
-            .map(|host| host.specs())
-            .unwrap_or_default();
+        let specs = self.host.specs();
         let authorities = registry
             .tools()
             .iter()
             .filter_map(|entry| {
-                let source = TrustedToolSource::from_registered(entry, None)?;
+                let source = TrustedToolSource::from_registered(entry)?;
                 let spec = local_contract(&source)
                     .and_then(|contract| specs.iter().find(|spec| spec.contract_id == contract));
                 let kind = spec.and_then(|spec| ToolKind::from_name(spec.name));
@@ -174,18 +157,6 @@ impl PermissionAuthorityProvider for WorkcellAuthorityProvider {
                     && !entry.is_safe_in_read_only()
                 {
                     Some(READ_ONLY.into())
-                } else if matches!(
-                    authority.source.subject(),
-                    PermissionSubject::RemoteWorkcell { .. }
-                        | PermissionSubject::RemoteNative { .. }
-                ) {
-                    Some(REMOTE_UNSUPPORTED.into())
-                } else if runtime.1.workspace.is_some()
-                    && local_contract(&authority.source).is_some()
-                {
-                    Some(LOCAL_IN_REMOTE.into())
-                } else if self.host.is_none() && local_contract(&authority.source).is_some() {
-                    Some(NO_HOST.into())
                 } else if native_plan {
                     runtime
                         .1
@@ -208,7 +179,7 @@ impl PermissionAuthorityProvider for WorkcellAuthorityProvider {
         Ok(Box::new(WorkcellAuthorityLease {
             _registry: registry,
             runtime,
-            host: self.host.as_ref(),
+            host: &self.host,
             catalog,
         }))
     }
@@ -298,11 +269,6 @@ impl PermissionAuthorityLease for WorkcellAuthorityLease<'_> {
                     }
                 }
             }
-            if matches!(runtime.mode, AgentMode::RemotePlan(_))
-                && !authority.source.effect().is_safe_in_read_only()
-            {
-                return Err(unavailable(PLAN_RESTRICTED));
-            }
         }
         Ok(PermissionExampleAnalysis {
             tool: ToolKey::native(&authority.key),
@@ -353,7 +319,7 @@ impl WorkcellAuthorityLease<'_> {
         if serde_json::to_vec(raw_input).map_or(true, |input| input.len() > MAX_EXAMPLE_BYTES) {
             return Err(unavailable("Example exceeds the analysis bound"));
         }
-        let host = Arc::clone(self.host.ok_or_else(|| unavailable(NO_HOST))?);
+        let host = Arc::clone(self.host);
         let contract = local_contract(&authority.source).ok_or_else(|| unavailable(UNSUPPORTED))?;
         let spec = host
             .specs()
@@ -867,16 +833,9 @@ mod tests {
         DefaultEffect, Effect, FeatureFlags, PermissionRule, PermissionsConfig, ToolKey,
     };
     use caudra_storage::StateDir;
-    use caudra_storage::id::SessionRef;
-    use caudra_storage::local_documents::LocalDocumentStore;
     use caudra_storage::permission_patterns::{ArgumentRole, PatternToken};
     use caudra_storage::permission_state::PermissionState;
     use caudra_storage::plans::PlanFile;
-    use caudra_workspace::{
-        AuthenticatedPrincipalId, AuthorityIdentity, CwdHandle, LocalDocumentRef, ProjectIdentity,
-        ProjectKey, ResourceId, ResourceScope, SessionBindingId, SessionWorkspaceBinding,
-        SourceTrustAnchor, WorkspaceCursor, WorkspaceHandle, WorkspaceSession,
-    };
     use serde_json::{Value, json};
     use tempfile::{Builder, TempDir};
     use test_case::test_case;
@@ -901,14 +860,11 @@ mod tests {
     const PLAN_DOCUMENT: &str = "active-plan.md";
     const PLAN_CONTENT: &str = "The approved plan";
     const PLAN_EXAMPLE: &str = "A proposed replacement";
-    const PLAN_IDENTITY: &str = "plan-editor";
     #[cfg(unix)]
     const PRIVATE_DIRECTORY_MODE: u32 = 0o700;
 
     enum InvalidPlanAuthority {
         Mode,
-        Session,
-        Store,
         Disabled,
         ReadOnly,
         Audience,
@@ -939,14 +895,10 @@ mod tests {
                     plan: None,
                     tool_filter: ToolFilter::All,
                     audience: ToolAudience::MAIN,
-                    workspace: None,
-                    session_id: None,
-                    local_documents: None,
                 })
                 .unwrap(),
             );
-            let provider =
-                permission_authority_provider(registry.clone(), context.clone(), Some(&host));
+            let provider = permission_authority_provider(registry.clone(), context.clone(), &host);
             Self {
                 root,
                 host,
@@ -964,62 +916,16 @@ mod tests {
             self.context.current.read().unwrap().1.clone()
         }
 
-        fn plan(remote: bool) -> Self {
+        fn plan() -> Self {
             let fixture = Self::new();
             native::register(&fixture.registry, FeatureFlags::default()).unwrap();
             let mut runtime = fixture.runtime();
-            if remote {
-                let authority = AuthorityIdentity::new(
-                    SourceTrustAnchor::new(PLAN_IDENTITY).unwrap(),
-                    PLAN_IDENTITY,
-                    PLAN_IDENTITY,
-                    PLAN_IDENTITY,
-                    PLAN_IDENTITY,
-                )
+            let path = fixture.project().join(PLAN_DOCUMENT);
+            PlanFile::new(path.clone())
+                .unwrap()
+                .write(PLAN_CONTENT)
                 .unwrap();
-                let binding = SessionWorkspaceBinding::new(
-                    SessionBindingId::new(PLAN_IDENTITY).unwrap(),
-                    authority.clone(),
-                    AuthenticatedPrincipalId::new(authority.clone(), PLAN_IDENTITY).unwrap(),
-                    ProjectIdentity::new(
-                        authority.clone(),
-                        ProjectKey::new(PLAN_IDENTITY).unwrap(),
-                    ),
-                )
-                .unwrap();
-                let cursor = WorkspaceCursor::new(
-                    &binding,
-                    ResourceScope::root(ResourceId::new(PLAN_IDENTITY).unwrap()),
-                    1,
-                    CwdHandle::new(PLAN_IDENTITY).unwrap(),
-                );
-                let workspace = WorkspaceSession::new(
-                    WorkspaceHandle::new(authority, Default::default(), Default::default())
-                        .unwrap(),
-                    binding,
-                    cursor,
-                )
-                .unwrap();
-                let store = Arc::new(LocalDocumentStore::remote(
-                    StateDir::from_path(fixture.project().join(STATE_DIRECTORY)),
-                    workspace.binding(),
-                ));
-                let session_id = SessionRef::generate();
-                let reference = store
-                    .create_plan(workspace.binding().project().key(), session_id.as_str())
-                    .unwrap();
-                runtime.mode = AgentMode::RemotePlan(reference);
-                runtime.workspace = Some(workspace);
-                runtime.local_documents = Some(store);
-                runtime.session_id = Some(session_id);
-            } else {
-                let path = fixture.project().join(PLAN_DOCUMENT);
-                PlanFile::new(path.clone())
-                    .unwrap()
-                    .write(PLAN_CONTENT)
-                    .unwrap();
-                runtime.mode = AgentMode::Plan(path);
-            }
+            runtime.mode = AgentMode::Plan(path);
             fixture.context.replace(runtime).unwrap();
             fixture
         }
@@ -1061,130 +967,104 @@ mod tests {
         write: bool,
         default: DefaultEffect,
     ) {
-        for remote in [false, true] {
-            let fixture = Fixture::plan(remote);
-            let manager = fixture.permissions();
-            manager.set_project_with_config(
-                &fixture.project(),
-                PermissionsConfig {
-                    default,
-                    ..Default::default()
+        let fixture = Fixture::plan();
+        let manager = fixture.permissions();
+        manager.set_project_with_config(
+            &fixture.project(),
+            PermissionsConfig {
+                default,
+                ..Default::default()
+            },
+        );
+        let input = json!({"action": "write", "content": PLAN_EXAMPLE});
+        let (intent, target) = {
+            let lease = fixture.provider.acquire(&fixture.project()).unwrap();
+            let authority = lease
+                .catalog()
+                .authorities
+                .iter()
+                .find(|authority| authority.key == plan::NAME)
+                .unwrap();
+            assert_eq!(authority.unavailable, None);
+            (
+                lease.analyze_example(authority, &input).unwrap().intent,
+                lease.active_plan_target(authority).unwrap().unwrap(),
+            )
+        };
+        let resource = &intent.resources[0];
+        let session = manager
+            .begin_permission_edit(
+                PermissionEditOperation::Create,
+                PermissionEditEvidence {
+                    input: Some(input.clone()),
+                    values: vec![resource.value.clone()],
                 },
+            )
+            .unwrap();
+        let draft = PermissionRuleDraft {
+            identity: IdentityDraft::Registered {
+                key: plan::NAME.into(),
+                family: None,
+            },
+            effect: effect.clone(),
+            lifetime: PermissionLifetime::Project,
+            project: ProjectDraft::Current,
+            resources: ResourcesDraft::Constrained(vec![ResourceDraft {
+                original_index: None,
+                kind: resource.kind.clone(),
+                selector: SelectorDraft::Replace(SelectorValue::Exact(resource.value.clone())),
+                access: GuardDraft::Equals(if write {
+                    PermissionResourceAccess::Write
+                } else {
+                    PermissionResourceAccess::Read
+                }),
+                protected: GuardDraft::Equals(false),
+                attributes: BTreeMap::from([(
+                    OPERATION_ATTRIBUTE.into(),
+                    SelectorDraft::Replace(SelectorValue::Exact(
+                        if write { "write" } else { "read" }.into(),
+                    )),
+                )]),
+            }]),
+            arguments: ArgumentsDraft::Unconstrained,
+            label: None,
+        };
+        let preview = manager.preview_permission_edit(&session, &draft).unwrap();
+        let result = manager
+            .preview_permission_example(&preview, plan::NAME, &input)
+            .unwrap();
+        assert_eq!(result.matches_rule, write);
+        if default == DefaultEffect::Deny || (write && effect == StructuredPermissionEffect::Deny) {
+            assert!(matches!(
+                result.effective_policy,
+                EffectivePolicyPreview::Denied(_)
+            ));
+        } else if write {
+            assert_eq!(result.effective_policy, EffectivePolicyPreview::Prompt);
+        } else {
+            assert_eq!(
+                result.effective_policy,
+                EffectivePolicyPreview::AllowedByPolicy
             );
-            let input = json!({"action": "write", "content": PLAN_EXAMPLE});
-            let (intent, target) = {
-                let lease = fixture.provider.acquire(&fixture.project()).unwrap();
-                let authority = lease
-                    .catalog()
-                    .authorities
-                    .iter()
-                    .find(|authority| authority.key == plan::NAME)
-                    .unwrap();
-                assert_eq!(authority.unavailable, None);
-                (
-                    lease.analyze_example(authority, &input).unwrap().intent,
-                    lease.active_plan_target(authority).unwrap().unwrap(),
-                )
-            };
-            let resource = &intent.resources[0];
-            let session = manager
-                .begin_permission_edit(
-                    PermissionEditOperation::Create,
-                    PermissionEditEvidence {
-                        input: Some(input.clone()),
-                        values: vec![resource.value.clone()],
-                    },
-                )
-                .unwrap();
-            let draft = PermissionRuleDraft {
-                identity: IdentityDraft::Registered {
-                    key: plan::NAME.into(),
-                    family: None,
-                },
-                effect: effect.clone(),
-                lifetime: PermissionLifetime::Project,
-                project: ProjectDraft::Current,
-                resources: ResourcesDraft::Constrained(vec![ResourceDraft {
-                    original_index: None,
-                    kind: resource.kind.clone(),
-                    selector: SelectorDraft::Replace(SelectorValue::Exact(resource.value.clone())),
-                    access: GuardDraft::Equals(if write {
-                        PermissionResourceAccess::Write
-                    } else {
-                        PermissionResourceAccess::Read
-                    }),
-                    protected: GuardDraft::Equals(false),
-                    attributes: BTreeMap::from([(
-                        OPERATION_ATTRIBUTE.into(),
-                        SelectorDraft::Replace(SelectorValue::Exact(
-                            if write { "write" } else { "read" }.into(),
-                        )),
-                    )]),
-                }]),
-                arguments: ArgumentsDraft::Unconstrained,
-                label: None,
-            };
-            let preview = manager.preview_permission_edit(&session, &draft).unwrap();
-            let result = manager
-                .preview_permission_example(&preview, plan::NAME, &input)
-                .unwrap();
-            assert_eq!(result.matches_rule, write);
-            if default == DefaultEffect::Deny
-                || (write && effect == StructuredPermissionEffect::Deny)
-            {
-                assert!(matches!(
-                    result.effective_policy,
-                    EffectivePolicyPreview::Denied(_)
-                ));
-            } else if write {
-                assert_eq!(result.effective_policy, EffectivePolicyPreview::Prompt);
-            } else {
-                assert_eq!(
-                    result.effective_policy,
-                    EffectivePolicyPreview::AllowedByPolicy
-                );
-            }
-            let confirmation = preview.confirm(preview.requirements()).unwrap();
-            manager
-                .commit_permission_edit(&preview, &confirmation, &draft)
-                .unwrap();
-            assert_eq!(manager.structured_rule_inventory().unwrap().len(), 1);
-            match target {
-                PlanTarget::Local(path) => {
-                    assert_eq!(PlanFile::new(path).unwrap().read().unwrap(), PLAN_CONTENT)
-                }
-                PlanTarget::Remote(reference) => {
-                    let runtime = fixture.runtime();
-                    let store = runtime.local_documents.as_ref().unwrap();
-                    assert!(
-                        store
-                            .read(
-                                store.project_key(),
-                                runtime.session_id.as_ref().map(SessionRef::as_str),
-                                &LocalDocumentRef::Plan(reference)
-                            )
-                            .unwrap()
-                            .content
-                            .is_empty()
-                    );
-                }
-            }
         }
+        let confirmation = preview.confirm(preview.requirements()).unwrap();
+        manager
+            .commit_permission_edit(&preview, &confirmation, &draft)
+            .unwrap();
+        assert_eq!(manager.structured_rule_inventory().unwrap().len(), 1);
+        let PlanTarget::Local(path) = target;
+        assert_eq!(PlanFile::new(path).unwrap().read().unwrap(), PLAN_CONTENT);
     }
 
     #[test_case(InvalidPlanAuthority::Mode; "outside_committed_plan")]
-    #[test_case(InvalidPlanAuthority::Session; "different_session")]
-    #[test_case(InvalidPlanAuthority::Store; "missing_document_store")]
     #[test_case(InvalidPlanAuthority::Disabled; "profile_disabled_plan")]
     #[test_case(InvalidPlanAuthority::ReadOnly; "strict_read_only_plan")]
     #[test_case(InvalidPlanAuthority::Audience; "subagent_plan")]
     fn native_plan_editor_rejects_invalid_authority(invalid: InvalidPlanAuthority) {
-        let fixture = Fixture::plan(true);
+        let fixture = Fixture::plan();
         let mut runtime = fixture.runtime();
         match invalid {
             InvalidPlanAuthority::Mode => runtime.mode = AgentMode::Build,
-            InvalidPlanAuthority::Session => runtime.session_id = Some(SessionRef::generate()),
-            InvalidPlanAuthority::Store => runtime.local_documents = None,
             InvalidPlanAuthority::Disabled => {
                 runtime.tool_filter = ToolFilter::AllExcept(vec![plan::NAME.into()])
             }
@@ -1210,10 +1090,9 @@ mod tests {
         assert!(lease.active_plan_target(authority).is_err());
     }
 
-    #[test_case(false; "local")]
-    #[test_case(true; "remote")]
-    fn native_plan_editor_accepts_a_build_binding(remote: bool) {
-        let fixture = Fixture::plan(remote);
+    #[test]
+    fn native_plan_editor_accepts_a_build_binding() {
+        let fixture = Fixture::plan();
         let mut runtime = fixture.runtime();
         runtime.plan = runtime.mode.plan_target();
         runtime.mode = AgentMode::Build;

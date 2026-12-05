@@ -4,16 +4,13 @@
 //! opening the explorer in a monorepo costs one `readdir` rather than a walk of
 //! the whole checkout.
 
-#[cfg(test)]
-use std::cell::Cell;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use caudra_workspace::{ResourceKind, WorkspacePath};
 use ignore::{DirEntry, WalkBuilder};
 use serde::{Deserialize, Serialize};
 
-use super::backend::{ResourceEntry, WorkbenchPath};
+use super::backend::WorkbenchPath;
 
 pub(crate) const GIT_DIR: &str = ".git";
 /// What joins the names of folders drawn on one row. A label rather than a
@@ -69,7 +66,6 @@ impl GitMark {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Row {
     pub path: WorkbenchPath,
-    pub resource: Option<ResourceEntry>,
     pub name: String,
     pub depth: usize,
     pub kind: EntryKind,
@@ -107,7 +103,6 @@ pub struct HostMount {
 #[derive(Debug)]
 struct Node {
     path: WorkbenchPath,
-    resource: Option<ResourceEntry>,
     name: String,
     kind: EntryKind,
     ignored: bool,
@@ -118,12 +113,6 @@ struct Node {
 enum Source {
     /// The entries of one directory, read from disk as folders open.
     Local(PathBuf),
-    /// A workspace that streams its entries in through `update_remote`, so
-    /// nothing is ever read.
-    Remote {
-        root: WorkbenchPath,
-        index: RemoteTree,
-    },
     /// One labelled row per directory, each read from disk like a local root.
     /// There is no common root, so nothing above the mounts is ever read.
     Mounts(Vec<HostMount>),
@@ -133,7 +122,7 @@ impl Source {
     fn mounts(&self) -> &[HostMount] {
         match self {
             Self::Mounts(mounts) => mounts,
-            Self::Local(_) | Self::Remote { .. } => &[],
+            Self::Local(_) => &[],
         }
     }
 }
@@ -175,17 +164,6 @@ impl Tree {
         tree
     }
 
-    pub fn remote(root: WorkbenchPath, show_hidden: bool) -> Self {
-        Self {
-            source: Source::Remote {
-                root,
-                index: RemoteTree::default(),
-            },
-            show_hidden,
-            ..Self::default()
-        }
-    }
-
     /// The directories outside the project that the explorer shows beside
     /// it, in the order given.
     pub fn mounts(mounts: Vec<HostMount>, show_hidden: bool) -> Self {
@@ -196,47 +174,6 @@ impl Tree {
         };
         tree.reload();
         tree
-    }
-
-    pub fn update_remote(&mut self, entries: &[ResourceEntry], removed: &[WorkbenchPath]) {
-        let selected = self.selected().map(|row| row.path.clone());
-        let Source::Remote { root, index } = &mut self.source else {
-            return;
-        };
-        let visible_change = entries
-            .iter()
-            .map(|entry| &entry.path)
-            .chain(removed)
-            .any(|path| {
-                path.parent()
-                    .is_some_and(|parent| parent == *root || self.expanded.contains(&parent))
-            });
-        for path in removed {
-            index.remove(path);
-            self.expanded.remove(path);
-        }
-        for entry in entries {
-            index.insert(entry.clone());
-            if entry.kind != ResourceKind::Directory {
-                self.expanded.remove(&entry.path);
-            }
-        }
-        if !visible_change {
-            return;
-        }
-        self.rebuild_rows();
-        if let Some(path) = selected {
-            self.restore_selection(&path);
-        }
-    }
-
-    pub fn set_remote_root(&mut self, root: &WorkbenchPath) {
-        if let Source::Remote { root: current, .. } = &mut self.source
-            && current != root
-        {
-            *current = root.clone();
-            self.rebuild_rows();
-        }
     }
 
     /// Swaps in another set of mounts, keeping open folders open and the
@@ -256,10 +193,10 @@ impl Tree {
         self.source.mounts()
     }
 
-    /// The folders of this machine whose entries are listed right now, which
-    /// are the ones a watch has to cover for the rows to stay true.
+    /// The folders whose entries are listed right now, which are the ones a
+    /// watch has to cover for the rows to stay true.
     pub fn open_dirs(&self) -> impl Iterator<Item = &Path> {
-        self.expanded.iter().filter_map(WorkbenchPath::local)
+        self.expanded.iter().map(WorkbenchPath::as_path)
     }
 
     /// The mount `path` is listed under. Mounts may nest, and a path belongs
@@ -272,32 +209,28 @@ impl Tree {
     }
 
     pub fn is_mount_root(&self, path: &WorkbenchPath) -> bool {
-        path.local()
-            .is_some_and(|path| self.mount_list().iter().any(|mount| mount.root == path))
+        self.mount_list()
+            .iter()
+            .any(|mount| mount.root == path.as_path())
     }
 
     /// Whether a store owns `path`. Any managed mount holding it counts, not
     /// only the nearest: a store owns everything under its directory, however
     /// the explorer happens to list it.
     pub fn is_managed(&self, path: &WorkbenchPath) -> bool {
-        path.local().is_some_and(|path| {
-            self.mount_list()
-                .iter()
-                .any(|mount| mount.managed && path.starts_with(&mount.root))
-        })
+        self.mount_list()
+            .iter()
+            .any(|mount| mount.managed && path.as_path().starts_with(&mount.root))
     }
 
     /// Whether `path` lies where `reveal_workbench_path` can reach: under the
     /// root, or under one of the mounts. Decided from the path alone, so it
     /// costs no disk access.
     pub fn contains(&self, path: &WorkbenchPath) -> bool {
-        match (&self.source, path) {
-            (Source::Local(root), WorkbenchPath::Local(path)) => {
-                !root.as_os_str().is_empty() && path.starts_with(root)
-            }
-            (Source::Remote { root, .. }, path) => path.starts_with(root),
-            (Source::Mounts(_), WorkbenchPath::Local(path)) => self.mount_of(path).is_some(),
-            (Source::Local(_) | Source::Mounts(_), WorkbenchPath::Remote(_)) => false,
+        let path = path.as_path();
+        match &self.source {
+            Source::Local(root) => !root.as_os_str().is_empty() && path.starts_with(root),
+            Source::Mounts(_) => self.mount_of(path).is_some(),
         }
     }
 
@@ -330,13 +263,11 @@ impl Tree {
     pub fn reload(&mut self) {
         let nodes = match &self.source {
             Source::Local(root) => read_dir(root, self.show_hidden, &[]),
-            Source::Remote { .. } => return,
             Source::Mounts(mounts) => mounts
                 .iter()
                 .filter(|mount| mount.root.is_dir())
                 .map(|mount| Node {
-                    path: WorkbenchPath::Local(mount.root.clone()),
-                    resource: None,
+                    path: WorkbenchPath(mount.root.clone()),
                     name: mount.label.clone(),
                     kind: EntryKind::Directory,
                     ignored: false,
@@ -347,7 +278,7 @@ impl Tree {
         let selected = self.selected().map(|row| row.path.clone());
         self.nodes = nodes;
         let mut expanded: Vec<WorkbenchPath> = self.expanded.iter().cloned().collect();
-        expanded.sort_by_key(|path| path.local().map(|path| path.components().count()));
+        expanded.sort_by_key(|path| path.as_path().components().count());
         for path in expanded {
             self.load_children(&path);
         }
@@ -386,7 +317,7 @@ impl Tree {
     /// Expands every ancestor of `path` and lands the cursor on it.
     #[cfg(debug_assertions)]
     pub fn reveal(&mut self, path: &Path) {
-        self.reveal_workbench_path(&WorkbenchPath::Local(path.to_path_buf()));
+        self.reveal_workbench_path(&WorkbenchPath(path.to_path_buf()));
     }
 
     /// A mount tree reveals through the mount nearest to `path`, opening its
@@ -408,47 +339,15 @@ impl Tree {
     /// first, or `None` when it is out of reach. A mount's own row is one of
     /// them, where a root is not: a root is never listed, only what it holds.
     fn folders_above(&self, path: &WorkbenchPath) -> Option<Vec<WorkbenchPath>> {
-        match (path, &self.source) {
-            (WorkbenchPath::Local(target), Source::Local(root)) => target
+        let target = path.as_path();
+        match &self.source {
+            Source::Local(root) => target
                 .starts_with(root)
                 .then(|| local_folders_above(target, root, false)),
-            (WorkbenchPath::Local(target), Source::Mounts(_)) => self
+            Source::Mounts(_) => self
                 .mount_of(target)
                 .map(|mount| local_folders_above(target, &mount.root, true)),
-            (
-                WorkbenchPath::Remote(target),
-                Source::Remote {
-                    root: WorkbenchPath::Remote(root),
-                    ..
-                },
-            ) => {
-                let relative = if root.is_root() {
-                    target.as_str()
-                } else {
-                    target
-                        .as_str()
-                        .strip_prefix(root.as_str())?
-                        .strip_prefix('/')?
-                };
-                let mut current = WorkbenchPath::Remote(root.clone());
-                let mut folders = Vec::new();
-                for name in relative.split('/') {
-                    current = current.join(name).ok()?;
-                    if &current != path {
-                        folders.push(current.clone());
-                    }
-                }
-                Some(folders)
-            }
-            _ => None,
         }
-    }
-
-    pub fn resource(&self, path: &WorkbenchPath) -> Option<&ResourceEntry> {
-        if let Source::Remote { index, .. } = &self.source {
-            return index.entries.get(path);
-        }
-        find_node(&self.nodes, path)?.resource.as_ref()
     }
 
     /// Expands or collapses a directory. Reports whether anything moved, so a
@@ -512,28 +411,7 @@ impl Tree {
         under: &dyn Fn(&Path) -> Option<GitMark>,
     ) {
         for row in &mut self.rows {
-            let Some(path) = row.path.local() else {
-                row.git = None;
-                continue;
-            };
-            row.git = match (row.is_dir(), row.expanded) {
-                (true, true) => None,
-                (true, false) => under(path),
-                (false, _) => marks(path),
-            };
-        }
-    }
-
-    pub fn apply_remote_git(
-        &mut self,
-        marks: &dyn Fn(&WorkspacePath) -> Option<GitMark>,
-        under: &dyn Fn(&WorkspacePath) -> Option<GitMark>,
-    ) {
-        for row in &mut self.rows {
-            let Some(path) = row.path.remote() else {
-                row.git = None;
-                continue;
-            };
+            let path = row.path.as_path();
             row.git = match (row.is_dir(), row.expanded) {
                 (true, true) => None,
                 (true, false) => under(path),
@@ -544,7 +422,7 @@ impl Tree {
 
     pub fn set_agent_touched(&mut self, touched: &HashSet<PathBuf>) {
         for row in &mut self.rows {
-            row.agent_touched = row.path.local().is_some_and(|path| touched.contains(path));
+            row.agent_touched = touched.contains(row.path.as_path());
         }
     }
 
@@ -603,26 +481,22 @@ impl Tree {
     }
 
     fn load_children(&mut self, path: &WorkbenchPath) {
-        let Some(local_path) = path.local() else {
-            return;
-        };
         let Some(node) = find_node_mut(&mut self.nodes, path) else {
             return;
         };
         if node.kind != EntryKind::Directory || node.children.is_some() {
             return;
         }
-        node.children = Some(read_dir(local_path, self.show_hidden, self.source.mounts()));
+        node.children = Some(read_dir(
+            path.as_path(),
+            self.show_hidden,
+            self.source.mounts(),
+        ));
     }
 
     fn rebuild_rows(&mut self) {
         let mut rows = Vec::with_capacity(self.rows.len().max(16));
-        match &self.source {
-            Source::Remote { root, index } => index.flatten(root, 0, &self.expanded, &mut rows),
-            Source::Local(_) | Source::Mounts(_) => {
-                flatten(&self.nodes, 0, false, &self.expanded, &mut rows);
-            }
-        }
+        flatten(&self.nodes, 0, false, &self.expanded, &mut rows);
         self.rows = rows;
         self.selected = self.selected.min(self.rows.len().saturating_sub(1));
     }
@@ -643,7 +517,6 @@ fn flatten(
         let ignored = ignored || node.ignored;
         out.push(Row {
             path: node.path.clone(),
-            resource: node.resource.clone(),
             name: node.name.clone(),
             depth,
             kind: node.kind,
@@ -673,21 +546,6 @@ fn find_node_mut<'a>(nodes: &'a mut [Node], path: &WorkbenchPath) -> Option<&'a 
     None
 }
 
-fn find_node<'a>(nodes: &'a [Node], path: &WorkbenchPath) -> Option<&'a Node> {
-    for node in nodes {
-        if &node.path == path {
-            return Some(node);
-        }
-        if path.starts_with(&node.path)
-            && let Some(children) = node.children.as_ref()
-            && let Some(found) = find_node(children, path)
-        {
-            return Some(found);
-        }
-    }
-    None
-}
-
 /// Every folder from `base` down to the one holding `target`, outermost first.
 /// `base` itself is left out unless it is `listed`, as a mount's row is.
 fn local_folders_above(target: &Path, base: &Path, listed: bool) -> Vec<WorkbenchPath> {
@@ -695,7 +553,7 @@ fn local_folders_above(target: &Path, base: &Path, listed: bool) -> Vec<Workbenc
         .ancestors()
         .skip(1)
         .take_while(|folder| folder.starts_with(base) && (listed || *folder != base))
-        .map(|folder| WorkbenchPath::Local(folder.to_path_buf()))
+        .map(|folder| WorkbenchPath(folder.to_path_buf()))
         .collect();
     folders.reverse();
     folders
@@ -731,8 +589,7 @@ fn walk(
 fn node_of(entry: &DirEntry, ignored: bool) -> Node {
     Node {
         ignored,
-        path: WorkbenchPath::Local(entry.path().to_path_buf()),
-        resource: None,
+        path: WorkbenchPath(entry.path().to_path_buf()),
         name: entry.file_name().to_string_lossy().into_owned(),
         kind: match entry.file_type().is_some_and(|kind| kind.is_dir()) {
             true => EntryKind::Directory,
@@ -750,10 +607,7 @@ fn compact(node: Node, show_hidden: bool, mounts: &[HostMount]) -> Node {
     if node.kind != EntryKind::Directory {
         return node;
     }
-    let Some(path) = node.path.local() else {
-        return node;
-    };
-    let Some(only) = only_child(path, show_hidden, mounts) else {
+    let Some(only) = only_child(node.path.as_path(), show_hidden, mounts) else {
         return node;
     };
     if only.kind != EntryKind::Directory {
@@ -833,100 +687,9 @@ fn drop_guard_locks(nodes: &mut Vec<Node>) {
     nodes.retain(|_| keep.next().unwrap_or(true));
 }
 
-type RemoteKey = (bool, String, String);
-
-#[derive(Default)]
-struct RemoteTree {
-    entries: HashMap<WorkbenchPath, ResourceEntry>,
-    children: HashMap<WorkbenchPath, BTreeMap<RemoteKey, WorkbenchPath>>,
-    #[cfg(test)]
-    updates: usize,
-    #[cfg(test)]
-    visits: Cell<usize>,
-}
-
-impl RemoteTree {
-    fn key(entry: &ResourceEntry) -> RemoteKey {
-        let name = entry.path.file_name();
-        (
-            entry.kind != ResourceKind::Directory,
-            name.to_lowercase(),
-            name,
-        )
-    }
-
-    fn remove(&mut self, path: &WorkbenchPath) {
-        let Some(entry) = self.entries.remove(path) else {
-            return;
-        };
-        if let Some(parent) = path.parent()
-            && let Some(children) = self.children.get_mut(&parent)
-        {
-            children.remove(&Self::key(&entry));
-            if children.is_empty() {
-                self.children.remove(&parent);
-            }
-        }
-    }
-
-    fn insert(&mut self, entry: ResourceEntry) {
-        #[cfg(test)]
-        {
-            self.updates += 1;
-        }
-        self.remove(&entry.path);
-        if let Some(parent) = entry.path.parent() {
-            self.children
-                .entry(parent)
-                .or_default()
-                .insert(Self::key(&entry), entry.path.clone());
-        }
-        self.entries.insert(entry.path.clone(), entry);
-    }
-
-    fn flatten(
-        &self,
-        parent: &WorkbenchPath,
-        depth: usize,
-        expanded: &HashSet<WorkbenchPath>,
-        rows: &mut Vec<Row>,
-    ) {
-        let Some(children) = self.children.get(parent) else {
-            return;
-        };
-        for ((file, _, name), path) in children {
-            #[cfg(test)]
-            self.visits.set(self.visits.get() + 1);
-            let Some(entry) = self.entries.get(path) else {
-                continue;
-            };
-            let is_expanded = !file && expanded.contains(path);
-            rows.push(Row {
-                path: path.clone(),
-                resource: Some(entry.clone()),
-                name: name.clone(),
-                depth,
-                kind: if *file {
-                    EntryKind::File
-                } else {
-                    EntryKind::Directory
-                },
-                expanded: is_expanded,
-                git: None,
-                agent_touched: false,
-                ignored: false,
-            });
-            if is_expanded {
-                self.flatten(path, depth + 1, expanded, rows);
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{EntryKind, GitMark, HostMount, RemoteTree, Row, Source, Tree};
-    use super::{ResourceEntry, ResourceKind, WorkbenchPath, WorkspacePath};
+    use super::{EntryKind, GitMark, HostMount, Row, Tree, WorkbenchPath};
     use std::collections::HashSet;
     use std::fs;
     use std::path::Path;
@@ -949,10 +712,6 @@ mod tests {
     const CHAIN_GREEDY: &str = "a folder with more than one way on must keep its own row";
     const CURSOR_ADRIFT: &str = "the cursor must ride up to the folder that held its row";
     const LETTER_TIED: &str = "two marks would be indistinguishable";
-    const REMOTE_DIRECTORIES: usize = 128;
-    const REMOTE_CHILDREN: usize = 16;
-    const REMOTE_PAGE: usize = 32;
-    const REMOTE_LINEAR: &str = "remote indexing must touch only changed entries and visible rows";
     const SCROLL_ROWS: usize = 12;
     const SCROLL_VIEWPORT: usize = 3;
     const MANUAL_SCROLL: usize = 5;
@@ -1015,85 +774,17 @@ mod tests {
         tmp
     }
 
-    #[test_case(false; "directories_first")]
-    #[test_case(true; "children_first")]
-    fn remote_parent_index_installs_many_pages_without_recursive_rebuilds(children_first: bool) {
-        let root = WorkbenchPath::Remote(WorkspacePath::root());
-        let mut tree = Tree::remote(root, false);
-        let entry = |path: String, kind| ResourceEntry {
-            path: WorkbenchPath::Remote(WorkspacePath::new(path).unwrap()),
-            resource_id: None,
-            revision: None,
-            kind,
-            size_bytes: None,
-        };
-        let directories = (0..REMOTE_DIRECTORIES)
-            .map(|index| entry(format!("dir-{index}"), ResourceKind::Directory))
-            .collect::<Vec<_>>();
-        let children = (0..REMOTE_DIRECTORIES)
-            .flat_map(|dir| {
-                (0..REMOTE_CHILDREN)
-                    .map(move |child| entry(format!("dir-{dir}/file-{child}"), ResourceKind::File))
-            })
-            .collect::<Vec<_>>();
-        if !children_first {
-            tree.update_remote(&directories, &[]);
-        }
-        for page in children.chunks(REMOTE_PAGE) {
-            tree.update_remote(page, &[]);
-        }
-        if children_first {
-            tree.update_remote(&directories, &[]);
-        }
-        let remote = remote_index(&tree).unwrap();
-        assert_eq!(
-            remote.updates,
-            directories.len() + children.len(),
-            "{REMOTE_LINEAR}"
-        );
-        assert_eq!(remote.visits.get(), directories.len(), "{REMOTE_LINEAR}");
-        assert_eq!(remote.children.len(), REMOTE_DIRECTORIES + 1);
-        assert_eq!(tree.rows().len(), REMOTE_DIRECTORIES);
-        let selected = children.last().unwrap();
-        tree.reveal_workbench_path(&selected.path);
-        assert_eq!(tree.selected().unwrap().path, selected.path);
-        assert_eq!(tree.rows().len(), REMOTE_DIRECTORIES + REMOTE_CHILDREN);
-        let before = remote_index(&tree).unwrap().updates;
-        tree.update_remote(&[], std::slice::from_ref(&selected.path));
-        assert!(tree.resource(&selected.path).is_none());
-        assert_eq!(
-            remote_index(&tree).unwrap().updates,
-            before,
-            "{REMOTE_LINEAR}"
-        );
-    }
-
-    fn remote_index(tree: &Tree) -> Option<&RemoteTree> {
-        match &tree.source {
-            Source::Remote { index, .. } => Some(index),
-            Source::Local(_) | Source::Mounts(_) => None,
-        }
-    }
-
     fn names(tree: &Tree) -> Vec<String> {
         tree.rows().iter().map(|row| row.name.clone()).collect()
     }
 
-    fn scrolling_tree() -> Tree {
-        let mut tree = Tree::remote(WorkbenchPath::Remote(WorkspacePath::root()), false);
-        let entries = (0..SCROLL_ROWS)
-            .map(|index| ResourceEntry {
-                path: WorkbenchPath::Remote(
-                    WorkspacePath::new(format!("file-{index:02}")).unwrap(),
-                ),
-                resource_id: None,
-                revision: None,
-                kind: ResourceKind::File,
-                size_bytes: None,
-            })
-            .collect::<Vec<_>>();
-        tree.update_remote(&entries, &[]);
-        tree
+    fn scrolling_tree() -> (TempDir, Tree) {
+        let tmp = TempDir::new().unwrap();
+        for index in 0..SCROLL_ROWS {
+            fs::write(tmp.path().join(format!("file-{index:02}")), "").unwrap();
+        }
+        let tree = Tree::new(tmp.path(), false);
+        (tmp, tree)
     }
 
     #[test_case(false, SCROLL_VIEWPORT; "wheel")]
@@ -1101,7 +792,7 @@ mod tests {
     #[test_case(false, 0; "wheel_without_viewport")]
     #[test_case(true, 0; "bar_without_viewport")]
     fn manual_scroll_survives_redraws(bar: bool, viewport: usize) {
-        let mut tree = scrolling_tree();
+        let (_tmp, mut tree) = scrolling_tree();
         tree.select_first();
         if bar {
             tree.set_scroll(MANUAL_SCROLL, viewport);
@@ -1123,7 +814,7 @@ mod tests {
     #[test_case(Tree::collapse_or_parent, false; "parent_at_root")]
     #[test_case(Tree::collapse_all, false; "already_folded")]
     fn boundary_navigation_follows_once(action: fn(&mut Tree), last: bool) {
-        let mut tree = scrolling_tree();
+        let (_tmp, mut tree) = scrolling_tree();
         if last {
             tree.select_last();
         }
@@ -1144,47 +835,13 @@ mod tests {
     #[test_case(1; "single_row")]
     #[test_case(SCROLL_VIEWPORT; "several_rows")]
     fn zero_viewport_retains_navigation(viewport: usize) {
-        let mut tree = scrolling_tree();
+        let (_tmp, mut tree) = scrolling_tree();
         tree.select_last();
         tree.clamp_scroll(0);
         tree.clamp_scroll(0);
         assert_eq!(tree.scroll(), 0, "{FOLLOW_WRONG}");
         tree.clamp_scroll(viewport);
         assert_eq!(tree.scroll(), SCROLL_ROWS - viewport, "{FOLLOW_WRONG}");
-    }
-
-    #[test_case(0; "hidden")]
-    #[test_case(SCROLL_VIEWPORT - 1; "partly_visible")]
-    #[test_case(SCROLL_VIEWPORT; "visible")]
-    fn remote_removal_bounds_manual_scroll_without_following(viewport: usize) {
-        let mut tree = scrolling_tree();
-        tree.set_scroll(MANUAL_SCROLL, SCROLL_VIEWPORT);
-        let removed = tree.rows()[SCROLL_VIEWPORT..]
-            .iter()
-            .map(|row| row.path.clone())
-            .collect::<Vec<_>>();
-        tree.update_remote(&[], &removed);
-        tree.clamp_scroll(viewport);
-        assert_eq!(tree.scroll(), SCROLL_VIEWPORT - viewport, "{SCROLL_WRONG}");
-        assert_eq!(tree.selected_index(), 0, "{CURSOR_ADRIFT}");
-    }
-
-    #[test_case(false; "metadata_update")]
-    #[test_case(true; "insertion_before_selection")]
-    fn remote_updates_preserve_manual_scroll(insert: bool) {
-        let mut tree = scrolling_tree();
-        let selected = tree.selected().unwrap().path.clone();
-        let mut entry = tree.selected().unwrap().resource.clone().unwrap();
-        if insert {
-            entry.path = WorkbenchPath::Remote(WorkspacePath::new("before-files").unwrap());
-        }
-        tree.set_scroll(MANUAL_SCROLL, SCROLL_VIEWPORT);
-        tree.update_remote(&[entry], &[]);
-        tree.clamp_scroll(SCROLL_VIEWPORT);
-        assert_eq!(tree.scroll(), MANUAL_SCROLL, "{SCROLL_WRONG}");
-        assert_eq!(tree.selected().unwrap().path, selected, "{CURSOR_ADRIFT}");
-        tree.clamp_scroll(tree.rows().len() - 1);
-        assert_eq!(tree.scroll(), 1, "{SCROLL_WRONG}");
     }
 
     #[test_case(false; "unchanged")]
@@ -1328,7 +985,7 @@ mod tests {
         tree.reveal(&deep);
 
         assert_eq!(
-            tree.selected().and_then(|row| row.path.local()),
+            tree.selected().map(|row| row.path.as_path()),
             Some(deep.as_path()),
             "{REVEALED}"
         );
@@ -1550,7 +1207,7 @@ mod tests {
     }
 
     fn selected_path(tree: &Tree) -> Option<&Path> {
-        tree.selected().and_then(|row| row.path.local())
+        tree.selected().map(|row| row.path.as_path())
     }
 
     #[test]
@@ -1682,7 +1339,7 @@ mod tests {
         assert_eq!(
             tree.rows()
                 .iter()
-                .filter(|row| row.path.local() == Some(target.as_path()))
+                .filter(|row| row.path.as_path() == target.as_path())
                 .count(),
             1,
             "{LISTED_TWICE}"
@@ -1724,7 +1381,7 @@ mod tests {
         let tmp = host_fixture();
         let tree = Tree::mounts(host_mounts(tmp.path()), false);
         let path = tmp.path().join(relative);
-        let workbench_path = WorkbenchPath::Local(path.clone());
+        let workbench_path = WorkbenchPath(path.clone());
 
         assert_eq!(
             tree.mount_of(&path).map(|mount| mount.label.as_str()),
@@ -1757,14 +1414,8 @@ mod tests {
 
         assert!(tree.mount_list().is_empty(), "{NOT_A_MOUNT_TREE}");
         assert!(tree.mount_of(&inside).is_none(), "{NOT_A_MOUNT_TREE}");
-        assert!(
-            tree.contains(&WorkbenchPath::Local(inside)),
-            "{NOT_A_MOUNT_TREE}"
-        );
-        assert!(
-            !tree.contains(&WorkbenchPath::Local(beside)),
-            "{NOT_A_MOUNT_TREE}"
-        );
+        assert!(tree.contains(&WorkbenchPath(inside)), "{NOT_A_MOUNT_TREE}");
+        assert!(!tree.contains(&WorkbenchPath(beside)), "{NOT_A_MOUNT_TREE}");
     }
 
     #[test_case(false; "same_mounts")]

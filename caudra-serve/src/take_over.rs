@@ -397,7 +397,7 @@ async fn hand_over(
         return Err(past_deadline);
     }
     let cwd = match directories.read(session).await {
-        Ok(Some(stored)) => stored.cwd,
+        Ok(Some(cwd)) => cwd,
         Ok(None) => return Err(TakeOverRefusal::Unknown),
         Err(Unsettled::Moving) => return Err(TakeOverRefusal::StillMoving),
         Err(Unsettled::Read(error)) => return Err(TakeOverRefusal::Directory(error)),

@@ -70,7 +70,6 @@ pub mod prefs;
 pub mod private_file;
 pub mod projects;
 pub mod prompt_stash;
-pub mod remote_operation_journal;
 pub mod retention;
 #[path = "sessions/script_runs.rs"]
 pub mod script_runs;
@@ -339,8 +338,6 @@ pub enum StorageError {
     Json(#[from] serde_json::Error),
     #[error("invalid provider authentication: {0}")]
     InvalidProviderAuth(String),
-    #[error("invalid Workcell credential: {0}")]
-    InvalidWorkcellCredential(String),
     #[error("invalid secret: {0}")]
     InvalidSecret(String),
     #[error("invalid integrations file: {0}")]

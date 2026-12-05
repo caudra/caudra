@@ -153,7 +153,7 @@ export type Result =
   | (Over & { type: "ChildPageRead"; sessionId: string; subagentId: string; read: PageRead; page: TranscriptPage })
   | (Over & { type: "ChildPageFailed"; sessionId: string; subagentId: string; error: Failure })
   | (Over & { type: "TasksListed"; sessionId: string; tasks: readonly Task[] })
-  | { type: "ReopenPlaced"; sessionId: string; cwd: string | null }
+  | { type: "ReopenPlaced"; sessionId: string; cwd: string }
   | { type: "ReopenFailed"; sessionId: string; error: Failure }
 
 export type Msg = Intent | SocketMsg | Inbound | Result

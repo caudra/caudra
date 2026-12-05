@@ -477,17 +477,6 @@ fn same_controls(left: &PeerDescriptor, right: &PeerDescriptor) -> bool {
         && left.blocked == right.blocked
 }
 
-/// Whether the session lists what it does. One on a remote workspace, by its
-/// own binding or its TUI's, lists nothing.
-fn lists_status(app: &App) -> bool {
-    app.workspace_session.is_none()
-        && app
-            .state
-            .session
-            .workspace_binding()
-            .is_none_or(|binding| binding.is_local())
-}
-
 /// What `app`'s session tells the other processes it does: `state`, its
 /// running subagents and `shells`, and the list its main agent committed,
 /// never a subagent's.
@@ -727,7 +716,7 @@ impl SessionRuntime {
     /// Tells the peer host what the session does, under its current id: a
     /// new id lists anew, so a session left behind is no longer listed.
     fn report_presence(&mut self, host: &PeerHost) {
-        if self.lease.is_private() || !lists_status(&self.app) {
+        if self.lease.is_private() {
             self.presence = None;
             return;
         }
@@ -2029,14 +2018,14 @@ impl SessionRuntime {
     }
 
     /// Where this tab moves when it leaves `root`: its counterpart under
-    /// `destination`, the main checkout, while that is a directory and the
-    /// tab works locally.
+    /// `destination`, the main checkout, while that is a directory.
     fn moving_to(&self, root: &Path, destination: Option<&Path>) -> Option<PathBuf> {
         let destination = destination.filter(|destination| destination.is_dir())?;
-        self.app
-            .workspace_session
-            .is_none()
-            .then(|| counterpart(Path::new(&self.app.state.session.cwd), root, destination))
+        Some(counterpart(
+            Path::new(&self.app.state.session.cwd),
+            root,
+            destination,
+        ))
     }
 
     /// Waits until the tab moving out is held still, which the next pass of [`vacate_tabs`]
@@ -2485,7 +2474,6 @@ fn answer_once_stored(request: ReleaseRequest, free: Task<()>, ctx: &SpawnCtx) {
 #[cfg(test)]
 mod tests {
     use std::future::pending;
-    use std::sync::Arc;
     use std::time::{Duration, Instant};
 
     use caudra_config::InboundPolicy;
@@ -2500,22 +2488,19 @@ mod tests {
         JOINED, LOAD_STOPPED, Load, MEMBER_MARK, MEMBERS_LEGEND, MISSING_GROUPS, NO_GROUPS,
         NO_OWNED_WORK, NO_TOPICS, NON_MEMBER_MARK, OWNED_WORK, RETRY_REPEATS, SKIPPED_HELD,
         SKIPPED_SCRIPTS, SKIPS, SubscriptionRequest, TOPICS_LABEL, WORK_INDENT, departure,
-        ensure_load, groups_overview, joined_notice, lists_status, managed_line, peer_blocked,
-        peer_status, poll_due, poll_load, subscription_request, subscriptions_summary,
+        ensure_load, groups_overview, joined_notice, managed_line, peer_blocked, peer_status,
+        poll_due, poll_load, subscription_request, subscriptions_summary,
     };
     use caudra_agent::types::{TodoItem, TodoPriority, TodoStatus, ToolOutput};
     use caudra_terminal_host::status::PaneState;
 
-    use crate::AppSession;
     use crate::app::App;
-    use crate::app::tests::{remote_binding, test_app};
+    use crate::app::tests::test_app;
     use crate::chat::tests::{subagent_chat, tool_done};
     use crate::components::peer_manager::{HISTORY_POLL, SubscriptionChange};
     use crate::components::{ExitRequest, Status};
 
     const ERROR: &str = "The model request failed";
-    const MODEL: &str = "test";
-    const CWD: &str = ".";
     const GENERATION: u64 = 7;
     const SUBSCRIBED: &str = "ci.*";
     const ADDED: &str = "deploy.**";
@@ -2671,17 +2656,6 @@ mod tests {
                 _task: smol::spawn(pending()),
             }),
         )
-    }
-
-    #[test_case(false, true; "local")]
-    #[test_case(true, false; "remote_workspace")]
-    fn only_sessions_on_a_remote_workspace_list_nothing(remote: bool, expected: bool) {
-        let mut app = test_app();
-        if remote {
-            app.state.session =
-                Arc::new(AppSession::new_with_workspace(MODEL, CWD, remote_binding()));
-        }
-        assert_eq!(lists_status(&app), expected);
     }
 
     fn todo_list(content: &str) -> ToolOutput {

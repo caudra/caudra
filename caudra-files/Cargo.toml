@@ -9,10 +9,8 @@ repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-async-trait.workspace = true
 caudra-diff.workspace = true
 caudra-engine.workspace = true
-caudra-workspace.workspace = true
 flume.workspace = true
 gix.workspace = true
 globset.workspace = true
@@ -25,7 +23,6 @@ notify.workspace = true
 nucleo.workspace = true
 serde.workspace = true
 sha2.workspace = true
-smol.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
 tracing.workspace = true

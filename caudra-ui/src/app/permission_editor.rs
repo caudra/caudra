@@ -1,6 +1,5 @@
 use arc_swap::ArcSwap;
 use std::path::{Path, PathBuf};
-use std::ptr;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
@@ -31,7 +30,6 @@ use caudra_storage::permission_state::mutation::{
 };
 use caudra_storage::sessions::SessionDatabase;
 use caudra_workbench::Workbench;
-use caudra_workspace::WorkspaceSession;
 use flume::{Receiver, TryRecvError};
 
 use crate::components::Overlay;
@@ -60,8 +58,6 @@ pub(super) const LOCAL_SOURCE_NOTICE: &str =
     "LOCAL policy source · Save changes text only; reload and fresh trust are separate";
 const LOCAL_SOURCE_BUSY: &str =
     "Save or discard local source edits and wait for pending operations before returning";
-const PERMISSION_EDITOR_DISCONNECTED: &str =
-    "Permission editing requires a connected, verified workspace";
 
 pub(crate) struct SessionPermissionPublication {
     storage: StateDir,
@@ -356,7 +352,6 @@ struct PermissionAuthorityContext {
     project: PathBuf,
     mode: AgentMode,
     model: String,
-    workspace: Option<WorkspaceSession>,
     session: PermissionAuthoritySession,
     binding: PermissionAuthorityBinding,
 }
@@ -367,13 +362,11 @@ impl PermissionAuthorityContext {
         project: &Path,
         mode: &AgentMode,
         model: &Model,
-        workspace: &Option<WorkspaceSession>,
         session: &PermissionAuthoritySession,
     ) -> bool {
         self.project.as_path() == project
             && self.mode == *mode
             && self.model == model.spec()
-            && same_workspace(&self.workspace, workspace)
             && same_authority_session(&self.session, session)
     }
 
@@ -381,10 +374,8 @@ impl PermissionAuthorityContext {
         self.project == other.project
             && self.mode == other.mode
             && self.model == other.model
-            && self.binding.available == other.binding.available
             && self.binding.registry_revision == other.binding.registry_revision
             && same_tool_filter(&self.binding.tool_filter, &other.binding.tool_filter)
-            && same_workspace(&self.workspace, &other.workspace)
             && same_authority_session(&self.session, &other.session)
     }
 }
@@ -393,29 +384,7 @@ fn same_authority_session(
     left: &PermissionAuthoritySession,
     right: &PermissionAuthoritySession,
 ) -> bool {
-    left.id == right.id
-        && left.plan == right.plan
-        && match (&left.local_documents, &right.local_documents) {
-            (None, None) => true,
-            (Some(left), Some(right)) => Arc::ptr_eq(left, right),
-            _ => false,
-        }
-}
-
-fn same_workspace(left: &Option<WorkspaceSession>, right: &Option<WorkspaceSession>) -> bool {
-    match (left, right) {
-        (None, None) => true,
-        (Some(previous), Some(current)) => {
-            previous.binding() == current.binding()
-                && previous.cursor() == current.cursor()
-                && previous.workspace().capabilities() == current.workspace().capabilities()
-                && ptr::eq(
-                    previous.workspace().services(),
-                    current.workspace().services(),
-                )
-        }
-        _ => false,
-    }
+    left.id == right.id && left.plan == right.plan
 }
 
 fn same_tool_filter(left: &ToolFilter, right: &ToolFilter) -> bool {
@@ -499,7 +468,6 @@ impl App {
         let mode = self.execution_agent_mode();
         let model = self.permission_authority_model();
         let model_spec = model.spec();
-        let workspace = self.workspace_session.clone();
         let session = self.permission_authority_session();
         let profile = self
             .state
@@ -512,7 +480,6 @@ impl App {
                 project.clone(),
                 mode.clone(),
                 model,
-                workspace.clone(),
                 profile,
                 session.clone(),
             )?;
@@ -520,7 +487,6 @@ impl App {
                 project,
                 mode,
                 model: model_spec,
-                workspace,
                 session,
                 binding,
             })
@@ -551,7 +517,6 @@ impl App {
     fn permission_authority_session(&self) -> PermissionAuthoritySession {
         PermissionAuthoritySession {
             id: SessionRef::from(self.state.session.id),
-            local_documents: self.local_documents.clone(),
             plan: self.state.plan.target(),
         }
     }
@@ -573,7 +538,6 @@ impl App {
                     &self.permissions.project_cwd(),
                     &self.execution_agent_mode(),
                     &self.permission_authority_model(),
-                    &self.workspace_session,
                     &self.permission_authority_session(),
                 )
             })
@@ -696,7 +660,6 @@ impl App {
         let project = self.permissions.project_cwd();
         let mode = self.execution_agent_mode();
         let model = self.permission_authority_model();
-        let workspace = self.workspace_session.clone();
         let session = self.permission_authority_session();
         let profile = self
             .state
@@ -711,7 +674,6 @@ impl App {
                     project.clone(),
                     mode.clone(),
                     model,
-                    workspace.clone(),
                     profile,
                     session.clone(),
                 )?;
@@ -719,7 +681,6 @@ impl App {
                     project,
                     mode,
                     model: model_spec,
-                    workspace,
                     session,
                     binding,
                 };
@@ -736,11 +697,6 @@ impl App {
                         context,
                         reply,
                     });
-                }
-                if revision.is_some() && !authority.binding.available {
-                    return Err(PermissionEditError::Unavailable(
-                        PERMISSION_EDITOR_DISCONNECTED.into(),
-                    ));
                 }
             }
             work(manager)
@@ -1273,7 +1229,6 @@ impl App {
                         &self.permissions.project_cwd(),
                         &self.execution_agent_mode(),
                         &self.permission_authority_model(),
-                        &self.workspace_session,
                         &self.permission_authority_session(),
                     )
             }
@@ -1494,16 +1449,15 @@ fn answer_elsewhere(
 #[cfg(test)]
 pub(super) mod tests {
     use std::borrow::Cow;
-    use std::collections::{BTreeMap, BTreeSet};
-    use std::fs;
-    use std::path::Path;
+    use std::collections::BTreeSet;
+
+    use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
     use std::thread;
-    use std::time::Instant;
 
     use arc_swap::ArcSwap;
-    use async_trait::async_trait;
+
     use caudra_agent::AgentMode;
     use caudra_agent::permissions::editor::{
         ArgumentMode, ArgumentsDraft, AuthorityCatalog, EditableAuthorityDescriptor, IdentityDraft,
@@ -1513,56 +1467,39 @@ pub(super) mod tests {
     };
     use caudra_agent::permissions::{
         PermissionLifetime, PermissionManager, PermissionResourceAccess, PermissionResourceKind,
-        PermissionResourceSelector, PluginRuleStore, StructuredPermissionEffect,
-        VerifiedLocalSourceLocator,
+        PermissionResourceSelector, StructuredPermissionEffect,
     };
     use caudra_agent::tools::native::plan::PlanTarget;
     use caudra_agent::tools::registry::{
         ParseError, RegisteredTool, Tool, ToolEffect, ToolInvocation, ToolSource, TrustedToolSource,
     };
     use caudra_agent::tools::{DescriptionContext, ToolFilter};
-    use caudra_config::{Effect, PermissionRule, PermissionsConfig, ToolKey};
+    use caudra_config::PermissionsConfig;
     use caudra_storage::id::{OperationId as PermissionOperationId, SessionRef};
-    use caudra_storage::local_documents::LocalDocumentStore;
     use caudra_storage::permission_patterns::{ArgumentRole, PatternToken, SlotCombinations};
     use caudra_storage::permission_state::mutation::{
         PermissionCommitReceipt, PermissionOwner, PermissionSnapshot, PreparedPermissionMutation,
     };
     use caudra_storage::sessions::SessionDatabase;
-    use caudra_storage::workspace_binding::StoredWorkspaceBinding;
-    use caudra_workbench::{MutationGate, keys as workbench_keys};
-    use caudra_workspace::{
-        AuthenticatedPrincipalId, ByteContent, ByteRange, CancellationResult, CollectionRevision,
-        CwdHandle, ListPage, ListRequest, Mutation, MutationCondition, MutationEntryResult,
-        MutationKind, MutationRequest, MutationResult, OperationHandle, OperationId,
-        OperationState, OperationStatus, ReadBytesRequest, ReadTextRequest,
-        ResolvedWorkspaceDirectory, ResourceId, ResourceKind, ResourceRevision, ResourceScope,
-        ResourceSelector, SearchPage, SearchRequest, SequenceMetadata, SessionBindingId,
-        SessionWorkspaceBinding, TextContent, WorkspaceCapabilities, WorkspaceCapability,
-        WorkspaceCursor, WorkspaceError, WorkspaceHandle, WorkspaceMutationService, WorkspacePath,
-        WorkspaceReadService, WorkspaceResource, WorkspaceSearchService, WorkspaceServices,
-        WorkspaceSession, WriteContent,
-    };
     use crossterm::event::{
         KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
     };
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use serde_json::{Value, json};
-    use tempfile::TempDir;
+
     use test_case::test_case;
     use unicode_width::UnicodeWidthStr;
 
-    use crate::app::Msg;
+    use crate::PermissionAuthorityBinding;
     use crate::app::mode::{Mode, PlanState};
-    use crate::app::tests::{pattern_suggestion_candidate, remote_workspace_session, test_app};
+    use crate::app::tests::{pattern_suggestion_candidate, test_app};
     use crate::components::buffer_text;
     use crate::components::permission_prompt::{assert_plain, buffer_rows};
     use crate::components::permission_scope::editor::{
         EditorEvent, EditorLaunch, EditorTestExample, ScopeEditor,
     };
     use crate::components::permissions_picker::PermissionsPickerAction;
-    use crate::{AppSession, PermissionAuthorityBinding};
 
     use super::{
         App, ConversationPermissions, GuardDraft, PERMISSION_SAVED, PermissionReply, PermissionUi,
@@ -1570,6 +1507,7 @@ pub(super) mod tests {
     };
 
     const TOOL: &str = "editor-test-shell";
+    const PLAN_FILE: &str = "plan.md";
     const OWNER: &str = "workcell";
     const CONTRACT: &str = "shell.execution.v1";
     const COMMAND: &str = "git show *";
@@ -1577,25 +1515,6 @@ pub(super) mod tests {
     const NEXT_LABEL: &str = "Changed display label";
     const NEVER_EXECUTE: &str = "The permission editor must never invoke a tool";
     const WRITE_FAILED: &str = "injected permission writer failure";
-    const SOURCE_FILE: &str = "policy.lua";
-    const REMOTE_OTHER_FILE: &str = "other.txt";
-    const SOURCE_CONTENT: &str = "return 'loaded policy'\n";
-    const SOURCE_CHANGE: &str = "-- saved locally, not loaded or trusted\n";
-    const REMOTE_CONTENT: &str = "remote content\n";
-    const REMOTE_CWD: &str = ".";
-    const REMOTE_EDIT: &str = "unsaved remote edit ";
-    const REMOTE_REVISION: &str = "remote-before";
-    const REMOTE_SAVED_REVISION: &str = "remote-after";
-    const REMOTE_OPERATION: &str = "source-test-write";
-    const UNCONDITIONAL_OPEN: &str =
-        "a remote open must not be conditioned on the revision a listing recorded";
-    const SOURCE_PLUGIN: &str = "source-test-plugin";
-    const REMOTE_TIMEOUT: &str = "remote workbench did not settle";
-    const SOURCE_WIDTH: u16 = 120;
-    const SOURCE_HEIGHT: u16 = 30;
-    const OTHER_BINDING: &str = "permission-other-binding";
-    const OTHER_PRINCIPAL: &str = "permission-other-principal";
-    const OTHER_CURSOR: &str = "permission-other-cursor";
     const EXAMPLE_UNAVAILABLE: &str = "example recorded without executing";
     const REGISTRY_REVISION: u64 = 1;
     const SEED_COMMAND: &str = "git show 'two words' ''";
@@ -1610,355 +1529,6 @@ pub(super) mod tests {
     const CONFIRM_ACTION: &str = "Confirm all";
     const SCOPE_SECTION: &str = "[Scope]";
     const EDITOR_SECTIONS: [&str; 3] = ["[Rule]", "[Targets]", SCOPE_SECTION];
-
-    struct SourceRemoteFiles {
-        files: Mutex<BTreeMap<String, (String, ResourceRevision)>>,
-        writes: Mutex<Vec<(SessionWorkspaceBinding, WorkspaceCursor, MutationRequest)>>,
-        write_gate: Mutex<Option<flume::Receiver<()>>>,
-        write_started: flume::Sender<()>,
-    }
-
-    impl SourceRemoteFiles {
-        fn resource(
-            &self,
-            binding: &SessionWorkspaceBinding,
-            cursor: &WorkspaceCursor,
-            path: &WorkspacePath,
-        ) -> Result<WorkspaceResource, WorkspaceError> {
-            if path == &WorkspacePath::root() {
-                return Ok(WorkspaceResource {
-                    project: binding.project().clone(),
-                    scope: cursor.scope().clone(),
-                    path: Some(WorkspacePath::root()),
-                    kind: ResourceKind::ProjectRoot,
-                    revision: None,
-                    size_bytes: None,
-                });
-            }
-            let files = self.files.lock().unwrap();
-            let (content, revision) = files
-                .get(path.as_str())
-                .ok_or(WorkspaceError::Unavailable)?;
-            Ok(WorkspaceResource {
-                project: binding.project().clone(),
-                scope: ResourceScope::new(
-                    vec![cursor.scope().resource_id().clone()],
-                    ResourceId::new(path.as_str()).unwrap(),
-                )
-                .unwrap(),
-                path: Some(path.clone()),
-                kind: ResourceKind::File,
-                revision: Some(revision.clone()),
-                size_bytes: Some(content.len() as u64),
-            })
-        }
-    }
-
-    #[async_trait]
-    impl WorkspaceReadService for SourceRemoteFiles {
-        async fn resolve(
-            &self,
-            binding: &SessionWorkspaceBinding,
-            cursor: &WorkspaceCursor,
-            path: &WorkspacePath,
-        ) -> Result<WorkspaceResource, WorkspaceError> {
-            self.resource(binding, cursor, path)
-        }
-        async fn resolve_directory(
-            &self,
-            _: &SessionWorkspaceBinding,
-            _: &WorkspaceCursor,
-            _: &WorkspacePath,
-        ) -> Result<ResolvedWorkspaceDirectory, WorkspaceError> {
-            Err(WorkspaceError::Unavailable)
-        }
-        async fn stat(
-            &self,
-            binding: &SessionWorkspaceBinding,
-            cursor: &WorkspaceCursor,
-            resource: &ResourceSelector,
-        ) -> Result<WorkspaceResource, WorkspaceError> {
-            let path = match resource {
-                ResourceSelector::Current => WorkspacePath::root(),
-                ResourceSelector::Path(path) => path.clone(),
-                ResourceSelector::Id(id) => WorkspacePath::new(id.as_str()).unwrap(),
-            };
-            self.resource(binding, cursor, &path)
-        }
-        async fn list(
-            &self,
-            binding: &SessionWorkspaceBinding,
-            cursor: &WorkspaceCursor,
-            _: &ListRequest,
-        ) -> Result<ListPage, WorkspaceError> {
-            Ok(ListPage {
-                revision: CollectionRevision::new(REMOTE_REVISION).unwrap(),
-                resources: [SOURCE_FILE, REMOTE_OTHER_FILE]
-                    .into_iter()
-                    .map(|name| self.resource(binding, cursor, &WorkspacePath::new(name).unwrap()))
-                    .collect::<Result<_, _>>()?,
-                truncated: false,
-                incomplete: false,
-                continuation: None,
-            })
-        }
-        async fn read_text(
-            &self,
-            _: &SessionWorkspaceBinding,
-            _: &WorkspaceCursor,
-            _: &ReadTextRequest,
-        ) -> Result<TextContent, WorkspaceError> {
-            Err(WorkspaceError::Unavailable)
-        }
-        async fn read_bytes(
-            &self,
-            _: &SessionWorkspaceBinding,
-            _: &WorkspaceCursor,
-            request: &ReadBytesRequest,
-        ) -> Result<ByteContent, WorkspaceError> {
-            let ResourceSelector::Id(id) = &request.resource else {
-                return Err(WorkspaceError::Unavailable);
-            };
-            let files = self.files.lock().unwrap();
-            let (content, revision) = files.get(id.as_str()).ok_or(WorkspaceError::Unavailable)?;
-            assert_eq!(request.if_revision, None, "{UNCONDITIONAL_OPEN}");
-            Ok(ByteContent {
-                bytes: content.as_bytes().to_vec(),
-                resource_id: id.clone(),
-                revision: revision.clone(),
-                range: ByteRange {
-                    start: 0,
-                    end_exclusive: content.len() as u64,
-                },
-                total_bytes: Some(content.len() as u64),
-                truncated: false,
-                next_byte_offset: None,
-            })
-        }
-    }
-
-    #[async_trait]
-    impl WorkspaceMutationService for SourceRemoteFiles {
-        async fn execute(
-            &self,
-            binding: &SessionWorkspaceBinding,
-            cursor: &WorkspaceCursor,
-            request: &MutationRequest,
-        ) -> Result<OperationStatus<MutationResult>, WorkspaceError> {
-            let gate = self.write_gate.lock().unwrap().take();
-            let _ = self.write_started.try_send(());
-            if let Some(gate) = gate {
-                gate.recv_async().await.unwrap();
-            }
-            let mut files = self.files.lock().unwrap();
-            let mut results = Vec::new();
-            for mutation in &request.mutations {
-                let Mutation::Write {
-                    path,
-                    content: WriteContent::Text(content),
-                    condition,
-                } = mutation
-                else {
-                    return Err(WorkspaceError::Unavailable);
-                };
-                let (_, revision) = files
-                    .get(path.as_str())
-                    .ok_or(WorkspaceError::Unavailable)?;
-                assert_eq!(condition, &MutationCondition::Matches(revision.clone()));
-                let revision = ResourceRevision::new(REMOTE_SAVED_REVISION).unwrap();
-                files.insert(path.as_str().into(), (content.clone(), revision.clone()));
-                results.push(MutationEntryResult {
-                    kind: MutationKind::Write,
-                    path: path.clone(),
-                    destination: None,
-                    revision: Some(revision),
-                });
-            }
-            self.writes
-                .lock()
-                .unwrap()
-                .push((binding.clone(), cursor.clone(), request.clone()));
-            Ok(OperationStatus {
-                handle: OperationHandle {
-                    preparation_id: OperationId::new(REMOTE_OPERATION).unwrap(),
-                    invocation_id: None,
-                    execution_id: None,
-                    expires_at_unix_ms: None,
-                },
-                state: OperationState::Completed {
-                    result: MutationResult {
-                        committed: true,
-                        rolled_back: false,
-                        atomic_across_files: true,
-                        results,
-                    },
-                    side_effects_possible: true,
-                },
-                progress: Vec::new(),
-                progress_metadata: SequenceMetadata {
-                    first_retained_sequence: None,
-                    next_sequence: 0,
-                    gap_before_first: false,
-                },
-            })
-        }
-        async fn status(
-            &self,
-            _: &SessionWorkspaceBinding,
-            _: &WorkspaceCursor,
-            _: &OperationHandle,
-        ) -> Result<OperationStatus<MutationResult>, WorkspaceError> {
-            Err(WorkspaceError::Unavailable)
-        }
-        async fn cancel(
-            &self,
-            _: &SessionWorkspaceBinding,
-            _: &WorkspaceCursor,
-            _: &OperationHandle,
-        ) -> Result<CancellationResult, WorkspaceError> {
-            Err(WorkspaceError::Unavailable)
-        }
-    }
-
-    #[async_trait]
-    impl WorkspaceSearchService for SourceRemoteFiles {
-        async fn search(
-            &self,
-            _: &SessionWorkspaceBinding,
-            _: &WorkspaceCursor,
-            _: &SearchRequest,
-        ) -> Result<SearchPage, WorkspaceError> {
-            Err(WorkspaceError::Unavailable)
-        }
-    }
-
-    fn source_remote_workspace() -> (
-        WorkspaceSession,
-        Arc<SourceRemoteFiles>,
-        flume::Receiver<()>,
-    ) {
-        let base = remote_workspace_session();
-        let (write_started, writes) = flume::bounded(1);
-        let service = Arc::new(SourceRemoteFiles {
-            files: Mutex::new(
-                [SOURCE_FILE, REMOTE_OTHER_FILE]
-                    .into_iter()
-                    .map(|name| {
-                        (
-                            name.into(),
-                            (
-                                REMOTE_CONTENT.into(),
-                                ResourceRevision::new(REMOTE_REVISION).unwrap(),
-                            ),
-                        )
-                    })
-                    .collect(),
-            ),
-            writes: Mutex::new(Vec::new()),
-            write_gate: Mutex::new(None),
-            write_started,
-        });
-        let handle = WorkspaceHandle::new(
-            base.binding().authority().clone(),
-            WorkspaceCapabilities::new([
-                WorkspaceCapability::Resolve,
-                WorkspaceCapability::Stat,
-                WorkspaceCapability::List,
-                WorkspaceCapability::ReadBytes,
-                WorkspaceCapability::MutationExecute,
-                WorkspaceCapability::Search,
-            ]),
-            WorkspaceServices {
-                read: Some(service.clone()),
-                mutation: Some(service.clone()),
-                search: Some(service.clone()),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        (
-            WorkspaceSession::new(handle, base.binding().clone(), base.cursor().clone()).unwrap(),
-            service,
-            writes,
-        )
-    }
-
-    /// A remote workspace a workbench can open on, for the app's other tests
-    /// that need the workbench up rather than any file in it.
-    pub(in crate::app) fn workbench_workspace() -> WorkspaceSession {
-        source_remote_workspace().0
-    }
-
-    fn source_screen(app: &mut App) -> String {
-        let mut terminal = Terminal::new(TestBackend::new(SOURCE_WIDTH, SOURCE_HEIGHT)).unwrap();
-        terminal.draw(|frame| app.view(frame)).unwrap();
-        buffer_text(terminal.backend().buffer())
-    }
-
-    fn settle_source_workbenches(app: &mut App) {
-        let deadline = Instant::now() + super::PERMISSION_WRITE_TIMEOUT;
-        while app.workbench.is_busy()
-            || app
-                .parked_workbench
-                .as_ref()
-                .is_some_and(|workbench| workbench.is_busy())
-        {
-            assert!(Instant::now() < deadline, "{REMOTE_TIMEOUT}");
-            let _ = app.tick_workbench();
-            thread::yield_now();
-        }
-    }
-
-    #[test]
-    fn a_hidden_remote_workbench_still_writes_once_it_drains() {
-        let mut app = test_app();
-        let (workspace, remote, write_started) = source_remote_workspace();
-        app.workbench.toggle_workspace(workspace.clone()).unwrap();
-        settle_source_workbenches(&mut app);
-        app.workbench
-            .open_remote_at(WorkspacePath::new(SOURCE_FILE).unwrap(), None);
-        settle_source_workbenches(&mut app);
-        app.update(Msg::Paste(REMOTE_EDIT.into()));
-        assert!(source_screen(&mut app).contains(REMOTE_EDIT));
-        let (release, held) = flume::bounded(1);
-        *remote.write_gate.lock().unwrap() = Some(held);
-        source_key(&mut app, workbench_keys::SAVE);
-        write_started
-            .recv_timeout(super::PERMISSION_WRITE_TIMEOUT)
-            .unwrap();
-        app.workbench.close();
-        assert!(!app.workbench.is_open());
-        assert!(app.workbench.is_busy());
-        assert!(remote.writes.lock().unwrap().is_empty());
-        release.send(()).unwrap();
-        settle_source_workbenches(&mut app);
-        assert!(!app.workbench.is_busy());
-        assert!(!app.workbench.is_open());
-        let writes = remote.writes.lock().unwrap();
-        assert_eq!(writes.len(), 1);
-        let (binding, cursor, request) = &writes[0];
-        assert_eq!(binding, workspace.binding());
-        assert_eq!(cursor, workspace.cursor());
-        let [
-            Mutation::Write {
-                condition,
-                content: WriteContent::Text(content),
-                ..
-            },
-        ] = request.mutations.as_slice()
-        else {
-            panic!("{NEVER_EXECUTE}");
-        };
-        assert_eq!(
-            condition,
-            &MutationCondition::Matches(ResourceRevision::new(REMOTE_REVISION).unwrap())
-        );
-        assert_eq!(content, &format!("{REMOTE_EDIT}{REMOTE_CONTENT}"));
-    }
-
-    fn source_key(app: &mut App, binding: workbench_keys::Bind) {
-        app.update(Msg::Key(KeyEvent::new(binding.code, binding.modifiers)));
-    }
 
     struct NeverExecute;
 
@@ -2073,7 +1643,7 @@ pub(super) mod tests {
             revision: CONTRACT.into(),
             authorities: vec![EditableAuthorityDescriptor {
                 key: TOOL.into(),
-                source: TrustedToolSource::from_registered(&registered, None).unwrap(),
+                source: TrustedToolSource::from_registered(&registered).unwrap(),
                 resources: vec![ResourceCapability {
                     kind: PermissionResourceKind::Command,
                     selectors: vec![SelectorMode::CommandPattern],
@@ -2614,227 +2184,24 @@ pub(super) mod tests {
         );
     }
 
-    #[test_case(false; "verified_source_save_preserves_dirty_remote_tabs_and_pending_save")]
-    #[test_case(true; "changed_source_refuses_without_rebinding_dirty_remote_tabs")]
-    fn local_policy_source_round_trip_preserves_remote_identity_and_policy(changed_source: bool) {
-        let directory = TempDir::new().unwrap();
-        let project = directory.path().canonicalize().unwrap();
-        let path = project.join(SOURCE_FILE);
-        fs::write(&path, SOURCE_CONTENT).unwrap();
-        let locator =
-            VerifiedLocalSourceLocator::from_loaded_entrypoint(&path, SOURCE_CONTENT.as_bytes())
-                .unwrap();
-        let plugins = Arc::new(PluginRuleStore::default());
-        let rule = PermissionRule {
-            tool: ToolKey::native(TOOL),
-            scope: Some(COMMAND.into()),
-            effect: Effect::Deny,
-        };
-        plugins.replace_with_source(SOURCE_PLUGIN, vec![rule.clone()], Some(locator.clone()));
-        let mut app = test_app();
-        app.permissions = Arc::new(PermissionManager::new_persistent_in(
-            PermissionsConfig {
-                project_allow_rules: vec![PermissionRule {
-                    effect: Effect::Allow,
-                    ..rule.clone()
-                }],
-                ..Default::default()
-            },
-            project,
-            plugins,
-            app.storage.clone(),
-        ));
-        let (workspace, remote, write_started) = source_remote_workspace();
-        let stored = StoredWorkspaceBinding::new_with_cursor(
-            workspace.binding().clone(),
-            workspace.cursor().clone(),
-            None,
-        )
-        .unwrap();
-        let session =
-            AppSession::new_with_workspace(&app.state.session.model, REMOTE_CWD, stored.clone());
-        app.state.session = Arc::new(session);
-        app.conversation_permissions = ConversationPermissions::Pending;
-        app.publish_conversation_permissions().unwrap();
-        app.workspace_session = Some(workspace.clone());
-        app.workbench
-            .bind_workspace_with_gate(workspace.clone(), MutationGate::allow())
-            .unwrap();
-        app.toggle_workbench();
-        settle_source_workbenches(&mut app);
-        for name in [SOURCE_FILE, REMOTE_OTHER_FILE] {
-            app.workbench
-                .open_remote_at(WorkspacePath::new(name).unwrap(), None);
-            settle_source_workbenches(&mut app);
-            app.update(Msg::Paste(REMOTE_EDIT.into()));
-            assert!(source_screen(&mut app).contains(REMOTE_EDIT));
-        }
-        assert!(app.workbench.blocks_workspace_change());
-        let policy_before: Vec<_> = app
-            .permissions
-            .active_policy()
-            .into_iter()
-            .map(|entry| {
-                (
-                    entry.origin,
-                    entry.rule,
-                    entry.verified_local_source_locator,
-                )
-            })
-            .collect();
-        let permission_before = app.permissions.conversation_permission_snapshot().unwrap();
-        let rules_before = app.permissions.structured_rule_inventory().unwrap();
-        let context_before = app.permissions.pattern_candidate_context();
-        assert!(!app.permissions.project_permission_config_trusted());
-
-        if changed_source {
-            fs::write(&path, SOURCE_CHANGE).unwrap();
-            app.handle_permissions_picker_action(PermissionsPickerAction::EditSource(locator));
-            app.finish_permission_jobs();
-            assert!(app.parked_workbench.is_none());
-            assert!(app.workbench.blocks_workspace_change());
-            assert!(source_screen(&mut app).contains(REMOTE_EDIT));
-            assert!(remote.writes.lock().unwrap().is_empty());
-            assert_eq!(
-                app.permissions.conversation_permission_snapshot().unwrap(),
-                permission_before
-            );
-            return;
-        }
-
-        let (release, held) = flume::bounded(1);
-        *remote.write_gate.lock().unwrap() = Some(held);
-        source_key(&mut app, workbench_keys::SAVE);
-        write_started
-            .recv_timeout(super::PERMISSION_WRITE_TIMEOUT)
-            .unwrap();
-        assert!(app.workbench.is_busy());
-        app.handle_permissions_picker_action(PermissionsPickerAction::EditSource(locator));
-        app.finish_permission_jobs();
-        assert!(app.parked_workbench.as_ref().unwrap().is_busy());
-        assert!(
-            app.parked_workbench
-                .as_ref()
-                .unwrap()
-                .blocks_workspace_change()
-        );
-        let local = source_screen(&mut app);
-        assert!(local.contains(SOURCE_CONTENT.trim()));
-        assert!(local.contains(super::LOCAL_SOURCE_NOTICE));
-        assert!(!local.contains(REMOTE_EDIT));
-        app.update(Msg::Paste(SOURCE_CHANGE.into()));
-        source_key(&mut app, workbench_keys::SAVE);
-        let saved_local = format!("{SOURCE_CHANGE}{SOURCE_CONTENT}");
-        assert_eq!(fs::read_to_string(&path).unwrap(), saved_local);
-        assert!(remote.writes.lock().unwrap().is_empty());
-        assert!(!app.permissions.project_permission_config_trusted());
-        assert_eq!(app.permissions.pattern_candidate_context(), context_before);
-        assert_eq!(
-            app.permissions.conversation_permission_snapshot().unwrap(),
-            permission_before
-        );
-        assert_eq!(
-            app.permissions.structured_rule_inventory().unwrap(),
-            rules_before
-        );
-        assert_eq!(
-            app.permissions
-                .active_policy()
-                .into_iter()
-                .map(|entry| (
-                    entry.origin,
-                    entry.rule,
-                    entry.verified_local_source_locator
-                ))
-                .collect::<Vec<_>>(),
-            policy_before
-        );
-
-        release.send(()).unwrap();
-        settle_source_workbenches(&mut app);
-        assert!(!app.parked_workbench.as_ref().unwrap().is_busy());
-        assert!(
-            app.parked_workbench
-                .as_ref()
-                .unwrap()
-                .blocks_workspace_change()
-        );
-        source_key(&mut app, workbench_keys::CLOSE);
-        assert!(app.parked_workbench.is_none());
-        assert!(app.workbench.is_open());
-        assert!(source_screen(&mut app).contains(REMOTE_EDIT));
-        assert_eq!(app.state.session.workspace_binding(), Some(&stored));
-        assert_eq!(
-            app.workspace_session.as_ref().unwrap().binding(),
-            workspace.binding()
-        );
-        assert_eq!(
-            app.workspace_session.as_ref().unwrap().cursor(),
-            workspace.cursor()
-        );
-        source_key(&mut app, workbench_keys::PREV_TAB);
-        assert!(source_screen(&mut app).contains(SOURCE_FILE));
-        assert!(app.workbench.blocks_workspace_change());
-        source_key(&mut app, workbench_keys::UNDO);
-        assert!(!source_screen(&mut app).contains(REMOTE_EDIT));
-        source_key(&mut app, workbench_keys::REDO);
-        assert!(source_screen(&mut app).contains(REMOTE_EDIT));
-        source_key(&mut app, workbench_keys::SAVE);
-        settle_source_workbenches(&mut app);
-        assert!(!app.workbench.blocks_workspace_change());
-        let writes = remote.writes.lock().unwrap();
-        assert_eq!(writes.len(), [SOURCE_FILE, REMOTE_OTHER_FILE].len());
-        for (binding, cursor, request) in writes.iter() {
-            assert_eq!(binding, workspace.binding());
-            assert_eq!(cursor, workspace.cursor());
-            let [
-                Mutation::Write {
-                    condition,
-                    content: WriteContent::Text(content),
-                    ..
-                },
-            ] = request.mutations.as_slice()
-            else {
-                panic!("{NEVER_EXECUTE}")
-            };
-            assert_eq!(
-                condition,
-                &MutationCondition::Matches(ResourceRevision::new(REMOTE_REVISION).unwrap())
-            );
-            assert_eq!(content, &format!("{REMOTE_EDIT}{REMOTE_CONTENT}"));
-        }
-        assert_eq!(fs::read_to_string(&path).unwrap(), saved_local);
-    }
-
     #[test_case("unchanged", false; "same_trusted_facts_keep_preview")]
-    #[test_case("binding", true; "session_binding_changed")]
-    #[test_case("principal", true; "authenticated_principal_changed")]
-    #[test_case("cursor", true; "cursor_generation_changed")]
-    #[test_case("capabilities", true; "negotiated_capabilities_changed")]
-    #[test_case("backend", true; "new_handle_with_identical_labels")]
     #[test_case("filter", true; "effective_tool_filter_changed_without_model_spec_change")]
     #[test_case("registry", true; "registered_capability_changed")]
     #[test_case("read_only", true; "strict_read_only_filter_changed")]
-    #[test_case("disconnected", true; "connection_became_unavailable")]
     #[test_case("reconnect", true; "explicit_reconnect_invalidates_before_network_work")]
-    #[test_case("plan_store", true; "plan_store_replacement_invalidates_preview")]
     fn authority_context_changes_invalidate_backend_seals_and_preserve_drafts(
         change: &str,
         invalidated: bool,
     ) {
         let mut app = durable_app();
-        let (workspace, service, _) = source_remote_workspace();
-        app.workspace_session = Some(workspace.clone());
         let filter_changed = Arc::new(AtomicBool::new(false));
-        let available = Arc::new(AtomicBool::new(true));
         let read_only = Arc::new(AtomicBool::new(false));
         let registry_revision = Arc::new(AtomicU64::new(REGISTRY_REVISION));
         app.permission_authority_factory = Some({
             let filter_changed = Arc::clone(&filter_changed);
-            let available = Arc::clone(&available);
             let read_only = Arc::clone(&read_only);
             let registry_revision = Arc::clone(&registry_revision);
-            Arc::new(move |_, _, _, _, _, _| {
+            Arc::new(move |_, _, _, _, _| {
                 let tool_filter = if filter_changed.load(Ordering::Acquire) {
                     ToolFilter::AllExcept(vec![TOOL.into()])
                 } else {
@@ -2847,7 +2214,6 @@ pub(super) mod tests {
                     } else {
                         tool_filter
                     },
-                    available: available.load(Ordering::Acquire),
                     registry_revision: registry_revision.load(Ordering::Acquire),
                 })
             })
@@ -2862,91 +2228,12 @@ pub(super) mod tests {
         let context_before = app.permissions.pattern_candidate_context();
         let policy_before = app.permissions.conversation_permission_snapshot().unwrap();
         match change {
-            "binding" | "principal" => {
-                let binding = SessionWorkspaceBinding::new(
-                    if change == "binding" {
-                        SessionBindingId::new(OTHER_BINDING).unwrap()
-                    } else {
-                        workspace.binding().binding_id().clone()
-                    },
-                    workspace.binding().authority().clone(),
-                    if change == "principal" {
-                        AuthenticatedPrincipalId::new(
-                            workspace.binding().authority().clone(),
-                            OTHER_PRINCIPAL,
-                        )
-                        .unwrap()
-                    } else {
-                        workspace.binding().principal().clone()
-                    },
-                    workspace.binding().project().clone(),
-                )
-                .unwrap();
-                let cursor = WorkspaceCursor::new(
-                    &binding,
-                    workspace.cursor().scope().clone(),
-                    workspace.cursor().generation(),
-                    CwdHandle::new(OTHER_CURSOR).unwrap(),
-                );
-                app.workspace_session = Some(
-                    WorkspaceSession::new(workspace.workspace().clone(), binding, cursor).unwrap(),
-                );
-            }
-            "cursor" => {
-                let cursor = WorkspaceCursor::new(
-                    workspace.binding(),
-                    workspace.cursor().scope().clone(),
-                    workspace.cursor().generation() + 1,
-                    CwdHandle::new(OTHER_CURSOR).unwrap(),
-                );
-                app.workspace_session = Some(
-                    WorkspaceSession::new(
-                        workspace.workspace().clone(),
-                        workspace.binding().clone(),
-                        cursor,
-                    )
-                    .unwrap(),
-                );
-            }
-            "capabilities" | "backend" => {
-                let capabilities = if change == "capabilities" {
-                    WorkspaceCapabilities::default()
-                } else {
-                    workspace.workspace().capabilities().clone()
-                };
-                let handle = WorkspaceHandle::new(
-                    workspace.binding().authority().clone(),
-                    capabilities,
-                    WorkspaceServices {
-                        read: Some(service.clone()),
-                        mutation: Some(service.clone()),
-                        search: Some(service.clone()),
-                        ..Default::default()
-                    },
-                )
-                .unwrap();
-                app.workspace_session = Some(
-                    WorkspaceSession::new(
-                        handle,
-                        workspace.binding().clone(),
-                        workspace.cursor().clone(),
-                    )
-                    .unwrap(),
-                );
-            }
             "filter" => filter_changed.store(true, Ordering::Release),
             "registry" => {
                 registry_revision.fetch_add(1, Ordering::AcqRel);
             }
             "read_only" => read_only.store(true, Ordering::Release),
-            "disconnected" => available.store(false, Ordering::Release),
             "reconnect" => app.invalidate_permission_authority(),
-            "plan_store" => {
-                app.local_documents = Some(Arc::new(LocalDocumentStore::remote(
-                    app.storage.clone(),
-                    workspace.binding(),
-                )));
-            }
             "unchanged" => {}
             _ => panic!("{NEVER_EXECUTE}"),
         }
@@ -2984,45 +2271,27 @@ pub(super) mod tests {
     #[test_case(true; "selected_build_does_not_replace_committed_plan")]
     fn authority_factory_receives_committed_mode_and_exact_session(planning: bool) {
         let mut app = durable_app();
-        let (workspace, _, _) = source_remote_workspace();
-        let store = Arc::new(LocalDocumentStore::remote(
-            app.storage.clone(),
-            workspace.binding(),
-        ));
         let session_id = SessionRef::from(app.state.session.id);
-        let reference = store
-            .create_plan(workspace.binding().project().key(), session_id.as_str())
-            .unwrap();
-        let bound = Some(PlanTarget::Remote(reference.clone()));
-        app.state.plan = PlanState::RemoteDrafting(reference.clone());
+        let plan = PathBuf::from(PLAN_FILE);
+        let bound = Some(PlanTarget::Local(plan.clone()));
+        app.state.plan = PlanState::Drafting(plan.clone());
         let committed = if planning {
-            AgentMode::RemotePlan(reference)
+            AgentMode::Plan(plan)
         } else {
             AgentMode::Build
         };
         app.state.mode = if planning { Mode::Build } else { Mode::Plan };
-        app.workspace_session = Some(workspace.clone());
-        app.local_documents = Some(store.clone());
         app.execution_mode = Some(Arc::new(ArcSwap::from_pointee(committed.clone())));
         let observed = Arc::new(Mutex::new(Vec::new()));
         app.permission_authority_factory = Some({
             let observed = observed.clone();
-            Arc::new(move |_, mode, _, current_workspace, _, session| {
-                assert_eq!(
-                    current_workspace.as_ref().unwrap().binding(),
-                    workspace.binding()
-                );
+            Arc::new(move |_, mode, _, _, session| {
                 assert_eq!(session.id, session_id);
-                assert!(Arc::ptr_eq(
-                    session.local_documents.as_ref().unwrap(),
-                    &store
-                ));
                 assert_eq!(session.plan, bound);
                 observed.lock().unwrap().push(mode);
                 Ok(PermissionAuthorityBinding {
                     provider: authority(),
                     tool_filter: ToolFilter::All,
-                    available: true,
                     registry_revision: REGISTRY_REVISION,
                 })
             })
@@ -3067,30 +2336,23 @@ pub(super) mod tests {
         );
     }
 
-    #[test_case(false, false; "filter_changed_before_save_worker")]
-    #[test_case(true, false; "connection_lost_before_save_worker")]
-    #[test_case(false, true; "filter_reply_after_discovery_preemption")]
-    #[test_case(true, true; "connection_reply_after_discovery_preemption")]
-    fn save_rechecks_factory_off_ui_thread_before_using_a_sealed_preview(
-        disconnected: bool,
-        preempt: bool,
-    ) {
+    #[test_case(false; "filter_changed_before_save_worker")]
+    #[test_case(true; "filter_reply_after_discovery_preemption")]
+    fn save_rechecks_factory_off_ui_thread_before_using_a_sealed_preview(preempt: bool) {
         let mut app = durable_app();
         let changed = Arc::new(AtomicBool::new(false));
         let ui_thread = thread::current().id();
         app.permission_authority_factory = Some({
             let changed = Arc::clone(&changed);
-            Arc::new(move |_, _, _, _, _, _| {
+            Arc::new(move |_, _, _, _, _| {
                 assert_ne!(thread::current().id(), ui_thread);
-                let changed = changed.load(Ordering::Acquire);
                 Ok(PermissionAuthorityBinding {
                     provider: authority(),
-                    tool_filter: if changed && !disconnected {
+                    tool_filter: if changed.load(Ordering::Acquire) {
                         ToolFilter::AllExcept(vec![TOOL.into()])
                     } else {
                         ToolFilter::All
                     },
-                    available: !changed || !disconnected,
                     registry_revision: REGISTRY_REVISION,
                 })
             })
@@ -3137,8 +2399,7 @@ pub(super) mod tests {
             before
         );
         let context = app.permission_ui.authority_context.as_ref().unwrap();
-        assert_eq!(context.binding.available, !disconnected);
-        assert_eq!(context.binding.tool_filter.matches(TOOL), disconnected);
+        assert!(!context.binding.tool_filter.matches(TOOL));
     }
 
     #[test_case(LABEL; "named_literal_template")]

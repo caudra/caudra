@@ -19,7 +19,6 @@ const TYPED_ONLY: &str = "Only /init-lua trust typed in the composer can trust p
 const TRUST_FAILED: &str = "Could not trust the project init.lua";
 const NOTHING_TO_REVOKE: &str = "This project's init.lua was not trusted";
 const REVOKE_FAILED: &str = "Could not revoke trust in the project init.lua";
-const NOT_LOCAL: &str = "A remote workspace runs no project init.lua";
 /// Enough of a digest for the user to tell two versions apart.
 const SHORT_DIGEST_LEN: usize = 12;
 
@@ -27,7 +26,7 @@ impl App {
     /// The project `init.lua` startup skipped, when it belongs to the
     /// directory this tab works in.
     pub(super) fn untrusted_init_lua_here(&self) -> Option<&UntrustedInit> {
-        let here = self.local_directory()?;
+        let here = self.local_directory();
         self.untrusted_init_lua
             .as_ref()
             .filter(|untrusted| untrusted.project == here)
@@ -74,9 +73,7 @@ impl App {
     }
 
     fn revoke_init_lua(&mut self) -> Vec<Action> {
-        let Some(project) = self.local_directory() else {
-            return self.flash_usage(NOT_LOCAL);
-        };
+        let project = self.local_directory();
         match init_lua_trust::revoke(&self.storage, &project) {
             Ok(true) => self.quit_with(ExitRequest::Reload),
             Ok(false) => self.flash_usage(NOTHING_TO_REVOKE),
@@ -102,7 +99,7 @@ mod tests {
     /// own directory.
     fn skipped_app() -> (TempDir, App, UntrustedInit) {
         let (temp, _, _, mut app) = tempdir_app();
-        let project = app.local_directory().unwrap();
+        let project = app.local_directory();
         let untrusted = UntrustedInit {
             path: project.join(".caudra/init.lua"),
             project,

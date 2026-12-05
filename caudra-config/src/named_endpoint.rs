@@ -3,10 +3,9 @@
 
 use std::fmt;
 
-use url::Url;
+use url::{Host, Url};
 
-use crate::workcell::{WorkcellEndpoint, WorkcellEndpointError};
-
+const MAX_BASE_URL_BYTES: usize = 2048;
 pub(crate) const INVALID_BASE_URL_MESSAGE: &str = "must be an absolute HTTP(S) URL without credentials, query, fragment, whitespace or control characters";
 pub(crate) const INVALID_CREDENTIAL_MESSAGE: &str =
     "credential must be nonempty and contain no control characters";
@@ -34,18 +33,37 @@ pub(crate) fn parse_base_url(base_url: &str, allow_http: bool) -> Result<Url, Ba
     {
         return Err(BaseUrlError::Invalid);
     }
-    let (url, is_loopback) = match WorkcellEndpoint::parse(base_url) {
-        Ok(endpoint) => (endpoint.as_url().clone(), endpoint.is_loopback()),
-        Err(WorkcellEndpointError::InsecureRemote) => (
-            Url::parse(base_url).map_err(|_| BaseUrlError::Invalid)?,
-            false,
-        ),
-        Err(_) => return Err(BaseUrlError::Invalid),
-    };
-    if !is_loopback && url.scheme() == "http" && !allow_http {
+    if base_url.len() > MAX_BASE_URL_BYTES || has_userinfo(base_url) {
+        return Err(BaseUrlError::Invalid);
+    }
+    let url = Url::parse(base_url).map_err(|_| BaseUrlError::Invalid)?;
+    if url.host().is_none()
+        || url.cannot_be_a_base()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || !matches!(url.scheme(), "https" | "http")
+    {
+        return Err(BaseUrlError::Invalid);
+    }
+    if url.scheme() == "http" && !host_is_loopback(&url) && !allow_http {
         return Err(BaseUrlError::PlainHttp);
     }
     Ok(url)
+}
+
+fn has_userinfo(base_url: &str) -> bool {
+    base_url
+        .split_once("://")
+        .and_then(|(_, remainder)| remainder.split(['/', '?', '#']).next())
+        .is_some_and(|authority| authority.contains('@'))
+}
+
+fn host_is_loopback(url: &Url) -> bool {
+    match url.host() {
+        Some(Host::Domain(_)) | None => false,
+        Some(Host::Ipv4(address)) => address.is_loopback(),
+        Some(Host::Ipv6(address)) => address.is_loopback(),
+    }
 }
 
 /// Whether `base_url` parses only with `allow_http`, which is when login

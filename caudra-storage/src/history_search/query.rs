@@ -18,8 +18,7 @@ use super::extract::{classify, full_text, index_body, item_id};
 use super::snippet::{Highlighter, window};
 use super::{
     HistoryEntry, HistoryHit, HistoryKind, HistoryPage, HistoryQuery, HistoryRef, HistoryScope,
-    HistorySort, HistoryStream, NeighbourPreview, SessionHit, Snippet, id_value, local_source,
-    project_label, source,
+    HistorySort, HistoryStream, NeighbourPreview, SessionHit, Snippet, id_value, source,
 };
 use crate::id::{ItemId, SessionId};
 use crate::sessions::{
@@ -45,9 +44,9 @@ const PHRASE_QUOTE: char = '"';
 const ALL_TERMS: &str = " AND ";
 const ANY_TERM: &str = " OR ";
 const HIT_COLUMNS: &str = "d.session_id, d.stream, d.ordinal, d.item_id, d.kind, d.tool, \
-     d.at_ms, s.title, s.cwd, s.workspace_source, s.workspace_project";
-const SESSION_COLUMNS: &str = "s.id, s.title, s.cwd, s.workspace_source, s.workspace_project, \
-     s.updated_at, s.history_item_count, s.subagent_item_count";
+     d.at_ms, s.title, s.cwd";
+const SESSION_COLUMNS: &str =
+    "s.id, s.title, s.cwd, s.updated_at, s.history_item_count, s.subagent_item_count";
 const RELEVANCE_ORDER: &str = "score DESC, s.updated_at DESC, s.id DESC, d.doc";
 const NEWEST_ORDER: &str = "d.at_ms DESC, s.updated_at DESC, s.id DESC, d.doc";
 const ARCHIVED: &str = "s.archived_at IS NOT NULL";
@@ -203,8 +202,7 @@ impl SessionDatabase {
         let connection = self.connection();
         let found = connection
             .query_row(
-                "SELECT d.ordinal, d.kind, d.tool, d.at_ms, s.title, s.cwd, \
-                     s.workspace_source, s.workspace_project \
+                "SELECT d.ordinal, d.kind, d.tool, d.at_ms, s.title, s.cwd \
                  FROM history_search_docs d JOIN sessions s ON s.id = d.session_id \
                  WHERE d.session_id = ?1 AND d.stream = ?2 AND d.item_id = ?3",
                 params![
@@ -219,7 +217,7 @@ impl SessionDatabase {
                         row.get::<_, Option<String>>(2)?,
                         row.get::<_, i64>(3)?,
                         row.get::<_, String>(4)?,
-                        project_label(&row.get::<_, String>(6)?, row.get(5)?, row.get(7)?),
+                        row.get::<_, String>(5)?,
                     ))
                 },
             )
@@ -333,10 +331,10 @@ fn session_hit(row: &Row<'_>) -> Result<SessionHit, SessionError> {
     Ok(SessionHit {
         id: id_from_row(row, 0)?,
         title: row.get(1)?,
-        project: project_label(&row.get::<_, String>(3)?, row.get(2)?, row.get(4)?),
-        updated_at: from_i64(row.get(5)?, UPDATED_FIELD)?,
-        history_items: from_i64(row.get(6)?, COUNT_FIELD)?,
-        subagent_items: from_i64(row.get(7)?, COUNT_FIELD)?,
+        project: row.get(2)?,
+        updated_at: from_i64(row.get(3)?, UPDATED_FIELD)?,
+        history_items: from_i64(row.get(4)?, COUNT_FIELD)?,
+        subagent_items: from_i64(row.get(5)?, COUNT_FIELD)?,
     })
 }
 
@@ -366,11 +364,6 @@ fn terms(text: &str) -> Vec<String> {
 fn filters(query: &HistoryQuery) -> Result<(String, Vec<SqlValue>), SessionError> {
     let (scope, mut values) = query.scope.filter();
     let mut clauses = vec![scope];
-    if query.listed_only {
-        let (local, anchor) = local_source();
-        clauses.push(local.to_owned());
-        values.push(anchor);
-    }
     if let Some(archived) = query.archived {
         clauses.push(if archived { ARCHIVED } else { UNARCHIVED }.to_owned());
     }
@@ -468,12 +461,8 @@ fn candidate(row: &Row<'_>) -> Result<Candidate, SessionError> {
         tool: row.get(5)?,
         at_ms: from_i64(row.get(6)?, AT_FIELD)?,
         session_title: row.get(7)?,
-        project: project_label(
-            &row.get::<_, String>(9)?,
-            row.get(CWD_COLUMN)?,
-            row.get(10)?,
-        ),
-        score: row.get(11)?,
+        project: row.get(CWD_COLUMN)?,
+        score: row.get(9)?,
     })
 }
 
@@ -620,11 +609,11 @@ fn indexed_tool(
 mod tests {
     use test_case::test_case;
 
+    use super::super::ProjectScope;
     use super::super::fixtures::{
         BASE_MS, OTHER_PROJECT, PROJECT, SHELL, assistant, catch_up, database, session_with,
         tool_call, user, user_at,
     };
-    use super::super::{ProjectScope, WorkspaceIdentity};
     use super::*;
     use crate::StateDir;
 
@@ -636,7 +625,6 @@ mod tests {
     const HOUR_MS: u64 = 3_600_000;
     const PAGE_BYTES: usize = 10;
     const RELATIVE_DIR: &str = "work/relative";
-    const REMOTE_SOURCE: &str = "https://workcell.test";
 
     fn texts(page: &HistoryPage) -> Vec<String> {
         page.hits
@@ -690,24 +678,16 @@ mod tests {
         assert_eq!(page.matched, 3);
     }
 
-    /// Better matches in a remote session, or a local one saved in a
-    /// relative directory, never take the place of a listed session.
+    /// A better match in a session saved in a relative directory never takes
+    /// the place of a listed session.
     #[test]
     fn listed_only_fills_its_page_with_listed_sessions() {
         let (_temp, mut database) = database();
-        let remote = session_with(OTHER_PROJECT, TITLE, vec![user(RETRY_LOOP)]);
-        let relative = session_with(RELATIVE_DIR, TITLE, vec![user(LOOP_RETRY)]);
+        let relative = session_with(RELATIVE_DIR, TITLE, vec![user(RETRY_LOOP)]);
         let listed = session_with(PROJECT, TITLE, vec![user(ONLY_RETRY)]);
-        for session in [&remote, &relative, &listed] {
+        for session in [&relative, &listed] {
             database.save(session, None).unwrap();
         }
-        database
-            .connection()
-            .execute(
-                "UPDATE sessions SET workspace_source = ?1 WHERE id = ?2",
-                params![REMOTE_SOURCE, remote.id.as_bytes().as_slice()],
-            )
-            .unwrap();
         catch_up(&database, &HistoryScope::All);
 
         let page = database
@@ -872,17 +852,6 @@ mod tests {
                 OTHER_PROJECT.into()
             ]))),
             3
-        );
-        assert_eq!(
-            count(HistoryScope::Project(ProjectScope::Workspace(
-                WorkspaceIdentity {
-                    source: "remote".into(),
-                    authority: String::new(),
-                    principal: String::new(),
-                    project: String::new(),
-                }
-            ))),
-            0
         );
         assert_eq!(count(HistoryScope::All), 4);
     }

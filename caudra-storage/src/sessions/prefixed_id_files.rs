@@ -2,7 +2,7 @@ use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::Connection;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
@@ -12,8 +12,8 @@ use crate::sessions::progress::{MIGRATION, MigrationEvent};
 use crate::{StateDir, StorageError, sync_parent_dir_durable};
 
 use super::{
-    ITEM, Json, Kind, PENDING_KEY, RUN, Rule, SESSION, SessionError, TASK, history, json, output,
-    path, paths, rewrite_json, rewrite_table, table,
+    ITEM, Json, Kind, PENDING_KEY, RUN, Rule, SESSION, SessionError, TASK, history, output, path,
+    paths, rewrite_json,
 };
 
 const FILE_LIMIT: u64 = 128 * 1024 * 1024;
@@ -62,7 +62,6 @@ pub(in super::super) fn finish(
     migrate_plans(connection, root)?;
     migrate_integrations(root)?;
     migrate_changes(root)?;
-    migrate_remote_journal(root)?;
     // Lease names are transient lock identities, not data. Never move or unlink a possibly
     // locked inode: the lease catalog removes inactive files, and migration excludes live leases.
     connection.execute(
@@ -346,32 +345,6 @@ fn rewrite_archive(file: &Path) -> Result<(), SessionError> {
             .map_err(StorageError::from)?;
         publish(temporary, file)?;
     }
-    Ok(())
-}
-
-fn migrate_remote_journal(root: &Path) -> Result<(), SessionError> {
-    let file = root.join("recovery/remote-operations.db");
-    check_ancestors(&file)?;
-    if !file.try_exists().map_err(StorageError::from)? {
-        return Ok(());
-    }
-    let mut connection = Connection::open_with_flags(
-        file,
-        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    )?;
-    let transaction = connection.transaction()?;
-    rewrite_table(
-        &transaction,
-        &table(
-            "remote_operations",
-            &["rowid"],
-            vec![json(
-                "binding",
-                Json::Paths(&[("sandbox_record", Kind::Uuid(id::Sandbox::PREFIX))]),
-            )],
-        ),
-    )?;
-    transaction.commit()?;
     Ok(())
 }
 

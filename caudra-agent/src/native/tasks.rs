@@ -837,7 +837,6 @@ mod tests {
                 command: LINE.into(),
                 command_truncated: false,
                 workdir: String::new(),
-                remote: None,
                 timeout_ms: None,
                 created_at_ms: 1,
                 finished_at_ms: None,

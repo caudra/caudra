@@ -66,16 +66,6 @@ pub(crate) fn forwarded_summary(
         .join(LIST_SEPARATOR)
 }
 
-/// Where a session's shell commands run, which decides whose variables `/env` edits.
-#[derive(Clone)]
-pub enum ShellEnvironmentTarget {
-    Local,
-    /// A Workcell its operator configures. Caudra forwards nothing to it.
-    Remote {
-        label: String,
-    },
-}
-
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;

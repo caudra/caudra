@@ -365,7 +365,6 @@ impl SpawnCtx {
             self.lua_event_handle.clone(),
             Arc::clone(&self.model_policy),
             Arc::clone(&self.prompt_profiles),
-            None,
             self.config.features,
         );
         app.summarize_memory = self.config.summarize_memory;

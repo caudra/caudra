@@ -102,14 +102,14 @@ impl Server {
         let rewinding = state.owner.rewind(Some(target.message_id));
         let outbound = state.outbound.clone();
         let media = MediaStore::new(state.owner.storage());
-        let root = (!state.remote).then(|| state.cwd.clone());
+        let root = state.cwd.clone();
         let rewound = json!(target);
         state.owner.dispatch(async move {
             let result = match rewinding.await {
                 Ok(before) => {
                     outbound.notify_ext(SESSION_REWOUND, rewound);
                     let prompt = smol::unblock(move || {
-                        let root = root.and_then(|root| root.canonicalize().ok());
+                        let root = root.canonicalize().ok();
                         prompt_blocks(
                             &before.text,
                             &[],
@@ -223,7 +223,6 @@ impl SessionState {
             pending: Arc::clone(&self.pending),
             queue: self.owner.handle().queue.clone(),
             cwd: self.cwd.clone(),
-            remote: self.remote,
         };
         self.owner
             .dispatch(retry.run(self.owner.rewind(None), rerun));
@@ -254,7 +253,6 @@ struct Retry {
     pending: PendingState,
     queue: SessionQueue,
     cwd: PathBuf,
-    remote: bool,
 }
 
 impl Retry {
@@ -280,11 +278,11 @@ impl Retry {
             message_id: before.message,
         };
         self.outbound.notify_ext(SESSION_REWOUND, json!(rewound));
-        let (cwd, remote) = (self.cwd.clone(), self.remote);
+        let cwd = self.cwd.clone();
         let input = smol::unblock(move || match rerun {
             Rerun::Edited(input) => *input,
             Rerun::Same(template) => AgentInput {
-                mentions: mentions_in(&before.text, &cwd, remote),
+                mentions: mentions_in(&before.text, &cwd),
                 message: before.text,
                 images: before.images,
                 documents: before.documents,

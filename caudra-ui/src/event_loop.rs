@@ -8,7 +8,7 @@
 //! agent event, or keypress arrives instead of sleeping in `event::poll`.
 
 use std::borrow::Cow;
-use std::collections::{BTreeSet, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashSet};
 use std::env;
 use std::fs;
 use std::io::{self, Read, Write};
@@ -64,11 +64,11 @@ use arc_swap::{ArcSwap, ArcSwapOption};
 use caudra_acp::native::HostPlanHandoff;
 use caudra_acp::{
     AcpRuntime, AcpRuntimeResolver, NativeAttachment, Open, STOP_WITHIN, SharedMcp, SharedMcpStart,
-    TabAutomations, TabMcp, TabParams, TabWorkspace,
+    TabAutomations, TabMcp, TabParams,
 };
 use caudra_agent::agent::change_recording::RecorderSlot;
 use caudra_agent::automation::catalog::Frontend;
-use caudra_agent::headless::{AdoptionPolicy, RemoteEnvironment, TabRuntime};
+use caudra_agent::headless::{AdoptionPolicy, TabRuntime};
 use caudra_agent::peers::{PeerHost, PeerPresence, ReleaseRequest};
 use caudra_agent::session::anchor::HistoryAnchor;
 use caudra_agent::session::changes::{ChangeStores, SessionChanges};
@@ -94,7 +94,6 @@ use caudra_agent::permissions::PermissionManager;
 use caudra_agent::prompt::profile::{
     BUILTIN_PROFILE_NAME, PromptProfileCatalog, SystemPromptProfile,
 };
-use caudra_agent::remote_project_context::{RemoteProjectContext, load_remote_project_context};
 use caudra_agent::session::control::{
     BEING_REMOVED, ControlError, Controller, HostImplemented, PlanImplementation, QueueControl,
     QueueOutcome, QueuePrompt, QueueRequest, SessionCommand as ControlRequest, Transition,
@@ -147,10 +146,8 @@ use caudra_storage::sessions::{
     SessionRelocation, StoredImage, StoredMode, TitleSource, normalize_title,
 };
 use caudra_storage::state::WorkspaceTabs;
-use caudra_storage::workspace_binding::StoredWorkspaceBinding;
 use caudra_storage::worktrees;
-use caudra_workcell::{ShellEnvironmentTarget, WebsearchControl, automation_http_client};
-use caudra_workspace::{WorkspaceControlCommand, WorkspaceSession};
+use caudra_workcell::{WebsearchControl, automation_http_client};
 use crossterm::event::KeyEventKind;
 use crossterm::event::{
     Event, KeyModifiers, MouseButton, MouseEvent as CtMouseEvent, MouseEventKind,
@@ -169,10 +166,7 @@ use crate::app::permission_editor::{
 };
 use crate::app::prefs::{self, Prefs};
 use crate::app::queue::refusal_text;
-use crate::app::shell::{
-    RemoteShellTarget, ShellEvent, spawn_remote_cd, spawn_remote_control, spawn_remote_shell,
-    spawn_shell,
-};
+use crate::app::shell::{ShellEvent, spawn_shell};
 use crate::app::step::{Landed, RESERVATION_ABANDONED, Restore, Step};
 use crate::app::tasks::{TaskStatus, diff_task_states};
 use crate::app::{
@@ -445,8 +439,6 @@ pub struct EventLoopParams {
     pub permissions: Arc<PermissionManager>,
     pub pattern_suggestion_loader: Option<PatternSuggestionLoader>,
     pub permission_authority_factory: Option<PermissionAuthorityFactory>,
-    /// Where shell commands run, which decides what `/env` lists and edits.
-    pub shell_environment: ShellEnvironmentTarget,
     pub timeouts: Timeouts,
     pub exit_on_done: bool,
     pub lua_command_reader: LuaCommandReader,
@@ -467,15 +459,8 @@ pub struct EventLoopParams {
     /// The terminal host's tabs, which forks open in whatever `[worktrees]`
     /// says.
     pub host_workspaces: Option<Arc<dyn Workspaces>>,
-    pub workspace_session: Option<caudra_workspace::WorkspaceSession>,
-    /// The platform inside the remote Workcell a workspace session runs on.
-    pub remote_platform: Option<String>,
-    /// The local Workcell's web search, which `[websearch]` edits apply to. `None` when the
-    /// web tools run on a remote Workcell, which keeps its own environment.
+    /// The local Workcell's web search, which `[websearch]` edits apply to.
     pub websearch: Option<WebsearchControl>,
-    pub remote_project_context:
-        Option<Arc<caudra_agent::remote_project_context::RemoteProjectContext>>,
-    pub local_documents: Option<Arc<caudra_storage::local_documents::LocalDocumentStore>>,
 }
 
 const NEEDS_INPUT_MARK: &str = "\u{25c6}";
@@ -1361,44 +1346,8 @@ fn matching_workspace_quiescent<'a>(
         .all(|(cwd, quiescent)| canonical_cwd(cwd).is_ok_and(|cwd| cwd != target || quiescent))
 }
 
-fn matching_remote_workspace_quiescent<'a>(
-    target: &StoredWorkspaceBinding,
-    sessions: impl IntoIterator<Item = (Option<&'a StoredWorkspaceBinding>, bool)>,
-) -> bool {
-    sessions.into_iter().all(|(binding, quiescent)| {
-        binding.is_none_or(|binding| !binding.exact_scope_eq(target) || quiescent)
-    })
-}
-
-fn validate_session_focus(
-    session: &AppSession,
-    workspace: Option<&caudra_workspace::WorkspaceSession>,
-) -> Result<(), String> {
-    if let Some(workspace) = workspace {
-        let expected = StoredWorkspaceBinding::new_with_cursor(
-            workspace.binding().clone(),
-            workspace.cursor().clone(),
-            session
-                .workspace_binding()
-                .and_then(|binding| binding.cursor_label().map(str::to_owned)),
-        )
-        .map_err(|error| error.to_string())?;
-        return StoredWorkspaceBinding::validate_resume(
-            session.workspace_binding(),
-            Some(&expected),
-        )
-        .map_err(|error| error.to_string());
-    }
-    StoredWorkspaceBinding::validate_resume(session.workspace_binding(), None)
-        .map_err(|error| error.to_string())?;
-    validate_session_cwd(session)
-}
-
-/// A local session opens wherever it works, as long as that directory is
-/// still there.
+/// A session opens wherever it works, as long as that directory is still there.
 fn validate_session_cwd(session: &AppSession) -> Result<(), String> {
-    StoredWorkspaceBinding::validate_resume(session.workspace_binding(), None)
-        .map_err(|error| error.to_string())?;
     canonical_cwd(Path::new(&session.cwd)).map(drop)
 }
 
@@ -1474,25 +1423,9 @@ fn stop_writer_for_relocation(writer: Arc<SessionWriter>) -> Result<(), String> 
 }
 
 fn prepare_session_for_runtime(
-    mut session: AppSession,
-    workspace: Option<&caudra_workspace::WorkspaceSession>,
+    session: AppSession,
     allow_workspace_recovery: bool,
 ) -> Result<AppSession, String> {
-    validate_session_focus(&session, workspace)?;
-    if let Some(workspace) = workspace {
-        let binding = StoredWorkspaceBinding::new_with_cursor(
-            workspace.binding().clone(),
-            workspace.cursor().clone(),
-            session
-                .workspace_binding()
-                .and_then(|binding| binding.cursor_label().map(str::to_owned)),
-        )
-        .map_err(|error| error.to_string())?;
-        session
-            .replace_workspace_cursor(binding)
-            .map_err(|error| error.to_string())?;
-        return Ok(session);
-    }
     validate_session_cwd(&session)?;
     if !allow_workspace_recovery && session.meta.pending_revert.is_some() {
         return Err(format!(
@@ -1529,7 +1462,6 @@ struct SpawnCtx {
     permissions: Arc<PermissionManager>,
     pattern_suggestion_loader: Option<PatternSuggestionLoader>,
     permission_authority_factory: Option<PermissionAuthorityFactory>,
-    shell_environment: ShellEnvironmentTarget,
     timeouts: Timeouts,
     custom_commands: Arc<[CustomCommand]>,
     no_commands: bool,
@@ -1559,14 +1491,7 @@ struct SpawnCtx {
     update_flow: UpdateFlow,
     config_problems: Arc<ConfigProblems>,
     untrusted_init_lua: Option<UntrustedInit>,
-    workspace_session: Option<WorkspaceSession>,
     websearch: Option<WebsearchControl>,
-    /// The directory Caudra itself runs in, kept only for a remote Workcell session:
-    /// there `{cwd}` names a path on the remote host, and the local checkout is a
-    /// second, separate source of instruction files.
-    host_cwd: Option<PathBuf>,
-    remote_platform: Option<String>,
-    local_documents: Option<Arc<caudra_storage::local_documents::LocalDocumentStore>>,
     releases: Releases,
     restore_holds: RestoreHolds,
     vacates: VacateAsks,
@@ -1633,10 +1558,7 @@ impl SpawnCtx {
         current: &AppSession,
         mode: Option<StoredMode>,
     ) -> Result<SessionTab, String> {
-        let mut session = current.workspace_binding().map_or_else(
-            || AppSession::new(&current.model, &current.cwd),
-            |binding| AppSession::new_with_workspace(&current.model, &current.cwd, binding.clone()),
-        );
+        let mut session = AppSession::new(&current.model, &current.cwd);
         session.meta.mode = mode;
         let lease = SessionLease::acquire(&self.storage, session.id)
             .map_err(|error| format!("Failed to reserve new session: {error}"))?;
@@ -1740,33 +1662,27 @@ impl SpawnCtx {
     /// the process's, whose files it then reads on its own.
     fn foreign_root<'a>(&self, session: &'a AppSession) -> Option<&'a Path> {
         let root = Path::new(&session.cwd);
-        (self.workspace_session.is_none()
-            && canonical_cwd(root).is_ok_and(|root| root != self.permissions.project_cwd()))
-        .then_some(root)
+        canonical_cwd(root)
+            .is_ok_and(|root| root != self.permissions.project_cwd())
+            .then_some(root)
     }
 
     /// The MCP servers a local tab working in `cwd` runs, started unless a
     /// tab there or the process already runs them.
     fn mcp_for(&self, cwd: &Path) -> Arc<RootMcp> {
         match canonical_cwd(cwd) {
-            Ok(root) if self.workspace_session.is_none() => {
-                self.root_mcps.acquire(&root, self.start_mcp)
-            }
-            _ => Arc::clone(&self.mcp),
+            Ok(root) => self.root_mcps.acquire(&root, self.start_mcp),
+            Err(_) => Arc::clone(&self.mcp),
         }
     }
 
     /// Opens `app`'s session on the host as the tab holds it, under `lease`, on the profile the
-    /// tab resolved for it. A workspace session opens in the directory Caudra runs in.
+    /// tab resolved for it.
     fn attach_open(&self, app: &App, lease: &Arc<SessionLease>) -> Open {
         let mut session = AppSession::clone(&app.state.session);
         session.meta.system_prompt_profile = Some(app.state.system_prompt_profile_name.clone());
         session.meta.execution_mode = Some(app.state.applied_mode.into());
-        let cwd = self
-            .host_cwd
-            .clone()
-            .filter(|_| app.workspace_session.is_some())
-            .unwrap_or_else(|| PathBuf::from(&session.cwd));
+        let cwd = PathBuf::from(&session.cwd);
         Open::Attach {
             session: Box::new(session),
             lease: Arc::clone(lease),
@@ -1830,7 +1746,6 @@ impl SpawnCtx {
                 armings,
                 user_config_dir: None,
             },
-            workspace: self.tab_workspace(app),
             resolver: Some(self.resolver(
                 app.state.system_prompt_profile.as_ref(),
                 Arc::clone(app.command_palette.custom_commands()),
@@ -1853,20 +1768,6 @@ impl SpawnCtx {
         })
     }
 
-    /// The remote workspace `app`'s session works in, which the host never resolves itself.
-    fn tab_workspace(&self, app: &App) -> Option<TabWorkspace> {
-        Some(TabWorkspace {
-            session: app.workspace_session.clone()?,
-            project_context: Arc::clone(app.remote_project_context.as_ref()?),
-            binding: app.state.session.workspace_binding()?.clone(),
-            environment: RemoteEnvironment {
-                cwd: app.state.session.cwd.clone(),
-                platform: self.remote_platform.clone()?,
-            },
-            host_cwd: self.host_cwd.clone()?,
-        })
-    }
-
     /// Resolves what a tab's session runs with from this process's config, keeping `profile`
     /// in its catalog and offering the tab's `custom_commands`.
     fn resolver(
@@ -1878,17 +1779,15 @@ impl SpawnCtx {
         let snapshots = self.snapshots;
         let change_stores = self.change_stores.clone();
         let prompt_profiles = Arc::clone(&self.prompt_profiles).keeping(profile);
-        let local_documents = self.local_documents.clone();
         let automations = self.automations.clone();
         let autopilot = self.autopilot.clone();
-        Arc::new(move |_, _| {
+        Arc::new(move |_| {
             Ok(AcpRuntime {
                 config: config.clone(),
                 snapshots,
                 change_stores: change_stores.clone(),
                 prompt_profiles: Arc::clone(&prompt_profiles),
                 registry: Arc::clone(ToolRegistry::global_arc()),
-                local_documents: local_documents.clone(),
                 automations: automations.clone(),
                 autopilot: autopilot.clone(),
                 automation_http: automation_http_client(),
@@ -1908,8 +1807,7 @@ impl SpawnCtx {
         self.spawn_runtime_on(tab, self.model_slot.load_full(), automations, progress)
     }
 
-    /// [`Self::spawn_runtime`] on `model` instead of the new-tab default. A remote session waits
-    /// here for the network; [`EventLoop::open_tab`] waits off the loop instead.
+    /// [`Self::spawn_runtime`] on `model` instead of the new-tab default.
     fn spawn_runtime_on(
         &self,
         tab: SessionTab,
@@ -1917,17 +1815,8 @@ impl SpawnCtx {
         automations: Vec<ProfileArming>,
         progress: LoadProgress<'_>,
     ) -> Result<SessionRuntime, String> {
-        let mut admitted = self.admit_tab(tab)?;
-        let remote = match &self.workspace_session {
-            Some(workspace) => {
-                let (session, remote) =
-                    smol::block_on(resume_remote(admitted.session, workspace.clone()))?;
-                admitted.session = session;
-                Some(remote)
-            }
-            None => None,
-        };
-        self.finish_runtime(admitted, remote, model, automations, progress)
+        let admitted = self.admit_tab(tab)?;
+        self.finish_runtime(admitted, model, automations, progress)
     }
 
     /// Checks `tab`'s lease, the part of an open that never leaves this machine.
@@ -1958,12 +1847,10 @@ impl SpawnCtx {
         })
     }
 
-    /// Starts the runtime of a tab [`Self::admit_tab`] admitted, on the workspace and project
-    /// context a remote session resumed with.
+    /// Starts the runtime of a tab [`Self::admit_tab`] admitted.
     fn finish_runtime(
         &self,
         tab: AdmittedTab,
-        remote: Option<RemoteOpening>,
         model: Arc<ModelSlot>,
         automations: Vec<ProfileArming>,
         progress: LoadProgress<'_>,
@@ -1980,36 +1867,8 @@ impl SpawnCtx {
             elapsed
         };
         let session_id = session.id;
-        let (workspace_session, remote_project_context) = remote
-            .map(|remote| (remote.workspace, remote.context))
-            .unzip();
-        let mut session = prepare_session_for_runtime(
-            session,
-            workspace_session.as_ref(),
-            self.allow_workspace_recovery,
-        )?;
-        if let Some(workspace) = &workspace_session {
-            let stored =
-                caudra_storage::workspace_binding::StoredWorkspaceBinding::new_with_cursor(
-                    workspace.binding().clone(),
-                    workspace.cursor().clone(),
-                    session
-                        .workspace_binding()
-                        .and_then(|binding| binding.cursor_label().map(str::to_owned)),
-                )
-                .map_err(|error| format!("Remote workspace identity is invalid: {error}"))?;
-            if let Some(binding) = session.workspace_binding()
-                && !binding.exact_scope_eq(&stored)
-            {
-                return Err("Remote session belongs to a different workspace cursor".into());
-            }
-        }
-        let changes = SessionChanges::attach(
-            &mut session,
-            workspace_session.as_ref(),
-            &self.change_stores,
-            &self.snapshots,
-        );
+        let mut session = prepare_session_for_runtime(session, self.allow_workspace_recovery)?;
+        let changes = SessionChanges::attach(&mut session, &self.change_stores, &self.snapshots);
         let change_recorder =
             RecorderSlot::new(ArcSwapOption::from(changes.recorder.clone().map(Arc::new)));
         let prepare_ms = lap();
@@ -2043,11 +1902,6 @@ impl SpawnCtx {
         let model_slot = Arc::new(ArcSwap::new(model));
         let commands = if self.no_commands {
             Arc::from([])
-        } else if let Some(context) = &remote_project_context {
-            Arc::from(caudra_agent::command::discover_remote_commands(
-                context,
-                &self.config.builtin_skills.packs(),
-            ))
         } else if let Some(root) = self.foreign_root(&session) {
             Arc::from(caudra_agent::command::discover_commands(
                 root,
@@ -2079,29 +1933,18 @@ impl SpawnCtx {
             self.lua_event_handle.clone(),
             Arc::clone(&self.model_policy),
             Arc::clone(&self.prompt_profiles),
-            workspace_session.clone(),
             self.config.features,
         );
-        app.local_documents = self.local_documents.clone();
         app.summarize_memory = self.config.summarize_memory;
         app.memory_config = self.config.memory.clone();
         app.skill_packs = self.config.builtin_skills.packs();
         app.settings.task_model_choice = self.config.task_model_choice;
-        app.shell_env.target = self.shell_environment.clone();
         app.settings.websearch = self.websearch.clone();
         app.conversation_permissions = conversation_permissions;
         app.permission_authority_factory = self.permission_authority_factory.clone();
         app.sync_permission_authority()
             .map_err(|error| error.to_string())?;
         app.no_commands = self.no_commands;
-        if let Some(warning) = remote_project_context
-            .as_ref()
-            .and_then(|context| context.skipped_warning())
-        {
-            app.state.warnings.push(warning);
-        }
-        app.remote_project_context = remote_project_context;
-        app.reconcile_plan_target();
         let app_new_ms = lap();
         app.snapshots_config = self.snapshots;
         app.models_config = self.models.clone();
@@ -2185,39 +2028,6 @@ struct AdmittedTab {
     session: AppSession,
     lease: Arc<SessionLease>,
     started: Instant,
-}
-
-/// The workspace a remote session resumed in and the project context it works with.
-struct RemoteOpening {
-    workspace: WorkspaceSession,
-    context: Arc<RemoteProjectContext>,
-}
-
-type Resumed = Result<(AppSession, RemoteOpening), String>;
-
-/// The network round trips of opening a remote session: resuming it in `workspace` and loading
-/// the project context there.
-async fn resume_remote(mut session: AppSession, workspace: WorkspaceSession) -> Resumed {
-    let workspace = caudra_agent::resume_workspace_session(&mut session, &workspace).await?;
-    let context = load_remote_project_context(&workspace)
-        .await
-        .map_err(|error| error.to_string())?;
-    Ok((session, RemoteOpening { workspace, context }))
-}
-
-/// A remote session opening in a tab of its own, which waits off the loop
-/// for the network behind every open asked before it.
-struct PendingOpen {
-    id: SessionId,
-    lease: Arc<SessionLease>,
-    started: Instant,
-    model: Arc<ModelSlot>,
-    then: OpenThen,
-    /// The focuses asked for the session while it opens, which land once it does.
-    joined: Vec<Joined>,
-    loading: LoadingScreen,
-    /// The round trips, until they start.
-    resume: Option<Boxed<Resumed>>,
 }
 
 /// What follows once the runtime of a tab opening off the loop starts, or
@@ -2405,10 +2215,6 @@ pub(crate) struct EventLoop<'t> {
     retitled_tx: flume::Sender<Retitled>,
     caveat_rx: flume::Receiver<AutopilotCaveats>,
     caveat_tx: flume::Sender<AutopilotCaveats>,
-    /// Remote opens, oldest first: only the oldest one's round trips run.
-    pending_opens: VecDeque<PendingOpen>,
-    resumed_rx: flume::Receiver<Box<Resumed>>,
-    resumed_tx: flume::Sender<Box<Resumed>>,
     ui_action_rx: flume::Receiver<UiAction>,
     worktrees: Backend,
     host_workspaces: Option<Arc<dyn Workspaces>>,
@@ -2540,7 +2346,6 @@ enum Wake {
     Warn(String),
     Title(GeneratedTitle),
     OpeningPrompt(OpeningPrompt),
-    Resumed(Box<Resumed>),
     Attached(Box<Attached>),
     Moved(Moved),
     ForkedOnHost(Box<ForkedOnHost>),
@@ -2773,7 +2578,6 @@ impl<'t> EventLoop<'t> {
             permissions,
             pattern_suggestion_loader,
             permission_authority_factory,
-            shell_environment,
             timeouts,
             exit_on_done,
             lua_command_reader,
@@ -2789,11 +2593,7 @@ impl<'t> EventLoop<'t> {
             host_reporter,
             worktrees,
             host_workspaces,
-            workspace_session,
-            remote_platform,
             websearch,
-            remote_project_context: _,
-            local_documents,
         } = params;
 
         let started = Instant::now();
@@ -2841,7 +2641,6 @@ impl<'t> EventLoop<'t> {
         let (opening_tx, opening_rx) = flume::unbounded::<OpeningPrompt>();
         let (retitled_tx, retitled_rx) = flume::unbounded::<Retitled>();
         let (caveat_tx, caveat_rx) = flume::unbounded::<AutopilotCaveats>();
-        let (resumed_tx, resumed_rx) = flume::unbounded::<Box<Resumed>>();
 
         match ui_config.math {
             caudra_config::MathStyle::Unicode => caudra_markdown::render::MathStyle::Unicode,
@@ -2863,9 +2662,7 @@ impl<'t> EventLoop<'t> {
             attachments: Attachments::new(attacher, lister, mover).with_desk(commission_desk),
             status_host: peer_host.clone(),
             peer_host: peer_host.filter(|host| {
-                host.messaging()
-                    && config.features.enabled(Feature::AgentMessaging)
-                    && workspace_session.is_none()
+                host.messaging() && config.features.enabled(Feature::AgentMessaging)
             }),
             storage,
             background_enabled: !exit_on_done,
@@ -2884,7 +2681,6 @@ impl<'t> EventLoop<'t> {
             permissions,
             pattern_suggestion_loader,
             permission_authority_factory,
-            shell_environment,
             timeouts,
             custom_commands: Arc::from(commands),
             no_commands,
@@ -2908,11 +2704,7 @@ impl<'t> EventLoop<'t> {
             update_flow,
             config_problems: Arc::default(),
             untrusted_init_lua,
-            host_cwd: workspace_session.as_ref().map(|_| cwd.clone()),
-            workspace_session,
-            remote_platform,
             websearch,
-            local_documents,
             releases: Releases::default(),
             restore_holds: RestoreHolds::default(),
             vacates: VacateAsks::default(),
@@ -3018,9 +2810,6 @@ impl<'t> EventLoop<'t> {
             retitled_tx,
             caveat_rx,
             caveat_tx,
-            pending_opens: VecDeque::new(),
-            resumed_rx,
-            resumed_tx,
             ui_action_rx,
             worktrees,
             host_workspaces,
@@ -3161,9 +2950,6 @@ impl<'t> EventLoop<'t> {
     /// it; the next frame shows it again. A load that succeeds keeps the card
     /// in [`Self::loading`] until that frame is composed.
     fn show_loading(&mut self, title: &str) -> LoadingScreen {
-        if self.open_card_up() {
-            return LoadingScreen::idle();
-        }
         let screen = match self.paint() {
             Ok(frame) => frame.buffer.clone(),
             Err(error) => {
@@ -3176,12 +2962,6 @@ impl<'t> EventLoop<'t> {
         }
         inline_image::repaint();
         LoadingScreen::show(&screen, title)
-    }
-
-    fn open_card_up(&self) -> bool {
-        self.pending_opens
-            .iter()
-            .any(|open| open.loading.is_active())
     }
 
     pub(crate) fn run(mut self, mut initial_prompt: Option<String>) -> Result<ShutdownReport> {
@@ -3227,8 +3007,7 @@ impl<'t> EventLoop<'t> {
                 .sessions
                 .iter()
                 .any(|rt| rt.app.exit_request != ExitRequest::None);
-            // The card of a remote open paints its cells until the open ends.
-            let owed = !self.open_card_up() && dirty.take();
+            let owed = dirty.take();
             let painted = owed && limiter.admit(Instant::now(), urgent);
             if painted {
                 urgent = false;
@@ -3294,13 +3073,11 @@ impl<'t> EventLoop<'t> {
     /// Wait for the next event from any source, or time out so animations
     /// and periodic polls keep running. `Duration::ZERO` drains whatever is
     /// already pending.
-    /// While a remote open or a session's step waits, input, UI actions, linked
-    /// tabs and config changes wait in their channels, as they
-    /// did while the loop waited on the network or the session itself. The
-    /// stepping session's own events wait until its step lands.
+    /// While a session's step waits, input, UI actions, linked tabs and config
+    /// changes wait in their channels, as they did while the loop waited on the
+    /// session itself. The stepping session's own events wait until its step lands.
     fn next_wake(&self, timeout: Duration) -> Option<Wake> {
-        let holding = !self.pending_opens.is_empty()
-            || self.relocation_reserving.is_some()
+        let holding = self.relocation_reserving.is_some()
             || self.sessions.iter().any(SessionRuntime::stepping)
             || self.sessions.iter().any(SessionRuntime::reserving);
         let mut sel = flume::Selector::new();
@@ -3313,7 +3090,6 @@ impl<'t> EventLoop<'t> {
                 sel = sel.recv(&self.ui_action_rx, |res| res.ok().map(Wake::Ui));
             }
         }
-        sel = sel.recv(&self.resumed_rx, |res| res.ok().map(Wake::Resumed));
         sel = sel.recv(&self.warn_rx, |res| res.ok().map(Wake::Warn));
         sel = sel.recv(&self.title_rx, |res| res.ok().map(Wake::Title));
         sel = sel.recv(&self.opening_rx, |res| res.ok().map(Wake::OpeningPrompt));
@@ -3454,7 +3230,7 @@ impl<'t> EventLoop<'t> {
                     .app
                     .delivery_reported(*report, Instant::now());
             }
-            Wake::Shell(i, event) => self.handle_shell_event(i, event),
+            Wake::Shell(i, event) => self.sessions[i].app.handle_shell_event(event),
             Wake::Warn(warning) => {
                 // The one place every background warning passes through. A
                 // flash fades and the user may not be looking, so the log is
@@ -3464,7 +3240,6 @@ impl<'t> EventLoop<'t> {
             }
             Wake::Title(GeneratedTitle { id, result }) => self.apply_generated_title(id, result),
             Wake::OpeningPrompt(opening) => self.name_session(opening),
-            Wake::Resumed(resumed) => self.finish_open(*resumed),
             Wake::Attached(attached) => self.land_attachment(*attached),
             Wake::Moved(moved) => self.land_move(moved),
             Wake::ForkedOnHost(forked) => self.land_host_fork(*forked),
@@ -3498,26 +3273,6 @@ impl<'t> EventLoop<'t> {
         Ok(())
     }
 
-    fn handle_shell_event(&mut self, index: usize, event: ShellEvent) {
-        let ShellEvent::RemoteDirectoryResolved { previous, result } = event else {
-            self.sessions[index].app.handle_shell_event(event);
-            return;
-        };
-        if self.sessions[index].app.workspace_session.is_none() {
-            return;
-        }
-        let change = match *result {
-            Ok(change) => change,
-            Err(error) => {
-                self.sessions[index].app.flash(error);
-                return;
-            }
-        };
-        if let Err(error) = self.sessions[index].start_remote_cd(previous, Box::new(change)) {
-            self.sessions[index].app.flash(error.to_string());
-        }
-    }
-
     fn land_step(&mut self, index: usize, landed: Landed) {
         if let Landed::Reopened(opened) = landed {
             return self.land_reopen(index, *opened);
@@ -3530,13 +3285,8 @@ impl<'t> EventLoop<'t> {
             return self.land_restore_reserved(index, reserved);
         }
         let runtime = &mut self.sessions[index];
-        match runtime.land_step(landed, &self.ctx) {
-            Ok(Some(_)) => {
-                let moved = format!("cd {}", runtime.app.state.session.cwd);
-                runtime.app.flash(moved);
-            }
-            Ok(None) => {}
-            Err(error) => runtime.app.flash(error.to_string()),
+        if let Err(error) = runtime.land_step(landed, &self.ctx) {
+            runtime.app.flash(error.to_string());
         }
     }
 
@@ -3966,7 +3716,7 @@ impl<'t> EventLoop<'t> {
                     "status": status.as_str(),
                     "focused": focused,
                 }),
-                rt.app.local_directory(),
+                Some(rt.app.local_directory()),
             );
         }
         // A session you cannot see has no other way to say it wants you, so
@@ -3988,7 +3738,7 @@ impl<'t> EventLoop<'t> {
         for rt in &mut self.sessions {
             dirty |= rt.app.reconcile_tasks();
             let session_id = rt.app.state.session.id;
-            let directory = rt.app.local_directory();
+            let directory = Some(rt.app.local_directory());
             diff_task_states(&mut rt.last_tasks, rt.app.task_states(), |task| {
                 handle.fire_session_autocmd(
                     "TaskStatusChanged",
@@ -4606,7 +4356,7 @@ impl<'t> EventLoop<'t> {
             install_fork_draft(&mut session, draft);
         }
         let id = session.id;
-        let (tab, host_warning) = match self.fork_host(idx, &session) {
+        let (tab, host_warning) = match self.fork_host() {
             Some(host) => match fork_tab::open_in_host_tab(
                 host,
                 &self.ctx.storage_writer,
@@ -4667,9 +4417,6 @@ impl<'t> EventLoop<'t> {
     /// hears how it went, and `jump` is the hit to land on once it is focused.
     fn focus_session(&mut self, id: SessionId, asker: Asker, jump: Option<HistoryRef>) {
         let focus = Joined { asker, jump };
-        if let Some(open) = self.pending_opens.iter_mut().find(|open| open.id == id) {
-            return open.joined.push(focus);
-        }
         match self.bring_up(id) {
             Ok(None) => self.focus_landed(id, focus),
             Ok(Some(FocusOpen {
@@ -4685,10 +4432,7 @@ impl<'t> EventLoop<'t> {
     /// comes back to open.
     fn bring_up(&mut self, id: SessionId) -> Result<Option<FocusOpen>, String> {
         if let Some(i) = self.position(id) {
-            validate_session_focus(
-                &self.sessions[i].app.state.session,
-                self.sessions[i].app.workspace_session.as_ref(),
-            )?;
+            validate_session_cwd(&self.sessions[i].app.state.session)?;
             self.focused = i;
             return Ok(None);
         }
@@ -4715,14 +4459,11 @@ impl<'t> EventLoop<'t> {
         progress.session(0, 1, &session.title);
         // Both branches below end with this session in a tab the writer saves.
         self.ctx.storage_writer.adopt_cursor(cursor);
-        if self.ctx.workspace_session.is_none() {
-            validate_session_focus(&session, None)?;
-        }
+        validate_session_cwd(&session)?;
         let (profile_name, profile) = self.ctx.resolve_prompt_profile(&session)?;
         let focused = &mut self.sessions[self.focused];
         let reuses_tab = focused.quiescent()
             && !focused.app.has_content()
-            && self.ctx.workspace_session.is_none()
             && same_directory(
                 Path::new(&focused.app.state.session.cwd),
                 Path::new(&session.cwd),
@@ -4775,8 +4516,7 @@ impl<'t> EventLoop<'t> {
     }
 
     /// Opens `tab` in a tab of its own, does what `then` says, and lands the
-    /// `joined` focuses. A remote session waits for its round trips off the
-    /// loop, behind every open asked before it, with `loading` up meanwhile.
+    /// `joined` focuses.
     fn open_tab(
         &mut self,
         tab: SessionTab,
@@ -4785,78 +4525,9 @@ impl<'t> EventLoop<'t> {
         loading: LoadingScreen,
     ) {
         let model = self.ctx.model_slot.load_full();
-        let Some(workspace) = self.ctx.workspace_session.clone() else {
-            let runtime = self
-                .ctx
-                .spawn_runtime_on(tab, model, Vec::new(), loading.progress());
-            return self.opened(runtime, then, joined, loading);
-        };
-        let AdmittedTab {
-            session,
-            lease,
-            started,
-        } = match self.ctx.admit_tab(tab) {
-            Ok(admitted) => admitted,
-            Err(error) => return self.opened(Err(error), then, joined, loading),
-        };
-        self.pending_opens.push_back(PendingOpen {
-            id: session.id,
-            lease,
-            started,
-            model,
-            then,
-            joined,
-            loading,
-            resume: Some(Box::pin(resume_remote(session, workspace))),
-        });
-        self.resume_next();
-    }
-
-    /// Starts the round trips of the oldest remote open, unless they run.
-    fn resume_next(&mut self) {
-        let Some(resume) = self
-            .pending_opens
-            .front_mut()
-            .and_then(|open| open.resume.take())
-        else {
-            return;
-        };
-        let resumed = self.resumed_tx.clone();
-        smol::spawn(async move {
-            let _ = resumed.send(Box::new(resume.await));
-        })
-        .detach();
-    }
-
-    /// Starts the runtime of the oldest remote open, whose round trips came
-    /// back, and the round trips of the next one.
-    fn finish_open(&mut self, resumed: Resumed) {
-        let Some(PendingOpen {
-            lease,
-            started,
-            model,
-            then,
-            joined,
-            loading,
-            ..
-        }) = self.pending_opens.pop_front()
-        else {
-            return;
-        };
-        self.resume_next();
-        let runtime = resumed.and_then(|(session, remote)| {
-            self.ctx.finish_runtime(
-                AdmittedTab {
-                    session,
-                    lease,
-                    started,
-                },
-                Some(remote),
-                model,
-                Vec::new(),
-                loading.progress(),
-            )
-        });
+        let runtime = self
+            .ctx
+            .spawn_runtime_on(tab, model, Vec::new(), loading.progress());
         self.opened(runtime, then, joined, loading);
     }
 
@@ -4996,7 +4667,7 @@ impl<'t> EventLoop<'t> {
                     Some(&id.to_string()),
                 );
                 let app = &mut self.sessions[child].app;
-                let warning = app.adopt_plan(&handoff);
+                app.adopt_plan(&handoff);
                 let actions = app.finish_plan_handoff(*handoff);
                 self.dispatch(child, actions);
                 if let Some((started, published)) = started.zip(published) {
@@ -5005,8 +4676,10 @@ impl<'t> EventLoop<'t> {
                             .recv_async()
                             .await
                             .unwrap_or_else(|_| Err(TAB_CLOSED.to_owned()));
-                        let _ = started
-                            .send(session.map(|session| HostImplemented { session, warning }));
+                        let _ = started.send(session.map(|session| HostImplemented {
+                            session,
+                            warning: None,
+                        }));
                     })
                     .detach();
                 }
@@ -5339,12 +5012,7 @@ impl<'t> EventLoop<'t> {
     }
 
     fn relocation_available(&self) -> Result<(), String> {
-        if self.ctx.storage.is_ephemeral()
-            || self
-                .sessions
-                .iter()
-                .any(|runtime| runtime.app.workspace_session.is_some())
-        {
+        if self.ctx.storage.is_ephemeral() {
             return Err(RELOCATION_LOCAL_ERR.into());
         }
         Ok(())
@@ -5690,14 +5358,12 @@ impl<'t> EventLoop<'t> {
         self.focus_session(id, Asker::Tab(Some(tab)), Some(reference));
     }
 
-    /// The host a fork from the session at `idx` opens a tab in, when a
-    /// Caudra there can load the fork.
-    fn fork_host(&self, idx: usize, fork: &AppSession) -> Option<&dyn Workspaces> {
-        let remote = self.sessions[idx].app.workspace_session.is_some();
-        let ephemeral = self.ctx.storage.is_ephemeral();
+    /// The host a fork opens a tab in, when a Caudra there can load it: only from a store
+    /// that outlives this process.
+    fn fork_host(&self) -> Option<&dyn Workspaces> {
         self.host_workspaces
             .as_deref()
-            .filter(|_| fork_tab::opens_in_host_tab(fork, remote, ephemeral))
+            .filter(|_| !self.ctx.storage.is_ephemeral())
     }
 
     fn open_worktrees(&mut self, idx: usize, view: WorktreeView) {
@@ -5972,57 +5638,6 @@ impl<'t> EventLoop<'t> {
             Action::WatchCommission(request) => self.watch_commission(idx, *request),
             Action::SteerCommission(steer) => self.steer_commission(idx, steer),
             Action::MoveToServer(when) => self.move_to_server(idx, when),
-            Action::RemoteControl(args) => {
-                if matches!(
-                    WorkspaceControlCommand::parse(&args),
-                    Ok(WorkspaceControlCommand::Reconnect)
-                ) && let Some(authority) = self.sessions[idx]
-                    .app
-                    .workspace_session
-                    .as_ref()
-                    .map(|workspace| workspace.binding().authority().clone())
-                {
-                    for runtime in &mut self.sessions {
-                        if runtime
-                            .app
-                            .workspace_session
-                            .as_ref()
-                            .is_some_and(|workspace| workspace.binding().authority() == &authority)
-                        {
-                            runtime.app.invalidate_permission_authority();
-                        }
-                    }
-                }
-                let runtime = &self.sessions[idx];
-                spawn_remote_control(
-                    runtime.app.workspace_session.clone(),
-                    args,
-                    runtime.shell_tx.clone(),
-                );
-            }
-            Action::ChangeRemoteWorkingDirectory(path) => {
-                let runtime = &mut self.sessions[idx];
-                if !runtime.quiescent() {
-                    runtime.app.flash(
-                        "Cannot change the remote directory while the session has active or queued work"
-                            .into(),
-                    );
-                    return;
-                }
-                let Some(workspace) = runtime.app.workspace_session.clone() else {
-                    runtime
-                        .app
-                        .flash("cd: remote workspace is unavailable".into());
-                    return;
-                };
-                let Some(binding) = runtime.app.state.session.workspace_binding().cloned() else {
-                    runtime
-                        .app
-                        .flash("cd: session workspace binding is unavailable".into());
-                    return;
-                };
-                spawn_remote_cd(workspace, binding, path, runtime.shell_tx.clone());
-            }
             Action::ChangeModel(spec) => {
                 match self.apply_own(idx, |reply| ControlRequest::SetModel { spec, reply }) {
                     Ok(_) => self.adopt_default_model(idx),
@@ -6202,26 +5817,14 @@ impl<'t> EventLoop<'t> {
                 let rt = &mut self.sessions[idx];
                 let (trigger, cancel) = CancelToken::new();
                 rt.app.shell.add_trigger(trigger);
-                if let Some(workspace) = rt.app.workspace_session.clone() {
-                    spawn_remote_shell(
-                        RemoteShellTarget { workspace },
-                        command,
-                        id,
-                        visible,
-                        rt.shell_tx.clone(),
-                        cancel,
-                        self.ctx.config.clone(),
-                    );
-                } else {
-                    spawn_shell(
-                        command,
-                        id,
-                        visible,
-                        rt.shell_tx.clone(),
-                        cancel,
-                        self.ctx.config.clone(),
-                    );
-                }
+                spawn_shell(
+                    command,
+                    id,
+                    visible,
+                    rt.shell_tx.clone(),
+                    cancel,
+                    self.ctx.config.clone(),
+                );
             }
             Action::OpenUrl(target) => {
                 if terminal::local_url_opener_available() {
@@ -6556,8 +6159,6 @@ impl<'t> EventLoop<'t> {
     }
 
     fn shutdown(mut self, state: PaneState) -> Result<ShutdownReport> {
-        // An open still waiting saves nothing, as one that failed.
-        self.pending_opens.clear();
         // A step landing late would leave the session where its runtime no
         // longer is, so each one ends before the sessions close.
         for runtime in &mut self.sessions {
@@ -6849,10 +6450,9 @@ mod tests {
     use crate::components::docs_modal::fixture as docs_fixture;
     use crate::components::{key, test_model};
     use crate::test_host;
-    use caudra_acp::HostLua;
+
     use caudra_agent::McpConfigErrors;
     use caudra_agent::permissions::{AutopilotNote, PermissionRequest};
-    use caudra_agent::resume_testing::{gated_remote_workspace, remote_workspace};
     use caudra_agent::session::control::{ControlReply, Leave, SessionCommand};
     use caudra_agent::session::{BacklogLimits, SessionEvents};
     use caudra_agent::tools::native::plan::PlanTarget;
@@ -6868,10 +6468,9 @@ mod tests {
     use caudra_providers::tokens::estimate_tokens;
     use caudra_providers::{CacheKey, ModelInfo, ProviderEvent, RequestOptions, StreamResponse};
     use caudra_providers::{ImageMediaType, ImageSource, TokenUsage};
-    use caudra_storage::history_search::HistoryStream;
-    use caudra_storage::id::{ControllerId, ItemId, MessageId};
-    use caudra_storage::sessions::{PendingConversationRevert, PermissionMode, hold_lease_catalog};
-    use caudra_workspace::{WorkspaceError, WorkspacePath, WorkspaceReadService};
+
+    use caudra_storage::id::{ControllerId, MessageId};
+    use caudra_storage::sessions::{PendingConversationRevert, hold_lease_catalog};
     use crossterm::event::{ColorScheme, KeyCode, KeyEvent};
     use ratatui::backend::CrosstermBackend;
     use ratatui::layout::Rect;
@@ -7110,7 +6709,6 @@ mod tests {
             permissions: Arc::clone(&source.permissions),
             pattern_suggestion_loader: None,
             permission_authority_factory: None,
-            shell_environment: ShellEnvironmentTarget::Local,
             timeouts: Timeouts::default(),
             custom_commands: Arc::from([]),
             no_commands: true,
@@ -7138,11 +6736,7 @@ mod tests {
             update_flow: UpdateFlow::default(),
             config_problems: Arc::default(),
             untrusted_init_lua: None,
-            workspace_session: None,
             websearch: None,
-            host_cwd: None,
-            remote_platform: None,
-            local_documents: None,
             releases: Releases::default(),
             restore_holds: RestoreHolds::default(),
             vacates: VacateAsks::default(),
@@ -7402,7 +6996,6 @@ mod tests {
     const HOST_BLOCKER: &str = "Permission requested";
     const WRONG_STEP: &str = "a notch of the wheel carried the wrong distance";
     const REMOTE_ROOT: &str = "remote-root";
-    const REMOTE_OTHER: &str = "remote-other";
     const RELOCATION_MODEL: &str = "test-model";
     const SIBLING_TITLE: &str = "Subagent connection failures";
     const RELOCATION_SOURCE: &str = "/relocation-source";
@@ -7449,7 +7042,6 @@ mod tests {
             EventHandle::disconnected_for_test(),
             Arc::new(ModelPolicy::default()),
             Arc::new(PromptProfileCatalog::default()),
-            None,
             FeatureFlags::all(),
         )
     }
@@ -8287,78 +7879,6 @@ mod tests {
     }
 
     #[test]
-    fn remote_workspace_quiescence_does_not_probe_local_paths() {
-        let target = StoredWorkspaceBinding::local_from_cwd(REMOTE_ROOT);
-        let same = StoredWorkspaceBinding::local_from_cwd(REMOTE_ROOT);
-        let other = StoredWorkspaceBinding::local_from_cwd(REMOTE_OTHER);
-
-        assert!(!matching_remote_workspace_quiescent(
-            &target,
-            [(Some(&same), true), (Some(&same), false)]
-        ));
-        assert!(matching_remote_workspace_quiescent(
-            &target,
-            [(Some(&same), true), (Some(&other), false)]
-        ));
-    }
-
-    #[test]
-    fn remote_focus_never_resolves_client_cwd() {
-        use caudra_workspace::{
-            ResourceId, ResourceScope, WorkspaceCursor, WorkspaceHandle, WorkspaceSession,
-        };
-
-        let local = StoredWorkspaceBinding::local_from_cwd(REMOTE_ROOT);
-        let remote: StoredWorkspaceBinding = serde_json::from_str(
-            &serde_json::to_string(&local)
-                .unwrap()
-                .replace("caudra:local:v1", "https://remote.example"),
-        )
-        .unwrap();
-        let cursor = WorkspaceCursor::new(
-            remote.binding(),
-            ResourceScope::root(ResourceId::new(REMOTE_ROOT).unwrap()),
-            0,
-            remote.cwd_handle().clone(),
-        );
-        let remote = remote.with_cursor(cursor.clone()).unwrap();
-        let workspace = WorkspaceSession::new(
-            WorkspaceHandle::new(
-                remote.binding().authority().clone(),
-                Default::default(),
-                Default::default(),
-            )
-            .unwrap(),
-            remote.binding().clone(),
-            cursor,
-        )
-        .unwrap();
-        let temp = tempfile::tempdir().unwrap();
-        let missing = temp.path().join("does-not-exist");
-        let session = AppSession::new_with_workspace(
-            "test/model",
-            &missing.to_string_lossy(),
-            remote.clone(),
-        );
-        validate_session_focus(&session, Some(&workspace)).unwrap();
-        assert!(!missing.exists());
-        assert!(validate_session_focus(&session, None).is_err());
-        let local = AppSession::new("test/model", &missing.to_string_lossy());
-        assert!(validate_session_focus(&local, Some(&workspace)).is_err());
-        let canary_dir = tempfile::tempdir_in(".").unwrap();
-        let canary_path = canary_dir.path().join("client-canary");
-        let logical_path = format!(
-            "{}/client-canary",
-            canary_dir.path().file_name().unwrap().to_str().unwrap()
-        );
-        const CANARY: &[u8] = b"client file must remain untouched";
-        std::fs::write(&canary_path, CANARY).unwrap();
-        let session = AppSession::new_with_workspace("test/model", &logical_path, remote);
-        validate_session_focus(&session, Some(&workspace)).unwrap();
-        assert_eq!(std::fs::read(&canary_path).unwrap(), CANARY);
-    }
-
-    #[test]
     fn cwd_change_requires_every_tab_idle_and_without_pending_reverts() {
         assert_eq!(
             cwd_change_blocker([(true, false), (false, false)]),
@@ -8565,7 +8085,6 @@ mod tests {
         let (opening_tx, opening_rx) = flume::unbounded();
         let (retitled_tx, retitled_rx) = flume::unbounded();
         let (caveat_tx, caveat_rx) = flume::unbounded();
-        let (resumed_tx, resumed_rx) = flume::unbounded();
         EventLoop {
             linked: None,
             terminal,
@@ -8590,9 +8109,6 @@ mod tests {
             retitled_tx,
             caveat_rx,
             caveat_tx,
-            pending_opens: VecDeque::new(),
-            resumed_rx,
-            resumed_tx,
             ui_action_rx: flume::unbounded().1,
             worktrees: Backend::git(None),
             host_workspaces: None,
@@ -9460,157 +8976,6 @@ mod tests {
     }
 
     const OPEN_DEADLINE: Duration = Duration::from_secs(5);
-    const OPEN_STALLED: &str = "opening a remote tab must not wait on the network";
-    const OPEN_UNFINISHED: &str = "a remote open must finish once its round trips come back";
-    const LEASE_KEPT: &str = "a remote open that ended without a tab must let its lease go";
-    const STORED_BINDING: &str = "stored";
-    const REMOTE_BINDING: &str = "remote";
-    const REMOTE_CWD: &str = "nested";
-    const REMOTE_PLATFORM: &str = "linux";
-    const CONTROLLER_TITLE: &str = "titled while an open waits";
-    const MISSING_SESSION: &str = "Failed to load session:";
-
-    /// Where a site asked to open a session hears how it went, when not on its tab.
-    type Asked = Option<flume::Receiver<UiReply>>;
-
-    /// A binding to a remote workspace's `REMOTE_CWD`.
-    fn stored_remote_binding() -> StoredWorkspaceBinding {
-        let (workspace, service) = remote_workspace(STORED_BINDING, "");
-        let nested = smol::block_on(service.resolve_directory(
-            workspace.binding(),
-            workspace.cursor(),
-            &WorkspacePath::new(REMOTE_CWD).unwrap(),
-        ))
-        .unwrap();
-        StoredWorkspaceBinding::new_with_cursor(workspace.binding().clone(), nested.cursor, None)
-            .unwrap()
-    }
-
-    /// A stored session bound to a remote workspace, working in its `REMOTE_CWD`.
-    fn stored_remote_session(ctx: &SpawnCtx) -> SessionId {
-        let stored =
-            AppSession::new_with_workspace(RELOCATION_MODEL, REMOTE_CWD, stored_remote_binding());
-        let id = stored.id;
-        ctx.storage_writer.save_sync(Arc::new(stored)).unwrap();
-        id
-    }
-
-    /// An event loop on a remote workspace whose round trips wait on the
-    /// returned sender, and a stored session there to open.
-    fn remote_event_loop(
-        terminal: &mut DefaultTerminal,
-    ) -> (EventLoop<'_>, SessionId, flume::Sender<WorkspaceError>) {
-        let (runtime, mut ctx) = idle_runtime_with_context();
-        let cwd = runtime.app.state.session.cwd.clone();
-        let id = stored_remote_session(&ctx);
-        let (gate, held) = flume::unbounded();
-        ctx.workspace_session = Some(gated_remote_workspace(REMOTE_BINDING, "", held).0);
-        ctx.remote_platform = Some(REMOTE_PLATFORM.into());
-        ctx.host_cwd = Some(PathBuf::from(&cwd));
-        let reload = config_reload::tests::tab_roots_only(Path::new(&cwd));
-        (
-            quiet_event_loop(terminal, vec![runtime], ctx, reload),
-            id,
-            gate,
-        )
-    }
-
-    /// Holds the round trips behind `gate` until the returned sender is heard
-    /// from or the deadline passes, then fails them with `failure` or lets
-    /// them through. The thread returns whether the deadline passed first.
-    fn hold_network(
-        gate: flume::Sender<WorkspaceError>,
-        failure: Option<WorkspaceError>,
-    ) -> (flume::Sender<()>, JoinHandle<bool>) {
-        let (done, heard) = flume::bounded(1);
-        let watchdog = thread::spawn(move || {
-            let stalled = heard.recv_timeout(OPEN_DEADLINE).is_err();
-            if let Some(failure) = failure {
-                let _ = gate.send(failure);
-            }
-            stalled
-        });
-        (done, watchdog)
-    }
-
-    fn finish_remote_open(event_loop: &mut EventLoop<'_>) {
-        let resumed = event_loop
-            .resumed_rx
-            .recv_timeout(OPEN_DEADLINE)
-            .expect(OPEN_UNFINISHED);
-        event_loop.handle_wake(Wake::Resumed(resumed)).unwrap();
-    }
-
-    fn close_tabs(mut event_loop: EventLoop<'_>) {
-        for runtime in event_loop.sessions.drain(..) {
-            runtime.handles.cancel();
-        }
-    }
-
-    fn focus_from_tab(event_loop: &mut EventLoop<'_>, id: SessionId) -> Asked {
-        event_loop.handle_action(0, Action::FocusSession(id));
-        None
-    }
-
-    fn focus_from_lua(event_loop: &mut EventLoop<'_>, id: SessionId) -> Asked {
-        let (reply_tx, reply_rx) = flume::bounded(1);
-        event_loop.handle_session_request(SessionRequest::Focus { id: id.to_string() }, reply_tx);
-        Some(reply_rx)
-    }
-
-    fn open_elsewhere(event_loop: &mut EventLoop<'_>, id: SessionId) -> Asked {
-        let cwd = PathBuf::from(REMOTE_CWD);
-        event_loop.handle_action(0, Action::OpenSessionElsewhere { id, cwd });
-        None
-    }
-
-    fn open_history_hit(event_loop: &mut EventLoop<'_>, id: SessionId) -> Asked {
-        let reference = HistoryRef {
-            session: id,
-            stream: HistoryStream::Main,
-            item: ItemId::generate(),
-        };
-        event_loop.handle_action(
-            0,
-            Action::OpenHistoryHit {
-                reference,
-                cwd: None,
-            },
-        );
-        None
-    }
-
-    /// Asserts what a site's open did once it finished.
-    pub(super) type Landed = Box<dyn FnOnce(&mut EventLoop<'_>)>;
-
-    /// The focus `asked` for session `id` landed, on its hit when it `jumps`.
-    fn focus_lands(asked: Asked, id: SessionId, jumps: bool) -> Landed {
-        Box::new(move |event_loop| {
-            let focused = &event_loop.sessions[event_loop.focused].app;
-            assert_eq!(focused.state.session.id, id);
-            assert_eq!(focused.history_jump_pending(), jumps);
-            assert_eq!(event_loop.sessions[0].app.status_bar.flash_text(), None);
-            if let Some(reply) = asked {
-                assert_eq!(reply.recv().unwrap(), Ok(json!(true)));
-            }
-        })
-    }
-
-    fn focus_action(event_loop: &mut EventLoop<'_>, id: SessionId) -> Landed {
-        focus_lands(focus_from_tab(event_loop, id), id, false)
-    }
-
-    fn lua_focus_request(event_loop: &mut EventLoop<'_>, id: SessionId) -> Landed {
-        focus_lands(focus_from_lua(event_loop, id), id, false)
-    }
-
-    fn open_elsewhere_lands(event_loop: &mut EventLoop<'_>, id: SessionId) -> Landed {
-        focus_lands(open_elsewhere(event_loop, id), id, false)
-    }
-
-    fn history_hit(event_loop: &mut EventLoop<'_>, id: SessionId) -> Landed {
-        focus_lands(open_history_hit(event_loop, id), id, true)
-    }
 
     /// The stored session `id` as a fork of it would hand it over, under its lease.
     pub(super) fn forked(event_loop: &EventLoop<'_>, id: SessionId) -> ForkedSession {
@@ -9622,297 +8987,10 @@ mod tests {
         }
     }
 
-    fn fork_into_tab(event_loop: &mut EventLoop<'_>, id: SessionId) -> Landed {
-        let fork = forked(event_loop, id);
-        event_loop.handle_action(0, Action::ForkSession(Box::new(fork)));
-        fork_lands(id)
-    }
-
-    /// R-4RLUA: a fork a controller across a link asks of tab 0 reaches the loop through the
-    /// tab's Lua and opens as the tab's own fork does.
-    fn fork_across_a_link(event_loop: &mut EventLoop<'_>, id: SessionId) -> Landed {
-        let lua = TabLua {
-            session: event_loop.sessions[0].id(),
-            lua: EventHandle::inert(),
-            asks: event_loop.ctx.host_asks.requests.clone(),
-        };
-        let adopting = lua.adopt_fork(forked(event_loop, id));
-        let adoption = event_loop.ctx.host_asks.received.try_recv().unwrap();
-        event_loop.handle_wake(Wake::HostAsk(adoption)).unwrap();
-        let adopted = smol::block_on(adopting);
-        let lands = fork_lands(id);
-        Box::new(move |event_loop| {
-            assert_eq!(adopted, Ok(id));
-            lands(event_loop);
-        })
-    }
-
-    fn fork_lands(id: SessionId) -> Landed {
-        Box::new(move |event_loop| {
-            assert_eq!(event_loop.sessions.len(), 2);
-            let child = &event_loop.sessions[event_loop.focused].app;
-            assert_eq!(child.state.session.id, id);
-            assert_eq!(child.status_bar.flash_text(), None);
-        })
-    }
-
-    /// A remote session with an unfinished child task opens new sessions in a separate tab.
-    fn busy_remote_tab(event_loop: &mut EventLoop<'_>) {
-        let tab = &mut event_loop.sessions[0];
-        let mut session =
-            AppSession::new_with_workspace(RELOCATION_MODEL, REMOTE_CWD, stored_remote_binding());
-        session.id = tab.app.state.session.id;
-        tab.app.state.session = Arc::new(session);
-        tab.app.chats.push(crate::chat::Chat::subagent(
-            REMOTE_CWD,
-            REMOTE_CWD.to_owned(),
-            Path::new(REMOTE_CWD),
-            UiConfig::default(),
-            EventHandle::inert(),
-        ));
-    }
-
-    /// `/new` in a busy tab, then a focus on a session nobody stored, which
-    /// fails on the tab focused once the new session is.
-    fn busy_new_session(event_loop: &mut EventLoop<'_>, _: SessionId) -> Landed {
-        busy_remote_tab(event_loop);
-        let missing = SessionId::generate();
-        let actions = vec![Action::RequestNewSession, Action::FocusSession(missing)];
-        event_loop.dispatch(0, actions);
-        Box::new(|event_loop| {
-            assert_eq!(event_loop.sessions.len(), 2);
-            assert_eq!(event_loop.focused, 1);
-            let fresh = &event_loop.sessions[1].app;
-            assert_eq!(fresh.state.session.cwd, REMOTE_CWD);
-            let flash = fresh.status_bar.flash_text().unwrap_or_default();
-            assert!(flash.starts_with(MISSING_SESSION), "{flash}");
-            assert_eq!(event_loop.sessions[0].app.status_bar.flash_text(), None);
-        })
-    }
-
-    /// R-4HANDOFFOP: a plan a controller across a link asks tab 0 to implement reaches the loop
-    /// through the tab's Lua and starts in a session of its own, as the tab's own Clear and
-    /// implement does beside a busy session, in no higher a mode than the link's cap. The loop
-    /// answers that session once it opened.
-    fn plan_across_a_link(event_loop: &mut EventLoop<'_>, _: SessionId) -> Landed {
-        let mut planner = plan_app();
-        plan_spawn_context(&mut planner);
-        let PlanHandoff {
-            input,
-            content,
-            header,
-            target,
-            ..
-        } = captured_plan_action(&mut planner);
-        busy_remote_tab(event_loop);
-        let lua = TabLua {
-            session: event_loop.sessions[0].id(),
-            lua: EventHandle::inert(),
-            asks: event_loop.ctx.host_asks.requests.clone(),
-        };
-        let implementing = lua.implement(HostPlanHandoff {
-            input,
-            plan: PlanImplementation {
-                target,
-                content,
-                header,
-            },
-            cwd: PathBuf::from(REMOTE_CWD),
-            max_permission_mode: Some(PermissionMode::Ask),
-        });
-        let ask = event_loop.ctx.host_asks.received.try_recv().unwrap();
-        event_loop.handle_wake(Wake::HostAsk(ask)).unwrap();
-        Box::new(move |event_loop| {
-            let implemented = smol::block_on(implementing);
-            assert_eq!(event_loop.sessions.len(), 2);
-            let child = &event_loop.sessions[1].app;
-            assert_eq!(
-                implemented,
-                Ok(HostImplemented {
-                    session: child.state.session.id,
-                    warning: None,
-                })
-            );
-            assert_eq!(child.state.mode, Mode::Build);
-            assert_eq!(child.status, Status::Streaming);
-            assert_eq!(
-                child.state.session.meta.permission_mode,
-                Some(PermissionMode::Ask)
-            );
-            drop(planner);
-        })
-    }
-
-    /// A busy tab's plan, handed to a session of its own.
-    fn busy_plan_handoff(event_loop: &mut EventLoop<'_>, _: SessionId) -> Landed {
-        let mut planner = plan_app();
-        plan_spawn_context(&mut planner);
-        let handoff = captured_plan_action(&mut planner);
-        busy_remote_tab(event_loop);
-        event_loop.dispatch(0, vec![Action::ClearAndImplement(Box::new(handoff))]);
-        Box::new(move |event_loop| {
-            assert_eq!(event_loop.sessions.len(), 2);
-            assert_eq!(event_loop.focused, 1);
-            let child = &event_loop.sessions[1].app;
-            assert_eq!(child.state.mode, Mode::Build);
-            assert_eq!(child.status, Status::Streaming);
-            assert_eq!(event_loop.sessions[0].app.status_bar.flash_text(), None);
-            drop(planner);
-        })
-    }
-
-    #[test_case(focus_action; "focus_action")]
-    #[test_case(lua_focus_request; "lua_focus_request")]
-    #[test_case(open_elsewhere_lands; "open_elsewhere")]
-    #[test_case(history_hit; "history_hit")]
-    #[test_case(fork_into_tab; "fork_into_tab")]
-    #[test_case(fork_across_a_link; "fork_across_a_link")]
-    #[test_case(busy_new_session; "busy_new_session")]
-    #[test_case(busy_plan_handoff; "busy_plan_handoff")]
-    #[test_case(plan_across_a_link; "plan_across_a_link")]
-    #[test_case(linked::tests::fork_for_hub; "linked_fork")]
-    fn opening_a_remote_tab_never_waits_on_the_network(
-        open: fn(&mut EventLoop<'_>, SessionId) -> Landed,
-    ) {
-        let mut terminal = undrawn_terminal();
-        let (mut event_loop, id, gate) = remote_event_loop(&mut terminal);
-        let (opened, watchdog) = hold_network(gate, None);
-
-        let landed = open(&mut event_loop, id);
-        let _ = opened.send(());
-
-        assert!(!watchdog.join().unwrap(), "{OPEN_STALLED}");
-        finish_remote_open(&mut event_loop);
-        landed(&mut event_loop);
-        close_tabs(event_loop);
-    }
-
-    #[test]
-    fn a_focus_on_an_opening_session_joins_its_open() {
-        let mut terminal = undrawn_terminal();
-        let (mut event_loop, id, gate) = remote_event_loop(&mut terminal);
-        let (opened, watchdog) = hold_network(gate, None);
-
-        focus_from_tab(&mut event_loop, id);
-        let asked = focus_from_lua(&mut event_loop, id);
-        let early = asked.as_ref().unwrap().try_recv();
-        let _ = opened.send(());
-
-        assert!(!watchdog.join().unwrap(), "{OPEN_STALLED}");
-        assert_eq!(early, Err(flume::TryRecvError::Empty));
-        finish_remote_open(&mut event_loop);
-        assert_eq!(event_loop.sessions.len(), 2);
-        focus_lands(asked, id, false)(&mut event_loop);
-        close_tabs(event_loop);
-    }
-
-    /// The source tab is being removed by the time the plan's session opens,
-    /// so the handoff is refused as it would have been before the open.
-    #[test]
-    fn a_plan_handoff_checks_its_source_again_once_the_session_opens() {
-        let mut terminal = undrawn_terminal();
-        let (mut event_loop, id, gate) = remote_event_loop(&mut terminal);
-        let (opened, watchdog) = hold_network(gate, None);
-
-        let landed = busy_plan_handoff(&mut event_loop, id);
-        event_loop.sessions[0].app.being_removed = true;
-        let _ = opened.send(());
-
-        assert!(!watchdog.join().unwrap(), "{OPEN_STALLED}");
-        finish_remote_open(&mut event_loop);
-        assert_eq!((event_loop.sessions.len(), event_loop.focused), (1, 0));
-        assert_eq!(
-            event_loop.sessions[0].app.status_bar.flash_text(),
-            Some(BEING_REMOVED)
-        );
-        drop(landed);
-        close_tabs(event_loop);
-    }
-
-    /// A pending open holds the person's input, while a controller's request reaches the
-    /// session's runtime at once and shows once the open finished.
-    #[test]
-    fn a_pending_remote_open_holds_input_but_not_controllers() {
-        let mut terminal = undrawn_terminal();
-        let (mut event_loop, id, gate) = remote_event_loop(&mut terminal);
-        let (opened, watchdog) = hold_network(gate, None);
-
-        event_loop.handle_action(0, Action::FocusSession(id));
-        event_loop.input.feed(Event::FocusGained);
-        let (reply, titled) = ControlReply::channel();
-        event_loop.sessions[0]
-            .handles
-            .runtime_control()
-            .request(
-                ControlRequest::SetTitle {
-                    title: CONTROLLER_TITLE.into(),
-                    reply,
-                }
-                .into(),
-            )
-            .unwrap();
-        let answered = titled.recv_timeout(OPEN_DEADLINE);
-        while let Some(wake) = event_loop.next_wake(Duration::ZERO) {
-            event_loop.handle_wake(wake).unwrap();
+    fn close_tabs(mut event_loop: EventLoop<'_>) {
+        for runtime in event_loop.sessions.drain(..) {
+            runtime.handles.cancel();
         }
-        let held = event_loop.input.receiver().len();
-        let _ = opened.send(());
-
-        assert!(!watchdog.join().unwrap(), "{OPEN_STALLED}");
-        assert!(matches!(answered, Ok(Ok(()))));
-        assert_eq!(held, 1);
-        finish_remote_open(&mut event_loop);
-        let deadline = Instant::now() + OPEN_DEADLINE;
-        while Instant::now() < deadline && !event_loop.input.receiver().is_empty() {
-            if let Some(wake) = event_loop.next_wake(OPEN_DEADLINE) {
-                event_loop.handle_wake(wake).unwrap();
-            }
-        }
-        assert!(event_loop.input.receiver().is_empty());
-        event_loop.sessions[0].follow_until(|app| app.state.session.title == CONTROLLER_TITLE);
-        close_tabs(event_loop);
-    }
-
-    #[test_case(focus_from_tab; "asked_from_a_tab")]
-    #[test_case(focus_from_lua; "asked_from_lua")]
-    fn a_failed_remote_open_tells_its_asker(open: fn(&mut EventLoop<'_>, SessionId) -> Asked) {
-        let mut terminal = undrawn_terminal();
-        let (mut event_loop, id, gate) = remote_event_loop(&mut terminal);
-        let storage = event_loop.ctx.storage.clone();
-        let (opened, watchdog) = hold_network(gate, Some(WorkspaceError::Unavailable));
-
-        let asked = open(&mut event_loop, id);
-        let _ = opened.send(());
-
-        assert!(!watchdog.join().unwrap(), "{OPEN_STALLED}");
-        finish_remote_open(&mut event_loop);
-        let failure = WorkspaceError::Unavailable.to_string();
-        match asked {
-            Some(reply) => assert_eq!(reply.recv().unwrap(), Err(failure)),
-            None => assert_eq!(
-                event_loop.sessions[0].app.status_bar.flash_text(),
-                Some(failure.as_str())
-            ),
-        }
-        assert_eq!((event_loop.sessions.len(), event_loop.focused), (1, 0));
-        assert!(SessionLease::acquire(&storage, id).is_ok(), "{LEASE_KEPT}");
-        close_tabs(event_loop);
-    }
-
-    #[test]
-    fn an_open_pending_at_exit_lets_its_lease_go() {
-        let mut terminal = undrawn_terminal();
-        let (mut event_loop, id, gate) = remote_event_loop(&mut terminal);
-        let storage = event_loop.ctx.storage.clone();
-        let (exited, watchdog) = hold_network(gate, None);
-
-        event_loop.handle_action(0, Action::FocusSession(id));
-        drop(event_loop.shutdown(PaneState::Idle).unwrap());
-        let lease = SessionLease::acquire(&storage, id);
-        let _ = exited.send(());
-
-        assert!(!watchdog.join().unwrap(), "{OPEN_STALLED}");
-        assert!(lease.is_ok(), "{LEASE_KEPT}");
     }
 
     const HOLD_UNASKED: &str =

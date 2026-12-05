@@ -639,7 +639,6 @@ mod tests {
             annotation: None,
             written_path: None,
             written_paths: Vec::new(),
-            remote_written_paths: false,
             output_ref: None,
             output_limits: None,
             model_suffix: None,

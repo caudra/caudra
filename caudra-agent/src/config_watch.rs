@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use caudra_config::PROJECT_DIR;
 use caudra_config::config_file::{CONFIG_FILE, INIT_LUA_FILE};
-use caudra_config::files::{ENV, PERMISSIONS, PROVIDERS, WORKCELL};
+use caudra_config::files::{ENV, PERMISSIONS, PROVIDERS};
 use caudra_config::mcp::MCP_FILE;
 use caudra_storage::paths;
 use flume::{Receiver, RecvTimeoutError};
@@ -58,7 +58,6 @@ const GLOBAL_RULES: &[Rule] = &[
     (MCP_FILE, &[ConfigSource::Mcp]),
     (PROVIDERS.name, &[ConfigSource::Providers]),
     (PERMISSION_QUESTION_FILE, &[ConfigSource::DecisionQuestions]),
-    (WORKCELL.name, &[ConfigSource::Workcell]),
     (INIT_LUA_FILE, &[ConfigSource::InitLua]),
     (LUA_MODULES_DIR, &[ConfigSource::InitLua]),
     (
@@ -69,7 +68,6 @@ const GLOBAL_RULES: &[Rule] = &[
             ConfigSource::Permissions,
             ConfigSource::Mcp,
             ConfigSource::Providers,
-            ConfigSource::Workcell,
         ],
     ),
     (SKILLS_SUBDIR, &[ConfigSource::Skills]),
@@ -116,7 +114,6 @@ pub enum ConfigSource {
     Providers,
     /// The user-global permission question set override.
     DecisionQuestions,
-    Workcell,
     Skills,
     PromptProfiles,
     Commands,
@@ -142,7 +139,6 @@ impl ConfigSource {
             | Self::Mcp
             | Self::Providers
             | Self::DecisionQuestions
-            | Self::Workcell
             | Self::GlobalEnv
             | Self::ProjectEnv => false,
         }
@@ -539,7 +535,7 @@ mod tests {
 
     use caudra_config::PROJECT_DIR;
     use caudra_config::config_file::{CONFIG_FILE, INIT_LUA_FILE};
-    use caudra_config::files::{ENV, PERMISSIONS, PROVIDERS, WORKCELL};
+    use caudra_config::files::{ENV, PERMISSIONS, PROVIDERS};
     use caudra_config::mcp::MCP_FILE;
     use flume::Receiver;
     use notify::RecursiveMode;
@@ -594,7 +590,6 @@ mod tests {
         ConfigSource::Permissions,
         ConfigSource::Mcp,
         ConfigSource::Providers,
-        ConfigSource::Workcell,
     ];
     const EVERY_PROJECT_SOURCE: &[ConfigSource] = &[
         ConfigSource::Settings,
@@ -676,7 +671,6 @@ mod tests {
     #[test_case(Base::Global, &[MCP_FILE], &[ConfigSource::Mcp]; "global_mcp")]
     #[test_case(Base::Global, &[PROVIDERS.name], &[ConfigSource::Providers]; "global_providers")]
     #[test_case(Base::Global, &[PERMISSION_QUESTION_FILE], &[ConfigSource::DecisionQuestions]; "global_permission_questions")]
-    #[test_case(Base::Global, &[WORKCELL.name], &[ConfigSource::Workcell]; "global_workcell")]
     #[test_case(Base::Global, &[INIT_LUA_FILE], &[ConfigSource::InitLua]; "global_init_lua")]
     #[test_case(Base::Global, &[LUA_MODULES_DIR, MODULE], &[ConfigSource::InitLua]; "global_lua_module")]
     #[test_case(Base::Global, &[ENV.name], GLOBAL_ENV_READERS; "global_env_feeds_every_interpolating_file")]
@@ -758,7 +752,6 @@ mod tests {
     #[test_case(ConfigSource::Mcp, &[MCP_FILE, ENV.name], &[MCP_FILE]; "mcp")]
     #[test_case(ConfigSource::Providers, &[PROVIDERS.name, ENV.name], &[]; "providers")]
     #[test_case(ConfigSource::DecisionQuestions, &[PERMISSION_QUESTION_FILE], &[]; "permission_questions")]
-    #[test_case(ConfigSource::Workcell, &[WORKCELL.name, ENV.name], &[]; "workcell")]
     #[test_case(ConfigSource::GlobalEnv, &[ENV.name], &[]; "global_env")]
     #[test_case(ConfigSource::ProjectEnv, &[], &[ENV.name]; "project_env")]
     fn a_file_backed_source_lists_the_files_it_reads(

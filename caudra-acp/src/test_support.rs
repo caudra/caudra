@@ -657,7 +657,7 @@ impl AcpAccounts for TestAccounts {
 }
 
 pub(crate) fn test_params(accounts: Arc<TestAccounts>) -> AcpParams {
-    let resolver: AcpRuntimeResolver = Arc::new(|_, _| Ok(AcpRuntime::default()));
+    let resolver: AcpRuntimeResolver = Arc::new(|_| Ok(AcpRuntime::default()));
     AcpParams {
         model: Model::from_spec(SELECTED_SPEC).unwrap(),
         timeouts: Timeouts::default(),
@@ -905,7 +905,6 @@ impl TestServer {
             pending: Arc::new(Mutex::new(Pending::default())),
             outbound: self.server.outbound.session(),
             cwd: PathBuf::new(),
-            remote: false,
             runtime: Default::default(),
             model_policy: Arc::new(ModelPolicy::default()),
             btw: Btw::default(),

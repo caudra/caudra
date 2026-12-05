@@ -3,7 +3,7 @@ use caudra_storage::permission_patterns::{
     ArgumentDomain, ArgumentRole, OptionLikePolicy, PatternDefinition, PatternToken,
     SlotCombinations, SlotId,
 };
-use caudra_storage::permission_state::{PermissionArgumentConstraint, PermissionResourceSelector};
+use caudra_storage::permission_state::PermissionArgumentConstraint;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
@@ -926,12 +926,6 @@ fn identity_rows(model: &ScopeModel, target: usize) -> Vec<Line<'static>> {
                 &resource.selector,
                 matches!(model.source, ScopeSource::Live { .. }),
             )));
-            if let PermissionResourceSelector::RemoteResource { identity, .. }
-            | PermissionResourceSelector::RemoteSubtree { identity, .. } = &resource.selector
-                && let Ok(identity) = serde_json::to_string_pretty(identity)
-            {
-                rows.extend(identity.lines().map(|line| Line::from(safe(line))));
-            }
             for (key, selector) in &resource.attributes {
                 rows.push(Line::from(format!(
                     "{} · {} · {}",

@@ -33,7 +33,7 @@ use serde::Serialize;
 use super::load_config;
 use crate::cli::{Cli, GroupAction, MessageAction, MessageArgs, WorkAction, WorkTarget};
 
-const LOCAL_ONLY: &str = "agent messaging uses this machine's persistent storage; drop --ephemeral and any remote Workcell selector";
+const LOCAL_ONLY: &str = "agent messaging uses this machine's persistent storage; drop --ephemeral";
 const NEEDS_TEXT: &str = "pass the message text as an argument or pipe it on stdin";
 const TEXT_TOO_LONG: &str = "message text exceeds 32 KiB";
 const NOT_UTF8: &str = "message text on stdin is not UTF-8";
@@ -72,11 +72,11 @@ const ATTEMPT_LABEL: &str = "attempt";
 const RETRY_REPEATS: &str = "warning: earlier attempts may already have had effects; the next member repeats the work from the start";
 
 pub fn run(action: MessageAction, cli: &Cli) -> Result<ExitCode> {
-    if cli.workcell.is_set() || cli.ephemeral {
+    if cli.ephemeral {
         bail!(LOCAL_ONLY);
     }
     let cwd = env::current_dir().context("read the working directory")?;
-    let config = load_config(&PluginHost::disabled(), cli, &cwd, false)?;
+    let config = load_config(&PluginHost::disabled(), cli, &cwd)?;
     let state = StateDir::resolve().context("resolve data directory")?;
     if let MessageAction::Check = action {
         let facts = setup_facts(&state, &config, cli.startup.features)?;

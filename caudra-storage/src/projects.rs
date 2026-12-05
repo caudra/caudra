@@ -11,7 +11,6 @@
 //! per checkout, so agents working side by side never share temp files.
 
 use std::ffi::{OsStr, OsString};
-use std::fmt;
 use std::fs;
 use std::io::{self, Write};
 #[cfg(unix)]
@@ -20,7 +19,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
-use caudra_workspace::{ProjectKey, SessionWorkspaceBinding};
+use caudra_workspace::ProjectKey;
 use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
 
@@ -38,8 +37,6 @@ const GRAPHS_DIR: &str = "graphs";
 
 const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
-const DOCUMENT_SCOPE_DOMAIN: &str = "remote-local-documents.v1";
-const REMOTE_SCRATCH_DOMAIN: &str = "remote-scratch-directory.v1";
 const PROJECT_SCRATCH_DOMAIN: &str = "project-scratch-directory.v1";
 const KEYED_DIRECTORY_DOMAIN: &str = "local-project-directory";
 const KEYED_DIRECTORY_PREFIX: &str = "key-";
@@ -50,104 +47,6 @@ const IMPORTED_FROM: &str = ".from-";
 /// How many `<name>.from-<branch>-<n>` spellings an import tries before it
 /// leaves a file only where it was.
 const MAX_IMPORT_RENAMES: usize = 10;
-
-#[derive(Clone)]
-pub(crate) enum DocumentProjectScope {
-    Local(LocalProjectAliases),
-    Remote {
-        project: ProjectKey,
-        subdir: PathBuf,
-    },
-}
-
-impl DocumentProjectScope {
-    pub(crate) fn remote(binding: &SessionWorkspaceBinding) -> Self {
-        Self::Remote {
-            project: binding.project().key().clone(),
-            subdir: Path::new(PROJECTS_DIR).join(format!(
-                "remote-docs-{}",
-                opaque_hash(DOCUMENT_SCOPE_DOMAIN, &remote_identity(binding))
-            )),
-        }
-    }
-
-    pub(crate) fn project_key(&self) -> &ProjectKey {
-        match self {
-            Self::Local(aliases) => aliases.project_key(),
-            Self::Remote { project, .. } => project,
-        }
-    }
-
-    pub(crate) fn read_subdirs(&self) -> Vec<&Path> {
-        match self {
-            Self::Local(aliases) => aliases.read_subdirs(),
-            Self::Remote { subdir, .. } => vec![subdir],
-        }
-    }
-
-    pub(crate) fn ensure_write_subdir(&self, state: &StateDir) -> Result<PathBuf, StorageError> {
-        match self {
-            Self::Local(aliases) => aliases.ensure_write_subdir(state),
-            Self::Remote { subdir, .. } => state
-                .for_class(StateClass::Persistent)
-                .ensure_subdir(subdir),
-        }
-    }
-
-    pub(crate) fn matches_remote(&self, binding: &SessionWorkspaceBinding) -> bool {
-        match (self, Self::remote(binding)) {
-            (
-                Self::Remote { subdir, .. },
-                Self::Remote {
-                    subdir: expected, ..
-                },
-            ) => *subdir == expected,
-            _ => false,
-        }
-    }
-
-    pub(crate) fn reference_namespace(&self) -> &[u8] {
-        match self {
-            Self::Local(aliases) => aliases.project_key().as_str().as_bytes(),
-            Self::Remote { subdir, .. } => subdir.as_os_str().as_encoded_bytes(),
-        }
-    }
-}
-
-/// Length-prefixed so no two different field splits hash alike. Every field is
-/// vouched for by the remote authority, which is what makes a value derived
-/// from it safe to key a directory on the remote host with.
-fn remote_identity(binding: &SessionWorkspaceBinding) -> Vec<u8> {
-    let authority = binding.authority();
-    let mut identity = Vec::new();
-    for field in [
-        authority.trust_anchor().as_str(),
-        authority.server_id(),
-        authority.workspace_id(),
-        authority.workspace_generation(),
-        authority.resource_namespace_version(),
-        binding.principal().subject(),
-        binding.project().key().as_str(),
-    ] {
-        identity.extend_from_slice(&(field.len() as u64).to_be_bytes());
-        identity.extend_from_slice(field.as_bytes());
-    }
-    identity
-}
-
-/// The directory name a remote project's scratch work goes under, keyed by the
-/// remote identity rather than by any local path, because no local path is
-/// meaningful on the host the tools actually run on.
-///
-/// A phrase rather than a digest, because this path is quoted back to a model
-/// on every mention and a base58 digest costs several times what three words
-/// do. It carries no name the remote host supplied: that value is declared by
-/// the far side and reaches the creating command unquoted. Lowercase words and hyphens leave
-/// nothing in the name that command can read as an option, a path separator or
-/// a shell metacharacter.
-pub fn remote_scratch_id(binding: &SessionWorkspaceBinding) -> String {
-    derived_phrase(REMOTE_SCRATCH_DOMAIN, &remote_identity(binding))
-}
 
 /// FNV-1a over the raw bytes, lowercase hex. The Lua original split the state
 /// into 32-bit halves because `bit32` has no 64-bit ops; the arithmetic was
@@ -303,128 +202,6 @@ pub fn project_scratch_path(cwd: &Path) -> Result<PathBuf, std::io::Error> {
     Ok(crate::paths::scratch_root_path()?.join(project_scratch_name(&project_root(cwd))))
 }
 
-#[derive(Clone, PartialEq, Eq)]
-pub struct LocalProjectAliases {
-    project_key: ProjectKey,
-    legacy_id: LegacyLocalProjectId,
-    keyed_subdir: PathBuf,
-    legacy_subdir: PathBuf,
-    /// A linked worktree's own directories from before it shared its main
-    /// checkout's: still read, never written.
-    fallback_subdirs: Vec<PathBuf>,
-}
-
-impl fmt::Debug for LocalProjectAliases {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("LocalProjectAliases")
-            .field("project_key", &self.project_key)
-            .field("legacy_id", &self.legacy_id)
-            .finish_non_exhaustive()
-    }
-}
-
-#[derive(Clone, PartialEq, Eq)]
-pub struct LegacyLocalProjectId(String);
-
-impl LegacyLocalProjectId {
-    pub fn from_root(root: &Path) -> Self {
-        Self(project_id(root))
-    }
-
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-
-    fn subdir(&self) -> PathBuf {
-        Path::new(PROJECTS_DIR).join(&self.0)
-    }
-}
-
-impl fmt::Debug for LegacyLocalProjectId {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_tuple("LegacyLocalProjectId")
-            .field(&"<opaque>")
-            .finish()
-    }
-}
-
-impl LocalProjectAliases {
-    /// A verified linked worktree writes where its main checkout does, keyed
-    /// as the main checkout's own local binding would be, and still reads what
-    /// it kept before. `project_key` stays the key documents are checked
-    /// against either way.
-    pub fn new(cwd: &Path, project_key: ProjectKey) -> Self {
-        let own_keyed = keyed_project_subdir(&project_key);
-        let own_legacy = LegacyLocalProjectId::from_root(&project_root(cwd));
-        let (legacy_id, keyed_subdir, mut fallback_subdirs) = match linked_checkout(cwd) {
-            Some(checkout) => (
-                LegacyLocalProjectId(shared_id(&checkout)),
-                keyed_project_subdir(&local_project_key(&checkout.main_root.to_string_lossy())),
-                vec![own_keyed, own_legacy.subdir()],
-            ),
-            None => (own_legacy, own_keyed, Vec::new()),
-        };
-        let legacy_subdir = legacy_id.subdir();
-        fallback_subdirs.retain(|subdir| *subdir != keyed_subdir && *subdir != legacy_subdir);
-        Self {
-            project_key,
-            legacy_id,
-            keyed_subdir,
-            legacy_subdir,
-            fallback_subdirs,
-        }
-    }
-
-    pub fn project_key(&self) -> &ProjectKey {
-        &self.project_key
-    }
-
-    pub fn keyed_subdir(&self) -> &Path {
-        &self.keyed_subdir
-    }
-
-    pub fn legacy_id(&self) -> &LegacyLocalProjectId {
-        &self.legacy_id
-    }
-
-    pub fn legacy_subdir(&self) -> &Path {
-        &self.legacy_subdir
-    }
-
-    pub fn read_subdirs(&self) -> Vec<&Path> {
-        let mut subdirs = self.write_subdirs();
-        subdirs.extend(self.fallback_subdirs.iter().map(PathBuf::as_path));
-        subdirs
-    }
-
-    /// The existing directory writes go to. Fallbacks are never one.
-    pub fn resolve_existing(&self, state_dir: &StateDir) -> Option<PathBuf> {
-        self.write_subdirs()
-            .into_iter()
-            .map(|subdir| state_dir.persistent_path().join(subdir))
-            .find(|path| path.is_dir())
-    }
-
-    pub fn ensure_write_subdir(&self, state_dir: &StateDir) -> Result<PathBuf, StorageError> {
-        if let Some(existing) = self.resolve_existing(state_dir) {
-            return Ok(existing);
-        }
-        state_dir
-            .for_class(StateClass::Persistent)
-            .ensure_subdir(&self.keyed_subdir)
-    }
-
-    fn write_subdirs(&self) -> Vec<&Path> {
-        if self.keyed_subdir == self.legacy_subdir {
-            vec![&self.keyed_subdir]
-        } else {
-            vec![&self.keyed_subdir, &self.legacy_subdir]
-        }
-    }
-}
-
 fn keyed_project_subdir(project_key: &ProjectKey) -> PathBuf {
     Path::new(PROJECTS_DIR).join(format!(
         "{KEYED_DIRECTORY_PREFIX}{}",
@@ -469,7 +246,7 @@ pub fn adopt_checkout_state(state_dir: &StateDir, cwd: &Path) -> Result<AdoptRep
     };
     let mut imported = Vec::new();
     for own in [
-        LegacyLocalProjectId::from_root(&own_root).subdir(),
+        Path::new(PROJECTS_DIR).join(project_id(&own_root)),
         keyed_project_subdir(&local_project_key(&own_root.to_string_lossy())),
     ] {
         let source = import.persistent.join(&own);
@@ -629,7 +406,6 @@ mod tests {
 
     const BARE_REPOSITORY: &str = "app.git";
     const BARE_NAME: &str = "app";
-    const PROJECT_KEY: &str = "authority-project";
     const NEW_NOTE: &str = "new.md";
     const NESTED_NOTE: &str = "nested/deep.md";
     const SAME_NOTE: &str = "same.md";
@@ -817,62 +593,18 @@ mod tests {
         let (main, worktree) = linked_pair(&base);
         let plain = base.join("plain");
         fs::create_dir_all(&plain).unwrap();
-        let aliases = LocalProjectAliases::new(&plain, ProjectKey::new("global/work").unwrap());
 
         let subdirs = [
             project_subdir(&plain),
             project_subdir(&main),
             project_subdir(&worktree),
-            aliases.keyed_subdir().to_path_buf(),
-            aliases.legacy_subdir().to_path_buf(),
+            keyed_project_subdir(&ProjectKey::new("global/work").unwrap()),
         ];
 
         for subdir in subdirs {
             assert!(subdir.starts_with(PROJECTS_DIR), "{}", subdir.display());
             assert!(!subdir.starts_with(GLOBAL_DIR), "{}", subdir.display());
         }
-    }
-
-    #[test]
-    fn keyed_projects_dual_read_legacy_state_without_moving_it() {
-        let temp = tempfile::tempdir().unwrap();
-        let state_dir = StateDir::from_path(temp.path().join("state"));
-        let cwd = temp.path().join("checkout");
-        let aliases = LocalProjectAliases::new(&cwd, ProjectKey::new("authority-project").unwrap());
-        let legacy = state_dir.persistent_path().join(aliases.legacy_subdir());
-        std::fs::create_dir_all(&legacy).unwrap();
-        std::fs::write(legacy.join("memory.md"), "kept").unwrap();
-
-        assert_eq!(aliases.resolve_existing(&state_dir), Some(legacy.clone()));
-        assert_eq!(
-            aliases.legacy_id().as_str(),
-            project_id(&project_root(&cwd))
-        );
-        assert_eq!(aliases.ensure_write_subdir(&state_dir).unwrap(), legacy);
-        assert!(
-            !state_dir
-                .persistent_path()
-                .join(aliases.keyed_subdir())
-                .exists()
-        );
-    }
-
-    #[test]
-    fn new_project_key_state_is_path_safe_and_created_lazily() {
-        let temp = tempfile::tempdir().unwrap();
-        let state_dir = StateDir::from_path(temp.path().join("state"));
-        let aliases = LocalProjectAliases::new(
-            Path::new("/missing/project"),
-            ProjectKey::new("project/with/path-syntax").unwrap(),
-        );
-
-        assert_eq!(aliases.resolve_existing(&state_dir), None);
-        let created = aliases.ensure_write_subdir(&state_dir).unwrap();
-        assert_eq!(
-            created,
-            state_dir.persistent_path().join(aliases.keyed_subdir())
-        );
-        assert!(created.is_dir());
     }
 
     fn own_state(state_dir: &StateDir, checkout: &Path) -> PathBuf {
@@ -948,38 +680,6 @@ mod tests {
         assert_eq!(
             project_subdir(&root),
             Path::new(PROJECTS_DIR).join(project_id(&root))
-        );
-    }
-
-    #[test]
-    fn a_linked_worktree_writes_with_its_main_checkout_and_still_reads_its_own_state() {
-        let (_temp, base) = canonical_tempdir();
-        let (main, worktree) = linked_pair(&base);
-        let state_dir = StateDir::from_path(base.join("state"));
-        let key = ProjectKey::new(PROJECT_KEY).unwrap();
-        let aliases = LocalProjectAliases::new(&worktree, key.clone());
-        let main_aliases =
-            LocalProjectAliases::new(&main, local_project_key(&main.to_string_lossy()));
-        let own_keyed = keyed_project_subdir(&key);
-        let own_legacy = Path::new(PROJECTS_DIR).join(project_id(&worktree));
-        fs::create_dir_all(own_state(&state_dir, &worktree)).unwrap();
-
-        assert_eq!(aliases.project_key(), &key);
-        assert_eq!(aliases.legacy_subdir(), project_subdir(&worktree));
-        assert_eq!(
-            aliases.read_subdirs(),
-            vec![
-                main_aliases.keyed_subdir(),
-                main_aliases.legacy_subdir(),
-                own_keyed.as_path(),
-                own_legacy.as_path(),
-            ]
-        );
-        assert_eq!(
-            aliases.ensure_write_subdir(&state_dir).unwrap(),
-            state_dir
-                .persistent_path()
-                .join(main_aliases.keyed_subdir())
         );
     }
 

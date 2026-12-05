@@ -11,7 +11,6 @@ use rusqlite::Connection;
 use rusqlite::{OptionalExtension, Transaction, params};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use crate::id::SessionId;
 use crate::sessions::{RuntimeRetry, SessionDatabase, SessionError};
@@ -20,7 +19,6 @@ use crate::{StateClass, StateDir, StorageError};
 pub const SCOPE_GLOBAL: &str = "global";
 const STATE_READ: &str = "state read";
 const PROJECT_SCOPE_PREFIX: &str = "project:";
-const REMOTE_ASSET_SCOPE_PREFIX: &str = "remote-asset:";
 const WORKSPACE_TABS_KEY: StateKey = StateKey {
     name: "workspace.tabs",
     class: StateClass::Persistent,
@@ -159,34 +157,6 @@ pub fn project_scope(cwd: &Path) -> String {
     format!("{PROJECT_SCOPE_PREFIX}{}", canonical.display())
 }
 
-pub(crate) fn remote_asset_scope(key: &caudra_workspace::ProjectAssetTrustKey) -> String {
-    let mut hasher = Sha256::new();
-    for field in [
-        key.authority().trust_anchor().as_str(),
-        key.authority().server_id(),
-        key.authority().workspace_id(),
-        key.authority().workspace_generation(),
-        key.authority().resource_namespace_version(),
-        key.principal().subject(),
-        key.project().key().as_str(),
-        key.path().as_str(),
-        key.resource_id().as_str(),
-        key.revision().as_str(),
-    ] {
-        hasher.update((field.len() as u64).to_be_bytes());
-        hasher.update(field.as_bytes());
-    }
-    let digest = hasher
-        .finalize()
-        .iter()
-        .fold(String::with_capacity(64), |mut output, byte| {
-            use std::fmt::Write;
-            let _ = write!(output, "{byte:02x}");
-            output
-        });
-    format!("{REMOTE_ASSET_SCOPE_PREFIX}{digest}")
-}
-
 /// The sessions a workspace had open, so `--continue` restores the layout.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceTabs {
@@ -255,21 +225,63 @@ pub(crate) fn remove_relocated_workspace_tabs(
         let Some(stored) = stored else {
             continue;
         };
-        let mut tabs: WorkspaceTabs = serde_json::from_str(&stored).map_err(StorageError::from)?;
-        let original = tabs.clone();
-        tabs.open.retain(|id| !moved.contains(id));
-        if tabs.focused.is_some_and(|id| !tabs.open.contains(&id)) {
-            tabs.focused = tabs.open.first().copied();
+        if let Some(value) = tabs_without(&stored, moved)? {
+            update_workspace_tabs(transaction, &scope, &value)?;
         }
-        if tabs == original {
-            continue;
-        }
-        let value = serde_json::to_string(&tabs).map_err(StorageError::from)?;
-        transaction.execute(
-            "UPDATE state SET value = ?1, updated_at = unixepoch() WHERE scope = ?2 AND key = ?3",
-            params![value, scope, WORKSPACE_TABS_KEY.name],
-        )?;
     }
+    Ok(())
+}
+
+/// Takes deleted sessions out of every workspace's tabs, so a restore does not
+/// look for them. A layout this build cannot read is left for the restore to
+/// report.
+pub(crate) fn remove_deleted_workspace_tabs(
+    transaction: &Transaction<'_>,
+    deleted: &HashSet<SessionId>,
+) -> Result<(), SessionError> {
+    if deleted.is_empty() {
+        return Ok(());
+    }
+    let layouts = {
+        let mut select = transaction.prepare("SELECT scope, value FROM state WHERE key = ?1")?;
+        select
+            .query_map([WORKSPACE_TABS_KEY.name], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?
+    };
+    for (scope, stored) in layouts {
+        if let Ok(Some(value)) = tabs_without(&stored, deleted) {
+            update_workspace_tabs(transaction, &scope, &value)?;
+        }
+    }
+    Ok(())
+}
+
+/// The stored layout without `gone`, focusing the first tab left when the
+/// focused one went, or `None` when it named none of them.
+fn tabs_without(stored: &str, gone: &HashSet<SessionId>) -> Result<Option<String>, StorageError> {
+    let mut tabs: WorkspaceTabs = serde_json::from_str(stored)?;
+    let original = tabs.clone();
+    tabs.open.retain(|id| !gone.contains(id));
+    if tabs.focused.is_some_and(|id| !tabs.open.contains(&id)) {
+        tabs.focused = tabs.open.first().copied();
+    }
+    if tabs == original {
+        return Ok(None);
+    }
+    Ok(Some(serde_json::to_string(&tabs)?))
+}
+
+fn update_workspace_tabs(
+    transaction: &Transaction<'_>,
+    scope: &str,
+    value: &str,
+) -> Result<(), SessionError> {
+    transaction.execute(
+        "UPDATE state SET value = ?1, updated_at = unixepoch() WHERE scope = ?2 AND key = ?3",
+        params![value, scope, WORKSPACE_TABS_KEY.name],
+    )?;
     Ok(())
 }
 

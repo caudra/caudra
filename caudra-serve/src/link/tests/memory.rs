@@ -1039,7 +1039,7 @@ fn a_forget_the_hub_cannot_take_yet_waits_and_goes_once_it_can() {
     written(&rig.hub_store(TEAM), NAME, BODY);
     joined(&rig, &node, &[TEAM, TRAIL]);
     holds(&node, TEAM, NAME, Some(BODY));
-    let folder = rig.hub_store(TEAM).source().dir().unwrap();
+    let folder = rig.hub_store(TEAM).source().dir();
     let aside = folder.with_file_name(MOVED_ASIDE);
     fs::rename(&folder, &aside).unwrap();
 

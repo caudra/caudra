@@ -1,6 +1,6 @@
 use std::env;
 use std::fmt::Write as _;
-use std::io::{self, IsTerminal, Read, Write};
+use std::io::{self, IsTerminal, Write};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -46,14 +46,12 @@ use caudra_providers::{copilot_auth, dynamic};
 use caudra_storage::StateDir;
 use caudra_storage::accounts::{AccountName, StoredSecret, list_accounts};
 use caudra_storage::auth::{
-    MAX_WORKCELL_BEARER_TOKEN_BYTES, McpAuthData, McpServerName, WorkcellCredential,
-    WorkcellCredentialName, delete_mcp_auth, delete_workcell_credential, list_workcell_credentials,
-    load_decision_credentials, load_mcp_auth, save_workcell_credential, validate_name,
+    McpAuthData, McpServerName, delete_mcp_auth, load_decision_credentials, load_mcp_auth,
+    validate_name,
 };
 use caudra_storage::decisions::read_active_decision_endpoint;
 use caudra_storage::model::persist_model_for_every_mode;
 use caudra_storage::sessions::StoredMode;
-use caudra_workspace::PlanRef;
 
 use super::accounts;
 use super::decisions::{self, DecisionRow};
@@ -62,7 +60,6 @@ use crate::cli::{AuthMethod, Cli, normalize_tool_name};
 use crate::setup::resolve_model;
 
 const PROMPT_PLAN_PATH: &str = "<active plan document>";
-const PROMPT_PLAN_REFERENCE: &str = "active-plan-inspection";
 const REASON_INSPECTION_UNAVAILABLE: &str = "unavailable for this inspection runtime or mode";
 const REASON_VIA_CODE: &str = "via code";
 pub(super) const AUTH_STATUS_EMPTY: &str = "       ";
@@ -138,60 +135,6 @@ pub fn auth_login(
         Some(provider) => login_slug(&slugify(provider), false, method, hostname, name, storage)?,
         None if decision => login_decision(DecisionTarget::Menu, storage)?,
         None => login_interactive(storage)?,
-    }
-    Ok(())
-}
-
-pub fn workcell_credential_set(
-    name: &WorkcellCredentialName,
-    from_stdin: bool,
-    storage: &StateDir,
-) -> Result<()> {
-    let token = if from_stdin {
-        read_workcell_bearer(io::stdin().lock()).context("read Workcell bearer token from stdin")?
-    } else {
-        rpassword::prompt_password("Workcell bearer token: ")
-            .context("read hidden Workcell bearer token")?
-    };
-    let credential = WorkcellCredential::new(token).context("validate Workcell bearer token")?;
-    save_workcell_credential(storage, name, &credential).context("save Workcell credential")?;
-    println!("Saved Workcell credential '{name}'.");
-    Ok(())
-}
-
-fn read_workcell_bearer(reader: impl Read) -> Result<String> {
-    let limit = MAX_WORKCELL_BEARER_TOKEN_BYTES as u64 + 3;
-    let mut token = String::new();
-    reader.take(limit).read_to_string(&mut token)?;
-    if token.len() > MAX_WORKCELL_BEARER_TOKEN_BYTES + 2 {
-        bail!("Workcell bearer token exceeds {MAX_WORKCELL_BEARER_TOKEN_BYTES} bytes");
-    }
-    if token.ends_with('\n') {
-        token.pop();
-        if token.ends_with('\r') {
-            token.pop();
-        }
-    }
-    Ok(token)
-}
-
-pub fn workcell_credential_list(storage: &StateDir) -> Result<()> {
-    let credentials = list_workcell_credentials(storage).context("list Workcell credentials")?;
-    if credentials.is_empty() {
-        println!("No Workcell credentials stored.");
-        return Ok(());
-    }
-    for credential in credentials {
-        println!("{}\t{}", credential.name, credential.updated_at_millis);
-    }
-    Ok(())
-}
-
-pub fn workcell_credential_delete(name: &WorkcellCredentialName, storage: &StateDir) -> Result<()> {
-    if delete_workcell_credential(storage, name).context("delete Workcell credential")? {
-        println!("Deleted Workcell credential '{name}'.");
-    } else {
-        println!("Workcell credential '{name}' was not stored.");
     }
     Ok(())
 }
@@ -1248,7 +1191,7 @@ fn print_model_jobs(model_arg: Option<&str>, config: &Config) -> Result<()> {
 pub fn models(cli: &Cli, jobs: bool, refresh: bool) -> Result<()> {
     if refresh {
         let cwd = env::current_dir().unwrap_or_else(|_| ".".into());
-        let config = super::load_config(&PluginHost::disabled(), cli, &cwd, false)?;
+        let config = super::load_config(&PluginHost::disabled(), cli, &cwd)?;
         let result = caudra_providers::model_data::refresh(&config.models, true)
             .context("could not fetch a verified model update")?;
         println!(
@@ -1258,17 +1201,14 @@ pub fn models(cli: &Cli, jobs: bool, refresh: bool) -> Result<()> {
         return Ok(());
     }
     let cwd = env::current_dir().unwrap_or_else(|_| ".".into());
-    let storage = StateDir::resolve().context("resolve data directory")?;
-    let runtime = super::workcell_runtime::WorkcellRuntime::initialize(
-        &cli.workcell,
+    let _runtime = super::workcell_runtime::WorkcellRuntime::initialize(
         &cwd,
-        &storage,
         ToolRegistry::global(),
         cli.startup.features,
     )?;
 
     let host = super::cli_plugin_host(cli, Arc::clone(ToolRegistry::global_arc()))?;
-    let config = super::load_settings(&host, &cli.startup, &cwd, runtime.is_remote())?
+    let config = super::load_settings(&host, &cli.startup, &cwd)?
         .into_config_with_plugin_tools(false, &host.tool_names())
         .context("invalid config")?;
     if jobs {
@@ -1292,63 +1232,30 @@ pub fn models(cli: &Cli, jobs: bool, refresh: bool) -> Result<()> {
 
 pub fn index(cli: &Cli, path: &str) -> Result<()> {
     let cwd = env::current_dir().unwrap_or_else(|_| ".".into());
-    let storage = StateDir::resolve().context("resolve data directory")?;
-    let runtime = super::workcell_runtime::WorkcellRuntime::initialize(
-        &cli.workcell,
+    let _runtime = super::workcell_runtime::WorkcellRuntime::initialize(
         &cwd,
-        &storage,
         ToolRegistry::global(),
         cli.startup.features,
     )?;
 
     let host = super::cli_plugin_host(cli, Arc::clone(ToolRegistry::global_arc()))?;
 
-    let config = super::load_config(&host, cli, &cwd, runtime.is_remote())?;
+    let config = super::load_config(&host, cli, &cwd)?;
     super::configure_native_tools(&config);
     super::install_native_permission_rules(&host.plugin_rules(), &cwd, &config.agent.memory);
 
     ensure_index_enabled(&config.agent)?;
     let reg = ToolRegistry::global_arc();
-    let project_cwd = if runtime.is_remote() {
-        Path::new(&runtime.display().cwd)
-    } else {
-        &cwd
-    };
-    let mut ctx = caudra_agent::tools::cli_tool_ctx(project_cwd);
-    ctx.workspace_session = runtime.workspace_session().cloned();
-    ctx.remote_project_context = runtime.remote_project_context().cloned();
+    let mut ctx = caudra_agent::tools::cli_tool_ctx(&cwd);
     ctx.permissions = Arc::new(
         caudra_agent::permissions::PermissionManager::new_persistent(
             config.permissions.clone(),
-            project_cwd.to_path_buf(),
+            cwd.clone(),
             host.plugin_rules(),
         ),
     );
-    ctx.permissions.replace_remote_permission_asset(
-        runtime
-            .remote_project_context()
-            .and_then(|context| context.permissions()),
-    )?;
     ctx.config = config.agent;
     print!("{}", execute_index(reg, path, ctx)?);
-    Ok(())
-}
-
-pub fn remote_control(cli: &Cli, args: &[String]) -> Result<()> {
-    let args = args.join(" ");
-    caudra_workspace::WorkspaceControlCommand::parse(&args)
-        .map_err(color_eyre::eyre::Error::msg)?;
-    if !cli.workcell.is_set() {
-        bail!("Select a remote Workcell profile or endpoint for remote control");
-    }
-    let storage = StateDir::resolve().context("resolve data directory")?;
-    let workspace =
-        super::workcell_runtime::connect_control(&cli.workcell, &storage, cli.startup.features)?;
-    let output = smol::block_on(caudra_workspace::execute_workspace_control(
-        &workspace, &args,
-    ))
-    .map_err(color_eyre::eyre::Error::msg)?;
-    println!("{output}");
     Ok(())
 }
 
@@ -1380,14 +1287,10 @@ fn execute_index(
     Ok(result.output.as_text())
 }
 
-pub fn mcp_auth(server: &str, storage: &StateDir, global_only: bool) -> Result<()> {
+pub fn mcp_auth(server: &str, storage: &StateDir) -> Result<()> {
     smol::block_on(async {
         let cwd = env::current_dir().unwrap_or_else(|_| ".".into());
-        let (config, _) = if global_only {
-            mcp_config::load_global_config(&cwd)
-        } else {
-            mcp_config::load_config(&cwd)
-        };
+        let (config, _) = mcp_config::load_config(&cwd);
         let raw = config
             .mcp
             .get(server)
@@ -1623,16 +1526,11 @@ fn inspection_tool_state(definitions: &ToolDefinitions, name: &str) -> ToolState
 
 fn inspection_mcp(
     cwd: &Path,
-    remote: bool,
     config: &AgentConfig,
     policy: Arc<ProfileToolPolicy>,
     mode: &AgentMode,
 ) -> Option<McpSession> {
-    let (handle, errors) = if remote {
-        smol::block_on(caudra_agent::mcp::start_global_connected(cwd))
-    } else {
-        smol::block_on(caudra_agent::mcp::start_connected(cwd))
-    };
+    let (handle, errors) = smol::block_on(caudra_agent::mcp::start_connected(cwd));
     if !errors.is_empty() {
         eprintln!("warning: {errors}");
     }
@@ -1682,20 +1580,21 @@ pub fn tools(cli: &Cli, enabled_only: bool, json: bool, names: bool, schemas: bo
     let cwd = env::current_dir().unwrap_or_else(|_| ".".into());
     let storage = StateDir::resolve().context("resolve data directory")?;
     let runtime = super::workcell_runtime::WorkcellRuntime::initialize(
-        &cli.workcell,
         &cwd,
-        &storage,
         ToolRegistry::global(),
         cli.startup.features,
     )?;
 
     let reg = ToolRegistry::global_arc();
     let host = super::cli_plugin_host(cli, Arc::clone(reg))?;
-    let config = super::load_config(&host, cli, &cwd, runtime.is_remote())?;
-    if let Some(local) = runtime.local_host() {
-        for warning in local.websearch().apply(&config.websearch).warnings() {
-            eprintln!("warning: {warning}");
-        }
+    let config = super::load_config(&host, cli, &cwd)?;
+    for warning in runtime
+        .host()
+        .websearch()
+        .apply(&config.websearch)
+        .warnings()
+    {
+        eprintln!("warning: {warning}");
     }
     super::configure_native_tools(&config);
     super::install_native_permission_rules(&host.plugin_rules(), &cwd, &config.agent.memory);
@@ -1728,27 +1627,14 @@ pub fn tools(cli: &Cli, enabled_only: bool, json: bool, names: bool, schemas: bo
         audience: ToolAudience::MAIN,
         permissions: None,
     };
-    let vars = if runtime.is_remote() {
-        template::env_vars()
-            .set("{cwd}", runtime.display().cwd.clone())
-            .set("{platform}", runtime.display().platform.clone())
-    } else {
-        template::env_vars()
-    };
-    let vars = inspection_vars(vars, &profiles, &config, &model);
+    let vars = inspection_vars(template::env_vars(), &profiles, &config, &model);
     let definitions =
         inspection_definitions(reg, &vars, &ctx, &config.agent, &model, &policy, false)?;
     if schemas {
         println!("{}", serde_json::to_string_pretty(&definitions.declared)?);
         return Ok(());
     }
-    let mcp = inspection_mcp(
-        &cwd,
-        runtime.is_remote(),
-        &config.agent,
-        Arc::clone(&policy),
-        &AgentMode::Build,
-    );
+    let mcp = inspection_mcp(&cwd, &config.agent, Arc::clone(&policy), &AgentMode::Build);
 
     let plugin_tools = host.tool_names();
     let cli_disallowed = cli
@@ -1796,18 +1682,15 @@ pub fn tools(cli: &Cli, enabled_only: bool, json: bool, names: bool, schemas: bo
 /// disagree with the one the model sees.
 pub fn skills(cli: &Cli, name: Option<&str>, names: bool, json: bool, dirs: bool) -> Result<()> {
     let cwd = env::current_dir().unwrap_or_else(|_| ".".into());
-    let storage = StateDir::resolve().context("resolve data directory")?;
-    let runtime = super::workcell_runtime::WorkcellRuntime::initialize(
-        &cli.workcell,
+    let _runtime = super::workcell_runtime::WorkcellRuntime::initialize(
         &cwd,
-        &storage,
         ToolRegistry::global(),
         cli.startup.features,
     )?;
 
     let reg = ToolRegistry::global_arc();
     let host = super::cli_plugin_host(cli, Arc::clone(reg))?;
-    let config = super::load_config(&host, cli, &cwd, runtime.is_remote())?;
+    let config = super::load_config(&host, cli, &cwd)?;
     super::configure_native_tools(&config);
 
     if let Some(name) = name {
@@ -1921,35 +1804,21 @@ pub fn prompt(
     let cwd = env::current_dir().unwrap_or_else(|_| ".".into());
     let storage = StateDir::resolve().context("resolve data directory")?;
     let runtime = super::workcell_runtime::WorkcellRuntime::initialize(
-        &cli.workcell,
         &cwd,
-        &storage,
         ToolRegistry::global(),
         cli.startup.features,
     )?;
 
-    let vars = if runtime.is_remote() {
-        template::env_vars()
-            .set("{cwd}", runtime.display().cwd.clone())
-            .set("{platform}", runtime.display().platform.clone())
-    } else {
-        template::env_vars()
-    };
+    let vars = template::env_vars();
     let reg = ToolRegistry::global_arc();
     let host = super::cli_plugin_host(cli, Arc::clone(reg))?;
-    let config = super::load_config(&host, cli, &cwd, runtime.is_remote())?;
-    if let Some(local) = runtime.local_host() {
-        local.websearch().apply(&config.websearch);
-    }
+    let config = super::load_config(&host, cli, &cwd)?;
+    runtime.host().websearch().apply(&config.websearch);
     super::configure_native_tools(&config);
     super::install_native_permission_rules(&host.plugin_rules(), &cwd, &config.agent.memory);
 
     let cwd_str = cwd.to_string_lossy();
-    let instructions = if let Some(context) = runtime.remote_project_context() {
-        caudra_agent::agent::load_remote_instructions(context, Some(&cwd)).text
-    } else {
-        load_instruction_text(&cwd_str)
-    };
+    let instructions = load_instruction_text(&cwd_str);
     let prompt_profiles = PromptProfileCatalog::discover_user(config.agent.builtin_skills.pstack);
     let profile_name = cli
         .system_prompt_profile
@@ -1973,10 +1842,6 @@ pub fn prompt(
             .unwrap_or_default(),
     );
     let (audience, mode) = match variant {
-        PromptVariant::System if plan && runtime.is_remote() => (
-            ToolAudience::MAIN,
-            AgentMode::RemotePlan(PlanRef::new(PROMPT_PLAN_REFERENCE)?),
-        ),
         PromptVariant::System if plan => {
             (ToolAudience::MAIN, AgentMode::Plan(PROMPT_PLAN_PATH.into()))
         }
@@ -2030,14 +1895,9 @@ pub fn prompt(
     let filter = definitions.available_filter().for_mode(&mode);
     let output = match variant {
         PromptVariant::System => {
-            let documents = runtime.local_documents();
-            let global = match documents {
-                Some(_) => GlobalMemory::default(),
-                None => GlobalMemory::open(&storage, &config.agent.memory, &cwd),
-            };
             let memory = MemoryBaseline::adopt(
-                open_memory_store(documents, Some(&storage), &cwd),
-                global,
+                open_memory_store(Some(&storage), &cwd),
+                GlobalMemory::open(&storage, &config.agent.memory, &cwd),
                 None,
                 config.agent.memory.index,
             );
@@ -2109,7 +1969,6 @@ mod auth_tests {
 
     use super::*;
     use caudra_agent::permissions::PermissionManager;
-    use caudra_agent::tools::native::plan::SESSION_PLAN_LABEL;
     use caudra_agent::tools::profile_policy::{
         PLAN_REQUIRED, PLAN_TOOL_NAME, PROFILE_DISABLED, PROFILE_LOADING,
     };
@@ -2362,23 +2221,6 @@ mod auth_tests {
         );
     }
 
-    #[test]
-    fn workcell_stdin_token_strips_only_the_line_ending() {
-        const TOKEN: &str = "bearer-private-value";
-
-        assert_eq!(
-            read_workcell_bearer(format!("{TOKEN}\r\n").as_bytes()).unwrap(),
-            TOKEN
-        );
-    }
-
-    #[test]
-    fn workcell_stdin_token_is_bounded_before_storage() {
-        let input = "x".repeat(MAX_WORKCELL_BEARER_TOKEN_BYTES + 3);
-
-        assert!(read_workcell_bearer(input.as_bytes()).is_err());
-    }
-
     const UNCURATED_SPEC: &str = "ollama/llama3";
     const UNAVAILABLE_RESOLUTION: &str = "error: unavailable";
     const INSPECTION_TODO: &str = "todo_write";
@@ -2605,7 +2447,6 @@ Title     default       provider/title\n"
 
     #[test_case(AgentMode::Build, ToolAudience::MAIN, false; "build")]
     #[test_case(AgentMode::Plan(PROMPT_PLAN_PATH.into()), ToolAudience::MAIN, true; "active_plan")]
-    #[test_case(AgentMode::RemotePlan(PlanRef::new(PROMPT_PLAN_REFERENCE).unwrap()), ToolAudience::MAIN, true; "remote_plan")]
     #[test_case(AgentMode::ReadOnly, ToolAudience::RESEARCH_SUB, false; "task_without_session_plan")]
     fn inspection_plan_needs_an_active_target(
         mode: AgentMode,
@@ -2646,15 +2487,7 @@ Title     default       provider/title\n"
         assert_eq!(reminder.is_some(), mode.is_planning());
         if let Some(reminder) = reminder {
             assert_eq!(reminder.contains("`plan`"), available);
-            assert_eq!(
-                reminder.contains(PROMPT_PLAN_PATH),
-                mode.plan_ref().is_none()
-            );
-            assert_eq!(
-                reminder.contains(SESSION_PLAN_LABEL),
-                mode.plan_ref().is_some()
-            );
-            assert!(!reminder.contains(PROMPT_PLAN_REFERENCE));
+            assert!(reminder.contains(PROMPT_PLAN_PATH));
             assert!(!reminder.contains("{plan_"));
             assert!(!reminder.contains("`shell`"));
             assert!(!reminder.contains("`file_write`"));

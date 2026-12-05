@@ -11,7 +11,7 @@ use std::path::Path;
 use std::slice;
 
 use caudra_agent::permissions::sed_written_files;
-use caudra_workspace::{RecordScope, RecordedPath, UNREVEALED_ROOT, WorkspacePath};
+use caudra_workspace::{RecordScope, RecordedPath, WorkspacePath};
 use workcell::shell::bash::{BashCommandContexts, BashCwdSet, BashProgram};
 use workcell::shell::{PreparedShell, ShellCommandScope};
 
@@ -87,17 +87,6 @@ const WRITERS: &[Writer] = &[
     },
 ];
 
-/// What is known about paths outside the session directory.
-#[derive(Clone, Copy, Debug)]
-enum Surroundings {
-    /// The line's paths are the host's own, so a path outside the session
-    /// directory is somewhere else and changes nothing in it.
-    Known,
-    /// Only paths relative to the session directory can be placed, so an
-    /// absolute path could still name a file inside it.
-    Unknown,
-}
-
 struct Writer {
     name: &'static str,
     short_flags: &'static str,
@@ -154,25 +143,9 @@ pub(crate) fn prepared_shell_record_scope(
     root: &Path,
 ) -> Option<RecordScope> {
     match (shell.bash_program(), shell.bash_command_contexts()) {
-        (Ok(program), Ok(contexts)) => {
-            shell_record_scope(program, &contexts, root, Surroundings::Known)
-        }
+        (Ok(program), Ok(contexts)) => shell_record_scope(program, &contexts, root),
         _ => Some(RecordScope::Workspace),
     }
-}
-
-/// The record a line a remote host runs needs, its contexts taken under
-/// [`UNREVEALED_ROOT`].
-pub(crate) fn remote_shell_record_scope(
-    program: &BashProgram,
-    contexts: &BashCommandContexts,
-) -> Option<RecordScope> {
-    shell_record_scope(
-        program,
-        contexts,
-        Path::new(UNREVEALED_ROOT),
-        Surroundings::Unknown,
-    )
 }
 
 /// The record a shell line needs, or `None` when it writes nothing inside the
@@ -181,9 +154,8 @@ fn shell_record_scope(
     program: &BashProgram,
     contexts: &BashCommandContexts,
     root: &Path,
-    surroundings: Surroundings,
 ) -> Option<RecordScope> {
-    match named_writes(program, contexts, root, surroundings) {
+    match named_writes(program, contexts, root) {
         None => Some(RecordScope::Workspace),
         Some(paths) if paths.is_empty() => None,
         Some(paths) => Some(RecordScope::Paths(paths)),
@@ -196,7 +168,6 @@ fn named_writes(
     program: &BashProgram,
     contexts: &BashCommandContexts,
     root: &Path,
-    surroundings: Surroundings,
 ) -> Option<BTreeSet<WorkspacePath>> {
     let facts = shell_facts(program, contexts);
     if facts.unaccounted {
@@ -216,7 +187,7 @@ fn named_writes(
         ));
         for workdir in workdirs {
             for target in &targets {
-                paths.extend(place(target, workdir, root, surroundings)?);
+                paths.extend(place(target, workdir, root)?);
             }
         }
     }
@@ -243,18 +214,10 @@ fn written_operands(scope: &ShellCommandScope) -> Option<Vec<String>> {
 
 /// Where a written target lands: `Some(None)` outside the session directory,
 /// and `None` when the text cannot say.
-fn place(
-    target: &str,
-    workdir: &Path,
-    root: &Path,
-    surroundings: Surroundings,
-) -> Option<Option<WorkspacePath>> {
+fn place(target: &str, workdir: &Path, root: &Path) -> Option<Option<WorkspacePath>> {
     match RecordedPath::of(&workdir.join(target), root) {
         RecordedPath::Inside(path) => Some(Some(path)),
-        RecordedPath::Outside => match surroundings {
-            Surroundings::Known => Some(None),
-            Surroundings::Unknown => None,
-        },
+        RecordedPath::Outside => Some(None),
         RecordedPath::Unplaced => None,
     }
 }
@@ -267,7 +230,7 @@ mod tests {
     use test_case::test_case;
     use workcell::shell::bash::{BashContextAssumptions, parse_bash};
 
-    use super::{Surroundings, shell_record_scope};
+    use super::shell_record_scope;
 
     const PROJECT: &str = "/home/dev/project";
     const PARSE_EXPECTED: &str = "the fixture parses";
@@ -297,11 +260,11 @@ mod tests {
         ))
     }
 
-    fn scope_of(command: &str, surroundings: Surroundings) -> Option<RecordScope> {
+    fn scope_of(command: &str) -> Option<RecordScope> {
         let program = parse_bash(command).expect(PARSE_EXPECTED);
         let project = Path::new(PROJECT);
         let contexts = program.command_contexts_with_assumptions(project, assumptions());
-        shell_record_scope(&program, &contexts, project, surroundings)
+        shell_record_scope(&program, &contexts, project)
     }
 
     #[test_case("rm -rf target/debug notes.md" => written(&["notes.md", "target/debug"]) ; "rm_operands")]
@@ -353,15 +316,6 @@ mod tests {
     #[test_case("rm /home/dev/elsewhere/../project/x" => WORKSPACE ; "a_path_that_climbs_back_inside")]
     #[test_case("rm -rf ." => WORKSPACE ; "the_session_directory_itself")]
     fn lines_are_scoped(command: &str) -> Option<RecordScope> {
-        scope_of(command, Surroundings::Known)
-    }
-
-    #[test_case("echo x > /tmp/out.txt" => WORKSPACE ; "an_absolute_redirect")]
-    #[test_case("cd /tmp && touch x" => WORKSPACE ; "an_absolute_directory")]
-    #[test_case("rm x 2>/dev/null" => written(&["x"]) ; "relative_targets_and_the_null_device")]
-    fn absolute_paths_are_unplaced_when_the_surroundings_are_unknown(
-        command: &str,
-    ) -> Option<RecordScope> {
-        scope_of(command, Surroundings::Unknown)
+        scope_of(command)
     }
 }

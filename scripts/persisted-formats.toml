@@ -169,12 +169,6 @@ const = "SCHEMA_VERSION"
 kind = "database"
 
 [[tracked]]
-name = "remote-operation-journal"
-path = "caudra-storage/src/remote_operation_journal.rs"
-const = "SCHEMA_VERSION"
-kind = "journal"
-
-[[tracked]]
 name = "history-search-index"
 path = "caudra-storage/src/history_search.rs"
 const = "INDEX_VERSION"
@@ -221,12 +215,6 @@ kind = "record"
 name = "account-credentials"
 path = "caudra-storage/src/accounts/credentials.rs"
 const = "RECORD_VERSION"
-kind = "record"
-
-[[tracked]]
-name = "workcell-credential"
-path = "caudra-storage/src/auth.rs"
-const = "WORKCELL_CREDENTIAL_VERSION"
 kind = "record"
 
 [[tracked]]
@@ -305,12 +293,6 @@ kind = "config"
 name = "providers-config"
 path = "caudra-config/src/providers.rs"
 const = "PROVIDERS_VERSION"
-kind = "config"
-
-[[tracked]]
-name = "workcell-profile-config"
-path = "caudra-config/src/workcell.rs"
-const = "WORKCELL_PROFILE_VERSION"
 kind = "config"
 
 [[tracked]]

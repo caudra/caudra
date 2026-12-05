@@ -34,7 +34,7 @@ use form::{EnvForm, FormKey, FormKind};
 pub(crate) use local::LocalEnvironment;
 use local::local_rows;
 use rows::{EnvRow, FORWARDED_SECTION, RowAction};
-use secrets::{LOCAL_ONLY, SECRETS_SECTION, secret_rows};
+use secrets::{SECRETS_SECTION, secret_rows};
 
 pub(crate) const ADD_LABEL: &str = "a";
 pub(crate) const EDIT_LABEL: &str = "e";
@@ -90,18 +90,11 @@ const REPLACE_SECRET_HINT: &str =
 const NOTHING_TO_REVEAL: &str = "This row has no value to reveal.";
 const LOCAL_SESSION: &str =
     "This session's shell runs on this machine. Changes apply from the next command.";
-const NOT_APPLIED: &str = "Not applied to this session";
 const CONFIRM_SUFFIX: &str = "Enter/y confirms, Esc cancels.";
 const LITERAL_WARNING_BYTES: usize = 24;
 const LOCAL_VALUE_HINT: &str = "A literal, {env:NAME} to read Caudra's own environment, or {file:PATH} to read a file. Tab switches fields, Enter saves, Esc cancels.";
 const LOCAL_PATTERN_HINT: &str =
     "An exact NAME or a NAME_* prefix of variables Caudra can see. Enter adds it, Esc cancels.";
-
-/// Where this session's shell commands run, which decides what the banner says.
-pub(crate) enum EnvTarget {
-    Local,
-    Remote { label: String },
-}
 
 pub(crate) enum EnvRequest {
     LoadLocal,
@@ -177,7 +170,6 @@ enum Work {
 
 pub(crate) struct EnvModal {
     picker: ListPicker<EnvRow>,
-    target: EnvTarget,
     local: Option<LocalEnvironment>,
     form: Option<EnvForm>,
     pending: Option<Pending>,
@@ -196,7 +188,6 @@ impl EnvModal {
     pub(crate) fn new() -> Self {
         Self {
             picker: ListPicker::new(),
-            target: EnvTarget::Local,
             local: None,
             form: None,
             pending: None,
@@ -210,9 +201,8 @@ impl EnvModal {
         }
     }
 
-    pub(crate) fn open(&mut self, target: EnvTarget) -> EnvAction {
+    pub(crate) fn open(&mut self) -> EnvAction {
         Overlay::close(self);
-        self.target = target;
         self.picker
             .open_selectively_toggleable(Vec::new(), Vec::new(), Vec::new(), TITLE);
         let action = self.load();
@@ -221,8 +211,8 @@ impl EnvModal {
     }
 
     /// `/secrets`: the modal, with its first secret selected once the list loads.
-    pub(crate) fn open_secrets(&mut self, target: EnvTarget) -> EnvAction {
-        let action = self.open(target);
+    pub(crate) fn open_secrets(&mut self) -> EnvAction {
+        let action = self.open();
         self.focus_secrets = true;
         action
     }
@@ -519,10 +509,6 @@ impl EnvModal {
     }
 
     fn open_secret_form(&mut self) -> EnvAction {
-        if !self.holds_secrets() {
-            self.message = Some(LOCAL_ONLY.to_owned());
-            return EnvAction::Consumed;
-        }
         if !self.refuse_if_blocked() {
             self.form = Some(EnvForm::secret(
                 None,
@@ -579,11 +565,6 @@ impl EnvModal {
             self.message = Some(EXPIRED_HINT.to_owned());
         }
         expired
-    }
-
-    /// Whether the modal lists the session's secrets: only a shell on this machine receives them.
-    fn holds_secrets(&self) -> bool {
-        matches!(self.target, EnvTarget::Local)
     }
 
     fn selected_secret(&self) -> Option<(String, SecretScope)> {
@@ -764,7 +745,7 @@ impl EnvModal {
             .local
             .as_ref()
             .map(|local| {
-                let mut rows = secret_rows(&local.secrets, self.holds_secrets());
+                let mut rows = secret_rows(&local.secrets);
                 rows.extend(local_rows(local));
                 rows
             })
@@ -821,7 +802,7 @@ impl EnvModal {
 
     /// The banner and the counts, which every row shares above its note.
     fn header_lines<'a>(&self, rows: impl Iterator<Item = &'a EnvRow>) -> Vec<Line<'static>> {
-        let mut lines = vec![Line::from(self.banner())];
+        let mut lines = vec![Line::from(LOCAL_SESSION)];
         if self.local.is_some() {
             lines.push(Line::from(Span::styled(
                 Self::counts(rows),
@@ -829,16 +810,6 @@ impl EnvModal {
             )));
         }
         lines
-    }
-
-    fn banner(&self) -> String {
-        match &self.target {
-            EnvTarget::Local => LOCAL_SESSION.to_owned(),
-            EnvTarget::Remote { label } => format!(
-                "{NOT_APPLIED}: the shell runs on {}, whose environment its operator sets. These settings apply to local sessions.",
-                escape_terminal_controls(label)
-            ),
-        }
     }
 
     fn counts<'a>(rows: impl Iterator<Item = &'a EnvRow>) -> String {
@@ -1027,7 +998,6 @@ mod tests {
     const OTHER_VALUE: &str = "release-candidate-2026";
     const PLAIN_NAME: &str = "MY_TOOL_FLAG";
     const BUILT_IN_NAME: &str = "PATH";
-    const REMOTE_LABEL: &str = "build-box";
     const SCREEN_WIDTH: u16 = 160;
     const SCREEN_HEIGHT: u16 = 40;
     const NARROW_SCREEN_WIDTH: u16 = 72;
@@ -1103,20 +1073,14 @@ mod tests {
     }
 
     fn local_fixture(config: &str, variables: &[(&str, &str, EnvSource)]) -> LocalFixture {
-        opened(
-            |_| config.to_owned(),
-            variables,
-            &[],
-            |modal| modal.open(EnvTarget::Local),
-        )
+        opened(|_| config.to_owned(), variables, &[], |modal| modal.open())
     }
 
     fn secrets_fixture(
         config: impl FnOnce(&Path) -> String,
         secrets: &[SecretListing],
-        target: EnvTarget,
     ) -> LocalFixture {
-        opened(config, &[], secrets, |modal| modal.open_secrets(target))
+        opened(config, &[], secrets, EnvModal::open_secrets)
     }
 
     fn no_config(_: &Path) -> String {
@@ -1305,17 +1269,6 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn a_remote_session_says_the_settings_do_not_apply() {
-        let mut modal = EnvModal::new();
-        modal.open(EnvTarget::Remote {
-            label: REMOTE_LABEL.to_owned(),
-        });
-        let banner = modal.banner();
-        assert!(banner.starts_with(NOT_APPLIED));
-        assert!(banner.contains(REMOTE_LABEL));
-    }
-
     fn listing(name: &str, scope: SecretScope, expires_at: Option<SystemTime>) -> SecretListing {
         SecretListing {
             name: name.to_owned(),
@@ -1363,7 +1316,7 @@ mod tests {
 
     #[test]
     fn secret_rows_show_names_badges_and_lifetimes_but_no_value_even_when_revealed() {
-        let mut fixture = secrets_fixture(remembered_config, &every_scope(), EnvTarget::Local);
+        let mut fixture = secrets_fixture(remembered_config, &every_scope());
         let modal = &mut fixture.modal;
         let screen = render(modal);
         for shown in [
@@ -1396,7 +1349,6 @@ mod tests {
         let fixture = secrets_fixture(
             remembered_config,
             &[listing(REMEMBERED_SECRET, SecretScope::Remembered, None)],
-            EnvTarget::Local,
         );
         let listed: Vec<_> = rows(&fixture.modal)
             .into_iter()
@@ -1412,7 +1364,7 @@ mod tests {
         name: &str,
         scope: SecretScope,
     ) {
-        let mut fixture = secrets_fixture(remembered_config, &every_scope(), EnvTarget::Local);
+        let mut fixture = secrets_fixture(remembered_config, &every_scope());
         let modal = &mut fixture.modal;
         select_secret(modal, name);
 
@@ -1439,7 +1391,7 @@ mod tests {
 
     #[test]
     fn s_opens_a_form_for_a_new_session_secret() {
-        let mut fixture = secrets_fixture(no_config, &[], EnvTarget::Local);
+        let mut fixture = secrets_fixture(no_config, &[]);
         let modal = &mut fixture.modal;
         assert!(!modal.text_key(Some(key(KeyCode::Char(SECRET_KEY)))));
 
@@ -1453,7 +1405,7 @@ mod tests {
     #[test_case(SESSION_SECRET, SecretScope::Session ; "session")]
     #[test_case(REMEMBERED_SECRET, SecretScope::Remembered ; "remembered")]
     fn d_asks_before_deleting_a_secret(name: &str, scope: SecretScope) {
-        let mut fixture = secrets_fixture(remembered_config, &every_scope(), EnvTarget::Local);
+        let mut fixture = secrets_fixture(remembered_config, &every_scope());
         let modal = &mut fixture.modal;
         select_secret(modal, name);
 
@@ -1471,7 +1423,7 @@ mod tests {
 
     #[test]
     fn m_asks_before_remembering_over_a_set_entry_the_user_wrote() {
-        let mut fixture = secrets_fixture(no_config, &every_scope(), EnvTarget::Local);
+        let mut fixture = secrets_fixture(no_config, &every_scope());
         let modal = &mut fixture.modal;
         select_secret(modal, SESSION_SECRET);
         assert!(!modal.text_key(Some(key(KeyCode::Char(MOVE_KEY)))));
@@ -1502,7 +1454,7 @@ mod tests {
 
     #[test]
     fn m_keeps_a_remembered_secret_for_this_session_only() {
-        let mut fixture = secrets_fixture(remembered_config, &every_scope(), EnvTarget::Local);
+        let mut fixture = secrets_fixture(remembered_config, &every_scope());
         let modal = &mut fixture.modal;
         select_secret(modal, REMEMBERED_SECRET);
 
@@ -1517,7 +1469,7 @@ mod tests {
 
     #[test]
     fn an_expired_secret_is_not_moved() {
-        let mut fixture = secrets_fixture(no_config, &every_scope(), EnvTarget::Local);
+        let mut fixture = secrets_fixture(no_config, &every_scope());
         let modal = &mut fixture.modal;
         select_secret(modal, EXPIRED_SECRET);
 
@@ -1530,7 +1482,7 @@ mod tests {
 
     #[test]
     fn r_extends_a_session_secret() {
-        let mut fixture = secrets_fixture(no_config, &every_scope(), EnvTarget::Local);
+        let mut fixture = secrets_fixture(no_config, &every_scope());
         let modal = &mut fixture.modal;
         select_secret(modal, SESSION_SECRET);
 
@@ -1543,7 +1495,7 @@ mod tests {
     #[test_case(EXPIRED_SECRET, EXPIRED_HINT ; "expired")]
     #[test_case(REMEMBERED_SECRET, NEVER_EXPIRES ; "remembered")]
     fn r_says_why_a_secret_is_not_extended(name: &str, reason: &str) {
-        let mut fixture = secrets_fixture(remembered_config, &every_scope(), EnvTarget::Local);
+        let mut fixture = secrets_fixture(remembered_config, &every_scope());
         let modal = &mut fixture.modal;
         select_secret(modal, name);
 
@@ -1569,7 +1521,7 @@ mod tests {
 
     #[test]
     fn moving_the_selection_never_resizes_the_popup() {
-        let mut fixture = secrets_fixture(remembered_config, &every_scope(), EnvTarget::Local);
+        let mut fixture = secrets_fixture(remembered_config, &every_scope());
         let modal = &mut fixture.modal;
         let mut terminal =
             Terminal::new(TestBackend::new(NARROW_SCREEN_WIDTH, SCREEN_HEIGHT)).unwrap();
@@ -1586,35 +1538,10 @@ mod tests {
     }
 
     #[test]
-    fn a_shell_elsewhere_shows_one_note_instead_of_the_secrets() {
-        let target = EnvTarget::Remote {
-            label: REMOTE_LABEL.to_owned(),
-        };
-        let mut fixture = secrets_fixture(no_config, &every_scope(), target);
-        let modal = &mut fixture.modal;
-
-        let section: Vec<_> = rows(modal)
-            .into_iter()
-            .filter(|row| row.section == SECRETS_SECTION)
-            .collect();
-        let [note] = section.as_slice() else {
-            panic!("expected one note row");
-        };
-        assert_eq!(note.name, LOCAL_ONLY);
-        assert!(note.is_disabled());
-        assert!(!render(modal).contains(SESSION_SECRET));
-
-        press(modal, KeyCode::Char(SECRET_KEY));
-        assert!(modal.form.is_none());
-        assert!(info(modal).contains(LOCAL_ONLY));
-    }
-
-    #[test]
     fn secrets_selects_the_first_secret() {
         let fixture = secrets_fixture(
             |_| format!("[agent.shell_env]\nset = {{ {PLAIN_NAME} = \"on\" }}\n"),
             &every_scope(),
-            EnvTarget::Local,
         );
         let selected = fixture.modal.picker.selected_item().unwrap();
         assert_eq!(selected.name, SESSION_SECRET);
@@ -1623,7 +1550,7 @@ mod tests {
 
     #[test]
     fn secrets_without_any_says_how_to_save_one() {
-        let fixture = secrets_fixture(no_config, &[], EnvTarget::Local);
+        let fixture = secrets_fixture(no_config, &[]);
         assert!(info(&fixture.modal).contains(NO_SECRETS));
     }
 }

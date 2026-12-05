@@ -15,7 +15,7 @@ use caudra_config::ToolKey;
 use caudra_storage::StateDir;
 use caudra_storage::history_search::{
     HistoryEntry, HistoryHit, HistoryKind, HistoryQuery, HistoryRef, HistoryScope, HistorySort,
-    HistoryStream, NeighbourPreview, SessionHit, Snippet, WorkspaceIdentity,
+    HistoryStream, NeighbourPreview, SessionHit, Snippet,
 };
 use caudra_storage::id::SessionId;
 use caudra_storage::sessions::SessionError;
@@ -129,7 +129,7 @@ pub static DOC: ModuleDoc = ModuleDoc {
     namespace: HISTORY_MODULE,
     summary: "`history`: past conversations stored on this machine; what was said or decided, earlier sessions, compacted messages, subagent turns",
     page: "history: the conversations stored on this machine, compacted parts and subagents included, searched by word with BM25 ranking.\n\
-Scopes: `\"session\"` (this conversation), `\"project\"` (this checkout and its linked worktrees, or this remote workspace), `\"all\"`, or a project path. The current project needs no approval. Another project or `\"all\"` asks first.\n\
+Scopes: `\"session\"` (this conversation), `\"project\"` (this checkout and its linked worktrees), `\"all\"`, or a project path. The current project needs no approval. Another project or `\"all\"` asks first.\n\
 Example: `const { hits } = await history.search(\"flaky snapshot test\", { kinds: [\"user\", \"summary\"] })`, then `await history.read(hits[0].ref, { around: 2 })`.",
     members: &[
         MemberDoc {
@@ -387,36 +387,21 @@ impl Caller {
 
 /// The project the session works in, as its permissions see it now.
 #[derive(Clone)]
-enum Here {
-    Local(PathBuf),
-    Remote(WorkspaceIdentity),
-}
+struct Here(PathBuf);
 
 impl Here {
     fn of(ctx: &ToolContext) -> Self {
-        ctx.workspace_session
-            .as_ref()
-            .and_then(history::remote_identity)
-            .map_or_else(|| Self::Local(ctx.permissions.project_cwd()), Self::Remote)
+        Self(ctx.permissions.project_cwd())
     }
 
     fn project(&self) -> HistoryProject {
-        match self {
-            Self::Local(cwd) => HistoryProject::local(cwd),
-            Self::Remote(identity) => HistoryProject::workspace(identity.clone()),
-        }
+        HistoryProject::local(&self.0)
     }
 
-    /// A project path as a snippet wrote it: `~` expanded, relative to a local project.
+    /// A project path as a snippet wrote it: `~` expanded, relative to the project.
     fn resolve(&self, path: &str) -> Result<PathBuf, ScriptError> {
         let expanded = PathBuf::from(expand_tilde(path).map_err(value_error)?);
-        match (expanded.is_absolute(), self) {
-            (true, _) => Ok(expanded),
-            (false, Self::Local(cwd)) => Ok(cwd.join(expanded)),
-            (false, Self::Remote(_)) => Err(value_error(format!(
-                "scope '{path}' must be an absolute project path in a remote session"
-            ))),
-        }
+        Ok(self.0.join(expanded))
     }
 }
 

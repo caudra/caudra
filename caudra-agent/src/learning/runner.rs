@@ -165,13 +165,11 @@ pub const DREAM: Job = Job {
 /// whatever the permission mode or rules allow, no MCP server, no recall or
 /// memory nudges, no global notes it could copy into instructions, nobody to
 /// ask, history held to this project, and a task history of its own that
-/// nothing persists. When its tools run on this machine, it works in `root`,
-/// whichever checkout or subdirectory of the project the session is in.
+/// nothing persists. It works in `root`, whichever checkout or subdirectory
+/// of the project the session is in.
 pub fn learner_host(mut host: TaskHostContext, root: &Path) -> TaskHostContext {
-    if host.host_cwd.is_none() {
-        host.permissions = Arc::new(host.permissions.fork_at(root));
-        host.task_environment = host.task_environment.at(root);
-    }
+    host.permissions = Arc::new(host.permissions.fork_at(root));
+    host.task_environment = host.task_environment.at(root);
     host.config.history_project_only = true;
     host.config.no_memory_recall = true;
     host.config.no_global_memory = true;

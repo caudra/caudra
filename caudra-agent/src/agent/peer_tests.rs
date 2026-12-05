@@ -260,7 +260,6 @@ mod peer_tests {
 
         fn bind(&self, agent: &mut Agent<'_>) {
             agent.peers = Some(self.receiver.clone());
-            agent.host_cwd = Some(self.directory.path().canonicalize().unwrap());
             agent.config.generate_titles = false;
             agent.auto_compact = false;
             Arc::make_mut(&mut agent.config.steering).enabled = Some(false);
@@ -318,7 +317,6 @@ mod peer_tests {
             self.bind(&mut agent);
             agent.peers = Some(self.sender.clone());
             agent.session_id = Some(self.sender.session_id().into());
-            agent.host_cwd = None;
             agent.config.features = FeatureFlags::NONE.with(Feature::AgentMessaging);
             agent.tool_filter = ToolFilter::Only(vec![CODE_TOOL_NAME.into(), SEND_NAME.into()]);
             agent.permissions = Arc::new(PermissionManager::new_nonpersistent(
@@ -501,7 +499,6 @@ mod peer_tests {
             fixture.bind(&mut agent);
             agent.peers = Some(fixture.sender.clone());
             agent.session_id = Some(fixture.sender.session_id().into());
-            agent.host_cwd = None;
             agent.config.features = FeatureFlags::NONE.with(Feature::AgentMessaging);
             agent.tool_filter = ToolFilter::Only(vec![CODE_TOOL_NAME.into(), LIST_NAME.into()]);
             native::register(&agent.registry, agent.config.features).unwrap();

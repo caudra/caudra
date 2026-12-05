@@ -19,7 +19,6 @@ use crate::prompt_queue::{
     STATUS_NOT_APPLIED, STATUS_STALE,
 };
 use crate::server::{Connection, Server};
-use crate::session::SessionState;
 
 /// Lists the guidance waiting for each running task of a session: `sessionId`.
 pub(crate) const TASK_QUEUE_LIST: &str = "_caudra/task/queue/list";
@@ -266,7 +265,7 @@ impl Server {
         }
         if method == TASK_QUEUE_LIST {
             let target = parse_params::<SessionTarget>(raw)?;
-            let state = self.keeping_task_queues(&target.session_id, caller)?;
+            let state = self.attached(&target.session_id, caller.connection)?;
             let tasks: Vec<Value> = state
                 .owner
                 .task_guidance()
@@ -277,7 +276,7 @@ impl Server {
             return ext_response(&json!({"tasks": tasks}));
         }
         let (target, change) = Change::parse(method, raw)?;
-        let state = self.keeping_task_queues(&target.session_id, caller)?;
+        let state = self.attached(&target.session_id, caller.connection)?;
         let registry = state.owner.task_guidance();
         let item = change.as_ref().and_then(Change::item);
         let changed = change.map_or(Err(QueueChangeRefusal::Gone.into()), |change| {
@@ -310,19 +309,6 @@ impl Server {
         self.connections
             .get(&connection)
             .is_some_and(Connection::keeps_task_queues)
-    }
-
-    /// Session `sid`, attached to `caller`, unless its agent runs elsewhere.
-    fn keeping_task_queues(
-        &self,
-        sid: &SessionId,
-        caller: &Caller,
-    ) -> Result<&SessionState, AcpError> {
-        let state = self.attached(sid, caller.connection)?;
-        if state.remote {
-            return Err(AcpError::method_not_found());
-        }
-        Ok(state)
     }
 }
 
@@ -657,9 +643,8 @@ mod tests {
         );
     }
 
-    #[test_case(false, false ; "a_client_that_never_announced_it")]
-    #[test_case(true, true ; "a_session_whose_agent_runs_elsewhere")]
-    fn a_connection_without_the_capability_is_refused(task_queue: bool, remote: bool) {
+    #[test]
+    fn a_connection_without_the_capability_is_refused() {
         for method in [
             TASK_QUEUE_LIST,
             TASK_QUEUE_EDIT,
@@ -668,8 +653,7 @@ mod tests {
             TASK_QUEUE_REPLACE,
             TASK_QUEUE_DELIVERY,
         ] {
-            let mut guided = guided(task_queue);
-            guided.test.session_mut().remote = remote;
+            let mut guided = guided(false);
             let expected = guided.revision();
             let before = guided.registry.listing(TASK);
 

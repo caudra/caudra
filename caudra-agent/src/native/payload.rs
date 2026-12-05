@@ -13,7 +13,6 @@ use caudra_storage::id::ControllerId;
 use caudra_storage::sessions::{PermissionMode, StoredTokenUsage};
 use caudra_storage::token_calibration::StoredCalibration;
 use caudra_storage::usage_ledger::LedgerPurpose;
-use caudra_workspace::PlanRef;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
@@ -546,9 +545,6 @@ pub enum WireSelectedMode {
     Plan {
         path: PathBuf,
     },
-    RemotePlan {
-        plan: PlanRef,
-    },
 }
 
 impl Project for SelectedMode {
@@ -559,7 +555,6 @@ impl Project for SelectedMode {
             Self::Build => WireSelectedMode::Build,
             Self::ReadOnly => WireSelectedMode::ReadOnly,
             Self::Plan { path } => WireSelectedMode::Plan { path: path.clone() },
-            Self::RemotePlan { plan } => WireSelectedMode::RemotePlan { plan: plan.clone() },
         }
     }
 }
@@ -570,7 +565,6 @@ impl FromWire for SelectedMode {
             WireSelectedMode::Build => Self::Build,
             WireSelectedMode::ReadOnly => Self::ReadOnly,
             WireSelectedMode::Plan { path } => Self::Plan { path },
-            WireSelectedMode::RemotePlan { plan } => Self::RemotePlan { plan },
         })
     }
 }

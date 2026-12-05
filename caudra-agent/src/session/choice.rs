@@ -6,11 +6,9 @@ use caudra_providers::model::Model;
 use caudra_providers::provider;
 use caudra_providers::{ThinkingConfig, Timeouts};
 use caudra_storage::StateDir;
-use caudra_storage::local_documents::LocalDocumentStore;
 use caudra_storage::plans::new_plan_path;
 use caudra_storage::sessions::StoredMode;
 use caudra_storage::thinking::StoredThinking;
-use caudra_workspace::WorkspaceSession;
 
 use crate::AgentMode;
 use crate::agent::SettingsChange;
@@ -125,27 +123,21 @@ pub fn check_fast(model: &Model, fast: bool) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// Where plan mode keeps a session's plan: the one it has, else a new one
-/// among a remote workspace's documents or in the state directory.
+/// Where plan mode keeps a session's plan: the one it has, else a new one in
+/// the state directory.
 pub struct PlanPlace<'a> {
     pub cwd: &'a Path,
     pub state_dir: &'a StateDir,
-    pub remote: Option<(&'a WorkspaceSession, &'a LocalDocumentStore)>,
-    pub session_id: &'a str,
 }
 
 impl PlanPlace<'_> {
     /// The agent mode `mode` runs in. Plan revises `plan` when the session has
     /// one, so each return to plan mode keeps working on the same plan.
     pub fn mode(&self, mode: StoredMode, plan: Option<&PlanTarget>) -> Result<AgentMode, String> {
-        match (mode, plan, self.remote) {
-            (StoredMode::Build, _, _) => Ok(AgentMode::Build),
-            (StoredMode::Plan, Some(plan), _) => Ok(AgentMode::planning(plan.clone())),
-            (StoredMode::Plan, None, Some((workspace, documents))) => documents
-                .create_plan(workspace.binding().project().key(), self.session_id)
-                .map(AgentMode::RemotePlan)
-                .map_err(|error| format!("{PLAN_UNAVAILABLE}: {error}")),
-            (StoredMode::Plan, None, None) => new_plan_path(self.state_dir, self.cwd)
+        match (mode, plan) {
+            (StoredMode::Build, _) => Ok(AgentMode::Build),
+            (StoredMode::Plan, Some(plan)) => Ok(AgentMode::planning(plan.clone())),
+            (StoredMode::Plan, None) => new_plan_path(self.state_dir, self.cwd)
                 .map(AgentMode::Plan)
                 .map_err(|error| format!("{PLAN_UNAVAILABLE}: {error}")),
         }
@@ -166,7 +158,6 @@ mod tests {
     use super::*;
 
     const CWD: &str = "/project";
-    const SESSION: &str = "session";
     const PLAN_FILE: &str = "/plans/kept.md";
     const DISALLOWED: &str = "openai/not-in-policy";
     const PLAIN_MODEL: &str = "openai/gpt-4o";
@@ -177,8 +168,6 @@ mod tests {
         PlanPlace {
             cwd: Path::new(CWD),
             state_dir,
-            remote: None,
-            session_id: SESSION,
         }
     }
 

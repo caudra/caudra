@@ -234,7 +234,6 @@ fn session_features(
                 {
                     return false;
                 }
-                COMPOSE_FEATURE | TASK_QUEUE_FEATURE if state.remote => return false,
                 TASK_QUEUE_FEATURE => &[UnsupportedControl::TaskGuidance],
                 COMPOSE_FEATURE => &[UnsupportedControl::ClientSpend],
                 _ => &[],
@@ -500,15 +499,10 @@ mod tests {
         "queue/content",
     ];
 
-    #[test_case(false, true => true ; "a_session_on_this_machine")]
-    #[test_case(true, true => true ; "a_session_in_a_remote_workspace")]
-    #[test_case(false, false => false ; "a_tab_linked_to_another_host")]
-    fn the_queued_prompt_features_follow_the_control(
-        remote_workspace: bool,
-        reads_queued_prompts: bool,
-    ) -> bool {
-        let mut test = TestServer::with_session();
-        test.session_mut().remote = remote_workspace;
+    #[test_case(true => true ; "a_session_on_this_machine")]
+    #[test_case(false => false ; "a_tab_linked_to_another_host")]
+    fn the_queued_prompt_features_follow_the_control(reads_queued_prompts: bool) -> bool {
+        let test = TestServer::with_session();
         let capabilities = ControlCapabilities::matching(|capability| {
             reads_queued_prompts || *capability != UnsupportedControl::QueuedPrompts
         });
@@ -545,17 +539,14 @@ mod tests {
             .contains(&PLAN_CHOICE_FEATURE)
     }
 
-    #[test_case(true, false, true => true ; "a_client_that_announced_it")]
-    #[test_case(false, false, true => false ; "a_client_that_never_did")]
-    #[test_case(true, true, true => false ; "a_session_whose_agent_runs_elsewhere")]
-    #[test_case(true, false, false => false ; "a_session_without_task_guidance")]
+    #[test_case(true, true => true ; "a_client_that_announced_it")]
+    #[test_case(false, true => false ; "a_client_that_never_did")]
+    #[test_case(true, false => false ; "a_session_without_task_guidance")]
     fn task_queue_is_listed_only_to_a_client_that_announced_it(
         task_queue: bool,
-        remote: bool,
         guides_tasks: bool,
     ) -> bool {
-        let mut test = TestServer::with_session();
-        test.session_mut().remote = remote;
+        let test = TestServer::with_session();
         let capabilities = ControlCapabilities::matching(|capability| {
             guides_tasks || *capability != UnsupportedControl::TaskGuidance
         });

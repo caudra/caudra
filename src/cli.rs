@@ -22,13 +22,10 @@ use caudra_automation::request::ProfileArming;
 use caudra_config::browser::FilterList;
 use caudra_config::connect::{LOCATION_CHOICES, LocationChoice};
 use caudra_config::files::{self, ConfigFile};
-use caudra_config::{
-    Feature, FeatureDisabled, FeatureFlags, LinkService, is_disableable_tool, valid_tool_names,
-};
+use caudra_config::{Feature, FeatureFlags, LinkService, is_disableable_tool, valid_tool_names};
 use caudra_providers::accounts::parse_account_override;
 use caudra_serve::{BUILD_PORT, LOCALHOST, NodeLabel};
 use caudra_storage::accounts::{AccountName, AccountSelection};
-use caudra_storage::auth::WorkcellCredentialName;
 use caudra_storage::id::{AgentId, CommissionId, MailTokenId, SubscriptionId};
 use caudra_storage::mail_events::EventKind;
 use caudra_storage::mail_ingress::TokenPolicy;
@@ -121,9 +118,6 @@ pub struct Cli {
     #[command(subcommand)]
     pub command: Option<Command>,
 
-    #[command(flatten)]
-    pub workcell: WorkcellSelectorArgs,
-
     /// Non-interactive mode. Runs the prompt and exits. Compatible with Claude Code's --print flag
     #[arg(short, long)]
     pub print: bool,
@@ -139,7 +133,7 @@ pub struct Cli {
     #[arg(
         long,
         global = true,
-        help = "Turn off file change recording and file revert for this run, locally and remotely"
+        help = "Turn off file change recording and file revert for this run"
     )]
     pub no_snapshots: bool,
 
@@ -360,12 +354,7 @@ impl Cli {
 
     pub fn command_for(features: FeatureFlags) -> ClapCommand {
         let off = |feature| !features.enabled(feature);
-        let direct_off = off(Feature::RemoteWorkcell);
         Self::command()
-            .mut_arg("profile", |arg| arg.hide(direct_off))
-            .mut_arg("endpoint", |arg| arg.hide(direct_off))
-            .mut_arg("cwd", |arg| arg.hide(direct_off))
-            .mut_arg("credential_ref", |arg| arg.hide(direct_off))
             .mut_arg("name", |arg| arg.hide(off(Feature::AgentMessaging)))
             .mut_arg("topics", |arg| arg.hide(off(Feature::AgentMessaging)))
             .mut_arg("groups", |arg| arg.hide(off(Feature::AgentMessaging)))
@@ -374,7 +363,6 @@ impl Cli {
             })
             .mut_arg("automations", |arg| arg.hide(off(Feature::Automations)))
             .mut_arg("link", |arg| arg.hide(off(Feature::Serve)))
-            .mut_subcommand("remote", |command| command.hide(direct_off))
             .mut_subcommand("message", |command| {
                 command.hide(off(Feature::AgentMessaging))
             })
@@ -383,9 +371,6 @@ impl Cli {
             .mut_subcommand("link", |command| command.hide(off(Feature::Serve)))
             .mut_subcommand("connect", |command| {
                 command.hide(off(Feature::Serve) || off(Feature::Connect))
-            })
-            .mut_subcommand("auth", |auth| {
-                auth.mut_subcommand("workcell", |command| command.hide(direct_off))
             })
     }
 
@@ -526,66 +511,6 @@ fn automation_args(given: &str) -> Result<Value, String> {
     }
 }
 
-#[derive(Args, Default, Clone)]
-pub struct WorkcellSelectorArgs {
-    /// Select [workcell.profiles.NAME] from the local user workcell.toml (version = 1)
-    #[arg(
-        long = "workcell-profile",
-        value_name = "NAME",
-        global = true,
-        conflicts_with_all = ["endpoint", "cwd", "credential_ref"]
-    )]
-    pub profile: Option<String>,
-
-    /// Select a Workcell endpoint (HTTPS, or HTTP on a numeric loopback address)
-    #[arg(
-        long = "workcell-endpoint",
-        value_name = "URL",
-        global = true,
-        requires = "cwd",
-        conflicts_with = "profile"
-    )]
-    pub endpoint: Option<String>,
-
-    /// Root-relative working directory at the selected Workcell endpoint
-    #[arg(
-        long = "workcell-cwd",
-        value_name = "PATH",
-        global = true,
-        requires = "endpoint",
-        conflicts_with = "profile"
-    )]
-    pub cwd: Option<String>,
-
-    /// Named bearer credential reference (credential:NAME)
-    #[arg(
-        long = "workcell-credential-ref",
-        value_name = "credential:NAME",
-        global = true,
-        requires_all = ["endpoint", "cwd"],
-        conflicts_with = "profile"
-    )]
-    pub credential_ref: Option<String>,
-}
-
-impl WorkcellSelectorArgs {
-    pub fn is_set(&self) -> bool {
-        self.profile.is_some()
-            || self.endpoint.is_some()
-            || self.cwd.is_some()
-            || self.credential_ref.is_some()
-    }
-
-    /// Refuses a selector whose experiment is off, before anything reads its
-    /// profiles, credentials, or network.
-    pub fn require_features(&self, features: FeatureFlags) -> Result<(), FeatureDisabled> {
-        if self.is_set() {
-            features.require(Feature::RemoteWorkcell)?;
-        }
-        Ok(())
-    }
-}
-
 #[derive(Subcommand)]
 pub enum ModelsAction {
     /// Fetch and verify model updates now, even when automatic refresh is disabled
@@ -615,12 +540,6 @@ pub enum Command {
         /// a line and column. Repeat for more
         #[arg(value_name = "PATH[:LINE[:COLUMN]]", required = true)]
         files: Vec<String>,
-    },
-    /// Inspect or recover the selected remote workspace without running a model
-    Remote {
-        /// status, pending, reconnect, reconcile, or acknowledge ID --accept-possible-effects
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-        args: Vec<String>,
     },
     /// Manage MCP server authentication
     Mcp {
@@ -2320,30 +2239,6 @@ pub enum AuthAction {
         from: AccountName,
         to: AccountName,
     },
-    /// Manage named Workcell bearer credentials in owner-only local auth state
-    Workcell {
-        #[command(subcommand)]
-        action: WorkcellAuthAction,
-    },
-}
-
-#[derive(Subcommand)]
-pub enum WorkcellAuthAction {
-    /// Store or replace a named bearer credential (not OS-keyring encrypted)
-    Set {
-        /// Credential name referenced as credential:NAME
-        name: WorkcellCredentialName,
-        /// Read the bearer token from stdin instead of a hidden terminal prompt
-        #[arg(long)]
-        stdin: bool,
-    },
-    /// List credential names and update times without reading bearer values
-    List,
-    /// Delete a named bearer credential
-    Delete {
-        /// Credential name
-        name: WorkcellCredentialName,
-    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -2395,9 +2290,6 @@ mod tests {
     use caudra_agent::peers::script::INVALID_LABEL;
     use caudra_agent::peers::topics::INVALID_PATTERN;
     use caudra_agent::peers::{INVALID_GROUP, INVALID_HANDLE};
-    use caudra_config::workcell::{
-        WorkcellProfiles, WorkcellSelection, WorkcellSelectionError, select_workcell,
-    };
     use test_case::test_case;
 
     const LOGS_NOT_PARSED: &str = "expected the logs subcommand";
@@ -2723,7 +2615,6 @@ mod tests {
     #[test_case(&["--print", "--input-format", "stream-json", "--no-snapshots"], true; "sdk")]
     #[test_case(&["--no-snapshots", "acp"], true; "before_acp")]
     #[test_case(&["acp", "--no-snapshots"], true; "after_acp")]
-    #[test_case(&["--workcell-profile", "dev", "--no-snapshots"], true; "remote")]
     fn no_snapshots_is_global(args: &[&str], expected: bool) {
         let cli = Cli::try_parse_from(["caudra"].into_iter().chain(args.iter().copied())).unwrap();
         assert_eq!(cli.no_snapshots, expected);
@@ -3572,27 +3463,6 @@ mod tests {
     }
 
     #[test]
-    fn remote_control_preserves_explicit_acknowledgement() {
-        let cli = Cli::try_parse_from([
-            "caudra",
-            "--workcell-profile",
-            "test",
-            "remote",
-            "acknowledge",
-            "operation",
-            "--accept-possible-effects",
-        ])
-        .unwrap();
-        let Some(Command::Remote { args }) = cli.command else {
-            panic!("expected remote control");
-        };
-        assert!(matches!(
-            caudra_workspace::WorkspaceControlCommand::parse(&args.join(" ")).unwrap(),
-            caudra_workspace::WorkspaceControlCommand::Acknowledge(_)
-        ));
-    }
-
-    #[test]
     fn prompt_accepts_leading_hyphen() {
         let cli = Cli::try_parse_from(["caudra", "--prompt", "-v is broken"]).unwrap();
 
@@ -3873,146 +3743,16 @@ mod tests {
         assert!(Cli::try_parse_from(["caudra", "auth", "login", "--method", "oauth"]).is_err());
     }
 
-    fn workcell_selection(cli: &Cli) -> Result<WorkcellSelection, WorkcellSelectionError> {
-        select_workcell(
-            &WorkcellProfiles::default(),
-            cli.workcell.profile.as_deref(),
-            cli.workcell.endpoint.as_deref(),
-            cli.workcell.cwd.as_deref(),
-            cli.workcell.credential_ref.as_deref(),
-        )
-    }
-
-    #[test]
-    fn no_workcell_selector_preserves_the_embedded_default() {
-        let cli = Cli::try_parse_from(["caudra"]).unwrap();
-
-        assert_eq!(workcell_selection(&cli), Ok(WorkcellSelection::Embedded));
-    }
-
-    #[test]
-    fn profile_and_direct_workcell_flags_conflict() {
-        assert!(
-            Cli::try_parse_from([
-                "caudra",
-                "--workcell-profile",
-                "production",
-                "--workcell-endpoint",
-                "https://workcell.example",
-                "--workcell-cwd",
-                "project",
-            ])
-            .is_err()
-        );
-    }
-
-    #[test_case(&["caudra", "--workcell-endpoint", "https://workcell.example"] ; "endpoint_only")]
-    #[test_case(&["caudra", "--workcell-cwd", "project"] ; "cwd_only")]
-    #[test_case(&["caudra", "--workcell-credential-ref", "credential:production"] ; "credential_only")]
-    fn incomplete_direct_workcell_group_is_rejected(args: &[&str]) {
-        assert!(Cli::try_parse_from(args).is_err());
-    }
-
-    #[test]
-    fn direct_remote_workcell_requires_named_credentials() {
-        let cli = Cli::try_parse_from([
-            "caudra",
-            "--workcell-endpoint",
-            "https://workcell.example",
-            "--workcell-cwd",
-            "project",
-        ])
-        .unwrap();
-
-        assert_eq!(
-            workcell_selection(&cli),
-            Err(WorkcellSelectionError::MissingRemoteCredential)
-        );
-    }
-
-    #[test]
-    fn direct_loopback_workcell_may_be_unauthenticated() {
-        let cli = Cli::try_parse_from([
-            "caudra",
-            "--workcell-endpoint",
-            "http://127.0.0.1:8080",
-            "--workcell-cwd",
-            "project",
-        ])
-        .unwrap();
-
-        assert!(matches!(
-            workcell_selection(&cli),
-            Ok(WorkcellSelection::Remote(selection)) if selection.credential_ref.is_none()
-        ));
-    }
-
-    #[test]
-    fn direct_workcell_accepts_only_a_named_credential_reference() {
-        let cli = Cli::try_parse_from([
-            "caudra",
-            "--workcell-endpoint",
-            "https://workcell.example",
-            "--workcell-cwd",
-            "project",
-            "--workcell-credential-ref",
-            "credential:production",
-        ])
-        .unwrap();
-        assert!(workcell_selection(&cli).is_ok());
-
-        let environment_reference = Cli::try_parse_from([
-            "caudra",
-            "--workcell-endpoint",
-            "https://workcell.example",
-            "--workcell-cwd",
-            "project",
-            "--workcell-credential-ref",
-            "env:WORKCELL_TOKEN",
-        ])
-        .unwrap();
-        assert!(matches!(
-            workcell_selection(&environment_reference),
-            Err(WorkcellSelectionError::CredentialRef(_))
-        ));
-    }
-
-    #[test]
-    fn workcell_auth_set_accepts_no_bearer_value_argument() {
-        let cli =
-            Cli::try_parse_from(["caudra", "auth", "workcell", "set", "production", "--stdin"])
-                .unwrap();
-        assert!(matches!(
-            cli.command,
-            Some(Command::Auth {
-                action: AuthAction::Workcell {
-                    action: WorkcellAuthAction::Set { stdin: true, .. }
-                }
-            })
-        ));
-        assert!(
-            Cli::try_parse_from([
-                "caudra",
-                "auth",
-                "workcell",
-                "set",
-                "production",
-                "bearer-must-not-be-argv",
-            ])
-            .is_err()
-        );
-    }
     #[test_case(&["caudra", "agents", "create", "--alias", AGENT_ALIAS, "--cwd", AGENT_CWD], Some(AGENT_CWD), None ; "create_cwd")]
     #[test_case(&["caudra", "agents", "create", "--alias", AGENT_ALIAS, "--cwd", AGENT_CWD, "--profile", AGENT_PROFILE], Some(AGENT_CWD), Some(AGENT_PROFILE) ; "create_profile")]
     #[test_case(&["caudra", "agents", "edit", AGENT_ALIAS, "--cwd", AGENT_CWD], Some(AGENT_CWD), None ; "edit_cwd")]
     #[test_case(&["caudra", "agents", "edit", AGENT_ALIAS, "--profile", AGENT_PROFILE], None, Some(AGENT_PROFILE) ; "edit_profile")]
-    fn agent_directory_and_profile_never_select_a_workcell(
+    fn agent_create_and_edit_take_a_directory_and_profile(
         args: &[&str],
         cwd: Option<&str>,
         profile: Option<&str>,
     ) {
         let cli = Cli::try_parse_from(args).unwrap();
-        assert!(!cli.workcell.is_set());
         let (parsed_cwd, definition) = match cli.command {
             Some(Command::Agents {
                 action:

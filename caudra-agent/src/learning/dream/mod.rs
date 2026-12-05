@@ -31,7 +31,7 @@ use self::report::{CUES_TARGET, DreamPlan, OpKind, PlannedOp, VERIFIED_TARGET};
 use super::apply::{Dropped, GLOBAL_PATH_SEPARATOR, Reverted, RunCounts, global_note};
 use super::skills::{self, SKILL_TARGET, SkillError};
 use crate::memory::global;
-use crate::memory::store::{MemoryError, MemoryStore, Source, journal_body, now_ms};
+use crate::memory::store::{MemoryError, MemoryStore, journal_body, now_ms};
 
 pub const MARKDOWN_SUFFIX: &str = ".md";
 
@@ -162,7 +162,6 @@ impl Reach {
 /// - the session reads global memory at all (`no_global_memory` is off),
 /// - the collection lives on this machine only, not in `[memory] global_dir`
 ///   where other machines may share it,
-/// - the project's own notes are on this machine, not in a document store,
 /// - and no dream took the collection within a day, from any project.
 ///
 /// The decision engine reads a collection's notes only with
@@ -175,12 +174,11 @@ pub fn reach(
     cwd: &Path,
     now_ms: i64,
 ) -> Reach {
-    let local = matches!(project.source(), Source::Local(_));
     let mut places = vec![(Place::Project, project)];
     let target = global::visible(config, cwd)
         .into_iter()
         .next()
-        .filter(|_| !no_global_memory && config.global_dir.is_none() && local);
+        .filter(|_| !no_global_memory && config.global_dir.is_none());
     places.extend(target.and_then(|collection| {
         let store = MemoryStore::global(state, &collection, None).ok()?;
         let dreamed = store
@@ -633,9 +631,7 @@ mod tests {
     use caudra_storage::history_search::{HistoryRef, HistoryStream};
     use caudra_storage::id::{ItemId, SessionId};
     use caudra_storage::learning::{DREAM, FinishedRun};
-    use caudra_storage::local_documents::LocalDocumentStore;
     use caudra_storage::memory_index::IndexRow;
-    use caudra_workspace::ProjectKey;
     use serde_json::json;
     use tempfile::TempDir;
     use test_case::test_case;
@@ -648,6 +644,7 @@ mod tests {
     use crate::learning::apply::{Evidence, NO_EVIDENCE};
     use crate::learning::problem;
     use crate::learning::pump::LEARNED;
+    use crate::memory::store::Source;
     use crate::memory::global::tests::rules;
 
     const PROJECT: &str = "/work/project";
@@ -672,7 +669,6 @@ mod tests {
     const NODE: &str = "node-a";
     const PROJECT_PATTERN: &str = "/work/**";
     const SHARED_DIR: &str = "synced";
-    const DOCUMENT_PROJECT: &str = "remote-project";
     const NOW_MS: i64 = 1_800_000_000_000;
     const CRASHED: &str = "the process stopped mid-change";
     const INDEX_TOPIC: &str = "build";
@@ -1555,7 +1551,6 @@ mod tests {
         Local,
         SharedCollections,
         NoGlobalMemory,
-        DocumentStore,
         DreamedToday,
         MirroredFromAHub,
         SharedFromThisHub,
@@ -1564,7 +1559,6 @@ mod tests {
     #[test_case(Session::Local => vec![TARGET.to_owned()] ; "only_the_write_target")]
     #[test_case(Session::SharedCollections => Vec::<String>::new() ; "collections_in_a_shared_dir")]
     #[test_case(Session::NoGlobalMemory => Vec::<String>::new() ; "no_global_memory")]
-    #[test_case(Session::DocumentStore => Vec::<String>::new() ; "a_document_store_session")]
     #[test_case(Session::DreamedToday => Vec::<String>::new() ; "a_collection_dreamed_today")]
     #[test_case(Session::MirroredFromAHub => Vec::<String>::new() ; "a_collection_mirrored_from_a_hub")]
     #[test_case(Session::SharedFromThisHub => vec![TARGET.to_owned()] ; "a_collection_this_hub_shares")]
@@ -1596,17 +1590,7 @@ mod tests {
             _ => {}
         }
         drop(journal);
-        let project = match session {
-            Session::DocumentStore => {
-                MemoryStore::for_documents(&Arc::new(LocalDocumentStore::local_with_legacy(
-                    fixture.state.clone(),
-                    Path::new(PROJECT),
-                    ProjectKey::new(DOCUMENT_PROJECT).unwrap(),
-                )))
-                .unwrap()
-            }
-            _ => fixture.memory.clone(),
-        };
+        let project = fixture.memory.clone();
         let no_global_memory = matches!(session, Session::NoGlobalMemory);
 
         let reach = reach(

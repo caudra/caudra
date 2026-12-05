@@ -4,9 +4,8 @@ use super::{
     MCP_CONTRACT, NATIVE_OWNER, NORMALIZED_COMMAND_ATTRIBUTE, OPACITY_ATTRIBUTE,
     PermissionAuthorityProfile, PermissionExecutorKind, PermissionResource,
     PermissionResourceAccess, PermissionResourceConstraint, PermissionResourceKind,
-    PermissionResourceSelector, PermissionRisk, PermissionSubject, RemotePermissionIdentity,
-    WORKDIR_ATTRIBUTE, canonical_json_sha256, normalized_filesystem_path, remote_scope,
-    resource_value_digest, strict_http_url,
+    PermissionResourceSelector, PermissionRisk, PermissionSubject, WORKDIR_ATTRIBUTE,
+    canonical_json_sha256, normalized_filesystem_path, resource_value_digest, strict_http_url,
 };
 use crate::permissions::command_readings::COMMAND_READINGS_ATTRIBUTE;
 use caudra_config::{FILE_WRITE_TOOLS, ToolKey};
@@ -441,20 +440,6 @@ pub(super) fn attribute_kind(name: &str) -> PermissionResourceKind {
 /// Widening a single resource means taking this and replacing its selector, so
 /// option generation and answer validation both start here.
 pub(super) fn resource_constraint(resource: &PermissionResource) -> PermissionResourceConstraint {
-    if let Some(identity) = remote_resource_identity(&resource.kind)
-        && let Some(scope) = remote_scope(&resource.value)
-    {
-        return PermissionResourceConstraint {
-            kind: resource.kind.clone(),
-            selector: PermissionResourceSelector::RemoteResource {
-                identity: identity.clone(),
-                scope,
-            },
-            access: resource.access.clone(),
-            protected: Some(resource.protected),
-            attributes: BTreeMap::new(),
-        };
-    }
     PermissionResourceConstraint {
         kind: resource.kind.clone(),
         selector: PermissionResourceSelector::Digest {
@@ -485,35 +470,6 @@ pub(super) fn resource_constraint(resource: &PermissionResource) -> PermissionRe
             })
             .collect(),
     }
-}
-
-pub(super) fn remote_resource_identity(
-    kind: &PermissionResourceKind,
-) -> Option<&RemotePermissionIdentity> {
-    match kind {
-        PermissionResourceKind::RemoteFile { identity }
-        | PermissionResourceKind::RemoteDirectory { identity }
-        | PermissionResourceKind::RemoteResource { identity, .. } => Some(identity),
-        _ => None,
-    }
-}
-
-pub(super) fn reusable_remote_resource_constraint(
-    resource: &PermissionResource,
-) -> PermissionResourceConstraint {
-    let mut constraint = resource_constraint(resource);
-    if matches!(
-        resource.kind,
-        PermissionResourceKind::RemoteDirectory { .. }
-    ) && let PermissionResourceSelector::RemoteResource { identity, scope } =
-        &constraint.selector
-    {
-        constraint.selector = PermissionResourceSelector::RemoteSubtree {
-            identity: identity.clone(),
-            scope: scope.clone(),
-        };
-    }
-    constraint
 }
 
 pub(super) fn exact_resource_constraints(

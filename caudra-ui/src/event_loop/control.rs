@@ -19,8 +19,8 @@ use caudra_agent::session::control::{
     CancelTarget, ControlError, ControlReply, Controller, GoalAdmission, GoalRequest, LiveCommand,
     ModeModel, ModeSelected, QueueAdmission, QueueControl, QueueDraft, QueueItem, QueueListing,
     QueueOutcome, QueuePrompt, QueueReceipt, QueueRefusal, QueueRequest, QueueWithdrawal,
-    RemoteDirectoryChange, RestoreOutcome, Restored, RunControl, SessionCommand, SessionModel,
-    TaskSwitched, Transition, TransitionReceipt, UnsupportedControl, WorkspaceRebindTarget,
+    RestoreOutcome, Restored, RunControl, SessionCommand, SessionModel, TaskSwitched, Transition,
+    TransitionReceipt, UnsupportedControl, WorkspaceRebindTarget,
 };
 use caudra_agent::session::goal::autopilot_owns;
 use caudra_agent::session::restore_guard::SiblingHold;
@@ -32,7 +32,6 @@ use caudra_providers::{HistoryItem, Model, ThinkingConfig};
 use caudra_storage::id::SessionId;
 use caudra_storage::sessions::{SessionLease, StoredMode, normalize_title};
 use caudra_storage::thinking::StoredThinking;
-use caudra_workspace::WorkspaceCursor;
 use flume::{Receiver, Selector, Sender};
 
 use crate::agent::{AgentHandles, ModelSlot, REOPEN_ABANDONED, ReopenAttach, Reopening};
@@ -49,17 +48,13 @@ use super::restore_hold::{RestoreHoldRequest, RuntimeRestoreHold};
 use super::vacate_hook::VacateAsk;
 use super::{
     EventLoop, SessionRuntime, SessionTransition, SpawnCtx, answer_off_loop, canonical_cwd,
-    cwd_change_blocker, matching_remote_workspace_quiescent, matching_workspace_quiescent,
-    prepend_preamble,
+    cwd_change_blocker, matching_workspace_quiescent, prepend_preamble,
 };
 
 const PROFILE_FIXED: &str = "System prompt is fixed by --system-prompt-profile for this invocation";
 const PROFILE_BUSY: &str =
     "Cannot switch system prompt while the session has active or queued work";
 const GOAL_QUEUE_OUTCOME: &str = "A prompt returned a deferred goal outcome";
-const WORKSPACE_CURSOR_CHANGED: &str = "cd: workspace cursor changed while resolving the directory";
-const WORKSPACE_ACQUIRED_WORK: &str =
-    "cd: session acquired active or queued work while resolving the directory";
 const RESTORE_EFFECT_INVALID: &str = "History restore returned an unsupported action";
 #[cfg(test)]
 const NO_RUNTIME_RESTORE: &str = "the tab started no restore its runtime runs";
@@ -263,16 +258,9 @@ impl SessionControls<'_> {
         let mut held = Vec::new();
         for runtime in self.sessions.iter() {
             let session = &runtime.app.state.session;
-            let same_workspace = match target.workspace_binding() {
-                Some(binding) => session
-                    .workspace_binding()
-                    .is_some_and(|other| binding.exact_scope_eq(other)),
-                None => {
-                    canonical_cwd(Path::new(&target.cwd)).map_err(ControlError::Failed)?
-                        == canonical_cwd(Path::new(&session.cwd)).map_err(ControlError::Failed)?
-                }
-            };
-            if same_workspace {
+            if canonical_cwd(Path::new(&target.cwd)).map_err(ControlError::Failed)?
+                == canonical_cwd(Path::new(&session.cwd)).map_err(ControlError::Failed)?
+            {
                 held.push((runtime.id(), runtime.handles.transition_source()));
             }
         }
@@ -295,17 +283,10 @@ impl SessionControls<'_> {
         for (sibling, runtime) in self.sessions.iter().enumerate() {
             let session = &runtime.app.state.session;
             let quiescent = runtime.quiescent() && (sibling == index || !runtime.restore_pending());
-            let group_quiescent = match target.workspace_binding() {
-                Some(binding) => matching_remote_workspace_quiescent(
-                    binding,
-                    [(session.workspace_binding(), quiescent)],
-                ),
-                None => matching_workspace_quiescent(
-                    &canonical_cwd(Path::new(&target.cwd)).map_err(ControlError::Failed)?,
-                    [(Path::new(&session.cwd), quiescent)],
-                ),
-            };
-            if !group_quiescent {
+            if !matching_workspace_quiescent(
+                &canonical_cwd(Path::new(&target.cwd)).map_err(ControlError::Failed)?,
+                [(Path::new(&session.cwd), quiescent)],
+            ) {
                 return Err(ControlError::Busy {
                     session_id: runtime.id(),
                 });
@@ -1590,44 +1571,7 @@ impl SessionRuntime {
                 self.mcp = mcp;
                 receipt
             }
-            WorkspaceRebindTarget::Remote { previous, change } => {
-                self.start_remote_cd(previous, change)?;
-                self.finish_step(ctx)?.ok_or(ControlError::Closed)
-            }
         }
-    }
-
-    /// Refuses a move to another remote directory the tab can no longer make, else asks the
-    /// session's runtime to make it. The tab follows once the step lands.
-    pub(super) fn start_remote_cd(
-        &mut self,
-        previous: WorkspaceCursor,
-        change: Box<RemoteDirectoryChange>,
-    ) -> Result<(), ControlError> {
-        let current = self
-            .app
-            .workspace_session
-            .as_ref()
-            .ok_or(ControlError::Unsupported(
-                UnsupportedControl::RemoteWorkspace,
-            ))?;
-        if current.cursor() != &previous {
-            return Err(ControlError::Failed(WORKSPACE_CURSOR_CHANGED.into()));
-        }
-        if !self.quiescent() {
-            return Err(ControlError::Failed(WORKSPACE_ACQUIRED_WORK.into()));
-        }
-        self.reset_run_notifications();
-        let installed = change.clone();
-        let moved = self.handles.request_rebind(
-            WorkspaceRebindTarget::Remote { previous, change },
-            &self.app,
-        )?;
-        self.app.step = Some(Step::RemoteCdMoving {
-            change: installed,
-            moved,
-        });
-        Ok(())
     }
 
     /// Takes up what the step's stage came back with: the receipt once the tab followed a
@@ -1638,64 +1582,61 @@ impl SessionRuntime {
         landed: Landed,
         ctx: &SpawnCtx,
     ) -> Result<Option<TransitionReceipt>, ControlError> {
-        if let Landed::Reopened(opened) = landed {
-            let Some(Step::Reopening {
-                reopening,
-                departing,
-                ..
-            }) = self.app.step.take()
-            else {
-                return Ok(None);
-            };
-            let reopened = self.finish_reopen(*reopening.attach, *opened);
-            for lease in departing {
-                ctx.releases.let_go(lease);
-            }
-            return reopened.map(Some).map_err(ControlError::Failed);
-        }
-        // A `/cd` moves other tabs too, which only the loop lands, so a caller that blocks
-        // lets it go.
-        if let Landed::Reserved(_) = landed {
-            self.app.step = None;
-            return Ok(None);
-        }
-        if let Landed::RestoreReserved(reserved) = landed {
-            SessionControls {
-                sessions: slice::from_mut(self),
-                ctx,
-            }
-            .land_restore_reserved(0, reserved);
-            return Ok(None);
-        }
-        if let Landed::Restored(restored) = landed {
-            if let Some(restoring) = self.app.restore_landed(restored) {
-                self.finish_restore(restoring, ctx);
-            }
-            return Ok(None);
-        }
-        if let Landed::RuntimeRestored(answered) = landed {
-            let answered = *answered;
-            let moved = answered.as_ref().is_ok_and(|restored| {
-                restored
-                    .report
-                    .as_ref()
-                    .is_some_and(|report| report.conversation.is_some())
-            });
-            if let Some(restoring) = self.app.runtime_restore_landed(answered) {
-                if moved {
-                    self.reset_run_notifications();
-                    let receipt = self.handles.runtime_boundary();
-                    self.handles.follow_boundary(&receipt, &mut self.app);
+        match landed {
+            Landed::Reopened(opened) => {
+                let Some(Step::Reopening {
+                    reopening,
+                    departing,
+                    ..
+                }) = self.app.step.take()
+                else {
+                    return Ok(None);
+                };
+                let reopened = self.finish_reopen(*reopening.attach, *opened);
+                for lease in departing {
+                    ctx.releases.let_go(lease);
                 }
-                self.finish_restore(restoring, ctx);
+                reopened.map(Some).map_err(ControlError::Failed)
             }
-            return Ok(None);
+            // A `/cd` moves other tabs too, which only the loop lands, so a caller that blocks
+            // lets it go.
+            Landed::Reserved(_) => {
+                self.app.step = None;
+                Ok(None)
+            }
+            Landed::RestoreReserved(reserved) => {
+                SessionControls {
+                    sessions: slice::from_mut(self),
+                    ctx,
+                }
+                .land_restore_reserved(0, reserved);
+                Ok(None)
+            }
+            Landed::Restored(restored) => {
+                if let Some(restoring) = self.app.restore_landed(restored) {
+                    self.finish_restore(restoring, ctx);
+                }
+                Ok(None)
+            }
+            Landed::RuntimeRestored(answered) => {
+                let answered = *answered;
+                let moved = answered.as_ref().is_ok_and(|restored| {
+                    restored
+                        .report
+                        .as_ref()
+                        .is_some_and(|report| report.conversation.is_some())
+                });
+                if let Some(restoring) = self.app.runtime_restore_landed(answered) {
+                    if moved {
+                        self.reset_run_notifications();
+                        let receipt = self.handles.runtime_boundary();
+                        self.handles.follow_boundary(&receipt, &mut self.app);
+                    }
+                    self.finish_restore(restoring, ctx);
+                }
+                Ok(None)
+            }
         }
-        let receipt = self.app.land_step(landed)?;
-        if let Some(receipt) = &receipt {
-            self.handles.follow_boundary(receipt, &mut self.app);
-        }
-        Ok(receipt)
     }
 
     /// Waits the step out, for a caller that may block.
@@ -1824,7 +1765,6 @@ mod tests {
     #[cfg(unix)]
     use caudra_agent::peers::{ReleaseRequest, ReleaseWhen};
     use caudra_agent::prompt::profile::{BUILTIN_PROFILE_NAME, SystemPromptProfile};
-    use caudra_agent::resume_testing::remote_workspace;
     use caudra_agent::session::anchor::HistoryAnchor;
     use caudra_agent::session::changes::{ChangeStores, REPEAT_TO_CONFIRM, REVERT_ADOPTED};
     use caudra_agent::session::control::{
@@ -1833,10 +1773,10 @@ mod tests {
         ControlReply, Controller, ForkInto, ForkPlace, GoalAdmission, GoalRequest, Leave,
         LiveCommand, ModeModel, ModeSelected, PENDING_MESSAGE_ERR, PlanChoice, QueueAdmission,
         QueueControl, QueueItem, QueueLane, QueueOutcome, QueuePrompt, QueueReceipt, QueueRefusal,
-        QueueRequest, QueuedMessage, RemoteDirectoryChange, RestoreMode, RestoreOutcome, Restored,
-        RunControl, STORED_MESSAGE_ERR, SessionCommand, SessionControl, SessionRequest,
-        TaskControl, TaskFuture, TaskGuideReceipt, TaskGuideState, TaskOperation, TaskTarget,
-        Transition, WorkspaceRebindTarget,
+        QueueRequest, QueuedMessage, RestoreMode, RestoreOutcome, Restored, RunControl,
+        STORED_MESSAGE_ERR, SessionCommand, SessionControl, SessionRequest, TaskControl,
+        TaskFuture, TaskGuideReceipt, TaskGuideState, TaskOperation, TaskTarget, Transition,
+        WorkspaceRebindTarget,
     };
     #[cfg(unix)]
     use caudra_agent::session::control::{Departed, LeaveOrder};
@@ -1865,7 +1805,7 @@ mod tests {
     };
     use caudra_storage::background::TaskRecord;
     use caudra_storage::id::{ControllerId, MessageId, SessionId, SessionRef};
-    use caudra_storage::local_documents::LocalDocumentStore;
+
     use caudra_storage::projects::workspace_key;
     #[cfg(unix)]
     use caudra_storage::sessions::PermissionMode;
@@ -1877,7 +1817,7 @@ mod tests {
     use caudra_storage::workspace_binding::StoredWorkspaceBinding;
     use caudra_storage::{StateDir, model, state};
     use caudra_terminal_host::status::PaneState;
-    use caudra_workspace::{DirectoryNavigation, WorkspaceChangeService};
+    use caudra_workspace::WorkspaceChangeService;
     use crossterm::event::{Event, KeyCode};
     use flume::TryRecvError;
     use futures_lite::future;
@@ -1887,19 +1827,16 @@ mod tests {
     use tempfile::TempDir;
     use test_case::test_case;
 
-    use super::{
-        PROFILE_BUSY, PROFILE_FIXED, SessionControls, WORKSPACE_ACQUIRED_WORK,
-        WORKSPACE_CURSOR_CHANGED, prepare_workspace_rebind,
-    };
+    use super::{PROFILE_BUSY, PROFILE_FIXED, SessionControls, prepare_workspace_rebind};
     use crate::agent::{ModelSlot, shared_queue};
     #[cfg(unix)]
     use crate::app::ASKED_FROM_PREFIX;
     use crate::app::file_revert::tests::{Call, PROMPT, ScriptedChanges, Turns, script, two_turns};
     use crate::app::mode::{Mode, PlanState};
     use crate::app::prefs::Prefs;
-    use crate::app::shell::ShellEvent;
+
     use crate::app::step::{Restore, Step};
-    use crate::app::tests::{BtwScript, gated_provider, private_tempdir, remote_workspace_session};
+    use crate::app::tests::{BtwScript, gated_provider, private_tempdir};
     use crate::app::{
         App, FAST_UNSUPPORTED_MSG, Msg, REVERT_BUSY_MSG, THINKING_UNSUPPORTED_MSG, prefs,
     };
@@ -1950,7 +1887,6 @@ mod tests {
     /// Only catches a hang, with the caller's location. Each step persists the session, so on a
     /// disk busy with other builds' fsyncs one takes many seconds while nothing is wrong.
     const REPLY_DEADLINE: Duration = Duration::from_secs(60);
-    const REMOTE_TARGET: &str = "the rebind target is a remote one";
     const STEP_NEVER_LANDED: &str = "the tab's step never landed";
     const QUEUE_DISAGREED: &str = "the tab never showed the queue its session's runtime holds";
     const RAN_DURING_RESTORE: &str =
@@ -2018,12 +1954,9 @@ mod tests {
     const ASKED_ELSEWHERE: &str = "a side question the tab asked showed as asked elsewhere";
     #[cfg(unix)]
     const LEFT_MID_STEP: &str = "a tab was taken away while its step was pending";
-    const CD_STALLED: &str = "a remote cd must not wait on the session's runtime";
     #[cfg(unix)]
     const NEVER_LEFT: &str = "a tab whose step landed was never taken away";
     const LIVE_TASK: &str = "live-task";
-    const REMOTE_PLATFORM: &str = "linux";
-    const REMOTE_BINDING: &str = "tab";
     const OTHER_TASK: &str = "other-task";
     const NO_RETRY_WAKE: &str = "task retry did not wake the pending wait";
     const LEARNER_PROJECT: &str = "controlled-project";
@@ -2041,10 +1974,8 @@ mod tests {
     const GOAL_CONDITION: &str = "verify the migration";
     const PREVIOUS_GOAL: &str = "finish the current work";
     const EXPECTED_GOAL_KICKOFF: &str = "the admitted goal did not enqueue its kickoff";
-    const NEXT_DIRECTORY: &str = "nested";
     const HISTORY_REPLY: &str = "previous reply";
     const FORK_COMMAND: &str = "/fork";
-    const REMOTE_FORK_CWD: &str = "src";
     const DOCUMENT_NAME: &str = "queued.pdf";
     const DOCUMENT_DATA: &str = "JVBERi0=";
     const MCP_PROMPT: &str = "test:queued";
@@ -2386,21 +2317,11 @@ mod tests {
         runtime.handles.cancel();
     }
 
-    #[test_case(false; "local_plan")]
-    #[test_case(true; "remote_document")]
-    fn mode_control_resolves_and_reuses_the_owners_plan_without_cancelling(remote: bool) {
-        let (mut runtime, mut ctx) = idle_runtime_with_context();
+    #[test]
+    fn mode_control_resolves_and_reuses_the_owners_plan_without_cancelling() {
+        let (mut runtime, ctx) = idle_runtime_with_context();
         runtime.app.state.mode = Mode::Build;
         runtime.app.state.plan = PlanState::None;
-        if remote {
-            // The session's runtime picks the plan, so the tab opens it on the workspace and the
-            // documents it keeps plans in.
-            ctx.local_documents = Some(Arc::new(LocalDocumentStore::remote(
-                runtime.app.storage.clone(),
-                remote_workspace_session().binding(),
-            )));
-            remote_rebind_target(&mut runtime, &mut ctx);
-        }
         runtime.app.status = Status::Streaming;
         let run = runtime.app.run_id;
         let execution = runtime.app.execution_agent_mode();
@@ -2416,8 +2337,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(mode, runtime.app.agent_mode());
-        assert_eq!(matches!(mode, AgentMode::RemotePlan(_)), remote);
-        assert_eq!(matches!(mode, AgentMode::Plan(_)), !remote);
+        assert!(matches!(mode, AgentMode::Plan(_)));
         assert_eq!(runtime.app.execution_agent_mode(), execution);
         assert_eq!(runtime.app.run_id, run);
         assert!(runtime.app.cancelling_run.is_none());
@@ -3353,53 +3273,20 @@ mod tests {
         }
     }
 
-    enum Placement {
-        Source,
-        Local,
-        Remote,
-    }
-
-    #[test_case(Placement::Source; "source_directory")]
-    #[test_case(Placement::Local; "requested_directory")]
-    #[test_case(Placement::Remote; "requested_workspace")]
-    fn history_control_fork_into_saves_the_reserved_session_where_placed(placement: Placement) {
+    #[test_case(false; "source_directory")]
+    #[test_case(true; "requested_directory")]
+    fn history_control_fork_into_saves_the_reserved_session_where_placed(elsewhere: bool) {
         let (runtime, ctx, items) = history_runtime();
         let mut sessions = vec![runtime];
-        let elsewhere = TempDir::new().unwrap();
-        let place = match placement {
-            Placement::Source => None,
-            Placement::Local => Some(ForkPlace {
-                cwd: elsewhere.path().to_string_lossy().into_owned(),
-                workspace_binding: None,
-            }),
-            Placement::Remote => {
-                let workspace = remote_workspace_session();
-                Some(ForkPlace {
-                    cwd: REMOTE_FORK_CWD.into(),
-                    workspace_binding: Some(
-                        StoredWorkspaceBinding::new_with_cursor(
-                            workspace.binding().clone(),
-                            workspace.cursor().clone(),
-                            None,
-                        )
-                        .unwrap(),
-                    ),
-                })
-            }
-        };
-        let (expected_cwd, expected_binding) = place.as_ref().map_or_else(
-            || {
-                let source = &sessions[0].app.state.session;
-                (source.cwd.clone(), source.workspace_binding().cloned())
-            },
-            |place| {
-                let binding = place
-                    .workspace_binding
-                    .clone()
-                    .unwrap_or_else(|| StoredWorkspaceBinding::local_from_cwd(&place.cwd));
-                (place.cwd.clone(), Some(binding))
-            },
+        let directory = TempDir::new().unwrap();
+        let place = elsewhere.then(|| ForkPlace {
+            cwd: directory.path().to_string_lossy().into_owned(),
+        });
+        let expected_cwd = place.as_ref().map_or_else(
+            || sessions[0].app.state.session.cwd.clone(),
+            |place| place.cwd.clone(),
         );
+        let expected_binding = StoredWorkspaceBinding::local_from_cwd(&expected_cwd);
         let reserved = SessionRef::generate();
         let lease = SessionLease::acquire(&sessions[0].app.storage, reserved.id()).unwrap();
         let forked = SessionControls {
@@ -3419,110 +3306,11 @@ mod tests {
         assert_eq!(forked.session.id, reserved.id());
         let persisted = crate::load_app_session(reserved.id(), &sessions[0].app.storage).unwrap();
         assert_eq!(persisted.cwd, expected_cwd);
-        assert_eq!(persisted.workspace_binding().cloned(), expected_binding);
+        assert_eq!(persisted.workspace_binding(), Some(&expected_binding));
         assert_eq!(persisted.messages(), &items[..2]);
         for runtime in sessions {
             runtime.handles.cancel();
         }
-    }
-
-    /// A rebind of `runtime`'s session to `NEXT_DIRECTORY`, as the remote workspace the tab
-    /// reopens it on first resolves the move for whoever runs the session.
-    fn remote_rebind_target(
-        runtime: &mut SessionRuntime,
-        ctx: &mut SpawnCtx,
-    ) -> WorkspaceRebindTarget {
-        let (workspace, _) = remote_workspace(REMOTE_BINDING, "");
-        let binding = StoredWorkspaceBinding::new_with_cursor(
-            workspace.binding().clone(),
-            workspace.cursor().clone(),
-            None,
-        )
-        .unwrap();
-        let session = AppSession::new_with_workspace(INPUT_TEXT, ".", binding.clone());
-        runtime.lease = Arc::new(SessionLease::acquire(&ctx.storage, session.id).unwrap());
-        runtime.app.state.session = Arc::new(session);
-        runtime.app.workspace_session = Some(workspace.clone());
-        let context = smol::block_on(
-            caudra_agent::remote_project_context::load_remote_project_context(&workspace),
-        )
-        .unwrap();
-        runtime.app.remote_project_context = Some(Arc::clone(&context));
-        ctx.remote_platform = Some(REMOTE_PLATFORM.into());
-        ctx.host_cwd = Some(env::current_dir().unwrap());
-        runtime.open_session(ctx).unwrap();
-        let resolved = smol::block_on(
-            workspace
-                .workspace()
-                .services()
-                .read
-                .as_ref()
-                .unwrap()
-                .navigate_directory(
-                    workspace.binding(),
-                    workspace.cursor(),
-                    &DirectoryNavigation::new(NEXT_DIRECTORY).unwrap(),
-                ),
-        )
-        .unwrap();
-        let next = resolved.cursor.clone();
-        let change = RemoteDirectoryChange {
-            workspace: workspace.with_cursor(resolved).unwrap(),
-            binding: binding.with_cursor(next).unwrap(),
-            context,
-            display_path: NEXT_DIRECTORY.into(),
-        };
-        WorkspaceRebindTarget::Remote {
-            previous: workspace.cursor().clone(),
-            change: Box::new(change),
-        }
-    }
-
-    #[test_case(false, false; "rebind")]
-    #[test_case(true, false; "stale_cursor")]
-    #[test_case(false, true; "work_arrived")]
-    fn workspace_rebind_remote_preserves_cursor_and_quiescence_fences(stale: bool, busy: bool) {
-        let (mut runtime, mut ctx) = idle_runtime_with_context();
-        let mut target = remote_rebind_target(&mut runtime, &mut ctx);
-        if stale && let WorkspaceRebindTarget::Remote { previous, change } = &mut target {
-            *previous = change.workspace.cursor().clone();
-        }
-        if busy {
-            runtime.app.status = Status::Streaming;
-        }
-        let before = runtime.app.run_id;
-        let result = runtime.own(
-            |reply| SessionCommand::Transition {
-                transition: Transition::Rebind(Box::new(target)),
-                reply,
-            },
-            &ctx,
-        );
-        if stale || busy {
-            assert!(matches!(
-                result,
-                Err(ControlError::Failed(reason)) if reason == if stale {
-                        WORKSPACE_CURSOR_CHANGED
-                    } else {
-                        WORKSPACE_ACQUIRED_WORK
-                    }
-            ));
-            assert_eq!(runtime.app.state.session.cwd, ".");
-            assert_eq!(runtime.app.run_id, before);
-        } else {
-            let receipt = result.unwrap();
-            assert_eq!(runtime.app.state.session.cwd, NEXT_DIRECTORY);
-            assert!(receipt.boundary_run_id >= before);
-            assert_eq!(runtime.app.run_id, receipt.boundary_run_id);
-            let persisted =
-                crate::load_app_session(runtime.app.state.session.id, &runtime.app.storage)
-                    .unwrap();
-            assert_eq!(
-                Some(runtime.app.workspace_session.as_ref().unwrap().cursor()),
-                persisted.workspace_binding().unwrap().cursor()
-            );
-        }
-        runtime.handles.cancel();
     }
 
     /// The tab's runtime, but for the requests `held` picks, which it takes up once the test
@@ -3531,16 +3319,6 @@ mod tests {
         runtime: Arc<dyn SessionControl>,
         gate: flume::Receiver<()>,
         held: fn(&SessionRequest) -> bool,
-    }
-
-    fn rebinds(request: &SessionRequest) -> bool {
-        matches!(
-            request,
-            SessionRequest::Command(SessionCommand::Transition {
-                transition: Transition::Rebind(_),
-                ..
-            })
-        )
     }
 
     fn titles(request: &SessionRequest) -> bool {
@@ -3591,20 +3369,6 @@ mod tests {
         }
     }
 
-    /// The directory a native `/cd` resolved for the first tab, moving it as `target` does.
-    fn resolved(target: &WorkspaceRebindTarget) -> Wake {
-        let WorkspaceRebindTarget::Remote { previous, change } = target else {
-            panic!("{REMOTE_TARGET}");
-        };
-        Wake::Shell(
-            0,
-            ShellEvent::RemoteDirectoryResolved {
-                previous: previous.clone(),
-                result: Box::new(Ok(RemoteDirectoryChange::clone(change))),
-            },
-        )
-    }
-
     /// Takes up what the loop hears until the first tab's step landed.
     fn land_step(event_loop: &mut EventLoop<'_>) {
         let deadline = Instant::now() + REPLY_DEADLINE;
@@ -3614,83 +3378,6 @@ mod tests {
                 .expect(STEP_NEVER_LANDED);
             event_loop.handle_wake(wake).unwrap();
         }
-    }
-
-    /// The tab moved to `NEXT_DIRECTORY` and saved itself there.
-    fn assert_moved(runtime: &SessionRuntime) {
-        assert_eq!(runtime.app.state.session.cwd, NEXT_DIRECTORY);
-        assert_eq!(
-            runtime.app.status_bar.flash_text(),
-            Some(format!("cd {NEXT_DIRECTORY}").as_str())
-        );
-        let persisted =
-            crate::load_app_session(runtime.app.state.session.id, &runtime.app.storage).unwrap();
-        assert_eq!(
-            Some(runtime.app.workspace_session.as_ref().unwrap().cursor()),
-            persisted.workspace_binding().unwrap().cursor()
-        );
-    }
-
-    #[test]
-    fn a_remote_cd_never_waits_on_the_session_runtime() {
-        let (mut runtime, mut ctx) = idle_runtime_with_context();
-        let target = remote_rebind_target(&mut runtime, &mut ctx);
-        let (release, gate) = flume::bounded::<()>(0);
-        runtime.handles.wrap_control(|runtime| {
-            Arc::new(Gated {
-                runtime,
-                gate,
-                held: rebinds,
-            })
-        });
-        let reload = tab_roots_only(Path::new(&runtime.app.state.session.cwd));
-        let mut terminal = undrawn_terminal();
-        let mut event_loop = quiet_event_loop(&mut terminal, vec![runtime], ctx, reload);
-        let (started, done) = flume::bounded(1);
-        let watchdog = thread::spawn(move || {
-            let stalled = done.recv_timeout(REPLY_DEADLINE).is_err();
-            drop(release);
-            stalled
-        });
-
-        event_loop.handle_wake(resolved(&target)).unwrap();
-        let held = event_loop.sessions[0].stepping();
-        let _ = started.send(());
-
-        assert!(!watchdog.join().unwrap(), "{CD_STALLED}");
-        assert!(held, "{CD_STALLED}");
-        land_step(&mut event_loop);
-        assert_moved(&event_loop.sessions[0]);
-        event_loop.sessions.remove(0).handles.cancel();
-    }
-
-    #[test]
-    fn a_remote_cd_never_waits_on_the_session_save() {
-        const CD_STALLED: &str = "a remote cd must not wait on the shared writer";
-        let (mut runtime, mut ctx) = idle_runtime_with_context();
-        let target = remote_rebind_target(&mut runtime, &mut ctx);
-        let paused = ctx.storage_writer.pause();
-        let reload = tab_roots_only(Path::new(&runtime.app.state.session.cwd));
-        let mut terminal = undrawn_terminal();
-        let mut event_loop = quiet_event_loop(&mut terminal, vec![runtime], ctx, reload);
-        let (saving, done) = flume::bounded(1);
-        let watchdog = thread::spawn(move || {
-            let stalled = done.recv_timeout(REPLY_DEADLINE).is_err();
-            drop(paused);
-            stalled
-        });
-
-        // The runtime stores the moved session before it answers the move, so the tab waits
-        // on the paused writer in its first stage.
-        event_loop.handle_wake(resolved(&target)).unwrap();
-        let held = event_loop.sessions[0].stepping();
-        let _ = saving.send(());
-
-        assert!(!watchdog.join().unwrap(), "{CD_STALLED}");
-        assert!(held, "{CD_STALLED}");
-        land_step(&mut event_loop);
-        assert_moved(&event_loop.sessions[0]);
-        event_loop.sessions.remove(0).handles.cancel();
     }
 
     const TITLE_STALLED: &str = "naming a tab must not wait on the loop for its session's reply";
@@ -3833,24 +3520,6 @@ mod tests {
         assert_eq!(runtime.app.take_pending_answers().len(), awaited);
         drop(release);
         runtime.handles.cancel();
-    }
-
-    #[test]
-    fn a_remote_cd_is_stored_by_the_runtime_writing_the_session() {
-        let (mut runtime, mut ctx) = idle_runtime_tripwired();
-        let target = remote_rebind_target(&mut runtime, &mut ctx);
-        // The tab's own writer shares the runtime's lineage, so a write of its own would land
-        // unnoticed: held, it shows the tab never waits on it.
-        let _held = ctx.storage_writer.pause();
-        let reload = tab_roots_only(Path::new(&runtime.app.state.session.cwd));
-        let mut terminal = undrawn_terminal();
-        let mut event_loop = quiet_event_loop(&mut terminal, vec![runtime], ctx, reload);
-
-        event_loop.handle_wake(resolved(&target)).unwrap();
-        land_step(&mut event_loop);
-
-        assert_moved(&event_loop.sessions[0]);
-        event_loop.sessions.remove(0).handles.cancel();
     }
 
     /// The runtime writing the session publishes its permissions as it stores the first run,
@@ -4265,38 +3934,6 @@ mod tests {
             }
             let _ = event_loop.tick();
         }
-    }
-
-    #[test]
-    fn a_remote_cd_resolved_behind_another_sees_the_cursor_it_moved() {
-        let (mut runtime, mut ctx) = idle_runtime_with_context();
-        let target = remote_rebind_target(&mut runtime, &mut ctx);
-        let shell_tx = runtime.shell_tx.clone();
-        let reload = tab_roots_only(Path::new(&runtime.app.state.session.cwd));
-        let mut terminal = undrawn_terminal();
-        let mut event_loop = quiet_event_loop(&mut terminal, vec![runtime], ctx, reload);
-        let Wake::Shell(_, behind) = resolved(&target) else {
-            panic!("{REMOTE_TARGET}");
-        };
-        shell_tx.send(behind).unwrap();
-
-        event_loop.handle_wake(resolved(&target)).unwrap();
-        land_step(&mut event_loop);
-        assert_moved(&event_loop.sessions[0]);
-        while !event_loop.sessions[0].shell_rx.is_empty() {
-            let wake = event_loop
-                .next_wake(REPLY_DEADLINE)
-                .expect(STEP_NEVER_LANDED);
-            event_loop.handle_wake(wake).unwrap();
-        }
-
-        assert!(!event_loop.sessions[0].stepping());
-        assert_eq!(
-            event_loop.sessions[0].app.status_bar.flash_text(),
-            Some(WORKSPACE_CURSOR_CHANGED)
-        );
-        assert_eq!(event_loop.sessions[0].app.state.session.cwd, NEXT_DIRECTORY);
-        event_loop.sessions.remove(0).handles.cancel();
     }
 
     /// A tab over [`two_turns`] whose runtime restores the session through the scripted store.
@@ -5380,48 +5017,6 @@ mod tests {
         for runtime in event_loop.sessions.drain(..) {
             runtime.handles.cancel();
         }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_tab_moving_to_a_remote_directory_is_taken_over_once_it_moved() {
-        let (mut runtime, mut ctx) = idle_runtime_with_context();
-        let other = ctx
-            .spawn_fresh_runtime(&runtime.app.state.session, None)
-            .unwrap();
-        let target = remote_rebind_target(&mut runtime, &mut ctx);
-        let id = runtime.id();
-        let (release, gate) = flume::bounded::<()>(0);
-        runtime.handles.wrap_control(|runtime| {
-            Arc::new(Gated {
-                runtime,
-                gate,
-                held: rebinds,
-            })
-        });
-        let reload = tab_roots_only(Path::new(&runtime.app.state.session.cwd));
-        let mut terminal = undrawn_terminal();
-        let mut event_loop = quiet_event_loop(&mut terminal, vec![runtime, other], ctx, reload);
-        let (returned, watchdog) = release_after(release);
-
-        event_loop.handle_wake(resolved(&target)).unwrap();
-        let taken = take_over_first(&mut event_loop);
-        advance_departures(&mut event_loop);
-        let stayed = event_loop.sessions.len() == 2 && event_loop.sessions[0].stepping();
-        let _ = returned.send(());
-
-        assert!(!watchdog.join().unwrap(), "{CD_STALLED}");
-        assert!(stayed, "{LEFT_MID_STEP}");
-        land_step(&mut event_loop);
-        assert_moved(&event_loop.sessions[0]);
-        advance_departures(&mut event_loop);
-        assert_eq!(event_loop.sessions.len(), 1, "{NEVER_LEFT}");
-        assert_ne!(event_loop.sessions[0].id(), id);
-        assert!(matches!(
-            within_deadline(taken.recv_async()),
-            Some(Ok(Ok(_)))
-        ));
-        event_loop.sessions.remove(0).handles.cancel();
     }
 
     #[test]

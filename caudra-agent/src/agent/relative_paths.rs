@@ -1,8 +1,8 @@
 //! Shorter spellings of absolute tool paths that repeat the working directory.
 //!
 //! Purely lexical, so a call costs no filesystem access. The caller vouches for
-//! the base: relative paths must resolve against it, and a single `../` only
-//! where its parent is the directory the model sees above it.
+//! the base: relative paths must resolve against it, and a single `../` must
+//! name the directory the model sees above it.
 
 use serde_json::Value;
 
@@ -59,15 +59,13 @@ impl PathSuggestion {
 /// The working directory as the model was shown it.
 pub(crate) struct PathBase {
     cwd: Vec<String>,
-    parent_allowed: bool,
     min_saved_chars: usize,
 }
 
 impl PathBase {
-    pub(crate) fn new(cwd: &str, parent_allowed: bool, min_saved_chars: usize) -> Option<Self> {
+    pub(crate) fn new(cwd: &str, min_saved_chars: usize) -> Option<Self> {
         Some(Self {
             cwd: components(cwd)?.into_iter().map(str::to_owned).collect(),
-            parent_allowed,
             min_saved_chars,
         })
     }
@@ -79,12 +77,9 @@ impl PathBase {
         };
         let text = |field: &str| input.get(field).and_then(Value::as_str);
         let (paths, parent) = match *argument {
-            Argument::Path(field) => (text(field).into_iter().collect(), self.parent_allowed),
+            Argument::Path(field) => (text(field).into_iter().collect(), true),
             Argument::Scope(field) => (text(field).into_iter().collect(), false),
-            Argument::Patch => (
-                text(PATCH_TEXT).map(patch::paths).unwrap_or_default(),
-                self.parent_allowed,
-            ),
+            Argument::Patch => (text(PATCH_TEXT).map(patch::paths).unwrap_or_default(), true),
         };
         paths
             .into_iter()
@@ -176,8 +171,8 @@ mod tests {
     const WORKDIR: &str = "/home/ubuntu/workspace/caudra/site";
     const PATCH: &str = "*** Begin Patch\n*** Update File: /home/ubuntu/workspace/caudra/src/old.rs\n*** Move to: /home/ubuntu/workspace/caudra/src/new.rs\n@@\n-old\n+new\n*** Add File: relative.rs\n+added\n*** Delete File: /home/ubuntu/workspace/other/gone.rs\n*** Delete File: /home/ubuntu/notes/gone.rs\n*** End Patch";
 
-    fn relative(tool: &str, input: &Value, parent_allowed: bool) -> Vec<String> {
-        PathBase::new(CWD, parent_allowed, MIN_SAVED_CHARS)
+    fn relative(tool: &str, input: &Value) -> Vec<String> {
+        PathBase::new(CWD, MIN_SAVED_CHARS)
             .unwrap()
             .suggestions(tool, input)
             .into_iter()
@@ -185,36 +180,33 @@ mod tests {
             .collect()
     }
 
-    #[test_case("file_read", json!({"filePath": INSIDE}), true, &[INSIDE_RELATIVE]; "inside")]
-    #[test_case("file_grep", json!({"pattern": "x", "path": CWD}), true, &["."]; "working_directory")]
-    #[test_case("file_read", json!({"filePath": SIBLING}), true, &[SIBLING_RELATIVE]; "sibling")]
-    #[test_case("file_glob", json!({"pattern": "*", "path": ABOVE}), true, &[".."]; "parent")]
-    #[test_case("file_read", json!({"filePath": TWO_UP}), true, &[]; "two_levels_up")]
-    #[test_case("file_edit", json!({"filePath": SIBLING}), false, &[]; "parent_disallowed")]
-    #[test_case("source_code_context", json!({"task": "run", "path": SIBLING}), true, &[]; "source_code_graph_stays_inside")]
-    #[test_case("source_code_refs", json!({"symbol": "run", "path": INSIDE}), true, &[INSIDE_RELATIVE]; "source_code_graph_inside")]
-    #[test_case("file_write", json!({"filePath": LOOKALIKE}), true, &[LOOKALIKE_RELATIVE]; "component_boundary")]
-    #[test_case("file_write", json!({"filePath": LOOKALIKE}), false, &[]; "component_boundary_inside_only")]
-    #[test_case("file_index", json!({"path": REDUNDANT}), true, &["caudra-agent/src"]; "redundant_components")]
-    #[test_case("file_read", json!({"filePath": CLIMBING}), true, &[]; "parent_traversal")]
-    #[test_case("file_read", json!({"filePath": INSIDE_RELATIVE}), true, &[]; "already_relative")]
-    #[test_case("shell", json!({"command": format!("cat {INSIDE}"), "workdir": WORKDIR}), true, &["site"]; "shell_workdir_only")]
-    #[test_case("file_apply_patch", json!({"patchText": PATCH}), true, &["src/old.rs", "src/new.rs", "../other/gone.rs"]; "patch_headers")]
-    #[test_case("file_apply_patch", json!({"patchText": PATCH}), false, &["src/old.rs", "src/new.rs"]; "patch_headers_inside_only")]
-    #[test_case("file_read", json!({"filePath": 42}), true, &[]; "non_string")]
-    #[test_case("file_read", json!({"path": INSIDE}), true, &[]; "other_field")]
-    #[test_case("file_apply_patch", json!({"patchText": [PATCH]}), true, &[]; "non_string_patch")]
-    #[test_case("file_read", Value::Null, true, &[]; "null_input")]
-    #[test_case("memory", json!({"path": INSIDE}), true, &[]; "memory")]
-    #[test_case("view_image", json!({"path": INSIDE}), true, &[]; "view_image")]
-    #[test_case("srv__read_file", json!({"path": INSIDE, "filePath": INSIDE}), true, &[]; "mcp_tool")]
-    fn suggests_relative_forms(tool: &str, input: Value, parent_allowed: bool, expected: &[&str]) {
-        assert_eq!(relative(tool, &input, parent_allowed), expected);
+    #[test_case("file_read", json!({"filePath": INSIDE}), &[INSIDE_RELATIVE]; "inside")]
+    #[test_case("file_grep", json!({"pattern": "x", "path": CWD}), &["."]; "working_directory")]
+    #[test_case("file_read", json!({"filePath": SIBLING}), &[SIBLING_RELATIVE]; "sibling")]
+    #[test_case("file_glob", json!({"pattern": "*", "path": ABOVE}), &[".."]; "parent")]
+    #[test_case("file_read", json!({"filePath": TWO_UP}), &[]; "two_levels_up")]
+    #[test_case("source_code_context", json!({"task": "run", "path": SIBLING}), &[]; "source_code_graph_stays_inside")]
+    #[test_case("source_code_refs", json!({"symbol": "run", "path": INSIDE}), &[INSIDE_RELATIVE]; "source_code_graph_inside")]
+    #[test_case("file_write", json!({"filePath": LOOKALIKE}), &[LOOKALIKE_RELATIVE]; "component_boundary")]
+    #[test_case("file_index", json!({"path": REDUNDANT}), &["caudra-agent/src"]; "redundant_components")]
+    #[test_case("file_read", json!({"filePath": CLIMBING}), &[]; "parent_traversal")]
+    #[test_case("file_read", json!({"filePath": INSIDE_RELATIVE}), &[]; "already_relative")]
+    #[test_case("shell", json!({"command": format!("cat {INSIDE}"), "workdir": WORKDIR}), &["site"]; "shell_workdir_only")]
+    #[test_case("file_apply_patch", json!({"patchText": PATCH}), &["src/old.rs", "src/new.rs", "../other/gone.rs"]; "patch_headers")]
+    #[test_case("file_read", json!({"filePath": 42}), &[]; "non_string")]
+    #[test_case("file_read", json!({"path": INSIDE}), &[]; "other_field")]
+    #[test_case("file_apply_patch", json!({"patchText": [PATCH]}), &[]; "non_string_patch")]
+    #[test_case("file_read", Value::Null, &[]; "null_input")]
+    #[test_case("memory", json!({"path": INSIDE}), &[]; "memory")]
+    #[test_case("view_image", json!({"path": INSIDE}), &[]; "view_image")]
+    #[test_case("srv__read_file", json!({"path": INSIDE, "filePath": INSIDE}), &[]; "mcp_tool")]
+    fn suggests_relative_forms(tool: &str, input: Value, expected: &[&str]) {
+        assert_eq!(relative(tool, &input), expected);
     }
 
     #[test]
     fn suggestions_quote_the_path_as_written() {
-        let base = PathBase::new(CWD, true, MIN_SAVED_CHARS).unwrap();
+        let base = PathBase::new(CWD, MIN_SAVED_CHARS).unwrap();
         assert_eq!(
             base.suggestions("file_index", &json!({"path": REDUNDANT})),
             [PathSuggestion {
@@ -227,7 +219,7 @@ mod tests {
     #[test_case("/srv/proj1", false; "saves_eleven")]
     #[test_case("/srv/proj12", true; "saves_twelve")]
     fn threshold_counts_saved_characters(cwd: &str, expected: bool) {
-        let base = PathBase::new(cwd, true, MIN_SAVED_CHARS).unwrap();
+        let base = PathBase::new(cwd, MIN_SAVED_CHARS).unwrap();
         let input = json!({"filePath": format!("{cwd}/x")});
         assert_eq!(!base.suggestions("file_read", &input).is_empty(), expected);
     }
@@ -246,7 +238,7 @@ mod tests {
     #[test_case("проект", true; "cyrillic")]
     fn only_quotable_paths_are_suggested(fragment: &str, quotable: bool) {
         let input = json!({"filePath": format!("{CWD}/src/{fragment}.rs")});
-        assert_eq!(!relative("file_read", &input, true).is_empty(), quotable);
+        assert_eq!(!relative("file_read", &input).is_empty(), quotable);
     }
 
     #[test_case(MAX_PATH_BYTES, true; "maximum")]
@@ -254,7 +246,7 @@ mod tests {
     fn long_paths_are_not_quoted(bytes: usize, expected: bool) {
         let path = format!("{CWD}/{}", "a".repeat(bytes - CWD.len() - 1));
         let input = json!({"filePath": path});
-        assert_eq!(!relative("file_read", &input, true).is_empty(), expected);
+        assert_eq!(!relative("file_read", &input).is_empty(), expected);
     }
 
     #[test_case("/", true; "root")]
@@ -263,6 +255,6 @@ mod tests {
     #[test_case("/home/ubuntu/../ubuntu", false; "climbing")]
     #[test_case("C:\\Users\\ubuntu", false; "windows")]
     fn base_must_be_absolute(cwd: &str, valid: bool) {
-        assert_eq!(PathBase::new(cwd, true, MIN_SAVED_CHARS).is_some(), valid);
+        assert_eq!(PathBase::new(cwd, MIN_SAVED_CHARS).is_some(), valid);
     }
 }

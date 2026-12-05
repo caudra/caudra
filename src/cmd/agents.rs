@@ -18,7 +18,7 @@ use color_eyre::eyre::{Context, bail, eyre};
 use super::message::{SEPARATOR, local_time};
 use crate::cli::{AgentAction, AgentDefinitionArgs, AgentTarget, CeilingArg, Cli, InboundArg};
 
-const LOCAL_ONLY: &str = "persistent agents live on this machine's hub; drop --ephemeral and any remote Workcell selector";
+const LOCAL_ONLY: &str = "persistent agents live on this machine's hub; drop --ephemeral";
 const NO_AGENTS: &str = "No persistent agents";
 const NO_DEFINITION: &str = "the hub holds no definition for this agent";
 const BUILD_MODE: &str = "build";
@@ -39,7 +39,7 @@ const NAMED_BY_ID: &str = "senders name its id";
 const CREATED_LABEL: &str = "created";
 
 pub fn run(action: AgentAction, cli: &Cli) -> Result<()> {
-    if cli.workcell.is_set() || cli.ephemeral {
+    if cli.ephemeral {
         bail!(LOCAL_ONLY);
     }
     let state = StateDir::resolve().context("resolve data directory")?;

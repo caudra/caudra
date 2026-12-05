@@ -26,8 +26,8 @@ pub type AsideReply = (Vec<Message>, Result<DoneReason, String>);
 
 /// Answers `question` over `messages` on the agent loop, in a context built
 /// for this run alone. Building it changes nothing in the session: it
-/// refreshes no remote workspace and resolves no model for the mode, since
-/// the prefix names the provider and model. What the stored media of a
+/// resolves no model for the mode, since the prefix names the provider and
+/// model. What the stored media of a
 /// restored session only references is loaded first, so it goes out
 /// attached.
 pub async fn answer_aside(

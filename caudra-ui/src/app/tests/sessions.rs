@@ -7,6 +7,8 @@ use caudra_storage::sessions::{RuntimeRetry, SessionDatabase};
 use caudra_storage::turn_totals::TurnTotals;
 use test_case::test_case;
 
+use crate::app::mode::PLAN_COPY_FAILED;
+
 const SETUP_MEDIUM_EFFORT: &str = "medium";
 
 const RESET_DRAFT: &str = "a draft the reset keeps";
@@ -41,6 +43,7 @@ const MEASURED_CONTEXT: u32 = 100_000;
 /// The rewind fixture holds a few dozen bytes of chat, far below this, so it
 /// doubles as the window the gauge is allowed to land in.
 const SMALL_HISTORY: u32 = 1_000;
+const DRAFTED_PLAN_PATH: &str = "/unreadable/drafted-plan.md";
 
 /// The idle preview is the next message's run: the selected mode with the
 /// session's plan binding, whatever mode created it.
@@ -64,7 +67,7 @@ fn tools_preview_idle_build_follows_the_session_plan(
     app.state.plan = if bound {
         PlanState::None
     } else {
-        PlanState::RemoteDrafting(PlanRef::new(COMMITTED_PLAN_REF).unwrap())
+        PlanState::Drafting(DRAFTED_PLAN_PATH.into())
     };
     assert_eq!(app.poll_tools_snapshot(), Dirty::YES);
     assert_ne!(
@@ -1735,100 +1738,6 @@ fn completed_goal_round_trips_through_session_metadata(clear: bool) {
 }
 
 #[test]
-fn remote_cd_persistence_failure_preserves_live_state() {
-    let mut app = test_app();
-    let original = remote_workspace_session();
-    let workspace = WorkspaceSession::new(
-        WorkspaceHandle::new(
-            original.binding().authority().clone(),
-            WorkspaceCapabilities::default(),
-            WorkspaceServices {
-                assets: Some(Arc::new(EmptyRemoteAssets)),
-                ..Default::default()
-            },
-        )
-        .unwrap(),
-        original.binding().clone(),
-        original.cursor().clone(),
-    )
-    .unwrap();
-    let binding = StoredWorkspaceBinding::new_with_cursor(
-        workspace.binding().clone(),
-        workspace.cursor().clone(),
-        None,
-    )
-    .unwrap();
-    app.state.session = Arc::new(AppSession::new_with_workspace("test", ".", binding.clone()));
-    app.workspace_session = Some(workspace.clone());
-    let old_session = Arc::clone(&app.state.session);
-    let old_context = smol::block_on(
-        caudra_agent::remote_project_context::load_remote_project_context(&workspace),
-    )
-    .unwrap();
-    app.remote_project_context = Some(Arc::clone(&old_context));
-    let old_policy: Vec<_> = app
-        .permissions
-        .active_policy()
-        .into_iter()
-        .map(|entry| (entry.origin, entry.rule))
-        .collect();
-    let temp = TempDir::new().unwrap();
-    let blocked = temp.path().join("not-a-directory");
-    std::fs::write(&blocked, b"blocked").unwrap();
-    let blocked_writer = Arc::new(test_writer(StateDir::from_path(blocked)));
-    app.storage_writer = Arc::clone(&blocked_writer);
-    app.record_writer = Some(blocked_writer);
-    let candidate_cursor = WorkspaceCursor::new(
-        workspace.binding(),
-        workspace.cursor().scope().clone(),
-        workspace.cursor().generation(),
-        caudra_workspace::CwdHandle::new("candidate").unwrap(),
-    );
-    let binding = binding.with_cursor(candidate_cursor.clone()).unwrap();
-    let workspace = WorkspaceSession::new(
-        workspace.workspace().clone(),
-        workspace.binding().clone(),
-        candidate_cursor,
-    )
-    .unwrap();
-    let receipt = TransitionReceipt {
-        boundary_run_id: app.run_id,
-        rewrite_generation: 0,
-    };
-    app.save_remote_working_directory(
-        Box::new(super::shell::RemoteDirectoryChange {
-            workspace,
-            binding,
-            context: Arc::clone(&old_context),
-            display_path: "nested".into(),
-        }),
-        receipt,
-    )
-    .unwrap();
-    let landed = app.step.as_ref().unwrap().wait();
-    let error = app.land_step(landed).unwrap_err();
-    assert_eq!(error.to_string(), super::step::REMOTE_CD_UNSAVED);
-    assert!(!app.stepping());
-    assert!(Arc::ptr_eq(&app.state.session, &old_session));
-    assert!(Arc::ptr_eq(
-        app.remote_project_context.as_ref().unwrap(),
-        &old_context
-    ));
-    assert_eq!(
-        app.workspace_session.as_ref().unwrap().cursor(),
-        original.cursor()
-    );
-    assert_eq!(
-        app.permissions
-            .active_policy()
-            .into_iter()
-            .map(|entry| (entry.origin, entry.rule))
-            .collect::<Vec<_>>(),
-        old_policy
-    );
-}
-
-#[test]
 fn cd_lifecycle_guard_is_deferred_to_the_multi_session_event_loop() {
     let mut cancelling = test_app();
     let cancelling_cwd = cancelling.state.session.cwd.clone();
@@ -3164,41 +3073,10 @@ fn fork_permission_mode_survives_save_and_resume(
     drain_writer(resumed, resumed_writer);
 }
 
-/// The text of the plan `target` names, read as `owner`, the session whose
-/// document it is.
-fn plan_text(app: &App, owner: &str, target: &PlanTarget) -> String {
-    match target {
-        PlanTarget::Local(path) => PlanFile::new(Path::new(&app.state.session.cwd).join(path))
-            .unwrap()
-            .read()
-            .unwrap(),
-        PlanTarget::Remote(reference) => {
-            let store = app.local_documents.as_ref().unwrap();
-            let document = LocalDocumentRef::Plan(reference.clone());
-            store
-                .read(store.project_key(), Some(owner), &document)
-                .unwrap()
-                .content
-        }
-    }
-}
-
-fn write_plan_text(app: &App, owner: &str, target: &PlanTarget, text: &str) {
-    match target {
-        PlanTarget::Local(path) => {
-            PlanFile::new(Path::new(&app.state.session.cwd).join(path))
-                .unwrap()
-                .write(text)
-                .unwrap();
-        }
-        PlanTarget::Remote(reference) => {
-            let store = app.local_documents.as_ref().unwrap();
-            let document = LocalDocumentRef::Plan(reference.clone());
-            store
-                .write(store.project_key(), Some(owner), &document, text)
-                .unwrap();
-        }
-    }
+/// The plan file `target` names.
+fn plan_file(app: &App, target: &PlanTarget) -> PlanFile {
+    let PlanTarget::Local(path) = target;
+    PlanFile::new(Path::new(&app.state.session.cwd).join(path)).unwrap()
 }
 
 fn fork_after_first_prompt(app: &mut App) -> ForkedSession {
@@ -3210,16 +3088,10 @@ fn fork_after_first_prompt(app: &mut App) -> ForkedSession {
 
 /// A fork revises a plan of its own, drafting or ready as its parent's is, so
 /// neither session's writes reach the other's.
-#[test_case(false, false ; "local_drafting")]
-#[test_case(false, true ; "local_ready")]
-#[test_case(true, false ; "remote_drafting")]
-#[test_case(true, true ; "remote_ready")]
-fn fork_copies_the_plan_into_a_document_of_its_own(remote: bool, ready: bool) {
-    let mut app = if remote {
-        remote_plan_app()
-    } else {
-        plan_app()
-    };
+#[test_case(false ; "drafting")]
+#[test_case(true ; "ready")]
+fn fork_copies_the_plan_into_a_document_of_its_own(ready: bool) {
+    let mut app = plan_app();
     if !ready {
         app.state.plan.mark_drafting();
     }
@@ -3230,34 +3102,24 @@ fn fork_copies_the_plan_into_a_document_of_its_own(remote: bool, ready: bool) {
     let child = &forked.session;
     assert!(forked.warning.is_none());
     assert_eq!(child.meta.plan_written, ready);
-    assert_eq!(child.meta.plan_path.is_some(), !remote);
+    assert!(child.meta.plan_path.is_some());
     let copy = PlanTarget::from(child.meta.plan_target.as_ref().unwrap());
-    let owner = child.id.to_string();
-    assert_eq!(plan_text(&app, &owner, &copy), HANDOFF_PLAN_CONTENT);
-    write_plan_text(&app, &owner, &copy, HANDOFF_PLAN_CHANGED);
+    assert_eq!(plan_file(&app, &copy).read().unwrap(), HANDOFF_PLAN_CONTENT);
+    plan_file(&app, &copy).write(HANDOFF_PLAN_CHANGED).unwrap();
     assert_eq!(
-        plan_text(&app, &app.state.session.id.to_string(), &parent),
+        plan_file(&app, &parent).read().unwrap(),
         HANDOFF_PLAN_CONTENT
     );
 }
 
 /// A plan that cannot be copied does not stop the fork: it goes ahead without
 /// one, and says so.
-#[test_case(false ; "local_unreadable")]
-#[test_case(true ; "remote_store_unavailable")]
-fn a_fork_whose_plan_cannot_be_copied_has_none(remote: bool) {
-    let mut app = if remote {
-        remote_plan_app()
-    } else {
-        plan_app()
-    };
-    if remote {
-        app.local_documents = None;
-    } else {
-        let path = Path::new(&app.state.session.cwd).join(HANDOFF_PLAN_FILE);
-        fs::remove_file(&path).unwrap();
-        fs::create_dir(&path).unwrap();
-    }
+#[test]
+fn a_fork_whose_plan_cannot_be_copied_has_none() {
+    let mut app = plan_app();
+    let path = Path::new(&app.state.session.cwd).join(HANDOFF_PLAN_FILE);
+    fs::remove_file(&path).unwrap();
+    fs::create_dir(&path).unwrap();
 
     let forked = fork_after_first_prompt(&mut app);
 
@@ -4172,7 +4034,6 @@ fn two_tool_results_checkpointed_separately_both_reach_disk() {
             annotation: None,
             written_path: None,
             written_paths: Vec::new(),
-            remote_written_paths: false,
             output_ref: None,
             output_limits: None,
             model_suffix: None,
@@ -4295,21 +4156,6 @@ fn clicking_the_composer_closes_the_mention_popup() {
     ));
 
     assert!(!app.mention_popup.is_open(), "{MENTION_POPUP_LINGERED}");
-}
-
-/// A remote workspace has no log this process can walk, so the request goes to
-/// the workbench, which owns the only client that can page one.
-#[test]
-fn a_remote_session_asks_the_workbench_for_its_log_rather_than_reading_locally() {
-    let mut app = test_app();
-    app.workspace_session = Some(remote_workspace_session());
-
-    app.update(Msg::Key(key(KeyCode::Char('#'))));
-
-    assert!(
-        matches!(app.commit_reload, CommitReload::Workbench),
-        "{COMMIT_READ_LOCALLY}"
-    );
 }
 
 #[test]

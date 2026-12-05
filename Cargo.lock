@@ -1329,7 +1329,6 @@ dependencies = [
  "caudra-proxy",
  "caudra-storage",
  "caudra-terminal-host",
- "caudra-workspace",
  "dotenvy",
  "globset",
  "inventory",
@@ -1496,10 +1495,8 @@ dependencies = [
 name = "caudra-files"
 version = "0.2.0-preview.17"
 dependencies = [
- "async-trait",
  "caudra-diff",
  "caudra-engine",
- "caudra-workspace",
  "flume",
  "getrandom 0.4.3",
  "gix",
@@ -1515,7 +1512,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.1",
- "smol",
  "tempfile",
  "test-case",
  "thiserror 2.0.21",

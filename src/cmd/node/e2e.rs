@@ -357,8 +357,8 @@ impl Script {
             asked: asking,
         });
         let resolve = Arc::clone(&params.runtime_resolver);
-        params.runtime_resolver = Arc::new(move |cwd, stored| {
-            let mut runtime = resolve(cwd, stored)?;
+        params.runtime_resolver = Arc::new(move |cwd| {
+            let mut runtime = resolve(cwd)?;
             runtime.provider = Some(Arc::clone(&model));
             Ok(runtime)
         });

@@ -32,9 +32,7 @@ impl ToolExposureDecision {
 
 pub fn source_kind(source: &ToolSource) -> ProfileToolSource {
     match source {
-        ToolSource::Native { trusted: true, .. } | ToolSource::RemoteWorkcell { .. } => {
-            ProfileToolSource::Native
-        }
+        ToolSource::Native { trusted: true, .. } => ProfileToolSource::Native,
         ToolSource::Mcp { .. } => ProfileToolSource::Mcp,
         _ => ProfileToolSource::Custom,
     }

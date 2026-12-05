@@ -41,8 +41,8 @@ const EXPECT_NO_RECORD: &str = "a plain client is sent no record, so never the f
 /// `caudra acp` builds them.
 fn with_workcell_tools(mut params: AcpParams) -> AcpParams {
     let resolve = Arc::clone(&params.runtime_resolver);
-    params.runtime_resolver = Arc::new(move |cwd, stored| {
-        let runtime = resolve(cwd.clone(), stored)?;
+    params.runtime_resolver = Arc::new(move |cwd| {
+        let runtime = resolve(cwd.clone())?;
         WorkcellHost::new(&cwd)
             .map_err(|error| error.to_string())?
             .register(&runtime.registry)

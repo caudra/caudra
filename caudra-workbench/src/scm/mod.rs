@@ -5,12 +5,8 @@
 //! and the commit graph — each with its own scroll, its own share of the
 //! height, and its own fold. One cursor walks all three, so a single set of
 //! arrow keys covers the pane the way it covers a single list.
-//!
-//! Local repositories retain the synchronous workbench semantics. Workspace
-//! sessions are populated by the asynchronous structured backend and never
-//! inspect the client host repository.
 
-pub use caudra_files::scm::{backend, repo};
+pub use caudra_files::scm::repo;
 pub mod commit;
 pub mod conflict;
 pub mod diff;
@@ -28,10 +24,6 @@ use std::mem;
 use std::path::Path;
 
 use caudra_files::scm::graph::GraphRow;
-use caudra_workspace::{
-    ScmChangeKind, ScmRefKind, ScmRepository, ScmRepositoryRevisions, ScmRevision, ScmStatusEntry,
-    WorkspacePath,
-};
 
 use crate::fs::confined::Root;
 use crate::fs::tree::GitMark;
@@ -41,8 +33,8 @@ use graph::{History, Range};
 use hunk::ChangeDiff;
 use reads::{ScmReads, SidesAnswer};
 use repo::{
-    BlobSides, Change, Commit, CommitFiles, CommitPath, Expected, HistoryCommit, HistorySource,
-    HunkEdit, HunkError, Ref, RefKind, Repo, Resolution, ResolveError, ScmError, Upstream,
+    BlobSides, Change, Commit, CommitFiles, CommitPath, Expected, HistorySource, HunkEdit,
+    HunkError, Ref, Repo, Resolution, ResolveError, ScmError,
 };
 use tree::{Dir, Layout, Node, SEPARATOR};
 
@@ -58,7 +50,6 @@ const UNSTAGED_TITLE: &str = "CHANGES";
 const GRAPH_TITLE: &str = "GRAPH";
 /// Between a renamed file's name and the path it was moved from.
 pub const RENAMED_FROM: &str = " \u{2190} ";
-const MAX_WARNINGS: usize = 4;
 
 /// What an expanded commit says when the walk found no blob to list, which is a
 /// commit that only moved a reference or changed a mode.
@@ -236,8 +227,6 @@ struct GraphSearch {
 #[derive(Default)]
 pub struct Scm {
     repo: Option<Repo>,
-    workspace_repo: Option<ScmRepository>,
-    workspace_status: Vec<ScmStatusEntry>,
     changes: Vec<Change>,
     /// Whether the status listed more changes than `changes` holds.
     changes_cut_short: bool,
@@ -260,7 +249,6 @@ pub struct Scm {
     flat: bool,
     head: Option<String>,
     error: Option<String>,
-    warnings: Vec<String>,
     armed: Option<String>,
     reads: ScmReads,
     /// Whether the pane was opened since the last status landed, which lands
@@ -288,97 +276,6 @@ impl Scm {
             self.repo = Some(repo);
             self.opening = true;
             self.refresh();
-        }
-    }
-
-    pub fn open_workspace(&mut self) {
-        let carried = (self.flat, self.sections.clone());
-        *self = Self::default();
-        self.flat = carried.0;
-        self.sections = carried.1;
-        for state in &mut self.sections {
-            state.scroll = 0;
-            state.follow_pending = false;
-            state.rows.clear();
-            state.dirs.clear();
-        }
-        self.error = Some("Loading remote source control…".to_owned());
-    }
-
-    pub fn apply_workspace_snapshot(&mut self, snapshot: backend::Snapshot) {
-        let previous = self.anchor();
-        self.head = Some(snapshot.repository.revisions.head.as_str().to_owned());
-        self.workspace_repo = Some(snapshot.repository);
-        self.workspace_status = snapshot.status;
-        self.warnings = snapshot.warnings;
-        self.error = None;
-        self.changes = workspace_changes(&self.workspace_status);
-        let mut refs: HashMap<ScmRevision, Vec<Ref>> = HashMap::new();
-        for reference in snapshot.refs {
-            refs.entry(reference.target).or_default().push(Ref {
-                kind: ref_kind(reference.kind),
-                name: reference.name,
-            });
-        }
-        let entries = snapshot
-            .commits
-            .into_iter()
-            .map(|commit| HistoryCommit {
-                refs: refs.remove(&commit.id).unwrap_or_default(),
-                boundary: false,
-                remote_only: false,
-                commit: Commit {
-                    id: commit.id.as_str().to_owned(),
-                    summary: commit.summary,
-                    body: commit.body,
-                    author: commit.author_name,
-                    email: commit.author_email,
-                    committed: commit.committed_unix_seconds,
-                    parents: commit
-                        .parents
-                        .into_iter()
-                        .map(|parent| parent.as_str().to_owned())
-                        .collect(),
-                },
-            })
-            .collect();
-        self.history = History::laid_out(
-            entries,
-            snapshot.head.as_ref().map(ScmRevision::as_str),
-            snapshot.upstream.map(|upstream| Upstream {
-                name: upstream.name,
-                tip: upstream.tip.map(|tip| tip.as_str().to_owned()),
-                ahead: upstream.ahead as usize,
-                behind: upstream.behind as usize,
-                merge_base: upstream.merge_base.map(|base| base.as_str().to_owned()),
-            }),
-        );
-        self.forget_unlisted();
-        self.rebuild(previous);
-        if self.cursor.row.is_none() {
-            self.select_first_row();
-        }
-    }
-
-    pub fn fail_workspace_refresh(&mut self, error: impl ToString) {
-        let error = error.to_string();
-        if self.workspace_repo.is_some() {
-            if !self.warnings.contains(&error) {
-                if self.warnings.len() == MAX_WARNINGS {
-                    self.warnings.remove(0);
-                }
-                self.warnings.push(error);
-            }
-        } else {
-            self.error = Some(error);
-        }
-    }
-
-    pub fn clear_workspace_repository(&mut self) {
-        self.open_workspace();
-        self.error = None;
-        for section in &mut self.sections {
-            section.count = 0;
         }
     }
 
@@ -675,7 +572,7 @@ impl Scm {
     }
 
     pub fn is_repository(&self) -> bool {
-        self.repo.is_some() || self.workspace_repo.is_some()
+        self.repo.is_some()
     }
 
     /// The repository's root, which is not the workbench's root when the
@@ -690,69 +587,6 @@ impl Scm {
 
     pub fn error(&self) -> Option<&str> {
         self.error.as_deref()
-    }
-
-    pub fn workspace_repository(&self) -> Option<&ScmRepository> {
-        self.workspace_repo.as_ref()
-    }
-
-    pub fn revisions(&self) -> Option<&ScmRepositoryRevisions> {
-        self.workspace_repo
-            .as_ref()
-            .map(|repository| &repository.revisions)
-    }
-
-    pub fn repository_state(&self) -> Option<String> {
-        let revisions = self.revisions()?;
-        let warning = if self.warnings().is_empty() {
-            ""
-        } else {
-            "  incomplete"
-        };
-        Some(format!(
-            "repo {}  head {}  index {}  worktree {}{warning}",
-            revisions.repository.as_str(),
-            revisions.head.as_str(),
-            revisions.index.as_str(),
-            revisions.worktree.as_str(),
-        ))
-    }
-
-    pub fn workspace_status(&self) -> &[ScmStatusEntry] {
-        &self.workspace_status
-    }
-
-    fn warnings(&self) -> &[String] {
-        &self.warnings
-    }
-
-    pub fn workspace_paths(
-        &self,
-    ) -> Result<Vec<WorkspacePath>, caudra_workspace::WorkspacePathError> {
-        self.scope().into_iter().map(WorkspacePath::new).collect()
-    }
-
-    /// Which of `paths` a workspace session can discard: tracked ones with
-    /// working tree edits or a conflict.
-    pub fn discardable_workspace_paths(
-        &self,
-        paths: &[String],
-    ) -> Result<Vec<WorkspacePath>, caudra_workspace::WorkspacePathError> {
-        let selected: HashSet<_> = paths
-            .iter()
-            .cloned()
-            .map(WorkspacePath::new)
-            .collect::<Result<_, _>>()?;
-        Ok(self
-            .workspace_status()
-            .iter()
-            .filter(|entry| {
-                selected.contains(&entry.path)
-                    && !entry.untracked
-                    && (entry.unstaged.is_some() || entry.conflicted)
-            })
-            .map(|entry| entry.path.clone())
-            .collect())
     }
 
     pub fn is_flat(&self) -> bool {
@@ -817,8 +651,7 @@ impl Scm {
         self.opened.get(id)?.files.get(index)
     }
 
-    /// What an expanded commit changed, or `None` for one nobody has opened. A
-    /// workspace session only has this once the asynchronous walk has landed.
+    /// What an expanded commit changed, or `None` for one nobody has opened.
     pub fn commit_files(&self, id: &str) -> Option<&CommitFiles> {
         self.opened.get(id)
     }
@@ -1100,8 +933,7 @@ impl Scm {
     }
 
     /// Folds or unfolds whatever the cursor is on. Reports whether anything
-    /// folded or unfolded, so `Enter` can go on to ask a workspace for what a
-    /// commit changed, or open a file.
+    /// folded or unfolded, so `Enter` can go on to open a file.
     pub fn toggle_fold(&mut self) -> bool {
         self.follow_cursor();
         let section = self.cursor.section;
@@ -1127,22 +959,6 @@ impl Scm {
 
     pub fn selected_commit(&self) -> Option<&Commit> {
         self.commit(self.commit_at(self.cursor.section, self.cursor.row?)?)
-    }
-
-    /// The range of the incoming or outgoing row under the cursor.
-    pub fn selected_range(&self) -> Option<Range> {
-        match self.row_at(self.cursor.section, self.cursor.row?)? {
-            Row::Marker(marker) => self.history.range(marker),
-            _ => None,
-        }
-    }
-
-    /// Opens what a workspace said a commit, keyed by its id, or a range,
-    /// keyed by [`Range::key`], changed.
-    pub fn open_workspace_files(&mut self, key: &str, files: CommitFiles) {
-        let previous = self.anchor();
-        self.opened.insert(key.to_owned(), files);
-        self.rebuild(previous);
     }
 
     /// Stages what the cursor covers, or unstages it when the cursor is in the
@@ -1196,9 +1012,6 @@ impl Scm {
             return Ok(Discard::Armed(relative));
         }
         self.armed = None;
-        if self.workspace_repo.is_some() {
-            return Ok(Discard::Done(relative));
-        }
         let Some(repo) = &self.repo else {
             return Ok(Discard::Nothing);
         };
@@ -1472,22 +1285,6 @@ impl Scm {
                 .min_by_key(|change| u8::from(change.staged))
                 .map(|change| change.mark)
         }
-    }
-
-    pub fn workspace_mark(&self, path: &WorkspacePath) -> Option<GitMark> {
-        self.workspace_status
-            .iter()
-            .filter(|entry| &entry.path == path)
-            .map(status_mark)
-            .max_by_key(|mark| mark.rank())
-    }
-
-    pub fn workspace_folder_mark(&self, path: &WorkspacePath) -> Option<GitMark> {
-        self.workspace_status
-            .iter()
-            .filter(|entry| workspace_path_contains(path, &entry.path))
-            .map(status_mark)
-            .max_by_key(|mark| mark.rank())
     }
 
     /// What a closed folder says about everything under it. The loudest mark
@@ -1968,92 +1765,6 @@ pub fn source_label(source: &HistorySource) -> &str {
     }
 }
 
-fn ref_kind(kind: ScmRefKind) -> RefKind {
-    match kind {
-        ScmRefKind::Head => RefKind::Head,
-        ScmRefKind::Branch => RefKind::Branch,
-        ScmRefKind::Remote => RefKind::Remote,
-        ScmRefKind::Tag => RefKind::Tag,
-    }
-}
-
-fn workspace_changes(entries: &[ScmStatusEntry]) -> Vec<Change> {
-    let mut changes = Vec::new();
-    for entry in entries {
-        if let Some(kind) = entry.staged {
-            changes.push(Change {
-                relative: entry.path.to_string(),
-                from: None,
-                path: entry.path.as_str().into(),
-                staged: true,
-                mark: change_mark(kind, entry.conflicted, false),
-                repository: false,
-            });
-        }
-        if let Some(kind) = entry
-            .unstaged
-            .or(entry.untracked.then_some(ScmChangeKind::Added))
-        {
-            changes.push(Change {
-                relative: entry.path.to_string(),
-                from: None,
-                path: entry.path.as_str().into(),
-                staged: false,
-                mark: change_mark(kind, entry.conflicted, entry.untracked),
-                repository: false,
-            });
-        } else if entry.conflicted {
-            changes.push(Change {
-                relative: entry.path.to_string(),
-                from: None,
-                path: entry.path.as_str().into(),
-                staged: false,
-                mark: GitMark::Conflicted,
-                repository: false,
-            });
-        }
-    }
-    changes
-}
-
-fn status_mark(entry: &ScmStatusEntry) -> GitMark {
-    let kind = entry
-        .unstaged
-        .or(entry.staged)
-        .unwrap_or(ScmChangeKind::Modified);
-    change_mark(kind, entry.conflicted, entry.untracked)
-}
-
-fn change_mark(kind: ScmChangeKind, conflicted: bool, untracked: bool) -> GitMark {
-    if conflicted || kind == ScmChangeKind::Unmerged {
-        return GitMark::Conflicted;
-    }
-    if untracked {
-        return GitMark::Untracked;
-    }
-    match kind {
-        ScmChangeKind::Added | ScmChangeKind::Copied => GitMark::Added,
-        ScmChangeKind::Deleted => GitMark::Deleted,
-        ScmChangeKind::Modified
-        | ScmChangeKind::Renamed
-        | ScmChangeKind::TypeChanged
-        | ScmChangeKind::Unmerged => GitMark::Modified,
-    }
-}
-
-pub(crate) fn workspace_change_mark(kind: ScmChangeKind) -> GitMark {
-    change_mark(kind, false, false)
-}
-
-fn workspace_path_contains(parent: &WorkspacePath, candidate: &WorkspacePath) -> bool {
-    parent.is_root()
-        || candidate == parent
-        || candidate
-            .as_str()
-            .strip_prefix(parent.as_str())
-            .is_some_and(|suffix| suffix.starts_with('/'))
-}
-
 /// What the folders and files under a commit, or under an incoming or
 /// outgoing row by its range's key, are keyed under, which keeps the same
 /// folder in two commits — and in a change section — three separate folds.
@@ -2073,18 +1784,14 @@ mod tests {
     use tempfile::TempDir;
 
     use caudra_files::scm::graph::RowKind;
-    use caudra_workspace::{
-        ResourceId, ScmChangeKind, ScmCommit, ScmRepository, ScmRepositoryRevisions, ScmRevision,
-        ScmStatusEntry, WorkspacePath,
-    };
     use test_case::test_case;
 
     use super::{
         CUT_SHORT, Change, Commit, CommitFiles, CommitPath, Cursor, EMPTY_COMMIT, GRAPH_PAGE,
-        GitMark, History, HistoryCommit, HistorySource, MIN_ID_PREFIX, NO_MATCH, Row, SHALLOW, Scm,
-        Section, Upstream,
+        GitMark, History, HistorySource, MIN_ID_PREFIX, NO_MATCH, Row, SHALLOW, Scm, Section,
     };
     use crate::scm::reads::ScmReads;
+    use crate::scm::repo::{HistoryCommit, Upstream};
 
     /// Oldest first. Two answer to [`FIX`], whatever the case.
     const SEARCHED: [&str; 3] = ["alpha fix", "beta", "gamma FIX"];
@@ -2122,9 +1829,6 @@ mod tests {
     const STALE_LISTED: &str = "the lists must show the newest status that landed";
     const ONE: &str = "one";
     const TWO: &str = "two";
-    const NO_MESSAGE: &str = "the commit does not say what its message says";
-    const AUTHOR_EMAIL: &str = "author@example.test";
-    const COMMITTED: i64 = 1_700_000_000;
     const SCROLL_ROWS: usize = 10;
     const VIEWPORT: usize = 3;
     const MANUAL_TOP: usize = 4;
@@ -2134,12 +1838,7 @@ mod tests {
     const WRONG_FOLLOW: &str =
         "cursor follow must remain pending only until a visible viewport consumes it";
 
-    fn scm_revision(value: &str) -> ScmRevision {
-        ScmRevision::new(value).expect("valid revision")
-    }
-
-    /// `commits` laid out as a workspace log naming no refs, `HEAD` on the
-    /// first.
+    /// `commits` laid out as a log naming no refs, `HEAD` on the first.
     fn laid_out(commits: Vec<Commit>) -> History {
         let head = commits.first().map(|commit| commit.id.clone());
         let entries = commits
@@ -2152,133 +1851,6 @@ mod tests {
             })
             .collect();
         History::laid_out(entries, head.as_deref(), None)
-    }
-
-    #[test]
-    fn workspace_snapshot_preserves_both_sides_and_structured_states() {
-        let path = WorkspacePath::new("src/both.rs").expect("valid path");
-        let renamed = WorkspacePath::new("renamed.rs").expect("valid path");
-        let untracked = WorkspacePath::new("new.rs").expect("valid path");
-        let revisions = ScmRepositoryRevisions {
-            repository: scm_revision("repository-1"),
-            head: scm_revision("head-1"),
-            index: scm_revision("index-1"),
-            worktree: scm_revision("worktree-1"),
-        };
-        let snapshot = super::backend::Snapshot {
-            repository: ScmRepository {
-                handle: ResourceId::new("repo-handle").expect("valid handle"),
-                resource_id: ResourceId::new("repo-resource").expect("valid resource"),
-                root: WorkspacePath::root(),
-                identity: scm_revision("repo-identity"),
-                revisions: revisions.clone(),
-            },
-            status: vec![
-                ScmStatusEntry {
-                    path: path.clone(),
-                    staged: Some(ScmChangeKind::Renamed),
-                    unstaged: Some(ScmChangeKind::Modified),
-                    untracked: false,
-                    conflicted: true,
-                },
-                ScmStatusEntry {
-                    path: renamed.clone(),
-                    staged: Some(ScmChangeKind::Renamed),
-                    unstaged: None,
-                    untracked: false,
-                    conflicted: false,
-                },
-                ScmStatusEntry {
-                    path: untracked.clone(),
-                    staged: None,
-                    unstaged: None,
-                    untracked: true,
-                    conflicted: false,
-                },
-            ],
-            commits: vec![ScmCommit {
-                id: scm_revision("commit-1"),
-                parents: vec![scm_revision("parent-1")],
-                author_name: "Author".to_owned(),
-                author_email: "author@example.test".to_owned(),
-                committed_unix_seconds: 1,
-                summary: "summary".to_owned(),
-                body: None,
-            }],
-            refs: Vec::new(),
-            head: Some(scm_revision("commit-1")),
-            upstream: None,
-            warnings: vec!["Remote status is incomplete".to_owned()],
-        };
-        let mut scm = Scm::default();
-
-        scm.open_workspace();
-        scm.apply_workspace_snapshot(snapshot);
-
-        assert_eq!(scm.count(Section::Staged), 2, "{WRONG_COUNT}");
-        assert_eq!(scm.count(Section::Unstaged), 2, "{WRONG_COUNT}");
-        assert_eq!(scm.count(Section::Graph), 1, "{WRONG_COUNT}");
-        assert_eq!(
-            scm.workspace_status()[0].staged,
-            Some(ScmChangeKind::Renamed)
-        );
-        assert!(scm.workspace_status()[0].conflicted);
-        assert_eq!(scm.workspace_mark(&untracked), Some(GitMark::Untracked));
-        assert_eq!(scm.revisions(), Some(&revisions));
-        assert!(
-            scm.repository_state()
-                .expect("repository state")
-                .contains("incomplete")
-        );
-    }
-
-    /// A workspace log page and nothing else, which is all the message tests
-    /// need: the body only ever arrives with the log.
-    fn commit_snapshot(commits: Vec<ScmCommit>) -> super::backend::Snapshot {
-        super::backend::Snapshot {
-            repository: ScmRepository {
-                handle: ResourceId::new("repo-handle").expect("valid handle"),
-                resource_id: ResourceId::new("repo-resource").expect("valid resource"),
-                root: WorkspacePath::root(),
-                identity: scm_revision("repo-identity"),
-                revisions: ScmRepositoryRevisions {
-                    repository: scm_revision("repository-1"),
-                    head: scm_revision("head-1"),
-                    index: scm_revision("index-1"),
-                    worktree: scm_revision("worktree-1"),
-                },
-            },
-            status: Vec::new(),
-            head: commits.first().map(|commit| commit.id.clone()),
-            commits,
-            refs: Vec::new(),
-            upstream: None,
-            warnings: Vec::new(),
-        }
-    }
-
-    /// The workspace protocol has no read that returns one commit, so a body
-    /// dropped here is one no later request can recover.
-    #[test]
-    fn a_workspace_snapshot_keeps_the_whole_message_and_who_wrote_it() {
-        let mut scm = Scm::default();
-        scm.open_workspace();
-
-        scm.apply_workspace_snapshot(commit_snapshot(vec![ScmCommit {
-            id: scm_revision("commit-1"),
-            parents: vec![scm_revision("parent-1")],
-            author_name: "Author".to_owned(),
-            author_email: AUTHOR_EMAIL.to_owned(),
-            committed_unix_seconds: COMMITTED,
-            summary: ONE.to_owned(),
-            body: Some(TWO.to_owned()),
-        }]));
-
-        let commit = scm.commit(0).expect("the commit");
-        assert_eq!(commit.summary, ONE, "{NO_MESSAGE}");
-        assert_eq!(commit.body.as_deref(), Some(TWO), "{NO_MESSAGE}");
-        assert_eq!(commit.email, AUTHOR_EMAIL, "{NO_MESSAGE}");
-        assert_eq!(commit.committed, COMMITTED, "{NO_MESSAGE}");
     }
 
     fn change(relative: &str, staged: bool, mark: GitMark) -> Change {
@@ -2898,59 +2470,6 @@ mod tests {
         }
     }
 
-    #[test_case(Some(0); "selected_row")]
-    #[test_case(None; "selected_header")]
-    fn workspace_refresh_keeps_manual_scroll_even_when_selecting_a_first_row(row: Option<usize>) {
-        let mut scm = scrollable();
-        let mut snapshot = commit_snapshot(
-            scm.log()
-                .iter()
-                .map(|commit| ScmCommit {
-                    id: scm_revision(&commit.id),
-                    parents: Vec::new(),
-                    author_name: commit.author.clone(),
-                    author_email: commit.email.clone(),
-                    committed_unix_seconds: commit.committed,
-                    summary: commit.summary.clone(),
-                    body: commit.body.clone(),
-                })
-                .collect(),
-        );
-        snapshot.status = (0..SCROLL_ROWS)
-            .map(|n| ScmStatusEntry {
-                path: WorkspacePath::new(format!("f{n}.rs")).expect("valid path"),
-                staged: Some(ScmChangeKind::Modified),
-                unstaged: Some(ScmChangeKind::Modified),
-                untracked: false,
-                conflicted: false,
-            })
-            .collect();
-        scm.select(Section::Graph, row);
-        for section in Section::ALL {
-            scm.set_scroll(section, MANUAL_TOP, VIEWPORT);
-        }
-        scm.apply_workspace_snapshot(snapshot);
-        for section in Section::ALL {
-            scm.clamp_scroll(section, VIEWPORT);
-            assert_eq!(scm.scroll(section), MANUAL_TOP, "{WRONG_SCROLL}");
-            assert!(
-                !scm.sections[section.index()].follow_pending,
-                "{WRONG_FOLLOW}"
-            );
-        }
-    }
-
-    #[test]
-    fn arriving_commit_files_do_not_revive_cancelled_follow() {
-        let mut scm = scrollable();
-        scm.select(Section::Graph, Some(0));
-        scm.unfold();
-        scm.set_scroll(Section::Graph, MANUAL_TOP, VIEWPORT);
-        scm.open_workspace_files("f0", touched(&["src/a.rs"]));
-        scm.clamp_scroll(Section::Graph, VIEWPORT);
-        assert_eq!(scm.scroll(Section::Graph), MANUAL_TOP, "{WRONG_SCROLL}");
-    }
-
     #[test_case(Scm::fold; "fold")]
     #[test_case(|scm| { scm.unfold(); }; "unfold_already_open")]
     #[test_case(|scm| { scm.toggle_fold(); }; "toggle_fold")]
@@ -3039,6 +2558,12 @@ mod tests {
             committed: 0,
             parents: Vec::new(),
         }
+    }
+
+    fn open_files(scm: &mut Scm, key: &str, files: CommitFiles) {
+        let previous = scm.anchor();
+        scm.opened.insert(key.to_owned(), files);
+        scm.rebuild(previous);
     }
 
     fn touched(paths: &[&str]) -> CommitFiles {
@@ -3549,7 +3074,7 @@ mod tests {
         let (marker, at) = marker(&scm, RowKind::Incoming);
         let key = scm.history.range(marker).expect("a range").key();
 
-        scm.open_workspace_files(&key, touched(&["src/a.rs"]));
+        open_files(&mut scm, &key, touched(&["src/a.rs"]));
 
         assert!(scm.is_range_expanded(marker), "{WRONG_RANGE}");
         assert_eq!(
@@ -3572,7 +3097,7 @@ mod tests {
         let mut scm = diverged();
         let (marker, at) = marker(&scm, RowKind::Outgoing);
         let key = scm.history.range(marker).expect("a range").key();
-        scm.open_workspace_files(&key, touched(&["top.rs"]));
+        open_files(&mut scm, &key, touched(&["top.rs"]));
         let closed = scm.rows(Section::Graph).len() - 1;
         scm.select(Section::Graph, Some(at + 1));
 
@@ -3589,7 +3114,7 @@ mod tests {
         let mut scm = diverged();
         let (marker, _) = marker(&scm, RowKind::Incoming);
         let key = scm.history.range(marker).expect("a range").key();
-        scm.open_workspace_files(&key, touched(&["top.rs"]));
+        open_files(&mut scm, &key, touched(&["top.rs"]));
 
         scm.history = laid_out(vec![commit(MINE)]);
         scm.forget_unlisted();

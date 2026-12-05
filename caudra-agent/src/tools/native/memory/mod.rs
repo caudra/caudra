@@ -9,18 +9,16 @@
 mod notes;
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError};
 
-use caudra_config::MemoryConfig;
+use caudra_config::{Effect, MemoryConfig, ToolKey};
 use caudra_providers::estimate_tokens;
 use caudra_storage::StateDir;
-use caudra_storage::local_documents::LocalDocumentStore;
 use caudra_storage::memory_collections::Collection;
 use caudra_storage::memory_journal::{
-    EntryKind, EntryMeta, EntryOrigin, MemoryJournalError, Provenance, body_hash,
+    EntryKind, EntryMeta, EntryOrigin, MemoryJournalError, Provenance,
 };
 use caudra_workspace::RecordScope;
 use serde_json::{Value, json};
@@ -32,13 +30,10 @@ use crate::memory::relevance::{self, Judge};
 use crate::memory::search::{Hit, MAX_HITS, terms};
 use crate::memory::snapshot::EntryStatus;
 use crate::memory::store::{
-    MemoryError, MemoryStore, Source, collection_dir, leaf_kind, local_dir, note_name,
+    MemoryError, MemoryStore, collection_dir, leaf_kind, local_dir, note_name,
 };
 use crate::memory::tree::{self, Part};
-use crate::permissions::{
-    PermissionResource, PermissionResourceAccess, PermissionResourceKind, PermissionRisk,
-    hex_encode,
-};
+use crate::permissions::PermissionResourceAccess;
 use crate::tools::registry::{
     BoxFuture, ExecFuture, HeaderFuture, HeaderResult, ParseError, PermissionIntent,
     PermissionScopes, Tool, ToolEffect, ToolError, ToolExecResult, ToolFailure, ToolInvocation,
@@ -72,10 +67,6 @@ const POLICY_TOOLS: &[&str] = &[
 /// stacking duplicates.
 pub const RULE_OWNER: &str = "native:memory";
 
-/// The opaque resource a remote session's notes are named by, since a remote
-/// note has no host path a filesystem rule could cover.
-pub const LOCAL_MEMORY_RESOURCE: &str = "local_memory";
-
 /// Every folder this project's notes can live in: its own, then the global
 /// collections it sees.
 pub fn permission_rules(cwd: &Path, memory: &MemoryConfig) -> Vec<caudra_config::PermissionRule> {
@@ -87,9 +78,9 @@ pub fn permission_rules(cwd: &Path, memory: &MemoryConfig) -> Vec<caudra_config:
             POLICY_TOOLS
                 .iter()
                 .map(move |tool| caudra_config::PermissionRule {
-                    tool: caudra_config::ToolKey::Native((*tool).into()),
+                    tool: ToolKey::Native((*tool).into()),
                     scope: Some(scope.clone()),
-                    effect: caudra_config::Effect::Allow,
+                    effect: Effect::Allow,
                 })
         })
         .collect()
@@ -113,7 +104,6 @@ pub fn global_dirs(cwd: &Path, memory: &MemoryConfig) -> Vec<(Collection, PathBu
 const COMMANDS: &[&str] = &["view", "zoom", "search", "read", "write", "delete"];
 const SCOPES: &[&str] = &["project", "global"];
 const GLOBAL_SCOPE_PREFIX: &str = "global/";
-const GLOBAL_REMOTE: &str = "global memory is not available in a remote session";
 pub(crate) const GLOBAL_WITHHELD: &str =
     "global memory is not available to this run, which writes project instructions";
 const NOT_VISIBLE: &str = "is not a collection this project sees; visible:";
@@ -381,14 +371,10 @@ enum Request<'a> {
 }
 
 /// What a call answered with. A reading command returns what a card draws; a
-/// change returns the receipt for having made it, and the note's file when it
-/// is one on this host.
+/// change returns the receipt for having made it, and the note's file.
 enum Answer {
     Found(MemoryOutput),
-    Changed {
-        receipt: String,
-        file: Option<PathBuf>,
-    },
+    Changed { receipt: String, file: PathBuf },
 }
 
 impl MemoryCall {
@@ -464,7 +450,7 @@ impl MemoryCall {
 
     fn store(&self, ctx: &ToolContext) -> Result<Arc<MemoryStore>, ToolError> {
         match self.scope {
-            Scope::Project => open_store(ctx, self.cwd(ctx)),
+            Scope::Project => open_store(self.cwd(ctx)),
             Scope::Global => {
                 let collection = self.collection_named(ctx)?;
                 let state = StateDir::resolve().map_err(MemoryError::from)?;
@@ -483,9 +469,6 @@ impl MemoryCall {
     /// the write target, so a project never edits a collection it only
     /// reads.
     fn collection_named(&self, ctx: &ToolContext) -> Result<Collection, ToolError> {
-        if ctx.workspace_session.is_some() {
-            return Err(invalid(GLOBAL_REMOTE));
-        }
         if ctx.config.no_global_memory {
             return Err(invalid(GLOBAL_WITHHELD));
         }
@@ -579,7 +562,7 @@ impl MemoryCall {
             .filter(|content| !content.trim().is_empty());
         // Notes live outside the project, where no watch sees them change, so
         // the host learns of the change from the result.
-        let changed = file.map(|file| file.to_string_lossy().into_owned());
+        let changed = Some(file.to_string_lossy().into_owned());
         match note {
             Some(note) => ToolExecResult::from(Ok(ToolOutput::Markdown(note.into())))
                 .with_model_output(Some(receipt)),
@@ -588,7 +571,7 @@ impl MemoryCall {
         .with_written_path(changed)
     }
 
-    /// What the call acts on, as its header and a remote permission name it.
+    /// What the call acts on, as its header names it.
     fn subject(&self) -> Option<String> {
         match self.command {
             Command::View => None,
@@ -602,28 +585,6 @@ impl MemoryCall {
     fn note_file(&self, dir: &Path) -> Option<PathBuf> {
         let path = self.path.as_deref().filter(|_| self.command.names_note())?;
         Some(dir.join(note_name(path).ok()?))
-    }
-
-    fn remote_permission_intent(&self) -> PermissionIntent {
-        let scope = format!(
-            "local-memory:{}:{}",
-            self.command.as_str(),
-            self.subject().unwrap_or_default()
-        );
-        PermissionIntent::new(
-            PermissionScopes::single(scope.clone()),
-            vec![PermissionResource {
-                kind: PermissionResourceKind::Custom {
-                    name: LOCAL_MEMORY_RESOURCE.to_owned(),
-                },
-                value: scope,
-                access: Some(self.command.access()),
-                protected: false,
-                requires_prompt: false,
-                attributes: BTreeMap::new(),
-            }],
-            PermissionRisk::Low,
-        )
     }
 }
 
@@ -658,12 +619,8 @@ impl ToolInvocation for MemoryCall {
         ctx: &'a ToolContext,
     ) -> BoxFuture<'a, Result<Option<PermissionIntent>, ToolError>> {
         Box::pin(async move {
-            if ctx.workspace_session.is_none() {
-                self.cwd(ctx);
-                return Ok(None);
-            }
-            scoped_store(ctx)?;
-            Ok(Some(self.remote_permission_intent()))
+            self.cwd(ctx);
+            Ok(None)
         })
     }
 
@@ -677,9 +634,7 @@ impl ToolInvocation for MemoryCall {
     }
 
     fn mutation_targets(&self, ctx: &ToolContext) -> Vec<PathBuf> {
-        if ctx.workspace_session.is_some()
-            || self.command.access() == PermissionResourceAccess::Read
-        {
+        if self.command.access() == PermissionResourceAccess::Read {
             return Vec::new();
         }
         self.notes_dir(ctx)
@@ -731,26 +686,12 @@ fn judge(ctx: &ToolContext) -> Option<Judge> {
     })
 }
 
-/// The notes the memory tool reads under `ctx`: the local project's at `cwd`,
-/// or a remote session's, which the document store keeps on this machine.
-pub(crate) fn open_store(ctx: &ToolContext, cwd: &Path) -> Result<Arc<MemoryStore>, ToolError> {
-    Ok(match ctx.workspace_session {
-        Some(_) => MemoryStore::for_documents(scoped_store(ctx)?)?,
-        None => MemoryStore::for_cwd(&StateDir::resolve().map_err(MemoryError::from)?, cwd)?,
-    })
-}
-
-fn scoped_store(ctx: &ToolContext) -> Result<&Arc<LocalDocumentStore>, ToolError> {
-    let workspace = ctx
-        .workspace_session
-        .as_ref()
-        .ok_or("remote memory requires a remote workspace session")?;
-    let store = ctx
-        .local_documents
-        .as_ref()
-        .ok_or("local document store is unavailable")?;
-    store.validate_binding(workspace.binding())?;
-    Ok(store)
+/// The notes the memory tool reads: the project's at `cwd`.
+pub(crate) fn open_store(cwd: &Path) -> Result<Arc<MemoryStore>, ToolError> {
+    Ok(MemoryStore::for_cwd(
+        &StateDir::resolve().map_err(MemoryError::from)?,
+        cwd,
+    )?)
 }
 
 fn entry_origin(ctx: &ToolContext) -> EntryOrigin {
@@ -863,8 +804,8 @@ fn entry(store: &MemoryStore, seq: u64, caller: &Caller) -> Result<MemoryOutput,
     }
     let notice = status_notice(&entry.meta, status);
     Ok(MemoryOutput::Notes {
-        directory: directory(store),
-        notes: Vec::from([memory_note(store, &entry.meta.name, entry.body)?]),
+        directory: Some(directory(store)),
+        notes: Vec::from([memory_note(store, &entry.meta.name, entry.body)]),
         notices: Vec::from([notice]),
     })
 }
@@ -916,7 +857,7 @@ async fn search(
         .into_iter()
         .map(|hit| MemoryHit {
             seq: hit.seq,
-            path: local_file(store, &hit.name).map(|file| file.to_string_lossy().into_owned()),
+            path: Some(local_file(store, &hit.name).to_string_lossy().into_owned()),
             name: hit.name,
             heading: hit.heading,
             line: hit.line,
@@ -999,8 +940,8 @@ fn read(store: &MemoryStore, path: &str, caller: &Caller) -> Result<MemoryOutput
         .ok_or_else(|| missing(&name))?;
     caller.read(store, &name);
     Ok(MemoryOutput::Notes {
-        directory: directory(store),
-        notes: Vec::from([memory_note(store, &name, entry.body)?]),
+        directory: Some(directory(store)),
+        notes: Vec::from([memory_note(store, &name, entry.body)]),
         notices: Vec::new(),
     })
 }
@@ -1105,42 +1046,26 @@ fn not_found(error: &MemoryError) -> bool {
     )
 }
 
-/// The notes directory, which a reader can edit notes in. A remote session's
-/// notes have no path to name.
-fn directory(store: &MemoryStore) -> Option<String> {
-    store.source().dir().map(|dir| dir.display().to_string())
+/// The notes directory, which a reader can edit notes in.
+fn directory(store: &MemoryStore) -> String {
+    store.source().dir().display().to_string()
 }
 
-fn local_file(store: &MemoryStore, name: &str) -> Option<PathBuf> {
-    store.source().dir().map(|dir| dir.join(name))
+fn local_file(store: &MemoryStore, name: &str) -> PathBuf {
+    store.source().dir().join(name)
 }
 
-/// A note as the card and the model both read it. A note on this host is
-/// named by its file; a remote one by its reference and the revision of the
-/// text shown, since it has no path on this host.
-fn memory_note(store: &MemoryStore, name: &str, body: String) -> Result<MemoryNote, ToolError> {
-    let origin = match store.source() {
-        Source::Local(dir) => MemoryOrigin::File {
-            path: dir.join(name).to_string_lossy().into_owned(),
-        },
-        Source::Anchored(dir) => MemoryOrigin::File {
-            path: dir.path().join(name).to_string_lossy().into_owned(),
-        },
-        Source::Documents(documents) => MemoryOrigin::Document {
-            reference: documents
-                .memory_reference(documents.project_key(), name)?
-                .as_str()
-                .to_owned(),
-            revision: hex_encode(&body_hash(&body)),
-        },
-    };
-    Ok(MemoryNote {
+/// A note as the card and the model both read it, named by its file.
+fn memory_note(store: &MemoryStore, name: &str, body: String) -> MemoryNote {
+    MemoryNote {
         name: name.to_owned(),
         tokens: estimate_tokens(&body),
         tags: Vec::new(),
-        origin,
+        origin: MemoryOrigin::File {
+            path: local_file(store, name).to_string_lossy().into_owned(),
+        },
         body,
-    })
+    }
 }
 
 fn memory_line(part: &Part, text: &str, pending: bool) -> MemoryLine {
@@ -1175,9 +1100,6 @@ fn missing(name: &str) -> ToolError {
 
 impl From<MemoryError> for ToolError {
     fn from(error: MemoryError) -> Self {
-        if let MemoryError::Documents(error) = error {
-            return error.into();
-        }
         let failure = match &error {
             MemoryError::InvalidName { .. }
             | MemoryError::TooLarge { .. }
@@ -1187,10 +1109,9 @@ impl From<MemoryError> for ToolError {
             MemoryError::Io(error) | MemoryError::Journal(MemoryJournalError::Io(error)) => {
                 ToolFailure::from(error)
             }
-            MemoryError::State(_)
-            | MemoryError::Journal(_)
-            | MemoryError::Documents(_)
-            | MemoryError::Unavailable(_) => ToolFailure::Other,
+            MemoryError::State(_) | MemoryError::Journal(_) | MemoryError::Unavailable(_) => {
+                ToolFailure::Other
+            }
         };
         Self::new(failure, error.to_string())
     }
@@ -1201,10 +1122,8 @@ mod tests {
     use std::fs;
     use std::sync::atomic::Ordering;
 
+    use caudra_config::FeatureFlags;
     use caudra_config::decisions::FeatureMode;
-    use caudra_config::{
-        DefaultEffect, Effect, FeatureFlags, PermissionRule, PermissionsConfig, ToolKey,
-    };
     use caudra_storage::decision_log::DecisionEffect;
     use caudra_storage::history_search::{HistoryRef, HistoryStream};
     use caudra_storage::id::{ItemId, SessionRef};
@@ -1213,21 +1132,19 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
-    use crate::agent::tool_dispatch::{self, Emit};
     use crate::decisions::{DecisionNote, ENGINE_UNREACHABLE, NoteAnchor, NoteOutcome};
     use crate::memory::relevance::tests::{
         NoteEngine, RELATED, RELEVANT, assert_effects, note_judge,
     };
-    use crate::memory::store::{NAME_NOT_MARKDOWN, NAME_TRAVERSAL};
+    use crate::memory::store::{NAME_TRAVERSAL, Source};
     use crate::memory::tree::{NODE, PENDING, VIEW, ZoomError};
-    use crate::permissions::{
-        PERMISSION_DENIED_PREFIX, PermissionExecutorKind, PermissionManager, PermissionSubject,
-    };
+    use crate::permissions::{PermissionExecutorKind, PermissionSubject};
+    use crate::tools::MEMORY_TOOL_NAME;
     use crate::tools::TEST_ROOT;
     use crate::tools::native::OWNER;
-    use crate::tools::native::tests::{tempdir, workspace_for_principal};
+    use crate::tools::native::tests::tempdir;
+    use crate::tools::registry::ToolRegistry;
     use crate::tools::test_support::stub_ctx;
-    use crate::tools::{MEMORY_TOOL_NAME, PLAN_WRITE_RESTRICTED};
     use crate::types::MEMORY_DIRECTORY_LABEL;
     use crate::{AgentEvent, AgentMode, CancelToken, EventSender};
 
@@ -1240,9 +1157,6 @@ mod tests {
     const BODY: &str = "# Alpha\nfirst body";
     const EDITED: &str = "# Alpha\nedited body";
     const NOTE_BODY: &str = "# Session picker\n\nThe picker merges **two** sources.";
-    const NOTE_PATH: &str = "note.md";
-    const NOTE_CONTENT: &str = "retained memory";
-    const WRONG_OWNER: &str = "local document does not belong to this project or session";
     const FOUND_MSG: &str = "a reading command answers with what a card draws";
     const BODY_MSG: &str = "the reader sees the note, the model sees the receipt";
     const CHANGED_NOTE_MSG: &str = "a local change names its note, and nothing else names one";
@@ -1516,7 +1430,7 @@ mod tests {
         assert!(read[0].tags.is_empty());
         assert_eq!(
             read[0].origin.path(),
-            Some(notes.dir.join(NOTE).to_string_lossy().as_ref())
+            notes.dir.join(NOTE).to_string_lossy()
         );
         assert_eq!(directory, Some(notes.dir.display().to_string()));
     }
@@ -2338,15 +2252,13 @@ mod tests {
         for tool in POLICY_TOOLS {
             assert!(
                 rules.iter().any(|rule| {
-                    matches!(&rule.tool, caudra_config::ToolKey::Native(name) if &**name == *tool)
+                    matches!(&rule.tool, ToolKey::Native(name) if &**name == *tool)
                 }),
                 "no rule for {tool}"
             );
         }
         assert!(
-            rules
-                .iter()
-                .all(|rule| rule.effect == caudra_config::Effect::Allow),
+            rules.iter().all(|rule| rule.effect == Effect::Allow),
             "memory rules only ever grant"
         );
         assert!(
@@ -2379,268 +2291,13 @@ mod tests {
         );
     }
 
-    fn remote_context() -> (TempDir, ToolContext) {
-        let root = tempdir();
-        let workspace = workspace_for_principal("principal");
-        let store = Arc::new(LocalDocumentStore::remote(
-            StateDir::from_path(root.path().join("state")),
-            workspace.binding(),
-        ));
-        let mut ctx = stub_ctx(&AgentMode::Build);
-        ctx.workspace_session = Some(workspace);
-        ctx.local_documents = Some(store);
-        crate::tools::native::register_remote(&ctx.registry, &[], FeatureFlags::all()).unwrap();
-        (root, ctx)
-    }
-
-    async fn dispatch(ctx: &ToolContext, input: &Value) -> crate::types::ToolDoneEvent {
-        tool_dispatch::run(
-            &ctx.registry,
-            None,
-            input["command"].as_str().unwrap_or_default().into(),
-            MEMORY_TOOL_NAME,
-            input,
-            ctx,
-            Emit::Silent,
-        )
-        .await
-    }
-
-    /// One input every command can run with, so a test can cover them all.
-    fn any_command(command: &str) -> Value {
-        json!({
-            "command": command,
-            "path": NOTE_PATH,
-            "content": "overwrite",
-            "query": NOTE_CONTENT,
-            "id": 0,
-            "n": 1,
-        })
-    }
-
-    #[test_case("view")]
-    #[test_case("zoom")]
-    #[test_case("search")]
-    #[test_case("read")]
-    #[test_case("write")]
-    #[test_case("delete")]
-    fn remote_commands_reject_a_store_from_another_principal(command: &str) {
-        smol::block_on(async {
-            let (_root, mut ctx) = remote_context();
-            let store = Arc::clone(ctx.local_documents.as_ref().unwrap());
-            store
-                .write_memory(store.project_key(), NOTE_PATH, NOTE_CONTENT)
-                .unwrap();
-            ctx.workspace_session = Some(workspace_for_principal("other"));
-
-            let done = dispatch(&ctx, &any_command(command)).await;
-
-            assert!(done.is_error);
-            assert_eq!(done.output.as_text(), WRONG_OWNER);
-            assert_eq!(
-                store.list_memories(store.project_key()).unwrap()[0].content,
-                NOTE_CONTENT
-            );
-        });
-    }
-
-    #[test]
-    fn remote_commands_work_by_name_and_expose_no_host_path() {
-        smol::block_on(async {
-            let (root, ctx) = remote_context();
-            let store = ctx.local_documents.as_ref().unwrap();
-            for input in [
-                json!({ "command": "write", "path": NOTE_PATH, "content": NOTE_CONTENT }),
-                json!({ "command": "view" }),
-                json!({ "command": "search", "query": NOTE_CONTENT }),
-                zoom_input(0, 1),
-                json!({ "command": "read", "path": NOTE_PATH }),
-                json!({ "command": "delete", "path": NOTE_PATH }),
-            ] {
-                let done = dispatch(&ctx, &input).await;
-
-                assert!(!done.is_error, "{}", done.output.as_text());
-                assert!(done.written_paths().next().is_none());
-                let reads = !matches!(input["command"].as_str(), Some("write" | "delete"));
-                for text in [done.output.as_text(), done.composed_model_output()] {
-                    assert!(!text.contains(root.path().to_str().unwrap()), "{text}");
-                    assert!(!reads || text.contains(NOTE_CONTENT), "{text}");
-                }
-            }
-            assert!(store.list_memories(store.project_key()).unwrap().is_empty());
-        });
-    }
-
-    #[test]
-    fn a_remote_note_is_named_by_its_reference() {
-        smol::block_on(async {
-            let (_root, ctx) = remote_context();
-            let store = ctx.local_documents.as_ref().unwrap();
-            let reference = store
-                .write_memory(store.project_key(), NOTE_PATH, NOTE_CONTENT)
-                .unwrap();
-
-            let done = dispatch(&ctx, &json!({ "command": "read", "path": NOTE_PATH })).await;
-
-            let ToolOutput::Memory(MemoryOutput::Notes {
-                notes, directory, ..
-            }) = &done.output
-            else {
-                panic!("{FOUND_MSG}");
-            };
-            assert_eq!(*directory, None);
-            assert_eq!(
-                notes[0].origin.path(),
-                None,
-                "a remote note has no host path"
-            );
-            assert!(done.composed_model_output().contains(reference.as_str()));
-        });
-    }
-
-    #[test]
-    fn a_remote_note_must_be_markdown() {
-        smol::block_on(async {
-            let (_root, ctx) = remote_context();
-
-            let done = dispatch(
-                &ctx,
-                &json!({ "command": "write", "path": "note", "content": NOTE_CONTENT }),
-            )
-            .await;
-
-            assert!(done.is_error);
-            assert!(
-                done.output.as_text().contains(NAME_NOT_MARKDOWN),
-                "{}",
-                done.output.as_text()
-            );
-        });
-    }
-
-    #[test_case("write")]
-    #[test_case("delete")]
-    fn remote_memory_mutation_is_not_an_active_plan_write(command: &str) {
-        smol::block_on(async {
-            let (_root, mut ctx) = remote_context();
-            let store = Arc::clone(ctx.local_documents.as_ref().unwrap());
-            store
-                .write_memory(store.project_key(), NOTE_PATH, NOTE_CONTENT)
-                .unwrap();
-            let session = SessionRef::generate();
-            let plan = store
-                .create_plan(store.project_key(), session.as_str())
-                .unwrap();
-            ctx.mode = AgentMode::RemotePlan(plan);
-            ctx.session_id = Some(session);
-
-            let done = dispatch(&ctx, &any_command(command)).await;
-
-            assert!(done.is_error);
-            assert_eq!(done.output.as_text(), PLAN_WRITE_RESTRICTED);
-            assert_eq!(
-                store.list_memories(store.project_key()).unwrap()[0].content,
-                NOTE_CONTENT
-            );
-        });
-    }
-
-    /// Reading remote notes needs no answer whatever the default, as reading
-    /// local ones already doesn't. Changing a note still waits for one, and a
-    /// rule that names the tool still governs every command.
-    #[test_case(DefaultEffect::Prompt, None; "default_prompt")]
-    #[test_case(DefaultEffect::Deny, None; "default_deny")]
-    #[test_case(DefaultEffect::Allow, Some(Effect::Deny); "explicit_deny")]
-    #[test_case(DefaultEffect::Allow, Some(Effect::Ask); "explicit_ask")]
-    fn remote_memory_reads_ask_only_when_a_rule_does(
-        default: DefaultEffect,
-        effect: Option<Effect>,
-    ) {
-        smol::block_on(async {
-            let (root, mut ctx) = remote_context();
-            ctx.permissions = Arc::new(PermissionManager::new_nonpersistent(
-                PermissionsConfig {
-                    default,
-                    rules: effect
-                        .into_iter()
-                        .map(|effect| PermissionRule {
-                            tool: ToolKey::native(MEMORY_TOOL_NAME),
-                            scope: None,
-                            effect,
-                        })
-                        .collect(),
-                    ..Default::default()
-                },
-                root.path().to_path_buf(),
-                Arc::default(),
-            ));
-            let store = Arc::clone(ctx.local_documents.as_ref().unwrap());
-            store
-                .write_memory(store.project_key(), NOTE_PATH, NOTE_CONTENT)
-                .unwrap();
-            for command in COMMANDS {
-                let done = dispatch(&ctx, &any_command(command)).await;
-                let reads =
-                    call(any_command(command)).command.access() == PermissionResourceAccess::Read;
-                if reads && effect.is_none() {
-                    assert!(!done.is_error, "{command}: {}", done.output.as_text());
-                } else {
-                    assert!(
-                        done.output.as_text().starts_with(PERMISSION_DENIED_PREFIX),
-                        "{command}: {}",
-                        done.output.as_text()
-                    );
-                }
-            }
-            assert_eq!(
-                store.list_memories(store.project_key()).unwrap()[0].content,
-                NOTE_CONTENT
-            );
-        });
-    }
-
-    #[test_case("view", "", PermissionResourceAccess::Read ; "view_reads")]
-    #[test_case("zoom", "0+1", PermissionResourceAccess::Read ; "zoom_reads")]
-    #[test_case("search", NOTE_CONTENT, PermissionResourceAccess::Read ; "search_reads")]
-    #[test_case("read", NOTE_PATH, PermissionResourceAccess::Read ; "read_reads")]
-    #[test_case("write", NOTE_PATH, PermissionResourceAccess::Write ; "write_writes")]
-    #[test_case("delete", NOTE_PATH, PermissionResourceAccess::Write ; "delete_writes")]
-    fn remote_memory_permission_intent_uses_an_opaque_resource(
-        command: &str,
-        subject: &str,
-        access: PermissionResourceAccess,
-    ) {
-        let state = tempdir();
-
-        let intent = call_at(any_command(command), state.path()).remote_permission_intent();
-
-        assert_eq!(intent.resources.len(), 1);
-        assert_eq!(
-            intent.resources[0].kind,
-            PermissionResourceKind::Custom {
-                name: LOCAL_MEMORY_RESOURCE.to_owned()
-            }
-        );
-        assert_eq!(
-            intent.resources[0].value,
-            format!("local-memory:{command}:{subject}")
-        );
-        assert_eq!(intent.resources[0].access, Some(access));
-        assert!(
-            !intent.resources[0]
-                .value
-                .contains(state.path().to_str().unwrap())
-        );
-    }
-
     #[test]
     fn permission_contract_is_the_registered_native_identity() {
-        let (_root, ctx) = remote_context();
-        let registered = ctx.registry.get(MEMORY_TOOL_NAME).unwrap();
+        let registry = ToolRegistry::new();
+        crate::tools::native::register(&registry, FeatureFlags::all()).unwrap();
+        let registered = registry.get(MEMORY_TOOL_NAME).unwrap();
         assert_eq!(
-            registered
-                .source
-                .permission_identity(MEMORY_TOOL_NAME, None),
+            registered.source.permission_identity(MEMORY_TOOL_NAME),
             Some((
                 PermissionSubject::Native {
                     owner: OWNER.into(),

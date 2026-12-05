@@ -305,7 +305,7 @@ pub(crate) fn builtin_modules(ctx: &ToolContext) -> Vec<Arc<dyn HostModule>> {
         Arc::new(ToolModule::browser(ctx)),
     ];
     if ctx.config.builtin_skills.pstack {
-        modules.push(Arc::new(PstackModule::for_session(ctx)));
+        modules.push(Arc::new(PstackModule));
     }
     modules
 }

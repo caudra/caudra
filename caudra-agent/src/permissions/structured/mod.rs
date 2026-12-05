@@ -21,8 +21,7 @@ pub use caudra_storage::permission_state::{
     PermissionArgumentConstraint, PermissionCapabilityFamily, PermissionExecutorKind,
     PermissionLifetime, PermissionResourceAccess, PermissionResourceConstraint,
     PermissionResourceKind, PermissionResourceSelector, PermissionRuleRecord, PermissionSubject,
-    RemotePermissionIdentity, SelectedPermissionArgument, StructuredPermissionEffect,
-    StructuredPermissionRule,
+    SelectedPermissionArgument, StructuredPermissionEffect, StructuredPermissionRule,
 };
 
 mod arguments;
@@ -50,7 +49,7 @@ pub use matching::{
 };
 use matching::{
     filesystem_subtree_digest, is_filesystem_browse_subject, is_filesystem_read_access,
-    is_filesystem_read_kind, is_filesystem_read_subject, normalized_filesystem_path, remote_scope,
+    is_filesystem_read_kind, is_filesystem_read_subject, normalized_filesystem_path,
     resource_value_digest, strict_http_url, url_origin_digest, url_subtree_digest,
     url_subtree_roots,
 };
@@ -82,8 +81,8 @@ pub use resources::filesystem_permission_resource;
 use resources::filesystem_resource_flags;
 use resources::{
     GIT_METADATA_DIR, attribute_kind, exact_resource_constraints, legacy_authority_profile,
-    mcp_tool_resource, pinned_digest, remote_resource_identity, resource_constraint, resources_for,
-    reusable_remote_resource_constraint, risk_for, subject_and_executor,
+    mcp_tool_resource, pinned_digest, resource_constraint, resources_for, risk_for,
+    subject_and_executor,
 };
 
 const NATIVE_OWNER: &str = "caudra";
@@ -137,7 +136,6 @@ pub enum PermissionAuthorityProfile {
     Url,
     Query,
     Shell,
-    RemoteResource,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PermissionResource {
@@ -473,7 +471,7 @@ impl PermissionRequest {
     }
 
     /// The exact targets and access modes a small text surface can represent. Unknown resource
-    /// kinds need their own rendering, notably the authority and host of remote resources.
+    /// kinds need their own rendering.
     /// `safe_block` checks the text the surface shows as a block: input string values, scopes
     /// and command targets.
     fn preview_targets(&self, safe_block: fn(&str) -> bool) -> Option<Vec<Value>> {

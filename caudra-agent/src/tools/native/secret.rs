@@ -37,8 +37,6 @@ pub const TOOL_USAGE: &str = "- When a command needs a token, API key or passwor
 
 pub const NO_VAULT: &str =
     "request_secret needs a session to keep the secret in, and this run has none";
-pub const NOT_LOCAL: &str = "secrets reach only shell commands that run on this machine, and \
-this session's shell runs on a remote Workcell";
 pub const NO_UI: &str =
     "request_secret needs an interactive front end to show its card, and this session has none";
 pub const CANCELLED: &str = "cancelled";
@@ -149,14 +147,9 @@ impl SecretRequest {
     }
 }
 
-/// The session's vault, when this context's shell commands can receive a secret from it. A
-/// remote Workcell carries a workspace session and names the host directory apart.
+/// The session's vault, when this context's shell commands can receive a secret from it.
 pub fn local_vault(ctx: &ToolContext) -> Result<&SessionSecrets, &'static str> {
-    let secrets = ctx.secrets.as_ref().ok_or(NO_VAULT)?;
-    match ctx.workspace_session.is_some() || ctx.host_cwd.is_some() {
-        true => Err(NOT_LOCAL),
-        false => Ok(secrets),
-    }
+    ctx.secrets.as_ref().ok_or(NO_VAULT)
 }
 
 /// What the card sends back. It crosses the answer channel once, and the tool moves the value
@@ -348,7 +341,6 @@ mod tests {
     use crate::permissions::PermissionManager;
     use crate::secrets::SecretVaults;
     use crate::secrets::scope::remembered_reference;
-    use crate::tools::native::tests::workspace_for_principal;
     use crate::tools::test_support::stub_ctx_with_permissions;
     use crate::types::QUESTION_DISMISSED_REPLY;
     use crate::{AgentMode, Envelope, EventSender};
@@ -582,23 +574,15 @@ mod tests {
     }
 
     enum Gap {
-        Remote,
-        HostDirectory,
         NoFrontEnd,
         NoSession,
     }
 
-    #[test_case(Gap::Remote, NOT_LOCAL ; "remote_workcell")]
-    #[test_case(Gap::HostDirectory, NOT_LOCAL ; "host_directory_apart")]
     #[test_case(Gap::NoFrontEnd, NO_UI ; "headless")]
     #[test_case(Gap::NoSession, NO_VAULT ; "no_session")]
-    fn a_card_that_cannot_reach_a_local_shell_is_refused_unasked(gap: Gap, expected: &str) {
+    fn a_card_without_a_front_end_or_a_vault_is_refused_unasked(gap: Gap, expected: &str) {
         let mut asked = Asked::new();
         match gap {
-            Gap::Remote => {
-                asked.ctx.workspace_session = Some(workspace_for_principal(PARENT_CALL));
-            }
-            Gap::HostDirectory => asked.ctx.host_cwd = Some(PathBuf::from(CWD)),
             Gap::NoFrontEnd => asked.ctx.answers = None,
             Gap::NoSession => asked.ctx.secrets = None,
         }

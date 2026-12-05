@@ -66,10 +66,9 @@ pub use history::{
 };
 pub(crate) use instructions::{INSTRUCTION_FILES, LOCAL_INSTRUCTION_FILE};
 pub use instructions::{
-    InstructionBaseline, InstructionOrigin, InstructionScope, InstructionSource, Instructions,
-    LoadedInstructions, build_system_prompt, environment_block, find_remote_nested_instructions,
-    find_subdirectory_instructions, is_instruction_file, load_instruction_text, load_instructions,
-    load_remote_instructions,
+    InstructionBaseline, InstructionScope, Instructions, LoadedInstructions, build_system_prompt,
+    environment_block, find_subdirectory_instructions, is_instruction_file, load_instruction_text,
+    load_instructions,
 };
 pub use live_switch::{ConversationControl, LiveSwitch, SettingsChange};
 pub use provider_projection::{ProjectedHistory, project_for_inspection, project_request};

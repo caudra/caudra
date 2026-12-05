@@ -152,7 +152,6 @@ fn shell_record(execution_id: &str, state: ShellExecutionState) -> ShellExecutio
         command: COMMAND.into(),
         command_truncated: false,
         workdir: ".".into(),
-        remote: Some(false),
         timeout_ms: None,
         created_at_ms: 1,
         finished_at_ms: None,

@@ -193,14 +193,6 @@ pub(crate) async fn sidecar_notes(ctx: &ToolContext, path: &str) -> Option<Strin
     describe_sidecar(&text, original)
 }
 
-/// The notes in a sidecar that a read on another host showed whole as `text`,
-/// worded without checking the file they are on, which only that host reaches.
-pub(crate) fn shown_sidecar_notes(path: &str, text: &str) -> Option<String> {
-    is_sidecar(path)
-        .then(|| describe_sidecar(text, Original::Unchecked))
-        .flatten()
-}
-
 /// The text of the file at the absolute `path`, opened without following a
 /// link or waiting on a FIFO, or `None` past [`MAX_FILE_BYTES`].
 fn whole_text(path: &Path) -> Option<String> {
