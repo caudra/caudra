@@ -134,6 +134,7 @@ test.each<[string, string, "tracked" | "untracked" | "conflicts" | "truncated" |
   const workbench = { documents: { [PATH]: file }, status, batch: { sequence: 0, paths: new Set(), git: false, all: false }, update: () => undefined }
   publishWorkbench(KEY, { worktree: {}, client, workbench } as unknown as HostedWorkbench)
   await mountFile(store)
+  await settled(() => document.querySelector(marked ? ".cm-change-marker" : ".cm-editor"))
   expect(document.querySelector(".cm-change-marker") !== null).toBe(marked)
   expect(diff.mock.calls.length).toBe(kind === "untracked" || kind === "conflicts" || kind === "truncated" ? 0 : 1)
 })

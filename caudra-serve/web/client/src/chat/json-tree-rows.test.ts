@@ -68,8 +68,6 @@ test("a container reads open, closed with an ellipsis, or empty", () => {
 })
 
 test("a value JSON cannot write formats to nothing rather than throwing", () => {
-  const cyclic: Record<string, unknown> = {}
-  cyclic.self = cyclic
-  expect(formatted(cyclic)).toBeUndefined()
+  expect(formatted(1n)).toBeUndefined()
   expect(formatted({ a: 1 })).toBe('{\n  "a": 1\n}')
 })
