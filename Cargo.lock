@@ -1243,6 +1243,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "caudra-apps"
+version = "0.2.0-preview.17"
+dependencies = [
+ "caudra-storage",
+ "jsonschema",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "smol",
+ "tempfile",
+ "test-case",
+ "thiserror 2.0.21",
+ "url",
+ "workcell-js-runtime",
+ "workcell-snapshot-store",
+ "workcell-syntax-runtime",
+ "workspace-hack",
+]
+
+[[package]]
 name = "caudra-automation"
 version = "0.2.0-preview.17"
 dependencies = [
@@ -12929,6 +12950,7 @@ dependencies = [
  "futures-io",
  "futures-sink",
  "futures-util",
+ "getrandom 0.3.4",
  "getrandom 0.4.3",
  "gix-error",
  "half",
@@ -12956,6 +12978,7 @@ dependencies = [
  "memchr",
  "miniz_oxide 0.8.9",
  "mio",
+ "num",
  "num-bigint",
  "num-integer",
  "num-traits",

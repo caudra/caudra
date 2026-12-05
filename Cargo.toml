@@ -103,6 +103,7 @@ default-members = ["."]
 members = [
   "caudra-acp",
   "caudra-agent",
+  "caudra-apps",
   "caudra-automation",
   "caudra-browser",
   "caudra-code-intel",

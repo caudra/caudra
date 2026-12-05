@@ -1,0 +1,365 @@
+//! What an embedder provides to run an app's tools: the clock, secret values and HTTP. The
+//! engine checks every request against the app's `meta.uses` before asking the host, injects
+//! secrets into headers itself, and hides their values in all the tool sees, so the guest, its
+//! result, its logs, its effects and the run ledger never hold one.
+
+use std::cmp::Reverse;
+use std::fmt;
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use url::Url;
+use workcell_js_runtime::StopHandle;
+
+/// The longest a request may take, and the default.
+pub const MAX_HTTP_TIMEOUT: Duration = Duration::from_secs(30);
+/// The host reads at most this many body bytes; past them the body is cut.
+pub const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
+pub const MAX_REQUEST_BODY_BYTES: usize = 1024 * 1024;
+const REDACTED_OPEN: &str = "[secret:";
+const REDACTED_CLOSE: &str = "]";
+
+/// Serves the tool calls of apps. Calls arrive one at a time on the thread running the call.
+pub trait AppHost: Send + Sync {
+    /// Unix milliseconds.
+    fn now_ms(&self) -> u64;
+
+    /// The value of the secret `name`, which the app declared in `meta.uses.secrets`.
+    fn secret(&self, name: &str) -> Result<Secret, HostFailure>;
+
+    /// Sends `request` once, without retries, within its timeout. The host applies its own
+    /// network policy, such as refusing private addresses, as [`FailureKind::Refused`].
+    fn send(&self, request: OutboundRequest) -> Result<HttpAnswer, HostFailure>;
+
+    /// Receives the running call's stop handle; stopping it ends the call as cancelled.
+    fn watch(&self, _stop: StopHandle) {}
+}
+
+/// A secret value. It never prints and never serializes.
+pub struct Secret(String);
+
+impl Secret {
+    pub fn new(value: impl Into<String>) -> Self {
+        Self(value.into())
+    }
+
+    pub(crate) fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for Secret {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("Secret(..)")
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum Method {
+    Get,
+    Head,
+    Post,
+    Put,
+    Patch,
+    Delete,
+}
+
+impl Method {
+    /// GET and HEAD, the methods a read-only tool may send.
+    pub const fn is_safe(self) -> bool {
+        matches!(self, Self::Get | Self::Head)
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Get => "GET",
+            Self::Head => "HEAD",
+            Self::Post => "POST",
+            Self::Put => "PUT",
+            Self::Patch => "PATCH",
+            Self::Delete => "DELETE",
+        }
+    }
+}
+
+/// A checked request with its secrets in place. Nothing may log or store it.
+pub struct OutboundRequest {
+    pub method: Method,
+    /// With the tool's query appended.
+    pub url: Url,
+    /// In sending order, secret values included.
+    pub headers: Vec<(String, String)>,
+    pub body: Option<Vec<u8>>,
+    /// The tool's timeout, cut to what the call's wall time has left.
+    pub timeout: Duration,
+    /// Past this many body bytes, the host cuts the body and sets [`HttpAnswer::truncated`].
+    pub max_response_bytes: usize,
+}
+
+/// What the server answered, whatever the status.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HttpAnswer {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+    pub truncated: bool,
+}
+
+/// A host call that failed. The tool may catch it as an error with this kind.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, thiserror::Error)]
+#[error("{message}")]
+pub struct HostFailure {
+    pub kind: FailureKind,
+    pub message: String,
+}
+
+impl HostFailure {
+    pub fn new(kind: FailureKind, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            message: message.into(),
+        }
+    }
+}
+
+/// The kinds of error a tool may catch, as its `error.kind`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FailureKind {
+    InvalidArgument,
+    /// A state write's expectation does not hold.
+    Conflict,
+    Timeout,
+    /// Connecting, sending or reading failed.
+    Transport,
+    /// Policy refused the request, or a secret is unset.
+    Refused,
+    Unavailable,
+}
+
+/// What a draft's host answers for any secret: a trial runs code no one approved to send one.
+pub const TRIAL_SECRET: &str =
+    "secrets are not available to apps.try; test with fixtures in tests/*.json or publish the app";
+
+/// The host of a draft's trial: the clock and HTTP of the host it wraps, and no secrets.
+pub(crate) struct WithoutSecrets<'a>(pub(crate) &'a dyn AppHost);
+
+impl AppHost for WithoutSecrets<'_> {
+    fn now_ms(&self) -> u64 {
+        self.0.now_ms()
+    }
+
+    fn secret(&self, _name: &str) -> Result<Secret, HostFailure> {
+        Err(HostFailure::new(FailureKind::Refused, TRIAL_SECRET))
+    }
+
+    fn send(&self, request: OutboundRequest) -> Result<HttpAnswer, HostFailure> {
+        self.0.send(request)
+    }
+
+    fn watch(&self, stop: StopHandle) {
+        self.0.watch(stop);
+    }
+}
+
+/// One secret as the redactor looks for it.
+struct Hidden {
+    placeholder: String,
+    /// The value and its JSON-escaped spelling when that differs, longest first.
+    forms: Vec<String>,
+    /// The value read as a JSON number, when it is one.
+    number: Option<f64>,
+}
+
+/// Replaces the values of every secret a call resolved, wherever its tool or its record could
+/// see them. One redactor serves the whole call, so a response hides a secret an earlier
+/// request sent too.
+#[derive(Default)]
+pub(crate) struct Redactor {
+    hidden: Vec<Hidden>,
+}
+
+impl Redactor {
+    pub(crate) fn add(&mut self, name: &str, secret: &Secret) {
+        let value = secret.expose();
+        if value.is_empty()
+            || self
+                .hidden
+                .iter()
+                .any(|hidden| hidden.forms.iter().any(|form| form == value))
+        {
+            return;
+        }
+        let escaped = serde_json::to_string(value).unwrap_or_default();
+        let escaped = escaped
+            .strip_prefix('"')
+            .and_then(|escaped| escaped.strip_suffix('"'))
+            .unwrap_or(value);
+        let mut forms = vec![value.to_owned()];
+        if escaped != value {
+            forms.push(escaped.to_owned());
+        }
+        forms.sort_by_key(|form| Reverse(form.len()));
+        self.hidden.push(Hidden {
+            placeholder: format!("{REDACTED_OPEN}{name}{REDACTED_CLOSE}"),
+            forms,
+            number: serde_json::from_str::<serde_json::Number>(value)
+                .ok()
+                .and_then(|number| number.as_f64()),
+        });
+        self.hidden
+            .sort_by_key(|hidden| Reverse(hidden.forms[0].len()));
+    }
+
+    /// The longest spelling of any secret, in bytes.
+    pub(crate) fn longest(&self) -> usize {
+        self.hidden
+            .iter()
+            .flat_map(|hidden| hidden.forms.iter().map(String::len))
+            .max()
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn text(&self, text: &str) -> String {
+        self.hidden.iter().fold(text.to_owned(), |text, hidden| {
+            hidden.forms.iter().fold(text, |text, form| {
+                text.replace(form.as_str(), &hidden.placeholder)
+            })
+        })
+    }
+
+    /// `text`, already lower-cased, with every lower-cased spelling of a secret replaced.
+    pub(crate) fn lowered(&self, text: &str) -> String {
+        self.hidden.iter().fold(text.to_owned(), |text, hidden| {
+            hidden.forms.iter().fold(text, |text, form| {
+                text.replace(&form.to_ascii_lowercase(), &hidden.placeholder)
+            })
+        })
+    }
+
+    /// `text` without a last part that starts a secret, for a body cut in the middle of one.
+    pub(crate) fn without_partial_tail<'a>(&self, text: &'a str) -> &'a str {
+        let cut = self
+            .hidden
+            .iter()
+            .flat_map(|hidden| &hidden.forms)
+            .flat_map(|form| {
+                (1..form.len())
+                    .filter(|length| form.is_char_boundary(*length))
+                    .filter(|length| text.ends_with(&form[..*length]))
+                    .max()
+            })
+            .max()
+            .unwrap_or_default();
+        &text[..text.len() - cut]
+    }
+
+    /// Strings, object keys and numbers of `value`.
+    pub(crate) fn value(&self, value: Value) -> Value {
+        match value {
+            Value::String(text) => Value::String(self.text(&text)),
+            Value::Number(number) => match self
+                .hidden
+                .iter()
+                .find(|hidden| hidden.number.is_some() && hidden.number == number.as_f64())
+            {
+                Some(hidden) => Value::String(hidden.placeholder.clone()),
+                None => Value::Number(number),
+            },
+            Value::Array(items) => items.into_iter().map(|item| self.value(item)).collect(),
+            Value::Object(entries) => entries
+                .into_iter()
+                .map(|(key, item)| (self.text(&key), self.value(item)))
+                .collect::<Map<_, _>>()
+                .into(),
+            other => other,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    const NAME: &str = "API_TOKEN";
+    const VALUE: &str = "s3cr3t";
+    const QUOTED: &str = "s3\"cr\\3t";
+    const NUMERIC: &str = "4815162342";
+    const PLACEHOLDER: &str = "[secret:API_TOKEN]";
+
+    struct NoHost;
+
+    impl AppHost for NoHost {
+        fn now_ms(&self) -> u64 {
+            0
+        }
+
+        fn secret(&self, _name: &str) -> Result<Secret, HostFailure> {
+            Ok(Secret::new(VALUE))
+        }
+
+        fn send(&self, _request: OutboundRequest) -> Result<HttpAnswer, HostFailure> {
+            Err(HostFailure::new(FailureKind::Unavailable, NAME))
+        }
+    }
+
+    fn redactor(value: &str) -> Redactor {
+        let mut redactor = Redactor::default();
+        redactor.add(NAME, &Secret::new(value));
+        redactor
+    }
+
+    #[test]
+    fn redaction_replaces_values_in_text_strings_and_keys() {
+        let redactor = redactor(VALUE);
+        assert_eq!(redactor.text("Bearer s3cr3t"), "Bearer [secret:API_TOKEN]");
+        assert_eq!(
+            redactor.value(json!({ "s3cr3t": ["x s3cr3t", 1] })),
+            json!({ "[secret:API_TOKEN]": ["x [secret:API_TOKEN]", 1] })
+        );
+    }
+
+    #[test]
+    fn a_secret_is_hidden_in_its_json_escaped_spelling() {
+        let redactor = redactor(QUOTED);
+        let echoed = serde_json::to_string(&json!({ "token": QUOTED })).unwrap();
+        assert_eq!(
+            redactor.text(&echoed),
+            json!({ "token": PLACEHOLDER }).to_string()
+        );
+    }
+
+    #[test]
+    fn a_numeric_secret_is_hidden_as_a_json_number() {
+        let redactor = redactor(NUMERIC);
+        assert_eq!(
+            redactor.value(json!({ "pin": 4_815_162_342_u64, "other": 7 })),
+            json!({ "pin": PLACEHOLDER, "other": 7 })
+        );
+    }
+
+    #[test]
+    fn the_start_of_a_secret_at_the_end_of_a_cut_body_is_dropped() {
+        let redactor = redactor(VALUE);
+        assert_eq!(redactor.without_partial_tail("body s3c"), "body ");
+        assert_eq!(redactor.without_partial_tail("body"), "body");
+    }
+
+    #[test]
+    fn a_trial_host_refuses_every_secret() {
+        let failure = WithoutSecrets(&NoHost).secret(NAME).unwrap_err();
+        assert_eq!(
+            (failure.kind, failure.message.as_str()),
+            (FailureKind::Refused, TRIAL_SECRET)
+        );
+    }
+
+    #[test]
+    fn a_secret_never_prints() {
+        assert!(!format!("{:?}", Secret::new(VALUE)).contains(VALUE));
+    }
+}

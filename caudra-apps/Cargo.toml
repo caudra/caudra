@@ -1,0 +1,33 @@
+[package]
+name = "caudra-apps"
+description = "Apps: published bundles of TypeScript tools with durable state, run through one invocation service."
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+caudra-storage = { workspace = true }
+jsonschema = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+smol = { workspace = true }
+thiserror = { workspace = true }
+url = { workspace = true }
+workcell-js-runtime = { workspace = true }
+workcell-snapshot-store = { workspace = true }
+workcell-syntax-runtime = { workspace = true }
+workspace-hack.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, features = ["fs", "std"] }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+test-case = { workspace = true }
+
+[lints]
+workspace = true

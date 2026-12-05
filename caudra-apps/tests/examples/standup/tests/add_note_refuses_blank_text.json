@@ -1,0 +1,5 @@
+{
+  "tool": "add_note",
+  "input": { "text": "" },
+  "expect": { "error": "input schema", "state": { "notes/2026-01-01": null } }
+}

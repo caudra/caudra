@@ -1,0 +1,28 @@
+//! Apps: durable, agent-authored bundles of TypeScript tools that apply a user's rules in code,
+//! with durable key-value state. Chat, the web UI and triggers all call a tool through
+//! [`Apps::invoke`], so a rule lives once and is refused or applied the same way from each.
+
+pub mod bundle;
+pub mod engine;
+pub mod host;
+mod http;
+pub mod invoke;
+pub mod meta;
+mod state;
+pub mod store;
+pub mod testing;
+mod tree;
+pub mod validate;
+
+pub use bundle::{Bundle, BundleError};
+pub use engine::{AppLimits, DECLARATIONS, Effect, EngineError, ErrorKind, Program, ToolError};
+pub use host::{
+    AppHost, FailureKind, HostFailure, HttpAnswer, Method, OutboundRequest, Secret, TRIAL_SECRET,
+};
+pub use invoke::{
+    Apps, Caller, Installed, Invocation, InvokeError, MAX_RUNS_PAGE, Trial, TrialState,
+};
+pub use meta::{AppMeta, MetaError, ToolSpec, Uses, parse_app};
+pub use store::{Published, Revision, RevisionStore, StoreError};
+pub use testing::{TestResult, run_tests};
+pub use validate::{Diagnostic, Report, validate, validate_dir};
