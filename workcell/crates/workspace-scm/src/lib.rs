@@ -63,6 +63,11 @@ const GIT_VARIABLE_PREFIX: &[u8] = b"GIT_";
 /// Longer than an object id, its kind and its size on one line.
 const MAX_CAT_FILE_HEADER_BYTES: u64 = 128;
 const CAT_FILE_MISSING: &[u8] = b"missing";
+/// The refs a log request reads, and the bytes of their names in all, so a
+/// repository with a great many refs decorates its log from the first of
+/// them rather than reading every one.
+const MAX_LOG_REF_TARGETS: usize = 10_000;
+const MAX_LOG_REF_NAME_BYTES: usize = 1_024 * 1_024;
 const CONFIG_FILE_NAME: &str = "config";
 const SHALLOW_FILE_NAME: &str = "shallow";
 /// The ref a detached `HEAD` is listed as.
@@ -528,7 +533,8 @@ impl ScmGroup {
         token: &CancellationToken,
     ) -> Result<ScmLogResponse, ScmError> {
         validate_page_size(request.page_size, MAX_SCM_LOG_ENTRIES)?;
-        let _admission = self.admit(token).await?;
+        let admission = self.admit(token).await?;
+        let deadline = Instant::now() + GIT_TIMEOUT;
         let repository = self
             .repository(&request.repository_handle, &request.binding)
             .await?;
@@ -537,14 +543,15 @@ impl ScmGroup {
         let head_id = head_object_id(&repo)?;
         let head = revision_from_head(head_id.as_ref())?;
         let tracking = tracking(&repo)?;
-        let ref_targets = ref_targets(&repo, head_id)?;
+        let ref_targets = ref_targets(&repo, head_id, deadline, token)?;
         let object_hash = repo.object_hash();
         drop(repo);
         let mut objects = CatFile::spawn(
             &self.git_executable,
             repository.resource.git_dir(),
-            GIT_TIMEOUT,
+            deadline,
             token,
+            admission,
         )
         .await?;
         let response = async {
@@ -1135,71 +1142,142 @@ struct Announced {
     size: u64,
 }
 
+/// A child and the admission it runs under, which is released only once the
+/// child is reaped: by [`Admitted::reap`], or by a task of its own when this
+/// is dropped unreaped, as an aborted request drops it.
+struct Admitted(Option<(Child, ScmAdmission)>);
+
+impl Admitted {
+    /// Reaps the child in place, so a reap cut short still leaves both to drop.
+    async fn reap(&mut self) {
+        if let Some((child, _)) = self.0.as_mut() {
+            terminate_and_reap(child).await;
+        }
+        self.0 = None;
+    }
+}
+
+impl Drop for Admitted {
+    fn drop(&mut self) {
+        let Some((mut child, admission)) = self.0.take() else {
+            return;
+        };
+        // Without a runtime no child can be waited for; `kill_on_drop` still kills it.
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                terminate_and_reap(&mut child).await;
+                drop(admission);
+            });
+        }
+    }
+}
+
 /// A `git cat-file --batch` child that reads one request's objects by their
-/// full ids, and only within the request's time limit. [`CatFile::close`]
-/// kills and reaps it; dropping it unclosed only kills it.
+/// full ids, and only within the request's deadline. It holds the request's
+/// admission until its child is reaped, whether by [`CatFile::close`] or on
+/// drop, and replaces its child rather than read a large unwanted body.
 struct CatFile {
-    child: Child,
+    admitted: Admitted,
     requests: ChildStdin,
     answers: BufReader<ChildStdout>,
     announced: Option<Announced>,
+    git_executable: PathBuf,
+    git_dir: PathBuf,
     deadline: Instant,
     token: CancellationToken,
+    /// What may still be read of bodies nobody wanted, before the child is
+    /// replaced instead.
+    remaining_skip_bytes: u64,
 }
 
 impl CatFile {
     async fn spawn(
         git_executable: &Path,
         git_dir: &Path,
-        limit: Duration,
+        deadline: Instant,
         token: &CancellationToken,
+        admission: ScmAdmission,
     ) -> Result<Self, ScmError> {
-        check_cancelled(token)?;
-        let mut git_dir_option = OsString::from(GIT_DIR_OPTION);
-        git_dir_option.push(git_dir);
-        let mut child = object_reader_command(git_executable, std::env::vars_os())
-            .arg(git_dir_option)
-            .args(["cat-file", "--batch"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true)
-            .spawn()
-            .map_err(|_| ScmError::OperationFailed)?;
-        let (Some(requests), Some(answers)) = (child.stdin.take(), child.stdout.take()) else {
-            terminate_and_reap(&mut child).await;
-            return Err(ScmError::OperationFailed);
-        };
+        let (child, requests, answers) =
+            spawn_object_reader(git_executable, git_dir, token).await?;
         Ok(Self {
-            child,
+            admitted: Admitted(Some((child, admission))),
             requests,
-            answers: BufReader::new(answers),
+            answers,
             announced: None,
-            deadline: Instant::now() + limit,
+            git_executable: git_executable.to_owned(),
+            git_dir: git_dir.to_owned(),
+            deadline,
             token: token.clone(),
+            remaining_skip_bytes: MAX_SCM_LOG_SCAN_BYTES,
         })
     }
 
     async fn close(mut self) {
-        terminate_and_reap(&mut self.child).await;
+        self.admitted.reap().await;
     }
 
-    /// Reads past the body of the object asked for last, which nobody wanted.
+    /// Reads past the body of the object asked for last, which nobody wanted,
+    /// when it is no larger than a commit may be and the skip budget holds
+    /// it, and otherwise reaps the child and starts another in its place.
     async fn skip_announced(&mut self) -> Result<(), ScmError> {
         let Some(announced) = self.announced.take() else {
             return Ok(());
         };
-        within(
-            &self.token,
-            self.deadline,
-            tokio::io::copy(
-                &mut (&mut self.answers).take(announced.size.saturating_add(1)),
-                &mut tokio::io::sink(),
-            ),
-        )
-        .await?;
+        let body = announced.size.saturating_add(1);
+        match self.remaining_skip_bytes.checked_sub(body) {
+            Some(remaining) if announced.size <= MAX_SCM_COMMIT_BYTES => {
+                self.remaining_skip_bytes = remaining;
+                within(
+                    &self.token,
+                    self.deadline,
+                    tokio::io::copy(&mut (&mut self.answers).take(body), &mut tokio::io::sink()),
+                )
+                .await?;
+                Ok(())
+            }
+            _ => self.respawn().await,
+        }
+    }
+
+    /// Reaps the child and starts another under the same admission, deadline
+    /// and token, so only one runs at a time.
+    async fn respawn(&mut self) -> Result<(), ScmError> {
+        let Some((child, _)) = self.admitted.0.as_mut() else {
+            return Err(ScmError::OperationFailed);
+        };
+        terminate_and_reap(child).await;
+        let (replacement, requests, answers) =
+            spawn_object_reader(&self.git_executable, &self.git_dir, &self.token).await?;
+        *child = replacement;
+        self.requests = requests;
+        self.answers = answers;
         Ok(())
     }
+}
+
+async fn spawn_object_reader(
+    git_executable: &Path,
+    git_dir: &Path,
+    token: &CancellationToken,
+) -> Result<(Child, ChildStdin, BufReader<ChildStdout>), ScmError> {
+    check_cancelled(token)?;
+    let mut git_dir_option = OsString::from(GIT_DIR_OPTION);
+    git_dir_option.push(git_dir);
+    let mut child = object_reader_command(git_executable, std::env::vars_os())
+        .arg(git_dir_option)
+        .args(["cat-file", "--batch"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|_| ScmError::OperationFailed)?;
+    let (Some(requests), Some(answers)) = (child.stdin.take(), child.stdout.take()) else {
+        terminate_and_reap(&mut child).await;
+        return Err(ScmError::OperationFailed);
+    };
+    Ok((child, requests, BufReader::new(answers)))
 }
 
 impl CommitObjectStore for CatFile {
@@ -1529,10 +1607,14 @@ struct RefTarget {
 
 /// Every branch, remote branch and tag that points at an object, the
 /// checked-out branch as `HEAD`'s, and `HEAD` itself when it is detached. A
-/// remote's symbolic `HEAD` only repeats one of its branches.
+/// remote's symbolic `HEAD` only repeats one of its branches. Only the first
+/// [`MAX_LOG_REF_TARGETS`] refs, and names of up to [`MAX_LOG_REF_NAME_BYTES`]
+/// in all, in that order, and only until `deadline`.
 fn ref_targets(
     repository: &gix::Repository,
     head: Option<gix::ObjectId>,
+    deadline: Instant,
+    token: &CancellationToken,
 ) -> Result<Vec<RefTarget>, ScmError> {
     let current = repository
         .head_name()
@@ -1541,21 +1623,31 @@ fn ref_targets(
         .references()
         .map_err(|_| ScmError::RepositoryUnavailable)?;
     let mut targets = Vec::new();
-    for (kind, references) in [
+    let mut name_bytes = 0_usize;
+    'kinds: for (kind, references) in [
         (ScmRefKind::Branch, platform.local_branches()),
         (ScmRefKind::Remote, platform.remote_branches()),
         (ScmRefKind::Tag, platform.tags()),
     ] {
         for reference in references.map_err(|_| ScmError::RepositoryUnavailable)? {
+            check_cancelled(token)?;
+            if Instant::now() >= deadline {
+                return Err(ScmError::ReadTimeLimit);
+            }
             let reference = reference.map_err(|_| ScmError::RepositoryUnavailable)?;
             let TargetRef::Object(target) = reference.target() else {
                 continue;
             };
+            let name = reference.name().shorten().to_string();
+            name_bytes = name_bytes.saturating_add(name.len());
+            if targets.len() == MAX_LOG_REF_TARGETS || name_bytes > MAX_LOG_REF_NAME_BYTES {
+                break 'kinds;
+            }
             let checked_out = current
                 .as_ref()
                 .is_some_and(|current| current.as_ref() == reference.name());
             targets.push(RefTarget {
-                name: reference.name().shorten().to_string(),
+                name,
                 kind: match kind {
                     ScmRefKind::Branch if checked_out => ScmRefKind::Head,
                     kind => kind,
@@ -2956,6 +3048,15 @@ mod tests {
     const OBJECT_ID: &str = "1111111111111111111111111111111111111111";
     const OTHER_OBJECT_ID: &str = "2222222222222222222222222222222222222222";
     const STALL_LIMIT: Duration = Duration::from_millis(50);
+    /// Wide enough for every index a test names a tag by, so packed tags sort.
+    const SHORT_REF_NAME: usize = 5;
+    const MAIN_BRANCH: &str = "main";
+    /// Divides what [`MAIN_BRANCH`] leaves of a log's ref name bytes, so
+    /// [`LONG_REF_NAMES`] tags fill them exactly.
+    const LONG_REF_NAME: usize = 1_026;
+    const LONG_REF_NAMES: usize = (MAX_LOG_REF_NAME_BYTES - MAIN_BRANCH.len()) / LONG_REF_NAME;
+    /// A packed tag after every padded index, whose object id is no id.
+    const UNREADABLE_TAG: &str = "not-an-object-id refs/tags/~\n";
 
     #[tokio::test]
     async fn discovery_distinguishes_absent_repositories_from_corrupt_or_missing_roots() {
@@ -3069,14 +3170,35 @@ mod tests {
     }
 
     async fn cat_file(resource: &WorkspaceRepositoryResource) -> CatFile {
-        CatFile::spawn(
+        object_reader(
             Path::new("git"),
             resource.git_dir(),
             GIT_TIMEOUT,
             &CancellationToken::new(),
         )
         .await
-        .unwrap()
+    }
+
+    /// An object reader admitted as a request would be, reading for `limit`.
+    async fn object_reader(
+        git: &Path,
+        git_dir: &Path,
+        limit: Duration,
+        token: &CancellationToken,
+    ) -> CatFile {
+        let admission = ScmAdmission {
+            _permit: acquire(token).await.unwrap(),
+            _observation: None,
+        };
+        CatFile::spawn(git, git_dir, Instant::now() + limit, token, admission)
+            .await
+            .unwrap()
+    }
+
+    #[cfg(unix)]
+    fn reader_pid(objects: &CatFile) -> rustix::process::Pid {
+        let (child, _) = objects.admitted.0.as_ref().unwrap();
+        rustix::process::Pid::from_raw(i32::try_from(child.id().unwrap()).unwrap()).unwrap()
     }
 
     #[tokio::test]
@@ -4408,12 +4530,8 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let git = fake_git(directory.path(), "exec sleep 600");
         let token = CancellationToken::new();
-        let mut objects = CatFile::spawn(&git, directory.path(), limit, &token)
-            .await
-            .unwrap();
-        let pid =
-            rustix::process::Pid::from_raw(i32::try_from(objects.child.id().unwrap()).unwrap())
-                .unwrap();
+        let mut objects = object_reader(&git, directory.path(), limit, &token).await;
+        let pid = reader_pid(&objects);
         if cancel {
             token.cancel();
         }
@@ -4432,6 +4550,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn a_log_reaps_its_object_reader() {
+        let _serial = concurrency_test_lock().lock().await;
         let fixture = fixture(true).await;
         let scripts = tempfile::tempdir().unwrap();
         let pid_file = scripts.path().join("pid");
@@ -4452,6 +4571,194 @@ mod tests {
         let pid = std_fs::read_to_string(&pid_file).unwrap();
         let pid = rustix::process::Pid::from_raw(pid.trim().parse().unwrap()).unwrap();
         assert!(rustix::process::test_kill_process(pid).is_err());
+        assert!(
+            concurrency()
+                .try_acquire_many(u32::try_from(MAX_CONCURRENT_SCM_OPERATIONS).unwrap())
+                .is_ok()
+        );
+    }
+
+    #[cfg(unix)]
+    fn pids(text: &str) -> Vec<rustix::process::Pid> {
+        text.lines()
+            .map(|pid| rustix::process::Pid::from_raw(pid.parse().unwrap()).unwrap())
+            .collect()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_aborted_log_holds_its_admission_until_its_object_reader_is_reaped() {
+        let _serial = concurrency_test_lock().lock().await;
+        let fixture = fixture(true).await;
+        let scripts = tempfile::tempdir().unwrap();
+        let started = scripts.path().join("started");
+        assert!(
+            StdCommand::new("mkfifo")
+                .arg(&started)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let git = fake_git(
+            scripts.path(),
+            &format!("echo $$ > '{}'\nexec sleep 600", started.display()),
+        );
+        let group = ScmGroup {
+            git_executable: Arc::new(git),
+            ..fixture.group.clone()
+        };
+        let request = log_request(&fixture, 10);
+        let log = tokio::spawn(async move { group.log(&request, &CancellationToken::new()).await });
+        let reader = pids(&tokio::fs::read_to_string(&started).await.unwrap());
+
+        log.abort();
+        assert!(log.await.unwrap_err().is_cancelled());
+        let _every_admission = concurrency()
+            .acquire_many(u32::try_from(MAX_CONCURRENT_SCM_OPERATIONS).unwrap())
+            .await
+            .unwrap();
+
+        assert!(rustix::process::test_kill_process(reader[0]).is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_log_replaces_its_object_reader_rather_than_read_a_large_body_nobody_wanted() {
+        let fixture = fixture(true).await;
+        let root = fixture._root.path();
+        std_fs::write(
+            root.join(".git/large"),
+            vec![b'x'; usize::try_from(MAX_SCM_COMMIT_BYTES).unwrap() + 1],
+        )
+        .unwrap();
+        let blob = git_text(root, &["hash-object", "-w", ".git/large"]);
+        git(root, &["tag", "-a", "a-large-blob", &blob, "-m", "a blob"]);
+        git(root, &["tag", "b-head"]);
+        let scripts = tempfile::tempdir().unwrap();
+        let spawned = scripts.path().join("spawned");
+        let git = fake_git(
+            scripts.path(),
+            &format!("echo $$ >> '{}'\nexec git \"$@\"", spawned.display()),
+        );
+        let group = ScmGroup {
+            git_executable: Arc::new(git),
+            ..fixture.group.clone()
+        };
+
+        let log = group
+            .log(&log_request(&fixture, 10), &CancellationToken::new())
+            .await
+            .unwrap();
+
+        let refs: Vec<_> = log
+            .refs
+            .iter()
+            .map(|reference| (reference.kind, reference.name.as_str()))
+            .collect();
+        assert_eq!(
+            refs,
+            [(ScmRefKind::Head, "main"), (ScmRefKind::Tag, "b-head")]
+        );
+        let readers = pids(&std_fs::read_to_string(&spawned).unwrap());
+        assert_eq!(readers.len(), 2);
+        for reader in readers {
+            assert!(rustix::process::test_kill_process(reader).is_err());
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_object_reader_is_replaced_once_bodies_nobody_wanted_spend_its_skip_budget() {
+        let fixture = fixture(true).await;
+        let root = fixture._root.path();
+        let head =
+            gix::ObjectId::from_hex(git_text(root, &["rev-parse", "HEAD"]).as_bytes()).unwrap();
+        let mut objects = object_reader(
+            Path::new("git"),
+            &root.join(".git"),
+            GIT_TIMEOUT,
+            &CancellationToken::new(),
+        )
+        .await;
+        let first = reader_pid(&objects);
+        let (_, size) = objects.object_header(&head).await.unwrap().unwrap();
+        // One byte short of two bodies, each with the newline that ends it.
+        objects.remaining_skip_bytes = 2 * (size + 1) - 1;
+
+        objects.object_header(&head).await.unwrap();
+        assert_eq!(reader_pid(&objects), first);
+        objects.object_header(&head).await.unwrap();
+        let second = reader_pid(&objects);
+        assert_ne!(second, first);
+        assert!(rustix::process::test_kill_process(first).is_err());
+        objects.close().await;
+        assert!(rustix::process::test_kill_process(second).is_err());
+    }
+
+    /// A repository whose `HEAD` is `main`, with `tags` more tags on it,
+    /// each named by its index padded to `name_length`, and after them, when
+    /// `unreadable_after`, a tag no reader can read.
+    fn tagged(
+        tags: usize,
+        name_length: usize,
+        unreadable_after: bool,
+    ) -> (tempfile::TempDir, gix::ObjectId) {
+        let root = tempfile::tempdir().unwrap();
+        init_repository(root.path());
+        git(root.path(), &["commit", "--allow-empty", "-m", "initial"]);
+        let head = git_text(root.path(), &["rev-parse", "HEAD"]);
+        let mut packed = String::from("# pack-refs with: peeled fully-peeled sorted \n");
+        for index in 0..tags {
+            packed.push_str(&format!("{head} refs/tags/{index:0>name_length$}\n"));
+        }
+        if unreadable_after {
+            packed.push_str(UNREADABLE_TAG);
+        }
+        std_fs::write(root.path().join(".git/packed-refs"), packed).unwrap();
+        (root, gix::ObjectId::from_hex(head.as_bytes()).unwrap())
+    }
+
+    #[test_case(MAX_LOG_REF_TARGETS - 1, SHORT_REF_NAME, false, MAX_LOG_REF_TARGETS ; "as many as fit")]
+    #[test_case(MAX_LOG_REF_TARGETS, SHORT_REF_NAME, true, MAX_LOG_REF_TARGETS ; "too many")]
+    #[test_case(LONG_REF_NAMES, LONG_REF_NAME, false, LONG_REF_NAMES + 1 ; "names that fill the bytes")]
+    #[test_case(LONG_REF_NAMES + 1, LONG_REF_NAME, true, LONG_REF_NAMES + 1 ; "names past the bytes")]
+    fn a_log_reads_its_refs_within_their_bounds(
+        tags: usize,
+        name_length: usize,
+        unreadable_after: bool,
+        listed: usize,
+    ) {
+        let (root, head) = tagged(tags, name_length, unreadable_after);
+
+        let targets = ref_targets(
+            &gix::open(root.path()).unwrap(),
+            Some(head),
+            Instant::now() + GIT_TIMEOUT,
+            &CancellationToken::new(),
+        )
+        .unwrap();
+
+        assert_eq!(targets[0].name, MAIN_BRANCH);
+        assert_eq!(targets.len(), listed);
+    }
+
+    #[test_case(true, Instant::now() + GIT_TIMEOUT, ScmError::Cancelled ; "cancelled")]
+    #[test_case(false, Instant::now(), ScmError::ReadTimeLimit ; "past its deadline")]
+    fn a_log_stops_reading_its_refs_when(cancelled: bool, deadline: Instant, expected: ScmError) {
+        let (root, head) = tagged(1, SHORT_REF_NAME, false);
+        let token = CancellationToken::new();
+        if cancelled {
+            token.cancel();
+        }
+
+        let refused = ref_targets(
+            &gix::open(root.path()).unwrap(),
+            Some(head),
+            deadline,
+            &token,
+        );
+
+        assert_eq!(refused.err(), Some(expected));
     }
 
     #[test]
@@ -4519,14 +4826,13 @@ mod tests {
             directory.path(),
             "read request\ncat \"$(dirname \"$0\")/answer\"",
         );
-        let mut objects = CatFile::spawn(
+        let mut objects = object_reader(
             &git,
             directory.path(),
             GIT_TIMEOUT,
             &CancellationToken::new(),
         )
-        .await
-        .unwrap();
+        .await;
         let id = gix::ObjectId::from_hex(OBJECT_ID.as_bytes()).unwrap();
         let mut buffer = Vec::new();
 
