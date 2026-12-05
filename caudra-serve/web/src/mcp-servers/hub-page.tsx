@@ -1,7 +1,6 @@
 import { useState } from "react"
 import { GlobeIcon, RefreshCwIcon, ServerCogIcon, TerminalIcon } from "lucide-react"
 
-import { ConfirmAction } from "#web/components/surfaces/confirm-action"
 import { EmptyState } from "#web/components/surfaces/empty-state"
 import { ListCard } from "#web/components/surfaces/list-card"
 import { Notice } from "#web/components/surfaces/notice"
@@ -9,20 +8,25 @@ import { StatusPill } from "#web/components/surfaces/status-pill"
 import { Button } from "#web/components/ui/button"
 import { PageHeader } from "#web/fleet/layout"
 import { ManageNodes, useNodeLabel } from "#web/hub-accounts/accounts-page"
+import type { HubRow } from "#web/hub-accounts/manage-nodes"
 import { AddServer, asksSignIn, asksSignInOnMachine, LOADING_MCP, McpNotices, ServerCard, ServerList, useServerEditor, type CardActions } from "#web/mcp-servers/server-list"
 import { McpSignInDialog } from "#web/mcp-servers/sign-in-dialog"
 import { useFleetMcp, useMcpSignIn, useNodeMcp, type McpSignIn, type NodeMcp } from "@/headless/use-mcp-servers"
 import { NEVER_LENT } from "@/hub-accounts/text"
 import { SELF_NODE } from "@/lib/node"
-import type { FleetMcpServer } from "@/mcp-servers/api"
+import type { FleetMcpServer, McpServer } from "@/mcp-servers/api"
 import {
   assignedTo,
   AUTH_LABELS,
   HUB_MCP_DETAIL,
+  HUB_MCP_WORDS,
   HUB_REMOVE_DETAIL,
   HUB_SIGN_IN,
   MCP_SERVERS,
   NO_HUB_MCP,
+  NODES_ONLY,
+  ON_THIS_HUB,
+  onThisHubLabel,
   REFUSED_DETAIL,
   sendsHeaders,
   SHARED_IDENTITY,
@@ -30,18 +34,13 @@ import {
   SIGN_IN_AGAIN,
   signInOnMachine,
   SIGNED_OUT_DETAIL,
-  TURN_OFF,
-  TURN_OFF_WAITS,
-  turnOffLent,
-  turnOffTitle,
+  THIS_HUB_ITSELF,
   unlendableText,
   unresolvedHeaders,
 } from "@/mcp-servers/text"
 
 const REFRESH = "Refresh"
 const SIGN_IN_DETAILS = { signed_out: SIGNED_OUT_DETAIL, refused: REFUSED_DETAIL } as const
-
-const sameNodes = (first: readonly string[], second: readonly string[]) => first.length === second.length && first.every((node) => second.includes(node))
 
 /** How the hub lends a server, as pills: how a node signs in, that it is never lent, and the hub's own sign-in,
  * which a card that shows the server's own Signed in leaves out. */
@@ -57,13 +56,15 @@ function LendingPills({ server, owned }: { server: FleetMcpServer; owned: boolea
   )
 }
 
-/** Which nodes a server is assigned to, why the hub keeps it to itself, where its sign-in stands, and Manage nodes. */
-function Lending({ server, label, signIn, offersSignIn, onChanged }: { server: FleetMcpServer; label: (node: string) => string; signIn: McpSignIn; offersSignIn: boolean; onChanged: () => void }) {
+/** Which nodes a server is assigned to, and this hub when `hub` uses it, why the hub keeps it to itself, where its
+ * sign-in stands, and Manage nodes, which lists this hub first for a server of its own. */
+function Lending({ server, label, signIn, offersSignIn, hub, onChanged }: { server: FleetMcpServer; label: (node: string) => string; signIn: McpSignIn; offersSignIn: boolean; hub?: HubRow; onChanged: () => void }) {
   const [managed, setManaged] = useState(false)
   const signing = server.sign_in === "signed_out" || server.sign_in === "refused" ? server.sign_in : null
+  const users = [...(hub?.on ? [THIS_HUB_ITSELF] : []), ...server.nodes.map(label)]
   return (
     <>
-      {(server.lendable || server.nodes.length > 0) && <p className="mt-1 text-xs text-muted-foreground" data-testid="hub-mcp-assigned">{assignedTo(server.nodes.map(label))}</p>}
+      {(server.lendable || users.length > 0) && <p className="mt-1 text-xs text-muted-foreground" data-testid="hub-mcp-assigned">{assignedTo(users)}</p>}
       {!server.lendable && <p className="mt-1 text-xs text-muted-foreground" data-testid="hub-mcp-unlendable">{unlendableText(server.unlendable, server.reason)}</p>}
       {server.unresolved.length > 0 && <p className="mt-1 text-xs text-muted-foreground" data-testid="hub-mcp-unresolved">{unresolvedHeaders(server.unresolved)}</p>}
       {signing && <p className="mt-1 text-xs text-muted-foreground">{SIGN_IN_DETAILS[signing]}</p>}
@@ -75,12 +76,14 @@ function Lending({ server, label, signIn, offersSignIn, onChanged }: { server: F
             {signing === "refused" ? SIGN_IN_AGAIN : SIGN_IN}
           </Button>
         )}
-        {(server.lendable || server.nodes.length > 0 || managed) && (
+        {(server.lendable || server.nodes.length > 0 || managed || hub?.changeable) && (
           <ManageNodes
             resource={{ kind: "mcp", name: server.name, keyless: server.auth === "none" }}
             name={server.name}
             lendable={server.lendable}
+            unlendable={server.lendable ? undefined : unlendableText(server.unlendable, server.reason)}
             sharingWarning={server.auth === "none" ? undefined : SHARED_IDENTITY}
+            hub={hub}
             onChanged={onChanged}
             onOpened={() => setManaged(true)}
           />
@@ -110,12 +113,19 @@ interface HubCardProps extends CardActions {
   mcp: NodeMcp
   signIn: McpSignIn
   label: (node: string) => string
-  turn: (enabled: boolean) => void
-  turnOffWaits: string | undefined
   onChanged: () => void
 }
 
-function HubServerCard({ server, lent, mcp, signIn, label, turnOffWaits, onChanged, ...actions }: HubCardProps) {
+/** This hub's row of Manage nodes for its own `server`: whether its own sessions use it, set as its switch sets it. */
+const hubRow = (server: McpServer, mcp: NodeMcp): HubRow => ({
+  on: server.enabled,
+  changeable: mcp.canWrite,
+  set: (on) => mcp.setEnabled(server.name, on),
+  reread: mcp.refresh,
+  ...HUB_MCP_WORDS,
+})
+
+function HubServerCard({ server, lent, mcp, signIn, label, onChanged, ...actions }: HubCardProps) {
   return (
     <ServerCard
       {...actions}
@@ -125,16 +135,18 @@ function HubServerCard({ server, lent, mcp, signIn, label, turnOffWaits, onChang
       pills={lent && <LendingPills server={lent} owned />}
       showSignedIn={lent?.sign_in === undefined ? undefined : lent.sign_in === "signed_in"}
       shownUrl={lent?.url}
-      turnOffWaits={turnOffWaits}
+      switchText={{ shown: ON_THIS_HUB, label: onThisHubLabel(server.name) }}
+      offLabel={lent !== undefined && lent.nodes.length > 0 ? NODES_ONLY : undefined}
       testId="hub-mcp-server"
     >
-      {lent && <Lending server={lent} label={label} signIn={signIn} offersSignIn={!asksSignIn(server, mcp) && !asksSignInOnMachine(server, mcp)} onChanged={onChanged} />}
+      {lent && <Lending server={lent} label={label} signIn={signIn} offersSignIn={!asksSignIn(server, mcp) && !asksSignInOnMachine(server, mcp)} hub={hubRow(server, mcp)} onChanged={onChanged} />}
     </ServerCard>
   )
 }
 
-/** The hub's own MCP servers in one place: each one's card from its global mcp.toml, changed, turned on or off and
- * signed in to here, with what the hub lends of it and to which nodes, changed with Manage nodes. */
+/** The hub's own MCP servers in one place: each one's card from its global mcp.toml, changed, turned on or off for this
+ * hub's own sessions and signed in to here, with what the hub lends of it and to which nodes, changed with Manage
+ * nodes. Turning a server off for this hub leaves the nodes it is lent to holding it. */
 export function HubMcpPage() {
   const fleet = useFleetMcp()
   const mcp = useNodeMcp(SELF_NODE, fleet.reload)
@@ -143,24 +155,8 @@ export function HubMcpPage() {
   const { view } = mcp
   const own = view.state === "ready" ? view.reply.servers : []
   const editor = useServerEditor(own)
-  const [turningOff, setTurningOff] = useState<FleetMcpServer | null>(null)
   const lending = new Map((fleet.servers ?? []).map((server) => [server.name, server]))
   const lentOnly = (fleet.servers ?? []).filter((server) => !editor.taken.includes(server.name))
-  const turn = (name: string) => (enabled: boolean) => {
-    if (enabled) return void mcp.toggle(name, enabled)
-    if (!fleet.current) return
-    const lent = lending.get(name)
-    if (lent !== undefined && lent.nodes.length > 0) setTurningOff(lent)
-    else void mcp.toggle(name, enabled)
-  }
-  /** Turns the server off when the nodes it is lent to are still the ones the confirmation named, or none, and asks
-   * again naming them when they changed. */
-  const confirmTurnOff = () => {
-    if (turningOff === null || !fleet.current) return
-    const now = lending.get(turningOff.name)
-    if (now === undefined || now.nodes.length === 0 || sameNodes(now.nodes, turningOff.nodes)) void mcp.toggle(turningOff.name, false)
-    else setTurningOff(now)
-  }
   const refresh = () => {
     fleet.reload()
     void mcp.refresh()
@@ -192,7 +188,7 @@ export function HubMcpPage() {
             mcp={mcp}
             editor={editor}
             removeDetail={HUB_REMOVE_DETAIL}
-            card={(actions) => <HubServerCard {...actions} lent={lending.get(actions.server.name)} mcp={mcp} signIn={signIn} label={label} turn={turn(actions.server.name)} turnOffWaits={fleet.current ? undefined : TURN_OFF_WAITS} onChanged={fleet.reload} />}
+            card={(actions) => <HubServerCard {...actions} lent={lending.get(actions.server.name)} mcp={mcp} signIn={signIn} label={label} onChanged={fleet.reload} />}
             empty={lentOnly.length === 0 && <EmptyState icon={ServerCogIcon} action={<AddServer editor={editor} mcp={mcp} testId="mcp-add-empty" />} data-testid="hub-mcp-empty">{NO_HUB_MCP}</EmptyState>}
           />
           {lentOnly.length > 0 && (
@@ -202,16 +198,6 @@ export function HubMcpPage() {
           )}
         </div>
       )}
-      <ConfirmAction
-        open={turningOff !== null}
-        onOpenChange={(open) => { if (!open) setTurningOff((shown) => (shown === turningOff ? null : shown)) }}
-        title={turnOffTitle(turningOff?.name ?? "")}
-        detail={turnOffLent((turningOff?.nodes ?? []).map(label))}
-        confirm={TURN_OFF}
-        destructive={false}
-        onConfirm={confirmTurnOff}
-        testId="hub-mcp-turn-off-confirm"
-      />
       <McpSignInDialog signIn={signIn} />
     </>
   )
