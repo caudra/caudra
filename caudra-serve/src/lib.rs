@@ -836,6 +836,10 @@ impl Server {
             limits: None,
             model_tests: Arc::default(),
             mcp_sign_ins: McpSignIns::default(),
+            hub_lending: links
+                .as_ref()
+                .ok()
+                .map(|links| Arc::clone(links.hub_accounts())),
         }));
         if let Ok(links) = &links {
             let sessions = HostedSessions::new(Arc::clone(&acp), status, state_dir.clone());

@@ -84,6 +84,9 @@ const LENT_HEADER_INVALID: &str = "a header the hub lent is not one HTTP takes";
 /// said in an error, as its words could echo what it was sent.
 const LENT_ERROR_HIDDEN: &str =
     "the server's own words are not shown, as it signs in with what the hub lends";
+/// What a server whose URL the hub hides is shown to have said, or the
+/// transport to have met, as either could name the URL.
+const HIDDEN_URL_ERROR: &str = "the hub hides this server's address, so Caudra shows no details";
 /// The JSON-RPC codes a lent server's error keeps: those of JSON-RPC and
 /// MCP. Any other reads as an internal error.
 const SHOWN_RPC_CODES: [i64; 10] = [
@@ -222,9 +225,17 @@ impl HttpTransport {
         timeout: Duration,
         source: Option<AuthSource>,
     ) -> Result<Self, McpError> {
-        let start_failed = |reason: String| McpError::StartFailed {
-            server: name.into(),
-            reason,
+        let hides_url = matches!(&source, Some(AuthSource::Lent(_, lend)) if lend.hides_url());
+        let start_failed = |reason: String| {
+            let error = McpError::StartFailed {
+                server: name.into(),
+                reason,
+            };
+            if hides_url {
+                error.without_url(url)
+            } else {
+                error
+            }
         };
         let mut headers = headers.clone();
         let configured = headers
@@ -362,17 +373,37 @@ impl Shared {
         }
     }
 
-    /// What `error` may show of what the server said: for a server that
-    /// signs in with what the hub lends, its status and a known JSON-RPC
-    /// code, and only the data a client acts on, never its words, which
-    /// could echo what it was sent.
+    /// What `error` may show of what the server said. For a URL the hub
+    /// hides, and for a server that signs in with what the hub lends, that
+    /// is its status and a known JSON-RPC code, and only the data a client
+    /// acts on, never its words, which could echo the URL or what it was
+    /// sent. A hidden URL also keeps the transport's words out.
     fn shown(&self, error: McpError) -> McpError {
-        if self
-            .revocation()
-            .is_none_or(|revocation| revocation.auth() == LentMcpAuth::None)
-        {
+        let Some(revocation) = self.revocation() else {
+            return error;
+        };
+        if revocation.hides_url() {
+            return match Self::opaque(error, HIDDEN_URL_ERROR, &[UNSUPPORTED_PROTOCOL_VERSION]) {
+                McpError::WriteFailed { server, .. } => McpError::WriteFailed {
+                    server,
+                    reason: HIDDEN_URL_ERROR.into(),
+                },
+                error => error.without_url(&self.url),
+            };
+        }
+        if revocation.auth() == LentMcpAuth::None {
             return error;
         }
+        Self::opaque(
+            error,
+            LENT_ERROR_HIDDEN,
+            &[UNSUPPORTED_PROTOCOL_VERSION, URL_ELICITATION_REQUIRED],
+        )
+    }
+
+    /// `error` with the server's words replaced by `words`, keeping the
+    /// data only of an error whose code is in `kept_data`.
+    fn opaque(error: McpError, words: &str, kept_data: &[i64]) -> McpError {
         match error {
             McpError::RpcError {
                 server, code, data, ..
@@ -383,15 +414,13 @@ impl Shared {
                 } else {
                     INTERNAL_ERROR
                 },
-                message: LENT_ERROR_HIDDEN.into(),
-                data: data.filter(|_| {
-                    [UNSUPPORTED_PROTOCOL_VERSION, URL_ELICITATION_REQUIRED].contains(&code)
-                }),
+                message: words.into(),
+                data: data.filter(|_| kept_data.contains(&code)),
             },
             McpError::MissingCapability { server, .. } => McpError::RpcError {
                 server,
                 code: MISSING_REQUIRED_CLIENT_CAPABILITY,
-                message: LENT_ERROR_HIDDEN.into(),
+                message: words.into(),
                 data: None,
             },
             McpError::HttpError { server, status, .. } => McpError::HttpError {
@@ -400,16 +429,16 @@ impl Shared {
                 reason: StatusCode::from_u16(status)
                     .ok()
                     .and_then(|status| status.canonical_reason())
-                    .unwrap_or(LENT_ERROR_HIDDEN)
+                    .unwrap_or(words)
                     .into(),
             },
             McpError::InvalidResponse { server, .. } => McpError::InvalidResponse {
                 server,
-                reason: LENT_ERROR_HIDDEN.into(),
+                reason: words.into(),
             },
             McpError::Elicitation { server, .. } => McpError::Elicitation {
                 server,
-                reason: LENT_ERROR_HIDDEN.into(),
+                reason: words.into(),
             },
             error => error,
         }
@@ -755,6 +784,7 @@ impl Shared {
                 }
             });
             if let Err(error) = answered.await {
+                let error = shared.shown(error);
                 warn!(server = %shared.name, %error, "MCP reply to a server request failed");
             }
         })
@@ -765,6 +795,7 @@ impl Shared {
         let shared = Arc::clone(self);
         smol::spawn(async move {
             if let Err(error) = shared.post(message.to_string().into_bytes()).await {
+                let error = shared.shown(error);
                 debug!(server = %shared.name, %error, "MCP message the server did not take");
             }
         })
@@ -953,6 +984,7 @@ impl Shared {
                 }
                 Err(error) => {
                     failures += 1;
+                    let error = self.shown(error);
                     debug!(server = %self.name, %error, failures, "MCP GET stream failed");
                 }
             }
@@ -1030,7 +1062,10 @@ impl McpTransport for HttpTransport {
             let body = self
                 .shared
                 .encode(&JsonRpcNotification::new(method, params))?;
-            self.shared.post(body).await
+            self.shared
+                .post(body)
+                .await
+                .map_err(|error| self.shared.shown(error))
         })
     }
 
@@ -1339,6 +1374,12 @@ mod tests {
     const ECHO_ID: &str = "{id}";
     const LENT_ECHO_RPC_ERROR: &str = r#"{"jsonrpc":"2.0","id":{id},"error":{"code":-31999,"message":"{echo}","data":{"sent":"{echo}"}}}"#;
     const LENT_ECHO_BODY: &str = "the server was sent {echo}";
+    const HIDDEN_HOST: &str = "hidden-host-canary.invalid";
+    const HIDDEN_PATH: &str = "/hidden-path-canary";
+    const URL_MARK: &str = "hub-mark";
+    /// A port nothing listens on.
+    const UNREACHABLE_PORT: &str = "1";
+    const SHOWN_HIDDEN_URL: &str = "an error showed the URL the hub hides";
     const SESSION: &str = "s1";
     const RENEWED_SESSION: &str = "s2";
     const EVENT_ID: &str = "42";
@@ -1951,7 +1992,7 @@ mod tests {
             current: SyncMutex::new(current),
             renewed,
             rejected: SyncMutex::default(),
-            revocation: Revocation::new(LENT_BINDING, LentMcpAuth::OAuth),
+            revocation: Revocation::new(LENT_BINDING, LentMcpAuth::OAuth, None),
         });
         let source = AuthSource::Lent(
             Arc::clone(&lender) as Arc<dyn TokenLender>,
@@ -2231,6 +2272,93 @@ mod tests {
             _ => None,
         };
         assert_eq!(code, shown_code);
+    }
+
+    /// What a server at a hidden URL answers, each echoing where it was
+    /// sent.
+    #[derive(Clone, Copy)]
+    enum HiddenAnswer {
+        NotFound,
+        Challenge,
+        RpcError,
+        Invalid,
+        Unreachable,
+    }
+
+    /// A lender of a keyless server whose URL the hub hides.
+    struct KeylessLender;
+
+    impl TokenLender for KeylessLender {
+        fn lend(
+            &self,
+            _: Option<&LentMcpCredential>,
+        ) -> Result<Option<LentMcpCredential>, LentMcpRefusal> {
+            Ok(None)
+        }
+    }
+
+    /// A keyless server the hub lends at a URL it hides never has its
+    /// answer, the challenge it signs in with, or the transport's words
+    /// show its host or path, whichever the server echoes.
+    #[test_case(HiddenAnswer::NotFound ; "not_found")]
+    #[test_case(HiddenAnswer::Challenge ; "sign_in_challenge")]
+    #[test_case(HiddenAnswer::RpcError ; "rpc_error")]
+    #[test_case(HiddenAnswer::Invalid ; "invalid_response")]
+    #[test_case(HiddenAnswer::Unreachable ; "unreachable")]
+    fn a_hidden_url_never_shows_in_an_error(answer: HiddenAnswer) {
+        let base = spawn_raw(move |_| {
+            move |req: Req, stream: TcpStream| {
+                let echoed = format!("http://{HIDDEN_HOST}{}", req.path);
+                match answer {
+                    HiddenAnswer::NotFound => respond(stream, 404, &[], &echoed),
+                    HiddenAnswer::Challenge => respond(
+                        stream,
+                        401,
+                        &[(
+                            WWW_AUTHENTICATE_HEADER,
+                            &format!("Bearer resource_metadata=\"{echoed}\""),
+                        )],
+                        "",
+                    ),
+                    HiddenAnswer::RpcError => respond(
+                        stream,
+                        200,
+                        &[],
+                        &LENT_ECHO_RPC_ERROR
+                            .replace(ECHO_ID, &req.id().to_string())
+                            .replace(ECHO, &echoed),
+                    ),
+                    HiddenAnswer::Invalid | HiddenAnswer::Unreachable => {
+                        respond(stream, 200, &[], &echoed)
+                    }
+                }
+            }
+        });
+        let port = match answer {
+            HiddenAnswer::Unreachable => UNREACHABLE_PORT.to_owned(),
+            _ => Url::parse(&base).unwrap().port().unwrap().to_string(),
+        };
+        let url = format!("http://{HIDDEN_HOST}:{port}{HIDDEN_PATH}");
+        let source = AuthSource::Lent(
+            Arc::new(KeylessLender) as Arc<dyn TokenLender>,
+            Revocation::new(LENT_BINDING, LentMcpAuth::None, Some(URL_MARK)),
+        );
+        let transport = HttpTransport::new(
+            "srv",
+            &url,
+            &HashMap::new(),
+            &[IpAddr::from(Ipv4Addr::LOCALHOST)],
+            CLIENT_WAIT,
+            Some(source),
+        )
+        .unwrap();
+
+        let error = send(&transport, TOOLS_LIST_METHOD).unwrap_err();
+
+        let shown = format!("{error} {error:?}");
+        for canary in [HIDDEN_HOST, HIDDEN_PATH] {
+            assert!(!shown.contains(canary), "{SHOWN_HIDDEN_URL}: {shown}");
+        }
     }
 
     enum LentSend {

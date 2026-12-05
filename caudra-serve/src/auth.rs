@@ -814,13 +814,27 @@ impl Auth {
         self.mac(purpose, message).verify_slice(seal).is_ok()
     }
 
+    /// A digest of `message` for `purpose` that only this server computes,
+    /// which stays while its secret does, so it tells two values apart
+    /// without revealing either.
+    pub(crate) fn keyed_digest(&self, purpose: &str, message: &[u8]) -> Vec<u8> {
+        let mut mac = self.keyed(purpose);
+        mac.update(message);
+        mac.finalize().into_bytes().to_vec()
+    }
+
     fn mac(&self, purpose: &str, message: &[u8]) -> Hmac<Sha256> {
         let generation = self.sign_in().signed_out_all;
+        let mut mac = self.keyed(purpose);
+        mac.update(&generation.to_be_bytes());
+        mac.update(message);
+        mac
+    }
+
+    fn keyed(&self, purpose: &str) -> Hmac<Sha256> {
         let mut mac = Hmac::<Sha256>::new_from_slice(self.secret.0.as_bytes()).expect(ANY_KEY);
         mac.update(purpose.as_bytes());
         mac.update(&[PURPOSE_END]);
-        mac.update(&generation.to_be_bytes());
-        mac.update(message);
         mac
     }
 

@@ -40,7 +40,7 @@ const REPLY: ModelsReply = {
 
 const LENT = "hub-judge"
 const LEASE_ENDED = "The hub lends this endpoint, but its key lease ended. It is used again once the hub lends the key"
-const ENV_KEY_REASON = "Its key comes from an environment variable on the hub, which the hub never lends. Save the key on the hub's Models page to lend it"
+const KEY_UNSET_REASON = "Its key comes from a variable that is not set where the hub runs. Set it there, or save the key on the hub's Models page, to lend it"
 const lentEndpoint = (extra: Partial<ListedHubEndpoint>): ListedHubEndpoint => ({
   class: "decisions", name: "judge", protocol: "openai", model: "gpt-judge", base_url: "https://judge.example/v1", keyed: true, lendable: true, assigned: false, ...extra,
 })
@@ -50,7 +50,7 @@ const HUB_MODELS: HubModelsReply = {
   endpoints: [
     lentEndpoint({}),
     lentEndpoint({ class: "embeddings", name: "local-embed", keyed: false }),
-    lentEndpoint({ name: "env-judge", base_url: undefined, keyed: false, lendable: false, unlendable: "env_key", reason: ENV_KEY_REASON }),
+    lentEndpoint({ name: "env-judge", base_url: undefined, keyed: false, lendable: false, unlendable: "key_unset", reason: KEY_UNSET_REASON }),
   ],
   refused: [{ class: "decisions", name: "judge", code: "name_taken" }],
 }
@@ -330,7 +330,7 @@ test("the hub's models card lends only what the hub may lend, says why it keeps 
   const row = (endpoint: string) => document.querySelector<HTMLElement>(`[data-testid="node-hub-model"][data-endpoint="${endpoint}"]`)!
   const box = (endpoint: string) => row(endpoint).querySelector<HTMLButtonElement>('[role="checkbox"]')!
   expect(box("decisions/env-judge").disabled).toBe(true)
-  expect(testId("node-hub-model-unlendable", row("decisions/env-judge"))?.textContent).toBe(ENV_KEY_REASON)
+  expect(testId("node-hub-model-unlendable", row("decisions/env-judge"))?.textContent).toBe(KEY_UNSET_REASON)
   expect(testId("node-hub-model-refused", row("decisions/judge"))?.textContent).toBe(endpointRefusedBecause("judge", "name_taken"))
   await click(box("decisions/judge"))
   await click(box("embeddings/local-embed"))

@@ -8,7 +8,7 @@ import { MCP_UNSUPPORTED, McpServersPage } from "#web/mcp-servers/servers-page"
 import { nodeIdSchema } from "@/lib/node"
 import { authPath, finishPath, MCP_AUTH_OPERATION, MCP_READ_OPERATION, MCP_WRITE_OPERATION, mcpPath, serverPath, type McpReply } from "@/mcp-servers/api"
 import { DEFAULT_TIMEOUT_MS } from "@/mcp-servers/form"
-import { cleanupSkipped, FROM_HUB, lentRefused, replacedByHub, savedText, signedInText, signedOutText, signInStayed, STALE_FORM, TRUST_LABELS } from "@/mcp-servers/text"
+import { cleanupSkipped, FROM_HUB, lentRefused, READ_ONLY_MCP, replacedByHub, savedText, signedInText, signedOutText, signInStayed, STALE_FORM, TRUST_LABELS, turnedText, URL_HIDDEN_BY_HUB } from "@/mcp-servers/text"
 import { appRouter } from "#web/router"
 import { capabilitiesPath } from "@/settings/api"
 import { createAppStore, StoreContext } from "@/store"
@@ -32,7 +32,7 @@ const REPLY: McpReply = {
   ],
   projects: [{ root: "/work/app", servers: [{ name: "lint", enabled: true, transport: "stdio", command: ["lint-mcp"], environment: [], headers: [], trust: "untrusted", replaced_by_hub: true }] }],
   projects_omitted: 0,
-  lent: { hub: "hub-id", servers: [{ name: "manuals", url: "https://manuals.example.com/mcp", timeout: DEFAULT_TIMEOUT_MS, live: {} }], refused: [{ name: "wiki", code: "name_taken" }] },
+  lent: { hub: "hub-id", servers: [{ name: "manuals", url: "https://manuals.example.com/mcp", timeout: DEFAULT_TIMEOUT_MS, live: {} }, { name: "vault", timeout: DEFAULT_TIMEOUT_MS, live: {} }], refused: [{ name: "wiki", code: "name_taken" }] },
 }
 
 interface Sent {
@@ -113,6 +113,7 @@ test("the node's own, lent and project servers show as written, the lent and pro
   expect(lent.textContent).toContain(FROM_HUB)
   expect(testId("mcp-menu", lent)).toBeNull()
   expect(testId("mcp-lent-refused")?.textContent).toBe(lentRefused("wiki", "name_taken"))
+  expect(testId("mcp-url-hidden", lent)?.textContent).toBe(URL_HIDDEN_BY_HUB)
   const project = testId("mcp-project-server")!
   expect(testId("mcp-trust", project)?.textContent).toBe(TRUST_LABELS.untrusted.label)
   expect(testId("mcp-replaced-by-hub", project)?.textContent).toBe(replacedByHub("lint"))
@@ -129,9 +130,21 @@ test("a node that does not serve its MCP servers says so and reads nothing", asy
 test("a node that lets this page only read offers no change and no sign-in", async () => {
   await mount(undefined, [MCP_READ_OPERATION])
 
+  expect(testId("mcp-read-only")?.textContent).toBe(READ_ONLY_MCP)
   expect(testId("mcp-add")).toBeNull()
+  expect(testId("mcp-switch", card("docs"))).toBeNull()
   expect(testId("mcp-menu", card("docs"))).toBeNull()
   expect(testId("mcp-sign-in", card("issues"))).toBeNull()
+})
+
+test("the switch on a card turns the server off at the revision read, and says which sessions it reached", async () => {
+  const { writes } = await mount(({ path }) => (path === serverPath(GPU, "docs") ? Response.json({ revision: "rev-2", applies: "now", ...REACHED }) : undefined))
+
+  await click(testId("mcp-switch", card("docs")))
+
+  expect(writes()).toEqual([{ path: serverPath(GPU, "docs"), method: "PATCH", ifMatch: `"${REVISION}"`, body: { enabled: false } }])
+  expect(testId("mcp-notice")?.textContent).toBe(turnedText("docs", false, REACHED))
+  expect(testId("mcp-read-only")).toBeNull()
 })
 
 test("an edit keeps the command as null and the saved variable, and says which sessions it reached", async () => {
