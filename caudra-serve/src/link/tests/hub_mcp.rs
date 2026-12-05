@@ -19,6 +19,7 @@ use caudra_config::PROJECT_DIR;
 use caudra_config::config_version::CONFIG_VERSION_KEY;
 use caudra_config::global_config_dir;
 use caudra_config::mcp::{MCP_FILE, MCP_VERSION};
+use caudra_config::providers::PROVIDERS_FILE;
 use caudra_link::control::{
     LeaseGrant, LeaseOutcome, MAX_CONTROL_MESSAGE, REFUSED_NAME_TAKEN, REFUSED_STALE_DEFINITION,
 };
@@ -138,9 +139,8 @@ const FIRST_HIDDEN_URL: &str = "https://first-hidden-canary.example.com/mcp";
 const SECOND_HIDDEN_URL: &str = "https://second-hidden-canary.example.com/mcp";
 const HIDDEN_HOST: &str = "hidden-canary";
 const SHOWN_URL: &str = "a hidden URL reached";
-/// The HTTP client's own debug and trace lines, which name the address each
-/// connection dials and which Caudra's default `info` log level leaves out.
-const CONNECTION_POOL_TARGET: &str = " hyper_util::";
+/// The path of the URL the hub hides, apart from its host.
+const HIDDEN_PATH: &str = "/hidden-path-canary";
 /// One byte past the most a `{file:PATH}` reference reads.
 const OVER_FILE_LIMIT: usize = (1 << 20) + 1;
 
@@ -650,27 +650,62 @@ fn a_session_reaches_a_url_the_hub_hides_and_never_shows_it() {
     let authority = lent
         .url
         .split_once("://")
-        .and_then(|(_, rest)| rest.strip_suffix(ENDPOINT_PATH))
+        .and_then(|(_, rest)| rest.strip_suffix(HIDDEN_PATH))
         .unwrap();
-    let logged = logs.text();
-    let text = logged
-        .lines()
-        .filter(|line| !line.contains(CONNECTION_POOL_TARGET))
-        .collect::<Vec<_>>()
-        .join("\n");
+    let text = logs.text();
     let (errors, status) = (lent.errors.to_string(), format!("{info:?}"));
-    for (surface, shown) in [
-        (LOGS, &text),
-        (HUB_REPLY, &page.body),
-        (SESSION_ERRORS, &errors),
-        (SESSION_STATUS, &status),
-    ] {
-        assert!(!shown.contains(authority), "{SHOWN_URL}: {surface}");
+    for canary in [authority, HIDDEN_PATH] {
+        for (surface, shown) in [
+            (LOGS, &text),
+            (HUB_REPLY, &page.body),
+            (SESSION_ERRORS, &errors),
+            (SESSION_STATUS, &status),
+        ] {
+            assert!(!shown.contains(canary), "{SHOWN_URL}: {surface}");
+        }
+        assert_eq!(
+            files_holding(lent.linked.node.root(), canary),
+            Vec::<PathBuf>::new()
+        );
     }
-    assert_eq!(
-        files_holding(lent.linked.node.root(), authority),
-        Vec::<PathBuf>::new()
+    println!("{OWN_CONFIG_DONE}");
+}
+
+/// A server the hub turns off leaves the node at once, even while the
+/// hub's `providers.toml` does not load, and a call bound to it before
+/// never reaches it.
+#[test]
+fn a_server_the_hub_turns_off_withdraws_a_bound_call_while_its_providers_do_not_load() {
+    if env::var_os(OWN_CONFIG_ENV).is_none() {
+        in_own_config(thread::current().name().unwrap(), &[]);
+        return;
+    }
+    let project = TempDir::new().unwrap();
+    let lent = LentSession::start(project.path());
+    let bound = lent.lookup();
+    fs::write(
+        global_config_dir().unwrap().join(PROVIDERS_FILE),
+        BROKEN_TOML,
+    )
+    .unwrap();
+
+    write_mcp(
+        HUB_MCP_FILE.get().unwrap(),
+        &format!(
+            "[mcp.{OPEN}]\nurl = \"{}\"\nallow_private = true\nenabled = false\n",
+            lent.url
+        ),
     );
+    let links = lent.linked.rig.hub.server.links().unwrap();
+    links.hub_accounts().mcp_servers_changed();
+    lent.until(NEVER_DROPPED, |source| source.is_none());
+
+    let called = future::block_on(bound.call(&json!({}), &CallScope::none()));
+    assert!(
+        matches!(called, Err(McpError::Withdrawn { .. })),
+        "{called:?}"
+    );
+    assert_eq!(lent.calls.try_iter().count(), 0);
     println!("{OWN_CONFIG_DONE}");
 }
 
@@ -1147,11 +1182,15 @@ impl LentSession {
             Lending::Headers => format!("headers = {{ {AUTHORIZATION} = \"{HEADER_SECRET}\" }}\n"),
             _ => String::new(),
         };
+        let url = match lending {
+            Lending::HiddenUrl => served.url.replace(ENDPOINT_PATH, HIDDEN_PATH),
+            _ => served.url.clone(),
+        };
         let written = if lending == Lending::HiddenUrl {
-            place_url(&hub_file, Some(&served.url));
+            place_url(&hub_file, Some(&url));
             URL_REFERENCE.to_owned()
         } else {
-            served.url.clone()
+            url.clone()
         };
         write_mcp(
             &hub_file,
@@ -1190,7 +1229,7 @@ impl LentSession {
         ));
         let lent = Self {
             linked,
-            url: served.url,
+            url,
             session,
             errors,
             calls: served.calls,

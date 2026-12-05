@@ -1742,6 +1742,20 @@ fn a_hidden_url_reaches_the_digest_only_through_its_mark() {
     assert_ne!(remarked.digest(), hidden.digest());
 }
 
+/// A hidden URL prints as a placeholder, so a debug line never shows it.
+#[test_case(false, true ; "shown_url")]
+#[test_case(true, false ; "hidden_url")]
+fn a_hub_mcp_server_prints_its_url_unless_hidden(hidden: bool, shows_url: bool) {
+    let mut lent = lent_mcp();
+    if hidden {
+        hidden_mcp(&mut lent);
+    }
+
+    let printed = format!("{lent:?}");
+
+    assert_eq!(printed.contains(LENT_MCP_URL), shows_url, "{printed}");
+}
+
 #[test_case("Bearer sk-1", true ; "a_token")]
 #[test_case("a\tb c", true ; "spaces_and_tabs")]
 #[test_case("a\r\nHost: b", false ; "a_line_break")]

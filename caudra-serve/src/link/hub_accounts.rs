@@ -10,6 +10,7 @@ use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Display;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -262,6 +263,9 @@ pub(crate) struct HubAccountsStore {
     /// Moves each time a node's accounts change or are taken off it, so a
     /// lease authorized before the change is checked again before it goes.
     generations: Mutex<HashMap<String, u64>>,
+    /// Moves each time the hub's own MCP servers change, which every
+    /// node's generation takes in.
+    mcp_generation: AtomicU64,
     /// The hub's custom providers and model endpoints each node last
     /// refused.
     refusals: Mutex<HashMap<String, Refusals>>,
@@ -341,6 +345,7 @@ impl HubAccountsStore {
             changed: watch::Sender::new(0),
             readings: Mutex::default(),
             generations: Mutex::default(),
+            mcp_generation: AtomicU64::default(),
             refusals: Mutex::default(),
             grants: Mutex::default(),
             awaited: Mutex::default(),
@@ -485,7 +490,8 @@ impl HubAccountsStore {
             .unwrap_or_default()
     }
 
-    /// Where node `id`'s accounts stand: moves with each change to them.
+    /// Where node `id`'s accounts stand: moves with each change to them and
+    /// to the hub's own MCP servers.
     pub(crate) fn generation(&self, id: &str) -> u64 {
         self.generations
             .lock()
@@ -493,6 +499,18 @@ impl HubAccountsStore {
             .get(id)
             .copied()
             .unwrap_or_default()
+            .wrapping_add(self.mcp_generation.load(Ordering::SeqCst))
+    }
+
+    /// Moves every node on after the hub's own MCP servers changed, so a
+    /// lease authorized before is checked again before it goes, and wakes
+    /// each link to tell its node what it may use now.
+    pub(crate) fn mcp_servers_changed(&self) {
+        {
+            let _writing = self.writing();
+            self.mcp_generation.fetch_add(1, Ordering::SeqCst);
+        }
+        self.changed.send_modify(|_| {});
     }
 
     fn moved_on(&self, id: &str) {
@@ -932,7 +950,7 @@ fn decode(data: Option<&[u8]>) -> Result<Stored, StoreError> {
 /// still stores and may lend, with how each signs in, and a digest of each
 /// key, which moves when the key is replaced, in the tenure of this hub's
 /// management of the node.
-#[derive(Debug, Default, PartialEq)]
+#[derive(Debug, Default, Clone, PartialEq)]
 pub(super) struct Lending {
     pub tenure: Option<Locator>,
     pub accounts: Vec<HubAccount>,
@@ -956,12 +974,13 @@ pub(super) fn lent_to(links: &LinkHub, id: &str) -> Result<Lending, Failure> {
     let (assigned, endpoints, mcp) = given.map_or_else(Default::default, |given| {
         (given.assigned, given.endpoints, given.mcp)
     });
-    let stored = vault(&links.store)?;
-    let exports = Exports::read()?;
     let mut lending = Lending {
         tenure: Some(tenure),
+        mcp: lendable_mcp(links, id, &mcp),
         ..Lending::default()
     };
+    let stored = vault(&links.store)?;
+    let exports = Exports::read()?;
     for held in assigned {
         let Some(account) = stored.iter().find(|account| {
             unlendable(account, &exports).is_none() && Assignment::of(account) == held
@@ -993,16 +1012,34 @@ pub(super) fn lent_to(links: &LinkHub, id: &str) -> Result<Lending, Failure> {
             lending.endpoints.push(endpoint.clone());
         }
     }
-    if !mcp.is_empty() {
-        lending.mcp = match McpExports::read(links) {
-            Ok(exports) => exports.lendable_all(&mcp),
-            Err(error) => {
-                tracing::warn!(node = %id, %error, "lent no MCP server: the hub's mcp.toml did not load");
-                Vec::new()
-            }
-        };
-    }
     Ok(lending)
+}
+
+/// What node `id` may use of the hub's MCP servers in `tenure`, read apart
+/// from the rest it lends, so a hub whose accounts or `providers.toml`
+/// cannot be read still withdraws a server it no longer lends.
+pub(super) fn lent_mcp_alone(
+    links: &LinkHub,
+    id: &str,
+    tenure: &Locator,
+) -> Result<Vec<HubMcpServer>, Failure> {
+    let held = links.hub_accounts.mcp(id, Some(tenure))?;
+    Ok(lendable_mcp(links, id, &held))
+}
+
+/// The definitions of `held` the hub may lend node `id` now, none while its
+/// `mcp.toml` does not load.
+fn lendable_mcp(links: &LinkHub, id: &str, held: &[McpHeld]) -> Vec<HubMcpServer> {
+    if held.is_empty() {
+        return Vec::new();
+    }
+    match McpExports::read(links) {
+        Ok(exports) => exports.lendable_all(held),
+        Err(error) => {
+            tracing::warn!(node = %id, %error, "lent no MCP server: the hub's mcp.toml did not load");
+            Vec::new()
+        }
+    }
 }
 
 /// The definitions of the MCP servers node `id` was given in `tenure`

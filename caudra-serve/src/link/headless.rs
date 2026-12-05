@@ -595,6 +595,7 @@ impl LinkedProcess {
             limits,
             model_tests: Arc::default(),
             mcp_sign_ins: McpSignIns::default(),
+            hub_lending: None,
         }));
         let sessions = Arc::new(HostedSessions::new(
             Arc::clone(&acp),

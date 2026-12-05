@@ -12,13 +12,15 @@ use caudra_providers::provider::{PROVIDER_PRIORITY, custom_default, signed_in_de
 use caudra_providers::{HistoryItem, active_history_items, resolve_history_head};
 use caudra_storage::StateDir;
 use caudra_storage::id::{ItemId, SessionId};
-use caudra_storage::log::{LogSinkGuard, RotatingFileWriter};
+use caudra_storage::log::{LogSinkGuard, RotatingFileWriter, names_no_address};
 use caudra_storage::model::read_model;
 use caudra_storage::sessions::change_stores;
 use caudra_storage::sessions::{StoredMode, set_eager_load_limit};
 use caudra_workcell::LocalChangeStores;
-use tracing::field;
-use tracing_subscriber::layer::SubscriberExt;
+use tracing::{Subscriber, field};
+use tracing_subscriber::filter::{FilterExt, filter_fn};
+use tracing_subscriber::layer::{Filter, SubscriberExt};
+use tracing_subscriber::registry::LookupSpan;
 use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::{EnvFilter, Layer};
 
@@ -261,9 +263,14 @@ pub fn init_logging(storage_config: &caudra_config::StorageConfig) -> LoggingGua
     LoggingGuard(guard)
 }
 
-/// `RUST_LOG` still wins so a one-off debugging session needs no config edit.
-fn file_filter(level: caudra_config::LogLevel) -> EnvFilter {
-    EnvFilter::try_from_env(RUST_LOG).unwrap_or_else(|_| EnvFilter::new(level.as_str()))
+/// `RUST_LOG` still wins so a one-off debugging session needs no config edit,
+/// except over the HTTP stack's own lines, which never go below `info`.
+fn file_filter<S: Subscriber + for<'a> LookupSpan<'a>>(
+    level: caudra_config::LogLevel,
+) -> impl Filter<S> {
+    EnvFilter::try_from_env(RUST_LOG)
+        .unwrap_or_else(|_| EnvFilter::new(level.as_str()))
+        .and(filter_fn(names_no_address))
 }
 
 /// The first line of every run. Reading a log without knowing the version, the

@@ -1,3 +1,4 @@
+pub(super) use caudra_storage::log::HIDDEN_URL;
 use serde_json::{Map, Value};
 use thiserror::Error;
 use url::Url;
@@ -15,8 +16,6 @@ const HTTP_UNAUTHORIZED: u16 = 401;
 const HTTP_FORBIDDEN: u16 = 403;
 const REQUIRED_CAPABILITIES_KEY: &str = "requiredCapabilities";
 const CAPABILITY_SEPARATOR: &str = ", ";
-/// What stands in an error for a URL this process never shows.
-pub(super) const HIDDEN_URL: &str = "[hidden URL]";
 
 #[derive(Debug, Error)]
 pub enum McpError {

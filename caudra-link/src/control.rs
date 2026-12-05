@@ -1,6 +1,7 @@
 use base64::{Engine, prelude::BASE64_URL_SAFE_NO_PAD};
 use bytes::Bytes;
 use caudra_storage::auth::{McpServerName, validate_name};
+use caudra_storage::log::HIDDEN_URL;
 use caudra_terminal_host::status::PaneMode;
 use futures::{
     future::poll_fn,
@@ -762,7 +763,7 @@ pub enum HubMcpAuth {
 /// can compute of the URL as written and as read, then stands in for the
 /// URL in the digest, so the digest moves with the URL and reveals nothing
 /// of it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HubMcpServer {
     pub version: u32,
     pub name: String,
@@ -785,6 +786,33 @@ pub struct HubMcpServer {
 
 fn is_false(value: &bool) -> bool {
     !value
+}
+
+/// Shows a hidden URL as [`HIDDEN_URL`].
+impl fmt::Debug for HubMcpServer {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("HubMcpServer")
+            .field("version", &self.version)
+            .field("name", &self.name)
+            .field(
+                "url",
+                &if self.url_hidden {
+                    HIDDEN_URL
+                } else {
+                    &self.url
+                },
+            )
+            .field("timeout", &self.timeout)
+            .field("auth", &self.auth)
+            .field("allow_private", &self.allow_private)
+            .field("headers", &self.headers)
+            .field("sign_in", &self.sign_in)
+            .field("url_hidden", &self.url_hidden)
+            .field("url_mark", &self.url_mark)
+            .field("unknown", &self.unknown)
+            .finish()
+    }
 }
 
 impl HubMcpServer {

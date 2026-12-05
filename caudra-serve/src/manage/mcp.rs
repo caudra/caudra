@@ -684,6 +684,15 @@ async fn tell(state: &NodeState, command: impl Fn() -> McpCommand) -> Reached {
     told
 }
 
+/// Has the running sessions read the global file again after a change,
+/// and a hub that lends from it tell each node what it may use now.
+async fn reread(state: &NodeState) -> Reached {
+    if let Some(lending) = &state.hub_lending {
+        lending.mcp_servers_changed();
+    }
+    tell(state, || McpCommand::Reread).await
+}
+
 async fn read(State(state): State<Arc<NodeState>>) -> Response {
     let path = match global_file(&state) {
         Ok(path) => path,
@@ -763,8 +772,8 @@ fn lent_listed(lent: LentMcp, live: &HashMap<String, Live>) -> Option<LentListed
             .into_iter()
             .map(|server| LentServer {
                 live: live.get(&server.name).cloned().unwrap_or_default(),
-                url: (!server.url_hidden).then(|| shown_url(&server.url)),
-                url_hidden: server.url_hidden,
+                url: server.url_mark.is_none().then(|| shown_url(&server.url)),
+                url_hidden: server.url_mark.is_some(),
                 timeout: server.timeout_ms,
                 name: server.name,
             })
@@ -1074,7 +1083,7 @@ async fn save(
         Ok((added, revision)) => {
             tracing::info!(server = %name, added, fields = %named.join(KEYS_SEPARATOR), "saved an MCP server for the hub");
             let revision = etag(&revision);
-            let told = tell(&state, || McpCommand::Reread).await;
+            let told = reread(&state).await;
             let status = if added {
                 StatusCode::CREATED
             } else {
@@ -1447,7 +1456,7 @@ async fn toggle(
         Ok(revision) => {
             tracing::info!(server = %name, enabled, "turned an MCP server on or off for the hub");
             let revision = etag(&revision);
-            let told = tell(&state, || McpCommand::Reread).await;
+            let told = reread(&state).await;
             with_etag(
                 &revision.clone(),
                 Json(Toggled {
@@ -1504,7 +1513,7 @@ async fn remove(
         Err(refusal) => return refusal.into(),
     };
     let told = if configured {
-        tell(&state, || McpCommand::Reread).await
+        reread(&state).await
     } else {
         Reached::default()
     };
@@ -2035,6 +2044,7 @@ mod tests {
     const COMMAND: &str = "docs-server";
     const OTHER_COMMAND: &str = "other-server";
     const REMOTE_URL: &str = "https://mcp.example.com/mcp";
+    const URL_MARK: &str = "hub-mark";
     const PLAIN_URL: &str = "http://mcp.example.com/mcp";
     const KEPT_URL: &str = "https://mcp.example.com#part";
     const CLIENT_ID: &str = "static-client";
@@ -2436,9 +2446,13 @@ mod tests {
         }
     }
 
+    /// A change reaches the running sessions, and the links of the hub,
+    /// which tell its nodes at once what they may use of its servers now.
     #[test]
     fn toggling_reconnecting_and_removing_reach_every_running_session() {
         let node = Node::serving(&stdio_server());
+        let mut lending = node.server.server.links().unwrap().hub_accounts().changes();
+        lending.borrow_and_update();
 
         let toggled = node.send(
             Method::PATCH,
@@ -2449,6 +2463,7 @@ mod tests {
         assert_eq!(toggled.status, StatusCode::OK, "{}", toggled.body);
         assert!(node.file().contains("enabled = false"), "{}", node.file());
         assert!(node.told(|command| matches!(command, McpCommand::Reread)));
+        assert!(lending.has_changed().unwrap());
 
         let reconnected = node.send(
             Method::POST,
@@ -3247,7 +3262,7 @@ mod tests {
             servers: vec![LentMcpServer {
                 name: HTTP.to_owned(),
                 url: REMOTE_URL.to_owned(),
-                url_hidden: hidden,
+                url_mark: hidden.then(|| URL_MARK.to_owned()),
                 timeout_ms: DEFAULT_TIMEOUT_MS,
                 allow_private: false,
                 auth: LentMcpAuth::None,

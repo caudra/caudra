@@ -532,7 +532,7 @@ fn lent(server: &HubMcpServer) -> LentMcpServer {
     LentMcpServer {
         name: server.name.clone(),
         url: server.url.clone(),
-        url_hidden: server.url_hidden,
+        url_mark: server.url_mark.clone(),
         timeout_ms: server.timeout,
         allow_private: server.allow_private,
         auth: match server.auth {

@@ -38,8 +38,8 @@ use crate::auth::{Auth, Principal, require_admitted_origin, require_cli, require
 use crate::compression::compressed;
 use crate::grouped::{self, PROJECT_SESSIONS_PATH, WORKTREE_SESSIONS_PATH};
 use crate::link::{
-    LinkHub, LinkingUnavailable, LiveNodePolicy, NodeLimits, PAUSED, PolicyAdmission,
-    RoutingRefusal, Selection,
+    HubAccountsStore, LinkHub, LinkingUnavailable, LiveNodePolicy, NodeLimits, PAUSED,
+    PolicyAdmission, RoutingRefusal, Selection,
 };
 use crate::manage::accounts::Accounts;
 use crate::manage::mcp::McpSignIns;
@@ -431,6 +431,9 @@ pub(crate) struct NodeState {
     pub limits: Option<NodeLimits>,
     pub model_tests: Arc<ModelTests>,
     pub mcp_sign_ins: McpSignIns,
+    /// What the hub lends its nodes, told each time its own global
+    /// `mcp.toml` changes here. `None` on a node that lends nothing.
+    pub hub_lending: Option<Arc<HubAccountsStore>>,
 }
 
 impl NodeState {

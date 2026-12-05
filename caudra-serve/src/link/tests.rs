@@ -500,6 +500,7 @@ impl TestNode {
                 limits: None,
                 model_tests: Arc::default(),
                 mcp_sign_ins: McpSignIns::default(),
+                hub_lending: None,
             });
             let sessions = HostedSessions::new(agent, feed, state_dir.clone());
             (

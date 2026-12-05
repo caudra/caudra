@@ -21,6 +21,7 @@ use caudra_storage::accounts::{
     list_accounts, load_account,
 };
 use caudra_storage::auth::OAuthTokens;
+use caudra_storage::log::HIDDEN_URL;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -299,17 +300,39 @@ pub enum LentMcpAuth {
 /// private address, how it signs in, and `definition`, which binds it to
 /// its lend: the tenure the hub lent it in and the digest of its
 /// definition, which whatever it signs in with is leased for alone.
-/// `url_hidden` marks a URL the hub read from a variable or a file, which
-/// this process sends to but never shows or logs.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// `url_mark`, the hub's mark of a URL it read from a variable or a file,
+/// marks one this process sends to but never shows or logs.
+#[derive(Clone, PartialEq, Eq)]
 pub struct LentMcpServer {
     pub name: String,
     pub url: String,
-    pub url_hidden: bool,
+    pub url_mark: Option<String>,
     pub timeout_ms: u64,
     pub allow_private: bool,
     pub auth: LentMcpAuth,
     pub definition: String,
+}
+
+/// Shows a hidden URL as [`HIDDEN_URL`].
+impl fmt::Debug for LentMcpServer {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("LentMcpServer")
+            .field("name", &self.name)
+            .field(
+                "url",
+                &match self.url_mark {
+                    Some(_) => HIDDEN_URL,
+                    None => &self.url,
+                },
+            )
+            .field("url_mark", &self.url_mark)
+            .field("timeout_ms", &self.timeout_ms)
+            .field("allow_private", &self.allow_private)
+            .field("auth", &self.auth)
+            .field("definition", &self.definition)
+            .finish()
+    }
 }
 
 /// A server the managing hub lends that this node refused, and the code
