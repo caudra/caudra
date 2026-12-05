@@ -6,6 +6,9 @@
 //! The active file is replaced atomically through [`PrivateFile`], under its exclusive lock,
 //! taken with bounded retries and never waited on. Publishing compares and swaps the active
 //! revision. Unreferenced objects are not collected yet.
+//!
+//! A revision's compiled UI is a tree of its own in the same object store, which
+//! `<name>/ui/<digest>` names with the compiler ABI it was built under.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -21,9 +24,15 @@ use workcell_snapshot_store::{
 use crate::bundle::{Bundle, BundleError, MAX_FILE_BYTES};
 use crate::meta::{MetaError, is_app_name, parse_app};
 use crate::tree::write_tree;
+use crate::ui::UiModules;
 
 const OBJECTS_DIR: &str = ".objects";
 const ACTIVE_FILE: &str = "active";
+const UI_BUILDS_DIR: &str = "ui";
+const MAX_UI_BUILD_BYTES: usize = 4096;
+/// Tries to save a UI build: a writer that loses the race once tries again.
+const UI_BUILD_ATTEMPTS: usize = 2;
+const DIGEST_HEX_LEN: usize = 64;
 /// Revisions kept in an app's history, oldest dropped first.
 pub const MAX_HISTORY: usize = 64;
 const MAX_ACTIVE_BYTES: usize = 1024 * 1024;
@@ -58,6 +67,14 @@ struct ActiveFile {
     history: Vec<Revision>,
 }
 
+/// Where a revision's compiled UI is, and the compiler ABI that built it.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UiBuild {
+    abi: String,
+    tree: String,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
     #[error(transparent)]
@@ -90,6 +107,8 @@ pub enum StoreError {
     Corrupt(String),
     #[error("revision {0} does not hold the files its digest names")]
     DigestMismatch(String),
+    #[error("{0:?} is not a revision digest")]
+    InvalidDigest(String),
 }
 
 fn show(digest: &Option<String>) -> &str {
@@ -254,6 +273,14 @@ impl RevisionStore {
         Ok(self.objects.read_blob(&entry.content.oid)?)
     }
 
+    /// Whether a revision holds `path`, without reading any file.
+    pub fn holds(&self, revision: &Revision, path: &str) -> Result<bool, StoreError> {
+        Ok(self
+            .entries(revision)?
+            .iter()
+            .any(|entry| entry.path == path))
+    }
+
     /// Every file of a revision, checked against its digest.
     pub fn bundle(&self, revision: &Revision) -> Result<Bundle, StoreError> {
         let files = self
@@ -288,14 +315,103 @@ impl RevisionStore {
         Ok(revision.digest)
     }
 
+    /// The UI modules of revision `digest` of the app, compiled under `abi`, or `None` when they
+    /// were never compiled or another ABI compiled them.
+    pub fn ui_build(
+        &self,
+        name: &str,
+        digest: &str,
+        abi: &str,
+    ) -> Result<Option<UiModules>, StoreError> {
+        let Some(data) = self.ui_build_file(name, digest)?.load()?.data else {
+            return Ok(None);
+        };
+        let build: UiBuild =
+            serde_json::from_slice(&data).map_err(|_| StoreError::Corrupt(name.to_owned()))?;
+        if build.abi != abi {
+            return Ok(None);
+        }
+        let tree: SnapshotId = build.tree.parse()?;
+        self.objects
+            .entries(&tree)?
+            .into_iter()
+            .map(|entry| Ok((entry.path, self.objects.read_blob(&entry.content.oid)?)))
+            .collect::<Result<UiModules, StoreError>>()
+            .map(Some)
+    }
+
+    /// Keeps `modules`, compiled under `abi` from revision `digest` of the app, in place of a
+    /// build under another ABI. Once this returns, a build of exactly that revision under `abi`
+    /// is kept: this one, or one another writer saved first.
+    pub fn save_ui_build(
+        &self,
+        name: &str,
+        digest: &str,
+        abi: &str,
+        modules: &UiModules,
+    ) -> Result<(), StoreError> {
+        let tree = self.write_files(
+            modules
+                .iter()
+                .map(|(path, content)| (path.as_str(), content.as_slice())),
+        )?;
+        let file = self.ui_build_file(name, digest)?;
+        let encoded = serde_json::to_vec(&UiBuild {
+            abi: abi.to_owned(),
+            tree,
+        })
+        .map_err(|_| StoreError::Corrupt(name.to_owned()))?;
+        let mut attempts = 0;
+        loop {
+            let snapshot = file.load()?;
+            if let Some(data) = &snapshot.data
+                && serde_json::from_slice::<UiBuild>(data).is_ok_and(|kept| kept.abi == abi)
+            {
+                return Ok(());
+            }
+            attempts += 1;
+            match file.compare_exchange(&snapshot.revision, Some(&encoded)) {
+                Ok(_) => return Ok(()),
+                Err(PrivateFileError::Busy | PrivateFileError::Conflict)
+                    if attempts < UI_BUILD_ATTEMPTS => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+
+    fn ui_build_file(&self, name: &str, digest: &str) -> Result<PrivateFile, StoreError> {
+        if !is_app_name(name) {
+            return Err(StoreError::InvalidName(name.to_owned()));
+        }
+        if digest.len() != DIGEST_HEX_LEN || !digest.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err(StoreError::InvalidDigest(digest.to_owned()));
+        }
+        Ok(PrivateFile::new(
+            self.root.join(name).join(UI_BUILDS_DIR).join(digest),
+            MAX_UI_BUILD_BYTES,
+        )?)
+    }
+
     fn write(&self, bundle: &Bundle) -> Result<String, StoreError> {
-        let mut entries = Vec::with_capacity(bundle.files().len());
+        self.write_files(
+            bundle
+                .files()
+                .iter()
+                .map(|(path, content)| (path.as_str(), content.as_slice())),
+        )
+    }
+
+    fn write_files<'a>(
+        &self,
+        files: impl ExactSizeIterator<Item = (&'a str, &'a [u8])>,
+    ) -> Result<String, StoreError> {
+        let mut entries = Vec::with_capacity(files.len());
         let mut total_bytes = 0;
-        for (path, content) in bundle.files() {
+        for (path, content) in files {
             let written = self.objects.write_blob(content)?;
             total_bytes += content.len() as u64;
             entries.push(Entry {
-                path: path.clone(),
+                path: path.to_owned(),
                 content: Content {
                     kind: EntryKind::File,
                     oid: written.oid,
@@ -385,6 +501,7 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     use tempfile::TempDir;
+    use test_case::test_case;
 
     use super::*;
     use crate::bundle::APP_SOURCE;
@@ -394,6 +511,10 @@ mod tests {
     const NAME: &str = "notes";
     const TEST_FILE: &str = "tests/add.json";
     const TEST_CONTENT: &str = "{\"tool\": \"add\"}";
+    const ABI: &str = "compiler-one";
+    const OTHER_ABI: &str = "compiler-two";
+    const UI_MODULE: &str = "ui/index.js";
+    const UI_JAVASCRIPT: &[u8] = b"export default () => null;";
 
     fn source(description: &str) -> String {
         format!(
@@ -512,6 +633,42 @@ mod tests {
         );
         let refused = store.checkout(NAME, None, &target).unwrap_err();
         assert!(matches!(refused, StoreError::DestinationExists(_)));
+    }
+
+    #[test_case("../active" ; "a_path")]
+    #[test_case("0123" ; "too_short")]
+    fn a_ui_build_is_named_only_by_a_revision_digest(digest: &str) {
+        let (_root, store) = store();
+        assert!(matches!(
+            store.ui_build(NAME, digest, ABI),
+            Err(StoreError::InvalidDigest(_))
+        ));
+    }
+
+    #[test]
+    fn a_ui_build_is_kept_under_the_abi_that_built_it() {
+        let (_root, store) = store();
+        let digest = publish(&store, "One", None).unwrap().digest;
+        let modules = UiModules::from([(UI_MODULE.to_owned(), UI_JAVASCRIPT.to_vec())]);
+
+        store.save_ui_build(NAME, &digest, ABI, &modules).unwrap();
+
+        assert_eq!(store.ui_build(NAME, &digest, ABI).unwrap(), Some(modules));
+        assert_eq!(store.ui_build(NAME, &digest, OTHER_ABI).unwrap(), None);
+    }
+
+    #[test]
+    fn a_ui_build_another_writer_saved_under_the_same_abi_is_kept() {
+        let (_root, store) = store();
+        let digest = publish(&store, "One", None).unwrap().digest;
+        let first = UiModules::from([(UI_MODULE.to_owned(), UI_JAVASCRIPT.to_vec())]);
+        store.save_ui_build(NAME, &digest, ABI, &first).unwrap();
+
+        store
+            .save_ui_build(NAME, &digest, ABI, &UiModules::new())
+            .unwrap();
+
+        assert_eq!(store.ui_build(NAME, &digest, ABI).unwrap(), Some(first));
     }
 
     #[test]

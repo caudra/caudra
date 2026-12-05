@@ -32,13 +32,16 @@ use crate::host::{AppHost, WithoutSecrets};
 use crate::meta::{AppMeta, ToolSpec, parse_app};
 use crate::state::{Committed, Memory, Stored};
 use crate::store::{Published, Revision, RevisionStore, StoreError};
-use crate::validate::{Report, validate};
+use crate::ui::{self, UI_ENTRY, UiLimits, UiModules};
+use crate::validate::{Diagnostic, validate};
 
 const APPS_DIR: &str = "apps";
 /// Compiled revisions kept in memory.
 const MAX_PROGRAMS: usize = 64;
 /// Parsed revision headers kept in memory.
 const MAX_METAS: usize = 256;
+/// Compiled revision UIs kept in memory.
+const MAX_UIS: usize = 16;
 const MAX_SCHEMA_ERRORS: usize = 8;
 /// The most runs one page of [`Apps::runs`] returns.
 pub const MAX_RUNS_PAGE: usize = 500;
@@ -67,6 +70,43 @@ pub struct Invocation {
 pub struct Installed {
     pub revision: Revision,
     pub meta: Arc<AppMeta>,
+}
+
+/// Where an installed app stands: its active revision, and the clock its committed state moves.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AppClock {
+    pub name: String,
+    pub revision: String,
+    pub state_clock: u64,
+}
+
+/// What a call of a tool from the web UI runs with, read once so the call uses exactly what the
+/// user was shown and approved: the revision, the connections its roles are bound to, and the
+/// fingerprint an approval of the tool holds for.
+#[derive(Debug, Clone)]
+pub struct UiAuthority {
+    installation: AppId,
+    revision: Revision,
+    /// The connections the call may use, as [`Apps::invoke_ui`] passes them.
+    pub bindings: Vec<AppBinding>,
+    /// SHA-256 over the tool as the revision declares it, what the app uses, the code of
+    /// `app.ts` and the bindings: a change to any of them takes an approval back.
+    pub fingerprint: String,
+}
+
+impl UiAuthority {
+    /// What the user approves by confirming one call of `tool` of the app `name` with `input`
+    /// under this authority, which the confirmation names back.
+    pub fn approval(&self, name: &str, tool: &str, input: &Value) -> String {
+        let approval = json!({
+            "app": name,
+            "revision": self.revision.digest,
+            "tool": tool,
+            "input": sha256_hex(&[canonical_json(input).as_bytes()]),
+            "authority": self.fingerprint,
+        });
+        sha256_hex(&[canonical_json(&approval).as_bytes()])
+    }
 }
 
 /// The state a draft's trial reads.
@@ -136,6 +176,7 @@ pub struct Apps {
     limits: AppLimits,
     programs: Mutex<HashMap<String, Arc<Program>>>,
     metas: Mutex<HashMap<String, Arc<AppMeta>>>,
+    uis: Mutex<HashMap<String, Arc<UiModules>>>,
 }
 
 impl Apps {
@@ -152,6 +193,7 @@ impl Apps {
             limits,
             programs: Mutex::default(),
             metas: Mutex::default(),
+            uis: Mutex::default(),
         })
     }
 
@@ -206,10 +248,10 @@ impl Apps {
 
     /// Validates `bundle`, installs the app on its first publish, and makes the bundle its
     /// active revision if the active one is still `expected`, its roles bound as `bindings`
-    /// says. The bindings are written, for the new revision, before the active revision
-    /// changes: a crash between the two leaves the old revision active, and it keeps only the
-    /// bindings it would grant the same way. A revision may move the app's state version
-    /// forward but never back. What is published is exactly what was validated. Blocks.
+    /// says. The bindings and the compiled UI are written, for the new revision, before the
+    /// active revision changes: a crash between the two leaves the old revision active, and it
+    /// keeps only the bindings it would grant the same way. A revision may move the app's state
+    /// version forward but never back. What is published is exactly what was validated. Blocks.
     pub fn publish(
         &self,
         bundle: &Bundle,
@@ -218,8 +260,12 @@ impl Apps {
     ) -> Result<Published, InvokeError> {
         let report = validate(bundle)?;
         let Some(meta) = report.meta.as_ref().filter(|_| report.is_ok()) else {
-            return Err(InvokeError::Invalid(render(&report)));
+            return Err(InvokeError::Invalid(render(&report.diagnostics)));
         };
+        if !report.ui.is_empty() {
+            self.store
+                .save_ui_build(&meta.name, &bundle.digest(), &ui::abi()?, &report.ui)?;
+        }
         let installation = self.install(&meta.name)?;
         let published = self.store.publish(bundle, expected, |revision| {
             self.admit_state_version(&meta.name, revision)?;
@@ -295,6 +341,125 @@ impl Apps {
         Ok(self.database().bind_app_role(installation.id, binding)?)
     }
 
+    /// Every installed app with an active revision, as other processes left it too: the active
+    /// revision is read from disk and the state clock from the database on every call. Blocks.
+    pub fn clocks(&self) -> Result<Vec<AppClock>, InvokeError> {
+        let installations = self.database().app_installations()?;
+        let mut clocks = Vec::with_capacity(installations.len());
+        for installation in installations {
+            if let Some(revision) = self.store.active(&installation.name)? {
+                clocks.push(AppClock {
+                    name: installation.name,
+                    revision: revision.digest,
+                    state_clock: installation.state_clock,
+                });
+            }
+        }
+        Ok(clocks)
+    }
+
+    /// Whether `revision` has a UI.
+    pub fn has_ui(&self, revision: &Revision) -> Result<bool, InvokeError> {
+        Ok(self.store.holds(revision, UI_ENTRY)?)
+    }
+
+    /// The compiled UI modules of the app's published `revision`, `None` when it has no UI.
+    /// Modules a compiler of another ABI built are compiled again and kept. Blocks.
+    pub fn ui(
+        &self,
+        name: &str,
+        revision: &Revision,
+    ) -> Result<Option<Arc<UiModules>>, InvokeError> {
+        if let Some(modules) = lock(&self.uis).get(&revision.digest) {
+            return Ok(Some(Arc::clone(modules)));
+        }
+        if !self.has_ui(revision)? {
+            return Ok(None);
+        }
+        let abi = ui::abi()?;
+        let modules = match self.store.ui_build(name, &revision.digest, &abi)? {
+            Some(modules) => modules,
+            None => {
+                let bundle = self.store.bundle(revision)?;
+                let modules = ui::compile(&bundle, &UiLimits::default())?
+                    .map_err(|refusals| InvokeError::Invalid(render(&refusals)))?;
+                self.store
+                    .save_ui_build(name, &revision.digest, &abi, &modules)?;
+                modules
+            }
+        };
+        let modules = Arc::new(modules);
+        let mut uis = lock(&self.uis);
+        if uis.len() >= MAX_UIS {
+            uis.clear();
+        }
+        uis.insert(revision.digest.clone(), Arc::clone(&modules));
+        Ok(Some(modules))
+    }
+
+    /// What a web UI call of `tool` of the app at `revision`, which must be active, runs with.
+    /// Blocks.
+    pub fn ui_authority(
+        &self,
+        name: &str,
+        tool: &str,
+        revision: &str,
+    ) -> Result<UiAuthority, InvokeError> {
+        let installation = self.installation(name)?;
+        let active = self.active_revision(name, revision)?;
+        let program = self.program(&active)?;
+        let spec = tool_spec(program.meta(), tool)?;
+        let bindings = self.bindings_for(&active, program.meta(), installation.id)?;
+        let granted: Vec<Value> = bindings
+            .iter()
+            .map(|binding| {
+                json!([
+                    binding.role,
+                    binding.service,
+                    binding.connection,
+                    binding.identity,
+                    binding.methods
+                ])
+            })
+            .collect();
+        let authority = json!({
+            "tool": spec,
+            "uses": program.meta().uses,
+            "code": program.source_digest(),
+            "bindings": granted,
+        });
+        Ok(UiAuthority {
+            installation: installation.id,
+            revision: active,
+            bindings,
+            fingerprint: sha256_hex(&[canonical_json(&authority).as_bytes()]),
+        })
+    }
+
+    /// Whether the user approved the web UI calling `tool` without asking for exactly
+    /// `authority`: any change to the tool, the app's `uses`, its code or its bindings since
+    /// takes the approval back.
+    pub fn ui_tool_approved(
+        &self,
+        tool: &str,
+        authority: &UiAuthority,
+    ) -> Result<bool, InvokeError> {
+        let approved = self
+            .database()
+            .app_ui_approval(authority.installation, tool)?;
+        Ok(approved.is_some_and(|approved| approved == authority.fingerprint))
+    }
+
+    /// Remembers that the user approved the web UI calling `tool` without asking, as long as
+    /// its authority stays `authority`.
+    pub fn approve_ui_tool(&self, tool: &str, authority: &UiAuthority) -> Result<(), InvokeError> {
+        Ok(self.database().approve_app_ui_tool(
+            authority.installation,
+            tool,
+            &authority.fingerprint,
+        )?)
+    }
+
     /// Calls `tool` of the installed app `name` on its active revision, which must still be
     /// `expected_revision`, the one the caller approved. Blocks the calling thread for the
     /// whole call.
@@ -307,18 +472,44 @@ impl Apps {
         caller: Caller<'_>,
         host: &dyn AppHost,
     ) -> Result<Invocation, InvokeError> {
+        self.run(name, tool, input, expected_revision, None, caller, host)
+    }
+
+    /// [`Self::invoke`] from the web UI with exactly the connections of `authority`, which the
+    /// user was shown, rather than the bindings as they stand now. Blocks.
+    pub fn invoke_ui(
+        &self,
+        name: &str,
+        tool: &str,
+        input: Value,
+        authority: &UiAuthority,
+        caller: Caller<'_>,
+        host: &dyn AppHost,
+    ) -> Result<Invocation, InvokeError> {
+        self.run(
+            name,
+            tool,
+            input,
+            &authority.revision.digest,
+            Some(&authority.bindings),
+            caller,
+            host,
+        )
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    fn run(
+        &self,
+        name: &str,
+        tool: &str,
+        input: Value,
+        expected_revision: &str,
+        bindings: Option<&[AppBinding]>,
+        caller: Caller<'_>,
+        host: &dyn AppHost,
+    ) -> Result<Invocation, InvokeError> {
         let installation = self.installation(name)?;
-        let revision = self
-            .store
-            .active(name)?
-            .ok_or_else(|| StoreError::NotPublished(name.to_owned()))?;
-        if revision.digest != expected_revision {
-            return Err(InvokeError::RevisionChanged {
-                name: name.to_owned(),
-                expected: expected_revision.to_owned(),
-                active: revision.digest,
-            });
-        }
+        let revision = self.active_revision(name, expected_revision)?;
         let state_version = self.settle_state_version(&installation, &revision)?;
         let program = self.program(&revision)?;
         let spec = tool_spec(program.meta(), tool)?;
@@ -332,7 +523,14 @@ impl Apps {
             principal_id: caller.id,
             input_digest: Some(&input_digest),
         })?;
-        let bindings = self.bindings_for(&revision, program.meta(), installation.id)?;
+        let read;
+        let bindings = match bindings {
+            Some(bindings) => bindings,
+            None => {
+                read = self.bindings_for(&revision, program.meta(), installation.id)?;
+                &read
+            }
+        };
         let execution = execute(Call {
             program: &program,
             tool: spec,
@@ -340,9 +538,25 @@ impl Apps {
             committed: self.stored(installation.id),
             host,
             limits: &self.limits,
-            bindings: &bindings,
+            bindings,
         });
         self.finish(run, revision.digest, state_version, execution)
+    }
+
+    /// The app's active revision, refused when it is not `expected`.
+    fn active_revision(&self, name: &str, expected: &str) -> Result<Revision, InvokeError> {
+        let active = self
+            .store
+            .active(name)?
+            .ok_or_else(|| StoreError::NotPublished(name.to_owned()))?;
+        if active.digest != expected {
+            return Err(InvokeError::RevisionChanged {
+                name: name.to_owned(),
+                expected: expected.to_owned(),
+                active: active.digest,
+            });
+        }
+        Ok(active)
     }
 
     /// The bindings a call on `revision` may use. A binding made for another revision, as a
@@ -591,9 +805,8 @@ fn tool_spec<'a>(meta: &'a AppMeta, tool: &str) -> Result<&'a ToolSpec, InvokeEr
     })
 }
 
-fn render(report: &Report) -> String {
-    report
-        .diagnostics
+fn render(diagnostics: &[Diagnostic]) -> String {
+    diagnostics
         .iter()
         .map(ToString::to_string)
         .collect::<Vec<_>>()

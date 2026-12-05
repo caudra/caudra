@@ -165,7 +165,8 @@ CREATE TABLE workflow_run_events (
 #[cfg(test)]
 macro_rules! apps_downgrade {
     () => {
-        "DROP TABLE app_bindings; DROP TABLE app_runs; DROP TABLE app_state; \
+        "DROP TABLE app_ui_approvals; DROP TABLE app_bindings; DROP TABLE app_runs; \
+         DROP TABLE app_state; \
          DROP TABLE app_installations;"
     };
 }

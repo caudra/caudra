@@ -1999,6 +1999,7 @@ dependencies = [
  "base64 0.23.1",
  "betlang",
  "caudra-agent",
+ "caudra-apps",
  "caudra-browser",
  "caudra-code-intel",
  "caudra-config",

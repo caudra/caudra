@@ -22,6 +22,7 @@ const CLOCK_FIELD: &str = "app clock";
 const STATE_VERSION_FIELD: &str = "app_installations.state_version";
 const INSTALLED_AT_FIELD: &str = "app_installations.created_at";
 const INSTALLATION_UPDATED_AT_FIELD: &str = "app_installations.updated_at";
+const STATE_CLOCK_FIELD: &str = "app_installations.state_clock";
 const REVISION_FIELD: &str = "app_state.revision";
 const VALUE_BYTES_FIELD: &str = "app_state.value";
 const KEY_BYTES_FIELD: &str = "app_state.key";
@@ -58,7 +59,7 @@ CREATE TABLE app_runs (
     installation BLOB NOT NULL REFERENCES app_installations(id) ON DELETE CASCADE,
     revision     TEXT NOT NULL,
     tool         TEXT NOT NULL,
-    principal    TEXT NOT NULL CHECK(principal IN ('session', 'device', 'trigger')),
+    principal    TEXT NOT NULL CHECK(principal IN ('session', 'device', 'command_line', 'trigger')),
     principal_id TEXT,
     status       TEXT NOT NULL CHECK(status IN ('started', 'completed', 'failed', 'refused')),
     input_digest TEXT,
@@ -80,13 +81,20 @@ CREATE TABLE app_bindings (
     granted_at      INTEGER NOT NULL,
     PRIMARY KEY (installation, role)
 ) STRICT, WITHOUT ROWID;
+CREATE TABLE app_ui_approvals (
+    installation BLOB NOT NULL REFERENCES app_installations(id) ON DELETE CASCADE,
+    tool         TEXT NOT NULL,
+    fingerprint  TEXT NOT NULL,
+    approved_at  INTEGER NOT NULL,
+    PRIMARY KEY (installation, tool)
+) STRICT, WITHOUT ROWID;
 "#;
 
 const INSTALL: &str = "INSERT INTO app_installations (id, name, created_at, updated_at) \
      VALUES (?1, ?2, ?3, ?3) ON CONFLICT (name) DO NOTHING";
 macro_rules! installation_columns {
     () => {
-        "SELECT id, name, state_version, created_at, updated_at FROM app_installations"
+        "SELECT id, name, state_version, created_at, updated_at, state_clock FROM app_installations"
     };
 }
 const SELECT_INSTALLATION: &str = concat!(installation_columns!(), " WHERE name = ?1");
@@ -137,10 +145,16 @@ const SELECT_BINDINGS: &str = "SELECT role, service, connection, label, identity
      granted_methods, revision, granted_at FROM app_bindings WHERE installation = ?1 ORDER BY role";
 const OTHER_REVISION_BOUND: &str =
     "SELECT revision FROM app_bindings WHERE installation = ?1 AND revision != ?2 LIMIT 1";
+const APPROVE_UI_TOOL: &str = "INSERT INTO app_ui_approvals (installation, tool, fingerprint, \
+     approved_at) VALUES (?1, ?2, ?3, ?4) ON CONFLICT (installation, tool) DO UPDATE SET \
+     fingerprint = excluded.fingerprint, approved_at = excluded.approved_at";
+const SELECT_UI_APPROVAL: &str =
+    "SELECT fingerprint FROM app_ui_approvals WHERE installation = ?1 AND tool = ?2";
 
 text_enum!(Principal as "app run principal" {
     Session = "session",
     Device = "device",
+    CommandLine = "command_line",
     Trigger = "trigger",
 });
 
@@ -180,6 +194,8 @@ pub struct Installation {
     pub created_at: u64,
     /// Unix milliseconds.
     pub updated_at: u64,
+    /// Moves with every state write that commits.
+    pub state_clock: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -606,6 +622,34 @@ impl SessionDatabase {
         Ok(bindings)
     }
 
+    /// Remembers that the user approved the web UI calling `tool` of the app
+    /// as long as the tool and the app's authority match `fingerprint`.
+    pub fn approve_app_ui_tool(
+        &self,
+        app: AppId,
+        tool: &str,
+        fingerprint: &str,
+    ) -> Result<(), AppError> {
+        self.connection()
+            .prepare_cached(APPROVE_UI_TOOL)?
+            .execute(params![
+                app.as_bytes().as_slice(),
+                tool,
+                fingerprint,
+                now()?
+            ])?;
+        Ok(())
+    }
+
+    /// The fingerprint the web UI's calls of `tool` were last approved for.
+    pub fn app_ui_approval(&self, app: AppId, tool: &str) -> Result<Option<String>, AppError> {
+        Ok(self
+            .connection()
+            .prepare_cached(SELECT_UI_APPROVAL)?
+            .query_row(params![app.as_bytes().as_slice(), tool], |row| row.get(0))
+            .optional()?)
+    }
+
     /// Up to `limit` of the app's runs, newest first, before the run `before`
     /// when one is given.
     pub fn app_runs(
@@ -680,6 +724,7 @@ fn installation_from_row(row: &Row<'_>) -> Result<Installation, AppError> {
         state_version: from_i64(row.get(2)?, STATE_VERSION_FIELD)?,
         created_at: from_i64(row.get(3)?, INSTALLED_AT_FIELD)?,
         updated_at: from_i64(row.get(4)?, INSTALLATION_UPDATED_AT_FIELD)?,
+        state_clock: from_i64(row.get(5)?, STATE_CLOCK_FIELD)?,
     })
 }
 
@@ -798,6 +843,8 @@ mod tests {
     const REVISION: &str = "sha256:0123";
     const OTHER_REVISION: &str = "sha256:4567";
     const TOOL: &str = "forecast";
+    const FINGERPRINT: &str = "approved-for-one-authority";
+    const OTHER_FINGERPRINT: &str = "approved-for-another-authority";
     const TRIGGER: &str = "hourly";
     const INPUT_DIGEST: &str = "sha256:4567";
     const KEY: &str = "city";
@@ -1224,6 +1271,52 @@ mod tests {
         assert!(
             matches!(error, AppError::NotInstalled(id) if id == app),
             "{error}"
+        );
+    }
+
+    #[test]
+    fn a_ui_approval_is_replaced_and_goes_with_the_app() {
+        let (_temp, database, app) = installed();
+        assert_eq!(database.app_ui_approval(app, TOOL).unwrap(), None);
+        database
+            .approve_app_ui_tool(app, TOOL, FINGERPRINT)
+            .unwrap();
+        database
+            .approve_app_ui_tool(app, TOOL, OTHER_FINGERPRINT)
+            .unwrap();
+
+        assert_eq!(
+            database.app_ui_approval(app, TOOL).unwrap().as_deref(),
+            Some(OTHER_FINGERPRINT)
+        );
+        database.uninstall_app(app).unwrap();
+        assert_eq!(
+            database.app_ui_approval(app, TOOL).unwrap(),
+            None,
+            "{CASCADE}"
+        );
+    }
+
+    #[test]
+    fn the_installation_tells_its_state_clock() {
+        let (_temp, database, app) = installed();
+        assert_eq!(
+            database
+                .app_installation(NAME)
+                .unwrap()
+                .unwrap()
+                .state_clock,
+            0
+        );
+        run(&database, app, LIMIT, vec![put(KEY, VALUE, Expect::Any)]);
+
+        assert_eq!(
+            database
+                .app_installation(NAME)
+                .unwrap()
+                .unwrap()
+                .state_clock,
+            1
         );
     }
 

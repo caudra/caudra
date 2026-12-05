@@ -5,6 +5,7 @@ mod access;
 mod acp_socket;
 mod addresses;
 pub mod agents;
+mod apps;
 #[cfg(feature = "web-ui")]
 mod assets;
 mod auth;
@@ -124,6 +125,7 @@ use url::{Host, Url};
 use windows_sys::Win32::Networking::WinSock::{SO_EXCLUSIVEADDRUSE, SOL_SOCKET, setsockopt};
 
 use acp_socket::{SocketLimits, Sockets};
+use apps::AppFrames;
 #[cfg(feature = "web-ui")]
 use assets::{print_assets, web_ui_build};
 use auth::{Auth, Hosts, Principal, Secret};
@@ -577,6 +579,11 @@ pub struct Access {
     pub memory: bool,
     /// How the server restarts in place, `None` when it cannot.
     pub restarts: Option<Restarts>,
+    /// Serves apps to the web UI: `[experimental] apps` is on.
+    pub apps: bool,
+    /// Where app frames read their runtime, in place of the embedded web UI build.
+    #[cfg(test)]
+    pub(crate) app_frame_runtime: Option<PathBuf>,
     /// Pushes only to a push service on loopback whose certificate one of
     /// these authorities issued.
     #[cfg(test)]
@@ -760,6 +767,13 @@ impl Server {
         let device_sessions = Arc::new(DeviceSessions::load(
             &state_dir.persistent_path().join(SERVE_DIRECTORY),
         ));
+        let apps = access.apps.then(|| {
+            #[cfg(test)]
+            if let Some(runtime) = access.app_frame_runtime.clone() {
+                return Arc::new(AppFrames::with_runtime(state_dir.clone(), runtime));
+            }
+            Arc::new(AppFrames::new(state_dir.clone()))
+        });
         let (serving, signals, events) = {
             let _context = runtime.enter();
             let events = EventHub::start(
@@ -770,6 +784,7 @@ impl Server {
                 hub_name.subscribe(),
                 Arc::clone(&projects),
                 auth.devices().changes(),
+                apps.clone(),
                 stop.clone(),
             );
             tokio::spawn(Arc::clone(auth.devices()).expire_when_due(Timestamp::now));
@@ -882,6 +897,7 @@ impl Server {
             pairing,
             device_sessions,
             vault_quota,
+            apps,
         });
         connect.serve(router.clone(), stop.clone(), runtime.handle().clone());
         if let Some(instance) = &serving.claim {

@@ -29,6 +29,7 @@ use caudra_apps::{
     OutboundRequest,
 };
 use caudra_config::AppsConfig;
+use caudra_config::shell_env::ShellEnvConfig;
 use caudra_integrations::connection::Http;
 use caudra_integrations::cutoff::Cutoff;
 use caudra_integrations::hub::AppConnection;
@@ -36,6 +37,8 @@ use caudra_integrations::{Hub, default_transport};
 use caudra_storage::StateDir;
 use caudra_storage::sessions::{SessionDatabase, SessionError};
 use thiserror::Error;
+
+use self::host::SecretSources;
 
 /// A request on its way. Dropping it cancels the request.
 pub type Sending = Pin<Box<dyn Future<Output = Result<HttpAnswer, HostFailure>> + Send>>;
@@ -57,6 +60,7 @@ pub enum OpenError {
 #[derive(Clone, Default)]
 struct Settings {
     config: AppsConfig,
+    shell_env: ShellEnvConfig,
     transport: Option<Arc<dyn AppTransport>>,
 }
 
@@ -114,9 +118,27 @@ pub fn connections(state: &StateDir) -> Arc<dyn Connections> {
     Arc::clone(hub) as Arc<dyn Connections>
 }
 
-/// Applies `[apps]` and the transport requests go out on, for calls that start from now.
-pub fn configure(config: AppsConfig, transport: Option<Arc<dyn AppTransport>>) {
-    *SETTINGS.write().unwrap_or_else(PoisonError::into_inner) = Settings { config, transport };
+/// Applies `[apps]`, the global `[agent.shell_env]` and the transport requests go out on, for
+/// calls that start from now.
+pub fn configure(
+    config: AppsConfig,
+    shell_env: ShellEnvConfig,
+    transport: Option<Arc<dyn AppTransport>>,
+) {
+    *SETTINGS.write().unwrap_or_else(PoisonError::into_inner) = Settings {
+        config,
+        shell_env,
+        transport,
+    };
+}
+
+/// Where a call from the web UI looks a secret up: the global `[agent.shell_env]`, then this
+/// process's environment. No session is behind the call, so no session's secrets are.
+pub fn web_secrets() -> SecretSources {
+    SecretSources {
+        session: None,
+        shell_env: settings().shell_env,
+    }
 }
 
 fn settings() -> Settings {

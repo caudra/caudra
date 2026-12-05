@@ -181,7 +181,92 @@
     return { diagnostics, javascript, sourceMap: sourceMap(snippet, file, javascript, output.sourceMapText) };
   };
 
+  // One ES module of a web UI, as the browser loads it: JSX through React's automatic runtime,
+  // the module's own imports kept. Only syntax errors stop it, and nothing in it is evaluated.
+  const moduleOptions = { target, module, jsx: ts.JsxEmit.ReactJSX };
+  const EMITTED = "/emitted.js";
+  const JSX_IMPORT_SOURCE = "jsximportsource";
+  const isLiteral = (node) =>
+    node !== undefined && (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node));
+  // Every specifier `file` may load, `specifier` null for a dynamic import of a computed one,
+  // with the node that names it. Type-only imports and exports load nothing.
+  const moduleImports = (file) => {
+    const found = [];
+    const add = (node, specifier) => found.push({ specifier, node });
+    const visit = (node) => {
+      if (ts.isImportDeclaration(node)) {
+        if (!node.importClause?.isTypeOnly) add(node.moduleSpecifier, node.moduleSpecifier.text);
+        return;
+      }
+      if (ts.isExportDeclaration(node)) {
+        if (node.moduleSpecifier && !node.isTypeOnly) add(node.moduleSpecifier, node.moduleSpecifier.text);
+        return;
+      }
+      if (ts.isImportEqualsDeclaration(node) && ts.isExternalModuleReference(node.moduleReference)) {
+        const expression = node.moduleReference.expression;
+        add(expression, isLiteral(expression) ? expression.text : null);
+        return;
+      }
+      if (ts.isCallExpression(node) && node.expression.kind === ts.SyntaxKind.ImportKeyword) {
+        const [argument] = node.arguments;
+        add(node, isLiteral(argument) ? argument.text : null);
+      }
+      ts.forEachChild(node, visit);
+    };
+    visit(file);
+    return found;
+  };
+  const DEFAULT = "default";
+  const exportsDefault = (file) =>
+    file.statements.some(
+      (statement) =>
+        (ts.isExportAssignment(statement) && !statement.isExportEquals) ||
+        ((ts.isFunctionDeclaration(statement) || ts.isClassDeclaration(statement)) &&
+          (ts.getCombinedModifierFlags(statement) & ts.ModifierFlags.ExportDefault) ===
+            ts.ModifierFlags.ExportDefault) ||
+        (ts.isExportDeclaration(statement) &&
+          !statement.isTypeOnly &&
+          statement.exportClause !== undefined &&
+          ts.isNamedExports(statement.exportClause) &&
+          statement.exportClause.elements.some((element) => element.name.text === DEFAULT)),
+    );
+  // Where a `@jsxImportSource` pragma of `file` starts, which names the package the emitted JSX
+  // imports its runtime from.
+  const pragmaStart = (file) => {
+    const pragma = file.pragmas.get(JSX_IMPORT_SOURCE);
+    const first = Array.isArray(pragma) ? pragma[0] : pragma;
+    return first?.range?.pos;
+  };
+  // What the emitted module loads and exports, which is what the browser runs, each load placed
+  // where the source names it: the n-th load of a specifier at the source's n-th, a load only
+  // the compiler added (a JSX runtime) at a `@jsxImportSource` pragma, or nowhere.
+  const emittedModule = (file, javascript) => {
+    const emitted = ts.createSourceFile(EMITTED, javascript, target, true, ts.ScriptKind.JS);
+    const named = moduleImports(file);
+    const pragma = pragmaStart(file);
+    const imports = moduleImports(emitted).map(({ specifier }) => {
+      const at = named.findIndex((source) => source.specifier === specifier);
+      const offset = at === -1 ? pragma : named.splice(at, 1)[0].node.getStart(file);
+      return { specifier, location: offset === undefined ? undefined : inFile(file, offset) };
+    });
+    return { imports, defaultExport: exportsDefault(emitted) };
+  };
+  const transpileModule = (argument) => {
+    const { path, source } = JSON.parse(argument);
+    const output = ts.transpileModule(source, {
+      compilerOptions: moduleOptions,
+      fileName: path,
+      reportDiagnostics: true,
+    });
+    const diagnostics = output.diagnostics.map(describe(inFile));
+    if (failed(diagnostics)) return { diagnostics, imports: [], defaultExport: false };
+    const file = ts.createSourceFile(path, source, target, true);
+    const javascript = output.outputText;
+    return { diagnostics, ...emittedModule(file, javascript), javascript };
+  };
+
   const checker = {
+    transpileModule,
     prepare: (declarations) => {
       update(DECLARATIONS, declarations);
       const program = service.getProgram();

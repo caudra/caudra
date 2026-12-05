@@ -488,7 +488,11 @@ fn configure_native_tools(config: &Config) {
         agent.features.enabled(Feature::Apps),
         caudra_agent::apps::skill::app_dev_skill(),
     );
-    caudra_agent::apps::configure(config.apps, caudra_workcell::app_transport());
+    caudra_agent::apps::configure(
+        config.apps,
+        agent.shell_env.clone(),
+        caudra_workcell::app_transport(),
+    );
     switch_builtin_skill(agent.builtin_skills.docs, docs::skill());
     switch_builtin_skill(
         agent.builtin_skills.typst,

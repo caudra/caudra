@@ -1,15 +1,17 @@
 //! Checks a draft before it is published: its files, its header, the type check of `app.ts`
-//! against the `ctx` declarations, and the shape of its fixture tests.
+//! against the `ctx` declarations, the shape of its fixture tests, and its UI, which it compiles.
 
 use std::fmt;
 use std::path::Path;
 
 use serde::Serialize;
+use workcell_js_runtime::Location;
 
 use crate::bundle::{APP_SOURCE, Bundle, TESTS_DIR};
 use crate::engine::{EngineError, check};
 use crate::meta::{AppMeta, parse_app};
 use crate::testing::parse_test;
+use crate::ui::{self, UiLimits, UiModules};
 
 const TEST_EXTENSION: &str = ".json";
 
@@ -19,6 +21,9 @@ pub struct Report {
     /// Present once the header is valid.
     pub meta: Option<AppMeta>,
     pub diagnostics: Vec<Diagnostic>,
+    /// The compiled UI, empty when the draft has none or it does not compile.
+    #[serde(skip)]
+    pub ui: UiModules,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -37,12 +42,20 @@ impl Report {
 }
 
 impl Diagnostic {
-    fn new(file: &str, message: impl fmt::Display) -> Self {
+    pub(crate) fn new(file: &str, message: impl fmt::Display) -> Self {
         Self {
             file: file.to_owned(),
             line: None,
             column: None,
             message: message.to_string(),
+        }
+    }
+
+    pub(crate) fn at(file: &str, location: Option<&Location>, message: impl fmt::Display) -> Self {
+        Self {
+            line: location.map(|location| location.line),
+            column: location.map(|location| location.column),
+            ..Self::new(file, message)
         }
     }
 }
@@ -91,6 +104,13 @@ pub fn validate(bundle: &Bundle) -> Result<Report, EngineError> {
             message: format!("TS{}: {}", diagnostic.code, diagnostic.message),
         })
         .collect();
+    let ui = match ui::compile(bundle, &UiLimits::default())? {
+        Ok(modules) => modules,
+        Err(refusals) => {
+            diagnostics.extend(refusals);
+            UiModules::new()
+        }
+    };
     for (name, content) in bundle.tests() {
         let file = format!("{TESTS_DIR}/{name}{TEST_EXTENSION}");
         match parse_test(content) {
@@ -105,6 +125,7 @@ pub fn validate(bundle: &Bundle) -> Result<Report, EngineError> {
     Ok(Report {
         meta: Some(meta),
         diagnostics,
+        ui,
     })
 }
 
@@ -112,5 +133,6 @@ fn invalid(diagnostic: Diagnostic) -> Report {
     Report {
         meta: None,
         diagnostics: vec![diagnostic],
+        ui: UiModules::new(),
     }
 }

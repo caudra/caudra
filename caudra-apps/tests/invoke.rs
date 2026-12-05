@@ -8,6 +8,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use caudra_apps::testing::TEST_NOW_MS;
+use caudra_apps::ui::{self, UI_ENTRY_MODULE, UiModules};
 use caudra_apps::{
     AppHost, AppLimits, Apps, Bundle, Caller, ConnectionAnswer, ConnectionCall, ConnectionReply,
     ErrorKind, HostFailure, HttpAnswer, InvokeError, OutboundRequest, Secret, StoreError,
@@ -50,6 +51,20 @@ const FILL_BYTES: u64 = 50;
 const RUN_PAGE: usize = 100;
 const DESCRIPTION: &str = "description: \"Keeps a running total.\",";
 const NEXT_STATE_VERSION: u64 = 1;
+const DEVICE: &str = "device-1";
+const STANDUP: &str = "standup";
+const NOTE_LIST_MODULE: &str = "ui/note-list.js";
+const OTHER_ABI: &str = "an-older-compiler";
+const ADD: &str = "add";
+const PEEK: &str = "peek";
+const NUDGE: &str = "nudge";
+const ADD_DESCRIPTION: &str = "Adds to the total.";
+const CHANGED_DESCRIPTION: &str = "Adds to the total, rounding.";
+const STATE_VERSION_HEADER: &str = "state_version: 0,";
+const OTHER_CONNECTION_ID: &str = "jira-2";
+const MINE: &str = "mine";
+const SKILL_FILE: &str = "skills/usage.md";
+const SKILL: &str = "Call `add` to add to the total.\n";
 
 const SOURCE: &str = r#"export const meta = {
   name: "ledger",
@@ -924,4 +939,211 @@ fn a_bind_prepared_for_another_revision_is_refused() {
         apps.bindings(TRIAGE).unwrap()[0].connection,
         CONNECTION_LABEL
     );
+}
+
+#[test_case(Principal::Session, Some(SESSION) ; "chat")]
+#[test_case(Principal::Device, Some(DEVICE) ; "web_ui")]
+fn a_write_no_grant_allows_is_refused_whoever_calls(principal: Principal, id: Option<&str>) {
+    let (_root, _database, apps, _) = published_triage();
+    let example =
+        Bundle::read(&Path::new(env!("CARGO_MANIFEST_DIR")).join(CONNECTED_EXAMPLE)).unwrap();
+    let active = apps.store().active(TRIAGE).unwrap().unwrap().digest;
+    let read_only = AppBinding {
+        methods: Vec::new(),
+        ..tracker_binding()
+    };
+    let revision = apps
+        .publish(&example, Some(&active), &[read_only])
+        .unwrap()
+        .digest;
+    let host = Host::default();
+
+    let error = apps
+        .invoke(
+            TRIAGE,
+            "nudge",
+            json!({ "key": "OPS-1", "text": "Any news?" }),
+            &revision,
+            Caller { principal, id },
+            &host,
+        )
+        .unwrap_err();
+
+    assert!(
+        matches!(&error, InvokeError::Failed { error, .. } if error.kind == ErrorKind::Capability),
+        "{error:?}"
+    );
+    let runs = apps.runs(TRIAGE, None, RUN_PAGE).unwrap();
+    assert_eq!(
+        (runs[0].principal, runs[0].status),
+        (principal, RunStatus::Refused)
+    );
+}
+
+#[test]
+fn the_example_ui_is_compiled_at_publish_and_kept_for_its_revision() {
+    let root = private_dir();
+    let state_dir = StateDir::from_path(root.path().to_path_buf());
+    let database = Arc::new(Mutex::new(SessionDatabase::open(&state_dir).unwrap()));
+    let apps = Apps::new(&state_dir, database, AppLimits::default()).unwrap();
+    let example = Bundle::read(&Path::new(env!("CARGO_MANIFEST_DIR")).join(EXAMPLE)).unwrap();
+
+    let revision = apps.publish(&example, None, &[]).unwrap().digest;
+
+    let abi = ui::abi().unwrap();
+    let kept = apps
+        .store()
+        .ui_build(STANDUP, &revision, &abi)
+        .unwrap()
+        .expect("the publish compiled the UI");
+    assert_eq!(
+        kept.keys().collect::<Vec<_>>(),
+        [UI_ENTRY_MODULE, NOTE_LIST_MODULE]
+    );
+    assert_eq!(
+        apps.store()
+            .ui_build(STANDUP, &revision, OTHER_ABI)
+            .unwrap(),
+        None
+    );
+    let installed = apps.active(STANDUP).unwrap().unwrap();
+    assert!(apps.has_ui(&installed.revision).unwrap());
+    let served = apps.ui(STANDUP, &installed.revision).unwrap().unwrap();
+    assert_eq!(*served, kept);
+    let entry = String::from_utf8(served[UI_ENTRY_MODULE].clone()).unwrap();
+    assert!(entry.contains("\"./note-list.js\""), "{entry}");
+}
+
+#[test]
+fn a_revision_compiled_by_another_abi_is_compiled_again() {
+    let root = private_dir();
+    let state_dir = StateDir::from_path(root.path().to_path_buf());
+    let database = Arc::new(Mutex::new(SessionDatabase::open(&state_dir).unwrap()));
+    let apps = Apps::new(&state_dir, database, AppLimits::default()).unwrap();
+    let example = Bundle::read(&Path::new(env!("CARGO_MANIFEST_DIR")).join(EXAMPLE)).unwrap();
+    let revision = apps.publish(&example, None, &[]).unwrap().digest;
+    apps.store()
+        .save_ui_build(STANDUP, &revision, OTHER_ABI, &UiModules::new())
+        .unwrap();
+
+    let installed = apps.active(STANDUP).unwrap().unwrap();
+    let served = apps.ui(STANDUP, &installed.revision).unwrap().unwrap();
+
+    assert!(served.contains_key(UI_ENTRY_MODULE));
+    assert_eq!(
+        apps.store()
+            .ui_build(STANDUP, &revision, &ui::abi().unwrap())
+            .unwrap()
+            .as_ref(),
+        Some(&*served)
+    );
+}
+
+#[test]
+fn an_app_without_a_ui_serves_none() {
+    let fixture = Fixture::new(AppLimits::default());
+    let installed = fixture.apps.active(APP).unwrap().unwrap();
+    assert!(!fixture.apps.has_ui(&installed.revision).unwrap());
+    assert_eq!(fixture.apps.ui(APP, &installed.revision).unwrap(), None);
+}
+
+#[test]
+fn a_ui_approval_survives_a_publish_that_changes_neither_the_tool_nor_its_authority() {
+    let fixture = Fixture::new(AppLimits::default());
+    let first = fixture.active();
+    let authority = fixture.apps.ui_authority(APP, ADD, &first).unwrap();
+    fixture.apps.approve_ui_tool(ADD, &authority).unwrap();
+    assert!(fixture.apps.ui_tool_approved(ADD, &authority).unwrap());
+    assert!(!fixture.apps.ui_tool_approved(PEEK, &authority).unwrap());
+    let with_skill = Bundle::new(vec![
+        (APP_SOURCE.to_owned(), source("").into_bytes()),
+        (SKILL_FILE.to_owned(), SKILL.as_bytes().to_vec()),
+    ])
+    .unwrap();
+
+    let next = fixture
+        .apps
+        .publish(&with_skill, Some(&first), &[])
+        .unwrap()
+        .digest;
+
+    assert_ne!(next, first);
+    let next_authority = fixture.apps.ui_authority(APP, ADD, &next).unwrap();
+    assert!(fixture.apps.ui_tool_approved(ADD, &next_authority).unwrap());
+    let stale = fixture.apps.ui_authority(APP, ADD, &first).unwrap_err();
+    assert!(
+        matches!(stale, InvokeError::RevisionChanged { .. }),
+        "{stale:?}"
+    );
+}
+
+#[test_case(&source("").replace(ADD_DESCRIPTION, CHANGED_DESCRIPTION) ; "the_tool_changes")]
+#[test_case(&source(STATE_VERSION_HEADER) ; "the_code_changes")]
+fn a_ui_approval_ends_when(changed: &str) {
+    let fixture = Fixture::new(AppLimits::default());
+    let first = fixture.active();
+    let authority = fixture.apps.ui_authority(APP, ADD, &first).unwrap();
+    fixture.apps.approve_ui_tool(ADD, &authority).unwrap();
+    let changed = Bundle::new(vec![(APP_SOURCE.to_owned(), changed.as_bytes().to_vec())]).unwrap();
+
+    let next = fixture
+        .apps
+        .publish(&changed, Some(&first), &[])
+        .unwrap()
+        .digest;
+
+    let next_authority = fixture.apps.ui_authority(APP, ADD, &next).unwrap();
+    assert!(!fixture.apps.ui_tool_approved(ADD, &next_authority).unwrap());
+}
+
+#[test]
+fn a_ui_approval_ends_when_a_role_is_bound_elsewhere() {
+    let (_root, _database, apps, revision) = published_triage();
+    let authority = apps.ui_authority(TRIAGE, NUDGE, &revision).unwrap();
+    apps.approve_ui_tool(NUDGE, &authority).unwrap();
+    assert!(apps.ui_tool_approved(NUDGE, &authority).unwrap());
+
+    apps.bind(
+        TRIAGE,
+        &AppBinding {
+            connection: OTHER_CONNECTION_ID.to_owned(),
+            revision: revision.clone(),
+            ..tracker_binding()
+        },
+    )
+    .unwrap();
+
+    let rebound = apps.ui_authority(TRIAGE, NUDGE, &revision).unwrap();
+    assert!(!apps.ui_tool_approved(NUDGE, &rebound).unwrap());
+}
+
+#[test]
+fn a_ui_call_uses_the_connections_it_was_shown() {
+    let (_root, _database, apps, revision) = published_triage();
+    let shown = apps.ui_authority(TRIAGE, MINE, &revision).unwrap();
+    apps.bind(
+        TRIAGE,
+        &AppBinding {
+            connection: OTHER_CONNECTION_ID.to_owned(),
+            revision: revision.clone(),
+            ..tracker_binding()
+        },
+    )
+    .unwrap();
+    let host = Host::default();
+
+    apps.invoke_ui(
+        TRIAGE,
+        MINE,
+        json!({}),
+        &shown,
+        Caller {
+            principal: Principal::Device,
+            id: Some(DEVICE),
+        },
+        &host,
+    )
+    .unwrap();
+
+    assert_eq!(*lock(&host.connections), [CONNECTION_ID]);
 }

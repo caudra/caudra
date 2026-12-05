@@ -26,7 +26,9 @@ use std::time::Duration;
 
 use serde::Deserialize;
 
-pub use checker::{Category, Checked, Checker, Diagnostic, Location, SourceMap};
+pub use checker::{
+    Category, Checked, Checker, Diagnostic, Location, ModuleEmit, ModuleImport, SourceMap,
+};
 pub use delivery::{Delivery, Divergence};
 pub use digest::{HEX_DIGEST_LEN, canonical_json, sha256_hex};
 pub use durable::{

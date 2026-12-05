@@ -17,7 +17,7 @@ use caudra_apps::{
     AppMeta, Apps, Bundle, Caller, Installed, InvokeError, MAX_RUNS_PAGE, Revision, ToolSpec,
     TrialState, parse_app, run_tests, validate_dir,
 };
-use caudra_config::{Feature, ToolKey};
+use caudra_config::{Feature, PermissionsConfig, ToolKey};
 use caudra_storage::StateDir;
 use caudra_storage::apps::{AppBinding, Principal, RunRecord};
 use caudra_storage::id::AppRunId;
@@ -43,8 +43,8 @@ use crate::mcp::code::signature::{namespace_declaration, signature};
 use crate::mcp::code::view::ToolView;
 use crate::mcp::output::{McpBlock, McpOutput};
 use crate::permissions::{
-    PermissionExecutorKind, PermissionResource, PermissionResourceAccess, PermissionResourceKind,
-    PermissionRisk, PermissionSubject,
+    PermissionExecutorKind, PermissionManager, PermissionResource, PermissionResourceAccess,
+    PermissionResourceKind, PermissionRisk, PermissionSubject,
 };
 use crate::scratch;
 use crate::tools::registry::{PermissionIntent, PermissionScopes};
@@ -444,25 +444,15 @@ impl AppsModule {
                 .with_code(ErrorCode::NotFound)
             })?
             .clone();
-        let access = match spec.read_only {
-            true => PermissionResourceAccess::Read,
-            false => PermissionResourceAccess::Write,
-        };
-        let risk = match spec.destructive {
-            true => PermissionRisk::Medium,
-            false => PermissionRisk::Low,
-        };
-        let permission = code_permission(
-            format!("{APP_SCOPE_PREFIX}{name}.{tool}"),
-            name,
-            access,
-            risk,
-            false,
-            format!(
-                "Calls the tool `{tool}` of the app `{name}` at revision {}",
-                short(&view.installed.revision.digest)
-            ),
-        );
+        let permission = Permission::ask(
+            ToolKey::native(CODE_TOOL_NAME),
+            tool_intent(name, &spec),
+            Some(code_identity()),
+        )
+        .with_context(format!(
+            "Calls the tool `{tool}` of the app `{name}` at revision {}",
+            short(&view.installed.revision.digest)
+        ));
         let row = CodeCall {
             server: name.to_owned(),
             tool: tool.to_owned(),
@@ -1379,11 +1369,78 @@ fn code_permission(
     always: bool,
     context: String,
 ) -> Permission {
+    Permission::ask(
+        ToolKey::native(CODE_TOOL_NAME),
+        app_intent(scope, app, access, risk, always),
+        Some(code_identity()),
+    )
+    .with_context(context)
+}
+
+/// The scope a call of `tool` of the app `name` asks under, as a rule names it.
+fn tool_scope(name: &str, tool: &str) -> String {
+    format!("{APP_SCOPE_PREFIX}{name}.{tool}")
+}
+
+/// A tool call's intent, as a call of the app `name` asks it.
+fn tool_intent(name: &str, spec: &ToolSpec) -> PermissionIntent {
+    let access = match spec.read_only {
+        true => PermissionResourceAccess::Read,
+        false => PermissionResourceAccess::Write,
+    };
+    let risk = match spec.destructive {
+        true => PermissionRisk::Medium,
+        false => PermissionRisk::Low,
+    };
+    app_intent(tool_scope(name, &spec.name), name, access, risk, false)
+}
+
+/// Why `rules`, the user's global permissions, refuse the web UI calling `spec` of the app
+/// `name`, or `None` when they do not. Nobody is asked: the page confirms a tool that writes
+/// itself, so a rule that allows the call still leaves that confirmation to the page.
+pub fn web_call_refusal(
+    rules: PermissionsConfig,
+    name: &str,
+    spec: &ToolSpec,
+    input: &Value,
+) -> Option<String> {
+    let permissions = PermissionManager::new_nonpersistent(rules, PathBuf::new(), Arc::default());
+    let intent = tool_intent(name, spec);
+    permissions
+        .refusal_unasked(
+            &ToolKey::native(CODE_TOOL_NAME),
+            &intent.scopes,
+            Some(&intent),
+            input,
+            Some(code_identity()),
+            false,
+            None,
+        )
+        .map(|refusal| refusal.to_string())
+}
+
+fn code_identity() -> (PermissionSubject, PermissionExecutorKind) {
+    (
+        PermissionSubject::Native {
+            owner: native::OWNER.into(),
+            contract: native::code::permission_contract().into(),
+        },
+        PermissionExecutorKind::Native,
+    )
+}
+
+fn app_intent(
+    scope: String,
+    app: &str,
+    access: PermissionResourceAccess,
+    risk: PermissionRisk,
+    always: bool,
+) -> PermissionIntent {
     let scopes = match always {
         true => PermissionScopes::force_prompt(scope),
         false => PermissionScopes::single(scope),
     };
-    let intent = PermissionIntent::new(
+    PermissionIntent::new(
         scopes,
         vec![PermissionResource {
             kind: PermissionResourceKind::Custom {
@@ -1396,19 +1453,7 @@ fn code_permission(
             attributes: BTreeMap::new(),
         }],
         risk,
-    );
-    Permission::ask(
-        ToolKey::native(CODE_TOOL_NAME),
-        intent,
-        Some((
-            PermissionSubject::Native {
-                owner: native::OWNER.into(),
-                contract: native::code::permission_contract().into(),
-            },
-            PermissionExecutorKind::Native,
-        )),
     )
-    .with_context(context)
 }
 
 /// A management call that asks nothing.
@@ -1693,6 +1738,7 @@ impl HostModule for AppsModule {
 
 #[cfg(test)]
 mod tests {
+    use caudra_config::{Effect, PermissionRule};
     use serde_json::json;
     use test_case::test_case;
 
@@ -1736,6 +1782,24 @@ mod tests {
             destructive: true,
             ..spec(name, false)
         }
+    }
+
+    #[test_case(Effect::Deny, true ; "a_deny_refuses_it")]
+    #[test_case(Effect::Allow, false ; "an_allow_leaves_it_to_the_page")]
+    #[test_case(Effect::Ask, false ; "an_ask_leaves_it_to_the_page")]
+    fn a_rule_naming_the_app_settles_only_a_refusal_of_a_web_call(effect: Effect, refused: bool) {
+        let rules = PermissionsConfig {
+            rules: vec![PermissionRule {
+                tool: ToolKey::native(CODE_TOOL_NAME),
+                scope: Some(APP.to_owned()),
+                effect,
+            }],
+            ..PermissionsConfig::default()
+        };
+
+        let refusal = web_call_refusal(rules, APP, &spec(TOOL, false), &json!({}));
+
+        assert_eq!(refusal.is_some(), refused, "{refusal:?}");
     }
 
     fn meta(name: &str, http: &[&str], secrets: &[&str], tools: Vec<ToolSpec>) -> AppMeta {

@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use workcell_js_runtime::{
     Category, Checker, Diagnostic, Error as RuntimeError, Image, Limits, Location, Phase,
-    PhaseSink, RunOptions, Runtime, SourceMap, State, Stop, Termination,
+    PhaseSink, RunOptions, Runtime, SourceMap, State, Stop, Termination, sha256_hex,
 };
 
 use crate::connections;
@@ -175,6 +175,8 @@ pub enum EngineError {
 /// A compiled `app.ts`: its header, its JavaScript and the schemas of its tools.
 pub struct Program {
     meta: AppMeta,
+    /// SHA-256 of `app.ts`, which is all the code a call runs.
+    source_digest: String,
     javascript: String,
     source_map: Arc<SourceMap>,
     schemas: HashMap<String, Schemas>,
@@ -319,15 +321,15 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-fn unavailable(error: RuntimeError) -> EngineError {
+pub(crate) fn unavailable(error: RuntimeError) -> EngineError {
     EngineError::Unavailable(error.to_string())
 }
 
-fn no_progress() -> Arc<dyn PhaseSink> {
+pub(crate) fn no_progress() -> Arc<dyn PhaseSink> {
     Arc::new(|_: Phase| {})
 }
 
-fn checker() -> Result<&'static Checker, EngineError> {
+pub(crate) fn checker() -> Result<&'static Checker, EngineError> {
     smol::block_on(Checker::shared(&|_: Phase| {})).map_err(unavailable)
 }
 
@@ -396,6 +398,7 @@ impl Program {
             .collect::<Result<_, MetaError>>()?;
         Ok(Self {
             meta: parsed.meta,
+            source_digest: sha256_hex(&[source.as_bytes()]),
             javascript,
             source_map: Arc::new(checked.source_map),
             schemas,
@@ -404,6 +407,10 @@ impl Program {
 
     pub fn meta(&self) -> &AppMeta {
         &self.meta
+    }
+
+    pub(crate) fn source_digest(&self) -> &str {
+        &self.source_digest
     }
 
     /// The schema errors of `input` for `tool`, at most `limit` of them.

@@ -14,6 +14,7 @@ mod state;
 pub mod store;
 pub mod testing;
 mod tree;
+pub mod ui;
 pub mod validate;
 
 pub use bundle::{Bundle, BundleError};
@@ -23,7 +24,8 @@ pub use host::{
     HttpAnswer, Method, Operation, OutboundRequest, Secret, TRIAL_CONNECTION, TRIAL_SECRET,
 };
 pub use invoke::{
-    Apps, Caller, Installed, Invocation, InvokeError, MAX_RUNS_PAGE, Trial, TrialState,
+    AppClock, Apps, Caller, Installed, Invocation, InvokeError, MAX_RUNS_PAGE, Trial, TrialState,
+    UiAuthority,
 };
 pub use meta::{AppMeta, MetaError, ToolSpec, Uses, parse_app};
 pub use store::{Published, Revision, RevisionStore, StoreError};
