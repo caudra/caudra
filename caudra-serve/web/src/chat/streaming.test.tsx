@@ -31,10 +31,8 @@ const CASES = [
   "first\r\n\r\nsecond\r\n\r\nDone.",
 ]
 const STREAM_WORD_SELECTOR = `[${STREAM_WORD}]`
-/** Enough paragraphs to pass a thought window's budget several times over. */
-const LONG_THOUGHT_PARAGRAPHS = 300
-/** How many paragraphs, at least, arrive between moves of the window's start. */
-const PARAGRAPHS_PER_MOVE = 10
+// Eight paragraphs fill the 4 KiB window without rendering hundreds of individual deltas.
+const thoughtParagraph = (index: number) => `Step ${index}`.padEnd(510, ".") + "\n\n"
 let root: Root | undefined
 afterEach(() => {
   if (root) act(() => root!.unmount())
@@ -208,20 +206,18 @@ describe("thinking summary", () => {
       const item: MessageItem = { type: "message", key: "thought", role: "thought", text }
       act(() => root!.render(<TranscriptContext value={fixedTranscript(sessionOf([item]))}><ConversationRunning value><Thinking item={item} /></ConversationRunning></TranscriptContext>))
     }
-    let text = ""
+    let text = Array.from({ length: 8 }, (_, index) => thoughtParagraph(index)).join("")
     draw(text)
     act(() => host.querySelector<HTMLButtonElement>("button.thought-line")!.click())
-    let first: string | null | undefined
-    let moves = 0
-    for (let step = 0; step < LONG_THOUGHT_PARAGRAPHS; step++) {
-      text += `Step ${step} of weighing the **plan** again.\n\n`
-      draw(text)
-      const now = host.querySelector(`[role="group"][aria-label="${LIVE_REASONING}"] .markdown > :first-child`)?.textContent
-      if (first !== undefined && now !== first) moves++
-      first = now
-    }
-    expect(moves).toBeGreaterThan(0)
-    expect(moves * PARAGRAPHS_PER_MOVE).toBeLessThan(LONG_THOUGHT_PARAGRAPHS)
+    const first = () => host.querySelector(`[role="group"][aria-label="${LIVE_REASONING}"] .markdown > :first-child`)!
+    expect(first().textContent).toContain("Step 0")
+    text += thoughtParagraph(8)
+    draw(text)
+    const kept = first()
+    expect(kept.textContent).toContain("Step 2")
+    draw(text + thoughtParagraph(9))
+    expect(first()).toBe(kept)
+    expect(first().textContent).toContain("Step 2")
   })
 })
 

@@ -9,6 +9,8 @@ import { UNSUPPORTED_IMAGE, WITH_MARKS } from "@/composer/draft"
 import { toBase64 } from "@/lib/base64"
 import { WorkbenchError } from "@/workbench/client"
 import type { ImageMedia } from "@/media/model"
+import * as editor from "#web/annotate/editor"
+import "#web/media/image-viewer"
 import { NOTES, NO_NOTES, deleteNoteLabel, noteLabel } from "#web/annotate/notes-list"
 import { MARKS_FAILED } from "#web/annotate/render"
 import { NOTES_NOT_SAVED } from "#web/annotate/use-sidecar"
@@ -59,7 +61,12 @@ beforeEach(() => {
     new Proxy({ measureText: () => ({ width: 10 }), strokeRect }, { get: (target, key) => Reflect.get(target, key) ?? noop })) as unknown as HTMLCanvasElement["getContext"])
   const descriptor = Object.getOwnPropertyDescriptor(globalThis, "createImageBitmap")
   Object.defineProperty(globalThis, "createImageBitmap", { configurable: true, writable: true, value: async () => ({ ...BITMAP, close: noop }) })
+  // These tests save the editor's marks; the editor's own suite exercises drawing them.
+  const dialog = spyOn(editor, "default").mockImplementation(({ initial, onConfirm, confirmLabel }) => (
+    <button className="annotate-dialog" onClick={() => onConfirm(initial)}>{confirmLabel}</button>
+  ))
   restore = [
+    () => dialog.mockRestore(),
     () => context.mockRestore(),
     () => descriptor ? Object.defineProperty(globalThis, "createImageBitmap", descriptor) : Reflect.deleteProperty(globalThis, "createImageBitmap"),
   ]
@@ -102,7 +109,7 @@ async function mount(notes: string | null, { hash = IMAGE_HASH, image = IMAGE_HA
   const workbench = { batch: BATCH } as unknown as Workbench
   const mounted = await mountInApp(<ImageNotes item={ITEM} path={PATH} hash={hash} client={client as unknown as HostedWorkbench["client"]} workbench={workbench} />)
   if (session) await act(() => mounted.router.navigate({ to: "/sessions/$sessionId", params: { sessionId: SESSION } } as never))
-  await settle()
+  await until(() => !!button(ANNOTATE))
   return { client, ...mounted }
 }
 
@@ -110,11 +117,11 @@ const settle = () => act(() => new Promise(resolve => setTimeout(resolve, 0)))
 const button = (label: string) => [...document.querySelectorAll("button")].find(element => element.textContent === label)!
 async function until(done: () => boolean) {
   for (let round = 0; round < SETTLE_ROUNDS && !done(); round++) await settle()
+  expect(done()).toBe(true)
 }
 async function click(label: string) {
-  await until(() => !!button(label))
+  await until(() => button(label)?.disabled === false)
   await act(async () => button(label).click())
-  await settle()
 }
 const status = () => document.querySelector('[role="status"]')?.textContent ?? null
 const field = (number: number) => document.querySelector<HTMLTextAreaElement>(`textarea[aria-label="${noteLabel(number)}"]`)!
@@ -130,11 +137,11 @@ async function type(number: number, text: string) {
 }
 async function leave(number: number) {
   await act(async () => field(number).blur())
-  await settle()
 }
 
 test("the saved notes draw over the image", async () => {
   await mount(JSON.stringify(sidecar()))
+  await until(() => strokes.length > 0)
   expect(strokes).toContainEqual([BOX.x, BOX.y, (BOX as Extract<Mark, { kind: "rect" }>).width, 80])
   expect(status()).toBeNull()
 })
@@ -288,7 +295,6 @@ test("a note deleted while its text saves goes once the text is written, over th
   await act(async () => deleteButton(1)!.click())
   expect(client.write).toHaveBeenCalledTimes(1)
   await act(async () => release())
-  await settle()
 
   expect(client.write).toHaveBeenCalledTimes(2)
   const [, contents, hash] = client.write.mock.calls[1]!

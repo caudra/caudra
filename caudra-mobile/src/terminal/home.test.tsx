@@ -1,4 +1,4 @@
-import { afterEach, expect, jest, test } from "@jest/globals"
+import { afterEach, beforeEach, expect, jest, test } from "@jest/globals"
 import { act, fireEvent, render, screen, within } from "@testing-library/react-native"
 import { RefreshControl } from "react-native"
 import { router } from "expo-router"
@@ -46,7 +46,13 @@ jest.mock("react-native-safe-area-context", () => require("react-native-safe-are
 jest.mock("~/servers/provider", () => ({ useServers: () => ({ registry: { state: mockRegistry }, active: { id: SERVER_ID, reconnect: async () => undefined } }) }))
 jest.mock("~/navigation/remember-screen", () => ({ useLastScreen: () => undefined }))
 jest.mock("~/servers/connection-note", () => ({ ConnectionNote: () => null }))
-afterEach(() => { jest.clearAllMocks() })
+// Home mounts the same VirtualizedList as the session-list suite.
+beforeEach(() => { jest.useFakeTimers() })
+afterEach(async () => {
+  await act(() => jest.runOnlyPendingTimers())
+  jest.useRealTimers()
+  jest.clearAllMocks()
+})
 
 async function setup(state: Partial<AppState> = {}) {
   const store = quietStore()

@@ -2,6 +2,7 @@
 
 use base64::{Engine, prelude::BASE64_URL_SAFE_NO_PAD};
 use caudra_connect::api::RenewalWindow;
+#[cfg(debug_assertions)]
 use rcgen::{CertificateParams, DistinguishedName, KeyPair};
 use ring::digest::{SHA256, digest};
 use rustls::pki_types::{CertificateDer, pem::PemObject};
@@ -164,6 +165,7 @@ pub async fn issue(
 }
 
 /// A fresh key and a CSR naming only `host`: the PKCS#8 key, then the CSR's DER.
+#[cfg(debug_assertions)]
 pub fn key_and_csr(host: &str) -> Result<(Vec<u8>, Vec<u8>), rcgen::Error> {
     let key = KeyPair::generate()?;
     let mut params = CertificateParams::new(vec![host.to_owned()])?;

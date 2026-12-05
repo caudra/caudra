@@ -7,6 +7,7 @@ import { EMPTY_DRAFT } from "@/composer/draft"
 import { controlsOf, noticeOf, StoreContext, type AppState, type AppStore } from "@/store"
 import { PromptQueue } from "~/composer/queue"
 import { openStore, SESSION, sessionWith } from "~/test/chat-session"
+import { doubleTap } from "~/test/double-tap"
 
 const GUIDANCE: OwnerQueueItem = { id: 1, messageId: null, lane: "steer", controller: null, summary: "Check the parser first", editing: false }
 const NEXT: OwnerQueueItem = { ...GUIDANCE, id: 2, lane: "queue", summary: "Then run the suite" }
@@ -86,7 +87,7 @@ test.each([
   await renderQueue(store)
   await openMenu(0)
   const button = screen.getByRole("button", { name: ACTION_LABELS[action] })
-  await act(() => { fireEvent.press(button); fireEvent.press(button) })
+  await doubleTap(button)
   expect(changeOwnerQueue.mock.calls).toEqual([[SESSION, change]])
 })
 

@@ -14,6 +14,7 @@ import { StoreContext, type AppState, type AppStore } from "@/store"
 import { ActivityLine } from "~/chat/activity"
 import { SessionControlsSheet } from "~/chat/session-controls"
 import { openStore, promptItem, SESSION, sessionWith } from "~/test/chat-session"
+import { doubleTap } from "~/test/double-tap"
 
 const FIRST = promptItem("msg_01h455vb4pex5vsknk084sn02q", "Find the failing test")
 const LAST = promptItem("msg_01h455vb4pex5vsknk084sn02r", "Fix it")
@@ -27,6 +28,7 @@ const SECTIONS = ["open-todos", "open-background", "controls-prompts", "undo-rev
 
 jest.mock("react-native-safe-area-context", () => ({ useSafeAreaInsets: () => ({ top: 0, bottom: 0, left: 0, right: 0 }) }))
 jest.mock("expo-router", () => ({ router: { push: jest.fn() }, useIsFocused: () => true }))
+jest.mock("expo-secure-store", () => ({ getItem: () => null }))
 afterEach(() => { jest.clearAllMocks() })
 
 const onClose = jest.fn()
@@ -62,7 +64,7 @@ test.each(["Controls", "activity"])("%s offers Retry now only during a supported
   expect(button()).toBeDisabled()
   await act(() => store.setState({ chatConnection: "open" }))
   const retry = button()!
-  await act(() => { fireEvent.press(retry); fireEvent.press(retry) })
+  await doubleTap(retry)
   expect(retryNow.mock.calls).toEqual([[SESSION]])
   expect(screen.getByText(RETRYING_NOW_TEXT)).toBeOnTheScreen()
   await act(() => store.getState().patchControls(SESSION, { runtime: NO_RUNTIME }))

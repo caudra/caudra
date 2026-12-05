@@ -255,7 +255,13 @@ test("a merge the device cannot save the waiting prompts for changes nothing and
   const registry = await provide(OTHER_ID)
   mockHub.full = true
 
-  await act(() => servers.merge([OLD_ID, OTHER_ID]))
+  const warning = jest.spyOn(console, "warn").mockImplementation(() => {})
+  try {
+    await act(() => servers.merge([OLD_ID, OTHER_ID]))
+    expect(warning.mock.calls).toEqual([["Caudra could not save the prompts waiting to be sent", new Error(FULL)]])
+  } finally {
+    warning.mockRestore()
+  }
 
   expect(shown(registry).servers.map(({ id }) => id)).toEqual([OLD_ID, OTHER_ID])
   expect(mockHub.signedOut).toEqual([])

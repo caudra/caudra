@@ -56,7 +56,7 @@ const TIME = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-di
 
 jest.mock("react-native-safe-area-context", () => ({ useSafeAreaInsets: () => ({ top: 0, bottom: 0, left: 0, right: 0 }) }))
 jest.mock("~/workbench/open-file", () => ({ openSessionFile: jest.fn() }))
-afterEach(() => { jest.restoreAllMocks() })
+afterEach(() => { jest.restoreAllMocks(); jest.useRealTimers() })
 
 function call(id: string, patch: Partial<ToolCallState>): ToolItem {
   return {
@@ -324,12 +324,14 @@ async function drag(by: Point) {
       rowView.props.onResponderGrant(touch(start, start, 2))
       rowView.props.onResponderMove(touch(start, by, 3))
       rowView.props.onResponderRelease(touch(by, by, 4))
+      jest.advanceTimersToNextFrame()
     })
   }
   return taken
 }
 
 test("a swipe shows the More button without acting on the row, and the button opens the same sheet", async () => {
+  jest.useFakeTimers()
   const store = storeWith([REPLY])
   const forkSession = jest.fn<AppState["forkSession"]>()
   const revert = jest.fn<AppState["revert"]>()
@@ -356,6 +358,7 @@ function claimant(path: readonly string[], by: Point): string | null {
 }
 
 test("a sideways drag that starts in a shell's output box scrolls the box, never the row, and one on its line still shows More", async () => {
+  jest.useFakeTimers()
   const sideways = { x: -REVEAL_PX, y: 0 }
   await renderRow(storeWith([RUNNING_SHELL]), row("tool", RUNNING_SHELL.key))
   const box = screen.getByTestId("output-box")

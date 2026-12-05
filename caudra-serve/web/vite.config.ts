@@ -202,6 +202,8 @@ export default defineConfig({
     },
     // The server's CSP refuses data: URLs, so every asset stays a file.
     assetsInlineLimit: 0,
+    // scripts/check-bundle.ts budgets what the chat loads first; language grammars, sheets and the terminal load on demand.
+    chunkSizeWarningLimit: 2048,
   },
   server: {
     proxy: {

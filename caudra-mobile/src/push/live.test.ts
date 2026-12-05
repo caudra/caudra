@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test"
+import { describe, expect, spyOn, test } from "bun:test"
 
 import { Refused } from "@/lib/api"
 
@@ -99,6 +99,7 @@ describe("live card follows", () => {
   })
 
   test("an unfollow that fails offline stays queued with those after it, and the next flush sends it", async () => {
+    using warning = spyOn(console, "warn").mockImplementation(() => {})
     let online = false
     const { live, calls, requests } = setup(() => {
       if (!online) throw new Error("offline")
@@ -107,6 +108,7 @@ describe("live card follows", () => {
     const pending = [{ instance: SERVER, node: NODE, session: SESSION, gen: GENERATION }, { instance: SERVER, node: NODE, session: OTHER, gen: GENERATION }]
     await live.flush(pending)
     expect(requests).toHaveLength(1)
+    expect(warning.mock.calls).toEqual([["Caudra could not unpin a live card", new Error("offline")]])
     expect(calls).toEqual([])
     online = true
     await live.flush(pending)
@@ -177,7 +179,9 @@ describe("live card follows", () => {
   })
 
   test("a prompt waits a bounded time for its follow and never fails for it", async () => {
+    using warning = spyOn(console, "warn").mockImplementation(() => {})
     await within(new Promise(() => undefined), 1)
     await within(Promise.reject(new Error("offline")))
+    expect(warning.mock.calls).toEqual([["Caudra could not follow the session", new Error("offline")]])
   })
 })
