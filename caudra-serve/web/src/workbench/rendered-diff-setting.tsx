@@ -7,7 +7,7 @@ import { previewKind } from "@/media/model"
 export type DiffView = "text" | "rendered"
 /** The formats whose diff also shows each side as it renders. */
 export type RenderedKind = "markdown" | "html"
-export const DIFF_VIEWS: readonly DiffView[] = ["text", "rendered"]
+const DIFF_VIEWS: readonly DiffView[] = ["text", "rendered"]
 export const DIFF_VIEW = "Diff view"
 export const TEXT_DIFF = "Text"
 export const RENDERED_DIFF = "Rendered"

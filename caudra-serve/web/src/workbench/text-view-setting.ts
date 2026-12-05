@@ -7,7 +7,7 @@ import type { TextView } from "@/store/center"
 import { useSmallScreen } from "#web/hooks/use-mobile"
 import { choiceSetting, type ChoiceSetting } from "#web/lib/choice-setting"
 
-export const TEXT_VIEWS: readonly TextView[] = ["preview", "split", "source"]
+const TEXT_VIEWS: readonly TextView[] = ["preview", "split", "source"]
 /** The views a small screen offers, too narrow for two panes side by side. */
 const NARROW_VIEWS: readonly TextView[] = ["preview", "source"]
 export const MIN_SPLIT = 0.2
@@ -96,13 +96,11 @@ function splitSetting(key: string): () => [number, (next: number) => void] {
   return () => [useSyncExternalStore(subscribe, read, read), set]
 }
 
-const SPLITS: Record<ViewFamily, () => [number, (next: number) => void]> = {
-  markdown: splitSetting("caudra-split-markdown"),
-  html: splitSetting("caudra-split-html"),
-  table: splitSetting("caudra-split-table"),
-}
+const useMarkdownSplit = splitSetting("caudra-split-markdown")
+const useHtmlSplit = splitSetting("caudra-split-html")
+const useTableSplit = splitSetting("caudra-split-table")
 
 /** The share of a split of `family` the editor takes, and how to change it. */
 export function useSplit(family: ViewFamily): [number, (next: number) => void] {
-  return SPLITS[family]()
+  return { markdown: useMarkdownSplit(), html: useHtmlSplit(), table: useTableSplit() }[family]
 }

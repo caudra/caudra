@@ -8,7 +8,7 @@ import { imageStore } from "./image-store"
 export const REMOTE_IMAGES_ROUTE = "/api/remote-images"
 export const NOT_AN_IMAGE = "The server did not send an image."
 /** How many remote images a page keeps fetched, the least recently asked for dropped first. */
-export const MAX_CACHED_IMAGES = 64
+const MAX_CACHED_IMAGES = 64
 /** How many remote images the browser asks the hub for at once. */
 export const MAX_IMAGES_IN_FLIGHT = 4
 export const MAX_QUEUED_IMAGES = 64

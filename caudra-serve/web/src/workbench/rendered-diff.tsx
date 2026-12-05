@@ -41,7 +41,7 @@ type RenderedDiffProps = {
 const shortSide = (id: string | undefined) => id?.slice(0, SHORT_HASH) ?? WORKING_TREE
 
 /** What each side of the diff `query` names holds, as short as the toolbar names it. */
-export function sideLabels(query: DiffQuery): Record<Side, string> {
+function sideLabels(query: DiffQuery): Record<Side, string> {
   switch (query.target) {
     case "commit":
       return { old: `${shortSide(query.revision)}${PARENT}`, new: shortSide(query.revision) }
@@ -57,7 +57,7 @@ export function sideLabels(query: DiffQuery): Record<Side, string> {
 
 /** Where `side` of the diff `query` names is read: the worktree file for the working tree's
  * After side, else the revision, the Before side at the path a rename left. */
-export function sideSource(client: Client, query: DiffQuery, side: Side): PaneSource {
+function sideSource(client: Client, query: DiffQuery, side: Side): PaneSource {
   const target = query.target ?? "working"
   const routing = { worktreeId: client.worktreeId, node: client.node, instance: client.instance }
   if (side === "new" && target === "working") return { type: "file", path: query.path, ...routing }

@@ -10,7 +10,7 @@ import { mediaRequest } from "./client"
 export type RemoteChoice = "default" | "once"
 export type PageSource = FileSource | RevisionSource
 /** Where a node serves one worktree's routes, and the instance that holds it. */
-export type PageWorktree = { base: string; instance?: string }
+type PageWorktree = { base: string; instance?: string }
 /** A worktree file a page shows: the file at `path`, or one side of a diff of it. */
 export type PageFile = {
   worktree: PageWorktree

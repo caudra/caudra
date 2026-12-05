@@ -4,7 +4,7 @@ import type { PreviewSync, SyncPosition } from "#web/media/preview-sync"
 import { clampSplit, MAX_SPLIT, MIN_SPLIT, useSplit, type ViewFamily } from "./text-view-setting"
 
 export const RESIZE_SPLIT = "Resize editor and preview"
-export const PREVIEW_PANE = "Preview"
+const PREVIEW_PANE = "Preview"
 /** How far an arrow key moves the divider. */
 const KEY_STEP = 0.05
 const PERCENT = 100
@@ -12,7 +12,7 @@ const PERCENT = 100
 const SETTLE_FRAMES = 3
 
 type Side = "editor" | "preview"
-export type EditorScroll = { line: number; nonce: number }
+type EditorScroll = { line: number; nonce: number }
 
 /** Where each line of `text` starts. */
 export function lineStarts(text: string): number[] {

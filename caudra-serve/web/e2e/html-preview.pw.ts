@@ -195,10 +195,10 @@ test("remote content stays blocked until the person loads it for the view or alw
     await expect(inside.locator("#remote-styled")).not.toHaveCSS("color", REMOTE_STYLED)
   }
   const expectLoadedRemote = async (said: string) => {
+    await expect(preview.getByRole("button", { name: said, exact: true })).toBeVisible()
+    await expect(bar).toHaveCount(0)
     await expectLoaded(image)
     await expect(inside.locator("#remote-styled")).toHaveCSS("color", REMOTE_STYLED)
-    await expect(bar).toHaveCount(0)
-    await expect(preview.getByRole("button", { name: said, exact: true })).toBeVisible()
   }
 
   await expectBlocked()

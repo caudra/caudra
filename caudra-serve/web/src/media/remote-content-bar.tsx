@@ -12,7 +12,7 @@ export const FETCH_BLOCKED = "This page tried to fetch data. Previews block netw
 const SHOWN_HOSTS = 2
 
 /** What a view of a file blocked: remote items, the hosts they came from, and network requests. */
-export type BlockedContent = { blocked: number; hosts: readonly string[]; fetch: number }
+type BlockedContent = { blocked: number; hosts: readonly string[]; fetch: number }
 type RemoteChoices = Pick<RemoteContentState, "allowed" | "remembered" | "busy" | "error" | "loadOnce" | "always" | "block">
 
 export function blockedText(blocked: number, hosts: readonly string[]): string {

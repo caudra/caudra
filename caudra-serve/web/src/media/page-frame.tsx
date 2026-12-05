@@ -19,9 +19,9 @@ import { RemoteContentBar, RemoteContentShield } from "./remote-content-bar"
 /** How long edits rest before the page shows them. */
 export const DRAFT_DELAY_MS = 400
 export const KEEP_ALIVE_MS = 5 * 60 * 1000
-export const VIEWPORTS = ["fit", 1280, 768, 390] as const
-export const LOADING_PAGE = "Loading preview…"
-export const PAGE_FAILED = "Could not load the preview. Try reloading it."
+const VIEWPORTS = ["fit", 1280, 768, 390] as const
+const LOADING_PAGE = "Loading preview…"
+const PAGE_FAILED = "Could not load the preview. Try reloading it."
 const NOT_FOUND = 404
 const NOTHING_BLOCKED = { frame: "", blocked: 0, hosts: [] as readonly string[], fetch: 0 }
 

@@ -5,7 +5,7 @@ import type { FragmentReveal } from "@/store/center"
 
 /** Where a link in a Markdown file's preview leads: a place in the file itself, or another file
  * of its worktree and a place in it. */
-export type DocumentLink = { kind: "anchor"; id: string } | { kind: "file"; path: string; fragment: string | null }
+type DocumentLink = { kind: "anchor"; id: string } | { kind: "file"; path: string; fragment: string | null }
 
 /** The place in the preview, by its fragment, that a link from another file asked for. */
 export const PreviewFragment = createContext<FragmentReveal | null>(null)
@@ -21,7 +21,7 @@ function decoded(text: string): string | null {
 /** The file `target` names from the Markdown file at `file`: a worktree path from a worktree
  * path, where `/` starts at the worktree's top, and an absolute path from an absolute one. Null
  * for a web address and for a path that climbs above the top. */
-export function besideFile(target: string, file: string): string | null {
+function besideFile(target: string, file: string): string | null {
   if (!target || target.startsWith("#") || target.startsWith("?")) return null
   const folder = file.split("/").slice(0, -1).join("/")
   if (file.startsWith("/")) return markdownImagePath(target, folder || "/")

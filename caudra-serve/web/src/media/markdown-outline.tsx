@@ -37,7 +37,7 @@ const sameHeadings = (a: Heading[], b: Heading[]) =>
   a.length === b.length && a.every((heading, index) => heading.id === b[index]!.id && heading.text === b[index]!.text && heading.level === b[index]!.level)
 
 /** The headings with an anchor under `root`, kept as its content changes. */
-export function useHeadings(root: RefObject<HTMLElement | null>): Heading[] {
+function useHeadings(root: RefObject<HTMLElement | null>): Heading[] {
   const [headings, setHeadings] = useState<Heading[]>([])
   useEffect(() => {
     const element = root.current
