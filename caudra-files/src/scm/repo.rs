@@ -8,7 +8,7 @@
 #[cfg(test)]
 use std::cell::{Cell, RefCell};
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::collections::{BTreeSet, BinaryHeap, HashMap, HashSet};
 use std::error::Error;
 use std::fmt::Display;
 use std::fs;
@@ -22,6 +22,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use caudra_engine::{MEBIBYTE, process};
 use gix::ObjectId;
+use gix::Reference;
 use gix::Repository;
 use gix::attrs::StateRef;
 use gix::bstr::{BStr, ByteSlice};
@@ -461,6 +462,47 @@ pub struct Refs {
     pub truncated: bool,
 }
 
+/// A branch, remote branch or tag an operation names.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NamedRef {
+    pub kind: RefKind,
+    pub name: String,
+    /// The commit the ref points at, an annotated tag peeled to it. `None` where it points at
+    /// another kind of object, or at nothing the repository holds.
+    pub commit: Option<String>,
+}
+
+/// The refs that exist of those an operation names, and the checked-out branch.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NamedRefs {
+    pub found: Vec<NamedRef>,
+    /// The checked-out branch, also before its first commit; `None` when `HEAD` is detached.
+    pub current: Option<String>,
+}
+
+impl NamedRefs {
+    /// Whether a ref of `kind` named `name` exists.
+    pub fn has(&self, kind: RefKind, name: &str) -> bool {
+        self.found
+            .iter()
+            .any(|found| found.kind == kind && found.name == name)
+    }
+
+    /// The commit of the first of the local branch, remote branch and tag named `name` that
+    /// points at one.
+    pub fn commit(&self, name: &str) -> Option<&str> {
+        [RefKind::Branch, RefKind::Remote, RefKind::Tag]
+            .into_iter()
+            .find_map(|kind| {
+                self.found
+                    .iter()
+                    .find(|found| found.kind == kind && found.name == name)?
+                    .commit
+                    .as_deref()
+            })
+    }
+}
+
 /// Every branch and remote branch beside the branch it tracks and beside the
 /// repository's default branch.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -813,23 +855,13 @@ impl Repo {
     }
 
     pub(in crate::scm) fn refs(&self) -> Result<Refs, ScmError> {
-        self.refs_where(|_| true)
-    }
-
-    /// The branches, remote branches and tags named one of `names`, as [`Self::refs`] lists
-    /// them, peeling no other ref.
-    pub(in crate::scm) fn refs_named(&self, names: &[String]) -> Result<Refs, ScmError> {
-        self.refs_where(|name| names.iter().any(|wanted| wanted == name))
-    }
-
-    fn refs_where(&self, keep: impl Fn(&str) -> bool) -> Result<Refs, ScmError> {
         let repo = self.open()?;
         let current = repo.head_name().map_err(read_error)?;
         let mut refs = Refs {
             current: current.map(|name| name.shorten().to_string()),
             ..Refs::default()
         };
-        for (reference, id) in named_refs_where(&repo, keep)? {
+        for (reference, id) in named_refs(&repo)? {
             let target = RefTarget {
                 name: reference.name,
                 target: id.to_string(),
@@ -841,6 +873,44 @@ impl Repo {
             }
         }
         Ok(refs)
+    }
+
+    /// The branches, remote branches and tags named one of `names` that exist, each looked up
+    /// by its full name, so no other ref is read.
+    pub(in crate::scm) fn refs_named(&self, names: &[String]) -> Result<NamedRefs, ScmError> {
+        let repo = self.open()?;
+        let current = repo.head_name().map_err(read_error)?;
+        let names: BTreeSet<&str> = names.iter().map(String::as_str).collect();
+        let mut found = Vec::new();
+        for (kind, prefix) in [
+            (RefKind::Branch, BRANCH_PREFIX),
+            (RefKind::Remote, REMOTE_PREFIX),
+            (RefKind::Tag, TAG_PREFIX),
+        ] {
+            for name in &names {
+                let Ok(full_name) = FullName::try_from(format!("{prefix}{name}")) else {
+                    continue;
+                };
+                let reference = repo
+                    .try_find_reference(full_name.as_ref())
+                    .map_err(read_error)?;
+                let Some(mut reference) = reference.filter(|reference| {
+                    reference.name() == full_name.as_ref()
+                        && !matches!(reference.target(), TargetRef::Symbolic(_))
+                }) else {
+                    continue;
+                };
+                found.push(NamedRef {
+                    kind,
+                    name: (*name).to_owned(),
+                    commit: peeled_commit(&repo, &mut reference).map(|id| id.to_string()),
+                });
+            }
+        }
+        Ok(NamedRefs {
+            found,
+            current: current.map(|name| name.shorten().to_string()),
+        })
     }
 
     /// The branches, remote branches and tags naming the commit `id`, the checked-out branch
@@ -2360,19 +2430,6 @@ fn remote_only(
 /// ref whose commit is missing, as past a shallow clone's edge, names nothing
 /// the history can show.
 fn named_refs(repo: &Repository) -> Result<Vec<(Ref, ObjectId)>, ScmError> {
-    named_refs_where(repo, |_| true)
-}
-
-/// The branches, remote branches and tags whose short name `keep` keeps, each peeled to the
-/// commit it names. Peels no other ref.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "worker-side: only the git engine's job handler reaches it"
-)]
-fn named_refs_where(
-    repo: &Repository,
-    keep: impl Fn(&str) -> bool,
-) -> Result<Vec<(Ref, ObjectId)>, ScmError> {
     let platform = repo.references().map_err(read_error)?;
     let mut named = Vec::new();
     for (kind, references) in [
@@ -2385,24 +2442,29 @@ fn named_refs_where(
             if matches!(reference.target(), TargetRef::Symbolic(_)) {
                 continue;
             }
-            let name = reference.name().shorten().to_string();
-            if !keep(&name) {
-                continue;
+            if let Some(id) = peeled_commit(repo, &mut reference) {
+                let name = reference.name().shorten().to_string();
+                named.push((Ref { kind, name }, id));
             }
-            let id = match reference.peel_to_id() {
-                Ok(id) => id.detach(),
-                Err(error) => {
-                    debug!(reference = %name, %error, "skipping a ref that does not peel");
-                    continue;
-                }
-            };
-            if !is_commit(repo, id) {
-                continue;
-            }
-            named.push((Ref { kind, name }, id));
         }
     }
     Ok(named)
+}
+
+/// The commit `reference` peels to, `None` where it peels to another kind of object or to
+/// nothing this repository holds.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "worker-side: only the git engine's job handler reaches it"
+)]
+fn peeled_commit(repo: &Repository, reference: &mut Reference<'_>) -> Option<ObjectId> {
+    match reference.peel_to_id() {
+        Ok(id) => Some(id.detach()).filter(|id| is_commit(repo, *id)),
+        Err(error) => {
+            debug!(reference = %reference.name().shorten(), %error, "skipping a ref that does not peel");
+            None
+        }
+    }
 }
 
 fn local_tips(named: &[(Ref, ObjectId)]) -> impl Iterator<Item = ObjectId> {
@@ -3220,11 +3282,11 @@ mod tests {
         Apart, BODY_CUT, BaseState, BranchState, COMMIT_DIFF_FILES, COMPARE_BUDGET, Comparison,
         ConflictKind, DETACHED_HEAD, GitMark, HEAD, HistorySource, ID_LENGTH, KnownApart, LINE_CUT,
         LineStats, MAX_FILE_BYTES, MAX_GRAPH_PAGE_BYTES, MAX_PAGE_BODY_BYTES, MAX_PAGE_LINE_BYTES,
-        MAX_REMEMBERED_COMPARISONS, MAX_REVISION_BYTES, MEANWHILE, Ref, RefKind, RefTarget, Repo,
-        ScmError, Upstream, fitting, json_bytes, lane_name, lineage_of, mirrored, remember,
-        remembered, shorten, split_remote_branch,
+        MAX_REMEMBERED_COMPARISONS, MAX_REVISION_BYTES, MEANWHILE, NamedRef, Ref, RefKind,
+        RefTarget, Repo, ScmError, TAG_PREFIX, Upstream, fitting, json_bytes, lane_name,
+        lineage_of, mirrored, remember, remembered, shorten, split_remote_branch,
     };
-    use crate::scm::engine::Engine;
+    use crate::scm::engine::{Engine, MAX_LISTED_REFS};
     use crate::scm::graph::RowKind;
     use gix::bstr::BString;
     use gix::zlib::Compression;
@@ -3238,6 +3300,7 @@ mod tests {
     use std::os::unix::fs::{PermissionsExt, symlink};
     use std::path::{Path, PathBuf};
     use std::process::Command;
+    use std::slice;
     use std::thread;
     use std::time::Duration;
     use tempfile::TempDir;
@@ -3291,6 +3354,12 @@ mod tests {
     const LINK_STAGED: &str = "second-target";
     const FOLDER: &str = "folder";
     const SIDE: &str = "side";
+    /// A loose branch whose file holds no ref.
+    const UNREADABLE_REF: &str = "refs/heads/unreadable";
+    const PACKED_REFS: &str = "packed-refs";
+    /// A directory of the git directory where gix looks for a ref of a short name it does not
+    /// find under `refs/`, the name joined to it.
+    const MISSED_LOOKUP: &str = "tags";
     const ORIGIN: &str = "origin";
     const CLONE: &str = "clone";
     const ORIGIN_MAIN: &str = "origin/main";
@@ -5230,20 +5299,104 @@ mod tests {
         git(&clone, &["tag", SIDE]);
         git(&clone, &["tag", "v1"]);
         let head = git(&clone, &["rev-parse", "HEAD"]);
-        let at_head = |name: &str| RefTarget {
+        let at_head = |kind, name: &str| NamedRef {
+            kind,
             name: name.to_owned(),
-            target: head.clone(),
+            commit: Some(head.clone()),
         };
+
+        let missed = clone.join(".git").join(MISSED_LOOKUP).join(TAG_PREFIX);
+        fs::create_dir_all(&missed).unwrap();
+        fs::write(missed.join(LOCAL), format!("{head}\n")).unwrap();
+        let symbolic = format!("{ORIGIN}/{HEAD}");
 
         let refs = Repo::discover(&clone)
             .unwrap()
-            .refs_named(&[SIDE.to_owned(), ORIGIN_MAIN.to_owned()])
+            .refs_named(&[
+                SIDE.to_owned(),
+                ORIGIN_MAIN.to_owned(),
+                SIDE.to_owned(),
+                symbolic,
+                LOCAL.to_owned(),
+            ])
             .unwrap();
 
-        assert_eq!(refs.branches, [at_head(SIDE)], "{WRONG_REFS}");
-        assert_eq!(refs.remotes, [at_head(ORIGIN_MAIN)], "{WRONG_REFS}");
-        assert_eq!(refs.tags, [at_head(SIDE)], "{WRONG_REFS}");
+        assert_eq!(
+            refs.found,
+            [
+                at_head(RefKind::Branch, SIDE),
+                at_head(RefKind::Remote, ORIGIN_MAIN),
+                at_head(RefKind::Tag, SIDE)
+            ],
+            "{WRONG_REFS}"
+        );
         assert_eq!(refs.current.as_deref(), Some(MAIN), "{WRONG_REFS}");
+    }
+
+    #[test]
+    fn a_named_ref_reads_beside_a_ref_that_does_not() {
+        let (_tmp, _origin, clone) = cloned(&["first"]);
+        git(&clone, &["tag", SIDE]);
+        fs::write(clone.join(".git").join(UNREADABLE_REF), "not a ref\n").unwrap();
+        let repo = Repo::discover(&clone).unwrap();
+
+        let refs = repo.refs_named(&[SIDE.to_owned()]).unwrap();
+
+        assert!(repo.refs().is_err(), "{WRONG_REFS}");
+        let named: Vec<(RefKind, &str)> = refs
+            .found
+            .iter()
+            .map(|found| (found.kind, found.name.as_str()))
+            .collect();
+        assert_eq!(named, [(RefKind::Tag, SIDE)], "{WRONG_REFS}");
+    }
+
+    #[test]
+    fn a_named_ref_listed_past_one_answer_of_refs_is_found() {
+        let (_tmp, _origin, clone) = cloned(&["first"]);
+        let head = git(&clone, &["rev-parse", "HEAD"]);
+        let packed: String = (0..=MAX_LISTED_REFS)
+            .map(|index| format!("{head} refs/tags/{}\n", numbered_tag(index)))
+            .collect();
+        fs::write(clone.join(".git").join(PACKED_REFS), packed).unwrap();
+        let last = numbered_tag(MAX_LISTED_REFS);
+
+        let refs = Repo::discover(&clone)
+            .unwrap()
+            .refs_named(slice::from_ref(&last))
+            .unwrap();
+
+        let expected = NamedRef {
+            kind: RefKind::Tag,
+            name: last,
+            commit: Some(head),
+        };
+        assert_eq!(refs.found, [expected], "{WRONG_REFS}");
+    }
+
+    #[test]
+    fn a_named_tag_at_a_blob_is_found_at_no_commit() {
+        let (_tmp, _origin, clone) = cloned(&["first"]);
+        fs::write(clone.join(ADDED_FILE), SUBJECT).unwrap();
+        let blob = git(&clone, &["hash-object", "-w", ADDED_FILE]);
+        git(&clone, &["tag", SIDE, &blob]);
+
+        let refs = Repo::discover(&clone)
+            .unwrap()
+            .refs_named(&[SIDE.to_owned()])
+            .unwrap();
+
+        let expected = NamedRef {
+            kind: RefKind::Tag,
+            name: SIDE.to_owned(),
+            commit: None,
+        };
+        assert_eq!(refs.found, [expected], "{WRONG_REFS}");
+        assert_eq!(refs.commit(SIDE), None, "{WRONG_REFS}");
+    }
+
+    fn numbered_tag(index: usize) -> String {
+        format!("t{index:05}")
     }
 
     #[test]

@@ -18,8 +18,8 @@ use tracing::debug;
 
 use crate::scm::engine::{Checked, Engine, Pending};
 use crate::scm::repo::{
-    Commit, ID_LENGTH, Operation, RefTarget, Refs, Repo, ScmError, Upstream, configured_globally,
-    split_remote_branch, valid_branch_name, valid_tag_name,
+    Commit, ID_LENGTH, NamedRefs, Operation, RefKind, Repo, ScmError, Upstream,
+    configured_globally, split_remote_branch, valid_branch_name, valid_tag_name,
 };
 
 /// How long one git command may run.
@@ -907,15 +907,13 @@ pub fn switch(
         .chain(tracking.clone())
         .collect();
     let refs = refs(repo, &names)?;
-    let named =
-        |targets: &[RefTarget], name: &str| targets.iter().any(|target| target.name == name);
-    if named(&refs.branches, &request.branch) {
+    if refs.has(RefKind::Branch, &request.branch) {
         return git(repo, runner, &args(&["switch", &request.branch]));
     }
-    if !named(&refs.remotes, &request.branch) {
+    if !refs.has(RefKind::Remote, &request.branch) {
         return Err(OpsError::NoSuchBranch(request.branch));
     }
-    let Some(local) = tracking.filter(|local| named(&refs.branches, local)) else {
+    let Some(local) = tracking.filter(|local| refs.has(RefKind::Branch, local)) else {
         return git(repo, runner, &args(&["switch", "--track", &request.branch]));
     };
     if !request.fast_forward {
@@ -967,11 +965,7 @@ pub fn branch(
         .chain(request.from.clone())
         .collect();
     let refs = refs(repo, &names)?;
-    if refs
-        .branches
-        .iter()
-        .any(|branch| branch.name == request.name)
-    {
+    if refs.has(RefKind::Branch, &request.name) {
         return Err(OpsError::BranchExists(request.name));
     }
     let mut command = args(&["switch", "-c", &request.name]);
@@ -983,13 +977,9 @@ pub fn branch(
 
 /// The commit a branch, remote branch or tag named `from` points at, or the
 /// commit `from` is the id of.
-fn start_point(repo: &Repo, refs: &Refs, from: String) -> Result<String, OpsError> {
-    let named = [&refs.branches, &refs.remotes, &refs.tags]
-        .into_iter()
-        .flatten()
-        .find(|target| target.name == from);
-    if let Some(target) = named {
-        return Ok(target.target.clone());
+fn start_point(repo: &Repo, refs: &NamedRefs, from: String) -> Result<String, OpsError> {
+    if let Some(commit) = refs.commit(&from) {
+        return Ok(commit.to_owned());
     }
     if checked_id(&from).is_err() {
         return Err(ScmError::UnknownRef(from).into());
@@ -1008,11 +998,7 @@ pub fn delete_branch(
         return Err(OpsError::InvalidBranch);
     }
     let refs = refs(repo, slice::from_ref(&request.name))?;
-    if !refs
-        .branches
-        .iter()
-        .any(|branch| branch.name == request.name)
-    {
+    if !refs.has(RefKind::Branch, &request.name) {
         return Err(OpsError::NoSuchBranch(request.name));
     }
     if refs.current.as_deref() == Some(&request.name) {
@@ -1033,11 +1019,7 @@ pub fn delete_remote_branch(
     runner: &dyn Runner,
     request: DeleteRemoteBranchRequest,
 ) -> Result<GitOutput, OpsError> {
-    if !refs(repo, slice::from_ref(&request.name))?
-        .remotes
-        .iter()
-        .any(|remote| remote.name == request.name)
-    {
+    if !refs(repo, slice::from_ref(&request.name))?.has(RefKind::Remote, &request.name) {
         return Err(OpsError::NoSuchBranch(request.name));
     }
     let remotes = repo.remote_names()?;
@@ -1075,11 +1057,7 @@ pub fn delete_tag(
     if !valid_tag_name(&request.name) {
         return Err(OpsError::InvalidTag);
     }
-    if !refs(repo, slice::from_ref(&request.name))?
-        .tags
-        .iter()
-        .any(|tag| tag.name == request.name)
-    {
+    if !refs(repo, slice::from_ref(&request.name))?.has(RefKind::Tag, &request.name) {
         return Err(OpsError::NoSuchTag(request.name));
     }
     git(repo, runner, &args(&["tag", "-d", &request.name]))
@@ -1102,11 +1080,7 @@ pub fn tag(repo: &Repo, runner: &dyn Runner, request: TagRequest) -> Result<GitO
     }
     checked_id(&request.id)?;
     let message = checked_message(request.message, OpsError::TagMessageTooLong)?;
-    if refs(repo, slice::from_ref(&request.name))?
-        .tags
-        .iter()
-        .any(|tag| tag.name == request.name)
-    {
+    if refs(repo, slice::from_ref(&request.name))?.has(RefKind::Tag, &request.name) {
         return Err(OpsError::TagExists(request.name));
     }
     let target = commit_id(repo, &request.id)?;
@@ -1196,7 +1170,7 @@ fn pending(repo: &Repo) -> Result<Pending, ScmError> {
 
 /// The branches, remote branches and tags of `repo` named one of `names`, read in the git
 /// engine.
-fn refs(repo: &Repo, names: &[String]) -> Result<Refs, ScmError> {
+fn refs(repo: &Repo, names: &[String]) -> Result<NamedRefs, ScmError> {
     Engine::current().refs_named(
         &Checked::worktree(repo)?,
         names,
@@ -1554,6 +1528,38 @@ mod tests {
 
         assert_eq!(error.refusal(), refusal, "{error}");
         assert!(runner.ran.borrow().is_empty(), "{RAN_GIT}");
+    }
+
+    /// A tag at a blob is a tag of that name, though it names no commit to start a branch at.
+    #[test]
+    fn a_tag_at_a_blob_is_there_to_delete_but_no_start_point() {
+        let (tmp, repo) = repository();
+        let blob = run_git(tmp.path(), &["hash-object", "-w", FILE]);
+        run_git(tmp.path(), &["tag", TAG, &blob]);
+        let runner = Recording::default();
+        let tagging = TagRequest {
+            name: TAG.to_owned(),
+            id: ZEROS.to_owned(),
+            message: None,
+        };
+
+        let retagged = tag(&repo, &runner, tagging);
+        let branched = branch(&repo, &runner, branch_from(TAG));
+
+        assert!(
+            matches!(&retagged, Err(OpsError::TagExists(name)) if name == TAG),
+            "{retagged:?}"
+        );
+        assert!(
+            matches!(&branched, Err(OpsError::Scm(ScmError::UnknownRef(name))) if name == TAG),
+            "{branched:?}"
+        );
+        assert!(runner.ran.borrow().is_empty(), "{RAN_GIT}");
+        let deleting = DeleteTagRequest {
+            name: TAG.to_owned(),
+        };
+        delete_tag(&repo, &runner, deleting).unwrap();
+        assert_eq!(run_git(tmp.path(), &["tag", "--list"]), "");
     }
 
     #[test_case(&[], None, Err(Refusal::Conflict) ; "no_remote")]

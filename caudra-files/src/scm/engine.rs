@@ -11,7 +11,7 @@
 mod flights;
 
 use std::cmp::Reverse;
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 #[cfg(debug_assertions)]
 use std::env;
 #[cfg(all(debug_assertions, target_os = "linux"))]
@@ -43,10 +43,10 @@ use super::repo::{
     CommitSummary, CompareRequest, Compared, ConflictKind, ConflictLabels, ConflictSides,
     ConflictStages, Diverged, FileLog, GraphPage, HISTORY_WALK_LIMIT, HistorySource, KnownApart,
     LINE_CUT, MAX_DIVERGENCE, MAX_GRAPH_PAGE_BYTES, MAX_PAGE_LINE_BYTES,
-    MAX_REMEMBERED_COMPARISONS, Mergeability, Operation, Ref, Refs, Repo, Resolved, RevisionReader,
-    ScmError, SideAt, Stash, Template, TemplatePaths, Upstream, blob_within, bounded_blob,
-    commit_entry, detail_of, diverged_of, file_log_in, json_bytes, log_of, object_sources_of,
-    read_error, remember, remembered, shorten,
+    MAX_REMEMBERED_COMPARISONS, Mergeability, NamedRefs, Operation, Ref, RefKind, Refs, Repo,
+    Resolved, RevisionReader, ScmError, SideAt, Stash, Template, TemplatePaths, Upstream,
+    blob_within, bounded_blob, commit_entry, detail_of, diverged_of, file_log_in, json_bytes,
+    log_of, object_sources_of, read_error, remember, remembered, shorten,
 };
 use crate::fs::confined::{MAX_FILE_BYTES, MAX_GRAPH_BYTES};
 use crate::fs::tree::GitMark;
@@ -907,6 +907,7 @@ enum Answer {
     FileLog(FileLog),
     Graph(GraphPage),
     Refs(Refs),
+    NamedRefs(NamedRefs),
     Upstream(Option<Upstream>),
     Merged(bool),
     Branches {
@@ -1421,13 +1422,13 @@ impl Engine {
         names: &[String],
         hash: HashKind,
         stop: &dyn Fn() -> bool,
-    ) -> Result<Refs, ScmError> {
+    ) -> Result<NamedRefs, ScmError> {
         let job = Job::NamedRefs {
             repository: repository.clone(),
             names: names.to_vec(),
         };
         match self.run(job, stop)? {
-            (Answer::Refs(refs), files) if files.is_empty() => {
+            (Answer::NamedRefs(refs), files) if files.is_empty() => {
                 checked_named_refs(refs, names, hash)
             }
             _ => Err(mismatched()),
@@ -1801,21 +1802,26 @@ fn checked_refs(refs: Refs) -> Result<Refs, ScmError> {
     held(refs, listed <= MAX_LISTED_REFS)
 }
 
-/// `refs` once each list holds only refs named one of `names`, each name at most once, each at a
-/// full object id of the `hash` kind.
-fn checked_named_refs(refs: Refs, names: &[String], hash: HashKind) -> Result<Refs, ScmError> {
-    let holds = !refs.truncated
-        && [&refs.branches, &refs.remotes, &refs.tags]
-            .into_iter()
-            .all(|listed| {
-                let distinct: HashSet<&str> =
-                    listed.iter().map(|target| target.name.as_str()).collect();
-                distinct.len() == listed.len()
-                    && distinct
-                        .iter()
-                        .all(|name| names.iter().any(|wanted| wanted == name))
-                    && listed.iter().all(|target| is_full_id(&target.target, hash))
-            });
+/// `refs` once they hold only refs named one of `names`, each kind of each name at most once,
+/// each at no commit or at a full object id of the `hash` kind.
+fn checked_named_refs(
+    refs: NamedRefs,
+    names: &[String],
+    hash: HashKind,
+) -> Result<NamedRefs, ScmError> {
+    let distinct: BTreeSet<(RefKind, &str)> = refs
+        .found
+        .iter()
+        .map(|found| (found.kind, found.name.as_str()))
+        .collect();
+    let holds = distinct.len() == refs.found.len()
+        && refs.found.iter().all(|found| {
+            names.contains(&found.name)
+                && found
+                    .commit
+                    .as_deref()
+                    .is_none_or(|commit| is_full_id(commit, hash))
+        });
     held(refs, holds)
 }
 
@@ -2280,7 +2286,7 @@ fn answer(job: Job) -> Response {
             Vec::new(),
         )),
         Job::NamedRefs { repository, names } => Ok((
-            Answer::Refs(repository.repo()?.refs_named(&names)?),
+            Answer::NamedRefs(repository.repo()?.refs_named(&names)?),
             Vec::new(),
         )),
         Job::Upstream { repository } => {
@@ -2415,7 +2421,7 @@ mod tests {
     use crate::fs::tree::GitMark;
     use crate::scm::graph::{GraphLayout, GraphRow, Lane, LaneColor, RowKind};
     use crate::scm::repo::{
-        BranchState, CommitFile, Divergence, HistoryCommit, HistoryPage, RefKind, RefTarget,
+        BranchState, CommitFile, Divergence, HistoryCommit, HistoryPage, NamedRef, RefTarget,
     };
     use caudra_workspace::ScmChangeKind;
 
@@ -2684,21 +2690,36 @@ mod tests {
         names(count).into_iter().map(|target| target.name).collect()
     }
 
-    /// The first of [`asked`] as a branch at `target`.
-    fn named_at(target: &str) -> Refs {
-        Refs {
-            branches: vec![RefTarget {
-                target: target.to_owned(),
-                ..names(1).remove(0)
-            }],
-            ..Refs::default()
+    /// A ref of `kind` named the `index`th of [`asked`], at `commit`.
+    fn found(kind: RefKind, index: usize, commit: Option<&str>) -> NamedRef {
+        NamedRef {
+            kind,
+            name: index.to_string(),
+            commit: commit.map(str::to_owned),
         }
     }
 
+    fn named(found: Vec<NamedRef>) -> NamedRefs {
+        NamedRefs {
+            found,
+            current: None,
+        }
+    }
+
+    /// The first of [`asked`] as a branch at `commit`.
+    fn named_at(commit: &str) -> NamedRefs {
+        named(vec![found(RefKind::Branch, 0, Some(commit))])
+    }
+
     #[test]
-    fn named_refs_at_full_ids_hold() {
-        let refs = checked_named_refs(named_at(FIRST), &asked(1), HashKind::Sha1).unwrap();
-        assert_eq!(refs.branches[0].target, FIRST);
+    fn named_refs_of_one_name_each_at_a_full_id_or_no_commit_hold() {
+        let refs = named(vec![
+            found(RefKind::Branch, 0, Some(FIRST)),
+            found(RefKind::Remote, 0, None),
+            found(RefKind::Tag, 0, Some(SECOND)),
+        ]);
+        let held = checked_named_refs(refs.clone(), &asked(1), HashKind::Sha1).unwrap();
+        assert_eq!(held, refs);
     }
 
     fn state(upstream: usize, ahead: usize) -> BranchState {
@@ -2893,9 +2914,8 @@ mod tests {
     }
 
     #[test_case(|| checked_refs(Refs { tags: names(MAX_LISTED_REFS + 1), ..Refs::default() }).map(drop) ; "more_refs_than_one_answer_lists")]
-    #[test_case(|| checked_named_refs(Refs { tags: names(2), ..Refs::default() }, &asked(1), HashKind::Sha1).map(drop) ; "a_ref_not_named")]
-    #[test_case(|| checked_named_refs(Refs { remotes: [names(1), names(1)].concat(), ..Refs::default() }, &asked(1), HashKind::Sha1).map(drop) ; "a_named_ref_listed_twice")]
-    #[test_case(|| checked_named_refs(Refs { truncated: true, ..Refs::default() }, &[], HashKind::Sha1).map(drop) ; "named_refs_cut_short")]
+    #[test_case(|| checked_named_refs(named(vec![found(RefKind::Tag, 0, None), found(RefKind::Tag, 1, None)]), &asked(1), HashKind::Sha1).map(drop) ; "a_ref_not_named")]
+    #[test_case(|| checked_named_refs(named(vec![found(RefKind::Remote, 0, None), found(RefKind::Remote, 0, Some(FIRST))]), &asked(1), HashKind::Sha1).map(drop) ; "a_named_ref_listed_twice")]
     #[test_case(|| checked_named_refs(named_at("HEAD~1"), &asked(1), HashKind::Sha1).map(drop) ; "a_named_ref_at_a_revision_expression")]
     #[test_case(|| checked_named_refs(named_at("--orphan"), &asked(1), HashKind::Sha1).map(drop) ; "a_named_ref_at_an_option")]
     #[test_case(|| checked_named_refs(named_at(&FIRST[1..]), &asked(1), HashKind::Sha1).map(drop) ; "a_named_ref_at_a_shortened_id")]
