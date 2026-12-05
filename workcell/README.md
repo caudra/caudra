@@ -79,10 +79,10 @@ crates/tool-contract/           Tool contracts every group shares
 crates/workcell-host-contract/  Workspace-change records and limits
 crates/workspace-snapshot/      Workspace change capture, retention, and revert
 crates/snapshot-store/          On-disk snapshot store
-crates/mcp-files/               Filesystem tools and the source indexer
-crates/mcp-shell/               Shell tool, Bash analysis, and progress streaming
-crates/mcp-web/                 Search, fetch, extraction, and PDF handling
-crates/mcp-source-code-graph/   The source_code_context and source_code_refs tools
+crates/files/                   Filesystem tools and the source indexer
+crates/shell/                   Shell tool, Bash analysis, and progress streaming
+crates/web/                     Search, fetch, extraction, and PDF handling
+crates/source-code-tools/       The source_code_context and source_code_refs tools
 crates/source-code-graph/       Ranking engine behind the source-code tools
 crates/source-languages/        Language detection and tree-sitter queries
 crates/code-intel/              Editor code intelligence

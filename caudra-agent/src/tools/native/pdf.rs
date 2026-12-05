@@ -27,7 +27,7 @@ use futures_lite::future;
 use serde::Serialize;
 use serde_json::{Value, json};
 use smol::Timer;
-use workcell_mcp_web::MAX_EXTRACTED_TEXT_BYTES;
+use workcell_web::MAX_EXTRACTED_TEXT_BYTES;
 
 use super::typst::{
     MAX_PREVIEW_PAGES, UNWRITABLE_NAME, UntilStopped, WhenUnsettled, ask, canonical,

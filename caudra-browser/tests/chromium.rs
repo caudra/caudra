@@ -60,7 +60,7 @@ use tokio::task::JoinHandle;
 use tokio::time;
 use tokio_util::sync::CancellationToken;
 use url::Url;
-use workcell_mcp_web::{
+use workcell_web::{
     PageRenderer, PrivateAllowlist, PrivateHost, RenderError, RenderRequest, RenderedPage,
     SharedAllowlist, UrlPolicy, WebToolDependencies, WebToolGroup, WebfetchFormat, WebfetchInput,
     WebfetchPdfMode, WebsearchExecutionConfiguration,

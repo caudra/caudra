@@ -148,24 +148,24 @@ members = [
   "caudra-workbench",
   "caudra-workcell",
   "caudra-workspace",
-  "workcell/crates/source-code-graph",
   "workcell/crates/code-intel",
   "workcell/crates/environment",
+  "workcell/crates/files",
   "workcell/crates/git",
   "workcell/crates/js-runtime",
-  "workcell/crates/mcp-source-code-graph",
-  "workcell/crates/mcp-files",
-  "workcell/crates/mcp-shell",
-  "workcell/crates/mcp-web",
   "workcell/crates/net",
   "workcell/crates/output-filter",
   "workcell/crates/pdf-text",
+  "workcell/crates/shell",
   "workcell/crates/snapshot-store",
+  "workcell/crates/source-code-graph",
+  "workcell/crates/source-code-tools",
   "workcell/crates/source-icons",
   "workcell/crates/source-languages",
   "workcell/crates/syntax-runtime",
   "workcell/crates/tool-contract",
   "workcell/crates/wasm-host",
+  "workcell/crates/web",
   "workcell/crates/workcell",
   "workcell/crates/workcell-host-contract",
   "workcell/crates/workspace-snapshot",
@@ -239,25 +239,25 @@ caudra-files = { path = "caudra-files" }
 caudra-workcell = { path = "caudra-workcell" }
 caudra-workspace = { path = "caudra-workspace" }
 workcell = { path = "workcell/crates/workcell", default-features = false }
-workcell-source-code-graph = { path = "workcell/crates/source-code-graph" }
 workcell-code-intel = { path = "workcell/crates/code-intel" }
 workcell-environment = { path = "workcell/crates/environment" }
+workcell-files = { path = "workcell/crates/files" }
 workcell-git = { path = "workcell/crates/git" }
 workcell-host-contract = { path = "workcell/crates/workcell-host-contract" }
 workcell-js-runtime = { path = "workcell/crates/js-runtime" }
-workcell-mcp-source-code-graph = { path = "workcell/crates/mcp-source-code-graph" }
-workcell-mcp-files = { path = "workcell/crates/mcp-files" }
-workcell-mcp-shell = { path = "workcell/crates/mcp-shell" }
-workcell-mcp-web = { path = "workcell/crates/mcp-web" }
 workcell-net = { path = "workcell/crates/net" }
 workcell-output-filter = { path = "workcell/crates/output-filter" }
 workcell-pdf-text = { path = "workcell/crates/pdf-text" }
+workcell-shell = { path = "workcell/crates/shell" }
 workcell-snapshot-store = { path = "workcell/crates/snapshot-store" }
+workcell-source-code-graph = { path = "workcell/crates/source-code-graph" }
+workcell-source-code-tools = { path = "workcell/crates/source-code-tools" }
 workcell-source-icons = { path = "workcell/crates/source-icons" }
 workcell-source-languages = { path = "workcell/crates/source-languages" }
 workcell-syntax-runtime = { path = "workcell/crates/syntax-runtime" }
 workcell-tool-contract = { path = "workcell/crates/tool-contract" }
 workcell-wasm-host = { path = "workcell/crates/wasm-host" }
+workcell-web = { path = "workcell/crates/web" }
 workcell-workspace-snapshot = { path = "workcell/crates/workspace-snapshot" }
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["preserve_order"] }

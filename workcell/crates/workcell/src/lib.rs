@@ -12,9 +12,9 @@ pub use workcell_environment as environment;
 #[cfg(feature = "environment")]
 pub use workcell_environment::ExecutionEnvironment;
 #[cfg(feature = "source-code-graph")]
-pub use workcell_mcp_source_code_graph as source_code_graph;
+pub use workcell_source_code_tools as source_code_graph;
 #[cfg(feature = "source-code-graph")]
-pub use workcell_mcp_source_code_graph::{
+pub use workcell_source_code_tools::{
     Direction, GraphPhase, GraphProgress, GraphProgressSink, GraphSummary, RankedSymbol,
     ReferenceRow, SelectorRefusal, SiteRef, SourceCodeContextInput, SourceCodeContextOutput,
     SourceCodeGraphError, SourceCodeGraphLimits, SourceCodeGraphToolGroup, SourceCodeRefsInput,
@@ -24,24 +24,24 @@ pub use workcell_mcp_source_code_graph::{
 // re-export both unqualified. Both stay reachable as `files::ModelText` and
 // `source_code_graph::ModelText`.
 #[cfg(feature = "files")]
-pub use workcell_mcp_files as files;
+pub use workcell_files as files;
 #[cfg(feature = "files")]
-pub use workcell_mcp_files::{
+pub use workcell_files::{
     FileToolGroup, INDEX_MAX_DEADLINE_MS, INDEX_MAX_PATH_BYTES, INDEX_PARSER_CONCURRENCY,
     IndexDirectoryEntry, IndexDirectoryEntryKind, IndexExecutionConfiguration, IndexInput,
     IndexLimits, IndexLineSemantic, IndexOutput, IndexOutputLine, IndexSourceRange,
     PreparedFilePatch,
 };
 #[cfg(feature = "shell")]
-pub use workcell_mcp_shell as shell;
+pub use workcell_shell as shell;
 #[cfg(feature = "shell")]
-pub use workcell_mcp_shell::{PreparedShell, ShellPreparationError, ShellToolGroup};
+pub use workcell_shell::{PreparedShell, ShellPreparationError, ShellToolGroup};
 #[cfg(feature = "source-code-graph")]
-pub use workcell_mcp_source_code_graph::ModelText as SourceCodeGraphModelText;
+pub use workcell_source_code_tools::ModelText as SourceCodeGraphModelText;
 #[cfg(feature = "web")]
-pub use workcell_mcp_web as web;
+pub use workcell_web as web;
 #[cfg(feature = "web")]
-pub use workcell_mcp_web::{PreparedWebfetch, PreparedWebsearch, WebToolGroup};
+pub use workcell_web::{PreparedWebfetch, PreparedWebsearch, WebToolGroup};
 // The bounded client the web tools are built on, for a host that sends its own
 // requests under the same URL policy, DNS pinning, proxy routing, and bounds.
 #[cfg(feature = "web")]

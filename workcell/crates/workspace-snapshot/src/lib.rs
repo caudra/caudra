@@ -32,6 +32,7 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use tokio::sync::Mutex as AsyncMutex;
 use tokio_util::sync::CancellationToken;
+use workcell_files::{SnapshotTreeError, SnapshotTreeLimit, WorkspaceSnapshotAccess};
 use workcell_host_contract::{
     ChangeInventory, CleanupPreview, CleanupSummary, HolderSummary, Identifier, MAX_OPEN_RECORDS,
     MAX_RECORD_CLIENT_BYTES, MAX_RECORD_HOLDER_BYTES, MAX_RECORD_PAGE_SIZE, MAX_RECORD_SCOPE_PATHS,
@@ -41,7 +42,6 @@ use workcell_host_contract::{
     ReleaseSelection, ReleaseSummary, RevertDirection, RevertPreview, RevertStatus, SnapshotLimit,
     WorkspaceChangesLimits, WorkspacePath,
 };
-use workcell_mcp_files::{SnapshotTreeError, SnapshotTreeLimit, WorkspaceSnapshotAccess};
 use workcell_snapshot_store::within;
 
 use crate::{
@@ -922,11 +922,11 @@ mod tests {
     use serde_json::json;
     use tempfile::TempDir;
     use test_case::test_case;
+    use workcell_files::FileToolGroup;
     use workcell_host_contract::{
         RecordClientMetadata, RecordLimits, RecordListing, RecordScope, RecordState,
         RevertConflictKind, RevertState, UnrecordedReason,
     };
-    use workcell_mcp_files::FileToolGroup;
     use workcell_snapshot_store::{ObjectId, blob_id};
 
     use super::*;

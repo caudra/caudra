@@ -22,11 +22,11 @@ use workcell_code_intel::{
     Diagnostic, FileView, Index, IndexError, OverlayOwner, PositionEncoding, Snapshot, SnapshotJob,
     Upsert, query,
 };
-use workcell_mcp_files::{FileToolGroup, FilesystemLimits};
-use workcell_mcp_source_code_graph::{
+use workcell_files::{FileToolGroup, FilesystemLimits};
+use workcell_source_code_graph::{IngestLimits, Language, SkipReason, SourceInput};
+use workcell_source_code_tools::{
     CrawlSkip, Crawled, SourceCodeGraphLimits, crawl, crawl_filesystem_limits, read_confined,
 };
-use workcell_source_code_graph::{IngestLimits, Language, SkipReason, SourceInput};
 
 use crate::{
     model::{Ack, DiagnosticsState, Event, IndexState, Scope, ScopedReport, Sequenced, Status},

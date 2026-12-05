@@ -25,7 +25,7 @@ space := $(empty) $(empty)
 NATIVE_GROUPS := files web shell source-code-graph environment host-contract snapshots
 NATIVE_FEATURES := $(subst $(space),$(comma),$(NATIVE_GROUPS))
 # Tool crates whose default features (`index`, `git`) are optional, so each must build without them.
-OPTIONAL_FEATURE_CRATES := workcell-mcp-files workcell-mcp-source-code-graph workcell-source-code-graph
+OPTIONAL_FEATURE_CRATES := workcell-files workcell-source-code-tools workcell-source-code-graph
 
 help:
 	@printf '%s\n' \
@@ -82,8 +82,8 @@ check-native: js-guest syntax-guest
 		printf '%s\n' 'the native index facade reaches a Lua interpreter'; \
 		exit 2; \
 	fi
-	@test ! -e crates/mcp-files/src/index/lua.rs \
-		&& test ! -e crates/mcp-files/src/index/lua/indexer.lua \
+	@test ! -e crates/files/src/index/lua.rs \
+		&& test ! -e crates/files/src/index/lua/indexer.lua \
 		|| { printf '%s\n' 'the native index contains bundled Lua implementation assets'; exit 2; }
 	@printf '%s\n' 'every facade group builds, and every optional default feature is optional'
 

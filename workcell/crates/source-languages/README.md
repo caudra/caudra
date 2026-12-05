@@ -5,7 +5,7 @@ parses with. It has no protocol dependency and no filesystem access: callers han
 extension and receive a language, the syntax guest grammar that parses it, and a compiled tags
 query.
 
-Two consumers share it. `workcell-mcp-files` needs detection and a grammar for the `file_index` tool.
+Two consumers share it. `workcell-files` needs detection and a grammar for the `file_index` tool.
 `workcell-source-code-graph` additionally needs the tags query and the capture-role mapping. One table is
 what stops the two from disagreeing about what a `.tf` file is.
 

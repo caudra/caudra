@@ -20,12 +20,12 @@ of Caudra's agent, UI, and storage crates, and of any protocol SDK.
 - `crates/workspace-snapshot` and `crates/snapshot-store` own workspace change capture, retention,
   revert, and the on-disk store.
 - `crates/environment` owns execution-environment inspection and its disclosure shape.
-- `crates/mcp-files` owns filesystem schemas, confinement, bounded reads, mutations, and the optional
+- `crates/files` owns filesystem schemas, confinement, bounded reads, mutations, and the optional
   native Rust source indexer. Keep every grammar dependency behind its `index` feature; do not add a
   scripting runtime or runtime-loaded extractor assets.
-- `crates/mcp-shell` owns Bash analysis, shell permission policy, command execution, process cleanup,
+- `crates/shell` owns Bash analysis, shell permission policy, command execution, process cleanup,
   output bounds, and progress streaming.
-- `crates/mcp-web` owns web tool schemas, provider lowering, fetch extraction, and parser bounds.
+- `crates/web` owns web tool schemas, provider lowering, fetch extraction, and parser bounds.
 - `crates/source-code-graph` owns the ranking engine: extraction, the resolution ladder, PageRank,
   BM25, fusion, the fact cache, and optional git signals behind its `git` feature. It has no
   filesystem access. Every reference count it produces is a floor, and no result may present one as
@@ -33,8 +33,8 @@ of Caudra's agent, UI, and storage crates, and of any protocol SDK.
   order, iteration counts are constants, no ranking module may use a reassociating float operation,
   and the extraction worker count must stay invisible in the output. Each of those has a gate. Do
   not weaken one to make a diff pass.
-- `crates/mcp-source-code-graph` owns the crawl, the two `source_code_*` tool schemas, and result
-  shaping. It never opens a path: confinement is delegated to `mcp-files`, the only resolver. Do not
+- `crates/source-code-tools` owns the crawl, the two `source_code_*` tool schemas, and result
+  shaping. It never opens a path: confinement is delegated to `files`, the only resolver. Do not
   add a write verb to it. `file_edit` and `file_apply_patch` own mutation.
 - `crates/js-runtime` owns the Wasmtime engine, the guest's host imports, limits, snapshots, replay,
   and the TypeScript checker. Its `build.rs` precompiles the guest for the build's `TARGET` and
@@ -116,8 +116,8 @@ Before handoff, run `make -C workcell`. Its `ci` target runs `fmt-check`, `check
 default feature off, which a workspace-wide `cargo check` cannot show.
 
 For source-code-graph changes that could affect cost, re-run
-`cargo run -p workcell-mcp-source-code-graph --release --example graph_build_bench` over a real tree.
-`crates/mcp-source-code-graph/README.md` records the current numbers and the host they came from.
+`cargo run -p workcell-source-code-tools --release --example graph_build_bench` over a real tree.
+`crates/source-code-tools/README.md` records the current numbers and the host they came from.
 
 ## Documentation
 

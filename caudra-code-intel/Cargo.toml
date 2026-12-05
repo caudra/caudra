@@ -19,9 +19,9 @@ tokio.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
 workcell-code-intel.workspace = true
-workcell-mcp-files.workspace = true
-workcell-mcp-source-code-graph.workspace = true
+workcell-files.workspace = true
 workcell-source-code-graph.workspace = true
+workcell-source-code-tools.workspace = true
 workspace-hack.workspace = true
 
 [dev-dependencies]

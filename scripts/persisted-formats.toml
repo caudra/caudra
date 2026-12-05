@@ -231,7 +231,7 @@ kind = "record"
 
 [[tracked]]
 name = "bash-analysis"
-path = "workcell/crates/mcp-shell/src/bash.rs"
+path = "workcell/crates/shell/src/bash.rs"
 const = "BASH_ANALYSIS_VERSION"
 kind = "record"
 

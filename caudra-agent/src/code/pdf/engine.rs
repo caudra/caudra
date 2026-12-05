@@ -17,7 +17,7 @@ use caudra_pdf::{
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use workcell_mcp_web::{NativePdfExtractor, PdfExtraction, PdfExtractionError, PdfExtractor};
+use workcell_web::{NativePdfExtractor, PdfExtraction, PdfExtractionError, PdfExtractor};
 
 use crate::engine::frame::{Layout, MAGIC_START};
 use crate::engine::{

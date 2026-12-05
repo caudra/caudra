@@ -28,7 +28,7 @@ case that must keep its output was shortened:
 
 ```bash
 docker build -t workcell-eval:local crates/output-filter/evals
-cargo build --release -p workcell-mcp-shell --example filter_eval
+cargo build --release -p workcell-shell --example filter_eval
 docker run --rm -v "$PWD/../target/release/examples/filter_eval:/usr/local/bin/filter-eval:ro" \
     workcell-eval:local filter-eval
 ```

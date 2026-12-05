@@ -1234,9 +1234,9 @@ dependencies = [
  "url",
  "workcell-git",
  "workcell-js-runtime",
- "workcell-mcp-web",
  "workcell-syntax-runtime",
  "workcell-tool-contract",
+ "workcell-web",
  "workspace-hack",
  "yaml_serde",
  "zip",
@@ -1291,8 +1291,8 @@ dependencies = [
  "tokio-util",
  "tracing",
  "url",
- "workcell-mcp-web",
  "workcell-net",
+ "workcell-web",
  "workspace-hack",
  "zeroize",
  "zip",
@@ -1314,9 +1314,9 @@ dependencies = [
  "tokio-util",
  "tracing",
  "workcell-code-intel",
- "workcell-mcp-files",
- "workcell-mcp-source-code-graph",
+ "workcell-files",
  "workcell-source-code-graph",
+ "workcell-source-code-tools",
  "workspace-hack",
 ]
 
@@ -12537,14 +12537,14 @@ name = "workcell"
 version = "0.2.0-preview.17"
 dependencies = [
  "workcell-environment",
+ "workcell-files",
  "workcell-host-contract",
- "workcell-mcp-files",
- "workcell-mcp-shell",
- "workcell-mcp-source-code-graph",
- "workcell-mcp-web",
  "workcell-net",
  "workcell-output-filter",
+ "workcell-shell",
+ "workcell-source-code-tools",
  "workcell-tool-contract",
+ "workcell-web",
  "workcell-workspace-snapshot",
  "workspace-hack",
 ]
@@ -12576,6 +12576,34 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-util",
+ "workcell-tool-contract",
+ "workspace-hack",
+]
+
+[[package]]
+name = "workcell-files"
+version = "0.2.0-preview.17"
+dependencies = [
+ "dunce",
+ "file-format",
+ "proptest",
+ "regex",
+ "rustix",
+ "schemars 1.2.3",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "tempfile",
+ "test-case",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "uuid",
+ "winapi-util",
+ "windows-sys 0.61.2",
+ "workcell-host-contract",
+ "workcell-source-languages",
+ "workcell-syntax-runtime",
  "workcell-tool-contract",
  "workspace-hack",
 ]
@@ -12620,108 +12648,6 @@ dependencies = [
  "workcell-wasm-host",
  "workspace-hack",
  "zstd",
-]
-
-[[package]]
-name = "workcell-mcp-files"
-version = "0.2.0-preview.17"
-dependencies = [
- "dunce",
- "file-format",
- "proptest",
- "regex",
- "rustix",
- "schemars 1.2.3",
- "serde",
- "serde_json",
- "sha2 0.11.1",
- "tempfile",
- "test-case",
- "thiserror 2.0.21",
- "tokio",
- "tokio-util",
- "uuid",
- "winapi-util",
- "windows-sys 0.61.2",
- "workcell-host-contract",
- "workcell-source-languages",
- "workcell-syntax-runtime",
- "workcell-tool-contract",
- "workspace-hack",
-]
-
-[[package]]
-name = "workcell-mcp-shell"
-version = "0.2.0-preview.17"
-dependencies = [
- "async-trait",
- "dunce",
- "rustix",
- "schemars 1.2.3",
- "serde",
- "serde_json",
- "tempfile",
- "test-case",
- "thiserror 2.0.21",
- "tokio",
- "tokio-util",
- "winapi-util",
- "windows-sys 0.61.2",
- "workcell-output-filter",
- "workcell-syntax-runtime",
- "workcell-tool-contract",
- "workspace-hack",
-]
-
-[[package]]
-name = "workcell-mcp-source-code-graph"
-version = "0.2.0-preview.17"
-dependencies = [
- "async-trait",
- "schemars 1.2.3",
- "serde",
- "serde_json",
- "tempfile",
- "test-case",
- "thiserror 2.0.21",
- "tokio",
- "tokio-util",
- "workcell-mcp-files",
- "workcell-source-code-graph",
- "workcell-tool-contract",
- "workspace-hack",
-]
-
-[[package]]
-name = "workcell-mcp-web"
-version = "0.2.0-preview.17"
-dependencies = [
- "async-trait",
- "base64 0.23.1",
- "bytes",
- "chrono",
- "dom_query 0.29.0",
- "dom_smoothie",
- "encoding_rs",
- "futures-util",
- "htmd",
- "http",
- "regex",
- "reqwest",
- "roxmltree 0.21.2",
- "schemars 1.2.3",
- "serde",
- "serde_json",
- "test-case",
- "thiserror 2.0.21",
- "tokio",
- "tokio-util",
- "url",
- "workcell-net",
- "workcell-pdf-text",
- "workcell-source-icons",
- "workcell-tool-contract",
- "workspace-hack",
 ]
 
 [[package]]
@@ -12773,6 +12699,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "workcell-shell"
+version = "0.2.0-preview.17"
+dependencies = [
+ "async-trait",
+ "dunce",
+ "rustix",
+ "schemars 1.2.3",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "test-case",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "winapi-util",
+ "windows-sys 0.61.2",
+ "workcell-output-filter",
+ "workcell-syntax-runtime",
+ "workcell-tool-contract",
+ "workspace-hack",
+]
+
+[[package]]
 name = "workcell-snapshot-store"
 version = "0.2.0-preview.17"
 dependencies = [
@@ -12798,6 +12747,25 @@ dependencies = [
  "workcell-git",
  "workcell-source-languages",
  "workcell-syntax-runtime",
+ "workspace-hack",
+]
+
+[[package]]
+name = "workcell-source-code-tools"
+version = "0.2.0-preview.17"
+dependencies = [
+ "async-trait",
+ "schemars 1.2.3",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "test-case",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "workcell-files",
+ "workcell-source-code-graph",
+ "workcell-tool-contract",
  "workspace-hack",
 ]
 
@@ -12867,6 +12835,38 @@ dependencies = [
 ]
 
 [[package]]
+name = "workcell-web"
+version = "0.2.0-preview.17"
+dependencies = [
+ "async-trait",
+ "base64 0.23.1",
+ "bytes",
+ "chrono",
+ "dom_query 0.29.0",
+ "dom_smoothie",
+ "encoding_rs",
+ "futures-util",
+ "htmd",
+ "http",
+ "regex",
+ "reqwest",
+ "roxmltree 0.21.2",
+ "schemars 1.2.3",
+ "serde",
+ "serde_json",
+ "test-case",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "url",
+ "workcell-net",
+ "workcell-pdf-text",
+ "workcell-source-icons",
+ "workcell-tool-contract",
+ "workspace-hack",
+]
+
+[[package]]
 name = "workcell-workspace-snapshot"
 version = "0.2.0-preview.17"
 dependencies = [
@@ -12881,8 +12881,8 @@ dependencies = [
  "tokio-util",
  "tracing",
  "uuid",
+ "workcell-files",
  "workcell-host-contract",
- "workcell-mcp-files",
  "workcell-snapshot-store",
  "workspace-hack",
 ]
