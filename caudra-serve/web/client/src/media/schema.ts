@@ -3,7 +3,8 @@ import { NODE_ID_SOURCE, nodePrefix, type NodeId } from "@/lib/node"
 import { instancePath } from "@/nodes/routing"
 
 const MEDIA = "media\\/[0-9a-f]{64}\\/"
-const WORKTREE_FILE = "worktrees\\/[A-Za-z0-9_-]+\\/"
+/** A worktree's routes, or those of a Caudra directory, whose id joins its parts with `.`. */
+const WORKTREE_FILE = "worktrees\\/[A-Za-z0-9_.-]+\\/"
 const FILE_QUERY = "\\?path=[^&#]+&"
 /** The version of a worktree file a play ticket plays alone, when it names one. */
 const VERSION_QUERY = "(v=[a-f0-9]{32}&)?"
