@@ -73,6 +73,15 @@
     --chart-3: oklch(0.439 0 0);
     --chart-4: oklch(0.371 0 0);
     --chart-5: oklch(0.269 0 0);
+    /* Usage charts: the Okabe-Ito hues, told apart with any colour vision, and a neutral for Other. */
+    --usage-1: #0072b2;
+    --usage-2: #e69f00;
+    --usage-3: #009e73;
+    --usage-4: #d55e00;
+    --usage-5: #56b4e9;
+    --usage-6: #cc79a7;
+    --usage-7: #c9b400;
+    --usage-8: #9ca3af;
     --radius: 0.625rem;
     --sidebar: oklch(0.985 0 0);
     --sidebar-foreground: oklch(0.145 0 0);
@@ -123,6 +132,14 @@
     --chart-3: oklch(0.439 0 0);
     --chart-4: oklch(0.371 0 0);
     --chart-5: oklch(0.269 0 0);
+    --usage-1: #3d9be0;
+    --usage-2: #f2b134;
+    --usage-3: #1fbf8f;
+    --usage-4: #f07a2a;
+    --usage-5: #7fcbf2;
+    --usage-6: #e099c0;
+    --usage-7: #f0e442;
+    --usage-8: #6b7280;
     --sidebar: oklch(0.205 0 0);
     --sidebar-foreground: oklch(0.985 0 0);
     --sidebar-primary: oklch(0.488 0.243 264.376);

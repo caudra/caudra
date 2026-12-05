@@ -1,6 +1,7 @@
 import { lazy, Suspense, useEffect, useRef, type ReactNode } from "react"
 import { Link, Outlet, useRouterState } from "@tanstack/react-router"
-import { ArrowLeftIcon, BellIcon, KeyRoundIcon, MonitorSmartphoneIcon, NetworkIcon, PlugIcon, RadioTowerIcon, ServerCogIcon, XIcon, type LucideIcon } from "lucide-react"
+import { cn } from "cn"
+import { ArrowLeftIcon, BellIcon, ChartColumnIcon, KeyRoundIcon, MonitorSmartphoneIcon, NetworkIcon, PlugIcon, RadioTowerIcon, ServerCogIcon, XIcon, type LucideIcon } from "lucide-react"
 
 import { NOTIFICATIONS } from "#web/components/settings-menu"
 import { Button } from "#web/components/ui/button"
@@ -18,9 +19,10 @@ export const WORKSPACE = "Workspace"
 export const SERVER_PAGES = "Server"
 export const DOCS = "Docs"
 export const CLOSE_DOCS = "Close docs"
-export type FleetAddress = "/nodes" | "/hub/credentials" | "/hub/mcp" | "/hub/devices" | "/hub/integrations" | "/hub/connect" | "/hub/push"
+export type FleetAddress = "/nodes" | "/usage" | "/hub/credentials" | "/hub/mcp" | "/hub/devices" | "/hub/integrations" | "/hub/connect" | "/hub/push"
 export const FLEET_PAGES: { id: string; to: FleetAddress; label: string; icon: LucideIcon }[] = [
   { id: "nodes", to: "/nodes", label: "Nodes", icon: NetworkIcon },
+  { id: "usage", to: "/usage", label: "Usage", icon: ChartColumnIcon },
   { id: "credentials", to: "/hub/credentials", label: HUB_CREDENTIALS, icon: KeyRoundIcon },
   { id: "mcp", to: "/hub/mcp", label: MCP_SERVERS, icon: ServerCogIcon },
   { id: "devices", to: "/hub/devices", label: "Devices", icon: MonitorSmartphoneIcon },
@@ -57,6 +59,7 @@ function FleetDocs() {
 export function FleetLayout() {
   const leave = useLeaveFleet()
   const docs = useFleetDocs()
+  const wide = useRouterState({ select: (state) => state.matches.some((match) => match.staticData.wide === true) })
   return (
     <div className="flex min-h-0 flex-1 flex-col" data-testid="fleet">
       <header className="flex min-h-11 shrink-0 items-center gap-1 border-b px-2">
@@ -76,7 +79,7 @@ export function FleetLayout() {
           ))}
         </nav>
         <main className="min-h-0 min-w-0 flex-1 overflow-y-auto">
-          <div className="mx-auto flex max-w-3xl flex-col gap-4 p-4 pb-[calc(1rem+env(safe-area-inset-bottom))]">
+          <div className={cn("mx-auto flex flex-col gap-4 p-4 pb-[calc(1rem+env(safe-area-inset-bottom))]", wide ? "max-w-6xl" : "max-w-3xl")}>
             <Outlet />
           </div>
         </main>

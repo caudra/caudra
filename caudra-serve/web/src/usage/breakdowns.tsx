@@ -1,0 +1,172 @@
+import { useState } from "react"
+import { Cell, Pie, PieChart } from "recharts"
+
+import { Button } from "#web/components/ui/button"
+import { Card, CardContent, CardHeader, CardTitle } from "#web/components/ui/card"
+import { ChartContainer, type ChartConfig } from "#web/components/ui/chart"
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "#web/components/ui/tabs"
+import { useReducedMotion } from "#web/hooks/use-reduced-motion"
+import { OTHER_COLOR, seriesColor, StackBody, StackHead, StackRow, StackTable, Td, Th } from "#web/usage/parts"
+import { DIMENSIONS } from "@/usage/api"
+import { CHART_KEYS, rowValue, sliceTokens, type MergedBreakdown, type UsageRow } from "@/usage/fleet"
+import { cacheHitRate, formatCost, formatCount, formatShare, toPercent } from "@/usage/format"
+import { BREAKDOWNS, DEFAULT_TAB, type BreakdownKey, type Measure, type Payer } from "@/usage/query"
+import { BILLED, BREAKDOWN_LABELS, BREAKDOWNS_TITLE, CACHE_HIT, CACHE_HIT_DETAIL, CAPPED, COVERED_SHORT, NAME, OTHER, SHARE, shareOf, shareSummary, SHOW_FEWER, showAll, TOKENS, TURNS } from "@/usage/text"
+
+const FIRST_ROWS = 8
+const DONUT_PX = 128
+const DONUT_INNER = 36
+const DONUT_OUTER = 60
+/** Other's donut slice key. Row keys are labels, or a node and a label joined by a newline, never a bare newline. */
+const OTHER_KEY = "\n"
+
+interface BreakdownsProps {
+  breakdowns: Record<BreakdownKey, MergedBreakdown>
+  measure: Measure
+  payer: Payer
+  aggregate: boolean
+  tab: BreakdownKey
+  onTab: (tab: BreakdownKey) => void
+  /** Filters by the row the reader clicked, null where nothing filters by it. */
+  onPick: (dimension: BreakdownKey, row: UsageRow) => void
+  pickable: (dimension: BreakdownKey) => boolean
+}
+
+/** A tab for each breakdown: the share of the measure each row holds, its billed and covered spend side by side, its
+ * tokens, cache hits and turns, and a donut of the largest shares. Clicking a row filters by it. */
+export function Breakdowns({ breakdowns, measure, payer, aggregate, tab, onTab, onPick, pickable }: BreakdownsProps) {
+  const tabs: readonly BreakdownKey[] = aggregate ? BREAKDOWNS : DIMENSIONS
+  return (
+    <Card size="sm" data-testid="usage-breakdowns">
+      <CardHeader>
+        <CardTitle>{BREAKDOWNS_TITLE}</CardTitle>
+      </CardHeader>
+      <CardContent>
+        <Tabs value={tabs.includes(tab) ? tab : DEFAULT_TAB} onValueChange={(value) => onTab(value as BreakdownKey)}>
+          <div className="overflow-x-auto">
+            <TabsList>
+              {tabs.map((key) => (
+                <TabsTrigger key={key} value={key} className="pointer-coarse:min-h-11" data-testid={`usage-breakdown-tab-${key}`}>
+                  {BREAKDOWN_LABELS[key]}
+                </TabsTrigger>
+              ))}
+            </TabsList>
+          </div>
+          {tabs.map((key) => (
+            <TabsContent key={key} value={key}>
+              <BreakdownTable dimension={key} breakdown={breakdowns[key]} measure={measure} payer={payer} aggregate={aggregate} onPick={pickable(key) ? (row) => onPick(key, row) : null} />
+            </TabsContent>
+          ))}
+        </Tabs>
+      </CardContent>
+    </Card>
+  )
+}
+
+/** A row's name: a project's path with its machine's name on the server page. */
+function RowName({ row, aggregate }: { row: Pick<UsageRow, "label" | "nodeLabel" | "node" | "key">; aggregate: boolean }) {
+  return (
+    <span className="flex min-w-0 flex-col">
+      <span className="truncate" title={row.label}>{row.label || OTHER}</span>
+      {aggregate && row.nodeLabel !== null && row.key !== row.node && <span className="truncate text-xs text-muted-foreground">{row.nodeLabel}</span>}
+    </span>
+  )
+}
+
+function BreakdownTable({ dimension, breakdown, measure, payer, aggregate, onPick }: { dimension: BreakdownKey; breakdown: MergedBreakdown; measure: Measure; payer: Payer; aggregate: boolean; onPick: ((row: UsageRow) => void) | null }) {
+  const reduced = useReducedMotion()
+  const [all, setAll] = useState(false)
+  const value = rowValue(measure, payer)
+  const total = breakdown.rows.reduce((sum, row) => sum + value(row), breakdown.other === null ? 0 : value(breakdown.other))
+  const shares = [...breakdown.rows].sort((left, right) => value(right) - value(left))
+  const colours = new Map(shares.slice(0, CHART_KEYS).map((row, index) => [row.key, seriesColor(index)]))
+  const rest = shares.slice(CHART_KEYS).reduce((sum, row) => sum + value(row), breakdown.other === null ? 0 : value(breakdown.other))
+  const donut = [
+    ...shares.slice(0, CHART_KEYS).filter((row) => value(row) > 0).map((row) => ({ key: row.key, label: row.label || OTHER, value: value(row), fill: colours.get(row.key)! })),
+    ...(rest > 0 ? [{ key: OTHER_KEY, label: OTHER, value: rest, fill: OTHER_COLOR }] : []),
+  ]
+  const whole = all || breakdown.rows.length <= FIRST_ROWS
+  const shown = whole ? breakdown.rows : breakdown.rows.slice(0, FIRST_ROWS)
+  const share = (row: Parameters<typeof value>[0]) => (total === 0 ? null : value(row) / total)
+  const name = BREAKDOWN_LABELS[dimension]
+  const top = shares[0]
+  const cells = (row: Omit<UsageRow, "key" | "label" | "node" | "nodeLabel">, colour: string) => (
+    <>
+      <Td label={SHARE} className="w-40 max-sm:w-auto">
+        <span className="flex items-center justify-end gap-2 max-sm:justify-start">
+          <span aria-hidden className="h-1.5 w-20 overflow-hidden rounded-full bg-muted">
+            <span className="block h-full rounded-full" style={{ width: `${toPercent(share(row) ?? 0)}%`, background: colour }} />
+          </span>
+          <span className="w-9 text-right">{formatShare(share(row))}</span>
+        </span>
+      </Td>
+      <Td label={BILLED}>{formatCost(row.cost)}</Td>
+      <Td label={COVERED_SHORT}>{formatCost(row.subscription_cost)}</Td>
+      <Td label={TOKENS}>{formatCount(sliceTokens(row))}</Td>
+      <Td label={CACHE_HIT}>{formatShare(cacheHitRate(row))}</Td>
+      <Td label={TURNS}>{formatCount(row.turns)}</Td>
+    </>
+  )
+  if (breakdown.rows.length === 0 && breakdown.other === null) return null
+  return (
+    <div className="flex gap-4 pt-2 max-md:flex-col" data-testid={`usage-breakdown-${dimension}`}>
+      {donut.length > 0 && (
+        <ChartContainer
+          config={{} satisfies ChartConfig}
+          role="img"
+          aria-label={shareSummary(name, top === undefined || total === 0 ? null : shareOf(top.label || OTHER, formatShare(share(top))))}
+          className="aspect-square shrink-0 self-center"
+          style={{ width: DONUT_PX }}
+          initialDimension={{ width: DONUT_PX, height: DONUT_PX }}
+        >
+          <PieChart>
+            <Pie data={donut} dataKey="value" nameKey="label" innerRadius={DONUT_INNER} outerRadius={DONUT_OUTER} strokeWidth={1} isAnimationActive={!reduced}>
+              {donut.map((slice) => <Cell key={slice.key} fill={slice.fill} />)}
+            </Pie>
+          </PieChart>
+        </ChartContainer>
+      )}
+      <div className="min-w-0 flex-1">
+        <StackTable>
+          <StackHead>
+            <Th numeric={false}>{NAME}</Th>
+            <Th>{SHARE}</Th>
+            <Th>{BILLED}</Th>
+            <Th>{COVERED_SHORT}</Th>
+            <Th>{TOKENS}</Th>
+            <Th title={CACHE_HIT_DETAIL}>{CACHE_HIT}</Th>
+            <Th>{TURNS}</Th>
+          </StackHead>
+          <StackBody>
+            {shown.map((row) => (
+              <StackRow key={row.key} className={onPick ? "cursor-pointer hover:bg-muted/50" : undefined} onClick={onPick ? () => onPick(row) : undefined} data-testid="usage-breakdown-row">
+                <Td lead label={NAME} className="max-w-80">
+                  {onPick ? (
+                    <button type="button" className="block max-w-full text-left focus-visible:outline-2 focus-visible:outline-ring" onClick={(event) => { event.stopPropagation(); onPick(row) }}>
+                      <RowName row={row} aggregate={aggregate} />
+                    </button>
+                  ) : (
+                    <RowName row={row} aggregate={aggregate} />
+                  )}
+                </Td>
+                {cells(row, colours.get(row.key) ?? OTHER_COLOR)}
+              </StackRow>
+            ))}
+            {whole && breakdown.other !== null && (
+              <StackRow>
+                <Td lead label={NAME} className="text-muted-foreground">{OTHER}</Td>
+                {cells(breakdown.other, OTHER_COLOR)}
+              </StackRow>
+            )}
+          </StackBody>
+        </StackTable>
+        {breakdown.other !== null && <p className="mt-1 text-xs text-muted-foreground" data-testid="usage-breakdown-capped">{CAPPED}</p>}
+        {breakdown.rows.length > FIRST_ROWS && (
+          <Button size="sm" variant="ghost" className="mt-1 pointer-coarse:min-h-11" onClick={() => setAll(!all)} data-testid="usage-breakdown-show-all">
+            {all ? SHOW_FEWER : showAll(breakdown.rows.length)}
+          </Button>
+        )}
+      </div>
+    </div>
+  )
+}

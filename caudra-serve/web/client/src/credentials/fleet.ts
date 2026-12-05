@@ -51,26 +51,34 @@ export interface CredentialsProblem {
   failed: boolean
 }
 
-/** The server's own machine, named `hub`, then each paired node that is not revoked. */
-export function credentialsSources(hub: string, nodes: readonly LinkedNode[]): CredentialsSource[] {
+/** The server's own machine, named `hub`, then each paired node that is not revoked. `offline` says why an
+ * offline node is skipped, in the words of what the page reads. */
+export function credentialsSources(hub: string, nodes: readonly LinkedNode[], offline = NODE_OFFLINE): CredentialsSource[] {
   const paired = nodes
     .filter((node) => node.kind === "remote" && node.revoked_at === null)
-    .map((node) => ({ node: node.id, label: node.label, skipped: skipReason(node) }))
+    .map((node) => ({ node: node.id, label: node.label, skipped: skipReason(node, offline) }))
   return [{ node: SELF_NODE, label: hub, skipped: null }, ...paired]
 }
 
-function skipReason(node: LinkedNode): string | null {
+function skipReason(node: LinkedNode, offline: string): string | null {
   if (node.incompatible === true && !node.online) return NODE_INCOMPATIBLE
   if (!node.managed) return node.no_manage ? MANAGEMENT_OFF : NOT_MANAGED
-  return node.online ? null : NODE_OFFLINE
+  return node.online ? null : offline
+}
+
+/** Why a management read was refused when the node is offline or no longer managed, the reasons that are no
+ * failure, else null. */
+export function managementRefusal(cause: unknown, offline = NODE_OFFLINE): CredentialsProblem | null {
+  if (!(cause instanceof Refused)) return null
+  if (cause.status === NODE_OFFLINE_STATUS) return { text: offline, failed: false }
+  if (refusedKind(cause.details) === NOT_MANAGING_KIND) return { text: NO_LONGER_MANAGED, failed: false }
+  return null
 }
 
 /** What a failed read of a machine's credentials tells the user. */
 function credentialsProblem(cause: unknown): CredentialsProblem {
-  if (cause instanceof Refused) {
-    if (cause.status === NODE_OFFLINE_STATUS) return { text: NODE_OFFLINE, failed: false }
-    if (refusedKind(cause.details) === NOT_MANAGING_KIND) return { text: NO_LONGER_MANAGED, failed: false }
-  }
+  const refused = managementRefusal(cause)
+  if (refused !== null) return refused
   const text = cause instanceof ZodError || cause instanceof SyntaxError ? UNREADABLE : `Could not load credential usage: ${errorMessage(cause)}`
   return { text, failed: true }
 }

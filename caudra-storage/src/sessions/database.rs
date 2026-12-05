@@ -36,6 +36,7 @@ use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::thread::{self, available_parallelism};
 use std::time::{Duration, Instant};
 
+use crate::cache_warming::WarmingSummary;
 use crate::permission_state::{
     PermissionHistoryScan, RawPermissionSession, RawPermissionSnapshot,
     validate_conversation_record, validate_review_only_change,
@@ -46,7 +47,7 @@ use rusqlite::limits::Limit;
 use rusqlite::types::{Value as SqlValue, ValueRef};
 use rusqlite::{
     Connection, Error as SqliteError, ErrorCode, MAIN_DB, OpenFlags, OptionalExtension, Row,
-    Transaction, TransactionBehavior, params, params_from_iter,
+    Transaction, TransactionBehavior, named_params, params, params_from_iter,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -463,7 +464,10 @@ use crate::tool_calls::ToolCallRecord;
 use crate::tool_ledger::{Latency, ToolOutcome};
 use crate::tool_outputs::{copy_saved_outputs, delete_session_outputs};
 use crate::turn_totals::TurnTotals;
-use crate::usage_ledger::LedgerPurpose;
+use crate::usage_ledger::{
+    LedgerPurpose, SessionAmounts, SessionIdentity, SessionRow, SessionSlice, SessionUsage,
+    UsageFilters, UsageQuery,
+};
 use crate::workspace_binding::StoredWorkspaceBinding;
 use crate::{
     StateClass, StateDir, StorageError, existing_state_lock, lock_session_artifacts,
@@ -473,6 +477,29 @@ use crate::{
 
 pub const SESSIONS_DB_FILE: &str = "caudra.db";
 pub const SESSIONS_DB_LOCK_FILE: &str = "caudra.db.lock";
+
+macro_rules! usage_params {
+    ($filters:expr $(, $key:literal : $value:expr)*) => {
+        named_params! {
+            ":provider": $filters.provider,
+            ":cwd": $filters.cwd,
+            ":purpose": $filters.purpose,
+            ":credential_provider": $filters.credential.as_ref().map(|(provider, _)| provider),
+            ":credential": $filters.credential.as_ref().map(|(_, credential)| credential),
+            ":model_provider": $filters.model.as_ref().map(|(provider, _)| provider),
+            ":model": $filters.model.as_ref().map(|(_, model)| model),
+            $($key: $value,)*
+        }
+    };
+}
+
+const USAGE_FILTERS: &str =
+    "(:provider IS NULL OR provider = :provider) AND (:cwd IS NULL OR cwd = :cwd)
+    AND (:purpose IS NULL OR purpose = :purpose)
+    AND (:credential IS NULL OR (provider = :credential_provider AND credential = :credential))
+    AND (:model IS NULL OR (provider = :model_provider AND model = :model))";
+const BUCKET_COLUMNS: &str = "bucket_start, provider, credential, model, cwd, purpose, ephemeral,
+    subscription, input_tokens, output_tokens, cache_creation, cache_read, cost, priced_turns, unpriced_turns";
 
 const SCHEMA_VERSION: i64 = 68;
 const APPLICATION_ID: i64 = i32::from_be_bytes(*b"CAUD") as i64;
@@ -3437,36 +3464,56 @@ impl SessionDatabase {
     }
 
     pub fn usage_buckets(&self, since: Option<i64>) -> Result<Vec<UsageBucket>, SessionError> {
-        let mut statement = self.connection.prepare(
-            "SELECT bucket_start, provider, credential, model, cwd, purpose, ephemeral, \
-                    subscription, input_tokens, output_tokens, cache_creation, cache_read, \
-                    cost, priced_turns, unpriced_turns  \
-             FROM usage_ledger WHERE ?1 IS NULL OR bucket_start >= ?1  \
+        let mut statement = self.connection.prepare(&format!(
+            "SELECT {BUCKET_COLUMNS} FROM usage_ledger WHERE bucket_start >= ?1 \
              ORDER BY bucket_start DESC, provider ASC, credential ASC, model ASC, cwd ASC, \
                  purpose ASC",
-        )?;
-        let mut rows = statement.query(params![since])?;
-        let mut buckets = Vec::new();
-        while let Some(row) = rows.next()? {
-            buckets.push(UsageBucket {
-                bucket_start: row.get(0)?,
-                provider: row.get(1)?,
-                credential: row.get(2)?,
-                model: row.get(3)?,
-                cwd: row.get(4)?,
-                purpose: row.get(5)?,
-                ephemeral: row.get::<_, i64>(6)? != 0,
-                subscription: row.get::<_, i64>(7)? != 0,
-                input: from_i64(row.get(8)?, "usage_ledger.input_tokens")?,
-                output: from_i64(row.get(9)?, "usage_ledger.output_tokens")?,
-                cache_creation: from_i64(row.get(10)?, "usage_ledger.cache_creation")?,
-                cache_read: from_i64(row.get(11)?, "usage_ledger.cache_read")?,
-                cost: row.get(12)?,
-                priced_turns: from_i64(row.get(13)?, "usage_ledger.priced_turns")?,
-                unpriced_turns: from_i64(row.get(14)?, "usage_ledger.unpriced_turns")?,
-            });
-        }
-        Ok(buckets)
+        ))?;
+        statement
+            .query_and_then([since.unwrap_or(i64::MIN)], Self::usage_bucket)?
+            .collect()
+    }
+
+    pub(crate) fn usage_buckets_in(
+        &self,
+        query: &UsageQuery,
+    ) -> Result<Vec<UsageBucket>, SessionError> {
+        let mut statement = self.connection.prepare(&format!("SELECT {BUCKET_COLUMNS} FROM usage_ledger
+             WHERE bucket_start >= :from AND bucket_start < :to AND {USAGE_FILTERS} ORDER BY bucket_start"))?;
+        statement
+            .query_and_then(
+                usage_params!(query.filters, ":from": query.from.unwrap_or(i64::MIN), ":to": query.to),
+                Self::usage_bucket,
+            )?
+            .collect()
+    }
+
+    pub(crate) fn usage_since(&self, filters: &UsageFilters) -> Result<Option<i64>, SessionError> {
+        Ok(self.connection.query_row(
+            &format!("SELECT min(bucket_start) FROM usage_ledger WHERE {USAGE_FILTERS}"),
+            usage_params!(filters),
+            |row| row.get(0),
+        )?)
+    }
+
+    fn usage_bucket(row: &Row<'_>) -> Result<UsageBucket, SessionError> {
+        Ok(UsageBucket {
+            bucket_start: row.get(0)?,
+            provider: row.get(1)?,
+            credential: row.get(2)?,
+            model: row.get(3)?,
+            cwd: row.get(4)?,
+            purpose: row.get(5)?,
+            ephemeral: row.get::<_, i64>(6)? != 0,
+            subscription: row.get::<_, i64>(7)? != 0,
+            input: from_i64(row.get(8)?, "usage_ledger.input_tokens")?,
+            output: from_i64(row.get(9)?, "usage_ledger.output_tokens")?,
+            cache_creation: from_i64(row.get(10)?, "usage_ledger.cache_creation")?,
+            cache_read: from_i64(row.get(11)?, "usage_ledger.cache_read")?,
+            cost: row.get(12)?,
+            priced_turns: from_i64(row.get(13)?, "usage_ledger.priced_turns")?,
+            unpriced_turns: from_i64(row.get(14)?, "usage_ledger.unpriced_turns")?,
+        })
     }
 
     pub fn prune_usage_before(&self, bucket_start: i64) -> Result<usize, SessionError> {
@@ -3474,6 +3521,79 @@ impl SessionDatabase {
             "DELETE FROM usage_ledger WHERE bucket_start < ?1",
             params![bucket_start],
         )?)
+    }
+
+    /// Costs are the two recorded payer columns, never a new price estimate. Token totals
+    /// fold the owning session's model rows, which already include task turns. The TUI
+    /// headline uses the separately saved `session.token_usage` and can differ on resume.
+    pub fn session_usage_ranking(
+        &self,
+        from: Option<i64>,
+        to: i64,
+        cwd: Option<&str>,
+        limit: u32,
+    ) -> Result<Vec<SessionRow>, SessionError> {
+        let mut statement = self.connection.prepare(
+            "SELECT s.id, s.title, s.cwd, s.model, s.updated_at, sum(u.input_tokens) AS input,
+                    sum(u.output_tokens) AS output, sum(u.cache_creation) AS created, sum(u.cache_read) AS cached,
+                    sum(u.cost) AS billed, sum(u.subscription_cost) AS covered
+             FROM sessions s JOIN model_usage u ON u.session_id = s.id
+             WHERE s.updated_at >= ?1 AND s.updated_at < ?2 AND (?3 IS NULL OR s.cwd = ?3)
+             GROUP BY s.id ORDER BY coalesce(billed,0) + coalesce(covered,0) DESC,
+                 input + output + created + cached DESC, s.updated_at DESC, s.id LIMIT ?4"
+        )?;
+        statement
+            .query_and_then(params![from.unwrap_or(i64::MIN), to, cwd, limit], |row| {
+                Ok(SessionRow {
+                    session: usage_identity(row)?,
+                    totals: SessionAmounts {
+                        input: from_i64(row.get(5)?, MODEL_USAGE.fields[0])?,
+                        output: from_i64(row.get(6)?, MODEL_USAGE.fields[1])?,
+                        cache_creation: from_i64(row.get(7)?, MODEL_USAGE.fields[2])?,
+                        cache_read: from_i64(row.get(8)?, MODEL_USAGE.fields[3])?,
+                        cost: row.get(9)?,
+                        subscription_cost: row.get(10)?,
+                    },
+                })
+            })?
+            .collect()
+    }
+
+    /// Purpose rows are an alternate breakdown of the same spend, not additional usage.
+    /// With a separate ephemeral session root, warming episodes live in the persistent
+    /// ledger: the lifetime report includes them, but this session snapshot does not.
+    pub fn session_usage(
+        &self,
+        id: SessionId,
+    ) -> Result<Option<(SessionUsage, WarmingSummary)>, SessionError> {
+        let snapshot = self.connection.unchecked_transaction()?;
+        let mut stmt = snapshot
+            .prepare("SELECT id, title, cwd, model, updated_at FROM sessions WHERE id = ?1")?;
+        let Some(session) = stmt
+            .query_and_then([id.as_bytes().as_slice()], usage_identity)?
+            .next()
+            .transpose()?
+        else {
+            return Ok(None);
+        };
+        drop(stmt);
+        let models = query_usage(&snapshot, &MODEL_USAGE, id)?;
+        let purposes = query_usage(&snapshot, &PURPOSE_USAGE, id)?;
+        let warming = self.warming_summary(Some(&id.to_string()), None, None, None)?;
+        snapshot.commit()?;
+        let mut totals = StoredTokenUsage::default();
+        for usage in models.values() {
+            totals += *usage;
+        }
+        Ok(Some((
+            SessionUsage {
+                session,
+                totals: totals.into(),
+                by_model: ranked_session_slices(models),
+                by_purpose: ranked_session_slices(purposes),
+            },
+            warming,
+        )))
     }
 
     /// Folds one call into its hourly bucket, the way [`Self::record_usage`]
@@ -8491,6 +8611,35 @@ fn replace_usage(
         )?;
     }
     Ok(())
+}
+
+fn ranked_session_slices(usage: HashMap<String, StoredTokenUsage>) -> Vec<SessionSlice> {
+    let spend = |usage: &StoredTokenUsage| {
+        usage.cost.unwrap_or_default() + usage.subscription_cost.unwrap_or_default()
+    };
+    let mut rows: Vec<_> = usage.into_iter().collect();
+    rows.sort_by(|(left_label, left), (right_label, right)| {
+        spend(right)
+            .total_cmp(&spend(left))
+            .then_with(|| right.total().cmp(&left.total()))
+            .then_with(|| left_label.cmp(right_label))
+    });
+    rows.into_iter()
+        .map(|(label, usage)| SessionSlice {
+            label,
+            amounts: usage.into(),
+        })
+        .collect()
+}
+
+fn usage_identity(row: &Row<'_>) -> Result<SessionIdentity, SessionError> {
+    Ok(SessionIdentity {
+        id: id_from_row(row, 0)?,
+        title: row.get(1)?,
+        cwd: row.get(2)?,
+        model: row.get(3)?,
+        updated_at: row.get(4)?,
+    })
 }
 
 fn query_usage(

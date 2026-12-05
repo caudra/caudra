@@ -1,4 +1,4 @@
-import { createRootRoute, createRoute, createRouter, redirect, useRouter, useRouterState, type ParsedLocation, type RouterHistory } from "@tanstack/react-router"
+import { createRootRoute, createRoute, createRouter, lazyRouteComponent, redirect, useRouter, useRouterState, type ParsedLocation, type RouterHistory } from "@tanstack/react-router"
 
 import { App } from "#web/App"
 import { AppError } from "#web/components/app-error"
@@ -12,6 +12,7 @@ import { panelSearch, readLayout, saveLayout, type PanelSearch, type PanelSelect
 import { randomId } from "@/lib/random-id"
 import { currentSessionId } from "@/lib/typeid"
 import { NEW_SESSION_PATH, parsePromptLink } from "@/navigation/prompt-link"
+import { validateUsageSearch } from "@/usage/query"
 import { isSignedIn } from "#web/lib/server-status"
 import { useApp, type AppStore, type SessionRoute, type TokenStorage } from "@/store"
 
@@ -25,6 +26,13 @@ const sessionRoute = createRoute({ getParentRoute: () => workspaceRoute, path: "
 const newSessionRoute = createRoute({ getParentRoute: () => workspaceRoute, path: `/${NEW_SESSION_PATH}` })
 const fleetRoute = createRoute({ getParentRoute: () => rootRoute, id: "fleet", component: FleetLayout, validateSearch: fleetSearch })
 const nodesRoute = createRoute({ getParentRoute: () => fleetRoute, path: "/nodes", component: NodesPage })
+const usageRoute = createRoute({
+  getParentRoute: () => fleetRoute,
+  path: "/usage",
+  validateSearch: validateUsageSearch,
+  staticData: { wide: true },
+  component: lazyRouteComponent(() => import("#web/usage/usage-page"), "UsagePage"),
+})
 const nodeRoute = createRoute({ getParentRoute: () => fleetRoute, path: "/nodes/$node", component: NodePage })
 const nodeIndexRoute = createRoute({
   getParentRoute: () => nodeRoute,
@@ -34,6 +42,13 @@ const nodeIndexRoute = createRoute({
   },
 })
 const nodeOverviewRoute = createRoute({ getParentRoute: () => nodeRoute, path: "overview", component: NodeOverviewPage })
+const nodeUsageRoute = createRoute({
+  getParentRoute: () => nodeRoute,
+  path: "usage",
+  validateSearch: validateUsageSearch,
+  staticData: { wide: true },
+  component: lazyRouteComponent(() => import("#web/usage/usage-page"), "NodeUsagePage"),
+})
 const nodeCredentialsRoute = createRoute({ getParentRoute: () => nodeRoute, path: "credentials", component: NodeCredentialsPage })
 const nodeModelsRoute = createRoute({ getParentRoute: () => nodeRoute, path: "models", component: NodeModelsPage })
 const nodeMcpRoute = createRoute({ getParentRoute: () => nodeRoute, path: "mcp", component: NodeMcpPage })
@@ -49,7 +64,8 @@ const routeTree = rootRoute.addChildren([
   workspaceRoute.addChildren([homeRoute, sessionRoute, newSessionRoute]),
   fleetRoute.addChildren([
     nodesRoute,
-    nodeRoute.addChildren([nodeIndexRoute, nodeOverviewRoute, nodeCredentialsRoute, nodeModelsRoute, nodeMcpRoute, nodeSettingsRoute, nodeSettingsSectionRoute]),
+    usageRoute,
+    nodeRoute.addChildren([nodeIndexRoute, nodeOverviewRoute, nodeUsageRoute, nodeCredentialsRoute, nodeModelsRoute, nodeMcpRoute, nodeSettingsRoute, nodeSettingsSectionRoute]),
     hubCredentialsRoute,
     hubMcpRoute,
     devicesRoute,
@@ -74,6 +90,10 @@ export function appRouter(history?: RouterHistory) {
 export type AppRouter = ReturnType<typeof appRouter>
 declare module "@tanstack/react-router" {
   interface Register { router: AppRouter }
+  interface StaticDataRouteOption {
+    /** The page needs more width than a server page's column, as charts do. */
+    wide?: boolean
+  }
 }
 
 /** Whether `pathname` is a page of the nodes or the hub, which the workspace stays behind. */
@@ -102,7 +122,7 @@ export function useFleetDocs(): boolean {
 /** Closes the Docs panel beside a fleet page, which stays where it is. */
 export function useCloseFleetDocs(): () => void {
   const router = useRouter()
-  return () => void router.navigate({ to: ".", search: ({ doc, section }) => ({ doc, section }) })
+  return () => void router.navigate({ to: ".", search: ({ panel: _, ...kept }) => kept })
 }
 
 /** `location`, or on a fleet page the workspace address it was left at. */
@@ -122,18 +142,17 @@ function sessionAt(router: AppRouter, pathname: string): string | null {
   return match ? currentSessionId((match.params as { sessionId: string }).sessionId) : null
 }
 
+function showSession(router: AppRouter, storage: TokenStorage, sessionId: string, replace: boolean) {
+  void router.navigate({ to: "/sessions/$sessionId", params: { sessionId }, search: { panel: readLayout(storage, sessionId).panel }, replace })
+}
+
 export function routerSessionRoute(router: AppRouter, storage: TokenStorage): SessionRoute {
   return {
     read: () => routedSession(router),
     write: (sessionId, takesOver = false) => {
       const routed = routedSession(router)
       if (routed === sessionId) return
-      void router.navigate({
-        to: "/sessions/$sessionId",
-        params: { sessionId },
-        search: { panel: readLayout(storage, sessionId).panel },
-        replace: takesOver && routed === null && !onFleetPage(router, router.latestLocation.pathname),
-      })
+      showSession(router, storage, sessionId, takesOver && routed === null && !onFleetPage(router, router.latestLocation.pathname))
     },
   }
 }
@@ -197,10 +216,14 @@ export function syncSessionRoute(router: AppRouter, store: AppStore) {
   })
 }
 
-/** Opens a session's chat, in the panel it last showed. */
+/** Opens a session's chat, in the panel it last showed, leaving a fleet page even for the session the workspace
+ * behind it shows. */
 export function useOpenSession(): (sessionId: string) => void {
   const router = useRouter()
-  return (sessionId) => routerSessionRoute(router, localStorage).write(sessionId)
+  return (sessionId) => {
+    if (onFleetPage(router, router.latestLocation.pathname)) showSession(router, localStorage, sessionId, false)
+    else routerSessionRoute(router, localStorage).write(sessionId)
+  }
 }
 
 /** Shows the home route in the panel the workspace shows, leaving any open session. */
@@ -283,7 +306,7 @@ export function useSearchHref(): (details: Omit<PanelSearch, "panel">) => string
 function showPanel(router: AppRouter, panel: PanelSelection, details: Omit<PanelSearch, "panel">) {
   const shown = router.latestLocation
   if (panel === "docs" && onFleetPage(router, shown.pathname)) {
-    void router.navigate({ to: ".", search: fleetSearch({ ...details, panel }), replace: fleetDocsAt(router, shown) })
+    void router.navigate({ to: ".", search: (kept) => ({ ...kept, ...fleetSearch({ ...details, panel }) }), replace: fleetDocsAt(router, shown) })
     return
   }
   const sessionId = routedSession(router)

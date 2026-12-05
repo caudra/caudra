@@ -122,6 +122,14 @@ const = "CAPABILITIES_VERSION"
 kind = "protocol"
 
 [[tracked]]
+name = "serve-manage-usage"
+path = "caudra-serve/src/manage/usage.rs"
+const = "USAGE_VERSION"
+# v1 is the shape of the `manage/usage` answers a managing hub's browser reads:
+# ledger totals, breakdowns and series, and the sessions that spent most.
+kind = "protocol"
+
+[[tracked]]
 name = "serve-manage-settings-schema"
 path = "caudra-serve/src/manage/settings.rs"
 const = "SCHEMA_VERSION"
