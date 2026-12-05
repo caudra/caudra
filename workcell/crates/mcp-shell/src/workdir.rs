@@ -6,7 +6,6 @@
 
 use std::{
     io,
-    mem::size_of,
     path::{Component, Path, PathBuf},
 };
 
@@ -44,14 +43,6 @@ impl WorkdirBinding {
 
     pub(crate) fn relative(&self) -> &str {
         &self.relative
-    }
-
-    pub(crate) fn retained_bytes(&self) -> usize {
-        size_of::<Self>()
-            .saturating_add(self.canonical.capacity())
-            .saturating_add(self.requested.capacity())
-            .saturating_add(self.root.capacity())
-            .saturating_add(self.relative.capacity())
     }
 }
 

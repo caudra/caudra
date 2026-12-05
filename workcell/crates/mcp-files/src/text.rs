@@ -2,12 +2,6 @@ use std::{fs::Metadata, path::Path, time::UNIX_EPOCH};
 #[cfg(windows)]
 use std::{fs::OpenOptions, os::windows::fs::OpenOptionsExt};
 
-#[cfg(test)]
-use std::{
-    path::PathBuf,
-    sync::{Mutex, OnceLock},
-};
-
 use file_format::FileFormat;
 use sha2::{Digest, Sha256};
 use tokio::{fs, io::AsyncReadExt};
@@ -18,12 +12,6 @@ use winapi_util::file::information;
 use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES};
 
 use crate::FilesystemError;
-
-#[cfg(test)]
-type SnapshotReadHook = Box<dyn FnOnce() + Send>;
-
-#[cfg(test)]
-static SNAPSHOT_READ_HOOK: OnceLock<Mutex<Option<(PathBuf, SnapshotReadHook)>>> = OnceLock::new();
 
 #[derive(Clone)]
 pub(crate) struct FileSnapshot {
@@ -43,17 +31,6 @@ struct FileIdentity {
 pub(crate) struct FileVersion {
     identity: FileIdentity,
     digest: [u8; 32],
-}
-
-impl FileVersion {
-    pub(crate) fn revision(&self) -> String {
-        let mut revision = String::from("sha256:");
-        for byte in self.digest {
-            use std::fmt::Write as _;
-            let _ = write!(revision, "{byte:02x}");
-        }
-        revision
-    }
 }
 
 pub(crate) fn check_cancelled(token: &CancellationToken) -> Result<(), FilesystemError> {
@@ -258,8 +235,6 @@ async fn read_file_snapshot_required(
     let (metadata, identity) = read_file_identity(path).await?;
     let before = file_identity(&metadata, identity);
     let bytes = read_bounded(path, maximum, token).await?;
-    #[cfg(test)]
-    run_snapshot_read_hook(path);
     let (metadata, identity) = read_file_identity(path).await?;
     let after = file_identity(&metadata, identity);
     if before != after {
@@ -273,32 +248,6 @@ async fn read_file_snapshot_required(
         digest: Sha256::digest(&bytes).into(),
     };
     Ok((bytes, version))
-}
-
-#[cfg(test)]
-pub(crate) fn install_snapshot_read_hook(path: PathBuf, hook: impl FnOnce() + Send + 'static) {
-    *SNAPSHOT_READ_HOOK
-        .get_or_init(|| Mutex::new(None))
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((path, Box::new(hook)));
-}
-
-#[cfg(test)]
-fn run_snapshot_read_hook(path: &Path) {
-    let hook = {
-        let mut hook = SNAPSHOT_READ_HOOK
-            .get_or_init(|| Mutex::new(None))
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if hook.as_ref().is_some_and(|(target, _)| target == path) {
-            hook.take().map(|(_, hook)| hook)
-        } else {
-            None
-        }
-    };
-    if let Some(hook) = hook {
-        hook();
-    }
 }
 
 pub(crate) async fn validate_snapshot(
@@ -418,7 +367,7 @@ mod tests {
         let replacement = read_file_version_required(&path, CONTENT.len(), &token)
             .await
             .unwrap();
-        assert_eq!(version.revision(), replacement.revision());
+        assert_eq!(version.digest, replacement.digest);
         assert_eq!(
             version.identity.modified_nanos,
             replacement.identity.modified_nanos

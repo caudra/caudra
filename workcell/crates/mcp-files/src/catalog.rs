@@ -116,8 +116,7 @@ const INDEX_DESCRIPTION: &str = r#"Return a compact structural overview of a sou
 - Parsing, traversal, source, lines, output, admission, and concurrency are bounded by host-only policy."#;
 
 /// Returns fresh values so a composing host may safely augment its own copy.
-/// Order is part of the public compatibility contract and mirrors registration
-/// order in the TypeScript MCP server.
+/// Order is part of the public compatibility contract.
 ///
 /// `allow_write` must be the write authority of the group that will serve these
 /// tools. Advertising a mutation tool a call can never satisfy would spend model

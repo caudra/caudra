@@ -1,6 +1,6 @@
 # workcell-mcp-web
 
-`workcell-mcp-web` implements the `websearch` and `webfetch` MCP tools. It composes
+`workcell-mcp-web` implements the `websearch` and `webfetch` tools. It composes
 `workcell-net` for outbound policy with `workcell-source-icons` for verified source icons while
 keeping provider, clock, transport, icon, and PDF dependencies injectable for offline tests.
 
@@ -9,24 +9,27 @@ keeping provider, clock, transport, icon, and PDF dependencies injectable for of
 `WebToolGroup` is the primary composition boundary:
 
 ```rust,no_run
-use workcell_mcp_web::{WebToolGroup, WebsearchExecutionConfiguration, specs};
+use workcell_mcp_web::{
+    ProxyConfiguration, WebToolDependencies, WebToolGroup, WebsearchExecutionConfiguration, specs,
+};
 
 let configuration = WebsearchExecutionConfiguration::default();
 let tools = specs(2026, &configuration);
 assert_eq!(tools.len(), 2);
-let web = WebToolGroup::new(configuration);
+let web = WebToolGroup::with_dependencies(
+    configuration,
+    WebToolDependencies::production_with_proxy(false, &ProxyConfiguration::direct()),
+);
 ```
 
-The MCP adapter for these tools lives in `workcell-mcp` (`src/adapters/web.rs`), and so do the
-dispatch and network conformance tests.
+`WebToolDependencies` holds the HTTP transport, clock, icon provider, and PDF extractor, so tests
+inject fakes. `replace_configuration` swaps the search configuration every clone shares, and a search
+prepared under the previous configuration fails rather than running.
 
-Production composition uses `WebToolGroup::new` or `WebToolGroup::production`. Tests and alternate
-hosts can use `WebToolGroup::with_dependencies` with `WebToolDependencies`.
-
-Production source-icon resolution is disabled by default. Use
-`WebToolGroup::production_with_source_icons(configuration, true)` only when the host has explicitly
-opted in. Supplying an icon provider through `WebToolDependencies::new` is also an explicit opt-in;
-`with_source_icons_enabled(false)` suppresses both remote inline icon data and local resolution.
+Source-icon resolution is off unless the host passes `true` to
+`WebToolDependencies::production_with_proxy`. Supplying an icon provider through
+`WebToolDependencies::new` is also an explicit opt-in. `with_source_icons_enabled(false)` suppresses
+both remote inline icon data and local resolution.
 
 ## Websearch
 
@@ -61,8 +64,8 @@ Search provider selection is immutable process configuration, never model-contro
 - Time-range lowering uses an injectable clock.
 - Results are URL-validated, deduplicated, field-bounded, count-bounded, and capped to 50 KiB of model
   text.
-- The formatted result list is emitted only as the MCP model-facing content block. Structured output
-  contains the canonical `results` array and does not duplicate it as `formattedResults`.
+- The formatted result list is emitted only as the model-facing text. Structured output contains the
+  canonical `results` array and does not duplicate it as `formattedResults`.
 - Provider failures return the established successful error-shaped result without leaking secrets.
 - Opted-in icon enrichment is best-effort, origin-deduplicated, batched, and cancellation-aware.
 
@@ -70,7 +73,7 @@ Search provider selection is immutable process configuration, never model-contro
 
 - Only HTTP and HTTPS inputs are accepted; plain HTTP input is upgraded before public execution.
 - Every DNS answer and redirect target is checked by `workcell-net` public-internet policy.
-- With `WebToolGroup::production_with_proxy`, every outbound path in this crate honors the operator's
+- With `WebToolDependencies::production_with_proxy`, every outbound path in this crate honors the operator's
   proxy: webfetch, all search backends including the pinned provider origins, and source icons.
   Because provider origins are HTTPS, a non-intercepting proxy sees only the CONNECT target and never
   an API key. A proxied hop delegates address policy to the proxy, as described in `crates/net`.

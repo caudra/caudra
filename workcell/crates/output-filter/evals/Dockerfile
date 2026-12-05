@@ -2,8 +2,7 @@
 #
 # Rules must be written against real tool output, not remembered formats. This
 # image installs the tools the corpus claims to filter so their output can be
-# captured and replayed through the server. It is a development harness: it is
-# never published and is not part of the runtime image.
+# captured. It is a development harness and is never published.
 #
 FROM rust:1.100.0-slim-bookworm AS rust
 
@@ -17,8 +16,8 @@ RUN apt-get update \
     && apt-get upgrade --yes --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
-# The base matches the development host so a host-built `workcell-mcp` can be
-# mounted instead of rebuilt. Keep this in sync with the host distribution.
+# The base matches the development host so host-built binaries can be mounted
+# instead of rebuilt. Keep this in sync with the host distribution.
 FROM ubuntu:24.04
 
 ENV DEBIAN_FRONTEND=noninteractive

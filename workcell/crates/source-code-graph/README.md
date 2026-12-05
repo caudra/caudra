@@ -4,7 +4,7 @@
 It takes source text that someone else read and returns a ranked, queryable symbol graph. It has no
 filesystem access, no protocol dependency, and no notion of a tool call.
 
-The MCP-facing group lives in `workcell-mcp-source-code-graph`, which owns confinement, crawling, tool
+The tool group lives in `workcell-mcp-source-code-graph`, which owns confinement, crawling, tool
 schemas, and result shaping. Everything below the crawl lives here.
 
 ## Pipeline

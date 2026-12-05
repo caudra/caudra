@@ -1,7 +1,6 @@
 //! The neutral tool specs.
 //!
-//! `specs` is the source of truth. The MCP catalog in `workcell-mcp` is a lowering of it, not a
-//! second table, so a native host and an MCP client answer to the same contract by construction.
+//! `specs` is the source of truth a host registers, not a second table beside the executor.
 
 use schemars::{JsonSchema, SchemaGenerator, generate::SchemaSettings};
 use serde_json::{Map, Value, json};

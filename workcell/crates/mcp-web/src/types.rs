@@ -78,7 +78,7 @@ pub struct WebsearchOutput {
     pub query: String,
     pub results_found: usize,
     pub results: Vec<WebsearchResult>,
-    /// Model-facing projection used for the MCP content block, not duplicated in structured output.
+    /// Model-facing projection used for the model text, not duplicated in structured output.
     #[serde(skip_serializing)]
     pub(crate) formatted_results: String,
     #[serde(skip_serializing_if = "Option::is_none")]

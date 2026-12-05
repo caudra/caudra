@@ -2,9 +2,7 @@
 
 //! Protocol-neutral typed APIs for embedding Workcell tools.
 
-pub use workcell_tool_contract::{
-    CatalogRevision, OwnedToolSpec, ToolAnnotations, ToolContract, ToolManifest, ToolSpec,
-};
+pub use workcell_tool_contract::{ToolAnnotations, ToolContract, ToolSpec};
 
 #[cfg(feature = "host-contract")]
 pub use workcell_host_contract as host_contract;
@@ -13,10 +11,6 @@ pub use workcell_host_contract as host_contract;
 pub use workcell_environment as environment;
 #[cfg(feature = "environment")]
 pub use workcell_environment::ExecutionEnvironment;
-#[cfg(feature = "code")]
-pub use workcell_mcp_code as code;
-#[cfg(feature = "code")]
-pub use workcell_mcp_code::CodeToolGroup;
 #[cfg(feature = "source-code-graph")]
 pub use workcell_mcp_source_code_graph as source_code_graph;
 #[cfg(feature = "source-code-graph")]
@@ -57,13 +51,6 @@ pub use workcell_net as net;
 #[cfg(feature = "shell")]
 pub use workcell_output_filter as output_filter;
 
-#[cfg(feature = "scm")]
-pub use workcell_workspace_scm as scm;
-#[cfg(feature = "scm")]
-pub use workcell_workspace_scm::ScmGroup;
-
-#[cfg(feature = "snapshot-store")]
-pub use workcell_snapshot_store as snapshot_store;
 #[cfg(feature = "snapshots")]
 pub use workcell_workspace_snapshot as snapshots;
 #[cfg(feature = "snapshots")]

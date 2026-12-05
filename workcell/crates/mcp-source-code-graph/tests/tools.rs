@@ -151,7 +151,6 @@ async fn preparation_binds_validated_options_without_crawling() {
     assert_eq!(refs.depth(), 8);
     assert_eq!(refs.limit(), group.limits().max_result_limit);
     assert_eq!(refs.path(), ".");
-    assert!(refs.retained_bytes() >= refs.symbol().len() + refs.path().len());
 
     let context = group
         .prepare_source_code_context(
@@ -161,7 +160,6 @@ async fn preparation_binds_validated_options_without_crawling() {
         .expect("prepare context");
     assert_eq!(context.task(), "find normalization");
     assert_eq!(context.limit(), 7);
-    assert!(context.retained_bytes() >= context.task().len() + context.path().len());
 
     assert!(
         group
@@ -202,7 +200,6 @@ async fn prepared_execution_uses_the_host_supplied_scope_not_the_raw_selector() 
         )
         .expect("prepare context");
     assert_eq!(prepared.path(), "tests");
-    assert!(prepared.retained_bytes() >= prepared.path().len());
 
     let output = group
         .execute_prepared_source_code_context(prepared, None, &token())

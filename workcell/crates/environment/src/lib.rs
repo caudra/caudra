@@ -18,12 +18,13 @@ use tokio::{io::AsyncReadExt, process::Command, sync::Semaphore, task::JoinSet};
 use tokio_util::sync::CancellationToken;
 use workcell_tool_contract::{ToolAnnotations as NeutralAnnotations, ToolContract, ToolSpec};
 
-pub const EXTENSION_ID: &str = "ai.workcell/execution-environment";
 pub const TOOL_NAME: &str = "execution_environment";
+const RUNTIME_NAME: &str = "workcell";
+const SCOPE: &str = "host-process";
 
 const TOOL_DESCRIPTION: &str = r#"Inspect the execution host's current sanitized environment.
 
-Use this tool when command availability, installed versions, privilege access, Git repository status, package-manager metadata, or recognized lockfiles may have changed since server discovery. Each call collects a fresh snapshot using bounded local checks; avoid repeated calls when an earlier result is still sufficient.
+Use this tool when command availability, installed versions, privilege access, Git repository status, package-manager metadata, or recognized lockfiles may have changed. Each call collects a fresh snapshot using bounded local checks; avoid repeated calls when an earlier result is still sufficient.
 
 The result reports platform and runtime classifications, the platform's primary system package manager, effective-root status, non-interactive sudo status, enabled tool groups, workspace metadata, and availability and normalized versions for a fixed list of commands. `available` means the fixed executable resolved outside the configured root and could be started, not that every operation it supports is permitted or safe. Version fields are included only when bounded output contains a valid normalized version.
 
@@ -59,14 +60,9 @@ pub(crate) struct ExecutionEnvironmentSnapshot {
     proxied: bool,
 }
 
-/// The startup snapshot exists only to answer a discovery handshake. It costs a
-/// full probe sweep to build, so an embedder that never serves discovery
-/// constructs with [`ExecutionEnvironmentDisclosure::new`] and leaves it absent;
-/// `inspect` collects fresh either way.
 #[derive(Clone, Debug)]
 pub struct ExecutionEnvironmentDisclosure {
     root: Option<PathBuf>,
-    startup: Option<ExecutionEnvironmentSnapshot>,
     refresh_gate: Arc<Semaphore>,
 }
 
@@ -371,39 +367,11 @@ const fn system_package_manager(
 }
 
 impl ExecutionEnvironmentDisclosure {
-    /// Takes the startup snapshot up front, which a discovery handshake needs
-    /// before any tool call can supply one.
-    pub async fn collect(root: Option<&Path>) -> Self {
-        let root = canonical_root(root).await;
-        Self {
-            startup: Some(ExecutionEnvironmentSnapshot::collect(root.as_deref()).await),
-            root,
-            refresh_gate: Arc::new(Semaphore::new(1)),
-        }
-    }
-
-    /// Skips the startup snapshot, and with it a sweep of every command probe.
-    /// For embedders that reach the environment only through [`Self::inspect`].
     pub async fn new(root: Option<&Path>) -> Self {
         Self {
             root: canonical_root(root).await,
-            startup: None,
             refresh_gate: Arc::new(Semaphore::new(1)),
         }
-    }
-
-    /// `None` when this disclosure was built without a startup snapshot, which
-    /// is not the same as a snapshot that found nothing.
-    pub fn discovery_descriptor(
-        &self,
-        groups: ToolGroupDisclosure,
-    ) -> Option<serde_json::Map<String, Value>> {
-        Some(self.startup.as_ref()?.descriptor(groups))
-    }
-
-    #[must_use]
-    pub fn startup(&self, groups: ToolGroupDisclosure) -> Option<ExecutionEnvironmentOutput> {
-        Some(self.startup.as_ref()?.output(groups))
     }
 
     pub async fn inspect(
@@ -509,7 +477,7 @@ fn output_schema() -> serde_json::Map<String, Value> {
         "properties": {
             "version": {"const": "v1"},
             "snapshotRevision": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
-            "scope": {"const": "server-process"},
+            "scope": {"const": SCOPE},
             "os": {
                 "type": "object",
                 "additionalProperties": false,
@@ -542,7 +510,7 @@ fn output_schema() -> serde_json::Map<String, Value> {
                 "additionalProperties": false,
                 "required": ["name", "version"],
                 "properties": {
-                    "name": {"const": "workcell-mcp"},
+                    "name": {"const": RUNTIME_NAME},
                     "version": {"type": "string"}
                 }
             },
@@ -711,17 +679,6 @@ impl ExecutionEnvironmentSnapshot {
         }
     }
 
-    pub(crate) fn descriptor(
-        &self,
-        groups: ToolGroupDisclosure,
-    ) -> serde_json::Map<String, serde_json::Value> {
-        serde_json::to_value(self.output(groups))
-            .expect("static descriptor is serializable")
-            .as_object()
-            .expect("descriptor serializes as an object")
-            .clone()
-    }
-
     fn output(&self, groups: ToolGroupDisclosure) -> ExecutionEnvironmentOutput {
         let execution = ExecutionDescriptor {
             shell: if groups.shell {
@@ -743,12 +700,12 @@ impl ExecutionEnvironmentSnapshot {
             privilege: &self.privilege,
         };
         let runtime = RuntimeDescriptor {
-            name: "workcell-mcp",
+            name: RUNTIME_NAME,
             version: env!("CARGO_PKG_VERSION"),
         };
         let semantic = SemanticDescriptor {
             version: "v1",
-            scope: "server-process",
+            scope: SCOPE,
             os: &self.os,
             runtime,
             execution,
@@ -761,7 +718,7 @@ impl ExecutionEnvironmentSnapshot {
         ExecutionEnvironmentOutput {
             version: "v1",
             snapshot_revision: revision,
-            scope: "server-process",
+            scope: SCOPE,
             os: self.os.clone(),
             runtime,
             execution: ExecutionEnvironmentExecution {
@@ -1647,6 +1604,18 @@ mod tests {
 
     use super::*;
 
+    fn descriptor(
+        snapshot: &ExecutionEnvironmentSnapshot,
+        groups: ToolGroupDisclosure,
+    ) -> serde_json::Map<String, Value> {
+        let Value::Object(descriptor) =
+            serde_json::to_value(snapshot.output(groups)).expect("descriptor is serializable")
+        else {
+            panic!("descriptor serializes as an object");
+        };
+        descriptor
+    }
+
     #[tokio::test]
     async fn network_access_reports_an_observed_proxy() {
         let schema = output_schema();
@@ -1862,14 +1831,14 @@ mod tests {
 
     #[tokio::test]
     async fn native_inspection_returns_typed_output_and_exact_model_text() {
-        let disclosure = ExecutionEnvironmentDisclosure::collect(None).await;
+        let disclosure = ExecutionEnvironmentDisclosure::new(None).await;
         let result = disclosure
             .inspect(ToolGroupDisclosure::default(), CancellationToken::new())
             .await
             .expect("native inspection");
 
         assert_eq!(result.output.version, "v1");
-        assert_eq!(result.output.scope, "server-process");
+        assert_eq!(result.output.scope, SCOPE);
         assert_eq!(
             result.model_text,
             serde_json::to_string_pretty(&result.output).unwrap()
@@ -1906,7 +1875,7 @@ mod tests {
 
     #[tokio::test]
     async fn inspection_honors_cancellation_while_queued() {
-        let disclosure = ExecutionEnvironmentDisclosure::collect(None).await;
+        let disclosure = ExecutionEnvironmentDisclosure::new(None).await;
         let _permit = disclosure.refresh_gate.acquire().await.unwrap();
         let cancellation = CancellationToken::new();
         cancellation.cancel();
@@ -1924,7 +1893,7 @@ mod tests {
     // serialization, so the two drift the moment a field is added: sourceCode
     // shipped while the schema still closed toolGroups over the four groups
     // that preceded it, and because the object says additionalProperties:
-    // false, every conformant MCP client rejected the tool's own result. A
+    // false, every client that validates output schemas rejected the tool's own result. A
     // test that restates either side would have drifted with it, so walk the
     // schema and a real payload together instead.
     #[tokio::test]
@@ -1987,7 +1956,7 @@ mod tests {
         walk(
             "output",
             &Value::Object(output_schema()),
-            &Value::Object(snapshot.descriptor(groups)),
+            &Value::Object(descriptor(&snapshot, groups)),
         );
     }
 
@@ -2001,8 +1970,8 @@ mod tests {
             code: false,
             source_code: false,
         };
-        let first = snapshot.descriptor(groups);
-        let second = snapshot.descriptor(groups);
+        let first = descriptor(&snapshot, groups);
+        let second = descriptor(&snapshot, groups);
         assert_eq!(first, second);
         assert_eq!(first.len(), 10);
         let mut keys = first.keys().map(String::as_str).collect::<Vec<_>>();
@@ -2023,8 +1992,8 @@ mod tests {
             ]
         );
         assert_eq!(first["version"], "v1");
-        assert_eq!(first["scope"], "server-process");
-        assert_eq!(first["runtime"]["name"], "workcell-mcp");
+        assert_eq!(first["scope"], SCOPE);
+        assert_eq!(first["runtime"]["name"], RUNTIME_NAME);
         assert_eq!(first["runtime"]["version"], env!("CARGO_PKG_VERSION"));
         assert_eq!(first["os"].as_object().unwrap().len(), 7);
         assert!(matches!(
@@ -2148,7 +2117,7 @@ mod tests {
             !changed_manager.os.system_package_manager.available;
         assert_ne!(
             first["snapshotRevision"],
-            changed_manager.descriptor(groups)["snapshotRevision"]
+            descriptor(&changed_manager, groups)["snapshotRevision"]
         );
         snapshot.privilege.non_interactive_sudo =
             if snapshot.privilege.non_interactive_sudo == "unknown" {
@@ -2158,7 +2127,7 @@ mod tests {
             };
         assert_ne!(
             first["snapshotRevision"],
-            snapshot.descriptor(groups)["snapshotRevision"]
+            descriptor(&snapshot, groups)["snapshotRevision"]
         );
     }
 }

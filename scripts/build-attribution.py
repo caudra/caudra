@@ -49,7 +49,7 @@ LICENSE_NAME = re.compile(
     r"licen[cs]e|copying|copyright|notice|authors|patents|credits|contributors|thanks",
     re.IGNORECASE,
 )
-REVIEW_REQUIRED = {"aws-lc-sys", "ring", "rmcp", "two-face"}
+REVIEW_REQUIRED = {"aws-lc-sys", "ring", "two-face"}
 NATIVE_SUFFIXES = {".c", ".h", ".cc", ".cpp", ".hpp", ".s", ".asm"}
 NATIVE_COMMENT = re.compile(
     rb"/\*.*?\*/|(?m:^\s*//[^\n]*(?:\n\s*//[^\n]*)*)", re.DOTALL
@@ -1613,7 +1613,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--manifest-path", type=Path, required=True)
     parser.add_argument(
-        "--package", choices=("caudra", "workcell-mcp", MOBILE_PACKAGE), required=True
+        "--package", choices=("caudra", MOBILE_PACKAGE), required=True
     )
     parser.add_argument("--target", required=True)
     parser.add_argument("--output-dir", type=Path, required=True)

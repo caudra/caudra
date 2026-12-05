@@ -22,7 +22,6 @@ on:
       - "install.sh"
       - "install.ps1"
       - "flake.nix"
-      - "workcell/Dockerfile*"
   pull_request:
     branches: ["main", "release/**"]
     paths:
@@ -44,7 +43,6 @@ on:
       - "install.sh"
       - "install.ps1"
       - "flake.nix"
-      - "workcell/Dockerfile*"
 
 env:
   RUFF_VERSION: 0.17.2

@@ -1,7 +1,7 @@
 //! Protocol-neutral shell execution.
 //!
 //! The crate exposes typed prepare/execute APIs. Initial working-directory validation is not a
-//! sandbox: commands inherit the server process's authority.
+//! sandbox: commands inherit the host process's authority.
 
 #![forbid(unsafe_code)]
 
@@ -20,10 +20,8 @@ pub use catalog::{TOOL_NAME, specs};
 pub use group::{
     PartialOutputFilter, ShellBuildError, ShellEnvironment, ShellPreparationError, ShellToolGroup,
 };
-pub use permission::{
-    ShellPermissionPolicy, ShellPermissionPolicyError, ShellPermissionPolicySummary,
-};
-// These limits are public because hosts may need to describe the same contract outside MCP.
+pub use permission::ShellPermissionPolicy;
+// These limits are public because hosts may need to describe the same contract.
 pub use progress::ShellProgressSink;
 pub use types::{
     DEFAULT_TIMEOUT_MS, DEFAULT_TIMEOUT_SECS, MAX_TIMEOUT_MS, MAX_TIMEOUT_SECS, PreparedShell,

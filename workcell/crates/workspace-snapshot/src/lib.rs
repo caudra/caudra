@@ -33,14 +33,13 @@ use sha2::{Digest, Sha256};
 use tokio::sync::Mutex as AsyncMutex;
 use tokio_util::sync::CancellationToken;
 use workcell_host_contract::{
-    ChangeInventory, CleanupPreview, CleanupSummary, ContractVersion, HolderSummary, Identifier,
-    MAX_OPEN_RECORDS, MAX_RECORD_CLIENT_BYTES, MAX_RECORD_HOLDER_BYTES, MAX_RECORD_PAGE_SIZE,
-    MAX_RECORD_SCOPE_PATHS, MAX_REVERT_RECORDS, MAX_SNAPSHOT_CAPTURE_ENTRIES,
-    MAX_SNAPSHOT_CAPTURE_PATH_BYTES, MAX_SNAPSHOT_FILE_BYTES, MAX_SNAPSHOT_FILES,
-    MAX_SNAPSHOT_STORAGE_BYTES, MAX_SNAPSHOT_TOTAL_BYTES, OpenRecord, RecordHolder, RecordPage,
-    RecordRequest, RecordSummary, ReleaseSelection, ReleaseSummary, RevertDirection, RevertPreview,
-    RevertStatus, SnapshotLimit, WorkspaceChangesCapability, WorkspaceChangesLimits,
-    WorkspaceChangesMethods, WorkspacePath,
+    ChangeInventory, CleanupPreview, CleanupSummary, HolderSummary, Identifier, MAX_OPEN_RECORDS,
+    MAX_RECORD_CLIENT_BYTES, MAX_RECORD_HOLDER_BYTES, MAX_RECORD_PAGE_SIZE, MAX_RECORD_SCOPE_PATHS,
+    MAX_REVERT_RECORDS, MAX_SNAPSHOT_CAPTURE_ENTRIES, MAX_SNAPSHOT_CAPTURE_PATH_BYTES,
+    MAX_SNAPSHOT_FILE_BYTES, MAX_SNAPSHOT_FILES, MAX_SNAPSHOT_STORAGE_BYTES,
+    MAX_SNAPSHOT_TOTAL_BYTES, OpenRecord, RecordHolder, RecordPage, RecordRequest, RecordSummary,
+    ReleaseSelection, ReleaseSummary, RevertDirection, RevertPreview, RevertStatus, SnapshotLimit,
+    WorkspaceChangesLimits, WorkspacePath,
 };
 use workcell_mcp_files::{SnapshotTreeError, SnapshotTreeLimit, WorkspaceSnapshotAccess};
 use workcell_snapshot_store::within;
@@ -471,39 +470,20 @@ impl SnapshotManager {
     }
 
     #[must_use]
-    pub fn capability() -> WorkspaceChangesCapability {
-        WorkspaceChangesCapability {
-            version: ContractVersion::V1,
-            methods: WorkspaceChangesMethods {
-                begin_record: true,
-                finish_record: true,
-                abandon_record: true,
-                open_records: true,
-                abandon_open_records: true,
-                records: true,
-                holders: true,
-                hold: true,
-                release: true,
-                prepare_revert: true,
-                prepare_unrevert: true,
-                acknowledge: true,
-                status: true,
-                prepare_cleanup: true,
-            },
-            limits: WorkspaceChangesLimits {
-                max_files: count(MAX_SNAPSHOT_FILES),
-                max_file_bytes: MAX_SNAPSHOT_FILE_BYTES,
-                max_total_bytes: MAX_SNAPSHOT_TOTAL_BYTES,
-                max_capture_entries: count(MAX_SNAPSHOT_CAPTURE_ENTRIES),
-                max_capture_path_bytes: MAX_SNAPSHOT_CAPTURE_PATH_BYTES,
-                max_storage_bytes: MAX_SNAPSHOT_STORAGE_BYTES,
-                max_scope_paths: count(MAX_RECORD_SCOPE_PATHS),
-                max_client_bytes: count(MAX_RECORD_CLIENT_BYTES),
-                max_holder_bytes: count(MAX_RECORD_HOLDER_BYTES),
-                max_page_size: MAX_RECORD_PAGE_SIZE,
-                max_open_records: count(MAX_OPEN_RECORDS),
-                max_revert_records: count(MAX_REVERT_RECORDS),
-            },
+    pub fn limits() -> WorkspaceChangesLimits {
+        WorkspaceChangesLimits {
+            max_files: count(MAX_SNAPSHOT_FILES),
+            max_file_bytes: MAX_SNAPSHOT_FILE_BYTES,
+            max_total_bytes: MAX_SNAPSHOT_TOTAL_BYTES,
+            max_capture_entries: count(MAX_SNAPSHOT_CAPTURE_ENTRIES),
+            max_capture_path_bytes: MAX_SNAPSHOT_CAPTURE_PATH_BYTES,
+            max_storage_bytes: MAX_SNAPSHOT_STORAGE_BYTES,
+            max_scope_paths: count(MAX_RECORD_SCOPE_PATHS),
+            max_client_bytes: count(MAX_RECORD_CLIENT_BYTES),
+            max_holder_bytes: count(MAX_RECORD_HOLDER_BYTES),
+            max_page_size: MAX_RECORD_PAGE_SIZE,
+            max_open_records: count(MAX_OPEN_RECORDS),
+            max_revert_records: count(MAX_REVERT_RECORDS),
         }
     }
 

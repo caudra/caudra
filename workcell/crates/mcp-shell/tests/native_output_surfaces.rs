@@ -5,8 +5,7 @@
 //! reimplements its own presentation needs the raw bytes, so filtering must
 //! never be the only form a command's output survives in.
 //!
-//! These tests use no MCP types. Everything asserted here is reachable from a
-//! host that never links a protocol adapter.
+//! Everything asserted here is reachable from a host through the typed API alone.
 
 #![cfg(unix)]
 

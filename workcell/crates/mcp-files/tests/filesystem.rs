@@ -1831,7 +1831,6 @@ async fn preparation_is_effect_free_and_exposes_canonical_and_relative_resources
         .await
         .expect("prepared write");
     assert!(!write.preview().applied);
-    assert!(write.retained_bytes() >= serde_json::to_vec(write.preview()).unwrap().len());
     assert_eq!(write.relative_path(), "nested/new.txt");
     assert_eq!(write.resource().path, fixture.root.join("nested/new.txt"));
     assert!(!fixture.root.join("nested").exists());
@@ -1849,7 +1848,6 @@ async fn preparation_is_effect_free_and_exposes_canonical_and_relative_resources
         .await
         .expect("prepared edit");
     assert!(!edit.preview().applied);
-    assert!(edit.retained_bytes() >= serde_json::to_vec(edit.preview()).unwrap().len());
     assert_eq!(
         fs::read_to_string(fixture.root.join("notes.txt")).expect("notes"),
         "alpha\nbeta\nalpha beta\n"
@@ -1866,7 +1864,6 @@ async fn preparation_is_effect_free_and_exposes_canonical_and_relative_resources
         .await
         .expect("prepared patch");
     assert!(!patch.preview().applied);
-    assert!(patch.retained_bytes() >= serde_json::to_vec(patch.preview()).unwrap().len());
     assert_eq!(patch.relative_paths(), ["patch.txt"]);
     assert!(!fixture.root.join("patch.txt").exists());
 }
@@ -1888,7 +1885,6 @@ async fn prepared_reads_and_searches_keep_the_exact_options_and_scope() {
         .prepare_read(read_input.clone(), &token())
         .await
         .expect("prepared read");
-    assert!(read.retained_bytes() >= read.resource().requested_path.len());
     read_input.offset = Some(1);
     let FileReadOutput::File { text, .. } = files
         .execute_prepared_read(read, &token())
@@ -1907,7 +1903,6 @@ async fn prepared_reads_and_searches_keep_the_exact_options_and_scope() {
         .prepare_glob(glob_input.clone(), &token())
         .await
         .expect("prepared glob");
-    assert!(glob.retained_bytes() >= glob.resource().requested_path.len());
     glob_input.pattern = "*.rs".into();
     let glob = files
         .execute_prepared_glob(glob, &token())
@@ -1927,7 +1922,6 @@ async fn prepared_reads_and_searches_keep_the_exact_options_and_scope() {
         .prepare_grep(grep_input.clone(), &token())
         .await
         .expect("prepared grep");
-    assert!(grep.retained_bytes() >= grep.resource().requested_path.len());
     grep_input.pattern = "missing".into();
     grep_input.path = Some("other.rs".into());
     let grep = files

@@ -199,7 +199,7 @@ mod tests {
             vec![
                 EnvironmentFact {
                     label: "runtime".into(),
-                    value: "workcell-mcp 0.1.0".into(),
+                    value: "workcell 0.1.0".into(),
                 },
                 EnvironmentFact {
                     label: "packages".into(),
@@ -242,7 +242,7 @@ mod tests {
         let body: Vec<String> = lines.iter().map(text).collect();
         assert_eq!(body.len(), 6);
         assert!(body[2].trim_start().starts_with("runtime"));
-        assert!(body[2].ends_with("workcell-mcp 0.1.0"));
+        assert!(body[2].ends_with("workcell 0.1.0"));
         assert!(body[3].ends_with("apt 2.8.3"));
     }
 

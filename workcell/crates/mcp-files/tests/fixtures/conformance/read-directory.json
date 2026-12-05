@@ -1,0 +1,59 @@
+{
+  "fixtureVersion": 1,
+  "caseID": "filesystem.read.directory",
+  "tool": "file_read",
+  "input": {
+    "filePath": "."
+  },
+  "setup": {
+    "files": [
+      {
+        "path": "docs/guide.md",
+        "asset": "assets/guide.md"
+      },
+      {
+        "path": "notes.txt",
+        "asset": "assets/notes.txt"
+      }
+    ]
+  },
+  "expected": {
+    "contentText": "docs/\nnotes.txt",
+    "structuredContent": {
+      "kind": "directory",
+      "path": "{{ROOT}}",
+      "relativePath": ".",
+      "entryDetails": [
+        {
+          "relativePath": "docs/",
+          "kind": "directory"
+        },
+        {
+          "relativePath": "notes.txt",
+          "kind": "file",
+          "sizeBytes": 22,
+          "lineCount": 4
+        }
+      ],
+      "truncated": false
+    },
+    "postFilesystem": [
+      {
+        "path": "docs/guide.md",
+        "asset": "assets/guide.md"
+      },
+      {
+        "path": "notes.txt",
+        "asset": "assets/notes.txt"
+      }
+    ]
+  },
+  "normalization": {
+    "replacements": [
+      {
+        "placeholder": "{{ROOT}}",
+        "source": "configured canonical filesystem root"
+      }
+    ]
+  }
+}

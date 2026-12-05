@@ -1428,7 +1428,6 @@ async fn prepared_index_keeps_the_exact_path_and_configuration() {
         .await
         .expect("prepared index");
     assert_eq!(prepared.relative_path(), "source.rs");
-    assert!(prepared.retained_bytes() >= prepared.resource().requested_path.len());
     input.path = "other.rs".into();
     configuration.limits.max_model_output_bytes = 1;
     assert_eq!(configuration.limits.max_model_output_bytes, 1);

@@ -28,7 +28,6 @@ pub use pattern_analysis::{
 };
 use shell_environment::{forwarded_summary, local_shell_environment};
 pub use websearch::{BackendStatus, SettingSource, WebsearchControl, WebsearchReport};
-pub use workcell::host_contract;
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -90,7 +89,6 @@ use tokio_util::sync::CancellationToken;
 use url::Url;
 use workcell::ExecutionEnvironment;
 use workcell::ToolSpec;
-use workcell::code::CodeInput;
 use workcell::environment::{
     ExecutionEnvironmentError, ExecutionEnvironmentResult, ToolGroupDisclosure,
 };
@@ -164,6 +162,8 @@ const ANNOTATION_SEPARATOR: &str = " \u{b7} ";
 const REFS_DECLINED: &str = "same-name calls declined";
 const SHELL_CANCELLED: &str = "Shell execution cancelled";
 const MILLIS_PER_SEC: u64 = 1000;
+const PYTHON_EXECUTION_DEFAULT_TIMEOUT_SECS: u64 = 5;
+const PYTHON_EXECUTION_MAX_TIMEOUT_SECS: u64 = 30;
 /// Shorter runs say nothing a model could plan around, so they leave the
 /// status line as it was.
 const SHELL_DURATION_SHOWN_FROM_SECS: u64 = 1;
@@ -556,7 +556,6 @@ fn canonical_specs() -> Vec<ToolSpec> {
     ));
     specs.extend(workcell::shell::specs());
     specs.extend(workcell::source_code_graph::specs());
-    specs.extend(workcell::code::specs());
     specs.push(workcell::environment::spec());
     specs
 }
@@ -1344,12 +1343,33 @@ fn input_header(input: &Input) -> String {
 /// executor's own type and asked for its deadline, so the rule has one home.
 /// `python_execution` is no longer offered and stays for the cards of restored sessions.
 pub fn effective_timeout(tool: &str, raw_input: &Value) -> Option<Duration> {
-    let millis = match tool {
-        SHELL_TOOL_NAME => ShellInput::deserialize(raw_input).ok()?.timeout_ms(),
-        PYTHON_EXECUTION_TOOL_NAME => CodeInput::deserialize(raw_input).ok()?.timeout_ms(),
-        _ => return None,
-    };
-    millis.ok().map(Duration::from_millis)
+    match tool {
+        SHELL_TOOL_NAME => ShellInput::deserialize(raw_input)
+            .ok()?
+            .timeout_ms()
+            .ok()
+            .map(Duration::from_millis),
+        PYTHON_EXECUTION_TOOL_NAME => PythonExecutionInput::deserialize(raw_input).ok()?.timeout(),
+        _ => None,
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct PythonExecutionInput {
+    #[serde(rename = "code")]
+    _code: String,
+    timeout_sec: Option<u64>,
+}
+
+impl PythonExecutionInput {
+    fn timeout(&self) -> Option<Duration> {
+        match self.timeout_sec {
+            None => Some(Duration::from_secs(PYTHON_EXECUTION_DEFAULT_TIMEOUT_SECS)),
+            Some(secs @ 1..=PYTHON_EXECUTION_MAX_TIMEOUT_SECS) => Some(Duration::from_secs(secs)),
+            Some(_) => None,
+        }
+    }
 }
 
 /// The directory a command will start in, spelled the way its result's
@@ -3792,6 +3812,7 @@ mod tests {
     };
     const PATTERN_TIMEOUT_SECS: u64 = 1;
     const DEADLINE_COMMAND: &str = "cargo test";
+    const DEADLINE_CODE: &str = "print(1)";
     const GENERIC_NAME_REGEX: &str = "(?:alpha|beta|gamma|delta-[0-9]+)";
     const POSSIBLE_WORKDIRS_ATTRIBUTE: &str = "possible_workdirs";
     const POSSIBLE_WORKDIRS_LABEL: &str = "Possible working directories:";
@@ -4131,6 +4152,10 @@ mod tests {
     #[test_case(SHELL_TOOL_NAME, json!({ "command": DEADLINE_COMMAND, "timeoutSec": -1 }) => None ; "a negative deadline names nothing")]
     #[test_case(SHELL_TOOL_NAME, json!({ "command": DEADLINE_COMMAND, "timeoutSec": "30m" }) => None ; "a deadline that is not a number names nothing")]
     #[test_case(SHELL_TOOL_NAME, json!({ "timeoutSec": 1 }) => None ; "a call with no command never runs")]
+    #[test_case(PYTHON_EXECUTION_TOOL_NAME, json!({ "code": DEADLINE_CODE }) => Some(Duration::from_secs(PYTHON_EXECUTION_DEFAULT_TIMEOUT_SECS)) ; "an omitted python deadline is the default one")]
+    #[test_case(PYTHON_EXECUTION_TOOL_NAME, json!({ "code": DEADLINE_CODE, "timeoutSec": PYTHON_EXECUTION_MAX_TIMEOUT_SECS }) => Some(Duration::from_secs(PYTHON_EXECUTION_MAX_TIMEOUT_SECS)) ; "the python maximum is itself allowed")]
+    #[test_case(PYTHON_EXECUTION_TOOL_NAME, json!({ "code": DEADLINE_CODE, "timeoutSec": PYTHON_EXECUTION_MAX_TIMEOUT_SECS + 1 }) => None ; "a python deadline past the maximum is refused rather than clamped")]
+    #[test_case(PYTHON_EXECUTION_TOOL_NAME, json!({ "code": DEADLINE_CODE, "timeout": PYTHON_EXECUTION_MAX_TIMEOUT_SECS }) => None ; "an unknown python field is refused")]
     #[test_case("file_read", json!({ "timeoutSec": 1 }) => None ; "a tool without a deadline has none to report")]
     fn a_header_deadline_is_the_one_the_executor_will_enforce(
         tool: &str,
@@ -7438,15 +7463,8 @@ mod tests {
     /// a tool from the registry without a word.
     #[test]
     fn every_published_spec_resolves_to_a_tool_kind() {
-        let mut published: Vec<&str> = workcell::files::specs(ALLOW_WRITE)
+        let mut published: Vec<&str> = canonical_specs()
             .into_iter()
-            .chain(workcell::web::specs(
-                2026,
-                &WebsearchExecutionConfiguration::default(),
-            ))
-            .chain(workcell::shell::specs())
-            .chain(workcell::source_code_graph::specs())
-            .chain(std::iter::once(workcell::environment::spec()))
             .map(|spec| spec.name)
             .collect();
         published.sort_unstable();
@@ -7457,6 +7475,68 @@ mod tests {
             .collect();
         known.sort_unstable();
         assert_eq!(published, known);
+    }
+
+    #[test]
+    fn published_specs_keep_their_order_titles_and_annotations() {
+        const READ: [Option<bool>; 4] = [Some(true), Some(false), Some(true), Some(false)];
+        const WEB: [Option<bool>; 4] = [Some(true), None, None, Some(true)];
+        let expected = [
+            ("file_read", Some("Read file or directory"), READ),
+            ("file_glob", Some("Glob files"), READ),
+            ("file_grep", Some("Search file contents"), READ),
+            (
+                "file_write",
+                Some("Write file"),
+                [Some(false), Some(true), Some(true), Some(false)],
+            ),
+            (
+                "file_edit",
+                Some("Edit file"),
+                [Some(false), Some(true), Some(false), Some(false)],
+            ),
+            (
+                "file_apply_patch",
+                Some("Apply file patch"),
+                [Some(false), Some(true), Some(false), Some(false)],
+            ),
+            ("file_index", Some("Index source file or directory"), READ),
+            ("websearch", None, WEB),
+            ("webfetch", None, WEB),
+            (
+                "shell",
+                Some("Execute shell command"),
+                [Some(false), Some(true), Some(false), Some(true)],
+            ),
+            ("source_code_context", Some("Find code for a task"), READ),
+            (
+                "source_code_refs",
+                Some("List callers, call sites and reach"),
+                READ,
+            ),
+            (
+                "execution_environment",
+                Some("Inspect execution environment"),
+                [Some(false), Some(false), Some(false), Some(true)],
+            ),
+        ];
+        let published: Vec<_> = canonical_specs()
+            .into_iter()
+            .map(|spec| {
+                let hints = spec.annotations;
+                (
+                    spec.name,
+                    spec.title,
+                    [
+                        hints.read_only_hint,
+                        hints.destructive_hint,
+                        hints.idempotent_hint,
+                        hints.open_world_hint,
+                    ],
+                )
+            })
+            .collect();
+        assert_eq!(published, expected);
     }
 
     #[test]

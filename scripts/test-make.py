@@ -23,9 +23,6 @@ COMPILING_TARGETS = (
     "install-fast",
     "gen-docs",
     "gen-docs-check",
-    "workcell-build",
-    "workcell-run",
-    "workcell-release",
     "workcell-doc-test",
     "workcell-check-native",
 )
@@ -231,7 +228,7 @@ class MakeTests(unittest.TestCase):
                     )
 
     def test_compiling_targets_sweep_the_target_once(self):
-        result = self.run_make("-j4", "build", "check", "test-all", "workcell-build")
+        result = self.run_make("-j4", "build", "check", "test-all", "workcell-doc-test")
         self.assertEqual(result.returncode, 0, result.stderr)
         sweeps = [r for r in self.all_records() if r["kind"] == SWEEP]
         self.assertEqual(len(sweeps), 1)
@@ -240,7 +237,7 @@ class MakeTests(unittest.TestCase):
         self.assertNotIn(SWEEP, [r["kind"] for r in self.all_records()])
 
     def test_parallel_targets_share_one_completed_guest_preparation(self):
-        result = self.run_make("-j4", "build", "check", "test-all", "workcell-build")
+        result = self.run_make("-j4", "build", "check", "test-all", "workcell-doc-test")
         self.assertEqual(result.returncode, 0, result.stderr)
         records = self.records()
         self.assertCountEqual(
@@ -253,7 +250,7 @@ class MakeTests(unittest.TestCase):
                 ["build", *WEB_UI],
                 ["check", "--workspace", "--tests", *WEB_UI],
                 ["nextest", "run", "--workspace", *WEB_UI],
-                ["build", "--locked", "--package", "workcell-mcp"],
+                ["test", "--locked", "--doc", "--package", "workcell*"],
             ],
         )
 
@@ -420,26 +417,13 @@ class MakeTests(unittest.TestCase):
             ],
         )
 
-    def test_workcell_build_locks_once_and_preserves_cargo_arguments(self):
-        for arguments in ("", "--locked", "--locked --target-dir 'two  spaces'"):
-            with self.subTest(arguments=arguments):
-                result = self.run_make("workcell-build", f"ARGS={arguments}")
-                self.assertEqual(result.returncode, 0, result.stderr)
-                [cargo] = [r for r in self.records() if r["kind"] == "cargo"]
-                args = cargo["args"]
-                self.assertEqual(args.count("--locked"), 1)
-                self.assertEqual(args[0], "build")
-                self.assertEqual(args[args.index("--package") + 1], "workcell-mcp")
-                if "--target-dir" in arguments:
-                    self.assertEqual(args[-2:], ["--target-dir", "two  spaces"])
-
     def test_ci_build_targets_share_locked_arguments(self):
-        result = self.run_make("check", "build", "workcell-build", "ARGS=--locked")
+        result = self.run_make("check", "build", "ARGS=--locked")
         self.assertEqual(result.returncode, 0, result.stderr)
         records = self.records()
         self.assertCountEqual(
             [record["kind"] for record in records],
-            ["guest", SYNTAX_GUEST, "cargo", "cargo", "cargo"],
+            ["guest", SYNTAX_GUEST, "cargo", "cargo"],
         )
         for record in records:
             if record["kind"] == "cargo":
@@ -589,10 +573,10 @@ class MakeTests(unittest.TestCase):
             (["CARGO_TARGET_DIR=custom target"], "custom target"),
         ):
             with self.subTest(target=target):
-                result = self.run_make("-C", "workcell", "build", *arguments)
+                result = self.run_make("-C", "workcell", "test", *arguments)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 [cargo] = [r for r in self.records() if r["kind"] == "cargo"]
-                self.assertEqual(cargo["args"][0], "build")
+                self.assertEqual(cargo["args"][0], "test")
                 self.assertEqual(
                     cargo["env"], SCCACHE_DEFAULTS | {"CARGO_TARGET_DIR": target}
                 )

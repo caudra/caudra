@@ -93,12 +93,12 @@ class ReleaseTests(unittest.TestCase):
             (notes / f"{tag[1:]}.md").write_text(CURATED_NOTES, encoding="utf-8")
         (self.root / "Cargo.toml").write_text(
             '[package]\nname = "caudra"\nversion.workspace = true\n'
-            '[workspace]\nmembers = ["workcell", "workcell/crates/tool-contract"]\n'
+            '[workspace]\nmembers = ["workcell/crates/workcell", "workcell/crates/tool-contract"]\n'
             'exclude = ["vendor/example"]\n'
             f'[workspace.package]\nversion = "{TAG[1:]}"\n'
         )
         for member, name in (
-            ("workcell", "workcell-mcp"),
+            ("workcell/crates/workcell", "workcell"),
             ("workcell/crates/tool-contract", "workcell-tool-contract"),
             ("vendor/example", "example"),
         ):
@@ -633,7 +633,7 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(RELEASE.validate_workspace_versions(self.root), TAG[1:])
 
     def test_source_rejects_independent_package_versions_even_when_labels_match(self):
-        for member in (".", "workcell", "workcell/crates/tool-contract"):
+        for member in (".", "workcell/crates/workcell", "workcell/crates/tool-contract"):
             path = Path(member) / "Cargo.toml"
             manifest = self.root / path
             original = manifest.read_text()
@@ -1259,7 +1259,7 @@ class ReleaseWorkflowTests(unittest.TestCase):
         self.assertIn("make test-all ARGS=--locked", rust["test"])
         self.assertIn("cargo run --locked -p caudra-docgen -- --check", rust["test"])
         self.assertEqual(rust["test"].count("name: Run make gen-docs-check"), 1)
-        self.assertIn("make check build workcell-build ARGS=--locked", rust["build"])
+        self.assertIn("make check build ARGS=--locked", rust["build"])
         self.assertIn("make -C workcell check-native", rust["workcell-native"])
         for body in rust.values():
             for command in re.findall(
@@ -1284,24 +1284,6 @@ class ReleaseWorkflowTests(unittest.TestCase):
         )
         positions = [nix["build"].index(command) for command in swap_commands]
         self.assertEqual(positions, sorted(positions))
-
-    def test_workcell_image_prefetches_both_locked_graphs_before_offline_attribution(
-        self,
-    ):
-        dockerfile = (
-            Path(__file__).resolve().parent.parent / "workcell/Dockerfile"
-        ).read_text()
-        commands = (
-            "RUN cargo fetch --locked \\\n",
-            GUEST_FETCH,
-            SYNTAX_GUEST_FETCH,
-            "cargo build --locked --release --package workcell-mcp",
-            "python3 scripts/build-attribution.py",
-        )
-        positions = [dockerfile.index(command) for command in commands]
-        self.assertEqual(positions, sorted(positions))
-        for command in re.findall(r"cargo fetch[^\n]+", dockerfile):
-            self.assertNotIn("--target", command)
 
     def test_release_prefetches_both_locked_graphs_before_caudra_build(self):
         _, jobs = self.workflow("release")

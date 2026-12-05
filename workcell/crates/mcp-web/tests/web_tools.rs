@@ -11,14 +11,12 @@ use test_case::test_case;
 use tokio_util::sync::CancellationToken;
 use url::Url;
 use workcell_mcp_web::{
-    NativePdfExtractor, OperatorConfiguredPolicy, PageRenderer, PdfExtraction, PdfExtractionError,
-    PdfExtractor, PdfOpenError, PreparedWebOperation, PrivateAllowlist, PrivateHost,
-    PrivateNetwork, RenderError, RenderRequest, RenderedPage, STALE_WEBSEARCH_CONFIGURATION_ERROR,
-    SharedAllowlist, SharedWebToolUserAgent, UrlPolicy, WebExecution, WebHttpError,
-    WebHttpRequestKind, WebOperationError, WebOperationExecution, WebToolGroup, WebToolUserAgent,
-    WebfetchError, WebfetchFormat, WebfetchInput, WebfetchOutput, WebfetchPdfMode,
-    WebsearchBackend, WebsearchConfigurationSource, WebsearchExecutionConfiguration,
-    WebsearchInput,
+    NativePdfExtractor, PageRenderer, PdfExtraction, PdfExtractionError, PdfExtractor,
+    PdfOpenError, PrivateAllowlist, PrivateHost, PrivateNetwork, RenderError, RenderRequest,
+    RenderedPage, STALE_WEBSEARCH_CONFIGURATION_ERROR, SharedAllowlist, SharedWebToolUserAgent,
+    WebExecution, WebHttpError, WebHttpRequestKind, WebToolGroup, WebToolUserAgent, WebfetchError,
+    WebfetchFormat, WebfetchInput, WebfetchOutput, WebfetchPdfMode, WebsearchBackend,
+    WebsearchExecutionConfiguration, WebsearchInput,
 };
 
 use support::*;
@@ -83,13 +81,11 @@ async fn native_preparation_normalizes_permissions_without_network_io() {
     assert_eq!(search.permission_query, "native query");
     assert_eq!(fetch.permission_url, "https://example.test/page");
     assert_eq!(fetch.timeout_seconds, 60);
-    assert!(search.retained_bytes() >= search.permission_query.len());
-    assert!(fetch.retained_bytes() >= fetch.permission_url.len());
     assert!(http.requests().is_empty());
 }
 
 #[tokio::test]
-async fn exact_webfetch_preparation_binds_url_options_and_request_policy() {
+async fn exact_webfetch_preparation_binds_url_options_and_request_kind() {
     const EXPECTED_MAX_BODY_BYTES: usize = 6 * 1024 * 1024;
     const EXPECTED_MAX_REDIRECTS: usize = 5;
     const EXPECTED_TIMEOUT_SECONDS: u64 = 60;
@@ -105,49 +101,32 @@ async fn exact_webfetch_preparation_binds_url_options_and_request_policy() {
         dependencies(http.clone(), Arc::new(FakeIcons::default()), default_pdf()),
     );
     let prepared = group
-        .prepare_webfetch_operation(WebfetchInput {
+        .prepare_webfetch(WebfetchInput {
             url: " http://example.test/exact?value=1 ".into(),
             format: WebfetchFormat::Text,
             pdf_mode: WebfetchPdfMode::Attachment,
             timeout: Some(120),
         })
         .unwrap();
-    let PreparedWebOperation::Webfetch(operation) = &prepared else {
-        panic!("expected prepared webfetch")
-    };
-    assert!(prepared.retained_bytes() >= operation.url().as_str().len());
     assert_eq!(
-        operation.url().as_str(),
+        prepared.permission_url,
         "https://example.test/exact?value=1"
     );
-    assert_eq!(operation.format(), WebfetchFormat::Text);
-    assert_eq!(operation.pdf_mode(), WebfetchPdfMode::Attachment);
-    assert_eq!(operation.timeout_seconds(), EXPECTED_TIMEOUT_SECONDS);
-    assert_eq!(
-        operation.url_policy(),
-        UrlPolicy::OperatorConfigured(OperatorConfiguredPolicy {
-            allow_non_public_ips: false,
-            allow_special_use_names: true,
-            allow_url_credentials: false,
-        })
-    );
-    assert_eq!(operation.request_kind(), WebHttpRequestKind::PublicGet);
-    assert_eq!(operation.method(), http::Method::GET);
-    assert_eq!(operation.max_redirects(), EXPECTED_MAX_REDIRECTS);
-    assert_eq!(operation.max_body_bytes(), EXPECTED_MAX_BODY_BYTES);
+    assert_eq!(prepared.format, WebfetchFormat::Text);
+    assert_eq!(prepared.pdf_mode, WebfetchPdfMode::Attachment);
+    assert_eq!(prepared.timeout_seconds, EXPECTED_TIMEOUT_SECONDS);
     assert!(http.requests().is_empty());
 
     let execution = group
-        .execute_prepared(prepared, CancellationToken::new())
+        .execute_webfetch(prepared, CancellationToken::new())
         .await
         .unwrap();
-    let WebOperationExecution::Webfetch(execution) = execution else {
-        panic!("expected webfetch execution")
-    };
     assert_eq!(execution.output.url, "https://example.test/exact?value=1");
     assert_eq!(execution.output.output, "exact");
     let requests = http.requests();
     assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].kind, WebHttpRequestKind::PublicGet);
+    assert_eq!(requests[0].method, http::Method::GET);
     assert_eq!(
         requests[0].url.as_str(),
         "https://example.test/exact?value=1"
@@ -168,7 +147,7 @@ async fn prepared_websearch_rejects_configuration_revision_drift_without_network
         dependencies(http.clone(), Arc::new(FakeIcons::default()), default_pdf()),
     );
     let prepared = group
-        .prepare_websearch_operation(WebsearchInput {
+        .prepare_websearch(WebsearchInput {
             query: "  exact query  ".into(),
             country: None,
             categories: None,
@@ -181,27 +160,25 @@ async fn prepared_websearch_rejects_configuration_revision_drift_without_network
             backend: None,
         })
         .unwrap();
-    let PreparedWebOperation::Websearch(operation) = &prepared else {
-        panic!("expected prepared websearch")
-    };
-    assert_eq!(operation.query(), "exact query");
-    assert_eq!(operation.input().query, "exact query");
-    assert_eq!(operation.backend(), Some(WebsearchBackend::Searxng));
+    assert_eq!(prepared.permission_query, "exact query");
+    assert_eq!(prepared.backend, Some(WebsearchBackend::Searxng));
+
+    let clone = group.clone();
     assert_eq!(
-        operation.configuration_source(),
-        WebsearchConfigurationSource::Environment
+        clone.replace_configuration(WebsearchExecutionConfiguration::exa("replacement-key")),
+        1
     );
-    assert_eq!(operation.configuration_revision(), 0);
-    assert!(http.requests().is_empty());
-    group.replace_configuration(WebsearchExecutionConfiguration::exa("replacement-key"));
+    assert_eq!(
+        group.snapshot().configuration.backend(),
+        Some(WebsearchBackend::Exa)
+    );
 
     let error = group
-        .execute_prepared(prepared, CancellationToken::new())
+        .execute_websearch(prepared, CancellationToken::new())
         .await
         .unwrap_err();
 
-    assert!(matches!(&error, WebOperationError::Websearch(_)));
-    assert_eq!(error.to_string(), STALE_WEBSEARCH_CONFIGURATION_ERROR);
+    assert_eq!(error, STALE_WEBSEARCH_CONFIGURATION_ERROR);
     assert!(http.requests().is_empty());
 }
 
@@ -213,7 +190,7 @@ async fn exact_prepared_webfetch_preserves_cancellation_without_network_io() {
         dependencies(http.clone(), Arc::new(FakeIcons::default()), default_pdf()),
     );
     let prepared = group
-        .prepare_webfetch_operation(WebfetchInput {
+        .prepare_webfetch(WebfetchInput {
             url: "https://example.test/cancel".into(),
             format: WebfetchFormat::Markdown,
             pdf_mode: WebfetchPdfMode::Extract,
@@ -224,14 +201,11 @@ async fn exact_prepared_webfetch_preserves_cancellation_without_network_io() {
     cancellation.cancel();
 
     let error = group
-        .execute_prepared(prepared, cancellation)
+        .execute_webfetch(prepared, cancellation)
         .await
         .unwrap_err();
 
-    assert!(matches!(
-        error,
-        WebOperationError::Webfetch(WebfetchError::Aborted)
-    ));
+    assert!(matches!(error, WebfetchError::Aborted));
     assert_eq!(error.code(), CANCELLED_CODE);
     assert!(http.requests().is_empty());
 }
@@ -469,7 +443,7 @@ fn native_pdf_extractor_safely_rejects_the_synthetic_conformance_asset() {
     // Exact PDF dispatch is covered above with the fixture's injected extractor.
     // Native parser output is library/platform dependent, so this native case is
     // deliberately invariant-only: malformed synthetic input must fail safely.
-    let bytes = include_bytes!("../../../fixtures/mcp-conformance/assets/network/study.pdf");
+    let bytes = include_bytes!("fixtures/pdf/study.pdf");
     assert!(NativePdfExtractor.extract(bytes).is_err());
 }
 

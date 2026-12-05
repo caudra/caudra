@@ -6,11 +6,11 @@
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use std::{mem::size_of, path::Path};
+use std::path::Path;
 
 use crate::{
     bash::{BashCommandContexts, BashContextError, BashParseError, BashProgram},
-    process::{SharedShellLauncher, ShellLauncher, retained_launcher_bytes},
+    process::{SharedShellLauncher, ShellLauncher},
     workdir::WorkdirBinding,
 };
 
@@ -50,7 +50,7 @@ impl ShellInput {
 #[derive(Clone, Debug, JsonSchema, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ShellOutput {
-    /// Version of the structured result shape, independent of the MCP protocol version.
+    /// Version of the structured result shape.
     pub version: u8,
     pub kind: &'static str,
     pub relative_workdir: String,
@@ -243,27 +243,6 @@ impl PreparedShell {
         self.workdir.canonical()
     }
 
-    /// Conservative retained bytes, excluding immutable group policy shared by the caller.
-    #[must_use]
-    pub fn retained_bytes(&self) -> usize {
-        size_of::<Self>()
-            .saturating_add(self.command.capacity())
-            .saturating_add(self.analysis.retained_bytes())
-            .saturating_add(
-                self.bash_program
-                    .as_ref()
-                    .map_or(0, BashProgram::retained_bytes),
-            )
-            .saturating_add(
-                self.policy_decision
-                    .denial
-                    .as_ref()
-                    .map_or(0, String::capacity),
-            )
-            .saturating_add(self.workdir.retained_bytes())
-            .saturating_add(retained_launcher_bytes(&self.launcher))
-    }
-
     pub(crate) fn new(
         command: String,
         timeout_ms: u64,
@@ -310,47 +289,6 @@ impl PreparedShell {
             self.output_filter,
             self.launcher,
         )
-    }
-}
-
-impl ShellCommandAnalysis {
-    fn retained_bytes(&self) -> usize {
-        size_of::<Self>()
-            .saturating_add(
-                self.scopes
-                    .capacity()
-                    .saturating_mul(size_of::<ShellCommandScope>()),
-            )
-            .saturating_add(
-                self.scopes
-                    .iter()
-                    .map(ShellCommandScope::retained_bytes)
-                    .fold(0, usize::saturating_add),
-            )
-    }
-}
-
-impl ShellCommandScope {
-    fn retained_bytes(&self) -> usize {
-        size_of::<Self>()
-            .saturating_add(self.source.capacity())
-            .saturating_add(self.normalized.capacity())
-            .saturating_add(self.permission.capacity())
-            .saturating_add(self.executable.capacity())
-            .saturating_add(self.arguments.as_ref().map_or(0, |arguments| {
-                arguments
-                    .capacity()
-                    .saturating_mul(size_of::<ShellWord>())
-                    .saturating_add(
-                        arguments
-                            .iter()
-                            .map(|argument| match argument {
-                                ShellWord::Literal(value) => value.capacity(),
-                                ShellWord::Undecodable => 0,
-                            })
-                            .fold(0, usize::saturating_add),
-                    )
-            }))
     }
 }
 

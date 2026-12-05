@@ -382,7 +382,7 @@ Each one links to its documentation. Experimental items are marked and stay off 
 - [Custom slash commands](https://caudra.ai/docs/commands/#custom-commands)
 - [Herdr integration](https://caudra.ai/docs/worktrees/#herdr-integration)
 - [Orca integration](https://caudra.ai/docs/worktrees/#orca-integration)
-- [Workcell tools, also a standalone MCP server](https://github.com/caudra/caudra/tree/main/workcell)
+- [Workcell tools](https://github.com/caudra/caudra/tree/main/workcell)
 - [Agent messaging](https://caudra.ai/docs/messaging/) (experimental)
 - [Lua extensions](https://caudra.ai/docs/plugins/) (experimental)
 

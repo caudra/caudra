@@ -481,36 +481,6 @@ impl BashProgram {
                 _ => None,
             })
     }
-
-    pub(crate) fn retained_bytes(&self) -> usize {
-        let node_bytes = self.nodes.capacity().saturating_mul(size_of::<BashNode>());
-        let coverage_bytes = self
-            .coverage
-            .capacity()
-            .saturating_mul(size_of::<BashCoverage>());
-        let diagnostic_bytes = self
-            .diagnostics
-            .capacity()
-            .saturating_mul(size_of::<BashDiagnostic>());
-        node_bytes
-            .saturating_add(coverage_bytes)
-            .saturating_add(diagnostic_bytes)
-            .saturating_add(self.source.capacity())
-            .saturating_add(
-                self.nodes
-                    .iter()
-                    .map(lower::retained_node_bytes)
-                    .fold(0, usize::saturating_add),
-            )
-            .saturating_add(
-                self.diagnostics
-                    .iter()
-                    .map(|diagnostic| lower::retained_diagnostic_bytes(&diagnostic.kind))
-                    .fold(0, usize::saturating_add),
-            )
-            .saturating_add(lower::retained_inventory_bytes(&self.regions))
-            .saturating_add(self.reading.retained_bytes())
-    }
 }
 
 pub fn parse_bash(source: &str) -> Result<BashProgram, BashParseError> {
@@ -1580,7 +1550,6 @@ mod tests {
                 prepared.bash_program().unwrap(),
                 &parse_bash(source).unwrap()
             );
-            assert!(prepared.retained_bytes() >= prepared.bash_program().unwrap().retained_bytes());
             if source == REDIRECT_TAILS {
                 assert_eq!(
                     prepared.analysis().scopes[0].arguments,

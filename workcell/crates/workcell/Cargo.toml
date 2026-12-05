@@ -12,27 +12,21 @@ default = []
 files = ["dep:workcell-mcp-files"]
 web = ["dep:workcell-mcp-web", "dep:workcell-net"]
 shell = ["dep:workcell-mcp-shell", "dep:workcell-output-filter"]
-code = ["dep:workcell-mcp-code"]
 source-code-graph = ["dep:workcell-mcp-source-code-graph"]
 environment = ["dep:workcell-environment"]
 host-contract = ["dep:workcell-host-contract"]
-scm = ["files", "dep:workcell-workspace-scm"]
 snapshots = ["files", "dep:workcell-workspace-snapshot"]
-snapshot-store = ["dep:workcell-snapshot-store"]
 
 [dependencies]
 workcell-environment = { workspace = true, optional = true }
 workcell-host-contract = { workspace = true, optional = true }
-workcell-mcp-code = { workspace = true, optional = true }
 workcell-mcp-source-code-graph = { workspace = true, optional = true }
 workcell-mcp-files = { workspace = true, optional = true }
 workcell-mcp-shell = { workspace = true, optional = true }
 workcell-mcp-web = { workspace = true, optional = true }
 workcell-net = { workspace = true, optional = true }
 workcell-output-filter = { workspace = true, optional = true }
-workcell-snapshot-store = { workspace = true, optional = true }
 workcell-tool-contract.workspace = true
-workcell-workspace-scm = { workspace = true, optional = true }
 workcell-workspace-snapshot = { workspace = true, optional = true }
 workspace-hack.workspace = true
 

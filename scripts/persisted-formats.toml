@@ -302,12 +302,6 @@ const = "MANIFEST_VERSION"
 kind = "config"
 
 [[tracked]]
-name = "shell-permission-policy"
-path = "workcell/crates/mcp-shell/src/permission.rs"
-const = "POLICY_VERSION"
-kind = "config"
-
-[[tracked]]
 name = "automation-language"
 path = "caudra-automation/src/catalog.rs"
 const = "AUTOMATION_LANGUAGE_VERSION"
@@ -487,11 +481,6 @@ reason = "Terminal version threshold"
 path = "src/cmd/permissions/discover.rs"
 const = "REPORT_VERSION"
 reason = "CLI report printed to stdout, never read back"
-
-[[exempt]]
-path = "workcell/crates/workspace-scm/src/lib.rs"
-const = "MAX_GIT_VERSION_BYTES"
-reason = "Output size limit"
 
 [[exempt]]
 path = "caudra-serve/src/terminal/screen/picture.rs"

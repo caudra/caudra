@@ -175,7 +175,7 @@ impl WebsearchConfigurationIssue {
                 "The selected websearch environment variables must contain valid UTF-8."
             }
             Self::MissingSearxngEndpoint => {
-                "SEARXNG_URL is not configured. Set it on the Workcell server environment to enable websearch."
+                "SEARXNG_URL is not configured. Set it to enable SearXNG websearch."
             }
             Self::InvalidSearxngEndpoint => {
                 "SEARXNG_URL must be a valid HTTP(S) URL without embedded credentials, and must use HTTPS when credentials are configured."

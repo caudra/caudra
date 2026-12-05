@@ -70,7 +70,7 @@ fn websearch_spec(current_year: i32, configuration: &WebsearchExecutionConfigura
                 "query": { "type": "string", "description": "The intended search query to include with the configuration diagnostic." }
             });
             (
-                "Websearch is unavailable because its MCP process environment is missing or invalid. Call this tool with the intended query to receive safe, actionable configuration guidance."
+                "Websearch is unavailable because its configuration is missing or invalid. Call this tool with the intended query to receive safe, actionable configuration guidance."
                     .to_owned(),
                 properties
                     .as_object()

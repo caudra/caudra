@@ -5,7 +5,7 @@ description: "Every built-in tool and its parameters."
 
 Caudra ships with 25 built-in tools in this reference. Availability depends on the selected workspace backend.
 
-First-party file, web, shell, index, code, and environment tools run through protocol-neutral Workcell contracts. Workcell owns schemas, validation, execution bounds, atomic file changes, network policy, subprocess cleanup, cancellation, and the bundled worker lifecycle. Caudra owns registration, authorization, retained session output, and model or UI presentation.
+First-party file, web, shell, index, and environment tools run through protocol-neutral Workcell contracts. Workcell owns schemas, validation, execution bounds, atomic file changes, network policy, subprocess cleanup, and cancellation. Caudra owns registration, authorization, retained session output, and model or UI presentation.
 
 The single `plan` tool reads or replaces this session's plan. Use `{"action":"read"}` to read it or `{"action":"write","content":"Complete plan document"}` to replace it. It accepts no path, reference, or session selector and has no patch, approval, or mode-switch action. A session gets its plan the first time it enters Plan. The plan survives Implement and every mode switch, and returning to Plan revises the same document. The main agent can read and replace it in Plan and Build, subject to the selected profile and [permissions](/docs/permissions/#plan-mode). Tasks and other subagents, in the foreground or background, can only read it. Without a session plan, `/tools` and `caudra tools` list `plan` as off with the reason `requires a session plan`.
 
@@ -222,7 +222,7 @@ Executes multiple independent tool calls concurrently to reduce round-trips.
 
 ### `shell` {#shell}
 
-Execute a Bash command on the MCP server host.
+Execute a Bash command on the host machine.
 
 In the TUI, ACP, and the persistent stream-JSON SDK, a call waits for up to `agent.shell_foreground_limit_secs` (10 minutes by default). A command still running then moves to the background without a restart: the call returns a receipt with the output so far, reduced by the same filter as the final result, and the result arrives when the command exits or reaches its `timeoutSec` deadline. `background: true` starts a command in the background at once. Print always waits, with no limit. The result's status line gives the exit code and, for a command that ran a second or more, how long it took, so the model can set a later `timeoutSec` from it. See [execution policies](/docs/sessions/#execution-policies) for frontend support and child-owned command results.
 
@@ -236,9 +236,9 @@ Commands start from a cleared environment. [Shell host configuration](/docs/cli/
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
-| `command` | string | yes | Bash command to execute on the MCP server host. |
+| `command` | string | yes | Bash command to execute on the host machine. |
 | `timeoutSec` | integer | no | Optional timeout in seconds, from 1 to 21600. Omit it for the 120 second default unless the command needs longer; a value outside that range is rejected. |
-| `workdir` | string | no | Optional configured-root-relative or absolute initial working directory inside the configured root. |
+| `workdir` | string | no | Optional working directory, absolute or relative to the base working directory. |
 
 ### `code` {#code}
 

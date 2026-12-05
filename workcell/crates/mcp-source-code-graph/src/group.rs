@@ -1,9 +1,6 @@
 //! The source-code tool group.
 
-use std::{
-    mem::size_of,
-    sync::{Arc, Mutex},
-};
+use std::sync::{Arc, Mutex};
 
 use tokio::sync::mpsc;
 
@@ -38,14 +35,6 @@ const CALLEES_DEPTH_REFUSED: &str =
 struct PreparedScope {
     resource: FileResource,
     display_path: String,
-}
-
-impl PreparedScope {
-    fn retained_bytes(&self) -> usize {
-        size_of::<Self>()
-            .saturating_add(self.resource.retained_bytes())
-            .saturating_add(self.display_path.capacity())
-    }
 }
 
 #[derive(Debug)]
@@ -85,13 +74,6 @@ scope_accessors!(PreparedSourceCodeRefs);
 
 impl PreparedSourceCodeContext {
     #[must_use]
-    pub fn retained_bytes(&self) -> usize {
-        size_of::<Self>()
-            .saturating_add(self.scope.retained_bytes())
-            .saturating_add(self.task.capacity())
-    }
-
-    #[must_use]
     pub fn task(&self) -> &str {
         &self.task
     }
@@ -103,13 +85,6 @@ impl PreparedSourceCodeContext {
 }
 
 impl PreparedSourceCodeRefs {
-    #[must_use]
-    pub fn retained_bytes(&self) -> usize {
-        size_of::<Self>()
-            .saturating_add(self.scope.retained_bytes())
-            .saturating_add(self.symbol.capacity())
-    }
-
     #[must_use]
     pub fn symbol(&self) -> &str {
         &self.symbol
@@ -449,7 +424,7 @@ fn prepare_scope(
 /// a turn on a value whose meaning was never in doubt.
 ///
 /// Done here rather than left to the filesystem group's own folding so the contract holds for a
-/// native embedder that never goes through an MCP validator, and so it survives any future change to
+/// host that never validates arguments against the schema, and so it survives any future change to
 /// how the crawl enumerates files.
 fn scope(path: Option<&str>) -> Option<&str> {
     path.filter(|path| !path.is_empty())

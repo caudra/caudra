@@ -123,19 +123,6 @@ impl RootPathPolicy {
         Ok(canonical)
     }
 
-    pub(crate) async fn resolve_internal_existing(
-        &self,
-        candidate: &Path,
-    ) -> Result<PathBuf, FilesystemError> {
-        let canonical = canonicalize(candidate).await.map_err(|error| {
-            FilesystemError::io_path("Cannot resolve internal workspace path", candidate, error)
-        })?;
-        if self.confined {
-            self.assert_inside(&canonical, &candidate.to_string_lossy())?;
-        }
-        Ok(canonical)
-    }
-
     pub(crate) fn relative(&self, path: &Path) -> Result<String, FilesystemError> {
         if self.confined {
             self.assert_inside(path, &path.to_string_lossy())?;

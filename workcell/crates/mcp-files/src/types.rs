@@ -460,16 +460,6 @@ pub struct FileWriteOutput {
     pub previous: Option<String>,
 }
 
-impl FileWriteOutput {
-    pub(crate) fn retained_bytes(&self) -> usize {
-        size_of::<Self>()
-            .saturating_add(self.path.capacity())
-            .saturating_add(self.relative_path.capacity())
-            .saturating_add(self.diff.retained_bytes())
-            .saturating_add(self.previous.as_ref().map_or(0, String::capacity))
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum FileWriteKind {
@@ -484,15 +474,6 @@ pub struct FileEditOutput {
     pub relative_path: String,
     pub applied: bool,
     pub diff: FileDiff,
-}
-
-impl FileEditOutput {
-    pub(crate) fn retained_bytes(&self) -> usize {
-        size_of::<Self>()
-            .saturating_add(self.path.capacity())
-            .saturating_add(self.relative_path.capacity())
-            .saturating_add(self.diff.retained_bytes())
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -557,18 +538,7 @@ pub struct FileResource {
 }
 
 impl FileResource {
-    pub fn resource_scope(
-        &self,
-    ) -> Result<Vec<workcell_host_contract::ResourceId>, crate::WorkspaceError> {
-        crate::root_relative_resource_scope(crate::RootResourceKind::Path, &self.root_relative_path)
-    }
-    pub fn resource_id(&self) -> Result<workcell_host_contract::ResourceId, crate::WorkspaceError> {
-        crate::root_relative_resource_id(crate::RootResourceKind::Path, &self.root_relative_path)
-    }
-
-    /// Conservative bytes exclusively retained by this resource binding.
-    #[must_use]
-    pub fn retained_bytes(&self) -> usize {
+    pub(crate) fn retained_bytes(&self) -> usize {
         size_of::<Self>()
             .saturating_add(self.requested_path.capacity())
             .saturating_add(self.path.capacity())
@@ -584,43 +554,4 @@ pub struct ResolvedDirectory {
 
 fn is_false(value: &bool) -> bool {
     !*value
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{FileDiff, FileWriteKind, FileWriteOutput};
-
-    const REPLACED: &str = "the content a write replaced";
-
-    fn write_output(previous: Option<String>) -> FileWriteOutput {
-        FileWriteOutput {
-            kind: FileWriteKind::Write,
-            path: "/root/notes.txt".into(),
-            relative_path: "notes.txt".into(),
-            existed: true,
-            applied: true,
-            diff: FileDiff {
-                file: "/root/notes.txt".into(),
-                relative_path: "notes.txt".into(),
-                patch: String::new(),
-                additions: 0,
-                deletions: 0,
-                truncated: false,
-            },
-            previous,
-        }
-    }
-
-    /// The remote host charges a prepared write for what it holds, so a carried
-    /// old side that went unreported would be retained for free.
-    #[test]
-    fn a_carried_old_side_is_charged_to_the_bytes_a_write_retains() {
-        let carried = write_output(Some(REPLACED.to_owned()));
-        let bare = write_output(None);
-
-        assert_eq!(
-            carried.retained_bytes() - bare.retained_bytes(),
-            REPLACED.len()
-        );
-    }
 }

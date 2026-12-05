@@ -32,8 +32,6 @@ const PREPARED_DIRECTORY_REQUIRED: &str = "Directory listing requires a prepared
 // This is a protocol compatibility bound, not a deployment tuning default.
 pub(crate) const MCP_RAW_RESULT_CEILING_BYTES: usize = 64_000;
 const TRANSPORT_FRAME_DELIMITER_BYTES: usize = 1;
-#[cfg(feature = "index")]
-const INDEX_TRUNCATED: &str = "[truncated]";
 
 #[derive(Serialize)]
 struct McpResponse<'a> {
@@ -61,7 +59,6 @@ struct SerializedTextContent<'a> {
 #[derive(Clone, Debug)]
 pub struct FileToolGroup {
     pub(crate) core: Arc<FilesystemCore>,
-    pub(crate) workspace: Arc<crate::workspace::WorkspaceState>,
 }
 
 impl FileToolGroup {
@@ -72,7 +69,6 @@ impl FileToolGroup {
     ) -> Result<Self, FilesystemError> {
         Ok(Self {
             core: Arc::new(FilesystemCore::create(root.as_ref(), allow_write, limits).await?),
-            workspace: Arc::new(crate::workspace::WorkspaceState::default()),
         })
     }
 
@@ -96,7 +92,6 @@ impl FileToolGroup {
             core: Arc::new(
                 FilesystemCore::create_unconfined(base_cwd.as_ref(), allow_write, limits).await?,
             ),
-            workspace: Arc::new(crate::workspace::WorkspaceState::default()),
         })
     }
 
@@ -892,210 +887,12 @@ async fn inspect_existing(
     })
 }
 
-/// A search result whose returned rows can be shortened to fit the protocol
-/// result ceiling.
-///
-/// `max_search_results` is a coarse count bound; a single grep row can carry a
-/// full `max_line_length` line, so the byte ceiling is the binding constraint
-/// for wide results and must be enforced rather than assumed.
-pub(crate) trait BoundedSearchResult: Serialize + ModelText + Clone {
-    fn returned_len(&self) -> usize;
-    fn retain_prefix(&mut self, retained: usize);
-}
-
-impl BoundedSearchResult for FileGlobOutput {
-    fn returned_len(&self) -> usize {
-        self.files.len()
-    }
-
-    fn retain_prefix(&mut self, retained: usize) {
-        self.files.truncate(retained);
-        self.count = self.files.len();
-        self.truncated = true;
-    }
-}
-
-impl BoundedSearchResult for FileGrepOutput {
-    fn returned_len(&self) -> usize {
-        self.rows.len()
-    }
-
-    fn retain_prefix(&mut self, retained: usize) {
-        self.rows.truncate(retained);
-        self.matches = self.rows.len();
-        self.truncated = true;
-    }
-}
-
-fn fit_search_result<T: BoundedSearchResult>(output: T) -> Result<T, serde_json::Error> {
-    if mcp_response_size(&output)? <= MCP_RAW_RESULT_CEILING_BYTES {
-        return Ok(output);
-    }
-    // Binary search the largest retained prefix that fits. Dropping rows keeps
-    // the result usable and honestly marked instead of failing the call.
-    let mut lower = 0usize;
-    let mut upper = output.returned_len();
-    while lower < upper {
-        let candidate = lower + (upper - lower).div_ceil(2);
-        let mut probe = output.clone();
-        probe.retain_prefix(candidate);
-        if mcp_response_size(&probe)? <= MCP_RAW_RESULT_CEILING_BYTES {
-            lower = candidate;
-        } else {
-            upper = candidate - 1;
-        }
-    }
-    let mut fitted = output;
-    fitted.retain_prefix(lower);
-    Ok(fitted)
-}
-
-pub fn fit_glob_output(output: FileGlobOutput) -> Result<FileGlobOutput, serde_json::Error> {
-    fit_search_result(output)
-}
-
-pub fn fit_grep_output(output: FileGrepOutput) -> Result<FileGrepOutput, serde_json::Error> {
-    fit_search_result(output)
-}
-
-#[cfg(feature = "index")]
-pub fn fit_index_output(output: IndexOutput) -> Result<IndexOutput, serde_json::Error> {
-    if index_response_size(&output)? <= MCP_RAW_RESULT_CEILING_BYTES {
-        return Ok(output);
-    }
-
-    let retained = index_payload_len(&output);
-    let mut template = output;
-    if index_response_size(&index_prefix(&template, 0))? > MCP_RAW_RESULT_CEILING_BYTES {
-        truncate_index_paths(&mut template);
-    }
-    if index_response_size(&index_prefix(&template, 0))? > MCP_RAW_RESULT_CEILING_BYTES
-        && let IndexOutput::File { language, .. } = &mut template
-    {
-        *language = INDEX_TRUNCATED.to_owned();
-    }
-
-    let mut lower = 0usize;
-    let mut upper = retained;
-    while lower < upper {
-        let candidate = lower + (upper - lower).div_ceil(2);
-        if index_response_size(&index_prefix(&template, candidate))? <= MCP_RAW_RESULT_CEILING_BYTES
-        {
-            lower = candidate;
-        } else {
-            upper = candidate - 1;
-        }
-    }
-    let fitted = index_prefix(&template, lower);
-    debug_assert!(index_response_size(&fitted)? <= MCP_RAW_RESULT_CEILING_BYTES);
-    Ok(fitted)
-}
-
-#[cfg(feature = "index")]
-fn index_response_size(output: &IndexOutput) -> Result<usize, serde_json::Error> {
-    let structured = serde_json::to_value(output)?;
-    mcp_response_size_from_parts(&structured, output.model_text())
-}
-
-#[cfg(feature = "index")]
-fn index_payload_len(output: &IndexOutput) -> usize {
-    match output {
-        IndexOutput::File { lines, .. } => lines.len().saturating_sub(usize::from(
-            lines
-                .last()
-                .is_some_and(|line| line.text == INDEX_TRUNCATED),
-        )),
-        IndexOutput::Directory { entries, .. } => entries.len(),
-    }
-}
-
-#[cfg(feature = "index")]
-fn index_prefix(output: &IndexOutput, retained: usize) -> IndexOutput {
-    let mut output = output.clone();
-    match &mut output {
-        IndexOutput::File {
-            skeleton,
-            lines,
-            truncated,
-            ..
-        } => {
-            let available = lines.len().saturating_sub(usize::from(
-                lines
-                    .last()
-                    .is_some_and(|line| line.text == INDEX_TRUNCATED),
-            ));
-            lines.truncate(retained.min(available));
-            lines.push(crate::IndexOutputLine {
-                output_line: lines.len() + 1,
-                text: INDEX_TRUNCATED.to_owned(),
-                semantic: crate::IndexLineSemantic::Dimmed,
-                body: None,
-                source_range: None,
-            });
-            for (index, line) in lines.iter_mut().enumerate() {
-                line.output_line = index + 1;
-            }
-            *skeleton = lines
-                .iter()
-                .map(|line| line.text.as_str())
-                .collect::<Vec<_>>()
-                .join("\n");
-            *truncated = true;
-        }
-        IndexOutput::Directory {
-            entries,
-            truncated,
-            listing,
-            ..
-        } => {
-            entries.truncate(retained.min(entries.len()));
-            let mut lines = entries
-                .iter()
-                .map(|entry| match entry.kind {
-                    crate::IndexDirectoryEntryKind::Directory => format!("{}/", entry.name),
-                    crate::IndexDirectoryEntryKind::File => entry.name.clone(),
-                })
-                .collect::<Vec<_>>();
-            lines.push(INDEX_TRUNCATED.to_owned());
-            *listing = lines.join("\n");
-            *truncated = true;
-        }
-    }
-    output
-}
-
-#[cfg(feature = "index")]
-fn truncate_index_paths(output: &mut IndexOutput) {
-    match output {
-        IndexOutput::File {
-            path,
-            relative_path,
-            ..
-        }
-        | IndexOutput::Directory {
-            path,
-            relative_path,
-            ..
-        } => {
-            *path = INDEX_TRUNCATED.to_owned();
-            *relative_path = INDEX_TRUNCATED.to_owned();
-        }
-    }
-}
-
 /// Bytes of the JSON-RPC response that would carry `output` as a complete tool result.
-pub fn mcp_response_size(
+pub(crate) fn mcp_response_size(
     output: &(impl Serialize + ModelText),
 ) -> Result<usize, serde_json::Error> {
     let structured = serde_json::to_value(output)?;
-    mcp_response_size_from_parts(&structured, &output.model_text())
-}
-
-fn mcp_response_size_from_parts(
-    structured: &Value,
-    text: &str,
-) -> Result<usize, serde_json::Error> {
-    Ok(serialized_mcp_response(structured, text)?
+    Ok(serialized_mcp_response(&structured, &output.model_text())?
         .len()
         .saturating_add(TRANSPORT_FRAME_DELIMITER_BYTES))
 }
@@ -1224,11 +1021,7 @@ mod tests {
 
     #[cfg(feature = "index")]
     use super::validate_index;
-    use super::{
-        MAX_SAFE_INTEGER, MCP_RAW_RESULT_CEILING_BYTES, fit_search_result, mcp_response_size,
-        serialized_mcp_response,
-    };
-    use crate::types::{FileGrepOutput, FileGrepRow};
+    use super::{MAX_SAFE_INTEGER, serialized_mcp_response};
 
     /// The size model stands in for the protocol's own serializer, so a renamed or reshaped field
     /// must fail here even when the byte count stays the same.
@@ -1249,47 +1042,6 @@ mod tests {
                 },
             })
         );
-    }
-
-    /// `max_search_results` is a count bound, but one grep row can carry a whole
-    /// `max_line_length` line. Without a byte bound a legal result already
-    /// exceeded the protocol ceiling, so the ceiling is enforced directly and
-    /// the shortened result is marked truncated rather than failing the call.
-    #[test]
-    fn wide_search_results_are_fitted_to_the_protocol_ceiling() {
-        let rows = (0..500)
-            .map(|line| FileGrepRow {
-                path: "/root/a.txt".into(),
-                relative_path: "a.txt".into(),
-                line,
-                text: "x".repeat(2_000),
-                matched: true,
-            })
-            .collect::<Vec<_>>();
-        let output = FileGrepOutput {
-            cwd: "/root".into(),
-            relative_path: ".".into(),
-            pattern: "x".into(),
-            include: None,
-            matches: rows.len(),
-            files_scanned: 1,
-            files_listed: 1,
-            rows,
-            truncated: false,
-            ignored: 0,
-            ignore_complete: true,
-            revisions: Default::default(),
-        };
-        assert!(
-            mcp_response_size(&output).expect("size") > MCP_RAW_RESULT_CEILING_BYTES,
-            "the unbounded result must exceed the ceiling for this test to mean anything"
-        );
-
-        let fitted = fit_search_result(output).expect("fitted result");
-        assert!(mcp_response_size(&fitted).expect("size") <= MCP_RAW_RESULT_CEILING_BYTES);
-        assert!(fitted.truncated);
-        assert!(!fitted.rows.is_empty(), "a usable prefix must survive");
-        assert_eq!(fitted.matches, fitted.rows.len());
     }
 
     #[cfg(feature = "index")]

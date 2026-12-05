@@ -21,11 +21,16 @@ first match in rule-name order.
 ## Authoring a rule
 
 Write a rule against output captured from the real tool, never from a remembered format. The harness
-in `evals/` builds a container with the relevant tools installed, runs sample projects through the
-actual server, and reports the reduction and whether any command was made larger:
+in `evals/` builds a container with the relevant tools installed and sample projects to run them on.
+The `filter_eval` example runs each sample command through the shell tool with and without
+filtering, inside that container, and reports the reduction, whether any command grew, and whether a
+case that must keep its output was shortened:
 
 ```bash
 docker build -t workcell-eval:local crates/output-filter/evals
+cargo build --release -p workcell-mcp-shell --example filter_eval
+docker run --rm -v "$PWD/../target/release/examples/filter_eval:/usr/local/bin/filter-eval:ro" \
+    workcell-eval:local filter-eval
 ```
 
 Every rule must ship inline `[[tests.<name>]]` expectations covering what it strips, that diagnostics

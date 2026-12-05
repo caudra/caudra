@@ -32,7 +32,6 @@ const BASH_ARGUMENTS: [&str; 3] = ["--noprofile", "--norc", "-c"];
 #[cfg(unix)]
 const DEFAULT_BASH_EXECUTABLES: &[&str] = &["/bin/bash", "/usr/bin/bash"];
 const MAX_LAUNCHER_PATH_BYTES: usize = 4096;
-const ARC_COUNTER_BYTES: usize = 2 * size_of::<usize>();
 #[cfg(unix)]
 const EXECUTABLE_MODE: u32 = 0o111;
 
@@ -190,17 +189,6 @@ impl ShellLauncher {
             logical_pwd_matches_initial: true,
         })
     }
-}
-
-pub(crate) fn retained_launcher_bytes(launcher: &SharedShellLauncher) -> usize {
-    size_of::<Result<ShellLauncher, ShellLauncherError>>()
-        .saturating_add(ARC_COUNTER_BYTES)
-        .saturating_add(
-            launcher
-                .as_ref()
-                .as_ref()
-                .map_or(0, |launcher| launcher.executable.capacity()),
-        )
 }
 
 #[cfg(unix)]

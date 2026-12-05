@@ -295,7 +295,7 @@ jobs:
       - uses: ./.github/actions/js-guest
       - uses: ./.github/actions/syntax-guest
       - uses: ./.github/actions/web-ui
-      - run: make check build workcell-build ARGS=--locked
+      - run: make check build ARGS=--locked
       - name: Keep the debug binaries for the browser specs
         run: |
           cargo build --locked -p caudra-relay --example e2e-relay

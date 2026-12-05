@@ -61,13 +61,6 @@ pub struct PreparedFileRead {
 
 impl PreparedFileRead {
     prepared_resource_accessors!();
-
-    #[must_use]
-    pub fn retained_bytes(&self) -> usize {
-        size_of::<Self>()
-            .saturating_add(self.resource().retained_bytes())
-            .saturating_add(self.relative_paths[0].capacity())
-    }
 }
 
 /// A validated file glob bound to one canonical traversal root and compiled pattern.
@@ -81,15 +74,6 @@ pub struct PreparedFileGlob {
 
 impl PreparedFileGlob {
     prepared_resource_accessors!();
-
-    #[must_use]
-    pub fn retained_bytes(&self) -> usize {
-        size_of::<Self>()
-            .saturating_add(self.resource().retained_bytes())
-            .saturating_add(self.relative_paths[0].capacity())
-            .saturating_add(self.pattern.capacity())
-            .saturating_add(self.matcher.retained_bytes())
-    }
 }
 
 /// A validated file grep bound to one canonical scope and compiled filters.
@@ -108,23 +92,6 @@ pub struct PreparedFileGrep {
 
 impl PreparedFileGrep {
     prepared_resource_accessors!();
-
-    #[must_use]
-    pub fn retained_bytes(&self) -> usize {
-        const REGEX_ENGINE_RETAINED_BYTES: usize = 10 * 1_024 * 1_024;
-
-        size_of::<Self>()
-            .saturating_add(self.resource().retained_bytes())
-            .saturating_add(self.relative_paths[0].capacity())
-            .saturating_add(self.pattern.capacity())
-            .saturating_add(self.include.as_ref().map_or(0, String::capacity))
-            .saturating_add(REGEX_ENGINE_RETAINED_BYTES)
-            .saturating_add(
-                self.include_matcher
-                    .as_ref()
-                    .map_or(0, GlobMatcher::retained_bytes),
-            )
-    }
 }
 
 /// A fully planned file write that has not been published.
@@ -144,15 +111,6 @@ impl PreparedFileWrite {
     pub fn preview(&self) -> &FileWriteOutput {
         &self.preview
     }
-
-    #[must_use]
-    pub fn retained_bytes(&self) -> usize {
-        size_of::<Self>()
-            .saturating_add(self.resource().retained_bytes())
-            .saturating_add(self.relative_paths[0].capacity())
-            .saturating_add(self.content.capacity())
-            .saturating_add(self.preview.retained_bytes())
-    }
 }
 
 /// A fully planned exact edit that has not been published.
@@ -171,15 +129,6 @@ impl PreparedFileEdit {
     #[must_use]
     pub fn preview(&self) -> &FileEditOutput {
         &self.preview
-    }
-
-    #[must_use]
-    pub fn retained_bytes(&self) -> usize {
-        size_of::<Self>()
-            .saturating_add(self.resource().retained_bytes())
-            .saturating_add(self.relative_paths[0].capacity())
-            .saturating_add(self.content.capacity())
-            .saturating_add(self.preview.retained_bytes())
     }
 }
 
@@ -208,8 +157,7 @@ impl PreparedFilePatch {
         &self.relative_paths
     }
 
-    #[must_use]
-    pub fn retained_bytes(&self) -> usize {
+    pub(crate) fn retained_bytes(&self) -> usize {
         size_of::<Self>()
             .saturating_add(
                 self.changes
@@ -260,11 +208,4 @@ pub struct PreparedFileIndex {
 #[cfg(feature = "index")]
 impl PreparedFileIndex {
     prepared_resource_accessors!();
-
-    #[must_use]
-    pub fn retained_bytes(&self) -> usize {
-        size_of::<Self>()
-            .saturating_add(self.resource().retained_bytes())
-            .saturating_add(self.relative_paths[0].capacity())
-    }
 }

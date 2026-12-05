@@ -5007,7 +5007,7 @@ mod tests {
     const ENVIRONMENT_SUMMARY: &str = "bash · container sandbox · not root";
     const ENVIRONMENT_TEXT: &str = "ubuntu 24.04 · linux/x86_64\n\
          bash · container sandbox · not root\n\
-         runtime: workcell-mcp 0.1.0\n\
+         runtime: workcell 0.1.0\n\
          commands: bash 5.2.21, kubectl (no version)\n\
          missing: zsh";
 
@@ -5020,7 +5020,7 @@ mod tests {
             summary: ENVIRONMENT_SUMMARY.into(),
             facts: vec![EnvironmentFact {
                 label: "runtime".into(),
-                value: "workcell-mcp 0.1.0".into(),
+                value: "workcell 0.1.0".into(),
             }],
             commands: vec![
                 EnvironmentCommand {

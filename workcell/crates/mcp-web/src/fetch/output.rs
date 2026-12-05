@@ -29,7 +29,7 @@ pub struct TruncatedText {
 /// describes a read limit that already cut the source, such as "the first 5 MiB
 /// of the response".
 ///
-/// Every MCP text block is independently line- and byte-bounded after
+/// Every model-facing text block is independently line- and byte-bounded after
 /// extraction, and the notice counts inside both bounds. Structured summaries
 /// remain bounded by the response cap.
 pub fn truncate_model_output(output: &str, source_cut: Option<&str>) -> TruncatedText {

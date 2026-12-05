@@ -1,0 +1,58 @@
+{
+  "fixtureVersion": 1,
+  "caseID": "filesystem.glob.recursive-markdown",
+  "tool": "file_glob",
+  "input": {
+    "pattern": "**/*.md"
+  },
+  "setup": {
+    "files": [
+      {
+        "path": "docs/guide.md",
+        "asset": "assets/guide.md"
+      },
+      {
+        "path": "notes.txt",
+        "asset": "assets/notes.txt"
+      }
+    ]
+  },
+  "expected": {
+    "contentText": "docs/guide.md",
+    "structuredContent": {
+      "cwd": "{{ROOT}}",
+      "relativePath": ".",
+      "pattern": "**/*.md",
+      "files": [
+        {
+          "path": "{{ROOT}}/docs/guide.md",
+          "relativePath": "docs/guide.md",
+          "sizeBytes": 8,
+          "lineCount": 2
+        }
+      ],
+      "count": 1,
+      "total": 1,
+      "scanComplete": true,
+      "truncated": false
+    },
+    "postFilesystem": [
+      {
+        "path": "docs/guide.md",
+        "asset": "assets/guide.md"
+      },
+      {
+        "path": "notes.txt",
+        "asset": "assets/notes.txt"
+      }
+    ]
+  },
+  "normalization": {
+    "replacements": [
+      {
+        "placeholder": "{{ROOT}}",
+        "source": "configured canonical filesystem root"
+      }
+    ]
+  }
+}

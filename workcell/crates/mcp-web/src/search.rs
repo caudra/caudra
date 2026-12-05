@@ -59,7 +59,7 @@ pub(crate) async fn execute(
             return Ok(output::error(
                 Some(*backend),
                 query,
-                "Websearch is disabled by the server configuration.",
+                "Websearch is disabled by configuration.",
             ));
         }
         ConfigurationState::Ready(_) | ConfigurationState::Combined { .. } => {}

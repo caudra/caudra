@@ -1,10 +1,8 @@
 # workcell-mcp-files
 
 `workcell-mcp-files` implements the six base filesystem tools and the optional `index` tool. It owns
-filesystem behavior, the protocol-neutral tool specs, structured results, bounded previews, and the
-fitting of search and index results to the MCP result ceiling. It does not own transport, process
-configuration, host permission decisions, or the MCP adapter, which lives in `workcell-mcp`
-(`src/adapters/files.rs`).
+filesystem behavior, the protocol-neutral tool specs, structured results, and bounded previews. It
+does not own registration or permission decisions, which belong to the host that embeds it.
 
 ## Public API
 
@@ -132,12 +130,6 @@ draw the write as a diff rather than as a wall of new text. It is the one field 
 rather than by the request, so `maxPreviousBytes` bounds it separately and a file above that bound
 reports no `previous` at all, leaving the caller the patch it already had.
 
-## Compatibility
-
-Shared fixtures under `fixtures/mcp-conformance` define deterministic catalog, model-text, structured
-output, and post-filesystem expectations. The deliberate exception is Rust grep's linear-time subset,
-which is disclosed in the catalog and tested independently from the legacy JavaScript-regex wording.
-
 ## Verification
 
 ```bash
@@ -145,6 +137,3 @@ cargo fmt --all --check
 cargo clippy -p workcell-mcp-files --all-targets -- -D warnings
 cargo test -p workcell-mcp-files
 ```
-
-The catalog, dispatch, and conformance fixture tests run against the MCP adapter, so they live in
-`workcell-mcp`: `cargo test -p workcell-mcp --test adapters`.

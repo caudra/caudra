@@ -18,11 +18,12 @@ use std::{
         ffi::{OsStrExt, OsStringExt},
         fs::PermissionsExt,
     },
-    sync::Arc,
 };
 use std::{
     fs::{File, Metadata},
     io::{self, Read},
+    path::Path,
+    sync::Arc,
 };
 
 #[cfg(unix)]
@@ -33,6 +34,7 @@ use rustix::{
     },
     io::Errno,
 };
+use tokio::sync::OwnedMutexGuard;
 use tokio_util::sync::CancellationToken;
 #[cfg(unix)]
 use uuid::Uuid;
@@ -40,16 +42,14 @@ use uuid::Uuid;
 use workcell_host_contract::MAX_SNAPSHOT_DEPTH;
 use workcell_host_contract::{SnapshotSkipReason, WorkspacePath};
 
-use crate::{WorkspaceSnapshotAccess, WorkspaceSnapshotScope};
+use crate::{FileToolGroup, FilesystemError, operations::FilesystemCore};
 #[cfg(unix)]
 use crate::{
-    binary::{
-        DIRECTORY_FLAGS, PublicationTemporary, open_child, open_metadata, open_root,
-        reject_repository, reopen_regular,
+    descriptor::{
+        DIRECTORY_FLAGS, PublicationTemporary, may_hold_repository, open_child, open_metadata,
+        open_root, reopen_regular,
     },
     gitignore::{IgnoreBudget, IgnoreScope, IgnoreScratch, admit_scope},
-    operations::FilesystemCore,
-    workspace::directory_revision_from_metadata,
 };
 
 #[cfg(unix)]
@@ -229,7 +229,42 @@ impl Iterator for SnapshotTreeWalk {
     }
 }
 
+/// What a snapshot engine needs of a [`FileToolGroup`]: its root, its write permission, its
+/// mutation lock, and the descriptor-relative tree operations below.
+#[derive(Clone, Debug)]
+pub struct WorkspaceSnapshotAccess {
+    core: Arc<FilesystemCore>,
+}
+
+impl FileToolGroup {
+    #[must_use]
+    pub fn workspace_snapshot_access(&self) -> WorkspaceSnapshotAccess {
+        WorkspaceSnapshotAccess {
+            core: self.core.clone(),
+        }
+    }
+}
+
 impl WorkspaceSnapshotAccess {
+    #[must_use]
+    pub fn root(&self) -> &Path {
+        self.core.root()
+    }
+
+    #[must_use]
+    pub fn allow_write(&self) -> bool {
+        self.core.allow_write
+    }
+
+    pub async fn mutation_guard(&self) -> Result<OwnedMutexGuard<()>, FilesystemError> {
+        self.core.require_write()?;
+        Ok(self.core.mutation.clone().lock_owned().await)
+    }
+
+    pub async fn capture_guard(&self) -> OwnedMutexGuard<()> {
+        self.core.mutation.clone().lock_owned().await
+    }
+
     /// Walks `scope`, a root-relative directory. Protected paths, `exclusions` (root-relative
     /// prefixes) and ignored paths are left out silently; everything else is yielded, if only as a
     /// skip with its reason. A scope that is ignored, or beneath a directory its own repository
@@ -242,38 +277,8 @@ impl WorkspaceSnapshotAccess {
         limits: SnapshotTreeLimits,
         token: CancellationToken,
     ) -> Result<SnapshotTreeWalk, SnapshotTreeError> {
-        WalkState::open(self.core.clone(), scope, exclusions, limits, token, None)
+        WalkState::open(self.core.clone(), scope, exclusions, limits, token)
             .map(|state| SnapshotTreeWalk { state })
-    }
-
-    #[cfg(unix)]
-    pub fn walk_tree_bound(
-        &self,
-        scope: &WorkspaceSnapshotScope,
-        exclusions: Vec<String>,
-        limits: SnapshotTreeLimits,
-        token: CancellationToken,
-    ) -> Result<SnapshotTreeWalk, SnapshotTreeError> {
-        WalkState::open(
-            self.core.clone(),
-            scope.path(),
-            exclusions,
-            limits,
-            token,
-            Some(scope),
-        )
-        .map(|state| SnapshotTreeWalk { state })
-    }
-
-    #[cfg(not(unix))]
-    pub fn walk_tree_bound(
-        &self,
-        _scope: &WorkspaceSnapshotScope,
-        _exclusions: Vec<String>,
-        _limits: SnapshotTreeLimits,
-        _token: CancellationToken,
-    ) -> Result<SnapshotTreeWalk, SnapshotTreeError> {
-        Err(SnapshotTreeError::Unsupported)
     }
 
     /// The entry at `path` without following it, or where an ancestor blocks reaching it.
@@ -338,7 +343,7 @@ impl WorkspaceSnapshotAccess {
         }
         staged
             .remove()
-            .map_err(io::Error::other)
+            .map_err(io::Error::from)
             .and_then(|()| parent.sync_all())
             .map_err(SnapshotTreeError::Unsettled)
     }
@@ -421,7 +426,6 @@ impl WalkState {
         exclusions: Vec<String>,
         limits: SnapshotTreeLimits,
         token: CancellationToken,
-        expected: Option<&WorkspaceSnapshotScope>,
     ) -> Result<Self, SnapshotTreeError> {
         let mut directory =
             open_root(core.root()).map_err(|_| SnapshotTreeError::ScopeUnavailable)?;
@@ -476,22 +480,9 @@ impl WalkState {
                     &mut state.scratch,
                 )?;
             // An inner repository answers to its own rules only, as it does to git.
-            if reject_repository(&directory).is_err() {
+            if may_hold_repository(&directory) {
                 rules = None;
                 ignored_scope = false;
-            }
-        }
-        if let Some(expected) = expected {
-            let path = if scope == "." {
-                state.core.root().to_path_buf()
-            } else {
-                state.core.root().join(scope)
-            };
-            let metadata = directory.metadata()?;
-            let revision = directory_revision_from_metadata(&path, &metadata)
-                .map_err(|_| SnapshotTreeError::Changed)?;
-            if revision != expected.revision {
-                return Err(SnapshotTreeError::Changed);
             }
         }
         // Git ignores everything beneath an ignored directory, wherever a walk starts.
@@ -604,7 +595,7 @@ impl WalkState {
             Err(Errno::XDEV) => return Ok(Some(skipped(relative, SnapshotSkipReason::Mount))),
             Err(_) => return Ok(Some(skipped(relative, SnapshotSkipReason::Unreadable))),
         };
-        if reject_repository(&directory).is_err() {
+        if may_hold_repository(&directory) {
             return Ok(Some(skipped(
                 relative,
                 SnapshotSkipReason::NestedRepository,

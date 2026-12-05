@@ -1,5 +1,5 @@
 //! Cost of [`parse_bash`] and of preparing a shell call through [`ShellToolGroup::prepare`], which
-//! parses and applies the permission policy, over a corpus of NUL-separated commands. Run it in
+//! parses and applies the restricted permission policy, over a corpus of NUL-separated commands. Run it in
 //! release: `cargo run --release -p workcell-mcp-shell --example bash_bench -- <mode> <corpus>`.
 //!
 //! - `steady <corpus> <rounds>`: per-call percentiles of both, after one unmeasured round.
@@ -15,18 +15,11 @@ use std::{
 };
 
 use tokio::runtime::{Builder, Runtime};
-use workcell_mcp_shell::{ShellInput, ShellPermissionPolicy, ShellToolGroup, bash::parse_bash};
+use workcell_mcp_shell::{ShellInput, ShellToolGroup, bash::parse_bash};
 use workcell_syntax_runtime::SyntaxRuntime;
 
 const PERCENTILES: [usize; 3] = [50, 95, 99];
 const PERCENT: usize = 100;
-const POLICY: &str = r#"
-version = 1
-default = "deny"
-allow = ["cargo *", "git *", "make *", "rg *", "grep *", "ls *", "cat *", "head *", "tail *",
-  "wc *", "sed *", "find *", "echo *", "python3 *", "jq *", "awk *", "sort *", "uniq *"]
-deny = ["rm *", "sudo *", "curl *"]
-"#;
 const USAGE: &str =
     "usage: bash_bench steady|cold-parse|cold-loaded|cold-prepare|outcomes <corpus> [rounds]";
 
@@ -39,9 +32,8 @@ fn corpus(path: &str) -> Vec<String> {
 }
 
 fn group(runtime: &Runtime, root: &Path) -> ShellToolGroup {
-    let policy = ShellPermissionPolicy::from_toml(POLICY, false).expect("the policy is valid");
     runtime
-        .block_on(ShellToolGroup::with_policy(root, policy))
+        .block_on(ShellToolGroup::new(root))
         .expect("the shell tool group opens")
 }
 

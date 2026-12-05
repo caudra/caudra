@@ -401,11 +401,8 @@ impl LocalChanges {
 #[async_trait]
 impl WorkspaceChangeService for LocalChanges {
     async fn begin(&self, request: &RecordRequest) -> Result<RecordTicket, WorkspaceError> {
-        let request = wire::record_request(
-            request,
-            &WorkspacePath::root(),
-            &SnapshotManager::capability().limits,
-        )?;
+        let request =
+            wire::record_request(request, &WorkspacePath::root(), &SnapshotManager::limits())?;
         let ticket = self
             .run(|engine, token| async move { engine.begin_record(request, &token).await })
             .await?;
@@ -1679,7 +1676,7 @@ mod tests {
     #[test_case(SnapshotError::Cancelled, OperationPhase::Indeterminate ; "an_interrupted_cleanup")]
     #[test_case(SnapshotError::OperationFailed, OperationPhase::Indeterminate ; "a_cleanup_failing_midway")]
     #[test_case(SnapshotError::Busy, OperationPhase::Failed ; "a_refused_cleanup")]
-    fn a_failed_cleanup_settles_as_a_remote_host_settles_it(
+    fn a_failed_cleanup_settles_by_what_it_may_have_done(
         error: SnapshotError,
         expected: OperationPhase,
     ) {

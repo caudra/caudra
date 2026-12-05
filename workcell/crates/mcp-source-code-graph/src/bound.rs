@@ -3,11 +3,10 @@
 //! Shortening keeps a result usable and honestly marked. Failing the call instead would spend the
 //! whole crawl and then return nothing.
 //!
-//! The ceiling is a property of the transport and the consumer rather than of any one tool, so it
-//! lives here rather than in the MCP adapter: a native host embedding this crate has the same
-//! consumer and needs the same bound. Size is measured against a full JSON-RPC envelope, which
-//! overstates a native host's framing by a constant. That is the safe direction to be wrong in, and
-//! it keeps one number rather than one per host.
+//! The ceiling is a property of the consumer rather than of any one tool, so every host shares it.
+//! Size is measured against a JSON-RPC-shaped envelope that holds both renderings and a line
+//! delimiter, which overstates a host's own framing by a constant. That is the safe direction to be
+//! wrong in, and it keeps one number rather than one per host.
 
 use serde::Serialize;
 use serde_json::Value;
@@ -21,7 +20,7 @@ use crate::{
 ///
 /// Matches the filesystem group's ceiling.
 pub const RAW_RESULT_CEILING_BYTES: usize = 64_000;
-/// Newline framing added by the stdio transport.
+/// The line delimiter a line-framed host adds after each result.
 const TRANSPORT_FRAME_DELIMITER_BYTES: usize = 1;
 /// The largest JSON-RPC id worth budgeting for. Conservative against incrementing integer ids.
 const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
@@ -56,8 +55,9 @@ impl Shrinkable for SourceCodeRefsOutput {
 
 /// Shortens `output` until the whole response envelope fits the ceiling.
 ///
-/// Measured against the serialized envelope, not the payload, because the ceiling is a transport
-/// property: a payload that fits and an envelope that does not is still a call that fails.
+/// Measured against the serialized envelope, not the payload, because a host carries the structured
+/// output and the model text together: a payload that fits inside an envelope that does not is
+/// still a result over the ceiling.
 #[must_use]
 pub fn fit<T: Serialize + ModelText + Clone + Shrinkable>(output: T) -> T {
     if response_size(&output).is_ok_and(|size| size <= RAW_RESULT_CEILING_BYTES) {

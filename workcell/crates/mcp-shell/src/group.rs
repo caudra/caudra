@@ -15,8 +15,8 @@ use crate::{
     },
     progress::{ProgressPump, ShellProgressSink, receive_failure},
     types::{
-        DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS, PreparedShell, ShellCommandAnalysis, ShellExecution,
-        ShellFilterInfo, ShellInput, ShellOutput, ShellStream,
+        PreparedShell, ShellCommandAnalysis, ShellExecution, ShellFilterInfo, ShellInput,
+        ShellOutput, ShellStream,
     },
     workdir,
 };
@@ -30,7 +30,6 @@ use std::{
 };
 use tokio::sync::{Semaphore, mpsc};
 use tokio_util::sync::CancellationToken;
-use workcell_host_contract::DirectExecOptions;
 use workcell_output_filter::{Rule as FilterRule, collapse_progress_lines, strip_escape_sequences};
 use workcell_tool_contract::shell_env::command_environment;
 
@@ -112,22 +111,14 @@ impl ShellToolGroup {
     ///
     /// Absolute and outside-the-base workdirs are accepted, so the host is responsible for
     /// authorizing the prepared workdir and scopes. Permission policy stays fail-closed at
-    /// [`ShellPermissionPolicy::restricted`]; use [`Self::with_policy_unconfined`] to supply the
-    /// host's own policy.
+    /// [`ShellPermissionPolicy::restricted`].
     pub async fn new_unconfined(base_cwd: impl AsRef<Path>) -> Result<Self, ShellBuildError> {
-        Self::with_policy_unconfined(base_cwd, ShellPermissionPolicy::restricted()).await
-    }
-
-    /// Host-managed workdir resolution combined with a host-supplied permission policy.
-    ///
-    /// Relaxing workdir confinement and choosing a policy are separate decisions; this is the
-    /// constructor for hosts that own both. Deny rules still reject a request before any command
-    /// runs, exactly as in the confined server.
-    pub async fn with_policy_unconfined(
-        base_cwd: impl AsRef<Path>,
-        policy: ShellPermissionPolicy,
-    ) -> Result<Self, ShellBuildError> {
-        Self::build(base_cwd.as_ref(), policy, false).await
+        Self::build(
+            base_cwd.as_ref(),
+            ShellPermissionPolicy::restricted(),
+            false,
+        )
+        .await
     }
 
     async fn build(
@@ -188,11 +179,6 @@ impl ShellToolGroup {
         self
     }
 
-    #[must_use]
-    pub fn policy_summary(&self) -> crate::ShellPermissionPolicySummary {
-        self.policy.summary()
-    }
-
     pub fn authorize_prepared(&self, prepared: &PreparedShell) -> Result<(), String> {
         prepared.policy_decision().result()
     }
@@ -203,24 +189,6 @@ impl ShellToolGroup {
         let timeout_ms = input.timeout_ms().map_err(ShellPreparationError::Invalid)?;
         self.bind(input.command, timeout_ms, input.workdir.as_deref())
             .await
-    }
-
-    /// Prepares a non-interactive host operation through the same immutable shell policy as the
-    /// ordinary model-facing shell tool.
-    pub async fn prepare_direct(
-        &self,
-        options: DirectExecOptions,
-        relative_workdir: String,
-    ) -> Result<PreparedShell, String> {
-        let command = options.command.as_str().to_owned();
-        validate_command(&command)?;
-        let timeout_ms = direct_timeout_ms(options.timeout_ms)?;
-        let prepared = self
-            .bind(command, timeout_ms, Some(&relative_workdir))
-            .await
-            .map_err(|error| error.to_string())?;
-        self.authorize_prepared(&prepared)?;
-        Ok(prepared)
     }
 
     async fn bind(
@@ -549,18 +517,6 @@ fn validate_command(command: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// The rule `ShellInput::timeout_ms` applies, zero included, read in the milliseconds the host
-/// contract counts in.
-fn direct_timeout_ms(requested: Option<u64>) -> Result<u64, String> {
-    match requested {
-        None => Ok(DEFAULT_TIMEOUT_MS),
-        Some(requested @ 1..=MAX_TIMEOUT_MS) => Ok(requested),
-        Some(requested) => Err(format!(
-            "Invalid arguments: timeout is {requested} milliseconds; it must be between 1 and {MAX_TIMEOUT_MS}. Omit it for the {DEFAULT_TIMEOUT_MS} millisecond default"
-        )),
-    }
-}
-
 async fn wait_for_pipe_deadline(deadline: Option<tokio::time::Instant>) {
     if let Some(deadline) = deadline {
         tokio::time::sleep_until(deadline).await
@@ -568,6 +524,7 @@ async fn wait_for_pipe_deadline(deadline: Option<tokio::time::Instant>) {
         std::future::pending().await
     }
 }
+
 /// Caps a filtered rendering at the same budget the unfiltered one uses.
 ///
 /// A rule reduces output but does not guarantee a bound, so the rendering is
@@ -716,7 +673,10 @@ impl PreparedShell {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{DEFAULT_TIMEOUT_SECS, MAX_TIMEOUT_SECS, MILLIS_PER_SECOND};
+    use crate::types::{
+        DEFAULT_TIMEOUT_MS, DEFAULT_TIMEOUT_SECS, MAX_TIMEOUT_MS, MAX_TIMEOUT_SECS,
+        MILLIS_PER_SECOND,
+    };
     use std::sync::Mutex;
 
     #[derive(Default)]
@@ -966,7 +926,6 @@ mod tests {
         assert_eq!(prepared.analysis().scopes[0].permission, "printf *");
         assert!(!prepared.policy_decision().is_allowed());
         assert!(prepared.policy_decision().denial_reason().is_some());
-        assert!(prepared.retained_bytes() >= prepared.command().len());
         assert!(!marker.exists());
     }
 
@@ -1070,25 +1029,6 @@ mod tests {
                 "{error}"
             );
         }
-    }
-
-    #[tokio::test]
-    async fn a_direct_host_operation_refuses_zero_too() {
-        let root = tempfile::tempdir().unwrap();
-        let group = ShellToolGroup::with_policy(root.path(), ShellPermissionPolicy::yolo())
-            .await
-            .unwrap();
-        let error = group
-            .prepare_direct(
-                DirectExecOptions {
-                    command: workcell_host_contract::CommandText::new("printf direct").unwrap(),
-                    timeout_ms: Some(0),
-                },
-                ".".to_owned(),
-            )
-            .await
-            .unwrap_err();
-        assert!(error.contains("timeout is 0 milliseconds"), "{error}");
     }
 
     #[tokio::test]
@@ -1278,7 +1218,7 @@ mod tests {
             .await
             .unwrap();
         let command = format!("yes x | head -c {}", COMBINED_OUTPUT_BYTES + 1_048_576);
-        let output = run_direct(&group, &command, DEFAULT_TIMEOUT_MS).await;
+        let output = run_with_deadline(&group, &command, DEFAULT_TIMEOUT_MS).await;
 
         assert!(output.output_limit_exceeded);
         assert!(!output.timed_out);
@@ -1290,17 +1230,20 @@ mod tests {
         let group = ShellToolGroup::with_policy(root.path(), ShellPermissionPolicy::yolo())
             .await
             .unwrap();
-        assert!(run_direct(&group, "sleep 2", 10).await.timed_out);
+        assert!(run_with_deadline(&group, "sleep 2", 10).await.timed_out);
     }
 
-    /// Runs under the host's millisecond deadline, the one unit fine enough to time a command
-    /// out without slowing the suite by a second per case.
-    async fn run_direct(group: &ShellToolGroup, command: &str, timeout_ms: u64) -> ShellOutput {
-        let options = DirectExecOptions {
-            command: workcell_host_contract::CommandText::new(command).unwrap(),
-            timeout_ms: Some(timeout_ms),
-        };
-        let prepared = group.prepare_direct(options, ".".to_owned()).await.unwrap();
+    /// Binds a millisecond deadline, the one unit fine enough to time a command out without
+    /// slowing the suite by a second per case.
+    async fn run_with_deadline(
+        group: &ShellToolGroup,
+        command: &str,
+        timeout_ms: u64,
+    ) -> ShellOutput {
+        let prepared = group
+            .bind(command.to_owned(), timeout_ms, None)
+            .await
+            .unwrap();
         group
             .execute_prepared(prepared, CancellationToken::new(), None)
             .await
@@ -1320,7 +1263,7 @@ mod tests {
             "(trap '' TERM; sleep 10; printf survived > '{}') & wait",
             sentinel.display()
         );
-        assert!(run_direct(&group, &command, 20).await.timed_out);
+        assert!(run_with_deadline(&group, &command, 20).await.timed_out);
         assert!(!sentinel.exists());
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert!(!sentinel.exists());
@@ -1337,7 +1280,7 @@ mod tests {
             "exec 1>&- 2>&-; sleep 1; printf late > '{}'",
             sentinel.display()
         );
-        assert!(run_direct(&group, &command, 20).await.timed_out);
+        assert!(run_with_deadline(&group, &command, 20).await.timed_out);
         tokio::time::sleep(Duration::from_millis(1100)).await;
         assert!(!sentinel.exists());
     }
@@ -1373,7 +1316,9 @@ mod tests {
             .map(|_| {
                 let group = group.clone();
                 let command = command.clone();
-                tokio::spawn(async move { run_direct(&group, &command, COMMAND_TIMEOUT_MS).await })
+                tokio::spawn(async move {
+                    run_with_deadline(&group, &command, COMMAND_TIMEOUT_MS).await
+                })
             })
             .collect();
         let mut reader = tokio::task::spawn_blocking(move || {

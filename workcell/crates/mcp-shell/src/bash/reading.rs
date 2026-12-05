@@ -199,26 +199,6 @@ impl Reading {
         }
         self.trivia(bytes, offset, range.end, false).then_some(text)
     }
-
-    pub(super) fn retained_bytes(&self) -> usize {
-        let ranges = self
-            .comments
-            .capacity()
-            .saturating_add(self.words.capacity())
-            .saturating_add(self.operators.capacity())
-            .saturating_mul(size_of::<Range<usize>>());
-        let offsets = self
-            .continuations
-            .capacity()
-            .saturating_add(self.names.capacity())
-            .saturating_add(self.braces.capacity())
-            .saturating_mul(size_of::<usize>());
-        let heredocs = self
-            .heredocs
-            .capacity()
-            .saturating_mul(size_of::<HeredocReading>());
-        ranges.saturating_add(offsets).saturating_add(heredocs)
-    }
 }
 
 /// The variable `word` assigns, when it is an assignment: a name, an optional subscript, then
