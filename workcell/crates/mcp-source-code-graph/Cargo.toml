@@ -8,12 +8,6 @@ repository.workspace = true
 rust-version.workspace = true
 version.workspace = true
 
-[features]
-default = ["git"]
-# Repository history signals. Optional for the same reason they are optional in the engine: the map
-# is complete without them.
-git = ["workcell-source-code-graph/git"]
-
 [dependencies]
 async-trait.workspace = true
 schemars.workspace = true

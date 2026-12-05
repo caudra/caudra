@@ -1110,7 +1110,7 @@ workcell = { git = "https://github.com/caudra/caudra", branch = "main", default-
 | `web` | `WebToolGroup`, `PreparedWebsearch`, `PreparedWebfetch`, extraction and provider lowering, and `net`, the bounded HTTP client those tools share |
 | `shell` | `ShellToolGroup`, `PreparedShell`, `ShellPreparationError`, scope analysis, progress streaming, and `output_filter` |
 | `code` | `CodeToolGroup`, JavaScript execution in an embedded WebAssembly sandbox (the `code` tool) |
-| `source-code-graph` | `SourceCodeGraphToolGroup` and the two `source_code_*` tools over a confined source tree, with repository recency and churn signals through `gix` |
+| `source-code-graph` | `SourceCodeGraphToolGroup` and the two `source_code_*` tools over a confined source tree |
 | `environment` | `ExecutionEnvironment` inspection |
 
 `ToolSpec` carries the protocol-neutral contract: name, description, input and output schemas,

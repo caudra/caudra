@@ -32,7 +32,12 @@
 //!    token, gets a real speedup, keeps every local test green, and destroys the contract in the
 //!    same review-invisible way rule 1 describes. Reach for them anywhere else; not here.
 
-use crate::{model::NodeId, resolve::Graph};
+use std::collections::HashSet;
+
+use crate::{
+    model::{Facts, NodeId},
+    resolve::Graph,
+};
 
 /// Damping factor. The probability a random surfer follows an edge rather than teleporting.
 pub const DAMPING: f64 = 0.85;
@@ -311,14 +316,60 @@ pub fn reaching_hops(
     reached
 }
 
+/// A teleport vector seeded with every symbol defined in one of `paths`.
+///
+/// The concentration is [`SEED_CONCENTRATION`], which is below 1.0 on purpose: sending every walk
+/// home to the diff would rank the changed files against each other and discard the surrounding
+/// architecture, which is the context a diff is being read for in the first place.
+///
+/// Returns [`Teleport::Uniform`] when no path matches: seeding on an empty set would put all the
+/// mass on nothing and produce a rank vector with no relation to the request.
+#[must_use]
+pub fn teleport_for_paths(facts: &Facts, paths: &[String]) -> Teleport {
+    let changed: HashSet<&str> = paths.iter().map(String::as_str).collect();
+    let seeds: Vec<_> = facts
+        .definitions
+        .iter()
+        .filter(|definition| {
+            facts
+                .file(definition.file)
+                .is_some_and(|file| changed.contains(file.path.as_str()))
+        })
+        .map(|definition| definition.node)
+        .collect();
+
+    if seeds.is_empty() {
+        Teleport::Uniform
+    } else {
+        Teleport::Seeded(seeds)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{
         ingest::{IngestLimits, SourceInput, ingest},
-        model::Facts,
         resolve::resolve,
     };
+
+    #[test]
+    fn seeding_on_paths_with_no_symbols_falls_back_to_uniform() {
+        // Seeding an empty set puts all the mass on nothing, which yields a rank vector unrelated
+        // to the request rather than an empty one.
+        let ingested = ingest(
+            vec![SourceInput {
+                path: "src/a.rs".to_owned(),
+                source: "fn alpha() {}".to_owned(),
+            }],
+            IngestLimits::default(),
+        );
+        let teleport = teleport_for_paths(&ingested.facts, &["docs/readme.md".to_owned()]);
+        assert!(matches!(teleport, Teleport::Uniform));
+
+        let teleport = teleport_for_paths(&ingested.facts, &["src/a.rs".to_owned()]);
+        assert!(matches!(teleport, Teleport::Seeded(seeds) if seeds.len() == 1));
+    }
 
     #[test]
     fn reaching_reports_the_shortest_distance_not_the_longest() {
