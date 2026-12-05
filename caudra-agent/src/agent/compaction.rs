@@ -568,7 +568,7 @@ fn finish_compact(
         interrupted: false,
         cost: model.billed_cost(&response.usage, false),
         billing: response.billing(model),
-        account: response.account_name(),
+        account: response.credential_name(),
         context_size: Some(u32::try_from(response.usage.output).unwrap_or(u32::MAX)),
         context_window: model.context_window,
     };

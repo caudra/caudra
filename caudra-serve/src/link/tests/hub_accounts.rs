@@ -20,10 +20,10 @@ use caudra_link::control::{
 };
 use caudra_link::{HubTrust, Management};
 use caudra_providers::AgentError;
-use caudra_providers::accounts::hub::{HubCredentials, Lease};
-use caudra_providers::accounts::{
-    AccountCredential, AccountSecret, CredentialSource, PoolChange, PoolChangeError, PoolChanged,
-    QuotaWindow, WindowKind,
+use caudra_providers::credentials::hub::{HubLeases as _, Lease};
+use caudra_providers::credentials::{
+    CredentialSecret, CredentialSource, PoolChange, PoolChangeError, PoolChanged, QuotaWindow,
+    ResolvedCredential, WindowKind,
 };
 use caudra_storage::StateDir;
 use caudra_storage::auth::{KeyOrigin, OAuthTokens, ProviderCredentials};
@@ -578,7 +578,7 @@ fn a_node_restarted_with_its_hub_offline_lists_its_hub_accounts_unleased() {
 
     let assigned = restarted.assigned();
     assert_eq!(assigned.len(), 1);
-    assert_eq!(assigned[0].account, work_name());
+    assert_eq!(assigned[0].credential, work_name());
     assert!(
         restarted
             .held(&hub, SUBSCRIPTION_PROVIDER, &work_name())
@@ -889,7 +889,7 @@ fn a_nodes_list_is_bounded_by_one_control_message() {
 /// the test opens its gate.
 struct ProviderQuota {
     answer: Mutex<Result<Option<Vec<QuotaWindow>>, u16>>,
-    asked: Mutex<Vec<AccountCredential>>,
+    asked: Mutex<Vec<ResolvedCredential>>,
     gate: Mutex<Option<Receiver<()>>>,
 }
 
@@ -909,7 +909,7 @@ impl ProviderQuota {
         (source, open)
     }
 
-    fn asked(&self) -> Vec<AccountCredential> {
+    fn asked(&self) -> Vec<ResolvedCredential> {
         self.asked.lock().unwrap().clone()
     }
 }
@@ -929,7 +929,7 @@ impl AccountSource for ProviderQuota {
 
     fn read_vault_quota(
         &self,
-        credential: &AccountCredential,
+        credential: &ResolvedCredential,
     ) -> Result<Option<Vec<QuotaWindow>>, AgentError> {
         self.asked.lock().unwrap().push(credential.clone());
         if let Some(gate) = self.gate.lock().unwrap().as_ref() {
@@ -1075,7 +1075,7 @@ fn a_refresh_reads_the_hubs_own_store_and_records_no_health() {
     let renewed_from = load_credential(store, &id).unwrap().unwrap().secret;
     for secret in [credential.secret.clone(), renewed_from.into()] {
         assert!(
-            matches!(secret, AccountSecret::OAuth(tokens) if tokens.access == ACCESS),
+            matches!(secret, CredentialSecret::OAuth(tokens) if tokens.access == ACCESS),
             "not the hub's own account"
         );
     }

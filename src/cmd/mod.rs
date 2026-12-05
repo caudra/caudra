@@ -50,7 +50,7 @@ use caudra_config::config_file::{
 use caudra_config::providers::slugify;
 use caudra_config::{Config, Feature, FeatureDisabled, FeatureFlags, RawConfig};
 use caudra_lua::{PluginHost, ProjectInit, ProjectInitRun, UntrustedInit};
-use caudra_providers::accounts::{parse_account_overrides, set_process_selection};
+use caudra_providers::credentials::{parse_credential_overrides, set_process_selection};
 use caudra_storage::credentials::{CredentialSelection, ensure_legacy_auth_migrated};
 use caudra_storage::paths;
 use caudra_storage::sessions::PermissionMode;
@@ -94,7 +94,7 @@ impl HeldToExit {
 fn apply_account_overrides(flags: &[(String, CredentialSelection)]) -> Result<()> {
     let from_env = match env::var(ACCOUNT_ENV) {
         Ok(specs) => {
-            parse_account_overrides(&specs).with_context(|| format!("invalid {ACCOUNT_ENV}"))?
+            parse_credential_overrides(&specs).with_context(|| format!("invalid {ACCOUNT_ENV}"))?
         }
         Err(_) => Vec::new(),
     };

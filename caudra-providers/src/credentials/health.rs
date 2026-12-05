@@ -1,4 +1,4 @@
-//! What each account of one provider last reported about its quota, shared by
+//! What each credential of one provider last reported about its quota, shared by
 //! every routed provider of that slug and mirrored to the state database so
 //! other Caudra processes route on the same picture.
 
@@ -60,9 +60,9 @@ impl QuotaSource {
     }
 }
 
-/// One account's latest reading.
+/// One credential's latest reading.
 #[derive(Debug, Clone, Default, PartialEq)]
-pub(crate) struct AccountHealth {
+pub(crate) struct CredentialHealth {
     pub windows: Vec<QuotaWindow>,
     /// The source of each window, when known.
     sources: HashMap<WindowKind, QuotaSource>,
@@ -78,8 +78,8 @@ pub(crate) struct AccountHealth {
 
 #[derive(Default)]
 struct Entry {
-    health: AccountHealth,
-    persisted: Option<AccountHealth>,
+    health: CredentialHealth,
+    persisted: Option<CredentialHealth>,
     last_fetch: Option<Instant>,
     /// The provider answered a usage request with no window at all, so this
     /// process stops asking.
@@ -105,21 +105,21 @@ impl HealthBook {
         }
     }
 
-    pub(crate) fn get(&self, account: &str) -> AccountHealth {
+    pub(crate) fn get(&self, credential: &str) -> CredentialHealth {
         self.book
             .lock()
             .unwrap()
             .entries
-            .get(account)
+            .get(credential)
             .map(|entry| entry.health.clone())
             .unwrap_or_default()
     }
 
-    /// The row of the account's latest reading, while it holds windows.
-    pub(crate) fn reading(&self, account: &str) -> Option<StoredCredentialHealth> {
+    /// The row of the credential's latest reading, while it holds windows.
+    pub(crate) fn reading(&self, credential: &str) -> Option<StoredCredentialHealth> {
         let book = self.book.lock().unwrap();
-        let health = &book.entries.get(account)?.health;
-        (!health.windows.is_empty()).then(|| to_stored(&self.slug, account, health))
+        let health = &book.entries.get(credential)?.health;
+        (!health.windows.is_empty()).then(|| to_stored(&self.slug, credential, health))
     }
 
     /// Re-reads the shared rows when they are older than the reload interval.
@@ -137,7 +137,7 @@ impl HealthBook {
         let rows = match load_credential_health(dir) {
             Ok(rows) => rows,
             Err(error) => {
-                warn!(provider = %self.slug, %error, "failed to read account health");
+                warn!(provider = %self.slug, %error, "failed to read credential health");
                 Vec::new()
             }
         };
@@ -148,7 +148,7 @@ impl HealthBook {
             let entry = book.entries.entry(row.credential).or_default();
             if health.observed_at > entry.health.observed_at {
                 entry.persisted = Some(health.clone());
-                entry.health = AccountHealth {
+                entry.health = CredentialHealth {
                     read_at: entry.health.read_at,
                     ..health
                 };
@@ -162,7 +162,7 @@ impl HealthBook {
     /// enough to be worth a write.
     pub(crate) fn observe(
         &self,
-        account: &str,
+        credential: &str,
         source: QuotaSource,
         windows: Vec<QuotaWindow>,
         now_ms: u64,
@@ -171,7 +171,7 @@ impl HealthBook {
             return None;
         }
         let mut book = self.book.lock().unwrap();
-        let entry = book.entries.entry(account.to_owned()).or_default();
+        let entry = book.entries.entry(credential.to_owned()).or_default();
         let health = &mut entry.health;
         health.windows.retain(|known| {
             windows.iter().any(|window| window.kind == known.kind)
@@ -204,39 +204,39 @@ impl HealthBook {
             entry.health.blocked_until = None;
             entry.health.blocked_reason = None;
         }
-        self.persist_if_moved(account, entry)
+        self.persist_if_moved(credential, entry)
     }
 
-    /// A request went through, so whatever blocked the account is over.
-    pub(crate) fn served(&self, account: &str, now_ms: u64) -> Option<StoredCredentialHealth> {
+    /// A request went through, so whatever blocked the credential is over.
+    pub(crate) fn served(&self, credential: &str, now_ms: u64) -> Option<StoredCredentialHealth> {
         let mut book = self.book.lock().unwrap();
-        let entry = book.entries.get_mut(account)?;
+        let entry = book.entries.get_mut(credential)?;
         entry.health.blocked_until.take()?;
         entry.health.blocked_reason = None;
         entry.health.observed_at = now_ms;
-        self.persist_if_moved(account, entry)
+        self.persist_if_moved(credential, entry)
     }
 
     pub(crate) fn block(
         &self,
-        account: &str,
+        credential: &str,
         until_ms: u64,
         reason: &str,
         now_ms: u64,
     ) -> Option<StoredCredentialHealth> {
         let mut book = self.book.lock().unwrap();
-        let entry = book.entries.entry(account.to_owned()).or_default();
+        let entry = book.entries.entry(credential.to_owned()).or_default();
         entry.health.blocked_until = Some(until_ms);
         entry.health.blocked_reason = Some(reason.to_owned());
         entry.health.observed_at = now_ms;
-        self.persist_if_moved(account, entry)
+        self.persist_if_moved(credential, entry)
     }
 
-    /// Claims a background usage request for the account when its reading is
+    /// Claims a background usage request for the credential when its reading is
     /// stale and no request went out recently.
-    pub(crate) fn claim_fetch(&self, account: &str, now_ms: u64) -> bool {
+    pub(crate) fn claim_fetch(&self, credential: &str, now_ms: u64) -> bool {
         let mut book = self.book.lock().unwrap();
-        let entry = book.entries.entry(account.to_owned()).or_default();
+        let entry = book.entries.entry(credential.to_owned()).or_default();
         let reading_age = Duration::from_millis(now_ms.saturating_sub(entry.health.observed_at));
         let claimable = !entry.no_usage
             && reading_age >= QUOTA_STALE
@@ -257,17 +257,21 @@ impl HealthBook {
         }
     }
 
-    pub(crate) fn mark_no_usage(&self, account: &str) {
+    pub(crate) fn mark_no_usage(&self, credential: &str) {
         self.book
             .lock()
             .unwrap()
             .entries
-            .entry(account.to_owned())
+            .entry(credential.to_owned())
             .or_default()
             .no_usage = true;
     }
 
-    fn persist_if_moved(&self, account: &str, entry: &mut Entry) -> Option<StoredCredentialHealth> {
+    fn persist_if_moved(
+        &self,
+        credential: &str,
+        entry: &mut Entry,
+    ) -> Option<StoredCredentialHealth> {
         if entry
             .persisted
             .as_ref()
@@ -276,11 +280,11 @@ impl HealthBook {
             return None;
         }
         entry.persisted = Some(entry.health.clone());
-        Some(to_stored(&self.slug, account, &entry.health))
+        Some(to_stored(&self.slug, credential, &entry.health))
     }
 }
 
-fn moved(before: &AccountHealth, after: &AccountHealth) -> bool {
+fn moved(before: &CredentialHealth, after: &CredentialHealth) -> bool {
     before.blocked_until != after.blocked_until
         || before.windows.len() != after.windows.len()
         || before.sources != after.sources
@@ -296,10 +300,14 @@ fn moved(before: &AccountHealth, after: &AccountHealth) -> bool {
         })
 }
 
-fn to_stored(provider: &str, account: &str, health: &AccountHealth) -> StoredCredentialHealth {
+fn to_stored(
+    provider: &str,
+    credential: &str,
+    health: &CredentialHealth,
+) -> StoredCredentialHealth {
     StoredCredentialHealth {
         provider: provider.to_owned(),
-        credential: account.to_owned(),
+        credential: credential.to_owned(),
         windows: health
             .windows
             .iter()
@@ -311,12 +319,12 @@ fn to_stored(provider: &str, account: &str, health: &AccountHealth) -> StoredCre
     }
 }
 
-fn from_stored(row: &StoredCredentialHealth) -> AccountHealth {
-    let mut health = AccountHealth {
+fn from_stored(row: &StoredCredentialHealth) -> CredentialHealth {
+    let mut health = CredentialHealth {
         blocked_until: row.blocked_until,
         blocked_reason: row.blocked_reason.clone(),
         observed_at: row.observed_at,
-        ..AccountHealth::default()
+        ..CredentialHealth::default()
     };
     for stored in &row.windows {
         let Some(window) = quota_window(stored) else {
@@ -373,7 +381,7 @@ mod tests {
     use super::*;
 
     const SLUG: &str = "anthropic";
-    const ACCOUNT: &str = "personal";
+    const CREDENTIAL: &str = "personal";
     const NOW_MS: u64 = 1_800_000_000_000;
     const BLOCK_REASON: &str = "rate limited";
 
@@ -382,7 +390,7 @@ mod tests {
     }
 
     fn kinds(book: &HealthBook) -> Vec<WindowKind> {
-        book.get(ACCOUNT)
+        book.get(CREDENTIAL)
             .windows
             .into_iter()
             .map(|window| window.kind)
@@ -393,7 +401,7 @@ mod tests {
     fn first_reading_is_stored() {
         let book = HealthBook::new(SLUG);
         let stored = book.observe(
-            ACCOUNT,
+            CREDENTIAL,
             QuotaSource::Response,
             vec![window(WindowKind::FiveHour, 40.0)],
             NOW_MS,
@@ -406,23 +414,26 @@ mod tests {
     #[test]
     fn only_windows_move_when_the_quota_was_read() {
         let book = HealthBook::new(SLUG);
-        book.block(ACCOUNT, NOW_MS + 1, BLOCK_REASON, NOW_MS);
-        let blocked = (book.get(ACCOUNT).read_at, book.reading(ACCOUNT));
+        book.block(CREDENTIAL, NOW_MS + 1, BLOCK_REASON, NOW_MS);
+        let blocked = (book.get(CREDENTIAL).read_at, book.reading(CREDENTIAL));
         book.observe(
-            ACCOUNT,
+            CREDENTIAL,
             QuotaSource::Usage,
             vec![window(WindowKind::FiveHour, 40.0)],
             NOW_MS + 1,
         );
-        book.block(ACCOUNT, NOW_MS + 3, BLOCK_REASON, NOW_MS + 2);
+        book.block(CREDENTIAL, NOW_MS + 3, BLOCK_REASON, NOW_MS + 2);
 
-        let health = book.get(ACCOUNT);
+        let health = book.get(CREDENTIAL);
         assert_eq!(blocked, (0, None));
         assert_eq!(
             (health.observed_at, health.read_at),
             (NOW_MS + 2, NOW_MS + 1)
         );
-        assert_eq!(book.reading(ACCOUNT).map(|row| row.windows.len()), Some(1));
+        assert_eq!(
+            book.reading(CREDENTIAL).map(|row| row.windows.len()),
+            Some(1)
+        );
     }
 
     #[test_case(40.4, false ; "under_a_point")]
@@ -430,13 +441,13 @@ mod tests {
     fn small_moves_are_not_stored(next: f32, expect_write: bool) {
         let book = HealthBook::new(SLUG);
         book.observe(
-            ACCOUNT,
+            CREDENTIAL,
             QuotaSource::Response,
             vec![window(WindowKind::FiveHour, 40.0)],
             NOW_MS,
         );
         let stored = book.observe(
-            ACCOUNT,
+            CREDENTIAL,
             QuotaSource::Response,
             vec![window(WindowKind::FiveHour, next)],
             NOW_MS + 1,
@@ -448,7 +459,7 @@ mod tests {
     fn a_reading_replaces_what_its_source_reported() {
         let book = HealthBook::new(SLUG);
         book.observe(
-            ACCOUNT,
+            CREDENTIAL,
             QuotaSource::Response,
             vec![
                 window(WindowKind::FiveHour, 10.0),
@@ -457,7 +468,7 @@ mod tests {
             NOW_MS,
         );
         let stored = book.observe(
-            ACCOUNT,
+            CREDENTIAL,
             QuotaSource::Response,
             vec![
                 window(WindowKind::FiveHour, 10.0),
@@ -473,7 +484,7 @@ mod tests {
     fn windows_only_the_other_source_reports_stay() {
         let book = HealthBook::new(SLUG);
         book.observe(
-            ACCOUNT,
+            CREDENTIAL,
             QuotaSource::Usage,
             vec![
                 window(WindowKind::FiveHour, 10.0),
@@ -482,12 +493,12 @@ mod tests {
             NOW_MS,
         );
         book.observe(
-            ACCOUNT,
+            CREDENTIAL,
             QuotaSource::Response,
             vec![window(WindowKind::FiveHour, 20.0)],
             NOW_MS + 1,
         );
-        let health = book.get(ACCOUNT);
+        let health = book.get(CREDENTIAL);
         assert_eq!(
             kinds(&book),
             vec![
@@ -502,14 +513,14 @@ mod tests {
     fn windows_stored_without_a_source_are_replaced() {
         let row = to_stored(
             SLUG,
-            ACCOUNT,
-            &AccountHealth {
+            CREDENTIAL,
+            &CredentialHealth {
                 windows: vec![
                     window(WindowKind::FiveHour, 10.0),
                     window(WindowKind::Other("secondary".into()), 0.0),
                 ],
                 observed_at: NOW_MS,
-                ..AccountHealth::default()
+                ..CredentialHealth::default()
             },
         );
         let book = HealthBook::new(SLUG);
@@ -517,11 +528,11 @@ mod tests {
             .lock()
             .unwrap()
             .entries
-            .entry(ACCOUNT.to_owned())
+            .entry(CREDENTIAL.to_owned())
             .or_default()
             .health = from_stored(&row);
         book.observe(
-            ACCOUNT,
+            CREDENTIAL,
             QuotaSource::Usage,
             vec![window(WindowKind::FiveHour, 12.0)],
             NOW_MS + 1,
@@ -532,23 +543,23 @@ mod tests {
     #[test]
     fn a_served_request_lifts_a_block() {
         let book = HealthBook::new(SLUG);
-        book.block(ACCOUNT, NOW_MS + 60_000, BLOCKED_RATE_LIMITED, NOW_MS);
-        assert!(book.served(ACCOUNT, NOW_MS + 1).is_some());
-        assert_eq!(book.get(ACCOUNT).blocked_until, None);
+        book.block(CREDENTIAL, NOW_MS + 60_000, BLOCKED_RATE_LIMITED, NOW_MS);
+        assert!(book.served(CREDENTIAL, NOW_MS + 1).is_some());
+        assert_eq!(book.get(CREDENTIAL).blocked_until, None);
     }
 
     #[test]
     fn fetches_are_claimed_once_per_stale_period() {
         let book = HealthBook::new(SLUG);
-        assert!(book.claim_fetch(ACCOUNT, NOW_MS));
-        assert!(!book.claim_fetch(ACCOUNT, NOW_MS));
+        assert!(book.claim_fetch(CREDENTIAL, NOW_MS));
+        assert!(!book.claim_fetch(CREDENTIAL, NOW_MS));
     }
 
     #[test]
-    fn accounts_without_usage_are_not_asked_again() {
+    fn credentials_without_usage_are_not_asked_again() {
         let book = HealthBook::new(SLUG);
-        book.mark_no_usage(ACCOUNT);
-        assert!(!book.claim_fetch(ACCOUNT, NOW_MS));
+        book.mark_no_usage(CREDENTIAL);
+        assert!(!book.claim_fetch(CREDENTIAL, NOW_MS));
     }
 
     #[test_case(WindowKind::FiveHour ; "five_hour")]
@@ -560,16 +571,16 @@ mod tests {
         let book = HealthBook::new(SLUG);
         let row = book
             .observe(
-                ACCOUNT,
+                CREDENTIAL,
                 QuotaSource::Usage,
                 vec![window(kind, 33.0)],
                 NOW_MS,
             )
             .unwrap();
-        let stored = AccountHealth {
+        let stored = CredentialHealth {
             read_at: NOW_MS,
             ..from_stored(&row)
         };
-        assert_eq!(stored, book.get(ACCOUNT));
+        assert_eq!(stored, book.get(CREDENTIAL));
     }
 }

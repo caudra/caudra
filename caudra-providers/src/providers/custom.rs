@@ -13,7 +13,7 @@ use caudra_config::providers::{
 use super::ResolvedAuth;
 use super::openai::responses;
 use super::openai_compat::{OpenAiCompatConfig, OpenAiCompatProvider};
-use crate::accounts::AccountCredential;
+use crate::credentials::ResolvedCredential;
 use crate::manifest::ManifestRegistry;
 use crate::model::{
     Billing, FastPricing, Model, ModelFacts, ModelFamily, ModelPricing, ThinkingSupport,
@@ -78,7 +78,7 @@ pub fn base_kind(slug: &str) -> Option<ProviderKind> {
 /// gave, never to a `<SLUG>_BASE_URL` override.
 pub fn create(
     slug: &str,
-    account: &AccountCredential,
+    credential: &ResolvedCredential,
     timeouts: Timeouts,
 ) -> Result<Box<dyn Provider>, AgentError> {
     let kind = base_kind(slug).ok_or_else(|| AgentError::Config {
@@ -93,7 +93,7 @@ pub fn create(
     };
     let auth = Arc::new(Mutex::new(ResolvedAuth {
         base_url,
-        headers: account
+        headers: credential
             .optional_api_key()
             .map(|key| ResolvedAuth::bearer(key).headers)
             .unwrap_or_default(),
@@ -356,7 +356,7 @@ fn declared_specs_from(config: &ProvidersConfig) -> Vec<String> {
 }
 
 /// The first spec a run may open on when no built-in provider is signed in.
-/// Custom providers go by slug, and one `has_account` refuses is skipped. In
+/// Custom providers go by slug, and one `has_credential` refuses is skipped. In
 /// each, its own `default_model` comes first, then its `[[models]]` in file
 /// order, then the ids `discovered` lists for it, with those its `best`
 /// purpose names moved ahead in that purpose's order. The first that `allows`
@@ -364,7 +364,7 @@ fn declared_specs_from(config: &ProvidersConfig) -> Vec<String> {
 pub(crate) fn fallback_spec(
     config: &ProvidersConfig,
     discovered: impl Fn(&str) -> Vec<String>,
-    has_account: impl Fn(&str) -> bool,
+    has_credential: impl Fn(&str) -> bool,
     allows: impl Fn(&str) -> bool,
 ) -> Option<String> {
     let mut providers: Vec<(&String, &ProviderDef)> = config
@@ -375,7 +375,7 @@ pub(crate) fn fallback_spec(
     providers.sort_unstable_by_key(|(slug, _)| *slug);
     providers
         .into_iter()
-        .filter(|(slug, _)| has_account(slug))
+        .filter(|(slug, _)| has_credential(slug))
         .find_map(|(slug, def)| {
             let mut ids: Vec<String> = def.models.iter().map(|model| model.id.clone()).collect();
             for id in discovered(slug) {
@@ -638,19 +638,19 @@ mod tests {
 
     #[test_case::test_case(&[FIRST_SLUG, SECOND_SLUG, LAST_SLUG], None, Some("custom-a/a-best") ; "best_purpose_first")]
     #[test_case::test_case(&[FIRST_SLUG, SECOND_SLUG, LAST_SLUG], Some("custom-a/a-best"), Some("custom-a/a-declared") ; "policy_skips_a_model")]
-    #[test_case::test_case(&[SECOND_SLUG, LAST_SLUG], None, Some("custom-b/b-listed") ; "provider_without_an_account_skipped")]
+    #[test_case::test_case(&[SECOND_SLUG, LAST_SLUG], None, Some("custom-b/b-listed") ; "provider_without_a_credential_skipped")]
     #[test_case::test_case(&[LAST_SLUG], None, Some(LAST_DEFAULT) ; "provider_default_model_first")]
     #[test_case::test_case(&[LAST_SLUG], Some(LAST_DEFAULT), Some("custom-z/z-declared") ; "declared_after_the_provider_default")]
     #[test_case::test_case(&[BUILTIN_SLUG], None, None ; "builtin_never_a_fallback")]
     fn fallback_spec_takes_the_first_usable_custom_model(
-        with_account: &[&str],
+        with_credential: &[&str],
         refused: Option<&str>,
         expected: Option<&str>,
     ) {
         let spec = fallback_spec(
             &fallback_config(),
             listed,
-            |slug| with_account.contains(&slug),
+            |slug| with_credential.contains(&slug),
             |spec| Some(spec) != refused,
         );
 

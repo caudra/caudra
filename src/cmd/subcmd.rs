@@ -35,8 +35,8 @@ use caudra_config::{
     AgentConfig, Config, DefaultEffect, ModelPolicy, PermissionsConfig, ProfileToolPolicy, ToolKey,
 };
 use caudra_lua::PluginHost;
-use caudra_providers::accounts::login_flow::{Subscription, terminal};
 use caudra_providers::copilot_auth::{CopilotAccount, CopilotIdentity, EnterpriseHost};
+use caudra_providers::credentials::login_flow::{Subscription, terminal};
 use caudra_providers::model_registry::{self, Binding};
 use caudra_providers::provider::{fetch_all_models, seed_setup_thinking};
 use caudra_providers::{

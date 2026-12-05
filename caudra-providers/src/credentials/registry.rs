@@ -1,8 +1,8 @@
-//! The process-wide account pools, one per provider slug. A pool is the union
-//! of the accounts `providers.toml` lists, the credentials `caudra auth login`
+//! The process-wide credential pools, one per provider slug. A pool is the union
+//! of the credentials `providers.toml` lists, the credentials `caudra auth login`
 //! stored, the provider-level `api_key`, and the provider's environment
 //! variable, in that priority order. Every routed provider of a slug shares
-//! its pool's quota readings, conversation lineages, and per-account provider
+//! its pool's quota readings, conversation lineages, and per-credential provider
 //! instances, so `provider_for_slug` stays cheap to call from anywhere.
 
 use std::collections::hash_map::DefaultHasher;
@@ -26,20 +26,20 @@ use caudra_storage::credentials::{
 };
 use tracing::warn;
 
-use super::credential::{AccountCredential, AccountSecret, CredentialSource, SourceKind};
+use super::credential::{CredentialSecret, CredentialSource, ResolvedCredential, SourceKind};
 use super::health::{HealthBook, QuotaSource};
-use super::hub::{HubAccountKind, HubAssignment, Lease, hub_credentials};
+use super::hub::{HubAssignment, HubCredentialKind, Lease, hub_leases};
 use super::manage::PoolChangeError;
 use super::policy::{
     Candidate, Lineage, PolicyInput, Selection, Strategy, Thresholds, Unusable, assess, next_up,
 };
 use super::quota::{QuotaWindow, WindowKind};
-use super::route::{AccountTier, SelectionMode};
+use super::route::{CredentialTier, SelectionMode};
 use crate::AgentError;
 use crate::model::Billing;
 use crate::model_data::{Current, current};
 use crate::provider::{
-    CredentialSpec, Provider, create_for_account, credential_spec, credential_spec_in,
+    CredentialSpec, Provider, create_for_credential, credential_spec, credential_spec_in,
 };
 use crate::providers::{Timeouts, custom};
 use crate::types::ProviderUsage;
@@ -47,27 +47,27 @@ use crate::types::ProviderUsage;
 /// How often a cold decision re-reads config, stored credentials, and the
 /// selection, so changes another process made reach this one.
 const SNAPSHOT_REFRESH: Duration = Duration::from_secs(5);
-const CONFIG_ACCOUNT: &str = "config";
-const ENV_ACCOUNT: &str = "env";
-pub(crate) const KEYLESS_ACCOUNT: &str = "default";
+const CONFIG_CREDENTIAL: &str = "config";
+const ENV_CREDENTIAL: &str = "env";
+pub(crate) const KEYLESS_CREDENTIAL: &str = "default";
 const KEYLESS_ALTERNATE: &str = "local";
 const ENV_KEY_SEPARATOR: char = ',';
 const OVERRIDE_SEPARATOR: char = ':';
 const OVERRIDE_LIST_SEPARATOR: char = ',';
-/// What a hub account's pool name ends with, so it never takes a local
-/// account's name.
+/// What a hub credential's pool name ends with, so it never takes a local
+/// credential's name.
 const HUB_SUFFIX: &str = "-hub";
-/// How many numbered pool names a hub account tries before it is left out.
+/// How many numbered pool names a hub credential tries before it is left out.
 const MAX_HUB_NAME_TRIES: usize = 16;
 
 #[cfg(test)]
 pub(crate) type ProviderFactory = Arc<
-    dyn Fn(&AccountCredential, Timeouts) -> Result<Box<dyn Provider>, AgentError> + Send + Sync,
+    dyn Fn(&ResolvedCredential, Timeouts) -> Result<Box<dyn Provider>, AgentError> + Send + Sync,
 >;
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
-pub enum AccountOverrideError {
-    #[error("`{0}` must look like PROVIDER:ACCOUNT or PROVIDER:auto")]
+pub enum CredentialOverrideError {
+    #[error("`{0}` must look like PROVIDER:CREDENTIAL or PROVIDER:auto")]
     Shape(String),
     #[error("`{spec}`: {source}")]
     Name {
@@ -77,18 +77,18 @@ pub enum AccountOverrideError {
     },
 }
 
-/// One account of a pool. `credential` is `None` for an account that is
-/// listed but signed out, or a hub account with no lease while its hub is
+/// One credential of a pool. `credential` is `None` for a credential that is
+/// listed but signed out, or a hub credential with no lease while its hub is
 /// unreachable.
 #[derive(Clone, Debug)]
-pub(crate) struct AccountSlot {
+pub(crate) struct CredentialSlot {
     pub name: CredentialName,
-    pub credential: Option<AccountCredential>,
+    pub credential: Option<ResolvedCredential>,
     pub fallback: bool,
     /// This machine's own sessions never use it, though a hub lends it.
     pub lend_only: bool,
     pub configured: bool,
-    /// The hub that lends a hub account, its own name for it, and how it
+    /// The hub that lends a hub credential, its own name for it, and how it
     /// signs in.
     pub hub: Option<HubSlot>,
 }
@@ -96,29 +96,29 @@ pub(crate) struct AccountSlot {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct HubSlot {
     pub hub: String,
-    pub account: CredentialName,
-    pub kind: HubAccountKind,
+    pub credential: CredentialName,
+    pub kind: HubCredentialKind,
 }
 
-impl AccountSlot {
+impl CredentialSlot {
     /// The credential this machine's own sessions may sign with: none for an
-    /// account that is signed out or lend only. Every path that sends a
+    /// credential that is signed out or lend only. Every path that sends a
     /// request, lists models, or reports the provider usable here goes
     /// through it, while renewal and quota reads keep using `credential`.
-    pub(crate) fn local_credential(&self) -> Option<&AccountCredential> {
+    pub(crate) fn local_credential(&self) -> Option<&ResolvedCredential> {
         self.credential.as_ref().filter(|_| !self.lend_only)
     }
 
     pub(crate) fn billing(&self) -> Billing {
         self.credential
             .as_ref()
-            .map_or(Billing::Api, AccountCredential::billing)
+            .map_or(Billing::Api, ResolvedCredential::billing)
     }
 }
 
 #[derive(Clone, Debug)]
 pub(crate) struct PoolSnapshot {
-    pub accounts: Vec<AccountSlot>,
+    pub credentials: Vec<CredentialSlot>,
     pub selection: CredentialSelection,
     pub overridden: bool,
     pub strategy: Strategy,
@@ -138,25 +138,27 @@ impl PoolSnapshot {
     }
 
     pub(crate) fn position(&self, name: &str) -> Option<usize> {
-        self.accounts
+        self.credentials
             .iter()
             .position(|slot| slot.name.as_str() == name)
     }
 
     fn signed_in(&self) -> usize {
-        self.accounts
+        self.credentials
             .iter()
             .filter(|slot| slot.credential.is_some())
             .count()
     }
 
     fn fingerprints(&self) -> Vec<(String, Option<String>)> {
-        self.accounts
+        self.credentials
             .iter()
             .map(|slot| {
                 (
                     slot.name.to_string(),
-                    slot.credential.as_ref().map(AccountCredential::fingerprint),
+                    slot.credential
+                        .as_ref()
+                        .map(ResolvedCredential::fingerprint),
                 )
             })
             .collect()
@@ -169,15 +171,15 @@ enum SnapshotSource {
     Fixed(ProviderFactory),
 }
 
-/// Why requests may not go to an account, beyond its quota.
+/// Why requests may not go to a credential, beyond its quota.
 #[derive(Default)]
 struct Failures {
     auth: HashSet<String>,
-    /// (account, model id)
+    /// (credential, model id)
     models: HashSet<(String, String)>,
 }
 
-/// (account, credential fingerprint, config digest, connect ms, stream ms)
+/// (credential, credential fingerprint, config digest, connect ms, stream ms)
 type InstanceKey = (String, String, u64, u128, u128, u64);
 
 pub(crate) struct SlugState {
@@ -226,7 +228,7 @@ impl SlugState {
         self.install(snapshot);
     }
 
-    /// Takes a fresh pool, following each account that only changed its name
+    /// Takes a fresh pool, following each credential that only changed its name
     /// and dropping the instances of every name that left. Returns whether
     /// any credential changed.
     fn install(&self, fresh: PoolSnapshot) -> bool {
@@ -240,7 +242,7 @@ impl SlugState {
         }
         self.instances.lock().unwrap().retain(|(name, ..), _| {
             fresh
-                .accounts
+                .credentials
                 .iter()
                 .any(|slot| slot.name.as_str() == name && slot.credential.is_some())
         });
@@ -248,7 +250,7 @@ impl SlugState {
     }
 
     /// Moves what this process knows of `from` over to `to`, the same
-    /// account under a new name.
+    /// credential under a new name.
     fn follow(&self, from: &str, to: &str) {
         self.lineages.lock().unwrap().follow(from, to);
         {
@@ -258,13 +260,13 @@ impl SlugState {
             }
             failures.models = mem::take(&mut failures.models)
                 .into_iter()
-                .map(|(account, model)| {
-                    let account = if account == from {
+                .map(|(credential, model)| {
+                    let credential = if credential == from {
                         to.to_owned()
                     } else {
-                        account
+                        credential
                     };
-                    (account, model)
+                    (credential, model)
                 })
                 .collect();
         }
@@ -292,7 +294,7 @@ impl SlugState {
         let fresh = match build_snapshot(&self.slug, self.storage.as_ref(), data) {
             Ok(fresh) => fresh,
             Err(error) => {
-                warn!(provider = %self.slug, %error, "keeping the previous account pool");
+                warn!(provider = %self.slug, %error, "keeping the previous credential pool");
                 self.snapshot.lock().unwrap().1 = Instant::now();
                 return false;
             }
@@ -301,7 +303,7 @@ impl SlugState {
     }
 
     /// Quota readings are shared through storage only once there is more
-    /// than one account to choose between.
+    /// than one credential to choose between.
     pub(crate) fn shares_health(&self) -> bool {
         self.snapshot().signed_in() > 1
     }
@@ -325,31 +327,31 @@ impl SlugState {
         }
         smol::spawn(smol::unblock(move || {
             if let Err(error) = save_credential_health(&storage, &row) {
-                warn!(provider = %row.provider, account = %row.credential, %error, "failed to store account health");
+                warn!(provider = %row.provider, credential = %row.credential, %error, "failed to store credential health");
             }
         }))
         .detach();
     }
 
-    /// Tells the hub that lends the account what this node read of its
+    /// Tells the hub that lends the credential what this node read of its
     /// quota, so the hub sees every node's reading.
     fn report_to_hub(&self, row: &StoredCredentialHealth) {
         let snapshot = self.snapshot();
-        let Some(CredentialSource::Hub { hub, account }) = snapshot
+        let Some(CredentialSource::Hub { hub, credential }) = snapshot
             .position(&row.credential)
-            .and_then(|index| snapshot.accounts[index].credential.as_ref())
+            .and_then(|index| snapshot.credentials[index].credential.as_ref())
             .map(|credential| &credential.source)
         else {
             return;
         };
-        if let Some(lender) = hub_credentials() {
-            lender.report_quota(hub, &self.slug, account, row);
+        if let Some(lender) = hub_leases() {
+            lender.report_quota(hub, &self.slug, credential, row);
         }
     }
 
     pub(crate) fn instance(
         &self,
-        credential: &AccountCredential,
+        credential: &ResolvedCredential,
         timeouts: Timeouts,
         data: &Arc<Current>,
     ) -> Result<Arc<dyn Provider>, AgentError> {
@@ -365,7 +367,7 @@ impl SlugState {
             return Ok(Arc::clone(instance));
         }
         let built: Arc<dyn Provider> = Arc::from(match &self.source {
-            SnapshotSource::Live => create_for_account(&self.slug, credential, timeouts, data)?,
+            SnapshotSource::Live => create_for_credential(&self.slug, credential, timeouts, data)?,
             #[cfg(test)]
             SnapshotSource::Fixed(factory) => factory(credential, timeouts)?,
         });
@@ -380,7 +382,7 @@ impl SlugState {
         self.instances.lock().unwrap().values().cloned().collect()
     }
 
-    pub(crate) fn unusable(&self, slot: &AccountSlot, model_id: &str) -> Option<Unusable> {
+    pub(crate) fn unusable(&self, slot: &CredentialSlot, model_id: &str) -> Option<Unusable> {
         if slot.lend_only {
             return Some(Unusable::LendOnly);
         }
@@ -401,30 +403,30 @@ impl SlugState {
         }
     }
 
-    pub(crate) fn mark_auth_failed(&self, account: &str) {
+    pub(crate) fn mark_auth_failed(&self, credential: &str) {
         self.failures
             .lock()
             .unwrap()
             .auth
-            .insert(account.to_owned());
+            .insert(credential.to_owned());
     }
 
-    pub(crate) fn mark_model_unsupported(&self, account: &str, model_id: &str) {
+    pub(crate) fn mark_model_unsupported(&self, credential: &str, model_id: &str) {
         self.failures
             .lock()
             .unwrap()
             .models
-            .insert((account.to_owned(), model_id.to_owned()));
+            .insert((credential.to_owned(), model_id.to_owned()));
     }
 
     /// Lifts a refusal that left nowhere better to go, so the next request
     /// meets the provider's own error rather than an empty pool.
-    pub(crate) fn forgive(&self, account: &str, model_id: &str) {
+    pub(crate) fn forgive(&self, credential: &str, model_id: &str) {
         let mut failures = self.failures.lock().unwrap();
-        failures.auth.remove(account);
+        failures.auth.remove(credential);
         failures
             .models
-            .remove(&(account.to_owned(), model_id.to_owned()));
+            .remove(&(credential.to_owned(), model_id.to_owned()));
     }
 
     pub(crate) fn clear_auth_failures(&self) {
@@ -443,7 +445,7 @@ static OVERRIDES: LazyLock<RwLock<HashMap<String, CredentialSelection>>> =
 /// The kinds of credential source every pool takes, every kind when `None`.
 static ALLOWED_SOURCES: RwLock<Option<Vec<SourceKind>>> = RwLock::new(None);
 
-/// Narrows every pool to accounts from `sources`, or opens it to every
+/// Narrows every pool to credentials from `sources`, or opens it to every
 /// source again with `None`.
 pub fn set_allowed_sources(sources: Option<Vec<SourceKind>>) {
     *ALLOWED_SOURCES.write().unwrap() = sources;
@@ -477,9 +479,9 @@ pub(crate) fn slug_state(slug: &str) -> Result<Arc<SlugState>, AgentError> {
     ))
 }
 
-/// The providers `/accounts` lists: `current` first, then
+/// The providers `/credentials` lists: `current` first, then
 /// [`listed_providers`].
-pub fn account_providers(current: &str) -> Vec<String> {
+pub fn credential_providers(current: &str) -> Vec<String> {
     let mut providers = vec![current.to_owned()];
     for provider in listed_providers() {
         if !providers.contains(&provider) {
@@ -490,13 +492,13 @@ pub fn account_providers(current: &str) -> Vec<String> {
 }
 
 /// The order Auto moves conversations across, then every other provider
-/// with a stored or configured account.
+/// with a stored or configured credential.
 pub fn listed_providers() -> Vec<String> {
     let config = ProvidersConfig::load();
     let stored = registry_storage()
         .map(|dir| {
             list_credential_providers(&dir).unwrap_or_else(|error| {
-                warn!(%error, "failed to list providers with stored accounts");
+                warn!(%error, "failed to list providers with stored credentials");
                 Vec::new()
             })
         })
@@ -508,7 +510,7 @@ pub fn listed_providers() -> Vec<String> {
         .map(|(slug, _)| slug)
         .collect();
     configured.sort();
-    let lent: Vec<String> = hub_credentials()
+    let lent: Vec<String> = hub_leases()
         .map(|lender| {
             lender
                 .assigned()
@@ -534,7 +536,7 @@ pub fn listed_providers() -> Vec<String> {
 
 /// Another provider's state, for weighing a move to it: its pool and quota
 /// readings as fresh as the refresh interval keeps them, and `None` when it
-/// has no signed-in account. Blocks on storage, so callers run it unblocked.
+/// has no signed-in credential. Blocks on storage, so callers run it unblocked.
 pub(crate) fn peer_state(slug: &str) -> Option<Arc<SlugState>> {
     let existing = POOLS.lock().unwrap().get(slug).cloned();
     let state = match existing {
@@ -565,7 +567,7 @@ pub(crate) fn register_pool(state: Arc<SlugState>) {
 /// Whether what the managing hub lends for `slug` may sign in here: never
 /// once this machine's own `providers.toml` defines a custom provider
 /// under that slug, whose base URL the hub never chose.
-pub(crate) fn hub_accounts_join(config: &ProvidersConfig, slug: &str) -> bool {
+pub(crate) fn hub_credentials_join(config: &ProvidersConfig, slug: &str) -> bool {
     !config.refuses_hub_provider(slug) && custom::own_definition(slug, config).is_none()
 }
 
@@ -580,21 +582,21 @@ fn build_snapshot(
     let stored = storage
         .map(|dir| {
             list_credentials(dir, slug).unwrap_or_else(|error| {
-                warn!(provider = slug, %error, "failed to list stored accounts");
+                warn!(provider = slug, %error, "failed to list stored credentials");
                 Vec::new()
             })
         })
         .unwrap_or_default();
     let configured = definition.map_or(&[][..], |definition| definition.credentials.as_slice());
-    let mut accounts = if config.is_hub_defined(slug) {
+    let mut credentials = if config.is_hub_defined(slug) {
         Vec::new()
     } else {
         union(slug, &spec, configured, stored)
     };
-    let lender = hub_credentials();
+    let lender = hub_leases();
     let assigned: Vec<HubAssignment> = lender
         .as_ref()
-        .filter(|_| hub_accounts_join(&config, slug))
+        .filter(|_| hub_credentials_join(&config, slug))
         .map(|lender| {
             lender
                 .assigned()
@@ -607,7 +609,7 @@ fn build_snapshot(
     // An empty pool has nothing to pin, and offline model listing builds one
     // per catalog provider, so it skips the database read.
     let saved = match (&overridden, storage) {
-        (None, Some(dir)) if !accounts.is_empty() || !assigned.is_empty() => {
+        (None, Some(dir)) if !credentials.is_empty() || !assigned.is_empty() => {
             read_saved_selection(dir, slug)
         }
         _ => SavedSelection::default(),
@@ -617,21 +619,21 @@ fn build_snapshot(
             SavedSelection::Own(CredentialSelection::Pinned(name)) => Some(name),
             _ => None,
         };
-        add_hub_slots(&mut accounts, slug, &assigned, own_pin, |assignment| {
-            lender.held(&assignment.hub, slug, &assignment.account)
+        add_hub_slots(&mut credentials, slug, &assigned, own_pin, |assignment| {
+            lender.held(&assignment.hub, slug, &assignment.credential)
         });
     }
     let allowed = ALLOWED_SOURCES.read().unwrap().clone();
-    accounts.retain(|slot| takes_source(slot, allowed.as_deref()));
+    credentials.retain(|slot| takes_source(slot, allowed.as_deref()));
     let switching = definition
         .and_then(|definition| definition.switching.clone())
         .unwrap_or_default();
     let (selection, overridden) = match overridden {
         Some(selection) => (selection, true),
-        None => (resolve(saved, &accounts), false),
+        None => (resolve(saved, &credentials), false),
     };
     Ok(PoolSnapshot {
-        accounts,
+        credentials,
         selection,
         overridden,
         strategy: strategy(&switching),
@@ -646,21 +648,18 @@ fn build_snapshot(
     })
 }
 
-/// The selection `saved` names in a pool of `accounts`: a pin of this
-/// machine's own account as it is, and a pin of a hub's account by the name
+/// The selection `saved` names in a pool of `credentials`: a pin of this
+/// machine's own credential as it is, and a pin of a hub's credential by the name
 /// its slot has now, automatic once the pool no longer lists it.
-fn resolve(saved: SavedSelection, accounts: &[AccountSlot]) -> CredentialSelection {
+fn resolve(saved: SavedSelection, credentials: &[CredentialSlot]) -> CredentialSelection {
     match saved {
         SavedSelection::Own(selection) => selection,
-        SavedSelection::Hub {
-            hub,
-            credential: account,
-        } => accounts
+        SavedSelection::Hub { hub, credential } => credentials
             .iter()
             .find(|slot| {
                 slot.hub
                     .as_ref()
-                    .is_some_and(|lent| lent.hub == hub && lent.account == account)
+                    .is_some_and(|lent| lent.hub == hub && lent.credential == credential)
             })
             .map_or(CredentialSelection::Auto, |slot| {
                 CredentialSelection::Pinned(slot.name.clone())
@@ -669,7 +668,7 @@ fn resolve(saved: SavedSelection, accounts: &[AccountSlot]) -> CredentialSelecti
 }
 
 /// What to save for `selection` of `provider`'s pool: a pin of a hub
-/// account by its hub and the hub's own name, so a local account that later
+/// credential by its hub and the hub's own name, so a local credential that later
 /// takes the name it shows never inherits the pin.
 fn saved_selection(provider: &str, selection: &CredentialSelection) -> SavedSelection {
     let CredentialSelection::Pinned(name) = selection else {
@@ -680,7 +679,7 @@ fn saved_selection(provider: &str, selection: &CredentialSelection) -> SavedSele
         .and_then(|state| {
             state
                 .snapshot()
-                .accounts
+                .credentials
                 .iter()
                 .find(|slot| &slot.name == name)
                 .and_then(|slot| slot.hub.clone())
@@ -689,20 +688,22 @@ fn saved_selection(provider: &str, selection: &CredentialSelection) -> SavedSele
             || SavedSelection::Own(selection.clone()),
             |lent| SavedSelection::Hub {
                 hub: lent.hub,
-                credential: lent.account,
+                credential: lent.credential,
             },
         )
 }
 
-/// `(from, to)` for each stored account that left the pool under one name
-/// while exactly one arrival is the same account, and no other leaver claims
+/// `(from, to)` for each stored credential that left the pool under one name
+/// while exactly one arrival is the same credential, and no other leaver claims
 /// that arrival.
 fn renamed(before: &PoolSnapshot, after: &PoolSnapshot) -> Vec<(String, String)> {
     let arrived = stored_only_in(after, before);
-    let pairs: Vec<(&AccountCredential, &AccountCredential)> = stored_only_in(before, after)
+    let pairs: Vec<(&ResolvedCredential, &ResolvedCredential)> = stored_only_in(before, after)
         .into_iter()
         .filter_map(|left| {
-            let mut matches = arrived.iter().filter(|arrival| same_account(left, arrival));
+            let mut matches = arrived
+                .iter()
+                .filter(|arrival| same_credential(left, arrival));
             let arrival = matches.next()?;
             matches.next().is_none().then_some((left, *arrival))
         })
@@ -723,9 +724,9 @@ fn renamed(before: &PoolSnapshot, after: &PoolSnapshot) -> Vec<(String, String)>
 fn stored_only_in<'a>(
     snapshot: &'a PoolSnapshot,
     other: &PoolSnapshot,
-) -> Vec<&'a AccountCredential> {
+) -> Vec<&'a ResolvedCredential> {
     snapshot
-        .accounts
+        .credentials
         .iter()
         .filter(|slot| other.position(slot.name.as_str()).is_none())
         .filter_map(|slot| slot.credential.as_ref())
@@ -733,14 +734,14 @@ fn stored_only_in<'a>(
         .collect()
 }
 
-/// A login is the same account when the provider names the same identity;
+/// A login is the same credential when the provider names the same identity;
 /// a key, when it is the same key.
-fn same_account(left: &AccountCredential, right: &AccountCredential) -> bool {
+fn same_credential(left: &ResolvedCredential, right: &ResolvedCredential) -> bool {
     match (&left.secret, &right.secret) {
-        (AccountSecret::OAuth(_), AccountSecret::OAuth(_)) => {
+        (CredentialSecret::OAuth(_), CredentialSecret::OAuth(_)) => {
             left.identity.same_as(&right.identity)
         }
-        (AccountSecret::ApiKey { .. }, AccountSecret::ApiKey { .. }) => {
+        (CredentialSecret::ApiKey { .. }, CredentialSecret::ApiKey { .. }) => {
             left.fingerprint() == right.fingerprint()
         }
         _ => false,
@@ -775,8 +776,8 @@ fn union(
     spec: &CredentialSpec,
     configured: &[CredentialDef],
     mut stored: Vec<(CredentialName, StoredCredential)>,
-) -> Vec<AccountSlot> {
-    let mut slots: Vec<AccountSlot> = Vec::new();
+) -> Vec<CredentialSlot> {
+    let mut slots: Vec<CredentialSlot> = Vec::new();
     let mut used_env = HashSet::new();
     for definition in configured {
         let Ok(name) = CredentialName::new(definition.name.as_str()) else {
@@ -787,7 +788,7 @@ fn union(
                 used_env.insert(var.clone());
                 stored.retain(|(stored_name, _)| stored_name != &name);
                 env_keys(var).into_iter().next().map(|key| {
-                    api_key_credential(slug, &name, key, CredentialSource::Env(var.clone()))
+                    keyed_credential(slug, &name, key, CredentialSource::Env(var.clone()))
                 })
             }
             None => stored
@@ -799,9 +800,9 @@ fn union(
             .as_ref()
             .is_some_and(|credential| definition.fallback && credential.is_oauth())
         {
-            warn!(provider = slug, account = %name, "`fallback` only applies to API-key accounts; ignoring it");
+            warn!(provider = slug, credential = %name, "`fallback` only applies to API-key credentials; ignoring it");
         }
-        slots.push(AccountSlot {
+        slots.push(CredentialSlot {
             hub: None,
             fallback: definition.fallback,
             lend_only: definition.lend_only,
@@ -810,10 +811,10 @@ fn union(
             configured: true,
         });
     }
-    for (name, account) in stored {
-        slots.push(AccountSlot {
+    for (name, credential) in stored {
+        slots.push(CredentialSlot {
             hub: None,
-            credential: Some(stored_credential(slug, (name.clone(), account))),
+            credential: Some(stored_credential(slug, (name.clone(), credential))),
             name,
             fallback: false,
             lend_only: false,
@@ -824,7 +825,7 @@ fn union(
         push_implicit(
             &mut slots,
             slug,
-            CONFIG_ACCOUNT,
+            CONFIG_CREDENTIAL,
             key,
             CredentialSource::Config,
         );
@@ -839,9 +840,9 @@ fn union(
         let numbered = keys.len() > 1;
         for (position, key) in keys.into_iter().enumerate() {
             let name = if numbered {
-                format!("{ENV_ACCOUNT}-{}", position + 1)
+                format!("{ENV_CREDENTIAL}-{}", position + 1)
             } else {
-                ENV_ACCOUNT.to_owned()
+                ENV_CREDENTIAL.to_owned()
             };
             push_implicit(
                 &mut slots,
@@ -853,16 +854,16 @@ fn union(
         }
     }
     if spec.keyless && slots.iter().all(|slot| slot.credential.is_none()) {
-        let name = [KEYLESS_ACCOUNT, KEYLESS_ALTERNATE]
+        let name = [KEYLESS_CREDENTIAL, KEYLESS_ALTERNATE]
             .into_iter()
             .find(|name| slots.iter().all(|slot| slot.name.as_str() != *name))
             .and_then(|name| CredentialName::new(name).ok());
         if let Some(name) = name {
-            slots.push(AccountSlot {
+            slots.push(CredentialSlot {
                 hub: None,
-                credential: Some(AccountCredential {
+                credential: Some(ResolvedCredential {
                     id: CredentialId::new(slug, name.clone()),
-                    secret: AccountSecret::Keyless,
+                    secret: CredentialSecret::Keyless,
                     source: CredentialSource::Config,
                     identity: AccountIdentity::default(),
                 }),
@@ -877,7 +878,7 @@ fn union(
 }
 
 fn push_implicit(
-    slots: &mut Vec<AccountSlot>,
+    slots: &mut Vec<CredentialSlot>,
     slug: &str,
     name: &str,
     key: String,
@@ -889,9 +890,9 @@ fn push_implicit(
     if slots.iter().any(|slot| slot.name == name) {
         return;
     }
-    slots.push(AccountSlot {
+    slots.push(CredentialSlot {
         hub: None,
-        credential: Some(api_key_credential(slug, &name, key, source)),
+        credential: Some(keyed_credential(slug, &name, key, source)),
         name,
         fallback: false,
         lend_only: false,
@@ -899,13 +900,13 @@ fn push_implicit(
     });
 }
 
-/// Adds a slot for each hub account in `assigned`, named after the hub's
+/// Adds a slot for each hub credential in `assigned`, named after the hub's
 /// own name with [`HUB_SUFFIX`] and a number when that is taken, by another
-/// account or by `own_pin`, the name of this machine's pinned account, so it
-/// never takes another account's name or its pin. A slot signs in with the
+/// credential or by `own_pin`, the name of this machine's pinned credential, so it
+/// never takes another credential's name or its pin. A slot signs in with the
 /// lease `held` finds, and has no credential without one.
 fn add_hub_slots(
-    slots: &mut Vec<AccountSlot>,
+    slots: &mut Vec<CredentialSlot>,
     slug: &str,
     assigned: &[HubAssignment],
     own_pin: Option<&CredentialName>,
@@ -914,31 +915,31 @@ fn add_hub_slots(
     for assignment in assigned {
         let Some(name) = (1..=MAX_HUB_NAME_TRIES)
             .map(|number| match number {
-                1 => format!("{}{HUB_SUFFIX}", assignment.account),
-                _ => format!("{}{HUB_SUFFIX}-{number}", assignment.account),
+                1 => format!("{}{HUB_SUFFIX}", assignment.credential),
+                _ => format!("{}{HUB_SUFFIX}-{number}", assignment.credential),
             })
             .filter_map(|name| CredentialName::new(name).ok())
             .find(|name| Some(name) != own_pin && slots.iter().all(|slot| &slot.name != name))
         else {
-            warn!(provider = slug, account = %assignment.account, "left out a hub account with no free name");
+            warn!(provider = slug, credential = %assignment.credential, "left out a hub credential with no free name");
             continue;
         };
         let secret = match assignment.kind {
-            HubAccountKind::Keyless => Some(AccountSecret::Keyless),
-            HubAccountKind::Subscription | HubAccountKind::ApiKey => {
-                held(assignment).map(AccountSecret::from)
+            HubCredentialKind::Keyless => Some(CredentialSecret::Keyless),
+            HubCredentialKind::Subscription | HubCredentialKind::ApiKey => {
+                held(assignment).map(CredentialSecret::from)
             }
         };
-        let credential = secret.map(|secret| AccountCredential {
+        let credential = secret.map(|secret| ResolvedCredential {
             id: CredentialId::new(slug, name.clone()),
             secret,
             source: CredentialSource::Hub {
                 hub: assignment.hub.clone(),
-                account: assignment.account.clone(),
+                credential: assignment.credential.clone(),
             },
             identity: AccountIdentity::default(),
         });
-        slots.push(AccountSlot {
+        slots.push(CredentialSlot {
             name,
             credential,
             fallback: false,
@@ -946,7 +947,7 @@ fn add_hub_slots(
             configured: false,
             hub: Some(HubSlot {
                 hub: assignment.hub.clone(),
-                account: assignment.account.clone(),
+                credential: assignment.credential.clone(),
                 kind: assignment.kind,
             }),
         });
@@ -954,8 +955,8 @@ fn add_hub_slots(
 }
 
 /// Whether a pool that takes only `allowed` sources, or every source
-/// when `None`, keeps `slot`. A signed-out local account names no source.
-fn takes_source(slot: &AccountSlot, allowed: Option<&[SourceKind]>) -> bool {
+/// when `None`, keeps `slot`. A signed-out local credential names no source.
+fn takes_source(slot: &CredentialSlot, allowed: Option<&[SourceKind]>) -> bool {
     let source = match (&slot.credential, &slot.hub) {
         (Some(credential), _) => Some(credential.source.kind()),
         (None, Some(_)) => Some(SourceKind::Hub),
@@ -979,15 +980,15 @@ fn env_keys(var: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn api_key_credential(
+fn keyed_credential(
     slug: &str,
     name: &CredentialName,
     key: String,
     source: CredentialSource,
-) -> AccountCredential {
-    AccountCredential {
+) -> ResolvedCredential {
+    ResolvedCredential {
         id: CredentialId::new(slug, name.clone()),
-        secret: AccountSecret::ApiKey { key, host: None },
+        secret: CredentialSecret::ApiKey { key, host: None },
         source,
         identity: AccountIdentity::default(),
     }
@@ -995,46 +996,46 @@ fn api_key_credential(
 
 fn stored_credential(
     slug: &str,
-    (name, account): (CredentialName, StoredCredential),
-) -> AccountCredential {
-    AccountCredential {
+    (name, credential): (CredentialName, StoredCredential),
+) -> ResolvedCredential {
+    ResolvedCredential {
         id: CredentialId::new(slug, name),
-        secret: match account.secret {
-            StoredSecret::OAuth(tokens) => AccountSecret::OAuth(tokens),
-            StoredSecret::ApiKey(credentials) => AccountSecret::ApiKey {
+        secret: match credential.secret {
+            StoredSecret::OAuth(tokens) => CredentialSecret::OAuth(tokens),
+            StoredSecret::ApiKey(credentials) => CredentialSecret::ApiKey {
                 key: credentials.api_key,
                 host: credentials.host,
             },
         },
         source: CredentialSource::Stored,
-        identity: account.identity,
+        identity: credential.identity,
     }
 }
 
-/// Whether `accounts` hold signed-in accounts and every one is lend only.
-pub(crate) fn only_lend_only(accounts: &[AccountSlot]) -> bool {
-    accounts
+/// Whether `credentials` hold signed-in credentials and every one is lend only.
+pub(crate) fn only_lend_only(credentials: &[CredentialSlot]) -> bool {
+    credentials
         .iter()
         .all(|slot| slot.local_credential().is_none())
-        && accounts
+        && credentials
             .iter()
             .any(|slot| slot.lend_only && slot.credential.is_some())
 }
 
-/// Why `accounts` give this machine no credential: every signed-in one is
+/// Why `credentials` give this machine no credential: every signed-in one is
 /// lend only, or none is signed in.
-pub(crate) fn no_local_account_error(slug: &str, accounts: &[AccountSlot]) -> AgentError {
-    match only_lend_only(accounts) {
+pub(crate) fn no_local_credential_error(slug: &str, credentials: &[CredentialSlot]) -> AgentError {
+    match only_lend_only(credentials) {
         true => AgentError::Config {
             message: format!(
-                "every {slug} account here is lend only, so this machine's sessions have none to use; sign in to another account or let this machine use one again"
+                "every {slug} credential here is lend only, so this machine's sessions have none to use; sign in to another credential or let this machine use one again"
             ),
         },
-        false => no_account_error(slug),
+        false => no_credential_error(slug),
     }
 }
 
-pub(crate) fn no_account_error(slug: &str) -> AgentError {
+pub(crate) fn no_credential_error(slug: &str) -> AgentError {
     let env_var = credential_spec(slug)
         .ok()
         .and_then(|spec| spec.env_vars.into_iter().next());
@@ -1047,29 +1048,29 @@ pub(crate) fn no_account_error(slug: &str) -> AgentError {
     AgentError::Config { message }
 }
 
-/// `--account` and `CAUDRA_ACCOUNT`: `PROVIDER:NAME` or `PROVIDER:auto`, one
+/// `--credential` and `CAUDRA_CREDENTIAL`: `PROVIDER:NAME` or `PROVIDER:auto`, one
 /// or several separated by commas.
-pub fn parse_account_overrides(
+pub fn parse_credential_overrides(
     specs: &str,
-) -> Result<Vec<(String, CredentialSelection)>, AccountOverrideError> {
+) -> Result<Vec<(String, CredentialSelection)>, CredentialOverrideError> {
     specs
         .split(OVERRIDE_LIST_SEPARATOR)
         .map(str::trim)
         .filter(|spec| !spec.is_empty())
-        .map(parse_account_override)
+        .map(parse_credential_override)
         .collect()
 }
 
-pub fn parse_account_override(
+pub fn parse_credential_override(
     spec: &str,
-) -> Result<(String, CredentialSelection), AccountOverrideError> {
-    let (provider, account) = spec
+) -> Result<(String, CredentialSelection), CredentialOverrideError> {
+    let (provider, credential) = spec
         .split_once(OVERRIDE_SEPARATOR)
-        .filter(|(provider, account)| !provider.is_empty() && !account.is_empty())
-        .ok_or_else(|| AccountOverrideError::Shape(spec.to_owned()))?;
-    let selection = account
+        .filter(|(provider, credential)| !provider.is_empty() && !credential.is_empty())
+        .ok_or_else(|| CredentialOverrideError::Shape(spec.to_owned()))?;
+    let selection = credential
         .parse()
-        .map_err(|source| AccountOverrideError::Name {
+        .map_err(|source| CredentialOverrideError::Name {
             spec: spec.to_owned(),
             source,
         })?;
@@ -1091,7 +1092,7 @@ pub fn set_process_selection(provider: &str, selection: Option<CredentialSelecti
 
 /// Stores the user's choice and applies it to every routed provider of the
 /// slug at its next request.
-pub fn select_account(
+pub fn select_credential(
     dir: &StateDir,
     provider: &str,
     selection: &CredentialSelection,
@@ -1104,7 +1105,7 @@ pub fn select_account(
                 definition
                     .credentials
                     .iter()
-                    .any(|account| account.lend_only && account.name == name.as_str())
+                    .any(|credential| credential.lend_only && credential.name == name.as_str())
             })
     {
         return Err(AgentError::Config {
@@ -1117,7 +1118,7 @@ pub fn select_account(
     }
     persist_saved_selection(dir, provider, &saved_selection(provider, selection)).map_err(
         |error| AgentError::Config {
-            message: format!("failed to save the {provider} account selection: {error}"),
+            message: format!("failed to save the {provider} credential selection: {error}"),
         },
     )?;
     invalidate(Some(provider));
@@ -1125,7 +1126,7 @@ pub fn select_account(
 }
 
 /// Keeps this process's conversations, refusals, quota readings and
-/// `--account` pin on a renamed account, so its prompt cache stays warm.
+/// `--credential` pin on a renamed credential, so its prompt cache stays warm.
 pub(crate) fn follow_rename(provider: &str, from: &CredentialName, to: &CredentialName) {
     if let Some(selection) = OVERRIDES.write().unwrap().get_mut(provider)
         && *selection == CredentialSelection::Pinned(from.clone())
@@ -1154,72 +1155,72 @@ pub fn invalidate(provider: Option<&str>) {
     }
 }
 
-/// The account a subscription-only feature signs with: the pinned one when it
-/// is a subscription, else the first signed-in subscription account.
-pub fn oauth_account(provider: &str) -> Option<AccountCredential> {
-    account_where(provider, AccountCredential::is_oauth)
+/// The credential a subscription-only feature signs with: the pinned one when it
+/// is a subscription, else the first signed-in subscription credential.
+pub fn oauth_credential(provider: &str) -> Option<ResolvedCredential> {
+    provider_credential_where(provider, ResolvedCredential::is_oauth)
 }
 
-/// The account a key-only feature, such as an image API, signs with: the
+/// The credential a key-only feature, such as an image API, signs with: the
 /// pinned one when it holds an API key, else the first that does.
-pub fn api_key_account(provider: &str) -> Option<AccountCredential> {
-    account_where(provider, |credential| {
+pub fn api_key_credential(provider: &str) -> Option<ResolvedCredential> {
+    provider_credential_where(provider, |credential| {
         credential.optional_api_key().is_some()
     })
 }
 
-fn account_where(
+fn provider_credential_where(
     provider: &str,
-    accepts: impl Fn(&AccountCredential) -> bool,
-) -> Option<AccountCredential> {
+    accepts: impl Fn(&ResolvedCredential) -> bool,
+) -> Option<ResolvedCredential> {
     credential_where(&slug_state(provider).ok()?.snapshot(), accepts)
 }
 
-/// The pinned account of `snapshot` when `accepts` takes its credential, else
-/// the first such account this machine's sessions may use.
+/// The pinned credential of `snapshot` when `accepts` takes its credential, else
+/// the first such credential this machine's sessions may use.
 fn credential_where(
     snapshot: &PoolSnapshot,
-    accepts: impl Fn(&AccountCredential) -> bool,
-) -> Option<AccountCredential> {
-    let accepted = |slot: &AccountSlot| slot.local_credential().filter(|c| accepts(c)).cloned();
+    accepts: impl Fn(&ResolvedCredential) -> bool,
+) -> Option<ResolvedCredential> {
+    let accepted = |slot: &CredentialSlot| slot.local_credential().filter(|c| accepts(c)).cloned();
     let pinned = match &snapshot.selection {
         CredentialSelection::Pinned(name) => snapshot
-            .accounts
+            .credentials
             .iter()
             .find(|slot| &slot.name == name)
             .and_then(accepted),
         CredentialSelection::Auto => None,
     };
-    pinned.or_else(|| snapshot.accounts.iter().find_map(accepted))
+    pinned.or_else(|| snapshot.credentials.iter().find_map(accepted))
 }
 
-/// Whether every account of the slug signed in here is lend only, so this
+/// Whether every credential of the slug signed in here is lend only, so this
 /// machine's sessions have none, for a check that never builds a provider.
 pub fn lend_only_here(provider: &str) -> bool {
-    slug_state(provider).is_ok_and(|state| only_lend_only(&state.snapshot().accounts))
+    slug_state(provider).is_ok_and(|state| only_lend_only(&state.snapshot().credentials))
 }
 
-/// Whether the slug has an account this machine's sessions may sign with,
+/// Whether the slug has a credential this machine's sessions may sign with,
 /// as stored and configured now, without building a provider. A keyless
 /// provider always has one. The error names the `caudra auth login` to run,
-/// or says every signed-in account is lend only.
-pub fn require_account(provider: &str) -> Result<(), AgentError> {
-    local_account(provider, &slug_state(provider)?.snapshot())
+/// or says every signed-in credential is lend only.
+pub fn require_credential(provider: &str) -> Result<(), AgentError> {
+    check_local_credential(provider, &slug_state(provider)?.snapshot())
 }
 
-fn local_account(provider: &str, snapshot: &PoolSnapshot) -> Result<(), AgentError> {
+fn check_local_credential(provider: &str, snapshot: &PoolSnapshot) -> Result<(), AgentError> {
     if snapshot
-        .accounts
+        .credentials
         .iter()
         .any(|slot| slot.local_credential().is_some())
     {
         return Ok(());
     }
-    Err(no_local_account_error(provider, &snapshot.accounts))
+    Err(no_local_credential_error(provider, &snapshot.credentials))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AccountKind {
+pub enum CredentialKind {
     Subscription,
     StoredKey,
     EnvKey,
@@ -1230,20 +1231,20 @@ pub enum AccountKind {
     HubSubscription,
     /// A hub's API key, as the hub lent it.
     HubKey,
-    /// A hub account with no lease while its hub is unreachable.
+    /// A hub credential with no lease while its hub is unreachable.
     HubUnreachable,
 }
 
-/// One account as `/accounts` and `caudra auth status` list it.
+/// One credential as `/credentials` and `caudra auth status` list it.
 #[derive(Debug, Clone)]
-pub struct AccountStatus {
+pub struct CredentialStatus {
     pub name: String,
-    /// The hub's own name for an account a hub lends, which listings show
+    /// The hub's own name for a credential a hub lends, which listings show
     /// as `work (hub)`.
-    pub hub_account: Option<String>,
+    pub hub_credential: Option<String>,
     /// The hub that lends it, by the hub's id.
     pub hub: Option<String>,
-    pub kind: AccountKind,
+    pub kind: CredentialKind,
     pub billing: Billing,
     pub fallback: bool,
     /// This machine's own sessions never use it.
@@ -1259,19 +1260,19 @@ pub struct AccountStatus {
     /// holds, 0 when there is none, which a block never moves.
     pub read_at: u64,
     pub blocked_until: Option<u64>,
-    pub tier: AccountTier,
+    pub tier: CredentialTier,
     pub left_percent: Option<u8>,
     pub tightest_window: Option<WindowKind>,
 }
 
-impl AccountStatus {
-    /// The saved selection that pins it: a hub's account by its hub and the
+impl CredentialStatus {
+    /// The saved selection that pins it: a hub's credential by its hub and the
     /// hub's own name, which keep naming it whatever name the pool gives it.
     pub fn pin(&self) -> Option<SavedSelection> {
-        match (&self.hub, &self.hub_account) {
-            (Some(hub), Some(account)) => Some(SavedSelection::Hub {
+        match (&self.hub, &self.hub_credential) {
+            (Some(hub), Some(credential)) => Some(SavedSelection::Hub {
                 hub: hub.clone(),
-                credential: CredentialName::new(account).ok()?,
+                credential: CredentialName::new(credential).ok()?,
             }),
             _ => CredentialName::new(&self.name)
                 .ok()
@@ -1280,7 +1281,7 @@ impl AccountStatus {
     }
 }
 
-/// The account Auto gives a new conversation now.
+/// The credential Auto gives a new conversation now.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NextUp {
     pub name: String,
@@ -1292,20 +1293,20 @@ pub struct NextUp {
 pub struct PoolStatus {
     pub provider: String,
     pub selection: CredentialSelection,
-    /// The selection comes from `--account` or `CAUDRA_ACCOUNT`.
+    /// The selection comes from `--credential` or `CAUDRA_CREDENTIAL`.
     pub overridden: bool,
     pub strategy: SwitchStrategy,
     pub switch_below: u8,
     pub prefer_below: u8,
     /// The windows the thresholds watch, `None` for every window.
     pub windows: Option<Vec<QuotaWindowName>>,
-    pub accounts: Vec<AccountStatus>,
-    /// The account Auto gives a new conversation now, for any model, `None`
-    /// while no account is usable.
+    pub credentials: Vec<CredentialStatus>,
+    /// The credential Auto gives a new conversation now, for any model, `None`
+    /// while no credential is usable.
     pub next: Option<NextUp>,
 }
 
-/// Where every account of the slug stands, as of the latest readings.
+/// Where every credential of the slug stands, as of the latest readings.
 pub fn pool_status(provider: &str, model_id: Option<&str>) -> Result<PoolStatus, AgentError> {
     let state = slug_state(provider)?;
     if let Some(storage) = state.storage.as_ref() {
@@ -1315,12 +1316,12 @@ pub fn pool_status(provider: &str, model_id: Option<&str>) -> Result<PoolStatus,
     let now_ms = now_millis();
     let model_id = model_id.unwrap_or_default();
     let healths: Vec<_> = snapshot
-        .accounts
+        .credentials
         .iter()
         .map(|slot| state.health.get(slot.name.as_str()))
         .collect();
     let candidates: Vec<Candidate> = snapshot
-        .accounts
+        .credentials
         .iter()
         .zip(&healths)
         .map(|(slot, health)| Candidate {
@@ -1343,11 +1344,11 @@ pub fn pool_status(provider: &str, model_id: Option<&str>) -> Result<PoolStatus,
         now_ms,
     })
     .map(|(index, exhausted)| NextUp {
-        name: snapshot.accounts[index].name.to_string(),
+        name: snapshot.credentials[index].name.to_string(),
         exhausted,
     });
-    let accounts = snapshot
-        .accounts
+    let credentials = snapshot
+        .credentials
         .iter()
         .zip(&candidates)
         .zip(&healths)
@@ -1359,11 +1360,11 @@ pub fn pool_status(provider: &str, model_id: Option<&str>) -> Result<PoolStatus,
                 model_id,
                 now_ms,
             );
-            AccountStatus {
+            CredentialStatus {
                 name: slot.name.to_string(),
-                hub_account: slot.hub.as_ref().map(|lent| lent.account.to_string()),
+                hub_credential: slot.hub.as_ref().map(|lent| lent.credential.to_string()),
                 hub: slot.hub.as_ref().map(|lent| lent.hub.clone()),
-                kind: account_kind(slot),
+                kind: credential_kind(slot),
                 billing: slot.billing(),
                 fallback: slot.fallback,
                 lend_only: slot.lend_only,
@@ -1376,7 +1377,7 @@ pub fn pool_status(provider: &str, model_id: Option<&str>) -> Result<PoolStatus,
                 masked_key: slot
                     .credential
                     .as_ref()
-                    .and_then(AccountCredential::masked_key),
+                    .and_then(ResolvedCredential::masked_key),
                 env_var: slot
                     .credential
                     .as_ref()
@@ -1409,31 +1410,35 @@ pub fn pool_status(provider: &str, model_id: Option<&str>) -> Result<PoolStatus,
         switch_below: switching.switch_below,
         prefer_below: switching.prefer_below,
         windows: switching.windows,
-        accounts,
+        credentials,
         next,
     })
 }
 
-fn account_kind(slot: &AccountSlot) -> AccountKind {
+fn credential_kind(slot: &CredentialSlot) -> CredentialKind {
     match (
         slot.credential.as_ref(),
         slot.hub.as_ref().map(|lent| lent.kind),
     ) {
-        (None, Some(_)) => AccountKind::HubUnreachable,
-        (Some(_), Some(HubAccountKind::Subscription)) => AccountKind::HubSubscription,
-        (Some(_), Some(HubAccountKind::ApiKey)) => AccountKind::HubKey,
-        (Some(_), Some(HubAccountKind::Keyless)) => AccountKind::Keyless,
-        (None, None) => AccountKind::SignedOut,
+        (None, Some(_)) => CredentialKind::HubUnreachable,
+        (Some(_), Some(HubCredentialKind::Subscription)) => CredentialKind::HubSubscription,
+        (Some(_), Some(HubCredentialKind::ApiKey)) => CredentialKind::HubKey,
+        (Some(_), Some(HubCredentialKind::Keyless)) => CredentialKind::Keyless,
+        (None, None) => CredentialKind::SignedOut,
         (Some(credential), None) => match (&credential.secret, &credential.source) {
-            (AccountSecret::OAuth(_), _) => AccountKind::Subscription,
-            (AccountSecret::Keyless, _) => AccountKind::Keyless,
+            (CredentialSecret::OAuth(_), _) => CredentialKind::Subscription,
+            (CredentialSecret::Keyless, _) => CredentialKind::Keyless,
             (
-                AccountSecret::ApiKey { .. },
+                CredentialSecret::ApiKey { .. },
                 CredentialSource::Stored | CredentialSource::StoredAt(_),
-            ) => AccountKind::StoredKey,
-            (AccountSecret::ApiKey { .. }, CredentialSource::Env(_)) => AccountKind::EnvKey,
-            (AccountSecret::ApiKey { .. }, CredentialSource::Config) => AccountKind::ConfigKey,
-            (AccountSecret::ApiKey { .. }, CredentialSource::Hub { .. }) => AccountKind::HubKey,
+            ) => CredentialKind::StoredKey,
+            (CredentialSecret::ApiKey { .. }, CredentialSource::Env(_)) => CredentialKind::EnvKey,
+            (CredentialSecret::ApiKey { .. }, CredentialSource::Config) => {
+                CredentialKind::ConfigKey
+            }
+            (CredentialSecret::ApiKey { .. }, CredentialSource::Hub { .. }) => {
+                CredentialKind::HubKey
+            }
         },
     }
 }
@@ -1442,22 +1447,22 @@ pub(crate) fn percent(left: f32) -> u8 {
     left.round().clamp(0.0, 100.0) as u8
 }
 
-/// Asks one account's provider for its quota, and records the windows it
+/// Asks one credential's provider for its quota, and records the windows it
 /// reports so switching sees them.
-pub async fn fetch_account_usage(
+pub async fn fetch_credential_usage(
     provider: &str,
-    account: &str,
+    credential: &str,
     timeouts: Timeouts,
 ) -> Result<Option<ProviderUsage>, AgentError> {
     let state = slug_state(provider)?;
     let snapshot = state.snapshot();
-    let credential = snapshot
-        .position(account)
-        .and_then(|index| snapshot.accounts[index].credential.clone())
+    let resolved = snapshot
+        .position(credential)
+        .and_then(|index| snapshot.credentials[index].credential.clone())
         .ok_or_else(|| AgentError::Config {
-            message: format!("{provider} has no signed-in account named `{account}`"),
+            message: format!("{provider} has no signed-in credential named `{credential}`"),
         })?;
-    let instance = state.instance(&credential, timeouts, &current())?;
+    let instance = state.instance(&resolved, timeouts, &current())?;
     let usage = instance.fetch_usage().await?;
     if let Some(usage) = &usage {
         let windows: Vec<QuotaWindow> = usage
@@ -1467,19 +1472,19 @@ pub async fn fetch_account_usage(
             .collect();
         let row = state
             .health
-            .observe(account, QuotaSource::Usage, windows, now_millis());
+            .observe(credential, QuotaSource::Usage, windows, now_millis());
         state.persist_health(row);
     }
     Ok(usage)
 }
 
-/// Tells the hub that lends `provider`'s `account` the windows this process
+/// Tells the hub that lends `provider`'s `credential` the windows this process
 /// holds of it again, however long ago they were read and whether or not
 /// they moved, as after the hub restarted and forgot them. Does nothing
-/// for an account no hub lends or with no windows.
-pub fn report_reading_to_hub(provider: &str, account: &str) -> Result<(), AgentError> {
+/// for a credential no hub lends or with no windows.
+pub fn report_reading_to_hub(provider: &str, credential: &str) -> Result<(), AgentError> {
     let state = slug_state(provider)?;
-    if let Some(row) = state.health.reading(account) {
+    if let Some(row) = state.health.reading(credential) {
         state.report_to_hub(&row);
     }
     Ok(())
@@ -1489,10 +1494,10 @@ pub fn report_reading_to_hub(provider: &str, account: &str) -> Result<(), AgentE
 /// every pool, so nothing it answers reaches switching or persisted health.
 /// `None` when the provider reports no quota.
 pub async fn fetch_quota(
-    credential: &AccountCredential,
+    credential: &ResolvedCredential,
     timeouts: Timeouts,
 ) -> Result<Option<Vec<QuotaWindow>>, AgentError> {
-    create_for_account(&credential.id.provider, credential, timeouts, &current())?
+    create_for_credential(&credential.id.provider, credential, timeouts, &current())?
         .fetch_quota()
         .await
 }
@@ -1503,8 +1508,8 @@ pub(crate) mod test_support {
 
     use super::*;
 
-    pub(crate) fn slot(credential: AccountCredential, fallback: bool) -> AccountSlot {
-        AccountSlot {
+    pub(crate) fn slot(credential: ResolvedCredential, fallback: bool) -> CredentialSlot {
+        CredentialSlot {
             hub: None,
             name: credential.id.name.clone(),
             credential: Some(credential),
@@ -1514,13 +1519,13 @@ pub(crate) mod test_support {
         }
     }
 
-    /// `slots` with `assignment` added as the hub account it is, signed in
+    /// `slots` with `assignment` added as the hub credential it is, signed in
     /// with `lease`, or with no credential while the hub lent none.
     pub(crate) fn with_hub_slot(
-        mut slots: Vec<AccountSlot>,
+        mut slots: Vec<CredentialSlot>,
         assignment: &HubAssignment,
         lease: Option<Lease>,
-    ) -> Vec<AccountSlot> {
+    ) -> Vec<CredentialSlot> {
         add_hub_slots(
             &mut slots,
             &assignment.provider,
@@ -1532,11 +1537,11 @@ pub(crate) mod test_support {
     }
 
     pub(crate) fn snapshot(
-        accounts: Vec<AccountSlot>,
+        credentials: Vec<CredentialSlot>,
         selection: CredentialSelection,
     ) -> PoolSnapshot {
         PoolSnapshot {
-            accounts,
+            credentials,
             selection,
             overridden: false,
             strategy: Strategy::Ordered,
@@ -1566,7 +1571,7 @@ mod tests {
     const HUB: &str = "hub-node-id";
     const WORK_HUB: &str = "work-hub";
     const WORK_HUB_NUMBERED: &str = "work-hub-2";
-    const EVERY_LEND_ONLY: &str = "every test-provider account here is lend only";
+    const EVERY_LEND_ONLY: &str = "every test-provider credential here is lend only";
     const NO_CREDENTIALS: &str = "no saved credentials for 'test-provider'";
 
     fn spec(env_vars: &[&str], keyless: bool, config_key: Option<&str>) -> CredentialSpec {
@@ -1602,7 +1607,7 @@ mod tests {
         )
     }
 
-    fn names(slots: &[AccountSlot]) -> Vec<(String, bool)> {
+    fn names(slots: &[CredentialSlot]) -> Vec<(String, bool)> {
         slots
             .iter()
             .map(|slot| (slot.name.to_string(), slot.credential.is_some()))
@@ -1610,11 +1615,11 @@ mod tests {
     }
 
     fn unique_var(label: &str) -> String {
-        format!("CAUDRA_TEST_ACCOUNTS_{label}_{}", fastrand::u32(..))
+        format!("CAUDRA_TEST_CREDENTIALS_{label}_{}", fastrand::u32(..))
     }
 
     #[test]
-    fn configured_accounts_lead_and_stored_ones_follow() {
+    fn configured_credentials_lead_and_stored_ones_follow() {
         let slots = union(
             SLUG,
             &spec(&[], false, None),
@@ -1682,26 +1687,26 @@ mod tests {
         unsafe { env::remove_var(&var) };
 
         assert_eq!(names(&slots), vec![(WORK.into(), true)]);
-        let refused = local_account(SLUG, &pool(slots)).unwrap_err();
+        let refused = check_local_credential(SLUG, &pool(slots)).unwrap_err();
         assert!(refused.to_string().contains(EVERY_LEND_ONLY), "{refused}");
     }
 
     #[test_case(true, vec![("default".into(), true)] ; "keyless_provider")]
     #[test_case(false, vec![] ; "keyed_provider")]
-    fn keyless_providers_get_one_account(keyless: bool, expected: Vec<(String, bool)>) {
+    fn keyless_providers_get_one_credential(keyless: bool, expected: Vec<(String, bool)>) {
         let slots = union(SLUG, &spec(&[], keyless, None), &[], Vec::new());
         assert_eq!(names(&slots), expected);
     }
 
     #[test]
-    fn a_keyless_provider_always_has_an_account() {
-        assert!(require_account(KEYLESS_SLUG).is_ok());
+    fn a_keyless_provider_always_has_a_credential() {
+        assert!(require_credential(KEYLESS_SLUG).is_ok());
     }
 
     #[test_case("anthropic:team", "anthropic", "team" ; "pinned")]
     #[test_case("openai:auto", "openai", "auto" ; "auto")]
     fn overrides_parse(spec: &str, provider: &str, selection: &str) {
-        let parsed = parse_account_overrides(spec).unwrap();
+        let parsed = parse_credential_overrides(spec).unwrap();
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0].0, provider);
         assert_eq!(parsed[0].1.to_string(), selection);
@@ -1710,7 +1715,7 @@ mod tests {
     #[test]
     fn overrides_take_lists() {
         assert_eq!(
-            parse_account_overrides("anthropic:team, openai:auto")
+            parse_credential_overrides("anthropic:team, openai:auto")
                 .unwrap()
                 .len(),
             2
@@ -1719,20 +1724,20 @@ mod tests {
 
     #[test_case("anthropic" ; "no_separator")]
     #[test_case(":team" ; "no_provider")]
-    #[test_case("anthropic:" ; "no_account")]
+    #[test_case("anthropic:" ; "no_credential")]
     fn malformed_overrides_are_refused(spec: &str) {
         assert_eq!(
-            parse_account_overrides(spec),
-            Err(AccountOverrideError::Shape(spec.to_owned()))
+            parse_credential_overrides(spec),
+            Err(CredentialOverrideError::Shape(spec.to_owned()))
         );
     }
 
-    fn key_slot(name: &str, key: &str) -> AccountSlot {
+    fn key_slot(name: &str, key: &str) -> CredentialSlot {
         test_support::slot(stored_credential(SLUG, stored(name, key, 1)), false)
     }
 
-    fn login_slot(name: &str, subject: &str) -> AccountSlot {
-        let account = StoredCredential {
+    fn login_slot(name: &str, subject: &str) -> CredentialSlot {
+        let credential = StoredCredential {
             secret: StoredSecret::OAuth(caudra_storage::auth::OAuthTokens {
                 access: name.to_owned(),
                 refresh: name.to_owned(),
@@ -1746,31 +1751,31 @@ mod tests {
             created_at: 1,
         };
         test_support::slot(
-            stored_credential(SLUG, (CredentialName::new(name).unwrap(), account)),
+            stored_credential(SLUG, (CredentialName::new(name).unwrap(), credential)),
             false,
         )
     }
 
-    fn pool(accounts: Vec<AccountSlot>) -> PoolSnapshot {
-        test_support::snapshot(accounts, CredentialSelection::Auto)
+    fn pool(credentials: Vec<CredentialSlot>) -> PoolSnapshot {
+        test_support::snapshot(credentials, CredentialSelection::Auto)
     }
 
-    fn lend_only(slot: AccountSlot) -> AccountSlot {
-        AccountSlot {
+    fn lend_only(slot: CredentialSlot) -> CredentialSlot {
+        CredentialSlot {
             lend_only: true,
             ..slot
         }
     }
 
-    fn has_key(credential: &AccountCredential) -> bool {
+    fn has_key(credential: &ResolvedCredential) -> bool {
         credential.optional_api_key().is_some()
     }
 
-    #[test_case(login_slot, AccountCredential::is_oauth ; "a_subscription")]
+    #[test_case(login_slot, ResolvedCredential::is_oauth ; "a_subscription")]
     #[test_case(key_slot, has_key ; "an_api_key")]
-    fn a_feature_never_signs_with_a_lend_only_account(
-        slot: fn(&str, &str) -> AccountSlot,
-        accepts: fn(&AccountCredential) -> bool,
+    fn a_feature_never_signs_with_a_lend_only_credential(
+        slot: fn(&str, &str) -> CredentialSlot,
+        accepts: fn(&ResolvedCredential) -> bool,
     ) {
         let pinned = test_support::snapshot(
             vec![lend_only(slot(WORK, ALICE)), slot(PERSONAL, BOB)],
@@ -1784,12 +1789,15 @@ mod tests {
         assert!(credential_where(&pool(vec![lend_only(slot(WORK, ALICE))]), accepts).is_none());
     }
 
-    #[test_case(vec![key_slot(WORK, KEY)], None ; "a_usable_account")]
+    #[test_case(vec![key_slot(WORK, KEY)], None ; "a_usable_credential")]
     #[test_case(vec![lend_only(key_slot(WORK, KEY)), key_slot(PERSONAL, OTHER_KEY)], None ; "one_usable_beside_a_lend_only_one")]
     #[test_case(vec![lend_only(key_slot(WORK, KEY))], Some(EVERY_LEND_ONLY) ; "only_lend_only")]
     #[test_case(Vec::new(), Some(NO_CREDENTIALS) ; "none")]
-    fn this_machine_needs_an_account_it_may_use(accounts: Vec<AccountSlot>, refusal: Option<&str>) {
-        let refused = local_account(SLUG, &pool(accounts))
+    fn this_machine_needs_a_credential_it_may_use(
+        credentials: Vec<CredentialSlot>,
+        refusal: Option<&str>,
+    ) {
+        let refused = check_local_credential(SLUG, &pool(credentials))
             .err()
             .map(|error| error.to_string());
 
@@ -1808,10 +1816,10 @@ mod tests {
     #[test_case(vec![login_slot(PERSONAL, ALICE), login_slot(TEAM, ALICE)], vec![login_slot(WORK, ALICE)], &[] ; "two_leavers_claim_one_arrival")]
     #[test_case(vec![login_slot(PERSONAL, ALICE)], vec![login_slot(WORK, BOB)], &[] ; "another_identity_is_new")]
     #[test_case(vec![key_slot(PERSONAL, KEY)], vec![key_slot(WORK, OTHER_KEY)], &[] ; "another_key_is_new")]
-    #[test_case(vec![login_slot(PERSONAL, ALICE)], vec![login_slot(PERSONAL, ALICE), login_slot(WORK, ALICE)], &[] ; "an_account_that_stayed_is_not_renamed")]
-    fn a_renamed_account_is_found_by_what_it_is(
-        before: Vec<AccountSlot>,
-        after: Vec<AccountSlot>,
+    #[test_case(vec![login_slot(PERSONAL, ALICE)], vec![login_slot(PERSONAL, ALICE), login_slot(WORK, ALICE)], &[] ; "a_credential_that_stayed_is_not_renamed")]
+    fn a_renamed_credential_is_found_by_what_it_is(
+        before: Vec<CredentialSlot>,
+        after: Vec<CredentialSlot>,
         expected: &[(&str, &str)],
     ) {
         let expected: Vec<(String, String)> = expected
@@ -1821,11 +1829,11 @@ mod tests {
         assert_eq!(renamed(&pool(before), &pool(after)), expected);
     }
 
-    fn assignment(account: &str, kind: HubAccountKind) -> HubAssignment {
+    fn assignment(credential: &str, kind: HubCredentialKind) -> HubAssignment {
         HubAssignment {
             hub: HUB.to_owned(),
             provider: SLUG.to_owned(),
-            account: CredentialName::new(account).unwrap(),
+            credential: CredentialName::new(credential).unwrap(),
             kind,
         }
     }
@@ -1837,23 +1845,23 @@ mod tests {
         })
     }
 
-    /// A hub account joins the pool under a name of its own, numbered past
-    /// any account that holds it, and names the hub's account to show.
+    /// A hub credential joins the pool under a name of its own, numbered past
+    /// any credential that holds it, and names the hub's credential to show.
     #[test]
-    fn a_hub_account_never_takes_a_local_name() {
+    fn a_hub_credential_never_takes_a_local_name() {
         let mut slots = vec![key_slot(WORK, KEY), key_slot(WORK_HUB, OTHER_KEY)];
 
         add_hub_slots(
             &mut slots,
             SLUG,
-            &[assignment(WORK, HubAccountKind::ApiKey)],
+            &[assignment(WORK, HubCredentialKind::ApiKey)],
             None,
             lent_key,
         );
 
         let added = slots.last().unwrap();
         assert_eq!(added.name.as_str(), WORK_HUB_NUMBERED);
-        assert_eq!(account_kind(added), AccountKind::HubKey);
+        assert_eq!(credential_kind(added), CredentialKind::HubKey);
         assert_eq!(
             added
                 .credential
@@ -1861,22 +1869,22 @@ mod tests {
                 .map(|credential| &credential.source),
             Some(&CredentialSource::Hub {
                 hub: HUB.to_owned(),
-                account: CredentialName::new(WORK).unwrap(),
+                credential: CredentialName::new(WORK).unwrap(),
             })
         );
     }
 
-    /// While the hub is unreachable and nothing is held, the account stays
+    /// While the hub is unreachable and nothing is held, the credential stays
     /// listed with no credential, so routing passes over it to the local
-    /// accounts.
+    /// credentials.
     #[test]
-    fn a_hub_account_with_no_lease_reads_unreachable() {
+    fn a_hub_credential_with_no_lease_reads_unreachable() {
         let mut slots = vec![key_slot(PERSONAL, KEY)];
 
         add_hub_slots(
             &mut slots,
             SLUG,
-            &[assignment(WORK, HubAccountKind::Subscription)],
+            &[assignment(WORK, HubCredentialKind::Subscription)],
             None,
             |_| None,
         );
@@ -1885,25 +1893,25 @@ mod tests {
             names(&slots),
             vec![(PERSONAL.into(), true), (WORK_HUB.into(), false)]
         );
-        assert_eq!(account_kind(&slots[1]), AccountKind::HubUnreachable);
+        assert_eq!(credential_kind(&slots[1]), CredentialKind::HubUnreachable);
     }
 
     /// A keyless provider the hub defined needs nothing lent, so its
-    /// account signs in while the hub is unreachable too.
+    /// credential signs in while the hub is unreachable too.
     #[test]
-    fn a_keyless_hub_account_signs_in_with_no_lease() {
+    fn a_keyless_hub_credential_signs_in_with_no_lease() {
         let mut slots = Vec::new();
 
         add_hub_slots(
             &mut slots,
             SLUG,
-            &[assignment(WORK, HubAccountKind::Keyless)],
+            &[assignment(WORK, HubCredentialKind::Keyless)],
             None,
             |_| None,
         );
 
         assert_eq!(names(&slots), vec![(WORK_HUB.into(), true)]);
-        assert_eq!(account_kind(&slots[0]), AccountKind::Keyless);
+        assert_eq!(credential_kind(&slots[0]), CredentialKind::Keyless);
     }
 
     #[test_case(None, &[PERSONAL, WORK_HUB] ; "every_source_by_default")]
@@ -1917,7 +1925,7 @@ mod tests {
         add_hub_slots(
             &mut slots,
             SLUG,
-            &[assignment(WORK, HubAccountKind::ApiKey)],
+            &[assignment(WORK, HubCredentialKind::ApiKey)],
             None,
             lent_key,
         );
@@ -1928,9 +1936,9 @@ mod tests {
         assert_eq!(kept, expected);
     }
 
-    /// A pin of a hub account is saved by its hub and the hub's own name,
-    /// so a local account that later takes the name the hub account showed
-    /// never inherits it: the pin moves with the hub account to its new
+    /// A pin of a hub credential is saved by its hub and the hub's own name,
+    /// so a local credential that later takes the name the hub credential showed
+    /// never inherits it: the pin moves with the hub credential to its new
     /// name.
     #[test]
     fn a_hub_pin_survives_a_colliding_local_name() {
@@ -1939,12 +1947,12 @@ mod tests {
             credential: CredentialName::new(WORK).unwrap(),
         };
         let pool = |local: &[&str]| {
-            let mut slots: Vec<AccountSlot> =
+            let mut slots: Vec<CredentialSlot> =
                 local.iter().map(|name| key_slot(name, OTHER_KEY)).collect();
             add_hub_slots(
                 &mut slots,
                 SLUG,
-                &[assignment(WORK, HubAccountKind::ApiKey)],
+                &[assignment(WORK, HubCredentialKind::ApiKey)],
                 None,
                 lent_key,
             );
@@ -1964,17 +1972,17 @@ mod tests {
         assert!(slot.hub.is_some());
     }
 
-    /// A local pin keeps its name from a hub account, so the hub account
-    /// never takes the pin of a local account gone from the pool.
+    /// A local pin keeps its name from a hub credential, so the hub credential
+    /// never takes the pin of a local credential gone from the pool.
     #[test]
-    fn a_hub_account_never_takes_a_local_pins_name() {
+    fn a_hub_credential_never_takes_a_local_pins_name() {
         let mut slots = vec![key_slot(PERSONAL, KEY)];
         let pinned = CredentialName::new(WORK_HUB).unwrap();
 
         add_hub_slots(
             &mut slots,
             SLUG,
-            &[assignment(WORK, HubAccountKind::ApiKey)],
+            &[assignment(WORK, HubCredentialKind::ApiKey)],
             Some(&pinned),
             lent_key,
         );
@@ -1983,7 +1991,7 @@ mod tests {
     }
 
     #[test]
-    fn a_hub_pin_reads_automatic_once_the_hub_account_is_gone() {
+    fn a_hub_pin_reads_automatic_once_the_hub_credential_is_gone() {
         let hub_pin = SavedSelection::Hub {
             hub: HUB.to_owned(),
             credential: CredentialName::new(WORK).unwrap(),
@@ -1995,8 +2003,8 @@ mod tests {
         );
     }
 
-    #[test_case(PERSONAL, WORK ; "a_pin_on_the_account_follows_it")]
-    #[test_case(TEAM, TEAM ; "a_pin_on_another_account_stays")]
+    #[test_case(PERSONAL, WORK ; "a_pin_on_the_credential_follows_it")]
+    #[test_case(TEAM, TEAM ; "a_pin_on_another_credential_stays")]
     fn a_rename_carries_the_process_pin(pinned: &str, expected: &str) {
         let pin = |name: &str| CredentialSelection::Pinned(CredentialName::new(name).unwrap());
         let slug = format!("{PIN_SLUG}-{pinned}");

@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex};
 use flume::Sender;
 use serde_json::Value;
 
-use crate::accounts::AccountCredential;
+use crate::credentials::ResolvedCredential;
 use crate::model::Model;
 use crate::provider::{BoxFuture, Provider, WireRequest};
 use crate::{
@@ -40,10 +40,13 @@ pub struct Synthetic {
 }
 
 impl Synthetic {
-    pub fn new(account: &AccountCredential, timeouts: super::Timeouts) -> Result<Self, AgentError> {
+    pub fn new(
+        credential: &ResolvedCredential,
+        timeouts: super::Timeouts,
+    ) -> Result<Self, AgentError> {
         Ok(Self {
             compat: OpenAiCompatProvider::new(&CONFIG, timeouts),
-            auth: Arc::new(Mutex::new(ResolvedAuth::bearer(account.api_key()?))),
+            auth: Arc::new(Mutex::new(ResolvedAuth::bearer(credential.api_key()?))),
             system_prefix: None,
         })
     }

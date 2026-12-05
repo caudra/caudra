@@ -11,11 +11,11 @@ use caudra_agent::automation::clock::{Clock, SystemClock};
 use caudra_agent::notice::SessionNotice;
 use caudra_agent::notice::accounts::{account_switch_record, provider_display_name};
 use caudra_config::providers::ProvidersConfig;
-use caudra_providers::accounts::{
-    AccountExhaustion, AccountKind, AccountStatus, PoolStatus, RoutedAccount, SelectionMode,
-    account_providers, fetch_account_usage, forget_account, move_credential, pool_status,
-    rename_credential, select_account, set_process_selection, set_provider_order, set_strategy,
-    set_thresholds,
+use caudra_providers::credentials::{
+    CredentialExhaustion, CredentialKind, CredentialStatus, PoolStatus, RoutedCredential,
+    SelectionMode, credential_providers, fetch_credential_usage, forget_credential,
+    move_credential, pool_status, rename_credential, select_credential, set_process_selection,
+    set_provider_order, set_strategy, set_thresholds,
 };
 use caudra_providers::{AgentError, Timeouts};
 use caudra_storage::credentials::{CredentialName, CredentialSelection};
@@ -101,7 +101,7 @@ impl App {
                 return self.open_model_picker_for(self.exhausted_task.clone());
             }
             AccountsAction::Select { selection, retry } => {
-                select_account(&self.storage, &provider, &selection).map(|()| {
+                select_credential(&self.storage, &provider, &selection).map(|()| {
                     self.flash(selected_message(&display, &selection));
                     if retry {
                         self.retry_now();
@@ -123,7 +123,7 @@ impl App {
                 })
             }
             AccountsAction::Remove(name) => {
-                forget_account(&self.storage, &provider, &name).map(drop)
+                forget_credential(&self.storage, &provider, &name).map(drop)
             }
             AccountsAction::Move { name, offset } => {
                 keep = Some(name.to_string());
@@ -167,7 +167,7 @@ impl App {
             let mut failures = Vec::new();
             for (provider, account) in accounts {
                 if let Err(error) =
-                    fetch_account_usage(&provider, &account, Timeouts::default()).await
+                    fetch_credential_usage(&provider, &account, Timeouts::default()).await
                 {
                     failures.push(format!("{provider} {account}: {error}"));
                 }
@@ -203,7 +203,7 @@ impl App {
             return Dirty::NO;
         }
         let subscription = self.usage_accounts.iter().any(|account| {
-            account.name == routed.name && account.kind == AccountKind::Subscription
+            account.name == routed.name && account.kind == CredentialKind::Subscription
         });
         if subscription {
             let target = (routed.provider.clone(), routed.name.clone());
@@ -226,7 +226,7 @@ impl App {
         let model = &self.state.model;
         let home = model.provider.to_string();
         let mut providers = Vec::new();
-        for provider in account_providers(&home) {
+        for provider in credential_providers(&home) {
             let model_id = (provider == home).then_some(model.id.as_str());
             let pool = match pool_status(&provider, model_id) {
                 Ok(pool) => pool,
@@ -371,7 +371,7 @@ impl App {
         &mut self,
         chat_idx: usize,
         main_agent: bool,
-        exhaustion: &AccountExhaustion,
+        exhaustion: &CredentialExhaustion,
         notice: Option<SessionNotice>,
     ) {
         let chat = &mut self.chats[chat_idx];
@@ -405,7 +405,7 @@ pub(super) fn now_ms() -> u64 {
 /// Only while `provider`, the model's, has another account to move to, and
 /// only once a request has said which one it went to.
 pub(super) fn account_chip<'a>(
-    routed: Option<&'a RoutedAccount>,
+    routed: Option<&'a RoutedCredential>,
     provider: &str,
 ) -> Option<AccountChip<'a>> {
     routed
@@ -421,7 +421,7 @@ pub(super) fn account_chip<'a>(
 
 /// The chip names a renamed account by its new name before the next request.
 fn follow_rename(
-    routed: Option<&mut RoutedAccount>,
+    routed: Option<&mut RoutedCredential>,
     provider: &str,
     from: &CredentialName,
     to: &CredentialName,
@@ -434,7 +434,7 @@ fn follow_rename(
 }
 
 /// Whether the quota reading, if any, is older than [`OPEN_REFRESH_AGE`].
-fn stale(account: &AccountStatus, now_ms: u64) -> bool {
+fn stale(account: &CredentialStatus, now_ms: u64) -> bool {
     account.observed_at < now_ms.saturating_sub(OPEN_REFRESH_AGE.as_millis() as u64)
 }
 
@@ -442,28 +442,28 @@ fn stale(account: &AccountStatus, now_ms: u64) -> bool {
 /// `(provider, account)`. Keys report no quota to ask for.
 fn subscriptions(
     view: &AccountsView,
-    wanted: impl Fn(&AccountStatus) -> bool,
+    wanted: impl Fn(&CredentialStatus) -> bool,
 ) -> Vec<(String, String)> {
     view.providers
         .iter()
         .flat_map(|pool| {
             pool.pool
-                .accounts
+                .credentials
                 .iter()
-                .filter(|account| account.kind == AccountKind::Subscription && wanted(account))
+                .filter(|account| account.kind == CredentialKind::Subscription && wanted(account))
                 .map(|account| (pool.provider.clone(), account.name.clone()))
         })
         .collect()
 }
 
 /// `current`, else the pinned account, moved to the front.
-fn current_first(pool: PoolStatus, current: Option<&str>) -> Vec<AccountStatus> {
+fn current_first(pool: PoolStatus, current: Option<&str>) -> Vec<CredentialStatus> {
     let pinned = match &pool.selection {
         CredentialSelection::Pinned(name) => Some(name.as_str()),
         CredentialSelection::Auto => None,
     };
     let lead = current.or(pinned).map(str::to_owned);
-    let mut accounts = pool.accounts;
+    let mut accounts = pool.credentials;
     if let Some(index) =
         lead.and_then(|lead| accounts.iter().position(|account| account.name == lead))
     {
@@ -483,7 +483,7 @@ fn selected_message(display: &str, selection: &CredentialSelection) -> String {
 #[cfg(test)]
 mod tests {
     use caudra_providers::Billing;
-    use caudra_providers::accounts::AccountTier;
+    use caudra_providers::credentials::CredentialTier;
     use test_case::test_case;
 
     use super::*;
@@ -501,14 +501,14 @@ mod tests {
     #[test_case(OPENAI, PERSONAL, PERSONAL ; "another_providers_account_is_left_alone")]
     #[test_case(PROVIDER, API, API ; "another_account_is_left_alone")]
     fn a_rename_moves_the_chip(provider: &str, routed_name: &str, expected: &str) {
-        let mut routed = RoutedAccount {
+        let mut routed = RoutedCredential {
             provider: PROVIDER.into(),
             name: routed_name.into(),
             billing: Billing::Subscription,
             mode: SelectionMode::Auto,
             left_percent: None,
             tightest_window: None,
-            tier: AccountTier::Healthy,
+            tier: CredentialTier::Healthy,
             pool_size: 2,
         };
         let from = CredentialName::new(PERSONAL).unwrap();
@@ -519,13 +519,13 @@ mod tests {
         assert_eq!(routed.name, expected);
     }
 
-    fn status(name: &str, kind: AccountKind, observed_at: u64) -> AccountStatus {
-        AccountStatus {
+    fn status(name: &str, kind: CredentialKind, observed_at: u64) -> CredentialStatus {
+        CredentialStatus {
             name: name.into(),
-            hub_account: None,
+            hub_credential: None,
             hub: None,
             kind,
-            billing: Billing::from_oauth(kind == AccountKind::Subscription),
+            billing: Billing::from_oauth(kind == CredentialKind::Subscription),
             fallback: false,
             lend_only: false,
             configured: false,
@@ -536,18 +536,18 @@ mod tests {
             observed_at,
             read_at: observed_at,
             blocked_until: None,
-            tier: AccountTier::Healthy,
+            tier: CredentialTier::Healthy,
             left_percent: None,
             tightest_window: None,
         }
     }
 
-    #[test_case(AccountKind::Subscription, 0, true ; "never_read")]
-    #[test_case(AccountKind::Subscription, NOW_MS - 2 * MINUTE_MS, true ; "read_before_the_age")]
-    #[test_case(AccountKind::Subscription, NOW_MS - MINUTE_MS / 2, false ; "read_just_now")]
-    #[test_case(AccountKind::StoredKey, 0, false ; "a_key_reports_no_quota")]
-    #[test_case(AccountKind::SignedOut, 0, false ; "signed_out_cannot_be_asked")]
-    fn opening_asks_only_stale_subscriptions(kind: AccountKind, observed_at: u64, asked: bool) {
+    #[test_case(CredentialKind::Subscription, 0, true ; "never_read")]
+    #[test_case(CredentialKind::Subscription, NOW_MS - 2 * MINUTE_MS, true ; "read_before_the_age")]
+    #[test_case(CredentialKind::Subscription, NOW_MS - MINUTE_MS / 2, false ; "read_just_now")]
+    #[test_case(CredentialKind::StoredKey, 0, false ; "a_key_reports_no_quota")]
+    #[test_case(CredentialKind::SignedOut, 0, false ; "signed_out_cannot_be_asked")]
+    fn opening_asks_only_stale_subscriptions(kind: CredentialKind, observed_at: u64, asked: bool) {
         let view = AccountsView {
             providers: vec![ProviderAccounts {
                 provider: PROVIDER.into(),
@@ -560,7 +560,7 @@ mod tests {
                     switch_below: 5,
                     prefer_below: 20,
                     windows: None,
-                    accounts: vec![status(PERSONAL, kind, observed_at)],
+                    credentials: vec![status(PERSONAL, kind, observed_at)],
                     next: None,
                 },
                 current: None,

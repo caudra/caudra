@@ -13,7 +13,7 @@ use crate::animation::spinner_frame;
 use crate::config_problems::ConfigProblem;
 use crate::{LinkStatus, pointer, theme};
 
-use caudra_providers::accounts::{AccountTier, WindowKind};
+use caudra_providers::credentials::{CredentialTier, WindowKind};
 use caudra_providers::{NOT_BILLED_MARK, format_tokens};
 use caudra_storage::sessions::PermissionMode;
 use caudra_workbench::PointerShape;
@@ -419,7 +419,7 @@ pub struct AccountChip<'a> {
     pub left_percent: Option<u8>,
     /// The window `left_percent` was read from.
     pub window: Option<&'a WindowKind>,
-    pub tier: AccountTier,
+    pub tier: CredentialTier,
 }
 
 pub struct StatusBarContext<'a> {
@@ -2101,9 +2101,9 @@ fn usage_tip(stats: &UsageStats) -> Option<String> {
 /// running low draws as a warning, a spent one as an error.
 fn account_style(ctx: &StatusBarContext<'_>, chip: &AccountChip<'_>) -> Style {
     match chip.tier {
-        AccountTier::Healthy => control_style(ctx, StatusBarHitTarget::Account),
-        AccountTier::Low => theme::current().tool_warning,
-        AccountTier::Spent => theme::current().error,
+        CredentialTier::Healthy => control_style(ctx, StatusBarHitTarget::Account),
+        CredentialTier::Low => theme::current().tool_warning,
+        CredentialTier::Spent => theme::current().error,
     }
 }
 
@@ -5736,7 +5736,7 @@ mod tests {
         auto: bool,
         left_percent: Option<u8>,
         window: Option<&'static WindowKind>,
-        tier: AccountTier,
+        tier: CredentialTier,
     ) -> AccountChip<'static> {
         AccountChip {
             name: ACCOUNT_NAME,
@@ -5762,7 +5762,7 @@ mod tests {
                 auto,
                 left_percent,
                 window,
-                AccountTier::Healthy,
+                CredentialTier::Healthy,
             )),
             ..Default::default()
         });
@@ -5774,16 +5774,16 @@ mod tests {
         );
     }
 
-    #[test_case(AccountTier::Low ; "low")]
-    #[test_case(AccountTier::Spent ; "spent")]
-    fn an_account_running_out_is_not_drawn_as_a_plain_control(tier: AccountTier) {
+    #[test_case(CredentialTier::Low ; "low")]
+    #[test_case(CredentialTier::Spent ; "spent")]
+    fn an_account_running_out_is_not_drawn_as_a_plain_control(tier: CredentialTier) {
         let drawn = render_rows(Fixture {
             account: Some(account_chip(true, Some(3), Some(&FIVE_HOUR), tier)),
             ..Default::default()
         });
         let hit = drawn.hit(StatusBarHitTarget::Account);
         let expected = match tier {
-            AccountTier::Low => theme::current().tool_warning,
+            CredentialTier::Low => theme::current().tool_warning,
             _ => theme::current().error,
         };
 
@@ -5805,7 +5805,7 @@ mod tests {
                     auto,
                     Some(41),
                     Some(&WEEKLY),
-                    AccountTier::Healthy,
+                    CredentialTier::Healthy,
                 )),
                 ..Default::default()
             },
@@ -6099,7 +6099,7 @@ mod tests {
                 true,
                 Some(ACCOUNT_LEFT),
                 Some(&WEEKLY),
-                AccountTier::Healthy,
+                CredentialTier::Healthy,
             )),
             ..Default::default()
         });

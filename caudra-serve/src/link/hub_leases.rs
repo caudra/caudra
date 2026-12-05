@@ -28,11 +28,11 @@ use caudra_link::control::{
 };
 use caudra_link::identity::{Locator, random_id};
 use caudra_providers::AgentError;
-use caudra_providers::accounts::hub::{
-    CustomProvider, HubAccountKind, HubAssignment, HubCredentials, Lease, Lent, LentEndpoints,
-    LentMcp, LentMcpCredential, LentMcpRefusal, define_hub_providers, names_own_provider,
+use caudra_providers::credentials::hub::{
+    self, CustomProvider, HubAssignment, HubCredentialKind, Lease, Lent, LentEndpoints, LentMcp,
+    LentMcpCredential, LentMcpRefusal, define_hub_providers, names_own_provider,
 };
-use caudra_providers::accounts::invalidate;
+use caudra_providers::credentials::invalidate;
 use caudra_storage::auth::{OAuthTokens, now_millis};
 use caudra_storage::credentials::{CredentialName, StoredCredentialHealth};
 use caudra_storage::paths::config_dir_path;
@@ -1320,7 +1320,7 @@ fn unreachable(hub: &str) -> AgentError {
     }
 }
 
-impl HubCredentials for HubLeases {
+impl hub::HubLeases for HubLeases {
     fn assigned(&self) -> Vec<HubAssignment> {
         self.leasing()
             .assigned
@@ -1330,11 +1330,11 @@ impl HubCredentials for HubLeases {
                     Some(HubAssignment {
                         hub: hub.clone(),
                         provider: account.provider.clone(),
-                        account: CredentialName::new(account.account.as_str()).ok()?,
+                        credential: CredentialName::new(account.account.as_str()).ok()?,
                         kind: match account.kind {
-                            WireKind::Subscription => HubAccountKind::Subscription,
-                            WireKind::ApiKey => HubAccountKind::ApiKey,
-                            WireKind::Keyless => HubAccountKind::Keyless,
+                            WireKind::Subscription => HubCredentialKind::Subscription,
+                            WireKind::ApiKey => HubCredentialKind::ApiKey,
+                            WireKind::Keyless => HubCredentialKind::Keyless,
                         },
                     })
                 })
@@ -1485,7 +1485,7 @@ mod tests {
     };
     use caudra_link::identity::{Locator, random_id};
     use caudra_link::{AddressKind, HubPin, HubTrust, Management, NodeIdentity, TrustState};
-    use caudra_providers::accounts::hub::HubCredentials;
+    use caudra_providers::credentials::hub::HubLeases as _;
     use caudra_storage::credentials::CredentialName;
     use caudra_storage::paths::config_dir_path;
     use tempfile::TempDir;

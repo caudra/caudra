@@ -1,6 +1,6 @@
 //! The provider every slug resolves to: it sends each conversation lineage to
-//! one account of the slug's pool and keeps it there while its prompt cache is
-//! warm, moving it only at a cold point or when the account runs out.
+//! one credential of the slug's pool and keeps it there while its prompt cache is
+//! warm, moving it only at a cold point or when the credential runs out.
 
 use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
@@ -15,21 +15,21 @@ use serde_json::Value;
 use tracing::{info, warn};
 
 use super::across::{self, CrossRoute, Departure};
-use super::credential::{AccountCredential, CredentialSource};
+use super::credential::{CredentialSource, ResolvedCredential};
 use super::health::{
-    AccountHealth, BLOCKED_BILLING, BLOCKED_RATE_LIMITED, QUOTA_STALE, QuotaSource,
+    BLOCKED_BILLING, BLOCKED_RATE_LIMITED, CredentialHealth, QUOTA_STALE, QuotaSource,
 };
 use super::policy::{
-    self, Assessment, Candidate, Decision, Lineage, NoAccountReason, PolicyInput, Selection,
+    self, Assessment, Candidate, Decision, Lineage, NoCredentialReason, PolicyInput, Selection,
     Unusable,
 };
 use super::registry::{
-    PoolSnapshot, SlugState, no_account_error, no_local_account_error, only_lend_only, percent,
-    slug_state,
+    PoolSnapshot, SlugState, no_credential_error, no_local_credential_error, only_lend_only,
+    percent, slug_state,
 };
 use super::route::{
-    AccountAlternative, AccountExhaustion, AccountSwitch, AccountTier, Failover, Reroute,
-    RoutedAccount, SwitchReason,
+    CredentialAlternative, CredentialExhaustion, CredentialSwitch, CredentialTier, Failover,
+    Reroute, RoutedCredential, SwitchReason,
 };
 use crate::AgentError;
 use crate::model::{Model, ModelInfo, TokenUsage};
@@ -42,11 +42,11 @@ use crate::types::{
 };
 use caudra_storage::credentials::CredentialSelection;
 
-/// A rate limit this short waits on the same account, which keeps its cache.
-pub(crate) const MAX_SAME_ACCOUNT_WAIT: Duration = Duration::from_secs(30);
+/// A rate limit this short waits on the same credential, which keeps its cache.
+pub(crate) const MAX_SAME_CREDENTIAL_WAIT: Duration = Duration::from_secs(30);
 /// How long a cache lives where the provider does not say.
 pub(crate) const UNKNOWN_CACHE_IDLE: Duration = Duration::from_secs(60 * 60);
-/// A billing refusal parks the account this long before it is tried again.
+/// A billing refusal parks the credential this long before it is tried again.
 const BILLING_BLOCK: Duration = Duration::from_secs(60 * 60);
 const LINEAGE_EVICT_IDLE: Duration = Duration::from_secs(24 * 60 * 60);
 const MAX_LINEAGES: usize = 1024;
@@ -57,16 +57,16 @@ const STATUS_UNAUTHORIZED: u16 = 401;
 const STATUS_FORBIDDEN: u16 = 403;
 const STATUS_NOT_FOUND: u16 = 404;
 const XAI_SLUG: &str = "xai";
-const EVENT_ACCOUNT_SWITCHED: &str = "account_switched";
-const EVENT_ACCOUNT_FAILOVER: &str = "account_failover";
+const EVENT_CREDENTIAL_SWITCHED: &str = "credential_switched";
+const EVENT_CREDENTIAL_FAILOVER: &str = "credential_failover";
 const EVENT_PROVIDER_REROUTED: &str = "provider_rerouted";
-/// Below this share of its tightest window an account is not warmed.
+/// Below this share of its tightest window a credential is not warmed.
 const MIN_WARM_LEFT_PERCENT: u8 = 10;
-const WARM_ACCOUNT_LOW: &str = "the account is too low on quota to warm its cache";
+const WARM_CREDENTIAL_LOW: &str = "the credential is too low on quota to warm its cache";
 
 /// What the router remembers about one conversation's last request.
 struct LineageState {
-    account: String,
+    credential: String,
     model: String,
     system_hash: u64,
     messages: usize,
@@ -76,7 +76,7 @@ struct LineageState {
     pending: Option<(String, SwitchReason)>,
     /// Where the conversation may go once this provider runs out.
     cross: Option<Arc<CrossRoute>>,
-    /// The account was renamed since the last request, which reports it.
+    /// The credential was renamed since the last request, which reports it.
     followed: bool,
 }
 
@@ -104,16 +104,18 @@ impl Lineages {
     }
 
     /// A subagent's lineage is its session's key with the task appended.
-    fn parent_account(&self, key: &str) -> Option<String> {
+    fn parent_credential(&self, key: &str) -> Option<String> {
         let (parent, _) = key.rsplit_once(LINEAGE_SEPARATOR)?;
-        self.map.get(parent).map(|lineage| lineage.account.clone())
+        self.map
+            .get(parent)
+            .map(|lineage| lineage.credential.clone())
     }
 
     /// Conversations on `from` stay on it under its new name `to`.
     pub(crate) fn follow(&mut self, from: &str, to: &str) {
         for lineage in self.map.values_mut() {
-            if lineage.account == from {
-                lineage.account = to.to_owned();
+            if lineage.credential == from {
+                lineage.credential = to.to_owned();
                 lineage.followed = true;
             }
             if let Some((left, _)) = &mut lineage.pending
@@ -165,10 +167,10 @@ impl Standing {
     }
 }
 
-/// The account a request resolved to.
+/// The credential a request resolved to.
 struct Routed {
     index: usize,
-    credential: AccountCredential,
+    credential: ResolvedCredential,
     switch: Option<SwitchReason>,
 }
 
@@ -179,8 +181,8 @@ pub struct RoutedProvider {
 }
 
 impl RoutedProvider {
-    /// Fails when the slug has no signed-in account, so a provider with no
-    /// credential reads as unavailable just as before accounts existed.
+    /// Fails when the slug has no signed-in credential, so a provider with no
+    /// credential reads as unavailable just as before credentials existed.
     pub(crate) fn new(slug: &str, timeouts: Timeouts) -> Result<Self, AgentError> {
         Self::with_state(slug_state(slug)?, timeouts)
     }
@@ -200,10 +202,12 @@ impl RoutedProvider {
             .map(|routed| routed.credential)
             .or_else(|_| {
                 snapshot
-                    .accounts
+                    .credentials
                     .iter()
                     .find_map(|slot| slot.local_credential().cloned())
-                    .ok_or_else(|| no_local_account_error(&router.state.slug, &snapshot.accounts))
+                    .ok_or_else(|| {
+                        no_local_credential_error(&router.state.slug, &snapshot.credentials)
+                    })
             })?;
         router
             .state
@@ -211,9 +215,9 @@ impl RoutedProvider {
         Ok(router)
     }
 
-    fn healths(&self, snapshot: &PoolSnapshot) -> Vec<AccountHealth> {
+    fn healths(&self, snapshot: &PoolSnapshot) -> Vec<CredentialHealth> {
         snapshot
-            .accounts
+            .credentials
             .iter()
             .map(|slot| self.state.health.get(slot.name.as_str()))
             .collect()
@@ -222,11 +226,11 @@ impl RoutedProvider {
     fn candidates<'s>(
         &self,
         snapshot: &'s PoolSnapshot,
-        healths: &'s [AccountHealth],
+        healths: &'s [CredentialHealth],
         model_id: &str,
     ) -> Vec<Candidate<'s>> {
         snapshot
-            .accounts
+            .credentials
             .iter()
             .zip(healths)
             .map(|(slot, health)| Candidate {
@@ -264,15 +268,15 @@ impl RoutedProvider {
         })
     }
 
-    /// The account's tier and headroom, whether or not it is usable.
+    /// The credential's tier and headroom, whether or not it is usable.
     fn assess(
         &self,
         snapshot: &PoolSnapshot,
         index: usize,
         model_id: &str,
         now_ms: u64,
-    ) -> (AccountHealth, Assessment) {
-        let slot = &snapshot.accounts[index];
+    ) -> (CredentialHealth, Assessment) {
+        let slot = &snapshot.credentials[index];
         let health = self.state.health.get(slot.name.as_str());
         let assessment = policy::assess(
             &Candidate {
@@ -300,21 +304,23 @@ impl RoutedProvider {
         let slug = &self.state.slug;
         match decision {
             Decision::Use { index, switch, .. } => {
-                let credential = snapshot.accounts[index]
+                let credential = snapshot.credentials[index]
                     .local_credential()
                     .cloned()
-                    .ok_or_else(|| no_local_account_error(slug, &snapshot.accounts))?;
+                    .ok_or_else(|| no_local_credential_error(slug, &snapshot.credentials))?;
                 Ok(Routed {
                     index,
                     credential,
                     switch,
                 })
             }
-            Decision::NoAccount { reason } => Err(no_route_error(slug, snapshot, reason, model_id)),
+            Decision::NoCredential { reason } => {
+                Err(no_route_error(slug, snapshot, reason, model_id))
+            }
         }
     }
 
-    /// The account a request with no lineage goes to.
+    /// The credential a request with no lineage goes to.
     fn preferred(&self, snapshot: &PoolSnapshot, model_id: &str) -> Result<Routed, AgentError> {
         let decision = self.decide(
             snapshot,
@@ -347,11 +353,11 @@ impl RoutedProvider {
             match lineages.map.get(key) {
                 None => {
                     return Standing::New {
-                        parent: lineages.parent_account(key),
+                        parent: lineages.parent_credential(key),
                     };
                 }
                 Some(lineage) => (
-                    lineage.account.clone(),
+                    lineage.credential.clone(),
                     lineage.model.clone(),
                     lineage.system_hash,
                     lineage.messages,
@@ -363,7 +369,7 @@ impl RoutedProvider {
         let snapshot = self.state.snapshot();
         let ttl = snapshot
             .position(&current)
-            .and_then(|index| snapshot.accounts[index].local_credential())
+            .and_then(|index| snapshot.credentials[index].local_credential())
             .and_then(|credential| {
                 self.state
                     .instance(credential, self.timeouts, &self.model_data)
@@ -388,14 +394,14 @@ impl RoutedProvider {
         }
     }
 
-    /// The account the conversation's lineage is on and its provider, while
+    /// The credential the conversation's lineage is on and its provider, while
     /// it has quota to spare for a warm. A warm never reroutes, fails over, or
     /// switches.
     fn warm_target(
         &self,
         model: &Model,
         cache_key: Option<&CacheKey>,
-    ) -> Option<(Arc<dyn Provider>, RoutedAccount)> {
+    ) -> Option<(Arc<dyn Provider>, RoutedCredential)> {
         let name = self
             .state
             .lineages
@@ -403,39 +409,39 @@ impl RoutedProvider {
             .ok()?
             .map
             .get(cache_key?.as_str())?
-            .account
+            .credential
             .clone();
         let snapshot = self.refreshed_snapshot();
         let index = snapshot.position(&name)?;
-        let credential = snapshot.accounts[index].local_credential()?.clone();
-        let account = self.routed_account(&snapshot, index, &model.id, self.state.now_ms());
-        if !may_warm(&account) {
+        let credential = snapshot.credentials[index].local_credential()?.clone();
+        let routed = self.routed_credential(&snapshot, index, &model.id, self.state.now_ms());
+        if !may_warm(&routed) {
             return None;
         }
         let instance = self
             .state
             .instance(&credential, self.timeouts, &self.model_data)
             .ok()?;
-        Some((instance, account))
+        Some((instance, routed))
     }
 
     /// The pool as stored now, so a toggle made since the last request,
-    /// such as an account made lend only, holds before anything is sent.
+    /// such as a credential made lend only, holds before anything is sent.
     fn refreshed_snapshot(&self) -> Arc<PoolSnapshot> {
         self.state.refresh_with_data(false, &self.model_data);
         self.state.snapshot()
     }
 
-    fn routed_account(
+    fn routed_credential(
         &self,
         snapshot: &PoolSnapshot,
         index: usize,
         model_id: &str,
         now_ms: u64,
-    ) -> RoutedAccount {
-        let slot = &snapshot.accounts[index];
+    ) -> RoutedCredential {
+        let slot = &snapshot.credentials[index];
         let (_, assessment) = self.assess(snapshot, index, model_id, now_ms);
-        RoutedAccount {
+        RoutedCredential {
             provider: self.state.slug.clone(),
             name: slot.name.to_string(),
             billing: slot.billing(),
@@ -443,7 +449,7 @@ impl RoutedProvider {
             left_percent: assessment.left.map(percent),
             tightest_window: assessment.tightest,
             tier: assessment.tier,
-            pool_size: snapshot.accounts.len(),
+            pool_size: snapshot.credentials.len(),
         }
     }
 
@@ -453,7 +459,7 @@ impl RoutedProvider {
         if !self.state.shares_health() {
             return;
         }
-        for (index, slot) in snapshot.accounts.iter().enumerate() {
+        for (index, slot) in snapshot.credentials.iter().enumerate() {
             let Some(credential) = slot.credential.clone() else {
                 continue;
             };
@@ -488,7 +494,7 @@ impl RoutedProvider {
                     }
                     Ok(None) => state.health.mark_no_usage(&name),
                     Err(error) => {
-                        warn!(provider = %state.slug, account = %name, %error, "background quota check failed");
+                        warn!(provider = %state.slug, credential = %name, %error, "background quota check failed");
                     }
                 }
             })
@@ -547,7 +553,7 @@ impl RoutedProvider {
         Some(reroute)
     }
 
-    /// A failover's switch to report, and whether the account was renamed.
+    /// A failover's switch to report, and whether the credential was renamed.
     fn take_pending(&self, key: Option<&str>) -> (Option<(String, SwitchReason)>, bool) {
         let mut lineages = self.state.lineages.lock().unwrap();
         match key.and_then(|key| lineages.map.get_mut(key)) {
@@ -557,7 +563,7 @@ impl RoutedProvider {
     }
 
     /// Re-reads the pool after a refusal to learn whether another process
-    /// renamed the conversation's stored account, which then answers to its
+    /// renamed the conversation's stored credential, which then answers to its
     /// old name no more.
     async fn followed_rename(&self, key: Option<&str>) -> bool {
         let Some(key) = key else {
@@ -581,10 +587,10 @@ impl RoutedProvider {
         current: usize,
         model_id: &str,
         until_ms: Option<u64>,
-    ) -> AccountExhaustion {
+    ) -> CredentialExhaustion {
         let healths = self.healths(snapshot);
         let now_ms = self.state.now_ms();
-        let current_name = snapshot.accounts[current].name.to_string();
+        let current_name = snapshot.credentials[current].name.to_string();
         let candidates = self.candidates(snapshot, &healths, model_id);
         let alternatives = policy::alternatives(
             &PolicyInput {
@@ -601,20 +607,20 @@ impl RoutedProvider {
             },
             current,
         );
-        AccountExhaustion {
+        CredentialExhaustion {
             provider: self.state.slug.clone(),
-            account: current_name,
+            credential: current_name,
             mode: snapshot.mode(),
             until_ms,
             alternatives: alternatives
                 .into_iter()
                 .map(|index| {
-                    let routed = self.routed_account(snapshot, index, model_id, now_ms);
-                    AccountAlternative {
+                    let routed = self.routed_credential(snapshot, index, model_id, now_ms);
+                    CredentialAlternative {
                         name: routed.name,
                         billing: routed.billing,
                         left_percent: routed.left_percent,
-                        fallback: snapshot.accounts[index].fallback,
+                        fallback: snapshot.credentials[index].fallback,
                     }
                 })
                 .collect(),
@@ -631,7 +637,7 @@ fn hash_text(text: &str) -> u64 {
 fn no_route_error(
     slug: &str,
     snapshot: &PoolSnapshot,
-    reason: NoAccountReason,
+    reason: NoCredentialReason,
     model_id: &str,
 ) -> AgentError {
     let pinned = match &snapshot.selection {
@@ -639,39 +645,39 @@ fn no_route_error(
         CredentialSelection::Auto => String::new(),
     };
     let message = match reason {
-        NoAccountReason::Empty => return no_account_error(slug),
-        NoAccountReason::PinnedMissing => format!(
-            "{slug} account `{pinned}` is selected but does not exist; run `caudra auth use {slug} auto` or `caudra auth login {slug} --name {pinned}`"
+        NoCredentialReason::Empty => return no_credential_error(slug),
+        NoCredentialReason::PinnedMissing => format!(
+            "{slug} credential `{pinned}` is selected but does not exist; run `caudra auth use {slug} auto` or `caudra auth login {slug} --name {pinned}`"
         ),
-        NoAccountReason::PinnedUnusable(Unusable::SignedOut) => format!(
-            "{slug} account `{pinned}` is selected but signed out; run `caudra auth login {slug} --name {pinned}`"
+        NoCredentialReason::PinnedUnusable(Unusable::SignedOut) => format!(
+            "{slug} credential `{pinned}` is selected but signed out; run `caudra auth login {slug} --name {pinned}`"
         ),
-        NoAccountReason::PinnedUnusable(Unusable::AuthFailed) => {
+        NoCredentialReason::PinnedUnusable(Unusable::AuthFailed) => {
             return AgentError::api(
                 STATUS_UNAUTHORIZED,
-                format!("{slug} account `{pinned}` was refused; sign in again"),
+                format!("{slug} credential `{pinned}` was refused; sign in again"),
             );
         }
-        NoAccountReason::PinnedUnusable(Unusable::ModelUnsupported) => {
+        NoCredentialReason::PinnedUnusable(Unusable::ModelUnsupported) => {
             return AgentError::api(
                 STATUS_NOT_FOUND,
-                format!("{slug} account `{pinned}` does not offer {model_id}"),
+                format!("{slug} credential `{pinned}` does not offer {model_id}"),
             );
         }
-        NoAccountReason::PinnedUnusable(Unusable::LendOnly) => format!(
-            "{slug} account `{pinned}` is selected but lend only, so this machine's sessions never use it; run `caudra auth use {slug} auto` or pick another account"
+        NoCredentialReason::PinnedUnusable(Unusable::LendOnly) => format!(
+            "{slug} credential `{pinned}` is selected but lend only, so this machine's sessions never use it; run `caudra auth use {slug} auto` or pick another credential"
         ),
-        NoAccountReason::NothingUsable if only_lend_only(&snapshot.accounts) => {
-            return no_local_account_error(slug, &snapshot.accounts);
+        NoCredentialReason::NothingUsable if only_lend_only(&snapshot.credentials) => {
+            return no_local_credential_error(slug, &snapshot.credentials);
         }
-        NoAccountReason::NothingUsable => format!(
-            "no {slug} account can take this request; check `caudra auth status` or sign in again"
+        NoCredentialReason::NothingUsable => format!(
+            "no {slug} credential can take this request; check `caudra auth status` or sign in again"
         ),
     };
     AgentError::Config { message }
 }
 
-/// The reason a refused account leaves, and for how long it stays parked.
+/// The reason a refused credential leaves, and for how long it stays parked.
 enum Refusal {
     RateLimited { until_ms: u64 },
     Billing { until_ms: u64 },
@@ -679,20 +685,20 @@ enum Refusal {
     Model,
 }
 
-/// A warm must not spend the last of an account's quota on a turn that may
+/// A warm must not spend the last of a credential's quota on a turn that may
 /// never come.
-fn may_warm(account: &RoutedAccount) -> bool {
-    account.tier != AccountTier::Spent
-        && account
+fn may_warm(credential: &RoutedCredential) -> bool {
+    credential.tier != CredentialTier::Spent
+        && credential
             .left_percent
             .is_none_or(|left| left >= MIN_WARM_LEFT_PERCENT)
 }
 
-/// A lineage account's warm, re-checked before every send because a long wait
-/// can drain or block the account it armed on.
+/// A lineage credential's warm, re-checked before every send because a long wait
+/// can drain or block the credential it armed on.
 struct RoutedWarm {
     inner: Box<dyn CacheWarm>,
-    account: RoutedAccount,
+    credential: RoutedCredential,
     router: RoutedProvider,
     key: String,
     model_id: String,
@@ -703,8 +709,8 @@ impl CacheWarm for RoutedWarm {
         self.inner.ttl()
     }
 
-    fn account(&self) -> Option<&RoutedAccount> {
-        Some(&self.account)
+    fn credential(&self) -> Option<&RoutedCredential> {
+        Some(&self.credential)
     }
 
     fn warm(&self) -> BoxFuture<'_, Result<TokenUsage, AgentError>> {
@@ -715,21 +721,21 @@ impl CacheWarm for RoutedWarm {
             let state = &self.router.state;
             let snapshot = state.snapshot();
             let current = snapshot
-                .position(&self.account.name)
-                .filter(|index| snapshot.accounts[*index].local_credential().is_some())
+                .position(&self.credential.name)
+                .filter(|index| snapshot.credentials[*index].local_credential().is_some())
                 .map(|index| {
                     self.router
-                        .routed_account(&snapshot, index, &self.model_id, state.now_ms())
+                        .routed_credential(&snapshot, index, &self.model_id, state.now_ms())
                 });
             if !current.as_ref().is_some_and(may_warm) {
                 return Err(AgentError::Config {
-                    message: WARM_ACCOUNT_LOW.into(),
+                    message: WARM_CREDENTIAL_LOW.into(),
                 });
             }
             let usage = self.inner.warm().await?;
             if let Ok(mut lineages) = state.lineages.lock()
                 && let Some(lineage) = lineages.map.get_mut(&self.key)
-                && lineage.account == self.account.name
+                && lineage.credential == self.credential.name
             {
                 lineage.used_at = Instant::now();
             }
@@ -792,7 +798,7 @@ impl Provider for RoutedProvider {
             let decision = self.decide(&snapshot, &model.id, standing.lineage(), now_ms);
             let routed = self.resolve(&snapshot, decision, &model.id)?;
             let name = routed.credential.id.name.to_string();
-            let before = self.routed_account(&snapshot, routed.index, &model.id, now_ms);
+            let before = self.routed_credential(&snapshot, routed.index, &model.id, now_ms);
             let (pending, followed) = self.take_pending(key);
             let moved_from = standing
                 .current()
@@ -804,7 +810,7 @@ impl Provider for RoutedProvider {
                 self.record_lineage(
                     key,
                     LineageState {
-                        account: name.clone(),
+                        credential: name.clone(),
                         model: model.id.clone(),
                         system_hash,
                         messages: messages.len(),
@@ -816,7 +822,7 @@ impl Provider for RoutedProvider {
                     },
                 );
                 if moved_from.is_some() || followed || matches!(standing, Standing::New { .. }) {
-                    let switch = moved_from.map(|from| AccountSwitch {
+                    let switch = moved_from.map(|from| CredentialSwitch {
                         reason: routed
                             .switch
                             .clone()
@@ -827,17 +833,17 @@ impl Provider for RoutedProvider {
                     });
                     if let Some(switch) = &switch {
                         info!(
-                            event = EVENT_ACCOUNT_SWITCHED,
+                            event = EVENT_CREDENTIAL_SWITCHED,
                             provider = %self.state.slug,
                             from = %switch.from,
                             to = %name,
                             reason = ?switch.reason,
                             cached_tokens = switch.cached_tokens,
-                            "moved a conversation to another account"
+                            "moved a conversation to another credential"
                         );
                     }
-                    let _ = event_tx.send(ProviderEvent::AccountRouted {
-                        account: before.clone(),
+                    let _ = event_tx.send(ProviderEvent::CredentialRouted {
+                        credential: before.clone(),
                         switch,
                     });
                 }
@@ -865,16 +871,16 @@ impl Provider for RoutedProvider {
                     u32::try_from(response.usage.total_input()).unwrap_or(u32::MAX);
                 lineage.used_at = Instant::now();
             }
-            let after = self.routed_account(&snapshot, routed.index, &model.id, now_ms);
+            let after = self.routed_credential(&snapshot, routed.index, &model.id, now_ms);
             if key.is_some()
                 && (after.left_percent, after.tier) != (before.left_percent, before.tier)
             {
-                let _ = event_tx.send(ProviderEvent::AccountRouted {
-                    account: after.clone(),
+                let _ = event_tx.send(ProviderEvent::CredentialRouted {
+                    credential: after.clone(),
                     switch: None,
                 });
             }
-            response.account = Some(after);
+            response.credential = Some(after);
             Ok(response)
         })
     }
@@ -889,19 +895,19 @@ impl Provider for RoutedProvider {
         cache_key: Option<&CacheKey>,
     ) -> Result<WireRequest, AgentError> {
         let key = cache_key.map(CacheKey::as_str);
-        let account = key.and_then(|key| {
+        let lineage_name = key.and_then(|key| {
             self.state
                 .lineages
                 .lock()
                 .unwrap()
                 .map
                 .get(key)
-                .map(|lineage| lineage.account.clone())
+                .map(|lineage| lineage.credential.clone())
         });
         let snapshot = self.state.snapshot();
-        let credential = match account
+        let credential = match lineage_name
             .and_then(|name| snapshot.position(&name))
-            .and_then(|index| snapshot.accounts[index].local_credential().cloned())
+            .and_then(|index| snapshot.credentials[index].local_credential().cloned())
         {
             Some(credential) => credential,
             None => self.preferred(&snapshot, &model.id)?.credential,
@@ -911,7 +917,7 @@ impl Provider for RoutedProvider {
             .wire_request(model, messages, system, tools, opts, cache_key)
     }
 
-    /// Warms only the account the lineage is on, and only while it has quota
+    /// Warms only the credential the lineage is on, and only while it has quota
     /// to spare: a warm never reroutes, fails over, or switches.
     fn cache_warmer(
         &self,
@@ -922,11 +928,11 @@ impl Provider for RoutedProvider {
         opts: &RequestOptions,
         cache_key: Option<&CacheKey>,
     ) -> Option<Box<dyn CacheWarm>> {
-        let (instance, account) = self.warm_target(model, cache_key)?;
+        let (instance, credential) = self.warm_target(model, cache_key)?;
         let inner = instance.cache_warmer(model, messages, system, tools, opts, cache_key)?;
         Some(Box::new(RoutedWarm {
             inner,
-            account,
+            credential,
             router: Self {
                 state: Arc::clone(&self.state),
                 timeouts: self.timeouts,
@@ -947,8 +953,8 @@ impl Provider for RoutedProvider {
         instance.cache_warm_ttl(model, opts, cache_key)
     }
 
-    /// The models of every account this machine's sessions may use, the
-    /// preferred account's first.
+    /// The models of every credential this machine's sessions may use, the
+    /// preferred credential's first.
     fn list_models(&self) -> BoxFuture<'_, Result<Vec<ModelInfo>, AgentError>> {
         Box::pin(async move {
             let snapshot = self.state.snapshot();
@@ -958,13 +964,13 @@ impl Provider for RoutedProvider {
                 .map(|routed| routed.index);
             let mut order: Vec<usize> = preferred.into_iter().collect();
             order.extend(
-                (0..snapshot.accounts.len())
+                (0..snapshot.credentials.len())
                     .filter(|index| Some(*index) != preferred)
-                    .filter(|index| snapshot.accounts[*index].local_credential().is_some()),
+                    .filter(|index| snapshot.credentials[*index].local_credential().is_some()),
             );
             let instances: Vec<Arc<dyn Provider>> = order
                 .into_iter()
-                .filter_map(|index| snapshot.accounts[index].local_credential().cloned())
+                .filter_map(|index| snapshot.credentials[index].local_credential().cloned())
                 .filter_map(|credential| {
                     self.state
                         .instance(&credential, self.timeouts, &self.model_data)
@@ -1089,7 +1095,7 @@ impl Provider for RoutedProvider {
                     .get(key)
                     .map(|lineage| {
                         (
-                            lineage.account.clone(),
+                            lineage.credential.clone(),
                             lineage.model.clone(),
                             lineage.cross.clone(),
                             lineage.prompt_tokens,
@@ -1116,7 +1122,7 @@ impl Provider for RoutedProvider {
             let Some(refusal) = self.classify(error, &snapshot, current, &model_id, now_ms) else {
                 return Failover::STAY;
             };
-            let stored = snapshot.accounts[current]
+            let stored = snapshot.credentials[current]
                 .credential
                 .as_ref()
                 .is_some_and(|credential| credential.source == CredentialSource::Stored);
@@ -1183,26 +1189,26 @@ impl Provider for RoutedProvider {
                     switch: Some(reason),
                     ..
                 } if index != current => (index, reason),
-                Decision::Use { .. } | Decision::NoAccount { .. } => {
+                Decision::Use { .. } | Decision::NoCredential { .. } => {
                     if until_ms.is_none() {
                         self.state.forgive(&current_name, &model_id);
                     }
                     return exhausted(self);
                 }
             };
-            let next = snapshot.accounts[index].name.to_string();
+            let next = snapshot.credentials[index].name.to_string();
             warn!(
-                event = EVENT_ACCOUNT_FAILOVER,
+                event = EVENT_CREDENTIAL_FAILOVER,
                 provider = %self.state.slug,
                 from = %current_name,
                 to = %next,
                 status = error.status(),
-                "moving a refused conversation to another account"
+                "moving a refused conversation to another credential"
             );
             if let Some(key) = key
                 && let Some(lineage) = self.state.lineages.lock().unwrap().map.get_mut(key)
             {
-                lineage.account = next;
+                lineage.credential = next;
                 lineage.pending = Some((current_name, reason));
             }
             Failover::Switched
@@ -1252,7 +1258,7 @@ impl RoutedProvider {
                     error.retry_after().unwrap_or(QUOTA_STALE)
                 } else {
                     match error.retry_after() {
-                        Some(wait) if wait <= MAX_SAME_ACCOUNT_WAIT => return None,
+                        Some(wait) if wait <= MAX_SAME_CREDENTIAL_WAIT => return None,
                         Some(wait) => wait,
                         None => self.spent_wait(snapshot, current, model_id, now_ms)?,
                     }
@@ -1271,7 +1277,7 @@ impl RoutedProvider {
     }
 
     /// A rate limit without a wait counts as running out only when the
-    /// account's own readings say it is spent; it then waits for the window
+    /// credential's own readings say it is spent; it then waits for the window
     /// that binds it, or a stale period when that is unknown.
     fn spent_wait(
         &self,
@@ -1281,7 +1287,7 @@ impl RoutedProvider {
         now_ms: u64,
     ) -> Option<Duration> {
         let (health, assessment) = self.assess(snapshot, current, model_id, now_ms);
-        if assessment.tier != AccountTier::Spent {
+        if assessment.tier != CredentialTier::Spent {
             return None;
         }
         let reset = health

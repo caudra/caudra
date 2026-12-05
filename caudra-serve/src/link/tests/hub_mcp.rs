@@ -23,8 +23,8 @@ use caudra_config::providers::PROVIDERS_FILE;
 use caudra_link::control::{
     LeaseGrant, LeaseOutcome, MAX_CONTROL_MESSAGE, REFUSED_NAME_TAKEN, REFUSED_STALE_DEFINITION,
 };
-use caudra_providers::accounts::hub::{
-    HubCredentials, LentMcpRefusal, install_hub_credentials, lent_mcp, lent_mcp_credential,
+use caudra_providers::credentials::hub::{
+    HubLeases, LentMcpRefusal, install_hub_leases, lent_mcp, lent_mcp_credential,
 };
 use caudra_storage::auth::{
     McpAuthData, McpServerName, OAuthTokens, delete_mcp_auth, load_mcp_auth, now_millis,
@@ -1243,7 +1243,7 @@ impl LentSession {
             sign_hub_in(&linked, &served.url, expired);
         }
         let leases = leases(&linked);
-        install_hub_credentials(Arc::clone(&leases) as Arc<dyn HubCredentials>);
+        install_hub_leases(Arc::clone(&leases) as Arc<dyn HubLeases>);
         let mut lent_changes = leases.mcp_changes();
         let runtime = Runtime::new().unwrap();
         change_now(

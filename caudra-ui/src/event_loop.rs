@@ -128,8 +128,8 @@ use caudra_lua::{
     TaskRequest, UiAction, UiReply, UntrustedInit,
 };
 use caudra_providers::Timeouts;
-use caudra_providers::accounts::login_flow::{self, Subscription};
-use caudra_providers::accounts::{Reroute, save_login};
+use caudra_providers::credentials::login_flow::{self, Subscription};
+use caudra_providers::credentials::{Reroute, save_login};
 use caudra_providers::manifest::ManifestRegistry;
 use caudra_providers::provider::{Provider, fetch_all_models, from_model, unconfigured};
 use caudra_providers::{AgentError, Message, Model, UserFailure};

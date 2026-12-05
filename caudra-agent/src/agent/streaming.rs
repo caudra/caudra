@@ -4,7 +4,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use caudra_providers::accounts::{Failover, Reroute};
+use caudra_providers::credentials::{Failover, Reroute};
 use caudra_providers::provider::Provider;
 use caudra_providers::retry::{Budget, MAX_RETRIES, RetryDecision, RetryState};
 use caudra_providers::{
@@ -352,7 +352,11 @@ async fn forward_provider_events(
             aliases = current;
             continue;
         }
-        if let ProviderEvent::AccountRouted { account, switch } = pe {
+        if let ProviderEvent::CredentialRouted {
+            credential: account,
+            switch,
+        } = pe
+        {
             if !progress_only
                 && let Some(tx) = event_tx
                 && tx
@@ -401,7 +405,7 @@ async fn forward_provider_events(
         let mut ready = (String::new(), Vec::new());
         let mut top_ready = None;
         let ae = match pe {
-            ProviderEvent::ToolAliases { .. } | ProviderEvent::AccountRouted { .. } => continue,
+            ProviderEvent::ToolAliases { .. } | ProviderEvent::CredentialRouted { .. } => continue,
             ProviderEvent::ToolInputReady {
                 id,
                 name,

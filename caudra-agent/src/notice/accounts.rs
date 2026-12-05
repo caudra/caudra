@@ -1,9 +1,9 @@
 //! The rows a move between accounts or providers draws, and the one a spent account raises.
 
 use caudra_config::providers::{ProvidersConfig, resolve_display_name};
-use caudra_providers::accounts::{
-    AccountAlternative, AccountExhaustion, AccountSwitch, Reroute, RerouteReason, SelectionMode,
-    SwitchReason, WindowKind,
+use caudra_providers::credentials::{
+    CredentialAlternative, CredentialExhaustion, CredentialSwitch, Reroute, RerouteReason,
+    SelectionMode, SwitchReason, WindowKind,
 };
 use caudra_providers::{Billing, COUNT_SUFFIXES, compact_count};
 use caudra_storage::credential_switches::StoredCredentialSwitch;
@@ -22,7 +22,7 @@ pub fn provider_display_name(provider: &str) -> String {
 }
 
 /// `provider` is the display name of the account's provider.
-pub fn switch_row(provider: &str, switch: &AccountSwitch, to: &str, now_ms: u64) -> String {
+pub fn switch_row(provider: &str, switch: &CredentialSwitch, to: &str, now_ms: u64) -> String {
     let from = &switch.from;
     let reason = match &switch.reason {
         SwitchReason::Spent {
@@ -109,9 +109,9 @@ fn spec_model(spec: &str) -> &str {
 }
 
 /// `provider` is the display name of the spent account's provider.
-pub fn exhausted_row(provider: &str, exhaustion: &AccountExhaustion, now_ms: u64) -> String {
+pub fn exhausted_row(provider: &str, exhaustion: &CredentialExhaustion, now_ms: u64) -> String {
     let mut row = match exhaustion.mode {
-        SelectionMode::Pinned => format!("{provider} account {} is spent", exhaustion.account),
+        SelectionMode::Pinned => format!("{provider} account {} is spent", exhaustion.credential),
         SelectionMode::Auto => format!("Every {provider} account is spent"),
     };
     if let Some(until_ms) = exhaustion.until_ms.filter(|until_ms| *until_ms > now_ms) {
@@ -129,7 +129,7 @@ pub fn exhausted_row(provider: &str, exhaustion: &AccountExhaustion, now_ms: u64
     row
 }
 
-fn alternative(alternative: &AccountAlternative) -> String {
+fn alternative(alternative: &CredentialAlternative) -> String {
     let name = &alternative.name;
     let standing = match (alternative.billing, alternative.left_percent) {
         (Billing::Api, _) => "pay per token".to_owned(),
@@ -252,8 +252,8 @@ mod tests {
     const WORK: &str = "work";
     const API: &str = "api";
 
-    fn switch(reason: SwitchReason, cached_tokens: u32) -> AccountSwitch {
-        AccountSwitch {
+    fn switch(reason: SwitchReason, cached_tokens: u32) -> CredentialSwitch {
+        CredentialSwitch {
             from: PERSONAL.into(),
             reason,
             cached_tokens,
@@ -263,19 +263,19 @@ mod tests {
     fn exhaustion(
         mode: SelectionMode,
         until_ms: Option<u64>,
-        alternatives: Vec<AccountAlternative>,
-    ) -> AccountExhaustion {
-        AccountExhaustion {
+        alternatives: Vec<CredentialAlternative>,
+    ) -> CredentialExhaustion {
+        CredentialExhaustion {
             provider: PROVIDER.into(),
-            account: PERSONAL.into(),
+            credential: PERSONAL.into(),
             mode,
             until_ms,
             alternatives,
         }
     }
 
-    fn subscription(name: &str, left_percent: Option<u8>) -> AccountAlternative {
-        AccountAlternative {
+    fn subscription(name: &str, left_percent: Option<u8>) -> CredentialAlternative {
+        CredentialAlternative {
             name: name.into(),
             billing: Billing::Subscription,
             left_percent,
@@ -283,8 +283,8 @@ mod tests {
         }
     }
 
-    fn metered(name: &str, fallback: bool) -> AccountAlternative {
-        AccountAlternative {
+    fn metered(name: &str, fallback: bool) -> CredentialAlternative {
+        CredentialAlternative {
             name: name.into(),
             billing: Billing::Api,
             left_percent: None,
@@ -317,7 +317,7 @@ mod tests {
         "Switched Anthropic account personal → work: you selected work. Prompt cache rebuilds (~12K tokens)."
         ; "a_selection_names_the_new_account"
     )]
-    fn a_switch_row_says_why_and_what_it_cost(switch: AccountSwitch, expected: &str) {
+    fn a_switch_row_says_why_and_what_it_cost(switch: CredentialSwitch, expected: &str) {
         assert_eq!(switch_row(DISPLAY, &switch, WORK, NOW_MS), expected);
     }
 
@@ -374,7 +374,7 @@ mod tests {
         "Anthropic account personal is spent. Others: work quota unknown. Ctrl+X i chooses another account."
         ; "a_past_reset_is_not_shown"
     )]
-    fn an_exhausted_row_offers_the_alternatives(exhaustion: AccountExhaustion, expected: &str) {
+    fn an_exhausted_row_offers_the_alternatives(exhaustion: CredentialExhaustion, expected: &str) {
         assert_eq!(exhausted_row(DISPLAY, &exhaustion, NOW_MS), expected);
     }
 }

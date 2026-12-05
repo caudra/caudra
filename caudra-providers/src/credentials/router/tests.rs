@@ -7,13 +7,13 @@ use flume::Receiver;
 use test_case::test_case;
 
 use super::*;
-use crate::accounts::credential::{AccountSecret, CredentialSource};
-use crate::accounts::hub::{HubAccountKind, HubAssignment, Lease};
-use crate::accounts::quota::{QuotaWindow, WindowKind};
-use crate::accounts::registry::test_support::{slot, snapshot, with_hub_slot};
-use crate::accounts::registry::{AccountSlot, ProviderFactory, follow_rename, register_pool};
-use crate::accounts::route::RerouteReason;
-use crate::accounts::route::SelectionMode;
+use crate::credentials::credential::{CredentialSecret, CredentialSource};
+use crate::credentials::hub::{HubAssignment, HubCredentialKind, Lease};
+use crate::credentials::quota::{QuotaWindow, WindowKind};
+use crate::credentials::registry::test_support::{slot, snapshot, with_hub_slot};
+use crate::credentials::registry::{CredentialSlot, ProviderFactory, follow_rename, register_pool};
+use crate::credentials::route::RerouteReason;
+use crate::credentials::route::SelectionMode;
 
 const SLUG: &str = "test-provider";
 const PRIMARY: &str = "primary";
@@ -36,17 +36,18 @@ const LOW_PERCENT: f32 = 90.0;
 const HEALTHY_PERCENT: f32 = 10.0;
 const NEARLY_SPENT_PERCENT: f32 = 95.0;
 const WARM_TTL: Duration = Duration::from_secs(300);
-const WARM_STAYS: &str = "a warm goes to the lineage's account, never another";
+const WARM_STAYS: &str = "a warm goes to the lineage's credential, never another";
 const WARM_KEEPS_LINEAGE_WARM: &str = "a warm counts as a use, so the lineage stays warm";
-const WARM_SPARES_LOW_ACCOUNT: &str = "an account nearly out of quota is not warmed";
-const WARM_SKIPS_LEND_ONLY: &str = "a lend-only account is never warmed";
+const WARM_SPARES_LOW_CREDENTIAL: &str = "a credential nearly out of quota is not warmed";
+const WARM_SKIPS_LEND_ONLY: &str = "a lend-only credential is never warmed";
 const RENAMED: &str = "renamed";
 const TWIN: &str = "twin";
 const RENAME_SLUG: &str = "test-rename";
 const SIGNED_OUT: &str = "signed out";
-const EVERY_LEND_ONLY: &str = "account here is lend only";
+const EVERY_LEND_ONLY: &str = "credential here is lend only";
 const PINNED_LEND_ONLY: &str = "is selected but lend only";
-const RENAME_KEEPS_ACCOUNT: &str = "a renamed account is the same account, never a refused one";
+const RENAME_KEEPS_CREDENTIAL: &str =
+    "a renamed credential is the same credential, never a refused one";
 const HUB: &str = "hub-node-id";
 const LENT: &str = "work";
 const LENT_SLOT: &str = "work-hub";
@@ -56,7 +57,7 @@ struct Script {
     replies: HashMap<String, VecDeque<StreamResponse>>,
     served: Vec<String>,
     warmed: Vec<String>,
-    /// Accounts whose credential is gone from storage, so reloading it fails.
+    /// Credentials whose credential is gone from storage, so reloading it fails.
     gone: Vec<String>,
 }
 
@@ -78,12 +79,12 @@ impl CacheWarm for FakeWarm {
     }
 }
 
-struct FakeAccount {
+struct FakeCredential {
     name: String,
     script: Arc<Mutex<Script>>,
 }
 
-impl Provider for FakeAccount {
+impl Provider for FakeCredential {
     fn stream_message<'a>(
         &'a self,
         _model: &'a Model,
@@ -147,20 +148,20 @@ struct Harness {
 }
 
 impl Harness {
-    fn new(accounts: &[&str], selection: CredentialSelection) -> Self {
-        Self::on(SLUG, accounts, selection)
+    fn new(credentials: &[&str], selection: CredentialSelection) -> Self {
+        Self::on(SLUG, credentials, selection)
     }
 
-    fn on(slug: &str, accounts: &[&str], selection: CredentialSelection) -> Self {
+    fn on(slug: &str, credentials: &[&str], selection: CredentialSelection) -> Self {
         let script = Arc::new(Mutex::new(Script::default()));
         let factory_script = Arc::clone(&script);
-        let factory: ProviderFactory = Arc::new(move |credential: &AccountCredential, _| {
-            Ok(Box::new(FakeAccount {
+        let factory: ProviderFactory = Arc::new(move |credential: &ResolvedCredential, _| {
+            Ok(Box::new(FakeCredential {
                 name: credential.id.name.to_string(),
                 script: Arc::clone(&factory_script),
             }) as Box<dyn Provider>)
         });
-        let slots = accounts
+        let slots = credentials
             .iter()
             .map(|name| slot(subscription_on(slug, name), false))
             .collect();
@@ -191,10 +192,10 @@ impl Harness {
         self
     }
 
-    fn observe(&self, account: &str, used_percent: f32) {
+    fn observe(&self, credential: &str, used_percent: f32) {
         let now_ms = now_millis();
         self.state.health.observe(
-            account,
+            credential,
             QuotaSource::Response,
             vec![QuotaWindow::new(
                 WindowKind::FiveHour,
@@ -205,12 +206,12 @@ impl Harness {
         );
     }
 
-    fn reply(&self, account: &str, response: StreamResponse) {
+    fn reply(&self, credential: &str, response: StreamResponse) {
         self.script
             .lock()
             .unwrap()
             .replies
-            .entry(account.to_owned())
+            .entry(credential.to_owned())
             .or_default()
             .push_back(response);
     }
@@ -253,10 +254,10 @@ impl Harness {
             .elapsed()
     }
 
-    fn lineage_account(&self, key: &str) -> String {
+    fn lineage_credential(&self, key: &str) -> String {
         let key = CacheKey::task(None, key);
         self.state.lineages.lock().unwrap().map[key.as_str()]
-            .account
+            .credential
             .clone()
     }
 
@@ -268,25 +269,25 @@ impl Harness {
         self.served().last().cloned().unwrap_or_default()
     }
 
-    fn switches(&self) -> Vec<Option<AccountSwitch>> {
+    fn switches(&self) -> Vec<Option<CredentialSwitch>> {
         self.events
             .try_iter()
             .filter_map(|event| match event {
-                ProviderEvent::AccountRouted { switch, .. } => Some(switch),
+                ProviderEvent::CredentialRouted { switch, .. } => Some(switch),
                 _ => None,
             })
             .collect()
     }
 }
 
-fn subscription(name: &str) -> AccountCredential {
+fn subscription(name: &str) -> ResolvedCredential {
     subscription_on(SLUG, name)
 }
 
-fn subscription_on(slug: &str, name: &str) -> AccountCredential {
-    AccountCredential {
+fn subscription_on(slug: &str, name: &str) -> ResolvedCredential {
+    ResolvedCredential {
         id: CredentialId::new(slug, CredentialName::new(name).unwrap()),
-        secret: AccountSecret::OAuth(OAuthTokens {
+        secret: CredentialSecret::OAuth(OAuthTokens {
             access: name.to_owned(),
             refresh: name.to_owned(),
             expires: u64::MAX,
@@ -297,8 +298,8 @@ fn subscription_on(slug: &str, name: &str) -> AccountCredential {
     }
 }
 
-/// A login whose provider names its account `subject`, so a rename finds it.
-fn identified(name: &str, subject: &str) -> AccountSlot {
+/// A login whose provider names its credential `subject`, so a rename finds it.
+fn identified(name: &str, subject: &str) -> CredentialSlot {
     let mut credential = subscription(name);
     credential.identity.subject = Some(subject.to_owned());
     slot(credential, false)
@@ -328,7 +329,7 @@ fn refusal(status: u16, retry_after: Option<Duration>) -> AgentError {
 }
 
 #[test]
-fn a_conversation_stays_on_its_account() {
+fn a_conversation_stays_on_its_credential() {
     let harness = Harness::new(&[PRIMARY, SECONDARY], CredentialSelection::Auto);
     harness.send(SESSION).unwrap();
     harness.send(SESSION).unwrap();
@@ -337,11 +338,15 @@ fn a_conversation_stays_on_its_account() {
 }
 
 #[test]
-fn responses_name_the_account_that_served_them() {
+fn responses_name_the_credential_that_served_them() {
     let harness = Harness::new(&[PRIMARY, SECONDARY], CredentialSelection::Auto);
-    let account = harness.send(SESSION).unwrap().account.unwrap();
+    let credential = harness.send(SESSION).unwrap().credential.unwrap();
     assert_eq!(
-        (account.name.as_str(), account.mode, account.pool_size),
+        (
+            credential.name.as_str(),
+            credential.mode,
+            credential.pool_size
+        ),
         (PRIMARY, SelectionMode::Auto, 2)
     );
 }
@@ -358,7 +363,7 @@ fn quota_headers_move_a_spent_conversation() {
         vec![
             None,
             None,
-            Some(AccountSwitch {
+            Some(CredentialSwitch {
                 from: PRIMARY.into(),
                 reason: SwitchReason::Spent {
                     window: WindowKind::FiveHour,
@@ -420,9 +425,9 @@ fn xai_free_usage_exhaustion_routes_despite_healthy_weekly_quota(
             exhausted: Some(exhaustion),
         } = failover
         else {
-            panic!("expected pinned account exhaustion");
+            panic!("expected pinned credential exhaustion");
         };
-        assert_eq!(exhaustion.account, PRIMARY);
+        assert_eq!(exhaustion.credential, PRIMARY);
         assert_eq!(exhaustion.mode, SelectionMode::Pinned);
         assert_eq!(
             exhaustion.until_ms,
@@ -448,9 +453,9 @@ fn lone_xai_free_usage_exhaustion_has_no_invented_refill(selection: CredentialSe
         exhausted: Some(exhaustion),
     } = harness.failover(SESSION, &error)
     else {
-        panic!("expected account exhaustion");
+        panic!("expected credential exhaustion");
     };
-    assert_eq!(exhaustion.account, PRIMARY);
+    assert_eq!(exhaustion.credential, PRIMARY);
     assert_eq!(exhaustion.until_ms, None);
     assert!(exhaustion.alternatives.is_empty());
     assert_eq!(harness.served(), vec![PRIMARY]);
@@ -508,7 +513,7 @@ fn auth_failures_move_only_in_auto(selection: CredentialSelection, expected: Fai
 }
 
 #[test]
-fn a_lone_account_keeps_serving_after_a_refusal() {
+fn a_lone_credential_keeps_serving_after_a_refusal() {
     let harness = Harness::new(&[PRIMARY], CredentialSelection::Auto);
     harness.send(SESSION).unwrap();
     let failover = harness.failover(SESSION, &refusal(STATUS_UNAUTHORIZED, None));
@@ -520,14 +525,14 @@ fn a_lone_account_keeps_serving_after_a_refusal() {
 }
 
 #[test]
-fn a_spent_pinned_account_offers_the_others() {
+fn a_spent_pinned_credential_offers_the_others() {
     let harness = Harness::new(&[PRIMARY, SECONDARY], pinned(PRIMARY));
     harness.send(SESSION).unwrap();
     let Failover::Stay {
         exhausted: Some(exhaustion),
     } = harness.failover(SESSION, &refusal(STATUS_RATE_LIMITED, Some(LONG_WAIT)))
     else {
-        panic!("a long rate limit on a pinned account should report exhaustion");
+        panic!("a long rate limit on a pinned credential should report exhaustion");
     };
     let alternatives: Vec<&str> = exhaustion
         .alternatives
@@ -535,14 +540,18 @@ fn a_spent_pinned_account_offers_the_others() {
         .map(|alternative| alternative.name.as_str())
         .collect();
     assert_eq!(
-        (exhaustion.account.as_str(), exhaustion.mode, alternatives),
+        (
+            exhaustion.credential.as_str(),
+            exhaustion.mode,
+            alternatives
+        ),
         (PRIMARY, SelectionMode::Pinned, vec![SECONDARY])
     );
     assert!(exhaustion.until_ms.is_some());
 }
 
 #[test]
-fn a_subagent_starts_on_its_sessions_account() {
+fn a_subagent_starts_on_its_sessions_credential() {
     let harness = Harness::new(&[PRIMARY, SECONDARY], CredentialSelection::Auto);
     let now_ms = now_millis();
     harness
@@ -741,7 +750,7 @@ fn a_long_rate_limit_on_the_last_subscription_moves_providers(
 }
 
 #[test]
-fn list_models_asks_every_signed_in_account() {
+fn list_models_asks_every_signed_in_credential() {
     let harness = Harness::new(&[PRIMARY, SECONDARY], CredentialSelection::Auto);
     let models = smol::block_on(harness.router.list_models()).unwrap();
     assert!(models.is_empty());
@@ -749,7 +758,7 @@ fn list_models_asks_every_signed_in_account() {
 }
 
 #[test]
-fn a_warm_stays_on_the_lineage_account_and_keeps_it_warm() {
+fn a_warm_stays_on_the_lineage_credential_and_keeps_it_warm() {
     let harness = Harness::new(&[PRIMARY, SECONDARY], CredentialSelection::Auto);
     harness.send(SESSION).unwrap();
     let warmer = harness.warmer(SESSION).unwrap();
@@ -763,7 +772,9 @@ fn a_warm_stays_on_the_lineage_account_and_keeps_it_warm() {
     smol::block_on(warmer.warm()).unwrap();
 
     assert_eq!(
-        warmer.account().map(|account| account.name.as_str()),
+        warmer
+            .credential()
+            .map(|credential| credential.name.as_str()),
         Some(PRIMARY),
         "{WARM_STAYS}"
     );
@@ -785,7 +796,7 @@ fn a_conversation_with_no_lineage_has_nothing_to_warm() {
 }
 
 #[test]
-fn an_account_nearly_out_of_quota_is_not_warmed() {
+fn a_credential_nearly_out_of_quota_is_not_warmed() {
     let harness = Harness::new(&[PRIMARY], CredentialSelection::Auto);
     harness.send(SESSION).unwrap();
     let warmer = harness.warmer(SESSION).unwrap();
@@ -793,20 +804,20 @@ fn an_account_nearly_out_of_quota_is_not_warmed() {
 
     assert!(
         harness.warmer(SESSION).is_none(),
-        "{WARM_SPARES_LOW_ACCOUNT}"
+        "{WARM_SPARES_LOW_CREDENTIAL}"
     );
     assert!(
         smol::block_on(warmer.warm()).is_err(),
-        "{WARM_SPARES_LOW_ACCOUNT}"
+        "{WARM_SPARES_LOW_CREDENTIAL}"
     );
     assert!(
         harness.script.lock().unwrap().warmed.is_empty(),
-        "{WARM_SPARES_LOW_ACCOUNT}"
+        "{WARM_SPARES_LOW_CREDENTIAL}"
     );
 }
 
 #[test]
-fn a_rename_elsewhere_keeps_the_conversation_on_its_account() {
+fn a_rename_elsewhere_keeps_the_conversation_on_its_credential() {
     let harness = Harness::new(&[PRIMARY, SECONDARY], CredentialSelection::Auto);
     harness.state.replace_snapshot(snapshot(
         vec![
@@ -827,23 +838,23 @@ fn a_rename_elsewhere_keeps_the_conversation_on_its_account() {
     let failover = harness.failover(SESSION, &refusal(STATUS_UNAUTHORIZED, None));
     harness.send(SESSION).unwrap();
 
-    assert_eq!(failover, Failover::Switched, "{RENAME_KEEPS_ACCOUNT}");
+    assert_eq!(failover, Failover::Switched, "{RENAME_KEEPS_CREDENTIAL}");
     assert_eq!(
         harness.served(),
         vec![PRIMARY, RENAMED],
-        "{RENAME_KEEPS_ACCOUNT}"
+        "{RENAME_KEEPS_CREDENTIAL}"
     );
     assert_eq!(
         harness.switches(),
         vec![None, None],
-        "{RENAME_KEEPS_ACCOUNT}"
+        "{RENAME_KEEPS_CREDENTIAL}"
     );
     assert!(
         harness
             .state
             .unusable(&identified(RENAMED, PRIMARY), &harness.model.id)
             .is_none(),
-        "{RENAME_KEEPS_ACCOUNT}"
+        "{RENAME_KEEPS_CREDENTIAL}"
     );
 }
 
@@ -870,7 +881,7 @@ fn an_ambiguous_rename_is_not_followed() {
     let failover = harness.failover(SESSION, &refusal(STATUS_UNAUTHORIZED, None));
 
     assert_eq!(
-        (failover, harness.lineage_account(SESSION)),
+        (failover, harness.lineage_credential(SESSION)),
         (Failover::STAY, PRIMARY.to_owned())
     );
 }
@@ -894,7 +905,7 @@ fn follow_rename_moves_lineage_failures_and_health() {
     );
 
     let renamed = slot(subscription_on(RENAME_SLUG, RENAMED), false);
-    assert_eq!(harness.lineage_account(SESSION), RENAMED);
+    assert_eq!(harness.lineage_credential(SESSION), RENAMED);
     assert!(matches!(
         harness.state.unusable(&renamed, &harness.model.id),
         Some(Unusable::AuthFailed)
@@ -909,7 +920,7 @@ fn follow_rename_moves_lineage_failures_and_health() {
 }
 
 #[test]
-fn reload_auth_skips_accounts_that_left_the_pool() {
+fn reload_auth_skips_credentials_that_left_the_pool() {
     let harness = Harness::new(&[PRIMARY, SECONDARY], CredentialSelection::Auto);
     harness.send(SESSION).unwrap();
     harness.script.lock().unwrap().gone.push(PRIMARY.to_owned());
@@ -922,24 +933,24 @@ fn reload_auth_skips_accounts_that_left_the_pool() {
     assert!(smol::block_on(harness.router.reload_auth_if_changed()).is_ok());
 }
 
-/// The pool as the node lists it: the hub's account first, signed in with
-/// `lease`, and the node's own account after it.
+/// The pool as the node lists it: the hub's credential first, signed in with
+/// `lease`, and the node's own credential after it.
 fn lent_first(lease: Option<Lease>) -> PoolSnapshot {
     let assignment = HubAssignment {
         hub: HUB.to_owned(),
         provider: SLUG.to_owned(),
-        account: CredentialName::new(LENT).unwrap(),
-        kind: HubAccountKind::Subscription,
+        credential: CredentialName::new(LENT).unwrap(),
+        kind: HubCredentialKind::Subscription,
     };
     let mut slots = with_hub_slot(Vec::new(), &assignment, lease);
     slots.push(slot(subscription(PRIMARY), false));
     snapshot(slots, CredentialSelection::Auto)
 }
 
-/// A hub that goes offline leaves its account with nothing lent, so the
-/// conversation on it and every new one go to the node's own account.
+/// A hub that goes offline leaves its credential with nothing lent, so the
+/// conversation on it and every new one go to the node's own credential.
 #[test]
-fn an_offline_hub_moves_its_conversations_to_the_nodes_own_account() {
+fn an_offline_hub_moves_its_conversations_to_the_nodes_own_credential() {
     let harness = Harness::new(&[PRIMARY], CredentialSelection::Auto);
     let lease = Lease::Access(OAuthTokens {
         access: LENT.to_owned(),
@@ -957,15 +968,15 @@ fn an_offline_hub_moves_its_conversations_to_the_nodes_own_account() {
     assert_eq!(harness.served(), vec![LENT_SLOT, PRIMARY, PRIMARY]);
 }
 
-fn lend_only(name: &str) -> AccountSlot {
-    AccountSlot {
+fn lend_only(name: &str) -> CredentialSlot {
+    CredentialSlot {
         lend_only: true,
         ..slot(subscription(name), false)
     }
 }
 
 #[test]
-fn a_conversation_leaves_an_account_made_lend_only() {
+fn a_conversation_leaves_a_credential_made_lend_only() {
     let harness = Harness::new(&[PRIMARY, SECONDARY], CredentialSelection::Auto);
     harness.send(SESSION).unwrap();
     harness.state.replace_snapshot(snapshot(
@@ -977,10 +988,10 @@ fn a_conversation_leaves_an_account_made_lend_only() {
     assert_eq!(harness.served(), vec![PRIMARY, SECONDARY, SECONDARY]);
 }
 
-#[test_case(vec![lend_only(PRIMARY), lend_only(SECONDARY)], CredentialSelection::Auto, EVERY_LEND_ONLY ; "every_account")]
-#[test_case(vec![slot(subscription(PRIMARY), false), lend_only(SECONDARY)], pinned(SECONDARY), PINNED_LEND_ONLY ; "a_pinned_account")]
-fn a_lend_only_account_never_serves_this_machine(
-    slots: Vec<AccountSlot>,
+#[test_case(vec![lend_only(PRIMARY), lend_only(SECONDARY)], CredentialSelection::Auto, EVERY_LEND_ONLY ; "every_credential")]
+#[test_case(vec![slot(subscription(PRIMARY), false), lend_only(SECONDARY)], pinned(SECONDARY), PINNED_LEND_ONLY ; "a_pinned_credential")]
+fn a_lend_only_credential_never_serves_this_machine(
+    slots: Vec<CredentialSlot>,
     selection: CredentialSelection,
     expected: &str,
 ) {
@@ -993,15 +1004,15 @@ fn a_lend_only_account_never_serves_this_machine(
     assert!(harness.served().is_empty());
 }
 
-/// Whether an account may be warmed follows it in and out of lend only: a
+/// Whether a credential may be warmed follows it in and out of lend only: a
 /// warm armed before the change sends nothing after it, and none arms while
 /// it lasts.
 #[test]
-fn a_warm_follows_an_account_in_and_out_of_lend_only() {
+fn a_warm_follows_a_credential_in_and_out_of_lend_only() {
     let harness = Harness::new(&[PRIMARY, SECONDARY], CredentialSelection::Auto);
     harness.send(SESSION).unwrap();
     let armed = harness.warmer(SESSION).unwrap();
-    let pool = |primary: AccountSlot| {
+    let pool = |primary: CredentialSlot| {
         snapshot(
             vec![primary, slot(subscription(SECONDARY), false)],
             CredentialSelection::Auto,
@@ -1025,7 +1036,7 @@ fn a_warm_follows_an_account_in_and_out_of_lend_only() {
 }
 
 #[test]
-fn list_models_skips_a_lend_only_account() {
+fn list_models_skips_a_lend_only_credential() {
     let harness = Harness::new(&[SECONDARY], CredentialSelection::Auto);
     harness.state.replace_snapshot(snapshot(
         vec![lend_only(PRIMARY), slot(subscription(SECONDARY), false)],
@@ -1037,12 +1048,12 @@ fn list_models_skips_a_lend_only_account() {
     assert_eq!(harness.state.built_instances().len(), 1);
 }
 
-/// A provider whose every account is lend only is unavailable here, and
+/// A provider whose every credential is lend only is unavailable here, and
 /// asking for it by name says why.
 #[test]
-fn a_provider_with_only_lend_only_accounts_is_not_built() {
-    let factory: ProviderFactory = Arc::new(|credential: &AccountCredential, _| {
-        Ok(Box::new(FakeAccount {
+fn a_provider_with_only_lend_only_credentials_is_not_built() {
+    let factory: ProviderFactory = Arc::new(|credential: &ResolvedCredential, _| {
+        Ok(Box::new(FakeCredential {
             name: credential.id.name.to_string(),
             script: Arc::default(),
         }) as Box<dyn Provider>)

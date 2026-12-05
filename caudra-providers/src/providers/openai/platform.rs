@@ -10,7 +10,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tracing::{debug, info, warn};
 
-use crate::accounts::{AccountCredential, WindowKind};
+use crate::credentials::{ResolvedCredential, WindowKind};
 use crate::manifest::{ManifestRegistry, ProviderManifest};
 use crate::model::{Model, ModelInfo};
 use crate::provider::{BoxFuture, Provider, WireRequest};
@@ -21,7 +21,7 @@ use crate::{
 
 use super::auth;
 use super::responses::apply_prompt_cache_key;
-use crate::providers::oauth::AccountStore;
+use crate::providers::oauth::CredentialStore;
 use crate::providers::openai_compat::{OpenAiCompatConfig, OpenAiCompatProvider};
 use crate::providers::{ResolvedAuth, Timeouts, catalog};
 
@@ -152,7 +152,7 @@ pub struct OpenAi {
     auth_update: async_lock::Mutex<()>,
     rejected_auth_credentials: Mutex<HashSet<String>>,
     model_context_windows: Mutex<HashMap<(String, u64), u32>>,
-    store: Option<AccountStore>,
+    store: Option<CredentialStore>,
     system_prefix: Option<String>,
     /// Env / `providers.toml` override for the platform API, resolved once at
     /// construction. Used by the Responses (codex) path only; ChatGPT Coding
@@ -161,8 +161,8 @@ pub struct OpenAi {
 }
 
 impl OpenAi {
-    pub fn new(account: &AccountCredential, timeouts: Timeouts) -> Result<Self, AgentError> {
-        let (resolved, oauth_tokens) = auth::account_auth(&account.secret)?;
+    pub fn new(credential: &ResolvedCredential, timeouts: Timeouts) -> Result<Self, AgentError> {
+        let (resolved, oauth_tokens) = auth::credential_auth(&credential.secret)?;
         let compat = OpenAiCompatProvider::new(&CONFIG, timeouts);
         Ok(Self {
             resolved_base_url: resolve_openai_base_url(),
@@ -174,7 +174,7 @@ impl OpenAi {
             auth_update: async_lock::Mutex::new(()),
             rejected_auth_credentials: Mutex::new(HashSet::new()),
             model_context_windows: Mutex::new(HashMap::new()),
-            store: AccountStore::for_account(account)?,
+            store: CredentialStore::for_credential(credential)?,
             system_prefix: None,
         })
     }
@@ -701,7 +701,7 @@ impl Provider for OpenAi {
             };
             let _update = self.auth_update.lock().await;
             let (resolved, oauth_tokens) =
-                smol::unblock(move || auth::account_auth(&store.reload()?)).await?;
+                smol::unblock(move || auth::credential_auth(&store.reload()?)).await?;
             self.install_resolved_auth(resolved, oauth_tokens);
             let snapshot = self.auth_snapshot();
             let mut rejected = self.rejected_auth_credentials.lock().unwrap();

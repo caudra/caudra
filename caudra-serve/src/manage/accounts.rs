@@ -25,11 +25,12 @@ use caudra_config::providers::{
     ProvidersConfig, ProvidersFileError, QuotaWindowName, SwitchStrategy, resolve_display_name,
 };
 use caudra_config::settings::Applies;
-use caudra_providers::accounts::{
-    AccountCredential, AccountKind, AccountStatus, AccountTier, EditableAccounts, NextUp,
-    PoolChange, PoolChangeError, PoolChanged, PoolStatus, QuotaWindow, change_pool,
-    change_provider_order, editable_accounts, fetch_account_usage, fetch_quota, listed_providers,
-    orderable, pinnable, pool_status, report_reading_to_hub, takes_fallback, takes_lend_only,
+use caudra_providers::credentials::{
+    CredentialKind, CredentialStatus, CredentialTier, EditableCredentials, NextUp, PoolChange,
+    PoolChangeError, PoolChanged, PoolStatus, QuotaWindow, ResolvedCredential, change_pool,
+    change_provider_order, editable_credentials, fetch_credential_usage, fetch_quota,
+    listed_providers, orderable, pinnable, pool_status, report_reading_to_hub, takes_fallback,
+    takes_lend_only,
 };
 use caudra_providers::{AgentError, Timeouts};
 use caudra_storage::auth::now_millis;
@@ -135,7 +136,7 @@ pub(crate) trait AccountSource: Send + Sync {
     /// provider answers.
     fn read_vault_quota(
         &self,
-        credential: &AccountCredential,
+        credential: &ResolvedCredential,
     ) -> Result<Option<Vec<QuotaWindow>>, AgentError>;
     /// Tells the hub that lends the account the windows this process holds
     /// of it, read however long ago.
@@ -200,12 +201,12 @@ impl AccountSource for Registry {
     }
 
     fn editable(&self, dir: &StateDir) -> Result<Editable, PoolChangeError> {
-        let EditableAccounts {
+        let EditableCredentials {
             revision,
             pools,
             stored,
             across,
-        } = editable_accounts(dir)?;
+        } = editable_credentials(dir)?;
         let config = ProvidersConfig::load();
         Ok(Editable {
             revision,
@@ -222,12 +223,17 @@ impl AccountSource for Registry {
     }
 
     fn read_quota(&self, provider: &str, account: &str) -> Result<(), AgentError> {
-        future::block_on(fetch_account_usage(provider, account, Timeouts::default())).map(drop)
+        future::block_on(fetch_credential_usage(
+            provider,
+            account,
+            Timeouts::default(),
+        ))
+        .map(drop)
     }
 
     fn read_vault_quota(
         &self,
-        credential: &AccountCredential,
+        credential: &ResolvedCredential,
     ) -> Result<Option<Vec<QuotaWindow>>, AgentError> {
         future::block_on(fetch_quota(credential, Timeouts::default()))
     }
@@ -732,11 +738,11 @@ fn refusal(target: &str, error: PoolChangeError) -> Response {
         PoolChangeError::UnknownProvider(_) => {
             refused(StatusCode::NOT_FOUND, &message, UNKNOWN_PROVIDER_KIND)
         }
-        PoolChangeError::UnknownAccount { .. } => invalid(UNKNOWN_ACCOUNT_KIND),
+        PoolChangeError::UnknownCredential { .. } => invalid(UNKNOWN_ACCOUNT_KIND),
         PoolChangeError::SignedOut { .. } => invalid(SIGNED_OUT_KIND),
         PoolChangeError::Unreachable { .. } => invalid(HUB_UNREACHABLE_KIND),
         PoolChangeError::TooFewProviders => invalid(TOO_FEW_PROVIDERS_KIND),
-        PoolChangeError::HubAccount { .. } => invalid(HUB_ACCOUNT_KIND),
+        PoolChangeError::HubCredential { .. } => invalid(HUB_ACCOUNT_KIND),
         PoolChangeError::NotOrderable { .. } | PoolChangeError::Repeated { .. } => {
             invalid(NOT_ORDERABLE_KIND)
         }
@@ -828,17 +834,17 @@ fn listing(
 ) -> Vec<ProviderAccounts> {
     pools
         .into_iter()
-        .filter(|pool| !pool.pool.accounts.is_empty())
+        .filter(|pool| !pool.pool.credentials.is_empty())
         .map(|ProviderPool { display, pool }| {
             let pinned = match &pool.selection {
                 CredentialSelection::Pinned(name) => Some(name.as_str()),
                 CredentialSelection::Auto => None,
             };
             let effective_selection = pool
-                .accounts
+                .credentials
                 .iter()
                 .find(|account| Some(account.name.as_str()) == pinned)
-                .and_then(AccountStatus::pin)
+                .and_then(CredentialStatus::pin)
                 .unwrap_or_else(|| SavedSelection::Own(pool.selection.clone()));
             ProviderAccounts {
                 selection: stored
@@ -848,7 +854,7 @@ fn listing(
                     .to_string(),
                 effective_selection: effective_selection.to_string(),
                 accounts: pool
-                    .accounts
+                    .credentials
                     .iter()
                     .map(|account| listed(account, pinned, now_ms))
                     .collect(),
@@ -872,28 +878,28 @@ fn listing(
         .collect()
 }
 
-fn listed(account: &AccountStatus, pinned: Option<&str>, now_ms: u64) -> Account {
+fn listed(account: &CredentialStatus, pinned: Option<&str>, now_ms: u64) -> Account {
     let kind = match account.kind {
-        AccountKind::Subscription | AccountKind::HubSubscription => Kind::Subscription,
-        AccountKind::StoredKey
-        | AccountKind::EnvKey
-        | AccountKind::ConfigKey
-        | AccountKind::HubKey => Kind::ApiKey,
-        AccountKind::Keyless => Kind::Keyless,
-        AccountKind::SignedOut | AccountKind::HubUnreachable => Kind::SignedOut,
+        CredentialKind::Subscription | CredentialKind::HubSubscription => Kind::Subscription,
+        CredentialKind::StoredKey
+        | CredentialKind::EnvKey
+        | CredentialKind::ConfigKey
+        | CredentialKind::HubKey => Kind::ApiKey,
+        CredentialKind::Keyless => Kind::Keyless,
+        CredentialKind::SignedOut | CredentialKind::HubUnreachable => Kind::SignedOut,
     };
     let state = match (account.kind, kind, account.tier) {
-        (AccountKind::HubUnreachable, ..) => AccountState::HubUnreachable,
+        (CredentialKind::HubUnreachable, ..) => AccountState::HubUnreachable,
         (_, Kind::SignedOut, _) => AccountState::SignedOut,
-        (.., AccountTier::Healthy) => AccountState::Healthy,
-        (.., AccountTier::Low) => AccountState::Low,
-        (.., AccountTier::Spent) => AccountState::Spent,
+        (.., CredentialTier::Healthy) => AccountState::Healthy,
+        (.., CredentialTier::Low) => AccountState::Low,
+        (.., CredentialTier::Spent) => AccountState::Spent,
     };
     let observed = (account.observed_at > 0).then_some(account.observed_at);
     let pin = account.pin();
     Account {
         name: account.name.clone(),
-        hub_account: account.hub_account.clone(),
+        hub_account: account.hub_credential.clone(),
         kind,
         state,
         pinned: pinned == Some(account.name.as_str()),
@@ -933,12 +939,12 @@ fn subscriptions(pools: &[ProviderPool], now_ms: u64) -> Vec<(String, String)> {
     pools
         .iter()
         .flat_map(|ProviderPool { pool, .. }| {
-            pool.accounts
+            pool.credentials
                 .iter()
                 .filter(move |account| {
                     matches!(
                         account.kind,
-                        AccountKind::Subscription | AccountKind::HubSubscription
+                        CredentialKind::Subscription | CredentialKind::HubSubscription
                     ) && reading_due(account.read_at, now_ms)
                 })
                 .map(|account| (pool.provider.clone(), account.name.clone()))
@@ -951,9 +957,9 @@ fn borrowed(pools: &[ProviderPool]) -> Vec<(String, String)> {
     pools
         .iter()
         .flat_map(|ProviderPool { pool, .. }| {
-            pool.accounts
+            pool.credentials
                 .iter()
-                .filter(|account| account.kind == AccountKind::HubSubscription)
+                .filter(|account| account.kind == CredentialKind::HubSubscription)
                 .map(|account| (pool.provider.clone(), account.name.clone()))
         })
         .collect()
@@ -973,7 +979,7 @@ mod tests {
     use tracing_subscriber::fmt::MakeWriter;
 
     use caudra_providers::Billing;
-    use caudra_providers::accounts::WindowKind;
+    use caudra_providers::credentials::WindowKind;
     use caudra_storage::credentials::{AccountIdentity, CredentialName};
     use http::Method;
     use http::header::{ETAG, IF_MATCH};
@@ -1088,7 +1094,7 @@ mod tests {
 
         fn read_vault_quota(
             &self,
-            _: &AccountCredential,
+            _: &ResolvedCredential,
         ) -> Result<Option<Vec<QuotaWindow>>, AgentError> {
             Ok(None)
         }
@@ -1146,14 +1152,14 @@ mod tests {
         }
     }
 
-    fn account(name: &str, kind: AccountKind, tier: AccountTier) -> AccountStatus {
-        AccountStatus {
+    fn account(name: &str, kind: CredentialKind, tier: CredentialTier) -> CredentialStatus {
+        CredentialStatus {
             name: name.to_owned(),
-            hub_account: None,
+            hub_credential: None,
             hub: None,
             kind,
             billing: match kind {
-                AccountKind::Subscription => Billing::Subscription,
+                CredentialKind::Subscription => Billing::Subscription,
                 _ => Billing::Api,
             },
             fallback: false,
@@ -1165,8 +1171,8 @@ mod tests {
                 organization: None,
                 plan: Some(PLAN.to_owned()),
             },
-            masked_key: (kind != AccountKind::Subscription).then(|| MASKED_KEY.to_owned()),
-            env_var: (kind == AccountKind::EnvKey).then(|| ENV_VAR.to_owned()),
+            masked_key: (kind != CredentialKind::Subscription).then(|| MASKED_KEY.to_owned()),
+            env_var: (kind == CredentialKind::EnvKey).then(|| ENV_VAR.to_owned()),
             windows: Vec::new(),
             observed_at: 0,
             read_at: 0,
@@ -1177,8 +1183,8 @@ mod tests {
         }
     }
 
-    fn reading() -> AccountStatus {
-        AccountStatus {
+    fn reading() -> CredentialStatus {
+        CredentialStatus {
             windows: vec![
                 QuotaWindow {
                     kind: WindowKind::FiveHour,
@@ -1198,13 +1204,13 @@ mod tests {
             left_percent: Some(LEFT_PERCENT),
             ..account(
                 SUBSCRIPTION,
-                AccountKind::Subscription,
-                AccountTier::Healthy,
+                CredentialKind::Subscription,
+                CredentialTier::Healthy,
             )
         }
     }
 
-    fn pool(selection: CredentialSelection, accounts: Vec<AccountStatus>) -> PoolStatus {
+    fn pool(selection: CredentialSelection, accounts: Vec<CredentialStatus>) -> PoolStatus {
         PoolStatus {
             provider: PROVIDER.to_owned(),
             selection,
@@ -1213,7 +1219,7 @@ mod tests {
             switch_below: SWITCH_BELOW,
             prefer_below: PREFER_BELOW,
             windows: None,
-            accounts,
+            credentials: accounts,
             next: None,
         }
     }
@@ -1325,16 +1331,16 @@ mod tests {
             vec![
                 account(
                     SUBSCRIPTION,
-                    AccountKind::Subscription,
-                    AccountTier::Healthy,
+                    CredentialKind::Subscription,
+                    CredentialTier::Healthy,
                 ),
-                AccountStatus {
-                    hub_account: Some(SUBSCRIPTION.to_owned()),
+                CredentialStatus {
+                    hub_credential: Some(SUBSCRIPTION.to_owned()),
                     hub: Some(HUB.to_owned()),
                     ..account(
                         HUB_SUBSCRIPTION,
-                        AccountKind::HubSubscription,
-                        AccountTier::Healthy,
+                        CredentialKind::HubSubscription,
+                        CredentialTier::Healthy,
                     )
                 },
             ],
@@ -1347,10 +1353,10 @@ mod tests {
             vec![
                 account(
                     SUBSCRIPTION,
-                    AccountKind::Subscription,
-                    AccountTier::Healthy,
+                    CredentialKind::Subscription,
+                    CredentialTier::Healthy,
                 ),
-                account(KEY, AccountKind::EnvKey, AccountTier::Healthy),
+                account(KEY, CredentialKind::EnvKey, CredentialTier::Healthy),
             ],
         )]
     }
@@ -1425,8 +1431,8 @@ mod tests {
     fn refresh_asks_for_a_hub_subscriptions_reading() {
         let lent = account(
             HUB_SUBSCRIPTION,
-            AccountKind::HubSubscription,
-            AccountTier::Healthy,
+            CredentialKind::HubSubscription,
+            CredentialTier::Healthy,
         );
         let (server, was_asked) = serving(vec![pool(CredentialSelection::Auto, vec![lent])]);
         let token = server.device_token();
@@ -1466,7 +1472,7 @@ mod tests {
 
         fn read_vault_quota(
             &self,
-            _: &AccountCredential,
+            _: &ResolvedCredential,
         ) -> Result<Option<Vec<QuotaWindow>>, AgentError> {
             Ok(None)
         }
@@ -1548,7 +1554,7 @@ mod tests {
             display: DISPLAY.to_owned(),
             pool: pool(
                 CredentialSelection::Auto,
-                vec![AccountStatus {
+                vec![CredentialStatus {
                     observed_at: NOW_MS,
                     read_at,
                     ..reading()
@@ -1564,13 +1570,13 @@ mod tests {
     #[test]
     fn a_refresh_tells_the_hub_a_fresh_reading_it_did_not_ask_for() {
         let read_at = now_millis();
-        let lent = AccountStatus {
+        let lent = CredentialStatus {
             name: HUB_SUBSCRIPTION.to_owned(),
-            kind: AccountKind::HubSubscription,
+            kind: CredentialKind::HubSubscription,
             read_at,
             ..reading()
         };
-        let own = AccountStatus {
+        let own = CredentialStatus {
             read_at,
             ..reading()
         };
@@ -1654,12 +1660,12 @@ mod tests {
         assert_eq!(listed, expected);
     }
 
-    #[test_case(AccountKind::Subscription, AccountTier::Low, Kind::Subscription, AccountState::Low ; "low_subscription")]
-    #[test_case(AccountKind::ConfigKey, AccountTier::Spent, Kind::ApiKey, AccountState::Spent ; "spent_key")]
-    #[test_case(AccountKind::SignedOut, AccountTier::Healthy, Kind::SignedOut, AccountState::SignedOut ; "signed_out")]
+    #[test_case(CredentialKind::Subscription, CredentialTier::Low, Kind::Subscription, AccountState::Low ; "low_subscription")]
+    #[test_case(CredentialKind::ConfigKey, CredentialTier::Spent, Kind::ApiKey, AccountState::Spent ; "spent_key")]
+    #[test_case(CredentialKind::SignedOut, CredentialTier::Healthy, Kind::SignedOut, AccountState::SignedOut ; "signed_out")]
     fn each_account_says_its_kind_and_state(
-        kind: AccountKind,
-        tier: AccountTier,
+        kind: CredentialKind,
+        tier: CredentialTier,
         expected_kind: Kind,
         expected_state: AccountState,
     ) {
@@ -1805,7 +1811,7 @@ mod tests {
         let pinned = CredentialSelection::Pinned(CredentialName::new(SUBSCRIPTION).unwrap());
         let managed = Managed::start(vec![PoolStatus {
             overridden: true,
-            ..pool(pinned, both_kinds().remove(0).accounts)
+            ..pool(pinned, both_kinds().remove(0).credentials)
         }]);
         let (_, listed) = managed.list();
         assert_eq!(

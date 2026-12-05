@@ -1,4 +1,4 @@
-//! What routing tells the agent and the UI: which account served a request,
+//! What routing tells the agent and the UI: which credential served a request,
 //! why it moved, and what is left when every candidate is spent.
 
 use serde::{Deserialize, Serialize};
@@ -13,10 +13,10 @@ pub enum SelectionMode {
     Pinned,
 }
 
-/// Where an account stands against the switching thresholds.
+/// Where a credential stands against the switching thresholds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum AccountTier {
+pub enum CredentialTier {
     /// At or above `prefer_below` in every watched window.
     Healthy,
     /// Between `switch_below` and `prefer_below` somewhere.
@@ -25,9 +25,9 @@ pub enum AccountTier {
     Spent,
 }
 
-/// The account a request went to, as the status chip shows it.
+/// The credential a request went to, as the status chip shows it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct RoutedAccount {
+pub struct RoutedCredential {
     pub provider: String,
     pub name: String,
     pub billing: Billing,
@@ -37,8 +37,8 @@ pub struct RoutedAccount {
     pub left_percent: Option<u8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tightest_window: Option<WindowKind>,
-    pub tier: AccountTier,
-    /// Every account of the provider, signed in or not. One means there is
+    pub tier: CredentialTier,
+    /// Every credential of the provider, signed in or not. One means there is
     /// nothing to show.
     pub pool_size: usize,
 }
@@ -63,25 +63,25 @@ pub enum SwitchReason {
     },
     AuthFailed,
     ModelUnsupported,
-    /// A better account was free at a cold point: the primary after its reset,
+    /// A better credential was free at a cold point: the primary after its reset,
     /// or one further under its schedule.
     Rebalanced,
-    /// The user chose another account.
+    /// The user chose another credential.
     Selected,
 }
 
-/// A move between accounts in the middle of a conversation.
+/// A move between credentials in the middle of a conversation.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct AccountSwitch {
+pub struct CredentialSwitch {
     pub from: String,
     pub reason: SwitchReason,
-    /// The prompt the old account had cached, which the new one rebuilds.
+    /// The prompt the old credential had cached, which the new one rebuilds.
     pub cached_tokens: u32,
 }
 
-/// Another account the user could move to when the current one is spent.
+/// Another credential the user could move to when the current one is spent.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct AccountAlternative {
+pub struct CredentialAlternative {
     pub name: String,
     pub billing: Billing,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -89,15 +89,16 @@ pub struct AccountAlternative {
     pub fallback: bool,
 }
 
-/// The account that is spent, when it refills, and where else to go.
+/// The credential that is spent, when it refills, and where else to go.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct AccountExhaustion {
+pub struct CredentialExhaustion {
     pub provider: String,
-    pub account: String,
+    #[serde(rename = "account")]
+    pub credential: String,
     pub mode: SelectionMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub until_ms: Option<u64>,
-    pub alternatives: Vec<AccountAlternative>,
+    pub alternatives: Vec<CredentialAlternative>,
 }
 
 /// Why a conversation moved to another provider.
@@ -141,14 +142,14 @@ pub struct Reroute {
 /// What a provider did about a failed request before the agent retries it.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Failover {
-    /// Another account takes the retry, which should go out at once.
+    /// Another credential takes the retry, which should go out at once.
     Switched,
     /// Another provider takes the retry, on another model.
     Reroute(Box<Reroute>),
-    /// The same account retries after the usual wait. `exhausted` is set when
+    /// The same credential retries after the usual wait. `exhausted` is set when
     /// it is spent and the wait is long, so the user can choose instead.
     Stay {
-        exhausted: Option<AccountExhaustion>,
+        exhausted: Option<CredentialExhaustion>,
     },
 }
 

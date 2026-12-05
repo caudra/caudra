@@ -5,7 +5,7 @@ use agent_client_protocol_schema::v1::{
     AgentResponse, AuthMethod, AuthMethodAgent, AuthMethodTerminal, AuthenticateRequest,
     AuthenticateResponse, Error as AcpError, Meta,
 };
-use caudra_providers::accounts::{invalidate, require_account};
+use caudra_providers::credentials::{invalidate, require_credential};
 use caudra_providers::model::Model;
 use serde::Serialize;
 use serde_json::json;
@@ -42,7 +42,7 @@ pub trait AcpAccounts: Send + Sync {
 /// Whether `model`'s provider has an account to sign with, reading what is
 /// stored and configured now. A keyless or local provider always has one.
 pub fn check_credentials(model: &Model) -> Result<(), String> {
-    require_account(&model.provider).map_err(|error| error.user_message())
+    require_credential(&model.provider).map_err(|error| error.user_message())
 }
 
 /// The one way to sign in: `caudra auth login`. A client that runs terminal

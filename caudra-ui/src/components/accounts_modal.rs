@@ -9,9 +9,9 @@ use caudra_config::ClockFormat;
 use caudra_config::providers::{SwitchStrategy, SwitchingDef};
 use caudra_grab::grab_scope;
 use caudra_providers::Billing;
-use caudra_providers::accounts::{
-    AccountExhaustion, AccountKind, AccountStatus, AccountTier, PoolStatus, QuotaWindow,
-    SelectionMode, pinnable,
+use caudra_providers::credentials::{
+    CredentialExhaustion, CredentialKind, CredentialStatus, CredentialTier, PoolStatus,
+    QuotaWindow, SelectionMode, pinnable,
 };
 use caudra_storage::credentials::{AccountIdentity, CredentialName, CredentialSelection};
 use caudra_workbench::keys::list_end;
@@ -218,7 +218,7 @@ struct AccountRow {
     label: String,
     detail: String,
     info: String,
-    tier: AccountTier,
+    tier: CredentialTier,
     signed_out: bool,
 }
 
@@ -278,7 +278,7 @@ enum Stage {
         key: RowKey,
         field: Box<TextField>,
     },
-    Card(Box<AccountExhaustion>),
+    Card(Box<CredentialExhaustion>),
 }
 
 struct Flow {
@@ -292,7 +292,7 @@ pub struct AccountsModal {
     flow: Option<Flow>,
     /// The spell of exhaustion whose card the user put away: every retry of
     /// the request reports it again, and none of them should raise it.
-    waiting: Option<Box<AccountExhaustion>>,
+    waiting: Option<Box<CredentialExhaustion>>,
 }
 
 impl AccountsModal {
@@ -349,7 +349,7 @@ impl AccountsModal {
     /// The card a spent account raises. Each retry of the request reports the
     /// same spell again, which changes nothing while the card is up or after
     /// the user chose to wait it out.
-    pub fn show_exhaustion(&mut self, view: AccountsView, exhaustion: AccountExhaustion) {
+    pub fn show_exhaustion(&mut self, view: AccountsView, exhaustion: CredentialExhaustion) {
         let shown = match &self.flow {
             Some(Flow {
                 stage: Stage::Card(shown),
@@ -702,11 +702,11 @@ impl AccountsModal {
         self.flow.as_ref()?.view.pool(provider)
     }
 
-    fn selected_account(&self) -> Option<&AccountStatus> {
+    fn selected_account(&self) -> Option<&CredentialStatus> {
         let name = &self.picker.selected_item()?.key.name;
         self.selected_pool()?
             .pool
-            .accounts
+            .credentials
             .iter()
             .find(|account| &account.name == name)
     }
@@ -728,10 +728,10 @@ impl AccountsModal {
         }
     }
 
-    fn refuse(&mut self, account: &AccountStatus) -> AccountsAction {
+    fn refuse(&mut self, account: &CredentialStatus) -> AccountsAction {
         let source = match (&account.kind, &account.env_var) {
-            (AccountKind::EnvKey, Some(var)) => format!(", it comes from {var}"),
-            (AccountKind::ConfigKey, _) => {
+            (CredentialKind::EnvKey, Some(var)) => format!(", it comes from {var}"),
+            (CredentialKind::ConfigKey, _) => {
                 ", it is the provider's api_key in providers.toml".into()
             }
             _ => String::new(),
@@ -870,7 +870,7 @@ impl AccountsModal {
             .iter()
             .flat_map(|pool| {
                 pool.pool
-                    .accounts
+                    .credentials
                     .iter()
                     .map(move |account| account_row(view, pool, account, several))
             })
@@ -909,7 +909,7 @@ impl AccountsModal {
             .and_then(|pool| {
                 let account = pool
                     .pool
-                    .accounts
+                    .credentials
                     .iter()
                     .find(|account| account.name == row.key.name)?;
                 Some(info_lines(view, pool, account))
@@ -951,19 +951,19 @@ fn parse_name(name: &str) -> Option<CredentialName> {
     CredentialName::new(name).ok()
 }
 
-fn same_spell(left: &AccountExhaustion, right: &AccountExhaustion) -> bool {
+fn same_spell(left: &CredentialExhaustion, right: &CredentialExhaustion) -> bool {
     left.provider == right.provider
-        && left.account == right.account
+        && left.credential == right.credential
         && left.until_ms == right.until_ms
 }
 
 /// What `providers.toml` and the credential store hold, so what a rename, a
 /// removal or a move can act on.
-fn orderable(account: &AccountStatus) -> bool {
+fn orderable(account: &CredentialStatus) -> bool {
     account.configured
         || matches!(
             account.kind,
-            AccountKind::Subscription | AccountKind::StoredKey
+            CredentialKind::Subscription | CredentialKind::StoredKey
         )
 }
 
@@ -1036,12 +1036,12 @@ fn order_line(view: &AccountsView) -> Option<String> {
     ))
 }
 
-fn tier_style(tier: AccountTier) -> Style {
+fn tier_style(tier: CredentialTier) -> Style {
     let theme = theme::current();
     match tier {
-        AccountTier::Healthy => theme.tool_success,
-        AccountTier::Low => theme.tool_warning,
-        AccountTier::Spent => theme.error,
+        CredentialTier::Healthy => theme.tool_success,
+        CredentialTier::Low => theme.tool_warning,
+        CredentialTier::Spent => theme.error,
     }
 }
 
@@ -1050,7 +1050,7 @@ fn policy_line(pool: &PoolStatus) -> String {
         CredentialSelection::Pinned(name) => {
             format!("Pinned to {name}: every request goes to it. a turns Auto on.")
         }
-        CredentialSelection::Auto if pool.accounts.len() < 2 => {
+        CredentialSelection::Auto if pool.credentials.len() < 2 => {
             "One account: every request goes to it. n adds another.".to_owned()
         }
         CredentialSelection::Auto => {
@@ -1109,7 +1109,7 @@ fn parse_thresholds(text: &str, provider: &str) -> Result<(u8, u8), String> {
 fn account_row(
     view: &AccountsView,
     pool: &ProviderAccounts,
-    account: &AccountStatus,
+    account: &CredentialStatus,
     several: bool,
 ) -> AccountRow {
     let mark = match in_use(pool) == Some(account.name.as_str()) {
@@ -1121,7 +1121,7 @@ fn account_row(
         .map(ToString::to_string)
         .collect::<Vec<_>>()
         .join("\n");
-    let name = match &account.hub_account {
+    let name = match &account.hub_credential {
         Some(hub_account) => format!("{hub_account}{HUB_SUFFIX}"),
         None => account.name.clone(),
     };
@@ -1142,7 +1142,7 @@ fn account_row(
     }
 }
 
-pub(crate) fn account_detail(account: &AccountStatus, now_ms: u64) -> String {
+pub(crate) fn account_detail(account: &CredentialStatus, now_ms: u64) -> String {
     let masked = account.masked_key.as_deref().unwrap_or_default();
     let AccountIdentity {
         email,
@@ -1151,20 +1151,20 @@ pub(crate) fn account_detail(account: &AccountStatus, now_ms: u64) -> String {
         ..
     } = &account.identity;
     let mut details = match account.kind {
-        AccountKind::Subscription => vec![plan.clone().unwrap_or_else(|| "subscription".into())],
-        AccountKind::StoredKey => vec![format!("key {masked}")],
-        AccountKind::ConfigKey => vec![format!("key {masked} from providers.toml")],
-        AccountKind::EnvKey => vec![format!(
+        CredentialKind::Subscription => vec![plan.clone().unwrap_or_else(|| "subscription".into())],
+        CredentialKind::StoredKey => vec![format!("key {masked}")],
+        CredentialKind::ConfigKey => vec![format!("key {masked} from providers.toml")],
+        CredentialKind::EnvKey => vec![format!(
             "via {}",
             account.env_var.as_deref().unwrap_or_default()
         )],
-        AccountKind::Keyless => vec!["no key needed".into()],
-        AccountKind::SignedOut => vec!["signed out".into()],
-        AccountKind::HubSubscription => {
+        CredentialKind::Keyless => vec!["no key needed".into()],
+        CredentialKind::SignedOut => vec!["signed out".into()],
+        CredentialKind::HubSubscription => {
             vec![plan.clone().unwrap_or_else(|| HUB_SUBSCRIPTION.into())]
         }
-        AccountKind::HubKey => vec![HUB_KEY.into()],
-        AccountKind::HubUnreachable => vec![HUB_UNREACHABLE.into()],
+        CredentialKind::HubKey => vec![HUB_KEY.into()],
+        CredentialKind::HubUnreachable => vec![HUB_UNREACHABLE.into()],
     };
     details.extend(email.as_ref().or(organization.as_ref()).cloned());
     if account.fallback {
@@ -1185,7 +1185,9 @@ pub(crate) fn account_detail(account: &AccountStatus, now_ms: u64) -> String {
             "blocked for {}",
             format_elapsed(until_ms.saturating_sub(now_ms) / MILLIS_PER_SECOND)
         )),
-        None if account.tier == AccountTier::Spent && account.kind != AccountKind::SignedOut => {
+        None if account.tier == CredentialTier::Spent
+            && account.kind != CredentialKind::SignedOut =>
+        {
             details.push("spent".into());
         }
         None => {}
@@ -1200,14 +1202,14 @@ fn left_percent(window: &QuotaWindow, now_ms: u64) -> u8 {
 fn info_lines(
     view: &AccountsView,
     pool: &ProviderAccounts,
-    account: &AccountStatus,
+    account: &CredentialStatus,
 ) -> Vec<Line<'static>> {
     let theme = theme::current();
     let dim = theme.status_dim;
     let mut lines = vec![Line::from(policy_line(&pool.pool))];
     lines.extend(order_line(view).map(Line::from));
     let note = |text: &str| Line::from(Span::styled(format!("{INDENT}{text}"), dim));
-    if account.kind == AccountKind::SignedOut {
+    if account.kind == CredentialKind::SignedOut {
         lines.push(note(SIGNED_OUT_HINT));
         return lines;
     }
@@ -1224,7 +1226,7 @@ fn info_lines(
         )));
     }
     match (account.billing, account.kind) {
-        (_, AccountKind::Keyless) => lines.push(note(KEYLESS_HINT)),
+        (_, CredentialKind::Keyless) => lines.push(note(KEYLESS_HINT)),
         (Billing::Api, _) => {
             lines.push(note(METERED_HINT));
             lines.push(note(match account.fallback {
@@ -1264,9 +1266,9 @@ fn quota_line(
     let used = usize::from(100 - left);
     let (filled, cells) = fill(used * GAUGE_CELLS * CELL_EIGHTHS / 100);
     let tier = match left {
-        left if left < pool.switch_below => AccountTier::Spent,
-        left if left < pool.prefer_below => AccountTier::Low,
-        _ => AccountTier::Healthy,
+        left if left < pool.switch_below => CredentialTier::Spent,
+        left if left < pool.prefer_below => CredentialTier::Low,
+        _ => CredentialTier::Healthy,
     };
     let mut spans = vec![
         Span::raw(format!("{INDENT}{:<width$} ", window.kind.label())),
@@ -1288,25 +1290,25 @@ fn quota_line(
     Line::from(spans)
 }
 
-fn card_title(display: &str, exhaustion: &AccountExhaustion) -> String {
+fn card_title(display: &str, exhaustion: &CredentialExhaustion) -> String {
     match exhaustion.mode {
-        SelectionMode::Pinned => format!(" {display} account {} is spent ", exhaustion.account),
+        SelectionMode::Pinned => format!(" {display} account {} is spent ", exhaustion.credential),
         SelectionMode::Auto => format!(" Every {display} account is spent "),
     }
 }
 
-fn card_info(exhaustion: &AccountExhaustion, now_ms: u64, clock: ClockFormat) -> String {
+fn card_info(exhaustion: &CredentialExhaustion, now_ms: u64, clock: ClockFormat) -> String {
     match exhaustion.until_ms.filter(|until| *until > now_ms) {
         Some(until) => format!(
             "The request waits until {} refills, {}.",
-            exhaustion.account,
+            exhaustion.credential,
             format_reset(until, &TimeZone::system(), clock)
         ),
-        None => format!("The request waits until {} refills.", exhaustion.account),
+        None => format!("The request waits until {} refills.", exhaustion.credential),
     }
 }
 
-fn card_rows(exhaustion: &AccountExhaustion, now_ms: u64, clock: ClockFormat) -> Vec<CardRow> {
+fn card_rows(exhaustion: &CredentialExhaustion, now_ms: u64, clock: ClockFormat) -> Vec<CardRow> {
     let mut rows = Vec::new();
     let subscriptions = exhaustion
         .alternatives
@@ -1403,7 +1405,7 @@ fn card_footer() -> Vec<Hint> {
 #[cfg(test)]
 pub(crate) mod tests {
     use caudra_config::providers::CredentialsConfigError;
-    use caudra_providers::accounts::{AccountAlternative, WindowKind};
+    use caudra_providers::credentials::{CredentialAlternative, WindowKind};
     use crossterm::event::{KeyEvent, MouseEventKind};
     use test_case::test_case;
 
@@ -1423,10 +1425,10 @@ pub(crate) mod tests {
     const HOUR_MS: u64 = 3_600_000;
     const DEFAULT_THRESHOLDS: &str = "5 20";
 
-    fn account(name: &str, kind: AccountKind, billing: Billing) -> AccountStatus {
-        AccountStatus {
+    fn account(name: &str, kind: CredentialKind, billing: Billing) -> CredentialStatus {
+        CredentialStatus {
             name: name.into(),
-            hub_account: None,
+            hub_credential: None,
             hub: None,
             kind,
             billing,
@@ -1435,26 +1437,26 @@ pub(crate) mod tests {
             configured: false,
             identity: AccountIdentity::default(),
             masked_key: None,
-            env_var: (kind == AccountKind::EnvKey).then(|| ENV_VAR.into()),
+            env_var: (kind == CredentialKind::EnvKey).then(|| ENV_VAR.into()),
             windows: Vec::new(),
             observed_at: 0,
             read_at: 0,
             blocked_until: None,
-            tier: AccountTier::Healthy,
+            tier: CredentialTier::Healthy,
             left_percent: None,
             tightest_window: None,
         }
     }
 
-    fn subscription(name: &str) -> AccountStatus {
-        account(name, AccountKind::Subscription, Billing::Subscription)
+    fn subscription(name: &str) -> CredentialStatus {
+        account(name, CredentialKind::Subscription, Billing::Subscription)
     }
 
     fn provider(
         provider: &str,
         display: &str,
         selection: CredentialSelection,
-        accounts: Vec<AccountStatus>,
+        accounts: Vec<CredentialStatus>,
     ) -> ProviderAccounts {
         ProviderAccounts {
             provider: provider.into(),
@@ -1467,14 +1469,14 @@ pub(crate) mod tests {
                 switch_below: 5,
                 prefer_below: 20,
                 windows: None,
-                accounts,
+                credentials: accounts,
                 next: None,
             },
             current: None,
         }
     }
 
-    fn view(selection: CredentialSelection, accounts: Vec<AccountStatus>) -> AccountsView {
+    fn view(selection: CredentialSelection, accounts: Vec<CredentialStatus>) -> AccountsView {
         AccountsView {
             providers: vec![provider(PROVIDER, DISPLAY, selection, accounts)],
             order: Vec::new(),
@@ -1567,7 +1569,7 @@ pub(crate) mod tests {
             vec![
                 subscription(PERSONAL),
                 subscription(WORK),
-                account(ENV, AccountKind::EnvKey, Billing::Api),
+                account(ENV, CredentialKind::EnvKey, Billing::Api),
             ],
         )
     }
@@ -1667,7 +1669,7 @@ pub(crate) mod tests {
     fn enter_on_a_signed_out_account_signs_in_to_it() {
         let mut modal = opened(view(
             CredentialSelection::Auto,
-            vec![account(PERSONAL, AccountKind::SignedOut, Billing::Api)],
+            vec![account(PERSONAL, CredentialKind::SignedOut, Billing::Api)],
         ));
 
         assert_eq!(
@@ -1845,18 +1847,25 @@ pub(crate) mod tests {
         assert_eq!(modal.selected_name(), Some(PERSONAL));
     }
 
-    fn exhaustion(mode: SelectionMode, alternatives: Vec<AccountAlternative>) -> AccountExhaustion {
-        AccountExhaustion {
+    fn exhaustion(
+        mode: SelectionMode,
+        alternatives: Vec<CredentialAlternative>,
+    ) -> CredentialExhaustion {
+        CredentialExhaustion {
             provider: PROVIDER.into(),
-            account: PERSONAL.into(),
+            credential: PERSONAL.into(),
             mode,
             until_ms: None,
             alternatives,
         }
     }
 
-    fn alternative(name: &str, billing: Billing, left_percent: Option<u8>) -> AccountAlternative {
-        AccountAlternative {
+    fn alternative(
+        name: &str,
+        billing: Billing,
+        left_percent: Option<u8>,
+    ) -> CredentialAlternative {
+        CredentialAlternative {
             name: name.into(),
             billing,
             left_percent,
@@ -1878,7 +1887,7 @@ pub(crate) mod tests {
     )]
     fn the_card_offers_somewhere_else_to_go(
         mode: SelectionMode,
-        alternatives: Vec<AccountAlternative>,
+        alternatives: Vec<CredentialAlternative>,
         expected: &[&str],
     ) {
         let mut modal = AccountsModal::new();

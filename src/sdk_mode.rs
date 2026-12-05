@@ -54,7 +54,9 @@ use caudra_automation::request::{
 use caudra_automation::snapshot::{ArmOrigin, AutomationEvent, FiringSummary, PauseSource};
 use caudra_config::decisions::DecisionsConfig;
 use caudra_config::{AutomationsConfig, AutopilotConfig, Feature, ModelPolicy, SnapshotsConfig};
-use caudra_providers::accounts::{AccountExhaustion, AccountSwitch, Reroute, RoutedAccount};
+use caudra_providers::credentials::{
+    CredentialExhaustion, CredentialSwitch, Reroute, RoutedCredential,
+};
 use caudra_providers::model::Model;
 use caudra_providers::{
     AutomationEventOrigin, AutopilotMessageKind, Billing, HistoryItem, ImageSource, Message,
@@ -367,8 +369,8 @@ struct DecisionSystemPayload<'a> {
 /// The `system` / `account_switch` body: where requests went and why.
 #[derive(Serialize)]
 pub(crate) struct AccountSwitchPayload<'a> {
-    pub(crate) account: &'a RoutedAccount,
-    pub(crate) switch: &'a AccountSwitch,
+    pub(crate) account: &'a RoutedCredential,
+    pub(crate) switch: &'a CredentialSwitch,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) parent_tool_use_id: Option<&'a str>,
 }
@@ -377,7 +379,7 @@ pub(crate) struct AccountSwitchPayload<'a> {
 /// refills, and where else requests could go.
 #[derive(Serialize)]
 pub(crate) struct AccountExhaustedPayload<'a> {
-    pub(crate) exhaustion: &'a AccountExhaustion,
+    pub(crate) exhaustion: &'a CredentialExhaustion,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) parent_tool_use_id: Option<&'a str>,
 }

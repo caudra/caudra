@@ -20,7 +20,7 @@ use caudra_storage::credentials::{StoredSecret, list_credentials};
 
 use caudra_storage::thinking::ReasoningOptions;
 
-use crate::accounts::AccountCredential;
+use crate::credentials::ResolvedCredential;
 use crate::model::{Model, ModelInfo, ModelPricing, PricingTier};
 use crate::model_data::current;
 use crate::provider::{BoxFuture, Provider, WireRequest};
@@ -91,13 +91,13 @@ impl ProviderData {
         }
     }
 
-    /// The key of the first stored account, for discovery and listings. A
-    /// provider instance signs with the account it was built for instead.
+    /// The key of the first stored credential, for discovery and listings. A
+    /// provider instance signs with the credential it was built for instead.
     pub fn load_key_from_storage(&self, state_dir: &StateDir) -> Option<String> {
         list_credentials(state_dir, &self.slug)
             .ok()?
             .into_iter()
-            .find_map(|(_, account)| match account.secret {
+            .find_map(|(_, credential)| match credential.secret {
                 StoredSecret::ApiKey(credentials) => Some(credentials.api_key),
                 StoredSecret::OAuth(_) => None,
             })
@@ -567,11 +567,11 @@ enum CatalogAuth {
 impl CatalogProvider {
     pub fn new(
         data: ProviderData,
-        account: &AccountCredential,
+        credential: &ResolvedCredential,
         timeouts: Timeouts,
         allow_free_fallback: bool,
     ) -> Result<Self, AgentError> {
-        let auth = match data.auth_for_key(account.optional_api_key()) {
+        let auth = match data.auth_for_key(credential.optional_api_key()) {
             Authentication::KeyBased(auth) => CatalogAuth::Keyed(auth),
             Authentication::OpenCodeFreeKey(auth) if allow_free_fallback => {
                 CatalogAuth::FreeOnly(auth)
@@ -699,12 +699,12 @@ pub(crate) fn free_fallback_allowed() -> bool {
 pub(crate) fn try_create(
     catalog: &CatalogData,
     slug: &str,
-    account: &AccountCredential,
+    credential: &ResolvedCredential,
     timeouts: Timeouts,
 ) -> Option<Result<Box<dyn Provider>, AgentError>> {
     let data = catalog.provider(slug)?;
     Some(
-        CatalogProvider::new(data, account, timeouts, free_fallback_allowed())
+        CatalogProvider::new(data, credential, timeouts, free_fallback_allowed())
             .map(|provider| Box::new(provider) as Box<dyn Provider>),
     )
 }
@@ -787,7 +787,7 @@ mod tests {
         Authentication, CatalogData, CatalogMeta, EndpointType, FREE_MODELS_OPT_IN, ProviderData,
         StateDir, determine_catalog_format,
     };
-    use crate::accounts::credential::test_support::{api_key_account, keyless_account};
+    use crate::credentials::credential::test_support::{api_key_credential, keyless_credential};
     use crate::model::Model;
     use crate::provider::Provider;
     use crate::providers::Timeouts;
@@ -801,7 +801,7 @@ mod tests {
     const MODEL_OUTPUT: u32 = 64_000;
     const UNSET_KEY_ENV: &str = "CAUDRA_TEST_OPENCODE_GO_UNSET_KEY_30571";
     const CATALOG_CREDENTIAL: &str = "sk-catalog-credential";
-    const ACCOUNT: &str = "work";
+    const CREDENTIAL: &str = "work";
     const SYSTEM_PROMPT: &str = "catalog system";
     const NOW: &str = "2026-10-29T12:00:00Z";
     const NVIDIA: &str = "nvidia";
@@ -820,7 +820,7 @@ mod tests {
         let provider = super::try_create(
             &crate::model_data::current().catalog,
             NVIDIA,
-            &api_key_account(NVIDIA, ACCOUNT, CATALOG_CREDENTIAL),
+            &api_key_credential(NVIDIA, CREDENTIAL, CATALOG_CREDENTIAL),
             Timeouts::default(),
         )
         .unwrap()
@@ -856,7 +856,7 @@ mod tests {
         let provider = super::try_create(
             &data,
             GROQ,
-            &api_key_account(GROQ, ACCOUNT, CATALOG_CREDENTIAL),
+            &api_key_credential(GROQ, CREDENTIAL, CATALOG_CREDENTIAL),
             Timeouts::default(),
         )
         .unwrap()
@@ -883,7 +883,7 @@ mod tests {
             super::try_create(
                 &crate::model_data::current().catalog,
                 UNKNOWN_PROVIDER,
-                &keyless_account(UNKNOWN_PROVIDER),
+                &keyless_credential(UNKNOWN_PROVIDER),
                 Timeouts::default(),
             )
             .is_none()
@@ -906,8 +906,12 @@ mod tests {
             api_format: EndpointType::ChatCompletions,
             models: HashMap::new(),
         };
-        let result =
-            super::CatalogProvider::new(data, &keyless_account("test"), Timeouts::default(), true);
+        let result = super::CatalogProvider::new(
+            data,
+            &keyless_credential("test"),
+            Timeouts::default(),
+            true,
+        );
         assert!(matches!(result, Err(AgentError::Config { .. })));
     }
 
@@ -990,7 +994,7 @@ mod tests {
         let data = opencode_go_provider_data(UNSET_KEY_ENV);
         let provider = super::CatalogProvider::new(
             data,
-            &keyless_account(OPENCODE_GO),
+            &keyless_credential(OPENCODE_GO),
             Timeouts::default(),
             false,
         )
@@ -1051,7 +1055,7 @@ mod tests {
         };
         let provider = super::CatalogProvider::new(
             data,
-            &api_key_account(OPENCODE_GO, ACCOUNT, CATALOG_CREDENTIAL),
+            &api_key_credential(OPENCODE_GO, CREDENTIAL, CATALOG_CREDENTIAL),
             Timeouts::default(),
             false,
         )
@@ -1083,7 +1087,7 @@ mod tests {
         let data = opencode_go_provider_data(UNSET_KEY_ENV);
         let provider = super::CatalogProvider::new(
             data,
-            &keyless_account(OPENCODE_GO),
+            &keyless_credential(OPENCODE_GO),
             Timeouts::default(),
             true,
         )
@@ -1098,7 +1102,7 @@ mod tests {
         let data = opencode_go_provider_data(UNSET_KEY_ENV);
         let provider = super::CatalogProvider::new(
             data,
-            &api_key_account(OPENCODE_GO, ACCOUNT, CATALOG_CREDENTIAL),
+            &api_key_credential(OPENCODE_GO, CREDENTIAL, CATALOG_CREDENTIAL),
             Timeouts::default(),
             false,
         )

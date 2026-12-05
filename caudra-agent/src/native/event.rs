@@ -3,7 +3,9 @@
 //! to compile until the wire carries it.
 
 use caudra_automation::snapshot::AutomationEvent;
-use caudra_providers::accounts::{AccountExhaustion, AccountSwitch, Reroute, RoutedAccount};
+use caudra_providers::credentials::{
+    CredentialExhaustion, CredentialSwitch, Reroute, RoutedCredential,
+};
 use caudra_providers::{
     AutomationEventOrigin, AutopilotOrigin, Billing, DocumentSource, ImageSource,
     PeerMessageOrigin, TaskEventOrigin, TokenUsage,
@@ -268,10 +270,10 @@ pub enum WireEvent {
         delay_ms: u64,
     },
     AccountRouted {
-        account: RoutedAccount,
-        switch: Option<AccountSwitch>,
+        account: RoutedCredential,
+        switch: Option<CredentialSwitch>,
     },
-    AccountExhausted(Box<AccountExhaustion>),
+    AccountExhausted(Box<CredentialExhaustion>),
     SettingsChanged {
         model: String,
         thinking: Option<String>,
@@ -1740,7 +1742,7 @@ pub(crate) mod tests {
         .expect("a task card reads")
     }
 
-    fn routed_account() -> RoutedAccount {
+    fn routed_account() -> RoutedCredential {
         serde_json::from_value(json!({
             "provider": PROVIDER, "name": "work", "billing": "subscription", "mode": "auto",
             "tier": "healthy", "pool_size": 2,

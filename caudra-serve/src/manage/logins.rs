@@ -22,13 +22,13 @@ use axum::{Extension, Json, Router};
 use caudra_config::providers::{ProviderDef, ProvidersConfig, all_builtins};
 use caudra_link::Acting;
 use caudra_link::identity::random_id;
-use caudra_providers::accounts::login_flow::{
+use caudra_providers::catalog_providers;
+use caudra_providers::copilot_auth::{CopilotAccount, EnterpriseHost};
+use caudra_providers::credentials::login_flow::{
     Challenge, FinishedLogin, LoginError, LoginErrorKind, LoginInput, LoginOptions, LoginRequest,
     LoginState, PendingLogin, Subscription, XaiMethod, begin,
 };
-use caudra_providers::accounts::save_login;
-use caudra_providers::catalog_providers;
-use caudra_providers::copilot_auth::{CopilotAccount, EnterpriseHost};
+use caudra_providers::credentials::save_login;
 use caudra_providers::provider::{ProviderKind, credential_spec};
 use caudra_storage::StateDir;
 use http::StatusCode;
@@ -795,8 +795,8 @@ mod tests {
     use tempfile::TempDir;
 
     use caudra_config::providers::Protocol;
-    use caudra_providers::accounts::hub::{CustomProvider, define_hub_providers};
     use caudra_providers::copilot_auth::EnterpriseHostError;
+    use caudra_providers::credentials::hub::{CustomProvider, define_hub_providers};
 
     use super::Method as LoginMethod;
     use super::*;

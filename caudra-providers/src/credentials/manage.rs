@@ -1,9 +1,9 @@
 //! Changes the user makes to a provider's accounts, shared by `caudra auth`,
-//! `/accounts`, and the hub's `manage/accounts`. Each keeps the stored
+//! `/credentials`, and the hub's `manage/credentials`. Each keeps the stored
 //! credential, its quota readings, the `providers.toml` entry, and the saved
 //! selection in step, then makes every routed provider of the slug re-read
-//! its pool. Each holds [`lock_account_edits`] while it writes, so a change
-//! checked against an [`accounts_revision`] in one process cannot interleave
+//! its pool. Each holds [`lock_credential_edits`] while it writes, so a change
+//! checked against an [`credentials_revision`] in one process cannot interleave
 //! with another process's.
 
 use std::collections::{BTreeMap, HashSet};
@@ -27,28 +27,28 @@ use thiserror::Error;
 use tracing::{error, warn};
 
 use super::registry::{
-    AccountKind, AccountStatus, PoolStatus, follow_rename, invalidate, listed_providers,
+    CredentialKind, CredentialStatus, PoolStatus, follow_rename, invalidate, listed_providers,
     pool_status,
 };
 use crate::AgentError;
 
 const REVISION_SEPARATOR: &[u8] = &[0];
 
-/// One change of a provider's accounts, as the hub's `manage/accounts` asks
+/// One change of a provider's accounts, as the hub's `manage/credentials` asks
 /// for it. Each `None` keeps what is there.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct PoolChange {
-    /// A hub's account is pinned by its hub and the hub's own name for it.
+    /// A hub's credential is pinned by its hub and the hub's own name for it.
     pub selection: Option<SavedSelection>,
     pub strategy: Option<SwitchStrategy>,
     pub switch_below: Option<u8>,
     pub prefer_below: Option<u8>,
     /// `Some(None)` watches every window.
     pub windows: Option<Option<Vec<QuotaWindowName>>>,
-    /// Every [`orderable`] account, first to last.
+    /// Every [`orderable`] credential, first to last.
     pub order: Option<Vec<String>>,
     pub fallback: BTreeMap<String, bool>,
-    /// Each named saved account's `lend_only`.
+    /// Each named saved credential's `lend_only`.
     pub lend_only: BTreeMap<String, bool>,
 }
 
@@ -61,12 +61,12 @@ impl PoolChange {
     }
 
     /// Refuses what `pool` cannot take, before anything is written:
-    /// thresholds out of order, a pin of an account it lacks or that is not
+    /// thresholds out of order, a pin of a credential it lacks or that is not
     /// [`pinnable`] or is lend only, an order that is not every saved
-    /// account once, `fallback` on what is not a saved key, `lend_only` on
+    /// credential once, `fallback` on what is not a saved key, `lend_only` on
     /// what `caudra auth login` did not save, and the `saved` selection, or
-    /// the one the change saves, left on an account the change makes lend
-    /// only. `--account` and `CAUDRA_ACCOUNT` save nothing, so they never
+    /// the one the change saves, left on a credential the change makes lend
+    /// only. `--credential` and `CAUDRA_CREDENTIAL` save nothing, so they never
     /// count.
     pub fn check(&self, pool: &PoolStatus, saved: &SavedSelection) -> Result<(), PoolChangeError> {
         let provider = &pool.provider;
@@ -79,11 +79,11 @@ impl PoolChange {
             }
             .validate(provider)?;
         }
-        let account = |name: &str| {
-            pool.accounts
+        let credential = |name: &str| {
+            pool.credentials
                 .iter()
-                .find(|account| account.name == name)
-                .ok_or_else(|| PoolChangeError::UnknownAccount {
+                .find(|credential| credential.name == name)
+                .ok_or_else(|| PoolChangeError::UnknownCredential {
                     provider: provider.clone(),
                     name: name.to_owned(),
                 })
@@ -92,10 +92,10 @@ impl PoolChange {
             && *pin != SavedSelection::default()
         {
             let pinned = pool
-                .accounts
+                .credentials
                 .iter()
-                .find(|account| account.pin().as_ref() == Some(pin))
-                .ok_or_else(|| PoolChangeError::UnknownAccount {
+                .find(|credential| credential.pin().as_ref() == Some(pin))
+                .ok_or_else(|| PoolChangeError::UnknownCredential {
                     provider: provider.clone(),
                     name: pin.to_string(),
                 })?;
@@ -108,7 +108,7 @@ impl PoolChange {
             if !pinnable(pinned) {
                 let name = pinned.name.clone();
                 return Err(match pinned.kind {
-                    AccountKind::HubUnreachable => PoolChangeError::Unreachable {
+                    CredentialKind::HubUnreachable => PoolChangeError::Unreachable {
                         provider: provider.clone(),
                         name,
                     },
@@ -122,9 +122,9 @@ impl PoolChange {
         if let Some(order) = &self.order {
             let mut seen = HashSet::new();
             for name in order {
-                let listed = account(name)?;
-                if listed.hub_account.is_some() {
-                    return Err(PoolChangeError::HubAccount {
+                let listed = credential(name)?;
+                if listed.hub_credential.is_some() {
+                    return Err(PoolChangeError::HubCredential {
                         provider: provider.clone(),
                         name: name.clone(),
                     });
@@ -140,15 +140,15 @@ impl PoolChange {
                 }
             }
             if pool
-                .accounts
+                .credentials
                 .iter()
-                .any(|account| orderable(account) && !seen.contains(account.name.as_str()))
+                .any(|credential| orderable(credential) && !seen.contains(credential.name.as_str()))
             {
                 return Err(PoolChangeError::Stale);
             }
         }
         for name in self.fallback.keys() {
-            if !takes_fallback(account(name)?) {
+            if !takes_fallback(credential(name)?) {
                 return Err(PoolChangeError::NotAKey {
                     provider: provider.clone(),
                     name: name.clone(),
@@ -157,7 +157,7 @@ impl PoolChange {
         }
         let pinned = self.selection.as_ref().unwrap_or(saved);
         for (name, lend_only) in &self.lend_only {
-            let listed = account(name)?;
+            let listed = credential(name)?;
             let takes = match lend_only {
                 true => takes_lend_only(listed),
                 false => orderable(listed),
@@ -182,40 +182,42 @@ impl PoolChange {
 /// Why a [`change_pool`] or [`change_provider_order`] changed nothing.
 #[derive(Debug, Error)]
 pub enum PoolChangeError {
-    #[error("the accounts changed since they were read")]
+    #[error("the credentials changed since they were read")]
     Stale,
-    #[error("no provider named `{0}` has accounts here")]
+    #[error("no provider named `{0}` has credentials here")]
     UnknownProvider(String),
-    #[error("{provider} has no account named `{name}`")]
-    UnknownAccount { provider: String, name: String },
-    #[error("{provider} account `{name}` is signed out, so it cannot be pinned")]
+    #[error("{provider} has no credential named `{name}`")]
+    UnknownCredential { provider: String, name: String },
+    #[error("{provider} credential `{name}` is signed out, so it cannot be pinned")]
     SignedOut { provider: String, name: String },
     #[error(
-        "{provider} account `{name}` is lent by a hub this machine cannot reach, so it cannot be pinned"
+        "{provider} credential `{name}` is lent by a hub this machine cannot reach, so it cannot be pinned"
     )]
     Unreachable { provider: String, name: String },
     #[error(
-        "{provider} account `{name}` is lent by a hub, so it is always tried after this machine's own"
+        "{provider} credential `{name}` is lent by a hub, so it is always tried after this machine's own"
     )]
-    HubAccount { provider: String, name: String },
-    #[error("{provider} account `{name}` is not a saved account, so it is always tried after them")]
+    HubCredential { provider: String, name: String },
+    #[error(
+        "{provider} credential `{name}` is not a saved credential, so it is always tried after them"
+    )]
     NotOrderable { provider: String, name: String },
     #[error("the order lists `{name}` more than once")]
     Repeated { name: String },
     #[error("a conversation moves across two providers or more, so name at least two, or none")]
     TooFewProviders,
-    #[error("{provider} account `{name}` is not a saved API key, so it takes no fallback")]
+    #[error("{provider} credential `{name}` is not a saved API key, so it takes no fallback")]
     NotAKey { provider: String, name: String },
     #[error(
-        "{provider} account `{name}` is lend only, so this machine's sessions never use it and it cannot be pinned"
+        "{provider} credential `{name}` is lend only, so this machine's sessions never use it and it cannot be pinned"
     )]
     LendOnly { provider: String, name: String },
     #[error(
-        "{provider} account `{name}` is pinned here, so it cannot be lend only. Switch to Auto or pin another account first"
+        "{provider} credential `{name}` is pinned here, so it cannot be lend only. Switch to Auto or pin another credential first"
     )]
     PinnedLendOnly { provider: String, name: String },
     #[error(
-        "{provider} account `{name}` is not a saved account, so it cannot be lend only. Save it with `caudra auth login` first"
+        "{provider} credential `{name}` is not a saved credential, so it cannot be lend only. Save it with `caudra auth login` first"
     )]
     NotSaved { provider: String, name: String },
     #[error(transparent)]
@@ -232,11 +234,11 @@ pub enum PoolChangeError {
     Pool(#[from] AgentError),
 }
 
-/// What a remote editor names the accounts at: one hash over
+/// What a remote editor names the credentials at: one hash over
 /// `providers.toml` as `file` read it, none when it did not load, and every
 /// provider's saved selection. A selection row that cannot be read is an
 /// error, never every provider on Auto.
-pub fn accounts_revision(
+pub fn credentials_revision(
     dir: &StateDir,
     file: Option<&ProvidersFile>,
 ) -> Result<String, StorageError> {
@@ -270,14 +272,14 @@ fn revision_of(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PoolChanged {
     pub revision: String,
-    /// `--account` or `CAUDRA_ACCOUNT` chooses for this process, so a saved
+    /// `--credential` or `CAUDRA_CREDENTIAL` chooses for this process, so a saved
     /// selection holds here only once it runs without them.
     pub overridden: bool,
 }
 
-/// Makes `change` to `provider`'s accounts in one write of `providers.toml`,
-/// then saves the selection. With `expected`, refuses unless the accounts
-/// are still at that [`accounts_revision`]. A selection that fails to save
+/// Makes `change` to `provider`'s credentials in one write of `providers.toml`,
+/// then saves the selection. With `expected`, refuses unless the credentials
+/// are still at that [`credentials_revision`]. A selection that fails to save
 /// puts the file back as it was, so the change lands whole or not at all.
 pub fn change_pool(
     dir: &StateDir,
@@ -314,7 +316,7 @@ fn change_pool_with(
     let flags = !change.fallback.is_empty() || !change.lend_only.is_empty();
     let edits_file = change.switching() || change.order.is_some() || flags;
     if change.order.is_some() || flags {
-        list_saved_accounts(&mut file, &pool)?;
+        list_saved_credentials(&mut file, &pool)?;
     }
     if let Some(order) = &change.order {
         for (index, name) in order.iter().enumerate() {
@@ -324,7 +326,7 @@ fn change_pool_with(
                     definition
                         .credentials
                         .iter()
-                        .position(|account| &account.name == name)
+                        .position(|credential| &credential.name == name)
                 })
                 .unwrap_or(index);
             file.move_credential(provider, name, offset(at, index));
@@ -374,7 +376,7 @@ fn change_pool_with(
         };
     }
     Ok(PoolChanged {
-        revision: accounts_revision(dir, Some(&file))?,
+        revision: credentials_revision(dir, Some(&file))?,
         overridden: pool.overridden,
     })
 }
@@ -392,7 +394,7 @@ fn edit_entry(
             definition
                 .credentials
                 .iter()
-                .find(|account| account.name == name)
+                .find(|credential| credential.name == name)
         })
         .cloned()
     else {
@@ -408,14 +410,14 @@ fn check_revision(
     expected: Option<&str>,
 ) -> Result<(), PoolChangeError> {
     match expected {
-        Some(expected) if accounts_revision(dir, Some(file))? != expected => {
+        Some(expected) if credentials_revision(dir, Some(file))? != expected => {
             Err(PoolChangeError::Stale)
         }
         _ => Ok(()),
     }
 }
 
-/// [`set_provider_order`] while the accounts are still at `expected`.
+/// [`set_provider_order`] while the credentials are still at `expected`.
 /// Answers the revision after. One provider alone is refused, where
 /// [`set_provider_order`] takes it for none.
 pub fn change_provider_order(
@@ -437,26 +439,26 @@ pub fn change_provider_order(
     file.set_provider_order(providers)?;
     file.save_with(locking)?;
     invalidate(None);
-    Ok(accounts_revision(dir, Some(&file))?)
+    Ok(credentials_revision(dir, Some(&file))?)
 }
 
 /// Every provider's accounts as a remote editor reads them, at one revision.
 #[derive(Debug, Clone)]
-pub struct EditableAccounts {
+pub struct EditableCredentials {
     /// Read before the rest, so a change made while they were read leaves
     /// it stale rather than naming values it never saw.
     pub revision: String,
     pub pools: Vec<PoolStatus>,
-    /// Each provider's saved selection, which `--account` or
-    /// `CAUDRA_ACCOUNT` may override in this process.
+    /// Each provider's saved selection, which `--credential` or
+    /// `CAUDRA_CREDENTIAL` may override in this process.
     pub stored: BTreeMap<String, SavedSelection>,
     /// The providers Auto moves a conversation across, first to last.
     pub across: Vec<String>,
 }
 
-/// Reads [`EditableAccounts`] while no account edit can run, and fails when
+/// Reads [`EditableCredentials`] while no credential edit can run, and fails when
 /// the saved selections cannot be read.
-pub fn editable_accounts(dir: &StateDir) -> Result<EditableAccounts, PoolChangeError> {
+pub fn editable_credentials(dir: &StateDir) -> Result<EditableCredentials, PoolChangeError> {
     let _edits = lock_credential_edits(dir)?;
     let stored = try_read_credential_selections(dir)?;
     let revision = revision_of(ProvidersFile::load().ok().as_ref(), &stored);
@@ -465,12 +467,12 @@ pub fn editable_accounts(dir: &StateDir) -> Result<EditableAccounts, PoolChangeE
         .filter_map(|provider| match pool_status(&provider, None) {
             Ok(pool) => Some(pool),
             Err(error) => {
-                warn!(%provider, kind = error.kind(), status = error.status(), "provider left out of the accounts list");
+                warn!(%provider, kind = error.kind(), status = error.status(), "provider left out of the credentials list");
                 None
             }
         })
         .collect();
-    Ok(EditableAccounts {
+    Ok(EditableCredentials {
         revision,
         pools,
         stored,
@@ -482,12 +484,12 @@ fn offset(from: usize, to: usize) -> isize {
     isize::try_from(to).unwrap_or(isize::MAX) - isize::try_from(from).unwrap_or(isize::MAX)
 }
 
-/// What signing out of an account undid besides its credential.
+/// What signing out of a credential undid besides its credential.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SignedOut {
     /// A credential was stored for it.
     pub had_credential: bool,
-    /// It was the pinned account, so the provider is back on Auto.
+    /// It was the pinned credential, so the provider is back on Auto.
     pub unpinned: bool,
 }
 
@@ -506,7 +508,7 @@ pub fn rename_credential(
         definition
             .credentials
             .iter()
-            .any(|account| account.name == from.as_str())
+            .any(|credential| credential.name == from.as_str())
     });
     let stored = load_credential(dir, &CredentialId::new(provider, from.clone()))?.is_some();
     if !configured && !stored {
@@ -561,7 +563,7 @@ fn sign_out_locked(
 }
 
 /// [`sign_out`], and the `providers.toml` entry goes too.
-pub fn forget_account(
+pub fn forget_credential(
     dir: &StateDir,
     provider: &str,
     name: &CredentialName,
@@ -574,10 +576,10 @@ pub fn forget_account(
     sign_out_locked(dir, provider, name)
 }
 
-/// Moves `name` by `offset` places in the order Auto tries the accounts,
+/// Moves `name` by `offset` places in the order Auto tries the credentials,
 /// towards the front when negative. That order lives in `providers.toml`, so
-/// the saved accounts it does not list yet join it first, in the order they
-/// are tried now. False when the account was already at that end.
+/// the saved credentials it does not list yet join it first, in the order they
+/// are tried now. False when the credential was already at that end.
 pub fn move_credential(
     dir: &StateDir,
     provider: &str,
@@ -586,20 +588,20 @@ pub fn move_credential(
 ) -> Result<bool, AgentError> {
     let _edits = lock_credential_edits(dir)?;
     let pool = pool_status(provider, None)?;
-    let account = pool
-        .accounts
+    let credential = pool
+        .credentials
         .iter()
-        .find(|account| account.name == name.as_str())
+        .find(|credential| credential.name == name.as_str())
         .ok_or_else(|| missing(provider, name))?;
-    if !orderable(account) {
+    if !orderable(credential) {
         return Err(AgentError::Config {
             message: format!(
-                "{provider} account `{name}` is not a saved account, so it is always tried after them"
+                "{provider} credential `{name}` is not a saved credential, so it is always tried after them"
             ),
         });
     }
     let mut file = ProvidersFile::load().map_err(config_error)?;
-    list_saved_accounts(&mut file, &pool).map_err(config_error)?;
+    list_saved_credentials(&mut file, &pool).map_err(config_error)?;
     let moved = file.move_credential(provider, name.as_str(), offset);
     if moved {
         file.save().map_err(config_error)?;
@@ -674,20 +676,20 @@ fn kept_order(providers: &[String]) -> &[String] {
     }
 }
 
-/// Adds an entry for each saved account `providers.toml` does not list yet,
+/// Adds an entry for each saved credential `providers.toml` does not list yet,
 /// in the order they are tried now, so a move or a `fallback` changes
 /// nothing else about the order.
-fn list_saved_accounts(
+fn list_saved_credentials(
     file: &mut ProvidersFile,
     pool: &PoolStatus,
 ) -> Result<(), ProvidersFileError> {
-    for account in pool
-        .accounts
+    for credential in pool
+        .credentials
         .iter()
-        .filter(|account| orderable(account) && !account.configured)
+        .filter(|credential| orderable(credential) && !credential.configured)
     {
         let entry = CredentialDef {
-            name: account.name.clone(),
+            name: credential.name.clone(),
             api_key_env: None,
             fallback: false,
             lend_only: false,
@@ -697,50 +699,50 @@ fn list_saved_accounts(
     Ok(())
 }
 
-/// What a pin may name: an account signed in here, or a hub's that its hub
-/// lends now. `/accounts` signs in to any other instead.
-pub fn pinnable(account: &AccountStatus) -> bool {
+/// What a pin may name: a credential signed in here, or a hub's that its hub
+/// lends now. `/credentials` signs in to any other instead.
+pub fn pinnable(credential: &CredentialStatus) -> bool {
     !matches!(
-        account.kind,
-        AccountKind::SignedOut | AccountKind::HubUnreachable
+        credential.kind,
+        CredentialKind::SignedOut | CredentialKind::HubUnreachable
     )
 }
 
 /// What `providers.toml` can list: its own entries and the credentials
 /// `caudra auth login` saved, not the provider key or its variable. A hub's
-/// accounts are always tried after them.
-pub fn orderable(account: &AccountStatus) -> bool {
-    account.hub_account.is_none()
-        && (account.configured
+/// credentials are always tried after them.
+pub fn orderable(credential: &CredentialStatus) -> bool {
+    credential.hub_credential.is_none()
+        && (credential.configured
             || matches!(
-                account.kind,
-                AccountKind::Subscription | AccountKind::StoredKey
+                credential.kind,
+                CredentialKind::Subscription | CredentialKind::StoredKey
             ))
 }
 
-/// An account `caudra auth login` saved here, the only kind that can be
+/// A credential `caudra auth login` saved here, the only kind that can be
 /// made lend only. A key read from a variable or `providers.toml` stays usable.
-pub fn takes_lend_only(account: &AccountStatus) -> bool {
-    account.hub_account.is_none()
+pub fn takes_lend_only(credential: &CredentialStatus) -> bool {
+    credential.hub_credential.is_none()
         && matches!(
-            account.kind,
-            AccountKind::Subscription | AccountKind::StoredKey
+            credential.kind,
+            CredentialKind::Subscription | CredentialKind::StoredKey
         )
 }
 
 /// A saved pay-per-token key, whose `fallback` lets Auto move a
 /// subscription conversation onto it.
-pub fn takes_fallback(account: &AccountStatus) -> bool {
-    orderable(account)
+pub fn takes_fallback(credential: &CredentialStatus) -> bool {
+    orderable(credential)
         && matches!(
-            account.kind,
-            AccountKind::StoredKey | AccountKind::EnvKey | AccountKind::ConfigKey
+            credential.kind,
+            CredentialKind::StoredKey | CredentialKind::EnvKey | CredentialKind::ConfigKey
         )
 }
 
 fn missing(provider: &str, name: &CredentialName) -> AgentError {
     AgentError::Config {
-        message: format!("{provider} has no account named `{name}`"),
+        message: format!("{provider} has no credential named `{name}`"),
     }
 }
 
@@ -757,7 +759,7 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
-    use crate::accounts::route::AccountTier;
+    use crate::credentials::route::CredentialTier;
     use crate::model::Billing;
 
     const PROVIDER: &str = "anthropic";
@@ -772,10 +774,10 @@ mod tests {
     const HUB: &str = "hub-fingerprint";
     const AUTO: &str = "auto";
 
-    fn account(name: &str, kind: AccountKind) -> AccountStatus {
-        AccountStatus {
+    fn credential(name: &str, kind: CredentialKind) -> CredentialStatus {
+        CredentialStatus {
             name: name.to_owned(),
-            hub_account: None,
+            hub_credential: None,
             hub: None,
             kind,
             billing: Billing::Subscription,
@@ -789,7 +791,7 @@ mod tests {
             observed_at: 0,
             read_at: 0,
             blocked_until: None,
-            tier: AccountTier::Healthy,
+            tier: CredentialTier::Healthy,
             left_percent: None,
             tightest_window: None,
         }
@@ -804,24 +806,24 @@ mod tests {
             switch_below: 5,
             prefer_below: 20,
             windows: None,
-            accounts: vec![
-                account(WORK, AccountKind::Subscription),
-                account(PERSONAL, AccountKind::Subscription),
-                account(SPARE_KEY, AccountKind::StoredKey),
-                account(ENV_KEY, AccountKind::EnvKey),
-                AccountStatus {
-                    hub_account: Some(WORK.to_owned()),
+            credentials: vec![
+                credential(WORK, CredentialKind::Subscription),
+                credential(PERSONAL, CredentialKind::Subscription),
+                credential(SPARE_KEY, CredentialKind::StoredKey),
+                credential(ENV_KEY, CredentialKind::EnvKey),
+                CredentialStatus {
+                    hub_credential: Some(WORK.to_owned()),
                     hub: Some(HUB.to_owned()),
-                    ..account(LENT, AccountKind::HubSubscription)
+                    ..credential(LENT, CredentialKind::HubSubscription)
                 },
-                AccountStatus {
-                    hub_account: Some(AWAY.to_owned()),
+                CredentialStatus {
+                    hub_credential: Some(AWAY.to_owned()),
                     hub: Some(HUB.to_owned()),
-                    ..account(AWAY, AccountKind::HubUnreachable)
+                    ..credential(AWAY, CredentialKind::HubUnreachable)
                 },
-                AccountStatus {
+                CredentialStatus {
                     configured: true,
-                    ..account(GONE, AccountKind::SignedOut)
+                    ..credential(GONE, CredentialKind::SignedOut)
                 },
             ],
             next: None,
@@ -836,7 +838,7 @@ mod tests {
     }
 
     #[test]
-    fn every_saved_account_once_is_an_order() {
+    fn every_saved_credential_once_is_an_order() {
         assert!(
             order(&[GONE, SPARE_KEY, PERSONAL, WORK])
                 .check(&pool(), &SavedSelection::default())
@@ -844,12 +846,12 @@ mod tests {
         );
     }
 
-    #[test_case(&[LENT, WORK, PERSONAL, SPARE_KEY, GONE], "HubAccount" ; "a_hub_account")]
+    #[test_case(&[LENT, WORK, PERSONAL, SPARE_KEY, GONE], "HubCredential" ; "a_hub_credential")]
     #[test_case(&[ENV_KEY, WORK, PERSONAL, SPARE_KEY, GONE], "NotOrderable" ; "an_environment_key")]
     #[test_case(&[WORK, WORK, PERSONAL, SPARE_KEY, GONE], "Repeated" ; "a_repeat")]
     #[test_case(&[WORK, PERSONAL, SPARE_KEY], "Stale" ; "one_left_out")]
-    #[test_case(&["nobody", WORK, PERSONAL, SPARE_KEY, GONE], "UnknownAccount" ; "an_unknown_name")]
-    fn an_order_lists_only_this_machines_saved_accounts(names: &[&str], refusal: &str) {
+    #[test_case(&["nobody", WORK, PERSONAL, SPARE_KEY, GONE], "UnknownCredential" ; "an_unknown_name")]
+    fn an_order_lists_only_this_machines_saved_credentials(names: &[&str], refusal: &str) {
         let refused = order(names)
             .check(&pool(), &SavedSelection::default())
             .unwrap_err();
@@ -857,14 +859,14 @@ mod tests {
         assert!(format!("{refused:?}").starts_with(refusal), "{refused:?}");
     }
 
-    /// A hub's account is pinned by its hub and the hub's own name, never
+    /// A hub's credential is pinned by its hub and the hub's own name, never
     /// by the name the pool shows for it.
     #[test_case(GONE, Some("SignedOut") ; "signed_out")]
-    #[test_case("hub:hub-fingerprint/away-hub", Some("Unreachable") ; "a_hub_account_its_hub_does_not_lend_now")]
-    #[test_case("hub:hub-fingerprint/work", None ; "a_hub_account")]
-    #[test_case(LENT, Some("UnknownAccount") ; "a_hub_account_by_the_pools_name")]
+    #[test_case("hub:hub-fingerprint/away-hub", Some("Unreachable") ; "a_hub_credential_its_hub_does_not_lend_now")]
+    #[test_case("hub:hub-fingerprint/work", None ; "a_hub_credential")]
+    #[test_case(LENT, Some("UnknownCredential") ; "a_hub_credential_by_the_pools_name")]
     #[test_case(ENV_KEY, None ; "an_environment_key")]
-    fn a_pin_needs_an_account_signed_in(pin: &str, refusal: Option<&str>) {
+    fn a_pin_needs_a_credential_signed_in(pin: &str, refusal: Option<&str>) {
         let change = PoolChange {
             selection: Some(pin.parse().unwrap()),
             ..PoolChange::default()
@@ -927,15 +929,19 @@ mod tests {
     #[test_case(GONE, false, Some("NotSaved") ; "a_signed_out_entry")]
     #[test_case(ENV_KEY, false, Some("NotSaved") ; "a_key_no_entry_names")]
     #[test_case(ENV_KEY, true, Some("NotSaved") ; "an_entry_that_reads_a_variable")]
-    #[test_case(LENT, false, Some("NotSaved") ; "a_hub_account")]
-    fn lend_only_takes_an_account_login_saved(name: &str, configured: bool, refusal: Option<&str>) {
+    #[test_case(LENT, false, Some("NotSaved") ; "a_hub_credential")]
+    fn lend_only_takes_a_credential_login_saved(
+        name: &str,
+        configured: bool,
+        refusal: Option<&str>,
+    ) {
         let mut pool = pool();
-        for account in pool
-            .accounts
+        for credential in pool
+            .credentials
             .iter_mut()
-            .filter(|account| account.name == name)
+            .filter(|credential| credential.name == name)
         {
-            account.configured |= configured;
+            credential.configured |= configured;
         }
         let change = PoolChange {
             lend_only: BTreeMap::from([(name.to_owned(), true)]),
@@ -962,7 +968,7 @@ mod tests {
         );
     }
 
-    /// `effective` is what `--account` or `CAUDRA_ACCOUNT` holds this
+    /// `effective` is what `--credential` or `CAUDRA_CREDENTIAL` holds this
     /// process to, apart from the `saved` selection every other process uses.
     #[test_case(PoolChange::default(), WORK, WORK, Some("PinnedLendOnly") ; "kept")]
     #[test_case(PoolChange { selection: Some(SavedSelection::default()), ..PoolChange::default() }, WORK, WORK, None ; "moved_to_auto_in_the_same_change")]
@@ -992,9 +998,12 @@ mod tests {
 
     #[test_case(BTreeMap::new(), Some("LendOnly") ; "lend_only")]
     #[test_case(BTreeMap::from([(WORK.to_owned(), false)]), None ; "used_here_again_in_the_same_change")]
-    fn a_lend_only_account_is_not_pinned(lend_only: BTreeMap<String, bool>, refusal: Option<&str>) {
+    fn a_lend_only_credential_is_not_pinned(
+        lend_only: BTreeMap<String, bool>,
+        refusal: Option<&str>,
+    ) {
         let mut pool = pool();
-        pool.accounts[0].lend_only = true;
+        pool.credentials[0].lend_only = true;
         let change = PoolChange {
             selection: Some(WORK.parse().unwrap()),
             lend_only,
@@ -1023,7 +1032,7 @@ mod tests {
     fn the_revision_follows_the_selection() {
         let temp = TempDir::new().unwrap();
         let dir = StateDir::from_path(temp.path().to_path_buf());
-        let revision = || accounts_revision(&dir, None).unwrap();
+        let revision = || credentials_revision(&dir, None).unwrap();
         let auto = revision();
         let pinned = CredentialSelection::Pinned(CredentialName::new(WORK).unwrap());
 
@@ -1075,20 +1084,20 @@ mod tests {
         use caudra_storage::paths;
 
         use super::*;
-        use crate::accounts::registry::select_account;
+        use crate::credentials::registry::select_credential;
 
-        const CHILD_ENV: &str = "CAUDRA_TEST_MANAGE_ACCOUNTS";
-        const KEY_ENV: &str = "CAUDRA_TEST_MANAGE_ACCOUNTS_KEY";
+        const CHILD_ENV: &str = "CAUDRA_TEST_MANAGE_CREDENTIALS";
+        const KEY_ENV: &str = "CAUDRA_TEST_MANAGE_CREDENTIALS_KEY";
         const PROVIDER_KEY_ENV: &str = "ANTHROPIC_API_KEY";
         const KEY: &str = "sk-ant-test";
-        const TESTS: &str = "accounts::manage::tests::own_config::";
+        const TESTS: &str = "credentials::manage::tests::own_config::";
         const FILE: &str = "providers.toml";
         /// What the child's test harness prints once it ran the one test it
         /// names, which a misspelt name would not.
         const RAN_ONE: &str = "1 passed";
 
         /// Runs `body` in a child of this test binary whose config
-        /// directory holds `providers.toml` with two accounts, [`WORK`] and
+        /// directory holds `providers.toml` with two credentials, [`WORK`] and
         /// [`PERSONAL`], over a state directory of its own.
         fn in_own_config(test: &str, body: impl FnOnce(&StateDir)) {
             let Some(root) = env::var_os(CHILD_ENV) else {
@@ -1134,7 +1143,7 @@ mod tests {
         }
 
         fn revision(dir: &StateDir) -> String {
-            accounts_revision(dir, Some(&ProvidersFile::load().unwrap())).unwrap()
+            credentials_revision(dir, Some(&ProvidersFile::load().unwrap())).unwrap()
         }
 
         /// Two edits checked against one revision, each holding the lock
@@ -1173,7 +1182,7 @@ mod tests {
         }
 
         /// A selection that fails after `providers.toml` saved the rest of
-        /// the change puts the file back, so the accounts stay at the
+        /// the change puts the file back, so the credentials stay at the
         /// revision the page read.
         #[test]
         fn a_failed_selection_puts_providers_toml_back() {
@@ -1209,9 +1218,9 @@ mod tests {
         /// `caudra auth use` pins it, and a change clears it. A change never
         /// sets it on an entry that reads its key from a variable.
         #[test]
-        fn a_lend_only_account_is_kept_out_of_this_machines_choice() {
+        fn a_lend_only_credential_is_kept_out_of_this_machines_choice() {
             in_own_config(
-                "a_lend_only_account_is_kept_out_of_this_machines_choice",
+                "a_lend_only_credential_is_kept_out_of_this_machines_choice",
                 |dir| {
                     let lend = |name: &str, lend_only: bool| PoolChange {
                         lend_only: BTreeMap::from([(name.to_owned(), lend_only)]),
@@ -1232,9 +1241,9 @@ mod tests {
 
                     let pool = pool_status(PROVIDER, None).unwrap();
                     let flags: Vec<_> = pool
-                        .accounts
+                        .credentials
                         .iter()
-                        .map(|account| (account.name.as_str(), account.lend_only))
+                        .map(|credential| (credential.name.as_str(), credential.lend_only))
                         .collect();
                     assert_eq!(flags, [(WORK, true), (PERSONAL, false)]);
                     assert_eq!(pool.next.map(|next| next.name).as_deref(), Some(PERSONAL));
@@ -1243,7 +1252,7 @@ mod tests {
                         Err(PoolChangeError::LendOnly { .. })
                     ));
                     let pinned = CredentialSelection::Pinned(CredentialName::new(WORK).unwrap());
-                    assert!(select_account(dir, PROVIDER, &pinned).is_err());
+                    assert!(select_credential(dir, PROVIDER, &pinned).is_err());
                     assert!(matches!(
                         change_pool(
                             dir,
@@ -1260,9 +1269,9 @@ mod tests {
                     assert!(
                         pool_status(PROVIDER, None)
                             .unwrap()
-                            .accounts
+                            .credentials
                             .iter()
-                            .all(|account| !account.lend_only)
+                            .all(|credential| !credential.lend_only)
                     );
                 },
             );
@@ -1271,7 +1280,7 @@ mod tests {
         #[test]
         fn a_change_answers_the_revision_a_new_read_names() {
             in_own_config("a_change_answers_the_revision_a_new_read_names", |dir| {
-                let read = editable_accounts(dir).unwrap().revision;
+                let read = editable_credentials(dir).unwrap().revision;
                 let change = PoolChange {
                     strategy: Some(SwitchStrategy::Paced),
                     ..pin(PERSONAL)
@@ -1280,7 +1289,7 @@ mod tests {
                 let changed =
                     change_pool(dir, PROVIDER, Some(&read), Locking::BestEffort, &change).unwrap();
 
-                let after = editable_accounts(dir).unwrap();
+                let after = editable_credentials(dir).unwrap();
                 assert_eq!(after.revision, changed.revision);
                 assert_eq!(after.stored.get(PROVIDER), change.selection.as_ref());
             });

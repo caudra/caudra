@@ -19,7 +19,7 @@ use caudra_config::providers::{
     custom_provider_slug,
 };
 use caudra_link::control::{HUB_PROVIDER_VERSION, HubProvider};
-use caudra_providers::accounts::hub::{CustomProvider, custom_provider, names_own_provider};
+use caudra_providers::credentials::hub::{CustomProvider, custom_provider, names_own_provider};
 use http::StatusCode;
 use serde::{Deserialize, Serialize};
 

@@ -15,9 +15,9 @@ const FINGERPRINT_HEX_CHARS: usize = 12;
 const MASK_EDGE_CHARS: usize = 4;
 const MASKED_SHORT_KEY: &str = "****";
 
-/// The secret one account signs requests with.
+/// The secret one credential signs requests with.
 #[derive(Clone, PartialEq, Eq)]
-pub enum AccountSecret {
+pub enum CredentialSecret {
     OAuth(OAuthTokens),
     ApiKey {
         key: String,
@@ -28,7 +28,7 @@ pub enum AccountSecret {
     Keyless,
 }
 
-impl From<StoredSecret> for AccountSecret {
+impl From<StoredSecret> for CredentialSecret {
     fn from(secret: StoredSecret) -> Self {
         match secret {
             StoredSecret::OAuth(tokens) => Self::OAuth(tokens),
@@ -44,19 +44,19 @@ impl From<StoredSecret> for AccountSecret {
 /// renamed, or removed from Caudra.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum CredentialSource {
-    /// `auth/accounts/<provider>/<name>.json`.
+    /// `auth/credentials/<provider>/<name>.json`.
     Stored,
-    /// The same file in the account store at this root rather than this
+    /// The same file in the credential store at this root rather than this
     /// process's own, as a hub reads its vault. Never pooled.
     StoredAt(StateDir),
     /// The named environment variable.
     Env(String),
     /// The provider-level `api_key` in `providers.toml`.
     Config,
-    /// What hub `hub` lends for its account `account`, held in memory only.
+    /// What hub `hub` lends for its credential `credential`, held in memory only.
     Hub {
         hub: String,
-        account: CredentialName,
+        credential: CredentialName,
     },
 }
 
@@ -80,32 +80,32 @@ impl CredentialSource {
     }
 }
 
-/// Everything a provider instance needs to sign requests as one account. A
+/// Everything a provider instance needs to sign requests as one credential. A
 /// provider never reads storage or the environment for its credential itself.
 #[derive(Clone, PartialEq, Eq)]
-pub struct AccountCredential {
+pub struct ResolvedCredential {
     pub id: CredentialId,
-    pub secret: AccountSecret,
+    pub secret: CredentialSecret,
     pub source: CredentialSource,
     pub identity: AccountIdentity,
 }
 
-impl AccountCredential {
-    pub fn stored(id: CredentialId, account: StoredCredential) -> Self {
+impl ResolvedCredential {
+    pub fn stored(id: CredentialId, credential: StoredCredential) -> Self {
         Self {
             id,
-            secret: account.secret.into(),
+            secret: credential.secret.into(),
             source: CredentialSource::Stored,
-            identity: account.identity,
+            identity: credential.identity,
         }
     }
 
-    /// `account` as the account store at `store` holds it, which refreshes
+    /// `credential` as the credential store at `store` holds it, which refreshes
     /// and re-reads its tokens there.
-    pub fn stored_at(store: StateDir, id: CredentialId, account: StoredCredential) -> Self {
+    pub fn stored_at(store: StateDir, id: CredentialId, credential: StoredCredential) -> Self {
         Self {
             source: CredentialSource::StoredAt(store),
-            ..Self::stored(id, account)
+            ..Self::stored(id, credential)
         }
     }
 
@@ -117,33 +117,33 @@ impl AccountCredential {
     }
 
     pub fn is_oauth(&self) -> bool {
-        matches!(self.secret, AccountSecret::OAuth(_))
+        matches!(self.secret, CredentialSecret::OAuth(_))
     }
 
     pub fn oauth_tokens(&self) -> Option<&OAuthTokens> {
         match &self.secret {
-            AccountSecret::OAuth(tokens) => Some(tokens),
-            AccountSecret::ApiKey { .. } | AccountSecret::Keyless => None,
+            CredentialSecret::OAuth(tokens) => Some(tokens),
+            CredentialSecret::ApiKey { .. } | CredentialSecret::Keyless => None,
         }
     }
 
     pub fn optional_api_key(&self) -> Option<&str> {
         match &self.secret {
-            AccountSecret::ApiKey { key, .. } => Some(key),
-            AccountSecret::OAuth(_) | AccountSecret::Keyless => None,
+            CredentialSecret::ApiKey { key, .. } => Some(key),
+            CredentialSecret::OAuth(_) | CredentialSecret::Keyless => None,
         }
     }
 
     pub fn api_key(&self) -> Result<&str, AgentError> {
         self.optional_api_key().ok_or_else(|| AgentError::Config {
-            message: format!("account {} has no API key", self.id),
+            message: format!("credential {} has no API key", self.id),
         })
     }
 
     pub fn host(&self) -> Option<&str> {
         match &self.secret {
-            AccountSecret::ApiKey { host, .. } => host.as_deref(),
-            AccountSecret::OAuth(_) | AccountSecret::Keyless => None,
+            CredentialSecret::ApiKey { host, .. } => host.as_deref(),
+            CredentialSecret::OAuth(_) | CredentialSecret::Keyless => None,
         }
     }
 
@@ -151,9 +151,9 @@ impl AccountCredential {
     /// so a cached provider instance is rebuilt only when it must be.
     pub fn fingerprint(&self) -> String {
         match &self.secret {
-            AccountSecret::OAuth(_) => "oauth".to_owned(),
-            AccountSecret::Keyless => "keyless".to_owned(),
-            AccountSecret::ApiKey { key, host } => {
+            CredentialSecret::OAuth(_) => "oauth".to_owned(),
+            CredentialSecret::Keyless => "keyless".to_owned(),
+            CredentialSecret::ApiKey { key, host } => {
                 let mut hasher = Sha256::new();
                 hasher.update(key.as_bytes());
                 if let Some(host) = host {
@@ -182,10 +182,10 @@ impl AccountCredential {
     }
 }
 
-impl fmt::Debug for AccountCredential {
+impl fmt::Debug for ResolvedCredential {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
-            .debug_struct("AccountCredential")
+            .debug_struct("ResolvedCredential")
             .field("id", &self.id)
             .field("secret", &self.fingerprint())
             .field("source", &self.source)
@@ -198,12 +198,12 @@ impl fmt::Debug for AccountCredential {
 pub(crate) mod test_support {
     use caudra_storage::credentials::{AccountIdentity, CredentialId, CredentialName};
 
-    use super::{AccountCredential, AccountSecret, CredentialSource};
+    use super::{CredentialSecret, CredentialSource, ResolvedCredential};
 
-    pub(crate) fn api_key_account(provider: &str, name: &str, key: &str) -> AccountCredential {
-        AccountCredential {
+    pub(crate) fn api_key_credential(provider: &str, name: &str, key: &str) -> ResolvedCredential {
+        ResolvedCredential {
             id: CredentialId::new(provider, CredentialName::new(name).unwrap()),
-            secret: AccountSecret::ApiKey {
+            secret: CredentialSecret::ApiKey {
                 key: key.to_owned(),
                 host: None,
             },
@@ -212,10 +212,10 @@ pub(crate) mod test_support {
         }
     }
 
-    pub(crate) fn keyless_account(provider: &str) -> AccountCredential {
-        AccountCredential {
+    pub(crate) fn keyless_credential(provider: &str) -> ResolvedCredential {
+        ResolvedCredential {
             id: CredentialId::new(provider, CredentialName::new("default").unwrap()),
-            secret: AccountSecret::Keyless,
+            secret: CredentialSecret::Keyless,
             source: CredentialSource::Config,
             identity: AccountIdentity::default(),
         }
@@ -227,15 +227,15 @@ mod tests {
     use caudra_storage::credentials::{CredentialName, StoredCredential};
     use test_case::test_case;
 
-    use super::test_support::api_key_account;
+    use super::test_support::api_key_credential;
     use super::*;
 
     const SECRET: &str = "sk-ant-secret-value-1234";
     const ACCESS: &str = "access-token";
     const CREATED_AT: u64 = 1_767_225_600_000;
 
-    fn oauth_account(provider: &str) -> AccountCredential {
-        AccountCredential::stored(
+    fn oauth_credential(provider: &str) -> ResolvedCredential {
+        ResolvedCredential::stored(
             CredentialId::new(provider, CredentialName::new("personal").unwrap()),
             StoredCredential {
                 secret: StoredSecret::OAuth(OAuthTokens {
@@ -250,32 +250,35 @@ mod tests {
         )
     }
 
-    #[test_case(oauth_account("anthropic"), Billing::Subscription ; "login")]
-    #[test_case(api_key_account("anthropic", "team", SECRET), Billing::Api ; "api_key")]
-    #[test_case(api_key_account("copilot", "team", SECRET), Billing::Subscription ; "copilot_token")]
-    #[test_case(api_key_account("copilot-enterprise", "team", SECRET), Billing::Subscription ; "copilot_enterprise_token")]
-    fn billing_follows_how_the_account_signs_in(account: AccountCredential, expected: Billing) {
-        assert_eq!(account.billing(), expected);
+    #[test_case(oauth_credential("anthropic"), Billing::Subscription ; "login")]
+    #[test_case(api_key_credential("anthropic", "team", SECRET), Billing::Api ; "api_key")]
+    #[test_case(api_key_credential("copilot", "team", SECRET), Billing::Subscription ; "copilot_token")]
+    #[test_case(api_key_credential("copilot-enterprise", "team", SECRET), Billing::Subscription ; "copilot_enterprise_token")]
+    fn billing_follows_how_the_credential_signs_in(
+        credential: ResolvedCredential,
+        expected: Billing,
+    ) {
+        assert_eq!(credential.billing(), expected);
     }
 
     #[test]
     fn debug_never_shows_the_secret() {
-        let account = api_key_account("anthropic", "team", SECRET);
-        assert!(!format!("{account:?}").contains(SECRET));
+        let credential = api_key_credential("anthropic", "team", SECRET);
+        assert!(!format!("{credential:?}").contains(SECRET));
     }
 
     #[test_case("sk-ant-secret-value-1234", "sk-a…1234" ; "long")]
     #[test_case("short", "****" ; "short")]
     fn keys_are_masked(key: &str, expected: &str) {
-        let account = api_key_account("anthropic", "team", key);
-        assert_eq!(account.masked_key().as_deref(), Some(expected));
+        let credential = api_key_credential("anthropic", "team", key);
+        assert_eq!(credential.masked_key().as_deref(), Some(expected));
     }
 
     #[test]
     fn fingerprints_follow_the_key() {
-        let first = api_key_account("anthropic", "team", SECRET);
-        let same = api_key_account("anthropic", "team", SECRET);
-        let other = api_key_account("anthropic", "team", "sk-other");
+        let first = api_key_credential("anthropic", "team", SECRET);
+        let same = api_key_credential("anthropic", "team", SECRET);
+        let other = api_key_credential("anthropic", "team", "sk-other");
         assert_eq!(first.fingerprint(), same.fingerprint());
         assert_ne!(first.fingerprint(), other.fingerprint());
     }

@@ -12,7 +12,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tracing::warn;
 
-use crate::accounts::AccountCredential;
+use crate::credentials::ResolvedCredential;
 use crate::model::Model;
 use crate::provider::{BoxFuture, Provider, WireRequest};
 use crate::{
@@ -72,8 +72,11 @@ pub struct Google {
 }
 
 impl Google {
-    pub fn new(account: &AccountCredential, timeouts: super::Timeouts) -> Result<Self, AgentError> {
-        let resolved = resolve_auth_from_key(account.api_key()?, resolve_google_base_url());
+    pub fn new(
+        credential: &ResolvedCredential,
+        timeouts: super::Timeouts,
+    ) -> Result<Self, AgentError> {
+        let resolved = resolve_auth_from_key(credential.api_key()?, resolve_google_base_url());
         Ok(Self {
             client: http_client(timeouts, &proxy_route(resolved.base_url.as_deref())),
             auth: Arc::new(Mutex::new(resolved)),

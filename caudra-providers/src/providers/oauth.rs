@@ -13,8 +13,8 @@ use serde_json::Value;
 use tracing::warn;
 
 use crate::AgentError;
-use crate::accounts::hub::{Lease, hub_credentials};
-use crate::accounts::{AccountCredential, AccountSecret, CredentialSource};
+use crate::credentials::hub::{Lease, hub_leases};
+use crate::credentials::{CredentialSecret, CredentialSource, ResolvedCredential};
 
 const LOCK_POLL_MIN_MS: u64 = 25;
 const LOCK_POLL_MAX_MS: u64 = 100;
@@ -38,11 +38,11 @@ impl<'a> RefreshReason<'a> {
     }
 }
 
-/// Where an account's credential lives, so the provider signing in as it
+/// Where a credential's secret lives, so the provider signing in as it
 /// can refresh its tokens and re-read what a later login replaced: the
-/// account store on this machine, or the hub that lends it.
+/// credential store on this machine, or the hub that lends it.
 #[derive(Clone)]
-pub(crate) enum AccountStore {
+pub(crate) enum CredentialStore {
     Local {
         storage: StateDir,
         id: CredentialId,
@@ -50,35 +50,40 @@ pub(crate) enum AccountStore {
     Hub {
         hub: String,
         provider: String,
-        account: CredentialName,
+        credential: CredentialName,
     },
 }
 
-impl AccountStore {
+impl CredentialStore {
     pub(crate) fn new(storage: StateDir, id: CredentialId) -> Self {
         Self::Local { storage, id }
     }
 
     /// `None` for a credential from the environment or `providers.toml`,
     /// which Caudra can neither refresh nor re-read.
-    pub(crate) fn for_account(account: &AccountCredential) -> Result<Option<Self>, AgentError> {
-        match &account.source {
+    pub(crate) fn for_credential(
+        credential: &ResolvedCredential,
+    ) -> Result<Option<Self>, AgentError> {
+        match &credential.source {
             CredentialSource::Stored => {
-                Ok(Some(Self::new(StateDir::resolve()?, account.id.clone())))
+                Ok(Some(Self::new(StateDir::resolve()?, credential.id.clone())))
             }
             CredentialSource::StoredAt(store) => {
-                Ok(Some(Self::new(store.clone(), account.id.clone())))
+                Ok(Some(Self::new(store.clone(), credential.id.clone())))
             }
-            CredentialSource::Hub { hub, account: lent } => Ok(Some(Self::Hub {
+            CredentialSource::Hub {
+                hub,
+                credential: lent,
+            } => Ok(Some(Self::Hub {
                 hub: hub.clone(),
-                provider: account.id.provider.clone(),
-                account: lent.clone(),
+                provider: credential.id.provider.clone(),
+                credential: lent.clone(),
             })),
             CredentialSource::Env(_) | CredentialSource::Config => Ok(None),
         }
     }
 
-    /// A fresh token. A hub account's comes from the hub, which alone
+    /// A fresh token. A hub credential's comes from the hub, which alone
     /// refreshes it: the lease held unless it is near expiry or the token
     /// the provider refused, and otherwise a new one.
     pub(crate) fn refresh(
@@ -91,10 +96,10 @@ impl AccountStore {
             Self::Hub {
                 hub,
                 provider,
-                account,
+                credential,
             } => {
-                let lender = hub_credentials().ok_or_else(|| hub_unreachable(hub))?;
-                if let Some(Lease::Access(held)) = lender.held(hub, provider, account)
+                let lender = hub_leases().ok_or_else(|| hub_unreachable(hub))?;
+                if let Some(Lease::Access(held)) = lender.held(hub, provider, credential)
                     && usable_without_refresh(&held, reason)
                 {
                     return Ok(held);
@@ -103,21 +108,21 @@ impl AccountStore {
                     RefreshReason::Proactive => None,
                     RefreshReason::Rejected(rejected) => rejected.last().map(String::as_str),
                 };
-                match lender.lease(hub, provider, account, rejected)? {
+                match lender.lease(hub, provider, credential, rejected)? {
                     Lease::Access(tokens) => Ok(tokens),
                     Lease::ApiKey { .. } => Err(AgentError::api(
                         401,
-                        format!("hub {hub} lent a key for {provider} account {account}"),
+                        format!("hub {hub} lent a key for {provider} credential {credential}"),
                     )),
                 }
             }
         }
     }
 
-    pub(crate) fn reload(&self) -> Result<AccountSecret, AgentError> {
+    pub(crate) fn reload(&self) -> Result<CredentialSecret, AgentError> {
         match self {
             Self::Local { storage, id } => load_credential(storage, id)?
-                .map(|account| account.secret.into())
+                .map(|credential| credential.secret.into())
                 .ok_or_else(|| AgentError::Config {
                     message: format!(
                         "{id} is signed out; run `caudra auth login {}`",
@@ -127,12 +132,14 @@ impl AccountStore {
             Self::Hub {
                 hub,
                 provider,
-                account,
+                credential,
             } => {
-                let lender = hub_credentials().ok_or_else(|| hub_unreachable(hub))?;
-                match lender.held(hub, provider, account) {
+                let lender = hub_leases().ok_or_else(|| hub_unreachable(hub))?;
+                match lender.held(hub, provider, credential) {
                     Some(lease) => Ok(lease.into()),
-                    None => lender.lease(hub, provider, account, None).map(Into::into),
+                    None => lender
+                        .lease(hub, provider, credential, None)
+                        .map(Into::into),
                 }
             }
         }
@@ -147,11 +154,11 @@ fn hub_unreachable(hub: &str) -> AgentError {
 
 pub(crate) fn refresh_from_storage(
     storage: &StateDir,
-    account: &CredentialId,
+    credential: &CredentialId,
     reason: RefreshReason<'_>,
     refresh: impl Fn(&OAuthTokens) -> Result<OAuthTokens, AgentError>,
 ) -> Result<OAuthTokens, AgentError> {
-    if let Some(tokens) = load_tokens(storage, account)?
+    if let Some(tokens) = load_tokens(storage, credential)?
         && usable_without_refresh(&tokens, reason)
     {
         return Ok(tokens);
@@ -159,16 +166,16 @@ pub(crate) fn refresh_from_storage(
 
     let started = Instant::now();
     loop {
-        let Some(_lock) = try_lock_credential(storage, account)? else {
+        let Some(_lock) = try_lock_credential(storage, credential)? else {
             if started.elapsed() >= LOCK_WAIT_TIMEOUT {
                 return Err(AgentError::Config {
-                    message: format!("timed out waiting for another {account} OAuth refresh"),
+                    message: format!("timed out waiting for another {credential} OAuth refresh"),
                 });
             }
             thread::sleep(Duration::from_millis(fastrand::u64(
                 LOCK_POLL_MIN_MS..=LOCK_POLL_MAX_MS,
             )));
-            if let Some(tokens) = load_tokens(storage, account)?
+            if let Some(tokens) = load_tokens(storage, credential)?
                 && usable_without_refresh(&tokens, reason)
             {
                 return Ok(tokens);
@@ -176,8 +183,8 @@ pub(crate) fn refresh_from_storage(
             continue;
         };
 
-        let tokens = load_tokens(storage, account)?.ok_or_else(|| {
-            AgentError::api(401, format!("{account} OAuth tokens not found on disk"))
+        let tokens = load_tokens(storage, credential)?.ok_or_else(|| {
+            AgentError::api(401, format!("{credential} OAuth tokens not found on disk"))
         })?;
         if usable_without_refresh(&tokens, reason) {
             return Ok(tokens);
@@ -190,7 +197,7 @@ pub(crate) fn refresh_from_storage(
                     && !tokens.is_hard_expired()
                     && error.is_retryable() =>
             {
-                warn!(%account, %error, "OAuth refresh failed; using still-valid access token");
+                warn!(%credential, %error, "OAuth refresh failed; using still-valid access token");
                 return Ok(tokens);
             }
             Err(error) => return Err(error),
@@ -198,10 +205,10 @@ pub(crate) fn refresh_from_storage(
         if matches!(reason, RefreshReason::Rejected(rejected) if rejected.contains(&fresh.access)) {
             return Err(AgentError::api(
                 401,
-                format!("{account} OAuth refresh returned the rejected access token"),
+                format!("{credential} OAuth refresh returned the rejected access token"),
             ));
         }
-        save_credential_tokens_locked(storage, account, &fresh)?;
+        save_credential_tokens_locked(storage, credential, &fresh)?;
         return Ok(fresh);
     }
 }
@@ -226,10 +233,10 @@ pub(crate) fn unsigned_jwt(claims: &Value) -> String {
 
 fn load_tokens(
     storage: &StateDir,
-    account: &CredentialId,
+    credential: &CredentialId,
 ) -> Result<Option<OAuthTokens>, AgentError> {
-    let stored = load_credential(storage, account).map_err(|error| AgentError::Config {
-        message: format!("failed to read {account} OAuth credentials: {error}"),
+    let stored = load_credential(storage, credential).map_err(|error| AgentError::Config {
+        message: format!("failed to read {credential} OAuth credentials: {error}"),
     })?;
     Ok(stored.and_then(|stored| match stored.secret {
         StoredSecret::OAuth(tokens) => Some(tokens),
@@ -260,17 +267,17 @@ mod tests {
     use super::*;
 
     const PROVIDER: &str = "test-oauth";
-    const ACCOUNT: &str = "personal";
+    const CREDENTIAL: &str = "personal";
     const CREATED_AT: u64 = 1_767_225_600_000;
 
-    fn account() -> CredentialId {
-        CredentialId::new(PROVIDER, CredentialName::new(ACCOUNT).unwrap())
+    fn credential() -> CredentialId {
+        CredentialId::new(PROVIDER, CredentialName::new(CREDENTIAL).unwrap())
     }
 
     fn save_tokens(storage: &StateDir, tokens: &OAuthTokens) {
         save_credential(
             storage,
-            &account(),
+            &credential(),
             &StoredCredential {
                 secret: StoredSecret::OAuth(tokens.clone()),
                 identity: AccountIdentity::default(),
@@ -305,7 +312,7 @@ mod tests {
                 let storage = storage.clone();
                 let refreshes = Arc::clone(&refreshes);
                 std::thread::spawn(move || {
-                    refresh_from_storage(&storage, &account(), RefreshReason::Proactive, |_| {
+                    refresh_from_storage(&storage, &credential(), RefreshReason::Proactive, |_| {
                         refreshes.fetch_add(1, Ordering::SeqCst);
                         Ok(tokens(
                             "new",
@@ -332,12 +339,12 @@ mod tests {
     }
 
     #[test]
-    fn an_account_stored_at_a_root_renews_into_that_root() {
+    fn a_credential_stored_at_a_root_renews_into_that_root() {
         let (_temp, storage) = storage();
         save_tokens(&storage, &tokens("old", "old-refresh", 0));
-        let stored = load_credential(&storage, &account()).unwrap().unwrap();
-        let credential = AccountCredential::stored_at(storage.clone(), account(), stored);
-        let renewed = AccountStore::for_account(&credential)
+        let stored = load_credential(&storage, &credential()).unwrap().unwrap();
+        let resolved = ResolvedCredential::stored_at(storage.clone(), credential(), stored);
+        let renewed = CredentialStore::for_credential(&resolved)
             .unwrap()
             .unwrap()
             .refresh(RefreshReason::Proactive, |_| {
@@ -351,7 +358,7 @@ mod tests {
 
         assert_eq!(renewed.access, "new");
         assert!(matches!(
-            load_credential(&storage, &account()).unwrap().unwrap().secret,
+            load_credential(&storage, &credential()).unwrap().unwrap().secret,
             StoredSecret::OAuth(saved) if saved.access == "new"
         ));
     }
@@ -362,10 +369,11 @@ mod tests {
         let current = tokens("access", "refresh", now_millis().saturating_add(30_000));
         save_tokens(&storage, &current);
 
-        let resolved = refresh_from_storage(&storage, &account(), RefreshReason::Proactive, |_| {
-            Err(AgentError::api(500, "temporary"))
-        })
-        .unwrap();
+        let resolved =
+            refresh_from_storage(&storage, &credential(), RefreshReason::Proactive, |_| {
+                Err(AgentError::api(500, "temporary"))
+            })
+            .unwrap();
 
         assert_eq!(resolved.access, current.access);
     }
@@ -385,7 +393,7 @@ mod tests {
         let rejected = vec!["rejected".into()];
         let error = refresh_from_storage(
             &storage,
-            &account(),
+            &credential(),
             RefreshReason::Rejected(&rejected),
             |_| Err(AgentError::api(500, "temporary")),
         )
@@ -409,7 +417,7 @@ mod tests {
         let rejected = vec!["rejected".into()];
         let resolved = refresh_from_storage(
             &storage,
-            &account(),
+            &credential(),
             RefreshReason::Rejected(&rejected),
             |_| panic!("replacement credentials must not be refreshed"),
         )
@@ -427,13 +435,13 @@ mod tests {
 
         let error = refresh_from_storage(
             &storage,
-            &account(),
+            &credential(),
             RefreshReason::Rejected(&rejected),
             |_| Ok(tokens("rejected", "replacement-refresh", u64::MAX)),
         )
         .unwrap_err();
 
         assert!(matches!(error, AgentError::Api { status: 401, .. }));
-        assert_eq!(load_tokens(&storage, &account()).unwrap(), Some(current));
+        assert_eq!(load_tokens(&storage, &credential()).unwrap(), Some(current));
     }
 }

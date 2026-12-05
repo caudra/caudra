@@ -573,7 +573,7 @@ pub fn run(
                 ))?,
                 None => eprintln!(
                     "{} account {} is spent; retrying once it refills, or pass --account {}:<name>",
-                    exhaustion.provider, exhaustion.account, exhaustion.provider
+                    exhaustion.provider, exhaustion.credential, exhaustion.provider
                 ),
             },
             AgentEvent::Injected {

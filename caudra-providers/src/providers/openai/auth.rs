@@ -10,12 +10,12 @@ use serde_json::Value;
 use tracing::{debug, error};
 
 use crate::AgentError;
-use crate::accounts::login_flow::{
+use crate::credentials::login_flow::{
     Challenge, DevicePolling, LoginCancel, LoginError, LoginErrorKind, POLL_REQUEST_TIMEOUT, Poll,
     SystemClock, expiry, poll_device,
 };
-use crate::accounts::{AccountSecret, LoginCredential};
-use crate::providers::oauth::{AccountStore, RefreshReason, jwt_claims};
+use crate::credentials::{CredentialSecret, LoginCredential};
+use crate::providers::oauth::{CredentialStore, RefreshReason, jwt_claims};
 use crate::providers::{ResolvedAuth, exchange_client, urlenc};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -291,7 +291,7 @@ fn oauth_error_status(status: u16, body: &str) -> u16 {
 }
 
 pub(crate) fn refresh_from_storage(
-    store: &AccountStore,
+    store: &CredentialStore,
     rejected_accesses: &[String],
 ) -> Result<OAuthTokens, AgentError> {
     store.refresh(
@@ -322,13 +322,13 @@ pub(crate) fn build_coding_plan_resolved(tokens: &OAuthTokens) -> ResolvedAuth {
 
 /// The platform auth `secret` signs in with, and its tokens when it is a
 /// login rather than an API key.
-pub(crate) fn account_auth(
-    secret: &AccountSecret,
+pub(crate) fn credential_auth(
+    secret: &CredentialSecret,
 ) -> Result<(ResolvedAuth, Option<OAuthTokens>), AgentError> {
     match secret {
-        AccountSecret::OAuth(tokens) => Ok((build_oauth_resolved(tokens), Some(tokens.clone()))),
-        AccountSecret::ApiKey { key, .. } => Ok((ResolvedAuth::bearer(key), None)),
-        AccountSecret::Keyless => Err(AgentError::Config {
+        CredentialSecret::OAuth(tokens) => Ok((build_oauth_resolved(tokens), Some(tokens.clone()))),
+        CredentialSecret::ApiKey { key, .. } => Ok((ResolvedAuth::bearer(key), None)),
+        CredentialSecret::Keyless => Err(AgentError::Config {
             message: NO_CREDENTIAL.into(),
         }),
     }

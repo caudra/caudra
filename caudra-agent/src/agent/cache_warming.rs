@@ -688,7 +688,7 @@ impl Inner {
             Warmable::Handle(handle) => (None, handle.ttl()),
             Warmable::Shadow(ttl) => (None, ttl),
         };
-        let routed = handle.as_ref().and_then(|handle| handle.account());
+        let routed = handle.as_ref().and_then(|handle| handle.credential());
         state.episodes_armed += 1;
         Some(Episode {
             id: state.episodes_armed,

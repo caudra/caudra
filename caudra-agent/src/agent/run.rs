@@ -15,8 +15,8 @@ use futures_lite::future;
 use serde_json::{Map, Value, json};
 use tracing::{Instrument, debug, error, info, info_span, warn};
 
-use caudra_providers::accounts::{self, Reroute};
 use caudra_providers::calibration;
+use caudra_providers::credentials::{self, Reroute};
 use caudra_providers::model_registry::{self, Binding};
 use caudra_providers::provider::{self, Provider};
 use caudra_providers::{
@@ -1602,7 +1602,7 @@ impl<'h> Agent<'h> {
                 .clone()
                 .unwrap_or_else(|| latest.thinking.clone()),
             fast: latest.fast,
-            cross: accounts::cross_route(
+            cross: credentials::cross_route(
                 self.home_model.as_deref().unwrap_or(&self.model),
                 &self.model_policy,
             )
@@ -3004,7 +3004,7 @@ impl<'h> Agent<'h> {
                 model: &self.model,
                 fast: self.opts.clamped(&self.model).fast,
                 billing: response.billing(&self.model),
-                account: response.account_name(),
+                account: response.credential_name(),
                 warm,
                 events: &self.event_tx,
             }),
@@ -4721,7 +4721,8 @@ impl<'h> Agent<'h> {
             provider.adjust_model(&mut model);
             self.home_model = None;
             self.move_to(model, provider);
-            self.opts.cross = accounts::cross_route(&self.model, &self.model_policy).map(Arc::new);
+            self.opts.cross =
+                credentials::cross_route(&self.model, &self.model_policy).map(Arc::new);
         }
         if let Some(thinking) = &change.thinking {
             self.opts.thinking = thinking.clone();
@@ -4800,7 +4801,7 @@ impl<'h> Agent<'h> {
                     };
                 self.move_to(model, provider);
                 self.opts.cross =
-                    accounts::cross_route(&self.model, &self.model_policy).map(Arc::new);
+                    credentials::cross_route(&self.model, &self.model_policy).map(Arc::new);
                 if let Some(warmer) = &self.cache_warmer {
                     warmer.stop(WarmStop::PrefixChanged);
                 }
@@ -4827,7 +4828,7 @@ impl<'h> Agent<'h> {
                     .model
                     .billed_cost(&response.usage, self.opts.clamped(&self.model).fast),
                 billing: response.billing(&self.model),
-                account: response.account_name(),
+                account: response.credential_name(),
                 // The reply reaches history after this fires but is replayed by
                 // the next request all the same, so count it here too. Leaving
                 // it out is what the session would persist, and the bar would
@@ -15088,7 +15089,7 @@ mod tests {
                 Err(AgentError::Rerouted(Box::new(Reroute {
                     from: FAVORITE_SPEC.into(),
                     to: PLAN_MODEL_SPEC.into(),
-                    reason: accounts::RerouteReason::Spent {
+                    reason: credentials::RerouteReason::Spent {
                         window: None,
                         used_percent: None,
                     },

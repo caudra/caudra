@@ -246,8 +246,8 @@ use caudra_lua::{
     BuiltinAction, EventHandle, HintReader, HintSnapshot, KeymapReader, LuaCommandReader,
     UntrustedInit, WinView,
 };
-use caudra_providers::accounts::{AccountStatus, RoutedAccount};
 use caudra_providers::calibration;
+use caudra_providers::credentials::{CredentialStatus, RoutedCredential};
 use caudra_providers::images::choices as image_choices;
 use caudra_providers::model_data::RefreshOutcome;
 use caudra_providers::provider::{adjust_model_for_inspection, setup_thinking};
@@ -571,14 +571,14 @@ pub struct App {
     pub(super) thinking_picker: ThinkingPicker,
     pub(super) accounts_modal: AccountsModal,
     /// Where the main agent's latest request went, for the status chip.
-    pub(super) routed_account: Option<RoutedAccount>,
+    pub(super) routed_account: Option<RoutedCredential>,
     /// Filled once a `/accounts` refresh has asked every subscription for
     /// its quota, with the failures to show.
     accounts_refresh: Arc<ArcSwapOption<Vec<String>>>,
     last_footer_quota: Option<Instant>,
     /// What `/usage` lists per account, read when it opens and after each
     /// quota fetch.
-    pub(super) usage_accounts: Vec<AccountStatus>,
+    pub(super) usage_accounts: Vec<CredentialStatus>,
     pub(super) prompt_profile_picker: PromptProfilePicker,
     pub(super) attach_picker: AttachPicker,
     pub(super) model_picker: ModelPicker,

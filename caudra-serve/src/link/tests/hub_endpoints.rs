@@ -15,7 +15,7 @@ use caudra_link::control::{
     Message as ControlMessage, ModelClass, REFUSED_BASE_URL, REFUSED_NAME_TAKEN,
     REFUSED_STALE_DEFINITION,
 };
-use caudra_providers::accounts::hub::key_digest;
+use caudra_providers::credentials::hub::key_digest;
 use caudra_storage::auth::save_decision_credentials;
 use caudra_storage::paths::config_dir_path;
 use http::header::IF_MATCH;

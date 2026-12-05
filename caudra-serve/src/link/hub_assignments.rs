@@ -17,7 +17,7 @@ use caudra_link::control::{
     MAX_HUB_MCP_SERVERS, RefusedEndpoint, RefusedMcpServer, RefusedProvider,
 };
 use caudra_link::{Acting, LinkError};
-use caudra_providers::accounts::hub::vault;
+use caudra_providers::credentials::hub::vault;
 use http::{HeaderMap, StatusCode};
 use serde::{Deserialize, Serialize};
 

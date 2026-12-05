@@ -22,10 +22,10 @@ use super::http::{BAD_GATEWAY, count, decode_base64, ignored, image};
 use super::openai::GPT_IMAGE_MULTIPLE;
 use super::{GeneratedImage, ImageEndpoint, ImageRequest, ImageUsage};
 use crate::AgentError;
-use crate::accounts::oauth_account;
+use crate::credentials::oauth_credential;
 use crate::manifest::ManifestRegistry;
 use crate::model::ModelPurpose;
-use crate::providers::oauth::{AccountStore, RefreshReason};
+use crate::providers::oauth::{CredentialStore, RefreshReason};
 use crate::providers::openai::auth::{PROVIDER, build_coding_plan_resolved, refresh_tokens};
 use crate::providers::{
     SseErrorDetail, SseErrorPayload, Timeouts, http_client, next_sse_line, proxy_route,
@@ -50,9 +50,9 @@ const NO_MAINLINE: &str = "the model file names no OpenAI model to drive ChatGPT
 const NO_RESULT: &str = "the ChatGPT backend returned no image; the prompt may have been refused";
 const IGNORES_SEED: &str = "the ChatGPT backend ignores seed";
 
-/// The headers and account name a subscription call signs with, refreshing
+/// The headers and credential name a subscription call signs with, refreshing
 /// rather than handing back an expired token: a one-shot request has no
-/// retry loop behind it. A hub account's token comes from its hub, which
+/// retry loop behind it. A hub credential's token comes from its hub, which
 /// alone refreshes it. Blocking.
 pub(super) fn subscription_auth(
     provider: &str,
@@ -62,11 +62,11 @@ pub(super) fn subscription_auth(
             message: NOT_SUBSCRIPTION.into(),
         });
     }
-    let account = oauth_account(PROVIDER).ok_or_else(|| AgentError::Config {
+    let credential = oauth_credential(PROVIDER).ok_or_else(|| AgentError::Config {
         message: NOT_AUTHENTICATED.into(),
     })?;
-    let name = account.id.name.to_string();
-    let tokens = AccountStore::for_account(&account)?
+    let name = credential.id.name.to_string();
+    let tokens = CredentialStore::for_credential(&credential)?
         .ok_or_else(|| AgentError::Config {
             message: NOT_AUTHENTICATED.into(),
         })?
@@ -256,28 +256,28 @@ mod tests {
     use caudra_storage::credentials::{CredentialName, StoredCredentialHealth};
 
     use super::*;
-    use crate::accounts::hub::{
-        HubAccountKind, HubAssignment, HubCredentials, Lease, install_hub_credentials,
+    use crate::credentials::hub::{
+        HubAssignment, HubCredentialKind, HubLeases, Lease, install_hub_leases,
     };
     use crate::images::ImageSize;
     use crate::types::ImageMediaType;
 
     const PIXEL: &str = "iVBORw0KGgo=";
     const HUB: &str = "hub-fingerprint";
-    const HUB_ACCOUNT: &str = "work";
+    const HUB_CREDENTIAL: &str = "work";
     const LENT_ACCESS: &str = "lent-access-canary";
     const POOL_NAME: &str = "work-hub";
 
     /// A hub that lends this node its ChatGPT subscription `work`.
     struct Lending;
 
-    impl HubCredentials for Lending {
+    impl HubLeases for Lending {
         fn assigned(&self) -> Vec<HubAssignment> {
             vec![HubAssignment {
                 hub: HUB.to_owned(),
                 provider: PROVIDER.to_owned(),
-                account: CredentialName::new(HUB_ACCOUNT).unwrap(),
-                kind: HubAccountKind::Subscription,
+                credential: CredentialName::new(HUB_CREDENTIAL).unwrap(),
+                kind: HubCredentialKind::Subscription,
             }]
         }
 
@@ -294,24 +294,24 @@ mod tests {
             &self,
             hub: &str,
             provider: &str,
-            account: &CredentialName,
+            credential: &CredentialName,
             _: Option<&str>,
         ) -> Result<Lease, AgentError> {
-            Ok(self.held(hub, provider, account).unwrap())
+            Ok(self.held(hub, provider, credential).unwrap())
         }
 
         fn report_quota(&self, _: &str, _: &str, _: &CredentialName, _: &StoredCredentialHealth) {}
     }
 
     /// Image generation over a hub's subscription signs with what the hub
-    /// lent, never a local store that holds no such account.
+    /// lent, never a local store that holds no such credential.
     #[test]
     fn a_hub_subscription_signs_with_its_lease() {
-        install_hub_credentials(Arc::new(Lending));
+        install_hub_leases(Arc::new(Lending));
 
-        let (headers, account) = subscription_auth(PROVIDER).unwrap();
+        let (headers, credential) = subscription_auth(PROVIDER).unwrap();
 
-        assert_eq!(account, POOL_NAME);
+        assert_eq!(credential, POOL_NAME);
         assert!(
             headers.iter().any(|(_, value)| value.contains(LENT_ACCESS)),
             "{headers:?}"

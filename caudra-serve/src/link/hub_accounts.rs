@@ -29,11 +29,11 @@ use caudra_link::control::{
     RefusedProvider,
 };
 use caudra_link::identity::{Encoded, Locator};
-use caudra_providers::accounts::hub::{
-    HubAccountKind, Lease, VaultAccount, lend as lend_from_vault, stored_leasable, vault,
-};
-use caudra_providers::accounts::login_flow::{LoginRequest, Subscription};
 use caudra_providers::copilot_auth::CopilotIdentity;
+use caudra_providers::credentials::hub::{
+    HubCredentialKind, Lease, VaultCredential, lend as lend_from_vault, stored_leasable, vault,
+};
+use caudra_providers::credentials::login_flow::{LoginRequest, Subscription};
 use caudra_storage::auth::now_millis;
 use caudra_storage::credentials::CredentialName;
 use caudra_storage::private_file::{PrivateFile, PrivateFileError};
@@ -123,11 +123,11 @@ fn is_false(value: &bool) -> bool {
 
 impl Assignment {
     /// What assigning `account` names.
-    pub(crate) fn of(account: &VaultAccount) -> Self {
+    pub(crate) fn of(account: &VaultCredential) -> Self {
         Self {
             provider: account.provider.clone(),
-            account: account.account.clone(),
-            keyless: account.kind == HubAccountKind::Keyless,
+            account: account.credential.clone(),
+            keyless: account.kind == HubCredentialKind::Keyless,
         }
     }
 }
@@ -1059,7 +1059,7 @@ pub(super) fn lent_mcp(
 /// Why the hub may not lend `account`: a Copilot token its own GitHub
 /// sign-in did not get, or a custom provider whose definition may not
 /// leave the hub. `None` when it may.
-pub(super) fn unlendable(account: &VaultAccount, exports: &Exports) -> Option<&'static str> {
+pub(super) fn unlendable(account: &VaultCredential, exports: &Exports) -> Option<&'static str> {
     if account.leasable {
         exports.refusal(&account.provider)
     } else {
@@ -1067,11 +1067,11 @@ pub(super) fn unlendable(account: &VaultAccount, exports: &Exports) -> Option<&'
     }
 }
 
-fn wire_kind(kind: HubAccountKind) -> WireKind {
+fn wire_kind(kind: HubCredentialKind) -> WireKind {
     match kind {
-        HubAccountKind::Subscription => WireKind::Subscription,
-        HubAccountKind::ApiKey => WireKind::ApiKey,
-        HubAccountKind::Keyless => WireKind::Keyless,
+        HubCredentialKind::Subscription => WireKind::Subscription,
+        HubCredentialKind::ApiKey => WireKind::ApiKey,
+        HubCredentialKind::Keyless => WireKind::Keyless,
     }
 }
 
@@ -1256,7 +1256,7 @@ pub(super) fn lend(
 pub(crate) struct ListedAccount {
     pub provider: String,
     pub account: String,
-    pub kind: HubAccountKind,
+    pub kind: HubCredentialKind,
     /// Whether the hub may lend it at all: a Copilot account only once
     /// Caudra's own GitHub sign-in got its token, and a custom provider's
     /// only while its definition may leave the hub.
@@ -1320,12 +1320,12 @@ pub(crate) struct Thresholds {
     pub prefer_below: u8,
 }
 
-fn lend_only(config: &ProvidersConfig, account: &VaultAccount) -> bool {
+fn lend_only(config: &ProvidersConfig, account: &VaultCredential) -> bool {
     config.get(&account.provider).is_some_and(|definition| {
         definition
             .credentials
             .iter()
-            .any(|entry| entry.lend_only && entry.name == account.account.as_str())
+            .any(|entry| entry.lend_only && entry.name == account.credential.as_str())
     })
 }
 
@@ -1347,7 +1347,7 @@ fn thresholds(config: &ProvidersConfig, provider: &str) -> Thresholds {
 pub(crate) struct FleetAccount {
     pub provider: String,
     pub account: String,
-    pub kind: HubAccountKind,
+    pub kind: HubCredentialKind,
     pub leasable: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unlendable: Option<String>,
@@ -1405,18 +1405,18 @@ async fn fleet(State(state): State<Arc<AppState>>) -> Response {
                         .map(|(node, _)| node.clone())
                         .collect(),
                     readings: readings.remove(&key).unwrap_or_default(),
-                    hub_reading: (account.kind == HubAccountKind::Subscription)
+                    hub_reading: (account.kind == HubCredentialKind::Subscription)
                         .then(|| quota.reading(&key, now_ms)),
                     thresholds: thresholds(&config, &account.provider),
                     base_url: base_url(&exports, &account.provider),
-                    sharing_warning: (account.kind == HubAccountKind::Subscription)
+                    sharing_warning: (account.kind == HubCredentialKind::Subscription)
                         .then(|| shared_subscription_warning(&account.provider))
                         .flatten()
                         .map(str::to_owned),
                     leasable: unlendable.is_none(),
                     unlendable: unlendable.map(str::to_owned),
                     provider: account.provider,
-                    account: account.account.to_string(),
+                    account: account.credential.to_string(),
                     kind: account.kind,
                 }
             })
@@ -1454,7 +1454,7 @@ async fn refresh_fleet(
     let listed = blocking(move || -> Result<_, Failure> {
         let subscriptions: Vec<Assignment> = vault(&listing.store)?
             .into_iter()
-            .filter(|account| account.kind == HubAccountKind::Subscription)
+            .filter(|account| account.kind == HubCredentialKind::Subscription)
             .map(|account| Assignment::of(&account))
             .collect();
         let lessees = lessees(
@@ -1763,9 +1763,9 @@ fn listing(links: &LinkHub, id: &str) -> Result<HubAccountsReply, Failure> {
                 provider: held.provider.clone(),
                 account: held.account.to_string(),
                 kind: if held.keyless {
-                    HubAccountKind::Keyless
+                    HubCredentialKind::Keyless
                 } else {
-                    HubAccountKind::ApiKey
+                    HubCredentialKind::ApiKey
                 },
                 leasable: true,
                 unlendable: None,
@@ -1786,7 +1786,7 @@ fn listing(links: &LinkHub, id: &str) -> Result<HubAccountsReply, Failure> {
 }
 
 fn listed(
-    account: &VaultAccount,
+    account: &VaultCredential,
     assigned: &[Assignment],
     shared: &BTreeMap<Assignment, usize>,
     usage: impl Fn(&Assignment) -> Option<NodeReading>,
@@ -1799,13 +1799,13 @@ fn listed(
         assigned.contains(&key),
         shared.get(&key).copied().unwrap_or_default(),
     );
-    let warning = (assigned && shared_with > 0 && account.kind == HubAccountKind::Subscription)
+    let warning = (assigned && shared_with > 0 && account.kind == HubCredentialKind::Subscription)
         .then(|| shared_subscription_warning(&account.provider))
         .flatten()
         .map(str::to_owned);
     ListedAccount {
         provider: account.provider.clone(),
-        account: account.account.to_string(),
+        account: account.credential.to_string(),
         kind: account.kind,
         leasable: unlendable.is_none(),
         unlendable: unlendable.map(str::to_owned),

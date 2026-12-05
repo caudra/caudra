@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
-use caudra_providers::accounts::hub::Lease;
+use caudra_providers::credentials::hub::Lease;
 
 /// How many lease requests the hub works on for one link at once.
 const MAX_LEASES_PER_LINK: usize = 8;
@@ -173,7 +173,7 @@ mod tests {
     use std::sync::{Arc, Barrier};
     use std::thread;
 
-    use caudra_providers::accounts::hub::Lease;
+    use caudra_providers::credentials::hub::Lease;
 
     use super::{LeaseWork, Lent, LinkWork, MAX_LEASES, MAX_LEASES_PER_LINK};
 

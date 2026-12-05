@@ -84,8 +84,8 @@ mod tests {
     use caudra_config::providers::ProvidersConfig;
     use caudra_decision::{DecisionEngine, DecisionError};
     use caudra_providers::AgentError;
-    use caudra_providers::accounts::hub::{
-        HubAssignment, HubCredentials, Lease, Lent, LentEndpoints, install_hub_credentials,
+    use caudra_providers::credentials::hub::{
+        HubAssignment, HubLeases, Lease, Lent, LentEndpoints, install_hub_leases,
     };
     use caudra_storage::StateDir;
     use caudra_storage::active_endpoint::EndpointSelection;
@@ -117,7 +117,7 @@ mod tests {
         key: Mutex<Option<String>>,
     }
 
-    impl HubCredentials for LendingHub {
+    impl HubLeases for LendingHub {
         fn assigned(&self) -> Vec<HubAssignment> {
             Vec::new()
         }
@@ -184,7 +184,7 @@ mod tests {
             endpoint,
             key: Mutex::new(Some(HUB_KEY.to_owned())),
         });
-        install_hub_credentials(Arc::clone(&hub) as Arc<dyn HubCredentials>);
+        install_hub_leases(Arc::clone(&hub) as Arc<dyn HubLeases>);
         let root = TempDir::new().unwrap();
         let dir = StateDir::from_path(root.path().into());
         save_decision_credentials(&dir, NAME, LOCAL_KEY).unwrap();

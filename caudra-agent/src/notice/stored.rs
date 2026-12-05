@@ -49,7 +49,7 @@ pub enum NoticeSource {
     Engaged(u32),
     Ended(u32),
     AutopilotDecision(u64),
-    AccountSwitch(u64),
+    CredentialSwitch(u64),
 }
 
 impl fmt::Display for NoticeSource {
@@ -60,7 +60,7 @@ impl fmt::Display for NoticeSource {
             Self::Engaged(engagement) => write!(f, "autopilot:{engagement}:engaged"),
             Self::Ended(engagement) => write!(f, "autopilot:{engagement}:ended"),
             Self::AutopilotDecision(seq) => write!(f, "autopilot_decision:{seq}"),
-            Self::AccountSwitch(seq) => write!(f, "account_switch:{seq}"),
+            Self::CredentialSwitch(seq) => write!(f, "account_switch:{seq}"),
         }
     }
 }
@@ -219,7 +219,7 @@ impl NoticeLogs {
                 switch.history_len,
                 switch.at_ms,
                 stored_switch_notice(switch),
-                NoticeSource::AccountSwitch(switch.seq),
+                NoticeSource::CredentialSwitch(switch.seq),
             )
         });
         let mut placed: Vec<_> = autopilot

@@ -2415,7 +2415,7 @@ mod tests {
     use caudra_agent::types::AgentEvent;
     use caudra_agent::worktree::CLOSING_WITHIN;
     use caudra_agent::{AgentMode, Envelope, StoredSession};
-    use caudra_providers::accounts::{Reroute, RerouteReason};
+    use caudra_providers::credentials::{Reroute, RerouteReason};
     use caudra_providers::{Message, Model};
     use caudra_storage::id::{SessionId as CaudraSessionId, SessionRef};
     use caudra_storage::sessions::{OpenSession, SessionLease};

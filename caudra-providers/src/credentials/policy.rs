@@ -1,13 +1,13 @@
-//! The pure rules that pick an account for a request: switching thresholds,
+//! The pure rules that pick a credential for a request: switching thresholds,
 //! billing eligibility, cache-warm stickiness, and the three strategies. Callers
-//! pass what they know about each account and the time; nothing here reads a
+//! pass what they know about each credential and the time; nothing here reads a
 //! clock or storage.
 
 use super::quota::{QuotaWindow, WindowKind};
-use super::route::{AccountTier, SwitchReason};
+use super::route::{CredentialTier, SwitchReason};
 use crate::model::Billing;
 
-/// Paced keeps a lineage on its account at a cold point unless another one is
+/// Paced keeps a lineage on its credential at a cold point unless another one is
 /// this many points further under its schedule.
 pub const PACE_MARGIN: f32 = 10.0;
 const FULL_PERCENT: f32 = 100.0;
@@ -15,12 +15,16 @@ const FULL_PERCENT: f32 = 100.0;
 const SLACK_TIE: f32 = 0.5;
 const UNKNOWN_SLACK: f32 = 0.0;
 /// The tiers a cold point chooses from, best first.
-const OPEN_TIERS: [AccountTier; 2] = [AccountTier::Healthy, AccountTier::Low];
-const ALL_TIERS: [AccountTier; 3] = [AccountTier::Healthy, AccountTier::Low, AccountTier::Spent];
+const OPEN_TIERS: [CredentialTier; 2] = [CredentialTier::Healthy, CredentialTier::Low];
+const ALL_TIERS: [CredentialTier; 3] = [
+    CredentialTier::Healthy,
+    CredentialTier::Low,
+    CredentialTier::Spent,
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Strategy {
-    /// Use the account whose quota resets soonest, so none of it expires unused.
+    /// Use the credential whose quota resets soonest, so none of it expires unused.
     #[default]
     Drain,
     /// Fail over in priority order, and return to the primary after its reset.
@@ -32,13 +36,13 @@ pub enum Strategy {
 /// Percent left in a watched window.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Thresholds {
-    /// Below this an account is spent, and a lineage leaves it even mid-cache.
+    /// Below this a credential is spent, and a lineage leaves it even mid-cache.
     pub switch_below: f32,
     /// Below this a lineage leaves only once its cache is already cold.
     pub prefer_below: f32,
 }
 
-/// Why an account cannot take a request at all.
+/// Why a credential cannot take a request at all.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Unusable {
     SignedOut,
@@ -48,17 +52,17 @@ pub enum Unusable {
     LendOnly,
 }
 
-/// One account of the pool as the router knows it right now.
+/// One credential of the pool as the router knows it right now.
 #[derive(Debug, Clone)]
 pub struct Candidate<'a> {
     pub name: &'a str,
     pub billing: Billing,
-    /// A metered account Auto may move a subscription lineage onto once every
+    /// A metered credential Auto may move a subscription lineage onto once every
     /// subscription is spent.
     pub fallback: bool,
     pub unusable: Option<Unusable>,
     pub windows: &'a [QuotaWindow],
-    /// Epoch milliseconds until which the provider refuses this account.
+    /// Epoch milliseconds until which the provider refuses this credential.
     pub blocked_until: Option<u64>,
 }
 
@@ -71,7 +75,7 @@ pub enum Selection<'a> {
 /// Where a conversation lineage stands with its prompt cache.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Lineage<'a> {
-    /// No request yet. A child lineage names its session's account.
+    /// No request yet. A child lineage names its session's credential.
     New { parent: Option<&'a str> },
     /// The cache on `current` is gone, so a move costs nothing.
     Cold { current: &'a str },
@@ -102,10 +106,10 @@ pub struct PolicyInput<'a> {
     pub now_ms: u64,
 }
 
-/// Where one account stands for one model.
+/// Where one credential stands for one model.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Assessment {
-    pub tier: AccountTier,
+    pub tier: CredentialTier,
     /// Percent left in the tightest counted window, `None` when none is known.
     pub left: Option<f32>,
     pub tightest: Option<WindowKind>,
@@ -115,34 +119,34 @@ pub struct Assessment {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Decision {
-    /// `switch` is set when the lineage moves off another account, and
-    /// `exhausted` when the chosen account is spent and the request waits.
+    /// `switch` is set when the lineage moves off another credential, and
+    /// `exhausted` when the chosen credential is spent and the request waits.
     Use {
         index: usize,
         switch: Option<SwitchReason>,
         exhausted: bool,
     },
-    NoAccount {
-        reason: NoAccountReason,
+    NoCredential {
+        reason: NoCredentialReason,
     },
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub enum NoAccountReason {
+pub enum NoCredentialReason {
     Empty,
     PinnedMissing,
     PinnedUnusable(Unusable),
     NothingUsable,
 }
 
-/// How far an account runs under its schedule, and when the window that
+/// How far a credential runs under its schedule, and when the window that
 /// binds it resets.
 struct Pace {
     slack: f32,
     resets_at: Option<u64>,
 }
 
-/// Unknown windows are optimistic: an account with none counted is healthy.
+/// Unknown windows are optimistic: a credential with none counted is healthy.
 pub fn assess(
     candidate: &Candidate,
     thresholds: Thresholds,
@@ -155,10 +159,10 @@ pub fn assess(
         .min_by(|(_, first), (_, second)| first.total_cmp(second));
     let left = tightest.map(|(_, left)| left);
     let tier = match left {
-        _ if is_blocked(candidate, now_ms) => AccountTier::Spent,
-        Some(left) if left < thresholds.switch_below => AccountTier::Spent,
-        Some(left) if left < thresholds.prefer_below => AccountTier::Low,
-        _ => AccountTier::Healthy,
+        _ if is_blocked(candidate, now_ms) => CredentialTier::Spent,
+        Some(left) if left < thresholds.switch_below => CredentialTier::Spent,
+        Some(left) if left < thresholds.prefer_below => CredentialTier::Low,
+        _ => CredentialTier::Healthy,
     };
     Assessment {
         tier,
@@ -170,7 +174,7 @@ pub fn assess(
 
 pub fn decide(input: &PolicyInput) -> Decision {
     if input.candidates.is_empty() {
-        return no_account(NoAccountReason::Empty);
+        return no_credential(NoCredentialReason::Empty);
     }
     let pool = Pool::new(input);
     match input.selection {
@@ -179,8 +183,8 @@ pub fn decide(input: &PolicyInput) -> Decision {
     }
 }
 
-/// Other usable accounts the user could move to from `current`, best first,
-/// for the exhaustion card. Metered accounts are offered whatever their
+/// Other usable credentials the user could move to from `current`, best first,
+/// for the exhaustion card. Metered credentials are offered whatever their
 /// `fallback`, since the user decides.
 pub fn alternatives(input: &PolicyInput, current: usize) -> Vec<usize> {
     let pool = Pool::new(input);
@@ -194,9 +198,9 @@ pub fn alternatives(input: &PolicyInput, current: usize) -> Vec<usize> {
         .collect()
 }
 
-/// The account Auto gives a new conversation now, whatever `input` selects,
+/// The credential Auto gives a new conversation now, whatever `input` selects,
 /// and whether it is spent, so the conversation waits for its reset. `None`
-/// while no account is usable.
+/// while no credential is usable.
 pub fn next_up(input: &PolicyInput) -> Option<(usize, bool)> {
     let new = PolicyInput {
         selection: Selection::Auto,
@@ -207,7 +211,7 @@ pub fn next_up(input: &PolicyInput) -> Option<(usize, bool)> {
         Decision::Use {
             index, exhausted, ..
         } => Some((index, exhausted)),
-        Decision::NoAccount { .. } => None,
+        Decision::NoCredential { .. } => None,
     }
 }
 
@@ -231,8 +235,8 @@ fn is_blocked(candidate: &Candidate, now_ms: u64) -> bool {
     candidate.blocked_until.is_some_and(|until| until > now_ms)
 }
 
-fn no_account(reason: NoAccountReason) -> Decision {
-    Decision::NoAccount { reason }
+fn no_credential(reason: NoCredentialReason) -> Decision {
+    Decision::NoCredential { reason }
 }
 
 struct Pool<'a> {
@@ -260,10 +264,10 @@ impl<'a> Pool<'a> {
 
     fn pinned(&self, name: &str) -> Decision {
         let Some(index) = self.position(name) else {
-            return no_account(NoAccountReason::PinnedMissing);
+            return no_credential(NoCredentialReason::PinnedMissing);
         };
         if let Some(unusable) = self.input.candidates[index].unusable {
-            return no_account(NoAccountReason::PinnedUnusable(unusable));
+            return no_credential(NoCredentialReason::PinnedUnusable(unusable));
         }
         let moved = self
             .input
@@ -273,7 +277,7 @@ impl<'a> Pool<'a> {
         Decision::Use {
             index,
             switch: moved.then_some(SwitchReason::Selected),
-            exhausted: self.tier(index) == AccountTier::Spent,
+            exhausted: self.tier(index) == CredentialTier::Spent,
         }
     }
 
@@ -289,7 +293,7 @@ impl<'a> Pool<'a> {
                 let open: Vec<usize> = eligible
                     .iter()
                     .copied()
-                    .filter(|index| self.tier(*index) != AccountTier::Spent)
+                    .filter(|index| self.tier(*index) != CredentialTier::Spent)
                     .collect();
                 current
                     .filter(|index| open.contains(index))
@@ -299,7 +303,7 @@ impl<'a> Pool<'a> {
             Lineage::New { parent } => parent
                 .and_then(|name| self.position(name))
                 .filter(|index| {
-                    eligible.contains(index) && self.tier(*index) == AccountTier::Healthy
+                    eligible.contains(index) && self.tier(*index) == CredentialTier::Healthy
                 })
                 .or_else(|| self.cold_choice(&eligible, None)),
         };
@@ -309,7 +313,7 @@ impl<'a> Pool<'a> {
         }
     }
 
-    /// The best healthy account, else the best low one. The current account
+    /// The best healthy credential, else the best low one. The current credential
     /// stays when it is low among low ones, or within the pace margin.
     fn cold_choice(&self, eligible: &[usize], current: Option<usize>) -> Option<usize> {
         OPEN_TIERS.into_iter().find_map(|tier| {
@@ -317,13 +321,13 @@ impl<'a> Pool<'a> {
             let best = self.best(&group)?;
             let kept = current.filter(|current| {
                 group.contains(current)
-                    && (tier == AccountTier::Low || self.within_pace_margin(*current, best))
+                    && (tier == CredentialTier::Low || self.within_pace_margin(*current, best))
             });
             Some(kept.unwrap_or(best))
         })
     }
 
-    /// Every eligible account is spent: wait on the current one, else on the
+    /// Every eligible credential is spent: wait on the current one, else on the
     /// strategy's best.
     fn exhausted(&self, eligible: &[usize], current: Option<usize>) -> Decision {
         match current
@@ -331,7 +335,7 @@ impl<'a> Pool<'a> {
             .or_else(|| self.best(eligible))
         {
             Some(index) => self.chosen(index, current, true),
-            None => no_account(NoAccountReason::NothingUsable),
+            None => no_credential(NoCredentialReason::NothingUsable),
         }
     }
 
@@ -344,7 +348,7 @@ impl<'a> Pool<'a> {
         }
     }
 
-    /// A current account that is no longer in the pool counts as signed out.
+    /// A current credential that is no longer in the pool counts as signed out.
     fn leave_reason(&self, current: Option<usize>) -> SwitchReason {
         let Some(index) = current else {
             return SwitchReason::AuthFailed;
@@ -367,19 +371,19 @@ impl<'a> Pool<'a> {
         };
         let used_percent = used.round() as u8;
         match assessment.tier {
-            AccountTier::Spent => SwitchReason::Spent {
+            CredentialTier::Spent => SwitchReason::Spent {
                 window,
                 used_percent,
             },
-            AccountTier::Low => SwitchReason::Low {
+            CredentialTier::Low => SwitchReason::Low {
                 window,
                 used_percent,
             },
-            AccountTier::Healthy => SwitchReason::Rebalanced,
+            CredentialTier::Healthy => SwitchReason::Rebalanced,
         }
     }
 
-    /// Accounts of the lineage's billing kind. A metered lineage may move to
+    /// Credentials of the lineage's billing kind. A metered lineage may move to
     /// anything; a subscription one reaches a metered `fallback` only once
     /// every usable subscription is spent.
     fn eligible(&self) -> Vec<usize> {
@@ -398,7 +402,7 @@ impl<'a> Pool<'a> {
         let subscriptions_spent = self
             .usable_indices()
             .filter(|index| candidates[*index].billing.is_subscription())
-            .all(|index| self.tier(index) == AccountTier::Spent);
+            .all(|index| self.tier(index) == CredentialTier::Spent);
         self.usable_indices()
             .filter(|index| {
                 let candidate = &candidates[*index];
@@ -502,11 +506,11 @@ impl<'a> Pool<'a> {
         (0..self.input.candidates.len()).filter(|index| self.usable(*index))
     }
 
-    fn tier(&self, index: usize) -> AccountTier {
+    fn tier(&self, index: usize) -> CredentialTier {
         self.assessments[index].tier
     }
 
-    fn of_tier(&self, group: &[usize], tier: AccountTier) -> Vec<usize> {
+    fn of_tier(&self, group: &[usize], tier: CredentialTier) -> Vec<usize> {
         group
             .iter()
             .copied()
@@ -520,7 +524,7 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
-    use crate::accounts::quota::{CONFIG_FIVE_HOUR, CONFIG_MONTHLY, CONFIG_WEEKLY};
+    use crate::credentials::quota::{CONFIG_FIVE_HOUR, CONFIG_MONTHLY, CONFIG_WEEKLY};
 
     const NOW_MS: u64 = 1_800_000_000_000;
     const HOUR_MS: u64 = 60 * 60 * 1000;
@@ -548,7 +552,7 @@ mod tests {
     const WATCH_WEEKLY: &[&str] = &[CONFIG_WEEKLY];
     const WATCH_NAMED: &[&str] = &[CONFIG_FIVE_HOUR, CONFIG_WEEKLY, CONFIG_MONTHLY];
 
-    struct Account {
+    struct Credential {
         name: &'static str,
         billing: Billing,
         fallback: bool,
@@ -557,7 +561,7 @@ mod tests {
         blocked_until: Option<u64>,
     }
 
-    impl Account {
+    impl Credential {
         fn with(mut self, window: QuotaWindow) -> Self {
             self.windows.push(window);
             self
@@ -590,8 +594,8 @@ mod tests {
         }
     }
 
-    fn account(name: &'static str, billing: Billing) -> Account {
-        Account {
+    fn credential(name: &'static str, billing: Billing) -> Credential {
+        Credential {
             name,
             billing,
             fallback: false,
@@ -601,12 +605,12 @@ mod tests {
         }
     }
 
-    fn sub(name: &'static str) -> Account {
-        account(name, Billing::Subscription)
+    fn sub(name: &'static str) -> Credential {
+        credential(name, Billing::Subscription)
     }
 
-    fn metered(name: &'static str) -> Account {
-        account(name, Billing::Api)
+    fn metered(name: &'static str) -> Credential {
+        credential(name, Billing::Api)
     }
 
     /// A five-hour window `hours_left` before its reset, so its elapsed share
@@ -670,12 +674,12 @@ mod tests {
     }
 
     fn run(
-        accounts: &[Account],
+        credentials: &[Credential],
         selection: Selection,
         strategy: Strategy,
         lineage: Lineage,
     ) -> Decision {
-        let candidates: Vec<Candidate> = accounts.iter().map(Account::candidate).collect();
+        let candidates: Vec<Candidate> = credentials.iter().map(Credential::candidate).collect();
         decide(&input(&candidates, selection, strategy, lineage))
     }
 
@@ -709,33 +713,39 @@ mod tests {
         })
     }
 
-    #[test_case(vec![], None, None, SONNET, (AccountTier::Healthy, None, None) ; "unknown_is_healthy")]
-    #[test_case(vec![five_hour(50.0)], None, None, SONNET, (AccountTier::Healthy, Some(50.0), Some(WindowKind::FiveHour)) ; "half_used_is_healthy")]
-    #[test_case(vec![five_hour(80.0)], None, None, SONNET, (AccountTier::Healthy, Some(20.0), Some(WindowKind::FiveHour)) ; "at_prefer_below_is_healthy")]
-    #[test_case(vec![five_hour(85.0)], None, None, SONNET, (AccountTier::Low, Some(15.0), Some(WindowKind::FiveHour)) ; "under_prefer_below_is_low")]
-    #[test_case(vec![five_hour(95.0)], None, None, SONNET, (AccountTier::Low, Some(5.0), Some(WindowKind::FiveHour)) ; "at_switch_below_is_low")]
-    #[test_case(vec![five_hour(97.0)], None, None, SONNET, (AccountTier::Spent, Some(3.0), Some(WindowKind::FiveHour)) ; "under_switch_below_is_spent")]
-    #[test_case(vec![five_hour(30.0), weekly(90.0)], None, None, SONNET, (AccountTier::Low, Some(10.0), Some(WindowKind::Weekly)) ; "tightest_window_decides")]
-    #[test_case(vec![], Some(BLOCKED_UNTIL), None, SONNET, (AccountTier::Spent, None, None) ; "blocked_is_spent")]
-    #[test_case(vec![], Some(NOW_MS), None, SONNET, (AccountTier::Healthy, None, None) ; "lifted_block_is_healthy")]
-    #[test_case(vec![refilled(99.0)], None, None, SONNET, (AccountTier::Healthy, Some(100.0), Some(WindowKind::FiveHour)) ; "reset_window_is_full")]
-    #[test_case(vec![opus_weekly(99.0)], None, None, SONNET, (AccountTier::Healthy, None, None) ; "scoped_window_skips_other_models")]
-    #[test_case(vec![opus_weekly(99.0)], None, None, OPUS, (AccountTier::Spent, Some(1.0), Some(WindowKind::WeeklyScoped(OPUS_SCOPE.to_owned()))) ; "scoped_window_limits_its_model")]
-    #[test_case(vec![weekly(99.0)], None, Some(WATCH_FIVE_HOUR), SONNET, (AccountTier::Healthy, None, None) ; "unwatched_window_is_ignored")]
-    #[test_case(vec![opus_weekly(99.0)], None, Some(WATCH_WEEKLY), OPUS, (AccountTier::Spent, Some(1.0), Some(WindowKind::WeeklyScoped(OPUS_SCOPE.to_owned()))) ; "scoped_window_answers_to_weekly")]
-    #[test_case(vec![other(99.0)], None, None, SONNET, (AccountTier::Spent, Some(1.0), Some(WindowKind::Other(OTHER_WINDOW.to_owned()))) ; "other_window_counts_when_watching_all")]
-    #[test_case(vec![other(99.0)], None, Some(WATCH_NAMED), SONNET, (AccountTier::Healthy, None, None) ; "other_window_skipped_when_watching_names")]
-    fn assess_places_accounts_in_tiers(
+    #[test_case(vec![], None, None, SONNET, (CredentialTier::Healthy, None, None) ; "unknown_is_healthy")]
+    #[test_case(vec![five_hour(50.0)], None, None, SONNET, (CredentialTier::Healthy, Some(50.0), Some(WindowKind::FiveHour)) ; "half_used_is_healthy")]
+    #[test_case(vec![five_hour(80.0)], None, None, SONNET, (CredentialTier::Healthy, Some(20.0), Some(WindowKind::FiveHour)) ; "at_prefer_below_is_healthy")]
+    #[test_case(vec![five_hour(85.0)], None, None, SONNET, (CredentialTier::Low, Some(15.0), Some(WindowKind::FiveHour)) ; "under_prefer_below_is_low")]
+    #[test_case(vec![five_hour(95.0)], None, None, SONNET, (CredentialTier::Low, Some(5.0), Some(WindowKind::FiveHour)) ; "at_switch_below_is_low")]
+    #[test_case(vec![five_hour(97.0)], None, None, SONNET, (CredentialTier::Spent, Some(3.0), Some(WindowKind::FiveHour)) ; "under_switch_below_is_spent")]
+    #[test_case(vec![five_hour(30.0), weekly(90.0)], None, None, SONNET, (CredentialTier::Low, Some(10.0), Some(WindowKind::Weekly)) ; "tightest_window_decides")]
+    #[test_case(vec![], Some(BLOCKED_UNTIL), None, SONNET, (CredentialTier::Spent, None, None) ; "blocked_is_spent")]
+    #[test_case(vec![], Some(NOW_MS), None, SONNET, (CredentialTier::Healthy, None, None) ; "lifted_block_is_healthy")]
+    #[test_case(vec![refilled(99.0)], None, None, SONNET, (CredentialTier::Healthy, Some(100.0), Some(WindowKind::FiveHour)) ; "reset_window_is_full")]
+    #[test_case(vec![opus_weekly(99.0)], None, None, SONNET, (CredentialTier::Healthy, None, None) ; "scoped_window_skips_other_models")]
+    #[test_case(vec![opus_weekly(99.0)], None, None, OPUS, (CredentialTier::Spent, Some(1.0), Some(WindowKind::WeeklyScoped(OPUS_SCOPE.to_owned()))) ; "scoped_window_limits_its_model")]
+    #[test_case(vec![weekly(99.0)], None, Some(WATCH_FIVE_HOUR), SONNET, (CredentialTier::Healthy, None, None) ; "unwatched_window_is_ignored")]
+    #[test_case(vec![opus_weekly(99.0)], None, Some(WATCH_WEEKLY), OPUS, (CredentialTier::Spent, Some(1.0), Some(WindowKind::WeeklyScoped(OPUS_SCOPE.to_owned()))) ; "scoped_window_answers_to_weekly")]
+    #[test_case(vec![other(99.0)], None, None, SONNET, (CredentialTier::Spent, Some(1.0), Some(WindowKind::Other(OTHER_WINDOW.to_owned()))) ; "other_window_counts_when_watching_all")]
+    #[test_case(vec![other(99.0)], None, Some(WATCH_NAMED), SONNET, (CredentialTier::Healthy, None, None) ; "other_window_skipped_when_watching_names")]
+    fn assess_places_credentials_in_tiers(
         windows: Vec<QuotaWindow>,
         blocked_until: Option<u64>,
         watched: Option<&[&str]>,
         model_id: &str,
-        expected: (AccountTier, Option<f32>, Option<WindowKind>),
+        expected: (CredentialTier, Option<f32>, Option<WindowKind>),
     ) {
-        let mut account = sub(PRIMARY);
-        account.windows = windows;
-        account.blocked_until = blocked_until;
-        let assessment = assess(&account.candidate(), THRESHOLDS, watched, model_id, NOW_MS);
+        let mut credential = sub(PRIMARY);
+        credential.windows = windows;
+        credential.blocked_until = blocked_until;
+        let assessment = assess(
+            &credential.candidate(),
+            THRESHOLDS,
+            watched,
+            model_id,
+            NOW_MS,
+        );
         assert_eq!(
             (assessment.tier, assessment.left, assessment.tightest),
             expected
@@ -744,27 +754,27 @@ mod tests {
 
     #[test]
     fn assess_reports_the_tightest_share_used() {
-        let account = sub(PRIMARY).with(five_hour(30.0)).with(weekly(85.0));
-        let assessment = assess(&account.candidate(), THRESHOLDS, None, SONNET, NOW_MS);
+        let credential = sub(PRIMARY).with(five_hour(30.0)).with(weekly(85.0));
+        let assessment = assess(&credential.candidate(), THRESHOLDS, None, SONNET, NOW_MS);
         assert_eq!(assessment.used, Some(85.0));
     }
 
-    #[test_case(vec![sub(PRIMARY).with(five_hour(85.0)), sub(SECONDARY)], Lineage::Warm { current: PRIMARY }, chose(0, None) ; "warm_stays_on_a_low_account")]
-    #[test_case(vec![sub(PRIMARY).with(five_hour(97.0)), sub(SECONDARY)], Lineage::Warm { current: PRIMARY }, chose(1, spent(97)) ; "warm_leaves_a_spent_account")]
-    #[test_case(vec![sub(PRIMARY).blocked(), sub(SECONDARY)], Lineage::Warm { current: PRIMARY }, chose(1, Some(SwitchReason::RateLimited { until_ms: Some(BLOCKED_UNTIL) })) ; "warm_leaves_a_blocked_account")]
-    #[test_case(vec![sub(PRIMARY).unusable(Unusable::SignedOut), sub(SECONDARY)], Lineage::Warm { current: PRIMARY }, chose(1, Some(SwitchReason::AuthFailed)) ; "warm_leaves_a_signed_out_account")]
+    #[test_case(vec![sub(PRIMARY).with(five_hour(85.0)), sub(SECONDARY)], Lineage::Warm { current: PRIMARY }, chose(0, None) ; "warm_stays_on_a_low_credential")]
+    #[test_case(vec![sub(PRIMARY).with(five_hour(97.0)), sub(SECONDARY)], Lineage::Warm { current: PRIMARY }, chose(1, spent(97)) ; "warm_leaves_a_spent_credential")]
+    #[test_case(vec![sub(PRIMARY).blocked(), sub(SECONDARY)], Lineage::Warm { current: PRIMARY }, chose(1, Some(SwitchReason::RateLimited { until_ms: Some(BLOCKED_UNTIL) })) ; "warm_leaves_a_blocked_credential")]
+    #[test_case(vec![sub(PRIMARY).unusable(Unusable::SignedOut), sub(SECONDARY)], Lineage::Warm { current: PRIMARY }, chose(1, Some(SwitchReason::AuthFailed)) ; "warm_leaves_a_signed_out_credential")]
     #[test_case(vec![sub(PRIMARY).unusable(Unusable::ModelUnsupported), sub(SECONDARY)], Lineage::Warm { current: PRIMARY }, chose(1, Some(SwitchReason::ModelUnsupported)) ; "warm_leaves_an_unsupported_model")]
-    #[test_case(vec![sub(PRIMARY).unusable(Unusable::LendOnly), sub(SECONDARY)], Lineage::Warm { current: PRIMARY }, chose(1, Some(SwitchReason::Selected)) ; "warm_leaves_a_lend_only_account")]
+    #[test_case(vec![sub(PRIMARY).unusable(Unusable::LendOnly), sub(SECONDARY)], Lineage::Warm { current: PRIMARY }, chose(1, Some(SwitchReason::Selected)) ; "warm_leaves_a_lend_only_credential")]
     #[test_case(vec![sub(PRIMARY).unusable(Unusable::LendOnly), sub(SECONDARY)], Lineage::New { parent: None }, chose(1, None) ; "new_lineage_skips_a_lend_only_primary")]
-    #[test_case(vec![sub(PRIMARY).with(five_hour(97.0)), sub(SECONDARY).unusable(Unusable::LendOnly)], Lineage::Warm { current: PRIMARY }, waits(0, None) ; "a_spent_account_never_fails_over_to_a_lend_only_one")]
-    #[test_case(vec![sub(PRIMARY).unusable(Unusable::LendOnly), sub(SECONDARY).unusable(Unusable::LendOnly)], Lineage::New { parent: None }, Decision::NoAccount { reason: NoAccountReason::NothingUsable } ; "every_account_lend_only")]
-    #[test_case(vec![sub(PRIMARY), sub(SECONDARY)], Lineage::Warm { current: MISSING }, chose(0, Some(SwitchReason::AuthFailed)) ; "warm_leaves_a_removed_account")]
-    #[test_case(vec![sub(PRIMARY).with(five_hour(97.0)), sub(SECONDARY).with(five_hour(85.0)), sub(SPARE)], Lineage::Warm { current: PRIMARY }, chose(1, spent(97)) ; "warm_takes_the_first_open_account")]
+    #[test_case(vec![sub(PRIMARY).with(five_hour(97.0)), sub(SECONDARY).unusable(Unusable::LendOnly)], Lineage::Warm { current: PRIMARY }, waits(0, None) ; "a_spent_credential_never_fails_over_to_a_lend_only_one")]
+    #[test_case(vec![sub(PRIMARY).unusable(Unusable::LendOnly), sub(SECONDARY).unusable(Unusable::LendOnly)], Lineage::New { parent: None }, Decision::NoCredential { reason: NoCredentialReason::NothingUsable } ; "every_credential_lend_only")]
+    #[test_case(vec![sub(PRIMARY), sub(SECONDARY)], Lineage::Warm { current: MISSING }, chose(0, Some(SwitchReason::AuthFailed)) ; "warm_leaves_a_removed_credential")]
+    #[test_case(vec![sub(PRIMARY).with(five_hour(97.0)), sub(SECONDARY).with(five_hour(85.0)), sub(SPARE)], Lineage::Warm { current: PRIMARY }, chose(1, spent(97)) ; "warm_takes_the_first_open_credential")]
     #[test_case(vec![sub(PRIMARY).with(refilled(99.0)), sub(SECONDARY)], Lineage::Warm { current: SECONDARY }, chose(1, None) ; "warm_stays_off_the_primary_after_its_reset")]
     #[test_case(vec![sub(PRIMARY), sub(SECONDARY)], Lineage::Cold { current: PRIMARY }, chose(0, None) ; "cold_stays_on_the_primary")]
-    #[test_case(vec![sub(PRIMARY).with(five_hour(85.0)), sub(SECONDARY)], Lineage::Cold { current: PRIMARY }, chose(1, low(85)) ; "cold_leaves_a_low_account")]
+    #[test_case(vec![sub(PRIMARY).with(five_hour(85.0)), sub(SECONDARY)], Lineage::Cold { current: PRIMARY }, chose(1, low(85)) ; "cold_leaves_a_low_credential")]
     #[test_case(vec![sub(PRIMARY).with(five_hour(85.0)), sub(SECONDARY).with(five_hour(90.0))], Lineage::Cold { current: SECONDARY }, chose(1, None) ; "cold_keeps_low_when_all_are_low")]
-    #[test_case(vec![sub(PRIMARY).with(five_hour(97.0)), sub(SECONDARY).with(five_hour(90.0))], Lineage::Cold { current: PRIMARY }, chose(1, spent(97)) ; "cold_spent_takes_a_low_account")]
+    #[test_case(vec![sub(PRIMARY).with(five_hour(97.0)), sub(SECONDARY).with(five_hour(90.0))], Lineage::Cold { current: PRIMARY }, chose(1, spent(97)) ; "cold_spent_takes_a_low_credential")]
     #[test_case(vec![sub(PRIMARY).with(refilled(99.0)), sub(SECONDARY)], Lineage::Cold { current: SECONDARY }, chose(0, Some(SwitchReason::Rebalanced)) ; "cold_returns_to_the_primary_after_its_reset")]
     #[test_case(vec![sub(PRIMARY), sub(SECONDARY)], Lineage::New { parent: None }, chose(0, None) ; "new_lineage_takes_the_primary")]
     #[test_case(vec![sub(PRIMARY), sub(SECONDARY)], Lineage::New { parent: Some(SECONDARY) }, chose(1, None) ; "child_inherits_a_healthy_parent")]
@@ -776,28 +786,36 @@ mod tests {
     #[test_case(vec![sub(PRIMARY), metered(METERED).fallback()], Lineage::Cold { current: METERED }, chose(0, Some(SwitchReason::Rebalanced)) ; "metered_lineage_returns_to_a_subscription_when_cold")]
     #[test_case(vec![sub(PRIMARY).with(five_hour(97.0)), sub(SECONDARY).with(five_hour(99.0))], Lineage::Warm { current: SECONDARY }, waits(1, None) ; "warm_all_spent_stays_and_waits")]
     #[test_case(vec![sub(PRIMARY).with(five_hour(97.0)), sub(SECONDARY).with(five_hour(99.0))], Lineage::Cold { current: SECONDARY }, waits(1, None) ; "cold_all_spent_stays_and_waits")]
-    #[test_case(vec![sub(PRIMARY).with(five_hour(97.0)), sub(SECONDARY).with(five_hour(99.0))], Lineage::New { parent: None }, waits(0, None) ; "new_lineage_waits_on_the_first_spent_account")]
-    #[test_case(vec![sub(PRIMARY).unusable(Unusable::SignedOut), sub(SECONDARY).with(five_hour(99.0))], Lineage::Warm { current: PRIMARY }, waits(1, Some(SwitchReason::AuthFailed)) ; "signed_out_moves_to_a_spent_account")]
-    #[test_case(vec![sub(PRIMARY).unusable(Unusable::AuthFailed)], Lineage::Warm { current: PRIMARY }, Decision::NoAccount { reason: NoAccountReason::NothingUsable } ; "nothing_usable")]
-    #[test_case(vec![], Lineage::New { parent: None }, Decision::NoAccount { reason: NoAccountReason::Empty } ; "no_accounts")]
-    fn auto_ordered_decides(accounts: Vec<Account>, lineage: Lineage<'static>, expected: Decision) {
+    #[test_case(vec![sub(PRIMARY).with(five_hour(97.0)), sub(SECONDARY).with(five_hour(99.0))], Lineage::New { parent: None }, waits(0, None) ; "new_lineage_waits_on_the_first_spent_credential")]
+    #[test_case(vec![sub(PRIMARY).unusable(Unusable::SignedOut), sub(SECONDARY).with(five_hour(99.0))], Lineage::Warm { current: PRIMARY }, waits(1, Some(SwitchReason::AuthFailed)) ; "signed_out_moves_to_a_spent_credential")]
+    #[test_case(vec![sub(PRIMARY).unusable(Unusable::AuthFailed)], Lineage::Warm { current: PRIMARY }, Decision::NoCredential { reason: NoCredentialReason::NothingUsable } ; "nothing_usable")]
+    #[test_case(vec![], Lineage::New { parent: None }, Decision::NoCredential { reason: NoCredentialReason::Empty } ; "no_credentials")]
+    fn auto_ordered_decides(
+        credentials: Vec<Credential>,
+        lineage: Lineage<'static>,
+        expected: Decision,
+    ) {
         assert_eq!(
-            run(&accounts, Selection::Auto, Strategy::Ordered, lineage),
+            run(&credentials, Selection::Auto, Strategy::Ordered, lineage),
             expected
         );
     }
 
     #[test_case(vec![sub(PRIMARY).with(paced(10.0, 4)), sub(SECONDARY).with(paced(30.0, 1))], Lineage::New { parent: None }, chose(1, None) ; "most_slack_wins")]
-    #[test_case(vec![sub(PRIMARY).with(paced(10.0, 4)), sub(SECONDARY).with(paced(65.0, 1))], Lineage::Cold { current: PRIMARY }, chose(0, None) ; "margin_keeps_the_current_account")]
+    #[test_case(vec![sub(PRIMARY).with(paced(10.0, 4)), sub(SECONDARY).with(paced(65.0, 1))], Lineage::Cold { current: PRIMARY }, chose(0, None) ; "margin_keeps_the_current_credential")]
     #[test_case(vec![sub(PRIMARY).with(paced(10.0, 4)), sub(SECONDARY).with(paced(30.0, 1))], Lineage::Cold { current: PRIMARY }, chose(1, Some(SwitchReason::Rebalanced)) ; "beyond_the_margin_rebalances")]
     #[test_case(vec![sub(PRIMARY).with(paced(0.0, 5)), sub(SECONDARY).with(paced(80.0, 1))], Lineage::New { parent: None }, chose(1, None) ; "tie_goes_to_the_earliest_reset")]
     #[test_case(vec![sub(PRIMARY), sub(SECONDARY)], Lineage::New { parent: None }, chose(0, None) ; "full_tie_goes_to_priority")]
     #[test_case(vec![sub(PRIMARY).with(paced(10.0, 4)), sub(SECONDARY).with(paced(30.0, 1))], Lineage::Warm { current: PRIMARY }, chose(0, None) ; "warm_ignores_slack")]
     #[test_case(vec![sub(PRIMARY).with(paced(97.0, 4)), sub(SECONDARY).with(paced(10.0, 4)), sub(SPARE).with(paced(30.0, 1))], Lineage::Warm { current: PRIMARY }, chose(2, spent(97)) ; "warm_spent_takes_the_most_slack")]
     #[test_case(vec![sub(PRIMARY).with(paced(90.0, 1)), sub(SECONDARY).with(weekly(81.0))], Lineage::Cold { current: PRIMARY }, chose(0, None) ; "cold_keeps_low_whatever_the_slack")]
-    fn auto_paced_decides(accounts: Vec<Account>, lineage: Lineage<'static>, expected: Decision) {
+    fn auto_paced_decides(
+        credentials: Vec<Credential>,
+        lineage: Lineage<'static>,
+        expected: Decision,
+    ) {
         assert_eq!(
-            run(&accounts, Selection::Auto, Strategy::Paced, lineage),
+            run(&credentials, Selection::Auto, Strategy::Paced, lineage),
             expected
         );
     }
@@ -805,14 +823,18 @@ mod tests {
     #[test_case(vec![sub(PRIMARY).with(weekly_in(10.0, 6)), sub(SECONDARY).with(weekly_in(70.0, 2))], Lineage::New { parent: None }, chose(1, None) ; "soonest_reset_wins")]
     #[test_case(vec![sub(PRIMARY).with(weekly_in(10.0, 6)), sub(SECONDARY).with(weekly_in(70.0, 2))], Lineage::Cold { current: PRIMARY }, chose(1, Some(SwitchReason::Rebalanced)) ; "cold_moves_to_a_sooner_reset")]
     #[test_case(vec![sub(PRIMARY).with(weekly_in(10.0, 6)), sub(SECONDARY).with(weekly_in(70.0, 2))], Lineage::Warm { current: PRIMARY }, chose(0, None) ; "warm_ignores_the_reset")]
-    #[test_case(vec![sub(PRIMARY).with(weekly_in(10.0, 6)), sub(SECONDARY).with(weekly_refilled(99.0))], Lineage::Cold { current: SECONDARY }, chose(0, Some(SwitchReason::Rebalanced)) ; "cold_moves_on_once_the_drained_account_resets")]
+    #[test_case(vec![sub(PRIMARY).with(weekly_in(10.0, 6)), sub(SECONDARY).with(weekly_refilled(99.0))], Lineage::Cold { current: SECONDARY }, chose(0, Some(SwitchReason::Rebalanced)) ; "cold_moves_on_once_the_drained_credential_resets")]
     #[test_case(vec![sub(PRIMARY), sub(SECONDARY).with(weekly_in(50.0, 6))], Lineage::New { parent: None }, chose(1, None) ; "unknown_reset_sorts_last")]
     #[test_case(vec![sub(PRIMARY).with(weekly_in(10.0, 3)), sub(SECONDARY).with(weekly_in(60.0, 3))], Lineage::New { parent: None }, chose(0, None) ; "tie_goes_to_priority")]
     #[test_case(vec![sub(PRIMARY).with(weekly_in(85.0, 1)), sub(SECONDARY).with(weekly_in(10.0, 6))], Lineage::Cold { current: PRIMARY }, chose(1, Some(SwitchReason::Low { window: WindowKind::Weekly, used_percent: 85 })) ; "cold_leaves_a_low_account_for_a_healthy_one")]
     #[test_case(vec![sub(PRIMARY).with(weekly_in(10.0, 2)).with(paced(50.0, 4)), sub(SECONDARY).with(weekly_in(10.0, 6)).with(paced(50.0, 1))], Lineage::New { parent: None }, chose(0, None) ; "five_hour_reset_does_not_decide")]
-    fn auto_drain_decides(accounts: Vec<Account>, lineage: Lineage<'static>, expected: Decision) {
+    fn auto_drain_decides(
+        credentials: Vec<Credential>,
+        lineage: Lineage<'static>,
+        expected: Decision,
+    ) {
         assert_eq!(
-            run(&accounts, Selection::Auto, Strategy::Drain, lineage),
+            run(&credentials, Selection::Auto, Strategy::Drain, lineage),
             expected
         );
     }
@@ -822,12 +844,12 @@ mod tests {
     #[test_case(Strategy::Drain, Some((1, false)) ; "drain_takes_the_sooner_reset")]
     #[test_case(Strategy::Ordered, Some((0, false)) ; "ordered_takes_the_first_in_order")]
     fn next_up_follows_the_strategy(strategy: Strategy, expected: Option<(usize, bool)>) {
-        let accounts = [
+        let credentials = [
             sub(PRIMARY).with(weekly_in(10.0, 6)),
             sub(SECONDARY).with(weekly_in(70.0, 2)),
             sub(SPARE),
         ];
-        let candidates: Vec<Candidate> = accounts.iter().map(Account::candidate).collect();
+        let candidates: Vec<Candidate> = credentials.iter().map(Credential::candidate).collect();
         let pinned = input(
             &candidates,
             Selection::Pinned(SPARE),
@@ -838,16 +860,16 @@ mod tests {
         assert_eq!(next_up(&pinned), expected);
     }
 
-    /// Once every account is spent, a new conversation still goes to one
+    /// Once every credential is spent, a new conversation still goes to one
     /// and waits for its reset, which the preview says rather than naming
     /// none.
     #[test]
-    fn next_up_names_a_spent_account_that_waits() {
-        let accounts = [
+    fn next_up_names_a_spent_credential_that_waits() {
+        let credentials = [
             sub(PRIMARY).with(five_hour(97.0)),
             sub(SECONDARY).with(five_hour(99.0)),
         ];
-        let candidates: Vec<Candidate> = accounts.iter().map(Account::candidate).collect();
+        let candidates: Vec<Candidate> = credentials.iter().map(Credential::candidate).collect();
 
         let next = next_up(&input(
             &candidates,
@@ -862,12 +884,12 @@ mod tests {
     #[test_case(Strategy::Drain ; "drain")]
     #[test_case(Strategy::Ordered ; "ordered")]
     #[test_case(Strategy::Paced ; "paced")]
-    fn next_up_never_names_a_lend_only_account(strategy: Strategy) {
-        let accounts = [
+    fn next_up_never_names_a_lend_only_credential(strategy: Strategy) {
+        let credentials = [
             sub(PRIMARY).unusable(Unusable::LendOnly),
             sub(SECONDARY).with(weekly_in(70.0, 2)),
         ];
-        let candidates: Vec<Candidate> = accounts.iter().map(Account::candidate).collect();
+        let candidates: Vec<Candidate> = credentials.iter().map(Credential::candidate).collect();
 
         let next = next_up(&input(
             &candidates,
@@ -883,9 +905,9 @@ mod tests {
     #[test_case(sub(PRIMARY).with(weekly_in(99.0, 2)), Lineage::Cold { current: PRIMARY }, chose(0, None) ; "cold_stays_at_one_percent")]
     #[test_case(sub(PRIMARY).with(weekly_in(100.0, 2)), Lineage::Warm { current: PRIMARY }, chose(0, None) ; "warm_stays_until_refused")]
     #[test_case(sub(PRIMARY).with(weekly_in(100.0, 2)).blocked(), Lineage::Warm { current: PRIMARY }, chose(1, Some(SwitchReason::RateLimited { until_ms: Some(BLOCKED_UNTIL) })) ; "refusal_moves_on")]
-    fn full_drain_decides(drained: Account, lineage: Lineage<'static>, expected: Decision) {
-        let accounts = [drained, sub(SECONDARY).with(weekly_in(0.0, 6))];
-        let candidates: Vec<Candidate> = accounts.iter().map(Account::candidate).collect();
+    fn full_drain_decides(drained: Credential, lineage: Lineage<'static>, expected: Decision) {
+        let credentials = [drained, sub(SECONDARY).with(weekly_in(0.0, 6))];
+        let candidates: Vec<Candidate> = credentials.iter().map(Credential::candidate).collect();
         let input = PolicyInput {
             thresholds: FULL_DRAIN,
             ..input(&candidates, Selection::Auto, Strategy::Drain, lineage)
@@ -893,23 +915,23 @@ mod tests {
         assert_eq!(decide(&input), expected);
     }
 
-    #[test_case(vec![sub(PRIMARY), sub(SECONDARY)], SECONDARY, Lineage::Warm { current: SECONDARY }, chose(1, None) ; "pinned_account_serves")]
+    #[test_case(vec![sub(PRIMARY), sub(SECONDARY)], SECONDARY, Lineage::Warm { current: SECONDARY }, chose(1, None) ; "pinned_credential_serves")]
     #[test_case(vec![sub(PRIMARY), sub(SECONDARY)], SECONDARY, Lineage::Warm { current: PRIMARY }, chose(1, Some(SwitchReason::Selected)) ; "pinning_moves_the_lineage")]
     #[test_case(vec![sub(PRIMARY), sub(SECONDARY)], SECONDARY, Lineage::New { parent: Some(PRIMARY) }, chose(1, None) ; "new_lineage_is_not_a_move")]
-    #[test_case(vec![sub(PRIMARY), sub(SECONDARY).with(five_hour(99.0))], SECONDARY, Lineage::Warm { current: SECONDARY }, waits(1, None) ; "spent_pinned_account_waits")]
+    #[test_case(vec![sub(PRIMARY), sub(SECONDARY).with(five_hour(99.0))], SECONDARY, Lineage::Warm { current: SECONDARY }, waits(1, None) ; "spent_pinned_credential_waits")]
     #[test_case(vec![sub(PRIMARY).with(five_hour(97.0)), metered(METERED)], METERED, Lineage::Warm { current: PRIMARY }, chose(1, Some(SwitchReason::Selected)) ; "pinned_metered_ignores_fallback")]
-    #[test_case(vec![sub(PRIMARY)], MISSING, Lineage::Warm { current: PRIMARY }, Decision::NoAccount { reason: NoAccountReason::PinnedMissing } ; "pinned_account_missing")]
-    #[test_case(vec![sub(PRIMARY), sub(SECONDARY).unusable(Unusable::SignedOut)], SECONDARY, Lineage::Warm { current: PRIMARY }, Decision::NoAccount { reason: NoAccountReason::PinnedUnusable(Unusable::SignedOut) } ; "pinned_account_signed_out")]
-    #[test_case(vec![sub(PRIMARY), sub(SECONDARY).unusable(Unusable::LendOnly)], SECONDARY, Lineage::New { parent: None }, Decision::NoAccount { reason: NoAccountReason::PinnedUnusable(Unusable::LendOnly) } ; "pinned_account_lend_only")]
+    #[test_case(vec![sub(PRIMARY)], MISSING, Lineage::Warm { current: PRIMARY }, Decision::NoCredential { reason: NoCredentialReason::PinnedMissing } ; "pinned_credential_missing")]
+    #[test_case(vec![sub(PRIMARY), sub(SECONDARY).unusable(Unusable::SignedOut)], SECONDARY, Lineage::Warm { current: PRIMARY }, Decision::NoCredential { reason: NoCredentialReason::PinnedUnusable(Unusable::SignedOut) } ; "pinned_credential_signed_out")]
+    #[test_case(vec![sub(PRIMARY), sub(SECONDARY).unusable(Unusable::LendOnly)], SECONDARY, Lineage::New { parent: None }, Decision::NoCredential { reason: NoCredentialReason::PinnedUnusable(Unusable::LendOnly) } ; "pinned_credential_lend_only")]
     fn pinned_decides(
-        accounts: Vec<Account>,
+        credentials: Vec<Credential>,
         pinned: &'static str,
         lineage: Lineage<'static>,
         expected: Decision,
     ) {
         assert_eq!(
             run(
-                &accounts,
+                &credentials,
                 Selection::Pinned(pinned),
                 Strategy::Ordered,
                 lineage
@@ -921,13 +943,13 @@ mod tests {
     #[test_case(vec![sub(PRIMARY).with(five_hour(97.0)), sub(SECONDARY).with(five_hour(85.0)), sub(SPARE).with(five_hour(99.0)), metered(METERED), sub(RETIRED).unusable(Unusable::SignedOut)], Strategy::Ordered, vec![3, 1, 2] ; "ordered_by_tier_then_priority")]
     #[test_case(vec![sub(PRIMARY).with(five_hour(97.0)), sub(SECONDARY).with(paced(10.0, 4)), sub(SPARE).with(paced(30.0, 1)), metered(METERED)], Strategy::Paced, vec![2, 1, 3] ; "paced_by_tier_then_slack")]
     #[test_case(vec![sub(PRIMARY).with(five_hour(97.0)), sub(SECONDARY).with(weekly_in(10.0, 6)), sub(SPARE).with(weekly_in(30.0, 2)), metered(METERED)], Strategy::Drain, vec![2, 1, 3] ; "drain_by_tier_then_reset")]
-    #[test_case(vec![sub(PRIMARY).with(five_hour(97.0)), sub(SECONDARY).unusable(Unusable::LendOnly), sub(SPARE)], Strategy::Ordered, vec![2] ; "a_lend_only_account_is_never_offered")]
+    #[test_case(vec![sub(PRIMARY).with(five_hour(97.0)), sub(SECONDARY).unusable(Unusable::LendOnly), sub(SPARE)], Strategy::Ordered, vec![2] ; "a_lend_only_credential_is_never_offered")]
     fn alternatives_rank_the_rest(
-        accounts: Vec<Account>,
+        credentials: Vec<Credential>,
         strategy: Strategy,
         expected: Vec<usize>,
     ) {
-        let candidates: Vec<Candidate> = accounts.iter().map(Account::candidate).collect();
+        let candidates: Vec<Candidate> = credentials.iter().map(Credential::candidate).collect();
         let lineage = Lineage::Warm { current: PRIMARY };
         assert_eq!(
             alternatives(&input(&candidates, Selection::Auto, strategy, lineage), 0),

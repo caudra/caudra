@@ -7,7 +7,7 @@ use arc_swap::ArcSwapOption;
 
 use caudra_config::ClockFormat;
 use caudra_grab::grab_scope;
-use caudra_providers::accounts::AccountStatus;
+use caudra_providers::credentials::CredentialStatus;
 use caudra_providers::{
     AgentError, Billing, Model, ModelSpend, NOT_BILLED_MARK, ProviderUsage, TokenUsage, add_cost,
     format_hit_rate, format_tokens, model_cost,
@@ -248,7 +248,7 @@ pub struct UsageModalContext<'a> {
     pub lifetime: Option<&'a LifetimeUsage>,
     /// Every account of the model's provider, the one requests go to first.
     /// Listed only once there are two.
-    pub accounts: &'a [AccountStatus],
+    pub accounts: &'a [CredentialStatus],
     /// Cache-warming episodes for the scope on screen. `None` until read, or
     /// when the table could not be.
     pub warming: Option<&'a WarmingSummary>,
@@ -1634,7 +1634,7 @@ fn quota_lines(
 
 /// Where each account stands as of its latest reading, which the quota above
 /// covers for one of them only.
-fn account_lines(accounts: &[AccountStatus], theme: &crate::theme::Theme) -> Content {
+fn account_lines(accounts: &[CredentialStatus], theme: &crate::theme::Theme) -> Content {
     let now_ms = u64::try_from(Timestamp::now().as_millisecond()).unwrap_or_default();
     let fg = Style::new().fg(theme.foreground);
     let width = accounts

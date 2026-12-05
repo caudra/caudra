@@ -8,7 +8,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use caudra_automation::snapshot::AutomationEvent;
-use caudra_providers::accounts::{AccountExhaustion, AccountSwitch, Reroute, RoutedAccount};
+use caudra_providers::credentials::{
+    CredentialExhaustion, CredentialSwitch, Reroute, RoutedCredential,
+};
 use caudra_providers::images::ImageCost;
 use caudra_providers::{
     AgentError, AutomationEventOrigin, AutopilotOrigin, Billing, ContentBlock, DocumentSource,
@@ -3809,13 +3811,13 @@ pub enum AgentEvent {
     /// request, whenever it moves, and whenever a response changes what is
     /// left of its quota.
     AccountRouted {
-        account: RoutedAccount,
+        account: RoutedCredential,
         #[serde(skip_serializing_if = "Option::is_none")]
-        switch: Option<AccountSwitch>,
+        switch: Option<CredentialSwitch>,
     },
     /// The conversation's account ran out and no other took over, so the user
     /// may choose one instead of waiting.
-    AccountExhausted(Box<AccountExhaustion>),
+    AccountExhausted(Box<CredentialExhaustion>),
     /// The model or level the user picked while the conversation ran is what
     /// its requests now carry. `thinking` is snapped to `model`, and `None`
     /// when it cannot reason.

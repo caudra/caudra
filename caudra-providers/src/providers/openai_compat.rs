@@ -1197,7 +1197,7 @@ data: [DONE]\n";
                     ProviderEvent::ThinkingBoundary => {}
                     ProviderEvent::ToolAliases { .. }
                     | ProviderEvent::ToolInputReady { .. }
-                    | ProviderEvent::AccountRouted { .. } => {}
+                    | ProviderEvent::CredentialRouted { .. } => {}
                 }
             }
             assert_eq!(thinking, vec!["Let me think", "..."]);

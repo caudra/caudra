@@ -122,8 +122,8 @@ use caudra_agent::{
     ToolOutput,
 };
 use caudra_config::{FeatureMode, InboundPolicy};
-use caudra_providers::accounts::Reroute;
 use caudra_providers::copilot_auth::CopilotIdentity;
+use caudra_providers::credentials::Reroute;
 use caudra_providers::model_registry::Binding;
 use caudra_providers::{
     AutomationEventOrigin, COUNT_SUFFIXES, HistoryItem, ItemId, ModelPurpose, PeerMessageOrigin,

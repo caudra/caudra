@@ -23,7 +23,7 @@ use caudra_config::browser::FilterList;
 use caudra_config::connect::{LOCATION_CHOICES, LocationChoice};
 use caudra_config::files::{self, ConfigFile};
 use caudra_config::{Feature, FeatureFlags, LinkService, is_disableable_tool, valid_tool_names};
-use caudra_providers::accounts::parse_account_override;
+use caudra_providers::credentials::parse_credential_override;
 use caudra_serve::{BUILD_PORT, LOCALHOST, NodeLabel};
 use caudra_storage::credentials::{CredentialName, CredentialSelection};
 use caudra_storage::id::{AgentId, CommissionId, MailTokenId, SubscriptionId};
@@ -149,7 +149,7 @@ pub struct Cli {
     #[arg(
         long = "account",
         value_name = "PROVIDER:NAME",
-        value_parser = parse_account_override,
+        value_parser = parse_credential_override,
         global = true
     )]
     pub accounts: Vec<(String, CredentialSelection)>,

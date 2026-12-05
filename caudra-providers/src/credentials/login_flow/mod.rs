@@ -338,7 +338,7 @@ pub(crate) fn expiry(lifetime: Duration) -> (Instant, SystemTime) {
     (Instant::now() + lifetime, SystemTime::now() + lifetime)
 }
 
-/// A login completed but not stored yet; `accounts::save_login` stores it.
+/// A login completed but not stored yet; `credentials::save_login` stores it.
 #[derive(Debug)]
 pub struct FinishedLogin {
     pub credential: LoginCredential,

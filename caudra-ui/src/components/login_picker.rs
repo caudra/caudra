@@ -20,9 +20,9 @@ use caudra_config::providers::{
     custom_provider_slug,
 };
 use caudra_grab::grab_scope;
-use caudra_providers::accounts::{LoginCredential, save_login};
 use caudra_providers::catalog_providers;
 use caudra_providers::copilot_auth::{self, CopilotIdentity};
+use caudra_providers::credentials::{LoginCredential, save_login};
 use caudra_storage::StateDir;
 use caudra_storage::auth::{
     NameError, ProviderAuthKind, ProviderCredentials, load_decision_credentials,
