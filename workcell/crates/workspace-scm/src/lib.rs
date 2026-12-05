@@ -4037,6 +4037,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the sizes the budget counts, read beside the cat-file reads under test"
+    )]
     async fn individually_valid_commits_stop_at_the_aggregate_budget_before_body_load() {
         let fixture = fixture(true).await;
         let root = fixture._root.path();
