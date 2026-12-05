@@ -885,12 +885,16 @@ pub fn pull(repo: &Repo, runner: &dyn Runner, request: PullRequest) -> Result<Gi
 
 /// Switches to a branch. A remote branch switches to the local branch of its
 /// name, moved up to it first when the request asks, or to a new one
-/// tracking it.
+/// tracking it. Refuses a branch, or a local branch for a remote one, that git
+/// would read as an option, such as `-` for the branch checked out before.
 pub fn switch(
     repo: &Repo,
     runner: &dyn Runner,
     request: SwitchRequest,
 ) -> Result<GitOutput, OpsError> {
+    if !valid_branch_name(&request.branch) {
+        return Err(OpsError::InvalidBranch);
+    }
     if let Some(subject) = &request.refuse_dirty
         && pending(repo)?.tracked
     {
@@ -912,6 +916,12 @@ pub fn switch(
     }
     if !refs.has(RefKind::Remote, &request.branch) {
         return Err(OpsError::NoSuchBranch(request.branch));
+    }
+    if tracking
+        .as_deref()
+        .is_some_and(|local| !valid_branch_name(local))
+    {
+        return Err(OpsError::InvalidBranch);
     }
     let Some(local) = tracking.filter(|local| refs.has(RefKind::Branch, local)) else {
         return git(repo, runner, &args(&["switch", "--track", &request.branch]));
@@ -1279,6 +1289,9 @@ mod tests {
     const BRANCH: &str = "topic";
     const TAG: &str = "v1";
     const REMOTE_BRANCH: &str = "origin/topic";
+    /// A branch git takes for the branch checked out before.
+    const OPTION_BRANCH: &str = "-";
+    const REMOTE_OPTION_BRANCH: &str = "origin/-";
     const MAIN: &str = "main";
     const MERGED: &str = "merged";
     const ORIGIN_MAIN: &str = "origin/main";
@@ -1527,6 +1540,35 @@ mod tests {
         let error = operation(&repo, &runner).unwrap_err();
 
         assert_eq!(error.refusal(), refusal, "{error}");
+        assert!(runner.ran.borrow().is_empty(), "{RAN_GIT}");
+    }
+
+    /// `git switch -` goes back to the branch checked out before, whatever branch `-` names.
+    #[test_case(OPTION_BRANCH ; "a_local_branch")]
+    #[test_case(REMOTE_OPTION_BRANCH ; "a_remote_branch_whose_local_branch_reads_as_one")]
+    fn a_switch_to_a_branch_git_reads_as_an_option_never_runs_git(branch: &str) {
+        let (tmp, repo) = repository();
+        let head = run_git(tmp.path(), &["rev-parse", "HEAD"]);
+        run_git(tmp.path(), &["remote", "add", ORIGIN, REMOTE_URL]);
+        for name in [
+            format!("{BRANCH_REFS}{OPTION_BRANCH}"),
+            format!("{REMOTE_REFS}{REMOTE_OPTION_BRANCH}"),
+        ] {
+            run_git(tmp.path(), &["update-ref", &name, &head]);
+        }
+        let runner = Recording::default();
+        let request = SwitchRequest {
+            branch: branch.to_owned(),
+            refuse_dirty: None,
+            fast_forward: false,
+        };
+
+        let refused = switch(&repo, &runner, request);
+
+        assert!(
+            matches!(refused, Err(OpsError::InvalidBranch)),
+            "{refused:?}"
+        );
         assert!(runner.ran.borrow().is_empty(), "{RAN_GIT}");
     }
 
