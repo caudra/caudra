@@ -1,4 +1,4 @@
-import { readingAge } from "@/accounts/usage"
+import { LEND_ONLY, readingAge } from "@/accounts/usage"
 import type { HubAccountKind, HubReading, HubResource, Login, LoginChoice, LoginMethod, NodeOutcome, QuotaReading } from "@/hub-accounts/api"
 import { nodeRefusedMcp, unlendableText } from "@/mcp-servers/text"
 import type { ModelClass } from "@/models/api"
@@ -34,6 +34,11 @@ export const HUB_READING_STATES: Record<Exclude<HubReading["state"], "read" | "f
 }
 export const READING_NOW = "Reading…"
 export const NEVER_LENT = "Not lendable"
+/** What This hub's row in Manage nodes says of an account. */
+export const HUB_ACCOUNT_WORDS = {
+  review: { on: "Use on this hub", off: LEND_ONLY },
+  result: { on: "Used on this hub", off: LEND_ONLY },
+} as const
 export const NEVER_LENT_DETAIL = "This server lends a Copilot account only when its own GitHub sign-in got the token. This token came from gh, an environment variable, a paste, or an older sign-in. Sign in to GitHub again here to lend it."
 export const COPILOT_REVOKE_NOTE = "Revoking this token on GitHub signs out this server too, and every node it lends the account to."
 const COPILOT_PROVIDERS = new Set(["copilot", "copilot-enterprise"])

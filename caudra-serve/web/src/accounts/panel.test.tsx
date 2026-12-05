@@ -4,7 +4,7 @@ import { act } from "react"
 import { accountsPath, accountsRefreshPath } from "@/accounts/api"
 import { NODE_OFFLINE, NOT_MANAGED } from "@/accounts/fleet"
 import { PROVIDER } from "@/accounts/fixture"
-import { accountName, accountStates, NO_ACCOUNTS, NODE_NO_ACCOUNTS } from "@/accounts/usage"
+import { accountName, accountStates, LEND_ONLY, NO_ACCOUNTS, NODE_NO_ACCOUNTS } from "@/accounts/usage"
 import { nodeIdSchema, SELF_NODE } from "@/lib/node"
 import { NODES_PATH } from "@/nodes/api"
 import AccountsPanel from "#web/accounts/panel"
@@ -135,4 +135,16 @@ test("a hub account shows under the hub's name, and says when its hub cannot be 
   expect(dialog.textContent).toContain(accountName(lent))
   expect(dialog.textContent).toContain(accountStates.hub_unreachable)
   expect(dialog.textContent).not.toContain(lent.name)
+})
+
+test("an account this server only lends says so", async () => {
+  const lendOnly = { ...PROVIDER.accounts[0]!, name: "spare", lend_only: true }
+  await mount(<AccountsPanel close={() => {}} onCloseAutoFocus={() => {}} />, async (path) => {
+    if (path === NODES_PATH) return Response.json([])
+    return Response.json({ providers: [{ ...PROVIDER, accounts: [lendOnly, PROVIDER.accounts[0]!] }] })
+  })
+  await settled()
+
+  const pills = [...document.querySelectorAll('[role="dialog"] [title]')].map((pill) => pill.textContent)
+  expect(pills.filter((text) => text === LEND_ONLY)).toHaveLength(1)
 })

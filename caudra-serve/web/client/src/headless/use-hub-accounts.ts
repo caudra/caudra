@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from "react"
 
+import type { Accounts } from "@/accounts/api"
+import type { HubSide } from "@/headless/use-hub-assignments"
 import { Refused } from "@/lib/api"
-import type { NodeId } from "@/lib/node"
+import { SELF_NODE, type NodeId } from "@/lib/node"
 import { noticeOf, type Assignment, type EndpointAssignment, type FleetHubEndpoint, type FleetReply, type HubAccountsClient, type HubAccountsReply, type HubModelsReply, type ListedHubAccount, type ListedHubEndpoint, type Login, type LoginAnswer, type LoginChoice, type LoginMethod, type NewProvider } from "@/hub-accounts/api"
 import { useApp } from "@/store"
 
@@ -69,6 +71,55 @@ export function useFleetHubAccounts(pollMs = READING_POLL_MS) {
     return () => { mounted = false }
   }, [refresh])
   return { accounts: reply?.accounts ?? null, failure, refreshFailure, reload, refresh, busy: asking || polling }
+}
+
+/** Why the hub's own row of an account cannot change: only an account `caudra auth login` saved can be lend only. */
+export const NOT_SAVED_HERE = "Only an account saved with caudra auth login can be lend only."
+
+/** Whether the hub's own sessions use each of its accounts, as its own Accounts list says. `hubSide` sets that against
+ * the revision the list was read at, and `onChanged` hears each change. It answers nothing for an account the list
+ * does not hold, or before the list is read. */
+export function useHubOwnAccounts(onChanged: () => void) {
+  const client = useApp((state) => state.accountsClient)
+  const writer = useApp((state) => state.accountsWriter)
+  const [own, setOwn] = useState<Accounts | null>(null)
+  const load = useCallback(async (signal?: AbortSignal) => {
+    const read = await client.list(SELF_NODE, signal)
+    if (!signal?.aborted) setOwn(read)
+  }, [client])
+  useEffect(() => {
+    const cancel = new AbortController()
+    load(cancel.signal).catch(() => undefined)
+    return () => cancel.abort()
+  }, [load])
+  const reread = async () => {
+    await load().catch(() => undefined)
+    onChanged()
+  }
+  const hubSide = (provider: string, name: string): HubSide | undefined => {
+    const account = own?.providers.find((listed) => listed.provider === provider)?.accounts.find((listed) => listed.name === name && listed.hub_account === undefined)
+    if (own === null || account === undefined) return undefined
+    const { revision } = own
+    const saved = account.orderable === true
+    return {
+      on: account.lend_only !== true,
+      changeable: revision !== undefined && saved,
+      fixed: saved ? undefined : NOT_SAVED_HERE,
+      set: async (on) => {
+        if (revision === undefined) return { outcome: "stale" }
+        try {
+          await writer.change(SELF_NODE, provider, revision, { lend_only: { [name]: !on } })
+          return { outcome: "done" }
+        } catch (error) {
+          return error instanceof Refused && error.status === STALE_STATUS ? { outcome: "stale" } : { outcome: "refused", reason: messageOf(error) }
+        } finally {
+          void reread()
+        }
+      },
+      reread,
+    }
+  }
+  return { hubSide }
 }
 
 /** Every decision and embedding endpoint the hub defines, whether it may leave the hub, and the nodes it is lent to.

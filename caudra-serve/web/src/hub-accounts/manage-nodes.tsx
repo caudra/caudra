@@ -177,8 +177,11 @@ type Flow = ReturnType<typeof useManageNodes>
 function HubTarget({ flow, hub, id }: { flow: Flow; hub: HubRow; id: string }) {
   return (
     <div className="flex items-start gap-3 border-b pb-2.5" data-testid="manage-nodes-hub">
-      <Checkbox id={`${id}-hub`} checked={flow.hubChosen} disabled={!hub.changeable} onCheckedChange={(checked) => flow.chooseHub(checked === true)} className="mt-0.5 pointer-coarse:mt-0" />
-      <Label htmlFor={`${id}-hub`} className="font-medium">{THIS_HUB}</Label>
+      <Checkbox id={`${id}-hub`} checked={flow.hubChosen} disabled={!hub.changeable} onCheckedChange={(checked) => flow.chooseHub(checked === true)} aria-describedby={hub.fixed ? `${id}-hub-detail` : undefined} className="mt-0.5 pointer-coarse:mt-0" />
+      <div className="flex min-w-0 flex-1 flex-col gap-1">
+        <Label htmlFor={`${id}-hub`} className="font-medium">{THIS_HUB}</Label>
+        {hub.fixed && <p id={`${id}-hub-detail`} className="text-xs text-muted-foreground">{hub.fixed}</p>}
+      </div>
     </div>
   )
 }

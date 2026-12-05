@@ -5,7 +5,8 @@ import { join } from "node:path"
 import { promisify } from "node:util"
 
 import { ASSIGNMENT_SAVED } from "../client/src/headless/use-hub-accounts"
-import { LENT_TO_NONE, NEVER_LENT, NO_READING, sendsTo } from "../client/src/hub-accounts/text"
+import { LEND_ONLY } from "../client/src/accounts/usage"
+import { HUB_ACCOUNT_WORDS, LENT_TO_NONE, NEVER_LENT, NO_READING, sendsTo } from "../client/src/hub-accounts/text"
 import { openServerPage } from "./settings"
 
 const exec = promisify(execFile)
@@ -236,4 +237,50 @@ test("taking the last node off an account this server cannot lend keeps the resu
   await dialog.getByTestId("manage-nodes-done").click()
   await expect(card).not.toContainText(NO_READING)
   await expect(card.getByTestId("manage-nodes")).toBeFocused()
+})
+
+const SELF_ACCOUNTS = "/api/n/self/manage/accounts"
+const OWN_REVISION = "own-1"
+
+test("an account the hub only lends is unchecked on This hub, says Lend only, and checking it saves the hub's own list", async ({ page }) => {
+  let lendOnly = true
+  const patches: { ifMatch: string | undefined; body: unknown }[] = []
+  await serveAssignments(page, WORK, { kind: "api_key", leasable: true, get lend_only() { return lendOnly } }, new Set([GPU]))
+  const own = () => ({
+    revision: OWN_REVISION,
+    across: [],
+    providers: [{
+      provider: WORK.provider, name: "OpenAI", auto: true, overridden: false, ...THRESHOLDS,
+      accounts: [{
+        name: WORK.account, kind: "api_key", state: "healthy", pinned: false, fallback: false, plan: null, left_percent: null, windows: [],
+        observed_at: null, reading_age_secs: null, rate_limited_until: null, orderable: true, lend_only: lendOnly,
+      }],
+    }],
+  })
+  await page.route((url) => url.pathname === SELF_ACCOUNTS, (route) => route.fulfill({ json: own() }))
+  await page.route((url) => url.pathname === `${SELF_ACCOUNTS}/${WORK.provider}`, (route) => {
+    const request = route.request()
+    patches.push({ ifMatch: request.headers()["if-match"], body: request.postDataJSON() })
+    lendOnly = false
+    return route.fulfill({ json: { revision: "own-2", applies: "now" } })
+  })
+  await signIn(page)
+  const main = await openServerPage(page, "nodes")
+  await page.getByTestId("fleet-page-accounts").click()
+  const card = main.getByTestId("hub-account")
+
+  await expect(card.getByTestId("hub-account-lend-only")).toHaveText(LEND_ONLY)
+  await card.getByTestId("manage-nodes").click()
+  const dialog = page.getByTestId("manage-nodes-dialog")
+  const hub = dialog.getByTestId("manage-nodes-hub").getByRole("checkbox")
+  await expect(hub).not.toBeChecked()
+  await hub.check()
+  await dialog.getByTestId("manage-nodes-review").click()
+  await expect(dialog.getByTestId("manage-nodes-hub-change")).toHaveText(HUB_ACCOUNT_WORDS.review.on)
+  await dialog.getByTestId("manage-nodes-save").click()
+  await expect(dialog.getByTestId("manage-nodes-hub-result")).toHaveAttribute("data-outcome", "on")
+  await dialog.getByTestId("manage-nodes-done").click()
+
+  await expect(card.getByTestId("hub-account-lend-only")).toHaveCount(0)
+  expect(patches).toEqual([{ ifMatch: `"${OWN_REVISION}"`, body: { lend_only: { [WORK.account]: false } } }])
 })

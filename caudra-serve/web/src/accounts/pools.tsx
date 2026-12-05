@@ -1,5 +1,6 @@
 import { useId, useRef, useState, type ReactNode } from "react"
 import { ArrowRightIcon, LockIcon, PinIcon, Share2Icon } from "lucide-react"
+import { cn } from "cn"
 
 import { STRATEGIES, type Account, type Accounts, type ProviderAccounts } from "@/accounts/api"
 import {
@@ -13,6 +14,7 @@ import {
   firstPin,
   fixedInOrder,
   HUB_ORDER,
+  LEND_ONLY_ORDER,
   lockedText,
   NEXT_UP_DETAIL,
   nextUpText,
@@ -29,7 +31,7 @@ import {
   UNLISTED_ORDER,
   type PoolDraft,
 } from "@/accounts/pool"
-import { accountName, accountStates, readingAge } from "@/accounts/usage"
+import { accountName, accountStates, LEND_ONLY, readingAge } from "@/accounts/usage"
 import { strategyOperation } from "@/bulk/apply"
 import { APPLY_TO_OTHERS } from "@/bulk/words"
 import { useAccountsEditor, type AccountsEditor } from "@/headless/use-accounts-editor"
@@ -253,16 +255,18 @@ function AccountRow({ account, thresholds, draft, edit, note }: { account: Accou
   const name = accountName(account)
   const switchId = useId()
   const fallback = draft.fallback[account.name]
+  const reason = account.lend_only ? LEND_ONLY_ORDER : note
   return (
-    <div className="flex flex-col gap-1.5 rounded-xl border bg-card px-3 py-2" data-testid="pool-account">
+    <div className={cn("flex flex-col gap-1.5 rounded-xl border bg-card px-3 py-2", account.lend_only && "text-muted-foreground opacity-70")} data-testid="pool-account">
       <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
         <span className="font-medium break-words">{name}</span>
         <StatusPill size="sm" tone={STATE_TONES[account.state]} label={accountStates[account.state]} />
         {draft.selection === pinOf(account) && <StatusPill size="sm" icon={PinIcon} label={PINNED} />}
         {account.kind === "api_key" && <Badge variant="outline" className="text-muted-foreground">Key</Badge>}
+        {account.lend_only && <StatusPill size="sm" label={LEND_ONLY} data-testid="pool-lend-only" />}
         <span className="ml-auto text-xs text-muted-foreground">{[account.plan, readingAge(account.reading_age_secs)].filter(Boolean).join(" · ")}</span>
       </div>
-      {note && <p className="text-xs text-muted-foreground">{note}</p>}
+      {reason && <p className="text-xs text-muted-foreground">{reason}</p>}
       {account.windows.map((window) => (
         <QuotaWindowRow key={window.label} account={name} label={window.label} used={window.used_percent} resetsAt={window.resets_at} thresholds={thresholds} ticks />
       ))}

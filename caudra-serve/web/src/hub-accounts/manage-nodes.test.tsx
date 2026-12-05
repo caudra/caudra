@@ -3,13 +3,16 @@ import { createMemoryHistory, RouterContextProvider } from "@tanstack/react-rout
 import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
+import { accountsPath, providerAccountsPath, type Accounts } from "@/accounts/api"
+import { PROVIDER } from "@/accounts/fixture"
 import { TooltipProvider } from "#web/components/ui/tooltip"
 import { HubAccountsPage } from "#web/hub-accounts/accounts-page"
 import { addsTo, ASSIGNED_KEYLESS, LEND_KEY_ON_MODELS, MOVED, movedNodes, NOT_MANAGED, removesFrom, signsInAsHub, WHEN_ONLINE } from "#web/hub-accounts/manage-nodes"
+import { NOT_SAVED_HERE } from "@/headless/use-hub-accounts"
 import { planOf, rowsOf, type NodeRow } from "@/headless/use-hub-assignments"
 import { FLEET_HUB_ACCOUNTS_PATH, FLEET_HUB_MODELS_PATH, HUB_ASSIGNMENTS_PATH, type AssignmentsReply, type FleetHubAccount, type FleetHubEndpoint, type HubResource } from "@/hub-accounts/api"
-import { nodeRefused } from "@/hub-accounts/text"
-import { nodeIdSchema, type NodeId } from "@/lib/node"
+import { HUB_ACCOUNT_WORDS, nodeRefused } from "@/hub-accounts/text"
+import { nodeIdSchema, SELF_NODE, type NodeId } from "@/lib/node"
 import { NODES_PATH, type LinkedNode } from "@/nodes/api"
 import { appRouter } from "#web/router"
 import { createAppStore, StoreContext } from "@/store"
@@ -32,8 +35,15 @@ const MODEL: FleetHubEndpoint = { ...VECTORS, protocol: "openai", model: "nomic"
 const MODEL_RESOURCE: HubResource = { kind: "endpoint", ...VECTORS, keyless: false }
 const KEYLESS_HOLDER: AssignmentsReply = { revision: "3", nodes: [{ node: GPU, label: "gpu", managed: true, accounts: [], endpoints: [{ ...VECTORS, keyless: true }] }, holding(NAS, "nas", false)] }
 const STALE_STATUS = 412
+const OWN_REVISION = "r1"
+const ownAccounts = (lendOnly: boolean, orderable = true): Accounts => ({
+  revision: OWN_REVISION,
+  across: [],
+  providers: [{ ...PROVIDER, accounts: [{ ...PROVIDER.accounts[0]!, name: WORK.account, orderable, lend_only: lendOnly }] }],
+})
 
 interface Sent {
+  path?: string
   method: string
   ifMatch: string | null
   body: unknown
@@ -50,13 +60,19 @@ afterEach(() => {
 const settled = () => act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)) })
 
 /** The hub's accounts page with `answer` behind the assignments path, and every change sent to it, with the Manage
- * nodes dialog of its first account open, or of its first model when it has `models`. */
-async function mount(answer: (sent: Sent) => Response, models: FleetHubEndpoint[] = []) {
+ * nodes dialog of its first account open, or of its first model when it has `models`. `own` answers the hub's own
+ * accounts list, and changes sent to it are noted with their path. */
+async function mount(answer: (sent: Sent) => Response, models: FleetHubEndpoint[] = [], own?: () => Accounts) {
   const sent: Sent[] = []
   const store = createAppStore({
     fetch: async (requested, init) => {
       const path = String(requested)
       if (path === NODES_PATH) return Response.json(NODES)
+      if (own && path === accountsPath(SELF_NODE)) return Response.json(own())
+      if (own && path === providerAccountsPath(SELF_NODE, WORK.provider)) {
+        sent.push({ path, method: init?.method ?? "GET", ifMatch: new Headers(init?.headers).get("If-Match"), body: JSON.parse(String(init?.body)) as unknown })
+        return Response.json({ revision: OWN_REVISION, applies: "now" })
+      }
       if (path === FLEET_HUB_ACCOUNTS_PATH) return Response.json({ accounts: FLEET, refreshing: false })
       if (path === FLEET_HUB_MODELS_PATH) return Response.json({ endpoints: models })
       if (path !== HUB_ASSIGNMENTS_PATH) return new Promise<Response>(() => undefined)
@@ -251,4 +267,28 @@ test("an edit the hub now holds anyway leaves nothing to save, and a known refus
   expect(planOf(rows, new Map([[GPU, true]]))).toEqual({ add: [], remove: [] })
   expect(rows.find((shown) => shown.id === NAS)?.refused).toBe("slug_taken")
   expect(nodeRefused(RESOURCE, "slug_taken")).toBe("The node refused it: the node has a provider of its own under this name.")
+})
+
+const hubBox = () => document.querySelector<HTMLButtonElement>('[data-testid="manage-nodes-hub"] [role="checkbox"]')!
+
+test("an account this hub only lends is unchecked on its row, and checking it saves the hub's own list at the revision read", async () => {
+  let own = ownAccounts(true)
+  const sent = await mount(() => Response.json(ASSIGNMENTS), [], () => own)
+
+  expect(hubBox().getAttribute("aria-checked")).toBe("false")
+  await click(hubBox())
+  await click(testId("manage-nodes-review"))
+  expect(testId("manage-nodes-hub-change").textContent).toBe(HUB_ACCOUNT_WORDS.review.on)
+  own = ownAccounts(false)
+  await click(testId("manage-nodes-save"))
+
+  expect(sent).toEqual([{ path: providerAccountsPath(SELF_NODE, WORK.provider), method: "PATCH", ifMatch: `"${OWN_REVISION}"`, body: { lend_only: { [WORK.account]: false } } }])
+  expect(testId("manage-nodes-hub-result").getAttribute("data-outcome")).toBe("on")
+})
+
+test("an account caudra auth login did not save keeps this hub's row fixed, and says why", async () => {
+  await mount(() => Response.json(ASSIGNMENTS), [], () => ownAccounts(false, false))
+
+  expect([hubBox().getAttribute("aria-checked"), hubBox().disabled]).toEqual(["true", true])
+  expect(testId("manage-nodes-hub").textContent).toContain(NOT_SAVED_HERE)
 })

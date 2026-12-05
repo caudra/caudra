@@ -11,6 +11,7 @@ import { ASSIGNMENT_SAVED, STALE_ASSIGNMENT } from "@/headless/use-hub-accounts"
 import { FLEET_HUB_ACCOUNTS_PATH, FLEET_HUB_MODELS_PATH, type FleetHubEndpoint, FLEET_REFRESH_PATH, HUB_PROVIDERS_PATH, hubAccountsPath, LOGIN_CHOICES_PATH, loginFinishPath, loginPath, LOGINS_PATH, type FleetHubAccount, type HubAccountsReply, type Login, type LoginChoice } from "@/hub-accounts/api"
 import { signedInAs } from "#web/hub-accounts/login-dialog"
 import { BASE_URL_SECRET, ENTERPRISE_HOST_PUBLIC, refusedBecause, sendsTo } from "@/hub-accounts/text"
+import { LEND_ONLY } from "@/accounts/usage"
 import { nodeIdSchema } from "@/lib/node"
 import { NODES_PATH, type LinkedNode } from "@/nodes/api"
 import { appRouter } from "#web/router"
@@ -147,6 +148,14 @@ test("the vault lists each node's quota reading on its own line, never added up"
   expect(readings[0]).toContain("40% used")
   expect(readings[1]).toContain("70% used")
   expect(testId("hub-account")?.textContent).toContain("Lent to gpu")
+})
+
+test("the vault marks an account the hub only lends, and leaves the rest unmarked", async () => {
+  const spare = { ...FLEET[0]!, account: "spare", lend_only: true }
+  await mount(<HubAccountsPage />, ({ path }) => (path === FLEET_HUB_ACCOUNTS_PATH ? Response.json(fleetReply([...FLEET, spare])) : undefined))
+
+  const cards = [...document.querySelectorAll('[data-testid="hub-account"]')]
+  expect(cards.map((card) => card.querySelector('[data-testid="hub-account-lend-only"]')?.textContent ?? null)).toEqual([null, LEND_ONLY])
 })
 
 test("the vault lists the hub's models with the nodes each is lent to, and why it keeps one to itself without its address", async () => {

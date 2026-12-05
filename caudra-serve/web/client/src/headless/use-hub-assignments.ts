@@ -28,6 +28,8 @@ export interface HubSide {
   on: boolean
   /** Whether the user may change that. */
   changeable: boolean
+  /** Why the user may not change it, when they may not. */
+  fixed?: string
   /** Sets whether this hub uses it, against what the page read. */
   set: (on: boolean) => Promise<HubSet>
   /** Reads again whether this hub uses it, once `set` found it changed. */

@@ -3,7 +3,7 @@ import { cn } from "cn"
 
 import type { Account, ProviderAccounts } from "@/accounts/api"
 import type { NodeAccounts } from "@/accounts/fleet"
-import { accountName, accountStates, listedAge, NO_ACCOUNTS, NODE_NO_ACCOUNTS, readingAge, sessionUsage, type Thresholds } from "@/accounts/usage"
+import { accountName, accountStates, LEND_ONLY, LEND_ONLY_DETAIL, listedAge, NO_ACCOUNTS, NODE_NO_ACCOUNTS, readingAge, sessionUsage, type Thresholds } from "@/accounts/usage"
 import { SELF_NODE, type NodeId } from "@/lib/node"
 import { QuotaWindowRow } from "#web/accounts/quota-bar"
 import { DetailList, DetailRow, DetailSection } from "#web/components/surfaces/details"
@@ -37,6 +37,7 @@ function AccountCard({ account, thresholds }: { account: Account; thresholds: Th
         <>
           <StatusPill size="sm" tone={tone} icon={icon} label={accountStates[account.state]} />
           {account.pinned && <StatusPill size="sm" icon={PinIcon} label="Pinned" />}
+          {account.lend_only && <StatusPill size="sm" label={LEND_ONLY} title={LEND_ONLY_DETAIL} />}
         </>
       }
       meta={[account.plan, readingAge(account.reading_age_secs)].filter(Boolean).join(" · ")}

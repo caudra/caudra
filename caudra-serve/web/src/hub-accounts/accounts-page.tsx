@@ -13,10 +13,11 @@ import { PageHeader } from "#web/fleet/layout"
 import { HubLoginDialog } from "#web/hub-accounts/login-dialog"
 import type { ManagedResource } from "#web/hub-accounts/manage-nodes"
 import { AddProviderDialog } from "#web/hub-accounts/provider-dialog"
-import type { Thresholds } from "@/accounts/usage"
-import { useFleetHubAccounts, useFleetHubModels } from "@/headless/use-hub-accounts"
+import { LEND_ONLY, LEND_ONLY_DETAIL, type Thresholds } from "@/accounts/usage"
+import { useFleetHubAccounts, useFleetHubModels, useHubOwnAccounts } from "@/headless/use-hub-accounts"
+import type { HubSide } from "@/headless/use-hub-assignments"
 import type { FleetHubAccount, FleetHubEndpoint, HubReading, QuotaReading } from "@/hub-accounts/api"
-import { COPILOT_REVOKE_NOTE, ENDPOINT_CLASS_LABELS, HUB_ACCOUNTS, HUB_READER, HUB_READING_STATES, isCopilot, KIND_LABELS, lentTo, NEVER_LENT, NO_READING, providerName, READING_NOW, readingAgeOf, resetsAt, sendsTo, STALE, STALE_DETAIL, unlendableDetail } from "@/hub-accounts/text"
+import { COPILOT_REVOKE_NOTE, ENDPOINT_CLASS_LABELS, HUB_ACCOUNT_WORDS, HUB_ACCOUNTS, HUB_READER, HUB_READING_STATES, isCopilot, KIND_LABELS, lentTo, NEVER_LENT, NO_READING, providerName, READING_NOW, readingAgeOf, resetsAt, sendsTo, STALE, STALE_DETAIL, unlendableDetail } from "@/hub-accounts/text"
 import { SELF_NODE } from "@/lib/node"
 import type { ModelClass } from "@/models/api"
 import { KEY_LABELS } from "@/models/form"
@@ -110,12 +111,13 @@ function HubOwnReading({ reading, account, thresholds }: { reading: HubReading; 
   )
 }
 
-function FleetAccountCard({ account, label, onChanged }: { account: FleetHubAccount; label: (node: string) => string; onChanged: () => void }) {
+function FleetAccountCard({ account, label, hubSide, onChanged }: { account: FleetHubAccount; label: (node: string) => string; hubSide?: HubSide; onChanged: () => void }) {
   const lent = account.leasable ? lentTo(account.nodes.map(label)) : unlendableDetail(account.unlendable)
   const pills = (
     <>
       <StatusPill size="sm" label={KIND_LABELS[account.kind]} />
       {!account.leasable && <StatusPill size="sm" label={NEVER_LENT} />}
+      {account.lend_only && <StatusPill size="sm" label={LEND_ONLY} title={LEND_ONLY_DETAIL} data-testid="hub-account-lend-only" />}
     </>
   )
   const nodeReadings = account.readings.length > 0 || account.nodes.length > 0
@@ -127,11 +129,13 @@ function FleetAccountCard({ account, label, onChanged }: { account: FleetHubAcco
     </>
   )
   const [managed, setManaged] = useState(false)
-  const manage = (account.leasable || account.nodes.length > 0 || managed) && (
+  const manage = (account.leasable || account.nodes.length > 0 || managed || hubSide?.changeable) && (
     <ManageNodes
       resource={{ kind: "account", provider: account.provider, account: account.account, keyless: account.kind === "keyless" }}
       name={`${providerName(account.provider)} · ${account.account}`}
       lendable={account.leasable}
+      unlendable={account.leasable ? undefined : unlendableDetail(account.unlendable)}
+      hub={hubSide && { ...hubSide, ...HUB_ACCOUNT_WORDS }}
       sharingWarning={account.sharing_warning}
       onChanged={onChanged}
       onOpened={() => setManaged(true)}
@@ -198,6 +202,7 @@ function FleetModels({ label }: { label: (node: string) => string }) {
 /** The hub's vault: every account it stores, which nodes borrow each, and what the hub and each node read of its quota. */
 export function HubAccountsPage() {
   const { accounts, failure, refreshFailure, refresh, reload, busy } = useFleetHubAccounts()
+  const { hubSide } = useHubOwnAccounts(reload)
   const label = useNodeLabel()
   const providers = [...new Set(accounts?.map((account) => account.provider))]
   return (
@@ -225,7 +230,7 @@ export function HubAccountsPage() {
         <section key={provider} aria-label={providerName(provider)} className="flex flex-col gap-2">
           <h2 className="font-medium">{providerName(provider)}</h2>
           <ul className="flex flex-col gap-2">
-            {accounts?.filter((account) => account.provider === provider).map((account) => <FleetAccountCard key={`${account.kind}:${account.account}`} account={account} label={label} onChanged={reload} />)}
+            {accounts?.filter((account) => account.provider === provider).map((account) => <FleetAccountCard key={`${account.kind}:${account.account}`} account={account} label={label} hubSide={account.kind === "keyless" ? undefined : hubSide(account.provider, account.account)} onChanged={reload} />)}
           </ul>
         </section>
       ))}
