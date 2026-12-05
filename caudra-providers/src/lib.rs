@@ -1,6 +1,6 @@
-pub mod accounts;
 pub mod calibration;
 mod cassette;
+pub mod credentials;
 pub mod decision_pricing;
 pub mod embeddings;
 pub(crate) mod error;

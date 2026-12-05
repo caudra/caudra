@@ -13,7 +13,7 @@ use tracing::{debug, warn};
 use super::anthropic::{self, shared};
 use super::openai::responses;
 use super::openai_compat;
-use crate::accounts::AccountCredential;
+use crate::credentials::ResolvedCredential;
 use crate::manifest::ManifestRegistry;
 use crate::model::{Billing, Model, ModelInfo, ModelPricing, lookup_entry};
 use crate::provider::{BoxFuture, Provider, WireRequest};
@@ -74,10 +74,10 @@ const RESPONSES_FAMILIES: &[&str] = &["gpt-5", "gpt-6", "codex", "mai-code"];
 /// Scales `/models` AI-credit prices (1 credit = $0.01) to USD per 1M tokens.
 const AIC_TO_USD_PER_MILLION: f64 = 10_000.0;
 
-/// Where a Copilot instance gets its token: the account it signs in as, or
+/// Where a Copilot instance gets its token: the credential it signs in as, or
 /// the Bearer and base URL a dynamic provider script resolved.
 enum AuthSource {
-    Account(auth::CopilotCredentials),
+    Credential(auth::CopilotCredentials),
     Resolved(Arc<Mutex<super::ResolvedAuth>>),
 }
 
@@ -92,13 +92,13 @@ pub struct Copilot {
 
 impl Copilot {
     pub fn new(
-        account: &AccountCredential,
+        credential: &ResolvedCredential,
         identity: CopilotIdentity,
         timeouts: super::Timeouts,
     ) -> Result<Self, AgentError> {
-        let credentials = auth::account_credentials(identity, account)?;
+        let credentials = auth::credentials_with_env(identity, credential)?;
         Ok(Self::with_source(
-            AuthSource::Account(credentials),
+            AuthSource::Credential(credentials),
             timeouts,
         ))
     }
@@ -132,7 +132,7 @@ impl Copilot {
             AuthSource::Resolved(auth) => {
                 copilot_auth_from_resolved(&auth.lock().unwrap()).map(Some)
             }
-            AuthSource::Account(_) => Ok(self.auth.lock().unwrap().clone()),
+            AuthSource::Credential(_) => Ok(self.auth.lock().unwrap().clone()),
         }
     }
 
@@ -141,7 +141,7 @@ impl Copilot {
             AuthSource::Resolved(auth) => {
                 return copilot_auth_from_resolved(&auth.lock().unwrap());
             }
-            AuthSource::Account(creds) => creds,
+            AuthSource::Credential(creds) => creds,
         };
         let cached = self.auth.lock().unwrap().clone();
         if let Some(auth) = cached {
@@ -1271,7 +1271,7 @@ mod tests {
 
     fn enterprise_provider() -> Copilot {
         let provider = Copilot::with_source(
-            AuthSource::Account(enterprise_credentials()),
+            AuthSource::Credential(enterprise_credentials()),
             Timeouts::default(),
         );
         *provider.auth.lock().unwrap() = Some(CopilotAuth {

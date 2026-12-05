@@ -11,7 +11,7 @@ use std::process::{Command, ExitCode};
 use std::sync::Arc;
 
 use caudra_agent::permissions::canonical_json_sha256;
-use caudra_providers::accounts::{AccountCredential, AccountSecret, CredentialSource};
+use caudra_providers::credentials::{CredentialSecret, CredentialSource, ResolvedCredential};
 use caudra_providers::decision_pricing::{self, decision_cost};
 use caudra_providers::manifest::{ManifestRegistry, ProviderManifest};
 use caudra_providers::pricing::Period;
@@ -22,8 +22,8 @@ use caudra_providers::{
     StaticReasoningOption, ThinkingConfig, Timeouts, TokenUsage, catalog_providers, model_ids,
     model_meta,
 };
-use caudra_storage::accounts::{AccountId, AccountIdentity, AccountName};
 use caudra_storage::auth::OAuthTokens;
+use caudra_storage::credentials::{AccountIdentity, CredentialId, CredentialName};
 use color_eyre::eyre::{Result, WrapErr, bail, eyre};
 use jiff::Timestamp;
 use serde_json::{Map, Value, json};
@@ -33,7 +33,7 @@ const USAGE: &str = "usage: caudra-models-parity [--sandbox DIR] [--requests]";
 const REQUESTS_FLAG: &str = "--requests";
 const REQUESTS_ENV: &str = "CAUDRA_MODELS_PARITY_REQUESTS";
 const PROBE_CREDENTIAL: &str = "parity-not-a-credential";
-const PROBE_ACCOUNT: &str = "parity";
+const PROBE_CREDENTIAL_NAME: &str = "parity";
 const PROBE_SYSTEM: &str = "Reply briefly.";
 const PROBE_MESSAGE: &str = "Hello.";
 const PROBE_CACHE_KEY: &str = "parity-cache";
@@ -233,25 +233,25 @@ fn requests() -> Result<Value> {
                 continue;
             }
             let secret = if oauth {
-                AccountSecret::OAuth(OAuthTokens {
+                CredentialSecret::OAuth(OAuthTokens {
                     access: PROBE_CREDENTIAL.into(),
                     refresh: PROBE_CREDENTIAL.into(),
                     expires: u64::MAX,
                     account_id: None,
                 })
             } else {
-                AccountSecret::ApiKey {
+                CredentialSecret::ApiKey {
                     key: PROBE_CREDENTIAL.into(),
                     host: None,
                 }
             };
-            let account = AccountCredential {
-                id: AccountId::new(slug, AccountName::new(PROBE_ACCOUNT)?),
+            let credential = ResolvedCredential {
+                id: CredentialId::new(slug, CredentialName::new(PROBE_CREDENTIAL_NAME)?),
                 secret,
                 source: CredentialSource::Config,
                 identity: AccountIdentity::default(),
             };
-            let provider = kind.create(&account, Timeouts::default())?;
+            let provider = kind.create(&credential, Timeouts::default())?;
             let mut models = Map::new();
             for id in &ids {
                 let mut model = Model::from_spec(&format!("{slug}/{id}"))?;

@@ -3,7 +3,9 @@
 //! to compile until the wire carries it.
 
 use caudra_automation::snapshot::AutomationEvent;
-use caudra_providers::accounts::{AccountExhaustion, AccountSwitch, Reroute, RoutedAccount};
+use caudra_providers::credentials::{
+    CredentialExhaustion, CredentialSwitch, Reroute, RoutedCredential,
+};
 use caudra_providers::{
     AutomationEventOrigin, AutopilotOrigin, Billing, DocumentSource, ImageSource,
     PeerMessageOrigin, TaskEventOrigin, TokenUsage,
@@ -196,7 +198,8 @@ pub enum WireEvent {
         provider: String,
         model: String,
         purpose: WireLedgerPurpose,
-        account: Option<String>,
+        #[serde(rename = "account")]
+        credential: Option<String>,
     },
     CacheWarmEpisode(Box<WireCacheWarmEpisode>),
     CacheHitSamples(Vec<WireHitSamples>),
@@ -267,11 +270,16 @@ pub enum WireEvent {
         message: String,
         delay_ms: u64,
     },
-    AccountRouted {
-        account: RoutedAccount,
-        switch: Option<AccountSwitch>,
+    #[serde(rename = "account_routed")]
+    #[strum(serialize = "account_routed")]
+    CredentialRouted {
+        #[serde(rename = "account")]
+        credential: RoutedCredential,
+        switch: Option<CredentialSwitch>,
     },
-    AccountExhausted(Box<AccountExhaustion>),
+    #[serde(rename = "account_exhausted")]
+    #[strum(serialize = "account_exhausted")]
+    CredentialExhausted(Box<CredentialExhaustion>),
     SettingsChanged {
         model: String,
         thinking: Option<String>,
@@ -391,7 +399,8 @@ pub struct WireTurnComplete {
     pub interrupted: bool,
     pub cost: Option<f64>,
     pub billing: Billing,
-    pub account: Option<String>,
+    #[serde(rename = "account")]
+    pub credential: Option<String>,
     pub context_size: Option<u32>,
     pub context_window: u32,
 }
@@ -409,7 +418,7 @@ impl Project for crate::types::TurnCompleteEvent {
             interrupted,
             cost,
             billing,
-            account,
+            credential,
             context_size,
             context_window,
         } = self;
@@ -422,7 +431,7 @@ impl Project for crate::types::TurnCompleteEvent {
             interrupted: *interrupted,
             cost: *cost,
             billing: *billing,
-            account: account.clone(),
+            credential: credential.clone(),
             context_size: *context_size,
             context_window: *context_window,
         }
@@ -440,7 +449,7 @@ impl FromWire for crate::types::TurnCompleteEvent {
             interrupted,
             cost,
             billing,
-            account,
+            credential,
             context_size,
             context_window,
         } = wire;
@@ -453,7 +462,7 @@ impl FromWire for crate::types::TurnCompleteEvent {
             interrupted,
             cost,
             billing,
-            account,
+            credential,
             context_size,
             context_window,
         })
@@ -797,7 +806,7 @@ impl Project for AgentEvent {
                 provider,
                 model,
                 purpose,
-                account,
+                credential,
             } => WireEvent::ModelUsage {
                 usage: *usage,
                 cost: *cost,
@@ -805,7 +814,7 @@ impl Project for AgentEvent {
                 provider: provider.clone(),
                 model: model.clone(),
                 purpose: purpose.project(),
-                account: account.clone(),
+                credential: credential.clone(),
             },
             Self::CacheWarmEpisode(episode) => WireEvent::CacheWarmEpisode(episode.project()),
             Self::CacheHitSamples(samples) => WireEvent::CacheHitSamples(samples.project()),
@@ -912,11 +921,13 @@ impl Project for AgentEvent {
                 message: message.clone(),
                 delay_ms: *delay_ms,
             },
-            Self::AccountRouted { account, switch } => WireEvent::AccountRouted {
-                account: account.clone(),
+            Self::CredentialRouted { credential, switch } => WireEvent::CredentialRouted {
+                credential: credential.clone(),
                 switch: switch.clone(),
             },
-            Self::AccountExhausted(exhaustion) => WireEvent::AccountExhausted(exhaustion.clone()),
+            Self::CredentialExhausted(exhaustion) => {
+                WireEvent::CredentialExhausted(exhaustion.clone())
+            }
             Self::SettingsChanged { model, thinking } => WireEvent::SettingsChanged {
                 model: model.clone(),
                 thinking: thinking.clone(),
@@ -1245,7 +1256,7 @@ impl FromWire for AgentEvent {
                 provider,
                 model,
                 purpose,
-                account,
+                credential,
             } => Self::ModelUsage {
                 usage,
                 cost,
@@ -1253,7 +1264,7 @@ impl FromWire for AgentEvent {
                 provider,
                 model,
                 purpose: FromWire::from_wire(purpose)?,
-                account,
+                credential,
             },
             WireEvent::CacheWarmEpisode(episode) => {
                 Self::CacheWarmEpisode(FromWire::from_wire(episode)?)
@@ -1363,9 +1374,11 @@ impl FromWire for AgentEvent {
                 message,
                 delay_ms,
             },
-            WireEvent::AccountRouted { account, switch } => Self::AccountRouted { account, switch },
-            WireEvent::AccountExhausted(exhaustion) => {
-                Self::AccountExhausted(FromWire::from_wire(exhaustion)?)
+            WireEvent::CredentialRouted { credential, switch } => {
+                Self::CredentialRouted { credential, switch }
+            }
+            WireEvent::CredentialExhausted(exhaustion) => {
+                Self::CredentialExhausted(FromWire::from_wire(exhaustion)?)
             }
             WireEvent::SettingsChanged { model, thinking } => {
                 Self::SettingsChanged { model, thinking }
@@ -1683,7 +1696,7 @@ pub(crate) mod tests {
             interrupted: true,
             cost: Some(COST),
             billing: Billing::Subscription,
-            account: None,
+            credential: None,
             context_size: None,
             context_window: 200_000,
         }
@@ -1740,12 +1753,12 @@ pub(crate) mod tests {
         .expect("a task card reads")
     }
 
-    fn routed_account() -> RoutedAccount {
+    fn routed_credential() -> RoutedCredential {
         serde_json::from_value(json!({
             "provider": PROVIDER, "name": "work", "billing": "subscription", "mode": "auto",
             "tier": "healthy", "pool_size": 2,
         }))
-        .expect("a routed account reads")
+        .expect("a routed credential reads")
     }
 
     fn permission_request() -> PermissionRequest {
@@ -1799,7 +1812,7 @@ pub(crate) mod tests {
             kind: EpisodeKind::Shadow,
             mode: TEXT.to_owned(),
             provider: PROVIDER.to_owned(),
-            account: TEXT.to_owned(),
+            credential: TEXT.to_owned(),
             model: MODEL.to_owned(),
             cwd: TEXT.to_owned(),
             started_at: 1,
@@ -2000,7 +2013,7 @@ pub(crate) mod tests {
                 provider: PROVIDER.to_owned(),
                 model: MODEL.to_owned(),
                 purpose: LedgerPurpose::Title,
-                account: None,
+                credential: None,
             },
             AgentEvent::CacheWarmEpisode(Box::new(cache_warm_episode())),
             AgentEvent::CacheHitSamples(vec![HitSamples {
@@ -2072,11 +2085,11 @@ pub(crate) mod tests {
                 message: TEXT.to_owned(),
                 delay_ms: 2,
             },
-            AgentEvent::AccountRouted {
-                account: routed_account(),
+            AgentEvent::CredentialRouted {
+                credential: routed_credential(),
                 switch: None,
             },
-            AgentEvent::AccountExhausted(Box::new(
+            AgentEvent::CredentialExhausted(Box::new(
                 serde_json::from_value(json!({
                     "provider": PROVIDER, "account": "work", "mode": "pinned", "alternatives": [],
                 }))

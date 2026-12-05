@@ -116,7 +116,7 @@ A hit needs the request to begin with the same bytes as an earlier one, so Caudr
 
 Some providers keep a cache per machine and route a request by a key the client supplies. Caudra sends one per conversation: the session id for the main agent, and `session/task` for a subagent, so siblings never compete for the parent's cache. Title, goal evaluator, requirements extraction, and tool-repair requests have their own system prompt and send no key. The key reaches OpenAI (as `prompt_cache_key`, plus the `session-id` header on a ChatGPT login), custom OpenAI-compatible endpoints, xAI, OpenRouter, Mistral, and a Claude login. It is a routing hint only, so a stale key costs a cache miss and never changes output.
 
-A cache belongs to one account. When a provider has [several accounts](/docs/accounts/), Caudra keeps each conversation on its account and moves it at a point where its cache is cold anyway, such as a new session or a compaction. It moves a warm conversation only when its account is nearly spent or refused, and the transcript row for that switch says how many cached tokens the new account sends again.
+A cache belongs to one credential. When a provider has [several credentials](/docs/credentials/), Auto prefers to switch when the cache is cold, such as after compaction. It switches with a warm cache only if quota is nearly spent or the provider refuses the request. The transcript shows how many cached tokens Caudra must send again.
 
 Routing finds the right machine. Whether that machine holds a usable prefix is a separate matter. OpenAI writes a cache entry through the latest message of each request, so a conversation that shares the system prompt and tool definitions but opens with a different user turn, which is every new session and every subagent, finds no entry ending where its shared prefix ends. On GPT-5.6 and later Caudra places an explicit cache breakpoint after the system prompt, so that prefix is written once and read by every later conversation in the project. The mark is a field on an input block, and top-level `instructions` cannot carry it, so for these models the system prompt travels as the first developer message instead. A ChatGPT login does not take part: the Codex backend rejects the field, so a login keeps implicit caching, as do earlier models on either path.
 
@@ -148,7 +148,7 @@ Warming covers requests sent straight to the Anthropic API. Bedrock, Vertex, oth
 Caudra warms only when it is likely to pay off:
 
 - The prompt has at least 4,096 tokens, and one avoided cache write is worth at least $0.05 more than a warm.
-- Each warm uses the account that served the request and does not refresh its login. An account that is spent, or that has less than 10% of its quota left, is not warmed.
+- Caudra uses the credential from the original request without refreshing its login. It skips warming if the credential is spent or has less than 10% of its quota left.
 - Warming stops when the conversation changes, including a new model, thinking level, or effort, a compaction, a revert, a rewind, `/clear`, a fork, or a session switch. It also stops 30 minutes after the last real request (in `idle` mode, 30 minutes after the run ends), and when Caudra exits.
 - Each real request cancels the pending warm. Compaction, titles, goal checks, and other side requests never start one.
 - One warm is in flight at a time, and a failed warm is not retried. A refused request turns warming off for the rest of the session.
@@ -174,7 +174,7 @@ Deleting a session deletes its transcript. Costs are recorded in a separate ledg
 
 Project totals use the exact directory recorded for each turn. [Bulk session migration](/docs/sessions/#moving-sessions-to-another-directory) includes historical project usage by default, with an option to leave it unchanged. Moving one session preserves its own counters without reattributing the shared ledger.
 
-Press `g` in `/usage` to switch from this session to everything ever recorded: totals, the providers, accounts, models, projects, and purposes that cost the most, and a month by month breakdown. Turns recorded before Caudra tracked [accounts](/docs/accounts/) have none and stay out of the account list. Press `g` again to go back. The keys `/usage` takes are listed on its top border, where a click on `Ctrl+R reload`, `g`, or `e` does what the key does. Rest the pointer on a column, a figure, a heading, or a note to see what it means.
+Press `g` in `/usage` to switch from this session to everything ever recorded: totals, the providers, credentials, models, projects, and purposes that cost the most, and a month by month breakdown. Turns recorded before Caudra tracked [credentials](/docs/credentials/) have none and stay out of the credential list. Press `g` again to go back. The keys `/usage` takes are listed on its top border, where a click on `Ctrl+R reload`, `g`, or `e` does what the key does. Rest the pointer on a column, a figure, a heading, or a note to see what it means.
 
 A long list of providers, models, projects, or months shows the 8 that cost the most and ends in `... and N more`. Click that line to show the rest, and `show less` to fold it again, or press `e` to open or close every list at once. Purposes always show in full.
 

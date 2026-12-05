@@ -128,16 +128,16 @@ use caudra_lua::{
     TaskRequest, UiAction, UiReply, UntrustedInit,
 };
 use caudra_providers::Timeouts;
-use caudra_providers::accounts::login_flow::{self, Subscription};
-use caudra_providers::accounts::{Reroute, save_login};
+use caudra_providers::credentials::login_flow::{self, Subscription};
+use caudra_providers::credentials::{Reroute, save_login};
 use caudra_providers::manifest::ManifestRegistry;
 use caudra_providers::provider::{Provider, fetch_all_models, from_model, unconfigured};
 use caudra_providers::{AgentError, Message, Model, UserFailure};
 use caudra_storage::StateDir;
 use caudra_storage::StorageError;
-use caudra_storage::accounts::AccountName;
 use caudra_storage::active_endpoint::EndpointSelection;
 use caudra_storage::checkout;
+use caudra_storage::credentials::CredentialName;
 use caudra_storage::history_search::HistoryRef;
 use caudra_storage::id::{IdParseError, SessionId};
 use caudra_storage::sessions::change_stores::{registered_change_stores, store_summaries};
@@ -274,15 +274,15 @@ const ERROR_CAUSE_SEPARATOR: &str = ": ";
 /// instead of competing with the TUI for input.
 fn oauth_login_command(
     provider: SubscriptionProvider,
-    account: Option<&AccountName>,
+    credential: Option<&CredentialName>,
 ) -> Result<Command> {
     let mut command = Command::new(env::current_exe().wrap_err(AUTH_EXECUTABLE_ERR)?);
     command
         .args(AUTH_LOGIN_ARGS)
         .arg(provider.slug())
         .args(OAUTH_METHOD_ARGS);
-    if let Some(account) = account {
-        command.arg(AUTH_NAME_ARG).arg(account.as_str());
+    if let Some(credential) = credential {
+        command.arg(AUTH_NAME_ARG).arg(credential.as_str());
     }
     command
         .stdin(Stdio::inherit())
@@ -5687,7 +5687,7 @@ impl<'t> EventLoop<'t> {
             Action::AuthenticateProvider {
                 provider,
                 model_spec,
-                account,
+                credential,
             } => {
                 let storage = self.ctx.storage.clone();
                 let pause = match self.input.try_pause() {
@@ -5702,7 +5702,7 @@ impl<'t> EventLoop<'t> {
                     SubscriptionProvider::OpenAi => {
                         login_flow::terminal::login(Subscription::OpenAi)
                             .and_then(|login| {
-                                save_login(&storage, provider.slug(), login, account.as_ref())
+                                save_login(&storage, provider.slug(), login, credential.as_ref())
                             })
                             .map(drop)
                             .map_err(Into::into)
@@ -5710,7 +5710,7 @@ impl<'t> EventLoop<'t> {
                     SubscriptionProvider::Anthropic
                     | SubscriptionProvider::Xai
                     | SubscriptionProvider::Copilot(_) => {
-                        oauth_login_command(provider, account.as_ref()).and_then(run_oauth_login)
+                        oauth_login_command(provider, credential.as_ref()).and_then(run_oauth_login)
                     }
                 });
                 drop(pause);
@@ -6546,14 +6546,14 @@ mod tests {
     #[test_case(SubscriptionProvider::Xai, None, &["auth", "login", "xai", "--method", "oauth"] ; "xai")]
     #[test_case(SubscriptionProvider::Copilot(CopilotIdentity::Public), None, &["auth", "login", "copilot", "--method", "oauth"] ; "copilot")]
     #[test_case(SubscriptionProvider::Copilot(CopilotIdentity::Enterprise), None, &["auth", "login", "copilot-enterprise", "--method", "oauth"] ; "copilot_enterprise")]
-    #[test_case(SubscriptionProvider::Anthropic, Some("work"), &["auth", "login", "anthropic", "--method", "oauth", "--name", "work"] ; "an_account_signs_in_again_by_name")]
+    #[test_case(SubscriptionProvider::Anthropic, Some("work"), &["auth", "login", "anthropic", "--method", "oauth", "--name", "work"] ; "a_credential_signs_in_again_by_name")]
     fn login_child_uses_current_executable_and_explicit_oauth(
         provider: SubscriptionProvider,
-        account: Option<&str>,
+        credential: Option<&str>,
         expected: &[&str],
     ) {
-        let account = account.map(|name| AccountName::new(name).unwrap());
-        let command = oauth_login_command(provider, account.as_ref()).unwrap();
+        let credential = credential.map(|name| CredentialName::new(name).unwrap());
+        let command = oauth_login_command(provider, credential.as_ref()).unwrap();
         assert_eq!(command.get_program(), env::current_exe().unwrap());
         assert_eq!(command.get_args().collect::<Vec<_>>(), expected);
         assert_eq!(command.get_envs().count(), 0);

@@ -38,10 +38,10 @@ use crate::auth::{Auth, Principal, require_admitted_origin, require_cli, require
 use crate::compression::compressed;
 use crate::grouped::{self, PROJECT_SESSIONS_PATH, WORKTREE_SESSIONS_PATH};
 use crate::link::{
-    HubAccountsStore, LinkHub, LinkingUnavailable, LiveNodePolicy, NodeLimits, PAUSED,
+    HubCredentialsStore, LinkHub, LinkingUnavailable, LiveNodePolicy, NodeLimits, PAUSED,
     PolicyAdmission, RoutingRefusal, Selection,
 };
-use crate::manage::accounts::Accounts;
+use crate::manage::credentials::Credentials;
 use crate::manage::mcp::McpSignIns;
 use crate::manage::models::ModelTests;
 use crate::manage::{self, Managers};
@@ -421,7 +421,7 @@ pub(crate) struct NodeState {
     pub diffs: Arc<Diffs>,
     pub pages: workbench::page::Pages,
     pub merges: Arc<Merges>,
-    pub accounts: Arc<Accounts>,
+    pub credentials: Arc<Credentials>,
     /// The global `caudra.toml` its settings edit, `None` without a
     /// configuration directory.
     pub config_path: Option<PathBuf>,
@@ -434,7 +434,7 @@ pub(crate) struct NodeState {
     pub mcp_sign_ins: McpSignIns,
     /// What the hub lends its nodes, told each time its own global
     /// `mcp.toml` changes here. `None` on a node that lends nothing.
-    pub hub_lending: Option<Arc<HubAccountsStore>>,
+    pub hub_lending: Option<Arc<HubCredentialsStore>>,
 }
 
 impl NodeState {

@@ -28,6 +28,10 @@ Audience: competent devs. Every line earns its place. No hand-holding, no fluff.
 
 Fine when genuine: anaphora in scannable checklists ("No prompt text / No model output"), contrasts carrying real information ("`session.id` is on by default, `app.version` is not").
 
+## Terminology
+
+A *credential* is a named entry Caudra uses for provider requests: a subscription sign-in, a saved API key, an environment key, or one a hub lends. Use *account* for the user at a provider ("your Claude account"), a third-party service account such as GitHub or ACME, or the future Caudra account.
+
 ## Structure
 
 - [Diátaxis](https://diataxis.fr/): guides for goals, reference for lookup, concepts for understanding.

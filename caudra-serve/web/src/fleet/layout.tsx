@@ -7,7 +7,7 @@ import { Button } from "#web/components/ui/button"
 import { HelpButton, type HelpTopic } from "#web/docs/help-button"
 import { DocsLinks } from "#web/docs/links"
 import { useDocsNavigation } from "#web/docs/navigation"
-import { HUB_ACCOUNTS } from "@/hub-accounts/text"
+import { HUB_CREDENTIALS } from "@/hub-credentials/text"
 import { MCP_SERVERS } from "@/mcp-servers/text"
 import { CONNECT_INTERFACE } from "@/lib/pair-interface"
 import { useCloseFleetDocs, useFleetDocs, useLeaveFleet } from "#web/router"
@@ -18,10 +18,10 @@ export const WORKSPACE = "Workspace"
 export const SERVER_PAGES = "Server"
 export const DOCS = "Docs"
 export const CLOSE_DOCS = "Close docs"
-export type FleetAddress = "/nodes" | "/hub/accounts" | "/hub/mcp" | "/hub/devices" | "/hub/integrations" | "/hub/connect" | "/hub/push"
+export type FleetAddress = "/nodes" | "/hub/credentials" | "/hub/mcp" | "/hub/devices" | "/hub/integrations" | "/hub/connect" | "/hub/push"
 export const FLEET_PAGES: { id: string; to: FleetAddress; label: string; icon: LucideIcon }[] = [
   { id: "nodes", to: "/nodes", label: "Nodes", icon: NetworkIcon },
-  { id: "accounts", to: "/hub/accounts", label: HUB_ACCOUNTS, icon: KeyRoundIcon },
+  { id: "credentials", to: "/hub/credentials", label: HUB_CREDENTIALS, icon: KeyRoundIcon },
   { id: "mcp", to: "/hub/mcp", label: MCP_SERVERS, icon: ServerCogIcon },
   { id: "devices", to: "/hub/devices", label: "Devices", icon: MonitorSmartphoneIcon },
   { id: "integrations", to: "/hub/integrations", label: "Integrations", icon: PlugIcon },

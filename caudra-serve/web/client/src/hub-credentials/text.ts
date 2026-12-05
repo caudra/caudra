@@ -1,0 +1,206 @@
+import { LEND_ONLY, readingAge } from "@/credentials/usage"
+import type { HubCredentialKind, HubReading, HubResource, Login, LoginChoice, LoginMethod, NodeOutcome, QuotaReading } from "@/hub-credentials/api"
+import { nodeRefusedMcp, unlendableText } from "@/mcp-servers/text"
+import type { ModelClass } from "@/models/api"
+
+const MS_PER_SECOND = 1000
+export const HUB_CREDENTIALS = "Credentials"
+
+/** Names for the providers whose slug reads poorly on its own. Every other provider shows its slug. */
+const PROVIDER_NAMES: Record<string, string> = {
+  anthropic: "Anthropic",
+  openai: "OpenAI",
+  xai: "xAI",
+  copilot: "GitHub Copilot",
+  "copilot-enterprise": "GitHub Enterprise",
+}
+export const METHOD_LABELS: Record<LoginMethod, string> = { subscription: "Subscription", device: "Device code", browser: "Browser", api_key: "API key" }
+export const KEY_OPTIONAL = "Key optional"
+export const SOURCE_LABELS: Record<LoginChoice["source"], string> = { built_in: "Built-in", custom: "Custom", catalog: "Catalog" }
+export const KIND_LABELS: Record<HubCredentialKind, string> = { subscription: "Subscription", api_key: "API key", keyless: "No key" }
+export const LOGIN_ENDED: Record<Exclude<Login["state"], "pending" | "in_progress" | "done">, string> = {
+  cancelled: "The login was cancelled.",
+  expired: "The login expired before it finished.",
+  failed: "The login failed.",
+}
+export const NO_READING = "No node has read its quota yet."
+export const HUB_READER = "This server"
+export const STALE = "Stale"
+export const STALE_DETAIL = "Read more than 10 minutes ago. Refresh to read it again."
+/** What the hub's own reading says while it holds no windows. */
+export const HUB_READING_STATES: Record<Exclude<HubReading["state"], "read" | "failed">, string> = {
+  not_read: "Not read yet. Refresh to read it.",
+  unsupported: "The provider reports no quota for this credential.",
+}
+export const READING_NOW = "Reading…"
+export const NEVER_LENT = "Not lendable"
+/** What This hub's row in Manage nodes says of a credential. */
+export const HUB_CREDENTIAL_WORDS = {
+  review: { on: "Use on this hub", off: LEND_ONLY },
+  result: { on: "Used on this hub", off: LEND_ONLY },
+} as const
+export const hubOwnCredentialsFailed = (reason: string) => `Could not read which of its credentials this hub uses, so Manage nodes may show This hub out of date: ${reason}`
+export const NEVER_LENT_DETAIL = "This server lends a Copilot credential only when its own GitHub sign-in got the token. This token came from gh, an environment variable, a paste, or an older sign-in. Sign in to GitHub again here to lend it."
+export const COPILOT_REVOKE_NOTE = "Revoking this token on GitHub signs out this server too, and every node it lends the credential to."
+const COPILOT_PROVIDERS = new Set(["copilot", "copilot-enterprise"])
+export const isCopilot = (provider: string) => COPILOT_PROVIDERS.has(provider)
+
+/** The protocols a custom provider speaks, as providers.toml spells them. */
+export const PROTOCOL_LABELS: Record<string, string> = {
+  openai: "OpenAI Chat Completions",
+  "openai-responses": "OpenAI Responses",
+  anthropic: "Anthropic Messages",
+  google: "Google Gemini",
+}
+export const sendsTo = (baseUrl: string) => `Sends to ${baseUrl}`
+/** The most custom providers a node takes from the hub, as the hub's link bounds them. */
+const MAX_HUB_PROVIDERS = 8
+/** The most decision and embedding endpoints a node takes from the hub. */
+const MAX_HUB_ENDPOINTS = 8
+const REFUSALS: Record<string, string> = {
+  slug_taken: "the node has a provider of its own under this name",
+  unsupported_version: "the node runs a Caudra that reads another shape of provider",
+  invalid_slug: "its name is not a valid provider name",
+  invalid_name: "its name is empty or too long",
+  unknown_protocol: "the node does not know its protocol",
+  invalid_base_url: "its base URL is not one the node accepts",
+  invalid_models: "it declares too many models, or a model name that is too long",
+  too_many_providers: `the node takes at most ${MAX_HUB_PROVIDERS} custom providers from this server`,
+}
+/** Why the node refused one of the hub's custom providers, for the node's credentials page. */
+export const refusedBecause = (provider: string, code: string) => `The node refused ${provider}: ${REFUSALS[code] ?? code}.`
+
+const ENDPOINT_REFUSALS: Record<string, string> = {
+  name_taken: "it has an endpoint of its own by this name. Rename one of them to lend it",
+  unsupported_version: "it runs a Caudra that reads another shape of endpoint",
+  invalid_endpoint_name: "its name is not a valid endpoint name",
+  invalid_base_url: "its base URL is not one the node accepts",
+  invalid_definition: "its model name is empty or too long",
+  unknown_protocol: "it does not know the endpoint's protocol",
+  too_many_providers: `it takes at most ${MAX_HUB_ENDPOINTS} endpoints from this server`,
+}
+export const ENDPOINT_CLASS_LABELS: Record<ModelClass, string> = { decisions: "Decisions", embeddings: "Embeddings" }
+export const REFUSED = "Refused"
+export const LENT_TO_NONE = "Not lent to any node"
+export const lentTo = (nodes: readonly string[]) => (nodes.length === 0 ? LENT_TO_NONE : `Lent to ${nodes.join(", ")}`)
+/** Why the node refused one of the hub's model endpoints, for the node's Models tab. */
+export const endpointRefusedBecause = (name: string, code: string) => `The node refused ${name}: ${ENDPOINT_REFUSALS[code] ?? code}.`
+
+/** Why a node refused `resource`, from the node's own code, for a row about that node. */
+export const nodeRefused = (resource: HubResource, code: string) =>
+  resource.kind === "mcp" ? nodeRefusedMcp(code) : `The node refused it: ${(resource.kind === "credential" ? REFUSALS : ENDPOINT_REFUSALS)[code] ?? code}.`
+
+export const OUTCOME_LABELS: Record<NodeOutcome["outcome"], string> = {
+  assigned: "Assigned",
+  already_assigned: "Already had it",
+  removed: "Removed",
+  not_assigned: "Did not have it",
+  refused: "Refused",
+}
+const OUTCOME_REFUSALS: Record<string, string> = {
+  not_managing: "This server does not manage the node.",
+  unknown_node: "The node is no longer paired with this server.",
+  unknown_credential: "This server no longer stores this credential.",
+  unknown_endpoint: "This server changed this model after the list was read. Close the dialog and open it again.",
+  unknown_mcp_server: "This server removed this MCP server, or changed how it signs in, after the list was read. Close the dialog and open it again.",
+  too_many_credentials: "The node's list would no longer fit in one link message. Take something else off the node first.",
+}
+const ENDPOINT_KEPT = "This server keeps this model to itself."
+
+/** Why the hub refused a bulk change for one node, or null when it did not. */
+export function outcomeReason(result: NodeOutcome): string | null {
+  if (result.outcome !== "refused") return null
+  const code = result.code ?? ""
+  if (code === "node_refused") return nodeRefused(result.resource, result.reason ?? "")
+  if (code === "not_leasable") {
+    if (result.resource.kind === "mcp") return unlendableText(result.reason, undefined)
+    return result.resource.kind === "credential" ? unlendableDetail(result.reason) : ENDPOINT_KEPT
+  }
+  return OUTCOME_REFUSALS[code] ?? code
+}
+
+/** What the hub says of a Copilot token its own GitHub sign-in did not get. */
+const UNLENDABLE_TOKEN = "token_origin"
+const KEPT_BECAUSE: Record<string, string> = {
+  reference: "its name, base URL, or models read a variable or a file",
+  invalid_base_url: "its base URL holds a user name, password, query, or fragment, or does not start with http or https",
+}
+/** Why the hub cannot lend this credential. */
+export const unlendableDetail = (reason: string | undefined) =>
+  reason === undefined || reason === UNLENDABLE_TOKEN
+    ? NEVER_LENT_DETAIL
+    : `This server keeps this provider's definition to itself, as ${KEPT_BECAUSE[reason] ?? REFUSALS[reason] ?? reason}. Change it in providers.toml to lend its credentials.`
+
+export const BASE_URL_EMPTY = "Enter the address the provider's API answers at."
+export const BASE_URL_SCHEME = "Use an http:// or https:// address."
+export const BASE_URL_SECRET = "Leave the user name, password, query, and fragment out of the address. Give a key in the API key field."
+const MAX_MODEL_COUNT = 32
+
+/** Why `url` cannot be a custom provider's base URL, or null when it may be one. The hub checks it again. */
+export function baseUrlProblem(url: string): string | null {
+  const given = url.trim()
+  if (given === "") return BASE_URL_EMPTY
+  let parsed: URL
+  try {
+    parsed = new URL(given)
+  } catch {
+    return BASE_URL_SCHEME
+  }
+  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return BASE_URL_SCHEME
+  if (parsed.username !== "" || parsed.password !== "" || parsed.search !== "" || parsed.hash !== "" || given.endsWith("?") || given.endsWith("#")) return BASE_URL_SECRET
+  return null
+}
+
+/** The model names in `text`, split at commas, spaces, and line breaks. */
+export function parsedModels(text: string): string[] {
+  return [...new Set(text.split(/[\s,]+/).filter(Boolean))]
+}
+
+export const tooManyModels = (models: readonly string[]) => (models.length > MAX_MODEL_COUNT ? `Declare at most ${MAX_MODEL_COUNT} models, or none to ask the endpoint.` : null)
+
+export function providerName(provider: string): string {
+  return PROVIDER_NAMES[provider] ?? provider
+}
+
+/** The choices whose name or slug holds every word of `query`, in the order the hub listed them. */
+export function matchingChoices(choices: readonly LoginChoice[], query: string): LoginChoice[] {
+  const words = query.toLowerCase().split(/\s+/).filter(Boolean)
+  return choices.filter((choice) => {
+    const named = `${choice.name} ${choice.provider} ${providerName(choice.provider)}`.toLowerCase()
+    return words.every((word) => named.includes(word))
+  })
+}
+
+export const ENTERPRISE_HOST_EMPTY = "Enter the host name, such as company or company.ghe.com."
+export const ENTERPRISE_HOST_INSECURE = "Use https://, or the host name alone."
+export const ENTERPRISE_HOST_MALFORMED = "Enter the host name alone, with no path, port, or spaces."
+export const ENTERPRISE_HOST_PUBLIC = "github.com is public GitHub. Choose GitHub Copilot instead."
+const HOST_NAME = /^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$/i
+const PUBLIC_GITHUB = /^(.+\.)?github\.com$/i
+const HTTPS_PREFIX = /^https:\/\//i
+const HTTP_PREFIX = /^http:\/\//i
+
+/** Why `host` is no GitHub Enterprise host name, or null when it may be one. The hub checks it again. */
+export function enterpriseHostProblem(host: string): string | null {
+  const given = host.trim()
+  if (HTTP_PREFIX.test(given)) return ENTERPRISE_HOST_INSECURE
+  const name = given.replace(HTTPS_PREFIX, "").replace(/\/$/, "")
+  if (name === "") return ENTERPRISE_HOST_EMPTY
+  if (!HOST_NAME.test(name)) return ENTERPRISE_HOST_MALFORMED
+  if (PUBLIC_GITHUB.test(name)) return ENTERPRISE_HOST_PUBLIC
+  return null
+}
+
+/** When a window of a reading resets, as the credentials list states it. */
+export function resetsAt(window: QuotaReading["windows"][number]): string | null {
+  return window.resets_at_ms === undefined ? null : new Date(window.resets_at_ms).toISOString()
+}
+
+export function readingAgeOf(reading: Pick<QuotaReading, "observed_at_ms">, now = Date.now()): string {
+  return readingAge(Math.max(0, (now - reading.observed_at_ms) / MS_PER_SECOND))
+}
+
+export function sharedWith(others: number): string | null {
+  if (others === 0) return null
+  return others === 1 ? "Also lent to 1 other node" : `Also lent to ${others} other nodes`
+}

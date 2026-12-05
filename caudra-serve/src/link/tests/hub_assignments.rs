@@ -1,4 +1,4 @@
-//! Changing which of the hub's accounts and model endpoints many nodes may
+//! Changing which of the hub's credentials and model endpoints many nodes may
 //! use in one save: one revision for every node, what each node got, and
 //! what a removal takes with it.
 
@@ -11,7 +11,7 @@ use std::thread;
 use caudra_config::embeddings::{EmbeddingEndpointDef, EmbeddingProtocol};
 use caudra_config::providers::{PROVIDERS_FILE, ProvidersFile};
 use caudra_link::control::{LeaseOutcome, REFUSED_TAKEN};
-use caudra_providers::accounts::hub::HubCredentials;
+use caudra_providers::credentials::hub::HubLeases;
 use caudra_storage::auth::save_embedding_credentials;
 use caudra_storage::paths::config_dir_path;
 use http::header::IF_MATCH;
@@ -19,16 +19,16 @@ use http::{Method, StatusCode};
 use serde_json::{Value, json};
 use test_case::test_case;
 
-use super::hub_accounts::{
-    ACCESS, DEFINED, DEFINED_URL, HUB_FILE, KEY, KEY_PROVIDER, KEYLESS_ACCOUNT, REFRESH, SPARE,
+use super::hub_credentials::{
+    ACCESS, DEFINED, DEFINED_URL, HUB_FILE, KEY, KEY_PROVIDER, KEYLESS_CREDENTIAL, REFRESH, SPARE,
     SUBSCRIPTION_PROVIDER, WORK, add_provider, etag, hub_id, key, leased, leases, manage, managed,
     put, read, store, vault, work, work_name,
 };
 use super::{KIND_FIELD, Rig, TestNode, eventually, link_hub, now_ms};
 use crate::instance::SERVE_DIRECTORY;
 use crate::link::LinkHub;
-use crate::link::hub_accounts::{LEASE_NOT_ASSIGNED, Pause, lend, tenures};
 use crate::link::hub_assignments::{MAX_NAME_BYTES, MAX_TARGETS, TOO_LONG, TOO_MANY_TARGETS};
+use crate::link::hub_credentials::{LEASE_NOT_ASSIGNED, Pause, lend, tenures};
 use crate::test_logs::capture_logs;
 use crate::test_server::{OWN_CONFIG_DONE, OWN_CONFIG_ENV, Reply, in_own_config};
 
@@ -44,12 +44,12 @@ const NOT_ASSIGNED: &str = "not_assigned";
 pub(super) const REFUSED: &str = "refused";
 const NOT_MANAGING: &str = "not_managing";
 const UNKNOWN_NODE: &str = "unknown_node";
-const UNKNOWN_ACCOUNT: &str = "unknown_account";
+const UNKNOWN_CREDENTIAL: &str = "unknown_credential";
 const NODE_REFUSED: &str = "node_refused";
 const INVALID_BODY: &str = "invalid_body";
 const NOBODY: &str = "no-such-node";
-const MISSING_ACCOUNT: &str = "missing";
-const ACCOUNT_LINE: &str = "changed which hub accounts a node may use";
+const MISSING_CREDENTIAL: &str = "missing";
+const CREDENTIAL_LINE: &str = "changed which hub credentials a node may use";
 const ENDPOINT_LINE: &str = "changed which hub model endpoints a node may use";
 const NEVER_WITHDRAWN: &str = "the hub never withdrew the node's lease";
 const NEVER_LEASED: &str = "the hub never granted the node a lease";
@@ -132,12 +132,12 @@ pub(super) fn holding(reply: &Reply, node: &str) -> Value {
         .unwrap()
 }
 
-fn account(provider: &str, account: &str) -> Value {
-    json!({ "kind": "account", "provider": provider, "account": account })
+fn credential(provider: &str, credential: &str) -> Value {
+    json!({ "kind": "credential", "provider": provider, "credential": credential })
 }
 
-fn keyless(provider: &str, account: &str) -> Value {
-    json!({ "kind": "account", "provider": provider, "account": account, "keyless": true })
+fn keyless(provider: &str, credential: &str) -> Value {
+    json!({ "kind": "credential", "provider": provider, "credential": credential, "keyless": true })
 }
 
 fn embedding(keyless: bool) -> Value {
@@ -156,10 +156,10 @@ pub(super) fn outcome(
     (node.to_owned(), outcome.to_owned(), code.map(str::to_owned))
 }
 
-/// The nodes that hold a lease of a hub account now.
+/// The nodes that hold a lease of a hub credential now.
 fn borrowers(links: &LinkHub) -> Vec<String> {
     links
-        .hub_accounts
+        .hub_credentials
         .borrowed(&tenures(links).unwrap(), now_ms())
         .into_keys()
         .collect()
@@ -168,14 +168,14 @@ fn borrowers(links: &LinkHub) -> Vec<String> {
 fn give_work(rig: &Rig, node: &str) -> Reply {
     change_now(
         rig,
-        json!([{ "resource": account(SUBSCRIPTION_PROVIDER, WORK), "add": nodes(&[node]) }]),
+        json!([{ "resource": credential(SUBSCRIPTION_PROVIDER, WORK), "add": nodes(&[node]) }]),
     )
 }
 
 fn take_work(rig: &Rig, node: &str) -> Reply {
     change_now(
         rig,
-        json!([{ "resource": account(SUBSCRIPTION_PROVIDER, WORK), "remove": nodes(&[node]) }]),
+        json!([{ "resource": credential(SUBSCRIPTION_PROVIDER, WORK), "remove": nodes(&[node]) }]),
     )
 }
 
@@ -184,18 +184,18 @@ fn take_work(rig: &Rig, node: &str) -> Reply {
 pub(super) fn hold(links: &LinkHub, at: Pause) -> Arc<Barrier> {
     let barrier = Arc::new(Barrier::new(2));
     let held = Arc::clone(&barrier);
-    links.hub_accounts.pause_once(at, move || {
+    links.hub_credentials.pause_once(at, move || {
         held.wait();
         held.wait();
     });
     barrier
 }
 
-/// A removal moves its node on before a later change gives the account
+/// A removal moves its node on before a later change gives the credential
 /// back, so the earlier removal never drops the lease the later change let
 /// the node take.
 #[test]
-fn a_removal_settles_before_a_later_change_gives_the_account_back() {
+fn a_removal_settles_before_a_later_change_gives_the_credential_back() {
     let linked = managed(TestNode::local(Arc::default()));
     vault(&linked.rig);
     let links = Arc::clone(linked.rig.hub.server.links().unwrap());
@@ -218,10 +218,10 @@ fn a_removal_settles_before_a_later_change_gives_the_account_back() {
     assert_eq!(borrowers(&links), slice::from_ref(&linked.id));
 }
 
-/// A lease made while its account is taken off the node is withheld and
+/// A lease made while its credential is taken off the node is withheld and
 /// never noted as granted.
 #[test]
-fn a_lease_made_while_its_account_is_taken_off_is_withheld() {
+fn a_lease_made_while_its_credential_is_taken_off_is_withheld() {
     let linked = managed(TestNode::local(Arc::default()));
     vault(&linked.rig);
     let links = Arc::clone(linked.rig.hub.server.links().unwrap());
@@ -272,7 +272,7 @@ fn an_assignment_checked_before_a_removal_is_gone_once_the_node_pairs_again() {
 
     assert_eq!(removed, StatusCode::NO_CONTENT);
     let (_, assigned) = links
-        .hub_accounts
+        .hub_credentials
         .assigned(&linked.id, Some(&tenure))
         .unwrap();
     assert!(assigned.is_empty(), "{assigned:?}");
@@ -282,7 +282,7 @@ fn an_assignment_checked_before_a_removal_is_gone_once_the_node_pairs_again() {
 /// stays pending on disk: no invitation pairs the node until the hub, here
 /// on its next start, took it back.
 #[test]
-fn a_removal_that_cannot_take_back_the_accounts_pairs_nobody_until_it_can() {
+fn a_removal_that_cannot_take_back_the_credentials_pairs_nobody_until_it_can() {
     let linked = managed(TestNode::local(Arc::default()));
     vault(&linked.rig);
     let links = Arc::clone(linked.rig.hub.server.links().unwrap());
@@ -310,23 +310,23 @@ fn a_removal_that_cannot_take_back_the_accounts_pairs_nobody_until_it_can() {
     assert!(refused.is_some());
     assert!(paired.is_ok(), "{:?}", paired.err());
     let (_, assigned) = links
-        .hub_accounts
+        .hub_credentials
         .assigned(&linked.id, Some(&tenure))
         .unwrap();
     assert!(assigned.is_empty(), "{assigned:?}");
 }
 
-/// One change gives two nodes an account in one save, beside what one of
+/// One change gives two nodes a credential in one save, beside what one of
 /// them held, audits one line per node, and never shows or logs a secret.
 #[test]
-fn one_change_gives_many_nodes_an_account_in_one_save_and_keeps_their_others() {
+fn one_change_gives_many_nodes_a_credential_in_one_save_and_keeps_their_others() {
     let linked = managed(TestNode::local(Arc::default()));
     vault(&linked.rig);
     let second = TestNode::local(Arc::default());
     let open = second.pair(&linked.rig.invite()).unwrap();
     manage(&linked.rig, &second, &open);
     let listed = read(&linked.rig, &linked.id);
-    let spare = json!([{ "provider": KEY_PROVIDER, "account": SPARE }]);
+    let spare = json!([{ "provider": KEY_PROVIDER, "credential": SPARE }]);
     assert_eq!(
         put(&linked.rig, &linked.id, Some(&etag(&listed)), spare).status,
         StatusCode::OK
@@ -337,7 +337,7 @@ fn one_change_gives_many_nodes_an_account_in_one_save_and_keeps_their_others() {
     let changed = change(
         &linked.rig,
         Some(&etag(&before)),
-        json!([{ "resource": account(SUBSCRIPTION_PROVIDER, WORK), "add": nodes(&[&linked.id, &second.id()]) }]),
+        json!([{ "resource": credential(SUBSCRIPTION_PROVIDER, WORK), "add": nodes(&[&linked.id, &second.id()]) }]),
     );
 
     assert_eq!(changed.status, StatusCode::OK, "{}", changed.body);
@@ -350,17 +350,17 @@ fn one_change_gives_many_nodes_an_account_in_one_save_and_keeps_their_others() {
     );
     assert_eq!(revision(&changed), revision(&before) + 1);
     assert_eq!(
-        holding(&changed, &linked.id)["accounts"],
+        holding(&changed, &linked.id)["credentials"],
         json!([
-            { "provider": SUBSCRIPTION_PROVIDER, "account": WORK },
-            { "provider": KEY_PROVIDER, "account": SPARE },
+            { "provider": SUBSCRIPTION_PROVIDER, "credential": WORK },
+            { "provider": KEY_PROVIDER, "credential": SPARE },
         ])
     );
-    assert_eq!(holding(&changed, &second.id())["accounts"], work());
+    assert_eq!(holding(&changed, &second.id())["credentials"], work());
     let text = logs.text();
     let audited: Vec<&str> = text
         .lines()
-        .filter(|line| line.contains(ACCOUNT_LINE))
+        .filter(|line| line.contains(CREDENTIAL_LINE))
         .collect();
     assert_eq!(audited.len(), 2, "{text}");
     for (line, node) in audited.iter().zip([&linked.id, &second.id()]) {
@@ -389,13 +389,13 @@ fn a_change_at_another_revision_saves_nothing(
     let refused = change(
         &linked.rig,
         revision,
-        json!([{ "resource": account(SUBSCRIPTION_PROVIDER, WORK), "add": nodes(&[&linked.id]) }]),
+        json!([{ "resource": credential(SUBSCRIPTION_PROVIDER, WORK), "add": nodes(&[&linked.id]) }]),
     );
 
     assert_eq!(refused.status, status, "{}", refused.body);
     assert_eq!(body(&refused)[KIND_FIELD], kind);
     assert_eq!(
-        holding(&assignments(&linked.rig), &linked.id)["accounts"],
+        holding(&assignments(&linked.rig), &linked.id)["credentials"],
         json!([])
     );
 }
@@ -418,9 +418,9 @@ fn each_node_gets_its_own_outcome() {
     let changed = change_now(
         &linked.rig,
         json!([
-            { "resource": account(SUBSCRIPTION_PROVIDER, WORK), "add": nodes(&[&linked.id, &unmanaged.id(), NOBODY]) },
-            { "resource": account(KEY_PROVIDER, SPARE), "remove": nodes(&[&linked.id, &unmanaged.id()]) },
-            { "resource": account(KEY_PROVIDER, MISSING_ACCOUNT), "add": nodes(&[&linked.id]) },
+            { "resource": credential(SUBSCRIPTION_PROVIDER, WORK), "add": nodes(&[&linked.id, &unmanaged.id(), NOBODY]) },
+            { "resource": credential(KEY_PROVIDER, SPARE), "remove": nodes(&[&linked.id, &unmanaged.id()]) },
+            { "resource": credential(KEY_PROVIDER, MISSING_CREDENTIAL), "add": nodes(&[&linked.id]) },
         ]),
     );
 
@@ -432,7 +432,7 @@ fn each_node_gets_its_own_outcome() {
             outcome(NOBODY, REFUSED, Some(UNKNOWN_NODE)),
             outcome(&linked.id, NOT_ASSIGNED, None),
             outcome(&unmanaged.id(), NOT_ASSIGNED, None),
-            outcome(&linked.id, REFUSED, Some(UNKNOWN_ACCOUNT)),
+            outcome(&linked.id, REFUSED, Some(UNKNOWN_CREDENTIAL)),
         ]
     );
     assert_eq!(revision(&changed), revision(&before));
@@ -440,12 +440,12 @@ fn each_node_gets_its_own_outcome() {
 }
 
 #[test_case(json!([]) ; "no_change")]
-#[test_case(json!([{ "resource": { "kind": "account", "provider": WORK, "account": WORK }, "add": [{ "node": NOBODY }], "remove": [{ "node": NOBODY }] }]) ; "a_node_added_and_removed")]
-#[test_case(json!([{ "resource": { "kind": "account", "provider": WORK, "account": WORK } }, { "resource": { "kind": "account", "provider": WORK, "account": WORK } }]) ; "a_resource_twice")]
+#[test_case(json!([{ "resource": { "kind": "credential", "provider": WORK, "credential": WORK }, "add": [{ "node": NOBODY }], "remove": [{ "node": NOBODY }] }]) ; "a_node_added_and_removed")]
+#[test_case(json!([{ "resource": { "kind": "credential", "provider": WORK, "credential": WORK } }, { "resource": { "kind": "credential", "provider": WORK, "credential": WORK } }]) ; "a_resource_twice")]
 #[test_case(json!([{ "resource": embedding(true), "add": [{ "node": NOBODY }] }, { "resource": embedding(false), "remove": [{ "node": WORK }] }]) ; "an_endpoint_with_and_without_its_key")]
 #[test_case(json!([{ "resource": embedding(false), "add": [{ "node": NOBODY }, { "node": NOBODY }] }]) ; "a_node_added_twice")]
 #[test_case(json!([{ "resource": embedding(false), "remove": [{ "node": NOBODY }, { "node": NOBODY }] }]) ; "a_node_removed_twice")]
-#[test_case(json!([{ "resource": { "kind": "account", "provider": WORK, "account": WORK }, "add": [{ "label": WORK }] }]) ; "a_target_this_hub_does_not_know")]
+#[test_case(json!([{ "resource": { "kind": "credential", "provider": WORK, "credential": WORK }, "add": [{ "label": WORK }] }]) ; "a_target_this_hub_does_not_know")]
 fn a_change_the_hub_cannot_read_is_refused(changes: Value) {
     let rig = Rig::start();
 
@@ -456,11 +456,11 @@ fn a_change_the_hub_cannot_read_is_refused(changes: Value) {
 }
 
 /// A change past a bound is refused whole, and the answer names the bound.
-#[test_case(json!([{ "resource": account(&"p".repeat(MAX_NAME_BYTES + 1), WORK), "add": nodes(&[NOBODY]) }]), TOO_LONG ; "a_long_provider")]
+#[test_case(json!([{ "resource": credential(&"p".repeat(MAX_NAME_BYTES + 1), WORK), "add": nodes(&[NOBODY]) }]), TOO_LONG ; "a_long_provider")]
 #[test_case(json!([{ "resource": { "kind": "endpoint", "class": EMBEDDINGS, "name": "e".repeat(MAX_NAME_BYTES + 1) }, "remove": nodes(&[NOBODY]) }]), TOO_LONG ; "a_long_endpoint_name")]
 #[test_case(json!([{ "resource": { "kind": "mcp", "name": "m".repeat(MAX_NAME_BYTES + 1) }, "add": nodes(&[NOBODY]) }]), TOO_LONG ; "a_long_mcp_server_name")]
-#[test_case(json!([{ "resource": account(KEY_PROVIDER, SPARE), "remove": nodes(&[&"n".repeat(MAX_NAME_BYTES + 1)]) }]), TOO_LONG ; "a_long_node_id")]
-#[test_case(json!([{ "resource": account(KEY_PROVIDER, SPARE), "remove": (0..=MAX_TARGETS).map(|index| json!({ "node": index.to_string() })).collect::<Value>() }]), TOO_MANY_TARGETS ; "too_many_nodes")]
+#[test_case(json!([{ "resource": credential(KEY_PROVIDER, SPARE), "remove": nodes(&[&"n".repeat(MAX_NAME_BYTES + 1)]) }]), TOO_LONG ; "a_long_node_id")]
+#[test_case(json!([{ "resource": credential(KEY_PROVIDER, SPARE), "remove": (0..=MAX_TARGETS).map(|index| json!({ "node": index.to_string() })).collect::<Value>() }]), TOO_MANY_TARGETS ; "too_many_nodes")]
 fn a_change_past_a_bound_names_it(changes: Value, error: &str) {
     let rig = Rig::start();
 
@@ -490,11 +490,11 @@ fn a_removal_reads_nothing_the_hub_offers() {
     let given = change(
         &linked.rig,
         Some(&etag(&taken)),
-        json!([{ "resource": account(SUBSCRIPTION_PROVIDER, WORK), "add": nodes(&[&linked.id]) }]),
+        json!([{ "resource": credential(SUBSCRIPTION_PROVIDER, WORK), "add": nodes(&[&linked.id]) }]),
     );
 
     assert_eq!(outcomes(&taken), [outcome(&linked.id, REMOVED, None)]);
-    assert_eq!(holding(&taken, &linked.id)["accounts"], json!([]));
+    assert_eq!(holding(&taken, &linked.id)["credentials"], json!([]));
     assert_eq!(
         given.status,
         StatusCode::INTERNAL_SERVER_ERROR,
@@ -504,17 +504,17 @@ fn a_removal_reads_nothing_the_hub_offers() {
     println!("{OWN_CONFIG_DONE}");
 }
 
-/// Taking an account off one node withdraws its lease and forgets its
-/// grant, while another node keeps the account.
+/// Taking a credential off one node withdraws its lease and forgets its
+/// grant, while another node keeps the credential.
 #[test]
-fn taking_an_account_off_one_node_withdraws_its_lease_and_keeps_the_others() {
+fn taking_a_credential_off_one_node_withdraws_its_lease_and_keeps_the_others() {
     let linked = leased();
     let second = TestNode::local(Arc::default());
     let open = second.pair(&linked.rig.invite()).unwrap();
     manage(&linked.rig, &second, &open);
     change_now(
         &linked.rig,
-        json!([{ "resource": account(SUBSCRIPTION_PROVIDER, WORK), "add": nodes(&[&second.id()]) }]),
+        json!([{ "resource": credential(SUBSCRIPTION_PROVIDER, WORK), "add": nodes(&[&second.id()]) }]),
     );
     let links = Arc::clone(linked.rig.hub.server.links().unwrap());
     eventually(NEVER_LEASED, || borrowers(&links) == [linked.id.clone()]);
@@ -523,7 +523,7 @@ fn taking_an_account_off_one_node_withdraws_its_lease_and_keeps_the_others() {
 
     assert_eq!(outcomes(&changed), [outcome(&linked.id, REMOVED, None)]);
     assert!(borrowers(&links).is_empty());
-    assert_eq!(holding(&changed, &second.id())["accounts"], work());
+    assert_eq!(holding(&changed, &second.id())["credentials"], work());
     let (leases, hub) = (leases(&linked), hub_id(&linked));
     eventually(NEVER_WITHDRAWN, || {
         leases
@@ -551,21 +551,21 @@ fn a_keyless_assignment_stays_keyless_and_a_known_refusal_is_answered() {
     );
     let given = change_now(
         &linked.rig,
-        json!([{ "resource": keyless(DEFINED, KEYLESS_ACCOUNT), "add": nodes(&[&linked.id]) }]),
+        json!([{ "resource": keyless(DEFINED, KEYLESS_CREDENTIAL), "add": nodes(&[&linked.id]) }]),
     );
     assert_eq!(outcomes(&given), [outcome(&linked.id, ASSIGNED, None)]);
     eventually(NEVER_REFUSED, || {
         holding(&assignments(&linked.rig), &linked.id)["refused"]
             == json!([{ "slug": DEFINED, "code": REFUSED_TAKEN }])
     });
-    store(&linked.rig, DEFINED, KEYLESS_ACCOUNT, key(KEY));
+    store(&linked.rig, DEFINED, KEYLESS_CREDENTIAL, key(KEY));
 
     let changed = change_now(
         &linked.rig,
         json!([
-            { "resource": account(SUBSCRIPTION_PROVIDER, WORK), "add": nodes(&[&linked.id]) },
-            { "resource": account(DEFINED, KEYLESS_ACCOUNT), "add": nodes(&[&linked.id]) },
-            { "resource": keyless(DEFINED, KEYLESS_ACCOUNT), "add": nodes(&[&linked.id]) },
+            { "resource": credential(SUBSCRIPTION_PROVIDER, WORK), "add": nodes(&[&linked.id]) },
+            { "resource": credential(DEFINED, KEYLESS_CREDENTIAL), "add": nodes(&[&linked.id]) },
+            { "resource": keyless(DEFINED, KEYLESS_CREDENTIAL), "add": nodes(&[&linked.id]) },
         ]),
     );
 
@@ -579,15 +579,15 @@ fn a_keyless_assignment_stays_keyless_and_a_known_refusal_is_answered() {
     );
     assert_eq!(body(&changed)[RESULTS_FIELD][1]["reason"], REFUSED_TAKEN);
     assert_eq!(
-        holding(&changed, &linked.id)["accounts"],
+        holding(&changed, &linked.id)["credentials"],
         json!([
-            { "provider": SUBSCRIPTION_PROVIDER, "account": WORK },
-            { "provider": DEFINED, "account": KEYLESS_ACCOUNT, "keyless": true },
+            { "provider": SUBSCRIPTION_PROVIDER, "credential": WORK },
+            { "provider": DEFINED, "credential": KEYLESS_CREDENTIAL, "keyless": true },
         ])
     );
     let links = Arc::clone(linked.rig.hub.server.links().unwrap());
     assert_eq!(
-        lend(&links, &linked.id, DEFINED, KEYLESS_ACCOUNT, None, None),
+        lend(&links, &linked.id, DEFINED, KEYLESS_CREDENTIAL, None, None),
         LeaseOutcome::Refused {
             code: LEASE_NOT_ASSIGNED.to_owned()
         }

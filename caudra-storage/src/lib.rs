@@ -2,9 +2,6 @@
 //! directory then persists (atomic rename) for crash safety.
 //! `atomic_write_permissions` sets file mode before persist (for auth keys at 0600).
 
-#[path = "sessions/account_switches.rs"]
-pub mod account_switches;
-pub mod accounts;
 pub mod active_endpoint;
 pub mod agents;
 pub mod anchored;
@@ -26,6 +23,9 @@ pub mod columns;
 #[path = "sessions/commission_spans.rs"]
 pub mod commission_spans;
 pub mod commit_origins;
+#[path = "sessions/credential_switches.rs"]
+pub mod credential_switches;
+pub mod credentials;
 pub mod decision_log;
 pub mod decisions;
 pub mod deferred;
@@ -346,13 +346,13 @@ pub enum StorageError {
     #[error(transparent)]
     InvalidName(#[from] auth::NameError),
     #[error(transparent)]
-    InvalidAccountName(#[from] accounts::AccountNameError),
+    InvalidCredentialName(#[from] credentials::CredentialNameError),
     #[error(transparent)]
-    InvalidProviderSlug(#[from] accounts::ProviderSlugError),
-    #[error("invalid account credential: {0}")]
-    InvalidAccountRecord(String),
-    #[error("account {0} already exists; choose another name or log it out first")]
-    AccountExists(String),
+    InvalidProviderSlug(#[from] credentials::ProviderSlugError),
+    #[error("invalid credential record: {0}")]
+    InvalidCredentialRecord(String),
+    #[error("credential {0} already exists; choose another name or log it out first")]
+    CredentialExists(String),
     #[error("not found: {0}")]
     NotFound(String),
     #[error("slug collision after max attempts")]
@@ -361,8 +361,8 @@ pub enum StorageError {
     EphemeralAlreadyActive,
     #[error("state database: {0}")]
     Database(Box<sessions::SessionError>),
-    #[error("another Caudra process is changing the accounts. Try again")]
-    AccountsBusy,
+    #[error("another Caudra process is changing the credentials. Try again")]
+    CredentialsBusy,
     #[error("another Caudra process is still renewing this MCP server's sign-in. Try again")]
     McpAuthBusy,
 }
@@ -461,9 +461,22 @@ pub(crate) fn try_shared_state_lock(path: &Path, mode: u32) -> Result<Option<Fil
     try_lock(file, File::try_lock_shared)
 }
 
+/// [`try_exclusive_state_lock`] for a lock whose directory must already exist,
+/// so taking it never brings back a directory another process moved away.
+pub(crate) fn try_exclusive_lock_in_place(
+    path: &Path,
+    mode: u32,
+) -> Result<Option<File>, StorageError> {
+    try_lock(open_lock_file(path, mode)?, File::try_lock)
+}
+
 fn open_state_lock(path: &Path, mode: u32) -> Result<File, StorageError> {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)?;
+    open_lock_file(path, mode)
+}
+
+fn open_lock_file(path: &Path, mode: u32) -> Result<File, StorageError> {
     validate_lock_path(path)?;
     let mut options = OpenOptions::new();
     options.create(true).truncate(false).write(true);

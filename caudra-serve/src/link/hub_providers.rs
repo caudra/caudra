@@ -1,6 +1,6 @@
-//! `POST /api/hub-accounts/providers`: adds a custom provider to the hub's
-//! own `providers.toml`, as `caudra auth login` does, so its accounts can
-//! be lent. A key for it is an ordinary account, signed in to through the
+//! `POST /api/hub-credentials/providers`: adds a custom provider to the hub's
+//! own `providers.toml`, as `caudra auth login` does, so its credentials can
+//! be lent. A key for it is an ordinary credential, signed in to through the
 //! hub's logins; a provider saved without one runs with no key.
 
 use std::collections::BTreeMap;
@@ -19,7 +19,7 @@ use caudra_config::providers::{
     custom_provider_slug,
 };
 use caudra_link::control::{HUB_PROVIDER_VERSION, HubProvider};
-use caudra_providers::accounts::hub::{CustomProvider, custom_provider, names_own_provider};
+use caudra_providers::credentials::hub::{CustomProvider, custom_provider, names_own_provider};
 use http::StatusCode;
 use serde::{Deserialize, Serialize};
 
@@ -28,7 +28,7 @@ use crate::auth::Principal;
 use crate::precondition::refused;
 use crate::routes::AppState;
 
-pub(crate) const HUB_PROVIDERS_PATH: &str = "/api/hub-accounts/providers";
+pub(crate) const HUB_PROVIDERS_PATH: &str = "/api/hub-credentials/providers";
 const INVALID_BODY: &str = "the body must name a provider, its protocol, and its base URL";
 const INVALID_BODY_KIND: &str = "invalid_body";
 const TAKEN: &str = "a provider already answers to this name";
@@ -65,7 +65,7 @@ pub(crate) struct Added {
     pub provider: String,
 }
 
-/// `POST /api/hub-accounts/providers`: saves a new custom provider under
+/// `POST /api/hub-credentials/providers`: saves a new custom provider under
 /// the slug its name gives, refused when a provider already answers to it
 /// or when a node would refuse its definition.
 pub(super) async fn add(
@@ -185,7 +185,7 @@ impl Exports {
         self.0.get(slug).and_then(|exported| exported.as_ref().ok())
     }
 
-    /// Why the hub keeps `slug`'s definition, and so its accounts, to
+    /// Why the hub keeps `slug`'s definition, and so its credentials, to
     /// itself.
     pub(super) fn refusal(&self, slug: &str) -> Option<&'static str> {
         self.0

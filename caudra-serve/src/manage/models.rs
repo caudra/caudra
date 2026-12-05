@@ -34,7 +34,7 @@ use caudra_config::migration::MigrationError;
 use caudra_config::named_endpoint::Destination;
 use caudra_config::providers::{EndpointTable, ProvidersFile, ProvidersFileError};
 use caudra_config::settings::Applies;
-use caudra_providers::accounts::hub::lent_endpoints;
+use caudra_providers::credentials::hub::lent_endpoints;
 use caudra_storage::StateDir;
 use caudra_storage::active_endpoint::EndpointSelection;
 use futures_lite::future;
@@ -1161,7 +1161,7 @@ fn file_refusal(error: &ProvidersFileError) -> Response {
         ProvidersFileError::Read { .. }
         | ProvidersFileError::File(_)
         | ProvidersFileError::Render(_)
-        | ProvidersFileError::Accounts(_) => {
+        | ProvidersFileError::Credentials(_) => {
             tracing::error!(%error, "{NOT_SAVED}");
             refused(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -1191,10 +1191,10 @@ mod tests {
     use caudra_config::embeddings::EmbeddingEndpoint;
     use caudra_config::named_endpoint::ModelClass;
     use caudra_providers::AgentError;
-    use caudra_providers::accounts::hub::{
-        HubAssignment, HubCredentials, Lease, Lent, LentEndpoints, install_hub_credentials,
+    use caudra_providers::credentials::hub::{
+        HubAssignment, HubLeases, Lease, Lent, LentEndpoints, install_hub_leases,
     };
-    use caudra_storage::accounts::{AccountName, StoredAccountHealth};
+    use caudra_storage::credentials::{CredentialName, StoredCredentialHealth};
 
     use super::*;
     use crate::precondition::REVISION_REQUIRED_KIND;
@@ -1865,12 +1865,12 @@ mod tests {
         }
     }
 
-    impl HubCredentials for LendingHub {
+    impl HubLeases for LendingHub {
         fn assigned(&self) -> Vec<HubAssignment> {
             Vec::new()
         }
 
-        fn held(&self, _: &str, _: &str, _: &AccountName) -> Option<Lease> {
+        fn held(&self, _: &str, _: &str, _: &CredentialName) -> Option<Lease> {
             None
         }
 
@@ -1878,7 +1878,7 @@ mod tests {
             &self,
             hub: &str,
             _: &str,
-            _: &AccountName,
+            _: &CredentialName,
             _: Option<&str>,
         ) -> Result<Lease, AgentError> {
             Err(AgentError::Config {
@@ -1886,7 +1886,7 @@ mod tests {
             })
         }
 
-        fn report_quota(&self, _: &str, _: &str, _: &AccountName, _: &StoredAccountHealth) {}
+        fn report_quota(&self, _: &str, _: &str, _: &CredentialName, _: &StoredCredentialHealth) {}
 
         fn lent_endpoints(&self) -> LentEndpoints {
             let lending = *self.lending.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1949,7 +1949,7 @@ mod tests {
         let mut endpoint = def.resolve(LENT).unwrap();
         endpoint.lent = true;
         let hub = Arc::new(LendingHub::lending(endpoint));
-        install_hub_credentials(Arc::clone(&hub) as Arc<dyn HubCredentials>);
+        install_hub_leases(Arc::clone(&hub) as Arc<dyn HubLeases>);
 
         let (chosen, _) = node.activate_lent(LENT);
         let (tested, result) = node.test(LENT, None);
@@ -2009,7 +2009,7 @@ mod tests {
             endpoint
         };
         let hub = Arc::new(LendingHub::lending(resolved(&before)));
-        install_hub_credentials(Arc::clone(&hub) as Arc<dyn HubCredentials>);
+        install_hub_leases(Arc::clone(&hub) as Arc<dyn HubLeases>);
 
         *hub.endpoint.lock().unwrap_or_else(PoisonError::into_inner) = resolved(&after);
         *hub.definition
@@ -2046,7 +2046,7 @@ mod tests {
         .resolve(LENT)
         .unwrap();
         endpoint.lent = true;
-        install_hub_credentials(Arc::new(LendingHub::lending(endpoint)) as Arc<dyn HubCredentials>);
+        install_hub_leases(Arc::new(LendingHub::lending(endpoint)) as Arc<dyn HubLeases>);
         let (chosen, _) = node.activate_lent(LENT);
         assert_eq!(chosen.status, StatusCode::OK, "{}", chosen.body);
 
@@ -2090,7 +2090,7 @@ mod tests {
         .unwrap();
         endpoint.lent = true;
         let hub = Arc::new(LendingHub::lending(endpoint));
-        install_hub_credentials(Arc::clone(&hub) as Arc<dyn HubCredentials>);
+        install_hub_leases(Arc::clone(&hub) as Arc<dyn HubLeases>);
         let leased = node.revision();
 
         *hub.key.lock().unwrap_or_else(PoisonError::into_inner) = None;
@@ -2135,7 +2135,7 @@ mod tests {
         .resolve(LENT)
         .unwrap();
         endpoint.lent = true;
-        install_hub_credentials(Arc::new(LendingHub::lending(endpoint)) as Arc<dyn HubCredentials>);
+        install_hub_leases(Arc::new(LendingHub::lending(endpoint)) as Arc<dyn HubLeases>);
         let (chosen, _) = node.activate_lent(LENT);
         assert_eq!(chosen.status, StatusCode::OK, "{}", chosen.body);
         let before = node.list();

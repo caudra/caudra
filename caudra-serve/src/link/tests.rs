@@ -86,7 +86,7 @@ use crate::events::{
 };
 use crate::instance::{HTTP_SCHEME, SERVE_DIRECTORY};
 use crate::interfaces::pair_interfaces;
-use crate::manage::accounts::{self, Accounts};
+use crate::manage::credentials::{self, Credentials};
 use crate::manage::mcp::McpSignIns;
 use crate::node::{
     AcpClient, Caller, FRAMES_PREFIX, LocalNode, NODES_PREFIX, Node, NodeState, SELF_NODE,
@@ -443,7 +443,7 @@ struct TestNode {
 
 impl TestNode {
     /// The node serving its hub through a link store of its own, as
-    /// `caudra node` does, so it hears the accounts its hub lends.
+    /// `caudra node` does, so it hears the credentials its hub lends.
     fn with_store(mut self) -> Self {
         self.store = Some(Arc::new(LinkStore::open(self.root()).unwrap()));
         self
@@ -503,7 +503,7 @@ impl TestNode {
                 diffs: Arc::default(),
                 pages: Default::default(),
                 merges: Arc::default(),
-                accounts: Arc::new(Accounts::new(accounts::registry())),
+                credentials: Arc::new(Credentials::new(credentials::registry())),
                 config_path: Some(state_dir.persistent_path().join(CONFIG_FILE)),
                 managers: Some(Arc::new(HubTrust::open(&pins).unwrap())),
                 limits: None,
@@ -2131,12 +2131,12 @@ fn link_addresses_omit_loopback_for_remote_nodes(url: &str, kind: NodeKind, adve
 }
 
 /// The next control message the hub sends a node besides the devices
-/// signed in to it and the hub accounts it may use, which it tells as a
+/// signed in to it and the hub credentials it may use, which it tells as a
 /// link opens.
 async fn told(control: &mut Control) -> caudra_link::Result<ControlMessage> {
     loop {
         match control.recv().await {
-            Ok(ControlMessage::SignedIn { .. } | ControlMessage::HubAccounts { .. }) => {}
+            Ok(ControlMessage::SignedIn { .. } | ControlMessage::HubLending { .. }) => {}
             heard => return heard,
         }
     }
@@ -2636,8 +2636,8 @@ mod agents;
 mod connect;
 mod directory;
 mod headless;
-mod hub_accounts;
 mod hub_assignments;
+mod hub_credentials;
 mod hub_endpoints;
 mod hub_mcp;
 mod limits;

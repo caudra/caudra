@@ -37,7 +37,7 @@ use super::{FIRST_EPOCH, HUB_LABEL, Rig, TestNode, WAIT, eventually, link_hub};
 use crate::access::Scope;
 use crate::link::dial::{Hub, LinkStore};
 use crate::link::headless::{LinkedProcess, NodeParts, pair_hub};
-use crate::link::hub_accounts::Pause;
+use crate::link::hub_credentials::Pause;
 use crate::link::memory::{MAX_MANIFEST_NOTES, NodeMemory};
 use crate::link::memory_api::{COLLECTIONS_PATH, CollectionView, NoteText};
 use crate::link::registry::node_id;

@@ -75,7 +75,7 @@ use crate::decisions::{DecisionNote, Decisions, resolve_active_decisions};
 use crate::learning::LearnerHandle;
 use crate::mcp::elicitor::ElicitorFactory;
 use crate::mcp::transport::BoxFuture;
-use crate::notice::accounts::account_switch_record;
+use crate::notice::credentials::credential_switch_record;
 use crate::peers::{PeerAgent, PeerDescriptor, PeerHost, PeerSession, bound_label};
 use crate::permissions::editor::{PermissionEditError, PermissionPublication};
 use crate::permissions::{PermissionManager, PluginRuleStore};
@@ -845,10 +845,11 @@ impl SessionStore {
     }
 
     /// Kept so a restore draws the row again, which the writer reports if it cannot write.
-    fn record_account_switch(&self, event: &AgentEvent) {
+    fn record_credential_switch(&self, event: &AgentEvent) {
         let at_ms = u64::try_from(SystemClock::new().now_ms()).unwrap_or_default();
-        if let Some(switch) = account_switch_record(event, at_ms, self.autopilot_history_len()) {
-            self.writer.record_account_switch(self.session.id, switch);
+        if let Some(switch) = credential_switch_record(event, at_ms, self.autopilot_history_len()) {
+            self.writer
+                .record_credential_switch(self.session.id, switch);
         }
     }
 
@@ -1485,7 +1486,7 @@ impl SessionStore {
                 return Ok(());
             }
             AgentEvent::DecisionPending(_) | AgentEvent::DecisionSettled(_) => return Ok(()),
-            AgentEvent::AccountRouted {
+            AgentEvent::CredentialRouted {
                 switch: Some(_), ..
             }
             | AgentEvent::ModelRerouted(_)
@@ -1493,7 +1494,7 @@ impl SessionStore {
             {
                 // The switch's row references the session's, which goes ahead of it.
                 self.submit()?;
-                self.record_account_switch(&envelope.event);
+                self.record_credential_switch(&envelope.event);
                 return Ok(());
             }
             AgentEvent::Autopilot(AutopilotEvent::Engaged { engagement, goal })

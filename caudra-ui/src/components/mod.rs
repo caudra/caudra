@@ -1,4 +1,3 @@
-pub(crate) mod accounts_modal;
 pub(crate) mod attach_picker;
 pub(crate) mod audit_log;
 pub(crate) mod automation_inspector;
@@ -14,6 +13,7 @@ pub mod commission_watch;
 pub(crate) mod commit_popup;
 pub(crate) mod completion;
 pub(crate) mod context_modal;
+pub(crate) mod credentials_modal;
 pub(crate) mod decision_view;
 pub(crate) mod decisions_modal;
 pub mod docs_link;
@@ -122,15 +122,15 @@ use caudra_agent::{
     ToolOutput,
 };
 use caudra_config::{FeatureMode, InboundPolicy};
-use caudra_providers::accounts::Reroute;
 use caudra_providers::copilot_auth::CopilotIdentity;
+use caudra_providers::credentials::Reroute;
 use caudra_providers::model_registry::Binding;
 use caudra_providers::{
     AutomationEventOrigin, COUNT_SUFFIXES, HistoryItem, ItemId, ModelPurpose, PeerMessageOrigin,
     TaskEventOrigin, compact_count,
 };
-use caudra_storage::accounts::AccountName;
 use caudra_storage::active_endpoint::EndpointSelection;
+use caudra_storage::credentials::CredentialName;
 use caudra_storage::id::SessionId;
 use caudra_storage::sessions::SessionRelocation;
 use caudra_storage::version::UpdateChannel;
@@ -1226,7 +1226,7 @@ pub enum Action {
     AuthenticateProvider {
         provider: SubscriptionProvider,
         model_spec: String,
-        account: Option<AccountName>,
+        credential: Option<CredentialName>,
     },
     Bind(ModelPurpose, Binding),
     Unbind(ModelPurpose),

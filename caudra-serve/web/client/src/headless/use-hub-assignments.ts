@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from "react"
 
 import { Refused } from "@/lib/api"
-import type { AssignmentChange, AssignmentsReply, HubResource, NodeHolding, NodeOutcome } from "@/hub-accounts/api"
+import type { AssignmentChange, AssignmentsReply, HubResource, NodeHolding, NodeOutcome } from "@/hub-credentials/api"
 import { listedNodes, useApp } from "@/store"
 
 const STALE_STATUS = 412
@@ -55,13 +55,13 @@ const SHORT_ID = 8
 const messageOf = (error: unknown) => (error instanceof Error ? error.message : String(error))
 
 function heldBy(holding: NodeHolding, resource: HubResource) {
-  if (resource.kind === "account") return holding.accounts.find((held) => held.provider === resource.provider && held.account === resource.account && (held.keyless ?? false) === (resource.keyless ?? false))
+  if (resource.kind === "credential") return holding.credentials.find((held) => held.provider === resource.provider && held.credential === resource.credential && (held.keyless ?? false) === (resource.keyless ?? false))
   if (resource.kind === "mcp") return holding.mcp?.find((held) => held.name === resource.name)
   return holding.endpoints.find((held) => held.class === resource.class && held.name === resource.name)
 }
 
 function refusalOf(holding: NodeHolding, resource: HubResource) {
-  if (resource.kind === "account") return holding.refused?.find((refusal) => refusal.slug === resource.provider)?.code
+  if (resource.kind === "credential") return holding.refused?.find((refusal) => refusal.slug === resource.provider)?.code
   if (resource.kind === "mcp") return holding.refused_mcp?.find((refusal) => refusal.name === resource.name)?.code
   return holding.refused_endpoints?.find((refusal) => refusal.class === resource.class && refusal.name === resource.name)?.code
 }
@@ -124,7 +124,7 @@ export function movedBetween(before: AssignmentsReply, after: AssignmentsReply, 
  * answers for it, so neither a failed node write nor a retry loses the other. `onChanged` hears each save that changed
  * something. */
 export function useManageNodes(resource: HubResource, open: boolean, onChanged?: () => void, hub?: HubSide) {
-  const client = useApp((state) => state.hubAccountsClient)
+  const client = useApp((state) => state.hubCredentialsClient)
   const listed = useApp(listedNodes)
   const [reply, setReply] = useState<AssignmentsReply | null>(null)
   const [failure, setFailure] = useState<string | null>(null)

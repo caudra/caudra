@@ -8,7 +8,7 @@ use tracing::warn;
 
 use caudra_config::providers::Protocol;
 
-use crate::accounts::AccountCredential;
+use crate::credentials::ResolvedCredential;
 use crate::model::Model;
 use crate::provider::{BoxFuture, Provider, WireRequest};
 use crate::{
@@ -51,7 +51,7 @@ pub(crate) struct LocalEndpoint {
 impl LocalEndpoint {
     pub fn new(
         cfg: &'static LocalEndpointConfig,
-        account: &AccountCredential,
+        credential: &ResolvedCredential,
         timeouts: super::Timeouts,
     ) -> Result<Self, AgentError> {
         let host = caudra_config::providers::ProvidersConfig::load()
@@ -61,7 +61,7 @@ impl LocalEndpoint {
         Self::build(
             cfg,
             timeouts,
-            account.optional_api_key(),
+            credential.optional_api_key(),
             host,
             resolve_protocol_for_local(cfg.slug),
         )

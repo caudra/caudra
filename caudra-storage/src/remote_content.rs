@@ -37,7 +37,7 @@ mod tests {
     use crate::{StateDir, sessions::SessionDatabase};
 
     const PAGE: &str = "/tree/page.html";
-    const PREVIOUS: i64 = 66;
+    const PREVIOUS: i64 = 67;
 
     #[test_case(true; "migrated")]
     #[test_case(false; "fresh")]

@@ -719,10 +719,10 @@ mod tests {
         ContentBlock as MsgBlock, Message, ReasoningSource, ReasoningTransport, Role, SteeringKind,
         expand_message,
     };
-    use caudra_storage::account_switches::StoredAccountSwitch;
     use caudra_storage::auth::now_millis;
     use caudra_storage::autopilot::StoredAutopilotEngagement;
     use caudra_storage::commission_spans::SpanKind;
+    use caudra_storage::credential_switches::StoredCredentialSwitch;
     use caudra_storage::goal_log::{GoalEvaluationOutcome, StoredGoalEvaluation};
     use caudra_storage::sessions::{SESSIONS_DB_LOCK_FILE, Session};
     use caudra_storage::tool_calls::{AbandonReason, Abandonment, Provenance};
@@ -1159,7 +1159,7 @@ mod tests {
     const CALL_STARTED: &str = "tool_call";
     const CALL_UPDATED: &str = "tool_call_update";
     const REPLAYED_SESSION: &str = "replayed";
-    const SWITCHED: &str = "Switched Anthropic account personal → work: you selected work.";
+    const SWITCHED: &str = "Switched Anthropic credential personal → work: you selected work.";
     const NOT_MET: &str = "the suite still fails";
     const STALL_PROMPT: &str = "Your last response was empty. Continue.";
     const FIRST_STALL: &str = "stall:1";
@@ -1341,14 +1341,14 @@ mod tests {
         assert_eq!(replay_lines(&storage, session.id, false), plain);
     }
 
-    fn switch(history_len: usize, at_ms: u64) -> StoredAccountSwitch {
-        StoredAccountSwitch {
+    fn switch(history_len: usize, at_ms: u64) -> StoredCredentialSwitch {
+        StoredCredentialSwitch {
             seq: SWITCH_SEQ,
             at_ms,
             history_len,
             provider: String::new(),
-            from_account: String::new(),
-            to_account: String::new(),
+            from_credential: String::new(),
+            to_credential: String::new(),
             summary: SWITCHED.into(),
         }
     }
@@ -1398,7 +1398,7 @@ mod tests {
             .to_owned()
     }
 
-    /// Each notice follows the last update shown before it: an account switch, a stall prompt
+    /// Each notice follows the last update shown before it: a credential switch, a stall prompt
     /// the harness wrote, an engagement and a goal check where their logs counted them, and a
     /// check logged in a run storage does not hold yet left to that run. A plain client is
     /// replayed none.

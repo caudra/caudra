@@ -10,6 +10,8 @@ use std::sync::OnceLock;
 
 use etcetera::base_strategy::BaseStrategy;
 
+use crate::words::ends_with_phrase;
+
 pub const NAMESPACE_ENV: &str = "CAUDRA_NAMESPACE";
 /// Every variable whose value can move a directory Caudra resolves: its
 /// namespace; etcetera's base strategy, XDG's below `HOME` on Linux and macOS
@@ -273,7 +275,9 @@ fn state_logs(s: &impl BaseStrategy, fallback: &Path, app_dir_name: &str) -> (Pa
 /// `temp_root` is a parameter rather than an `env::temp_dir()` read so the join
 /// stays pure and testable, and so the caller controls when it is sampled:
 /// [`scratch_dir`] is what `TMPDIR` is later pointed at, and reading the
-/// variable after that redirect would nest the namespace inside itself.
+/// variable after that redirect would nest the namespace inside itself. A child
+/// Caudra inherits the redirected variable, so the caller passes the root
+/// [`unnested_temp_root`] finds above it.
 fn paths_for(strategy: &impl BaseStrategy, app_dir_name: &str, temp_root: &Path) -> Paths {
     let config = strategy.config_dir().join(app_dir_name);
     let data = strategy.data_dir().join(app_dir_name);
@@ -289,6 +293,25 @@ fn paths_for(strategy: &impl BaseStrategy, app_dir_name: &str, temp_root: &Path)
         cache,
         scratch,
     }
+}
+
+/// The temp root above any project scratch directories `temp_dir` sits in.
+/// A Caudra started by another, by a restart, a tool shell or a terminal,
+/// inherits a `TMPDIR` aimed at that one's scratch directory, and taking it as
+/// the temp root would nest every scratch path one level deeper per launch.
+fn unnested_temp_root(temp_dir: &Path, namespaces: &[&str]) -> PathBuf {
+    fn name(path: &Path) -> Option<&str> {
+        path.file_name().and_then(OsStr::to_str)
+    }
+    let mut root = temp_dir;
+    while name(root).is_some_and(ends_with_phrase)
+        && let Some(namespace_dir) = root.parent()
+        && name(namespace_dir).is_some_and(|name| namespaces.contains(&name))
+        && let Some(outer) = namespace_dir.parent()
+    {
+        root = outer;
+    }
+    root.to_path_buf()
 }
 
 /// The bases a test binary resolves: each one its environment names, else a
@@ -379,13 +402,17 @@ fn resolve() -> Result<&'static Paths, &'static PathsError> {
             let namespace = namespace_from(raw.as_deref())?.unwrap_or(APP_DIR_NAME);
             let strategy = etcetera::choose_base_strategy().map_err(|_| PathsError::BaseDirs)?;
             let temp_root = env::temp_dir();
+            let scratch_temp_root = unnested_temp_root(
+                &temp_root,
+                &[namespace, app_dir_name(false), app_dir_name(true)],
+            );
             #[cfg(debug_assertions)]
             if is_test_binary() {
                 let root = temp_root.join(format!("{TEST_ROOT_PREFIX}{}", std::process::id()));
                 let bases = TestBases::new(strategy.home_dir(), &root, |name| env::var_os(name))?;
-                return Ok(paths_for(&bases, namespace, &temp_root));
+                return Ok(paths_for(&bases, namespace, &scratch_temp_root));
             }
-            Ok(paths_for(&strategy, namespace, &temp_root))
+            Ok(paths_for(&strategy, namespace, &scratch_temp_root))
         })
         .as_ref()
 }
@@ -608,6 +635,8 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
+    use crate::derived_phrase;
+    use crate::projects::project_scratch_name;
 
     const RESOLVES_ITS_DIRECTORIES: &str = "CAUDRA_TEST_RESOLVES_ITS_DIRECTORIES";
     #[cfg(unix)]
@@ -628,6 +657,11 @@ mod tests {
     const SHARED_MODE: u32 = 0o755;
     #[cfg(unix)]
     const GROUP_WRITABLE_MODE: u32 = 0o775;
+    const TEMP_ROOT: &str = "/tmp";
+    const RELEASE: &str = app_dir_name(false);
+    const DEBUG: &str = app_dir_name(true);
+    const PROJECT: &str = "/home/user/caudra";
+    const PLAIN_NAME: &str = "tmp";
 
     struct TestStrategy {
         home: PathBuf,
@@ -1091,5 +1125,36 @@ mod tests {
         }
 
         assert_eq!(dir, Some(config.path().join("AGENTS.md")));
+    }
+
+    fn scratch_dirs(levels: &[&str]) -> PathBuf {
+        let scratch = project_scratch_name(Path::new(PROJECT));
+        levels
+            .iter()
+            .fold(PathBuf::from(TEMP_ROOT), |path, namespace| {
+                path.join(namespace).join(&scratch)
+            })
+    }
+
+    #[test_case(&[] ; "no_scratch_directory")]
+    #[test_case(&[RELEASE] ; "one_level")]
+    #[test_case(&[RELEASE, RELEASE, RELEASE] ; "nested_by_restarts")]
+    #[test_case(&[DEBUG, RELEASE] ; "release_started_from_a_debug_shell")]
+    fn unnests_an_inherited_scratch_directory(levels: &[&str]) {
+        assert_eq!(
+            unnested_temp_root(&scratch_dirs(levels), &[RELEASE, DEBUG]),
+            Path::new(TEMP_ROOT)
+        );
+    }
+
+    #[test_case(Path::new(PROJECT).join(PLAIN_NAME) ; "leaf_is_no_phrase")]
+    #[test_case(scratch_dirs(&[PLAIN_NAME]) ; "parent_is_no_namespace")]
+    #[test_case(scratch_dirs(&[RELEASE]).join(PLAIN_NAME) ; "below_a_scratch_directory")]
+    #[test_case(
+        Path::new(TEMP_ROOT).join(RELEASE).join(derived_phrase(RELEASE, PROJECT.as_bytes()))
+        ; "bare_phrase"
+    )]
+    fn keeps_a_temp_dir_that_is_no_scratch_directory(temp_dir: PathBuf) {
+        assert_eq!(unnested_temp_root(&temp_dir, &[RELEASE, DEBUG]), temp_dir);
     }
 }

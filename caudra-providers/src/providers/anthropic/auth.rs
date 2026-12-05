@@ -5,8 +5,8 @@ use std::time::{Duration, Instant};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use caudra_config::client::HttpClient;
-use caudra_storage::accounts::{AccountIdentity, StoredSecret};
 use caudra_storage::auth::{OAuthTokens, now_millis};
+use caudra_storage::credentials::{AccountIdentity, StoredSecret};
 use http::Request;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -14,11 +14,11 @@ use sha2::{Digest, Sha256};
 use tracing::{debug, warn};
 
 use crate::AgentError;
-use crate::accounts::LoginCredential;
-use crate::accounts::login_flow::{
+use crate::credentials::LoginCredential;
+use crate::credentials::login_flow::{
     Challenge, LoginCancel, LoginError, LoginErrorKind, PastedLines, Redirect, expiry,
 };
-use crate::providers::oauth::{AccountStore, RefreshReason};
+use crate::providers::oauth::{CredentialStore, RefreshReason};
 use crate::providers::{ResolvedAuth, exchange_client, urlenc};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -200,7 +200,7 @@ pub(crate) fn build_oauth_resolved(tokens: &OAuthTokens) -> ResolvedAuth {
 }
 
 pub(crate) fn refresh_from_storage(
-    store: &AccountStore,
+    store: &CredentialStore,
     rejected_accesses: &[String],
 ) -> Result<OAuthTokens, AgentError> {
     store.refresh(

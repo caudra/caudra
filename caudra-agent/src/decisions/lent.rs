@@ -84,13 +84,13 @@ mod tests {
     use caudra_config::providers::ProvidersConfig;
     use caudra_decision::{DecisionEngine, DecisionError};
     use caudra_providers::AgentError;
-    use caudra_providers::accounts::hub::{
-        HubAssignment, HubCredentials, Lease, Lent, LentEndpoints, install_hub_credentials,
+    use caudra_providers::credentials::hub::{
+        HubAssignment, HubLeases, Lease, Lent, LentEndpoints, install_hub_leases,
     };
     use caudra_storage::StateDir;
-    use caudra_storage::accounts::{AccountName, StoredAccountHealth};
     use caudra_storage::active_endpoint::EndpointSelection;
     use caudra_storage::auth::save_decision_credentials;
+    use caudra_storage::credentials::{CredentialName, StoredCredentialHealth};
     use caudra_storage::decisions::ACTIVE_DECISION_ENDPOINT;
     use serde_json::json;
     use tempfile::TempDir;
@@ -108,7 +108,7 @@ mod tests {
     const DEFINITION: &str = "definition-digest";
     const STATUS_OK: u16 = 200;
     const WAIT: Duration = Duration::from_secs(30);
-    const UNREACHABLE: &str = "no hub in this test lends accounts";
+    const UNREACHABLE: &str = "no hub in this test lends credentials";
 
     /// A hub that lends this node one decision endpoint, keyed, while
     /// `key` holds its lease.
@@ -117,12 +117,12 @@ mod tests {
         key: Mutex<Option<String>>,
     }
 
-    impl HubCredentials for LendingHub {
+    impl HubLeases for LendingHub {
         fn assigned(&self) -> Vec<HubAssignment> {
             Vec::new()
         }
 
-        fn held(&self, _: &str, _: &str, _: &AccountName) -> Option<Lease> {
+        fn held(&self, _: &str, _: &str, _: &CredentialName) -> Option<Lease> {
             None
         }
 
@@ -130,7 +130,7 @@ mod tests {
             &self,
             _: &str,
             _: &str,
-            _: &AccountName,
+            _: &CredentialName,
             _: Option<&str>,
         ) -> Result<Lease, AgentError> {
             Err(AgentError::Config {
@@ -138,7 +138,7 @@ mod tests {
             })
         }
 
-        fn report_quota(&self, _: &str, _: &str, _: &AccountName, _: &StoredAccountHealth) {}
+        fn report_quota(&self, _: &str, _: &str, _: &CredentialName, _: &StoredCredentialHealth) {}
 
         fn lent_endpoints(&self) -> LentEndpoints {
             LentEndpoints {
@@ -184,7 +184,7 @@ mod tests {
             endpoint,
             key: Mutex::new(Some(HUB_KEY.to_owned())),
         });
-        install_hub_credentials(Arc::clone(&hub) as Arc<dyn HubCredentials>);
+        install_hub_leases(Arc::clone(&hub) as Arc<dyn HubLeases>);
         let root = TempDir::new().unwrap();
         let dir = StateDir::from_path(root.path().into());
         save_decision_credentials(&dir, NAME, LOCAL_KEY).unwrap();

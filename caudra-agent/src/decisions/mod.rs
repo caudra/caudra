@@ -1238,7 +1238,7 @@ impl Decisions {
             .iter()
             .map(|(usage, cost)| TurnUsage {
                 provider: provider.into(),
-                account: String::new(),
+                credential: String::new(),
                 model: model.into(),
                 cwd: cwd.into(),
                 purpose: LedgerPurpose::Decision,

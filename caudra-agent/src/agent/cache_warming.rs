@@ -166,7 +166,7 @@ pub struct FinishedRequest<'a> {
     pub model: &'a Arc<Model>,
     pub fast: bool,
     pub billing: Billing,
-    pub account: Option<String>,
+    pub credential: Option<String>,
     pub warm: Option<Warmable>,
     pub events: &'a EventSender,
 }
@@ -403,7 +403,7 @@ struct Episode {
     prompt: u64,
     model: Arc<Model>,
     fast: bool,
-    account: Option<String>,
+    credential: Option<String>,
     billing: Billing,
     prices: Prices,
     ttl: Duration,
@@ -443,7 +443,7 @@ struct Shot {
     model: Arc<Model>,
     fast: bool,
     billing: Billing,
-    account: Option<String>,
+    credential: Option<String>,
     prompt: u64,
     phase: &'static str,
     events: EventSender,
@@ -688,7 +688,7 @@ impl Inner {
             Warmable::Handle(handle) => (None, handle.ttl()),
             Warmable::Shadow(ttl) => (None, ttl),
         };
-        let routed = handle.as_ref().and_then(|handle| handle.account());
+        let routed = handle.as_ref().and_then(|handle| handle.credential());
         state.episodes_armed += 1;
         Some(Episode {
             id: state.episodes_armed,
@@ -704,10 +704,10 @@ impl Inner {
             prompt,
             model: Arc::clone(request.model),
             fast: request.fast,
-            account: routed
-                .map(|account| account.name.clone())
-                .or(request.account),
-            billing: routed.map_or(request.billing, |account| account.billing),
+            credential: routed
+                .map(|credential| credential.name.clone())
+                .or(request.credential),
+            billing: routed.map_or(request.billing, |credential| credential.billing),
             prices,
             ttl,
             settled: None,
@@ -797,7 +797,7 @@ impl Inner {
             model: Arc::clone(&episode.model),
             fast: episode.fast,
             billing: episode.billing,
-            account: episode.account.clone(),
+            credential: episode.credential.clone(),
             prompt: episode.prompt,
             phase: episode.phase(),
             events: episode.events.clone(),
@@ -843,7 +843,7 @@ impl Inner {
             agent = self.agent(),
             provider = %shot.model.provider,
             model = %shot.model.id,
-            account = shot.account.as_deref().unwrap_or_default(),
+            credential = shot.credential.as_deref().unwrap_or_default(),
             phase = shot.phase,
             age_ms = u64::try_from(shot.fired.as_millis()).unwrap_or(u64::MAX),
             prompt_tokens = shot.prompt,
@@ -865,7 +865,7 @@ impl Inner {
             provider: shot.model.provider.to_string(),
             model: shot.model.id.clone(),
             purpose: LedgerPurpose::CacheWarm,
-            account: shot.account.clone(),
+            credential: shot.credential.clone(),
         });
         if self.context.subagent.is_none() {
             state.spend.push(WarmSpend {
@@ -991,7 +991,7 @@ impl Inner {
             kind,
             mode: mode.as_str().to_owned(),
             provider: episode.model.provider.to_string(),
-            account: episode.account.clone().unwrap_or_default(),
+            credential: episode.credential.clone().unwrap_or_default(),
             model: episode.model.id.clone(),
             cwd: self.context.cwd.clone(),
             started_at: episode.started_ms,
@@ -1073,7 +1073,7 @@ impl Records {
                 kind = episode.kind.as_str(),
                 mode = %episode.mode,
                 provider = %episode.provider,
-                account = %episode.account,
+                credential = %episode.credential,
                 model = %episode.model,
                 gap_ms = episode.gap_ms,
                 prompt_tokens = episode.prompt_tokens,
@@ -1328,7 +1328,7 @@ mod tests {
                 model: &self.model,
                 fast: false,
                 billing: Billing::Api,
-                account: None,
+                credential: None,
                 warm: Some(warm),
                 events: &self.events,
             });

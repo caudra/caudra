@@ -1,13 +1,13 @@
-//! What the hub works on for its nodes' hub accounts, bounded: the lease
+//! What the hub works on for its nodes' hub credentials, bounded: the lease
 //! requests and quota readings each link, and every link together, may
 //! have in flight, and one vault lend shared by every request that asks
-//! the same of an account at once, so one refresh serves them.
+//! the same of a credential at once, so one refresh serves them.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
-use caudra_providers::accounts::hub::Lease;
+use caudra_providers::credentials::hub::Lease;
 
 /// How many lease requests the hub works on for one link at once.
 const MAX_LEASES_PER_LINK: usize = 8;
@@ -60,7 +60,7 @@ pub(super) enum Lent {
     Failed,
 }
 
-/// The provider, the account, and the token the node saw refused.
+/// The provider, the credential, and the token the node saw refused.
 type LendKey = (String, String, Option<String>);
 
 #[derive(Default)]
@@ -116,20 +116,20 @@ impl LeaseWork {
         ])
     }
 
-    /// What `lend` came to for `provider`'s `account` and the token
+    /// What `lend` came to for `provider`'s `credential` and the token
     /// `rejected`: run here, or, while a lend of the same is running,
     /// that one's answer. Blocks, so async code calls it off the runtime's
     /// workers.
     pub(super) fn lend(
         &self,
         provider: &str,
-        account: &str,
+        credential: &str,
         rejected: Option<&str>,
         lend: impl FnOnce() -> Lent,
     ) -> Lent {
         let key = (
             provider.to_owned(),
-            account.to_owned(),
+            credential.to_owned(),
             rejected.map(str::to_owned),
         );
         let (flight, leading) = {
@@ -173,12 +173,12 @@ mod tests {
     use std::sync::{Arc, Barrier};
     use std::thread;
 
-    use caudra_providers::accounts::hub::Lease;
+    use caudra_providers::credentials::hub::Lease;
 
     use super::{LeaseWork, Lent, LinkWork, MAX_LEASES, MAX_LEASES_PER_LINK};
 
     const PROVIDER: &str = "openrouter";
-    const ACCOUNT: &str = "work";
+    const CREDENTIAL: &str = "work";
     const KEY: &str = "sk-canary-key";
     const ASKING: usize = 4;
     /// The flight's holders besides its waiters: the map, the leader, and
@@ -208,10 +208,10 @@ mod tests {
         assert!(work.lease(&LinkWork::default()).is_none());
     }
 
-    /// Requests that ask the same of an account while its lend runs wait
+    /// Requests that ask the same of a credential while its lend runs wait
     /// for that lend's answer instead of running their own.
     #[test]
-    fn concurrent_lends_of_one_account_run_once() {
+    fn concurrent_lends_of_one_credential_run_once() {
         let work = LeaseWork::default();
         let (ran, release) = (AtomicUsize::new(0), Barrier::new(2));
         let lend = || {
@@ -224,7 +224,7 @@ mod tests {
 
         let answers: Vec<Lent> = thread::scope(|scope| {
             let leader = scope.spawn(|| {
-                work.lend(PROVIDER, ACCOUNT, None, || {
+                work.lend(PROVIDER, CREDENTIAL, None, || {
                     release.wait();
                     lend()
                 })
@@ -236,7 +236,7 @@ mod tests {
                 thread::yield_now();
             };
             let followers: Vec<_> = (0..ASKING)
-                .map(|_| scope.spawn(|| work.lend(PROVIDER, ACCOUNT, None, lend)))
+                .map(|_| scope.spawn(|| work.lend(PROVIDER, CREDENTIAL, None, lend)))
                 .collect();
             while Arc::strong_count(&flight) < LEADER_HOLDS + ASKING {
                 thread::yield_now();

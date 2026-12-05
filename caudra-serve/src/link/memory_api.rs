@@ -17,7 +17,7 @@ use tokio::task;
 
 use super::LinkHub;
 #[cfg(test)]
-use super::hub_accounts::Pause;
+use super::hub_credentials::Pause;
 use crate::routes::AppState;
 
 pub(crate) const COLLECTIONS_PATH: &str = "/api/memory/collections";
@@ -200,7 +200,7 @@ async fn change(
             return Ok(Err(refusal(StatusCode::NOT_FOUND, NO_NODE)));
         }
         #[cfg(test)]
-        links.hub_accounts.paused(Pause::Checked);
+        links.hub_credentials.paused(Pause::Checked);
         let changed = match member {
             true => sync.share(&collection, &node),
             false => sync.unshare(&collection, &node),

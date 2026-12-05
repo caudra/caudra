@@ -4,7 +4,7 @@ use caudra_storage::StateDir;
 use flume::Sender;
 use serde_json::Value;
 
-use crate::accounts::AccountCredential;
+use crate::credentials::ResolvedCredential;
 use crate::model::{Model, ModelInfo};
 use crate::model_data::{Current, current};
 use crate::provider::{BoxFuture, Provider, WireRequest};
@@ -30,7 +30,7 @@ static CATALOG_CHAT_CONFIG: OpenAiCompatConfig = OpenAiCompatConfig {
 pub struct Opencode {
     chat_compat: OpenAiCompatProvider,
     auth: Option<Arc<Mutex<ResolvedAuth>>>,
-    /// The account's key for Zen itself. Every other catalog provider a model
+    /// The credential's key for Zen itself. Every other catalog provider a model
     /// routes to signs with its own.
     zen_key: Option<String>,
     system_prefix: Option<String>,
@@ -78,12 +78,15 @@ fn route(
 }
 
 impl Opencode {
-    pub fn new(account: &AccountCredential, timeouts: super::Timeouts) -> Result<Self, AgentError> {
-        Self::with_catalog(account, timeouts, current())
+    pub fn new(
+        credential: &ResolvedCredential,
+        timeouts: super::Timeouts,
+    ) -> Result<Self, AgentError> {
+        Self::with_catalog(credential, timeouts, current())
     }
 
     pub(crate) fn with_catalog(
-        account: &AccountCredential,
+        credential: &ResolvedCredential,
         timeouts: super::Timeouts,
         data: Arc<Current>,
     ) -> Result<Self, AgentError> {
@@ -91,7 +94,7 @@ impl Opencode {
             data,
             chat_compat: OpenAiCompatProvider::new(&CATALOG_CHAT_CONFIG, timeouts),
             auth: None,
-            zen_key: account.optional_api_key().map(str::to_owned),
+            zen_key: credential.optional_api_key().map(str::to_owned),
             system_prefix: None,
         })
     }

@@ -136,6 +136,21 @@ fn phrase(seed: &[u8; SEED_BYTES]) -> String {
     )
 }
 
+/// Whether `name` is a label followed by a [`phrase`], the shape every project
+/// scratch directory is named in.
+pub(crate) fn ends_with_phrase(name: &str) -> bool {
+    let mut parts = name.rsplitn(4, '-');
+    let (Some(noun), Some(second), Some(first), Some(label)) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    !label.is_empty()
+        && NOUNS.contains(&noun)
+        && ADJECTIVES.contains(&second)
+        && ADJECTIVES.contains(&first)
+}
+
 pub(crate) fn random_phrase() -> String {
     random_task_id().expect("rng failed")
 }
@@ -166,7 +181,7 @@ pub fn derived_phrase(domain: &str, value: &[u8]) -> String {
 mod tests {
     use super::{
         DESCRIPTIVE_ID_ATTEMPTS, DESCRIPTIVE_ID_BASE_LEN, DESCRIPTIVE_ID_MAX_LEN,
-        DescriptiveIdCandidates, derived_phrase, random_phrase,
+        DescriptiveIdCandidates, derived_phrase, ends_with_phrase, random_phrase,
     };
     use test_case::test_case;
 
@@ -282,5 +297,15 @@ mod tests {
             "{SHAPE}: {phrase}"
         );
         assert_ne!(words[0], words[1], "{STUTTER}: {phrase}");
+    }
+
+    #[test_case(format!("app-{PINNED}"), true ; "label_and_phrase")]
+    #[test_case(format!("my-app-{PINNED}"), true ; "hyphenated_label")]
+    #[test_case(PINNED.to_owned(), false ; "bare_phrase")]
+    #[test_case(format!("-{PINNED}"), false ; "empty_label")]
+    #[test_case("app-foo-bar-baz".to_owned(), false ; "words_off_the_lists")]
+    #[test_case("tmp".to_owned(), false ; "one_word")]
+    fn recognizes_a_name_ending_in_a_phrase(name: String, expected: bool) {
+        assert_eq!(ends_with_phrase(&name), expected);
     }
 }

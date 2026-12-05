@@ -250,8 +250,8 @@ impl Chat {
         matches!(
             event,
             AgentEvent::StreamReset
-                | AgentEvent::AccountRouted { .. }
-                | AgentEvent::AccountExhausted(_)
+                | AgentEvent::CredentialRouted { .. }
+                | AgentEvent::CredentialExhausted(_)
                 | AgentEvent::ModelRerouted(_)
                 | AgentEvent::SettingsChanged { .. }
                 | AgentEvent::TaskAdmitted(_)
@@ -447,8 +447,8 @@ impl Chat {
             }
             AgentEvent::DecisionSettled(pending) => self.end_decision_wait(*pending),
             AgentEvent::StreamReset
-            | AgentEvent::AccountRouted { .. }
-            | AgentEvent::AccountExhausted(_)
+            | AgentEvent::CredentialRouted { .. }
+            | AgentEvent::CredentialExhausted(_)
             | AgentEvent::ModelRerouted(_)
             | AgentEvent::SettingsChanged { .. }
             | AgentEvent::TaskAdmitted(_)
@@ -4296,7 +4296,7 @@ pub(crate) mod tests {
             purpose,
             cost: None,
             billing: Billing::Api,
-            account: None,
+            credential: None,
             context_size: None,
             context_window: 0,
         }))
