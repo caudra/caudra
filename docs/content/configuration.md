@@ -278,6 +278,7 @@ automations = true
 | `connect` | `false` | `caudra connect`: reach the web server from anywhere through a relay, set up in [`[connect]`](#connect). Needs `serve` too. |
 | `push` | `false` | Push notifications from the web server to the mobile apps, set up in [`[push]`](#push): a session that asks for permission or an answer, finishes a turn, or fails reaches each phone whose app is not connected. Needs `serve` too. |
 | `graphs` | `false` | The [`code`](/docs/code/) tool's `graph` module and the `graph` tool behind it, which create, query and patch `.cgraph` files of objects, links and sourced claims. |
+| `apps` | `false` | [Apps](/docs/apps/): tools the agent writes in TypeScript, publishes, and calls in later sessions, with state that lasts, within the limits in [`[apps]`](#apps). Turns on the [`code`](/docs/code/) tool's `apps` module and the `caudra-app-dev` skill. |
 
 Each switch is independent, so turning one on never turns on another. A missing file, table, or key leaves a switch off, and an unknown key is an error.
 
@@ -889,6 +890,18 @@ Only the permission question set currently supports a user-global file override:
 | `allow_private_network` | bool | `false` | - | - | Let `http()` in automations reach loopback and private network hosts. Without it, automations reach public hosts only |
 
 [Automations](/docs/automations/) are experimental and need `automations = true` under [`[experimental]`](#experimental-features). Only the global `caudra.toml` may hold this table. Caudra rejects a project `.caudra/caudra.toml` that contains it, even an empty one, so a repository cannot raise these limits or let automations reach a private network.
+
+### `[apps]`
+
+| Field | Type | Default | Min | Max | Description |
+|-------|------|---------|-----|-----|-------------|
+| `wall_time_secs` | u32 | `30` | 1 | 600 | Longest one tool call may run, in seconds, its HTTP requests included |
+| `memory_mb` | u32 | `64` | 16 | 1024 | Memory one tool call may use, in MiB |
+| `host_calls` | u32 | `1000` | 1 | 100000 | Most `ctx` calls, such as state reads and HTTP requests, in one tool call |
+| `state_mb` | u32 | `16` | 1 | 1024 | State one app may keep, keys and values together, in MiB. A call that would grow it past this fails and writes nothing |
+| `allow_private_network` | bool | `false` | - | - | Let `ctx.http` in apps reach loopback and private network hosts. Without it, apps reach public hosts only |
+
+[Apps](/docs/apps/) are experimental and need `apps = true` under [`[experimental]`](#experimental-features). The limits apply to each call of an app's tool. Only the global `caudra.toml` may hold this table. Caudra rejects a project `.caudra/caudra.toml` that contains it, even an empty one, so a repository cannot raise these limits or let apps reach a private network.
 
 ### `[autopilot]`
 

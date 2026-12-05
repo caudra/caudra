@@ -22,6 +22,7 @@ use futures_lite::future;
 use serde_json::{Map, Value};
 
 use super::MODULE_DOCS;
+use super::apps;
 use super::args::{bind, text};
 use super::board::BoardModule;
 use super::decide::DecisionsModule;
@@ -33,7 +34,7 @@ use super::module::{
     AbsentModule, CallFailure, DurablePlan, HostCallPlan, HostModule, MODULE_INTERFACE, MemberDoc,
     ModuleDoc, Prepared, ToolCallPlan,
 };
-use super::names::{HELP, MCP_MODULE, MESSAGING_MODULE, renamed};
+use super::names::{APPS_MODULE, HELP, MCP_MODULE, MESSAGING_MODULE, renamed};
 use super::output::{
     CALL_SOURCE, CodeCall, CodeCallStatus, CodeOutcome, CodeOutput, CodeProgressEvent,
     HostedResult, written_call,
@@ -283,6 +284,11 @@ async fn modules(ctx: &ToolContext) -> Option<Vec<Arc<dyn HostModule>>> {
         .position(|module| module.doc().namespace == MESSAGING_MODULE)
         .map_or(0, |index| index + 1);
     modules.insert(after_messaging, mcp);
+    let taken = modules
+        .iter()
+        .flat_map(|module| module.namespaces())
+        .collect();
+    modules.push(apps::module(ctx, taken).await);
     Some(modules)
 }
 
@@ -1709,6 +1715,7 @@ fn changes_state(ctx: &ToolContext, tool: &str, input: &Value) -> bool {
 fn guard_name(module: &str, row: &CodeCall) -> String {
     let call = match module {
         MCP_MODULE => row.qualified_name(),
+        APPS_MODULE if row.server != APPS_MODULE => row.qualified_name(),
         _ => row.tool.clone(),
     };
     format!("{module}{GUARD_NAME_SEPARATOR}{call}")

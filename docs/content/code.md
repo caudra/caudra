@@ -88,6 +88,7 @@ A module is a namespace of async calls that reach beyond the runtime. `await` ea
 | `typst` | `check`, `compile`, `preview`, `templates`, `new`: Typst documents compiled to PDF, PNG, or SVG, as [Typst](#typst) describes |
 | `host` | `environment`: the capabilities of the machine that runs commands |
 | `automation` | `list`, `validate`, `history`, `arm`, `disarm`, `delete` |
+| `apps` | `list`, `checkout`, `validate`, `test`, `try`, `publish`, `rollback`, `logs`, `call`: [apps](/docs/apps/), experimental. Each published app is also a namespace of its own, such as `standup` |
 | `browser` | `open`, `observe`, `perform`, `read`, `run`, and more: the [built-in browser](/docs/serve/#built-in-browser-experimental) |
 | `pstack` | `log`, `check_plan`, `worktree_audit`, `watch_pr`, `orch`, `statechart`: [pstack's scripts](#pstack-scripts), only while the pstack skill is on |
 
@@ -443,6 +444,9 @@ Starting a run needs no permission prompt. The `code` tool is allowed by default
 | `image`, `render`, `sheet`, `drawing`, `typst`, `host`, `automation`, `browser` | Under the rules of the tool the call runs, such as `image_generate`. The prompt shows the call as the snippet made it |
 | `pstack.log()`, an `orch` command that changes the store, `statechart`'s `from-spec` and `from-chart` | Asks, scoped to `pstack:<script>`, naming the log file, store directory, or the input's folder and the output folder, so file rules and protected paths apply. Plan mode refuses them, because they write files |
 | `pstack.check_plan()`, `pstack.worktree_audit()`, `pstack.watch_pr()`, `statechart`'s help and `compare`, `orch`'s help and read-only commands such as `unit list`, `gate list`, and `frontier show` | Asks, scoped to `pstack:<script>`, naming the file or store a call reads. Plan mode allows them. `worktree_audit` still fetches the base branch |
+| An app's tool, or `apps.call()` | Asks, scoped to `app:<app>.<tool>`, as [app permissions](/docs/apps/#permissions) describe |
+| `apps.try()`, `apps.publish()`, `apps.rollback()` | Asks, scoped to `apps.try:<app>.<tool>`, `apps.publish:<app>`, or `apps.rollback:<app>`. The publish prompt shows the capability changes |
+| `apps.list()`, `apps.checkout()`, `apps.validate()`, `apps.test()`, `apps.logs()` | Allowed. A draft outside the project's read roots is refused |
 | `help()`, `mcp.search()`, `mcp.servers()` | Allowed |
 
 A deny rule for `code` itself blocks every run. `code` cannot be disabled with `disabled_tools` or a profile, because the modules live in it. Turn off a module's [tool group](/docs/system-prompts/#tool-groups) instead.

@@ -314,6 +314,26 @@ fn invoke_commits_state_and_the_ledger_row_together() {
 }
 
 #[test]
+fn a_page_of_runs_past_the_cap_is_cut_to_it() {
+    let fixture = fixture();
+    fixture
+        .invoke("add", json!({ "amount": 1 }), &Host::default())
+        .unwrap();
+    assert_eq!(fixture.apps.runs(APP, None, usize::MAX).unwrap().len(), 1);
+}
+
+#[test]
+fn the_installed_list_names_the_active_revision_and_its_header() {
+    let fixture = fixture();
+    let [installed] = fixture.apps.installed().unwrap().try_into().unwrap();
+    assert_eq!(installed.meta.name, APP);
+    assert_eq!(
+        Some(installed.revision),
+        fixture.apps.store().active(APP).unwrap()
+    );
+}
+
+#[test]
 fn a_failing_tool_commits_nothing_but_a_failed_run() {
     let fixture = fixture();
     let host = Host::default();

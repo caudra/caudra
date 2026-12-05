@@ -194,6 +194,7 @@ syn = { version = "3.0.9", features = ["full"] }
 quote = "1"
 proc-macro2 = "1"
 caudra-agent = { path = "caudra-agent" }
+caudra-apps = { path = "caudra-apps" }
 caudra-acp = { path = "caudra-acp" }
 caudra-browser = { path = "caudra-browser" }
 caudra-code-intel = { path = "caudra-code-intel" }

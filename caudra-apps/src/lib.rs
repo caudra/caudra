@@ -26,3 +26,7 @@ pub use meta::{AppMeta, MetaError, ToolSpec, Uses, parse_app};
 pub use store::{Published, Revision, RevisionStore, StoreError};
 pub use testing::{TestResult, run_tests};
 pub use validate::{Diagnostic, Report, validate, validate_dir};
+
+/// The `caudra-app-dev` builtin skill: the authoring guide, named and described by its
+/// frontmatter. It lives beside the engine so its example is tested against it.
+pub const APP_SKILL: &str = include_str!("../skill/SKILL.md");

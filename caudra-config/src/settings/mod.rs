@@ -20,8 +20,9 @@ use crate::global_file::GlobalFileError;
 use crate::interpolation::is_whole_reference;
 use crate::settings_file::{GlobalSettingsFile, KeyChange, ProjectSettings};
 use crate::websearch::{WEBSEARCH_KEY, WebsearchBackendName, WebsearchConfig};
+use crate::apps::APPS_TABLE;
 use crate::{
-    AgentConfig, AutomationsConfig, AutopilotConfig, ConfigField, FieldScope, MessagingConfig,
+    AgentConfig, AppsConfig, AutomationsConfig, AutopilotConfig, ConfigField, FieldScope, MessagingConfig,
     ProviderConfig, RetentionConfig, SKILL_OPTIONS, SnapshotsConfig, StorageConfig,
     TOP_LEVEL_FIELDS, UiConfig, WebConfig, WorktreesConfig,
 };
@@ -251,13 +252,22 @@ const AUTOPILOT: Section = Section {
 const AUTOMATIONS: Section = Section {
     id: SectionId::Automations,
     title: "Automations",
-    tables: &[SettingsTable {
-        path: &["automations"],
-        fields: AutomationsConfig::FIELDS,
-        docs: "configuration#automations",
-        title: "Automations",
-        summary: "What automations may start and reach.",
-    }],
+    tables: &[
+        SettingsTable {
+            path: &["automations"],
+            fields: AutomationsConfig::FIELDS,
+            docs: "configuration#automations",
+            title: "Automations",
+            summary: "What automations may start and reach.",
+        },
+        SettingsTable {
+            path: &[APPS_TABLE],
+            fields: AppsConfig::FIELDS,
+            docs: "configuration#apps",
+            title: "Apps",
+            summary: "How long, how large and how far one call of an app's tool may go.",
+        },
+    ],
 };
 /// Served to a node's settings page only: the terminal tunes decisions on its `/decisions` page.
 const DECISIONS: Section = Section {

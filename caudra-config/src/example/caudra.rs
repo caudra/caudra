@@ -9,6 +9,7 @@ use crate::images::{IMAGES_TABLE, ImagesConfig};
 use crate::link::LINK_TABLE;
 use crate::memory::{COLLECTIONS_TABLE, MEMORY_TABLE, MemoryConfig};
 use crate::models::ModelsConfig;
+use crate::apps::{APPS_TABLE, AppsConfig};
 use crate::push::{PUSH_TABLE, PushConfig};
 use crate::shell_env::ShellEnvConfig;
 use crate::steering::{SteeringConfig, SteeringRule, SteeringRulesConfig};
@@ -58,6 +59,8 @@ const THRESHOLDS_ABOUT: &str = "Probabilities between 0 and 1. Flags trigger at 
      threshold, goal prescreening skips at or below its own, and enforcing rerank features \
      prune or demote candidates below the relevance floor.";
 const AUTOMATIONS_ABOUT: &str = "Limits for automations, which need `automations = true` under \
+     [experimental]. Only the global caudra.toml may hold this table.";
+const APPS_ABOUT: &str = "Limits on one call of an app's tool, which need `apps = true` under \
      [experimental]. Only the global caudra.toml may hold this table.";
 const WEBSEARCH_ABOUT: &str = "Backends of the websearch tool. Only the global caudra.toml may \
      hold this table and its backend tables, because they hold credentials and decide where \
@@ -201,6 +204,7 @@ fn tables() -> Vec<Table> {
             AutomationsConfig::FIELDS,
         )
         .about(AUTOMATIONS_ABOUT),
+        Table::of(Header::Fixed(APPS_TABLE.into()), AppsConfig::FIELDS).about(APPS_ABOUT),
         Table::of(Header::Fixed("autopilot".into()), AutopilotConfig::FIELDS)
             .about(AUTOPILOT_ABOUT),
         Table::of(Header::Fixed("web".into()), WebConfig::FIELDS).about(WEB_ABOUT),

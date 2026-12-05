@@ -1164,6 +1164,7 @@ dependencies = [
  "base64 0.23.1",
  "bitcode",
  "bitflags 2.13.2",
+ "caudra-apps",
  "caudra-automation",
  "caudra-browser",
  "caudra-config",
@@ -2278,6 +2279,7 @@ version = "0.2.0-preview.17"
 dependencies = [
  "async-trait",
  "caudra-agent",
+ "caudra-apps",
  "caudra-automation",
  "caudra-code-intel",
  "caudra-config",

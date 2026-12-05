@@ -1,0 +1,1992 @@
+//! Apps as a host module: every installed app a namespace whose tools are async methods, beside
+//! the `apps` namespace that drafts, checks, publishes and inspects them.
+//!
+//! A tool call asks as `app:<app>.<tool>` under the `code` tool, and its `read_only` header
+//! decides plan and read-only modes. Each app is bound to the revision active when the run
+//! started, so a call refuses an app published again since. Builtin modules and MCP
+//! servers keep their names: an app whose name one of them holds stays reachable only through
+//! `apps.call`.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use caudra_apps::{
+    AppMeta, Apps, Bundle, Caller, Installed, InvokeError, MAX_RUNS_PAGE, Revision, ToolSpec,
+    TrialState, parse_app, run_tests, validate_dir,
+};
+use caudra_config::{Feature, ToolKey};
+use caudra_storage::StateDir;
+use caudra_storage::apps::{Principal, RunRecord};
+use caudra_storage::id::AppRunId;
+use serde_json::{Map, Value, json};
+use similar::TextDiff;
+
+use super::args::{bind, count, required_text, text};
+use super::gateway::Permission;
+use super::js::GONE;
+use super::module::{
+    AbsentModule, CallFailure, CallRun, Declaration, HostCallPlan, HostModule, MemberDoc,
+    ModuleDoc, Prepared,
+};
+use super::names::{APPS_MODULE, is_reserved};
+use super::output::CodeCall;
+use super::runner::{
+    ErrorCode, ScriptCall, ScriptError, ScriptErrorKind, ScriptInvocation, ScriptName,
+};
+use super::types::{Fallback, Param, Type};
+use crate::apps::host::{AgentAppHost, SecretSources};
+use crate::apps::shared;
+use crate::mcp::code::signature::{namespace_declaration, signature};
+use crate::mcp::code::view::ToolView;
+use crate::mcp::output::{McpBlock, McpOutput};
+use crate::permissions::{
+    PermissionExecutorKind, PermissionResource, PermissionResourceAccess, PermissionResourceKind,
+    PermissionRisk, PermissionSubject,
+};
+use crate::scratch;
+use crate::tools::registry::{PermissionIntent, PermissionScopes};
+use crate::tools::{CODE_TOOL_NAME, ToolContext, ToolFailure, native};
+
+pub const EXPERIMENT_OFF: &str =
+    "apps are off: set `[experimental] apps = true` in the global caudra.toml to use them";
+const NO_STATE: &str = "apps are unavailable: Caudra has no state directory";
+const NO_SCRATCH: &str = "apps.checkout() needs a scratch directory, and this session has none";
+/// The interface an app's namespace is typed as, inside the namespace's own declarations.
+const APP_INTERFACE: &str = "App";
+const APP_RESOURCE: &str = "app";
+const APP_SCOPE_PREFIX: &str = "app:";
+const CHECKOUTS_DIR: &str = "apps";
+const SHORT_DIGEST: usize = 12;
+const MAX_CHECKOUTS: usize = 100;
+const DEFAULT_LOGS: usize = 20;
+const BINDING_APP: &str = "app";
+const BINDING_REVISION: &str = "revision";
+const BUILTIN: &str = "builtin";
+const DIFF_CONTEXT: usize = 3;
+const MAX_DIFF_LINES: usize = 200;
+const MAX_DIFF_BYTES: usize = 16 * 1024;
+const MAX_DIFF_LINE_BYTES: usize = 400;
+const ACTIVE_SOURCE: &str = "active/app.ts";
+const DRAFT_SOURCE: &str = "draft/app.ts";
+const TARGET_SOURCE: &str = "target/app.ts";
+const MCP: &str = "mcp";
+
+const LIST: &str = "list";
+const CHECKOUT: &str = "checkout";
+const VALIDATE: &str = "validate";
+const TEST: &str = "test";
+const TRY: &str = "try";
+const PUBLISH: &str = "publish";
+const ROLLBACK: &str = "rollback";
+const LOGS: &str = "logs";
+const CALL: &str = "call";
+
+const NAME_PARAM: &str = "name";
+const DIR_PARAM: &str = "dir";
+const TOOL_PARAM: &str = "tool";
+const INPUT_PARAM: &str = "input";
+const REVISION_PARAM: &str = "revision";
+const EXPECTED_PARAM: &str = "expected";
+const LIMIT_PARAM: &str = "limit";
+const BEFORE_PARAM: &str = "before";
+const CHECKOUT_PARAMS: &[&str] = &[NAME_PARAM, REVISION_PARAM];
+const DIR_PARAMS: &[&str] = &[DIR_PARAM];
+const TRY_PARAMS: &[&str] = &[DIR_PARAM, TOOL_PARAM, INPUT_PARAM];
+const PUBLISH_PARAMS: &[&str] = &[DIR_PARAM, EXPECTED_PARAM];
+const ROLLBACK_PARAMS: &[&str] = &[NAME_PARAM, REVISION_PARAM];
+const LOGS_PARAMS: &[&str] = &[NAME_PARAM, LIMIT_PARAM, BEFORE_PARAM];
+const CALL_PARAMS: &[&str] = &[NAME_PARAM, TOOL_PARAM, INPUT_PARAM];
+
+const NAME: Param = Param::required(NAME_PARAM, Type::Str, "The app's name.");
+const DIR: Param = Param::required(
+    DIR_PARAM,
+    Type::Str,
+    "The draft directory, absolute or relative to the project.",
+);
+const INPUT: Param = Param::positional(
+    INPUT_PARAM,
+    Type::Dict,
+    Fallback::Null,
+    "The tool's input object, `{}` when left out.",
+);
+
+pub static DOC: ModuleDoc = ModuleDoc {
+    cues: &["app", "apps", "publish"],
+    namespace: APPS_MODULE,
+    summary: "`apps`: TypeScript tools with durable state that you write and publish, each app a namespace; drafts, tests, publish, run logs",
+    page: "apps: published bundles of TypeScript tools with durable state. Each installed app is a namespace whose tools take one input object: `await standup.add_note({ text: \"ship it\" })`. Load the `caudra-app-dev` skill before writing or changing an app.\n\
+A draft is a directory holding `app.ts` and optional `tests/*.json`. Check it with `validate` and `test`, then `publish` it. Each tool call asks permission as `app:<app>.<tool>`. A `read_only` tool may run in plan mode. A run calls each app at the revision it started with, and refuses the call once the app was published again.\n\
+An app whose name a builtin module or an MCP server holds is shadowed: `list()` flags it, and `call()` still reaches it.",
+    members: &[
+        MemberDoc {
+            name: LIST,
+            params: &[],
+            returns: Type::List(&Type::Dict),
+            replay_safe: true,
+            read_first: false,
+            page: "Lists the installed apps as `{name, description, revision, published_at, tools, uses, shadowed_by}`. Each tool has `name`, `description`, `read_only` and `destructive`, and `shadowed_by` is `\"builtin\"`, `\"mcp\"` or null.",
+        },
+        MemberDoc {
+            name: CHECKOUT,
+            params: &[
+                NAME,
+                Param::positional(
+                    REVISION_PARAM,
+                    Type::Str,
+                    Fallback::Null,
+                    "A revision digest or its prefix; the active revision when left out.",
+                ),
+            ],
+            returns: Type::Dict,
+            replay_safe: false,
+            read_first: false,
+            page: "Writes a revision into a new directory under the scratch directory to edit as a draft, and returns `{dir, revision}`.",
+        },
+        MemberDoc {
+            name: VALIDATE,
+            params: &[DIR],
+            returns: Type::Dict,
+            replay_safe: true,
+            read_first: false,
+            page: "Parses the draft's header, type-checks `app.ts` and parses its tests. Returns `{ok, meta, diagnostics}`, each diagnostic with its file, line, column and message.",
+        },
+        MemberDoc {
+            name: TEST,
+            params: &[DIR],
+            returns: Type::Dict,
+            replay_safe: true,
+            read_first: false,
+            page: "Runs the draft's `tests/*.json` offline, with scripted HTTP answers and a fixed clock. Returns `{passed, failed, results}`, each result with its name and failures.",
+        },
+        MemberDoc {
+            name: TRY,
+            params: &[
+                DIR,
+                Param::required(TOOL_PARAM, Type::Str, "A read-only tool of the draft."),
+                INPUT,
+            ],
+            returns: Type::Dict,
+            replay_safe: true,
+            read_first: false,
+            page: "Runs a read-only tool of the draft for real and records nothing. It reads the installed app's state only when the draft has that app's name and could be published under it, and starts from an empty state otherwise. It never gets secret values. It asks first. Returns `{result, effects, logs}`.",
+        },
+        MemberDoc {
+            name: PUBLISH,
+            params: &[
+                DIR,
+                Param::optional(
+                    EXPECTED_PARAM,
+                    Type::Nullable(&Type::Str),
+                    Fallback::Null,
+                    "The revision that must still be active, null for a new app. Without it, the revision active when the call is made.",
+                ),
+            ],
+            returns: Type::Dict,
+            replay_safe: false,
+            read_first: false,
+            page: "Validates the draft and makes it the app's active revision. The prompt shows the previous and new revisions, the capability changes and a diff of `app.ts`, and always appears when the new revision may reach more. Refused in plan mode, and for a name a builtin module or an MCP server holds. Returns `{name, revision, previous}`.",
+        },
+        MemberDoc {
+            name: ROLLBACK,
+            params: &[
+                NAME,
+                Param::required(
+                    REVISION_PARAM,
+                    Type::Str,
+                    "A digest or prefix from the app's history.",
+                ),
+            ],
+            returns: Type::Dict,
+            replay_safe: false,
+            read_first: false,
+            page: "Makes an earlier revision active again after asking, and always asks when it may reach more than the active one. Refused when another revision became active since. Returns `{name, revision, previous}`.",
+        },
+        MemberDoc {
+            name: LOGS,
+            params: &[
+                NAME,
+                Param::optional(
+                    LIMIT_PARAM,
+                    Type::Int,
+                    Fallback::Int(DEFAULT_LOGS),
+                    "Runs to return, at most 500.",
+                ),
+                Param::optional(
+                    BEFORE_PARAM,
+                    Type::Str,
+                    Fallback::Null,
+                    "A run id: lists the runs before it, for the next page.",
+                ),
+            ],
+            returns: Type::List(&Type::Dict),
+            replay_safe: true,
+            read_first: false,
+            page: "The app's runs, newest first, as `{run, tool, revision, principal, status, outcome, effects, started_at, finished_at}`. A run still `started` is either still running or stopped before it finished. Its state writes did not apply, but HTTP requests it sent may already have changed something upstream. Check upstream before calling the tool again.",
+        },
+        MemberDoc {
+            name: CALL,
+            params: &[
+                NAME,
+                Param::required(TOOL_PARAM, Type::Str, "The tool's name."),
+                INPUT,
+            ],
+            returns: Type::Any,
+            replay_safe: false,
+            read_first: false,
+            page: "Calls a tool by name, as `<app>.<tool>(input)` does. It also reaches a shadowed app.",
+        },
+    ],
+};
+
+/// What shadows an app's name in a session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Shadow {
+    Builtin,
+    Mcp,
+}
+
+impl Shadow {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Builtin => BUILTIN,
+            Self::Mcp => MCP,
+        }
+    }
+}
+
+struct AppView {
+    installed: Installed,
+    shadow: Option<Shadow>,
+}
+
+impl AppView {
+    fn name(&self) -> &str {
+        &self.installed.meta.name
+    }
+}
+
+/// The installed apps as one run sees them when it starts.
+pub struct AppsModule {
+    service: Result<Arc<Apps>, String>,
+    views: Vec<AppView>,
+    taken: BTreeSet<String>,
+}
+
+/// The `apps` module of a run whose other modules already define `taken`. Off while the
+/// experiment is off. Opening the service reads the disk, so it runs off the executor.
+pub async fn module(ctx: &ToolContext, taken: Vec<String>) -> Arc<dyn HostModule> {
+    if !ctx.config.features.enabled(Feature::Apps) {
+        return Arc::new(AbsentModule::new(&DOC, EXPERIMENT_OFF));
+    }
+    let taken: BTreeSet<String> = taken.into_iter().collect();
+    Arc::new(smol::unblock(move || AppsModule::open(taken)).await)
+}
+
+impl AppsModule {
+    fn open(taken: BTreeSet<String>) -> Self {
+        let service = StateDir::resolve()
+            .map_err(|_| NO_STATE.to_owned())
+            .and_then(|state| shared(&state).map_err(|error| error.to_string()));
+        let installed = service
+            .as_ref()
+            .map_err(Clone::clone)
+            .and_then(|apps| apps.installed().map_err(|error| error.to_string()));
+        match installed {
+            Ok(installed) => Self::over(service, installed, taken),
+            Err(reason) => Self::over(Err(reason), Vec::new(), taken),
+        }
+    }
+
+    fn over(
+        service: Result<Arc<Apps>, String>,
+        installed: Vec<Installed>,
+        taken: BTreeSet<String>,
+    ) -> Self {
+        let mut views: Vec<AppView> = installed
+            .into_iter()
+            .map(|installed| AppView {
+                shadow: shadow(&installed.meta.name, &taken),
+                installed,
+            })
+            .collect();
+        views.sort_by(|a, b| a.name().cmp(b.name()));
+        Self {
+            service,
+            views,
+            taken,
+        }
+    }
+
+    fn view(&self, name: &str) -> Option<&AppView> {
+        self.views.iter().find(|view| view.name() == name)
+    }
+
+    /// The apps the snippet reaches by their own name.
+    fn reachable(&self) -> impl Iterator<Item = &AppView> {
+        self.views.iter().filter(|view| view.shadow.is_none())
+    }
+
+    fn service(&self) -> Result<Arc<Apps>, ScriptError> {
+        self.service.clone().map_err(|reason| {
+            ScriptError::new(ScriptErrorKind::Runtime, reason).with_code(ErrorCode::Unavailable)
+        })
+    }
+
+    fn list(&self) -> Value {
+        self.views
+            .iter()
+            .map(|view| {
+                let Installed { revision, meta } = &view.installed;
+                json!({
+                    "name": meta.name,
+                    "description": meta.description,
+                    "revision": revision.digest,
+                    "published_at": revision.published_at,
+                    "tools": meta.tools.iter().map(|tool| json!({
+                        "name": tool.name,
+                        "description": tool.description,
+                        "read_only": tool.read_only,
+                        "destructive": tool.destructive,
+                    })).collect::<Vec<_>>(),
+                    "uses": meta.uses,
+                    "shadowed_by": view.shadow.map(Shadow::as_str),
+                })
+            })
+            .collect()
+    }
+
+    fn app_help(&self, name: &str, tool: Option<&str>) -> Option<String> {
+        let view = self.reachable().find(|view| view.name() == name)?;
+        let lines: Vec<String> = view
+            .installed
+            .meta
+            .tools
+            .iter()
+            .filter(|spec| tool.is_none_or(|tool| spec.name == tool))
+            .map(|spec| {
+                let tool = tool_view(spec);
+                format!(
+                    "await {name}.{}\n    {}",
+                    signature(&spec.name, &tool).text,
+                    spec.description.trim()
+                )
+            })
+            .collect();
+        Some(match (tool, lines.is_empty()) {
+            (Some(tool), true) => no_tool(name, tool, &view.installed.meta),
+            _ => format!(
+                "App `{name}` ({}), revision {}:\n{}",
+                view.installed.meta.description,
+                short(&view.installed.revision.digest),
+                lines.join("\n")
+            ),
+        })
+    }
+
+    /// A call to `tool` of the installed app `name`, asked about as `app:<name>.<tool>`.
+    fn call_plan(
+        &self,
+        name: &str,
+        tool: &str,
+        input: Value,
+        called_as: String,
+    ) -> Result<HostCallPlan, ScriptError> {
+        let apps = self.service()?;
+        let view = self.view(name).ok_or_else(|| no_app(name))?;
+        let spec = view
+            .installed
+            .meta
+            .tool(tool)
+            .ok_or_else(|| {
+                ScriptError::new(
+                    ScriptErrorKind::Attribute,
+                    no_tool(name, tool, &view.installed.meta),
+                )
+                .with_code(ErrorCode::NotFound)
+            })?
+            .clone();
+        let access = match spec.read_only {
+            true => PermissionResourceAccess::Read,
+            false => PermissionResourceAccess::Write,
+        };
+        let risk = match spec.destructive {
+            true => PermissionRisk::Medium,
+            false => PermissionRisk::Low,
+        };
+        let permission = code_permission(
+            format!("{APP_SCOPE_PREFIX}{name}.{tool}"),
+            name,
+            access,
+            risk,
+            false,
+            format!(
+                "Calls the tool `{tool}` of the app `{name}` at revision {}",
+                short(&view.installed.revision.digest)
+            ),
+        );
+        let row = CodeCall {
+            server: name.to_owned(),
+            tool: tool.to_owned(),
+            called_as,
+            input: input.clone(),
+            ..CodeCall::default()
+        };
+        let (name, tool) = (name.to_owned(), tool.to_owned());
+        let revision = view.installed.revision.digest.clone();
+        let run: CallRun = Box::new(move |child: ToolContext| {
+            Box::pin(async move {
+                let host = host(&child);
+                let session = child
+                    .session_id
+                    .as_ref()
+                    .map(|session| session.id().to_string());
+                let invocation = smol::unblock(move || {
+                    let caller = Caller {
+                        principal: Principal::Session,
+                        id: session.as_deref(),
+                    };
+                    apps.invoke(&name, &tool, input, &revision, caller, &host)
+                })
+                .await
+                .map_err(failure)?;
+                Ok(answer(invocation.result, &invocation.logs))
+            })
+        });
+        Ok(HostCallPlan {
+            row,
+            permission,
+            read_only: spec.read_only,
+            run,
+        })
+    }
+
+    fn checkout(&self, call: &ScriptCall) -> Result<HostCallPlan, ScriptError> {
+        let helper = qualified(CHECKOUT);
+        let arguments = bind(&helper, CHECKOUT_PARAMS, call)?;
+        let name = required_text(&arguments, &helper, NAME_PARAM)?;
+        let prefix = text(&arguments, &helper, REVISION_PARAM)?;
+        let apps = self.service()?;
+        let root = scratch::local_dir()
+            .ok_or_else(|| ScriptError::new(ScriptErrorKind::Runtime, NO_SCRATCH))?
+            .join(CHECKOUTS_DIR);
+        let run: CallRun = Box::new(move |_| {
+            Box::pin(async move {
+                let value = smol::unblock(move || {
+                    let revision = resolve_revision(&apps, &name, prefix.as_deref())?;
+                    let dir = free_dir(&root, &format!("{name}-{}", short(&revision.digest)))?;
+                    let digest = apps
+                        .store()
+                        .checkout(&name, Some(&revision.digest), &dir)
+                        .map_err(|error| error.to_string())?;
+                    Ok::<_, String>(json!({ "dir": dir, "revision": digest }))
+                })
+                .await
+                .map_err(other)?;
+                Ok(answer(value, &[]))
+            })
+        });
+        Ok(local_plan(CHECKOUT, arguments, true, run))
+    }
+
+    fn validate(&self, ctx: &ToolContext, call: &ScriptCall) -> Result<HostCallPlan, ScriptError> {
+        let (arguments, dir) = draft_arguments(ctx, VALIDATE, DIR_PARAMS, call)?;
+        let run: CallRun = Box::new(move |_| {
+            Box::pin(async move {
+                let report = smol::unblock(move || validate_dir(&dir))
+                    .await
+                    .map_err(|error| other(error.to_string()))?;
+                let value = json!({
+                    "ok": report.is_ok(),
+                    "meta": report.meta,
+                    "diagnostics": report.diagnostics,
+                });
+                Ok(answer(value, &[]))
+            })
+        });
+        Ok(local_plan(VALIDATE, arguments, true, run))
+    }
+
+    fn test(&self, ctx: &ToolContext, call: &ScriptCall) -> Result<HostCallPlan, ScriptError> {
+        let (arguments, dir) = draft_arguments(ctx, TEST, DIR_PARAMS, call)?;
+        let run: CallRun = Box::new(move |_| {
+            Box::pin(async move {
+                let results = smol::unblock(move || {
+                    let bundle = Bundle::read(&dir).map_err(|error| error.to_string())?;
+                    run_tests(&bundle).map_err(|error| error.to_string())
+                })
+                .await
+                .map_err(other)?;
+                let passed = results.iter().filter(|result| result.passed()).count();
+                let value = json!({
+                    "passed": passed,
+                    "failed": results.len() - passed,
+                    "results": results,
+                });
+                Ok(answer(value, &[]))
+            })
+        });
+        Ok(local_plan(TEST, arguments, true, run))
+    }
+
+    fn try_draft(&self, ctx: &ToolContext, call: &ScriptCall) -> Prepared {
+        let planned = (|| {
+            let (arguments, dir) = draft_arguments(ctx, TRY, TRY_PARAMS, call)?;
+            let helper = qualified(TRY);
+            let tool = required_text(&arguments, &helper, TOOL_PARAM)?;
+            let input = object_input(&arguments, &helper)?;
+            Ok::<_, ScriptError>((arguments, dir, tool, input, self.service()?))
+        })();
+        let (arguments, dir, tool, input, apps) = match planned {
+            Ok(planned) => planned,
+            Err(error) => return Prepared::Plan(Err(error)),
+        };
+        let taken = self.taken.clone();
+        Prepared::Later(Box::pin(async move {
+            let (bundle, meta, state, apps) = smol::unblock(move || {
+                let (bundle, meta) = draft(&dir)?;
+                let installed = shadow(&meta.name, &taken).is_none()
+                    && apps
+                        .active(&meta.name)
+                        .map_err(|error| error.to_string())?
+                        .is_some();
+                let state = match installed {
+                    true => TrialState::Installed,
+                    false => TrialState::Empty,
+                };
+                Ok::<_, String>((bundle, meta, state, apps))
+            })
+            .await
+            .map_err(runtime)?;
+            let reads = match state {
+                TrialState::Installed => format!(
+                    "It reads the state of the installed app `{}` and changes none of it.",
+                    meta.name
+                ),
+                TrialState::Empty => "It starts from an empty state.".to_owned(),
+            };
+            let permission = code_permission(
+                format!("{APPS_MODULE}.{TRY}:{}.{tool}", meta.name),
+                &meta.name,
+                PermissionResourceAccess::Read,
+                PermissionRisk::Low,
+                false,
+                format!(
+                    "Runs the draft tool `{tool}` of the app `{}` for real, without secrets. {reads}\n{}",
+                    meta.name,
+                    capabilities(&meta)
+                ),
+            );
+            let run: CallRun = Box::new(move |child: ToolContext| {
+                Box::pin(async move {
+                    let host = host(&child);
+                    let trial =
+                        smol::unblock(move || apps.try_draft(&bundle, &tool, input, state, &host))
+                            .await
+                            .map_err(failure)?;
+                    match trial.result {
+                        Ok(result) => {
+                            let value = json!({
+                                "result": result,
+                                "effects": trial.effects,
+                                "logs": trial.logs,
+                            });
+                            Ok(answer(value, &[]))
+                        }
+                        Err(error) => Err(other(with_logs(error.to_string(), &trial.logs))),
+                    }
+                })
+            });
+            Ok(Box::new(HostCallPlan {
+                row: row(TRY, arguments),
+                permission,
+                read_only: true,
+                run,
+            }))
+        }))
+    }
+
+    fn publish(&self, ctx: &ToolContext, call: &ScriptCall) -> Prepared {
+        let planned = (|| {
+            let (arguments, dir) = draft_arguments(ctx, PUBLISH, PUBLISH_PARAMS, call)?;
+            let expected = match arguments.get(EXPECTED_PARAM) {
+                None => Expected::Active,
+                Some(Value::Null) => Expected::Revision(None),
+                Some(_) => {
+                    Expected::Revision(text(&arguments, &qualified(PUBLISH), EXPECTED_PARAM)?)
+                }
+            };
+            Ok::<_, ScriptError>((arguments, dir, expected, self.service()?))
+        })();
+        let (arguments, dir, expected, apps) = match planned {
+            Ok(planned) => planned,
+            Err(error) => return Prepared::Plan(Err(error)),
+        };
+        let taken = self.taken.clone();
+        Prepared::Later(Box::pin(async move {
+            let staged = smol::unblock(move || stage(apps, &dir, &taken, expected))
+                .await
+                .map_err(runtime)?;
+            let Staged {
+                apps,
+                bundle,
+                name,
+                previous,
+                change,
+            } = staged;
+            let permission = code_permission(
+                format!("{APPS_MODULE}.{PUBLISH}:{name}"),
+                &name,
+                PermissionResourceAccess::Write,
+                PermissionRisk::Medium,
+                change.widens,
+                change.context,
+            );
+            let run: CallRun = Box::new(move |_| {
+                Box::pin(async move {
+                    let published =
+                        smol::unblock(move || apps.publish(&bundle, previous.as_deref()))
+                            .await
+                            .map_err(failure)?;
+                    let value = json!({
+                        "name": name,
+                        "revision": published.digest,
+                        "previous": published.previous,
+                    });
+                    Ok(answer(value, &[]))
+                })
+            });
+            Ok(Box::new(HostCallPlan {
+                row: row(PUBLISH, arguments),
+                permission,
+                read_only: false,
+                run,
+            }))
+        }))
+    }
+
+    fn rollback(&self, call: &ScriptCall) -> Prepared {
+        let helper = qualified(ROLLBACK);
+        let planned = (|| {
+            let arguments = bind(&helper, ROLLBACK_PARAMS, call)?;
+            let name = required_text(&arguments, &helper, NAME_PARAM)?;
+            let prefix = required_text(&arguments, &helper, REVISION_PARAM)?;
+            Ok::<_, ScriptError>((arguments, name, prefix, self.service()?))
+        })();
+        let (arguments, name, prefix, apps) = match planned {
+            Ok(planned) => planned,
+            Err(error) => return Prepared::Plan(Err(error)),
+        };
+        Prepared::Later(Box::pin(async move {
+            let (target, active, change, apps) = smol::unblock(move || {
+                let target = resolve_revision(&apps, &name, Some(&prefix))?;
+                let active = apps
+                    .active(&name)
+                    .map_err(|error| error.to_string())?
+                    .ok_or_else(|| format!("app `{name}` has no active revision"))?;
+                let bundle = apps
+                    .store()
+                    .bundle(&target)
+                    .map_err(|error| error.to_string())?;
+                let meta = apps.meta(&target).map_err(|error| error.to_string())?;
+                let change = change(&apps, &bundle, &meta, Some(&active), TARGET_SOURCE)?;
+                Ok::<_, String>(((name, target.digest), active.revision.digest, change, apps))
+            })
+            .await
+            .map_err(runtime)?;
+            let (name, digest) = target;
+            let permission = code_permission(
+                format!("{APPS_MODULE}.{ROLLBACK}:{name}"),
+                &name,
+                PermissionResourceAccess::Write,
+                PermissionRisk::Medium,
+                change.widens,
+                change.context,
+            );
+            let run: CallRun = Box::new(move |_| {
+                Box::pin(async move {
+                    let published = smol::unblock(move || {
+                        apps.rollback(&name, &digest, &active)
+                            .map(|published| (name, published))
+                    })
+                    .await
+                    .map_err(failure)?;
+                    let (name, published) = published;
+                    let value = json!({
+                        "name": name,
+                        "revision": published.digest,
+                        "previous": published.previous,
+                    });
+                    Ok(answer(value, &[]))
+                })
+            });
+            Ok(Box::new(HostCallPlan {
+                row: row(ROLLBACK, arguments),
+                permission,
+                read_only: false,
+                run,
+            }))
+        }))
+    }
+
+    fn logs(&self, call: &ScriptCall) -> Result<HostCallPlan, ScriptError> {
+        let helper = qualified(LOGS);
+        let arguments = bind(&helper, LOGS_PARAMS, call)?;
+        let name = required_text(&arguments, &helper, NAME_PARAM)?;
+        let limit = count(&arguments, &helper, LIMIT_PARAM)?.unwrap_or(DEFAULT_LOGS);
+        let before = text(&arguments, &helper, BEFORE_PARAM)?
+            .map(|run| run.parse::<AppRunId>())
+            .transpose()
+            .map_err(|error| ScriptError::new(ScriptErrorKind::Value, error.to_string()))?;
+        let apps = self.service()?;
+        let run: CallRun = Box::new(move |_| {
+            Box::pin(async move {
+                let runs =
+                    smol::unblock(move || apps.runs(&name, before, limit.min(MAX_RUNS_PAGE)))
+                        .await
+                        .map_err(failure)?;
+                Ok(answer(runs.iter().map(run_value).collect(), &[]))
+            })
+        });
+        Ok(local_plan(LOGS, arguments, true, run))
+    }
+}
+
+/// Which revision a publish may replace.
+enum Expected {
+    /// The one active when the call is made.
+    Active,
+    Revision(Option<String>),
+}
+
+/// A draft ready to publish: the bundle read once, which the prompt describes and the publish
+/// writes, and the revision it replaces.
+struct Staged {
+    apps: Arc<Apps>,
+    bundle: Bundle,
+    name: String,
+    previous: Option<String>,
+    change: Change,
+}
+
+/// What a publish or rollback prompt says, and whether it must ask whatever the rules allow: a
+/// revision that reaches more than the active one always asks.
+struct Change {
+    context: String,
+    widens: bool,
+}
+
+/// Reads the draft once, refuses a name the session already uses, and finds the revision it
+/// would replace, which must be the expected one.
+fn stage(
+    apps: Arc<Apps>,
+    dir: &Path,
+    taken: &BTreeSet<String>,
+    expected: Expected,
+) -> Result<Staged, String> {
+    let (bundle, meta) = draft(dir)?;
+    if let Some(shadow) = shadow(&meta.name, taken) {
+        return Err(format!(
+            "the name `{}` belongs to {}: rename the app in its header",
+            meta.name,
+            match shadow {
+                Shadow::Builtin => "a builtin module or a JavaScript global",
+                Shadow::Mcp => "a connected MCP server",
+            }
+        ));
+    }
+    let active = apps.active(&meta.name).map_err(|error| error.to_string())?;
+    let found = active.as_ref().map(|active| active.revision.digest.clone());
+    if let Expected::Revision(expected) = &expected
+        && *expected != found
+    {
+        return Err(format!(
+            "app `{}` is at revision {}, not {}: read apps.list() and publish again",
+            meta.name,
+            found.as_deref().unwrap_or("none"),
+            expected.as_deref().unwrap_or("none")
+        ));
+    }
+    let change = change(&apps, &bundle, &meta, active.as_ref(), DRAFT_SOURCE)?;
+    Ok(Staged {
+        apps,
+        bundle,
+        name: meta.name,
+        previous: found,
+        change,
+    })
+}
+
+/// What making `bundle` the active revision in place of `active` changes, its source shown as
+/// `label` in the diff against the active one.
+fn change(
+    apps: &Apps,
+    bundle: &Bundle,
+    meta: &AppMeta,
+    active: Option<&Installed>,
+    label: &str,
+) -> Result<Change, String> {
+    let digest = bundle.digest();
+    let Some(active) = active else {
+        return Ok(Change {
+            context: publish_context(meta, &digest, None),
+            widens: true,
+        });
+    };
+    let before = apps
+        .store()
+        .bundle(&active.revision)
+        .map_err(|error| error.to_string())?;
+    let diff = source_diff(
+        before.source().map_err(|error| error.to_string())?,
+        bundle.source().map_err(|error| error.to_string())?,
+        label,
+    );
+    Ok(Change {
+        context: format!(
+            "{}\n{diff}",
+            publish_context(meta, &digest, Some((&active.revision.digest, &active.meta)))
+        ),
+        widens: widens(&active.meta, meta),
+    })
+}
+
+/// Whether `next` may reach what `before` could not: an origin, a secret or a tool it did not
+/// have, or a tool that writes or destroys where it did not.
+fn widens(before: &AppMeta, next: &AppMeta) -> bool {
+    let gains = |old: &[String], new: &[String]| new.iter().any(|item| !old.contains(item));
+    gains(&before.uses.http, &next.uses.http)
+        || gains(&before.uses.secrets, &next.uses.secrets)
+        || next.tools.iter().any(|tool| {
+            before
+                .tool(&tool.name)
+                .is_none_or(|old| tool_widens(old, tool))
+        })
+}
+
+fn tool_widens(before: &ToolSpec, next: &ToolSpec) -> bool {
+    (before.read_only && !next.read_only) || (!before.destructive && next.destructive)
+}
+
+/// What a publish or rollback prompt says under the call: the app, the revision it replaces
+/// and the new one, and what the new one may reach that the old could not, or no longer reach.
+fn publish_context(next: &AppMeta, digest: &str, previous: Option<(&str, &AppMeta)>) -> String {
+    let Some((previous_digest, previous)) = previous else {
+        return format!(
+            "Publishes the new app `{}` at revision {}\n{}",
+            next.name,
+            short(digest),
+            capabilities(next)
+        );
+    };
+    let mut lines = vec![format!(
+        "Publishes the app `{}`: revision {} -> {}",
+        next.name,
+        short(previous_digest),
+        short(digest)
+    )];
+    reach(&mut lines, Some(previous), next);
+    if lines.len() == 1 {
+        lines.push("No capability changes".to_owned());
+    }
+    lines.join("\n")
+}
+
+/// Everything `meta` may reach, for an app no earlier revision limits.
+fn capabilities(meta: &AppMeta) -> String {
+    let mut lines = Vec::new();
+    reach(&mut lines, None, meta);
+    lines.join("\n")
+}
+
+/// The origins, secrets and tools `next` gains over `before` and drops, each new tool with
+/// what it may do, and each kept tool that may now do more.
+fn reach(lines: &mut Vec<String>, before: Option<&AppMeta>, next: &AppMeta) {
+    let set = |items: Option<&Vec<String>>| {
+        items
+            .into_iter()
+            .flatten()
+            .cloned()
+            .collect::<BTreeSet<_>>()
+    };
+    diff(
+        lines,
+        "http",
+        &set(before.map(|meta| &meta.uses.http)),
+        &set(Some(&next.uses.http)),
+    );
+    diff(
+        lines,
+        "secret",
+        &set(before.map(|meta| &meta.uses.secrets)),
+        &set(Some(&next.uses.secrets)),
+    );
+    for tool in &next.tools {
+        match before.and_then(|meta| meta.tool(&tool.name)) {
+            None => lines.push(format!("+ tool {} ({})", tool.name, tool_flags(tool))),
+            Some(old) if tool_widens(old, tool) => lines.push(format!(
+                "~ tool {} was {}, now {}",
+                tool.name,
+                tool_flags(old),
+                tool_flags(tool)
+            )),
+            Some(_) => {}
+        }
+    }
+    let Some(before) = before else {
+        return;
+    };
+    lines.extend(
+        before
+            .tools
+            .iter()
+            .filter(|tool| next.tool(&tool.name).is_none())
+            .map(|tool| format!("- tool {}", tool.name)),
+    );
+}
+
+fn tool_flags(tool: &ToolSpec) -> &'static str {
+    match (tool.read_only, tool.destructive) {
+        (true, _) => "read-only",
+        (false, false) => "writes",
+        (false, true) => "writes, destructive",
+    }
+}
+
+fn diff(lines: &mut Vec<String>, kind: &str, before: &BTreeSet<String>, after: &BTreeSet<String>) {
+    lines.extend(
+        after
+            .difference(before)
+            .map(|item| format!("+ {kind} {item}")),
+    );
+    lines.extend(
+        before
+            .difference(after)
+            .map(|item| format!("- {kind} {item}")),
+    );
+}
+
+/// A unified diff of the active `app.ts` against the new one, cut to what a prompt can show.
+fn source_diff(before: &str, after: &str, label: &str) -> String {
+    let text = TextDiff::from_lines(before, after)
+        .unified_diff()
+        .context_radius(DIFF_CONTEXT)
+        .header(ACTIVE_SOURCE, label)
+        .to_string();
+    if text.is_empty() {
+        return "app.ts is unchanged".to_owned();
+    }
+    let total = text.lines().count();
+    let mut shown = String::new();
+    for (count, line) in text.lines().enumerate() {
+        let line = &line[..line.floor_char_boundary(MAX_DIFF_LINE_BYTES)];
+        if count == MAX_DIFF_LINES || shown.len() + line.len() > MAX_DIFF_BYTES {
+            return format!("{shown}... {} more diff lines not shown", total - count);
+        }
+        shown.push_str(line);
+        shown.push('\n');
+    }
+    shown
+}
+
+/// The draft in `dir`, read once, and its header.
+fn draft(dir: &Path) -> Result<(Bundle, AppMeta), String> {
+    let bundle = Bundle::read(dir).map_err(|error| error.to_string())?;
+    let source = bundle.source().map_err(|error| error.to_string())?;
+    let meta = parse_app(source).map_err(|error| error.to_string())?.meta;
+    Ok((bundle, meta))
+}
+
+/// A revision of `name` named by its digest or a unique prefix of it, else the active one.
+fn resolve_revision(apps: &Apps, name: &str, prefix: Option<&str>) -> Result<Revision, String> {
+    let store = apps.store();
+    let Some(prefix) = prefix else {
+        return store
+            .revision(name, None)
+            .map_err(|error| error.to_string());
+    };
+    let history = store.history(name).map_err(|error| error.to_string())?;
+    let mut matches = history
+        .into_iter()
+        .filter(|revision| revision.digest.starts_with(prefix));
+    match (matches.next(), matches.next()) {
+        (Some(revision), None) => Ok(revision),
+        (Some(_), Some(_)) => Err(format!(
+            "more than one revision of `{name}` starts with {prefix}: give more of the digest"
+        )),
+        (None, _) => Err(format!(
+            "app `{name}` has no revision {prefix} in its history"
+        )),
+    }
+}
+
+/// `root/<base>`, or the first `root/<base>-<n>` that does not exist yet.
+fn free_dir(root: &Path, base: &str) -> Result<PathBuf, String> {
+    (0..MAX_CHECKOUTS)
+        .map(|attempt| match attempt {
+            0 => root.join(base),
+            _ => root.join(format!("{base}-{attempt}")),
+        })
+        .find(|dir| fs::symlink_metadata(dir).is_err())
+        .ok_or_else(|| {
+            format!(
+                "{} already holds {MAX_CHECKOUTS} checkouts of {base}",
+                root.display()
+            )
+        })
+}
+
+fn shadow(name: &str, taken: &BTreeSet<String>) -> Option<Shadow> {
+    if is_reserved(name) {
+        Some(Shadow::Builtin)
+    } else if taken.contains(name) {
+        Some(Shadow::Mcp)
+    } else {
+        None
+    }
+}
+
+fn host(ctx: &ToolContext) -> AgentAppHost {
+    AgentAppHost::new(
+        SecretSources {
+            session: ctx.secrets.clone(),
+            shell_env: ctx.config.shell_env.clone(),
+        },
+        ctx.cancel.clone(),
+    )
+}
+
+/// The draft directory a call names, refused when it lies outside what this agent may read.
+fn draft_arguments(
+    ctx: &ToolContext,
+    member: &str,
+    params: &[&str],
+    call: &ScriptCall,
+) -> Result<(Map<String, Value>, PathBuf), ScriptError> {
+    let helper = qualified(member);
+    let arguments = bind(&helper, params, call)?;
+    let dir = PathBuf::from(required_text(&arguments, &helper, DIR_PARAM)?);
+    let dir = match dir.is_absolute() {
+        true => dir,
+        false => ctx.permissions.project_cwd().join(dir),
+    };
+    let intent = PermissionIntent::new(
+        PermissionScopes::single(dir.display().to_string()),
+        vec![PermissionResource {
+            kind: PermissionResourceKind::Directory,
+            value: dir.display().to_string(),
+            access: Some(PermissionResourceAccess::Read),
+            protected: false,
+            requires_prompt: false,
+            attributes: BTreeMap::new(),
+        }],
+        PermissionRisk::Low,
+    );
+    if let Some(refusal) = ctx.outside_read_roots(&intent) {
+        return Err(ScriptError::new(ScriptErrorKind::Permission, refusal));
+    }
+    Ok((arguments, dir))
+}
+
+fn object_input(arguments: &Map<String, Value>, helper: &str) -> Result<Value, ScriptError> {
+    match arguments.get(INPUT_PARAM) {
+        None | Some(Value::Null) => Ok(Value::Object(Map::new())),
+        Some(input @ Value::Object(_)) => Ok(input.clone()),
+        Some(_) => Err(ScriptError::new(
+            ScriptErrorKind::Type,
+            format!("{helper}() argument '{INPUT_PARAM}' must be an object"),
+        )),
+    }
+}
+
+/// A tool call's one object of arguments, whether it arrives as the call's options or as its
+/// only argument.
+fn tool_input(name: &str, call: ScriptCall) -> Result<Value, ScriptError> {
+    let ScriptCall {
+        args,
+        kwargs,
+        name: tool,
+        ..
+    } = call;
+    match <[Value; 1]>::try_from(args) {
+        Ok([input @ Value::Object(_)]) if kwargs.is_empty() => Ok(input),
+        Err(args) if args.is_empty() => Ok(Value::Object(kwargs)),
+        _ => Err(ScriptError::new(
+            ScriptErrorKind::Type,
+            format!("{name}.{tool}() takes one input object"),
+        )),
+    }
+}
+
+/// Asks as the `code` tool under `scope`, naming the app the call reaches. A call that `always`
+/// asks does so whatever the rules allow.
+fn code_permission(
+    scope: String,
+    app: &str,
+    access: PermissionResourceAccess,
+    risk: PermissionRisk,
+    always: bool,
+    context: String,
+) -> Permission {
+    let scopes = match always {
+        true => PermissionScopes::force_prompt(scope),
+        false => PermissionScopes::single(scope),
+    };
+    let intent = PermissionIntent::new(
+        scopes,
+        vec![PermissionResource {
+            kind: PermissionResourceKind::Custom {
+                name: APP_RESOURCE.to_owned(),
+            },
+            value: app.to_owned(),
+            access: Some(access),
+            protected: false,
+            requires_prompt: always,
+            attributes: BTreeMap::new(),
+        }],
+        risk,
+    );
+    Permission::ask(
+        ToolKey::native(CODE_TOOL_NAME),
+        intent,
+        Some((
+            PermissionSubject::Native {
+                owner: native::OWNER.into(),
+                contract: native::code::permission_contract().into(),
+            },
+            PermissionExecutorKind::Native,
+        )),
+    )
+    .with_context(context)
+}
+
+/// A management call that asks nothing.
+fn local_plan(
+    member: &str,
+    arguments: Map<String, Value>,
+    read_only: bool,
+    run: CallRun,
+) -> HostCallPlan {
+    HostCallPlan {
+        row: row(member, arguments),
+        permission: Permission::none(),
+        read_only,
+        run,
+    }
+}
+
+fn row(member: &str, arguments: Map<String, Value>) -> CodeCall {
+    CodeCall {
+        server: APPS_MODULE.to_owned(),
+        tool: member.to_owned(),
+        called_as: qualified(member),
+        input: Value::Object(arguments),
+        ..CodeCall::default()
+    }
+}
+
+fn answer(value: Value, logs: &[String]) -> (McpOutput, Value) {
+    let rendered = serde_json::to_string_pretty(&value).unwrap_or_default();
+    let output = McpOutput {
+        blocks: vec![McpBlock::Text {
+            text: with_logs(rendered, logs),
+        }],
+        structured: Some(value.clone()),
+        ..McpOutput::default()
+    };
+    (output, value)
+}
+
+fn with_logs(text: String, logs: &[String]) -> String {
+    match logs.is_empty() {
+        true => text,
+        false => format!("{text}\nlog:\n{}", logs.join("\n")),
+    }
+}
+
+fn run_value(record: &RunRecord) -> Value {
+    let effects = record.effects.as_deref().map(|effects| {
+        serde_json::from_str(effects).unwrap_or_else(|_| Value::String(effects.to_owned()))
+    });
+    json!({
+        "run": record.id.to_string(),
+        "tool": record.tool,
+        "revision": record.revision,
+        "principal": record.principal,
+        "status": record.status,
+        "outcome": record.outcome,
+        "effects": effects,
+        "started_at": record.started_at,
+        "finished_at": record.finished_at,
+    })
+}
+
+fn tool_view(spec: &ToolSpec) -> ToolView {
+    ToolView {
+        name: spec.name.clone(),
+        title: None,
+        description: spec.description.clone(),
+        input_schema: spec.input.clone(),
+        output_schema: spec.output.clone(),
+        read_only: spec.read_only,
+    }
+}
+
+fn declaration(view: &AppView) -> Declaration {
+    let tools: Vec<ToolView> = view.installed.meta.tools.iter().map(tool_view).collect();
+    let methods: Vec<(&str, &ToolView)> = tools
+        .iter()
+        .map(|tool| (tool.name.as_str(), tool))
+        .collect();
+    Declaration {
+        namespace: view.name().to_owned(),
+        text: namespace_declaration(view.name(), APP_INTERFACE, &methods),
+    }
+}
+
+fn binding(view: &AppView) -> Value {
+    json!({ BINDING_APP: view.name(), BINDING_REVISION: view.installed.revision.digest })
+}
+
+/// What an app's binding is keyed by: its namespace, or for a shadowed app, which has none, a
+/// key no namespace can take.
+fn binding_key(name: &str, shadowed: bool) -> String {
+    match shadowed {
+        false => name.to_owned(),
+        true => format!("{APP_SCOPE_PREFIX}{name}"),
+    }
+}
+
+fn short(digest: &str) -> &str {
+    &digest[..digest.floor_char_boundary(SHORT_DIGEST)]
+}
+
+fn qualified(member: &str) -> String {
+    format!("{APPS_MODULE}.{member}")
+}
+
+fn no_app(name: &str) -> ScriptError {
+    ScriptError::new(
+        ScriptErrorKind::Value,
+        format!("No app `{name}` is installed. apps.list() shows the installed apps."),
+    )
+    .with_code(ErrorCode::NotFound)
+}
+
+fn no_tool(name: &str, tool: &str, meta: &AppMeta) -> String {
+    let tools: Vec<&str> = meta.tools.iter().map(|tool| tool.name.as_str()).collect();
+    format!(
+        "App `{name}` has no tool `{tool}`. Its tools: {}",
+        tools.join(", ")
+    )
+}
+
+fn runtime(message: String) -> ScriptError {
+    ScriptError::new(ScriptErrorKind::Runtime, message)
+}
+
+fn other(message: String) -> CallFailure {
+    CallFailure::new(ToolFailure::Other, message)
+}
+
+fn failure(error: InvokeError) -> CallFailure {
+    if let InvokeError::RevisionChanged { name, active, .. } = &error {
+        return other(format!(
+            "`{name}` {GONE}. It was published again as revision {} after the call was approved.",
+            short(active)
+        ));
+    }
+    let kind = match error {
+        InvokeError::NotInstalled(_) | InvokeError::UnknownTool { .. } => ToolFailure::NotFound,
+        InvokeError::InputTooLarge { .. } | InvokeError::InvalidInput(_) => {
+            ToolFailure::InvalidInput
+        }
+        _ => ToolFailure::Other,
+    };
+    CallFailure::new(kind, error.to_string())
+}
+
+impl HostModule for AppsModule {
+    fn doc(&self) -> &'static ModuleDoc {
+        &DOC
+    }
+
+    fn unavailable(&self) -> Option<String> {
+        self.service.as_ref().err().cloned()
+    }
+
+    fn dynamic_help(&self, topic: &str) -> Option<String> {
+        match topic.split_once('.') {
+            Some((name, tool)) => self.app_help(name, Some(tool)),
+            None => self.app_help(topic, None),
+        }
+    }
+
+    fn index_lines(&self) -> Vec<String> {
+        self.reachable()
+            .map(|view| {
+                format!(
+                    "{}: app, {} tools (revision {})",
+                    view.name(),
+                    view.installed.meta.tools.len(),
+                    short(&view.installed.revision.digest)
+                )
+            })
+            .collect()
+    }
+
+    fn global(&self, name: &str) -> Option<ScriptName> {
+        (name == APPS_MODULE || self.reachable().any(|view| view.name() == name))
+            .then_some(ScriptName::Namespace)
+    }
+
+    fn declarations(&self) -> Vec<Declaration> {
+        self.reachable()
+            .map(declaration)
+            .chain([DOC.declaration()])
+            .collect()
+    }
+
+    fn namespaces(&self) -> Vec<String> {
+        self.reachable()
+            .map(|view| view.name().to_owned())
+            .chain([APPS_MODULE.to_owned()])
+            .collect()
+    }
+
+    /// Every installed app, shadowed or not, is bound to its revision, so a resumed run's calls
+    /// reach only the revisions it started with.
+    fn bindings(&self) -> Vec<(String, Value)> {
+        self.views
+            .iter()
+            .map(|view| {
+                (
+                    binding_key(view.name(), view.shadow.is_some()),
+                    binding(view),
+                )
+            })
+            .collect()
+    }
+
+    /// `apps.call` reaches the app it names, which a resumed run holds to the revision it
+    /// started with, as it does a call through the app's own namespace.
+    fn reached(&self, call: &ScriptCall, started: &BTreeMap<String, Value>) -> Option<String> {
+        if call.namespace.as_deref() != Some(APPS_MODULE) || call.name != CALL {
+            return None;
+        }
+        let helper = qualified(CALL);
+        let arguments = bind(&helper, CALL_PARAMS, call).ok()?;
+        let name = text(&arguments, &helper, NAME_PARAM).ok()??;
+        if let Some(view) = self.view(&name) {
+            return Some(binding_key(&name, view.shadow.is_some()));
+        }
+        [false, true]
+            .into_iter()
+            .map(|shadowed| binding_key(&name, shadowed))
+            .find(|key| {
+                started
+                    .get(key)
+                    .is_some_and(|binding| binding[BINDING_APP] == name.as_str())
+            })
+    }
+
+    fn replay_safe(&self, namespace: &str, name: &str) -> bool {
+        if namespace == APPS_MODULE {
+            return DOC.member(name).is_some_and(|member| member.replay_safe);
+        }
+        self.reachable()
+            .find(|view| view.name() == namespace)
+            .and_then(|view| view.installed.meta.tool(name))
+            .is_some_and(|tool| tool.read_only)
+    }
+
+    fn prepare(&self, ctx: &ToolContext, call: ScriptCall) -> Prepared {
+        let namespace = match call.namespace.clone() {
+            Some(namespace) => namespace,
+            None => return Prepared::Plan(Err(no_app(&call.name))),
+        };
+        if namespace != APPS_MODULE {
+            let tool = call.name.clone();
+            let called_as = format!("{namespace}.{tool}");
+            let planned = tool_input(&namespace, call)
+                .and_then(|input| self.call_plan(&namespace, &tool, input, called_as));
+            return Prepared::Plan(planned.map(Box::new));
+        }
+        let planned = match call.name.as_str() {
+            LIST => return Prepared::Answer(ScriptInvocation::Ready(Ok(self.list()))),
+            CHECKOUT => self.checkout(&call),
+            VALIDATE => self.validate(ctx, &call),
+            TEST => self.test(ctx, &call),
+            TRY => return self.try_draft(ctx, &call),
+            PUBLISH => return self.publish(ctx, &call),
+            ROLLBACK => return self.rollback(&call),
+            LOGS => self.logs(&call),
+            CALL => {
+                let helper = qualified(CALL);
+                bind(&helper, CALL_PARAMS, &call).and_then(|arguments| {
+                    let name = required_text(&arguments, &helper, NAME_PARAM)?;
+                    let tool = required_text(&arguments, &helper, TOOL_PARAM)?;
+                    let input = object_input(&arguments, &helper)?;
+                    self.call_plan(&name, &tool, input, format!("{helper}({name}.{tool})"))
+                })
+            }
+            name => Err(ScriptError::new(
+                ScriptErrorKind::Attribute,
+                DOC.no_member(name),
+            )),
+        };
+        Prepared::Plan(planned.map(Box::new))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+    use test_case::test_case;
+
+    use super::*;
+    use crate::AgentMode;
+    use crate::tools::test_support::stub_ctx;
+
+    const APP: &str = "standup";
+    const TOOL: &str = "add_note";
+    const READ_TOOL: &str = "notes";
+    const NEW_TOOL: &str = "remove_note";
+    const DIGEST: &str = "0123456789abcdef0123456789abcdef";
+    const NEXT_DIGEST: &str = "fedcba9876543210fedcba9876543210";
+    const ORIGIN: &str = "https://status.example.com";
+    const NEW_ORIGIN: &str = "https://api.example.com";
+    const SECRET: &str = "STATUS_TOKEN";
+    const MCP_SERVER: &str = "github";
+    const SHADOWED_APP: &str = "github";
+    const BUILTIN_APP: &str = "history";
+
+    fn spec(name: &str, read_only: bool) -> ToolSpec {
+        ToolSpec {
+            name: name.to_owned(),
+            description: format!("Runs {name}. More detail."),
+            input: json!({
+                "type": "object",
+                "properties": { "text": { "type": "string" } },
+                "required": ["text"],
+                "additionalProperties": false,
+            }),
+            output: Some(
+                json!({ "type": "object", "properties": { "count": { "type": "integer" } } }),
+            ),
+            read_only,
+            destructive: false,
+        }
+    }
+
+    fn destructive(name: &str) -> ToolSpec {
+        ToolSpec {
+            destructive: true,
+            ..spec(name, false)
+        }
+    }
+
+    fn meta(name: &str, http: &[&str], secrets: &[&str], tools: Vec<ToolSpec>) -> AppMeta {
+        AppMeta {
+            name: name.to_owned(),
+            description: format!("The {name} app."),
+            tools,
+            uses: caudra_apps::Uses {
+                http: http.iter().map(|origin| (*origin).to_owned()).collect(),
+                secrets: secrets.iter().map(|secret| (*secret).to_owned()).collect(),
+            },
+            state_version: 0,
+        }
+    }
+
+    fn installed(name: &str, digest: &str) -> Installed {
+        Installed {
+            revision: Revision {
+                digest: digest.to_owned(),
+                tree: String::new(),
+                published_at: 0,
+                state_version: 0,
+            },
+            meta: Arc::new(meta(
+                name,
+                &[ORIGIN],
+                &[],
+                vec![spec(TOOL, false), spec(READ_TOOL, true)],
+            )),
+        }
+    }
+
+    fn module(apps: &[(&str, &str)]) -> AppsModule {
+        AppsModule::over(
+            Err(NO_STATE.to_owned()),
+            apps.iter()
+                .map(|(name, digest)| installed(name, digest))
+                .collect(),
+            BTreeSet::from([MCP_SERVER.to_owned(), APPS_MODULE.to_owned()]),
+        )
+    }
+
+    fn call(namespace: &str, name: &str, args: Vec<Value>) -> ScriptCall {
+        ScriptCall {
+            namespace: Some(namespace.to_owned()),
+            name: name.to_owned(),
+            args,
+            kwargs: Map::new(),
+            timeout: None,
+            key: None,
+        }
+    }
+
+    #[test]
+    fn an_app_is_declared_as_a_namespace_typed_from_its_schemas() {
+        let declarations = module(&[(APP, DIGEST)]).declarations();
+        let app = declarations
+            .iter()
+            .find(|declaration| declaration.namespace == APP)
+            .unwrap();
+        assert_eq!(
+            app.text,
+            "declare namespace standup {\n  interface App {\n    /** Runs add_note. */\n    add_note(input: add_note_input): Promise<{ count?: number; [key: string]: any }>;\n    /** Runs notes. */\n    notes(input: notes_input): Promise<{ count?: number; [key: string]: any }>;\n  }\n  interface add_note_input {\n    text: string;\n  }\n  interface notes_input {\n    text: string;\n  }\n}\ndeclare const standup: standup.App;\n"
+        );
+        assert!(
+            declarations
+                .iter()
+                .any(|declaration| declaration.namespace == APPS_MODULE)
+        );
+    }
+
+    #[test_case(SHADOWED_APP, Some(Shadow::Mcp) ; "an_mcp_server_shadows_the_app")]
+    #[test_case(BUILTIN_APP, Some(Shadow::Builtin) ; "a_builtin_module_shadows_the_app")]
+    #[test_case(APP, None ; "a_free_name_is_the_apps_own")]
+    fn builtin_and_mcp_names_win_over_an_app(name: &str, expected: Option<Shadow>) {
+        let module = module(&[(name, DIGEST)]);
+        assert_eq!(module.view(name).unwrap().shadow, expected);
+        let reachable = expected.is_none();
+        assert_eq!(module.global(name).is_some(), reachable);
+        assert_eq!(module.namespaces().contains(&name.to_owned()), reachable);
+        assert_eq!(
+            module.list()[0]["shadowed_by"],
+            json!(expected.map(Shadow::as_str))
+        );
+    }
+
+    #[test]
+    fn a_namespace_is_bound_to_the_active_revision() {
+        let before = module(&[(APP, DIGEST)]).bindings();
+        let after = module(&[(APP, NEXT_DIGEST)]).bindings();
+        assert_eq!(before[0].1[BINDING_REVISION], DIGEST);
+        assert_ne!(before, after);
+    }
+
+    #[test_case(APP, APP ; "an_app_reached_by_its_name")]
+    #[test_case(SHADOWED_APP, "app:github" ; "a_shadowed_app_by_a_key_no_namespace_takes")]
+    fn apps_call_reaches_the_app_it_names(name: &str, key: &str) {
+        let module = module(&[(name, DIGEST)]);
+        let call = call(APPS_MODULE, CALL, vec![json!(name), json!(TOOL)]);
+        assert_eq!(
+            module.reached(&call, &BTreeMap::new()).as_deref(),
+            Some(key)
+        );
+    }
+
+    #[test_case(SHADOWED_APP ; "an_mcp_server")]
+    #[test_case(BUILTIN_APP ; "a_builtin_module")]
+    fn a_shadowed_app_is_bound_to_its_active_revision(name: &str) {
+        let before = module(&[(name, DIGEST)]).bindings();
+        let after = module(&[(name, NEXT_DIGEST)]).bindings();
+        assert_eq!(before[0].0, format!("{APP_SCOPE_PREFIX}{name}"));
+        assert_eq!(before[0].1[BINDING_REVISION], DIGEST);
+        assert_ne!(before, after);
+    }
+
+    #[test]
+    fn a_resumed_call_still_reaches_an_app_unpublished_since() {
+        let module = module(&[]);
+        let started = BTreeMap::from([(APP.to_owned(), json!({ BINDING_APP: APP }))]);
+        let call = call(APPS_MODULE, CALL, vec![json!(APP), json!(TOOL)]);
+        assert_eq!(module.reached(&call, &started), Some(APP.to_owned()));
+    }
+
+    #[test_case(APP, READ_TOOL, true ; "a_read_only_tool")]
+    #[test_case(APP, TOOL, false ; "a_writing_tool")]
+    #[test_case(APPS_MODULE, LIST, true ; "listing")]
+    #[test_case(APPS_MODULE, PUBLISH, false ; "publishing")]
+    fn only_read_only_tools_are_replay_safe(namespace: &str, name: &str, safe: bool) {
+        assert_eq!(module(&[(APP, DIGEST)]).replay_safe(namespace, name), safe);
+    }
+
+    #[test]
+    fn a_new_app_lists_everything_it_may_reach() {
+        let next = meta(APP, &[ORIGIN], &[SECRET], vec![spec(TOOL, false)]);
+        assert_eq!(
+            publish_context(&next, DIGEST, None),
+            format!(
+                "Publishes the new app `standup` at revision 0123456789ab\n+ http {ORIGIN}\n+ secret {SECRET}\n+ tool {TOOL} (writes)"
+            )
+        );
+    }
+
+    #[test]
+    fn a_new_revision_shows_what_it_gains_and_drops() {
+        let previous = meta(
+            APP,
+            &[ORIGIN],
+            &[SECRET],
+            vec![spec(TOOL, true), spec(READ_TOOL, true)],
+        );
+        let next = meta(APP, &[NEW_ORIGIN], &[SECRET], vec![spec(TOOL, false)]);
+        assert_eq!(
+            publish_context(&next, NEXT_DIGEST, Some((DIGEST, &previous))),
+            format!(
+                "Publishes the app `standup`: revision 0123456789ab -> fedcba987654\n+ http {NEW_ORIGIN}\n- http {ORIGIN}\n~ tool {TOOL} was read-only, now writes\n- tool {READ_TOOL}"
+            )
+        );
+    }
+
+    #[test]
+    fn an_unchanged_reach_says_so() {
+        let same = meta(APP, &[ORIGIN], &[], vec![spec(TOOL, false)]);
+        assert!(
+            publish_context(&same, NEXT_DIGEST, Some((DIGEST, &same)))
+                .ends_with("\nNo capability changes")
+        );
+    }
+
+    #[test_case(&[NEW_ORIGIN], &[], vec![spec(TOOL, false), spec(READ_TOOL, true)], true ; "a_new_origin")]
+    #[test_case(&[], &[SECRET], vec![spec(TOOL, false), spec(READ_TOOL, true)], true ; "a_new_secret")]
+    #[test_case(&[], &[], vec![spec(TOOL, false), spec(READ_TOOL, true), spec(NEW_TOOL, true)], true ; "a_new_tool")]
+    #[test_case(&[], &[], vec![spec(TOOL, false), spec(READ_TOOL, false)], true ; "a_read_only_tool_that_now_writes")]
+    #[test_case(&[], &[], vec![destructive(TOOL), spec(READ_TOOL, true)], true ; "a_tool_that_now_destroys")]
+    #[test_case(&[], &[], vec![spec(TOOL, false), spec(READ_TOOL, true)], false ; "the_same_reach")]
+    #[test_case(&[], &[], vec![spec(TOOL, true), spec(READ_TOOL, true)], false ; "a_tool_that_now_only_reads")]
+    #[test_case(&[], &[], vec![spec(TOOL, false)], false ; "a_dropped_tool")]
+    fn a_revision_widens_when_it_may_reach_more(
+        http: &[&str],
+        secrets: &[&str],
+        tools: Vec<ToolSpec>,
+        expected: bool,
+    ) {
+        let before = meta(
+            APP,
+            &[ORIGIN],
+            &[],
+            vec![spec(TOOL, false), spec(READ_TOOL, true)],
+        );
+        let origins: Vec<&str> = [ORIGIN].into_iter().chain(http.iter().copied()).collect();
+        let next = meta(APP, &origins, secrets, tools);
+        assert_eq!(widens(&before, &next), expected);
+    }
+
+    #[test]
+    fn a_long_source_diff_is_cut_for_the_prompt() {
+        let after: String = (0..MAX_DIFF_LINES * 2)
+            .map(|line| format!("const line{line} = {line};\n"))
+            .collect();
+        let diff = source_diff("", &after, DRAFT_SOURCE);
+        assert!(diff.starts_with(&format!("--- {ACTIVE_SOURCE}\n+++ {DRAFT_SOURCE}\n")));
+        assert_eq!(diff.lines().count(), MAX_DIFF_LINES + 1);
+        assert!(
+            diff.len() <= MAX_DIFF_BYTES + MAX_DIFF_LINE_BYTES,
+            "{}",
+            diff.len()
+        );
+        assert!(diff.ends_with("more diff lines not shown"), "{diff}");
+    }
+
+    #[test_case(MCP_SERVER ; "an_mcp_server")]
+    #[test_case(BUILTIN_APP ; "a_builtin_module")]
+    fn publish_refuses_a_name_the_session_uses(name: &str) {
+        let taken = BTreeSet::from([MCP_SERVER.to_owned()]);
+        assert!(shadow(name, &taken).is_some());
+    }
+
+    #[test]
+    fn a_call_without_the_service_says_why() {
+        let module = module(&[(APP, DIGEST)]);
+        let error = module
+            .call_plan(APP, TOOL, json!({}), String::new())
+            .err()
+            .unwrap();
+        assert_eq!(error.message, NO_STATE);
+    }
+
+    #[test]
+    fn the_module_is_absent_while_the_experiment_is_off() {
+        let ctx = stub_ctx(&AgentMode::Build);
+        let module = smol::block_on(super::module(&ctx, Vec::new()));
+        assert_eq!(module.unavailable().as_deref(), Some(EXPERIMENT_OFF));
+        assert_eq!(module.global(APPS_MODULE), Some(ScriptName::Namespace));
+    }
+
+    #[test]
+    fn a_tool_takes_its_input_as_one_object() {
+        let mut options = call(APP, TOOL, Vec::new());
+        options.kwargs.insert("text".to_owned(), json!("x"));
+        assert_eq!(tool_input(APP, options).unwrap(), json!({ "text": "x" }));
+        let positional = call(APP, TOOL, vec![json!({ "text": "x" })]);
+        assert_eq!(tool_input(APP, positional).unwrap(), json!({ "text": "x" }));
+        assert!(tool_input(APP, call(APP, TOOL, vec![json!(1)])).is_err());
+    }
+
+    #[cfg(unix)]
+    mod published {
+        use std::fs::Permissions;
+        use std::os::unix::fs::PermissionsExt;
+        use std::path::PathBuf;
+        use std::sync::Mutex;
+
+        use caudra_apps::AppLimits;
+        use caudra_config::{Effect, PermissionRule, PermissionsConfig};
+        use caudra_storage::sessions::SessionDatabase;
+        use flume::Receiver;
+        use futures_lite::future;
+        use serde_json::json;
+        use tempfile::{Builder, TempDir};
+
+        use super::super::*;
+        use super::{APP, TOOL};
+        use crate::cancel::CancelToken;
+        use crate::code::gateway::Gateway;
+        use crate::code::js::JsRunner;
+        use crate::code::runner::{
+            ReplLease, ReplSlot, ScriptHost, ScriptOutput, ScriptRun, ScriptRunner,
+        };
+        use crate::permissions::{PermissionAnswer, PermissionManager, PermissionMode};
+        use crate::tools::test_support::stub_ctx_asking;
+        use crate::{AgentEvent, AgentMode, Envelope, EventSender};
+
+        const STANDUP_DRAFT: &str = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../caudra-apps/tests/examples/standup"
+        );
+        const APP_FILE: &str = "app.ts";
+        const STATE_DIRECTORY: &str = "state";
+        const DRAFT_DIRECTORY: &str = "draft";
+        const DIRECTORY_MODE: u32 = 0o700;
+        const NOTE: &str = "ship the release";
+        const ANY_SCOPE: &str = "*";
+        const MAX_NOTES: &str = "const MAX_NOTES = 20;";
+        const FEWER_NOTES: &str = "const MAX_NOTES = 19;";
+        const STATUS_ORIGIN: &str = r#"http: ["https://status.example.com"]"#;
+        const MORE_ORIGINS: &str =
+            r#"http: ["https://status.example.com", "https://api.example.com"]"#;
+        const NEW_ORIGIN_LINE: &str = "+ http https://api.example.com";
+
+        struct Fixture {
+            directory: TempDir,
+            apps: Arc<Apps>,
+            ctx: ToolContext,
+            permissions: Arc<PermissionManager>,
+            events: Receiver<Envelope>,
+        }
+
+        impl Fixture {
+            /// A state directory with nothing installed, a draft of the standup example, and
+            /// a session asking under `config` in `mode`.
+            fn new(config: PermissionsConfig, mode: Option<PermissionMode>) -> Self {
+                let directory = Builder::new()
+                    .permissions(Permissions::from_mode(DIRECTORY_MODE))
+                    .tempdir()
+                    .unwrap();
+                let state = StateDir::from_path(directory.path().join(STATE_DIRECTORY));
+                fs::create_dir(state.path()).unwrap();
+                fs::set_permissions(state.path(), Permissions::from_mode(DIRECTORY_MODE)).unwrap();
+                let database = Arc::new(Mutex::new(SessionDatabase::open_state(&state).unwrap()));
+                let apps = Arc::new(Apps::new(&state, database, AppLimits::default()).unwrap());
+                let draft = directory.path().join(DRAFT_DIRECTORY);
+                fs::create_dir(&draft).unwrap();
+                fs::copy(
+                    Path::new(STANDUP_DRAFT).join(APP_FILE),
+                    draft.join(APP_FILE),
+                )
+                .unwrap();
+                let permissions = Arc::new(PermissionManager::new_nonpersistent(
+                    config,
+                    directory.path().to_owned(),
+                    Arc::default(),
+                ));
+                permissions.set_session_mode(mode);
+                let (sender, events) = flume::unbounded();
+                let ctx = stub_ctx_asking(
+                    &AgentMode::Build,
+                    Arc::clone(&permissions),
+                    &EventSender::new(sender, 0),
+                );
+                Self {
+                    directory,
+                    apps,
+                    ctx,
+                    permissions,
+                    events,
+                }
+            }
+
+            fn yolo() -> Self {
+                Self::new(PermissionsConfig::default(), Some(PermissionMode::Yolo))
+            }
+
+            fn draft(&self) -> PathBuf {
+                self.directory.path().join(DRAFT_DIRECTORY)
+            }
+
+            fn edit(&self, from: &str, to: &str) {
+                let file = self.draft().join(APP_FILE);
+                let source = fs::read_to_string(&file).unwrap();
+                assert!(source.contains(from), "{from}");
+                fs::write(&file, source.replace(from, to)).unwrap();
+            }
+
+            fn publish(&self) -> String {
+                format!("return await apps.publish({:?});", self.draft().display())
+            }
+
+            /// An `apps` module over what is installed now, as a run starting now sees it.
+            fn module(&self) -> AppsModule {
+                AppsModule::over(
+                    Ok(Arc::clone(&self.apps)),
+                    self.apps.installed().unwrap(),
+                    BTreeSet::new(),
+                )
+            }
+
+            async fn run(&self, code: &str) -> ScriptOutput {
+                self.run_on(self.module(), code).await
+            }
+
+            async fn run_on(&self, module: AppsModule, code: &str) -> ScriptOutput {
+                let host: Arc<dyn ScriptHost> =
+                    Arc::new(Gateway::new(self.ctx.clone(), vec![Arc::new(module)]));
+                JsRunner::default()
+                    .run(ScriptRun {
+                        code: code.to_owned(),
+                        host,
+                        state: ReplLease::acquire(&ReplSlot::shared(false)).await,
+                        cancel: CancelToken::none(),
+                        reset: false,
+                        timeout: None,
+                        record: None,
+                    })
+                    .await
+                    .output
+                    .unwrap()
+            }
+
+            /// Runs `code`, allowing once each prompt it raises, and returns what each prompt
+            /// said.
+            async fn answering(&self, code: &str) -> (ScriptOutput, Vec<String>) {
+                let mut asked = Vec::new();
+                let answering = async {
+                    loop {
+                        let envelope = self.events.recv_async().await.unwrap();
+                        if let AgentEvent::PermissionRequest(request) = envelope.event {
+                            assert!(
+                                self.permissions
+                                    .answer(&request.id, PermissionAnswer::AllowOnce)
+                            );
+                            asked.push(request.presentation.action.clone());
+                        }
+                    }
+                };
+                let output = future::or(self.run(code), answering).await;
+                (output, asked)
+            }
+        }
+
+        #[test]
+        fn a_published_app_is_called_and_logged() {
+            smol::block_on(async {
+                let fixture = Fixture::yolo();
+                let published = fixture
+                    .run(&format!(
+                        "return await apps.publish({:?}, {{ expected: null }});",
+                        fixture.draft().display()
+                    ))
+                    .await;
+                assert_eq!(published.result[NAME_PARAM], APP, "{published:?}");
+                let revision = published.result[REVISION_PARAM].clone();
+
+                let called = fixture
+                    .run(&format!(
+                        "const added = await {APP}.{TOOL}({{ text: {NOTE:?} }}); return {{ added, logs: await apps.logs({APP:?}) }};"
+                    ))
+                    .await;
+                assert_eq!(called.result["added"], json!({ "count": 1 }), "{called:?}");
+                let logs = called.result["logs"].as_array().unwrap();
+                assert_eq!(logs.len(), 1, "{called:?}");
+                assert_eq!(logs[0][TOOL_PARAM], TOOL);
+                assert_eq!(logs[0][REVISION_PARAM], revision);
+            });
+        }
+
+        #[test]
+        fn publishing_more_reach_asks_even_where_a_rule_allows_everything() {
+            smol::block_on(async {
+                let fixture = Fixture::new(
+                    PermissionsConfig {
+                        rules: vec![PermissionRule {
+                            tool: ToolKey::native(CODE_TOOL_NAME),
+                            scope: Some(ANY_SCOPE.to_owned()),
+                            effect: Effect::Allow,
+                        }],
+                        ..PermissionsConfig::default()
+                    },
+                    None,
+                );
+                let (first, asked) = fixture.answering(&fixture.publish()).await;
+                assert_eq!(first.result[NAME_PARAM], APP, "{first:?}");
+                assert_eq!(asked.len(), 1, "a new app always asks");
+
+                fixture.edit(MAX_NOTES, FEWER_NOTES);
+                let (same_reach, asked) = fixture.answering(&fixture.publish()).await;
+                assert_eq!(same_reach.result[NAME_PARAM], APP, "{same_reach:?}");
+                assert!(asked.is_empty(), "{asked:?}");
+
+                fixture.edit(STATUS_ORIGIN, MORE_ORIGINS);
+                let (wider, asked) = fixture.answering(&fixture.publish()).await;
+                assert_eq!(wider.result[NAME_PARAM], APP, "{wider:?}");
+                assert_eq!(asked.len(), 1, "{asked:?}");
+                assert!(asked[0].contains(NEW_ORIGIN_LINE), "{}", asked[0]);
+                assert!(
+                    asked[0].contains(&format!("+++ {DRAFT_SOURCE}")),
+                    "{}",
+                    asked[0]
+                );
+                assert!(
+                    asked[0].contains(&format!("+  uses: {{ {MORE_ORIGINS} }},")),
+                    "{}",
+                    asked[0]
+                );
+            });
+        }
+
+        #[test]
+        fn a_call_on_a_revision_published_over_since_the_run_started_is_refused() {
+            smol::block_on(async {
+                let fixture = Fixture::yolo();
+                fixture.run(&fixture.publish()).await;
+                let started = fixture.module();
+                fixture.edit(MAX_NOTES, FEWER_NOTES);
+                fixture.run(&fixture.publish()).await;
+
+                let called = fixture
+                    .run_on(
+                        started,
+                        &format!(
+                            "try {{ return await {APP}.{TOOL}({{ text: {NOTE:?} }}); }} catch (error) {{ return String(error); }}"
+                        ),
+                    )
+                    .await;
+                let refusal = called.result.as_str().unwrap_or_default();
+                assert!(refusal.contains(GONE), "{called:?}");
+                assert!(
+                    fixture
+                        .apps
+                        .runs(APP, None, MAX_RUNS_PAGE)
+                        .unwrap()
+                        .is_empty()
+                );
+            });
+        }
+    }
+}

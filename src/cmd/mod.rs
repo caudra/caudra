@@ -472,6 +472,11 @@ fn configure_native_tools(config: &Config) {
     if agent.builtin_skills.automation_dev && agent.features.enabled(Feature::Automations) {
         install_builtin_skill(caudra_agent::automation::skill::automation_dev_skill());
     }
+    switch_builtin_skill(
+        agent.features.enabled(Feature::Apps),
+        caudra_agent::apps::skill::app_dev_skill(),
+    );
+    caudra_agent::apps::configure(config.apps, caudra_workcell::app_transport());
     switch_builtin_skill(agent.builtin_skills.docs, docs::skill());
     switch_builtin_skill(
         agent.builtin_skills.typst,

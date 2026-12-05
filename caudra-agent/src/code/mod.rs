@@ -4,6 +4,7 @@
 //! The gateway answers the snippet's calls and the runner executes the snippet. A [`module::HostModule`] describes
 //! the calls it offers; only the gateway authorizes, records and runs them.
 
+pub mod apps;
 pub mod args;
 pub mod board;
 pub mod decide;
@@ -64,6 +65,7 @@ pub static MODULE_DOCS: &[&ModuleDoc] = &[
     &tool_module::HOST_DOC,
     &tool_module::AUTOMATION_DOC,
     &tool_module::BROWSER_DOC,
+    &apps::DOC,
 ];
 
 /// One agent's `code` state, so a subagent's variables never mix with its parent's. A module that

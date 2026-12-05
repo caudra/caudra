@@ -165,6 +165,11 @@ pub(super) fn field_label(path: &str) -> Option<&'static str> {
         "automations.turns_per_hour" => "Turns per hour",
         "automations.max_unattended_turns" => "Most unattended turns",
         "automations.allow_private_network" => "Reach private networks",
+        "apps.wall_time_secs" => "Longest call (seconds)",
+        "apps.memory_mb" => "Memory per call (MiB)",
+        "apps.host_calls" => "Most ctx calls per call",
+        "apps.state_mb" => "State per app (MiB)",
+        "apps.allow_private_network" => "Apps reach private networks",
         _ => return None,
     })
 }

@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod annotations;
+mod app_http;
 mod automation_http;
 mod changes;
 mod code_intel_tool;
@@ -15,6 +16,7 @@ mod shell_glob;
 mod shell_record_scope;
 mod websearch;
 
+pub use app_http::app_transport;
 pub use automation_http::{AutomationHttpClient, automation_http_client};
 pub use changes::{ChangeInventory, LocalChangeStore, LocalChangeStores, PreparedStoreCleanup};
 use code_intel_tool::{CODE_INTEL_CONTRACT, CodeIntelTool};

@@ -107,6 +107,7 @@ pub const READ_ENTRIES: &[(&str, &str)] = &[
 static PROJECT_ENV_FALLBACKS: Mutex<Option<HashMap<String, Option<String>>>> = Mutex::new(None);
 static ENV_FILE_KEYS: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 
+pub mod apps;
 pub mod atomic_file;
 pub mod browser;
 pub mod code_intel;
@@ -143,6 +144,7 @@ pub mod toml_document;
 pub mod web;
 pub mod websearch;
 
+pub use apps::{AppsConfig, AppsFileConfig};
 pub use browser::BrowserConfig;
 pub use caudra_proxy::{ProxyEnv, ProxyRoute, client, user_agent};
 pub use code_intel::{CodeIntelConfig, CodeIntelFileConfig, EditFeedback};
@@ -841,6 +843,8 @@ pub enum ConfigError {
         "invalid project config: [automations] is global-only; move it to the global caudra.toml"
     )]
     ProjectAutomations,
+    #[error("invalid project config: [apps] is global-only; move it to the global caudra.toml")]
+    ProjectApps,
     #[error(
         "invalid project config: [autopilot] is global-only; move it to the global caudra.toml"
     )]
@@ -1030,6 +1034,9 @@ pub struct RawConfig {
     pub project_automations_override: bool,
     #[serde(skip)]
     #[doc(hidden)]
+    pub project_apps_override: bool,
+    #[serde(skip)]
+    #[doc(hidden)]
     pub project_autopilot_override: bool,
     #[serde(skip)]
     #[doc(hidden)]
@@ -1083,6 +1090,9 @@ pub struct RawConfig {
     /// `Some` for any `[automations]` table, even an empty one, so a project
     /// layer that holds one is refused.
     pub automations: Option<AutomationsFileConfig>,
+    /// `Some` for any `[apps]` table, even an empty one, so a project layer
+    /// that holds one is refused.
+    pub apps: Option<AppsFileConfig>,
     /// `Some` for any `[autopilot]` table, even an empty one, so a project
     /// layer that holds one is refused.
     pub autopilot: Option<AutopilotFileConfig>,
@@ -1121,6 +1131,7 @@ impl RawConfig {
             .or(overlay.always_auto.map(|_| "always_auto"));
         self.project_automations_override |=
             overlay.project_automations_override || overlay.automations.is_some();
+        self.project_apps_override |= overlay.project_apps_override || overlay.apps.is_some();
         self.project_autopilot_override |=
             overlay.project_autopilot_override || overlay.autopilot.is_some();
         self.project_web_override |= overlay.project_web_override || overlay.web.is_some();
@@ -1195,6 +1206,7 @@ impl RawConfig {
             .project_message_history_override
             .or(overlay.project_message_history_override);
         self.project_automations_override |= overlay.project_automations_override;
+        self.project_apps_override |= overlay.project_apps_override;
         self.project_autopilot_override |= overlay.project_autopilot_override;
         self.project_web_override |= overlay.project_web_override;
         self.project_serve_override |= overlay.project_serve_override;
@@ -1213,6 +1225,9 @@ impl RawConfig {
         }
         if let Some(automations) = overlay.automations.take() {
             self.automations.get_or_insert_default().merge(automations);
+        }
+        if let Some(apps) = overlay.apps.take() {
+            self.apps.get_or_insert_default().merge(apps);
         }
         if let Some(autopilot) = overlay.autopilot.take() {
             self.autopilot.get_or_insert_default().merge(autopilot);
@@ -1283,6 +1298,9 @@ impl RawConfig {
         }
         if self.project_automations_override {
             return Err(ConfigError::ProjectAutomations);
+        }
+        if self.project_apps_override {
+            return Err(ConfigError::ProjectApps);
         }
         if self.project_autopilot_override {
             return Err(ConfigError::ProjectAutopilot);
@@ -1363,6 +1381,7 @@ impl RawConfig {
             telemetry: self.telemetry,
             worktrees: self.worktrees,
             automations: AutomationsConfig::from_file(self.automations.unwrap_or_default()),
+            apps: AppsConfig::from_file(self.apps.unwrap_or_default()),
             autopilot: AutopilotConfig::from_file(self.autopilot.unwrap_or_default()),
             web: WebConfig::from_file(self.web.unwrap_or_default())?,
             serve: ServeConfig::from_file(self.serve.unwrap_or_default())?,
@@ -1374,6 +1393,7 @@ impl RawConfig {
             websearch,
         };
         config.automations.validate()?;
+        config.apps.validate()?;
         config.autopilot.validate()?;
         // Validate merged steering for every loader, without extending legacy field validation.
         config.agent.steering.validate()?;
@@ -2719,6 +2739,7 @@ pub struct Config {
     pub telemetry: TelemetryConfig,
     pub worktrees: WorktreesConfig,
     pub automations: AutomationsConfig,
+    pub apps: AppsConfig,
     pub autopilot: AutopilotConfig,
     pub web: WebConfig,
     pub serve: ServeConfig,
@@ -4571,6 +4592,7 @@ impl Config {
         self.storage.validate()?;
         self.storage.snapshots.validate()?;
         self.automations.validate()?;
+        self.apps.validate()?;
         Ok(())
     }
 }
@@ -5741,6 +5763,37 @@ mod tests {
             raw.into_config(false),
             Err(ConfigError::ProjectAutomations)
         ));
+    }
+
+    fn apps_layer(options: &str) -> RawConfig {
+        toml::from_str(&format!("[{}]\n{options}", apps::APPS_TABLE)).unwrap()
+    }
+
+    #[test_case(""; "empty_table")]
+    #[test_case("wall_time_secs = 5"; "lower_wall_time")]
+    #[test_case("allow_private_network = true"; "private_network")]
+    fn project_layers_cannot_hold_apps(options: &str) {
+        let mut raw = RawConfig::default();
+        raw.merge(apps_layer(options));
+        assert!(matches!(
+            raw.into_config(false),
+            Err(ConfigError::ProjectApps)
+        ));
+    }
+
+    #[test]
+    fn global_layers_merge_apps_field_by_field() {
+        let mut raw = apps_layer("wall_time_secs = 5");
+        raw.merge_global(apps_layer("allow_private_network = true"));
+        raw.merge(RawConfig::default());
+        assert_eq!(
+            raw.into_config(false).unwrap().apps,
+            AppsConfig {
+                wall_time_secs: 5,
+                allow_private_network: true,
+                ..AppsConfig::default()
+            }
+        );
     }
 
     #[test]
@@ -7299,6 +7352,7 @@ mod tests {
             telemetry: TelemetryConfig::default(),
             worktrees: WorktreesConfig::default(),
             automations: AutomationsConfig::default(),
+            apps: AppsConfig::default(),
             autopilot: AutopilotConfig::default(),
             web: WebConfig::default(),
             serve: ServeConfig::default(),

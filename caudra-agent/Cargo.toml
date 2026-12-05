@@ -9,6 +9,7 @@ license.workspace = true
 [dependencies]
 async-trait = { workspace = true }
 caudra-providers = { workspace = true }
+caudra-apps = { workspace = true }
 caudra-automation = { workspace = true }
 caudra-browser = { workspace = true }
 caudra-config = { workspace = true }

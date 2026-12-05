@@ -16,6 +16,7 @@ bench = false
 
 [dependencies]
 caudra-agent = { workspace = true }
+caudra-apps = { workspace = true }
 caudra-automation = { workspace = true }
 caudra-code-intel = { workspace = true }
 caudra-config = { workspace = true }

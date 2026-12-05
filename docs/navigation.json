@@ -25,6 +25,7 @@
         "system-prompts",
         "plugins",
         "automations",
+        "apps",
         "autopilot",
         "headless",
         "acp",

@@ -35,6 +35,7 @@ use workcell_js_runtime::{
 };
 
 pub(crate) use self::capture::STREAM_CAPTURE_BYTES;
+pub(crate) use self::host::GONE;
 use self::host::{gone, is_help, rejection, script_call, settlement, sync_host, unstarted};
 use self::store::{CodeSink, Inputs, RunJournal, Shared, SharedState, Shown, Store, lock, shown};
 use super::output::{Unobserved, UnobservedRejection};
@@ -143,15 +144,7 @@ impl JsRunner {
         else {
             return unavailable(INPUTS_UNREADABLE.to_owned());
         };
-        let defined = host.namespaces();
-        let bound = host.bindings();
-        let gone = namespaces
-            .iter()
-            .filter(|namespace| {
-                !defined.contains(namespace) || bindings.get(*namespace) != bound.get(*namespace)
-            })
-            .cloned()
-            .collect();
+        let gone = gone_since(&namespaces, &bindings, &host.namespaces(), &host.bindings());
         let run = Prepared {
             image,
             javascript,
@@ -364,7 +357,8 @@ impl PhaseSink for Status {
 struct StartedWith {
     /// Those its globals resolve to.
     namespaces: Vec<String>,
-    /// What each of `namespaces` that could name something else later was bound to.
+    /// What each of `namespaces` that could name something else later was bound to, and what
+    /// a call reaches by name outside them, keyed apart from every namespace.
     bindings: BTreeMap<String, Value>,
     /// Those of `namespaces` the host no longer defines or binds otherwise, which a resumed run's
     /// calls find gone.
@@ -506,6 +500,27 @@ impl Prepared {
     }
 }
 
+/// What a resumed run started with and finds changed: a namespace no longer defined or bound
+/// otherwise, and a binding of its own, such as an app reached only by name, bound otherwise.
+fn gone_since(
+    namespaces: &[String],
+    bindings: &BTreeMap<String, Value>,
+    defined: &[String],
+    bound: &BTreeMap<String, Value>,
+) -> Vec<String> {
+    let changed = |key: &String| bindings.get(key) != bound.get(key);
+    namespaces
+        .iter()
+        .filter(|namespace| !defined.contains(namespace) || changed(namespace))
+        .chain(
+            bindings
+                .keys()
+                .filter(|key| !namespaces.contains(key) && changed(key)),
+        )
+        .cloned()
+        .collect()
+}
+
 /// What reaches a run's driver from its calls, in the order it happened: a durable call's handle
 /// always before that call's reply.
 enum Arrival {
@@ -598,7 +613,7 @@ impl Calls {
             if gone_since.contains(&namespace) {
                 return self.reply(call.id, Err(gone(&namespace)));
             }
-            if !namespaces.contains(&namespace) {
+            if !namespaces.contains(&namespace) && !bindings.contains_key(&namespace) {
                 return self.reply(call.id, Err(unstarted(&namespace)));
             }
         }

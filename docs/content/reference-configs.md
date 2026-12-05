@@ -88,6 +88,10 @@ version = 11
 # Type: bool.
 # graphs = false
 
+# Turn on apps and the `apps` module of the `code` tool.
+# Type: bool.
+# apps = false
+
 [ui]
 
 # Show splash animation on startup.
@@ -1403,6 +1407,32 @@ version = 11
 
 # Let `http()` in automations reach loopback and private network hosts. Without
 # it, automations reach public hosts only.
+# Type: bool.
+# allow_private_network = false
+
+[apps]
+# Limits on one call of an app's tool, which need `apps = true` under
+# [experimental]. Only the global caudra.toml may hold this table.
+
+# Longest one tool call may run, in seconds, its HTTP requests included.
+# Type: u32, 1 to 600.
+# wall_time_secs = 30
+
+# Memory one tool call may use, in MiB.
+# Type: u32, 16 to 1024.
+# memory_mb = 64
+
+# Most `ctx` calls, such as state reads and HTTP requests, in one tool call.
+# Type: u32, 1 to 100000.
+# host_calls = 1000
+
+# State one app may keep, keys and values together, in MiB. A call that would
+# grow it past this fails and writes nothing.
+# Type: u32, 1 to 1024.
+# state_mb = 16
+
+# Let `ctx.http` in apps reach loopback and private network hosts. Without it,
+# apps reach public hosts only.
 # Type: bool.
 # allow_private_network = false
 

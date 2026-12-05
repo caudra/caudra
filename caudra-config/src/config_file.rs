@@ -576,7 +576,7 @@ version = 11
 # remote_workcell = true
 serve = true
 ";
-    const EVERY_FLAG: &str = "[experimental]\nlua_plugins = true\nagent_messaging = true\nautomations = true\nserve = true\nconnect = true\npush = true\ngraphs = true\n";
+    const EVERY_FLAG: &str = "[experimental]\nlua_plugins = true\nagent_messaging = true\nautomations = true\nserve = true\nconnect = true\npush = true\ngraphs = true\napps = true\n";
 
     fn write(contents: &str) -> (tempfile::TempDir, std::path::PathBuf) {
         let dir = tempfile::tempdir().unwrap();

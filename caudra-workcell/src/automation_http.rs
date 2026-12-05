@@ -45,7 +45,8 @@ const TRANSPORT_FAILED: &str = "the request failed";
 const TASK_FAILED: &str = "the request ended without an answer";
 
 /// The process's client and the runtime its requests run on, which as a static is never dropped.
-static PROCESS_CLIENT: LazyLock<Option<(Runtime, Arc<dyn HttpClient>)>> =
+/// Apps' requests share both.
+pub(crate) static PROCESS_CLIENT: LazyLock<Option<(Runtime, Arc<AutomationHttpClient>)>> =
     LazyLock::new(process_client);
 
 /// Sends automations' `http()` requests through Workcell on a Tokio runtime.
@@ -55,11 +56,16 @@ pub struct AutomationHttpClient {
     private: NetClient,
 }
 
-/// A request running on the client's runtime. Dropping it cancels the request, wherever it is.
-struct InFlight {
+/// How a request ended on the client's runtime: its response, or why none arrived.
+pub(crate) type Ended = Result<Result<BoundedResponse, NetError>, JoinError>;
+
+/// A request running on the client's runtime, answering what `settle` makes of its end. Dropping
+/// it cancels the request, wherever it is.
+pub(crate) struct InFlight<T> {
     task: JoinHandle<Result<BoundedResponse, NetError>>,
     cancellation: CancellationToken,
     timeout: Duration,
+    settle: fn(Ended, Duration) -> T,
 }
 
 /// The client every session's automations share, built on first use behind the proxy the web
@@ -67,7 +73,7 @@ struct InFlight {
 pub fn automation_http_client() -> Option<Arc<dyn HttpClient>> {
     PROCESS_CLIENT
         .as_ref()
-        .map(|(_, client)| Arc::clone(client))
+        .map(|(_, client)| Arc::clone(client) as Arc<dyn HttpClient>)
 }
 
 impl AutomationHttpClient {
@@ -89,50 +95,69 @@ impl AutomationHttpClient {
     }
 }
 
-impl HttpClient for AutomationHttpClient {
-    fn send(&self, call: HttpCall) -> HttpFuture {
-        let client = if call.allow_private_network {
+impl AutomationHttpClient {
+    /// Starts one attempt at `request` under the policy `allow_private_network` picks.
+    pub(crate) fn start<T>(
+        &self,
+        request: RequestSpec,
+        allow_private_network: bool,
+        settle: fn(Ended, Duration) -> T,
+    ) -> InFlight<T> {
+        let client = if allow_private_network {
             self.private.clone()
         } else {
             self.public.clone()
         };
-        let timeout = call.timeout;
-        let request = match request(call) {
-            Ok(request) => request,
-            Err(error) => return Box::pin(ready(Err(error))),
-        };
+        let timeout = request.options.timeout;
         let cancellation = request.options.cancellation.clone();
-        Box::pin(InFlight {
+        InFlight {
             task: self
                 .runtime
                 .spawn(async move { client.request(request).await }),
             cancellation,
             timeout,
-        })
+            settle,
+        }
     }
 }
 
-impl Future for InFlight {
-    type Output = Result<HttpAnswer, HttpError>;
-
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let timeout = self.timeout;
-        Pin::new(&mut self.task).poll(cx).map(|ended| match ended {
-            Ok(Ok(response)) => Ok(answer(response)),
-            Ok(Err(error)) => Err(http_error(&error, timeout)),
-            Err(error) => Err(task_failed(&error)),
-        })
+impl HttpClient for AutomationHttpClient {
+    fn send(&self, call: HttpCall) -> HttpFuture {
+        let allow_private_network = call.allow_private_network;
+        match request(call) {
+            Ok(request) => Box::pin(self.start(request, allow_private_network, settled)),
+            Err(error) => Box::pin(ready(Err(error))),
+        }
     }
 }
 
-impl Drop for InFlight {
+fn settled(ended: Ended, timeout: Duration) -> Result<HttpAnswer, HttpError> {
+    match ended {
+        Ok(Ok(response)) => Ok(answer(response)),
+        Ok(Err(error)) => Err(http_error(&error, timeout)),
+        Err(error) => Err(task_failed(&error)),
+    }
+}
+
+impl<T> Future for InFlight<T> {
+    type Output = T;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<T> {
+        let (timeout, settle) = (self.timeout, self.settle);
+        Pin::new(&mut self.task)
+            .poll(cx)
+            .map(|ended| settle(ended, timeout))
+    }
+}
+
+impl<T> Drop for InFlight<T> {
     fn drop(&mut self) {
         self.cancellation.cancel();
         self.task.abort();
     }
 }
 
-fn process_client() -> Option<(Runtime, Arc<dyn HttpClient>)> {
+fn process_client() -> Option<(Runtime, Arc<AutomationHttpClient>)> {
     let runtime = Builder::new_multi_thread()
         .worker_threads(RUNTIME_WORKERS)
         .thread_name(RUNTIME_THREAD_NAME)
@@ -153,19 +178,33 @@ fn process_client() -> Option<(Runtime, Arc<dyn HttpClient>)> {
 /// One attempt that follows only same-origin redirects, bounded by the call's timeout and
 /// response limit.
 fn request(call: HttpCall) -> Result<RequestSpec, HttpError> {
+    let HttpCall {
+        method: verb,
+        url,
+        headers: sent,
+        body,
+        timeout,
+        max_response_bytes,
+        ..
+    } = call;
     Ok(RequestSpec {
-        method: method(call.method),
-        url: call.url,
-        body: call.body.map(Bytes::from),
+        method: method(verb),
+        url,
+        body: body.map(Bytes::from),
         redirects: RedirectScope::SameOrigin,
-        options: FetchOptions {
-            timeout: call.timeout,
-            max_body_bytes: call.max_response_bytes,
-            headers: headers(call.headers)?,
-            retry: RetryPolicy::disabled(),
-            ..FetchOptions::default()
-        },
+        options: once(headers(sent)?, timeout, max_response_bytes),
     })
+}
+
+/// One attempt with no retries, bounded by `timeout` and `max_body_bytes`.
+pub(crate) fn once(headers: HeaderMap, timeout: Duration, max_body_bytes: usize) -> FetchOptions {
+    FetchOptions {
+        timeout,
+        max_body_bytes,
+        headers,
+        retry: RetryPolicy::disabled(),
+        ..FetchOptions::default()
+    }
 }
 
 fn method(method: HttpMethod) -> Method {
@@ -180,7 +219,7 @@ fn method(method: HttpMethod) -> Method {
 
 /// The headers in sending order, every value marked sensitive because any may hold a secret. The
 /// host checked them already, so one rejected here anyway is named but never shown.
-fn headers(headers: Vec<(String, String)>) -> Result<HeaderMap, HttpError> {
+pub(crate) fn headers(headers: Vec<(String, String)>) -> Result<HeaderMap, HttpError> {
     let mut map = HeaderMap::with_capacity(headers.len());
     for (name, value) in headers {
         let Ok(header) = HeaderName::try_from(name.as_str()) else {
@@ -211,7 +250,7 @@ fn answer(response: BoundedResponse) -> HttpAnswer {
 
 /// A message names a header, a host or an address at most. A payload that can hold a URL or a
 /// `Location`, whose path or query may carry a secret, gives way to a fixed message.
-fn http_error(error: &NetError, timeout: Duration) -> HttpError {
+pub(crate) fn http_error(error: &NetError, timeout: Duration) -> HttpError {
     match error {
         NetError::Policy(refused)
         | NetError::RedirectRefused {
@@ -246,7 +285,7 @@ fn refusal(error: &UrlPolicyError) -> String {
 }
 
 /// The task panicked, or its runtime shut down under it.
-fn task_failed(error: &JoinError) -> HttpError {
+pub(crate) fn task_failed(error: &JoinError) -> HttpError {
     warn!(
         panicked = error.is_panic(),
         "automation http request ended without an answer"

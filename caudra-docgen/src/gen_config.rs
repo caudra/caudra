@@ -20,7 +20,7 @@ use caudra_config::shell_env::ShellEnvConfig;
 use caudra_config::steering::{SteeringRule, SteeringRulesConfig};
 use caudra_config::websearch::{WebsearchBackendName, WebsearchConfig};
 use caudra_config::{
-    AgentConfig, AutomationsConfig, AutopilotConfig, CodeIntelConfig, ConfigField, ConfigValue,
+    AgentConfig, AppsConfig, AutomationsConfig, AutopilotConfig, CodeIntelConfig, ConfigField, ConfigValue,
     ConnectConfig, DEFAULT_MAX_LOG_FILES, DEFAULT_MAX_OUTPUT_LINES, DEFAULT_MOUSE_SCROLL_LINES,
     DecisionsConfig, Feature, FeatureFlags, LinkConfig, MIN_TOOL_OUTPUT_LINES, MemoryConfig,
     MessagingConfig, NATIVE_PLUGIN_OPTIONS, PERMISSIONS_FORMAT, ProviderConfig, PushConfig,
@@ -197,6 +197,12 @@ fn experiment_scope(feature: Feature) -> &'static str {
         Feature::Graphs => {
             "The [`code`](/docs/code/) tool's `graph` module and the `graph` tool behind it, which \
              create, query and patch `.cgraph` files of objects, links and sourced claims."
+        }
+        Feature::Apps => {
+            "[Apps](/docs/apps/): tools the agent writes in TypeScript, publishes, and calls in \
+             later sessions, with state that lasts, within the limits in [`[apps]`](#apps). \
+             Turns on the [`code`](/docs/code/) tool's `apps` module and the `caudra-app-dev` \
+             skill."
         }
     }
 }
@@ -590,6 +596,19 @@ fn write_automations_section(out: &mut String) {
          table. Caudra rejects a project `.caudra/caudra.toml` that contains it, even an empty \
          one, so a repository cannot raise these limits or let automations reach a private \
          network.\n"
+    )
+    .unwrap();
+}
+
+fn write_apps_section(out: &mut String) {
+    write_section(out, "[apps]", AppsConfig::FIELDS);
+    writeln!(
+        out,
+        "[Apps](/docs/apps/) are experimental and need `apps = true` under \
+         [`[experimental]`](#experimental-features). The limits apply to each call of an app's \
+         tool. Only the global `caudra.toml` may hold this table. Caudra rejects a project \
+         `.caudra/caudra.toml` that contains it, even an empty one, so a repository cannot raise \
+         these limits or let apps reach a private network.\n"
     )
     .unwrap();
 }
@@ -1528,6 +1547,7 @@ For every setting in one file, with its type, default, and description, see [Ref
     write_websearch_section(&mut out);
     write_decisions_section(&mut out);
     write_automations_section(&mut out);
+    write_apps_section(&mut out);
     write_autopilot_section(&mut out);
     write_web_section(&mut out);
     write_serve_section(&mut out);
