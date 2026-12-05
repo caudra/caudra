@@ -8,7 +8,7 @@ import { promisify } from "node:util"
 
 import { SELF_NODE } from "../client/src/lib/node"
 import { authPath, mcpPath, serverPath } from "../client/src/mcp-servers/api"
-import { EDIT, REMOVE, SHARED_IDENTITY, SIGN_OUT, SIGNED_IN, STDIO_RUNS_HERE, timeoutText } from "../client/src/mcp-servers/text"
+import { assignedTo, EDIT, HUB_REMOVE_DETAIL, REMOVE, SHARED_IDENTITY, SIGN_OUT, SIGNED_IN, STDIO_RUNS_HERE, timeoutText } from "../client/src/mcp-servers/text"
 import { loggedSince } from "./actions"
 import { openServerPage } from "./settings"
 
@@ -136,6 +136,14 @@ test("the node tab adds a remote server, edits it without its header value, and 
     const card = main.locator('[data-testid="mcp-server"][data-server="wiki"]')
     await expect(card.getByTestId("mcp-url-shown")).toHaveText("https://mcp.example.com/mcp")
     await expect(card).toContainText("Sends X-Api-Key")
+
+    await card.getByTestId("mcp-switch").click()
+    await expect(main.getByTestId("mcp-notice")).toContainText("Turned wiki off.")
+    await expect(card.getByTestId("mcp-off")).toBeVisible()
+    await expect(card.getByTestId("mcp-switch")).toHaveAttribute("aria-checked", "false")
+    await card.getByTestId("mcp-switch").click()
+    await expect(main.getByTestId("mcp-notice")).toContainText("Turned wiki on.")
+    await expect(card.getByTestId("mcp-off")).toHaveCount(0)
 
     await choose(page, card, EDIT)
     await expect(form.getByTestId("mcp-url")).toHaveValue("https://mcp.example.com/mcp")
@@ -292,4 +300,46 @@ test("the hub's MCP page assigns a server to two nodes, warns they share its sig
     { ifMatch: `"${REVISION}"`, body: { changes: [{ resource, add: [{ node: GPU }, { node: NAS }], remove: [] }] } },
     { ifMatch: `"${REVISION + 1}"`, body: { changes: [{ resource, add: [], remove: [{ node: NAS }] }] } },
   ])
+})
+
+test("the hub's MCP page adds its own server, turns it off and on, edits it, and removes it", async ({ page }) => {
+  const file = await globalMcp()
+  try {
+    await signIn(page)
+    const main = await openServerPage(page, "nodes")
+    await page.getByTestId("fleet-page-mcp").click()
+    await expect(main.getByTestId("hub-mcp-empty")).toBeVisible()
+
+    await main.getByTestId("mcp-add").click()
+    const form = main.getByTestId("mcp-form")
+    await form.getByTestId("mcp-name").fill("wiki")
+    await form.getByTestId("mcp-url").fill("https://mcp.example.com/mcp")
+    await form.getByTestId("mcp-form-save").click()
+    await expect(main.getByTestId("mcp-notice")).toContainText("Saved wiki.")
+    const card = main.locator('[data-testid="hub-mcp-server"][data-server="wiki"]')
+    await expect(card.getByTestId("mcp-url-shown")).toHaveText("https://mcp.example.com/mcp")
+    await expect(card.getByTestId("hub-mcp-assigned")).toHaveText(assignedTo([]))
+    await expect(card.getByTestId("manage-nodes")).toBeVisible()
+
+    await card.getByTestId("mcp-switch").click()
+    await expect(main.getByTestId("mcp-notice")).toContainText("Turned wiki off.")
+    await expect(card.getByTestId("mcp-off")).toBeVisible()
+    expect(await readFile(file, "utf8")).toContain("enabled = false")
+    await card.getByTestId("mcp-switch").click()
+    await expect(main.getByTestId("mcp-notice")).toContainText("Turned wiki on.")
+    await expect(card.getByTestId("mcp-off")).toHaveCount(0)
+
+    await choose(page, card, EDIT)
+    await form.getByTestId("mcp-timeout").fill("60")
+    await form.getByTestId("mcp-form-save").click()
+    await expect(card).toContainText(timeoutText(60_000))
+
+    await choose(page, card, REMOVE)
+    await expect(page.getByRole("alertdialog")).toContainText(HUB_REMOVE_DETAIL)
+    await page.getByTestId("mcp-remove-confirm").click()
+    await expect(main.getByTestId("mcp-notice")).toContainText("Removed wiki.")
+    await expect(main.getByTestId("hub-mcp-empty")).toBeVisible()
+  } finally {
+    await rm(file, { force: true })
+  }
 })

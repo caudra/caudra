@@ -37,10 +37,26 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use flume::{Receiver, Sender, TrySendError};
-use tracing::warn;
+use tracing::{Level, Metadata, warn};
 
 use crate::paths;
 
+/// What a log or an error shows in place of a URL this process never shows.
+pub const HIDDEN_URL: &str = "[hidden URL]";
+/// The crates of the HTTP stack whose `debug` and `trace` events name the
+/// address they dial, which may be one the hub hides from this process.
+const ADDRESS_TARGETS: [&str; 9] = [
+    "hyper",
+    "hyper_util",
+    "reqwest",
+    "h2",
+    "h3",
+    "h3_quinn",
+    "quinn",
+    "quinn_proto",
+    "rustls",
+];
+const TARGET_SEPARATOR: &str = "::";
 const LOG_FILE_NAME: &str = "caudra.log";
 const LOCK_FILE_NAME: &str = "caudra.log.lock";
 pub const DEFAULT_MAX_BYTES: u64 = 200 * 1024 * 1024;
@@ -67,6 +83,22 @@ pub fn flush_blocking(timeout: Duration) -> bool {
         Some(state) => state.wait_for_drain(timeout),
         None => true,
     }
+}
+
+/// Whether a log may take an event of `metadata`: one of the HTTP stack
+/// only at `info` or above, whatever `RUST_LOG` asks, so no log names an
+/// address it dialed.
+pub fn names_no_address(metadata: &Metadata<'_>) -> bool {
+    takes(metadata.target(), *metadata.level())
+}
+
+fn takes(target: &str, level: Level) -> bool {
+    level <= Level::INFO
+        || !ADDRESS_TARGETS.iter().any(|name| {
+            target
+                .strip_prefix(name)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with(TARGET_SEPARATOR))
+        })
 }
 
 /// How many records have been accepted for writing this process. Only useful as
@@ -361,12 +393,23 @@ fn write_record(writer: &mut RotatingFileWriter, record: &[u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use test_case::test_case;
 
     const TEST_MAX_BYTES: u64 = 32;
     const TEST_MAX_FILES: u32 = 3;
 
     fn test_writer(dir: &Path) -> RotatingFileWriter {
         RotatingFileWriter::with_limits(dir, TEST_MAX_BYTES, TEST_MAX_FILES).unwrap()
+    }
+
+    #[test_case("hyper", Level::INFO => true ; "http_stack_info")]
+    #[test_case("hyper", Level::DEBUG => false ; "http_stack_debug")]
+    #[test_case("hyper_util::client::legacy::connect::http", Level::TRACE => false ; "http_stack_module_trace")]
+    #[test_case("quinn_proto::connection", Level::DEBUG => false ; "quic_module_debug")]
+    #[test_case("hyperlocal", Level::DEBUG => true ; "crate_sharing_a_prefix")]
+    #[test_case("caudra_agent::mcp::http", Level::TRACE => true ; "caudra_trace")]
+    fn the_http_stack_logs_no_address(target: &str, level: Level) -> bool {
+        takes(target, level)
     }
 
     #[test]

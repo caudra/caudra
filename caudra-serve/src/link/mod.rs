@@ -118,9 +118,10 @@ pub use headless::{
     NodePolicy, hub_lines, hub_status, manage_hub, pair_hub, remove_hub, reset_key,
     reset_key_preview,
 };
+pub(crate) use hub_accounts::HubAccountsStore;
 #[cfg(test)]
 use hub_accounts::Pause;
-use hub_accounts::{Assignment, HubAccountsStore, Lending, NodeReading, Refusals};
+use hub_accounts::{Assignment, Lending, NodeReading, Refusals};
 use hub_mcp::McpSignIns;
 use lease_work::{InFlight, LeaseWork, LinkWork};
 pub use limits::{LimitDefaults, LimitsChange, change_limits, limit_lines, services_in_force};
@@ -815,6 +816,10 @@ impl LinkHub {
     /// replaced. Reads the hub's accounts again every [`VAULT_REREAD_EVERY`]
     /// too, as another process may change them. Ends once the link refused
     /// a message.
+    pub(crate) fn hub_accounts(&self) -> &Arc<HubAccountsStore> {
+        &self.hub_accounts
+    }
+
     async fn tell_hub_accounts(self: &Arc<Self>, id: &str, link: &HubLink) {
         let mut changes = self.hub_accounts.changes();
         let mut rereads = time::interval(VAULT_REREAD_EVERY);
@@ -824,28 +829,30 @@ impl LinkHub {
         loop {
             changes.borrow_and_update();
             let (links, node) = (Arc::clone(self), id.to_owned());
-            match blocking(move || hub_accounts::lent_to(&links, &node)).await {
-                Ok(Ok(lending)) if told.as_ref() != Some(&lending) => {
-                    let before = told.take().unwrap_or_default();
-                    let messages = lending_changes(&before, &lending);
-                    if lending.providers.is_empty()
-                        && lending.endpoints.is_empty()
-                        && lending.mcp.is_empty()
-                    {
-                        self.hub_accounts.note_refused(id, Refusals::default());
-                    }
-                    for message in messages {
-                        if let Err(error) = link.link.control().send(message) {
-                            link.close(error.close_code());
-                            return;
-                        }
-                    }
-                    told = Some(lending);
-                }
-                Ok(Ok(_)) => {}
+            let lending = match blocking(move || hub_accounts::lent_to(&links, &node)).await {
+                Ok(Ok(lending)) => Some(lending),
                 Ok(Err(_)) | Err(_) => {
                     tracing::warn!(node = %id, "could not read which hub accounts a node may use");
+                    self.mcp_alone(id, told.as_ref()).await
                 }
+            };
+            if let Some(lending) = lending
+                && told.as_ref() != Some(&lending)
+            {
+                let before = told.take().unwrap_or_default();
+                if lending.providers.is_empty()
+                    && lending.endpoints.is_empty()
+                    && lending.mcp.is_empty()
+                {
+                    self.hub_accounts.note_refused(id, Refusals::default());
+                }
+                for message in lending_changes(&before, &lending) {
+                    if let Err(error) = link.link.control().send(message) {
+                        link.close(error.close_code());
+                        return;
+                    }
+                }
+                told = Some(lending);
             }
             tokio::select! {
                 changed = changes.changed() => if changed.is_err() {
@@ -854,6 +861,22 @@ impl LinkHub {
                 _ = rereads.tick() => {}
             }
         }
+    }
+
+    /// What node `id` was `told` it may use with the hub's MCP servers read
+    /// again alone, for when the rest of what the hub lends cannot be read.
+    async fn mcp_alone(self: &Arc<Self>, id: &str, told: Option<&Lending>) -> Option<Lending> {
+        let told = told?;
+        let tenure = told.tenure.clone()?;
+        let (links, node) = (Arc::clone(self), id.to_owned());
+        let mcp = blocking(move || hub_accounts::lent_mcp_alone(&links, &node, &tenure))
+            .await
+            .ok()?
+            .ok()?;
+        Some(Lending {
+            mcp,
+            ..told.clone()
+        })
     }
 
     /// Keeps what node `id` read of the quota of a hub account it may use,

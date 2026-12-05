@@ -169,6 +169,8 @@ const FINISH_FAILED: &str = "The authorization server did not accept the sign-in
 const SIGN_IN_FAILED_KIND: &str = "sign_in_failed";
 const URL_HAS_CREDENTIALS: &str = "This server's address carries a user name, password or query, which a sign-in sends on to the authorization server. Sign in on the node with caudra mcp auth";
 const URL_HAS_CREDENTIALS_KIND: &str = "url_has_credentials";
+const URL_REFERENCE: &str = "This server's address reads an {env:} or {file:} reference, which a sign-in in the browser would show. Sign in on the node with caudra mcp auth";
+const URL_REFERENCE_KIND: &str = "url_reference";
 const BEGINNING: &str = "A sign-in to this server is beginning. Wait for it, then try again";
 const BEGINNING_KIND: &str = "sign_in_beginning";
 const SIGN_IN_BUSY: &str = "This server's sign-in is being renewed or saved. Try again";
@@ -225,7 +227,12 @@ struct LentListed {
 #[derive(Serialize)]
 struct LentServer {
     name: String,
-    url: String,
+    /// Absent while the hub hides it, as it reads it from a variable or a
+    /// file.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    url: Option<String>,
+    #[serde(skip_serializing_if = "is_false")]
+    url_hidden: bool,
     timeout: u64,
     live: Live,
 }
@@ -264,6 +271,10 @@ struct Listed {
     oauth: Option<OauthListed>,
     #[serde(skip_serializing_if = "Option::is_none")]
     sign_in: Option<SignInState>,
+    /// Whether the URL reads a reference. A sign-in from a browser would
+    /// show what it reads, so only the node's own `caudra mcp auth` signs in.
+    #[serde(skip_serializing_if = "is_false")]
+    url_reference: bool,
     live: Live,
 }
 
@@ -476,6 +487,7 @@ enum Refusal {
     Reference,
     BeginFailed,
     UrlHasCredentials,
+    UrlReference,
     Beginning,
     TooMany,
     UnknownSignIn,
@@ -679,6 +691,15 @@ async fn tell(state: &NodeState, command: impl Fn() -> McpCommand) -> Reached {
     told
 }
 
+/// Has the running sessions read the global file again after a change,
+/// and a hub that lends from it tell each node what it may use now.
+async fn reread(state: &NodeState) -> Reached {
+    if let Some(lending) = &state.hub_lending {
+        lending.mcp_servers_changed();
+    }
+    tell(state, || McpCommand::Reread).await
+}
+
 async fn read(State(state): State<Arc<NodeState>>) -> Response {
     let path = match global_file(&state) {
         Ok(path) => path,
@@ -758,7 +779,8 @@ fn lent_listed(lent: LentMcp, live: &HashMap<String, Live>) -> Option<LentListed
             .into_iter()
             .map(|server| LentServer {
                 live: live.get(&server.name).cloned().unwrap_or_default(),
-                url: shown_url(&server.url),
+                url: server.url_mark.is_none().then(|| shown_url(&server.url)),
+                url_hidden: server.url_mark.is_some(),
                 timeout: server.timeout_ms,
                 name: server.name,
             })
@@ -804,6 +826,7 @@ fn listed(
         headers: Vec::new(),
         oauth: None,
         sign_in: None,
+        url_reference: false,
         live: live.get(name).cloned().unwrap_or_default(),
     };
     match &server.transport {
@@ -821,11 +844,12 @@ fn listed(
                 callback_path: oauth.callback_path.clone(),
                 callback_hostname: oauth.callback_hostname.clone(),
             });
-            listed.sign_in = Some(sign_in_state(
-                storage,
-                name,
-                expanded_url.unwrap_or(&http.url),
-            ));
+            listed.url_reference = holds_reference(&http.url);
+            let mut sign_in = sign_in_state(storage, name, expanded_url.unwrap_or(&http.url));
+            if listed.url_reference {
+                sign_in.issuer = None;
+            }
+            listed.sign_in = Some(sign_in);
         }
     }
     listed
@@ -1068,7 +1092,7 @@ async fn save(
         Ok((added, revision)) => {
             tracing::info!(server = %name, added, fields = %named.join(KEYS_SEPARATOR), "saved an MCP server for the hub");
             let revision = etag(&revision);
-            let told = tell(&state, || McpCommand::Reread).await;
+            let told = reread(&state).await;
             let status = if added {
                 StatusCode::CREATED
             } else {
@@ -1441,7 +1465,7 @@ async fn toggle(
         Ok(revision) => {
             tracing::info!(server = %name, enabled, "turned an MCP server on or off for the hub");
             let revision = etag(&revision);
-            let told = tell(&state, || McpCommand::Reread).await;
+            let told = reread(&state).await;
             with_etag(
                 &revision.clone(),
                 Json(Toggled {
@@ -1498,7 +1522,7 @@ async fn remove(
         Err(refusal) => return refusal.into(),
     };
     let told = if configured {
-        tell(&state, || McpCommand::Reread).await
+        reread(&state).await
     } else {
         Reached::default()
     };
@@ -1578,6 +1602,9 @@ fn sign_in_target(path: &Path, name: &str) -> Result<(String, Option<OauthClient
         .any(|header| header.eq_ignore_ascii_case(AUTHORIZATION_HEADER))
     {
         return Err(Refusal::StaticAuthorization);
+    }
+    if holds_reference(&http.url) {
+        return Err(Refusal::UrlReference);
     }
     let expanded = read_config(path, McpConfigSource::Global)
         .ok()
@@ -1870,6 +1897,11 @@ impl Refusal {
                 URL_HAS_CREDENTIALS_KIND,
                 URL_HAS_CREDENTIALS,
             ),
+            Self::UrlReference => fixed(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                URL_REFERENCE_KIND,
+                URL_REFERENCE,
+            ),
             Self::Beginning => fixed(StatusCode::CONFLICT, BEGINNING_KIND, BEGINNING),
             Self::TooMany => fixed(StatusCode::TOO_MANY_REQUESTS, TOO_MANY_KIND, TOO_MANY),
             Self::UnknownSignIn => {
@@ -1984,6 +2016,7 @@ mod tests {
     use caudra_config::PROJECT_DIR;
     use caudra_config::config_file::CONFIG_FILE;
     use caudra_config::mcp::{DEFAULT_TIMEOUT_MS, MCP_FILE, MCP_VERSION};
+    use caudra_providers::accounts::hub::{LentMcp, LentMcpAuth, LentMcpServer};
     use caudra_storage::StateDir;
     use caudra_storage::auth::{
         McpAuthData, McpServerName, OAuthTokens, load_mcp_auth, save_mcp_auth,
@@ -2004,8 +2037,8 @@ mod tests {
         McpSignIns, OMITTED, PARTLY_REMOVED_KIND, PLAIN_HTTP_KIND, RECONNECT_PATH, REDIRECT_KIND,
         REFERENCE_REFUSED_KIND, RETRY_KIND, Refusal, SECRET_REQUIRED_KIND, SERVER_CHANGED_KIND,
         SERVER_PATH, SIGN_IN_FAILED_KIND, SPENT_KIND, STATIC_AUTHORIZATION_KIND, TOO_MANY_KIND,
-        UNKNOWN_SERVER_KIND, UNKNOWN_SIGN_IN_KIND, URL_HAS_CREDENTIALS_KIND, URL_REQUIRED,
-        WRITE_OPERATION, command_summary, project_server,
+        UNKNOWN_SERVER_KIND, UNKNOWN_SIGN_IN_KIND, URL_HAS_CREDENTIALS_KIND, URL_REFERENCE_KIND,
+        URL_REQUIRED, WRITE_OPERATION, command_summary, lent_listed, project_server,
     };
     use crate::manage::settings::INVALID_KIND;
     use crate::precondition::{REVISION_REQUIRED_KIND, STALE_KIND};
@@ -2028,6 +2061,9 @@ mod tests {
     const COMMAND: &str = "docs-server";
     const OTHER_COMMAND: &str = "other-server";
     const REMOTE_URL: &str = "https://mcp.example.com/mcp";
+    const URL_MARK: &str = "hub-mark";
+    const URL_FILE: &str = "url";
+    const ISSUER_URL: &str = "https://issuer-canary.example.com";
     const PLAIN_URL: &str = "http://mcp.example.com/mcp";
     const KEPT_URL: &str = "https://mcp.example.com#part";
     const CLIENT_ID: &str = "static-client";
@@ -2429,9 +2465,13 @@ mod tests {
         }
     }
 
+    /// A change reaches the running sessions, and the links of the hub,
+    /// which tell its nodes at once what they may use of its servers now.
     #[test]
     fn toggling_reconnecting_and_removing_reach_every_running_session() {
         let node = Node::serving(&stdio_server());
+        let mut lending = node.server.server.links().unwrap().hub_accounts().changes();
+        lending.borrow_and_update();
 
         let toggled = node.send(
             Method::PATCH,
@@ -2442,6 +2482,7 @@ mod tests {
         assert_eq!(toggled.status, StatusCode::OK, "{}", toggled.body);
         assert!(node.file().contains("enabled = false"), "{}", node.file());
         assert!(node.told(|command| matches!(command, McpCommand::Reread)));
+        assert!(lending.has_changed().unwrap());
 
         let reconnected = node.send(
             Method::POST,
@@ -3014,6 +3055,40 @@ mod tests {
         }
     }
 
+    /// A sign-in from a browser would show what a reference in the URL
+    /// reads, in the resource it asks for, so it never begins, and a read
+    /// says the node signs in on its own and leaves its issuer out.
+    #[test]
+    fn a_url_that_reads_a_reference_signs_in_only_on_the_node() {
+        let logs = capture_logs();
+        let url = auth_server(minted(), None);
+        let references = TempDir::new().unwrap();
+        let reference = references.path().join(URL_FILE);
+        fs::write(&reference, &url).unwrap();
+        let node = serving_sign_in(&format!("{{file:{}}}", reference.display()));
+        store_tokens(&node, HTTP, &url, ISSUER_URL);
+
+        let reply = begun_again(&node, "");
+        let listed = node.listed();
+
+        assert_eq!(
+            reply.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{}",
+            reply.body
+        );
+        assert_eq!(kind(&reply), URL_REFERENCE_KIND);
+        assert_eq!(listed["servers"][0]["url_reference"], true, "{listed}");
+        assert_eq!(
+            listed["servers"][0]["sign_in"]["signed_in"], true,
+            "{listed}"
+        );
+        for shown in [reply.body, listed.to_string(), logs.text()] {
+            assert!(!shown.contains(&url), "{shown}");
+            assert!(!shown.contains(ISSUER_URL), "{shown}");
+        }
+    }
+
     #[test]
     fn a_read_shows_the_issuer_without_what_could_be_secret() {
         let node = Node::serving(&format!("[mcp.{HTTP}]\nurl = \"{REMOTE_URL}\"\n"));
@@ -3228,5 +3303,32 @@ mod tests {
         assert_eq!(refused_kind(sign_ins.begin(HTTP)), Some(TOO_MANY_KIND));
         drop(others);
         assert!(sign_ins.begin(HTTP).is_ok());
+    }
+
+    /// A lent server whose URL the hub hides is listed without it, marked
+    /// hidden, and one the hub shows is listed with it.
+    #[test_case(true ; "hidden")]
+    #[test_case(false ; "shown")]
+    fn a_lent_url_the_hub_hides_is_never_listed(hidden: bool) {
+        let lent = LentMcp {
+            hub: HTTP.to_owned(),
+            servers: vec![LentMcpServer {
+                name: HTTP.to_owned(),
+                url: REMOTE_URL.to_owned(),
+                url_mark: hidden.then(|| URL_MARK.to_owned()),
+                timeout_ms: DEFAULT_TIMEOUT_MS,
+                allow_private: false,
+                auth: LentMcpAuth::None,
+                definition: String::new(),
+            }],
+            refused: Vec::new(),
+        };
+
+        let listed = serde_json::to_value(lent_listed(lent, &HashMap::new())).unwrap();
+
+        let server = &listed["servers"][0];
+        assert_eq!(server.get("url_hidden").is_some(), hidden, "{server}");
+        assert_eq!(server.get("url").is_none(), hidden, "{server}");
+        assert_eq!(listed.to_string().contains(REMOTE_URL), !hidden, "{listed}");
     }
 }

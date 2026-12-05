@@ -23,7 +23,7 @@ const GPU_MODELS = `/api/n/${GPU}/manage/models`
 const GPU_HUB_MODELS = `/api/nodes/${GPU}/hub-models`
 const LENT = "hub-judge"
 const LEASE_ENDED = "The hub lends this endpoint, but its key lease ended. It is used again once the hub lends the key"
-const ENV_KEY_REASON = "Its key comes from an environment variable on the hub, which the hub never lends. Save the key on the hub's Models page to lend it"
+const KEY_UNSET_REASON = "Its key comes from a variable that is not set where the hub runs. Set it there, or save the key on the hub's Models page, to lend it"
 
 async function signIn(page: Page) {
   const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
@@ -167,7 +167,7 @@ function hubModels(assigned: string[]) {
     endpoints: [
       endpoint("decisions", LENT),
       endpoint("embeddings", "vectors", { keyed: false }),
-      endpoint("decisions", "env-judge", { base_url: undefined, keyed: false, lendable: false, unlendable: "env_key", reason: ENV_KEY_REASON }),
+      endpoint("decisions", "env-judge", { base_url: undefined, keyed: false, lendable: false, unlendable: "key_unset", reason: KEY_UNSET_REASON }),
     ],
     refused: assigned.includes("embeddings/vectors") ? [{ class: "embeddings", name: "vectors", code: "name_taken" }] : [],
   }
