@@ -23,6 +23,7 @@ import { graphRowDetail, GREP_LINES } from "@/chat/tools/search"
 import { SHOW_RAW, STDERR } from "@/chat/tools/shell"
 import type { ChatEvent, ChatSession, Subagent } from "@/chat/types"
 import { moreLabel } from "@/headless/clipped"
+import { loadParser } from "@/highlight/languages"
 import { STATE_LABELS } from "@/inbox/model"
 import { SELF_NODE } from "@/lib/node"
 import { LIST_FEATURE, stopTaskText } from "@/orchestration/model"
@@ -557,6 +558,7 @@ test("a diff an agent sent as plain content shows as an edit card's lines, remov
 })
 
 test("a read names the range it covers and numbers its lines from where it starts", async () => {
+  await loadParser("rust")
   await renderAfter([started("file_read", CARD), ended({ ReadCode: { path: EDIT_PATH, start_line: READ_START, lines: READ_LINES, total_lines: READ_TOTAL, instructions: null } })])
   await openRow()
   expect(screen.getByText(rangeLine(READ_START, READ_LINES.length, READ_TOTAL))).toBeOnTheScreen()

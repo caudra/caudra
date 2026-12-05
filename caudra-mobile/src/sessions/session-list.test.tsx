@@ -1,4 +1,4 @@
-import { expect, jest, test } from "@jest/globals"
+import { afterEach, beforeEach, expect, jest, test } from "@jest/globals"
 import { act, fireEvent, render, screen, within } from "@testing-library/react-native"
 import { RefreshControl } from "react-native"
 import { router } from "expo-router"
@@ -30,6 +30,13 @@ const REMOTE: LinkedNode = { id: nodeIdSchema.parse("a".repeat(43)), kind: "remo
 
 jest.mock("expo-router", () => ({ router: { push: jest.fn() }, useFocusEffect: () => undefined }))
 jest.mock("~/servers/use-server-name", () => ({ useServerName: () => mockServerName }))
+
+// VirtualizedList batches cell updates on a timer, even for these short lists.
+beforeEach(() => { jest.useFakeTimers() })
+afterEach(async () => {
+  await act(() => jest.runOnlyPendingTimers())
+  jest.useRealTimers()
+})
 
 function blocked(session: string, kind: BlockKind = "permission"): SessionStatus {
   return { session, state: { blocked: kind }, subagents: [], more: 0, holder: "server" }
