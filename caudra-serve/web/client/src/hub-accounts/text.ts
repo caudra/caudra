@@ -39,6 +39,7 @@ export const HUB_ACCOUNT_WORDS = {
   review: { on: "Use on this hub", off: LEND_ONLY },
   result: { on: "Used on this hub", off: LEND_ONLY },
 } as const
+export const hubOwnAccountsFailed = (reason: string) => `Could not read which of its accounts this hub uses, so Manage nodes may show This hub out of date: ${reason}`
 export const NEVER_LENT_DETAIL = "This server lends a Copilot account only when its own GitHub sign-in got the token. This token came from gh, an environment variable, a paste, or an older sign-in. Sign in to GitHub again here to lend it."
 export const COPILOT_REVOKE_NOTE = "Revoking this token on GitHub signs out this server too, and every node it lends the account to."
 const COPILOT_PROVIDERS = new Set(["copilot", "copilot-enterprise"])

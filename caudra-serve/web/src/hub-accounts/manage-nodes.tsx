@@ -187,21 +187,23 @@ function HubTarget({ flow, hub, id }: { flow: Flow; hub: HubRow; id: string }) {
 }
 
 /** This hub's row, when it has one, then the searchable list of paired nodes, each a box that gives or takes the
- * resource. Select all reaches this hub's row too. */
+ * resource. Select all reaches this hub's row too. While no node may gain the resource, only the nodes that still
+ * hold it are listed, so each can lose it. */
 function Targets({ flow, resource, lendable, unlendable, hub }: { flow: Flow; resource: HubResource; lendable: boolean; unlendable?: string; hub?: HubRow }) {
   const id = useId()
-  const shown = matching(flow.rows, flow.query)
+  const listed = lendable ? flow.rows : flow.rows.filter((row) => row.holds)
+  const shown = matching(listed, flow.query)
   const open = shown.filter((row) => changeable(row, lendable))
   const withHub = hub?.changeable === true
   const choices = open.length + (withHub ? 1 : 0)
   const chosen = open.filter(flow.chosen).length + (withHub && flow.hubChosen ? 1 : 0)
   const all = chosen === choices ? true : chosen === 0 ? false : "indeterminate"
   const hubRow = hub && <HubTarget flow={flow} hub={hub} id={id} />
-  if (flow.rows.length === 0) {
+  if (listed.length === 0) {
     return (
       <>
         {hubRow}
-        <p className="text-muted-foreground">{NO_NODES}</p>
+        <p className="text-muted-foreground" data-testid="manage-nodes-none">{flow.rows.length === 0 ? NO_NODES : (unlendable ?? NOT_LENDABLE)}</p>
       </>
     )
   }
@@ -264,7 +266,8 @@ function PlannedNodes({ title, rows, testId }: { title: string; rows: readonly N
   )
 }
 
-/** What saving will change, and what changed under it since the list was read. */
+/** What saving will change, what changed under it since the list was read, and what an earlier save already did for
+ * this hub. */
 function Review({ flow, hub, warning }: { flow: Flow; hub?: HubRow; warning?: string }) {
   const { plan, moved, hubChange } = flow
   const changed = moved === null ? [] : [...(flow.hubMoved ? [THIS_HUB] : []), ...moved]
@@ -276,6 +279,7 @@ function Review({ flow, hub, warning }: { flow: Flow; hub?: HubRow; warning?: st
           {changed.length > 0 && ` ${movedNodes(changed)}`}
         </Notice>
       )}
+      {hub && flow.hubResult && <HubOutcomeRow outcome={flow.hubResult} hub={hub} testId="manage-nodes-hub-saved" />}
       {hub && hubChange !== null && <h4 className="font-medium" data-testid="manage-nodes-hub-change">{hubChange ? hub.review.on : hub.review.off}</h4>}
       <PlannedNodes title={addsTo(plan.add.length)} rows={plan.add} testId="manage-nodes-adds" />
       <PlannedNodes title={removesFrom(plan.remove.length)} rows={plan.remove} testId="manage-nodes-removes" />
@@ -287,6 +291,20 @@ function Review({ flow, hub, warning }: { flow: Flow; hub?: HubRow; warning?: st
 
 /** What a save did for this hub, as its result row's pill says it. */
 const hubOutcomeLabel = (outcome: HubOutcome, hub: HubWords) => (outcome.refused !== undefined ? OUTCOME_LABELS.refused : outcome.on ? hub.result.on : hub.result.off)
+
+/** This hub's row of what a save did, in the results and in review once a node write failed after it. */
+function HubOutcomeRow({ outcome, hub, testId }: { outcome: HubOutcome; hub: HubWords; testId: string }) {
+  const refused = outcome.refused !== undefined
+  return (
+    <div className="flex flex-col gap-1 py-2.5" data-testid={testId} data-outcome={refused ? "refused" : outcome.on ? "on" : "off"}>
+      <div className="flex flex-wrap items-center gap-2">
+        <span className="font-medium">{THIS_HUB}</span>
+        <StatusPill size="sm" tone={refused ? "error" : "ok"} label={hubOutcomeLabel(outcome, hub)} />
+      </div>
+      {outcome.refused && <p className="text-xs text-muted-foreground">{outcome.refused}</p>}
+    </div>
+  )
+}
 
 /** What the hub did for itself and for each node, the refused ones alone on request while any were refused. */
 function Results({ results, hubResult, hub, label }: { results: readonly NodeOutcome[]; hubResult: HubOutcome | null; hub?: HubWords; label: (node: string) => string }) {
@@ -314,15 +332,7 @@ function Results({ results, hubResult, hub, label }: { results: readonly NodeOut
       }
     >
       <ul className="flex flex-col divide-y">
-        {hubShown && (
-          <li className="flex flex-col gap-1 py-2.5" data-testid="manage-nodes-hub-result" data-outcome={hubRefused ? "refused" : hubResult?.on ? "on" : "off"}>
-            <div className="flex flex-wrap items-center gap-2">
-              <span className="font-medium">{THIS_HUB}</span>
-              <StatusPill size="sm" tone={hubRefused ? "error" : "ok"} label={hubLabel} />
-            </div>
-            {hubResult?.refused && <p className="text-xs text-muted-foreground">{hubResult.refused}</p>}
-          </li>
-        )}
+        {hubShown && hub && hubResult && <li><HubOutcomeRow outcome={hubResult} hub={hub} testId="manage-nodes-hub-result" /></li>}
         {shown.map((result) => {
           const reason = outcomeReason(result)
           return (

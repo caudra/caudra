@@ -7,7 +7,7 @@ import { accountsPath, providerAccountsPath, type Accounts } from "@/accounts/ap
 import { PROVIDER } from "@/accounts/fixture"
 import { TooltipProvider } from "#web/components/ui/tooltip"
 import { HubAccountsPage } from "#web/hub-accounts/accounts-page"
-import { addsTo, ASSIGNED_KEYLESS, LEND_KEY_ON_MODELS, MOVED, movedNodes, NOT_MANAGED, removesFrom, signsInAsHub, WHEN_ONLINE } from "#web/hub-accounts/manage-nodes"
+import { addsTo, ASSIGNED_KEYLESS, LEND_KEY_ON_MODELS, MOVED, movedNodes, NOT_LENDABLE, NOT_MANAGED, removesFrom, signsInAsHub, WHEN_ONLINE } from "#web/hub-accounts/manage-nodes"
 import { NOT_SAVED_HERE } from "@/headless/use-hub-accounts"
 import { planOf, rowsOf, type NodeRow } from "@/headless/use-hub-assignments"
 import { FLEET_HUB_ACCOUNTS_PATH, FLEET_HUB_MODELS_PATH, HUB_ASSIGNMENTS_PATH, type AssignmentsReply, type FleetHubAccount, type FleetHubEndpoint, type HubResource } from "@/hub-accounts/api"
@@ -36,11 +36,15 @@ const MODEL_RESOURCE: HubResource = { kind: "endpoint", ...VECTORS, keyless: fal
 const KEYLESS_HOLDER: AssignmentsReply = { revision: "3", nodes: [{ node: GPU, label: "gpu", managed: true, accounts: [], endpoints: [{ ...VECTORS, keyless: true }] }, holding(NAS, "nas", false)] }
 const STALE_STATUS = 412
 const OWN_REVISION = "r1"
-const ownAccounts = (lendOnly: boolean, orderable = true): Accounts => ({
+const ownAccounts = (lendOnly: boolean, orderable = true, takesLendOnly = orderable): Accounts => ({
   revision: OWN_REVISION,
   across: [],
-  providers: [{ ...PROVIDER, accounts: [{ ...PROVIDER.accounts[0]!, name: WORK.account, orderable, lend_only: lendOnly }] }],
+  providers: [{ ...PROVIDER, accounts: [{ ...PROVIDER.accounts[0]!, name: WORK.account, orderable, lend_only: lendOnly, takes_lend_only: takesLendOnly }] }],
 })
+const OWN_CHANGED = () => Response.json({ revision: OWN_REVISION, applies: "now" })
+const HUB_REFUSED = "The hub's accounts could not be saved."
+const NODES_FAILED = "The assignments could not be saved."
+const SERVER_ERROR = 500
 
 interface Sent {
   path?: string
@@ -61,8 +65,8 @@ const settled = () => act(async () => { await new Promise((resolve) => setTimeou
 
 /** The hub's accounts page with `answer` behind the assignments path, and every change sent to it, with the Manage
  * nodes dialog of its first account open, or of its first model when it has `models`. `own` answers the hub's own
- * accounts list, and changes sent to it are noted with their path. */
-async function mount(answer: (sent: Sent) => Response, models: FleetHubEndpoint[] = [], own?: () => Accounts) {
+ * accounts list, and changes sent to it are noted with their path and answered by `ownChanged`. */
+async function mount(answer: (sent: Sent) => Response, models: FleetHubEndpoint[] = [], own?: () => Accounts, ownChanged = OWN_CHANGED) {
   const sent: Sent[] = []
   const store = createAppStore({
     fetch: async (requested, init) => {
@@ -71,7 +75,7 @@ async function mount(answer: (sent: Sent) => Response, models: FleetHubEndpoint[
       if (own && path === accountsPath(SELF_NODE)) return Response.json(own())
       if (own && path === providerAccountsPath(SELF_NODE, WORK.provider)) {
         sent.push({ path, method: init?.method ?? "GET", ifMatch: new Headers(init?.headers).get("If-Match"), body: JSON.parse(String(init?.body)) as unknown })
-        return Response.json({ revision: OWN_REVISION, applies: "now" })
+        return ownChanged()
       }
       if (path === FLEET_HUB_ACCOUNTS_PATH) return Response.json({ accounts: FLEET, refreshing: false })
       if (path === FLEET_HUB_MODELS_PATH) return Response.json({ endpoints: models })
@@ -194,7 +198,7 @@ test("a conflict after select all sends only what the save would have changed, n
   expect(sent.map((request) => request.body)).toEqual([added, added])
 })
 
-test("a retry that succeeds shows every result, though only refused ones were shown", async () => {
+test("a retry that succeeds shows every result, the earlier ones kept, though only refused ones were shown", async () => {
   let posts = 0
   await mount(({ method }) => {
     if (method === "GET") return Response.json(ASSIGNMENTS)
@@ -213,8 +217,62 @@ test("a retry that succeeds shows every result, though only refused ones were sh
   await click(testId("manage-nodes-retry"))
 
   const shown = [...document.querySelectorAll('[data-testid="manage-nodes-result"]')]
-  expect(shown.map((result) => [result.getAttribute("data-node"), result.getAttribute("data-outcome")])).toEqual([[NAS, "assigned"]])
+  expect(shown.map((result) => [result.getAttribute("data-node"), result.getAttribute("data-outcome")])).toEqual([[GPU, "removed"], [NAS, "assigned"]])
   expect(document.querySelector('[data-testid="manage-nodes-refused-only"]')).toBeNull()
+})
+
+const outcomes = () => [...document.querySelectorAll('[data-testid="manage-nodes-result"]')].map((result) => [result.getAttribute("data-node"), result.getAttribute("data-outcome")])
+
+test("a node write that fails after this hub saved keeps what this hub did through the save that follows", async () => {
+  let lendOnly = true
+  let posts = 0
+  const sent = await mount(({ method }) => {
+    if (method === "GET") return Response.json(ASSIGNMENTS)
+    posts += 1
+    return posts === 1
+      ? Response.json({ error: NODES_FAILED }, { status: SERVER_ERROR })
+      : Response.json({ ...ASSIGNMENTS, revision: "4", results: [{ resource: RESOURCE, node: NAS, outcome: "assigned" }] })
+  }, [], () => ownAccounts(lendOnly))
+  await click(hubBox())
+  await click(box(NAS))
+  await click(testId("manage-nodes-review"))
+  lendOnly = false
+
+  await click(testId("manage-nodes-save"))
+  const failed = [testId("manage-nodes-save-failed").textContent, testId("manage-nodes-hub-saved").getAttribute("data-outcome")]
+  await click(testId("manage-nodes-save"))
+
+  expect(failed).toEqual([NODES_FAILED, "on"])
+  expect(sent.map((request) => request.method)).toEqual(["PATCH", "POST", "POST"])
+  expect([testId("manage-nodes-hub-result").getAttribute("data-outcome"), outcomes()]).toEqual(["on", [[NAS, "assigned"]]])
+})
+
+test("retrying a refused hub change keeps the outcome of each node", async () => {
+  let patches = 0
+  const sent = await mount(
+    ({ method }) => (method === "GET" ? Response.json(ASSIGNMENTS) : Response.json({ ...ASSIGNMENTS, revision: "4", results: [{ resource: RESOURCE, node: NAS, outcome: "assigned" }] })),
+    [],
+    () => ownAccounts(patches < 2),
+    () => (++patches === 1 ? Response.json({ error: HUB_REFUSED }, { status: SERVER_ERROR }) : OWN_CHANGED()),
+  )
+  await click(hubBox())
+  await click(box(NAS))
+  await click(testId("manage-nodes-review"))
+  await click(testId("manage-nodes-save"))
+  const refused = [testId("manage-nodes-hub-result").getAttribute("data-outcome"), testId("manage-nodes-hub-result").textContent?.includes(HUB_REFUSED)]
+
+  await click(testId("manage-nodes-retry"))
+
+  expect(refused).toEqual(["refused", true])
+  expect(sent.map((request) => request.method)).toEqual(["PATCH", "POST", "PATCH"])
+  expect([testId("manage-nodes-hub-result").getAttribute("data-outcome"), outcomes()]).toEqual(["on", [[NAS, "assigned"]]])
+})
+
+test("a model no node may gain lists only the nodes that hold it, and says why when none does", async () => {
+  await mount(() => Response.json(ASSIGNMENTS), [{ ...MODEL, lendable: false, nodes: [GPU] }])
+
+  expect(document.querySelectorAll('[data-testid="manage-nodes-row"]')).toHaveLength(0)
+  expect(testId("manage-nodes-none").textContent).toBe(NOT_LENDABLE)
 })
 
 test("a node that holds a model without its key is said to, and pointed to its Models tab to lend the key", async () => {
@@ -286,9 +344,18 @@ test("an account this hub only lends is unchecked on its row, and checking it sa
   expect(testId("manage-nodes-hub-result").getAttribute("data-outcome")).toBe("on")
 })
 
-test("an account caudra auth login did not save keeps this hub's row fixed, and says why", async () => {
-  await mount(() => Response.json(ASSIGNMENTS), [], () => ownAccounts(false, false))
+test.each([
+  ["a key no entry names", ownAccounts(false, false)],
+  ["an entry that reads a variable", ownAccounts(false, true, false)],
+] as const)("an account caudra auth login did not save keeps this hub's row fixed, and says why: %s", async (_, own) => {
+  await mount(() => Response.json(ASSIGNMENTS), [], () => own)
 
   expect([hubBox().getAttribute("aria-checked"), hubBox().disabled]).toEqual(["true", true])
   expect(testId("manage-nodes-hub").textContent).toContain(NOT_SAVED_HERE)
+})
+
+test("lend only is cleared on any entry, so this hub can use one that no longer takes it again", async () => {
+  await mount(() => Response.json(ASSIGNMENTS), [], () => ownAccounts(true, true, false))
+
+  expect([hubBox().getAttribute("aria-checked"), hubBox().disabled]).toEqual(["false", false])
 })

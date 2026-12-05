@@ -53,7 +53,8 @@ const OWN: McpReply = {
 const EMPTY: McpReply = { ...OWN, servers: [] }
 const OFF_ON_HUB: McpReply = { ...OWN, servers: [{ ...OWN.servers[0]!, enabled: false, live: {} }, OWN.servers[1]!] }
 const holding = (node: string, label: string) => ({ node, label, managed: true, accounts: [], endpoints: [], mcp: [{ name: "manuals" }] })
-const ASSIGNMENTS: AssignmentsReply = { revision: "3", nodes: [holding(GPU, "gpu"), holding(NAS, "nas")] }
+/** gpu still holds shell from when it was a remote server. */
+const ASSIGNMENTS: AssignmentsReply = { revision: "3", nodes: [{ ...holding(GPU, "gpu"), mcp: [{ name: "manuals" }, { name: "shell" }] }, holding(NAS, "nas")] }
 const TOGGLED = () => Response.json({ revision: "rev-2", applies: "now", ...REACHED })
 const STALE_STATUS = 412
 
@@ -228,13 +229,15 @@ test("this hub's change refused as stale reads the servers again and asks again,
   expect(sent.map((request) => request.body)).toEqual([{ enabled: false }, { enabled: false }])
 })
 
-test("a command server offers only this hub in Manage nodes, each node saying why", async () => {
+test("a command server lists this hub and only the nodes that still hold it, which can lose it", async () => {
   await mount()
   await click(testId("manage-nodes", card("shell")))
 
-  expect(hubBox().disabled).toBe(false)
-  expect(nodeBox(GPU).disabled).toBe(true)
-  expect(document.querySelector(`[data-testid="manage-nodes-row"][data-node="${NAS}"]`)?.textContent).toContain(unlendableText("stdio", undefined))
+  expect([hubBox().disabled, nodeBox(GPU).disabled]).toEqual([false, false])
+  expect(document.querySelector(`[data-testid="manage-nodes-row"][data-node="${NAS}"]`)).toBeNull()
+  await click(nodeBox(GPU))
+  await click(testId("manage-nodes-review", document))
+  expect(testId("manage-nodes-removes", document)?.textContent).toContain("gpu")
 })
 
 test("a server whose address reads a reference says to sign in on its machine, with no Sign in here", async () => {

@@ -407,11 +407,8 @@ test("a server turned off for this hub goes to a node through Manage nodes, and 
 
     await local.getByTestId("manage-nodes").click()
     await expect(dialog.getByTestId("manage-nodes-hub").getByRole("checkbox")).toBeEnabled()
-    for (const node of [GPU, NAS]) {
-      const row = dialog.locator(`[data-testid="manage-nodes-row"][data-node="${node}"]`)
-      await expect(row.getByRole("checkbox")).toBeDisabled()
-      await expect(row).toContainText(unlendableText("stdio", undefined))
-    }
+    await expect(dialog.getByTestId("manage-nodes-row")).toHaveCount(0)
+    await expect(dialog.getByTestId("manage-nodes-none")).toContainText(unlendableText("stdio", undefined))
     await page.keyboard.press("Escape")
     await wiki.getByTestId("manage-nodes").click()
     await expect(dialog.getByTestId("manage-nodes-hub")).toBeVisible()

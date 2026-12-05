@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useRef, useState, type ReactNode } from "react"
+import { lazy, Suspense, useCallback, useEffect, useRef, useState, type ReactNode } from "react"
 import { Link } from "@tanstack/react-router"
 import { BinaryIcon, KeyRoundIcon, LoaderCircleIcon, MonitorIcon, RefreshCwIcon, ScaleIcon, ServerIcon, type LucideIcon } from "lucide-react"
 import { cn } from "cn"
@@ -17,7 +17,7 @@ import { LEND_ONLY, LEND_ONLY_DETAIL, type Thresholds } from "@/accounts/usage"
 import { useFleetHubAccounts, useFleetHubModels, useHubOwnAccounts } from "@/headless/use-hub-accounts"
 import type { HubSide } from "@/headless/use-hub-assignments"
 import type { FleetHubAccount, FleetHubEndpoint, HubReading, QuotaReading } from "@/hub-accounts/api"
-import { COPILOT_REVOKE_NOTE, ENDPOINT_CLASS_LABELS, HUB_ACCOUNT_WORDS, HUB_ACCOUNTS, HUB_READER, HUB_READING_STATES, isCopilot, KIND_LABELS, lentTo, NEVER_LENT, NO_READING, providerName, READING_NOW, readingAgeOf, resetsAt, sendsTo, STALE, STALE_DETAIL, unlendableDetail } from "@/hub-accounts/text"
+import { COPILOT_REVOKE_NOTE, ENDPOINT_CLASS_LABELS, HUB_ACCOUNT_WORDS, HUB_ACCOUNTS, HUB_READER, HUB_READING_STATES, hubOwnAccountsFailed, isCopilot, KIND_LABELS, lentTo, NEVER_LENT, NO_READING, providerName, READING_NOW, readingAgeOf, resetsAt, sendsTo, STALE, STALE_DETAIL, unlendableDetail } from "@/hub-accounts/text"
 import { SELF_NODE } from "@/lib/node"
 import type { ModelClass } from "@/models/api"
 import { KEY_LABELS } from "@/models/form"
@@ -202,7 +202,12 @@ function FleetModels({ label }: { label: (node: string) => string }) {
 /** The hub's vault: every account it stores, which nodes borrow each, and what the hub and each node read of its quota. */
 export function HubAccountsPage() {
   const { accounts, failure, refreshFailure, refresh, reload, busy } = useFleetHubAccounts()
-  const { hubSide } = useHubOwnAccounts(reload)
+  const own = useHubOwnAccounts(reload)
+  const { reload: reloadOwn } = own
+  const reloadBoth = useCallback(() => {
+    reload()
+    reloadOwn()
+  }, [reload, reloadOwn])
   const label = useNodeLabel()
   const providers = [...new Set(accounts?.map((account) => account.provider))]
   return (
@@ -213,24 +218,25 @@ export function HubAccountsPage() {
         description={HUB_ACCOUNTS_DETAIL}
         actions={
           <>
-            <Button size="sm" variant="outline" className="pointer-coarse:min-h-11" disabled={busy} onClick={() => void refresh()} title={REFRESH} data-testid="hub-accounts-refresh">
+            <Button size="sm" variant="outline" className="pointer-coarse:min-h-11" disabled={busy} onClick={() => { void refresh(); reloadOwn() }} title={REFRESH} data-testid="hub-accounts-refresh">
               <RefreshCwIcon className={cn(busy && "animate-spin motion-reduce:animate-none")} />
               <span className="max-sm:sr-only">{REFRESH}</span>
             </Button>
-            <AddProviderDialog onAdded={reload} />
-            <HubLoginDialog onSigned={reload} />
+            <AddProviderDialog onAdded={reloadBoth} />
+            <HubLoginDialog onSigned={reloadBoth} />
           </>
         }
       />
       {refreshFailure && <Notice tone="danger" role="alert" data-testid="hub-accounts-refresh-failed">{refreshFailure}</Notice>}
       {failure && <Notice tone="danger" role="alert" data-testid="hub-accounts-failed">{failure}</Notice>}
+      {own.failure && <Notice tone="danger" role="alert" data-testid="hub-own-accounts-failed">{hubOwnAccountsFailed(own.failure)}</Notice>}
       {accounts === null && !failure && <p role="status" className="text-muted-foreground">{LOADING_HUB_ACCOUNTS}</p>}
       {accounts?.length === 0 && <EmptyState icon={KeyRoundIcon}>{NO_HUB_ACCOUNTS}</EmptyState>}
       {providers.map((provider) => (
         <section key={provider} aria-label={providerName(provider)} className="flex flex-col gap-2">
           <h2 className="font-medium">{providerName(provider)}</h2>
           <ul className="flex flex-col gap-2">
-            {accounts?.filter((account) => account.provider === provider).map((account) => <FleetAccountCard key={`${account.kind}:${account.account}`} account={account} label={label} hubSide={account.kind === "keyless" ? undefined : hubSide(account.provider, account.account)} onChanged={reload} />)}
+            {accounts?.filter((account) => account.provider === provider).map((account) => <FleetAccountCard key={`${account.kind}:${account.account}`} account={account} label={label} hubSide={account.kind === "keyless" ? undefined : own.hubSide(account.provider, account.account)} onChanged={reload} />)}
           </ul>
         </section>
       ))}

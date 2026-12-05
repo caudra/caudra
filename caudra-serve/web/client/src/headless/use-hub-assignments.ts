@@ -104,6 +104,12 @@ function edited(edits: ReadonlyMap<string, boolean>, row: NodeRow, on: boolean):
   return next
 }
 
+/** `earlier` with the outcome of each node `answered` names replaced by the new one, so a retry keeps the rest. */
+function mergedOutcomes(earlier: readonly NodeOutcome[], answered: readonly NodeOutcome[]): NodeOutcome[] {
+  const nodes = new Set(answered.map((result) => result.node))
+  return [...earlier.filter((result) => !nodes.has(result.node)), ...answered]
+}
+
 /** The labels of the nodes whose hold on `resource` differs between two reads. */
 export function movedBetween(before: AssignmentsReply, after: AssignmentsReply, resource: HubResource): string[] {
   const held = (reply: AssignmentsReply) => new Map(reply.nodes.map((holding) => [holding.node, heldBy(holding, resource) !== undefined]))
@@ -114,7 +120,9 @@ export function movedBetween(before: AssignmentsReply, after: AssignmentsReply, 
 /** Which nodes may use `resource`, changed for many nodes in one save while `open`, and with `hub` whether this hub
  * uses it itself, saved first. Edits are kept as what the user changed, never as a whole list, so a save after a
  * conflict sends only what the refused save would have changed, against what holds now. A conflict reads again, names
- * what moved, and goes back to review. `onChanged` hears each save that changed something. */
+ * what moved, and goes back to review. What a save did for this hub and for each node stays until a later save
+ * answers for it, so neither a failed node write nor a retry loses the other. `onChanged` hears each save that changed
+ * something. */
 export function useManageNodes(resource: HubResource, open: boolean, onChanged?: () => void, hub?: HubSide) {
   const client = useApp((state) => state.hubAccountsClient)
   const listed = useApp(listedNodes)
@@ -200,17 +208,15 @@ export function useManageNodes(resource: HubResource, open: boolean, onChanged?:
     setSaveFailure(null)
     setHubMoved(false)
     try {
-      const hubDone = wantedHub === null ? null : await submitHub(wantedHub, delta)
-      if (wantedHub !== null && hubDone === null) return
-      setHubResult(hubDone)
-      if (hubDone !== null) {
+      if (wantedHub !== null) {
+        const hubDone = await submitHub(wantedHub, delta)
+        if (hubDone === null) return
+        setHubResult(hubDone)
         setHubEdit(null)
         setHubSubmitted(wantedHub)
         if (hubDone.refused === undefined) onChanged?.()
       }
       if (change.add.length + change.remove.length === 0) {
-        setResults([])
-        setSubmitted(new Map())
         setEdits(new Map())
         setMoved(null)
         setStep("results")
@@ -218,8 +224,8 @@ export function useManageNodes(resource: HubResource, open: boolean, onChanged?:
       }
       const answer = await client.changeAssignments(reply.revision, [change])
       setReply(answer)
-      setResults(answer.results ?? [])
-      setSubmitted(delta)
+      setResults((earlier) => mergedOutcomes(earlier, answer.results ?? []))
+      setSubmitted((earlier) => new Map([...earlier, ...delta]))
       setEdits(new Map())
       setMoved(null)
       setStep("results")

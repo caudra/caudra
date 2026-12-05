@@ -78,29 +78,38 @@ export const NOT_SAVED_HERE = "Only an account saved with caudra auth login can 
 
 /** Whether the hub's own sessions use each of its accounts, as its own Accounts list says. `hubSide` sets that against
  * the revision the list was read at, and `onChanged` hears each change. It answers nothing for an account the list
- * does not hold, or before the list is read. */
+ * does not hold, or before the list is read. `reload` reads the list again, and `failure` is why the last read
+ * failed, while the list read before it stays. */
 export function useHubOwnAccounts(onChanged: () => void) {
   const client = useApp((state) => state.accountsClient)
   const writer = useApp((state) => state.accountsWriter)
   const [own, setOwn] = useState<Accounts | null>(null)
+  const [failure, setFailure] = useState<string | null>(null)
   const load = useCallback(async (signal?: AbortSignal) => {
-    const read = await client.list(SELF_NODE, signal)
-    if (!signal?.aborted) setOwn(read)
+    try {
+      const read = await client.list(SELF_NODE, signal)
+      if (signal?.aborted) return
+      setOwn(read)
+      setFailure(null)
+    } catch (error) {
+      if (!signal?.aborted) setFailure(messageOf(error))
+    }
   }, [client])
   useEffect(() => {
     const cancel = new AbortController()
-    load(cancel.signal).catch(() => undefined)
+    void load(cancel.signal)
     return () => cancel.abort()
   }, [load])
+  const reload = useCallback(() => void load(), [load])
   const reread = async () => {
-    await load().catch(() => undefined)
+    await load()
     onChanged()
   }
   const hubSide = (provider: string, name: string): HubSide | undefined => {
     const account = own?.providers.find((listed) => listed.provider === provider)?.accounts.find((listed) => listed.name === name && listed.hub_account === undefined)
     if (own === null || account === undefined) return undefined
     const { revision } = own
-    const saved = account.orderable === true
+    const saved = account.takes_lend_only === true || (account.lend_only === true && account.orderable === true)
     return {
       on: account.lend_only !== true,
       changeable: revision !== undefined && saved,
@@ -119,7 +128,7 @@ export function useHubOwnAccounts(onChanged: () => void) {
       reread,
     }
   }
-  return { hubSide }
+  return { hubSide, failure, reload }
 }
 
 /** Every decision and embedding endpoint the hub defines, whether it may leave the hub, and the nodes it is lent to.
