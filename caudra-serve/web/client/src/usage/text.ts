@@ -1,0 +1,99 @@
+import type { BreakdownKey } from "@/usage/fleet"
+import type { ChartSplit, Measure, Payer, Range } from "@/usage/query"
+
+export const USAGE = "Usage"
+export const USAGE_DETAIL = "Spend, tokens and turns of this server and the nodes it manages, read live from each machine."
+export const RANGE = "Range"
+export const MEASURE = "Measure"
+export const PAYER = "Paid by"
+export const SPLIT_BY = "Split by"
+export const PROJECT = "Project"
+export const ALL_PROJECTS = "All projects"
+export const NODES = "Nodes"
+export const ALL_NODES = "All nodes"
+export const REFRESH = "Refresh"
+export const OTHER = "Other"
+export const LOADING_USAGE = "Loading usage…"
+export const NO_USAGE = "No usage in this range."
+export const NO_MATCHING_USAGE = "No usage matches these filters."
+export const CLEAR_FILTERS = "Clear filters"
+export const VIEW_AS_TABLE = "View as table"
+export const VIEW_AS_CHART = "View as chart"
+export const SHOW_FEWER = "Show fewer"
+export const showAll = (count: number) => `Show all ${count}`
+export const removeFilter = (name: string, value: string) => `Remove filter ${name} ${value}`
+
+export const RANGE_LABELS: Record<Range, string> = { "24h": "24h", "7d": "7d", "30d": "30d", "90d": "90d", "12m": "12m", all: "All" }
+export const RANGE_NAMES: Record<Range, string> = { "24h": "24 hours", "7d": "7 days", "30d": "30 days", "90d": "90 days", "12m": "12 months", all: "all time" }
+export const MEASURE_LABELS: Record<Measure, string> = { cost: "Cost", tokens: "Tokens", turns: "Turns" }
+export const PAYER_LABELS: Record<Payer, string> = { billed: "Billed", covered: "Covered" }
+export const PAYER_DETAILS: Record<Payer, string> = {
+  billed: "Spend billed at API prices",
+  covered: "Spend subscriptions covered, at API prices. Nothing was billed. Caudra never adds it to billed spend.",
+}
+export const SPLIT_LABELS: Record<ChartSplit, string> = { provider: "Provider", credential: "Credential", model: "Model", project: "Project", purpose: "Purpose", token_type: "Token type", node: "Node" }
+export const BREAKDOWN_LABELS: Record<BreakdownKey, string> = { model: "Model", provider: "Provider", credential: "Credential", purpose: "Purpose", project: "Project", node: "Node" }
+export const TOKEN_TYPE_LABELS: Record<string, string> = { input: "Input", output: "Output", cache_read: "Cache read", cache_creation: "Cache write" }
+
+export const BILLED = "Billed"
+export const COVERED = "Covered by subscriptions"
+export const COVERED_SHORT = "Covered"
+export const TOKENS = "Tokens"
+export const TURNS = "Turns"
+export const CACHE_HIT = "Cache hit"
+export const CACHE_HIT_DETAIL = "Share of prompt tokens read from the cache"
+export const cacheHit = (share: string) => `${share} cache hit`
+export const unpriced = (count: string) => `${count} without a price`
+export const UNPRICED_DETAIL = "A turn has no price when its model is missing from the price table, so the totals understate by an unknown amount."
+export const COVERED_DETAIL = "What subscriptions covered, at API prices. Nothing was billed."
+export const sinceBefore = (range: string) => `against the previous ${range}`
+export const NOTHING_BEFORE = "Nothing in the previous period"
+
+export const BREAKDOWNS_TITLE = "Breakdown"
+export const SHARE = "Share"
+export const NAME = "Name"
+
+export const TOP_SESSIONS = "Top sessions"
+export const TOP_SESSIONS_DETAIL = "Sessions whose last activity falls in the range, costliest first."
+export const SESSIONS_PROJECT_ONLY = "Of the filters, only Project narrows this list."
+export const NO_SESSIONS = "No session was active in this range."
+export const SESSION = "Session"
+export const UNTITLED = "Untitled session"
+export const MODEL = "Model"
+export const NODE = "Node"
+export const LAST_ACTIVE = "Last active"
+export const OPEN_SESSION = "Open session"
+export const BY_MODEL = "By model"
+export const BY_PURPOSE = "By purpose"
+export const LOADING_SESSION = "Loading session…"
+export const SESSION_DETAIL = "This session's own usage, as /usage in the terminal shows it for one session."
+export const NO_PRICE = "No price"
+
+export const WARMING = "Cache warming"
+export const WARMING_DETAIL = "Resends a request just before its prompt cache expires, so the next one reads it. While off, rows estimate what it would save."
+export const ESTIMATED = "estimated if enabled"
+export const WARMING_COLUMNS = { mode: "Mode", episodes: "Episodes", warms: "Warms", cost: "Cost", saved: "Saved", net: "Net", hit: "Hit" } as const
+export const uncalibrated = (cost: string) => `${cost} of estimated savings left out: too few cache hits observed on that model yet.`
+export const OUTCOME_LABELS: Record<string, { label: string; detail: string }> = {
+  saved: { label: "Saved", detail: "The cache would have expired, and the next request read it" },
+  marginal: { label: "Marginal", detail: "The next request read the cache near its expiry, where it might have hit without a warm. Never counted as saved" },
+  unneeded: { label: "Unneeded", detail: "The next request came before the cache expired, so no warm was needed" },
+  missed: { label: "Missed", detail: "The next request missed the cache although the warms kept it" },
+  lapsed: { label: "Lapsed", detail: "Warming stopped, and the next request came after the cache expired" },
+  unused: { label: "Unused", detail: "No next request read the prompt: the run ended, the conversation changed, or the session closed" },
+  wrote: { label: "Wrote", detail: "A warm wrote a new cache entry instead of refreshing the existing one" },
+}
+
+export const coverageSummary = (included: number, total: number) => `${included} of ${total} ${total === 1 ? "node" : "nodes"} included`
+export const INCLUDED = "Included"
+export const COVERAGE_DETAIL = "Each machine is read live. One that is offline or cannot report usage stays out of every number on this page."
+
+export const QUOTA = "Quota"
+export const lowestQuota = (percent: string) => `Lowest quota left: ${percent}`
+export const quotaOf = (credential: string, node: string | null) => (node === null ? credential : `${credential} on ${node}`)
+export const CREDENTIALS = "Credentials"
+
+/** The words a chart's summary reads to a screen reader. */
+export const chartSummary = (title: string, range: string, total: string, peak: string | null) =>
+  `${title} over ${range}: ${total} in all${peak === null ? "" : `, most on ${peak}`}.`
+export const shareSummary = (dimension: string, top: string | null) => (top === null ? `No ${dimension.toLowerCase()} shares.` : `Shares by ${dimension.toLowerCase()}, largest ${top}.`)

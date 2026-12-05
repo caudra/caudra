@@ -1,0 +1,163 @@
+import { expect, test } from "bun:test"
+import { ZodError } from "zod"
+
+import { MANAGEMENT_OFF, NO_LONGER_MANAGED, type CredentialsSource } from "@/credentials/fleet"
+import { Refused } from "@/lib/api"
+import { nodeIdSchema, SELF_NODE, type NodeId } from "@/lib/node"
+import type { UsageClient, UsageParams, UsageReport } from "@/usage/api"
+import { part, report, slice, TOTALS } from "@/usage/fixture"
+import {
+  foldSeries,
+  mergeSeries,
+  mergeUsage,
+  OLDER_NODE,
+  partValue,
+  readUsage,
+  SESSION_GONE,
+  sessionProblem,
+  USAGE_OFFLINE,
+  USAGE_UNREADABLE,
+  type NodeUsage,
+} from "@/usage/fleet"
+
+const HUB = "home"
+const GPU = nodeIdSchema.parse("g".repeat(43))
+const OLD = nodeIdSchema.parse("o".repeat(43))
+const DAY = 86_400
+const MONDAY = 1_767_571_200
+const NOT_FOUND = 404
+const OFFLINE = 503
+const FORBIDDEN = 403
+const REPO = "/home/me/repo"
+const PARAMS: UsageParams = { from: MONDAY, to: MONDAY + 3 * DAY, tz: "UTC", step: "day", split: "model", filters: {} }
+
+const usage = (node: NodeId, label: string, answer: UsageReport): NodeUsage => ({ node, label, report: answer, sessions: [] })
+const source = (node: NodeId, label: string, skipped: string | null = null): CredentialsSource => ({ node, label, skipped })
+
+function client(answers: Record<string, () => Promise<UsageReport>>) {
+  const asked: string[] = []
+  const usageClient: UsageClient = {
+    report: async (node) => {
+      asked.push(node)
+      return answers[node]!()
+    },
+    sessions: async () => ({ version: 1, sessions: [] }),
+    session: async () => { throw new Error("unused") },
+  }
+  return { usageClient, asked }
+}
+
+test("nodes with different keys merge: totals add up, rows of a label add up, and each node's projects stay apart", () => {
+  const hub = report({
+    totals: { ...TOTALS, cost: 2, input: 10, priced_turns: 2 },
+    previous: { ...TOTALS, cost: 1 },
+    breakdowns: { ...report().breakdowns, model: { rows: [slice("anthropic/opus", 2)], other: null }, project: { rows: [slice(REPO, 2)], other: null } },
+  })
+  const gpu = report({
+    totals: { ...TOTALS, cost: 5, subscription_cost: 3, priced_turns: 1 },
+    previous: { ...TOTALS, cost: 4 },
+    breakdowns: {
+      ...report().breakdowns,
+      model: { rows: [slice("openai/gpt", 4), slice("anthropic/opus", 1)], other: slice("", 0.5) },
+      project: { rows: [slice(REPO, 5)], other: null },
+    },
+  })
+
+  const merged = mergeUsage([usage(SELF_NODE, HUB, hub), usage(GPU, "gpu", gpu)], [], PARAMS, "model")
+
+  expect(merged.totals).toEqual({ ...TOTALS, cost: 7, subscription_cost: 3, input: 10, priced_turns: 3 })
+  expect(merged.previous).toEqual({ ...TOTALS, cost: 5 })
+  expect(merged.breakdowns.model.rows.map((row) => [row.label, row.cost, row.turns])).toEqual([["openai/gpt", 4, 1], ["anthropic/opus", 3, 2]])
+  expect(merged.breakdowns.model.other?.cost).toBe(0.5)
+  expect(merged.breakdowns.project.rows.map((row) => [row.label, row.nodeLabel, row.cost])).toEqual([[REPO, "gpu", 5], [REPO, HUB, 2]])
+  expect(merged.breakdowns.node.rows.map((row) => [row.key, row.cost, row.subscription_cost])).toEqual([[GPU, 5, 3], [SELF_NODE, 2, 0]])
+})
+
+test("a node that read all time leaves no previous period to compare with", () => {
+  const merged = mergeUsage([usage(SELF_NODE, HUB, report({ previous: TOTALS })), usage(GPU, "gpu", report())], [], PARAMS, "model")
+
+  expect(merged.previous).toBeNull()
+})
+
+test("series points align by start, every day of the range is present, and the gaps are empty", () => {
+  const hub = report({ series: { step: "day", split: "model", points: [{ start: MONDAY, parts: { a: part(1) }, other: null }] } })
+  const gpu = report({ series: { step: "day", split: "model", points: [{ start: MONDAY, parts: { a: part(2), b: part(3) }, other: part(4) }, { start: MONDAY + 2 * DAY, parts: { b: part(1) }, other: null }] } })
+
+  const series = mergeSeries([usage(SELF_NODE, HUB, hub), usage(GPU, "gpu", gpu)], "model", "day", MONDAY, MONDAY + 3 * DAY, null, "UTC")
+
+  expect(series.points.map((point) => [point.start, point.parts.a?.cost, point.parts.b?.cost, point.other?.cost])).toEqual([
+    [MONDAY, 3, 3, 4],
+    [MONDAY + DAY, undefined, undefined, undefined],
+    [MONDAY + 2 * DAY, undefined, 1, undefined],
+  ])
+  expect(series.keys.map((key) => key.key)).toEqual(["a", "b"])
+})
+
+test("all time fills the months from the oldest bucket on", () => {
+  const january = Date.UTC(2026, 0, 1) / 1000
+  const april = Date.UTC(2026, 3, 1) / 1000
+
+  const series = mergeSeries([], "model", "month", null, april + DAY, january + DAY, "UTC")
+
+  expect(series.points.map((point) => point.start)).toEqual([january, Date.UTC(2026, 1, 1) / 1000, Date.UTC(2026, 2, 1) / 1000, april])
+})
+
+test("a node split sums each node's parts and remainder into one key per node", () => {
+  const gpu = report({ series: { step: "day", split: "provider", points: [{ start: MONDAY, parts: { a: part(2), b: part(3) }, other: part(4) }] } })
+
+  const series = mergeSeries([usage(GPU, "gpu", gpu)], "node", "day", MONDAY, MONDAY + DAY, null, "UTC")
+
+  expect(series.keys).toEqual([{ key: GPU, label: "gpu", node: GPU, nodeLabel: "gpu" }])
+  expect(series.points[0]!.parts[GPU]?.cost).toBe(9)
+  expect(series.points[0]!.other).toBeNull()
+})
+
+test("the chart keeps the keys with the most and folds the rest, and each node's remainder, into Other", () => {
+  const points = [{ start: MONDAY, parts: { a: part(5), b: part(1), c: part(3), d: part(0) }, other: part(2) }]
+  const series = mergeSeries([usage(GPU, "gpu", report({ series: { step: "day", split: "model", points } }))], "model", "day", MONDAY, MONDAY + DAY, null, "UTC")
+
+  const chart = foldSeries(series, partValue("cost", "billed"), 2)
+
+  expect(chart.keys.map((key) => key.key)).toEqual(["a", "c"])
+  expect(chart.folded).toBe(true)
+  expect(chart.rows).toEqual([{ start: MONDAY, values: { a: 5, c: 3 }, other: 3, total: 11 }])
+})
+
+test("covered spend charts apart from billed spend, never added to it", () => {
+  const points = [{ start: MONDAY, parts: { a: part(5, { subscription_cost: 7 }) }, other: null }]
+  const series = mergeSeries([usage(GPU, "gpu", report({ series: { step: "day", split: "model", points } }))], "model", "day", MONDAY, MONDAY + DAY, null, "UTC")
+
+  expect(foldSeries(series, partValue("cost", "covered")).rows[0]!.total).toBe(7)
+  expect(foldSeries(series, partValue("cost", "billed")).rows[0]!.total).toBe(5)
+})
+
+test("skipped and failing nodes stay out of the totals, and coverage says why for each", async () => {
+  const sources = [source(SELF_NODE, HUB), source(GPU, "gpu"), source(OLD, "old"), source(nodeIdSchema.parse("l".repeat(43)), "laptop", MANAGEMENT_OFF)]
+  const { usageClient, asked } = client({
+    [SELF_NODE]: async () => report({ totals: { ...TOTALS, cost: 1 } }),
+    [GPU]: async () => { throw new Refused("offline", OFFLINE) },
+    [OLD]: async () => { throw new Refused("Not Found", NOT_FOUND) },
+  })
+
+  const { read, coverage } = await readUsage(usageClient, sources, PARAMS)
+
+  expect(asked.toSorted()).toEqual([GPU, OLD, SELF_NODE].toSorted())
+  expect(read.map((row) => row.node)).toEqual([SELF_NODE])
+  expect(coverage.map((row) => [row.label, row.problem?.text ?? null])).toEqual([[HUB, null], ["gpu", USAGE_OFFLINE], ["old", OLDER_NODE], ["laptop", MANAGEMENT_OFF]])
+})
+
+test.each([
+  ["a refusal of management", new Refused("not managing", FORBIDDEN, { error: "x", kind: "not_managing" }), NO_LONGER_MANAGED],
+  ["unreadable data", new ZodError([]), USAGE_UNREADABLE],
+])("%s is told as such", async (_, cause, text) => {
+  const { usageClient } = client({ [GPU]: async () => { throw cause } })
+
+  const { coverage } = await readUsage(usageClient, [source(GPU, "gpu")], PARAMS)
+
+  expect(coverage[0]!.problem?.text).toBe(text)
+})
+
+test("a session the node no longer holds says so, not that the node is too old", () => {
+  expect(sessionProblem(new Refused("no such session", NOT_FOUND, { error: "x", kind: "unknown_session" }))).toBe(SESSION_GONE)
+  expect(sessionProblem(new Refused("Not Found", NOT_FOUND))).toBe(OLDER_NODE)
+})

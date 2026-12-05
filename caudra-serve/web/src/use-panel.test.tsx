@@ -3,7 +3,7 @@ import { createMemoryHistory, RouterContextProvider } from "@tanstack/react-rout
 import { act, Profiler } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
-import { appRouter, usePanel } from "#web/router"
+import { appRouter, useCloseFleetDocs, usePanel } from "#web/router"
 
 const PANEL = "files"
 
@@ -85,4 +85,23 @@ test.each([
   expect(router.state.location.pathname).toBe(pathname)
   expect(container.textContent).toBe(panel)
   expect(history.length).toBe(3)
+})
+
+test("the Docs panel opens and closes beside a page whose address holds its own search, which stays", async () => {
+  const router = appRouter(createMemoryHistory({ initialEntries: ["/usage?range=%227d%22&model=%22anthropic%2Fopus%22"] }))
+  await router.load()
+  const root = createRoot(document.body.appendChild(document.createElement("div")))
+  mounted.push(root)
+  let shown: { panel: ReturnType<typeof usePanel>; close: () => void } | null = null
+  function Holder() {
+    shown = { panel: usePanel(), close: useCloseFleetDocs() }
+    return null
+  }
+  await act(async () => root.render(<RouterContextProvider router={router}><Holder /></RouterContextProvider>))
+
+  await act(async () => shown!.panel.setPanel("docs", { doc: "serve" }))
+  expect(router.state.location.search).toEqual({ range: "7d", model: "anthropic/opus", panel: "docs", doc: "serve" })
+
+  await act(async () => shown!.close())
+  expect(router.state.location.search).toEqual({ range: "7d", model: "anthropic/opus", doc: "serve" })
 })
