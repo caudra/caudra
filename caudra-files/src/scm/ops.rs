@@ -900,7 +900,7 @@ pub fn switch(
                 .collect(),
         ));
     }
-    let refs = repo.refs()?;
+    let refs = refs(repo)?;
     let named = |targets: &[RefTarget]| targets.iter().any(|target| target.name == request.branch);
     if named(&refs.branches) {
         return git(repo, runner, &args(&["switch", &request.branch]));
@@ -958,7 +958,7 @@ pub fn branch(
     if !valid_branch_name(&request.name) {
         return Err(OpsError::InvalidBranch);
     }
-    let refs = repo.refs()?;
+    let refs = refs(repo)?;
     if refs
         .branches
         .iter()
@@ -999,7 +999,7 @@ pub fn delete_branch(
     if !valid_branch_name(&request.name) {
         return Err(OpsError::InvalidBranch);
     }
-    let refs = repo.refs()?;
+    let refs = refs(repo)?;
     if !refs
         .branches
         .iter()
@@ -1025,8 +1025,7 @@ pub fn delete_remote_branch(
     runner: &dyn Runner,
     request: DeleteRemoteBranchRequest,
 ) -> Result<GitOutput, OpsError> {
-    if !repo
-        .refs()?
+    if !refs(repo)?
         .remotes
         .iter()
         .any(|remote| remote.name == request.name)
@@ -1068,7 +1067,7 @@ pub fn delete_tag(
     if !valid_tag_name(&request.name) {
         return Err(OpsError::InvalidTag);
     }
-    if !repo.refs()?.tags.iter().any(|tag| tag.name == request.name) {
+    if !refs(repo)?.tags.iter().any(|tag| tag.name == request.name) {
         return Err(OpsError::NoSuchTag(request.name));
     }
     git(repo, runner, &args(&["tag", "-d", &request.name]))
@@ -1091,7 +1090,7 @@ pub fn tag(repo: &Repo, runner: &dyn Runner, request: TagRequest) -> Result<GitO
     }
     checked_id(&request.id)?;
     let message = checked_message(request.message, OpsError::TagMessageTooLong)?;
-    if repo.refs()?.tags.iter().any(|tag| tag.name == request.name) {
+    if refs(repo)?.tags.iter().any(|tag| tag.name == request.name) {
         return Err(OpsError::TagExists(request.name));
     }
     let target = commit_id(repo, &request.id)?;
@@ -1177,6 +1176,11 @@ fn conflicted(repo: &Repo) -> Result<bool, OpsError> {
 /// What the whole status of `repo` holds, read in the git engine.
 fn pending(repo: &Repo) -> Result<Pending, ScmError> {
     Engine::current().pending(&Checked::worktree(repo)?, &|| false)
+}
+
+/// Every branch, remote branch and tag of `repo`, read in the git engine.
+fn refs(repo: &Repo) -> Result<Refs, ScmError> {
+    Engine::current().refs(&Checked::worktree(repo)?, &|| false)
 }
 
 /// The branch the checked-out branch of `repo` tracks, read in the git engine.

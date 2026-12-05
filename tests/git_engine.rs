@@ -35,6 +35,11 @@ use caudra_files::scm::engine::{
     MAX_ENGINES, MAX_ENTRY_ASKS, MAX_MERGE_REGIONS, MERGE_LIMITS, MergePreview, REPOSITORY_CHANGED,
     SidesOf, WALK_LIMITS, start_from, statuses_begun, statuses_waiting,
 };
+#[cfg(target_os = "linux")]
+use caudra_files::scm::ops::{
+    self, BranchRequest, DeleteBranchRequest, DeleteRemoteBranchRequest, DeleteTagRequest,
+    GitOutput, OpsError, Ran, Runner, SwitchRequest, TagRequest,
+};
 use caudra_files::scm::repo::{
     BaseState, Choice, ConflictLabels, ConflictStages, Expected, HISTORY_PAGE_LIMIT, HistorySource,
     HunkAction, HunkEdit, LineRange, Ref, RefKind, Repo, Resolution, ScmError,
@@ -153,6 +158,9 @@ const DIFF: &str = "diff";
 const HEAD: &str = "HEAD";
 const TAG: &str = "v1";
 const TAG_REF: &str = "refs/tags/v1";
+/// A commit id no repository holds.
+#[cfg(target_os = "linux")]
+const ABSENT_COMMIT: &str = "0000000000000000000000000000000000000000";
 const TAGGER: &str = "tagger A <a@caudra.invalid> 0 +0000";
 const SHALLOW: &str = "shallow";
 const DOT_GIT: &str = ".git";
@@ -1444,6 +1452,59 @@ fn a_walk_reaching_an_object_rebuilt_past_the_memory_cap_is_refused(
     #[cfg(target_os = "linux")]
     assert!(peak_memory() < peak + PARENT_GROWTH);
     engine.noop().unwrap();
+}
+
+/// A [`Runner`] for operations refused before they run git.
+#[cfg(target_os = "linux")]
+struct Refused;
+
+#[cfg(target_os = "linux")]
+impl Runner for Refused {
+    fn run(&self, command: Command, _: Duration) -> Result<Ran, String> {
+        panic!("a refused operation ran {command:?}");
+    }
+}
+
+/// A repository whose only ref is a tag that takes the engine a while to rebuild.
+#[cfg(target_os = "linux")]
+fn slow_tag() -> TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = gix::init(dir.path()).unwrap();
+    let objects = repo.git_dir().join(OBJECTS);
+    let tag = write_pack_of(&objects, Kind::Tag, SMALL_BASE, &slow_chain(SWOLLEN_TAG));
+    fs::write(repo.git_dir().join(TAG_REF), format!("{tag}\n")).unwrap();
+    dir
+}
+
+/// An operation that checks the names of the refs before it runs git reads them in its engine, so
+/// a tag that takes past the time limit to peel refuses it within a second of that limit.
+#[cfg(target_os = "linux")]
+#[test_case(|repo| ops::switch(repo, &Refused, SwitchRequest { branch: TOPIC.to_owned(), refuse_dirty: None, fast_forward: false }) ; "a_switch")]
+#[test_case(|repo| ops::branch(repo, &Refused, BranchRequest { name: TOPIC.to_owned(), from: None }) ; "a_new_branch")]
+#[test_case(|repo| ops::delete_branch(repo, &Refused, DeleteBranchRequest { name: TOPIC.to_owned(), force: true }) ; "a_branch_deletion")]
+#[test_case(|repo| ops::delete_remote_branch(repo, &Refused, DeleteRemoteBranchRequest { name: ORIGIN_MAIN.to_owned() }) ; "a_remote_branch_deletion")]
+#[test_case(|repo| ops::delete_tag(repo, &Refused, DeleteTagRequest { name: TAG.to_owned() }) ; "a_tag_deletion")]
+#[test_case(|repo| ops::tag(repo, &Refused, TagRequest { name: TAG.to_owned(), id: ABSENT_COMMIT.to_owned(), message: None }) ; "a_new_tag")]
+fn an_operation_whose_refs_peel_past_the_time_limit_is_refused_within_a_second_of_it(
+    operation: fn(&Repo) -> Result<GitOutput, OpsError>,
+) {
+    let dir = slow_tag();
+    start_from(PathBuf::from(BINARY), SHORT);
+    let repo = Repo::discover(dir.path()).unwrap();
+    let started = Instant::now();
+    let refused = operation(&repo);
+    assert!(
+        matches!(
+            refused,
+            Err(OpsError::Scm(ScmError::TimeLimit(seconds))) if seconds == SHORT.time.as_secs()
+        ),
+        "{refused:?}"
+    );
+    assert!(
+        started.elapsed() < SHORT.time + TIME_LIMIT_GRACE,
+        "{:?}",
+        started.elapsed()
+    );
 }
 
 /// A worktree whose `HEAD` commit and whose index's blob of [`TEXT`] each rebuild through a
