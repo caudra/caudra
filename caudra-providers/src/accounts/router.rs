@@ -23,7 +23,10 @@ use super::policy::{
     self, Assessment, Candidate, Decision, Lineage, NoAccountReason, PolicyInput, Selection,
     Unusable,
 };
-use super::registry::{PoolSnapshot, SlugState, no_account_error, percent, slug_state};
+use super::registry::{
+    PoolSnapshot, SlugState, no_account_error, no_local_account_error, only_lend_only, percent,
+    slug_state,
+};
 use super::route::{
     AccountAlternative, AccountExhaustion, AccountSwitch, AccountTier, Failover, Reroute,
     RoutedAccount, SwitchReason,
@@ -199,8 +202,8 @@ impl RoutedProvider {
                 snapshot
                     .accounts
                     .iter()
-                    .find_map(|slot| slot.credential.clone())
-                    .ok_or_else(|| no_account_error(&router.state.slug))
+                    .find_map(|slot| slot.local_credential().cloned())
+                    .ok_or_else(|| no_local_account_error(&router.state.slug, &snapshot.accounts))
             })?;
         router
             .state
@@ -298,9 +301,9 @@ impl RoutedProvider {
         match decision {
             Decision::Use { index, switch, .. } => {
                 let credential = snapshot.accounts[index]
-                    .credential
-                    .clone()
-                    .ok_or_else(|| no_account_error(slug))?;
+                    .local_credential()
+                    .cloned()
+                    .ok_or_else(|| no_local_account_error(slug, &snapshot.accounts))?;
                 Ok(Routed {
                     index,
                     credential,
@@ -360,7 +363,7 @@ impl RoutedProvider {
         let snapshot = self.state.snapshot();
         let ttl = snapshot
             .position(&current)
-            .and_then(|index| snapshot.accounts[index].credential.as_ref())
+            .and_then(|index| snapshot.accounts[index].local_credential())
             .and_then(|credential| {
                 self.state
                     .instance(credential, self.timeouts, &self.model_data)
@@ -402,9 +405,9 @@ impl RoutedProvider {
             .get(cache_key?.as_str())?
             .account
             .clone();
-        let snapshot = self.state.snapshot();
+        let snapshot = self.refreshed_snapshot();
         let index = snapshot.position(&name)?;
-        let credential = snapshot.accounts[index].credential.clone()?;
+        let credential = snapshot.accounts[index].local_credential()?.clone();
         let account = self.routed_account(&snapshot, index, &model.id, self.state.now_ms());
         if !may_warm(&account) {
             return None;
@@ -414,6 +417,13 @@ impl RoutedProvider {
             .instance(&credential, self.timeouts, &self.model_data)
             .ok()?;
         Some((instance, account))
+    }
+
+    /// The pool as stored now, so a toggle made since the last request,
+    /// such as an account made lend only, holds before anything is sent.
+    fn refreshed_snapshot(&self) -> Arc<PoolSnapshot> {
+        self.state.refresh_with_data(false, &self.model_data);
+        self.state.snapshot()
     }
 
     fn routed_account(
@@ -651,10 +661,8 @@ fn no_route_error(
         NoAccountReason::PinnedUnusable(Unusable::LendOnly) => format!(
             "{slug} account `{pinned}` is selected but lend only, so this machine's sessions never use it; run `caudra auth use {slug} auto` or pick another account"
         ),
-        NoAccountReason::NothingUsable if snapshot.accounts.iter().all(|slot| slot.lend_only) => {
-            format!(
-                "every {slug} account here is lend only, so this machine's sessions have none to use; sign in to another account or let this machine use one again"
-            )
+        NoAccountReason::NothingUsable if only_lend_only(&snapshot.accounts) => {
+            return no_local_account_error(slug, &snapshot.accounts);
         }
         NoAccountReason::NothingUsable => format!(
             "no {slug} account can take this request; check `caudra auth status` or sign in again"
@@ -701,12 +709,18 @@ impl CacheWarm for RoutedWarm {
 
     fn warm(&self) -> BoxFuture<'_, Result<TokenUsage, AgentError>> {
         Box::pin(async move {
+            let fresh = Arc::clone(&self.router.state);
+            let data = Arc::clone(&self.router.model_data);
+            smol::unblock(move || fresh.refresh_with_data(false, &data)).await;
             let state = &self.router.state;
             let snapshot = state.snapshot();
-            let current = snapshot.position(&self.account.name).map(|index| {
-                self.router
-                    .routed_account(&snapshot, index, &self.model_id, state.now_ms())
-            });
+            let current = snapshot
+                .position(&self.account.name)
+                .filter(|index| snapshot.accounts[*index].local_credential().is_some())
+                .map(|index| {
+                    self.router
+                        .routed_account(&snapshot, index, &self.model_id, state.now_ms())
+                });
             if !current.as_ref().is_some_and(may_warm) {
                 return Err(AgentError::Config {
                     message: WARM_ACCOUNT_LOW.into(),
@@ -887,7 +901,7 @@ impl Provider for RoutedProvider {
         let snapshot = self.state.snapshot();
         let credential = match account
             .and_then(|name| snapshot.position(&name))
-            .and_then(|index| snapshot.accounts[index].credential.clone())
+            .and_then(|index| snapshot.accounts[index].local_credential().cloned())
         {
             Some(credential) => credential,
             None => self.preferred(&snapshot, &model.id)?.credential,
@@ -933,7 +947,8 @@ impl Provider for RoutedProvider {
         instance.cache_warm_ttl(model, opts, cache_key)
     }
 
-    /// Every signed-in account's models, the preferred account's first.
+    /// The models of every account this machine's sessions may use, the
+    /// preferred account's first.
     fn list_models(&self) -> BoxFuture<'_, Result<Vec<ModelInfo>, AgentError>> {
         Box::pin(async move {
             let snapshot = self.state.snapshot();
@@ -945,11 +960,11 @@ impl Provider for RoutedProvider {
             order.extend(
                 (0..snapshot.accounts.len())
                     .filter(|index| Some(*index) != preferred)
-                    .filter(|index| snapshot.accounts[*index].credential.is_some()),
+                    .filter(|index| snapshot.accounts[*index].local_credential().is_some()),
             );
             let instances: Vec<Arc<dyn Provider>> = order
                 .into_iter()
-                .filter_map(|index| snapshot.accounts[index].credential.clone())
+                .filter_map(|index| snapshot.accounts[index].local_credential().cloned())
                 .filter_map(|credential| {
                     self.state
                         .instance(&credential, self.timeouts, &self.model_data)

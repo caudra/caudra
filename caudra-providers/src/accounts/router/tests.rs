@@ -39,6 +39,7 @@ const WARM_TTL: Duration = Duration::from_secs(300);
 const WARM_STAYS: &str = "a warm goes to the lineage's account, never another";
 const WARM_KEEPS_LINEAGE_WARM: &str = "a warm counts as a use, so the lineage stays warm";
 const WARM_SPARES_LOW_ACCOUNT: &str = "an account nearly out of quota is not warmed";
+const WARM_SKIPS_LEND_ONLY: &str = "a lend-only account is never warmed";
 const RENAMED: &str = "renamed";
 const TWIN: &str = "twin";
 const RENAME_SLUG: &str = "test-rename";
@@ -986,4 +987,72 @@ fn a_lend_only_account_never_serves_this_machine(
 
     assert!(refused.contains(expected), "{refused}");
     assert!(harness.served().is_empty());
+}
+
+/// Whether an account may be warmed follows it in and out of lend only: a
+/// warm armed before the change sends nothing after it, and none arms while
+/// it lasts.
+#[test]
+fn a_warm_follows_an_account_in_and_out_of_lend_only() {
+    let harness = Harness::new(&[PRIMARY, SECONDARY], AccountSelection::Auto);
+    harness.send(SESSION).unwrap();
+    let armed = harness.warmer(SESSION).unwrap();
+    let pool = |primary: AccountSlot| {
+        snapshot(
+            vec![primary, slot(subscription(SECONDARY), false)],
+            AccountSelection::Auto,
+        )
+    };
+
+    harness.state.replace_snapshot(pool(lend_only(PRIMARY)));
+    let refused = smol::block_on(armed.warm()).is_err();
+    let rearmed = harness.warmer(SESSION).is_some();
+    harness
+        .state
+        .replace_snapshot(pool(slot(subscription(PRIMARY), false)));
+    smol::block_on(harness.warmer(SESSION).unwrap().warm()).unwrap();
+
+    assert_eq!((refused, rearmed), (true, false), "{WARM_SKIPS_LEND_ONLY}");
+    assert_eq!(
+        harness.script.lock().unwrap().warmed,
+        [PRIMARY],
+        "{WARM_SKIPS_LEND_ONLY}"
+    );
+}
+
+#[test]
+fn list_models_skips_a_lend_only_account() {
+    let harness = Harness::new(&[SECONDARY], AccountSelection::Auto);
+    harness.state.replace_snapshot(snapshot(
+        vec![lend_only(PRIMARY), slot(subscription(SECONDARY), false)],
+        AccountSelection::Auto,
+    ));
+
+    smol::block_on(harness.router.list_models()).unwrap();
+
+    assert_eq!(harness.state.built_instances().len(), 1);
+}
+
+/// A provider whose every account is lend only is unavailable here, and
+/// asking for it by name says why.
+#[test]
+fn a_provider_with_only_lend_only_accounts_is_not_built() {
+    let factory: ProviderFactory = Arc::new(|credential: &AccountCredential, _| {
+        Ok(Box::new(FakeAccount {
+            name: credential.id.name.to_string(),
+            script: Arc::default(),
+        }) as Box<dyn Provider>)
+    });
+    let state = Arc::new(SlugState::fixed(
+        SLUG,
+        factory,
+        snapshot(vec![lend_only(PRIMARY)], AccountSelection::Auto),
+    ));
+
+    let refused = RoutedProvider::with_state(state, Timeouts::default())
+        .err()
+        .map(|error| error.to_string())
+        .unwrap_or_default();
+
+    assert!(refused.contains(EVERY_LEND_ONLY), "{refused}");
 }

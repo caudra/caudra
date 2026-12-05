@@ -64,9 +64,11 @@ impl PoolChange {
     /// thresholds out of order, a pin of an account it lacks or that is not
     /// [`pinnable`] or is lend only, an order that is not every saved
     /// account once, `fallback` on what is not a saved key, `lend_only` on
-    /// what is not a saved account, and a pin left on an account the change
-    /// makes lend only.
-    pub fn check(&self, pool: &PoolStatus) -> Result<(), PoolChangeError> {
+    /// what `caudra auth login` did not save, and the `saved` selection, or
+    /// the one the change saves, left on an account the change makes lend
+    /// only. `--account` and `CAUDRA_ACCOUNT` save nothing, so they never
+    /// count.
+    pub fn check(&self, pool: &PoolStatus, saved: &SavedSelection) -> Result<(), PoolChangeError> {
         let provider = &pool.provider;
         if self.switching() {
             SwitchingDef {
@@ -153,19 +155,20 @@ impl PoolChange {
                 });
             }
         }
-        let pinned = match &self.selection {
-            Some(selection) => selection.clone(),
-            None => SavedSelection::Own(pool.selection.clone()),
-        };
+        let pinned = self.selection.as_ref().unwrap_or(saved);
         for (name, lend_only) in &self.lend_only {
             let listed = account(name)?;
-            if !orderable(listed) {
+            let takes = match lend_only {
+                true => takes_lend_only(listed),
+                false => orderable(listed),
+            };
+            if !takes {
                 return Err(PoolChangeError::NotSaved {
                     provider: provider.clone(),
                     name: name.clone(),
                 });
             }
-            if *lend_only && listed.pin().as_ref() == Some(&pinned) {
+            if *lend_only && listed.pin().as_ref() == Some(pinned) {
                 return Err(PoolChangeError::PinnedLendOnly {
                     provider: provider.clone(),
                     name: name.clone(),
@@ -303,7 +306,10 @@ fn change_pool_with(
         return Err(PoolChangeError::UnknownProvider(provider.to_owned()));
     }
     let pool = pool_status(provider, None)?;
-    change.check(&pool)?;
+    let saved = try_read_account_selections(dir)?
+        .remove(provider)
+        .unwrap_or_default();
+    change.check(&pool, &saved)?;
     let earlier = file.clone();
     let flags = !change.fallback.is_empty() || !change.lend_only.is_empty();
     let edits_file = change.switching() || change.order.is_some() || flags;
@@ -701,7 +707,7 @@ pub fn pinnable(account: &AccountStatus) -> bool {
 
 /// What `providers.toml` can list: its own entries and the credentials
 /// `caudra auth login` saved, not the provider key or its variable. A hub's
-/// accounts are always tried after them. Only these can be lend only.
+/// accounts are always tried after them.
 pub fn orderable(account: &AccountStatus) -> bool {
     account.hub_account.is_none()
         && (account.configured
@@ -709,6 +715,16 @@ pub fn orderable(account: &AccountStatus) -> bool {
                 account.kind,
                 AccountKind::Subscription | AccountKind::StoredKey
             ))
+}
+
+/// An account `caudra auth login` saved here, the only kind that can be
+/// made lend only. A key read from a variable or `providers.toml` stays usable.
+pub fn takes_lend_only(account: &AccountStatus) -> bool {
+    account.hub_account.is_none()
+        && matches!(
+            account.kind,
+            AccountKind::Subscription | AccountKind::StoredKey
+        )
 }
 
 /// A saved pay-per-token key, whose `fallback` lets Auto move a
@@ -753,6 +769,7 @@ mod tests {
     const GONE: &str = "gone";
     const AWAY: &str = "away-hub";
     const HUB: &str = "hub-fingerprint";
+    const AUTO: &str = "auto";
 
     fn account(name: &str, kind: AccountKind) -> AccountStatus {
         AccountStatus {
@@ -821,7 +838,7 @@ mod tests {
     fn every_saved_account_once_is_an_order() {
         assert!(
             order(&[GONE, SPARE_KEY, PERSONAL, WORK])
-                .check(&pool())
+                .check(&pool(), &SavedSelection::default())
                 .is_ok()
         );
     }
@@ -832,7 +849,9 @@ mod tests {
     #[test_case(&[WORK, PERSONAL, SPARE_KEY], "Stale" ; "one_left_out")]
     #[test_case(&["nobody", WORK, PERSONAL, SPARE_KEY, GONE], "UnknownAccount" ; "an_unknown_name")]
     fn an_order_lists_only_this_machines_saved_accounts(names: &[&str], refusal: &str) {
-        let refused = order(names).check(&pool()).unwrap_err();
+        let refused = order(names)
+            .check(&pool(), &SavedSelection::default())
+            .unwrap_err();
 
         assert!(format!("{refused:?}").starts_with(refusal), "{refused:?}");
     }
@@ -851,7 +870,7 @@ mod tests {
         };
 
         let refused = change
-            .check(&pool())
+            .check(&pool(), &SavedSelection::default())
             .err()
             .map(|error| format!("{error:?}"));
 
@@ -881,7 +900,10 @@ mod tests {
             ..PoolChange::default()
         };
 
-        assert_eq!(change.check(&pool()).is_ok(), accepted);
+        assert_eq!(
+            change.check(&pool(), &SavedSelection::default()).is_ok(),
+            accepted
+        );
     }
 
     #[test_case(SPARE_KEY, true ; "a_saved_key")]
@@ -893,28 +915,67 @@ mod tests {
             ..PoolChange::default()
         };
 
-        assert_eq!(change.check(&pool()).is_ok(), accepted);
+        assert_eq!(
+            change.check(&pool(), &SavedSelection::default()).is_ok(),
+            accepted
+        );
     }
 
-    #[test_case(WORK, None ; "a_subscription")]
-    #[test_case(SPARE_KEY, None ; "a_saved_key")]
-    #[test_case(GONE, None ; "a_signed_out_entry")]
-    #[test_case(ENV_KEY, Some("NotSaved") ; "a_key_no_entry_names")]
-    #[test_case(LENT, Some("NotSaved") ; "a_hub_account")]
-    fn lend_only_takes_a_saved_account(name: &str, refusal: Option<&str>) {
+    #[test_case(WORK, false, None ; "a_subscription")]
+    #[test_case(SPARE_KEY, false, None ; "a_saved_key")]
+    #[test_case(GONE, false, Some("NotSaved") ; "a_signed_out_entry")]
+    #[test_case(ENV_KEY, false, Some("NotSaved") ; "a_key_no_entry_names")]
+    #[test_case(ENV_KEY, true, Some("NotSaved") ; "an_entry_that_reads_a_variable")]
+    #[test_case(LENT, false, Some("NotSaved") ; "a_hub_account")]
+    fn lend_only_takes_an_account_login_saved(name: &str, configured: bool, refusal: Option<&str>) {
+        let mut pool = pool();
+        for account in pool
+            .accounts
+            .iter_mut()
+            .filter(|account| account.name == name)
+        {
+            account.configured |= configured;
+        }
         let change = PoolChange {
             lend_only: BTreeMap::from([(name.to_owned(), true)]),
             ..PoolChange::default()
         };
 
-        assert_eq!(refusal_of(change.check(&pool())).as_deref(), refusal);
+        assert_eq!(
+            refusal_of(change.check(&pool, &SavedSelection::default())).as_deref(),
+            refusal
+        );
     }
 
-    #[test_case(PoolChange::default(), Some("PinnedLendOnly") ; "kept")]
-    #[test_case(PoolChange { selection: Some(SavedSelection::default()), ..PoolChange::default() }, None ; "moved_to_auto_in_the_same_change")]
-    fn a_pinned_account_is_not_made_lend_only(change: PoolChange, refusal: Option<&str>) {
+    #[test_case(GONE ; "a_signed_out_entry")]
+    #[test_case(SPARE_KEY ; "a_saved_key")]
+    fn lend_only_is_cleared_on_any_entry(name: &str) {
+        let change = PoolChange {
+            lend_only: BTreeMap::from([(name.to_owned(), false)]),
+            ..PoolChange::default()
+        };
+
+        assert_eq!(
+            refusal_of(change.check(&pool(), &SavedSelection::default())),
+            None
+        );
+    }
+
+    /// `effective` is what `--account` or `CAUDRA_ACCOUNT` holds this
+    /// process to, apart from the `saved` selection every other process uses.
+    #[test_case(PoolChange::default(), WORK, WORK, Some("PinnedLendOnly") ; "kept")]
+    #[test_case(PoolChange { selection: Some(SavedSelection::default()), ..PoolChange::default() }, WORK, WORK, None ; "moved_to_auto_in_the_same_change")]
+    #[test_case(PoolChange::default(), WORK, AUTO, Some("PinnedLendOnly") ; "saved_while_this_process_runs_on_auto")]
+    #[test_case(PoolChange::default(), AUTO, WORK, None ; "pinned_only_in_this_process")]
+    fn a_saved_pin_is_not_made_lend_only(
+        change: PoolChange,
+        saved: &str,
+        effective: &str,
+        refusal: Option<&str>,
+    ) {
         let pool = PoolStatus {
-            selection: AccountSelection::Pinned(AccountName::new(WORK).unwrap()),
+            selection: effective.parse().unwrap(),
+            overridden: saved != effective,
             ..pool()
         };
         let change = PoolChange {
@@ -922,7 +983,10 @@ mod tests {
             ..change
         };
 
-        assert_eq!(refusal_of(change.check(&pool)).as_deref(), refusal);
+        assert_eq!(
+            refusal_of(change.check(&pool, &saved.parse().unwrap())).as_deref(),
+            refusal
+        );
     }
 
     #[test_case(BTreeMap::new(), Some("LendOnly") ; "lend_only")]
@@ -936,7 +1000,10 @@ mod tests {
             ..PoolChange::default()
         };
 
-        assert_eq!(refusal_of(change.check(&pool)).as_deref(), refusal);
+        assert_eq!(
+            refusal_of(change.check(&pool, &SavedSelection::default())).as_deref(),
+            refusal
+        );
     }
 
     fn refusal_of(checked: Result<(), PoolChangeError>) -> Option<String> {
@@ -1136,19 +1203,31 @@ mod tests {
             });
         }
 
-        /// A lend-only account stays listed with its flag, Auto and its
-        /// preview pass it by, and neither a change nor `caudra auth use`
-        /// pins it.
+        /// An entry `providers.toml` makes lend only stays listed with its
+        /// flag, Auto and its preview pass it by, neither a change nor
+        /// `caudra auth use` pins it, and a change clears it. A change never
+        /// sets it on an entry that reads its key from a variable.
         #[test]
         fn a_lend_only_account_is_kept_out_of_this_machines_choice() {
             in_own_config(
                 "a_lend_only_account_is_kept_out_of_this_machines_choice",
                 |dir| {
-                    let lend = |name: &str| PoolChange {
-                        lend_only: BTreeMap::from([(name.to_owned(), true)]),
+                    let lend = |name: &str, lend_only: bool| PoolChange {
+                        lend_only: BTreeMap::from([(name.to_owned(), lend_only)]),
                         ..PoolChange::default()
                     };
-                    change_pool(dir, PROVIDER, None, Locking::BestEffort, &lend(WORK)).unwrap();
+                    let mut file = ProvidersFile::load().unwrap();
+                    let entry = file.get(PROVIDER).unwrap().accounts[0].clone();
+                    file.upsert_account(
+                        PROVIDER,
+                        &AccountDef {
+                            lend_only: true,
+                            ..entry
+                        },
+                    )
+                    .unwrap();
+                    file.save().unwrap();
+                    invalidate(Some(PROVIDER));
 
                     let pool = pool_status(PROVIDER, None).unwrap();
                     let flags: Vec<_> = pool
@@ -1164,9 +1243,26 @@ mod tests {
                     ));
                     let pinned = AccountSelection::Pinned(AccountName::new(WORK).unwrap());
                     assert!(select_account(dir, PROVIDER, &pinned).is_err());
+                    assert!(matches!(
+                        change_pool(
+                            dir,
+                            PROVIDER,
+                            None,
+                            Locking::BestEffort,
+                            &lend(PERSONAL, true)
+                        ),
+                        Err(PoolChangeError::NotSaved { .. })
+                    ));
 
-                    change_pool(dir, PROVIDER, None, Locking::BestEffort, &lend(PERSONAL)).unwrap();
-                    assert_eq!(pool_status(PROVIDER, None).unwrap().next, None);
+                    change_pool(dir, PROVIDER, None, Locking::BestEffort, &lend(WORK, false))
+                        .unwrap();
+                    assert!(
+                        pool_status(PROVIDER, None)
+                            .unwrap()
+                            .accounts
+                            .iter()
+                            .all(|account| !account.lend_only)
+                    );
                 },
             );
         }

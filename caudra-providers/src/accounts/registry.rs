@@ -100,6 +100,14 @@ pub(crate) struct HubSlot {
 }
 
 impl AccountSlot {
+    /// The credential this machine's own sessions may sign with: none for an
+    /// account that is signed out or lend only. Every path that sends a
+    /// request, lists models, or reports the provider usable here goes
+    /// through it, while renewal and quota reads keep using `credential`.
+    pub(crate) fn local_credential(&self) -> Option<&AccountCredential> {
+        self.credential.as_ref().filter(|_| !self.lend_only)
+    }
+
     pub(crate) fn billing(&self) -> Billing {
         self.credential
             .as_ref()
@@ -773,6 +781,7 @@ fn union(
         let credential = match &definition.api_key_env {
             Some(var) => {
                 used_env.insert(var.clone());
+                stored.retain(|(stored_name, _)| stored_name != &name);
                 env_keys(var).into_iter().next().map(|key| {
                     api_key_credential(slug, &name, key, CredentialSource::Env(var.clone()))
                 })
@@ -998,6 +1007,29 @@ fn stored_credential(
     }
 }
 
+/// Whether `accounts` hold signed-in accounts and every one is lend only.
+pub(crate) fn only_lend_only(accounts: &[AccountSlot]) -> bool {
+    accounts
+        .iter()
+        .all(|slot| slot.local_credential().is_none())
+        && accounts
+            .iter()
+            .any(|slot| slot.lend_only && slot.credential.is_some())
+}
+
+/// Why `accounts` give this machine no credential: every signed-in one is
+/// lend only, or none is signed in.
+pub(crate) fn no_local_account_error(slug: &str, accounts: &[AccountSlot]) -> AgentError {
+    match only_lend_only(accounts) {
+        true => AgentError::Config {
+            message: format!(
+                "every {slug} account here is lend only, so this machine's sessions have none to use; sign in to another account or let this machine use one again"
+            ),
+        },
+        false => no_account_error(slug),
+    }
+}
+
 pub(crate) fn no_account_error(slug: &str) -> AgentError {
     let env_var = credential_spec(slug)
         .ok()
@@ -1136,8 +1168,16 @@ fn account_where(
     provider: &str,
     accepts: impl Fn(&AccountCredential) -> bool,
 ) -> Option<AccountCredential> {
-    let snapshot = slug_state(provider).ok()?.snapshot();
-    let accepted = |slot: &AccountSlot| slot.credential.clone().filter(|c| accepts(c));
+    credential_where(&slug_state(provider).ok()?.snapshot(), accepts)
+}
+
+/// The pinned account of `snapshot` when `accepts` takes its credential, else
+/// the first such account this machine's sessions may use.
+fn credential_where(
+    snapshot: &PoolSnapshot,
+    accepts: impl Fn(&AccountCredential) -> bool,
+) -> Option<AccountCredential> {
+    let accepted = |slot: &AccountSlot| slot.local_credential().filter(|c| accepts(c)).cloned();
     let pinned = match &snapshot.selection {
         AccountSelection::Pinned(name) => snapshot
             .accounts
@@ -1149,19 +1189,29 @@ fn account_where(
     pinned.or_else(|| snapshot.accounts.iter().find_map(accepted))
 }
 
-/// Whether the slug has an account to sign with, as stored and configured
-/// now, without building a provider. A keyless provider always has one. The
-/// error names the `caudra auth login` to run.
+/// Whether every account of the slug signed in here is lend only, so this
+/// machine's sessions have none, for a check that never builds a provider.
+pub fn lend_only_here(provider: &str) -> bool {
+    slug_state(provider).is_ok_and(|state| only_lend_only(&state.snapshot().accounts))
+}
+
+/// Whether the slug has an account this machine's sessions may sign with,
+/// as stored and configured now, without building a provider. A keyless
+/// provider always has one. The error names the `caudra auth login` to run,
+/// or says every signed-in account is lend only.
 pub fn require_account(provider: &str) -> Result<(), AgentError> {
-    let snapshot = slug_state(provider)?.snapshot();
+    local_account(provider, &slug_state(provider)?.snapshot())
+}
+
+fn local_account(provider: &str, snapshot: &PoolSnapshot) -> Result<(), AgentError> {
     if snapshot
         .accounts
         .iter()
-        .any(|slot| slot.credential.is_some())
+        .any(|slot| slot.local_credential().is_some())
     {
         return Ok(());
     }
-    Err(no_account_error(provider))
+    Err(no_local_account_error(provider, &snapshot.accounts))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1512,6 +1562,8 @@ mod tests {
     const HUB: &str = "hub-node-id";
     const WORK_HUB: &str = "work-hub";
     const WORK_HUB_NUMBERED: &str = "work-hub-2";
+    const EVERY_LEND_ONLY: &str = "every test-provider account here is lend only";
+    const NO_CREDENTIALS: &str = "no saved credentials for 'test-provider'";
 
     fn spec(env_vars: &[&str], keyless: bool, config_key: Option<&str>) -> CredentialSpec {
         CredentialSpec {
@@ -1610,6 +1662,26 @@ mod tests {
         assert_eq!(names(&slots), vec![("api".into(), true)]);
     }
 
+    #[test]
+    fn an_entry_that_reads_a_variable_hides_the_login_saved_under_its_name() {
+        let var = unique_var("SHADOWED");
+        unsafe { env::set_var(&var, KEY) };
+        let slots = union(
+            SLUG,
+            &spec(&[], false, None),
+            &[AccountDef {
+                lend_only: true,
+                ..definition(WORK, Some(&var))
+            }],
+            vec![stored(WORK, OTHER_KEY, 1)],
+        );
+        unsafe { env::remove_var(&var) };
+
+        assert_eq!(names(&slots), vec![(WORK.into(), true)]);
+        let refused = local_account(SLUG, &pool(slots)).unwrap_err();
+        assert!(refused.to_string().contains(EVERY_LEND_ONLY), "{refused}");
+    }
+
     #[test_case(true, vec![("default".into(), true)] ; "keyless_provider")]
     #[test_case(false, vec![] ; "keyed_provider")]
     fn keyless_providers_get_one_account(keyless: bool, expected: Vec<(String, bool)>) {
@@ -1677,6 +1749,53 @@ mod tests {
 
     fn pool(accounts: Vec<AccountSlot>) -> PoolSnapshot {
         test_support::snapshot(accounts, AccountSelection::Auto)
+    }
+
+    fn lend_only(slot: AccountSlot) -> AccountSlot {
+        AccountSlot {
+            lend_only: true,
+            ..slot
+        }
+    }
+
+    fn has_key(credential: &AccountCredential) -> bool {
+        credential.optional_api_key().is_some()
+    }
+
+    #[test_case(login_slot, AccountCredential::is_oauth ; "a_subscription")]
+    #[test_case(key_slot, has_key ; "an_api_key")]
+    fn a_feature_never_signs_with_a_lend_only_account(
+        slot: fn(&str, &str) -> AccountSlot,
+        accepts: fn(&AccountCredential) -> bool,
+    ) {
+        let pinned = test_support::snapshot(
+            vec![lend_only(slot(WORK, ALICE)), slot(PERSONAL, BOB)],
+            AccountSelection::Pinned(AccountName::new(WORK).unwrap()),
+        );
+
+        let chosen =
+            credential_where(&pinned, accepts).map(|credential| credential.id.name.to_string());
+
+        assert_eq!(chosen.as_deref(), Some(PERSONAL));
+        assert!(credential_where(&pool(vec![lend_only(slot(WORK, ALICE))]), accepts).is_none());
+    }
+
+    #[test_case(vec![key_slot(WORK, KEY)], None ; "a_usable_account")]
+    #[test_case(vec![lend_only(key_slot(WORK, KEY)), key_slot(PERSONAL, OTHER_KEY)], None ; "one_usable_beside_a_lend_only_one")]
+    #[test_case(vec![lend_only(key_slot(WORK, KEY))], Some(EVERY_LEND_ONLY) ; "only_lend_only")]
+    #[test_case(Vec::new(), Some(NO_CREDENTIALS) ; "none")]
+    fn this_machine_needs_an_account_it_may_use(accounts: Vec<AccountSlot>, refusal: Option<&str>) {
+        let refused = local_account(SLUG, &pool(accounts))
+            .err()
+            .map(|error| error.to_string());
+
+        assert_eq!(
+            refused
+                .as_deref()
+                .map(|message| refusal.is_some_and(|expected| message.contains(expected))),
+            refusal.map(|_| true),
+            "{refused:?}"
+        );
     }
 
     #[test_case(vec![login_slot(PERSONAL, ALICE)], vec![login_slot(WORK, ALICE)], &[(PERSONAL, WORK)] ; "a_login_follows_its_identity")]

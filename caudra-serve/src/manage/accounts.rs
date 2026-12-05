@@ -29,7 +29,7 @@ use caudra_providers::accounts::{
     AccountCredential, AccountKind, AccountStatus, AccountTier, EditableAccounts, NextUp,
     PoolChange, PoolChangeError, PoolChanged, PoolStatus, QuotaWindow, change_pool,
     change_provider_order, editable_accounts, fetch_account_usage, fetch_quota, listed_providers,
-    orderable, pinnable, pool_status, report_reading_to_hub, takes_fallback,
+    orderable, pinnable, pool_status, report_reading_to_hub, takes_fallback, takes_lend_only,
 };
 use caudra_providers::{AgentError, Timeouts};
 use caudra_storage::accounts::{AccountSelection, SavedSelection};
@@ -416,9 +416,11 @@ pub(crate) struct Account {
     pub fallback: bool,
     /// A saved key, whose `fallback` a write may change.
     pub takes_fallback: bool,
-    /// This machine's own sessions never use it. A write may change it on
+    /// This machine's own sessions never use it. A write may clear it on
     /// an `orderable` account.
     pub lend_only: bool,
+    /// Saved by `caudra auth login`, so a write may make it lend only.
+    pub takes_lend_only: bool,
     pub plan: Option<String>,
     /// Percent left in the tightest window that counts, when one is known.
     pub left_percent: Option<u8>,
@@ -902,6 +904,7 @@ fn listed(account: &AccountStatus, pinned: Option<&str>, now_ms: u64) -> Account
         fallback: account.fallback,
         takes_fallback: takes_fallback(account),
         lend_only: account.lend_only,
+        takes_lend_only: takes_lend_only(account),
         plan: account.identity.plan.clone(),
         left_percent: account.left_percent,
         windows: account
@@ -1008,7 +1011,7 @@ mod tests {
     const MINUTE_MS: u64 = 60_000;
     /// Every field an account lists. One more is a decision to review, as
     /// none may carry a credential.
-    const ACCOUNT_FIELDS: [&str; 16] = [
+    const ACCOUNT_FIELDS: [&str; 17] = [
         "fallback",
         "kind",
         "left_percent",
@@ -1024,6 +1027,7 @@ mod tests {
         "reading_age_secs",
         "state",
         "takes_fallback",
+        "takes_lend_only",
         "windows",
     ];
     const REVISION_FIELD: &str = "revision";
@@ -1116,7 +1120,7 @@ mod tests {
                 .iter()
                 .find(|pool| pool.provider == provider)
                 .ok_or_else(|| PoolChangeError::UnknownProvider(provider.to_owned()))?;
-            change.check(pool)?;
+            change.check(pool, &SavedSelection::Own(pool.selection.clone()))?;
             *revision += 1;
             self.changed
                 .lock()
@@ -1628,6 +1632,7 @@ mod tests {
                 fallback: false,
                 takes_fallback: false,
                 lend_only: false,
+                takes_lend_only: true,
                 plan: Some(PLAN.to_owned()),
                 left_percent: Some(LEFT_PERCENT),
                 windows: vec![
