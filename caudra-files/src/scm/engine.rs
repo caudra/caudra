@@ -262,6 +262,10 @@ impl Checked {
     }
 
     /// The repository with a worktree that holds `folder`, as it stands now.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "runs in the __git-engine worker"
+    )]
     fn holding(folder: &Path) -> Result<Self, ScmError> {
         let repo = workcell_git::discover(folder).map_err(read_error)?;
         let workdir = repo
@@ -290,6 +294,10 @@ impl Checked {
     /// never looked up again, while its git directory, worktree and approved object stores are
     /// those checked. Opening by the worktree finds a git directory that names no worktree of
     /// its own, as `git init --separate-git-dir` leaves one.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "runs in the __git-engine worker"
+    )]
     fn open(&self) -> Result<gix::Repository, ScmError> {
         let at = self.workdir.as_deref().unwrap_or(&self.git_dir);
         let mut repo = workcell_git::open(at).map_err(read_error)?;
@@ -2099,6 +2107,10 @@ fn checked_logs(logs: Logs, checkouts: &[usize], limit: usize) -> Result<Logs, S
 }
 
 /// Runs `job`: what the engine's process does with a request.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "runs in the __git-engine worker"
+)]
 fn answer(job: Job) -> Response {
     match job {
         Job::Noop => Ok((Answer::Done, Vec::new())),
@@ -2334,6 +2346,10 @@ fn answer(job: Job) -> Response {
 }
 
 /// The repository holding `folder`, found as a commit mention finds it, a bare one included.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "runs in the __git-engine worker"
+)]
 fn mentioned(folder: &Path) -> Result<gix::Repository, ScmError> {
     let mut repo = workcell_git::discover(folder).map_err(|error| match error.is_not_found() {
         true => ScmError::NotARepository(folder.to_path_buf()),

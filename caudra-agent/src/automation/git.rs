@@ -45,6 +45,10 @@ fn branch_ref(base: &str) -> Result<FullName, Failure> {
         .map_err(|_| Failure::new(FailureKind::InvalidArgument, INVALID_BASE))
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "a metadata helper: reads HEAD's name and the operation under way; the walk runs in the git engine"
+)]
 fn compare_at(
     cwd: &Path,
     base: &FullName,
@@ -294,6 +298,10 @@ mod tests {
 
     #[test]
     #[ignore = "set CAUDRA_BENCH_REPO to a repository with at least 50 commits"]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "a benchmark finds its ancestor commit in process, outside the timed compare"
+    )]
     fn git_compare_benchmark() {
         let cwd = env::var_os(BENCH_REPO).expect(BENCH_REPO);
         let cwd = Path::new(&cwd);

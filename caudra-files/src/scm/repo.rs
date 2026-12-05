@@ -4,6 +4,10 @@
 //! worktree file into the object database and points the index entry at it,
 //! unstaging points it back at `HEAD`, and both drop the cached tree extension
 //! so the next reader rebuilds it rather than trusting a stale one.
+#![expect(
+    clippy::disallowed_methods,
+    reason = "Repo's object reads run in the __git-engine worker, whose job handler is their only caller outside tests; Repo::discover and the metadata helpers read refs, config and paths only"
+)]
 
 #[cfg(test)]
 use std::cell::{Cell, RefCell};

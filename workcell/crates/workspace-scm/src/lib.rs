@@ -2238,6 +2238,10 @@ fn mutation_entries(
     Ok(entries)
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "callers read only HEAD, refs and config here; objects go through git cat-file"
+)]
 fn verify_repository(resource: &WorkspaceRepositoryResource) -> Result<gix::Repository, ScmError> {
     verify_repository_with(resource, || {
         workcell_git::open_opts(
@@ -3803,6 +3807,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the open a raced config reaches, as verify_repository opens"
+    )]
     async fn oversized_and_raced_configs_do_not_enter_the_gix_open_path() {
         let root = tempfile::tempdir().unwrap();
         init_repository(root.path());
@@ -4718,6 +4726,15 @@ mod tests {
         (root, gix::ObjectId::from_hex(head.as_bytes()).unwrap())
     }
 
+    /// The repository at `root`, opened as [`verify_repository`] opens it, for its refs.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the refs a log reads, from an open as verify_repository's"
+    )]
+    fn refs_of(root: &Path) -> gix::Repository {
+        gix::open(root).unwrap()
+    }
+
     #[test_case(MAX_LOG_REF_TARGETS - 1, SHORT_REF_NAME, false, MAX_LOG_REF_TARGETS ; "as many as fit")]
     #[test_case(MAX_LOG_REF_TARGETS, SHORT_REF_NAME, true, MAX_LOG_REF_TARGETS ; "too many")]
     #[test_case(LONG_REF_NAMES, LONG_REF_NAME, false, LONG_REF_NAMES + 1 ; "names that fill the bytes")]
@@ -4731,7 +4748,7 @@ mod tests {
         let (root, head) = tagged(tags, name_length, unreadable_after);
 
         let targets = ref_targets(
-            &gix::open(root.path()).unwrap(),
+            &refs_of(root.path()),
             Some(head),
             Instant::now() + GIT_TIMEOUT,
             &CancellationToken::new(),
@@ -4751,12 +4768,7 @@ mod tests {
             token.cancel();
         }
 
-        let refused = ref_targets(
-            &gix::open(root.path()).unwrap(),
-            Some(head),
-            deadline,
-            &token,
-        );
+        let refused = ref_targets(&refs_of(root.path()), Some(head), deadline, &token);
 
         assert_eq!(refused.err(), Some(expected));
     }

@@ -7847,8 +7847,17 @@ mod tests {
         workbench.handle_key(key(keys::REFRESH.code));
     }
 
+    /// The repository at `path`, to read its index and write commits in.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "a test fixture opens the repository to write what the test reads"
+    )]
+    fn opened(path: &Path) -> gix::Repository {
+        gix::open(path).expect("a repository")
+    }
+
     fn write_commit(workdir: &Path, message: &str) -> String {
-        let repo = gix::open(workdir).expect("a repository");
+        let repo = opened(workdir);
         let index = repo.index_or_empty().expect("an index");
         let entries: Vec<Staged> = index
             .entries()
@@ -8674,8 +8683,7 @@ mod tests {
     fn a_rename_discard_that_cannot_restore_its_old_path_keeps_the_new_one() {
         let (dir, mut workbench) = repository();
         workbench.handle_key(key(KeyCode::Char(' ')));
-        let staged = gix::open(dir.path())
-            .expect("the repository")
+        let staged = opened(dir.path())
             .index()
             .expect("the index")
             .entry_by_path("a.txt".into())

@@ -521,6 +521,10 @@ fn staged_change_sides(engine: &Engine, repository: &Checked) -> Result<(), ScmE
 
 /// The worktree's status once [`MOVED`] alone is staged, whose rename detection reads the
 /// [`DRAWING`] `HEAD` holds to tell whether it moved there, as a workbench's status reads it.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "a test fixture opens the repository to write what the test reads"
+)]
 fn moved_status(engine: &Engine, repository: &Checked) -> Result<(), ScmError> {
     let repo = gix::open(repository.workdir().unwrap()).unwrap();
     let moved = repo.objects.write_buf(Kind::Blob, MOVED_TEXT).unwrap();

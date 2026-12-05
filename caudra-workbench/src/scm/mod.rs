@@ -2062,7 +2062,7 @@ fn commit_scope(id: &str) -> String {
 #[cfg(test)]
 mod tests {
     use std::fs;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::process::Command;
 
     use gix::actor::SignatureRef;
@@ -3154,7 +3154,7 @@ mod tests {
     #[test]
     fn opening_the_graph_walks_it_off_the_asking_thread() {
         let (dir, mut scm) = read_by_hand();
-        let repo = gix::open(dir.path()).expect("a repository");
+        let repo = opened(dir.path());
         let tree = repo.write_object(Tree::empty()).expect("a tree").detach();
         let head = repo.head_id().expect("a commit").detach();
         repo.commit_as(signature(), signature(), "HEAD", TWO, tree, [head])
@@ -3176,7 +3176,7 @@ mod tests {
     #[test]
     fn closing_the_graph_drops_its_walk() {
         let (dir, mut scm) = read_by_hand();
-        let repo = gix::open(dir.path()).expect("a repository");
+        let repo = opened(dir.path());
         let tree = repo.write_object(Tree::empty()).expect("a tree").detach();
         let head = repo.head_id().expect("a commit").detach();
         repo.commit_as(signature(), signature(), "HEAD", TWO, tree, [head])
@@ -3190,6 +3190,15 @@ mod tests {
         assert!(!scm.land_graph(), "{DROPPED_READ_LANDED}");
         assert_eq!(scm.log().len(), 1, "{DROPPED_READ_LANDED}");
         assert!(!scm.reads_mut().is_graph_pending());
+    }
+
+    /// The repository at `path`, to write commits in.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "a test fixture opens the repository to write what the test reads"
+    )]
+    fn opened(path: &Path) -> gix::Repository {
+        gix::open(path).expect("a repository")
     }
 
     fn signature() -> SignatureRef<'static> {
@@ -3378,7 +3387,7 @@ mod tests {
     #[test_case(HistorySource::Ref(TOPIC.to_owned()) => true ; "the branch on its own")]
     fn the_source_decides_whose_commits_the_graph_lists(source: HistorySource) -> bool {
         let (dir, ids) = committed([BASE.to_owned()]);
-        let repo = gix::open(dir.path()).expect("a repository");
+        let repo = opened(dir.path());
         let tree = repo.write_object(Tree::empty()).expect("a tree").detach();
         let base: gix::ObjectId = ids[0].parse().expect("an id");
         repo.commit_as(
