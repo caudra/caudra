@@ -238,7 +238,9 @@ The page may load only the server's own scripts, styles, images, and fonts, and 
 | Address | Page |
 |---|---|
 | `/nodes` | Every machine, as [Nodes](#linked-processes-experimental) describes |
+| `/usage` | The [usage](#usage) of the server and every node it manages, added up |
 | `/nodes/<id>/overview` | One machine's instances, policies, and grants. `/nodes/<id>` opens it too |
+| `/nodes/<id>/usage` | One machine's [usage](#usage) |
 | `/nodes/<id>/credentials` | One machine's [credentials](#web-ui), and on a paired node, the [hub credentials](#hub-credentials) it may borrow |
 | `/nodes/<id>/settings/<section>` | One machine's [settings](#node-settings). `/nodes/<id>/settings` opens the first section, and **Server settings** opens `/nodes/self/settings` |
 | `/nodes/<id>/mcp` | One machine's [MCP servers](#node-mcp-servers), and on a paired node, the servers its managing hub lends it |
@@ -252,6 +254,22 @@ The page may load only the server's own scripts, styles, images, and fonts, and 
 The server's own machine is `self`, as in `/nodes/self/credentials`. A machine the server does not list shows a notice that no such node is paired.
 
 The question mark beside a page's title, a section's heading, or a dialog's title opens the [built-in docs](#built-in-docs) at the section about it. They open beside the page, or over it on a phone, and the address keeps them open across a reload. A dialog closes first, so the docs are not hidden behind it.
+
+### Usage
+
+**Usage** shows what the terminal's [`/usage`](/docs/token-economy/#lifetime-spend) shows for all time, with charts and filters. `/usage` covers the server and every node it manages, and a node's **Usage** tab covers that machine alone. The page reads each machine live when it opens, when you press **Refresh**, and every minute while it is visible. A machine that is offline, that another server manages, or whose Caudra is too old to report usage stays out of every number. The line above the totals says how many nodes are included and names each one left out, with the reason.
+
+The toolbar picks:
+
+- **Range:** the last 24 hours, 7, 30, or 90 days, 12 months, or all time. The chart shows hours for 24 hours, days up to 90 days, weeks starting Monday for 12 months, and months for all time, in the browser's time zone.
+- **Measure:** cost, tokens, or turns.
+- **Paid by:** for cost, **Billed** spend or spend **Covered** by subscriptions, priced at API rates. The two are never added together. A range with no billed spend opens on **Covered**.
+- **Split by:** the colours of the chart, by model, provider, credential, project, purpose, token type, or, on `/usage`, node.
+- **Project** and, on `/usage`, **Nodes**.
+
+A click on a part of the chart, an entry in its legend, or a row of a breakdown adds that filter. Each filter shows as a chip that removes it. The address holds the whole view, so a reload, Back, or a shared link opens it again.
+
+The totals compare each figure with the period of the same length before it. Below the chart, **Breakdown** lists models, providers, credentials, purposes, projects, and nodes with billed and covered spend side by side. **Top sessions** lists the sessions whose last activity falls in the range, costliest first. A row opens that session's spend by model and by purpose, as `/usage` shows it for one session, and **Open session** opens it when the workspace lists it. The figures are the spend each session recorded. **Cache warming** matches the [block in `/usage`](/docs/token-economy/#cache-warming). Quotas stay on **Credentials**, which the page links to.
 
 ### Built-in docs
 
