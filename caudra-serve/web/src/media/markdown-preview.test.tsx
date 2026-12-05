@@ -2,11 +2,14 @@ import { afterEach, beforeAll, expect, mock, spyOn, test } from "bun:test"
 import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
+import { Markdown } from "#web/chat/markdown"
 import type { FileMedia } from "@/media/model"
 import type { FragmentReveal } from "@/store/center"
 import { PreviewFragment } from "./markdown-links"
 import MarkdownPreview from "./markdown-preview"
 import { OUTLINE } from "./markdown-outline"
+import { ALWAYS_REMOTE, blockedText, LOAD_REMOTE, REMOTE_ALLOWED_VIEW } from "./remote-content-bar"
+import { REMOTE_IMAGES_ROUTE } from "./remote-image"
 import { OPEN_IMAGE } from "./row"
 
 declare global {
@@ -29,6 +32,12 @@ const TEXT = [
   "",
   "## Usage",
 ].join("\n")
+const PNG = "image/png"
+const PIXEL = new Uint8Array([137, 80, 78, 71])
+const OBJECT_URL = "blob:remote-image"
+const NO_REFERRER = "no-referrer"
+const UPSTREAM_FAILED = "The image server did not answer"
+const BAD_GATEWAY = 502
 const mounted: Root[] = []
 const spies: { mockRestore: () => void }[] = []
 
@@ -43,9 +52,24 @@ afterEach(() => {
   localStorage.clear()
 })
 
+/** A node that remembers no file's remote content and a hub that answers each remote image with
+ * `image`, recording every request. */
+function serve(image: () => Response = () => new Response(new Blob([PIXEL], { type: PNG }), { headers: { "Content-Type": PNG } })) {
+  const requests: { method: string; path: string; body: unknown }[] = []
+  spies.push(spyOn(globalThis, "fetch").mockImplementation((async (input: RequestInfo | URL, init?: RequestInit) => {
+    const path = String(input)
+    const method = init?.method ?? "GET"
+    requests.push({ method, path, body: typeof init?.body === "string" ? JSON.parse(init.body) : undefined })
+    if (path === REMOTE_IMAGES_ROUTE) return image()
+    return Response.json({ remembered: false })
+  }) as typeof fetch))
+  return requests
+}
+
 /** Renders the preview of {@link TEXT} on a wide screen, and records each element scrolled into view. */
 async function mount(props: Partial<Parameters<typeof MarkdownPreview>[0]> = {}, fragment: FragmentReveal | null = null) {
   const scrolled: Element[] = []
+  if (!("mock" in globalThis.fetch)) serve()
   spies.push(spyOn(window, "matchMedia").mockImplementation(query => ({ matches: false, media: query, addEventListener: () => {}, removeEventListener: () => {} }) as unknown as MediaQueryList))
   spies.push(spyOn(Element.prototype, "scrollIntoView").mockImplementation(function (this: Element) { scrolled.push(this) }))
   const container = document.createElement("div")
@@ -102,6 +126,67 @@ test("an image beside the file shows, and a remote one stays a link that is coun
   expect(container.querySelector(`[aria-label="${OPEN_IMAGE}shot"]`)).not.toBeNull()
   expect(container.textContent).toContain("Remote image: badge")
   expect(onRemoteImages.mock.calls.at(-1)).toEqual([1])
+})
+
+/** A file with two remote images from two hosts, at addresses no other test fetched. */
+function remoteText(name: string) {
+  return { text: `![${name}](https://images.test/${name}.png) and ![${name} cdn](https://cdn.test/${name}.png)`, url: `https://images.test/${name}.png` }
+}
+
+const button = (container: HTMLElement, label: string) => [...container.querySelectorAll("button")].find(element => element.textContent === label)!
+
+test("blocked remote images name their count and hosts, and the bar offers to load them", async () => {
+  const { text } = remoteText("blocked")
+  const requests = serve()
+  const { container } = await mount({ contents: text })
+
+  expect(container.querySelector('[role="status"]')?.textContent).toContain(blockedText(2, ["images.test", "cdn.test"]))
+  expect(button(container, ALWAYS_REMOTE)).toBeDefined()
+  expect(container.querySelector("img")).toBeNull()
+  expect(requests.filter(({ path }) => path === REMOTE_IMAGES_ROUTE)).toEqual([])
+  expect(requests.map(({ path }) => path)).toEqual([`/api/n/self/worktrees/w1/remote-content?path=${encodeURIComponent(FILE)}`])
+})
+
+test("loading remote content once draws each remote image from the hub", async () => {
+  const { text, url } = remoteText("once")
+  const requests = serve()
+  spies.push(spyOn(URL, "createObjectURL").mockImplementation(() => OBJECT_URL), spyOn(URL, "revokeObjectURL").mockImplementation(() => {}))
+  const { container } = await mount({ contents: text })
+
+  await act(async () => button(container, LOAD_REMOTE).click())
+
+  const images = [...container.querySelectorAll("img")]
+  expect(images.map(image => [image.getAttribute("src"), image.getAttribute("alt"), image.getAttribute("referrerpolicy")])).toEqual([[OBJECT_URL, "once", NO_REFERRER], [OBJECT_URL, "once cdn", NO_REFERRER]])
+  const fetched = requests.filter(({ path }) => path === REMOTE_IMAGES_ROUTE)
+  expect(fetched.map(({ method, body }) => [method, body])).toContainEqual(["POST", { url }])
+  expect(fetched.length).toBe(2)
+  expect(container.querySelector(`button[aria-label="${REMOTE_ALLOWED_VIEW}"]`)).not.toBeNull()
+})
+
+test("a remote image the hub refuses stays a link, beside why", async () => {
+  const { text, url } = remoteText("refused")
+  serve(() => new Response(UPSTREAM_FAILED, { status: BAD_GATEWAY }))
+  const { container } = await mount({ contents: text })
+
+  await act(async () => button(container, LOAD_REMOTE).click())
+
+  expect(container.querySelector("img")).toBeNull()
+  expect(container.querySelector(`a[href="${url}"]`)?.textContent).toBe("Remote image: refused")
+  expect(container.textContent).toContain(`(${UPSTREAM_FAILED})`)
+})
+
+test("a chat message never fetches a remote image", async () => {
+  const { text } = remoteText("chat")
+  const requests = serve()
+  const container = document.body.appendChild(document.createElement("div"))
+  const root = createRoot(container)
+  mounted.push(root)
+
+  await act(async () => root.render(<Markdown text={text} />))
+
+  expect(container.querySelector("img")).toBeNull()
+  expect(container.textContent).toContain("Remote image: chat")
+  expect(requests).toEqual([])
 })
 
 test("the outline lists the headings beside the preview, and an entry scrolls to its heading", async () => {

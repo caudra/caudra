@@ -149,22 +149,29 @@ export const ImagesBeside = createContext<((src: string) => FileSource | Revisio
 /** How a Markdown file's preview follows a link that is no web address: the
  * action for `href`, or null where the link stays text. */
 export const LocalLinks = createContext<((href: string) => (() => void) | null) | null>(null)
-/** Counts the remote images a preview shows: each calls it while it shows, and
- * the function it returns once it goes. */
-export const RemoteImages = createContext<(() => () => void) | null>(null)
+/** Counts the remote images a preview shows: each calls it with its address
+ * while it shows, and the function it returns once it goes. */
+export const RemoteImages = createContext<((url: string) => () => void) | null>(null)
+/** What a remote image is drawn as once the person allowed a file's preview to
+ * load remote content: `fallback` is the image as it shows when blocked. Null,
+ * as everywhere outside such a preview, keeps every remote image unfetched. */
+export type RemoteImageLoader = ComponentType<{ url: string; alt: string | undefined; fallback: ReactNode }>
+export const LoadRemoteImages = createContext<RemoteImageLoader | null>(null)
 
-/** A remote image, never fetched: a link to it, or its label inside another
- * link, such as a badge. */
+/** A remote image, unfetched unless a preview loads it: a link to it, or its
+ * label inside another link, such as a badge. */
 function RemoteImageLink({ url, alt, insideLink }: { url: string; alt: string | undefined; insideLink: boolean }) {
   const count = useContext(RemoteImages)
-  useEffect(() => count?.(), [count])
+  const Loader = useContext(LoadRemoteImages)
+  useEffect(() => count?.(url), [count, url])
   const label = (
     <>
       <ImageIcon aria-hidden className="mr-1 inline size-4 align-text-bottom" />
       Remote image: {alt || url}
     </>
   )
-  return insideLink ? label : <Link href={url}>{label}</Link>
+  const blocked = insideLink ? label : <Link href={url}>{label}</Link>
+  return Loader ? <Loader url={url} alt={alt} fallback={blocked} /> : blocked
 }
 
 /** A remote image as a link to it, or as its label inside another link. A
