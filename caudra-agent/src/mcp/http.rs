@@ -86,7 +86,7 @@ const LENT_ERROR_HIDDEN: &str =
     "the server's own words are not shown, as it signs in with what the hub lends";
 /// What a server whose URL the hub hides is shown to have said, or the
 /// transport to have met, as either could name the URL.
-const HIDDEN_URL_ERROR: &str = "details are not shown, as the hub hides this server's address";
+const HIDDEN_URL_ERROR: &str = "the hub hides this server's address, so Caudra shows no details";
 /// The JSON-RPC codes a lent server's error keeps: those of JSON-RPC and
 /// MCP. Any other reads as an internal error.
 const SHOWN_RPC_CODES: [i64; 10] = [
