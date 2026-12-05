@@ -6,12 +6,14 @@ import { createRoot, type Root } from "react-dom/client"
 import { TooltipProvider } from "#web/components/ui/tooltip"
 import { HubAccountsPage, LOADING_HUB_ACCOUNTS } from "#web/hub-accounts/accounts-page"
 import { NodeHubAccounts, NOT_MANAGED_NOTICE, NOT_PAIRED_NOTICE } from "#web/hub-accounts/node-assignment"
-import { COPILOT_REVOKE_NOTE, HUB_READER, NEVER_LENT, NEVER_LENT_DETAIL, NO_READING, unlendableDetail } from "@/hub-accounts/text"
+import { accountsPath } from "@/accounts/api"
+import { COPILOT_REVOKE_NOTE, HUB_READER, hubOwnAccountsFailed, NEVER_LENT, NEVER_LENT_DETAIL, NO_READING, unlendableDetail } from "@/hub-accounts/text"
 import { ASSIGNMENT_SAVED, STALE_ASSIGNMENT } from "@/headless/use-hub-accounts"
 import { FLEET_HUB_ACCOUNTS_PATH, FLEET_HUB_MODELS_PATH, type FleetHubEndpoint, FLEET_REFRESH_PATH, HUB_PROVIDERS_PATH, hubAccountsPath, LOGIN_CHOICES_PATH, loginFinishPath, loginPath, LOGINS_PATH, type FleetHubAccount, type HubAccountsReply, type Login, type LoginChoice } from "@/hub-accounts/api"
 import { signedInAs } from "#web/hub-accounts/login-dialog"
 import { BASE_URL_SECRET, ENTERPRISE_HOST_PUBLIC, refusedBecause, sendsTo } from "@/hub-accounts/text"
-import { nodeIdSchema } from "@/lib/node"
+import { LEND_ONLY } from "@/accounts/usage"
+import { nodeIdSchema, SELF_NODE } from "@/lib/node"
 import { NODES_PATH, type LinkedNode } from "@/nodes/api"
 import { appRouter } from "#web/router"
 import { createAppStore, StoreContext } from "@/store"
@@ -147,6 +149,14 @@ test("the vault lists each node's quota reading on its own line, never added up"
   expect(readings[0]).toContain("40% used")
   expect(readings[1]).toContain("70% used")
   expect(testId("hub-account")?.textContent).toContain("Lent to gpu")
+})
+
+test("the vault marks an account the hub only lends, and leaves the rest unmarked", async () => {
+  const spare = { ...FLEET[0]!, account: "spare", lend_only: true }
+  await mount(<HubAccountsPage />, ({ path }) => (path === FLEET_HUB_ACCOUNTS_PATH ? Response.json(fleetReply([...FLEET, spare])) : undefined))
+
+  const cards = [...document.querySelectorAll('[data-testid="hub-account"]')]
+  expect(cards.map((card) => card.querySelector('[data-testid="hub-account-lend-only"]')?.textContent ?? null)).toEqual([null, LEND_ONLY])
 })
 
 test("the vault lists the hub's models with the nodes each is lent to, and why it keeps one to itself without its address", async () => {
@@ -297,6 +307,35 @@ test("an API key login sends the key once, keeps it out of storage, and lists th
   expect(stored.some((entry) => entry.includes(API_KEY))).toBe(false)
   expect(document.body.innerHTML.includes(API_KEY)).toBe(false)
   expect(listed).toBe(2)
+})
+
+test("a login and Refresh read again which accounts this hub uses, and a failed read says why", async () => {
+  let ownReads = 0
+  let failing = false
+  await mount(<HubAccountsPage />, ({ path, method }) => {
+    if (path === accountsPath(SELF_NODE)) {
+      ownReads++
+      return failing ? Response.json({ error: LIST_FAILED }, { status: SERVER_ERROR }) : Response.json({ revision: "r1", across: [], providers: [] })
+    }
+    if (path === FLEET_REFRESH_PATH && method === "POST") return new Response(null, { status: ACCEPTED })
+    if (path === FLEET_HUB_ACCOUNTS_PATH) return Response.json(fleetReply(FLEET))
+    if (path === LOGINS_PATH && method === "POST") return Response.json(apiKeyLogin("pending"), { status: 201 })
+    if (path === loginFinishPath(LOGIN_ID)) return Response.json(apiKeyLogin("done", { account: "work" }))
+    return undefined
+  })
+  const opened = ownReads
+
+  await click("hub-sign-in")
+  await click("login-anthropic-api_key")
+  await type(API_KEY)
+  await act(async () => (testId("login-answer") as HTMLFormElement).requestSubmit())
+  await settled()
+  const signed = ownReads
+  failing = true
+  await click("hub-accounts-refresh")
+
+  expect([opened, signed, ownReads]).toEqual([1, 2, 3])
+  expect(testId("hub-own-accounts-failed")?.textContent).toBe(hubOwnAccountsFailed(LIST_FAILED))
 })
 
 test("a login with a provider notice begins only once the notice is accepted", async () => {

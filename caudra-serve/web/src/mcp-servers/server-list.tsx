@@ -78,15 +78,17 @@ interface ServerCardProps {
   showSignedIn?: boolean
   /** The URL to show, when the page knows it as written better than the node's list. */
   shownUrl?: string
-  /** Why the switch cannot turn the server off now. */
-  turnOffWaits?: string
+  /** What the switch is called beside it and to a screen reader, when it says more than that the server is on. */
+  switchText?: { shown: string; label: string }
+  /** The pill a server turned off shows. */
+  offLabel?: string
   testId?: string
   children?: ReactNode
 }
 
 /** One of a node's own servers: what it runs and where sessions stand with it, a switch that turns it on or off, and a
  * menu of the rest. */
-export function ServerCard({ server, mcp, signIn, edit, remove, turn = (enabled) => void mcp.toggle(server.name, enabled), pills, showSignedIn, shownUrl, turnOffWaits, testId = "mcp-server", children }: ServerCardProps) {
+export function ServerCard({ server, mcp, signIn, edit, remove, turn = (enabled) => void mcp.toggle(server.name, enabled), pills, showSignedIn, shownUrl, switchText, offLabel = OFF, testId = "mcp-server", children }: ServerCardProps) {
   const signedIn = server.sign_in?.signed_in === true
   const start = () => void signIn.start(server.name)
   const actions: RowAction[] = [
@@ -103,7 +105,7 @@ export function ServerCard({ server, mcp, signIn, edit, remove, turn = (enabled)
   const allPills = (
     <>
       <StatusPill size="sm" label={TRANSPORT_LABELS[server.transport]} />
-      {!server.enabled && <StatusPill size="sm" label={OFF} data-testid="mcp-off" />}
+      {!server.enabled && <StatusPill size="sm" label={offLabel} data-testid="mcp-off" />}
       {server.enabled && <LivePill live={server.live} />}
       {(showSignedIn ?? signedIn) && <StatusPill size="sm" tone="ok" label={SIGNED_IN} data-testid="mcp-signed-in" />}
       {pills}
@@ -124,7 +126,12 @@ export function ServerCard({ server, mcp, signIn, edit, remove, turn = (enabled)
       title={server.name}
       pills={allPills}
       meta={meta}
-      aside={mcp.canWrite && <Switch className="mx-2" checked={server.enabled} disabled={mcp.busy || (server.enabled && turnOffWaits !== undefined)} title={server.enabled ? turnOffWaits : undefined} onCheckedChange={turn} aria-label={switchLabel(server.name)} data-testid="mcp-switch" />}
+      aside={mcp.canWrite && (
+        <label className="mx-2 flex items-center gap-2 text-xs text-muted-foreground">
+          {switchText?.shown}
+          <Switch checked={server.enabled} disabled={mcp.busy} onCheckedChange={turn} aria-label={switchText?.label ?? switchLabel(server.name)} data-testid="mcp-switch" />
+        </label>
+      )}
       menu={actions.length > 0 && <RowMenu label={actionsFor(server.name)} actions={actions} testId="mcp-menu" />}
       data-testid={testId}
       data-server={server.name}

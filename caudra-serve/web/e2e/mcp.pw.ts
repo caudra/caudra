@@ -8,7 +8,7 @@ import { promisify } from "node:util"
 
 import { SELF_NODE } from "../client/src/lib/node"
 import { authPath, mcpPath, serverPath } from "../client/src/mcp-servers/api"
-import { assignedTo, EDIT, HUB_REMOVE_DETAIL, REMOVE, SHARED_IDENTITY, SIGN_OUT, SIGNED_IN, STDIO_RUNS_HERE, timeoutText } from "../client/src/mcp-servers/text"
+import { assignedTo, EDIT, HUB_MCP_WORDS, HUB_REMOVE_DETAIL, NODES_ONLY, REMOVE, SHARED_IDENTITY, SIGN_OUT, SIGNED_IN, STDIO_RUNS_HERE, THIS_HUB_ITSELF, timeoutText, unlendableText } from "../client/src/mcp-servers/text"
 import { loggedSince } from "./actions"
 import { openServerPage } from "./settings"
 
@@ -318,7 +318,7 @@ test("the hub's MCP page adds its own server, turns it off and on, edits it, and
     await expect(main.getByTestId("mcp-notice")).toContainText("Saved wiki.")
     const card = main.locator('[data-testid="hub-mcp-server"][data-server="wiki"]')
     await expect(card.getByTestId("mcp-url-shown")).toHaveText("https://mcp.example.com/mcp")
-    await expect(card.getByTestId("hub-mcp-assigned")).toHaveText(assignedTo([]))
+    await expect(card.getByTestId("hub-mcp-assigned")).toHaveText(assignedTo([THIS_HUB_ITSELF]))
     await expect(card.getByTestId("manage-nodes")).toBeVisible()
 
     await card.getByTestId("mcp-switch").click()
@@ -339,6 +339,80 @@ test("the hub's MCP page adds its own server, turns it off and on, edits it, and
     await page.getByTestId("mcp-remove-confirm").click()
     await expect(main.getByTestId("mcp-notice")).toContainText("Removed wiki.")
     await expect(main.getByTestId("hub-mcp-empty")).toBeVisible()
+  } finally {
+    await rm(file, { force: true })
+  }
+})
+
+/** Adds a server on the hub's MCP page through its form: a remote one at `url`, or a command `program`. */
+async function addHubServer(page: Page, name: string, target: { url: string } | { program: string }) {
+  const main = page.getByRole("main")
+  await main.getByTestId("mcp-add").first().click()
+  const form = main.getByTestId("mcp-form")
+  if ("program" in target) await form.getByTestId("mcp-transport-stdio").click()
+  await form.getByTestId("mcp-name").fill(name)
+  if ("url" in target) await form.getByTestId("mcp-url").fill(target.url)
+  else await form.getByTestId("mcp-program").fill(target.program)
+  await form.getByTestId("mcp-form-save").click()
+  await expect(main.getByTestId("mcp-notice")).toContainText(`Saved ${name}.`)
+}
+
+test("a server turned off for this hub goes to a node through Manage nodes, and a command server offers only this hub", async ({ page }, info) => {
+  const file = await globalMcp()
+  const holders = new Set<string>()
+  const posts: unknown[] = []
+  await page.route((url) => url.pathname === NODES, (route) => route.fulfill({ json: [linkedNode(GPU, "gpu", true), linkedNode(NAS, "nas", false)] }))
+  await page.route((url) => url.pathname === HUB_MCP, async (route) => {
+    const answered = await route.fetch()
+    const read = await answered.json() as { servers: { name: string; nodes: string[] }[] }
+    await route.fulfill({ json: { servers: read.servers.map((server) => (server.name === "wiki" ? { ...server, nodes: [...holders] } : server)) } })
+  })
+  await page.route((url) => url.pathname === HUB_ASSIGNMENTS, (route) => {
+    const request = route.request()
+    const holding = (node: string, label: string) => ({ node, label, managed: true, accounts: [], endpoints: [], mcp: holders.has(node) ? [{ name: "wiki", keyless: true }] : [] })
+    const listing = () => ({ revision: String(REVISION + posts.length), nodes: [holding(GPU, "gpu"), holding(NAS, "nas")] })
+    if (request.method() !== "POST") return route.fulfill({ json: listing() })
+    const body = request.postDataJSON() as { changes: { resource: unknown; add: { node: string }[] }[] }
+    posts.push(body)
+    const results = body.changes.flatMap(({ resource, add }) => add.map(({ node }) => (holders.add(node), { resource, node, outcome: "assigned" })))
+    return route.fulfill({ json: { ...listing(), results } })
+  })
+  try {
+    await signIn(page)
+    const main = await openServerPage(page, "nodes")
+    await page.getByTestId("fleet-page-mcp").click()
+    await addHubServer(page, "wiki", { url: "https://mcp.example.com/mcp" })
+    await addHubServer(page, "local", { program: "local-mcp" })
+    const wiki = main.locator('[data-testid="hub-mcp-server"][data-server="wiki"]')
+    const local = main.locator('[data-testid="hub-mcp-server"][data-server="local"]')
+
+    await wiki.getByTestId("manage-nodes").click()
+    const dialog = page.getByTestId("manage-nodes-dialog")
+    const hubRow = dialog.getByTestId("manage-nodes-hub")
+    await expect(hubRow.getByRole("checkbox")).toBeChecked()
+    await hubRow.getByRole("checkbox").uncheck()
+    await dialog.getByRole("checkbox", { name: "gpu" }).check()
+    await dialog.getByTestId("manage-nodes-review").click()
+    await expect(dialog.getByTestId("manage-nodes-hub-change")).toHaveText(HUB_MCP_WORDS.review.off)
+    await dialog.getByTestId("manage-nodes-save").click()
+    await expect(dialog.getByTestId("manage-nodes-hub-result")).toHaveAttribute("data-outcome", "off")
+    await expect(dialog.getByTestId("manage-nodes-summary")).toHaveText(`1 ${HUB_MCP_WORDS.result.off.toLowerCase()}, 1 assigned`)
+    await dialog.getByTestId("manage-nodes-done").click()
+
+    expect(posts).toEqual([{ changes: [{ resource: { kind: "mcp", name: "wiki", keyless: true }, add: [{ node: GPU }], remove: [] }] }])
+    expect(await readFile(file, "utf8")).toContain("enabled = false")
+    await expect(wiki.getByTestId("mcp-off")).toHaveText(NODES_ONLY)
+    await expect(wiki.getByTestId("mcp-switch")).toHaveAttribute("aria-checked", "false")
+    await expect(wiki.getByTestId("hub-mcp-assigned")).toHaveText(assignedTo(["gpu"]))
+
+    await local.getByTestId("manage-nodes").click()
+    await expect(dialog.getByTestId("manage-nodes-hub").getByRole("checkbox")).toBeEnabled()
+    await expect(dialog.getByTestId("manage-nodes-row")).toHaveCount(0)
+    await expect(dialog.getByTestId("manage-nodes-none")).toContainText(unlendableText("stdio", undefined))
+    await page.keyboard.press("Escape")
+    await wiki.getByTestId("manage-nodes").click()
+    await expect(dialog.getByTestId("manage-nodes-hub")).toBeVisible()
+    await page.screenshot({ path: join(process.env.E2E_ARTIFACTS!, `${info.project.name}-manage-nodes-hub-row.png`), animations: "disabled" })
   } finally {
     await rm(file, { force: true })
   }

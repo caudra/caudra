@@ -1320,6 +1320,15 @@ pub(crate) struct Thresholds {
     pub prefer_below: u8,
 }
 
+fn lend_only(config: &ProvidersConfig, account: &VaultAccount) -> bool {
+    config.get(&account.provider).is_some_and(|definition| {
+        definition
+            .accounts
+            .iter()
+            .any(|entry| entry.lend_only && entry.name == account.account.as_str())
+    })
+}
+
 fn thresholds(config: &ProvidersConfig, provider: &str) -> Thresholds {
     let switching = config
         .get(provider)
@@ -1342,6 +1351,8 @@ pub(crate) struct FleetAccount {
     pub leasable: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unlendable: Option<String>,
+    /// The hub's own sessions never use it.
+    pub lend_only: bool,
     pub nodes: Vec<String>,
     pub readings: Vec<NodeReading>,
     /// What the hub itself last read of a subscription's quota.
@@ -1387,6 +1398,7 @@ async fn fleet(State(state): State<Arc<AppState>>) -> Response {
                 let key = Assignment::of(&account);
                 let unlendable = unlendable(&account, &exports);
                 FleetAccount {
+                    lend_only: lend_only(&config, &account),
                     nodes: assigned
                         .iter()
                         .filter(|(_, held)| held.contains(&key))

@@ -25,6 +25,7 @@ const STATUS_SIGNED_OUT: &str = "\x1b[31m✗\x1b[0m";
 const PINNED_MARKER: &str = "●";
 const UNPINNED_MARKER: &str = " ";
 const DETAIL_SEPARATOR: &str = " · ";
+const LEND_ONLY: &str = "lend only";
 const MILLIS_PER_MINUTE: u64 = 60_000;
 const MINUTES_PER_HOUR: u64 = 60;
 const FULL_PERCENT: f32 = 100.0;
@@ -152,6 +153,9 @@ fn account_detail(slug: &str, account: &AccountStatus, now_ms: u64) -> String {
     details.extend(plan.clone());
     if account.fallback {
         details.push("fallback".to_owned());
+    }
+    if account.lend_only {
+        details.push(LEND_ONLY.to_owned());
     }
     details.extend(account.windows.iter().map(|window| {
         let left = (FULL_PERCENT - window.used_percent)
@@ -489,6 +493,7 @@ mod tests {
             kind,
             billing: Billing::from_oauth(kind == AccountKind::Subscription),
             fallback: false,
+            lend_only: false,
             configured: false,
             identity: AccountIdentity::default(),
             masked_key: None,
@@ -605,6 +610,7 @@ mod tests {
     #[test_case(subscription_with_quota(), "subscription · me@example.com · Max · 5h 41% left · weekly 82% left" ; "a_subscription_shows_who_and_its_windows")]
     #[test_case(blocked_key(), "key sk-…a1b2 · fallback · blocked for 2h01m" ; "a_blocked_key_says_for_how_long")]
     #[test_case(env_key(), "via ANTHROPIC_API_KEY · spent" ; "a_spent_env_key")]
+    #[test_case(AccountStatus { lend_only: true, ..account(WORK, AccountKind::Subscription) }, "subscription · lend only" ; "a_lend_only_account_says_so")]
     #[test_case(account(WORK, AccountKind::SignedOut), "signed out (run: caudra auth login anthropic --name work)" ; "a_signed_out_entry_says_how_to_sign_in")]
     fn each_account_says_where_it_stands(account: AccountStatus, expected: &str) {
         assert_eq!(account_detail(SLUG, &account, NOW_MS), expected);

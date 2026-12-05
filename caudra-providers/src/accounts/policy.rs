@@ -44,6 +44,8 @@ pub enum Unusable {
     SignedOut,
     AuthFailed,
     ModelUnsupported,
+    /// Kept for the nodes a hub lends it to.
+    LendOnly,
 }
 
 /// One account of the pool as the router knows it right now.
@@ -351,6 +353,7 @@ impl<'a> Pool<'a> {
         match candidate.unusable {
             Some(Unusable::ModelUnsupported) => return SwitchReason::ModelUnsupported,
             Some(Unusable::SignedOut | Unusable::AuthFailed) => return SwitchReason::AuthFailed,
+            Some(Unusable::LendOnly) => return SwitchReason::Selected,
             None if is_blocked(candidate, self.input.now_ms) => {
                 return SwitchReason::RateLimited {
                     until_ms: candidate.blocked_until,
@@ -751,6 +754,10 @@ mod tests {
     #[test_case(vec![sub(PRIMARY).blocked(), sub(SECONDARY)], Lineage::Warm { current: PRIMARY }, chose(1, Some(SwitchReason::RateLimited { until_ms: Some(BLOCKED_UNTIL) })) ; "warm_leaves_a_blocked_account")]
     #[test_case(vec![sub(PRIMARY).unusable(Unusable::SignedOut), sub(SECONDARY)], Lineage::Warm { current: PRIMARY }, chose(1, Some(SwitchReason::AuthFailed)) ; "warm_leaves_a_signed_out_account")]
     #[test_case(vec![sub(PRIMARY).unusable(Unusable::ModelUnsupported), sub(SECONDARY)], Lineage::Warm { current: PRIMARY }, chose(1, Some(SwitchReason::ModelUnsupported)) ; "warm_leaves_an_unsupported_model")]
+    #[test_case(vec![sub(PRIMARY).unusable(Unusable::LendOnly), sub(SECONDARY)], Lineage::Warm { current: PRIMARY }, chose(1, Some(SwitchReason::Selected)) ; "warm_leaves_a_lend_only_account")]
+    #[test_case(vec![sub(PRIMARY).unusable(Unusable::LendOnly), sub(SECONDARY)], Lineage::New { parent: None }, chose(1, None) ; "new_lineage_skips_a_lend_only_primary")]
+    #[test_case(vec![sub(PRIMARY).with(five_hour(97.0)), sub(SECONDARY).unusable(Unusable::LendOnly)], Lineage::Warm { current: PRIMARY }, waits(0, None) ; "a_spent_account_never_fails_over_to_a_lend_only_one")]
+    #[test_case(vec![sub(PRIMARY).unusable(Unusable::LendOnly), sub(SECONDARY).unusable(Unusable::LendOnly)], Lineage::New { parent: None }, Decision::NoAccount { reason: NoAccountReason::NothingUsable } ; "every_account_lend_only")]
     #[test_case(vec![sub(PRIMARY), sub(SECONDARY)], Lineage::Warm { current: MISSING }, chose(0, Some(SwitchReason::AuthFailed)) ; "warm_leaves_a_removed_account")]
     #[test_case(vec![sub(PRIMARY).with(five_hour(97.0)), sub(SECONDARY).with(five_hour(85.0)), sub(SPARE)], Lineage::Warm { current: PRIMARY }, chose(1, spent(97)) ; "warm_takes_the_first_open_account")]
     #[test_case(vec![sub(PRIMARY).with(refilled(99.0)), sub(SECONDARY)], Lineage::Warm { current: SECONDARY }, chose(1, None) ; "warm_stays_off_the_primary_after_its_reset")]
@@ -852,6 +859,26 @@ mod tests {
         assert_eq!(next.map(|(_, exhausted)| exhausted), Some(true));
     }
 
+    #[test_case(Strategy::Drain ; "drain")]
+    #[test_case(Strategy::Ordered ; "ordered")]
+    #[test_case(Strategy::Paced ; "paced")]
+    fn next_up_never_names_a_lend_only_account(strategy: Strategy) {
+        let accounts = [
+            sub(PRIMARY).unusable(Unusable::LendOnly),
+            sub(SECONDARY).with(weekly_in(70.0, 2)),
+        ];
+        let candidates: Vec<Candidate> = accounts.iter().map(Account::candidate).collect();
+
+        let next = next_up(&input(
+            &candidates,
+            Selection::Auto,
+            strategy,
+            Lineage::New { parent: None },
+        ));
+
+        assert_eq!(next, Some((1, false)));
+    }
+
     #[test_case(sub(PRIMARY).with(weekly_in(99.0, 2)), Lineage::Warm { current: PRIMARY }, chose(0, None) ; "warm_stays_at_one_percent")]
     #[test_case(sub(PRIMARY).with(weekly_in(99.0, 2)), Lineage::Cold { current: PRIMARY }, chose(0, None) ; "cold_stays_at_one_percent")]
     #[test_case(sub(PRIMARY).with(weekly_in(100.0, 2)), Lineage::Warm { current: PRIMARY }, chose(0, None) ; "warm_stays_until_refused")]
@@ -873,6 +900,7 @@ mod tests {
     #[test_case(vec![sub(PRIMARY).with(five_hour(97.0)), metered(METERED)], METERED, Lineage::Warm { current: PRIMARY }, chose(1, Some(SwitchReason::Selected)) ; "pinned_metered_ignores_fallback")]
     #[test_case(vec![sub(PRIMARY)], MISSING, Lineage::Warm { current: PRIMARY }, Decision::NoAccount { reason: NoAccountReason::PinnedMissing } ; "pinned_account_missing")]
     #[test_case(vec![sub(PRIMARY), sub(SECONDARY).unusable(Unusable::SignedOut)], SECONDARY, Lineage::Warm { current: PRIMARY }, Decision::NoAccount { reason: NoAccountReason::PinnedUnusable(Unusable::SignedOut) } ; "pinned_account_signed_out")]
+    #[test_case(vec![sub(PRIMARY), sub(SECONDARY).unusable(Unusable::LendOnly)], SECONDARY, Lineage::New { parent: None }, Decision::NoAccount { reason: NoAccountReason::PinnedUnusable(Unusable::LendOnly) } ; "pinned_account_lend_only")]
     fn pinned_decides(
         accounts: Vec<Account>,
         pinned: &'static str,
@@ -893,6 +921,7 @@ mod tests {
     #[test_case(vec![sub(PRIMARY).with(five_hour(97.0)), sub(SECONDARY).with(five_hour(85.0)), sub(SPARE).with(five_hour(99.0)), metered(METERED), sub(RETIRED).unusable(Unusable::SignedOut)], Strategy::Ordered, vec![3, 1, 2] ; "ordered_by_tier_then_priority")]
     #[test_case(vec![sub(PRIMARY).with(five_hour(97.0)), sub(SECONDARY).with(paced(10.0, 4)), sub(SPARE).with(paced(30.0, 1)), metered(METERED)], Strategy::Paced, vec![2, 1, 3] ; "paced_by_tier_then_slack")]
     #[test_case(vec![sub(PRIMARY).with(five_hour(97.0)), sub(SECONDARY).with(weekly_in(10.0, 6)), sub(SPARE).with(weekly_in(30.0, 2)), metered(METERED)], Strategy::Drain, vec![2, 1, 3] ; "drain_by_tier_then_reset")]
+    #[test_case(vec![sub(PRIMARY).with(five_hour(97.0)), sub(SECONDARY).unusable(Unusable::LendOnly), sub(SPARE)], Strategy::Ordered, vec![2] ; "a_lend_only_account_is_never_offered")]
     fn alternatives_rank_the_rest(
         accounts: Vec<Account>,
         strategy: Strategy,

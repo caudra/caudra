@@ -88,6 +88,8 @@ const fleetAccountSchema = z.object({
   kind: kindSchema,
   leasable: z.boolean(),
   unlendable: z.string().optional(),
+  /** The hub's own sessions never use it. Absent on a hub older than lend-only accounts. */
+  lend_only: z.boolean().optional(),
   nodes: z.array(z.string()),
   readings: z.array(readingSchema),
   hub_reading: hubReadingSchema.optional(),

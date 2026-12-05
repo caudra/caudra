@@ -48,6 +48,11 @@ const accountSchema = z.object({
   fallback: z.boolean(),
   /** A saved key, whose `fallback` a change may turn on or off. */
   takes_fallback: z.boolean().optional(),
+  /** The machine's own sessions never use it, though a hub lends it to its nodes. A change may set it on a
+   * `takes_lend_only` account and clear it on any `orderable` one. Absent on a node older than lend-only accounts. */
+  lend_only: z.boolean().optional(),
+  /** Saved by `caudra auth login`, so a change may make it lend only. */
+  takes_lend_only: z.boolean().optional(),
   plan: z.string().nullable(),
   /** Percent left in the tightest window that counts, when one is known. */
   left_percent: z.number().nullable(),
@@ -118,6 +123,7 @@ export interface PoolPatch {
   /** Every account whose place can change, first to last. */
   order?: string[]
   fallback?: Record<string, boolean>
+  lend_only?: Record<string, boolean>
 }
 
 export interface AccountsWriter {

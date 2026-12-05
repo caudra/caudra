@@ -414,10 +414,11 @@ A URL can read `{env:NAME}` or `{file:PATH}` too. The hub reads it again about e
 The hub keeps these servers to itself, and its **MCP servers** page says why:
 
 - A stdio server. Its command runs only on the machine whose `mcp.toml` holds it. Add it on each node's **MCP** tab instead.
-- A server turned off in the hub's `mcp.toml`. Its nodes drop it and get it back when you turn it on again.
 - A server whose URL reads `{env:NAME}` or `{file:PATH}` that the hub cannot read now.
 - A server that sends headers and signs in with OAuth too.
 - A server with a header that the MCP transport sets itself, such as `Host` or `Content-Length`, a header value that HTTP cannot carry, or headers too long for one link message.
+
+`enabled` in the hub's `mcp.toml` says only whether the hub's own sessions run a server. The hub lends a server that is off to every node it is assigned to, and signs in to it and renews that sign-in as for one that is on. To use a server only on nodes, turn it off for the hub and assign it to the nodes. In **Manage nodes…**, clear **This hub** and check the nodes.
 
 A server counts as signing in with OAuth when it has a static `oauth` client or the hub holds a sign-in for it. A server that registers its own client counts as one with no sign-in until the hub signs in to it, so sign in on the hub before you lend it.
 

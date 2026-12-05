@@ -3,7 +3,7 @@ use std::fmt::Write;
 use caudra_config::example;
 use caudra_config::files;
 use caudra_config::images::{IMAGE_BACKENDS, ImageCredential};
-use caudra_config::providers::{BUILTIN_IGNORED_FIELDS, BUILTIN_MODEL_FIELDS};
+use caudra_config::providers::{BUILTIN_IGNORED_FIELDS, BUILTIN_MODEL_FIELDS, PROVIDERS_FORMAT};
 use caudra_providers::copilot_auth::ENTERPRISE_HOST_ENV;
 use caudra_providers::decision_pricing;
 use caudra_providers::images::ImagePricing;
@@ -280,6 +280,7 @@ Env `<SLUG>_BASE_URL` still wins over both the plan and a `base_url` in this fil
     let builtin_ignored = join_and(&BUILTIN_IGNORED_FIELDS.map(|name| format!("`{name}`")));
     let builtin_model = join_and(&BUILTIN_MODEL_FIELDS.map(|name| format!("`{name}`")));
     let reference = footer(&files::PROVIDERS);
+    let version = PROVIDERS_FORMAT.latest;
 
     format!(
         r#"## providers.toml
@@ -322,7 +323,7 @@ supports_thinking = true
 supports_vision = false
 ```
 
-The file starts with `version = 1`. A file without it counts as version 1, and Caudra adds the key when it saves or upgrades the file. A newer version stops Caudra with an error rather than being misread. Because `version` belongs to the file, a custom provider cannot use it as a name. See [Config file versions](/docs/configuration/#config-file-versions).
+The file starts with `version = {version}`. A file without it counts as version 1, and Caudra adds the key when it saves or upgrades the file. A newer version stops Caudra with an error rather than being misread. Because `version` belongs to the file, a custom provider cannot use it as a name. See [Config file versions](/docs/configuration/#config-file-versions).
 
 {reference}
 

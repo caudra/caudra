@@ -2580,6 +2580,7 @@ mod tests {
                     name: (*name).into(),
                     api_key_env: None,
                     fallback: false,
+                    lend_only: false,
                 })
                 .collect(),
             ..ProviderDef::default()
