@@ -351,8 +351,22 @@ impl CacheWarmLedger {
         model: &str,
         boundary: Boundary,
     ) -> Result<Option<f64>, SessionError> {
+        self.database.warming_hit_rate(provider, model, boundary)
+    }
+
+    pub fn summary(&self, session_id: Option<&str>) -> Result<WarmingSummary, SessionError> {
+        self.database.warming_summary(session_id, None, None, None)
+    }
+}
+
+impl SessionDatabase {
+    fn warming_hit_rate(
+        &self,
+        provider: &str,
+        model: &str,
+        boundary: Boundary,
+    ) -> Result<Option<f64>, SessionError> {
         let row: Option<(i64, i64)> = self
-            .database
             .connection()
             .query_row(
                 "SELECT pairs, hits FROM cache_hit_baseline \
@@ -369,27 +383,22 @@ impl CacheWarmLedger {
         Ok((pairs >= MIN_BASELINE_PAIRS).then(|| hits as f64 / pairs as f64))
     }
 
-    /// Totals per kind and mode, for one session or for every episode.
-    pub fn summary(&self, session_id: Option<&str>) -> Result<WarmingSummary, SessionError> {
-        self.summary_in(session_id, None, None, None)
-    }
-
     /// Bounds are epoch seconds; episodes are stored in milliseconds.
-    pub fn summary_in(
+    pub(crate) fn warming_summary(
         &self,
         session_id: Option<&str>,
         from: Option<i64>,
         to: Option<i64>,
         cwd: Option<&str>,
     ) -> Result<WarmingSummary, SessionError> {
-        if from.is_some_and(|s| s > i64::MAX / MILLIS_PER_SECOND) {
+        if from.is_some_and(|seconds| seconds > i64::MAX / MILLIS_PER_SECOND) {
             return Ok(WarmingSummary::new());
         }
-        let lower = from.map(|s| s.saturating_mul(MILLIS_PER_SECOND));
+        let lower = from.map(|seconds| seconds.saturating_mul(MILLIS_PER_SECOND));
         let upper = to
-            .filter(|s| *s <= i64::MAX / MILLIS_PER_SECOND)
-            .map(|s| s.saturating_mul(MILLIS_PER_SECOND));
-        let mut statement = self.database.connection().prepare(
+            .filter(|seconds| *seconds <= i64::MAX / MILLIS_PER_SECOND)
+            .map(|seconds| seconds.saturating_mul(MILLIS_PER_SECOND));
+        let mut statement = self.connection().prepare(
             "SELECT kind, mode, outcome, provider, model, boundary, count(*), sum(warms), \
              sum(warm_cost), sum(saved_cost) FROM cache_warm_episodes \
              WHERE (?1 IS NULL OR session_id = ?1) AND (?2 IS NULL OR started_at >= ?2) \
@@ -423,7 +432,7 @@ impl CacheWarmLedger {
             match (kind, boundary) {
                 (EpisodeKind::Real, _) => totals.saved_cost += saved,
                 (EpisodeKind::Shadow, Some(boundary)) if outcome == EpisodeOutcome::Saved => {
-                    match self.hit_rate(&provider, &model, boundary)? {
+                    match self.warming_hit_rate(&provider, &model, boundary)? {
                         Some(rate) => totals.saved_cost += saved * rate,
                         None => totals.uncalibrated_cost += saved,
                     }
@@ -487,7 +496,9 @@ mod tests {
         }
         assert_eq!(
             totals(
-                &ledger.summary_in(None, Some(1), Some(2), cwd)?,
+                &ledger
+                    .database
+                    .warming_summary(None, Some(1), Some(2), cwd)?,
                 EpisodeKind::Real
             )
             .episodes,

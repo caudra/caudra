@@ -5,13 +5,13 @@ use axum::extract::{Path, Query, State};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
-use caudra_storage::StateDir;
-use caudra_storage::cache_warming::{CacheWarmLedger, EpisodeKind, WarmingSummary, WarmingTotals};
+use caudra_storage::cache_warming::{EpisodeKind, WarmingSummary, WarmingTotals};
 use caudra_storage::id::SessionId;
 use caudra_storage::sessions::{SessionDatabase, SessionError};
 use caudra_storage::usage_ledger::{
-    SessionRow, SessionUsage, Split, Step, UsageFilters, UsageLedger, UsageQuery, UsageReport,
+    SessionRow, SessionUsage, Split, Step, UsageFilters, UsageQuery, UsageReport, UsageReportError,
 };
+use caudra_storage::{StateClass, StorageError};
 use http::StatusCode;
 use jiff::{Timestamp, tz::TimeZone};
 use serde::{Deserialize, Serialize};
@@ -142,10 +142,11 @@ fn end(from: Option<i64>, to: Option<i64>) -> Result<i64, UsageError> {
 
 fn qualified(value: Option<&str>, field: &str) -> Result<Option<(String, String)>, UsageError> {
     value
-        .map(|s| {
-            s.split_once('/')
-                .filter(|(p, n)| !p.is_empty() && !n.is_empty())
-                .map(|(p, n)| (p.to_owned(), n.to_owned()))
+        .map(|value| {
+            value
+                .split_once('/')
+                .filter(|(provider, name)| !provider.is_empty() && !name.is_empty())
+                .map(|(provider, name)| (provider.to_owned(), name.to_owned()))
                 .ok_or_else(|| {
                     UsageError::Query(format!("{field} must have the form provider/name"))
                 })
@@ -155,15 +156,24 @@ fn qualified(value: Option<&str>, field: &str) -> Result<Option<(String, String)
 
 fn params<T>(query: Result<Query<T>, QueryRejection>) -> Result<T, UsageError> {
     query
-        .map(|Query(q)| q)
+        .map(|Query(params)| params)
         .map_err(|error| UsageError::Query(error.body_text()))
 }
 
 async fn read<T: Serialize>(
     state: Arc<NodeState>,
-    load: impl FnOnce(&StateDir) -> Result<T, UsageError> + Send + 'static,
+    class: StateClass,
+    load: impl FnOnce(Option<&SessionDatabase>) -> Result<T, UsageError> + Send + 'static,
 ) -> Result<Response, UsageError> {
-    task::spawn_blocking(move || Ok(Json(load(&state.state_dir)?).into_response())).await?
+    task::spawn_blocking(move || {
+        let database = match SessionDatabase::open_read_only(&state.state_dir.for_class(class)) {
+            Ok(database) => Some(database),
+            Err(SessionError::Storage(StorageError::NotFound(_))) => None,
+            Err(error) => return Err(error.into()),
+        };
+        Ok(Json(load(database.as_ref())?).into_response())
+    })
+    .await?
 }
 
 fn warming(summary: WarmingSummary) -> Vec<Warming> {
@@ -177,31 +187,32 @@ async fn report(
     State(state): State<Arc<NodeState>>,
     query: Result<Query<ReportParams>, QueryRejection>,
 ) -> Result<Response, UsageError> {
-    let p = params(query)?;
-    let to = end(p.from, p.to)?;
+    let params = params(query)?;
+    let to = end(params.from, params.to)?;
     let query = UsageQuery {
-        from: p.from,
+        from: params.from,
         to,
         filters: UsageFilters {
-            provider: p.provider,
-            cwd: p.project,
-            purpose: p.purpose,
-            model: qualified(p.model.as_deref(), "model")?,
-            credential: qualified(p.credential.as_deref(), "credential")?,
+            provider: params.provider,
+            cwd: params.project,
+            purpose: params.purpose,
+            model: qualified(params.model.as_deref(), "model")?,
+            credential: qualified(params.credential.as_deref(), "credential")?,
         },
     };
-    read(state, move |dir| {
-        let tz =
-            p.tz.as_deref()
-                .and_then(|name| TimeZone::get(name).ok())
-                .unwrap_or(TimeZone::UTC);
-        let usage = UsageLedger::open(dir)?.report(&query, &tz, p.step, p.split)?;
-        let summary = CacheWarmLedger::open(dir)?.summary_in(
-            None,
-            query.from,
-            Some(to),
-            query.filters.cwd.as_deref(),
-        )?;
+    read(state, StateClass::Persistent, move |database| {
+        let tz = params
+            .tz
+            .as_deref()
+            .and_then(|name| TimeZone::get(name).ok())
+            .unwrap_or(TimeZone::UTC);
+        let (usage, summary) = UsageReport::read(database, &query, &tz, params.step, params.split)
+            .map_err(|error| match error {
+                UsageReportError::Storage(storage) => UsageError::Storage(storage),
+                UsageReportError::TooManyPoints | UsageReportError::InvalidRange(_) => {
+                    UsageError::Query(error.to_string())
+                }
+            })?;
         Ok(Report {
             version: USAGE_VERSION,
             tz: tz.iana_name().unwrap_or(UTC).to_owned(),
@@ -218,23 +229,26 @@ async fn sessions(
     State(state): State<Arc<NodeState>>,
     query: Result<Query<SessionParams>, QueryRejection>,
 ) -> Result<Response, UsageError> {
-    let p = params(query)?;
-    let to = end(p.from, p.to)?;
-    let limit = p.limit.unwrap_or(DEFAULT_LIMIT);
+    let params = params(query)?;
+    let to = end(params.from, params.to)?;
+    let limit = params.limit.unwrap_or(DEFAULT_LIMIT);
     if !(1..=MAX_LIMIT).contains(&limit) {
         return Err(UsageError::Query(format!(
             "limit must be between 1 and {MAX_LIMIT}"
         )));
     }
-    read(state, move |dir| {
+    read(state, StateClass::Volatile, move |database| {
         Ok(Sessions {
             version: USAGE_VERSION,
-            sessions: SessionDatabase::open_state(dir)?.session_usage_ranking(
-                p.from,
-                to,
-                p.project.as_deref(),
-                limit,
-            )?,
+            sessions: match database {
+                Some(database) => database.session_usage_ranking(
+                    params.from,
+                    to,
+                    params.project.as_deref(),
+                    limit,
+                )?,
+                None => Vec::new(),
+            },
         })
     })
     .await
@@ -245,11 +259,11 @@ async fn session(
     Path(id): Path<String>,
 ) -> Result<Response, UsageError> {
     let id: SessionId = id.parse().map_err(|_| UsageError::UnknownSession)?;
-    read(state, move |dir| {
-        let usage = SessionDatabase::open_state(dir)?
+    read(state, StateClass::Volatile, move |database| {
+        let (usage, summary) = database
+            .ok_or(UsageError::UnknownSession)?
             .session_usage(id)?
             .ok_or(UsageError::UnknownSession)?;
-        let summary = CacheWarmLedger::open(dir)?.summary(Some(&id.to_string()))?;
         Ok(Detail {
             version: USAGE_VERSION,
             usage,
@@ -266,8 +280,10 @@ mod tests {
         EpisodeKind, EpisodeOutcome, WarmingSummary, WarmingTotals,
     };
     use caudra_storage::id::SessionId;
-    use caudra_storage::sessions::StoredTokenUsage;
-    use caudra_storage::usage_ledger::{LedgerPurpose, TurnUsage, UsageLedger};
+    use caudra_storage::sessions::{SESSIONS_DB_FILE, StoredTokenUsage};
+    use caudra_storage::usage_ledger::{
+        BUCKET_SECONDS, LedgerPurpose, MAX_SERIES_POINTS, TurnUsage, UsageLedger,
+    };
     use http::{Method, StatusCode};
     use serde_json::{Value, json};
     use std::error::Error;
@@ -341,6 +357,48 @@ mod tests {
         Ok(())
     }
 
+    #[test_case(USAGE_PATH ; "report")]
+    #[test_case(SESSIONS_PATH ; "sessions")]
+    fn first_poll_does_not_create_the_database(path: &str) -> Result<(), Box<dyn Error>> {
+        let server = TestServer::start();
+        let database_file = server.state_dir.path().join(SESSIONS_DB_FILE);
+        assert!(!database_file.try_exists()?);
+        let response = get(&server, path);
+        assert_eq!(response.status, StatusCode::OK, "{}", response.body);
+        let body: Value = serde_json::from_str(&response.body)?;
+        if path == USAGE_PATH {
+            assert_eq!(body["series"]["points"], json!([]));
+            assert_eq!(body["warming"], json!([]));
+        } else {
+            assert_eq!(body["sessions"], json!([]));
+        }
+        assert!(!database_file.try_exists()?);
+        Ok(())
+    }
+
+    #[test_case("&from=0", 0, StatusCode::OK ; "exact_limit")]
+    #[test_case("&from=0", 1, StatusCode::BAD_REQUEST ; "explicit_range_over_limit")]
+    #[test_case("", 1, StatusCode::BAD_REQUEST ; "implicit_range_over_limit")]
+    #[test_case("&provider=missing", 1, StatusCode::OK ; "no_matching_history")]
+    fn hourly_range_limit_uses_matching_history(
+        query: &str,
+        extra_second: i64,
+        expected: StatusCode,
+    ) -> Result<(), Box<dyn Error>> {
+        let server = TestServer::start();
+        UsageLedger::open(&server.state_dir)?.record_at(&covered_turn(), 0)?;
+        let end = MAX_SERIES_POINTS * BUCKET_SECONDS as i64 + extra_second;
+        let response = get(&server, &format!("{USAGE_PATH}?step=hour&to={end}{query}"));
+        assert_eq!(response.status, expected, "{}", response.body);
+        if expected == StatusCode::BAD_REQUEST {
+            assert_eq!(
+                serde_json::from_str::<Value>(&response.body)?["kind"],
+                BAD_QUERY
+            );
+        }
+        Ok(())
+    }
+
     #[test_case(BERLIN, BERLIN ; "requested_zone")]
     #[test_case("Nowhere/Unknown",UTC ; "unknown_zone")]
     fn usage_report_returns_recorded_spend(
@@ -348,20 +406,7 @@ mod tests {
         expected_zone: &str,
     ) -> Result<(), Box<dyn Error>> {
         let server = TestServer::start();
-        let turn = TurnUsage {
-            provider: PROVIDER.into(),
-            credential: String::new(),
-            model: MODEL.into(),
-            cwd: PROJECT.into(),
-            purpose: LedgerPurpose::Chat,
-            input: INPUT,
-            output: OUTPUT,
-            cache_creation: 0,
-            cache_read: 0,
-            cost: Some(COVERED),
-            subscription: true,
-        };
-        UsageLedger::open(&server.state_dir)?.record_at(&turn, 0)?;
+        UsageLedger::open(&server.state_dir)?.record_at(&covered_turn(), 0)?;
         let label = format!("{PROVIDER}/{MODEL}");
         let response = get(
             &server,
@@ -386,6 +431,22 @@ mod tests {
             json!({"cost":0.0,"subscription_cost":COVERED,"tokens":INPUT+OUTPUT,"turns":1})
         );
         Ok(())
+    }
+
+    fn covered_turn() -> TurnUsage {
+        TurnUsage {
+            provider: PROVIDER.into(),
+            credential: String::new(),
+            model: MODEL.into(),
+            cwd: PROJECT.into(),
+            purpose: LedgerPurpose::Chat,
+            input: INPUT,
+            output: OUTPUT,
+            cache_creation: 0,
+            cache_read: 0,
+            cost: Some(COVERED),
+            subscription: true,
+        }
     }
 
     #[test_case(true ; "ranked_session")]
