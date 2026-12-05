@@ -44,6 +44,7 @@ use unicode_width::UnicodeWidthStr;
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::iter;
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -76,7 +77,7 @@ use scm::graph::Range;
 use scm::hunk::ChangeDiff;
 use scm::media::MediaJob;
 use scm::remote::{RemoteOp, RemoteOps};
-use scm::repo::{BlobSides, Change, Commit, CommitPath, HunkEdit};
+use scm::repo::{BlobSides, Change, Commit, CommitPath, HunkEdit, ScmError};
 use scm::syntax_diffs::SyntaxDiffs;
 use scm::{Conflicting, MIN_SECTION_ROWS, Opening, Scm, Section, Write, Written};
 use scroll::{Scrollbar, ScrollbarMouse};
@@ -1370,6 +1371,8 @@ impl Workbench {
                 relative,
                 result,
             } => self.land_resolution(&tab, &relative, result),
+            Written::Staged(result) => self.land_staged(result),
+            Written::Discarded { paths, result } => self.land_discard(&paths, result),
         }
         true
     }
@@ -4258,11 +4261,16 @@ impl Workbench {
             self.run_remote_mutation(mutation);
             return;
         }
-        if let Err(error) = self.scm.stage() {
-            self.flash = Some(error.to_string());
-            return;
+        if let Some(write) = self.scm.stage() {
+            self.ask_write(write);
         }
-        self.apply_marks();
+    }
+
+    /// Says why a stage or an unstage failed. One that went through shows once its status lands.
+    fn land_staged(&mut self, result: Result<(), ScmError>) {
+        if let Err(error) = result {
+            self.flash = Some(error.to_string());
+        }
     }
 
     /// Says why the folder or section under the cursor is not acted on whole,
@@ -4306,49 +4314,48 @@ impl Workbench {
     }
 
     fn discard_change(&mut self) {
-        if self.remote_scm.is_some() {
-            let relative = match self.scm.discard() {
-                Ok(scm::Discard::Nothing) => return,
-                Ok(scm::Discard::Armed(relative)) => {
-                    self.flash = Some(format!(
-                        "Discard changes to {relative}? Press {} or click {} to confirm.",
-                        keys::DISCARD.label,
-                        view::REVERT_MARK,
-                    ));
-                    return;
-                }
-                Ok(scm::Discard::Done(relative)) => relative,
-                Err(error) => {
-                    self.flash = Some(error.to_string());
-                    return;
-                }
-            };
-            let Ok(path) = WorkspacePath::new(relative) else {
-                return;
-            };
-            if self
-                .scm
-                .discardable_workspace_paths(&self.scm.scope())
-                .is_ok_and(|paths| paths.contains(&path))
-            {
-                self.run_remote_mutation(ScmMutation::Discard { paths: vec![path] });
-            } else {
-                self.flash = Some("Untracked files cannot be discarded remotely".to_owned());
-            }
-            return;
-        }
-        match self.scm.discard() {
-            Ok(scm::Discard::Nothing) => {}
-            Ok(scm::Discard::Armed(relative)) => {
+        let (relative, moved_from) = match self.scm.discard() {
+            scm::Discard::Nothing => return,
+            scm::Discard::Armed(relative) => {
                 self.flash = Some(format!(
                     "Discard changes to {relative}? Press {} or click {} to confirm.",
                     keys::DISCARD.label,
                     view::REVERT_MARK,
                 ));
+                return;
             }
-            Ok(scm::Discard::Done(relative)) => {
-                self.reload_tabs_for(&relative);
-                self.apply_marks();
+            scm::Discard::Done {
+                relative,
+                moved_from,
+            } => (relative, moved_from),
+        };
+        if self.remote_scm.is_none() {
+            self.ask_write(Write::Discard {
+                paths: iter::once(relative).chain(moved_from).collect(),
+            });
+            return;
+        }
+        let Ok(path) = WorkspacePath::new(relative) else {
+            return;
+        };
+        if self
+            .scm
+            .discardable_workspace_paths(&self.scm.scope())
+            .is_ok_and(|paths| paths.contains(&path))
+        {
+            self.run_remote_mutation(ScmMutation::Discard { paths: vec![path] });
+        } else {
+            self.flash = Some("Untracked files cannot be discarded remotely".to_owned());
+        }
+    }
+
+    /// Follows up a discard of `paths` once it is done: the tabs showing them read again.
+    fn land_discard(&mut self, paths: &[String], result: Result<(), ScmError>) {
+        match result {
+            Ok(()) => {
+                for relative in paths {
+                    self.reload_tabs_for(relative);
+                }
             }
             Err(error) => self.flash = Some(error.to_string()),
         }
@@ -5068,15 +5075,7 @@ impl Workbench {
             }
             return;
         }
-        match self.scm.discard_paths(&paths) {
-            Ok(()) => {
-                for relative in &paths {
-                    self.reload_tabs_for(relative);
-                }
-                self.apply_marks();
-            }
-            Err(error) => self.flash = Some(error.to_string()),
-        }
+        self.ask_write(Write::Discard { paths });
     }
 
     /// Puts the tree back on screen. A revealed row is no reveal at all while
@@ -5505,9 +5504,9 @@ mod tests {
         MAX_SIDEBAR_WIDTH, MIN_EDITOR_WIDTH, MIN_SECTION_ROWS, MIN_SIDEBAR_WIDTH, MediaSummary,
         MenuAction, NEW_FILE_PROMPT, NO_RENDERED_VIEW, NOT_IN_WORKTREE, PARTIAL_STATUS,
         PaintedMarkdown, RENAMED_TO, RENDERED_READ_ONLY, RemoteOp, RemoteOps, SCROLL_COLUMNS,
-        SCROLL_LINES, ScmLayout, Section, SectionRect, SidebarView, SyntaxDiffs, Tab, TabLabel,
-        Target, Toggle, Workbench, WorkbenchAction, WorkbenchPath, WorkbenchStyles, keys, layout,
-        layout_sections, remote_change_sides, scm,
+        SCROLL_LINES, STILL_WRITING, ScmLayout, Section, SectionRect, SidebarView, SyntaxDiffs,
+        Tab, TabLabel, Target, Toggle, WRITING, Workbench, WorkbenchAction, WorkbenchPath,
+        WorkbenchStyles, keys, layout, layout_sections, remote_change_sides, scm,
     };
     use crate::chrome::ELLIPSIS;
     use crate::editor::{DiffKind, DiffStatus, VisualRow, buffer::Buffer, render};
@@ -5521,7 +5520,7 @@ mod tests {
     use crate::scm::backend::{DiffResult, Snapshot};
     use crate::scm::reads::ScmReads;
     use crate::scm::remote::STILL_RUNNING;
-    use crate::scm::repo::{Change, Commit, Repo};
+    use crate::scm::repo::{Change, Commit, Repo, ScmError};
     use crate::scroll::SCROLLBAR_THUMB;
     use crate::search;
     use crate::view::{
@@ -5784,6 +5783,12 @@ mod tests {
     /// What [`repository`] commits, and so what a discard has to bring back.
     const INDEXED_TEXT: &str = "one\ntwo\nthree\n";
     const REWRITTEN_TEXT: &str = "ruined\n";
+    const WROTE_ON_THE_UI_THREAD: &str = "a stage, unstage or discard must wait for its write lane";
+    const WRITE_NOT_BUSY: &str = "a write under way must say so and do nothing for the same key";
+    const WRITE_FAILURE_UNSAID: &str = "a stage, unstage or discard that failed must say why";
+    const EMPTY_SCOPE_WROTE: &str = "a key on a row that covers no path writes nothing";
+    const INDEX: &str = ".git/index";
+    const CORRUPT_INDEX: &str = "not an index";
     const MOVED_TO: &str = "b.txt";
     const MOVED_TEXT: &str = "one\ntwo\nthree\nfour\n";
     const HALF_DISCARDED: &str = "a rename discard threw away one path and kept the other";
@@ -8336,6 +8341,115 @@ mod tests {
             1,
             "{CHANGE_MISSING}"
         );
+    }
+
+    /// What `a.txt` holds in the index, `None` once it has no entry, and on disk.
+    fn indexed_and_on_disk(dir: &Path) -> (Option<String>, String) {
+        let shown = Command::new("git")
+            .args(["show", ":a.txt"])
+            .current_dir(dir)
+            .output()
+            .expect("git to run");
+        (
+            shown
+                .status
+                .success()
+                .then(|| String::from_utf8(shown.stdout).expect("utf-8")),
+            fs::read_to_string(dir.join("a.txt")).expect("the file"),
+        )
+    }
+
+    /// One press stages or unstages, and two discard: the first only arms it.
+    #[test_case(keys::STAGE_TOGGLE, Section::Unstaged, 1, Some(REWRITTEN_TEXT), REWRITTEN_TEXT ; "staging")]
+    #[test_case(keys::STAGE_TOGGLE, Section::Staged, 1, None, REWRITTEN_TEXT ; "unstaging")]
+    #[test_case(keys::DISCARD, Section::Unstaged, 2, Some(INDEXED_TEXT), INDEXED_TEXT ; "discarding")]
+    fn a_change_key_writes_once_and_off_the_ui_thread(
+        bind: keys::Bind,
+        section: Section,
+        presses: usize,
+        indexed: Option<&str>,
+        on_disk: &str,
+    ) {
+        let (dir, mut workbench) = repository();
+        rewritten(&mut workbench);
+        workbench.scm.select(section, Some(0));
+        let before = indexed_and_on_disk(dir.path());
+        *workbench.scm.reads_mut() = ScmReads::manual();
+
+        for _ in 0..presses {
+            workbench.handle_key(press(bind));
+        }
+        assert_eq!(
+            indexed_and_on_disk(dir.path()),
+            before,
+            "{WROTE_ON_THE_UI_THREAD}"
+        );
+        assert_eq!(
+            workbench.flash.as_deref(),
+            Some(WRITING),
+            "{WRITE_NOT_BUSY}"
+        );
+        for _ in 0..presses {
+            workbench.handle_key(press(bind));
+        }
+        assert_eq!(
+            workbench.flash.as_deref(),
+            Some(STILL_WRITING),
+            "{WRITE_NOT_BUSY}"
+        );
+        workbench.scm.reads_mut().finish_next();
+        workbench.tick();
+
+        assert_eq!(
+            indexed_and_on_disk(dir.path()),
+            (indexed.map(str::to_owned), on_disk.to_owned()),
+            "{WROTE_ON_THE_UI_THREAD}"
+        );
+        assert!(!workbench.scm.is_writing(), "{WRITE_NOT_BUSY}");
+    }
+
+    #[test_case(keys::STAGE_TOGGLE, Section::Unstaged, 1, |repo| repo.stage("a.txt") ; "staging")]
+    #[test_case(keys::STAGE_TOGGLE, Section::Staged, 1, |repo| repo.unstage_all(&["a.txt"]) ; "unstaging")]
+    #[test_case(keys::DISCARD, Section::Unstaged, 2, |repo| repo.discard(&["a.txt"]) ; "discarding")]
+    fn a_change_key_whose_write_fails_says_why(
+        bind: keys::Bind,
+        section: Section,
+        presses: usize,
+        write: fn(&Repo) -> Result<(), ScmError>,
+    ) {
+        let (dir, mut workbench) = repository();
+        rewritten(&mut workbench);
+        workbench.scm.select(section, Some(0));
+        fs::write(dir.path().join(INDEX), CORRUPT_INDEX).expect("a corrupt index");
+        let refused = write(&Repo::discover(dir.path()).expect("a repository"))
+            .expect_err("a corrupt index refuses a write");
+
+        for _ in 0..presses {
+            workbench.handle_key(press(bind));
+        }
+
+        assert_eq!(
+            workbench.flash,
+            Some(refused.to_string()),
+            "{WRITE_FAILURE_UNSAID}"
+        );
+    }
+
+    #[test]
+    fn space_on_a_section_with_nothing_in_it_writes_nothing() {
+        let (_dir, mut workbench) = repository();
+        workbench.scm.select(Section::Staged, None);
+        assert_eq!(
+            workbench.scm.cursor().section,
+            Section::Staged,
+            "{WRONG_PANE}"
+        );
+        *workbench.scm.reads_mut() = ScmReads::manual();
+
+        workbench.handle_key(press(keys::STAGE_TOGGLE));
+
+        assert!(!workbench.scm.is_writing(), "{EMPTY_SCOPE_WROTE}");
+        assert_eq!(workbench.flash, None, "{EMPTY_SCOPE_WROTE}");
     }
 
     #[test]

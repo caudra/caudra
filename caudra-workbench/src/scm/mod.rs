@@ -165,7 +165,12 @@ pub struct Cursor {
 pub enum Discard {
     Nothing,
     Armed(String),
-    Done(String),
+    /// Confirmed for the change at `relative`, which an unstaged rename moved
+    /// from `moved_from`.
+    Done {
+        relative: String,
+        moved_from: Option<String>,
+    },
 }
 
 /// Where the cursor was before a rebuild, in the only terms that survive one.
@@ -1225,30 +1230,15 @@ impl Scm {
         self.rebuild(previous);
     }
 
-    /// Stages what the cursor covers, or unstages it when the cursor is in the
-    /// staged section: one file, everything under one folder, or the whole
-    /// section from its header.
-    pub fn stage(&mut self) -> Result<(), ScmError> {
-        let section = self.cursor.section;
-        if !section.is_changes() {
-            return Ok(());
-        }
+    /// The write that stages what the cursor covers, or unstages it when the
+    /// cursor is in the staged section: one file, everything under one folder,
+    /// or the whole section from its header. `None` when it covers nothing.
+    pub(crate) fn stage(&self) -> Option<Write> {
         let paths = self.scope();
-        let (Some(repo), false) = (&self.repo, paths.is_empty()) else {
-            return Ok(());
-        };
-        match section {
-            Section::Staged => {
-                repo.unstage_all(&paths.iter().map(String::as_str).collect::<Vec<_>>())?
-            }
-            _ => {
-                for relative in &paths {
-                    repo.stage(relative)?;
-                }
-            }
-        }
-        self.refresh();
-        Ok(())
+        (!paths.is_empty()).then(|| Write::Stage {
+            paths,
+            unstage: self.cursor.section == Section::Staged,
+        })
     }
 
     #[cfg(test)]
@@ -1260,53 +1250,28 @@ impl Scm {
         Ok(())
     }
 
-    /// Throws away the worktree's copy of the selected change, restoring it
-    /// from the index. A staged change stays staged: this only undoes what has
-    /// not been recorded anywhere yet.
+    /// Arms throwing away the worktree's copy of the selected change, or
+    /// confirms it once armed. A staged change stays staged: this only undoes
+    /// what has not been recorded anywhere yet.
     ///
-    /// One file, armed by the first call and done by the second. Anything
-    /// wider goes through [`Scm::discard_scope`], which the caller has to ask
-    /// about first.
-    pub fn discard(&mut self) -> Result<Discard, ScmError> {
+    /// One file, armed by the first call and confirmed by the second. Anything
+    /// wider is a [`Write::Discard`] of the [`Self::scope`] the caller has to
+    /// ask about first.
+    pub fn discard(&mut self) -> Discard {
         let Some(change) = self.selected_change() else {
-            return Ok(Discard::Nothing);
+            return Discard::Nothing;
         };
         let relative = change.relative.clone();
         let moved_from = change.from.clone().filter(|_| !change.staged);
         if self.armed.as_deref() != Some(relative.as_str()) {
             self.armed = Some(relative.clone());
-            return Ok(Discard::Armed(relative));
+            return Discard::Armed(relative);
         }
         self.armed = None;
-        if self.workspace_repo.is_some() {
-            return Ok(Discard::Done(relative));
+        Discard::Done {
+            relative,
+            moved_from,
         }
-        let Some(repo) = &self.repo else {
-            return Ok(Discard::Nothing);
-        };
-        let mut paths = vec![relative.as_str()];
-        paths.extend(moved_from.as_deref());
-        repo.discard(&paths)?;
-        self.refresh();
-        Ok(Discard::Done(relative))
-    }
-
-    /// Throws away the worktree's copy of `paths`, the [`Self::scope`] a
-    /// question showed when it went up.
-    ///
-    /// No arming here. This is the most destructive thing the pane can do and
-    /// a repeated click is not a careful enough way to ask for it, so the
-    /// caller raises a dialog and only calls this once it is answered.
-    pub fn discard_paths(&mut self, paths: &[String]) -> Result<(), ScmError> {
-        self.armed = None;
-        let Some(repo) = &self.repo else {
-            return Ok(());
-        };
-        if !paths.is_empty() {
-            repo.discard(&paths.iter().map(String::as_str).collect::<Vec<_>>())?;
-            self.refresh();
-        }
-        Ok(())
     }
 
     /// Whether the cursor is on a folder or a section header of a status cut
@@ -1414,8 +1379,8 @@ impl Scm {
         self.reads.landed_conflict()
     }
 
-    /// Asks for `write`, a hunk moved or a conflict resolved, which [`Self::landed_write`]
-    /// answers. Answers whether it asked: not while another write is under way.
+    /// Asks for `write`, which [`Self::landed_write`] answers. Answers whether it asked: not
+    /// while another write is under way.
     pub(crate) fn ask_write(&mut self, write: Write) -> bool {
         let Some(repo) = &self.repo else {
             return false;

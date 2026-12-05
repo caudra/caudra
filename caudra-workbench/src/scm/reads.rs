@@ -126,6 +126,10 @@ pub(crate) enum Write {
         resolution: Resolution,
         expected: Expected,
     },
+    /// `paths` staged, or unstaged when `unstage` is set.
+    Stage { paths: Vec<String>, unstage: bool },
+    /// The worktree's copy of `paths` thrown away and restored from the index.
+    Discard { paths: Vec<String> },
 }
 
 /// A [`Write`] done, and what came of it.
@@ -141,6 +145,11 @@ pub(crate) enum Written {
         relative: String,
         result: Result<(), ResolveError>,
     },
+    Staged(Result<(), ScmError>),
+    Discarded {
+        paths: Vec<String>,
+        result: Result<(), ScmError>,
+    },
 }
 
 impl Written {
@@ -149,6 +158,7 @@ impl Written {
         match self {
             Self::Hunk { result, .. } => result.is_ok(),
             Self::Resolve { result, .. } => result.is_ok(),
+            Self::Staged(result) | Self::Discarded { result, .. } => result.is_ok(),
         }
     }
 }
@@ -190,8 +200,24 @@ impl Write {
                     result,
                 }
             }
+            Self::Stage { paths, unstage } => Written::Staged(match unstarted {
+                Some(error) => Err(unstarted_error(error)),
+                None if unstage => repo.unstage_all(&path_strs(&paths)),
+                None => paths.iter().try_for_each(|relative| repo.stage(relative)),
+            }),
+            Self::Discard { paths } => {
+                let result = match unstarted {
+                    Some(error) => Err(unstarted_error(error)),
+                    None => repo.discard(&path_strs(&paths)),
+                };
+                Written::Discarded { paths, result }
+            }
         }
     }
+}
+
+fn path_strs(paths: &[String]) -> Vec<&str> {
+    paths.iter().map(String::as_str).collect()
 }
 
 /// What a commit or a range changed.
