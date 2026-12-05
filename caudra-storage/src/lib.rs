@@ -70,6 +70,7 @@ pub mod prefs;
 pub mod private_file;
 pub mod projects;
 pub mod prompt_stash;
+pub mod remote_content;
 pub mod retention;
 #[path = "sessions/script_runs.rs"]
 pub mod script_runs;

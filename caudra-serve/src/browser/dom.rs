@@ -30,7 +30,7 @@ const REPLAYER_PLACEHOLDER: &str = "__CAUDRA_DOM_REPLAYER__";
 pub(super) const REPLAYER_SCRIPT: &str = "/dom-frame/replayer.js";
 const HTML: &str = "text/html; charset=utf-8";
 /// A resource is the page's own sub-resource and runs nothing when opened by itself.
-pub(super) const RESOURCE_CSP: &str = "sandbox; default-src 'none'";
+pub(crate) const RESOURCE_CSP: &str = "sandbox; default-src 'none'";
 const RESOURCE_CACHE: &str = "private, max-age=300";
 pub(crate) const CROSS_ORIGIN_RESOURCE_POLICY: HeaderName =
     HeaderName::from_static("cross-origin-resource-policy");

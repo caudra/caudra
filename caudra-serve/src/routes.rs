@@ -117,8 +117,7 @@ const FRAME_ROUTE: &str = "/f/{node}/{*path}";
 /// policy of the node's own: browsers enforce each, so a node can only
 /// tighten it. The frame never shares the hub's origin, so its scripts
 /// never reach the device token.
-pub(crate) const FRAME_SANDBOX: &str =
-    "sandbox allow-scripts allow-popups allow-modals allow-downloads; frame-ancestors 'self'";
+pub(crate) const FRAME_SANDBOX: &str = "sandbox allow-scripts allow-popups allow-popups-to-escape-sandbox allow-modals allow-downloads; frame-ancestors 'self'";
 /// What the hub adds to every reply of a node's interfaces, which no page
 /// renders.
 pub(crate) const INTERFACE_SANDBOX: &str = "sandbox; default-src 'none'";
@@ -268,6 +267,10 @@ pub(crate) fn router(state: AppState) -> Router {
         .route_layer(middleware::from_fn(require_cli));
     let api = Router::new()
         .route(INFO_PATH, get(info))
+        .route(
+            crate::remote_images::PATH,
+            post(crate::remote_images::fetch),
+        )
         .route(RESTART_PATH, post(restart::restart))
         .route(TICKET_PATH, post(acp_socket::ticket))
         .route(EVENTS_PATH, get(events::stream))
@@ -672,7 +675,22 @@ async fn addressed(
     } else {
         Resource::Routes(selection.service)
     };
-    let node = reach(nodes, &id, &selection, requester, resource, action).await?;
+    let node = reach(nodes, &id, &selection, requester, resource, action)
+        .await
+        .map_err(|refusal| {
+            // An unrouteable page capability is indistinguishable from an unknown one,
+            // whether its node or its instance is missing.
+            let mut segments = path.split('/');
+            if class == NodeClass::Frame
+                && refusal.status() == StatusCode::UNAUTHORIZED
+                && segments.next() == Some("worktrees")
+                && segments.nth(1) == Some("page")
+            {
+                Box::new(StatusCode::NOT_FOUND.into_response())
+            } else {
+                refusal
+            }
+        })?;
     let routed = class.routed(&path);
     let relative = match request.uri().query() {
         Some(query) => format!("{routed}?{query}"),

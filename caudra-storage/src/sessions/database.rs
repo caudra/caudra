@@ -161,11 +161,12 @@ CREATE TABLE workflow_run_events (
     };
 }
 
-/// Undoes schema 66's columns. The sessions it deleted stay deleted.
+/// Undoes schema 67 and schema 66's columns. Deleted sessions stay deleted.
 #[cfg(test)]
 macro_rules! local_sessions_downgrade {
     () => {
-        "DROP INDEX sessions_listing;\n\
+        "DROP TABLE remote_content_trust;\n\
+         DROP INDEX sessions_listing;\n\
          ALTER TABLE sessions ADD COLUMN workspace_source TEXT NOT NULL DEFAULT '';\n\
          ALTER TABLE sessions ADD COLUMN workspace_authority TEXT NOT NULL DEFAULT '';\n\
          ALTER TABLE sessions ADD COLUMN workspace_principal TEXT NOT NULL DEFAULT '';\n\
@@ -278,7 +279,7 @@ macro_rules! workflows_downgrade {
         )
     };
 }
-/// Undoes schemas 66 to 60.
+/// Undoes schemas 67 to 60.
 #[cfg(test)]
 pub(crate) const WORKFLOWS_DOWNGRADE: &str = concat!(
     local_sessions_downgrade!(),
@@ -365,7 +366,7 @@ macro_rules! tool_call_record_downgrade {
     };
 }
 
-/// Undoes schemas 66 to 52, for the tests here and in the modules below that
+/// Undoes schemas 67 to 52, for the tests here and in the modules below that
 /// start from an older schema.
 #[cfg(test)]
 macro_rules! session_arrangement_downgrade {
@@ -448,7 +449,7 @@ use crate::{
 pub const SESSIONS_DB_FILE: &str = "caudra.db";
 pub const SESSIONS_DB_LOCK_FILE: &str = "caudra.db.lock";
 
-const SCHEMA_VERSION: i64 = 66;
+const SCHEMA_VERSION: i64 = 67;
 const APPLICATION_ID: i64 = i32::from_be_bytes(*b"CAUD") as i64;
 /// Pages copied per step of the pre-migration backup. The whole file is copied
 /// under the initialization lock, so this only bounds how long the backup holds
@@ -1388,6 +1389,11 @@ const MIGRATIONS: &[Migration] = &[
         to: 66,
         sql: "",
     },
+    Migration {
+        from: 66,
+        to: 67,
+        sql: crate::remote_content::TABLE,
+    },
 ];
 
 /// Schema 49: workflows run as TypeScript, and a Rhai run (language version 1)
@@ -1781,7 +1787,7 @@ CREATE TABLE pending_archives (
 /// What a fresh database gets: every migration already folded in.
 fn full_schema() -> String {
     format!(
-        "{SCHEMA}{USAGE_LEDGER_TABLE}{PERMISSION_REVISION_SCHEMA}{TOOL_USAGE_TABLES}{JOB_OWNER_CHECKPOINTS_TABLE}{}{}{}{}{}{}{}{}{AUTOMATION_MESSAGING_SCHEMA}{}{}{}{SESSION_PURPOSE_USAGE_TABLE}{}{}{}{}{}{}{}{}{}{}{}{USAGE_NO_COST_ESTIMATE_COLUMNS}{}{}{}{}{}{SESSION_ARRANGEMENT_COLUMNS}{CALL_AND_TURN_RECORDS}{}{}{SESSIONS_LISTING_INDEX}{}{}{TURN_INVOCATIONS}{}{}{}{}{}{}",
+        "{SCHEMA}{USAGE_LEDGER_TABLE}{PERMISSION_REVISION_SCHEMA}{TOOL_USAGE_TABLES}{JOB_OWNER_CHECKPOINTS_TABLE}{}{}{}{}{}{}{}{}{AUTOMATION_MESSAGING_SCHEMA}{}{}{}{SESSION_PURPOSE_USAGE_TABLE}{}{}{}{}{}{}{}{}{}{}{}{USAGE_NO_COST_ESTIMATE_COLUMNS}{}{}{}{}{}{SESSION_ARRANGEMENT_COLUMNS}{CALL_AND_TURN_RECORDS}{}{}{SESSIONS_LISTING_INDEX}{}{}{TURN_INVOCATIONS}{}{}{}{}{}{LOCAL_SESSIONS_SCHEMA}{}",
         crate::background::TABLES,
         crate::shell_history::TABLES,
         crate::background::ARCHIVE_SCHEMA,
@@ -1818,7 +1824,7 @@ fn full_schema() -> String {
         MAIL_REQUESTS_SCHEMA.concat(),
         crate::script_runs::CALL_STATE_COLUMNS,
         crate::messages::COMMISSION_ANSWER_SCHEMA,
-        LOCAL_SESSIONS_SCHEMA
+        crate::remote_content::TABLE
     )
 }
 
@@ -18406,6 +18412,7 @@ CREATE TABLE subagent_history_items (
             .execute_batch(
                 &full_schema()
                     .replace(LOCAL_SESSIONS_SCHEMA, "")
+                    .replace(crate::remote_content::TABLE, "")
                     .replace(crate::messages::COMMISSION_ANSWER_SCHEMA, "")
                     .replace(crate::script_runs::CALL_STATE_COLUMNS, "")
                     .replace(&MAIL_REQUESTS_SCHEMA.concat(), "")
@@ -18543,6 +18550,7 @@ CREATE TABLE subagents (
             .execute_batch(
                 &full_schema()
                     .replace(LOCAL_SESSIONS_SCHEMA, "")
+                    .replace(crate::remote_content::TABLE, "")
                     .replace(crate::messages::COMMISSION_ANSWER_SCHEMA, "")
                     .replace(crate::script_runs::CALL_STATE_COLUMNS, "")
                     .replace(&MAIL_REQUESTS_SCHEMA.concat(), "")

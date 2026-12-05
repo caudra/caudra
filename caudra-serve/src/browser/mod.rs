@@ -8,7 +8,7 @@ mod profiles;
 mod reach;
 mod service;
 mod sockets;
-pub(crate) use dom::CROSS_ORIGIN_RESOURCE_POLICY;
+pub(crate) use dom::{CROSS_ORIGIN_RESOURCE_POLICY, RESOURCE_CSP};
 pub(crate) use sockets::relay_config;
 #[cfg(test)]
 mod tests;

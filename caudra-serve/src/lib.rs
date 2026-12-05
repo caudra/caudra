@@ -47,6 +47,7 @@ mod projects;
 mod push;
 mod qr;
 pub use qr::pairing_qr;
+mod remote_images;
 mod remote_media;
 mod removals;
 mod restart;
@@ -186,9 +187,8 @@ pub use link::{
     collection_lines, create_mail_subscription, create_mail_token, grant_node, hub_lines,
     hub_reach, hub_status, invite_node, leave_collection, limit_lines, mail_command,
     mail_subscriptions, mail_tokens, manage_hub, node_lines, own_node_id, pair_hub,
-    pair_unless_paired, pause_mail, remove_hub,
-    remove_mail_subscription, remove_node, reset_key, reset_key_preview, revoke_mail_token,
-    revoke_node, services_in_force, share_collection,
+    pair_unless_paired, pause_mail, remove_hub, remove_mail_subscription, remove_node, reset_key,
+    reset_key_preview, revoke_mail_token, revoke_node, services_in_force, share_collection,
 };
 pub use pairing::settled_pairing;
 pub use projects::Projects;
@@ -830,6 +830,7 @@ impl Server {
             frame_prefix: SELF_FRAME_PREFIX.to_owned(),
             policy: None,
             diffs: Arc::default(),
+            pages: Default::default(),
             merges: Arc::default(),
             accounts,
             config_path,

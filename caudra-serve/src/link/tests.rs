@@ -501,6 +501,7 @@ impl TestNode {
                 frame_prefix: prefix,
                 policy: None,
                 diffs: Arc::default(),
+                pages: Default::default(),
                 merges: Arc::default(),
                 accounts: Arc::new(Accounts::new(accounts::registry())),
                 config_path: Some(state_dir.persistent_path().join(CONFIG_FILE)),
@@ -1289,6 +1290,39 @@ fn a_node_socket_closes_when_its_device_signs_out(bearer: bool) {
         .await
     });
     assert!(closed.is_ok(), "{NEVER_CLOSED}");
+}
+
+#[test]
+fn linked_page_and_its_helper_reach_the_minting_instance() {
+    let linked = Linked::start(Arc::default());
+    let worktree = linked.add_project();
+    let minted = linked.rig.send(
+        Method::POST,
+        &linked.path(&format!(
+            "/worktrees/{worktree}/pages?instance={}",
+            linked.node.instance
+        )),
+        Some(json!({"path":"page.html", "draft": ORIGINAL, "remote":"default"})),
+    );
+    assert_eq!(minted.status, StatusCode::OK, "{}", minted.body);
+    let minted: Value = serde_json::from_str(&minted.body).unwrap();
+    let page = linked.rig.hub.send(
+        Method::GET,
+        minted[URL_FIELD].as_str().unwrap(),
+        |request| request,
+    );
+    assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+    assert!(page.body.ends_with(ORIGINAL));
+    let helper = page
+        .body
+        .strip_prefix("<script src=\"")
+        .unwrap()
+        .split_once('"')
+        .unwrap()
+        .0;
+    let script = linked.rig.hub.send(Method::GET, helper, |request| request);
+    assert_eq!(script.status, StatusCode::OK, "{}", script.body);
+    assert!(script.body.contains("caudra:page"));
 }
 
 #[test]

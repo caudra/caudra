@@ -145,17 +145,29 @@ impl Selection {
             TERMINALS_SEGMENT => Some(LinkService::Terminal),
             BROWSER_SEGMENT => Some(LinkService::Browser),
             OVERVIEW_SEGMENT => Some(LinkService::Workbench),
-            WORKTREES_SEGMENT if parts.nth(1).is_some_and(|part| part != SESSIONS_SEGMENT) => {
-                Some(LinkService::Workbench)
-            }
+            WORKTREES_SEGMENT => match parts.nth(1) {
+                None | Some(SESSIONS_SEGMENT) => None,
+                Some(operation) => {
+                    let segment = match operation {
+                        "page" => parts.nth(1),
+                        "page-helper" => parts.next(),
+                        _ => None,
+                    };
+                    if let Some(instance) = segment {
+                        self.instance = (instance != "_").then(|| instance.to_owned());
+                    }
+                    Some(LinkService::Workbench)
+                }
+            },
             SESSIONS_SEGMENT => {
                 if let Some(session) = parts.next().filter(|id| id.parse::<SessionRef>().is_ok()) {
                     self.session = Some(session.to_owned());
                 }
                 None
             }
-            WORKTREES_SEGMENT | PROJECTS_SEGMENT | FOLDERS_SEGMENT | MEDIA_SEGMENT
-            | SHEET_SEGMENT | PDF_SEGMENT => None,
+            PROJECTS_SEGMENT | FOLDERS_SEGMENT | MEDIA_SEGMENT | SHEET_SEGMENT | PDF_SEGMENT => {
+                None
+            }
             MANAGE_SEGMENT => {
                 self.manage = true;
                 None
@@ -415,6 +427,20 @@ mod tests {
 
     const ROOT: &str = "/work/project";
     const TERMINAL: &str = "terminal";
+
+    #[test_case("page/cap/i/file", Some("i"); "page_instance")]
+    #[test_case("page/cap/_/file", None; "no_page_instance")]
+    #[test_case("page-helper/i/page-helper.js", Some("i"); "page_helper_instance")]
+    fn page_routing_uses_instance_segment(path: &str, expected: Option<&str>) {
+        let selection = Selection {
+            instance: Some("query".into()),
+            ..Selection::default()
+        }
+        .for_http(&format!("/worktrees/tree/{path}"), false)
+        .unwrap();
+        assert_eq!(selection.instance.as_deref(), expected);
+        assert_eq!(selection.service, Some(LinkService::Workbench));
+    }
 
     #[test_case("status", false; "intel_status_read")]
     #[test_case("definition", false; "intel_definition_read")]
