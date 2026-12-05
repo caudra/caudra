@@ -30,7 +30,6 @@ use caudra_storage::tool_ledger::ToolOutcome;
 use caudra_storage::tool_outputs::ToolOutputRef;
 use caudra_storage::usage_ledger::LedgerPurpose;
 use caudra_terminal_host::todos::{TodoState, TodoSummary};
-use caudra_workspace::LocalDocumentRef;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::{Number, Value, json};
@@ -44,8 +43,8 @@ use crate::autopilot::{
 use crate::code::drawing::DrawingOutput;
 use crate::code::graph::GraphOutput;
 use crate::code::hosted::Observed;
-use crate::code::output::{CodeCall, CodeOutput, CodeProgressEvent};
 use crate::code::office::DocsOutput;
+use crate::code::output::{CodeCall, CodeOutput, CodeProgressEvent};
 use crate::code::pdf::PdfOutput;
 use crate::code::sheet::SheetOutput;
 use crate::code::typst::TypstOutput;
@@ -107,9 +106,6 @@ const ENVIRONMENT_LIST_SEPARATOR: &str = ", ";
 /// How a memory browse names the notes directory. Only a browse reports it,
 /// because it is how the model reaches a note with `file_edit`.
 pub const MEMORY_DIRECTORY_LABEL: &str = "dir: ";
-/// How a note held by reference names itself, in both the card and the text.
-pub const MEMORY_REFERENCE_LABEL: &str = "memory_ref: ";
-pub const MEMORY_REVISION_LABEL: &str = "revision: ";
 pub const MEMORY_TAG_SEPARATOR: &str = ", ";
 const MEMORY_INDEX_BULLET: &str = "  - ";
 const MEMORY_NOTE_SEPARATOR: &str = "\n\n";
@@ -1078,44 +1074,17 @@ pub struct SourceCodeGraphSource {
     pub whole_file_reason: Option<String>,
 }
 
-/// Where a note lives: what a click can open, and what the model needs to
-/// change it. A remote workspace holds notes by reference, so there is no host
-/// path to name and the reference and its revision take that place.
+/// Where a note lives: the file a click opens and the model edits.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum MemoryOrigin {
     File { path: String },
-    Document { reference: String, revision: String },
 }
 
 impl MemoryOrigin {
-    /// The note's file on this host, or `None` for one held by reference.
-    pub fn path(&self) -> Option<&str> {
+    pub fn path(&self) -> &str {
         match self {
-            Self::File { path } => Some(path),
-            Self::Document { .. } => None,
-        }
-    }
-
-    /// The document locator used by the memory editor.
-    fn locator_lines(&self) -> Vec<String> {
-        match self {
-            Self::File { .. } => Vec::new(),
-            Self::Document {
-                reference,
-                revision,
-            } => Vec::from([
-                format!("{MEMORY_REFERENCE_LABEL}{reference}"),
-                format!("{MEMORY_REVISION_LABEL}{revision}"),
-            ]),
-        }
-    }
-
-    /// What an index row appends to name a note it cannot name by path.
-    fn index_suffix(&self) -> String {
-        match self {
-            Self::File { .. } => String::new(),
-            Self::Document { reference, .. } => format!(" [{MEMORY_REFERENCE_LABEL}{reference}]"),
+            Self::File { path } => path,
         }
     }
 }
@@ -1146,9 +1115,7 @@ impl MemoryNote {
     }
 
     fn as_text(&self) -> String {
-        let mut out = vec![self.headline()];
-        out.extend(self.origin.locator_lines());
-        format!("{}\n\n{}", out.join("\n"), self.body)
+        format!("{}\n\n{}", self.headline(), self.body)
     }
 }
 
@@ -1164,10 +1131,9 @@ pub struct MemoryNoteEntry {
 impl MemoryNoteEntry {
     fn as_text(&self) -> String {
         format!(
-            "{MEMORY_INDEX_BULLET}{} ({}){}",
+            "{MEMORY_INDEX_BULLET}{} ({})",
             self.name,
-            token_label(self.tokens),
-            self.origin.index_suffix()
+            token_label(self.tokens)
         )
     }
 }
@@ -3113,8 +3079,6 @@ pub struct ToolDoneEvent {
     pub written_path: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub written_paths: Vec<String>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub remote_written_paths: bool,
     pub output_ref: Option<ToolOutputRef>,
     #[serde(skip)]
     pub output_limits: Option<ToolOutputLimits>,
@@ -3230,7 +3194,6 @@ impl ToolDoneEvent {
             annotation: None,
             written_path: None,
             written_paths: Vec::new(),
-            remote_written_paths: false,
             output_ref: None,
             output_limits: None,
             model_suffix: None,
@@ -3311,21 +3274,13 @@ impl ToolDoneEvent {
 
     pub fn wrote_to(&self, plan_path: &Path) -> bool {
         if &*self.tool == plan::NAME {
-            return self.plan_write_result().is_some_and(
-                |result| matches!(result.target(), PlanTarget::Local(path) if path == plan_path),
-            );
+            return self.plan_write_result().is_some_and(|result| {
+                let PlanTarget::Local(path) = result.target();
+                path == plan_path
+            });
         }
-        !self.remote_written_paths
-            && self
-                .written_paths()
-                .any(|written_path| Path::new(written_path) == plan_path)
-    }
-
-    pub fn wrote_document(&self, reference: &LocalDocumentRef) -> bool {
-        self.plan_write_result().is_some_and(|result| {
-            matches!((result.target(), reference),
-                (PlanTarget::Remote(written), LocalDocumentRef::Plan(expected)) if written == expected)
-        })
+        self.written_paths()
+            .any(|written_path| Path::new(written_path) == plan_path)
     }
 
     pub fn plan_write_result(&self) -> Option<PlanWriteResult> {
@@ -4895,7 +4850,6 @@ mod tests {
     use caudra_storage::StateDir;
     use caudra_storage::id::SessionRef;
     use caudra_storage::tool_outputs::ToolOutputStore;
-    use caudra_workspace::PlanRef;
     use std::sync::atomic::AtomicUsize;
     use tempfile::TempDir;
     use test_case::test_case;
@@ -4910,7 +4864,6 @@ mod tests {
     const PEER_COMMISSION_FAILED: &str = "failed";
 
     const PLAN_WRITE_PATH: &str = "/plans/committed.md";
-    const PLAN_WRITE_REFERENCE: &str = "plan-committed";
     const PLAN_WRITE_CONTENT: &str = "# Committed plan";
     const RESOLVED_REQUEST: &str = "resolved-request";
     const AUTOPILOT_ANSWERER: &str = "autopilot";
@@ -5054,7 +5007,7 @@ mod tests {
     const ENVIRONMENT_SUMMARY: &str = "bash · container sandbox · not root";
     const ENVIRONMENT_TEXT: &str = "ubuntu 24.04 · linux/x86_64\n\
          bash · container sandbox · not root\n\
-         runtime: workcell-mcp 0.1.0\n\
+         runtime: workcell 0.1.0\n\
          commands: bash 5.2.21, kubectl (no version)\n\
          missing: zsh";
 
@@ -5067,7 +5020,7 @@ mod tests {
             summary: ENVIRONMENT_SUMMARY.into(),
             facts: vec![EnvironmentFact {
                 label: "runtime".into(),
-                value: "workcell-mcp 0.1.0".into(),
+                value: "workcell 0.1.0".into(),
             }],
             commands: vec![
                 EnvironmentCommand {
@@ -5199,35 +5152,6 @@ mod tests {
         assert_eq!(
             restored.annotation(TokenScale::UNIT),
             output.annotation(TokenScale::UNIT)
-        );
-    }
-
-    /// A remote note has no path to name, so the reference and revision that
-    /// reach it take that place and must survive into the text.
-    #[test]
-    fn a_remote_note_carries_the_locator_that_reaches_it() {
-        const REFERENCE: &str = "memory-aaaa";
-        const REVISION: &str = "bbbb";
-        let output = ToolOutput::Memory(MemoryOutput::Notes {
-            directory: None,
-            notes: Vec::from([MemoryNote {
-                origin: MemoryOrigin::Document {
-                    reference: REFERENCE.into(),
-                    revision: REVISION.into(),
-                },
-                ..memory_note("a.md", 1)
-            }]),
-            notices: Vec::new(),
-        });
-
-        assert_eq!(
-            output.as_text(),
-            format!(
-                "a.md ({}) [{MEMORY_TAG}]\n\
-                 {MEMORY_REFERENCE_LABEL}{REFERENCE}\n\
-                 {MEMORY_REVISION_LABEL}{REVISION}\n\n{MEMORY_BODY}",
-                token_label(1)
-            )
         );
     }
 
@@ -6533,7 +6457,6 @@ mod tests {
                 annotation: None,
                 written_path: None,
                 written_paths: Vec::new(),
-                remote_written_paths: false,
                 output_ref: None,
                 output_limits: None,
                 model_suffix: None,
@@ -6550,7 +6473,6 @@ mod tests {
                 annotation: None,
                 written_path: None,
                 written_paths: Vec::new(),
-                remote_written_paths: false,
                 output_ref: None,
                 output_limits: None,
                 model_suffix: None,
@@ -6581,7 +6503,6 @@ mod tests {
                 annotation: None,
                 written_path: None,
                 written_paths: Vec::new(),
-                remote_written_paths: false,
                 output_ref: None,
                 output_limits: None,
                 model_suffix: None,
@@ -6645,7 +6566,6 @@ mod tests {
             annotation: None,
             written_path: None,
             written_paths: Vec::new(),
-            remote_written_paths: false,
             output_ref: Some(output_ref.clone()),
             output_limits: None,
             model_suffix: Some("model context".into()),
@@ -6686,7 +6606,6 @@ mod tests {
             annotation: None,
             written_path: Some("/tmp/file.rs".into()),
             written_paths: Vec::new(),
-            remote_written_paths: false,
             output_ref: None,
             output_limits: None,
             model_suffix: None,
@@ -6753,7 +6672,6 @@ mod tests {
             annotation: None,
             written_path: None,
             written_paths: Vec::new(),
-            remote_written_paths: false,
             output_ref: None,
             output_limits: None,
             model_suffix: None,
@@ -6910,7 +6828,6 @@ mod tests {
             annotation: None,
             written_path: Some("/plans/slug.md".into()),
             written_paths: Vec::new(),
-            remote_written_paths: false,
             output_ref: None,
             output_limits: None,
             model_suffix: None,
@@ -6929,30 +6846,16 @@ mod tests {
         assert!(!err_event.wrote_to(Path::new("/plans/slug.md")));
     }
 
-    #[test_case(false, false ; "local_success")]
-    #[test_case(true, false ; "remote_success")]
-    #[test_case(false, true ; "local_failure")]
-    #[test_case(true, true ; "remote_failure")]
-    fn encoded_plan_target_drives_write_helpers(remote: bool, error: bool) {
-        let reference = PlanRef::new(PLAN_WRITE_REFERENCE).unwrap();
-        let target = if remote {
-            PlanTarget::Remote(reference.clone())
-        } else {
-            PlanTarget::Local(PLAN_WRITE_PATH.into())
-        };
+    #[test_case(false ; "success")]
+    #[test_case(true ; "failure")]
+    fn encoded_plan_target_drives_write_helpers(error: bool) {
+        let target = PlanTarget::Local(PLAN_WRITE_PATH.into());
         let result = PlanWriteResult::new(target, PLAN_WRITE_CONTENT.into());
         let mut event = ToolDoneEvent::error("plan-write".into(), PLAN_WRITE_CONTENT);
         event.tool = plan::NAME.into();
         event.is_error = error;
         event.annotation = Some(result.annotation().unwrap());
-        assert_eq!(
-            event.wrote_to(Path::new(PLAN_WRITE_PATH)),
-            !remote && !error
-        );
-        assert_eq!(
-            event.wrote_document(&LocalDocumentRef::Plan(reference)),
-            remote && !error
-        );
+        assert_eq!(event.wrote_to(Path::new(PLAN_WRITE_PATH)), !error);
         assert_eq!(event.plan_write_result().is_some(), !error);
         event.output = ToolOutput::Markdown(TextOutput {
             state: event.annotation.take().map(Value::String),
@@ -7009,7 +6912,6 @@ mod tests {
             annotation: None,
             written_path: Some("/project/first.rs".into()),
             written_paths: vec!["/project/first.rs".into(), "/project/second.rs".into()],
-            remote_written_paths: false,
             output_ref: None,
             output_limits: None,
             model_suffix: None,
@@ -7031,30 +6933,6 @@ mod tests {
             serialized["written_paths"],
             serde_json::json!(["/project/first.rs", "/project/second.rs"])
         );
-    }
-
-    #[test]
-    fn remote_written_path_never_completes_a_local_plan() {
-        let plan = "/project/plan.md";
-        let event = ToolDoneEvent {
-            id: "call".into(),
-            tool: Arc::from("file_write"),
-            output: ToolOutput::Plain("written remotely".into()),
-            is_error: false,
-            annotation: None,
-            written_path: Some(plan.into()),
-            written_paths: vec![plan.into()],
-            remote_written_paths: true,
-            output_ref: None,
-            output_limits: None,
-            model_suffix: None,
-            model_output: None,
-            model_output_from_ref: false,
-            documents: Vec::new(),
-            accounting: ToolAccounting::default(),
-        };
-        assert_eq!(event.written_path(), Some(plan));
-        assert!(!event.wrote_to(Path::new(plan)));
     }
 
     const SAVED_IMAGE_PATH: &str = "/work/art.png";
@@ -7381,7 +7259,6 @@ mod tests {
             annotation: None,
             written_path,
             written_paths: Vec::new(),
-            remote_written_paths: false,
             output_ref: None,
             output_limits: None,
             model_suffix: None,
@@ -7888,7 +7765,6 @@ mod tests {
             annotation: None,
             written_path: None,
             written_paths: Vec::new(),
-            remote_written_paths: false,
             output_ref: None,
             output_limits: None,
             model_suffix: None,
@@ -7917,7 +7793,6 @@ mod tests {
             annotation: None,
             written_path: None,
             written_paths: Vec::new(),
-            remote_written_paths: false,
             output_ref: None,
             output_limits: None,
             model_suffix: Some("model-only context".into()),
@@ -7947,7 +7822,6 @@ mod tests {
             annotation: None,
             written_path: None,
             written_paths: Vec::new(),
-            remote_written_paths: false,
             output_ref: None,
             output_limits: None,
             model_suffix: None,

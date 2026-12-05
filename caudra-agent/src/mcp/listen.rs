@@ -62,7 +62,6 @@ mod tests {
 
     use test_case::test_case;
 
-    use crate::mcp::config::LocalExecutionPolicy;
     use crate::mcp::era::connect;
     use crate::mcp::inbound::ListKind;
     use crate::mcp::stdio::StdioTransport;
@@ -108,8 +107,6 @@ done
             &["-c".into(), LISTENING_SERVER.into()],
             &HashMap::from([(END_ENV.into(), end.into())]),
             CLIENT_WAIT,
-            LocalExecutionPolicy::Embedded,
-            true,
         )
         .unwrap();
         smol::block_on(connect(&transport, CLIENT_WAIT)).unwrap();

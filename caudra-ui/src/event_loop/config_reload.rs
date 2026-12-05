@@ -57,26 +57,18 @@ const DECISION_ENGINE: &str = "decision engine";
 const DECISION_ENGINE_KEPT: &str = "keeping the running decision engine";
 const DECISIONS_TURNED_OFF: &str =
     "the active decision endpoint is gone from providers.toml, so decisions are off";
-const WEBSEARCH_TABLE: &str = "websearch";
-const WEBSEARCH_REMOTE: &str =
-    "[websearch] does not apply here: web tools run on the remote Workcell";
 const KEY_PATH_SEPARATOR: char = '.';
 const INIT_LUA_CHANGED: &str = "init.lua changed; /reload runs it again";
-const WORKCELL_CHANGED: &str = "workcell.toml changed; /reload to apply it";
-const SANDBOXES_CHANGED: &str = "sandboxes.toml changed; /reload to apply it";
 const GLOBAL_ENV_CHANGED: &str = "the global .env changed: {env:NAME} references in config files and websearch backend variables follow it, but shell commands and other keys read from the environment keep their startup values until Caudra restarts";
 const PROJECT_ENV_CHANGED: &str = "the project .env changed; restart Caudra to apply it";
-const REMOTE_PROJECT: &str = "project files of a remote workspace apply after /reload";
 /// Sources read from files, as opposed to directories, so their bytes tell
 /// an edit from a save that changed nothing.
-const FILE_SOURCES: [ConfigSource; 9] = [
+const FILE_SOURCES: [ConfigSource; 7] = [
     ConfigSource::Settings,
     ConfigSource::Permissions,
     ConfigSource::Mcp,
     ConfigSource::Providers,
     ConfigSource::DecisionQuestions,
-    ConfigSource::Workcell,
-    ConfigSource::Sandboxes,
     ConfigSource::GlobalEnv,
     ConfigSource::ProjectEnv,
 ];
@@ -207,8 +199,7 @@ impl SettingsTables {
 
     /// The top-level keys whose values differ in either file, with each of
     /// [`NOW_KEYS`] named as `table.key` apart from the rest of its table.
-    /// The project file counts only when `project` is read at all.
-    fn changed_keys(&self, after: &Self, project: bool) -> BTreeMap<String, bool> {
+    fn changed_keys(&self, after: &Self) -> BTreeMap<String, bool> {
         let mut changed = BTreeMap::new();
         let mut compare = |before: &Table, after: &Table| {
             for key in before.keys().chain(after.keys()) {
@@ -238,9 +229,7 @@ impl SettingsTables {
             }
         };
         compare(&self.global, &after.global);
-        if project {
-            compare(&self.project, &after.project);
-        }
+        compare(&self.project, &after.project);
         changed
     }
 }
@@ -403,9 +392,9 @@ impl ConfigReload {
 
     /// The top-level `caudra.toml` keys that changed since the settings were
     /// last applied, which they now are.
-    fn settings_changes(&mut self, project: bool) -> BTreeMap<String, bool> {
+    fn settings_changes(&mut self) -> BTreeMap<String, bool> {
         let after = SettingsTables::read(&self.roots);
-        let changed = self.tables.changed_keys(&after, project);
+        let changed = self.tables.changed_keys(&after);
         self.tables = after;
         changed
     }
@@ -427,20 +416,6 @@ fn watch(
     .ok()
 }
 
-/// A saved `caudra.toml`, on the local Workcell's `websearch` tool. `[websearch]` is read again
-/// even when the table is unchanged, since a variable it leaves to the environment may have
-/// moved; a remote Workcell is named only when the table changed.
-fn websearch_saved(
-    control: Option<&WebsearchControl>,
-    changed: &BTreeMap<String, bool>,
-    config: &WebsearchConfig,
-    report: &mut Report,
-) {
-    if changed.contains_key(WEBSEARCH_TABLE) || control.is_some() {
-        apply_websearch(control, config, report);
-    }
-}
-
 /// The global `.env` changed, which `{env:NAME}` references in `[websearch]` and the variables
 /// it leaves unset both follow. Settings that do not load keep what is in force; the
 /// `caudra.toml` reload reports why.
@@ -454,21 +429,13 @@ fn websearch_env_changed(
         return;
     };
     if let Ok(config) = reloader(cwd) {
-        apply_websearch(Some(control), &config.websearch, report);
+        apply_websearch(control, &config.websearch, report);
     }
 }
 
 /// `[websearch]` as it reads now. A reading that leaves every setting alone says nothing, and
 /// keeps searches prepared before it valid.
-fn apply_websearch(
-    control: Option<&WebsearchControl>,
-    config: &WebsearchConfig,
-    report: &mut Report,
-) {
-    let Some(control) = control else {
-        report.note(WEBSEARCH_REMOTE);
-        return;
-    };
+fn apply_websearch(control: &WebsearchControl, config: &WebsearchConfig, report: &mut Report) {
     let applied = control.apply(config);
     if applied.changed {
         report.problems.extend(applied.warnings());
@@ -530,11 +497,10 @@ impl EventLoop<'_> {
         }
         let mut report = Report::default();
         let cwd = self.config_reload.process_root.clone();
-        let local = self.ctx.workspace_session.is_none();
         let mut publish = false;
         for (&source, &change) in &changes {
             let mut part = Report::default();
-            publish |= self.apply_source(source, Some(&cwd), local, &mut part);
+            publish |= self.apply_source(source, Some(&cwd), &mut part);
             report.merge(part, change);
         }
         if publish {
@@ -570,9 +536,8 @@ impl EventLoop<'_> {
     /// only problems are shown.
     pub(super) fn reread_settings(&mut self) {
         let cwd = env::current_dir().ok();
-        let local = self.ctx.workspace_session.is_none();
         let mut part = Report::default();
-        if self.reload_settings(cwd.as_deref(), local, &mut part) {
+        if self.reload_settings(cwd.as_deref(), &mut part) {
             self.publish_settings();
         }
         let mut report = Report::default();
@@ -592,29 +557,27 @@ impl EventLoop<'_> {
         &mut self,
         source: ConfigSource,
         cwd: Option<&Path>,
-        local: bool,
         report: &mut Report,
     ) -> bool {
         match source {
-            ConfigSource::Settings => return self.reload_settings(cwd, local, report),
+            ConfigSource::Settings => return self.reload_settings(cwd, report),
             ConfigSource::PromptProfiles => {
                 self.reload_prompt_profiles(report);
                 report.reloaded.push(PROMPT_PROFILES_LABEL);
                 return true;
             }
             ConfigSource::Mcp => return self.reload_mcp(cwd, report),
-            ConfigSource::Permissions if local => {
+            ConfigSource::Permissions => {
                 if let Some(cwd) = cwd {
                     self.reload_permissions(cwd, report);
                 }
             }
-            ConfigSource::Commands if local => {
+            ConfigSource::Commands => {
                 if let Some(cwd) = cwd {
                     self.reload_commands(cwd);
                     report.reloaded.push(COMMANDS_LABEL);
                 }
             }
-            ConfigSource::Permissions | ConfigSource::Commands => report.note(REMOTE_PROJECT),
             ConfigSource::Providers => {
                 if self.check_providers(report) {
                     self.reload_decision_endpoint(report);
@@ -632,8 +595,6 @@ impl EventLoop<'_> {
                 report.reloaded.push(SKILLS_LABEL);
             }
             ConfigSource::Automations => {}
-            ConfigSource::Workcell => report.note(WORKCELL_CHANGED),
-            ConfigSource::Sandboxes => report.note(SANDBOXES_CHANGED),
             ConfigSource::InitLua => report.note(INIT_LUA_CHANGED),
             ConfigSource::GlobalEnv => {
                 report.note(GLOBAL_ENV_CHANGED);
@@ -652,9 +613,7 @@ impl EventLoop<'_> {
     /// Records the config files that failed to load when the TUI started,
     /// so the status bar shows them from the first frame.
     pub(super) fn check_config_files(&mut self, cwd: &Path) {
-        if self.ctx.workspace_session.is_none() {
-            let _ = self.checked_permissions(cwd);
-        }
+        let _ = self.checked_permissions(cwd);
         let mcp_config_errors = self.ctx.mcp.errors();
         if !mcp_config_errors.is_empty() {
             self.ctx
@@ -785,7 +744,7 @@ impl EventLoop<'_> {
     }
 
     /// Whether settings were read; an invalid file keeps the ones in force.
-    fn reload_settings(&mut self, cwd: Option<&Path>, local: bool, report: &mut Report) -> bool {
+    fn reload_settings(&mut self, cwd: Option<&Path>, report: &mut Report) -> bool {
         let Some(cwd) = cwd else {
             return false;
         };
@@ -800,7 +759,7 @@ impl EventLoop<'_> {
                     runtime.app.settings.task_model_choice = self.ctx.config.task_model_choice;
                 }
                 if packs_switched {
-                    self.apply_skill_packs(cwd, local, report);
+                    self.apply_skill_packs(cwd, report);
                 } else if skills_switched {
                     skill::refresh(ToolRegistry::global());
                 }
@@ -827,13 +786,12 @@ impl EventLoop<'_> {
                     report,
                 );
                 self.apply_show_decisions(config.ui.show_decisions);
-                let changed = self.config_reload.settings_changes(local);
-                websearch_saved(
-                    self.ctx.websearch.as_ref(),
-                    &changed,
-                    &config.websearch,
-                    report,
-                );
+                let changed = self.config_reload.settings_changes();
+                // Read even when the table is unchanged, since a variable it leaves to the
+                // environment may have moved.
+                if let Some(control) = &self.ctx.websearch {
+                    apply_websearch(control, &config.websearch, report);
+                }
                 if let Some(note) = settings_note(&changed) {
                     report.reloaded.push(SETTINGS_FILE);
                     report.note(note);
@@ -853,13 +811,11 @@ impl EventLoop<'_> {
 
     /// A skill pack turned on or off: the skills and pstack's bundled automations the reloader
     /// installed or removed, which each automation runtime lists at its next scan, the
-    /// `pstack-*` profiles, and the `/<pack>:` commands of every tab, local or remote.
-    fn apply_skill_packs(&mut self, cwd: &Path, local: bool, report: &mut Report) {
+    /// `pstack-*` profiles, and the `/<pack>:` commands of every tab.
+    fn apply_skill_packs(&mut self, cwd: &Path, report: &mut Report) {
         skill::refresh(ToolRegistry::global());
         self.reload_prompt_profiles(report);
-        if local {
-            self.reload_commands(cwd);
-        }
+        self.reload_commands(cwd);
         let packs = self.ctx.config.builtin_skills.packs();
         for runtime in &mut self.sessions {
             runtime.app.set_skill_packs(packs.clone());
@@ -1133,7 +1089,7 @@ impl EventLoop<'_> {
         let roots = self
             .sessions
             .iter()
-            .filter_map(|runtime| runtime.app.local_directory())
+            .map(|runtime| runtime.app.local_directory())
             .collect();
         self.config_reload.watch_tab_roots(roots);
     }
@@ -1178,12 +1134,12 @@ pub(super) mod tests {
     use super::{
         ApplyTiming, Change, ConfigChange, ConfigReload, EventLoop, Fingerprints, LIST_SEPARATOR,
         RELOADED, Report, SEPARATOR, SETTINGS_FILE, SettingsReloader, SettingsTables, TabRootWatch,
-        WEBSEARCH_REMOTE, WEBSEARCH_TABLE, canonical_cwd, profile_problem, settings_note,
-        websearch_env_changed, websearch_saved,
+        apply_websearch, canonical_cwd, profile_problem, settings_note, websearch_env_changed,
     };
     use crate::AppSession;
     use crate::components::{register_native_tools, test_model};
 
+    const WEBSEARCH_TABLE: &str = "websearch";
     const NOW_SUFFIX: &str = ApplyTiming::Now.suffix();
     const LIVE_SUFFIX: &str = ApplyTiming::NextTurn.suffix();
     const RELOAD_SUFFIX: &str = ApplyTiming::Reload.suffix();
@@ -1668,7 +1624,7 @@ pub(super) mod tests {
         let before = SettingsTables::read(&roots);
         fs::write(settings_file(&dir), edited).unwrap();
 
-        let changed = before.changed_keys(&SettingsTables::read(&roots), true);
+        let changed = before.changed_keys(&SettingsTables::read(&roots));
 
         let expected: BTreeMap<String, bool> = expected
             .iter()
@@ -1694,7 +1650,7 @@ pub(super) mod tests {
         let tables = SettingsTables::read(&roots);
         fs::write(settings_file(&dir), after).unwrap();
 
-        let changed = tables.changed_keys(&SettingsTables::read(&roots), true);
+        let changed = tables.changed_keys(&SettingsTables::read(&roots));
 
         let expected: BTreeMap<String, bool> = expected
             .iter()
@@ -1769,7 +1725,6 @@ pub(super) mod tests {
     const SEARXNG_URL_VARIABLE: &str = "SEARXNG_URL";
     const SEARXNG_URL: &str = "http://100.64.0.2:8788";
     const USES_SEARXNG: &str = "websearch uses searxng";
-    const OTHER_TABLE: &str = "ui";
 
     fn searxng_only(url: Option<&str>) -> WebsearchConfig {
         WebsearchConfig {
@@ -1812,13 +1767,12 @@ pub(super) mod tests {
         let root = TempDir::new().unwrap();
         let (host, url) = local_websearch(&root);
         let control = reading(&host, &url);
-        let changed = BTreeMap::from([(WEBSEARCH_TABLE.to_owned(), true)]);
         let config = searxng_only(Some(SEARXNG_URL));
 
         let mut saved = Report::default();
-        websearch_saved(Some(&control), &changed, &config, &mut saved);
+        apply_websearch(&control, &config, &mut saved);
         let mut repeated = Report::default();
-        websearch_saved(Some(&control), &changed, &config, &mut repeated);
+        apply_websearch(&control, &config, &mut repeated);
 
         assert_eq!(saved.notes, [USES_SEARXNG]);
         assert!(saved.problems.is_empty());
@@ -1850,27 +1804,6 @@ pub(super) mod tests {
                 .chain(&edited.notes)
                 .all(|line| !line.contains(SEARXNG_URL))
         );
-    }
-
-    #[test_case(WEBSEARCH_TABLE, &[WEBSEARCH_REMOTE]; "a_websearch_edit_names_the_remote_workcell")]
-    #[test_case(OTHER_TABLE, &[]; "another_edit_says_nothing")]
-    fn a_remote_workcell_keeps_its_own_websearch(edited: &str, notes: &[&str]) {
-        let root = TempDir::new().unwrap();
-        let changed = BTreeMap::from([(edited.to_owned(), true)]);
-        let config = searxng_only(Some(SEARXNG_URL));
-
-        let mut saved = Report::default();
-        websearch_saved(None, &changed, &config, &mut saved);
-        let mut env_changed = Report::default();
-        websearch_env_changed(
-            None,
-            &settings_with(config),
-            Some(root.path()),
-            &mut env_changed,
-        );
-
-        assert_eq!(saved.notes, notes);
-        assert!(env_changed.notes.is_empty());
     }
 
     #[test]

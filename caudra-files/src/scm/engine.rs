@@ -2449,9 +2449,9 @@ mod tests {
     use crate::fs::tree::GitMark;
     use crate::scm::graph::{GraphLayout, GraphRow, Lane, LaneColor, RowKind};
     use crate::scm::repo::{
-        BranchState, CommitFile, Divergence, HistoryCommit, HistoryPage, NamedRef, RefTarget,
+        BranchState, ChangeKind, CommitFile, Divergence, HistoryCommit, HistoryPage, NamedRef,
+        RefTarget,
     };
-    use caudra_workspace::ScmChangeKind;
 
     const TIP: &[u8] = b"tip";
     const SMALL_BASE: u64 = 1024;
@@ -2979,7 +2979,7 @@ mod tests {
             files: vec![
                 CommitFile {
                     path: String::new(),
-                    change: ScmChangeKind::Modified,
+                    change: ChangeKind::Modified,
                 };
                 files
             ],

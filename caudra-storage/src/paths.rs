@@ -414,7 +414,7 @@ pub fn check_namespace_override() -> Result<(), NamespaceError> {
 /// not depend on the umask of whichever run happened to create it first.
 /// [`PrivateFile`](crate::private_file::PrivateFile) refuses to read through a
 /// group-writable ancestor, so a permissive umask here makes config, auth, and
-/// sandbox state unreadable.
+/// state unreadable.
 fn ensure(path: &Path) -> Result<PathBuf, std::io::Error> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;

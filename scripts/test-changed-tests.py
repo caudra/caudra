@@ -19,7 +19,7 @@ PACKAGES = {
     "caudra": ROOT,
     "caudra-ui": ROOT / "caudra-ui",
     "caudra-agent": ROOT / "caudra-agent",
-    "workcell-mcp": ROOT / "workcell",
+    "workcell-environment": ROOT / "workcell/crates/environment",
     "workcell-js-runtime": ROOT / "workcell/crates/js-runtime",
 }
 FULL_RUN_PATHS = (
@@ -60,8 +60,8 @@ class RuleTests(unittest.TestCase):
     def test_deepest_manifest_directory_owns_the_path(self):
         for path, package in (
             ("workcell/crates/js-runtime/src/lib.rs", "workcell-js-runtime"),
-            ("workcell/src/main.rs", "workcell-mcp"),
-            ("workcell/crates/environment/src/lib.rs", "workcell-mcp"),
+            ("workcell/crates/environment/src/lib.rs", "workcell-environment"),
+            ("workcell/README.md", "caudra"),
             ("caudra-ui-extra/src/lib.rs", "caudra"),
             ("docs/content/tools.md", "caudra"),
         ):

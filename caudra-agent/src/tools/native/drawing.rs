@@ -52,7 +52,8 @@ use crate::types::ToolOutput;
 
 pub const NAME: &str = "drawing";
 pub const DESCRIPTION: &str = "Creates, reads and edits Excalidraw .excalidraw drawings for the `drawing` module of the `code` tool.";
-pub const UNAVAILABLE: &str = "drawing is unavailable: it works on this machine's files, and this session's tools run on another host, or the profile or `disabled_tools` turns off the `files` tool group";
+pub const UNAVAILABLE: &str =
+    "drawing is unavailable: the profile or `disabled_tools` turns off the `files` tool group";
 #[cfg(unix)]
 const NEW_FILE_MODE: u32 = 0o600;
 const ACTION_FIELD: &str = "action";
@@ -151,10 +152,6 @@ impl Tool for DrawingTool {
             _ => DrawingCall::parse(input).map(|call| Box::new(call) as Box<dyn ToolInvocation>),
         }
     }
-}
-
-pub fn available(ctx: &ToolContext) -> bool {
-    ctx.workspace_session.is_none()
 }
 
 enum Request {
@@ -350,9 +347,6 @@ impl ToolInvocation for DrawingCall {
         ctx: &'a ToolContext,
     ) -> BoxFuture<'a, Result<Option<PermissionIntent>, ToolError>> {
         Box::pin(async move {
-            if !available(ctx) {
-                return Err(ToolError::new(ToolFailure::Other, UNAVAILABLE));
-            }
             let path = self.path(ctx).await?;
             if self.action.writes() {
                 return Ok(None);

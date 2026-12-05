@@ -129,12 +129,6 @@ fn render(
             tool,
             ..
         } => format!("MCP server {server}, authority {authority}, tool {tool}"),
-        PermissionSubject::RemoteWorkcell { identity, tool, .. } => {
-            format!("remote Workcell {identity:?}, tool {tool}")
-        }
-        PermissionSubject::RemoteNative {
-            identity, owner, ..
-        } => format!("remote native {identity:?}, owner {owner}"),
         PermissionSubject::UnknownLegacy { .. } => {
             "unavailable legacy subject identity; see --json".into()
         }

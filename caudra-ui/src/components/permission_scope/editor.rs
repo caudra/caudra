@@ -1366,8 +1366,6 @@ impl ScopeEditor {
             SelectorMode::UrlSubtree => SelectorValue::UrlSubtree(String::new()),
             SelectorMode::UrlOrigin => SelectorValue::UrlOrigin(String::new()),
             SelectorMode::CommandPattern => SelectorValue::CommandPattern(String::new()),
-            SelectorMode::RemoteExact => SelectorValue::RemoteExact(Vec::new()),
-            SelectorMode::RemoteSubtree => SelectorValue::RemoteSubtree(Vec::new()),
             SelectorMode::Any => SelectorValue::Any,
             SelectorMode::CommandTemplate => {
                 self.section = Section::Template;
@@ -2529,9 +2527,6 @@ fn selector_edit_text(value: &SelectorValue) -> Option<String> {
         | SelectorValue::UrlSubtree(text)
         | SelectorValue::UrlOrigin(text)
         | SelectorValue::CommandPattern(text) => Some(text.clone()),
-        SelectorValue::RemoteExact(parts) | SelectorValue::RemoteSubtree(parts) => {
-            Some(parts.join("\n"))
-        }
         SelectorValue::Any | SelectorValue::CommandTemplate { .. } => None,
     }
 }
@@ -2543,9 +2538,6 @@ fn replace_selector_text(value: &mut SelectorValue, text: String) {
         | SelectorValue::UrlSubtree(value)
         | SelectorValue::UrlOrigin(value)
         | SelectorValue::CommandPattern(value) => *value = text,
-        SelectorValue::RemoteExact(parts) | SelectorValue::RemoteSubtree(parts) => {
-            *parts = text.lines().map(str::to_owned).collect()
-        }
         _ => {}
     }
 }

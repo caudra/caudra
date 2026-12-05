@@ -11,7 +11,7 @@ mod words;
 
 use std::ffi::OsStr;
 use std::mem;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::{Instant, SystemTime};
 
 use crossterm::event::KeyEvent;
@@ -26,7 +26,7 @@ use rendered::{PaintMarkdown, Painting, Rendered};
 use text_field::{FieldKind, TextCommand, decode};
 
 use crate::ImageViewport;
-use crate::fs::backend::{LoadedFile, ResourceEntry, WorkbenchPath};
+use crate::fs::backend::WorkbenchPath;
 use crate::fs::read::{self, LineEnding, LoadError, ReadOnly, SaveError, Source};
 use crate::scm::conflict::Resolver;
 use crate::scm::diff::{DiffRow, HunkSpan};
@@ -88,7 +88,6 @@ pub(crate) enum TabKind {
 
 pub struct Tab {
     pub path: WorkbenchPath,
-    pub resource: Option<ResourceEntry>,
     pub title: String,
     pub label: Option<TabLabel>,
     /// Set on a tab over text the host keeps rather than a file. Saving hands
@@ -123,7 +122,6 @@ pub struct Tab {
     /// The file changed underneath an edited buffer. Neither copy can be thrown
     /// away without being asked, so the tab says so and waits.
     pub conflict: bool,
-    pub(crate) remote_reload: bool,
     /// A tab one click put up, which the next one takes over. Asking for the
     /// file again or typing in it pins the tab for good.
     pub preview: bool,
@@ -161,8 +159,7 @@ impl Tab {
     fn from_load(path: &Path, loaded: read::Loaded, theme_generation: u64) -> Self {
         Self {
             title: title_of(path),
-            path: WorkbenchPath::Local(path.to_path_buf()),
-            resource: None,
+            path: WorkbenchPath(path.to_path_buf()),
             label: None,
             document: None,
             buffer: Buffer::new(loaded.lines),
@@ -182,7 +179,6 @@ impl Tab {
             snapshot: None,
             source: None,
             conflict: false,
-            remote_reload: false,
             preview: false,
             rendered: None,
             image: ImageViewport::default(),
@@ -218,43 +214,6 @@ impl Tab {
         Ok(Self::from_load(path, loaded, theme_generation))
     }
 
-    pub fn from_backend(loaded: LoadedFile, theme_generation: u64) -> Self {
-        let path = loaded.entry.path.clone();
-        let display = path.display();
-        Self {
-            title: path.file_name(),
-            path,
-            resource: Some(loaded.entry),
-            label: None,
-            document: None,
-            buffer: Buffer::new(loaded.lines),
-            find: Find::default(),
-            history: History::default(),
-            highlighter: ViewportHighlighter::new(&display, theme_generation),
-            line_ending: loaded.line_ending,
-            trailing_newline: loaded.trailing_newline,
-            notice: None,
-            diff_rows: None,
-            awaited_diff: None,
-            line_reason: None,
-            other_view: None,
-            merge: None,
-            change: None,
-            modified: None,
-            snapshot: None,
-            source: None,
-            conflict: false,
-            remote_reload: false,
-            preview: false,
-            rendered: None,
-            image: ImageViewport::default(),
-            revision: 0,
-            scroll: 0,
-            scroll_row: 0,
-            h_scroll: 0,
-        }
-    }
-
     /// A tab that shows text the workbench produced rather than a file it read,
     /// which is how a diff gets scrolling, tabs and focus for free.
     pub fn synthetic(
@@ -263,25 +222,11 @@ impl Tab {
         rows: Vec<DiffRow>,
         theme_generation: u64,
     ) -> Self {
-        Self::synthetic_backend(
-            WorkbenchPath::Local(path.to_path_buf()),
-            title,
-            rows,
-            theme_generation,
-        )
-    }
-
-    pub fn synthetic_backend(
-        path: WorkbenchPath,
-        title: String,
-        rows: Vec<DiffRow>,
-        theme_generation: u64,
-    ) -> Self {
+        let path = WorkbenchPath(path.to_path_buf());
         let display = path.display();
         Self {
             title,
             path,
-            resource: None,
             label: None,
             document: None,
             buffer: Buffer::new(rows.iter().map(|row| row.text.clone()).collect()),
@@ -301,7 +246,6 @@ impl Tab {
             snapshot: None,
             source: None,
             conflict: false,
-            remote_reload: false,
             preview: false,
             rendered: None,
             image: ImageViewport::default(),
@@ -345,18 +289,9 @@ impl Tab {
     /// Points the tab at where its file went. The language is read from the
     /// name, so a rename that changes the extension changes the highlighting
     /// with it.
-    pub fn rename(
-        &mut self,
-        path: WorkbenchPath,
-        resource: Option<ResourceEntry>,
-        theme_generation: u64,
-    ) {
+    pub fn rename(&mut self, path: WorkbenchPath, theme_generation: u64) {
         self.title = path.file_name();
         self.highlighter = ViewportHighlighter::new(&path.display(), theme_generation);
-        if let Some(opened) = &mut self.resource {
-            opened.path = path.clone();
-            opened.resource_id = resource.and_then(|resource| resource.resource_id);
-        }
         self.path = path;
         if !self.is_markdown() {
             self.rendered = None;
@@ -889,9 +824,7 @@ impl Tab {
     }
 
     pub fn save(&mut self) -> Result<(), SaveError> {
-        let Some(path) = self.path.local() else {
-            return Err(SaveError::ReadOnly(PathBuf::from(self.path.display())));
-        };
+        let path = self.path.as_path();
         if !self.is_editable() {
             return Err(SaveError::ReadOnly(path.to_path_buf()));
         }
@@ -928,9 +861,7 @@ impl Tab {
     /// closed or the file lives outside the tree it watches. A file whose time
     /// has not moved costs one stat and keeps its undo history.
     pub fn refresh_if_changed(&mut self) -> Result<bool, LoadError> {
-        let Some(path) = self.path.local() else {
-            return Ok(false);
-        };
+        let path = self.path.as_path();
         if !self.is_editable() || read::modified(path) == self.modified {
             return Ok(false);
         }
@@ -946,9 +877,7 @@ impl Tab {
             self.conflict = true;
             return Ok(false);
         }
-        let Some(path) = self.path.local() else {
-            return Ok(false);
-        };
+        let path = self.path.as_path();
         let loaded = match &self.source {
             Some(source) => read::reload_local_source(source, path),
             None => read::load(path),
@@ -1023,40 +952,6 @@ impl Tab {
 
     pub fn contents(&self) -> String {
         read::encode(self.buffer.lines(), self.line_ending, self.trailing_newline)
-    }
-
-    pub fn apply_saved(&mut self, entry: ResourceEntry) {
-        self.path = entry.path.clone();
-        self.resource = Some(entry);
-        self.history.mark_saved();
-        self.conflict = false;
-    }
-
-    pub fn apply_backend_reload(&mut self, loaded: LoadedFile) -> bool {
-        if self.is_dirty() {
-            self.conflict = true;
-            return false;
-        }
-        let cursor = self.buffer.cursor();
-        let scroll = self.scroll;
-        self.path = loaded.entry.path.clone();
-        self.resource = Some(loaded.entry);
-        self.line_ending = loaded.line_ending;
-        self.trailing_newline = loaded.trailing_newline;
-        self.buffer = Buffer::new(loaded.lines);
-        self.changed();
-        self.buffer.set_cursor(cursor, false);
-        self.scroll = scroll.min(self.buffer.line_count().saturating_sub(1));
-        self.scroll_row = 0;
-        self.history = History::default();
-        self.highlighter.invalidate_from(0);
-        self.conflict = false;
-        true
-    }
-
-    pub fn discard_backend(&mut self, loaded: LoadedFile) {
-        self.history = History::default();
-        self.apply_backend_reload(loaded);
     }
 
     pub fn set_theme_generation(&mut self, generation: u64) {
@@ -1274,7 +1169,7 @@ impl Editor {
     /// its file. A read that fails has already flown the tab's conflict, which
     /// is what the reader needs to see, so there is nothing to pass back.
     fn raise(&mut self, path: &Path) -> Option<&mut Tab> {
-        let identity = WorkbenchPath::Local(path.to_path_buf());
+        let identity = WorkbenchPath(path.to_path_buf());
         let index = self
             .tabs
             .iter()
@@ -1325,31 +1220,6 @@ impl Editor {
         self.active = self.tabs.len() - 1;
     }
 
-    pub fn push_backend(&mut self, mut tab: Tab, preview: bool) {
-        if let Some(index) = self
-            .tabs
-            .iter()
-            .position(|open| open.is(&tab.path, tab.kind()))
-        {
-            self.tabs[index].preview = false;
-            self.active = index;
-            return;
-        }
-        if preview
-            && let Some(index) = self
-                .tabs
-                .iter()
-                .position(|open| open.preview && !open.is_dirty())
-        {
-            tab.preview = true;
-            self.tabs[index] = tab;
-            self.active = index;
-            return;
-        }
-        tab.preview = preview;
-        self.push(tab);
-    }
-
     pub fn close_active(&mut self) -> Option<Tab> {
         if self.tabs.is_empty() {
             return None;
@@ -1362,36 +1232,18 @@ impl Editor {
     /// Follows a path that moved, taking the tabs under a folder that moved
     /// along with it.
     pub fn rename(&mut self, from: &Path, to: &Path, theme_generation: u64) {
-        self.rename_resource(
-            &WorkbenchPath::Local(from.to_path_buf()),
-            &WorkbenchPath::Local(to.to_path_buf()),
-            None,
-            theme_generation,
-        );
-    }
-
-    pub fn rename_resource(
-        &mut self,
-        from: &WorkbenchPath,
-        to: &WorkbenchPath,
-        resource: Option<ResourceEntry>,
-        theme_generation: u64,
-    ) {
+        let from = WorkbenchPath(from.to_path_buf());
+        let to = WorkbenchPath(to.to_path_buf());
         for tab in &mut self.tabs {
-            if !tab.path.starts_with(from) {
+            if !tab.path.starts_with(&from) {
                 continue;
             };
-            let moved = if &tab.path == from {
+            let moved = if tab.path == from {
                 to.clone()
             } else {
-                let relative = tab.path.display_relative(from);
-                match to.join(&relative) {
-                    Ok(path) => path,
-                    Err(_) => continue,
-                }
+                to.join(&tab.path.display_relative(&from))
             };
-            let moved_resource = (&tab.path == from).then(|| resource.clone()).flatten();
-            tab.rename(moved, moved_resource, theme_generation);
+            tab.rename(moved, theme_generation);
         }
     }
 
@@ -1437,10 +1289,8 @@ mod tests {
     use super::buffer::Cursor;
     use super::rendered::PaintedMarkdown;
     use super::{DiffKind, DiffRow, DocumentKey, Editor, Tab, TabKind, TabLabel, WorkbenchPath};
-    use crate::fs::backend::{LoadedFile, ResourceEntry};
     use crate::fs::read;
     use crate::keys;
-    use caudra_workspace::{ResourceKind, WorkspacePath};
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use ratatui::text::Line;
     use std::fs;
@@ -1539,22 +1389,6 @@ mod tests {
         assert!(!view.is_selecting(), "{STALE_SELECTION}");
         assert_eq!(view.selection_columns(0), None, "{STALE_SELECTION}");
         assert!(!tab.clear_selection(), "{STALE_SELECTION}");
-    }
-
-    fn remote_markdown(text: &str) -> LoadedFile {
-        let loaded = read::decode(text, None);
-        LoadedFile {
-            entry: ResourceEntry {
-                path: WorkbenchPath::Remote(WorkspacePath::new(MARKDOWN_FILE).unwrap()),
-                resource_id: None,
-                revision: None,
-                kind: ResourceKind::File,
-                size_bytes: None,
-            },
-            lines: loaded.lines,
-            line_ending: loaded.line_ending,
-            trailing_newline: loaded.trailing_newline,
-        }
     }
 
     #[test_case(MARKDOWN ; "lf_and_final_newline")]
@@ -1722,29 +1556,6 @@ mod tests {
             Some(replacement),
             "{WRONG_SOURCE}"
         );
-    }
-
-    #[test_case(false ; "clean_remote_reload")]
-    #[test_case(true ; "discard_dirty_remote_reload")]
-    fn remote_replacement_invalidates_rendered_selection_before_repaint(discard: bool) {
-        let mut tab = Tab::from_backend(remote_markdown(MARKDOWN), PAINT_THEME);
-        if discard {
-            let edit = tab.buffer.insert(ADDITION);
-            assert!(tab.record(edit));
-        }
-        select_rendered(&mut tab);
-        let cursor = tab.buffer.cursor();
-
-        if discard {
-            tab.discard_backend(remote_markdown(REPLACEMENT));
-        } else {
-            assert!(tab.apply_backend_reload(remote_markdown(REPLACEMENT)));
-        }
-
-        assert_rendered_selection_invalidated(&mut tab);
-        assert_eq!(tab.contents(), REPLACEMENT, "{WRONG_SOURCE}");
-        assert_eq!(tab.buffer.cursor(), cursor, "{SOURCE_DISTURBED}");
-        assert!(!tab.is_dirty(), "{CLEAN_START}");
     }
 
     #[test_case(false ; "clean_local_reload")]
@@ -2298,7 +2109,7 @@ mod tests {
         editor.open(&other, 0).unwrap();
         editor.open(&path, 0).unwrap();
 
-        let closed = WorkbenchPath::Local(other);
+        let closed = WorkbenchPath(other);
         editor.close_where(&|tab| tab.path == closed);
 
         assert_eq!(
@@ -2368,8 +2179,8 @@ mod tests {
         let mut tab = Tab::open(&path, 0).unwrap();
         tab.toggle_rendered();
 
-        let renamed = WorkbenchPath::Local(tmp.path().join(RENAMED_TEXT_FILE));
-        tab.rename(renamed, None, 0);
+        let renamed = WorkbenchPath(tmp.path().join(RENAMED_TEXT_FILE));
+        tab.rename(renamed, 0);
 
         assert!(!tab.is_rendered(), "{STILL_RENDERED}");
     }

@@ -5,7 +5,6 @@
 mod form;
 mod local;
 mod rows;
-mod sandbox;
 mod secrets;
 
 use std::mem;
@@ -20,8 +19,7 @@ use ratatui::Frame;
 use ratatui::layout::{Position, Rect};
 use ratatui::text::{Line, Span, Text};
 use workcell_tool_contract::shell_env::{
-    EnvPattern, EnvPatternError, ShellEnvironmentSelection, is_shell_startup_variable,
-    is_valid_variable_name, looks_secret, validate_literal,
+    EnvPattern, EnvPatternError, is_shell_startup_variable, is_valid_variable_name, looks_secret,
 };
 
 use crate::components::docs_link::DocsTopic;
@@ -35,10 +33,8 @@ use crate::theme;
 use form::{EnvForm, FormKey, FormKind};
 pub(crate) use local::LocalEnvironment;
 use local::local_rows;
-use rows::{EnvRow, FORWARDED_SECTION, RowAction, Unforward};
-pub(crate) use sandbox::GuestListing;
-use sandbox::sandbox_rows;
-use secrets::{LOCAL_ONLY, SECRETS_SECTION, secret_rows};
+use rows::{EnvRow, FORWARDED_SECTION, RowAction};
+use secrets::{SECRETS_SECTION, secret_rows};
 
 pub(crate) const ADD_LABEL: &str = "a";
 pub(crate) const EDIT_LABEL: &str = "e";
@@ -74,9 +70,6 @@ const COMMAND_KEYS: &[char] = &[
     RENEW_KEY,
 ];
 const TITLE: &str = " Environment ";
-const LOCAL_TAB: &str = "Local";
-const SANDBOX_TAB: &str = "Sandbox";
-const TAB_GAP: &str = "  ";
 const COUNT_SEPARATOR: &str = " · ";
 const LOADING: &str = "Loading…";
 const NOTHING: &str = "Nothing to show";
@@ -97,37 +90,11 @@ const REPLACE_SECRET_HINT: &str =
 const NOTHING_TO_REVEAL: &str = "This row has no value to reveal.";
 const LOCAL_SESSION: &str =
     "This session's shell runs on this machine. Changes apply from the next command.";
-const NOT_APPLIED: &str = "Not applied to this session";
-const UNSUPPORTED: &str =
-    "This sandbox's Workcell cannot forward guest variables; update its image.";
-const TRUNCATED: &str = "the guest listed only part of its environment";
 const CONFIRM_SUFFIX: &str = "Enter/y confirms, Esc cancels.";
 const LITERAL_WARNING_BYTES: usize = 24;
 const LOCAL_VALUE_HINT: &str = "A literal, {env:NAME} to read Caudra's own environment, or {file:PATH} to read a file. Tab switches fields, Enter saves, Esc cancels.";
-const SANDBOX_VALUE_HINT: &str = "A non-secret literal the guest receives as written. Tab switches fields, Enter saves, Esc cancels.";
 const LOCAL_PATTERN_HINT: &str =
     "An exact NAME or a NAME_* prefix of variables Caudra can see. Enter adds it, Esc cancels.";
-const SANDBOX_PATTERN_HINT: &str = "An exact NAME, a NAME_* prefix, or * for every name the guest admits. Enter adds it, Esc cancels.";
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum EnvTab {
-    Local,
-    Sandbox,
-}
-
-pub(crate) struct SandboxTarget {
-    pub(crate) name: String,
-    /// The saved profile edits persist to, besides this session.
-    pub(crate) profile: Option<String>,
-    pub(crate) supported: bool,
-}
-
-/// Where this session's shell commands run, which decides the tabs and what the banner says.
-pub(crate) enum EnvTarget {
-    Local,
-    Remote { label: String },
-    Sandbox(SandboxTarget),
-}
 
 pub(crate) enum EnvRequest {
     LoadLocal,
@@ -135,8 +102,6 @@ pub(crate) enum EnvRequest {
         file: Box<GlobalShellEnvFile>,
         edit: ShellEnvEdit,
     },
-    LoadSandbox,
-    EditSandbox(ShellEnvironmentSelection),
     Secret(SecretEdit),
 }
 
@@ -167,10 +132,6 @@ pub(crate) enum EnvReply {
         environment: Result<Box<LocalEnvironment>, String>,
         error: Option<String>,
     },
-    Sandbox {
-        listing: Result<GuestListing, String>,
-        error: Option<String>,
-    },
     /// Remembering `name` would replace a `set` entry the user wrote, so the modal asks first.
     ForeignEntry {
         environment: Result<Box<LocalEnvironment>, String>,
@@ -185,10 +146,10 @@ pub(crate) enum EnvAction {
     Request(EnvRequest),
 }
 
-/// One edit, before it is turned into the tab's own write.
+/// One edit, before it is turned into its write.
 enum Change {
     Forward(String),
-    Unforward(String, Unforward),
+    Unforward(String),
     SetValue { name: String, value: String },
     RemoveValue(String),
     AddPattern(EnvPattern),
@@ -209,10 +170,7 @@ enum Work {
 
 pub(crate) struct EnvModal {
     picker: ListPicker<EnvRow>,
-    target: EnvTarget,
-    tab: EnvTab,
     local: Option<LocalEnvironment>,
-    guest: Option<GuestListing>,
     form: Option<EnvForm>,
     pending: Option<Pending>,
     filtering: bool,
@@ -230,10 +188,7 @@ impl EnvModal {
     pub(crate) fn new() -> Self {
         Self {
             picker: ListPicker::new(),
-            target: EnvTarget::Local,
-            tab: EnvTab::Local,
             local: None,
-            guest: None,
             form: None,
             pending: None,
             filtering: false,
@@ -246,25 +201,8 @@ impl EnvModal {
         }
     }
 
-    pub(crate) fn open(&mut self, target: EnvTarget) -> EnvAction {
-        let tab = match target {
-            EnvTarget::Sandbox(_) => EnvTab::Sandbox,
-            EnvTarget::Local | EnvTarget::Remote { .. } => EnvTab::Local,
-        };
-        self.start(target, tab)
-    }
-
-    /// `/secrets`: the Local tab, with its first secret selected once the list loads.
-    pub(crate) fn open_secrets(&mut self, target: EnvTarget) -> EnvAction {
-        let action = self.start(target, EnvTab::Local);
-        self.focus_secrets = true;
-        action
-    }
-
-    fn start(&mut self, target: EnvTarget, tab: EnvTab) -> EnvAction {
+    pub(crate) fn open(&mut self) -> EnvAction {
         Overlay::close(self);
-        self.tab = tab;
-        self.target = target;
         self.picker
             .open_selectively_toggleable(Vec::new(), Vec::new(), Vec::new(), TITLE);
         let action = self.load();
@@ -272,12 +210,15 @@ impl EnvModal {
         action
     }
 
-    pub(crate) fn is_open(&self) -> bool {
-        self.picker.is_open()
+    /// `/secrets`: the modal, with its first secret selected once the list loads.
+    pub(crate) fn open_secrets(&mut self) -> EnvAction {
+        let action = self.open();
+        self.focus_secrets = true;
+        action
     }
 
-    pub(crate) fn tab(&self) -> EnvTab {
-        self.tab
+    pub(crate) fn is_open(&self) -> bool {
+        self.picker.is_open()
     }
 
     pub(crate) fn receive(&mut self, reply: EnvReply) {
@@ -292,9 +233,6 @@ impl EnvModal {
                 environment.map(|local| self.local = Some(*local)).err(),
                 error,
             ),
-            EnvReply::Sandbox { listing, error } => {
-                (listing.map(|guest| self.guest = Some(guest)).err(), error)
-            }
             EnvReply::ForeignEntry { environment, name } => {
                 self.pending = Some(Pending {
                     prompt: foreign_prompt(&name),
@@ -439,9 +377,6 @@ impl EnvModal {
             }
             return EnvAction::Consumed;
         }
-        if matches!(key.code, KeyCode::Tab | KeyCode::BackTab) {
-            return self.switch_tab();
-        }
         match plain_char(&key) {
             Some(TOGGLE_KEY) => self.picker_key(key::ENTER.to_key_event()),
             Some(ADD_KEY) => self.open_value_form(false),
@@ -480,56 +415,16 @@ impl EnvModal {
         }
     }
 
-    fn switch_tab(&mut self) -> EnvAction {
-        if !matches!(self.target, EnvTarget::Sandbox(_)) || self.work == Some(Work::Write) {
-            return EnvAction::Consumed;
-        }
-        self.tab = match self.tab {
-            EnvTab::Local => EnvTab::Sandbox,
-            EnvTab::Sandbox => EnvTab::Local,
-        };
-        self.revealed = None;
-        self.error = None;
-        self.picker.clear_search();
-        self.picker.select(0);
-        self.stale = true;
-        self.load()
-    }
-
     fn load(&mut self) -> EnvAction {
-        if !self.supported() {
-            self.work = None;
-            return EnvAction::Consumed;
-        }
         self.work = Some(Work::Load);
-        EnvAction::Request(match self.tab {
-            EnvTab::Local => EnvRequest::LoadLocal,
-            EnvTab::Sandbox => EnvRequest::LoadSandbox,
-        })
-    }
-
-    /// Whether the active tab can list and change anything at all.
-    fn supported(&self) -> bool {
-        match (&self.target, self.tab) {
-            (EnvTarget::Sandbox(sandbox), EnvTab::Sandbox) => sandbox.supported,
-            _ => true,
-        }
-    }
-
-    fn loaded(&self) -> bool {
-        match self.tab {
-            EnvTab::Local => self.local.is_some(),
-            EnvTab::Sandbox => self.guest.is_some(),
-        }
+        EnvAction::Request(EnvRequest::LoadLocal)
     }
 
     /// Why no edit can start now.
     fn blocked(&self) -> Option<&'static str> {
-        if !self.supported() {
-            Some(UNSUPPORTED)
-        } else if self.work == Some(Work::Write) {
+        if self.work == Some(Work::Write) {
             Some(BUSY)
-        } else if !self.loaded() {
+        } else if self.local.is_none() {
             Some(NOT_LOADED)
         } else {
             None
@@ -550,7 +445,7 @@ impl EnvModal {
         };
         let change = match &row.action {
             RowAction::Forward => Change::Forward(row.name.clone()),
-            RowAction::Unforward(how) => Change::Unforward(row.name.clone(), how.clone()),
+            RowAction::Unforward => Change::Unforward(row.name.clone()),
             RowAction::None
             | RowAction::SetEntry
             | RowAction::Pattern(_)
@@ -575,7 +470,7 @@ impl EnvModal {
                     name: row.name.clone(),
                     scope: *scope,
                 })),
-                RowAction::None | RowAction::Forward | RowAction::Unforward(_) => None,
+                RowAction::None | RowAction::Forward | RowAction::Unforward => None,
             });
         let Some(change) = change else {
             self.message = Some(DELETE_HINT.to_owned());
@@ -595,12 +490,8 @@ impl EnvModal {
             self.form = Some(EnvForm::secret(Some(&name), scope, REPLACE_SECRET_HINT));
             return EnvAction::Consumed;
         }
-        let (secret, hint) = match self.tab {
-            EnvTab::Local => (true, LOCAL_VALUE_HINT),
-            EnvTab::Sandbox => (false, SANDBOX_VALUE_HINT),
-        };
         if !editing {
-            self.form = Some(EnvForm::value(None, secret, hint));
+            self.form = Some(EnvForm::value(None, LOCAL_VALUE_HINT));
             return EnvAction::Consumed;
         }
         let existing = self
@@ -610,7 +501,7 @@ impl EnvModal {
             .and_then(|row| Some((row.name.clone(), self.set_value(&row.name)?.to_owned())));
         match existing {
             Some((name, value)) => {
-                self.form = Some(EnvForm::value(Some((&name, &value)), secret, hint));
+                self.form = Some(EnvForm::value(Some((&name, &value)), LOCAL_VALUE_HINT));
             }
             None => self.message = Some(EDIT_HINT.to_owned()),
         }
@@ -618,10 +509,6 @@ impl EnvModal {
     }
 
     fn open_secret_form(&mut self) -> EnvAction {
-        if !self.holds_secrets() {
-            self.message = Some(LOCAL_ONLY.to_owned());
-            return EnvAction::Consumed;
-        }
         if !self.refuse_if_blocked() {
             self.form = Some(EnvForm::secret(
                 None,
@@ -680,11 +567,6 @@ impl EnvModal {
         expired
     }
 
-    /// Whether this tab lists the session's secrets: only a shell on this machine receives them.
-    fn holds_secrets(&self) -> bool {
-        self.tab == EnvTab::Local && matches!(self.target, EnvTarget::Local)
-    }
-
     fn selected_secret(&self) -> Option<(String, SecretScope)> {
         let row = self.picker.selected_item()?;
         match row.action {
@@ -697,19 +579,17 @@ impl EnvModal {
         if self.refuse_if_blocked() {
             return EnvAction::Consumed;
         }
-        self.form = Some(EnvForm::pattern(match self.tab {
-            EnvTab::Local => LOCAL_PATTERN_HINT,
-            EnvTab::Sandbox => SANDBOX_PATTERN_HINT,
-        }));
+        self.form = Some(EnvForm::pattern(LOCAL_PATTERN_HINT));
         EnvAction::Consumed
     }
 
     fn set_value(&self, name: &str) -> Option<&str> {
-        match self.tab {
-            EnvTab::Local => self.local.as_ref()?.file.set().get(name),
-            EnvTab::Sandbox => self.guest.as_ref()?.selection.set.get(name),
-        }
-        .map(String::as_str)
+        self.local
+            .as_ref()?
+            .file
+            .set()
+            .get(name)
+            .map(String::as_str)
     }
 
     fn submit_form(&mut self) -> EnvAction {
@@ -720,12 +600,12 @@ impl EnvModal {
         let checked = match form.kind {
             FormKind::Value => {
                 let value = form.value_text();
-                self.check_value(&name, &value)
+                Self::check_value(&name, &value)
                     .map(|warning| (Change::SetValue { name, value }, warning))
             }
-            FormKind::Pattern => self
-                .check_pattern(&name)
-                .map(|pattern| (Change::AddPattern(pattern), None)),
+            FormKind::Pattern => {
+                Self::check_pattern(&name).map(|pattern| (Change::AddPattern(pattern), None))
+            }
             FormKind::Secret(scope) => {
                 let value = SecretValue::new(form.value_text());
                 check_secret(&name, &value).map(|()| {
@@ -747,12 +627,7 @@ impl EnvModal {
     }
 
     /// The value's refusal, or the warning a literal that looks like a credential earns.
-    fn check_value(&self, name: &str, value: &str) -> Result<Option<String>, String> {
-        if self.tab == EnvTab::Sandbox {
-            return validate_literal(name, value)
-                .map(|()| None)
-                .map_err(|error| error.to_string());
-        }
+    fn check_value(name: &str, value: &str) -> Result<Option<String>, String> {
         if !is_valid_variable_name(name) {
             return Err(EnvPatternError::Invalid(name.to_owned()).to_string());
         }
@@ -766,9 +641,9 @@ impl EnvModal {
         )
     }
 
-    fn check_pattern(&self, text: &str) -> Result<EnvPattern, String> {
+    fn check_pattern(text: &str) -> Result<EnvPattern, String> {
         let pattern = EnvPattern::parse(text).map_err(|error| error.to_string())?;
-        if pattern == EnvPattern::All && self.tab == EnvTab::Local {
+        if pattern == EnvPattern::All {
             return Err(ShellEnvError::Everything.to_string());
         }
         if let Some(name) = pattern.reserved_capture() {
@@ -778,10 +653,7 @@ impl EnvModal {
     }
 
     fn sensitive_match(&self, pattern: &EnvPattern) -> Option<String> {
-        match self.tab {
-            EnvTab::Local => self.local.as_ref()?.sensitive_match(pattern),
-            EnvTab::Sandbox => self.guest.as_ref()?.sensitive_match(pattern),
-        }
+        self.local.as_ref()?.sensitive_match(pattern)
     }
 
     fn confirm_or_commit(&mut self, change: Change) -> EnvAction {
@@ -792,16 +664,13 @@ impl EnvModal {
             Change::AddPattern(pattern) => self
                 .sensitive_match(pattern)
                 .map(|name| sensitive_prompt(&name)),
-            Change::Unforward(name, Unforward::Everything) => Some(format!(
-                "Switch from * to an explicit list without {name}? {CONFIRM_SUFFIX}"
-            )),
             Change::RemoveValue(name) => Some(format!("Stop setting {name}? {CONFIRM_SUFFIX}")),
             Change::RemovePattern(raw) => Some(format!(
                 "Stop forwarding {}? {CONFIRM_SUFFIX}",
                 escape_terminal_controls(raw)
             )),
             Change::Secret(SecretEdit::Delete { name, .. }) => Some(delete_secret_prompt(name)),
-            Change::Unforward(_, Unforward::Exact)
+            Change::Unforward(_)
             | Change::SetValue { .. }
             | Change::Secret(
                 SecretEdit::Save { .. } | SecretEdit::Move { .. } | SecretEdit::Extend { .. },
@@ -817,27 +686,15 @@ impl EnvModal {
     }
 
     fn commit(&mut self, change: Change) -> EnvAction {
-        let request = match self.tab {
-            EnvTab::Local => self
-                .local
-                .as_ref()
-                .map(|local| local_request(&local.file, change))
-                .ok_or_else(|| NOT_LOADED.to_owned()),
-            EnvTab::Sandbox => self
-                .guest
-                .as_ref()
-                .ok_or_else(|| NOT_LOADED.to_owned())
-                .and_then(|guest| guest.edited(change))
-                .map(EnvRequest::EditSandbox),
-        };
-        match request {
-            Ok(request) => {
+        match self.local.as_ref() {
+            Some(local) => {
+                let request = local_request(&local.file, change);
                 self.work = Some(Work::Write);
                 self.error = None;
                 EnvAction::Request(request)
             }
-            Err(error) => {
-                self.error = Some(error);
+            None => {
+                self.error = Some(NOT_LOADED.to_owned());
                 EnvAction::Consumed
             }
         }
@@ -884,15 +741,15 @@ impl EnvModal {
         if !self.is_open() {
             return;
         }
-        let mut rows = match self.tab {
-            EnvTab::Local => self.local.as_ref().map(|local| {
-                let mut rows = secret_rows(&local.secrets, self.holds_secrets());
+        let mut rows = self
+            .local
+            .as_ref()
+            .map(|local| {
+                let mut rows = secret_rows(&local.secrets);
                 rows.extend(local_rows(local));
                 rows
-            }),
-            EnvTab::Sandbox => self.guest.as_ref().map(sandbox_rows),
-        }
-        .unwrap_or_default();
+            })
+            .unwrap_or_default();
         if let Some((section, name)) = &self.revealed
             && let Some(row) = rows
                 .iter_mut()
@@ -943,59 +800,19 @@ impl EnvModal {
         lines
     }
 
-    /// The tabs, the banner and the counts, which every row shares above its note.
+    /// The banner and the counts, which every row shares above its note.
     fn header_lines<'a>(&self, rows: impl Iterator<Item = &'a EnvRow>) -> Vec<Line<'static>> {
-        let t = theme::current();
-        let mut lines = Vec::new();
-        if let EnvTarget::Sandbox(sandbox) = &self.target {
-            let style = |tab| match self.tab == tab {
-                true => t.item_selected,
-                false => t.tool_dim,
-            };
-            lines.push(Line::from(vec![
-                Span::styled(format!(" {LOCAL_TAB} "), style(EnvTab::Local)),
-                Span::raw(TAB_GAP),
-                Span::styled(
-                    format!(" {SANDBOX_TAB} {} ", sandbox.name),
-                    style(EnvTab::Sandbox),
-                ),
-            ]));
-        }
-        lines.push(Line::from(self.banner()));
-        if self.loaded() {
-            lines.push(Line::from(Span::styled(self.counts(rows), t.tool_dim)));
+        let mut lines = vec![Line::from(LOCAL_SESSION)];
+        if self.local.is_some() {
+            lines.push(Line::from(Span::styled(
+                Self::counts(rows),
+                theme::current().tool_dim,
+            )));
         }
         lines
     }
 
-    fn banner(&self) -> String {
-        match (&self.target, self.tab) {
-            (EnvTarget::Local, _) => LOCAL_SESSION.to_owned(),
-            (EnvTarget::Remote { label }, _) => format!(
-                "{NOT_APPLIED}: the shell runs on {}, whose environment its operator sets. These settings apply to local sessions.",
-                escape_terminal_controls(label)
-            ),
-            (EnvTarget::Sandbox(sandbox), EnvTab::Local) => format!(
-                "This session's shell runs in sandbox {}, so these settings apply to local sessions.",
-                sandbox.name
-            ),
-            (EnvTarget::Sandbox(sandbox), EnvTab::Sandbox) if !sandbox.supported => {
-                UNSUPPORTED.to_owned()
-            }
-            (EnvTarget::Sandbox(sandbox), EnvTab::Sandbox) => match &sandbox.profile {
-                Some(profile) => format!(
-                    "This session's shell runs in sandbox {}. Changes apply from the next command and are saved to profile {profile}.",
-                    sandbox.name
-                ),
-                None => format!(
-                    "This session's shell runs in sandbox {}. Changes apply from the next command, for this session only.",
-                    sandbox.name
-                ),
-            },
-        }
-    }
-
-    fn counts<'a>(&self, rows: impl Iterator<Item = &'a EnvRow>) -> String {
+    fn counts<'a>(rows: impl Iterator<Item = &'a EnvRow>) -> String {
         let rows: Vec<&EnvRow> = rows.filter(|row| row.section != SECRETS_SECTION).collect();
         let forwarded = rows
             .iter()
@@ -1003,17 +820,12 @@ impl EnvModal {
             .count();
         let visible = rows.iter().filter(|row| row.is_variable()).count();
         let withheld = rows.iter().filter(|row| row.is_disabled()).count();
-        let mut counts = [
+        [
             format!("{forwarded} forwarded"),
             format!("{visible} visible"),
             format!("{withheld} not forwardable"),
         ]
-        .join(COUNT_SEPARATOR);
-        if self.tab == EnvTab::Sandbox && self.guest.as_ref().is_some_and(|guest| guest.truncated) {
-            counts.push_str(COUNT_SEPARATOR);
-            counts.push_str(TRUNCATED);
-        }
-        counts
+        .join(COUNT_SEPARATOR)
     }
 
     fn footer(&self) -> FooterBuilder {
@@ -1021,12 +833,8 @@ impl EnvModal {
             confirm_footer
         } else if self.filtering {
             filter_footer
-        } else if !self.supported() {
-            read_only_footer
         } else if self.selected_secret().is_some() {
             secret_footer
-        } else if matches!(self.target, EnvTarget::Sandbox(_)) {
-            tabbed_footer
         } else {
             browse_footer
         }
@@ -1052,7 +860,6 @@ impl Overlay for EnvModal {
     fn close(&mut self) {
         self.picker.close();
         self.local = None;
-        self.guest = None;
         self.form = None;
         self.pending = None;
         self.filtering = false;
@@ -1076,7 +883,7 @@ impl Overlay for EnvModal {
 fn local_request(file: &GlobalShellEnvFile, change: Change) -> EnvRequest {
     let edit = match change {
         Change::Forward(name) => ShellEnvEdit::AddPass(EnvPattern::Exact(name)),
-        Change::Unforward(name, _) => ShellEnvEdit::RemovePass(name),
+        Change::Unforward(name) => ShellEnvEdit::RemovePass(name),
         Change::SetValue { name, value } => ShellEnvEdit::SetValue { name, value },
         Change::RemoveValue(name) => ShellEnvEdit::RemoveValue(name),
         Change::AddPattern(pattern) => ShellEnvEdit::AddPass(pattern),
@@ -1149,17 +956,6 @@ fn browse_footer() -> Vec<Hint> {
     hints
 }
 
-fn tabbed_footer() -> Vec<Hint> {
-    let mut hints = browse_hints();
-    hints.push(Hint::bind(key::TAB, "tab"));
-    hints.push(Hint::bind(key::ESC, "close"));
-    hints
-}
-
-fn read_only_footer() -> Vec<Hint> {
-    vec![Hint::bind(key::TAB, "tab"), Hint::bind(key::ESC, "close")]
-}
-
 fn filter_footer() -> Vec<Hint> {
     vec![
         Hint::bind(key::ENTER, "keep filter"),
@@ -1176,14 +972,13 @@ fn confirm_footer() -> Vec<Hint> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::{BTreeMap, HashSet};
+    use std::collections::HashSet;
     use std::fs;
     use std::path::{Path, PathBuf};
     use std::time::{Duration, SystemTime};
 
     use caudra_config::EnvSource;
     use caudra_config::interpolation::FILE_OPEN;
-    use caudra_workcell::host_contract::{EnvironmentEntry, EnvironmentEntryState};
     use crossterm::event::KeyCode;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
@@ -1192,7 +987,6 @@ mod tests {
 
     use super::local::{HostVariable, NOT_FORWARDABLE_SECTION, PROJECT_NOTE};
     use super::rows::{BUILT_IN_STATE, MASK};
-    use super::sandbox::{STRIPPED_DETAIL, STRIPPED_SECTION};
     use super::secrets::{ALL_SESSIONS_STATE, EXPIRED_STATE, REMEMBERED_BADGE, SESSION_BADGE};
     use super::*;
     use crate::components::{buffer_text, key};
@@ -1204,11 +998,6 @@ mod tests {
     const OTHER_VALUE: &str = "release-candidate-2026";
     const PLAIN_NAME: &str = "MY_TOOL_FLAG";
     const BUILT_IN_NAME: &str = "PATH";
-    const REMOTE_LABEL: &str = "build-box";
-    const SANDBOX_NAME: &str = "dev";
-    const STRIPPED_NAME: &str = "WORKCELL_API_KEY";
-    const FIRST_GUEST: &str = "GUEST_ONE";
-    const SECOND_GUEST: &str = "GUEST_TWO";
     const SCREEN_WIDTH: u16 = 160;
     const SCREEN_HEIGHT: u16 = 40;
     const NARROW_SCREEN_WIDTH: u16 = 72;
@@ -1284,20 +1073,14 @@ mod tests {
     }
 
     fn local_fixture(config: &str, variables: &[(&str, &str, EnvSource)]) -> LocalFixture {
-        opened(
-            |_| config.to_owned(),
-            variables,
-            &[],
-            |modal| modal.open(EnvTarget::Local),
-        )
+        opened(|_| config.to_owned(), variables, &[], |modal| modal.open())
     }
 
     fn secrets_fixture(
         config: impl FnOnce(&Path) -> String,
         secrets: &[SecretListing],
-        target: EnvTarget,
     ) -> LocalFixture {
-        opened(config, &[], secrets, |modal| modal.open_secrets(target))
+        opened(config, &[], secrets, EnvModal::open_secrets)
     }
 
     fn no_config(_: &Path) -> String {
@@ -1309,30 +1092,6 @@ mod tests {
             "[agent.shell_env]\nset = {{ {REMEMBERED_SECRET} = \"{{file:{}}}\" }}\n",
             directory.join(REMEMBERED_SECRET).display()
         )
-    }
-
-    fn sandbox_modal(supported: bool, listing: GuestListing) -> EnvModal {
-        let mut modal = EnvModal::new();
-        modal.open(EnvTarget::Sandbox(SandboxTarget {
-            name: SANDBOX_NAME.to_owned(),
-            profile: None,
-            supported,
-        }));
-        if supported {
-            modal.receive(EnvReply::Sandbox {
-                listing: Ok(listing),
-                error: None,
-            });
-        }
-        modal
-    }
-
-    fn guest(name: &str, value: Option<&str>, state: EnvironmentEntryState) -> EnvironmentEntry {
-        EnvironmentEntry {
-            name: name.to_owned(),
-            value: value.map(str::to_owned),
-            state,
-        }
     }
 
     fn render(modal: &mut EnvModal) -> String {
@@ -1384,8 +1143,7 @@ mod tests {
     #[test_case("{env:CAUDRA_DEPLOY_TOKEN}", false; "variable_reference")]
     #[test_case("{file:~/.secrets/deploy-token}", false; "file_reference")]
     fn only_a_literal_credential_earns_the_plain_text_warning(value: &str, warned: bool) {
-        let fixture = local_fixture("", &[]);
-        let warning = fixture.modal.check_value(SECRET_NAME, value).unwrap();
+        let warning = EnvModal::check_value(SECRET_NAME, value).unwrap();
         assert_eq!(warning.is_some(), warned, "{warning:?}");
     }
 
@@ -1493,7 +1251,7 @@ mod tests {
         modal.handle_text(pattern, false);
         assert!(matches!(press(modal, KeyCode::Enter), EnvAction::Consumed));
         assert!(modal.form.is_some());
-        assert_eq!(modal.check_pattern(pattern).unwrap_err(), error);
+        assert_eq!(EnvModal::check_pattern(pattern).unwrap_err(), error);
     }
 
     #[test]
@@ -1509,87 +1267,6 @@ mod tests {
             press(modal, KeyCode::Char(TOGGLE_KEY)),
             EnvAction::Consumed
         ));
-    }
-
-    #[test]
-    fn a_remote_session_says_the_settings_do_not_apply() {
-        let mut modal = EnvModal::new();
-        modal.open(EnvTarget::Remote {
-            label: REMOTE_LABEL.to_owned(),
-        });
-        let banner = modal.banner();
-        assert!(banner.starts_with(NOT_APPLIED));
-        assert!(banner.contains(REMOTE_LABEL));
-        assert_eq!(modal.tab(), EnvTab::Local);
-    }
-
-    #[test]
-    fn withheld_guest_rows_show_no_value() {
-        let modal = sandbox_modal(
-            true,
-            GuestListing {
-                selection: ShellEnvironmentSelection::everything(),
-                entries: vec![guest(STRIPPED_NAME, None, EnvironmentEntryState::Stripped)],
-                truncated: false,
-            },
-        );
-        let stripped = row(&modal, STRIPPED_NAME);
-        assert_eq!(stripped.section, STRIPPED_SECTION);
-        assert_eq!(stripped.detail(), Some(STRIPPED_DETAIL));
-        assert!(!stripped.revealable());
-        assert!(stripped.is_disabled());
-    }
-
-    #[test]
-    fn turning_off_one_name_under_star_confirms_an_explicit_list() {
-        let mut modal = sandbox_modal(
-            true,
-            GuestListing {
-                selection: ShellEnvironmentSelection::everything(),
-                entries: vec![
-                    guest(FIRST_GUEST, Some("1"), EnvironmentEntryState::Forwarded),
-                    guest(SECOND_GUEST, Some("2"), EnvironmentEntryState::Forwarded),
-                ],
-                truncated: false,
-            },
-        );
-        select(&mut modal, FIRST_GUEST);
-        assert!(matches!(
-            press(&mut modal, KeyCode::Char(TOGGLE_KEY)),
-            EnvAction::Consumed
-        ));
-        assert!(info(&modal).contains(&format!(
-            "Switch from * to an explicit list without {FIRST_GUEST}?"
-        )));
-        match press(&mut modal, KeyCode::Char(CONFIRM_KEY)) {
-            EnvAction::Request(EnvRequest::EditSandbox(selection)) => assert_eq!(
-                selection,
-                ShellEnvironmentSelection {
-                    pass: vec![EnvPattern::Exact(SECOND_GUEST.into())],
-                    set: BTreeMap::new(),
-                }
-            ),
-            _ => panic!("expected a sandbox edit"),
-        }
-    }
-
-    #[test]
-    fn an_unsupported_sandbox_is_read_only() {
-        let mut modal = sandbox_modal(
-            false,
-            GuestListing {
-                selection: ShellEnvironmentSelection::default(),
-                entries: Vec::new(),
-                truncated: false,
-            },
-        );
-        assert_eq!(modal.banner(), UNSUPPORTED);
-        assert!(matches!(
-            press(&mut modal, KeyCode::Char(ADD_KEY)),
-            EnvAction::Consumed
-        ));
-        assert!(modal.form.is_none());
-        assert!(info(&modal).contains(UNSUPPORTED));
     }
 
     fn listing(name: &str, scope: SecretScope, expires_at: Option<SystemTime>) -> SecretListing {
@@ -1639,7 +1316,7 @@ mod tests {
 
     #[test]
     fn secret_rows_show_names_badges_and_lifetimes_but_no_value_even_when_revealed() {
-        let mut fixture = secrets_fixture(remembered_config, &every_scope(), EnvTarget::Local);
+        let mut fixture = secrets_fixture(remembered_config, &every_scope());
         let modal = &mut fixture.modal;
         let screen = render(modal);
         for shown in [
@@ -1672,7 +1349,6 @@ mod tests {
         let fixture = secrets_fixture(
             remembered_config,
             &[listing(REMEMBERED_SECRET, SecretScope::Remembered, None)],
-            EnvTarget::Local,
         );
         let listed: Vec<_> = rows(&fixture.modal)
             .into_iter()
@@ -1688,7 +1364,7 @@ mod tests {
         name: &str,
         scope: SecretScope,
     ) {
-        let mut fixture = secrets_fixture(remembered_config, &every_scope(), EnvTarget::Local);
+        let mut fixture = secrets_fixture(remembered_config, &every_scope());
         let modal = &mut fixture.modal;
         select_secret(modal, name);
 
@@ -1715,7 +1391,7 @@ mod tests {
 
     #[test]
     fn s_opens_a_form_for_a_new_session_secret() {
-        let mut fixture = secrets_fixture(no_config, &[], EnvTarget::Local);
+        let mut fixture = secrets_fixture(no_config, &[]);
         let modal = &mut fixture.modal;
         assert!(!modal.text_key(Some(key(KeyCode::Char(SECRET_KEY)))));
 
@@ -1729,7 +1405,7 @@ mod tests {
     #[test_case(SESSION_SECRET, SecretScope::Session ; "session")]
     #[test_case(REMEMBERED_SECRET, SecretScope::Remembered ; "remembered")]
     fn d_asks_before_deleting_a_secret(name: &str, scope: SecretScope) {
-        let mut fixture = secrets_fixture(remembered_config, &every_scope(), EnvTarget::Local);
+        let mut fixture = secrets_fixture(remembered_config, &every_scope());
         let modal = &mut fixture.modal;
         select_secret(modal, name);
 
@@ -1747,7 +1423,7 @@ mod tests {
 
     #[test]
     fn m_asks_before_remembering_over_a_set_entry_the_user_wrote() {
-        let mut fixture = secrets_fixture(no_config, &every_scope(), EnvTarget::Local);
+        let mut fixture = secrets_fixture(no_config, &every_scope());
         let modal = &mut fixture.modal;
         select_secret(modal, SESSION_SECRET);
         assert!(!modal.text_key(Some(key(KeyCode::Char(MOVE_KEY)))));
@@ -1778,7 +1454,7 @@ mod tests {
 
     #[test]
     fn m_keeps_a_remembered_secret_for_this_session_only() {
-        let mut fixture = secrets_fixture(remembered_config, &every_scope(), EnvTarget::Local);
+        let mut fixture = secrets_fixture(remembered_config, &every_scope());
         let modal = &mut fixture.modal;
         select_secret(modal, REMEMBERED_SECRET);
 
@@ -1793,7 +1469,7 @@ mod tests {
 
     #[test]
     fn an_expired_secret_is_not_moved() {
-        let mut fixture = secrets_fixture(no_config, &every_scope(), EnvTarget::Local);
+        let mut fixture = secrets_fixture(no_config, &every_scope());
         let modal = &mut fixture.modal;
         select_secret(modal, EXPIRED_SECRET);
 
@@ -1806,7 +1482,7 @@ mod tests {
 
     #[test]
     fn r_extends_a_session_secret() {
-        let mut fixture = secrets_fixture(no_config, &every_scope(), EnvTarget::Local);
+        let mut fixture = secrets_fixture(no_config, &every_scope());
         let modal = &mut fixture.modal;
         select_secret(modal, SESSION_SECRET);
 
@@ -1819,7 +1495,7 @@ mod tests {
     #[test_case(EXPIRED_SECRET, EXPIRED_HINT ; "expired")]
     #[test_case(REMEMBERED_SECRET, NEVER_EXPIRES ; "remembered")]
     fn r_says_why_a_secret_is_not_extended(name: &str, reason: &str) {
-        let mut fixture = secrets_fixture(remembered_config, &every_scope(), EnvTarget::Local);
+        let mut fixture = secrets_fixture(remembered_config, &every_scope());
         let modal = &mut fixture.modal;
         select_secret(modal, name);
 
@@ -1845,7 +1521,7 @@ mod tests {
 
     #[test]
     fn moving_the_selection_never_resizes_the_popup() {
-        let mut fixture = secrets_fixture(remembered_config, &every_scope(), EnvTarget::Local);
+        let mut fixture = secrets_fixture(remembered_config, &every_scope());
         let modal = &mut fixture.modal;
         let mut terminal =
             Terminal::new(TestBackend::new(NARROW_SCREEN_WIDTH, SCREEN_HEIGHT)).unwrap();
@@ -1861,38 +1537,11 @@ mod tests {
         assert!(popups.iter().all(|popup| *popup == popups[0]), "{popups:?}");
     }
 
-    #[test_case(EnvTarget::Remote { label: REMOTE_LABEL.to_owned() } ; "remote")]
-    #[test_case(EnvTarget::Sandbox(SandboxTarget {
-        name: SANDBOX_NAME.to_owned(),
-        profile: None,
-        supported: true,
-    }) ; "sandbox")]
-    fn a_shell_elsewhere_shows_one_note_instead_of_the_secrets(target: EnvTarget) {
-        let mut fixture = secrets_fixture(no_config, &every_scope(), target);
-        let modal = &mut fixture.modal;
-
-        let section: Vec<_> = rows(modal)
-            .into_iter()
-            .filter(|row| row.section == SECRETS_SECTION)
-            .collect();
-        let [note] = section.as_slice() else {
-            panic!("expected one note row");
-        };
-        assert_eq!(note.name, LOCAL_ONLY);
-        assert!(note.is_disabled());
-        assert!(!render(modal).contains(SESSION_SECRET));
-
-        press(modal, KeyCode::Char(SECRET_KEY));
-        assert!(modal.form.is_none());
-        assert!(info(modal).contains(LOCAL_ONLY));
-    }
-
     #[test]
     fn secrets_selects_the_first_secret() {
         let fixture = secrets_fixture(
             |_| format!("[agent.shell_env]\nset = {{ {PLAIN_NAME} = \"on\" }}\n"),
             &every_scope(),
-            EnvTarget::Local,
         );
         let selected = fixture.modal.picker.selected_item().unwrap();
         assert_eq!(selected.name, SESSION_SECRET);
@@ -1901,7 +1550,7 @@ mod tests {
 
     #[test]
     fn secrets_without_any_says_how_to_save_one() {
-        let fixture = secrets_fixture(no_config, &[], EnvTarget::Local);
+        let fixture = secrets_fixture(no_config, &[]);
         assert!(info(&fixture.modal).contains(NO_SECRETS));
     }
 }

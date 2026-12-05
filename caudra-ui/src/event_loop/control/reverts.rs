@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use caudra_agent::PromptAdmission;
-use caudra_agent::agent::change_recording::{ChangeRecorder, ChangeSource, RecordClient};
+use caudra_agent::agent::change_recording::{ChangeRecorder, RecordClient};
 use caudra_agent::session::changes::{
     ChangeStores, NO_RECORDED_CHANGES, PREVIEW_OUTRUN, holder_of,
 };
@@ -148,7 +148,7 @@ impl Recorded {
     fn record_runs(&mut self) {
         let app = &mut self.sessions[0].app;
         let recorder = ChangeRecorder::new(
-            ChangeSource::Bound(Arc::clone(&self.service)),
+            Arc::clone(&self.service),
             holder_of(app.state.session.id).unwrap(),
             self.file.parent().unwrap().to_path_buf(),
             &app.snapshots_config,

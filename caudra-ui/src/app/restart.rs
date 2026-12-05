@@ -334,9 +334,7 @@ impl App {
             let call_id = host.call_ids.fresh();
             let (_trigger, cancel) = CancelToken::new();
             let resumed = async {
-                let mut ctx =
-                    crate::agent::task_context(&host, cancel, events, &call_id)
-                        .await?;
+                let mut ctx = host.tool_context(cancel, events, &call_id).await?;
                 ctx.plan = plan;
                 ctx.opts = opts;
                 ctx.jobs = Some(runtime.main_scope());
@@ -366,13 +364,9 @@ impl App {
         let session = self.state.session.id;
         smol::spawn(async move {
             let (_trigger, cancel) = CancelToken::new();
-            let context = crate::agent::task_context(
-                &host,
-                cancel,
-                events,
-                &code_resume.call_id,
-            )
-            .await;
+            let context = host
+                .tool_context(cancel, events, &code_resume.call_id)
+                .await;
             match context {
                 Ok(mut ctx) => {
                     ctx.plan = plan;

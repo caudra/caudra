@@ -68,10 +68,9 @@ use self::code::view::{ServerState, ServerView, ToolView, cut_instructions};
 #[cfg(debug_assertions)]
 use self::config::STDIO_TRANSPORT;
 use self::config::{
-    LocalExecutionPolicy, McpConfig, McpConfigErrors, McpConfigSource, McpReviewSummary,
-    McpServerInfo, McpServerStatus, OauthClientConfig, RawServerConfig, RawTransport, ServerConfig,
-    Transport, authority_digest, complete, load_config, load_config_from, load_global_config,
-    load_global_config_from, marked_authority_digest, merge_lent, parse_server,
+    McpConfig, McpConfigErrors, McpConfigSource, McpReviewSummary, McpServerInfo, McpServerStatus,
+    OauthClientConfig, RawServerConfig, RawTransport, ServerConfig, Transport, authority_digest,
+    complete, load_config, load_config_from, marked_authority_digest, merge_lent, parse_server,
     requires_project_trust, resolve_http_addresses, review_summary, risky_ip, security_digest,
     transport_kind,
 };
@@ -517,8 +516,6 @@ struct McpManagerInner {
     entries: Vec<ServerEntry>,
     state_dir: Option<StateDir>,
     generation: u64,
-    /// Fixed at startup: a reload may never relax how local servers run.
-    local_execution: LocalExecutionPolicy,
     /// Where [`McpCommand::Reread`] reads the files from: the project the
     /// servers started for, and the global config directory.
     project_root: Option<PathBuf>,
@@ -1238,9 +1235,8 @@ impl McpHandle {
         }
     }
 
-    /// Moves the running servers onto `config`, loaded by `config::try_load_config`,
-    /// or `config::try_load_global_config` for a `start_global*` handle; a config
-    /// loaded under another execution policy is ignored. A server whose definition and
+    /// Moves the running servers onto `config`, loaded by `config::try_load_config`.
+    /// A server whose definition and
     /// enabled state held keeps its connection; a removed or disabled one stops
     /// and its tools leave the index; an added or changed one is rebuilt under
     /// the startup rules, so one whose reviewed definition changed parks as
@@ -1392,24 +1388,6 @@ pub async fn start_connected(cwd: &Path) -> (Option<McpHandle>, McpConfigErrors)
         handle.ready().await;
     }
     (handle, config_errors)
-}
-
-pub async fn start_global_connected(cwd: &Path) -> (Option<McpHandle>, McpConfigErrors) {
-    let cwd = cwd.to_owned();
-    let (config, config_errors) = smol::unblock(move || load_global_config(&cwd)).await;
-    let handle = start_with_config(config);
-    if let Some(handle) = &handle {
-        handle.ready().await;
-    }
-    (handle, config_errors)
-}
-
-/// The global file's servers under a remote session's rules, in a manager
-/// that runs even with none, so a [`McpCommand::Reread`] adds the first.
-pub async fn start_global(cwd: &Path) -> (McpHandle, McpConfigErrors) {
-    let cwd = cwd.to_owned();
-    let (config, config_errors) = smol::unblock(move || load_global_config(&cwd)).await;
-    (start_rereadable(config), config_errors)
 }
 
 /// `start` plus servers declared at runtime, in a manager that runs even
@@ -1877,33 +1855,19 @@ enum Reread {
     LentOnly(McpConfig),
 }
 
-/// The files `inner` started from as they are now: the global file alone for
-/// servers that run under a remote session's rules, else the global and the
+/// The files `inner` started from as they are now: the global file and the
 /// project's. When one does not load, the servers the hub lends now, so one
 /// it took back goes even then. `None` when it started from no file.
 async fn reread(inner: &McpManagerInner) -> Option<Reread> {
-    let policy = inner.local_execution;
-    let root = inner.project_root.clone();
+    let root = inner.project_root.clone()?;
     let global_dir = inner.global_dir.clone();
-    let loaded = smol::unblock(move || match (policy, root) {
-        (LocalExecutionPolicy::RemoteLocal, root) => Some(complete(load_global_config_from(
-            root.as_deref().unwrap_or(Path::new("")),
-            global_dir.as_deref(),
-        ))),
-        (LocalExecutionPolicy::Embedded, Some(root)) => {
-            Some(complete(load_config_from(&root, global_dir.as_deref())))
-        }
-        (LocalExecutionPolicy::Embedded, None) => None,
-    })
-    .await?;
+    let loaded =
+        smol::unblock(move || complete(load_config_from(&root, global_dir.as_deref()))).await;
     Some(match loaded {
         Ok(config) => Reread::Whole(config),
         Err(errors) => {
             warn!(%errors, "MCP config reread failed; keeping the local servers");
-            let mut lent = McpConfig {
-                local_execution: policy,
-                ..McpConfig::default()
-            };
+            let mut lent = McpConfig::default();
             let mut ignored = McpConfigErrors::new(PathBuf::new());
             merge_lent(&mut lent, &mut ignored, lent_mcp());
             Reread::LentOnly(lent)
@@ -1953,13 +1917,6 @@ async fn reconcile(
     config: McpConfig,
     kept: fn(McpConfigSource) -> bool,
 ) {
-    if config.local_execution != inner.local_execution {
-        warn!(
-            servers = config.mcp.len(),
-            "ignoring MCP reload loaded under another execution policy"
-        );
-        return;
-    }
     let epoch = inner.generation + 1;
     let state_dir = inner.state_dir.clone();
     let fresh = smol::unblock(move || parse_entries(config, state_dir).entries).await;
@@ -2097,11 +2054,7 @@ async fn refresh_server(inner: &mut McpManagerInner, server_name: &str) -> Resul
         entry.clear_connection().await;
     }
 
-    let result = start_server(
-        &config,
-        entry_has_startup_trust(&inner.entries[idx], inner.state_dir.as_ref()),
-    )
-    .await;
+    let result = start_server(&config).await;
     apply_start_result(&mut inner.entries[idx], result, "refresh")?;
     info!(
         server = server_name,
@@ -2172,7 +2125,7 @@ struct StartResult {
     resources: ResourceLists,
 }
 
-async fn start_server(config: &ServerConfig, trusted: bool) -> Result<StartResult, McpError> {
+async fn start_server(config: &ServerConfig) -> Result<StartResult, McpError> {
     let transport: Arc<dyn McpTransport> = match &config.transport {
         Transport::Stdio {
             program,
@@ -2184,8 +2137,6 @@ async fn start_server(config: &ServerConfig, trusted: bool) -> Result<StartResul
             args,
             environment,
             config.timeout,
-            config.local_execution,
-            trusted,
         )?),
         Transport::Http {
             url,
@@ -2263,7 +2214,6 @@ async fn start_server(config: &ServerConfig, trusted: bool) -> Result<StartResul
 }
 
 fn parse_entries(config: McpConfig, state_dir: Option<StateDir>) -> McpManagerInner {
-    let local_execution = config.local_execution;
     let origins = config.origins;
     let sources = config.sources;
     let project_root = config.project_root;
@@ -2281,17 +2231,10 @@ fn parse_entries(config: McpConfig, state_dir: Option<StateDir>) -> McpManagerIn
         let resolved_risk = resolved
             .as_ref()
             .map_or(true, |addresses| addresses.iter().copied().any(risky_ip));
-        let remote_stdio = local_execution == LocalExecutionPolicy::RemoteLocal
-            && matches!(raw.transport, RawTransport::Stdio(_));
-        let trust = (remote_stdio
-            || (source == McpConfigSource::Project
-                && (requires_project_trust(&raw.transport) || resolved_risk)))
+        let trust = (source == McpConfigSource::Project
+            && (requires_project_trust(&raw.transport) || resolved_risk))
             .then(|| ProjectTrust {
-                project: if remote_stdio {
-                    None
-                } else {
-                    project_root.clone()
-                },
+                project: project_root.clone(),
                 config_digest,
             });
         let disabled = !raw.enabled;
@@ -2329,7 +2272,6 @@ fn parse_entries(config: McpConfig, state_dir: Option<StateDir>) -> McpManagerIn
             None => parse_server(name.clone(), raw),
         }
         .map(|mut server| {
-            server.local_execution = local_execution;
             server.lent = lend;
             server
         })
@@ -2412,7 +2354,6 @@ fn parse_entries(config: McpConfig, state_dir: Option<StateDir>) -> McpManagerIn
         entries,
         state_dir,
         generation: 0,
-        local_execution,
         project_root,
         global_dir: global_config_dir(),
     }
@@ -2474,7 +2415,7 @@ fn spawn_connects(inner: &McpManagerInner, epoch: u64, tx: &flume::Sender<Connec
             let tx = tx.clone();
             let server = config.name.clone();
             let task = smol::spawn(async move {
-                let result = start_server(&config, true).await;
+                let result = start_server(&config).await;
                 let _ = tx
                     .send_async(Connect {
                         server: config.name,
@@ -2823,7 +2764,6 @@ fn stub_session_from(
         entries: vec![entry],
         state_dir: None,
         generation: 0,
-        local_execution: LocalExecutionPolicy::Embedded,
         project_root: None,
         global_dir: None,
     };
@@ -2979,7 +2919,6 @@ mod tests {
     use caudra_config::{PermissionsConfig, ToolKey};
     use caudra_storage::sessions::SessionDatabase;
     use caudra_storage::state::project_scope;
-    use caudra_workspace::PlanRef;
     use config::{RawHttpFields, RawServerConfig, RawStdioFields, RawTransport};
     use std::sync::atomic::{AtomicUsize, Ordering};
     #[cfg(unix)]
@@ -3003,12 +2942,10 @@ mod tests {
     const OTHER_SERVER: &str = "other";
     const FAKE_TOOL: &str = "tool";
     const SECRET_KEY: &str = "TOKEN";
-    const SECRET_VARIABLE: &str = "CAUDRA_TEST_MCP_RELOAD_SECRET";
     const FIRST_SECRET: &str = "first-reload-secret";
     const ROTATED_SECRET: &str = "rotated-reload-secret";
     const CHANGED_ARGUMENT: &str = "--changed";
     const CHANGED_TIMEOUT_MS: u64 = 5_000;
-    const ENV_FILE: &str = ".env";
     const ADDED_TOOL: &str = "added";
     const TOOLS_LIST_CHANGED: &str = "notifications/tools/list_changed";
     const LIST_CHANGE_BURST: usize = 3;
@@ -3079,7 +3016,6 @@ mod tests {
 
     const TOOL_NAME: &str = "srv.tool";
     const PLAN_PATH: &str = "/tmp/active-plan.md";
-    const PLAN_REFERENCE: &str = "plan_0123456789abcdef0123456789abcdef";
 
     /// Counts shutdowns, signals on `call_entered` the moment a `tools/call` begins, and holds
     /// the call inside `call_gate` until tests release it. That way tests can meet an in-flight
@@ -3184,7 +3120,6 @@ mod tests {
 
     fn bad_stdio_config(name: &str) -> ServerConfig {
         ServerConfig {
-            local_execution: LocalExecutionPolicy::Embedded,
             name: name.into(),
             timeout: Duration::from_secs(1),
             transport: Transport::Stdio {
@@ -3203,7 +3138,6 @@ mod tests {
             entries,
             state_dir: None,
             generation: 0,
-            local_execution: LocalExecutionPolicy::Embedded,
             project_root: None,
             global_dir: None,
         };
@@ -3338,37 +3272,6 @@ mod tests {
 
         assert_eq!(inner.entries[0].status, McpServerStatus::AwaitingTrust);
         assert!(spawn_connects(&inner, STARTUP_EPOCH, &tx).is_empty());
-    }
-
-    #[test_case(McpConfigSource::Global; "global")]
-    #[test_case(McpConfigSource::Runtime; "runtime")]
-    fn remote_local_stdio_is_parked_until_explicit_trust(source: McpConfigSource) {
-        smol::block_on(async {
-            let mut config = make_config(vec![("remote-local", stdio_raw(&[MISSING_PROGRAM]))]);
-            config.local_execution = LocalExecutionPolicy::RemoteLocal;
-            config.sources.insert("remote-local".into(), source);
-            assert_eq!(
-                config.preliminary_infos(&[])[0].status,
-                McpServerStatus::AwaitingTrust
-            );
-            let mut inner = parse_entries(config, None);
-            let entry = &inner.entries[0];
-            assert_eq!(
-                entry.config.as_ref().unwrap().local_execution,
-                LocalExecutionPolicy::RemoteLocal
-            );
-            assert_eq!(entry.status, McpServerStatus::AwaitingTrust);
-            let (tx, _rx) = flume::unbounded();
-            assert!(spawn_connects(&inner, STARTUP_EPOCH, &tx).is_empty());
-            refresh_server(&mut inner, "remote-local").await.unwrap();
-            assert_eq!(inner.entries[0].status, McpServerStatus::AwaitingTrust);
-            handle_trust(&mut inner, "remote-local", false).await;
-            assert!(entry_has_startup_trust(&inner.entries[0], None));
-            assert!(matches!(
-                inner.entries[0].status,
-                McpServerStatus::Failed(_)
-            ));
-        });
     }
 
     #[test]
@@ -3612,7 +3515,6 @@ mod tests {
     #[test_case(AgentMode::Build, false; "build")]
     #[test_case(AgentMode::ReadOnly, true; "read_only")]
     #[test_case(AgentMode::Plan(PLAN_PATH.into()), true; "local_plan")]
-    #[test_case(AgentMode::RemotePlan(PlanRef::new(PLAN_REFERENCE).unwrap()), true; "remote_plan")]
     fn a_prepared_mode_ceiling_matches_the_live_one(mode: AgentMode, disabled: bool) {
         let session = stub_session(&[(REPLACEMENT_TOOL_NAME, REPLACEMENT_DESCRIPTION)]);
         let prepared = session
@@ -3818,7 +3720,6 @@ mod tests {
                 ],
                 state_dir: None,
                 generation: 0,
-                local_execution: LocalExecutionPolicy::Embedded,
                 project_root: None,
                 global_dir: None,
             };
@@ -4068,50 +3969,6 @@ mod tests {
         });
     }
 
-    #[test]
-    fn reload_parks_a_remote_local_server_when_its_env_file_value_rotates() {
-        smol::block_on(async {
-            let tmp = tempfile::tempdir().unwrap();
-            let global = tmp.path().join("global");
-            std::fs::create_dir(&global).unwrap();
-            std::fs::write(
-                global.join(MCP_FILE),
-                format!(
-                    "[mcp.{RELOAD_SERVER}]\ncommand = ['{MISSING_PROGRAM}']\nenvironment = {{ {SECRET_KEY} = '{{env:{SECRET_VARIABLE}}}' }}\n"
-                ),
-            )
-            .unwrap();
-            let write_secret = |secret: &str| {
-                std::fs::write(
-                    global.join(ENV_FILE),
-                    format!("{SECRET_VARIABLE}={secret}\n"),
-                )
-                .unwrap();
-            };
-            let load = || {
-                config::complete(config::load_global_config_from(tmp.path(), Some(&global)))
-                    .unwrap()
-            };
-            write_secret(FIRST_SECRET);
-            let mut inner = parse_entries(load(), None);
-            handle_trust(&mut inner, RELOAD_SERVER, false).await;
-            let transport = connect_fake(&mut inner, RELOAD_SERVER);
-
-            let (connects, _rx) = reload(&mut inner, load()).await;
-            assert!(connects.is_empty());
-            assert_eq!(transport.shutdowns(), 0);
-
-            write_secret(ROTATED_SECRET);
-            let (connects, _rx) = reload(&mut inner, load()).await;
-            assert!(connects.is_empty());
-            assert_eq!(transport.shutdowns(), 1);
-            assert_eq!(
-                entry(&inner, RELOAD_SERVER).status,
-                McpServerStatus::AwaitingTrust
-            );
-        });
-    }
-
     #[test_case(true; "toggled_off")]
     #[test_case(false; "toggled_on")]
     fn reload_of_the_file_a_toggle_wrote_is_a_no_op(initially_enabled: bool) {
@@ -4155,9 +4012,8 @@ mod tests {
         });
     }
 
-    #[test_case(false; "local")]
-    #[test_case(true; "remote")]
-    fn reread_applies_the_files_as_they_are_now(remote: bool) {
+    #[test]
+    fn reread_applies_the_files_as_they_are_now() {
         smol::block_on(async {
             let tmp = tempfile::tempdir().unwrap();
             let global = tmp.path().join("global");
@@ -4172,11 +4028,7 @@ mod tests {
                 .unwrap();
             };
             write(true);
-            let loaded = if remote {
-                config::load_global_config_from(tmp.path(), Some(&global))
-            } else {
-                config::load_config_from(tmp.path(), Some(&global))
-            };
+            let loaded = config::load_config_from(tmp.path(), Some(&global));
             let mut inner = parse_entries(config::complete(loaded).unwrap(), None);
             inner.global_dir = Some(global.clone());
             let transport = connect_fake(&mut inner, RELOAD_SERVER);
@@ -4271,25 +4123,6 @@ mod tests {
                     McpConfigSource::Runtime
                 }
             );
-        });
-    }
-
-    #[test]
-    fn reload_under_another_execution_policy_is_ignored() {
-        smol::block_on(async {
-            let mut inner = parse_entries(
-                make_config(vec![(RELOAD_SERVER, stdio_raw(&[MISSING_PROGRAM]))]),
-                None,
-            );
-            let transport = connect_fake(&mut inner, RELOAD_SERVER);
-            let mut config = make_config(Vec::new());
-            config.local_execution = LocalExecutionPolicy::RemoteLocal;
-
-            let (connects, _rx) = reload(&mut inner, config).await;
-
-            assert!(connects.is_empty());
-            assert_eq!(transport.shutdowns(), 0);
-            assert!(published(&inner).has_tool(TOOL_NAME));
         });
     }
 

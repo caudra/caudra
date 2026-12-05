@@ -261,7 +261,7 @@ fn host_params(config: &Config, model: &Model, storage: &StateDir) -> AcpParams 
         system_prompt_profile_override: None,
         permission_mode: None,
         model_policy: Arc::new(config.provider.model_policy.clone()),
-        runtime_resolver: Arc::new(|_, _| Err(NATIVE_ONLY.to_owned())),
+        runtime_resolver: Arc::new(|_| Err(NATIVE_ONLY.to_owned())),
         accounts: acp::accounts(Some(&model.spec()), &config.provider, storage),
         stored_tools: Arc::clone(ToolRegistry::global_arc()),
     }

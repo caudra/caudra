@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
-use caudra_agent::permissions::{PermissionRequest, PermissionRowGrant, PermissionSubject};
+use caudra_agent::permissions::{PermissionRequest, PermissionRowGrant};
 use serde_json::{Map, Value};
 
 use super::PermissionPrompt;
@@ -33,7 +33,6 @@ const EDIT_KEYS: [&str; 8] = [
     "edits",
 ];
 const THIS_PROJECT: &str = " (this project)";
-const REMOTE_PLACE: &str = "A remote workspace";
 const ASKS_EVERY_TIME: &str = "asks every time";
 const WORKDIR_ATTRIBUTE: &str = "workdir";
 const WRITTEN_SCOPE: &str = "Commands that match this pattern, started in the same folder.";
@@ -366,12 +365,6 @@ impl Section {
 }
 
 fn places(request: &PermissionRequest) -> Vec<String> {
-    if matches!(
-        request.subject,
-        PermissionSubject::RemoteWorkcell { .. } | PermissionSubject::RemoteNative { .. }
-    ) {
-        return vec![REMOTE_PLACE.into()];
-    }
     let project = request.presentation.project.as_deref();
     let place = |path: &str| {
         let mut text = tilde(path);

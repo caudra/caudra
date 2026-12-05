@@ -231,10 +231,6 @@ jobs:
       - run: python3 scripts/test-build-syntax-guest.py
       - run: sudo apt-get -o Acquire::Retries=5 install -y ripgrep
       - run: make test-all ARGS=--locked
-      - name: Run the authenticated Workcell adapter suite
-        run: |
-          make workcell-build ARGS=--locked
-          WORKCELL_TEST_BINARY="$PWD/target/debug/workcell-mcp" python3 scripts/test-workcell-local.py
       # Lives here to reuse the warm target dir instead of building the graph twice.
       - name: Run make gen-docs-check
         run: cargo run --locked -p caudra-docgen -- --check
@@ -299,7 +295,7 @@ jobs:
       - uses: ./.github/actions/js-guest
       - uses: ./.github/actions/syntax-guest
       - uses: ./.github/actions/web-ui
-      - run: make check build workcell-build ARGS=--locked
+      - run: make check build ARGS=--locked
       - name: Keep the debug binaries for the browser specs
         run: |
           cargo build --locked -p caudra-relay --example e2e-relay
@@ -428,15 +424,11 @@ jobs:
       - run: make check ARGS=--locked
       - name: Workcell macOS native filesystem checks
         run: |
-          cargo check --locked -p workcell-mcp-files --all-targets --all-features
+          cargo check --locked -p workcell-files --all-targets --all-features
           cargo check --locked -p workcell --no-default-features --features files,snapshots
-          cargo test --locked -p workcell-mcp-files --lib staged_files_keep_exact_permission_bits
-          cargo test --locked -p workcell-mcp-files --lib metadata_descriptors_refuse_unsupported_platforms
+          cargo test --locked -p workcell-files --lib staged_files_keep_exact_permission_bits
+          cargo test --locked -p workcell-files --lib metadata_descriptors_refuse_unsupported_platforms
       - run: cargo test --locked -p caudra-agent directory_ancestry_respects_sticky_permissions
-      - name: Check sandbox platform guards
-        run: |
-          cargo clippy --locked -p caudra-sandbox --tests -- -D warnings
-          cargo test --locked -p caudra-sandbox local_admin::image
       - run: make build ARGS=--locked
 
   windows:

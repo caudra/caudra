@@ -10,7 +10,6 @@ use caudra_providers::{
 use caudra_storage::background::TaskRecord;
 use caudra_storage::id::OutputId;
 use caudra_storage::id::{ItemId, MessageId, SessionId, SessionRef};
-use caudra_storage::local_documents::LocalDocumentStore;
 use caudra_storage::plans::{PlanFile, create_plan_file};
 use caudra_storage::sessions::{
     FORK_NUMBER_CLOSE, FORK_NUMBER_OPEN, PermissionMode, SessionDatabase, SessionError,
@@ -18,9 +17,7 @@ use caudra_storage::sessions::{
     split_fork_title,
 };
 use caudra_storage::turn_totals::TurnTotals;
-use caudra_storage::workspace_binding::StoredWorkspaceBinding;
 use caudra_storage::{StateDir, StorageError};
-use caudra_workspace::{LocalDocumentRef, WorkspaceSession};
 use serde_json::Value;
 use thiserror::Error;
 
@@ -36,7 +33,6 @@ use crate::{
 const TASK_METADATA_OPEN: &str = "<task_metadata>";
 const TASK_METADATA_CLOSE: &str = "</task_metadata>";
 const TASK_ID_PREFIX: &str = "task_id: ";
-pub const PLAN_STORE_UNAVAILABLE: &str = "The plan document store is unavailable";
 pub const PLAN_COPY_FAILED: &str = "Could not copy the plan to the new session";
 
 #[derive(Debug, Error)]
@@ -87,7 +83,6 @@ impl From<AnchorError> for SessionForkError {
 pub struct ForkTarget<'a> {
     pub id: &'a SessionRef,
     pub cwd: &'a str,
-    pub workspace_binding: Option<&'a StoredWorkspaceBinding>,
     /// Conversation approval rules never carry over; the mode does only when
     /// the caller passes one.
     pub permission_mode: Option<PermissionMode>,
@@ -116,48 +111,19 @@ pub struct ForkedPlan {
 
 /// Copies `source`'s `plan` into a document of its own for the fork `owner`, so
 /// the fork revises a plan of its own, ready to implement if the source's was.
-/// A remote plan's documents live in `documents`, beside the workspace they
-/// belong to.
 pub fn copy_plan(
     storage: &StateDir,
     source: &StoredSession,
-    owner: SessionId,
     plan: ForkedPlan,
-    documents: Option<(Arc<LocalDocumentStore>, WorkspaceSession)>,
 ) -> Result<ForkedPlan, String> {
     let cwd = Path::new(&source.cwd);
-    let target = match plan.target {
-        PlanTarget::Local(path) => {
-            let content = PlanFile::new(cwd.join(path))
-                .and_then(|plan| plan.read())
-                .map_err(|error| error.to_string())?;
-            PlanTarget::Local(
-                create_plan_file(storage, cwd, &content).map_err(|error| error.to_string())?,
-            )
-        }
-        PlanTarget::Remote(reference) => {
-            let (documents, workspace) = documents.ok_or(PLAN_STORE_UNAVAILABLE)?;
-            let project = workspace.binding().project().key();
-            let copied = documents
-                .validate_binding(workspace.binding())
-                .and_then(|()| {
-                    documents.read(
-                        project,
-                        Some(&source.id.to_string()),
-                        &LocalDocumentRef::Plan(reference),
-                    )
-                })
-                .and_then(|document| {
-                    documents.create_plan_with_content(
-                        project,
-                        &owner.to_string(),
-                        &document.content,
-                    )
-                })
-                .map_err(|error| error.to_string())?;
-            PlanTarget::Remote(copied)
-        }
-    };
+    let PlanTarget::Local(path) = plan.target;
+    let content = PlanFile::new(cwd.join(path))
+        .and_then(|plan| plan.read())
+        .map_err(|error| error.to_string())?;
+    let target = PlanTarget::Local(
+        create_plan_file(storage, cwd, &content).map_err(|error| error.to_string())?,
+    );
     Ok(ForkedPlan {
         target,
         written: plan.written,
@@ -165,22 +131,17 @@ pub fn copy_plan(
 }
 
 impl<'a> ForkTarget<'a> {
-    /// The fork of `source` into `id`: in `place` when given, on the
-    /// workspace bound there, else in its source's directory and workspace.
+    /// The fork of `source` into `id`: in `place` when given, else in its
+    /// source's directory.
     pub fn placed(
         id: &'a SessionRef,
         source: &'a StoredSession,
         place: Option<&'a ForkPlace>,
         permission_mode: Option<PermissionMode>,
     ) -> Self {
-        let (cwd, workspace_binding) = match place {
-            Some(place) => (place.cwd.as_str(), place.workspace_binding.as_ref()),
-            None => (source.cwd.as_str(), source.workspace_binding()),
-        };
         Self {
             id,
-            cwd,
-            workspace_binding,
+            cwd: place.map_or(source.cwd.as_str(), |place| place.cwd.as_str()),
             permission_mode,
             start: ForkStart::default(),
         }
@@ -189,17 +150,10 @@ impl<'a> ForkTarget<'a> {
 
 /// Binds `plan` as the session's plan, as its record keeps it.
 pub fn bind_plan(meta: &mut SessionMeta, plan: PlanTarget) {
-    match plan {
-        PlanTarget::Local(path) => {
-            let path = path.to_string_lossy().into_owned();
-            meta.plan_path = Some(path.clone());
-            meta.plan_target = Some(StoredPlanTarget::LocalPath { path });
-        }
-        PlanTarget::Remote(reference) => {
-            meta.plan_path = None;
-            meta.plan_target = Some(StoredPlanTarget::PlanRef { reference });
-        }
-    }
+    let PlanTarget::Local(path) = plan;
+    let path = path.to_string_lossy().into_owned();
+    meta.plan_path = Some(path.clone());
+    meta.plan_target = Some(StoredPlanTarget::LocalPath { path });
 }
 
 /// The title the next fork of a session titled `title` takes: its base title,
@@ -220,16 +174,9 @@ pub fn fork_title<'a>(title: &str, siblings: impl IntoIterator<Item = &'a str>) 
     format!("{base}{FORK_NUMBER_OPEN}{number}{FORK_NUMBER_CLOSE}")
 }
 
-/// The title of `source`'s next fork, numbered among the sessions of its
-/// workspace when it is remote, else of its directory.
+/// The title of `source`'s next fork, numbered among the sessions of its directory.
 fn next_fork_title(storage: &StateDir, source: &StoredSession) -> Result<String, SessionError> {
-    let siblings = match source
-        .workspace_binding()
-        .filter(|binding| !binding.is_local())
-    {
-        Some(binding) => StoredSession::list_for_workspace(binding, storage),
-        None => StoredSession::list(&source.cwd, storage),
-    }?;
+    let siblings = StoredSession::list(&source.cwd, storage)?;
     Ok(fork_title(
         &source.title,
         siblings.iter().map(|sibling| sibling.title.as_str()),
@@ -538,10 +485,7 @@ fn save_fork(
     turn_totals: HashMap<MessageId, TurnTotals>,
     task_ids: &HashSet<String>,
 ) -> Result<(), SessionForkError> {
-    let mut fork = target.workspace_binding.map_or_else(
-        || StoredSession::new(&source.model, target.cwd),
-        |binding| StoredSession::new_with_workspace(&source.model, target.cwd, binding.clone()),
-    );
+    let mut fork = StoredSession::new(&source.model, target.cwd);
     fork.id = target.id.id();
     let ForkStart {
         mode,
@@ -908,7 +852,6 @@ mod tests {
     use caudra_storage::background::{
         BackgroundLookup, JobOwner, StoredTranscript, TaskRecord, TranscriptWrite,
     };
-    use caudra_storage::id::SandboxId;
     use caudra_storage::permission_state::PermissionRuleRecord;
     use caudra_storage::sessions::{
         RuntimeRetry, SessionDatabase, StoredMode, StoredPlanTarget, StoredSubagent,
@@ -954,7 +897,6 @@ mod tests {
     const NESTED_ARTIFACT: &str = "nested artifact";
     const OUTPUT_ID: &str = "calm-blue-wren";
     const PROFILE: &str = "review";
-    const SANDBOX_ANCHOR: &str = "https://sandbox.test";
 
     fn storage(temp: &TempDir) -> StateDir {
         StateDir::from_path(temp.path().join("state"))
@@ -1000,7 +942,6 @@ mod tests {
         ForkTarget {
             id,
             cwd: FORK_CWD,
-            workspace_binding: None,
             permission_mode: None,
             start: ForkStart::default(),
         }
@@ -1589,8 +1530,8 @@ mod tests {
         source.meta.system_prompt_profile = Some(PROFILE.into());
         source.meta.structured_permission_rules = vec![stored_structured_rule()];
         source.meta.permission_mode = Some(PermissionMode::Yolo);
-        source.meta.plan_target = Some(StoredPlanTarget::PlanRef {
-            reference: caudra_workspace::PlanRef::new(format!("plan-{}", "a".repeat(32))).unwrap(),
+        source.meta.plan_target = Some(StoredPlanTarget::LocalPath {
+            path: SOURCE_PLAN.into(),
         });
         let target_id = SessionRef::generate();
         let history = History::new(vec![
@@ -1645,26 +1586,11 @@ mod tests {
         assert!(ensure_fork_target_available(&storage, &SessionRef::generate()).is_ok());
     }
 
-    #[test_case(false; "fork_to_local")]
-    #[test_case(true; "fork_to_explicit_sandbox")]
-    fn fork_rebinds_without_source_grants_or_plan(remote_target: bool) {
+    #[test]
+    fn fork_rebinds_without_source_grants_or_plan() {
         let directory = TempDir::new().unwrap();
         let storage = storage(&directory);
-        let local = StoredWorkspaceBinding::local_from_cwd("/source");
-        let remote = serde_json::from_str::<StoredWorkspaceBinding>(
-            &serde_json::to_string(&local)
-                .unwrap()
-                .replace(local.trust_anchor().as_str(), SANDBOX_ANCHOR),
-        )
-        .unwrap();
-        let mut source = StoredSession::new_with_workspace(
-            MODEL_SPEC,
-            "/source",
-            remote
-                .clone()
-                .with_sandbox_record(SandboxId::generate())
-                .unwrap(),
-        );
+        let mut source = StoredSession::new(MODEL_SPEC, "/source");
         source.meta.structured_permission_rules = vec![stored_structured_rule()];
         source.meta.permission_mode = Some(PermissionMode::Yolo);
         source.meta.mode = Some(StoredMode::Plan);
@@ -1678,22 +1604,14 @@ mod tests {
         });
         source
             .replace_messages(History::new(vec![Message::user(FORK_HISTORY.into())]).into_items());
-        let binding =
-            remote_target.then(|| remote.with_sandbox_record(SandboxId::generate()).unwrap());
         let target_id = SessionRef::generate();
-        let cwd = if remote_target {
-            "."
-        } else {
-            directory.path().to_str().unwrap()
-        };
 
         let history = fork_stored_session(
             &storage,
             &source,
             ForkTarget {
                 id: &target_id,
-                cwd,
-                workspace_binding: binding.as_ref(),
+                cwd: directory.path().to_str().unwrap(),
                 permission_mode: None,
                 start: ForkStart::default(),
             },
@@ -1701,11 +1619,6 @@ mod tests {
         .unwrap();
 
         let fork = crate::open_stored_session(target_id.id(), &storage).unwrap();
-        StoredWorkspaceBinding::validate_resume_identity(
-            fork.workspace_binding(),
-            binding.as_ref(),
-        )
-        .unwrap();
         assert_ne!(fork.workspace_binding(), source.workspace_binding());
         assert!(fork.meta.structured_permission_rules.is_empty());
         assert_eq!(fork.meta.permission_mode, None);

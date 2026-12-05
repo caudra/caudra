@@ -1265,15 +1265,8 @@ pub async fn open_task(ctx: &ToolContext, opts: TaskOptions) -> Result<Subagent,
         "{task_system_prompt_profiles}",
         bindings.task_tool_summary(BUILTIN_TASK_PROFILE_DESCRIPTION),
     );
-    let instructions = match &ctx.remote_project_context {
-        Some(context) => {
-            crate::agent::load_remote_instructions(context, ctx.host_cwd.as_deref()).text
-        }
-        None => {
-            let cwd = vars.apply("{cwd}").into_owned();
-            smol::unblock(move || crate::agent::load_instruction_text(&cwd)).await
-        }
-    };
+    let cwd = vars.apply("{cwd}").into_owned();
+    let instructions = smol::unblock(move || crate::agent::load_instruction_text(&cwd)).await;
     let mut routed = match spec.model {
         Some(_) => None,
         None => {
@@ -1547,9 +1540,7 @@ pub async fn open_generic(ctx: &ToolContext, opts: GenericOptions) -> Result<Sub
 pub fn inherited_mode(mode: &AgentMode) -> SubagentTaskMode {
     match mode {
         AgentMode::Build => SubagentTaskMode::Build,
-        AgentMode::ReadOnly | AgentMode::Plan(_) | AgentMode::RemotePlan(_) => {
-            SubagentTaskMode::Plan
-        }
+        AgentMode::ReadOnly | AgentMode::Plan(_) => SubagentTaskMode::Plan,
     }
 }
 
@@ -2185,19 +2176,16 @@ fn recall_store(ctx: &ToolContext, tool_filter: &ToolFilter) -> Option<Arc<Memor
     if !recalls {
         return None;
     }
-    memory::open_store(ctx, &ctx.permissions.project_cwd())
+    memory::open_store(&ctx.permissions.project_cwd())
         .inspect_err(|error| warn!(%error, "subagent memory recall unavailable"))
         .ok()
 }
 
-/// The global collections a local child pools with its project's notes:
+/// The global collections a child pools with its project's notes:
 /// those its project sees, when the user lets the decision engine read them
 /// and the run may read global notes at all.
 fn recall_collections(ctx: &ToolContext) -> Vec<GlobalStore> {
-    if ctx.workspace_session.is_some()
-        || ctx.config.no_global_memory
-        || !ctx.config.memory.global_decisions
-    {
+    if ctx.config.no_global_memory || !ctx.config.memory.global_decisions {
         return Vec::new();
     }
     let Ok(state) = StateDir::resolve() else {
@@ -2785,8 +2773,8 @@ mod tests {
     const SECOND_SUBAGENT_ID: &str = "tsk_collision-2";
     const INHERITED_PROFILE: &str = "parent-default";
     const SUBAGENT_SYSTEM: &str = "system";
-    const REMOTE_CWD: &str = "remote/project";
-    const REMOTE_PLATFORM: &str = "remote-os";
+    const TASK_CWD: &str = "task/project";
+    const TASK_PLATFORM: &str = "task-os";
     const PLAN_PATH: &str = "plan.md";
     const BOUND_PLAN: &str = "bound.md";
     const PLAN_CONTENT: &str = "# Plan";
@@ -3116,21 +3104,21 @@ mod tests {
     /// Announced rather than assembled, so the prompt a subagent caches never
     /// carries a working directory, a date, or a model.
     #[test]
-    fn task_subagent_is_told_the_remote_environment() {
+    fn task_subagent_is_told_its_environment() {
         smol::block_on(async {
             let mut ctx = crate::tools::test_support::stub_ctx(&AgentMode::Build);
             ctx.task_environment = crate::template::Vars::new()
-                .set("{cwd}", REMOTE_CWD)
-                .set("{platform}", REMOTE_PLATFORM);
+                .set("{cwd}", TASK_CWD)
+                .set("{platform}", TASK_PLATFORM);
             let mut subagent = open_task(&ctx, task_options(Some(SubagentTaskMode::Build)))
                 .await
                 .unwrap();
 
             let environment = subagent.environment.as_deref().expect(ENVIRONMENT_MISSING);
-            assert!(environment.contains(REMOTE_CWD));
-            assert!(environment.contains(REMOTE_PLATFORM));
+            assert!(environment.contains(TASK_CWD));
+            assert!(environment.contains(TASK_PLATFORM));
             assert!(environment.contains(&subagent.params.model.spec()));
-            assert!(!subagent.system.contains(REMOTE_CWD));
+            assert!(!subagent.system.contains(TASK_CWD));
             subagent.close();
         });
     }
@@ -4170,7 +4158,7 @@ mod tests {
             ToolKey::native(PENDING_TOOL),
             vec![INPUT_PREVIEW.to_owned()],
             json!({ "command": INPUT_PREVIEW }),
-            Path::new(REMOTE_CWD),
+            Path::new(TASK_CWD),
             false,
         )))
     }

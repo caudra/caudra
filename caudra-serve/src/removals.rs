@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use caudra_storage::id::SessionId;
 use caudra_storage::paths::incremental_canonicalize;
-use caudra_storage::sessions::{OpenSession, StoredCwd};
+use caudra_storage::sessions::OpenSession;
 use tokio::sync::Notify;
 use tokio::time::{Instant, timeout_at};
 
@@ -321,25 +321,21 @@ impl Removals {
     /// so one that a removal moves is read once it has moved, or stayed. A
     /// removal that ends while it reads has it read again. Gives up once
     /// `within` has passed with a removal still moving it. Waits without a
-    /// thread, so a caller that drops it leaves nothing waiting. A remote
-    /// session works nowhere a removal here reaches.
+    /// thread, so a caller that drops it leaves nothing waiting.
     pub(crate) async fn settled<E, F>(
         &self,
         session: SessionId,
         within: Duration,
         mut read: impl FnMut() -> F,
-    ) -> Result<Option<StoredCwd>, Unsettled<E>>
+    ) -> Result<Option<String>, Unsettled<E>>
     where
-        F: Future<Output = Result<Option<StoredCwd>, E>>,
+        F: Future<Output = Result<Option<String>, E>>,
     {
         let deadline = Instant::now() + within;
         let mut ended = self.running().ended;
         loop {
             let stored = read().await.map_err(Unsettled::Read)?;
-            let working = stored
-                .as_ref()
-                .filter(|stored| !stored.remote)
-                .map(|stored| Working::new(Path::new(&stored.cwd)));
+            let working = stored.as_deref().map(|cwd| Working::new(Path::new(cwd)));
             let mut woken = pin!(self.ended.notified());
             woken.as_mut().enable();
             {
@@ -498,7 +494,7 @@ mod tests {
     use std::time::Duration;
 
     use caudra_storage::id::SessionId;
-    use caudra_storage::sessions::{OpenSession, StoredCwd};
+    use caudra_storage::sessions::OpenSession;
     use futures_lite::future;
     use tempfile::TempDir;
     use test_case::test_case;
@@ -608,18 +604,14 @@ mod tests {
     /// them, read as the session database answers.
     struct Stored {
         cwd: Mutex<String>,
-        remote: bool,
         reads: mpsc::Sender<()>,
     }
 
     impl Stored {
-        fn read(&self) -> Result<Option<StoredCwd>, Infallible> {
+        fn read(&self) -> Result<Option<String>, Infallible> {
             let cwd = self.cwd.lock().unwrap().clone();
             let _ = self.reads.send(());
-            Ok(Some(StoredCwd {
-                cwd,
-                remote: self.remote,
-            }))
+            Ok(Some(cwd))
         }
 
         fn moved(&self, to: &Path) {
@@ -631,17 +623,13 @@ mod tests {
         let (reads, read) = mpsc::channel();
         let stored = Stored {
             cwd: Mutex::new(cwd.to_string_lossy().into_owned()),
-            remote: false,
             reads,
         };
         (stored, read)
     }
 
-    fn local(cwd: &Path) -> Option<StoredCwd> {
-        Some(StoredCwd {
-            cwd: cwd.to_string_lossy().into_owned(),
-            remote: false,
-        })
+    fn local(cwd: &Path) -> Option<String> {
+        Some(cwd.to_string_lossy().into_owned())
     }
 
     fn block_on<T>(future: impl Future<Output = T>) -> T {
@@ -898,23 +886,6 @@ mod tests {
         assert!(pending);
         assert_eq!(heard, [Wait::Began, Wait::Ended], "{LEFT_WAITING}");
         assert_eq!(read.try_iter().count(), 1);
-    }
-
-    /// A remote session works nowhere a removal here reaches, so its read
-    /// waits for none, though its directory reads like one in the worktree.
-    #[test]
-    fn a_remote_sessions_directory_is_read_at_once_during_a_removal() {
-        let layout = layout();
-        let removals = Arc::new(Removals::default());
-        let _removing = removals.claim(&layout.worktree).unwrap();
-        let (mut stored, _read) = stored(&layout.worktree.join(NESTED));
-        stored.remote = true;
-
-        let settled = block_on(removals.settled(SessionId::generate(), SHORT_WAIT, || {
-            future::ready(stored.read())
-        }));
-
-        assert_eq!(settled, stored.read().map_err(Unsettled::Read));
     }
 
     #[test]

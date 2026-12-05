@@ -1716,10 +1716,7 @@ fn record_tool(record: &PermissionRuleRecord) -> String {
     }
     match &record.rule.subject {
         PermissionSubject::Native { contract, .. } => contract.clone(),
-        PermissionSubject::Lua { tool, .. }
-        | PermissionSubject::Mcp { tool, .. }
-        | PermissionSubject::RemoteWorkcell { tool, .. } => tool.clone(),
-        PermissionSubject::RemoteNative { owner, .. } => owner.clone(),
+        PermissionSubject::Lua { tool, .. } | PermissionSubject::Mcp { tool, .. } => tool.clone(),
         PermissionSubject::UnknownLegacy { identity } => identity.clone(),
     }
 }

@@ -63,7 +63,7 @@ vendored in this pipeline: it is C++, this is Rust, and the data structures, bou
 vocabulary are our own. The debt is to the design, recorded here to explain the connection.
 
 Ripwire's on-disk cache blob, its write verbs, its own transport, and its remaining verb families are
-deliberately not ported. `crates/mcp-source-code-graph/README.md` records the benchmark comparison against
+deliberately not ported. `crates/source-code-tools/README.md` records the benchmark comparison against
 the upstream binary.
 
 ## Output filter rules
@@ -80,7 +80,7 @@ including `Copyright 2026 RTK AI Labs`. No root upstream `NOTICE` exists at that
 
 ## JavaScript runtime
 
-The `code` tool runs QuickJS-NG, which `crates/js-guest` compiles to WebAssembly through
+Caudra's `code` tool runs QuickJS-NG, which `crates/js-guest` compiles to WebAssembly through
 `rquickjs-sys`, and type-checks snippets with `lib/typescript.js` from the npm package `typescript`
 5.9.3. Neither is vendored into this tree. `scripts/build-js-guest.py` builds the guest from its own
 `crates/js-guest/Cargo.lock` and fetches the TypeScript archive pinned by SHA-256, and

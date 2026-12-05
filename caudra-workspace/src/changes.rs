@@ -3,7 +3,6 @@
 
 use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -11,15 +10,10 @@ use serde_json::Value;
 
 use crate::{
     CancellationResult, OperationHandle, OperationStatus, RecordHolder, RecordTicket,
-    ReleaseResult, RevertId, SessionWorkspaceBinding, WorkspaceCursor, WorkspaceError,
-    WorkspacePath,
+    ReleaseResult, RevertId, WorkspaceError, WorkspacePath,
 };
 
 const PATH_SEPARATOR: &str = "/";
-/// Where a record places a remote session directory, whose real location the
-/// host never reveals. No path the kernel accepts holds a NUL byte, so every
-/// absolute path a call can act on lies outside it.
-pub const UNREVEALED_ROOT: &str = "/\0";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RecordScope {
@@ -321,8 +315,7 @@ pub enum ChangeOperationResult {
     Cleanup(CleanupSummary),
 }
 
-/// The change records of one session directory. A handle is bound to its
-/// directory when it is made, so no method names a binding or cursor.
+/// The change records of one session directory, bound to it when made.
 #[async_trait]
 pub trait WorkspaceChangeService: Send + Sync {
     /// Captures what `request.scope` holds before a call runs. A service
@@ -407,16 +400,6 @@ pub trait WorkspaceChangeService: Send + Sync {
         &self,
         prepared: &PreparedChangeOperation,
     ) -> Result<ReleaseResult, WorkspaceError>;
-}
-
-/// Binds a remote workspace's change records to one session's binding and
-/// cursor.
-pub trait WorkspaceChangeBinder: Send + Sync {
-    fn bind(
-        &self,
-        binding: &SessionWorkspaceBinding,
-        cursor: &WorkspaceCursor,
-    ) -> Arc<dyn WorkspaceChangeService>;
 }
 
 #[cfg(test)]

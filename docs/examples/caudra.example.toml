@@ -12,17 +12,15 @@
 # caudra.toml holds the settings only you write. Other files hold what Caudra
 # writes itself, or what needs rules of its own: permissions.toml (permission
 # rules for tools and MCP servers), mcp.toml (MCP servers), providers.toml
-# (model providers, their models, and their accounts), workcell.toml (profiles
-# for direct remote Workcell connections), sandboxes.toml (managed sandbox
-# providers, networks, transfers, and profiles), init.lua (Lua code that sets
-# up plugins), .env (environment variables, such as API keys, for any the
+# (model providers, their models, and their accounts), init.lua (Lua code that
+# sets up plugins), .env (environment variables, such as API keys, for any the
 # environment does not set), commands/ (custom slash commands, one Markdown
 # file each). `caudra config files` shows where each one lives, and
 # `caudra config example FILE` prints the reference of a TOML file.
 #
 # Full reference: https://caudra.ai/docs/configuration/
 
-version = 9
+version = 11
 
 # Start every session with YOLO mode, which skips permission prompts while deny
 # rules still apply. Global config only.
@@ -49,14 +47,6 @@ version = 9
 # Experimental features stay off until you turn them on, and each switch is
 # independent. Only the global caudra.toml may hold this table. Caudra reads it
 # once at startup, so a change needs a restart.
-
-# Turn on managed sandboxes.
-# Type: bool.
-# sandboxes = false
-
-# Turn on direct remote Workcell connections.
-# Type: bool.
-# remote_workcell = false
 
 # Turn on Lua plugins and init.lua.
 # Type: bool.
@@ -888,28 +878,28 @@ version = 9
 # Each tool call that changes files leaves a change record, which file revert
 # undoes. A record over a limit is refused and its call runs unrecorded.
 
-# Record each tool call's file changes so file revert can undo them, locally
-# and remotely. `false` turns recording and file revert off and keeps records
-# already made. `--no-snapshots` overrides this for one run.
+# Record each tool call's file changes so file revert can undo them. `false`
+# turns recording and file revert off and keeps records already made.
+# `--no-snapshots` overrides this for one run.
 # Type: bool.
 # enabled = true
 
 # Most file data one change record may cover, and the size each workspace's
 # change store is trimmed to. A record over it is refused and its call runs
-# unrecorded. Values above the store's limit are lowered to it, and locally
-# that limit is the default.
+# unrecorded. Values above the store's limit are lowered to it, and that limit
+# is the default.
 # Type: u64, at least 1.
 # max_bytes_mb = 512
 
 # Most files one change record may cover, counted after ignore rules. A record
 # over it is refused and its call runs unrecorded. Values above the store's
-# limit are lowered to it, and locally that limit is the default.
+# limit are lowered to it, and that limit is the default.
 # Type: u64, at least 1.
 # max_files = 50000
 
 # Largest file a change record stores. A larger file is left unrecorded, and a
 # file revert across a call that changed it stops with a conflict. Values above
-# the store's limit are lowered to it, and locally that limit is the default.
+# the store's limit are lowered to it, and that limit is the default.
 # Type: u64, at least 1.
 # max_file_bytes_mb = 100
 
@@ -1061,14 +1051,13 @@ version = 9
 # web = true
 
 # What `file_write`, `file_edit` and `file_apply_patch` tell the model about
-# the code they changed, in local sessions: `syntax` reports the syntax errors
-# an edit introduced, and `symbols` also the definitions it added, removed or
-# changed.
+# the code they changed: `syntax` reports the syntax errors an edit introduced,
+# and `symbols` also the definitions it added, removed or changed.
 # Type: string.
 # edit_feedback = "off"
 
-# Give the model the read-only `code_intel` tool in local sessions:
-# diagnostics, definitions, references, hover and symbol search.
+# Give the model the read-only `code_intel` tool: diagnostics, definitions,
+# references, hover and symbol search.
 # Type: bool.
 # tool = false
 
@@ -1258,10 +1247,10 @@ version = 9
 # Type: string.
 # output_pointers = "advise"
 
-# In local sessions, judge the first 64 code-context rows against the task and
-# keep only those judged relevant, best first. Sends the task and each row's
-# symbol name, kind, path, line span, and reference counts, never source text.
-# Modes: off, shadow, enforce.
+# Judge the first 64 code-context rows against the task and keep only those
+# judged relevant, best first. Sends the task and each row's symbol name, kind,
+# path, line span, and reference counts, never source text. Modes: off, shadow,
+# enforce.
 # Type: string.
 # source_code_context = "enforce"
 
@@ -1428,10 +1417,10 @@ version = 9
 # error_retries = 5
 
 [web]
-# How `webfetch` and `websearch` reach the web in local sessions: the private
-# targets `webfetch` may reach besides the public internet, and the User-Agent
-# both send. A redirect may lead to a listed target only from another one. Only
-# the global caudra.toml may hold this table, and a change applies at once.
+# How `webfetch` and `websearch` reach the web: the private targets `webfetch`
+# may reach besides the public internet, and the User-Agent both send. A
+# redirect may lead to a listed target only from another one. Only the global
+# caudra.toml may hold this table, and a change applies at once.
 
 # Exact `HOST:PORT` targets on loopback or private networks that `webfetch` may
 # reach, such as `"localhost:3000"` or `"[fd7a::1]:80"`. The port is required.

@@ -18,20 +18,17 @@
 use std::fs::File;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 use caudra_providers::pdf::{
     MAX_PROMPT_PDF_BYTES, PDF_HEADER_WINDOW, has_pdf_header, pdf_pages_over_budget, pdfs_too_large,
 };
 use caudra_providers::{DocumentSource, ImageMediaType, Message};
-use caudra_workspace::{ReadTextRequest, ResourceKind, ResourceSelector, TextRange, WorkspacePath};
 use serde_json::json;
 use url::Url;
 
 use super::tool_dispatch::mcp_call_scope;
 use crate::mcp::resources::ResourceContents;
 use crate::mentions::{Mention, MentionTarget, ResourceMention};
-use crate::remote_project_context::RemoteProjectContext;
 use crate::tools::image_bytes;
 use crate::tools::{ToolContext, ToolRegistry};
 
@@ -61,7 +58,6 @@ pub struct Resolution<'a> {
     /// Discards the read: seeing 20 lines is not grounds for editing the file.
     pub slice: &'a ToolContext,
     pub vision: bool,
-    pub remote_context: Option<&'a Arc<RemoteProjectContext>>,
 }
 
 pub async fn build(
@@ -227,18 +223,14 @@ fn is_pdf_name(path: &Path) -> bool {
 }
 
 async fn resolve(mention: &Mention, resolution: &Resolution<'_>, budget: &mut usize) -> Message {
-    match &mention.target {
-        MentionTarget::Remote(_) => return resolve_remote(mention, resolution, budget).await,
+    let path = match &mention.target {
         MentionTarget::Resource(resource) => {
             return resolve_resource(mention, resource, resolution, budget).await;
         }
-        MentionTarget::Local(_) => {}
-    }
-    let Some(path) = mention.local_path() else {
-        return note(mention, "not inlined: invalid client-local attachment");
+        MentionTarget::Local(path) => path,
     };
     if is_image(path) {
-        return image(mention, resolution.root, resolution.vision);
+        return image(mention, &resolution.root.join(path), resolution.vision);
     }
     if *budget == 0 {
         return note(mention, BUDGET_ERROR);
@@ -262,139 +254,14 @@ async fn resolve(mention: &Mention, resolution: &Resolution<'_>, budget: &mut us
     if result.is_error {
         return note(mention, &result.output.err().unwrap_or_default());
     }
-    // A read renders its own body now, so the model output is set only when a
-    // remote hands one over. Either way the mention inlines what the model
-    // would have read had it made the call itself.
+    // The mention inlines what the model would have read had it made the call
+    // itself.
     let Ok(output) = result.output else {
         return note(mention, "not inlined: the read returned nothing");
     };
     let body = result.model_output.unwrap_or_else(|| output.as_text());
     *budget = budget.saturating_sub(body.len());
     Message::mention(format!("{}\n{body}\n</file>", open_tag(mention)))
-}
-
-async fn resolve_remote(
-    mention: &Mention,
-    resolution: &Resolution<'_>,
-    budget: &mut usize,
-) -> Message {
-    let Some(path) = mention.remote_path() else {
-        return note(mention, "not inlined: invalid remote path");
-    };
-    if is_image_name(path.as_str()) {
-        return remote_image(mention, resolution, path).await;
-    }
-    if *budget == 0 {
-        return note(mention, BUDGET_ERROR);
-    }
-    let Some(session) = resolution.whole_file.workspace_session.as_ref() else {
-        return note(mention, "not inlined: the remote workspace is unavailable");
-    };
-    let Some(service) = session.workspace().services().read.as_ref() else {
-        return note(mention, "not inlined: remote reads are unavailable");
-    };
-    let resource = match service
-        .resolve(session.binding(), session.cursor(), path)
-        .await
-    {
-        Ok(resource) => resource,
-        Err(_) => {
-            return note(
-                mention,
-                "not inlined: the remote path could not be resolved",
-            );
-        }
-    };
-    if resource.kind != ResourceKind::File || resource.path.as_ref() != Some(path) {
-        return note(mention, "not inlined: the remote path is not a file");
-    }
-    let resource_id = resource.scope.resource_id().clone();
-    let stat = match service
-        .stat(
-            session.binding(),
-            session.cursor(),
-            &ResourceSelector::Id(resource_id.clone()),
-        )
-        .await
-    {
-        Ok(stat) => stat,
-        Err(_) => {
-            return note(
-                mention,
-                "not inlined: the remote file could not be inspected",
-            );
-        }
-    };
-    if stat.kind != ResourceKind::File
-        || stat.path.as_ref() != Some(path)
-        || stat.scope.resource_id() != &resource_id
-        || stat.revision != resource.revision
-    {
-        return note(
-            mention,
-            "not inlined: the remote file changed before it was read",
-        );
-    }
-    let range = mention.lines.as_ref().and_then(|lines| {
-        Some(TextRange {
-            start_line: u32::try_from(*lines.start()).ok()?,
-            end_line: Some(u32::try_from(*lines.end()).ok()?),
-        })
-    });
-    let max_bytes = u32::try_from((*budget).min(MAX_TOTAL_BYTES)).unwrap_or(MAX_TOTAL_BYTES as u32);
-    let content = match service
-        .read_text(
-            session.binding(),
-            session.cursor(),
-            &ReadTextRequest {
-                resource: ResourceSelector::Id(resource_id.clone()),
-                range,
-                byte_offset: 0,
-                max_bytes,
-            },
-        )
-        .await
-    {
-        Ok(content) => content,
-        Err(_) => return note(mention, "not inlined: the remote file could not be read"),
-    };
-    if content.path != *path
-        || content.resource_id != resource_id
-        || stat.revision.as_ref() != Some(&content.revision)
-        || content.text.len() > max_bytes as usize
-    {
-        return note(
-            mention,
-            "not inlined: the remote read did not match the requested file",
-        );
-    }
-    *budget = budget.saturating_sub(content.text.len());
-    let nested = resolution
-        .remote_context
-        .into_iter()
-        .flat_map(|context| {
-            crate::agent::find_remote_nested_instructions(
-                context,
-                path,
-                &resolution.whole_file.loaded_instructions,
-            )
-        })
-        .map(|(source, content)| {
-            format!(
-                "<instructions scope=\"project\" path=\"{source}\">\n{content}\n</instructions>\n"
-            )
-        })
-        .collect::<String>();
-    let truncation = if content.truncated {
-        "\n[remote read truncated]"
-    } else {
-        ""
-    };
-    Message::mention(format!(
-        "{nested}{}\n{}{truncation}\n</file>",
-        open_tag(mention),
-        content.text
-    ))
 }
 
 /// Reads the resource through the session's MCP, so a server that asks the
@@ -470,42 +337,13 @@ fn attach_resource(
     }
 }
 
-async fn remote_image(
-    mention: &Mention,
-    resolution: &Resolution<'_>,
-    path: &WorkspacePath,
-) -> Message {
-    if !resolution.vision {
-        return note(mention, NO_VISION_ERROR);
-    }
-    let Some(session) = resolution.whole_file.workspace_session.as_ref() else {
-        return note(mention, "not inlined: the remote workspace is unavailable");
-    };
-    let prepared = match image_bytes::resolve_remote(session, path).await {
-        Ok(resource) => image_bytes::read_remote(session, &resource).await,
-        Err(error) => Err(error),
-    };
-    match prepared {
-        Ok(prepared) => Message::user_display_with_images(
-            format!("{}\n</file>", open_tag(mention)),
-            String::new(),
-            vec![prepared.source],
-        ),
-        Err(error) => note(mention, &error.message),
-    }
-}
-
 /// An image is handed over as a real image block when the model can see one.
 /// The read budget does not apply: images are billed by the provider as tiles,
 /// not by the byte, and `prepare` already shrinks them to fit.
-fn image(mention: &Mention, root: &Path, vision: bool) -> Message {
+fn image(mention: &Mention, path: &Path, vision: bool) -> Message {
     if !vision {
         return note(mention, NO_VISION_ERROR);
     }
-    let Some(local_path) = mention.local_path() else {
-        return note(mention, "not inlined: invalid client-local image path");
-    };
-    let path = root.join(local_path);
     match image_bytes::prepare(&path.to_string_lossy()) {
         Ok(prepared) => Message::user_display_with_images(
             format!("{}\n</file>", open_tag(mention)),
@@ -551,19 +389,6 @@ fn is_image(path: &Path) -> bool {
         .into_iter()
         .any(|media| media.mime().trim_start_matches("image/") == extension)
         || extension == "jpg"
-}
-
-fn is_image_name(path: &str) -> bool {
-    Path::new(path)
-        .extension()
-        .and_then(|extension| extension.to_str())
-        .is_some_and(|extension| {
-            let extension = extension.to_ascii_lowercase();
-            ImageMediaType::ALL
-                .into_iter()
-                .any(|media| media.mime().trim_start_matches("image/") == extension)
-                || extension == "jpg"
-        })
 }
 
 #[cfg(debug_assertions)]
@@ -656,6 +481,7 @@ mod tests {
     use std::fs;
     use std::ops::RangeInclusive;
     use std::path::PathBuf;
+    use std::sync::Arc;
     use std::time::{Duration, SystemTime};
     use tempfile::TempDir;
     use test_case::test_case;
@@ -819,7 +645,6 @@ mod tests {
                 whole_file: &ctx,
                 slice: &ctx,
                 vision: false,
-                remote_context: None,
             },
             &mut budget,
         ));
@@ -890,7 +715,6 @@ mod tests {
                 whole_file: ctx,
                 slice: ctx,
                 vision: false,
-                remote_context: None,
             },
             &mut budget,
             carried,

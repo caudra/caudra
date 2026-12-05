@@ -22,7 +22,6 @@ use super::arguments::decode_json_pointer;
 use super::matching::{
     filesystem_subtree_digest, normalized_filesystem_path, resource_value_digest, url_origin_digest,
 };
-use super::resources::remote_resource_identity;
 use super::{
     COMMAND_OBSERVATION_ATTRIBUTE, CONFINED_READ_ATTRIBUTE, NORMALIZED_COMMAND_ATTRIBUTE,
     PermissionArgumentConstraint, PermissionCapabilityFamily, PermissionRequest,
@@ -270,14 +269,6 @@ pub(in crate::permissions) fn compile_editor_selector(
                 definition: definition.clone(),
             }
         }
-        SelectorValue::RemoteExact(scope) => PermissionResourceSelector::RemoteResource {
-            identity: remote_resource_identity(kind).ok_or_else(invalid)?.clone(),
-            scope: scope.clone(),
-        },
-        SelectorValue::RemoteSubtree(scope) => PermissionResourceSelector::RemoteSubtree {
-            identity: remote_resource_identity(kind).ok_or_else(invalid)?.clone(),
-            scope: scope.clone(),
-        },
         SelectorValue::Any => PermissionResourceSelector::Any,
         _ => return Err(invalid()),
     })
@@ -500,10 +491,6 @@ fn selector_label(
         | PermissionResourceSelector::Prefix { value } => value.clone(),
         PermissionResourceSelector::Subtree { root } => root.clone(),
         PermissionResourceSelector::CommandPattern { pattern } => pattern.clone(),
-        PermissionResourceSelector::RemoteResource { scope, .. }
-        | PermissionResourceSelector::RemoteSubtree { scope, .. } => {
-            serde_json::to_string(scope).ok()?
-        }
         PermissionResourceSelector::Digest { digest } => candidates
             .iter()
             .filter_map(|candidate| match kind {
@@ -553,8 +540,6 @@ fn labelled_scope(selector: &PermissionResourceSelector) -> Option<&'static str>
         PermissionResourceSelector::Subtree { .. } => "Subtree",
         PermissionResourceSelector::Prefix { .. } => "Prefix",
         PermissionResourceSelector::CommandPattern { .. } => "Command pattern",
-        PermissionResourceSelector::RemoteResource { .. } => "Remote exact scope",
-        PermissionResourceSelector::RemoteSubtree { .. } => "Remote subtree",
         PermissionResourceSelector::FilesystemSubtreeDigest { .. } => "Filesystem subtree",
         PermissionResourceSelector::UrlSubtreeDigest { .. } => "URL subtree",
         PermissionResourceSelector::UrlOriginDigest { .. } => "URL origin",

@@ -36,8 +36,6 @@ pub(crate) const COMPOSE_FEATURE: &str = "changeRequestCompose";
 pub(crate) const INVALID_BRANCH: &str = "That branch name cannot be used";
 pub(crate) const INVALID_NOUN: &str = "Name the kind of change request, such as pull request";
 pub(crate) const TEMPLATE_TOO_LARGE: &str = "The template is over 64 KiB";
-pub(crate) const NOT_ON_THIS_MACHINE: &str =
-    "Only a session that runs on this machine can generate the text";
 pub(crate) const NO_SUCH_BRANCH: &str = "There is no branch here named";
 pub(crate) const NO_COMMITS: &str = "The head branch has no commits that the base branch lacks";
 pub(crate) const GIT_FAILED: &str = "Git could not read the changes";
@@ -179,9 +177,6 @@ impl Server {
         let prepared = parse_params::<Compose>(raw).and_then(|request| {
             request.validated()?;
             let state = self.attached(&request.session_id, caller.connection)?;
-            if state.remote {
-                return Err(invalid_request(NOT_ON_THIS_MACHINE));
-            }
             recording_spend(&state.owner.control().capabilities())?;
             Ok((state, request))
         });
@@ -347,10 +342,7 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
-    use crate::asks::ClientProfile;
-    use crate::methods::{META_FEATURES, session_meta};
     use crate::test_support::{PROMPT_ID, SECOND_PROMPT_ID, SELECTED_SPEC, TestServer, caller};
-    use crate::translate::META_NAMESPACE;
 
     const NOUN: &str = "pull request";
     const MAIN: &str = "main";
@@ -577,33 +569,6 @@ mod tests {
             compose_message(&mut test, params)["error"]["message"],
             json!(sentence)
         );
-    }
-
-    #[test]
-    fn a_session_in_a_remote_environment_is_refused() {
-        let mut test = TestServer::with_session();
-        test.session_mut().remote = true;
-
-        let refused = compose_message(
-            &mut test,
-            json!({"base": MAIN, "head": FEATURE, "noun": NOUN}),
-        );
-
-        assert_eq!(refused["error"]["message"], json!(NOT_ON_THIS_MACHINE));
-    }
-
-    #[test_case(false => true ; "on_this_machine")]
-    #[test_case(true => false ; "in_a_remote_environment")]
-    fn the_feature_shows_where_compose_can_run(remote: bool) -> bool {
-        let mut test = TestServer::with_session();
-        test.session_mut().remote = remote;
-
-        let meta = session_meta(test.session(), None, &ClientProfile::default());
-
-        meta[META_NAMESPACE][META_FEATURES]
-            .as_array()
-            .unwrap()
-            .contains(&json!(COMPOSE_FEATURE))
     }
 
     #[test_case(true => true ; "recorded")]

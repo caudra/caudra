@@ -67,7 +67,7 @@ A mention names a file, and optionally a line range:
 
 At send time Caudra reads each mentioned file and puts the contents in the request ahead of your message, so the model has them without spending a turn on `file_read`. The reading goes through `file_read` itself, so truncation limits, binary detection and line numbering match what the model sees when it calls the tool. An image lands as a real image when the model supports vision. A file that is missing, binary or past the per-turn budget is reported to the model as a short note rather than silently omitted.
 
-Caudra attaches a mentioned PDF to your message, so a model that reads PDFs reads the file itself. Any other model gets a note with the file's name and page count. Caudra attaches the whole file even when the mention names lines, and attaches a file you mention twice only once. A file counts as a PDF when its name ends in `.pdf` and it has a PDF header. Caudra reads a `.pdf` file without that header the way it reads any other file. The PDFs in one message may total 16 MiB, and their pages must fit what the model reads in one request. A PDF past either limit reaches the model as a note. In a [remote workspace](/docs/remote-workspaces/), Caudra reads a mentioned PDF like any other file and does not attach it.
+Caudra attaches a mentioned PDF to your message, so a model that reads PDFs reads the file itself. Any other model gets a note with the file's name and page count. Caudra attaches the whole file even when the mention names lines, and attaches a file you mention twice only once. A file counts as a PDF when its name ends in `.pdf` and it has a PDF header. Caudra reads a `.pdf` file without that header the way it reads any other file. The PDFs in one message may total 16 MiB, and their pages must fit what the model reads in one request. A PDF past either limit reaches the model as a note.
 
 The transcript keeps the short `@src/main.rs:L42-L88` you typed. Contents are read once, when you send, so a later turn sees what the file said at that moment.
 
@@ -109,8 +109,6 @@ Before the first window arrives, a full 40-character hash resolves without a log
 Mentioned files and mentioned commits share one budget per turn, so a message carrying both cannot send more than a message carrying either. A commit past the budget, or one the log no longer holds, is reported to the model as a short note rather than dropped in silence.
 
 A sent hash stays clickable in the transcript. Hovering one puts the commit subject, author, and date in the status bar. Clicking it opens [source control](/docs/workbench/) in the workbench with the cursor on that commit. Only hashes in your own messages are clickable. A hash the model quotes back stays as text.
-
-In a [remote workspace](/docs/remote-workspaces/) or a [sandbox](/docs/sandboxes/), `#` works the same way. The popup uses the log that source control already read from the workspace rather than reading a repository on your machine. The same read supplies both the popup and the source control pane in one round trip. Caudra fetches the commit itself from the workspace when you send.
 
 ## Instruction files
 
@@ -156,32 +154,6 @@ Editing one of these files mid-session takes effect on your next message. The sy
 Putting a file back the way it was withdraws the announcement rather than leaving it standing. Deleting a file that appeared does the same, and so does a rebuild while an announcement is outstanding. In each case the model is told to go back to following the system prompt as written.
 
 Put coding conventions, repo quirks, and off-limits directories in these files. Keep them short, for the reason the next section gives.
-
-### In a sandbox
-
-A [remote workspace](/docs/remote-workspaces/) or [managed sandbox](/docs/sandboxes/) session has two filesystems. The workspace holds the project the model works on. Your own machine holds the checkout you launched Caudra from. Caudra reads instruction files from both.
-
-The workspace goes first, walked with the same table and the same one-per-directory rule as above. Your machine goes second, walked the same way again. `~/.config/caudra/AGENTS.md` comes last, and it always comes from your machine, because a workspace has no copy of it.
-
-Most files arrive twice, since the host checkout usually seeded the workspace. Caudra compares the text of each host file against every workspace file, ignoring trailing whitespace, and drops the ones that already arrived. The comparison is on content rather than path, because two filesystems have no reason to agree on where a file sits.
-
-Caudra keeps host files whose content differs from every workspace file. A common example is `AGENTS.local.md`. If you keep it gitignored as recommended above, transfers exclude it from the workspace. When a host file differs from its workspace copy, you will see both versions.
-
-Blocks carry one extra attribute in these sessions:
-
-```
-<instructions scope="local" origin="host" path="/home/you/repo/AGENTS.local.md">
-...
-</instructions>
-```
-
-`origin` is `workspace` for a file the workspace supplied and `host` for one read from your machine. Local sessions have a single filesystem, so they omit the attribute and their prompts stay byte-identical across upgrades.
-
-Read the `host` blocks with that difference in mind. Your global file describes your machine, so a rule about an installed toolchain, an absolute path, or a local binary may not hold inside the workspace. The same caution applies to any host project file, especially when you started Caudra in a directory unrelated to the workspace you attached to. Nothing checks that the two are the same project.
-
-A declared workspace file Caudra does not recognise is skipped, and the session warns you with its path. The rest of the project context still loads. The exception is `.caudra/permissions.toml`, which fails the session outright when it does not validate, since running without the restrictions a project asked for is worse than not running.
-
-Paths the host cannot read are skipped the same way, whether a directory it cannot list or an instruction file it cannot open. The warning names each one. Files inside an unreadable directory are missing from the context, because the host never saw them. The permission file is the exception again. The session fails when the host cannot read `.caudra` or `.caudra/permissions.toml`, and also when it cannot list the workspace root.
 
 ## What Caudra writes on your behalf
 

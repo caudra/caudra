@@ -2,9 +2,7 @@
 
 use std::path::Path;
 
-use caudra_storage::history_search::{ProjectScope, WorkspaceIdentity};
-use caudra_storage::workspace_binding::StoredWorkspaceBinding;
-use caudra_workspace::WorkspaceSession;
+use caudra_storage::history_search::ProjectScope;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HistoryProject {
@@ -23,31 +21,4 @@ impl HistoryProject {
             scope,
         }
     }
-
-    /// The project a session works in: its remote workspace's, or the local one `cwd` is in.
-    pub fn of_session(cwd: &Path, workspace: Option<&WorkspaceSession>) -> Self {
-        workspace
-            .and_then(remote_identity)
-            .map_or_else(|| Self::local(cwd), Self::workspace)
-    }
-
-    /// A remote workspace's project, every directory of it.
-    pub fn workspace(identity: WorkspaceIdentity) -> Self {
-        Self {
-            label: identity.project.clone(),
-            scope: ProjectScope::Workspace(identity),
-        }
-    }
-}
-
-/// The identity of the remote workspace a session works in, or `None` on this machine.
-pub fn remote_identity(workspace: &WorkspaceSession) -> Option<WorkspaceIdentity> {
-    StoredWorkspaceBinding::new_with_cursor(
-        workspace.binding().clone(),
-        workspace.cursor().clone(),
-        None,
-    )
-    .ok()
-    .filter(|binding| !binding.is_local())
-    .map(|binding| WorkspaceIdentity::from(&binding))
 }

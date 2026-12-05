@@ -10,16 +10,12 @@ use caudra_agent::mentions;
 use caudra_agent::session::SelectedMode;
 use caudra_agent::session::control::{ModeModel, SessionCommand};
 pub(super) use caudra_agent::session_fork::PLAN_COPY_FAILED;
-use caudra_agent::session_fork::PLAN_STORE_UNAVAILABLE;
 use caudra_agent::tools::native::plan::{PlanTarget, PlanWriteResult};
 use caudra_agent::{AgentInput, AgentMode, CommitRef, Mention, commits};
 use caudra_providers::ModelPurpose;
 use caudra_providers::model_registry;
 use caudra_storage::StateDir;
-use caudra_storage::id::SessionId;
-use caudra_storage::local_documents::LocalDocumentStore;
 use caudra_storage::plans::{self, PlanFile};
-use caudra_workspace::{LocalDocumentRef, PlanRef, WorkspaceSession};
 use ratatui::style::{Color, Modifier, Style};
 
 use super::App;
@@ -48,9 +44,7 @@ impl From<&SelectedMode> for Mode {
     fn from(mode: &SelectedMode) -> Self {
         match mode {
             SelectedMode::Build => Self::Build,
-            SelectedMode::ReadOnly
-            | SelectedMode::Plan { .. }
-            | SelectedMode::RemotePlan { .. } => Self::Plan,
+            SelectedMode::ReadOnly | SelectedMode::Plan { .. } => Self::Plan,
         }
     }
 }
@@ -75,8 +69,6 @@ pub(crate) enum PlanState {
     None,
     Drafting(PathBuf),
     Ready(PathBuf),
-    RemoteDrafting(PlanRef),
-    RemoteReady(PlanRef),
 }
 
 pub(super) struct PlanSnapshot {
@@ -88,60 +80,40 @@ pub(super) struct PlanSnapshot {
 impl PlanState {
     pub(crate) fn path(&self) -> Option<&Path> {
         match self {
-            Self::None | Self::RemoteDrafting(_) | Self::RemoteReady(_) => Option::None,
+            Self::None => Option::None,
             Self::Drafting(p) | Self::Ready(p) => Some(p),
-        }
-    }
-
-    pub(crate) fn reference(&self) -> Option<&PlanRef> {
-        match self {
-            Self::RemoteDrafting(reference) | Self::RemoteReady(reference) => Some(reference),
-            Self::None | Self::Drafting(_) | Self::Ready(_) => None,
         }
     }
 
     pub(crate) fn mark_ready(&mut self) {
         if let Self::Drafting(p) = self {
             *self = Self::Ready(std::mem::take(p));
-        } else if let Self::RemoteDrafting(reference) = self {
-            *self = Self::RemoteReady(reference.clone());
         }
     }
 
     pub(crate) fn mark_drafting(&mut self) {
         if let Self::Ready(p) = self {
             *self = Self::Drafting(std::mem::take(p));
-        } else if let Self::RemoteReady(reference) = self {
-            *self = Self::RemoteDrafting(reference.clone());
         }
     }
 
     pub(crate) fn is_ready(&self) -> bool {
-        matches!(self, Self::Ready(_) | Self::RemoteReady(_))
+        matches!(self, Self::Ready(_))
     }
 
     /// Binds the plan the runtime put `mode` in force on, unless it is the one bound already.
     pub(crate) fn follow(&mut self, mode: &SelectedMode) {
-        match mode {
-            SelectedMode::Plan { path } if self.path() != Some(path.as_path()) => {
-                *self = Self::Drafting(path.clone());
-            }
-            SelectedMode::RemotePlan { plan } if self.reference() != Some(plan) => {
-                *self = Self::RemoteDrafting(plan.clone());
-            }
-            _ => {}
+        if let SelectedMode::Plan { path } = mode
+            && self.path() != Some(path.as_path())
+        {
+            *self = Self::Drafting(path.clone());
         }
     }
 
     /// The session's plan binding, drafting or ready.
     pub(crate) fn target(&self) -> Option<PlanTarget> {
-        match self {
-            Self::None => None,
-            Self::Drafting(path) | Self::Ready(path) => Some(PlanTarget::Local(path.clone())),
-            Self::RemoteDrafting(reference) | Self::RemoteReady(reference) => {
-                Some(PlanTarget::Remote(reference.clone()))
-            }
-        }
+        self.path()
+            .map(|path| PlanTarget::Local(path.to_path_buf()))
     }
 
     pub(crate) fn allocate_path(&mut self, storage: &StateDir, cwd: &Path) {
@@ -152,37 +124,16 @@ impl PlanState {
             );
         }
     }
-
-    pub(crate) fn allocate_remote(
-        &mut self,
-        store: &LocalDocumentStore,
-        workspace: &WorkspaceSession,
-        session_id: &str,
-    ) -> Result<(), String> {
-        if matches!(self, Self::None) {
-            let reference = store
-                .create_plan(workspace.binding().project().key(), session_id)
-                .map_err(|error| error.to_string())?;
-            *self = Self::RemoteDrafting(reference);
-        }
-        Ok(())
-    }
-
-    pub(crate) fn document_ref(&self) -> Option<LocalDocumentRef> {
-        self.reference().cloned().map(LocalDocumentRef::Plan)
-    }
 }
 
 impl App {
     /// Whether `target` is the plan this session is bound to. A local binding
     /// may be relative to the session's directory.
     fn is_session_plan(&self, target: &PlanTarget) -> bool {
-        match target {
-            PlanTarget::Local(path) => self.state.plan.path().is_some_and(|bound| {
-                bound == path || Path::new(&self.state.session.cwd).join(bound) == *path
-            }),
-            PlanTarget::Remote(reference) => self.state.plan.reference() == Some(reference),
-        }
+        let PlanTarget::Local(path) = target;
+        self.state.plan.path().is_some_and(|bound| {
+            bound == path || Path::new(&self.state.session.cwd).join(bound) == *path
+        })
     }
 
     /// Takes in the main agent's write of the session plan, bringing an open
@@ -229,80 +180,30 @@ impl App {
     /// The session's plan, a local path resolved against the session's
     /// directory.
     fn plan_location(&self) -> Option<PlanTarget> {
-        self.state.plan.target().map(|target| match target {
-            PlanTarget::Local(path) => {
-                PlanTarget::Local(Path::new(&self.state.session.cwd).join(path))
-            }
-            remote @ PlanTarget::Remote(_) => remote,
-        })
-    }
-
-    fn plan_store(&self) -> Result<(&WorkspaceSession, &LocalDocumentStore), String> {
-        self.workspace_session
-            .as_ref()
-            .zip(self.local_documents.as_deref())
-            .ok_or_else(|| PLAN_STORE_UNAVAILABLE.to_owned())
+        self.state
+            .plan
+            .path()
+            .map(|path| PlanTarget::Local(Path::new(&self.state.session.cwd).join(path)))
     }
 
     fn read_plan(&self, target: &PlanTarget) -> Result<String, String> {
-        match target {
-            PlanTarget::Local(path) => PlanFile::new(path.clone())
-                .and_then(|plan| plan.read())
-                .map_err(|error| error.to_string()),
-            PlanTarget::Remote(reference) => {
-                let (workspace, store) = self.plan_store()?;
-                store
-                    .validate_binding(workspace.binding())
-                    .map_err(|error| error.to_string())?;
-                store
-                    .read(
-                        workspace.binding().project().key(),
-                        Some(&self.state.session.id.to_string()),
-                        &LocalDocumentRef::Plan(reference.clone()),
-                    )
-                    .map(|document| document.content)
-                    .map_err(|error| error.to_string())
-            }
-        }
-    }
-
-    /// A remote plan document belongs to one session, so a session taking
-    /// over another's plan gets a document of its own holding `content`.
-    pub(super) fn create_remote_plan(
-        &self,
-        owner: SessionId,
-        content: &str,
-    ) -> Result<PlanRef, String> {
-        let (workspace, store) = self.plan_store()?;
-        store
-            .create_plan_with_content(
-                workspace.binding().project().key(),
-                &owner.to_string(),
-                content,
-            )
+        let PlanTarget::Local(path) = target;
+        PlanFile::new(path.clone())
+            .and_then(|plan| plan.read())
             .map_err(|error| error.to_string())
     }
 
-    /// The session's plan copied into a new document for `owner`, drafting or
-    /// ready as this one is, so a fork revises a plan of its own.
-    pub(super) fn copy_plan(&self, owner: SessionId) -> Result<PlanState, String> {
+    /// The session's plan copied into a new file, drafting or ready as this one is, so a fork
+    /// revises a plan of its own.
+    pub(super) fn copy_plan(&self) -> Result<PlanState, String> {
         let Some(target) = self.plan_location() else {
             return Ok(PlanState::None);
         };
         let content = self.read_plan(&target)?;
-        let mut copy = match target {
-            PlanTarget::Local(_) => PlanState::Drafting(
-                plans::create_plan_file(
-                    &self.storage,
-                    Path::new(&self.state.session.cwd),
-                    &content,
-                )
+        let mut copy = PlanState::Drafting(
+            plans::create_plan_file(&self.storage, Path::new(&self.state.session.cwd), &content)
                 .map_err(|error| error.to_string())?,
-            ),
-            PlanTarget::Remote(_) => {
-                PlanState::RemoteDrafting(self.create_remote_plan(owner, &content)?)
-            }
-        };
+        );
         if self.state.plan.is_ready() {
             copy.mark_ready();
         }
@@ -331,75 +232,14 @@ impl App {
         }
     }
 
-    /// A remote session's plan lives in the client-owned document store, never
-    /// on the host filesystem. A host path left in `PlanState` is announced to
-    /// the model as the plan file, which then writes it through the remote
-    /// workspace tools, where the path does not exist.
-    ///
-    /// Session restore cannot decide this itself: the document store is
-    /// attached to the app after its state is built, so every path that
-    /// rebuilds `SessionState` has to reconcile afterwards.
-    pub(crate) fn reconcile_plan_target(&mut self) {
-        if self.workspace_session.is_none()
-            || self.state.mode != Mode::Plan
-            || self.state.plan.reference().is_some()
-        {
-            return;
-        }
-        let was_ready = self.state.plan.is_ready();
-        let adopted = self
-            .state
-            .plan
-            .path()
-            .zip(self.workspace_session.as_ref())
-            .zip(self.local_documents.as_ref())
-            .and_then(|((path, workspace), store)| {
-                store
-                    .adopt_legacy_plan(
-                        workspace.binding().project().key(),
-                        &self.state.session.id.to_string(),
-                        path,
-                    )
-                    .ok()
-            });
-        self.state.plan = adopted.map_or(PlanState::None, |reference| {
-            if was_ready {
-                PlanState::RemoteReady(reference)
-            } else {
-                PlanState::RemoteDrafting(reference)
-            }
-        });
-        if matches!(self.state.plan, PlanState::None) {
-            self.enter_plan();
-        }
-    }
-
-    pub(crate) fn enter_plan(&mut self) {
-        if let Err(error) = self.try_enter_plan() {
-            self.flash(error);
-        }
-    }
-
     /// Plans in the tab's plan, allocating one first. A joined tab leaves that to the host,
     /// which allocates the plan where the session reads it once the tab selects plan mode.
-    fn try_enter_plan(&mut self) -> Result<(), String> {
+    pub(crate) fn enter_plan(&mut self) {
         if self.runtime_in_process {
-            self.allocate_plan()?;
-        }
-        self.state.mode = Mode::Plan;
-        Ok(())
-    }
-
-    fn allocate_plan(&mut self) -> Result<(), String> {
-        if let (Some(store), Some(workspace)) = (&self.local_documents, &self.workspace_session) {
-            self.state
-                .plan
-                .allocate_remote(store, workspace, &self.state.session.id.to_string())
-        } else {
             let cwd = PathBuf::from(&self.state.session.cwd);
             self.state.plan.allocate_path(&self.storage, &cwd);
-            Ok(())
         }
+        self.state.mode = Mode::Plan;
     }
 
     pub(super) fn toggle_mode(&mut self) -> Vec<super::Action> {
@@ -546,10 +386,9 @@ impl App {
 
     pub(super) fn agent_mode_for(&self, mode: Mode) -> AgentMode {
         match mode {
-            Mode::Plan => match (&self.state.plan.path(), self.state.plan.reference()) {
-                (Some(p), _) => AgentMode::Plan((*p).to_path_buf()),
-                (_, Some(reference)) => AgentMode::RemotePlan(reference.clone()),
-                (None, None) => self
+            Mode::Plan => match self.state.plan.path() {
+                Some(p) => AgentMode::Plan(p.to_path_buf()),
+                None => self
                     .host_mode()
                     .filter(|host| !self.runtime_in_process && host.is_planning())
                     .unwrap_or(AgentMode::ReadOnly),
@@ -589,12 +428,6 @@ impl App {
     /// entry restored from a previous session, where the paths were checked
     /// against a working directory that may since have changed.
     pub(crate) fn scan_mentions(&self, text: &str) -> Vec<Mention> {
-        if self.workspace_session.is_some() {
-            return mentions::scan_remote(text)
-                .into_iter()
-                .map(|(_, mention)| mention)
-                .collect();
-        }
         let root = Path::new(&self.state.session.cwd);
         mentions::scan(text, |path| root.join(path).exists())
             .into_iter()
@@ -730,17 +563,11 @@ mod tests {
     use caudra_providers::{ImageMediaType, ImageSource, Message};
     use caudra_storage::id::SessionId;
     use caudra_storage::sessions::StoredMode;
-    use caudra_workspace::{
-        AuthenticatedPrincipalId, AuthorityIdentity, CwdHandle, ProjectIdentity, ProjectKey,
-        ResourceId, ResourceScope, SessionBindingId, SessionWorkspaceBinding, SourceTrustAnchor,
-        WorkspaceCapabilities, WorkspaceCursor, WorkspaceHandle, WorkspaceServices,
-    };
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use test_case::test_case;
 
     use super::{
-        AgentMode, App, LocalDocumentStore, Mode, ModelPurpose, PathBuf, PlanRef, PlanState,
-        PlanTrigger, WorkspaceSession, model_registry,
+        AgentMode, App, Mode, ModelPurpose, PathBuf, PlanState, PlanTrigger, model_registry,
     };
     use crate::agent::ModelSlot;
     use crate::agent::shared_queue::{self, QueueItem, QueuedMessage};
@@ -751,8 +578,6 @@ mod tests {
 
     const HOST_PLAN: &str = "/home/someone/.caudra/plans/woolly-singing-puppy.md";
     const OTHER_HOST_PLAN: &str = "/home/someone/.caudra/plans/other.md";
-    const REMOTE_PLAN: &str = "plan-current";
-    const OTHER_REMOTE_PLAN: &str = "plan-other";
     const PLAN_WRITE_ID: &str = "plan-write";
     const PLAN_WRITTEN: &str = "wrote plan";
     const RUN_ID: u64 = 1;
@@ -792,22 +617,15 @@ mod tests {
         }
     }
 
-    fn drafting_plan(remote: bool) -> PlanState {
-        if remote {
-            PlanState::RemoteDrafting(PlanRef::new(REMOTE_PLAN).unwrap())
-        } else {
-            PlanState::Drafting(PathBuf::from(HOST_PLAN))
-        }
+    fn drafting_plan() -> PlanState {
+        PlanState::Drafting(PathBuf::from(HOST_PLAN))
     }
 
     fn plan_write_done(plan: &PlanState) -> AgentEvent {
         let mut event = ToolDoneEvent::error(PLAN_WRITE_ID.into(), PLAN_WRITTEN);
         event.is_error = false;
         event.tool = plan::NAME.into();
-        let target = match plan.reference() {
-            Some(reference) => PlanTarget::Remote(reference.clone()),
-            None => PlanTarget::Local(plan.path().unwrap().to_path_buf()),
-        };
+        let target = PlanTarget::Local(plan.path().unwrap().to_path_buf());
         event.annotation = Some(
             PlanWriteResult::new(target, PLAN_WRITTEN.into())
                 .annotation()
@@ -816,117 +634,13 @@ mod tests {
         AgentEvent::ToolDone(Box::new(event))
     }
 
-    fn workspace() -> WorkspaceSession {
-        let authority = AuthorityIdentity::new(
-            SourceTrustAnchor::new("origin").expect("anchor"),
-            "server",
-            "workspace",
-            "generation",
-            "namespace",
-        )
-        .expect("authority");
-        let binding = SessionWorkspaceBinding::new(
-            SessionBindingId::new("binding").expect("binding id"),
-            authority.clone(),
-            AuthenticatedPrincipalId::new(authority.clone(), "principal").expect("principal"),
-            ProjectIdentity::new(
-                authority.clone(),
-                ProjectKey::new("project").expect("project"),
-            ),
-        )
-        .expect("binding");
-        let cursor = WorkspaceCursor::new(
-            &binding,
-            ResourceScope::root(ResourceId::new("root").expect("root")),
-            1,
-            CwdHandle::new("cwd").expect("cwd"),
-        );
-        let handle = WorkspaceHandle::new(
-            authority,
-            WorkspaceCapabilities::new([]),
-            WorkspaceServices::default(),
-        )
-        .expect("handle");
-        WorkspaceSession::new(handle, binding, cursor).expect("workspace")
-    }
-
-    /// A restored host path would be announced to the model as the plan file,
-    /// which then writes it through the remote workspace tools, where it does
-    /// not exist.
-    #[test_case(PlanState::Drafting(PathBuf::from(HOST_PLAN)) ; "drafting_host_path")]
-    #[test_case(PlanState::Ready(PathBuf::from(HOST_PLAN)) ; "ready_host_path")]
-    #[test_case(PlanState::None ; "no_target_at_all")]
-    fn a_remote_plan_session_never_keeps_a_host_plan_path(restored: PlanState) {
-        let mut app = test_app();
-        let owner = workspace();
-        app.local_documents = Some(Arc::new(LocalDocumentStore::remote(
-            app.storage.clone(),
-            owner.binding(),
-        )));
-        app.workspace_session = Some(owner);
-        app.state.mode = Mode::Plan;
-        app.state.plan = restored;
-
-        app.reconcile_plan_target();
-
-        assert!(app.state.plan.path().is_none());
-        assert!(app.state.plan.reference().is_some());
-        assert!(matches!(app.agent_mode(), AgentMode::RemotePlan(_)));
-    }
-
-    /// A plan document is filed under a session id, so allocating one before
-    /// the replacement session is installed hands it to the session being
-    /// retired, and every later read looks for it under the wrong id.
-    #[test]
-    fn a_reset_remote_session_files_its_plan_under_the_replacement() {
-        let mut app = test_app();
-        let owner = workspace();
-        let store = Arc::new(LocalDocumentStore::remote(
-            app.storage.clone(),
-            owner.binding(),
-        ));
-        app.local_documents = Some(Arc::clone(&store));
-        app.workspace_session = Some(owner);
-        app.state.mode = Mode::Plan;
-        let retired = app.state.session.id.to_string();
-
-        app.reset_session();
-
-        let reference = app.state.plan.document_ref().expect("remote plan");
-        let project = store.project_key();
-        let owner_id = app.state.session.id.to_string();
-        assert_ne!(owner_id, retired);
-        assert!(store.read(project, Some(&owner_id), &reference).is_ok());
-        assert!(store.read(project, Some(&retired), &reference).is_err());
-    }
-
-    #[test]
-    fn a_local_plan_session_keeps_its_host_plan_path() {
-        let mut app = test_app();
-        let plan = PathBuf::from(HOST_PLAN);
-        app.state.mode = Mode::Plan;
-        app.state.plan = PlanState::Drafting(plan.clone());
-
-        app.reconcile_plan_target();
-
-        assert_eq!(app.state.plan, PlanState::Drafting(plan));
-    }
-
-    #[test_case(false, Mode::Plan, true; "local_active_plan_selected_build")]
-    #[test_case(true, Mode::Plan, true; "remote_active_plan_selected_build")]
-    #[test_case(false, Mode::Build, true; "local_active_build_selected_plan")]
-    #[test_case(true, Mode::Build, true; "remote_active_build_selected_plan")]
-    #[test_case(false, Mode::Plan, false; "local_applied_plan_selected_build")]
-    #[test_case(true, Mode::Plan, false; "remote_applied_plan_selected_build")]
-    #[test_case(false, Mode::Build, false; "local_applied_build_selected_plan")]
-    #[test_case(true, Mode::Build, false; "remote_applied_build_selected_plan")]
-    fn plan_write_completion_follows_execution_after_toggling(
-        remote: bool,
-        execution: Mode,
-        shared: bool,
-    ) {
+    #[test_case(Mode::Plan, true; "active_plan_selected_build")]
+    #[test_case(Mode::Build, true; "active_build_selected_plan")]
+    #[test_case(Mode::Plan, false; "applied_plan_selected_build")]
+    #[test_case(Mode::Build, false; "applied_build_selected_plan")]
+    fn plan_write_completion_follows_execution_after_toggling(execution: Mode, shared: bool) {
         let mut app = app_in_mode(execution);
-        app.state.plan = drafting_plan(remote);
+        app.state.plan = drafting_plan();
         let mode = app.agent_mode();
         app.execution_mode = shared.then(|| Arc::new(ArcSwap::from_pointee(mode.clone())));
         app.toggle_mode();
@@ -961,20 +675,14 @@ mod tests {
         }
     }
 
-    #[test_case(false, false; "local_write_to_selected_target")]
-    #[test_case(false, true; "local_write_to_execution_target")]
-    #[test_case(true, false; "remote_write_to_selected_target")]
-    #[test_case(true, true; "remote_write_to_execution_target")]
-    fn plan_write_cannot_complete_a_different_target(remote: bool, writes_execution: bool) {
+    #[test_case(false; "write_to_selected_target")]
+    #[test_case(true; "write_to_execution_target")]
+    fn plan_write_cannot_complete_a_different_target(writes_execution: bool) {
         let mut app = app_in_mode(Mode::Plan);
-        app.state.plan = drafting_plan(remote);
+        app.state.plan = drafting_plan();
         app.execution_mode = Some(Arc::new(ArcSwap::from_pointee(app.agent_mode())));
         let executing_plan = app.state.plan.clone();
-        let selected_plan = if remote {
-            PlanState::RemoteDrafting(PlanRef::new(OTHER_REMOTE_PLAN).unwrap())
-        } else {
-            PlanState::Drafting(PathBuf::from(OTHER_HOST_PLAN))
-        };
+        let selected_plan = PlanState::Drafting(PathBuf::from(OTHER_HOST_PLAN));
         app.state.plan = selected_plan.clone();
         let write = plan_write_done(if writes_execution {
             &executing_plan
@@ -1101,31 +809,24 @@ mod tests {
     fn selected_in(plan: &PlanState) -> SessionSelection {
         selection_in(match plan.target() {
             Some(PlanTarget::Local(path)) => SelectedMode::Plan { path },
-            Some(PlanTarget::Remote(plan)) => SelectedMode::RemotePlan { plan },
             None => SelectedMode::ReadOnly,
         })
     }
 
-    #[test_case(false; "local")]
-    #[test_case(true; "remote")]
-    fn a_plan_mode_the_runtime_reports_binds_the_plan_it_plans_in(remote: bool) {
+    #[test]
+    fn a_plan_mode_the_runtime_reports_binds_the_plan_it_plans_in() {
         let mut app = app_in_mode(Mode::Build);
-        let planned = if remote {
-            PlanState::RemoteDrafting(PlanRef::new(OTHER_REMOTE_PLAN).unwrap())
-        } else {
-            PlanState::Drafting(PathBuf::from(OTHER_HOST_PLAN))
-        };
+        let planned = PlanState::Drafting(PathBuf::from(OTHER_HOST_PLAN));
 
         app.mirror_selection(&selected_in(&planned));
 
         assert_eq!(app.state.plan, planned);
     }
 
-    #[test_case(false; "local")]
-    #[test_case(true; "remote")]
-    fn a_plan_mode_the_runtime_reports_on_the_bound_plan_keeps_it_ready(remote: bool) {
+    #[test]
+    fn a_plan_mode_the_runtime_reports_on_the_bound_plan_keeps_it_ready() {
         let mut app = app_in_mode(Mode::Build);
-        app.state.plan = drafting_plan(remote);
+        app.state.plan = drafting_plan();
         app.state.plan.mark_ready();
         let ready = app.state.plan.clone();
 
@@ -1262,11 +963,10 @@ mod tests {
 
     /// Composed and automatic runs alike name the session's plan, so a Build
     /// run can still read and revise the plan the session drew up.
-    #[test_case(false; "local")]
-    #[test_case(true; "remote")]
-    fn build_runs_carry_the_session_plan(remote: bool) {
+    #[test]
+    fn build_runs_carry_the_session_plan() {
         let mut app = app_in_mode(Mode::Build);
-        app.state.plan = drafting_plan(remote);
+        app.state.plan = drafting_plan();
         app.status = Status::Idle;
         let bound = app.state.plan.target();
         assert!(bound.is_some());
@@ -1480,23 +1180,17 @@ mod tests {
         assert!(!app.automatic_wakes_suppressed);
     }
 
-    #[test_case(ModeSubmissionChoice::Queue, false; "queue_local_target")]
-    #[test_case(ModeSubmissionChoice::Stop, false; "stop_local_target")]
-    #[test_case(ModeSubmissionChoice::Queue, true; "queue_remote_target")]
-    #[test_case(ModeSubmissionChoice::Stop, true; "stop_remote_target")]
-    fn changed_plan_target_rejects_a_pending_choice(choice: ModeSubmissionChoice, remote: bool) {
+    #[test_case(ModeSubmissionChoice::Queue; "queue")]
+    #[test_case(ModeSubmissionChoice::Stop; "stop")]
+    fn changed_plan_target_rejects_a_pending_choice(choice: ModeSubmissionChoice) {
         let mut app = app_in_mode(Mode::Build);
         app.state.mode = Mode::Plan;
-        app.state.plan = drafting_plan(remote);
+        app.state.plan = drafting_plan();
         app.submit_or_queue(queued_message(PROMPT));
         assert!(app.mode_submission.is_open());
         let draft = app.input_box.draft();
         let epoch = app.background_delivery.fence.epoch();
-        app.state.plan = if remote {
-            PlanState::RemoteDrafting(PlanRef::new(OTHER_REMOTE_PLAN).unwrap())
-        } else {
-            PlanState::Drafting(OTHER_HOST_PLAN.into())
-        };
+        app.state.plan = PlanState::Drafting(OTHER_HOST_PLAN.into());
 
         assert!(
             app.handle_mode_submission(ModeSubmissionAction::Select(choice))

@@ -6,25 +6,23 @@ use super::{
     PermissionResourceSelector, PermissionRuleRecord, PermissionSubject, PolicyRule, ReadRoots,
     RuleOrigin, SESSION_HISTORY_RESOURCE, SUBTREE_SCOPE_SUFFIX, StructuredPermissionEffect,
     StructuredPermissionRule, ToolGuard, command_pattern, hex_encode,
-    normalize_configured_selector, permission_rules_cover_request,
+    normalize_configured_selector,
 };
 use crate::tools::native;
-use crate::tools::native::memory::{self, LOCAL_MEMORY_RESOURCE};
 use caudra_config::{
     DefaultEffect, Effect, FILE_WRITE_TOOLS, PermissionReviewCandidate, PermissionRule,
     PermissionsConfig, ToolKey,
 };
 use caudra_storage::StateDir;
 use caudra_storage::permission_config_trust::{
-    is_project_trusted as is_permission_config_trusted, is_remote_asset_trusted,
-    revoke_project_trust as revoke_project_permission_config, revoke_remote_asset_trust,
-    trust_project as trust_project_permission_config, trust_remote_asset,
+    is_project_trusted as is_permission_config_trusted,
+    revoke_project_trust as revoke_project_permission_config,
+    trust_project as trust_project_permission_config,
 };
 use caudra_storage::permission_state::PermissionState;
 use caudra_storage::permission_state::mutation::PermissionOwner;
 use caudra_storage::permission_state::validate_command_templates;
 use caudra_storage::sessions::SESSIONS_DB_FILE;
-use caudra_workspace::ProjectAssetTrustKey;
 use sha2::Digest;
 use sha2::Sha256;
 use std::collections::{BTreeMap, HashMap};
@@ -52,8 +50,8 @@ pub const CONFINED_READ_ATTRIBUTE: &str = "confined_read";
 pub const CONFINED_READ_VALUE: &str = "true";
 
 /// Set by the `code` tool's `history` module on a session history read whose
-/// project is the session's own: its checkout and verified linked worktrees,
-/// or its remote workspace. The module judges that against the project the
+/// project is the session's own: its checkout and verified linked worktrees.
+/// The module judges that against the project the
 /// permissions are bound to at the time of the call, so `/cd` moves it.
 /// Nothing else may set it: the builtin rule below reads it as the whole
 /// justification for reading without asking.
@@ -135,18 +133,11 @@ pub(super) fn validate_compiled_templates(
 /// `TMPDIR` stays where startup put it, so a narrower grant would start
 /// prompting for the very directory the model was told to use.
 ///
-/// Which root that is comes from [`crate::scratch`], because in remote mode the
-/// directory the model was handed lives on the host running the tools and the
-/// local one names nothing any of them can reach. The rule follows the advertised
-/// path in both modes, and covers no more than the root holding it.
-///
 /// The repository's other checkouts and the project's own plans and notes are
 /// readable the same way, never writable through these rules: a linked
 /// worktree is the same project on another branch, the plan file and the
 /// memory tool keep the documents under the state directory, and asking
-/// before reading either protects nothing. [`ReadRoots`] holds them only while
-/// tools run on this machine, because a remote host's path of the same
-/// spelling is not Caudra's.
+/// before reading either protects nothing. [`ReadRoots`] holds them.
 pub(super) fn builtin_rules(read_roots: &ReadRoots) -> Vec<PermissionRule> {
     let allow = |tool: &str, scope: &str| PermissionRule {
         tool: ToolKey::native(tool),
@@ -181,9 +172,9 @@ pub(super) fn builtin_rules(read_roots: &ReadRoots) -> Vec<PermissionRule> {
 /// sets only after judging both halves. An opaque line never carries it, and
 /// `protected: Some(false)` refuses to cover one regardless.
 ///
-/// Browsing a remote session's notes is the same read of the project's own
-/// notes that a local session's memory rules already allow; only the memory
-/// tool's own identity reaches the opaque resource those notes are named by.
+/// Browsing the project's notes through the memory tool is the same kind of
+/// read; only the memory tool's own identity reaches the resource those notes
+/// are named by.
 ///
 /// Reading this project's own stored conversations is the same kind of read,
 /// so the `code` tool's identity reaches a session history resource marked
@@ -220,21 +211,6 @@ pub(super) fn builtin_structured_rules() -> Vec<PolicyRule> {
                         value: CONFINED_READ_VALUE.into(),
                     },
                 )]),
-            },
-        ),
-        allow(
-            PermissionSubject::Native {
-                owner: native::OWNER.into(),
-                contract: memory::permission_contract().into(),
-            },
-            PermissionResourceConstraint {
-                kind: PermissionResourceKind::Custom {
-                    name: LOCAL_MEMORY_RESOURCE.into(),
-                },
-                selector: PermissionResourceSelector::Any,
-                access: Some(PermissionResourceAccess::Read),
-                protected: Some(false),
-                attributes: BTreeMap::new(),
             },
         ),
         allow(
@@ -406,31 +382,6 @@ pub(super) struct ConfiguredPolicy {
     pub(super) read_only_tools: Vec<ToolKey>,
     pub(super) default: DefaultEffect,
     pub(super) tool_defaults: HashMap<ToolKey, DefaultEffect>,
-    pub(super) remote_allow_rules: Vec<PermissionRule>,
-    pub(super) remote_allow_defaults: HashMap<ToolKey, DefaultEffect>,
-    pub(super) remote_default_allow: bool,
-    pub(super) remote_restrictive_rules: Vec<PermissionRule>,
-    pub(super) remote_restrictive_defaults: HashMap<ToolKey, DefaultEffect>,
-    pub(super) remote_restrictive_default: Option<DefaultEffect>,
-    pub(super) remote_policy_invalid: bool,
-    pub(super) remote_permission_asset: Option<(ProjectAssetTrustKey, String)>,
-    remote_snapshot: Option<crate::remote_project_context::RemotePermissionAsset>,
-    pub(super) remote_review_candidates: Vec<PermissionReviewCandidate>,
-}
-
-impl ConfiguredPolicy {
-    pub(super) fn clear_remote(&mut self, fail_closed: bool) {
-        self.remote_restrictive_rules.clear();
-        self.remote_restrictive_defaults.clear();
-        self.remote_restrictive_default = fail_closed.then_some(DefaultEffect::Deny);
-        self.remote_allow_rules.clear();
-        self.remote_allow_defaults.clear();
-        self.remote_default_allow = false;
-        self.remote_review_candidates.clear();
-        self.remote_permission_asset = None;
-        self.remote_snapshot = None;
-        self.remote_policy_invalid = fail_closed;
-    }
 }
 
 pub(super) struct SharedPolicy {
@@ -696,16 +647,6 @@ pub(super) fn configured_policy(
         read_only_tools: config.read_only_tools,
         default: config.default,
         tool_defaults: config.tool_defaults,
-        remote_allow_rules: Vec::new(),
-        remote_allow_defaults: HashMap::new(),
-        remote_default_allow: false,
-        remote_restrictive_rules: Vec::new(),
-        remote_restrictive_defaults: HashMap::new(),
-        remote_restrictive_default: None,
-        remote_policy_invalid: false,
-        remote_permission_asset: None,
-        remote_snapshot: None,
-        remote_review_candidates: Vec::new(),
     }
 }
 
@@ -932,188 +873,9 @@ impl PermissionManager {
         })
     }
 
-    pub fn replace_remote_permission_asset(
-        &self,
-        asset: Option<&crate::remote_project_context::RemotePermissionAsset>,
-    ) -> Result<(), PermissionPolicyError> {
-        self.replace_remote_permission_asset_after(asset, || Ok(()))
-            .map_err(|error| {
-                self.invalidate_remote_permission_asset();
-                PermissionPolicyError(error)
-            })
-    }
-
-    pub fn replace_remote_permission_asset_after(
-        &self,
-        asset: Option<&crate::remote_project_context::RemotePermissionAsset>,
-        before_install: impl FnOnce() -> Result<(), String>,
-    ) -> Result<(), String> {
-        let mut revision = self
-            .context_revision
-            .write()
-            .unwrap_or_else(|error| error.into_inner());
-        let mut current = self
-            .configured
-            .write()
-            .unwrap_or_else(|error| error.into_inner());
-        if !current.remote_policy_invalid && current.remote_snapshot.as_ref() == asset {
-            before_install()?;
-            return Ok(());
-        }
-        let mut configured = current.clone();
-        configured.clear_remote(asset.is_some());
-        let Some(asset) = asset else {
-            before_install()?;
-            *current = configured;
-            *revision += 1;
-            drop(current);
-            self.notify_policy_changed("");
-            return Ok(());
-        };
-        let trust_key = asset
-            .source
-            .trust_key()
-            .map_err(|error| error.to_string())?;
-        configured.remote_restrictive_rules = asset.declarations.restrictive_rules.clone();
-        configured.remote_restrictive_defaults = asset.declarations.restrictive_defaults.clone();
-        configured.remote_restrictive_default = asset
-            .declarations
-            .default
-            .filter(|effect| *effect != DefaultEffect::Allow);
-        configured.remote_allow_rules = asset.declarations.allow_rules.clone();
-        configured.remote_allow_defaults = asset.declarations.allow_defaults.clone();
-        configured.remote_default_allow = asset.declarations.default == Some(DefaultEffect::Allow);
-        configured.remote_review_candidates = asset
-            .declarations
-            .allow_rules
-            .iter()
-            .map(|rule| PermissionReviewCandidate {
-                source: caudra_config::PermissionSource::Project,
-                kind: caudra_config::PermissionReviewKind::Rule,
-                tool: Some(rule.tool.clone()),
-                scope: rule.scope.clone(),
-            })
-            .chain(
-                asset
-                    .declarations
-                    .allow_defaults
-                    .keys()
-                    .cloned()
-                    .map(|tool| PermissionReviewCandidate {
-                        source: caudra_config::PermissionSource::Project,
-                        kind: caudra_config::PermissionReviewKind::Default,
-                        tool: Some(tool),
-                        scope: None,
-                    }),
-            )
-            .chain(
-                configured
-                    .remote_default_allow
-                    .then_some(PermissionReviewCandidate {
-                        source: caudra_config::PermissionSource::Project,
-                        kind: caudra_config::PermissionReviewKind::Default,
-                        tool: None,
-                        scope: None,
-                    }),
-            )
-            .collect();
-        configured.remote_permission_asset = (!configured.remote_review_candidates.is_empty())
-            .then(|| (trust_key, asset.digest.clone()));
-        configured.remote_policy_invalid = false;
-        configured.remote_snapshot = Some(asset.clone());
-        before_install()?;
-        *current = configured;
-        *revision += 1;
-        drop(current);
-        self.notify_policy_changed("");
-        Ok(())
-    }
-
-    pub fn invalidate_remote_permission_asset(&self) {
-        let mut revision = self
-            .context_revision
-            .write()
-            .unwrap_or_else(|error| error.into_inner());
-        *revision += 1;
-        let mut configured = self
-            .configured
-            .write()
-            .unwrap_or_else(|error| error.into_inner());
-        configured.clear_remote(true);
-        drop(configured);
-        self.notify_policy_changed("");
-    }
-
-    pub(super) fn remote_restrictive_default(&self, tool: &ToolKey) -> Option<DefaultEffect> {
+    pub(super) fn default_effect(&self, tool: &ToolKey) -> DefaultEffect {
         let configured = self.configured();
         configured
-            .remote_restrictive_defaults
-            .get(tool)
-            .copied()
-            .or_else(|| match tool {
-                ToolKey::McpTool { server, .. } => configured
-                    .remote_restrictive_defaults
-                    .get(&ToolKey::McpServer {
-                        server: server.clone(),
-                    })
-                    .copied(),
-                _ => None,
-            })
-            .or(configured.remote_restrictive_default)
-    }
-
-    pub(super) fn remote_default_denies(
-        &self,
-        tool: &ToolKey,
-        request: &PermissionRequest,
-    ) -> bool {
-        if self.remote_restrictive_default(tool) != Some(DefaultEffect::Deny) {
-            return false;
-        }
-        let configured = self.configured();
-        if !self.remote_allows_active(&configured) {
-            return true;
-        }
-        let default_allows = configured
-            .remote_allow_defaults
-            .get(tool)
-            .copied()
-            .or_else(|| match tool {
-                ToolKey::McpTool { server, .. } => configured
-                    .remote_allow_defaults
-                    .get(&ToolKey::McpServer {
-                        server: server.clone(),
-                    })
-                    .copied(),
-                _ => None,
-            })
-            == Some(DefaultEffect::Allow)
-            || configured.remote_default_allow;
-        if default_allows {
-            false
-        } else {
-            !permission_rules_cover_request(
-                &configured
-                    .remote_allow_rules
-                    .iter()
-                    .filter_map(|rule| {
-                        compile_configured_rule(rule, request, &self.project_cwd())
-                            .ok()
-                            .flatten()
-                    })
-                    .collect::<Vec<_>>(),
-                request,
-            )
-        }
-    }
-
-    pub(super) fn default_effect(&self, tool: &ToolKey) -> DefaultEffect {
-        if let Some(effect) = self.remote_restrictive_default(tool) {
-            return effect;
-        }
-        let configured = self.configured();
-        let remote_allows_active = self.remote_allows_active(&configured);
-        let effect = configured
             .tool_defaults
             .get(tool)
             .copied()
@@ -1129,30 +891,7 @@ impl PermissionManager {
                     })
                     .copied()
             })
-            .unwrap_or(configured.default);
-        if effect != DefaultEffect::Prompt || !remote_allows_active {
-            return effect;
-        }
-        configured
-            .remote_allow_defaults
-            .get(tool)
-            .copied()
-            .or_else(|| match tool {
-                ToolKey::McpTool { server, .. } => configured
-                    .remote_allow_defaults
-                    .get(&ToolKey::McpServer {
-                        server: server.clone(),
-                    })
-                    .copied(),
-                _ => None,
-            })
-            .unwrap_or_else(|| {
-                if configured.remote_default_allow {
-                    DefaultEffect::Allow
-                } else {
-                    effect
-                }
-            })
+            .unwrap_or(configured.default)
     }
 
     pub(super) fn project_allows_active(&self) -> bool {
@@ -1174,38 +913,17 @@ impl PermissionManager {
             })
     }
 
-    pub(super) fn remote_allows_active(&self, configured: &ConfiguredPolicy) -> bool {
-        configured
-            .remote_permission_asset
-            .as_ref()
-            .zip(self.policy.as_ref())
-            .is_some_and(|((asset, digest), policy)| {
-                is_remote_asset_trusted(&policy.state_dir, asset, digest).unwrap_or_else(|error| {
-                    warn!(%error, "could not read remote permission config trust");
-                    false
-                })
-            })
-    }
-
     pub(super) fn active_config_rules(&self) -> Vec<PermissionRule> {
         let project_allows_active = self.project_allows_active();
         let configured = self.configured();
-        let remote_allows_active = self.remote_allows_active(&configured);
         configured
             .rules
             .iter()
-            .chain(configured.remote_restrictive_rules.iter())
             .chain(
                 configured
                     .project_allow_rules
                     .iter()
                     .filter(move |_| project_allows_active),
-            )
-            .chain(
-                configured
-                    .remote_allow_rules
-                    .iter()
-                    .filter(move |_| remote_allows_active),
             )
             .cloned()
             .collect()
@@ -1214,38 +932,23 @@ impl PermissionManager {
     pub fn needs_project_permission_config_trust(&self) -> bool {
         let project_allows_active = self.project_allows_active();
         let configured = self.configured();
-        let remote_allows_active = self.remote_allows_active(&configured);
-        (configured.project_config_digest.is_some()
+        configured.project_config_digest.is_some()
             && configured.project_config_root.is_some()
             && !project_allows_active
-            && self.project().canonical_project.as_ref() == configured.project_config_root.as_ref())
-            || (configured.remote_permission_asset.is_some() && !remote_allows_active)
+            && self.project().canonical_project.as_ref() == configured.project_config_root.as_ref()
     }
 
     pub fn project_permission_config_trusted(&self) -> bool {
         let project_allows_active = self.project_allows_active();
         let configured = self.configured();
-        let remote_allows_active = self.remote_allows_active(&configured);
-        (configured.project_config_digest.is_some()
+        configured.project_config_digest.is_some()
             && configured.project_config_root.is_some()
             && self.project().canonical_project.as_ref() == configured.project_config_root.as_ref()
-            && project_allows_active)
-            || (configured.remote_permission_asset.is_some() && remote_allows_active)
+            && project_allows_active
     }
 
     pub fn trust_project_permission_config(&self) -> Result<(), PermissionPolicyError> {
         let configured = self.configured();
-        if let Some((asset, digest)) = &configured.remote_permission_asset {
-            let policy = self
-                .policy
-                .as_ref()
-                .ok_or_else(|| PermissionPolicyError("persistent storage is disabled".into()))?;
-            trust_remote_asset(&policy.state_dir, asset, digest)
-                .map_err(|error| PermissionPolicyError(error.to_string()))?;
-            drop(configured);
-            self.notify_policy_changed("");
-            return Ok(());
-        }
         let digest = configured
             .project_config_digest
             .clone()
@@ -1272,16 +975,6 @@ impl PermissionManager {
     }
 
     pub fn revoke_project_permission_config_trust(&self) -> Result<(), PermissionPolicyError> {
-        if let Some((asset, _)) = &self.configured().remote_permission_asset {
-            let policy = self
-                .policy
-                .as_ref()
-                .ok_or_else(|| PermissionPolicyError("persistent storage is disabled".into()))?;
-            revoke_remote_asset_trust(&policy.state_dir, asset)
-                .map_err(|error| PermissionPolicyError(error.to_string()))?;
-            self.notify_policy_changed("");
-            return Ok(());
-        }
         let project_config_root = self.configured().project_config_root.clone();
         let project = self.project();
         let canonical_project = project
@@ -1305,11 +998,7 @@ impl PermissionManager {
     pub fn review_candidates(&self) -> Vec<PermissionReviewCandidate> {
         let project_allows_active = self.project_allows_active();
         let configured = self.configured();
-        let remote_allows_active = self.remote_allows_active(&configured);
         let mut candidates = configured.review_candidates.clone();
-        if !remote_allows_active {
-            candidates.extend(configured.remote_review_candidates.iter().cloned());
-        }
         if project_allows_active {
             candidates.retain(|candidate| {
                 candidate.source != caudra_config::PermissionSource::Project
@@ -1339,11 +1028,7 @@ impl PermissionManager {
                 origin: RuleOrigin::Config,
                 verified_local_source_locator: sources
                     .iter()
-                    .filter(|(loaded, _)| {
-                        loaded == &rule
-                            && !configured.remote_allow_rules.contains(&rule)
-                            && !configured.remote_restrictive_rules.contains(&rule)
-                    })
+                    .filter(|(loaded, _)| loaded == &rule)
                     .map(|(_, source)| source)
                     .try_fold(None, |previous, source| match previous {
                         Some(previous) if previous != source => Err(()),
@@ -1633,8 +1318,6 @@ pub(super) fn is_bound_shell_request(request: &PermissionRequest) -> bool {
         }
         PermissionSubject::Lua { .. }
         | PermissionSubject::Mcp { .. }
-        | PermissionSubject::RemoteWorkcell { .. }
-        | PermissionSubject::RemoteNative { .. }
         | PermissionSubject::UnknownLegacy { .. } => false,
     }
 }
@@ -1648,7 +1331,6 @@ mod tests {
     use std::os::unix::fs::symlink;
 
     use caudra_storage::sessions::SessionDatabase;
-    use caudra_workspace::{AuthorityIdentity, ProjectIdentity, ProjectKey, SourceTrustAnchor};
     use sha2::{Digest, Sha256};
     use tempfile::TempDir;
     use test_case::test_case;
@@ -1664,10 +1346,9 @@ mod tests {
         SHELL_WORKDIR, allow_rule, allowed_by_default, allows_without_prompt, answer_enforcement,
         conversation_grant, coverage_of, coverage_with, covered_flags, decisions,
         denied_by_default, denied_by_rule, deny_rule, enforce_opaque_command_without_prompt,
-        enforce_shell_without_prompt, enforce_without_prompt, legacy_request, make_config,
-        mgr_with, pending_tool_enforcement, persistent_manager, plugin_edit_rule,
-        remote_permission_asset, shell_intent, shell_policy_rule, shell_request, stored_policy,
-        workcell_shell_subject,
+        enforce_without_prompt, legacy_request, make_config, mgr_with, pending_tool_enforcement,
+        persistent_manager, plugin_edit_rule, shell_intent, shell_policy_rule, shell_request,
+        stored_policy, workcell_shell_subject,
     };
     use crate::permissions::{
         PermissionAnswer, PermissionExecutorKind, PermissionLifetime, PermissionManager,
@@ -1701,8 +1382,6 @@ mod tests {
     const READ_TOOL: &str = "read";
     #[cfg(unix)]
     const WRITE_TOOL: &str = "write";
-    const REMOTE_SCRATCH_ROOT: &str = "/var/folders/xy/caudra";
-    const REMOTE_SCRATCH_PROJECT: &str = "/var/folders/xy/caudra/happy-cute-tick";
 
     fn local_source() -> (TempDir, VerifiedLocalSourceLocator) {
         let directory = TempDir::new().unwrap();
@@ -2285,114 +1964,6 @@ mod tests {
     }
 
     #[test]
-    fn remote_policy_replacement_removes_authority_and_fails_closed() {
-        smol::block_on(async {
-            const FIRST_DIGEST: &str =
-                "1111111111111111111111111111111111111111111111111111111111111111";
-            const SECOND_DIGEST: &str =
-                "2222222222222222222222222222222222222222222222222222222222222222";
-            let temp = tempfile::tempdir().unwrap();
-            let manager = PermissionManager::new_persistent_in(
-                PermissionsConfig {
-                    yolo: true,
-                    ..Default::default()
-                },
-                temp.path().to_path_buf(),
-                Arc::default(),
-                StateDir::from_path(temp.path().join("state")),
-            );
-            let first = remote_permission_asset("revision-1", FIRST_DIGEST, "trusted-first");
-            manager
-                .replace_remote_permission_asset(Some(&first))
-                .unwrap();
-            manager.trust_project_permission_config().unwrap();
-            let revision = *manager.context_revision.read().unwrap();
-            let mut installed = false;
-            manager
-                .replace_remote_permission_asset_after(Some(&first), || {
-                    installed = true;
-                    Ok(())
-                })
-                .unwrap();
-            assert!(installed);
-            assert_eq!(*manager.context_revision.read().unwrap(), revision);
-            assert!(manager.active_policy().iter().any(|entry| {
-                entry.rule.scope.as_deref() == Some("trusted-first")
-                    && entry.rule.effect == Effect::Allow
-            }));
-
-            let second = remote_permission_asset("revision-2", SECOND_DIGEST, "untrusted-second");
-            const PERSISTENCE_FAILED: &str = "injected persistence failure";
-            assert_eq!(
-                manager
-                    .replace_remote_permission_asset_after(Some(&second), || Err(
-                        PERSISTENCE_FAILED.to_owned()
-                    ))
-                    .unwrap_err(),
-                PERSISTENCE_FAILED
-            );
-            assert!(
-                manager
-                    .active_policy()
-                    .iter()
-                    .any(|entry| entry.rule.scope.as_deref() == Some("trusted-first")
-                        && entry.rule.effect == Effect::Allow)
-            );
-            manager
-                .replace_remote_permission_asset(Some(&second))
-                .unwrap();
-            assert!(*manager.context_revision.read().unwrap() > revision);
-            assert!(!manager.active_policy().iter().any(|entry| {
-                matches!(
-                    entry.rule.scope.as_deref(),
-                    Some("trusted-first" | "untrusted-second")
-                ) && entry.rule.effect == Effect::Allow
-            }));
-            assert!(manager.needs_project_permission_config_trust());
-
-            manager.replace_remote_permission_asset(None).unwrap();
-            assert!(!manager.needs_project_permission_config_trust());
-            assert!(!manager.active_policy().iter().any(|entry| {
-                matches!(
-                    entry.rule.scope.as_deref(),
-                    Some("remote-denied" | "trusted-first" | "untrusted-second")
-                )
-            }));
-
-            manager
-                .replace_remote_permission_asset(Some(&first))
-                .unwrap();
-            let mut invalid = second;
-            let other_authority = AuthorityIdentity::new(
-                SourceTrustAnchor::new("https://other.example").unwrap(),
-                "server",
-                "workspace",
-                "generation",
-                "namespace",
-            )
-            .unwrap();
-            invalid.source.project =
-                ProjectIdentity::new(other_authority, ProjectKey::new("project").unwrap());
-            assert!(
-                manager
-                    .replace_remote_permission_asset(Some(&invalid))
-                    .is_err()
-            );
-            assert!(!manager.active_policy().iter().any(|entry| {
-                matches!(
-                    entry.rule.scope.as_deref(),
-                    Some("remote-denied" | "trusted-first")
-                )
-            }));
-            assert!(
-                enforce_shell_without_prompt(&manager, &["echo still denied"], false)
-                    .await
-                    .is_err()
-            );
-        });
-    }
-
-    #[test]
     fn default_deny_blocks_unmatched() {
         let mgr = mgr_with(
             PermissionsConfig {
@@ -2704,7 +2275,6 @@ mod tests {
     /// for one of several possible reasons.
     #[test]
     fn builtin_rules_allow_the_scratch_root_and_not_the_temp_root_holding_it() {
-        let _scratch_mode = crate::scratch::ScratchGuard::local();
         let project = tempfile::tempdir().unwrap();
         let scratch = caudra_storage::paths::scratch_root().unwrap();
         let scopes = allow_scopes(project.path());
@@ -2720,64 +2290,6 @@ mod tests {
             .filter(|rule| rule.effect == Effect::Allow)
             .filter_map(|rule| rule.scope)
             .collect()
-    }
-
-    /// In remote mode the pre-allowed root is the one on the host the tools run
-    /// on, which is also the one the model was handed. The local scratch root
-    /// stops being covered because no remote tool can reach it, and the remote
-    /// temp root holding the grant is not covered either: the grant is the
-    /// namespace Caudra made, never everything beside it.
-    #[test]
-    fn builtin_rules_follow_the_remote_scratch_root_when_tools_run_remotely() {
-        const REMOTE_TEMP: &str = "/var/folders/xy";
-        const REMOTE_IS_COVERED: &str = "the advertised remote directory must be pre-allowed";
-        const LOCAL_IS_NOT: &str = "a local scratch root no remote tool can reach must not be";
-        const TEMP_IS_NOT: &str = "the remote temp root beside the grant must not be";
-
-        let project = tempfile::tempdir().unwrap();
-        let local = caudra_storage::paths::scratch_root().unwrap();
-        let _scratch_mode = crate::scratch::ScratchGuard::remote(Some((
-            REMOTE_SCRATCH_ROOT,
-            REMOTE_SCRATCH_PROJECT,
-        )));
-
-        let scopes = allow_scopes(project.path());
-
-        assert!(
-            scopes.contains(&format!("{REMOTE_SCRATCH_ROOT}/**")),
-            "{REMOTE_IS_COVERED}"
-        );
-        assert!(
-            !scopes.contains(&format!("{}/**", local.display())),
-            "{LOCAL_IS_NOT}"
-        );
-        assert!(
-            !scopes.contains(&format!("{REMOTE_TEMP}/**")),
-            "{TEMP_IS_NOT}"
-        );
-    }
-
-    /// A remote host that would not make the directory leaves the project rule
-    /// and nothing else. Granting the local root here would be authority over a
-    /// machine the model is not working on.
-    #[test]
-    fn builtin_rules_grant_no_scratch_root_when_the_remote_host_made_none() {
-        const ONLY_THE_PROJECT: &str = "an uncreated scratch directory must earn no grant";
-
-        let project = tempfile::tempdir().unwrap();
-        let local = caudra_storage::paths::scratch_root().unwrap();
-        let _scratch_mode = crate::scratch::ScratchGuard::remote(None);
-
-        let scopes = allow_scopes(project.path());
-
-        assert!(
-            !scopes.contains(&format!("{}/**", local.display())),
-            "{ONLY_THE_PROJECT}"
-        );
-        assert!(scopes.contains(&format!(
-            "{}/**",
-            caudra_storage::paths::canonicalize_clean(project.path()).display()
-        )));
     }
 
     #[cfg(unix)]
@@ -2834,27 +2346,8 @@ mod tests {
         tool: &str,
         target: fn(&ProjectDocuments) -> PathBuf,
     ) -> bool {
-        let _scratch_mode = crate::scratch::ScratchGuard::local();
         let documents = project_documents();
         allowed_without_prompt(&documents, tool, &target(&documents))
-    }
-
-    /// A remote host's tools never read this machine's state directory, and a
-    /// path of the same spelling there is not Caudra's to hand out.
-    #[cfg(unix)]
-    #[test]
-    fn project_plans_ask_when_tools_run_remotely() {
-        let _scratch_mode = crate::scratch::ScratchGuard::remote(Some((
-            REMOTE_SCRATCH_ROOT,
-            REMOTE_SCRATCH_PROJECT,
-        )));
-        let documents = project_documents();
-
-        assert!(!allowed_without_prompt(
-            &documents,
-            READ_TOOL,
-            &documents.plans.join(PROJECT_DOCUMENT)
-        ));
     }
 
     #[test]

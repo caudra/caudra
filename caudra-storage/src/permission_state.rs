@@ -6,9 +6,6 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use caudra_workspace::path_components::is_separator;
-use caudra_workspace::{
-    AuthenticatedPrincipalId, AuthorityIdentity, ProjectIdentity, SessionWorkspaceBinding,
-};
 
 use crate::id::{OperationId, RuleId, SessionId};
 use crate::permission_patterns::PatternDefinition;
@@ -74,30 +71,6 @@ const COMMAND_OBSERVATION_BINDING_ATTRIBUTE: &str = "command_observation_binding
 pub const PERMISSION_LABEL_MAX_BYTES: usize = 256;
 const INVALID_LABEL: &str = "permission label must be nonempty, bounded, and free of controls";
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct RemotePermissionIdentity {
-    pub authority: AuthorityIdentity,
-    pub principal: AuthenticatedPrincipalId,
-    pub project: ProjectIdentity,
-}
-
-impl RemotePermissionIdentity {
-    pub fn from_binding(binding: &SessionWorkspaceBinding) -> Self {
-        Self {
-            authority: binding.authority().clone(),
-            principal: binding.principal().clone(),
-            project: binding.project().clone(),
-        }
-    }
-
-    fn is_consistent(&self) -> bool {
-        self.authority.legacy_local_authority_id().is_none()
-            && self.principal.authority() == &self.authority
-            && self.project.authority() == &self.authority
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum PermissionSubject {
@@ -117,16 +90,6 @@ pub enum PermissionSubject {
         tool: String,
         contract: String,
     },
-    RemoteWorkcell {
-        identity: RemotePermissionIdentity,
-        tool: String,
-        contract: String,
-    },
-    RemoteNative {
-        identity: RemotePermissionIdentity,
-        owner: String,
-        contract: String,
-    },
     UnknownLegacy {
         identity: String,
     },
@@ -138,7 +101,6 @@ pub enum PermissionExecutorKind {
     Native,
     Lua,
     Mcp,
-    RemoteWorkcell,
     UnknownLegacy,
 }
 
@@ -150,19 +112,7 @@ pub enum PermissionResourceKind {
     Url,
     Command,
     Query,
-    RemoteFile {
-        identity: RemotePermissionIdentity,
-    },
-    RemoteDirectory {
-        identity: RemotePermissionIdentity,
-    },
-    RemoteResource {
-        identity: RemotePermissionIdentity,
-        resource_kind: String,
-    },
-    Custom {
-        name: String,
-    },
+    Custom { name: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -199,14 +149,6 @@ pub enum PermissionResourceSelector {
     },
     CommandTemplate {
         definition: Box<PatternDefinition>,
-    },
-    RemoteResource {
-        identity: RemotePermissionIdentity,
-        scope: Vec<String>,
-    },
-    RemoteSubtree {
-        identity: RemotePermissionIdentity,
-        scope: Vec<String>,
     },
     Subtree {
         root: String,
@@ -845,7 +787,6 @@ fn validate_record(
             &record.rule.resources,
         )?;
     }
-    validate_subject(&record.rule.subject)?;
     validate_command_templates(&record.rule)?;
     for resource in &record.rule.resources {
         validate_resource_selector(&resource.kind, &resource.selector)?;
@@ -916,20 +857,6 @@ pub fn validate_command_templates(
         }
     }
     Ok(())
-}
-
-fn validate_subject(subject: &PermissionSubject) -> Result<(), PermissionStateError> {
-    match subject {
-        PermissionSubject::RemoteWorkcell { identity, .. }
-        | PermissionSubject::RemoteNative { identity, .. }
-            if !identity.is_consistent() =>
-        {
-            Err(PermissionStateError::Invalid(
-                "remote permission subject identity is inconsistent".into(),
-            ))
-        }
-        _ => Ok(()),
-    }
 }
 
 fn validate_review(review: &PermissionReview) -> Result<(), PermissionStateError> {
@@ -1114,31 +1041,6 @@ fn validate_resource_selector(
             .validate()
             .map_err(|error| PermissionStateError::Invalid(error.to_string()));
     }
-    if matches!(
-        kind,
-        PermissionResourceKind::RemoteFile { identity }
-            | PermissionResourceKind::RemoteDirectory { identity }
-            | PermissionResourceKind::RemoteResource { identity, .. }
-            if !identity.is_consistent()
-    ) {
-        return Err(PermissionStateError::Invalid(
-            "remote resource kind identity is inconsistent".into(),
-        ));
-    }
-    if matches!(
-        selector,
-        PermissionResourceSelector::RemoteResource { .. }
-            | PermissionResourceSelector::RemoteSubtree { .. }
-    ) && !matches!(
-        kind,
-        PermissionResourceKind::RemoteFile { .. }
-            | PermissionResourceKind::RemoteDirectory { .. }
-            | PermissionResourceKind::RemoteResource { .. }
-    ) {
-        return Err(PermissionStateError::Invalid(
-            "remote resource selector requires a remote resource kind".into(),
-        ));
-    }
     if let PermissionResourceSelector::CommandPattern { pattern } = selector {
         if !matches!(kind, PermissionResourceKind::Command) {
             return Err(PermissionStateError::Invalid(
@@ -1157,21 +1059,6 @@ fn validate_selector(selector: &PermissionResourceSelector) -> Result<(), Permis
         | PermissionResourceSelector::UrlSubtreeDigest { digest }
         | PermissionResourceSelector::UrlOriginDigest { digest } => validate_digest(digest),
         PermissionResourceSelector::Any => Ok(()),
-        PermissionResourceSelector::RemoteResource { identity, scope }
-        | PermissionResourceSelector::RemoteSubtree { identity, scope }
-            if identity.is_consistent()
-                && !scope.is_empty()
-                && scope
-                    .iter()
-                    .all(|value| !value.is_empty() && !value.chars().any(char::is_control))
-                && scope.iter().collect::<HashSet<_>>().len() == scope.len() =>
-        {
-            Ok(())
-        }
-        PermissionResourceSelector::RemoteResource { .. }
-        | PermissionResourceSelector::RemoteSubtree { .. } => Err(PermissionStateError::Invalid(
-            "remote resource selector identity is invalid".into(),
-        )),
         PermissionResourceSelector::CommandPattern { .. }
         | PermissionResourceSelector::CommandTemplate { .. } => Err(PermissionStateError::Invalid(
             "command pattern selector is only valid as a primary command resource selector".into(),
@@ -1265,10 +1152,6 @@ mod tests {
 
     use test_case::test_case;
 
-    use caudra_workspace::{
-        AuthenticatedPrincipalId, AuthorityIdentity, ProjectIdentity, ProjectKey, SourceTrustAnchor,
-    };
-
     use super::{
         COMMAND_PATTERN_MAX_BYTES, FAMILY_REQUIRES_FILESYSTEM_KIND, FAMILY_REQUIRES_MCP_SUBJECT,
         FAMILY_REQUIRES_READ_ACCESS, FAMILY_REQUIRES_RESOURCES, INVALID_REVIEW,
@@ -1279,10 +1162,10 @@ mod tests {
         PermissionReviewSource, PermissionRuleRecord, PermissionState, PermissionStateError,
         PermissionSubject, RAW_RESOURCE_VALUES_NOT_DURABLE, REVIEW_MAX_ATTRIBUTES,
         REVIEW_MAX_INPUT_BYTES, REVIEW_MAX_INPUT_DEPTH, REVIEW_MAX_INPUT_NODES,
-        REVIEW_MAX_JSON_BYTES, REVIEW_MAX_RESOURCES, REVIEW_MAX_STRING_BYTES,
-        RemotePermissionIdentity, SHA256_HEX_LEN, STALE_INVENTORY, StructuredPermissionEffect,
-        StructuredPermissionRule, inventory_fingerprint, read_inventory, replace_reviewed,
-        validate_command_pattern, validate_conversation_record,
+        REVIEW_MAX_JSON_BYTES, REVIEW_MAX_RESOURCES, REVIEW_MAX_STRING_BYTES, SHA256_HEX_LEN,
+        STALE_INVENTORY, StructuredPermissionEffect, StructuredPermissionRule,
+        inventory_fingerprint, read_inventory, replace_reviewed, validate_command_pattern,
+        validate_conversation_record,
     };
     use crate::id::{RuleId, SessionId};
     use crate::sessions::{SESSIONS_DB_FILE, SessionLease};
@@ -1599,24 +1482,8 @@ mod tests {
         assert!(!dir.path().exists());
     }
 
-    fn remote_identity() -> RemotePermissionIdentity {
-        let authority = AuthorityIdentity::new(
-            SourceTrustAnchor::new("https://authority.example").unwrap(),
-            "server",
-            "workspace",
-            "generation",
-            "namespace",
-        )
-        .unwrap();
-        RemotePermissionIdentity {
-            principal: AuthenticatedPrincipalId::new(authority.clone(), "principal").unwrap(),
-            project: ProjectIdentity::new(authority.clone(), ProjectKey::new("project").unwrap()),
-            authority,
-        }
-    }
-
     #[test]
-    fn permission_identities_written_before_remote_workcell_still_deserialize() {
+    fn native_permission_identities_deserialize() {
         let subject: PermissionSubject = serde_json::from_value(json!({
             "kind":"native",
             "owner":"workcell",
@@ -1658,61 +1525,6 @@ mod tests {
             effect: StructuredPermissionEffect::Allow,
             family: None,
         }
-    }
-
-    #[test]
-    fn remote_workcell_rule_round_trips_with_opaque_resource_authority() {
-        let identity = remote_identity();
-        let rule = StructuredPermissionRule {
-            subject: PermissionSubject::RemoteWorkcell {
-                identity: identity.clone(),
-                tool: "file_read".into(),
-                contract: "file.read.v1@v1/v1".into(),
-            },
-            executor: PermissionExecutorKind::RemoteWorkcell,
-            resources: vec![PermissionResourceConstraint {
-                kind: PermissionResourceKind::RemoteFile {
-                    identity: identity.clone(),
-                },
-                selector: PermissionResourceSelector::RemoteResource {
-                    identity,
-                    scope: vec!["root".into(), "opaque-file".into()],
-                },
-                access: Some(PermissionResourceAccess::Read),
-                protected: Some(false),
-                attributes: BTreeMap::new(),
-            }],
-            arguments: PermissionArgumentConstraint::Unconstrained,
-            lifetime: PermissionLifetime::Conversation,
-            effect: StructuredPermissionEffect::Allow,
-            family: None,
-        };
-        let encoded = serde_json::to_string(&rule).expect("remote rule serializes");
-        let decoded: StructuredPermissionRule =
-            serde_json::from_str(&encoded).expect("remote rule deserializes");
-        assert_eq!(decoded, rule);
-
-        let mut unknown = serde_json::to_value(&rule).unwrap();
-        unknown["subject"]["server_generation"] = serde_json::json!("instance");
-        assert!(serde_json::from_value::<StructuredPermissionRule>(unknown).is_err());
-
-        let legacy_remote = json!({
-            "subject": {
-                "kind": "remote_workcell",
-                "server": "server",
-                "workspace": "workspace",
-                "principal": "principal",
-                "root_project": "project",
-                "tool": "file_read",
-                "contract": "file.read.v1"
-            },
-            "executor": "remote_workcell",
-            "resources": [],
-            "arguments": {"constraint": "unconstrained"},
-            "lifetime": "conversation",
-            "effect": "allow"
-        });
-        assert!(serde_json::from_value::<StructuredPermissionRule>(legacy_remote).is_err());
     }
 
     fn command_pattern_rule(

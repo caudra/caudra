@@ -2,11 +2,6 @@ use crate::CancelToken;
 
 use std::collections::BTreeMap;
 
-use caudra_workspace::{
-    AuthenticatedPrincipalId, AuthorityIdentity, ProjectIdentity, ProjectKey, ResourceId,
-    ResourceRevision, SourceTrustAnchor, WorkspacePath,
-};
-
 use crate::{AgentEvent, Envelope, EventSender};
 
 use std::sync::Arc;
@@ -56,39 +51,6 @@ pub(super) fn deny_rule(scope: &str) -> PermissionRule {
     }
 }
 
-pub(super) fn remote_permission_asset(
-    revision: &str,
-    digest: &str,
-    allow_scope: &str,
-) -> crate::remote_project_context::RemotePermissionAsset {
-    let authority = AuthorityIdentity::new(
-        SourceTrustAnchor::new("https://workcell.example").unwrap(),
-        "server",
-        "workspace",
-        "generation",
-        "namespace",
-    )
-    .unwrap();
-    crate::remote_project_context::RemotePermissionAsset {
-        source: crate::remote_project_context::RemoteAssetIdentity {
-            principal: AuthenticatedPrincipalId::new(authority.clone(), "principal").unwrap(),
-            project: ProjectIdentity::new(authority.clone(), ProjectKey::new("project").unwrap()),
-            authority,
-            path: WorkspacePath::new(".caudra/permissions.toml").unwrap(),
-            resource_id: ResourceId::new("permissions").unwrap(),
-            revision: ResourceRevision::new(revision).unwrap(),
-        },
-        digest: digest.into(),
-        declarations: crate::remote_project_context::RemotePermissionDeclarations {
-            restrictive_rules: vec![deny_rule("remote-denied")],
-            allow_rules: vec![allow_rule(allow_scope)],
-            ..Default::default()
-        },
-    }
-}
-
-/// What the one evaluator says about each resource, over the configured
-/// policy compiled against the request.
 pub(super) fn decisions(
     manager: &PermissionManager,
     request: &PermissionRequest,

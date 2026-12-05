@@ -2,8 +2,7 @@
 //!
 //! Typing `@` in the composer opens a list of project paths, fuzzy-matched
 //! against the same project walk the file picker uses, and splices the choice
-//! back over the query that opened it. A remote session lists the workspace
-//! through the workbench backend instead of walking a local directory.
+//! back over the query that opened it.
 //!
 //! Running MCP servers' resources join the list as `server:uri`, and their
 //! templates as `server:template`. Choosing a template types its fixed start
@@ -18,10 +17,6 @@
 use caudra_agent::McpSnapshotReader;
 use caudra_agent::mcp::resources::UriTemplate;
 use caudra_agent::mcp::{CompletionTarget, McpServerResources, McpSnapshot};
-use caudra_workbench::{
-    BackendDriver, BackendEvent, ResourceEntry, WorkbenchBackend, WorkbenchPath,
-};
-use caudra_workspace::{WorkspacePath, WorkspaceSession};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent};
 use nucleo::{Config, Utf32String};
 use ratatui::Frame;
@@ -63,9 +58,7 @@ pub(crate) enum MentionAction {
 struct Session {
     completion: Completion,
     cancel: Arc<AtomicBool>,
-    done_rx: Option<flume::Receiver<Walk>>,
-    backend: Option<BackendDriver>,
-    remote_resources: HashMap<String, ResourceEntry>,
+    done_rx: flume::Receiver<Walk>,
     /// Every `server:uri` row, by the text it was listed under.
     mcp_rows: HashMap<String, McpRow>,
 }
@@ -85,17 +78,6 @@ impl Drop for Session {
 }
 
 impl Session {
-    fn apply_remote(&mut self, entries: Vec<ResourceEntry>, removed: Vec<WorkbenchPath>) {
-        let (mut added, reset) =
-            file_walk::apply_remote_entries(&mut self.remote_resources, entries, removed);
-        if reset {
-            self.completion.clear_items();
-            added = self.remote_resources.keys().cloned().collect();
-            added.extend(self.mcp_rows.keys().cloned());
-        }
-        self.push(added);
-    }
-
     fn push(&self, rows: impl IntoIterator<Item = String>) {
         let injector = self.completion.injector();
         for row in rows {
@@ -253,13 +235,7 @@ impl MentionPopup {
 
     /// Re-reads the composer after an edit. Opens when the cursor is inside an
     /// `@query`, re-queries while it grows, and closes as soon as it is not.
-    pub fn sync_workspace(
-        &mut self,
-        text: &str,
-        cursor: usize,
-        cwd: &str,
-        workspace: Option<WorkspaceSession>,
-    ) {
+    pub fn sync(&mut self, text: &str, cursor: usize, cwd: &str) {
         let Some((range, query)) = completion::trigger_at(text, cursor, SIGIL) else {
             self.close();
             return;
@@ -272,10 +248,7 @@ impl MentionPopup {
         match &mut self.session {
             Some(session) if session.completion.query() == query => {}
             Some(session) => session.completion.set_query(query),
-            None => match workspace {
-                Some(workspace) => self.start_workspace(workspace, query),
-                None => self.start(cwd, query),
-            },
+            None => self.start(cwd, query),
         }
     }
 
@@ -292,26 +265,7 @@ impl MentionPopup {
         self.open(Session {
             completion,
             cancel,
-            done_rx: Some(done_rx),
-            backend: None,
-            remote_resources: HashMap::new(),
-            mcp_rows: HashMap::new(),
-        });
-    }
-
-    fn start_workspace(&mut self, workspace: WorkspaceSession, query: String) {
-        let root = WorkbenchPath::Remote(WorkspacePath::root());
-        let Ok(backend) = WorkbenchBackend::workspace(workspace) else {
-            return;
-        };
-        let mut backend = BackendDriver::new(backend, root.clone());
-        backend.list(root, true);
-        self.open(Session {
-            completion: Completion::new(Config::DEFAULT.match_paths(), query),
-            cancel: Arc::new(AtomicBool::new(false)),
-            done_rx: None,
-            backend: Some(backend),
-            remote_resources: HashMap::new(),
+            done_rx,
             mcp_rows: HashMap::new(),
         });
     }
@@ -335,27 +289,12 @@ impl MentionPopup {
         let Some(session) = &mut self.session else {
             return Dirty::NO;
         };
-        if let Some(done_rx) = &session.done_rx {
-            let _ = done_rx.try_recv();
-        }
+        let _ = session.done_rx.try_recv();
         let mut changed = Dirty::NO;
         if let Some((ask, values)) = self.completer.poll(&self.mcp, now) {
             let rows = completed_rows(session.completion.query(), &ask, values);
             if session.add_mcp_rows(rows) {
                 changed = Dirty::YES;
-            }
-        }
-        if let Some(events) = session.backend.as_mut().map(BackendDriver::drain) {
-            for event in events {
-                if let BackendEvent::Listed {
-                    result: Ok(result),
-                    removed,
-                    ..
-                } = event
-                {
-                    session.apply_remote(result.entries, removed);
-                    changed = Dirty::YES;
-                }
             }
         }
         session.completion.tick() | changed
@@ -368,9 +307,7 @@ impl MentionPopup {
         let Some(session) = &mut self.session else {
             return;
         };
-        if let Some(done_rx) = &session.done_rx {
-            let _ = done_rx.recv();
-        }
+        let _ = session.done_rx.recv();
         session.completion.settle();
     }
 
@@ -426,12 +363,6 @@ impl MentionPopup {
             return MentionAction::Passthrough;
         };
         let mcp_row = session.mcp_rows.get(&chosen);
-        if session.backend.is_some()
-            && mcp_row.is_none()
-            && !session.remote_resources.contains_key(&chosen)
-        {
-            return MentionAction::Consumed;
-        }
         // A template is chosen for the start every URI it names shares; the
         // variables are typed, or completed, from there.
         let chosen = match mcp_row {
@@ -503,7 +434,6 @@ mod tests {
     use crate::components::mcp_completion::COMPLETION_DEBOUNCE;
     use caudra_agent::mcp::completing_stub_session;
     use caudra_agent::mcp::resources::{Resource, ResourceLists, ResourceTemplate};
-    use caudra_workspace::ResourceKind;
     use crossterm::event::{MouseButton, MouseEventKind};
     use test_case::test_case;
 
@@ -520,8 +450,6 @@ mod tests {
     const NOT_INSERTED: &str = "the click did not complete the row it landed on";
     const INSERTED: &str = "the pointer completed a row it should have left alone";
     const WRONG_ROW: &str = "the pointer marked a row other than the one under it";
-    const REMOTE_RECONCILED: &str =
-        "withdrawn or retyped paths must disappear from mention matches";
 
     /// A popup with rows already matched, so a test can drive the pointer
     /// without waiting on a walker thread.
@@ -531,69 +459,12 @@ mod tests {
             session: Some(Session {
                 completion: completion::seeded(rows, area),
                 cancel: Arc::new(AtomicBool::new(false)),
-                done_rx: Some(done_rx),
-                backend: None,
-                remote_resources: HashMap::new(),
+                done_rx,
                 mcp_rows: HashMap::new(),
             }),
             trigger: Some(0..1),
             ..MentionPopup::default()
         }
-    }
-
-    #[test_case(ResourceKind::File, None; "withdrawn_file")]
-    #[test_case(ResourceKind::File, Some(ResourceKind::Directory); "file_becomes_directory")]
-    #[test_case(ResourceKind::Directory, Some(ResourceKind::File); "directory_becomes_file")]
-    fn remote_mentions_reconcile_matcher_rows(
-        first: ResourceKind,
-        replacement: Option<ResourceKind>,
-    ) {
-        let mut popup = popup(&[], AREA);
-        let session = popup.session.as_mut().unwrap();
-        let entry = ResourceEntry {
-            path: WorkbenchPath::Remote(WorkspacePath::new(ROWS[0]).unwrap()),
-            resource_id: None,
-            revision: None,
-            kind: first,
-            size_bytes: None,
-        };
-        session.apply_remote(vec![entry.clone()], Vec::new());
-        session.completion.settle();
-        assert!(!session.completion.is_empty());
-        let (entries, removed) = match replacement {
-            Some(kind) => (
-                vec![ResourceEntry {
-                    kind,
-                    ..entry.clone()
-                }],
-                Vec::new(),
-            ),
-            None => (Vec::new(), vec![entry.path]),
-        };
-        session.apply_remote(entries, removed);
-        session.completion.settle();
-        let expected = replacement.map(|kind| {
-            if kind == ResourceKind::Directory {
-                format!("{}/", ROWS[0])
-            } else {
-                ROWS[0].to_owned()
-            }
-        });
-        assert_eq!(
-            session.completion.selected(),
-            expected.as_deref(),
-            "{REMOTE_RECONCILED}"
-        );
-        assert_eq!(
-            session.remote_resources.len(),
-            usize::from(expected.is_some()),
-            "{REMOTE_RECONCILED}"
-        );
-        assert_eq!(
-            session.completion.injector().injected_items() as usize,
-            session.remote_resources.len(),
-            "{REMOTE_RECONCILED}"
-        );
     }
 
     fn event(kind: MouseEventKind, row: u16) -> MouseEvent {
@@ -837,12 +708,7 @@ mod tests {
         let mut popup = MentionPopup::new();
         popup.set_mcp_reader(completing_reader());
         let text = format!("{SIGIL}{TYPED_PAGE}");
-        popup.sync_workspace(
-            &text,
-            text.chars().count(),
-            cwd.path().to_str().unwrap(),
-            None,
-        );
+        popup.sync(&text, text.chars().count(), cwd.path().to_str().unwrap());
         assert!(popup.completer.busy(), "{NO_ASK}");
         let due = Instant::now() + COMPLETION_DEBOUNCE;
         while popup.completer.busy() {

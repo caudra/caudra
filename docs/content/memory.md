@@ -11,7 +11,7 @@ Each note is a Markdown file under the state directory, scoped per project:
 
 `…/state/caudra/projects/<project-id>/memories/`
 
-The state directory is `~/.local/state/caudra/` on Linux and macOS and `%APPDATA%\caudra\` on Windows. See [Directory layout](/docs/configuration/#directory-layout). In a [remote workspace](/docs/remote-workspaces/#client-owned-documents-and-state) the notes and their journal stay on your machine.
+The state directory is `~/.local/state/caudra/` on Linux and macOS and `%APPDATA%\caudra\` on Windows. See [Directory layout](/docs/configuration/#directory-layout).
 
 Caudra also keeps a journal of the notes in its global SQLite state database. Every write and every delete appends an entry, numbered from 0 in the order they happened. You do not need to prune entries by hand. The files hold the current text of each note. The journal holds every version each note has had.
 
@@ -70,7 +70,7 @@ The main session's system prompt carries the view: at most 32 KiB of lines, abou
 0+32|release-process: tag from main only after make ci passes. ci-cache: the key includes Cargo.lock. …
 32+32|workbench-tabs: restored once per run and per checkout. …
 ...
-544+2|sandbox-ttl: a lease of 0 never expires, so pause or delete the sandbox by hand. …
+544+2|serve-socket: a second `caudra serve` reaches the running one over the state directory's socket. …
 546+1|note scratch-dirs.md # Scratch dirs  Each project gets its own TMPDIR under the scratch root.
 547+1|(not summarized yet) note flaky-tests.md: Flaky tests
 </memory>
@@ -95,7 +95,7 @@ The [`memory` tool](/docs/tools/#memory) works on the journal and the note files
 | `write` | `path`, `content` | Writes a whole note and appends an entry |
 | `delete` | `path` | Deletes a note and appends a delete entry |
 
-`view`, `zoom`, `search`, and `read` need no approval, locally or in a remote workspace. `write` and `delete` go through the normal [permission checks](/docs/permissions/#plan-mode). A receipt from either names the number of the entry it appended.
+`view`, `zoom`, `search`, and `read` need no approval. `write` and `delete` go through the normal [permission checks](/docs/permissions/#plan-mode). A receipt from either names the number of the entry it appended.
 
 In the transcript, a view or zoom card draws each line beside its address, in a column like a file's line numbers. A search card names each note with its heading and the line that matched, with the searched words marked. Click a hit to open the note in the [workbench](/docs/workbench/#plans-memory-notes-and-prompt-drafts).
 
@@ -186,7 +186,7 @@ The view carries the visible collections after the project's lines, write target
 
 The `memory` tool takes `scope: "global"` with every command. Without `collection`, a call acts on the write target. `collection` names another visible collection to view, zoom, search or read. `write` and `delete` go only to the write target. Entries that other sessions add to a collection reach the model through the `# Memory updated` reminder, as rows that start with `[global <name>]`.
 
-A remote workspace sees no collections. The [learner](/docs/learning/#where-it-writes) cannot read any collection, but it can add notes to the write target.
+The [learner](/docs/learning/#where-it-writes) cannot read any collection, but it can add notes to the write target.
 
 The decision engine reads only project notes unless you set `global_decisions = true` in `[memory]`. Recall, search ranking and duplicate advice then cover the collections the project sees as well, and recall pools their notes with the project's. When a project note and a global note share a name, recall names the project note.
 

@@ -37,7 +37,7 @@ For a single objective in one session, a goal is enough: `/goal` keeps the sessi
 | User | `<config dir>/automations/<name>.ts` | Trusted as written |
 | Bundled | Shipped inside Caudra, such as pstack's scripts while pstack is on. No file. | Trusted as shipped |
 
-Run `await automation.list()` in a `code` snippet before writing. Its `session_dir`, `project_dir`, and `user_dir` name the directories as resolved for this machine and build, beside the `automations` themselves. `session_dir` is absent when tools run remotely. Use the reported paths rather than guessing. The user directory is `~/.config/caudra/automations/` on Linux and macOS (`XDG_CONFIG_HOME` is honoured) and `%APPDATA%\caudra\automations\` on Windows, with `caudra-debug` in place of `caudra` for a debug build.
+Run `await automation.list()` in a `code` snippet before writing. Its `session_dir`, `project_dir`, and `user_dir` name the directories as resolved for this machine and build, beside the `automations` themselves. Use the reported paths rather than guessing. The user directory is `~/.config/caudra/automations/` on Linux and macOS (`XDG_CONFIG_HOME` is honoured) and `%APPDATA%\caudra\automations\` on Windows, with `caudra-debug` in place of `caudra` for a debug build.
 
 Choosing a scope:
 
@@ -61,7 +61,7 @@ A file that breaks a rule stays in `list` as invalid, with the reason. Caudra re
 
 Use a session automation when work needs a later trigger, such as a reminder in twenty minutes, a step after a goal finishes, or a check while waiting. Use a todo for work you can do in the current turn. Use a goal for one objective that should keep the session working until it is met.
 
-1. Read `session_dir` from `await automation.list()`. It points to `<state>/sessions/<id>/automations`. If it is absent because tools run remotely, report that session scripts are unavailable. Do not retry or write into the project or user directory instead.
+1. Read `session_dir` from `await automation.list()`. It points to `<state>/sessions/<id>/automations`.
 2. Choose a descriptive, unused kebab-case name, such as `follow-up`. Check the catalog first so the script does not hide another automation. Write `<session_dir>/<name>.ts` with the same `meta.name`.
 3. End a one-shot script with a `done(reason)` call after its action. The `follow-up` example in section 12 queues trusted `args.text` after twenty minutes, then requests its own disarm. Keep the session open for the trigger to run.
 4. Validate with `await automation.validate(name)` before calling `await automation.arm(name, { args })`. Arming asks the user unless a rule, YOLO, or autopilot approves. If the user denies it, report that the script remains disarmed. Do not retry, rename it to evade the denial, or write it elsewhere.
@@ -498,7 +498,7 @@ await message(`Read the changes on ${args.base} before continuing.`);
 
 The query reads local Git data without fetching or changing the checkout. It runs off the session actor with a five-second timeout. It costs no action and may be called at most four times per firing. A fifth call stops the firing, which `catch` cannot intercept.
 
-Catchable failures have kind `timeout` when the deadline expires, `unavailable` when tools run remotely or the repository cannot be read, and `invalid_argument` for a bad base name. Validation supplies a canned comparison one commit behind. Inspector dry runs resolve with `null` without reading the repository, so they cannot reproduce the original Git state.
+Catchable failures have kind `timeout` when the deadline expires, `unavailable` when the repository cannot be read, and `invalid_argument` for a bad base name. Validation supplies a canned comparison one commit behind. Inspector dry runs resolve with `null` without reading the repository, so they cannot reproduce the original Git state.
 
 ### `pause_automations(reason)`
 
@@ -1004,7 +1004,7 @@ await message(`Work item ${item.work} in group ${item.group} paused because your
 | `the firing used up its compute budget` | an unbounded loop | Bound loops with a constant. |
 | `the firing awaits a promise nothing will settle` | a hand-made promise that never resolves | Wait with `after`, `cooldown`, or a `schedule` trigger. |
 | `git_compare` fails with `invalid_argument` | a revision expression or invalid branch name | Pass the local branch name, such as `"main"`, without `refs/heads/`. |
-| `git_compare` fails with `unavailable` | tools run remotely, or local Git data cannot be read | Skip that firing or notify the user. The query never reads the remote machine. |
+| `git_compare` fails with `unavailable` | local Git data cannot be read | Skip that firing or notify the user. |
 | `set_goal` fails with `goal_active` | another goal is active | Check `event.session.goal === null` first, catch `goal_active`, or pass `replace: true`. |
 | `set_goal` fails with `goal_owned_by_autopilot` | autopilot owns the active goal, which `replace: true` cannot take | Check `event.session.autopilot?.owns_goal ?? false` first, or catch `goal_owned_by_autopilot` and try again on a later firing. |
 | `http() may reach only the origins in meta.network, not https://api.example.com` | a `url`, or the value of a `url_env`, at an origin the header does not declare | Add the origin to `meta.network`. |

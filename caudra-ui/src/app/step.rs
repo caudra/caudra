@@ -5,24 +5,18 @@ use caudra_acp::NativeAttachment;
 use caudra_agent::session::anchor::HistoryAnchor;
 use caudra_agent::session::changes::{RestoreStep, SessionChanges};
 use caudra_agent::session::control::{
-    ControlError, ControlReply, RestoreOutcome, Restored as RuntimeRestored, TransitionReceipt,
+    ControlError, ControlReply, RestoreOutcome, Restored as RuntimeRestored,
 };
-use caudra_agent::session::persist::SaveAcknowledgment;
 use caudra_agent::session_fork::BeforePrompt;
 use caudra_storage::id::{ItemId, MessageId, SessionId};
-use caudra_storage::sessions::{PendingConversationRevert, SessionError, SessionLease};
+use caudra_storage::sessions::{PendingConversationRevert, SessionLease};
 use flume::{Receiver, RecvError, Selector};
-use tracing::warn;
 
-use super::shell::RemoteDirectoryChange;
 use super::{App, RestoreMode};
-use crate::AppSession;
 use crate::agent::{REOPEN_ABANDONED, Reopening};
 use crate::components::{Action, PlanHandoff};
 use crate::event_loop::SessionTransition;
 
-pub(crate) const REMOTE_CD_UNSAVED: &str =
-    "cd: session persistence failed; directory was not changed";
 pub(crate) const RESERVATION_ABANDONED: &str = "the tabs stopped being held before they were";
 #[cfg(test)]
 const NO_RESTORE: &str = "the tab started no restore";
@@ -30,19 +24,6 @@ const NO_RESTORE: &str = "the tab started no restore";
 /// Work a session started that the event loop waits on off its thread. Until it lands, the
 /// session takes up none of its own events, and no tab takes input or controls.
 pub(crate) enum Step {
-    /// The session's runtime moves it to another remote directory.
-    RemoteCdMoving {
-        change: Box<RemoteDirectoryChange>,
-        moved: Receiver<Result<TransitionReceipt, ControlError>>,
-    },
-    /// The runtime moved, and the tab follows once the session saved at the new directory is
-    /// on disk.
-    RemoteCdSaving {
-        change: Box<RemoteDirectoryChange>,
-        receipt: TransitionReceipt,
-        candidate: Arc<AppSession>,
-        saved: SaveAcknowledgment,
-    },
     /// The change service reverts or unreverts the session's files, and the tab follows once
     /// it answered.
     Restore {
@@ -129,8 +110,6 @@ pub(crate) struct Restoring {
 
 /// What a step's stage came back with.
 pub(crate) enum Landed {
-    Moved(Result<TransitionReceipt, ControlError>),
-    Saved(bool),
     /// `None` when the restore stopped before it answered.
     Restored(Option<Box<Restored>>),
     RuntimeRestored(Box<Result<RuntimeRestored, ControlError>>),
@@ -147,12 +126,6 @@ impl Step {
         wake: impl Fn(Landed) -> T + 'a,
     ) -> Selector<'a, T> {
         match self {
-            Self::RemoteCdMoving { moved, .. } => {
-                selector.recv(moved, move |answer| wake(Landed::moved(answer)))
-            }
-            Self::RemoteCdSaving { saved, .. } => {
-                saved.select(selector, move |answer| wake(Landed::saved(answer)))
-            }
             Self::Restore { restored, .. } => {
                 selector.recv(restored, move |answer| wake(Landed::Restored(answer.ok())))
             }
@@ -174,8 +147,6 @@ impl Step {
     /// Waits for the answer, for a caller that may block.
     pub(crate) fn wait(&self) -> Landed {
         match self {
-            Self::RemoteCdMoving { moved, .. } => Landed::moved(moved.recv()),
-            Self::RemoteCdSaving { saved, .. } => Landed::saved(saved.recv()),
             Self::Restore { restored, .. } => Landed::Restored(restored.recv().ok()),
             Self::RuntimeRestore { answered, .. } => Landed::runtime_restored(answered.recv()),
             Self::Reopening { reopening, .. } => Landed::reopened(reopening.opened.recv()),
@@ -199,10 +170,6 @@ impl Finish {
 }
 
 impl Landed {
-    fn moved(answer: Result<Result<TransitionReceipt, ControlError>, RecvError>) -> Self {
-        Self::Moved(answer.unwrap_or(Err(ControlError::Closed)))
-    }
-
     fn reopened(answer: Result<Result<NativeAttachment, String>, RecvError>) -> Self {
         Self::Reopened(Box::new(
             answer.unwrap_or_else(|_| Err(REOPEN_ABANDONED.into())),
@@ -224,61 +191,11 @@ impl Landed {
     fn runtime_restored(answer: Result<Result<RuntimeRestored, ControlError>, RecvError>) -> Self {
         Self::RuntimeRestored(Box::new(answer.unwrap_or(Err(ControlError::Closed))))
     }
-
-    fn saved(answer: Result<Result<(), SessionError>, RecvError>) -> Self {
-        match answer {
-            Ok(Ok(())) => Self::Saved(true),
-            Ok(Err(error)) => {
-                warn!(%error, "the session saved at a new remote directory failed to save");
-                Self::Saved(false)
-            }
-            Err(RecvError::Disconnected) => {
-                warn!("the session writer stopped before saving a new remote directory");
-                Self::Saved(false)
-            }
-        }
-    }
 }
 
 impl App {
     pub(crate) fn stepping(&self) -> bool {
         self.step.is_some()
-    }
-
-    /// Takes up what the step's stage came back with: the receipt of the boundary the tab
-    /// follows once it moved, `None` while another stage waits. An error ends the step and
-    /// leaves the tab where it was.
-    pub(crate) fn land_step(
-        &mut self,
-        landed: Landed,
-    ) -> Result<Option<TransitionReceipt>, ControlError> {
-        match (self.step.take(), landed) {
-            (Some(Step::RemoteCdMoving { change, .. }), Landed::Moved(moved)) => {
-                self.save_remote_working_directory(change, moved?)
-                    .map_err(ControlError::Failed)?;
-                Ok(None)
-            }
-            (
-                Some(Step::RemoteCdSaving {
-                    change,
-                    receipt,
-                    candidate,
-                    ..
-                }),
-                Landed::Saved(saved),
-            ) => {
-                if !saved {
-                    return Err(ControlError::Failed(REMOTE_CD_UNSAVED.into()));
-                }
-                self.install_remote_working_directory(*change, candidate)
-                    .map_err(ControlError::Failed)?;
-                Ok(Some(receipt))
-            }
-            (step, _) => {
-                self.step = step;
-                Ok(None)
-            }
-        }
     }
 
     /// Waits out the restore the tab started, and answers how it ended.
@@ -302,22 +219,5 @@ impl App {
         } else {
             Vec::new()
         }
-    }
-
-    /// Saves the session at `change` once the runtime moved there, as the step's next stage.
-    pub(super) fn save_remote_working_directory(
-        &mut self,
-        change: Box<RemoteDirectoryChange>,
-        receipt: TransitionReceipt,
-    ) -> Result<(), String> {
-        let candidate = self.remote_working_directory_candidate(&change)?;
-        let saved = self.save_answered_as(Arc::clone(&candidate));
-        self.step = Some(Step::RemoteCdSaving {
-            change,
-            receipt,
-            candidate,
-            saved,
-        });
-        Ok(())
     }
 }

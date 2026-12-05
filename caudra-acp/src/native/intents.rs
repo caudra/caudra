@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use caudra_agent::headless::{Live, RemoteDirectories};
+use caudra_agent::headless::Live;
 use caudra_agent::mcp::McpHandle;
 use caudra_agent::mentions::{Mention, MentionTarget};
 use caudra_agent::native::{BUFFER_CLICK_ACTION, FromWire};
@@ -42,10 +42,6 @@ pub const IMPLEMENT_INTENT: &str = "A plan's implementation in a fresh session";
 pub const BUFFER_ACTION_INTENT: &str = "A buffer action";
 /// Why a mention is refused, after the mention as typed.
 pub const NOT_ON_HOST: &str = "names a path the host does not have";
-pub const LOCAL_ON_REMOTE: &str =
-    "names a path on the host, and the session works in a remote workspace";
-pub const REMOTE_ON_LOCAL: &str =
-    "names a path in a remote workspace, and the session works on the host";
 /// Why a plan is refused, after its path: the session reads no plan file there.
 pub const PLAN_NOT_ON_HOST: &str = "names no plan file the session reads on the host";
 /// Why an image is refused: it came as a reference to a media store the host does not hold.
@@ -98,10 +94,6 @@ pub(crate) struct NodeSession {
     pub(crate) models: ModelChoice,
     pub(crate) mode: LiveMode,
     pub(crate) cwd: PathBuf,
-    pub(crate) remote: bool,
-    /// How a move within the session's remote workspace resolves, `None` for a session on
-    /// the host.
-    pub(crate) directories: Option<RemoteDirectories>,
     pub(crate) storage: StateDir,
     pub(crate) session: SessionId,
     pub(crate) config: AgentConfig,
@@ -152,7 +144,7 @@ impl NodeSession {
             .collect::<Result<_, _>>()?;
         let mentions = mentions
             .into_iter()
-            .map(|mention| reached(mention, &self.cwd, self.remote))
+            .map(|mention| reached(mention, &self.cwd))
             .collect::<Result<_, _>>()?;
         let mut preamble = preamble
             .into_iter()
@@ -231,16 +223,13 @@ impl NodeSession {
     }
 }
 
-/// `mention`, refused unless a session working in `cwd`, on the host or in a remote workspace
-/// as `remote` says, reaches what it names.
-fn reached(mention: Mention, cwd: &Path, remote: bool) -> Result<Mention, String> {
-    let refused = |why: &str| Err(format!("{} {why}", mention.raw));
-    match (&mention.target, remote) {
-        (MentionTarget::Local(path), false) if cwd.join(path).exists() => Ok(mention),
-        (MentionTarget::Local(_), false) => refused(NOT_ON_HOST),
-        (MentionTarget::Local(_), true) => refused(LOCAL_ON_REMOTE),
-        (MentionTarget::Remote(_), true) | (MentionTarget::Resource(_), _) => Ok(mention),
-        (MentionTarget::Remote(_), false) => refused(REMOTE_ON_LOCAL),
+/// `mention`, refused unless a session working in `cwd` on the host reaches what it names.
+fn reached(mention: Mention, cwd: &Path) -> Result<Mention, String> {
+    match &mention.target {
+        MentionTarget::Local(path) if !cwd.join(path).exists() => {
+            Err(format!("{} {NOT_ON_HOST}", mention.raw))
+        }
+        MentionTarget::Local(_) | MentionTarget::Resource(_) => Ok(mention),
     }
 }
 
@@ -305,14 +294,12 @@ fn document(document: WireDocument) -> Result<DocumentSource, String> {
 }
 
 /// The plan `plan` names for a session working in `cwd` under `state`, as the plan tool reads
-/// the session's own: a plan file the session reads, or a plan the host keeps by reference.
+/// the session's own: a plan file the session reads.
 fn hosted_plan(plan: PlanTarget, cwd: &Path, state: &StateDir) -> Result<PlanTarget, String> {
-    match plan {
-        PlanTarget::Local(path) => local_plan_path(&path, cwd, state)
-            .map(PlanTarget::Local)
-            .map_err(|_| format!("{} {PLAN_NOT_ON_HOST}", path.display())),
-        reference @ PlanTarget::Remote(_) => Ok(reference),
-    }
+    let PlanTarget::Local(path) = plan;
+    local_plan_path(&path, cwd, state)
+        .map(PlanTarget::Local)
+        .map_err(|_| format!("{} {PLAN_NOT_ON_HOST}", path.display()))
 }
 
 /// Resolves `resolve` off the caller's executor, as it reads the file system.
@@ -368,24 +355,9 @@ impl HostIntents for NodeIntents {
         })))
     }
 
-    /// A move within a remote workspace resolves there, as the host's own `cd` resolves it.
-    /// The link's roots name directories on the host, so they hold no move there.
     fn transition(&self, transition: WireTransition) -> Resolving<Transition> {
-        match (transition, self.session.directories.clone()) {
-            (WireTransition::Rebind { cwd }, Some(directories)) => Box::pin(async move {
-                let (previous, change) = directories.resolve(&cwd.to_string_lossy()).await?;
-                Ok(Transition::Rebind(Box::new(
-                    WorkspaceRebindTarget::Remote {
-                        previous,
-                        change: Box::new(change),
-                    },
-                )))
-            }),
-            (transition, _) => {
-                let (session, policy) = (Arc::clone(&self.session), self.policy.clone());
-                unblocked(move || session.transition_to(transition, policy.as_ref()))
-            }
-        }
+        let (session, policy) = (Arc::clone(&self.session), self.policy.clone());
+        unblocked(move || session.transition_to(transition, policy.as_ref()))
     }
 
     fn settings_change(
@@ -489,7 +461,6 @@ mod tests {
     use caudra_agent::tools::native::plan::PlanTarget;
     use caudra_storage::StateDir;
     use caudra_storage::plans::new_plan_path;
-    use caudra_workspace::PlanRef;
 
     use caudra_agent::{ImageSource, Message, StoredSession};
     use caudra_providers::{ContentBlock, ImageMediaType, Role};
@@ -498,8 +469,8 @@ mod tests {
     use caudra_storage::sessions::SessionDatabase;
 
     use super::{
-        DOCUMENT_NOT_HELD, IMAGE_NOT_HELD, LOCAL_ON_REMOTE, NOT_ON_HOST, PLAN_NOT_ON_HOST,
-        document, hold_all, hosted_plan, reached,
+        DOCUMENT_NOT_HELD, IMAGE_NOT_HELD, NOT_ON_HOST, PLAN_NOT_ON_HOST, document, hold_all,
+        hosted_plan, reached,
     };
     use crate::native::rpc::WireDocument;
 
@@ -509,7 +480,6 @@ mod tests {
     const DOCUMENT_BYTES: &str = "JVBERi0xLjQ=";
     const PLAN_FILE: &str = "plan.md";
     const ELSEWHERE: &str = "/elsewhere/plan.md";
-    const PLAN_REFERENCE: &str = "plan-test";
     const PRIVATE_DIRECTORY_MODE: u32 = 0o700;
     const MODEL: &str = "test/model";
     const PNG: &str = "image/png";
@@ -534,18 +504,13 @@ mod tests {
         }
     }
 
-    #[test_case(HELD, false, None ; "a_file_the_host_has")]
-    #[test_case(MISSING, false, Some(NOT_ON_HOST) ; "a_file_the_host_lacks")]
-    #[test_case(HELD, true, Some(LOCAL_ON_REMOTE) ; "a_host_file_for_a_remote_workspace")]
-    fn a_mention_reaches_only_what_the_session_works_in(
-        path: &str,
-        remote: bool,
-        refused: Option<&str>,
-    ) {
+    #[test_case(HELD, None ; "a_file_the_host_has")]
+    #[test_case(MISSING, Some(NOT_ON_HOST) ; "a_file_the_host_lacks")]
+    fn a_mention_reaches_only_what_the_session_works_in(path: &str, refused: Option<&str>) {
         let cwd = TempDir::new().unwrap();
         fs::write(cwd.path().join(HELD), "").unwrap();
 
-        let answered = reached(mention(path), cwd.path(), remote);
+        let answered = reached(mention(path), cwd.path());
 
         assert_eq!(
             answered,
@@ -575,8 +540,8 @@ mod tests {
     }
 
     /// A plan resolves on the host as the plan tool resolves the session's own: one of the
-    /// project's plans in the host's state, a file inside the session's working directory, or a
-    /// plan kept by reference. A file anywhere else is refused by its path.
+    /// project's plans in the host's state, or a file inside the session's working directory. A
+    /// file anywhere else is refused by its path.
     #[cfg(unix)]
     #[test]
     fn a_plan_resolves_only_where_the_session_reads_plans() {
@@ -585,13 +550,11 @@ mod tests {
         let state = StateDir::from_path(state.path().into());
         let owned = new_plan_path(&state, cwd.path()).unwrap();
         let inside = cwd.path().join(PLAN_FILE);
-        let reference = PlanTarget::Remote(PlanRef::new(PLAN_REFERENCE).unwrap());
 
         let resolved = [
             hosted_plan(PlanTarget::Local(owned.clone()), cwd.path(), &state),
             hosted_plan(PlanTarget::Local(inside.clone()), cwd.path(), &state),
             hosted_plan(PlanTarget::Local(ELSEWHERE.into()), cwd.path(), &state),
-            hosted_plan(reference.clone(), cwd.path(), &state),
         ];
 
         assert_eq!(
@@ -600,7 +563,6 @@ mod tests {
                 Ok(PlanTarget::Local(owned)),
                 Ok(PlanTarget::Local(inside)),
                 Err(format!("{ELSEWHERE} {PLAN_NOT_ON_HOST}")),
-                Ok(reference),
             ]
         );
     }

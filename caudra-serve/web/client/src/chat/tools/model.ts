@@ -22,7 +22,7 @@ export type Tone = "failed" | "warning" | "attention" | null
 
 /** How a call the server counts as finished still went wrong: a command that
  * exited non-zero, was signalled or timed out, a tool that answered with an
- * error, or a change a remote host did not write. */
+ * error, or a change that was not written. */
 export type Problem = "exited" | "signalled" | "timedOut" | "toolError" | "notApplied"
 
 /** What a problem is called on its own, and counted in a run's sentence. */

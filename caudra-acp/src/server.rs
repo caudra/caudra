@@ -11,11 +11,10 @@ use agent_client_protocol_schema::v1::{
     AgentResponse, Error as AcpError, ForkSessionRequest, NewSessionRequest, RequestId, SessionId,
 };
 use caudra_agent::automation::catalog::Frontend;
-use caudra_agent::headless::{RemoteEnvironment, TabRuntime};
+use caudra_agent::headless::TabRuntime;
 use caudra_agent::mcp::transport::BoxFuture;
 use caudra_agent::mcp::{McpHandle, McpServerSet};
 use caudra_agent::peers::PeerHost;
-use caudra_agent::remote_project_context::RemoteProjectContext;
 use caudra_agent::session::anchor::HistoryAnchor;
 use caudra_agent::session::changes::ChangeStores;
 use caudra_agent::session::choice::ModelChoice;
@@ -35,8 +34,6 @@ use caudra_providers::provider::fetch_all_models;
 use caudra_storage::StateDir;
 use caudra_storage::id::{AgentId, MessageId, SessionId as CaudraSessionId, SessionRef};
 use caudra_storage::sessions::{OpenSession, SessionLease};
-use caudra_storage::workspace_binding::StoredWorkspaceBinding;
-use caudra_workspace::WorkspaceSession;
 use color_eyre::eyre::{Context, eyre};
 use flume::{Receiver, Sender, WeakSender};
 use serde_json::{Value, json};
@@ -74,7 +71,7 @@ use crate::tabs::{Privacy, Publication, PublishError, Publisher, TabChannel, Tab
 use crate::transport::{
     Inbound, MAX_LINE_BYTES, UNLIMITED_LINE_BYTES, read_messages, write_frames,
 };
-use crate::{AcpParams, AcpRuntime, AcpRuntimeResolver};
+use crate::{AcpParams, AcpRuntimeResolver};
 
 /// What a host connection may queue that its client has not read yet, on
 /// top of the stored conversations it asked to load. A client further
@@ -90,9 +87,6 @@ pub(crate) const FOREIGN_LEASE: &str = "the lease handed over is another session
 pub(crate) const NO_TABS: &str = "the host serves no tabs to attach a session to";
 /// Why a plan's implementation did not start: the fresh session opened without its id.
 const UNNAMED_SESSION: &str = "the fresh session opened without an id to start the plan in";
-/// Why a host with no front end starts no implementation of a plan in a remote workspace.
-const REMOTE_PLAN_STAYS: &str = "this host starts fresh sessions only on its own machine, \
-     so a plan in a remote workspace is implemented in the session that holds it";
 
 type Input = Box<dyn AsyncBufRead + Unpin + Send>;
 type Output = Box<dyn AsyncWrite + Unpin + Send>;
@@ -438,9 +432,8 @@ pub enum Open {
     },
     /// The tab's own `session`, stored or not yet, working in `cwd` under the `lease` the tab
     /// holds. The session starts from what the tab holds, prepared for its runtime with its
-    /// workspace resumed, never from what storage holds; a tab with a sandbox hands over the
-    /// workspace it resumed it in. The host runs it in a slot its clients see only while the
-    /// tab publishes it, and a host that serves no tabs refuses it. The session plans in the
+    /// workspace resumed, never from what storage holds. The host runs it in a slot its clients
+    /// see only while the tab publishes it, and a host that serves no tabs refuses it. The session plans in the
     /// tab's `plan`, and the host never looks for a stored one.
     Attach {
         session: Box<StoredSession>,
@@ -474,7 +467,6 @@ pub struct TabParams {
     pub automation_launch: TabAutomations,
     pub autopilot: Option<AutopilotConfig>,
     pub peer_host: Option<Arc<PeerHost>>,
-    pub workspace: Option<TabWorkspace>,
     /// Resolves the directories the tab's sessions open in, in place of the host's resolver,
     /// which may serve the host's own clients differently or not at all.
     pub resolver: Option<AcpRuntimeResolver>,
@@ -499,31 +491,6 @@ impl Default for TabAutomations {
             armings: Vec::new(),
             user_config_dir: None,
         }
-    }
-}
-
-/// The sandbox workspace a tab's session works in, in place of whatever the host resolves for
-/// its directory. Its parts come as one, so a session never runs with some of them from the tab
-/// and the rest from the host.
-#[derive(Clone)]
-pub struct TabWorkspace {
-    pub session: WorkspaceSession,
-    pub project_context: Arc<RemoteProjectContext>,
-    /// What the session is stored against, naming `session`'s workspace and cursor.
-    pub binding: StoredWorkspaceBinding,
-    /// The directory and platform inside the sandbox, which the session's `{cwd}` names.
-    pub environment: RemoteEnvironment,
-    /// The directory Caudra itself runs in, whose instruction files the session also reads.
-    pub host_cwd: PathBuf,
-}
-
-impl TabWorkspace {
-    /// Hands `runtime` this workspace in place of its own.
-    pub(crate) fn apply(&self, runtime: &mut AcpRuntime) {
-        runtime.workspace_session = Some(self.session.clone());
-        runtime.remote_project_context = Some(Arc::clone(&self.project_context));
-        runtime.workspace_binding = Some(self.binding.clone());
-        runtime.remote_environment = Some(self.environment.clone());
     }
 }
 
@@ -684,12 +651,8 @@ impl ForkRunner {
 
     /// Starts `handoff` in a fresh session of the host's own, working where its source does,
     /// as a client's new session would, and answers the session it started. The run plans in
-    /// the source's plan file, so the whole plan comes over. The host opens sessions only on
-    /// this machine, so a plan in a remote workspace stays with its session.
+    /// the source's plan file, so the whole plan comes over.
     pub fn implement(&self, handoff: HostPlanHandoff) -> Resolving<HostImplemented> {
-        if let PlanTarget::Remote(_) = handoff.plan.target {
-            return Box::pin(future::ready(Err(REMOTE_PLAN_STAYS.to_owned())));
-        }
         let opening = open_native_on(
             self.0.upgrade().as_ref(),
             Open::New {
@@ -1604,8 +1567,6 @@ impl Server {
             models: ModelChoice::new(Arc::clone(&self.params.model_policy), self.params.timeouts),
             mode: state.current_mode.clone(),
             cwd: state.cwd.clone(),
-            remote: state.remote,
-            directories: state.owner.handle().remote_directories(),
             storage: state.owner.storage().clone(),
             session: state.owner.session().id(),
             config: state.runtime.config.clone(),

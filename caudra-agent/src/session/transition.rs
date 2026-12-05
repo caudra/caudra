@@ -7,7 +7,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use caudra_storage::id::SessionId;
-use caudra_workspace::{WorkspacePath, WorkspaceSession};
 use tracing::warn;
 
 use super::control::TransitionReceipt;
@@ -18,33 +17,9 @@ use super::{EnvelopeSender, RunCancels, SessionEvents};
 use crate::agent::change_recording::ChangeRecorder;
 use crate::background::{BackgroundTasks, BackgroundTransition};
 use crate::code::CodeSession;
-use crate::headless::prepare_background_transition;
 use crate::mcp::McpHandle;
 use crate::prompt::profile::SystemPromptProfile;
-use crate::remote_project_context::RemoteProjectContext;
 use crate::{AgentEvent, EventSender, History};
-
-const AGENTS_NOT_QUIESCENT: &str =
-    "background agents must be quiescent before changing workspace context";
-
-/// Where a remote session's workspace moved: the workspace, its project
-/// context and the cursor in it.
-pub struct WorkspaceRebind {
-    pub workspace: WorkspaceSession,
-    pub context: Arc<RemoteProjectContext>,
-    pub cwd: String,
-}
-
-/// Refuses a workspace move while subagents still work, or to a `cwd` that is
-/// no workspace path.
-pub(crate) fn check_workspace_transition(active_agents: usize, cwd: &str) -> Result<(), String> {
-    if active_agents != 0 {
-        return Err(AGENTS_NOT_QUIESCENT.into());
-    }
-    WorkspacePath::new(cwd)
-        .map(|_| ())
-        .map_err(|error| error.to_string())
-}
 
 /// What the session takes up at the boundary.
 pub enum Swap {
@@ -53,8 +28,6 @@ pub enum Swap {
         model: Option<Arc<ModelSlot>>,
     },
     Profile(Option<Arc<SystemPromptProfile>>),
-    /// A remote session's host moved its workspace cursor.
-    Remote(WorkspaceRebind),
     /// A local session moved to `cwd`. `mcp`, when set, replaces its MCP
     /// servers with the ones `cwd` configures, `Some(None)` when it has none.
     Local {
@@ -144,7 +117,6 @@ impl LiveSession<'_> {
         install: impl FnOnce(),
     ) -> TransitionReceipt {
         let relocated = match &swap {
-            Swap::Remote(rebind) => Some(PathBuf::from(&rebind.cwd)),
             Swap::Local { cwd, .. } => Some(cwd.clone()),
             Swap::History { .. } | Swap::Profile(_) => None,
         };
@@ -156,11 +128,6 @@ impl LiveSession<'_> {
                 self.history.install(history);
             }
             Swap::Profile(profile) => self.assembler.set_profile(profile),
-            Swap::Remote(WorkspaceRebind {
-                workspace,
-                context,
-                cwd,
-            }) => self.assembler.rebind_remote(workspace, context, cwd),
             Swap::Local { cwd, mcp } => self.assembler.rebind_local(&cwd, mcp),
         }
         *self.code = CodeSession::new(self.history.as_slice()).with_seen(self.code.seen().clone());
@@ -215,31 +182,5 @@ impl TransitionHold {
     /// What it holds still of the background tasks.
     pub(crate) fn into_background(self) -> Option<BackgroundTransition> {
         self.background
-    }
-}
-
-/// The session's background tasks held still while its workspace moves.
-pub struct WorkspaceReservation {
-    _background: Option<BackgroundTransition>,
-}
-
-impl WorkspaceReservation {
-    /// Refused while background tasks or subagents are still working, or when `cwd` is no
-    /// workspace path. What `held` holds still already stays held through the move.
-    pub async fn hold(
-        background: Option<&BackgroundTasks>,
-        active_agents: usize,
-        cwd: &str,
-        held: Option<TransitionHold>,
-    ) -> Result<Self, String> {
-        let background = prepare_background_transition(
-            background,
-            held.and_then(TransitionHold::into_background),
-        )
-        .await?;
-        check_workspace_transition(active_agents, cwd)?;
-        Ok(Self {
-            _background: background,
-        })
     }
 }

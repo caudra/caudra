@@ -18,7 +18,7 @@ use crate::components::escape_terminal_controls;
 
 use super::rows::{
     BUILT_IN_NOTE, BUILT_IN_STATE, EnvRow, FORWARDED_SECTION, INVALID_STATE, PASS_STATE,
-    PATTERN_SECTION, RowAction, Unforward, names_state, via, via_note,
+    PATTERN_SECTION, RowAction, names_state, via, via_note,
 };
 
 pub(super) const SET_SECTION: &str = "Set by config";
@@ -200,7 +200,7 @@ pub(super) fn local_rows(environment: &LocalEnvironment) -> Vec<EnvRow> {
             forwarded.push(
                 row(FORWARDED_SECTION)
                     .state(PASS_STATE)
-                    .action(RowAction::Unforward(Unforward::Exact))
+                    .action(RowAction::Unforward)
                     .checked(),
             );
         } else {

@@ -8,8 +8,6 @@ use caudra_config::mcp::MCP_FORMAT;
 use caudra_config::migration::disk::{Outcome, UpgradableFile, UpgradeReport, upgrade_global};
 use caudra_config::migration::{self, Stamp};
 use caudra_config::providers::{PROVIDERS_FORMAT, ProvidersConfig};
-use caudra_config::sandbox::{SANDBOX_FORMAT, SandboxDraft};
-use caudra_config::workcell::{WORKCELL_FORMAT, validate_workcell_profiles};
 use caudra_config::{
     FeatureFlags, PERMISSIONS_FORMAT, PROJECT_DIR, validate_global_permissions,
     validate_project_permissions,
@@ -43,16 +41,6 @@ pub const GLOBAL_FILES: &[UpgradableFile] = &[
     UpgradableFile {
         format: &PROVIDERS_FORMAT,
         validate: ProvidersConfig::validate,
-        before_rewrite: None,
-    },
-    UpgradableFile {
-        format: &WORKCELL_FORMAT,
-        validate: validate_workcell_profiles,
-        before_rewrite: None,
-    },
-    UpgradableFile {
-        format: &SANDBOX_FORMAT,
-        validate: SandboxDraft::validate_file,
         before_rewrite: None,
     },
 ];
@@ -322,7 +310,7 @@ mod tests {
 
     #[test_case(None, true; "file_removed")]
     #[test_case(Some("[experimental]\nautomations = true\n"), false; "same_flags")]
-    #[test_case(Some("[experimental]\nsandboxes = true\n"), true; "other_flags")]
+    #[test_case(Some("[experimental]\nserve = true\n"), true; "other_flags")]
     #[test_case(Some("[experimental\n"), false; "unparseable")]
     fn only_a_different_experiment_table_asks_for_a_restart(file: Option<&str>, changed: bool) {
         let dir = TempDir::new().unwrap();

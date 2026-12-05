@@ -241,12 +241,8 @@ pub fn preview(
             let resource_changed = labels.iter().any(|label| label.old != label.new);
             let potentially_affected =
                 project_changed || resource_changed || record.project.is_none();
-            let unsupported = matches!(
-                record.rule.subject,
-                PermissionSubject::RemoteWorkcell { .. }
-                    | PermissionSubject::RemoteNative { .. }
-                    | PermissionSubject::UnknownLegacy { .. }
-            );
+            let unsupported =
+                matches!(record.rule.subject, PermissionSubject::UnknownLegacy { .. });
             let classification = if !record.is_active() || !potentially_affected {
                 RebindClassification::Unaffected
             } else if lost_restriction {
@@ -382,8 +378,7 @@ pub fn apply(
                 .as_ref()
                 .map(|review| review.tool.as_str())
                 .unwrap_or_else(|| match &rule.subject {
-                    PermissionSubject::Native { contract, .. }
-                    | PermissionSubject::RemoteNative { contract, .. } => contract,
+                    PermissionSubject::Native { contract, .. } => contract,
                     PermissionSubject::Mcp { tool, .. } => tool,
                     _ => "Bound tool",
                 });

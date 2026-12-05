@@ -530,7 +530,6 @@ fn hosted(tab: TabParams) -> (TabParams, TabParams) {
         automation_launch,
         autopilot,
         peer_host,
-        workspace,
         resolver,
     } = tab;
     let hosted = TabRuntime {
@@ -572,7 +571,6 @@ fn hosted(tab: TabParams) -> (TabParams, TabParams) {
             automation_launch,
             autopilot,
             peer_host,
-            workspace,
             resolver,
         },
         TabParams {
@@ -690,7 +688,7 @@ fn params(model: Model) -> AcpParams {
         system_prompt_profile_override: None,
         permission_mode: None,
         model_policy: Arc::default(),
-        runtime_resolver: Arc::new(|_, _| Err(TABS_ONLY.to_owned())),
+        runtime_resolver: Arc::new(|_| Err(TABS_ONLY.to_owned())),
         accounts: Arc::new(ModelAccounts(model)),
         stored_tools: Arc::default(),
     }
@@ -992,7 +990,7 @@ impl Tab {
                 start: Arc::new(|_| Box::pin(async { shared(None) })),
             }),
             automation_launch: self.automations.clone(),
-            resolver: Some(Arc::new(move |_, _| {
+            resolver: Some(Arc::new(move |_| {
                 Ok(AcpRuntime {
                     config: config.clone(),
                     prompt_profiles: Arc::clone(&prompt_profiles),

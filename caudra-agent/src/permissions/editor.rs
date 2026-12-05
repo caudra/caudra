@@ -117,8 +117,6 @@ pub enum SelectorMode {
     UrlOrigin,
     CommandPattern,
     CommandTemplate,
-    RemoteExact,
-    RemoteSubtree,
     Any,
 }
 
@@ -278,8 +276,6 @@ pub enum SelectorValue {
         definition: Box<PatternDefinition>,
         source: Option<TemplateSource>,
     },
-    RemoteExact(Vec<String>),
-    RemoteSubtree(Vec<String>),
     Any,
 }
 
@@ -292,8 +288,6 @@ impl SelectorValue {
             Self::UrlOrigin(_) => SelectorMode::UrlOrigin,
             Self::CommandPattern(_) => SelectorMode::CommandPattern,
             Self::CommandTemplate { .. } => SelectorMode::CommandTemplate,
-            Self::RemoteExact(_) => SelectorMode::RemoteExact,
-            Self::RemoteSubtree(_) => SelectorMode::RemoteSubtree,
             Self::Any => SelectorMode::Any,
         }
     }
@@ -2097,10 +2091,6 @@ pub fn verified_selector_value(
                 source: None,
             })
         }
-        PermissionResourceSelector::RemoteResource { .. }
-        | PermissionResourceSelector::RemoteSubtree { .. } => {
-            return candidates_for_remote(selector, kind);
-        }
         PermissionResourceSelector::Any => Some(SelectorValue::Any),
         _ => None,
     };
@@ -2132,24 +2122,6 @@ pub fn verified_selector_value(
                 .is_ok_and(|compiled| compiled == *selector)
                 .then_some(value)
         })
-}
-
-fn candidates_for_remote(
-    selector: &PermissionResourceSelector,
-    kind: &PermissionResourceKind,
-) -> Option<SelectorValue> {
-    let value = match selector {
-        PermissionResourceSelector::RemoteResource { scope, .. } => {
-            SelectorValue::RemoteExact(scope.clone())
-        }
-        PermissionResourceSelector::RemoteSubtree { scope, .. } => {
-            SelectorValue::RemoteSubtree(scope.clone())
-        }
-        _ => return None,
-    };
-    review::compile_editor_selector(kind, &value)
-        .is_ok_and(|compiled| compiled == *selector)
-        .then_some(value)
 }
 
 fn normalize_arguments(
@@ -2512,9 +2484,6 @@ mod tests {
     };
     use caudra_storage::sessions::{Session, SessionDatabase, TitleSource};
     use caudra_storage::state::SCOPE_GLOBAL;
-    use caudra_workspace::{
-        AuthenticatedPrincipalId, AuthorityIdentity, ProjectIdentity, ProjectKey, SourceTrustAnchor,
-    };
     use serde::{Deserialize, Serialize};
     use serde_json::{Value, json};
     use sha2::{Digest, Sha256};
@@ -2535,8 +2504,8 @@ mod tests {
         PermissionCapabilityFamily, PermissionLifetime, PermissionManager, PermissionPolicyError,
         PermissionProjectFilter, PermissionResourceAccess, PermissionResourceKind,
         PermissionResourceSelector, PermissionRowGrant, PermissionRuleRecord, PermissionSubject,
-        RemotePermissionIdentity, StructuredPermissionEffect, VerifiedLocalSourceLocator,
-        argument_constraint_matches, canonical_json_sha256, hex_encode,
+        StructuredPermissionEffect, VerifiedLocalSourceLocator, argument_constraint_matches,
+        canonical_json_sha256, hex_encode,
     };
     use crate::tools::DescriptionContext;
     use crate::tools::native::plan::{self, PlanAccess, PlanTarget, PlanTool};
@@ -2726,7 +2695,7 @@ mod tests {
                     revision: TOOL.into(),
                     authorities: vec![EditableAuthorityDescriptor {
                         key: TOOL.into(),
-                        source: TrustedToolSource::from_registered(&registered, None).unwrap(),
+                        source: TrustedToolSource::from_registered(&registered).unwrap(),
                         resources,
                         arguments: vec![
                             ArgumentMode::Exact,
@@ -4419,7 +4388,7 @@ mod tests {
                 },
                 effect: ToolEffect::ReadOnly,
             };
-            authority.source = TrustedToolSource::from_registered(&tool, None).unwrap();
+            authority.source = TrustedToolSource::from_registered(&tool).unwrap();
             let resource = target(&mut draft);
             resource.kind = PermissionResourceKind::Directory;
             resource.selector =
@@ -4458,45 +4427,6 @@ mod tests {
                 None,
             );
         }
-    }
-
-    #[test_case(false; "remote_exact")]
-    #[test_case(true; "remote_subtree")]
-    fn remote_scope_edits_keep_bound_authority_and_principal(subtree: bool) {
-        let authority = AuthorityIdentity::new(
-            SourceTrustAnchor::new("https://example.test").unwrap(),
-            TOOL,
-            TOOL,
-            TOOL,
-            TOOL,
-        )
-        .unwrap();
-        let identity = RemotePermissionIdentity {
-            principal: AuthenticatedPrincipalId::new(authority.clone(), TOOL).unwrap(),
-            project: ProjectIdentity::new(authority.clone(), ProjectKey::new(TOOL).unwrap()),
-            authority,
-        };
-        let kind = PermissionResourceKind::RemoteDirectory {
-            identity: identity.clone(),
-        };
-        let value = if subtree {
-            SelectorValue::RemoteSubtree(vec![PROJECT.into()])
-        } else {
-            SelectorValue::RemoteExact(vec![PROJECT.into()])
-        };
-        let selector = super::review::compile_editor_selector(&kind, &value).unwrap();
-        assert_eq!(verified_selector_value(&selector, &kind, &[]), Some(value));
-        let mut other = identity;
-        other.principal =
-            AuthenticatedPrincipalId::new(other.authority.clone(), OTHER_LABEL).unwrap();
-        assert!(
-            verified_selector_value(
-                &selector,
-                &PermissionResourceKind::RemoteDirectory { identity: other },
-                &[]
-            )
-            .is_none()
-        );
     }
 
     #[test_case(""; "empty_pointer")]
@@ -4658,89 +4588,86 @@ mod tests {
         access: PlanAccess,
     ) {
         smol::block_on(async {
-            for remote in [false, true] {
-                let (_temp, manager, provider, _publication) = manager();
-                let (_root, ctx, mut intent, mut input) = active_plan_fixture(remote).await;
-                if access == PlanAccess::Read {
-                    (intent, input) = active_plan_read(&ctx).await;
-                }
-                manager.set_project_with_config(
-                    ctx.host_cwd.as_ref().unwrap(),
-                    PermissionsConfig {
-                        default,
-                        rules: effect
-                            .into_iter()
-                            .map(|effect| PermissionRule {
-                                tool: ToolKey::native(plan::NAME),
-                                scope: Some(intent.resources[0].value.clone()),
-                                effect,
-                            })
-                            .collect(),
-                        ..Default::default()
-                    },
-                );
-                if malformed {
-                    intent.resources[0].access = Some(match access {
-                        PlanAccess::Read => PermissionResourceAccess::Write,
-                        PlanAccess::Write => PermissionResourceAccess::Read,
-                    });
-                }
-                let registered = RegisteredTool {
-                    tool: Arc::new(PlanTool),
-                    source: ToolSource::Native {
-                        owner: "caudra".into(),
-                        contract: "plan/v1".into(),
-                        trusted: true,
-                    },
-                    effect: ToolEffect::Mutating,
-                };
-                {
-                    let mut host = provider.host.write().unwrap();
-                    host.catalog.authorities.push(EditableAuthorityDescriptor {
-                        key: plan::NAME.into(),
-                        source: TrustedToolSource::from_registered(&registered, None).unwrap(),
-                        resources: Vec::new(),
-                        arguments: vec![ArgumentMode::Exact],
-                        families: Vec::new(),
-                        unrestricted_resources: false,
-                        unavailable: None,
-                    });
-                    host.plan_example = Some((
-                        intent,
-                        verified.then(|| plan::verified_target(&ctx).unwrap()),
-                    ));
-                }
-                let session = manager
-                    .begin_permission_edit(
-                        PermissionEditOperation::Create,
-                        PermissionEditEvidence::default(),
-                    )
-                    .unwrap();
-                let preview = manager.preview_permission_edit(&session, &draft()).unwrap();
-                let result = manager.preview_permission_example(&preview, plan::NAME, &input);
-                if malformed {
-                    assert!(matches!(result, Err(PermissionEditError::Invalid(_))));
-                    continue;
-                }
-                let result = result.unwrap();
-                assert!(!result.matches_rule);
-                let verified_read = verified && access == PlanAccess::Read;
-                let expected = match effect {
-                    Some(Effect::Deny) => EffectivePolicyPreview::Denied(
-                        PermissionPolicyError(CURRENT_POLICY_DENIES_REQUEST.into()).to_string(),
-                    ),
-                    Some(Effect::Ask) => EffectivePolicyPreview::Prompt,
-                    _ if default == DefaultEffect::Deny && !verified_read => {
-                        EffectivePolicyPreview::Denied(
-                            PermissionPolicyError(CURRENT_DEFAULT_DENIES_REQUEST.into())
-                                .to_string(),
-                        )
-                    }
-                    _ if !verified => EffectivePolicyPreview::Prompt,
-                    _ => EffectivePolicyPreview::AllowedByPolicy,
-                };
-                assert_eq!(result.effective_policy, expected);
+            let (_temp, manager, provider, _publication) = manager();
+            let (root, ctx, mut intent, mut input) = active_plan_fixture().await;
+            if access == PlanAccess::Read {
+                (intent, input) = active_plan_read(&ctx).await;
             }
+            manager.set_project_with_config(
+                root.path(),
+                PermissionsConfig {
+                    default,
+                    rules: effect
+                        .into_iter()
+                        .map(|effect| PermissionRule {
+                            tool: ToolKey::native(plan::NAME),
+                            scope: Some(intent.resources[0].value.clone()),
+                            effect,
+                        })
+                        .collect(),
+                    ..Default::default()
+                },
+            );
+            if malformed {
+                intent.resources[0].access = Some(match access {
+                    PlanAccess::Read => PermissionResourceAccess::Write,
+                    PlanAccess::Write => PermissionResourceAccess::Read,
+                });
+            }
+            let registered = RegisteredTool {
+                tool: Arc::new(PlanTool),
+                source: ToolSource::Native {
+                    owner: "caudra".into(),
+                    contract: "plan/v1".into(),
+                    trusted: true,
+                },
+                effect: ToolEffect::Mutating,
+            };
+            {
+                let mut host = provider.host.write().unwrap();
+                host.catalog.authorities.push(EditableAuthorityDescriptor {
+                    key: plan::NAME.into(),
+                    source: TrustedToolSource::from_registered(&registered).unwrap(),
+                    resources: Vec::new(),
+                    arguments: vec![ArgumentMode::Exact],
+                    families: Vec::new(),
+                    unrestricted_resources: false,
+                    unavailable: None,
+                });
+                host.plan_example = Some((
+                    intent,
+                    verified.then(|| plan::verified_target(&ctx).unwrap()),
+                ));
+            }
+            let session = manager
+                .begin_permission_edit(
+                    PermissionEditOperation::Create,
+                    PermissionEditEvidence::default(),
+                )
+                .unwrap();
+            let preview = manager.preview_permission_edit(&session, &draft()).unwrap();
+            let result = manager.preview_permission_example(&preview, plan::NAME, &input);
+            if malformed {
+                assert!(matches!(result, Err(PermissionEditError::Invalid(_))));
+                return;
+            }
+            let result = result.unwrap();
+            assert!(!result.matches_rule);
+            let verified_read = verified && access == PlanAccess::Read;
+            let expected = match effect {
+                Some(Effect::Deny) => EffectivePolicyPreview::Denied(
+                    PermissionPolicyError(CURRENT_POLICY_DENIES_REQUEST.into()).to_string(),
+                ),
+                Some(Effect::Ask) => EffectivePolicyPreview::Prompt,
+                _ if default == DefaultEffect::Deny && !verified_read => {
+                    EffectivePolicyPreview::Denied(
+                        PermissionPolicyError(CURRENT_DEFAULT_DENIES_REQUEST.into()).to_string(),
+                    )
+                }
+                _ if !verified => EffectivePolicyPreview::Prompt,
+                _ => EffectivePolicyPreview::AllowedByPolicy,
+            };
+            assert_eq!(result.effective_policy, expected);
         });
     }
 

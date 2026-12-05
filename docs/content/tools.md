@@ -5,19 +5,17 @@ description: "Every built-in tool and its parameters."
 
 Caudra ships with 25 built-in tools in this reference. Availability depends on the selected workspace backend.
 
-First-party file, web, shell, index, code, and environment tools run through protocol-neutral Workcell contracts. Workcell owns schemas, validation, execution bounds, atomic file changes, network policy, subprocess cleanup, cancellation, and the bundled worker lifecycle. Caudra owns registration, authorization, retained session output, and model or UI presentation.
+First-party file, web, shell, index, and environment tools run through protocol-neutral Workcell contracts. Workcell owns schemas, validation, execution bounds, atomic file changes, network policy, subprocess cleanup, and cancellation. Caudra owns registration, authorization, retained session output, and model or UI presentation.
 
-Remote Workcell selection replaces the first-party execution backend. Startup requires the complete compatible catalog and workspace capabilities, even when a tool is disabled for the model. A missing or incompatible remote tool never falls back to local execution. Direct Workcell connections are experimental and require `experimental.remote_workcell = true` and a server compatible with Caudra's pinned Workcell contracts. A matching version label alone does not establish compatibility. See [Remote Workspaces](/docs/remote-workspaces/).
+The single `plan` tool reads or replaces this session's plan. Use `{"action":"read"}` to read it or `{"action":"write","content":"Complete plan document"}` to replace it. It accepts no path, reference, or session selector and has no patch, approval, or mode-switch action. A session gets its plan the first time it enters Plan. The plan survives Implement and every mode switch, and returning to Plan revises the same document. The main agent can read and replace it in Plan and Build, subject to the selected profile and [permissions](/docs/permissions/#plan-mode). Tasks and other subagents, in the foreground or background, can only read it. Without a session plan, `/tools` and `caudra tools` list `plan` as off with the reason `requires a session plan`.
 
-The single `plan` tool reads or replaces this session's plan in local and remote workspaces. Use `{"action":"read"}` to read it or `{"action":"write","content":"Complete plan document"}` to replace it. It accepts no path, reference, or session selector and has no patch, approval, or mode-switch action. A session gets its plan the first time it enters Plan. The plan survives Implement and every mode switch, and returning to Plan revises the same document. The main agent can read and replace it in Plan and Build, subject to the selected profile and [permissions](/docs/permissions/#plan-mode). Tasks and other subagents, in the foreground or background, can only read it. Without a session plan, `/tools` and `caudra tools` list `plan` as off with the reason `requires a session plan`.
+Implement and Clear-and-Implement capture the validated content before they switch to Build or clear the session. The model-visible Build request opens with "Implement the plan from `<path>`." followed by the content, so implementation does not need a tool call to read the plan. A capture failure leaves the plan available and does not start implementation.
 
-Implement and Clear-and-Implement capture the validated content before they switch to Build or clear the session. The model-visible Build request opens with "Implement the plan from `<path>`." for a local plan or "Implement this session's plan." for a remote one, followed by the content, so implementation does not need a tool call to read the plan. A capture failure leaves the plan available and does not start implementation.
+Clear-and-Implement moves the plan to the new session, and the old session keeps none. The plan keeps its path.
 
-Clear-and-Implement moves the plan to the new session, and the old session keeps none. A local plan keeps its path. A remote plan is copied into a document the new session owns. If that copy fails, implementation still starts from the captured content and Caudra shows a warning.
+Secure plan storage currently requires a Unix client. Windows and other non-Unix clients return `UnsupportedPlatform` for secure plan storage operations.
 
-Secure plan storage currently requires a Unix client. Windows and other non-Unix clients return `UnsupportedPlatform` for secure plan storage operations. This applies to local plans and client-owned plans for remote workspaces, regardless of the Workcell server's platform.
-
-The `memory` tool reads, writes, and deletes named notes in local and remote workspaces. Its `view`, `zoom`, and `search` commands find the notes worth reading, as [Memory](/docs/memory/#zoom-and-search) describes. Writes replace the complete note. Remote notes stay on the client and cannot be edited through remote file tools. Workbench saves retain revision-conflict checks.
+The `memory` tool reads, writes, and deletes named notes. Its `view`, `zoom`, and `search` commands find the notes worth reading, as [Memory](/docs/memory/#zoom-and-search) describes. Writes replace the complete note. Workbench saves retain revision-conflict checks.
 
 ## Disabling tools
 
@@ -199,7 +197,7 @@ List what calls a symbol and from which lines, or what it calls. With `depth`, s
 
 Syntax diagnostics and name-based navigation over this project's source files, from a tree-sitter index that follows the files as they change.
 
-Off by default. Set `tool = true` under [`[code_intel]`](/docs/configuration/#code-intel) to offer it in local sessions. Sessions on a remote Workcell never get it.
+Off by default. Set `tool = true` under [`[code_intel]`](/docs/configuration/#code-intel).
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
@@ -224,7 +222,7 @@ Executes multiple independent tool calls concurrently to reduce round-trips.
 
 ### `shell` {#shell}
 
-Execute a Bash command on the MCP server host.
+Execute a Bash command on the host machine.
 
 In the TUI, ACP, and the persistent stream-JSON SDK, a call waits for up to `agent.shell_foreground_limit_secs` (10 minutes by default). A command still running then moves to the background without a restart: the call returns a receipt with the output so far, reduced by the same filter as the final result, and the result arrives when the command exits or reaches its `timeoutSec` deadline. `background: true` starts a command in the background at once. Print always waits, with no limit. The result's status line gives the exit code and, for a command that ran a second or more, how long it took, so the model can set a later `timeoutSec` from it. See [execution policies](/docs/sessions/#execution-policies) for frontend support and child-owned command results.
 
@@ -238,15 +236,15 @@ Commands start from a cleared environment. [Shell host configuration](/docs/cli/
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
-| `command` | string | yes | Bash command to execute on the MCP server host. |
+| `command` | string | yes | Bash command to execute on the host machine. |
 | `timeoutSec` | integer | no | Optional timeout in seconds, from 1 to 21600. Omit it for the 120 second default unless the command needs longer; a value outside that range is rejected. |
-| `workdir` | string | no | Optional configured-root-relative or absolute initial working directory inside the configured root. |
+| `workdir` | string | no | Optional working directory, absolute or relative to the base working directory. |
 
 ### `code` {#code}
 
 Run JavaScript or TypeScript in an isolated runtime: compute, reshape data, and reach what the session connects it to.
 
-Offered in every session, with or without [MCP servers](/docs/mcp/#code-mode). [Code](/docs/code/) covers snippets, [history search](/docs/code/#search-past-conversations), and the decision helpers. Snippets are JavaScript or TypeScript and run on this machine in a WebAssembly runtime built into Caudra, even when the session uses a remote Workcell. Variables last for one run, and `store()` keeps JSON values for later runs in the same conversation.
+Offered in every session, with or without [MCP servers](/docs/mcp/#code-mode). [Code](/docs/code/) covers snippets, [history search](/docs/code/#search-past-conversations), and the decision helpers. Snippets are JavaScript or TypeScript and run on this machine in a WebAssembly runtime built into Caudra. Variables last for one run, and `store()` keeps JSON values for later runs in the same conversation.
 
 A snippet has no file system, network, environment variables, timers, or subprocesses, and runs under time and memory limits. Caudra type-checks it first, and a snippet that fails the check never runs. A snippet that calls nothing outside the runtime has nothing to ask about, so it runs without a prompt.
 
@@ -364,9 +362,9 @@ Load a skill that provides instructions and workflows for specific tasks.
 
 Fetch content from a URL and return model-facing text.
 
-Every URL is checked before a connection opens. A private, loopback, link-local, or carrier-grade NAT address is refused, including an IPv6 form that maps to one, and so is a special-use name such as `localhost`, `.local`, or `home.arpa`. Every address a name resolves to must pass, and the connection goes only to those checked addresses. Up to 5 redirects are followed, each checked the same way, and a redirect to another origin carries only the `Accept`, `Accept-Language`, `Cache-Control`, `Pragma`, `Range`, and `User-Agent` headers. With a proxy configured, the proxy resolves the name and the URL checks still run locally. To let `webfetch` reach a local or tailnet server in local sessions, list it under [`[web]`](/docs/configuration/#web).
+Every URL is checked before a connection opens. A private, loopback, link-local, or carrier-grade NAT address is refused, including an IPv6 form that maps to one, and so is a special-use name such as `localhost`, `.local`, or `home.arpa`. Every address a name resolves to must pass, and the connection goes only to those checked addresses. Up to 5 redirects are followed, each checked the same way, and a redirect to another origin carries only the `Accept`, `Accept-Language`, `Cache-Control`, `Pragma`, `Range`, and `User-Agent` headers. With a proxy configured, the proxy resolves the name and the URL checks still run locally. To let `webfetch` reach a local or tailnet server, list it under [`[web]`](/docs/configuration/#web).
 
-Local sessions send a desktop browser's `User-Agent` and retry once with Caudra's own when Cloudflare answers with a bot challenge. Set `user_agent` under [`[web]`](/docs/configuration/#web) to send another. `websearch` sends the same.
+`webfetch` sends a desktop browser's `User-Agent` and retry once with Caudra's own when Cloudflare answers with a bot challenge. Set `user_agent` under [`[web]`](/docs/configuration/#web) to send another. `websearch` sends the same.
 
 Text is decoded in the character set the response declares through a byte-order mark, the `Content-Type` header, or an HTML `<meta>` tag, and as UTF-8 otherwise. Up to 5 MiB of a response is read, and the model receives at most 2,000 lines or 50 KiB. Cut text ends with a line that names the limit, such as `[truncated: showing 1999 of 2105 lines]`.
 

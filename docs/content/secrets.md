@@ -58,7 +58,6 @@ A replaced or moved secret applies from the next shell command. When you replace
 
 Secrets reach only shell commands that run on this machine.
 
-- In a [remote Workcell](/docs/remote-workspaces/) or a [sandbox](/docs/sandboxes/) session, Caudra refuses the agent's request, and the Secrets section of `/env` holds only a note that says so.
 - [Headless runs](/docs/headless/), such as `caudra -p`, have no card to show, so Caudra refuses the request.
 - Over [ACP](/docs/acp/#permissions-and-questions), a client that supports form elicitation gets a form with the value field marked `caudra/masked` in its `_meta`, and a choice between this session and all sessions. A client that reads the mark masks the field. A client without form elicitation gets a refusal. `/secrets` is available only in the terminal UI.
 - [Autopilot](/docs/permissions/#autopilot) never answers the card for you.

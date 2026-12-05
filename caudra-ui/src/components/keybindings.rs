@@ -353,18 +353,6 @@ pub mod key {
     pub const CUT: Bind = Bind::from_workbench(wb::CUT);
     pub const PASTE: Bind = Bind::from_workbench(wb::PASTE);
     pub const SAVE: Bind = Bind::from_workbench(wb::SAVE);
-    pub const SANDBOX_APPLY: Bind = Bind {
-        code: KeyCode::Enter,
-        modifiers: KeyModifiers::CONTROL,
-        label: "Ctrl+Enter",
-    };
-    /// Sandbox form keys that act while a text field holds the keyboard, so
-    /// each is a chord no text field decodes. The first field jump reuses the
-    /// transcript's top key, and the last one is `l` for last.
-    pub const SANDBOX_APPEND_RULE: Bind = ctrl_bind!('n');
-    pub const SANDBOX_CLEAR_RULE: Bind = ctrl_bind!('u');
-    pub const SANDBOX_FIRST_FIELD: Bind = SCROLL_TOP;
-    pub const SANDBOX_LAST_FIELD: Bind = ctrl_bind!('l');
     /// Forgets a kept `/btw` thread. Free in every text field.
     pub const CLEAR_BTW: Bind = ctrl_bind!('l');
     /// Asks `/btw` for the summary that fits where it was opened. Free in
@@ -477,13 +465,11 @@ pub enum KeybindContext {
     Decisions,
     AutopilotPanel,
     GoalPanel,
-    SandboxManager,
     Workbench,
     WorkbenchExplorer,
     WorkbenchEditor,
     WorkbenchSourceControl,
     WorkbenchSearch,
-    WorkbenchTransfer,
 }
 
 impl KeybindContext {
@@ -521,13 +507,11 @@ impl KeybindContext {
             Self::Decisions => "Decisions",
             Self::AutopilotPanel => "Autopilot Panel",
             Self::GoalPanel => "Goal Panel",
-            Self::SandboxManager => "Sandbox Manager",
             Self::Workbench => "Workbench",
             Self::WorkbenchExplorer => "Workbench Explorer",
             Self::WorkbenchEditor => "Workbench Editor",
             Self::WorkbenchSourceControl => "Workbench Source Control",
             Self::WorkbenchSearch => "Workbench Search",
-            Self::WorkbenchTransfer => "Workbench Transfer",
         }
     }
 
@@ -537,7 +521,6 @@ impl KeybindContext {
         match self {
             Self::PeerManager => Some(Feature::AgentMessaging),
             Self::AutomationInspector => Some(Feature::Automations),
-            Self::SandboxManager | Self::WorkbenchTransfer => Some(Feature::Sandboxes),
             _ => None,
         }
     }
@@ -565,8 +548,7 @@ impl KeybindContext {
             Self::WorkbenchExplorer
             | Self::WorkbenchEditor
             | Self::WorkbenchSourceControl
-            | Self::WorkbenchSearch
-            | Self::WorkbenchTransfer => Some(Self::Workbench),
+            | Self::WorkbenchSearch => Some(Self::Workbench),
             _ => None,
         }
     }
@@ -675,135 +657,17 @@ pub struct Keybind {
     pub context: KeybindContext,
 }
 
-/// Chords in a shared context that still open one experiment's surface.
-const FEATURE_CHORDS: &[(KeybindContext, &str, Feature)] = &[(
-    KeybindContext::Workbench,
-    wb::VIEW_TRANSFER.label,
-    Feature::Sandboxes,
-)];
-
 impl Keybind {
     /// Whether help and the leader panel list this binding: it needs no
     /// experiment this process left off.
     pub fn is_visible(&self, features: FeatureFlags) -> bool {
-        self.feature()
+        self.context
+            .feature()
             .is_none_or(|feature| features.enabled(feature))
-    }
-
-    pub fn feature(&self) -> Option<Feature> {
-        self.context.feature().or_else(|| {
-            FEATURE_CHORDS
-                .iter()
-                .find(|(context, label, _)| {
-                    *context == self.context && self.label.parts().any(|part| part == *label)
-                })
-                .map(|&(_, _, feature)| feature)
-        })
     }
 }
 
 pub const KEYBINDS: &[Keybind] = &[
-    Keybind {
-        label: KeyLabel::Single(key::SAVE.label),
-        description: "Validate and save sandbox defaults; export preview saves as a new file",
-        context: KeybindContext::SandboxManager,
-    },
-    Keybind {
-        label: KeyLabel::Alt("Tab", "Shift+Tab"),
-        description: "Move focus between sandbox list and form fields (never insert a tab)",
-        context: KeybindContext::SandboxManager,
-    },
-    Keybind {
-        label: KeyLabel::Single("Enter"),
-        description: "Inspect/edit; confirmations default to Keep, not Accept",
-        context: KeybindContext::SandboxManager,
-    },
-    Keybind {
-        label: KeyLabel::Single(key::SANDBOX_APPLY.label),
-        description: "Apply to draft, or preview a live action for separate confirmation",
-        context: KeybindContext::SandboxManager,
-    },
-    Keybind {
-        label: KeyLabel::Single("F2"),
-        description: "Choose provider, image, policy or purpose-store credential reference",
-        context: KeybindContext::SandboxManager,
-    },
-    Keybind {
-        label: KeyLabel::Single("Esc"),
-        description: "Close, not cancel operations; retain live drafts; offer Save/Discard for configuration",
-        context: KeybindContext::SandboxManager,
-    },
-    Keybind {
-        label: KeyLabel::Multi(&["1", "2", "3", "4"]),
-        description: "Switch Instances, Profiles, Images, Providers when not editing text",
-        context: KeybindContext::SandboxManager,
-    },
-    Keybind {
-        label: KeyLabel::Single("/"),
-        description: "Search the sandbox master list",
-        context: KeybindContext::SandboxManager,
-    },
-    Keybind {
-        label: KeyLabel::Multi(&["n", "d", "Delete"]),
-        description: "Profiles: new, duplicate or stage deletion; Instances: d detaches, Delete reviews deletion",
-        context: KeybindContext::SandboxManager,
-    },
-    Keybind {
-        label: KeyLabel::Alt("g", "t"),
-        description: "Browse and edit reusable Network or Transfer policies from Profiles",
-        context: KeybindContext::SandboxManager,
-    },
-    Keybind {
-        label: KeyLabel::Alt("i", "x"),
-        description: "Import a strict configuration draft or preview a reference-only export",
-        context: KeybindContext::SandboxManager,
-    },
-    Keybind {
-        label: KeyLabel::Multi(&["c", "r", "a"]),
-        description: "Compare baseline/draft/external file, reload, or save as a new private file",
-        context: KeybindContext::SandboxManager,
-    },
-    Keybind {
-        label: KeyLabel::Multi(&["a", "u", "p", "e"]),
-        description: "Instances: review Attach, Resume, Pause or Extend",
-        context: KeybindContext::SandboxManager,
-    },
-    Keybind {
-        label: KeyLabel::Multi(&["v", "r", "z"]),
-        description: "Profiles: Create VM; Instances: Reconcile or explicitly Cancel create",
-        context: KeybindContext::SandboxManager,
-    },
-    Keybind {
-        label: KeyLabel::Alt("h", "k"),
-        description: "Doctor; Providers: edit lifecycle credential in its purpose store",
-        context: KeybindContext::SandboxManager,
-    },
-    Keybind {
-        label: KeyLabel::Multi(&["i", "b", "g", "l"]),
-        description: "Images: approved offline Import, Build, GC or Inspect",
-        context: KeybindContext::SandboxManager,
-    },
-    Keybind {
-        label: KeyLabel::Multi(&["g", "F4", "F6"]),
-        description: "Live network preview/apply; Test rules (no probe); discard action draft",
-        context: KeybindContext::SandboxManager,
-    },
-    Keybind {
-        label: KeyLabel::Alt(
-            key::SANDBOX_APPEND_RULE.label,
-            key::SANDBOX_CLEAR_RULE.label,
-        ),
-        description: "Domain and CIDR lists: append a rule line, or clear the current line",
-        context: KeybindContext::SandboxManager,
-    },
-    Keybind {
-        label: KeyLabel::Alt(
-            key::SANDBOX_FIRST_FIELD.label,
-            key::SANDBOX_LAST_FIELD.label,
-        ),
-        description: "Live action forms: focus the first or last field",
-        context: KeybindContext::SandboxManager,
-    },
     Keybind {
         label: KeyLabel::Single(key::QUIT.label),
         description: "Quit / clear input (copies instead when text is selected)",
@@ -1691,11 +1555,6 @@ pub const KEYBINDS: &[Keybind] = &[
         context: KeybindContext::EnvModal,
     },
     Keybind {
-        label: KeyLabel::Single("Tab"),
-        description: "Switch between the Local and Sandbox tabs",
-        context: KeybindContext::EnvModal,
-    },
-    Keybind {
         label: KeyLabel::Alt("Tab", SHIFT_TAB_LABEL),
         description: "Switch to the next or previous tab, or press its number (0 for the tenth)",
         context: KeybindContext::Settings,
@@ -2084,11 +1943,6 @@ pub const KEYBINDS: &[Keybind] = &[
         context: KeybindContext::Workbench,
     },
     Keybind {
-        label: KeyLabel::Single(wb::VIEW_TRANSFER.label),
-        description: "Transfer files with the attached sandbox",
-        context: KeybindContext::Workbench,
-    },
-    Keybind {
         label: KeyLabel::Alt(wb::FOCUS_NEXT.label, wb::FOCUS_PREV.label),
         description: "Leave the sidebar for the editor",
         context: KeybindContext::Workbench,
@@ -2302,106 +2156,6 @@ pub const KEYBINDS: &[Keybind] = &[
         description: "Read the query as a regular expression",
         context: KeybindContext::WorkbenchSearch,
     },
-    Keybind {
-        label: KeyLabel::Multi(&["↑", "↓", wb::PREVIOUS_ROW.label, wb::NEXT_ROW.label]),
-        description: "Move through the aligned tree",
-        context: KeybindContext::WorkbenchTransfer,
-    },
-    Keybind {
-        label: KeyLabel::Multi(&["PgUp", "PgDn", "Home", "End"]),
-        description: "Move a page at a time, or to the first or last row",
-        context: KeybindContext::WorkbenchTransfer,
-    },
-    Keybind {
-        label: KeyLabel::Alt("→", "Enter"),
-        description: "Unfold a folder, open a file's diff, or run a note's action",
-        context: KeybindContext::WorkbenchTransfer,
-    },
-    Keybind {
-        label: KeyLabel::Single("←"),
-        description: "Fold the folder, or step out to the one above",
-        context: KeybindContext::WorkbenchTransfer,
-    },
-    Keybind {
-        label: KeyLabel::Single(wb::COLLAPSE_ALL.label),
-        description: "Fold the tree back to its top level",
-        context: KeybindContext::WorkbenchTransfer,
-    },
-    Keybind {
-        label: KeyLabel::Alt(wb::FOCUS_NEXT.label, wb::FOCUS_PREV.label),
-        description: "Focus the local or the sandbox pane",
-        context: KeybindContext::WorkbenchTransfer,
-    },
-    Keybind {
-        label: KeyLabel::Single(wb::SELECT.label),
-        description: "Choose the row, and everything under a folder",
-        context: KeybindContext::WorkbenchTransfer,
-    },
-    Keybind {
-        label: KeyLabel::Alt(wb::UPLOAD.label, wb::DOWNLOAD.label),
-        description: "Review an upload / download of the chosen rows, or of the cursor row",
-        context: KeybindContext::WorkbenchTransfer,
-    },
-    Keybind {
-        label: KeyLabel::Single(wb::APPROVE.label),
-        description: "Approve the review on screen, exactly as shown",
-        context: KeybindContext::WorkbenchTransfer,
-    },
-    Keybind {
-        label: KeyLabel::Alt(wb::COMPARE.label, wb::REFRESH.label),
-        description: "Compare the roots again",
-        context: KeybindContext::WorkbenchTransfer,
-    },
-    Keybind {
-        label: KeyLabel::Single(wb::INCLUDE_IGNORED.label),
-        description: "Include or leave out ignored files until Transfer closes",
-        context: KeybindContext::WorkbenchTransfer,
-    },
-    Keybind {
-        label: KeyLabel::Single(wb::SKIP_DOTFILES.label),
-        description: "Skip or include dotfiles until Transfer closes",
-        context: KeybindContext::WorkbenchTransfer,
-    },
-    Keybind {
-        label: KeyLabel::Single(wb::CHANGES_ONLY.label),
-        description: "Show only what differs",
-        context: KeybindContext::WorkbenchTransfer,
-    },
-    Keybind {
-        label: KeyLabel::Alt(wb::LOCAL_ROOT.label, wb::SANDBOX_ROOT.label),
-        description: "Edit the local / sandbox root",
-        context: KeybindContext::WorkbenchTransfer,
-    },
-    Keybind {
-        label: KeyLabel::Single(wb::CLEAR_ROOT.label),
-        description: "Clear the root being edited",
-        context: KeybindContext::WorkbenchTransfer,
-    },
-    Keybind {
-        label: KeyLabel::Single(wb::PREVIOUS_ROOTS.label),
-        description: "Go back to the previous root pair",
-        context: KeybindContext::WorkbenchTransfer,
-    },
-    Keybind {
-        label: KeyLabel::Single(wb::REPORT.label),
-        description: "Show the last transfer report",
-        context: KeybindContext::WorkbenchTransfer,
-    },
-    Keybind {
-        label: KeyLabel::Single(wb::RECONCILE.label),
-        description: "Reconcile a publication whose outcome is unknown",
-        context: KeybindContext::WorkbenchTransfer,
-    },
-    Keybind {
-        label: KeyLabel::Single(wb::STOP.label),
-        description: "Stop the running operation",
-        context: KeybindContext::WorkbenchTransfer,
-    },
-    Keybind {
-        label: KeyLabel::Single(wb::CLOSE.label),
-        description: "Close the prompt or panel, then leave Transfer once cleanup ends",
-        context: KeybindContext::WorkbenchTransfer,
-    },
 ];
 
 pub fn all_contexts() -> impl Iterator<Item = KeybindContext> {
@@ -2471,8 +2225,6 @@ mod tests {
     const LEADER_DRIFT: &str = "the workbench and the host must spend the same key on the prefix";
     const UNPRESSABLE_CHORD: &str =
         "a listed chord must name a bind a click can press, or the panel drops it";
-    const SANDBOX_KEY_SHADOWS_EDIT: &str =
-        "a sandbox form key runs before the focused field and would shadow this edit";
 
     #[test_case(key::MOVE_SESSION; "move_current")]
     #[test_case(key::MIGRATE_SESSIONS; "migrate")]
@@ -2626,20 +2378,6 @@ mod tests {
         }
     }
 
-    #[test_case(KeybindContext::Workbench, wb::VIEW_TRANSFER.label, Feature::Sandboxes; "transfer_view")]
-    fn a_binding_that_opens_an_experiment_hides_with_it(
-        context: KeybindContext,
-        label: &str,
-        feature: Feature,
-    ) {
-        let binding = KEYBINDS
-            .iter()
-            .find(|kb| kb.context == context && kb.label.parts().any(|part| part == label))
-            .unwrap();
-        assert!(binding.is_visible(FeatureFlags::NONE.with(feature)));
-        assert!(!binding.is_visible(FeatureFlags::all().without(feature)));
-    }
-
     #[test]
     fn an_experiment_context_is_hidden_while_its_experiment_is_off() {
         for kb in KEYBINDS.iter().filter(|kb| kb.context.feature().is_some()) {
@@ -2674,18 +2412,6 @@ mod tests {
         assert!(
             text_field::decode(bind.to_key_event(), FieldKind::Line).is_some(),
             "{TEXT_FIELD_CHORD_UNDECODED}: {}",
-            bind.label
-        );
-    }
-
-    #[test_case(key::SANDBOX_APPEND_RULE ; "append_rule")]
-    #[test_case(key::SANDBOX_CLEAR_RULE ; "clear_rule")]
-    #[test_case(key::SANDBOX_FIRST_FIELD ; "first_field")]
-    #[test_case(key::SANDBOX_LAST_FIELD ; "last_field")]
-    fn sandbox_form_keys_leave_every_field_edit_alone(bind: Bind) {
-        assert!(
-            text_field::decode(bind.to_key_event(), FieldKind::Document).is_none(),
-            "{SANDBOX_KEY_SHADOWS_EDIT}: {}",
             bind.label
         );
     }

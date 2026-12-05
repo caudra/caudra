@@ -59,7 +59,7 @@ impl WebFileConfig {
     }
 }
 
-/// How `webfetch` reaches the web in local sessions: the private destinations
+/// How `webfetch` reaches the web: the private destinations
 /// it may reach besides the public internet, and the user agent it sends.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WebConfig {

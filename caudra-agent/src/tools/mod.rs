@@ -25,7 +25,7 @@ pub use caudra_config::{
 };
 pub use file_tracker::{FileReadTracker, STALE_READ_MSG, stale_read_message};
 pub use output_so_far::{OUTPUT_SO_FAR_HEADING, output_so_far};
-pub use path_locks::{LockKey, PathGuards, PathLocks};
+pub use path_locks::{PathGuards, PathLocks};
 pub use registry::{
     BoxFuture, ExecFuture, HeaderFuture, HeaderResult, ParseError, PartialOutputFilter,
     PermissionIntent, PermissionScopes, PlanModeAccess, RegisteredTool, RegistryError, Tool,
@@ -74,9 +74,7 @@ use caudra_providers::{Model, TokenScale};
 use caudra_storage::StateDir;
 use caudra_storage::history_search::{HistoryRef, HistoryStream};
 use caudra_storage::id::SessionRef;
-use caudra_storage::local_documents::LocalDocumentStore;
 use caudra_storage::tool_outputs::ToolOutputStore;
-use caudra_workspace::WorkspaceSession;
 
 pub struct DescriptionContext<'a> {
     pub filter: &'a ToolFilter,
@@ -599,12 +597,6 @@ pub struct ToolContext {
     /// The session tree's secrets, which its local shell commands receive. Shared with
     /// subagents. `None` without a session.
     pub secrets: Option<SessionSecrets>,
-    pub workspace_session: Option<WorkspaceSession>,
-    pub remote_project_context: Option<Arc<crate::remote_project_context::RemoteProjectContext>>,
-    /// The directory Caudra itself runs in. Set only in a sandbox session,
-    /// where `{cwd}` names a path inside the VM and this one does not.
-    pub host_cwd: Option<PathBuf>,
-    pub local_documents: Option<Arc<LocalDocumentStore>>,
     pub task_environment: Vars,
     pub context_publisher: Option<ContextPublisher>,
     pub tool_output_store: Option<Arc<ToolOutputStore>>,
@@ -971,10 +963,6 @@ pub fn standalone_tool_ctx(
         plan: None,
         session_id: None,
         secrets: None,
-        workspace_session: None,
-        remote_project_context: None,
-        host_cwd: None,
-        local_documents: None,
         task_environment: crate::template::env_vars(),
         context_publisher: None,
         tool_output_store: None,

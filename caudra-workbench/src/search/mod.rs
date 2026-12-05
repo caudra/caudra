@@ -10,7 +10,7 @@ pub use caudra_files::search::engine;
 use std::path::Path;
 
 use crate::editor::text_field::{FieldKind, TextField};
-use crate::fs::backend::{RequestId, ResourceEntry, SearchResult, WorkbenchPath};
+use crate::fs::backend::WorkbenchPath;
 use engine::{Event, Hit, Query, Run};
 
 /// Which of the pane's two fields the caret is in.
@@ -51,7 +51,6 @@ pub struct Search {
     /// The query the listed results came from. Enter runs the search while this
     /// disagrees with the fields, and opens the selection once it agrees.
     ran: Option<Query>,
-    remote_request: Option<RequestId>,
 }
 
 impl Default for Search {
@@ -74,7 +73,6 @@ impl Default for Search {
             truncated: false,
             error: None,
             ran: None,
-            remote_request: None,
         }
     }
 }
@@ -139,7 +137,7 @@ impl Search {
     }
 
     pub fn is_running(&self) -> bool {
-        self.run.is_some() || self.remote_request.is_some()
+        self.run.is_some()
     }
 
     pub fn regex(&self) -> bool {
@@ -217,49 +215,6 @@ impl Search {
             Ok(run) => self.run = Some(run),
             Err(error) => self.error = Some(error.to_string()),
         }
-    }
-
-    pub fn prepare_remote(&mut self) -> Option<(String, Option<String>)> {
-        self.clear();
-        let query = self.query();
-        self.ran = Some(query.clone());
-        if query.text.is_empty() {
-            return None;
-        }
-        let include = (!query.include.trim().is_empty()).then_some(query.include);
-        Some((query.text, include))
-    }
-
-    pub fn begin_remote(&mut self, request: RequestId) {
-        self.remote_request = Some(request);
-    }
-
-    pub fn apply_remote(&mut self, request: RequestId, result: SearchResult) {
-        if self.remote_request != Some(request) {
-            return;
-        }
-        self.remote_request = None;
-        self.truncated = result.truncated || result.incomplete;
-        for hit in result.hits {
-            self.push(Hit {
-                path: hit.entry.path.clone(),
-                resource: Some(hit.entry),
-                line: u64::from(hit.line),
-                text: hit.text,
-                range: (0, 0),
-            });
-        }
-    }
-
-    pub fn fail_remote(&mut self, request: RequestId, error: String) {
-        if self.remote_request == Some(request) {
-            self.remote_request = None;
-            self.error = Some(error);
-        }
-    }
-
-    pub fn cancel_remote(&mut self) -> Option<RequestId> {
-        self.remote_request.take()
     }
 
     /// Takes whatever the worker produced. Reports whether the pane changed, so
@@ -350,24 +305,12 @@ impl Search {
         }
     }
 
-    pub fn selected_resource(&self) -> Option<ResourceEntry> {
-        let path = match self.rows.get(self.selected)? {
-            Row::File(index) => self.files.get(*index)?,
-            Row::Hit(index) => return self.hits.get(*index)?.resource.clone(),
-        };
-        self.hits
-            .iter()
-            .find(|hit| &hit.path == path)
-            .and_then(|hit| hit.resource.clone())
-    }
-
     pub fn counts(&self) -> (usize, usize) {
         (self.hits.len(), self.files.len())
     }
 
     fn clear(&mut self) {
         self.run = None;
-        self.remote_request = None;
         self.files.clear();
         self.hits.clear();
         self.rows.clear();
@@ -414,7 +357,6 @@ mod tests {
     fn hit(path: &str, line: u64) -> Hit {
         Hit {
             path: PathBuf::from(path).into(),
-            resource: None,
             line,
             text: format!("line {line}"),
             range: (0, 4),

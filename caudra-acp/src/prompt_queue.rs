@@ -399,13 +399,13 @@ impl SessionState {
             .command(move |reply| SessionCommand::Queue(QueueRequest::Get { id, reply }));
         let outbound = self.outbound.clone();
         let media = MediaStore::new(self.owner.storage());
-        let root = (!self.remote).then(|| self.cwd.clone());
+        let root = self.cwd.clone();
         self.owner.dispatch(async move {
             let result = match entry.await {
                 Ok(input) => {
                     let prompt = smol::unblock(move || {
                         input.map(|input| {
-                            let root = root.and_then(|root| root.canonicalize().ok());
+                            let root = root.canonicalize().ok();
                             prompt_blocks(
                                 &input.message,
                                 &input.paste_ranges,

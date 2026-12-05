@@ -98,8 +98,7 @@ const TAKEN_OVER: &str = "Moved to the web server:";
 const RELEASE_KEPT: &str = "This session stays open here, as the move to the server was refused:";
 pub(super) const RELEASE_JOINED: &str =
     "The session already runs on the server, so this terminal has nothing to move";
-pub(super) const RELEASE_TRANSITION: &str =
-    "A sandbox transfer or workspace change is under way in this terminal";
+pub(super) const RELEASE_TRANSITION: &str = "A workspace change is under way in this terminal";
 const RELEASE_WRITER_GONE: &str = "The session store stopped before the session was saved";
 const RELEASE_RESET_TIMED_OUT: &str =
     "A new session to take this tab's place could not be reserved in time";
@@ -478,23 +477,6 @@ fn same_controls(left: &PeerDescriptor, right: &PeerDescriptor) -> bool {
         && left.blocked == right.blocked
 }
 
-/// Whether the session lists what it does, by its own workspace binding. One
-/// on a remote workspace lists nothing, but one bound to a sandbox does: its
-/// TUI runs here, and only this user's own processes read the list. A
-/// session with no remote binding lists unless its TUI works on a remote
-/// workspace.
-fn lists_status(app: &App) -> bool {
-    match app
-        .state
-        .session
-        .workspace_binding()
-        .filter(|binding| !binding.is_local())
-    {
-        Some(binding) => binding.sandbox_record().is_some(),
-        None => app.workspace_session.is_none(),
-    }
-}
-
 /// What `app`'s session tells the other processes it does: `state`, its
 /// running subagents and `shells`, and the list its main agent committed,
 /// never a subagent's.
@@ -510,7 +492,6 @@ fn peer_blocked(app: &App) -> bool {
         || app.awaiting_input()
         || app.lifecycle_blocker().is_some()
         || app.holds_recovery_text()
-        || app.sandbox_network_dispatch_blocker().is_some()
         || app.state.session.meta.pending_revert.is_some()
         || app.exit_request != ExitRequest::None
         || matches!(app.status, Status::Error { .. })
@@ -735,7 +716,7 @@ impl SessionRuntime {
     /// Tells the peer host what the session does, under its current id: a
     /// new id lists anew, so a session left behind is no longer listed.
     fn report_presence(&mut self, host: &PeerHost) {
-        if self.lease.is_private() || !lists_status(&self.app) {
+        if self.lease.is_private() {
             self.presence = None;
             return;
         }
@@ -886,10 +867,6 @@ impl EventLoop<'_> {
     pub(super) fn sync_peers(&mut self) -> Dirty {
         let hosts_peers = self.ctx.peer_host.is_some();
         let transition = self.relocation.is_some()
-            || self.sandbox.is_some()
-            || self.sandbox_control.is_some()
-            || !self.sandbox_holds.is_empty()
-            || self.sandbox_reserving.is_some()
             || self.relocation_reserving.is_some()
             || self.sessions.iter().any(SessionRuntime::reserving)
             || self.sessions.iter().any(SessionRuntime::restoring);
@@ -907,14 +884,9 @@ impl EventLoop<'_> {
     /// turn for a peer message or consumer-group work.
     fn peer_runs_paused(&self) -> bool {
         self.relocation.is_some()
-            || self.sandbox.is_some()
-            || self.sandbox_control.is_some()
-            || !self.sandbox_holds.is_empty()
-            || self.sandbox_reserving.is_some()
             || self.relocation_reserving.is_some()
             || self.sessions.iter().any(SessionRuntime::reserving)
             || self.sessions.iter().any(SessionRuntime::restoring)
-            || crate::sandbox::transfer::active()
     }
 
     /// Shows what became of each session's consumer-group work and its `/groups` commands.
@@ -2046,14 +2018,14 @@ impl SessionRuntime {
     }
 
     /// Where this tab moves when it leaves `root`: its counterpart under
-    /// `destination`, the main checkout, while that is a directory and the
-    /// tab works locally.
+    /// `destination`, the main checkout, while that is a directory.
     fn moving_to(&self, root: &Path, destination: Option<&Path>) -> Option<PathBuf> {
         let destination = destination.filter(|destination| destination.is_dir())?;
-        self.app
-            .workspace_session
-            .is_none()
-            .then(|| counterpart(Path::new(&self.app.state.session.cwd), root, destination))
+        Some(counterpart(
+            Path::new(&self.app.state.session.cwd),
+            root,
+            destination,
+        ))
     }
 
     /// Waits until the tab moving out is held still, which the next pass of [`vacate_tabs`]
@@ -2502,10 +2474,9 @@ fn answer_once_stored(request: ReleaseRequest, free: Task<()>, ctx: &SpawnCtx) {
 #[cfg(test)]
 mod tests {
     use std::future::pending;
-    use std::sync::Arc;
     use std::time::{Duration, Instant};
 
-    use caudra_config::{InboundPolicy, sandbox::SandboxName};
+    use caudra_config::InboundPolicy;
     use flume::Sender;
     use test_case::test_case;
 
@@ -2517,23 +2488,19 @@ mod tests {
         JOINED, LOAD_STOPPED, Load, MEMBER_MARK, MEMBERS_LEGEND, MISSING_GROUPS, NO_GROUPS,
         NO_OWNED_WORK, NO_TOPICS, NON_MEMBER_MARK, OWNED_WORK, RETRY_REPEATS, SKIPPED_HELD,
         SKIPPED_SCRIPTS, SKIPS, SubscriptionRequest, TOPICS_LABEL, WORK_INDENT, departure,
-        ensure_load, groups_overview, joined_notice, lists_status, managed_line, peer_blocked,
-        peer_status, poll_due, poll_load, subscription_request, subscriptions_summary,
+        ensure_load, groups_overview, joined_notice, managed_line, peer_blocked, peer_status,
+        poll_due, poll_load, subscription_request, subscriptions_summary,
     };
     use caudra_agent::types::{TodoItem, TodoPriority, TodoStatus, ToolOutput};
     use caudra_terminal_host::status::PaneState;
 
-    use crate::AppSession;
     use crate::app::App;
-    use crate::app::tests::{remote_binding, test_app};
+    use crate::app::tests::test_app;
     use crate::chat::tests::{subagent_chat, tool_done};
     use crate::components::peer_manager::{HISTORY_POLL, SubscriptionChange};
     use crate::components::{ExitRequest, Status};
 
     const ERROR: &str = "The model request failed";
-    const MODEL: &str = "test";
-    const CWD: &str = ".";
-    const SANDBOX: &str = "test";
     const GENERATION: u64 = 7;
     const SUBSCRIBED: &str = "ci.*";
     const ADDED: &str = "deploy.**";
@@ -2691,28 +2658,6 @@ mod tests {
         )
     }
 
-    #[test_case(None, false, true; "local")]
-    #[test_case(Some(false), false, false; "remote_workspace")]
-    #[test_case(Some(true), true, true; "sandboxed")]
-    #[test_case(Some(false), true, false; "remote_workspace_in_a_sandboxed_tui")]
-    #[test_case(Some(true), false, true; "bound_to_a_sandbox_the_tui_left")]
-    fn only_sessions_on_a_remote_workspace_list_nothing(
-        binding: Option<bool>,
-        sandboxed: bool,
-        expected: bool,
-    ) {
-        let mut app = test_app();
-        if let Some(sandbox) = binding {
-            app.state.session = Arc::new(AppSession::new_with_workspace(
-                MODEL,
-                CWD,
-                remote_binding(sandbox),
-            ));
-        }
-        app.sandbox_live.name = sandboxed.then(|| SandboxName::parse(SANDBOX).unwrap());
-        assert_eq!(lists_status(&app), expected);
-    }
-
     fn todo_list(content: &str) -> ToolOutput {
         ToolOutput::TodoList(vec![TodoItem {
             content: content.into(),
@@ -2864,7 +2809,6 @@ mod tests {
         use crate::app::tests::gated_provider;
         use crate::components::Action;
         use crate::load_app_session;
-        use crate::sandbox::transfer;
         use caudra_agent::session::persist::SessionWriter;
 
         const SAID: &str = "Fix the flaky build";
@@ -3268,22 +3212,18 @@ mod tests {
             runtime.handles.cancel();
         }
 
-        /// A transfer or workspace change under way keeps the session here,
-        /// its turn running: a take-over once the turn ends waits, one now
-        /// is refused with why.
-        #[test_case(ReleaseWhen::Idle, true ; "idle_waits_on_a_transfer")]
-        #[test_case(ReleaseWhen::Now, true ; "now_is_refused_during_a_transfer")]
-        #[test_case(ReleaseWhen::Idle, false ; "idle_waits_on_a_workspace_change")]
-        #[test_case(ReleaseWhen::Now, false ; "now_is_refused_during_a_workspace_change")]
-        fn a_change_under_way_keeps_the_session_here(when: ReleaseWhen, transferring: bool) {
+        /// A workspace change under way keeps the session here, its turn
+        /// running: a take-over once the turn ends waits, one now is refused
+        /// with why.
+        #[test_case(ReleaseWhen::Idle ; "idle_waits_on_a_workspace_change")]
+        #[test_case(ReleaseWhen::Now ; "now_is_refused_during_a_workspace_change")]
+        fn a_change_under_way_keeps_the_session_here(when: ReleaseWhen) {
             let (_ctx, mut runtime) = idle_runtime();
             start_a_run(&mut runtime);
             let (id, lease) = (runtime.id(), Arc::clone(&runtime.lease));
-            let _transfer = transferring.then(transfer::hold_active);
-            let transition = (!transferring).then_some(RELEASE_TRANSITION);
             let (release, answer) = asked(&runtime, when);
 
-            let progress = runtime.advance_release(release, transition, false);
+            let progress = runtime.advance_release(release, Some(RELEASE_TRANSITION), false);
 
             match when {
                 ReleaseWhen::Idle => {
@@ -3306,14 +3246,9 @@ mod tests {
         /// stored keeps it as it would have before: a take-over once the
         /// turn ends waits, one now is refused with why, and the tab, its
         /// draft, id, lease and agent stay as they were.
-        #[test_case(ReleaseWhen::Idle, true ; "idle_waits_on_an_edit_made_during_the_save")]
-        #[test_case(ReleaseWhen::Now, true ; "now_is_refused_for_an_edit_made_during_the_save")]
-        #[test_case(ReleaseWhen::Idle, false ; "idle_waits_on_a_transfer_started_during_the_save")]
-        #[test_case(ReleaseWhen::Now, false ; "now_is_refused_for_a_transfer_started_during_the_save")]
-        fn what_comes_to_keep_the_session_during_its_save_keeps_it_here(
-            when: ReleaseWhen,
-            editing: bool,
-        ) {
+        #[test_case(ReleaseWhen::Idle ; "idle_waits_on_an_edit_made_during_the_save")]
+        #[test_case(ReleaseWhen::Now ; "now_is_refused_for_an_edit_made_during_the_save")]
+        fn what_comes_to_keep_the_session_during_its_save_keeps_it_here(when: ReleaseWhen) {
             let directory = tempfile::tempdir().unwrap();
             let (_ctx, mut runtime) = idle_runtime();
             runtime.app.update(Msg::Paste(SAID.into()));
@@ -3321,10 +3256,7 @@ mod tests {
             let (release, answer) = asked(&runtime, when);
 
             let (mut release, _) = pending(runtime.advance_release(release, None, false));
-            let _transfer = (!editing).then(transfer::hold_active);
-            if editing {
-                unsaved_edit(&mut runtime, &directory);
-            }
+            unsaved_edit(&mut runtime, &directory);
             landed(&mut release);
             let progress = runtime.advance_release(release, None, false);
 
@@ -3336,16 +3268,16 @@ mod tests {
                 }
                 ReleaseWhen::Now => {
                     assert!(matches!(progress, ReleaseProgress::Ended));
-                    let refused = answer.try_recv().unwrap().unwrap_err();
-                    if editing {
-                        assert_eq!(refused, RELEASE_UNSAVED_EDITS);
-                    }
+                    assert_eq!(
+                        answer.try_recv().unwrap().unwrap_err(),
+                        RELEASE_UNSAVED_EDITS
+                    );
                 }
             }
             assert_eq!(runtime.id(), id);
             assert!(Arc::ptr_eq(&runtime.lease, &lease));
             assert_eq!(runtime.app.active_input_text(), SAID);
-            assert_eq!(runtime.app.workbench_blocks_workspace_change(), editing);
+            assert!(runtime.app.workbench_blocks_workspace_change());
             assert!(!runtime.handles.is_finished());
             runtime.handles.cancel();
         }

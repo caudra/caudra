@@ -480,7 +480,6 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
-    use crate::mcp::config::LocalExecutionPolicy;
     use crate::mcp::stdio::StdioTransport;
     use crate::mcp::transport::BoxFuture;
 
@@ -559,8 +558,6 @@ done"#;
             &["-c".into(), RESOURCE_SERVER.into()],
             &HashMap::new(),
             STDIO_TIMEOUT,
-            LocalExecutionPolicy::Embedded,
-            true,
         )
         .unwrap()
     }

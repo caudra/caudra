@@ -724,13 +724,9 @@ impl PermissionPrompt {
             (_, Some(PermissionResourceAccess::Write)) => "Allow editing a file?".into(),
             (_, Some(PermissionResourceAccess::List)) => "Allow listing a folder?".into(),
             (_, Some(PermissionResourceAccess::Search)) => "Allow searching files?".into(),
-            (
-                PermissionResourceKind::File
-                | PermissionResourceKind::Directory
-                | PermissionResourceKind::RemoteFile { .. }
-                | PermissionResourceKind::RemoteDirectory { .. },
-                _,
-            ) => "Allow reading a file?".into(),
+            (PermissionResourceKind::File | PermissionResourceKind::Directory, _) => {
+                "Allow reading a file?".into()
+            }
             _ => format!("Allow {}?", review_text(&request.tool.to_string())),
         }
     }
@@ -1634,8 +1630,6 @@ pub(super) mod tests {
     const READ_CONTRACT: &str = "file.read.v1";
     const WORKCELL_OWNER: &str = "workcell";
     const LOCAL_PLAN: &str = "/project/plan.md";
-    const REMOTE_PLAN: &str = "plan-0123456789abcdef0123456789abcdef";
-    const PLAN_DOCUMENT_RESOURCE: &str = "local_document";
     const PLAN_SCOPE_PREFIX: &str = "plan:";
     const OPERATION_ATTRIBUTE: &str = "operation";
     const PLAN_PLUGIN: &str = "planner";
@@ -1878,24 +1872,13 @@ pub(super) mod tests {
 
     /// A `plan` call the way the native tool asks about it: a local plan by
     /// its path, a remote one by its document reference.
-    fn plan_request(remote: bool, access: PlanAccess) -> PermissionRequest {
+    fn plan_request(access: PlanAccess) -> PermissionRequest {
         let operation = access.operation();
-        let (kind, value, locator) = if remote {
-            (
-                PermissionResourceKind::Custom {
-                    name: PLAN_DOCUMENT_RESOURCE.into(),
-                },
-                format!("{PLAN_SCOPE_PREFIX}{REMOTE_PLAN}"),
-                REMOTE_PLAN,
-            )
-        } else {
-            (PermissionResourceKind::File, LOCAL_PLAN.into(), LOCAL_PLAN)
-        };
         let intent = PermissionIntent::new(
-            PermissionScopes::single(format!("{PLAN_SCOPE_PREFIX}{operation}:{locator}")),
+            PermissionScopes::single(format!("{PLAN_SCOPE_PREFIX}{operation}:{LOCAL_PLAN}")),
             vec![PermissionResource {
-                kind,
-                value,
+                kind: PermissionResourceKind::File,
+                value: LOCAL_PLAN.into(),
                 access: Some(access.resource_access()),
                 protected: false,
                 requires_prompt: false,
@@ -1921,7 +1904,7 @@ pub(super) mod tests {
 
     /// A plugin's tool that happens to be called `plan`.
     fn plugin_plan_request() -> PermissionRequest {
-        let mut request = plan_request(false, PlanAccess::Read);
+        let mut request = plan_request(PlanAccess::Read);
         request.subject = PermissionSubject::Lua {
             plugin: PLAN_PLUGIN.into(),
             tool: plan::NAME.into(),
@@ -1971,14 +1954,6 @@ pub(super) mod tests {
             (
                 "plan",
                 prompt_for(planning(native_shell_request(SINGLE_COMMAND))),
-            ),
-            (
-                "remote-plan-read",
-                prompt_for(plan_request(true, PlanAccess::Read)),
-            ),
-            (
-                "remote-plan-write",
-                prompt_for(plan_request(true, PlanAccess::Write)),
             ),
             (
                 "caution",
@@ -2151,10 +2126,8 @@ pub(super) mod tests {
     #[test_case(fetch_request(), "Allow fetching a web page?"; "web_fetch")]
     #[test_case(file_request(OUTSIDE_FILE, PermissionResourceAccess::Read), GENERIC_READ_QUESTION; "file_read")]
     #[test_case(file_request(OUTSIDE_FILE, PermissionResourceAccess::Write), "Allow editing a file?"; "file_write")]
-    #[test_case(plan_request(false, PlanAccess::Read), PLAN_READ_QUESTION; "local_plan_read")]
-    #[test_case(plan_request(false, PlanAccess::Write), PLAN_WRITE_QUESTION; "local_plan_write")]
-    #[test_case(plan_request(true, PlanAccess::Read), PLAN_READ_QUESTION; "remote_plan_read")]
-    #[test_case(plan_request(true, PlanAccess::Write), PLAN_WRITE_QUESTION; "remote_plan_write")]
+    #[test_case(plan_request(PlanAccess::Read), PLAN_READ_QUESTION; "local_plan_read")]
+    #[test_case(plan_request(PlanAccess::Write), PLAN_WRITE_QUESTION; "local_plan_write")]
     #[test_case(plugin_plan_request(), GENERIC_READ_QUESTION; "a_plugin_named_plan")]
     fn the_title_asks_about_the_tool(request: PermissionRequest, question: &str) {
         let mut prompt = prompt_for(request);
@@ -2162,21 +2135,12 @@ pub(super) mod tests {
         assert!(render(&mut prompt, FIT_WIDTH, FIT_HEIGHT).contains(question));
     }
 
-    /// A local plan is named by its path. A remote plan's reference means
-    /// nothing to a reader, so it is named as the session's plan instead.
-    #[test_case(false, PlanAccess::Read, LOCAL_PLAN; "local_read")]
-    #[test_case(false, PlanAccess::Write, LOCAL_PLAN; "local_write")]
-    #[test_case(true, PlanAccess::Read, plan::SESSION_PLAN_LABEL; "remote_read")]
-    #[test_case(true, PlanAccess::Write, plan::SESSION_PLAN_LABEL; "remote_write")]
-    fn a_plan_prompt_names_the_plan_not_its_reference(
-        remote: bool,
-        access: PlanAccess,
-        target: &str,
-    ) {
-        let mut prompt = prompt_for(plan_request(remote, access));
+    #[test_case(PlanAccess::Read; "read")]
+    #[test_case(PlanAccess::Write; "write")]
+    fn a_plan_prompt_names_the_plan_by_its_path(access: PlanAccess) {
+        let mut prompt = prompt_for(plan_request(access));
         let text = prose(&mut prompt, FIT_WIDTH, FIT_HEIGHT);
-        assert!(text.contains(target), "{text}");
-        assert!(!text.contains(REMOTE_PLAN), "{text}");
+        assert!(text.contains(LOCAL_PLAN), "{text}");
     }
 
     #[test]

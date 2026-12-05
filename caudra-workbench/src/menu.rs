@@ -106,8 +106,6 @@ pub(crate) struct RowOffer {
     pub(crate) create: bool,
     /// Renaming or deleting the row itself.
     pub(crate) mutate: bool,
-    /// Naming the row in the composer.
-    pub(crate) mention: bool,
     /// Taking a folder added by hand back out of the explorer.
     pub(crate) remove: bool,
 }
@@ -117,7 +115,6 @@ impl RowOffer {
     pub(crate) const ALL: Self = Self {
         create: true,
         mutate: true,
-        mention: true,
         remove: true,
     };
 }
@@ -160,7 +157,7 @@ impl Menu {
             &[
                 (true, Action::CopyPath),
                 (true, Action::CopyRelative),
-                (offer.mention, Action::SendToComposer),
+                (true, Action::SendToComposer),
             ],
             &[
                 (offer.mutate, Action::Rename),
@@ -398,8 +395,7 @@ mod tests {
 
     fn row(kind: EntryKind) -> Row {
         Row {
-            path: WorkbenchPath::Local(FILE_NAME.into()),
-            resource: None,
+            path: WorkbenchPath(FILE_NAME.into()),
             name: FILE_NAME.to_owned(),
             depth: 0,
             kind,
@@ -461,7 +457,6 @@ mod tests {
 
     #[test_case(RowOffer { create: false, ..RowOffer::ALL }, &[Action::NewFile, Action::NewFolder] ; "no creating")]
     #[test_case(RowOffer { mutate: false, ..RowOffer::ALL }, &[Action::Rename, Action::Delete] ; "no renaming or deleting")]
-    #[test_case(RowOffer { mention: false, ..RowOffer::ALL }, &[Action::SendToComposer] ; "no mentioning")]
     #[test_case(RowOffer { remove: false, ..RowOffer::ALL }, &[Action::RemoveFolder] ; "no removing")]
     fn a_row_holds_back_what_it_may_not_offer(offer: RowOffer, withheld: &[Action]) {
         let menu = Menu::for_row(&row(EntryKind::File), ANYWHERE, &offer);
@@ -478,7 +473,6 @@ mod tests {
         let offer = RowOffer {
             create: false,
             mutate: false,
-            mention: false,
             remove: false,
         };
         let menu = Menu::for_row(&row(EntryKind::Directory), ANYWHERE, &offer);
@@ -487,7 +481,8 @@ mod tests {
             menu.items(),
             [
                 Item::Action(Action::CopyPath),
-                Item::Action(Action::CopyRelative)
+                Item::Action(Action::CopyRelative),
+                Item::Action(Action::SendToComposer)
             ],
             "{WRONG_ITEMS}"
         );

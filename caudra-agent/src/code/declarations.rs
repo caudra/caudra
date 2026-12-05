@@ -262,7 +262,7 @@ return issues.total_count;
             Arc::new(ToolModule::host(&ctx)),
             Arc::new(ToolModule::automation(&ctx)),
             Arc::new(ToolModule::graph(&ctx)),
-            Arc::new(PstackModule::for_session(&ctx)),
+            Arc::new(PstackModule),
         ]
     }
 

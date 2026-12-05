@@ -13,7 +13,7 @@ use caudra_storage::id::ItemId;
 use caudra_storage::sessions::{RecordCoverage, UnrecordedCall};
 use caudra_workspace::{
     RecordHolder, RecordLimits, RecordRequest, RecordScope, RecordTicket, WorkspaceChangeService,
-    WorkspaceError, WorkspaceSession,
+    WorkspaceError,
 };
 use serde::{Deserialize, Serialize};
 use tracing::warn;
@@ -22,7 +22,6 @@ use crate::tools::{ToolContext, ToolEffect};
 use crate::{AgentEvent, EventSender, StoredSession};
 
 pub const RECORD_BLOCKED: &str = "could not record the workspace before changing it";
-pub const NO_CHANGE_RECORDS: &str = "the workspace keeps no change records";
 
 /// The recorder every agent of a session reads when its run starts, swapped
 /// whenever the session or its workspace changes.
@@ -39,16 +38,6 @@ pub struct RecordClient {
     pub at: ItemId,
 }
 
-/// Where a recorder finds the change records of the session directory.
-#[derive(Clone)]
-pub enum ChangeSource {
-    /// A handle bound once, like the local store's.
-    Bound(Arc<dyn WorkspaceChangeService>),
-    /// The remote session's, bound at each call to its binding and current
-    /// cursor.
-    Remote,
-}
-
 /// Records what the calls of one session change. Cheap to clone, and shared
 /// by everything that session runs, so each record is held for the session
 /// the user reverts.
@@ -56,7 +45,7 @@ pub enum ChangeSource {
 pub struct ChangeRecorder(Arc<RecorderInner>);
 
 struct RecorderInner {
-    source: ChangeSource,
+    service: Arc<dyn WorkspaceChangeService>,
     holder: RecordHolder,
     root: PathBuf,
     limits: RecordLimits,
@@ -70,14 +59,14 @@ impl ChangeRecorder {
     /// `holder` is the root session's, and `root` the session directory the
     /// calls' targets are placed in. `None` when recording is switched off.
     pub fn new(
-        source: ChangeSource,
+        service: Arc<dyn WorkspaceChangeService>,
         holder: RecordHolder,
         root: PathBuf,
         config: &SnapshotsConfig,
     ) -> Option<Self> {
         config.enabled.then(|| {
             Self(Arc::new(RecorderInner {
-                source,
+                service,
                 holder,
                 root,
                 limits: RecordLimits {
@@ -110,16 +99,6 @@ impl ChangeRecorder {
         &self.0.holder
     }
 
-    fn service(&self, ctx: &ToolContext) -> Option<Arc<dyn WorkspaceChangeService>> {
-        match &self.0.source {
-            ChangeSource::Bound(service) => Some(Arc::clone(service)),
-            ChangeSource::Remote => ctx
-                .workspace_session
-                .as_ref()
-                .and_then(WorkspaceSession::changes),
-        }
-    }
-
     async fn begin(
         &self,
         ctx: &ToolContext,
@@ -134,10 +113,6 @@ impl ChangeRecorder {
                 .unwrap_or_else(|| call_id.to_owned()),
             at: ItemId::generate(),
         };
-        let Some(service) = self.service(ctx) else {
-            self.report_gap(&ctx.event_tx, client, NO_CHANGE_RECORDS.to_owned());
-            return Ok(Recording(None));
-        };
         let request = RecordRequest {
             scope,
             holder: self.0.holder.clone(),
@@ -145,10 +120,10 @@ impl ChangeRecorder {
                 .map_err(|error| format!("{RECORD_BLOCKED}: {error}"))?,
             limits: self.0.limits.clone(),
         };
-        match service.begin(&request).await {
+        match self.0.service.begin(&request).await {
             Ok(ticket) => Ok(Recording(Some(Begun {
                 recorder: self.clone(),
-                service,
+                service: Arc::clone(&self.0.service),
                 ticket,
                 client,
                 events: ctx.event_tx.clone(),
@@ -186,28 +161,14 @@ fn is_refusal(error: &WorkspaceError) -> bool {
     match error {
         WorkspaceError::LimitExceeded { .. }
         | WorkspaceError::QuotaExceeded { .. }
-        | WorkspaceError::UnsupportedCapability { .. }
         | WorkspaceError::UnsupportedEntry
         | WorkspaceError::Refused { .. } => true,
         WorkspaceError::Unavailable
-        | WorkspaceError::CapabilityMismatch { .. }
-        | WorkspaceError::StaleResource { .. }
-        | WorkspaceError::StaleCursor
-        | WorkspaceError::IdentityMismatch
-        | WorkspaceError::PermissionDenied
-        | WorkspaceError::PolicyDenied
         | WorkspaceError::Conflict
         | WorkspaceError::Busy
-        | WorkspaceError::NotRepository
-        | WorkspaceError::WatchUnavailable
-        | WorkspaceError::TransferIntegrity
-        | WorkspaceError::TransferQuota
-        | WorkspaceError::PendingOperation { .. }
         | WorkspaceError::Cancelled
-        | WorkspaceError::IndeterminateOutcome
-        | WorkspaceError::ResponseTooLarge { .. }
-        | WorkspaceError::InvalidResponse { .. }
-        | WorkspaceError::Transport { .. } => false,
+        | WorkspaceError::TimedOut
+        | WorkspaceError::InvalidResponse { .. } => false,
     }
 }
 
@@ -336,7 +297,7 @@ impl Drop for Recording {
 
 #[cfg(test)]
 pub(crate) mod fixture {
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::slice;
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
@@ -351,8 +312,8 @@ pub(crate) mod fixture {
     };
     use futures_lite::future::poll_once;
 
-    use super::{ChangeRecorder, ChangeSource};
-    use crate::tools::{LockKey, PathLocks};
+    use super::ChangeRecorder;
+    use crate::tools::PathLocks;
     use crate::{AgentEvent, Envelope};
 
     pub(crate) const HOLDER: &str = "root-session";
@@ -377,7 +338,7 @@ pub(crate) mod fixture {
         requests: Mutex<Vec<RecordRequest>>,
         begin_failure: Option<WorkspaceError>,
         finish_failure: Option<WorkspaceError>,
-        guarded: Option<(Arc<PathLocks>, LockKey)>,
+        guarded: Option<(Arc<PathLocks>, PathBuf)>,
         closed: (flume::Sender<()>, flume::Receiver<()>),
     }
 
@@ -410,7 +371,7 @@ pub(crate) mod fixture {
         }
 
         /// Notes each `begin` and `finish` that finds `key` unlocked.
-        pub(crate) fn guarding(locks: Arc<PathLocks>, key: LockKey) -> Self {
+        pub(crate) fn guarding(locks: Arc<PathLocks>, key: PathBuf) -> Self {
             Self {
                 guarded: Some((locks, key)),
                 ..Self::default()
@@ -423,7 +384,7 @@ pub(crate) mod fixture {
                 ..SnapshotsConfig::default()
             };
             ChangeRecorder::new(
-                ChangeSource::Bound(Arc::clone(self) as Arc<dyn WorkspaceChangeService>),
+                Arc::clone(self) as Arc<dyn WorkspaceChangeService>,
                 holder(),
                 root.to_owned(),
                 &config,
@@ -621,16 +582,12 @@ mod tests {
 
     use caudra_config::SnapshotsConfig;
     use caudra_storage::id::ItemId;
-    use caudra_workspace::{
-        RecordLimits, RecordScope, TransportErrorKind, WorkspaceCapability, WorkspaceError,
-    };
+    use caudra_workspace::{RecordLimits, RecordScope, WorkspaceError};
     use futures_lite::future::{self, poll_once};
     use test_case::test_case;
 
     use super::fixture::{FakeChanges, Step, gaps, holder};
-    use super::{
-        ChangeRecorder, ChangeSource, NO_CHANGE_RECORDS, RECORD_BLOCKED, RecordClient, begin,
-    };
+    use super::{ChangeRecorder, RECORD_BLOCKED, RecordClient, begin};
     use crate::tools::ToolContext;
     use crate::tools::test_support::stub_ctx_with;
     use crate::{AgentEvent, AgentMode, Envelope, EventSender};
@@ -662,7 +619,6 @@ mod tests {
 
     #[test_case(WorkspaceError::LimitExceeded { limit: None, maximum: None } ; "a_ceiling")]
     #[test_case(WorkspaceError::QuotaExceeded { limit: None, maximum: None } ; "a_full_store")]
-    #[test_case(WorkspaceError::UnsupportedCapability { capability: WorkspaceCapability::ChangeRecords } ; "a_host_without_the_contract")]
     #[test_case(WorkspaceError::UnsupportedEntry ; "an_unsupported_entry")]
     #[test_case(WorkspaceError::Refused { code: 1, symbolic: "declined".into() } ; "an_unmapped_refusal")]
     fn a_refused_record_lets_the_call_run_and_reports_a_gap(error: WorkspaceError) {
@@ -681,11 +637,9 @@ mod tests {
     }
 
     #[test_case(WorkspaceError::Busy ; "a_busy_host")]
-    #[test_case(WorkspaceError::Transport { kind: TransportErrorKind::Disconnected } ; "a_lost_connection")]
-    #[test_case(WorkspaceError::PolicyDenied ; "a_policy_denial")]
-    #[test_case(WorkspaceError::PermissionDenied ; "a_permission_denial")]
+    #[test_case(WorkspaceError::TimedOut ; "a_timeout")]
     #[test_case(WorkspaceError::Unavailable ; "an_unavailable_host")]
-    #[test_case(WorkspaceError::IndeterminateOutcome ; "an_indeterminate_outcome")]
+    #[test_case(WorkspaceError::Cancelled ; "a_cancelled_record")]
     fn a_record_that_may_still_open_blocks_the_call(error: WorkspaceError) {
         smol::block_on(async {
             let changes = Arc::new(FakeChanges::failing_begin(error.clone()));
@@ -724,9 +678,7 @@ mod tests {
     #[test]
     fn a_finish_that_fails_after_the_call_ran_reports_a_gap() {
         smol::block_on(async {
-            let error = WorkspaceError::Transport {
-                kind: TransportErrorKind::Timeout,
-            };
+            let error = WorkspaceError::TimedOut;
             let changes = Arc::new(FakeChanges::failing_finish(error.clone()));
             let (ctx, events) = recording_ctx(Some(changes.recorder(Path::new(ROOT))));
 
@@ -759,7 +711,7 @@ mod tests {
     }
 
     #[test_case(None ; "and_kept")]
-    #[test_case(Some(WorkspaceError::Transport { kind: TransportErrorKind::Timeout }) ; "or_reported_as_a_gap")]
+    #[test_case(Some(WorkspaceError::TimedOut) ; "or_reported_as_a_gap")]
     fn a_record_whose_call_is_dropped_while_running_is_finished(failure: Option<WorkspaceError>) {
         smol::block_on(async {
             let changes = Arc::new(
@@ -820,12 +772,7 @@ mod tests {
                 max_files: MAX_FILES.into(),
                 max_file_bytes: MAX_FILE_BYTES,
             };
-            let recorder = ChangeRecorder::new(
-                ChangeSource::Bound(changes.clone()),
-                holder(),
-                ROOT.into(),
-                &config,
-            );
+            let recorder = ChangeRecorder::new(changes.clone(), holder(), ROOT.into(), &config);
             let (mut ctx, _events) = recording_ctx(recorder);
             ctx.local_root_tool_use_id = root_call.map(str::to_owned);
             let message = ItemId::generate();
@@ -856,29 +803,6 @@ mod tests {
     }
 
     #[test]
-    fn a_session_without_change_records_runs_its_calls_unrecorded() {
-        smol::block_on(async {
-            let config = SnapshotsConfig {
-                enabled: true,
-                ..SnapshotsConfig::default()
-            };
-            let recorder =
-                ChangeRecorder::new(ChangeSource::Remote, holder(), ROOT.into(), &config);
-            let (ctx, events) = recording_ctx(recorder);
-
-            let recording = begin(&ctx, CALL, whole_workspace)
-                .await
-                .expect(RUNS_UNRECORDED);
-            recording.around(&ctx, async {}).await;
-
-            assert_eq!(
-                gaps(&events),
-                [(CALL.to_owned(), NO_CHANGE_RECORDS.to_owned(), true)]
-            );
-        });
-    }
-
-    #[test]
     fn switching_snapshots_off_keeps_no_recorder() {
         let config = SnapshotsConfig {
             enabled: false,
@@ -886,7 +810,13 @@ mod tests {
         };
 
         assert!(
-            ChangeRecorder::new(ChangeSource::Remote, holder(), ROOT.into(), &config).is_none()
+            ChangeRecorder::new(
+                Arc::new(FakeChanges::default()),
+                holder(),
+                ROOT.into(),
+                &config
+            )
+            .is_none()
         );
     }
 }

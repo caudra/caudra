@@ -418,9 +418,7 @@ pub(super) fn tool_name(subject: &PermissionSubject) -> &str {
                 _ => UNAVAILABLE_TOOL,
             }
         }
-        PermissionSubject::Lua { tool, .. }
-        | PermissionSubject::Mcp { tool, .. }
-        | PermissionSubject::RemoteWorkcell { tool, .. } => tool,
+        PermissionSubject::Lua { tool, .. } | PermissionSubject::Mcp { tool, .. } => tool,
         _ => UNAVAILABLE_TOOL,
     }
 }

@@ -2409,7 +2409,7 @@ pub static HOST_DOC: ModuleDoc = ModuleDoc {
     cues: &["os", "installed", "toolchain"],
     namespace: HOST_MODULE,
     summary: "`host`: the machine `shell` commands run on; OS, installed commands, runtimes, versions",
-    page: "host: the machine `shell` commands run on, local or remote, as this session's Workcell reports it. It never describes the machine Caudra runs on when commands run elsewhere.\n\
+    page: "host: the machine `shell` commands run on, which is this one.\n\
 Example: `const env = await host.environment()`, then `env.commands.filter((c) => c.available).map((c) => c.id)`.",
     members: &[MemberDoc {
         name: "environment",
@@ -2434,7 +2434,7 @@ pub static AUTOMATION_DOC: ModuleDoc = ModuleDoc {
     ],
     namespace: AUTOMATION_MODULE,
     summary: "`automation`: scripts that run on a schedule or a session event; reminders, recurring jobs, idle triggers, arming, disarming",
-    page: "automation: this session's automations, short TypeScript scripts that react to events such as the session going idle, a goal finishing or a schedule coming due. Load the `caudra-automation-dev` skill before writing or debugging one. For an ad-hoc reminder or follow-up, write to the `session_dir` that `list` reports, validate, then arm. Session scripts need no digest trust and disappear when the session is deleted. If `session_dir` is absent, report that instead of writing elsewhere. A one-shot calls `done(reason)` after acting. Reads never prompt. Arm requires permission unless a rule, YOLO or autopilot approves. Disarm and delete do too, except in session scope, where they need no prompt by default. User deny or ask rules still win. All changes are unavailable in Plan mode. Approval to arm also trusts an untrusted project script's exact reviewed digest. Tell the user what you armed.\n\
+    page: "automation: this session's automations, short TypeScript scripts that react to events such as the session going idle, a goal finishing or a schedule coming due. Load the `caudra-automation-dev` skill before writing or debugging one. For an ad-hoc reminder or follow-up, write to the `session_dir` that `list` reports, validate, then arm. Session scripts need no digest trust and disappear when the session is deleted. A one-shot calls `done(reason)` after acting. Reads never prompt. Arm requires permission unless a rule, YOLO or autopilot approves. Disarm and delete do too, except in session scope, where they need no prompt by default. User deny or ask rules still win. All changes are unavailable in Plan mode. Approval to arm also trusts an untrusted project script's exact reviewed digest. Tell the user what you armed.\n\
 Answers are the runtime's own records as objects.",
     members: &[
         MemberDoc {
@@ -2443,7 +2443,7 @@ Answers are the runtime's own records as objects.",
             returns: Type::Dict,
             replay_safe: true,
             read_first: false,
-            page: "Returns `{ automations, session_dir, project_dir, user_dir }`. Each automation has its scope (`session`, `project`, `user`, or `bundled`), availability, status, triggers, args and warnings. Files that cannot load include the reason. The directories are the resolved locations for scripts. `session_dir` is absent when tools run remotely. Bundled scripts ship with Caudra through an enabled provider such as pstack.",
+            page: "Returns `{ automations, session_dir, project_dir, user_dir }`. Each automation has its scope (`session`, `project`, `user`, or `bundled`), availability, status, triggers, args and warnings. Files that cannot load include the reason. The directories are the resolved locations for scripts. Bundled scripts ship with Caudra through an enabled provider such as pstack.",
         },
         MemberDoc {
             name: "validate",
@@ -2523,17 +2523,17 @@ impl ToolModule {
         )
     }
     pub fn sheet(ctx: &ToolContext) -> Self {
-        Self::of(ctx, &SHEET, sheet::UNAVAILABLE, sheet::available(ctx))
+        Self::of(ctx, &SHEET, sheet::UNAVAILABLE, true)
     }
 
     pub fn drawing(ctx: &ToolContext) -> Self {
-        Self::of(ctx, &DRAWING, drawing::UNAVAILABLE, drawing::available(ctx))
+        Self::of(ctx, &DRAWING, drawing::UNAVAILABLE, true)
     }
 
     /// Listed for every session, and unavailable while the `graphs` experiment is off.
     pub fn graph(ctx: &ToolContext) -> Self {
         match ctx.config.features.enabled(Feature::Graphs) {
-            true => Self::of(ctx, &GRAPH, graph::UNAVAILABLE, graph::available(ctx)),
+            true => Self::of(ctx, &GRAPH, graph::UNAVAILABLE, true),
             false => Self {
                 backing: &GRAPH,
                 unavailable: Some(graph::EXPERIMENT_OFF.to_owned()),
@@ -2542,15 +2542,15 @@ impl ToolModule {
     }
 
     pub fn typst(ctx: &ToolContext) -> Self {
-        Self::of(ctx, &TYPST, typst::UNAVAILABLE, typst::available(ctx))
+        Self::of(ctx, &TYPST, typst::UNAVAILABLE, true)
     }
 
     pub fn pdf(ctx: &ToolContext) -> Self {
-        Self::of(ctx, &PDF, pdf::UNAVAILABLE, pdf::available(ctx))
+        Self::of(ctx, &PDF, pdf::UNAVAILABLE, true)
     }
 
     pub fn docs(ctx: &ToolContext) -> Self {
-        Self::of(ctx, &DOCS, docs::UNAVAILABLE, docs::available(ctx))
+        Self::of(ctx, &DOCS, docs::UNAVAILABLE, true)
     }
 
     pub fn image(ctx: &ToolContext) -> Self {

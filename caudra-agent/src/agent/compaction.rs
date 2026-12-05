@@ -939,7 +939,6 @@ mod tests {
     };
     use caudra_storage::id::SessionId;
     use caudra_storage::tool_outputs::ToolOutputRef;
-    use caudra_workspace::PlanRef;
     use serde_json::Value;
     use test_case::test_case;
 
@@ -1411,23 +1410,16 @@ mod tests {
     /// The last block of a kind is in force until another replaces it, so the
     /// compacted transcript states each exactly once: kept in the tail, or
     /// restated after it with a row for the chat to draw.
-    #[test_case(false, false, &["plan"]; "restated_local_plan")]
-    #[test_case(true, false, &["plan"]; "retained_local_plan")]
-    #[test_case(false, true, &["plan"]; "restated_remote_plan")]
-    #[test_case(true, true, &["plan"]; "retained_remote_plan")]
-    #[test_case(false, true, &[]; "restated_no_writer")]
-    #[test_case(true, true, &[]; "retained_no_writer")]
+    #[test_case(false, &["plan"]; "restated_plan")]
+    #[test_case(true, &["plan"]; "retained_plan")]
+    #[test_case(false, &[]; "restated_no_writer")]
+    #[test_case(true, &[]; "retained_no_writer")]
     fn compaction_keeps_every_standing_reminder_in_force(
         tail_keeps_them: bool,
-        remote: bool,
         available: &[&str],
     ) {
         smol::block_on(async {
-            let mode = if remote {
-                AgentMode::RemotePlan(PlanRef::new(ACTIVE_PLAN).unwrap())
-            } else {
-                AgentMode::Plan(ACTIVE_PLAN.into())
-            };
+            let mode = AgentMode::Plan(ACTIVE_PLAN.into());
             let reminders = [
                 crate::prompt::ENVIRONMENT_PROMPT.to_owned(),
                 crate::prompt::plan_mode_prompt(&mode, |name| available.contains(&name)).unwrap(),

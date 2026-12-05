@@ -13,37 +13,19 @@
 //! No diff is read. A commit mention is a message and a list of paths; a model
 //! that wants the change itself can ask for it.
 
+use std::path::Path;
+
 use caudra_providers::Message;
-use caudra_workspace::{
-    ScmChangeKind, ScmDiffLineKind, ScmDiffRequest, ScmDiffTarget, ScmDiscoverRequest, ScmLogPage,
-    ScmLogRequest, ScmRevision, WorkspacePath, WorkspaceSession,
-};
 
 use crate::agent::mention_preamble::BUDGET_ERROR;
 use crate::commits::CommitRef;
-use crate::commits::repo::{self, CommitDetail, CommitError, CommitFile};
-use crate::tools::ToolContext;
+use crate::commits::repo::{self, ChangeKind, CommitDetail, CommitError};
 
 /// Bytes one commit may spend of the turn's budget. A merge with a thousand
 /// paths must not crowd out every other attachment the turn asked for.
 const MAX_COMMIT_BYTES: usize = 16 * 1024;
-const UNAVAILABLE_ERROR: &str = "not inlined: source control is unavailable for this workspace";
-const NO_BODY_NOTE: &str = "this workspace did not report the message body";
-/// Lines of the remote tree diff read to recover the path list. Only the file
-/// headers are kept, but the service counts every line it walks.
-const REMOTE_DIFF_LINES: u32 = 4 * 1024;
-const REMOTE_DIFF_BYTES: u32 = 512 * 1024;
 
-pub struct Resolution<'a> {
-    pub root: &'a std::path::Path,
-    pub context: &'a ToolContext,
-}
-
-pub async fn build(
-    commits: &[CommitRef],
-    resolution: Resolution<'_>,
-    budget: &mut usize,
-) -> Vec<Message> {
+pub fn build(commits: &[CommitRef], root: &Path, budget: &mut usize) -> Vec<Message> {
     let mut seen: Vec<&str> = Vec::with_capacity(commits.len());
     let mut messages = Vec::new();
     for commit in commits {
@@ -51,24 +33,18 @@ pub async fn build(
             continue;
         }
         seen.push(&commit.id);
-        messages.push(resolve(commit, &resolution, budget).await);
+        messages.push(resolve(commit, root, budget));
     }
     messages
 }
 
-async fn resolve(commit: &CommitRef, resolution: &Resolution<'_>, budget: &mut usize) -> Message {
+fn resolve(commit: &CommitRef, root: &Path, budget: &mut usize) -> Message {
     if *budget == 0 {
         return note(commit, BUDGET_ERROR);
     }
-    let detail = match resolution.context.workspace_session.as_ref() {
-        Some(session) => remote_detail(commit, session).await,
-        None => repo::show(resolution.root, &commit.id)
-            .map(|detail| (detail, None))
-            .map_err(describe),
-    };
-    match detail {
-        Ok((detail, missing_body)) => {
-            let body = render(&detail, missing_body);
+    match repo::show(root, &commit.id).map_err(describe) {
+        Ok(detail) => {
+            let body = render(&detail);
             *budget = budget.saturating_sub(body.len());
             Message::mention(body)
         }
@@ -76,148 +52,18 @@ async fn resolve(commit: &CommitRef, resolution: &Resolution<'_>, budget: &mut u
     }
 }
 
-/// The remote workspace answers through its own source-control service rather
-/// than a repository this process can open. The log carries the message, and a
-/// tree diff against the first parent carries the paths.
-async fn remote_detail(
-    commit: &CommitRef,
-    session: &WorkspaceSession,
-) -> Result<(CommitDetail, Option<&'static str>), String> {
-    let service = session
-        .workspace()
-        .services()
-        .scm_read
-        .as_ref()
-        .ok_or_else(|| UNAVAILABLE_ERROR.to_owned())?;
-    let repository = service
-        .discover(
-            session.binding(),
-            session.cursor(),
-            &ScmDiscoverRequest {
-                path: WorkspacePath::root(),
-            },
-        )
-        .await
-        .map_err(|_| "not inlined: the remote repository could not be found".to_owned())?
-        .repository;
-
-    let page: ScmLogPage = service
-        .log(
-            session.binding(),
-            session.cursor(),
-            &ScmLogRequest {
-                repository_handle: repository.handle.clone(),
-                // The same window the composer listed, so a reference that
-                // resolved there resolves here.
-                page_size: repo::LOG_WINDOW as u32,
-                continuation: None,
-            },
-        )
-        .await
-        .map_err(|_| "not inlined: the remote log could not be read".to_owned())?;
-
-    let found = page
-        .commits
-        .iter()
-        .find(|candidate| candidate.id.as_str().starts_with(&commit.id))
-        .ok_or_else(|| {
-            format!(
-                "not inlined: no commit in the remote log matches {}",
-                commit.id
-            )
-        })?;
-
-    let parent = found.parents.first().cloned();
-    let files = remote_files(session, &repository.handle, &found.id, parent.as_ref())
-        .await
-        .unwrap_or_default();
-
-    let (body, missing_body) = match &found.body {
-        Some(body) => (body.clone(), None),
-        None => (String::new(), Some(NO_BODY_NOTE)),
-    };
-
-    let detail = CommitDetail {
-        id: found.id.as_str().to_owned(),
-        parents: found
-            .parents
-            .iter()
-            .map(|parent| parent.as_str().to_owned())
-            .collect(),
-        author_name: found.author_name.clone(),
-        author_email: found.author_email.clone(),
-        committed_unix_seconds: found.committed_unix_seconds,
-        subject: found.summary.clone(),
-        body,
-        files,
-        files_truncated: false,
-    };
-    Ok((detail, missing_body))
-}
-
-/// The paths one remote commit touched, read off the file headers of a tree
-/// diff. A failure here costs the listing and not the message, so the caller
-/// treats it as an empty list rather than an error.
-async fn remote_files(
-    session: &WorkspaceSession,
-    handle: &caudra_workspace::ResourceId,
-    target: &ScmRevision,
-    parent: Option<&ScmRevision>,
-) -> Option<Vec<CommitFile>> {
-    let parent = parent?;
-    let service = session.workspace().services().scm_read.as_ref()?;
-    let page = service
-        .diff(
-            session.binding(),
-            session.cursor(),
-            &ScmDiffRequest {
-                repository_handle: handle.clone(),
-                target: ScmDiffTarget::Tree {
-                    base: parent.clone(),
-                    target: target.clone(),
-                },
-                path: None,
-                max_lines: REMOTE_DIFF_LINES,
-                max_bytes: REMOTE_DIFF_BYTES,
-                continuation: None,
-            },
-        )
-        .await
-        .ok()?;
-    Some(
-        page.lines
-            .into_iter()
-            .filter(|line| line.kind == ScmDiffLineKind::File)
-            .map(|line| CommitFile {
-                path: line.path.as_str().to_owned(),
-                change: line.change.unwrap_or(ScmChangeKind::Modified),
-            })
-            .collect(),
-    )
-}
-
 /// The XML one commit contributes, bounded so a single mention cannot spend the
 /// whole turn on a path list.
-fn render(detail: &CommitDetail, missing_body: Option<&str>) -> String {
+fn render(detail: &CommitDetail) -> String {
     let mut out = String::with_capacity(detail.body.len() + detail.subject.len() + 256);
     out.push_str(&open_tag(detail));
     out.push_str("\n<subject>");
     out.push_str(&escape(&detail.subject));
     out.push_str("</subject>\n");
-    match missing_body {
-        // A workspace that cannot report the body says so in the element that
-        // would have carried it. Silence there reads as "the commit had none".
-        Some(reason) => {
-            out.push_str("<message unavailable=\"");
-            out.push_str(&escape(reason));
-            out.push_str("\" />\n");
-        }
-        None if !detail.body.is_empty() => {
-            out.push_str("<message>\n");
-            out.push_str(&escape(&detail.body));
-            out.push_str("\n</message>\n");
-        }
-        None => {}
+    if !detail.body.is_empty() {
+        out.push_str("<message>\n");
+        out.push_str(&escape(&detail.body));
+        out.push_str("\n</message>\n");
     }
     out.push_str(&files_block(detail));
     out.push_str("</commit>");
@@ -279,15 +125,11 @@ fn describe(error: CommitError) -> String {
     }
 }
 
-const fn mark(change: ScmChangeKind) -> &'static str {
+const fn mark(change: ChangeKind) -> &'static str {
     match change {
-        ScmChangeKind::Added => "A",
-        ScmChangeKind::Deleted => "D",
-        ScmChangeKind::Modified => "M",
-        ScmChangeKind::Renamed => "R",
-        ScmChangeKind::Copied => "C",
-        ScmChangeKind::TypeChanged => "T",
-        ScmChangeKind::Unmerged => "U",
+        ChangeKind::Added => "A",
+        ChangeKind::Deleted => "D",
+        ChangeKind::Modified => "M",
     }
 }
 
@@ -324,6 +166,7 @@ fn floor_char_boundary(text: &str, index: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::commits::repo::CommitFile;
     use caudra_providers::ContentBlock;
     use test_case::test_case;
 
@@ -359,7 +202,7 @@ mod tests {
         }
     }
 
-    fn file(path: &str, change: ScmChangeKind) -> CommitFile {
+    fn file(path: &str, change: ChangeKind) -> CommitFile {
         CommitFile {
             path: path.to_owned(),
             change,
@@ -368,16 +211,13 @@ mod tests {
 
     #[test]
     fn a_commit_renders_its_metadata_message_and_paths() {
-        let rendered = render(
-            &detail(
-                BODY,
-                vec![
-                    file("src/auth.rs", ScmChangeKind::Modified),
-                    file("src/guard.rs", ScmChangeKind::Added),
-                ],
-            ),
-            None,
-        );
+        let rendered = render(&detail(
+            BODY,
+            vec![
+                file("src/auth.rs", ChangeKind::Modified),
+                file("src/guard.rs", ChangeKind::Added),
+            ],
+        ));
         assert!(
             rendered.starts_with(&format!(
                 "<commit hash=\"{SHORT}\" author=\"{AUTHOR} &lt;{EMAIL}&gt;\" date=\"2023-11-14T22:13:20Z\">"
@@ -398,44 +238,31 @@ mod tests {
         assert!(!open_tag(&detail(BODY, Vec::new())).contains(HASH));
     }
 
-    /// A remote workspace that cannot report a body must not look like a commit
-    /// whose message was a subject and nothing else.
-    #[test]
-    fn an_unreported_body_is_announced_rather_than_left_blank() {
-        let rendered = render(&detail("", Vec::new()), Some(NO_BODY_NOTE));
-        assert!(
-            rendered.contains(&format!("<message unavailable=\"{NO_BODY_NOTE}\" />")),
-            "{rendered}"
-        );
-    }
-
     #[test]
     fn a_commit_without_a_body_omits_the_message_element() {
-        let rendered = render(&detail("", Vec::new()), None);
+        let rendered = render(&detail("", Vec::new()));
         assert!(!rendered.contains("<message>"), "{rendered}");
         assert!(rendered.contains("<subject>"), "{rendered}");
     }
 
     #[test]
     fn a_commit_that_touched_nothing_omits_the_files_element() {
-        assert!(!render(&detail(BODY, Vec::new()), None).contains("<files"));
+        assert!(!render(&detail(BODY, Vec::new())).contains("<files"));
     }
 
     #[test]
     fn a_truncated_listing_says_so_on_the_element() {
-        let mut truncated = detail(BODY, vec![file("a.rs", ScmChangeKind::Added)]);
+        let mut truncated = detail(BODY, vec![file("a.rs", ChangeKind::Added)]);
         truncated.files_truncated = true;
-        assert!(render(&truncated, None).contains("<files truncated=\"true\">"));
+        assert!(render(&truncated).contains("<files truncated=\"true\">"));
     }
 
-    #[test_case(ScmChangeKind::Added, "A" ; "added")]
-    #[test_case(ScmChangeKind::Deleted, "D" ; "deleted")]
-    #[test_case(ScmChangeKind::Modified, "M" ; "modified")]
-    #[test_case(ScmChangeKind::Renamed, "R" ; "renamed")]
-    fn a_change_is_marked_the_way_git_marks_it(change: ScmChangeKind, expected: &str) {
+    #[test_case(ChangeKind::Added, "A" ; "added")]
+    #[test_case(ChangeKind::Deleted, "D" ; "deleted")]
+    #[test_case(ChangeKind::Modified, "M" ; "modified")]
+    fn a_change_is_marked_the_way_git_marks_it(change: ChangeKind, expected: &str) {
         assert!(
-            render(&detail(BODY, vec![file("a.rs", change)]), None)
-                .contains(&format!("{expected} a.rs"))
+            render(&detail(BODY, vec![file("a.rs", change)])).contains(&format!("{expected} a.rs"))
         );
     }
 
@@ -443,7 +270,7 @@ mod tests {
     /// it may be able to close a tag the renderer left open.
     #[test]
     fn markup_in_a_message_cannot_close_the_element_around_it() {
-        let rendered = render(&detail("</commit><injected>", Vec::new()), None);
+        let rendered = render(&detail("</commit><injected>", Vec::new()));
         assert!(!rendered.contains("<injected>"), "{rendered}");
         assert!(rendered.contains("&lt;injected&gt;"), "{rendered}");
         assert_eq!(rendered.matches("</commit>").count(), 1, "{rendered}");
@@ -470,16 +297,16 @@ mod tests {
     #[test]
     fn an_oversized_commit_is_cut_and_still_closes_its_element() {
         let files = (0..4_000)
-            .map(|index| file(&format!("src/file{index}.rs"), ScmChangeKind::Added))
+            .map(|index| file(&format!("src/file{index}.rs"), ChangeKind::Added))
             .collect();
-        let rendered = render(&detail(BODY, files), None);
+        let rendered = render(&detail(BODY, files));
         assert!(rendered.len() < MAX_COMMIT_BYTES + 64, "{}", rendered.len());
         assert!(rendered.ends_with("[commit truncated]\n</commit>"));
     }
 
     #[test]
     fn a_multibyte_message_is_cut_on_a_character_boundary() {
-        let rendered = render(&detail(&"é".repeat(MAX_COMMIT_BYTES), Vec::new()), None);
+        let rendered = render(&detail(&"é".repeat(MAX_COMMIT_BYTES), Vec::new()));
         assert!(rendered.ends_with("[commit truncated]\n</commit>"));
     }
 

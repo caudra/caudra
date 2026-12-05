@@ -77,15 +77,12 @@ pub(super) fn answer_scope_kind(
         .map(|resource| &resource.selector)
     {
         Some(
-            PermissionResourceSelector::Exact { .. }
-            | PermissionResourceSelector::Digest { .. }
-            | PermissionResourceSelector::RemoteResource { .. },
+            PermissionResourceSelector::Exact { .. } | PermissionResourceSelector::Digest { .. },
         ) => "exact_resource",
         Some(
             PermissionResourceSelector::Subtree { .. }
             | PermissionResourceSelector::FilesystemSubtreeDigest { .. }
-            | PermissionResourceSelector::UrlSubtreeDigest { .. }
-            | PermissionResourceSelector::RemoteSubtree { .. },
+            | PermissionResourceSelector::UrlSubtreeDigest { .. },
         ) => "subtree",
         Some(PermissionResourceSelector::UrlOriginDigest { .. }) => "url_origin",
         Some(PermissionResourceSelector::CommandPattern { .. }) => "command_pattern",
@@ -102,9 +99,6 @@ pub(super) fn resource_kind_name(kind: &PermissionResourceKind) -> &'static str 
         PermissionResourceKind::Url => "Url",
         PermissionResourceKind::Command => "Command",
         PermissionResourceKind::Query => "Query",
-        PermissionResourceKind::RemoteFile { .. } => "RemoteFile",
-        PermissionResourceKind::RemoteDirectory { .. } => "RemoteDirectory",
-        PermissionResourceKind::RemoteResource { .. } => "RemoteResource",
         PermissionResourceKind::Custom { .. } => "Custom",
     }
 }
@@ -118,12 +112,6 @@ pub(super) fn subject_kind_and_contract(subject: &PermissionSubject) -> (&str, &
         PermissionSubject::Mcp {
             server, contract, ..
         } => (server, contract),
-        PermissionSubject::RemoteWorkcell {
-            identity, contract, ..
-        } => (identity.authority.server_id(), contract),
-        PermissionSubject::RemoteNative {
-            owner, contract, ..
-        } => (owner, contract),
         PermissionSubject::UnknownLegacy { identity } => (identity, ""),
     }
 }

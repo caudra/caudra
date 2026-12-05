@@ -151,7 +151,10 @@ fn qn_planning_agent<'h>(
     history: &'h mut History,
 ) -> (Agent<'h>, flume::Receiver<Envelope>) {
     let (mut agent, events) = make_agent(provider, history);
-    agent.host_cwd = Some(root.to_owned());
+    agent.task_environment = agent
+        .task_environment
+        .clone()
+        .set(CWD_VAR, root.to_str().unwrap());
     agent
         .registry
         .register_audited(

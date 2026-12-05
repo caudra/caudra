@@ -340,9 +340,6 @@ impl ToolInvocation for DiffCall {
         ctx: &'a ToolContext,
     ) -> BoxFuture<'a, Result<Option<PermissionIntent>, ToolError>> {
         Box::pin(async move {
-            if !drawing::available(ctx) {
-                return Err(ToolError::new(ToolFailure::Other, drawing::UNAVAILABLE));
-            }
             self.files(ctx).await?;
             let cwd = ctx.permissions.project_cwd();
             let resources = self

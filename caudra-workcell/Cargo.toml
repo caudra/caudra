@@ -27,7 +27,6 @@ caudra-storage = { workspace = true }
 caudra-terminal-host = { workspace = true }
 caudra-workspace = { workspace = true }
 async-trait = { workspace = true }
-event-listener = { workspace = true }
 futures-lite = { workspace = true }
 flume = { workspace = true }
 globset = { workspace = true }
@@ -45,7 +44,7 @@ tracing = { workspace = true }
 url = { workspace = true }
 workcell-code-intel = { workspace = true }
 workcell-tool-contract = { workspace = true }
-workcell = { workspace = true, features = ["files", "web", "shell", "code", "source-code-graph", "environment", "host-contract", "snapshots"] }
+workcell = { workspace = true, features = ["files", "web", "shell", "source-code-graph", "environment", "host-contract", "snapshots"] }
 workspace-hack.workspace = true
 
 [dev-dependencies]

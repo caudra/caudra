@@ -58,9 +58,9 @@ pub(super) struct EnvForm {
 
 impl EnvForm {
     /// Adds a value, or edits the value of `existing` without renaming it.
-    pub(super) fn value(existing: Option<(&str, &str)>, secret: bool, hint: &'static str) -> Self {
+    pub(super) fn value(existing: Option<(&str, &str)>, hint: &'static str) -> Self {
         let mut value = TextField::new(FieldKind::Line);
-        value.set_secret(secret);
+        value.set_secret(true);
         let mut name = TextField::new(FieldKind::Line);
         if let Some((existing_name, existing_value)) = existing {
             name.set_text(existing_name);
@@ -83,7 +83,7 @@ impl EnvForm {
     pub(super) fn secret(name: Option<&str>, scope: SecretScope, hint: &'static str) -> Self {
         let mut form = Self {
             kind: FormKind::Secret(scope),
-            ..Self::value(None, true, hint)
+            ..Self::value(None, hint)
         };
         if let Some(name) = name {
             form.name.set_text(name);
@@ -98,7 +98,7 @@ impl EnvForm {
             kind: FormKind::Pattern,
             on_value: false,
             name_locked: false,
-            ..Self::value(None, false, hint)
+            ..Self::value(None, hint)
         }
     }
 

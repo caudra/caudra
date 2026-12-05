@@ -77,8 +77,8 @@ impl HostLua for Implements {
 fn planning(models: &Models, lua: Option<Arc<Implements>>) -> AcpParams {
     let mut params = params(SELECTED_SPEC, models);
     let resolve = Arc::clone(&params.runtime_resolver);
-    params.runtime_resolver = Arc::new(move |cwd, stored| {
-        let mut runtime = resolve(cwd, stored)?;
+    params.runtime_resolver = Arc::new(move |cwd| {
+        let mut runtime = resolve(cwd)?;
         runtime
             .registry
             .register_audited(

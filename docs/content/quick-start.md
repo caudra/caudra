@@ -134,7 +134,7 @@ With nothing remembered and no `default_model`, Caudra opens on the default mode
 
 Caudra keeps no copy of a provider's model list between runs. So a model that should be the default while its server is down needs a `models` entry. When `caudra acp` or the experimental [`caudra serve`](/docs/serve/) started on a model with no account, and discovery then lists a model that has one, new sessions open on that model, and editors get [`_caudra/models/changed`](/docs/acp/#model-catalog).
 
-Settings live in `caudra.toml` (Windows: `%APPDATA%\caudra\caudra.toml`) and need no Lua. Managed sandboxes, direct remote Workcell connections, Lua plugins, and agent messaging are experimental and stay off until you turn them on in the global file. See [Experimental features](/docs/configuration/#experimental-features).
+Settings live in `caudra.toml` (Windows: `%APPDATA%\caudra\caudra.toml`) and need no Lua. Lua plugins and agent messaging are experimental and stay off until you turn them on in the global file. See [Experimental features](/docs/configuration/#experimental-features).
 
 ## Teach it your project
 

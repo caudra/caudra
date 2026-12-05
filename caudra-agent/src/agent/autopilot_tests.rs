@@ -1,5 +1,6 @@
 mod autopilot_tests {
     use std::iter;
+    use std::path::PathBuf;
     use std::sync::atomic::AtomicBool;
 
     use caudra_config::AutopilotConfig;

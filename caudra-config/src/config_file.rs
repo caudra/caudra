@@ -18,7 +18,7 @@ use crate::migration::{self, ArrayRename, ConfigFormat, MigrationError, ReadErro
 use crate::{CODE_TOOL_NAME, PROJECT_DIR, RawConfig};
 
 pub const CONFIG_FILE: &str = "caudra.toml";
-pub const CONFIG_VERSION: u32 = 9;
+pub const CONFIG_VERSION: u32 = 11;
 pub const CONFIG_FORMAT: ConfigFormat = ConfigFormat {
     file: CONFIG_FILE,
     latest: CONFIG_VERSION,
@@ -63,6 +63,16 @@ pub const CONFIG_FORMAT: ConfigFormat = ConfigFormat {
             why: Some(LINK_LIMITS_WHY),
             apply: upgrade_from_8,
         },
+        Step {
+            from: 9,
+            why: Some(SANDBOXES_WHY),
+            apply: upgrade_from_9,
+        },
+        Step {
+            from: 10,
+            why: Some(REMOTE_WORKCELL_WHY),
+            apply: upgrade_from_10,
+        },
     ],
     requires_version: false,
 };
@@ -88,6 +98,8 @@ const IMAGE_MODEL_WHY: &str = "the image model is now `images.model`, as `<backe
 const AGENT_MESSAGING_WHY: &str =
     "messaging now also reaches persistent agents, other machines, and webhooks";
 const WORKFLOWS_WHY: &str = "workflows are no longer part of Caudra";
+const SANDBOXES_WHY: &str = "managed sandboxes are no longer part of Caudra";
+const REMOTE_WORKCELL_WHY: &str = "direct remote Workcell connections are no longer part of Caudra";
 const LINK_LIMITS_WHY: &str = "it moved to this machine's link limits, which `caudra link limits` shows and the hub that manages the machine sets";
 /// The tools and read entries that went with them.
 const WORKFLOW_TOOL_ENTRIES: [&str; 2] = ["workflow", "workflow_read"];
@@ -352,6 +364,16 @@ fn upgrade_from_7(upgrade: &mut Upgrade<'_>) -> Result<(), MigrationError> {
     Ok(())
 }
 
+fn upgrade_from_9(upgrade: &mut Upgrade<'_>) -> Result<(), MigrationError> {
+    upgrade.retire_key(&[EXPERIMENTAL_KEY], "sandboxes");
+    Ok(())
+}
+
+fn upgrade_from_10(upgrade: &mut Upgrade<'_>) -> Result<(), MigrationError> {
+    upgrade.retire_key(&[EXPERIMENTAL_KEY], "remote_workcell");
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -398,13 +420,13 @@ tool_search = \"off\"
 
 [experimental]
 decision_engine = true
-sandboxes = true
+serve = true
 ";
     const LEGACY_GLOBAL_UPGRADED: &str = "\
 # My Caudra config
 
-# Upgraded by Caudra 9.9.9 on 2026-10-20: version 1 → 9.
-version = 9
+# Upgraded by Caudra 9.9.9 on 2026-10-20: version 1 → 11.
+version = 11
 
 [ui.tool_output_lines]
 # Upgraded by Caudra 9.9.9 on 2026-10-20: renamed `ui.tool_output_lines.python_execution` to `code`, because the `code` tool now runs plain computation.
@@ -438,7 +460,7 @@ source_code_context = \"shadow\" # try it first
 [experimental]
 # Upgraded by Caudra 9.9.9 on 2026-10-20: retired `experimental.decision_engine`, because the decision engine is no longer experimental.
 # decision_engine = true
-sandboxes = true
+serve = true
 ";
     const LEGACY_PROJECT: &str = "\
 [agent]
@@ -446,7 +468,7 @@ disabled_tools = [\"code_refs\", \"mcp\", \"code\"]
 ";
     const LEGACY_PROJECT_UPGRADED: &str = "\
 # Added by Caudra 9.9.9 on 2026-10-20: the format version of this file, which Caudra now requires.
-version = 9
+version = 11
 
 [agent]
 # Upgraded by Caudra 9.9.9 on 2026-10-20: renamed `code_refs` to `source_code_refs` in `agent.disabled_tools`, because the code-graph tools are now `source_code_context` and `source_code_refs`.
@@ -454,21 +476,20 @@ version = 9
 disabled_tools = [\"source_code_refs\"]
 ";
     const SHELL_DURATION_V2: &str = "version = 2\n\n[decisions.features]\nshell_duration = \"enforce\"\n\n[decisions.thresholds]\nshell_duration = 0.8\nshell_endless = 0.9\n";
-    const AUTOPILOT_V3: &str =
-        "version = 3\n\n[experimental]\nautopilot = true\nsandboxes = true\n";
+    const AUTOPILOT_V3: &str = "version = 3\n\n[experimental]\nautopilot = true\nserve = true\n";
     const AUTOPILOT_V3_UPGRADED: &str = "\
-# Upgraded by Caudra 9.9.9 on 2026-10-20: version 3 → 9.
-version = 9
+# Upgraded by Caudra 9.9.9 on 2026-10-20: version 3 → 11.
+version = 11
 
 [experimental]
 # Upgraded by Caudra 9.9.9 on 2026-10-20: retired `experimental.autopilot`, because autopilot is no longer experimental.
 # autopilot = true
-sandboxes = true
+serve = true
 ";
     const EXECUTION_V4: &str = "version = 4\n\n[agent]\ntask_execution = \"sync\"\nshell_execution = \"async\"\nshell_async_threshold_secs = 300\ntodo_reminder = false\n";
     const EXECUTION_V4_UPGRADED: &str = "\
-# Upgraded by Caudra 9.9.9 on 2026-10-20: version 4 → 9.
-version = 9
+# Upgraded by Caudra 9.9.9 on 2026-10-20: version 4 → 11.
+version = 11
 
 [agent]
 # Upgraded by Caudra 9.9.9 on 2026-10-20: retired `agent.task_execution`, because the model now chooses per task whether it runs in the background.
@@ -482,8 +503,8 @@ todo_reminder = false
     const MESSAGING_V6: &str =
         "version = 6\n\n[experimental]\ncross_session_messaging = true\nserve = true\n";
     const MESSAGING_V6_UPGRADED: &str = "\
-# Upgraded by Caudra 9.9.9 on 2026-10-20: version 6 → 9.
-version = 9
+# Upgraded by Caudra 9.9.9 on 2026-10-20: version 6 → 11.
+version = 11
 
 [experimental]
 # Upgraded by Caudra 9.9.9 on 2026-10-20: renamed `experimental.cross_session_messaging` to `agent_messaging`, because messaging now also reaches persistent agents, other machines, and webhooks.
@@ -492,8 +513,8 @@ serve = true
 ";
     const WORKFLOWS_V7: &str = "version = 7\n\n[ui]\nalways_collapsed = [\"file_read\", \"workflow_read\", \"workflow\"]\n\n[agent]\ndisabled_tools = [\"workflow\", \"webfetch\"]\n\n[plugins.skill]\nworkflow_dev = false\ndocs = false\n\n[experimental]\nworkflows = true\nserve = true\n";
     const WORKFLOWS_V7_UPGRADED: &str = "\
-# Upgraded by Caudra 9.9.9 on 2026-10-20: version 7 → 9.
-version = 9
+# Upgraded by Caudra 9.9.9 on 2026-10-20: version 7 → 11.
+version = 11
 
 [ui]
 # Upgraded by Caudra 9.9.9 on 2026-10-20: removed `workflow` and removed `workflow_read` in `ui.always_collapsed`, because workflows are no longer part of Caudra.
@@ -527,8 +548,8 @@ services = [\"workbench\", \"terminal\"]
 mail_hub = \"home\"
 ";
     const LINK_V8_UPGRADED: &str = "\
-# Upgraded by Caudra 9.9.9 on 2026-10-20: version 8 → 9.
-version = 9
+# Upgraded by Caudra 9.9.9 on 2026-10-20: version 8 → 11.
+version = 11
 
 [link]
 auto_local = false
@@ -542,7 +563,20 @@ auto_local = false
 # services = [\"workbench\", \"terminal\"]
 mail_hub = \"home\"
 ";
-    const EVERY_FLAG: &str = "[experimental]\nsandboxes = true\nremote_workcell = true\nlua_plugins = true\nagent_messaging = true\nautomations = true\nserve = true\nconnect = true\npush = true\ngraphs = true\n";
+    const REMOVED_FLAGS_V9: &str =
+        "version = 9\n\n[experimental]\nsandboxes = true\nremote_workcell = true\nserve = true\n";
+    const REMOVED_FLAGS_V9_UPGRADED: &str = "\
+# Upgraded by Caudra 9.9.9 on 2026-10-20: version 9 → 11.
+version = 11
+
+[experimental]
+# Upgraded by Caudra 9.9.9 on 2026-10-20: retired `experimental.sandboxes`, because managed sandboxes are no longer part of Caudra.
+# sandboxes = true
+# Upgraded by Caudra 9.9.9 on 2026-10-20: retired `experimental.remote_workcell`, because direct remote Workcell connections are no longer part of Caudra.
+# remote_workcell = true
+serve = true
+";
+    const EVERY_FLAG: &str = "[experimental]\nlua_plugins = true\nagent_messaging = true\nautomations = true\nserve = true\nconnect = true\npush = true\ngraphs = true\n";
 
     fn write(contents: &str) -> (tempfile::TempDir, std::path::PathBuf) {
         let dir = tempfile::tempdir().unwrap();
@@ -567,12 +601,12 @@ mail_hub = \"home\"
     }
 
     #[test_case("", FeatureFlags::NONE; "empty_file")]
-    #[test_case("version = 9\n[experimental]\n", FeatureFlags::NONE; "empty_table")]
-    #[test_case("[experimental]\nsandboxes = false\n", FeatureFlags::NONE; "explicit_false")]
+    #[test_case("version = 11\n[experimental]\n", FeatureFlags::NONE; "empty_table")]
+    #[test_case("[experimental]\nserve = false\n", FeatureFlags::NONE; "explicit_false")]
     #[test_case("[experimental]\nlua_plugins = true\n", FeatureFlags::NONE.with(Feature::LuaPlugins); "one_flag")]
     #[test_case("[experimental]\nagent_messaging = false\n", FeatureFlags::NONE; "messaging_false")]
     #[test_case("[experimental]\nagent_messaging = true\n", FeatureFlags::NONE.with(Feature::AgentMessaging); "messaging_only")]
-    #[test_case("[experimental]\nsandboxes = true\nagent_messaging = false\n", FeatureFlags::NONE.with(Feature::Sandboxes); "messaging_independent_of_sandboxes")]
+    #[test_case("[experimental]\nserve = true\nagent_messaging = false\n", FeatureFlags::NONE.with(Feature::Serve); "messaging_independent_of_serve")]
     #[test_case("[experimental]\nautomations = false\n", FeatureFlags::NONE; "automations_false")]
     #[test_case("[experimental]\nautomations = true\n", FeatureFlags::NONE.with(Feature::Automations); "automations_alone_enables_no_messaging")]
     fn global_flags_resolve(contents: &str, expected: FeatureFlags) {
@@ -592,10 +626,10 @@ mail_hub = \"home\"
     #[test]
     fn settings_share_the_file_with_flags() {
         let (_dir, path) = write(
-            "version = 9\nalways_fast = true\n[experimental]\nsandboxes = true\n[ui]\nscrollbar = false\n",
+            "version = 11\nalways_fast = true\n[experimental]\nserve = true\n[ui]\nscrollbar = false\n",
         );
         let loaded = load_global_config(&path).unwrap();
-        assert!(loaded.features.enabled(Feature::Sandboxes));
+        assert!(loaded.features.enabled(Feature::Serve));
         assert_eq!(loaded.settings.always_fast, Some(true));
         assert_eq!(loaded.settings.ui.scrollbar, Some(false));
     }
@@ -618,10 +652,10 @@ mail_hub = \"home\"
         );
     }
 
-    #[test_case("[experimental]\nsandbox = true\n", "unknown field `sandbox`"; "unknown_flag")]
-    #[test_case("version = 9\n[experimental]\nsandboxes = 1\n", "line 3"; "non_bool_flag")]
-    #[test_case("version = 9\nexperimental = true\n", "line 2"; "flag_table_not_a_table")]
-    #[test_case("version = 9\n[ui]\nsho_thinking = true\n", "line 3"; "unknown_setting_keeps_its_line")]
+    #[test_case("[experimental]\ngraph = true\n", "unknown field `graph`"; "unknown_flag")]
+    #[test_case("version = 11\n[experimental]\nserve = 1\n", "line 3"; "non_bool_flag")]
+    #[test_case("version = 11\nexperimental = true\n", "line 2"; "flag_table_not_a_table")]
+    #[test_case("version = 11\n[ui]\nsho_thinking = true\n", "line 3"; "unknown_setting_keeps_its_line")]
     fn invalid_global_files_are_refused(contents: &str, expected: &str) {
         let (_dir, path) = write(contents);
         let error = load_global_config(&path).unwrap_err();
@@ -629,7 +663,7 @@ mail_hub = \"home\"
         assert!(error.to_string().contains(expected), "{error}");
     }
 
-    #[test_case("version = 10\n", "newer"; "newer_version")]
+    #[test_case("version = 12\n", "newer"; "newer_version")]
     #[test_case("version = 0\n", "version"; "invalid_version")]
     #[test_case("[ui\n", "line 1"; "syntax_error")]
     fn unreadable_formats_are_refused_with_the_path(contents: &str, expected: &str) {
@@ -665,7 +699,7 @@ mail_hub = \"home\"
         let dir = tempfile::tempdir().unwrap();
         let path = project_config_path(dir.path());
         fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(&path, "version = 9\n[agent]\ntodo_reminder = false\n").unwrap();
+        fs::write(&path, "version = 11\n[agent]\ntodo_reminder = false\n").unwrap();
         assert_eq!(
             load_project_config(&path).unwrap().agent.todo_reminder,
             Some(false)
@@ -699,7 +733,7 @@ mail_hub = \"home\"
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(
             &path,
-            format!("version = 9\n[ui]\ntheme = \"{open}{MISSING_THEME}}}\"\n"),
+            format!("version = 11\n[ui]\ntheme = \"{open}{MISSING_THEME}}}\"\n"),
         )
         .unwrap();
         let error = if scope == GLOBAL_SCOPE {
@@ -770,7 +804,7 @@ mail_hub = \"home\"
             config.decisions.features.source_code_context,
             FeatureMode::Shadow
         );
-        assert_eq!(loaded.features, FeatureFlags::NONE.with(Feature::Sandboxes));
+        assert_eq!(loaded.features, FeatureFlags::NONE.with(Feature::Serve));
     }
 
     #[test]
@@ -818,7 +852,7 @@ mail_hub = \"home\"
         assert_eq!(validate_global(&path, &text), Ok(()));
         assert_eq!(
             load_global_config(&path).unwrap().features,
-            FeatureFlags::NONE.with(Feature::Sandboxes)
+            FeatureFlags::NONE.with(Feature::Serve)
         );
     }
 
@@ -892,6 +926,21 @@ mail_hub = \"home\"
         assert_eq!(validate_global(&path, &text), Ok(()));
         assert!(!config.link.auto_local);
         assert_eq!(config.link.mail_hub.as_deref(), Some(LINK_MAIL_HUB));
+    }
+
+    #[test]
+    fn the_removed_switches_retire_and_other_flags_stay() {
+        let (_dir, path) = write(REMOVED_FLAGS_V9);
+
+        let migrated = migrate(REMOVED_FLAGS_V9, &CONFIG_FORMAT, &test_stamp()).unwrap();
+        let text = migrated.text.unwrap();
+
+        assert_eq!(text, REMOVED_FLAGS_V9_UPGRADED);
+        assert_eq!(validate_global(&path, &text), Ok(()));
+        assert_eq!(
+            load_global_config(&path).unwrap().features,
+            FeatureFlags::NONE.with(Feature::Serve)
+        );
     }
 
     #[test]

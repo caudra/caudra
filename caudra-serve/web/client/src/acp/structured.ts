@@ -52,10 +52,7 @@ const indexOutput = z.discriminatedUnion("kind", [
     entries: z.array(z.strictObject({ name: z.string(), kind: z.enum(["directory", "file"]) })),
   }),
 ])
-const memoryOrigin = z.union([
-  z.strictObject({ kind: z.literal("file"), path: z.string() }),
-  z.strictObject({ kind: z.literal("document"), reference: z.string(), revision: z.string() }),
-])
+const memoryOrigin = z.strictObject({ kind: z.literal("file"), path: z.string() })
 const memoryNote = z.strictObject({ name: z.string(), tokens: count, tags: strings, origin: memoryOrigin, body: z.string() })
 const memoryNotice = { notices: strings.optional() }
 const memoryOutput = z.discriminatedUnion("kind", [

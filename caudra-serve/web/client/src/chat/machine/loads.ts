@@ -414,11 +414,11 @@ function reopenSession(ctx: Ctx, sessionId: string) {
   emit(ctx, { type: "AskWhereReopened", target: sessionTarget(ctx.m, sessionId), sessionId })
 }
 
-function reopenPlaced(ctx: Ctx, sessionId: string, cwd: string | null) {
+function reopenPlaced(ctx: Ctx, sessionId: string, cwd: string) {
   ctx.m.reopening = without(ctx.m.reopening, sessionId)
   const session = ctx.m.sessions[sessionId]
   if (session?.readiness !== "closed") return
-  patchSession(ctx, sessionId, { cwd: cwd ?? session.cwd, missing: false, readiness: "loading" })
+  patchSession(ctx, sessionId, { cwd, missing: false, readiness: "loading" })
   emit(ctx, { type: "RefreshSessions" })
   emit(ctx, { type: "RefreshProjects" })
   restore(ctx, sessionTarget(ctx.m, sessionId), sessionId)

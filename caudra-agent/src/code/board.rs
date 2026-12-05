@@ -26,7 +26,6 @@ use super::{
     types::{Fallback, Param, Type},
 };
 use crate::{
-    history,
     mcp::output::{McpBlock, McpOutput},
     permissions::{
         BOARD_RESOURCE, PermissionExecutorKind, PermissionResource, PermissionResourceAccess,
@@ -48,7 +47,6 @@ const UNLINK: &str = "unlink";
 const ID: &str = "id";
 const OPTIONS: &str = "options";
 const UNSAVED: &str = "board is unavailable: this session has no stored conversation";
-const REMOTE: &str = "board is unavailable in remote-workspace sessions";
 const NO_REPOSITORY: &str = "board is unavailable: cannot resolve repository";
 const BOTH_PLACEMENTS: &str = "board.move() accepts before or after, not both";
 const LANE_DESCRIPTION: &str = "Lane id or name, matched case-insensitively.";
@@ -77,7 +75,7 @@ pub static DOC: ModuleDoc = ModuleDoc {
     cues: &["kanban", "card", "ticket", "backlog", "lane"],
     namespace: BOARD_MODULE,
     summary: "`board`: this repository's kanban board; cards, tickets, lanes, backlog, card links",
-    page: "The personal board shared by this repository's worktrees. Cards and lanes belong to this repository only. Reads need no approval. Writes ask permission and are unavailable in plan or read-only mode. Remote and unsaved sessions cannot use the board. Card ids look like `card_01jcz6vq8hf3t9xw2y5kbn4m7a` and lane ids like `lane_…`. Returned keys are camelCase; timestamps are Unix milliseconds. When you finish work on a card, move it to the review lane rather than a lane flagged done, and leave done to the user unless asked.",
+    page: "The personal board shared by this repository's worktrees. Cards and lanes belong to this repository only. Reads need no approval. Writes ask permission and are unavailable in plan or read-only mode. Unsaved sessions cannot use the board. Card ids look like `card_01jcz6vq8hf3t9xw2y5kbn4m7a` and lane ids like `lane_…`. Returned keys are camelCase; timestamps are Unix milliseconds. When you finish work on a card, move it to the review lane rather than a lane flagged done, and leave done to the user unless asked.",
     members: &[
         MemberDoc {
             name: LIST,
@@ -193,7 +191,6 @@ pub static DOC: ModuleDoc = ModuleDoc {
 
 pub struct BoardModule {
     state: Option<StateDir>,
-    remote: bool,
 }
 
 impl BoardModule {
@@ -204,11 +201,6 @@ impl BoardModule {
                 .as_ref()
                 .and_then(|_| StateDir::resolve().ok())
                 .filter(|state| !state.is_ephemeral()),
-            remote: ctx
-                .workspace_session
-                .as_ref()
-                .and_then(history::remote_identity)
-                .is_some(),
         }
     }
 }
@@ -219,11 +211,7 @@ impl HostModule for BoardModule {
     }
 
     fn unavailable(&self) -> Option<String> {
-        if self.remote {
-            Some(REMOTE.to_owned())
-        } else {
-            self.state.is_none().then(|| UNSAVED.to_owned())
-        }
+        self.state.is_none().then(|| UNSAVED.to_owned())
     }
 
     fn prepare(&self, ctx: &ToolContext, call: ScriptCall) -> Prepared {
@@ -267,13 +255,10 @@ impl HostModule for BoardModule {
                     Box::pin(async move {
                         let value = smol::unblock(move || {
                             let database = SessionDatabase::open_state(&state).map_err(runtime)?;
-                            let stored = database
-                                .session_cwd(session)
+                            database
+                                .local_session_cwd(session)
                                 .map_err(runtime)?
                                 .ok_or_else(|| runtime(UNSAVED))?;
-                            if stored.remote {
-                                return Err(runtime(REMOTE));
-                            }
                             operation.execute(&database, &state, &repository, session)
                         })
                         .await
@@ -666,8 +651,8 @@ mod tests {
     use test_case::test_case;
 
     use super::{
-        BOTH_PLACEMENTS, BoardModule, CREATE, ID, LINK, LIST, MOVE, Operation, READ, REMOTE,
-        UNLINK, UNSAVED, UPDATE, repository_key, resolve_lane,
+        BOTH_PLACEMENTS, BoardModule, CREATE, ID, LINK, LIST, MOVE, Operation, READ, UNLINK,
+        UNSAVED, UPDATE, repository_key, resolve_lane,
     };
     use crate::{
         AgentMode,
@@ -736,7 +721,6 @@ mod tests {
                 self.ctx.clone(),
                 vec![Arc::new(BoardModule {
                     state: Some(self.state_dir()),
-                    remote: false,
                 })],
             )
         }
@@ -1014,18 +998,14 @@ mod tests {
         assert_eq!(error.message, UNSAVED);
     }
 
-    #[test_case(false, UNSAVED; "unsaved")]
-    #[test_case(true, REMOTE; "remote")]
-    fn unavailable_sessions(remote: bool, expected: &str) {
+    #[test]
+    fn an_unsaved_session_is_unavailable() {
         let fixture = Fixture::new(AgentMode::Build, PermissionMode::Yolo);
-        let module = BoardModule {
-            state: None,
-            remote,
-        };
-        assert_eq!(module.unavailable().as_deref(), Some(expected));
+        let module = BoardModule { state: None };
+        assert_eq!(module.unavailable().as_deref(), Some(UNSAVED));
         let gateway = Gateway::new(fixture.ctx, vec![Arc::new(module)]);
         let error = invoke(&gateway, LIST, vec![]).unwrap_err();
-        assert!(error.message.contains(expected));
+        assert!(error.message.contains(UNSAVED));
     }
 
     #[test_case((); "filter_move_and_archive")]

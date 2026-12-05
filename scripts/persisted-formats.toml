@@ -169,12 +169,6 @@ const = "SCHEMA_VERSION"
 kind = "database"
 
 [[tracked]]
-name = "remote-operation-journal"
-path = "caudra-storage/src/remote_operation_journal.rs"
-const = "SCHEMA_VERSION"
-kind = "journal"
-
-[[tracked]]
 name = "history-search-index"
 path = "caudra-storage/src/history_search.rs"
 const = "INDEX_VERSION"
@@ -224,18 +218,6 @@ const = "RECORD_VERSION"
 kind = "record"
 
 [[tracked]]
-name = "workcell-credential"
-path = "caudra-storage/src/auth.rs"
-const = "WORKCELL_CREDENTIAL_VERSION"
-kind = "record"
-
-[[tracked]]
-name = "sandbox-credential"
-path = "caudra-storage/src/sandbox_auth.rs"
-const = "CREDENTIAL_VERSION"
-kind = "record"
-
-[[tracked]]
 name = "permission-patterns"
 path = "caudra-storage/src/permission_patterns.rs"
 const = "PATTERN_SCHEMA_VERSION"
@@ -249,7 +231,7 @@ kind = "record"
 
 [[tracked]]
 name = "bash-analysis"
-path = "workcell/crates/mcp-shell/src/bash.rs"
+path = "workcell/crates/shell/src/bash.rs"
 const = "BASH_ANALYSIS_VERSION"
 kind = "record"
 
@@ -273,14 +255,8 @@ kind = "record"
 
 [[tracked]]
 name = "workspace-authority-identity"
-path = "caudra-workspace/src/identity.rs"
+path = "caudra-storage/src/workspace_binding.rs"
 const = "AUTHORITY_IDENTITY_VERSION"
-kind = "record"
-
-[[tracked]]
-name = "sandbox-store"
-path = "caudra-sandbox/src/store.rs"
-const = "STORE_VERSION"
 kind = "record"
 
 [[tracked]]
@@ -294,24 +270,6 @@ name = "pstack-stored-roles"
 path = "caudra-pstack/src/roles.rs"
 const = "STORED_ROLES_VERSION"
 kind = "record"
-
-[[tracked]]
-name = "workspace-transfer-journal"
-path = "caudra-agent/src/workspace_transfer/journal.rs"
-const = "JOURNAL_VERSION"
-kind = "journal"
-
-[[tracked]]
-name = "workspace-transfer-file-journal"
-path = "caudra-agent/src/workspace_transfer/journal.rs"
-const = "FILE_JOURNAL_VERSION"
-kind = "journal"
-
-[[tracked]]
-name = "workcell-directory-journal"
-path = "caudra-workcell/src/transfer/directory.rs"
-const = "DIRECTORY_JOURNAL_VERSION"
-kind = "journal"
 
 [[tracked]]
 name = "config"
@@ -338,27 +296,9 @@ const = "PROVIDERS_VERSION"
 kind = "config"
 
 [[tracked]]
-name = "sandbox-config"
-path = "caudra-config/src/sandbox.rs"
-const = "SANDBOX_VERSION"
-kind = "config"
-
-[[tracked]]
-name = "workcell-profile-config"
-path = "caudra-config/src/workcell.rs"
-const = "WORKCELL_PROFILE_VERSION"
-kind = "config"
-
-[[tracked]]
 name = "plugin-permissions-manifest"
 path = "caudra-lua/src/plugin_permissions.rs"
 const = "MANIFEST_VERSION"
-kind = "config"
-
-[[tracked]]
-name = "shell-permission-policy"
-path = "workcell/crates/mcp-shell/src/permission.rs"
-const = "POLICY_VERSION"
 kind = "config"
 
 [[tracked]]
@@ -541,11 +481,6 @@ reason = "Terminal version threshold"
 path = "src/cmd/permissions/discover.rs"
 const = "REPORT_VERSION"
 reason = "CLI report printed to stdout, never read back"
-
-[[exempt]]
-path = "workcell/crates/workspace-scm/src/lib.rs"
-const = "MAX_GIT_VERSION_BYTES"
-reason = "Output size limit"
 
 [[exempt]]
 path = "caudra-serve/src/terminal/screen/picture.rs"

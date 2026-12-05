@@ -2,7 +2,7 @@ use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::Connection;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
@@ -12,8 +12,8 @@ use crate::sessions::progress::{MIGRATION, MigrationEvent};
 use crate::{StateDir, StorageError, sync_parent_dir_durable};
 
 use super::{
-    ITEM, Json, Kind, PENDING_KEY, RUN, Rule, SESSION, SessionError, TASK, history, json, output,
-    path, paths, rewrite_json, rewrite_table, table,
+    ITEM, Json, Kind, PENDING_KEY, RUN, Rule, SESSION, SessionError, TASK, history, output, path,
+    paths, rewrite_json,
 };
 
 const FILE_LIMIT: u64 = 128 * 1024 * 1024;
@@ -62,19 +62,6 @@ pub(in super::super) fn finish(
     migrate_plans(connection, root)?;
     migrate_integrations(root)?;
     migrate_changes(root)?;
-    rewrite_file(&root.join("sandboxes/instances.json"), |value| {
-        paths(
-            value,
-            &[
-                ("records/*/id", Kind::Uuid(id::Sandbox::PREFIX)),
-                (
-                    "records/*/workcell_binding/sandbox_record",
-                    Kind::Uuid(id::Sandbox::PREFIX),
-                ),
-            ],
-        )
-    })?;
-    migrate_remote_journal(root)?;
     // Lease names are transient lock identities, not data. Never move or unlink a possibly
     // locked inode: the lease catalog removes inactive files, and migration excludes live leases.
     connection.execute(
@@ -361,32 +348,6 @@ fn rewrite_archive(file: &Path) -> Result<(), SessionError> {
     Ok(())
 }
 
-fn migrate_remote_journal(root: &Path) -> Result<(), SessionError> {
-    let file = root.join("recovery/remote-operations.db");
-    check_ancestors(&file)?;
-    if !file.try_exists().map_err(StorageError::from)? {
-        return Ok(());
-    }
-    let mut connection = Connection::open_with_flags(
-        file,
-        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    )?;
-    let transaction = connection.transaction()?;
-    rewrite_table(
-        &transaction,
-        &table(
-            "remote_operations",
-            &["rowid"],
-            vec![json(
-                "binding",
-                Json::Paths(&[("sandbox_record", Kind::Uuid(id::Sandbox::PREFIX))]),
-            )],
-        ),
-    )?;
-    transaction.commit()?;
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -427,9 +388,6 @@ mod tests {
             json!({"holder":old,"client":{"session_id":old,"at":old},"text":old}).to_string(),
         )
         .unwrap();
-        let sandboxes = temporary.path().join("sandboxes");
-        fs::create_dir_all(&sandboxes).unwrap();
-        fs::write(sandboxes.join("instances.json"), json!({"records":[{"id":old,"workcell_binding":{"sandbox_record":old,"workspace":old}}]}).to_string()).unwrap();
         let viewed = temporary.path().join("integrations/viewed");
         fs::create_dir_all(&viewed).unwrap();
         fs::write(viewed.join(format!("{old}.json")), CONTENT).unwrap();
@@ -451,22 +409,6 @@ mod tests {
             "{KEPT}"
         );
         assert_eq!(value["text"], old, "{KEPT}");
-        let value: Value =
-            serde_json::from_slice(&fs::read(sandboxes.join("instances.json")).unwrap()).unwrap();
-        assert_eq!(
-            value["records"][0]["id"],
-            canonical(id::Sandbox::PREFIX, &old).unwrap(),
-            "{KEPT}"
-        );
-        assert_eq!(
-            value["records"][0]["workcell_binding"]["sandbox_record"],
-            canonical(id::Sandbox::PREFIX, &old).unwrap(),
-            "{KEPT}"
-        );
-        assert_eq!(
-            value["records"][0]["workcell_binding"]["workspace"], old,
-            "{KEPT}"
-        );
         assert_eq!(
             fs::read_to_string(viewed.join(format!(
                 "{}.json",

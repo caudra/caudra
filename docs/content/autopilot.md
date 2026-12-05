@@ -201,7 +201,7 @@ Autopilot is delegated consent. It approves calls you did not see. Read these li
 - It approves nothing while content screening has tightened the session. That needs an active [decision endpoint](/docs/providers/#decision-endpoints) and [`content_screening`](/docs/configuration/#decisions-features) turned on. Without them, autopilot still runs, and the [engage notice](#before-you-leave-it-alone) says so.
 - It decides permission prompts without tool results, so injected text never reaches it directly. A determined injection can still shape the assistant's own requests.
 - It never adds a rule, so an approval does not outlive the call.
-- It is not a security boundary. Use [sandboxes](/docs/sandboxes/), [stored rules](/docs/permissions/#stored-rules), and read-only modes for what must never happen.
+- It is not a security boundary. Use OS isolation, [stored rules](/docs/permissions/#stored-rules), and read-only modes for what must never happen.
 
 ## Headless and CI
 

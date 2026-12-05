@@ -17,8 +17,8 @@ use crate::fs::watch::HostWatch;
 use crate::menu::{Action as MenuAction, Menu, RowOffer};
 use crate::scm::MIN_SECTION_ROWS;
 use crate::{
-    Drag, Focus, InputKind, OpenPurpose, SECTION_STEP, SectionLayout, Stack, Workbench,
-    WorkbenchAction, keys, view,
+    Drag, Focus, InputKind, SECTION_STEP, SectionLayout, Stack, Workbench, WorkbenchAction, keys,
+    view,
 };
 
 const PROJECT_TITLE: &str = "PROJECT";
@@ -287,14 +287,13 @@ impl Workbench {
     pub fn open_host_file(&mut self, path: &Path, label: Option<TabLabel>, preview: bool) {
         self.open_local(path, preview);
         if let Some(label) = label {
-            self.editor
-                .label(&WorkbenchPath::Local(path.to_path_buf()), label);
+            self.editor.label(&WorkbenchPath(path.to_path_buf()), label);
         }
     }
 
     /// Asks for a folder of this machine to list under the project.
     pub(crate) fn ask_for_folder(&mut self) {
-        self.ask_for_name(InputKind::AddFolder, WorkbenchPath::Local(PathBuf::new()));
+        self.ask_for_name(InputKind::AddFolder, WorkbenchPath(PathBuf::new()));
     }
 
     /// Lists the folder `typed` names in a section of its own, opened to show
@@ -302,7 +301,7 @@ impl Workbench {
     /// project, under one of Caudra's folders, or as a folder added before.
     pub(crate) fn add_folder(&mut self, typed: &str) -> Result<(), OpsError> {
         let folder = ops::folder(typed)?;
-        let path = WorkbenchPath::Local(folder.clone());
+        let path = WorkbenchPath(folder.clone());
         let added = self.listing_section(&path).is_none();
         if added {
             let mut roots = self.explorer.folder_roots();
@@ -483,19 +482,14 @@ impl Workbench {
     /// Opens a row's file. One of Caudra's own goes to the host instead,
     /// which knows a plan from a policy file and opens each as what it is.
     pub(crate) fn open_row(&mut self, path: &WorkbenchPath, preview: bool) -> WorkbenchAction {
-        if let Some(local) = path.local()
-            && self.explorer.caudra.contains(path)
-        {
+        let WorkbenchPath(local) = path;
+        if self.explorer.caudra.contains(path) {
             return WorkbenchAction::OpenHostFile {
-                path: local.to_path_buf(),
+                path: local.clone(),
                 preview,
             };
         }
-        match (path, preview) {
-            (WorkbenchPath::Local(local), _) => self.open_local(local, preview),
-            (_, true) => self.open_workbench_path(path, OpenPurpose::Preview),
-            (_, false) => self.open_workbench_path(path, OpenPurpose::Open),
-        }
+        self.open_local(local, preview);
         WorkbenchAction::Consumed
     }
 
@@ -632,8 +626,7 @@ impl Workbench {
     /// A row a store owns offers nothing that would rename its files behind
     /// its back, and a mount's own row cannot be renamed or deleted, since
     /// what it names is the host's choice, or the reader's for a folder they
-    /// added, which they take out again instead. A file of this machine is
-    /// never mentioned in a workspace session, whose agent could not read it.
+    /// added, which they take out again instead.
     fn row_menu(&self, section: ExplorerSection, at: (u16, u16)) -> Option<Menu> {
         let tree = self.section_tree(section);
         let row = tree.selected()?;
@@ -642,7 +635,6 @@ impl Workbench {
         let offer = RowOffer {
             create: !managed,
             mutate: !managed && !mount,
-            mention: !self.is_host_file(&row.path),
             remove: mount && section == ExplorerSection::Folders,
         };
         Some(Menu::for_row(row, at, &offer))
@@ -723,12 +715,10 @@ impl Workbench {
             .tabs()
             .iter()
             .filter(|tab| tab.is_file())
-            .filter_map(|tab| tab.path.local())
+            .map(|tab| tab.path.as_path())
             .filter(|path| {
                 path.is_absolute()
-                    && (self.remote_backend.is_some()
-                        || self.root.as_os_str().is_empty()
-                        || !path.starts_with(&self.root))
+                    && (self.root.as_os_str().is_empty() || !path.starts_with(&self.root))
             })
             .filter_map(Path::parent);
         self.explorer
@@ -754,8 +744,7 @@ mod tests {
     use crate::fs::tree::HostMount;
     use crate::menu::{Action as MenuAction, Item as MenuItem};
     use crate::tests::{
-        assert_still_bound, bound_beside_host, click, drag, key, paint, press, project, release,
-        rewrite, row_body, tick_until, wheel,
+        click, drag, key, paint, press, project, release, rewrite, row_body, tick_until, wheel,
     };
     use crate::{
         Focus, InputKind, Layout, SCROLL_LINES, SectionLayout, SectionRect, Workbench,
@@ -834,7 +823,7 @@ mod tests {
     }
 
     fn host_path(host: &TempDir, relative: &str) -> WorkbenchPath {
-        WorkbenchPath::Local(host.path().join(relative))
+        WorkbenchPath(host.path().join(relative))
     }
 
     fn rects(workbench: &Workbench, section: ExplorerSection) -> SectionRect {
@@ -1042,7 +1031,7 @@ mod tests {
         workbench.focus = Focus::Sidebar;
         workbench.tree.select_last();
         let config = host_path(&host, CONFIG_DIR);
-        let last = WorkbenchPath::Local(dir.path().join(LAST_PROJECT_FILE));
+        let last = WorkbenchPath(dir.path().join(LAST_PROJECT_FILE));
         let steps: [(KeyCode, (ExplorerSection, bool), Option<&WorkbenchPath>); 5] = [
             (KeyCode::Down, (ExplorerSection::Caudra, true), None),
             (KeyCode::Down, (ExplorerSection::Caudra, true), None),
@@ -1091,7 +1080,7 @@ mod tests {
         assert_eq!(
             action,
             WorkbenchAction::OpenHostFile {
-                path: file.local().expect("a local path").to_path_buf(),
+                path: file.0.clone(),
                 preview,
             },
             "{NOT_HANDED_OVER}"
@@ -1111,7 +1100,7 @@ mod tests {
         assert_eq!(
             action,
             WorkbenchAction::OpenHostFile {
-                path: file.local().expect("a local path").to_path_buf(),
+                path: file.0.clone(),
                 preview: false,
             },
             "{NOT_HANDED_OVER}"
@@ -1245,40 +1234,6 @@ mod tests {
     }
 
     #[test]
-    fn a_caudra_row_in_a_workspace_session_is_read_here_and_never_mentioned() {
-        let (mut workbench, _control, host, file) = bound_beside_host();
-        workbench.set_caudra_mounts(vec![HostMount {
-            label: CONFIG.to_owned(),
-            root: host.path().to_path_buf(),
-            managed: false,
-        }]);
-        let path = WorkbenchPath::Local(file.clone());
-        workbench.reveal_in_explorer(&path, true);
-        paint(&mut workbench, WIDTH, HEIGHT);
-
-        workbench.explorer_menu();
-        let items = workbench.menu.take().expect(WRONG_OFFER).items().to_vec();
-
-        assert!(
-            !items.contains(&MenuItem::Action(MenuAction::SendToComposer)),
-            "{WRONG_OFFER}"
-        );
-        assert!(
-            items.contains(&MenuItem::Action(MenuAction::Rename)),
-            "{WRONG_OFFER}"
-        );
-        assert_eq!(
-            workbench.open_selected(),
-            WorkbenchAction::OpenHostFile {
-                path: file,
-                preview: false,
-            },
-            "{NOT_HANDED_OVER}"
-        );
-        assert_still_bound(&workbench);
-    }
-
-    #[test]
     fn a_typed_folder_stands_in_a_section_of_its_own() {
         let (_dir, _host, root, workbench) = added_project();
 
@@ -1299,10 +1254,7 @@ mod tests {
         );
         assert_eq!(
             (cursor(&workbench), workbench.explorer_selection()),
-            (
-                (ExplorerSection::Folders, false),
-                Some(WorkbenchPath::Local(root))
-            ),
+            ((ExplorerSection::Folders, false), Some(WorkbenchPath(root))),
             "{NOT_ADDED}"
         );
     }
@@ -1329,7 +1281,7 @@ mod tests {
         assert_eq!(workbench.explorer.folder_roots(), before, "{ADDED_TWICE}");
         assert_eq!(
             (cursor(&workbench), workbench.explorer_selection()),
-            ((listed, false), Some(WorkbenchPath::Local(typed))),
+            ((listed, false), Some(WorkbenchPath(typed))),
             "{ADDED_TWICE}"
         );
     }
@@ -1361,7 +1313,7 @@ mod tests {
     ) {
         let (_dir, _host, root, mut workbench) = added_project();
         let row = inside.map_or_else(|| root.clone(), |name| root.join(name));
-        workbench.reveal_in_explorer(&WorkbenchPath::Local(row), true);
+        workbench.reveal_in_explorer(&WorkbenchPath(row), true);
 
         workbench.explorer_menu();
 
@@ -1386,7 +1338,7 @@ mod tests {
         let note = root.join(NOTE);
         workbench.open_host_file(&note, None, false);
 
-        workbench.run_on_row(MenuAction::RemoveFolder, WorkbenchPath::Local(root));
+        workbench.run_on_row(MenuAction::RemoveFolder, WorkbenchPath(root));
         paint(&mut workbench, WIDTH, HEIGHT);
 
         assert!(
@@ -1407,7 +1359,7 @@ mod tests {
         assert!(note.is_file(), "{NOT_REMOVED}");
         assert_eq!(
             workbench.editor.active().map(|tab| tab.path.clone()),
-            Some(WorkbenchPath::Local(note)),
+            Some(WorkbenchPath(note)),
             "{NOT_REMOVED}"
         );
     }
@@ -1462,33 +1414,5 @@ mod tests {
             [ADDED_DIR],
             "{FOLDERS_LOST}"
         );
-    }
-
-    #[test]
-    fn a_folder_added_in_a_workspace_session_is_read_here_and_never_mentioned() {
-        let (mut workbench, _control, host, file) = bound_beside_host();
-        add_folder(&mut workbench, host.path());
-        let path = WorkbenchPath::Local(canonical(&file));
-        workbench.reveal_in_explorer(&path, true);
-        paint(&mut workbench, WIDTH, HEIGHT);
-
-        workbench.explorer_menu();
-        let items = workbench.menu.take().expect(WRONG_OFFER).items().to_vec();
-
-        assert!(
-            !items.contains(&MenuItem::Action(MenuAction::SendToComposer)),
-            "{WRONG_OFFER}"
-        );
-        assert_eq!(
-            workbench.open_selected(),
-            WorkbenchAction::Consumed,
-            "{NOT_ADDED}"
-        );
-        assert_eq!(
-            workbench.editor.active().map(|tab| tab.path.clone()),
-            Some(path),
-            "{NOT_ADDED}"
-        );
-        assert_still_bound(&workbench);
     }
 }

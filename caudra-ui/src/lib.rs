@@ -30,7 +30,6 @@ mod pointer;
 mod provenance;
 mod render_worker;
 pub mod repaint;
-pub mod sandbox;
 mod selection;
 pub mod splash;
 mod theme;
@@ -68,13 +67,11 @@ use caudra_providers::{
 };
 use caudra_storage::StateDir;
 use caudra_storage::id::{ItemId, SessionId, SessionRef};
-use caudra_storage::local_documents::LocalDocumentStore;
 use caudra_storage::sessions::{
     HistoryReadLimits, HistoryReadReport, SessionCursor, SessionLease, SessionRelocation,
     StoredMode,
 };
 use caudra_storage::version::UpdateChannel;
-use caudra_workspace::WorkspaceSession;
 use color_eyre::Result;
 use color_eyre::eyre::Context;
 use flume::Receiver;
@@ -93,14 +90,12 @@ pub type AppSession = caudra_agent::StoredSession;
 pub struct PermissionAuthorityBinding {
     pub provider: Arc<dyn PermissionAuthorityProvider>,
     pub tool_filter: ToolFilter,
-    pub available: bool,
     pub registry_revision: u64,
 }
 
 #[derive(Clone)]
 pub struct PermissionAuthoritySession {
     pub id: SessionRef,
-    pub local_documents: Option<Arc<LocalDocumentStore>>,
     pub plan: Option<PlanTarget>,
 }
 
@@ -109,7 +104,6 @@ pub type PermissionAuthorityFactory = Arc<
             PathBuf,
             AgentMode,
             Model,
-            Option<WorkspaceSession>,
             ProfileToolPolicy,
             PermissionAuthoritySession,
         ) -> Result<PermissionAuthorityBinding, PermissionEditError>
@@ -364,15 +358,6 @@ pub enum RunOutcome {
         focused: usize,
         request: WorktreeRequest,
     },
-    Sandbox {
-        tabs: Vec<SessionTab>,
-        attachment: sandbox::SandboxAttachment,
-    },
-    SandboxControl {
-        tabs: Vec<SessionTab>,
-        focused: usize,
-        control: sandbox::SandboxControl,
-    },
 }
 
 /// Paints the themed, empty screen the loading card sits on before the event
@@ -474,19 +459,6 @@ fn finish_run(report: ShutdownReport, default_mode: StoredMode) -> RunOutcome {
             };
         }
         None => {}
-    }
-    if let Some(attachment) = report.sandbox {
-        return RunOutcome::Sandbox {
-            tabs: report.tabs,
-            attachment,
-        };
-    }
-    if let Some(control) = report.sandbox_control {
-        return RunOutcome::SandboxControl {
-            tabs: report.tabs,
-            focused: report.focused,
-            control,
-        };
     }
     match report.exit {
         components::ExitRequest::Reload => RunOutcome::Reload {

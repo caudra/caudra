@@ -391,38 +391,10 @@ const THINKING_LEVEL: &[Arg] = &[Arg::value(
     Some(Source::ThinkingLevels),
 )];
 
-const OPERATION_ID: &[Arg] = &[
-    Arg::value("operation-id", "An operation from /remote pending", None).required(),
-    Arg::words(
-        "confirm",
-        "The operation may already have had effects",
-        ACCEPT_EFFECTS,
-    )
-    .required(),
-];
 const MOVE_NOW: &[Choice] = &[Choice::new(
     words::NOW_ARG,
     "Cancel the running turn and background tasks instead of waiting for them",
 )];
-const ACCEPT_EFFECTS: &[Choice] = &[Choice::new(
-    "--accept-possible-effects",
-    "Clear it without cancelling, undoing, or resending it",
-)];
-const REMOTE_SUBS: &[Subcommand] = &[
-    Subcommand::new("status", "Show the remote workspace", LEAF),
-    Subcommand::new("pending", "List operations waiting on the remote", LEAF),
-    Subcommand::new("reconnect", "Connect to the remote again", LEAF),
-    Subcommand::new(
-        "reconcile",
-        "Settle pending operations with the remote",
-        LEAF,
-    ),
-    Subcommand::new(
-        "acknowledge",
-        "Clear an operation from the pending report",
-        Node::args(OPERATION_ID),
-    ),
-];
 
 const GUIDANCE_TEXT: &[Arg] = &[Arg::text(
     "text",
@@ -456,19 +428,6 @@ const LINK_SUBS: &[Subcommand] = &[
     Subcommand::new("public", "Share this tab with linked hubs", LEAF),
     Subcommand::new("pause", "Refuse remote changes until resumed", LEAF),
     Subcommand::new("resume", "Allow remote changes again", LEAF),
-];
-
-const SANDBOX_SUBS: &[Subcommand] = &[
-    Subcommand::new(words::INSTANCES_ARG, "Live sandboxes", LEAF).aliases(&[words::STATUS_ARG]),
-    Subcommand::new(words::PROFILES_ARG, "Sandbox profiles", LEAF),
-    Subcommand::new(words::IMAGES_ARG, "Sandbox images", LEAF),
-    Subcommand::new(words::PROVIDERS_ARG, "Sandbox providers and Doctor", LEAF)
-        .aliases(&[words::DOCTOR_ARG]),
-    Subcommand::new(
-        words::RECONCILE_NETWORK_ARG,
-        "Inspect durable outcomes, then reconcile saved networks",
-        LEAF,
-    ),
 ];
 
 /// What the `/btw` composer runs. Custom commands join these, since their
@@ -741,18 +700,5 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
         "Open the file explorer, editor and source control view",
         LEAF,
     ),
-    BuiltinCommand::new(
-        "/remote",
-        "Remote status, pending operations, reconnect, reconcile or explicit acknowledgement",
-        Node::with(REMOTE_SUBS, &[]),
-    )
-    .main_only()
-    .requires(&[Feature::RemoteWorkcell, Feature::Sandboxes]),
-    BuiltinCommand::new(
-        "/sandbox",
-        "Manage live sandboxes, profiles, images and providers; explicit reviewed actions, Doctor and recovery",
-        Node::with(SANDBOX_SUBS, &[]),
-    )
-    .requires(&[Feature::Sandboxes]),
     BuiltinCommand::new("/pair-phone", "Show a QR code to sign the mobile app in", LEAF),
 ];

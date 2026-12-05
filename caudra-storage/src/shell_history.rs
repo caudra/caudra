@@ -101,9 +101,6 @@ pub struct ShellExecutionRecord {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub command_truncated: bool,
     pub workdir: String,
-    /// `None` when the location was never recorded, as for background jobs.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub remote: Option<bool>,
     /// `None` until the command's own timeout is resolved.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u64>,
@@ -375,7 +372,6 @@ mod tests {
             command: COMMAND.into(),
             command_truncated: false,
             workdir: ".".into(),
-            remote: Some(false),
             timeout_ms: Some(120_000),
             created_at_ms: 1_000 + index,
             finished_at_ms: (!state.is_active()).then_some(2_000 + index),

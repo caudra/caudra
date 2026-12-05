@@ -182,7 +182,7 @@ A snippet written in Python does not run. The model reads one line on how to wri
 
 ## Where snippets run
 
-Snippets always run on this machine, even when the session's other tools run on a [remote Workcell](/docs/remote-workspaces/). Your MCP servers and your stored history are both here.
+Snippets always run on this machine, where your MCP servers and your stored history are.
 
 > **Note**
 >
@@ -237,9 +237,9 @@ Each hit has `ref`, `session`, `title`, `project`, `when`, `kind`, `tool`, `agen
 | `scope` | Searches |
 |---|---|
 | `"session"` | This conversation, with its compacted parts and subagents |
-| `"project"` | Every session of this project: its main checkout and its linked worktrees, or the remote workspace of a remote session |
+| `"project"` | Every session of this project: its main checkout and its linked worktrees |
 | `"all"` | Every stored session on this machine |
-| A path | The project at that path, with its checkout and linked worktrees. A relative path starts at the current project directory. A remote session needs an absolute path |
+| A path | The project at that path, with its checkout and linked worktrees. A relative path starts at the current project directory |
 
 A conversation that was forked appears in both sessions. Search keeps each item once, from the session updated most recently.
 
@@ -282,7 +282,7 @@ The card's row summarises what happened, such as `reranked 64 keyword matches, k
 
 ### Privacy and permissions
 
-The current project's history needs no approval: its checkout and linked worktrees, or the remote workspace of a remote session. `/cd` moves the current project with it. Another project and `scope: "all"` ask first, and so does a `read()` of an item from another project. The prompt shows the call as the snippet made it, such as `history.read("…", { limit: 5000 })`, and what it reads: which session, or which project's history it searches. Choices 2 and 3 remember reading that project's history, or the history of all projects, rather than the one call. [Session history](/docs/permissions/#session-history) lists the rules.
+The current project's history needs no approval: its checkout and linked worktrees. `/cd` moves the current project with it. Another project and `scope: "all"` ask first, and so does a `read()` of an item from another project. The prompt shows the call as the snippet made it, such as `history.read("…", { limit: 5000 })`, and what it reads: which session, or which project's history it searches. Choices 2 and 3 remember reading that project's history, or the history of all projects, rather than the one call. [Session history](/docs/permissions/#session-history) lists the rules.
 
 History calls only read, so they work in [plan mode](/docs/permissions/#plan-mode) and in [read-only agents](/docs/permissions/#read-only-agents). Where no one can answer a prompt, a read of another project's history is denied unless a rule allows it. A session that is not saved, such as an `--ephemeral` one, has no history to search, and every call throws an `Error`.
 
@@ -360,7 +360,7 @@ These built-in tools are not offered to the model on their own. The model calls 
 | `await messaging.work()`, `messaging.<action>_work(work, ...)` | `work_assignment` |
 | `await messaging.commission(target, text, { key, deadline, wait })`, `messaging.<action>_commission(commission, ...)` | `commission` |
 
-A module call runs its tool exactly as a direct call did. The tool keeps its permission rules, its [tool group](/docs/system-prompts/#tool-groups), plan mode and read-only checks, change records, [usage](/docs/context/#inspect-the-active-window) under its own name, and its card. `host.environment()` describes the machine the session's commands run on, a [remote Workcell](/docs/remote-workspaces/) included. The snippet receives an object: the saved `path` of an image, the host's facts and commands, the automation runtime's records, or the peer tools' answers.
+A module call runs its tool exactly as a direct call did. The tool keeps its permission rules, its [tool group](/docs/system-prompts/#tool-groups), plan mode and read-only checks, change records, [usage](/docs/context/#inspect-the-active-window) under its own name, and its card. `host.environment()` describes the machine the session's commands run on. The snippet receives an object: the saved `path` of an image, the host's facts and commands, the automation runtime's records, or the peer tools' answers.
 
 A direct call of one of these tools, on its own or inside `batch`, fails with the module call to use instead.
 
@@ -425,7 +425,7 @@ return checked.code === 0 ? "plan passes" : checked.stdout;
 
 `pstack.watch_pr("--help")`, `pstack.orch("--help")`, and `pstack.statechart("--help")` list every option. A long-running call shows its latest line on the card. A run that reaches its `timeoutSec` stops its calls too, so a `watch_pr` still polling ends with it. To watch a pull request without holding the turn, arm the `pstack-watch-pr` [automation](/docs/automations/) that `pstack/poteto-mode/playbooks/babysit.md` describes.
 
-The scripts run on this machine. In a [remote workspace](/docs/remote-workspaces/) the calls throw an `Error`, and the agent follows the skill's steps with `shell` instead.
+The scripts run on this machine.
 
 The commands a script runs, such as `git` and `gh`, get the same environment as [shell commands](/docs/cli/#shell-host-configuration): a fixed set of variables plus what `/env` or `[agent.shell_env]` forwards, with Git's and the GitHub CLI's prompts turned off and the [proxy](/docs/cli/#network-proxies) Caudra's own requests use. `GH_TOKEN`, `GITHUB_TOKEN`, and the variables a keyring needs, such as `DBUS_SESSION_BUS_ADDRESS`, are not among them, so when `gh` keeps its login in a keyring or a token variable, forward those with `/env` or `[agent.shell_env] pass`. A call whose `gh` could not sign in says so at the end of its `stderr`. A login `gh auth login` saved to its config file works as it is. `ORCH_STORE` and `ORCH_REPO` are read from Caudra's own environment, never from the project's `.env`.
 

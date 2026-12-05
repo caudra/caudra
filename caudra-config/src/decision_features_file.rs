@@ -82,11 +82,11 @@ mod tests {
     use crate::own_writes;
 
     const FEATURE: &str = "memory_search";
-    const COMMENTED: &str = "# my settings\nversion = 9\n[decisions.features]\n# keep this\nmemory_search = \"off\" # trailing\nhistory_search = \"enforce\"\n";
+    const COMMENTED: &str = "# my settings\nversion = 11\n[decisions.features]\n# keep this\nmemory_search = \"off\" # trailing\nhistory_search = \"enforce\"\n";
     const INLINE: &str =
-        "version = 9\n[decisions]\nlog = true\nfeatures = { history_search = \"enforce\" }\n";
-    const DOTTED: &str = "version = 9\ndecisions.features.history_search = \"enforce\"\n";
-    const SCALAR_FEATURES: &str = "version = 9\n[decisions]\nfeatures = 1\n";
+        "version = 11\n[decisions]\nlog = true\nfeatures = { history_search = \"enforce\" }\n";
+    const DOTTED: &str = "version = 11\ndecisions.features.history_search = \"enforce\"\n";
+    const SCALAR_FEATURES: &str = "version = 11\n[decisions]\nfeatures = 1\n";
 
     fn written(contents: Option<&str>) -> (TempDir, PathBuf) {
         let dir = TempDir::new().unwrap();

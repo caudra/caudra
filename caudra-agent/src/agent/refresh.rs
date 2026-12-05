@@ -14,7 +14,6 @@ use crate::mcp::code::catalog;
 use crate::memory::global::GlobalStore;
 use crate::memory::store::MemoryStore;
 use crate::prompt;
-use crate::remote_project_context::RemoteProjectContext;
 use crate::template::Vars;
 use crate::tools::native::plan::PlanTarget;
 use crate::tools::{CODE_TOOL_NAME, ToolFilter};
@@ -39,7 +38,6 @@ pub struct RefreshedContext {
     pub tools: Value,
     pub tool_filter: ToolFilter,
     pub loaded_instructions: LoadedInstructions,
-    pub remote_project_context: Option<Arc<RemoteProjectContext>>,
     pub task_environment: Vars,
     pub memory_store: Option<Arc<MemoryStore>>,
     pub recall_collections: Vec<GlobalStore>,

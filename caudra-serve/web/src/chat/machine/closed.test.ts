@@ -33,8 +33,8 @@ function closed(): ChatStep[] {
   ]
 }
 
-/** Answers where the server moved `SESSION` with `cwd`, null for where the page has it. */
-function placed(cwd: string | null): ChatStep {
+/** Answers where the server moved `SESSION` with `cwd`. */
+function placed(cwd: string): ChatStep {
   return effects.resolve("AskWhereReopened", () => ({ type: "ReopenPlaced", sessionId: SESSION, cwd }))
 }
 
@@ -105,14 +105,3 @@ test("a closed session the server cannot place says why, stays closed, and reope
   )
 })
 
-test("Reopen loads a closed session in a remote workspace where the page has it", () => {
-  chatStory(
-    given(),
-    ...closed(),
-    reopened,
-    placed(null),
-    effects.ignore("RefreshSessions", "RefreshProjects"),
-    effects.expectExact([expect.objectContaining({ type: "Load", sessionId: SESSION, cwd: WORKTREE })]),
-    model((current) => expect(current.sessions[SESSION]!.cwd).toBe(WORKTREE))
-  )
-})

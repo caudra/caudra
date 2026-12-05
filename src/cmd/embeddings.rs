@@ -45,7 +45,7 @@ struct Entry {
 }
 
 pub(super) fn run(action: EmbeddingAction, cli: &Cli) -> Result<()> {
-    if cli.workcell.is_set() || cli.ephemeral {
+    if cli.ephemeral {
         bail!("embedding commands require local persistent storage");
     }
     let storage = StateDir::resolve().context("resolve state directory")?;

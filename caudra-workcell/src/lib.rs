@@ -10,14 +10,9 @@ pub mod editor_adapter;
 mod native_redirect;
 mod pattern_analysis;
 mod read_only_shell;
-mod remote;
 mod shell_environment;
 mod shell_glob;
 mod shell_record_scope;
-mod transfer;
-mod transfer_authorization;
-mod transfer_inventory;
-mod transfer_session;
 mod websearch;
 
 pub use automation_http::{AutomationHttpClient, automation_http_client};
@@ -31,33 +26,18 @@ pub use pattern_analysis::{
     PatternOmissionReason, PatternSourceObligation, PatternSourceObligations,
     analyze_pattern_calls,
 };
-pub use remote::{
-    NamedBearerCredential, PendingRemoteOperation, RemoteConnectionStatus, RemoteEvent,
-    RemotePreparedToolCall, RemoteToolResultEnvelope, RemoteWorkcellClient, RemoteWorkcellError,
-};
-use remote::{RemoteToolExecutionError, STALE_RESOURCE_CODE};
-pub use shell_environment::{GuestShellEnvironment, ShellEnvironmentTarget};
 use shell_environment::{forwarded_summary, local_shell_environment};
-pub use transfer::LocalTransferPublisher;
-pub use transfer_authorization::NativeTransferAuthorization;
-pub use transfer_inventory::{
-    ReviewedTransferHost, RootedTransferInventory, reviewed_workspace_transfer,
-};
-pub use transfer_session::{
-    TransferReport, TransferSession, TransferSessionHost, TransferValidity,
-};
 pub use websearch::{BackendStatus, SettingSource, WebsearchControl, WebsearchReport};
-pub use workcell::host_contract;
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write;
 use std::future::Future;
 use std::mem;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use caudra_agent::code::pdf::engine::IsolatedPdfExtractor;
 use caudra_agent::decisions::{
@@ -70,17 +50,17 @@ use caudra_agent::permissions::pattern_recognition::ObservationProvenance;
 use caudra_agent::permissions::{
     COMMAND_OBSERVATION_BINDING_ATTRIBUTE, CONFINED_READ_ATTRIBUTE, CONFINED_READ_VALUE,
     OPACITY_ATTRIBUTE, PermissionAuthorityProfile, PermissionResource, PermissionResourceAccess,
-    PermissionResourceKind, PermissionRisk, ReadRoots, RemotePermissionIdentity, ShellOpacity,
+    PermissionResourceKind, PermissionRisk, ReadRoots, ShellOpacity,
     filesystem_permission_resource, prepared_command_binding, shell_permission_scope,
 };
 use caudra_agent::secrets::redact::Redactor;
 use caudra_agent::tools::native::browser;
 use caudra_agent::tools::{
     BoxFuture, DEADLINE_EXCEEDED, DescriptionContext, ExecFuture, HeaderFuture, HeaderResult,
-    LockKey, PYTHON_EXECUTION_TOOL_NAME, ParseError, PartialOutputFilter, PermissionIntent,
+    PYTHON_EXECUTION_TOOL_NAME, ParseError, PartialOutputFilter, PermissionIntent,
     PermissionScopes, PlanModeAccess, RegistryError, SHELL_TOOL_NAME, Tool, ToolAudience,
     ToolContext, ToolEffect, ToolError, ToolExecResult, ToolFailure, ToolInvocation, ToolLive,
-    ToolRegistry, ToolSource, expand_tilde, humanize_duration, output_so_far, stale_read_message,
+    ToolRegistry, ToolSource, expand_tilde, humanize_duration, output_so_far,
 };
 use caudra_agent::{
     AgentEvent, DocumentSource, EnvironmentCommand, EnvironmentFact, GrepFileEntry, GrepMatchGroup,
@@ -88,9 +68,8 @@ use caudra_agent::{
     IndexDirectoryEntryKind as AgentIndexDirectoryEntryKind, IndexLine as AgentIndexLine,
     IndexLineSemantic as AgentIndexLineSemantic, IndexOutput as AgentIndexOutput,
     IndexSourceRange as AgentIndexSourceRange, PDF_DATA_URL_PREFIX, PatchedFile, SearchCap,
-    SharedBuf, ShellFilterInfo as AgentShellFilterInfo, ShellOutput as AgentShellOutput,
-    SnapshotLine, SourceCodeGraphRow, TextOutput, TokenScale, ToolInput, ToolOutput, counted,
-    tally,
+    ShellFilterInfo as AgentShellFilterInfo, ShellOutput as AgentShellOutput, SnapshotLine,
+    SourceCodeGraphRow, TextOutput, TokenScale, ToolInput, ToolOutput, counted, tally,
 };
 use caudra_config::{
     CODE_INTEL_TOOL_NAME, ShellNativeRedirect, WebConfig, WebNetwork, WebUserAgent,
@@ -100,11 +79,7 @@ use caudra_storage::StateDir;
 use caudra_storage::permission_state::{
     BROWSE_DIRECT, BROWSE_RECURSION_ATTRIBUTE, BROWSE_RECURSIVE,
 };
-use caudra_workspace::{
-    OperationError, OperationProgressKind, OperationState, OperationStatus, PreparedToolCall,
-    RecordScope, RecordedPath, ToolPrepareRequest, UNREVEALED_ROOT, WorkspaceChangeService,
-    WorkspaceError,
-};
+use caudra_workspace::{RecordScope, WorkspaceChangeService};
 use futures_lite::future;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -113,7 +88,7 @@ use tokio::runtime::{Builder, Runtime};
 use tokio_util::sync::CancellationToken;
 use url::Url;
 use workcell::ExecutionEnvironment;
-use workcell::code::CodeInput;
+use workcell::ToolSpec;
 use workcell::environment::{
     ExecutionEnvironmentError, ExecutionEnvironmentResult, ToolGroupDisclosure,
 };
@@ -126,17 +101,16 @@ use workcell::files::{
     PreparedFileRead, limit_clamped_notice,
 };
 use workcell::output_filter::RowRenderer;
-use workcell::shell::bash::{BashCommandContexts, BashProgram};
 use workcell::shell::{
-    MAX_TIMEOUT_MS as SHELL_MAX_TIMEOUT_MS, PreparedShell, ShellExecution,
-    ShellFilterInfo as WorkcellShellFilterInfo, ShellInput, ShellOutput as WorkcellShellOutput,
-    ShellPreparationError, ShellProgressChunk, ShellProgressSink, ShellStream, ShellToolGroup,
+    PreparedShell, ShellExecution, ShellFilterInfo as WorkcellShellFilterInfo, ShellInput,
+    ShellOutput as WorkcellShellOutput, ShellPreparationError, ShellProgressChunk,
+    ShellProgressSink, ShellStream, ShellToolGroup,
 };
 use workcell::source_code_graph::{
-    Direction, GraphProgress, GraphProgressSink, ModelText as SourceCodeGraphModelText,
-    RankedSymbol, SelectorRefusal, Shrinkable, SourceCodeContextInput, SourceCodeContextOutput,
+    GraphProgress, GraphProgressSink, ModelText as SourceCodeGraphModelText, RankedSymbol,
+    SelectorRefusal, Shrinkable, SourceCodeContextInput, SourceCodeContextOutput,
     SourceCodeGraphError, SourceCodeGraphLimits, SourceCodeGraphToolGroup, SourceCodeRefsInput,
-    SourceCodeRefsOutput, crawl_filesystem_limits, fit, site_label,
+    SourceCodeRefsOutput, crawl_filesystem_limits, fit,
 };
 use workcell::web::{
     PreparedWebfetch, PreparedWebsearch, PrivateAllowlist, PrivateHost, PrivateNetwork,
@@ -145,7 +119,6 @@ use workcell::web::{
     WebfetchInput, WebfetchOutput, WebsearchExecutionConfiguration, WebsearchInput,
     WebsearchOutput,
 };
-use workcell::{OwnedToolSpec, ToolSpec};
 
 pub const OWNER: &str = "workcell";
 /// Shared with the tests so a wording change cannot silently pass an assertion.
@@ -189,6 +162,8 @@ const ANNOTATION_SEPARATOR: &str = " \u{b7} ";
 const REFS_DECLINED: &str = "same-name calls declined";
 const SHELL_CANCELLED: &str = "Shell execution cancelled";
 const MILLIS_PER_SEC: u64 = 1000;
+const PYTHON_EXECUTION_DEFAULT_TIMEOUT_SECS: u64 = 5;
+const PYTHON_EXECUTION_MAX_TIMEOUT_SECS: u64 = 30;
 /// Shorter runs say nothing a model could plan around, so they leave the
 /// status line as it was.
 const SHELL_DURATION_SHOWN_FROM_SECS: u64 = 1;
@@ -199,47 +174,6 @@ const BYTES_PER_MIB: usize = 1024 * 1024;
 /// drive futures. A worker per core per host left dozens idle in every process.
 const HOST_WORKER_THREADS: usize = 2;
 const NORMALIZED_COMMAND_ATTRIBUTE: &str = "normalized_command";
-const REMOTE_PROGRESS_GAP: &str = "Remote progress is partial; earlier output was not retained. The final result is authoritative.";
-const REMOTE_INDETERMINATE: &str =
-    "Remote Workcell outcome is indeterminate; do not retry automatically";
-const REMOTE_FORGOTTEN: &str =
-    "Remote Workcell forgot the operation outcome; do not retry automatically";
-const REMOTE_DISPLAY_MAX_CHARS: usize = 512;
-const REMOTE_POLL_INITIAL: Duration = Duration::from_millis(100);
-const REMOTE_POLL_MAX: Duration = Duration::from_secs(2);
-const REMOTE_EXECUTION_TIMEOUT: Duration = Duration::from_secs(600);
-/// Headroom for cleanup and result delivery once a command has used the whole
-/// deadline Workcell allows it. It buys the client no extra execution time: the
-/// server stops the process on its own timer, and waiting slightly longer is
-/// what turns a completed run into a result instead of a cancellation.
-const SHELL_COMPLETION_ALLOWANCE_MS: u64 = 30_000;
-const SHELL_EXECUTION_TIMEOUT: Duration =
-    Duration::from_millis(SHELL_MAX_TIMEOUT_MS + SHELL_COMPLETION_ALLOWANCE_MS);
-const REMOTE_RECONCILE_TIMEOUT: Duration = Duration::from_secs(10);
-const REMOTE_RECONCILE_MAX_POLLS: usize = 4;
-const REMOTE_DEADLINE_BEFORE_DISPATCH: &str =
-    "Remote Workcell execution deadline expired before dispatch";
-const REMOTE_CONTEXT_UNAVAILABLE: &str = "Remote Workcell workspace context is unavailable";
-/// A preparation lives on the server's own timer, so a call that waits behind
-/// review can outlive it. Renewing before dispatch keeps a legitimate call
-/// alive; the renewed intent still has to be the one that was reviewed.
-const REMOTE_PREPARATION_RENEWAL: Duration = Duration::from_secs(15);
-const REMOTE_PREPARATION_LAPSED: &str =
-    "Remote Workcell preparation expired before dispatch and could not be renewed";
-const REMOTE_PREPARATION_CHANGED: &str = "Remote Workcell preparation expired before dispatch and the renewed request no longer matches the reviewed intent";
-/// What a remote host promises about the shell it runs a line in. A prepared
-/// call reporting anything else is not one Caudra can review.
-const REMOTE_SHELL_ASSUMPTIONS: BashContextAssumptions = BashContextAssumptions {
-    startup_preserves_cwd: true,
-    no_aliases_functions_or_command_not_found_hook: true,
-    no_traps: true,
-    default_shell_options: true,
-    standard_builtins: true,
-    directory_variables_are_standard: true,
-    cdpath_empty: true,
-    lastpipe_disabled: true,
-    logical_pwd_matches_initial: true,
-};
 /// Caudra owns authorization, so Workcell always hands over the mutation
 /// tools and every write still passes through the permission layer first.
 /// Withholding them here would hide tools the user is allowed to approve.
@@ -247,11 +181,6 @@ const ALLOW_WRITE: bool = true;
 /// Source icons are a second fetch per result for decoration the TUI does not
 /// render.
 const SOURCE_ICONS_ENABLED: bool = false;
-/// Where a remote webfetch result carries an attached PDF, as Workcell
-/// serializes it.
-const PDF_ATTACHMENT_FIELD: &str = "pdfAttachment";
-const PDF_ATTACHMENT_URL_FIELD: &str = "url";
-const REMOTE_PDF_NOT_ATTACHED: &str = "[The PDF from the remote Workcell was not attached to this request. Fetch it again with pdfMode='extract' to read its text.]";
 
 /// The labels an environment result is read by, and the few host answers the
 /// rendering has to recognise rather than repeat.
@@ -577,7 +506,7 @@ impl WorkcellHost {
 /// Registers every Workcell tool by its name and kind, without a host to run
 /// it, so the calls a stored session made show as a running session shows them.
 pub fn register_presentation(registry: &ToolRegistry) -> Result<(), RegistryError> {
-    let mut entries: Vec<_> = canonical_remote_specs()
+    let mut entries: Vec<_> = canonical_specs()
         .into_iter()
         .filter_map(|spec| {
             let kind = ToolKind::from_name(spec.name)?;
@@ -611,93 +540,6 @@ fn code_intel_entry(tool: Arc<dyn Tool>) -> (Arc<dyn Tool>, ToolSource, ToolEffe
     )
 }
 
-#[derive(Debug, thiserror::Error)]
-pub enum RemoteHostRegistrationError {
-    #[error("remote Workcell endpoint is also configured as generic MCP")]
-    GenericMcpCollision,
-    #[error(transparent)]
-    Registry(#[from] RegistryError),
-}
-
-#[derive(Clone)]
-pub struct RemoteWorkcellHost {
-    client: RemoteWorkcellClient,
-}
-
-impl RemoteWorkcellHost {
-    pub fn new(client: RemoteWorkcellClient) -> Self {
-        Self { client }
-    }
-
-    pub fn client(&self) -> &RemoteWorkcellClient {
-        &self.client
-    }
-
-    pub fn register(&self, registry: &ToolRegistry) -> Result<(), RemoteHostRegistrationError> {
-        self.register_with_generic_mcp_endpoints(registry, std::iter::empty::<&str>())
-    }
-
-    pub fn register_with_generic_mcp_endpoints<I, S>(
-        &self,
-        registry: &ToolRegistry,
-        endpoints: I,
-    ) -> Result<(), RemoteHostRegistrationError>
-    where
-        I: IntoIterator<Item = S>,
-        S: AsRef<str>,
-    {
-        let selected = self.client.endpoint();
-        if generic_mcp_endpoint_collision(selected, endpoints) {
-            return Err(RemoteHostRegistrationError::GenericMcpCollision);
-        }
-        registry.register_many_audited(self.entries())?;
-        Ok(())
-    }
-
-    fn entries(&self) -> Vec<(Arc<dyn Tool>, ToolSource, ToolEffect)> {
-        canonical_remote_specs()
-            .into_iter()
-            .filter_map(|spec| {
-                let verified = self.client.canonical_catalog().get(spec.name)?;
-                let kind = ToolKind::from_name(spec.name)?;
-                let source = self.source(verified);
-                Some((
-                    Arc::new(RemoteWorkcellTool {
-                        kind,
-                        spec: verified.clone(),
-                        client: self.client.clone(),
-                    }) as Arc<dyn Tool>,
-                    source,
-                    kind.effect(),
-                ))
-            })
-            .collect()
-    }
-
-    fn source(&self, spec: &OwnedToolSpec) -> ToolSource {
-        ToolSource::RemoteWorkcell {
-            identity: Arc::new(RemotePermissionIdentity::from_binding(
-                self.client.session_binding(),
-            )),
-            contract: format!(
-                "{}@{}/{}",
-                spec.contract_id, spec.contract_version, spec.result_version
-            )
-            .into(),
-        }
-    }
-}
-
-fn generic_mcp_endpoint_collision<I, S>(selected: &url::Url, endpoints: I) -> bool
-where
-    I: IntoIterator<Item = S>,
-    S: AsRef<str>,
-{
-    endpoints.into_iter().any(|endpoint| {
-        url::Url::parse(endpoint.as_ref()).is_ok_and(|endpoint| endpoint == *selected)
-    })
-}
-
 fn current_year() -> i32 {
     jiff::Timestamp::now()
         .strftime("%Y")
@@ -706,117 +548,16 @@ fn current_year() -> i32 {
         .unwrap_or(FALLBACK_YEAR)
 }
 
-fn canonical_remote_specs() -> Vec<ToolSpec> {
-    let mut expected = workcell::files::specs(ALLOW_WRITE);
-    expected.extend(workcell::web::specs(
+fn canonical_specs() -> Vec<ToolSpec> {
+    let mut specs = workcell::files::specs(ALLOW_WRITE);
+    specs.extend(workcell::web::specs(
         current_year(),
         &WebsearchExecutionConfiguration::default(),
     ));
-    expected.extend(workcell::shell::specs());
-    expected.extend(workcell::source_code_graph::specs());
-    expected.extend(workcell::code::specs());
-    expected.push(workcell::environment::spec());
-    expected
-}
-
-/// Every tool of the canonical catalog must match, including Workcell's isolated `code`, which
-/// Caudra never registers because its own `code` serves the name: a host whose code contract drifted is not the Workcell this build speaks to.
-fn canonical_remote_catalog(tools: &[OwnedToolSpec]) -> bool {
-    let expected = canonical_remote_specs();
-    let actual: Vec<_> = tools
-        .iter()
-        .filter(|spec| expected.iter().any(|expected| expected.name == spec.name))
-        .collect();
-    actual.len() == expected.len()
-        && expected.iter().all(|expected| {
-            actual
-                .iter()
-                .find(|actual| actual.name == expected.name)
-                .is_some_and(|actual| {
-                    actual.input_schema == expected.input_schema
-                        && actual.output_schema == expected.output_schema
-                        && actual.annotations == expected.annotations
-                        && actual.presentation == expected.presentation
-                        && actual.contract_id == expected.contract_id
-                        && actual.contract_version == expected.contract_version
-                        && actual.result_version == expected.result_version
-                })
-        })
-}
-
-struct RemoteWorkcellTool {
-    kind: ToolKind,
-    spec: OwnedToolSpec,
-    client: RemoteWorkcellClient,
-}
-
-impl Tool for RemoteWorkcellTool {
-    fn name(&self) -> &str {
-        &self.spec.name
-    }
-
-    fn description(&self, _ctx: &DescriptionContext) -> Cow<'_, str> {
-        Cow::Borrowed(&self.spec.description)
-    }
-
-    fn schema(&self) -> Value {
-        Value::Object(self.spec.input_schema.clone())
-    }
-
-    fn audience(&self) -> ToolAudience {
-        self.kind.audience()
-    }
-
-    fn tool_kind(&self) -> Option<&str> {
-        Some(self.kind.presentation_kind())
-    }
-
-    fn parse(&self, input: &Value) -> Result<Box<dyn ToolInvocation>, ParseError> {
-        reject_remote_unknown_fields(&self.spec, input).map_err(ParseError::custom)?;
-        let raw_input = input.clone();
-        let input = Input::parse(self.kind, input.clone()).map_err(ParseError::custom)?;
-        Ok(Box::new(RemoteWorkcellInvocation {
-            client: self.client.clone(),
-            kind: self.kind,
-            input,
-            raw_input,
-            prepared: tokio::sync::Mutex::new(RemotePreparedState::default()),
-        }))
-    }
-}
-
-fn reject_remote_unknown_fields(spec: &OwnedToolSpec, input: &Value) -> Result<(), String> {
-    let Some(input) = input.as_object() else {
-        return Ok(());
-    };
-    let properties = spec
-        .input_schema
-        .get("properties")
-        .and_then(Value::as_object);
-    if let Some(field) = input
-        .keys()
-        .find(|field| properties.is_none_or(|properties| !properties.contains_key(*field)))
-    {
-        return Err(format!(
-            "Invalid arguments for tool {}: unknown field `{field}`",
-            spec.name
-        ));
-    }
-    Ok(())
-}
-
-#[derive(Default)]
-struct RemotePreparedState {
-    call: Option<RemotePreparedToolCall>,
-    execution_started: bool,
-}
-
-struct RemoteWorkcellInvocation {
-    client: RemoteWorkcellClient,
-    kind: ToolKind,
-    input: Input,
-    raw_input: Value,
-    prepared: tokio::sync::Mutex<RemotePreparedState>,
+    specs.extend(workcell::shell::specs());
+    specs.extend(workcell::source_code_graph::specs());
+    specs.push(workcell::environment::spec());
+    specs
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -991,7 +732,7 @@ impl Tool for PresentedTool {
     }
 }
 
-/// A local-only tool, outside the remote catalog, that only names a stored call's kind.
+/// A tool that runs nothing and only names a stored call's kind.
 struct PresentedLocalTool<T>(T);
 
 impl<T: Tool> Tool for PresentedLocalTool<T> {
@@ -1602,12 +1343,33 @@ fn input_header(input: &Input) -> String {
 /// executor's own type and asked for its deadline, so the rule has one home.
 /// `python_execution` is no longer offered and stays for the cards of restored sessions.
 pub fn effective_timeout(tool: &str, raw_input: &Value) -> Option<Duration> {
-    let millis = match tool {
-        SHELL_TOOL_NAME => ShellInput::deserialize(raw_input).ok()?.timeout_ms(),
-        PYTHON_EXECUTION_TOOL_NAME => CodeInput::deserialize(raw_input).ok()?.timeout_ms(),
-        _ => return None,
-    };
-    millis.ok().map(Duration::from_millis)
+    match tool {
+        SHELL_TOOL_NAME => ShellInput::deserialize(raw_input)
+            .ok()?
+            .timeout_ms()
+            .ok()
+            .map(Duration::from_millis),
+        PYTHON_EXECUTION_TOOL_NAME => PythonExecutionInput::deserialize(raw_input).ok()?.timeout(),
+        _ => None,
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct PythonExecutionInput {
+    #[serde(rename = "code")]
+    _code: String,
+    timeout_sec: Option<u64>,
+}
+
+impl PythonExecutionInput {
+    fn timeout(&self) -> Option<Duration> {
+        match self.timeout_sec {
+            None => Some(Duration::from_secs(PYTHON_EXECUTION_DEFAULT_TIMEOUT_SECS)),
+            Some(secs @ 1..=PYTHON_EXECUTION_MAX_TIMEOUT_SECS) => Some(Duration::from_secs(secs)),
+            Some(_) => None,
+        }
+    }
 }
 
 /// The directory a command will start in, spelled the way its result's
@@ -1656,1158 +1418,16 @@ fn input_start_input(input: &Input) -> Option<ToolInput> {
     }
 }
 
-impl RemoteWorkcellInvocation {
-    async fn prepare(&self, ctx: &ToolContext) -> Result<PermissionIntent, ToolError> {
-        let mut state = self.prepared.lock().await;
-        if let Some(call) = &state.call {
-            return Ok(self.permission_intent(call));
-        }
-        let session = ctx
-            .workspace_session
-            .as_ref()
-            .ok_or_else(|| ToolError::new(ToolFailure::Other, REMOTE_CONTEXT_UNAVAILABLE))?;
-        let call = self
-            .client
-            .prepare_canonical_tool(
-                session.binding(),
-                session.cursor(),
-                &ToolPrepareRequest {
-                    name: self.kind.name().to_owned(),
-                    input: self.raw_input.clone(),
-                },
-            )
-            .await
-            .map_err(workspace_error)?;
-        let intent = self.permission_intent(&call);
-        state.call = Some(call);
-        Ok(intent)
-    }
-
-    fn permission_intent(&self, call: &RemotePreparedToolCall) -> PermissionIntent {
-        let intent = &call.intent;
-        let identity = RemotePermissionIdentity::from_binding(&call.binding);
-        let resources = intent
-            .resources
-            .iter()
-            .map(|resource| {
-                let display = bounded_remote_display(resource.display.as_str());
-                let remote_kind = match self.kind {
-                    ToolKind::FileRead
-                    | ToolKind::FileGlob
-                    | ToolKind::FileGrep
-                    | ToolKind::FileWrite
-                    | ToolKind::FileEdit
-                    | ToolKind::FileApplyPatch
-                    | ToolKind::Index
-                    | ToolKind::SourceCodeContext
-                    | ToolKind::SourceCodeRefs => None,
-                    ToolKind::Websearch => Some("query"),
-                    ToolKind::Webfetch => Some("url"),
-                    ToolKind::Shell => match resource.access {
-                        host_contract::ResourceAccess::Traverse => None,
-                        host_contract::ResourceAccess::Inspect => Some("environment"),
-                        _ => Some("command"),
-                    },
-                    ToolKind::Environment => Some("environment"),
-                };
-                let kind = if let Some(resource_kind) = remote_kind {
-                    PermissionResourceKind::RemoteResource {
-                        identity: identity.clone(),
-                        resource_kind: resource_kind.into(),
-                    }
-                } else if matches!(
-                    resource.access,
-                    host_contract::ResourceAccess::Search | host_contract::ResourceAccess::Traverse
-                ) || matches!(
-                    self.kind,
-                    ToolKind::FileGlob
-                        | ToolKind::FileGrep
-                        | ToolKind::Index
-                        | ToolKind::SourceCodeContext
-                        | ToolKind::SourceCodeRefs
-                ) {
-                    PermissionResourceKind::RemoteDirectory {
-                        identity: identity.clone(),
-                    }
-                } else {
-                    PermissionResourceKind::RemoteFile {
-                        identity: identity.clone(),
-                    }
-                };
-                let access = match resource.access {
-                    host_contract::ResourceAccess::Inspect
-                    | host_contract::ResourceAccess::Read => PermissionResourceAccess::Read,
-                    host_contract::ResourceAccess::Search
-                    | host_contract::ResourceAccess::Traverse => PermissionResourceAccess::Search,
-                    host_contract::ResourceAccess::Write
-                    | host_contract::ResourceAccess::ReadWrite
-                    | host_contract::ResourceAccess::Delete => PermissionResourceAccess::Write,
-                    host_contract::ResourceAccess::Execute => PermissionResourceAccess::Execute,
-                    host_contract::ResourceAccess::Connect => PermissionResourceAccess::Connect,
-                };
-                let mut attributes = BTreeMap::new();
-                let display_attribute = match self.kind {
-                    ToolKind::Websearch => "display_query",
-                    ToolKind::Webfetch => "display_url",
-                    ToolKind::Shell => match resource.access {
-                        host_contract::ResourceAccess::Traverse => "display_path",
-                        host_contract::ResourceAccess::Inspect => "display_environment",
-                        _ => "display_command",
-                    },
-                    ToolKind::Environment => "display_environment",
-                    _ => "display_path",
-                };
-                attributes.insert(display_attribute.into(), display);
-                attributes.insert(
-                    "operation_kind".into(),
-                    format!("{:?}", intent.kind).to_lowercase(),
-                );
-                if let Some(revision) = &resource.revision {
-                    attributes.insert(
-                        "resource_revision".into(),
-                        bounded_remote_display(revision.as_str()),
-                    );
-                }
-                let scope = resource
-                    .scope
-                    .iter()
-                    .map(workcell::host_contract::ResourceId::as_str)
-                    .collect::<Vec<_>>()
-                    .join("\u{1f}");
-                PermissionResource {
-                    kind,
-                    value: scope,
-                    access: Some(access),
-                    protected: intent.mutating,
-                    requires_prompt: intent.mutating,
-                    attributes,
-                }
-            })
-            .collect();
-        let risk = if intent.mutating {
-            PermissionRisk::High
-        } else if matches!(
-            intent.kind,
-            host_contract::OperationKind::Execute | host_contract::OperationKind::Transfer
-        ) {
-            PermissionRisk::Medium
-        } else {
-            PermissionRisk::Low
-        };
-        PermissionIntent::new(
-            PermissionScopes::single(
-                serde_json::to_string(intent).unwrap_or_else(|_| self.kind.name().to_owned()),
-            ),
-            resources,
-            risk,
-        )
-        .with_authority(PermissionAuthorityProfile::RemoteResource)
-    }
-
-    async fn take_prepared(&self) -> Result<RemotePreparedToolCall, String> {
-        let mut state = self.prepared.lock().await;
-        let call = state
-            .call
-            .take()
-            .ok_or_else(|| "Remote Workcell invocation was not prepared".to_owned())?;
-        state.execution_started = true;
-        Ok(call)
-    }
-
-    async fn execute_remote(
-        &self,
-        ctx: &ToolContext,
-        mut call: RemotePreparedToolCall,
-        cleanup: &mut RemoteExecutionCleanup,
-    ) -> ToolExecResult {
-        let mut progress = RemoteProgress::new(ctx);
-        let session = match ctx.workspace_session.as_ref() {
-            Some(session) => session,
-            None => return Err(REMOTE_CONTEXT_UNAVAILABLE.to_owned()).into(),
-        };
-        if session.binding() != &call.binding || session.cursor() != &call.cursor {
-            let _ = self
-                .client
-                .release_canonical_tool(&call.binding, &call.cursor, &call.prepared)
-                .await;
-            return Err("Remote Workcell workspace context changed after preparation".into())
-                .into();
-        }
-        let ceiling = remote_execution_ceiling(self.kind);
-        let timeout = match ctx.deadline.remaining() {
-            Ok(remaining) => remaining.unwrap_or(ceiling).min(ceiling),
-            Err(_) => Duration::ZERO,
-        };
-        let deadline = Instant::now() + timeout;
-        // A stopped call must not prepare on the host again to renew itself.
-        if timeout.is_zero() {
-            return ToolExecResult::failed(ToolFailure::Timeout, REMOTE_DEADLINE_BEFORE_DISPATCH);
-        }
-        if let Err(cancelled) = ctx.cancel.race(future::ready(())).await {
-            return ToolExecResult::failed(ToolFailure::Cancelled, cancelled);
-        }
-        if let Err(error) = self.renew_lapsing_preparation(&mut call, cleanup).await {
-            return failed(error);
-        }
-        let executed = race_remote_execution(
-            ctx,
-            deadline,
-            &mut cleanup.execution_started,
-            self.client.execute_canonical_tool_tracked(
-                session.binding(),
-                session.cursor(),
-                &call.prepared,
-            ),
-        )
-        .await;
-        let mut status = match executed {
-            Ok(Some(Ok(status))) => status,
-            Ok(Some(Err(RemoteToolExecutionError::BeforeDispatch(error)))) => {
-                cleanup.execution_started = false;
-                return failed(workspace_error(error));
-            }
-            Err(cancelled) if !cleanup.execution_started => {
-                return ToolExecResult::failed(ToolFailure::Cancelled, cancelled);
-            }
-            Ok(None) if !cleanup.execution_started => {
-                return ToolExecResult::failed(
-                    ToolFailure::Timeout,
-                    REMOTE_DEADLINE_BEFORE_DISPATCH,
-                );
-            }
-            _ => match self.reconcile(&call, &mut progress).await {
-                Some(status) => status,
-                None => return indeterminate_result(&call.prepared, REMOTE_INDETERMINATE),
-            },
-        };
-        let mut delay = REMOTE_POLL_INITIAL;
-        let mut replay_attempts = 0;
-        loop {
-            let incomplete = !progress.publish(&status);
-            if incomplete {
-                replay_attempts += 1;
-                if replay_attempts > REMOTE_RECONCILE_MAX_POLLS {
-                    let _ = self.client.abandon_operation(&call.prepared.operation);
-                    return if call.intent.mutating {
-                        indeterminate_result(&call.prepared, REMOTE_PROGRESS_GAP)
-                    } else {
-                        Err(REMOTE_PROGRESS_GAP.into()).into()
-                    };
-                }
-            }
-            if incomplete || matches!(status.state, OperationState::Running) {
-                let polled = ctx
-                    .cancel
-                    .race(future::race(
-                        async {
-                            smol::Timer::after(delay).await;
-                            Some(
-                                self.client
-                                    .canonical_tool_status_after(
-                                        session.binding(),
-                                        session.cursor(),
-                                        &status.handle,
-                                        Some(progress.after_sequence()),
-                                    )
-                                    .await,
-                            )
-                        },
-                        async {
-                            smol::Timer::at(deadline).await;
-                            None
-                        },
-                    ))
-                    .await;
-                delay = (delay * 2).min(REMOTE_POLL_MAX);
-                status = match polled {
-                    Ok(Some(Ok(status))) => status,
-                    _ => match self.reconcile(&call, &mut progress).await {
-                        Some(status) => status,
-                        None => return indeterminate_result(&call.prepared, REMOTE_INDETERMINATE),
-                    },
-                };
-                continue;
-            }
-            match status.state {
-                OperationState::Completed { result, .. } => {
-                    let result = remote_result(self.kind, &self.input, result, ctx.token_scale());
-                    return if progress.reported_gap.is_some() {
-                        result.with_annotation(Some(REMOTE_PROGRESS_GAP.into()))
-                    } else {
-                        result
-                    };
-                }
-                OperationState::Failed { error, .. } => {
-                    return remote_failure_result(&self.input, error);
-                }
-                OperationState::Cancelled {
-                    side_effects_possible,
-                } => {
-                    let message = if side_effects_possible {
-                        REMOTE_INDETERMINATE
-                    } else {
-                        "Remote Workcell execution cancelled"
-                    };
-                    return ToolExecResult::failed(remote_cancellation(ctx, deadline), message)
-                        .with_annotation(
-                            side_effects_possible
-                                .then(|| "remote outcome may include mutations".into()),
-                        );
-                }
-                OperationState::Forgotten | OperationState::NeverSeen => {
-                    return indeterminate_result(&call.prepared, REMOTE_FORGOTTEN);
-                }
-                OperationState::Running | OperationState::Indeterminate { .. } => {
-                    return indeterminate_result(&call.prepared, REMOTE_INDETERMINATE);
-                }
-                OperationState::Prepared => {
-                    return Err("Remote Workcell execution did not start".into()).into();
-                }
-            }
-        }
-    }
-
-    async fn renew_lapsing_preparation(
-        &self,
-        call: &mut RemotePreparedToolCall,
-        cleanup: &mut RemoteExecutionCleanup,
-    ) -> Result<(), ToolError> {
-        if !call.expires_within(REMOTE_PREPARATION_RENEWAL) {
-            return Ok(());
-        }
-        let request = ToolPrepareRequest {
-            name: self.kind.name().to_owned(),
-            input: self.raw_input.clone(),
-        };
-        let renewed = self
-            .client
-            .prepare_canonical_tool(&call.binding, &call.cursor, &request)
-            .await
-            .map_err(|error| {
-                ToolError::new(
-                    ToolFailure::from(&error),
-                    format!("{REMOTE_PREPARATION_LAPSED}: {error}"),
-                )
-            })?;
-        if renewed.intent != call.intent {
-            let _ = self
-                .client
-                .release_canonical_tool(&renewed.binding, &renewed.cursor, &renewed.prepared)
-                .await;
-            return Err(REMOTE_PREPARATION_CHANGED.to_owned().into());
-        }
-        let lapsed = std::mem::replace(call, renewed);
-        cleanup.call = Some(call.clone());
-        let _ = self
-            .client
-            .release_canonical_tool(&lapsed.binding, &lapsed.cursor, &lapsed.prepared)
-            .await;
-        Ok(())
-    }
-
-    async fn reconcile(
-        &self,
-        call: &RemotePreparedToolCall,
-        progress: &mut RemoteProgress,
-    ) -> Option<OperationStatus<RemoteToolResultEnvelope>> {
-        let _ = self.client.abandon_operation(&call.prepared.operation);
-        future::race(
-            async {
-                let _ = self
-                    .client
-                    .cancel_canonical_tool(&call.binding, &call.cursor, &call.prepared.operation)
-                    .await;
-                let mut delay = REMOTE_POLL_INITIAL;
-                for _ in 0..REMOTE_RECONCILE_MAX_POLLS {
-                    smol::Timer::after(delay).await;
-                    if let Ok(status) = self
-                        .client
-                        .canonical_tool_status_after(
-                            &call.binding,
-                            &call.cursor,
-                            &call.prepared.operation,
-                            Some(progress.after_sequence()),
-                        )
-                        .await
-                        && progress.publish(&status)
-                        && !matches!(
-                            status.state,
-                            OperationState::Running | OperationState::Prepared
-                        )
-                    {
-                        return Some(status);
-                    }
-                    delay = (delay * 2).min(REMOTE_POLL_MAX);
-                }
-                None
-            },
-            async {
-                smol::Timer::after(REMOTE_RECONCILE_TIMEOUT).await;
-                None
-            },
-        )
-        .await
-    }
-}
-
-fn race_remote_execution<T>(
-    ctx: &ToolContext,
-    deadline: Instant,
-    execution_started: &mut bool,
-    execution: impl Future<Output = T>,
-) -> impl Future<Output = Result<Option<T>, String>> {
-    ctx.cancel.race(future::race(
-        async move {
-            if Instant::now() >= deadline {
-                return None;
-            }
-            *execution_started = true;
-            Some(execution.await)
-        },
-        async move {
-            smol::Timer::at(deadline).await;
-            None
-        },
-    ))
-}
-
-fn bounded_remote_display(value: &str) -> String {
-    value.chars().take(REMOTE_DISPLAY_MAX_CHARS).collect()
-}
-
-/// The host files a remote write names, spelled as the agent spelled them.
-/// Shell names none, as locally: what it touches is unknown until it runs.
-fn remote_write_paths(input: &Input) -> Vec<&str> {
-    match input {
-        Input::FileWrite(input) => vec![input.file_path.as_str()],
-        Input::FileEdit(input) => vec![input.file_path.as_str()],
-        Input::FileApplyPatch(input) => patch::paths(&input.patch_text),
-        _ => Vec::new(),
-    }
-}
-
-/// The host files a remote write prepares against, joined to the workspace
-/// path `cwd`. An absolute spelling keeps its own key, because the host never
-/// reveals where its root is. Two writes spelling one file both ways can still
-/// both prepare, and the host's publication check refuses the second instead
-/// of losing it.
-fn remote_write_keys(input: &Input, cwd: &str) -> Vec<LockKey> {
-    remote_write_paths(input)
-        .into_iter()
-        .map(|path| LockKey::remote(cwd, path))
-        .collect()
-}
-
-/// A write whose file changed after the host prepared it is refused before
-/// anything is published, so the agent gets what a local write to a file that
-/// changed since it was read gets.
-fn remote_failure_message(input: &Input, error: OperationError) -> String {
-    let paths = remote_write_paths(input);
-    if error.code.as_str() == STALE_RESOURCE_CODE && !paths.is_empty() {
-        stale_read_message(paths.join(", "))
-    } else {
-        error.message
-    }
-}
-
-fn remote_failure_result(input: &Input, error: OperationError) -> ToolExecResult {
-    let failure = ToolFailure::from_code(error.code.as_str());
-    ToolExecResult::failed(failure, remote_failure_message(input, error))
-        .with_annotation(Some("remote Workcell failure".into()))
-}
-
-/// A host reports only that an operation was cancelled. Caudra cancels one
-/// for its caller or once its own deadline has passed, and only local state
-/// can tell which.
-fn remote_cancellation(ctx: &ToolContext, deadline: Instant) -> ToolFailure {
-    if !ctx.cancel.is_cancelled() && Instant::now() >= deadline {
-        ToolFailure::Timeout
-    } else {
-        ToolFailure::Cancelled
-    }
-}
-
-/// The cwd and command of a remote shell call, when the host prepared it in the
-/// shape Caudra reviews.
-fn remote_shell_line(resources: &[host_contract::ResourceIntent]) -> Option<(&str, &str)> {
-    let [cwd, command, startup] = resources else {
-        return None;
-    };
-    if cwd.access != host_contract::ResourceAccess::Traverse
-        || command.access != host_contract::ResourceAccess::Execute
-        || startup.access != host_contract::ResourceAccess::Inspect
-        || serde_json::from_str::<Value>(startup.display.as_str()).ok()
-            != serde_json::to_value(REMOTE_SHELL_ASSUMPTIONS).ok()
-    {
-        return None;
-    }
-    Some((cwd.display.as_str(), command.display.as_str()))
-}
-
-/// Where each command of a remote line runs, under the root the host keeps to
-/// itself.
-fn remote_shell_contexts(program: &BashProgram, cwd: &str) -> BashCommandContexts {
-    program.command_contexts_with_assumptions(
-        &Path::new(UNREVEALED_ROOT).join(cwd),
-        REMOTE_SHELL_ASSUMPTIONS,
-    )
-}
-
-fn remote_shell_plan_access(call: &RemotePreparedToolCall) -> PlanModeAccess {
-    let Some((cwd, command)) = remote_shell_line(&call.intent.resources) else {
-        return PlanModeAccess::Refused;
-    };
-    let read_only = workcell::shell::bash::parse_bash(command)
-        .ok()
-        .is_some_and(|program| {
-            let contexts = remote_shell_contexts(&program, cwd);
-            let facts = pattern_analysis::shell_facts(&program, &contexts);
-            facts.opacity.is_none()
-                && !facts.commands.is_empty()
-                && facts
-                    .commands
-                    .iter()
-                    .all(|command| read_only_shell::scope_is_read_only(&command.scope, &[]))
-        });
-    if read_only {
-        PlanModeAccess::ReadOnly
-    } else {
-        PlanModeAccess::Prompted
-    }
-}
-
-fn remote_shell_scope(resources: &[host_contract::ResourceIntent]) -> Option<RecordScope> {
-    let Some((cwd, command)) = remote_shell_line(resources) else {
-        return Some(RecordScope::Workspace);
-    };
-    match workcell::shell::bash::parse_bash(command) {
-        Ok(program) => shell_record_scope::remote_shell_record_scope(
-            &program,
-            &remote_shell_contexts(&program, cwd),
-        ),
-        Err(_) => Some(RecordScope::Workspace),
-    }
-}
-
-/// The record a remote write needs. Only a spelling relative to the cursor
-/// can be placed, because the host never reveals where its root is.
-fn remote_write_scope(input: &Input, cwd: &str) -> RecordScope {
-    let root = Path::new(UNREVEALED_ROOT);
-    let base = root.join(cwd);
-    remote_write_paths(input)
-        .into_iter()
-        .map(|path| match RecordedPath::of(&base.join(path), root) {
-            RecordedPath::Inside(path) => Some(path),
-            RecordedPath::Outside | RecordedPath::Unplaced => None,
-        })
-        .collect::<Option<BTreeSet<_>>>()
-        .filter(|paths| !paths.is_empty())
-        .map_or(RecordScope::Workspace, RecordScope::Paths)
-}
-
-struct RemoteExecutionCleanup {
-    client: RemoteWorkcellClient,
-    call: Option<RemotePreparedToolCall>,
-    execution_started: bool,
-}
-
-impl Drop for RemoteExecutionCleanup {
-    fn drop(&mut self) {
-        let Some(call) = self.call.take() else { return };
-        let client = self.client.clone();
-        if !self.execution_started {
-            smol::spawn(async move {
-                let _ = client
-                    .release_canonical_tool(&call.binding, &call.cursor, &call.prepared)
-                    .await;
-            })
-            .detach();
-            return;
-        }
-        smol::spawn(async move {
-            let _ = client.abandon_operation(&call.prepared.operation);
-            future::race(
-                async {
-                    let _ = client
-                        .cancel_canonical_tool(
-                            &call.binding,
-                            &call.cursor,
-                            &call.prepared.operation,
-                        )
-                        .await;
-                    let mut after = 0;
-                    for _ in 0..REMOTE_RECONCILE_MAX_POLLS {
-                        if let Ok(status) = client
-                            .canonical_tool_status_after(
-                                &call.binding,
-                                &call.cursor,
-                                &call.prepared.operation,
-                                Some(after),
-                            )
-                            .await
-                        {
-                            after = status.progress.last().map_or(after, |event| event.sequence);
-                            if !matches!(
-                                status.state,
-                                OperationState::Running | OperationState::Prepared
-                            ) {
-                                break;
-                            }
-                        }
-                        smol::Timer::after(REMOTE_POLL_INITIAL).await;
-                    }
-                },
-                async {
-                    smol::Timer::after(REMOTE_RECONCILE_TIMEOUT).await;
-                },
-            )
-            .await;
-        })
-        .detach();
-    }
-}
-
-/// A shell command may legitimately run for the whole deadline Workcell grants
-/// it, and giving up first cancels the remote operation rather than reporting
-/// it. Every other tool keeps the shorter ceiling.
-const fn remote_execution_ceiling(kind: ToolKind) -> Duration {
-    match kind {
-        ToolKind::Shell => SHELL_EXECUTION_TIMEOUT,
-        _ => REMOTE_EXECUTION_TIMEOUT,
-    }
-}
-
-impl ToolKind {
-    fn name(self) -> &'static str {
-        NATIVE_TOOL_NAMES
-            .iter()
-            .copied()
-            .find(|name| Self::from_name(name) == Some(self))
-            .unwrap_or("unknown")
-    }
-}
-
-impl ToolInvocation for RemoteWorkcellInvocation {
-    fn shell_timeout(&self) -> Option<Duration> {
-        self.input.shell_timeout()
-    }
-
-    fn runs_remotely(&self) -> bool {
-        true
-    }
-
-    fn start_header(&self, _root: &Path) -> HeaderFuture {
-        HeaderFuture::Ready(HeaderResult::plain(input_header(&self.input)))
-    }
-
-    fn start_input(&self) -> Option<ToolInput> {
-        input_start_input(&self.input)
-    }
-
-    fn plan_mode_access(&self) -> PlanModeAccess {
-        if self.kind == ToolKind::Shell {
-            return self
-                .prepared
-                .try_lock()
-                .ok()
-                .and_then(|state| state.call.as_ref().map(remote_shell_plan_access))
-                .unwrap_or(PlanModeAccess::Refused);
-        }
-        self.prepared
-            .try_lock()
-            .ok()
-            .and_then(|state| state.call.as_ref().map(|call| call.intent.mutating))
-            .map_or(PlanModeAccess::Refused, |mutating| {
-                if mutating {
-                    PlanModeAccess::Prompted
-                } else {
-                    PlanModeAccess::ReadOnly
-                }
-            })
-    }
-
-    fn call_effect(&self, registered: ToolEffect) -> ToolEffect {
-        if self.kind == ToolKind::Shell {
-            return if self.plan_mode_access() == PlanModeAccess::ReadOnly {
-                ToolEffect::ReadOnly
-            } else {
-                registered
-            };
-        }
-        self.prepared
-            .try_lock()
-            .ok()
-            .and_then(|state| state.call.as_ref().map(|call| call.intent.mutating))
-            .map_or(registered, |mutating| {
-                if mutating {
-                    registered
-                } else {
-                    ToolEffect::ReadOnly
-                }
-            })
-    }
-
-    /// Resolved against the session's cursor, never `{cwd}`: that names another
-    /// directory for the main agent, a task agent and a headless run, and
-    /// one file has to take one key in all of them. A stale cursor takes none,
-    /// as its preparation is refused anyway.
-    fn preflight_write_keys(&self, ctx: &ToolContext) -> Vec<LockKey> {
-        ctx.workspace_session
-            .as_ref()
-            .and_then(|session| {
-                self.client
-                    .cursor_path(session.binding(), session.cursor())
-                    .ok()
-            })
-            .map_or_else(Vec::new, |cwd| remote_write_keys(&self.input, cwd.as_str()))
-    }
-
-    /// The host runs the call under a root it keeps to itself, which `root`, a
-    /// directory on this machine, does not name.
-    fn record_scope(&self, ctx: &ToolContext, _root: &Path) -> Option<RecordScope> {
-        if self.kind == ToolKind::Shell {
-            return self
-                .prepared
-                .try_lock()
-                .ok()
-                .and_then(|state| {
-                    state
-                        .call
-                        .as_ref()
-                        .map(|call| remote_shell_scope(&call.intent.resources))
-                })
-                .unwrap_or(Some(RecordScope::Workspace));
-        }
-        let cwd = ctx.workspace_session.as_ref().and_then(|session| {
-            self.client
-                .cursor_path(session.binding(), session.cursor())
-                .ok()
-        });
-        Some(cwd.map_or(RecordScope::Workspace, |cwd| {
-            remote_write_scope(&self.input, cwd.as_str())
-        }))
-    }
-
-    fn preflight<'a>(
-        &'a self,
-        ctx: &'a ToolContext,
-    ) -> BoxFuture<'a, Result<Option<PermissionIntent>, ToolError>> {
-        Box::pin(async move { self.prepare(ctx).await.map(Some) })
-    }
-
-    fn permission_input(&self) -> Option<&Value> {
-        Some(&self.raw_input)
-    }
-
-    fn abandon<'a>(&'a self, _ctx: &'a ToolContext) -> BoxFuture<'a, ()> {
-        Box::pin(async move {
-            let call = {
-                let mut state = self.prepared.lock().await;
-                if state.execution_started {
-                    None
-                } else {
-                    state.call.take()
-                }
-            };
-            if let Some(call) = call {
-                let _ = self
-                    .client
-                    .release_canonical_tool(&call.binding, &call.cursor, &call.prepared)
-                    .await;
-            }
-        })
-    }
-
-    fn execute<'a>(self: Box<Self>, ctx: &'a ToolContext) -> ExecFuture<'a> {
-        Box::pin(async move {
-            let call = match self.take_prepared().await {
-                Ok(call) => call,
-                Err(error) => return Err(error).into(),
-            };
-            let mut cleanup = RemoteExecutionCleanup {
-                client: self.client.clone(),
-                call: Some(call.clone()),
-                execution_started: false,
-            };
-            let result = self.execute_remote(ctx, call, &mut cleanup).await;
-            if cleanup.execution_started {
-                cleanup.call = None;
-            }
-            result
-        })
-    }
-}
-
-struct RemoteProgress {
-    sink: Option<flume::Sender<ToolLive>>,
-    buffer: Arc<SharedBuf>,
-    buffer_published: bool,
-    next_sequence: Option<u64>,
-    reported_gap: Option<u64>,
-}
-
-impl RemoteProgress {
-    fn new(ctx: &ToolContext) -> Self {
-        let buffer = Arc::new(SharedBuf::new());
-        if let Some(live) = &ctx.shell_live {
-            live.attach(&buffer);
-        }
-        Self {
-            sink: ctx.live_sink.clone(),
-            buffer,
-            buffer_published: false,
-            next_sequence: None,
-            reported_gap: None,
-        }
-    }
-
-    fn after_sequence(&self) -> u64 {
-        self.next_sequence.unwrap_or(1) - 1
-    }
-
-    /// Never waits on the card: a full or closed sink drops the update rather
-    /// than stall the poll that produced it.
-    fn offer(&self, live: ToolLive) {
-        if let Some(sink) = &self.sink {
-            let _ = sink.try_send(live);
-        }
-    }
-
-    fn publish(&mut self, status: &OperationStatus<RemoteToolResultEnvelope>) -> bool {
-        let terminal = matches!(
-            status.state,
-            OperationState::Completed { .. }
-                | OperationState::Failed { .. }
-                | OperationState::Cancelled { .. }
-        );
-        let first = status.progress_metadata.first_retained_sequence;
-        let gap = (status.progress_metadata.gap_before_first && self.next_sequence.is_none())
-            || self
-                .next_sequence
-                .zip(first)
-                .is_some_and(|(expected, first)| first > expected);
-        let gap_sequence = first.unwrap_or(status.progress_metadata.next_sequence);
-        if gap && self.reported_gap != Some(gap_sequence) {
-            self.offer(ToolLive::Annotation(REMOTE_PROGRESS_GAP.into()));
-            self.reported_gap = Some(gap_sequence);
-        }
-        let mut expected = self.next_sequence.unwrap_or(1);
-        if status.progress_metadata.gap_before_first {
-            expected = expected.max(first.unwrap_or(status.progress_metadata.next_sequence));
-            self.next_sequence = Some(expected);
-        }
-        for item in &status.progress {
-            if item.sequence < expected {
-                continue;
-            }
-            if item.sequence > expected && self.reported_gap != Some(item.sequence) {
-                self.offer(ToolLive::Annotation(REMOTE_PROGRESS_GAP.into()));
-                self.reported_gap = Some(item.sequence);
-            }
-            if item.sequence > expected && !status.progress_metadata.gap_before_first && !terminal {
-                return false;
-            }
-            expected = item.sequence.saturating_add(1);
-            self.next_sequence = Some(expected);
-            match item.kind {
-                OperationProgressKind::Stdout | OperationProgressKind::Stderr => {
-                    self.buffer.append(SnapshotLine::plain(item.chunk.clone()));
-                    if !self.buffer_published {
-                        self.offer(ToolLive::Buf(Arc::clone(&self.buffer)));
-                        self.buffer_published = true;
-                    }
-                }
-                OperationProgressKind::Started
-                | OperationProgressKind::Exited
-                | OperationProgressKind::Unknown(_) => {
-                    if !item.chunk.is_empty() {
-                        self.offer(ToolLive::Annotation(item.chunk.clone()));
-                    }
-                }
-            }
-        }
-        if terminal && expected != status.progress_metadata.next_sequence {
-            self.reported_gap = Some(status.progress_metadata.next_sequence);
-            self.offer(ToolLive::Annotation(REMOTE_PROGRESS_GAP.into()));
-        }
-        if status.progress_metadata.gap_before_first || terminal {
-            self.next_sequence = Some(status.progress_metadata.next_sequence);
-            true
-        } else {
-            expected == status.progress_metadata.next_sequence
-        }
-    }
-}
-
-fn indeterminate_result(prepared: &PreparedToolCall, message: &str) -> ToolExecResult {
-    let invocation = prepared
-        .operation
-        .invocation_id
-        .as_ref()
-        .map_or("unknown", |id| id.as_str());
-    ToolExecResult::from(Err(format!("{message} (invocation {invocation})"))).with_annotation(Some(
-        "remote mutation outcome unknown; non-retryable".into(),
-    ))
-}
-
-fn remote_result(
-    kind: ToolKind,
-    input: &Input,
-    envelope: RemoteToolResultEnvelope,
-    scale: TokenScale,
-) -> ToolExecResult {
-    let RemoteToolResultEnvelope {
-        model_output,
-        structured_content,
-        is_error,
-    } = envelope;
-    let parsed = match kind {
-        ToolKind::FileRead => deserialize_remote(&structured_content)
-            .map(|output| remote_file_read_result(output, &model_output)),
-        ToolKind::FileGlob => {
-            deserialize_remote(&structured_content).map(|output| file_glob_result(output, scale))
-        }
-        ToolKind::FileGrep => deserialize_remote(&structured_content).map(file_grep_result),
-        ToolKind::FileWrite => deserialize_remote(&structured_content).map(|output| {
-            let Input::FileWrite(input) = input else {
-                unreachable!("tool kind and parsed input are paired")
-            };
-            file_write_result(output, input.content.clone(), None)
-        }),
-        ToolKind::FileEdit => deserialize_remote(&structured_content).map(file_edit_result),
-        ToolKind::FileApplyPatch => deserialize_remote(&structured_content).map(file_patch_result),
-        ToolKind::Index => deserialize_remote(&structured_content)
-            .map(|output| remote_index_result(output, &model_output)),
-        ToolKind::Shell => remote_shell_result(&structured_content, model_output.clone()),
-        ToolKind::Websearch => Ok(text_result(
-            &structured_content,
-            model_output.clone(),
-            true,
-            model_output.clone(),
-        )),
-        ToolKind::Webfetch => Ok(remote_webfetch_result(
-            structured_content,
-            model_output.clone(),
-        )),
-        ToolKind::SourceCodeContext | ToolKind::SourceCodeRefs => {
-            remote_source_code_graph_result(kind, structured_content, model_output.clone(), scale)
-        }
-        ToolKind::Environment => environment_card(&structured_content, None)
-            .map(|output| ToolExecResult::from(Ok::<_, String>(output))),
-    };
-    match parsed {
-        Ok(result) => {
-            let is_error = is_error || result.is_error;
-            result
-                .with_error(is_error)
-                .with_model_output(Some(model_output))
-                .with_remote_written_paths()
-        }
-        Err(error) => Err(format!("invalid remote Workcell result: {error}")).into(),
-    }
-}
-
-fn deserialize_remote<T: DeserializeOwned>(value: &Value) -> Result<T, serde_json::Error> {
-    serde_json::from_value(value.clone())
-}
-
-fn remote_file_read_result(output: FileReadOutput, model_output: &str) -> ToolExecResult {
-    let output = match output {
-        FileReadOutput::Directory {
-            path,
-            relative_path,
-            entry_details,
-            truncated,
-            ..
-        } => FileReadOutput::Directory {
-            path,
-            relative_path,
-            entries: model_output.lines().map(str::to_owned).collect(),
-            entry_details,
-            truncated,
-        },
-        FileReadOutput::File {
-            path,
-            relative_path,
-            text,
-            line_start,
-            line_end,
-            total_lines,
-            truncated,
-            limit_clamped_to,
-            read_only_notice,
-            ..
-        } => FileReadOutput::File {
-            path,
-            relative_path,
-            numbered_text: model_output.to_owned(),
-            text,
-            line_start,
-            line_end,
-            total_lines,
-            truncated,
-            limit_clamped_to,
-            read_only_notice,
-        },
-    };
-    let notes = match &output {
-        FileReadOutput::File {
-            path,
-            text,
-            line_start: 1,
-            truncated: false,
-            ..
-        } => annotations::shown_sidecar_notes(path, text),
-        _ => None,
-    };
-    file_read_result(output, notes)
-}
-
-fn remote_index_result(output: WorkcellIndexOutput, model_output: &str) -> ToolExecResult {
-    let output = match output {
-        WorkcellIndexOutput::File {
-            path,
-            relative_path,
-            language,
-            lines,
-            source_line_count,
-            parse_error,
-            truncated,
-            ..
-        } => WorkcellIndexOutput::File {
-            path,
-            relative_path,
-            language,
-            skeleton: model_output.to_owned(),
-            lines,
-            source_line_count,
-            parse_error,
-            truncated,
-        },
-        WorkcellIndexOutput::Directory {
-            path,
-            relative_path,
-            entries,
-            total_count,
-            truncated,
-            ..
-        } => WorkcellIndexOutput::Directory {
-            path,
-            relative_path,
-            entries,
-            total_count,
-            truncated,
-            listing: model_output.to_owned(),
-        },
-    };
-    index_result(output, IndexLimits::default().max_model_output_bytes)
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct RemoteShellOutput {
-    relative_workdir: String,
-    timeout_ms: u64,
-    duration_ms: u64,
-    exit_code: Option<i32>,
-    signal: Option<i32>,
-    timed_out: bool,
-    output_limit_exceeded: bool,
-    final_sequence: u64,
-    stdout_utf8_bytes: u64,
-    stderr_utf8_bytes: u64,
-    stdout: String,
-    stderr: String,
-    stdout_capture_truncated: bool,
-    stderr_capture_truncated: bool,
-    stdout_preview_truncated: bool,
-    stderr_preview_truncated: bool,
-    stdout_redraws_collapsed: u64,
-    stderr_redraws_collapsed: u64,
-}
-
-fn remote_shell_result(
-    value: &Value,
-    model_output: String,
-) -> Result<ToolExecResult, serde_json::Error> {
-    let output: RemoteShellOutput = deserialize_remote(value)?;
-    let output = AgentShellOutput {
-        model_text: model_output.clone(),
-        relative_workdir: output.relative_workdir,
-        timeout_ms: output.timeout_ms,
-        duration_ms: output.duration_ms,
-        exit_code: output.exit_code,
-        signal: output.signal,
-        timed_out: output.timed_out,
-        output_limit_exceeded: output.output_limit_exceeded,
-        final_sequence: output.final_sequence,
-        stdout_utf8_bytes: output.stdout_utf8_bytes,
-        stderr_utf8_bytes: output.stderr_utf8_bytes,
-        stdout: output.stdout,
-        stderr: output.stderr,
-        stdout_capture_truncated: output.stdout_capture_truncated,
-        stderr_capture_truncated: output.stderr_capture_truncated,
-        stdout_preview_truncated: output.stdout_preview_truncated,
-        stderr_preview_truncated: output.stderr_preview_truncated,
-        stdout_redraws_collapsed: output.stdout_redraws_collapsed,
-        stderr_redraws_collapsed: output.stderr_redraws_collapsed,
-        filter: None,
-    };
-    Ok(shell_exec_result(output, model_output))
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct RemoteGraphSymbol {
-    name: String,
-    kind: String,
-    path: String,
-    line_start: usize,
-    line_end: usize,
-    callers: Option<usize>,
-    calls: Option<usize>,
-    test_scope: Option<bool>,
-    hops: Option<usize>,
-    #[serde(default)]
-    sites: Vec<RemoteSite>,
-    #[serde(default)]
-    sites_total: usize,
-    #[serde(default)]
-    name_only: bool,
-}
-
 /// The parts of a `source_code_refs` answer its card headline and annotation read.
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
 struct RefsSummary {
     direction: String,
     symbol: String,
     unit: String,
-    #[serde(default = "default_refs_depth")]
     depth: usize,
-    #[serde(default)]
-    matched: Vec<RemoteGraphHome>,
     shown: usize,
     total: usize,
-    #[serde(default)]
     tests_reaching: Option<usize>,
-    #[serde(default)]
     declined: usize,
-}
-
-#[derive(Deserialize)]
-struct RemoteSite {
-    path: String,
-    line: usize,
-}
-
-#[derive(Deserialize)]
-struct RemoteGraphHome {
-    path: String,
-}
-
-fn default_refs_depth() -> usize {
-    1
 }
 
 impl RefsSummary {
@@ -2817,7 +1437,6 @@ impl RefsSummary {
             symbol: output.symbol.clone(),
             unit: output.unit.to_owned(),
             depth: output.depth,
-            matched: Vec::new(),
             shown: output.shown,
             total: output.total,
             tests_reaching: output.tests_reaching,
@@ -2866,119 +1485,6 @@ impl RefsSummary {
             )
         }
     }
-
-    /// Where a row's call sites are labelled from: the seed for callees, the row for callers.
-    fn site_home<'a>(&'a self, row_path: &'a str) -> &'a str {
-        if self.direction == Direction::Callees.name() {
-            self.matched.first().map_or("", |seed| seed.path.as_str())
-        } else {
-            row_path
-        }
-    }
-}
-
-fn graph_rows(
-    value: &Value,
-    refs: Option<&RefsSummary>,
-) -> Result<Vec<SourceCodeGraphRow>, serde_json::Error> {
-    let symbols: Vec<RemoteGraphSymbol> = deserialize_remote(value)?;
-    Ok(symbols
-        .into_iter()
-        .map(|symbol| {
-            let home = refs.map_or(symbol.path.as_str(), |refs| refs.site_home(&symbol.path));
-            let sites: Vec<String> = symbol
-                .sites
-                .iter()
-                .map(|site| site_label(&site.path, site.line, home))
-                .collect();
-            SourceCodeGraphRow {
-                sites_withheld: symbol.sites_total.saturating_sub(sites.len()),
-                sites,
-                name: symbol.name,
-                kind: symbol.kind,
-                path: symbol.path,
-                line_start: symbol.line_start,
-                line_end: symbol.line_end,
-                inbound: symbol.callers,
-                outbound: symbol.calls,
-                hops: symbol.hops.filter(|_| refs.is_none_or(RefsSummary::walked)),
-                test_scope: symbol.test_scope.unwrap_or(false),
-                name_only: symbol.name_only,
-            }
-        })
-        .collect())
-}
-
-fn remote_source_code_graph_result(
-    kind: ToolKind,
-    value: Value,
-    model_output: String,
-    scale: TokenScale,
-) -> Result<ToolExecResult, serde_json::Error> {
-    if value["refused"] == true {
-        let candidates = value["didYouMean"].as_array().map_or(0, Vec::len);
-        return Ok(
-            ToolExecResult::from(Ok::<_, String>(ToolOutput::Plain(text_output(
-                model_output.clone(),
-                value,
-            ))))
-            .with_model_output(Some(model_output))
-            .with_annotation(Some(refusal_annotation(candidates))),
-        );
-    }
-    let string = |name: &str| value[name].as_str().unwrap_or_default().to_owned();
-    let usize_value = |name: &str| value[name].as_u64().unwrap_or_default() as usize;
-    let (headline, rows, annotation) = match kind {
-        ToolKind::SourceCodeContext => (
-            format!(
-                "read as {} ({}); confidence {} at {}% separation",
-                string("shape"),
-                string("shapeReason"),
-                string("confidence"),
-                usize_value("marginPercent")
-            ),
-            graph_rows(&value["results"], None)?,
-            format!(
-                "{}{ANNOTATION_SEPARATOR}{} confidence",
-                shown_of(
-                    usize_value("shown"),
-                    usize_value("totalMatched"),
-                    MATCH_NOUN,
-                    MATCHES_NOUN
-                ),
-                string("confidence")
-            ),
-        ),
-        ToolKind::SourceCodeRefs => {
-            let refs: RefsSummary = deserialize_remote(&value)?;
-            (
-                refs.headline(),
-                graph_rows(&value["references"], Some(&refs))?,
-                refs.annotation(),
-            )
-        }
-        _ => unreachable!("only source-code graph tools use this adapter"),
-    };
-    let footer = model_output
-        .lines()
-        .next_back()
-        .unwrap_or_default()
-        .to_owned();
-    Ok(
-        ToolExecResult::from(Ok::<_, String>(ToolOutput::SourceCodeGraph {
-            headline,
-            rows,
-            source: None,
-            footer,
-            state: Some(value),
-        }))
-        .with_annotated(caudra_agent::with_context_tokens(
-            annotation,
-            &model_output,
-            scale,
-        ))
-        .with_model_output(Some(model_output)),
-    )
 }
 
 impl ToolInvocation for WorkcellInvocation {
@@ -3206,11 +1712,8 @@ impl WorkcellInvocation {
                         if applied {
                             ctx.file_tracker.record_read(Path::new(&output.path));
                         }
-                        let result = file_write_result(
-                            output,
-                            content,
-                            Some(&ctx.permissions.project_cwd()),
-                        );
+                        let result =
+                            file_write_result(output, content, &ctx.permissions.project_cwd());
                         edit_feedback::with_feedback(baseline.filter(|_| applied), ctx, &[], result)
                             .await
                     }
@@ -3534,8 +2037,8 @@ fn invalid_input(message: String) -> ToolError {
     ToolError::new(ToolFailure::InvalidInput, message)
 }
 
-/// Workcell's own symbolic code, the one a remote host refuses with, so a
-/// local and a remote failure land in the same bucket.
+/// Workcell's own symbolic code, so a filesystem failure lands in the bucket
+/// its code names.
 fn filesystem_error(error: FilesystemError) -> ToolError {
     ToolError::new(ToolFailure::from_code(error.code()), error.to_string())
 }
@@ -3581,10 +2084,6 @@ fn source_code_graph_error(error: SourceCodeGraphError) -> ToolError {
         SourceCodeGraphError::Internal(_) => ToolFailure::Other,
     };
     ToolError::new(failure, error.to_string())
-}
-
-fn workspace_error(error: WorkspaceError) -> ToolError {
-    ToolError::new(ToolFailure::from(&error), error.to_string())
 }
 
 async fn confined_traversal_group(
@@ -4374,14 +2873,10 @@ fn directory_listing_with_truncation(listing: &str, truncated: bool, max_bytes: 
 /// content it replaced within `maxPreviousBytes`. Above that bound, and when
 /// nothing was written at all, the patch is the whole report.
 ///
-/// A local write names its file to the model from `root`, the session's
+/// A write names its file to the model from `root`, the session's
 /// directory, so a session working outside the launch directory reads a path
-/// it can hand back. A remote write's path is the host's, named as it came.
-fn file_write_result(
-    output: FileWriteOutput,
-    content: String,
-    root: Option<&Path>,
-) -> ToolExecResult {
+/// it can hand back.
+fn file_write_result(output: FileWriteOutput, content: String, root: &Path) -> ToolExecResult {
     let FileWriteOutput {
         path,
         existed,
@@ -4411,7 +2906,7 @@ fn file_write_result(
             applied: Some(applied),
         },
     };
-    let model_output = root.and_then(|root| result.rooted_text(root));
+    let model_output = result.rooted_text(root);
     let result = ToolExecResult::from(Ok::<_, String>(result)).with_model_output(model_output);
     let result = if applied {
         result
@@ -4534,24 +3029,6 @@ fn take_document(output: &mut WebfetchOutput) -> Option<DocumentSource> {
         stored: None,
         data: Some(Arc::from(data)),
     })
-}
-
-/// A remote Workcell attaches a PDF outside the host's page budget, and the
-/// file never reaches the model from there. The card keeps where it came
-/// from, and the model is told to ask for the text instead.
-fn remote_webfetch_result(mut output: Value, model_output: String) -> ToolExecResult {
-    let markdown = output["format"] == "markdown";
-    let attached = output
-        .get_mut(PDF_ATTACHMENT_FIELD)
-        .and_then(Value::as_object_mut)
-        .and_then(|attachment| attachment.remove(PDF_ATTACHMENT_URL_FIELD))
-        .is_some();
-    let result = text_result(&output, model_output.clone(), markdown, model_output);
-    if attached {
-        result.with_model_suffix(Some(REMOTE_PDF_NOT_ATTACHED.to_owned()))
-    } else {
-        result
-    }
 }
 
 /// Hides the session's secrets, and the remembered ones, in what a local shell prints.
@@ -5208,6 +3685,8 @@ impl ShellProgressSink for NativeProgressSink {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Instant;
+
     use super::*;
     use crate::annotations::Original;
     use async_trait::async_trait;
@@ -5267,7 +3746,6 @@ mod tests {
         tool_outputs::ToolOutputStore,
     };
     use caudra_terminal_host::PANE_ENVIRONMENT;
-    use caudra_workspace::{OperationHandle, OperationId, OperationProgress, SequenceMetadata};
     use futures_lite::io::{AsyncReadExt, AsyncWriteExt};
     use serde_json::json;
     use smol::net::TcpListener;
@@ -5280,23 +3758,16 @@ mod tests {
     use std::sync::Arc;
     use tempfile::TempDir;
     use test_case::test_case;
-    use workcell::environment::{
-        CommandDescriptor, ContainerDescriptor, DeclaredPackageManager,
-        ExecutionEnvironmentExecution, ExecutionEnvironmentOutput, GitDescriptor, OsDescriptor,
-        PackageManagerDescriptor, PrivilegeDescriptor, RuntimeDescriptor,
-        SystemPackageManagerDescriptor, WorkspaceDescriptor,
-    };
     use workcell::shell::bash::MAX_BASH_DEPTH;
     use workcell::shell::{
-        DEFAULT_TIMEOUT_MS as SHELL_DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_SECS as SHELL_MAX_TIMEOUT_SECS,
+        DEFAULT_TIMEOUT_MS as SHELL_DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS as SHELL_MAX_TIMEOUT_MS,
+        MAX_TIMEOUT_SECS as SHELL_MAX_TIMEOUT_SECS,
     };
     use workcell::web::{WebfetchFormat, WebfetchPdfAttachment, WebfetchPdfMode};
     use workcell_tool_contract::shell_env::EnvPattern;
 
-    /// Workcell's isolated tool, which the canonical remote catalog carries and Caudra never
-    /// registers: Caudra's own `code` runs plain computation on this machine instead.
-    const UNREGISTERED_REMOTE_TOOL: &str = "code";
     const PATCH: &str = "*** Begin Patch\n*** Add File: created.txt\n+hello\n*** End Patch";
+    const PROJECT_ROOT: &str = "/project";
     const PDF_URL: &str = "https://example.com/paper.pdf";
     const PDF_NAME: &str = "paper.pdf";
     /// `%PDF-1.7`, as base64.
@@ -5341,6 +3812,7 @@ mod tests {
     };
     const PATTERN_TIMEOUT_SECS: u64 = 1;
     const DEADLINE_COMMAND: &str = "cargo test";
+    const DEADLINE_CODE: &str = "print(1)";
     const GENERIC_NAME_REGEX: &str = "(?:alpha|beta|gamma|delta-[0-9]+)";
     const POSSIBLE_WORKDIRS_ATTRIBUTE: &str = "possible_workdirs";
     const POSSIBLE_WORKDIRS_LABEL: &str = "Possible working directories:";
@@ -5352,13 +3824,11 @@ mod tests {
     const ENVIRONMENT_CALL: &str = "host.environment()";
     const STATE_DIRECTORY: &str = "state";
     const PLAN_FILE: &str = "plan.md";
-    const REMOTE_ENVIRONMENT_MODEL_TEXT: &str = "authoritative remote environment text";
     /// Output that names every failure class, so a result is proven to be
     /// placed by Workcell's flags rather than by what the command printed.
     const MISLEADING_OUTPUT: &str = "cancelled: not found, permission denied, timeout exceeded";
     const RUN_DEADLINE: Duration = Duration::from_millis(50);
     const FAILING_EXIT_CODE: i32 = 1;
-    const INVALID_REMOTE_RESULT: &str = "invalid remote Workcell result:";
     const EMBEDDED_SHELL_CALL: &str = "embedded-shell-call";
     const EMBEDDED_SHELL_READY: &[u8] = b"ready\n";
     const EMBEDDED_SHELL_OUTPUT: &str = "embedded-shell-terminal";
@@ -5634,76 +4104,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn selected_remote_endpoint_cannot_also_be_generic_mcp() {
-        let selected = url::Url::parse("https://workcell.example/mcp").unwrap();
-        assert!(generic_mcp_endpoint_collision(
-            &selected,
-            ["https://other.example/mcp", selected.as_str()]
-        ));
-        assert!(!generic_mcp_endpoint_collision(
-            &selected,
-            ["https://workcell.example/other"]
-        ));
-    }
-
-    #[test]
-    fn remote_catalog_requires_canonical_order_contracts_schemas_and_effects() {
-        let specs = canonical_remote_specs();
-        let names: Vec<_> = specs.iter().map(|spec| spec.name).collect();
-        assert_eq!(
-            names,
-            [
-                "file_read",
-                "file_glob",
-                "file_grep",
-                "file_write",
-                "file_edit",
-                "file_apply_patch",
-                "file_index",
-                "websearch",
-                "webfetch",
-                "shell",
-                "source_code_context",
-                "source_code_refs",
-                "code",
-                "execution_environment",
-            ]
-        );
-        let catalog: Vec<_> = specs.iter().map(OwnedToolSpec::from).collect();
-        assert!(canonical_remote_catalog(&catalog));
-        for spec in &catalog {
-            let Some(kind) = ToolKind::from_name(&spec.name) else {
-                assert_eq!(spec.name, UNREGISTERED_REMOTE_TOOL);
-                continue;
-            };
-            let expected = match spec.name.as_str() {
-                "file_write"
-                | "file_edit"
-                | "file_apply_patch"
-                | "shell"
-                | "execution_environment" => ToolEffect::Mutating,
-                _ => ToolEffect::ReadOnly,
-            };
-            assert_eq!(kind.effect(), expected);
-        }
-        let mut reordered = catalog.clone();
-        reordered.reverse();
-        assert!(canonical_remote_catalog(&reordered));
-        let mut changed = catalog;
-        changed[0].contract_id = "different.contract".into();
-        assert!(!canonical_remote_catalog(&changed));
-    }
-
-    /// A remote command runs on the server's clock, so the client has to outwait
-    /// the deadline it asked for. Giving up first cancels the operation, which is
-    /// why the shell ceiling is not the one every other tool uses.
-    #[test_case(ToolKind::Shell => SHELL_EXECUTION_TIMEOUT ; "a command waits out the deadline it was given")]
-    #[test_case(ToolKind::FileRead => REMOTE_EXECUTION_TIMEOUT ; "a read keeps the ordinary ceiling")]
-    fn the_execution_ceiling_is_raised_only_for_the_shell(kind: ToolKind) -> Duration {
-        remote_execution_ceiling(kind)
-    }
-
     #[test_case(None; "default")]
     #[test_case(Some(1); "minimum")]
     #[test_case(Some(SHELL_MAX_TIMEOUT_SECS); "maximum")]
@@ -5752,6 +4152,10 @@ mod tests {
     #[test_case(SHELL_TOOL_NAME, json!({ "command": DEADLINE_COMMAND, "timeoutSec": -1 }) => None ; "a negative deadline names nothing")]
     #[test_case(SHELL_TOOL_NAME, json!({ "command": DEADLINE_COMMAND, "timeoutSec": "30m" }) => None ; "a deadline that is not a number names nothing")]
     #[test_case(SHELL_TOOL_NAME, json!({ "timeoutSec": 1 }) => None ; "a call with no command never runs")]
+    #[test_case(PYTHON_EXECUTION_TOOL_NAME, json!({ "code": DEADLINE_CODE }) => Some(Duration::from_secs(PYTHON_EXECUTION_DEFAULT_TIMEOUT_SECS)) ; "an omitted python deadline is the default one")]
+    #[test_case(PYTHON_EXECUTION_TOOL_NAME, json!({ "code": DEADLINE_CODE, "timeoutSec": PYTHON_EXECUTION_MAX_TIMEOUT_SECS }) => Some(Duration::from_secs(PYTHON_EXECUTION_MAX_TIMEOUT_SECS)) ; "the python maximum is itself allowed")]
+    #[test_case(PYTHON_EXECUTION_TOOL_NAME, json!({ "code": DEADLINE_CODE, "timeoutSec": PYTHON_EXECUTION_MAX_TIMEOUT_SECS + 1 }) => None ; "a python deadline past the maximum is refused rather than clamped")]
+    #[test_case(PYTHON_EXECUTION_TOOL_NAME, json!({ "code": DEADLINE_CODE, "timeout": PYTHON_EXECUTION_MAX_TIMEOUT_SECS }) => None ; "an unknown python field is refused")]
     #[test_case("file_read", json!({ "timeoutSec": 1 }) => None ; "a tool without a deadline has none to report")]
     fn a_header_deadline_is_the_one_the_executor_will_enforce(
         tool: &str,
@@ -5781,95 +4185,6 @@ mod tests {
         raw_input: Value,
     ) -> Option<String> {
         requested_workdir(tool, &raw_input, Path::new(PROJECT_CWD))
-    }
-
-    #[test_case(true; "cancelled_before_first_execution_poll")]
-    #[test_case(false; "expired_before_first_execution_poll")]
-    fn unpolled_remote_execution_remains_releasable(cancelled: bool) {
-        let temp = TempDir::new().unwrap();
-        let (trigger, cancel) = CancelToken::new();
-        if cancelled {
-            trigger.cancel();
-        }
-        let ctx = context(temp.path(), Arc::new(ToolRegistry::new()), cancel);
-        let deadline = if cancelled {
-            Instant::now() + REMOTE_EXECUTION_TIMEOUT
-        } else {
-            Instant::now()
-        };
-        let mut started = false;
-        let mut polled = false;
-        let result = smol::block_on(race_remote_execution(&ctx, deadline, &mut started, async {
-            polled = true;
-        }));
-        assert!(!started);
-        assert!(!polled);
-        if cancelled {
-            const CANCELLED: &str = "cancelled";
-            assert_eq!(result.unwrap_err(), CANCELLED);
-        } else {
-            assert_eq!(result.unwrap(), None);
-        }
-    }
-
-    #[test]
-    fn polled_remote_execution_remains_uncertain_on_cancellation() {
-        const CANCELLED: &str = "cancelled";
-        let temp = TempDir::new().unwrap();
-        let (trigger, cancel) = CancelToken::new();
-        let ctx = context(temp.path(), Arc::new(ToolRegistry::new()), cancel);
-        let mut started = false;
-        let result = smol::block_on(async {
-            let mut execution = Box::pin(race_remote_execution(
-                &ctx,
-                Instant::now() + REMOTE_EXECUTION_TIMEOUT,
-                &mut started,
-                future::pending::<()>(),
-            ));
-            assert!(future::poll_once(&mut execution).await.is_none());
-            trigger.cancel();
-            execution.await
-        });
-        assert_eq!(result.unwrap_err(), CANCELLED);
-        assert!(started);
-    }
-
-    #[test]
-    fn remote_file_result_uses_the_embedded_specialized_adapter() {
-        let output = FileReadOutput::File {
-            path: "remote/src/lib.rs".into(),
-            relative_path: "src/lib.rs".into(),
-            text: "fn main() {}".into(),
-            numbered_text: "1: fn main() {}".into(),
-            line_start: 1,
-            line_end: 1,
-            total_lines: 1,
-            truncated: false,
-            limit_clamped_to: None,
-            read_only_notice: None,
-        };
-        let model_output = output.model_text().into_owned();
-        let embedded = file_read_result(output.clone(), None);
-        let remote = remote_result(
-            ToolKind::FileRead,
-            &Input::FileRead(FileReadInput {
-                file_path: "remote/src/lib.rs".into(),
-                offset: None,
-                limit: None,
-            }),
-            RemoteToolResultEnvelope {
-                model_output: model_output.clone(),
-                structured_content: serde_json::to_value(output).expect("structured result"),
-                is_error: false,
-            },
-            TokenScale::UNIT,
-        );
-        assert_eq!(
-            remote.output.unwrap().as_text(),
-            embedded.output.unwrap().as_text()
-        );
-        assert_eq!(remote.model_output.as_deref(), Some(model_output.as_str()));
-        assert!(remote.remote_written_paths);
     }
 
     fn fetched_pdf(attached: bool) -> WebfetchOutput {
@@ -5923,286 +4238,6 @@ mod tests {
         );
         let card = serde_json::to_string(&result.output.unwrap()).unwrap();
         assert!(!card.contains(PDF_DATA), "{card}");
-    }
-
-    /// A remote Workcell attaches outside the host's page budget, so its PDF
-    /// is dropped from the card and the model is told to fetch the text.
-    #[test_case(true ; "an_attached_pdf_is_dropped_and_explained")]
-    #[test_case(false ; "a_result_without_one_is_left_alone")]
-    fn a_remote_pdf_never_reaches_the_model_or_the_card(attached: bool) {
-        let remote = remote_result(
-            ToolKind::Webfetch,
-            &Input::Webfetch(serde_json::from_value(json!({ "url": PDF_URL })).unwrap()),
-            RemoteToolResultEnvelope {
-                model_output: PDF_MODEL_TEXT.into(),
-                structured_content: serde_json::to_value(fetched_pdf(attached)).unwrap(),
-                is_error: false,
-            },
-            TokenScale::UNIT,
-        );
-
-        assert!(remote.documents.is_empty());
-        assert_eq!(
-            remote.model_suffix.as_deref(),
-            attached.then_some(REMOTE_PDF_NOT_ATTACHED)
-        );
-        let card = serde_json::to_string(&remote.output.unwrap()).unwrap();
-        assert!(!card.contains(PDF_DATA), "{card}");
-    }
-
-    fn environment_fixture(populated: bool) -> ExecutionEnvironmentOutput {
-        ExecutionEnvironmentOutput {
-            version: "1",
-            snapshot_revision: "remote-snapshot".into(),
-            scope: "remote host",
-            os: OsDescriptor {
-                family: "remote-os",
-                architecture: "remote-arch",
-                path_style: "posix",
-                kernel_release: populated.then(|| "9.8.7".into()),
-                distribution: populated.then(|| "Remote Distribution".into()),
-                wsl: populated,
-                system_package_manager: SystemPackageManagerDescriptor {
-                    name: "apt",
-                    available: populated,
-                    executable: populated.then_some("apt-get"),
-                    version: populated.then(|| "2.8.3".into()),
-                },
-            },
-            runtime: RuntimeDescriptor {
-                name: "remote-runtime",
-                version: "9.8.7",
-            },
-            execution: ExecutionEnvironmentExecution {
-                shell: "remote-shell",
-                sandbox: "remote-sandbox",
-                network_access: "remote-network",
-                environment_inheritance: "remote-inheritance",
-                privilege: PrivilegeDescriptor {
-                    effective_root: populated.then_some(false),
-                    non_interactive_sudo: if populated {
-                        "available"
-                    } else {
-                        SUDO_NOT_APPLICABLE
-                    },
-                },
-            },
-            container: ContainerDescriptor {
-                kind: "remote-container",
-                evidence: if populated {
-                    vec!["cgroup", "marker"]
-                } else {
-                    vec![]
-                },
-            },
-            workspace: WorkspaceDescriptor {
-                git: GitDescriptor {
-                    available: populated,
-                    repository: if populated {
-                        GIT_REPOSITORY_YES
-                    } else {
-                        GIT_REPOSITORY_NO
-                    },
-                },
-                package_manager: PackageManagerDescriptor {
-                    declared: populated.then(|| DeclaredPackageManager {
-                        name: "pnpm".into(),
-                        version: Some("10.0.0".into()),
-                    }),
-                    inferred: Some("npm".into()),
-                    lockfiles: if populated {
-                        vec!["pnpm-lock.yaml"]
-                    } else {
-                        vec![]
-                    },
-                },
-            },
-            tool_groups: ToolGroupDisclosure {
-                files: populated,
-                web: populated,
-                shell: populated,
-                code: populated,
-                source_code: populated,
-            },
-            commands: vec![
-                CommandDescriptor {
-                    id: "remote-command",
-                    available: true,
-                    version: Some("3.2.1".into()),
-                },
-                CommandDescriptor {
-                    id: "unversioned-command",
-                    available: true,
-                    version: None,
-                },
-                CommandDescriptor {
-                    id: "missing-command",
-                    available: false,
-                    version: None,
-                },
-            ],
-        }
-    }
-
-    #[test_case(true, false; "populated")]
-    #[test_case(false, false; "sparse")]
-    #[test_case(true, true; "remote_error_flag")]
-    fn remote_environment_card_matches_local_and_restores(populated: bool, is_error: bool) {
-        let output = environment_fixture(populated);
-        let structured_content = serde_json::to_value(&output).expect("serialized Workcell output");
-        let local = environment_result(
-            ExecutionEnvironmentResult {
-                output,
-                model_text: REMOTE_ENVIRONMENT_MODEL_TEXT.into(),
-            },
-            None,
-        );
-        let remote = remote_result(
-            ToolKind::Environment,
-            &Input::Environment,
-            RemoteToolResultEnvelope {
-                structured_content,
-                model_output: REMOTE_ENVIRONMENT_MODEL_TEXT.into(),
-                is_error,
-            },
-            TokenScale::UNIT,
-        );
-        assert_eq!(remote.is_error, is_error);
-        assert_eq!(
-            remote.model_output.as_deref(),
-            Some(REMOTE_ENVIRONMENT_MODEL_TEXT)
-        );
-        assert!(local.model_output.is_none());
-        let local = local.output.expect("local card");
-        let remote = remote.output.expect("remote card");
-        assert!(matches!(remote, ToolOutput::Environment { .. }));
-        assert_eq!(
-            serde_json::to_value(&remote).unwrap(),
-            serde_json::to_value(&local).unwrap()
-        );
-        assert_eq!(remote.as_text(), local.as_text());
-        let restored: ToolOutput =
-            serde_json::from_str(&serde_json::to_string(&remote).unwrap()).unwrap();
-        assert!(matches!(restored, ToolOutput::Environment { .. }));
-        assert_eq!(restored.as_text(), remote.as_text());
-        let text = restored.as_text();
-        for fact in [
-            "remote-os/remote-arch",
-            "remote-shell",
-            "remote-runtime",
-            "remote-container",
-            "remote-inheritance",
-            "remote-command",
-        ] {
-            assert!(text.contains(fact), "{text}");
-        }
-        if populated {
-            assert!(text.contains("apt 2.8.3 (apt-get)"), "{text}");
-            assert!(text.contains("pnpm 10.0.0 declared"), "{text}");
-        } else {
-            assert!(text.contains("npm inferred"), "{text}");
-        }
-    }
-
-    #[test_case(json!(null), false; "null")]
-    #[test_case(json!({}), false; "missing_fields")]
-    #[test_case(json!({"os": false}), false; "wrong_type")]
-    #[test_case(json!({"error": "unavailable"}), true; "remote_error_payload")]
-    fn malformed_remote_environment_is_an_error(structured_content: Value, is_error: bool) {
-        let result = remote_result(
-            ToolKind::Environment,
-            &Input::Environment,
-            RemoteToolResultEnvelope {
-                structured_content,
-                model_output: REMOTE_ENVIRONMENT_MODEL_TEXT.into(),
-                is_error,
-            },
-            TokenScale::UNIT,
-        );
-        assert!(result.is_error);
-        assert!(
-            result
-                .output
-                .unwrap_err()
-                .starts_with(INVALID_REMOTE_RESULT)
-        );
-    }
-
-    #[test_case(true; "retention_gap")]
-    #[test_case(false; "intra_page_gap")]
-    fn remote_progress_reports_a_gap_before_ordered_output(retention_gap: bool) {
-        let root = TempDir::new().unwrap();
-        let registry = Arc::new(ToolRegistry::new());
-        let (_, cancel) = CancelToken::new();
-        let mut ctx = context(root.path(), registry, cancel);
-        let (sender, receiver) = flume::unbounded();
-        ctx.live_sink = Some(sender);
-        let execution_id = OperationId::new("execution").unwrap();
-        let mut status = OperationStatus {
-            handle: OperationHandle {
-                preparation_id: OperationId::new("preparation").unwrap(),
-                invocation_id: Some(OperationId::new("invocation").unwrap()),
-                execution_id: Some(execution_id.clone()),
-                expires_at_unix_ms: Some(1),
-            },
-            state: OperationState::Running,
-            progress: vec![
-                OperationProgress {
-                    execution_id: execution_id.clone(),
-                    sequence: 4,
-                    kind: OperationProgressKind::Started,
-                    chunk: String::new(),
-                },
-                OperationProgress {
-                    execution_id,
-                    sequence: if retention_gap { 5 } else { 6 },
-                    kind: OperationProgressKind::Stdout,
-                    chunk: "ordered output".into(),
-                },
-            ],
-            progress_metadata: SequenceMetadata {
-                first_retained_sequence: Some(4),
-                next_sequence: if retention_gap { 6 } else { 7 },
-                gap_before_first: retention_gap,
-            },
-        };
-        let mut progress = RemoteProgress::new(&ctx);
-        assert_eq!(progress.publish(&status), retention_gap);
-        assert!(matches!(
-            receiver.recv().unwrap(),
-            ToolLive::Annotation(message) if message == REMOTE_PROGRESS_GAP
-        ));
-        if retention_gap {
-            assert!(matches!(receiver.recv().unwrap(), ToolLive::Buf(_)));
-            assert!(progress.publish(&status));
-            assert_eq!(progress.after_sequence(), 5);
-            assert!(receiver.try_recv().is_err());
-            return;
-        }
-        assert!(!progress.publish(&status));
-        assert!(receiver.try_recv().is_err());
-        assert_eq!(progress.after_sequence(), 0);
-        let mut without_sink = RemoteProgress::new(&ctx);
-        without_sink.sink = None;
-        assert!(!without_sink.publish(&status));
-        assert_eq!(without_sink.next_sequence, progress.next_sequence);
-        status.progress[0].sequence = 1;
-        status.progress[1].sequence = 3;
-        status.progress_metadata.first_retained_sequence = Some(1);
-        status.progress_metadata.next_sequence = 4;
-        assert!(!progress.publish(&status));
-        assert_eq!(progress.after_sequence(), 1);
-        status.progress[0].sequence = 2;
-        assert!(progress.publish(&status));
-        assert_eq!(progress.after_sequence(), 3);
-        let published = receiver.len();
-        assert!(progress.publish(&status));
-        assert_eq!(receiver.len(), published);
-        status.progress.clear();
-        assert!(progress.publish(&status));
-        status.progress_metadata.next_sequence = 5;
-        assert!(!progress.publish(&status));
-        assert_eq!(progress.after_sequence(), 3);
     }
 
     pub(super) fn context(
@@ -7125,7 +5160,6 @@ mod tests {
     }
 
     const RECORDED_FILE: &str = "notes.md";
-    const REMOTE_SUBDIRECTORY: &str = "sub";
 
     fn recorded(paths: &[&str]) -> Option<RecordScope> {
         Some(RecordScope::Paths(
@@ -7170,30 +5204,6 @@ mod tests {
             smol::block_on(invocation.preflight(&ctx)).expect("preflight");
         }
         invocation.record_scope(&ctx, &root)
-    }
-
-    #[test_case(REMOTE_SUBDIRECTORY, "rm x" => recorded(&["sub/x"]) ; "a_target_lands_under_the_cursor")]
-    #[test_case(CURRENT_WORKDIR, "rm /workspace/x" => Some(RecordScope::Workspace) ; "an_absolute_target_is_unplaced")]
-    #[test_case(CURRENT_WORKDIR, "ls /tmp" => None ; "a_read_records_nothing")]
-    #[test_case(CURRENT_WORKDIR, "cargo fmt" => Some(RecordScope::Workspace) ; "an_opaque_line_records_everything")]
-    #[test_case(CURRENT_WORKDIR, &too_deep_to_parse() => Some(RecordScope::Workspace) ; "an_unparsed_line_records_everything")]
-    fn a_remote_line_records_what_it_names_under_its_cursor(
-        cwd: &str,
-        command: &str,
-    ) -> Option<RecordScope> {
-        let startup = serde_json::to_string(&REMOTE_SHELL_ASSUMPTIONS).expect("assumptions");
-        let resources: Vec<host_contract::ResourceIntent> = serde_json::from_value(json!([
-            {"resourceId": "cwd", "scope": ["cwd"], "display": cwd, "access": "traverse", "revision": null},
-            {"resourceId": "command", "scope": ["command"], "display": command, "access": "execute", "revision": null},
-            {"resourceId": "startup", "scope": ["startup"], "display": startup, "access": "inspect", "revision": null},
-        ]))
-        .expect("resource intents");
-        remote_shell_scope(&resources)
-    }
-
-    #[test]
-    fn a_remote_line_in_an_unreviewed_shape_records_everything() {
-        assert_eq!(remote_shell_scope(&[]), Some(RecordScope::Workspace));
     }
 
     fn confined_read_preflight_rows(root: &Path, command: &str) -> Vec<bool> {
@@ -8748,14 +6758,12 @@ mod tests {
         shell_status(&output)
     }
 
-    /// Workcell's flags place a command's failure, never its output. A host
-    /// returns a finished command as a success whatever its exit, so the remote
-    /// result keeps the command's own status over the envelope's.
+    /// Workcell's flags place a command's failure, never its output.
     #[test_case(0, false, false => (false, None) ; "a_clean_exit")]
     #[test_case(FAILING_EXIT_CODE, false, false => (true, None) ; "a_failed_command_states_no_reason")]
     #[test_case(0, false, true => (true, None) ; "an_exceeded_output_limit_states_no_reason")]
     #[test_case(FAILING_EXIT_CODE, true, false => (true, Some(ToolFailure::Timeout)) ; "a_timed_out_command")]
-    fn a_command_fails_by_its_flags_locally_and_remotely(
+    fn a_command_fails_by_its_flags(
         exit_code: i32,
         timed_out: bool,
         output_limit_exceeded: bool,
@@ -8764,24 +6772,8 @@ mod tests {
         output.stdout = MISLEADING_OUTPUT.into();
         output.timed_out = timed_out;
         output.output_limit_exceeded = output_limit_exceeded;
-        let remote = remote_result(
-            ToolKind::Shell,
-            &Input::parse(ToolKind::Shell, json!({"command": DEADLINE_COMMAND}))
-                .expect("valid input"),
-            RemoteToolResultEnvelope {
-                structured_content: serde_json::to_value(&output).expect("structured output"),
-                model_output: MISLEADING_OUTPUT.into(),
-                is_error: false,
-            },
-            TokenScale::UNIT,
-        );
         let local =
             shell_result_parts(output, MISLEADING_OUTPUT.into(), None, &Redactor::default());
-
-        assert_eq!(
-            (remote.is_error, remote.failure),
-            (local.is_error, local.failure)
-        );
         (local.is_error, local.failure)
     }
 
@@ -9390,42 +7382,6 @@ mod tests {
     }
 
     #[test]
-    fn a_tracked_remote_shell_publishes_rows_without_a_transcript_sink() {
-        let root = TempDir::new().unwrap();
-        let mut ctx = context(
-            root.path(),
-            Arc::new(ToolRegistry::new()),
-            CancelToken::none(),
-        );
-        let live = ShellLive::default();
-        ctx.shell_live = Some(live.clone());
-        let execution_id = OperationId::new("execution").unwrap();
-        let status = OperationStatus {
-            handle: OperationHandle {
-                preparation_id: OperationId::new("preparation").unwrap(),
-                invocation_id: Some(OperationId::new("invocation").unwrap()),
-                execution_id: Some(execution_id.clone()),
-                expires_at_unix_ms: Some(1),
-            },
-            state: OperationState::Running,
-            progress: vec![OperationProgress {
-                execution_id,
-                sequence: 1,
-                kind: OperationProgressKind::Stdout,
-                chunk: OBSERVED_ROW.into(),
-            }],
-            progress_metadata: SequenceMetadata {
-                first_retained_sequence: Some(1),
-                next_sequence: 2,
-                gap_before_first: false,
-            },
-        };
-
-        assert!(RemoteProgress::new(&ctx).publish(&status));
-        assert_eq!(observed_rows(&live), [OBSERVED_ROW]);
-    }
-
-    #[test]
     fn a_bar_on_one_stream_does_not_overwrite_the_other() {
         // A row belongs to the stream that drew it, so the renderers are
         // separate; the buffer is shared because arrival order is what a reader
@@ -9507,15 +7463,8 @@ mod tests {
     /// a tool from the registry without a word.
     #[test]
     fn every_published_spec_resolves_to_a_tool_kind() {
-        let mut published: Vec<&str> = workcell::files::specs(ALLOW_WRITE)
+        let mut published: Vec<&str> = canonical_specs()
             .into_iter()
-            .chain(workcell::web::specs(
-                2026,
-                &WebsearchExecutionConfiguration::default(),
-            ))
-            .chain(workcell::shell::specs())
-            .chain(workcell::source_code_graph::specs())
-            .chain(std::iter::once(workcell::environment::spec()))
             .map(|spec| spec.name)
             .collect();
         published.sort_unstable();
@@ -9526,6 +7475,68 @@ mod tests {
             .collect();
         known.sort_unstable();
         assert_eq!(published, known);
+    }
+
+    #[test]
+    fn published_specs_keep_their_order_titles_and_annotations() {
+        const READ: [Option<bool>; 4] = [Some(true), Some(false), Some(true), Some(false)];
+        const WEB: [Option<bool>; 4] = [Some(true), None, None, Some(true)];
+        let expected = [
+            ("file_read", Some("Read file or directory"), READ),
+            ("file_glob", Some("Glob files"), READ),
+            ("file_grep", Some("Search file contents"), READ),
+            (
+                "file_write",
+                Some("Write file"),
+                [Some(false), Some(true), Some(true), Some(false)],
+            ),
+            (
+                "file_edit",
+                Some("Edit file"),
+                [Some(false), Some(true), Some(false), Some(false)],
+            ),
+            (
+                "file_apply_patch",
+                Some("Apply file patch"),
+                [Some(false), Some(true), Some(false), Some(false)],
+            ),
+            ("file_index", Some("Index source file or directory"), READ),
+            ("websearch", None, WEB),
+            ("webfetch", None, WEB),
+            (
+                "shell",
+                Some("Execute shell command"),
+                [Some(false), Some(true), Some(false), Some(true)],
+            ),
+            ("source_code_context", Some("Find code for a task"), READ),
+            (
+                "source_code_refs",
+                Some("List callers, call sites and reach"),
+                READ,
+            ),
+            (
+                "execution_environment",
+                Some("Inspect execution environment"),
+                [Some(false), Some(false), Some(false), Some(true)],
+            ),
+        ];
+        let published: Vec<_> = canonical_specs()
+            .into_iter()
+            .map(|spec| {
+                let hints = spec.annotations;
+                (
+                    spec.name,
+                    spec.title,
+                    [
+                        hints.read_only_hint,
+                        hints.destructive_hint,
+                        hints.idempotent_hint,
+                        hints.open_world_hint,
+                    ],
+                )
+            })
+            .collect();
+        assert_eq!(published, expected);
     }
 
     #[test]
@@ -10558,7 +8569,7 @@ mod tests {
                 previous: None,
             },
             "fn new() {}\n".into(),
-            None,
+            Path::new(PROJECT_ROOT),
         )
         .output
         .expect("write output");
@@ -10629,106 +8640,10 @@ mod tests {
         }
     }
 
-    fn remote_change(kind: ToolKind, applied: bool) -> (Input, Value) {
-        let diff = FileDiff {
-            file: EDIT_PATH.into(),
-            relative_path: EDIT_RELATIVE_PATH.into(),
-            patch: EDIT_PATCH.into(),
-            additions: 1,
-            deletions: 1,
-            truncated: false,
-        };
-        let (input, output) = match kind {
-            ToolKind::FileWrite => (
-                json!({ "filePath": EDIT_PATH, "content": NEW_CONTENT }),
-                serde_json::to_value(FileWriteOutput {
-                    kind: workcell::files::FileWriteKind::Write,
-                    path: EDIT_PATH.into(),
-                    relative_path: EDIT_RELATIVE_PATH.into(),
-                    existed: false,
-                    applied,
-                    diff,
-                    previous: None,
-                }),
-            ),
-            ToolKind::FileEdit => (
-                json!({ "filePath": EDIT_PATH, "oldString": OLD_CONTENT, "newString": NEW_CONTENT }),
-                serde_json::to_value(FileEditOutput {
-                    kind: workcell::files::FileEditKind::Edit,
-                    path: EDIT_PATH.into(),
-                    relative_path: EDIT_RELATIVE_PATH.into(),
-                    applied,
-                    diff,
-                }),
-            ),
-            _ => (
-                json!({ "patchText": update_patch("beta") }),
-                serde_json::to_value(FileApplyPatchOutput {
-                    kind: workcell::files::FilePatchKind::Patch,
-                    applied,
-                    diff: diff.patch.clone(),
-                    files: vec![workcell::files::FileMutation {
-                        file_path: EDIT_PATH.into(),
-                        relative_path: EDIT_RELATIVE_PATH.into(),
-                        mutation_type: workcell::files::FileMutationType::Update,
-                        patch: diff.patch,
-                        additions: 1,
-                        deletions: 1,
-                        truncated: false,
-                        move_path: None,
-                    }],
-                    truncated: false,
-                }),
-            ),
-        };
-        (
-            Input::parse(kind, input).expect(EXPECT_APPLIED_FLAG),
-            output.expect(EXPECT_APPLIED_FLAG),
-        )
-    }
-
-    /// Workcell runs a local change before it reports one, so only a remote
-    /// host can answer with a change it did not write. The record says so
-    /// beside the suffix the model reads.
-    #[test_case(ToolKind::FileWrite, true ; "a_remote_write_that_landed")]
-    #[test_case(ToolKind::FileWrite, false ; "a_remote_write_that_did_not_land")]
-    #[test_case(ToolKind::FileEdit, true ; "a_remote_edit_that_landed")]
-    #[test_case(ToolKind::FileEdit, false ; "a_remote_edit_that_did_not_land")]
-    #[test_case(ToolKind::FileApplyPatch, true ; "a_remote_patch_that_landed")]
-    #[test_case(ToolKind::FileApplyPatch, false ; "a_remote_patch_that_did_not_land")]
-    fn a_remote_change_says_whether_it_landed(kind: ToolKind, applied: bool) {
-        let (input, structured_content) = remote_change(kind, applied);
-        let result = remote_result(
-            kind,
-            &input,
-            RemoteToolResultEnvelope {
-                model_output: EDIT_PATCH.into(),
-                structured_content,
-                is_error: false,
-            },
-            TokenScale::UNIT,
-        );
-
-        assert_eq!(
-            result.model_suffix.as_deref(),
-            (!applied).then_some(NOT_APPLIED),
-            "{EXPECT_APPLIED_FLAG}"
-        );
-        let output = result.output.expect(EXPECT_APPLIED_FLAG);
-        assert_eq!(landed(&output), applied, "{EXPECT_APPLIED_FLAG}");
-    }
-
-    #[test_case(true, false, None ; "local_applied")]
-    #[test_case(false, false, None ; "local_not_applied")]
-    #[test_case(true, true, None ; "local_truncated")]
-    #[test_case(true, false, Some(false) ; "remote_single_edit")]
-    #[test_case(true, false, Some(true) ; "remote_replace_all")]
-    #[test_case(false, true, Some(false) ; "remote_not_applied_truncated")]
-    fn edit_results_preserve_positioned_patches(
-        applied: bool,
-        truncated: bool,
-        remote_replace_all: Option<bool>,
-    ) {
+    #[test_case(true, false ; "applied")]
+    #[test_case(false, false ; "not_applied")]
+    #[test_case(true, true ; "truncated")]
+    fn edit_results_preserve_positioned_patches(applied: bool, truncated: bool) {
         let output = FileEditOutput {
             kind: workcell::files::FileEditKind::Edit,
             path: EDIT_PATH.into(),
@@ -10743,31 +8658,7 @@ mod tests {
                 truncated,
             },
         };
-        let model_output = output.model_text().into_owned();
-        let result = if let Some(replace_all) = remote_replace_all {
-            let input = Input::parse(
-                ToolKind::FileEdit,
-                json!({
-                    "filePath": EDIT_PATH,
-                    "oldString": OLD_CONTENT,
-                    "newString": NEW_CONTENT,
-                    "replaceAll": replace_all,
-                }),
-            )
-            .expect(EDIT_PATCH_MSG);
-            remote_result(
-                ToolKind::FileEdit,
-                &input,
-                RemoteToolResultEnvelope {
-                    model_output: model_output.clone(),
-                    structured_content: serde_json::to_value(output).expect(EDIT_PATCH_MSG),
-                    is_error: false,
-                },
-                TokenScale::UNIT,
-            )
-        } else {
-            file_edit_result(output)
-        };
+        let result = file_edit_result(output);
         assert!(!result.is_error, "{EDIT_PATCH_MSG}");
         assert_eq!(
             result.written_paths,
@@ -10779,12 +8670,7 @@ mod tests {
             (!applied).then_some(NOT_APPLIED),
             "{EDIT_PATCH_MSG}"
         );
-        assert_eq!(result.remote_written_paths, remote_replace_all.is_some());
-        assert_eq!(
-            result.model_output.as_deref(),
-            remote_replace_all.map(|_| model_output.as_str()),
-            "{EDIT_PATCH_MSG}"
-        );
+        assert_eq!(result.model_output, None, "{EDIT_PATCH_MSG}");
         let ToolOutput::Patch {
             files,
             applied: landed,
@@ -10820,7 +8706,7 @@ mod tests {
                 previous: previous.map(str::to_owned),
             },
             NEW_CONTENT.into(),
-            None,
+            Path::new(PROJECT_ROOT),
         )
         .output
         .expect("write output")
@@ -10929,78 +8815,9 @@ mod tests {
         );
     }
 
-    const REMOTE_CWD: &str = "project";
-    const REMOTE_TARGET: &str = "/project/src/lib.rs";
-    const REMOTE_MOVED: &str = "/project/src/moved.rs";
-    const REMOTE_ABSOLUTE: &str = "/workspace/project/src/lib.rs";
-    const REMOTE_MOVE_PATCH: &str =
-        "*** Begin Patch\n*** Update File: src/lib.rs\n*** Move to: src/moved.rs\n*** End Patch";
-
-    /// A remote write is prepared against the file as the host sees it, so its
-    /// keys name that file from the workspace root however a relative call
-    /// spells it. Shell and reads name nothing, exactly as they do locally.
-    #[test_case(ToolKind::FileWrite, json!({"filePath": "src/lib.rs", "content": ""}), &[REMOTE_TARGET] ; "relative_write")]
-    #[test_case(ToolKind::FileEdit, json!({"filePath": "./src/../src/lib.rs", "oldString": "a", "newString": "b"}), &[REMOTE_TARGET] ; "folded_edit")]
-    #[test_case(ToolKind::FileEdit, json!({"filePath": REMOTE_ABSOLUTE, "oldString": "a", "newString": "b"}), &[REMOTE_ABSOLUTE] ; "absolute_edit_keeps_its_spelling")]
-    #[test_case(ToolKind::FileApplyPatch, json!({"patchText": REMOTE_MOVE_PATCH}), &[REMOTE_TARGET, REMOTE_MOVED] ; "patch_names_every_file")]
-    #[test_case(ToolKind::Shell, json!({"command": "echo > src/lib.rs"}), &[] ; "shell_names_nothing")]
-    #[test_case(ToolKind::FileRead, json!({"filePath": "src/lib.rs"}), &[] ; "read_names_nothing")]
-    fn remote_writes_lock_the_host_files_they_prepare(
-        kind: ToolKind,
-        input: Value,
-        expected: &[&str],
-    ) {
-        let input = Input::parse(kind, input).expect("valid input");
-        let expected = expected
-            .iter()
-            .map(|path| LockKey::Remote((*path).to_owned()))
-            .collect::<Vec<_>>();
-        assert_eq!(remote_write_keys(&input, REMOTE_CWD), expected);
-    }
-
-    #[test_case(ToolKind::FileWrite, json!({"filePath": "src/lib.rs", "content": ""}) => recorded(&["project/src/lib.rs"]) ; "a_relative_write_lands_under_the_cursor")]
-    #[test_case(ToolKind::FileApplyPatch, json!({"patchText": REMOTE_MOVE_PATCH}) => recorded(&["project/src/lib.rs", "project/src/moved.rs"]) ; "a_patch_records_every_file")]
-    #[test_case(ToolKind::FileEdit, json!({"filePath": REMOTE_ABSOLUTE, "oldString": "a", "newString": "b"}) => Some(RecordScope::Workspace) ; "an_absolute_write_is_unplaced")]
-    #[test_case(ToolKind::FileEdit, json!({"filePath": "./src/../src/lib.rs", "oldString": "a", "newString": "b"}) => Some(RecordScope::Workspace) ; "a_parent_step_is_unplaced")]
-    #[test_case(ToolKind::Environment, json!({}) => Some(RecordScope::Workspace) ; "a_call_naming_no_file_records_everything")]
-    fn a_remote_write_records_the_files_it_names(
-        kind: ToolKind,
-        input: Value,
-    ) -> Option<RecordScope> {
-        let input = Input::parse(kind, input).expect("valid input");
-        Some(remote_write_scope(&input, REMOTE_CWD))
-    }
-
-    const REMOTE_RELATIVE_TARGET: &str = "src/lib.rs";
-    const REMOTE_MOVE_PATCH_FILES: &str = "src/lib.rs, src/moved.rs";
     const HOST_REFUSAL: &str = "Prepared resource changed before publication: src/lib.rs";
-    const OTHER_FAILURE_CODE: &str = "filesystem_io";
 
-    /// The host refuses a write whose file changed after it was prepared, and
-    /// publishes nothing, so the agent is told to read the file again as it is
-    /// locally. Any other failure keeps the host's words.
-    #[test_case(ToolKind::FileWrite, json!({"filePath": REMOTE_RELATIVE_TARGET, "content": ""}), STALE_RESOURCE_CODE, Some(REMOTE_RELATIVE_TARGET) ; "stale_write")]
-    #[test_case(ToolKind::FileEdit, json!({"filePath": REMOTE_ABSOLUTE, "oldString": "a", "newString": "b"}), STALE_RESOURCE_CODE, Some(REMOTE_ABSOLUTE) ; "stale_edit_keeps_its_spelling")]
-    #[test_case(ToolKind::FileApplyPatch, json!({"patchText": REMOTE_MOVE_PATCH}), STALE_RESOURCE_CODE, Some(REMOTE_MOVE_PATCH_FILES) ; "stale_patch_names_every_file")]
-    #[test_case(ToolKind::FileWrite, json!({"filePath": REMOTE_RELATIVE_TARGET, "content": ""}), OTHER_FAILURE_CODE, None ; "other_write_failure")]
-    #[test_case(ToolKind::Shell, json!({"command": "true"}), STALE_RESOURCE_CODE, None ; "shell_keeps_the_host_message")]
-    fn a_stale_remote_write_asks_for_a_re_read(
-        kind: ToolKind,
-        input: Value,
-        code: &str,
-        reread: Option<&str>,
-    ) {
-        let input = Input::parse(kind, input).expect("valid input");
-        let error = OperationError {
-            code: OperationId::new(code).unwrap(),
-            message: HOST_REFUSAL.to_owned(),
-        };
-        let expected = reread.map_or_else(|| HOST_REFUSAL.to_owned(), stale_read_message);
-        assert_eq!(remote_failure_message(&input, error), expected);
-    }
-
-    /// A host refuses with Workcell's own code, so a file failure lands in the
-    /// same bucket whether the tool ran here or on the host.
+    /// Each file failure lands in its own bucket.
     #[test_case(FilesystemError::RootEscape(HOST_REFUSAL.into()), ToolFailure::Denied ; "outside_the_root")]
     #[test_case(FilesystemError::ProtectedPath(HOST_REFUSAL.into()), ToolFailure::Denied ; "a_protected_path")]
     #[test_case(FilesystemError::NotFound(HOST_REFUSAL.into()), ToolFailure::NotFound ; "a_missing_path")]
@@ -11009,24 +8826,7 @@ mod tests {
     #[test_case(FilesystemError::Stale(HOST_REFUSAL.into()), ToolFailure::Other ; "a_stale_resource")]
     #[test_case(FilesystemError::Invalid(HOST_REFUSAL.into()), ToolFailure::InvalidInput ; "a_refused_request")]
     #[test_case(FilesystemError::Operation(HOST_REFUSAL.into()), ToolFailure::Other ; "a_failed_operation")]
-    fn a_file_failure_lands_in_one_bucket_locally_and_remotely(
-        error: FilesystemError,
-        failure: ToolFailure,
-    ) {
-        let input = Input::parse(
-            ToolKind::FileRead,
-            json!({"filePath": REMOTE_RELATIVE_TARGET}),
-        )
-        .expect("valid input");
-        let remote = remote_failure_result(
-            &input,
-            OperationError {
-                code: OperationId::new(error.code()).unwrap(),
-                message: HOST_REFUSAL.to_owned(),
-            },
-        );
-
-        assert_eq!(remote.failure, Some(failure));
+    fn a_file_failure_lands_in_its_bucket(error: FilesystemError, failure: ToolFailure) {
         assert_eq!(filesystem_error(error).failure, failure);
     }
 
@@ -11076,30 +8876,6 @@ mod tests {
         assert_eq!(error.message, PRIVATE_REFUSAL);
     }
 
-    /// A host reports only that an operation was cancelled, so it is a timeout
-    /// exactly when Caudra's own deadline passed and its caller did not cancel.
-    #[test_case(false, true => ToolFailure::Timeout ; "past_the_deadline")]
-    #[test_case(false, false => ToolFailure::Cancelled ; "before_the_deadline")]
-    #[test_case(true, true => ToolFailure::Cancelled ; "a_caller_that_cancelled_wins")]
-    fn a_remote_cancellation_is_a_timeout_only_past_the_deadline(
-        cancelled: bool,
-        expired: bool,
-    ) -> ToolFailure {
-        let root = TempDir::new().unwrap();
-        let (trigger, cancel) = CancelToken::new();
-        let ctx = context(root.path(), Arc::new(ToolRegistry::new()), cancel);
-        if cancelled {
-            trigger.cancel();
-        }
-        let now = Instant::now();
-        let deadline = if expired {
-            now
-        } else {
-            now + REMOTE_EXECUTION_TIMEOUT
-        };
-        remote_cancellation(&ctx, deadline)
-    }
-
     /// Workcell records every successful `file_read` against the tracker it is
     /// handed, `offset` or not, so the only thing standing between a 20-line
     /// mention and a later edit passing its staleness check on the whole file
@@ -11132,7 +8908,6 @@ mod tests {
                 whole_file: &whole_file,
                 slice: &slice,
                 vision: false,
-                remote_context: None,
             },
             &mut budget,
         ));
@@ -11165,7 +8940,6 @@ mod tests {
                 whole_file: &ctx,
                 slice: &ctx,
                 vision: false,
-                remote_context: None,
             },
             &mut budget,
         ));
@@ -12474,39 +10248,6 @@ mod tests {
         );
     }
 
-    /// A read on another host reaches neither the rest of the sidecar nor the
-    /// file its notes are on, so only a read that showed it whole words them,
-    /// unchecked.
-    #[test_case(1, false, Some(Original::Unchecked) ; "the_whole_sidecar")]
-    #[test_case(1, true, None ; "its_first_lines")]
-    #[test_case(2, false, None ; "its_last_lines")]
-    fn a_remote_read_words_only_the_notes_of_a_sidecar_it_showed_whole(
-        line_start: usize,
-        truncated: bool,
-        expected: Option<Original>,
-    ) {
-        let sidecar = photo_sidecar(PHOTO_SHA256).to_string();
-        let output = FileReadOutput::File {
-            path: format!("/project/{SIDECAR_FILE}"),
-            relative_path: SIDECAR_FILE.into(),
-            text: sidecar.clone(),
-            numbered_text: String::new(),
-            line_start,
-            line_end: line_start,
-            total_lines: line_start + usize::from(truncated),
-            truncated,
-            limit_clamped_to: None,
-            read_only_notice: None,
-        };
-
-        let read = remote_file_read_result(output, &sidecar);
-
-        assert_eq!(
-            read.model_suffix,
-            expected.and_then(|original| annotations::describe_sidecar(&sidecar, original))
-        );
-    }
-
     /// A sidecar on `PHOTO_FILE` whose notes were made on the file hashing to
     /// `recorded`.
     fn photo_sidecar(recorded: &str) -> Value {
@@ -13033,7 +10774,7 @@ mod code_intel_tool_tests {
                 if owner.as_ref() == OWNER && contract.as_ref() == CODE_INTEL_CONTRACT
         ));
         assert!(
-            super::canonical_remote_specs()
+            super::canonical_specs()
                 .iter()
                 .all(|spec| spec.name != CODE_INTEL_TOOL_NAME)
         );

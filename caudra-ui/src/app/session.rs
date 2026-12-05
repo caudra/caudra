@@ -232,18 +232,9 @@ fn reserve_failed(error: SessionError) -> String {
 }
 
 fn plan_target(plan: &PlanState) -> Option<StoredPlanTarget> {
-    plan.path().map_or_else(
-        || {
-            plan.reference()
-                .cloned()
-                .map(|reference| StoredPlanTarget::PlanRef { reference })
-        },
-        |path| {
-            Some(StoredPlanTarget::LocalPath {
-                path: path.to_string_lossy().into_owned(),
-            })
-        },
-    )
+    plan.path().map(|path| StoredPlanTarget::LocalPath {
+        path: path.to_string_lossy().into_owned(),
+    })
 }
 
 fn stored_subagent_outcome(outcome: Option<TaskOutcome>) -> StoredSubagentOutcome {
@@ -1487,15 +1478,9 @@ impl App {
         if self.cancelling_run.is_some() {
             return Err(REVERT_BUSY_MSG.into());
         }
-        Ok(self.state.session.workspace_binding().map_or_else(
-            || AppSession::new(&self.state.session.model, &self.state.session.cwd),
-            |binding| {
-                AppSession::new_with_workspace(
-                    &self.state.session.model,
-                    &self.state.session.cwd,
-                    binding.clone(),
-                )
-            },
+        Ok(AppSession::new(
+            &self.state.session.model,
+            &self.state.session.cwd,
         ))
     }
 
@@ -1676,21 +1661,16 @@ impl App {
         };
         let mut changes = self.changes.detach();
         let mut session = AppSession::clone(&self.state.session);
-        let workspace = self.workspace_session.clone();
         let config = self.snapshots_config;
         let (answer, restored) = flume::bounded(1);
         smol::spawn(async move {
             let step = match target {
                 Some((at, mode)) => {
                     changes
-                        .revert_session(&mut session, workspace.as_ref(), &at, mode, &config)
+                        .revert_session(&mut session, &at, mode, &config)
                         .await
                 }
-                None => {
-                    changes
-                        .unrevert_session(&mut session, workspace.as_ref())
-                        .await
-                }
+                None => changes.unrevert_session(&mut session).await,
             };
             let _ = answer.send(Box::new(Restored {
                 changes,
@@ -2023,16 +2003,7 @@ impl App {
             }
         };
         let placed = ForkTarget::placed(&fork, &self.state.session, place.as_ref(), None);
-        let mut child = placed.workspace_binding.map_or_else(
-            || AppSession::new(&self.state.session.model, placed.cwd),
-            |binding| {
-                AppSession::new_with_workspace(
-                    &self.state.session.model,
-                    placed.cwd,
-                    binding.clone(),
-                )
-            },
-        );
+        let mut child = AppSession::new(&self.state.session.model, placed.cwd);
         child.id = fork.id();
         child.meta = SessionMeta {
             system_prompt_profile: if self.state.system_prompt_profile_override {
@@ -2214,7 +2185,7 @@ impl App {
 
         child.copy_saved_outputs_from(self.state.session.id, history_output_ids(output_histories));
 
-        let (plan, warning) = match self.copy_plan(child.id) {
+        let (plan, warning) = match self.copy_plan() {
             Ok(plan) => (plan, None),
             Err(error) => (
                 PlanState::None,
@@ -2238,18 +2209,8 @@ impl App {
     }
 
     fn next_fork_title(&self) -> Result<String, String> {
-        let sessions = if self.workspace_session.is_some() {
-            let binding = self
-                .state
-                .session
-                .workspace_binding()
-                .ok_or_else(|| "Remote session workspace identity is unavailable".to_owned())?;
-            SessionDatabase::open_state(&self.storage)
-                .and_then(|database| database.list_for_workspace(binding))
-        } else {
-            AppSession::list(&self.state.session.cwd, &self.storage)
-        }
-        .map_err(|error| format!("Failed to number fork: {error}"))?;
+        let sessions = AppSession::list(&self.state.session.cwd, &self.storage)
+            .map_err(|error| format!("Failed to number fork: {error}"))?;
         Ok(fork_title(
             &self.state.session.title,
             sessions.iter().map(|session| session.title.as_str()),
@@ -2285,43 +2246,6 @@ impl App {
     ) -> Result<PreparedLoad, String> {
         if self.permission_mutation_pending() {
             return Err(PERMISSION_WORKER_BUSY.into());
-        }
-        self.features
-            .require_source(session.workspace_binding())
-            .map_err(|disabled| disabled.to_string())?;
-        if self.workspace_session.is_none() {
-            caudra_storage::workspace_binding::StoredWorkspaceBinding::validate_resume(
-                session.workspace_binding(),
-                None,
-            )
-            .map_err(|error| error.to_string())?;
-        }
-        let remote_binding = self
-            .workspace_session
-            .as_ref()
-            .map(|workspace| {
-                let binding =
-                    caudra_storage::workspace_binding::StoredWorkspaceBinding::new_with_cursor(
-                        workspace.binding().clone(),
-                        workspace.cursor().clone(),
-                        session
-                            .workspace_binding()
-                            .and_then(|binding| binding.cursor_label().map(str::to_owned)),
-                    )
-                    .map_err(|error| format!("Remote workspace identity is invalid: {error}"))?;
-                if session
-                    .workspace_binding()
-                    .is_none_or(|stored| !stored.exact_scope_eq(&binding))
-                {
-                    return Err("Session belongs to a different remote workspace cursor".to_owned());
-                }
-                Ok(binding)
-            })
-            .transpose()?;
-        if let Some(binding) = remote_binding {
-            session
-                .replace_workspace_cursor(binding)
-                .map_err(|error| error.to_string())?;
         }
         progress.phase(LoadPhase::Permissions);
         let permissions = Arc::new(self.permissions.fork_session(session.id));
@@ -2391,7 +2315,6 @@ impl App {
             self.reconcile_loaded_session(first, covered_anew);
         }
         self.refresh_record_index();
-        self.reconcile_plan_target();
         for w in self.state.warnings.drain(..) {
             self.status_bar.flash(w);
         }
@@ -2867,9 +2790,6 @@ impl App {
     /// Catches a worktree removed while Caudra runs, so its sessions are
     /// listed where they now live.
     pub(crate) fn move_back_from_removed_worktrees(&mut self) {
-        if self.workspace_session.is_some() {
-            return;
-        }
         match worktrees::reconcile(&self.storage, Path::new(&self.state.session.cwd)) {
             Ok(moved) if moved.is_empty() => {}
             Ok(moved) => self.flash(
@@ -2888,25 +2808,12 @@ impl App {
     fn session_rows(&self) -> Vec<SessionRow> {
         let live = self.live_sessions.load();
         let seen: HashSet<SessionId> = live.iter().map(|row| row.id).collect();
-        let stored = if self.workspace_session.is_some() {
-            let Some(binding) = self.state.session.workspace_binding() else {
-                tracing::warn!("failed to list remote sessions without a workspace identity");
-                return live.iter().cloned().collect();
-            };
-            SessionDatabase::open_state(&self.storage)
-                .and_then(|database| database.list_for_workspace_identity(binding))
-        } else {
-            AppSession::list(&self.state.session.cwd, &self.storage)
-        }
-        .unwrap_or_else(|error| {
-            tracing::warn!(%error, "failed to list stored sessions");
-            Vec::new()
-        });
-        let elsewhere = if self.workspace_session.is_some() {
-            Vec::new()
-        } else {
-            self.other_checkout_rows(&seen)
-        };
+        let stored =
+            AppSession::list(&self.state.session.cwd, &self.storage).unwrap_or_else(|error| {
+                tracing::warn!(%error, "failed to list stored sessions");
+                Vec::new()
+            });
+        let elsewhere = self.other_checkout_rows(&seen);
         let mut arrangements = SessionDatabase::open_state(&self.storage)
             .and_then(|database| database.arrangements())
             .unwrap_or_else(|error| {

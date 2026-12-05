@@ -52,8 +52,8 @@ fn automating(mut params: AcpParams) -> AcpParams {
 /// Switches automations on for the sessions `params` open.
 pub(super) fn automate(params: &mut AcpParams) {
     let resolve = Arc::clone(&params.runtime_resolver);
-    params.runtime_resolver = Arc::new(move |cwd, stored| {
-        let mut runtime = resolve(cwd, stored)?;
+    params.runtime_resolver = Arc::new(move |cwd| {
+        let mut runtime = resolve(cwd)?;
         runtime.config.features = FeatureFlags::NONE.with(Feature::Automations);
         Ok(runtime)
     });

@@ -371,10 +371,6 @@ impl TextField {
         self
     }
 
-    pub fn set_limit(&mut self, bytes: Option<usize>) {
-        self.limit = bytes;
-    }
-
     pub fn set_secret(&mut self, secret: bool) {
         self.secret = secret;
     }

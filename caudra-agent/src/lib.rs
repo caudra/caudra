@@ -50,11 +50,11 @@ pub use agent::{
     Agent, AgentParams, AgentRunParams, COMPACTION_ANCHOR, ConversationControl,
     DEFAULT_GOAL_CONTINUATION_LIMIT, EMPTY_RESPONSE_RULE, GoalError, GoalHandle, GoalResult,
     GoalSnapshot, GoalStatus, GoalVerdict, History, HistorySnapshot, InstructionBaseline,
-    InstructionSource, Instructions, LiveSwitch, LoadedInstructions, MAX_GOAL_CHARS,
-    MAX_GOAL_CONTINUATION_LIMIT, ProjectedHistory, SettingsChange, SharedHistory,
-    UNAVAILABLE_RESULT, find_subdirectory_instructions, goal_checkin_message, goal_kickoff_message,
-    goal_wait_message, is_instruction_file, is_run_failure_marker, project_for_inspection,
-    project_request, stored_todos,
+    Instructions, LiveSwitch, LoadedInstructions, MAX_GOAL_CHARS, MAX_GOAL_CONTINUATION_LIMIT,
+    ProjectedHistory, SettingsChange, SharedHistory, UNAVAILABLE_RESULT,
+    find_subdirectory_instructions, goal_checkin_message, goal_kickoff_message, goal_wait_message,
+    is_instruction_file, is_run_failure_marker, project_for_inspection, project_request,
+    stored_todos,
 };
 pub use cancel::{CancelMap, CancelToken, CancelTrigger};
 pub use caudra_config::{AgentConfig, PermissionsConfig, ToolOutputLines};
@@ -72,7 +72,6 @@ pub mod patch;
 pub mod permissions;
 pub mod prompt;
 pub mod pstack;
-pub mod remote_project_context;
 pub mod restart;
 pub mod scratch;
 pub mod script_journal;
@@ -84,8 +83,6 @@ pub mod shell_eta;
 mod shell_slots;
 pub mod skill_pack;
 mod stored_session;
-#[cfg(debug_assertions)]
-pub use stored_session::testing as resume_testing;
 mod subagent_history;
 pub mod template;
 #[cfg(debug_assertions)]
@@ -98,14 +95,12 @@ pub use tools::ToolFilter;
 pub mod automation;
 pub mod autopilot;
 pub mod types;
-pub mod workspace_transfer;
 pub mod worktree;
 pub use stored_session::{
     OpenTurn, StoredSession, latest_stored_session, load_stored_session,
     load_stored_session_observed, load_stored_session_with_cursor, open_stored_session,
     open_stored_session_with_cursor, open_stored_session_with_cursor_observed, record_tool_call,
-    recover_session_activity, resolve_resume_workspace, resume_workspace_session,
-    workspace_logical_cwd,
+    recover_session_activity,
 };
 pub use subagent_history::{
     SubagentHistoryError, SubagentHistoryLease, SubagentHistoryRecord, SubagentHistorySnapshot,
@@ -143,13 +138,13 @@ pub use types::{
     GrepFileEntry, GrepLine, GrepMatchGroup, GuidanceOrigin, IMAGE_NOT_VISIBLE_NOTE,
     INDEX_TRUNCATED, IndexDirectoryEntry, IndexDirectoryEntryKind, IndexLine, IndexLineSemantic,
     IndexOutput, IndexSourceRange, InstructionBlock, LuaToolProvenance, MEMORY_DIRECTORY_LABEL,
-    MEMORY_REFERENCE_LABEL, MEMORY_REVISION_LABEL, MEMORY_TAG_SEPARATOR, MemoryHit, MemoryLine,
-    MemoryNote, MemoryNoteEntry, MemoryOrigin, MemoryOutput, MemoryTagGroup, NO_FILES_FOUND,
-    PatchedFile, PeerOutput, QueueConsumedItem, SearchCap, SharedBuf, ShellFilterInfo, ShellOutput,
-    SkillOutput, SnapshotLine, SnapshotSpan, SourceCodeGraphRow, SourceCodeGraphSource, SpanStyle,
-    SubagentActivity, SubagentEnd, SubagentInfo, SubagentProgress, TaskCard, TaskOutput,
-    TaskProvenance, TextOutput, ToolAccounting, ToolDoneEvent, ToolInput, ToolOutput,
-    ToolOutputLimits, ToolStartEvent, TurnCompleteEvent,
+    MEMORY_TAG_SEPARATOR, MemoryHit, MemoryLine, MemoryNote, MemoryNoteEntry, MemoryOrigin,
+    MemoryOutput, MemoryTagGroup, NO_FILES_FOUND, PatchedFile, PeerOutput, QueueConsumedItem,
+    SearchCap, SharedBuf, ShellFilterInfo, ShellOutput, SkillOutput, SnapshotLine, SnapshotSpan,
+    SourceCodeGraphRow, SourceCodeGraphSource, SpanStyle, SubagentActivity, SubagentEnd,
+    SubagentInfo, SubagentProgress, TaskCard, TaskOutput, TaskProvenance, TextOutput,
+    ToolAccounting, ToolDoneEvent, ToolInput, ToolOutput, ToolOutputLimits, ToolStartEvent,
+    TurnCompleteEvent,
 };
 pub use types::{
     ReasoningSummary, counted, format_live_duration, format_settled_duration, reasoning_summary,
@@ -162,21 +157,13 @@ pub enum AgentMode {
     Build,
     ReadOnly,
     Plan(PathBuf),
-    RemotePlan(caudra_workspace::PlanRef),
 }
 
 impl AgentMode {
     pub fn plan_path(&self) -> Option<&Path> {
         match self {
             Self::Plan(p) => Some(p),
-            Self::Build | Self::ReadOnly | Self::RemotePlan(_) => None,
-        }
-    }
-
-    pub fn plan_ref(&self) -> Option<&caudra_workspace::PlanRef> {
-        match self {
-            Self::RemotePlan(reference) => Some(reference),
-            Self::Build | Self::ReadOnly | Self::Plan(_) => None,
+            Self::Build | Self::ReadOnly => None,
         }
     }
 
@@ -185,7 +172,6 @@ impl AgentMode {
     pub fn plan_target(&self) -> Option<PlanTarget> {
         match self {
             Self::Plan(path) => Some(PlanTarget::Local(path.clone())),
-            Self::RemotePlan(reference) => Some(PlanTarget::Remote(reference.clone())),
             Self::Build | Self::ReadOnly => None,
         }
     }
@@ -193,12 +179,11 @@ impl AgentMode {
     pub fn planning(target: PlanTarget) -> Self {
         match target {
             PlanTarget::Local(path) => Self::Plan(path),
-            PlanTarget::Remote(reference) => Self::RemotePlan(reference),
         }
     }
 
     pub fn is_planning(&self) -> bool {
-        matches!(self, Self::Plan(_) | Self::RemotePlan(_))
+        matches!(self, Self::Plan(_))
     }
 
     /// Whether an actor in this mode has a session plan: its planning target
@@ -216,7 +201,7 @@ impl AgentMode {
         match self {
             Self::Build => MODE_BUILD,
             Self::ReadOnly => MODE_READ_ONLY,
-            Self::Plan(_) | Self::RemotePlan(_) => MODE_PLAN,
+            Self::Plan(_) => MODE_PLAN,
         }
     }
 }

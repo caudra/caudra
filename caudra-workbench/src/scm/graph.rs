@@ -1,17 +1,14 @@
 //! The commit graph as the Source Control pane holds and draws it.
 //!
 //! The lanes come from the layout `caudra-files` computes, which a local
-//! repository hands over with each page of history and which a workspace log is
-//! run through here. What this module adds is the one terminal row each graph
+//! repository hands over with each page of history. What this module adds is the one terminal row each graph
 //! row gets: two cells per lane, the lane's own cell and a gap a horizontal
 //! line can cross. A row cannot show a curve over its own height, so a lane that
 //! bends turns its corner on the row where it bends.
 
-use std::collections::HashMap;
+use caudra_files::scm::graph::{GraphRow, LaneColor, RowKind};
 
-use caudra_files::scm::graph::{GraphCommit, GraphContext, GraphRow, LaneColor, RowKind, layout};
-
-use crate::scm::repo::{Commit, GraphPage, HistoryCommit, Ref, RefKind, Upstream, lane_name};
+use crate::scm::repo::{Commit, GraphPage, Ref, Upstream};
 
 /// The cells each lane takes: its line, and the gap to the next lane.
 pub const LANE_WIDTH: usize = 2;
@@ -78,51 +75,6 @@ pub struct History {
 }
 
 impl History {
-    /// Lays out a log that arrived without lanes, which is a workspace log:
-    /// the history of `HEAD` and its upstream, so it holds both sides of the
-    /// incoming and outgoing rows.
-    pub fn laid_out(
-        entries: Vec<HistoryCommit>,
-        head: Option<&str>,
-        upstream: Option<Upstream>,
-    ) -> Self {
-        let (commits, refs): (Vec<Commit>, Vec<Vec<Ref>>) = entries
-            .into_iter()
-            .map(|entry| (entry.commit, entry.refs))
-            .unzip();
-        let graph: Vec<GraphCommit<'_>> = commits
-            .iter()
-            .map(|commit| GraphCommit {
-                id: &commit.id,
-                parents: &commit.parents,
-            })
-            .collect();
-        let remotes = remotes_named_by(refs.iter().flatten());
-        let lane_names: HashMap<String, String> = commits
-            .iter()
-            .zip(&refs)
-            .filter_map(|(commit, refs)| {
-                Some((commit.id.clone(), lane_name(refs, &remotes)?.to_owned()))
-            })
-            .collect();
-        let context = GraphContext {
-            head,
-            upstream: upstream.as_ref(),
-            changes: true,
-            lane_names: Some(&lane_names),
-            ..GraphContext::default()
-        };
-        let layout = layout(&graph, &context, 0..graph.len());
-        let mut history = Self {
-            commits,
-            refs,
-            upstream,
-            ..Self::default()
-        };
-        history.push_rows(layout.rows, layout.max_lanes);
-        history
-    }
-
     /// Appends the next page of a local history.
     pub fn extend(&mut self, page: GraphPage) {
         self.upstream = page.upstream;
@@ -216,22 +168,7 @@ impl History {
     }
 }
 
-/// The remotes `refs` name, read as what a remote-tracking branch has before
-/// its first `/`: a workspace log carries no list of remotes, and a remote
-/// name rarely holds a `/`.
-fn remotes_named_by<'a>(refs: impl IntoIterator<Item = &'a Ref>) -> Vec<String> {
-    let mut remotes: Vec<String> = refs
-        .into_iter()
-        .filter(|reference| reference.kind == RefKind::Remote)
-        .filter_map(|reference| Some(reference.name.split_once('/')?.0.to_owned()))
-        .collect();
-    remotes.sort_unstable();
-    remotes.dedup();
-    remotes
-}
-
-/// The part of `id` a row or a tab title shows. A workspace log keeps whole
-/// ids, which every request it makes needs, so they are cut only here.
+/// The part of `id` a row or a tab title shows.
 pub fn short_id(id: &str) -> &str {
     id.get(..ID_LENGTH).unwrap_or(id)
 }
@@ -333,11 +270,75 @@ const fn node(kind: RowKind) -> char {
 
 #[cfg(test)]
 mod tests {
-    use caudra_files::scm::graph::{GraphRow, Lane, LaneColor, RowKind};
+    use std::collections::HashMap;
+
+    use caudra_files::scm::graph::{
+        GraphCommit, GraphContext, GraphRow, Lane, LaneColor, RowKind, layout,
+    };
     use test_case::test_case;
 
     use super::{History, Stroke, strokes};
-    use crate::scm::repo::{Commit, HistoryCommit, Ref, RefKind};
+    use crate::scm::repo::{Commit, HistoryCommit, Ref, RefKind, Upstream, lane_name};
+
+    impl History {
+        /// Lays out a log that arrived without lanes: the history of `HEAD` and
+        /// its upstream, so it holds both sides of the incoming and outgoing rows.
+        pub(crate) fn laid_out(
+            entries: Vec<HistoryCommit>,
+            head: Option<&str>,
+            upstream: Option<Upstream>,
+        ) -> Self {
+            let (commits, refs): (Vec<Commit>, Vec<Vec<Ref>>) = entries
+                .into_iter()
+                .map(|entry| (entry.commit, entry.refs))
+                .unzip();
+            let graph: Vec<GraphCommit<'_>> = commits
+                .iter()
+                .map(|commit| GraphCommit {
+                    id: &commit.id,
+                    parents: &commit.parents,
+                })
+                .collect();
+            let remotes = remotes_named_by(refs.iter().flatten());
+            let lane_names: HashMap<String, String> = commits
+                .iter()
+                .zip(&refs)
+                .filter_map(|(commit, refs)| {
+                    Some((commit.id.clone(), lane_name(refs, &remotes)?.to_owned()))
+                })
+                .collect();
+            let context = GraphContext {
+                head,
+                upstream: upstream.as_ref(),
+                changes: true,
+                lane_names: Some(&lane_names),
+                ..GraphContext::default()
+            };
+            let layout = layout(&graph, &context, 0..graph.len());
+            let mut history = Self {
+                commits,
+                refs,
+                upstream,
+                ..Self::default()
+            };
+            history.push_rows(layout.rows, layout.max_lanes);
+            history
+        }
+    }
+
+    /// The remotes `refs` name, read as what a remote-tracking branch has before
+    /// its first `/`: a log laid out on its own carries no list of remotes, and a
+    /// remote name rarely holds a `/`.
+    fn remotes_named_by<'a>(refs: impl IntoIterator<Item = &'a Ref>) -> Vec<String> {
+        let mut remotes: Vec<String> = refs
+            .into_iter()
+            .filter(|reference| reference.kind == RefKind::Remote)
+            .filter_map(|reference| Some(reference.name.split_once('/')?.0.to_owned()))
+            .collect();
+        remotes.sort_unstable();
+        remotes.dedup();
+        remotes
+    }
 
     const WRONG_NODES: &str = "a commit is not paired with the row the layout gave it";
     const WRONG_COLOR: &str = "a remote branch's line is not coloured as its local twin's";

@@ -1,45 +1,9 @@
 use std::fmt;
-use std::str::FromStr;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 const MAX_PATH_BYTES: usize = 4096;
 const MAX_COMPONENT_BYTES: usize = 255;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DirectoryNavigation(String);
-
-impl DirectoryNavigation {
-    pub fn new(path: impl Into<String>) -> Result<Self, WorkspacePathError> {
-        let path = path.into();
-        if path.len() > MAX_PATH_BYTES {
-            return Err(WorkspacePathError::TooLong);
-        }
-        for component in path.split('/') {
-            if !matches!(component, "." | "..") {
-                WorkspacePath::new(component)?;
-            }
-        }
-        Ok(Self(path))
-    }
-
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-
-    pub fn resolve(&self, base: &WorkspacePath) -> Result<WorkspacePath, WorkspacePathError> {
-        let mut target = base.clone();
-        for component in self.0.split('/') {
-            target = match component {
-                "." => target,
-                ".." => target.parent().ok_or(WorkspacePathError::Traversal)?,
-                _ if target.is_root() => WorkspacePath::new(component)?,
-                _ => WorkspacePath::new(format!("{target}/{component}"))?,
-            };
-        }
-        Ok(target)
-    }
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum WorkspacePathError {
@@ -62,7 +26,7 @@ pub enum WorkspacePathError {
 }
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-/// A validated UTF-8 slash path relative to a workspace cursor.
+/// A validated UTF-8 slash path relative to the session directory.
 pub struct WorkspacePath(WorkspacePathKind);
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -120,22 +84,6 @@ impl WorkspacePath {
             WorkspacePathKind::Relative(path) => path,
         }
     }
-
-    pub fn file_name(&self) -> &str {
-        self.as_str().rsplit('/').next().unwrap_or(self.as_str())
-    }
-
-    pub fn parent(&self) -> Option<Self> {
-        match &self.0 {
-            WorkspacePathKind::Root => None,
-            WorkspacePathKind::Relative(path) => Some(
-                path.rsplit_once('/')
-                    .map_or_else(Self::root, |(parent, _)| {
-                        Self(WorkspacePathKind::Relative(parent.to_owned()))
-                    }),
-            ),
-        }
-    }
 }
 
 impl fmt::Debug for WorkspacePath {
@@ -150,14 +98,6 @@ impl fmt::Debug for WorkspacePath {
 impl fmt::Display for WorkspacePath {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(self.as_str())
-    }
-}
-
-impl FromStr for WorkspacePath {
-    type Err = WorkspacePathError;
-
-    fn from_str(path: &str) -> Result<Self, Self::Err> {
-        Self::new(path)
     }
 }
 
@@ -184,29 +124,9 @@ impl<'de> Deserialize<'de> for WorkspacePath {
 mod tests {
     use test_case::test_case;
 
-    use super::{DirectoryNavigation, WorkspacePath, WorkspacePathError};
+    use super::{WorkspacePath, WorkspacePathError};
 
     const VALID_PATH: &str = "src/ordinary name/日本語.rs";
-
-    #[test_case("a/b", "..", Some("a"); "parent")]
-    #[test_case("a/b", "../sibling", Some("a/sibling"); "sibling")]
-    #[test_case("a", "..", Some("."); "root")]
-    #[test_case(".", "..", None; "escape")]
-    #[test_case("a", "../../a", None; "escape_then_return")]
-    fn navigation_is_root_confined(base: &str, navigation: &str, expected: Option<&str>) {
-        let result = DirectoryNavigation::new(navigation)
-            .unwrap()
-            .resolve(&WorkspacePath::new(base).unwrap());
-        assert_eq!(result.ok().as_ref().map(WorkspacePath::as_str), expected);
-    }
-
-    #[test_case("/tmp"; "absolute")]
-    #[test_case("a//b"; "empty_component")]
-    #[test_case("a\\b"; "backslash")]
-    #[test_case("a\n"; "control")]
-    fn navigation_rejects_invalid_syntax(path: &str) {
-        assert!(DirectoryNavigation::new(path).is_err());
-    }
 
     #[test_case("", WorkspacePathError::Empty; "empty")]
     #[test_case("/etc/passwd", WorkspacePathError::Absolute; "absolute")]
@@ -217,18 +137,17 @@ mod tests {
     #[test_case(r"src\lib.rs", WorkspacePathError::Backslash; "backslash")]
     #[test_case("src/\0secret", WorkspacePathError::ControlCharacter; "nul")]
     #[test_case("src/line\nbreak", WorkspacePathError::ControlCharacter; "control")]
-    fn rejects_invalid_protocol_paths(input: &str, expected: WorkspacePathError) {
+    fn rejects_invalid_workspace_paths(input: &str, expected: WorkspacePathError) {
         assert_eq!(WorkspacePath::new(input), Err(expected));
     }
 
     #[test]
     fn accepts_and_round_trips_ordinary_utf8_names() {
-        let path = WorkspacePath::new(VALID_PATH).expect("valid protocol path");
+        let path = WorkspacePath::new(VALID_PATH).expect("valid workspace path");
         let json = serde_json::to_string(&path).expect("serialize path");
         let restored: WorkspacePath = serde_json::from_str(&json).expect("deserialize path");
 
         assert_eq!(restored, path);
-        assert_eq!(path.file_name(), "日本語.rs");
     }
 
     #[test]
@@ -238,7 +157,6 @@ mod tests {
         assert!(root.is_root());
         assert_eq!(root, WorkspacePath::root());
         assert_eq!(root.as_str(), ".");
-        assert_eq!(root.parent(), None);
         assert_eq!(
             serde_json::to_string(&root).expect("serialize root"),
             r#"".""#
@@ -247,13 +165,6 @@ mod tests {
             serde_json::from_str::<WorkspacePath>(r#"".""#).expect("deserialize root"),
             root
         );
-    }
-
-    #[test]
-    fn a_top_level_path_has_root_as_its_parent() {
-        let path = WorkspacePath::new("src").expect("valid path");
-
-        assert_eq!(path.parent(), Some(WorkspacePath::root()));
     }
 
     #[test]

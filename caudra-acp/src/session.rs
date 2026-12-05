@@ -59,7 +59,6 @@ use caudra_storage::media::MediaStore;
 use caudra_storage::paths;
 use caudra_storage::sessions::SessionLease;
 use caudra_terminal_host::status::PaneMode;
-use caudra_workspace::ProjectIdentity;
 use flume::{Receiver, Sender, WeakSender};
 use serde_json::{Value, json};
 use smol::{Timer, future};
@@ -204,7 +203,6 @@ pub(crate) struct SessionState {
     pub(crate) outbound: Outbound,
     /// Resolves the relative paths an `@` mention names in a prompt.
     pub(crate) cwd: PathBuf,
-    pub(crate) remote: bool,
     pub(crate) runtime: SessionView,
     /// What the builtin skills this session loads tailor their text to.
     pub(crate) model_policy: Arc<ModelPolicy>,
@@ -427,9 +425,7 @@ impl SessionState {
         blocks: &[ContentBlock],
         message_id: Option<MessageId>,
     ) -> Result<Submission, AcpError> {
-        let link_root = (!self.remote)
-            .then(|| self.cwd.canonicalize().ok())
-            .flatten();
+        let link_root = self.cwd.canonicalize().ok();
         let content = extract_prompt_content(blocks, link_root.as_deref())?;
         if !content.documents.is_empty() {
             check_page_budget(&content.documents, &self.reading_model())?;
@@ -496,7 +492,7 @@ impl SessionState {
     ) -> AgentInput {
         AgentInput {
             paste_ranges: Vec::new(),
-            mentions: mentions_in(&message, &self.cwd, self.remote),
+            mentions: mentions_in(&message, &self.cwd),
             message,
             message_id: Some(message_id.unwrap_or_else(MessageId::generate)),
             mode: self.current_mode.get(),
@@ -661,21 +657,11 @@ impl SessionState {
 
     /// Whether `other` works on the files this session works on.
     pub(crate) fn shares_workspace(&self, other: &Self) -> bool {
-        self.remote == other.remote
-            && self.project() == other.project()
-            && (self.cwd == other.cwd
-                || !self.remote
-                    && self
-                        .cwd
-                        .canonicalize()
-                        .is_ok_and(|cwd| other.cwd.canonicalize().is_ok_and(|other| cwd == other)))
-    }
-
-    fn project(&self) -> Option<&ProjectIdentity> {
-        self.runtime
-            .workspace_session
-            .as_ref()
-            .map(|workspace| workspace.binding().project())
+        self.cwd == other.cwd
+            || self
+                .cwd
+                .canonicalize()
+                .is_ok_and(|cwd| other.cwd.canonicalize().is_ok_and(|other| cwd == other))
     }
 
     /// Holds the session still while a session sharing its workspace restores. `None` while it
@@ -741,7 +727,7 @@ impl SessionState {
             updates: self.updates.clone(),
             child: ChildWork::new(self.id(), self.children.clone(), ends),
             background,
-            task_queue_changes: (!self.remote).then(|| {
+            task_queue_changes: Some({
                 let registry = self.owner.task_guidance();
                 let changes = registry.changes();
                 self.outbound.attend_task_guidance(registry);
@@ -796,10 +782,7 @@ pub(crate) fn in_force_meta(in_force: Option<&str>) -> Option<Meta> {
 
 /// The ACP mode of the mode a session's runtime selected.
 pub(crate) fn selected_mode_id(mode: &SelectedMode) -> &'static str {
-    acp_mode_id(matches!(
-        mode,
-        SelectedMode::Plan { .. } | SelectedMode::RemotePlan { .. }
-    ))
+    acp_mode_id(matches!(mode, SelectedMode::Plan { .. }))
 }
 
 /// Answers a `session/cancel` sent as a request with how the cancel went.
@@ -2253,14 +2236,12 @@ pub(crate) fn interrupt(message: &mut Option<MessageCursor>) {
     }
 }
 
-/// The `@` mentions `message` names in `cwd`, or on the remote workspace.
-pub(crate) fn mentions_in(message: &str, cwd: &Path, remote: bool) -> Vec<Mention> {
-    let found = if remote {
-        mentions::scan_remote(message)
-    } else {
-        mentions::scan(message, |path| cwd.join(path).exists())
-    };
-    found.into_iter().map(|(_, mention)| mention).collect()
+/// The `@` mentions `message` names in `cwd`.
+pub(crate) fn mentions_in(message: &str, cwd: &Path) -> Vec<Mention> {
+    mentions::scan(message, |path| cwd.join(path).exists())
+        .into_iter()
+        .map(|(_, mention)| mention)
+        .collect()
 }
 
 /// What a prompt's blocks give the agent.
@@ -4921,13 +4902,7 @@ mod tests {
         let temp = TempDir::new().unwrap();
         let path = temp.path().join(PLAN_FILE);
         std::fs::write(&path, PLAN_CONTENT).unwrap();
-        let session_ref = SessionRef::from(CaudraSessionId::generate());
-        let plan = restored_plan(
-            Some(&stored_local_plan(&path)),
-            None,
-            &SessionView::default(),
-            &session_ref,
-        );
+        let plan = restored_plan(Some(&stored_local_plan(&path)), None);
         assert_eq!(plan, Some(PlanTarget::Local(path.clone())));
         let mut test = TestServer::with_session();
         let session = test.session_mut();

@@ -22,18 +22,12 @@ mod scm;
 pub mod scroll;
 mod search;
 mod style;
-pub mod transfer;
 mod view;
 
 pub use action::WorkbenchAction;
 pub use editor::rendered::{PaintImage, PaintMarkdown, PaintedImage, PaintedMarkdown};
 pub use editor::{DocumentKey, TabLabel, buffer, history, render, text_field};
-pub use fs::backend::{
-    BackendDriver, BackendError, BackendEvent, BackendRevision, ListResult, LoadedFile,
-    LocalFilesystem, MutationGate, RequestId, ResourceEntry, SearchMatch, SearchResult,
-    WatchHandle, WatchResult, WatchUpdate, WorkbenchBackend, WorkbenchFilesystem, WorkbenchPath,
-    WorkspaceFilesystem,
-};
+pub use fs::backend::WorkbenchPath;
 pub use fs::read::LocalSourceError;
 pub use fs::tree::HostMount;
 pub use image_viewport::{ImageGeometry, ImageSampling, ImageViewport};
@@ -43,16 +37,13 @@ pub use style::WorkbenchStyles;
 use unicode_width::UnicodeWidthStr;
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::iter;
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
-use caudra_workspace::{
-    ScmDiffTarget, ScmMutation, ScmRevision, ScmSide, WorkspaceError, WorkspacePath,
-};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
 use serde::{Deserialize, Serialize};
@@ -63,15 +54,11 @@ use editor::buffer::Cursor;
 use editor::text_field::{EditCommand, FieldKind, TextCommand, TextField, TextKey, decode};
 use explorer::{Explorer, ExplorerSection};
 use fs::ops;
-use fs::tree::{GitMark, Tree};
+use fs::tree::Tree;
 use fs::watch::{HostWatch, Watch};
 use keys::ListEnd;
 use menu::{Action as MenuAction, Menu, Target};
 use quick_open::QuickOpen;
-use scm::backend::{
-    CommitFilesResult, DiffResult as RemoteDiffResult, Driver as ScmDriver,
-    Error as ScmBackendError, Event as ScmEvent,
-};
 use scm::diff::DiffSides;
 use scm::graph::Range;
 use scm::hunk::ChangeDiff;
@@ -123,24 +110,13 @@ const NEW_FILE_PROMPT: &str = "New file: ";
 const NEW_FOLDER_PROMPT: &str = "New folder: ";
 const ADD_FOLDER_PROMPT: &str = "Add folder: ";
 const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
-const WATCH_WARNING: &str = "Remote live updates are unavailable; manual refresh still works";
-const LISTING_INCOMPLETE: &str =
-    "Remote file listing is incomplete; keeping previously loaded entries";
-const MAX_REMOTE_READS: usize = 8;
-const LOCAL_REMOTE_OPS: &str = "Fetch, pull and push need a repository on this machine";
 const WRITING: &str = "Writing the change";
 const STILL_WRITING: &str = "Still writing the last change. Try again once it is done";
-const LOCAL_GRAPH_SOURCE: &str = "Only a repository on this machine can switch the graph's history";
-/// Where a workspace session files the tabs it synthesises from the repository,
-/// which name no path the workspace itself would serve.
-const SCM_SYNTHETIC_ROOT: &str = ".caudra-scm";
 /// Where the host's documents are filed. Nothing is read or written under it;
 /// the path only gives each document a name of its own.
 const DOCUMENT_ROOT: &str = ".caudra-document";
 /// Every document is Markdown, which is what earns it a rendered view.
 const DOCUMENT_EXTENSION: &str = "md";
-const HOST_FILE_UNMENTIONABLE: &str =
-    "Files on this machine cannot be mentioned in a workspace session";
 const RENDERED_READ_ONLY: &str = "The rendered view is read-only";
 const NO_RENDERED_VIEW: &str = "Only a Markdown file has a rendered view";
 /// Chords that land the caret somewhere in the text. The rendered view has no
@@ -159,7 +135,6 @@ pub enum SidebarView {
     Explorer,
     SourceControl,
     Search,
-    Transfer,
 }
 
 impl SidebarView {
@@ -170,7 +145,6 @@ impl SidebarView {
             Self::Explorer => "FILES",
             Self::SourceControl => "GIT",
             Self::Search => "FIND",
-            Self::Transfer => "TRANSFER",
         }
     }
 
@@ -455,38 +429,6 @@ enum InputKind {
     AddFolder,
 }
 
-/// A path a confirmed delete removes. A workspace path goes with the revision
-/// it was listed at, so the workspace refuses it if it moved in the meantime.
-#[derive(Debug, Clone)]
-enum DeleteTarget {
-    Local(PathBuf),
-    Remote(ResourceEntry),
-}
-
-impl DeleteTarget {
-    fn path(&self) -> WorkbenchPath {
-        match self {
-            Self::Local(path) => WorkbenchPath::Local(path.clone()),
-            Self::Remote(entry) => entry.path.clone(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum OpenPurpose {
-    Open,
-    Preview,
-    Reload,
-    Discard,
-}
-
-#[derive(Debug)]
-struct PendingOpen {
-    path: WorkbenchPath,
-    purpose: OpenPurpose,
-    invalidated: bool,
-}
-
 impl InputKind {
     fn label(self) -> &'static str {
         match self {
@@ -608,23 +550,13 @@ pub struct Workbench {
     syntax_diffs: SyntaxDiffs,
     remote_ops: RemoteOps,
     search: Search,
-    remote_backend: Option<BackendDriver>,
-    remote_scm: Option<ScmDriver>,
-    remote_entries: HashMap<WorkbenchPath, ResourceEntry>,
-    remote_pending: HashSet<RequestId>,
-    pending_open: HashMap<RequestId, PendingOpen>,
-    pending_save: HashMap<RequestId, WorkbenchPath>,
-    pending_create: HashMap<RequestId, InputKind>,
-    pending_count: HashMap<RequestId, WorkbenchPath>,
-    pending_lines: HashMap<WorkbenchPath, RangeInclusive<usize>>,
-    /// The commit whose detail tab is waiting on the asynchronous walk that
-    /// lists what it changed. Only a workspace session ever sets it; a local
-    /// repository answers the same question in the same breath.
+    /// The commit whose detail tab is waiting on the read that lists what it changed, so the tab
+    /// is drawn again once it lands.
     pending_commit_detail: Option<String>,
     /// What the delete question standing over everything is about, held from
     /// the moment it is asked so nothing that moves underneath the dialog can
     /// change what a yes removes.
-    delete_target: Option<DeleteTarget>,
+    delete_target: Option<PathBuf>,
     /// Started when the workbench opens and dropped when it closes, so a tree
     /// nobody is looking at costs no kernel handles.
     watch: Option<Watch>,
@@ -670,7 +602,6 @@ pub struct Workbench {
     /// tabs behind it.
     closing: Vec<WorkbenchPath>,
     flash: Option<String>,
-    transfer: transfer::TransferState,
     switcher: Vec<(Rect, SidebarView)>,
     /// Where the status row's hints landed in the last frame, and the key a
     /// press on each one stands in for.
@@ -707,15 +638,6 @@ impl Workbench {
             syntax_diffs: SyntaxDiffs::default(),
             remote_ops: RemoteOps::default(),
             search: Search::default(),
-            remote_backend: None,
-            remote_scm: None,
-            remote_entries: HashMap::new(),
-            remote_pending: HashSet::new(),
-            pending_open: HashMap::new(),
-            pending_save: HashMap::new(),
-            pending_create: HashMap::new(),
-            pending_count: HashMap::new(),
-            pending_lines: HashMap::new(),
             pending_commit_detail: None,
             delete_target: None,
             watch: None,
@@ -735,7 +657,6 @@ impl Workbench {
             input: None,
             closing: Vec::new(),
             flash: None,
-            transfer: transfer::TransferState::default(),
             switcher: Vec::new(),
             hint_hits: Vec::new(),
             cut_rows: Vec::new(),
@@ -788,19 +709,10 @@ impl Workbench {
     }
 
     pub fn close(&mut self) {
-        if self.transfer.connection_active() {
-            return;
-        }
-        if self.sidebar == SidebarView::Transfer {
-            self.transfer.close();
-            self.sidebar = SidebarView::Explorer;
-        }
         self.open = false;
         self.drag = Drag::None;
-        self.cancel_pending_opens();
         self.scm.cancel_reads();
         for tab in self.editor.tabs_mut() {
-            tab.remote_reload = false;
             tab.image.clear_geometry();
         }
         self.watch = None;
@@ -809,137 +721,11 @@ impl Workbench {
         // left open it would go stale behind the next change to the host's copy.
         self.editor
             .close_where(&|tab| tab.document.is_some() && !tab.is_dirty());
-        if let Some(backend) = &mut self.remote_backend {
-            backend.close_watch();
-            if let Some(request) = backend.cancel_listing() {
-                self.remote_pending.remove(&request);
-            }
-        }
-        if !self.remote_pending.is_empty()
-            || self.remote_scm.as_ref().is_some_and(ScmDriver::is_busy)
-        {
-            return;
-        }
-        if let Some(backend) = &mut self.remote_backend {
-            backend.suspend();
-        }
-        if let Some(scm) = &mut self.remote_scm {
-            scm.suspend();
-        }
-        self.remote_pending.clear();
-        self.pending_open.clear();
-        self.pending_save.clear();
-        self.pending_create.clear();
-        self.pending_count.clear();
-        self.pending_lines.clear();
-        self.delete_target = None;
-    }
-
-    pub fn bind_workspace(
-        &mut self,
-        session: caudra_workspace::WorkspaceSession,
-    ) -> Result<(), BackendError> {
-        self.bind_workspace_with_gate(session, MutationGate::allow())
-    }
-
-    pub fn bind_workspace_with_gate(
-        &mut self,
-        session: caudra_workspace::WorkspaceSession,
-        gate: MutationGate,
-    ) -> Result<(), BackendError> {
-        let reload = self.open;
-        let backend = WorkbenchBackend::workspace_with_gate(session.clone(), gate.clone())?;
-        let mut remote_scm = ScmDriver::new_with_gate(session, gate).ok();
-        let root = WorkbenchPath::Remote(caudra_workspace::WorkspacePath::root());
-        if let Some(driver) = &mut self.remote_backend {
-            driver.rebind(backend, root.clone());
-        } else {
-            self.remote_backend = Some(BackendDriver::new(backend, root.clone()));
-        }
-        self.watch = None;
-        self.root.clear();
-        self.tree = Tree::default();
-        self.editor = Editor::default();
-        self.palette = QuickOpen::default();
-        self.search = Search::default();
-        self.scm = Scm::default();
-        self.scm.open_workspace();
-        if let Some(driver) = &mut remote_scm {
-            driver.refresh();
-        } else {
-            self.scm
-                .fail_workspace_refresh("Remote source control is unavailable");
-        }
-        self.remote_scm = remote_scm;
-        self.touched.clear();
-        self.remote_entries.clear();
-        self.remote_pending.clear();
-        self.pending_open.clear();
-        self.pending_save.clear();
-        self.pending_create.clear();
-        self.pending_count.clear();
-        self.pending_lines.clear();
-        self.delete_target = None;
-        self.tree = Tree::remote(root.clone(), self.show_hidden);
-        if reload && let Some(driver) = &mut self.remote_backend {
-            driver.open_watch();
-            let request = driver.list(root, true);
-            self.remote_pending.insert(request);
-        }
-        Ok(())
-    }
-
-    pub fn toggle_workspace(
-        &mut self,
-        session: caudra_workspace::WorkspaceSession,
-    ) -> Result<(), BackendError> {
-        if self.open {
-            self.close();
-            return Ok(());
-        }
-        if self.remote_backend.is_none() {
-            self.bind_workspace(session)?;
-        }
-        self.open = true;
-        self.watch_host();
-        if let Some(driver) = &mut self.remote_backend {
-            driver.open_watch();
-            let request = driver.list(driver.root().clone(), true);
-            self.remote_pending.insert(request);
-        }
-        self.refresh_host_tabs();
-        Ok(())
-    }
-
-    /// Catches up the tabs on files of this machine in a workspace session,
-    /// which no workspace watch or listing ever reports on.
-    fn refresh_host_tabs(&mut self) {
-        for tab in self.editor.tabs_mut() {
-            if tab.path.local().is_some() && tab.refresh_if_changed().is_err() {
-                tab.conflict = true;
-            }
-        }
-    }
-
-    pub fn bind_local(&mut self) {
-        if let Some(mut backend) = self.remote_backend.take() {
-            backend.suspend();
-        }
-        if let Some(mut scm) = self.remote_scm.take() {
-            scm.suspend();
-        }
-        self.remote_entries.clear();
-        self.remote_pending.clear();
-        self.pending_open.clear();
-        self.pending_save.clear();
-        self.pending_create.clear();
-        self.pending_count.clear();
-        self.pending_lines.clear();
         self.delete_target = None;
     }
 
     pub fn open(&mut self, root: &Path) {
-        self.bind_local();
+        self.delete_target = None;
         let started = Instant::now();
         let mut phase_start = started;
         let mut lap = || {
@@ -998,50 +784,20 @@ impl Workbench {
     /// Opens `path` in the editor, selecting `lines` when given. This is what a
     /// click on an `@path:L12-L20` mention lands on, so it opens the workbench
     /// if it was closed rather than requiring two gestures.
-    ///
-    /// A relative path names a project file. In a workspace session an
-    /// absolute one is a file of this machine, which is never the workspace's
-    /// to serve, so it opens here without disturbing the binding.
     pub fn open_at(&mut self, root: &Path, path: &Path, lines: Option<RangeInclusive<usize>>) {
-        let path = match &self.remote_backend {
-            Some(_) if path.is_absolute() => {
-                self.open = true;
-                self.watch_host();
-                WorkbenchPath::Local(path.to_path_buf())
-            }
-            Some(_) => {
-                match caudra_workspace::WorkspacePath::new(path.to_string_lossy().into_owned()) {
-                    Ok(path) => WorkbenchPath::Remote(path),
-                    Err(error) => {
-                        self.flash = Some(error.to_string());
-                        return;
-                    }
-                }
-            }
-            None => {
-                if !self.open || self.root != root {
-                    self.open(root);
-                }
-                // A mention names a path relative to the project, and the tree
-                // only reveals what it can strip its own root from.
-                WorkbenchPath::Local(self.root.join(path))
-            }
-        };
+        if !self.open || self.root != root {
+            self.open(root);
+        }
+        // A mention names a path relative to the project, and the tree only
+        // reveals what it can strip its own root from.
+        let path = WorkbenchPath(self.root.join(path));
         self.open_file(&path, lines);
     }
 
     /// Opens `path` in the workbench the host has already put up, selecting
-    /// `lines` when given, and points the explorer at it. Where the path lives
-    /// decides how it is read, so a file of this machine opened in a
-    /// workspace session never reaches the workspace.
+    /// `lines` when given, and points the explorer at it.
     pub fn open_file(&mut self, path: &WorkbenchPath, lines: Option<RangeInclusive<usize>>) {
-        let WorkbenchPath::Local(local) = path else {
-            if let Some(remote) = path.remote() {
-                self.open_remote_at(remote.clone(), lines);
-            }
-            return;
-        };
-        self.open_path(local);
+        self.open_path(path.as_path());
         self.show_explorer();
         self.reveal_in_explorer(path, true);
         let Some(tab) = self.editor.active_mut().filter(|tab| &tab.path == path) else {
@@ -1059,25 +815,6 @@ impl Workbench {
         self.follow_cursor();
     }
 
-    pub fn open_remote_at(
-        &mut self,
-        path: caudra_workspace::WorkspacePath,
-        lines: Option<RangeInclusive<usize>>,
-    ) {
-        if self.remote_backend.is_none() {
-            self.flash = Some(BackendError::WrongBackend.to_string());
-            return;
-        }
-        self.open = true;
-        self.watch_host();
-        let path = WorkbenchPath::Remote(path);
-        self.open_workbench_path(&path, OpenPurpose::Open);
-        if let Some(lines) = lines {
-            self.pending_lines.insert(path.clone(), lines);
-        }
-        self.show_explorer();
-    }
-
     /// Rereads the tabs on files something wrote where the watch cannot see,
     /// such as the plan the agent keeps outside the project. A clean tab takes
     /// the new text and a dirty one raises its conflict, as a watched write
@@ -1093,7 +830,7 @@ impl Workbench {
             .editor
             .tabs_mut()
             .iter_mut()
-            .find(|tab| tab.path.local() == Some(path) && tab.is_file() && tab.is_editable())
+            .find(|tab| tab.path.as_path() == path && tab.is_file() && tab.is_editable())
         else {
             return false;
         };
@@ -1102,7 +839,7 @@ impl Workbench {
 
     /// Whether the tab on `path` holds edits that are not on disk yet.
     pub fn has_unsaved(&self, path: &Path) -> bool {
-        let identity = WorkbenchPath::Local(path.to_path_buf());
+        let identity = WorkbenchPath(path.to_path_buf());
         self.editor
             .tabs()
             .iter()
@@ -1115,8 +852,7 @@ impl Workbench {
     /// the host's copy may have moved on.
     ///
     /// Saving the tab hands the text back as [`WorkbenchAction::SaveDocument`].
-    /// The host opens the workbench itself, because only it knows whether
-    /// that means a local root or a workspace session.
+    /// The host opens the workbench itself, because only it knows the root.
     pub fn open_document(&mut self, key: DocumentKey, label: TabLabel, text: &str) {
         self.drag = Drag::None;
         match self.editor.document(&key) {
@@ -1188,7 +924,6 @@ impl Workbench {
         self.styles = styles;
         self.theme_generation += 1;
         self.editor.set_theme_generation(self.theme_generation);
-        self.transfer.set_theme_generation(self.theme_generation);
     }
 
     pub fn set_scrollbars(&mut self, scrollbars: bool) {
@@ -1213,9 +948,7 @@ impl Workbench {
     /// Whether a background worker owes an answer, so the host knows to look
     /// again rather than sleeping until the next key.
     pub fn is_busy(&self) -> bool {
-        self.transfer.connection_active()
-            || self.backend_busy()
-            || self.remote_ops.running().is_some()
+        self.backend_busy() || self.remote_ops.running().is_some()
     }
 
     /// Whether a diff on screen still waits for its syntax rows. Apart from
@@ -1231,57 +964,16 @@ impl Workbench {
     }
 
     pub fn backend_busy(&self) -> bool {
-        !self.remote_pending.is_empty()
-            || !self.pending_save.is_empty()
-            || !self.pending_open.is_empty()
-            || (self.open && self.editor.tabs().iter().any(|tab| tab.remote_reload))
-            || self
-                .remote_backend
-                .as_ref()
-                .is_some_and(BackendDriver::is_listing)
-            || self.remote_scm.as_ref().is_some_and(ScmDriver::is_busy)
-            || self.search.is_running()
-            || self.edge_scroll_delta() != 0
+        self.search.is_running() || self.edge_scroll_delta() != 0
     }
 
     pub fn blocks_workspace_change(&self) -> bool {
         self.editor.tabs().iter().any(Tab::is_dirty) || self.is_busy()
     }
 
-    pub fn blocks_transfer_start(&self) -> bool {
-        self.editor.tabs().iter().any(Tab::is_dirty)
-            || self.backend_busy()
-            || self.transfer.lease_active()
-    }
-
-    pub fn refresh_after_transfer(&mut self) {
-        if self.remote_backend.is_some() {
-            self.invalidate_remote(None);
-            self.refresh_remote_tree();
-            self.refresh_remote_scm();
-            self.reload_remote_targets();
-        } else {
-            self.tree.reload();
-            self.scm.refresh();
-        }
-        for tab in self.editor.tabs_mut() {
-            if tab.path.local().is_some()
-                && tab.is_file()
-                && tab.is_editable()
-                && tab.reload_from_disk().is_err()
-            {
-                tab.conflict = true;
-            }
-        }
-        self.palette.invalidate();
-        self.apply_marks();
-    }
-
     /// Drains whatever the background workers have produced. Reports whether
     /// the screen changed, plus anything worth saying in the status bar.
     pub fn tick(&mut self) -> (bool, Option<String>) {
-        let remote = self.drain_remote_backend();
-        let remote_scm = self.drain_remote_scm();
         let watched = self.absorb_changes();
         let host_watched = self.absorb_host_changes();
         let searched = self.search.tick();
@@ -1291,16 +983,7 @@ impl Workbench {
         let read = self.land_scm_reads();
         let dropped = self.drop_stale_question();
         (
-            dropped
-                || remote
-                || read
-                || remote_scm
-                || watched
-                || host_watched
-                || searched
-                || scrolled
-                || diffed
-                || synced,
+            dropped || read || watched || host_watched || searched || scrolled || diffed || synced,
             self.flash.take(),
         )
     }
@@ -1398,10 +1081,6 @@ impl Workbench {
     }
 
     fn start_remote_op(&mut self, op: RemoteOp) {
-        if self.remote_scm.is_some() {
-            self.flash = Some(LOCAL_REMOTE_OPS.to_owned());
-            return;
-        }
         let Some(workdir) = self.scm.workdir() else {
             return;
         };
@@ -1412,10 +1091,6 @@ impl Workbench {
 
     /// The menu of histories the graph can walk, opened at `at`.
     fn open_source_menu(&mut self, at: (u16, u16)) {
-        if self.remote_scm.is_some() {
-            self.flash = Some(LOCAL_GRAPH_SOURCE.to_owned());
-            return;
-        }
         self.menu = Some(Menu::for_source(
             at,
             self.scm.branches().to_vec(),
@@ -1428,591 +1103,6 @@ impl Workbench {
     fn graph_corner(&self) -> (u16, u16) {
         let header = self.panes.sections[Section::Graph.index()].header;
         (header.x, header.y)
-    }
-
-    fn drain_remote_scm(&mut self) -> bool {
-        let Some(driver) = &mut self.remote_scm else {
-            return false;
-        };
-        let events = driver.drain();
-        let changed = !events.is_empty();
-        for event in events {
-            match event {
-                ScmEvent::Refreshed { result, .. } => match result {
-                    Ok(snapshot) => {
-                        self.scm.apply_workspace_snapshot(*snapshot);
-                        self.apply_marks();
-                    }
-                    Err(ScmBackendError::Workspace(WorkspaceError::NotRepository)) => {
-                        self.scm.clear_workspace_repository();
-                        self.apply_marks();
-                    }
-                    Err(error) => self.scm.fail_workspace_refresh(error),
-                },
-                ScmEvent::Diffed { result, .. } => match result {
-                    Ok(result) => self.open_remote_diff(result),
-                    Err(error) => self.flash = Some(error.to_string()),
-                },
-                ScmEvent::CommitFiles { result, .. } => match result {
-                    Ok(result) => self.apply_remote_commit_files(result),
-                    Err(error) => self.flash = Some(error.to_string()),
-                },
-                ScmEvent::Mutated {
-                    mutation, result, ..
-                } => {
-                    if let ScmMutation::Discard { paths } = &mutation {
-                        for path in paths {
-                            self.invalidate_remote(Some(&WorkbenchPath::Remote(path.clone())));
-                        }
-                        self.refresh_remote_tree();
-                    }
-                    if let Err(error) = result {
-                        self.flash = Some(error.to_string());
-                    }
-                    self.refresh_remote_scm();
-                }
-            }
-        }
-        changed
-    }
-
-    fn drain_remote_backend(&mut self) -> bool {
-        let visible = (self.panes.explorer[ExplorerSection::Project.index()]
-            .body
-            .height as usize)
-            .max(1);
-        let Some(backend) = &mut self.remote_backend else {
-            return false;
-        };
-        backend.set_pinned_paths(
-            self.editor
-                .active()
-                .map(|tab| tab.path.clone())
-                .into_iter()
-                .chain(self.tree.selected().map(|row| row.path.clone()))
-                .chain(
-                    self.editor
-                        .tabs()
-                        .iter()
-                        .filter(|tab| tab.resource.is_some())
-                        .map(|tab| tab.path.clone()),
-                )
-                .chain(
-                    self.pending_open
-                        .values()
-                        .map(|pending| pending.path.clone()),
-                )
-                .chain(
-                    self.tree
-                        .rows()
-                        .iter()
-                        .skip(self.tree.scroll())
-                        .take(visible)
-                        .map(|row| row.path.clone()),
-                ),
-        );
-        let events = backend.drain();
-        self.tree.set_remote_root(backend.root());
-        let changed = !events.is_empty();
-        for event in events {
-            let scm_invalidate = matches!(
-                &event,
-                BackendEvent::Saved { .. }
-                    | BackendEvent::Created { .. }
-                    | BackendEvent::Renamed { .. }
-                    | BackendEvent::Deleted { .. }
-            );
-            match event {
-                BackendEvent::Listed {
-                    request,
-                    result,
-                    complete,
-                    removed,
-                    ..
-                } => {
-                    if complete {
-                        self.remote_pending.remove(&request);
-                    }
-                    match result {
-                        Ok(result) => self.apply_remote_listing(result, complete, removed),
-                        Err(error) => self.flash = Some(error.to_string()),
-                    }
-                }
-                BackendEvent::Opened { request, result } => {
-                    self.remote_pending.remove(&request);
-                    let pending = self.pending_open.remove(&request);
-                    match (pending, result) {
-                        (Some(pending), Ok(loaded)) => {
-                            self.apply_remote_open(pending.purpose, loaded);
-                            if pending.invalidated {
-                                self.invalidate_remote(Some(&pending.path));
-                            }
-                        }
-                        (Some(pending), Err(error)) => {
-                            self.pending_lines.remove(&pending.path);
-                            if let Some(tab) = self
-                                .editor
-                                .tabs_mut()
-                                .iter_mut()
-                                .find(|tab| tab.path == pending.path)
-                            {
-                                tab.remote_reload = false;
-                            }
-                            if pending.invalidated {
-                                self.invalidate_remote(Some(&pending.path));
-                            } else if pending.purpose == OpenPurpose::Reload
-                                && matches!(error, BackendError::NotFound)
-                            {
-                                self.close_tabs_under(&pending.path);
-                            }
-                            self.flash = Some(error.to_string());
-                        }
-                        (None, _) => {}
-                    }
-                }
-                BackendEvent::Saved { request, result } => {
-                    self.remote_pending.remove(&request);
-                    let path = self.pending_save.remove(&request);
-                    match (path, result) {
-                        (Some(path), Ok(entry)) => {
-                            if let Some(tab) = self
-                                .editor
-                                .tabs_mut()
-                                .iter_mut()
-                                .find(|tab| tab.path == path)
-                            {
-                                tab.apply_saved(entry);
-                            }
-                            self.refresh_remote_tree();
-                        }
-                        (Some(path), Err(error)) => {
-                            if matches!(error, BackendError::Conflict | BackendError::Indeterminate)
-                                && let Some(tab) = self
-                                    .editor
-                                    .tabs_mut()
-                                    .iter_mut()
-                                    .find(|tab| tab.path == path)
-                            {
-                                tab.conflict = true;
-                            }
-                            self.flash = Some(error.to_string());
-                            self.invalidate_remote(Some(&path));
-                            self.refresh_remote_tree();
-                        }
-                        (None, _) => {}
-                    }
-                }
-                BackendEvent::Created { request, result } => {
-                    self.remote_pending.remove(&request);
-                    let kind = self.pending_create.remove(&request);
-                    match (kind, result) {
-                        (Some(InputKind::NewFile), Ok(entry)) => {
-                            self.request_remote_open(entry, OpenPurpose::Open);
-                            self.refresh_remote_tree();
-                        }
-                        (Some(InputKind::NewFolder), Ok(entry)) => {
-                            self.invalidate_remote(Some(&entry.path));
-                            self.refresh_remote_tree();
-                        }
-                        (Some(_), Err(error)) => {
-                            if matches!(error, BackendError::Indeterminate) {
-                                self.refresh_remote_tree();
-                            }
-                            self.flash = Some(error.to_string());
-                        }
-                        _ => {}
-                    }
-                }
-                BackendEvent::Renamed {
-                    request,
-                    source,
-                    result,
-                } => {
-                    self.remote_pending.remove(&request);
-                    match result {
-                        Ok(entry) => {
-                            self.apply_remote_rename(&source, &entry);
-                            self.refresh_remote_tree();
-                        }
-                        Err(error) => {
-                            if matches!(error, BackendError::Conflict) {
-                                self.mark_remote_conflict(&source);
-                            }
-                            if matches!(error, BackendError::Indeterminate) {
-                                self.refresh_remote_tree();
-                            }
-                            self.flash = Some(error.to_string());
-                        }
-                    }
-                }
-                BackendEvent::Deleted {
-                    request,
-                    path,
-                    result,
-                } => {
-                    self.remote_pending.remove(&request);
-                    match result {
-                        Ok(()) => {
-                            self.close_tabs_under(&path);
-                            self.refresh_remote_tree();
-                        }
-                        Err(error) => {
-                            if matches!(error, BackendError::Conflict) {
-                                self.mark_remote_conflict(&path);
-                            }
-                            if matches!(error, BackendError::Indeterminate) {
-                                self.refresh_remote_tree();
-                            }
-                            self.flash = Some(error.to_string());
-                        }
-                    }
-                }
-                BackendEvent::Counted { request, result } => {
-                    self.remote_pending.remove(&request);
-                    let path = self.pending_count.remove(&request);
-                    match (path, result) {
-                        (Some(path), Ok(count)) => match self.mutation_resource(&path) {
-                            Some(entry) => {
-                                self.delete_target = Some(DeleteTarget::Remote(entry));
-                                self.confirm = Some(Confirm {
-                                    ask: Ask::Delete(count),
-                                    choice: Choice::Cancel,
-                                });
-                            }
-                            None => {
-                                self.flash = Some(BackendError::MissingRevision.to_string());
-                            }
-                        },
-                        (Some(_), Err(error)) => self.flash = Some(error.to_string()),
-                        (None, _) => {}
-                    }
-                }
-                BackendEvent::SearchPage { request, result } => {
-                    self.remote_pending.remove(&request);
-                    match result {
-                        Ok(result) => self.search.apply_remote(request, result),
-                        Err(error) => self.search.fail_remote(request, error.to_string()),
-                    }
-                }
-                BackendEvent::WatchPolled {
-                    result: Ok(result), ..
-                } => self.apply_remote_watch(result),
-                BackendEvent::WatchOpened { result: Err(_), .. }
-                | BackendEvent::WatchPolled { result: Err(_), .. } => {
-                    self.flash = Some(WATCH_WARNING.to_owned())
-                }
-                BackendEvent::WatchOpened {
-                    result: Ok(Some(_)),
-                    ..
-                } => self.invalidate_remote(None),
-                BackendEvent::WatchOpened {
-                    result: Ok(None), ..
-                } => {}
-            }
-            if scm_invalidate {
-                self.refresh_remote_scm();
-            }
-        }
-        self.reload_remote_targets();
-        changed
-    }
-
-    fn apply_remote_listing(
-        &mut self,
-        result: ListResult,
-        complete: bool,
-        removed: Vec<WorkbenchPath>,
-    ) {
-        if complete && result.incomplete {
-            self.flash = Some(LISTING_INCOMPLETE.to_owned());
-        }
-        if !result.entries.is_empty() || !removed.is_empty() {
-            self.tree.update_remote(&result.entries, &removed);
-            self.palette
-                .update_remote_entries(&result.entries, &removed);
-            for path in &removed {
-                self.remote_entries.remove(path);
-            }
-            for entry in result.entries {
-                self.remote_entries.insert(entry.path.clone(), entry);
-            }
-            self.apply_marks();
-        }
-    }
-
-    fn apply_remote_open(&mut self, purpose: OpenPurpose, loaded: LoadedFile) {
-        let path = loaded.entry.path.clone();
-        match purpose {
-            OpenPurpose::Open | OpenPurpose::Preview => {
-                self.drag = Drag::None;
-                let tab = Tab::from_backend(loaded, self.theme_generation);
-                self.editor
-                    .push_backend(tab, purpose == OpenPurpose::Preview);
-                self.tree.reveal_workbench_path(&path);
-                self.focus = Focus::Editor;
-                if let Some(lines) = self.pending_lines.remove(&path)
-                    && let Some(tab) = self.editor.active_mut()
-                {
-                    tab.buffer
-                        .set_cursor(Cursor::new(lines.start().saturating_sub(1), 0), false);
-                    tab.buffer
-                        .set_cursor(Cursor::new(lines.end().saturating_sub(1), 0), true);
-                    self.follow_cursor();
-                }
-            }
-            OpenPurpose::Reload | OpenPurpose::Discard => {
-                if let Some(tab) = self
-                    .editor
-                    .tabs_mut()
-                    .iter_mut()
-                    .find(|tab| tab.path == path)
-                {
-                    if purpose == OpenPurpose::Discard {
-                        tab.discard_backend(loaded);
-                    } else {
-                        tab.apply_backend_reload(loaded);
-                    }
-                }
-            }
-        }
-    }
-
-    fn apply_remote_watch(&mut self, result: WatchResult) {
-        let refresh_scm = match result.update {
-            WatchUpdate::Events(events) => {
-                let refresh = !events.is_empty();
-                for event in events {
-                    self.invalidate_remote(Some(&WorkbenchPath::Remote(event.path)));
-                    if let Some(previous) = event.previous_path {
-                        self.invalidate_remote(Some(&WorkbenchPath::Remote(previous)));
-                    }
-                }
-                refresh
-            }
-            WatchUpdate::Resync => {
-                self.invalidate_remote(None);
-                true
-            }
-        };
-        if refresh_scm {
-            self.refresh_remote_scm();
-        }
-    }
-
-    fn request_remote_open(&mut self, entry: ResourceEntry, purpose: OpenPurpose) {
-        self.start_remote_read(entry.path.clone(), purpose, Some(entry));
-    }
-
-    fn apply_remote_rename(&mut self, source: &WorkbenchPath, destination: &ResourceEntry) {
-        let requests = self
-            .pending_open
-            .iter()
-            .filter(|(_, pending)| pending.path.starts_with(source))
-            .map(|(request, _)| *request)
-            .collect::<Vec<_>>();
-        let mut retry = Vec::new();
-        for request in requests {
-            let Some(pending) = self.pending_open.remove(&request) else {
-                continue;
-            };
-            if let Some(backend) = &mut self.remote_backend {
-                backend.cancel_open(request);
-            }
-            self.remote_pending.remove(&request);
-            let lines = self.pending_lines.remove(&pending.path);
-            if pending.purpose == OpenPurpose::Reload {
-                if let Some(tab) = self
-                    .editor
-                    .tabs_mut()
-                    .iter_mut()
-                    .find(|tab| tab.path == pending.path)
-                {
-                    tab.remote_reload = !tab.is_dirty();
-                    tab.conflict |= tab.is_dirty();
-                }
-                continue;
-            }
-            let moved = if &pending.path == source {
-                Ok(destination.path.clone())
-            } else {
-                destination
-                    .path
-                    .join(&pending.path.display_relative(source))
-            };
-            match moved {
-                Ok(path) => retry.push((path, pending.purpose, lines)),
-                Err(error) => self.flash = Some(error.to_string()),
-            }
-        }
-        self.editor.rename_resource(
-            source,
-            &destination.path,
-            Some(destination.clone()),
-            self.theme_generation,
-        );
-        for tab in self.editor.tabs_mut() {
-            if tab.path.starts_with(&destination.path) && tab.resource.is_some() && !tab.is_dirty()
-            {
-                tab.remote_reload = true;
-            }
-        }
-        for (path, purpose, lines) in retry {
-            self.request_remote_path(path.clone(), purpose);
-            if let Some(lines) = lines {
-                self.pending_lines.insert(path, lines);
-            }
-        }
-    }
-
-    fn request_remote_path(&mut self, path: WorkbenchPath, purpose: OpenPurpose) {
-        let entry = matches!(purpose, OpenPurpose::Open | OpenPurpose::Preview)
-            .then(|| self.remote_entries.get(&path).cloned())
-            .flatten();
-        self.start_remote_read(path, purpose, entry);
-    }
-
-    fn start_remote_read(
-        &mut self,
-        path: WorkbenchPath,
-        purpose: OpenPurpose,
-        entry: Option<ResourceEntry>,
-    ) {
-        if self
-            .pending_open
-            .values()
-            .any(|pending| pending.path == path)
-        {
-            if purpose == OpenPurpose::Reload {
-                return;
-            }
-            self.cancel_pending_opens();
-        }
-        if self.pending_open.len() >= MAX_REMOTE_READS {
-            if purpose == OpenPurpose::Reload {
-                return;
-            }
-            self.cancel_pending_opens();
-        }
-        let Some(backend) = &mut self.remote_backend else {
-            return;
-        };
-        let request = match entry {
-            Some(entry) => backend.open(entry),
-            None => backend.open_path(path.clone()),
-        };
-        self.remote_pending.insert(request);
-        self.pending_open.insert(
-            request,
-            PendingOpen {
-                path: path.clone(),
-                purpose,
-                invalidated: false,
-            },
-        );
-        if let Some(tab) = self
-            .editor
-            .tabs_mut()
-            .iter_mut()
-            .find(|tab| tab.path == path)
-        {
-            tab.remote_reload = false;
-        }
-    }
-
-    fn invalidate_remote(&mut self, path: Option<&WorkbenchPath>) {
-        for tab in self.editor.tabs_mut() {
-            if tab.resource.is_some()
-                && tab.path.remote().is_some()
-                && path.is_none_or(|path| tab.path.starts_with(path))
-            {
-                if tab.is_dirty() {
-                    tab.conflict = true;
-                    tab.remote_reload = false;
-                } else {
-                    tab.remote_reload = true;
-                }
-            }
-        }
-        for pending in self.pending_open.values_mut() {
-            if path.is_none_or(|path| pending.path.starts_with(path)) {
-                pending.invalidated = true;
-            }
-        }
-    }
-
-    fn reload_remote_targets(&mut self) {
-        if !self.open {
-            return;
-        }
-        let available = MAX_REMOTE_READS.saturating_sub(self.pending_open.len());
-        let paths = self
-            .editor
-            .tabs()
-            .iter()
-            .filter(|tab| {
-                tab.remote_reload
-                    && !self
-                        .pending_open
-                        .values()
-                        .any(|pending| pending.path == tab.path)
-            })
-            .take(available)
-            .map(|tab| tab.path.clone())
-            .collect::<Vec<_>>();
-        for path in paths {
-            self.request_remote_path(path, OpenPurpose::Reload);
-        }
-    }
-
-    fn cancel_pending_opens(&mut self) {
-        let Some(backend) = &mut self.remote_backend else {
-            return;
-        };
-        for request in self.pending_open.keys().copied().collect::<Vec<_>>() {
-            backend.cancel_open(request);
-            self.remote_pending.remove(&request);
-        }
-        for pending in self.pending_open.values() {
-            self.pending_lines.remove(&pending.path);
-            if pending.purpose == OpenPurpose::Reload
-                && let Some(tab) = self
-                    .editor
-                    .tabs_mut()
-                    .iter_mut()
-                    .find(|tab| tab.path == pending.path)
-            {
-                tab.remote_reload = true;
-            }
-        }
-        self.pending_open.clear();
-    }
-
-    fn refresh_remote_tree(&mut self) {
-        let Some(backend) = &mut self.remote_backend else {
-            return;
-        };
-        let request = backend.list(backend.root().clone(), true);
-        self.remote_pending.insert(request);
-    }
-
-    fn refresh_remote_scm(&mut self) {
-        if let Some(driver) = &mut self.remote_scm {
-            driver.refresh();
-        }
-    }
-
-    /// Re-reads source control on request. The host calls this for the composer's
-    /// `#hash` index, which needs the same history the pane shows and has no
-    /// other way to walk a remote log. Repeated calls coalesce in the driver.
-    pub fn refresh_scm(&mut self) {
-        self.refresh_remote_scm();
-    }
-
-    /// Whether source control still owes an answer, so a caller waiting on the
-    /// log knows to look again. Narrower than [`Self::is_busy`], which also
-    /// counts searches and scrolling.
-    pub fn scm_refreshing(&self) -> bool {
-        self.remote_scm.as_ref().is_some_and(ScmDriver::is_busy)
     }
 
     /// The commits source control is showing, newest first.
@@ -2086,9 +1176,7 @@ impl Workbench {
             if index == active_tab {
                 active = tabs.len();
             }
-            if let Some(path) = tab.path.local() {
-                tabs.push(path.to_path_buf());
-            }
+            tabs.push(tab.path.0.clone());
         }
         let (flat, sections) = self.scm.saved();
         Layout {
@@ -2115,11 +1203,7 @@ impl Workbench {
     /// rather than flashed: reopening is a convenience, and the reader did not
     /// ask for them now.
     pub fn restore(&mut self, layout: Layout) {
-        self.sidebar = if layout.sidebar == SidebarView::Transfer {
-            SidebarView::Explorer
-        } else {
-            layout.sidebar
-        };
+        self.sidebar = layout.sidebar;
         self.sidebar_collapsed = layout.sidebar_collapsed;
         self.set_sidebar_width(layout.sidebar_width);
         self.show_hidden = layout.show_hidden;
@@ -2148,9 +1232,6 @@ impl Workbench {
     }
 
     pub fn text_input_active(&self) -> bool {
-        if self.transfer_input_active() {
-            return self.open && self.transfer.text_input_active();
-        }
         if !self.open {
             return false;
         }
@@ -2176,10 +1257,6 @@ impl Workbench {
     }
 
     pub fn handle_text(&mut self, text: &str, paste: bool) -> bool {
-        if self.transfer_input_active() {
-            self.transfer.handle_text(text, paste);
-            return true;
-        }
         if let Some(field) = self.focused_field() {
             let text = match field {
                 FocusedField::Goto => {
@@ -2237,18 +1314,6 @@ impl Workbench {
     pub fn handle_mouse(&mut self, event: MouseEvent) -> WorkbenchAction {
         if event.kind == MouseEventKind::Down(MouseButton::Left) {
             self.drag = Drag::None;
-        }
-        if self.transfer_input_active()
-            && event.kind == MouseEventKind::Down(MouseButton::Left)
-            && let Some((_, view)) = self
-                .switcher
-                .iter()
-                .find(|(rect, _)| rect.contains((event.column, event.row).into()))
-        {
-            return self.transfer_switch(*view);
-        }
-        if self.transfer_input_active() {
-            return self.transfer_mouse(event);
         }
         let at = (event.column, event.row);
         // The panel is anchored to a cell, so what could move the cell out from
@@ -2396,10 +1461,6 @@ impl Workbench {
     /// configured scroll size, so this is its own entry point rather than a
     /// [`MouseEvent`] the caller has to build.
     pub fn scroll(&mut self, column: u16, row: u16, delta: isize) {
-        if self.transfer_input_active() {
-            self.transfer.scroll(delta);
-            return;
-        }
         if self.menu.is_none()
             && self.confirm.is_none()
             && self.focused_field().is_none()
@@ -2445,7 +1506,7 @@ impl Workbench {
                     }
                 }
                 SidebarView::Search => self.search.scroll_by(delta, self.sidebar_rows()),
-                SidebarView::SourceControl | SidebarView::Transfer => {}
+                SidebarView::SourceControl => {}
             }
         } else if self.panes.text.contains(at.into()) {
             let text = self.panes.text;
@@ -2524,7 +1585,7 @@ impl Workbench {
                 .iter()
                 .find(|(rect, _)| rect.contains(position))
             {
-                return self.transfer_switch(*view);
+                return self.switch_view(*view);
             } else if self.header_button().is_some_and(|label| {
                 view::button_at(
                     at.0,
@@ -2583,7 +1644,7 @@ impl Workbench {
     /// prompt that key opened.
     fn press_hint(&mut self, bind: keys::Bind) -> WorkbenchAction {
         if !self
-            .offered_hints()
+            .status_hints()
             .iter()
             .any(|(offered, _)| *offered == bind)
         {
@@ -2733,28 +1794,17 @@ impl Workbench {
             MenuAction::Rename => self.ask_for_name(InputKind::Rename, path),
             MenuAction::NewFile => self.ask_for_name(InputKind::NewFile, self.holder(&path)),
             MenuAction::NewFolder => self.ask_for_name(InputKind::NewFolder, self.holder(&path)),
-            MenuAction::Delete => match path {
-                WorkbenchPath::Local(local) => {
-                    self.confirm = Some(Confirm {
-                        ask: Ask::Delete(ops::count_under(&local)),
-                        choice: Choice::Cancel,
-                    });
-                    self.delete_target = Some(DeleteTarget::Local(local));
-                }
-                WorkbenchPath::Remote(_) => {
-                    let Some(backend) = &mut self.remote_backend else {
-                        self.flash = Some(BackendError::WrongBackend.to_string());
-                        return WorkbenchAction::Consumed;
-                    };
-                    let request = backend.count(path.clone());
-                    self.remote_pending.insert(request);
-                    self.pending_count.insert(request, path);
-                }
-            },
+            MenuAction::Delete => {
+                let WorkbenchPath(local) = path;
+                self.confirm = Some(Confirm {
+                    ask: Ask::Delete(ops::count_under(&local)),
+                    choice: Choice::Cancel,
+                });
+                self.delete_target = Some(local);
+            }
             MenuAction::RemoveFolder => {
-                if let WorkbenchPath::Local(root) = &path {
-                    self.remove_folder(root);
-                }
+                let WorkbenchPath(root) = &path;
+                self.remove_folder(root);
             }
             // Every other action belongs to the tab menu, which no row opens.
             _ => {}
@@ -2765,17 +1815,11 @@ impl Workbench {
     /// Where something new made from `path` lands: inside a folder, and beside
     /// a file.
     fn holder(&self, path: &WorkbenchPath) -> WorkbenchPath {
-        match self.tree.resource(path).map(|entry| entry.kind) {
-            Some(caudra_workspace::ResourceKind::Directory) => path.clone(),
-            Some(_) => path.parent().unwrap_or_else(|| self.backend_root()),
-            None => match path.local() {
-                Some(local) if local.is_dir() => path.clone(),
-                Some(local) => {
-                    WorkbenchPath::Local(local.parent().unwrap_or(&self.root).to_path_buf())
-                }
-                None => self.backend_root(),
-            },
+        let WorkbenchPath(local) = path;
+        if local.is_dir() {
+            return path.clone();
         }
+        WorkbenchPath(local.parent().unwrap_or(&self.root).to_path_buf())
     }
 
     /// Puts the question in the status row. A rename starts from the name it
@@ -2795,10 +1839,7 @@ impl Workbench {
         let Some(input) = self.input.clone() else {
             return;
         };
-        let WorkbenchPath::Local(at) = &input.at else {
-            self.commit_remote_input(input);
-            return;
-        };
+        let WorkbenchPath(at) = &input.at;
         let name = input.value.text();
         let done = match input.kind {
             InputKind::Rename => self.rename_path(at, &name),
@@ -2806,7 +1847,7 @@ impl Workbench {
                 self.open_path(&path);
             }),
             InputKind::NewFolder => ops::create_dir(at, &name).map(|path| {
-                self.reveal_in_explorer(&WorkbenchPath::Local(path), true);
+                self.reveal_in_explorer(&WorkbenchPath(path), true);
             }),
             InputKind::AddFolder => self.add_folder(&name),
         };
@@ -2819,51 +1860,6 @@ impl Workbench {
         }
     }
 
-    fn commit_remote_input(&mut self, input: Input) {
-        let name = input.value.text();
-        let destination = match input.kind {
-            InputKind::Rename => input
-                .at
-                .parent()
-                .unwrap_or_else(|| self.backend_root())
-                .join(&name),
-            InputKind::NewFile | InputKind::NewFolder | InputKind::AddFolder => {
-                input.at.join(&name)
-            }
-        };
-        let destination = match destination {
-            Ok(path) => path,
-            Err(error) => {
-                self.flash = Some(error.to_string());
-                return;
-            }
-        };
-        let entry = self.mutation_resource(&input.at);
-        let Some(backend) = &mut self.remote_backend else {
-            self.flash = Some(BackendError::WrongBackend.to_string());
-            return;
-        };
-        let request = match input.kind {
-            InputKind::Rename => {
-                let Some(entry) = entry else {
-                    self.flash = Some(BackendError::MissingRevision.to_string());
-                    return;
-                };
-                backend.rename(entry, destination)
-            }
-            InputKind::NewFile => backend.create_file(destination),
-            InputKind::NewFolder => backend.create_dir(destination),
-            // A folder to add is asked about this machine, so it never gets
-            // here.
-            InputKind::AddFolder => return,
-        };
-        self.remote_pending.insert(request);
-        if input.kind != InputKind::Rename {
-            self.pending_create.insert(request, input.kind);
-        }
-        self.input = None;
-    }
-
     /// Renames a path and takes the tabs with it, including every tab under a
     /// folder that moved.
     fn rename_path(&mut self, path: &Path, name: &str) -> Result<(), ops::OpsError> {
@@ -2871,7 +1867,7 @@ impl Workbench {
         self.editor.rename(path, &moved, self.theme_generation);
         self.tree.reload();
         self.explorer.reload();
-        self.reveal_in_explorer(&WorkbenchPath::Local(moved), true);
+        self.reveal_in_explorer(&WorkbenchPath(moved), true);
         Ok(())
     }
 
@@ -2899,12 +1895,10 @@ impl Workbench {
                 }
             }
             MenuAction::Save => {
-                self.cancel_pending_opens();
                 self.editor.select(index);
                 return self.save_active();
             }
             MenuAction::ShowRendered | MenuAction::ShowSource => {
-                self.cancel_pending_opens();
                 self.editor.select(index);
                 self.toggle_rendered();
             }
@@ -3081,18 +2075,16 @@ impl Workbench {
         let Some(relative) = self.scm.selected_relative().map(str::to_owned) else {
             return;
         };
-        let path = match self.scm.workdir() {
-            Some(workdir) => WorkbenchPath::Local(workdir.join(&relative)),
-            None => match WorkspacePath::new(relative.clone()) {
-                Ok(path) => WorkbenchPath::Remote(path),
-                Err(_) => return,
-            },
+        let Some(workdir) = self.scm.workdir() else {
+            return;
         };
-        if path.local().is_some_and(|path| !path.exists()) {
+        let local = workdir.join(&relative);
+        if !local.exists() {
             self.flash = Some(format!("{relative}{NOT_IN_WORKTREE}"));
             return;
         }
-        self.open_workbench_path(&path, OpenPurpose::Open);
+        let path = WorkbenchPath(local);
+        self.open_workbench_path(&path);
         self.show_explorer();
         self.reveal_in_explorer(&path, true);
     }
@@ -3157,16 +2149,9 @@ impl Workbench {
     /// takes it.
     fn open_palette_row(&mut self, offset: usize) {
         self.palette.select_index(self.palette.scroll() + offset);
-        let remote = self.palette.selected_remote();
-        let chosen = self
-            .remote_backend
-            .is_none()
-            .then(|| self.palette.selected(&self.root))
-            .flatten();
+        let chosen = self.palette.selected(&self.root);
         self.palette.close();
-        if let Some(entry) = remote {
-            self.request_remote_open(entry, OpenPurpose::Open);
-        } else if let Some(path) = chosen {
+        if let Some(path) = chosen {
             self.open_path(&path);
         }
     }
@@ -3180,7 +2165,6 @@ impl Workbench {
             // reading a menu is not a reason to leave the file on screen.
             TabPart::Menu => self.open_menu_at(at),
             TabPart::Body => {
-                self.cancel_pending_opens();
                 self.editor.select(hit.index);
                 self.reveal_active();
             }
@@ -3202,7 +2186,6 @@ impl Workbench {
     /// Closing through the same guard the keyboard uses, so an unsaved tab
     /// asks the pointer the same question it asks the keyboard.
     fn close_at(&mut self, index: usize) {
-        self.cancel_pending_opens();
         self.editor.select(index);
         match self.editor.active().is_some_and(Tab::is_dirty) {
             true => {
@@ -3394,11 +2377,15 @@ impl Workbench {
         self.hovering(rect).map(|at| (at.1 - rect.y) as usize)
     }
 
+    fn switch_view(&mut self, view: SidebarView) -> WorkbenchAction {
+        self.sidebar = view;
+        self.focus = Focus::Sidebar;
+        self.sidebar_collapsed = false;
+        WorkbenchAction::Consumed
+    }
+
     pub fn handle_key(&mut self, key: KeyEvent) -> WorkbenchAction {
         self.drag = Drag::None;
-        if self.transfer_input_active() {
-            return self.transfer_key(key);
-        }
         // Everything else here consumes, because a full-screen takeover that
         // leaked keys to the hidden composer would type into it. Copy is one
         // exception: with nothing selected there is nothing to take, and the
@@ -3448,14 +2435,6 @@ impl Workbench {
 
     fn global_key(&mut self, key: KeyEvent) -> Option<WorkbenchAction> {
         if keys::CLOSE.matches(key) {
-            if self
-                .remote_scm
-                .as_mut()
-                .is_some_and(ScmDriver::cancel_mutation)
-            {
-                self.flash = Some("Cancelling remote source control operation…".to_owned());
-                return Some(WorkbenchAction::Consumed);
-            }
             if self.focus == Focus::Sidebar
                 && self.sidebar == SidebarView::SourceControl
                 && self.scm.clear_search()
@@ -3478,19 +2457,10 @@ impl Workbench {
             return Some(WorkbenchAction::Consumed);
         }
         if keys::REFRESH.matches(key) {
-            if self.remote_backend.is_some() {
-                // Only what the workspace serves can be asked for again. Anything
-                // else, such as a host's document, would read as a path it no
-                // longer lists and be closed.
-                self.invalidate_remote(None);
-                self.refresh_remote_tree();
-                self.refresh_host_tabs();
-            } else {
-                self.tree.reload();
-                self.scm.refresh();
-                self.palette.invalidate();
-                self.apply_marks();
-            }
+            self.tree.reload();
+            self.scm.refresh();
+            self.palette.invalidate();
+            self.apply_marks();
             return Some(WorkbenchAction::Consumed);
         }
         if keys::SAVE.matches(key) {
@@ -3498,7 +2468,6 @@ impl Workbench {
         }
         for (bind, delta) in [(keys::NEXT_TAB, 1), (keys::PREV_TAB, -1)] {
             if bind.matches(key) {
-                self.cancel_pending_opens();
                 self.editor.cycle(delta);
                 self.reveal_active();
                 return Some(WorkbenchAction::Consumed);
@@ -3509,12 +2478,7 @@ impl Workbench {
 
     fn quick_open(&mut self) {
         self.palette.set_priority(self.other_tabs());
-        if self.remote_backend.is_some() {
-            self.palette
-                .open_remote(self.remote_entries.values().cloned().collect());
-        } else {
-            self.palette.open(&self.root, self.show_hidden);
-        }
+        self.palette.open(&self.root, self.show_hidden);
     }
 
     /// The key that followed `Ctrl+X`. The host owns the prefix and the pending
@@ -3532,13 +2496,9 @@ impl Workbench {
             (keys::VIEW_EXPLORER, SidebarView::Explorer),
             (keys::VIEW_SOURCE_CONTROL, SidebarView::SourceControl),
             (keys::VIEW_SEARCH, SidebarView::Search),
-            (keys::VIEW_TRANSFER, SidebarView::Transfer),
         ] {
             if bind.matches(key) {
-                if view != SidebarView::Search {
-                    self.cancel_remote_search();
-                }
-                return self.transfer_switch(view);
+                return self.switch_view(view);
             }
         }
         for (bind, step) in [
@@ -3555,9 +2515,6 @@ impl Workbench {
             if self.sidebar_collapsed {
                 self.focus = Focus::Editor;
             }
-            return WorkbenchAction::Consumed;
-        }
-        if self.transfer_input_active() {
             return WorkbenchAction::Consumed;
         }
         if keys::SEND_TO_COMPOSER.matches(key) {
@@ -3601,7 +2558,6 @@ impl Workbench {
                 SidebarView::SourceControl => self.scm_leader(key),
                 SidebarView::Search => self.search_leader(key),
                 SidebarView::Explorer => self.explorer_leader(key),
-                SidebarView::Transfer => false,
             };
         match claimed {
             true => WorkbenchAction::Consumed,
@@ -3696,11 +2652,6 @@ impl Workbench {
             if let Some(document) = self.editor.active()?.document.clone() {
                 return Some(WorkbenchAction::RevertDocument(document));
             }
-            let path = self.editor.active()?.path.clone();
-            if path.remote().is_some() {
-                self.open_workbench_path(&path, OpenPurpose::Discard);
-                return Some(WorkbenchAction::Consumed);
-            }
             let outcome = self.editor.active_mut()?.discard_and_reload();
             self.flash = outcome.err().map(|error| error.to_string());
             self.follow_cursor();
@@ -3749,18 +2700,9 @@ impl Workbench {
         match key.code {
             KeyCode::Esc => self.palette.close(),
             KeyCode::Enter => {
-                let remote = self.palette.selected_remote();
-                let chosen = self
-                    .remote_backend
-                    .is_none()
-                    .then(|| self.palette.selected(&self.root))
-                    .flatten();
+                let chosen = self.palette.selected(&self.root);
                 self.palette.close();
-                if let Some(entry) = remote {
-                    self.request_remote_open(entry, OpenPurpose::Open);
-                } else if self.remote_backend.is_none()
-                    && let Some(path) = chosen
-                {
+                if let Some(path) = chosen {
                     self.open_path(&path);
                 }
             }
@@ -4017,7 +2959,6 @@ impl Workbench {
             SidebarView::Explorer => return self.explorer_key(key),
             SidebarView::SourceControl => self.source_control_key(key),
             SidebarView::Search => return self.search_key(key),
-            SidebarView::Transfer => return self.transfer.key(key),
         }
         WorkbenchAction::Consumed
     }
@@ -4085,9 +3026,7 @@ impl Workbench {
             KeyCode::End => self.scm.select_last(),
             KeyCode::Left => self.scm.fold(),
             KeyCode::Right => {
-                if !self.scm.unfold() {
-                    self.expand_remote_files();
-                }
+                self.scm.unfold();
             }
             KeyCode::Enter => self.activate_scm(),
             _ => {}
@@ -4100,55 +3039,7 @@ impl Workbench {
         if self.scm.toggle_fold() {
             return;
         }
-        if self.expand_remote_files() {
-            return;
-        }
         self.open_scm_selection();
-    }
-
-    /// Asks a workspace for what the commit or the incoming or outgoing row
-    /// under the cursor changed. Reports whether it asked.
-    fn expand_remote_files(&mut self) -> bool {
-        if let Some(range) = self.scm.selected_range() {
-            return self.expand_remote_range(range);
-        }
-        let Some(commit) = self.scm.selected_commit().cloned() else {
-            return false;
-        };
-        let Some(parent) = commit.parents.first() else {
-            self.scm
-                .open_workspace_files(&commit.id, scm::repo::CommitFiles::default());
-            return true;
-        };
-        let Some(repository) = self.scm.workspace_repository().cloned() else {
-            return false;
-        };
-        let Ok(commit_id) = ScmRevision::new(commit.id) else {
-            return false;
-        };
-        let Ok(parent_id) = ScmRevision::new(parent.clone()) else {
-            return false;
-        };
-        let Some(driver) = &mut self.remote_scm else {
-            return false;
-        };
-        driver.commit_files(&repository, commit_id, parent_id);
-        true
-    }
-
-    fn expand_remote_range(&mut self, range: Range) -> bool {
-        let Some(repository) = self.scm.workspace_repository().cloned() else {
-            return false;
-        };
-        let (Ok(base), Ok(head)) = (ScmRevision::new(range.base), ScmRevision::new(range.head))
-        else {
-            return false;
-        };
-        let Some(driver) = &mut self.remote_scm else {
-            return false;
-        };
-        driver.range_files(&repository, base, head);
-        true
     }
 
     /// Opens whatever the cursor is on as a read-only tab: a diff for a change,
@@ -4193,23 +3084,7 @@ impl Workbench {
     /// and "open what I am looking at" once they agree.
     fn run_or_open_search(&mut self) {
         if self.search.is_stale() {
-            if self.remote_backend.is_some() {
-                if let Some(previous) = self.search.cancel_remote()
-                    && let Some(backend) = &mut self.remote_backend
-                {
-                    backend.cancel(previous);
-                    self.remote_pending.remove(&previous);
-                }
-                if let Some((query, include)) = self.search.prepare_remote()
-                    && let Some(backend) = &mut self.remote_backend
-                {
-                    let request = backend.search(query, include);
-                    self.remote_pending.insert(request);
-                    self.search.begin_remote(request);
-                }
-            } else {
-                self.search.start(&self.root, self.show_hidden);
-            }
+            self.search.start(&self.root, self.show_hidden);
             self.flash = self.search.error().map(str::to_owned);
             return;
         }
@@ -4220,19 +3095,8 @@ impl Workbench {
         let Some((path, line)) = self.search.selection() else {
             return;
         };
-        if self.remote_backend.is_some() {
-            self.pending_lines.insert(path.clone(), line..=line);
-            if let Some(entry) = self.search.selected_resource() {
-                self.cancel_pending_opens();
-                self.request_remote_open(entry, OpenPurpose::Open);
-                self.follow_cursor();
-                return;
-            }
-        }
-        self.open_workbench_path(&path, OpenPurpose::Open);
-        if self.remote_backend.is_none()
-            && let Some(tab) = self.editor.active_mut()
-        {
+        self.open_workbench_path(&path);
+        if let Some(tab) = self.editor.active_mut() {
             tab.buffer.goto_line(line);
         }
         self.follow_cursor();
@@ -4240,25 +3104,6 @@ impl Workbench {
 
     fn stage_selected(&mut self) {
         if self.refused_group() {
-            return;
-        }
-        if self.remote_scm.is_some() {
-            let paths = match self.scm.workspace_paths() {
-                Ok(paths) => paths,
-                Err(error) => {
-                    self.flash = Some(error.to_string());
-                    return;
-                }
-            };
-            if paths.is_empty() {
-                return;
-            }
-            let mutation = match self.scm.cursor().section {
-                Section::Staged => ScmMutation::Unstage { paths },
-                Section::Unstaged => ScmMutation::Stage { paths },
-                Section::Graph => return,
-            };
-            self.run_remote_mutation(mutation);
             return;
         }
         if let Some(write) = self.scm.stage() {
@@ -4334,23 +3179,8 @@ impl Workbench {
                 moved_from,
             } => (relative, moved_from),
         };
-        if self.remote_scm.is_none() {
-            let paths: Vec<String> = iter::once(relative).chain(moved_from).collect();
-            self.ask_discard(&paths);
-            return;
-        }
-        let Ok(path) = WorkspacePath::new(relative) else {
-            return;
-        };
-        if self
-            .scm
-            .discardable_workspace_paths(&self.scm.scope())
-            .is_ok_and(|paths| paths.contains(&path))
-        {
-            self.run_remote_mutation(ScmMutation::Discard { paths: vec![path] });
-        } else {
-            self.flash = Some("Untracked files cannot be discarded remotely".to_owned());
-        }
+        let paths: Vec<String> = iter::once(relative).chain(moved_from).collect();
+        self.ask_discard(&paths);
     }
 
     /// Asks for the discard of `paths` as the last status showed them, which refuses any that
@@ -4378,10 +3208,6 @@ impl Workbench {
     /// Opens the selected change as a read-only diff tab, which inherits the
     /// editor's scrolling, find and selection rather than reimplementing them.
     fn open_diff(&mut self) {
-        if self.remote_scm.is_some() {
-            self.open_remote_change_diff();
-            return;
-        }
         if self.scm.ask_selected_conflict() {
             self.land_conflict();
             return;
@@ -4485,10 +3311,7 @@ impl Workbench {
         // now and again when the read lands.
         if self.scm.commit_files(&commit.id).is_none() {
             self.pending_commit_detail = Some(commit.id.clone());
-            match self.remote_scm.is_some() {
-                true => _ = self.expand_remote_files(),
-                false => self.scm.expand_commit(&commit.id),
-            }
+            self.scm.expand_commit(&commit.id);
             // The read can land before the ask returns, and then nothing is left to wait for.
             if self.scm.commit_files(&commit.id).is_some() {
                 self.pending_commit_detail = None;
@@ -4507,8 +3330,9 @@ impl Workbench {
             return;
         };
         self.drag = Drag::None;
-        self.editor.push(Tab::synthetic_backend(
-            path,
+        let WorkbenchPath(path) = path;
+        self.editor.push(Tab::synthetic(
+            &path,
             format!("{}{}", scm::commit::TITLE, scm::graph::short_id(&commit.id)),
             rendered.rows,
             self.theme_generation,
@@ -4520,23 +3344,13 @@ impl Workbench {
     /// directory its file tabs already hang beneath, so the two never displace
     /// each other in [`Editor::push`].
     fn commit_detail_path(&self, id: &str) -> Option<WorkbenchPath> {
-        match self.scm.workdir() {
-            Some(workdir) => Some(WorkbenchPath::Local(workdir.join(id))),
-            None => WorkspacePath::new(format!(
-                "{SCM_SYNTHETIC_ROOT}/{}",
-                opaque_path_component(id)
-            ))
-            .ok()
-            .map(WorkbenchPath::Remote),
-        }
+        self.scm
+            .workdir()
+            .map(|workdir| WorkbenchPath(workdir.join(id)))
     }
 
     /// Opens one path of a commit as a read-only diff tab, once its sides land.
     fn open_commit_file(&mut self) {
-        if self.remote_scm.is_some() {
-            self.open_remote_commit_diff();
-            return;
-        }
         let asked = match self.scm.selected_range_file().is_some() {
             true => self.scm.ask_selected_range_file(),
             false => self.scm.ask_selected_commit_file(),
@@ -4631,7 +3445,7 @@ impl Workbench {
     }
 
     /// Hands each landed syntax diff to the tab still waiting for it, in the
-    /// editor or the transfer panel. A tab that was closed or now shows
+    /// editor. A tab that was closed or now shows
     /// something else waits for none, and the rows are dropped.
     fn land_syntax_diffs(&mut self) -> bool {
         let mut changed = false;
@@ -4640,7 +3454,6 @@ impl Workbench {
                 .editor
                 .tabs_mut()
                 .iter_mut()
-                .chain(self.transfer.diff_tab_mut())
                 .find(|tab| tab.awaits_diff(landed.token))
             {
                 match landed.rows {
@@ -4654,162 +3467,6 @@ impl Workbench {
             }
         }
         changed
-    }
-
-    fn run_remote_mutation(&mut self, mutation: ScmMutation) {
-        let Some(repository) = self.scm.workspace_repository().cloned() else {
-            return;
-        };
-        let Some(driver) = &mut self.remote_scm else {
-            return;
-        };
-        if let Err(error) = driver.mutate(&repository, mutation) {
-            self.flash = Some(error.to_string());
-        }
-    }
-
-    fn open_remote_change_diff(&mut self) {
-        let Some(change) = self.scm.selected_change().cloned() else {
-            return;
-        };
-        let Some(repository) = self.scm.workspace_repository().cloned() else {
-            return;
-        };
-        let Ok(path) = WorkspacePath::new(change.relative) else {
-            return;
-        };
-        let (target, old, new) = remote_change_sides(change.staged, change.mark);
-        if let Some(driver) = &mut self.remote_scm {
-            driver.diff(&repository, path, target, old, new);
-        }
-    }
-
-    /// Opens the path under a commit, or under an incoming or outgoing row,
-    /// read between the commit's first parent and the commit, or the range's
-    /// two ends.
-    fn open_remote_commit_diff(&mut self) {
-        let selected = match self.scm.selected_range_file() {
-            Some((range, file)) => Some((range.base, range.head, file.relative.clone())),
-            None => self.scm.selected_commit_file().and_then(|(commit, file)| {
-                Some((
-                    commit.parents.first()?.clone(),
-                    commit.id.clone(),
-                    file.relative.clone(),
-                ))
-            }),
-        };
-        let Some((base, target, relative)) = selected else {
-            return;
-        };
-        let Some(repository) = self.scm.workspace_repository().cloned() else {
-            return;
-        };
-        let (Ok(path), Ok(base), Ok(target)) = (
-            WorkspacePath::new(relative),
-            ScmRevision::new(base),
-            ScmRevision::new(target),
-        ) else {
-            return;
-        };
-        let diff_target = ScmDiffTarget::Tree {
-            base: base.clone(),
-            target: target.clone(),
-        };
-        if let Some(driver) = &mut self.remote_scm {
-            driver.diff(
-                &repository,
-                path,
-                diff_target,
-                ScmSide::Commit { revision: base },
-                ScmSide::Commit { revision: target },
-            );
-        }
-    }
-
-    fn open_remote_diff(&mut self, result: RemoteDiffResult) {
-        let RemoteDiffResult {
-            path,
-            target,
-            lines,
-            old,
-            new,
-            warnings,
-        } = result;
-        let rendered =
-            scm::diff::structured(path.as_str(), &old, &new, lines, !warnings.is_empty());
-        let (title, tab_path) = match target {
-            ScmDiffTarget::Staged => (
-                format!("{path} ↔ {STAGED}"),
-                WorkbenchPath::Remote(path.clone()),
-            ),
-            ScmDiffTarget::Unstaged => (
-                format!("{path} ↔ {WORKING}"),
-                WorkbenchPath::Remote(path.clone()),
-            ),
-            ScmDiffTarget::Tree { target, .. } => {
-                let synthetic = WorkspacePath::new(format!(
-                    "{SCM_SYNTHETIC_ROOT}/{}/{}",
-                    opaque_path_component(target.as_str()),
-                    path.as_str()
-                ))
-                .unwrap_or_else(|_| path.clone());
-                (
-                    format!("{path} ↔ {}", target.as_str()),
-                    WorkbenchPath::Remote(synthetic),
-                )
-            }
-        };
-        if let Some(warning) = warnings.last() {
-            self.flash = Some(warning.clone());
-        }
-        self.drag = Drag::None;
-        self.editor.push(Tab::synthetic_backend(
-            tab_path,
-            title,
-            rendered.rows,
-            self.theme_generation,
-        ));
-        self.focus = Focus::Editor;
-    }
-
-    fn apply_remote_commit_files(&mut self, result: CommitFilesResult) {
-        let mut paths = std::collections::BTreeMap::new();
-        for line in result.lines {
-            let mark = line
-                .change
-                .map(scm::workspace_change_mark)
-                .unwrap_or(fs::tree::GitMark::Modified);
-            paths.entry(line.path.to_string()).or_insert(mark);
-        }
-        let files = scm::repo::CommitFiles {
-            total: paths.len(),
-            files: paths
-                .into_iter()
-                .map(|(relative, mark)| scm::repo::CommitPath {
-                    relative,
-                    from: None,
-                    mark,
-                    stats: None,
-                })
-                .collect(),
-            truncated: result.truncated || result.incomplete,
-        };
-        match result.base {
-            Some(base) => {
-                let range = Range {
-                    base: base.as_str().to_owned(),
-                    head: result.commit.as_str().to_owned(),
-                };
-                self.scm.open_workspace_files(&range.key(), files);
-            }
-            None => {
-                self.scm.open_workspace_files(result.commit.as_str(), files);
-                self.redraw_pending_commit_detail(result.commit.as_str());
-            }
-        }
-        if result.truncated || result.incomplete {
-            self.flash = Some("Remote commit file list is incomplete".to_owned());
-        }
     }
 
     /// A detail tab opened before its file list arrived is drawn again now that
@@ -4844,7 +3501,7 @@ impl Workbench {
     /// one keeps what was typed and flies the conflict, because throwing away
     /// unsaved work is the user's call and not the watcher's.
     fn reload_tab(&mut self, path: &Path) {
-        let path = WorkbenchPath::Local(path.to_path_buf());
+        let path = WorkbenchPath(path.to_path_buf());
         for tab in self.editor.tabs_mut() {
             if tab.path == path && tab.is_editable() && tab.reload_from_disk().is_err() {
                 tab.conflict = true;
@@ -4853,13 +3510,6 @@ impl Workbench {
     }
 
     fn apply_marks(&mut self) {
-        if self.remote_scm.is_some() {
-            let marks = |path: &WorkspacePath| self.scm.workspace_mark(path);
-            let under = |path: &WorkspacePath| self.scm.workspace_folder_mark(path);
-            self.tree.apply_remote_git(&marks, &under);
-            self.tree.set_agent_touched(&self.touched);
-            return;
-        }
         let marks = self.scm.marks();
         let under = self.scm.folder_marks();
         self.tree.apply_git(&marks, &under);
@@ -4926,27 +3576,11 @@ impl Workbench {
     }
 
     fn open_path(&mut self, path: &Path) {
-        self.open_workbench_path(&WorkbenchPath::Local(path.to_path_buf()), OpenPurpose::Open);
+        self.open_workbench_path(&WorkbenchPath(path.to_path_buf()));
     }
 
-    /// Goes where the path itself lives rather than where the session does: a
-    /// remote session still keeps files of this machine, such as the plan, and
-    /// those read and write here.
-    fn open_workbench_path(&mut self, path: &WorkbenchPath, purpose: OpenPurpose) {
-        let path = match path {
-            WorkbenchPath::Remote(_) if self.remote_backend.is_none() => {
-                self.flash = Some(BackendError::WrongBackend.to_string());
-                return;
-            }
-            WorkbenchPath::Remote(_) => {
-                if matches!(purpose, OpenPurpose::Open | OpenPurpose::Preview) {
-                    self.cancel_pending_opens();
-                }
-                self.request_remote_path(path.clone(), purpose);
-                return;
-            }
-            WorkbenchPath::Local(path) => path,
-        };
+    fn open_workbench_path(&mut self, path: &WorkbenchPath) {
+        let WorkbenchPath(path) = path;
         let started = Instant::now();
         let mut phase_start = started;
         let mut lap = || {
@@ -4995,22 +3629,15 @@ impl Workbench {
         if choice != Choice::Discard {
             return;
         }
-        match target {
-            Some(DeleteTarget::Remote(entry)) => {
-                let entry = self.mutation_resource(&entry.path).unwrap_or(entry);
-                if let Some(backend) = &mut self.remote_backend {
-                    let request = backend.delete(entry);
-                    self.remote_pending.insert(request);
-                }
+        let Some(local) = target else {
+            return;
+        };
+        match ops::delete(&local) {
+            Ok(()) => {
+                self.close_tabs_under(&WorkbenchPath(local));
+                self.reread();
             }
-            Some(DeleteTarget::Local(local)) => match ops::delete(&local) {
-                Ok(()) => {
-                    self.close_tabs_under(&WorkbenchPath::Local(local));
-                    self.reread();
-                }
-                Err(error) => self.flash = Some(error.to_string()),
-            },
-            None => {}
+            Err(error) => self.flash = Some(error.to_string()),
         }
     }
 
@@ -5026,23 +3653,6 @@ impl Workbench {
         self.editor
             .close_where(&|tab| tab.path.starts_with(path) && !tab.is_dirty());
         self.reveal_active();
-    }
-
-    fn mutation_resource(&self, path: &WorkbenchPath) -> Option<ResourceEntry> {
-        self.editor
-            .tabs()
-            .iter()
-            .find(|tab| &tab.path == path)
-            .and_then(|tab| tab.resource.clone())
-            .or_else(|| self.remote_entries.get(path).cloned())
-    }
-
-    fn mark_remote_conflict(&mut self, path: &WorkbenchPath) {
-        for tab in self.editor.tabs_mut() {
-            if tab.path.starts_with(path) {
-                tab.conflict = true;
-            }
-        }
     }
 
     /// A save that fails keeps the tab open with the reason in the status row,
@@ -5077,18 +3687,6 @@ impl Workbench {
         if choice != Choice::Discard {
             return;
         }
-        if self.remote_scm.is_some() {
-            match self.scm.discardable_workspace_paths(&paths) {
-                Ok(paths) if !paths.is_empty() => {
-                    self.run_remote_mutation(ScmMutation::Discard { paths });
-                }
-                Ok(_) => {
-                    self.flash = Some("Untracked files cannot be discarded remotely".to_owned());
-                }
-                Err(error) => self.flash = Some(error.to_string()),
-            }
-            return;
-        }
         self.ask_discard(&paths);
     }
 
@@ -5103,7 +3701,7 @@ impl Workbench {
     /// click on a `#hash` in the transcript lands. A commit the graph is not
     /// showing says so rather than opening the pane on something else.
     pub fn open_at_commit(&mut self, root: &Path, id: &str) {
-        if self.remote_backend.is_none() && (!self.open || self.root != root) {
+        if !self.open || self.root != root {
             self.open(root);
         }
         self.sidebar = SidebarView::SourceControl;
@@ -5128,12 +3726,11 @@ impl Workbench {
         self.reveal_in_explorer(&path, false);
         // Change paths are relative to the repository, which is not the
         // workbench root when the workbench was opened below it.
-        let relative = path.local().and_then(|path| {
-            self.scm
-                .workdir()
-                .and_then(|workdir| path.strip_prefix(workdir).ok())
-                .map(|relative| relative.to_string_lossy().into_owned())
-        });
+        let relative = self
+            .scm
+            .workdir()
+            .and_then(|workdir| path.as_path().strip_prefix(workdir).ok())
+            .map(|relative| relative.to_string_lossy().into_owned());
         if let Some(relative) = relative {
             self.scm.reveal(&relative);
         }
@@ -5149,22 +3746,6 @@ impl Workbench {
         };
         if let Some(action) = hand_back(tab, false) {
             return action;
-        }
-        if tab.path.remote().is_some() {
-            let Some(entry) = tab.resource.clone() else {
-                self.flash = Some(BackendError::MissingRevision.to_string());
-                return WorkbenchAction::Consumed;
-            };
-            let path = tab.path.clone();
-            let contents = tab.contents();
-            let Some(backend) = &mut self.remote_backend else {
-                self.flash = Some(BackendError::WrongBackend.to_string());
-                return WorkbenchAction::Consumed;
-            };
-            let request = backend.save(entry, contents);
-            self.remote_pending.insert(request);
-            self.pending_save.insert(request, path);
-            return WorkbenchAction::Consumed;
         }
         if let Err(error) = tab.save() {
             self.flash = Some(error.to_string());
@@ -5187,23 +3768,15 @@ impl Workbench {
     }
 
     /// How a path leaves for the composer, which is the same wherever the path
-    /// came from. A workspace session's agent resolves every path against the
-    /// workspace, so a file of this machine would name the wrong file or none.
+    /// came from.
     fn mention(
         &self,
         path: &WorkbenchPath,
         lines: Option<RangeInclusive<usize>>,
     ) -> WorkbenchAction {
-        if self.is_host_file(path) {
-            return WorkbenchAction::Flash(HOST_FILE_UNMENTIONABLE.to_owned());
-        }
+        let WorkbenchPath(path) = path;
         WorkbenchAction::SendToComposer {
-            path: match path {
-                WorkbenchPath::Local(path) => {
-                    WorkbenchPath::Local(self.relative(path).to_path_buf())
-                }
-                WorkbenchPath::Remote(path) => WorkbenchPath::Remote(path.clone()),
-            },
+            path: WorkbenchPath(self.relative(path).to_path_buf()),
             lines,
         }
     }
@@ -5219,7 +3792,7 @@ impl Workbench {
             }
             let path = match self.sidebar {
                 SidebarView::SourceControl => {
-                    WorkbenchPath::Local(self.scm.selected_change()?.path.clone())
+                    WorkbenchPath(self.scm.selected_change()?.path.clone())
                 }
                 _ => self.explorer_selection()?,
             };
@@ -5258,13 +3831,6 @@ impl Workbench {
             .collect()
     }
 
-    /// Whether `path` is a real file of this machine in a workspace session.
-    /// The tabs such a session synthesises from the repository carry relative
-    /// local names, and those stay the workspace's.
-    fn is_host_file(&self, path: &WorkbenchPath) -> bool {
-        self.remote_backend.is_some() && path.local().is_some_and(Path::is_absolute)
-    }
-
     fn relative<'a>(&'a self, path: &'a Path) -> &'a Path {
         path.strip_prefix(&self.root).unwrap_or(path)
     }
@@ -5272,8 +3838,8 @@ impl Workbench {
     /// A path as the pane listing it would spell it: from the project root,
     /// or from the mount a file of this machine is listed under.
     fn relative_path(&self, path: &WorkbenchPath) -> String {
-        if let Some(local) = path.local()
-            && !self.tree.contains(path)
+        let local = path.as_path();
+        if !self.tree.contains(path)
             && let Some(mount) = self.explorer.mount_of(local)
         {
             return local
@@ -5282,24 +3848,7 @@ impl Workbench {
                 .display()
                 .to_string();
         }
-        path.display_relative(&self.backend_root())
-    }
-
-    fn backend_root(&self) -> WorkbenchPath {
-        self.remote_backend
-            .as_ref()
-            .map(|backend| backend.root().clone())
-            .unwrap_or_else(|| WorkbenchPath::Local(self.root.clone()))
-    }
-
-    fn cancel_remote_search(&mut self) {
-        let Some(request) = self.search.cancel_remote() else {
-            return;
-        };
-        if let Some(backend) = &mut self.remote_backend {
-            backend.cancel(request);
-        }
-        self.remote_pending.remove(&request);
+        path.display_relative(&WorkbenchPath(self.root.clone()))
     }
 
     fn follow_cursor(&mut self) {
@@ -5337,7 +3886,7 @@ impl Workbench {
         match self.sidebar {
             SidebarView::Explorer => self.section_tree_mut(self.explorer.active()).collapse_all(),
             SidebarView::SourceControl => self.scm.toggle_flat(),
-            SidebarView::Search | SidebarView::Transfer => {}
+            SidebarView::Search => {}
         }
     }
 
@@ -5405,17 +3954,6 @@ fn change_text(staged: bool, (old, new): &BlobSides) -> DiffSides {
     DiffSides {
         old: lossy(old),
         new,
-    }
-}
-
-/// What a workspace change is diffed as, and the two sides read to colour it.
-/// A conflicted path has no index entry of its own to read, so what is on disk
-/// is read against `HEAD`, our side of the merge.
-fn remote_change_sides(staged: bool, mark: GitMark) -> (ScmDiffTarget, ScmSide, ScmSide) {
-    match (staged, mark) {
-        (true, _) => (ScmDiffTarget::Staged, ScmSide::Head, ScmSide::Index),
-        (false, GitMark::Conflicted) => (ScmDiffTarget::Unstaged, ScmSide::Head, ScmSide::Worktree),
-        (false, _) => (ScmDiffTarget::Unstaged, ScmSide::Index, ScmSide::Worktree),
     }
 }
 
@@ -5513,25 +4051,19 @@ fn layout_sections<const N: usize>(
 mod tests {
     use super::{
         Ask, Choice, Confirm, Cursor, DEFAULT_SIDEBAR_WIDTH, DISCARD_LABEL, DISCARD_SCOPE_MOVED,
-        DocumentKey, Drag, EDGE_SCROLL_LINES, ExplorerSection, Focus, HOST_FILE_UNMENTIONABLE,
-        Input, InputKind, LOCAL_GRAPH_SOURCE, LOCAL_REMOTE_OPS, Layout, LocalSourceError,
-        MAX_SIDEBAR_WIDTH, MIN_EDITOR_WIDTH, MIN_SECTION_ROWS, MIN_SIDEBAR_WIDTH, MediaSummary,
-        MenuAction, NEW_FILE_PROMPT, NO_RENDERED_VIEW, NOT_IN_WORKTREE, PARTIAL_STATUS,
-        PaintedMarkdown, RENAMED_TO, RENDERED_READ_ONLY, RemoteOp, RemoteOps, SCROLL_COLUMNS,
-        SCROLL_LINES, STILL_WRITING, ScmLayout, Section, SectionRect, SidebarView, SyntaxDiffs,
-        Tab, TabLabel, Target, Toggle, WRITING, Workbench, WorkbenchAction, WorkbenchPath,
-        WorkbenchStyles, keys, layout, layout_sections, remote_change_sides, scm,
+        DocumentKey, Drag, EDGE_SCROLL_LINES, ExplorerSection, Focus, InputKind, Layout,
+        LocalSourceError, MAX_SIDEBAR_WIDTH, MIN_EDITOR_WIDTH, MIN_SECTION_ROWS, MIN_SIDEBAR_WIDTH,
+        MediaSummary, MenuAction, NEW_FILE_PROMPT, NO_RENDERED_VIEW, NOT_IN_WORKTREE,
+        PARTIAL_STATUS, PaintedMarkdown, RENAMED_TO, RENDERED_READ_ONLY, RemoteOp, RemoteOps,
+        SCROLL_COLUMNS, SCROLL_LINES, STILL_WRITING, ScmLayout, Section, SectionRect, SidebarView,
+        SyntaxDiffs, Tab, TabLabel, Target, Toggle, WRITING, Workbench, WorkbenchAction,
+        WorkbenchPath, WorkbenchStyles, keys, layout, layout_sections, scm,
     };
     use crate::chrome::ELLIPSIS;
     use crate::editor::{DiffKind, DiffStatus, VisualRow, buffer::Buffer, render};
-    use crate::fs::backend::tests::{
-        RemoteControl, SCOPED_CONTENTS, SCOPED_FILE, SCOPED_ROOT, SHADOW_CONTENTS, SHADOW_FILE,
-        scoped_widget_fixture,
-    };
     use crate::fs::read::SaveError;
     use crate::fs::tree::GitMark;
     use crate::menu::Item as MenuItem;
-    use crate::scm::backend::{DiffResult, Snapshot};
     use crate::scm::reads::{ScmReads, Write, discarded_paths};
     use crate::scm::remote::STILL_RUNNING;
     use crate::scm::repo::{Change, Commit, Repo, ScmError};
@@ -5543,16 +4075,10 @@ mod tests {
         REVERT_MARK, STAGE_MARK, SYNTAX_PENDING, TabHit, TabPart, UNSTAGE_MARK, button_at,
         confirm_at, cut_short, header_at, on_menu_mark, tab_at, toggle_at, visible_range,
     };
-    use crate::{ResourceEntry, SearchMatch, SearchResult};
     use crate::{STAGED, WORKING};
     use caudra_diff::FallbackReason;
     use caudra_files::scm::engine::{MAX_STATUS_CHANGES, StatusRead};
     use caudra_files::scm::ops::{NOT_SHALLOW, Ran, Runner};
-    use caudra_workspace::{
-        ResourceId, ResourceKind, ScmChangeKind, ScmCommit, ScmDiffTarget, ScmRepository,
-        ScmRepositoryRevisions, ScmRevision, ScmSide, ScmStatusEntry, WorkspaceError,
-        WorkspacePath,
-    };
     use crossterm::event::{
         KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
     };
@@ -5563,12 +4089,9 @@ mod tests {
     use ratatui::layout::Rect;
     use ratatui::style::{Color, Style};
     use ratatui::text::Line;
-    use std::cell::Cell as Counter;
     use std::collections::BTreeMap;
     use std::fs;
     use std::ops::RangeInclusive;
-    #[cfg(unix)]
-    use std::os::unix::fs::symlink;
     #[cfg(unix)]
     use std::os::unix::process::ExitStatusExt;
     #[cfg(windows)]
@@ -5583,17 +4106,6 @@ mod tests {
     use unicode_width::UnicodeWidthStr;
 
     const CLOSED_START: &str = "a fresh workbench must not be on screen";
-    const HOST_FILE: &str = "host.md";
-    const HOST_TEXT: &str = "kept on this machine\n";
-    const HOST_REPLACEMENT: &str = "rewritten on this machine\n";
-    const HOST_MADE: &str = "made.md";
-    const HOST_RENAMED: &str = "renamed.md";
-    const HOST_COMMIT: &str = "abc1234";
-    const HOST_BINDING_DROPPED: &str = "a file of this machine dropped the workspace binding";
-    const HOST_ASKED_REMOTELY: &str = "a file of this machine was asked of the workspace";
-    const HOST_NOT_OPENED: &str = "the file of this machine did not open";
-    const HOST_NOT_WRITTEN: &str = "the file of this machine was not written there";
-    const HOST_TAB_STALE: &str = "the tab on a file of this machine did not catch up";
     const WORKSPACE_CHANGE_BLOCKED: &str = "an idle clean workbench must allow workspace changes";
     const WORKSPACE_CHANGE_UNGUARDED: &str =
         "unsaved buffers and outstanding operations must block workspace changes";
@@ -5601,9 +4113,6 @@ mod tests {
     const LOCAL_SOURCE_CONTENT: &str = "one\r\ntwo\r\nthree\r\n";
     #[cfg(unix)]
     const LOCAL_SOURCE_CHANGED: &str = "source identity or fingerprint changed";
-    #[cfg(unix)]
-    const LOCAL_SOURCE_ISOLATED: &str =
-        "opening a local source must not alter the previous workbench or its pending operations";
     const NARROW_DROPS_SIDEBAR: &str =
         "a terminal too narrow for both panes must keep the editor, not split into unusable strips";
     const STATUS_RESERVED: &str = "the status row must always be carved";
@@ -5662,32 +4171,6 @@ mod tests {
     const STRAY_TIP: &str = "nothing may be offered while a popup stands over the tree";
     const CUT_NAME: &str = "a-file-name-far-too-long-for-any-sidebar-to-show-whole.txt";
     const SHORT_NAME: &str = "b.txt";
-    const REMOTE_SETTLE_TIMEOUT: Duration = Duration::from_secs(10);
-    const REMOTE_TEST_FILE: &str = "same-name.txt";
-    const REMOTE_TEST_NESTED: &str = "src/lib.rs";
-    const REMOTE_REPLACEMENT: &str = "theirs";
-    const REMOTE_TEST_DIRECTORY: &str = "src";
-    const REMOTE_MOVED_DIRECTORY: &str = "moved";
-    const REMOTE_MOVED_NESTED: &str = "moved/lib.rs";
-    const REMOTE_MUTATION_CONFLICT: &str =
-        "an opened buffer must retain its original conditional revision";
-    const CAPPED_TREE_ENTRIES: usize = 2;
-    const TARGETED_READ_TABS: usize = super::MAX_REMOTE_READS * 2 + 1;
-    const INVALIDATION_BURST: usize = 512;
-    const TARGETED_REPLACEMENT: &str = "new remote contents";
-    const TARGETED_READ_INDEPENDENT: &str =
-        "targeted reads must not depend on global listing completion";
-    const TARGETED_READ_BOUNDED: &str =
-        "invalidations must coalesce into bounded reads of open targets";
-    const DIRECTORY_ERROR: &str = "directories cannot be opened in the editor";
-    const SPECIAL_FILE_ERROR: &str = "pipes, devices and other special files cannot be edited";
-    const BINARY_ERROR: &str = "binary files cannot be edited";
-    const HUGE_FILE_ERROR: &str = "file exceeds the editable size limit";
-    const OVERSIZED_BYTES: usize = 3 * 1024 * 1024;
-    const REPOSITORY_UNAVAILABLE: &str = "repository_unavailable";
-    const REPOSITORY_ERROR_CODE: i64 = -32000;
-    const REPOSITORY_ERROR: &str =
-        "workspace authority refused the request with code -32000, reason repository_unavailable";
     const COMMIT_OPENED_WHOLE: &str = "a commit must open into its paths, not into one document";
     const MESSAGE_NOT_SHOWN: &str = "the commit tab does not say what the commit says";
     const CLICK_REOPENED: &str = "a click on an open commit must close it, not show it again";
@@ -5734,8 +4217,6 @@ mod tests {
     const STALE_RESULTS: &str = "the pane disagrees about whether its results are current";
     const WRONG_CLICK: &str = "the pointer landed somewhere other than where it was pointing";
     const STALE_TAB: &str = "the tab is still showing what the file no longer says";
-    const NO_REMOTE_LOG: &str = "a bound workspace must surface the commits it paged";
-    const REFRESH_IGNORED: &str = "a requested source-control refresh never reached the workspace";
     const FALSE_CONFLICT: &str = "a tab with nothing to lose raised a conflict anyway";
     const NO_CONFLICT: &str = "unsaved work was overwritten without a word";
     const LOST_EDIT: &str = "a reload threw away work the user had not saved";
@@ -5767,8 +4248,7 @@ mod tests {
     const SCROLL_CHANGED_SELECTION: &str = "scrolling must not change selection, focus, or editor";
     const SCROLL_FILE: &str = "file0.txt";
     const SCROLL_ITEMS: usize = 40;
-    const SCROLL_REQUEST: u64 = 1;
-    const SCROLL_REVISION: &str = "scroll-test";
+    const SCROLL_NEEDLE: &str = "line";
     const WRONG_ORDER: &str = "the palette is not offering the project the way it should";
     const NO_CONTROL: &str = "the hovered row is not offering the control it should";
     const STRAY_CONTROL: &str = "the row is offering a control it has no business offering";
@@ -5839,8 +4319,6 @@ mod tests {
     const MARKER: &str = "<<<<<<<";
     const NOT_A_CONFLICT_VIEW: &str =
         "a conflicted change opens on its merge, each conflict showing both sides and the result";
-    const WRONG_REMOTE_SIDES: &str =
-        "a workspace change reads the sides it has, which for a conflict is HEAD and the disk";
     /// What [`nested_repository`] commits.
     const NESTED_TEXT: &str = "one\n";
     const NESTED_CHANGE: &str = "src/a.txt";
@@ -6245,46 +4723,6 @@ mod tests {
         );
     }
 
-    #[test_case(false ; "filesystem_write")]
-    #[test_case(true ; "scm_mutation")]
-    fn pending_operations_block_workspace_change_even_when_closed(scm: bool) {
-        let (session, _control) = crate::fs::backend::tests::widget_fixture();
-        let mut workbench = Workbench::new(WorkbenchStyles::default());
-        workbench.toggle_workspace(session).unwrap();
-        settle_remote(&mut workbench, |workbench| !workbench.is_busy());
-        assert!(
-            !workbench.blocks_workspace_change(),
-            "{WORKSPACE_CHANGE_BLOCKED}"
-        );
-
-        if scm {
-            workbench.scm.select(Section::Unstaged, Some(0));
-            workbench.stage_selected();
-        } else {
-            workbench.commit_remote_input(Input::new(
-                InputKind::NewFile,
-                workbench.backend_root(),
-                MADE_NAME,
-            ));
-        }
-
-        assert!(
-            workbench.blocks_workspace_change(),
-            "{WORKSPACE_CHANGE_UNGUARDED}"
-        );
-        workbench.close();
-        assert!(!workbench.is_open(), "{CLOSED_START}");
-        assert!(
-            workbench.blocks_workspace_change(),
-            "{WORKSPACE_CHANGE_UNGUARDED}"
-        );
-        settle_remote(&mut workbench, |workbench| !workbench.is_busy());
-        assert!(
-            !workbench.blocks_workspace_change(),
-            "{WORKSPACE_CHANGE_BLOCKED}"
-        );
-    }
-
     #[cfg(not(unix))]
     #[test]
     fn local_source_refuses_an_unanchored_platform() {
@@ -6329,9 +4767,7 @@ mod tests {
 
         let tab = workbench.editor.active().expect(NO_TAB);
         assert!(workbench.is_open());
-        assert!(workbench.remote_backend.is_none());
-        assert!(workbench.remote_scm.is_none());
-        assert_eq!(tab.path, WorkbenchPath::Local(path));
+        assert_eq!(tab.path, WorkbenchPath(path));
         assert_eq!(tab.contents(), LOCAL_SOURCE_CONTENT);
         assert_eq!((tab.buffer.cursor().line, tab.buffer.cursor().col), cursor);
         assert_eq!(
@@ -6384,93 +4820,6 @@ mod tests {
             },
         );
         assert!(matches!(result, Err(LocalSourceError::Changed(_))));
-    }
-
-    #[cfg(unix)]
-    #[test_case(false ; "ordinary_save")]
-    #[test_case(true ; "sibling_symlink_attack")]
-    fn separate_local_source_preserves_a_dirty_remote_tab_and_pending_operation(attack: bool) {
-        const REMOTE_FILE: &str = "same-name.txt";
-
-        let (session, control) = crate::fs::backend::tests::widget_fixture();
-        let mut remote = Workbench::new(WorkbenchStyles::default());
-        remote.toggle_workspace(session).unwrap();
-        settle_remote(&mut remote, |workbench| !workbench.is_busy());
-        remote.open_remote_at(WorkspacePath::new(REMOTE_FILE).unwrap(), None);
-        settle_remote(&mut remote, |workbench| !workbench.is_busy());
-        remote.editor_key(key(KeyCode::Char(EDIT)));
-        let tab = remote.editor.active().expect(NO_TAB);
-        let contents = tab.contents();
-        let path = tab.path.clone();
-        let resource = tab.resource.clone();
-        let cursor = tab.buffer.cursor();
-        let saved_remote = control.contents(REMOTE_FILE);
-        remote.commit_remote_input(Input::new(
-            InputKind::NewFile,
-            remote.backend_root(),
-            MADE_NAME,
-        ));
-        let pending = remote.remote_pending.clone();
-        let pending_create = remote.pending_create.clone();
-        assert!(!pending.is_empty());
-        assert!(!pending_create.is_empty());
-
-        let dir = TempDir::new().unwrap();
-        let local_path = dir.path().canonicalize().unwrap().join(REMOTE_FILE);
-        fs::write(&local_path, LOCAL_SOURCE_CONTENT).unwrap();
-        let sentinel = dir.path().join("sentinel.txt");
-        fs::write(&sentinel, LOCAL_SOURCE_CHANGED).unwrap();
-        if attack {
-            symlink(
-                &sentinel,
-                local_path.with_file_name(format!(".{REMOTE_FILE}.caudra-tmp")),
-            )
-            .unwrap();
-        }
-        let mut local = Workbench::open_local_source(
-            WorkbenchStyles::default(),
-            &local_path,
-            None,
-            LOCAL_SOURCE_CONTENT,
-            |_, bytes, expected| {
-                assert_eq!(bytes, expected.as_bytes());
-                Ok(())
-            },
-        )
-        .unwrap();
-        local.editor_key(key(KeyCode::Char(EDIT)));
-        let local_contents = local.editor.active().expect(NO_TAB).contents();
-        local.save_active();
-        assert!(!local.editor.active().expect(NO_TAB).is_dirty());
-        local.close();
-
-        let tab = remote.editor.active().expect(NO_TAB);
-        assert!(remote.is_open(), "{LOCAL_SOURCE_ISOLATED}");
-        assert!(remote.remote_backend.is_some(), "{LOCAL_SOURCE_ISOLATED}");
-        assert!(tab.is_dirty(), "{LOCAL_SOURCE_ISOLATED}");
-        assert_eq!(tab.contents(), contents, "{LOCAL_SOURCE_ISOLATED}");
-        assert_eq!(tab.path, path, "{LOCAL_SOURCE_ISOLATED}");
-        assert_eq!(tab.resource, resource, "{LOCAL_SOURCE_ISOLATED}");
-        assert_eq!(tab.buffer.cursor(), cursor, "{LOCAL_SOURCE_ISOLATED}");
-        assert_eq!(remote.remote_pending, pending, "{LOCAL_SOURCE_ISOLATED}");
-        assert_eq!(
-            remote.pending_create, pending_create,
-            "{LOCAL_SOURCE_ISOLATED}"
-        );
-        assert_eq!(control.contents(REMOTE_FILE), saved_remote);
-        assert_eq!(fs::read_to_string(local_path).unwrap(), local_contents);
-        assert_eq!(fs::read_to_string(sentinel).unwrap(), LOCAL_SOURCE_CHANGED);
-        settle_remote(&mut remote, |workbench| !workbench.is_busy());
-        assert_eq!(control.contents(MADE_NAME), "");
-        assert!(
-            remote
-                .editor
-                .tabs()
-                .iter()
-                .find(|tab| tab.path == path)
-                .expect(NO_TAB)
-                .is_dirty()
-        );
     }
 
     #[test_case(None, (0, 0), None ; "whole_file_lands_on_the_first_line")]
@@ -6557,79 +4906,30 @@ mod tests {
 
     fn scrolling_project(sidebar: SidebarView) -> (TempDir, Workbench) {
         let (dir, mut workbench) = tall_project();
-        let path = dir.path().join(SCROLL_FILE);
-        workbench.open_path(&path);
-        workbench.sidebar = sidebar;
         match sidebar {
-            SidebarView::Search => {
-                workbench.search.begin_remote(SCROLL_REQUEST);
-                workbench.search.apply_remote(
-                    SCROLL_REQUEST,
-                    SearchResult {
-                        hits: (1..=SCROLL_ITEMS)
-                            .map(|line| SearchMatch {
-                                entry: ResourceEntry {
-                                    path: path.clone().into(),
-                                    resource_id: None,
-                                    revision: None,
-                                    kind: ResourceKind::File,
-                                    size_bytes: None,
-                                },
-                                line: line as u32,
-                                text: SCROLL_FILE.to_owned(),
-                            })
-                            .collect(),
-                        continuation: None,
-                        truncated: false,
-                        incomplete: false,
-                    },
-                );
-            }
+            SidebarView::Search => search_for(&mut workbench, SCROLL_NEEDLE),
             SidebarView::SourceControl => {
-                let revision = ScmRevision::new(SCROLL_REVISION).expect("a revision");
-                let resource = ResourceId::new(SCROLL_REVISION).expect("a resource");
-                workbench.scm.apply_workspace_snapshot(Snapshot {
-                    repository: ScmRepository {
-                        handle: resource.clone(),
-                        resource_id: resource,
-                        root: WorkspacePath::root(),
-                        identity: revision.clone(),
-                        revisions: ScmRepositoryRevisions {
-                            repository: revision.clone(),
-                            head: revision.clone(),
-                            index: revision.clone(),
-                            worktree: revision,
-                        },
-                    },
-                    status: (0..SCROLL_ITEMS)
-                        .map(|index| ScmStatusEntry {
-                            path: WorkspacePath::new(format!("file{index}.txt")).expect("a path"),
-                            staged: Some(ScmChangeKind::Modified),
-                            unstaged: Some(ScmChangeKind::Modified),
-                            untracked: false,
-                            conflicted: false,
-                        })
-                        .collect(),
-                    commits: (0..SCROLL_ITEMS)
-                        .map(|index| ScmCommit {
-                            id: ScmRevision::new(format!("commit-{index}")).expect("a commit"),
-                            parents: Vec::new(),
-                            author_name: String::new(),
-                            author_email: String::new(),
-                            committed_unix_seconds: 0,
-                            summary: format!("commit {index}"),
-                            body: None,
-                        })
-                        .collect(),
-                    refs: Vec::new(),
-                    head: None,
-                    upstream: None,
-                    warnings: Vec::new(),
-                });
+                gix::init(dir.path()).expect("a repository");
+                workbench.scm.open(dir.path());
                 workbench.scm.set_collapsed(Section::Graph, false);
+                let names: Vec<String> = (0..SCROLL_ITEMS)
+                    .map(|index| format!("file{index}.txt"))
+                    .collect();
+                for name in &names {
+                    workbench.scm.stage_path(name).expect("staging");
+                    commit_message(&mut workbench, name);
+                }
+                for name in &names {
+                    fs::write(dir.path().join(name), INDEXED_TEXT).expect("a file");
+                    workbench.scm.stage_path(name).expect("staging");
+                    fs::write(dir.path().join(name), REWRITTEN_TEXT).expect("a file");
+                }
+                workbench.scm.refresh();
             }
-            SidebarView::Explorer | SidebarView::Transfer => {}
+            SidebarView::Explorer => {}
         }
+        workbench.open_path(&dir.path().join(SCROLL_FILE));
+        workbench.sidebar = sidebar;
         workbench.focus = Focus::Editor;
         (dir, workbench)
     }
@@ -6638,7 +4938,7 @@ mod tests {
         match workbench.sidebar {
             SidebarView::Explorer => (workbench.tree.selected_index(), workbench.tree.scroll()),
             SidebarView::Search => (workbench.search.selected_index(), workbench.search.scroll()),
-            SidebarView::SourceControl | SidebarView::Transfer => unreachable!(),
+            SidebarView::SourceControl => unreachable!(),
         }
     }
 
@@ -7178,7 +5478,7 @@ mod tests {
     }
 
     fn open_name(workbench: &mut Workbench) {
-        let at = WorkbenchPath::Local(workbench.root.clone());
+        let at = WorkbenchPath(workbench.root.clone());
         workbench.ask_for_name(InputKind::NewFile, at);
     }
 
@@ -7669,7 +5969,7 @@ mod tests {
         assert_eq!(workbench.active_title(), "b.txt", "{NO_TAB}");
         assert_eq!(
             workbench.editor.active().expect(NO_TAB).path,
-            WorkbenchPath::Local(dir.path().join("sub/b.txt"))
+            WorkbenchPath(dir.path().join("sub/b.txt"))
         );
         assert_eq!(
             workbench.tree.selected().map(|row| row.name.clone()),
@@ -8070,23 +6370,6 @@ mod tests {
         assert_eq!(git.asked()[0][0], PULL_COMMAND, "{WRONG_GIT}");
     }
 
-    #[test_case(keys::FETCH, LOCAL_REMOTE_OPS ; "fetch")]
-    #[test_case(keys::GRAPH_SOURCE, LOCAL_GRAPH_SOURCE ; "the graph's source")]
-    fn a_workspace_session_says_what_only_a_local_repository_does(bind: keys::Bind, said: &str) {
-        let (session, _control) = crate::fs::backend::tests::widget_fixture();
-        let mut workbench = Workbench::new(WorkbenchStyles::default());
-        workbench.bind_workspace(session).unwrap();
-        settle_remote(&mut workbench, |workbench| !workbench.scm_refreshing());
-        workbench.sidebar = SidebarView::SourceControl;
-        workbench.focus = Focus::Sidebar;
-
-        workbench.handle_key(press(bind));
-
-        assert_eq!(workbench.flash.as_deref(), Some(said), "{WRONG_GIT}");
-        assert_eq!(workbench.remote_ops.running(), None, "{WRONG_GIT}");
-        assert!(workbench.menu.is_none(), "{WRONG_GIT}");
-    }
-
     #[test]
     fn slash_searches_the_graph_and_escape_clears_it() {
         let (_dir, mut workbench) = repository();
@@ -8332,7 +6615,7 @@ mod tests {
             .tree
             .rows()
             .iter()
-            .find(|row| row.path == WorkbenchPath::Local(dir.path().join("a.txt")))
+            .find(|row| row.path == WorkbenchPath(dir.path().join("a.txt")))
             .expect("the file must be in the tree");
         assert_eq!(row.git, Some(GitMark::Untracked), "{MARK_MISSING}");
     }
@@ -9524,19 +7807,6 @@ mod tests {
         assert!(!workbench.is_diffing(), "{NOT_A_CONFLICT_VIEW}");
     }
 
-    #[test_case(true, GitMark::Conflicted, ScmSide::Head, ScmSide::Index ; "staged")]
-    #[test_case(false, GitMark::Modified, ScmSide::Index, ScmSide::Worktree ; "unstaged")]
-    #[test_case(false, GitMark::Conflicted, ScmSide::Head, ScmSide::Worktree ; "conflicted")]
-    fn a_workspace_change_reads_the_sides_it_has(
-        staged: bool,
-        mark: GitMark,
-        old: ScmSide,
-        new: ScmSide,
-    ) {
-        let (_, read_old, read_new) = remote_change_sides(staged, mark);
-        assert_eq!((read_old, read_new), (old, new), "{WRONG_REMOTE_SIDES}");
-    }
-
     #[test]
     fn an_unstaged_row_offers_to_throw_its_edits_away() {
         let (_dir, mut workbench) = repository();
@@ -10658,7 +8928,7 @@ mod tests {
         let tab = workbench.editor.active().expect("a tab");
         assert_eq!(
             tab.path,
-            WorkbenchPath::Local(dir.path().join("a.txt")),
+            WorkbenchPath(dir.path().join("a.txt")),
             "{NO_TAB}"
         );
         assert_eq!(tab.buffer.cursor().line, 2, "{WRONG_LINE}");
@@ -10887,8 +9157,7 @@ mod tests {
         let tab = workbench.editor.active().expect(NO_TAB);
         assert_eq!(tab.contents(), text);
         assert_eq!(tab.label, label);
-        assert_eq!(tab.path.local(), Some(plan.as_path()));
-        assert!(tab.resource.is_none());
+        assert_eq!(tab.path.as_path(), plan.as_path());
         assert!(!tab.is_dirty() && !tab.conflict);
         assert!(tab.revision() > revision);
         assert!(tab.buffer.cursor().line < tab.buffer.line_count());
@@ -10947,14 +9216,7 @@ mod tests {
         assert!(!workbench.replace_file(&plan, REWRITTEN_TEXT));
         assert!(workbench.editor.tabs().is_empty());
         open_draft(&mut workbench, DRAFT_TEXT);
-        let path = workbench
-            .editor
-            .active()
-            .unwrap()
-            .path
-            .local()
-            .unwrap()
-            .to_owned();
+        let path = workbench.editor.active().unwrap().path.0.clone();
         assert!(!workbench.replace_file(&path, REWRITTEN_TEXT));
         assert_eq!(draft(&workbench).unwrap().contents(), DRAFT_TEXT);
         workbench.editor.push(Tab::synthetic(
@@ -10966,50 +9228,6 @@ mod tests {
         assert!(!workbench.replace_file(&plan, REWRITTEN_TEXT));
         assert!(workbench.editor.active().unwrap().diff_rows().is_some());
         assert!(!workbench.replace_file(&dir.path().join(OPENED_FILE), REWRITTEN_TEXT));
-    }
-
-    #[test_case(())]
-    fn replace_file_leaves_remote_identity_and_pending_operations_untouched(_: ()) {
-        let (session, _control) = crate::fs::backend::tests::widget_fixture();
-        let mut workbench = Workbench::new(WorkbenchStyles::default());
-        workbench.toggle_workspace(session).unwrap();
-        settle_remote(&mut workbench, |workbench| !workbench.is_busy());
-        let path = WorkspacePath::new(REMOTE_TEST_FILE).unwrap();
-        workbench.open_remote_at(path.clone(), None);
-        settle_remote(&mut workbench, |workbench| !workbench.is_busy());
-        workbench.save_active();
-        workbench.request_remote_path(WorkbenchPath::Remote(path), super::OpenPurpose::Reload);
-        let pending = workbench.remote_pending.clone();
-        let saves = workbench.pending_save.clone();
-        let opens: BTreeMap<_, _> = workbench
-            .pending_open
-            .iter()
-            .map(|(id, open)| (*id, (open.path.clone(), open.purpose, open.invalidated)))
-            .collect();
-        assert!(!saves.is_empty() && !opens.is_empty());
-        let tab = workbench.editor.active().unwrap();
-        let resource = tab.resource.clone();
-        let contents = tab.contents();
-        let revision = tab.revision();
-
-        assert!(!workbench.replace_file(Path::new(REMOTE_TEST_FILE), REWRITTEN_TEXT));
-
-        let tab = workbench.editor.active().unwrap();
-        assert_eq!(tab.contents(), contents);
-        assert_eq!(tab.resource, resource);
-        assert_eq!(tab.revision(), revision);
-        assert!(!tab.conflict && !tab.is_dirty());
-        assert_eq!(workbench.remote_pending, pending);
-        assert_eq!(workbench.pending_save, saves);
-        assert_eq!(
-            workbench
-                .pending_open
-                .iter()
-                .map(|(id, open)| (*id, (open.path.clone(), open.purpose, open.invalidated)))
-                .collect::<BTreeMap<_, _>>(),
-            opens
-        );
-        assert!(workbench.remote_backend.is_some());
     }
 
     #[test_case(Some(REWRITTEN_TEXT), true ; "matching_committed_bytes_can_save")]
@@ -11625,36 +9843,26 @@ mod tests {
         );
     }
 
-    #[test_case(false ; "commit details")]
-    #[test_case(true ; "remote diff")]
-    fn an_async_scm_tab_cancels_the_previous_rendered_drag(diff: bool) {
-        let (_dir, mut workbench) = markdown_project(INDEXED_TEXT);
+    #[test]
+    fn a_commit_detail_tab_cancels_the_previous_rendered_drag() {
+        let (dir, mut workbench) = markdown_project(INDEXED_TEXT);
+        gix::init(dir.path()).expect("a repository");
+        workbench.scm.open(dir.path());
         toggle_rendered(&mut workbench);
         paint(&mut workbench, TERMINAL_WIDTH, TERMINAL_HEIGHT);
         let text = workbench.panes.text;
         workbench.handle_mouse(click(text.x, text.y));
         workbench.handle_mouse(drag(text.right() - 1, text.y));
 
-        if diff {
-            workbench.open_remote_diff(DiffResult {
-                path: WorkspacePath::new(MARKDOWN_FILE).expect(NO_TAB),
-                target: ScmDiffTarget::Unstaged,
-                lines: Vec::new(),
-                old: INDEXED_TEXT.to_owned(),
-                new: REWRITTEN_TEXT.to_owned(),
-                warnings: Vec::new(),
-            });
-        } else {
-            workbench.push_commit_detail(&Commit {
-                id: INITIAL_MESSAGE.to_owned(),
-                summary: SUBJECT.to_owned(),
-                body: None,
-                author: FIRST_LINE.to_owned(),
-                email: String::new(),
-                committed: 0,
-                parents: Vec::new(),
-            });
-        }
+        workbench.push_commit_detail(&Commit {
+            id: INITIAL_MESSAGE.to_owned(),
+            summary: SUBJECT.to_owned(),
+            body: None,
+            author: FIRST_LINE.to_owned(),
+            email: String::new(),
+            committed: 0,
+            parents: Vec::new(),
+        });
 
         assert_eq!(workbench.drag, Drag::None, "{SELECTION_STALE}");
         assert_eq!(
@@ -11957,20 +10165,6 @@ mod tests {
     }
 
     #[test]
-    fn a_refresh_in_a_workspace_keeps_the_hosts_document() {
-        let (session, _control) = crate::fs::backend::tests::widget_fixture();
-        let mut workbench = Workbench::new(WorkbenchStyles::default());
-        workbench.toggle_workspace(session).unwrap();
-        settle_remote(&mut workbench, |workbench| !workbench.is_busy());
-        open_draft(&mut workbench, DRAFT_TEXT);
-
-        workbench.handle_key(press(keys::REFRESH));
-        settle_remote(&mut workbench, |workbench| !workbench.is_busy());
-
-        assert!(draft(&workbench).is_some(), "{DOCUMENT_LOST}");
-    }
-
-    #[test]
     fn a_watched_file_is_marked_in_the_explorer() {
         let (dir, mut workbench) = project();
         workbench.touched.insert(dir.path().join("a.txt"));
@@ -12036,7 +10230,7 @@ mod tests {
         assert_eq!(restored.layout(), saved, "{WRONG_LAYOUT}");
         assert_eq!(
             restored.editor.active().expect("a tab").path,
-            WorkbenchPath::Local(dir.path().join("a.txt")),
+            WorkbenchPath(dir.path().join("a.txt")),
             "{WRONG_LAYOUT}"
         );
     }
@@ -12873,7 +11067,7 @@ mod tests {
         let tab = workbench.editor.active().expect(NO_TAB);
         assert_eq!(
             tab.path,
-            WorkbenchPath::Local(dir.path().join("a.txt")),
+            WorkbenchPath(dir.path().join("a.txt")),
             "{NO_TAB}"
         );
         assert_eq!(tab.buffer.cursor().line, 2, "{WRONG_LINE}");
@@ -13102,7 +11296,7 @@ mod tests {
         let tab = workbench.editor.active().expect(NO_TAB);
         assert_eq!(
             tab.path,
-            WorkbenchPath::Local(dir.path().join(RENAMED_FILE)),
+            WorkbenchPath(dir.path().join(RENAMED_FILE)),
             "{TAB_LEFT_BEHIND}"
         );
         assert_eq!(tab.title, RENAMED_FILE, "{TAB_LEFT_BEHIND}");
@@ -13631,7 +11825,7 @@ mod tests {
 
         open(&mut workbench);
 
-        assert_eq!(workbench.offered_hints(), expected, "{WRONG_HINT}");
+        assert_eq!(workbench.status_hints(), expected, "{WRONG_HINT}");
     }
 
     #[test]
@@ -13834,1050 +12028,5 @@ mod tests {
             "{QUEUE_RAN_ON}"
         );
         assert!(workbench.closing.is_empty(), "{QUEUE_RAN_ON}");
-    }
-
-    #[track_caller]
-    fn settle_remote(workbench: &mut Workbench, ready: impl Fn(&Workbench) -> bool) {
-        let deadline = Instant::now() + REMOTE_SETTLE_TIMEOUT;
-        while Instant::now() < deadline {
-            workbench.tick();
-            if ready(workbench) {
-                return;
-            }
-            smol::block_on(smol::future::yield_now());
-            std::thread::yield_now();
-        }
-        panic!(
-            "remote workbench did not settle: tabs={:?}, pending={:?}, opens={:?}, entries={:?}, flash={:?}",
-            workbench
-                .editor
-                .tabs()
-                .iter()
-                .map(|tab| (&tab.path, tab.preview))
-                .collect::<Vec<_>>(),
-            workbench.remote_pending,
-            workbench.pending_open,
-            workbench
-                .remote_entries
-                .values()
-                .map(|entry| &entry.path)
-                .collect::<Vec<_>>(),
-            workbench.flash,
-        );
-    }
-
-    fn remote_notice(workbench: &mut Workbench) -> String {
-        let deadline = Instant::now() + REMOTE_SETTLE_TIMEOUT;
-        while Instant::now() < deadline {
-            if let (_, Some(message)) = workbench.tick() {
-                return message;
-            }
-            std::thread::yield_now();
-        }
-        panic!("remote workbench did not report the expected notice");
-    }
-
-    fn capped_remote_workbench() -> (Workbench, RemoteControl) {
-        let (session, control) = crate::fs::backend::tests::widget_fixture();
-        control.insert(REMOTE_TEST_NESTED, REMOTE_REPLACEMENT);
-        let mut workbench = Workbench::new(WorkbenchStyles::default());
-        workbench.bind_workspace(session.clone()).unwrap();
-        workbench
-            .remote_backend
-            .as_mut()
-            .unwrap()
-            .set_retained_limit(CAPPED_TREE_ENTRIES);
-        workbench.toggle_workspace(session).unwrap();
-        settle_remote(&mut workbench, |workbench| !workbench.is_busy());
-        assert_eq!(workbench.remote_entries.len(), CAPPED_TREE_ENTRIES);
-        assert!(workbench.remote_backend.as_ref().unwrap().is_stale());
-        (workbench, control)
-    }
-
-    #[test]
-    fn scoped_workbench_preserves_listed_id_and_reloads_the_same_canonical_path() {
-        let (session, control) = scoped_widget_fixture();
-        let mut workbench = Workbench::new(WorkbenchStyles::default());
-        workbench.toggle_workspace(session).unwrap();
-        settle_remote(&mut workbench, |workbench| !workbench.is_busy());
-        assert_eq!(workbench.backend_root().display(), SCOPED_ROOT);
-        let path = WorkbenchPath::Remote(WorkspacePath::new(SCOPED_FILE).unwrap());
-        let resolves = control.read_calls();
-        workbench.open_workbench_path(&path, super::OpenPurpose::Open);
-        settle_remote(&mut workbench, |workbench| !workbench.is_busy());
-        assert!(resolves.is_empty(), "{TARGETED_READ_INDEPENDENT}");
-        assert_eq!(
-            workbench.editor.active().unwrap().contents(),
-            SCOPED_CONTENTS
-        );
-        control.replace(SCOPED_FILE, TARGETED_REPLACEMENT);
-        workbench.invalidate_remote(Some(&path));
-        workbench.reload_remote_targets();
-        let reload = resolves.recv().unwrap();
-        assert_eq!(reload.path.as_str(), SCOPED_FILE);
-        reload.reply.send(()).unwrap();
-        settle_remote(&mut workbench, |workbench| !workbench.is_busy());
-        assert_eq!(
-            workbench.editor.active().unwrap().contents(),
-            TARGETED_REPLACEMENT
-        );
-        assert_eq!(control.contents(SHADOW_FILE), SHADOW_CONTENTS);
-    }
-
-    #[test_case(false; "clean_uncached_tab_reloads")]
-    #[test_case(true; "dirty_uncached_tab_keeps_its_baseline")]
-    fn capped_tree_watch_changes_refresh_open_targets_without_completing_the_index(dirty: bool) {
-        let (mut workbench, control) = capped_remote_workbench();
-        let path = WorkbenchPath::Remote(WorkspacePath::new(REMOTE_TEST_NESTED).unwrap());
-        assert!(!workbench.remote_entries.contains_key(&path));
-        workbench.open_workbench_path(&path, super::OpenPurpose::Open);
-        settle_remote(&mut workbench, |workbench| !workbench.is_busy());
-        if dirty {
-            workbench.editor_key(key(KeyCode::Char('X')));
-        }
-        let original = workbench.editor.active().unwrap().contents();
-        let revision = workbench
-            .editor
-            .active()
-            .unwrap()
-            .resource
-            .as_ref()
-            .unwrap()
-            .revision
-            .clone();
-        let blocked_listing = control.list_calls();
-        control.replace(REMOTE_TEST_NESTED, TARGETED_REPLACEMENT);
-        control.watch_change(REMOTE_TEST_NESTED);
-        settle_remote(&mut workbench, |workbench| {
-            let tab = workbench.editor.active().unwrap();
-            if dirty {
-                tab.conflict
-            } else {
-                tab.contents() == TARGETED_REPLACEMENT
-            }
-        });
-        let _listing = blocked_listing.recv().unwrap();
-        assert!(workbench.remote_backend.as_ref().unwrap().is_listing());
-        let tab = workbench.editor.active().unwrap();
-        if dirty {
-            assert_eq!(tab.contents(), original, "{LOST_EDIT}");
-            assert_eq!(
-                tab.resource.as_ref().unwrap().revision,
-                revision,
-                "{REMOTE_MUTATION_CONFLICT}"
-            );
-            assert!(tab.is_dirty());
-        } else {
-            assert!(!tab.is_dirty() && !tab.conflict);
-        }
-        assert!(!tab.remote_reload, "{TARGETED_READ_INDEPENDENT}");
-        assert!(
-            workbench.pending_open.is_empty(),
-            "{TARGETED_READ_INDEPENDENT}"
-        );
-        workbench.close();
-    }
-
-    #[test]
-    fn uncached_renamed_descendant_revert_reads_its_new_path_without_root_rescans() {
-        let (mut workbench, control) = capped_remote_workbench();
-        let path = WorkbenchPath::Remote(WorkspacePath::new(REMOTE_TEST_NESTED).unwrap());
-        workbench.open_workbench_path(&path, super::OpenPurpose::Open);
-        settle_remote(&mut workbench, |workbench| !workbench.is_busy());
-        workbench.editor_key(key(KeyCode::Char('X')));
-        let revision = workbench
-            .editor
-            .active()
-            .unwrap()
-            .resource
-            .as_ref()
-            .unwrap()
-            .revision
-            .clone();
-        workbench.commit_remote_input(Input::new(
-            InputKind::Rename,
-            WorkbenchPath::Remote(WorkspacePath::new(REMOTE_TEST_DIRECTORY).unwrap()),
-            REMOTE_MOVED_DIRECTORY,
-        ));
-        settle_remote(&mut workbench, |workbench| !workbench.is_busy());
-        let moved = WorkbenchPath::Remote(WorkspacePath::new(REMOTE_MOVED_NESTED).unwrap());
-        assert_eq!(workbench.editor.active().unwrap().path, moved);
-        assert!(!workbench.remote_entries.contains_key(&moved));
-        control.replace(REMOTE_MOVED_NESTED, TARGETED_REPLACEMENT);
-        let listings = control.list_calls();
-        let reads = control.read_calls();
-        workbench.buffer_key(press(keys::REVERT));
-        let read = reads.recv().unwrap();
-        assert_eq!(
-            read.path.as_str(),
-            REMOTE_MOVED_NESTED,
-            "{TARGETED_READ_INDEPENDENT}"
-        );
-        assert_eq!(
-            workbench
-                .editor
-                .active()
-                .unwrap()
-                .resource
-                .as_ref()
-                .unwrap()
-                .revision,
-            revision,
-            "{REMOTE_MUTATION_CONFLICT}"
-        );
-        read.reply.send(()).unwrap();
-        settle_remote(&mut workbench, |workbench| {
-            workbench.pending_open.is_empty()
-        });
-        let tab = workbench.editor.active().unwrap();
-        assert_eq!(tab.contents(), TARGETED_REPLACEMENT);
-        assert!(!tab.is_dirty() && !tab.conflict);
-        assert!(listings.is_empty(), "{TARGETED_READ_INDEPENDENT}");
-    }
-
-    #[test_case(false; "clean_reconciliation_moves_to_destination")]
-    #[test_case(true; "dirty_baseline_survives_cancelled_old_read")]
-    fn directory_rename_cancels_old_subtree_reads_and_reconciles_the_new_paths(dirty: bool) {
-        let (mut workbench, control) = capped_remote_workbench();
-        let source = WorkbenchPath::Remote(WorkspacePath::new(REMOTE_TEST_NESTED).unwrap());
-        workbench.open_workbench_path(&source, super::OpenPurpose::Open);
-        settle_remote(&mut workbench, |workbench| !workbench.is_busy());
-        let baseline = workbench
-            .editor
-            .active()
-            .unwrap()
-            .resource
-            .as_ref()
-            .unwrap()
-            .revision
-            .clone();
-        let reads = control.read_calls();
-        control.replace(REMOTE_TEST_NESTED, TARGETED_REPLACEMENT);
-        workbench.invalidate_remote(Some(&source));
-        workbench.reload_remote_targets();
-        let old = reads.recv().unwrap();
-        assert_eq!(old.path.as_str(), REMOTE_TEST_NESTED);
-        if dirty {
-            workbench.editor_key(key(KeyCode::Char('X')));
-        }
-        let buffer = workbench.editor.active().unwrap().contents();
-        workbench.commit_remote_input(Input::new(
-            InputKind::Rename,
-            WorkbenchPath::Remote(WorkspacePath::new(REMOTE_TEST_DIRECTORY).unwrap()),
-            REMOTE_MOVED_DIRECTORY,
-        ));
-        let renamed_directory = reads.recv().unwrap();
-        assert_eq!(renamed_directory.path.as_str(), REMOTE_MOVED_DIRECTORY);
-        renamed_directory.reply.send(()).unwrap();
-        settle_remote(&mut workbench, |workbench| {
-            workbench.editor.active().unwrap().path.display() == REMOTE_MOVED_NESTED
-        });
-        let _ = old.reply.send(());
-        if !dirty {
-            let current = reads.recv().unwrap();
-            assert_eq!(current.path.as_str(), REMOTE_MOVED_NESTED);
-            current.reply.send(()).unwrap();
-        }
-        settle_remote(&mut workbench, |workbench| !workbench.is_busy());
-        assert!(reads.is_empty(), "{TARGETED_READ_BOUNDED}");
-        let tab = workbench.editor.active().unwrap();
-        if dirty {
-            assert_eq!(tab.contents(), buffer, "{LOST_EDIT}");
-            assert_eq!(
-                tab.resource.as_ref().unwrap().revision,
-                baseline,
-                "{REMOTE_MUTATION_CONFLICT}"
-            );
-            assert!(tab.is_dirty() && tab.conflict);
-        } else {
-            assert_eq!(tab.contents(), TARGETED_REPLACEMENT);
-            assert!(!tab.is_dirty() && !tab.remote_reload);
-        }
-    }
-
-    #[test]
-    fn invalidation_bursts_coalesce_and_bound_targeted_read_concurrency() {
-        let (mut workbench, control) = capped_remote_workbench();
-        for index in 0..TARGETED_READ_TABS {
-            let name = format!("target-{index}");
-            control.insert(&name, REMOTE_REPLACEMENT);
-            workbench.open_workbench_path(
-                &WorkbenchPath::Remote(WorkspacePath::new(name).unwrap()),
-                super::OpenPurpose::Open,
-            );
-            settle_remote(&mut workbench, |workbench| !workbench.is_busy());
-        }
-        let reads = control.read_calls();
-        workbench.invalidate_remote(None);
-        workbench.reload_remote_targets();
-        let held = (0..super::MAX_REMOTE_READS)
-            .map(|_| reads.recv().unwrap())
-            .collect::<Vec<_>>();
-        for index in 0..INVALIDATION_BURST {
-            let unrelated =
-                WorkbenchPath::Remote(WorkspacePath::new(format!("unrelated-{index}")).unwrap());
-            workbench.invalidate_remote(Some(&unrelated));
-            workbench.invalidate_remote(None);
-            workbench.reload_remote_targets();
-        }
-        assert_eq!(
-            workbench.pending_open.len(),
-            super::MAX_REMOTE_READS,
-            "{TARGETED_READ_BOUNDED}"
-        );
-        assert!(reads.is_empty(), "{TARGETED_READ_BOUNDED}");
-        for index in 0..TARGETED_READ_TABS {
-            control.replace(&format!("target-{index}"), TARGETED_REPLACEMENT);
-        }
-        let read_count = Counter::new(held.len());
-        for read in held {
-            read.reply.send(()).unwrap();
-        }
-        settle_remote(&mut workbench, |workbench| {
-            assert!(
-                workbench.pending_open.len() <= super::MAX_REMOTE_READS,
-                "{TARGETED_READ_BOUNDED}"
-            );
-            for read in reads.try_iter() {
-                read.reply.send(()).unwrap();
-                read_count.set(read_count.get() + 1);
-            }
-            workbench.pending_open.is_empty()
-                && workbench.editor.tabs().iter().all(|tab| !tab.remote_reload)
-        });
-        assert_eq!(
-            read_count.get(),
-            TARGETED_READ_TABS + super::MAX_REMOTE_READS,
-            "{TARGETED_READ_BOUNDED}"
-        );
-        assert!(
-            workbench
-                .editor
-                .tabs()
-                .iter()
-                .all(|tab| tab.contents() == TARGETED_REPLACEMENT && !tab.conflict)
-        );
-    }
-
-    #[test]
-    fn remote_first_page_is_visible_while_later_page_and_watch_are_blocked() {
-        let (session, control) = crate::fs::backend::tests::widget_fixture();
-        control.insert(REMOTE_TEST_NESTED, REMOTE_REPLACEMENT);
-        let calls = control.list_calls();
-        let watches = control.watch_calls();
-        let mut workbench = Workbench::new(WorkbenchStyles::default());
-        workbench.toggle_workspace(session).unwrap();
-        let watch = watches.recv().unwrap();
-        let first = calls.recv().unwrap();
-        assert!(!first.request.recursive);
-        first.reply.send(Ok(())).unwrap();
-        settle_remote(&mut workbench, |workbench| {
-            !workbench.tree.rows().is_empty()
-        });
-        let later = calls.recv().unwrap();
-        assert!(later.request.continuation.is_some());
-        assert_eq!(workbench.tree.rows()[0].name, REMOTE_TEST_FILE);
-        assert!(draw(&mut workbench, TERMINAL_WIDTH, TERMINAL_HEIGHT).contains(REMOTE_TEST_FILE));
-        watch.send(Err(WorkspaceError::WatchUnavailable)).unwrap();
-        assert_eq!(remote_notice(&mut workbench), super::WATCH_WARNING);
-        later.reply.send(Err(WorkspaceError::Unavailable)).unwrap();
-        settle_remote(&mut workbench, |workbench| !workbench.is_busy());
-        assert_eq!(workbench.tree.rows()[0].name, REMOTE_TEST_FILE);
-        workbench.refresh_remote_tree();
-        let retry = calls.recv().unwrap();
-        assert!(retry.request.continuation.is_none());
-        workbench.close();
-        assert!(workbench.remote_pending.is_empty());
-    }
-
-    #[test]
-    fn first_watch_install_reconciles_changes_missed_after_initial_scan() {
-        let (session, control) = crate::fs::backend::tests::widget_fixture();
-        let watches = control.watch_calls();
-        let mut workbench = Workbench::new(WorkbenchStyles::default());
-        workbench.toggle_workspace(session).unwrap();
-        let watch = watches.recv().unwrap();
-        settle_remote(&mut workbench, |workbench| !workbench.is_busy());
-        let path = WorkbenchPath::Remote(WorkspacePath::new(REMOTE_TEST_NESTED).unwrap());
-        assert!(!workbench.remote_entries.contains_key(&path));
-        control.insert(REMOTE_TEST_NESTED, REMOTE_REPLACEMENT);
-        watch.send(Ok(())).unwrap();
-        settle_remote(&mut workbench, |workbench| {
-            workbench.remote_entries.contains_key(&path) && !workbench.is_busy()
-        });
-        workbench.close();
-    }
-
-    #[test]
-    fn nested_opens_resolve_independently_of_shallow_listing() {
-        let (session, control) = crate::fs::backend::tests::widget_fixture();
-        control.insert(REMOTE_TEST_NESTED, REMOTE_REPLACEMENT);
-        let mut workbench = Workbench::new(WorkbenchStyles::default());
-        workbench.toggle_workspace(session).unwrap();
-        let path = WorkbenchPath::Remote(WorkspacePath::new(REMOTE_TEST_NESTED).unwrap());
-        workbench.request_remote_path(path.clone(), super::OpenPurpose::Open);
-        settle_remote(&mut workbench, |workbench| !workbench.is_busy());
-        assert_eq!(workbench.editor.active().expect(NO_TAB).path, path);
-        assert!(workbench.tree.rows().iter().any(|row| row.path == path));
-        assert!(workbench.pending_open.is_empty());
-    }
-
-    #[test]
-    fn listing_refresh_does_not_replace_the_revision_of_an_opened_file() {
-        let (session, control) = crate::fs::backend::tests::widget_fixture();
-        let mut workbench = Workbench::new(WorkbenchStyles::default());
-        workbench.toggle_workspace(session).unwrap();
-        settle_remote(&mut workbench, |workbench| !workbench.is_busy());
-        let path = WorkbenchPath::Remote(WorkspacePath::new(REMOTE_TEST_FILE).unwrap());
-        workbench.open_workbench_path(&path, super::OpenPurpose::Open);
-        settle_remote(&mut workbench, |workbench| !workbench.is_busy());
-        let revision = workbench
-            .editor
-            .active()
-            .unwrap()
-            .resource
-            .as_ref()
-            .unwrap()
-            .revision
-            .clone();
-        control.replace(REMOTE_TEST_FILE, REMOTE_REPLACEMENT);
-        workbench.refresh_remote_tree();
-        settle_remote(&mut workbench, |workbench| !workbench.is_busy());
-        assert_eq!(
-            workbench
-                .editor
-                .active()
-                .unwrap()
-                .resource
-                .as_ref()
-                .unwrap()
-                .revision,
-            revision
-        );
-        workbench.editor_key(key(KeyCode::Char('X')));
-        workbench.save_active();
-        settle_remote(&mut workbench, |workbench| !workbench.is_busy());
-        let tab = workbench.editor.active().unwrap();
-        assert!(tab.conflict && tab.is_dirty(), "{NO_CONFLICT}");
-        assert_eq!(
-            control.contents(REMOTE_TEST_FILE),
-            REMOTE_REPLACEMENT,
-            "{LOST_EDIT}"
-        );
-    }
-
-    #[test_case(false; "rename")]
-    #[test_case(true; "delete")]
-    fn opened_file_mutations_refuse_external_changes(delete: bool) {
-        let (session, control) = crate::fs::backend::tests::widget_fixture();
-        let mut workbench = Workbench::new(WorkbenchStyles::default());
-        workbench.toggle_workspace(session).unwrap();
-        settle_remote(&mut workbench, |workbench| !workbench.is_busy());
-        let path = WorkbenchPath::Remote(WorkspacePath::new(REMOTE_TEST_FILE).unwrap());
-        workbench.open_workbench_path(&path, super::OpenPurpose::Open);
-        settle_remote(&mut workbench, |workbench| !workbench.is_busy());
-        workbench.editor_key(key(KeyCode::Char('X')));
-        let contents = workbench.editor.active().unwrap().contents();
-        let revision = workbench
-            .editor
-            .active()
-            .unwrap()
-            .resource
-            .as_ref()
-            .unwrap()
-            .revision
-            .clone();
-        control.replace(REMOTE_TEST_FILE, REMOTE_REPLACEMENT);
-        if delete {
-            workbench.run_on_row(MenuAction::Delete, path.clone());
-            settle_remote(&mut workbench, |workbench| workbench.confirm.is_some());
-            workbench.resolve_delete(Choice::Discard);
-        } else {
-            workbench.commit_remote_input(Input::new(
-                InputKind::Rename,
-                path.clone(),
-                REMOTE_MOVED_DIRECTORY,
-            ));
-        }
-        settle_remote(&mut workbench, |workbench| !workbench.is_busy());
-        let tab = workbench.editor.active().expect(NO_TAB);
-        assert!(tab.conflict && tab.is_dirty(), "{REMOTE_MUTATION_CONFLICT}");
-        assert_eq!(tab.path, path);
-        assert_eq!(tab.contents(), contents, "{LOST_EDIT}");
-        assert_eq!(
-            tab.resource.as_ref().unwrap().revision,
-            revision,
-            "{REMOTE_MUTATION_CONFLICT}"
-        );
-        workbench.save_active();
-        settle_remote(&mut workbench, |workbench| !workbench.is_busy());
-        assert_eq!(
-            control.contents(REMOTE_TEST_FILE),
-            REMOTE_REPLACEMENT,
-            "{REMOTE_MUTATION_CONFLICT}"
-        );
-    }
-
-    #[test_case(false; "unchanged_descendant")]
-    #[test_case(true; "externally_changed_descendant")]
-    fn directory_rename_remaps_dirty_descendants_without_rebasing_their_contents(changed: bool) {
-        let (session, control) = crate::fs::backend::tests::widget_fixture();
-        control.insert(REMOTE_TEST_NESTED, REMOTE_REPLACEMENT);
-        let mut workbench = Workbench::new(WorkbenchStyles::default());
-        workbench.toggle_workspace(session).unwrap();
-        settle_remote(&mut workbench, |workbench| !workbench.is_busy());
-        workbench.open_workbench_path(
-            &WorkbenchPath::Remote(WorkspacePath::new(REMOTE_TEST_NESTED).unwrap()),
-            super::OpenPurpose::Open,
-        );
-        settle_remote(&mut workbench, |workbench| !workbench.is_busy());
-        workbench.editor_key(key(KeyCode::Char('X')));
-        let contents = workbench.editor.active().unwrap().contents();
-        let revision = workbench
-            .editor
-            .active()
-            .unwrap()
-            .resource
-            .as_ref()
-            .unwrap()
-            .revision
-            .clone();
-        if changed {
-            control.replace(REMOTE_TEST_NESTED, REMOTE_TEST_FILE);
-        }
-        workbench.commit_remote_input(Input::new(
-            InputKind::Rename,
-            WorkbenchPath::Remote(WorkspacePath::new(REMOTE_TEST_DIRECTORY).unwrap()),
-            REMOTE_MOVED_DIRECTORY,
-        ));
-        settle_remote(&mut workbench, |workbench| !workbench.is_busy());
-        let tab = workbench.editor.active().expect(NO_TAB);
-        let resource = tab.resource.as_ref().unwrap();
-        assert_eq!(resource.path, tab.path);
-        assert_eq!(resource.path.display(), REMOTE_MOVED_NESTED);
-        assert_eq!(resource.revision, revision, "{REMOTE_MUTATION_CONFLICT}");
-        assert!(resource.resource_id.is_none());
-        workbench.save_active();
-        settle_remote(&mut workbench, |workbench| !workbench.is_busy());
-        let tab = workbench.editor.active().expect(NO_TAB);
-        assert_eq!(tab.conflict, changed, "{REMOTE_MUTATION_CONFLICT}");
-        assert_eq!(
-            control.contents(REMOTE_MOVED_NESTED),
-            if changed { REMOTE_TEST_FILE } else { &contents }
-        );
-        if !changed {
-            assert!(tab.resource.as_ref().unwrap().resource_id.is_some());
-        }
-    }
-
-    #[test_case(false; "clean_tab_closes")]
-    #[test_case(true; "dirty_tab_survives")]
-    fn authoritative_missing_files_preserve_dirty_buffers(dirty: bool) {
-        let (session, control) = crate::fs::backend::tests::widget_fixture();
-        let mut workbench = Workbench::new(WorkbenchStyles::default());
-        workbench.toggle_workspace(session).unwrap();
-        settle_remote(&mut workbench, |workbench| !workbench.is_busy());
-        let path = WorkbenchPath::Remote(WorkspacePath::new(REMOTE_TEST_FILE).unwrap());
-        workbench.open_workbench_path(&path, super::OpenPurpose::Open);
-        settle_remote(&mut workbench, |workbench| !workbench.is_busy());
-        if dirty {
-            workbench.editor_key(key(KeyCode::Char('X')));
-        }
-        let contents = workbench.editor.active().unwrap().contents();
-        control.remove(REMOTE_TEST_FILE);
-        workbench.invalidate_remote(Some(&path));
-        workbench.refresh_remote_tree();
-        settle_remote(&mut workbench, |workbench| !workbench.is_busy());
-        if dirty {
-            let tab = workbench.editor.active().expect(NO_TAB);
-            assert!(tab.conflict && tab.is_dirty());
-            assert_eq!(tab.contents(), contents, "{LOST_EDIT}");
-        } else {
-            assert!(workbench.editor.tabs().is_empty());
-        }
-    }
-
-    #[test_case(ResourceKind::Directory, "", DIRECTORY_ERROR; "directory")]
-    #[test_case(ResourceKind::Other, "", SPECIAL_FILE_ERROR; "fifo")]
-    #[test_case(ResourceKind::File, "\0", BINARY_ERROR; "binary")]
-    #[test_case(ResourceKind::File, "large", HUGE_FILE_ERROR; "huge")]
-    fn remote_file_errors_leave_the_tree_usable(
-        kind: ResourceKind,
-        contents: &str,
-        expected: &str,
-    ) {
-        let (session, control) = crate::fs::backend::tests::widget_fixture();
-        let contents = if expected == HUGE_FILE_ERROR {
-            "x".repeat(OVERSIZED_BYTES)
-        } else {
-            contents.to_owned()
-        };
-        control.replace(REMOTE_TEST_FILE, &contents);
-        control.set_kind(REMOTE_TEST_FILE, kind);
-        let mut workbench = Workbench::new(WorkbenchStyles::default());
-        workbench.toggle_workspace(session).unwrap();
-        settle_remote(&mut workbench, |workbench| !workbench.is_busy());
-        let entries = workbench.remote_entries.clone();
-        let path = WorkbenchPath::Remote(WorkspacePath::new(REMOTE_TEST_FILE).unwrap());
-        workbench.open_workbench_path(&path, super::OpenPurpose::Open);
-        assert_eq!(remote_notice(&mut workbench), expected);
-        assert_eq!(workbench.remote_entries, entries);
-        assert!(workbench.editor.tabs().is_empty());
-        workbench.refresh_remote_tree();
-        settle_remote(&mut workbench, |workbench| !workbench.is_busy());
-        assert_eq!(workbench.remote_entries, entries);
-    }
-
-    #[test_case(true, false; "absent_on_open")]
-    #[test_case(false, false; "broken_on_open")]
-    #[test_case(true, true; "repository_removed")]
-    #[test_case(false, true; "repository_broken_after_refresh")]
-    fn remote_scm_distinguishes_absence_from_repository_errors(
-        absent: bool,
-        previously_open: bool,
-    ) {
-        let (session, control) = crate::fs::backend::tests::widget_fixture();
-        let mut workbench = Workbench::new(WorkbenchStyles::default());
-        if previously_open {
-            workbench.bind_workspace(session.clone()).unwrap();
-            settle_remote(&mut workbench, |workbench| !workbench.scm_refreshing());
-            assert!(workbench.scm.is_repository());
-        }
-        control.scm_error(if absent {
-            WorkspaceError::NotRepository
-        } else {
-            WorkspaceError::Refused {
-                code: REPOSITORY_ERROR_CODE,
-                symbolic: REPOSITORY_UNAVAILABLE.to_owned(),
-            }
-        });
-        if previously_open {
-            workbench.refresh_remote_scm();
-        } else {
-            workbench.bind_workspace(session).unwrap();
-        }
-        settle_remote(&mut workbench, |workbench| !workbench.scm_refreshing());
-        if absent {
-            assert!(!workbench.scm.is_repository());
-            assert!(workbench.scm.error().is_none());
-            assert!(workbench.scm.log().is_empty());
-            assert!(
-                Section::ALL
-                    .iter()
-                    .all(|section| workbench.scm.count(*section) == 0)
-            );
-            workbench.open = true;
-            workbench.sidebar = SidebarView::SourceControl;
-            assert!(
-                draw(&mut workbench, TERMINAL_WIDTH, TERMINAL_HEIGHT).contains(NOT_A_REPOSITORY)
-            );
-        } else if previously_open {
-            assert!(workbench.scm.is_repository());
-        } else {
-            assert_eq!(workbench.scm.error(), Some(REPOSITORY_ERROR));
-        }
-    }
-
-    #[test]
-    fn remote_discard_reads_the_current_revision_with_a_stale_listing() {
-        const FILE: &str = "same-name.txt";
-        const REPLACEMENT: &str = "theirs";
-
-        let (session, control) = crate::fs::backend::tests::widget_fixture();
-        let mut workbench = Workbench::new(WorkbenchStyles::default());
-        workbench.toggle_workspace(session).unwrap();
-        settle_remote(&mut workbench, |workbench| !workbench.is_busy());
-        let path = WorkbenchPath::Remote(caudra_workspace::WorkspacePath::new(FILE).unwrap());
-        workbench.open_workbench_path(&path, super::OpenPurpose::Open);
-        settle_remote(&mut workbench, |workbench| {
-            workbench.editor.active().is_some()
-        });
-        workbench.editor_key(key(KeyCode::Char('X')));
-        control.replace(FILE, REPLACEMENT);
-        workbench.editor.active_mut().unwrap().conflict = true;
-
-        workbench.buffer_key(press(keys::REVERT));
-
-        settle_remote(&mut workbench, |workbench| {
-            workbench.editor.active().is_some_and(|tab| {
-                tab.buffer.line(0) == REPLACEMENT && !tab.is_dirty() && !tab.conflict
-            })
-        });
-    }
-
-    /// The composer's `#hash` index has no way to walk a remote log of its own,
-    /// so it reads the one source control already paged. A refresh on request is
-    /// what lets a commit made during the session be mentioned.
-    #[test]
-    fn a_bound_workspace_surfaces_its_log_and_refreshes_it_on_request() {
-        const REMOTE_COMMIT: &str = "remote commit";
-
-        let (session, control) = crate::fs::backend::tests::widget_fixture();
-        let mut workbench = Workbench::new(WorkbenchStyles::default());
-        workbench.bind_workspace(session).unwrap();
-        settle_remote(&mut workbench, |workbench| !workbench.scm_refreshing());
-
-        assert_eq!(
-            workbench
-                .scm_log()
-                .iter()
-                .map(|commit| commit.summary.as_str())
-                .collect::<Vec<_>>(),
-            [REMOTE_COMMIT],
-            "{NO_REMOTE_LOG}"
-        );
-
-        let before = control.scm_calls();
-        workbench.refresh_scm();
-        assert!(workbench.scm_refreshing(), "{REFRESH_IGNORED}");
-        settle_remote(&mut workbench, |workbench| !workbench.scm_refreshing());
-        assert!(control.scm_calls() > before, "{REFRESH_IGNORED}");
-    }
-
-    /// A local session has no remote driver, so there is nothing to wait on and
-    /// nothing to ask. The host reads that as "no history here".
-    #[test]
-    fn an_unbound_workbench_owes_no_source_control_answer() {
-        let mut workbench = Workbench::new(WorkbenchStyles::default());
-        workbench.refresh_scm();
-        assert!(!workbench.scm_refreshing());
-        assert!(workbench.scm_log().is_empty());
-    }
-
-    #[test]
-    fn remote_open_reads_the_current_revision_with_a_stale_listing() {
-        const FILE: &str = "same-name.txt";
-        const REPLACEMENT: &str = "theirs";
-
-        let (session, control) = crate::fs::backend::tests::widget_fixture();
-        let mut workbench = Workbench::new(WorkbenchStyles::default());
-        workbench.toggle_workspace(session).unwrap();
-        settle_remote(&mut workbench, |workbench| !workbench.is_busy());
-        control.replace(FILE, REPLACEMENT);
-        let path = WorkbenchPath::Remote(caudra_workspace::WorkspacePath::new(FILE).unwrap());
-
-        workbench.open_workbench_path(&path, super::OpenPurpose::Open);
-
-        settle_remote(&mut workbench, |workbench| !workbench.is_busy());
-        let tab = workbench.editor.active().expect(NO_TAB);
-        assert_eq!(tab.buffer.line(0), REPLACEMENT, "{STALE_TAB}");
-    }
-
-    #[test]
-    fn remote_widgets_cover_tree_editor_mutations_search_watch_resync_and_rebind() {
-        const FILE: &str = "same-name.txt";
-        const SECOND: &str = "second.txt";
-        const MADE: &str = "made.txt";
-        const RENAMED: &str = "renamed.txt";
-
-        crate::LocalFilesystem::reset_call_count();
-        let (session, control) = crate::fs::backend::tests::widget_fixture();
-        control.insert(SECOND, "second\n");
-        let mut workbench = Workbench::new(WorkbenchStyles::default());
-        workbench.bind_workspace(session.clone()).unwrap();
-        workbench.toggle_workspace(session).unwrap();
-        settle_remote(&mut workbench, |workbench| workbench.tree.rows().len() == 3);
-        settle_remote(&mut workbench, |workbench| workbench.scm.is_repository());
-        workbench.scm.select(Section::Unstaged, Some(0));
-        workbench.stage_selected();
-        settle_remote(&mut workbench, |workbench| {
-            workbench
-                .remote_scm
-                .as_ref()
-                .is_some_and(|scm| !scm.is_busy())
-        });
-        assert!(control.scm_calls() >= 7);
-        assert!(workbench.tree.rows().iter().all(|row| {
-            row.path.remote().is_some()
-                && row
-                    .resource
-                    .as_ref()
-                    .and_then(|entry| entry.resource_id.as_ref())
-                    .is_some()
-        }));
-
-        let file = WorkbenchPath::Remote(caudra_workspace::WorkspacePath::new(FILE).unwrap());
-        workbench.open_workbench_path(&file, super::OpenPurpose::Open);
-        settle_remote(&mut workbench, |workbench| {
-            workbench.editor.active().is_some()
-        });
-        workbench.editor_key(key(KeyCode::Char('X')));
-        workbench.save_active();
-        settle_remote(&mut workbench, |workbench| {
-            workbench.editor.active().is_some_and(|tab| !tab.is_dirty())
-        });
-        assert!(control.contents(FILE).starts_with('X'));
-
-        workbench.editor_key(key(KeyCode::Char('Y')));
-        control.replace(FILE, "theirs\n");
-        workbench.save_active();
-        settle_remote(&mut workbench, |workbench| {
-            workbench.editor.active().is_some_and(|tab| tab.conflict)
-        });
-        workbench.buffer_key(press(keys::REVERT));
-        settle_remote(&mut workbench, |workbench| {
-            workbench
-                .editor
-                .active()
-                .is_some_and(|tab| tab.buffer.line(0) == "theirs" && !tab.is_dirty())
-        });
-
-        let scm_calls_before_watch = control.scm_calls();
-        control.replace(FILE, "watched\n");
-        control.watch_change(FILE);
-        settle_remote(&mut workbench, |workbench| {
-            workbench
-                .editor
-                .active()
-                .is_some_and(|tab| tab.buffer.line(0) == "watched")
-        });
-        settle_remote(&mut workbench, |_| {
-            control.scm_calls() > scm_calls_before_watch
-        });
-        control.replace(FILE, "resynced\n");
-        control.watch_resync();
-        settle_remote(&mut workbench, |workbench| {
-            workbench
-                .editor
-                .active()
-                .is_some_and(|tab| tab.buffer.line(0) == "resynced")
-        });
-
-        let root = WorkbenchPath::Remote(caudra_workspace::WorkspacePath::root());
-        workbench.ask_for_name(InputKind::NewFile, root.clone());
-        workbench.input.as_mut().unwrap().value.set_text(MADE);
-        workbench.commit_input();
-        settle_remote(&mut workbench, |workbench| {
-            workbench
-                .editor
-                .active()
-                .is_some_and(|tab| tab.path.file_name() == MADE)
-        });
-        workbench.ask_for_name(InputKind::NewFolder, root);
-        workbench.input.as_mut().unwrap().value.set_text("folder");
-        workbench.commit_input();
-        settle_remote(&mut workbench, |workbench| {
-            workbench.tree.rows().iter().any(|row| row.name == "folder")
-        });
-
-        let made = WorkbenchPath::Remote(caudra_workspace::WorkspacePath::new(MADE).unwrap());
-        workbench.ask_for_name(InputKind::Rename, made);
-        workbench.input.as_mut().unwrap().value.set_text(RENAMED);
-        workbench.commit_input();
-        settle_remote(&mut workbench, |workbench| {
-            workbench.tree.rows().iter().any(|row| row.name == RENAMED)
-        });
-
-        workbench.sidebar = SidebarView::Search;
-        workbench
-            .search
-            .input_mut(search::Field::Query)
-            .set_text("resynced");
-        workbench.run_or_open_search();
-        settle_remote(&mut workbench, |workbench| workbench.search.has_results());
-        assert!(workbench.search.selection().is_some());
-
-        assert_eq!(open_titles(&workbench), [FILE, RENAMED]);
-        let second = WorkbenchPath::Remote(caudra_workspace::WorkspacePath::new(SECOND).unwrap());
-        workbench.open_workbench_path(&second, super::OpenPurpose::Open);
-        settle_remote(&mut workbench, |workbench| {
-            workbench.pending_open.is_empty()
-        });
-        assert_eq!(open_titles(&workbench), [FILE, RENAMED, SECOND]);
-        assert_eq!(workbench.editor.active().unwrap().path, second);
-
-        let renamed = WorkbenchPath::Remote(caudra_workspace::WorkspacePath::new(RENAMED).unwrap());
-        workbench.run_on_row(MenuAction::Delete, renamed);
-        settle_remote(&mut workbench, |workbench| workbench.confirm.is_some());
-        workbench.resolve_delete(Choice::Discard);
-        settle_remote(&mut workbench, |workbench| {
-            !workbench.tree.rows().iter().any(|row| row.name == RENAMED)
-        });
-
-        let (replacement, replacement_control) = crate::fs::backend::tests::widget_fixture();
-        replacement_control.replace(FILE, "replacement\n");
-        workbench.open_workbench_path(&file, super::OpenPurpose::Open);
-        workbench.bind_workspace(replacement.clone()).unwrap();
-        settle_remote(&mut workbench, |workbench| {
-            workbench.editor.tabs().is_empty() && !workbench.tree.rows().is_empty()
-        });
-        settle_remote(&mut workbench, |workbench| workbench.scm.is_repository());
-        workbench.sidebar = SidebarView::SourceControl;
-        workbench.scm.select(Section::Unstaged, Some(0));
-        workbench.open_diff();
-        settle_remote(&mut workbench, |workbench| {
-            workbench
-                .editor
-                .active()
-                .is_some_and(|tab| tab.diff_rows().is_some())
-        });
-        let frame = draw(&mut workbench, TERMINAL_WIDTH, TERMINAL_HEIGHT);
-        assert!(frame.contains("scm-head"));
-        assert!(!frame.contains("test-authority"));
-        assert!(!frame.contains("test-anchor"));
-        assert!(replacement_control.scm_calls() >= 6);
-
-        assert_eq!(crate::LocalFilesystem::call_count(), 0);
-    }
-
-    /// A workbench bound to a workspace, and a file of this machine beside it.
-    pub(crate) fn bound_beside_host() -> (Workbench, RemoteControl, TempDir, PathBuf) {
-        let (session, control) = crate::fs::backend::tests::widget_fixture();
-        let mut workbench = Workbench::new(WorkbenchStyles::default());
-        workbench.toggle_workspace(session).unwrap();
-        settle_remote(&mut workbench, |workbench| !workbench.is_busy());
-        let host = TempDir::new().expect("a temporary directory");
-        let file = host.path().join(HOST_FILE);
-        fs::write(&file, HOST_TEXT).expect("a file of this machine");
-        (workbench, control, host, file)
-    }
-
-    /// The binding survived, and nothing was put to the workspace.
-    pub(crate) fn assert_still_bound(workbench: &Workbench) {
-        assert!(
-            workbench.remote_backend.is_some() && workbench.remote_scm.is_some(),
-            "{HOST_BINDING_DROPPED}"
-        );
-        assert!(
-            workbench.pending_open.is_empty()
-                && workbench.pending_save.is_empty()
-                && workbench.pending_create.is_empty()
-                && workbench.pending_count.is_empty(),
-            "{HOST_ASKED_REMOTELY}"
-        );
-    }
-
-    fn open_as_mention(workbench: &mut Workbench, file: &Path) {
-        workbench.open_at(Path::new(""), file, None);
-    }
-
-    fn open_as_path(workbench: &mut Workbench, file: &Path) {
-        workbench.open_file(&WorkbenchPath::Local(file.to_path_buf()), None);
-    }
-
-    fn open_as_labelled(workbench: &mut Workbench, file: &Path) {
-        let label = TabLabel {
-            title: PLAN_TITLE.to_owned(),
-            status: PLAN_STATUS.to_owned(),
-        };
-        workbench.open_host_file(file, Some(label), false);
-    }
-
-    #[test_case(open_as_mention; "absolute_mention")]
-    #[test_case(open_as_path; "explicit_path")]
-    #[test_case(open_as_labelled; "labelled")]
-    fn a_host_file_opens_beside_a_bound_workspace(open: fn(&mut Workbench, &Path)) {
-        let (mut workbench, _control, _host, file) = bound_beside_host();
-
-        open(&mut workbench, &file);
-
-        let tab = workbench.editor.active().expect(HOST_NOT_OPENED);
-        assert_eq!(tab.path, WorkbenchPath::Local(file), "{HOST_NOT_OPENED}");
-        assert_eq!(tab.contents(), HOST_TEXT, "{HOST_NOT_OPENED}");
-        assert_still_bound(&workbench);
-    }
-
-    #[test]
-    fn a_host_tab_saves_and_reverts_on_this_machine_in_a_workspace_session() {
-        let (mut workbench, _control, _host, file) = bound_beside_host();
-        open_as_path(&mut workbench, &file);
-
-        workbench.editor_key(key(KeyCode::Char('X')));
-        workbench.save_active();
-        assert_eq!(
-            fs::read_to_string(&file).unwrap(),
-            format!("X{HOST_TEXT}"),
-            "{HOST_NOT_WRITTEN}"
-        );
-
-        workbench.editor_key(key(KeyCode::Char('Y')));
-        fs::write(&file, HOST_REPLACEMENT).unwrap();
-        workbench.buffer_key(press(keys::REVERT));
-
-        let tab = workbench.editor.active().expect(HOST_NOT_OPENED);
-        assert_eq!(tab.contents(), HOST_REPLACEMENT, "{HOST_TAB_STALE}");
-        assert!(!tab.is_dirty(), "{HOST_TAB_STALE}");
-        assert_still_bound(&workbench);
-    }
-
-    #[test]
-    fn host_paths_are_made_renamed_and_deleted_here_in_a_workspace_session() {
-        let (mut workbench, _control, host, _file) = bound_beside_host();
-        let made = host.path().join(HOST_MADE);
-        let renamed = host.path().join(HOST_RENAMED);
-
-        workbench.ask_for_name(
-            InputKind::NewFile,
-            WorkbenchPath::Local(host.path().to_path_buf()),
-        );
-        workbench.input.as_mut().unwrap().value.set_text(HOST_MADE);
-        workbench.commit_input();
-        assert!(made.is_file(), "{HOST_NOT_WRITTEN}");
-
-        workbench.ask_for_name(InputKind::Rename, WorkbenchPath::Local(made.clone()));
-        workbench
-            .input
-            .as_mut()
-            .unwrap()
-            .value
-            .set_text(HOST_RENAMED);
-        workbench.commit_input();
-        assert!(!made.exists() && renamed.is_file(), "{HOST_NOT_WRITTEN}");
-
-        workbench.run_on_row(MenuAction::Delete, WorkbenchPath::Local(renamed.clone()));
-        assert_eq!(
-            workbench.confirm.map(|confirm| confirm.ask),
-            Some(Ask::Delete(0))
-        );
-        workbench.resolve_delete(Choice::Discard);
-        assert!(!renamed.exists(), "{HOST_NOT_WRITTEN}");
-        assert_still_bound(&workbench);
-    }
-
-    #[test]
-    fn refresh_catches_up_a_host_tab_in_a_workspace_session() {
-        let (mut workbench, _control, _host, file) = bound_beside_host();
-        open_as_path(&mut workbench, &file);
-        fs::write(&file, HOST_REPLACEMENT).unwrap();
-        fs::File::options()
-            .write(true)
-            .open(&file)
-            .and_then(|written| written.set_modified(SystemTime::now() + Duration::from_secs(60)))
-            .unwrap();
-
-        workbench.handle_key(press(keys::REFRESH));
-
-        let tab = workbench.editor.active().expect(HOST_NOT_OPENED);
-        assert_eq!(tab.contents(), HOST_REPLACEMENT, "{HOST_TAB_STALE}");
-    }
-
-    #[test_case(true; "workspace_session_refuses")]
-    #[test_case(false; "local_session_mentions_by_path")]
-    fn a_host_file_is_mentioned_only_in_a_local_session(bound: bool) {
-        let (workbench, _control, _host, file) = bound_beside_host();
-        let workbench = match bound {
-            true => workbench,
-            false => Workbench::new(WorkbenchStyles::default()),
-        };
-        let path = WorkbenchPath::Local(file);
-
-        let expected = match bound {
-            true => WorkbenchAction::Flash(HOST_FILE_UNMENTIONABLE.to_owned()),
-            false => WorkbenchAction::SendToComposer {
-                path: path.clone(),
-                lines: None,
-            },
-        };
-        assert_eq!(workbench.mention(&path, None), expected);
-    }
-
-    #[test]
-    fn opening_a_commit_keeps_the_workspace_binding() {
-        let (mut workbench, _control, host, _file) = bound_beside_host();
-
-        workbench.open_at_commit(host.path(), HOST_COMMIT);
-
-        assert_eq!(workbench.sidebar, SidebarView::SourceControl);
-        assert_still_bound(&workbench);
     }
 }

@@ -95,7 +95,6 @@ const INTERRUPTED = { main: true, tasks: ["task-1", "task-2"], resumed: true }
 const WORKTREE = "/work/app.worktrees/login"
 const NOT_SAVED = "there is no saved session s1"
 const NOT_FOUND = 404
-const REMOTE_CWD = "."
 const WRITE_VERSION = 3
 const KEPT = "The terminal holding this session (pid 4242) did not let go of it within 10 s, so it keeps it."
 const GATEWAY_TIMEOUT = 504
@@ -445,13 +444,10 @@ test("a permission asked again with a change shows the change, the answer goes t
   expect(await answered(agent, 3)).toEqual([allowed, allowed, { jsonrpc: "2.0", id: WITHDRAWN, result: CANCELLED }])
 })
 
-test.each([
-  ["in a remote workspace", () => Response.json({ cwd: REMOTE_CWD, remote: true })],
-  ["the server has not saved", () => new Response(NOT_SAVED, { status: NOT_FOUND })],
-])("a dropped socket backs off, reconnects, and loads a session %s where the page has it", async (_, answer) => {
+test("a dropped socket backs off, reconnects, and loads a session the server has not saved where the page has it", async () => {
   const agent = new ScriptedAgent()
   const fetch = (async (path: string | URL | Request) =>
-    path === sessionPath(SESSION) ? answer() : Response.json({ ticket: "ticket" })) as typeof globalThis.fetch
+    path === sessionPath(SESSION) ? new Response(NOT_SAVED, { status: NOT_FOUND }) : Response.json({ ticket: "ticket" })) as typeof globalThis.fetch
   const { store, retries, fireTimers } = start(agent, { fetch })
   await store.getState().newSession(WORKTREE)
 
@@ -730,7 +726,7 @@ function takeOverStart(agent: ScriptedAgent, answer: () => Response) {
       return answer()
     }
     if (path === sessionPath(HELD_SESSION)) {
-      return Response.json({ cwd: LINKED_DIR, remote: false })
+      return Response.json({ cwd: LINKED_DIR })
     }
     return path === HELD_PATH
       ? Response.json([{ id: HELD_SESSION, pid: HOLDER_PID, takeOver: true }])

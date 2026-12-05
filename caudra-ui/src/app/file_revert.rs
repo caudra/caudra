@@ -28,11 +28,11 @@ pub(crate) const SETTLE_FAILED: &str = "Failed to settle reverted files";
 impl App {
     /// The change records of the session's workspace, when it keeps any.
     pub(super) fn change_service(&self) -> Option<Arc<dyn WorkspaceChangeService>> {
-        self.changes.service(self.workspace_session.as_ref())
+        self.changes.service()
     }
 
-    /// Points recording at the current session and its workspace: load, a
-    /// new session, and every directory or workspace change come here.
+    /// Points recording at the current session: load, a new session, and every
+    /// directory change come here.
     /// Answers whether this process records for the session for the first
     /// time. A runtime that writes the session claims its records itself as it opens it.
     pub(crate) fn bind_change_recorder(&mut self) -> bool {
@@ -43,7 +43,6 @@ impl App {
         };
         self.changes = bind(
             self.state.session_mut(),
-            self.workspace_session.as_ref(),
             &self.change_stores,
             &self.snapshots_config,
         );
@@ -59,7 +58,6 @@ impl App {
     pub(crate) fn reconcile_loaded_session(&mut self, abandon: bool, covered_anew: bool) {
         let reconciled = smol::block_on(self.changes.reconcile(
             self.state.session_mut(),
-            self.workspace_session.as_ref(),
             abandon,
             &self.snapshots_config,
         ));
@@ -190,10 +188,7 @@ impl App {
     /// New work keeps the reverted files as they are, so the store may
     /// forget what the reverts undid.
     pub(super) fn acknowledge_reverts(&mut self) -> Result<(), String> {
-        smol::block_on(
-            self.changes
-                .acknowledge(self.state.session.id, self.workspace_session.as_ref()),
-        )?;
+        smol::block_on(self.changes.acknowledge(self.state.session.id))?;
         self.refresh_record_index();
         Ok(())
     }
@@ -203,7 +198,6 @@ impl App {
         smol::block_on(self.changes.hold_records_for(
             self.state.session.id,
             child,
-            self.workspace_session.as_ref(),
             &self.snapshots_config,
         ));
     }
@@ -230,16 +224,16 @@ pub(crate) mod tests {
     use caudra_storage::sessions::RecordCoverage;
     use caudra_workcell::WorkcellHost;
     use caudra_workspace::{
-        CancellationResult, CwdHandle, HolderPage, OpenRecord, OperationHandle, OperationId,
-        OperationPhase, OperationStatus, RecordLimits, RecordListing, RecordPage, RecordRequest,
-        RecordScope, RecordSummary, RecordTicket, ReleaseResult, ReleaseSelection, ReleaseSummary,
-        RevertCounts, SequenceMetadata, WorkspaceCursor, WorkspaceError, WorkspacePath,
+        CancellationResult, HolderPage, OpenRecord, OperationHandle, OperationId, OperationPhase,
+        OperationStatus, RecordLimits, RecordListing, RecordPage, RecordRequest, RecordScope,
+        RecordSummary, RecordTicket, ReleaseResult, ReleaseSelection, ReleaseSummary, RevertCounts,
+        WorkspaceError, WorkspacePath,
     };
     use serde_json::json;
     use tempfile::TempDir;
     use test_case::test_case;
 
-    use caudra_agent::agent::change_recording::{ChangeRecorder, RecordClient};
+    use caudra_agent::agent::change_recording::RecordClient;
     use caudra_agent::session::changes::{
         ChangeServiceFactory, ChangeStores, Gaps, INTERRUPTED_RECORD, LEGACY_RESTORE_CLEARED,
         LISTED_CONFLICTS, NO_RECORDED_CHANGES, PARTIAL, RECORDS_EVICTED, RECORDS_UNREACHABLE,
@@ -253,12 +247,11 @@ pub(crate) mod tests {
     use caudra_storage::sessions::{
         MAX_UNRECORDED_CALLS, PendingConversationRevert, SessionMeta, UnrecordedCall,
     };
-    use caudra_storage::workspace_binding::StoredWorkspaceBinding;
+
     use caudra_workspace::{
         ChangeOperationPreview, ChangeOperationResult, OperationState, PendingRevert,
         PreparedChangeOperation, RecordHolder, RecordState, RevertConflict, RevertConflictKind,
-        RevertDirection, RevertId, RevertPreview, RevertState, RevertStatus, UNREVEALED_ROOT,
-        WorkspaceSession,
+        RevertDirection, RevertId, RevertPreview, RevertState, RevertStatus,
     };
     use serde_json::Value;
     use std::path::PathBuf;
@@ -266,7 +259,7 @@ pub(crate) mod tests {
 
     use super::*;
     use crate::AppSession;
-    use crate::app::tests::{remote_workspace_session, test_app};
+    use crate::app::tests::test_app;
     use crate::components::message_actions::MessageActionKind;
     use crate::components::{Action, RestoreMode};
     use caudra_storage::id::{ItemId, MessageId};
@@ -294,7 +287,6 @@ pub(crate) mod tests {
     const MORE_CONFLICTS: usize = 2;
     const CHANGE_RECORDED: &str = "the call changed a recorded file";
     const STORE: &str = "workspace-key";
-    const NESTED: &str = "nested";
     const UNUSED: WorkspaceError = WorkspaceError::Unavailable;
     /// How long letting a preview go may hold the screen's thread before it counts as waiting
     /// on the store.
@@ -425,9 +417,6 @@ pub(crate) mod tests {
     fn handle() -> OperationHandle {
         OperationHandle {
             preparation_id: OperationId::new(PREPARED).unwrap(),
-            invocation_id: None,
-            execution_id: None,
-            expires_at_unix_ms: None,
         }
     }
 
@@ -575,12 +564,6 @@ pub(crate) mod tests {
                     result: ChangeOperationResult::Revert(self.status()),
                     side_effects_possible: true,
                 },
-                progress: Vec::new(),
-                progress_metadata: SequenceMetadata {
-                    first_retained_sequence: None,
-                    next_sequence: 0,
-                    gap_before_first: false,
-                },
             })
         }
 
@@ -605,7 +588,7 @@ pub(crate) mod tests {
             self.call(Call::Release);
             self.hold.wait().await;
             Ok(ReleaseResult {
-                state: OperationPhase::Forgotten,
+                state: OperationPhase::NeverSeen,
                 released: true,
             })
         }
@@ -1118,8 +1101,8 @@ pub(crate) mod tests {
         );
     }
 
-    /// A remote store answers a release over the network, and a local one opens its engine
-    /// first. The next revert still comes after it.
+    /// The change store opens its engine before it answers a release. The next revert still
+    /// comes after it.
     #[test]
     fn letting_a_preview_go_never_waits_on_the_change_store() {
         let turns = two_turns();
@@ -1150,8 +1133,7 @@ pub(crate) mod tests {
         );
     }
 
-    /// A remote store prepares over the network, and a local one opens its engine first. The
-    /// tab follows once it answered.
+    /// The change store opens its engine before it prepares. The tab follows once it answered.
     #[test]
     fn a_revert_never_waits_on_the_change_store() {
         let turns = two_turns();
@@ -1309,7 +1291,6 @@ pub(crate) mod tests {
         let mut runtime_copy = AppSession::clone(&app.state.session);
         let runtime_claims = SessionChanges::open(
             &mut runtime_copy,
-            None,
             &app.change_stores,
             &SnapshotsConfig::default(),
         )
@@ -1516,7 +1497,6 @@ pub(crate) mod tests {
 
         let built = SessionChanges::open(
             &mut session,
-            None,
             &ChangeStores::new(Some(factory(&Arc::default()))),
             &recording(enabled),
         );
@@ -1548,7 +1528,6 @@ pub(crate) mod tests {
 
         SessionChanges::open(
             &mut session,
-            None,
             &ChangeStores::new(Some(factory(&Arc::default()))),
             &recording(true),
         );
@@ -1589,7 +1568,6 @@ pub(crate) mod tests {
 
         SessionChanges::open(
             &mut session,
-            None,
             &ChangeStores::new(Some(factory(&Arc::default()))),
             &recording(true),
         );
@@ -1636,73 +1614,13 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_remote_cd_keeps_the_coverage_of_its_workspace() {
-        let workspace = remote_workspace_session();
-        let binding = StoredWorkspaceBinding::new_with_cursor(
-            workspace.binding().clone(),
-            workspace.cursor().clone(),
-            None,
-        )
-        .unwrap();
-        let coverage = Some(RecordCoverage {
-            store: binding.change_store_key(),
-            since: None,
-        });
-        let mut session = AppSession::new_with_workspace(MODEL, ".", binding.clone());
-        session.replace_messages(two_turns().items);
-        session.meta.record_coverage = coverage.clone();
-        let moved = WorkspaceCursor::new(
-            workspace.binding(),
-            workspace.cursor().scope().clone(),
-            workspace.cursor().generation(),
-            CwdHandle::new(NESTED).unwrap(),
-        );
-        session
-            .replace_workspace_cursor(binding.with_cursor(moved.clone()).unwrap())
-            .unwrap();
-        let workspace = WorkspaceSession::new(
-            workspace.workspace().clone(),
-            workspace.binding().clone(),
-            moved,
-        )
-        .unwrap();
-
-        SessionChanges::open(
-            &mut session,
-            Some(&workspace),
-            &ChangeStores::default(),
-            &recording(true),
-        );
-
-        assert_eq!(session.meta.record_coverage, coverage);
-    }
-
-    #[test]
-    fn a_remote_session_records_on_its_host() {
-        let mut session = AppSession::new(MODEL, "");
-
-        let built = SessionChanges::open(
-            &mut session,
-            Some(&remote_workspace_session()),
-            &ChangeStores::default(),
-            &SnapshotsConfig::default(),
-        );
-
-        assert!(built.local.is_none());
-        assert_eq!(
-            built.recorder.as_ref().map(ChangeRecorder::root),
-            Some(Path::new(UNREVEALED_ROOT))
-        );
-    }
-
-    #[test]
     fn only_the_first_binding_of_a_session_abandons_its_open_records() {
         let mut session = AppSession::new(MODEL, "");
 
         let stores = ChangeStores::default();
 
         let first = [(); 2].map(|()| {
-            SessionChanges::open(&mut session, None, &stores, &SnapshotsConfig::default()).first
+            SessionChanges::open(&mut session, &stores, &SnapshotsConfig::default()).first
         });
 
         assert_eq!(first, [true, false]);

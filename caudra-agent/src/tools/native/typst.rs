@@ -62,14 +62,15 @@ use crate::tools::registry::{
     ToolInvocation, TrustedToolSource,
 };
 use crate::tools::{
-    DescriptionContext, LockKey, PathGuards, ToolAudience, ToolContext, relative_path, resolve_path,
+    DescriptionContext, PathGuards, ToolAudience, ToolContext, relative_path, resolve_path,
 };
 use crate::types::ToolOutput;
 
 pub const NAME: &str = "typst";
 pub const DESCRIPTION: &str =
     "Compiles, checks and previews Typst documents for the `typst` module of the `code` tool.";
-pub const UNAVAILABLE: &str = "typst is unavailable: it works on this machine's files, and this session's tools run on another host, or the profile or `disabled_tools` turns off the `files` tool group";
+pub const UNAVAILABLE: &str =
+    "typst is unavailable: the profile or `disabled_tools` turns off the `files` tool group";
 const ACTION_FIELD: &str = "action";
 const PATH_FIELD: &str = "path";
 const OUT_FIELD: &str = "out";
@@ -200,10 +201,6 @@ impl Tool for TypstTool {
     fn parse(&self, input: &Value) -> Result<Box<dyn ToolInvocation>, ParseError> {
         TypstCall::parse(input).map(|call| Box::new(call) as Box<dyn ToolInvocation>)
     }
-}
-
-pub fn available(ctx: &ToolContext) -> bool {
-    ctx.workspace_session.is_none()
 }
 
 /// What the call asks of the compilation besides the main file.
@@ -678,7 +675,7 @@ fn download_intent(packages: &[PackageId]) -> PermissionIntent {
 fn trusted_source(ctx: &ToolContext, tool: &str) -> Option<TrustedToolSource> {
     ctx.registry
         .get(tool)
-        .and_then(|entry| TrustedToolSource::from_registered(&entry, None))
+        .and_then(|entry| TrustedToolSource::from_registered(&entry))
 }
 
 /// What the rules say of `intent` of the tool `tool` without asking anyone.
@@ -816,9 +813,6 @@ impl ToolInvocation for TypstCall {
         ctx: &'a ToolContext,
     ) -> BoxFuture<'a, Result<Option<PermissionIntent>, ToolError>> {
         Box::pin(async move {
-            if !available(ctx) {
-                return Err(ToolError::new(ToolFailure::Other, UNAVAILABLE));
-            }
             if self.action == TypstAction::Preview && !ctx.model.supports_vision() {
                 return Err(ToolError::new(ToolFailure::InvalidInput, NO_VISION));
             }
@@ -1203,11 +1197,10 @@ impl TypstCall {
             WhenUnsettled::Ask,
         )
         .await?;
-        let keys: Vec<LockKey> = outputs.iter().cloned().map(LockKey::Local).collect();
         let claimed = ctx
             .cancel
             .race(future::or(
-                async { Some(ctx.path_locks.acquire(&keys, &[]).await) },
+                async { Some(ctx.path_locks.acquire(outputs, &[]).await) },
                 async {
                     Timer::after(OUTPUT_LOCK_WAIT).await;
                     None

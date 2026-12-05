@@ -11,15 +11,15 @@ use std::{
 };
 
 use tokio_util::sync::CancellationToken;
+use workcell_files::{
+    SnapshotTreeContent, SnapshotTreeError, SnapshotTreeExpected, SnapshotTreeObserved,
+    SnapshotTreeStamp,
+};
 use workcell_host_contract::{
     MAX_REVERT_JOURNALS, MAX_REVERT_PREVIEW_PATHS, MAX_SNAPSHOT_FILE_BYTES, PendingRevert,
     RevertChangeKind, RevertConflict, RevertConflictKind, RevertCounts, RevertDirection,
     RevertPath, RevertPreview, RevertState, RevertStatus, SnapshotLimit, UnrecordedReason,
     WorkspacePath,
-};
-use workcell_mcp_files::{
-    SnapshotTreeContent, SnapshotTreeError, SnapshotTreeExpected, SnapshotTreeObserved,
-    SnapshotTreeStamp,
 };
 use workcell_snapshot_store::{Content, EntryKind, blob_id};
 

@@ -489,7 +489,7 @@ fn load_storage(cli: &Cli) -> Result<StorageConfig> {
     let cwd = env::current_dir().unwrap_or_else(|_| ".".into());
     load_env_files(&cwd);
     let host = super::cli_plugin_host(cli, Arc::clone(ToolRegistry::global_arc()))?;
-    let config = super::load_settings(&host, &cli.startup, &cwd, false)?
+    let config = super::load_settings(&host, &cli.startup, &cwd)?
         .into_config_with_plugin_tools(false, &host.tool_names())
         .context("invalid config")?;
     config

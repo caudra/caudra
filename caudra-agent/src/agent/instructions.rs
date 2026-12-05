@@ -4,15 +4,12 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use caudra_providers::model::Model;
-use caudra_workspace::{ResourceId, ResourceRevision, WorkspacePath};
 
 use crate::command::find_project_ancestor_dirs;
 use crate::prompt::profile::SystemPromptProfile;
-use crate::remote_project_context::RemoteProjectContext;
 use crate::template::Vars;
 
-/// Ranked by precedence, and shared with the remote loader so a project cannot
-/// be governed by one file on the host and a different one inside a sandbox.
+/// Ranked by precedence: each directory contributes the first one it has.
 pub(crate) const INSTRUCTION_FILES: &[&str] = &[
     "AGENTS.md",
     "CLAUDE.md",
@@ -33,17 +30,8 @@ pub(crate) const LOCAL_INSTRUCTION_FILE: &str = "AGENTS.local.md";
 /// of the system prompt it patches rather than any one path.
 const INSTRUCTIONS_DISPLAY_PATH: &str = "instructions";
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub enum InstructionSource {
-    Local(PathBuf),
-    Remote {
-        resource_id: ResourceId,
-        revision: ResourceRevision,
-    },
-}
-
 #[derive(Clone, Default)]
-pub struct LoadedInstructions(Arc<Mutex<HashSet<InstructionSource>>>);
+pub struct LoadedInstructions(Arc<Mutex<HashSet<PathBuf>>>);
 
 impl LoadedInstructions {
     pub fn new() -> Self {
@@ -51,23 +39,8 @@ impl LoadedInstructions {
     }
 
     pub fn contains_or_insert(&self, path: PathBuf) -> bool {
-        self.contains_or_insert_source(InstructionSource::Local(path))
-    }
-
-    pub fn contains_or_insert_remote(
-        &self,
-        resource_id: ResourceId,
-        revision: ResourceRevision,
-    ) -> bool {
-        self.contains_or_insert_source(InstructionSource::Remote {
-            resource_id,
-            revision,
-        })
-    }
-
-    fn contains_or_insert_source(&self, source: InstructionSource) -> bool {
         let mut set = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        !set.insert(source)
+        !set.insert(path)
     }
 }
 
@@ -223,27 +196,8 @@ impl InstructionScope {
     }
 }
 
-/// Which filesystem a block came from. Only a sandbox session has two of them,
-/// so the attribute is omitted otherwise and a local prompt stays byte-identical
-/// to the one the previous release produced.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum InstructionOrigin {
-    Host,
-    Workspace,
-}
-
-impl InstructionOrigin {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Host => "host",
-            Self::Workspace => "workspace",
-        }
-    }
-}
-
 struct InstructionFile {
     scope: InstructionScope,
-    origin: Option<InstructionOrigin>,
     path: String,
     content: String,
 }
@@ -253,12 +207,8 @@ struct InstructionFile {
 fn render(files: Vec<InstructionFile>) -> String {
     let mut text = String::new();
     for file in files {
-        let origin = file
-            .origin
-            .map(|origin| format!(" origin=\"{}\"", origin.as_str()))
-            .unwrap_or_default();
         text.push_str(&format!(
-            "\n\n<instructions scope=\"{}\"{origin} path=\"{}\">\n{}\n</instructions>",
+            "\n\n<instructions scope=\"{}\" path=\"{}\">\n{}\n</instructions>",
             file.scope.as_str(),
             file.path,
             file.content.trim_end()
@@ -267,11 +217,7 @@ fn render(files: Vec<InstructionFile>) -> String {
     text
 }
 
-fn collect_instruction_files(
-    cwd: &str,
-    origin: Option<InstructionOrigin>,
-    loaded: &LoadedInstructions,
-) -> Vec<InstructionFile> {
+fn collect_instruction_files(cwd: &str, loaded: &LoadedInstructions) -> Vec<InstructionFile> {
     let mut out = Vec::new();
 
     let ancestor_dirs: Vec<_> = find_project_ancestor_dirs(Path::new(cwd)).collect();
@@ -288,7 +234,6 @@ fn collect_instruction_files(
             if let Some((canonical, content)) = read_instruction(&dir.join(filename), loaded) {
                 out.push(InstructionFile {
                     scope: InstructionScope::Project,
-                    origin,
                     path: canonical.display().to_string(),
                     content,
                 });
@@ -301,7 +246,6 @@ fn collect_instruction_files(
         {
             out.push(InstructionFile {
                 scope: InstructionScope::Local,
-                origin,
                 path: canonical.display().to_string(),
                 content,
             });
@@ -311,18 +255,14 @@ fn collect_instruction_files(
     out
 }
 
-/// Always read from the host, in both modes: it is the user's own standing
-/// preference, not the project's, and a sandbox has no copy of it.
 fn global_instruction_file(
     xdg_config: Option<&Path>,
-    origin: Option<InstructionOrigin>,
     loaded: &LoadedInstructions,
 ) -> Option<InstructionFile> {
     let path = caudra_storage::paths::user_config_dir(xdg_config, "AGENTS.md")?;
     let (canonical, content) = read_instruction(&path, loaded)?;
     Some(InstructionFile {
         scope: InstructionScope::Global,
-        origin,
         path: canonical.display().to_string(),
         content,
     })
@@ -333,8 +273,8 @@ fn local_instruction_files(
     xdg_config: Option<&Path>,
     loaded: &LoadedInstructions,
 ) -> Vec<InstructionFile> {
-    let mut files = collect_instruction_files(cwd, None, loaded);
-    files.extend(global_instruction_file(xdg_config, None, loaded));
+    let mut files = collect_instruction_files(cwd, loaded);
+    files.extend(global_instruction_file(xdg_config, loaded));
     files
 }
 
@@ -355,108 +295,6 @@ pub(crate) fn load_instructions_in(cwd: &str, xdg_config: Option<&Path>) -> Inst
     let mut instr = Instructions::default();
     instr.text = render(local_instruction_files(cwd, xdg_config, &instr.loaded));
     instr
-}
-
-/// A sandbox session reads from two filesystems. `host_cwd` is the directory
-/// Caudra itself runs in, which is not the `{cwd}` the model sees: that one
-/// names a path inside the VM. Pass `None` where no host directory applies.
-pub fn load_remote_instructions(
-    context: &RemoteProjectContext,
-    host_cwd: Option<&Path>,
-) -> Instructions {
-    load_remote_instructions_in(
-        context,
-        host_cwd,
-        caudra_storage::paths::config_dir().ok().as_deref(),
-    )
-}
-
-pub(crate) fn load_remote_instructions_in(
-    context: &RemoteProjectContext,
-    host_cwd: Option<&Path>,
-    xdg_config: Option<&Path>,
-) -> Instructions {
-    let mut instructions = Instructions::default();
-    let mut files = Vec::new();
-    for instruction in context.applicable_instructions(&WorkspacePath::root()) {
-        if instructions.loaded.contains_or_insert_remote(
-            instruction.source.resource_id.clone(),
-            instruction.source.revision.clone(),
-        ) {
-            continue;
-        }
-        files.push(InstructionFile {
-            scope: if instruction.is_personal_overlay() {
-                InstructionScope::Local
-            } else {
-                InstructionScope::Project
-            },
-            origin: Some(InstructionOrigin::Workspace),
-            // The workspace path alone. A resource id and a content digest
-            // would add 80 characters per block that tell the model nothing,
-            // and the digest changes with the file, so every edit would
-            // invalidate the cached prefix twice over.
-            path: instruction.source.path.to_string(),
-            content: instruction.content.clone(),
-        });
-    }
-
-    // The host checkout usually seeded the workspace, so most of its files are
-    // the same text twice. Matching by path would miss a renamed or relocated
-    // copy and would trust a coincidence of naming, so compare the content that
-    // actually reaches the model, normalised the way `render` normalises it.
-    let mut host = host_cwd.map_or_else(Vec::new, |cwd| {
-        collect_instruction_files(
-            &cwd.to_string_lossy(),
-            Some(InstructionOrigin::Host),
-            &instructions.loaded,
-        )
-    });
-    let workspace_rules: HashSet<&str> = files.iter().map(|file| file.content.trim_end()).collect();
-    host.retain(|file| !workspace_rules.contains(file.content.trim_end()));
-    files.extend(host);
-
-    // Last, as in the local walk: the global file is the weakest claim and the
-    // one a project's own files should be read as overriding.
-    files.extend(global_instruction_file(
-        xdg_config,
-        Some(InstructionOrigin::Host),
-        &instructions.loaded,
-    ));
-    instructions.text = render(files);
-    if !context.skills().is_empty() {
-        instructions.text.push_str("\n\n<available_skills>\n");
-        for skill in context.skills() {
-            instructions
-                .text
-                .push_str(&format!("- {}: {}\n", skill.name, skill.description));
-        }
-        instructions.text.push_str("</available_skills>");
-    }
-    instructions
-}
-
-pub fn find_remote_nested_instructions(
-    context: &RemoteProjectContext,
-    path: &WorkspacePath,
-    loaded: &LoadedInstructions,
-) -> Vec<(String, String)> {
-    context
-        .applicable_instructions(path)
-        .into_iter()
-        .filter(|instruction| {
-            !loaded.contains_or_insert_remote(
-                instruction.source.resource_id.clone(),
-                instruction.source.revision.clone(),
-            )
-        })
-        .map(|instruction| {
-            (
-                instruction.source.path.to_string(),
-                instruction.content.clone(),
-            )
-        })
-        .collect()
 }
 
 pub fn find_subdirectory_instructions(
@@ -498,7 +336,6 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
-    use crate::remote_project_context::tests::AssetService;
 
     const PLAN_PATH: &str = ".caudra/plans/123.md";
     const BASELINE_TEXT: &str = "# Code guidelines\n";
@@ -509,15 +346,6 @@ mod tests {
     const EXPECTED_DRIFT_NOTICE: &str = "an edited instruction file should be announced";
     const EXPECTED_APPEARANCE_NOTICE: &str = "a created instruction file should be announced";
     const EPOCH: u64 = 7;
-    const WORKSPACE_RULE: &str = "rules the workspace carries";
-    const HOST_OVERLAY: &str = "gitignored personal preferences";
-    const HOST_DIVERGED: &str = "rules the host alone carries";
-    const GLOBAL_RULE: &str = "standing user preferences";
-    const ORIGIN_ATTRIBUTE: &str = "origin=";
-    const DIGEST_PREFIX: &str = "sha256:";
-    const RESOURCE_LABEL: &str = "resource ";
-    const ORIGIN_HOST: &str = "origin=\"host\"";
-    const ORIGIN_WORKSPACE: &str = "origin=\"workspace\"";
 
     fn system_prompt() -> String {
         build_system_prompt(
@@ -553,7 +381,6 @@ mod tests {
     }
 
     const SCRATCH_SLOT: &str = "{scratch}";
-    const SCRATCH_HEADING: &str = "- Scratch directory:";
 
     fn scratch_block() -> String {
         let model = Model::from_spec("anthropic/claude-sonnet-4-20250514").unwrap();
@@ -565,51 +392,10 @@ mod tests {
     /// disagree even when the redirect at startup failed.
     #[test]
     fn the_environment_block_names_the_scratch_directory() {
-        let _scratch_mode = crate::scratch::ScratchGuard::local();
-
         let block = scratch_block();
 
         assert!(block.contains(&std::env::temp_dir().to_string_lossy().into_owned()));
         assert!(!block.contains(SCRATCH_SLOT));
-    }
-
-    /// With tools on a remote host the block names the directory created there,
-    /// never this machine's temp directory, which nothing the model can call is
-    /// able to open.
-    #[test]
-    fn the_environment_block_names_the_remote_scratch_directory_in_remote_mode() {
-        const REMOTE_ROOT: &str = "/var/folders/xy/caudra";
-        const REMOTE_PROJECT: &str = "/var/folders/xy/caudra/happy-cute-tick";
-        const LOCAL_PATH_STAYS_OUT: &str =
-            "a local temp directory must not be offered to remote tools";
-
-        let _scratch_mode =
-            crate::scratch::ScratchGuard::remote(Some((REMOTE_ROOT, REMOTE_PROJECT)));
-
-        let block = scratch_block();
-
-        assert!(block.contains(REMOTE_PROJECT));
-        assert!(!block.contains(SCRATCH_SLOT));
-        assert!(
-            !block.contains(&std::env::temp_dir().to_string_lossy().into_owned()),
-            "{LOCAL_PATH_STAYS_OUT}"
-        );
-    }
-
-    /// When the remote host made no directory the block says nothing about one.
-    /// Naming a path the model cannot write costs it a wasted call and a prompt;
-    /// naming none costs it a sentence.
-    #[test]
-    fn the_environment_block_omits_the_scratch_directory_when_there_is_none() {
-        const NO_HEADING: &str = "a block with no scratch directory must not head a line for one";
-
-        let _scratch_mode = crate::scratch::ScratchGuard::remote(None);
-
-        let block = scratch_block();
-
-        assert!(!block.contains(SCRATCH_HEADING), "{NO_HEADING}");
-        assert!(!block.contains(SCRATCH_SLOT));
-        assert!(block.contains(crate::prompt::ENVIRONMENT_MARKER));
     }
 
     #[test]
@@ -1021,105 +807,6 @@ mod tests {
             second.is_empty(),
             "should not return same file twice across calls"
         );
-    }
-
-    /// A sandbox session reads from two filesystems. The workspace supplies the
-    /// project's own rules; the host supplies what a transfer respecting
-    /// gitignore could never have carried, plus the user's global file.
-    #[test]
-    fn a_remote_session_layers_the_host_overlay_and_global_over_the_workspace() {
-        let host = tempfile::tempdir().unwrap();
-        let config = tempfile::tempdir().unwrap();
-        fs::write(host.path().join("AGENTS.md"), WORKSPACE_RULE).unwrap();
-        fs::write(host.path().join("AGENTS.local.md"), HOST_OVERLAY).unwrap();
-        fs::write(config.path().join("AGENTS.md"), GLOBAL_RULE).unwrap();
-        let context = AssetService::instruction_fixture(&[("AGENTS.md", WORKSPACE_RULE)]);
-
-        let text =
-            load_remote_instructions_in(&context, Some(host.path()), Some(config.path())).text;
-
-        // The host `AGENTS.md` is the same text the workspace already supplied,
-        // so it is dropped rather than said twice.
-        assert_eq!(text.matches(WORKSPACE_RULE).count(), 1, "{text}");
-        assert!(text.contains(HOST_OVERLAY), "{text}");
-        assert!(
-            text.find(WORKSPACE_RULE).unwrap() < text.find(HOST_OVERLAY).unwrap(),
-            "{text}"
-        );
-        assert!(
-            text.find(HOST_OVERLAY).unwrap() < text.find(GLOBAL_RULE).unwrap(),
-            "the global file is the weakest claim and renders last: {text}"
-        );
-    }
-
-    /// Matching by path would miss a relocated copy and would trust a
-    /// coincidence of naming, so the comparison is the text itself.
-    #[test]
-    fn a_host_file_survives_only_when_its_content_differs_from_the_workspace() {
-        let host = tempfile::tempdir().unwrap();
-        fs::write(host.path().join("AGENTS.md"), HOST_DIVERGED).unwrap();
-        let context = AssetService::instruction_fixture(&[("AGENTS.md", WORKSPACE_RULE)]);
-
-        let text = load_remote_instructions_in(&context, Some(host.path()), None).text;
-
-        assert!(text.contains(WORKSPACE_RULE), "{text}");
-        assert!(text.contains(HOST_DIVERGED), "{text}");
-    }
-
-    /// Trailing whitespace never reaches the model, because `render` trims it,
-    /// so it must not be what makes a duplicate look like a difference.
-    #[test]
-    fn trailing_whitespace_alone_does_not_make_a_host_file_differ() {
-        let host = tempfile::tempdir().unwrap();
-        fs::write(
-            host.path().join("AGENTS.md"),
-            format!("{WORKSPACE_RULE}\n\n"),
-        )
-        .unwrap();
-        let context = AssetService::instruction_fixture(&[("AGENTS.md", WORKSPACE_RULE)]);
-
-        let text = load_remote_instructions_in(&context, Some(host.path()), None).text;
-
-        assert_eq!(text.matches(WORKSPACE_RULE).count(), 1, "{text}");
-    }
-
-    /// The attribute is what lets the model tell a rule about the sandbox from
-    /// one about the machine it is driving the sandbox from.
-    #[test]
-    fn origin_marks_remote_blocks_and_never_appears_in_a_local_render() {
-        let host = tempfile::tempdir().unwrap();
-        fs::write(host.path().join("AGENTS.md"), HOST_DIVERGED).unwrap();
-        let context = AssetService::instruction_fixture(&[("AGENTS.md", WORKSPACE_RULE)]);
-
-        let remote = load_remote_instructions_in(&context, Some(host.path()), None).text;
-        assert!(remote.contains(ORIGIN_WORKSPACE), "{remote}");
-        assert!(remote.contains(ORIGIN_HOST), "{remote}");
-
-        // Local prompts stay byte-identical to the previous release's, so an
-        // upgrade does not invalidate every cached prefix.
-        let local = load_instructions_in(host.path().to_str().unwrap(), None).text;
-        assert!(!local.contains(ORIGIN_ATTRIBUTE), "{local}");
-    }
-
-    /// Workspace identity is bookkeeping. Naming it in the prompt would cost
-    /// tokens on every request and, because the digest tracks the content,
-    /// would change the system prompt on every edit of the file it names.
-    #[test]
-    fn workspace_identity_never_reaches_the_prompt() {
-        let context = AssetService::instruction_fixture(&[("AGENTS.md", WORKSPACE_RULE)]);
-
-        let text = load_remote_instructions_in(&context, None, None).text;
-        let nested = find_remote_nested_instructions(
-            &context,
-            &WorkspacePath::new("src/lib.rs").unwrap(),
-            &LoadedInstructions::new(),
-        );
-
-        assert!(text.contains("path=\"AGENTS.md\""), "{text}");
-        assert!(!text.contains(DIGEST_PREFIX), "{text}");
-        assert!(!text.contains(RESOURCE_LABEL), "{text}");
-        assert_eq!(nested.len(), 1);
-        assert_eq!(nested[0].0, "AGENTS.md");
     }
 
     #[test]

@@ -64,9 +64,6 @@ const GH_SIGNED_OUT_HINT: &str = "Caudra: `gh` could not authenticate. Commands 
      environment shell commands get, which does not inherit GH_TOKEN, GITHUB_TOKEN, or the \
      variables a keyring needs, such as DBUS_SESSION_BUS_ADDRESS; the user can forward them with \
      /env or `[agent.shell_env] pass`.\n";
-/// Why the namespace answers nothing in a session whose commands run on another machine.
-pub const ELSEWHERE: &str = "pstack's scripts run on this machine, and this session's workspace is \
-     elsewhere; follow the skill's steps with `shell` instead";
 const ARGV: &[Param] = &[Param::rest(
     ARGV_FIELD,
     Type::Str,
@@ -130,26 +127,11 @@ Example: `r = await pstack.check_plan(\"plans/feature.md\")`, then `r[\"code\"] 
     ],
 };
 
-pub struct PstackModule {
-    unavailable: Option<&'static str>,
-}
-
-impl PstackModule {
-    pub fn for_session(ctx: &ToolContext) -> Self {
-        let elsewhere = ctx.workspace_session.is_some() || ctx.host_cwd.is_some();
-        Self {
-            unavailable: elsewhere.then_some(ELSEWHERE),
-        }
-    }
-}
+pub struct PstackModule;
 
 impl HostModule for PstackModule {
     fn doc(&self) -> &'static ModuleDoc {
         &DOC
-    }
-
-    fn unavailable(&self) -> Option<String> {
-        self.unavailable.map(str::to_owned)
     }
 
     fn prepare(&self, ctx: &ToolContext, call: ScriptCall) -> Prepared {
@@ -763,7 +745,7 @@ mod tests {
         ctx.task_environment = ctx
             .task_environment
             .set(native::plan::CWD, dir.path().to_str().unwrap());
-        let module = PstackModule { unavailable: None };
+        let module = PstackModule;
         (dir, Gateway::new(ctx, vec![Arc::new(module)]))
     }
 

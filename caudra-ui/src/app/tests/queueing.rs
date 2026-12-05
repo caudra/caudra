@@ -642,22 +642,6 @@ fn click_admission(app: &mut App, admission: caudra_agent::PromptAdmission) -> V
     ))
 }
 
-/// The refusal the tab hands its session runtime refuses a prompt and a goal while the
-/// saved-network gate holds the session's sandbox, as the tab refuses a submission then.
-#[test_case(0, None ; "open")]
-#[test_case(1, Some(NETWORK_PENDING) ; "pending")]
-fn a_sandbox_network_gate_refuses_what_the_runtime_admits(pending: usize, refused: Option<&str>) {
-    let app = sandboxed_app(true);
-    let refusal = app.submission_refusal();
-
-    app.sandbox_live.network_gate.lock().unwrap().pending = pending;
-
-    for submitting in [Submitting::Prompt, Submitting::Goal] {
-        assert_eq!(refusal(submitting), refused, "{submitting:?}");
-    }
-    assert_eq!(app.sandbox_network_dispatch_blocker(), refused);
-}
-
 #[test_case(caudra_agent::PromptAdmission::Queue ; "next")]
 #[test_case(caudra_agent::PromptAdmission::Steer ; "guide")]
 fn clicking_streaming_admission_submits_with_selected_delivery(

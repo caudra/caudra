@@ -1,6 +1,6 @@
 [package]
 name = "caudra-workspace"
-description = "Protocol-neutral workspace identities, resources, and service interfaces."
+description = "Validated workspace paths, local project keys, and the change record service of a session directory."
 version.workspace = true
 edition.workspace = true
 authors.workspace = true
@@ -10,7 +10,6 @@ rust-version.workspace = true
 
 [dependencies]
 async-trait = { workspace = true }
-futures-lite = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }

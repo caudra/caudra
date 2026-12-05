@@ -2,7 +2,7 @@ use crate::AnswerBroker;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::mem;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::slice;
 use std::sync::{
     Arc, Mutex,
@@ -125,14 +125,12 @@ use caudra_storage::decision_log::{DecisionEffect, DecisionLabel};
 use caudra_storage::goal_log::GoalEvaluationOutcome;
 use caudra_storage::history_search::HistoryStream;
 use caudra_storage::id::{MessageId, SessionRef};
-use caudra_storage::local_documents::LocalDocumentStore;
 use caudra_storage::media::MediaStore;
 use caudra_storage::memory_journal::MemoryJournalError;
 use caudra_storage::memory_nudges::NudgeEvent;
 use caudra_storage::now_epoch;
 use caudra_storage::tool_outputs::ToolOutputStore;
 use caudra_storage::usage_ledger::{LedgerPurpose, UsageLedger};
-use caudra_workspace::WorkspaceSession;
 
 const MAX_REAUTH_ATTEMPTS: u32 = 2;
 /// Moves to another provider one request may make before the run gives up,
@@ -521,12 +519,6 @@ pub struct AgentParams {
     /// What the provider routes this conversation's prompt cache by. The
     /// session for the main agent, session-plus-task for a subagent.
     pub cache_key: Option<CacheKey>,
-    pub workspace_session: Option<WorkspaceSession>,
-    pub remote_project_context: Option<Arc<crate::remote_project_context::RemoteProjectContext>>,
-    /// The directory Caudra itself runs in. Set only in a sandbox session,
-    /// where `{cwd}` names a path inside the VM and this one does not.
-    pub host_cwd: Option<PathBuf>,
-    pub local_documents: Option<Arc<LocalDocumentStore>>,
     pub task_environment: Vars,
     pub root_tool_use_id: Option<String>,
     pub mailbox: Option<SessionMailbox>,
@@ -576,10 +568,6 @@ impl AgentParams {
             session_id: ctx.session_id.clone(),
             secrets: ctx.secrets.clone(),
             cache_key: None,
-            workspace_session: ctx.workspace_session.clone(),
-            remote_project_context: ctx.remote_project_context.clone(),
-            host_cwd: ctx.host_cwd.clone(),
-            local_documents: ctx.local_documents.clone(),
             task_environment: ctx.task_environment.clone(),
             root_tool_use_id: Some(root_tool_use_id),
             mailbox: None,
@@ -622,9 +610,7 @@ impl AgentParams {
     fn peer_session(&self) -> Option<PeerSession> {
         let local_main = self.config.features.enabled(Feature::AgentMessaging)
             && self.audience == ToolAudience::MAIN
-            && self.root_tool_use_id.is_none()
-            && self.workspace_session.is_none()
-            && self.host_cwd.is_none();
+            && self.root_tool_use_id.is_none();
         local_main
             .then(|| PeerSession::lookup(self.session_id.as_ref()?.id()))
             .flatten()
@@ -747,10 +733,6 @@ pub struct Agent<'h> {
     session_id: Option<SessionRef>,
     secrets: Option<SessionSecrets>,
     cache_key: Option<CacheKey>,
-    workspace_session: Option<WorkspaceSession>,
-    remote_project_context: Option<Arc<crate::remote_project_context::RemoteProjectContext>>,
-    host_cwd: Option<PathBuf>,
-    local_documents: Option<Arc<LocalDocumentStore>>,
     task_environment: Vars,
     /// Numbers each turn so every log line inside one can be correlated.
     turn_id: u64,
@@ -930,10 +912,6 @@ impl<'h> Agent<'h> {
             secrets: params.secrets,
             tool_output_store: params.tool_output_store,
             cache_key: params.cache_key,
-            workspace_session: params.workspace_session,
-            remote_project_context: params.remote_project_context,
-            host_cwd: params.host_cwd,
-            local_documents: params.local_documents,
             task_environment: params.task_environment,
             turn_id: 0,
             root_tool_use_id: params.root_tool_use_id,
@@ -1643,7 +1621,7 @@ impl<'h> Agent<'h> {
                     .mention_preamble(&input.mentions, &mut input.documents, &mut budget)
                     .await,
             );
-            standing.append(&mut self.commit_preamble(&input.commits, &mut budget).await);
+            standing.append(&mut self.commit_preamble(&input.commits, &mut budget));
         }
         let media = self.media_store();
         if let Some(store) = &media {
@@ -1758,7 +1736,6 @@ impl<'h> Agent<'h> {
                 whole_file: &self.tool_context(),
                 slice: &slice,
                 vision: self.model.supports_vision(),
-                remote_context: self.remote_project_context.as_ref(),
             },
             budget,
             documents,
@@ -1773,19 +1750,11 @@ impl<'h> Agent<'h> {
     /// Resolves the caller's commit references into hidden context. Unlike a
     /// file a commit cannot change, so this needs no tracker of its own: there
     /// is no staleness for a later edit to check.
-    async fn commit_preamble(&self, commits: &[CommitRef], budget: &mut usize) -> Vec<Message> {
+    fn commit_preamble(&self, commits: &[CommitRef], budget: &mut usize) -> Vec<Message> {
         if commits.is_empty() {
             return Vec::new();
         }
-        commit_preamble::build(
-            commits,
-            commit_preamble::Resolution {
-                root: &self.permissions.project_cwd(),
-                context: &self.tool_context(),
-            },
-            budget,
-        )
-        .await
+        commit_preamble::build(commits, &self.permissions.project_cwd(), budget)
     }
 
     /// The mailbox drains here because a notice waiting in it is an arrival by
@@ -5003,15 +4972,14 @@ impl<'h> Agent<'h> {
 
     /// Local tools resolve relative paths against the canonical project, so a
     /// `{cwd}` naming it any other way, even through a symlink, gets no hints.
-    /// Remote and sandbox roots may confine tools, so hints stay inside them.
+    /// Remote roots may confine tools, so hints stay inside them.
     fn path_base(&self) -> Option<PathBase> {
         let min_saved_chars = steering::lock(&self.steering).path_hint_threshold()?;
         let cwd = self.task_environment.apply(CWD_VAR);
-        let local = self.workspace_session.is_none() && self.host_cwd.is_none();
-        if local && self.permissions.project_cwd() != Path::new(cwd.as_ref()) {
+        if self.permissions.project_cwd() != Path::new(cwd.as_ref()) {
             return None;
         }
-        PathBase::new(&cwd, local, min_saved_chars)
+        PathBase::new(&cwd, min_saved_chars)
     }
 
     /// Stops warming before a request, and books what the warms since the
@@ -5091,10 +5059,6 @@ impl<'h> Agent<'h> {
             plan: self.plan.clone(),
             session_id: self.session_id.clone(),
             secrets: self.secrets.clone(),
-            workspace_session: self.workspace_session.clone(),
-            remote_project_context: self.remote_project_context.clone(),
-            host_cwd: self.host_cwd.clone(),
-            local_documents: self.local_documents.clone(),
             task_environment: self.task_environment.clone(),
             context_publisher: self.context_publisher.clone(),
             tool_output_store: self.tool_output_store.clone(),
@@ -5357,7 +5321,6 @@ impl<'h> Agent<'h> {
             self.tools = refreshed.tools;
             self.tool_filter = refreshed.tool_filter;
             self.loaded_instructions = refreshed.loaded_instructions;
-            self.remote_project_context = refreshed.remote_project_context;
             self.task_environment = refreshed.task_environment;
             self.memory_store = refreshed.memory_store;
             self.recall_collections = refreshed.recall_collections;
@@ -6314,7 +6277,7 @@ impl AnnouncedMode {
     /// and its system prompt restates it every turn, so it announces nothing.
     fn of(mode: &AgentMode) -> Option<Self> {
         match mode {
-            AgentMode::Plan(_) | AgentMode::RemotePlan(_) => Some(Self::Plan),
+            AgentMode::Plan(_) => Some(Self::Plan),
             AgentMode::Build => Some(Self::Build),
             AgentMode::ReadOnly => None,
         }
@@ -6322,7 +6285,7 @@ impl AnnouncedMode {
 }
 
 /// The session's automation runtime, for its main run alone: a subagent or a task never takes
-/// an automation's deliveries. Remote sessions have one too, arming user scripts only.
+/// an automation's deliveries.
 fn main_run_automation(params: &AgentParams) -> Option<AutomationHandle> {
     if !params.config.features.enabled(Feature::Automations)
         || params.audience != ToolAudience::MAIN
@@ -6693,10 +6656,6 @@ mod tests {
     use caudra_storage::goal_log::GoalLogWrite;
     use caudra_storage::sessions::SessionLease;
     use caudra_storage::tool_ledger::ToolOutcome;
-    use caudra_workspace::{
-        AuthenticatedPrincipalId, AuthorityIdentity, PlanRef, ProjectIdentity, ProjectKey,
-        ResourceId, ResourceRevision, SourceTrustAnchor, WorkspacePath,
-    };
     use serde_json::Value;
     use smol::Timer;
     use test_case::test_case;
@@ -6721,7 +6680,6 @@ mod tests {
         NoteEngine, RELEVANT, assert_effects, note_decisions, note_store,
     };
     use crate::permissions::{PermissionManager, PermissionMode};
-    use crate::remote_project_context::{RemoteAssetIdentity, RemoteSkill};
     use crate::restart::{StopCause, nudge};
     use crate::session_fork::before_prompt;
     use crate::tools::native::batch::BatchTool;
@@ -7244,7 +7202,8 @@ mod tests {
             let directory = tempfile::tempdir().unwrap();
             let mut history = History::new(Vec::new());
             let (mut agent, _events) = make_agent(MockProvider::new(Vec::new()), &mut history);
-            register_decision_skill(&agent);
+            let project = tempfile::tempdir().unwrap();
+            register_decision_skill(&agent, project.path());
             agent.permissions.set_decisions(Some(feature_decisions(
                 &directory,
                 mode,
@@ -7314,36 +7273,19 @@ mod tests {
         });
     }
 
-    fn register_decision_skill(agent: &Agent<'_>) {
-        let authority = AuthorityIdentity::new(
-            SourceTrustAnchor::new(DECISION_SKILL).unwrap(),
-            DECISION_SKILL,
-            DECISION_SKILL,
-            DECISION_SKILL,
-            DECISION_SKILL,
+    fn register_decision_skill(agent: &Agent<'_>, project: &Path) {
+        fs::create_dir(project.join(".git")).unwrap();
+        let dir = skill::project_skill_dir(project).join(DECISION_SKILL);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join(skill::SKILL_FILE),
+            format!("---\ndescription: {DECISION_SKILL_TASK}\n---\n{DECISION_SKILL_TASK}\n"),
         )
         .unwrap();
-        let remote = RemoteSkill {
-            source: RemoteAssetIdentity {
-                principal: AuthenticatedPrincipalId::new(authority.clone(), DECISION_SKILL)
-                    .unwrap(),
-                project: ProjectIdentity::new(
-                    authority.clone(),
-                    ProjectKey::new(DECISION_SKILL).unwrap(),
-                ),
-                authority,
-                path: WorkspacePath::new(DECISION_SKILL).unwrap(),
-                resource_id: ResourceId::new(DECISION_SKILL).unwrap(),
-                revision: ResourceRevision::new(DECISION_SKILL).unwrap(),
-            },
-            name: DECISION_SKILL.into(),
-            description: DECISION_SKILL_TASK.into(),
-            content: DECISION_SKILL_TASK.into(),
-        };
         agent
             .registry
             .register(
-                Arc::new(skill::SkillTool::remote(&[remote])),
+                Arc::new(skill::SkillTool::in_project(project)),
                 ToolSource::Native {
                     owner: DECISION_SKILL.into(),
                     contract: DECISION_SKILL.into(),
@@ -7386,7 +7328,8 @@ mod tests {
             let directory = tempfile::tempdir().unwrap();
             let mut history = History::new(Vec::new());
             let (mut agent, events) = make_agent(MockProvider::new(Vec::new()), &mut history);
-            register_decision_skill(&agent);
+            let project = tempfile::tempdir().unwrap();
+            register_decision_skill(&agent, project.path());
             agent.permissions.set_decisions(Some(feature_decisions(
                 &directory,
                 mode.clone(),
@@ -8812,7 +8755,6 @@ mod tests {
     const TEST_PLAN_PATH: &str = ".caudra/plans/123.md";
     const BOUND_PLAN: &str = ".caudra/plans/bound.md";
     const NEXT_PLAN: &str = "next-plan";
-    const PREVIOUS_REMOTE_PLAN: &str = "previous-plan";
     const EXPECTED_PLAN_NOTICE: &str = "entering plan mode must be announced";
     const EXPECTED_BUILD_NOTICE: &str = "leaving plan mode must be announced";
     const PLAN_RESTATED: &str =
@@ -9437,7 +9379,6 @@ mod tests {
                     tools: active.tools.clone(),
                     tool_filter: active.tool_filter.clone(),
                     loaded_instructions: LoadedInstructions::new(),
-                    remote_project_context: None,
                     task_environment: crate::template::env_vars(),
                     memory_store: None,
                     recall_collections: Vec::new(),
@@ -10278,10 +10219,6 @@ mod tests {
             session_id: None,
             secrets: None,
             cache_key: None,
-            workspace_session: None,
-            remote_project_context: None,
-            host_cwd: None,
-            local_documents: None,
             task_environment: crate::template::env_vars(),
             root_tool_use_id: None,
             mailbox: None,
@@ -11866,16 +11803,10 @@ mod tests {
         );
     }
 
-    #[test_case(false; "embedded_plan_prefers_active_plan")]
-    #[test_case(true; "remote_plan_prefers_active_plan")]
-    fn plan_notice_names_only_the_active_workspace_plan_tools(remote: bool) {
-        let mode = if remote {
-            AgentMode::RemotePlan(PlanRef::new("plan-test").expect("valid plan reference"))
-        } else {
-            plan_mode()
-        };
+    #[test]
+    fn plan_notice_names_only_the_active_workspace_plan_tools() {
         let notice =
-            mode_switch_notice_with_tools(&[], &mode, |_| true).expect(EXPECTED_PLAN_NOTICE);
+            mode_switch_notice_with_tools(&[], &plan_mode(), |_| true).expect(EXPECTED_PLAN_NOTICE);
         let text = notice.user_text().expect(EXPECTED_PLAN_NOTICE);
         assert!(text.contains("`plan`"));
         for tool in ["`file_write`", "`file_edit`", "`file_apply_patch`"] {
@@ -11907,27 +11838,18 @@ mod tests {
         );
     }
 
-    #[test_case(false; "local_target_changed")]
-    #[test_case(true; "remote_target_changed")]
-    fn plan_notice_reannounces_only_a_changed_local_path(remote: bool) {
-        let (current, next) = if remote {
-            (
-                AgentMode::RemotePlan(PlanRef::new(PREVIOUS_REMOTE_PLAN).unwrap()),
-                AgentMode::RemotePlan(PlanRef::new(NEXT_PLAN).unwrap()),
-            )
-        } else {
-            (plan_mode(), AgentMode::Plan(NEXT_PLAN.into()))
-        };
+    #[test]
+    fn plan_notice_reannounces_a_changed_path() {
+        let (current, next) = (plan_mode(), AgentMode::Plan(NEXT_PLAN.into()));
         let available = |name: &str| name == crate::tools::profile_policy::PLAN_TOOL_NAME;
         let first = mode_switch_notice_with_tools(&[], &current, available).unwrap();
         let notice = mode_switch_notice_with_tools(slice::from_ref(&first), &next, available);
-        assert_eq!(notice.is_some(), !remote);
-        let announced = notice.unwrap_or(first);
+        let announced = notice.unwrap();
         assert_eq!(
             announced.user_text(),
             crate::prompt::plan_mode_prompt(&next, available).as_deref()
         );
-        assert_eq!(announced.user_text().unwrap().contains(NEXT_PLAN), !remote);
+        assert!(announced.user_text().unwrap().contains(NEXT_PLAN));
         assert!(mode_switch_notice_with_tools(&[announced], &next, available).is_none());
     }
 

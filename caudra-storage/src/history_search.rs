@@ -29,7 +29,6 @@ use crate::checkout;
 use crate::id::{ItemId, SessionId};
 use crate::paths::canonicalize_clean;
 use crate::sessions::{AFTER_SEPARATOR, SessionDatabase, SessionError};
-use crate::workspace_binding::StoredWorkspaceBinding;
 
 /// Bumped whenever extraction or tokenization changes, which rebuilds the
 /// whole index on the next catch-up.
@@ -220,33 +219,11 @@ impl FromStr for HistoryRef {
     }
 }
 
-/// The remote workspace a session ran in, matched without its cursor so every
-/// directory of the project counts.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct WorkspaceIdentity {
-    pub source: String,
-    pub authority: String,
-    pub principal: String,
-    pub project: String,
-}
-
-impl From<&StoredWorkspaceBinding> for WorkspaceIdentity {
-    fn from(binding: &StoredWorkspaceBinding) -> Self {
-        Self {
-            source: binding.trust_anchor().as_str().to_owned(),
-            authority: binding.authority_storage_key(),
-            principal: binding.principal_id().to_owned(),
-            project: binding.project_key().as_str().to_owned(),
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProjectScope {
-    /// Local sessions working in any of these directories or below them, such
-    /// as a main checkout and its linked worktrees.
+    /// Sessions working in any of these directories or below them, such as a
+    /// main checkout and its linked worktrees.
     Local(Vec<PathBuf>),
-    Workspace(WorkspaceIdentity),
 }
 
 impl ProjectScope {
@@ -289,26 +266,11 @@ impl HistoryScope {
         match self {
             Self::All => ("1".to_owned(), Vec::new()),
             Self::Session(id) => ("s.id = ?".to_owned(), vec![id_value(*id)]),
-            Self::Project(ProjectScope::Workspace(identity)) => (
-                "(s.workspace_source = ? AND s.workspace_authority = ? \
-                 AND s.workspace_principal = ? AND s.workspace_project = ?)"
-                    .to_owned(),
-                [
-                    &identity.source,
-                    &identity.authority,
-                    &identity.principal,
-                    &identity.project,
-                ]
-                .into_iter()
-                .map(|value| SqlValue::Text(value.clone()))
-                .collect(),
-            ),
             Self::Project(ProjectScope::Local(roots)) if roots.is_empty() => {
                 ("0".to_owned(), Vec::new())
             }
             Self::Project(ProjectScope::Local(roots)) => {
-                let (local, anchor) = local_source();
-                let mut values = vec![anchor];
+                let mut values = Vec::with_capacity(roots.len() * 3);
                 let mut roots_sql = Vec::with_capacity(roots.len());
                 for root in roots {
                     let root = root.to_string_lossy();
@@ -320,10 +282,7 @@ impl HistoryScope {
                         SqlValue::Text(format!("{root}{AFTER_SEPARATOR}")),
                     ]);
                 }
-                (
-                    format!("({local} AND ({}))", roots_sql.join(" OR ")),
-                    values,
-                )
+                (format!("({})", roots_sql.join(" OR ")), values)
             }
         }
     }
@@ -378,8 +337,8 @@ pub struct HistoryQuery {
     /// scan stops once the page is full, and `matched` counts only what it
     /// read.
     pub count_matches: bool,
-    /// Only the sessions `session/list` lists: local ones saved in an
-    /// absolute directory. They are filtered as the scan reads them, so a
+    /// Only the sessions `session/list` lists: the ones saved in an absolute
+    /// directory. They are filtered as the scan reads them, so a
     /// page fills with them however many others rank higher.
     pub listed_only: bool,
     /// Only archived sessions with `Some(true)`, only the others with
@@ -419,7 +378,7 @@ pub struct Snippet {
 pub struct HistoryHit {
     pub reference: HistoryRef,
     pub session_title: String,
-    /// The local working directory, or the remote workspace's project.
+    /// The working directory.
     pub project: String,
     pub kind: HistoryKind,
     pub tool: Option<String>,
@@ -521,26 +480,6 @@ fn source(stream: &str) -> &'static str {
 
 fn id_value(id: SessionId) -> SqlValue {
     SqlValue::Blob(id.as_bytes().to_vec())
-}
-
-/// A condition on `s` keeping local sessions, with its parameter.
-fn local_source() -> (&'static str, SqlValue) {
-    let local = StoredWorkspaceBinding::local_from_cwd("");
-    (
-        "s.workspace_source IN ('', ?)",
-        SqlValue::Text(local.trust_anchor().as_str().to_owned()),
-    )
-}
-
-/// The label a hit names its project by: the directory of a local session,
-/// the project of a remote one.
-fn project_label(source: &str, cwd: String, project: String) -> String {
-    let local = StoredWorkspaceBinding::local_from_cwd("");
-    if source.is_empty() || source == local.trust_anchor().as_str() || project.is_empty() {
-        cwd
-    } else {
-        project
-    }
 }
 
 #[cfg(test)]

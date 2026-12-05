@@ -12,7 +12,7 @@ pub const STALE_READ_MSG: &str = "file changed since last read";
 pub struct FileReadTracker(Mutex<HashMap<PathBuf, SystemTime>>);
 
 /// What the agent is told when a write lands on a file that changed after it
-/// was read, whether the check ran here or on a remote host.
+/// was read.
 pub fn stale_read_message(paths: impl Display) -> String {
     format!("{STALE_READ_MSG}: {paths} - re-read using read tool before editing")
 }

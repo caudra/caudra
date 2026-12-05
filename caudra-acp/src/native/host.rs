@@ -581,9 +581,7 @@ impl HostRpc {
     }
 
     fn hosted(&self, plan: PlanTarget) -> Result<PlanTarget, WireControlError> {
-        if let PlanTarget::Local(_) = plan {
-            self.admit_code(Some(PLAN_IN_FILE.to_owned()))?;
-        }
+        self.admit_code(Some(PLAN_IN_FILE.to_owned()))?;
         self.intents
             .plan(plan)
             .map_err(|message| WireControlError::Refused { message })
@@ -1611,7 +1609,6 @@ fn agent_mode(mode: WireSelectedMode) -> AgentMode {
         WireSelectedMode::Build => AgentMode::Build,
         WireSelectedMode::ReadOnly => AgentMode::ReadOnly,
         WireSelectedMode::Plan { path } => AgentMode::Plan(path),
-        WireSelectedMode::RemotePlan { plan } => AgentMode::RemotePlan(plan),
     }
 }
 
@@ -1794,7 +1791,6 @@ mod tests {
     use caudra_agent::peers::{PeerCommand, PeerDecision, PeerReviewToken, STALE_REVIEW};
     use caudra_agent::session::control::WorkspaceRebindTarget;
     use caudra_config::{InboundPolicy, PermissionsConfig};
-    use caudra_workspace::PlanRef;
 
     const SESSION_COMMANDS: usize = 38;
     const PICK_UNADOPTED: &str =
@@ -1834,7 +1830,6 @@ mod tests {
     const REMOVAL_HOLD_KEPT: &str = "a dropped link must let go of the runs it held for a removal";
     const HOSTED_PLAN: &str = "/projects/feature/plan.md";
     const UNRESOLVED_PLAN: &str = "/elsewhere/plan.md";
-    const PLAN_REFERENCE: &str = "plan-test";
     const MCP_PROMPT: &str = "github:review";
     const MCP_ARGUMENT: &str = "focus";
     const GUIDED_TASK: &str = "guided-task";
@@ -3435,10 +3430,6 @@ mod tests {
         PlanTarget::Local(PathBuf::from(HOSTED_PLAN))
     }
 
-    fn plan_reference() -> PlanTarget {
-        PlanTarget::Remote(PlanRef::new(PLAN_REFERENCE).unwrap())
-    }
-
     /// The plan a request carries to the session.
     fn carried_plan(request: SessionRequest) -> Option<PlanTarget> {
         match request {
@@ -3481,19 +3472,6 @@ mod tests {
         });
     }
 
-    /// A plan the host keeps by reference reaches the session from any link.
-    #[test_case(planning ; "mode")]
-    #[test_case(prompted ; "prompt")]
-    fn a_plan_reference_needs_no_link_that_may_run_shell_commands(
-        operation: fn(PlanTarget) -> WireOperation,
-    ) {
-        smol::block_on(async {
-            let carried = planned_on(&Host::linked(true), operation(plan_reference())).await;
-
-            assert_eq!(carried, Some(plan_reference()));
-        });
-    }
-
     /// A plan the host does not resolve as it resolves the session's own is refused before
     /// the session hears of it.
     #[test_case(planning(PlanTarget::Local(PathBuf::from(UNRESOLVED_PLAN))) ; "mode")]
@@ -3527,13 +3505,13 @@ mod tests {
     #[test]
     fn a_prompt_asked_after_a_pick_runs_in_the_picked_mode() {
         let host = Host::new();
-        let picked = AgentMode::RemotePlan(PlanRef::new(PLAN_REFERENCE).unwrap());
+        let picked = AgentMode::planning(hosted_plan());
         let served = LocalExecutor::new();
         let (requests, incoming) = flume::unbounded();
         let (outgoing, _replies) = flume::unbounded();
         let mut ledger = OperationLedger::default();
         for operation in [
-            planning(plan_reference()),
+            planning(hosted_plan()),
             WireOperation::QueueSubmit {
                 prompt: WirePrompt {
                     text: PROMPT.into(),

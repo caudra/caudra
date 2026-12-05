@@ -3,9 +3,9 @@ title: "Workbench"
 description: "File explorer, editor, source control, and search beside the transcript."
 ---
 
-The workbench combines a file explorer, tabbed editor, source control, project search, and sandbox file transfers. It takes over the terminal beside the transcript, so you can read a file, stage a change, or point the agent at an exact line without leaving Caudra.
+The workbench combines a file explorer, tabbed editor, source control, and project search. It takes over the terminal beside the transcript, so you can read a file, stage a change, or point the agent at an exact line without leaving Caudra.
 
-Press `Ctrl+X w` to open it, or run `/workbench`. `Esc` or `Ctrl+X w` goes back to the transcript. If the editor has a selection, the first `Esc` clears it and a second press returns to the transcript. Leaving an active Transfer view waits for cancellation and cleanup. The session keeps running while the workbench is on screen.
+Press `Ctrl+X w` to open it, or run `/workbench`. `Esc` or `Ctrl+X w` goes back to the transcript. If the editor has a selection, the first `Esc` clears it and a second press returns to the transcript. The session keeps running while the workbench is on screen.
 
 ## Layout
 
@@ -104,10 +104,6 @@ Rows carry three marks. On the left, a `⋮` opens the [context menu](#context-m
 
 Paths the repository ignores are listed but dimmed, so you can still browse a build directory while source files remain more visible.
 
-In a remote workspace, the top-level entries arrive first and the rest of the tree fills in as listing pages arrive. Listing reads file metadata rather than file contents, so a large binary or source map cannot prevent other files from appearing. A partial listing keeps the entries already received and reports that the result is incomplete. Opening or changing a file performs its own checks.
-
-Remote pages use a bounded, short-lived metadata inventory rather than walking the tree again for every page. They describe the tree when that inventory was captured. Watches and manual refresh reconcile later changes, while saves and other mutations still check the selected file's current revision.
-
 `Ctrl+P` opens a fuzzy file picker over the whole project. Type part of a path, `Enter` opens it. Before you type anything it lists your other open tabs first, most recent before the rest, so `Ctrl+P` then `Enter` goes back to the file you came from. The project is walked once and reused, and walked again after `F5`, after `Ctrl+X h`, or when a file appears or disappears on disk.
 
 ### Files outside the project
@@ -129,15 +125,13 @@ A policy file Caudra has loaded opens in the editor that checks it, as [Edit sou
 
 A folder at the top of the section cannot be renamed or deleted, because Caudra decides where it is. Search, `Ctrl+P`, and source control cover only the project.
 
-In a [remote workspace](/docs/remote-workspaces/) these files stay on your machine and are read from there. `Plans` lists this session's plans and `Memories` the workspace's notes, both from the local document store, and there is no `Scratch`. The store names the files in those two folders, so their rows offer no New File, New Folder, Rename, or Delete, and a plan or note opens as the same document `Ctrl+O` and `/memory` open. The agent works in the workspace and cannot read a file of your machine, so no row here offers Send to Composer, and `Ctrl+X Enter` over one of their tabs says so instead.
-
 ### Folders of your own
 
 Any folder on your machine can join the explorer, in a `FOLDERS` section under `CAUDRA`. Press `Ctrl+X d` in the explorer, or pick Add Folder from the context menu of a section header, and type the folder's path in the status row. The path starts at `/`, or at `~` for your home directory. A folder the explorer lists already, in the project or under `CAUDRA`, is shown where it is rather than added a second time.
 
 An added folder is watched, and you can create, rename, and delete inside it as you would in the project. Its files open as ordinary files. The folder's own row offers Remove Folder where other rows offer Rename and Delete. Removing a folder takes it out of the explorer and leaves it on disk, along with any tab open on one of its files. Search, `Ctrl+P`, and source control still cover only the project.
 
-The added folders are [remembered](#what-is-remembered) per project. A folder that has gone is left out of the section and listed again once it is back. A workbench on a [remote workspace](/docs/remote-workspaces/) keeps them only while Caudra runs. The agent there cannot read your machine, so their rows offer no Send to Composer.
+The added folders are [remembered](#what-is-remembered) per project. A folder that has gone is left out of the section and listed again once it is back.
 
 ## Editor
 
@@ -261,11 +255,9 @@ A file with a merge conflict, marked `!`, opens as a merge tab with the caret on
 | `N` / `Shift+N` | Next / previous conflict |
 | `M` | Write the Result and stage it, which closes the tab |
 
-`M` needs a side in every conflict. When one side deleted the file, or the file is not text, `M` opens a menu with **Keep Current**, **Keep Incoming**, and **Delete File**. If the conflict changed on disk after the tab read it, the tab reads it again and says so. When the file has no conflict markers left, the tab says that resolving it here replaces the file. A remote workspace has no merge tab yet, so open the file itself to read its conflict markers.
+`M` needs a side in every conflict. When one side deleted the file, or the file is not text, `M` opens a menu with **Keep Current**, **Keep Incoming**, and **Delete File**. If the conflict changed on disk after the tab read it, the tab reads it again and says so. When the file has no conflict markers left, the tab says that resolving it here replaces the file.
 
 Caudra reads and writes the repository directly with [gix](https://github.com/GitoxideLabs/gitoxide). Only fetch, pull, and push run `git`. Committing and branch operations are not part of this view, so use the terminal or ask the agent.
-
-In a [remote workspace](/docs/remote-workspaces/), the graph shows branch and tag names and the incoming and outgoing rows as it does locally. Fetch, pull, push, and picking the history need a repository on this machine, and the status row says so.
 
 A directory outside a repository says so rather than failing.
 
@@ -284,78 +276,6 @@ A directory outside a repository says so rather than failing.
 The first `Enter` runs the search. Once results are current, `Enter` opens the selected row: a file heading opens the top of the file, a match opens that line. Editing the query or a toggle makes the results stale again, so the next `Enter` searches.
 
 The walk respects `.gitignore` and skips `.git`, binaries, and files above the size limit. Results stream in as they are found and stop at 5000 matches. The pane reports when it reaches that limit.
-
-## Transfer
-
-After attaching to a sandbox, select `TRANSFER` or press `Ctrl+X 4`. The editor area shows local files on the left and sandbox files on the right. Your open editor tabs keep their contents and cursor positions. Local-only sessions and direct Workcell connections do not expose this view. It belongs to [managed sandboxes](/docs/sandboxes/), so it needs `experimental.sandboxes`.
-
-The local root starts at Caudra's current working directory and the sandbox root at the workspace. Change either with `L` or `S`, then Compare. The local root must be an existing absolute directory, and the sandbox root an existing workspace-relative directory. Each pane header shows its root, or offers `L` while no local root is set. A root that cannot be compared is named in the status bar, together with the key that edits it. The sandbox root is relative to the exposed Workcell workspace, not the guest filesystem. A remote conversation path is never used as a local directory automatically. Changing the root pair discards the old review and requires a fresh comparison.
-
-The comparison is one tree, laid out like the Explorer. Each row holds the same relative path in both panes. An entry that exists on one side only leaves a dim `·` on the other, so the rows stay aligned. Folders expand in place. Expanded folders stay open when you compare again, and the cursor returns to the same path or its nearest remaining parent.
-
-Comparison checks content and executable metadata rather than choosing the newest timestamp. Marks on the right of each row:
-
-| Mark | Meaning |
-|------|---------|
-| `≠` | Content differs |
-| `+` | Present only on this side |
-| `!` | File and folder type conflict |
-| `?` | Not determined, for example on an incomplete side |
-| `● n` | Folder with n changed entries below it |
-
-Identical rows carry no mark. A folder with matching names can still contain changed or unreadable files. Ignored, skipped, protected, excluded, symlink, nested-repository, special and unsupported entries are dimmed and labelled with a word badge. An expanded folder that is empty, left out or not fully scanned ends with a note row that explains why. A partly listed folder shows the entries that were listed first.
-
-| Note | Meaning |
-|------|---------|
-| Ignored by .gitignore | `I` includes ignored files |
-| Skipped as a dotfile | `.` includes dotfiles |
-| Protected | Never transferred |
-| Excluded by a transfer pattern | Matched a configured exclude |
-| Symbolic link, nested repository or special file | Never followed or transferred |
-| Unsupported | Never transferred |
-| Not fully scanned | A scan limit or listing error stopped here. `Enter` compares this folder |
-| Contents unknown | That side is incomplete. `Enter` compares this folder |
-| Empty folder | Can still be transferred |
-
-`I` compares again with `.gitignore` filtering turned off for this Transfer session. Protected names and configured excludes stay excluded. `.` compares again with dotfiles skipped: every name that starts with a dot is left out, and neither side is listed inside a skipped folder. Dotfiles are shown by default. Neither choice is saved, and both reset when Transfer reopens. A review made under one setting cannot be approved under another.
-
-Large trees can stop at a scan limit. Folders that were listed still compare by content. Entries present on one side only stay undetermined while either side is partial. When the Workcell inventory cap truncates a side, file diffs are refused too. A banner names the incomplete side. A large dot folder, such as a tool cache or a second checkout, can use up the limit before later names are listed. `.` skips dotfiles and leaves the limit to the rest of the tree. `Enter` on a "Not fully scanned" or "Contents unknown" note re-roots both sides to the folder that holds the note. That folder must exist on both sides. `Backspace` restores the previous root pair, including one changed with `L` or `S`.
-
-Select files or folders with `Space`, then press `U` to review an upload or `D` to review a download. Without a selection, the row under the cursor is reviewed. Folder selection includes eligible descendants and empty directories. Skipped entries remain visible. Review requires a complete comparison. One review carries at most 128 paths, counting every file and new folder under a selected folder. A larger selection is refused whole rather than copying only part of it. File/directory type conflicts cannot be overwritten by a transfer.
-
-Empty-directory creation requires negotiated directory-publication support. Local directory publication currently requires Linux and private staging on the same filesystem as the destination, outside the transferred tree. When that support is unavailable, file transfers remain available.
-
-`Enter` on a changed file opens a read-only diff drawn like the editor's diff tabs, with line numbers and syntax colours. `←` and `→` pan a wide diff. Each side reads at most 64 KiB, and a badge marks truncation. Binary files show size, digest and kind per side. Inspecting a file does not authorize copying it. The review lists new files, overwrites and directory creation, and native permissions still apply on both ends.
-
-| Key | Action |
-|-----|--------|
-| `↑` / `↓`, `j` / `k`, `PgUp` / `PgDn`, `Home` / `End` | Move |
-| `→` / `Enter` | Expand a folder or open a file's diff. On a note row, run its action |
-| `←` | Collapse, or go to the parent |
-| `C` | Collapse all |
-| `Tab` / `Shift+Tab` | Focus the local or sandbox pane. A narrow terminal shows one pane at a time |
-| `Space` | Select or deselect a file or folder |
-| `U` / `D` | Review an upload or download of the selection, or of the row under the cursor |
-| `A` | Approve the displayed executable review |
-| `=` / `F5` | Compare again |
-| `I` | Include or exclude ignored files for this session |
-| `.` | Skip or include dotfiles for this session |
-| `F` | Show changes only |
-| `L` / `S` | Edit the local or sandbox root |
-| `Ctrl+U` | Clear the root being edited |
-| `Backspace` | Restore the previous root pair |
-| `O` | Show the last transfer report |
-| `Q` | Reconcile recorded uncertain outcomes. This needs the connection a comparison opens, so compare again if it has closed |
-| `X` | Stop the running operation |
-| `Esc` | Close the prompt or panel, then leave Transfer |
-
-The sidebar sums up the changes, what the selection would carry each way, and the last transfer report. `Ctrl+X b`, `Ctrl+X -` and `Ctrl+X =` hide and resize it as in the other views. `Ctrl+P` leaves Transfer for the Explorer and opens quick open once cleanup ends.
-
-The mouse follows the Explorer. Click a row to move the cursor, click its marker or double-click a folder to expand it, and click the check column to select. Double-click a file to open its diff. Toolbar buttons run their action, and clicking a pane header edits that root. Clicking a key in the status row presses it. While a root is being edited, the toolbar waits for it to be confirmed or cancelled, and the status row offers the keys that do either.
-
-While a transfer connection holds the editing guard, ordinary editing, saves, source-control mutations and composer submission are blocked across Caudra sessions. Save or discard dirty buffers and let active work settle before connecting. Leaving Transfer cancels its worker and waits for cleanup before returning to editing. External editors and processes are outside this guard.
-
-Transfers do not delete destination-only files or synchronize automatically. Earlier confirmed operations remain applied after a later failure. Unknown outcomes require Reconcile, which queries recorded status without retrying publication. See [reviewed transfers](/docs/sandboxes/#reviewed-file-transfers) for permissions, exclusions, CLI commands and recovery guarantees.
 
 ## Sending a reference to the agent
 
@@ -378,13 +298,11 @@ Caudra opens its own text here as well. Each tab is named for what it holds, and
 
 The plan and the notes live in the state directory, outside the project, and the explorer lists them under [files outside the project](#files-outside-the-project). When the agent rewrites the plan or saves a note, its tab reloads from that tool call, under the same rules as a [watched file](#when-the-agent-writes-the-same-file).
 
-In a [remote workspace](/docs/remote-workspaces/) the plan and the notes stay on your machine, as documents addressed by reference rather than by path. They open here all the same, and `Ctrl+S` writes them back to where they came from. The plan's status row shows the start of its reference where a local plan shows its file name. A save only goes through when nothing else has written the document since its tab last read it. Otherwise the status bar says the document changed, your edits stay in the tab, and `Ctrl+R` replaces them with the newer copy.
-
 A prompt draft is not a file. Each chat has its own, and a draft only goes back to the composer it came from. Saving one while another chat is in front flashes a reminder, and the tab keeps your edits until you switch back. Leaving the workbench drops a draft with nothing unsaved in it, so the next `Ctrl+X e` starts again from the composer. A draft with unsaved edits stays, and `Ctrl+X e` brings it back as you left it.
 
 ## What is remembered
 
-Open tabs, the active tab, the sidebar view, its width, whether hidden files are shown, how the explorer and source control sections were sized and folded, and the [folders you added](#folders-of-your-own) are stored per project directory. Reopening the workbench in the same checkout restores them once per run. Files that have since been deleted are skipped. Diff tabs are not restored, because they are built from the repository rather than read from a path. Prompt drafts are not stored either, and a restored plan tab is named after its file. A workbench on a [remote workspace](/docs/remote-workspaces/) stores no layout.
+Open tabs, the active tab, the sidebar view, its width, whether hidden files are shown, how the explorer and source control sections were sized and folded, and the [folders you added](#folders-of-your-own) are stored per project directory. Reopening the workbench in the same checkout restores them once per run. Files that have since been deleted are skipped. Diff tabs are not restored, because they are built from the repository rather than read from a path. Prompt drafts are not stored either, and a restored plan tab is named after its file.
 
 Two clones of the same repository keep separate layouts.
 
@@ -394,4 +312,4 @@ The workbench provides editing beside the agent. It has no language server, comp
 
 ## Keys
 
-Every binding is in the [keybindings reference](/docs/keybindings/) under Workbench, Workbench Explorer, Workbench Editor, Workbench Source Control, Workbench Search, and Workbench Transfer. The editing keys every field shares are under [Text Fields](/docs/keybindings/#text-fields).
+Every binding is in the [keybindings reference](/docs/keybindings/) under Workbench, Workbench Explorer, Workbench Editor, Workbench Source Control, and Workbench Search. The editing keys every field shares are under [Text Fields](/docs/keybindings/#text-fields).

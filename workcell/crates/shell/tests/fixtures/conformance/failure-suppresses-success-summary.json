@@ -1,0 +1,51 @@
+{
+  "fixtureVersion": 1,
+  "caseID": "shell.filter.failure-not-success",
+  "tool": "shell",
+  "input": {
+    "command": "make broken",
+    "timeoutSec": 60
+  },
+  "setup": {
+    "files": [
+      {
+        "path": "Makefile",
+        "asset": "assets/Makefile"
+      }
+    ]
+  },
+  "configuration": {
+    "shellPolicy": "yolo",
+    "shellOutputFilter": true
+  },
+  "expected": {
+    "invariants": {
+      "contentIncludes": [
+        "stderr tail:"
+      ],
+      "contentExcludes": [
+        "make: ok"
+      ],
+      "structuredStdoutIncludes": [
+        "make[1]: Entering directory"
+      ],
+      "exitCodeZero": false
+    }
+  },
+  "normalization": {
+    "replacements": [
+      {
+        "placeholder": "{{ROOT}}",
+        "source": "configured canonical filesystem root"
+      },
+      {
+        "placeholder": "{{DURATION_MS}}",
+        "source": "measured command wall-clock duration"
+      },
+      {
+        "placeholder": "{{FINAL_SEQUENCE}}",
+        "source": "observed progress chunk count, checked for continuity and byte totals"
+      }
+    ]
+  }
+}

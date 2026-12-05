@@ -93,8 +93,6 @@ const SAVED_APPLIES: &str = "Saved to the global caudra.toml; it applies ";
 const SENTENCE_END: &str = ".";
 const BUSY: &str = "Wait for the last change to finish.";
 const NOT_LOADED: &str = "Wait for the settings to load.";
-pub(crate) const REMOTE: &str =
-    "Read-only: web tools run on the remote Workcell, which reads its own environment.";
 const NOT_LISTED: &str = "Check the backend first: only listed backends have a place to move.";
 const ALREADY_DEFAULT: &str = "backends is not set, so the environment already decides.";
 const NO_FIELDS: &str = "Exa MCP needs no settings.";
@@ -160,7 +158,7 @@ pub(crate) struct SettingsData {
     pub(crate) files: SettingsFiles,
     /// The keys this project's `caudra.toml` sets, which win over the global ones.
     pub(crate) project: ProjectSettings,
-    /// Every backend as the config and the environment set it up; empty for a remote Workcell.
+    /// Every backend as the config and the environment set it up.
     pub(crate) statuses: Vec<BackendStatus>,
     /// What the environment lists while `backends` is unset.
     pub(crate) default_backends: Vec<WebsearchBackendName>,
@@ -260,8 +258,6 @@ struct Filter {
 pub(crate) struct SettingsModal {
     open: bool,
     tab: SettingsTab,
-    /// Whether this session's web tools run in the local Workcell, which these settings drive.
-    local: bool,
     data: Option<SettingsData>,
     /// The backend the Web tab has selected, followed across a reorder.
     backend: WebsearchBackendName,
@@ -305,7 +301,6 @@ impl SettingsModal {
         Self {
             open: false,
             tab: SettingsTab::Section(SectionId::Web),
-            local: false,
             data: None,
             backend: WebsearchBackendName::ALL[0],
             field: 0,
@@ -336,10 +331,9 @@ impl SettingsModal {
         }
     }
 
-    pub(crate) fn open(&mut self, local: bool) -> SettingsAction {
+    pub(crate) fn open(&mut self) -> SettingsAction {
         *self = Self {
             open: true,
-            local,
             work: Some(Work::Load),
             ..Self::new()
         };
@@ -896,7 +890,7 @@ impl SettingsModal {
                 }
                 SettingsAction::Consumed
             }
-            _ if self.refused(websearch) => SettingsAction::Consumed,
+            _ if self.refused() => SettingsAction::Consumed,
             _ if self.pstack_shown() => self.pstack_command(command),
             (FooterCommand::Thinking | FooterCommand::Auto | FooterCommand::Remove, _) => {
                 SettingsAction::Consumed
@@ -922,15 +916,12 @@ impl SettingsModal {
         }
     }
 
-    /// Whether an edit cannot start now, saying why. A remote Workcell reads its own web search
-    /// settings, so a `websearch` edit is refused there.
-    fn refused(&mut self, websearch: bool) -> bool {
+    /// Whether an edit cannot start now, saying why.
+    fn refused(&mut self) -> bool {
         let reason = if self.work == Some(Work::Write) {
             Some(BUSY)
         } else if self.data.is_none() {
             Some(NOT_LOADED)
-        } else if websearch && !self.local {
-            Some(REMOTE)
         } else {
             None
         };
@@ -1111,7 +1102,7 @@ impl SettingsModal {
     }
 
     fn pick_mode(&mut self, mode: WebsearchMode) -> SettingsAction {
-        if self.refused(true) || mode == self.effective_mode() {
+        if self.refused() || mode == self.effective_mode() {
             return SettingsAction::Consumed;
         }
         self.commit(SettingsEdit::Websearch(vec![WebsearchEdit::Mode(Some(
@@ -1210,7 +1201,7 @@ impl SettingsModal {
                 .as_ref()
                 .and_then(|data| data.files.settings.get(table, field.name)),
         ) == Some(choice);
-        if unchanged || self.refused(false) {
+        if unchanged || self.refused() {
             return SettingsAction::Consumed;
         }
         self.commit(SettingsEdit::Key {
@@ -1564,8 +1555,6 @@ impl SettingsModal {
             (error.clone(), theme.error)
         } else if let Some(message) = &self.message {
             (message.clone(), theme.tool_dim)
-        } else if self.backend_selected() && !self.local {
-            (REMOTE.to_owned(), theme.tool_warning)
         } else {
             return None;
         };
@@ -1574,7 +1563,6 @@ impl SettingsModal {
 
     fn footer_commands(&self) -> Vec<FooterCommand> {
         let mut commands = match (self.backend_selected(), self.pstack_shown()) {
-            (true, _) if !self.local => Vec::new(),
             (true, _) => vec![
                 FooterCommand::Toggle,
                 FooterCommand::MoveUp,
@@ -1787,11 +1775,11 @@ mod tests {
         }
     }
 
-    fn opened(contents: &str, local: bool) -> Fixture {
-        opened_in(contents, None, local)
+    fn opened(contents: &str) -> Fixture {
+        opened_in(contents, None)
     }
 
-    fn opened_in(contents: &str, project: Option<&str>, local: bool) -> Fixture {
+    fn opened_in(contents: &str, project: Option<&str>) -> Fixture {
         let dir = TempDir::new().expect("temp dir");
         let path = dir.path().join(CONFIG_NAME);
         fs::write(&path, format!("version = {CONFIG_VERSION}\n{contents}")).expect("write config");
@@ -1802,7 +1790,7 @@ mod tests {
             ProjectSettings::load(&path).expect("project config")
         });
         let mut modal = SettingsModal::new();
-        modal.open(local);
+        modal.open();
         modal.receive(reply(&path, project));
         Fixture {
             _dir: dir,
@@ -1911,7 +1899,7 @@ mod tests {
         downs: usize,
         expected: &[WebsearchBackendName],
     ) {
-        let mut fixture = opened(contents, true);
+        let mut fixture = opened(contents);
         for _ in 0..downs {
             press(&mut fixture.modal, KeyCode::Down);
         }
@@ -1921,7 +1909,7 @@ mod tests {
 
     #[test]
     fn move_down_swaps_the_backend_with_the_next() {
-        let mut fixture = opened(SEARXNG_THEN_EXA, true);
+        let mut fixture = opened(SEARXNG_THEN_EXA);
         let edits = websearch_edits(press(&mut fixture.modal, KeyCode::Char(MOVE_DOWN_KEY)));
         assert_eq!(
             edits,
@@ -1934,14 +1922,14 @@ mod tests {
 
     #[test]
     fn the_first_backend_cannot_move_up() {
-        let mut fixture = opened(SEARXNG_THEN_EXA, true);
+        let mut fixture = opened(SEARXNG_THEN_EXA);
         let action = press(&mut fixture.modal, KeyCode::Char(MOVE_UP_KEY));
         assert!(matches!(action, SettingsAction::Consumed));
     }
 
     #[test]
     fn an_unlisted_backend_cannot_move() {
-        let mut fixture = opened(SEARXNG_ONLY, true);
+        let mut fixture = opened(SEARXNG_ONLY);
         press(&mut fixture.modal, KeyCode::Down);
         let action = press(&mut fixture.modal, KeyCode::Char(MOVE_DOWN_KEY));
         assert!(matches!(action, SettingsAction::Consumed));
@@ -1950,21 +1938,21 @@ mod tests {
 
     #[test]
     fn the_mode_key_moves_to_the_next_mode() {
-        let mut fixture = opened("", true);
+        let mut fixture = opened("");
         let edits = websearch_edits(press(&mut fixture.modal, KeyCode::Char(MODE_KEY)));
         assert_eq!(edits, [WebsearchEdit::Mode(Some(WebsearchMode::All))]);
     }
 
     #[test]
     fn reset_unsets_an_explicit_list() {
-        let mut fixture = opened(SEARXNG_ONLY, true);
+        let mut fixture = opened(SEARXNG_ONLY);
         let edits = websearch_edits(press(&mut fixture.modal, KeyCode::Char(RESET_KEY)));
         assert_eq!(edits, [WebsearchEdit::Backends(None)]);
     }
 
     #[test]
     fn reset_without_a_list_writes_nothing() {
-        let mut fixture = opened("", true);
+        let mut fixture = opened("");
         let action = press(&mut fixture.modal, KeyCode::Char(RESET_KEY));
         assert!(matches!(action, SettingsAction::Consumed));
         assert_eq!(fixture.modal.message.as_deref(), Some(ALREADY_DEFAULT));
@@ -1972,7 +1960,7 @@ mod tests {
 
     #[test]
     fn a_second_edit_waits_for_the_first() {
-        let mut fixture = opened("", true);
+        let mut fixture = opened("");
         websearch_edits(press(&mut fixture.modal, KeyCode::Char(MODE_KEY)));
         let action = press(&mut fixture.modal, KeyCode::Char(TOGGLE_KEY));
         assert!(matches!(action, SettingsAction::Consumed));
@@ -1981,7 +1969,7 @@ mod tests {
 
     #[test]
     fn escape_closes_the_form_before_the_modal() {
-        let mut fixture = opened(SEARXNG_ONLY, true);
+        let mut fixture = opened(SEARXNG_ONLY);
         press(&mut fixture.modal, KeyCode::Enter);
         assert!(fixture.modal.text_input_active());
         let first = press(&mut fixture.modal, KeyCode::Esc);
@@ -1989,29 +1977,6 @@ mod tests {
         assert!(!fixture.modal.text_input_active());
         let second = press(&mut fixture.modal, KeyCode::Esc);
         assert!(matches!(second, SettingsAction::Close));
-    }
-
-    #[test]
-    fn a_remote_workcell_leaves_web_search_read_only() {
-        let mut fixture = opened("", false);
-        for key in [TOGGLE_KEY, MODE_KEY, MOVE_DOWN_KEY] {
-            let action = press(&mut fixture.modal, KeyCode::Char(key));
-            assert!(matches!(action, SettingsAction::Consumed));
-        }
-        press(&mut fixture.modal, KeyCode::Enter);
-        assert!(!fixture.modal.text_input_active());
-        assert!(screen(&mut fixture.modal).contains(REMOTE));
-    }
-
-    #[test]
-    fn a_remote_workcell_still_edits_plain_settings() {
-        let mut fixture = opened("", false);
-        press(&mut fixture.modal, KeyCode::Tab);
-        let bool_index = bool_field_index();
-        for _ in 0..bool_index {
-            press(&mut fixture.modal, KeyCode::Down);
-        }
-        key_edit(press(&mut fixture.modal, KeyCode::Char(TOGGLE_KEY)));
     }
 
     fn bool_field_index() -> usize {
@@ -2028,7 +1993,7 @@ mod tests {
 
     #[test]
     fn space_flips_a_bool_key_from_its_default() {
-        let mut fixture = opened("", true);
+        let mut fixture = opened("");
         press(&mut fixture.modal, KeyCode::Tab);
         assert_eq!(
             fixture.modal.tab(),
@@ -2053,7 +2018,7 @@ mod tests {
     fn a_project_override_is_marked(overridden: bool) {
         let key = top_level_field(0).name;
         let project = format!("{key} = true\n");
-        let mut fixture = opened_in("", overridden.then_some(project.as_str()), true);
+        let mut fixture = opened_in("", overridden.then_some(project.as_str()));
         press(&mut fixture.modal, KeyCode::Tab);
         assert_eq!(
             screen(&mut fixture.modal).contains(fields::OVERRIDDEN),
@@ -2063,7 +2028,7 @@ mod tests {
 
     #[test]
     fn reset_removes_a_plain_key() {
-        let mut fixture = opened("", true);
+        let mut fixture = opened("");
         press(&mut fixture.modal, KeyCode::Tab);
         let (_, key, value) = key_edit(press(&mut fixture.modal, KeyCode::Char(RESET_KEY)));
         assert_eq!(key, top_level_field(0).name);
@@ -2072,7 +2037,7 @@ mod tests {
 
     #[test]
     fn a_plain_secret_asks_before_it_saves() {
-        let mut fixture = opened(BRAVE_ONLY, true);
+        let mut fixture = opened(BRAVE_ONLY);
         press(&mut fixture.modal, KeyCode::Enter);
         type_text(&mut fixture.modal, CANARY);
         let warned = press(&mut fixture.modal, KeyCode::Enter);
@@ -2091,7 +2056,7 @@ mod tests {
 
     #[test]
     fn a_reference_saves_without_asking() {
-        let mut fixture = opened(BRAVE_ONLY, true);
+        let mut fixture = opened(BRAVE_ONLY);
         press(&mut fixture.modal, KeyCode::Enter);
         type_text(&mut fixture.modal, ENV_REFERENCE);
         let edits = websearch_edits(press(&mut fixture.modal, KeyCode::Enter));
@@ -2108,7 +2073,7 @@ mod tests {
     #[test]
     fn a_written_secret_stays_off_screen_until_revealed() {
         let contents = format!("{BRAVE_ONLY}{BRAVE_TABLE}{API_KEY} = \"{CANARY}\"\n");
-        let mut fixture = opened(&contents, true);
+        let mut fixture = opened(&contents);
         assert!(!screen(&mut fixture.modal).contains(CANARY));
         press(&mut fixture.modal, KeyCode::Enter);
         assert!(fixture.modal.text_input_active());
@@ -2121,7 +2086,7 @@ mod tests {
 
     #[test]
     fn clicking_a_tab_switches_to_it() {
-        let mut fixture = opened("", true);
+        let mut fixture = opened("");
         screen(&mut fixture.modal);
         let (hit, _) = fixture
             .modal
@@ -2139,7 +2104,7 @@ mod tests {
 
     #[test]
     fn clicking_a_mode_switches_to_it() {
-        let mut fixture = opened("", true);
+        let mut fixture = opened("");
         screen(&mut fixture.modal);
         let (hit, _) = fixture
             .modal
@@ -2154,7 +2119,7 @@ mod tests {
 
     #[test]
     fn clicking_the_checkbox_toggles_the_row() {
-        let mut fixture = opened(SEARXNG_ONLY, true);
+        let mut fixture = opened(SEARXNG_ONLY);
         screen(&mut fixture.modal);
         let list = fixture.modal.list_area;
         let column = list.x
@@ -2172,7 +2137,7 @@ mod tests {
 
     #[test]
     fn clicking_the_selected_row_opens_its_form() {
-        let mut fixture = opened(SEARXNG_ONLY, true);
+        let mut fixture = opened(SEARXNG_ONLY);
         screen(&mut fixture.modal);
         let list = fixture.modal.list_area;
         let row = Position::new(list.right().saturating_sub(1), list.y);
@@ -2182,7 +2147,7 @@ mod tests {
 
     #[test]
     fn clicking_the_close_hint_closes() {
-        let mut fixture = opened("", true);
+        let mut fixture = opened("");
         screen(&mut fixture.modal);
         let index = fixture
             .modal
@@ -2199,7 +2164,7 @@ mod tests {
 
     #[test]
     fn the_docs_badge_follows_the_tab() {
-        let mut fixture = opened("", true);
+        let mut fixture = opened("");
         assert_eq!(fixture.modal.docs_topic(), Some(DocsTopic::WebSearch));
         press(&mut fixture.modal, KeyCode::Tab);
         assert_eq!(fixture.modal.docs_topic(), Some(TOP_LEVEL_DOCS));
@@ -2207,7 +2172,7 @@ mod tests {
 
     #[test]
     fn space_moves_a_choice_key_to_its_next_choice() {
-        let mut fixture = opened("", true);
+        let mut fixture = opened("");
         select_key(
             &mut fixture.modal,
             SettingsTab::Section(SectionId::Agent),
@@ -2224,7 +2189,7 @@ mod tests {
 
     #[test]
     fn resume_interrupted_is_a_choice_on_the_agent_tab() {
-        let mut fixture = opened("", true);
+        let mut fixture = opened("");
         let index = select_key(
             &mut fixture.modal,
             SettingsTab::Section(SectionId::Agent),
@@ -2244,7 +2209,7 @@ mod tests {
 
     #[test]
     fn clicking_a_chip_picks_its_choice() {
-        let mut fixture = opened("", true);
+        let mut fixture = opened("");
         let index = select_key(
             &mut fixture.modal,
             SettingsTab::Section(SectionId::Agent),
@@ -2269,7 +2234,7 @@ mod tests {
 
     #[test]
     fn the_list_editor_saves_a_typed_item() {
-        let mut fixture = opened("", true);
+        let mut fixture = opened("");
         select_key(
             &mut fixture.modal,
             SettingsTab::Section(SectionId::Agent),
@@ -2294,7 +2259,7 @@ mod tests {
 
     #[test]
     fn the_filter_finds_a_key_on_another_tab() {
-        let mut fixture = opened("", true);
+        let mut fixture = opened("");
         press(&mut fixture.modal, KeyCode::Char(FILTER_KEY));
         assert!(fixture.modal.text_input_active());
         type_text(&mut fixture.modal, FILTER_QUERY);
@@ -2322,7 +2287,7 @@ mod tests {
 
     #[test]
     fn the_web_keys_follow_the_backends() {
-        let mut fixture = opened("", true);
+        let mut fixture = opened("");
         for _ in WebsearchBackendName::ALL {
             press(&mut fixture.modal, KeyCode::Down);
         }
@@ -2342,7 +2307,7 @@ mod tests {
 
     #[test]
     fn the_user_agent_is_typed_into_a_form() {
-        let mut fixture = opened("", true);
+        let mut fixture = opened("");
         select_key(
             &mut fixture.modal,
             SettingsTab::Section(SectionId::Web),
@@ -2359,7 +2324,7 @@ mod tests {
 
     #[test]
     fn the_filter_finds_the_user_agent() {
-        let mut fixture = opened("", true);
+        let mut fixture = opened("");
         press(&mut fixture.modal, KeyCode::Char(FILTER_KEY));
         type_text(&mut fixture.modal, USER_AGENT);
         assert_eq!(
@@ -2369,33 +2334,8 @@ mod tests {
     }
 
     #[test]
-    fn a_remote_workcell_still_edits_the_web_keys() {
-        let mut fixture = opened("", false);
-        select_key(
-            &mut fixture.modal,
-            SettingsTab::Section(SectionId::Web),
-            WEB_TABLE,
-            USER_AGENT,
-        );
-        let (table, key, value) = key_edit(press(&mut fixture.modal, KeyCode::Char(RESET_KEY)));
-        assert_eq!((table, key), (WEB_TABLE, USER_AGENT));
-        assert!(value.is_none());
-        fixture.reload();
-        let mode = WebsearchMode::ALL
-            .iter()
-            .copied()
-            .find(|mode| *mode != fixture.modal.effective_mode())
-            .expect("another mode");
-        assert!(matches!(
-            fixture.modal.pick_mode(mode),
-            SettingsAction::Consumed
-        ));
-        assert_eq!(fixture.modal.message.as_deref(), Some(REMOTE));
-    }
-
-    #[test]
     fn zero_opens_the_tenth_tab() {
-        let mut fixture = opened("", true);
+        let mut fixture = opened("");
         press(&mut fixture.modal, KeyCode::Char(TENTH_TAB_KEY));
         assert_eq!(Some(&fixture.modal.tab()), SettingsTab::ALL.get(9));
         let label = format!("{TENTH_TAB_KEY} {}", fixture.modal.tab().label());
@@ -2404,7 +2344,7 @@ mod tests {
 
     #[test]
     fn space_turns_on_a_builtin_skill() {
-        let mut fixture = opened("", true);
+        let mut fixture = opened("");
         select_key(
             &mut fixture.modal,
             SettingsTab::Section(SectionId::Skills),
@@ -2422,7 +2362,7 @@ mod tests {
     /// A terminal without enhanced keys sends typing as key presses, with no text.
     #[test]
     fn the_filter_takes_typed_keys() {
-        let mut fixture = opened("", true);
+        let mut fixture = opened("");
         press(&mut fixture.modal, KeyCode::Char(FILTER_KEY));
         for typed in FILTER_QUERY.chars() {
             press(&mut fixture.modal, KeyCode::Char(typed));
@@ -2438,7 +2378,7 @@ mod tests {
 
     #[test]
     fn escape_clears_the_filter_before_closing() {
-        let mut fixture = opened("", true);
+        let mut fixture = opened("");
         press(&mut fixture.modal, KeyCode::Char(FILTER_KEY));
         type_text(&mut fixture.modal, FILTER_QUERY);
         press(&mut fixture.modal, KeyCode::Enter);
@@ -2456,7 +2396,7 @@ mod tests {
 
     #[test]
     fn the_docs_key_opens_the_selected_keys_section() {
-        let mut fixture = opened("", true);
+        let mut fixture = opened("");
         let name = editable_fields(SnapshotsConfig::FIELDS)
             .next()
             .expect("a snapshots key")
@@ -2475,7 +2415,7 @@ mod tests {
 
     #[test]
     fn clicking_the_info_badge_opens_the_docs() {
-        let mut fixture = opened("", true);
+        let mut fixture = opened("");
         press(&mut fixture.modal, KeyCode::Tab);
         screen(&mut fixture.modal);
         let hit = fixture.modal.docs_hit.expect("a docs badge");
@@ -2495,7 +2435,7 @@ mod tests {
         name: &str,
         timing: ApplyTiming,
     ) {
-        let mut fixture = opened("", true);
+        let mut fixture = opened("");
         select_key(&mut fixture.modal, tab, table, name);
         key_edit(press(&mut fixture.modal, KeyCode::Char(RESET_KEY)));
         fixture.reload();
@@ -2507,7 +2447,7 @@ mod tests {
 
     #[test]
     fn shift_down_scrolls_help_too_long_for_the_pane() {
-        let mut fixture = opened("", true);
+        let mut fixture = opened("");
         select_key(
             &mut fixture.modal,
             SettingsTab::Section(SectionId::Ui),
@@ -2565,7 +2505,7 @@ mod tests {
     }
 
     fn on_pstack(stored: StoredRoles, row: usize) -> Fixture {
-        let mut fixture = opened("", true);
+        let mut fixture = opened("");
         fixture.modal.set_pstack(Some(pstack_roles(stored)));
         fixture.modal.set_tab(SettingsTab::Pstack);
         fixture.modal.select(row);
@@ -2588,7 +2528,7 @@ mod tests {
     #[test_case(true, SettingsTab::Pstack ; "listed_last_while_pstack_is_on")]
     #[test_case(false, SettingsTab::Section(SectionId::Automations) ; "hidden_while_pstack_is_off")]
     fn the_pstack_tab_follows_the_switch(on: bool, last: SettingsTab) {
-        let mut fixture = opened("", true);
+        let mut fixture = opened("");
         fixture
             .modal
             .set_pstack(on.then(|| pstack_roles(StoredRoles::default())));

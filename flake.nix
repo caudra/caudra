@@ -90,7 +90,6 @@
             || (builtins.match ".*/release-notes/.*" path != null)
             || (builtins.match ".*\\.(js|mjs|ts)" path != null)
             || (builtins.match ".*/workcell/.*/(queries|rules.*|fixtures|evals)/.*" path != null)
-            || (builtins.match ".*/workcell/fixtures/.*" path != null)
             || (builtins.match ".*/caudra-serve/(web|src/placeholder)/.*" path != null)
             || (builtins.match ".*/scripts/.*" path != null)
             || (builtins.match ".*/THIRD_PARTY_LICENSES/.*" path != null)

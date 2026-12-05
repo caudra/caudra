@@ -98,7 +98,7 @@ The repro automation needs:
 
 Both automations poll Slack with `BENNY_SLACK_BOT_TOKEN`, so its bot needs `channels:history` on the source channel and must be a member of it. The user sets the variable in the environment Caudra starts from or in the global `.env`, `~/.config/caudra/.env`, where the automations' `http()` reads it; a project `.env` cannot set it. Never store the value in YAML.
 
-Slack reads, posts, reactions, and file downloads use a Slack MCP server's tools when one is enabled, else the Slack Web API with `curl` and the same token. Shell commands start from a cleared environment, so for `curl` the user also forwards the token to commands with `pass = ["BENNY_SLACK_BOT_TOKEN"]` under `[agent.shell_env]` in the global `caudra.toml`, or with `/env`. That forwarding applies to local sessions only: in a remote workspace, `curl` sees the token only if the remote server's operator provides it, so prefer a Slack MCP server there. With `curl`, the bot also needs the scopes for what the session does, such as `chat:write`, `reactions:write`, and `files:read`.
+Slack reads, posts, reactions, and file downloads use a Slack MCP server's tools when one is enabled, else the Slack Web API with `curl` and the same token. Shell commands start from a cleared environment, so for `curl` the user also forwards the token to commands with `pass = ["BENNY_SLACK_BOT_TOKEN"]` under `[agent.shell_env]` in the global `caudra.toml`, or with `/env`. With `curl`, the bot also needs the scopes for what the session does, such as `chat:write`, `reactions:write`, and `files:read`.
 
 Do not use undocumented integration endpoints.
 

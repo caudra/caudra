@@ -670,9 +670,8 @@ pub(crate) mod tests {
     use std::process::{Child, Command, Stdio};
     use std::sync::Mutex;
 
-    use caudra_storage::id::{ItemId, SandboxId, SessionRef};
+    use caudra_storage::id::{ItemId, SessionRef};
     use caudra_storage::sessions::{Session, SessionLease, TitleSource};
-    use caudra_storage::workspace_binding::StoredWorkspaceBinding;
     use http::Method;
     use serde_json::{Value, json};
     use tempfile::TempDir;
@@ -704,9 +703,6 @@ pub(crate) mod tests {
     const MATCH_START: usize = 6;
     const MATCH_END: usize = 12;
     const INSIDE_A_CHAR: usize = 4;
-    const SANDBOX_ANCHOR: &str = "https://sandbox.test";
-    /// A remote workspace's own logical directory.
-    const REMOTE_CWD: &str = ".";
     /// One more session than an ACP `session/list` page holds.
     const PAST_A_PAGE: u64 = 101;
     const TAKE_OVER_FIELD: &str = "takeOver";
@@ -1123,45 +1119,19 @@ pub(crate) mod tests {
         assert_eq!(everywhere, both);
     }
 
-    /// A session bound to a remote workspace, which `session/list` does not
-    /// list.
-    fn remote_session() -> Session<Message, Value, Value> {
-        let local = StoredWorkspaceBinding::local_from_cwd(REMOTE_CWD);
-        let remote = serde_json::from_str::<StoredWorkspaceBinding>(
-            &serde_json::to_string(&local)
-                .unwrap()
-                .replace(local.trust_anchor().as_str(), SANDBOX_ANCHOR),
-        )
-        .unwrap()
-        .with_sandbox_record(SandboxId::generate())
-        .unwrap();
-        Session::new_with_workspace(MODEL, REMOTE_CWD, remote)
-    }
-
-    /// A page reconnecting a chat hears where its session works and whether
-    /// that is a remote workspace, which it then loads where it was, as no
-    /// removal here moves one.
+    /// A page reconnecting a chat hears where its session works.
     #[test]
-    fn a_sessions_directory_says_whether_it_is_remote() {
+    fn a_sessions_directory_is_where_it_works() {
         let server = TestServer::start();
         let (_dir, cwd) = project();
-        let local = seed(&server.state_dir, &cwd, BEST);
-        let remote = save(&server.state_dir, remote_session(), BEST);
-        let directory = |id: SessionId| {
-            get_ok::<Value>(
-                &server,
-                &SESSION_PATH.replace("{id}", &SessionRef::from(id).to_string()),
-            )
-        };
+        let id = seed(&server.state_dir, &cwd, BEST);
 
-        assert_eq!(
-            directory(local),
-            json!({"cwd": cwd.to_string_lossy(), "remote": false})
+        let directory: Value = get_ok(
+            &server,
+            &SESSION_PATH.replace("{id}", &SessionRef::from(id).to_string()),
         );
-        assert_eq!(
-            directory(remote),
-            json!({"cwd": REMOTE_CWD, "remote": true})
-        );
+
+        assert_eq!(directory, json!({"cwd": cwd.to_string_lossy()}));
     }
 
     /// A match opens where `session/list` lists its session, so only the
@@ -1171,7 +1141,6 @@ pub(crate) mod tests {
         let server = TestServer::start();
         let (_dir, cwd) = project();
         let listed = seed(&server.state_dir, &cwd, BEST);
-        save(&server.state_dir, remote_session(), BEST);
         seed(&server.state_dir, Path::new(RELATIVE), BEST);
 
         let found = search_matches(&server, &search_path(SEARCHED, None));
@@ -1189,12 +1158,8 @@ pub(crate) mod tests {
     fn better_matches_in_unlisted_sessions_leave_a_listed_one_its_place() {
         let server = TestServer::start();
         let (_dir, cwd) = project();
-        for index in 0..SEARCH_LIMIT {
-            if index % 2 == 0 {
-                save(&server.state_dir, remote_session(), BEST);
-            } else {
-                seed(&server.state_dir, Path::new(RELATIVE), BEST);
-            }
+        for _ in 0..SEARCH_LIMIT {
+            seed(&server.state_dir, Path::new(RELATIVE), BEST);
         }
         let listed = seed(&server.state_dir, &cwd, GOOD);
 
@@ -1430,7 +1395,7 @@ pub(crate) mod tests {
         for updated_at in 2..=PAST_A_PAGE + 1 {
             at(&newer, updated_at);
         }
-        let mut unlisted = remote_session();
+        let mut unlisted = Session::new(MODEL, RELATIVE);
         unlisted.updated_at = PAST_A_PAGE + 2;
         save(&server.state_dir, unlisted, GOOD);
 

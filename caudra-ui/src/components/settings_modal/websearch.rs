@@ -39,7 +39,7 @@ const SET_IN_CONFIG: &str = "set in caudra.toml";
 const READS_PREFIX: &str = "reads ";
 const NO_SETTINGS: &str = "Needs no settings.";
 const UNLISTED_NOTE: &str = "Not used. Space adds it to the end of the list.";
-const NO_STATUS: &str = "Its status shows for a local Workcell only.";
+const NO_STATUS: &str = "Status unavailable.";
 
 /// One backend as its row shows it.
 pub(super) struct BackendRow<'a> {

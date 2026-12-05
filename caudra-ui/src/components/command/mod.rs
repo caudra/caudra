@@ -384,8 +384,7 @@ pub struct CommandPalette {
     /// What the last asynchronous answer offered, and for which ask.
     answered: Option<(PaletteAsk, Vec<SourceValue>)>,
     asking: AsyncAsk<PaletteAsk, Vec<SourceValue>>,
-    /// Where relative paths are read from: `None` for a remote workspace,
-    /// whose directories this machine cannot list.
+    /// Where relative paths are read from, once the app has set it.
     working_directory: Option<PathBuf>,
     home: Option<PathBuf>,
     cycle: Option<Cycle>,
@@ -502,11 +501,10 @@ impl CommandPalette {
         self.reindex();
     }
 
-    /// Where a typed relative path starts, or `None` when the session works
-    /// somewhere this machine cannot list.
-    pub(crate) fn set_working_directory(&mut self, directory: Option<&Path>) {
-        if self.working_directory.as_deref() != directory {
-            self.working_directory = directory.map(Path::to_path_buf);
+    /// Where a typed relative path starts.
+    pub(crate) fn set_working_directory(&mut self, directory: &Path) {
+        if self.working_directory.as_deref() != Some(directory) {
+            self.working_directory = Some(directory.to_path_buf());
         }
     }
 
@@ -1967,7 +1965,6 @@ mod tests {
     #[test_case("/topics", Feature::AgentMessaging; "topics")]
     #[test_case("/groups", Feature::AgentMessaging; "groups")]
     #[test_case("/automations", Feature::Automations; "automations")]
-    #[test_case("/sandbox", Feature::Sandboxes; "sandbox")]
     fn a_command_is_absent_until_its_experiment_is_on(name: &str, feature: Feature) {
         let mut off = synced_with(name, FeatureFlags::all().without(feature));
         assert!(off.rows(false).iter().all(|row| row.name != name));
@@ -1985,14 +1982,6 @@ mod tests {
             disabled_feature(name, FeatureFlags::NONE.with(feature)),
             None
         );
-    }
-
-    #[test_case(FeatureFlags::NONE => false; "neither")]
-    #[test_case(FeatureFlags::NONE.with(Feature::Sandboxes) => true; "managed_sandboxes")]
-    #[test_case(FeatureFlags::NONE.with(Feature::RemoteWorkcell) => true; "direct_remote")]
-    fn remote_follows_either_remote_experiment(features: FeatureFlags) -> bool {
-        const REMOTE: &str = "/remote";
-        synced_with(REMOTE, features).resolve(REMOTE).is_some()
     }
 
     #[test_case("/memory"; "memory")]

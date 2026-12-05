@@ -22,7 +22,7 @@ use caudra_providers::{
 };
 use caudra_storage::commission_spans::{self, CommissionSpan};
 use caudra_storage::engine_decisions::{StoredDecisionAnchor, StoredEngineDecision};
-use caudra_storage::id::{CommissionId, MessageId, SessionId, SessionRef};
+use caudra_storage::id::{CommissionId, MessageId, SessionId};
 use caudra_storage::media::MediaStore;
 use caudra_storage::permission_state::PermissionRuleRecord;
 use caudra_storage::sessions::{
@@ -31,9 +31,7 @@ use caudra_storage::sessions::{
 use caudra_storage::thinking::StoredThinking;
 use caudra_storage::tool_calls::ToolCallRecord;
 use caudra_storage::turn_totals::TurnTotals;
-use caudra_storage::workspace_binding::StoredWorkspaceBinding;
 use caudra_storage::{StateDir, StorageError, paths};
-use caudra_workspace::LocalDocumentRef;
 use serde_json::{Value, json};
 use tracing::{debug, warn};
 
@@ -41,7 +39,7 @@ use crate::errors::{internal, json_str};
 use crate::listing::rfc3339;
 use crate::notices::replayed_notices;
 use crate::turn::META_DURATION_MS;
-use crate::{SessionView, structured, translate};
+use crate::{structured, translate};
 
 #[derive(Debug)]
 pub(crate) struct Restored {
@@ -73,7 +71,6 @@ pub(crate) struct Restored {
     pub(crate) permission_mode: Option<PermissionMode>,
     pub(crate) system_prompt_profile: Option<String>,
     pub(crate) write_version: Option<i64>,
-    pub(crate) workspace_binding: Option<StoredWorkspaceBinding>,
     pub(crate) mode: Option<StoredMode>,
     /// The mode the session's last run executed in.
     pub(crate) execution_mode: Option<StoredMode>,
@@ -268,23 +265,17 @@ pub(crate) fn agent_decisions(
         })
 }
 
-/// What `session` holds as it would be restored. Remote cwd stays logical; only
-/// local legacy relative recordings fall back to the caller's cwd when replayed.
+/// What `session` holds as it would be restored. Legacy relative recordings fall
+/// back to the caller's cwd when replayed.
 pub(crate) fn restored(
     session: &StoredSession,
     decisions: Vec<StoredEngineDecision>,
     notices: NoticeLogs,
     spans: Vec<CommissionSpan>,
 ) -> Result<Restored, AcpError> {
-    let recorded = if session
-        .workspace_binding()
-        .is_some_and(|binding| !binding.is_local())
-        || Path::new(&session.cwd).is_absolute()
-    {
-        Some(PathBuf::from(&session.cwd))
-    } else {
-        None
-    };
+    let recorded = Path::new(&session.cwd)
+        .is_absolute()
+        .then(|| PathBuf::from(&session.cwd));
     let head = resolve_history_head(
         session.messages(),
         session.meta.history_head,
@@ -327,7 +318,6 @@ pub(crate) fn restored(
         permission_mode: session.meta.permission_mode.clone(),
         system_prompt_profile: session.meta.system_prompt_profile.clone(),
         write_version: session.persisted_write_version(),
-        workspace_binding: session.workspace_binding().cloned(),
         mode: session.meta.mode,
         execution_mode: session.meta.execution_mode,
         plan_target: session.meta.plan_target.clone(),
@@ -690,42 +680,17 @@ pub(crate) fn restored_usage(history: &History, model: &Model, cost: Option<f64>
 }
 
 /// The stored plan if this session can still use it, whatever mode it was
-/// saved in: a remote plan it can read, a local plan file that exists, or a
-/// legacy local plan adopted into the remote workspace's document store.
+/// saved in: a plan file that exists.
 pub(crate) fn restored_plan(
     target: Option<&StoredPlanTarget>,
     legacy_path: Option<&str>,
-    runtime: &SessionView,
-    session: &SessionRef,
 ) -> Option<PlanTarget> {
     let path = match target {
-        Some(StoredPlanTarget::PlanRef { reference }) => {
-            let workspace = runtime.workspace_session.as_ref()?;
-            return runtime
-                .local_documents
-                .as_ref()?
-                .read(
-                    workspace.binding().project().key(),
-                    Some(session.as_str()),
-                    &LocalDocumentRef::Plan(reference.clone()),
-                )
-                .ok()
-                .map(|_| PlanTarget::Remote(reference.clone()));
-        }
         Some(StoredPlanTarget::LocalPath { path }) => Path::new(path),
         None => Path::new(legacy_path?),
     };
-    match &runtime.workspace_session {
-        Some(workspace) => runtime
-            .local_documents
-            .as_ref()?
-            .adopt_legacy_plan(workspace.binding().project().key(), session.as_str(), path)
-            .ok()
-            .map(PlanTarget::Remote),
-        None => path
-            .is_file()
-            .then(|| PlanTarget::Local(path.to_path_buf())),
-    }
+    path.is_file()
+        .then(|| PlanTarget::Local(path.to_path_buf()))
 }
 
 pub(crate) fn restored_mode(stored: Option<StoredMode>, plan: Option<&PlanTarget>) -> AgentMode {
@@ -763,7 +728,6 @@ mod tests {
     use caudra_storage::tool_calls::{AbandonReason, Abandonment, Provenance};
     use caudra_storage::tool_ledger::ToolOutcome;
     use caudra_storage::usage_ledger::LedgerPurpose;
-    use caudra_workspace::PlanRef;
     use serde_json::Map;
     use tempfile::TempDir;
     use test_case::test_case;
@@ -780,7 +744,6 @@ mod tests {
     const RETIRED_SPEC: &str = "retired-vendor/retired-model-9000";
     const RETIRED_MODEL_ID: &str = "retired-model-9000";
     const RECORDED_COST: f64 = 1.25;
-    const REMOTE_PLAN_REF: &str = "plan-test";
     const RESTORED_PROMPT: &str = "rename foo to bar";
     const PROJECT: &str = "/project";
     const RECORDED_CALL: &str = "recorded-call";
@@ -1519,19 +1482,11 @@ mod tests {
         );
     }
 
-    #[test_case(true; "missing_local_file")]
-    #[test_case(false; "remote_plan_without_a_workspace")]
-    fn an_unusable_stored_plan_is_not_bound(local: bool) {
+    #[test]
+    fn a_missing_stored_plan_is_not_bound() {
         let temp = TempDir::new().unwrap();
-        let target = if local {
-            stored_local_plan(&temp.path().join(PLAN_FILE))
-        } else {
-            StoredPlanTarget::PlanRef {
-                reference: PlanRef::new(REMOTE_PLAN_REF).unwrap(),
-            }
-        };
-        let session_ref = SessionRef::from(SessionId::generate());
-        let plan = restored_plan(Some(&target), None, &SessionView::default(), &session_ref);
+        let target = stored_local_plan(&temp.path().join(PLAN_FILE));
+        let plan = restored_plan(Some(&target), None);
         assert_eq!(plan, None);
         assert_eq!(
             restored_mode(Some(StoredMode::Plan), None),
@@ -1701,37 +1656,6 @@ mod tests {
         // in, and that must not change the bill.
         let selected = Model::from_spec(SELECTED_SPEC).expect("a shipped model");
         assert_eq!(restored_cost(&mut restored, &selected), Some(RECORDED_COST));
-    }
-
-    #[test]
-    fn remote_history_keeps_logical_cwd_and_rejects_embedded_resume() {
-        let temp = TempDir::new().unwrap();
-        let storage = StateDir::from_path(temp.path().into());
-        let local = StoredWorkspaceBinding::local_from_cwd(".");
-        let remote: StoredWorkspaceBinding = serde_json::from_str(
-            &serde_json::to_string(&local)
-                .unwrap()
-                .replace("caudra:local:v1", "https://remote.example"),
-        )
-        .unwrap();
-        let mut session = caudra_agent::StoredSession::new_with_workspace(
-            "anthropic/test",
-            "nested/child",
-            remote.clone(),
-        );
-        session.save(&storage).unwrap();
-        let restored = load_history_from(&storage, session.id).unwrap();
-        assert_eq!(restored.cwd, Some(PathBuf::from("nested/child")));
-        assert!(
-            StoredWorkspaceBinding::validate_resume_identity(
-                restored.workspace_binding.as_ref(),
-                None
-            )
-            .is_err()
-        );
-        assert!(
-            StoredWorkspaceBinding::validate_resume_identity(Some(&local), Some(&remote)).is_err()
-        );
     }
 
     #[test]

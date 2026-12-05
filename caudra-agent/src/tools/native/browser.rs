@@ -26,7 +26,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use url::Url;
-use workcell_mcp_web::{
+use workcell_web::{
     MAX_PDF_RESPONSE_BYTES, PageRenderer, PdfExtractor, PrivateAllowlist, RenderError,
     RenderRequest, RenderedPage, extract_html_for_prompt, normalize_pdf_text,
     truncate_model_output,
@@ -1318,7 +1318,7 @@ mod tests {
     use serde_json::json;
     use tempfile::TempDir;
     use test_case::test_case;
-    use workcell_mcp_web::UrlPolicy;
+    use workcell_web::UrlPolicy;
 
     use caudra_browser::BrowserError;
     use caudra_browser::agent::NO_DOWNLOAD;

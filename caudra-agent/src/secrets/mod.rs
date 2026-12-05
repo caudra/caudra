@@ -27,8 +27,8 @@ use caudra_storage::{StateDir, StorageError};
 use thiserror::Error;
 use tracing::warn;
 use workcell_tool_contract::shell_env::{
-    BASE_ALLOWLIST, FORCED_VARIABLES, MAX_SET_VALUE_BYTES, is_server_variable,
-    is_shell_startup_variable, is_valid_variable_name,
+    BASE_ALLOWLIST, FORCED_VARIABLES, MAX_SET_VALUE_BYTES, is_shell_startup_variable,
+    is_valid_variable_name, is_workcell_variable,
 };
 
 use crate::mcp::elicitation::MASKED_ANSWER;
@@ -140,7 +140,7 @@ pub fn check_name(name: &str) -> Result<(), SecretError> {
         return Err(SecretError::InvalidName(name.to_owned()));
     }
     let reserved = is_shell_startup_variable(name)
-        || is_server_variable(name)
+        || is_workcell_variable(name)
         || BASE_ALLOWLIST
             .iter()
             .any(|allowed| allowed.eq_ignore_ascii_case(name))

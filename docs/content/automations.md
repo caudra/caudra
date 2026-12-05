@@ -58,9 +58,9 @@ Args are saved with the session. Resuming it arms each automation again with its
 | User | `~/.config/caudra/automations/<name>.ts` | trusted as written |
 | Bundled | shipped inside Caudra by a feature you turned on, such as [pstack](/docs/skills/#pstack) | trusted as shipped |
 
-Debug builds use `~/.config/caudra-debug/automations/` instead, following the platform directory rule in [Configuration](/docs/configuration/#directory-layout). A session on a remote workspace or a sandbox loads user and bundled scripts only, because its project lives on another machine.
+Debug builds use `~/.config/caudra-debug/automations/` instead, following the platform directory rule in [Configuration](/docs/configuration/#directory-layout).
 
-`automation.list()` reports the resolved `session_dir`, `project_dir`, and `user_dir`. Use these paths rather than guessing. A session script survives closing and reopening that session, and deleting the session removes it. When tools run remotely, `session_dir` is absent. The agent must report that session scripts are unavailable rather than write the script into another scope.
+`automation.list()` reports the resolved `session_dir`, `project_dir`, and `user_dir`. Use these paths rather than guessing. A session script survives closing and reopening that session, and deleting the session removes it.
 
 A script ends in `.ts` or `.js`, and its name without the extension must equal `meta.name`. It is a regular UTF-8 file of at most 64 KiB, and a symlink is refused. Caudra no longer runs `.rhai` files. The list shows one as invalid with a link to this page, so rewrite it as `<name>.ts`. A file that breaks a rule stays in the list as invalid, with the reason. Caudra reads the directories again whenever it lists the catalog, arms a script, or starts a session, so a fixed file shows up without a restart. When scopes hold the same name, session wins over project, then user, then bundled. The winner lists the scopes it hides, so a file with a bundled script's name replaces it.
 

@@ -44,7 +44,7 @@ workcell-tool-contract = { workspace = true }
 workcell-git = { workspace = true }
 workcell-js-runtime = { workspace = true }
 workcell-syntax-runtime = { workspace = true }
-workcell-mcp-web = { workspace = true }
+workcell-web = { workspace = true }
 grep-regex = { workspace = true }
 regex = { workspace = true, features = ["unicode-gencat", "unicode-bool", "unicode-script"] }
 globset = { workspace = true }

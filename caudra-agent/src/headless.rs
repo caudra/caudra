@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex as StdMutex, MutexGuard, OnceLock, PoisonError, Weak};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 use std::{io, mem};
 
 use arc_swap::{ArcSwap, ArcSwapOption};
@@ -33,7 +33,6 @@ use caudra_providers::{ModelInfo, ProviderEvent, StreamResponse};
 use caudra_storage::autopilot::{AutopilotEnd, StoredAutopilotDecision, StoredAutopilotEngagement};
 use caudra_storage::goal_log::GoalLogWrite;
 use caudra_storage::id::{ItemId, MessageId, OperationId, SessionId, SessionRef};
-use caudra_storage::local_documents::LocalDocumentStore;
 use caudra_storage::permission_state::PermissionRuleRecord;
 use caudra_storage::permission_state::mutation::{
     PermissionCommitReceipt, PermissionOwner, PermissionSnapshot, PreparedPermissionMutation,
@@ -41,21 +40,15 @@ use caudra_storage::permission_state::mutation::{
 use caudra_storage::prefs::SelectionPrefs;
 use caudra_storage::sessions::{
     MAX_TITLE_BYTES, PendingConversationRevert, PermissionMode, SessionDatabase, SessionError,
-    SessionLease, SessionMeta, StoredMode, StoredOpenRun, StoredPlanTarget, StoredSeenVersions,
-    StoredSubagent, StoredSubagentOutcome, normalize_title,
+    SessionLease, SessionMeta, StoredMode, StoredOpenRun, StoredSeenVersions, StoredSubagent,
+    StoredSubagentOutcome, normalize_title,
 };
 use caudra_storage::thinking::StoredThinking;
 use caudra_storage::usage_ledger::LedgerPurpose;
-use caudra_storage::workspace_binding::StoredWorkspaceBinding;
 use caudra_storage::{StateDir, StorageError, now_epoch};
-use caudra_workspace::{
-    CommandText, ExecRequest, LocalDocumentRef, OperationProgressKind, OperationState,
-    OperationStatus, WorkspaceError, WorkspaceSession,
-};
 use event_listener::Event;
 use flume::{Receiver, Sender};
 use run_loop::{spawn_prepared_session, unprompted_plan};
-use serde::Deserialize;
 use serde_json::Value;
 use tracing::{error, info, warn};
 
@@ -115,11 +108,9 @@ use crate::session::queue::{QueueReceiver, queue};
 use crate::session::restore_guard::{RestoreGuard, SiblingHold};
 use crate::session::scheduler::{DeliveryReport, DeliveryRetry, StopLatch};
 use crate::session::session_queue::{SessionQueue, drafted_input};
-use crate::session::sidecars::task_context;
 use crate::session::transition::{BoundarySwap, Swap};
 use crate::session::turn::{
-    ModelSlot, PromptSlotSource, SessionCwd, ToolSurface, TurnAssembler, TurnSession, TurnWiring,
-    tool_names,
+    ModelSlot, PromptSlotSource, ToolSurface, TurnAssembler, TurnSession, TurnWiring, tool_names,
 };
 use crate::session::work::drain_work;
 use crate::session::{
@@ -156,23 +147,8 @@ mod run_loop;
 #[cfg(test)]
 mod test_support;
 
-pub use handle::{InteractiveHandle, RemoteDirectories};
+pub use handle::InteractiveHandle;
 pub use params::{HeadlessParams, TabRuntime};
-
-const REMOTE_COMMAND_TIMEOUT: Duration = Duration::from_secs(300);
-
-const REMOTE_COMMAND_POLL_INTERVAL: Duration = Duration::from_millis(50);
-
-const REMOTE_COMMAND_PROGRESS_GAP: &str = "[remote progress gap]";
-
-const REMOTE_COMMAND_CANCELLED: &str = "Remote command cancelled";
-
-const REMOTE_COMMAND_FAILED: &str = "Remote command failed";
-
-const REMOTE_COMMAND_INDETERMINATE: &str =
-    "Remote command outcome is indeterminate; it will not be retried";
-
-const REMOTE_COMMAND_TRUNCATED: &str = "[truncated]";
 
 const SESSION_DATABASE_UNAVAILABLE: &str = "session database unavailable";
 
@@ -418,10 +394,9 @@ impl SessionStore {
         cwd: &str,
         model_spec: &str,
         lease: Arc<SessionLease>,
-        workspace_binding: Option<&StoredWorkspaceBinding>,
     ) -> Result<Self, caudra_storage::sessions::SessionError> {
         let dir = StateDir::resolve()?;
-        Self::open_in_with_lease(dir, session_id, cwd, model_spec, lease, workspace_binding)
+        Self::open_in_with_lease(dir, session_id, cwd, model_spec, lease)
     }
 
     #[cfg(test)]
@@ -432,7 +407,7 @@ impl SessionStore {
         model_spec: &str,
     ) -> Result<Self, caudra_storage::sessions::SessionError> {
         let lease = Arc::new(SessionLease::acquire(&dir, session_id)?);
-        Self::open_in_with_lease(dir, session_id, cwd, model_spec, lease, None)
+        Self::open_in_with_lease(dir, session_id, cwd, model_spec, lease)
     }
 
     fn open_in_with_lease(
@@ -441,18 +416,10 @@ impl SessionStore {
         cwd: &str,
         model_spec: &str,
         lease: Arc<SessionLease>,
-        workspace_binding: Option<&StoredWorkspaceBinding>,
     ) -> Result<Self, caudra_storage::sessions::SessionError> {
         lease.validate(&dir, session_id)?;
         match open_stored_session_with_cursor(session_id, &dir) {
-            Ok((mut session, cursor)) => {
-                StoredWorkspaceBinding::validate_resume(
-                    session.workspace_binding(),
-                    workspace_binding,
-                )?;
-                if let Some(binding) = workspace_binding.filter(|binding| !binding.is_local()) {
-                    session.replace_workspace_cursor(binding.clone())?;
-                }
+            Ok((session, cursor)) => {
                 let store = Self::from_session(dir, session, false, lease);
                 store.writer.adopt_cursor(cursor);
                 Ok(store)
@@ -460,10 +427,7 @@ impl SessionStore {
             Err(caudra_storage::sessions::SessionError::Storage(
                 caudra_storage::StorageError::NotFound(_),
             )) => {
-                let mut session = workspace_binding.map_or_else(
-                    || StoredSession::new(model_spec, cwd),
-                    |binding| StoredSession::new_with_workspace(model_spec, cwd, binding.clone()),
-                );
+                let mut session = StoredSession::new(model_spec, cwd);
                 session.id = session_id;
                 let mut store = Self::from_session(dir, session, true, lease);
                 store.save()?;
@@ -1247,7 +1211,7 @@ impl SessionStore {
     ) -> Result<SessionChanges, SessionError> {
         let previous = self.session.clone();
         self.session.set_cwd(cwd.to_string_lossy().into_owned());
-        let moved = SessionChanges::open(&mut self.session, None, stores, snapshots);
+        let moved = SessionChanges::open(&mut self.session, stores, snapshots);
         match self.record_kept().await {
             Ok(()) => Ok(moved),
             Err(error) => {
@@ -1284,13 +1248,13 @@ impl SessionStore {
     async fn revert(
         &mut self,
         changes: &mut SessionChanges,
-        files: FileScope<'_>,
+        config: &SnapshotsConfig,
         at: &HistoryAnchor,
         mode: RestoreMode,
         saving: Saving<'_>,
     ) -> Result<Reverted, RewindError> {
         let step = changes
-            .revert_session(&mut self.session, files.workspace, at, mode, files.config)
+            .revert_session(&mut self.session, at, mode, config)
             .await;
         self.finish_restore(step, saving).await
     }
@@ -1300,12 +1264,9 @@ impl SessionStore {
     async fn unrevert(
         &mut self,
         changes: &mut SessionChanges,
-        files: FileScope<'_>,
         saving: Saving<'_>,
     ) -> Result<Reverted, RewindError> {
-        let step = changes
-            .unrevert_session(&mut self.session, files.workspace)
-            .await;
+        let step = changes.unrevert_session(&mut self.session).await;
         self.finish_restore(step, saving).await
     }
 
@@ -1427,25 +1388,13 @@ impl SessionStore {
                 self.session.meta.push_unrecorded(gap.clone());
             }
             AgentEvent::ToolDone(done) => {
-                let local_plan_written = self
-                    .session
-                    .meta
-                    .plan_target
-                    .as_ref()
-                    .and_then(|target| match target {
-                        StoredPlanTarget::PlanRef { reference } => {
-                            Some(LocalDocumentRef::Plan(reference.clone()))
-                        }
-                        StoredPlanTarget::LocalPath { .. } => None,
-                    })
-                    .is_some_and(|reference| done.wrote_document(&reference));
-                let local_path_written = self
+                let plan_written = self
                     .session
                     .meta
                     .plan_path
                     .as_deref()
                     .is_some_and(|path| done.wrote_to(Path::new(path)));
-                self.session.meta.plan_written |= local_plan_written || local_path_written;
+                self.session.meta.plan_written |= plan_written;
                 self.session
                     .insert_tool_output(done.id.clone(), done.output.clone());
                 let mut subagents = self.session.subagents().to_vec();
@@ -1620,334 +1569,12 @@ async fn store_run(
     Ok(())
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RemoteEnvironment {
-    pub cwd: String,
-    pub platform: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RemoteCommandOutput {
-    pub output: String,
-    pub is_error: bool,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct RemoteCommandResult {
-    exit_code: Option<i32>,
-    signal: Option<i32>,
-    timed_out: bool,
-    output_limit_exceeded: bool,
-    stdout: String,
-    stderr: String,
-}
-
-struct BoundedRemoteOutput {
-    text: String,
-    max_lines: usize,
-    max_bytes: usize,
-    lines: usize,
-    ends_with_newline: bool,
-    truncated: bool,
-}
-
-impl BoundedRemoteOutput {
-    fn new(max_lines: usize, max_bytes: usize) -> Self {
-        Self {
-            text: String::new(),
-            max_lines: max_lines.max(1),
-            max_bytes: max_bytes.max(1),
-            lines: 0,
-            ends_with_newline: false,
-            truncated: false,
-        }
-    }
-
-    fn push(&mut self, text: &str) {
-        if self.truncated {
-            return;
-        }
-        for character in text.chars() {
-            let starts_line = self.text.is_empty() || self.ends_with_newline;
-            if self.text.len().saturating_add(character.len_utf8()) > self.max_bytes
-                || self.lines + usize::from(starts_line) > self.max_lines
-            {
-                self.truncated = true;
-                return;
-            }
-            self.text.push(character);
-            if starts_line {
-                self.lines += 1;
-            }
-            self.ends_with_newline = character == '\n';
-        }
-    }
-
-    fn finish(mut self) -> String {
-        if self.truncated {
-            self.marker(REMOTE_COMMAND_TRUNCATED);
-        }
-        self.text
-    }
-
-    fn marker(&mut self, marker: &str) {
-        let separator = usize::from(!self.text.is_empty() && !self.text.ends_with('\n'));
-        while self
-            .text
-            .len()
-            .saturating_add(separator)
-            .saturating_add(marker.len())
-            > self.max_bytes
-            || remote_output_line_count(&self.text)
-                .saturating_add(separator)
-                .saturating_add(1)
-                > self.max_lines
-        {
-            if self.text.pop().is_none() {
-                break;
-            }
-        }
-        if !self.text.is_empty() && !self.text.ends_with('\n') {
-            self.text.push('\n');
-        }
-        let remaining = self.max_bytes.saturating_sub(self.text.len());
-        self.text.extend(marker.chars().take(remaining));
-        self.truncated = false;
-    }
-}
-
-fn remote_output_line_count(text: &str) -> usize {
-    if text.is_empty() {
-        return 0;
-    }
-    text.bytes().filter(|byte| *byte == b'\n').count() + usize::from(!text.ends_with('\n'))
-}
-
 pub fn direct_shell_command(prompt: &str) -> Option<&str> {
     let command = prompt
         .strip_prefix("!!")
         .or_else(|| prompt.strip_prefix('!'))?
         .trim();
     (!command.is_empty()).then_some(command)
-}
-
-pub async fn execute_remote_command(
-    workspace: &WorkspaceSession,
-    command: &str,
-    cancel: &CancelToken,
-    max_output_lines: usize,
-    max_output_bytes: usize,
-    mut progress: impl FnMut(&str),
-) -> RemoteCommandOutput {
-    let result = run_remote_command(
-        workspace,
-        command,
-        cancel,
-        max_output_lines,
-        max_output_bytes,
-        &mut progress,
-    )
-    .await;
-    match result {
-        Ok(output) => RemoteCommandOutput {
-            output,
-            is_error: false,
-        },
-        Err(output) => RemoteCommandOutput {
-            output,
-            is_error: true,
-        },
-    }
-}
-
-async fn run_remote_command(
-    workspace: &WorkspaceSession,
-    command: &str,
-    cancel: &CancelToken,
-    max_output_lines: usize,
-    max_output_bytes: usize,
-    progress: &mut impl FnMut(&str),
-) -> Result<String, String> {
-    if cancel.is_cancelled() {
-        return Err(REMOTE_COMMAND_CANCELLED.into());
-    }
-    let service = workspace
-        .workspace()
-        .services()
-        .exec
-        .as_ref()
-        .ok_or_else(|| "Remote command execution is unavailable".to_owned())?;
-    let request = ExecRequest {
-        command: CommandText::new(command).map_err(|error| error.to_string())?,
-        timeout_ms: Some(REMOTE_COMMAND_TIMEOUT.as_millis() as u64),
-    };
-    let mut status = service
-        .execute(workspace.binding(), workspace.cursor(), &request)
-        .await
-        .map_err(remote_command_error)?;
-    let mut output = BoundedRemoteOutput::new(max_output_lines, max_output_bytes);
-    let mut next_sequence = None;
-    let mut reported_gap = false;
-    let mut cancelling = cancel.is_cancelled();
-
-    loop {
-        append_remote_command_progress(&status, &mut output, &mut next_sequence, &mut reported_gap);
-        if !output.text.is_empty() {
-            progress(&output.text);
-        }
-        match &status.state {
-            OperationState::Completed { result, .. } => {
-                let terminal = remote_command_terminal(result, output)?;
-                progress(&terminal);
-                return Ok(terminal);
-            }
-            OperationState::Failed { .. } => {
-                output.marker(REMOTE_COMMAND_FAILED);
-                return Err(output.finish());
-            }
-            OperationState::Cancelled {
-                side_effects_possible,
-            } => {
-                output.marker(if *side_effects_possible {
-                    REMOTE_COMMAND_INDETERMINATE
-                } else {
-                    REMOTE_COMMAND_CANCELLED
-                });
-                return Err(output.finish());
-            }
-            OperationState::Indeterminate { .. }
-            | OperationState::Forgotten
-            | OperationState::NeverSeen => {
-                output.marker(REMOTE_COMMAND_INDETERMINATE);
-                return Err(output.finish());
-            }
-            OperationState::Prepared => {
-                output.marker("Remote command did not start");
-                return Err(output.finish());
-            }
-            OperationState::Running => {}
-        }
-
-        if cancelling {
-            let _ = service
-                .cancel(workspace.binding(), workspace.cursor(), &status.handle)
-                .await;
-            status = service
-                .status(workspace.binding(), workspace.cursor(), &status.handle)
-                .await
-                .map_err(remote_command_error)?;
-            smol::Timer::after(REMOTE_COMMAND_POLL_INTERVAL).await;
-            continue;
-        }
-        match cancel
-            .race(async {
-                smol::Timer::after(REMOTE_COMMAND_POLL_INTERVAL).await;
-                service
-                    .status(workspace.binding(), workspace.cursor(), &status.handle)
-                    .await
-            })
-            .await
-        {
-            Ok(result) => status = result.map_err(remote_command_error)?,
-            Err(_) => cancelling = true,
-        }
-    }
-}
-
-fn append_remote_command_progress(
-    status: &OperationStatus<Value>,
-    output: &mut BoundedRemoteOutput,
-    next_sequence: &mut Option<u64>,
-    reported_gap: &mut bool,
-) {
-    let first = status.progress_metadata.first_retained_sequence;
-    let gap = status.progress_metadata.gap_before_first
-        || next_sequence
-            .zip(first)
-            .is_some_and(|(expected, actual)| actual > expected);
-    if gap && !*reported_gap {
-        output.push(REMOTE_COMMAND_PROGRESS_GAP);
-        output.push("\n");
-        *reported_gap = true;
-    }
-    if next_sequence.is_none() {
-        *next_sequence = first;
-    }
-    for item in &status.progress {
-        if next_sequence.is_some_and(|expected| item.sequence < expected) {
-            continue;
-        }
-        if next_sequence.is_some_and(|expected| item.sequence > expected) && !*reported_gap {
-            output.push(REMOTE_COMMAND_PROGRESS_GAP);
-            output.push("\n");
-            *reported_gap = true;
-        }
-        *next_sequence = Some(item.sequence.saturating_add(1));
-        match &item.kind {
-            OperationProgressKind::Stdout | OperationProgressKind::Stderr => {
-                output.push(&item.chunk)
-            }
-            OperationProgressKind::Started
-            | OperationProgressKind::Exited
-            | OperationProgressKind::Unknown(_)
-                if !item.chunk.is_empty() =>
-            {
-                output.push("[");
-                output.push(&item.chunk);
-                output.push("]\n");
-            }
-            OperationProgressKind::Started
-            | OperationProgressKind::Exited
-            | OperationProgressKind::Unknown(_) => {}
-        }
-    }
-}
-
-fn remote_command_terminal(
-    value: &Value,
-    mut output: BoundedRemoteOutput,
-) -> Result<String, String> {
-    let result: RemoteCommandResult = serde_json::from_value(value.clone())
-        .map_err(|_| "Remote command returned an invalid result".to_owned())?;
-    if output.text.is_empty() {
-        output.push(&result.stdout);
-        output.push(&result.stderr);
-    }
-    let mut statuses = Vec::new();
-    if result.timed_out {
-        statuses.push("timed out".to_owned());
-    }
-    if result.output_limit_exceeded {
-        statuses.push("output limit exceeded".to_owned());
-    }
-    if let Some(code) = result.exit_code {
-        statuses.push(format!("exit code {code}"));
-    } else if let Some(signal) = result.signal {
-        statuses.push(format!("signal {signal}"));
-    } else if statuses.is_empty() {
-        statuses.push("exit unknown".to_owned());
-    }
-    output.push("\n[shell status: ");
-    output.push(&statuses.join("; "));
-    output.push("]");
-    let output = output.finish();
-    if result.exit_code == Some(0) && !result.timed_out && !result.output_limit_exceeded {
-        Ok(output)
-    } else {
-        Err(output)
-    }
-}
-
-fn remote_command_error(error: WorkspaceError) -> String {
-    match error {
-        WorkspaceError::PolicyDenied | WorkspaceError::PermissionDenied => {
-            "Remote command was denied by policy".into()
-        }
-        WorkspaceError::Cancelled => REMOTE_COMMAND_CANCELLED.into(),
-        WorkspaceError::IndeterminateOutcome => REMOTE_COMMAND_INDETERMINATE.into(),
-        _ => "Remote command execution failed".into(),
-    }
 }
 
 pub struct HeadlessHandle {
@@ -1959,21 +1586,13 @@ pub struct HeadlessHandle {
     pub task: smol::Task<()>,
 }
 
-fn session_vars(
-    working_dir: &Path,
-    remote_environment: Option<&RemoteEnvironment>,
-) -> template::Vars {
-    match remote_environment {
-        Some(environment) => template::env_vars()
-            .set("{cwd}", environment.cwd.clone())
-            .set("{platform}", environment.platform.clone()),
-        None => template::env_vars()
-            .set("{cwd}", working_dir.to_string_lossy().into_owned())
-            .set(
-                crate::prompt::CHECKOUT_SLOT,
-                template::checkout_section(working_dir),
-            ),
-    }
+fn session_vars(working_dir: &Path) -> template::Vars {
+    template::env_vars()
+        .set("{cwd}", working_dir.to_string_lossy().into_owned())
+        .set(
+            crate::prompt::CHECKOUT_SLOT,
+            template::checkout_section(working_dir),
+        )
 }
 
 pub fn spawn(mut params: HeadlessParams) -> Result<HeadlessHandle, InteractiveStartError> {
@@ -2004,7 +1623,7 @@ pub fn spawn(mut params: HeadlessParams) -> Result<HeadlessHandle, InteractiveSt
     }
     let working_dir = params.initial_wd.to_string_lossy().into_owned();
     let mode = AgentMode::Build;
-    let vars = session_vars(&params.initial_wd, params.remote_environment.as_ref());
+    let vars = session_vars(&params.initial_wd);
     let tool_names = {
         let bindings = params.prompt_profiles.bind_for_tasks(
             &params.model,
@@ -2038,11 +1657,8 @@ pub fn spawn(mut params: HeadlessParams) -> Result<HeadlessHandle, InteractiveSt
 
     let session_id = SessionId::generate();
     let hooks = params.session_hooks.take().map(|hooks| {
-        let dir = params
-            .workspace_session
-            .is_none()
-            .then(|| params.initial_wd.clone());
-        HookRelay::new(hooks, session_id, move || dir.clone())
+        let dir = params.initial_wd.clone();
+        HookRelay::new(hooks, session_id, move || Some(dir.clone()))
     });
     let mut store = open_print_store(&params, state_dir, session_id, &working_dir)?;
     let secrets = SecretVaults::for_session(&store.dir, session_id);
@@ -2100,24 +1716,9 @@ pub fn spawn(mut params: HeadlessParams) -> Result<HeadlessHandle, InteractiveSt
                     let _ = event_tx.send(AgentEvent::Autopilot(caveat));
                 });
             }
-            if let Err(error) = permissions.replace_remote_permission_asset(
-                params
-                    .remote_project_context
-                    .as_ref()
-                    .and_then(|context| context.permissions()),
-            ) {
-                let _ = error_tx.send(AgentEvent::Error {
-                    message: format!("Remote permission policy unavailable: {error}"),
-                });
-                return;
-            }
-            let changes = SessionChanges::open(
-                &mut store.session,
-                params.workspace_session.as_ref(),
-                &params.change_stores,
-                &params.snapshots,
-            )
-            .recorder;
+            let changes =
+                SessionChanges::open(&mut store.session, &params.change_stores, &params.snapshots)
+                    .recorder;
             let peer_session = peer_host.as_ref().and_then(|host| {
                 match host.register_with_controls(
                     PeerDescriptor {
@@ -2165,10 +1766,6 @@ pub fn spawn(mut params: HeadlessParams) -> Result<HeadlessHandle, InteractiveSt
                 session_id: Some(session_ref_clone.clone()),
                 secrets: Some(secrets),
                 cache_key: Some(CacheKey::session(&session_ref_clone)),
-                workspace_session: params.workspace_session.clone(),
-                remote_project_context: params.remote_project_context.clone(),
-                host_cwd: params.host_cwd.clone(),
-                local_documents: params.local_documents.clone(),
                 task_environment: vars.clone(),
                 root_tool_use_id: None,
                 mailbox: Some(mailbox.clone()),
@@ -2194,18 +1791,11 @@ pub fn spawn(mut params: HeadlessParams) -> Result<HeadlessHandle, InteractiveSt
                 jobs: None,
                 task_id: None,
             };
-            let mentions = if params.remote_environment.is_some() {
-                mentions::scan_remote(&params.prompt)
-                    .into_iter()
-                    .map(|(_, mention)| mention)
-                    .collect()
-            } else {
-                let root = params.initial_wd.clone();
-                mentions::scan(&params.prompt, |path| root.join(path).exists())
-                    .into_iter()
-                    .map(|(_, mention)| mention)
-                    .collect()
-            };
+            let root = params.initial_wd.clone();
+            let mentions = mentions::scan(&params.prompt, |path| root.join(path).exists())
+                .into_iter()
+                .map(|(_, mention)| mention)
+                .collect();
             // Every well-formed hash is admitted here rather than checked
             // against a log window. A headless prompt is scanned once and named
             // a revision on purpose, so an unknown one is worth an error note;
@@ -2240,7 +1830,6 @@ pub fn spawn(mut params: HeadlessParams) -> Result<HeadlessHandle, InteractiveSt
             }));
             let mut assembler = TurnAssembler::new(TurnSession {
                 base,
-                cwd: SessionCwd::Pinned,
                 profile: params.system_prompt_profile.clone(),
                 mcp,
                 elicitors: None,
@@ -2395,18 +1984,6 @@ fn open_print_store(
 ) -> Result<SessionStore, InteractiveStartError> {
     let unavailable =
         |error: String| InteractiveStartError(format!("{PERSIST_UNAVAILABLE}: {error}"));
-    let workspace_binding = params
-        .workspace_session
-        .as_ref()
-        .map(|workspace| {
-            StoredWorkspaceBinding::new_with_cursor(
-                workspace.binding().clone(),
-                workspace.cursor().clone(),
-                None,
-            )
-        })
-        .transpose()
-        .map_err(|error| unavailable(error.to_string()))?;
     let lease = SessionLease::acquire(&state_dir, session_id)
         .map_err(|error| unavailable(error.to_string()))?;
     let mut store = SessionStore::open_in_with_lease(
@@ -2415,7 +1992,6 @@ fn open_print_store(
         working_dir,
         &params.model.spec(),
         Arc::new(lease),
-        workspace_binding.as_ref(),
     )
     .map_err(|error| unavailable(error.to_string()))?;
     store.set_system_prompt_profile(
@@ -2477,14 +2053,6 @@ pub struct InteractiveParams {
     /// How the front end asks the user what an MCP server wants to know.
     /// `None` declines every such request, for a front end that cannot ask.
     pub mcp_elicitors: Option<Arc<dyn ElicitorFactory>>,
-    pub workspace_binding: Option<StoredWorkspaceBinding>,
-    pub remote_environment: Option<RemoteEnvironment>,
-    pub workspace_session: Option<WorkspaceSession>,
-    pub remote_project_context: Option<Arc<crate::remote_project_context::RemoteProjectContext>>,
-    /// The directory Caudra itself runs in. Set only in a sandbox session,
-    /// where `{cwd}` names a path inside the VM and this one does not.
-    pub host_cwd: Option<PathBuf>,
-    pub local_documents: Option<Arc<LocalDocumentStore>>,
     /// `Some` serves the session's automations while `experimental.automations` is on.
     pub automations: Option<AutomationParams>,
     /// `Some` gives the session an autopilot.
@@ -3492,7 +3060,6 @@ struct SessionChoices {
     models: ModelChoice,
     selected: Arc<StdMutex<Selected>>,
     cwd: PathBuf,
-    documents: Option<Arc<LocalDocumentStore>>,
     /// What the user chose across sessions: the model per mode and the level per model.
     prefs: Arc<SelectionPrefs>,
 }
@@ -3521,7 +3088,6 @@ impl SessionChoices {
                 model: model.clone(),
             })),
             cwd: params.initial_wd.clone(),
-            documents: params.local_documents.clone(),
             prefs: SelectionPrefs::shared(state_dir),
         }
     }
@@ -3951,7 +3517,7 @@ fn record_plan(meta: &SessionMeta) -> Option<PlanTarget> {
 fn stored_mode(mode: &AgentMode) -> Option<StoredMode> {
     match mode {
         AgentMode::Build => Some(StoredMode::Build),
-        AgentMode::Plan(_) | AgentMode::RemotePlan(_) => Some(StoredMode::Plan),
+        AgentMode::Plan(_) => Some(StoredMode::Plan),
         AgentMode::ReadOnly => None,
     }
 }
@@ -3994,9 +3560,6 @@ fn agent_mode(mode: StoredMode, plan: Option<&PlanTarget>) -> Option<AgentMode> 
     match (mode, plan) {
         (StoredMode::Build, _) => Some(AgentMode::Build),
         (StoredMode::Plan, Some(PlanTarget::Local(path))) => Some(AgentMode::Plan(path.clone())),
-        (StoredMode::Plan, Some(PlanTarget::Remote(reference))) => {
-            Some(AgentMode::RemotePlan(reference.clone()))
-        }
         (StoredMode::Plan, None) => None,
     }
 }
@@ -4116,8 +3679,8 @@ struct RestartSelection {
 }
 
 impl RestartSelection {
-    /// `host`'s context with a remote workspace's read afresh, planning in the plan its mode
-    /// plans in, else the one the session names now.
+    /// `host`'s context, planning in the plan its mode plans in, else the one the session
+    /// names now.
     async fn context(
         &self,
         host: &TaskHostContext,
@@ -4125,7 +3688,7 @@ impl RestartSelection {
         events: EventSender,
         call_id: &str,
     ) -> Result<ToolContext, String> {
-        let mut ctx = task_context(host, cancel, events, call_id).await?;
+        let mut ctx = host.tool_context(cancel, events, call_id).await?;
         ctx.plan = match (ctx.mode.plan_target(), self.store.upgrade()) {
             (Some(plan), _) => Some(plan),
             (None, Some(store)) => unprompted_plan(&self.route, &store).await,
@@ -4558,7 +4121,6 @@ struct AutomationLaunch {
     features: FeatureFlags,
     /// The session's profile, whose automations every start arms.
     profile: Option<Arc<SystemPromptProfile>>,
-    remote: bool,
 }
 
 impl AutomationLaunch {
@@ -4567,11 +4129,6 @@ impl AutomationLaunch {
             params: automation,
             features: params.config.features,
             profile: params.system_prompt_profile.clone(),
-            remote: params.workspace_session.is_some()
-                || params
-                    .workspace_binding
-                    .as_ref()
-                    .is_some_and(|binding| binding.sandbox_record().is_some()),
         }
     }
 
@@ -4607,7 +4164,6 @@ impl PendingAutomations {
             params: automation,
             features,
             profile,
-            remote,
         } = launch;
         let session_id = store.session.id;
         let mode = routed_mode(mode_route, automation.mode);
@@ -4627,7 +4183,6 @@ impl PendingAutomations {
             cwd,
             user_config_dir: automation.user_config_dir,
             bundled: None,
-            remote,
             features,
             frontend: automation.frontend,
             config: automation.config,
@@ -4663,12 +4218,6 @@ impl PendingAutomations {
             autopilot,
         })
     }
-}
-
-struct RemoteWorkspaceState {
-    session: WorkspaceSession,
-    binding: StoredWorkspaceBinding,
-    cwd: String,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -4942,13 +4491,6 @@ enum RevertAction {
     Unrevert,
 }
 
-/// Where a session's file reverts run: its remote workspace, if it has one,
-/// under the session's recording settings.
-struct FileScope<'a> {
-    workspace: Option<&'a WorkspaceSession>,
-    config: &'a SnapshotsConfig,
-}
-
 /// What a restored conversation is saved under: the session's model and
 /// the permissions its record keeps.
 struct Saving<'a> {
@@ -5035,8 +4577,6 @@ struct ForkRequest {
     running: Option<BeforePrompt>,
     /// The mode the session's next prompted run starts in.
     mode: Option<Arc<AgentMode>>,
-    /// Where the session's remote plan lives.
-    documents: Option<(Arc<LocalDocumentStore>, WorkspaceSession)>,
     keeps_item_ids: bool,
 }
 
@@ -5059,7 +4599,6 @@ fn fork_session(
         permission_mode,
         running,
         mode,
-        documents,
         keeps_item_ids,
     } = request;
     let drafted = |text, images| Some(ForkDraft { text, images });
@@ -5101,7 +4640,7 @@ fn fork_session(
         }
     };
     let (plan, warning) = match stored_plan_copy(source, mode.as_deref()) {
-        Some(copy) => match copy_plan(dir, source, fork.id(), copy, documents) {
+        Some(copy) => match copy_plan(dir, source, copy) {
             Ok(plan) => (Some(plan), None),
             Err(error) => (None, Some(format!("{PLAN_COPY_FAILED}: {error}"))),
         },
@@ -5189,16 +4728,6 @@ fn session_permissions(
     }
     permissions.set_decisions(decisions.map(|service| service.for_session(store.session.id)));
     permissions.set_autopilot(autopilot.cloned());
-    permissions
-        .replace_remote_permission_asset(
-            params
-                .remote_project_context
-                .as_ref()
-                .and_then(|context| context.permissions()),
-        )
-        .map_err(|error| {
-            InteractiveStartError(format!("Remote permission policy unavailable: {error}"))
-        })?;
     permissions.load_structured_conversation_rules(std::mem::take(
         &mut params.structured_permission_rules,
     ));
@@ -5253,16 +4782,14 @@ pub fn messaging_host(features: FeatureFlags) -> Option<Arc<PeerHost>> {
         .map(Arc::new)
 }
 
-/// Whether the session takes part in agent messaging: the experiment is on, the
-/// process messages, and the session works here, as only a local main run reaches its peers.
+/// Whether the session takes part in agent messaging: the experiment is on and the
+/// process messages.
 fn messaging_eligible(params: &InteractiveParams) -> bool {
     params.config.features.enabled(Feature::AgentMessaging)
         && params
             .peer_host
             .as_ref()
             .is_some_and(|host| host.messaging())
-        && params.workspace_session.is_none()
-        && params.host_cwd.is_none()
 }
 
 pub async fn prepare_interactive(
@@ -5284,11 +4811,6 @@ pub async fn prepare_interactive(
             .excluded_tools
             .extend_from_slice(crate::tools::native::peers::TOOL_NAMES);
     }
-    if params.remote_environment.is_some() != params.workspace_session.is_some() {
-        return Err(InteractiveStartError(
-            "remote workspace and environment must be supplied together".into(),
-        ));
-    }
     let items = std::mem::take(&mut params.initial_history);
     let (model, provider) = match &params.tab.model {
         Some(slot) => {
@@ -5309,60 +4831,12 @@ pub async fn prepare_interactive(
     let session_id = params.session_id.id();
     let mut store = if let Some(handed) = params.prepared_session.take() {
         prepared_store(&params, handed)?
-    } else if let Some(workspace) = params.workspace_session.clone() {
-        let dir = StateDir::resolve().map_err(|error| InteractiveStartError(error.to_string()))?;
-        params
-            .session_lease
-            .validate(&dir, session_id)
-            .map_err(|error| InteractiveStartError(error.to_string()))?;
-        let (mut session, cursor) = match crate::load_stored_session_with_cursor(session_id, &dir) {
-            Ok((session, cursor)) => (session, Some(cursor)),
-            Err(caudra_storage::sessions::SessionError::Storage(
-                caudra_storage::StorageError::NotFound(_),
-            )) => {
-                let binding = params.workspace_binding.clone().ok_or_else(|| {
-                    InteractiveStartError("remote workspace binding missing".into())
-                })?;
-                let mut session =
-                    StoredSession::new_with_workspace(&model.spec(), &working_dir, binding);
-                session.id = session_id;
-                (session, None)
-            }
-            Err(error) => return Err(InteractiveStartError(error.to_string())),
-        };
-        StoredWorkspaceBinding::validate_resume_identity(
-            session.workspace_binding(),
-            params.workspace_binding.as_ref(),
-        )
-        .map_err(|error| InteractiveStartError(error.to_string()))?;
-        let workspace = crate::resume_workspace_session(&mut session, &workspace)
-            .await
-            .map_err(InteractiveStartError)?;
-        params.initial_wd = session.cwd.clone().into();
-        if let Some(environment) = &mut params.remote_environment {
-            environment.cwd = session.cwd.clone();
-        }
-        params.remote_project_context = Some(
-            crate::remote_project_context::load_remote_project_context(&workspace)
-                .await
-                .map_err(|error| InteractiveStartError(error.to_string()))?,
-        );
-        params.workspace_session = Some(workspace);
-        params.workspace_binding = session.workspace_binding().cloned();
-        let created = session.persisted_write_version().is_none();
-        let store =
-            SessionStore::from_session(dir, session, created, Arc::clone(&params.session_lease));
-        if let Some(cursor) = cursor {
-            store.writer.adopt_cursor(cursor);
-        }
-        store
     } else {
         SessionStore::open(
             session_id,
             &working_dir,
             &model.spec(),
             Arc::clone(&params.session_lease),
-            params.workspace_binding.as_ref(),
         )
         .map_err(|error| InteractiveStartError(format!("{PERSIST_UNAVAILABLE}: {error}")))?
     };
@@ -5373,19 +4847,10 @@ pub async fn prepare_interactive(
             InteractiveStartError(format!("Session changed before startup: {error}"))
         })?;
     store.set_system_prompt_profile(params.system_prompt_profile_name.as_deref());
-    let changes = SessionChanges::open(
-        &mut store.session,
-        params.workspace_session.as_ref(),
-        &params.change_stores,
-        &params.snapshots,
-    );
+    let changes =
+        SessionChanges::open(&mut store.session, &params.change_stores, &params.snapshots);
     let reconciled = changes
-        .reconcile(
-            &mut store.session,
-            params.workspace_session.as_ref(),
-            changes.first,
-            &params.snapshots,
-        )
+        .reconcile(&mut store.session, changes.first, &params.snapshots)
         .await;
     for notice in &reconciled.notices {
         warn!(%session_id, notice, "file revert reconciled at start");
@@ -5799,6 +5264,8 @@ pub async fn spawn_interactive(
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
     use crate::ToolOutput;
     use crate::session::control::QueueControl;
@@ -5822,7 +5289,7 @@ mod tests {
     use caudra_storage::sessions::{RecordCoverage, generate_title};
     use caudra_storage::tool_outputs::ToolOutputStore;
     use caudra_storage::usage_ledger::UsageLedger;
-    use caudra_workspace::{PlanRef, UNREVEALED_ROOT, WorkspaceChangeService};
+    use caudra_workspace::WorkspaceChangeService;
     use futures_lite::future;
     use tempfile::TempDir;
     use test_case::test_case;
@@ -5850,7 +5317,6 @@ mod tests {
     };
     use crate::permissions::{PermissionAnswer, PermissionLifetime, PermissionRequest};
     use crate::prompt::ResolvedSlots;
-    use crate::remote_project_context::tests::AssetService;
     use crate::restart::{RestoredInterruption, RestoredWork, StopCause};
 
     use crate::code::output::{
@@ -5890,6 +5356,8 @@ mod tests {
         "a stored run must hold the spend of every request it made, and its end";
 
     const FLUSH_LET_GO: &str = "a flush no forwarder can answer must return";
+
+    const COVERED_STORE: &str = "covered-store";
 
     const QUEUED_PROMPT: &str = "queued while a controller held it";
 
@@ -5951,11 +5419,6 @@ mod tests {
             model_policy: Arc::new(ModelPolicy::default()),
             plugin_rules: Arc::default(),
             goal: GoalHandle::default(),
-            remote_environment: None,
-            workspace_session: None,
-            remote_project_context: None,
-            host_cwd: None,
-            local_documents: None,
             autopilot: None,
             peer_host: None,
         };
@@ -5990,14 +5453,13 @@ mod tests {
             ],
         );
         let vars = template::Vars::new().set("{cwd}", worktree.to_string_lossy().into_owned());
-        let vars = refreshed_environment(&vars, template::env_vars(), SessionCwd::Pinned, false);
+        let vars = refreshed_environment(&vars, template::env_vars());
         assert!(
             vars.apply(crate::prompt::CHECKOUT_SLOT)
                 .contains(FIRST_BRANCH)
         );
         git(&worktree, &["checkout", "--quiet", "-b", SECOND_BRANCH]);
-        let refreshed =
-            refreshed_environment(&vars, template::env_vars(), SessionCwd::Pinned, false);
+        let refreshed = refreshed_environment(&vars, template::env_vars());
         assert!(
             refreshed
                 .apply(crate::prompt::CHECKOUT_SLOT)
@@ -6011,11 +5473,9 @@ mod tests {
         assert_eq!(refreshed.apply("{cwd}"), worktree.to_string_lossy());
     }
 
-    #[test_case(true, false, Some(UNREVEALED_ROOT) ; "a_remote_run_records_on_its_host")]
-    #[test_case(false, true, Some(CWD) ; "a_local_run_records_in_its_directory")]
-    #[test_case(false, false, None ; "a_local_run_without_a_store_records_nothing")]
-    fn a_run_records_where_its_session_lives(remote: bool, store: bool, root: Option<&str>) {
-        let (workspace, _) = AssetService::permission_fixture();
+    #[test_case(true, Some(CWD) ; "a_local_run_records_in_its_directory")]
+    #[test_case(false, None ; "a_local_run_without_a_store_records_nothing")]
+    fn a_run_records_where_its_session_lives(store: bool, root: Option<&str>) {
         let factory: ChangeServiceFactory = Arc::new(|_: &Path| {
             Some(Arc::new(FakeChanges::default()) as Arc<dyn WorkspaceChangeService>)
         });
@@ -6023,7 +5483,6 @@ mod tests {
 
         let changes = SessionChanges::open(
             &mut session,
-            remote.then_some(&workspace),
             &ChangeStores::new(store.then_some(factory)),
             &SnapshotsConfig::default(),
         );
@@ -6034,37 +5493,23 @@ mod tests {
         );
     }
 
-    #[test_case(true ; "a_remote_run_keeps_what_its_host_covers")]
-    #[test_case(false ; "a_local_run_without_a_store_covers_nothing")]
-    fn a_run_covers_only_what_it_records(remote: bool) {
-        let (workspace, _) = AssetService::permission_fixture();
-        let binding = if remote {
-            StoredWorkspaceBinding::new_with_cursor(
-                workspace.binding().clone(),
-                workspace.cursor().clone(),
-                None,
-            )
-            .unwrap()
-        } else {
-            StoredWorkspaceBinding::local_from_cwd(CWD)
-        };
-        let coverage = Some(RecordCoverage {
-            store: binding.change_store_key(),
-            since: None,
-        });
-        let mut session = StoredSession::new_with_workspace(MODEL_SPEC, CWD, binding);
+    #[test]
+    fn a_local_run_without_a_store_covers_nothing() {
+        let mut session = StoredSession::new(MODEL_SPEC, CWD);
         session
             .replace_messages(History::new(vec![Message::user(CHANGE_PROMPT.into())]).into_items());
-        session.meta.record_coverage = coverage.clone();
+        session.meta.record_coverage = Some(RecordCoverage {
+            store: COVERED_STORE.to_owned(),
+            since: None,
+        });
 
         SessionChanges::open(
             &mut session,
-            remote.then_some(&workspace),
             &ChangeStores::default(),
             &SnapshotsConfig::default(),
         );
 
-        assert_eq!(session.meta.record_coverage, coverage.filter(|_| remote));
+        assert_eq!(session.meta.record_coverage, None);
     }
 
     #[test_case(AutoRestriction::None, false; "passive_config")]
@@ -6130,28 +5575,6 @@ mod tests {
         expected: Option<&str>,
     ) {
         assert_eq!(direct_shell_command(prompt), expected);
-    }
-
-    #[test]
-    fn remote_command_terminal_reports_nonzero_exit_without_duplicate_streams() {
-        let mut output = BoundedRemoteOutput::new(20, 1024);
-        output.push("streamed\n");
-        let result = remote_command_terminal(
-            &serde_json::json!({
-                "exitCode": 7,
-                "signal": null,
-                "timedOut": false,
-                "outputLimitExceeded": false,
-                "stdout": "duplicate stdout",
-                "stderr": "duplicate stderr"
-            }),
-            output,
-        )
-        .expect_err("nonzero exit must fail");
-
-        assert!(result.contains("streamed"));
-        assert!(result.contains("exit code 7"));
-        assert!(!result.contains("duplicate"));
     }
 
     #[test]
@@ -6583,39 +6006,6 @@ mod tests {
         drop(store);
 
         store_in(&tmp).todos()
-    }
-
-    #[test_case(true, false)]
-    #[test_case(false, true)]
-    fn session_store_resume_rejects_cross_authority(stored_remote: bool, expected_remote: bool) {
-        let tmp = TempDir::new().unwrap();
-        let dir = StateDir::from_path(tmp.path().to_path_buf());
-        let local = StoredWorkspaceBinding::local_from_cwd(CWD);
-        let remote: StoredWorkspaceBinding = serde_json::from_str(
-            &serde_json::to_string(&local)
-                .unwrap()
-                .replace("caudra:local:v1", "https://remote.example"),
-        )
-        .unwrap();
-        let mut session = StoredSession::new_with_workspace(
-            MODEL_SPEC,
-            ".",
-            if stored_remote { remote.clone() } else { local },
-        );
-        session.save(&dir).unwrap();
-        let lease = Arc::new(SessionLease::acquire(&dir, session.id).unwrap());
-        let result = SessionStore::open_in_with_lease(
-            dir,
-            session.id,
-            CWD,
-            MODEL_SPEC,
-            lease,
-            expected_remote.then_some(&remote),
-        );
-        assert!(matches!(
-            result,
-            Err(caudra_storage::sessions::SessionError::WorkspaceRebindRequired)
-        ));
     }
 
     #[test]
@@ -7258,44 +6648,6 @@ mod tests {
         .unwrap();
 
         assert!(!page_granted(&tmp));
-    }
-
-    #[test]
-    fn only_the_stored_remote_plan_marks_the_session_written() {
-        let tmp = TempDir::new().unwrap();
-        let mut store = store_in(&tmp);
-        let expected = PlanRef::new(format!("plan-{}", "a".repeat(32))).expect("plan ref");
-        let other = PlanRef::new(format!("plan-{}", "b".repeat(32))).expect("plan ref");
-        store.session.meta.plan_target = Some(StoredPlanTarget::PlanRef {
-            reference: expected.clone(),
-        });
-
-        let record = |store: &mut SessionStore, reference: &PlanRef| {
-            let mut done = crate::ToolDoneEvent::error("write".into(), "written");
-            done.tool = plan::NAME.into();
-            done.is_error = false;
-            done.annotation = Some(
-                PlanWriteResult::new(
-                    PlanTarget::Remote(reference.clone()),
-                    PLANNING_PROMPT.into(),
-                )
-                .annotation()
-                .unwrap(),
-            );
-            store
-                .record_event(&Envelope {
-                    event: AgentEvent::ToolDone(Box::new(done)),
-                    subagent: None,
-                    run_id: 0,
-                    task: None,
-                })
-                .unwrap();
-        };
-
-        record(&mut store, &other);
-        assert!(!store.session.meta.plan_written);
-        record(&mut store, &expected);
-        assert!(store.session.meta.plan_written);
     }
 
     #[test]

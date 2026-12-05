@@ -91,7 +91,7 @@ pub use file_log::{FileLog, FileRevision};
 pub use hunk::{
     HUNK_OUTSIDE, HunkAction, HunkEdit, HunkError, LineRange, NO_HUNK_SIDE, STALE_HUNK,
 };
-pub use mention::{COMMIT_FILES, CommitDetail, CommitFile, CommitSummary};
+pub use mention::{COMMIT_FILES, ChangeKind, CommitDetail, CommitFile, CommitSummary};
 pub(in crate::scm) use mention::{detail_of, log_of};
 pub use merge::{MERGE_CONFLICT_FILES, MergeConflict, MergeConflictKind, Mergeability};
 pub(in crate::scm) use revision::RevisionReader;
@@ -288,7 +288,7 @@ pub struct Commit {
     pub body: Option<String>,
     pub author: String,
     pub email: String,
-    /// Seconds since the Unix epoch, the unit the workspace protocol reports.
+    /// Seconds since the Unix epoch.
     pub committed: i64,
     pub parents: Vec<String>,
 }

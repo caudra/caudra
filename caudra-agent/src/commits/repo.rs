@@ -10,11 +10,13 @@ use std::path::{Path, PathBuf};
 use caudra_files::scm::engine::Engine;
 use caudra_files::scm::repo::ScmError;
 
-pub use caudra_files::scm::repo::{COMMIT_FILES, CommitDetail, CommitFile, CommitSummary};
+pub use caudra_files::scm::repo::{
+    COMMIT_FILES, ChangeKind, CommitDetail, CommitFile, CommitSummary,
+};
 
-/// How far back a commit mention can reach. One number governs the local read,
-/// the window a remote workspace is asked for, and the search send-time
-/// resolution runs, so the popup can only ever offer a commit that resolves.
+/// How far back a commit mention can reach. One number governs the read and
+/// the search send-time resolution runs, so the popup can only ever offer a
+/// commit that resolves.
 pub const LOG_WINDOW: usize = 200;
 /// Digits of an abbreviated hash, matching what the workbench displays.
 pub const ID_LENGTH: usize = 7;
@@ -68,7 +70,6 @@ pub fn abbreviate(id: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use caudra_workspace::ScmChangeKind;
     use gix::ObjectId;
     use gix::actor::SignatureRef;
     use gix::bstr::BString;
@@ -219,8 +220,8 @@ mod tests {
                 .map(|file| (file.path.as_str(), file.change))
                 .collect::<Vec<_>>(),
             [
-                ("first.txt", ScmChangeKind::Modified),
-                ("second.txt", ScmChangeKind::Added),
+                ("first.txt", ChangeKind::Modified),
+                ("second.txt", ChangeKind::Added),
             ],
             "{EXPECT_FILES}"
         );
@@ -255,7 +256,7 @@ mod tests {
                 .iter()
                 .map(|file| (file.path.as_str(), file.change))
                 .collect::<Vec<_>>(),
-            [("first.txt", ScmChangeKind::Added)],
+            [("first.txt", ChangeKind::Added)],
             "{EXPECT_FILES}"
         );
         assert!(detail.parents.is_empty());

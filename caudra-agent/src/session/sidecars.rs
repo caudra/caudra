@@ -18,13 +18,10 @@ use caudra_providers::{CacheKey, Model, ModelPurpose, RequestOptions, ThinkingCo
 use caudra_storage::id::{SessionId, SessionRef};
 use caudra_storage::tool_outputs::ToolOutputStore;
 use serde_json::Value;
-use tracing::warn;
 
 use super::query::{Revisioned, ToolsPreviewSelection};
 use super::sender::EnvelopeSender;
-use super::turn::{
-    BoundPrefix, ModelSlot, PrefixHook, PreparedTurn, RemoteRefresh, ToolSurface, TurnAssembler,
-};
+use super::turn::{BoundPrefix, ModelSlot, PrefixHook, PreparedTurn, ToolSurface, TurnAssembler};
 use crate::agent;
 use crate::agent::cache_warming::{CacheWarmer, WarmerContext, WarmerRef};
 use crate::agent::task_runner::{HostExtras, ModelResolver, TaskHostContext};
@@ -42,12 +39,11 @@ use crate::template::{self, Vars};
 #[cfg(debug_assertions)]
 use crate::test_gate::{Gates, Held};
 use crate::tools::native::plan::PlanTarget;
-use crate::tools::{ToolAudience, ToolContext, ToolDefinitions, ToolFilter, ToolRegistry};
+use crate::tools::{ToolAudience, ToolDefinitions, ToolFilter, ToolRegistry};
 use crate::types::{LEARNING_EVENT_RUN_ID, MEMORY_EVENT_RUN_ID};
-use crate::{AgentMode, AnswerBroker, CancelToken, EventSender, History};
+use crate::{AgentMode, AnswerBroker, EventSender, History};
 
 const CWD_VAR: &str = "{cwd}";
-const TASK_CONTEXT_UNAVAILABLE: &str = "Remote project context unavailable for task continuation";
 
 /// Counts every tools preview any source answered, so a later answer always reads higher.
 static PREVIEW_REVISIONS: AtomicU64 = AtomicU64::new(0);
@@ -250,7 +246,7 @@ pub struct SessionSidecars {
     /// or there is no memory.
     memory_pumps: Vec<Pump>,
     /// Continual learning for the session's project. `None` when learning is
-    /// off, the session is not stored, or it works in a remote workspace.
+    /// off or the session is not stored.
     learner: Option<Learner>,
     /// What `/learn` asks for a run through, swapped with the learner.
     learner_handle: Arc<ArcSwapOption<LearnerHandle>>,
@@ -401,9 +397,6 @@ impl SessionSidecars {
     /// stops once the selection moves past its model, and a learner that
     /// waits for it.
     pub async fn before_turn(&mut self, assembler: &TurnAssembler, turn: &PreparedTurn) {
-        if turn.relocated {
-            self.on_relocated(assembler).await;
-        }
         self.prefix.publish(
             assembler,
             &turn.route.effective,
@@ -446,7 +439,6 @@ impl SessionSidecars {
         self.learner = None;
         self.learner_handle.store(None);
         let base = assembler.base();
-        let local = base.workspace_session.is_none() && base.remote_project_context.is_none();
         let Some(state) = base
             .tool_output_store
             .as_deref()
@@ -456,16 +448,10 @@ impl SessionSidecars {
         else {
             return;
         };
-        if !base.config.continual_learning || base.session_id.is_none() || !local {
+        if !base.config.continual_learning || base.session_id.is_none() {
             return;
         }
-        let host = match task_host(assembler, None, Arc::clone(&self.tasks)).await {
-            Ok(host) => host,
-            Err(error) => {
-                warn!(%error, "continual learning unavailable without a task host");
-                return;
-            }
-        };
+        let host = task_host(assembler, None, Arc::clone(&self.tasks)).await;
         let learner = Learner::start(LearnerDeps {
             state: state.clone(),
             cwd: PathBuf::from(assembler.cwd()),
@@ -511,32 +497,22 @@ pub fn slot_resolver(slot: &Arc<ArcSwap<ModelSlot>>) -> ModelResolver {
 }
 
 /// What a task the session starts outside a turn runs with: the session's
-/// tools, instructions and MCP, its working directory as the workspace sees
-/// it, and `model`.
+/// tools, instructions and MCP, its working directory, and `model`.
 pub async fn task_host(
     assembler: &TurnAssembler,
     answers: Option<Arc<AnswerBroker>>,
     model: ModelResolver,
-) -> Result<TaskHostContext, String> {
+) -> TaskHostContext {
     let base = assembler.base();
-    let mut params = assembler.agent_params(
+    let params = assembler.agent_params(
         &assembler.effective_model_slot().load(),
         &assembler.model_slot().load(),
         assembler.prompt_slots().await,
         ToolFilter::ceiling_from_config(&base.config, assembler.excluded_tools()),
     );
-    if let Some(workspace) = &base.workspace_session {
-        let cwd = crate::workspace_logical_cwd(workspace).await?;
-        params.task_environment = params.task_environment.set(CWD_VAR, cwd);
-    }
-    let loaded_instructions = match &base.remote_project_context {
-        Some(context) => agent::load_remote_instructions(context, base.host_cwd.as_deref()).loaded,
-        None if base.workspace_session.is_some() => {
-            return Err(TASK_CONTEXT_UNAVAILABLE.into());
-        }
-        None => agent::load_instructions(&params.task_environment.apply(CWD_VAR)).loaded,
-    };
-    Ok(TaskHostContext::from_agent_params(
+    let loaded_instructions =
+        agent::load_instructions(&params.task_environment.apply(CWD_VAR)).loaded;
+    TaskHostContext::from_agent_params(
         &params,
         HostExtras {
             mcp: assembler.mcp().cloned(),
@@ -549,37 +525,7 @@ pub async fn task_host(
             move || AgentMode::clone(&mode.load())
         }),
         Arc::clone(&base.subagent_cancels),
-    ))
-}
-
-/// The context a task `host` starts outside a turn runs in, with a remote
-/// workspace's project context read afresh.
-pub async fn task_context(
-    host: &TaskHostContext,
-    cancel: CancelToken,
-    events: EventSender,
-    call_id: &str,
-) -> Result<ToolContext, String> {
-    let mut host = host.clone();
-    if let Some(workspace) = &host.workspace_session {
-        let (context, cwd) = RemoteRefresh {
-            workspace,
-            previous: host.remote_project_context.as_deref(),
-            cwd: None,
-            permissions: &host.permissions,
-            background: None,
-            subagents: &host.subagent_cancels,
-            features: host.config.features,
-        }
-        .load()
-        .await
-        .map_err(|error| error.user_message())?;
-        host.loaded_instructions =
-            agent::load_remote_instructions(&context, host.host_cwd.as_deref()).loaded;
-        host.remote_project_context = Some(context);
-        host.task_environment = host.task_environment.set(CWD_VAR, cwd);
-    }
-    host.tool_context(cancel, events, call_id).await
+    )
 }
 
 /// What the tools inspector previews for the next message a user types,

@@ -57,7 +57,7 @@ impl From<io::Error> for PrivateFileError {
     }
 }
 
-/// An explicit client-owned path, never resolved relative to a project or remote workspace.
+/// An explicit client-owned path, never resolved relative to a project.
 pub struct PrivateFile {
     path: PathBuf,
     max_bytes: usize,
@@ -413,7 +413,7 @@ mod unix {
                 let mut random = [0; 16];
                 getrandom::fill(&mut random)
                     .map_err(|_| PrivateFileError::Io(std::io::ErrorKind::Other))?;
-                let temporary = format!(".sandbox-{:032x}.tmp", u128::from_le_bytes(random));
+                let temporary = format!(".private-{:032x}.tmp", u128::from_le_bytes(random));
                 let mut file = self
                     .open_file(
                         OsStr::new(&temporary),
@@ -506,7 +506,7 @@ mod tests {
     use tempfile::{Builder, TempDir};
     use test_case::test_case;
 
-    const FILE_NAME: &str = "sandboxes.toml";
+    const FILE_NAME: &str = "providers.toml";
     const LIMIT: usize = 128;
     const ORIGINAL: &[u8] = b"original data";
     const UPDATED: &[u8] = b"updated data";

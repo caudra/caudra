@@ -34,8 +34,8 @@ use crate::scroll::ScrollHint;
 use crate::search::engine::Hit;
 use crate::search::{Field as SearchField, Row as SearchRow, Search};
 use crate::{
-    Ask, Bar, Choice, DeleteTarget, Drag, Focus, FocusedField, SidebarView, Workbench,
-    WorkbenchStyles, chrome, keys, layout, layout_sections,
+    Ask, Bar, Choice, Drag, Focus, FocusedField, SidebarView, Workbench, WorkbenchStyles, chrome,
+    keys, layout, layout_sections,
 };
 
 pub(crate) const HINT_GAP: &str = "  ";
@@ -79,7 +79,6 @@ const RAW_DIFF_HINT: &str = "raw diff";
 const SUMMARY_HINT: &str = "summary";
 const COUNT_GAP: &str = " ";
 const EMPTY_TREE: &str = "Nothing to show";
-const LOADING_TREE: &str = "Loading remote files…";
 const DIRTY_MARK: &str = "\u{25cf}";
 const AGENT_MARK: &str = "\u{25e6}";
 pub(crate) const EXPANDED_MARK: &str = "\u{25be} ";
@@ -233,11 +232,6 @@ impl Workbench {
         if let Some(separator) = panes.separator {
             chrome::vertical_rule(buf, separator, self.styles.border);
         }
-        if self.sidebar == SidebarView::Transfer {
-            self.render_transfer(buf, panes.editor);
-            self.render_transfer_status(buf, panes.status);
-            return;
-        }
         self.render_editor(buf, panes.editor);
         self.render_status(buf, panes.status);
         self.render_menu(buf, area);
@@ -314,10 +308,7 @@ impl Workbench {
         self.panes.header = header;
         let focused = self.focus == Focus::Sidebar;
         let context = self.header_context();
-        let mut entries = SidebarView::ALL.to_vec();
-        if self.transfer.available() {
-            entries.push(SidebarView::Transfer);
-        }
+        let entries = SidebarView::ALL;
         let compact = entries
             .iter()
             .map(|view| view.title().width() + TAB_GAP.width())
@@ -332,7 +323,6 @@ impl Workbench {
                         SidebarView::Explorer => "1:F",
                         SidebarView::SourceControl => "2:G",
                         SidebarView::Search => "3:?",
-                        SidebarView::Transfer => "4:T",
                     }
                 } else {
                     view.title()
@@ -361,9 +351,7 @@ impl Workbench {
             })
             .collect();
         let mut right = Vec::new();
-        if !self.transfer.available()
-            && let Some(label) = self.header_button()
-        {
+        if let Some(label) = self.header_button() {
             let pointed = self
                 .hovering(header)
                 .is_some_and(|at| button_at(at.0, header, context.width(), label));
@@ -373,9 +361,7 @@ impl Workbench {
             ));
             right.push(Span::styled(TAB_GAP, self.styles.background));
         }
-        if !self.transfer.available() {
-            right.push(Span::styled(context, self.styles.dim));
-        }
+        right.push(Span::styled(context, self.styles.dim));
         chrome::render_line(
             buf,
             header,
@@ -391,7 +377,6 @@ impl Workbench {
             SidebarView::Explorer => self.render_explorer(buf, body),
             SidebarView::SourceControl => self.render_scm(buf, body),
             SidebarView::Search => self.render_search(buf, body, focused),
-            SidebarView::Transfer => self.render_transfer_sidebar(buf, body),
         }
     }
 
@@ -424,7 +409,7 @@ impl Workbench {
                 true => FLAT_LABEL,
                 false => TREE_LABEL,
             }),
-            SidebarView::Search | SidebarView::Transfer => None,
+            SidebarView::Search => None,
         }
     }
 
@@ -486,7 +471,7 @@ impl Workbench {
         self.panes.rows = rows;
         let scroll = self.search.scroll();
         let selected = self.search.selected_index();
-        let root = self.backend_root();
+        let root = WorkbenchPath(self.root.clone());
         let pointed = self.hovered_row(rows);
         for (offset, row) in self
             .search
@@ -701,11 +686,7 @@ impl Workbench {
         self.section_tree_mut(section).clamp_scroll(height);
         let tree = self.explorer.tree(&self.tree, section);
         if tree.rows().is_empty() {
-            let loading = section == ExplorerSection::Project
-                && self.remote_backend.is_some()
-                && !self.remote_pending.is_empty();
-            let notice = if loading { LOADING_TREE } else { EMPTY_TREE };
-            placeholder(buf, area, notice, self.styles.dim);
+            placeholder(buf, area, EMPTY_TREE, self.styles.dim);
             self.scrollbar(buf, bar, None, 0, 0);
             return area;
         }
@@ -939,7 +920,7 @@ impl Workbench {
     /// Names what goes, relative to the project so a deep path is still one
     /// line, and counts what goes with it when it is a folder.
     fn delete_question(&self, under: usize) -> String {
-        let Some(path) = self.delete_target.as_ref().map(DeleteTarget::path) else {
+        let Some(path) = self.delete_target.clone().map(WorkbenchPath) else {
             return String::new();
         };
         let named = self.relative_path(&path);
@@ -1047,8 +1028,7 @@ impl Workbench {
                 ..area
             };
             match paint_image
-                .zip(tab.path.local())
-                .and_then(|(paint, path)| paint(path, &mut tab.image, picture_area))
+                .and_then(|paint| paint(tab.path.as_path(), &mut tab.image, picture_area))
             {
                 Some(picture) => {
                     for (offset, line) in picture.lines.into_iter().enumerate() {
@@ -1177,15 +1157,6 @@ impl Workbench {
         let half = area.width as usize / 2;
         let left = match (&self.flash, self.editor.active()) {
             (Some(message), _) => vec![Span::styled(chrome::fit(message, half), self.styles.error)],
-            (None, _)
-                if self.sidebar == SidebarView::SourceControl
-                    && self.scm.repository_state().is_some() =>
-            {
-                vec![Span::styled(
-                    chrome::fit(&self.scm.repository_state().unwrap_or_default(), half),
-                    self.styles.dim,
-                )]
-            }
             (None, Some(tab)) => {
                 let named = match &tab.label {
                     Some(label) => label.status.clone(),
@@ -1194,7 +1165,7 @@ impl Workbench {
                 status_left(tab, &named, &self.styles, half)
             }
             (None, None) => vec![Span::styled(
-                chrome::fit_end(&self.backend_root().display(), half),
+                chrome::fit_end(&self.root.display().to_string(), half),
                 self.styles.dim,
             )],
         };
@@ -1249,14 +1220,6 @@ impl Workbench {
         );
     }
 
-    /// What the status row offers, whichever view is drawing it.
-    pub(crate) fn offered_hints(&self) -> Vec<Hint> {
-        match self.sidebar {
-            SidebarView::Transfer => self.transfer.hints(),
-            _ => self.status_hints(),
-        }
-    }
-
     /// The key that switches a diff tab between its change summary and the
     /// raw diff, when it has both.
     fn summary_hint(&self) -> Option<Hint> {
@@ -1272,7 +1235,7 @@ impl Workbench {
     /// Anything standing over the panes answers first, in the order
     /// [`Workbench::handle_key`] offers it a key, since that is what the next
     /// key, or a click on one of these, will reach.
-    fn status_hints(&self) -> Vec<Hint> {
+    pub(crate) fn status_hints(&self) -> Vec<Hint> {
         let standing = match self.focused_field() {
             Some(FocusedField::Name) => Some(NAME_HINTS),
             _ if self.confirm.is_some() => Some(CONFIRM_HINTS),
@@ -2909,16 +2872,10 @@ mod tests {
     use crate::fs::backend::WorkbenchPath;
     use crate::fs::tree::EntryKind;
     use crate::menu::{Menu, RowOffer};
-    use crate::scm::Scm;
-    use crate::scm::backend::Snapshot;
     use crate::scm::diff::unified;
     use crate::scm::repo::{Commit, GraphPage, HistoryCommit, HistoryPage, Upstream};
     use caudra_diff::Counterpart;
     use caudra_files::scm::graph::{GraphCommit, GraphContext, layout};
-    use caudra_workspace::{
-        ResourceId, ScmCommit, ScmRef, ScmRefKind, ScmRepository, ScmRepositoryRevisions,
-        ScmRevision, ScmUpstream, WorkspacePath,
-    };
 
     const WRONG_TAB: &str = "the column does not fall on the tab the strip painted there";
     const WRONG_CONTROL: &str = "the column does not fall on the control the row painted there";
@@ -2940,9 +2897,6 @@ mod tests {
     const TREE_NAME: &str = "a.rs";
     const TREE_WIDTH: u16 = 40;
     const COMMIT_ID: &str = "abc1234";
-    const FULL_ID: &str = "0123456789abcdef0123456789abcdef01234567";
-    const SHORT_ID: usize = 7;
-    const WRONG_ID: &str = "a row shows a short id while the log keeps the whole one";
     const COMMIT_SUMMARY: &str = "did a thing";
     const COMMIT_AUTHOR: &str = "Tester";
     const UPSTREAM: &str = "origin/main";
@@ -3339,8 +3293,7 @@ mod tests {
     /// One entry of the explorer, so a case only has to say what it changes.
     fn entry(kind: EntryKind, depth: usize) -> TreeRow {
         TreeRow {
-            path: WorkbenchPath::Local(Path::new(TREE_NAME).to_path_buf()),
-            resource: None,
+            path: WorkbenchPath(Path::new(TREE_NAME).to_path_buf()),
             name: TREE_NAME.to_owned(),
             depth,
             kind,
@@ -3693,91 +3646,6 @@ mod tests {
         );
 
         assert_eq!(painted_graph(&history), SAMPLE, "{WRONG_LANES}");
-    }
-
-    /// The same graph as a workspace log reports it, which has to paint the
-    /// way a local repository's does.
-    #[test]
-    fn a_workspace_log_paints_its_badges_and_both_sides_of_the_divergence() {
-        let revision = |id: &str| ScmRevision::new(id).expect("a revision");
-        let commit = |id: &str, parents: &[&str], summary: &str| ScmCommit {
-            id: revision(id),
-            parents: parents.iter().map(|parent| revision(parent)).collect(),
-            author_name: COMMIT_AUTHOR.to_owned(),
-            author_email: String::new(),
-            committed_unix_seconds: 0,
-            summary: summary.to_owned(),
-            body: None,
-        };
-        let reference = |kind: ScmRefKind, name: &str, target: &str| ScmRef {
-            name: name.to_owned(),
-            kind,
-            target: revision(target),
-        };
-        let mut scm = Scm::default();
-        scm.open_workspace();
-
-        scm.apply_workspace_snapshot(Snapshot {
-            repository: ScmRepository {
-                handle: ResourceId::new("repository").expect("a handle"),
-                resource_id: ResourceId::new("repository").expect("a resource"),
-                root: WorkspacePath::root(),
-                identity: revision("identity"),
-                revisions: ScmRepositoryRevisions {
-                    repository: revision("repository"),
-                    head: revision("f1"),
-                    index: revision("index"),
-                    worktree: revision("worktree"),
-                },
-            },
-            status: Vec::new(),
-            commits: vec![
-                commit("f1", &["m1"], SAMPLE_SUMMARIES[0]),
-                commit("u1", &["m1"], SAMPLE_SUMMARIES[1]),
-                commit("m1", &["b1", "t1"], SAMPLE_SUMMARIES[2]),
-                commit("t1", &["b1"], SAMPLE_SUMMARIES[3]),
-                commit("b1", &[], SAMPLE_SUMMARIES[4]),
-            ],
-            refs: vec![
-                reference(ScmRefKind::Head, "main", "f1"),
-                reference(ScmRefKind::Remote, UPSTREAM, "u1"),
-                reference(ScmRefKind::Tag, "v1.0", "m1"),
-                reference(ScmRefKind::Branch, "topic", "m1"),
-            ],
-            head: Some(revision("f1")),
-            upstream: Some(ScmUpstream {
-                name: UPSTREAM.to_owned(),
-                tip: Some(revision("u1")),
-                ahead: 1,
-                behind: 1,
-                merge_base: Some(revision("m1")),
-            }),
-            warnings: Vec::new(),
-        });
-
-        assert_eq!(painted_graph(scm.history()), SAMPLE, "{WRONG_LANES}");
-    }
-
-    /// A workspace log carries whole ids, which every request about a commit
-    /// needs, so only the painted row cuts them.
-    #[test]
-    fn a_workspace_row_shows_a_short_id_and_keeps_the_whole_one() {
-        let entry = HistoryCommit {
-            commit: a_commit(FULL_ID, &[]),
-            refs: Vec::new(),
-            boundary: false,
-            remote_only: false,
-        };
-
-        let history = History::laid_out(vec![entry], Some(FULL_ID), None);
-
-        let row = &painted_graph(&history)[0];
-        assert!(
-            row.contains(&format!("{} {COMMIT_SUMMARY}", &FULL_ID[..SHORT_ID])),
-            "{WRONG_ID}: {row}"
-        );
-        assert!(!row.contains(FULL_ID), "{WRONG_ID}: {row}");
-        assert_eq!(history.commits()[0].id, FULL_ID, "{WRONG_ID}");
     }
 
     fn sample_upstream() -> Upstream {

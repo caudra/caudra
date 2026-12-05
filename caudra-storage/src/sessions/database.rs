@@ -40,7 +40,6 @@ use crate::permission_state::{
     PermissionHistoryScan, RawPermissionSession, RawPermissionSnapshot,
     validate_conversation_record, validate_review_only_change,
 };
-use caudra_workspace::WorkspacePath;
 use rusqlite::backup::{Backup, Progress as BackupProgress};
 use rusqlite::ffi::{self, Error as SqliteErrorCode};
 use rusqlite::limits::Limit;
@@ -162,6 +161,26 @@ CREATE TABLE workflow_run_events (
     };
 }
 
+/// Undoes schema 66's columns. The sessions it deleted stay deleted.
+#[cfg(test)]
+macro_rules! local_sessions_downgrade {
+    () => {
+        "DROP INDEX sessions_listing;\n\
+         ALTER TABLE sessions ADD COLUMN workspace_source TEXT NOT NULL DEFAULT '';\n\
+         ALTER TABLE sessions ADD COLUMN workspace_authority TEXT NOT NULL DEFAULT '';\n\
+         ALTER TABLE sessions ADD COLUMN workspace_principal TEXT NOT NULL DEFAULT '';\n\
+         ALTER TABLE sessions ADD COLUMN workspace_project TEXT NOT NULL DEFAULT '';\n\
+         ALTER TABLE sessions ADD COLUMN workspace_cursor TEXT NOT NULL DEFAULT '';\n\
+         ALTER TABLE sessions ADD COLUMN workspace_cursor_label TEXT;\n\
+         CREATE INDEX sessions_workspace_updated ON sessions(\n    \
+         workspace_source, workspace_authority, workspace_principal,\n    \
+         workspace_project, workspace_cursor, updated_at DESC, id DESC\n);\n\
+         CREATE INDEX sessions_listing ON sessions(\n    \
+         workspace_source, updated_at DESC, id DESC, cwd, title, model, pin_order,\n    \
+         archived_at, write_version\n);\n"
+    };
+}
+
 /// Undoes schema 65.
 #[cfg(test)]
 macro_rules! call_state_downgrade {
@@ -259,9 +278,10 @@ macro_rules! workflows_downgrade {
         )
     };
 }
-/// Undoes schemas 65 to 60.
+/// Undoes schemas 66 to 60.
 #[cfg(test)]
 pub(crate) const WORKFLOWS_DOWNGRADE: &str = concat!(
+    local_sessions_downgrade!(),
     call_state_downgrade!(),
     mail_requests_downgrade!(),
     browser_profiles_downgrade!(),
@@ -345,12 +365,13 @@ macro_rules! tool_call_record_downgrade {
     };
 }
 
-/// Undoes schemas 65 to 52, for the tests here and in the modules below that
+/// Undoes schemas 66 to 52, for the tests here and in the modules below that
 /// start from an older schema.
 #[cfg(test)]
 macro_rules! session_arrangement_downgrade {
     () => {
         concat!(
+            local_sessions_downgrade!(),
             call_state_downgrade!(),
             mail_requests_downgrade!(),
             browser_profiles_downgrade!(),
@@ -373,6 +394,8 @@ macro_rules! session_arrangement_downgrade {
 mod checkpointer;
 #[path = "fresh_database.rs"]
 mod fresh_database;
+#[path = "local_sessions.rs"]
+mod local_sessions;
 #[path = "media_payloads.rs"]
 mod media_payloads;
 #[path = "prefixed_ids.rs"]
@@ -425,7 +448,7 @@ use crate::{
 pub const SESSIONS_DB_FILE: &str = "caudra.db";
 pub const SESSIONS_DB_LOCK_FILE: &str = "caudra.db.lock";
 
-const SCHEMA_VERSION: i64 = 65;
+const SCHEMA_VERSION: i64 = 66;
 const APPLICATION_ID: i64 = i32::from_be_bytes(*b"CAUD") as i64;
 /// Pages copied per step of the pre-migration backup. The whole file is copied
 /// under the initialization lock, so this only bounds how long the backup holds
@@ -577,7 +600,6 @@ const WAL_PERSISTENCE_CONFIGURATION_FAILED: &str = "failed to configure SQLite W
 const URI_HEX_DIGITS: &[u8; 16] = b"0123456789ABCDEF";
 #[cfg(not(unix))]
 const INVALID_SQLITE_URI_PATH: &str = "SQLite URI paths must be valid UTF-8 on this platform";
-const RELOCATION_REMOTE: &str = "remote sessions cannot be relocated";
 const RELOCATION_PENDING_REVERT: &str = "the source workspace has a pending revert or restore";
 const RELOCATION_AUTOMATION: &str = "stop running automation firings before relocating";
 /// The character after [`MAIN_SEPARATOR`], so every path below a directory
@@ -1361,6 +1383,11 @@ const MIGRATIONS: &[Migration] = &[
         to: 65,
         sql: crate::script_runs::CALL_STATE_COLUMNS,
     },
+    Migration {
+        from: 65,
+        to: 66,
+        sql: "",
+    },
 ];
 
 /// Schema 49: workflows run as TypeScript, and a Rhai run (language version 1)
@@ -1414,19 +1441,37 @@ DROP TABLE workflow_runs;
     crate::script_runs::rebuild_runs!(current, "v59")
 );
 
-/// Every column a list of sessions reads, so listing them scans this index
-/// instead of the rows with their large columns.
+/// Schema 57's listing index, which schema 66 rebuilds without the workspace
+/// source.
 const SESSIONS_LISTING_INDEX: &str = r#"
 CREATE INDEX sessions_listing ON sessions(
     workspace_source, updated_at DESC, id DESC, cwd, title, model, pin_order,
     archived_at, write_version
 );
 "#;
-const LISTING_FINGERPRINT_QUERY: &str = "SELECT id, title, cwd, model, pin_order, archived_at, workspace_source \
+/// Schema 66: every session is local, so the columns that told a remote
+/// workspace apart go, and the listing index (every column a list of sessions
+/// reads, so listing them scans it instead of the rows with their large
+/// columns) is rebuilt without them. Each column is dropped on its own rather
+/// than by rebuilding the table: migrations run with foreign keys on, so
+/// dropping a copied `sessions` would cascade into every table that hangs off it.
+const LOCAL_SESSIONS_SCHEMA: &str = r#"
+DROP INDEX sessions_listing;
+DROP INDEX sessions_workspace_updated;
+ALTER TABLE sessions DROP COLUMN workspace_cursor_label;
+ALTER TABLE sessions DROP COLUMN workspace_cursor;
+ALTER TABLE sessions DROP COLUMN workspace_project;
+ALTER TABLE sessions DROP COLUMN workspace_principal;
+ALTER TABLE sessions DROP COLUMN workspace_authority;
+ALTER TABLE sessions DROP COLUMN workspace_source;
+CREATE INDEX sessions_listing ON sessions(
+    updated_at DESC, id DESC, cwd, title, model, pin_order, archived_at, write_version
+);
+"#;
+const LISTING_FINGERPRINT_QUERY: &str = "SELECT id, title, cwd, model, pin_order, archived_at \
      FROM sessions ORDER BY updated_at DESC, id DESC";
 const LOCAL_SESSION_LOCATIONS_QUERY: &str = "SELECT id, title, cwd, updated_at, write_version FROM sessions \
-     WHERE workspace_source IN ('', ?1) AND (?2 IS NULL OR cwd = ?2) \
-     ORDER BY updated_at DESC, id DESC";
+     WHERE ?1 IS NULL OR cwd = ?1 ORDER BY updated_at DESC, id DESC";
 
 /// How a call went, as [`ToolCallRecord`] JSON beside the output it produced,
 /// and what each user turn spent and how long it took, keyed by the id of
@@ -1736,7 +1781,7 @@ CREATE TABLE pending_archives (
 /// What a fresh database gets: every migration already folded in.
 fn full_schema() -> String {
     format!(
-        "{SCHEMA}{USAGE_LEDGER_TABLE}{PERMISSION_REVISION_SCHEMA}{TOOL_USAGE_TABLES}{JOB_OWNER_CHECKPOINTS_TABLE}{}{}{}{}{}{}{}{}{AUTOMATION_MESSAGING_SCHEMA}{}{}{}{SESSION_PURPOSE_USAGE_TABLE}{}{}{}{}{}{}{}{}{}{}{}{USAGE_NO_COST_ESTIMATE_COLUMNS}{}{}{}{}{}{SESSION_ARRANGEMENT_COLUMNS}{CALL_AND_TURN_RECORDS}{}{}{SESSIONS_LISTING_INDEX}{}{}{TURN_INVOCATIONS}{}{}{}{}{}",
+        "{SCHEMA}{USAGE_LEDGER_TABLE}{PERMISSION_REVISION_SCHEMA}{TOOL_USAGE_TABLES}{JOB_OWNER_CHECKPOINTS_TABLE}{}{}{}{}{}{}{}{}{AUTOMATION_MESSAGING_SCHEMA}{}{}{}{SESSION_PURPOSE_USAGE_TABLE}{}{}{}{}{}{}{}{}{}{}{}{USAGE_NO_COST_ESTIMATE_COLUMNS}{}{}{}{}{}{SESSION_ARRANGEMENT_COLUMNS}{CALL_AND_TURN_RECORDS}{}{}{SESSIONS_LISTING_INDEX}{}{}{TURN_INVOCATIONS}{}{}{}{}{}{}",
         crate::background::TABLES,
         crate::shell_history::TABLES,
         crate::background::ARCHIVE_SCHEMA,
@@ -1772,7 +1817,8 @@ fn full_schema() -> String {
         crate::browser_profiles::TABLES,
         MAIL_REQUESTS_SCHEMA.concat(),
         crate::script_runs::CALL_STATE_COLUMNS,
-        crate::messages::COMMISSION_ANSWER_SCHEMA
+        crate::messages::COMMISSION_ANSWER_SCHEMA,
+        LOCAL_SESSIONS_SCHEMA
     )
 }
 
@@ -1881,7 +1927,6 @@ pub struct HistoryReadReport {
     pub bytes: usize,
     pub oversized_rows: usize,
     pub invalid_records: usize,
-    pub nonlocal_sessions: usize,
     pub max_rows_per_session: Option<usize>,
     pub session_row_cutoffs: usize,
     pub per_session: Vec<HistorySessionReadReport>,
@@ -1970,14 +2015,6 @@ struct RowDigests {
     /// turn is listed with the subagent run it belongs to, `None` for the
     /// main conversation's.
     turn_totals: HashMap<MessageId, (Option<String>, TurnTotals)>,
-}
-
-/// Where a stored session works, and whether that is a remote workspace,
-/// whose cwd is not a path on this machine.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StoredCwd {
-    pub cwd: String,
-    pub remote: bool,
 }
 
 #[derive(Debug)]
@@ -2092,12 +2129,6 @@ struct SerializedRoot {
     token_usage: String,
     metadata: String,
     workspace_binding: String,
-    workspace_source: String,
-    workspace_authority: String,
-    workspace_principal: String,
-    workspace_project: String,
-    workspace_cursor: String,
-    workspace_cursor_label: Option<String>,
 }
 
 struct SerializedSession {
@@ -2150,12 +2181,6 @@ struct RootRow {
     token_usage: String,
     metadata: String,
     workspace_binding: String,
-    workspace_source: String,
-    workspace_authority: String,
-    workspace_principal: String,
-    workspace_project: String,
-    workspace_cursor: String,
-    workspace_cursor_label: Option<String>,
 }
 
 /// Where one write spent its time, logged on drop when any phase reaches
@@ -2924,10 +2949,8 @@ impl SessionDatabase {
         report.max_rows_per_session = max_rows_per_session;
         let max_rows_per_session = max_rows_per_session.unwrap_or(usize::MAX);
         let transaction = self.connection.unchecked_transaction()?;
-        let local = StoredWorkspaceBinding::local_from_cwd(project);
         let mut sessions = transaction.prepare(
-            "SELECT id, CASE WHEN length(CAST(workspace_source AS BLOB)) <= ?3 THEN workspace_source END \
-             FROM sessions INDEXED BY sessions_cwd_updated \
+            "SELECT id FROM sessions INDEXED BY sessions_cwd_updated \
              WHERE cwd = ?1 ORDER BY updated_at DESC, id DESC LIMIT ?2",
         )?;
         let mut session_rows = sessions.query(params![
@@ -2936,7 +2959,6 @@ impl SessionDatabase {
                 limits.max_sessions.saturating_add(1),
                 "history session limit"
             )?,
-            to_i64(MAX_IDENTIFIER_BYTES, "workspace source limit")?,
         ])?;
         'sessions: loop {
             if should_stop() {
@@ -2951,14 +2973,6 @@ impl SessionDatabase {
                 break;
             }
             report.sessions += 1;
-            let Some(source) = session.get::<_, Option<String>>(1)? else {
-                report.invalid_records += 1;
-                continue;
-            };
-            if !source.is_empty() && source != local.trust_anchor().as_str() {
-                report.nonlocal_sessions += 1;
-                continue;
-            }
             let session_id = id_from_row(session, 0)?;
             if session_id.created_ms().is_none() {
                 report.invalid_records += 1;
@@ -3990,14 +4004,6 @@ impl SessionDatabase {
         U: Serialize,
         T: Serialize,
     {
-        if session
-            .workspace_binding
-            .as_deref()
-            .is_some_and(|binding| !binding.is_local())
-            && WorkspacePath::new(&session.cwd).is_err()
-        {
-            return Err(SessionError::InvalidRemoteCwd);
-        }
         if let Some(cursor) = cursor {
             if cursor.session_id != session.id {
                 return Err(SessionError::IdMismatch {
@@ -4296,22 +4302,20 @@ impl SessionDatabase {
         after: Option<&ListingKey>,
         limit: usize,
     ) -> Result<Vec<SessionListing>, SessionError> {
-        let local = StoredWorkspaceBinding::local_from_cwd("");
         let after_updated = after
             .map(|key| to_i64(key.updated_at, "sessions.updated_at"))
             .transpose()?;
         let mut statement = self.connection.prepare(
             "SELECT id, title, cwd, model, updated_at, pin_order, archived_at FROM sessions \
-             WHERE workspace_source IN ('', ?1) AND (?2 IS NULL OR cwd = ?2) \
-             AND (archived_at IS NOT NULL) = ?3 \
-             AND (?5 IS NULL OR (pin_order IS NULL) > (?4 IS NULL) \
-              OR ((pin_order IS NULL) = (?4 IS NULL) AND (coalesce(pin_order, 0) > coalesce(?4, 0) \
-               OR (coalesce(pin_order, 0) = coalesce(?4, 0) \
-                AND (updated_at < ?5 OR (updated_at = ?5 AND id < ?6)))))) \
-             ORDER BY pin_order IS NULL, pin_order, updated_at DESC, id DESC LIMIT ?7",
+             WHERE (?1 IS NULL OR cwd = ?1) \
+             AND (archived_at IS NOT NULL) = ?2 \
+             AND (?4 IS NULL OR (pin_order IS NULL) > (?3 IS NULL) \
+              OR ((pin_order IS NULL) = (?3 IS NULL) AND (coalesce(pin_order, 0) > coalesce(?3, 0) \
+               OR (coalesce(pin_order, 0) = coalesce(?3, 0) \
+                AND (updated_at < ?4 OR (updated_at = ?4 AND id < ?5)))))) \
+             ORDER BY pin_order IS NULL, pin_order, updated_at DESC, id DESC LIMIT ?6",
         )?;
         let mut rows = statement.query(params![
-            local.trust_anchor().as_str(),
             cwd,
             archived,
             after.and_then(|key| key.pin_order),
@@ -4344,14 +4348,12 @@ impl SessionDatabase {
     /// reads `%` and `_` in a path as wildcards.
     pub fn local_sessions_under(&self, root: &Path) -> Result<Vec<SessionLocation>, SessionError> {
         let root = root.to_string_lossy();
-        let local = StoredWorkspaceBinding::local_from_cwd("");
         let mut statement = self.connection.prepare(
             "SELECT id, title, cwd, updated_at, write_version FROM sessions \
-             WHERE workspace_source IN ('', ?1) AND (cwd = ?2 OR (cwd >= ?3 AND cwd < ?4)) \
+             WHERE cwd = ?1 OR (cwd >= ?2 AND cwd < ?3) \
              ORDER BY updated_at DESC, id DESC",
         )?;
         let mut rows = statement.query(params![
-            local.trust_anchor().as_str(),
             root,
             format!("{root}{MAIN_SEPARATOR}"),
             format!("{root}{AFTER_SEPARATOR}"),
@@ -4405,7 +4407,6 @@ impl SessionDatabase {
                 return Err(SessionError::RelocationSelectionChanged);
             }
         }
-        let local = StoredWorkspaceBinding::local_from_cwd("");
         let mut sources: HashMap<&str, HashSet<SessionId>> = HashMap::new();
         for expected in &request.sessions {
             ensure_write_version(&transaction, expected.id, expected.write_version)?;
@@ -4423,20 +4424,6 @@ impl SessionDatabase {
                     .is_some_and(|source| source != &root.cwd)
             {
                 return Err(SessionError::RelocationSelectionChanged);
-            }
-            if (!root.workspace_source.is_empty()
-                && root.workspace_source != local.trust_anchor().as_str())
-                || (root.workspace_binding != "{}"
-                    && !deserialize_json::<StoredWorkspaceBinding>(
-                        &root.workspace_binding,
-                        "sessions.workspace_binding",
-                    )?
-                    .is_local())
-            {
-                return Err(SessionError::RelocationBlocked {
-                    id: expected.id,
-                    reason: RELOCATION_REMOTE,
-                });
             }
             if root.cwd == request.destination {
                 continue;
@@ -4556,88 +4543,6 @@ impl SessionDatabase {
             .transpose()
     }
 
-    pub fn list_for_workspace(
-        &self,
-        binding: &StoredWorkspaceBinding,
-    ) -> Result<Vec<SessionSummary>, SessionError> {
-        let mut statement = self.connection.prepare(
-            "SELECT id, title, updated_at FROM sessions WHERE workspace_source = ?1 \
-             AND workspace_authority = ?2 AND workspace_principal = ?3 \
-             AND workspace_project = ?4 AND workspace_cursor = ?5 \
-             AND workspace_cursor_label IS ?6 \
-             ORDER BY updated_at DESC, id DESC",
-        )?;
-        let mut rows = statement.query(params![
-            binding.trust_anchor().as_str(),
-            binding.authority_storage_key(),
-            binding.principal_id(),
-            binding.project_key().as_str(),
-            binding.cwd_handle().as_str(),
-            binding.cursor_label(),
-        ])?;
-        let mut summaries = Vec::new();
-        while let Some(row) = rows.next()? {
-            summaries.push(SessionSummary {
-                id: id_from_row(row, 0)?,
-                title: row.get(1)?,
-                updated_at: from_i64(row.get(2)?, "sessions.updated_at")?,
-            });
-        }
-        Ok(summaries)
-    }
-
-    pub fn latest_id_for_workspace(
-        &self,
-        binding: &StoredWorkspaceBinding,
-    ) -> Result<Option<SessionId>, SessionError> {
-        self.connection
-            .query_row(
-                "SELECT id FROM sessions WHERE workspace_source = ?1 \
-                 AND workspace_authority = ?2 AND workspace_principal = ?3 \
-                  AND workspace_project = ?4 AND workspace_cursor = ?5 \
-                  AND workspace_cursor_label IS ?6 \
-                 ORDER BY updated_at DESC, id DESC LIMIT 1",
-                params![
-                    binding.trust_anchor().as_str(),
-                    binding.authority_storage_key(),
-                    binding.principal_id(),
-                    binding.project_key().as_str(),
-                    binding.cwd_handle().as_str(),
-                    binding.cursor_label(),
-                ],
-                |row| row.get::<_, Vec<u8>>(0),
-            )
-            .optional()?
-            .map(|bytes| id_from_bytes(&bytes, "sessions.id"))
-            .transpose()
-    }
-
-    pub fn list_for_workspace_identity(
-        &self,
-        binding: &StoredWorkspaceBinding,
-    ) -> Result<Vec<SessionSummary>, SessionError> {
-        let mut statement = self.connection.prepare(
-            "SELECT id, title, updated_at FROM sessions WHERE workspace_source = ?1 \
-             AND workspace_authority = ?2 AND workspace_principal = ?3 \
-             AND workspace_project = ?4 ORDER BY updated_at DESC, id DESC",
-        )?;
-        let mut rows = statement.query(params![
-            binding.trust_anchor().as_str(),
-            binding.authority_storage_key(),
-            binding.principal_id(),
-            binding.project_key().as_str()
-        ])?;
-        let mut summaries = Vec::new();
-        while let Some(row) = rows.next()? {
-            summaries.push(SessionSummary {
-                id: id_from_row(row, 0)?,
-                title: row.get(1)?,
-                updated_at: from_i64(row.get(2)?, "sessions.updated_at")?,
-            });
-        }
-        Ok(summaries)
-    }
-
     /// SQLite's `data_version`: it changes whenever another connection
     /// commits to the database, so a reader polls it to learn of a write
     /// without reading what changed.
@@ -4692,30 +4597,14 @@ impl SessionDatabase {
             .optional()?)
     }
 
-    /// Where a local session works. `None` for a session bound to a remote
-    /// workspace, whose cwd is not a path on this machine, or for no session.
+    /// Where a session works. `None` for no session.
     pub fn local_session_cwd(&self, id: SessionId) -> Result<Option<String>, SessionError> {
-        Ok(self
-            .session_cwd(id)?
-            .filter(|stored| !stored.remote)
-            .map(|stored| stored.cwd))
-    }
-
-    /// Where a session works, and whether that is in a remote workspace.
-    /// `None` for no session.
-    pub fn session_cwd(&self, id: SessionId) -> Result<Option<StoredCwd>, SessionError> {
-        let local = StoredWorkspaceBinding::local_from_cwd("");
         Ok(self
             .connection
             .query_row(
-                "SELECT cwd, workspace_source NOT IN ('', ?2) FROM sessions WHERE id = ?1",
-                params![id.as_bytes().as_slice(), local.trust_anchor().as_str()],
-                |row| {
-                    Ok(StoredCwd {
-                        cwd: row.get(0)?,
-                        remote: row.get(1)?,
-                    })
-                },
+                "SELECT cwd FROM sessions WHERE id = ?1",
+                params![id.as_bytes().as_slice()],
+                |row| row.get(0),
             )
             .optional()?)
     }
@@ -5699,9 +5588,8 @@ fn local_session_locations_on(
     connection: &Connection,
     cwd: Option<&str>,
 ) -> Result<Vec<SessionLocation>, SessionError> {
-    let local = StoredWorkspaceBinding::local_from_cwd("");
     let mut statement = connection.prepare(LOCAL_SESSION_LOCATIONS_QUERY)?;
-    let mut rows = statement.query(params![local.trust_anchor().as_str(), cwd])?;
+    let mut rows = statement.query(params![cwd])?;
     let mut locations = Vec::new();
     while let Some(row) = rows.next()? {
         locations.push(session_location_from_row(row)?);
@@ -5833,18 +5721,6 @@ where
     meta.permission_generation = from_i64(permission_generation, "sessions.permission_generation")?;
     let workspace_binding: StoredWorkspaceBinding =
         deserialize_json(&root.workspace_binding, "sessions.workspace_binding")?;
-    if workspace_binding.trust_anchor().as_str() != root.workspace_source
-        || !workspace_binding.matches_authority_storage_key(&root.workspace_authority)
-        || workspace_binding.principal_id() != root.workspace_principal
-        || workspace_binding.project_key().as_str() != root.workspace_project
-        || workspace_binding.cwd_handle().as_str() != root.workspace_cursor
-        || workspace_binding.cursor_label() != root.workspace_cursor_label.as_deref()
-    {
-        return Err(SessionError::CorruptDatabaseValue {
-            field: "sessions.workspace_binding",
-            reason: "query columns do not match serialized identity".into(),
-        });
-    }
     let write_version = Arc::new(std::sync::atomic::AtomicI64::new(root.write_version));
     let session = Session {
         version: root.format_version,
@@ -5899,9 +5775,7 @@ fn root_on(connection: &Connection, id: SessionId) -> Result<RootRow, SessionErr
         .query_row(
             "SELECT format_version, title, cwd, model, created_at, updated_at, \
                         write_version, logical_bytes, history_item_count, tool_output_count,\
-                        subagent_item_count, token_usage, metadata, workspace_binding,\
-                        workspace_source, workspace_authority, workspace_principal,\
-                        workspace_project, workspace_cursor, workspace_cursor_label \
+                        subagent_item_count, token_usage, metadata, workspace_binding \
                  FROM sessions WHERE id = ?1",
             params![id.as_bytes().as_slice()],
             |row| {
@@ -5920,12 +5794,6 @@ fn root_on(connection: &Connection, id: SessionId) -> Result<RootRow, SessionErr
                     row.get::<_, String>(11)?,
                     row.get::<_, String>(12)?,
                     row.get::<_, String>(13)?,
-                    row.get::<_, String>(14)?,
-                    row.get::<_, String>(15)?,
-                    row.get::<_, String>(16)?,
-                    row.get::<_, String>(17)?,
-                    row.get::<_, String>(18)?,
-                    row.get::<_, Option<String>>(19)?,
                 ))
             },
         )
@@ -5947,12 +5815,6 @@ fn root_on(connection: &Connection, id: SessionId) -> Result<RootRow, SessionErr
                 token_usage,
                 metadata,
                 workspace_binding,
-                workspace_source,
-                workspace_authority,
-                workspace_principal,
-                workspace_project,
-                workspace_cursor,
-                workspace_cursor_label,
             )| {
                 Ok(RootRow {
                     format_version: u32::try_from(format_version).map_err(|_| {
@@ -5983,12 +5845,6 @@ fn root_on(connection: &Connection, id: SessionId) -> Result<RootRow, SessionErr
                     token_usage,
                     metadata,
                     workspace_binding,
-                    workspace_source,
-                    workspace_authority,
-                    workspace_principal,
-                    workspace_project,
-                    workspace_cursor,
-                    workspace_cursor_label,
                 })
             },
         )
@@ -6227,12 +6083,6 @@ impl SerializedRoot {
             token_usage: serialize_json(&session.token_usage, "token usage", MAX_PAYLOAD_BYTES)?,
             metadata: serialize_json(&session.meta, "session metadata", MAX_METADATA_BYTES)?,
             workspace_binding: serialize_json(&binding, "workspace binding", MAX_METADATA_BYTES)?,
-            workspace_source: binding.trust_anchor().as_str().to_owned(),
-            workspace_authority: binding.authority_storage_key(),
-            workspace_principal: binding.principal_id().to_owned(),
-            workspace_project: binding.project_key().as_str().to_owned(),
-            workspace_cursor: binding.cwd_handle().as_str().to_owned(),
-            workspace_cursor_label: binding.cursor_label().map(str::to_owned),
         })
     }
 
@@ -7196,6 +7046,9 @@ fn migrate_to_current(
         if step.to == 65 {
             transaction.execute_batch(crate::messages::COMMISSION_ANSWER_SCHEMA)?;
         }
+        if step.to == 66 {
+            local_sessions::retire_remote_workspaces(&transaction)?;
+        }
         transaction.pragma_update(None, "user_version", step.to)?;
         MIGRATION.report(MigrationEvent::Phase {
             label: COMMIT_PHASE,
@@ -7310,12 +7163,12 @@ fn backfill_workspace_bindings(transaction: &Transaction<'_>) -> Result<(), Sess
              logical_bytes = logical_bytes + length(CAST(?1 AS BLOB)) WHERE id = ?8",
             params![
                 serialized,
-                binding.trust_anchor().as_str(),
+                binding.trust_anchor(),
                 binding.authority_storage_key(),
                 binding.principal_id(),
                 binding.project_key().as_str(),
-                binding.cwd_handle().as_str(),
-                binding.cursor_label(),
+                binding.cwd_handle(),
+                None::<&str>,
                 id,
             ],
         )?;
@@ -7776,10 +7629,8 @@ fn insert_root<M, U, T>(
         "INSERT INTO sessions (\
              id, format_version, title, cwd, model, created_at, updated_at, write_version,\
              logical_bytes, history_item_count, tool_output_count, subagent_item_count,\
-             token_usage, metadata, workspace_binding, workspace_source, workspace_authority,\
-             workspace_principal, workspace_project, workspace_cursor, workspace_cursor_label\
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8, ?9, ?10, ?11, ?12, ?13,\
-                   ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
+             token_usage, metadata, workspace_binding\
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
         params![
             session.id.as_bytes().as_slice(),
             i64::from(session.version),
@@ -7802,12 +7653,6 @@ fn insert_root<M, U, T>(
             serialized.root.token_usage,
             serialized.root.metadata,
             serialized.root.workspace_binding,
-            serialized.root.workspace_source,
-            serialized.root.workspace_authority,
-            serialized.root.workspace_principal,
-            serialized.root.workspace_project,
-            serialized.root.workspace_cursor,
-            serialized.root.workspace_cursor_label,
         ],
     )?;
     Ok(())
@@ -7880,10 +7725,8 @@ fn update_root_values<M, U, T>(
              created_at = ?5, updated_at = ?6, write_version = write_version + 1,\
              logical_bytes = ?7, history_item_count = ?8, tool_output_count = ?9,\
              subagent_item_count = ?10, token_usage = ?11, metadata = ?12,\
-             workspace_binding = ?13, workspace_source = ?14, workspace_authority = ?15,\
-             workspace_principal = ?16, workspace_project = ?17, workspace_cursor = ?18,\
-             workspace_cursor_label = ?19 \
-         WHERE id = ?20 AND write_version = ?21",
+             workspace_binding = ?13 \
+         WHERE id = ?14 AND write_version = ?15",
         params![
             i64::from(session.version),
             session.title,
@@ -7905,12 +7748,6 @@ fn update_root_values<M, U, T>(
             root.token_usage,
             root.metadata,
             root.workspace_binding,
-            root.workspace_source,
-            root.workspace_authority,
-            root.workspace_principal,
-            root.workspace_project,
-            root.workspace_cursor,
-            root.workspace_cursor_label,
             session.id.as_bytes().as_slice(),
             expected,
         ],
@@ -8072,13 +7909,12 @@ fn relocation_revert_blocker_on(
     cwd: &str,
     is_moving: impl Fn(SessionId) -> bool,
 ) -> Result<Option<SessionId>, SessionError> {
-    let local = StoredWorkspaceBinding::local_from_cwd("");
     let mut statement = connection.prepare(
         "SELECT id, json_extract(metadata, '$.pending_revert.file_status') IS NOT NULL \
-         FROM sessions WHERE cwd = ?1 AND workspace_source IN ('', ?2) \
+         FROM sessions WHERE cwd = ?1 \
          AND json_extract(metadata, '$.pending_revert') IS NOT NULL",
     )?;
-    let mut rows = statement.query(params![cwd, local.trust_anchor().as_str()])?;
+    let mut rows = statement.query(params![cwd])?;
     while let Some(row) = rows.next()? {
         let id = id_from_bytes(&row.get::<_, Vec<u8>>(0)?, "sessions.id")?;
         if row.get::<_, bool>(1)? || is_moving(id) {
@@ -8837,6 +8673,7 @@ fn pragma_u64(connection: &Connection, name: &str) -> Result<u64, SessionError> 
 #[cfg(test)]
 mod tests {
     use std::cell::{Cell, RefCell};
+    use std::collections::BTreeSet;
     #[cfg(unix)]
     use std::ffi::OsString;
     use std::ffi::{CStr, c_char, c_void};
@@ -8865,10 +8702,17 @@ mod tests {
     use crate::autopilot::{DECISIONS_TABLE_V24, StoredAutopilotDecision};
     use crate::background::{JobPayload, ShellJobMetadata, TaskEvent, TaskRecord};
     use crate::backups::BACKUPS_DIR;
+    use crate::board::{LinkKind, NewCard};
+    use crate::history_search::{HistoryQuery, HistoryScope};
     use crate::id::{AgentId, Item, RuleId, UUID_VARIANT_BYTE, UUID_VERSION_BYTE};
     use crate::mail_journal::{JournalStatus, MailJournal};
     use crate::memory_journal::{EntryOrigin, JournalChange, MemoryJournal};
-    use crate::permission_state::StructuredPermissionEffect;
+    use crate::permission_state::{
+        PermissionArgumentConstraint, PermissionExecutorKind, PermissionLifetime,
+        PermissionResourceAccess, PermissionResourceConstraint, PermissionResourceKind,
+        PermissionResourceSelector, PermissionRuleRecord, PermissionState, PermissionSubject,
+        StructuredPermissionEffect, StructuredPermissionRule, read_inventory,
+    };
     use crate::secrets::session_secrets_dir;
     use crate::sessions::change_stores::fake::{FakeStore, FakeStores, REFUSED};
     use crate::sessions::sweep::LEGACY_SNAPSHOT_DIRS;
@@ -8882,11 +8726,9 @@ mod tests {
     use crate::shell_runs::{RunOutcome, ShellRun, ShellRuns};
     use crate::state::{WorkspaceTabs, project_scope, read_workspace_tabs, write_workspace_tabs};
     use crate::tool_calls::Provenance;
+    use crate::tool_outputs::ToolOutputStore;
     use crate::usage_ledger::BUCKET_SECONDS;
-    use caudra_workspace::{
-        AuthenticatedPrincipalId, AuthorityIdentity, CwdHandle, ProjectIdentity, ProjectKey,
-        SessionBindingId, SessionWorkspaceBinding, SourceTrustAnchor,
-    };
+    use crate::workspace_binding::LOCAL_SOURCE;
     use rusqlite::config::DbConfig;
     use serde::{Deserialize, Serialize};
     use serde_json::{Value, json};
@@ -8908,7 +8750,6 @@ mod tests {
     /// SQLite's `WALINDEX_LOCK_OFFSET` (120) plus `WAL_CKPT_LOCK` (1).
     #[cfg(target_os = "linux")]
     const WAL_CHECKPOINT_LOCK_BYTE: libc::off_t = 121;
-    const REMOTE_CWD: &str = ".";
     const MISSING_LEGACY_CWD: &str = "/definitely/missing/legacy/project";
     const MODEL: &str = "test/model";
     const SUBAGENT_THINKING: &str = "xhigh";
@@ -9027,6 +8868,7 @@ mod tests {
     const CHILD_TASK: &str = "child-task";
     const OTHER_CHILD_TASK: &str = "other-child-task";
     const WORKTREE_ORIGINS_DOWNGRADE: &str = concat!(
+        local_sessions_downgrade!(),
         call_state_downgrade!(),
         mail_requests_downgrade!(),
         browser_profiles_downgrade!(),
@@ -9036,20 +8878,61 @@ mod tests {
         worktree_origins_downgrade!()
     );
     const WORKTREE_ORIGINS_PREVIOUS_SCHEMA: i64 = 58;
-    const MAIL_REQUESTS_DOWNGRADE: &str =
-        concat!(call_state_downgrade!(), mail_requests_downgrade!());
+    const MAIL_REQUESTS_DOWNGRADE: &str = concat!(
+        local_sessions_downgrade!(),
+        call_state_downgrade!(),
+        mail_requests_downgrade!()
+    );
     const MAIL_REQUESTS_PREVIOUS_SCHEMA: i64 = 63;
     const BROWSER_PROFILES_DOWNGRADE: &str = concat!(
+        local_sessions_downgrade!(),
         call_state_downgrade!(),
         mail_requests_downgrade!(),
         browser_profiles_downgrade!()
     );
     const BROWSER_PROFILES_PREVIOUS_SCHEMA: i64 = 62;
-    const CALL_STATE_DOWNGRADE: &str = call_state_downgrade!();
+    const CALL_STATE_DOWNGRADE: &str =
+        concat!(local_sessions_downgrade!(), call_state_downgrade!());
     const CALL_STATE_PREVIOUS_SCHEMA: i64 = 64;
+    const LOCAL_SESSIONS_PREVIOUS_SCHEMA: i64 = 65;
+    const REMOTE_WORKSPACE_SOURCE: &str = "https://workcell.example";
+    /// A managed sandbox's binding named its provider's proxy endpoint.
+    const SANDBOX_WORKSPACE_SOURCE: &str = "https://sandbox.example";
+    const SEEDED_SESSION_TABLES: [&str; 7] = [
+        "main_history_items",
+        "saved_tool_outputs",
+        "history_search_docs",
+        "history_search_cursors",
+        "background_tasks",
+        "background_transcripts",
+        "board_card_sessions",
+    ];
+    const SEARCHED_WORD: &str = "zephyr";
+    const CARD_TITLE: &str = "card";
+    const PLAN_ID: &str = "plan";
+    const PLAN_PATH: &str = "plan.md";
+    const RULE_OWNER: &str = "caudra";
+    const RULE_CONTRACT: &str = "bash";
+    const RULE_DIGEST: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const CATCH_UP_BUDGET: Duration = Duration::from_secs(60);
+    const REMOTE_SESSION_DELETED: &str =
+        "a session bound to a remote workspace must go as a delete takes it";
+    const SHARED_ROWS_KEPT: &str = "rows a delete leaves to other sessions must stay";
+    const DELETED_TABS_CLOSED: &str = "a deleted session's tab must close and pass on its focus";
+    const LOCAL_HISTORY_FOUND: &str =
+        "history search must find the sessions that stay, and only them";
+    const REVERT_HOLDER_KEPT: &str = "a local session must keep its pending revert";
+    const PLAN_REF_DROPPED: &str = "a plan only a remote workspace held must go";
+    const LOCAL_SESSIONS_KEPT: &str = "local and unbound sessions must stay";
+    const REMOTE_RULES_DROPPED: &str =
+        "rules naming a remote workspace must go, and every other rule stay";
+    const RETIRED_STATE_DROPPED: &str = "remote asset trust and the last sandbox must go";
+    const TRANSFER_VIEW_RESET: &str =
+        "a workbench left on the Transfer view must open on the explorer";
     const OLD_CALL_KEPT: &str =
         "a call journaled before schema 65 must load as it was, uncharged and not started";
     const MEMORY_DOWNGRADE: &str = concat!(
+        local_sessions_downgrade!(),
         call_state_downgrade!(),
         mail_requests_downgrade!(),
         browser_profiles_downgrade!(),
@@ -9063,6 +8946,7 @@ mod tests {
         "an entry stored before schema 62 must load with its body and no provenance";
     const OLD_RUN_KEPT: &str = "a run stored before schema 62 must load with empty counts";
     const MESSAGING_DOWNGRADE: &str = concat!(
+        local_sessions_downgrade!(),
         call_state_downgrade!(),
         mail_requests_downgrade!(),
         browser_profiles_downgrade!(),
@@ -9080,6 +8964,7 @@ mod tests {
     const JOURNAL_CURRENT: &str = "current";
     const JOURNAL_STALE: &str = "stale";
     const BOARD_DOWNGRADE: &str = concat!(
+        local_sessions_downgrade!(),
         call_state_downgrade!(),
         mail_requests_downgrade!(),
         browser_profiles_downgrade!(),
@@ -9093,6 +8978,7 @@ mod tests {
     );
     const BOARD_PREVIOUS_SCHEMA: i64 = 54;
     const COMMIT_ORIGINS_DOWNGRADE: &str = concat!(
+        local_sessions_downgrade!(),
         call_state_downgrade!(),
         mail_requests_downgrade!(),
         browser_profiles_downgrade!(),
@@ -9107,6 +8993,7 @@ mod tests {
     );
     const COMMIT_ORIGINS_PREVIOUS_SCHEMA: i64 = 53;
     const TOOL_CALL_RECORD_DOWNGRADE: &str = concat!(
+        local_sessions_downgrade!(),
         call_state_downgrade!(),
         mail_requests_downgrade!(),
         browser_profiles_downgrade!(),
@@ -10240,11 +10127,14 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         let retry = RuntimeRetry::new(None, &|| false);
         let result: Result<(), _> = retry.run_with_clock(
             RUNTIME_CONNECTION_SETUP,
-            || Err(SessionError::WorkspaceRebindRequired),
+            || Err(SessionError::WorkspaceIdentityImmutable),
             || retry.started,
             |_| unreachable!(),
         );
-        assert!(matches!(result, Err(SessionError::WorkspaceRebindRequired)));
+        assert!(matches!(
+            result,
+            Err(SessionError::WorkspaceIdentityImmutable)
+        ));
     }
 
     #[test]
@@ -12068,36 +11958,6 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         }
     }
 
-    fn remote_binding(
-        source: &str,
-        principal: &str,
-        project: &str,
-        cursor: &str,
-    ) -> StoredWorkspaceBinding {
-        let authority = AuthorityIdentity::new(
-            SourceTrustAnchor::new(source).unwrap(),
-            "authority",
-            "workspace",
-            "generation",
-            "namespace",
-        )
-        .unwrap();
-        let principal = AuthenticatedPrincipalId::new(authority.clone(), principal).unwrap();
-        let project = ProjectIdentity::new(authority.clone(), ProjectKey::new(project).unwrap());
-        StoredWorkspaceBinding::new(
-            SessionWorkspaceBinding::new(
-                SessionBindingId::new(format!("binding-{source}-{cursor}")).unwrap(),
-                authority,
-                principal,
-                project,
-            )
-            .unwrap(),
-            CwdHandle::new(cursor).unwrap(),
-            Some(cursor.into()),
-        )
-        .unwrap()
-    }
-
     fn relocation_request(database: &SessionDatabase, cwd: &str, bulk: bool) -> SessionRelocation {
         SessionRelocation {
             sessions: database
@@ -12761,63 +12621,6 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         );
     }
 
-    #[test]
-    fn relocation_inventory_and_bulk_exclude_remote_and_include_legacy_unbound() {
-        let (_temp, state_dir) = state_dir();
-        let mut database = SessionDatabase::open(&state_dir).unwrap();
-        let local = TestSession::new(MODEL, CWD);
-        let remote = TestSession::new_with_workspace(
-            MODEL,
-            REMOTE_CWD,
-            remote_binding("origin", "principal", "project", "cursor"),
-        );
-        for session in [&local, &remote] {
-            database.save(session, None).unwrap();
-        }
-        database
-            .connection
-            .execute(
-                "UPDATE sessions SET workspace_binding = '{}', workspace_source = '' WHERE id = ?1",
-                params![local.id.as_bytes().as_slice()],
-            )
-            .unwrap();
-        let request = relocation_request(&database, CWD, true);
-        assert_eq!(request.sessions.len(), 1);
-        assert_eq!(request.sessions[0].id, local.id);
-        assert_eq!(
-            database.relocate_sessions(&request).unwrap().sessions_moved,
-            1
-        );
-        let root = root_on(&database.connection, remote.id).unwrap();
-        assert_eq!(root.cwd, REMOTE_CWD);
-        let remote_request = SessionRelocation {
-            sessions: vec![SessionLocation {
-                id: remote.id,
-                title: root.title,
-                cwd: root.cwd,
-                updated_at: root.updated_at,
-                write_version: root.write_version,
-            }],
-            source_cwd: None,
-            destination: RELOCATION_DESTINATION.into(),
-            include_project_usage: false,
-            keep_plan: false,
-        };
-        assert!(matches!(
-            database.relocate_sessions(&remote_request),
-            Err(SessionError::RelocationBlocked {
-                reason: RELOCATION_REMOTE,
-                ..
-            })
-        ));
-        assert_eq!(
-            root_on(&database.connection, local.id)
-                .unwrap()
-                .workspace_binding,
-            "{}"
-        );
-    }
-
     #[test_case(false, true; "new_member")]
     #[test_case(true, false; "deleted_member")]
     #[test_case(true, true; "same_count_different_members")]
@@ -13212,61 +13015,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
     }
 
     #[test]
-    fn local_session_cwd_skips_remote_and_unknown_sessions() {
-        let (_temp, state_dir) = state_dir();
-        let mut database = SessionDatabase::open(&state_dir).unwrap();
-        let local = TestSession::new(MODEL, CWD);
-        let remote = TestSession::new_with_workspace(
-            MODEL,
-            REMOTE_CWD,
-            remote_binding("origin-a", "principal-a", "project", "root"),
-        );
-        database.save(&local, None).unwrap();
-        database.save(&remote, None).unwrap();
-
-        assert_eq!(
-            database.local_session_cwd(local.id).unwrap().as_deref(),
-            Some(CWD)
-        );
-        assert_eq!(database.local_session_cwd(remote.id).unwrap(), None);
-        assert_eq!(
-            database.local_session_cwd(SessionId::generate()).unwrap(),
-            None
-        );
-    }
-
-    #[test]
-    fn session_cwd_tells_a_remote_session_from_a_local_one() {
-        let (_temp, state_dir) = state_dir();
-        let mut database = SessionDatabase::open(&state_dir).unwrap();
-        let local = TestSession::new(MODEL, CWD);
-        let remote = TestSession::new_with_workspace(
-            MODEL,
-            REMOTE_CWD,
-            remote_binding("origin-a", "principal-a", "project", "root"),
-        );
-        database.save(&local, None).unwrap();
-        database.save(&remote, None).unwrap();
-
-        assert_eq!(
-            database.session_cwd(local.id).unwrap(),
-            Some(StoredCwd {
-                cwd: CWD.to_owned(),
-                remote: false
-            })
-        );
-        assert_eq!(
-            database.session_cwd(remote.id).unwrap(),
-            Some(StoredCwd {
-                cwd: REMOTE_CWD.to_owned(),
-                remote: true
-            })
-        );
-        assert_eq!(database.session_cwd(SessionId::generate()).unwrap(), None);
-    }
-
-    #[test]
-    fn local_session_pages_run_newest_first_and_skip_remote_sessions() {
+    fn local_session_pages_run_newest_first() {
         const OTHER_CWD: &str = "/elsewhere";
         const PAGE: usize = 2;
         let (_temp, state_dir) = state_dir();
@@ -13278,16 +13027,6 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
             database.save(&session, None).unwrap();
             saved.push(session);
         }
-        database
-            .save(
-                &TestSession::new_with_workspace(
-                    MODEL,
-                    REMOTE_CWD,
-                    remote_binding("origin", "principal", "project", "cursor"),
-                ),
-                None,
-            )
-            .unwrap();
         let mut expected: Vec<_> = saved
             .iter()
             .filter(|session| session.cwd == CWD)
@@ -13381,125 +13120,19 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
     }
 
     #[test]
-    fn workspace_lookup_separates_origin_principal_project_and_nested_cursor() {
-        let (_temp, state_dir) = state_dir();
-        let mut database = SessionDatabase::open(&state_dir).unwrap();
-        let exact = remote_binding("origin-a", "principal-a", "project", "root");
-        let nested = remote_binding("origin-a", "principal-a", "project", "nested");
-        let other_principal = remote_binding("origin-a", "principal-b", "project", "root");
-        let other_origin = remote_binding("origin-b", "principal-a", "project", "root");
-        for binding in [&exact, &nested, &other_principal, &other_origin] {
-            database
-                .save(
-                    &TestSession::new_with_workspace(MODEL, REMOTE_CWD, binding.clone()),
-                    None,
-                )
-                .unwrap();
-        }
-
-        assert_eq!(database.list_for_workspace(&exact).unwrap().len(), 1);
-        assert_eq!(database.list_for_workspace(&nested).unwrap().len(), 1);
-        assert_eq!(database.list(REMOTE_CWD).unwrap().len(), 4);
-        assert_eq!(
-            database.list_for_workspace_identity(&exact).unwrap().len(),
-            2
-        );
-    }
-
-    #[test]
-    fn workspace_lookup_separates_remote_generations_on_the_same_cursor() {
-        let (_temp, state_dir) = state_dir();
-        let mut database = SessionDatabase::open(&state_dir).unwrap();
-        let first = remote_binding("origin", "principal", "project", "cursor");
-        let second = StoredWorkspaceBinding::new(
-            first.binding().clone(),
-            first.cwd_handle().clone(),
-            Some(NEXT_GENERATION.into()),
-        )
-        .unwrap();
-        for binding in [&first, &second] {
-            database
-                .save(
-                    &TestSession::new_with_workspace(MODEL, REMOTE_CWD, binding.clone()),
-                    None,
-                )
-                .unwrap();
-        }
-
-        assert_eq!(database.list_for_workspace(&first).unwrap().len(), 1);
-        assert_eq!(database.list_for_workspace(&second).unwrap().len(), 1);
-        assert!(!first.exact_scope_eq(&second));
-    }
-
-    #[test]
     fn a_saved_workspace_identity_cannot_be_replaced() {
         let (_temp, state_dir) = state_dir();
         let mut database = SessionDatabase::open(&state_dir).unwrap();
-        let mut session = TestSession::new_with_workspace(
-            MODEL,
-            REMOTE_CWD,
-            remote_binding("origin", "principal", "project", "cursor"),
-        );
+        let mut session = TestSession::new(MODEL, CWD);
         let cursor = database.save(&session, None).unwrap();
-        session.workspace_binding = Some(Box::new(remote_binding(
-            "changed-origin",
-            "principal",
-            "project",
-            "cursor",
+        session.workspace_binding = Some(Box::new(StoredWorkspaceBinding::local_from_cwd(
+            RELOCATION_DESTINATION,
         )));
 
         assert!(matches!(
             database.save(&session, Some(&cursor)),
             Err(SessionError::WorkspaceIdentityImmutable)
         ));
-    }
-
-    #[test_case("/client/canary")]
-    #[test_case("../escape")]
-    #[test_case("nested/../../escape")]
-    fn remote_cwd_persistence_rejects_host_paths_and_traversal(cwd: &str) {
-        let (_temp, state_dir) = state_dir();
-        let mut database = SessionDatabase::open(&state_dir).unwrap();
-        let session = TestSession::new_with_workspace(
-            MODEL,
-            cwd,
-            remote_binding("origin", "principal", "project", "cursor"),
-        );
-        assert!(matches!(
-            database.save(&session, None),
-            Err(SessionError::InvalidRemoteCwd)
-        ));
-        assert!(database.list(cwd).unwrap().is_empty());
-    }
-
-    #[test]
-    fn fresh_cursor_is_persisted_but_workspace_generation_is_immutable() {
-        let (_temp, state_dir) = state_dir();
-        let mut database = SessionDatabase::open(&state_dir).unwrap();
-        let old = remote_binding("origin", "principal", "project", "cursor");
-        let mut session = TestSession::new_with_workspace(MODEL, REMOTE_CWD, old.clone());
-        let cursor = database.save(&session, None).unwrap();
-        let fresh = remote_binding("origin", "principal", "project", "nested");
-        session.replace_workspace_cursor(fresh.clone()).unwrap();
-        session.set_cwd("nested".into());
-        let cursor = database.save(&session, Some(&cursor)).unwrap();
-        assert_eq!(database.list_for_workspace_identity(&old).unwrap().len(), 1);
-        assert_eq!(database.list_for_workspace(&fresh).unwrap().len(), 1);
-        let serialized = serde_json::to_string(&fresh)
-            .unwrap()
-            .replace("\"generation\"", "\"changed-generation\"");
-        let changed: StoredWorkspaceBinding = serde_json::from_str(&serialized).unwrap();
-        session.workspace_binding = Some(Box::new(changed.clone()));
-        assert!(matches!(
-            database.save(&session, Some(&cursor)),
-            Err(SessionError::WorkspaceIdentityImmutable)
-        ));
-        assert!(
-            database
-                .list_for_workspace_identity(&changed)
-                .unwrap()
-                .is_empty()
-        );
     }
 
     #[test]
@@ -17146,6 +16779,408 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
     }
 
     #[test]
+    fn local_sessions_migration_deletes_remote_sessions_as_a_delete_would() {
+        let (_temp, state) = state_dir();
+        let mut database = SessionDatabase::open_state(&state).unwrap();
+        let session_record =
+            PermissionRuleRecord::conversation(command_rule(PermissionLifetime::Conversation))
+                .unwrap();
+        let mut local = searchable_session();
+        local.meta.pending_revert = Some(super::super::PendingConversationRevert {
+            original_head: None,
+            target_head: None,
+            file_status: None,
+        });
+        local.meta.structured_permission_rules = vec![session_record.clone()];
+        let unbound = searchable_session();
+        let remote = searchable_session();
+        let sandbox = searchable_session();
+        let control = searchable_session();
+        for session in [&local, &unbound, &remote, &sandbox, &control] {
+            database.save(session, None).unwrap();
+        }
+        let global_record = PermissionState::open(&state)
+            .unwrap()
+            .insert(
+                Some(PathBuf::from(CWD)),
+                command_rule(PermissionLifetime::Project),
+            )
+            .unwrap();
+        let outputs = ToolOutputStore::new(state.clone());
+        let card = database
+            .create_card(
+                Path::new(CWD),
+                NewCard {
+                    title: CARD_TITLE.to_owned(),
+                    ..NewCard::default()
+                },
+            )
+            .unwrap();
+        let gone = [remote.id, sandbox.id, control.id];
+        for id in gone {
+            outputs.put(id, SEARCHED_WORD).unwrap();
+            database
+                .link_card_session(Path::new(CWD), card.id, id, LinkKind::Launched)
+                .unwrap();
+            let task = id.to_string();
+            database
+                .connection
+                .execute(
+                    "INSERT INTO background_tasks (session_id, invocation_id, payload, bytes) \
+                     VALUES (?1, ?2, '{}', 2)",
+                    params![id.as_bytes().as_slice(), task],
+                )
+                .unwrap();
+            database
+                .connection
+                .execute(
+                    "INSERT INTO background_transcripts \
+                     (session_id, invocation_id, payload, byte_count) VALUES (?1, ?2, x'00', 1)",
+                    params![id.as_bytes().as_slice(), task],
+                )
+                .unwrap();
+            database
+                .connection
+                .execute(
+                    "INSERT INTO agent_sessions (agent_id, session_id, generation, bound_ms) \
+                     VALUES (?1, ?1, 1, 0)",
+                    params![task],
+                )
+                .unwrap();
+        }
+        database
+            .catch_up_history(&HistoryScope::All, Instant::now() + CATCH_UP_BUDGET)
+            .unwrap();
+        write_workspace_tabs(
+            &state,
+            Path::new(CWD),
+            &WorkspaceTabs {
+                open: vec![remote.id, local.id, sandbox.id],
+                focused: Some(remote.id),
+            },
+        )
+        .unwrap();
+        database.delete(control.id, None).unwrap();
+        let seeded = tables_holding(&database.connection, remote.id);
+        for table in SEEDED_SESSION_TABLES {
+            assert!(seeded.contains(table), "{table}");
+        }
+        let connection = &database.connection;
+        connection
+            .execute_batch(local_sessions_downgrade!())
+            .unwrap();
+        let identity = remote_identity();
+        let remote_selector = json!({"match": "remote_subtree", "identity": identity, "scope": []});
+        let mut remote_workcell = serde_json::to_value(&session_record).unwrap();
+        remote_workcell["id"] = json!(RuleId::generate().to_string());
+        remote_workcell["rule"]["subject"] = json!({
+            "kind": "remote_workcell", "identity": identity, "tool": "file_read",
+            "contract": "file.read.v1",
+        });
+        remote_workcell["rule"]["executor"] = json!("remote_workcell");
+        remote_workcell["rule"]["resources"] = json!([{
+            "kind": {"kind": "remote_file", "identity": identity},
+            "selector": {"match": "remote_resource", "identity": identity, "scope": ["file"]},
+            "access": "read",
+        }]);
+        let mut remote_attribute = serde_json::to_value(&session_record).unwrap();
+        remote_attribute["id"] = json!(RuleId::generate().to_string());
+        remote_attribute["rule"]["resources"][0]["attributes"] = json!({"cwd": remote_selector});
+        let with_remote = |record: &PermissionRuleRecord| {
+            let mut records = vec![serde_json::to_value(record).unwrap()];
+            for remote in [&remote_workcell, &remote_attribute] {
+                let mut remote = remote.clone();
+                remote["project"] = json!(record.project);
+                remote["rule"]["lifetime"] = json!(record.rule.lifetime);
+                records.push(remote);
+            }
+            Value::Array(records).to_string()
+        };
+        connection
+            .execute(
+                "UPDATE state SET value = ?3 WHERE scope = ?1 AND key = ?2",
+                params![
+                    STATE_SCOPE_GLOBAL,
+                    PERMISSION_RULES_KEY,
+                    with_remote(&global_record)
+                ],
+            )
+            .unwrap();
+        let plan_target = json!({"kind": "plan_ref", "reference": PLAN_ID});
+        for (id, source) in [
+            (local.id, LOCAL_SOURCE),
+            (remote.id, REMOTE_WORKSPACE_SOURCE),
+            (sandbox.id, SANDBOX_WORKSPACE_SOURCE),
+        ] {
+            connection
+                .execute(
+                    "UPDATE sessions SET workspace_source = ?2 WHERE id = ?1",
+                    params![id.as_bytes().as_slice(), source],
+                )
+                .unwrap();
+        }
+        for (id, path, value) in [
+            (
+                local.id,
+                format!("$.{PERMISSION_METADATA_KEY}"),
+                with_remote(&session_record),
+            ),
+            (
+                unbound.id,
+                "$.plan_target".to_owned(),
+                plan_target.to_string(),
+            ),
+            (
+                unbound.id,
+                "$.plan_path".to_owned(),
+                json!(PLAN_PATH).to_string(),
+            ),
+        ] {
+            connection
+                .execute(
+                    "UPDATE sessions SET \
+                     logical_bytes = logical_bytes - length(CAST(metadata AS BLOB)) \
+                     + length(CAST(json_set(metadata, ?2, json(?3)) AS BLOB)), \
+                     metadata = json_set(metadata, ?2, json(?3)) WHERE id = ?1",
+                    params![id.as_bytes().as_slice(), path, value],
+                )
+                .unwrap();
+        }
+        let project = project_scope(Path::new(CWD));
+        connection
+            .execute(
+                "INSERT OR REPLACE INTO state VALUES \
+                 ('remote-asset:origin', 'trusted', 'true', 0), \
+                 (?1, 'sandbox.last_source', '\"sbx\"', 0), \
+                 (?1, 'ui.workbench', '{\"sidebar\":\"transfer\",\"width\":30}', 0)",
+                params![project],
+            )
+            .unwrap();
+        let bytes_beside_metadata = |connection: &Connection, id: SessionId| -> i64 {
+            connection
+                .query_row(
+                    "SELECT logical_bytes - length(CAST(metadata AS BLOB)) FROM sessions \
+                     WHERE id = ?1",
+                    params![id.as_bytes().as_slice()],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        };
+        let kept = [local.id, unbound.id];
+        let bytes_before = kept.map(|id| bytes_beside_metadata(connection, id));
+        let clock_before = database.board_clock(Path::new(CWD)).unwrap();
+        database
+            .connection
+            .pragma_update(None, "user_version", LOCAL_SESSIONS_PREVIOUS_SCHEMA)
+            .unwrap();
+        drop(database);
+
+        let migrated = SessionDatabase::open_state(&state).unwrap();
+
+        assert_eq!(migrated.stats().unwrap().schema_version, SCHEMA_VERSION);
+        let (_fresh_temp, fresh_state) = state_dir();
+        let fresh = SessionDatabase::open_state(&fresh_state).unwrap();
+        assert_eq!(
+            schema_objects(&migrated),
+            schema_objects(&fresh),
+            "{MIGRATED_MATCHES_FRESH}"
+        );
+        let mut survivors: Vec<_> = migrated
+            .local_session_locations()
+            .unwrap()
+            .into_iter()
+            .map(|session| session.id)
+            .collect();
+        survivors.sort_unstable();
+        let mut expected = kept.to_vec();
+        expected.sort_unstable();
+        assert_eq!(survivors, expected, "{LOCAL_SESSIONS_KEPT}");
+        let connection = &migrated.connection;
+        let deleted_like_control = tables_holding(connection, control.id);
+        let cleanup_kinds = |id: SessionId| -> Vec<String> {
+            connection
+                .prepare("SELECT kind FROM cleanup_jobs WHERE session_id = ?1 ORDER BY kind")
+                .unwrap()
+                .query_map(params![id.as_bytes().as_slice()], |row| row.get(0))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap()
+        };
+        for id in [remote.id, sandbox.id] {
+            assert_eq!(
+                tables_holding(connection, id),
+                deleted_like_control,
+                "{REMOTE_SESSION_DELETED}"
+            );
+            assert_eq!(
+                cleanup_kinds(id),
+                cleanup_kinds(control.id),
+                "{REMOTE_SESSION_DELETED}"
+            );
+        }
+        assert!(
+            migrated.board_clock(Path::new(CWD)).unwrap() > clock_before,
+            "{REMOTE_SESSION_DELETED}"
+        );
+        assert!(
+            migrated.board(Path::new(CWD)).unwrap().cards[0]
+                .sessions
+                .is_empty(),
+            "{REMOTE_SESSION_DELETED}"
+        );
+        let bindings: i64 = connection
+            .query_row("SELECT count(*) FROM agent_sessions", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(bindings, gone.len() as i64, "{SHARED_ROWS_KEPT}");
+        assert_eq!(
+            read_workspace_tabs(&state, Path::new(CWD)).unwrap(),
+            Some(WorkspaceTabs {
+                open: vec![local.id],
+                focused: Some(local.id),
+            }),
+            "{DELETED_TABS_CLOSED}"
+        );
+        let found: HashSet<_> = migrated
+            .search_history(&HistoryQuery::new(SEARCHED_WORD, HistoryScope::All))
+            .unwrap()
+            .hits
+            .into_iter()
+            .map(|hit| hit.reference.session)
+            .collect();
+        assert_eq!(found, HashSet::from(kept), "{LOCAL_HISTORY_FOUND}");
+        let facts = migrated.session_facts(Some(CWD)).unwrap();
+        assert!(
+            facts
+                .iter()
+                .any(|fact| fact.id == local.id && fact.pending_revert),
+            "{REVERT_HOLDER_KEPT}"
+        );
+        assert_eq!(
+            read_inventory(&state).unwrap(),
+            [global_record],
+            "{REMOTE_RULES_DROPPED}"
+        );
+        let local_meta = migrated.load::<Value, Value, Value>(local.id).unwrap().meta;
+        assert_eq!(
+            local_meta.structured_permission_rules,
+            [session_record],
+            "{REMOTE_RULES_DROPPED}"
+        );
+        let unbound_meta = migrated
+            .load::<Value, Value, Value>(unbound.id)
+            .unwrap()
+            .meta;
+        assert_eq!(
+            (unbound_meta.plan_target, unbound_meta.plan_path),
+            (None, None),
+            "{PLAN_REF_DROPPED}"
+        );
+        assert_eq!(
+            kept.map(|id| bytes_beside_metadata(connection, id)),
+            bytes_before
+        );
+        let retired: i64 = connection
+            .query_row(
+                "SELECT count(*) FROM state \
+                 WHERE scope LIKE 'remote-asset:%' OR key = 'sandbox.last_source'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(retired, 0, "{RETIRED_STATE_DROPPED}");
+        let workbench: String = connection
+            .query_row(
+                "SELECT value FROM state WHERE scope = ?1 AND key = 'ui.workbench'",
+                params![project],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&workbench).unwrap(),
+            json!({"sidebar": "explorer", "width": 30}),
+            "{TRANSFER_VIEW_RESET}"
+        );
+    }
+
+    fn searchable_session() -> Session<Value, Value, Value> {
+        let mut session = Session::new(MODEL, CWD);
+        session.replace_messages(vec![json!({
+            "type": "user", "text": SEARCHED_WORD, "origin": "turn",
+            "id": ItemId::generate().to_string(),
+        })]);
+        session
+    }
+
+    fn command_rule(lifetime: PermissionLifetime) -> StructuredPermissionRule {
+        StructuredPermissionRule {
+            subject: PermissionSubject::Native {
+                owner: RULE_OWNER.into(),
+                contract: RULE_CONTRACT.into(),
+            },
+            executor: PermissionExecutorKind::Native,
+            resources: vec![PermissionResourceConstraint {
+                kind: PermissionResourceKind::Command,
+                selector: PermissionResourceSelector::Digest {
+                    digest: RULE_DIGEST.into(),
+                },
+                access: Some(PermissionResourceAccess::Execute),
+                protected: Some(false),
+                attributes: BTreeMap::new(),
+            }],
+            arguments: PermissionArgumentConstraint::Exact {
+                digest: RULE_DIGEST.into(),
+            },
+            lifetime,
+            effect: StructuredPermissionEffect::Allow,
+            family: None,
+        }
+    }
+
+    /// A remote workspace's identity as schema 65 stored it in a rule.
+    fn remote_identity() -> Value {
+        let authority = json!({
+            "version": 2,
+            "trust_anchor": REMOTE_WORKSPACE_SOURCE,
+            "server_id": "server",
+            "workspace_id": "workspace",
+            "workspace_generation": "generation",
+            "resource_namespace_version": "namespace",
+        });
+        json!({
+            "authority": authority,
+            "principal": {"authority": authority, "subject": "principal"},
+            "project": {"authority": authority, "key": "project"},
+        })
+    }
+
+    /// Every table with a row whose `session_id` is the session's.
+    fn tables_holding(connection: &Connection, id: SessionId) -> BTreeSet<String> {
+        let tables: Vec<String> = connection
+            .prepare(
+                "SELECT schema.name FROM sqlite_schema AS schema \
+                 JOIN pragma_table_info(schema.name) AS info \
+                 WHERE schema.type = 'table' AND info.name = 'session_id'",
+            )
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        tables
+            .into_iter()
+            .filter(|table| {
+                connection
+                    .query_row(
+                        &format!("SELECT EXISTS (SELECT 1 FROM {table} WHERE session_id = ?1)"),
+                        params![id.as_bytes().as_slice()],
+                        |row| row.get(0),
+                    )
+                    .unwrap()
+            })
+            .collect()
+    }
+
+    #[test]
     fn worktree_origins_migration_adds_the_table_and_backs_up_the_old_schema() {
         let (_temp, state) = state_dir();
         let database = SessionDatabase::open_state(&state).unwrap();
@@ -17220,6 +17255,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         database
             .connection
             .execute_batch(concat!(
+                local_sessions_downgrade!(),
                 call_state_downgrade!(),
                 mail_requests_downgrade!(),
                 browser_profiles_downgrade!(),
@@ -17576,6 +17612,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         database
             .connection
             .execute_batch(concat!(
+                local_sessions_downgrade!(),
                 call_state_downgrade!(),
                 mail_requests_downgrade!(),
                 browser_profiles_downgrade!(),
@@ -18368,6 +18405,7 @@ CREATE TABLE subagent_history_items (
         connection
             .execute_batch(
                 &full_schema()
+                    .replace(LOCAL_SESSIONS_SCHEMA, "")
                     .replace(crate::messages::COMMISSION_ANSWER_SCHEMA, "")
                     .replace(crate::script_runs::CALL_STATE_COLUMNS, "")
                     .replace(&MAIL_REQUESTS_SCHEMA.concat(), "")
@@ -18504,6 +18542,7 @@ CREATE TABLE subagents (
         connection
             .execute_batch(
                 &full_schema()
+                    .replace(LOCAL_SESSIONS_SCHEMA, "")
                     .replace(crate::messages::COMMISSION_ANSWER_SCHEMA, "")
                     .replace(crate::script_runs::CALL_STATE_COLUMNS, "")
                     .replace(&MAIL_REQUESTS_SCHEMA.concat(), "")

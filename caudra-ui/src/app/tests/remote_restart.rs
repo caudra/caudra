@@ -5,7 +5,7 @@ use caudra_agent::AgentConfig;
 use caudra_agent::agent::subagent::BUILD_FROM_READ_ONLY;
 use caudra_agent::background::RestartSeen;
 use caudra_agent::restart::{MainState, NOTHING_AWAITS_RESUME, ResumeOffer};
-use caudra_agent::session::control::WorkspaceRebindTarget;
+use caudra_agent::session::control::{Transition, WorkspaceRebindTarget};
 use caudra_config::{PermissionsConfig, ResumeInterrupted};
 use caudra_storage::background::{StoredTranscript, TaskRecord, TranscriptWrite};
 use caudra_storage::now_epoch;
@@ -303,11 +303,11 @@ fn continued_after_a_move(remote_resumes: bool) -> (bool, bool) {
     let moved_to = private_tempdir();
     let receipt = linked
         .local
-        .request_rebind(
-            WorkspaceRebindTarget::Local {
+        .request_transition(
+            Transition::Rebind(Box::new(WorkspaceRebindTarget::Local {
                 cwd: moved_to.path().to_path_buf(),
                 permissions: PermissionsConfig::default(),
-            },
+            })),
             &app,
         )
         .unwrap()

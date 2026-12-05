@@ -111,14 +111,6 @@ impl App {
             let action = self.update_prompt.handle_mouse(event);
             return self.handle_update_prompt(action);
         }
-        if self.sandbox_manager.is_open() {
-            self.clear_control_hovers();
-            self.autoscroll = None;
-            self.selection_state = None;
-            let action = self.sandbox_manager.handle_mouse(event);
-            self.handle_sandbox_action(action);
-            return Vec::new();
-        }
         #[cfg(debug_assertions)]
         if let Some(actions) = self.handle_grab_mouse(event) {
             return actions;
@@ -1065,11 +1057,6 @@ impl App {
             self.image_viewer.scroll(column, row, delta);
             return;
         }
-        if self.sandbox_manager.is_open() {
-            self.sandbox_manager
-                .scroll_at(Position::new(column, row), delta);
-            return;
-        }
         if self.permissions_picker.is_open() {
             self.permissions_picker
                 .scroll_at(Position::new(column, row), delta);
@@ -1427,11 +1414,6 @@ impl App {
             StatusBarHitTarget::Link => {
                 self.clear_control_hovers();
                 self.open_link_modal();
-                Vec::new()
-            }
-            StatusBarHitTarget::Sandbox => {
-                self.clear_control_hovers();
-                self.open_sandbox("");
                 Vec::new()
             }
             StatusBarHitTarget::Decisions => {
@@ -1814,12 +1796,8 @@ impl App {
                     .iter()
                     .any(|chat| chat.task_id().is_some_and(|id| **id == task_id))
             });
-        if self.workspace_session.is_some() {
-            self.chats[self.active_chat].update_hover_remote(row, col, area, known_task_target);
-        } else {
-            let cwd = PathBuf::from(&self.state.session.cwd);
-            self.chats[self.active_chat].update_hover(row, col, area, known_task_target, &cwd);
-        }
+        let cwd = PathBuf::from(&self.state.session.cwd);
+        self.chats[self.active_chat].update_hover(row, col, area, known_task_target, &cwd);
     }
 
     /// The commit under the pointer in the transcript. A reference is
@@ -1831,9 +1809,6 @@ impl App {
 
     /// The mention under the pointer in the transcript.
     fn transcript_mention_at(&self, row: u16, col: u16) -> Option<Mention> {
-        if self.workspace_session.is_some() {
-            return self.chats[self.active_chat].mention_at_remote(row, col, self.msg_area());
-        }
         let cwd = PathBuf::from(&self.state.session.cwd);
         self.chats[self.active_chat].mention_at(row, col, self.msg_area(), &cwd)
     }

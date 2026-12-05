@@ -48,8 +48,6 @@ enum Reach {
     Pattern(String),
     Template(String),
     Any,
-    Remote,
-    RemoteUnder,
     Hidden,
 }
 
@@ -63,9 +61,7 @@ enum Start {
 fn exact_selector(selector: &PermissionResourceSelector) -> bool {
     matches!(
         selector,
-        PermissionResourceSelector::Exact { .. }
-            | PermissionResourceSelector::Digest { .. }
-            | PermissionResourceSelector::RemoteResource { .. }
+        PermissionResourceSelector::Exact { .. } | PermissionResourceSelector::Digest { .. }
     )
 }
 
@@ -90,8 +86,6 @@ fn reach(
         PermissionResourceSelector::CommandTemplate { definition } => {
             Reach::Template(command_template_phrase(definition))
         }
-        PermissionResourceSelector::RemoteResource { .. } => Reach::Remote,
-        PermissionResourceSelector::RemoteSubtree { .. } => Reach::RemoteUnder,
         PermissionResourceSelector::Exact { .. } | PermissionResourceSelector::Digest { .. } => {
             known(Reach::Exact)
         }
@@ -169,8 +163,6 @@ fn pattern_words(pattern: &str) -> String {
 /// The object of a sentence about one resource: what it reaches.
 fn reach_object(resource: &PermissionResourceConstraint, reach: &Reach) -> String {
     match (&resource.kind, reach) {
-        (_, Reach::Remote) => "this remote resource".into(),
-        (_, Reach::RemoteUnder) => "this remote resource and everything under it".into(),
         (PermissionResourceKind::Command, Reach::Exact(command)) => {
             format!("exactly `{}`", review_text(command))
         }
@@ -480,9 +472,6 @@ pub(crate) fn tool_words(
         }
         PermissionSubject::Lua { plugin, .. } => {
             format!("{tool} from plugin {}", review_text(plugin))
-        }
-        PermissionSubject::RemoteWorkcell { .. } | PermissionSubject::RemoteNative { .. } => {
-            format!("{tool} on a remote workspace")
         }
         PermissionSubject::UnknownLegacy { .. } => format!("{tool} (unverified tool)"),
     }

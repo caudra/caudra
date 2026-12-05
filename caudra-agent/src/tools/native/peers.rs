@@ -431,10 +431,7 @@ pub(crate) fn session(ctx: &ToolContext) -> Result<PeerSession, ToolError> {
         .features
         .require(Feature::AgentMessaging)
         .map_err(|error| ToolError::new(ToolFailure::Denied, error.to_string()))?;
-    if ctx.audience != ToolAudience::MAIN
-        || ctx.workspace_session.is_some()
-        || ctx.host_cwd.is_some()
-    {
+    if ctx.audience != ToolAudience::MAIN {
         return Err(ToolError::new(ToolFailure::Denied, UNAVAILABLE));
     }
     ctx.session_id

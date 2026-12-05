@@ -130,9 +130,6 @@ pub struct RuntimeDeps {
     /// The scripts the bundled scope lists. `None` lists the ones installed at each scan, as
     /// [`bundled_automations`] has them; tests pass their own.
     pub bundled: Option<Vec<BundledAutomation>>,
-    /// The project lives on another machine, so only the user's own and the bundled scripts
-    /// apply.
-    pub remote: bool,
     pub features: FeatureFlags,
     /// Refuses the scripts this frontend cannot serve.
     pub frontend: Frontend,
@@ -287,7 +284,6 @@ struct Manager {
     cwd: PathBuf,
     user_config_dir: Option<PathBuf>,
     bundled: Option<Vec<BundledAutomation>>,
-    remote: bool,
     features: FeatureFlags,
     frontend: Frontend,
     catalog: Catalog,
@@ -406,8 +402,8 @@ impl Manager {
         let (booting, booted) = flume::bounded(0);
         let user_config_dir = deps.user_config_dir.or_else(|| config_dir().ok());
         let directories = AutomationDirs::resolve(
-            (!deps.remote).then(|| session_dir(&deps.state_dir, deps.session_id)),
-            (!deps.remote).then_some(deps.cwd.as_path()),
+            Some(session_dir(&deps.state_dir, deps.session_id)),
+            Some(deps.cwd.as_path()),
             user_config_dir.as_deref(),
         );
         let shared = Arc::new(Shared::new(
@@ -429,7 +425,6 @@ impl Manager {
             cwd: deps.cwd,
             user_config_dir,
             bundled: deps.bundled,
-            remote: deps.remote,
             features: deps.features,
             frontend: deps.frontend,
             catalog: Catalog::default(),
@@ -1233,7 +1228,7 @@ impl Manager {
     async fn delete(&mut self, name: &str) -> Result<AutomationResponse, AutomationError> {
         let directories = AutomationDirs::resolve(
             self.shared.directories.session.clone(),
-            (!self.remote).then_some(self.cwd.as_path()),
+            Some(self.cwd.as_path()),
             self.user_config_dir.as_deref(),
         );
         let path = self.catalog.delete_path(name, &directories)?;
@@ -2066,7 +2061,7 @@ impl Manager {
         };
         let stop = Arc::new(Stop::default());
         let host = FiringHost {
-            cwd: (!self.remote).then(|| self.cwd.clone()),
+            cwd: self.cwd.clone(),
             fire_id: fire_id.clone(),
             commands: self.shared.commands.clone(),
             stop: Arc::clone(&stop),
@@ -2971,24 +2966,15 @@ impl Manager {
                 installed.as_slice()
             }
         };
-        self.catalog = if self.remote {
-            Catalog::scan_user_only(
-                self.user_config_dir.as_deref(),
-                bundled,
-                self.features,
-                self.frontend,
-            )
-        } else {
-            Catalog::scan_with(
-                &self.state_dir,
-                self.shared.directories.session.as_deref(),
-                &self.cwd,
-                self.user_config_dir.as_deref(),
-                bundled,
-                self.features,
-                self.frontend,
-            )
-        };
+        self.catalog = Catalog::scan_with(
+            &self.state_dir,
+            self.shared.directories.session.as_deref(),
+            &self.cwd,
+            self.user_config_dir.as_deref(),
+            bundled,
+            self.features,
+            self.frontend,
+        );
         for resolved in self.catalog.entries() {
             self.functions
                 .entry(resolved.entry.digest.clone())
@@ -3956,7 +3942,6 @@ state.seen = seen;"#;
                 cwd: self.temp.path().join(PROJECT_DIR),
                 user_config_dir: Some(self.temp.path().join(CONFIG_DIR)),
                 bundled: Some(Vec::new()),
-                remote: false,
                 features: FeatureFlags::all(),
                 frontend: Frontend::Tui,
                 config: AutomationsConfig::default(),

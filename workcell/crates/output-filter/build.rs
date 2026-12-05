@@ -3,7 +3,7 @@
 //! Concatenation happens at build time so a corpus refresh cannot introduce a
 //! duplicate rule name or a syntax error without failing the build. The runtime
 //! then parses a single embedded document instead of walking a directory, which
-//! keeps rule loading independent of the filesystem the server is pointed at.
+//! keeps rule loading independent of the filesystem the host runs on.
 
 use std::collections::BTreeMap;
 use std::path::Path;

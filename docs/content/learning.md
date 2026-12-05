@@ -17,7 +17,7 @@ Each interactive session (the TUI, the SDK and ACP) runs a learner for its proje
 
 While a project has no [memory notes](/docs/memory/), its first 2 runs of the day need only 3 typed messages and 10 minutes since the last run. The notes from these runs are available to later sessions.
 
-The learner runs at most 8 times a day in a project, not counting `skipped` runs. [Dreams](#dreams) do not count toward these 8. A lease in the state database keeps two Caudra processes from learning the same project at once. `--print` runs, ephemeral sessions, and remote workspaces never learn.
+The learner runs at most 8 times a day in a project, not counting `skipped` runs. [Dreams](#dreams) do not count toward these 8. A lease in the state database keeps two Caudra processes from learning the same project at once. `--print` runs and ephemeral sessions never learn.
 
 The first run in a project reads the last 7 days. Each later run reads from where the last one stopped.
 
@@ -59,7 +59,7 @@ The learner reports its findings, and Caudra checks every item before it writes 
 | `global` | `~/.config/caudra/AGENTS.md` | Your own preferences, in every project |
 | `memory` | Project memory notes | Detail too long or narrow for an always-loaded file |
 
-With both `global` and `memory` on, the learner can also add a note to your [global memory](/docs/memory/#global-memory), in the collection the project writes to. Such a note holds in every project, such as how you work or which tools your machine has. The learner cannot read global memory, so Caudra drops a global note whose name the collection already holds. It writes no global note for a remote session or while the collection's folder is missing.
+With both `global` and `memory` on, the learner can also add a note to your [global memory](/docs/memory/#global-memory), in the collection the project writes to. Such a note holds in every project, such as how you work or which tools your machine has. The learner cannot read global memory, so Caudra drops a global note whose name the collection already holds. It writes no global note while the collection's folder is missing.
 
 In a linked git worktree, the project and local files are the worktree's own, which its sessions load.
 

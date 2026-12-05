@@ -29,12 +29,11 @@ use caudra_providers::provider::available_model_specs;
 use caudra_serve::MailLink;
 use caudra_storage::id::SessionId;
 use caudra_storage::sessions::StoredMode;
-use caudra_storage::workspace_binding::StoredWorkspaceBinding;
 use caudra_storage::{EphemeralRoot, StateDir, hold_instance};
 use caudra_workcell::automation_http_client;
 
 use super::workcell_runtime::WorkcellRuntime;
-use crate::cli::{Cli, WorkcellSelectorArgs};
+use crate::cli::Cli;
 use crate::setup::{self, LoggingGuard};
 use crate::startup::Startup;
 
@@ -184,110 +183,77 @@ fn stored_tools(features: FeatureFlags) -> Result<Arc<ToolRegistry>> {
 )]
 fn runtime_resolver(
     storage: StateDir,
-    selection: WorkcellSelectorArgs,
     startup: Startup,
     runs_lua: bool,
     skipped: Skipped,
     HostReach { peer_host, forks }: HostReach,
 ) -> AcpRuntimeResolver {
     let change_stores = ChangeStores::default();
-    Arc::new(
-        move |cwd: PathBuf, stored: Option<StoredWorkspaceBinding>| {
-            let resolve = || -> Result<AcpRuntime> {
-                let mut selection = selection.clone();
-                startup.features.require_source(stored.as_ref())?;
-                if let Some(binding) = &stored {
-                    super::sandbox::recover_binding_source(&mut selection, &storage, binding)?;
-                }
-                let registry = Arc::new(ToolRegistry::default());
-                let runtime = Arc::new(WorkcellRuntime::initialize_session(
-                    &selection,
-                    &cwd,
-                    &storage,
-                    &registry,
-                    startup.features,
-                )?);
-                if !runtime.is_remote() {
-                    super::adopt_checkout_state(&storage, &cwd);
-                    super::reconcile_worktrees(&storage, &cwd);
-                }
-                if stored.is_some() {
-                    StoredWorkspaceBinding::validate_resume_identity(
-                        stored.as_ref(),
-                        runtime.stored_binding(),
-                    )?;
-                }
-                let plugin_host =
-                    super::plugin_host(runs_lua, Arc::clone(&registry), Some(cwd.clone()), false)?;
-                let mut config =
-                    super::load_settings(&plugin_host, &startup, &cwd, runtime.is_remote())?
-                        .into_config_with_plugin_tools(false, &plugin_host.tool_names())?;
-                config.storage.snapshots.enabled &= !skipped.snapshots;
-                config.permissions = if runtime.is_remote() {
-                    caudra_config::load_global_permissions()
-                } else {
-                    load_permissions(&cwd)
-                };
-                super::apply_startup_policy(&mut config, startup.features);
-                config.permissions.yolo |= config.always_yolo;
-                config.validate()?;
-                if let Some(host) = runtime.local_host() {
-                    host.websearch().apply(&config.websearch);
-                }
-                super::configure_native_tools(&config);
-                super::install_native_permission_rules(&plugin_host.plugin_rules(), &cwd, &config.agent.memory);
-                let seed_permission_mode = Some(super::permission_mode_seed(&config));
-                let packs = config.agent.builtin_skills.packs();
-                let custom_commands = match runtime.remote_project_context() {
-                    _ if skipped.commands => Vec::new(),
-                    Some(context) => command::discover_remote_commands(context, &packs),
-                    None => command::discover_commands(&cwd, &packs),
-                };
-                Ok(AcpRuntime {
-                    custom_commands: Arc::from(custom_commands),
-                    prompt_slots: Some(Arc::new(plugin_host.event_handle())),
-                    session_hooks: Some(Arc::new(plugin_host.event_handle())),
-                    host_lua: Some(Arc::new(SessionLua {
-                        lua: plugin_host.event_handle(),
-                        forks: Arc::clone(&forks),
-                    }) as Arc<dyn HostLua>),
-                    prompt_profiles: Arc::new(PromptProfileCatalog::discover_user(
-                        config.agent.builtin_skills.pstack,
-                    )),
-                    config: config.agent,
-                    permissions_config: config.permissions,
-                    decisions_config: config.decisions,
-                    seed_permission_mode,
-                    snapshots: config.storage.snapshots,
-                    change_stores: runtime.change_stores(&storage, &change_stores),
-                    plugin_rules: plugin_host.plugin_rules(),
-                    registry,
-                    workspace_binding: runtime.stored_binding().cloned(),
-                    workspace_session: runtime.workspace_session().cloned(),
-                    remote_project_context: runtime.remote_project_context().cloned(),
-                    local_documents: runtime.local_documents().cloned(),
-                    automations: config.automations,
-                    autopilot: config.autopilot,
-                    automation_http: automation_http_client(),
-                    peer_host: peer_host.clone().filter(|_| !runtime.is_remote()),
-                    remote_environment: runtime.is_remote().then(|| {
-                        caudra_agent::headless::RemoteEnvironment {
-                            cwd: runtime.display().cwd.clone(),
-                            platform: runtime.display().platform.clone(),
-                        }
-                    }),
-                    guard: Some(Box::new(SessionResources {
-                        plugin_host: Some(plugin_host),
-                        _runtime: runtime,
-                    })),
-                    ..AcpRuntime::default()
-                })
+    Arc::new(move |cwd: PathBuf| {
+        let resolve = || -> Result<AcpRuntime> {
+            let registry = Arc::new(ToolRegistry::default());
+            let runtime = Arc::new(WorkcellRuntime::initialize_session(
+                &cwd,
+                &registry,
+                startup.features,
+            )?);
+            super::adopt_checkout_state(&storage, &cwd);
+            super::reconcile_worktrees(&storage, &cwd);
+            let plugin_host =
+                super::plugin_host(runs_lua, Arc::clone(&registry), Some(cwd.clone()), false)?;
+            let mut config = super::load_settings(&plugin_host, &startup, &cwd)?
+                .into_config_with_plugin_tools(false, &plugin_host.tool_names())?;
+            config.storage.snapshots.enabled &= !skipped.snapshots;
+            config.permissions = load_permissions(&cwd);
+            super::apply_startup_policy(&mut config, startup.features);
+            config.permissions.yolo |= config.always_yolo;
+            config.validate()?;
+            runtime.host().websearch().apply(&config.websearch);
+            super::configure_native_tools(&config);
+            super::install_native_permission_rules(
+                &plugin_host.plugin_rules(),
+                &cwd,
+                &config.agent.memory,
+            );
+            let seed_permission_mode = Some(super::permission_mode_seed(&config));
+            let packs = config.agent.builtin_skills.packs();
+            let custom_commands = if skipped.commands {
+                Vec::new()
+            } else {
+                command::discover_commands(&cwd, &packs)
             };
-            resolve().map_err(|error| {
-                format!("ACP runtime resolution failed; detached, no local fallback: {error}")
+            Ok(AcpRuntime {
+                custom_commands: Arc::from(custom_commands),
+                prompt_slots: Some(Arc::new(plugin_host.event_handle())),
+                session_hooks: Some(Arc::new(plugin_host.event_handle())),
+                host_lua: Some(Arc::new(SessionLua {
+                    lua: plugin_host.event_handle(),
+                    forks: Arc::clone(&forks),
+                }) as Arc<dyn HostLua>),
+                prompt_profiles: Arc::new(PromptProfileCatalog::discover_user(
+                    config.agent.builtin_skills.pstack,
+                )),
+                config: config.agent,
+                permissions_config: config.permissions,
+                decisions_config: config.decisions,
+                seed_permission_mode,
+                snapshots: config.storage.snapshots,
+                change_stores: runtime.change_stores(&storage, &change_stores),
+                plugin_rules: plugin_host.plugin_rules(),
+                registry,
+                automations: config.automations,
+                autopilot: config.autopilot,
+                automation_http: automation_http_client(),
+                peer_host: peer_host.clone(),
+                guard: Some(Box::new(SessionResources {
+                    plugin_host: Some(plugin_host),
+                    _runtime: runtime,
+                })),
+                ..AcpRuntime::default()
             })
-        },
-    )
+        };
+        resolve().map_err(|error| format!("ACP runtime resolution failed: {error}"))
+    })
 }
 
 pub fn run(model_arg: Option<&str>, cli: &Cli) -> Result<()> {
@@ -364,7 +330,7 @@ pub(super) fn prepare(
     caudra_config::load_global_env_file();
 
     let mut plugin_host = super::cli_plugin_host(cli, Arc::new(ToolRegistry::default()))?;
-    let mut config = super::load_settings(&plugin_host, &cli.startup, &cwd, true)?
+    let mut config = super::load_global_settings(&plugin_host, &cli.startup)?
         .into_config_with_plugin_tools(false, &plugin_host.tool_names())
         .context("invalid config")?;
     config.permissions = caudra_config::load_global_permissions();
@@ -429,7 +395,6 @@ pub(super) fn prepare(
             stored_tools,
             runtime_resolver: runtime_resolver(
                 storage.clone(),
-                cli.workcell.clone(),
                 cli.startup.clone(),
                 cli.runs_lua(),
                 Skipped {

@@ -2,12 +2,10 @@
 
 use caudra_providers::ThinkingConfig;
 use caudra_storage::thinking::EFFORT_LEVELS;
-use caudra_workspace::WorkspaceControlCommand;
 use test_case::test_case;
 
 use super::automation::parse_automations_command;
 use super::autopilot::{AutopilotCommand, parse_autopilot_command};
-use super::sandbox::parse_sandbox_command;
 use super::tasks::parse_task_command;
 use super::{is_goal_clear, search_tab};
 use crate::components::command::grammar::{ArgKind, Subcommand};
@@ -20,7 +18,6 @@ use crate::components::worktree_picker::WorktreeView;
 
 const AN_ID: &str = "x1";
 const THE_WORDS: &str = "some words";
-const ACKNOWLEDGE: &str = "acknowledge";
 
 fn subcommands(name: &str) -> &'static [Subcommand<'static>] {
     BUILTIN_COMMANDS
@@ -106,23 +103,6 @@ fn every_automations_subcommand_parses() {
 fn every_tasks_subcommand_parses() {
     for (_, line) in lines("/tasks") {
         assert!(parse_task_command(&line).is_some(), "{line}");
-    }
-}
-
-#[test]
-fn every_sandbox_subcommand_parses() {
-    for (_, line) in lines("/sandbox") {
-        assert!(parse_sandbox_command(&line).is_some(), "{line}");
-    }
-}
-
-#[test]
-fn every_remote_subcommand_parses() {
-    for (name, line) in lines("/remote") {
-        match WorkspaceControlCommand::parse(&line) {
-            Ok(_) => {}
-            Err(error) => assert!(name == ACKNOWLEDGE && !error.starts_with("Usage"), "{line}"),
-        }
     }
 }
 

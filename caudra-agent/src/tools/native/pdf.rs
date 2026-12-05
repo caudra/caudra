@@ -27,7 +27,7 @@ use futures_lite::future;
 use serde::Serialize;
 use serde_json::{Value, json};
 use smol::Timer;
-use workcell_mcp_web::MAX_EXTRACTED_TEXT_BYTES;
+use workcell_web::MAX_EXTRACTED_TEXT_BYTES;
 
 use super::typst::{
     MAX_PREVIEW_PAGES, UNWRITABLE_NAME, UntilStopped, WhenUnsettled, ask, canonical,
@@ -44,13 +44,14 @@ use crate::tools::registry::{
     PlanModeAccess, Tool, ToolEffect, ToolError, ToolExecResult, ToolFailure, ToolInvocation,
 };
 use crate::tools::{
-    DescriptionContext, LockKey, PathGuards, ToolAudience, ToolContext, relative_path, resolve_path,
+    DescriptionContext, PathGuards, ToolAudience, ToolContext, relative_path, resolve_path,
 };
 use crate::types::ToolOutput;
 
 pub const NAME: &str = "pdf";
 pub const DESCRIPTION: &str = "Reads, renders, takes images from and compares PDF files for the `pdf` module of the `code` tool.";
-pub const UNAVAILABLE: &str = "pdf is unavailable: it works on this machine's files, and this session's tools run on another host, or the profile or `disabled_tools` turns off the `files` tool group";
+pub const UNAVAILABLE: &str =
+    "pdf is unavailable: the profile or `disabled_tools` turns off the `files` tool group";
 const ACTION_FIELD: &str = "action";
 const PATH_FIELD: &str = "path";
 const A_FIELD: &str = "a";
@@ -149,10 +150,6 @@ impl Tool for PdfTool {
     fn parse(&self, input: &Value) -> Result<Box<dyn ToolInvocation>, ParseError> {
         PdfCall::parse(input).map(|call| Box::new(call) as Box<dyn ToolInvocation>)
     }
-}
-
-pub fn available(ctx: &ToolContext) -> bool {
-    ctx.workspace_session.is_none()
 }
 
 /// What the call asks of the engine besides the PDFs.
@@ -564,9 +561,6 @@ impl ToolInvocation for PdfCall {
         ctx: &'a ToolContext,
     ) -> BoxFuture<'a, Result<Option<PermissionIntent>, ToolError>> {
         Box::pin(async move {
-            if !available(ctx) {
-                return Err(ToolError::new(ToolFailure::Other, UNAVAILABLE));
-            }
             if self.action == PdfAction::Render && !ctx.model.supports_vision() {
                 return Err(ToolError::new(ToolFailure::InvalidInput, NO_VISION));
             }
@@ -852,10 +846,9 @@ impl PdfCall {
             WhenUnsettled::Ask,
         )
         .await?;
-        let keys: Vec<LockKey> = paths.iter().cloned().map(LockKey::Local).collect();
         ctx.cancel
             .race(future::or(
-                async { Some(ctx.path_locks.acquire(&keys, &[]).await) },
+                async { Some(ctx.path_locks.acquire(paths, &[]).await) },
                 async {
                     Timer::after(OUTPUT_LOCK_WAIT).await;
                     None

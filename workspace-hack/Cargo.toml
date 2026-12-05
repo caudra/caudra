@@ -100,7 +100,6 @@ rustc-hash = { version = "2" }
 rustix = { version = "1", default-features = false, features = ["fs", "net", "process", "std"] }
 rustls = { version = "0.23", default-features = false, features = ["prefer-post-quantum", "ring", "std", "tls12"] }
 rustls-webpki = { version = "0.103", default-features = false, features = ["aws-lc-rs", "ring", "std"] }
-schemars = { version = "1", features = ["chrono04"] }
 semver = { version = "1", features = ["serde"] }
 serde = { version = "1", features = ["alloc", "derive", "rc"] }
 serde_core = { version = "1", features = ["alloc", "rc"] }
@@ -118,7 +117,7 @@ syntect = { version = "5", default-features = false, features = ["default-fancy"
 thiserror = { version = "2" }
 time = { version = "0.3", features = ["formatting", "local-offset", "macros", "parsing", "serde"] }
 tinystr = { version = "0.8", features = ["serde", "zerovec"] }
-tokio = { version = "1", features = ["fs", "io-std", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "test-util"] }
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "test-util"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 tokio-tungstenite = { version = "0.27", default-features = false, features = ["connect", "rustls-tls-native-roots"] }
 tokio-util = { version = "0.7", features = ["codec", "compat", "io", "rt"] }
@@ -127,13 +126,12 @@ toml_parser = { version = "1" }
 toml_writer = { version = "1" }
 tracing = { version = "0.1" }
 tracing-core = { version = "0.1" }
-tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 tungstenite = { version = "0.27", default-features = false, features = ["__rustls-tls", "handshake"] }
 typenum = { version = "1", default-features = false, features = ["const-generics"] }
 unic-langid-impl = { version = "0.9", default-features = false, features = ["serde"] }
 unicode-normalization = { version = "0.1" }
 url = { version = "2", features = ["serde"] }
-uuid = { version = "1", features = ["v4", "v7"] }
+uuid = { version = "1", default-features = false, features = ["std", "v4", "v7"] }
 wasmtime-internal-core = { version = "50", default-features = false, features = ["anyhow", "serde", "std"] }
 winnow = { version = "1" }
 writeable = { version = "0.6", default-features = false, features = ["alloc"] }
@@ -232,7 +230,6 @@ rustc-hash = { version = "2" }
 rustix = { version = "1", default-features = false, features = ["fs", "net", "process", "std"] }
 rustls = { version = "0.23", default-features = false, features = ["prefer-post-quantum", "ring", "std", "tls12"] }
 rustls-webpki = { version = "0.103", default-features = false, features = ["aws-lc-rs", "ring", "std"] }
-schemars = { version = "1", features = ["chrono04"] }
 semver = { version = "1", features = ["serde"] }
 serde = { version = "1", features = ["alloc", "derive", "rc"] }
 serde_core = { version = "1", features = ["alloc", "rc"] }
@@ -253,7 +250,7 @@ thiserror = { version = "2" }
 time = { version = "0.3", features = ["formatting", "local-offset", "macros", "parsing", "serde"] }
 time-macros = { version = "0.2", default-features = false, features = ["formatting", "parsing", "serde"] }
 tinystr = { version = "0.8", features = ["serde", "zerovec"] }
-tokio = { version = "1", features = ["fs", "io-std", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "test-util"] }
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "test-util"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 tokio-tungstenite = { version = "0.27", default-features = false, features = ["connect", "rustls-tls-native-roots"] }
 tokio-util = { version = "0.7", features = ["codec", "compat", "io", "rt"] }
@@ -262,13 +259,12 @@ toml_parser = { version = "1" }
 toml_writer = { version = "1" }
 tracing = { version = "0.1" }
 tracing-core = { version = "0.1" }
-tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 tungstenite = { version = "0.27", default-features = false, features = ["__rustls-tls", "handshake"] }
 typenum = { version = "1", default-features = false, features = ["const-generics"] }
 unic-langid-impl = { version = "0.9", default-features = false, features = ["serde"] }
 unicode-normalization = { version = "0.1" }
 url = { version = "2", features = ["serde"] }
-uuid = { version = "1", features = ["v4", "v7"] }
+uuid = { version = "1", default-features = false, features = ["std", "v4", "v7"] }
 wasmtime-internal-core = { version = "50", default-features = false, features = ["anyhow", "serde", "std"] }
 winnow = { version = "1" }
 writeable = { version = "0.6", default-features = false, features = ["alloc"] }
@@ -281,7 +277,6 @@ zlib-rs = { version = "0.6" }
 zune-jpeg = { version = "0.5" }
 
 [target.x86_64-unknown-linux-gnu.dependencies]
-chrono = { version = "0.4", default-features = false, features = ["serde"] }
 event-listener-strategy = { version = "0.5" }
 hyper-rustls = { version = "0.27", default-features = false, features = ["aws-lc-rs", "http1", "http2", "native-tokio", "ring", "rustls-platform-verifier", "tls12"] }
 linux-raw-sys = { version = "0.12", default-features = false, features = ["auxvec", "elf", "errno", "general", "if_ether", "ioctl", "net", "netlink", "no_std", "prctl", "system", "xdp"] }
@@ -297,11 +292,10 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc
 toml_edit = { version = "0.25" }
 tower = { version = "0.5", default-features = false, features = ["make", "retry", "timeout"] }
 tower-http = { version = "0.6", default-features = false, features = ["compression-gzip", "follow-redirect"] }
-uuid = { version = "1", default-features = false, features = ["serde"] }
+uuid = { version = "1", features = ["serde"] }
 zbus = { version = "5" }
 
 [target.x86_64-unknown-linux-gnu.build-dependencies]
-chrono = { version = "0.4", default-features = false, features = ["serde"] }
 event-listener-strategy = { version = "0.5" }
 hyper-rustls = { version = "0.27", default-features = false, features = ["aws-lc-rs", "http1", "http2", "native-tokio", "ring", "rustls-platform-verifier", "tls12"] }
 linux-raw-sys = { version = "0.12", default-features = false, features = ["auxvec", "elf", "errno", "general", "if_ether", "ioctl", "net", "netlink", "no_std", "prctl", "system", "xdp"] }
@@ -314,11 +308,10 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc
 toml_edit = { version = "0.25" }
 tower = { version = "0.5", default-features = false, features = ["make", "retry", "timeout"] }
 tower-http = { version = "0.6", default-features = false, features = ["compression-gzip", "follow-redirect"] }
-uuid = { version = "1", default-features = false, features = ["serde"] }
+uuid = { version = "1", features = ["serde"] }
 zbus = { version = "5" }
 
 [target.x86_64-unknown-linux-musl.dependencies]
-chrono = { version = "0.4", default-features = false, features = ["serde"] }
 event-listener-strategy = { version = "0.5" }
 hyper-rustls = { version = "0.27", default-features = false, features = ["aws-lc-rs", "http1", "http2", "native-tokio", "ring", "rustls-platform-verifier", "tls12"] }
 linux-raw-sys = { version = "0.12", default-features = false, features = ["auxvec", "elf", "errno", "general", "if_ether", "ioctl", "net", "netlink", "no_std", "prctl", "system", "xdp"] }
@@ -334,11 +327,10 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc
 toml_edit = { version = "0.25" }
 tower = { version = "0.5", default-features = false, features = ["make", "retry", "timeout"] }
 tower-http = { version = "0.6", default-features = false, features = ["compression-gzip", "follow-redirect"] }
-uuid = { version = "1", default-features = false, features = ["serde"] }
+uuid = { version = "1", features = ["serde"] }
 zbus = { version = "5" }
 
 [target.x86_64-unknown-linux-musl.build-dependencies]
-chrono = { version = "0.4", default-features = false, features = ["serde"] }
 event-listener-strategy = { version = "0.5" }
 hyper-rustls = { version = "0.27", default-features = false, features = ["aws-lc-rs", "http1", "http2", "native-tokio", "ring", "rustls-platform-verifier", "tls12"] }
 linux-raw-sys = { version = "0.12", default-features = false, features = ["auxvec", "elf", "errno", "general", "if_ether", "ioctl", "net", "netlink", "no_std", "prctl", "system", "xdp"] }
@@ -351,11 +343,10 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc
 toml_edit = { version = "0.25" }
 tower = { version = "0.5", default-features = false, features = ["make", "retry", "timeout"] }
 tower-http = { version = "0.6", default-features = false, features = ["compression-gzip", "follow-redirect"] }
-uuid = { version = "1", default-features = false, features = ["serde"] }
+uuid = { version = "1", features = ["serde"] }
 zbus = { version = "5" }
 
 [target.aarch64-unknown-linux-musl.dependencies]
-chrono = { version = "0.4", default-features = false, features = ["serde"] }
 event-listener-strategy = { version = "0.5" }
 hyper-rustls = { version = "0.27", default-features = false, features = ["aws-lc-rs", "http1", "http2", "native-tokio", "ring", "rustls-platform-verifier", "tls12"] }
 linux-raw-sys = { version = "0.12", default-features = false, features = ["auxvec", "elf", "errno", "general", "if_ether", "ioctl", "net", "netlink", "no_std", "prctl", "system", "xdp"] }
@@ -371,11 +362,10 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc
 toml_edit = { version = "0.25" }
 tower = { version = "0.5", default-features = false, features = ["make", "retry", "timeout"] }
 tower-http = { version = "0.6", default-features = false, features = ["compression-gzip", "follow-redirect"] }
-uuid = { version = "1", default-features = false, features = ["serde"] }
+uuid = { version = "1", features = ["serde"] }
 zbus = { version = "5" }
 
 [target.aarch64-unknown-linux-musl.build-dependencies]
-chrono = { version = "0.4", default-features = false, features = ["serde"] }
 event-listener-strategy = { version = "0.5" }
 hyper-rustls = { version = "0.27", default-features = false, features = ["aws-lc-rs", "http1", "http2", "native-tokio", "ring", "rustls-platform-verifier", "tls12"] }
 linux-raw-sys = { version = "0.12", default-features = false, features = ["auxvec", "elf", "errno", "general", "if_ether", "ioctl", "net", "netlink", "no_std", "prctl", "system", "xdp"] }
@@ -388,11 +378,10 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc
 toml_edit = { version = "0.25" }
 tower = { version = "0.5", default-features = false, features = ["make", "retry", "timeout"] }
 tower-http = { version = "0.6", default-features = false, features = ["compression-gzip", "follow-redirect"] }
-uuid = { version = "1", default-features = false, features = ["serde"] }
+uuid = { version = "1", features = ["serde"] }
 zbus = { version = "5" }
 
 [target.x86_64-apple-darwin.dependencies]
-chrono = { version = "0.4", default-features = false, features = ["serde"] }
 errno = { version = "0.3" }
 half = { version = "2" }
 hyper-rustls = { version = "0.27", default-features = false, features = ["aws-lc-rs", "http1", "http2", "native-tokio", "ring", "rustls-platform-verifier", "tls12"] }
@@ -408,7 +397,6 @@ tower = { version = "0.5", default-features = false, features = ["make", "retry"
 tower-http = { version = "0.6", default-features = false, features = ["compression-gzip", "follow-redirect"] }
 
 [target.x86_64-apple-darwin.build-dependencies]
-chrono = { version = "0.4", default-features = false, features = ["serde"] }
 errno = { version = "0.3" }
 half = { version = "2" }
 hyper-rustls = { version = "0.27", default-features = false, features = ["aws-lc-rs", "http1", "http2", "native-tokio", "ring", "rustls-platform-verifier", "tls12"] }
@@ -424,7 +412,6 @@ tower = { version = "0.5", default-features = false, features = ["make", "retry"
 tower-http = { version = "0.6", default-features = false, features = ["compression-gzip", "follow-redirect"] }
 
 [target.aarch64-apple-darwin.dependencies]
-chrono = { version = "0.4", default-features = false, features = ["serde"] }
 errno = { version = "0.3" }
 half = { version = "2" }
 hyper-rustls = { version = "0.27", default-features = false, features = ["aws-lc-rs", "http1", "http2", "native-tokio", "ring", "rustls-platform-verifier", "tls12"] }
@@ -440,7 +427,6 @@ tower = { version = "0.5", default-features = false, features = ["make", "retry"
 tower-http = { version = "0.6", default-features = false, features = ["compression-gzip", "follow-redirect"] }
 
 [target.aarch64-apple-darwin.build-dependencies]
-chrono = { version = "0.4", default-features = false, features = ["serde"] }
 errno = { version = "0.3" }
 half = { version = "2" }
 hyper-rustls = { version = "0.27", default-features = false, features = ["aws-lc-rs", "http1", "http2", "native-tokio", "ring", "rustls-platform-verifier", "tls12"] }
@@ -456,7 +442,6 @@ tower = { version = "0.5", default-features = false, features = ["make", "retry"
 tower-http = { version = "0.6", default-features = false, features = ["compression-gzip", "follow-redirect"] }
 
 [target.x86_64-pc-windows-msvc.dependencies]
-chrono = { version = "0.4", default-features = false, features = ["serde"] }
 hyper-rustls = { version = "0.27", default-features = false, features = ["aws-lc-rs", "http1", "http2", "native-tokio", "ring", "rustls-platform-verifier", "tls12"] }
 sync_wrapper = { version = "1", default-features = false, features = ["futures"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs"] }
@@ -466,7 +451,6 @@ winapi = { version = "0.3", default-features = false, features = ["cfg", "consol
 windows-sys = { version = "0.61", features = ["Wdk_Foundation", "Wdk_Storage_FileSystem", "Wdk_System_IO", "Win32_Devices_Communication", "Win32_Globalization", "Win32_Graphics_Gdi", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock", "Win32_Security_Authentication_Identity", "Win32_Security_Authorization", "Win32_Security_Credentials", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_Console", "Win32_System_DataExchange", "Win32_System_Diagnostics_Debug", "Win32_System_IO", "Win32_System_JobObjects", "Win32_System_Kernel", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Ole", "Win32_System_Pipes", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_SystemServices", "Win32_System_Threading", "Win32_System_Time", "Win32_System_WindowsProgramming", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell"] }
 
 [target.x86_64-pc-windows-msvc.build-dependencies]
-chrono = { version = "0.4", default-features = false, features = ["serde"] }
 hyper-rustls = { version = "0.27", default-features = false, features = ["aws-lc-rs", "http1", "http2", "native-tokio", "ring", "rustls-platform-verifier", "tls12"] }
 sync_wrapper = { version = "1", default-features = false, features = ["futures"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs"] }

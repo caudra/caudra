@@ -371,7 +371,6 @@ fn main_only_commands_still_run_from_the_main_composer() {
 #[test_case("/topics", Feature::AgentMessaging; "topics")]
 #[test_case("/groups", Feature::AgentMessaging; "groups")]
 #[test_case("/automations", Feature::Automations; "automations")]
-#[test_case("/sandbox", Feature::Sandboxes; "sandbox")]
 fn a_command_whose_experiment_is_off_names_the_switch(command: &str, feature: Feature) {
     let mut app = test_app();
     app.features = FeatureFlags::all().without(feature);
@@ -380,7 +379,6 @@ fn a_command_whose_experiment_is_off_names_the_switch(command: &str, feature: Fe
     assert!(app.execute_command(cmd(command), 0).is_empty());
     assert_eq!(app.status_bar.flash_text(), Some(expected.as_str()));
     assert_eq!(app.run_cmdline(command, 0).err(), Some(expected));
-    assert!(!app.sandbox_manager.is_open());
     assert!(!app.peer_manager.is_open());
     assert_eq!(app.permissions.mode(), PermissionMode::Ask);
 }
@@ -703,33 +701,6 @@ fn pairing_commands_keep_the_invitation_out_of_history_and_chat(invitation: &str
     assert!(app.input_box.history().is_empty());
     assert_eq!(app.main_chat().message_count(), 0);
     assert!(app.state.session.messages().is_empty());
-}
-
-#[test_case(true, Feature::Sandboxes; "managed_sandbox")]
-#[test_case(false, Feature::RemoteWorkcell; "direct_remote")]
-fn remote_control_follows_the_session_source(sandbox: bool, feature: Feature) {
-    let mut app = test_app();
-    app.state.session = Arc::new(AppSession::new_with_workspace(
-        "test",
-        ".",
-        remote_binding(sandbox),
-    ));
-    let other = if sandbox {
-        Feature::RemoteWorkcell
-    } else {
-        Feature::Sandboxes
-    };
-    app.features = FeatureFlags::NONE.with(other);
-
-    assert!(app.execute_command(cmd("/remote"), 0).is_empty());
-    let expected = FeatureDisabled(feature).to_string();
-    assert_eq!(app.status_bar.flash_text(), Some(expected.as_str()));
-
-    app.features = FeatureFlags::NONE.with(feature);
-    assert!(matches!(
-        app.execute_command(cmd("/remote"), 0).as_slice(),
-        [Action::RemoteControl(_)]
-    ));
 }
 
 const OVERLAY_BLOCKED_KEYS: &[KeyEvent] = &[
@@ -1389,38 +1360,6 @@ fn a_subagent_footer_turns_yolo_off() {
     click_status(&mut app, StatusBarHitTarget::Yolo);
 
     assert!(!app.permissions.is_yolo());
-}
-
-/// A runtime handed no name is still attached, so the footer says so with the
-/// id it does have. Dropping the chip would claim a detachment that is not
-/// there.
-#[test]
-fn a_runtime_without_a_name_falls_back_to_the_instance_id() {
-    let app = sandboxed_app(true);
-    let expected = app.state.session.workspace_binding().unwrap().server_id();
-
-    assert_eq!(footer_sandbox(&app), Some(expected));
-}
-
-/// A press that travels off the chip before it is released is not a click, so
-/// the release lands on nothing and the manager stays shut.
-#[test]
-fn releasing_off_the_sandbox_chip_opens_nothing() {
-    let mut app = sandboxed_app(true);
-    let hit = status_hit(&mut app, StatusBarHitTarget::Sandbox);
-
-    app.update(mouse_event(
-        MouseEventKind::Down(MouseButton::Left),
-        hit.area.x,
-        hit.area.y,
-    ));
-    app.update(mouse_event(
-        MouseEventKind::Up(MouseButton::Left),
-        hit.area.right(),
-        hit.area.y,
-    ));
-
-    assert!(!app.sandbox_manager.is_open());
 }
 
 /// What a task ran at is part of its record, so reopening the session leaves

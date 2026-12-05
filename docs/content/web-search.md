@@ -75,14 +75,10 @@ WebRTC sends UDP from the browser itself, outside any proxy. So the render remov
 
 Below the backends, the tab lists the [`[web]`](/docs/configuration/#web) keys for `webfetch`: `user_agent` and the private targets it may reach. `Enter` edits one and `d` resets it. Requests to the backends carry the same `User-Agent` as `webfetch`.
 
-When Caudra runs its tools on a remote Workcell, the backends and the mode are read-only, since web tools run there.
-
 ## When changes apply
 
 While the terminal UI runs, a saved edit to `[websearch]` applies at once, in every open session. An edit to the global `.env` also applies at once if it changes a value `[websearch]` reads through an `{env:NAME}` reference or a variable such as `SEARXNG_URL` used for a key you left out. A variable Caudra inherited from the shell that started it keeps its value until a restart. The footer says which backends are now in use. A save that changes no setting keeps searches already waiting for your approval valid. One that changes a setting makes them fail, and the model searches again.
 
 `caudra prompt` and other headless runs, and ACP sessions, read the settings once, at startup. Restart an ACP session for an edit to apply there. See [Hot reload](/docs/configuration/#hot-reload).
-
-These settings drive the Workcell embedded in Caudra. A [remote workspace](/docs/remote-workspaces/) or [sandbox](/docs/sandboxes/) runs its own Workcell, which reads `WORKCELL_WEBSEARCH_BACKEND` and the other variables from its own environment.
 
 Every result passes through content screening like any other web output, whichever backend returned it. See [the decision engine](/docs/permissions/#decision-engine-advice).

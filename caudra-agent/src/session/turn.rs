@@ -8,32 +8,28 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use arc_swap::ArcSwap;
-use caudra_config::{AgentConfig, CompactionBuffer, FeatureFlags, MemoryConfig, ProfileToolPolicy};
+use caudra_config::{AgentConfig, CompactionBuffer, MemoryConfig, ProfileToolPolicy};
 use caudra_providers::provider::Provider;
 use caudra_providers::{AgentError, Message, Model, ModelPurpose, RequestOptions, ThinkingConfig};
 use caudra_storage::id::SessionRef;
 use caudra_storage::media::MediaStore;
 use caudra_storage::tool_outputs::ToolOutputStore;
-use caudra_workspace::WorkspaceSession;
 use serde_json::Value;
 use tracing::{info, warn};
 
 use super::settings::LiveSettings;
-use super::transition::check_workspace_transition;
 use crate::agent::cache_warming::CacheWarmer;
 use crate::agent::{
     self, ActiveContext, ContextRefresh, InstructionBaseline, Instructions, LiveSwitch, PrefixKey,
     RefreshedContext, Surface, SurfaceBaseline,
 };
 use crate::autopilot::AutopilotHandle;
-use crate::background::BackgroundTasks;
-use crate::cancel::{CancelMap, CancelToken};
+use crate::cancel::CancelToken;
 use crate::code::CodeSession;
 use crate::context::{
     BuiltinToolsInput, ContextCapture, ContextInventory, ContextMemoryInventory, ContextPublisher,
     ContextReadiness, ContextSnapshot, MainPrefix,
 };
-use crate::headless::{prepare_background_transition, stop_session_work};
 use crate::mcp::config::McpServerStatus;
 use crate::mcp::elicitor::ElicitorFactory;
 use crate::mcp::prompt_preamble;
@@ -43,7 +39,6 @@ use crate::nudge::Nudge;
 use crate::permissions::PermissionManager;
 use crate::prompt::ResolvedSlots;
 use crate::prompt::profile::{BUILTIN_PROFILE_NAME, SystemPromptProfile, TaskProfileBindings};
-use crate::remote_project_context::{RemoteProjectContext, load_remote_project_context};
 use crate::session::control::SessionSettings;
 use crate::template::{self, Vars};
 use crate::tools::execution::{configure_declared, execution_slots};
@@ -60,8 +55,6 @@ use crate::{
 const BUILTIN_TASK_PROMPT: &str = "Caudra's built-in task prompt";
 const CWD_VAR: &str = "{cwd}";
 const DATE_VAR: &str = "{date}";
-const REMOTE_CONTEXT_UNAVAILABLE: &str = "Remote project context unavailable";
-const REMOTE_POLICY_UNAVAILABLE: &str = "Remote permission policy unavailable";
 
 /// The request the next turn would send, taken from the assembler as it
 /// stands between runs. Counting it is the slow part, so the caller decides
@@ -185,15 +178,6 @@ impl PromptSlotSource for ResolvedSlots {
     }
 }
 
-/// How `{cwd}` moves between turns.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum SessionCwd {
-    /// Follows the remote workspace's cursor.
-    Follow,
-    /// Stays where the session opened until its host rebinds it.
-    Pinned,
-}
-
 /// The prefix a refresh bound, for a front end that reuses it.
 pub struct BoundPrefix {
     pub provider: Arc<dyn Provider>,
@@ -211,7 +195,6 @@ pub struct TurnSession {
     /// What every main agent of the session shares; a turn swaps in its
     /// route, slots and filter.
     pub base: AgentParams,
-    pub cwd: SessionCwd,
     pub profile: Option<Arc<SystemPromptProfile>>,
     pub mcp: Option<McpSession>,
     /// Asked for an MCP server's questions once settings bring MCP in.
@@ -259,9 +242,6 @@ pub struct PreparedTurn {
     pub route: TurnRoute,
     pub system: String,
     pub options: RequestOptions,
-    /// The session moved to another directory, whose instructions and memory
-    /// it adopted.
-    pub relocated: bool,
     instructions: Option<String>,
     memory: Option<String>,
     configuration: Option<String>,
@@ -315,65 +295,10 @@ impl ToolSurface<'_> {
     }
 }
 
-/// Reloads a remote session's project context, moving the session's work
-/// over when its manifest changed. Any failure leaves remote permissions
-/// invalid.
-pub struct RemoteRefresh<'a> {
-    pub workspace: &'a WorkspaceSession,
-    pub previous: Option<&'a RemoteProjectContext>,
-    /// `None` follows the workspace cursor.
-    pub cwd: Option<&'a str>,
-    pub permissions: &'a PermissionManager,
-    pub background: Option<&'a BackgroundTasks>,
-    pub subagents: &'a CancelMap<String>,
-    pub features: FeatureFlags,
-}
-
-impl RemoteRefresh<'_> {
-    pub async fn load(self) -> Result<(Arc<RemoteProjectContext>, String), AgentError> {
-        let permissions = self.permissions;
-        self.reload()
-            .await
-            .inspect_err(|_| permissions.invalidate_remote_permission_asset())
-    }
-
-    async fn reload(self) -> Result<(Arc<RemoteProjectContext>, String), AgentError> {
-        let context = load_remote_project_context(self.workspace)
-            .await
-            .map_err(|error| config_error(format!("{REMOTE_CONTEXT_UNAVAILABLE}: {error}")))?;
-        let cwd = match self.cwd {
-            Some(cwd) => cwd.to_owned(),
-            None => crate::workspace_logical_cwd(self.workspace)
-                .await
-                .map_err(config_error)?,
-        };
-        let changed = self
-            .previous
-            .is_none_or(|old| old.manifest_revision() != context.manifest_revision());
-        if !changed {
-            self.replace_permissions(&context)?;
-            return Ok((context, cwd));
-        }
-        let _background = prepare_background_transition(self.background, None)
-            .await
-            .map_err(config_error)?;
-        check_workspace_transition(self.subagents.active_count(), &cwd).map_err(config_error)?;
-        self.replace_permissions(&context)?;
-        Ok((context, cwd))
-    }
-
-    fn replace_permissions(&self, context: &RemoteProjectContext) -> Result<(), AgentError> {
-        self.permissions
-            .replace_remote_permission_asset(context.permissions())
-            .map_err(|error| config_error(format!("{REMOTE_POLICY_UNAVAILABLE}: {error}")))
-    }
-}
-
 /// Owns what a session's turns carry from one to the next, and builds each
 /// turn's agent from it.
 pub struct TurnAssembler {
     base: AgentParams,
-    cwd: SessionCwd,
     instructions: InstructionBaseline,
     memory: MemoryBaseline,
     /// The tools and system prompt every request of the conversation shares,
@@ -415,7 +340,6 @@ impl TurnAssembler {
         Self {
             bound_profile: session.profile.clone(),
             base: session.base,
-            cwd: session.cwd,
             instructions: InstructionBaseline::default(),
             memory: MemoryBaseline::default(),
             surface: SurfaceBaseline::default(),
@@ -573,19 +497,6 @@ impl TurnAssembler {
         self.model_slot.store(slot);
     }
 
-    /// Moves a remote session to `workspace` at `cwd`, which its host already
-    /// transitioned to.
-    pub fn rebind_remote(
-        &mut self,
-        workspace: WorkspaceSession,
-        context: Arc<RemoteProjectContext>,
-        cwd: String,
-    ) {
-        self.base.workspace_session = Some(workspace);
-        self.base.remote_project_context = Some(context);
-        self.set_cwd(cwd);
-    }
-
     /// Moves a local session to `cwd`, which its host already transitioned
     /// to, on the MCP servers `mcp` replaces its own with when set.
     pub fn rebind_local(&mut self, cwd: &Path, mcp: Option<Option<McpHandle>>) {
@@ -631,19 +542,9 @@ impl TurnAssembler {
     }
 
     /// Reads where the session works, its instructions and memory, and the
-    /// media its restored transcript names. A following remote session
-    /// reloads its project context first.
+    /// media its restored transcript names.
     pub async fn initialize(&mut self, history: &mut History) -> Result<(), AgentError> {
-        if self.cwd == SessionCwd::Follow {
-            self.base.task_environment = template::env_vars();
-        }
-        let instructions = match self.base.workspace_session.clone() {
-            Some(workspace) if self.cwd == SessionCwd::Follow => {
-                let context = self.reload_remote_context(&workspace).await?;
-                agent::load_remote_instructions(&context, self.base.host_cwd.as_deref())
-            }
-            _ => self.read_instructions().await,
-        };
+        let instructions = self.read_instructions().await;
         self.instructions = InstructionBaseline::adopt(instructions, history.epoch());
         self.memory = self.open_memory(history).await;
         if let Some(outputs) = &self.base.tool_output_store {
@@ -787,7 +688,7 @@ impl TurnAssembler {
             input.mode.clone(),
             input.plan.clone(),
         );
-        let (current, relocated) = self.locate(history).await?;
+        let current = self.read_instructions().await;
         let key = PrefixKey {
             model: route.effective.model.spec(),
             chat_model: route.selected.model.spec(),
@@ -806,13 +707,11 @@ impl TurnAssembler {
                 .prompt_cache_ttl(&route.effective.model),
             Instant::now(),
         );
-        let instructions = current.and_then(|current| {
-            if rebuild {
-                self.instructions.rebase(current, epoch)
-            } else {
-                self.instructions.drift(current, epoch)
-            }
-        });
+        let instructions = if rebuild {
+            self.instructions.rebase(current, epoch)
+        } else {
+            self.instructions.drift(current, epoch)
+        };
         let origin = self.base.session_id.clone();
         let memory = self
             .memory
@@ -865,7 +764,6 @@ impl TurnAssembler {
             route,
             system,
             options,
-            relocated,
             instructions: instructions.filter(|_| !custom),
             memory: memory.filter(|_| !custom),
             configuration,
@@ -1083,13 +981,8 @@ impl TurnAssembler {
         })
     }
 
-    fn set_cwd(&mut self, cwd: String) {
-        self.base.task_environment = self.base.task_environment.clone().set(CWD_VAR, cwd);
-    }
-
     async fn open_memory(&self, history: &History) -> MemoryBaseline {
         MemoryBaseline::open(
-            self.base.local_documents.clone(),
             self.base
                 .tool_output_store
                 .as_deref()
@@ -1102,86 +995,10 @@ impl TurnAssembler {
         .await
     }
 
-    /// The instructions where the session works now: its remote context's,
-    /// or the files under `{cwd}`.
+    /// The instructions in the files under `{cwd}`.
     async fn read_instructions(&self) -> Instructions {
-        match (
-            &self.base.remote_project_context,
-            &self.base.workspace_session,
-        ) {
-            (Some(context), _) => {
-                agent::load_remote_instructions(context, self.base.host_cwd.as_deref())
-            }
-            (None, None) => {
-                let cwd = self.cwd();
-                smol::unblock(move || agent::load_instructions(&cwd)).await
-            }
-            (None, Some(_)) => Instructions::default(),
-        }
-    }
-
-    /// Brings `{cwd}` and a remote context up to date, and reads the
-    /// instructions there. `None` when the session moved to another
-    /// directory, whose instructions and memory it adopted already.
-    async fn locate(
-        &mut self,
-        history: &History,
-    ) -> Result<(Option<Instructions>, bool), AgentError> {
-        if let Some(workspace) = self.base.workspace_session.clone() {
-            let context = self.reload_remote_context(&workspace).await?;
-            return Ok((
-                Some(agent::load_remote_instructions(
-                    &context,
-                    self.base.host_cwd.as_deref(),
-                )),
-                false,
-            ));
-        }
-        if self.cwd == SessionCwd::Follow {
-            let previous = self.cwd();
-            self.base.task_environment = template::env_vars();
-            if self.cwd() != previous {
-                let current = self.read_instructions().await;
-                self.instructions = InstructionBaseline::adopt(current, history.epoch());
-                self.memory = self.open_memory(history).await;
-                return Ok((None, true));
-            }
-        }
-        Ok((Some(self.read_instructions().await), false))
-    }
-
-    async fn reload_remote_context(
-        &mut self,
-        workspace: &WorkspaceSession,
-    ) -> Result<Arc<RemoteProjectContext>, AgentError> {
-        let (context, cwd) = self.load_remote_context(workspace, self.cwd()).await?;
-        self.base.remote_project_context = Some(Arc::clone(&context));
-        self.set_cwd(cwd);
-        Ok(context)
-    }
-
-    /// A failure stops the session's work, which would otherwise go on under
-    /// a policy that no longer holds.
-    async fn load_remote_context(
-        &self,
-        workspace: &WorkspaceSession,
-        cwd: String,
-    ) -> Result<(Arc<RemoteProjectContext>, String), AgentError> {
-        let loaded = RemoteRefresh {
-            workspace,
-            previous: self.base.remote_project_context.as_deref(),
-            cwd: (self.cwd == SessionCwd::Pinned).then_some(cwd.as_str()),
-            permissions: &self.base.permissions,
-            background: self.base.background.as_ref(),
-            subagents: &self.base.subagent_cancels,
-            features: self.base.config.features,
-        }
-        .load()
-        .await;
-        if loaded.is_err() {
-            let _ = stop_session_work(self.base.background.as_ref()).await;
-        }
-        loaded
+        let cwd = self.cwd();
+        smol::unblock(move || agent::load_instructions(&cwd)).await
     }
 
     fn compose_system(
@@ -1218,60 +1035,15 @@ impl ContextRefresh for TurnAssembler {
         active: ActiveContext<'a>,
     ) -> Pin<Box<dyn Future<Output = Result<RefreshedContext, AgentError>> + Send + 'a>> {
         Box::pin(async move {
-            let workspace = self.base.workspace_session.clone();
-            let mut vars = refreshed_environment(
-                self.vars(),
-                template::env_vars(),
-                self.cwd,
-                workspace.is_some(),
-            );
-            let remote = match &workspace {
-                Some(workspace) => {
-                    let cwd = vars.apply(CWD_VAR).into_owned();
-                    let (context, cwd) = self
-                        .load_remote_context(workspace, cwd)
-                        .await
-                        .inspect_err(|_| self.base.subagent_cancels.cancel_all())?;
-                    vars = vars.set(CWD_VAR, cwd);
-                    Some(context)
-                }
-                None => None,
-            };
-            let current = match remote
-                .as_ref()
-                .or(self.base.remote_project_context.as_ref())
-            {
-                Some(context) => {
-                    agent::load_remote_instructions(context, self.base.host_cwd.as_deref())
-                }
-                None => {
-                    let cwd = vars.apply(CWD_VAR).into_owned();
-                    smol::unblock(move || agent::load_instructions(&cwd)).await
-                }
-            };
+            let vars = refreshed_environment(self.vars(), template::env_vars());
+            let current = self.read_instructions().await;
             let instructions = InstructionBaseline::adopt(current, history.epoch());
             let instructions_notice = restored_notice(
                 history,
                 crate::prompt::INSTRUCTIONS_CHANGED_MARKER,
                 crate::prompt::INSTRUCTIONS_RESTORED_PROMPT,
             );
-            let relocated = vars.apply(CWD_VAR) != self.vars().apply(CWD_VAR);
-            let mut memory = if relocated {
-                MemoryBaseline::open(
-                    self.base.local_documents.clone(),
-                    self.base
-                        .tool_output_store
-                        .as_deref()
-                        .map(ToolOutputStore::state_dir)
-                        .cloned(),
-                    PathBuf::from(vars.apply(CWD_VAR).as_ref()),
-                    &self.base.config.memory,
-                    history,
-                )
-                .await
-            } else {
-                self.memory.clone()
-            };
+            let mut memory = self.memory.clone();
             let origin = self.base.session_id.clone();
             let memory_notice = memory
                 .refresh(history, origin.as_ref().map(SessionRef::as_str), true)
@@ -1355,15 +1127,11 @@ impl ContextRefresh for TurnAssembler {
                 tools: tools.clone(),
                 tool_filter,
                 loaded_instructions: instructions.loaded().clone(),
-                remote_project_context: remote.clone(),
                 task_environment: vars.clone(),
                 memory_store: memory.store().cloned(),
                 recall_collections: memory.global().for_decisions().cloned().collect(),
             };
             self.base.task_environment = vars;
-            if remote.is_some() {
-                self.base.remote_project_context = remote;
-            }
             self.instructions = instructions;
             self.memory = memory;
             self.tools = tools;
@@ -1502,24 +1270,12 @@ pub fn model_purpose(mode: &AgentMode) -> ModelPurpose {
     }
 }
 
-/// The environment a refresh describes: `current`, the process's, where the
-/// session follows it, and otherwise `previous` with today's date and, on
-/// this machine, the checkout as it stands.
-pub fn refreshed_environment(
-    previous: &Vars,
-    current: Vars,
-    cwd: SessionCwd,
-    remote: bool,
-) -> Vars {
-    if cwd == SessionCwd::Follow && !remote {
-        return current;
-    }
+/// The environment a refresh describes: `previous` with today's date from
+/// `current` and the checkout as it stands.
+pub fn refreshed_environment(previous: &Vars, current: Vars) -> Vars {
     let refreshed = previous
         .clone()
         .set(DATE_VAR, current.apply(DATE_VAR).into_owned());
-    if remote {
-        return refreshed;
-    }
     let checkout = template::checkout_section(Path::new(refreshed.apply(CWD_VAR).as_ref()));
     refreshed.set(crate::prompt::CHECKOUT_SLOT, checkout)
 }
@@ -1557,17 +1313,14 @@ mod tests {
     use serde_json::json;
     use test_case::test_case;
 
-    use super::{
-        SessionCwd, framed_system, model_purpose, refreshed_environment, restored_notice,
-        tool_names,
-    };
+    use super::{framed_system, model_purpose, refreshed_environment, restored_notice, tool_names};
     use crate::template::{self, Vars};
     use crate::{AgentMode, History, Message};
 
     const BUILT_PROMPT: &str = "built";
     const STALE_DATE: &str = "stale date";
-    const REMOTE_CWD: &str = "remote/project";
-    const REMOTE_PLATFORM: &str = "remote-os";
+    const SESSION_CWD: &str = "project";
+    const SESSION_PLATFORM: &str = "session-os";
     const SCRATCH: &str = "session-specific scratch";
     const PLAN_FILE: &str = "plan.md";
 
@@ -1587,19 +1340,18 @@ mod tests {
         assert_eq!(system, expected);
     }
 
-    #[test_case(SessionCwd::Pinned; "pinned")]
-    #[test_case(SessionCwd::Follow; "following")]
-    fn refreshed_environment_keeps_remote_identity_and_scratch(cwd: SessionCwd) {
+    #[test]
+    fn refreshed_environment_keeps_the_session_identity_and_scratch() {
         let vars = Vars::new()
             .set("{date}", STALE_DATE)
-            .set("{cwd}", REMOTE_CWD)
-            .set("{platform}", REMOTE_PLATFORM)
+            .set("{cwd}", SESSION_CWD)
+            .set("{platform}", SESSION_PLATFORM)
             .set("{scratch}", SCRATCH);
-        let refreshed = refreshed_environment(&vars, template::env_vars(), cwd, true);
+        let refreshed = refreshed_environment(&vars, template::env_vars());
         assert_ne!(refreshed.apply("{date}"), STALE_DATE);
         assert_eq!(vars.apply("{date}"), STALE_DATE);
-        assert_eq!(refreshed.apply("{cwd}"), REMOTE_CWD);
-        assert_eq!(refreshed.apply("{platform}"), REMOTE_PLATFORM);
+        assert_eq!(refreshed.apply("{cwd}"), SESSION_CWD);
+        assert_eq!(refreshed.apply("{platform}"), SESSION_PLATFORM);
         assert_eq!(refreshed.apply("{scratch}"), SCRATCH);
     }
 

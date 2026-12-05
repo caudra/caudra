@@ -102,42 +102,9 @@ impl TextEditor {
         self.field.text()
     }
 
-    /// Masks the text and keeps it off the clipboard: no select-all, copy, cut
-    /// or drag-release copy.
-    pub fn set_secret(&mut self, secret: bool) {
-        self.field.set_secret(secret);
-    }
-
-    pub fn is_secret(&self) -> bool {
-        self.field.is_secret()
-    }
-
     pub fn move_to_end(&mut self) {
         self.field.move_to_end();
         self.follow_cursor = true;
-    }
-
-    /// [`Self::handle_paste`], refused whole when it would grow the text past
-    /// `limit` bytes.
-    pub fn handle_paste_bounded(&mut self, text: &str, limit: usize) -> bool {
-        self.within(limit, |editor| editor.paste(text)) != TextKey::Refused
-    }
-
-    pub fn handle_text_bounded(&mut self, text: &str, limit: usize, paste: bool) -> bool {
-        self.within(limit, |editor| editor.insert_text(text, paste)) != TextKey::Refused
-    }
-
-    /// [`Self::handle_key`], with `Err` for an edit that would have grown the
-    /// text past `limit` bytes and was taken back.
-    pub fn handle_key_bounded(&mut self, key: KeyEvent, limit: usize) -> Result<EditorKey, ()> {
-        self.within(limit, |editor| editor.key(key))
-    }
-
-    fn within<T>(&mut self, limit: usize, act: impl FnOnce(&mut Self) -> T) -> T {
-        self.field.set_limit(Some(limit));
-        let outcome = act(self);
-        self.field.set_limit(None);
-        outcome
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> EditorKey {
@@ -460,7 +427,6 @@ struct VisualRow {
 mod tests {
     use super::{EditorKey, EditorMouse, TextEditor};
     use crate::components::scrollbar;
-    use caudra_workbench::buffer::Cursor;
     use caudra_workbench::scroll::SCROLLBAR_THUMB;
     use crossterm::event::{
         KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
@@ -682,105 +648,6 @@ mod tests {
         assert_eq!(text, SOURCE);
     }
 
-    #[test_case("abcd", KeyCode::Char('X'), KeyModifiers::SHIFT, false; "shift_at_bound")]
-    #[test_case("abc", KeyCode::Char('é'), KeyModifiers::NONE, false; "multibyte_over_bound")]
-    #[test_case("ab", KeyCode::Char('é'), KeyModifiers::NONE, true; "multibyte_exact_bound")]
-    #[test_case("abcd", KeyCode::Enter, KeyModifiers::SHIFT, false; "shift_enter")]
-    #[test_case("abcd", KeyCode::Tab, KeyModifiers::NONE, false; "indent")]
-    fn bounded_key_admission(text: &str, code: KeyCode, modifiers: KeyModifiers, allowed: bool) {
-        const LIMIT: usize = 4;
-        let mut editor = editor(text);
-        editor.move_to_end();
-        let cursor = editor.field.cursor();
-        assert_eq!(
-            editor
-                .handle_key_bounded(KeyEvent::new(code, modifiers), LIMIT)
-                .is_ok(),
-            allowed
-        );
-        assert!(editor.text().len() <= LIMIT);
-        if !allowed {
-            assert_eq!(editor.text(), text);
-            assert_eq!(editor.field.cursor(), cursor);
-        }
-    }
-
-    #[test_case(false; "terminal_paste")]
-    #[test_case(true; "internal_clipboard")]
-    fn bounded_paste_replaces_selection_without_losing_rejected_selection(internal: bool) {
-        const TEXT: &str = "é界";
-        let mut editor = editor(TEXT);
-        editor.clipboard = TEXT.into();
-        editor.move_to_end();
-        let paste = |editor: &mut TextEditor| {
-            if internal {
-                editor
-                    .handle_key_bounded(
-                        KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL),
-                        TEXT.len(),
-                    )
-                    .is_ok()
-            } else {
-                editor.handle_paste_bounded(TEXT, TEXT.len())
-            }
-        };
-        assert!(!paste(&mut editor));
-        assert_eq!(editor.text(), TEXT);
-        editor.field.select_all();
-        let selection = editor.field.selection();
-        assert!(!editor.handle_paste_bounded("too long", TEXT.len()));
-        assert_eq!(editor.field.selection(), selection);
-        assert!(paste(&mut editor));
-        assert_eq!(editor.text(), TEXT);
-    }
-
-    #[test_case(KeyCode::Enter; "auto_indent")]
-    #[test_case(KeyCode::Tab; "selection_indent")]
-    fn bounded_indentation_preserves_selection_and_history_when_rejected(code: KeyCode) {
-        const TEXT: &str = "    a\n    b";
-        let mut editor = editor(TEXT);
-        editor.field.set_cursor(Cursor::new(0, 4), false);
-        editor.field.set_cursor(Cursor::new(0, 5), true);
-        let selection = editor.field.selection();
-        assert!(
-            editor
-                .handle_key_bounded(KeyEvent::new(code, KeyModifiers::NONE), TEXT.len())
-                .is_err()
-        );
-        assert_eq!(editor.text(), TEXT);
-        assert_eq!(editor.field.selection(), selection);
-        assert!(!editor.field.undo());
-    }
-
-    #[test]
-    fn bounded_editor_can_delete_and_undo_over_limit_text() {
-        const TEXT: &str = "oversized";
-        let mut editor = editor(TEXT);
-        editor.field.select_all();
-        assert!(
-            editor
-                .handle_key_bounded(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE), 1)
-                .is_ok()
-        );
-        assert_eq!(editor.text(), "");
-        assert!(
-            editor
-                .handle_key_bounded(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::CONTROL), 1)
-                .is_ok()
-        );
-        assert_eq!(editor.text(), TEXT);
-        editor.field.select_all();
-        assert!(
-            editor
-                .handle_key_bounded(
-                    KeyEvent::new(KeyCode::Char('é'), KeyModifiers::SHIFT),
-                    'é'.len_utf8()
-                )
-                .is_ok()
-        );
-        assert_eq!(editor.text(), "é");
-    }
-
     #[test]
     fn json_view_preserves_scrolling_and_unicode_selection() {
         use ratatui::{Terminal, backend::TestBackend};
@@ -946,13 +813,12 @@ mod tests {
     }
 
     #[test]
-    fn scrollbar_only_drag_outside_masked_editor_never_selects_or_copies() {
+    fn scrollbar_only_drag_outside_the_editor_never_selects_or_copies() {
         use ratatui::{Terminal, backend::TestBackend};
 
-        const SECRET: &str = "masked-secret";
-        let source = SECRET.repeat(100);
+        const LINE: &str = "scrolled-text";
+        let source = LINE.repeat(100);
         let mut editor = editor(&source);
-        editor.set_secret(true);
         let mut terminal = Terminal::new(TestBackend::new(BODY.width, BODY.height)).unwrap();
         terminal.draw(|frame| editor.view(frame, BODY)).unwrap();
         for (kind, column, row) in [
@@ -1108,19 +974,5 @@ mod tests {
         editor.move_to_end();
         editor.handle_key(key(KeyCode::Backspace, KeyModifiers::SUPER));
         assert_eq!(editor.text(), "one\n");
-    }
-
-    #[test]
-    fn a_secret_hands_nothing_to_the_clipboard() {
-        let mut editor = editor(WRAPPED);
-        editor.set_secret(true);
-        press(&mut editor, 0, 0);
-        drag(&mut editor, 5, 0);
-        assert!(copied(release(&mut editor, 5, 0)).is_none());
-        assert!(matches!(
-            editor.handle_key(key(KeyCode::Char('c'), KeyModifiers::CONTROL)),
-            EditorKey::Passthrough
-        ));
-        assert!(editor.clipboard.is_empty());
     }
 }

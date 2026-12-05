@@ -1106,7 +1106,6 @@ mod tests {
             command: COMMAND.into(),
             command_truncated: false,
             workdir: WORKDIR.into(),
-            remote: None,
             timeout_ms: None,
             created_at_ms: 0,
             finished_at_ms: None,

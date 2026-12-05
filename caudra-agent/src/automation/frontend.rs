@@ -342,7 +342,7 @@ pub fn mode_name(mode: &AgentMode) -> &'static str {
     match mode {
         AgentMode::Build => BUILD_MODE,
         AgentMode::ReadOnly => READ_ONLY_MODE,
-        AgentMode::Plan(_) | AgentMode::RemotePlan(_) => PLAN_MODE,
+        AgentMode::Plan(_) => PLAN_MODE,
     }
 }
 

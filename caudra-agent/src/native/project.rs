@@ -32,7 +32,6 @@ use caudra_storage::sessions::{
 use caudra_storage::shell_history::ShellExecutionRecord;
 use caudra_storage::tool_ledger::ToolOutcome;
 use caudra_storage::tool_outputs::ToolOutputRef;
-use caudra_workspace::PlanRef;
 use serde_json::Value;
 
 use super::frame::NativeError;
@@ -207,7 +206,6 @@ carried!(
     DecisionPayload,
     FeatureMode,
     PermissionMode,
-    PlanRef,
     PlanWriteResult,
     TaskProvenance,
     TaskEventOrigin,

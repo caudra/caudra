@@ -39,9 +39,8 @@ use crate::agent::task_runner::TaskHostContext;
 use crate::decisions::{DecisionContext, DecisionFeature, Decisions};
 use crate::history::{HistoryProject, HistoryStore};
 use crate::memory::global::{self, GlobalStore};
-use crate::memory::store::{MemoryStore, Source, now_ms};
+use crate::memory::store::{MemoryStore, now_ms};
 use crate::session::control::LearnerControl;
-use crate::tools::LockKey;
 use crate::types::AgentEvent;
 
 mod dreaming;
@@ -703,10 +702,7 @@ impl Shared {
             global_notes.as_ref(),
             &evidence,
         );
-        let writes: Vec<LockKey> = files
-            .iter()
-            .map(|file| LockKey::Local(file.path.clone()))
-            .collect();
+        let writes: Vec<PathBuf> = files.iter().map(|file| file.path.clone()).collect();
         let _guards = self.host.path_locks.acquire(&writes, &[]).await;
         let dropped = plan.dropped.clone();
         let contradicted = serde_json::to_string(&plan.contradicted).unwrap_or_default();
@@ -978,8 +974,8 @@ struct Recorded {
 }
 
 /// The collection a run writes global notes to: the project's write target,
-/// when the global and memory targets are both on, project memory lives on
-/// this machine, and the collection's folder is there.
+/// when the global and memory targets are both on and the collection's
+/// folder is there.
 fn global_target(
     targets: &[LearningTarget],
     memory: Option<&MemoryStore>,
@@ -987,7 +983,7 @@ fn global_target(
     config: &MemoryConfig,
     cwd: &Path,
 ) -> Option<GlobalStore> {
-    if !targets.contains(&LearningTarget::Global) || !matches!(memory?.source(), Source::Local(_)) {
+    if !targets.contains(&LearningTarget::Global) || memory.is_none() {
         return None;
     }
     let collection = global::visible(config, cwd).into_iter().next()?;
@@ -1063,9 +1059,7 @@ mod tests {
     use caudra_storage::history_search::HistoryStream;
     use caudra_storage::id::{ItemId, SessionId};
     use caudra_storage::learning::DREAM;
-    use caudra_storage::local_documents::LocalDocumentStore;
     use caudra_storage::memory_collections::DEFAULT_COLLECTION;
-    use caudra_workspace::ProjectKey;
     use test_case::test_case;
 
     use super::*;
@@ -1222,13 +1216,11 @@ mod tests {
     enum Notes {
         Off,
         Local,
-        Documents,
     }
 
     #[test_case(Notes::Local, &[LearningTarget::Memory, LearningTarget::Global] => Some(DEFAULT_COLLECTION.to_owned()) ; "local_memory_and_both_targets")]
     #[test_case(Notes::Local, &[LearningTarget::Memory] => None ; "the_global_target_off")]
     #[test_case(Notes::Off, &[LearningTarget::Global] => None ; "the_memory_target_off")]
-    #[test_case(Notes::Documents, &[LearningTarget::Memory, LearningTarget::Global] => None ; "a_document_store_session")]
     fn global_notes_go_to_the_write_target_only_beside_local_memory(
         notes: Notes,
         targets: &[LearningTarget],
@@ -1238,14 +1230,6 @@ mod tests {
         let memory = match notes {
             Notes::Off => None,
             Notes::Local => Some(MemoryStore::for_cwd(&state, root.path()).unwrap()),
-            Notes::Documents => Some(
-                MemoryStore::for_documents(&Arc::new(LocalDocumentStore::local_with_legacy(
-                    state.clone(),
-                    root.path(),
-                    ProjectKey::new(DOCUMENT_PROJECT).unwrap(),
-                )))
-                .unwrap(),
-            ),
         };
 
         global_target(

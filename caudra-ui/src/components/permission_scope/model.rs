@@ -239,8 +239,6 @@ pub(crate) fn selector_mode(selector: &PermissionResourceSelector) -> &'static s
         PermissionResourceSelector::UrlOriginDigest { .. } => "URL origin",
         PermissionResourceSelector::CommandPattern { .. } => "Token prefix",
         PermissionResourceSelector::CommandTemplate { .. } => "Template",
-        PermissionResourceSelector::RemoteResource { .. } => "Remote exact",
-        PermissionResourceSelector::RemoteSubtree { .. } => "Remote subtree",
         PermissionResourceSelector::Prefix { .. } => "Raw prefix",
         PermissionResourceSelector::Any => "Any",
     }
@@ -265,12 +263,6 @@ pub(crate) fn selector_value(selector: &PermissionResourceSelector, redact: bool
         PermissionResourceSelector::Subtree { root } => literal(root),
         PermissionResourceSelector::CommandPattern { pattern } => safe(pattern),
         PermissionResourceSelector::CommandTemplate { definition } => safe(&definition.name),
-        PermissionResourceSelector::RemoteResource { scope, .. }
-        | PermissionResourceSelector::RemoteSubtree { scope, .. } => scope
-            .iter()
-            .map(|part| literal(part))
-            .collect::<Vec<_>>()
-            .join(" › "),
         PermissionResourceSelector::Any => "UNRESTRICTED".into(),
     }
 }
@@ -282,11 +274,6 @@ pub(crate) fn resource_kind(kind: &PermissionResourceKind) -> String {
         PermissionResourceKind::Url => "URL".into(),
         PermissionResourceKind::Command => "Command".into(),
         PermissionResourceKind::Query => "Query".into(),
-        PermissionResourceKind::RemoteFile { .. } => "Remote file".into(),
-        PermissionResourceKind::RemoteDirectory { .. } => "Remote dir".into(),
-        PermissionResourceKind::RemoteResource { resource_kind, .. } => {
-            format!("Remote {}", safe(resource_kind))
-        }
         PermissionResourceKind::Custom { name } => safe(name),
     }
 }

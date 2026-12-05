@@ -1103,54 +1103,6 @@ fn cd_command_behavior() {
 }
 
 #[test]
-fn remote_cd_never_resolves_a_same_named_local_directory() {
-    let directory = TempDir::new().unwrap();
-    std::fs::create_dir(directory.path().join("canary")).unwrap();
-    let mut app = test_app();
-    app.workspace_session = Some(remote_workspace_session());
-    let original_cwd = app.state.session.cwd.clone();
-
-    let actions = app.execute_command(
-        ParsedCommand {
-            name: "/cd".into(),
-            args: "canary".into(),
-        },
-        0,
-    );
-
-    assert!(matches!(
-        actions.as_slice(),
-        [Action::ChangeRemoteWorkingDirectory(path)] if path.as_str() == "canary"
-    ));
-    assert_eq!(app.state.session.cwd, original_cwd);
-    assert!(directory.path().join("canary").is_dir());
-}
-
-#[test]
-fn remote_cd_defers_parent_navigation_to_the_server_without_changing_the_cursor() {
-    let mut app = test_app();
-    let workspace = remote_workspace_session();
-    let original_cursor = workspace.cursor().clone();
-    app.workspace_session = Some(workspace);
-
-    let actions = app.execute_command(
-        ParsedCommand {
-            name: "/cd".into(),
-            args: "../outside".into(),
-        },
-        0,
-    );
-
-    assert!(
-        matches!(actions.as_slice(), [Action::ChangeRemoteWorkingDirectory(path)] if path.as_str() == "../outside")
-    );
-    assert_eq!(
-        app.workspace_session.as_ref().unwrap().cursor(),
-        &original_cursor
-    );
-}
-
-#[test]
 fn typed_slash_command_executes() {
     let mut app = test_app();
     let actions = type_and_submit(&mut app, "/help");

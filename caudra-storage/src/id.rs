@@ -111,8 +111,6 @@ id_kinds! {
     Rule / RuleId => "rule",
     /// A sandbox record.
     Sandbox / SandboxId => "sbx",
-    /// A client's binding to a remote workspace.
-    Binding / BindingId => "bind",
     /// An integration connection.
     Connection / ConnectionId => "conn",
     /// The holder of a lease.

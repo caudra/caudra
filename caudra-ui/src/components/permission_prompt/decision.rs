@@ -1,10 +1,10 @@
 use std::path::Path;
 
 use caudra_agent::permissions::{
-    COMMAND_EXACT_PREFIX, ComposedRow, PermissionAnswer, PermissionCaution, PermissionExecutorKind,
-    PermissionLifetime, PermissionRequest, PermissionResourceAccess, PermissionResourceKind,
-    PermissionRowGrant, PermissionRuleOption, PermissionSubject, PromptReason, ShellOpacity,
-    StructuredPermissionEffect, grade_command_pattern,
+    COMMAND_EXACT_PREFIX, ComposedRow, PermissionAnswer, PermissionCaution, PermissionLifetime,
+    PermissionRequest, PermissionResourceAccess, PermissionResourceKind, PermissionRowGrant,
+    PermissionRuleOption, PromptReason, ShellOpacity, StructuredPermissionEffect,
+    grade_command_pattern,
 };
 
 use super::choices::{Choice, grant_label};
@@ -445,12 +445,6 @@ impl PermissionPrompt {
                 .project
                 .as_ref()
                 .is_some_and(|project| project.to_str().is_some())
-                && !matches!(
-                    request.subject,
-                    PermissionSubject::RemoteWorkcell { .. }
-                        | PermissionSubject::RemoteNative { .. }
-                )
-                && request.executor != PermissionExecutorKind::RemoteWorkcell
         })
     }
 

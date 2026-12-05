@@ -475,12 +475,11 @@ pub(crate) fn exit_output() -> Option<String> {
     })
 }
 
-/// The directory a relative markdown image resolves against, or `None` for a
-/// remote workspace, whose paths mean nothing on this machine.
-pub(crate) fn set_local_root(root: Option<&Path>) {
+/// The directory a relative markdown image resolves against.
+pub(crate) fn set_local_root(root: &Path) {
     with_store(|store| {
-        if store.root.as_deref() != root {
-            store.root = root.map(Arc::from);
+        if store.root.as_deref() != Some(root) {
+            store.root = Some(Arc::from(root));
             store.generation += 1;
         }
     });
@@ -1012,7 +1011,7 @@ pub(crate) mod tests {
     fn markdown_targets_resolve_to_local_files_only(src: &str, resolves: bool) {
         let dir = workspace_with_picture();
         set_mode(ImageMode::Blocks);
-        set_local_root(Some(dir.path()));
+        set_local_root(dir.path());
         let image = resolve_markdown(src, ALT);
         assert_eq!(image.is_some(), resolves);
         if let Some(image) = image {
@@ -1025,25 +1024,15 @@ pub(crate) mod tests {
     fn a_file_url_resolves_to_its_path() {
         let dir = workspace_with_picture();
         set_mode(ImageMode::Blocks);
-        set_local_root(Some(dir.path()));
+        set_local_root(dir.path());
         let url = Url::from_file_path(dir.path().join(PICTURE)).unwrap();
         assert!(resolve_markdown(url.as_str(), ALT).is_some());
     }
 
     #[test]
-    fn a_remote_workspace_never_reads_local_paths() {
-        let dir = workspace_with_picture();
-        set_mode(ImageMode::Blocks);
-        set_local_root(None);
-        let absolute = dir.path().join(PICTURE);
-        assert!(resolve_markdown(absolute.to_str().unwrap(), ALT).is_none());
-        assert!(resolve_markdown(PICTURE, ALT).is_none());
-    }
-
-    #[test]
     fn pictures_off_resolve_nothing() {
         let dir = workspace_with_picture();
-        set_local_root(Some(dir.path()));
+        set_local_root(dir.path());
         set_mode(ImageMode::Off);
         assert!(resolve_markdown(PICTURE, ALT).is_none());
         set_mode(ImageMode::Blocks);

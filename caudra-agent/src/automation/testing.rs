@@ -447,7 +447,6 @@ impl AutomationFixture {
             cwd: self.project(),
             user_config_dir: Some(self.config_dir()),
             bundled: Some(Vec::new()),
-            remote: false,
             features: FeatureFlags::all(),
             frontend: Frontend::Tui,
             config: AutomationsConfig::default(),
@@ -513,33 +512,24 @@ mod tests {
     use caudra_automation::snapshot::FiringStatus;
     use gix::ObjectId;
     use gix::actor::SignatureRef;
-    use test_case::test_case;
 
     use super::{AutomationFixture, AutomationRuntime, fs, until};
 
     const NAME: &str = "git-probe";
     const TRIGGERS: &str = r#"triggers: [{ kind: "armed" }]"#;
     const BODY: &str = r#"
-        let comparison: GitComparison | null;
-        try {
-            comparison = await git_compare("main");
-        } catch (error) {
-            if ((error as AutomationError).kind === "unavailable") { skip("remote"); }
-            throw error;
-        }
+        const comparison = await git_compare("main");
         if (comparison !== null && comparison.behind === 0) { skip("current"); }
         throw new Error("wrong repository");
     "#;
     const CURRENT: &str = "current";
-    const REMOTE: &str = "remote";
     const AUTHOR: &str = "Automation test";
     const EMAIL: &str = "automation@example.com";
     const TIME: &str = "1700000000 +0000";
     const INITIAL: &str = "initial";
 
-    #[test_case(false, CURRENT; "session_cwd")]
-    #[test_case(true, REMOTE; "remote_tools")]
-    fn git_probe_uses_session_repository_without_an_action(remote: bool, reason: &str) {
+    #[test]
+    fn git_probe_uses_session_repository_without_an_action() {
         crate::engine::run_in_process();
         smol::block_on(async {
             let fixture = AutomationFixture::default();
@@ -564,8 +554,7 @@ mod tests {
             .unwrap();
             fs::write(repo.path().join("HEAD"), "ref: refs/heads/main\n").unwrap();
             fixture.script(&fixture.user_scripts(), NAME, TRIGGERS, BODY);
-            let mut deps = fixture.deps(fixture.session_id(), &[NAME]);
-            deps.remote = remote;
+            let deps = fixture.deps(fixture.session_id(), &[NAME]);
             let runtime = AutomationRuntime::spawn(deps).await.unwrap();
             until(&runtime.handle(), |state| {
                 state.recent.iter().any(|firing| {
@@ -576,7 +565,7 @@ mod tests {
             let state = runtime.handle().state();
             assert_eq!(state.recent.len(), 1);
             assert_eq!(state.recent[0].status, FiringStatus::Skipped);
-            assert_eq!(state.recent[0].reason.as_deref(), Some(reason));
+            assert_eq!(state.recent[0].reason.as_deref(), Some(CURRENT));
             assert_eq!(state.recent[0].action_count, 0);
             runtime.shutdown().await;
         });

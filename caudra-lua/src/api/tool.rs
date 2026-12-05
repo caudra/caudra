@@ -560,7 +560,6 @@ impl ToolInvocation for LuaToolInvocation {
                         result_tokens: None,
                         written_path: reply.written_path,
                         written_paths: Vec::new(),
-                        remote_written_paths: false,
                         model_suffix,
                         model_output: None,
                         output_limits,

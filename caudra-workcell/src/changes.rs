@@ -25,8 +25,7 @@ use caudra_workspace::{
     CleanupSummary, HolderPage, HolderSummary, OpenRecord, OperationError, OperationHandle,
     OperationId, OperationPhase, OperationState, OperationStatus, PreparedChangeOperation,
     RecordHolder, RecordPage, RecordRequest, RecordSummary, RecordTicket, ReleaseResult,
-    ReleaseSelection, ReleaseSummary, RevertStatus, SequenceMetadata, TransportErrorKind,
-    WorkspaceChangeService, WorkspaceError, WorkspacePath,
+    ReleaseSelection, ReleaseSummary, RevertStatus, WorkspaceChangeService, WorkspaceError,
 };
 use futures_lite::FutureExt;
 use futures_lite::future::{self, Boxed};
@@ -68,8 +67,7 @@ pub struct ChangeInventory {
 /// The change records of the session directory `cwd`, kept beneath `state`.
 /// The store binds on the first call that needs it, and the next call tries
 /// again after a failed bind. Until it binds, a failure that may clear holds
-/// the call, and any other lets it run unrecorded, as on a remote host
-/// without change records. The store itself is created by the first call that
+/// the call, and any other lets it run unrecorded. The store itself is created by the first call that
 /// needs it: until then, the reads a session makes as it loads or forks
 /// answer as an empty store does.
 pub(crate) fn bound(
@@ -131,8 +129,7 @@ async fn open(
 }
 
 /// A failure that may clear by itself blocks the call, and the next call
-/// opens again. Any other is a refusal: calls run unrecorded, as they do on a
-/// remote host whose store cannot open.
+/// opens again. Any other is a refusal: calls run unrecorded.
 fn open_error(failure: OpenFailure) -> WorkspaceError {
     match failure {
         OpenFailure::Engine(
@@ -175,8 +172,7 @@ fn exclusions(cwd: &Path, state: &StateDir) -> Vec<PathBuf> {
     }
 }
 
-/// What a remote session reads for the same engine error once the host has
-/// sent it and the client has mapped it, so a recorder treats both alike.
+/// The workspace error a recorder reads for an engine error.
 fn change_error(error: SnapshotError) -> WorkspaceError {
     match error {
         SnapshotError::InvalidConfiguration
@@ -195,9 +191,7 @@ fn change_error(error: SnapshotError) -> WorkspaceError {
             maximum,
         },
         SnapshotError::Busy => WorkspaceError::Busy,
-        SnapshotError::TimedOut => WorkspaceError::Transport {
-            kind: TransportErrorKind::Timeout,
-        },
+        SnapshotError::TimedOut => WorkspaceError::TimedOut,
         SnapshotError::Conflict => WorkspaceError::Conflict,
         SnapshotError::Cancelled => WorkspaceError::Cancelled,
         SnapshotError::OperationFailed => WorkspaceError::Unavailable,
@@ -392,9 +386,6 @@ impl LocalChanges {
         let operation = OperationHandle {
             preparation_id: OperationId::new(StoredOperationId::generate().to_string())
                 .map_err(|_| WorkspaceError::Unavailable)?,
-            invocation_id: None,
-            execution_id: None,
-            expires_at_unix_ms: None,
         };
         lock(&self.registry).prepare(operation.preparation_id.clone(), prepared);
         Ok(PreparedChangeOperation { operation, preview })
@@ -404,11 +395,7 @@ impl LocalChanges {
 #[async_trait]
 impl WorkspaceChangeService for LocalChanges {
     async fn begin(&self, request: &RecordRequest) -> Result<RecordTicket, WorkspaceError> {
-        let request = wire::record_request(
-            request,
-            &WorkspacePath::root(),
-            &SnapshotManager::capability().limits,
-        )?;
+        let request = wire::record_request(request, &SnapshotManager::limits())?;
         let ticket = self
             .run(|engine, token| async move { engine.begin_record(request, &token).await })
             .await?;
@@ -652,9 +639,8 @@ impl Prepared {
         }
     }
 
-    /// Settled as a remote host settles the same outcome: a revert that
-    /// failed may have published part of its plan, a cleanup only when it
-    /// was interrupted or failed midway.
+    /// A revert that failed may have published part of its plan, a cleanup
+    /// only when it was interrupted or failed midway.
     async fn execute(
         self,
         engine: &SnapshotManager,
@@ -724,16 +710,7 @@ fn status(
     handle: OperationHandle,
     state: OperationState<ChangeOperationResult>,
 ) -> OperationStatus<ChangeOperationResult> {
-    OperationStatus {
-        handle,
-        state,
-        progress: Vec::new(),
-        progress_metadata: SequenceMetadata {
-            first_retained_sequence: None,
-            next_sequence: 0,
-            gap_before_first: false,
-        },
-    }
+    OperationStatus { handle, state }
 }
 
 fn phase<T>(state: &OperationState<T>) -> OperationPhase {
@@ -743,8 +720,6 @@ fn phase<T>(state: &OperationState<T>) -> OperationPhase {
         OperationState::Running => OperationPhase::Running,
         OperationState::Completed { .. } => OperationPhase::Completed,
         OperationState::Failed { .. } => OperationPhase::Failed,
-        OperationState::Cancelled { .. } => OperationPhase::Cancelled,
-        OperationState::Forgotten => OperationPhase::Forgotten,
         OperationState::Indeterminate { .. } => OperationPhase::Indeterminate,
     }
 }
@@ -1104,7 +1079,7 @@ mod tests {
         OperationPhase, OperationState, PreparedChangeOperation, RecordHolder, RecordLimits,
         RecordPage, RecordRequest, RecordScope, RecordState, RecordSummary, ReleaseResult,
         ReleaseSelection, ReleaseSummary, RevertConflictKind, RevertPreview, RevertStatus,
-        TransportErrorKind, WorkspaceChangeService, WorkspaceError, WorkspacePath,
+        WorkspaceChangeService, WorkspaceError, WorkspacePath,
     };
     use futures_lite::FutureExt;
     use futures_lite::future::{self, Boxed};
@@ -1683,7 +1658,7 @@ mod tests {
     #[test_case(SnapshotError::Cancelled, OperationPhase::Indeterminate ; "an_interrupted_cleanup")]
     #[test_case(SnapshotError::OperationFailed, OperationPhase::Indeterminate ; "a_cleanup_failing_midway")]
     #[test_case(SnapshotError::Busy, OperationPhase::Failed ; "a_refused_cleanup")]
-    fn a_failed_cleanup_settles_as_a_remote_host_settles_it(
+    fn a_failed_cleanup_settles_by_what_it_may_have_done(
         error: SnapshotError,
         expected: OperationPhase,
     ) {
@@ -1721,13 +1696,13 @@ mod tests {
     #[test_case(SnapshotError::Busy, WorkspaceError::Busy ; "busy")]
     #[test_case(
         SnapshotError::TimedOut,
-        WorkspaceError::Transport { kind: TransportErrorKind::Timeout }
+        WorkspaceError::TimedOut
         ; "timed_out"
     )]
     #[test_case(SnapshotError::Conflict, WorkspaceError::Conflict ; "conflict")]
     #[test_case(SnapshotError::Cancelled, WorkspaceError::Cancelled ; "cancelled")]
     #[test_case(SnapshotError::OperationFailed, WorkspaceError::Unavailable ; "operation_failed")]
-    fn an_engine_error_reads_as_a_remote_session_reads_it(
+    fn an_engine_error_maps_to_the_workspace_error_a_recorder_reads(
         error: SnapshotError,
         expected: WorkspaceError,
     ) {
@@ -1979,7 +1954,7 @@ mod tests {
     #[test_case(OpenFailure::Engine(SnapshotError::Busy), WorkspaceError::Busy ; "busy")]
     #[test_case(
         OpenFailure::Engine(SnapshotError::TimedOut),
-        WorkspaceError::Transport { kind: TransportErrorKind::Timeout }
+        WorkspaceError::TimedOut
         ; "timed_out"
     )]
     #[test_case(OpenFailure::Engine(SnapshotError::Cancelled), WorkspaceError::Cancelled ; "cancelled")]

@@ -19,7 +19,6 @@ use caudra_providers::{CacheKey, Message, RequestOptions, Timeouts, TokenUsage};
 use caudra_storage::StateDir;
 use caudra_storage::id::{ControllerId, MessageId, SessionRef};
 use caudra_storage::tool_outputs::ToolOutputStore;
-use caudra_storage::workspace_binding::StoredWorkspaceBinding;
 use flume::{Receiver, Sender, WeakSender};
 use futures_lite::future;
 use smol::{Task, Timer};
@@ -29,15 +28,15 @@ use super::handle::InteractiveHandle;
 use super::next_input::{NextInput, QueuedPrompts, QueuedRun, next_claim};
 use super::{
     Adoption, AdoptionPolicy, AutomationLaunch, AutopilotCheck, AutopilotParams,
-    BackgroundDelivery, Broadcast, CloseAnswers, FileScope, ForwarderFlush, GoalDeferral,
+    BackgroundDelivery, Broadcast, CloseAnswers, ForwarderFlush, GoalDeferral,
     InteractiveModeRoute, InteractiveRun, InteractiveStartError, LOCAL_CD_BUSY,
     LOCAL_CD_REVERT_PENDING, Live, LiveMeta, LiveModel, McpStart, OwedRuntimes, PERSIST_FAILED,
     PendingAutomations, PlanHandoff, PreparedInteractive, RECOVERED_WAKES, RESTORE_FAILED,
-    RemoteEnvironment, RemoteWorkspaceState, RestartSelection, RevertAction, RewindError,
-    RunEndHold, RunStarts, SESSION_DATABASE_UNAVAILABLE, SavedRun, Saving, SdkAutomations,
-    Selected, SelectionNews, SessionChoices, SessionShares, SessionStore, SessionSwaps, SwapLedger,
-    SwapsEnded, TaskConversations, TaskRestarter, TransitionRequest, WorkStop, WorkTest,
-    announce_goal, announce_host, automatic_input, cancel_on_stop, cancel_session_run,
+    RestartSelection, RevertAction, RewindError, RunEndHold, RunStarts,
+    SESSION_DATABASE_UNAVAILABLE, SavedRun, Saving, SdkAutomations, Selected, SelectionNews,
+    SessionChoices, SessionShares, SessionStore, SessionSwaps, SwapLedger, SwapsEnded,
+    TaskConversations, TaskRestarter, TransitionRequest, WorkStop, WorkTest, announce_goal,
+    announce_host, automatic_input, cancel_on_stop, cancel_session_run,
     count_autopilot_continuation, goal_kickoff_input, implement_message, let_flushes_go,
     lock_selected, mail_unsettles, messaging_eligible, owe_save, peer_name,
     prepare_background_transition, publish_stored_permissions, record_aside_spend, record_plan,
@@ -73,8 +72,8 @@ use crate::restart::{self, HeldNotice, Interruption, RestoredInterruption, Resto
 use crate::secrets::SecretVaults;
 use crate::session::changes::{ChangeStores, RevertPending, SessionChanges};
 use crate::session::control::{
-    CancelTarget, ControlError, QueueItem, QueueRemoval, RemoteDirectoryChange, Transition,
-    TransitionReceipt, UnsupportedControl, WorkspaceRebindTarget,
+    CancelTarget, ControlError, QueueItem, QueueRemoval, Transition, TransitionReceipt,
+    WorkspaceRebindTarget,
 };
 use crate::session::hooks::HookRelay;
 use crate::session::peer_steward::{PeerRegistrar, PeerSlot, RunStop};
@@ -85,12 +84,10 @@ use crate::session::scheduler::{
 };
 use crate::session::session_queue::{AutomaticGateState, QueueGenerations, SessionQueue};
 use crate::session::sidecars::{slot_resolver, task_host};
-use crate::session::transition::{
-    LiveSession, Swap, TransitionHold, WorkspaceRebind, WorkspaceReservation,
-};
+use crate::session::transition::{LiveSession, Swap, TransitionHold};
 use crate::session::turn::{
-    ModelSlot, RunKind, SessionCwd, SlotContext, TurnAssembler, TurnSession, TurnWiring,
-    is_automatic_input, run_inputs, spawn_mcp_oauth,
+    ModelSlot, RunKind, SlotContext, TurnAssembler, TurnSession, TurnWiring, is_automatic_input,
+    run_inputs, spawn_mcp_oauth,
 };
 use crate::session::{ArmedRun, ClientAutomations, EnvelopeSender, PlanEntry, PreparedTurn};
 use crate::session::{
@@ -231,10 +228,7 @@ pub(super) async fn unprompted_plan(
     let store = store.lock().await;
     let meta = &store.as_ref()?.session.meta;
     if deferred {
-        record_plan(meta).filter(|plan| match plan {
-            PlanTarget::Local(path) => path.exists(),
-            PlanTarget::Remote(_) => true,
-        })
+        record_plan(meta).filter(|PlanTarget::Local(path)| path.exists())
     } else {
         meta.plan_target.as_ref().map(PlanTarget::from)
     }
@@ -393,7 +387,7 @@ pub(super) async fn spawn_prepared_session(
         store.session.meta.open_run.as_ref(),
         store.session.updated_at,
     );
-    let vars = session_vars(&params.initial_wd, params.remote_environment.as_ref());
+    let vars = session_vars(&params.initial_wd);
 
     let code = CodeSession::new(history.as_slice()).with_seen(store.seen.clone());
     let mcp = params.mcp_handle.clone().map(|h| {
@@ -536,18 +530,6 @@ pub(super) async fn spawn_prepared_session(
             autopilot.as_ref(),
         )
     });
-    let remote_workspace = params
-        .workspace_session
-        .clone()
-        .zip(params.workspace_binding.clone())
-        .map(|(session, binding)| {
-            Arc::new(StdMutex::new(RemoteWorkspaceState {
-                session,
-                binding,
-                cwd: params.initial_wd.to_string_lossy().into_owned(),
-            }))
-        });
-
     let permissions = session_permissions(&mut params, &mut store, autopilot.as_ref())?;
     // A resumed engagement owes an active goal one check-in, which is autopilot's.
     let resumed_checkin =
@@ -581,9 +563,8 @@ pub(super) async fn spawn_prepared_session(
     events.list_queue(session_queue.clone());
     let hooks = params.session_hooks.take().map(|hooks| {
         let permissions = Arc::clone(&permissions);
-        let local = params.workspace_session.is_none();
         Arc::new(HookRelay::new(hooks, store.session.id, move || {
-            local.then(|| permissions.project_cwd())
+            Some(permissions.project_cwd())
         }))
     });
     events.observe_with({
@@ -650,10 +631,6 @@ pub(super) async fn spawn_prepared_session(
         session_id: Some(session_ref.clone()),
         secrets: Some(SecretVaults::for_session(&state_dir, session_id)),
         cache_key: Some(CacheKey::session(&session_ref)),
-        workspace_session: params.workspace_session.clone(),
-        remote_project_context: params.remote_project_context.clone(),
-        host_cwd: params.host_cwd.clone(),
-        local_documents: params.local_documents.clone(),
         task_environment: vars.clone(),
         root_tool_use_id: None,
         mailbox: Some(SessionMailbox::register(session_id)),
@@ -702,7 +679,6 @@ pub(super) async fn spawn_prepared_session(
     let main_prefix = prefix.main();
     let mut assembler = TurnAssembler::new(TurnSession {
         base,
-        cwd: SessionCwd::Pinned,
         profile: params.system_prompt_profile.clone(),
         mcp: mcp.clone(),
         elicitors: params.mcp_elicitors.clone(),
@@ -761,13 +737,7 @@ pub(super) async fn spawn_prepared_session(
     );
     let messaging = messaging_eligible(&params);
     let peer = match (params.peer_host.take(), store.lock().await.as_ref()) {
-        (Some(host), Some(stored))
-            if messaging
-                && stored
-                    .session
-                    .workspace_binding()
-                    .is_none_or(StoredWorkspaceBinding::is_local) =>
-        {
+        (Some(host), Some(stored)) if messaging => {
             let (cancels, queue) = (Arc::clone(&cancels), session_queue.clone());
             PeerSlot::start(
                 PeerRegistrar {
@@ -901,15 +871,14 @@ pub(super) async fn spawn_prepared_session(
     let tools_preview = sidecars.tools_preview();
     let btw_prompt = sidecars.prompt();
     let task_host = if params.tab.task_host {
-        task_host(
-            &assembler,
-            Some(Arc::clone(&answer_rx)),
-            live_resolver(assembler.effective_model_slot()),
-        )
-        .await
-        .map(Arc::new)
-        .inspect_err(|error| warn!(%error, "task continuation host unavailable"))
-        .ok()
+        Some(Arc::new(
+            task_host(
+                &assembler,
+                Some(Arc::clone(&answer_rx)),
+                live_resolver(assembler.effective_model_slot()),
+            )
+            .await,
+        ))
     } else {
         None
     };
@@ -1009,7 +978,6 @@ pub(super) async fn spawn_prepared_session(
         let work = work.clone();
         let background = background.clone();
         let live_model = Arc::clone(&live_model);
-        let remote_workspace = remote_workspace.clone();
         let goal = goal.clone();
         let automations = automations.clone();
         let live_mcp = live_mcp.clone();
@@ -1190,12 +1158,10 @@ pub(super) async fn spawn_prepared_session(
                 owed,
                 params: LoopParams {
                     change_stores: params.change_stores,
-                    host_cwd: params.host_cwd,
                     initial_wd: params.initial_wd,
                     mcp_handle: params.mcp_handle,
                     mcp_start: params.mcp_start,
                     model_policy: params.model_policy,
-                    remote_environment: params.remote_environment,
                     session_id: params.session_id,
                     snapshots: params.snapshots,
                     thinking: params.thinking,
@@ -1217,7 +1183,6 @@ pub(super) async fn spawn_prepared_session(
                 prompted_plan,
                 queue_tx,
                 raw_tx,
-                remote_workspace,
                 restore_error,
                 resumed_checkin,
                 run_end,
@@ -1315,7 +1280,6 @@ pub(super) async fn spawn_prepared_session(
         mode_route,
         work_stop,
         transition_tx,
-        remote_workspace,
         goal_deferral: host_goal_deferral,
         #[cfg(test)]
         pick_hold: host_pick_hold,
@@ -1366,12 +1330,10 @@ enum Cut {
 /// What the loop keeps of the session's parameters.
 struct LoopParams {
     change_stores: ChangeStores,
-    host_cwd: Option<PathBuf>,
     initial_wd: PathBuf,
     mcp_handle: Option<McpHandle>,
     mcp_start: Option<McpStart>,
     model_policy: Arc<ModelPolicy>,
-    remote_environment: Option<RemoteEnvironment>,
     session_id: SessionRef,
     snapshots: SnapshotsConfig,
     thinking: ThinkingConfig,
@@ -1507,7 +1469,6 @@ struct RunLoop {
     prompted_plan: Arc<ArcSwapOption<PlanTarget>>,
     queue_tx: QueueSender,
     raw_tx: EnvelopeSender,
-    remote_workspace: Option<Arc<StdMutex<RemoteWorkspaceState>>>,
     restore_error: Option<String>,
     resumed_checkin: bool,
     run_end: Arc<RunEndHold>,
@@ -2981,7 +2942,6 @@ impl RunLoop {
             params,
             peer,
             permissions,
-            remote_workspace,
             session_queue,
             sidecars,
             store,
@@ -2994,7 +2954,7 @@ impl RunLoop {
             TransitionRequest::Swap(handed) => Some(match &handed.swap {
                 Swap::Local { cwd, .. } => (true, Some(cwd.clone())),
                 Swap::Profile(_) => (false, None),
-                Swap::History { .. } | Swap::Remote(_) => (true, None),
+                Swap::History { .. } => (true, None),
             }),
             _ => None,
         };
@@ -3036,10 +2996,6 @@ impl RunLoop {
                         assembler.rebind_local(cwd, None);
                         peer.relocate(cwd);
                         true
-                    }
-                    Swap::Remote(_) => {
-                        peer.close();
-                        false
                     }
                     _ => false,
                 };
@@ -3100,19 +3056,17 @@ impl RunLoop {
                 let restored = if !queue_rx.is_empty() {
                     Err(RewindError::PromptsWaiting)
                 } else if let Some(store) = &mut *store.lock().await {
-                    let files = FileScope {
-                        workspace: live.assembler.base().workspace_session.as_ref(),
-                        config: &params.snapshots,
-                    };
                     let saving = Saving {
                         model_spec: live.assembler.model_slot().load().model.spec(),
                         permissions,
                     };
                     match action {
                         RevertAction::Revert { at, mode } => {
-                            store.revert(changes, files, &at, mode, saving).await
+                            store
+                                .revert(changes, &params.snapshots, &at, mode, saving)
+                                .await
                         }
-                        RevertAction::Unrevert => store.unrevert(changes, files, saving).await,
+                        RevertAction::Unrevert => store.unrevert(changes, saving).await,
                     }
                 } else {
                     Err(RewindError::Unstored)
@@ -3204,180 +3158,64 @@ impl RunLoop {
                 .await));
             }
             Transition::Rebind(target) | Transition::HeldRebind { target, .. } => {
-                let (previous, change) = match *target {
-                    WorkspaceRebindTarget::Remote { previous, change } => (previous, change),
-                    WorkspaceRebindTarget::Local {
-                        cwd,
-                        permissions: config,
-                    } => {
-                        if live.assembler.base().workspace_session.is_some()
-                            || params.host_cwd.is_some()
-                        {
-                            reply.send(Err(ControlError::Unsupported(
-                                UnsupportedControl::LocalWorkspace,
-                            )));
-                            return Cut::NextTurn;
-                        }
-                        if !queue_rx.is_empty() || subagent_cancels.active_count() > 0 {
-                            reply.send(Err(ControlError::Failed(LOCAL_CD_BUSY.into())));
-                            return Cut::NextTurn;
-                        }
-                        // Boxed: inline, these futures grow the session loop's future
-                        // past an ACP session thread's stack.
-                        let held_background = held.and_then(TransitionHold::into_background);
-                        let moved = Box::pin(async {
-                            let _background =
-                                prepare_background_transition(background.as_ref(), held_background)
-                                    .await
-                                    .map_err(ControlError::Failed)?;
-                            let moved = match &mut *store.lock().await {
-                                Some(store) if store.session.meta.pending_revert.is_some() => {
-                                    Err(LOCAL_CD_REVERT_PENDING.to_owned())
-                                }
-                                Some(store) => store
-                                    .move_local(&cwd, &params.change_stores, &params.snapshots)
-                                    .await
-                                    .map_err(|error| format!("{PERSIST_FAILED}: {error}")),
-                                None => Err(SESSION_DATABASE_UNAVAILABLE.to_owned()),
-                            }
-                            .map_err(ControlError::Failed)?;
-                            changes.release_preview().await;
-                            *changes = moved;
-                            permissions.set_project_with_config(&cwd, config);
-                            params.initial_wd.clone_from(&cwd);
-                            peer.relocate(&cwd);
-                            live.assembler.base_mut().changes = changes.recorder.clone();
-                            let mcp = match &params.mcp_start {
-                                Some(start) => Some(start(cwd.clone()).await),
-                                None => None,
-                            };
-                            let receipt = live
-                                .transition(Swap::Local {
-                                    cwd: cwd.clone(),
-                                    mcp: mcp.clone(),
-                                })
-                                .await;
-                            if let Some(mcp) = mcp {
-                                live_mcp.replace(mcp.clone());
-                                if let Some(previous) =
-                                    std::mem::replace(&mut params.mcp_handle, mcp)
-                                    && !params.tab.shares_mcp
-                                {
-                                    previous.shutdown().await;
-                                }
-                            }
-                            owed.start(live.assembler, background).await;
-                            owed.restart_automations(
-                                automations,
-                                peer.current().as_ref(),
-                                cwd,
-                                true,
-                            )
-                            .await;
-                            Ok(receipt)
-                        })
-                        .await;
-                        reply.send(moved);
-                        return Cut::NextTurn;
-                    }
-                };
-                let RemoteDirectoryChange {
-                    workspace,
-                    binding,
-                    context,
-                    display_path: cwd,
-                } = *change;
-                if !queue_rx.is_empty()
-                    || background
-                        .as_ref()
-                        .is_some_and(|tasks| tasks.active_count() > 0 || tasks.has_pending())
-                    || live
-                        .assembler
-                        .base()
-                        .workspace_session
-                        .as_ref()
-                        .is_none_or(|current| current.cursor() != &previous)
-                {
-                    reply.send(Err(ControlError::Failed(
-                        "cd: session has queued work or its cursor changed".into(),
-                    )));
+                let WorkspaceRebindTarget::Local {
+                    cwd,
+                    permissions: config,
+                } = *target;
+                if !queue_rx.is_empty() || subagent_cancels.active_count() > 0 {
+                    reply.send(Err(ControlError::Failed(LOCAL_CD_BUSY.into())));
                     return Cut::NextTurn;
                 }
-                let _reservation = match WorkspaceReservation::hold(
-                    background.as_ref(),
-                    subagent_cancels.active_count(),
-                    &cwd,
-                    held,
-                )
-                .await
-                {
-                    Ok(reservation) => reservation,
-                    Err(error) => {
-                        reply.send(Err(ControlError::Failed(error)));
-                        return Cut::NextTurn;
-                    }
-                };
-                let persisted = if permissions
-                    .replace_remote_permission_asset(context.permissions())
-                    .is_err()
-                {
-                    Err("cd: remote permission policy could not be refreshed".to_owned())
-                } else if let Some(store) = &mut *store.lock().await {
-                    let previous = store.session.clone();
-                    let result = match store.session.replace_workspace_cursor(binding.clone()) {
-                        Ok(()) => {
-                            store.session.set_cwd(cwd.clone());
-                            store.record_kept().await
+                // Boxed: inline, these futures grow the session loop's future
+                // past an ACP session thread's stack.
+                let held_background = held.and_then(TransitionHold::into_background);
+                let moved = Box::pin(async {
+                    let _background =
+                        prepare_background_transition(background.as_ref(), held_background)
+                            .await
+                            .map_err(ControlError::Failed)?;
+                    let moved = match &mut *store.lock().await {
+                        Some(store) if store.session.meta.pending_revert.is_some() => {
+                            Err(LOCAL_CD_REVERT_PENDING.to_owned())
                         }
-                        Err(error) => Err(error),
+                        Some(store) => store
+                            .move_local(&cwd, &params.change_stores, &params.snapshots)
+                            .await
+                            .map_err(|error| format!("{PERSIST_FAILED}: {error}")),
+                        None => Err(SESSION_DATABASE_UNAVAILABLE.to_owned()),
+                    }
+                    .map_err(ControlError::Failed)?;
+                    changes.release_preview().await;
+                    *changes = moved;
+                    permissions.set_project_with_config(&cwd, config);
+                    params.initial_wd.clone_from(&cwd);
+                    peer.relocate(&cwd);
+                    live.assembler.base_mut().changes = changes.recorder.clone();
+                    let mcp = match &params.mcp_start {
+                        Some(start) => Some(start(cwd.clone()).await),
+                        None => None,
                     };
-                    if result.is_err() {
-                        store.session = previous;
-                    }
-                    result.map_err(|_| {
-                        "cd: remote workspace cursor could not be persisted".to_owned()
-                    })
-                } else {
-                    Err("cd: session persistence is unavailable".to_owned())
-                };
-                let fatal = persisted.is_ok();
-                let receipt = match persisted {
-                    Ok(()) => {
-                        changes.release_preview().await;
-                        if let Some(environment) = &mut params.remote_environment {
-                            environment.cwd = cwd.clone();
+                    let receipt = live
+                        .transition(Swap::Local {
+                            cwd: cwd.clone(),
+                            mcp: mcp.clone(),
+                        })
+                        .await;
+                    if let Some(mcp) = mcp {
+                        live_mcp.replace(mcp.clone());
+                        if let Some(previous) = std::mem::replace(&mut params.mcp_handle, mcp)
+                            && !params.tab.shares_mcp
+                        {
+                            previous.shutdown().await;
                         }
-                        Ok(live
-                            .transition(Swap::Remote(WorkspaceRebind {
-                                workspace: workspace.clone(),
-                                context: Arc::clone(&context),
-                                cwd: cwd.clone(),
-                            }))
-                            .await)
                     }
-                    Err(error) => Err(error),
-                };
-                if receipt.is_ok() {
-                    if let Some(state) = &remote_workspace {
-                        let Ok(mut state) = state.lock() else {
-                            permissions.invalidate_remote_permission_asset();
-                            reply.send(Err(ControlError::Failed(
-                                "remote workspace state is unavailable".into(),
-                            )));
-                            return Cut::Close;
-                        };
-                        state.session = workspace;
-                        state.binding = binding;
-                        state.cwd = cwd;
-                    }
-                } else {
-                    permissions.invalidate_remote_permission_asset();
-                }
-                let fatal = fatal && receipt.is_err();
-                reply.send(receipt.map_err(ControlError::Failed));
-                if fatal {
-                    return Cut::Close;
-                }
+                    owed.start(live.assembler, background).await;
+                    owed.restart_automations(automations, peer.current().as_ref(), cwd, true)
+                        .await;
+                    Ok(receipt)
+                })
+                .await;
+                reply.send(moved);
             }
         }
         Cut::NextTurn
@@ -3517,7 +3355,6 @@ impl RunLoop {
     ) {
         let Self {
             client_automations,
-            assembler,
             automations,
             autopilot,
             background_enabled,
@@ -3574,10 +3411,7 @@ impl RunLoop {
         });
         let opened = match &mut *store.lock().await {
             Some(store) => {
-                if let Err(error) = changes
-                    .run_started(&store.session, assembler.base().workspace_session.as_ref())
-                    .await
-                {
+                if let Err(error) = changes.run_started(&store.session).await {
                     warn!(%error, "reverted files not settled");
                 }
                 Some(store.open_run(resumed))
@@ -4022,7 +3856,6 @@ mod tests {
     use caudra_storage::thinking::StoredThinking;
     use caudra_storage::usage_ledger::{LedgerPurpose, UsageLedger};
     use caudra_storage::{StateDir, StorageError, now_epoch};
-    use caudra_workspace::{DirectoryNavigation, WorkspaceSession};
 
     use flume::Receiver;
 
@@ -4071,26 +3904,26 @@ mod tests {
         CONTROLLER_LABEL, COURIER, CWD, ControllerPick, EVENT_WRITE_FAILED, EVENTS_CLOSED,
         FIRST_GOAL, FIRST_RUN, GOAL, GOAL_LIMIT, GOAL_SET_LOGGED, GOALS, GREETER, GROUP_WORK_TAKEN,
         IDLE_CARRIES_RUN, IDLE_TRIGGER, LATER_PICKED_MODEL_SPEC, LOG_BODY, MAILED,
-        MODE_MODEL_NOT_TAKEN, MODEL_SPEC, NESTED, NO_AUTOMATIONS, NO_AUTOPILOT, NO_CONTROL_REPLY,
+        MODE_MODEL_NOT_TAKEN, MODEL_SPEC, NO_AUTOMATIONS, NO_AUTOPILOT, NO_CONTROL_REPLY,
         NO_CONTROLS, NO_MCP, NO_RUNTIME, OTHER_CONTROL_TASK_ID, OTHER_GOAL, PEER_DIRECTORY_MODE,
         PEER_REQUEST, PERMISSION_COMMAND, PERMISSION_REQUEST_ID, PERMISSION_TOOL, PICK_NOT_STORED,
         PICKED_MODEL_SPEC, PICKED_SPEC, PLAN_FILE_NAME, PLANNING_PROMPT, PRIVATE_DIRECTORY_MODE,
-        PROMPT, QUEUE_UNANSWERED, REFUSAL_NOTICED, REMOTE_PLATFORM, RETRIED_PROMPT,
-        RETRY_UNREPORTED, SECOND_PROMPT, SELECTED_MODEL_ID, SESSION_NEVER_STOPPED,
-        STARTED_NAMES_ITS_RUN, STOP_FAILURE_UNREPORTED, SWAP_TAKEN, SWAPPED_ROOT, SettingsPath,
-        TITLE_NEVER_ARRIVED, TURN_NEVER_ENDED, TestSession, WATCHER, admit_background_child,
-        assistant, autopilot_params, await_control, background_child, barrier, child,
-        claimed_texts, command, commit_pick, control_handle, controller, controller_pick,
-        defer_goal_check_past_an_empty_pick, defer_goal_check_past_an_empty_pick_after, displayed,
-        enable, ended_events, enforce_test_permission, eof, finished, fired_on, firing, fork_now,
-        goal_met, group_member, hand_over, hand_settings, hold_requests, kicks_off,
-        last_request_texts, logged_goals, loop_rested, mentions, message_body, next_selection,
-        notice, pending_permission, permission_manager, picked, picked_selection, plan_ready,
-        prompt, queue_request, run_ended, run_turn, select_plan, sender, server_config,
-        server_name, session_id, set_goal, shutdown_interactive, state_changes,
-        status_after_shutdown, store_in, stored_as, stored_reopening, stored_selection,
-        submit_interrupt, tab_session, text_answer, told, tool_done, transition, turn_events,
-        turn_run_id, unoffered_call, user_texts, vacate_async, wait_for_turn, within,
+        PROMPT, QUEUE_UNANSWERED, REFUSAL_NOTICED, RETRIED_PROMPT, RETRY_UNREPORTED, SECOND_PROMPT,
+        SELECTED_MODEL_ID, SESSION_NEVER_STOPPED, STARTED_NAMES_ITS_RUN, STOP_FAILURE_UNREPORTED,
+        SWAP_TAKEN, SWAPPED_ROOT, SettingsPath, TITLE_NEVER_ARRIVED, TURN_NEVER_ENDED, TestSession,
+        WATCHER, admit_background_child, assistant, autopilot_params, await_control,
+        background_child, barrier, child, claimed_texts, command, commit_pick, control_handle,
+        controller, controller_pick, defer_goal_check_past_an_empty_pick,
+        defer_goal_check_past_an_empty_pick_after, displayed, enable, ended_events,
+        enforce_test_permission, eof, finished, fired_on, firing, fork_now, goal_met, group_member,
+        hand_over, hand_settings, hold_requests, kicks_off, last_request_texts, logged_goals,
+        loop_rested, mentions, message_body, next_selection, notice, pending_permission,
+        permission_manager, picked, picked_selection, plan_ready, prompt, queue_request, run_ended,
+        run_turn, select_plan, sender, server_config, server_name, session_id, set_goal,
+        shutdown_interactive, state_changes, status_after_shutdown, store_in, stored_as,
+        stored_reopening, stored_selection, submit_interrupt, tab_session, text_answer, told,
+        tool_done, transition, turn_events, turn_run_id, unoffered_call, user_texts, vacate_async,
+        wait_for_turn, within,
     };
     use crate::headless::{GuideError, SessionStore, SubmissionRefusal, Submitting, stored_mode};
     use crate::mcp::start_with_config;
@@ -4103,7 +3936,6 @@ mod tests {
     };
     use crate::prompt::profile::{PromptProfileCatalog, SystemPromptProfile};
     use crate::prompt::{PromptId, ResolvedSlots, Slot, SlotEntry};
-    use crate::remote_project_context::tests::AssetService;
     use crate::session::choice::{FAST_UNSUPPORTED, INVALID_MODEL, ModelChoice};
     use crate::session::control::{
         AgentCommand, AsideAdmission, AsideAsk, AsidePrompt, AsideRefusal, AsideRequest,
@@ -4113,6 +3945,7 @@ mod tests {
         QueueItem, QueueLane, QueueOutcome, QueuePrompt, QueueRefusal, QueueRequest, QueuedMessage,
         RecoveredQueue, RestoreMode, RestoreOutcome, RestoreRefusal, RunControl, SessionCommand,
         SessionControl, SessionSettings, TaskGuideReceipt, TaskGuideState, TaskSwitched,
+        UnsupportedControl,
     };
     use crate::session::goal::{self as goal_admission, GOAL_SUBMISSION_ERR};
     use crate::session::hooks::{
@@ -4146,7 +3979,7 @@ mod tests {
     #[cfg(unix)]
     use crate::tools::test_support::MOCK_TOOL_OUTPUT;
     use crate::tools::test_support::{NamedMock, stub_ctx_with};
-    use crate::tools::{PermissionScopes, TASK_TOOL_NAME, TODOWRITE_TOOL_NAME, ToolRegistry};
+    use crate::tools::{TASK_TOOL_NAME, TODOWRITE_TOOL_NAME, ToolRegistry};
     use crate::types::{QuestionEvent, SubagentInfo};
     use crate::{
         AgentConfig, AgentInput, ConversationControl, ImageSource, McpCommand, McpHandle,
@@ -5140,7 +4973,7 @@ mod tests {
     fn interactive_events_broadcast_to_a_second_native_subscriber() {
         smol::block_on(async {
             let session = TestSession::new(false);
-            let handle = session.spawn_session(None, false).await;
+            let handle = session.spawn_session(false).await;
             let observer = handle.events.subscribe();
             handle.queue.prompt(prompt(PROMPT)).unwrap();
             within(TURN_NEVER_ENDED, async {
@@ -5210,7 +5043,7 @@ mod tests {
     fn a_users_guidance_a_task_never_read_comes_back_with_its_result() {
         smol::block_on(async {
             let session = TestSession::new(false);
-            let handle = session.spawn_session(None, true).await;
+            let handle = session.spawn_session(true).await;
             let tasks = handle.background.as_ref().unwrap();
             let (_responses, _starts, task_id) = background_child(tasks, CONTROL_TASK_ID).await;
             within(
@@ -5251,7 +5084,7 @@ mod tests {
                 guidance_end: GuidanceEnd::Withdraw,
                 ..TabRuntime::default()
             });
-            let handle = session.spawn_session(None, true).await;
+            let handle = session.spawn_session(true).await;
             let tasks = handle.background.as_ref().unwrap();
             let (_responses, _starts, task_id) = background_child(tasks, CONTROL_TASK_ID).await;
             within(
@@ -5333,7 +5166,7 @@ mod tests {
             let session = TestSession::new(false);
             let (unanswered, scripted) = flume::unbounded();
             *session.provider.responses.lock().unwrap() = Some(scripted);
-            let handle = session.spawn_session(None, true).await;
+            let handle = session.spawn_session(true).await;
             let tasks = handle.background.as_ref().unwrap();
             let (_responses, _starts, task_id) = background_child(tasks, CONTROL_TASK_ID).await;
             handle.queue.prompt(prompt(PROMPT)).unwrap();
@@ -5514,7 +5347,7 @@ mod tests {
         smol::block_on(async {
             let mut session = TestSession::new(false);
             session.tab.task_host = true;
-            let handle = session.spawn_session(None, true).await;
+            let handle = session.spawn_session(true).await;
             let tasks = handle.background.as_ref().unwrap();
             let failed = failed_background_child(tasks, FAILED_TASK_ID).await;
 
@@ -5553,7 +5386,7 @@ mod tests {
         smol::block_on(async {
             let mut session = TestSession::new(false);
             session.tab.task_host = true;
-            let handle = session.spawn_session(None, true).await;
+            let handle = session.spawn_session(true).await;
             let tasks = handle.background.as_ref().unwrap();
             let (_responses, _starts, task_id) = background_child(tasks, CANCELLED_TASK_ID).await;
             tasks.stop().await.unwrap();
@@ -5584,7 +5417,7 @@ mod tests {
         const RESPONSE_GROUPS: u32 = 16;
         smol::block_on(async {
             let session = TestSession::new(false);
-            let handle = session.spawn_session(None, true).await;
+            let handle = session.spawn_session(true).await;
             let tasks = handle.background.as_ref().unwrap();
             let (_child, _, task_id) = background_child(tasks, CHILD).await;
             for index in 0..=RESPONSE_GROUPS {
@@ -5633,7 +5466,7 @@ mod tests {
         const REPORT_CALL: &str = "report-call";
         smol::block_on(async {
             let session = TestSession::new(false);
-            let handle = session.spawn_session(None, true).await;
+            let handle = session.spawn_session(true).await;
             let tasks = handle.background.as_ref().unwrap();
             handle.queue.prompt(prompt(PROMPT)).unwrap();
             wait_for_turn(&handle.event_rx).await;
@@ -5721,7 +5554,7 @@ mod tests {
         const CHILD: &str = "failing-child";
         smol::block_on(async {
             let session = TestSession::new(false);
-            let handle = session.spawn_session(None, true).await;
+            let handle = session.spawn_session(true).await;
             let tasks = handle.background.as_ref().unwrap();
             handle.queue.prompt(prompt(PROMPT)).unwrap();
             wait_for_turn(&handle.event_rx).await;
@@ -5787,7 +5620,7 @@ mod tests {
         const CALL: &str = "handoff-call";
         smol::block_on(async {
             let session = TestSession::new(false);
-            let handle = session.spawn_session(None, true).await;
+            let handle = session.spawn_session(true).await;
             let tasks = handle.background.as_ref().unwrap();
             handle.queue.prompt(prompt(PROMPT)).unwrap();
             wait_for_turn(&handle.event_rx).await;
@@ -5841,7 +5674,7 @@ mod tests {
         const CHILD: &str = "unprompted-child";
         smol::block_on(async {
             let session = TestSession::new(false);
-            let handle = session.spawn_session(None, true).await;
+            let handle = session.spawn_session(true).await;
             let tasks = handle.background.as_ref().unwrap();
             let task_id =
                 admit_background_child(tasks, CHILD, AgentMode::Build, Arc::new(FailingChild))
@@ -5933,7 +5766,7 @@ mod tests {
     fn background_capability_requires_explicit_session_opt_in(enabled: bool) {
         smol::block_on(async {
             let session = TestSession::new(false);
-            let handle = session.spawn_session(None, enabled).await;
+            let handle = session.spawn_session(enabled).await;
             assert_eq!(handle.background.is_some(), enabled);
             shutdown_interactive(handle).await;
         });
@@ -5996,7 +5829,7 @@ mod tests {
             let session = TestSession::new(false);
             let (responses, rx) = flume::unbounded();
             *session.provider.responses.lock().unwrap() = Some(rx);
-            let handle = session.spawn_session(None, true).await;
+            let handle = session.spawn_session(true).await;
             handle.queue.prompt(prompt(PROMPT)).unwrap();
             session.started.recv_async().await.unwrap();
             let tasks = handle.background.as_ref().unwrap();
@@ -6077,7 +5910,7 @@ mod tests {
         const CHILD: &str = "stopped-child";
         smol::block_on(async {
             let session = TestSession::new(false);
-            let handle = session.spawn_session(None, true).await;
+            let handle = session.spawn_session(true).await;
             handle.queue.prompt(prompt(PROMPT)).unwrap();
             wait_for_turn(&handle.event_rx).await;
             let tasks = handle.background.as_ref().unwrap();
@@ -6111,7 +5944,7 @@ mod tests {
     fn a_prompt_sent_right_after_an_idle_stop_runs(stop: fn(&InteractiveHandle)) {
         smol::block_on(async {
             let session = TestSession::new(false);
-            let handle = session.spawn_session(None, true).await;
+            let handle = session.spawn_session(true).await;
             let tasks = handle.background.as_ref().unwrap();
             let _child = background_child(tasks, STOPPED_CHILD).await;
             let (held, release) = handle.pick_hold.arm_claim();
@@ -6137,7 +5970,7 @@ mod tests {
     fn a_stop_sent_after_a_prompt_was_queued_cancels_its_run() {
         smol::block_on(async {
             let session = TestSession::new(false);
-            let handle = session.spawn_session(None, true).await;
+            let handle = session.spawn_session(true).await;
             let (held, release) = handle.pick_hold.arm_claim();
             handle.queue.sender().wake_dispatch();
             within(STOP_NEVER_HELD, held.recv_async()).await.unwrap();
@@ -6264,7 +6097,7 @@ mod tests {
     fn a_mailbox_wake_starts_one_run_and_is_never_delivered_twice() {
         smol::block_on(async {
             let session = TestSession::new(false);
-            let handle = session.spawn_session(None, true).await;
+            let handle = session.spawn_session(true).await;
             SessionMailbox::notify(session_id(), MAILED.into(), true).unwrap();
             wait_for_turn(&handle.event_rx).await;
             handle.queue.prompt(prompt(PROMPT)).unwrap();
@@ -6297,7 +6130,7 @@ mod tests {
             let session = TestSession::new(false);
             let (responses, rx) = flume::unbounded();
             *session.provider.responses.lock().unwrap() = Some(rx);
-            let handle = session.spawn_session(None, true).await;
+            let handle = session.spawn_session(true).await;
             handle.queue.prompt(prompt(PROMPT)).unwrap();
             session.started.recv_async().await.unwrap();
             handle.queue.prompt(prompt(SECOND_PROMPT)).unwrap();
@@ -6332,7 +6165,7 @@ mod tests {
             let session = TestSession::new(false);
             let (responses, rx) = flume::unbounded();
             *session.provider.responses.lock().unwrap() = Some(rx);
-            let handle = session.spawn_session(None, true).await;
+            let handle = session.spawn_session(true).await;
             let tasks = handle.background.as_ref().unwrap();
             handle.queue.prompt(prompt(PROMPT)).unwrap();
             session.started.recv_async().await.unwrap();
@@ -6392,7 +6225,7 @@ mod tests {
             held.save(&mut stored.session.meta);
             stored.save().unwrap();
             drop(stored);
-            let handle = session.spawn_session(None, true).await;
+            let handle = session.spawn_session(true).await;
             SessionMailbox::notify(session_id(), MAILED.into(), true).unwrap();
             handle.queue.prompt(prompt(PROMPT)).unwrap();
             wait_for_turn(&handle.event_rx).await;
@@ -6420,7 +6253,7 @@ mod tests {
     fn a_stop_suppresses_wakes_and_saves_the_suppression() {
         smol::block_on(async {
             let session = TestSession::new(false);
-            let handle = session.spawn_session(None, true).await;
+            let handle = session.spawn_session(true).await;
             handle.queue.prompt(prompt(PROMPT)).unwrap();
             wait_for_turn(&handle.event_rx).await;
             handle.stop_work().unwrap();
@@ -6453,7 +6286,7 @@ mod tests {
         smol::block_on(async {
             let session = TestSession::new(false);
             let _responses = mid_run.then(|| hold_requests(&session));
-            let handle = session.spawn_session(None, true).await;
+            let handle = session.spawn_session(true).await;
             handle.queue.prompt(prompt(PROMPT)).unwrap();
             if mid_run {
                 session.started.recv_async().await.unwrap();
@@ -6480,7 +6313,7 @@ mod tests {
     fn a_stop_and_the_prompt_after_it_publish_the_wakes_the_session_holds() {
         smol::block_on(async {
             let session = TestSession::new(false);
-            let handle = session.spawn_session(None, true).await;
+            let handle = session.spawn_session(true).await;
             for _ in 0..2 {
                 loop_rested(&handle).await;
                 handle.stop_work().unwrap();
@@ -6539,7 +6372,7 @@ mod tests {
                 .push(AgentError::Config {
                     message: PROVIDER_FAILED.into(),
                 });
-            let handle = session.spawn_session(None, true).await;
+            let handle = session.spawn_session(true).await;
             handle.queue.prompt(prompt(PROMPT)).unwrap();
             let failed = within(WAKES_UNPUBLISHED, next_wakes(&handle.event_rx)).await;
             handle.queue.prompt(prompt(SECOND_PROMPT)).unwrap();
@@ -6635,7 +6468,7 @@ mod tests {
                 ..TestSession::new(false)
             };
             store_interrupted(&session);
-            let handle = session.spawn_session(None, true).await;
+            let handle = session.spawn_session(true).await;
             wait_for_turn(&handle.event_rx).await;
             handle.queue.prompt(prompt(SECOND_PROMPT)).unwrap();
             wait_for_turn(&handle.event_rx).await;
@@ -6668,7 +6501,7 @@ mod tests {
                 ..TestSession::new(false)
             };
             store_interrupted(&session);
-            let handle = session.spawn_session(None, true).await;
+            let handle = session.spawn_session(true).await;
             handle.restored.resume().unwrap();
             wait_for_turn(&handle.event_rx).await;
             handle.restored.resume().unwrap();
@@ -6702,7 +6535,7 @@ mod tests {
                 ..TestSession::new(false)
             };
             store_interrupted(&session);
-            let handle = session.spawn_session(None, true).await;
+            let handle = session.spawn_session(true).await;
             let (open_before, _) = handle.interrupted.read(false);
             handle.queue.prompt(prompt(SECOND_PROMPT)).unwrap();
             wait_for_turn(&handle.event_rx).await;
@@ -6729,7 +6562,7 @@ mod tests {
                 ..TestSession::new(false)
             };
             store_interrupted(&session);
-            let handle = session.spawn_session(None, true).await;
+            let handle = session.spawn_session(true).await;
             handle.queue.prompt(prompt(SECOND_PROMPT)).unwrap();
             wait_for_turn(&handle.event_rx).await;
             let offer = handle.restored.resume_offer();
@@ -6810,7 +6643,7 @@ mod tests {
                 seed_store: Some(cut_off_task),
                 ..TestSession::new(false)
             };
-            let handle = session.spawn_session(None, true).await;
+            let handle = session.spawn_session(true).await;
             let planning = AgentMode::Plan(session.project.join(PLAN_FILE));
             handle
                 .shares()
@@ -6967,7 +6800,7 @@ mod tests {
     async fn resumed_with_admissions_held(
         session: &TestSession,
     ) -> (InteractiveHandle, BackgroundTasks, MutexGuardArc<()>) {
-        let handle = session.spawn_session(None, true).await;
+        let handle = session.spawn_session(true).await;
         let background = handle.background.clone().expect(RESTART_UNHELD);
         within(RESTART_UNHELD, loop_rested(&handle)).await;
         let admissions = background.hold_admissions().await;
@@ -7006,7 +6839,7 @@ mod tests {
             };
             let (answers, responses) = flume::unbounded();
             *session.provider.responses.lock().unwrap() = Some(responses);
-            let handle = session.spawn_session(None, true).await;
+            let handle = session.spawn_session(true).await;
             let plan = AgentMode::Plan(session.project.join(PLAN_FILE));
             if selects_own_mode {
                 handle
@@ -7075,7 +6908,7 @@ mod tests {
                 },
                 ..TestSession::new(false)
             };
-            let handle = session.spawn_session(None, true).await;
+            let handle = session.spawn_session(true).await;
             within(NOTHING_TO_RESTORE, loop_rested(&handle)).await;
             let seeded = (
                 handle.mode_route.mode.load_full(),
@@ -7123,7 +6956,7 @@ mod tests {
             let (responses, rx) = flume::unbounded();
             *session.provider.responses.lock().unwrap() = Some(rx);
             let handle = session
-                .spawn_with(None, false, None, Some(autopilot_params()))
+                .spawn_with(false, None, Some(autopilot_params()))
                 .await;
             let plan = AgentMode::Plan(session.project.join(PLAN_FILE));
             let named = (mode == StoredMode::Plan)
@@ -7180,7 +7013,7 @@ mod tests {
                 },
                 ..TestSession::new(false)
             };
-            let handle = session.spawn_session(None, true).await;
+            let handle = session.spawn_session(true).await;
             within(SELECTION_SAVED, loop_rested(&handle)).await;
             let paused = handle.writer.upgrade().unwrap().pause();
             within(
@@ -7232,7 +7065,7 @@ mod tests {
                 },
                 ..TestSession::new(false)
             };
-            let handle = session.spawn_session(None, true).await;
+            let handle = session.spawn_session(true).await;
             within(UNSELECTED_RUN, loop_rested(&handle)).await;
             let unselected = session.provider.requests.lock().unwrap().len();
             let selected = within(
@@ -7275,7 +7108,7 @@ mod tests {
             };
             let (answers, responses) = flume::unbounded();
             *session.provider.responses.lock().unwrap() = Some(responses);
-            let handle = session.spawn_session(None, true).await;
+            let handle = session.spawn_session(true).await;
             let plan = AgentMode::Plan(session.project.join(PLAN_FILE));
             let selecting =
                 handle.select_mode(StoredMode::Plan, plan.plan_target(), ModeModel::Kept, None);
@@ -7410,7 +7243,7 @@ mod tests {
                 seed_store: Some(seed),
                 ..TestSession::new(false)
             };
-            let handle = session.spawn_session(None, true).await;
+            let handle = session.spawn_session(true).await;
             let background = handle.background.clone().expect(CODE_RUN_UNENDED);
             within(CODE_RUN_UNENDED, parked.recv_async()).await.unwrap();
             within(CODE_RUN_UNENDED, loop_rested(&handle)).await;
@@ -7455,7 +7288,7 @@ mod tests {
             *session.provider.responses.lock().unwrap() = Some(responses);
             let (handle, admissions) = match run_current {
                 true => {
-                    let handle = session.spawn_session(None, true).await;
+                    let handle = session.spawn_session(true).await;
                     handle.queue.prompt(prompt(PROMPT)).unwrap();
                     within(HELD_SELECTION_UNSAVED, session.started.recv_async())
                         .await
@@ -7589,7 +7422,7 @@ mod tests {
                 seed_store: Some(seed),
                 ..resumable_cut_off_task()
             };
-            let handle = session.spawn_session(None, true).await;
+            let handle = session.spawn_session(true).await;
             let background = handle.background.clone().expect(REMINDER_AS_PROMPT);
             handle.restored.resume().unwrap();
             let restarts = within(REMINDER_AS_PROMPT, restarted(&background)).await;
@@ -7748,7 +7581,7 @@ mod tests {
     async fn plan_pending_on_a_task(
         session: &TestSession,
     ) -> (InteractiveHandle, flume::Sender<StreamResponse>) {
-        let handle = session.spawn_session(None, true).await;
+        let handle = session.spawn_session(true).await;
         let tasks = handle.background.clone().expect(PLAN_PROMPT_UNHELD);
         let (child, _, _) = background_child(&tasks, CHILD_TASK).await;
         let plan = AgentMode::Plan(session.project.join(PLAN_FILE));
@@ -7854,7 +7687,7 @@ mod tests {
                 },
                 ..TestSession::new(false)
             };
-            let handle = session.spawn_session(None, true).await;
+            let handle = session.spawn_session(true).await;
             let tasks = handle.background.clone().expect(PLAN_PROMPT_UNHELD);
             let (child, _, _) = background_child(&tasks, CHILD_TASK).await;
             let plan = AgentMode::Plan(session.project.join(PLAN_FILE));
@@ -8057,7 +7890,7 @@ mod tests {
             };
             let (answers, responses) = flume::unbounded();
             *session.provider.responses.lock().unwrap() = Some(responses);
-            let handle = session.spawn_session(None, true).await;
+            let handle = session.spawn_session(true).await;
             let background = handle.background.clone().expect(PLAN_PROMPT_UNHELD);
             within(PLAN_PROMPT_UNHELD, restarted(&background)).await;
             within(PLAN_PROMPT_UNHELD, session.started.recv_async())
@@ -8130,7 +7963,7 @@ mod tests {
                 seed_store: Some(plan_pending_with_a_code_run),
                 ..TestSession::new(false)
             };
-            let handle = session.spawn_session(None, true).await;
+            let handle = session.spawn_session(true).await;
             within(PLAN_PROMPT_UNHELD, parked.recv_async())
                 .await
                 .unwrap();
@@ -8180,7 +8013,7 @@ mod tests {
             };
             let (answers, responses) = flume::unbounded();
             *session.provider.responses.lock().unwrap() = Some(responses);
-            let handle = session.spawn_session(None, true).await;
+            let handle = session.spawn_session(true).await;
             let background = handle.background.clone().expect(SEED_NOT_OVERRIDDEN);
             let restarts = within(SEED_NOT_OVERRIDDEN, restarted(&background)).await;
             within(SEED_NOT_OVERRIDDEN, session.started.recv_async())
@@ -8230,7 +8063,7 @@ mod tests {
                 seed_store: Some(seed),
                 ..TestSession::new(false)
             };
-            let handle = session.spawn_session(None, true).await;
+            let handle = session.spawn_session(true).await;
             let background = handle.background.clone().expect(MOVE_OUT_OF_PLAN);
             let restarts = within(MOVE_OUT_OF_PLAN, restarted(&background)).await;
             shutdown_interactive(handle).await;
@@ -8276,7 +8109,7 @@ mod tests {
                 },
                 ..TestSession::new(false)
             };
-            let handle = session.spawn_session(None, true).await;
+            let handle = session.spawn_session(true).await;
             let sender = host
                 .register(PeerDescriptor {
                     session_id: SessionId::generate(),
@@ -8326,10 +8159,6 @@ mod tests {
     const SWAP_MESSAGE: &str =
         "a message sent across a move must be refused with its reason or reach the session";
 
-    const LEFT_PEER: &str = "a move onto a remote workspace must leave no registration";
-
-    const BACK_PEER: &str = "a move back to this machine must register the session's peer again";
-
     const BEFORE_MOVE: &str = "before-move";
 
     const AFTER_MOVE: &str = "after-move";
@@ -8373,7 +8202,7 @@ mod tests {
             let session = TestSession::new(false);
             let other = session.project.with_file_name("other");
             std::fs::create_dir_all(&other).unwrap();
-            let handle = session.spawn_session(None, true).await;
+            let handle = session.spawn_session(true).await;
             let tasks = handle.background.clone().expect(NO_RUNTIME);
             let held = TransitionHold::hold(Some(&tasks)).await.unwrap();
 
@@ -8393,42 +8222,6 @@ mod tests {
 
             assert!(moved.is_ok(), "{HELD_MOVE_REFUSED}: {moved:?}");
             assert!(let_go, "{HELD_MOVE_KEPT}");
-        });
-    }
-
-    /// A remote move a link hands its hold to takes the session's tasks over from that hold,
-    /// and lets go once it ends (R-6HOLD).
-    #[test]
-    fn a_remote_move_handed_a_links_hold_takes_the_work_over_and_lets_go() {
-        smol::block_on(async {
-            let session = TestSession::new(false);
-            let (workspace, _) = crate::stored_session::tests::remote_workspace(NESTED, "");
-            let handle = session.spawn_with(Some(workspace), true, None, None).await;
-            let tasks = handle.background.clone().expect(NO_RUNTIME);
-            let held = TransitionHold::hold(Some(&tasks)).await.unwrap();
-            let (previous, change) = handle
-                .remote_directories()
-                .unwrap()
-                .resolve(NESTED)
-                .await
-                .unwrap();
-
-            let moved = transition(
-                &handle,
-                Transition::HeldRebind {
-                    target: Box::new(WorkspaceRebindTarget::Remote {
-                        previous,
-                        change: Box::new(change),
-                    }),
-                    held,
-                },
-            )
-            .await;
-            let tasks_let_go = tasks.suspend().is_ok();
-            shutdown_interactive(handle).await;
-
-            assert!(moved.is_ok(), "{HELD_MOVE_REFUSED}: {moved:?}");
-            assert!(tasks_let_go, "{HELD_MOVE_KEPT}");
         });
     }
 
@@ -8532,61 +8325,18 @@ mod tests {
         });
     }
 
-    #[cfg(unix)]
-    #[test]
-    fn a_move_onto_a_remote_workspace_closes_the_sessions_peer_until_it_moves_back() {
-        smol::block_on(async {
-            let (_directory, host, _cwd) = messaging_host();
-            let session = TestSession {
-                peer_host: Some(Arc::clone(&host)),
-                ..TestSession::new(false)
-            };
-            let handle = session.spawn().await;
-            let id = handle.peer().current().unwrap().session_id();
-            let (workspace, _) = crate::stored_session::tests::remote_workspace(NESTED, "");
-
-            hand_over(&handle, nested(workspace).await).await;
-            let left = handle.peer().current().is_none() && PeerSession::lookup(id).is_none();
-            hand_over(
-                &handle,
-                Swap::Local {
-                    cwd: session.project.clone(),
-                    mcp: None,
-                },
-            )
-            .await;
-            let back = handle.peer().current().map(|peer| peer.descriptor().cwd);
-            shutdown_interactive(handle).await;
-
-            assert!(left, "{LEFT_PEER}");
-            assert_eq!(back, Some(session.project.clone()), "{BACK_PEER}");
-        });
-    }
-
     const UNMESSAGED_PEER: &str = "a session that cannot message must register no peer";
 
-    #[derive(Clone, Copy)]
-    enum Unmessaged {
-        Off,
-        Sandboxed,
-    }
-
     #[cfg(unix)]
-    #[test_case(Unmessaged::Off ; "with_the_experiment_off")]
-    #[test_case(Unmessaged::Sandboxed ; "in_a_sandbox")]
-    fn a_session_that_cannot_message_registers_no_peer(unmessaged: Unmessaged) {
+    #[test]
+    fn a_session_without_messaging_registers_no_peer() {
         smol::block_on(async {
             let (_directory, host, _cwd) = messaging_host();
             let mut session = TestSession {
                 peer_host: Some(Arc::clone(&host)),
                 ..TestSession::new(false)
             };
-            match unmessaged {
-                Unmessaged::Off => {
-                    session.features = session.features.without(Feature::AgentMessaging);
-                }
-                Unmessaged::Sandboxed => session.host_cwd = Some(session.project.clone()),
-            }
+            session.features = session.features.without(Feature::AgentMessaging);
             let handle = session.spawn().await;
             let registered = handle.peer().current().is_some();
             shutdown_interactive(handle).await;
@@ -8680,7 +8430,7 @@ mod tests {
             let session = TestSession::new(false);
             let (responses, rx) = flume::unbounded();
             *session.provider.responses.lock().unwrap() = Some(rx);
-            let handle = session.spawn_session(None, true).await;
+            let handle = session.spawn_session(true).await;
             let tasks = handle.background.as_ref().unwrap();
             handle.goal.set(GOAL).unwrap();
             handle.queue.prompt(prompt(PROMPT)).unwrap();
@@ -8732,7 +8482,7 @@ mod tests {
             let session = TestSession::new(false);
             let (responses, rx) = flume::unbounded();
             *session.provider.responses.lock().unwrap() = Some(rx);
-            let handle = session.spawn_session(None, true).await;
+            let handle = session.spawn_session(true).await;
             handle.goal.set(GOAL).unwrap();
             handle.queue.prompt(prompt(PROMPT)).unwrap();
             session.started.recv_async().await.unwrap();
@@ -8884,7 +8634,7 @@ mod tests {
             let session = TestSession::new(false);
             let (responses, rx) = flume::unbounded();
             *session.provider.responses.lock().unwrap() = Some(rx);
-            let handle = session.spawn_session(None, true).await;
+            let handle = session.spawn_session(true).await;
             let (held, release) = handle.pick_hold.arm();
             SessionMailbox::notify(session_id(), MAILED.into(), true).unwrap();
             held.recv_async().await.unwrap();
@@ -8925,7 +8675,7 @@ mod tests {
     fn a_run_the_session_picks_shows_as_processing_from_its_pick() {
         smol::block_on(async {
             let session = TestSession::new(false);
-            let handle = session.spawn_session(None, true).await;
+            let handle = session.spawn_session(true).await;
             let (held, release) = handle.pick_hold.arm();
             SessionMailbox::notify(session_id(), MAILED.into(), true).unwrap();
             held.recv_async().await.unwrap();
@@ -9242,7 +8992,7 @@ mod tests {
         const CHILD: &str = "idle-interrupt-child";
         smol::block_on(async {
             let session = TestSession::new(false);
-            let handle = session.spawn_session(None, true).await;
+            let handle = session.spawn_session(true).await;
             let tasks = handle.background.as_ref().expect(NO_RUNTIME);
             let _child = background_child(tasks, CHILD).await;
 
@@ -10241,7 +9991,7 @@ mod tests {
                     vec![module_calls(FIRST_CALL, made), text_answer()],
                 );
             }
-            let handle = session.spawn_session(None, true).await;
+            let handle = session.spawn_session(true).await;
             handle.queue.prompt(prompt(PROMPT)).unwrap();
             wait_for_turn(&handle.event_rx).await;
             shutdown_interactive(handle).await;
@@ -10324,7 +10074,7 @@ mod tests {
                 .unwrap();
             responses.send(text_answer()).unwrap();
             route(&session, TASK_PROMPTS[0], vec![text_answer()]);
-            let handle = session.spawn_session(None, true).await;
+            let handle = session.spawn_session(true).await;
             handle.queue.prompt(prompt(PROMPT)).unwrap();
             wait_for_turn(&handle.event_rx).await;
             shutdown_interactive(handle).await;
@@ -10373,12 +10123,12 @@ mod tests {
                 TASK_PROMPTS[0],
                 vec![module_calls(FIRST_CALL, edited), text_answer()],
             );
-            let handle = session.spawn_session(None, true).await;
+            let handle = session.spawn_session(true).await;
             handle.queue.prompt(prompt(PROMPT)).unwrap();
             wait_for_turn(&handle.event_rx).await;
             shutdown_interactive(handle).await;
             forget_seen_versions(&session.state_dir);
-            let handle = session.spawn_session(None, true).await;
+            let handle = session.spawn_session(true).await;
             handle.queue.prompt(prompt(SECOND_PROMPT)).unwrap();
             wait_for_turn(&handle.event_rx).await;
             shutdown_interactive(handle).await;
@@ -10512,7 +10262,7 @@ mod tests {
         smol::block_on(async {
             let mut session = TestSession::new(false);
             session.tab.task_host = true;
-            let handle = session.spawn_session(None, true).await;
+            let handle = session.spawn_session(true).await;
             let tasks = handle.background.as_ref().unwrap();
             let failed = failed_background_child(tasks, FAILED_TASK_ID).await;
             let receipt = request_guide(&handle, &failed.task_id, false)
@@ -10539,7 +10289,7 @@ mod tests {
     fn a_call_named_as_a_restart_went_by_gets_a_fresh_id() {
         smol::block_on(async {
             let session = resumable_cut_off_task();
-            let handle = session.spawn_session(None, true).await;
+            let handle = session.spawn_session(true).await;
             within(NO_RESTART_ADMITTED, loop_rested(&handle)).await;
             handle.restored.resume().unwrap();
             let restart = within(NO_RESTART_ADMITTED, async {
@@ -11089,7 +10839,7 @@ mod tests {
                 ..ModelPricing::default()
             };
             let handle = session
-                .spawn_with(None, false, None, Some(autopilot_params()))
+                .spawn_with(false, None, Some(autopilot_params()))
                 .await;
             handle.queue.prompt(prompt(PROMPT)).unwrap();
             within(TURN_NEVER_ENDED, wait_for_turn(&handle.event_rx)).await;
@@ -12520,7 +12270,7 @@ mod tests {
         smol::block_on(async {
             let mut session = TestSession::new(false);
             session.model.thinking_override = Some(ThinkingSupport::Yes);
-            let handle = session.spawn_session(None, true).await;
+            let handle = session.spawn_session(true).await;
             handle.queue.prompt(prompt(PROMPT)).unwrap();
             wait_for_turn(&handle.event_rx).await;
 
@@ -12996,7 +12746,7 @@ mod tests {
             };
             session.history = vec![Message::user(PROMPT.into())];
             let handle = session
-                .spawn_with(None, false, None, Some(autopilot_params()))
+                .spawn_with(false, None, Some(autopilot_params()))
                 .await;
             let autopilot = handle.autopilot.clone().unwrap();
             autopilot.engage(false, None);
@@ -13226,154 +12976,6 @@ mod tests {
             assert!(said.iter().any(|text| text == PROMPT), "{said:?}");
             let stored = StoredSession::load(session_id(), &session.state_dir).unwrap();
             assert_eq!(stored.meta.system_prompt_profile.as_deref(), Some(PROFILE));
-        });
-    }
-
-    #[test]
-    fn interactive_policy_is_installed_before_dispatch_removed_and_failed_closed_on_refresh() {
-        smol::block_on(async {
-            let session = TestSession::new(false);
-            let (workspace, service) =
-                crate::remote_project_context::tests::AssetService::permission_fixture();
-            let handle = session.spawn_in(Some(workspace)).await;
-            let (events, _) = flume::unbounded();
-            let events = EventSender::new(events, 0);
-            let check = || async {
-                handle
-                    .permissions
-                    .enforce(
-                        &ToolKey::native("file_read"),
-                        &crate::tools::PermissionScopes::single("opaque-file".into()),
-                        &serde_json::json!({}),
-                        &events,
-                        None,
-                        "initial-deny",
-                        &CancelToken::none(),
-                        None,
-                    )
-                    .await
-            };
-            assert!(check().await.is_err());
-            assert!(session.provider.models().is_empty());
-            service.remove_permissions();
-            handle.queue.prompt(prompt(PROMPT)).unwrap();
-            wait_for_turn(&handle.event_rx).await;
-            assert!(check().await.is_ok());
-            let requests = session.provider.models().len();
-            service.corrupt_permissions();
-            handle.queue.prompt(prompt(PROMPT)).unwrap();
-            loop {
-                if let AgentEvent::Error { .. } = handle.event_rx.recv_async().await.unwrap().event
-                {
-                    break;
-                }
-            }
-            assert_eq!(session.provider.models().len(), requests);
-            assert!(check().await.is_err());
-            service.remove_permissions();
-            handle.queue.prompt(prompt(PROMPT)).unwrap();
-            wait_for_turn(&handle.event_rx).await;
-            assert!(check().await.is_ok());
-            let InteractiveHandle { open, task, .. } = handle;
-            drop(open);
-            task.await;
-        });
-    }
-
-    #[test_case(false, false; "refreshes_and_persists_while_idle")]
-    #[test_case(true, false; "bad_remote_policy_keeps_original_history")]
-    #[test_case(false, true; "active_children_block_remote_transition_and_are_cancelled")]
-    fn manual_compaction_refreshes_remote_policy_without_another_prompt(corrupt: bool, busy: bool) {
-        smol::block_on(async {
-            let session = TestSession::new(false);
-            let (workspace, service) = AssetService::permission_fixture();
-            let handle = session.spawn_in(Some(workspace)).await;
-            handle.queue.prompt(prompt(PROMPT)).unwrap();
-            wait_for_turn(&handle.event_rx).await;
-            let before = {
-                let _turn = handle.mode_route.turn.lock().await;
-                crate::load_stored_session(session_id(), &session.state_dir).unwrap()
-            };
-            if corrupt {
-                service.corrupt_permissions();
-            } else {
-                service.remove_permissions();
-            }
-            let (trigger, cancelled) = CancelToken::new();
-            let child = busy.then(|| {
-                handle
-                    .subagent_cancels
-                    .insert(PERMISSION_REQUEST_ID.to_owned(), trigger)
-            });
-            let failed = corrupt || busy;
-            handle.queue.compact(None, None).unwrap();
-            if failed {
-                loop {
-                    match handle.event_rx.recv_async().await.unwrap().event {
-                        AgentEvent::Error { .. } => break,
-                        AgentEvent::Done { .. } => {
-                            panic!("unsafe remote refresh completed compaction")
-                        }
-                        _ => {}
-                    }
-                }
-            } else {
-                wait_for_turn(&handle.event_rx).await;
-            }
-            let _turn = handle.mode_route.turn.lock().await;
-            let saved = crate::load_stored_session(session_id(), &session.state_dir).unwrap();
-            let restore = |session: &StoredSession| {
-                let head = resolve_history_head(
-                    session.messages(),
-                    session.meta.history_head,
-                    session.meta.pending_revert.is_some(),
-                );
-                History::restored(active_history_items(session.messages(), head).unwrap()).unwrap()
-            };
-            let saved = restore(&saved);
-            let before = restore(&before);
-            if failed {
-                assert_eq!(
-                    serde_json::to_value(saved.as_slice()).unwrap(),
-                    serde_json::to_value(before.as_slice()).unwrap(),
-                );
-            } else {
-                assert!(
-                    saved
-                        .active_items()
-                        .iter()
-                        .any(|item| item.supersedes.is_some())
-                );
-                assert!(saved.as_slice().iter().any(|message| {
-                    message.user_text().is_some_and(|text| {
-                        text.contains(crate::prompt::ENVIRONMENT_MARKER)
-                            && text.contains(REMOTE_PLATFORM)
-                    })
-                }));
-            }
-            let (events, _) = flume::unbounded();
-            let allowed = handle
-                .permissions
-                .enforce(
-                    &ToolKey::native("file_read"),
-                    &PermissionScopes::single("opaque-file".into()),
-                    &serde_json::json!({}),
-                    &EventSender::new(events, 0),
-                    None,
-                    PERMISSION_REQUEST_ID,
-                    &CancelToken::none(),
-                    None,
-                )
-                .await;
-            assert_eq!(allowed.is_err(), failed);
-            if let Some(slot) = child {
-                assert!(cancelled.is_cancelled());
-                handle
-                    .subagent_cancels
-                    .retire(&PERMISSION_REQUEST_ID.to_owned(), slot);
-            }
-            drop(_turn);
-            shutdown_interactive(handle).await;
         });
     }
 
@@ -13805,7 +13407,7 @@ mod tests {
             drop(stored);
 
             let handle = session
-                .spawn_with(None, false, None, Some(autopilot_params()))
+                .spawn_with(false, None, Some(autopilot_params()))
                 .await;
             let autopilot = handle.autopilot.clone().expect(NO_AUTOPILOT);
             session.started.recv_async().await.unwrap();
@@ -14241,7 +13843,7 @@ mod tests {
                     ..TabRuntime::default()
                 })
             };
-            let spawned = session.try_spawn_with(None, false, None, None).await;
+            let spawned = session.try_spawn_with(false, None, None).await;
             if !open_on_restore_error {
                 assert!(
                     spawned.is_err_and(|error| error.0.starts_with(RESTORE_FAILED)),
@@ -14646,7 +14248,7 @@ mod tests {
             *session.provider.responses.lock().unwrap() = Some(answers);
             let unopenable = session._temp.path().join(UNOPENABLE_STATE);
             fs::write(&unopenable, PROMPT).unwrap();
-            let handle = session.spawn_session(None, true).await;
+            let handle = session.spawn_session(true).await;
             let stops = handle
                 .background
                 .as_ref()
@@ -14698,7 +14300,7 @@ mod tests {
     fn every_reader_of_run_starts_sees_each_run(background: bool) {
         smol::block_on(async {
             let session = TestSession::new(false);
-            let handle = session.spawn_session(None, background).await;
+            let handle = session.spawn_session(background).await;
             let readers = [handle.run_starts.subscribe(), handle.run_starts.subscribe()];
             handle.queue.prompt(prompt(PROMPT)).unwrap();
             within(TURN_NEVER_ENDED, wait_for_turn(&handle.event_rx)).await;
@@ -14722,7 +14324,7 @@ mod tests {
                 ..TestSession::new(false)
             };
             store_interrupted(&session);
-            let handle = session.spawn_session(None, true).await;
+            let handle = session.spawn_session(true).await;
             within(TURN_NEVER_ENDED, wait_for_turn(&handle.event_rx)).await;
             shutdown_interactive(handle).await;
 
@@ -14862,7 +14464,7 @@ mod tests {
                 },
                 ..TestSession::new(false)
             };
-            let handle = session.spawn_session(None, true).await;
+            let handle = session.spawn_session(true).await;
             let (held, release) = handle.pick_hold.arm();
             let sender = host
                 .register(PeerDescriptor {
@@ -15112,51 +14714,18 @@ mod tests {
         History,
         Profile,
         Local,
-        Remote,
-    }
-
-    /// The remote workspace moved to [`NESTED`], as a cd resolves it.
-    async fn nested(workspace: WorkspaceSession) -> Swap {
-        let resolved = workspace
-            .workspace()
-            .services()
-            .read
-            .as_ref()
-            .unwrap()
-            .navigate_directory(
-                workspace.binding(),
-                workspace.cursor(),
-                &DirectoryNavigation::new(NESTED).unwrap(),
-            )
-            .await
-            .unwrap();
-        let cwd = resolved.resource.path.as_ref().unwrap().to_string();
-        let workspace = workspace.with_cursor(resolved).unwrap();
-        let context = crate::remote_project_context::load_remote_project_context(&workspace)
-            .await
-            .unwrap();
-        Swap::Remote(WorkspaceRebind {
-            workspace,
-            context,
-            cwd,
-        })
     }
 
     #[test_case(Swapped::History ; "history")]
     #[test_case(Swapped::Profile ; "profile")]
     #[test_case(Swapped::Local ; "local")]
-    #[test_case(Swapped::Remote ; "remote")]
     fn a_client_swap_is_taken_up_before_the_runs_behind_its_boundary(swapped: Swapped) {
         smol::block_on(async {
             let session = tab_session(TabRuntime::default());
             let other = session.project.with_file_name(SWAPPED_ROOT);
             std::fs::create_dir_all(&other).unwrap();
             std::fs::write(other.join("AGENTS.md"), SWAPPED_INSTRUCTIONS).unwrap();
-            let remote = matches!(swapped, Swapped::Remote)
-                .then(|| crate::stored_session::tests::remote_workspace(NESTED, ""));
-            let handle = session
-                .spawn_in(remote.as_ref().map(|(workspace, _)| workspace.clone()))
-                .await;
+            let handle = session.spawn().await;
             let swap = match swapped {
                 Swapped::History => Swap::History {
                     history: History::new(vec![Message::user(SWAPPED_CONVERSATION.into())]),
@@ -15176,7 +14745,6 @@ mod tests {
                     cwd: other.clone(),
                     mcp: None,
                 },
-                Swapped::Remote => nested(handle.remote_workspace_session().unwrap()).await,
             };
             let shares = handle.shares();
             let boundary = handle.cancels.open_boundary();
@@ -15227,10 +14795,6 @@ mod tests {
                     );
                     assert_eq!(cwd, Some(other), "{SWAP_TAKEN}");
                 }
-                Swapped::Remote => {
-                    assert!(said.iter().any(|text| text.contains(NESTED)), "{said:?}");
-                    assert_eq!(cwd, Some(PathBuf::from(NESTED)), "{SWAP_TAKEN}");
-                }
             }
         });
     }
@@ -15251,7 +14815,7 @@ mod tests {
     fn the_profile_a_tab_reads_follows_the_sessions_swaps_and_settings() {
         smol::block_on(async {
             let session = tab_session(TabRuntime::default());
-            let handle = session.spawn_in(None).await;
+            let handle = session.spawn().await;
             let settings = handle.shares().settings.clone();
             let body = || settings.profile().map(|profile| profile.body().to_owned());
 
@@ -15305,7 +14869,7 @@ mod tests {
         smol::block_on(async {
             let session = tab_session(TabRuntime::default());
             let refused = Refuse::next();
-            let handle = session.spawn_session(None, true).await;
+            let handle = session.spawn_session(true).await;
             drop(refused);
             let readers = handle.resources.clone();
             let opened_without = handle.background.is_none() && readers.load().background.is_none();
@@ -15372,7 +14936,7 @@ mod tests {
                 seed_store: Some(lost_result),
                 ..TestSession::new(false)
             };
-            let handle = session.spawn_session(None, true).await;
+            let handle = session.spawn_session(true).await;
             let (work, _) = handle.restored.take().expect(LOST_RESULT_RECOVERED);
             shutdown_interactive(handle).await;
             let meta = StoredSession::load(session_id(), &session.state_dir)
@@ -15568,7 +15132,7 @@ mod tests {
                 resume_interrupted: ResumeInterrupted::Off,
                 ..TestSession::new(false)
             };
-            let handle = session.spawn_session(None, true).await;
+            let handle = session.spawn_session(true).await;
             let first = handle.restored.take();
             let again = handle.restored.take();
             shutdown_interactive(handle).await;
@@ -15599,7 +15163,7 @@ mod tests {
                 without_background,
                 ..TabRuntime::default()
             });
-            let handle = session.spawn_session(None, true).await;
+            let handle = session.spawn_session(true).await;
             let started = handle.background.is_some();
             shutdown_interactive(handle).await;
 

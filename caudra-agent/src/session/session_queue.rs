@@ -1439,7 +1439,7 @@ mod tests {
     const ANSWER_WAIT: Duration = Duration::from_secs(5);
     const FIRST_ATTACHMENT: u64 = 1;
     const LATER_ATTACHMENT: u64 = 2;
-    const REFUSED: &str = "the controller's sandbox is changing its network";
+    const REFUSED: &str = "the controller refuses prompts for now";
     const OTHER_RELEASED: &str = "a controller letting go must leave every other controller's hold";
     const DROPPED_KEPT: &str = "a controller letting go must lift its own hold";
     const STALE_APPLIED: &str = "a change from an older or released attachment must be ignored";

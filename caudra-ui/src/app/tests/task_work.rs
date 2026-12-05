@@ -454,7 +454,6 @@ fn tool_done_msg(id: &str) -> Msg {
         annotation: None,
         written_path: None,
         written_paths: Vec::new(),
-        remote_written_paths: false,
         output_ref: None,
         output_limits: None,
         model_suffix: None,

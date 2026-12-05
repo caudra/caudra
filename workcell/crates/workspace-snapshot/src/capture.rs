@@ -13,13 +13,13 @@ use std::{
 };
 
 use tokio_util::sync::CancellationToken;
+use workcell_files::{
+    SnapshotTreeError, SnapshotTreeFile, SnapshotTreeLimits, SnapshotTreeNode,
+    SnapshotTreeObserved, SnapshotTreeStamp, SnapshotTreeWalk,
+};
 use workcell_host_contract::{
     MAX_SNAPSHOT_CAPTURE_ENTRIES, MAX_SNAPSHOT_CAPTURE_PATH_BYTES, MAX_SNAPSHOT_STORAGE_BYTES,
     RecordLimits, RecordScope, SnapshotLimit, SnapshotSkipReason, UnrecordedReason,
-};
-use workcell_mcp_files::{
-    SnapshotTreeError, SnapshotTreeFile, SnapshotTreeLimits, SnapshotTreeNode,
-    SnapshotTreeObserved, SnapshotTreeStamp, SnapshotTreeWalk,
 };
 use workcell_snapshot_store::{
     Content, Entry, EntryKind, FileStamp, Meta, ObjectId, ROOT_SCOPE, Skipped, SkippedPath,

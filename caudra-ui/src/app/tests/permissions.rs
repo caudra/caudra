@@ -7,9 +7,6 @@ const LOAD_BENCH_SESSION: &str = "CAUDRA_BENCH_SESSION";
 
 const LOAD_BENCH_SIZE: (u16, u16) = (120, 34);
 
-#[cfg(unix)]
-const PROGRAM_STATUS_SAVE: &str = "Sandbox save must await durable acknowledgment";
-
 const PERMISSION_TEST_TIMEOUT: Duration = Duration::from_secs(10);
 
 const PATTERN_TEST_OTHER_COMMAND: &str = "fixture-second";
@@ -23,15 +20,6 @@ const PERMISSION_ALLOW_HINT: &str = "1. Yes";
 const PERMISSION_GUIDANCE_KEY: char = 'n';
 
 const PERMISSION_GUIDANCE_PROMPT: &str = "› ";
-
-/// The instance from the reported bug, named the way `/sandbox` lists it.
-const SANDBOX_INSTANCE_NAME: &str = "prowlix-instance";
-
-const UNNAMED_SANDBOX_MSG: &str = "the footer must name the sandbox the runtime attached to";
-
-const MANAGER_LOADED_MSG: &str = "naming the footer must not build the sandbox manager";
-
-const DAEMON_POLLED_MSG: &str = "naming the footer must not start a live instance snapshot";
 
 const GOAL_SPEND_IS_ITS_OWN: &str = "goal evaluation must not be billed as the conversation";
 
@@ -309,50 +297,6 @@ fn a_withdrawn_request_closes_its_form_without_a_reply() {
     );
 }
 
-/// What `caudra --sandbox NAME` hands the runtime: a session attached to the
-/// named instance, with nothing having opened `/sandbox`.
-fn attached_at_startup() -> App {
-    let mut app = sandboxed_app(true);
-    app.sandbox_live.name = Some(SandboxName::parse(SANDBOX_INSTANCE_NAME).unwrap());
-    app
-}
-
-/// The reported bug. `caudra --sandbox prowlix-instance --sandbox-resume`
-/// attaches before anything opens `/sandbox`, and the footer still has to name
-/// the instance rather than the opaque server id the session is bound by.
-#[test]
-fn a_session_attached_at_startup_names_its_sandbox_without_opening_the_manager() {
-    let mut app = attached_at_startup();
-
-    let frame = rendered(&mut app);
-
-    assert!(!app.sandbox_manager.allocated(), "{MANAGER_LOADED_MSG}");
-    assert_eq!(footer_sandbox(&app), Some(SANDBOX_INSTANCE_NAME));
-    assert!(
-        frame.contains(&format!("[sandbox: {SANDBOX_INSTANCE_NAME}]")),
-        "{UNNAMED_SANDBOX_MSG}"
-    );
-}
-
-/// The name is local: it came from the selection that built the runtime. The
-/// live instance state is a daemon query, and naming the footer must not start
-/// one, so the snapshot poll stays gated on the manager being open.
-#[test]
-fn naming_the_sandbox_never_queries_the_daemon() {
-    let mut app = attached_at_startup();
-
-    let frame = rendered(&mut app);
-
-    assert_eq!(app.poll_sandbox(), Dirty::NO);
-    assert!(
-        frame.contains(SANDBOX_INSTANCE_NAME),
-        "{UNNAMED_SANDBOX_MSG}"
-    );
-    assert!(!app.sandbox_manager.is_open());
-    assert!(app.sandbox_live.snapshot.is_none(), "{DAEMON_POLLED_MSG}");
-    assert!(app.sandbox_live.scope.is_none(), "{DAEMON_POLLED_MSG}");
-}
-
 /// The bar is the fast way down a long transcript, and it has to beat the
 /// selection to the press or dragging it would sweep text instead.
 #[test]
@@ -573,68 +517,6 @@ fn goal_evaluation_is_billed_to_its_own_provider_and_purpose() {
         "{GOAL_SPEND_IS_ITS_OWN}"
     );
     assert_eq!(rows[0].cost, GOAL_COST, "{GOAL_SPEND_IS_ITS_OWN}");
-}
-
-/// A live skill-pack flip reaches a remote tab, whose commands come from its own project
-/// rather than the ones the event loop rediscovers locally.
-#[test_case(SkillPacks::default() ; "all_off")]
-#[test_case(SkillPacks { pstack: true, ..SkillPacks::default() } ; "pstack_on")]
-#[test_case(SkillPacks { mattpocock: true, ..SkillPacks::default() } ; "mattpocock_on")]
-#[test_case(SkillPacks { emil: true, ..SkillPacks::default() } ; "emil_on")]
-#[test_case(SkillPacks { knowledge_work: true, ..SkillPacks::default() } ; "knowledge_work_on")]
-#[test_case(SkillPacks { pstack: true, mattpocock: true, emil: true, knowledge_work: true } ; "all_on")]
-fn a_remote_tab_follows_the_skill_pack_switches(packs: SkillPacks) {
-    let mut app = test_app();
-    let original = remote_workspace_session();
-    let workspace = WorkspaceSession::new(
-        WorkspaceHandle::new(
-            original.binding().authority().clone(),
-            WorkspaceCapabilities::default(),
-            WorkspaceServices {
-                assets: Some(Arc::new(EmptyRemoteAssets)),
-                ..Default::default()
-            },
-        )
-        .unwrap(),
-        original.binding().clone(),
-        original.cursor().clone(),
-    )
-    .unwrap();
-    app.remote_project_context = Some(
-        smol::block_on(
-            caudra_agent::remote_project_context::load_remote_project_context(&workspace),
-        )
-        .unwrap(),
-    );
-    app.workspace_session = Some(workspace);
-    let poteto = caudra_agent::pstack::commands(true)[0].display_name();
-    let grill = caudra_agent::skill_pack::commands_of(&caudra_agent::skill_pack::MATTPOCOCK, true)
-        [0]
-    .display_name();
-    let animate = caudra_agent::skill_pack::commands_of(&caudra_agent::skill_pack::EMIL, true)[0]
-        .display_name();
-    let brief =
-        caudra_agent::skill_pack::commands_of(&caudra_agent::skill_pack::KNOWLEDGE_WORK, true)[0]
-            .display_name();
-
-    app.set_skill_packs(SkillPacks {
-        pstack: !packs.pstack,
-        mattpocock: !packs.mattpocock,
-        emil: !packs.emil,
-        knowledge_work: !packs.knowledge_work,
-    });
-    app.set_skill_packs(packs.clone());
-
-    let listed = |name: &str| app.command_palette.find_custom_command(name).is_some();
-    assert_eq!(
-        (
-            listed(&poteto),
-            listed(&grill),
-            listed(&animate),
-            listed(&brief)
-        ),
-        (packs.pstack, packs.mattpocock, packs.emil, packs.knowledge_work)
-    );
 }
 
 #[test]
@@ -2020,33 +1902,6 @@ fn pane_status_permission_persistence_is_automatic(closed: bool) {
             .any(|record| record.rule.lifetime == PermissionLifetime::Project)
     );
     assert_eq!(app.pane_status().state, PaneState::Idle);
-}
-
-#[cfg(unix)]
-#[test_case(false, PaneState::Blocked(None); "unsaved_draft")]
-#[test_case(true, PaneState::Working; "draft_awaiting_persistence")]
-fn pane_status_sandbox_draft_and_save(pending: bool, expected: PaneState) {
-    let (_directory, _store, manager) = sandbox_manager_fixture();
-    let mut app = test_app();
-    app.sandbox_manager = manager;
-    app.sandbox_manager.handle_key(key(KeyCode::Delete));
-    app.sandbox_manager.handle_key(key(KeyCode::Char('s')));
-    assert!(app.sandbox_manager.dirty());
-    if pending {
-        assert!(
-            matches!(
-                app.sandbox_manager.handle_key(kb::SAVE.to_key_event()),
-                SandboxAction::Store { .. }
-            ),
-            "{PROGRAM_STATUS_SAVE}"
-        );
-    }
-    assert_eq!(app.sandbox_manager.pending(), pending);
-    assert_eq!(
-        app.pane_status().state,
-        expected,
-        "{PROGRAM_STATUS_DECISION}"
-    );
 }
 
 /// Checkpointing mid-batch used to freeze the tools as failed forever. The

@@ -79,10 +79,7 @@ use caudra_providers::model::Model;
 #[cfg(debug_assertions)]
 use caudra_providers::provider::Provider;
 use caudra_providers::{ThinkingConfig, Timeouts};
-use caudra_storage::local_documents::LocalDocumentStore;
 use caudra_storage::sessions::PermissionMode;
-use caudra_storage::workspace_binding::StoredWorkspaceBinding;
-use caudra_workspace::WorkspaceSession;
 #[cfg(test)]
 use flume::Sender;
 
@@ -105,8 +102,7 @@ pub use owner::{AttachedSession, NativeAttachment, NativeReads, SessionView, Sto
 pub use ownership::{NewSession, NewSessionError, OwnerModel};
 pub use policy::{ConnectionPolicy, PolicySource, RemotePolicy};
 pub use server::{
-    AcpHost, ForkRunner, Open, SharedMcp, SharedMcpStart, TabAutomations, TabMcp, TabParams,
-    TabWorkspace, host,
+    AcpHost, ForkRunner, Open, SharedMcp, SharedMcpStart, TabAutomations, TabMcp, TabParams, host,
 };
 pub use tabs::{Publication, PublishError, Publisher, TabChannel, TabFuture, TabOpen};
 
@@ -142,9 +138,7 @@ pub struct AcpParams {
     pub(crate) pick_hold: Option<Arc<PickHold>>,
 }
 
-pub type AcpRuntimeResolver = Arc<
-    dyn Fn(PathBuf, Option<StoredWorkspaceBinding>) -> Result<AcpRuntime, String> + Send + Sync,
->;
+pub type AcpRuntimeResolver = Arc<dyn Fn(PathBuf) -> Result<AcpRuntime, String> + Send + Sync>;
 
 pub trait AcpRuntimeGuard: Send {
     fn shutdown(&mut self) -> Result<(), String>;
@@ -173,12 +167,6 @@ pub struct AcpRuntime {
     pub plugin_rules: Arc<PluginRuleStore>,
     pub registry: Arc<ToolRegistry>,
     pub guard: Option<Box<dyn AcpRuntimeGuard>>,
-    pub workspace_binding: Option<StoredWorkspaceBinding>,
-    pub remote_environment: Option<caudra_agent::headless::RemoteEnvironment>,
-    pub workspace_session: Option<WorkspaceSession>,
-    pub remote_project_context:
-        Option<Arc<caudra_agent::remote_project_context::RemoteProjectContext>>,
-    pub local_documents: Option<Arc<LocalDocumentStore>>,
     /// The `[automations]` settings of the session's project, used when its features turn
     /// automations on.
     pub automations: AutomationsConfig,

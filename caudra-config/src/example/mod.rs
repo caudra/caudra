@@ -12,8 +12,6 @@ pub mod caudra;
 pub mod mcp;
 pub mod permissions;
 pub mod providers;
-pub mod sandboxes;
-pub mod workcell;
 
 const COMMENT: &str = "# ";
 const PARAGRAPH_BREAK: &str = "#\n";

@@ -803,17 +803,6 @@ impl Chat {
             .update_hover(row, col, area, known_task_target, cwd);
     }
 
-    pub(crate) fn update_hover_remote(
-        &mut self,
-        row: u16,
-        col: u16,
-        area: Rect,
-        known_task_target: bool,
-    ) {
-        self.messages_panel
-            .update_hover_remote(row, col, area, known_task_target);
-    }
-
     pub(crate) fn clear_hover(&mut self) {
         self.messages_panel.clear_hover();
     }
@@ -840,10 +829,6 @@ impl Chat {
 
     pub(crate) fn mention_at(&self, row: u16, col: u16, area: Rect, cwd: &Path) -> Option<Mention> {
         self.messages_panel.mention_at(row, col, area, cwd)
-    }
-
-    pub(crate) fn mention_at_remote(&self, row: u16, col: u16, area: Rect) -> Option<Mention> {
-        self.messages_panel.mention_at_remote(row, col, area)
     }
 
     pub(crate) fn image_at(&self, row: u16, col: u16, area: Rect) -> Option<ImageRef> {
@@ -1282,10 +1267,8 @@ pub(crate) fn batch_child_id(tool_id: &str) -> Option<(&str, usize)> {
 
 /// What a plan card names its plan by, whether written or handed off.
 pub(crate) fn plan_source(target: &PlanTarget) -> String {
-    match target {
-        PlanTarget::Local(path) => path.display().to_string(),
-        PlanTarget::Remote(_) => plan::SESSION_PLAN_LABEL.to_owned(),
-    }
+    let PlanTarget::Local(path) = target;
+    path.display().to_string()
 }
 
 fn plan_message(plan: &PlanWriteResult) -> DisplayMessage {
@@ -2009,7 +1992,6 @@ pub(crate) mod tests {
     use caudra_storage::engine_decisions::StoredDecisionOutcome;
     use caudra_storage::id::{AgentId, CommissionId};
     use caudra_storage::messages::{Approval, Commission, CommissionState};
-    use caudra_workspace::PlanRef;
     use ratatui::{Terminal, backend::TestBackend};
     use std::hint::black_box;
     use std::time::Instant;
@@ -2052,7 +2034,6 @@ pub(crate) mod tests {
             annotation: None,
             written_path,
             written_paths: Vec::new(),
-            remote_written_paths: false,
             output_ref: None,
             output_limits: None,
             model_suffix: None,
@@ -2099,7 +2080,6 @@ pub(crate) mod tests {
     const MAIN_NAME: &str = "Main";
     const COMMITTED_PLAN_CONTENT: &str = "# Committed plan\n\nUse this exact content.";
     const COMMITTED_PLAN_PATH: &str = "/unreadable/committed-plan.md";
-    const COMMITTED_PLAN_REFERENCE: &str = "plan-committed";
     const SUBAGENT_NAME: &str = "research";
     const TASK_ID: &str = "toolu_01";
     const USER_TEXT: &str = "one more thing";
@@ -2447,20 +2427,17 @@ pub(crate) mod tests {
         assert!(!chat.messages_panel.card_closed("e1"), "{PLAN_DIFF_MSG}");
     }
 
-    fn committed_plan(remote: bool) -> PlanWriteResult {
-        let target = if remote {
-            PlanTarget::Remote(PlanRef::new(COMMITTED_PLAN_REFERENCE).unwrap())
-        } else {
-            PlanTarget::Local(COMMITTED_PLAN_PATH.into())
-        };
-        PlanWriteResult::new(target, COMMITTED_PLAN_CONTENT.into())
+    fn committed_plan() -> PlanWriteResult {
+        PlanWriteResult::new(
+            PlanTarget::Local(COMMITTED_PLAN_PATH.into()),
+            COMMITTED_PLAN_CONTENT.into(),
+        )
     }
 
-    #[test_case(false ; "local")]
-    #[test_case(true ; "remote")]
-    fn native_plan_write_draws_one_committed_card_without_reading_storage(remote: bool) {
+    #[test]
+    fn native_plan_write_draws_one_committed_card_without_reading_storage() {
         let mut chat = chat();
-        let result = committed_plan(remote);
+        let result = committed_plan();
         chat.handle_event(tool_start("w1", plan::NAME), None);
         let mut done = ToolDoneEvent::error("w1".into(), COMMITTED_PLAN_CONTENT);
         done.tool = plan::NAME.into();
@@ -2481,11 +2458,7 @@ pub(crate) mod tests {
         assert_eq!(chat.last_message_text(), COMMITTED_PLAN_CONTENT);
         assert_eq!(
             chat.message_at(1).unwrap().plan_path.as_deref(),
-            Some(if remote {
-                plan::SESSION_PLAN_LABEL
-            } else {
-                COMMITTED_PLAN_PATH
-            })
+            Some(COMMITTED_PLAN_PATH)
         );
         assert!(
             !chat
@@ -2498,12 +2471,10 @@ pub(crate) mod tests {
         );
     }
 
-    #[test_case(false, false ; "local_success")]
-    #[test_case(true, false ; "remote_success")]
-    #[test_case(false, true ; "local_failure")]
-    #[test_case(true, true ; "remote_failure")]
-    fn persisted_plan_write_restores_one_captured_card(remote: bool, error: bool) {
-        let result = committed_plan(remote);
+    #[test_case(false ; "success")]
+    #[test_case(true ; "failure")]
+    fn persisted_plan_write_restores_one_captured_card(error: bool) {
+        let result = committed_plan();
         let output = ToolOutput::Markdown(TextOutput {
             state: Some(result.annotation().unwrap().into()),
             ..COMMITTED_PLAN_CONTENT.into()
@@ -2527,12 +2498,11 @@ pub(crate) mod tests {
         }
     }
 
-    #[test_case(false; "local")]
-    #[test_case(true; "remote")]
-    fn batch_plan_completion_and_replay_keep_one_native_body(remote: bool) {
+    #[test]
+    fn batch_plan_completion_and_replay_keep_one_native_body() {
         let mut live = chat();
         live.handle_event(batch_start("t1", 2), None);
-        let plan = committed_plan(remote);
+        let plan = committed_plan();
         let entry = BatchToolEntry {
             tool: plan::NAME.into(),
             effect: ToolEffect::Mutating,

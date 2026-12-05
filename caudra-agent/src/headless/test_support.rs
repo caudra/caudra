@@ -31,14 +31,11 @@ use caudra_providers::{ContentBlock, Role};
 use caudra_storage::StateDir;
 use caudra_storage::goal_log::GoalEnd;
 use caudra_storage::id::{ControllerId, SessionId, SessionRef};
-use caudra_storage::local_documents::LocalDocumentStore;
 use caudra_storage::sessions::{
     PermissionMode, SessionDatabase, SessionLease, StoredMode, StoredPeerControls,
 };
 use caudra_storage::thinking::StoredThinking;
 use caudra_storage::usage_ledger::LedgerPurpose;
-use caudra_storage::workspace_binding::StoredWorkspaceBinding;
-use caudra_workspace::WorkspaceSession;
 use flume::Receiver;
 use futures_lite::future;
 use serde_json::Value;
@@ -50,8 +47,8 @@ use super::params::TabRuntime;
 use super::run_loop::spawn_prepared_session;
 use super::{
     AutomationParams, AutopilotParams, HandedSession, InteractiveParams, InteractiveStartError,
-    McpStart, PendingAutomations, PreparedInteractive, RemoteEnvironment, SdkAutomations,
-    SessionStore, prepare_interactive, session_save,
+    McpStart, PendingAutomations, PreparedInteractive, SdkAutomations, SessionStore,
+    prepare_interactive, session_save,
 };
 use crate::agent;
 use crate::agent::subagent::TaskIdentity;
@@ -496,8 +493,6 @@ impl Provider for ScriptedProvider {
     }
 }
 
-pub(super) const REMOTE_PLATFORM: &str = "sandbox-os";
-
 /// An interactive session over a scripted provider.
 pub(super) struct TestSession {
     pub(super) _temp: TempDir,
@@ -506,10 +501,6 @@ pub(super) struct TestSession {
     pub(super) provider: Arc<ScriptedProvider>,
     pub(super) started: flume::Receiver<()>,
     pub(super) features: FeatureFlags,
-    pub(super) local_documents: Option<Arc<LocalDocumentStore>>,
-    /// The checkout a local session's plan lives in, which is otherwise the test's own
-    /// working directory.
-    pub(super) host_cwd: Option<PathBuf>,
     pub(super) registry: Arc<ToolRegistry>,
     pub(super) titles: bool,
     pub(super) slots: Arc<dyn PromptSlotSource>,
@@ -562,8 +553,6 @@ impl TestSession {
             }),
             started,
             features: FeatureFlags::all(),
-            local_documents: None,
-            host_cwd: None,
             registry: Arc::new(ToolRegistry::default()),
             titles: false,
             slots: Arc::new(ResolvedSlots::default()),
@@ -600,74 +589,35 @@ impl TestSession {
     }
 
     pub(super) async fn spawn(&self) -> InteractiveHandle {
-        self.spawn_in(None).await
+        self.spawn_session(false).await
     }
 
-    pub(super) async fn spawn_in(&self, workspace: Option<WorkspaceSession>) -> InteractiveHandle {
-        self.spawn_session(workspace, false).await
-    }
-
-    pub(super) async fn spawn_session(
-        &self,
-        workspace: Option<WorkspaceSession>,
-        background: bool,
-    ) -> InteractiveHandle {
-        self.spawn_with(workspace, background, None, None).await
+    pub(super) async fn spawn_session(&self, background: bool) -> InteractiveHandle {
+        self.spawn_with(background, None, None).await
     }
 
     pub(super) async fn spawn_with(
         &self,
-        workspace: Option<WorkspaceSession>,
         background: bool,
         automations: Option<AutomationParams>,
         autopilot: Option<AutopilotParams>,
     ) -> InteractiveHandle {
-        self.try_spawn_with(workspace, background, automations, autopilot)
+        self.try_spawn_with(background, automations, autopilot)
             .await
             .unwrap()
     }
 
     pub(super) async fn try_spawn_with(
         &self,
-        workspace: Option<WorkspaceSession>,
         background: bool,
         automations: Option<AutomationParams>,
         autopilot: Option<AutopilotParams>,
     ) -> Result<InteractiveHandle, InteractiveStartError> {
-        let binding = workspace.as_ref().map(|workspace| {
-            StoredWorkspaceBinding::new_with_cursor(
-                workspace.binding().clone(),
-                workspace.cursor().clone(),
-                None,
-            )
-            .unwrap()
-        });
-        let cwd = if workspace.is_some() {
-            PathBuf::from(".")
-        } else {
-            self.project.clone()
-        };
-        let context = match &workspace {
-            Some(workspace) => Some(
-                crate::remote_project_context::load_remote_project_context(workspace)
-                    .await
-                    .unwrap(),
-            ),
-            None => None,
-        };
+        let cwd = self.project.clone();
         let lease = Arc::new(SessionLease::acquire(&self.state_dir, session_id()).unwrap());
         let mut store = if self.handed {
             // A front end hands its session over before it ever wrote it.
-            let mut session = binding.as_ref().map_or_else(
-                || StoredSession::new(MODEL_SPEC, &cwd.to_string_lossy()),
-                |binding| {
-                    StoredSession::new_with_workspace(
-                        MODEL_SPEC,
-                        &cwd.to_string_lossy(),
-                        binding.clone(),
-                    )
-                },
-            );
+            let mut session = StoredSession::new(MODEL_SPEC, &cwd.to_string_lossy());
             session.id = session_id();
             SessionStore::from_session(self.state_dir.clone(), session, true, Arc::clone(&lease))
         } else {
@@ -677,7 +627,6 @@ impl TestSession {
                 &cwd.to_string_lossy(),
                 MODEL_SPEC,
                 Arc::clone(&lease),
-                binding.as_ref(),
             )
             .unwrap()
         };
@@ -721,15 +670,6 @@ impl TestSession {
             plugin_rules: Arc::default(),
             local_tools: LocalTools::default(),
             mcp_elicitors: None,
-            workspace_binding: binding,
-            remote_environment: workspace.as_ref().map(|_| RemoteEnvironment {
-                cwd: cwd.to_string_lossy().into_owned(),
-                platform: REMOTE_PLATFORM.into(),
-            }),
-            workspace_session: workspace,
-            remote_project_context: context,
-            host_cwd: self.host_cwd.clone(),
-            local_documents: self.local_documents.clone(),
             automations,
             autopilot,
             peer_host: self.peer_host.clone(),
@@ -1403,9 +1343,7 @@ impl AutomatedSession {
             frontend: Frontend::Sdk,
             armings,
         };
-        self.session
-            .spawn_with(None, true, Some(automations), None)
-            .await
+        self.session.spawn_with(true, Some(automations), None).await
     }
 }
 
@@ -1871,8 +1809,6 @@ pub(super) const SWAP_TAKEN: &str =
     "a client's swap is taken up before the runs behind its boundary, as the tab's loop took it";
 
 pub(super) const SWAPPED_ROOT: &str = "other";
-
-pub(super) const NESTED: &str = "nested";
 
 /// Hands `swap` over as a client that starts no runtimes for it, and waits for its boundary.
 pub(super) async fn hand_over(handle: &InteractiveHandle, swap: Swap) {

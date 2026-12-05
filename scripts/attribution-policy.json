@@ -282,30 +282,6 @@
         "supplements/THIRD_PARTY_LICENSES/AnthropicKnowledgeWorkPlugins.txt"
       ]
     },
-    "rmcp@3.7.0": {
-      "expression": "Apache-2.0 AND MIT",
-      "reason": "The published crate includes LICENSE. Its .cargo_vcs_info.json pins upstream revision 5d6a11f2ae022f513aec0f6e0f10f89a57891a7f; the complete shipped LICENSE is preserved: it explicitly retains MIT for contributions without relicensing consent alongside Apache-2.0; documentation is separately CC-BY-4.0.",
-      "provenance": {
-        "source": "registry+https://github.com/rust-lang/crates.io-index",
-        "checksum": "ece64e19631fc38758181e637c15509a2c2709ee53bfde1e1d58f9dc991f919e",
-        "declared_license": "Apache-2.0",
-        "cargo_vcs_info": {
-          "git": {
-            "sha1": "5d6a11f2ae022f513aec0f6e0f10f89a57891a7f"
-          },
-          "path_in_vcs": "crates/rmcp"
-        }
-      },
-      "files": [
-        {
-          "path": "THIRD_PARTY_LICENSES/Rmcp.txt",
-          "sha256": "0382b0057770ca05e9c350a50aa3b1c1fea84da0bc81d723bf00b9aa841be58a"
-        }
-      ],
-      "required_files": [
-        "supplements/THIRD_PARTY_LICENSES/Rmcp.txt"
-      ]
-    },
     "tree-sitter-astro-next@0.1.1": {
       "expression": "Apache-2.0",
       "reason": "Cargo.toml declares the lowercase operator in \"MIT or Apache-2.0\", which is not valid SPDX. The published crate ships only LICENSE, the Apache License 2.0, and its README licenses it under Apache-2.0, so select Apache-2.0. Its .cargo_vcs_info.json pins upstream revision 15a3b95bf444b68b698dfb2ae6921d33e464b9f8.",

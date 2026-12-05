@@ -31,8 +31,7 @@ const REFS_GAP: &str = ", ";
 const DATE_FORMAT: &str = "%Y-%m-%d %H:%M:%S %:z";
 const UNKNOWN_DATE: &str = "unknown";
 /// What the file section says when the walk that would have filled it has not
-/// run. A workspace session fetches the paths asynchronously, so a commit can
-/// be opened before they arrive.
+/// run.
 const FILES_PENDING: &str = "files not listed yet";
 const ONE_FILE: &str = "1 file changed";
 

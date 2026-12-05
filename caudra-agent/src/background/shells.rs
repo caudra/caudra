@@ -629,7 +629,6 @@ impl JobScope {
         call_id: &str,
         input: &Value,
         timeout: Duration,
-        remote: bool,
         eta: Option<String>,
     ) -> Result<ShellExecution, String> {
         let command = input
@@ -651,7 +650,6 @@ impl JobScope {
             command: command.to_owned(),
             command_truncated,
             workdir: prefix(workdir, MAX_SHELL_WORKDIR_BYTES).0.to_owned(),
-            remote: Some(remote),
             timeout_ms: Some(timeout.as_millis().try_into().unwrap_or(u64::MAX)),
             created_at_ms: now_millis(),
             finished_at_ms: None,
@@ -995,7 +993,6 @@ mod tests {
                     CALL,
                     &json!({"command": COMMAND}),
                     TIMEOUT,
-                    false,
                     eta.map(str::to_owned),
                 )
                 .await
@@ -1066,7 +1063,6 @@ mod tests {
             command: COMMAND.into(),
             command_truncated: false,
             workdir: ".".into(),
-            remote: Some(true),
             timeout_ms: Some(120_000),
             created_at_ms,
             finished_at_ms: None,
@@ -1176,7 +1172,6 @@ mod tests {
             assert!(stored[0].started);
             assert_eq!(stored[0].command, COMMAND);
             assert_eq!(stored[0].owner.job, JobOwner::Main);
-            assert_eq!(stored[0].remote, Some(false));
             assert_eq!(fixture.shown(), [(ShellExecutionState::Running, true)]);
             assert_eq!(fixture.shells().snapshot().active_count(), 1);
             execution.finish(&done(output.clone(), is_error));

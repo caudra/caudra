@@ -1,13 +1,10 @@
 use std::fmt;
 
-use caudra_storage::workspace_binding::StoredWorkspaceBinding;
 use serde::de::{self, Deserialize, Deserializer, MapAccess, Visitor};
 use thiserror::Error;
 
 /// Indexed by [`Feature`] discriminant, so the enum and its config keys stay one list.
-const FEATURE_KEYS: [&str; 9] = [
-    "sandboxes",
-    "remote_workcell",
+const FEATURE_KEYS: [&str; 7] = [
     "lua_plugins",
     "agent_messaging",
     "automations",
@@ -21,8 +18,6 @@ const FEATURE_KEYS: [&str; 9] = [
 /// `[experimental]` table of the global `caudra.toml`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Feature {
-    Sandboxes,
-    RemoteWorkcell,
     LuaPlugins,
     AgentMessaging,
     Automations,
@@ -33,9 +28,7 @@ pub enum Feature {
 }
 
 impl Feature {
-    pub const ALL: [Self; 9] = [
-        Self::Sandboxes,
-        Self::RemoteWorkcell,
+    pub const ALL: [Self; 7] = [
         Self::LuaPlugins,
         Self::AgentMessaging,
         Self::Automations,
@@ -56,8 +49,6 @@ impl Feature {
     /// What the switch covers, phrased to read before "are experimental".
     pub fn subject(self) -> &'static str {
         match self {
-            Self::Sandboxes => "managed sandboxes",
-            Self::RemoteWorkcell => "direct remote Workcell connections",
             Self::LuaPlugins => "Lua plugins and init.lua",
             Self::AgentMessaging => "agent messages",
             Self::Automations => "automations",
@@ -110,21 +101,6 @@ impl FeatureFlags {
             Ok(())
         } else {
             Err(FeatureDisabled(feature))
-        }
-    }
-
-    /// A saved workspace reconnects only through a source this process
-    /// enabled. Managed sandboxes are known by their lifecycle record, since
-    /// they reach Workcell over the same remote transport as a direct
-    /// connection; any other non-local source is a direct one.
-    pub fn require_source(
-        self,
-        binding: Option<&StoredWorkspaceBinding>,
-    ) -> Result<(), FeatureDisabled> {
-        match binding {
-            Some(binding) if binding.sandbox_record().is_some() => self.require(Feature::Sandboxes),
-            Some(binding) if !binding.is_local() => self.require(Feature::RemoteWorkcell),
-            _ => Ok(()),
         }
     }
 }
@@ -200,7 +176,6 @@ mod tests {
         }
     }
 
-    #[test_case(Feature::Sandboxes, "experimental.sandboxes"; "sandboxes")]
     #[test_case(Feature::AgentMessaging, "experimental.agent_messaging"; "agent_messaging")]
     #[test_case(Feature::Automations, "experimental.automations"; "automations")]
     #[test_case(Feature::Serve, "experimental.serve"; "serve")]

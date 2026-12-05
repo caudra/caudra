@@ -22,7 +22,7 @@ pub fn run(action: MemoryAction, cli: &Cli) -> Result<ExitCode> {
         Some(CollectionsAction::Accept { .. } | CollectionsAction::Share { .. })
     ) {
         let cwd = env::current_dir().context("read the working directory")?;
-        let config = load_config(&PluginHost::disabled(), cli, &cwd, false)?;
+        let config = load_config(&PluginHost::disabled(), cli, &cwd)?;
         if config.agent.memory.global_dir.is_some() {
             bail!(KEPT_ELSEWHERE);
         }

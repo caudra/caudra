@@ -44,8 +44,8 @@ pub use snapshot::{
     SessionGoal, SessionSelection, SessionSnapshot, SessionState, SessionStateChange,
 };
 pub use turn::{
-    BoundPrefix, ModelSlot, PreparedTurn, PromptSlotSource, RemoteRefresh, RunKind, SessionCwd,
-    SlotContext, ToolSurface, TurnAssembler, TurnRoute, TurnSession, TurnWiring,
+    BoundPrefix, ModelSlot, PreparedTurn, PromptSlotSource, RunKind, SlotContext, ToolSurface,
+    TurnAssembler, TurnRoute, TurnSession, TurnWiring,
 };
 pub use work::{
     ClientAutomations, HeldAutomationEvents, ObservedSession, PlanEntry, SaveResponder,

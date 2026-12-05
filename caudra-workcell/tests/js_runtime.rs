@@ -7,9 +7,9 @@ use caudra_agent::code::runner::{
 };
 #[cfg(all(test, debug_assertions))]
 use caudra_agent::code::sheet::engine;
+use caudra_agent::tools::native as native_tools;
 use caudra_agent::tools::native::code::CodeTool;
-use caudra_agent::tools::native::{self as native_tools, drawing, sheet};
-use caudra_agent::tools::{CODE_TOOL_NAME, Tool, ToolContext, ToolRegistry, cli_tool_ctx};
+use caudra_agent::tools::{CODE_TOOL_NAME, Tool, ToolRegistry, cli_tool_ctx};
 use caudra_agent::types::ToolOutput;
 use caudra_config::FeatureFlags;
 use caudra_storage::StateDir;
@@ -75,7 +75,7 @@ pub fn production_host_computes_through_the_code_tool_with_the_embedded_runtime(
 
 /// Runs `snippet` through the `code` tool with Caudra's native tools registered and a state
 /// directory under `root`, as a hosted module such as `sheet` or `drawing` needs.
-fn run_with_native_tools(root: &Path, snippet: &str) -> (CodeOutput, ToolContext) {
+fn run_with_native_tools(root: &Path, snippet: &str) -> CodeOutput {
     script_runner::install(Arc::new(JsRunner::default()));
     let registry = ToolRegistry::new();
     native_tools::register(&registry, FeatureFlags::default()).expect("native registration");
@@ -93,7 +93,7 @@ fn run_with_native_tools(root: &Path, snippet: &str) -> (CodeOutput, ToolContext
         panic!("a code card, got {:?}", result.output);
     };
     assert_eq!(output.outcome, CodeOutcome::Completed, "{output:?}");
-    (output, ctx)
+    output
 }
 
 /// A `sheet` snippet creates a workbook, writes a formula, and reads back the value IronCalc
@@ -105,10 +105,9 @@ pub fn production_host_computes_a_sheet_through_the_code_tool() {
     #[cfg(all(test, debug_assertions))]
     engine::run_in_process();
     let root = TempDir::new().expect("tempdir");
-    let (output, ctx) = run_with_native_tools(root.path(), SHEET_SNIPPET);
+    let output = run_with_native_tools(root.path(), SHEET_SNIPPET);
     assert_eq!(output.result.as_deref(), Some(SHEET_TOTAL), "{output:?}");
     assert!(root.path().join("budget.xlsx").exists());
-    assert!(sheet::available(&ctx));
 }
 
 /// A `drawing` snippet creates a drawing, binds an arrow between its boxes, and reads the binding
@@ -116,10 +115,9 @@ pub fn production_host_computes_a_sheet_through_the_code_tool() {
 #[cfg_attr(test, test)]
 pub fn production_host_draws_through_the_code_tool() {
     let root = TempDir::new().expect("tempdir");
-    let (output, ctx) = run_with_native_tools(root.path(), DRAWING_SNIPPET);
+    let output = run_with_native_tools(root.path(), DRAWING_SNIPPET);
     assert_eq!(output.result.as_deref(), Some(DRAWING_BOUND), "{output:?}");
     assert!(root.path().join(DRAWING_FILE).exists());
-    assert!(drawing::available(&ctx));
 }
 
 struct Echo;

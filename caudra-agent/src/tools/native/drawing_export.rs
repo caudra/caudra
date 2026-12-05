@@ -32,7 +32,7 @@ use crate::tools::registry::{
     BoxFuture, ExecFuture, HeaderFuture, HeaderResult, ParseError, PermissionIntent,
     PlanModeAccess, ToolEffect, ToolError, ToolExecResult, ToolFailure, ToolInvocation,
 };
-use crate::tools::{LockKey, PathGuards, ToolContext, relative_path, resolve_path};
+use crate::tools::{PathGuards, ToolContext, relative_path, resolve_path};
 use crate::types::{TextOutput, ToolOutput};
 
 pub(super) const RENDER_ACTION: &str = "render";
@@ -302,8 +302,7 @@ impl DeckCall {
             WhenUnsettled::Ask,
         )
         .await?;
-        let keys: Vec<LockKey> = outputs.iter().cloned().map(LockKey::Local).collect();
-        Ok(ctx.path_locks.acquire(&keys, &[]).await)
+        Ok(ctx.path_locks.acquire(outputs, &[]).await)
     }
 }
 
@@ -580,9 +579,6 @@ impl ToolInvocation for DeckCall {
         ctx: &'a ToolContext,
     ) -> BoxFuture<'a, Result<Option<PermissionIntent>, ToolError>> {
         Box::pin(async move {
-            if !drawing::available(ctx) {
-                return Err(ToolError::new(ToolFailure::Other, drawing::UNAVAILABLE));
-            }
             if let Some(reason) = browser::unavailable(ctx) {
                 return Err(ToolError::new(ToolFailure::Other, reason));
             }

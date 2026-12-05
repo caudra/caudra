@@ -14,7 +14,6 @@
 use std::ops::{Range, RangeInclusive};
 use std::path::{Path, PathBuf};
 
-use caudra_workspace::WorkspacePath;
 use serde::{Deserialize, Serialize};
 
 use crate::sigil::{MAX_CANDIDATES, TRAILING_PUNCTUATION, opens_after};
@@ -41,7 +40,6 @@ pub struct Mention {
 #[serde(tag = "kind", content = "path", rename_all = "snake_case")]
 pub enum MentionTarget {
     Local(PathBuf),
-    Remote(WorkspacePath),
     Resource(ResourceMention),
 }
 
@@ -64,15 +62,6 @@ impl Mention {
         }
     }
 
-    pub fn remote(path: WorkspacePath, lines: Option<RangeInclusive<usize>>) -> Self {
-        let raw = format_remote(&path, lines.as_ref());
-        Self {
-            raw,
-            target: MentionTarget::Remote(path),
-            lines,
-        }
-    }
-
     pub fn resource(server: &str, uri: &str) -> Self {
         Self {
             raw: format_text(&format!("{server}{SERVER_SEPARATOR}{uri}"), None),
@@ -87,28 +76,20 @@ impl Mention {
     pub fn local_path(&self) -> Option<&Path> {
         match &self.target {
             MentionTarget::Local(path) => Some(path),
-            MentionTarget::Remote(_) | MentionTarget::Resource(_) => None,
-        }
-    }
-
-    pub fn remote_path(&self) -> Option<&WorkspacePath> {
-        match &self.target {
-            MentionTarget::Remote(path) => Some(path),
-            MentionTarget::Local(_) | MentionTarget::Resource(_) => None,
+            MentionTarget::Resource(_) => None,
         }
     }
 
     pub fn resource_target(&self) -> Option<&ResourceMention> {
         match &self.target {
             MentionTarget::Resource(resource) => Some(resource),
-            MentionTarget::Local(_) | MentionTarget::Remote(_) => None,
+            MentionTarget::Local(_) => None,
         }
     }
 
     pub fn display_path(&self) -> &str {
         match &self.target {
             MentionTarget::Local(path) => path.to_str().unwrap_or("<non-UTF-8 path>"),
-            MentionTarget::Remote(path) => path.as_str(),
             MentionTarget::Resource(resource) => &resource.uri,
         }
     }
@@ -144,10 +125,6 @@ pub fn format(path: &Path, lines: Option<&RangeInclusive<usize>>) -> String {
         }
     }
     out
-}
-
-fn format_remote(path: &WorkspacePath, lines: Option<&RangeInclusive<usize>>) -> String {
-    format_text(path.as_str(), lines)
 }
 
 fn format_text(display: &str, lines: Option<&RangeInclusive<usize>>) -> String {
@@ -232,37 +209,6 @@ pub fn scan_with(
             }
             boundary = false;
             continue;
-        }
-        boundary = opens_after(character);
-    }
-    found
-}
-
-/// Parses workspace-relative mentions without probing the client filesystem.
-pub fn scan_remote(text: &str) -> Vec<(Range<usize>, Mention)> {
-    let mut found = Vec::new();
-    let mut boundary = true;
-    let mut candidates = 0;
-    let mut cursor = text.char_indices().enumerate();
-    while let Some((char_index, (byte_index, character))) = cursor.next() {
-        if character == SIGIL && boundary && candidates < MAX_CANDIDATES {
-            candidates += 1;
-            if let Some((end, path, lines)) = parse_parts(text, byte_index)
-                && let Ok(path) = WorkspacePath::new(path.to_owned())
-            {
-                let mention = Mention {
-                    raw: text[byte_index..end].to_owned(),
-                    target: MentionTarget::Remote(path),
-                    lines,
-                };
-                let width = text[byte_index..end].chars().count();
-                found.push((char_index..char_index + width, mention));
-                for _ in 1..width {
-                    cursor.next();
-                }
-                boundary = false;
-                continue;
-            }
         }
         boundary = opens_after(character);
     }

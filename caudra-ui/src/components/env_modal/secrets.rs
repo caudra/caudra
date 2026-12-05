@@ -12,17 +12,13 @@ pub(super) const SESSION_BADGE: &str = "session";
 pub(super) const REMEMBERED_BADGE: &str = "remembered";
 pub(super) const EXPIRED_STATE: &str = "expired";
 pub(super) const ALL_SESSIONS_STATE: &str = "all sessions";
-pub(super) const LOCAL_ONLY: &str = "Secrets reach this machine's shell commands only.";
 const SECONDS_PER_MINUTE: u64 = 60;
 const MINUTES_PER_HOUR: u64 = 60;
 const HOURS_PER_DAY: u64 = 24;
 /// Under two days, hours say more than a rounded-down day.
 const MIN_DAYS_SHOWN: u64 = 2;
 
-pub(super) fn secret_rows(secrets: &[SecretListing], local: bool) -> Vec<EnvRow> {
-    if !local {
-        return vec![EnvRow::entry(SECRETS_SECTION, LOCAL_ONLY, String::new()).inert()];
-    }
+pub(super) fn secret_rows(secrets: &[SecretListing]) -> Vec<EnvRow> {
     secrets.iter().map(secret_row).collect()
 }
 

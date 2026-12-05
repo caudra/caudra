@@ -19,21 +19,21 @@ use caudra_providers::DocumentSource;
 use caudra_storage::local_documents::LocalDocumentError;
 use caudra_storage::tool_ledger::ToolOutcome;
 use caudra_storage::tool_outputs::ToolOutputRef;
-use caudra_workspace::{RecordScope, TransportErrorKind, WorkspaceError};
+use caudra_workspace::{RecordScope, WorkspaceError};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::mcp::kind::McpCallFacts;
 use crate::permissions::{
     PermissionAuthorityProfile, PermissionExecutorKind, PermissionManager, PermissionResource,
-    PermissionRisk, PermissionSubject, RemotePermissionIdentity,
+    PermissionRisk, PermissionSubject,
 };
 use crate::template::Vars;
 use crate::types::Annotation;
 use crate::{AgentMode, BufferSnapshot, ToolInput, ToolOutput, ToolOutputLimits};
 
 use super::native::plan::PlanAccess;
-use super::{DescriptionContext, LockKey, ToolContext, ToolFilter};
+use super::{DescriptionContext, ToolContext, ToolFilter};
 
 const CANCELLED_CODE: &str = "cancelled";
 const TIMED_OUT_CODE: &str = "timed_out";
@@ -106,10 +106,6 @@ pub enum ToolSource {
     Mcp {
         server: Arc<str>,
     },
-    RemoteWorkcell {
-        identity: Arc<RemotePermissionIdentity>,
-        contract: Arc<str>,
-    },
     Lua {
         plugin: Arc<str>,
         contract: Arc<str>,
@@ -121,22 +117,14 @@ impl ToolSource {
     pub fn permission_identity(
         &self,
         name: &str,
-        remote: Option<&RemotePermissionIdentity>,
     ) -> Option<(PermissionSubject, PermissionExecutorKind)> {
         Some(match self {
             Self::Native {
                 owner, contract, ..
             } => (
-                match remote {
-                    Some(identity) => PermissionSubject::RemoteNative {
-                        identity: identity.clone(),
-                        owner: owner.to_string(),
-                        contract: contract.to_string(),
-                    },
-                    None => PermissionSubject::Native {
-                        owner: owner.to_string(),
-                        contract: contract.to_string(),
-                    },
+                PermissionSubject::Native {
+                    owner: owner.to_string(),
+                    contract: contract.to_string(),
                 },
                 PermissionExecutorKind::Native,
             ),
@@ -150,14 +138,6 @@ impl ToolSource {
                 },
                 PermissionExecutorKind::Lua,
             ),
-            Self::RemoteWorkcell { identity, contract } => (
-                PermissionSubject::RemoteWorkcell {
-                    identity: identity.as_ref().clone(),
-                    tool: name.to_owned(),
-                    contract: contract.to_string(),
-                },
-                PermissionExecutorKind::RemoteWorkcell,
-            ),
             Self::Mcp { .. } => return None,
         })
     }
@@ -166,10 +146,6 @@ impl ToolSource {
         match self {
             Self::Native { owner, .. } => Cow::Owned(format!("native:{owner}")),
             Self::Mcp { server } => Cow::Owned(format!("mcp:{server}")),
-            Self::RemoteWorkcell { identity, .. } => Cow::Owned(format!(
-                "remote-workcell:{}",
-                identity.authority.server_id()
-            )),
             Self::Lua { plugin, .. } => Cow::Owned(format!("lua:{plugin}")),
         }
     }
@@ -179,7 +155,6 @@ impl ToolSource {
             Self::Native { trusted, .. } => *trusted,
             Self::Lua { bundled, .. } => *bundled,
             Self::Mcp { .. } => false,
-            Self::RemoteWorkcell { .. } => true,
         }
     }
 }
@@ -243,8 +218,7 @@ pub enum ToolFailure {
 }
 
 impl ToolFailure {
-    /// Places a symbolic refusal code: the vocabulary a remote workspace
-    /// authority refuses with, which Workcell's filesystem errors share. A code
+    /// Places a symbolic refusal code from Workcell's filesystem errors. A code
     /// that covers causes from more than one bucket stays [`Self::Other`].
     pub fn from_code(code: &str) -> Self {
         match code {
@@ -272,10 +246,7 @@ impl From<&WorkspaceError> for ToolFailure {
     fn from(error: &WorkspaceError) -> Self {
         match error {
             WorkspaceError::Cancelled => Self::Cancelled,
-            WorkspaceError::Transport {
-                kind: TransportErrorKind::Timeout,
-            } => Self::Timeout,
-            WorkspaceError::PermissionDenied | WorkspaceError::PolicyDenied => Self::Denied,
+            WorkspaceError::TimedOut => Self::Timeout,
             WorkspaceError::LimitExceeded { .. } => Self::InvalidInput,
             WorkspaceError::Refused { symbolic, .. } => Self::from_code(symbolic),
             _ => Self::Other,
@@ -314,14 +285,10 @@ impl From<&str> for ToolError {
     }
 }
 
-/// References the store cannot place are refused as not owned, not as missing.
 impl From<LocalDocumentError> for ToolError {
     fn from(error: LocalDocumentError) -> Self {
         let failure = match &error {
-            LocalDocumentError::InvalidReference
-            | LocalDocumentError::InvalidMemoryName
-            | LocalDocumentError::TooLarge => ToolFailure::InvalidInput,
-            LocalDocumentError::Symlink => ToolFailure::Denied,
+            LocalDocumentError::TooLarge => ToolFailure::InvalidInput,
             LocalDocumentError::Io(error) => ToolFailure::from(error),
             _ => ToolFailure::Other,
         };
@@ -354,7 +321,6 @@ pub struct ToolExecResult {
     pub result_tokens: Option<u32>,
     pub written_path: Option<String>,
     pub written_paths: Vec<String>,
-    pub remote_written_paths: bool,
     pub model_suffix: Option<String>,
     pub model_output: Option<String>,
     pub output_limits: Option<ToolOutputLimits>,
@@ -374,7 +340,6 @@ impl From<Result<ToolOutput, String>> for ToolExecResult {
             result_tokens: None,
             written_path: None,
             written_paths: Vec::new(),
-            remote_written_paths: false,
             model_suffix: None,
             model_output: None,
             output_limits: None,
@@ -398,11 +363,6 @@ impl ToolExecResult {
             self.written_path = paths.first().cloned();
             self.written_paths = paths;
         }
-        self
-    }
-
-    pub fn with_remote_written_paths(mut self) -> Self {
-        self.remote_written_paths = true;
         self
     }
 
@@ -625,11 +585,6 @@ pub trait ToolInvocation: Send + Sync {
     fn partial_output_filter(&self) -> Option<PartialOutputFilter> {
         None
     }
-    /// Whether the effect happens on a remote host, where a cancelled call
-    /// cannot confirm that the process it started is gone.
-    fn runs_remotely(&self) -> bool {
-        false
-    }
     fn start_annotation(&self) -> Option<String> {
         None
     }
@@ -666,20 +621,6 @@ pub trait ToolInvocation: Send + Sync {
     /// overlaps `mutation_targets`, which already covers read-modify-write.
     fn read_targets(&self, _ctx: &ToolContext) -> Vec<PathBuf> {
         Vec::new()
-    }
-    /// Files whose version `preflight` fixes: a remote write is prepared
-    /// against the file as it is now and refused if the file changes before it
-    /// publishes. Dispatch takes an exclusive guard on each before `preflight`
-    /// and holds it through `execute`, so a second write to the file prepares
-    /// only after the first has published. An implementor declares no
-    /// `mutation_targets` or `read_targets`, so no call acquires twice.
-    fn preflight_write_keys(&self, _ctx: &ToolContext) -> Vec<LockKey> {
-        Vec::new()
-    }
-    /// Whether this invocation's effects are confined to the remote workspace
-    /// represented by `ctx` and must bypass client-local snapshots and locks.
-    fn remote_workspace_effect(&self, _ctx: &ToolContext) -> bool {
-        false
     }
     /// How this call may proceed while a plan is being written. Consulted after
     /// `preflight`, so an invocation that can only judge itself once its input
@@ -811,16 +752,14 @@ impl RegisteredTool {
         matches!(self.source, ToolSource::Lua { bundled: false, .. })
             && self
                 .source
-                .permission_identity(self.name(), None)
+                .permission_identity(self.name())
                 .is_some_and(|(subject, _)| permissions.vouches_read_only(&subject))
     }
 
     fn is_audited_host(&self) -> bool {
         matches!(
             self.source,
-            ToolSource::Native { trusted: true, .. }
-                | ToolSource::Lua { bundled: true, .. }
-                | ToolSource::RemoteWorkcell { .. }
+            ToolSource::Native { trusted: true, .. } | ToolSource::Lua { bundled: true, .. }
         )
     }
 }
@@ -857,11 +796,8 @@ pub struct TrustedToolSource {
 }
 
 impl TrustedToolSource {
-    pub fn from_registered(
-        tool: &RegisteredTool,
-        remote: Option<&RemotePermissionIdentity>,
-    ) -> Option<Self> {
-        let (subject, executor) = tool.source.permission_identity(tool.name(), remote)?;
+    pub fn from_registered(tool: &RegisteredTool) -> Option<Self> {
+        let (subject, executor) = tool.source.permission_identity(tool.name())?;
         Some(Self {
             subject,
             executor,
@@ -1053,17 +989,6 @@ impl ToolRegistry {
                 .cloned()
                 .collect::<Vec<_>>()
         });
-        self.authority_revision.fetch_add(1, Ordering::Release);
-    }
-
-    /// Installs a preflighted runtime only after the caller has joined every old
-    /// agent, MCP client and plugin. Session permissions must be recreated too.
-    pub fn install_stopped_runtime(&self, prepared: &Self) {
-        let _authority = self
-            .authority_gate
-            .write()
-            .unwrap_or_else(|error| error.into_inner());
-        self.tools.store(prepared.tools.load_full());
         self.authority_revision.fetch_add(1, Ordering::Release);
     }
 
@@ -1355,32 +1280,6 @@ mod tests {
     const EDITOR_PLUGIN: &str = "permission-editor-plugin";
 
     #[test]
-    fn stopped_runtime_swap_removes_old_tools_and_advances_authority() {
-        let registry = ToolRegistry::new();
-        registry
-            .register(mock(EDITOR_TOOL), lua_source(EDITOR_PLUGIN))
-            .unwrap();
-        let old = registry.authority_snapshot().revision();
-        let prepared = ToolRegistry::new();
-        prepared
-            .register(
-                mock(SNIPPET),
-                ToolSource::Native {
-                    owner: "prepared".into(),
-                    contract: "test/v1".into(),
-                    trusted: true,
-                },
-            )
-            .unwrap();
-        registry.install_stopped_runtime(&prepared);
-        let current = registry.authority_snapshot();
-        assert!(current.revision() > old);
-        assert_eq!(current.tools().len(), 1);
-        assert_eq!(current.tools()[0].name(), SNIPPET);
-        assert!(!registry.has(EDITOR_TOOL));
-    }
-
-    #[test]
     fn authority_lease_fences_registry_reloads() {
         let registry = ToolRegistry::new();
         registry
@@ -1397,11 +1296,9 @@ mod tests {
             entered.wait();
             assert!(registry.authority_gate.try_write().is_err());
             let registered = &lease.tools()[0];
-            let descriptor = TrustedToolSource::from_registered(registered, None).unwrap();
+            let descriptor = TrustedToolSource::from_registered(registered).unwrap();
             assert_eq!(
-                registered
-                    .source
-                    .permission_identity(registered.name(), None),
+                registered.source.permission_identity(registered.name()),
                 Some((descriptor.subject().clone(), descriptor.executor().clone()))
             );
             drop(lease);

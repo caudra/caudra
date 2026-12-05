@@ -1654,7 +1654,6 @@ pub(crate) mod tests {
             annotation: None,
             written_path: None,
             written_paths: Vec::new(),
-            remote_written_paths: false,
             output_ref: None,
             output_limits: Some(ToolOutputLimits {
                 max_lines: MAX_LINES,
@@ -2318,7 +2317,6 @@ pub(crate) mod tests {
             annotation: Some(TEXT.to_owned()),
             written_path: Some(TEXT.to_owned()),
             written_paths: vec![TEXT.to_owned()],
-            remote_written_paths: true,
             ..tool_done(answers())
         })));
         assert_eq!(wire_json(&reversed(&sent)), wire_json(&sent));

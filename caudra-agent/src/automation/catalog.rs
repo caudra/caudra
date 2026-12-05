@@ -83,10 +83,9 @@ pub enum Frontend {
 /// The directories a scan reads, as resolved for this machine and build.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AutomationDirs {
-    /// `None` when tools run remotely and cannot write this machine's session files.
+    /// `None` without a session directory.
     pub session: Option<PathBuf>,
-    /// `None` for a remote session, whose project lives on another machine, or when the working
-    /// directory does not resolve.
+    /// `None` without a working directory, or when it does not resolve.
     pub project: Option<PathBuf>,
     /// `None` without a user config directory.
     pub user: Option<PathBuf>,
@@ -181,8 +180,7 @@ impl Catalog {
         catalog
     }
 
-    /// For remote sessions, whose project lives on another machine: only the user's own
-    /// scripts and the bundled ones apply.
+    /// Only the user's own scripts and the bundled ones, with no session or project scope.
     pub fn scan_user_only(
         user_config: Option<&Path>,
         bundled: &[BundledAutomation],
@@ -452,7 +450,7 @@ impl Catalog {
 }
 
 impl AutomationDirs {
-    /// `cwd` is the session's working directory, `None` for a remote session; `user_config` is
+    /// `cwd` is the session's working directory, `None` without one; `user_config` is
     /// the user's config directory, as [`Catalog::scan_with`] takes them.
     pub fn resolve(
         session: Option<PathBuf>,
@@ -702,7 +700,7 @@ mod tests {
     const NOTHING_INVALID: &str = "missing directories must not be reported as errors";
     const PROJECT_DIR_RESOLVES: &str = "a local session must resolve its project directory";
     const USER_DIR_RESOLVES: &str = "a config directory must resolve the user directory";
-    const REMOTE_HAS_NO_PROJECT: &str = "a remote session must name no project directory";
+    const NO_CWD_NO_PROJECT: &str = "a session without a working directory names no project";
 
     struct Fixture {
         _temp: TempDir,
@@ -918,7 +916,7 @@ mod tests {
                 project: None,
                 user: Some(user),
             },
-            "{REMOTE_HAS_NO_PROJECT}"
+            "{NO_CWD_NO_PROJECT}"
         );
     }
 

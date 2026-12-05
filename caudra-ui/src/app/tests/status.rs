@@ -116,9 +116,9 @@ fn a_typed_hidden_command_names_the_switch_instead_of_prompting() {
     let mut app = test_app();
     app.features = FeatureFlags::NONE;
 
-    let actions = type_and_submit(&mut app, "/sandbox");
+    let actions = type_and_submit(&mut app, "/peers");
 
-    let expected = FeatureDisabled(Feature::Sandboxes).to_string();
+    let expected = FeatureDisabled(Feature::AgentMessaging).to_string();
     assert_eq!(app.status_bar.flash_text(), Some(expected.as_str()));
     assert!(actions.is_empty());
     assert!(app.state.session.messages().is_empty());
@@ -337,55 +337,6 @@ fn auto_footer_returns_to_ask_and_remembers_it(subagent: bool) {
         hit.target,
         StatusBarHitTarget::Auto | StatusBarHitTarget::Yolo
     )));
-}
-
-/// Both halves of the manager's own readiness have to hold: a sandbox that is
-/// merely running, with no authenticated connection to this runtime, is not one
-/// the footer may call attached.
-#[test_case(false, false ; "no_sandbox_binding")]
-#[test_case(true,  false ; "sandbox_running_but_not_connected")]
-#[test_case(true,  true  ; "attached")]
-fn the_footer_names_a_sandbox_only_once_it_is_attached(bound: bool, connected: bool) {
-    let mut app = if bound {
-        sandboxed_app(connected)
-    } else {
-        test_app()
-    };
-
-    let _ = rendered(&mut app);
-
-    assert_eq!(
-        app.status_hits
-            .iter()
-            .any(|hit| hit.target == StatusBarHitTarget::Sandbox),
-        bound && connected
-    );
-    assert_eq!(footer_sandbox(&app).is_some(), bound && connected);
-}
-
-/// The chip opens what `/sandbox` opens, so there is one way into the manager
-/// and the keyboard reaches it without the footer claiming a global key.
-#[test]
-fn clicking_the_sandbox_chip_opens_the_manager() {
-    let mut app = sandboxed_app(true);
-
-    assert!(click_status(&mut app, StatusBarHitTarget::Sandbox).is_empty());
-
-    assert!(app.sandbox_manager.is_open());
-    assert_eq!(app.status_hover, None);
-}
-
-/// The pointer passing over a control says where it is, never what to do, so a
-/// move hovers the chip and leaves the manager shut.
-#[test]
-fn moving_over_the_sandbox_chip_hovers_without_opening_the_manager() {
-    let mut app = sandboxed_app(true);
-    let hit = status_hit(&mut app, StatusBarHitTarget::Sandbox);
-
-    app.update(mouse_event(MouseEventKind::Moved, hit.area.x, hit.area.y));
-
-    assert_eq!(app.status_hover, Some(StatusBarHitTarget::Sandbox));
-    assert!(!app.sandbox_manager.is_open());
 }
 
 /// The footer draws no price until a turn has been billed, and no price means

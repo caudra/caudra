@@ -8,11 +8,7 @@ use crate::agent::shared_queue::{self, QueueReceiver};
 
 use crate::agent::tools_preview_source;
 
-use crate::app::permission_editor::tests::workbench_workspace;
-
 use crate::app::questions::NOTE_DRAFT_SEPARATOR;
-
-use crate::app::sandbox::attached_sandbox_instance;
 
 use crate::app::tasks::{MAIN_TASK_ID, TaskStatus};
 
@@ -66,12 +62,6 @@ use crate::components::queue_panel::{QueueAction, QueueHit, QueueHitTarget};
 
 use crate::components::rewind_picker::RewindEntry;
 
-#[cfg(unix)]
-use crate::components::sandbox_manager::SandboxAction;
-
-#[cfg(unix)]
-use crate::components::sandbox_manager::tests::fixture as sandbox_manager_fixture;
-
 use crate::components::side_transcript::SideTranscript;
 
 use crate::components::status_bar::StatusBarHitTarget;
@@ -90,8 +80,6 @@ use crate::components::{
 };
 
 use crate::repaint::expect::{OWED, QUIET};
-
-use crate::sandbox::NETWORK_PENDING;
 
 use crate::selection::{SelectableZone, SelectionState, SelectionZone};
 
@@ -118,7 +106,7 @@ use caudra_agent::context::{
 
 use caudra_agent::decisions::Decisions;
 
-use caudra_agent::headless::{InteractiveRun, Submitting};
+use caudra_agent::headless::InteractiveRun;
 
 use caudra_agent::mcp::config::{McpConfigSource, McpReviewSummary};
 
@@ -140,7 +128,7 @@ use caudra_agent::session::changes::NO_CHANGE_RECORDS;
 use caudra_agent::session::control::{
     AsideAdmission, AsidePrompt, AsideRequest, ClientState, ControlCapabilities, ControlReply,
     Controller, EMPTY_PROMPT_ERR, QueueControl, RunController, SessionCommand, SessionController,
-    SessionRequest, TaskSwitched, TransitionReceipt,
+    SessionRequest, TaskSwitched,
 };
 
 use caudra_agent::session::scheduler::WakeSuppression;
@@ -181,11 +169,9 @@ use caudra_agent::{
 
 use caudra_config::decisions::{DecisionEndpoint, DecisionProtocol, DecisionsConfig};
 
-use caudra_config::sandbox::SandboxName;
-
 use caudra_config::{
     Effect, FeatureFlags, InboundPolicy, PermissionReviewCandidate, PermissionReviewKind,
-    PermissionRule, PermissionSource, PermissionsConfig, SkillPacks, ToolKey, UiConfig,
+    PermissionRule, PermissionSource, PermissionsConfig, ToolKey, UiConfig,
 };
 
 use caudra_lua::test_support::{HintWriterHandle, hint_writer_pair};
@@ -210,9 +196,7 @@ use caudra_storage::changelog;
 
 use caudra_storage::goal_log::GoalEvaluationOutcome;
 
-use caudra_storage::id::{ControllerId, ItemId, MessageId, SandboxId};
-
-use caudra_storage::local_documents::LocalDocumentStore;
+use caudra_storage::id::{ControllerId, ItemId, MessageId};
 
 use caudra_storage::permission_patterns::{
     ArgumentRole, PATTERN_SCHEMA_VERSION, PatternContext, PatternDefinition, PatternToken,
@@ -243,15 +227,7 @@ use caudra_storage::version::UpdateChannel;
 
 use caudra_storage::view::ViewMode;
 
-use caudra_storage::workspace_binding::StoredWorkspaceBinding;
-
 use caudra_workbench::keys as workbench_keys;
-
-use caudra_workspace::{
-    CollectionRevision, LocalDocumentRef, OperationId, PlanRef, ProjectAsset, ProjectAssetContent,
-    ProjectAssetManifest, SessionWorkspaceBinding, WorkspaceAssetService, WorkspaceCapabilities,
-    WorkspaceCursor, WorkspaceError, WorkspaceHandle, WorkspaceServices, WorkspaceSession,
-};
 
 use crossterm::event::{
     KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers, ModifierKeyCode, MouseButton,
@@ -384,8 +360,6 @@ const HANDOFF_PLAN_CONTENT: &str = "# Captured plan\n\nImplement without reading
 
 const HANDOFF_PLAN_CHANGED: &str = "# A later plan revision";
 
-const COMMITTED_PLAN_REF: &str = "plan-committed";
-
 const PEER_CONTROL_PROMPT: &str = "Keep the peer controls across a reload.";
 
 const PEER_HANDLE: &str = "release-agent";
@@ -467,8 +441,6 @@ const COMMIT_UNIX_SECONDS: i64 = 1_700_003_600;
 const COMMIT_POPUP_CLOSED: &str = "typing # over a loaded log must open the popup";
 
 const COMMIT_POPUP_LINGERED: &str = "choosing a commit must close the popup";
-
-const COMMIT_READ_LOCALLY: &str = "a remote log must be read through the workbench";
 
 const OTHER_PROVIDER: &str = "openrouter";
 
@@ -618,7 +590,6 @@ fn build_app_with_lua(
         caudra_lua::EventHandle::disconnected_for_test(),
         Arc::new(caudra_config::ModelPolicy::default()),
         Arc::new(caudra_agent::prompt::profile::PromptProfileCatalog::default()),
-        None,
         FeatureFlags::all(),
     )
 }
@@ -1275,7 +1246,6 @@ pub(crate) fn finish_subagent(app: &mut App, id: &str, is_error: bool) {
         annotation: None,
         written_path: None,
         written_paths: Vec::new(),
-        remote_written_paths: false,
         output_ref: None,
         output_limits: None,
         model_suffix: None,
@@ -1377,23 +1347,8 @@ fn linked_app() -> App {
     app
 }
 
-pub(crate) fn remote_binding(sandbox: bool) -> StoredWorkspaceBinding {
-    let workspace = remote_workspace_session();
-    let binding = StoredWorkspaceBinding::new_with_cursor(
-        workspace.binding().clone(),
-        workspace.cursor().clone(),
-        None,
-    )
-    .unwrap();
-    if sandbox {
-        binding.with_sandbox_record(SandboxId::generate()).unwrap()
-    } else {
-        binding
-    }
-}
-
 fn with_custom_command(app: &mut App, name: &str, content: &str) {
-    app.set_custom_commands(Arc::from([CustomCommand {
+    app.reload_commands(Arc::from([CustomCommand {
         name: name.to_string(),
         description: String::new(),
         content: content.to_string(),
@@ -1875,7 +1830,6 @@ fn todo_done(id: &str, output: ToolOutput, is_error: bool) -> AgentEvent {
         annotation: None,
         written_path: None,
         written_paths: Vec::new(),
-        remote_written_paths: false,
         output_ref: None,
         output_limits: None,
         model_suffix: None,
@@ -1951,30 +1905,6 @@ fn bypassing_app() -> App {
     let app = test_app();
     app.permissions.set_session_mode(Some(PermissionMode::Yolo));
     app
-}
-
-/// A session bound to a sandbox, `connected` saying whether this runtime's own
-/// authenticated connection is up. Both halves are the ones the sandbox manager
-/// reads, so the footer cannot call a session attached on weaker evidence.
-fn sandboxed_app(connected: bool) -> App {
-    let mut app = test_app();
-    let workspace = remote_workspace_session();
-    let binding = StoredWorkspaceBinding::new_with_cursor(
-        workspace.binding().clone(),
-        workspace.cursor().clone(),
-        None,
-    )
-    .unwrap()
-    .with_sandbox_record(SandboxId::generate())
-    .unwrap();
-    app.state.session = Arc::new(AppSession::new_with_workspace("test", ".", binding));
-    app.workspace_session = Some(workspace);
-    app.sandbox_live.readiness = Some(Arc::new(move || connected));
-    app
-}
-
-fn footer_sandbox(app: &App) -> Option<&str> {
-    attached_sandbox_instance(&app.state.session, &app.sandbox_live)
 }
 
 /// A task whose subagent resolved a level and a fast flag of its own, neither
@@ -2143,68 +2073,6 @@ fn pending_app() -> (TempDir, StateDir, Arc<SessionWriter>, App) {
 
 fn saved_sessions(app: &App, dir: &StateDir) -> usize {
     AppSession::list(&app.state.session.cwd, dir).unwrap().len()
-}
-
-pub(crate) fn remote_workspace_session() -> caudra_workspace::WorkspaceSession {
-    let authority = caudra_workspace::AuthorityIdentity::new(
-        caudra_workspace::SourceTrustAnchor::new("test-source").unwrap(),
-        "authority",
-        "workspace",
-        "generation",
-        "namespace",
-    )
-    .unwrap();
-    let binding = caudra_workspace::SessionWorkspaceBinding::new(
-        caudra_workspace::SessionBindingId::new("tab").unwrap(),
-        authority.clone(),
-        caudra_workspace::AuthenticatedPrincipalId::new(authority.clone(), "principal").unwrap(),
-        caudra_workspace::ProjectIdentity::new(
-            authority.clone(),
-            caudra_workspace::ProjectKey::new("project").unwrap(),
-        ),
-    )
-    .unwrap();
-    let cursor = caudra_workspace::WorkspaceCursor::new(
-        &binding,
-        caudra_workspace::ResourceScope::root(caudra_workspace::ResourceId::new("root").unwrap()),
-        1,
-        caudra_workspace::CwdHandle::new("remote-cwd").unwrap(),
-    );
-    let handle = caudra_workspace::WorkspaceHandle::new(
-        authority,
-        caudra_workspace::WorkspaceCapabilities::default(),
-        caudra_workspace::WorkspaceServices::default(),
-    )
-    .unwrap();
-    caudra_workspace::WorkspaceSession::new(handle, binding, cursor).unwrap()
-}
-
-pub(crate) struct EmptyRemoteAssets;
-
-#[async_trait::async_trait]
-impl WorkspaceAssetService for EmptyRemoteAssets {
-    async fn discover(
-        &self,
-        _: &SessionWorkspaceBinding,
-        _: &WorkspaceCursor,
-    ) -> Result<ProjectAssetManifest, WorkspaceError> {
-        Ok(ProjectAssetManifest {
-            version: OperationId::new("project-assets.v2").unwrap(),
-            revision: CollectionRevision::new("empty").unwrap(),
-            assets: Vec::new(),
-            unreadable: Vec::new(),
-        })
-    }
-
-    async fn read(
-        &self,
-        _: &SessionWorkspaceBinding,
-        _: &WorkspaceCursor,
-        _: &ProjectAsset,
-        _: u32,
-    ) -> Result<ProjectAssetContent, WorkspaceError> {
-        Err(WorkspaceError::Unavailable)
-    }
 }
 
 fn build_rewind_app() -> App {
@@ -3198,33 +3066,6 @@ fn streaming_app_with_history() -> App {
     app
 }
 
-/// A workspace-bound app whose plan lives in the document store and is ready.
-fn remote_plan_app() -> App {
-    let mut app = test_app();
-    let workspace = workbench_workspace();
-    let store = Arc::new(LocalDocumentStore::remote(
-        app.storage.clone(),
-        workspace.binding(),
-    ));
-    let session = app.state.session.id.to_string();
-    let reference = store.create_plan(store.project_key(), &session).unwrap();
-    store
-        .write(
-            store.project_key(),
-            Some(&session),
-            &LocalDocumentRef::Plan(reference.clone()),
-            HANDOFF_PLAN_CONTENT,
-        )
-        .unwrap();
-    app.workspace_session = Some(workspace);
-    app.local_documents = Some(store);
-    app.state.mode = Mode::Plan;
-    app.state.applied_mode = Mode::Plan;
-    app.state.plan = PlanState::RemoteDrafting(reference);
-    app.transition_plan(PlanTrigger::WriteDone);
-    app
-}
-
 pub(crate) fn plan_app() -> App {
     let mut app = test_app();
     app.status = Status::Streaming;
@@ -3244,7 +3085,6 @@ pub(crate) fn plan_app() -> App {
         annotation: None,
         written_path: Some("test-plan.md".into()),
         written_paths: Vec::new(),
-        remote_written_paths: false,
         output_ref: None,
         output_limits: None,
         model_suffix: None,

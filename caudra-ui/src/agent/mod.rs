@@ -28,12 +28,11 @@ use caudra_agent::session::control::{
     AutomationControl, AutomationFuture, ControlError, ControlReply, Controller, ControllerHold,
     HoldChange, HostForking, HostImplementing, PlanImplementation, QueueControl, QueueRequest,
     RunControl, SessionCommand, SessionControl, SessionModel, Transition, TransitionReceipt,
-    UnsupportedControl, WorkspaceRebindTarget,
+    UnsupportedControl,
 };
 use caudra_agent::session::peer_steward::{PeerHold, PeerSlot};
 use caudra_agent::session::scheduler::DeliveryReport;
 use caudra_agent::session::session_queue::SessionQueue;
-pub(crate) use caudra_agent::session::sidecars::task_context;
 use caudra_agent::session::transition::{BoundarySwap, Swap, TransitionHold};
 use caudra_agent::session::{
     BacklogLimits, ClientAutomations, EnvelopeSender, NativeSubscription, RunCancels,
@@ -944,18 +943,10 @@ impl AgentHandles {
     }
 
     pub(crate) fn apply_to_app(&self, app: &mut App) {
-        let sandbox = app
-            .state
-            .session
-            .workspace_binding()
-            .and_then(|binding| binding.sandbox_record());
-        let gate = app.sandbox_live.network_gate.clone();
         let stop_latch = Arc::clone(&self.shares.stop_latch);
-        self.queue.sender().set_dispatch_guard(Arc::new(move || {
-            !crate::sandbox::transfer::active()
-                && stop_latch.refusal().is_none()
-                && sandbox.is_none_or(|id| gate.lock().is_ok_and(|gate| gate.blocker(id).is_none()))
-        }));
+        self.queue
+            .sender()
+            .set_dispatch_guard(Arc::new(move || stop_latch.refusal().is_none()));
         let state = self.events.snapshot().state;
         app.session_selection = state.selection;
         app.runtime_wakes = state.wakes;
@@ -1191,17 +1182,7 @@ impl AgentHandles {
         Ok(receipt)
     }
 
-    /// Has the session's runtime move it to `target`, reserving its work and recording the
-    /// move itself. The boundary the move opens comes on the receiver.
-    pub(crate) fn request_rebind(
-        &self,
-        target: WorkspaceRebindTarget,
-        app: &App,
-    ) -> Result<flume::Receiver<Result<TransitionReceipt, ControlError>>, ControlError> {
-        self.request_transition(Transition::Rebind(Box::new(target)), app)
-    }
-
-    fn request_transition(
+    pub(crate) fn request_transition(
         &self,
         transition: Transition,
         app: &App,
@@ -1457,7 +1438,6 @@ mod tests {
     use caudra_storage::sessions::{
         PermissionMode, SessionLease, SessionMeta, StoredQueuedPrompt, hold_lease_catalog,
     };
-    use caudra_workspace::PlanRef;
     use futures_lite::future;
     use serde_json::Value;
     use smol::Timer;
@@ -1495,7 +1475,6 @@ mod tests {
     const RESTORED_TEXT: &str = "restored-queued-message";
     const RESUMED_HISTORY_TEXT: &str = "resumed-conversation";
     const PLAN_PATH: &str = ".caudra/plans/runtime-mode.md";
-    const PLAN_REF: &str = "plan-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const COMMITTED_MODEL: &str = "committed-model";
     const SELECTED_MODEL: &str = "pending-model";
     const ROUTE_REQUEST_MISSING: &str = "runtime did not request the expected model route";
@@ -2817,7 +2796,6 @@ mod tests {
     #[test_case(AgentMode::Build; "build")]
     #[test_case(AgentMode::ReadOnly; "read_only")]
     #[test_case(AgentMode::Plan(PLAN_PATH.into()); "local_plan")]
-    #[test_case(AgentMode::RemotePlan(PlanRef::new(PLAN_REF).unwrap()); "remote_plan")]
     fn respawn_keeps_execution_mode_and_route(mode: AgentMode) {
         let (mut app, tab) = stub_tab();
         let mut handles = tab.open_app(&app, opening_config(FeatureFlags::NONE));

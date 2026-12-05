@@ -7,15 +7,13 @@ use caudra_config::{ModelPolicy, SnapshotsConfig};
 use caudra_providers::Timeouts;
 use caudra_providers::model::Model;
 use caudra_storage::id::ControllerId;
-use caudra_storage::local_documents::LocalDocumentStore;
 use caudra_storage::sessions::{PermissionMode, StoredMode};
-use caudra_workspace::WorkspaceSession;
 
 #[cfg(test)]
 use super::ForwardHold;
 #[cfg(debug_assertions)]
 use super::PickHold;
-use super::{Adoption, AdoptionPolicy, Broadcast, RemoteEnvironment, RunStarts, SubmissionRefusal};
+use super::{Adoption, AdoptionPolicy, Broadcast, RunStarts, SubmissionRefusal};
 use crate::agent::change_recording::RecorderSlot;
 use crate::autopilot::AutopilotHandle;
 use crate::decisions::Decisions;
@@ -59,13 +57,6 @@ pub struct HeadlessParams {
     pub model_policy: Arc<ModelPolicy>,
     pub plugin_rules: Arc<PluginRuleStore>,
     pub goal: GoalHandle,
-    pub remote_environment: Option<RemoteEnvironment>,
-    pub workspace_session: Option<WorkspaceSession>,
-    pub remote_project_context: Option<Arc<crate::remote_project_context::RemoteProjectContext>>,
-    /// The directory Caudra itself runs in. Set only in a sandbox session,
-    /// where `{cwd}` names a path inside the VM and this one does not.
-    pub host_cwd: Option<PathBuf>,
-    pub local_documents: Option<Arc<LocalDocumentStore>>,
     /// The run's autopilot, which answers the prompts no one is present for.
     pub autopilot: Option<AutopilotHandle>,
     /// What the run messages other sessions through, while it does.
@@ -149,8 +140,8 @@ pub struct TabRuntime {
     /// The client that observes what the session's automations see itself, and says when a
     /// `next` delivery may take a turn.
     pub client_automations: Option<Arc<ClientAutomations>>,
-    /// Why the front end refuses what a person submits now, such as a network change its
-    /// sandbox is making, or a goal while a choice waits on a person.
+    /// Why the front end refuses what a person submits now, such as a goal while a choice
+    /// waits on a person.
     pub submission_refusal: Option<SubmissionRefusal>,
     /// Where the session tells the front end that another controller queued a person's
     /// prompt, and which one, so the front end names it and lifts the hold a cancel left on

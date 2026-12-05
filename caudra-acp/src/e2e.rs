@@ -11,7 +11,6 @@ use std::io::{self, BufRead, BufReader, PipeReader, PipeWriter, Write};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -38,7 +37,6 @@ use caudra_providers::{
 };
 use caudra_storage::StateDir;
 use caudra_storage::sessions::SessionLease;
-use caudra_storage::workspace_binding::StoredWorkspaceBinding;
 use color_eyre::Result as ServeResult;
 use flume::{Receiver, RecvTimeoutError, Sender};
 use serde_json::{Value, json};
@@ -532,7 +530,7 @@ fn runtime_for(models: &Models, cwd: &Path) -> Result<AcpRuntime, String> {
 
 fn params(spec: &str, models: &Models) -> AcpParams {
     let models = Arc::clone(models);
-    let resolver: AcpRuntimeResolver = Arc::new(move |cwd, _| runtime_for(&models, &cwd));
+    let resolver: AcpRuntimeResolver = Arc::new(move |cwd| runtime_for(&models, &cwd));
     AcpParams {
         model: Model::from_spec(spec).unwrap(),
         timeouts: Timeouts::default(),
@@ -555,8 +553,8 @@ fn params(spec: &str, models: &Models) -> AcpParams {
 /// `params` whose sessions can also delegate to subagents.
 fn delegating(mut params: AcpParams) -> AcpParams {
     let resolve = Arc::clone(&params.runtime_resolver);
-    params.runtime_resolver = Arc::new(move |cwd, stored| {
-        let runtime = resolve(cwd, stored)?;
+    params.runtime_resolver = Arc::new(move |cwd| {
+        let runtime = resolve(cwd)?;
         runtime
             .registry
             .register_audited(
@@ -573,8 +571,8 @@ fn delegating(mut params: AcpParams) -> AcpParams {
 /// `params` whose sessions read the files in their directory.
 fn reading_files(mut params: AcpParams) -> AcpParams {
     let resolve = Arc::clone(&params.runtime_resolver);
-    params.runtime_resolver = Arc::new(move |cwd, stored| {
-        let runtime = resolve(cwd.clone(), stored)?;
+    params.runtime_resolver = Arc::new(move |cwd| {
+        let runtime = resolve(cwd.clone())?;
         register_text_read(&runtime.registry, &cwd);
         Ok(runtime)
     });
@@ -595,8 +593,8 @@ impl SessionHooks for HeardHooks {
 fn hooked(mut params: AcpParams, hooks: &Arc<HeardHooks>) -> AcpParams {
     let resolve = Arc::clone(&params.runtime_resolver);
     let hooks = Arc::clone(hooks);
-    params.runtime_resolver = Arc::new(move |cwd, stored| {
-        let mut runtime = resolve(cwd, stored)?;
+    params.runtime_resolver = Arc::new(move |cwd| {
+        let mut runtime = resolve(cwd)?;
         runtime.session_hooks = Some(Arc::clone(&hooks) as Arc<dyn SessionHooks>);
         Ok(runtime)
     });
@@ -606,8 +604,8 @@ fn hooked(mut params: AcpParams, hooks: &Arc<HeardHooks>) -> AcpParams {
 /// `params` whose sessions can view images.
 fn viewing_images(mut params: AcpParams) -> AcpParams {
     let resolve = Arc::clone(&params.runtime_resolver);
-    params.runtime_resolver = Arc::new(move |cwd, stored| {
-        let runtime = resolve(cwd, stored)?;
+    params.runtime_resolver = Arc::new(move |cwd| {
+        let runtime = resolve(cwd)?;
         runtime
             .registry
             .register_audited(
@@ -665,8 +663,8 @@ impl Tool for WritingMock {
 /// `params` whose sessions can write files through [`WritingMock`].
 fn writing_files(mut params: AcpParams) -> AcpParams {
     let resolve = Arc::clone(&params.runtime_resolver);
-    params.runtime_resolver = Arc::new(move |cwd, stored| {
-        let runtime = resolve(cwd, stored)?;
+    params.runtime_resolver = Arc::new(move |cwd| {
+        let runtime = resolve(cwd)?;
         runtime
             .registry
             .register_audited(
@@ -683,24 +681,9 @@ fn writing_files(mut params: AcpParams) -> AcpParams {
 /// `params` whose sessions are named after the prompt that opens them.
 fn titling(mut params: AcpParams) -> AcpParams {
     let resolve = Arc::clone(&params.runtime_resolver);
-    params.runtime_resolver = Arc::new(move |cwd, stored| {
-        let mut runtime = resolve(cwd, stored)?;
+    params.runtime_resolver = Arc::new(move |cwd| {
+        let mut runtime = resolve(cwd)?;
         runtime.config.generate_titles = true;
-        Ok(runtime)
-    });
-    params
-}
-
-/// `params` whose every resolved runtime is on a workspace of its own, so a
-/// stored session's binding tells which resolution it came from.
-fn bound_apart(mut params: AcpParams) -> AcpParams {
-    let resolve = Arc::clone(&params.runtime_resolver);
-    let resolutions = AtomicUsize::new(0);
-    params.runtime_resolver = Arc::new(move |cwd, stored| {
-        let mut runtime = resolve(cwd.clone(), stored)?;
-        let nth = resolutions.fetch_add(1, Ordering::SeqCst);
-        let workspace = format!("{}#{nth}", cwd.display());
-        runtime.workspace_binding = Some(StoredWorkspaceBinding::local_from_cwd(&workspace));
         Ok(runtime)
     });
     params
@@ -709,8 +692,8 @@ fn bound_apart(mut params: AcpParams) -> AcpParams {
 /// `params` whose sessions resume what a stop cut off as `setting` says.
 fn resuming_interrupted(setting: ResumeInterrupted, mut params: AcpParams) -> AcpParams {
     let resolve = Arc::clone(&params.runtime_resolver);
-    params.runtime_resolver = Arc::new(move |cwd, stored| {
-        let mut runtime = resolve(cwd, stored)?;
+    params.runtime_resolver = Arc::new(move |cwd| {
+        let mut runtime = resolve(cwd)?;
         runtime.config.resume_interrupted = setting;
         Ok(runtime)
     });
@@ -797,12 +780,12 @@ impl HeldStart {
         let (release, released) = flume::bounded::<()>(1);
         let (stopped_tx, stopped) = flume::unbounded();
         let resolve = Arc::clone(&params.runtime_resolver);
-        params.runtime_resolver = Arc::new(move |cwd, stored| {
+        params.runtime_resolver = Arc::new(move |cwd| {
             let _ = entered_tx.send(());
             let _ = released.recv();
             Ok(AcpRuntime {
                 guard: Some(Box::new(StopsInto(stopped_tx.clone()))),
-                ..resolve(cwd, stored)?
+                ..resolve(cwd)?
             })
         });
         Self {
@@ -846,10 +829,10 @@ fn stopping_slowly(mut params: AcpParams, ending: Ending) -> (AcpParams, SlowSto
     let (release, released) = flume::bounded(1);
     let (heard, stopped) = flume::unbounded();
     let resolve = Arc::clone(&params.runtime_resolver);
-    params.runtime_resolver = Arc::new(move |cwd, stored| {
+    params.runtime_resolver = Arc::new(move |cwd| {
         Ok(AcpRuntime {
             guard: Some(Box::new(StopsOnceReleased(released.clone(), ending))),
-            ..resolve(cwd, stored)?
+            ..resolve(cwd)?
         })
     });
     params.stopped = Some(heard);
@@ -1416,10 +1399,10 @@ mod tests {
         Client, Ending, FAKE_API_KEY, FRAME_TIMEOUT, HeardHooks, HeldStart, Host, INPUT_TOKENS,
         Models, OUTPUT_TOKENS, PROTOCOL_VERSION, REQUEST_PERMISSION, Reply, SESSION_ID_FIELD,
         SESSION_TITLE, SESSION_UPDATE, SUBAGENT_PROMPT, Script, SlowStops, StopsReadingAt,
-        bound_apart, delegated, delegating, hooked, is_response, isolated, isolated_with,
-        lease_is_free, methods, option_of_kind, orca_initialize, params, parse, prompt_params,
-        reading_files, resuming_interrupted, script_for, stopping_slowly, titling, update_kind,
-        updates, viewing_images, writing_files,
+        delegated, delegating, hooked, is_response, isolated, isolated_with, lease_is_free,
+        methods, option_of_kind, orca_initialize, params, parse, prompt_params, reading_files,
+        resuming_interrupted, script_for, stopping_slowly, titling, update_kind, updates,
+        viewing_images, writing_files,
     };
     use crate::asks::CLIENT_PLAN_CHOICE;
     use crate::btw::{BTW_ASK, BTW_CANCEL, BTW_ENDED, BTW_STARTED, BTW_UPDATE, STILL_ANSWERING};
@@ -2231,7 +2214,7 @@ mod tests {
     #[test_case(false ; "stored")]
     fn a_fork_in_its_sources_directory_keeps_its_workspace(running: bool) {
         isolated(|| {
-            let mut client = Client::serving(|models| bound_apart(params(SELECTED_SPEC, models)));
+            let mut client = Client::serving(|models| params(SELECTED_SPEC, models));
             client.initialize();
             let (cwd, script) = client.project(PROJECT);
             let sid = fork_source(&mut client, &cwd, &script, running);
@@ -2251,7 +2234,7 @@ mod tests {
     #[test_case(false ; "stored")]
     fn a_fork_elsewhere_is_stored_and_reopened_there(running: bool) {
         isolated(|| {
-            let mut client = Client::serving(|models| bound_apart(params(SELECTED_SPEC, models)));
+            let mut client = Client::serving(|models| params(SELECTED_SPEC, models));
             client.initialize();
             let (cwd, script) = client.project(PROJECT);
             let (elsewhere, _) = client.project(OTHER_PROJECT);
@@ -6508,10 +6491,10 @@ mod tests {
         let _script = script_for(&models, cwd.path());
         let mut params = params(SELECTED_SPEC, &models);
         let resolve = Arc::clone(&params.runtime_resolver);
-        params.runtime_resolver = Arc::new(move |cwd, stored| {
+        params.runtime_resolver = Arc::new(move |cwd| {
             Ok(AcpRuntime {
                 guard: Some(guard()),
-                ..resolve(cwd, stored)?
+                ..resolve(cwd)?
             })
         });
         params.start_steps = Some(Arc::new(move |_, reached| {

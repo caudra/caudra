@@ -5,7 +5,6 @@
 //! capped and the match is a scan of short strings. Anything larger than the
 //! cap is a repository the tree is the better way through anyway.
 
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -14,7 +13,6 @@ use caudra_files::quick_open::MAX_MATCHES;
 use caudra_files::quick_open::{PathMatcher, walk};
 
 use crate::editor::text_field::{FieldKind, TextField};
-use crate::fs::backend::{ResourceEntry, WorkbenchPath};
 
 pub struct QuickOpen {
     open: bool,
@@ -28,7 +26,6 @@ pub struct QuickOpen {
     selected: usize,
     scroll: usize,
     matcher: PathMatcher,
-    remote: HashMap<String, ResourceEntry>,
 }
 
 impl Default for QuickOpen {
@@ -42,7 +39,6 @@ impl Default for QuickOpen {
             selected: 0,
             scroll: 0,
             matcher: PathMatcher::default(),
-            remote: HashMap::new(),
         }
     }
 }
@@ -56,7 +52,6 @@ impl QuickOpen {
     /// palette costs a match rather than a full crawl of the tree. What makes
     /// the list stale is [`QuickOpen::invalidate`].
     pub fn open(&mut self, root: &Path, show_hidden: bool) {
-        self.remote.clear();
         let started = Instant::now();
         let walked = self.files.is_empty();
         if walked {
@@ -74,23 +69,6 @@ impl QuickOpen {
             files = self.files.len(),
             "workbench palette opened"
         );
-    }
-
-    pub fn open_remote(&mut self, entries: Vec<ResourceEntry>) {
-        self.open = true;
-        self.query.clear();
-        self.files.clear();
-        self.remote.clear();
-        for entry in entries {
-            if entry.kind != caudra_workspace::ResourceKind::File {
-                continue;
-            }
-            let path = entry.path.display();
-            self.files.push(path.clone());
-            self.remote.insert(path, entry);
-        }
-        self.files.sort();
-        self.rescan();
     }
 
     pub fn close(&mut self) {
@@ -136,31 +114,6 @@ impl QuickOpen {
     pub fn selected(&self, root: &Path) -> Option<PathBuf> {
         let index = *self.matches.get(self.selected)?;
         Some(root.join(&self.files[index]))
-    }
-
-    pub fn selected_remote(&self) -> Option<ResourceEntry> {
-        let index = *self.matches.get(self.selected)?;
-        self.remote.get(&self.files[index]).cloned()
-    }
-
-    pub fn update_remote_entries(&mut self, entries: &[ResourceEntry], removed: &[WorkbenchPath]) {
-        if !self.open {
-            return;
-        }
-        for path in removed {
-            self.remote.remove(&path.display());
-        }
-        for entry in entries {
-            let path = entry.path.display();
-            if entry.kind == caudra_workspace::ResourceKind::File {
-                self.remote.insert(path, entry.clone());
-            } else {
-                self.remote.remove(&path);
-            }
-        }
-        self.files = self.remote.keys().cloned().collect();
-        self.files.sort();
-        self.rescan();
     }
 
     pub fn move_selection(&mut self, delta: isize) {

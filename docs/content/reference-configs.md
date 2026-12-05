@@ -24,17 +24,15 @@ description: "Every TOML config file in full, with each key commented out and de
 # caudra.toml holds the settings only you write. Other files hold what Caudra
 # writes itself, or what needs rules of its own: permissions.toml (permission
 # rules for tools and MCP servers), mcp.toml (MCP servers), providers.toml
-# (model providers, their models, and their accounts), workcell.toml (profiles
-# for direct remote Workcell connections), sandboxes.toml (managed sandbox
-# providers, networks, transfers, and profiles), init.lua (Lua code that sets
-# up plugins), .env (environment variables, such as API keys, for any the
+# (model providers, their models, and their accounts), init.lua (Lua code that
+# sets up plugins), .env (environment variables, such as API keys, for any the
 # environment does not set), commands/ (custom slash commands, one Markdown
 # file each). `caudra config files` shows where each one lives, and
 # `caudra config example FILE` prints the reference of a TOML file.
 #
 # Full reference: https://caudra.ai/docs/configuration/
 
-version = 9
+version = 11
 
 # Start every session with YOLO mode, which skips permission prompts while deny
 # rules still apply. Global config only.
@@ -61,14 +59,6 @@ version = 9
 # Experimental features stay off until you turn them on, and each switch is
 # independent. Only the global caudra.toml may hold this table. Caudra reads it
 # once at startup, so a change needs a restart.
-
-# Turn on managed sandboxes.
-# Type: bool.
-# sandboxes = false
-
-# Turn on direct remote Workcell connections.
-# Type: bool.
-# remote_workcell = false
 
 # Turn on Lua plugins and init.lua.
 # Type: bool.
@@ -900,28 +890,28 @@ version = 9
 # Each tool call that changes files leaves a change record, which file revert
 # undoes. A record over a limit is refused and its call runs unrecorded.
 
-# Record each tool call's file changes so file revert can undo them, locally
-# and remotely. `false` turns recording and file revert off and keeps records
-# already made. `--no-snapshots` overrides this for one run.
+# Record each tool call's file changes so file revert can undo them. `false`
+# turns recording and file revert off and keeps records already made.
+# `--no-snapshots` overrides this for one run.
 # Type: bool.
 # enabled = true
 
 # Most file data one change record may cover, and the size each workspace's
 # change store is trimmed to. A record over it is refused and its call runs
-# unrecorded. Values above the store's limit are lowered to it, and locally
-# that limit is the default.
+# unrecorded. Values above the store's limit are lowered to it, and that limit
+# is the default.
 # Type: u64, at least 1.
 # max_bytes_mb = 512
 
 # Most files one change record may cover, counted after ignore rules. A record
 # over it is refused and its call runs unrecorded. Values above the store's
-# limit are lowered to it, and locally that limit is the default.
+# limit are lowered to it, and that limit is the default.
 # Type: u64, at least 1.
 # max_files = 50000
 
 # Largest file a change record stores. A larger file is left unrecorded, and a
 # file revert across a call that changed it stops with a conflict. Values above
-# the store's limit are lowered to it, and locally that limit is the default.
+# the store's limit are lowered to it, and that limit is the default.
 # Type: u64, at least 1.
 # max_file_bytes_mb = 100
 
@@ -1073,14 +1063,13 @@ version = 9
 # web = true
 
 # What `file_write`, `file_edit` and `file_apply_patch` tell the model about
-# the code they changed, in local sessions: `syntax` reports the syntax errors
-# an edit introduced, and `symbols` also the definitions it added, removed or
-# changed.
+# the code they changed: `syntax` reports the syntax errors an edit introduced,
+# and `symbols` also the definitions it added, removed or changed.
 # Type: string.
 # edit_feedback = "off"
 
-# Give the model the read-only `code_intel` tool in local sessions:
-# diagnostics, definitions, references, hover and symbol search.
+# Give the model the read-only `code_intel` tool: diagnostics, definitions,
+# references, hover and symbol search.
 # Type: bool.
 # tool = false
 
@@ -1270,10 +1259,10 @@ version = 9
 # Type: string.
 # output_pointers = "advise"
 
-# In local sessions, judge the first 64 code-context rows against the task and
-# keep only those judged relevant, best first. Sends the task and each row's
-# symbol name, kind, path, line span, and reference counts, never source text.
-# Modes: off, shadow, enforce.
+# Judge the first 64 code-context rows against the task and keep only those
+# judged relevant, best first. Sends the task and each row's symbol name, kind,
+# path, line span, and reference counts, never source text. Modes: off, shadow,
+# enforce.
 # Type: string.
 # source_code_context = "enforce"
 
@@ -1440,10 +1429,10 @@ version = 9
 # error_retries = 5
 
 [web]
-# How `webfetch` and `websearch` reach the web in local sessions: the private
-# targets `webfetch` may reach besides the public internet, and the User-Agent
-# both send. A redirect may lead to a listed target only from another one. Only
-# the global caudra.toml may hold this table, and a change applies at once.
+# How `webfetch` and `websearch` reach the web: the private targets `webfetch`
+# may reach besides the public internet, and the User-Agent both send. A
+# redirect may lead to a listed target only from another one. Only the global
+# caudra.toml may hold this table, and a change applies at once.
 
 # Exact `HOST:PORT` targets on loopback or private networks that `webfetch` may
 # reach, such as `"localhost:3000"` or `"[fd7a::1]:80"`. The port is required.
@@ -2477,234 +2466,4 @@ version = 3
 # conversation on its provider.
 # Type: string[]. Required.
 # providers = ["anthropic", "openai"]
-```
-
-## workcell.toml
-
-[`workcell.toml`](/docs/remote-workspaces/#configure-a-profile) holds profiles for direct remote Workcell connections. Caudra reads it only when `experimental.remote_workcell` is on. Download this reference as [workcell.example.toml](/docs/workcell.example.toml).
-
-```toml
-# Every workcell.toml setting. Each one is commented out, so this file changes
-# nothing until you edit it. `caudra config example workcell` prints it.
-#
-# Each commented table header starts an example. To use one, copy the header
-# and the lines you need, remove the "#", and put your own names and values in
-# place of the examples. Leave the lines without a "#" as they are. A required
-# key shows a sample value, and any other key shows its default. A value in
-# angle brackets, such as <string>, marks a key with no default to show.
-#
-# The global file is ~/.config/caudra/workcell.toml, or
-# %APPDATA%\caudra\workcell.toml on Windows. There is no project file. It has
-# to be a regular file, not a symlink, that you own and that group and others
-# cannot write, so `chmod 600` suits it. It holds at most 256 KiB.
-#
-# Caudra reads this file only while `remote_workcell` is true under
-# [experimental] in the global caudra.toml.
-#
-# Full reference: https://caudra.ai/docs/remote-workspaces/#configure-a-profile
-
-version = 1
-
-[workcell.profiles]
-# Keep this header, because the file needs it even without profiles.
-
-# [workcell.profiles.dev]
-# Each [workcell.profiles.NAME] table is one profile, which
-# `caudra --workcell-profile NAME` connects to. NAME is 1 to 64 ASCII letters,
-# digits, ".", "-", and "_", and starts with a letter or digit. `endpoint` is
-# at most 2048 bytes, and each expected ID at most 512.
-
-# The Workcell endpoint: HTTPS with any host, or HTTP on a numeric loopback
-# address such as `127.0.0.1`. Caudra refuses `localhost`, user information, a
-# query, and a fragment.
-# Type: string. Required.
-# endpoint = "https://workcell.example/mcp"
-
-# The working directory, relative to the Workcell root, where `.` is the root
-# itself. It cannot start with `/` or hold `..`.
-# Type: string. Required.
-# cwd = "projects/app"
-
-# The saved bearer credential, as `credential:NAME`, which
-# `caudra auth workcell set NAME` creates. A loopback profile needs one too.
-# Type: string. Required.
-# credential_ref = "credential:dev"
-
-# An identity check: the connection fails unless the server reports this ID.
-# Type: string. Default: unset.
-# expected_server_id = <string>
-
-# An identity check: the connection fails unless the workspace reports this ID.
-# Type: string. Default: unset.
-# expected_workspace_id = <string>
-```
-
-## sandboxes.toml
-
-[`sandboxes.toml`](/docs/sandboxes/#configuration-schema) holds managed sandbox providers, networks, transfers, and profiles. Caudra reads it only when `experimental.sandboxes` is on. Download this reference as [sandboxes.example.toml](/docs/sandboxes.example.toml).
-
-```toml
-# Every sandboxes.toml setting. Each one is commented out, so this file changes
-# nothing until you edit it. `caudra config example sandboxes` prints it.
-#
-# Each commented table header starts an example. To use one, copy the header
-# and the lines you need, remove the "#", and put your own names and values in
-# place of the examples. Leave the lines without a "#" as they are. A required
-# key shows a sample value, and any other key shows its default. A value in
-# angle brackets, such as <string>, marks a key with no default to show.
-#
-# The global file is ~/.config/caudra/sandboxes.toml, or
-# %APPDATA%\caudra\sandboxes.toml on Windows. There is no project file. It has
-# to be a regular file with one link, owned by you, that group and others have
-# no access to, so `chmod 600` suits it. The directory that holds it has to be
-# yours, and each directory above that has to be yours or root's. None of them
-# may let group or others write, except a sticky directory that root owns, such
-# as /tmp. No part of the path may be a symlink.
-#
-# The file holds at most 256 records and 1024 KiB, and one record at most 64
-# KiB. A network lists at most 256 domains and CIDRs together, and a transfer
-# at most 128 globs.
-#
-# `/sandbox` saves this file and keeps your comments. Saving creates no VM.
-#
-# Caudra reads this file only while `sandboxes` is true under [experimental] in
-# the global caudra.toml.
-#
-# Full reference: https://caudra.ai/docs/sandboxes/#configuration-schema
-
-version = 1
-
-[sandbox]
-# Keep this header, because the file needs it even without records.
-
-# [sandbox.providers.local]
-# Each [sandbox.providers.NAME] table is one sandbox provider. Every kind of
-# record has names of its own: 1 to 64 ASCII letters, digits, ".", "-", and
-# "_", starting with a letter or digit.
-
-# The provider type. `e2b-libvirt` is the only one.
-# Type: string. Required.
-# kind = "e2b-libvirt"
-
-# The origin of the lifecycle API: HTTPS, or HTTP on a numeric loopback
-# address, with no path, credentials, query, or fragment. Caudra refuses
-# `http://localhost`.
-# Type: string. Required.
-# api_endpoint = "http://127.0.0.1:3000"
-
-# The origin of the sandbox proxy, with the same rules as `api_endpoint`.
-# Type: string. Required.
-# proxy_endpoint = "http://127.0.0.1:49983"
-
-# The lifecycle API key, as `sandbox-api:NAME`, not a Workcell
-# `credential:NAME`. `caudra auth sandbox generate NAME` or
-# `caudra auth sandbox set NAME` saves it.
-# Type: string. Required.
-# credential_ref = "sandbox-api:local"
-
-# [sandbox.networks.default]
-# Each [sandbox.networks.NAME] table is one network policy, which profiles can
-# share.
-
-# `required` enforces the lists below, so empty lists deny all traffic. `off`
-# enforces nothing, and then both lists must be empty and `tls_mode` must stay
-# `sni-only`.
-# Type: string. Required.
-# enforcement = "required"
-
-# `sni-only` or `mitm`.
-# Type: string.
-# tls_mode = "sni-only"
-
-# Domains the sandbox may reach, such as `github.com` or
-# `*.githubusercontent.com`.
-# Type: string[].
-# domains = []
-
-# Address ranges the sandbox may reach, such as `10.0.0.0/8`.
-# Type: string[].
-# cidrs = []
-
-# [sandbox.transfers.default]
-# Each [sandbox.transfers.NAME] table is one file transfer policy, which
-# profiles can share. Protected paths stay protected even with `exclude = []`.
-
-# Leave out the files that `.gitignore` ignores.
-# Type: bool.
-# respect_gitignore = true
-
-# `ask` offers to copy the project into a new sandbox, and `none` skips the
-# offer. Later transfers work either way.
-# Type: string.
-# initial_seed = "ask"
-
-# Only `false` works, because Caudra never deletes files on its own.
-# Type: bool.
-# delete_extraneous = false
-
-# Relative globs of paths never to copy. A list you set replaces the one shown.
-# A glob cannot start with `/` or `!`, or hold `.`, `..`, `\`, or `:`.
-# Type: string[].
-# exclude = ["**/.git/**", "**/.env*", "**/target/**", "**/node_modules/**", "**/.venv/**", "**/.ssh/**", "**/.aws/**", "**/.caudra/**", "**/*.pem", "**/*.key"]
-
-# [sandbox.profiles.dev]
-# Each [sandbox.profiles.NAME] table is one launch profile, which
-# `caudra --sandbox NAME` starts. The file is refused while a record the
-# profile names is missing. The provider checks the template, the resources,
-# and the lease only at launch.
-
-# The name of a [sandbox.providers.NAME] record.
-# Type: string. Required.
-# provider = "local"
-
-# A template ID from the provider catalog. Each launch uses the revision the
-# catalog lists at that time.
-# Type: string. Required.
-# template = "caudra-rust"
-
-# Virtual CPUs.
-# Type: integer, at least 1. Required.
-# cpus = 4
-
-# Memory in MiB.
-# Type: integer, at least 1. Required.
-# memory_mib = 4096
-
-# Virtual disk size in GiB. It reserves no host space.
-# Type: integer, at least 1. Required.
-# disk_gib = 20
-
-# The working directory, relative to the Workcell root, where `.` is the root
-# itself.
-# Type: string. Required.
-# cwd = "."
-
-# The name of a [sandbox.networks.NAME] record.
-# Type: string. Required.
-# network = "default"
-
-# The name of a [sandbox.transfers.NAME] record.
-# Type: string. Required.
-# transfer = "default"
-
-# Keep the disk when the sandbox pauses or its lease ends. Only a persistent
-# sandbox can pause.
-# Type: bool.
-# persistent = true
-
-# Seconds the sandbox may run before its lease ends. `0` never ends, which
-# needs a provider without a lease cap.
-# Type: integer. Required.
-# running_ttl_seconds = 3600
-
-# What happens to the sandbox when Caudra exits. `detach` is the only value.
-# Type: string.
-# on_exit = "detach"
-
-# Guest variables forwarded to shell commands in this sandbox, resolved inside
-# the guest: pass takes names, NAME_* or *, and set takes literal non-secret
-# values. Workcell's own settings, Bash startup names, and proxies are never
-# forwarded.
-# Type: table. Default: pass everything.
-# shell_env = <table>
 ```

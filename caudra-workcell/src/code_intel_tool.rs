@@ -1,5 +1,5 @@
 //! `code_intel`: syntax diagnostics and name-based navigation from the code-intel hub, offered to
-//! local sessions that turn on `[code_intel] tool`.
+//! sessions that turn on `[code_intel] tool`.
 //!
 //! The answers come from tree-sitter syntax and name matching. Each row carries the exactness the
 //! engine gave it, and the text says what the whole answer rests on.

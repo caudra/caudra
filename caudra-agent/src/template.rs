@@ -67,13 +67,8 @@ impl Vars {
     /// These variables with the working directory at `cwd`, and the line that
     /// says which repository a linked worktree there belongs to.
     pub fn at(self, cwd: &Path) -> Self {
-        let checkout = if crate::scratch::tools_run_locally() {
-            checkout_section(cwd)
-        } else {
-            String::new()
-        };
         self.set(CWD_SLOT, cwd.to_string_lossy().into_owned())
-            .set(CHECKOUT_SLOT, checkout)
+            .set(CHECKOUT_SLOT, checkout_section(cwd))
     }
 
     pub fn apply<'a>(&self, s: &'a str) -> Cow<'a, str> {

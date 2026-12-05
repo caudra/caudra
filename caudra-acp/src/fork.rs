@@ -110,7 +110,7 @@ impl Server {
         let parent = state.id();
         let events = self.events.clone();
         let media = MediaStore::new(state.owner.storage());
-        let root = (!state.remote).then(|| state.cwd.clone());
+        let root = state.cwd.clone();
         let parent_mode = state.owner.permissions().mode();
         let policy = self
             .connections
@@ -138,14 +138,7 @@ impl Server {
             }
             smol::spawn(async move {
                 let draft = receipt.draft.as_ref().map(|draft| {
-                    prompt_blocks(
-                        &draft.text,
-                        &[],
-                        &draft.images,
-                        &[],
-                        &media,
-                        root.as_deref(),
-                    )
+                    prompt_blocks(&draft.text, &[], &draft.images, &[], &media, Some(&root))
                 });
                 let offer =
                     json!({"draft": draft, "warning": receipt.warning, "loadRequired": true});

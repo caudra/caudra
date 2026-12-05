@@ -1,39 +1,31 @@
 //! Change records as the Workcell host contract spells them, for the engine
-//! run in process and for a remote host alike.
+//! run in process.
 
 use caudra_workspace::{
-    CleanupPreview, CleanupSummary, HolderPage, HolderSummary, OpenRecord, PendingRevert,
-    RecordHolder, RecordLimits, RecordListing, RecordPage, RecordRequest, RecordScope, RecordState,
-    RecordSummary, RecordTicket, ReleaseSelection, ReleaseSummary, RevertChangeKind,
-    RevertConflict, RevertConflictKind, RevertCounts, RevertDirection, RevertId, RevertPath,
-    RevertPreview, RevertState, RevertStatus, UnrecordedReason, WorkspaceError, WorkspacePath,
+    CleanupPreview, CleanupSummary, HolderPage, HolderSummary, InvalidResponseKind, OpenRecord,
+    PendingRevert, RecordHolder, RecordLimits, RecordListing, RecordPage, RecordRequest,
+    RecordScope, RecordState, RecordSummary, RecordTicket, ReleaseSelection, ReleaseSummary,
+    RevertChangeKind, RevertConflict, RevertConflictKind, RevertCounts, RevertDirection, RevertId,
+    RevertPath, RevertPreview, RevertState, RevertStatus, UnrecordedReason, WorkspaceError,
+    WorkspacePath,
 };
 use workcell::host_contract as contract;
 
-use crate::remote::{invalid_response, workspace_path};
-
-/// The code a remote host refuses a change-record request with, so a refusal
-/// reads the same whichever side made it.
+/// The code a refused change-record request carries.
 pub(crate) const REFUSAL_RPC_CODE: i64 = -32_602;
 const INVALID_REQUEST_CODE: &str = "invalid_request";
 
-/// `directory` is the session directory relative to the root the host
-/// records, and the scope's paths are relative to it. `accepted` holds the
-/// largest limits the store records within.
+/// `accepted` holds the largest limits the store records within.
 pub(crate) fn record_request(
     request: &RecordRequest,
-    directory: &WorkspacePath,
     accepted: &contract::WorkspaceChangesLimits,
 ) -> Result<contract::RecordRequest, WorkspaceError> {
     let scope = match &request.scope {
         RecordScope::Paths(paths) => contract::RecordScope::Paths {
-            paths: paths
-                .iter()
-                .map(|path| beneath(directory, path))
-                .collect::<Result<_, _>>()?,
+            paths: paths.iter().map(contract_path).collect::<Result<_, _>>()?,
         },
         RecordScope::Workspace => contract::RecordScope::Workspace {
-            directory: beneath(directory, &WorkspacePath::root())?,
+            directory: contract_path(&WorkspacePath::root())?,
         },
     };
     Ok(contract::RecordRequest {
@@ -82,16 +74,8 @@ fn invalid_request() -> WorkspaceError {
     }
 }
 
-fn beneath(
-    directory: &WorkspacePath,
-    path: &WorkspacePath,
-) -> Result<contract::WorkspacePath, WorkspaceError> {
-    let joined = match (directory.is_root(), path.is_root()) {
-        (true, _) => path.as_str().to_owned(),
-        (false, true) => directory.as_str().to_owned(),
-        (false, false) => format!("{}/{}", directory.as_str(), path.as_str()),
-    };
-    contract::WorkspacePath::new(joined).map_err(|_| invalid_request())
+fn contract_path(path: &WorkspacePath) -> Result<contract::WorkspacePath, WorkspaceError> {
+    contract::WorkspacePath::new(path.as_str()).map_err(|_| invalid_request())
 }
 
 pub(crate) fn record_ticket(ticket: &contract::Identifier) -> Result<RecordTicket, WorkspaceError> {
@@ -300,4 +284,16 @@ fn unrecorded_reason(reason: contract::UnrecordedReason) -> UnrecordedReason {
         contract::UnrecordedReason::Special => UnrecordedReason::Special,
         contract::UnrecordedReason::Interleaved => UnrecordedReason::Interleaved,
     }
+}
+
+fn invalid_response() -> WorkspaceError {
+    WorkspaceError::InvalidResponse {
+        violation: InvalidResponseKind::Malformed,
+    }
+}
+
+fn workspace_path(path: &contract::WorkspacePath) -> Result<WorkspacePath, WorkspaceError> {
+    WorkspacePath::new(path.as_str()).map_err(|_| WorkspaceError::InvalidResponse {
+        violation: InvalidResponseKind::InvalidPath,
+    })
 }

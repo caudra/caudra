@@ -9,10 +9,9 @@ use super::{
     StructuredPermissionEffect, StructuredPermissionRule, WORKDIR_ATTRIBUTE,
     exact_resource_constraints, filesystem_subtree_digest, is_filesystem_browse_subject,
     is_filesystem_read_access, is_filesystem_read_kind, is_filesystem_read_subject,
-    listed_commands, normalized_filesystem_path, pinned_digest, remote_resource_identity,
-    resource_constraint, resource_value_digest, reusable_remote_resource_constraint, safe_summary,
-    selected_input_digest, strict_http_url, url_origin_digest, url_subtree_digest,
-    url_subtree_roots,
+    listed_commands, normalized_filesystem_path, pinned_digest, resource_constraint,
+    resource_value_digest, safe_summary, selected_input_digest, strict_http_url, url_origin_digest,
+    url_subtree_digest, url_subtree_roots,
 };
 use super::{
     PermissionRequest, ResourceCoverage,
@@ -112,7 +111,6 @@ const COMMAND_PATTERNS_LABEL: &str = "these command patterns";
 const ANY_COMMAND_LABEL: &str = "any shell command";
 const PROJECT_COMMANDS_LABEL: &str = "any command in this folder";
 pub(super) const WORKDIRS_COMMANDS_LABEL: &str = "any command in these folders";
-const REMOTE_RESOURCES_LABEL: &str = "these remote resources";
 const EXACT_PAGE_LABEL: &str = "this exact page";
 const PAGE_SUBTREE_LABEL: &str = "this page and below";
 const ANY_PAGE_LABEL: &str = "any public web page";
@@ -501,31 +499,6 @@ pub(super) fn rule_options(
             None,
         ),
     ];
-
-    // A mutating remote call is protected. Reusing its resources for any
-    // arguments would skip the typed confirmation a local write demands, so it
-    // earns only the exact call.
-    if matches!(authority, PermissionAuthorityProfile::RemoteResource)
-        && resources.iter().all(|resource| {
-            remote_resource_identity(&resource.kind).is_some() && !resource.protected
-        })
-    {
-        options.push(option(
-            "allow_remote_resources",
-            REMOTE_RESOURCES_LABEL,
-            "Allow these authority-issued resources with different display controls.",
-            StructuredPermissionEffect::Allow,
-            resources
-                .iter()
-                .map(reusable_remote_resource_constraint)
-                .collect(),
-            PermissionArgumentConstraint::Unconstrained,
-            reusable.clone(),
-            true,
-            false,
-            None,
-        ));
-    }
 
     if matches!(authority, PermissionAuthorityProfile::Url)
         && let [resource] = resources
@@ -2054,8 +2027,7 @@ mod browse_tests {
         rule_options,
     };
     use crate::permissions::structured::tests::{
-        READ_CONTRACT, SOURCE_DIR, SUBTREE_OPTION, default_remote_identity, read_subtree_rule,
-        workcell_request,
+        READ_CONTRACT, SOURCE_DIR, SUBTREE_OPTION, read_subtree_rule, workcell_request,
     };
     use crate::permissions::{
         PermissionAuthorityProfile, PermissionCapabilityFamily, PermissionExecutorKind,
@@ -2169,8 +2141,6 @@ mod browse_tests {
 
     #[test_case("lua"; "lua")]
     #[test_case("mcp"; "mcp")]
-    #[test_case("remote"; "remote_workcell")]
-    #[test_case("remote_native"; "remote_native")]
     #[test_case("other_owner"; "native_other_owner")]
     fn browse_does_not_cross_trust_domains(domain: &str) {
         let mut request = browse_request(BROWSE_RECURSIVE);
@@ -2184,16 +2154,6 @@ mod browse_tests {
                 server: "workcell".into(),
                 authority: "workcell".into(),
                 tool: "file_glob".into(),
-                contract: GLOB_CONTRACT.into(),
-            },
-            "remote" => PermissionSubject::RemoteWorkcell {
-                identity: default_remote_identity(),
-                tool: "file_glob".into(),
-                contract: GLOB_CONTRACT.into(),
-            },
-            "remote_native" => PermissionSubject::RemoteNative {
-                identity: default_remote_identity(),
-                owner: "workcell".into(),
                 contract: GLOB_CONTRACT.into(),
             },
             _ => PermissionSubject::Native {
@@ -2325,9 +2285,9 @@ mod tests {
 
     use crate::permissions::structured::tests::{
         EXPECT_SUBTREE_OPTION, PROJECT_ROOT_MARK, PROJECT_RUNG, PROTECTED_PATH, READ_CONTRACT,
-        SOURCE_FILE, SUBTREE_OPTION, caution_of, command_resource, default_remote_identity,
-        explicit_request, ladder_values, protected_command_resource, read_subtree_rule,
-        remote_request_resource, subtree_ladder, url_ladder, webfetch_request, workcell_request,
+        SOURCE_FILE, SUBTREE_OPTION, caution_of, command_resource, explicit_request, ladder_values,
+        protected_command_resource, read_subtree_rule, subtree_ladder, url_ladder,
+        webfetch_request, workcell_request,
     };
     use crate::permissions::structured::{
         ALL_PROJECTS_HISTORY, EXACT_COMMAND_CHIP, GIT_METADATA_DIR, MAX_URL_LADDER_RUNGS,
@@ -2409,33 +2369,6 @@ mod tests {
             ),
             covered
         );
-    }
-
-    #[test]
-    fn remote_directory_grant_uses_complete_opaque_ancestry() {
-        let identity = default_remote_identity();
-        let request = remote_request_resource(
-            identity.clone(),
-            PermissionResourceKind::RemoteDirectory {
-                identity: identity.clone(),
-            },
-            "root\u{1f}parent\u{1f}directory",
-            false,
-        );
-        let rule = request
-            .options
-            .iter()
-            .find(|option| option.id == "allow_remote_resources")
-            .unwrap()
-            .rule
-            .clone();
-        let mut descendant = request.clone();
-        descendant.resources[0].kind = PermissionResourceKind::RemoteFile { identity };
-        descendant.resources[0].value = "root\u{1f}parent\u{1f}directory\u{1f}file".into();
-        assert!(permission_rule_covers_request(&rule, &descendant));
-
-        descendant.resources[0].value = "root\u{1f}cloned-directory\u{1f}file".into();
-        assert!(!permission_rule_covers_request(&rule, &descendant));
     }
 
     fn history_read(project: &str) -> PermissionRequest {

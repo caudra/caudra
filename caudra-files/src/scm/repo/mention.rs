@@ -4,7 +4,6 @@
 //! engine runs both, as [`crate::scm::engine::Engine::mention_log`] and
 //! [`crate::scm::engine::Engine::mention`].
 
-use caudra_workspace::ScmChangeKind;
 use gix::Repository;
 use gix::bstr::ByteSlice;
 use gix::object::tree::diff::{Action, Change as TreeChange};
@@ -50,10 +49,17 @@ pub struct CommitDetail {
     pub files_truncated: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ChangeKind {
+    Added,
+    Modified,
+    Deleted,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommitFile {
     pub path: String,
-    pub change: ScmChangeKind,
+    pub change: ChangeKind,
 }
 
 /// The most recent `limit` commits reachable from `HEAD`. A repository with no commits yet is
@@ -150,13 +156,13 @@ fn files_of(
             }
             let change_kind = match change {
                 TreeChange::Addition { entry_mode, .. } if entry_mode.is_blob() => {
-                    ScmChangeKind::Added
+                    ChangeKind::Added
                 }
                 TreeChange::Deletion { entry_mode, .. } if entry_mode.is_blob() => {
-                    ScmChangeKind::Deleted
+                    ChangeKind::Deleted
                 }
                 TreeChange::Modification { entry_mode, .. } if entry_mode.is_blob() => {
-                    ScmChangeKind::Modified
+                    ChangeKind::Modified
                 }
                 _ => return Ok(Action::Continue(())),
             };
@@ -171,8 +177,8 @@ fn files_of(
 }
 
 /// Splits a raw commit message into its subject line and the rest. The first line alone is the
-/// subject, which is what git's own abbreviation does and what the remote workspace reports, so
-/// local and remote mentions read the same however the commit was wrapped.
+/// subject, which is what git's own abbreviation does, so mentions read the same however the
+/// commit was wrapped.
 fn split_message(message: &str) -> (String, String) {
     let message = message.trim_end();
     let (subject, body) = message.split_once('\n').unwrap_or((message, ""));

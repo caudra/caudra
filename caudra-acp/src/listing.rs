@@ -28,8 +28,7 @@ const META_ARCHIVED: &str = "archived";
 
 /// The local sessions a client may load, a page at a time: the pinned ones
 /// first in their order, then the rest newest first, the archived ones only
-/// when `_meta.caudra.archived` asks for them alone. Sessions bound to a
-/// remote workspace have no host cwd to report, so only local ones with an
+/// when `_meta.caudra.archived` asks for them alone. Only sessions with an
 /// absolute cwd are listed, as the TUI's picker does.
 pub(crate) fn list_sessions(
     storage: &StateDir,

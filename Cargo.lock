@@ -1060,7 +1060,6 @@ name = "caudra"
 version = "0.2.0-preview.17"
 dependencies = [
  "async-lock",
- "async-trait",
  "caudra-acp",
  "caudra-agent",
  "caudra-automation",
@@ -1073,7 +1072,6 @@ dependencies = [
  "caudra-otel",
  "caudra-pdf",
  "caudra-providers",
- "caudra-sandbox",
  "caudra-serve",
  "caudra-storage",
  "caudra-terminal-holder",
@@ -1210,7 +1208,7 @@ dependencies = [
  "jsonrepair",
  "jsonschema",
  "libc",
- "notify 9.0.0-rc.6",
+ "notify",
  "open",
  "quick-xml 0.42.0",
  "rayon",
@@ -1236,9 +1234,9 @@ dependencies = [
  "url",
  "workcell-git",
  "workcell-js-runtime",
- "workcell-mcp-web",
  "workcell-syntax-runtime",
  "workcell-tool-contract",
+ "workcell-web",
  "workspace-hack",
  "yaml_serde",
  "zip",
@@ -1293,8 +1291,8 @@ dependencies = [
  "tokio-util",
  "tracing",
  "url",
- "workcell-mcp-web",
  "workcell-net",
+ "workcell-web",
  "workspace-hack",
  "zeroize",
  "zip",
@@ -1316,9 +1314,9 @@ dependencies = [
  "tokio-util",
  "tracing",
  "workcell-code-intel",
- "workcell-mcp-files",
- "workcell-mcp-source-code-graph",
+ "workcell-files",
  "workcell-source-code-graph",
+ "workcell-source-code-tools",
  "workspace-hack",
 ]
 
@@ -1331,7 +1329,6 @@ dependencies = [
  "caudra-proxy",
  "caudra-storage",
  "caudra-terminal-host",
- "caudra-workspace",
  "dotenvy",
  "globset",
  "inventory",
@@ -1498,10 +1495,8 @@ dependencies = [
 name = "caudra-files"
 version = "0.2.0-preview.17"
 dependencies = [
- "async-trait",
  "caudra-diff",
  "caudra-engine",
- "caudra-workspace",
  "flume",
  "getrandom 0.4.3",
  "gix",
@@ -1511,13 +1506,12 @@ dependencies = [
  "grep-searcher",
  "ignore",
  "memchr",
- "notify 9.0.0-rc.6",
+ "notify",
  "nucleo",
  "rustix",
  "serde",
  "serde_json",
  "sha2 0.11.1",
- "smol",
  "tempfile",
  "test-case",
  "thiserror 2.0.21",
@@ -1973,31 +1967,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "caudra-sandbox"
-version = "0.2.0-preview.17"
-dependencies = [
- "caudra-config",
- "caudra-storage",
- "caudra-workspace",
- "futures-lite",
- "getrandom 0.4.3",
- "http",
- "jiff 0.2.38",
- "libc",
- "serde",
- "serde_json",
- "sha2 0.11.1",
- "smol",
- "tempfile",
- "test-case",
- "thiserror 2.0.21",
- "url",
- "uuid",
- "wait-timeout",
- "workspace-hack",
-]
-
-[[package]]
 name = "caudra-serve"
 version = "0.2.0-preview.17"
 dependencies = [
@@ -2214,7 +2183,6 @@ dependencies = [
  "caudra-markdown",
  "caudra-otel",
  "caudra-providers",
- "caudra-sandbox",
  "caudra-storage",
  "caudra-terminal-host",
  "caudra-workbench",
@@ -2231,7 +2199,7 @@ dependencies = [
  "jiff 0.2.38",
  "libc",
  "lru 0.19.0",
- "notify 9.0.0-rc.6",
+ "notify",
  "nucleo",
  "nucleo-matcher",
  "open",
@@ -2301,7 +2269,6 @@ dependencies = [
  "caudra-terminal-host",
  "caudra-workbench",
  "caudra-workspace",
- "event-listener",
  "flume",
  "futures-lite",
  "globset",
@@ -2333,7 +2300,6 @@ name = "caudra-workspace"
 version = "0.2.0-preview.17"
 dependencies = [
  "async-trait",
- "futures-lite",
  "serde",
  "serde_json",
  "test-case",
@@ -7187,23 +7153,6 @@ checksum = "9737e026353e5cd0736f98eddae28665118eb6f6600902a7f50db585621fecb6"
 
 [[package]]
 name = "notify"
-version = "8.2.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "82f812702fbc75d35416d3f884e04925be7e9498f4eceea2e24ba34559284674"
-dependencies = [
- "bitflags 2.13.2",
- "inotify",
- "kqueue",
- "libc",
- "log",
- "mio",
- "notify-types",
- "walkdir",
- "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "notify"
 version = "9.0.0-rc.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bb94cf3583e1483c23ceb47a5f7d56b3e8d7309b3e3727698a8c52a96993355e"
@@ -7239,15 +7188,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c3b335231dfd352ffb0f8017f3b6027a4917f7df785ea2143d8af2adc66980ae"
 dependencies = [
  "winapi",
-]
-
-[[package]]
-name = "nu-ansi-term"
-version = "0.50.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
-dependencies = [
- "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -7740,12 +7680,6 @@ name = "paste"
 version = "1.0.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "57c0d7b74b563b49d38dae00a0c37d4d6de9b432382b2892f0574ddcae73fd0a"
-
-[[package]]
-name = "pastey"
-version = "0.2.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2ee67f1008b1ba2321834326597b8e186293b049a023cdef258527550b9935b4"
 
 [[package]]
 name = "pdf-writer"
@@ -8938,38 +8872,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "rmcp"
-version = "3.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ece64e19631fc38758181e637c15509a2c2709ee53bfde1e1d58f9dc991f919e"
-dependencies = [
- "async-trait",
- "base64 0.23.1",
- "bytes",
- "chrono",
- "futures",
- "http",
- "http-body",
- "http-body-util",
- "indexmap 2.14.2",
- "libc",
- "pastey",
- "pin-project-lite",
- "rand 0.10.3",
- "schemars 1.2.3",
- "serde",
- "serde_json",
- "sse-stream",
- "thiserror 2.0.21",
- "tokio",
- "tokio-stream",
- "tokio-util",
- "tower-service",
- "tracing",
- "uuid",
-]
-
-[[package]]
 name = "roman-numerals-rs"
 version = "3.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -9243,7 +9145,6 @@ version = "1.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ab508826f74a77ca9d5aba6ff19b522583ee3eaf28a19384ff3d0e5835fadf6e"
 dependencies = [
- "chrono",
  "dyn-clone",
  "ref-cast",
  "schemars_derive",
@@ -9824,19 +9725,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3763264f6b73151db08c50ff20d7d8a0b8796e021cdea7ceedad07b80155fa0e"
 dependencies = [
  "lock_api 0.4.14",
-]
-
-[[package]]
-name = "sse-stream"
-version = "0.2.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c25ac7aff0abd1dbc474536e40416e1102c7dd9bfba0b9861c6d357f835dcfb4"
-dependencies = [
- "bytes",
- "futures-util",
- "http-body",
- "http-body-util",
- "pin-project-lite",
 ]
 
 [[package]]
@@ -10504,17 +10392,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "tokio-stream"
-version = "0.1.19"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a3d06f0b082ba57c26b79407372e57cf2a1e28124f78e9479fe80322cf53420b"
-dependencies = [
- "futures-core",
- "pin-project-lite",
- "tokio",
-]
-
-[[package]]
 name = "tokio-tungstenite"
 version = "0.27.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -10721,17 +10598,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "tracing-log"
-version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ee855f1f400bd0e5c02d150ae5de3840039a3f54b025156404e34c23c03f47c3"
-dependencies = [
- "log",
- "once_cell",
- "tracing-core",
-]
-
-[[package]]
 name = "tracing-serde"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -10748,17 +10614,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cb7f578e5945fb242538965c2d0b04418d38ec25c79d160cd279bf0731c8d319"
 dependencies = [
  "matchers",
- "nu-ansi-term",
  "once_cell",
  "regex-automata",
  "serde",
  "serde_json",
  "sharded-slab",
- "smallvec",
  "thread_local",
  "tracing",
  "tracing-core",
- "tracing-log",
  "tracing-serde",
 ]
 
@@ -12674,17 +12537,14 @@ name = "workcell"
 version = "0.2.0-preview.17"
 dependencies = [
  "workcell-environment",
+ "workcell-files",
  "workcell-host-contract",
- "workcell-mcp-code",
- "workcell-mcp-files",
- "workcell-mcp-shell",
- "workcell-mcp-source-code-graph",
- "workcell-mcp-web",
  "workcell-net",
  "workcell-output-filter",
- "workcell-snapshot-store",
+ "workcell-shell",
+ "workcell-source-code-tools",
  "workcell-tool-contract",
- "workcell-workspace-scm",
+ "workcell-web",
  "workcell-workspace-snapshot",
  "workspace-hack",
 ]
@@ -12721,115 +12581,11 @@ dependencies = [
 ]
 
 [[package]]
-name = "workcell-git"
-version = "0.2.0-preview.17"
-dependencies = [
- "gix",
- "rustix",
- "tempfile",
- "test-case",
- "thiserror 2.0.21",
- "workspace-hack",
-]
-
-[[package]]
-name = "workcell-host-contract"
-version = "0.2.0-preview.17"
-dependencies = [
- "serde",
- "serde_json",
- "test-case",
- "workcell-tool-contract",
- "workspace-hack",
-]
-
-[[package]]
-name = "workcell-js-runtime"
-version = "0.2.0-preview.17"
-dependencies = [
- "async-lock",
- "flate2",
- "serde",
- "serde_json",
- "sha2 0.11.1",
- "smol",
- "test-case",
- "thiserror 2.0.21",
- "tracing",
- "wasmtime",
- "workcell-syntax-runtime",
- "workcell-wasm-host",
- "workspace-hack",
- "zstd",
-]
-
-[[package]]
-name = "workcell-mcp"
-version = "0.2.0-preview.17"
-dependencies = [
- "async-trait",
- "axum",
- "base64 0.23.1",
- "bytes",
- "chrono",
- "clap",
- "dotenvy",
- "encoding_rs",
- "futures-util",
- "http",
- "reqwest",
- "rmcp",
- "rustix",
- "serde",
- "serde_json",
- "sha2 0.11.1",
- "subtle",
- "tempfile",
- "test-case",
- "thiserror 2.0.21",
- "tokio",
- "tokio-util",
- "tracing",
- "tracing-subscriber",
- "url",
- "uuid",
- "workcell-environment",
- "workcell-host-contract",
- "workcell-mcp-code",
- "workcell-mcp-files",
- "workcell-mcp-shell",
- "workcell-mcp-source-code-graph",
- "workcell-mcp-web",
- "workcell-net",
- "workcell-source-icons",
- "workcell-tool-contract",
- "workcell-workspace-scm",
- "workcell-workspace-snapshot",
- "workspace-hack",
-]
-
-[[package]]
-name = "workcell-mcp-code"
-version = "0.2.0-preview.17"
-dependencies = [
- "schemars 1.2.3",
- "serde",
- "serde_json",
- "test-case",
- "tokio",
- "tokio-util",
- "workcell-js-runtime",
- "workcell-tool-contract",
- "workspace-hack",
-]
-
-[[package]]
-name = "workcell-mcp-files"
+name = "workcell-files"
 version = "0.2.0-preview.17"
 dependencies = [
  "dunce",
  "file-format",
- "notify 8.2.1",
  "proptest",
  "regex",
  "rustix",
@@ -12853,79 +12609,45 @@ dependencies = [
 ]
 
 [[package]]
-name = "workcell-mcp-shell"
+name = "workcell-git"
 version = "0.2.0-preview.17"
 dependencies = [
- "async-trait",
- "dunce",
+ "gix",
  "rustix",
- "schemars 1.2.3",
- "serde",
- "serde_json",
  "tempfile",
  "test-case",
  "thiserror 2.0.21",
- "tokio",
- "tokio-util",
- "toml 1.1.8+spec-1.1.0",
- "winapi-util",
- "windows-sys 0.61.2",
- "workcell-host-contract",
- "workcell-output-filter",
+ "workspace-hack",
+]
+
+[[package]]
+name = "workcell-host-contract"
+version = "0.2.0-preview.17"
+dependencies = [
+ "serde",
+ "serde_json",
+ "test-case",
+ "workspace-hack",
+]
+
+[[package]]
+name = "workcell-js-runtime"
+version = "0.2.0-preview.17"
+dependencies = [
+ "async-lock",
+ "flate2",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "smol",
+ "test-case",
+ "thiserror 2.0.21",
+ "tracing",
+ "wasmtime",
  "workcell-syntax-runtime",
- "workcell-tool-contract",
+ "workcell-wasm-host",
  "workspace-hack",
-]
-
-[[package]]
-name = "workcell-mcp-source-code-graph"
-version = "0.2.0-preview.17"
-dependencies = [
- "async-trait",
- "schemars 1.2.3",
- "serde",
- "serde_json",
- "tempfile",
- "test-case",
- "thiserror 2.0.21",
- "tokio",
- "tokio-util",
- "workcell-mcp-files",
- "workcell-source-code-graph",
- "workcell-tool-contract",
- "workspace-hack",
-]
-
-[[package]]
-name = "workcell-mcp-web"
-version = "0.2.0-preview.17"
-dependencies = [
- "async-trait",
- "base64 0.23.1",
- "bytes",
- "chrono",
- "dom_query 0.29.0",
- "dom_smoothie",
- "encoding_rs",
- "futures-util",
- "htmd",
- "http",
- "regex",
- "reqwest",
- "roxmltree 0.21.2",
- "schemars 1.2.3",
- "serde",
- "serde_json",
- "test-case",
- "thiserror 2.0.21",
- "tokio",
- "tokio-util",
- "url",
- "workcell-net",
- "workcell-pdf-text",
- "workcell-source-icons",
- "workcell-tool-contract",
- "workspace-hack",
+ "zstd",
 ]
 
 [[package]]
@@ -12977,6 +12699,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "workcell-shell"
+version = "0.2.0-preview.17"
+dependencies = [
+ "async-trait",
+ "dunce",
+ "rustix",
+ "schemars 1.2.3",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "test-case",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "winapi-util",
+ "windows-sys 0.61.2",
+ "workcell-output-filter",
+ "workcell-syntax-runtime",
+ "workcell-tool-contract",
+ "workspace-hack",
+]
+
+[[package]]
 name = "workcell-snapshot-store"
 version = "0.2.0-preview.17"
 dependencies = [
@@ -12999,6 +12744,25 @@ dependencies = [
  "test-case",
  "workcell-source-languages",
  "workcell-syntax-runtime",
+ "workspace-hack",
+]
+
+[[package]]
+name = "workcell-source-code-tools"
+version = "0.2.0-preview.17"
+dependencies = [
+ "async-trait",
+ "schemars 1.2.3",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "test-case",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "workcell-files",
+ "workcell-source-code-graph",
+ "workcell-tool-contract",
  "workspace-hack",
 ]
 
@@ -13052,7 +12816,6 @@ version = "0.2.0-preview.17"
 dependencies = [
  "serde",
  "serde_json",
- "sha2 0.11.1",
  "test-case",
  "thiserror 2.0.21",
  "workspace-hack",
@@ -13069,23 +12832,34 @@ dependencies = [
 ]
 
 [[package]]
-name = "workcell-workspace-scm"
+name = "workcell-web"
 version = "0.2.0-preview.17"
 dependencies = [
- "gix",
- "rustix",
+ "async-trait",
+ "base64 0.23.1",
+ "bytes",
+ "chrono",
+ "dom_query 0.29.0",
+ "dom_smoothie",
+ "encoding_rs",
+ "futures-util",
+ "htmd",
+ "http",
+ "regex",
+ "reqwest",
+ "roxmltree 0.21.2",
+ "schemars 1.2.3",
  "serde",
  "serde_json",
- "sha2 0.11.1",
- "tempfile",
  "test-case",
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
- "uuid",
- "workcell-git",
- "workcell-host-contract",
- "workcell-mcp-files",
+ "url",
+ "workcell-net",
+ "workcell-pdf-text",
+ "workcell-source-icons",
+ "workcell-tool-contract",
  "workspace-hack",
 ]
 
@@ -13104,8 +12878,8 @@ dependencies = [
  "tokio-util",
  "tracing",
  "uuid",
+ "workcell-files",
  "workcell-host-contract",
- "workcell-mcp-files",
  "workcell-snapshot-store",
  "workspace-hack",
 ]
@@ -13209,7 +12983,6 @@ dependencies = [
  "rustix",
  "rustls",
  "rustls-webpki",
- "schemars 1.2.3",
  "secret-service",
  "semver",
  "serde",
@@ -13244,7 +13017,6 @@ dependencies = [
  "tower-http",
  "tracing",
  "tracing-core",
- "tracing-subscriber",
  "tungstenite",
  "typenum",
  "unic-langid-impl",

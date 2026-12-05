@@ -101,7 +101,7 @@ impl CodeIntelConfig {
             max: None,
             env: None,
             choices: &["off", "syntax", "symbols"],
-            description: "What `file_write`, `file_edit` and `file_apply_patch` tell the model about the code they changed, in local sessions: `syntax` reports the syntax errors an edit introduced, and `symbols` also the definitions it added, removed or changed",
+            description: "What `file_write`, `file_edit` and `file_apply_patch` tell the model about the code they changed: `syntax` reports the syntax errors an edit introduced, and `symbols` also the definitions it added, removed or changed",
             ..ConfigField::SHARED
         },
         ConfigField {
@@ -112,7 +112,7 @@ impl CodeIntelConfig {
             max: None,
             env: None,
             choices: &[],
-            description: "Give the model the read-only `code_intel` tool in local sessions: diagnostics, definitions, references, hover and symbol search",
+            description: "Give the model the read-only `code_intel` tool: diagnostics, definitions, references, hover and symbol search",
             ..ConfigField::SHARED
         },
         ConfigField {

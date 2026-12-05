@@ -7,8 +7,6 @@ Caudra reviews a tool's action before it sends the call to the tool. Reusable de
 
 Permissions control consent. They do not sandbox shell commands or external MCP processes.
 
-In a [remote workspace](/docs/remote-workspaces/#project-context-and-trust), local file grants do not cover remote resources. Remote project permission denies apply immediately, while allows require review of the exact fetched asset. A remote call that can change the workspace, such as a shell command or a file write, can be remembered only as `this call`. Caudra approval cannot override the Workcell server's immutable policy.
-
 ## Resolution order
 
 Caudra resolves a tool call in this order:
@@ -429,7 +427,7 @@ A narrow scope, such as this exact command or `git log *`, can also be kept for 
 
 With [YOLO mode](#yolo-mode) on, plan mode skips these prompts too. YOLO approves each call once and stores no rule. Plan mode still refuses what it always refuses, such as file writes outside the plan.
 
-Reading this project's plans and memory notes never asks, in plan mode or any other mode. The file and code tools may read the `plans/` and `memories/` directories under `…/state/caudra/projects/<project-id>/` (see [Directory layout](/docs/configuration/#directory-layout)). The allowance covers reads only, and another project's documents still ask. A symlink inside those directories cannot carry a read outside them. Tools in a remote workspace run on another machine, so they get no such allowance.
+Reading this project's plans and memory notes never asks, in plan mode or any other mode. The file and code tools may read the `plans/` and `memories/` directories under `…/state/caudra/projects/<project-id>/` (see [Directory layout](/docs/configuration/#directory-layout)). The allowance covers reads only, and another project's documents still ask. A symlink inside those directories cannot carry a read outside them.
 
 Viewing, zooming, searching, and reading notes with the [`memory` tool](/docs/memory/#zoom-and-search) needs no approval either, local or remote. Writing or deleting a note goes through the normal checks.
 
@@ -445,7 +443,7 @@ Where an admitted line reads decides whether it asks. It runs without asking whe
 
 The check resolves symlinks first, so a link checked into the repository cannot carry a read outside those places without a prompt. It does not restrict which files an allowed command reads inside them.
 
-A glob that [shell parsing](#shell-parsing) can check, such as `src/*`, is expanded the way Bash does by default before the check: `*` never crosses `/` and skips names that start with a dot. Every match must resolve inside those places, or the line asks. A glob counts only where its matches are paths to read: an operand of a file reader such as `ls`, `cat`, `head`, `wc`, `du`, `stat`, `tree`, `sort`, or `diff`, an operand after the pattern of `grep` or `rg`, or a path after `--` in a Git read, so `echo src/*` is not admitted. Expansion stops after 4096 directory entries or 1024 matches, and a glob past either limit asks. A remote workspace refuses globs, because Caudra cannot list its files.
+A glob that [shell parsing](#shell-parsing) can check, such as `src/*`, is expanded the way Bash does by default before the check: `*` never crosses `/` and skips names that start with a dot. Every match must resolve inside those places, or the line asks. A glob counts only where its matches are paths to read: an operand of a file reader such as `ls`, `cat`, `head`, `wc`, `du`, `stat`, `tree`, `sort`, or `diff`, an operand after the pattern of `grep` or `rg`, or a path after `--` in a Git read, so `echo src/*` is not admitted. Expansion stops after 4096 directory entries or 1024 matches, and a glob past either limit asks.
 
 A read-only agent's file tools read the same places without asking. A task can read the session plan with the `plan` tool but cannot replace it.
 
@@ -503,7 +501,7 @@ The editor has Rule, Targets, Arguments, Template, Changes, Scope, and Test sect
 
 In Rule, choose a registered target, effect, lifetime, and project binding. Capability families are available only where offered by the target. Effects are Allow, Deny, and Ask. Saved lifetimes are Conversation, Project, and Global. Once belongs to a live prompt. Only Project lifetime takes a project binding, either the current project or an explicit absolute path. Workdir and template context are separate constraints. Changing lifetime or project binding does not rewrite them.
 
-Authoring uses the current host catalog, not tool names or arbitrary identity text. The implemented provider supports audited local Workcell registrations, subject to the current tool filter, agent mode, and host availability. Remote, MCP, and plugin tool authority authoring is unavailable. Existing active rules remain inspectable and revocable. Label-only edits preserve their authority. Revoked records are inspection-only.
+Authoring uses the current host catalog, not tool names or arbitrary identity text. The implemented provider supports audited local Workcell registrations, subject to the current tool filter, agent mode, and host availability. MCP and plugin tool authority authoring is unavailable. Existing active rules remain inspectable and revocable. Label-only edits preserve their authority. Revoked records are inspection-only.
 
 Targets offers only the selected registration's resource kinds, access types, conditions, and match modes:
 
@@ -546,7 +544,7 @@ Matches this rule reports whether the draft covers that example. Effective polic
 
 ### Editing policy sources
 
-Edit source opens a verified local policy file or loaded plugin entrypoint in the local workbench. The host checks its path and loaded content before opening it. This edits local text, even from a remote workspace. Saving a `permissions.toml` of a local session [reloads the policy](/docs/configuration/#hot-reload), but it never grants project-config trust. Changed project allows wait for trust review. Saving a plugin entrypoint changes nothing until `/reload`.
+Edit source opens a verified policy file or loaded plugin entrypoint in the workbench. Caudra checks its path and loaded content before opening it. Saving a `permissions.toml` [reloads the policy](/docs/configuration/#hot-reload), but it never grants project-config trust. Changed project allows wait for trust review. Saving a plugin entrypoint changes nothing until `/reload`.
 
 Verified-source editing currently requires Unix. Saves check the retained file identity and contents and refuse changed sources or symlink substitutions. Existing dirty remote tabs remain separate and are restored when you return.
 
@@ -769,9 +767,9 @@ Caudra applies specific policies to a [recognised server](/docs/mcp/#recognised-
 
 ## Session history
 
-A snippet in the [`code` tool](/docs/code/#search-past-conversations) can search and read stored conversations through its `history` module. Each call asks as the `code` tool to read a `session_history` resource, named by its project: the main checkout of a local project, the project of a remote workspace, or `*` for `scope: "all"`.
+A snippet in the [`code` tool](/docs/code/#search-past-conversations) can search and read stored conversations through its `history` module. Each call asks as the `code` tool to read a `session_history` resource, named by its project: the main checkout of the project, or `*` for `scope: "all"`.
 
-- **The current project.** A built-in rule allows reading the history of the session's own project: its main checkout and verified linked worktrees, or its remote workspace. It follows `/cd`. Only the `history` module marks a read as the current project's, and the rule allows nothing else.
+- **The current project.** A built-in rule allows reading the history of the session's own project: its main checkout and verified linked worktrees. It follows `/cd`. Only the `history` module marks a read as the current project's, and the rule allows nothing else.
 - **Other projects.** A search, listing, or `read()` that reaches another project, or every project, asks. The prompt offers to always allow `reads history of <project>`, or `reads history of all projects`, so later reads of that history do not ask.
 - **Broad grants.** An allow for `code` with any arguments covers running snippets and never covers another project's history.
 - **Modes.** History calls only read, so they are allowed in [plan mode](#plan-mode) and in [read-only agents](#read-only-agents). Where nobody can answer a prompt, such as an unattended headless run, a read of another project is denied unless a rule allows it.
@@ -942,7 +940,7 @@ The decision engine sends its requests to the active decision endpoint, a `[deci
 
 Decision features need an active endpoint. Configure them in the `[decisions]` table of the global `caudra.toml`. A project may disable a feature or logging and shorten retention, but cannot change thresholds or enable a feature. Projects cannot add or select an endpoint, because endpoints live only in the global `providers.toml`. See the [configuration reference](/docs/configuration/#decisions) for fields, defaults, and supported modes.
 
-Configuring an endpoint, by hand or through login, is the consent to send decision context to it. HTTPS needs no other opt-in, and neither does plain HTTP to numeric loopback. Plain HTTP to any other host needs `allow_http = true` on the endpoint. Use it only when you control the transport protection, such as an encrypted tunnel. Private and CGNAT addresses do not prove that a tunnel exists. Workcell transport rules remain unchanged.
+Configuring an endpoint, by hand or through login, is the consent to send decision context to it. HTTPS needs no other opt-in, and neither does plain HTTP to numeric loopback. Plain HTTP to any other host needs `allow_http = true` on the endpoint. Use it only when you control the transport protection, such as an encrypted tunnel. Private and CGNAT addresses do not prove that a tunnel exists.
 
 A TypeSafe endpoint receives text only. An OpenAI or Google endpoint also receives the screenshots that the `browser` feature takes. Caudra sends them unchanged, since it cannot redact what an image shows. To send no screenshots, set `browser = "off"` under `[decisions.features]` in `caudra.toml`, or set `images = false` on the endpoint in `providers.toml`.
 

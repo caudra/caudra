@@ -111,7 +111,7 @@
       "type": "queue_edit",
       "id": 7,
       "expected_revision": 2,
-      "prompt": { "text": "edited", "message_id": null, "images": [], "documents": [], "mentions": [], "commits": [], "paste_ranges": [], "plan": { "Remote": "plan-test" } }
+      "prompt": { "text": "edited", "message_id": null, "images": [], "documents": [], "mentions": [], "commits": [], "paste_ranges": [], "plan": { "Local": "/projects/feature/plan.md" } }
     },
     { "type": "queue_begin_edit", "id": 7, "expected_revision": null },
     {

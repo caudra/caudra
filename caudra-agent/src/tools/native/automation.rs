@@ -29,10 +29,10 @@ use crate::types::{TextOutput, ToolOutput, counted};
 
 pub const DESCRIPTION: &str = "Inspect and manage this session's automations: short TypeScript scripts that react to events in one session, such as the session going idle, a goal finishing, or a schedule coming due. Load the `caudra-automation-dev` skill before writing or debugging one.
 
-Automations can manage this session with reminders, steps after a goal finishes, or checks while waiting. When a trigger fits better than a todo or goal, load `caudra-automation-dev` first and write a short script to the `session_dir` that `list` reports. Only this session sees it, it needs no trust, and deleting the session removes it. If `session_dir` is absent, report that instead of writing elsewhere. Validate, then `arm`, which asks unless a rule, YOLO, or autopilot approves. A one-shot calls `done(reason)` after acting. Session disarm and delete need no prompt by default, though user deny or ask rules still win.
+Automations can manage this session with reminders, steps after a goal finishes, or checks while waiting. When a trigger fits better than a todo or goal, load `caudra-automation-dev` first and write a short script to the `session_dir` that `list` reports. Only this session sees it, it needs no trust, and deleting the session removes it. Validate, then `arm`, which asks unless a rule, YOLO, or autopilot approves. A one-shot calls `done(reason)` after acting. Session disarm and delete need no prompt by default, though user deny or ask rules still win.
 
 Actions:
-- `list`: every automation this session can arm, with its scope (`session`, `project`, `user`, or `bundled`: shipped with Caudra by an enabled provider such as pstack, overridden by a script of the same name), availability, status, triggers, args and warnings, files that cannot load with the reason, and the resolved script directories. The structured result includes `session_dir`, `project_dir` and `user_dir`; `session_dir` is absent when tools run remotely.
+- `list`: every automation this session can arm, with its scope (`session`, `project`, `user`, or `bundled`: shipped with Caudra by an enabled provider such as pstack, overridden by a script of the same name), availability, status, triggers, args and warnings, files that cannot load with the reason, and the resolved script directories. The structured result includes `session_dir`, `project_dir` and `user_dir`.
 - `validate`: parse the header of `name`, compile the script, check the args its body reads, and run the body once per trigger against a canned event, performing nothing.
 - `history`: this session's newest firings with their status, only one automation's when you pass `name`, at most `limit` (20 by default, at most 50). Pass `fire_id` to see one firing's event and its actions, log lines included, with its error and state patch.
 
@@ -935,15 +935,13 @@ mod tests {
         assert!(!scopes.plan_scoped);
     }
 
-    #[test_case(false, false; "local")]
-    #[test_case(false, true; "ephemeral")]
-    #[test_case(true, false; "remote")]
-    fn list_advertises_and_creates_only_a_local_session_directory(remote: bool, ephemeral: bool) {
+    #[test_case(false; "local")]
+    #[test_case(true; "ephemeral")]
+    fn list_advertises_and_creates_a_local_session_directory(ephemeral: bool) {
         smol::block_on(async {
             let fixture = AutomationFixture::default();
             let dir = session_dir(fixture.state_dir(), fixture.session_id());
             let mut deps = fixture.deps(fixture.session_id(), &[]);
-            deps.remote = remote;
             if ephemeral {
                 deps.state_dir =
                     StateDir::split(fixture.state_dir().path().to_path_buf(), fixture.project());
@@ -963,27 +961,22 @@ mod tests {
             let (is_error, text) = execute(json!({ACTION_FIELD: ACTION_LIST}), &ctx).await;
             assert!(!is_error, "{text}");
             let output = hosted.take().unwrap();
-            assert_eq!(
-                output.get(SESSION_DIR_FIELD),
-                (!remote).then(|| json!(&dir)).as_ref()
-            );
-            assert_eq!(text.contains(SESSION_DIR_LABEL), !remote);
-            assert_eq!(dir.is_dir(), !remote);
-            if !remote {
-                #[cfg(unix)]
-                for path in [&dir, dir.parent().unwrap()] {
-                    assert_eq!(
-                        fs::metadata(path).unwrap().permissions().mode() & MODE_MASK,
-                        PRIVATE_DIRECTORY_MODE
-                    );
-                }
-                fixture.script(&dir, GREETER, IDLE_TRIGGER, QUIET_BODY);
-                execute(json!({ACTION_FIELD: ACTION_LIST}), &ctx).await;
+            assert_eq!(output.get(SESSION_DIR_FIELD), Some(&json!(&dir)));
+            assert!(text.contains(SESSION_DIR_LABEL));
+            assert!(dir.is_dir());
+            #[cfg(unix)]
+            for path in [&dir, dir.parent().unwrap()] {
                 assert_eq!(
-                    runtime.handle().state().find(GREETER).unwrap().scope,
-                    Scope::Session
+                    fs::metadata(path).unwrap().permissions().mode() & MODE_MASK,
+                    PRIVATE_DIRECTORY_MODE
                 );
             }
+            fixture.script(&dir, GREETER, IDLE_TRIGGER, QUIET_BODY);
+            execute(json!({ACTION_FIELD: ACTION_LIST}), &ctx).await;
+            assert_eq!(
+                runtime.handle().state().find(GREETER).unwrap().scope,
+                Scope::Session
+            );
             runtime.shutdown().await;
         });
     }

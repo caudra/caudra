@@ -49,7 +49,8 @@ use crate::types::ToolOutput;
 pub const NAME: &str = "sheet";
 pub const DESCRIPTION: &str =
     "Creates, edits and reads .xlsx workbooks for the `sheet` module of the `code` tool.";
-pub const UNAVAILABLE: &str = "sheet is unavailable: it works on this machine's files, and this session's tools run on another host, or the profile or `disabled_tools` turns off the `files` tool group";
+pub const UNAVAILABLE: &str =
+    "sheet is unavailable: the profile or `disabled_tools` turns off the `files` tool group";
 const COPY_INFIX: &str = "edited";
 const UNRESOLVED: &str = " cannot be resolved";
 const NOT_UTF8_PATH: &str = " resolves to a path that is not UTF-8, and sheet works only on workbooks with UTF-8 paths. Rename the file or copy it to a UTF-8 path";
@@ -151,10 +152,6 @@ impl Tool for SheetTool {
         }
         SheetCall::parse(input).map(|call| Box::new(call) as Box<dyn ToolInvocation>)
     }
-}
-
-pub fn available(ctx: &ToolContext) -> bool {
-    ctx.workspace_session.is_none()
 }
 
 enum Request {
@@ -499,9 +496,6 @@ impl ToolInvocation for SheetCall {
         ctx: &'a ToolContext,
     ) -> BoxFuture<'a, Result<Option<PermissionIntent>, ToolError>> {
         Box::pin(async move {
-            if !available(ctx) {
-                return Err(ToolError::new(ToolFailure::Other, UNAVAILABLE));
-            }
             let target = self.target(ctx).await?;
             let (accesses, risk) = match (self.action().writes(), target.in_place()) {
                 (true, true) => return Ok(None),

@@ -39,7 +39,6 @@ pub(crate) mod prefs;
 pub(crate) mod questions;
 pub(crate) mod queue;
 pub(crate) mod restart;
-mod sandbox;
 mod search;
 mod session;
 mod session_reads;
@@ -56,7 +55,6 @@ pub(crate) mod tasks;
 #[cfg(test)]
 pub(crate) mod tests;
 mod tooltip;
-mod transfer;
 pub(crate) mod view;
 mod workbench;
 
@@ -86,7 +84,7 @@ use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use caudra_workbench::text_field::{self, FieldKind, TextCommand};
-use caudra_workbench::{DocumentKey, Layout as WorkbenchLayout, Workbench, WorkbenchAction};
+use caudra_workbench::{Layout as WorkbenchLayout, Workbench, WorkbenchAction};
 
 use crate::agent::ModelSlot;
 use crate::agent::SharedMode;
@@ -98,7 +96,7 @@ use crate::app::prefs::Prefs;
 use crate::app::settings::SettingsLink;
 use crate::app::step::Step;
 use crate::app::tasks::TaskOutcome;
-use crate::app::workbench::{MountScope, StoredDocument};
+use crate::app::workbench::MountScope;
 use crate::chat::Chat;
 use crate::chat::{CANCELLED_TEXT, ChatEventResult, DONE_TEXT, ERROR_TEXT, format_with_images};
 use crate::clipboard::{ClipboardState, CopyResult};
@@ -164,7 +162,6 @@ use crate::components::queue_actions::{QueueActionKind, QueueActions, QueueActio
 use crate::components::queue_panel::{QueueHit, QueueHitTarget};
 use crate::components::review::{ReviewAction, ReviewModal};
 use crate::components::rewind_picker::{RewindPicker, RewindPickerAction};
-use crate::components::sandbox_manager::SandboxManager;
 use crate::components::scrollbar;
 use crate::components::search_modal::{SearchAction, SearchModal, SearchTab};
 use crate::components::session_picker::{SessionPicker, SessionRow};
@@ -201,7 +198,6 @@ use crate::inline_image::{self, ImageRef};
 use crate::input_document::{InputDraft, PasteId};
 use crate::pointer::PointerMap;
 use crate::repaint::{Cadence, Dirty, Watch};
-use crate::sandbox::{SandboxWorkers, StoreReply};
 use crate::selection::{SelectionState, SelectionZone, ZoneRegistry};
 use crate::{
     AppSession, LinkCommand, LinkStatus, PatternDiscoveryMode, PatternDiscoveryOutcome,
@@ -281,8 +277,8 @@ use ratatui::layout::{Position, Rect};
 
 pub(crate) use crate::agent::QueuedMessage;
 pub use crate::components::RestoreMode;
+use mode::PlanSnapshot;
 pub(crate) use mode::{Mode, PlanState, PlanTrigger};
-use mode::{PLAN_COPY_FAILED, PlanSnapshot};
 use mouse::Autoscroll;
 #[cfg(test)]
 use mouse::EDGE_SCROLL_LINES;
@@ -365,8 +361,6 @@ const AUTOMATION_NOTICE_PREFIX: &str = "automation";
 const LOGIN_BLOCKER: &str = "Provider login required";
 const MCP_TRUST_BLOCKER: &str = "MCP trust required";
 const PROJECT_PERMISSION_CONFIG_TRUST_BLOCKER: &str = "Project permission config trust required";
-const SANDBOX_DRAFT_BLOCKER: &str =
-    "Open /sandbox and Save or Discard the unsaved configuration draft";
 const PATTERN_DISCOVERY_DISABLED: &str =
     "Local history discovery is disabled for remote or ephemeral sessions.";
 const PATTERN_WORKER_UNAVAILABLE: &str =
@@ -479,7 +473,7 @@ fn tools_mode_name(mode: &AgentMode) -> &'static str {
     match mode {
         AgentMode::Build => "Build",
         AgentMode::ReadOnly => "Read-only",
-        AgentMode::Plan(_) | AgentMode::RemotePlan(_) => "Plan",
+        AgentMode::Plan(_) => "Plan",
     }
 }
 
@@ -539,9 +533,6 @@ enum CommitReload {
     /// A local `gix` walk on a blocking thread, since a repository read has no
     /// business happening on the thread that draws.
     Local(Receiver<Vec<repo::CommitSummary>>),
-    /// A remote refresh the bound workbench is running. It owns the only client
-    /// that can page a remote log, so its answer is the composer's answer.
-    Workbench,
 }
 
 /// Who `PageUp`, `PageDown`, `Home` and `End` act on once no overlay has
@@ -655,9 +646,6 @@ pub struct App {
     pub(super) image_viewer: ImageViewer,
     pub(super) permission_prompt: PermissionPrompt,
     pub(super) permissions_picker: PermissionsPicker,
-    pub(super) sandbox_manager: SandboxManager,
-    sandbox_reply: Option<Receiver<StoreReply>>,
-    pub(crate) sandbox_live: SandboxWorkers,
     permission_ui: permission_editor::PermissionUi,
     parked_workbench: Option<Workbench>,
     permission_config_trust_deferred: bool,
@@ -729,9 +717,6 @@ pub struct App {
     pub(super) workbench_layout: Option<WorkbenchLayout>,
     /// What the workbench's Caudra section was last pointed at.
     workbench_mounts: Option<MountScope>,
-    /// The plans and notes from the local document store that workbench tabs
-    /// hold, by the key of each one's tab.
-    stored_documents: HashMap<DocumentKey, StoredDocument>,
     pub(super) status_bar: StatusBar,
     pub(super) status_hits: Vec<StatusBarHit>,
     pub(super) status_mouse_down: Option<StatusBarHit>,
@@ -872,10 +857,6 @@ pub struct App {
 
     pub(crate) storage: StateDir,
     pub(crate) prefs: Arc<Prefs>,
-    pub(crate) workspace_session: Option<caudra_workspace::WorkspaceSession>,
-    pub(crate) remote_project_context:
-        Option<Arc<caudra_agent::remote_project_context::RemoteProjectContext>>,
-    pub(crate) local_documents: Option<Arc<caudra_storage::local_documents::LocalDocumentStore>>,
     /// Set by the event loop after construction, like `live_sessions`.
     pub(crate) change_stores: ChangeStores,
     /// What the session records through, and the file revert it holds
@@ -1020,7 +1001,6 @@ impl App {
         lua_event_handle: EventHandle,
         model_policy: Arc<ModelPolicy>,
         prompt_profiles: Arc<PromptProfileCatalog>,
-        workspace_session: Option<caudra_workspace::WorkspaceSession>,
         features: FeatureFlags,
     ) -> Box<Self> {
         scrollbar::set_enabled(ui_config.scrollbar);
@@ -1035,7 +1015,7 @@ impl App {
         let prefs = Prefs::shared(&storage);
         let view = prefs.view();
         let flash = ui_config.flash_duration();
-        let status_bar = StatusBar::new(flash, &state.session.cwd, workspace_session.is_some());
+        let status_bar = StatusBar::new(flash, &state.session.cwd);
         let mut input_box = InputBox::new(
             InputHistory::load(&storage, input_history_size),
             ui_config.max_input_lines,
@@ -1155,9 +1135,6 @@ impl App {
             image_viewer: ImageViewer::default(),
             permission_prompt: PermissionPrompt::new(),
             permissions_picker: PermissionsPicker::new(),
-            sandbox_manager: SandboxManager::default(),
-            sandbox_reply: None,
-            sandbox_live: SandboxWorkers::default(),
             permission_ui: permission_editor::PermissionUi::default(),
             parked_workbench: None,
             permission_config_trust_deferred: false,
@@ -1201,7 +1178,6 @@ impl App {
             workbench_image_gen: 0,
             workbench_layout: None,
             workbench_mounts: None,
-            stored_documents: HashMap::new(),
             status_bar,
             status_hits: Vec::new(),
             status_mouse_down: None,
@@ -1287,9 +1263,6 @@ impl App {
             last_exit: None,
             prefs,
             storage,
-            workspace_session: workspace_session.clone(),
-            remote_project_context: None,
-            local_documents: None,
             change_stores: ChangeStores::default(),
             changes: SessionChanges::default(),
             change_recorder: RecorderSlot::default(),
@@ -1360,11 +1333,6 @@ impl App {
         app.workbench.set_markdown_painter(paint_markdown);
         app.workbench.set_image_painter(paint_image);
         app.workbench.set_media_summary(Arc::new(MediaChanges));
-        if let Some(workspace) = workspace_session
-            && let Err(error) = app.workbench.bind_workspace(workspace)
-        {
-            tracing::warn!(%error, "remote workbench backend initialization failed");
-        }
         app
     }
 
@@ -1379,13 +1347,6 @@ impl App {
 
     fn can_load_pattern_suggestions(&self) -> bool {
         !self.storage.is_ephemeral()
-            && self.workspace_session.is_none()
-            && self.remote_project_context.is_none()
-            && self
-                .state
-                .session
-                .workspace_binding()
-                .is_none_or(|binding| binding.is_local())
     }
 
     pub(crate) fn request_pattern_suggestions(&mut self) {
@@ -1682,13 +1643,6 @@ impl App {
         if !matches!(self.commit_reload, CommitReload::Idle) {
             return;
         }
-        if self.workspace_session.is_some() {
-            // Only the workbench can walk a remote log, and it already does on
-            // bind, so the composer reads its answer instead of asking twice.
-            self.bound_workbench_mut().refresh_scm();
-            self.commit_reload = CommitReload::Workbench;
-            return;
-        }
         let cwd = PathBuf::from(&self.state.session.cwd);
         let (sender, receiver) = flume::bounded(1);
         smol::spawn(async move {
@@ -1708,22 +1662,6 @@ impl App {
                 Ok(commits) => commits,
                 Err(_) => return Dirty::NO,
             },
-            CommitReload::Workbench => {
-                if self.bound_workbench().scm_refreshing() {
-                    return Dirty::NO;
-                }
-                self.bound_workbench()
-                    .scm_log()
-                    .iter()
-                    .take(repo::LOG_WINDOW)
-                    .map(|commit| repo::CommitSummary {
-                        id: commit.id.clone(),
-                        subject: commit.summary.clone(),
-                        author: commit.author.clone(),
-                        committed_unix_seconds: commit.committed,
-                    })
-                    .collect()
-            }
         };
         self.commit_reload = CommitReload::Idle;
         self.set_commit_index(CommitIndex::loaded(commits));
@@ -1779,8 +1717,7 @@ impl App {
         let input = self.focused_input_box();
         let (text, cursor) = (input.buffer.display_text(), input.buffer.cursor_offset());
         let index = input.commit_index().clone();
-        self.mention_popup
-            .sync_workspace(&text, cursor, &cwd, self.workspace_session.clone());
+        self.mention_popup.sync(&text, cursor, &cwd);
         let was_active = self.commit_popup.is_active();
         self.commit_popup.sync(&text, cursor, &index);
         // The `#` itself is the request for a log. Reading on the edge rather
@@ -2128,16 +2065,13 @@ impl App {
             );
         }
         self.lua_event_handle
-            .fire_session_autocmd(event, data, self.local_directory());
+            .fire_session_autocmd(event, data, Some(self.local_directory()));
     }
 
-    /// The session's directory on this machine: what its command palette completes paths in
-    /// and its Lua hooks, commands and keymaps resolve against. `None` for a remote workspace,
-    /// whose paths mean nothing here.
-    pub(crate) fn local_directory(&self) -> Option<PathBuf> {
-        self.workspace_session
-            .is_none()
-            .then(|| self.permissions.project_cwd())
+    /// The session's directory: what its command palette completes paths in and its Lua hooks,
+    /// commands and keymaps resolve against.
+    pub(crate) fn local_directory(&self) -> PathBuf {
+        self.permissions.project_cwd()
     }
 
     pub fn tick_error_expiry(&mut self) -> Dirty {
@@ -2183,9 +2117,6 @@ impl App {
             _ => {}
         }
         self.sync_execution_mode();
-        if crate::sandbox::transfer::active() && !matches!(msg, Msg::Agent(_)) {
-            return self.transfer_input(msg);
-        }
         match &msg {
             Msg::Mouse(event) if event.kind == MouseEventKind::Moved => {
                 self.tooltip
@@ -2231,9 +2162,6 @@ impl App {
                     if !self.claim_deciding_permission() {
                         self.permission_prompt.handle_paste(&text);
                     }
-                    return vec![];
-                }
-                if self.sandbox_manager.handle_paste(&text) {
                     return vec![];
                 }
                 if self.permissions_picker.is_open() {
@@ -2421,10 +2349,6 @@ impl App {
     /// was answered elsewhere, so both clear it too.
     pub(crate) fn apply_permission_decision(&mut self, decision: PermissionDecision) {
         self.request_permission_answer(decision);
-    }
-
-    pub(super) fn permission_prompt_key(&mut self, key: KeyEvent) {
-        self.permission_prompt_keyboard(key, None);
     }
 
     fn permission_prompt_keyboard(&mut self, key: KeyEvent, text: Option<Option<&str>>) {
@@ -2910,15 +2834,6 @@ impl App {
             }
             let action = self.update_prompt.handle_key(key);
             return Some(self.handle_update_prompt(action));
-        }
-        if self.sandbox_manager.is_open() {
-            keyboard_text!(sandbox_manager, self.sandbox_manager.text_input_active());
-            if command_key.is_none() {
-                return Some(vec![]);
-            }
-            let action = self.sandbox_manager.handle_key(key);
-            self.handle_sandbox_action(action);
-            return Some(vec![]);
         }
         if self.image_viewer.is_open() {
             guard_repeat!(false);
@@ -3585,20 +3500,7 @@ impl App {
     }
 
     fn handle_workbench_action(&mut self, action: WorkbenchAction) -> Vec<Action> {
-        if crate::sandbox::transfer::active()
-            && !matches!(
-                action,
-                WorkbenchAction::Transfer(_)
-                    | WorkbenchAction::Consumed
-                    | WorkbenchAction::Passthrough
-                    | WorkbenchAction::Flash(_)
-                    | WorkbenchAction::Copy(_)
-            )
-        {
-            return Vec::new();
-        }
         match action {
-            WorkbenchAction::Transfer(action) => self.handle_transfer_action(action),
             WorkbenchAction::Consumed | WorkbenchAction::Passthrough => {}
             WorkbenchAction::Close => self.close_permission_source(),
             WorkbenchAction::Flash(message) => self.status_bar.flash(message),
@@ -3612,14 +3514,7 @@ impl App {
             }
             WorkbenchAction::SendToComposer { path, lines } => {
                 self.close_permission_source();
-                let text = match path {
-                    caudra_workbench::WorkbenchPath::Local(path) => {
-                        mentions::format(&path, lines.as_ref())
-                    }
-                    caudra_workbench::WorkbenchPath::Remote(path) => {
-                        mentions::format(std::path::Path::new(path.as_str()), lines.as_ref())
-                    }
-                };
+                let text = mentions::format(path.as_path(), lines.as_ref());
                 if let InputAction::PaletteSync(val) =
                     self.active_input_box_mut().handle_paste_with_spaces(&text)
                 {
@@ -4078,15 +3973,7 @@ impl App {
                 let rows = self.command_palette.rows(task_focused);
                 self.command_modal.open(rows);
             }
-            BuiltinAction::FilePicker => {
-                if let Some(workspace) = self.workspace_session.clone() {
-                    if let Err(error) = self.file_picker.open_workspace(workspace) {
-                        self.flash(error.to_string());
-                    }
-                } else {
-                    self.file_picker.open(&self.state.session.cwd);
-                }
-            }
+            BuiltinAction::FilePicker => self.file_picker.open(&self.state.session.cwd),
             BuiltinAction::Search => self.open_search(SearchTab::ThisChat, ""),
             BuiltinAction::Help => self.help_modal.toggle(),
             BuiltinAction::PlanToggle => {
@@ -4161,22 +4048,11 @@ impl App {
         }
         let cwd = PathBuf::from(&self.state.session.cwd);
         let opening = !self.workbench.is_open();
-        if let Some(workspace) = self.workspace_session.clone() {
-            if let Err(error) = self.workbench.toggle_workspace(workspace) {
-                self.flash(error.to_string());
-                return;
-            }
-        } else {
-            self.workbench.toggle(&cwd);
-        }
+        self.workbench.toggle(&cwd);
         if opening {
             self.sync_workbench_mounts();
         }
         if !opening || self.workbench_layout.is_some() {
-            return;
-        }
-        if self.workspace_session.is_some() {
-            self.workbench_layout = Some(WorkbenchLayout::default());
             return;
         }
         let layout = self.prefs.workbench_layout(&cwd);
@@ -4199,14 +4075,7 @@ impl App {
     /// The stored layout is skipped: the reader asked for one file, and opening
     /// a session's worth of tabs around it would bury the answer.
     pub(crate) fn open_workbench_at(&mut self, mention: &Mention) {
-        if let Some(path) = mention.remote_path() {
-            if self.workbench_lent() {
-                return;
-            }
-            self.sync_workbench_theme();
-            self.workbench
-                .open_remote_at(path.clone(), mention.lines.clone());
-        } else if let Some(path) = mention.local_path() {
+        if let Some(path) = mention.local_path() {
             self.open_workbench_file(path, mention.lines.clone());
         }
     }
@@ -4481,7 +4350,7 @@ impl App {
         // The workbench answers first so a pane can claim a letter the
         // transcript spends elsewhere, and passes back what it does not want.
         if self.workbench.is_open() {
-            match self.workbench_leader(key) {
+            match self.workbench.handle_leader(key) {
                 WorkbenchAction::Passthrough => {}
                 action => return self.handle_workbench_action(action),
             }
@@ -5101,7 +4970,7 @@ impl App {
                 && entry.modifiers == key.modifiers
                 && self
                     .lua_event_handle
-                    .run_keybind_callback(entry.id, self.local_directory())
+                    .run_keybind_callback(entry.id, Some(self.local_directory()))
             {
                 return true;
             }
@@ -5290,10 +5159,6 @@ impl App {
         }
 
         if let Some(prefix) = shell::parse_shell_prefix(&sub.text) {
-            if let Some(reason) = self.sandbox_network_dispatch_blocker() {
-                self.flash(reason.into());
-                return Vec::new();
-            }
             let cmd = prefix.command.trim();
             if cmd == "cd" || cmd.starts_with("cd ") {
                 self.flash("Only /cd can change the working directory".into());
@@ -6886,20 +6751,6 @@ impl App {
                 vec![]
             }
             "/cd" => self.cmd_cd(&cmd.args),
-            "/remote" => match self
-                .features
-                .require_source(self.state.session.workspace_binding())
-            {
-                Ok(()) => vec![Action::RemoteControl(cmd.args)],
-                Err(disabled) => {
-                    self.flash(disabled.to_string());
-                    vec![]
-                }
-            },
-            "/sandbox" => {
-                self.open_sandbox(&cmd.args);
-                vec![]
-            }
             "/auto" => {
                 let msg = if self.permissions.toggle_auto() {
                     AUTO_ON_MSG
@@ -6972,7 +6823,7 @@ impl App {
             Arc::clone(&lua_cmd.name),
             args,
             depth,
-            self.local_directory(),
+            Some(self.local_directory()),
         );
     }
 
@@ -7173,20 +7024,6 @@ impl App {
     }
 
     fn cmd_cd(&mut self, args: &str) -> Vec<Action> {
-        if self.workspace_session.is_some() {
-            let requested = if args.trim().is_empty() {
-                "."
-            } else {
-                args.trim()
-            };
-            return match caudra_workspace::DirectoryNavigation::new(requested) {
-                Ok(path) => vec![Action::ChangeRemoteWorkingDirectory(path)],
-                Err(_) => {
-                    self.flash("cd: invalid remote workspace path".into());
-                    Vec::new()
-                }
-            };
-        }
         let path = if args.is_empty() {
             caudra_storage::paths::home().unwrap_or_default()
         } else {
@@ -7228,7 +7065,6 @@ impl App {
         // Another project, another history. The next `#` reads it.
         self.commit_reload = CommitReload::Idle;
         self.set_commit_index(CommitIndex::Pending);
-        self.bound_workbench_mut().bind_local();
         self.suspend_permission_editor();
         self.permission_config_trust_deferred = false;
         self.permission_review = None;
@@ -7245,42 +7081,25 @@ impl App {
         self.request_pattern_suggestions();
     }
 
-    /// Adopts permissions files edited while the session runs. A remote
-    /// workspace's policy comes from the workspace, so it keeps that one.
+    /// Adopts permissions files edited while the session runs.
     pub(crate) fn reload_permissions(&mut self, cwd: &Path, permissions: PermissionsConfig) {
-        if self.workspace_session.is_none() {
-            self.permissions.set_project_with_config(cwd, permissions);
-            self.permission_review = None;
-        }
+        self.permissions.set_project_with_config(cwd, permissions);
+        self.permission_review = None;
     }
 
     pub(crate) fn reload_commands(
         &mut self,
         commands: Arc<[caudra_agent::command::CustomCommand]>,
     ) {
-        if self.workspace_session.is_none() {
-            self.set_custom_commands(commands);
-        }
-    }
-
-    fn set_custom_commands(&mut self, commands: Arc<[caudra_agent::command::CustomCommand]>) {
         self.btw_palette.set_custom_commands(Arc::clone(&commands));
         self.command_palette.set_custom_commands(commands);
     }
 
-    /// `builtin_skills.packs()` as saved now. A remote tab reads its commands from its own
-    /// project, so it rediscovers them here; a local one takes them from [`Self::reload_commands`].
+    /// `builtin_skills.packs()` as saved now.
     pub(crate) fn set_skill_packs(&mut self, packs: SkillPacks) {
         self.skill_packs = packs;
         if self.settings_modal.is_open() {
             self.settings_modal.set_pstack(self.pstack_roles());
-        }
-        if !self.no_commands
-            && let Some(context) = &self.remote_project_context
-        {
-            let commands =
-                caudra_agent::command::discover_remote_commands(context, &self.skill_packs);
-            self.set_custom_commands(Arc::from(commands));
         }
     }
 
@@ -7300,89 +7119,12 @@ impl App {
         self.command_palette.set_mcp_reader(reader);
     }
 
-    /// The session as it stands at `change`, refused before anything is saved or installed.
-    pub(crate) fn remote_working_directory_candidate(
-        &self,
-        change: &shell::RemoteDirectoryChange,
-    ) -> Result<Arc<AppSession>, String> {
-        caudra_workspace::WorkspacePath::new(&change.display_path)
-            .map_err(|error| error.to_string())?;
-        if let Some(asset) = change.context.permissions() {
-            asset
-                .source
-                .trust_key()
-                .map_err(|error| error.to_string())?;
-        }
-        let mut candidate = self.state.session.as_ref().clone();
-        candidate
-            .replace_workspace_cursor(change.binding.clone())
-            .map_err(|_| "cd: session workspace identity changed".to_owned())?;
-        candidate.set_cwd(change.display_path.clone());
-        Ok(Arc::new(candidate))
-    }
-
-    /// Moves the tab to `change` once `candidate`, the session saved there, is on disk.
-    pub(crate) fn install_remote_working_directory(
-        &mut self,
-        change: shell::RemoteDirectoryChange,
-        candidate: Arc<AppSession>,
-    ) -> Result<(), String> {
-        self.permissions
-            .replace_remote_permission_asset_after(change.context.permissions(), || Ok(()))
-            .map_err(|error| error.to_string())?;
-        self.release_revert_confirmation();
-        self.file_picker.close();
-        self.mention_popup.close();
-        self.commit_popup.close();
-        self.state.session = candidate;
-        self.sync_transcript_cwd();
-        self.set_custom_commands(if self.no_commands {
-            Arc::from([])
-        } else {
-            Arc::from(caudra_agent::command::discover_remote_commands(
-                &change.context,
-                &self.skill_packs,
-            ))
-        });
-        self.workspace_session = Some(change.workspace);
-        self.bind_change_recorder();
-        self.refresh_record_index();
-        self.invalidate_permission_authority();
-        self.permission_review = None;
-        if let Some(workspace) = self.workspace_session.clone()
-            && let Err(error) = self
-                .parked_workbench
-                .as_mut()
-                .unwrap_or(&mut self.workbench)
-                .bind_workspace(workspace)
-        {
-            tracing::warn!(%error, "remote workbench backend rebind failed");
-        }
-        // Said once per manifest revision rather than once per turn: a rebind
-        // is the only edge on which the declared assets can have changed.
-        if let Some(warning) = change.context.skipped_warning() {
-            self.flash(warning);
-        }
-        self.remote_project_context = Some(change.context);
-        self.pending_pattern_suggestions = None;
-        self.status_bar.set_remote_cwd(change.display_path);
-        Ok(())
-    }
-
     /// Points both composers at the session's working directory, which is what
     /// decides whether an `@path` resolves to a file or stays prose.
     fn sync_composer_cwd(&mut self) {
         // The log window belongs to the project, so moving to another one
         // retires it. Nothing is read here: the next `#` asks.
         self.set_commit_index(CommitIndex::Pending);
-        if self.workspace_session.is_some() {
-            self.input_box.set_remote_cwd();
-            self.subagent_input_box.set_remote_cwd();
-            for composer in self.btw.composers_mut() {
-                composer.set_remote_cwd();
-            }
-            return;
-        }
         let cwd = PathBuf::from(&self.state.session.cwd);
         for composer in self.btw.composers_mut() {
             composer.set_cwd(cwd.clone());
@@ -7400,16 +7142,13 @@ impl App {
         }
     }
 
-    /// Where a markdown image's relative path resolves, and whether local
-    /// paths are read at all: a remote workspace's paths mean nothing here.
-    /// Pictures are drawn for one session at a time, so the focused one sets
-    /// it before each frame.
+    /// Where a markdown image's relative path resolves. Pictures are drawn for one session at a
+    /// time, so the focused one sets it before each frame.
     pub(crate) fn sync_image_root(&self) {
-        let local = self.workspace_session.is_none();
-        inline_image::set_local_root(local.then(|| Path::new(&self.state.session.cwd)));
+        inline_image::set_local_root(Path::new(&self.state.session.cwd));
     }
 
-    fn overlays(&self) -> [&dyn Overlay; 55] {
+    fn overlays(&self) -> [&dyn Overlay; 54] {
         [
             &self.workbench,
             &self.logs_modal,
@@ -7453,7 +7192,6 @@ impl App {
             &self.env_modal,
             &self.settings_modal,
             &self.permissions_picker,
-            &self.sandbox_manager,
             &self.stash_picker,
             &self.memory_inspector,
             &self.task_picker,
@@ -7469,7 +7207,7 @@ impl App {
         ]
     }
 
-    fn overlays_mut(&mut self) -> [&mut dyn Overlay; 55] {
+    fn overlays_mut(&mut self) -> [&mut dyn Overlay; 54] {
         [
             &mut self.workbench,
             &mut self.logs_modal,
@@ -7513,7 +7251,6 @@ impl App {
             &mut self.env_modal,
             &mut self.settings_modal,
             &mut self.permissions_picker,
-            &mut self.sandbox_manager,
             &mut self.stash_picker,
             &mut self.memory_inspector,
             &mut self.task_picker,
@@ -7573,24 +7310,6 @@ impl App {
     /// What of [`Self::lifecycle_blocker`] no answer from the user and no
     /// cancelled turn ends: work this session must finish first.
     pub(crate) fn standing_blocker(&self) -> Option<Cow<'static, str>> {
-        if self.sandbox_network_reconciliation_pending() {
-            return Some(Cow::Borrowed(
-                "Wait for saved-network reconciliation to finish before closing this session; its results must be retained",
-            ));
-        }
-        if crate::sandbox::transfer::active() {
-            return Some(Cow::Borrowed(
-                "Close/cancel the transfer and await cleanup before changing sessions or exiting",
-            ));
-        }
-        if self.sandbox_manager.pending() {
-            return Some(Cow::Borrowed(
-                "Waiting for durable sandbox configuration acknowledgment",
-            ));
-        }
-        if self.sandbox_manager.dirty() {
-            return Some(Cow::Borrowed(SANDBOX_DRAFT_BLOCKER));
-        }
         if self.permission_mutation_pending() {
             return Some(Cow::Borrowed(
                 "Waiting for durable permission acknowledgment",
@@ -7661,11 +7380,6 @@ impl App {
                     Some(BlockKind::Auth),
                     LOGIN_BLOCKER,
                 ),
-                (
-                    self.sandbox_manager.dirty() && !self.sandbox_manager.pending(),
-                    None,
-                    SANDBOX_DRAFT_BLOCKER,
-                ),
             ]
             .into_iter()
             .find_map(|(blocked, kind, label)| blocked.then_some((kind, Cow::Borrowed(label))))
@@ -7677,12 +7391,7 @@ impl App {
             };
         }
         PaneStatus::new(
-            if self.has_lifecycle_work()
-                || self.sandbox_network_reconciliation_pending()
-                || crate::sandbox::transfer::active()
-                || self.sandbox_manager.pending()
-                || self.permission_mutation_pending()
-            {
+            if self.has_lifecycle_work() || self.permission_mutation_pending() {
                 PaneState::Working
             } else {
                 PaneState::Idle
@@ -7857,7 +7566,6 @@ impl App {
             | self.poll_record_index()
             | self.poll_pattern_suggestions()
             | self.poll_permission_editor()
-            | self.poll_sandbox()
             | self.poll_env()
             | self.poll_settings()
             | self.model_picker.refresh()
@@ -8039,11 +7747,8 @@ impl App {
     /// A layout moves when a tab opens or a pane resizes, which is rare enough
     /// to write on the change itself rather than on a timer or on each of the
     /// several ways an overlay can leave the screen.
-    ///
-    /// A workspace session stores nothing: its layout was never read back, and
-    /// would be filed under a path that names no directory of this machine.
     fn persist_workbench_layout(&mut self) {
-        if self.parked_workbench.is_some() || self.workspace_session.is_some() {
+        if self.parked_workbench.is_some() {
             return;
         }
         let layout = self.workbench.layout();
@@ -8365,9 +8070,6 @@ impl App {
         {
             return;
         }
-        if self.sandbox_manager.handle_paste(text) {
-            return;
-        }
         self.sync_subagent_input_target();
         if self.permission_prompt.handle_paste(text) {
             return;
@@ -8612,27 +8314,10 @@ impl App {
         self.state.mode = Mode::Build;
     }
 
-    /// The session a Clear-and-Implement starts takes the plan over. A remote
-    /// one is copied, and a failed copy still lets the run start: its message
-    /// holds the plan. Answers why the copy failed, which it flashes.
-    pub(crate) fn adopt_plan(&mut self, handoff: &PlanHandoff) -> Option<String> {
-        let (plan, warning) = match &handoff.target {
-            PlanTarget::Local(path) => (PlanState::Drafting(path.clone()), None),
-            PlanTarget::Remote(_) => {
-                match self.create_remote_plan(self.state.session.id, &handoff.content) {
-                    Ok(reference) => (PlanState::RemoteDrafting(reference), None),
-                    Err(error) => (
-                        PlanState::None,
-                        Some(format!("{PLAN_COPY_FAILED}: {error}")),
-                    ),
-                }
-            }
-        };
-        self.state.plan = plan;
-        if let Some(warning) = &warning {
-            self.flash(warning.clone());
-        }
-        warning
+    /// The session a Clear-and-Implement starts takes the plan over.
+    pub(crate) fn adopt_plan(&mut self, handoff: &PlanHandoff) {
+        let PlanTarget::Local(path) = &handoff.target;
+        self.state.plan = PlanState::Drafting(path.clone());
     }
 
     /// A Clear-and-Implement builds the handoff before the session is

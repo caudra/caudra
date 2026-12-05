@@ -14,10 +14,9 @@ use crate::permissions::structured::{
     PermissionAuthorityProfile, PermissionCaution, PermissionExecutorKind, PermissionIntent,
     PermissionLifetime, PermissionRequest, PermissionResource, PermissionResourceAccess,
     PermissionResourceConstraint, PermissionResourceKind, PermissionResourceSelector,
-    PermissionRisk, PermissionRowGrant, PermissionRuleOption, PermissionSubject,
-    RemotePermissionIdentity, ResourceCoverage, RuleOrigin, StructuredPermissionDecision,
-    StructuredPermissionEffect, StructuredPermissionRule, URL_SUBTREE_OPTION_ID, WORKCELL_OWNER,
-    filesystem_resource_flags, resource_decision,
+    PermissionRisk, PermissionRowGrant, PermissionRuleOption, PermissionSubject, ResourceCoverage,
+    RuleOrigin, StructuredPermissionDecision, StructuredPermissionEffect, StructuredPermissionRule,
+    URL_SUBTREE_OPTION_ID, WORKCELL_OWNER, filesystem_resource_flags, resource_decision,
 };
 pub(super) fn request(resources: Vec<PermissionResource>) -> PermissionRequest {
     PermissionRequest::from_legacy(
@@ -100,98 +99,6 @@ pub(super) fn explicit_request(
         },
         PermissionExecutorKind::Native,
     )
-}
-
-pub(super) fn remote_identity(
-    anchor: &str,
-    server: &str,
-    workspace: &str,
-    generation: &str,
-    namespace: &str,
-    principal: &str,
-    project: &str,
-) -> RemotePermissionIdentity {
-    let authority = caudra_workspace::AuthorityIdentity::new(
-        caudra_workspace::SourceTrustAnchor::new(anchor).unwrap(),
-        server,
-        workspace,
-        generation,
-        namespace,
-    )
-    .unwrap();
-    RemotePermissionIdentity {
-        principal: caudra_workspace::AuthenticatedPrincipalId::new(authority.clone(), principal)
-            .unwrap(),
-        project: caudra_workspace::ProjectIdentity::new(
-            authority.clone(),
-            caudra_workspace::ProjectKey::new(project).unwrap(),
-        ),
-        authority,
-    }
-}
-
-pub(super) fn default_remote_identity() -> RemotePermissionIdentity {
-    remote_identity(
-        "https://workcell.example",
-        "server",
-        "workspace",
-        "generation",
-        "namespace",
-        "principal",
-        "project",
-    )
-}
-
-pub(super) fn remote_request_with(identity: RemotePermissionIdentity) -> PermissionRequest {
-    remote_request_resource(
-        identity.clone(),
-        PermissionResourceKind::RemoteFile { identity },
-        "root\u{1f}opaque-file",
-        false,
-    )
-}
-
-/// A mutating remote call is protected and must prompt, the way the Workcell
-/// adapter marks every intent its authority reports as mutating.
-pub(super) fn remote_request_resource(
-    identity: RemotePermissionIdentity,
-    kind: PermissionResourceKind,
-    value: &str,
-    mutating: bool,
-) -> PermissionRequest {
-    let intent = PermissionIntent::new(
-        PermissionScopes::single("remote intent".into()),
-        vec![PermissionResource {
-            kind,
-            value: value.into(),
-            access: Some(PermissionResourceAccess::Read),
-            protected: mutating,
-            requires_prompt: mutating,
-            attributes: BTreeMap::from([(
-                "display_path".into(),
-                "/path/that/must/not/be/probed".into(),
-            )]),
-        }],
-        PermissionRisk::Low,
-    )
-    .with_authority(PermissionAuthorityProfile::RemoteResource);
-    PermissionRequest::from_intent_with_identity(
-        "remote-request".into(),
-        ToolKey::native("file_read"),
-        &intent,
-        json!({"filePath":"display only"}),
-        Path::new("/local/project"),
-        PermissionSubject::RemoteWorkcell {
-            identity,
-            tool: "file_read".into(),
-            contract: "file.read.v1@v1/v1".into(),
-        },
-        PermissionExecutorKind::RemoteWorkcell,
-    )
-}
-
-pub(super) fn remote_request() -> PermissionRequest {
-    remote_request_with(default_remote_identity())
 }
 
 pub(super) fn exact_constraint(resource: &PermissionResource) -> PermissionResourceConstraint {
