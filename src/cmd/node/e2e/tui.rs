@@ -690,8 +690,12 @@ fn two_native_tuis_keep_their_own_tabs_policy_and_link_lifecycle() {
         instance(&hub, &node, first.pid()).filter(|record| record["policy"]["paused"] == true)
     });
     first.command("/reload");
-    let reloaded = check.wait("reloaded private TUI", || {
-        instance(&hub, &node, first.pid()).filter(|record| record["instance"] != first_id)
+    let reloaded = check.wait("reloaded private TUI linked and drawn", || {
+        let drawn = first
+            .output()
+            .rsplit_once(ALT_SCREEN)
+            .is_some_and(|(_, redrawn)| redrawn.contains(MODEL));
+        instance(&hub, &node, first.pid()).filter(|record| drawn && record["instance"] != first_id)
     });
     assert_eq!(reloaded["policy"]["paused"], true);
     first_id = reloaded["instance"].as_str().unwrap().to_owned();
@@ -767,7 +771,8 @@ fn two_native_tuis_keep_their_own_tabs_policy_and_link_lifecycle() {
         .header(ORIGIN, hub.origin())
         .body(Vec::new())
         .unwrap();
-    let mut status = BufReader::new(hub.http.send_blocking(request).unwrap().into_body());
+    let events = super::loopback_stream(check.until.saturating_duration_since(Instant::now()));
+    let mut status = BufReader::new(events.send_blocking(request).unwrap().into_body());
     let mut line = String::new();
     let mut event = String::new();
     let mut statuses: HashMap<String, Value> = HashMap::new();
