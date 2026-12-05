@@ -532,6 +532,7 @@ fn lent(server: &HubMcpServer) -> LentMcpServer {
     LentMcpServer {
         name: server.name.clone(),
         url: server.url.clone(),
+        url_mark: server.url_mark.clone(),
         timeout_ms: server.timeout,
         allow_private: server.allow_private,
         auth: match server.auth {
@@ -603,6 +604,8 @@ mod tests {
                 HubMcpAuth::None | HubMcpAuth::Oauth => Vec::new(),
             },
             sign_in: None,
+            url_hidden: false,
+            url_mark: None,
             unknown: BTreeMap::new(),
         }
     }

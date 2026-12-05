@@ -58,6 +58,8 @@ const serverSchema = z.object({
   headers: z.array(entrySchema).default([]),
   oauth: oauthSchema.optional(),
   sign_in: signInSchema.optional(),
+  /** The URL reads an `{env:}` or `{file:}` reference, which a sign-in from here would show, so only the node signs in. */
+  url_reference: z.boolean().optional(),
   live: liveSchema,
 })
 export type McpServer = z.infer<typeof serverSchema>
@@ -84,7 +86,8 @@ export type McpProject = z.infer<typeof projectSchema>
 
 const lentSchema = z.object({
   hub: z.string(),
-  servers: z.array(z.object({ name: z.string(), url: z.string(), timeout: z.number(), live: liveSchema })),
+  /** `url` is left out when the hub's mcp.toml reads the address from a variable or a file, which the node never shows. */
+  servers: z.array(z.object({ name: z.string(), url: z.string().optional(), timeout: z.number(), live: liveSchema })),
   refused: z.array(z.object({ name: z.string(), code: z.string() })).default([]),
 })
 export type Lent = z.infer<typeof lentSchema>
@@ -142,6 +145,8 @@ const fleetServerSchema = z.object({
   reason: z.string().optional(),
   headers: z.array(z.string()).default([]),
   sign_in: hubSignInSchema.optional(),
+  url_reference: z.boolean().optional(),
+  unresolved: z.array(z.string()).default([]),
   nodes: z.array(z.string()),
   shared_identity: z.boolean(),
 })

@@ -1059,28 +1059,15 @@ async fn mutate(
                 repo.refuse_repository(path)?;
             }
         }
-        for path in request.paths {
-            match mutation {
-                Mutation::Stage => repo.stage_bytes(&path, working_file(root, &path)?)?,
-                Mutation::Unstage => repo.unstage(&path)?,
-                Mutation::Discard => match repo.indexed_file(&path)? {
-                    Some(file) => match file.kind {
-                        IndexKind::Symlink => root.restore_symlink(
-                            &path,
-                            str::from_utf8(&file.bytes).map_err(ApiError::bad)?,
-                        )?,
-                        kind => {
-                            root.restore(&path, &file.bytes)?;
-                            root.executable(&path, matches!(kind, IndexKind::Executable))?;
-                        }
-                    },
-                    None => match root.delete(&path) {
-                        Ok(()) => (),
-                        Err(confined::Error::Io(error)) if error.kind() == ErrorKind::NotFound => {}
-                        Err(error) => return Err(error.into()),
-                    },
-                },
+        let paths: Vec<&str> = request.paths.iter().map(String::as_str).collect();
+        match mutation {
+            Mutation::Stage => {
+                for path in paths {
+                    repo.stage_bytes(path, working_file(root, path)?)?;
+                }
             }
+            Mutation::Unstage => repo.unstage_all(&paths)?,
+            Mutation::Discard => repo.discard(&repo.seen(&paths)?)?,
         }
         Ok(StatusCode::NO_CONTENT)
     })

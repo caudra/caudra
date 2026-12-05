@@ -517,6 +517,8 @@ mod tests {
         "drawing.add",
         "drawing.update",
         "drawing.delete",
+        "drawing.render",
+        "drawing.export",
         "graph.create",
         "graph.patch",
         "graph.propose",

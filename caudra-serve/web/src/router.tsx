@@ -253,6 +253,29 @@ export function useShowPanel() {
   return (panel: PanelSelection, details: Omit<PanelSearch, "panel"> = {}) => { if (router) showPanel(router, panel, details) }
 }
 
+/** The page's place in its history, which going back or forward changes, as each push writes the
+ * next, and a replace keeps. A subscriber to the history instead would stop a router outside
+ * `RouterProvider`, as in tests, from loading what it navigates to. */
+export function useHistoryEntry(): number {
+  return useRouterState({ select: (state) => state.location.state.__TSR_index })
+}
+
+/** Changes `details` in the workspace's address in place, from a component that may render outside
+ * the router, as in its own tests, where it changes nothing. A fleet page keeps its address. */
+export function useReplaceSearch(): (details: Omit<PanelSearch, "panel">) => void {
+  const router = useRouter({ warn: false }) as AppRouter | undefined
+  return (details) => {
+    if (router && !onFleetPage(router, router.latestLocation.pathname)) void router.navigate({ to: ".", search: (previous) => ({ ...previous, ...details }), replace: true })
+  }
+}
+
+/** The workspace's address with `details` changed, for another window to open, or null from a
+ * component rendered outside the router. */
+export function useSearchHref(): (details: Omit<PanelSearch, "panel">) => string | null {
+  const router = useRouter({ warn: false }) as AppRouter | undefined
+  return (details) => (router ? router.history.createHref(router.buildLocation({ to: ".", search: (previous) => ({ ...previous, ...details }) }).href) : null)
+}
+
 /** Shows `panel` for the address the router is at when called, so a
  * `setPanel` made before a navigation stays the same function after it.
  * From a fleet page the Docs panel opens beside the page, and any other panel goes back to the

@@ -28,19 +28,25 @@ use caudra_agent::tools::registry::ToolFailure;
 use caudra_agent::tools::registry::{Tool, ToolInvocation};
 use caudra_agent::tools::test_support::stub_ctx;
 use caudra_agent::{AgentMode, CancelToken};
-use caudra_files::fs::confined::{MAX_FILE_BYTES, MAX_GRAPH_BYTES};
+use caudra_files::fs::confined::{MAX_FILE_BYTES, MAX_GRAPH_BYTES, Root};
 use caudra_files::fs::tree::GitMark;
 use caudra_files::scm::engine::{
-    Checked, Class, ConflictRead, Engine, GRAPH_PAGE_LIMIT, INTERACTIVE_LIMITS, Limits,
-    MAX_ENGINES, MAX_MERGE_REGIONS, MERGE_LIMITS, MergePreview, REPOSITORY_CHANGED, SidesOf,
-    WALK_LIMITS, start_from, statuses_begun, statuses_waiting,
+    Checked, Class, ConflictRead, Engine, EntryAt, GRAPH_PAGE_LIMIT, INTERACTIVE_LIMITS, Limits,
+    MAX_ENGINES, MAX_ENTRY_ASKS, MAX_MERGE_REGIONS, MERGE_LIMITS, MergePreview, REPOSITORY_CHANGED,
+    SidesOf, WALK_LIMITS, start_from, statuses_begun, statuses_waiting,
+};
+#[cfg(target_os = "linux")]
+use caudra_files::scm::ops::{
+    self, BranchRequest, DeleteBranchRequest, DeleteRemoteBranchRequest, DeleteTagRequest,
+    GitOutput, OpsError, Ran, Runner, SwitchRequest, TagRequest,
 };
 use caudra_files::scm::repo::{
-    BaseState, ConflictLabels, HISTORY_PAGE_LIMIT, HistorySource, Ref, RefKind, Repo, ScmError,
+    BaseState, Choice, ConflictLabels, ConflictStages, Expected, HISTORY_PAGE_LIMIT, HistorySource,
+    HunkAction, HunkEdit, LineRange, Ref, RefKind, Repo, Resolution, ScmError,
 };
 use gix::ObjectId;
 use gix::fs::SharedPermissions;
-use gix::index::entry::{Flags, Mode};
+use gix::index::entry::{Flags, Mode, Stage};
 use gix::object::Kind;
 use gix::objs::Write as _;
 use serde_json::json;
@@ -81,6 +87,14 @@ const SHORT: Limits = Limits {
     time: Duration::from_secs(1),
     memory: INTERACTIVE_LIMITS.memory,
 };
+/// What a write's engine may take: [`SMALL`]'s memory and [`SHORT`]'s time.
+const WRITE_LIMITS: Limits = Limits {
+    time: SHORT.time,
+    memory: SMALL.memory,
+};
+const WORKTREE_TEXT: &[u8] = b"worktree\n";
+const INDEX: &str = "index";
+const INDEX_LOCK: &str = "index.lock";
 /// The time a job is given, its wait for a place included.
 #[cfg(target_os = "linux")]
 const GIVEN: Duration = Duration::from_secs(3);
@@ -144,6 +158,9 @@ const DIFF: &str = "diff";
 const HEAD: &str = "HEAD";
 const TAG: &str = "v1";
 const TAG_REF: &str = "refs/tags/v1";
+/// A commit id no repository holds.
+#[cfg(target_os = "linux")]
+const ABSENT_COMMIT: &str = "0000000000000000000000000000000000000000";
 const TAGGER: &str = "tagger A <a@caudra.invalid> 0 +0000";
 const SHALLOW: &str = "shallow";
 const DOT_GIT: &str = ".git";
@@ -313,13 +330,13 @@ impl Drawn {
 }
 
 /// A chain the engine takes a while to rebuild: [`LINK`] doubled to [`SWOLLEN_DOUBLINGS`] times
-/// its size and back, over and over, up to [`MAX_DELTA_CHAIN`] links, ending in [`TIP`].
+/// its size and back, over and over, up to [`MAX_DELTA_CHAIN`] links, ending in `tip`.
 #[cfg(target_os = "linux")]
-fn slow_chain() -> Vec<Link> {
+fn slow_chain(tip: &'static [u8]) -> Vec<Link> {
     let swell =
         iter::once(Link::Insert(LINK)).chain(iter::repeat_n(Link::Double, SWOLLEN_DOUBLINGS));
     let mut chain: Vec<_> = swell.cycle().take(MAX_DELTA_CHAIN as usize - 1).collect();
-    chain.push(Link::Insert(TIP));
+    chain.push(Link::Insert(tip));
     chain
 }
 
@@ -504,6 +521,10 @@ fn staged_change_sides(engine: &Engine, repository: &Checked) -> Result<(), ScmE
 
 /// The worktree's status once [`MOVED`] alone is staged, whose rename detection reads the
 /// [`DRAWING`] `HEAD` holds to tell whether it moved there, as a workbench's status reads it.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "a test fixture opens the repository to write what the test reads"
+)]
 fn moved_status(engine: &Engine, repository: &Checked) -> Result<(), ScmError> {
     let repo = gix::open(repository.workdir().unwrap()).unwrap();
     let moved = repo.objects.write_buf(Kind::Blob, MOVED_TEXT).unwrap();
@@ -585,6 +606,24 @@ fn a_status_reads_through_the_binarys_engine() {
     assert_eq!(read.changes[0].path, dir.path().join(TEXT));
     assert!(!read.truncated);
     assert_eq!(read.operation, None);
+}
+
+/// A read of more entries than one job asks for runs its jobs within one time limit together:
+/// once the first job and what was done with its answer took all of it, no further job starts.
+#[test]
+fn entries_read_by_several_jobs_share_one_time_limit() {
+    let (_dir, checked) = untracked();
+    let asks = vec![(EntryAt::Index, TEXT); MAX_ENTRY_ASKS + 1];
+
+    let read = engine(SHORT).entries_each(&checked, None, &asks, None, &never, |_| {
+        thread::sleep(SHORT.time);
+        Ok::<_, ScmError>(())
+    });
+
+    assert!(
+        matches!(read, Err(ScmError::TimeLimit(seconds)) if seconds == SHORT.time.as_secs()),
+        "{read:?}"
+    );
 }
 
 /// Requests for one worktree's status made while every place a status may take is held all
@@ -707,7 +746,11 @@ fn measure_the_engine_latency() {
     let checked = Checked::worktree(&repo).unwrap();
     println!(
         "{} changes | runs | p50 ms | p95 ms | min ms | max ms |",
-        repo.status().unwrap().len()
+        Engine::InProcess
+            .status(&checked, &never)
+            .unwrap()
+            .changes
+            .len()
     );
     report("no-op job", timed(NOOP_RUNS, || engine.noop().unwrap()));
     report(
@@ -719,10 +762,7 @@ fn measure_the_engine_latency() {
     report(
         "status in this process",
         timed(STATUS_RUNS, || {
-            repo.status().unwrap();
-            repo.head_label();
-            repo.web_remote().unwrap();
-            repo.operation().unwrap();
+            drop(Engine::InProcess.status(&checked, &never).unwrap())
         }),
     );
 }
@@ -1000,7 +1040,7 @@ fn a_commits_shallow_edge_is_read_in_its_engine() {
 #[test_case(false ; "before_its_object_stores_were_approved")]
 #[test_case(true ; "once_its_object_stores_were_approved")]
 fn a_cancelled_drawing_diff_ends_its_engine_at_once(approved_first: bool) {
-    let drawn = Drawn::new(SMALL_BASE, &slow_chain());
+    let drawn = Drawn::new(SMALL_BASE, &slow_chain(TIP));
     let (trigger, cancel) = CancelToken::new();
     let ctx = context(cancel);
     let call = drawn.call();
@@ -1417,6 +1457,237 @@ fn a_walk_reaching_an_object_rebuilt_past_the_memory_cap_is_refused(
     #[cfg(target_os = "linux")]
     assert!(peak_memory() < peak + PARENT_GROWTH);
     engine.noop().unwrap();
+}
+
+/// A [`Runner`] for operations refused before they run git.
+#[cfg(target_os = "linux")]
+struct Refused;
+
+#[cfg(target_os = "linux")]
+impl Runner for Refused {
+    fn run(&self, command: Command, _: Duration) -> Result<Ran, String> {
+        panic!("a refused operation ran {command:?}");
+    }
+}
+
+/// A repository whose only ref is a tag that takes the engine a while to rebuild.
+#[cfg(target_os = "linux")]
+fn slow_tag() -> TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = gix::init(dir.path()).unwrap();
+    let objects = repo.git_dir().join(OBJECTS);
+    let tag = write_pack_of(&objects, Kind::Tag, SMALL_BASE, &slow_chain(SWOLLEN_TAG));
+    fs::write(repo.git_dir().join(TAG_REF), format!("{tag}\n")).unwrap();
+    dir
+}
+
+/// An operation that checks the refs of a name before it runs git reads them in its engine, so a
+/// tag of that name that takes past the time limit to peel refuses it within a second of that
+/// limit.
+#[cfg(target_os = "linux")]
+#[test_case(|repo| ops::switch(repo, &Refused, SwitchRequest { branch: TAG.to_owned(), refuse_dirty: None, fast_forward: false }) ; "a_switch")]
+#[test_case(|repo| ops::branch(repo, &Refused, BranchRequest { name: TAG.to_owned(), from: None }) ; "a_new_branch")]
+#[test_case(|repo| ops::delete_branch(repo, &Refused, DeleteBranchRequest { name: TAG.to_owned(), force: true }) ; "a_branch_deletion")]
+#[test_case(|repo| ops::delete_remote_branch(repo, &Refused, DeleteRemoteBranchRequest { name: TAG.to_owned() }) ; "a_remote_branch_deletion")]
+#[test_case(|repo| ops::delete_tag(repo, &Refused, DeleteTagRequest { name: TAG.to_owned() }) ; "a_tag_deletion")]
+#[test_case(|repo| ops::tag(repo, &Refused, TagRequest { name: TAG.to_owned(), id: ABSENT_COMMIT.to_owned(), message: None }) ; "a_new_tag")]
+fn an_operation_whose_refs_peel_past_the_time_limit_is_refused_within_a_second_of_it(
+    operation: fn(&Repo) -> Result<GitOutput, OpsError>,
+) {
+    let dir = slow_tag();
+    start_from(PathBuf::from(BINARY), SHORT);
+    let repo = Repo::discover(dir.path()).unwrap();
+    let started = Instant::now();
+    let refused = operation(&repo);
+    assert!(
+        matches!(
+            refused,
+            Err(OpsError::Scm(ScmError::TimeLimit(seconds))) if seconds == SHORT.time.as_secs()
+        ),
+        "{refused:?}"
+    );
+    assert!(
+        started.elapsed() < SHORT.time + TIME_LIMIT_GRACE,
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+/// An operation peels only the refs of the names it checks, so a tag of another name that takes
+/// past the time limit to peel never holds it up.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_operation_peels_only_the_refs_it_names() {
+    let dir = slow_tag();
+    start_from(PathBuf::from(BINARY), SHORT);
+    let repo = Repo::discover(dir.path()).unwrap();
+    let request = DeleteTagRequest {
+        name: TOPIC.to_owned(),
+    };
+    let refused = ops::delete_tag(&repo, &Refused, request);
+    assert!(
+        matches!(&refused, Err(OpsError::NoSuchTag(name)) if name == TOPIC),
+        "{refused:?}"
+    );
+}
+
+/// A worktree whose `HEAD` commit and whose index's blob of [`TEXT`] each rebuild through a
+/// delta of `chain` ending in what they hold, over a base of `base_size` bytes. The index holds
+/// [`TEXT`] at each of `stages`, and the worktree holds it as [`WORKTREE_TEXT`].
+struct Written {
+    dir: TempDir,
+    blob: ObjectId,
+}
+
+impl Written {
+    fn new(
+        limits: Limits,
+        base_size: u64,
+        chain: fn(&'static [u8]) -> Vec<Link>,
+        stages: &[Stage],
+    ) -> Self {
+        start_from(PathBuf::from(BINARY), limits);
+        let dir = tempfile::tempdir().unwrap();
+        let repo = gix::init(dir.path()).unwrap();
+        let objects = repo.git_dir().join(OBJECTS);
+        let blob = write_pack_of(&objects, Kind::Blob, base_size, &chain(TIP));
+        let commit = write_pack_of(&objects, Kind::Commit, base_size, &chain(SWOLLEN_COMMIT));
+        fs::write(repo.git_dir().join(HEAD), format!("{commit}\n")).unwrap();
+        let state = gix::index::State::new(repo.object_hash());
+        let mut index = gix::index::File::from_state(state, repo.index_path());
+        for stage in stages {
+            index.dangerously_push_entry(
+                Default::default(),
+                blob,
+                Flags::from_stage(*stage),
+                Mode::FILE,
+                TEXT.into(),
+            );
+        }
+        index
+            .write(Default::default(), SharedPermissions::Umask)
+            .unwrap();
+        fs::write(dir.path().join(TEXT), WORKTREE_TEXT).unwrap();
+        Self { dir, blob }
+    }
+
+    /// The index's and the worktree's bytes, and whether `index.lock` is there.
+    fn written(&self) -> (Vec<u8>, Vec<u8>, bool) {
+        let git_dir = self.dir.path().join(DOT_GIT);
+        (
+            fs::read(git_dir.join(INDEX)).unwrap(),
+            fs::read(self.dir.path().join(TEXT)).unwrap(),
+            git_dir.join(INDEX_LOCK).exists(),
+        )
+    }
+
+    /// Runs `write` on [`TEXT`], as the workbench runs it, and what refused it.
+    fn refusal(&self, write: GitWrite) -> String {
+        let repo = Repo::discover(self.dir.path()).unwrap();
+        let root = Root::new(self.dir.path()).unwrap();
+        let refused = match write {
+            GitWrite::Discard => repo
+                .seen(&[TEXT])
+                .and_then(|seen| repo.discard(&seen))
+                .map_err(|error| error.to_string()),
+            GitWrite::Unstage => repo.unstage(TEXT).map_err(|error| error.to_string()),
+            GitWrite::StageHunk => {
+                let edit = HunkEdit {
+                    path: TEXT.to_owned(),
+                    from: None,
+                    action: HunkAction::Stage,
+                    before: LineRange { start: 1, len: 1 },
+                    after: LineRange { start: 1, len: 1 },
+                    old_hash: String::new(),
+                    new_hash: String::new(),
+                };
+                repo.apply_hunk(&root, &edit)
+                    .map_err(|error| error.to_string())
+            }
+            GitWrite::Resolve => {
+                let id = Some(self.blob.to_string());
+                let expected = Expected {
+                    stage_ids: ConflictStages {
+                        base: None,
+                        current: id.clone(),
+                        incoming: id,
+                    },
+                    result_hash: repo
+                        .working_result(&root, TEXT)
+                        .unwrap()
+                        .map(|file| file.hash),
+                };
+                let current = Resolution::Choice(Choice::Current);
+                repo.resolve(&root, TEXT, &current, &expected, true)
+                    .map_err(|error| error.to_string())
+            }
+        };
+        refused.unwrap_err()
+    }
+}
+
+/// A write the workbench makes from what git holds.
+#[derive(Clone, Copy)]
+enum GitWrite {
+    Discard,
+    Unstage,
+    StageHunk,
+    Resolve,
+}
+
+impl GitWrite {
+    /// The index stages of [`TEXT`] the write starts from.
+    fn stages(self) -> &'static [Stage] {
+        match self {
+            Self::Resolve => &[Stage::Ours, Stage::Theirs],
+            _ => &[Stage::Unconflicted],
+        }
+    }
+}
+
+fn swelling(tip: &'static [u8]) -> Vec<Link> {
+    vec![Link::Insert(tip)]
+}
+
+/// A write whose objects rebuild past the memory cap is refused with that cap in the engine that
+/// reads them, never the process that writes, which leaves the index and the worktree as they
+/// were and no lock behind.
+#[test_case(GitWrite::Discard ; "a_discard")]
+#[test_case(GitWrite::Unstage ; "an_unstage")]
+#[test_case(GitWrite::StageHunk ; "a_hunk_staged")]
+#[test_case(GitWrite::Resolve ; "a_resolution")]
+fn a_write_from_objects_rebuilt_past_the_memory_cap_is_refused(write: GitWrite) {
+    let written = Written::new(WRITE_LIMITS, HUGE_BASE, swelling, write.stages());
+    let before = written.written();
+    #[cfg(target_os = "linux")]
+    let peak = peak_memory();
+    assert_eq!(
+        written.refusal(write),
+        ScmError::MemoryLimit(SMALL_MEBIBYTES).to_string()
+    );
+    #[cfg(target_os = "linux")]
+    assert!(peak_memory() < peak + PARENT_GROWTH);
+    assert_eq!(written.written(), before);
+    assert!(!before.2);
+    Engine::current().noop().unwrap();
+}
+
+/// A write whose engine is ended at its time limit while it rebuilds the objects the write starts
+/// from leaves the index and the worktree as they were and no lock behind.
+#[cfg(target_os = "linux")]
+#[test_case(GitWrite::Discard ; "a_discard")]
+#[test_case(GitWrite::Unstage ; "an_unstage")]
+#[test_case(GitWrite::StageHunk ; "a_hunk_staged")]
+#[test_case(GitWrite::Resolve ; "a_resolution")]
+fn a_write_whose_engine_ends_at_its_time_limit_writes_nothing(write: GitWrite) {
+    let written = Written::new(WRITE_LIMITS, SMALL_BASE, slow_chain, write.stages());
+    let before = written.written();
+    assert_eq!(
+        written.refusal(write),
+        ScmError::TimeLimit(WRITE_LIMITS.time.as_secs()).to_string()
+    );
+    assert_eq!(written.written(), before);
+    assert!(!before.2);
 }
 
 /// Commits `count` empty commits in the checkout `dir`, each with `message`.

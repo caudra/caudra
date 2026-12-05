@@ -58,6 +58,10 @@ pub struct CommitFile {
 
 /// The most recent `limit` commits reachable from `HEAD`. A repository with no commits yet is
 /// empty rather than an error: a fresh project is a normal thing to be typing in.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "worker-side: only the git engine's job handler reaches it"
+)]
 pub(in crate::scm) fn log_of(
     repo: &Repository,
     limit: usize,
@@ -81,6 +85,10 @@ pub(in crate::scm) fn log_of(
 }
 
 /// The commit `revision`, a full or abbreviated hash, names, in full.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "worker-side: only the git engine's job handler reaches it"
+)]
 pub(in crate::scm) fn detail_of(
     repo: &Repository,
     revision: &str,
@@ -110,6 +118,10 @@ pub(in crate::scm) fn detail_of(
 
 /// Every path a commit changed against its first parent, and how. A root commit is read against
 /// the empty tree, so the first commit of a repository lists its files rather than failing.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "worker-side: only the git engine's job handler reaches it"
+)]
 fn files_of(
     repo: &Repository,
     commit: &gix::Commit<'_>,

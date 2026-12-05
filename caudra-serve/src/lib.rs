@@ -124,7 +124,7 @@ use windows_sys::Win32::Networking::WinSock::{SO_EXCLUSIVEADDRUSE, SOL_SOCKET, s
 
 use acp_socket::{SocketLimits, Sockets};
 #[cfg(feature = "web-ui")]
-use assets::web_ui_build;
+use assets::{print_assets, web_ui_build};
 use auth::{Auth, Hosts, Principal, Secret};
 use connect::Connect;
 use console::print_warning;
@@ -147,7 +147,7 @@ use manage::mcp::McpSignIns;
 use manage::settings;
 use node::{LocalNode, Node, NodeState, Nodes, SELF_FRAME_PREFIX};
 #[cfg(not(feature = "web-ui"))]
-use placeholder::web_ui_build;
+use placeholder::{print_assets, web_ui_build};
 use projects::{Changing, WORKTREE_LIFETIME};
 use push::{Live, LiveNotifier, Notifier, Timing};
 use route::{DirectVia, RoutePath};
@@ -837,6 +837,10 @@ impl Server {
             limits: None,
             model_tests: Arc::default(),
             mcp_sign_ins: McpSignIns::default(),
+            hub_lending: links
+                .as_ref()
+                .ok()
+                .map(|links| Arc::clone(links.hub_accounts())),
         }));
         if let Ok(links) = &links {
             let sessions = HostedSessions::new(Arc::clone(&acp), status, state_dir.clone());

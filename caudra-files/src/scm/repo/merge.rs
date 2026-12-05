@@ -124,7 +124,15 @@ impl From<ConflictKind> for MergeConflictKind {
 
 impl Repo {
     /// How merging commit `head` into commit `base` would go.
-    pub fn mergeability(&self, base: &str, head: &str) -> Result<Mergeability, ScmError> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "worker-side: only the git engine's job handler reaches it"
+    )]
+    pub(in crate::scm) fn mergeability(
+        &self,
+        base: &str,
+        head: &str,
+    ) -> Result<Mergeability, ScmError> {
         let (mut repo, drivers) = self.merge_repository()?;
         let side_labels = side_labels(base, head);
         let (base, head) = (commit_id(&repo, base)?, commit_id(&repo, head)?);
@@ -199,7 +207,11 @@ impl Repo {
     /// found it, such as at both paths of a file renamed apart; any other
     /// is read at `path`, or at `from` on a side with nothing at `path`.
     /// `labels.base` names the merge base, whatever the caller set.
-    pub fn merge_preview(
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "worker-side: only the git engine's job handler reaches it"
+    )]
+    pub(in crate::scm) fn merge_preview(
         &self,
         base: &str,
         head: &str,
@@ -531,6 +543,10 @@ fn same_type(one: Mode, other: Mode) -> bool {
     one == other || (file(one) && file(other))
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "worker-side: only the git engine's job handler reaches it"
+)]
 fn tree_of(repo: &Repository, commit: ObjectId) -> Result<ObjectId, ScmError> {
     Ok(repo
         .find_commit(commit)
@@ -541,6 +557,10 @@ fn tree_of(repo: &Repository, commit: ObjectId) -> Result<ObjectId, ScmError> {
 }
 
 /// The file, symlink or submodule at `path` in `tree`.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "worker-side: only the git engine's job handler reaches it"
+)]
 fn file_at(repo: &Repository, tree: ObjectId, path: &str) -> Result<Option<StageEntry>, ScmError> {
     let entry = repo
         .find_tree(tree)

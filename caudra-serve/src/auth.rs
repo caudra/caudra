@@ -814,13 +814,27 @@ impl Auth {
         self.mac(purpose, message).verify_slice(seal).is_ok()
     }
 
+    /// A digest of `message` for `purpose` that only this server computes,
+    /// which stays while its secret does, so it tells two values apart
+    /// without revealing either.
+    pub(crate) fn keyed_digest(&self, purpose: &str, message: &[u8]) -> Vec<u8> {
+        let mut mac = self.keyed(purpose);
+        mac.update(message);
+        mac.finalize().into_bytes().to_vec()
+    }
+
     fn mac(&self, purpose: &str, message: &[u8]) -> Hmac<Sha256> {
         let generation = self.sign_in().signed_out_all;
+        let mut mac = self.keyed(purpose);
+        mac.update(&generation.to_be_bytes());
+        mac.update(message);
+        mac
+    }
+
+    fn keyed(&self, purpose: &str) -> Hmac<Sha256> {
         let mut mac = Hmac::<Sha256>::new_from_slice(self.secret.0.as_bytes()).expect(ANY_KEY);
         mac.update(purpose.as_bytes());
         mac.update(&[PURPOSE_END]);
-        mac.update(&generation.to_be_bytes());
-        mac.update(message);
         mac
     }
 
@@ -1226,7 +1240,8 @@ pub(crate) mod tests {
     };
     use crate::test_server::{PAGE_PATH, TestServer, own_acp_path, self_path};
     use crate::workbench::{
-        OVERVIEW_PATH, PDF_DIFF_PATH, PUBLISH_PATH, SHEET_CONVERT_PATH, TEMPLATES_PATH,
+        DRAWING_EXPORT_PATH, OVERVIEW_PATH, PDF_DIFF_PATH, PUBLISH_PATH, SHEET_CONVERT_PATH,
+        TEMPLATES_PATH,
     };
 
     const WRONG_TOKEN: &str = "not-a-credential";
@@ -1353,7 +1368,7 @@ pub(crate) mod tests {
         (Method::GET, PAIRING_PATH),
     ];
     /// Every node route that a credential guards, relative to its node.
-    const NODE_ROUTES: [(Method, &str); 30] = [
+    const NODE_ROUTES: [(Method, &str); 31] = [
         (Method::GET, CAPABILITIES_PATH),
         (Method::GET, ACCOUNTS_PATH),
         (Method::POST, ACCOUNTS_REFRESH_PATH),
@@ -1374,6 +1389,7 @@ pub(crate) mod tests {
         (Method::GET, OVERVIEW_PATH),
         (Method::POST, SHEET_CONVERT_PATH),
         (Method::POST, PDF_DIFF_PATH),
+        (Method::POST, DRAWING_EXPORT_PATH),
         (Method::GET, PROJECT_SESSIONS_PATH),
         (Method::GET, WORKTREE_SESSIONS_PATH),
         (Method::GET, SESSION_PATH),

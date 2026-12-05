@@ -104,6 +104,15 @@ mod tests {
         }
     }
 
+    /// The repository at `path`, to write commits in.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "a test fixture opens the repository to write what the test reads"
+    )]
+    fn opened(path: &Path) -> gix::Repository {
+        gix::open(path).expect("a repository")
+    }
+
     fn write_blob(repo: &gix::Repository, content: &str) -> ObjectId {
         repo.write_blob(content.as_bytes()).expect("a blob").into()
     }
@@ -144,7 +153,7 @@ mod tests {
     /// One commit adding `first.txt`, then one modifying it and adding
     /// `second.txt`, so both sides of the listing have something to say.
     fn two_commits(fixture: &Fixture) -> (ObjectId, ObjectId) {
-        let repo = gix::open(&fixture.root).expect("a repository");
+        let repo = opened(&fixture.root);
         let blob = write_blob(&repo, "one\n");
         let root_tree = write_tree(&repo, &[("first.txt", blob)]);
         let root = commit(&repo, "initial\n", root_tree, Vec::new());
@@ -222,7 +231,7 @@ mod tests {
     #[test_case(COMMIT_FILES ; "at the limit")]
     fn commits_at_or_below_the_file_limit_are_complete(count: usize) {
         let fixture = fixture();
-        let repo = gix::open(&fixture.root).unwrap();
+        let repo = opened(&fixture.root);
         let blob = write_blob(&repo, BODY);
         let names: Vec<_> = (0..count).map(|index| format!("file-{index}")).collect();
         let entries: Vec<_> = names.iter().map(|name| (name.as_str(), blob)).collect();

@@ -60,7 +60,6 @@ use super::replace::BUSY;
 use super::replace::{MAX_PREVIEW_BYTES, MAX_PREVIEW_MATCHES};
 use super::streams::{Output, PROTOCOL};
 use super::{ErrorReply, MERGE_CONFLICTS_REASON, NOT_FOUND};
-use crate::SERVE_LIMITS;
 use crate::compression::COMPRESSIBLE_ROUTE;
 use crate::media::{self, PLAYBACK_CACHE};
 use crate::node::{SELF_FRAME_PREFIX, SELF_PREFIX};
@@ -69,6 +68,7 @@ use crate::removals::{Access, Removals};
 use crate::routes::NO_REFERRER;
 use crate::sessions::tests::Message as TranscriptMessage;
 use crate::test_server::{RawReply, Reply, TestServer, gunzip, projects_of, self_path};
+use crate::{Limits, SERVE_LIMITS};
 
 mod board;
 mod caudra;
@@ -108,6 +108,8 @@ const CLOSED_SOCKET: &str = "The workbench socket did not close";
 const REFUSED_SOCKET: &str = "The workbench socket was not refused";
 const LINK: &str = "linked.txt";
 const NESTED_FILE: &str = "new-directory/nested.txt";
+/// One more path than one frame of the git engine carries the blobs of.
+const DISCARD_PATHS: usize = 5;
 const NEW_FILE: &str = "new.txt";
 const NESTED_NEW_FILE: &str = "fresh/deeper/new.txt";
 const SOURCE_DIR: &str = "web";
@@ -232,6 +234,14 @@ impl Fixture {
 
     /// A git project holding the fixture file, served by projects `adjust` sets up.
     fn configured(adjust: impl FnOnce(Projects) -> Projects + Send + 'static) -> Self {
+        Self::configured_within(SERVE_LIMITS, adjust)
+    }
+
+    /// [`Fixture::configured`], on connections that last as `limits` says.
+    fn configured_within(
+        limits: Limits,
+        adjust: impl FnOnce(Projects) -> Projects + Send + 'static,
+    ) -> Self {
         let root = TempDir::new().unwrap();
         git(root.path(), &["init", "-b", MAIN]);
         for (key, value) in [
@@ -252,19 +262,23 @@ impl Fixture {
         fs::write(root.path().join(FILE), ORIGINAL).unwrap();
         git(root.path(), &["add", FILE]);
         git(root.path(), &["commit", "-m", INITIAL]);
-        Self::serving(root, adjust)
+        Self::serving(root, limits, adjust)
     }
 
     /// A project outside git holding the fixture file, browsed by its id.
     fn outside_git() -> Self {
         let root = TempDir::new().unwrap();
         fs::write(root.path().join(FILE), ORIGINAL).unwrap();
-        Self::serving(root, |projects| projects)
+        Self::serving(root, SERVE_LIMITS, |projects| projects)
     }
 
-    fn serving(root: TempDir, adjust: impl FnOnce(Projects) -> Projects + Send + 'static) -> Self {
+    fn serving(
+        root: TempDir,
+        limits: Limits,
+        adjust: impl FnOnce(Projects) -> Projects + Send + 'static,
+    ) -> Self {
         let (sender, receiver) = mpsc::channel();
-        let server = TestServer::start_with_projects(SERVE_LIMITS, move |state| {
+        let server = TestServer::start_with_projects(limits, move |state| {
             let projects = adjust(projects_of(state));
             sender.send(projects.removals()).unwrap();
             projects
@@ -971,7 +985,9 @@ fn git_status_mutations_diff_graph_and_refs(_: ()) {
     assert_eq!(status["unstaged"][0]["status"], "M");
     assert_eq!(status["untracked"][0]["status"], "U");
     assert_eq!(
-        fixture.post("git/stage", json!({"paths": [FILE]})).status,
+        fixture
+            .post("git/stage", json!({"paths": [FILE, "new.txt"]}))
+            .status,
         StatusCode::NO_CONTENT
     );
     assert_eq!(fixture.json("git/status")["staged"][0]["path"], FILE);
@@ -979,9 +995,12 @@ fn git_status_mutations_diff_graph_and_refs(_: ()) {
     assert_eq!(diff["old"], ORIGINAL);
     assert_eq!(diff["new"], CHANGED);
     assert_eq!(
-        fixture.post("git/unstage", json!({"paths": [FILE]})).status,
+        fixture
+            .post("git/unstage", json!({"paths": [FILE, "new.txt"]}))
+            .status,
         StatusCode::NO_CONTENT
     );
+    assert_eq!(fixture.json("git/status")["staged"], json!([]));
     assert_eq!(fixture.json("git/diff?path=hello.txt")["new"], CHANGED);
     assert_eq!(
         fixture
@@ -1406,6 +1425,47 @@ fn discard_restores_binary_contents_and_file_modes(executable: bool) {
         executable
     );
     assert_eq!(fixture.json("git/status")["unstaged"], json!([]));
+}
+
+#[test]
+fn a_discard_refused_partway_through_its_reads_restores_no_file() {
+    let fixture = Fixture::new();
+    let paths: Vec<String> = (0..DISCARD_PATHS)
+        .map(|index| format!("{index}.txt"))
+        .collect();
+    for path in &paths {
+        fs::write(fixture.root.path().join(path), path).unwrap();
+    }
+    let reply = fixture.post("git/stage", json!({ "paths": paths }));
+    assert_eq!(reply.status, StatusCode::NO_CONTENT, "{}", reply.body);
+    let last = git(
+        fixture.root.path(),
+        &["rev-parse", &format!(":{}", paths[DISCARD_PATHS - 1])],
+    );
+    let (folder, file) = last.trim().split_at(2);
+    fs::remove_file(
+        fixture
+            .root
+            .path()
+            .join(".git/objects")
+            .join(folder)
+            .join(file),
+    )
+    .unwrap();
+    for path in &paths {
+        fs::write(fixture.root.path().join(path), CHANGED).unwrap();
+    }
+
+    let reply = fixture.post("git/discard", json!({ "paths": paths }));
+
+    assert_ne!(reply.status, StatusCode::NO_CONTENT, "{}", reply.body);
+    for path in &paths {
+        assert_eq!(
+            fs::read_to_string(fixture.root.path().join(path)).unwrap(),
+            CHANGED,
+            "{path}"
+        );
+    }
 }
 
 #[cfg(unix)]

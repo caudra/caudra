@@ -3,18 +3,15 @@
 
 use caudra_typst::{SKILL, SKILL_GUIDES, SKILL_PAGES};
 
-use crate::tools::native::skill::{BuiltinSkill, parse_frontmatter};
+use crate::tools::native::skill::BuiltinSkill;
+#[cfg(test)]
+use crate::tools::native::skill::snippets::fenced_blocks;
 
-const NAME_FIELD: &str = "name";
-const DESCRIPTION_FIELD: &str = "description";
 const FALLBACK_NAME: &str = "typst";
-const PAGE_PREFIX: char = '/';
 /// The fence of a block that imports a Typst Universe package. It compiles only once the package
 /// is downloaded, so the offline tests skip it and the live download tests compile it.
 #[cfg(test)]
 pub(crate) const PACKAGE_FENCE: &str = "```typst-package";
-#[cfg(test)]
-const CLOSING_FENCE: &str = "```";
 
 /// Every page of the skill: the template pages, then the guides.
 fn pages() -> impl Iterator<Item = &'static (&'static str, &'static str)> {
@@ -23,52 +20,7 @@ fn pages() -> impl Iterator<Item = &'static (&'static str, &'static str)> {
 
 /// The frontmatter names the skill, so `SKILL.md` is the single source for how it is listed.
 pub fn typst_skill() -> BuiltinSkill {
-    let (frontmatter, body) = parse_frontmatter(SKILL);
-    let name = frontmatter
-        .get(NAME_FIELD)
-        .cloned()
-        .unwrap_or_else(|| FALLBACK_NAME.to_owned());
-    let addresses = pages()
-        .map(|(page, _)| format!("`{name}{PAGE_PREFIX}{page}`"))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let skill_name = name.clone();
-    BuiltinSkill {
-        description: frontmatter
-            .get(DESCRIPTION_FIELD)
-            .cloned()
-            .unwrap_or_default(),
-        resolve: Box::new(move |_| (body.clone(), None)),
-        pages: Some(Box::new(move |address, _| {
-            address
-                .strip_prefix(PAGE_PREFIX)
-                .and_then(|wanted| pages().find(|(page, _)| *page == wanted))
-                .map(|(_, text)| (*text).to_owned())
-                .ok_or_else(|| {
-                    format!("`{skill_name}{address}` is not a page of this skill. Its pages are {addresses}.")
-                })
-        })),
-        name,
-    }
-}
-
-/// The fenced blocks of `text` that open with one of `fences`, each a document on its own.
-#[cfg(test)]
-pub(crate) fn fenced_blocks(text: &str, fences: &[&str]) -> Vec<String> {
-    let mut blocks = Vec::new();
-    let mut open: Option<Vec<&str>> = None;
-    for line in text.lines() {
-        match open.as_mut() {
-            Some(lines) if line.trim_end() == CLOSING_FENCE => {
-                blocks.push(lines.join("\n"));
-                open = None;
-            }
-            Some(lines) => lines.push(line),
-            None if fences.contains(&line.trim_end()) => open = Some(Vec::new()),
-            None => {}
-        }
-    }
-    blocks
+    BuiltinSkill::paged(SKILL, FALLBACK_NAME, pages().copied().collect())
 }
 
 /// The skill's one block that imports a Universe package, which the live download tests compile.
@@ -107,7 +59,8 @@ mod tests {
     use crate::code::module::ModuleDoc;
     use crate::code::names::{PDF_MODULE, TYPST_MODULE};
     use crate::code::tool_module::{PDF_DOC, TYPST_DOC};
-    use crate::tools::native::skill::SkillServe;
+    use crate::tools::native::skill::snippets::calls;
+    use crate::tools::native::skill::{PAGE_PREFIX, SkillServe};
 
     const SKILL_FILE: &str = "SKILL.md";
     const HELP_PAGE: &str = "help(\"typst\")";
@@ -125,15 +78,6 @@ mod tests {
     const ORIGINAL_PDF: &str = "original.pdf";
     const ORIGINAL_SOURCE: &str =
         "#set page(paper: \"a4\")\n= Original\n#rect(width: 451pt, height: 210pt)";
-    /// Characters that, right before `pdf.` or `typst.`, make it part of a file name or a word
-    /// rather than a call, as in `report.pdf` or `"pdf"`.
-    const NOT_A_CALL_BEFORE: &str = "._-/\"";
-    const OPEN_CALL: char = '(';
-    const CLOSE_CALL: char = ')';
-    const OPEN_OBJECT: char = '{';
-    const CLOSE_OBJECT: char = '}';
-    const QUOTES: &str = "\"'";
-    const KEY_END: char = ':';
     const NO_CALLS: &str = "names no `pdf` or `typst` call, so the drift check checks nothing";
 
     fn page(name: &str) -> &'static str {
@@ -186,58 +130,6 @@ mod tests {
                 }
             })
             .collect()
-    }
-
-    /// Each `<module>.<member>` that `text` names, with the keys of the options object a call to it
-    /// passes: `pdf.text(path, { pages: 1, blocks: true })` gives `("text", ["pages", "blocks"])`.
-    fn calls<'a>(text: &'a str, module: &str) -> Vec<(&'a str, Vec<&'a str>)> {
-        let prefix = format!("{module}.");
-        text.match_indices(&prefix)
-            .filter(|(at, _)| {
-                text[..*at].chars().next_back().is_none_or(|before| {
-                    !before.is_alphanumeric() && !NOT_A_CALL_BEFORE.contains(before)
-                })
-            })
-            .map(|(at, _)| {
-                let rest = &text[at + prefix.len()..];
-                let end = rest
-                    .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-                    .unwrap_or(rest.len());
-                let keys = rest[end..]
-                    .strip_prefix(OPEN_CALL)
-                    .map(option_keys)
-                    .unwrap_or_default();
-                (&rest[..end], keys)
-            })
-            .collect()
-    }
-
-    /// The keys of the objects passed directly in the arguments that open `arguments`, up to the
-    /// parenthesis that closes the call.
-    fn option_keys(arguments: &str) -> Vec<&str> {
-        let (mut parentheses, mut braces, mut quote) = (1, 0, None);
-        let mut keys = Vec::new();
-        for (at, c) in arguments.char_indices() {
-            match (quote, c) {
-                (Some(open), _) if c == open => quote = None,
-                (Some(_), _) => {}
-                (None, _) if QUOTES.contains(c) => quote = Some(c),
-                (None, OPEN_CALL) => parentheses += 1,
-                (None, CLOSE_CALL) if parentheses == 1 => break,
-                (None, CLOSE_CALL) => parentheses -= 1,
-                (None, OPEN_OBJECT) => braces += 1,
-                (None, CLOSE_OBJECT) => braces -= 1,
-                (None, KEY_END) if parentheses == 1 && braces == 1 => {
-                    let before = arguments[..at].trim_end();
-                    let start = before
-                        .rfind(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-                        .map_or(0, |found| found + 1);
-                    keys.push(&before[start..]);
-                }
-                (None, _) => {}
-            }
-        }
-        keys
     }
 
     fn help_texts() -> impl Iterator<Item = &'static str> {

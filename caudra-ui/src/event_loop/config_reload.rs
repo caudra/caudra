@@ -794,12 +794,15 @@ impl EventLoop<'_> {
                 self.ctx.config_problems.clear(SETTINGS_FILE);
                 let packs_switched =
                     self.ctx.config.builtin_skills.packs() != config.agent.builtin_skills.packs();
+                let skills_switched = self.ctx.config.builtin_skills != config.agent.builtin_skills;
                 self.ctx.config = config.agent;
                 for runtime in &mut self.sessions {
                     runtime.app.settings.task_model_choice = self.ctx.config.task_model_choice;
                 }
                 if packs_switched {
                     self.apply_skill_packs(cwd, local, report);
+                } else if skills_switched {
+                    skill::refresh(ToolRegistry::global());
                 }
                 for runtime in self
                     .sessions
@@ -1144,9 +1147,12 @@ pub(super) mod tests {
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
+    use caudra_agent::code::drawing::skill::slide_decks_skill;
     use caudra_agent::config_watch::{ConfigSource, WatchRoots};
     use caudra_agent::prompt::profile::{PROFILE_DIR, PROFILE_EXTENSION, PromptProfileCatalog};
     use caudra_agent::session::turn::ModelSlot;
+    use caudra_agent::tools::ToolRegistry;
+    use caudra_agent::tools::native::skill::{self, install_builtin_skill, remove_builtin_skill};
     use caudra_agent::{AgentConfig, PromptAdmission};
     use caudra_config::CacheWarmingMode;
     use caudra_config::files::PERMISSIONS;
@@ -1176,7 +1182,7 @@ pub(super) mod tests {
         websearch_env_changed, websearch_saved,
     };
     use crate::AppSession;
-    use crate::components::test_model;
+    use crate::components::{register_native_tools, test_model};
 
     const NOW_SUFFIX: &str = ApplyTiming::Now.suffix();
     const LIVE_SUFFIX: &str = ApplyTiming::NextTurn.suffix();
@@ -1506,6 +1512,61 @@ pub(super) mod tests {
 
         assert!(started.is_ok(), "{started:?}");
         assert_eq!(warm_sent, Ok(sends), "{WARMER_UNREACHED}");
+    }
+
+    fn switch_slide_decks(on: bool) {
+        let skill = slide_decks_skill();
+        if on {
+            install_builtin_skill(skill);
+        } else {
+            remove_builtin_skill(&skill.name);
+        }
+    }
+
+    /// Settings that keep `agent` but switch the `slide-decks` skill, installing or removing it
+    /// as the binary's reloader does.
+    fn switching_slide_decks(agent: AgentConfig, on: bool) -> SettingsReloader {
+        Arc::new(move |_| {
+            let mut config = RawConfig::default()
+                .into_config(false)
+                .map_err(|error| error.to_string())?;
+            config.agent = agent.clone();
+            config.agent.builtin_skills.slide_decks = on;
+            switch_slide_decks(on);
+            Ok(config)
+        })
+    }
+
+    /// The skill catalog a tab already read lists a builtin skill once its switch turns it on,
+    /// and drops it once the switch turns it off.
+    #[test_case(true, false ; "turned_off")]
+    #[test_case(false, true ; "turned_on")]
+    fn a_builtin_skill_switch_reaches_a_catalog_already_read(before: bool, after: bool) {
+        register_native_tools();
+        let name = slide_decks_skill().name;
+        let listed = || {
+            skill::inventory(ToolRegistry::global())
+                .iter()
+                .any(|entry| entry.name == name)
+        };
+        switch_slide_decks(before);
+        let global = TempDir::new().unwrap();
+        let mut terminal = undrawn_terminal();
+        let (tab, ctx) =
+            idle_runtime_configured(|ctx| ctx.config.builtin_skills.slide_decks = before);
+        assert_eq!(listed(), before);
+        let mut reload = unwatched(&ctx.permissions.project_cwd(), roots(global.path()));
+        reload.reloader = switching_slide_decks(ctx.config.clone(), after);
+        let mut event_loop = quiet_event_loop(&mut terminal, vec![tab], ctx, reload);
+
+        fs::write(global.path().join(SETTINGS_FILE), SETTINGS).unwrap();
+        event_loop.apply_config_change(ConfigChange {
+            root: None,
+            sources: BTreeSet::from([ConfigSource::Settings]),
+        });
+        cancel_tabs(&mut event_loop);
+
+        assert_eq!(listed(), after);
     }
 
     #[test]

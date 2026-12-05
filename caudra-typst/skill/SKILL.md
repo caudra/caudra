@@ -1,6 +1,6 @@
 ---
 name: typst
-description: Write Typst 0.15.1 documents and compile them to PDF, PNG or SVG with the `typst` module of the code tool. Use for reports, letters, invoices, CVs, slides, papers, any PDF or typesetting work, converting LaTeX or Markdown to PDF, and rebuilding a PDF as an editable Typst document. Load before writing the first `.typ` file.
+description: Write Typst 0.15.1 documents and compile them to PDF, PNG or SVG with the `typst` module of the code tool. Use for reports, letters, invoices, CVs, papers, Typst decks when the user asks for Typst, any PDF or typesetting work, converting LaTeX or Markdown to PDF, and rebuilding a PDF as an editable Typst document. Load before writing the first `.typ` file.
 ---
 
 # Typst

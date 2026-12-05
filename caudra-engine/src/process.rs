@@ -70,7 +70,7 @@ const FAST_FAILED: u32 = 0xC000_0409;
 /// The status a Windows process ends with when its stack overflows.
 #[cfg(windows)]
 const STACK_OVERFLOW: u32 = 0xC000_00FD;
-const CALL_INPUT: &str = "the call's input";
+pub const CALL_INPUT: &str = "the call's input";
 #[cfg(not(target_os = "linux"))]
 const NOT_ABSOLUTE: &str = "the path of the running Caudra binary is not absolute";
 

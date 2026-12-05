@@ -41,6 +41,10 @@ struct GitMetadata {
 }
 
 impl GitMetadata {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "a metadata helper: reads only the repository's paths"
+    )]
     fn discover(root: &Path) -> Self {
         let Ok(repo) = workcell_git::discover(root) else {
             return Self::default();

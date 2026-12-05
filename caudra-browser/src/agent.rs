@@ -14,6 +14,7 @@ use url::Url;
 
 use crate::approval::{self, APPROVAL_NEEDS_SESSION, Approval};
 use crate::codrive::{CoDrive, RunEvent};
+use crate::deck_export::{EXPORT_NEEDS_SERVER, ExportOptions};
 use crate::hold::{AWAIT_SLICE, HandBack, Held};
 use crate::names;
 use crate::observe::{self, Op};
@@ -34,7 +35,7 @@ pub const NO_MATCH: &str = "no element of the page matches the selector";
 pub const ONE_CONDITION: &str = "a wait takes one of text, selector and url";
 /// What a terminal and the server it reaches over the control socket say to each other about the
 /// agent's calls. Raise it when [`AgentCall`] or [`AgentReply`] changes shape or meaning.
-pub const AGENT_PROTOCOL_VERSION: u32 = 11;
+pub const AGENT_PROTOCOL_VERSION: u32 = 12;
 /// Where a terminal posts an [`AgentCall`], with the server's secret, below the prefix of the
 /// server's own node.
 pub const AGENT_PATH: &str = "/browser/agent";
@@ -255,6 +256,13 @@ pub enum AgentRequest {
         page: String,
         frame: Frame,
     },
+    /// Exports the deck of slides the drawing file `drawing`, in base64, holds, answered with
+    /// [`crate::deck_export::Exported`]'s shape; the caller writes the files. Only the server runs it, which holds the
+    /// print page.
+    DrawingExport {
+        drawing: String,
+        options: ExportOptions,
+    },
     /// Loads `url` for webfetch in a throwaway context nobody sees, every request it makes held
     /// to `rules`, and answers with [`PageHtml`]'s shape. Never the agent's to ask.
     Prerender {
@@ -396,6 +404,7 @@ impl AgentRequest {
                 | Self::Network { .. }
                 | Self::WaitFor { .. }
                 | Self::Render { .. }
+                | Self::DrawingExport { .. }
                 | Self::Prerender { .. }
                 | Self::AwaitHandBack { .. }
         )
@@ -420,6 +429,7 @@ impl AgentRequest {
             Self::Status
             | Self::Open { .. }
             | Self::Render { .. }
+            | Self::DrawingExport { .. }
             | Self::Prerender { .. }
             | Self::Download { .. } => None,
         }
@@ -630,6 +640,9 @@ pub async fn run(
             Ok(json!({ "tab": admitted.tab, "ok": true }))
         }
         AgentRequest::Render { page, frame } => render::screenshot(&browser, &page, frame).await,
+        AgentRequest::DrawingExport { .. } => {
+            Err(BrowserError::Refused(EXPORT_NEEDS_SERVER.to_owned()))
+        }
         AgentRequest::Prerender {
             url,
             rules,

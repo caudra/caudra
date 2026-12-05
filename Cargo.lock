@@ -12993,13 +12993,10 @@ dependencies = [
 name = "workcell-source-code-graph"
 version = "0.2.0-preview.17"
 dependencies = [
- "gix",
  "lru 0.19.0",
  "proptest",
  "sha2 0.11.1",
- "tempfile",
  "test-case",
- "workcell-git",
  "workcell-source-languages",
  "workcell-syntax-runtime",
  "workspace-hack",

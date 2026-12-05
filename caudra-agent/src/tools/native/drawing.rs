@@ -14,6 +14,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
+use caudra_browser::render::Theme;
 use caudra_files::fs::read::{SaveError, replace_snapshot};
 use caudra_storage::media::{MediaHash, MediaStore, StoredMedia};
 use caudra_storage::paths::incremental_canonicalize;
@@ -26,7 +27,7 @@ use crate::agent::tool_dispatch::unasked_read_target;
 use crate::code::drawing::diff::diff;
 use crate::code::drawing::output::tally;
 use crate::code::drawing::{
-    Camera, Change, Description, DrawingAction, DrawingError, DrawingOutput, Filter,
+    Camera, Change, Deck, Description, DrawingAction, DrawingError, DrawingOutput, Filter,
     MAX_FILE_BYTES, Scene, Unbound, create, read_drawing, require_excalidraw, within_bound,
 };
 use crate::code::editors;
@@ -36,12 +37,16 @@ use crate::permissions::{
     PermissionAuthorityProfile, PermissionResourceAccess, PermissionResourceKind, PermissionRisk,
     filesystem_permission_resource,
 };
+use crate::tools::native::drawing_export::{
+    DeckCall, EXPORT_ACTION, FORMAT_FIELD, FORMATS, NOTES_FIELD, RENDER_ACTION, SLIDES_FIELD,
+    STEP_FIELD, STEPS_FIELD, THEME_FIELD, TO_FIELD,
+};
+use crate::tools::native::media_diff_call::{self, DiffCall};
 use crate::tools::registry::{
     BoxFuture, ExecFuture, HeaderFuture, HeaderResult, ParseError, PermissionIntent,
     PermissionScopes, PlanModeAccess, Tool, ToolEffect, ToolError, ToolExecResult, ToolFailure,
     ToolInvocation,
 };
-use crate::tools::native::media_diff_call::{self, DiffCall};
 use crate::tools::{DescriptionContext, ToolAudience, ToolContext, relative_path, resolve_path};
 use crate::types::ToolOutput;
 
@@ -76,6 +81,9 @@ const READ_ONLY_NOW: &str = "It is read-only now: ";
 const MORE_CHANGED: &str = "more drawings changed (since your last drawing call)";
 const MORE_LATER: &str =
     "Read them with drawing.read, or a later turn reports what changed in each.";
+const ELEMENT_NOUN: &str = "element";
+const SLIDE_NOUN: &str = "slide";
+const ISSUE_NOUN: &str = "issue";
 /// The most changed drawings one turn's start reports in full.
 const MAX_REPORTED: usize = 3;
 /// The drawings past [`MAX_REPORTED`] a turn's start names before it counts the rest.
@@ -96,7 +104,7 @@ impl Tool for DrawingTool {
         let actions: Vec<&str> = DrawingAction::ALL
             .iter()
             .map(|action| action.name())
-            .chain([media_diff_call::ACTION])
+            .chain([media_diff_call::ACTION, RENDER_ACTION, EXPORT_ACTION])
             .collect();
         json!({"type": "object", "properties": {
             ACTION_FIELD: {"type": "string", "enum": actions},
@@ -108,6 +116,13 @@ impl Tool for DrawingTool {
             ID_FIELD: {"type": "string", "description": "For update: the element"},
             PROPS_FIELD: {"type": "object", "description": "For update: the fields to change"},
             media_diff_call::AGAINST_FIELD: {"description": "For diff: another .excalidraw file, a branch, tag or commit id, or a version an earlier call returned"},
+            SLIDES_FIELD: {"type": "array", "items": {"type": "integer"}, "description": "For render and export: the slides by their number in Present"},
+            STEP_FIELD: {"type": "integer", "description": "For render: the step each slide shows"},
+            STEPS_FIELD: {"type": "boolean", "description": "For export: a page per step"},
+            NOTES_FIELD: {"type": "boolean", "description": "For export: a handout with each slide's notes"},
+            THEME_FIELD: {"type": "string", "enum": [Theme::Light.name(), Theme::Dark.name()], "description": "For render and export: the theme"},
+            TO_FIELD: {"type": "string", "description": "For export: the .pdf or .png file, or a folder for PNGs"},
+            FORMAT_FIELD: {"type": "string", "enum": FORMATS, "description": "For export: pdf or png, else what `to` names"},
         }, "required": [ACTION_FIELD, PATH_FIELD], "additionalProperties": false})
     }
 
@@ -124,12 +139,17 @@ impl Tool for DrawingTool {
     }
 
     fn parse(&self, input: &Value) -> Result<Box<dyn ToolInvocation>, ParseError> {
-        if input.get(ACTION_FIELD).and_then(Value::as_str) == Some(media_diff_call::ACTION) {
-            let path = required(input, PATH_FIELD)?;
-            return DiffCall::parse(MediaKind::Drawing, path, input)
-                .map(|call| Box::new(call) as Box<dyn ToolInvocation>);
+        match input.get(ACTION_FIELD).and_then(Value::as_str) {
+            Some(media_diff_call::ACTION) => {
+                let path = required(input, PATH_FIELD)?;
+                DiffCall::parse(MediaKind::Drawing, path, input)
+                    .map(|call| Box::new(call) as Box<dyn ToolInvocation>)
+            }
+            Some(action @ (RENDER_ACTION | EXPORT_ACTION)) => {
+                DeckCall::parse(input, action).map(|call| Box::new(call) as Box<dyn ToolInvocation>)
+            }
+            _ => DrawingCall::parse(input).map(|call| Box::new(call) as Box<dyn ToolInvocation>),
         }
-        DrawingCall::parse(input).map(|call| Box::new(call) as Box<dyn ToolInvocation>)
     }
 }
 
@@ -143,6 +163,7 @@ enum Request {
         app_state: Option<Map<String, Value>>,
     },
     Read(Filter),
+    Slides,
     Edit(Edit),
 }
 
@@ -178,7 +199,10 @@ fn invalid(message: impl Into<String>) -> ParseError {
 }
 
 /// The input's `name` field, or `None` when it is absent or null.
-fn field<T: DeserializeOwned>(input: &Value, name: &str) -> Result<Option<T>, ParseError> {
+pub(super) fn field<T: DeserializeOwned>(
+    input: &Value,
+    name: &str,
+) -> Result<Option<T>, ParseError> {
     match input.get(name) {
         None | Some(Value::Null) => Ok(None),
         Some(value) => T::deserialize(value)
@@ -187,7 +211,7 @@ fn field<T: DeserializeOwned>(input: &Value, name: &str) -> Result<Option<T>, Pa
     }
 }
 
-fn required<T: DeserializeOwned>(input: &Value, name: &str) -> Result<T, ParseError> {
+pub(super) fn required<T: DeserializeOwned>(input: &Value, name: &str) -> Result<T, ParseError> {
     field(input, name)?.ok_or_else(|| invalid(format!("{name} is required")))
 }
 
@@ -213,6 +237,7 @@ impl DrawingCall {
                 props: required(input, PROPS_FIELD)?,
             }),
             DrawingAction::Delete => Request::Edit(Edit::Delete(required(input, IDS_FIELD)?)),
+            DrawingAction::Slides => Request::Slides,
         };
         Ok(Self {
             action,
@@ -261,7 +286,11 @@ pub(super) fn tool_error(error: DrawingError) -> ToolError {
 /// The canonical path of the drawing a call naming `raw` from `cwd` works on, every link and `..`
 /// resolved, which permissions, versions, reads and writes all use: an existing file's own path,
 /// or for a drawing `create` makes, its folder's with the name appended.
-fn locate(raw: &str, cwd: &Path, action: DrawingAction) -> Result<PathBuf, DrawingError> {
+pub(super) fn locate(
+    raw: &str,
+    cwd: &Path,
+    action: DrawingAction,
+) -> Result<PathBuf, DrawingError> {
     let named = resolve_path(raw, cwd).map_err(DrawingError::Path)?;
     let path = incremental_canonicalize(Path::new(&named))
         .ok_or_else(|| DrawingError::Path(format!("{named} cannot be resolved")))?;
@@ -405,6 +434,15 @@ struct Described<'a> {
     drawing: &'a Description,
 }
 
+/// What a snippet receives from `slides`: the drawing's version and its deck.
+#[derive(Serialize)]
+struct Presented<'a> {
+    path: String,
+    version: String,
+    #[serde(flatten)]
+    deck: &'a Deck,
+}
+
 /// What a call works with besides its own input.
 struct Session {
     store: MediaStore,
@@ -453,6 +491,11 @@ impl Session {
                 let current = read_drawing(path)?;
                 let description = Scene::load(&current)?.describe(filter);
                 return Ok(self.read(path, self.keep(path, &current)?, &description));
+            }
+            Request::Slides => {
+                let current = read_drawing(path)?;
+                let deck = Scene::load(&current)?.slides()?;
+                return Ok(self.slides(path, self.keep(path, &current)?, &deck));
             }
             Request::Edit(edit) => edit,
         };
@@ -546,6 +589,34 @@ impl Session {
         });
         let output = DrawingOutput::of(
             DrawingAction::Read,
+            path.display().to_string(),
+            media,
+            &Change::default(),
+            text,
+        );
+        (output, value)
+    }
+
+    fn slides(&self, path: &Path, media: StoredMedia, deck: &Deck) -> (DrawingOutput, Value) {
+        let shown = self.shown(path);
+        let issues = deck.issues.len()
+            + deck
+                .slides
+                .iter()
+                .map(|slide| slide.issues.len())
+                .sum::<usize>();
+        let text = format!(
+            "Read the slides of {shown}: {}, {}.",
+            counted(deck.count, SLIDE_NOUN),
+            counted(issues, ISSUE_NOUN)
+        );
+        let value = json!(Presented {
+            path: shown,
+            version: media.sha256.to_string(),
+            deck,
+        });
+        let output = DrawingOutput::of(
+            DrawingAction::Slides,
             path.display().to_string(),
             media,
             &Change::default(),
@@ -673,9 +744,13 @@ fn named(items: &[impl Display]) -> String {
 }
 
 fn elements(count: usize) -> String {
+    counted(count, ELEMENT_NOUN)
+}
+
+fn counted(count: usize, noun: &str) -> String {
     match count {
-        1 => "1 element".to_owned(),
-        count => format!("{count} elements"),
+        1 => format!("1 {noun}"),
+        count => format!("{count} {noun}s"),
     }
 }
 
@@ -909,9 +984,12 @@ mod tests {
         let project = Project::new();
         let (created, _) = project.created();
         assert_eq!(created.before_media, None);
-        let (read, _) = project.call(json!({"action": "read", "path": FLOW})).unwrap();
+        let (read, _) = project
+            .call(json!({"action": "read", "path": FLOW}))
+            .unwrap();
         assert_eq!(read.before_media, None);
-        let camera = json!({"type": "cameraUpdate", "x": 0.0, "y": 0.0, "width": 800.0, "height": 600.0});
+        let camera =
+            json!({"type": "cameraUpdate", "x": 0.0, "y": 0.0, "width": 800.0, "height": 600.0});
         let (unchanged, _) = project
             .call(json!({"action": "add", "path": FLOW, "elements": [camera]}))
             .unwrap();
@@ -1013,6 +1091,74 @@ mod tests {
             .unwrap();
         assert_eq!(saved["startBinding"]["elementId"], "a");
         assert_eq!(saved["endBinding"].is_null(), missed.is_some());
+    }
+
+    #[test]
+    fn slides_lists_the_deck_in_present_order_without_writing() {
+        let project = Project::new();
+        let deck = json!([
+            { "type": "slide", "name": "Goals", "notes": "Why [step] how", "elements": [
+                { "type": "text", "id": "goal", "x": 100, "y": 100, "text": "Ship it", "fontSize": 48 },
+                { "type": "rectangle", "id": "later", "x": 100, "y": 300, "step": 1 },
+            ] },
+            { "type": "slide", "id": "intro", "name": "1 Intro", "hidden": true, "elements": [
+                { "type": "text", "x": 100, "y": 100, "text": "Hello", "fontSize": 48 },
+            ] },
+        ]);
+        project
+            .call(json!({"action": "create", "path": FLOW, "elements": deck}))
+            .unwrap();
+        let before = fs::read(project.path(FLOW)).unwrap();
+        let (output, value) = project
+            .call(json!({"action": "slides", "path": FLOW}))
+            .unwrap();
+        assert_eq!(output.action, DrawingAction::Slides);
+        assert_eq!(fs::read(project.path(FLOW)).unwrap(), before);
+        let listed: Vec<(Value, Value, Value, Value)> = value["slides"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|slide| {
+                (
+                    slide["number"].clone(),
+                    slide["title"].clone(),
+                    slide["steps"].clone(),
+                    slide["hidden"].clone(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                (json!(1), json!("Intro"), json!(0), json!(true)),
+                (json!(2), json!("Goals"), json!(1), json!(false)),
+            ]
+        );
+        assert_eq!(value["slides"][0]["id"], "intro");
+        assert_eq!(value["slides"][1]["notes"], "Why [step] how");
+        assert_eq!(value["issues"], json!([]), "{value}");
+        let (_, read) = project
+            .call(json!({"action": "read", "path": FLOW, "ids": ["later", "intro"]}))
+            .unwrap();
+        let settings: Vec<&Value> = read["elements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|element| &element["slide"])
+            .collect();
+        assert_eq!(
+            settings,
+            [&json!({ "step": 1 }), &json!({ "hidden": true })]
+        );
+    }
+
+    #[test]
+    fn slides_asks_as_a_read_does() {
+        let call = DrawingTool
+            .parse(&json!({"action": "slides", "path": FLOW}))
+            .unwrap();
+        assert_eq!(call.plan_mode_access(), PlanModeAccess::ReadOnly);
+        assert_eq!(call.call_effect(ToolEffect::Mutating), ToolEffect::ReadOnly);
     }
 
     #[test]

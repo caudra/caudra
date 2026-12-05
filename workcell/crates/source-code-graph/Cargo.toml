@@ -8,24 +8,15 @@ repository.workspace = true
 rust-version.workspace = true
 version.workspace = true
 
-[features]
-default = ["git"]
-# Repository history signals. Optional because the graph is complete without them: a caller with no
-# repository, or one that does not want to pay for a history walk, gets the same symbol graph.
-git = ["dep:gix", "dep:workcell-git"]
-
 [dependencies]
-gix = { workspace = true, optional = true }
 lru.workspace = true
 sha2 = { workspace = true, default-features = true }
-workcell-git = { workspace = true, optional = true }
 workcell-source-languages.workspace = true
 workcell-syntax-runtime.workspace = true
 workspace-hack.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
-tempfile.workspace = true
 test-case.workspace = true
 
 [lints]

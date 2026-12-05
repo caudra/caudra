@@ -44,6 +44,7 @@ use unicode_width::UnicodeWidthStr;
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::iter;
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -76,9 +77,9 @@ use scm::graph::Range;
 use scm::hunk::ChangeDiff;
 use scm::media::MediaJob;
 use scm::remote::{RemoteOp, RemoteOps};
-use scm::repo::{BlobSides, Change, Commit, HunkEdit, ScmError};
+use scm::repo::{BlobSides, Change, Commit, CommitPath, HunkEdit, ScmError};
 use scm::syntax_diffs::SyntaxDiffs;
-use scm::{MIN_SECTION_ROWS, Scm, Section};
+use scm::{Conflicting, MIN_SECTION_ROWS, Opening, Scm, Section, Write, Written};
 use scroll::{Scrollbar, ScrollbarMouse};
 use search::Search;
 use view::{Control, TabHit, TabPart, Toggle};
@@ -127,6 +128,8 @@ const LISTING_INCOMPLETE: &str =
     "Remote file listing is incomplete; keeping previously loaded entries";
 const MAX_REMOTE_READS: usize = 8;
 const LOCAL_REMOTE_OPS: &str = "Fetch, pull and push need a repository on this machine";
+const WRITING: &str = "Writing the change";
+const STILL_WRITING: &str = "Still writing the last change. Try again once it is done";
 const LOCAL_GRAPH_SOURCE: &str = "Only a repository on this machine can switch the graph's history";
 /// Where a workspace session files the tabs it synthesises from the repository,
 /// which name no path the workspace itself would serve.
@@ -1322,15 +1325,66 @@ impl Workbench {
         self.discarding = None;
     }
 
-    /// Lists a status, lays out the graph and opens a change's diff once
-    /// their reads landed.
+    /// Lists a status, lays out the graph, opens what a commit changed and
+    /// opens a diff or a conflict once their reads landed.
     fn land_scm_reads(&mut self) -> bool {
         let listed = self.scm.land_status();
         if listed {
             self.apply_marks();
         }
         let graphed = self.scm.land_graph();
-        self.land_change_diff() || listed || graphed
+        let filed = self.land_files();
+        let opened = self.land_sides();
+        let conflicted = self.land_conflict();
+        let written = self.land_write();
+        listed || graphed || filed || opened || conflicted || written
+    }
+
+    /// Asks for `write`, saying it is under way unless it landed at once. Refused with a word while
+    /// another write is still under way, so a repeated key writes nothing twice.
+    pub(crate) fn ask_write(&mut self, write: Write) {
+        if !self.scm.ask_write(write) {
+            if self.scm.is_writing() {
+                self.flash = Some(STILL_WRITING.to_owned());
+            }
+            return;
+        }
+        if !self.land_write() {
+            self.flash = Some(WRITING.to_owned());
+        }
+    }
+
+    /// Follows up the write that landed, if one did.
+    fn land_write(&mut self) -> bool {
+        let Some(written) = self.scm.landed_write() else {
+            return false;
+        };
+        match written {
+            Written::Hunk {
+                edit,
+                shown,
+                near,
+                result,
+            } => self.land_hunk(&edit, shown, near, result),
+            Written::Resolve {
+                tab,
+                relative,
+                result,
+            } => self.land_resolution(&tab, &relative, result),
+            Written::Staged(result) => self.land_staged(result),
+            Written::Discarded { paths, result } => self.land_discard(&paths, result),
+        }
+        true
+    }
+
+    /// Opens what a commit or range changed once its read landed, and draws again a commit's
+    /// detail tab that waited for it.
+    fn land_files(&mut self) -> bool {
+        let Some(key) = self.scm.land_files() else {
+            return false;
+        };
+        self.redraw_pending_commit_detail(&key);
+        true
     }
 
     /// Reports a fetch, pull or push that finished, and reads what it moved.
@@ -4207,11 +4261,16 @@ impl Workbench {
             self.run_remote_mutation(mutation);
             return;
         }
-        if let Err(error) = self.scm.stage() {
-            self.flash = Some(error.to_string());
-            return;
+        if let Some(write) = self.scm.stage() {
+            self.ask_write(write);
         }
-        self.apply_marks();
+    }
+
+    /// Says why a stage or an unstage failed. One that went through shows once its status lands.
+    fn land_staged(&mut self, result: Result<(), ScmError>) {
+        if let Err(error) = result {
+            self.flash = Some(error.to_string());
+        }
     }
 
     /// Says why the folder or section under the cursor is not acted on whole,
@@ -4227,8 +4286,13 @@ impl Workbench {
     /// One file is armed on the row and confirmed there. A folder or a whole
     /// section is asked about instead, because the row says how many paths it
     /// covers but not what is in them, and git keeps no copy of what a discard
-    /// throws away.
+    /// throws away. Nothing is armed or asked while a write is under way.
     fn revert_selected(&mut self) {
+        if self.scm.is_writing() {
+            self.scm.disarm();
+            self.flash = Some(STILL_WRITING.to_owned());
+            return;
+        }
         if self.scm.selected_change().is_some() {
             self.discard_change();
             return;
@@ -4255,50 +4319,58 @@ impl Workbench {
     }
 
     fn discard_change(&mut self) {
-        if self.remote_scm.is_some() {
-            let relative = match self.scm.discard() {
-                Ok(scm::Discard::Nothing) => return,
-                Ok(scm::Discard::Armed(relative)) => {
-                    self.flash = Some(format!(
-                        "Discard changes to {relative}? Press {} or click {} to confirm.",
-                        keys::DISCARD.label,
-                        view::REVERT_MARK,
-                    ));
-                    return;
-                }
-                Ok(scm::Discard::Done(relative)) => relative,
-                Err(error) => {
-                    self.flash = Some(error.to_string());
-                    return;
-                }
-            };
-            let Ok(path) = WorkspacePath::new(relative) else {
-                return;
-            };
-            if self
-                .scm
-                .discardable_workspace_paths(&self.scm.scope())
-                .is_ok_and(|paths| paths.contains(&path))
-            {
-                self.run_remote_mutation(ScmMutation::Discard { paths: vec![path] });
-            } else {
-                self.flash = Some("Untracked files cannot be discarded remotely".to_owned());
-            }
-            return;
-        }
-        match self.scm.discard() {
-            Ok(scm::Discard::Nothing) => {}
-            Ok(scm::Discard::Armed(relative)) => {
+        let (relative, moved_from) = match self.scm.discard() {
+            scm::Discard::Nothing => return,
+            scm::Discard::Armed(relative) => {
                 self.flash = Some(format!(
                     "Discard changes to {relative}? Press {} or click {} to confirm.",
                     keys::DISCARD.label,
                     view::REVERT_MARK,
                 ));
+                return;
             }
-            Ok(scm::Discard::Done(relative)) => {
-                self.reload_tabs_for(&relative);
-                self.apply_marks();
+            scm::Discard::Done {
+                relative,
+                moved_from,
+            } => (relative, moved_from),
+        };
+        if self.remote_scm.is_none() {
+            let paths: Vec<String> = iter::once(relative).chain(moved_from).collect();
+            self.ask_discard(&paths);
+            return;
+        }
+        let Ok(path) = WorkspacePath::new(relative) else {
+            return;
+        };
+        if self
+            .scm
+            .discardable_workspace_paths(&self.scm.scope())
+            .is_ok_and(|paths| paths.contains(&path))
+        {
+            self.run_remote_mutation(ScmMutation::Discard { paths: vec![path] });
+        } else {
+            self.flash = Some("Untracked files cannot be discarded remotely".to_owned());
+        }
+    }
+
+    /// Asks for the discard of `paths` as the last status showed them, which refuses any that
+    /// moved since.
+    fn ask_discard(&mut self, paths: &[String]) {
+        match self.scm.discard_write(paths) {
+            Some(write) => self.ask_write(write),
+            None => self.flash = Some(DISCARD_SCOPE_MOVED.to_owned()),
+        }
+    }
+
+    /// Follows up a discard of `paths` once it is done: the tabs showing them read again.
+    fn land_discard(&mut self, paths: &[PathBuf], result: Result<(), ScmError>) {
+        match result {
+            Ok(()) => {
+                for path in paths {
+                    self.reload_tab(path);
+                }
             }
+            Err(ScmError::Changed(_)) => self.flash = Some(DISCARD_SCOPE_MOVED.to_owned()),
             Err(error) => self.flash = Some(error.to_string()),
         }
     }
@@ -4310,25 +4382,43 @@ impl Workbench {
             self.open_remote_change_diff();
             return;
         }
-        match self.scm.selected_conflict() {
-            Ok(Some((change, resolver))) => {
-                self.open_conflict(&change, resolver);
-                return;
-            }
-            Ok(None) => {}
-            Err(error) => {
-                self.flash = Some(error.to_string());
-                return;
-            }
+        if self.scm.ask_selected_conflict() {
+            self.land_conflict();
+            return;
         }
         if self.scm.ask_selected_sides() {
-            self.land_change_diff();
+            self.land_sides();
         }
     }
 
-    /// Opens the diff of the change whose sides landed, if they did.
-    fn land_change_diff(&mut self) -> bool {
-        let Some((change, read)) = self.scm.landed_sides() else {
+    /// Opens the conflict whose read landed, or reads it into the merge tab it was read again
+    /// for, if it did. A change no longer conflicted opens as a diff instead.
+    fn land_conflict(&mut self) -> bool {
+        let Some((conflicting, read)) = self.scm.landed_conflict() else {
+            return false;
+        };
+        let read = match read {
+            Ok(read) => read,
+            Err(error) => {
+                self.flash = Some(error.to_string());
+                return true;
+            }
+        };
+        match (conflicting, read) {
+            (Conflicting::Open(change), Some(resolver)) => self.open_conflict(&change, resolver),
+            (Conflicting::Open(change), None) => {
+                if self.scm.ask_sides(Opening::Change(change)) {
+                    self.land_sides();
+                }
+            }
+            (Conflicting::Reread { tab, .. }, read) => self.land_conflict_reread(&tab, read),
+        }
+        true
+    }
+
+    /// Opens or reads again what the sides whose read landed are for, if they did.
+    fn land_sides(&mut self) -> bool {
+        let Some((opening, read)) = self.scm.landed_sides() else {
             return false;
         };
         let bytes = match read {
@@ -4338,21 +4428,25 @@ impl Workbench {
                 return true;
             }
         };
-        let sides = change_text(&change, &bytes);
+        match opening {
+            Opening::Change(change) => self.open_change_diff(&change, bytes),
+            Opening::CommitFile(commit, file) => self.push_commit_file_diff(&commit, &file, bytes),
+            Opening::RangeFile(range, file) => self.push_range_file_diff(&range, &file, bytes),
+            Opening::Reread { tab, diff, near } => self.reread_change(&tab, &diff, near, bytes),
+        }
+        true
+    }
+
+    /// Opens the diff of `change`, whose sides are `bytes`.
+    fn open_change_diff(&mut self, change: &Change, bytes: BlobSides) {
+        let sides = change_text(change.staged, &bytes);
         let side = match change.staged {
             true => STAGED,
             false => WORKING,
         };
-        let title = self.change_title(&change, side);
-        let diff = ChangeDiff::new(&change, title.clone(), &sides);
-        let media = self
-            .media_summary
-            .clone()
-            .filter(|summary| summary.summarizes(&change.relative))
-            .map(|summary| MediaJob {
-                summary,
-                sides: bytes,
-            });
+        let title = self.change_title(change, side);
+        let diff = ChangeDiff::new(change, title.clone(), &sides);
+        let media = self.media_job(&change.relative, bytes);
         self.push_diff_tab(
             &change.path,
             &change.relative,
@@ -4365,7 +4459,6 @@ impl Workbench {
         // A diff names a real file, so the explorer has somewhere to go even
         // though the pane it was opened from is the one already in place.
         self.reveal_active();
-        true
     }
 
     /// What a tab over `change` is called: its name, and the `side` it is
@@ -4388,16 +4481,17 @@ impl Workbench {
             return;
         };
         // Listing what a commit changed is what opening it means here, so the
-        // detail tab and the graph read it once between them. A local
-        // repository answers in this breath; a workspace session draws the tab
-        // now and again when the walk lands.
+        // detail tab and the graph read it once between them. The tab is drawn
+        // now and again when the read lands.
         if self.scm.commit_files(&commit.id).is_none() {
+            self.pending_commit_detail = Some(commit.id.clone());
             match self.remote_scm.is_some() {
-                true => {
-                    self.pending_commit_detail = Some(commit.id.clone());
-                    self.expand_remote_files();
-                }
+                true => _ = self.expand_remote_files(),
                 false => self.scm.expand_commit(&commit.id),
+            }
+            // The read can land before the ask returns, and then nothing is left to wait for.
+            if self.scm.commit_files(&commit.id).is_some() {
+                self.pending_commit_detail = None;
             }
         }
         self.push_commit_detail(&commit);
@@ -4437,82 +4531,64 @@ impl Workbench {
         }
     }
 
-    /// Opens one path of a commit as a read-only diff tab.
-    ///
-    /// The tab is filed under the commit's own hash rather than the worktree
-    /// path, so a commit's view of a file and the working tree's are two tabs:
-    /// [`Editor::push`] keeps one tab per path. The name still ends in the real
-    /// one, which is what the highlighter reads the language from.
+    /// Opens one path of a commit as a read-only diff tab, once its sides land.
     fn open_commit_file(&mut self) {
         if self.remote_scm.is_some() {
             self.open_remote_commit_diff();
             return;
         }
-        if self.scm.selected_range_file().is_some() {
-            self.open_range_file();
-            return;
+        let asked = match self.scm.selected_range_file().is_some() {
+            true => self.scm.ask_selected_range_file(),
+            false => self.scm.ask_selected_commit_file(),
+        };
+        if asked {
+            self.land_sides();
         }
-        let (commit, file, old, new) = match self.scm.selected_commit_file_sides() {
-            Ok(Some(opened)) => opened,
-            Ok(None) => return,
-            Err(error) => {
-                self.flash = Some(error.to_string());
-                return;
-            }
-        };
-        let Some(workdir) = self.scm.workdir().map(Path::to_path_buf) else {
-            return;
-        };
+    }
+
+    /// Opens one path of `commit`, whose sides are `bytes`, as a read-only diff tab.
+    ///
+    /// The tab is filed under the commit's own hash rather than the worktree
+    /// path, so a commit's view of a file and the working tree's are two tabs:
+    /// [`Editor::push`] keeps one tab per path. The name still ends in the real
+    /// one, which is what the highlighter reads the language from.
+    fn push_commit_file_diff(&mut self, commit: &Commit, file: &CommitPath, bytes: BlobSides) {
         let title = format!(
             "{} \u{2194} {}",
             diff_name(file.relative.clone(), file.from.as_deref()),
             commit.id
         );
-        let path = workdir.join(&commit.id).join(&file.relative);
-        let media = self.media_job(&file.relative, |scm| {
-            scm.commit_file_bytes(&commit.id, &file)
-        });
-        self.push_diff_tab(
-            &path,
-            &file.relative,
-            title,
-            DiffSides { old, new },
-            None,
-            media,
-        );
-        self.focus = Focus::Editor;
+        self.push_file_diff(&commit.id, file, title, bytes);
     }
 
-    /// Opens one path under an incoming or outgoing row as a read-only diff
-    /// tab, filed under the range the way a commit's paths are filed under
-    /// its hash.
-    fn open_range_file(&mut self) {
-        let (range, file, old, new) = match self.scm.selected_range_file_sides() {
-            Ok(Some(opened)) => opened,
-            Ok(None) => return,
-            Err(error) => {
-                self.flash = Some(error.to_string());
-                return;
-            }
-        };
-        let Some(workdir) = self.scm.workdir().map(Path::to_path_buf) else {
-            return;
-        };
+    /// Opens one path under an incoming or outgoing row, whose sides at the range's two ends are
+    /// `bytes`, as a read-only diff tab, filed under the range the way a commit's paths are filed
+    /// under its hash.
+    fn push_range_file_diff(&mut self, range: &Range, file: &CommitPath, bytes: BlobSides) {
         let key = range.key();
         let title = format!(
             "{} \u{2194} {key}",
             diff_name(file.relative.clone(), file.from.as_deref()),
         );
-        let path = workdir.join(&key).join(&file.relative);
-        let media = self.media_job(&file.relative, |scm| scm.range_file_bytes(&range, &file));
-        self.push_diff_tab(
-            &path,
-            &file.relative,
-            title,
-            DiffSides { old, new },
-            None,
-            media,
-        );
+        self.push_file_diff(&key, file, title, bytes);
+    }
+
+    /// Opens `file`, whose sides are `bytes`, as a read-only diff tab titled `title` and filed
+    /// under `key`.
+    fn push_file_diff(&mut self, key: &str, file: &CommitPath, title: String, bytes: BlobSides) {
+        let Some(workdir) = self.scm.workdir().map(Path::to_path_buf) else {
+            return;
+        };
+        let lossy = |side: &Option<Vec<u8>>| {
+            String::from_utf8_lossy(side.as_deref().unwrap_or_default()).into_owned()
+        };
+        let sides = DiffSides {
+            old: lossy(&bytes.0),
+            new: lossy(&bytes.1),
+        };
+        let path = workdir.join(key).join(&file.relative);
+        let media = self.media_job(&file.relative, bytes);
+        self.push_diff_tab(&path, &file.relative, title, sides, None, media);
         self.focus = Focus::Editor;
     }
 
@@ -4545,23 +4621,13 @@ impl Workbench {
     }
 
     /// The summary to work out for a diff of `file`, when the host tells what
-    /// changed in such files, with the sides `read` reads as bytes.
-    fn media_job(
-        &mut self,
-        file: &str,
-        read: impl FnOnce(&Scm) -> Result<Option<BlobSides>, ScmError>,
-    ) -> Option<MediaJob> {
+    /// changed in such files, over `sides`.
+    fn media_job(&self, file: &str, sides: BlobSides) -> Option<MediaJob> {
         let summary = self
             .media_summary
             .clone()
             .filter(|summary| summary.summarizes(file))?;
-        match read(&self.scm) {
-            Ok(sides) => sides.map(|sides| MediaJob { summary, sides }),
-            Err(error) => {
-                self.flash = Some(error.to_string());
-                None
-            }
-        }
+        Some(MediaJob { summary, sides })
     }
 
     /// Hands each landed syntax diff to the tab still waiting for it, in the
@@ -5023,15 +5089,7 @@ impl Workbench {
             }
             return;
         }
-        match self.scm.discard_paths(&paths) {
-            Ok(()) => {
-                for relative in &paths {
-                    self.reload_tabs_for(relative);
-                }
-                self.apply_marks();
-            }
-            Err(error) => self.flash = Some(error.to_string()),
-        }
+        self.ask_discard(&paths);
     }
 
     /// Puts the tree back on screen. A revealed row is no reveal at all while
@@ -5329,14 +5387,14 @@ fn diff_name(name: String, from: Option<&str>) -> String {
 /// The text of a change's two sides: a side read from git with any invalid
 /// UTF-8 replaced, and a file on disk that is not UTF-8 as empty, as a text
 /// editor would refuse it.
-fn change_text(change: &Change, (old, new): &BlobSides) -> DiffSides {
+fn change_text(staged: bool, (old, new): &BlobSides) -> DiffSides {
     let lossy = |bytes: &Option<Vec<u8>>| {
         bytes
             .as_deref()
             .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
             .unwrap_or_default()
     };
-    let new = match change.staged {
+    let new = match staged {
         true => lossy(new),
         false => new
             .as_deref()
@@ -5460,9 +5518,9 @@ mod tests {
         MAX_SIDEBAR_WIDTH, MIN_EDITOR_WIDTH, MIN_SECTION_ROWS, MIN_SIDEBAR_WIDTH, MediaSummary,
         MenuAction, NEW_FILE_PROMPT, NO_RENDERED_VIEW, NOT_IN_WORKTREE, PARTIAL_STATUS,
         PaintedMarkdown, RENAMED_TO, RENDERED_READ_ONLY, RemoteOp, RemoteOps, SCROLL_COLUMNS,
-        SCROLL_LINES, ScmLayout, Section, SectionRect, SidebarView, SyntaxDiffs, Tab, TabLabel,
-        Target, Toggle, Workbench, WorkbenchAction, WorkbenchPath, WorkbenchStyles, keys, layout,
-        layout_sections, remote_change_sides, scm,
+        SCROLL_LINES, STILL_WRITING, ScmLayout, Section, SectionRect, SidebarView, SyntaxDiffs,
+        Tab, TabLabel, Target, Toggle, WRITING, Workbench, WorkbenchAction, WorkbenchPath,
+        WorkbenchStyles, keys, layout, layout_sections, remote_change_sides, scm,
     };
     use crate::chrome::ELLIPSIS;
     use crate::editor::{DiffKind, DiffStatus, VisualRow, buffer::Buffer, render};
@@ -5474,9 +5532,9 @@ mod tests {
     use crate::fs::tree::GitMark;
     use crate::menu::Item as MenuItem;
     use crate::scm::backend::{DiffResult, Snapshot};
-    use crate::scm::reads::ScmReads;
+    use crate::scm::reads::{ScmReads, Write, discarded_paths};
     use crate::scm::remote::STILL_RUNNING;
-    use crate::scm::repo::{Change, Commit, Repo};
+    use crate::scm::repo::{Change, Commit, Repo, ScmError};
     use crate::scroll::SCROLLBAR_THUMB;
     use crate::search;
     use crate::view::{
@@ -5667,6 +5725,8 @@ mod tests {
     const SUBJECT: &str = "rewrite the scheduler";
     const BODY: &str = "The old one woke every tick.";
     const COMMIT_NOT_LISTED: &str = "the graph does not list what the commit changed";
+    const COMMIT_LISTED_EARLY: &str = "what a commit changed must wait for its read to land";
+    const MESSAGE_REOPENED: &str = "listing a commit again opened its message again";
     const DIFF_DISPLACED: &str = "a commit's diff replaced the working tree's diff of that path";
     const DISCARD_UNARMED: &str = "a discard must take exactly two goes at the same row";
     const NO_HITS: &str = "the search did not find what the fixture put there";
@@ -5737,6 +5797,22 @@ mod tests {
     /// What [`repository`] commits, and so what a discard has to bring back.
     const INDEXED_TEXT: &str = "one\ntwo\nthree\n";
     const REWRITTEN_TEXT: &str = "ruined\n";
+    const WROTE_ON_THE_UI_THREAD: &str = "a stage, unstage or discard must wait for its write lane";
+    const WRITE_NOT_BUSY: &str = "a write under way must say so and do nothing for the same key";
+    const WRITE_FAILURE_UNSAID: &str = "a stage, unstage or discard that failed must say why";
+    const EMPTY_SCOPE_WROTE: &str = "a key on a row that covers no path writes nothing";
+    const SAVED_AGAIN: &str = "saved again once the discard was confirmed\n";
+    const SAVE_DISCARDED: &str =
+        "a discard must refuse, and keep, a file saved again once the discard was confirmed";
+    const UNSEEN_DISCARDED: &str = "a discard must refuse a path its status read nothing of";
+    const WRITE_DROPPED: &str = "a write under way must land however the workbench closes";
+    const ARMED_WHILE_WRITING: &str =
+        "a discard pressed during a write must say so, and neither arm nor ask";
+    const INDEX: &str = ".git/index";
+    const CORRUPT_INDEX: &str = "not an index";
+    const MOVED_TO: &str = "b.txt";
+    const MOVED_TEXT: &str = "one\ntwo\nthree\nfour\n";
+    const HALF_DISCARDED: &str = "a rename discard threw away one path and kept the other";
     const SHAPE_FILE: &str = "shape.rs";
     const SCOPED_TEXT: &str = "impl Shape {\n    fn area(&self) -> u32 {\n        let a = 1;\n        let b = 2;\n        let c = 3;\n        let d = 4;\n        a + b\n    }\n}\n";
     /// The row only the syntax engine draws: the definition the hunk sits in.
@@ -7771,8 +7847,17 @@ mod tests {
         workbench.handle_key(key(keys::REFRESH.code));
     }
 
+    /// The repository at `path`, to read its index and write commits in.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "a test fixture opens the repository to write what the test reads"
+    )]
+    fn opened(path: &Path) -> gix::Repository {
+        gix::open(path).expect("a repository")
+    }
+
     fn write_commit(workdir: &Path, message: &str) -> String {
-        let repo = gix::open(workdir).expect("a repository");
+        let repo = opened(workdir);
         let index = repo.index_or_empty().expect("an index");
         let entries: Vec<Staged> = index
             .entries()
@@ -8288,6 +8373,229 @@ mod tests {
         );
     }
 
+    /// What `a.txt` holds in the index, `None` once it has no entry, and on disk.
+    fn indexed_and_on_disk(dir: &Path) -> (Option<String>, String) {
+        let shown = Command::new("git")
+            .args(["show", ":a.txt"])
+            .current_dir(dir)
+            .output()
+            .expect("git to run");
+        (
+            shown
+                .status
+                .success()
+                .then(|| String::from_utf8(shown.stdout).expect("utf-8")),
+            fs::read_to_string(dir.join("a.txt")).expect("the file"),
+        )
+    }
+
+    /// One press stages or unstages, and two discard: the first only arms it.
+    #[test_case(keys::STAGE_TOGGLE, Section::Unstaged, 1, Some(REWRITTEN_TEXT), REWRITTEN_TEXT ; "staging")]
+    #[test_case(keys::STAGE_TOGGLE, Section::Staged, 1, None, REWRITTEN_TEXT ; "unstaging")]
+    #[test_case(keys::DISCARD, Section::Unstaged, 2, Some(INDEXED_TEXT), INDEXED_TEXT ; "discarding")]
+    fn a_change_key_writes_once_and_off_the_ui_thread(
+        bind: keys::Bind,
+        section: Section,
+        presses: usize,
+        indexed: Option<&str>,
+        on_disk: &str,
+    ) {
+        let (dir, mut workbench) = repository();
+        rewritten(&mut workbench);
+        workbench.scm.select(section, Some(0));
+        let before = indexed_and_on_disk(dir.path());
+        *workbench.scm.reads_mut() = ScmReads::manual();
+
+        for _ in 0..presses {
+            workbench.handle_key(press(bind));
+        }
+        assert_eq!(
+            indexed_and_on_disk(dir.path()),
+            before,
+            "{WROTE_ON_THE_UI_THREAD}"
+        );
+        assert_eq!(
+            workbench.flash.as_deref(),
+            Some(WRITING),
+            "{WRITE_NOT_BUSY}"
+        );
+        for _ in 0..presses {
+            workbench.handle_key(press(bind));
+        }
+        assert_eq!(
+            workbench.flash.as_deref(),
+            Some(STILL_WRITING),
+            "{WRITE_NOT_BUSY}"
+        );
+        workbench.scm.reads_mut().finish_next();
+        workbench.tick();
+
+        assert_eq!(
+            indexed_and_on_disk(dir.path()),
+            (indexed.map(str::to_owned), on_disk.to_owned()),
+            "{WROTE_ON_THE_UI_THREAD}"
+        );
+        assert!(!workbench.scm.is_writing(), "{WRITE_NOT_BUSY}");
+    }
+
+    #[test_case(keys::STAGE_TOGGLE, Section::Unstaged, 1, |repo| repo.stage("a.txt") ; "staging")]
+    #[test_case(keys::STAGE_TOGGLE, Section::Staged, 1, |repo| repo.unstage_all(&["a.txt"]) ; "unstaging")]
+    #[test_case(keys::DISCARD, Section::Unstaged, 2, |repo| repo.discard(&repo.seen(&["a.txt"])?) ; "discarding")]
+    fn a_change_key_whose_write_fails_says_why(
+        bind: keys::Bind,
+        section: Section,
+        presses: usize,
+        write: fn(&Repo) -> Result<(), ScmError>,
+    ) {
+        let (dir, mut workbench) = repository();
+        rewritten(&mut workbench);
+        workbench.scm.select(section, Some(0));
+        fs::write(dir.path().join(INDEX), CORRUPT_INDEX).expect("a corrupt index");
+        let refused = write(&Repo::discover(dir.path()).expect("a repository"))
+            .expect_err("a corrupt index refuses a write");
+
+        for _ in 0..presses {
+            workbench.handle_key(press(bind));
+        }
+
+        assert_eq!(
+            workbench.flash,
+            Some(refused.to_string()),
+            "{WRITE_FAILURE_UNSAID}"
+        );
+    }
+
+    #[test_case(false ; "an_untracked_file")]
+    #[test_case(true ; "a_tracked_file")]
+    fn a_discard_keeps_a_file_saved_again_once_it_was_confirmed(tracked: bool) {
+        let (dir, mut workbench) = repository();
+        if tracked {
+            rewritten(&mut workbench);
+        } else {
+            workbench.scm.refresh();
+            workbench.tick();
+        }
+        workbench.scm.select(Section::Unstaged, Some(0));
+        *workbench.scm.reads_mut() = ScmReads::manual();
+
+        workbench.handle_key(press(keys::DISCARD));
+        workbench.handle_key(press(keys::DISCARD));
+        fs::write(dir.path().join("a.txt"), SAVED_AGAIN).expect("a save");
+        workbench.scm.reads_mut().finish_next();
+        let (_, flash) = workbench.tick();
+
+        assert_eq!(
+            flash.as_deref(),
+            Some(DISCARD_SCOPE_MOVED),
+            "{SAVE_DISCARDED}"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join("a.txt")).expect("the file"),
+            SAVED_AGAIN,
+            "{SAVE_DISCARDED}"
+        );
+    }
+
+    #[test_case(keys::STAGE_TOGGLE, 1, REWRITTEN_TEXT, false ; "a_stage_on_the_same_root")]
+    #[test_case(keys::DISCARD, 2, INDEXED_TEXT, false ; "a_discard_on_the_same_root")]
+    #[test_case(keys::DISCARD, 2, INDEXED_TEXT, true ; "a_discard_on_another_root")]
+    fn a_write_under_way_lands_after_closing_and_reopening(
+        bind: keys::Bind,
+        presses: usize,
+        written: &str,
+        elsewhere: bool,
+    ) {
+        let (dir, mut workbench) = repository();
+        rewritten(&mut workbench);
+        workbench.scm.select(Section::Unstaged, Some(0));
+        *workbench.scm.reads_mut() = ScmReads::manual();
+        let other = TempDir::new().expect("another root");
+        for _ in 0..presses {
+            workbench.handle_key(press(bind));
+        }
+
+        workbench.close();
+        workbench.open(if elsewhere { other.path() } else { dir.path() });
+        workbench.scm.reads_mut().finish_next();
+        workbench.tick();
+
+        assert_eq!(
+            indexed_and_on_disk(dir.path()),
+            (Some(written.to_owned()), written.to_owned()),
+            "{WRITE_DROPPED}"
+        );
+        assert!(!workbench.scm.is_writing(), "{WRITE_DROPPED}");
+    }
+
+    #[test_case(|workbench| { workbench.handle_key(press(keys::DISCARD)); } ; "a_key")]
+    #[test_case(|workbench| {
+        let at = control_on_row(workbench, Section::Unstaged, 0, Control::Revert);
+        workbench.handle_mouse(click(at.0, at.1));
+    } ; "a_click_on_the_row")]
+    #[test_case(|workbench| {
+        let at = control_on_header(workbench, Section::Unstaged, Control::Revert);
+        workbench.handle_mouse(click(at.0, at.1));
+    } ; "a_click_on_the_header")]
+    fn a_discard_pressed_once_during_a_write_is_neither_armed_nor_asked(
+        revert: fn(&mut Workbench),
+    ) {
+        let (_dir, mut workbench) = repository();
+        rewritten(&mut workbench);
+        workbench.scm.select(Section::Unstaged, Some(0));
+        *workbench.scm.reads_mut() = ScmReads::manual();
+        workbench.handle_key(press(keys::STAGE_TOGGLE));
+
+        revert(&mut workbench);
+        assert_eq!(
+            workbench.flash.as_deref(),
+            Some(STILL_WRITING),
+            "{ARMED_WHILE_WRITING}"
+        );
+        assert!(workbench.confirm.is_none(), "{ARMED_WHILE_WRITING}");
+        workbench.scm.reads_mut().finish_next();
+        workbench.tick();
+        revert(&mut workbench);
+
+        assert!(!workbench.scm.is_writing(), "{ARMED_WHILE_WRITING}");
+    }
+
+    #[test]
+    fn a_discard_armed_before_a_write_from_elsewhere_needs_arming_again() {
+        let (_dir, mut workbench) = repository();
+        rewritten(&mut workbench);
+        workbench.scm.select(Section::Unstaged, Some(0));
+        *workbench.scm.reads_mut() = ScmReads::manual();
+        workbench.handle_key(press(keys::DISCARD));
+        workbench.ask_write(Write::Stage {
+            paths: vec![MOVED_TO.to_owned()],
+            unstage: false,
+        });
+
+        workbench.handle_key(press(keys::DISCARD));
+        workbench.scm.reads_mut().finish_next();
+        workbench.tick();
+        workbench.handle_key(press(keys::DISCARD));
+
+        assert!(!workbench.scm.is_writing(), "{ARMED_WHILE_WRITING}");
+    }
+
+    #[test]
+    fn space_on_a_section_with_nothing_in_it_writes_nothing() {
+        let (_dir, mut workbench) = repository();
+        workbench.scm.select(Section::Staged, None);
+        assert_eq!(
+            workbench.scm.cursor().section,
+            Section::Staged,
+            "{WRONG_PANE}"
+        );
+        *workbench.scm.reads_mut() = ScmReads::manual();
+
+        workbench.handle_key(press(keys::STAGE_TOGGLE));
+
+        assert!(!workbench.scm.is_writing(), "{EMPTY_SCOPE_WROTE}");
+        assert_eq!(workbench.flash, None, "{EMPTY_SCOPE_WROTE}");
+    }
+
     #[test]
     fn space_on_a_header_stages_every_path_the_section_lists() {
         let (dir, mut workbench) = repository();
@@ -8368,6 +8676,104 @@ mod tests {
             fs::read_to_string(&path).expect("the file"),
             REWRITTEN_TEXT,
             "{DISCARD_UNARMED}"
+        );
+    }
+
+    #[test]
+    fn a_rename_discard_that_cannot_restore_its_old_path_keeps_the_new_one() {
+        let (dir, mut workbench) = repository();
+        workbench.handle_key(key(KeyCode::Char(' ')));
+        let staged = opened(dir.path())
+            .index()
+            .expect("the index")
+            .entry_by_path("a.txt".into())
+            .expect("the staged file")
+            .id
+            .to_hex()
+            .to_string();
+        fs::remove_file(dir.path().join("a.txt")).expect("the old path");
+        fs::write(dir.path().join(MOVED_TO), MOVED_TEXT).expect("the new path");
+        workbench.handle_key(key(KeyCode::F(5)));
+        workbench.handle_key(key(KeyCode::Down));
+        assert_eq!(
+            selected_change(&workbench),
+            Some((MOVED_TO.to_owned(), false, GitMark::Renamed)),
+            "{CHANGE_MISSING}"
+        );
+        let (folder, file) = staged.split_at(2);
+        fs::remove_file(dir.path().join(".git/objects").join(folder).join(file))
+            .expect("the staged blob");
+
+        workbench.handle_key(key(KeyCode::Char('x')));
+        workbench.handle_key(key(KeyCode::Char('x')));
+
+        assert_eq!(
+            fs::read_to_string(dir.path().join(MOVED_TO)).expect("the new path"),
+            MOVED_TEXT,
+            "{HALF_DISCARDED}"
+        );
+    }
+
+    #[test]
+    fn a_rename_discard_puts_the_old_path_back_and_removes_the_new_one() {
+        let (dir, mut workbench) = repository();
+        workbench.handle_key(key(KeyCode::Char(' ')));
+        let indexed = fs::read_to_string(dir.path().join("a.txt")).expect("the staged file");
+        fs::remove_file(dir.path().join("a.txt")).expect("the old path");
+        fs::write(dir.path().join(MOVED_TO), MOVED_TEXT).expect("the new path");
+        workbench.handle_key(key(KeyCode::F(5)));
+        workbench.handle_key(key(KeyCode::Down));
+        assert_eq!(
+            selected_change(&workbench),
+            Some((MOVED_TO.to_owned(), false, GitMark::Renamed)),
+            "{CHANGE_MISSING}"
+        );
+
+        workbench.handle_key(key(KeyCode::Char('x')));
+        workbench.handle_key(key(KeyCode::Char('x')));
+        workbench.tick();
+
+        assert_eq!(
+            fs::read_to_string(dir.path().join("a.txt")).ok(),
+            Some(indexed),
+            "{HALF_DISCARDED}"
+        );
+        assert!(!dir.path().join(MOVED_TO).exists(), "{HALF_DISCARDED}");
+    }
+
+    #[test]
+    fn a_discard_of_a_path_its_status_read_nothing_of_is_refused() {
+        let (dir, mut workbench) = repository();
+        rewritten(&mut workbench);
+        let changes = (0..)
+            .map_while(|index| workbench.scm.change(index).cloned())
+            .collect();
+        workbench.scm.reads_mut().ask_status_answering(Ok((
+            StatusRead {
+                changes,
+                truncated: false,
+                head: None,
+                remote: None,
+                operation: None,
+            },
+            Vec::new(),
+        )));
+        workbench.tick();
+        workbench.scm.select(Section::Unstaged, Some(0));
+
+        workbench.handle_key(press(keys::DISCARD));
+        workbench.handle_key(press(keys::DISCARD));
+        let (_, flash) = workbench.tick();
+
+        assert_eq!(
+            flash.as_deref(),
+            Some(DISCARD_SCOPE_MOVED),
+            "{UNSEEN_DISCARDED}"
+        );
+        assert_eq!(
+            indexed_and_on_disk(dir.path()).1,
+            REWRITTEN_TEXT,
+            "{UNSEEN_DISCARDED}"
         );
     }
 
@@ -8779,16 +9185,16 @@ mod tests {
                 }
             })
             .collect();
-        workbench
-            .scm
-            .reads_mut()
-            .ask_status_answering(Ok(StatusRead {
+        workbench.scm.reads_mut().ask_status_answering(Ok((
+            StatusRead {
                 changes,
                 truncated,
                 head: None,
                 remote: None,
                 operation: None,
-            }));
+            },
+            Vec::new(),
+        )));
         workbench.tick();
         let last = workbench.scm.rows(Section::Unstaged).len() - 1;
         workbench.scm.select(Section::Unstaged, Some(last));
@@ -9427,19 +9833,23 @@ mod tests {
     /// [`nested_repository`] with the status it read landed again as cut short.
     fn cut_short_nested() -> (TempDir, Workbench) {
         let (dir, mut workbench) = nested_repository();
-        let changes = (0..)
+        let changes: Vec<Change> = (0..)
             .map_while(|index| workbench.scm.change(index).cloned())
             .collect();
-        workbench
-            .scm
-            .reads_mut()
-            .ask_status_answering(Ok(StatusRead {
+        let seen = Repo::discover(dir.path())
+            .expect("a repository")
+            .seen(&discarded_paths(&changes))
+            .expect("what the status read");
+        workbench.scm.reads_mut().ask_status_answering(Ok((
+            StatusRead {
                 changes,
                 truncated: true,
                 head: None,
                 remote: None,
                 operation: None,
-            }));
+            },
+            seen,
+        )));
         workbench.tick();
         (dir, workbench)
     }
@@ -9879,6 +10289,47 @@ mod tests {
     }
 
     #[test]
+    fn a_commit_and_its_path_open_once_their_reads_land() {
+        let (_dir, mut workbench) = repository();
+        workbench.handle_key(key(keys::STAGE_TOGGLE.code));
+        commit_message(&mut workbench, SUBJECT);
+        *workbench.scm.reads_mut() = ScmReads::manual();
+        workbench.scm.select(Section::Graph, Some(0));
+        let detail = |workbench: &Workbench| {
+            let tab = workbench.editor.active().expect("a commit detail tab");
+            tab.buffer.lines().join("\n")
+        };
+
+        workbench.handle_key(press(keys::OPEN_DIFF));
+        assert!(workbench.is_reading_git(), "{COMMIT_LISTED_EARLY}");
+        assert!(detail(&workbench).contains(SUBJECT), "{MESSAGE_NOT_SHOWN}");
+        assert!(
+            !detail(&workbench).contains(OPENED_FILE),
+            "{COMMIT_LISTED_EARLY}"
+        );
+        workbench.scm.reads_mut().finish_next();
+        assert!(workbench.tick().0);
+        assert!(
+            detail(&workbench).contains(OPENED_FILE),
+            "{COMMIT_NOT_LISTED}"
+        );
+
+        workbench.focus = Focus::Sidebar;
+        workbench.scm.select(Section::Graph, Some(1));
+        let file_diffs = |workbench: &Workbench| {
+            diff_titles(workbench)
+                .iter()
+                .filter(|title| title.starts_with(OPENED_FILE))
+                .count()
+        };
+        workbench.handle_key(key(KeyCode::Enter));
+        assert_eq!(file_diffs(&workbench), 0, "{DIFF_LANDED_EARLY}");
+        workbench.scm.reads_mut().finish_next();
+        assert!(workbench.tick().0);
+        assert_eq!(file_diffs(&workbench), 1, "{DIFF_NOT_LANDED}");
+    }
+
+    #[test]
     fn a_commit_folds_away_the_paths_it_listed() {
         let (_dir, mut workbench) = repository();
         workbench.handle_key(key(keys::STAGE_TOGGLE.code));
@@ -9912,6 +10363,43 @@ mod tests {
         assert!(text.contains(SUBJECT), "{MESSAGE_NOT_SHOWN}");
         assert!(text.contains(BODY), "{MESSAGE_NOT_SHOWN}");
         assert!(text.contains(OPENED_FILE), "{MESSAGE_NOT_SHOWN}");
+    }
+
+    #[test]
+    fn a_commit_listing_asked_before_the_workbench_closed_owes_nothing() {
+        let (_dir, mut workbench) = repository();
+        workbench.handle_key(key(keys::STAGE_TOGGLE.code));
+        commit_all(&mut workbench);
+        *workbench.scm.reads_mut() = ScmReads::manual();
+        workbench.scm.select(Section::Graph, Some(0));
+        workbench.handle_key(key(KeyCode::Enter));
+        assert!(workbench.is_reading_git(), "{COMMIT_LISTED_EARLY}");
+
+        workbench.close();
+
+        assert!(!workbench.is_reading_git(), "{CLOSED_READ_LANDED}");
+    }
+
+    #[test]
+    fn a_commit_message_opened_with_its_paths_listed_at_once_waits_for_no_read() {
+        let (_dir, mut workbench) = repository();
+        workbench.handle_key(key(keys::STAGE_TOGGLE.code));
+        commit_all(&mut workbench);
+        workbench.scm.select(Section::Graph, Some(0));
+        workbench.handle_key(press(keys::OPEN_DIFF));
+        *workbench.scm.reads_mut() = ScmReads::manual();
+        workbench.focus = Focus::Sidebar;
+
+        workbench.handle_key(key(KeyCode::Enter));
+        workbench.handle_key(key(KeyCode::Enter));
+        workbench.scm.reads_mut().finish_next();
+        assert!(workbench.tick().0);
+
+        assert!(workbench.scm.is_expanded(0), "{COMMIT_NOT_LISTED}");
+        assert!(
+            matches!(workbench.focus, Focus::Sidebar),
+            "{MESSAGE_REOPENED}"
+        );
     }
 
     /// `Enter` folds and `D` shows. Overloading one key with both would leave

@@ -9,7 +9,8 @@
 use std::ops::Range;
 use std::slice;
 
-use caudra_diff::{Merge, MergeRegion, RegionKind, Take, merge3};
+use caudra_diff::{Merge, MergeRegion, RegionKind, Take};
+use caudra_files::scm::engine::ConflictRead;
 
 use super::diff::{DiffRow, MAX_HIGHLIGHT_LINES, colours_at, parsed_lines, side_colours, windows};
 use super::repo::{ConflictKind, ConflictSides, Expected, Resolution, WorkingResult};
@@ -69,15 +70,10 @@ pub struct Resolver {
 }
 
 impl Resolver {
-    pub fn new(relative: String, sides: ConflictSides, on_disk: Option<WorkingResult>) -> Self {
-        let merge = match (sides.kind.is_text(), &sides.current, &sides.incoming) {
-            (true, Some(current), Some(incoming)) => Some(merge3(
-                sides.base.as_deref().unwrap_or_default(),
-                current,
-                incoming,
-            )),
-            _ => None,
-        };
+    /// The conflict at `relative` the git engine read, merged there, and `on_disk`, the file a
+    /// resolution replaces.
+    pub fn new(relative: String, read: ConflictRead, on_disk: Option<WorkingResult>) -> Self {
+        let ConflictRead { sides, merge } = read;
         let conflicts = merge.as_ref().map_or(0, |merge| {
             merge
                 .regions
@@ -473,7 +469,8 @@ mod tests {
     use crate::scm::repo::{
         ConflictKind, ConflictLabels, ConflictSides, ConflictStages, Resolution, WorkingResult,
     };
-    use caudra_diff::Take;
+    use caudra_diff::{Take, merge3};
+    use caudra_files::scm::engine::ConflictRead;
 
     const PATH: &str = "x.txt";
     const BRANCH: &str = "feature";
@@ -491,6 +488,8 @@ mod tests {
     const NOT_FOLDED: &str = "a long unchanged run folds down to the lines beside the changes";
     const NO_NOTE: &str = "a file settled by hand says that resolving here replaces it";
     const NOT_CHOOSER: &str = "a conflict settled whole says which side deleted the file";
+    const MERGED_AGAIN: &str =
+        "the resolver merged the sides again instead of taking the engine's merge";
 
     fn sides(kind: ConflictKind, current: Option<&str>, incoming: Option<&str>) -> ConflictSides {
         let stage = |text: Option<&str>| text.map(|_| STAGE_ID.to_owned());
@@ -511,6 +510,19 @@ mod tests {
         }
     }
 
+    /// `sides` as the git engine reads them, merged there when both are text.
+    fn read(sides: ConflictSides) -> ConflictRead {
+        let merge = match (sides.kind.is_text(), &sides.current, &sides.incoming) {
+            (true, Some(current), Some(incoming)) => Some(merge3(
+                sides.base.as_deref().unwrap_or_default(),
+                current,
+                incoming,
+            )),
+            _ => None,
+        };
+        ConflictRead { sides, merge }
+    }
+
     fn on_disk(text: &str) -> Option<WorkingResult> {
         Some(WorkingResult {
             bytes: text.as_bytes().to_vec(),
@@ -521,7 +533,7 @@ mod tests {
     fn resolver() -> Resolver {
         Resolver::new(
             PATH.to_owned(),
-            sides(ConflictKind::Text, Some(CURRENT), Some(INCOMING)),
+            read(sides(ConflictKind::Text, Some(CURRENT), Some(INCOMING))),
             on_disk(MARKED),
         )
     }
@@ -641,7 +653,7 @@ mod tests {
             Some(&edit("theirs")),
         );
         sides.base = Some(base);
-        let rows = Resolver::new(PATH.to_owned(), sides, None).rows();
+        let rows = Resolver::new(PATH.to_owned(), read(sides), None).rows();
         let folds: Vec<&DiffRow> = rows
             .iter()
             .filter(|row| row.kind == DiffKind::Folded)
@@ -669,12 +681,25 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_resolver_takes_the_merge_the_engine_read_and_merges_nothing_itself() {
+        let read = ConflictRead {
+            merge: None,
+            ..read(sides(ConflictKind::Text, Some(CURRENT), Some(INCOMING)))
+        };
+
+        let resolver = Resolver::new(PATH.to_owned(), read, on_disk(MARKED));
+
+        assert!(!resolver.is_text(), "{MERGED_AGAIN}");
+        assert_eq!(resolver.unresolved(), 0, "{MERGED_AGAIN}");
+    }
+
     #[test_case(MARKED, false ; "markers left")]
     #[test_case(CURRENT, true ; "settled by hand")]
     fn a_file_settled_by_hand_is_flagged(on: &str, flagged: bool) {
         let resolver = Resolver::new(
             PATH.to_owned(),
-            sides(ConflictKind::Text, Some(CURRENT), Some(INCOMING)),
+            read(sides(ConflictKind::Text, Some(CURRENT), Some(INCOMING))),
             on_disk(on),
         );
 
@@ -696,7 +721,7 @@ mod tests {
         incoming: Option<&str>,
         deleted: &str,
     ) {
-        let resolver = Resolver::new(PATH.to_owned(), sides(kind, current, incoming), None);
+        let resolver = Resolver::new(PATH.to_owned(), read(sides(kind, current, incoming)), None);
         let rows = resolver.rows();
         let headers: Vec<&str> = rows
             .iter()

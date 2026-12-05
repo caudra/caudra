@@ -146,6 +146,7 @@ describe("agentDrawing", () => {
 
   test.each<[string, object]>([
     ["only reads", drawingCall("read")],
+    ["only checks the slides", drawingCall("slides")],
     ["was refused", drawingCall("update", "refused")],
     ["is a sheet call", sheetCall("write", { book: DRAWING })],
   ])("a call that %s leaves the drawing alone", (_name, call) => {

@@ -88,9 +88,7 @@ impl RemoteOp {
                 },
             ),
             Self::Push => {
-                let published = repo
-                    .upstream()?
-                    .is_some_and(|upstream| upstream.tip.is_some());
+                let published = ops::upstream(repo)?.is_some_and(|upstream| upstream.tip.is_some());
                 ops::push(
                     repo,
                     runner,

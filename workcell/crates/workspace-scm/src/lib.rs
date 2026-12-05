@@ -5,6 +5,7 @@ use std::path::Component;
 use std::{
     cmp::Reverse,
     collections::{BinaryHeap, HashMap, HashSet, VecDeque},
+    ffi::OsString,
     fs::{File, Metadata},
     io::Read,
     mem::size_of,
@@ -14,15 +15,15 @@ use std::{
     time::Duration,
 };
 
-use gix::{objs::FindExt, refs::TargetRef, remote::Direction};
+use gix::{refs::TargetRef, remote::Direction};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use tokio::{
     fs,
-    io::AsyncReadExt,
-    process::Command,
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    process::{Child, ChildStdin, ChildStdout, Command},
     sync::{OwnedSemaphorePermit, Semaphore},
-    time::{sleep, timeout},
+    time::{Instant, sleep, timeout, timeout_at},
 };
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -54,6 +55,19 @@ const MAX_COMMIT_BODY_BYTES: usize = 16_384;
 const GIT_TIMEOUT: Duration = Duration::from_secs(30);
 const GIT_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_GIT_VERSION_BYTES: usize = 128;
+const GIT_DIR_OPTION: &str = "--git-dir=";
+/// The `GIT_*` variables an object reader keeps, so it reads the user's
+/// global config as Git does; any other could point it elsewhere.
+const KEPT_GIT_VARIABLES: [&str; 2] = ["GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM"];
+const GIT_VARIABLE_PREFIX: &[u8] = b"GIT_";
+/// Longer than an object id, its kind and its size on one line.
+const MAX_CAT_FILE_HEADER_BYTES: u64 = 128;
+const CAT_FILE_MISSING: &[u8] = b"missing";
+/// The refs a log request reads, and the bytes of their names in all, so a
+/// repository with a great many refs decorates its log from the first of
+/// them rather than reading every one.
+const MAX_LOG_REF_TARGETS: usize = 10_000;
+const MAX_LOG_REF_NAME_BYTES: usize = 1_024 * 1_024;
 const CONFIG_FILE_NAME: &str = "config";
 const SHALLOW_FILE_NAME: &str = "shallow";
 /// The ref a detached `HEAD` is listed as.
@@ -354,6 +368,11 @@ pub enum ScmError {
     Cancelled,
     #[error("SCM operation timed out")]
     TimedOut,
+    #[error(
+        "Reading the repository took longer than the {}-second limit",
+        GIT_TIMEOUT.as_secs()
+    )]
+    ReadTimeLimit,
     #[error("SCM operation failed")]
     OperationFailed,
 }
@@ -374,7 +393,7 @@ impl ScmError {
             Self::UnsupportedEncoding => "unsupported_encoding",
             Self::Locked => "repository_locked",
             Self::Cancelled => "cancelled",
-            Self::TimedOut => "timed_out",
+            Self::TimedOut | Self::ReadTimeLimit => "timed_out",
             Self::OperationFailed => "operation_failed",
         }
     }
@@ -514,7 +533,8 @@ impl ScmGroup {
         token: &CancellationToken,
     ) -> Result<ScmLogResponse, ScmError> {
         validate_page_size(request.page_size, MAX_SCM_LOG_ENTRIES)?;
-        let _admission = self.admit(token).await?;
+        let admission = self.admit(token).await?;
+        let deadline = Instant::now() + GIT_TIMEOUT;
         let repository = self
             .repository(&request.repository_handle, &request.binding)
             .await?;
@@ -523,71 +543,95 @@ impl ScmGroup {
         let head_id = head_object_id(&repo)?;
         let head = revision_from_head(head_id.as_ref())?;
         let tracking = tracking(&repo)?;
-        let upstream_tip = tracking.as_ref().and_then(|(_, tip)| *tip);
-        let request_revision = digest(&(&request.repository_handle, "log"))?;
-        let result_revision = digest(&(head.as_str(), upstream_tip.map(|tip| tip.to_string())))?;
-        let offset = self.cursor_offset(
-            request.cursor.as_ref(),
-            CursorKind::Log,
-            &request.binding,
-            &request_revision,
-            &result_revision,
-        )?;
-        let shallow_commits = if head_id.is_some() || upstream_tip.is_some() {
-            read_shallow_commits(&repo, repository.resource.git_dir(), token)?
-        } else {
-            HashSet::new()
-        };
-        let page = collect_log_page(
-            &repo,
-            head_id,
-            upstream_tip,
-            &shallow_commits,
-            offset,
-            request.page_size as usize,
+        let ref_targets = ref_targets(&repo, head_id, deadline, token)?;
+        let object_hash = repo.object_hash();
+        drop(repo);
+        let mut objects = CatFile::spawn(
+            &self.git_executable,
+            repository.resource.git_dir(),
+            deadline,
             token,
-        )?;
-        let refs = page_refs(&repo, &page.commits, head_id)?;
-        let next_offset = offset.saturating_add(page.commits.len());
-        let next_cursor = page
-            .has_more
-            .then(|| {
-                self.insert_cursor(
-                    CursorKind::Log,
-                    request.binding.clone(),
-                    request_revision,
-                    result_revision.clone(),
-                    next_offset,
-                )
-            })
-            .transpose()?;
-        let divergence = page.divergence.unwrap_or_default();
-        let upstream = tracking
-            .map(|(name, tip)| {
-                Ok::<_, ScmError>(ScmUpstream {
-                    name: ScmText::new(name).map_err(|_| ScmError::LimitExceeded)?,
-                    tip: tip.as_ref().map(object_revision).transpose()?,
-                    ahead: divergence.ahead,
-                    behind: divergence.behind,
-                    merge_base: divergence
-                        .merge_base
-                        .as_ref()
-                        .map(object_revision)
-                        .transpose()?,
+            admission,
+        )
+        .await?;
+        let response = async {
+            let tracking = match tracking {
+                Some((name, Some(target))) => {
+                    Some((name, peel(&mut objects, target, &mut Vec::new()).await?))
+                }
+                tracking => tracking,
+            };
+            let upstream_tip = tracking.as_ref().and_then(|(_, tip)| *tip);
+            let request_revision = digest(&(&request.repository_handle, "log"))?;
+            let result_revision =
+                digest(&(head.as_str(), upstream_tip.map(|tip| tip.to_string())))?;
+            let offset = self.cursor_offset(
+                request.cursor.as_ref(),
+                CursorKind::Log,
+                &request.binding,
+                &request_revision,
+                &result_revision,
+            )?;
+            let shallow_commits = if head_id.is_some() || upstream_tip.is_some() {
+                read_shallow_commits(object_hash, repository.resource.git_dir(), token)?
+            } else {
+                HashSet::new()
+            };
+            let page = collect_log_page(
+                &mut objects,
+                head_id,
+                upstream_tip,
+                &shallow_commits,
+                offset,
+                request.page_size as usize,
+                token,
+            )
+            .await?;
+            let refs = page_refs(&mut objects, ref_targets, &page.commits).await?;
+            let next_offset = offset.saturating_add(page.commits.len());
+            let next_cursor = page
+                .has_more
+                .then(|| {
+                    self.insert_cursor(
+                        CursorKind::Log,
+                        request.binding.clone(),
+                        request_revision,
+                        result_revision.clone(),
+                        next_offset,
+                    )
                 })
+                .transpose()?;
+            let divergence = page.divergence.unwrap_or_default();
+            let upstream = tracking
+                .map(|(name, tip)| {
+                    Ok::<_, ScmError>(ScmUpstream {
+                        name: ScmText::new(name).map_err(|_| ScmError::LimitExceeded)?,
+                        tip: tip.as_ref().map(object_revision).transpose()?,
+                        ahead: divergence.ahead,
+                        behind: divergence.behind,
+                        merge_base: divergence
+                            .merge_base
+                            .as_ref()
+                            .map(object_revision)
+                            .transpose()?,
+                    })
+                })
+                .transpose()?;
+            Ok::<_, ScmError>(ScmLogResponse {
+                version: ContractVersion::V1,
+                head_revision: head,
+                revision: result_revision,
+                commits: page.commits,
+                refs,
+                head: head_id.as_ref().map(object_revision).transpose()?,
+                upstream,
+                truncated: page.has_more || !page.complete,
+                next_cursor,
             })
-            .transpose()?;
-        Ok(ScmLogResponse {
-            version: ContractVersion::V1,
-            head_revision: head,
-            revision: result_revision,
-            commits: page.commits,
-            refs,
-            head: head_id.as_ref().map(object_revision).transpose()?,
-            upstream,
-            truncated: page.has_more || !page.complete,
-            next_cursor,
-        })
+        }
+        .await;
+        objects.close().await;
+        response
     }
 
     pub async fn diff(
@@ -1078,34 +1122,299 @@ enum CommitDecode {
 }
 
 trait CommitObjectStore {
-    fn object_header(&self, id: &gix::ObjectId) -> Result<(gix::objs::Kind, u64), ScmError>;
+    /// The kind and size of `id`, or `None` when the repository lacks it.
+    async fn object_header(
+        &mut self,
+        id: &gix::ObjectId,
+    ) -> Result<Option<(gix::objs::Kind, u64)>, ScmError>;
 
-    fn load_object<'a>(
-        &self,
+    async fn load_object<'a>(
+        &mut self,
         id: &gix::ObjectId,
         buffer: &'a mut Vec<u8>,
     ) -> Result<gix::objs::Data<'a>, ScmError>;
 }
 
-impl CommitObjectStore for gix::Repository {
-    fn object_header(&self, id: &gix::ObjectId) -> Result<(gix::objs::Kind, u64), ScmError> {
-        let header = self
-            .find_header(id.to_owned())
-            .map_err(|_| ScmError::RepositoryUnavailable)?;
-        if workcell_git::chain_too_long(&header) {
-            return Err(ScmError::LimitExceeded);
+/// An object `git cat-file --batch` named whose body is still unread.
+struct Announced {
+    id: gix::ObjectId,
+    kind: gix::objs::Kind,
+    size: u64,
+}
+
+/// A child and the admission it runs under, which is released only once the
+/// child is reaped: by [`Admitted::reap`], or by a task of its own when this
+/// is dropped unreaped, as an aborted request drops it.
+struct Admitted(Option<(Child, ScmAdmission)>);
+
+impl Admitted {
+    /// Reaps the child in place, so a reap cut short still leaves both to drop.
+    async fn reap(&mut self) {
+        if let Some((child, _)) = self.0.as_mut() {
+            terminate_and_reap(child).await;
         }
-        Ok((header.kind(), header.size()))
+        self.0 = None;
+    }
+}
+
+impl Drop for Admitted {
+    fn drop(&mut self) {
+        let Some((mut child, admission)) = self.0.take() else {
+            return;
+        };
+        // Without a runtime no child can be waited for; `kill_on_drop` still kills it.
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                terminate_and_reap(&mut child).await;
+                drop(admission);
+            });
+        }
+    }
+}
+
+/// A `git cat-file --batch` child that reads one request's objects by their
+/// full ids, and only within the request's deadline. It holds the request's
+/// admission until its child is reaped, whether by [`CatFile::close`] or on
+/// drop, and replaces its child rather than read a large unwanted body.
+struct CatFile {
+    admitted: Admitted,
+    requests: ChildStdin,
+    answers: BufReader<ChildStdout>,
+    announced: Option<Announced>,
+    git_executable: PathBuf,
+    git_dir: PathBuf,
+    deadline: Instant,
+    token: CancellationToken,
+    /// What may still be read of bodies nobody wanted, before the child is
+    /// replaced instead.
+    remaining_skip_bytes: u64,
+}
+
+impl CatFile {
+    async fn spawn(
+        git_executable: &Path,
+        git_dir: &Path,
+        deadline: Instant,
+        token: &CancellationToken,
+        admission: ScmAdmission,
+    ) -> Result<Self, ScmError> {
+        let (child, requests, answers) =
+            spawn_object_reader(git_executable, git_dir, token).await?;
+        Ok(Self {
+            admitted: Admitted(Some((child, admission))),
+            requests,
+            answers,
+            announced: None,
+            git_executable: git_executable.to_owned(),
+            git_dir: git_dir.to_owned(),
+            deadline,
+            token: token.clone(),
+            remaining_skip_bytes: MAX_SCM_LOG_SCAN_BYTES,
+        })
     }
 
-    fn load_object<'a>(
-        &self,
+    async fn close(mut self) {
+        self.admitted.reap().await;
+    }
+
+    /// Reads past the body of the object asked for last, which nobody wanted,
+    /// when it is no larger than a commit may be and the skip budget holds
+    /// it, and otherwise reaps the child and starts another in its place.
+    async fn skip_announced(&mut self) -> Result<(), ScmError> {
+        let Some(announced) = self.announced.take() else {
+            return Ok(());
+        };
+        let body = announced.size.saturating_add(1);
+        match self.remaining_skip_bytes.checked_sub(body) {
+            Some(remaining) if announced.size <= MAX_SCM_COMMIT_BYTES => {
+                self.remaining_skip_bytes = remaining;
+                within(
+                    &self.token,
+                    self.deadline,
+                    tokio::io::copy(&mut (&mut self.answers).take(body), &mut tokio::io::sink()),
+                )
+                .await?;
+                Ok(())
+            }
+            _ => self.respawn().await,
+        }
+    }
+
+    /// Reaps the child and starts another under the same admission, deadline
+    /// and token, so only one runs at a time.
+    async fn respawn(&mut self) -> Result<(), ScmError> {
+        let Some((child, _)) = self.admitted.0.as_mut() else {
+            return Err(ScmError::OperationFailed);
+        };
+        terminate_and_reap(child).await;
+        let (replacement, requests, answers) =
+            spawn_object_reader(&self.git_executable, &self.git_dir, &self.token).await?;
+        *child = replacement;
+        self.requests = requests;
+        self.answers = answers;
+        Ok(())
+    }
+}
+
+async fn spawn_object_reader(
+    git_executable: &Path,
+    git_dir: &Path,
+    token: &CancellationToken,
+) -> Result<(Child, ChildStdin, BufReader<ChildStdout>), ScmError> {
+    check_cancelled(token)?;
+    let mut git_dir_option = OsString::from(GIT_DIR_OPTION);
+    git_dir_option.push(git_dir);
+    let mut child = object_reader_command(git_executable, std::env::vars_os())
+        .arg(git_dir_option)
+        .args(["cat-file", "--batch"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|_| ScmError::OperationFailed)?;
+    let (Some(requests), Some(answers)) = (child.stdin.take(), child.stdout.take()) else {
+        terminate_and_reap(&mut child).await;
+        return Err(ScmError::OperationFailed);
+    };
+    Ok((child, requests, BufReader::new(answers)))
+}
+
+impl CommitObjectStore for CatFile {
+    async fn object_header(
+        &mut self,
+        id: &gix::ObjectId,
+    ) -> Result<Option<(gix::objs::Kind, u64)>, ScmError> {
+        self.skip_announced().await?;
+        let mut request = id.to_string().into_bytes();
+        request.push(b'\n');
+        let Self {
+            requests,
+            answers,
+            deadline,
+            token,
+            ..
+        } = self;
+        within(token, *deadline, async {
+            requests.write_all(&request).await?;
+            requests.flush().await
+        })
+        .await?;
+        let mut line = Vec::new();
+        within(
+            token,
+            *deadline,
+            (&mut *answers)
+                .take(MAX_CAT_FILE_HEADER_BYTES)
+                .read_until(b'\n', &mut line),
+        )
+        .await?;
+        let line = line
+            .strip_suffix(b"\n")
+            .ok_or(ScmError::RepositoryUnavailable)?;
+        let mut fields = line.split(|byte| *byte == b' ');
+        if fields
+            .next()
+            .is_none_or(|named| gix::ObjectId::from_hex(named).ok().as_ref() != Some(id))
+        {
+            return Err(ScmError::RepositoryUnavailable);
+        }
+        let header = match (fields.next(), fields.next(), fields.next()) {
+            (Some(CAT_FILE_MISSING), None, None) => return Ok(None),
+            (Some(kind), Some(size), None) => (
+                gix::objs::Kind::from_bytes(kind).map_err(|_| ScmError::RepositoryUnavailable)?,
+                std::str::from_utf8(size)
+                    .ok()
+                    .and_then(|size| size.parse::<u64>().ok())
+                    .ok_or(ScmError::RepositoryUnavailable)?,
+            ),
+            _ => return Err(ScmError::RepositoryUnavailable),
+        };
+        self.announced = Some(Announced {
+            id: id.to_owned(),
+            kind: header.0,
+            size: header.1,
+        });
+        Ok(Some(header))
+    }
+
+    async fn load_object<'a>(
+        &mut self,
         id: &gix::ObjectId,
         buffer: &'a mut Vec<u8>,
     ) -> Result<gix::objs::Data<'a>, ScmError> {
-        self.objects
-            .find(id, buffer)
-            .map_err(|_| ScmError::RepositoryUnavailable)
+        if self
+            .announced
+            .as_ref()
+            .is_none_or(|announced| announced.id != *id)
+        {
+            self.object_header(id)
+                .await?
+                .ok_or(ScmError::RepositoryUnavailable)?;
+        }
+        let Announced { kind, size, .. } = self
+            .announced
+            .take()
+            .ok_or(ScmError::RepositoryUnavailable)?;
+        if size > MAX_SCM_COMMIT_BYTES {
+            return Err(ScmError::LimitExceeded);
+        }
+        buffer.clear();
+        let read = within(
+            &self.token,
+            self.deadline,
+            (&mut self.answers)
+                .take(size.saturating_add(1))
+                .read_to_end(buffer),
+        )
+        .await?;
+        if u64::try_from(read).ok() != Some(size.saturating_add(1)) || buffer.pop() != Some(b'\n') {
+            return Err(ScmError::RepositoryUnavailable);
+        }
+        Ok(gix::objs::Data {
+            kind,
+            object_hash: id.kind(),
+            data: buffer,
+        })
+    }
+}
+
+/// Runs one read or write of an object reader's pipes, unless the request
+/// is cancelled or runs out of time first.
+async fn within<T>(
+    token: &CancellationToken,
+    deadline: Instant,
+    operation: impl Future<Output = std::io::Result<T>>,
+) -> Result<T, ScmError> {
+    tokio::select! {
+        biased;
+        () = token.cancelled() => Err(ScmError::Cancelled),
+        result = timeout_at(deadline, operation) => result
+            .map_err(|_| ScmError::ReadTimeLimit)?
+            .map_err(|_| ScmError::RepositoryUnavailable),
+    }
+}
+
+/// The id `id` names once every tag on the way is peeled, or `None` when an
+/// object on the way is missing or a tag is too large to read.
+async fn peel(
+    objects: &mut impl CommitObjectStore,
+    mut id: gix::ObjectId,
+    buffer: &mut Vec<u8>,
+) -> Result<Option<gix::ObjectId>, ScmError> {
+    loop {
+        match objects.object_header(&id).await? {
+            None => return Ok(None),
+            Some((gix::objs::Kind::Tag, size)) if size <= MAX_SCM_COMMIT_BYTES => {
+                let data = objects.load_object(&id, buffer).await?;
+                let Ok(gix::objs::ObjectRef::Tag(tag)) = data.decode() else {
+                    return Ok(None);
+                };
+                id = tag.target();
+            }
+            Some((gix::objs::Kind::Tag, _)) => return Ok(None),
+            Some(_) => return Ok(Some(id)),
+        }
     }
 }
 
@@ -1113,8 +1422,8 @@ impl CommitObjectStore for gix::Repository {
 /// whole history the bounds allow and orders it before slicing, so pages agree
 /// on one order; only the page's own commits are decoded in full, and they
 /// were charged to the scan budget when the walk read them.
-fn collect_log_page(
-    objects: &impl CommitObjectStore,
+async fn collect_log_page(
+    objects: &mut impl CommitObjectStore,
     head: Option<gix::ObjectId>,
     upstream: Option<gix::ObjectId>,
     shallow_commits: &HashSet<gix::ObjectId>,
@@ -1127,7 +1436,8 @@ fn collect_log_page(
         head.into_iter().chain(upstream),
         shallow_commits,
         token,
-    )?;
+    )
+    .await?;
     let nodes = topological(walk.nodes);
     let divergence = head
         .zip(upstream)
@@ -1135,27 +1445,25 @@ fn collect_log_page(
     let end = offset.saturating_add(page_size).min(nodes.len());
     let mut buffer = Vec::new();
     let mut remaining_scan_bytes = MAX_SCM_LOG_SCAN_BYTES;
-    let commits = nodes
-        .get(offset..end)
-        .unwrap_or_default()
-        .iter()
-        .map(|node| {
-            check_cancelled(token)?;
-            match decode_bounded_commit(
-                objects,
-                node.id,
-                &mut buffer,
-                true,
-                &mut remaining_scan_bytes,
-            )? {
-                CommitDecode::Commit {
-                    commit: Some(commit),
-                    ..
-                } => Ok(commit),
-                _ => Err(ScmError::OperationFailed),
-            }
-        })
-        .collect::<Result<_, _>>()?;
+    let mut commits = Vec::new();
+    for node in nodes.get(offset..end).unwrap_or_default() {
+        check_cancelled(token)?;
+        match decode_bounded_commit(
+            objects,
+            node.id,
+            &mut buffer,
+            true,
+            &mut remaining_scan_bytes,
+        )
+        .await?
+        {
+            CommitDecode::Commit {
+                commit: Some(commit),
+                ..
+            } => commits.push(commit),
+            _ => return Err(ScmError::OperationFailed),
+        }
+    }
     Ok(LogPage {
         commits,
         has_more: end < nodes.len(),
@@ -1166,8 +1474,8 @@ fn collect_log_page(
 
 /// The commits `tips` reach, newest first, up to [`MAX_SCM_LOG_COMMITS`] and
 /// the scan budget. A shallow boundary's parents are never followed.
-fn walk_log(
-    objects: &impl CommitObjectStore,
+async fn walk_log(
+    objects: &mut impl CommitObjectStore,
     tips: impl IntoIterator<Item = gix::ObjectId>,
     shallow_commits: &HashSet<gix::ObjectId>,
     token: &CancellationToken,
@@ -1186,7 +1494,8 @@ fn walk_log(
             }
             check_cancelled(token)?;
             let CommitDecode::Commit { parents, time, .. } =
-                decode_bounded_commit(objects, id, &mut buffer, false, &mut remaining_scan_bytes)?
+                decode_bounded_commit(objects, id, &mut buffer, false, &mut remaining_scan_bytes)
+                    .await?
             else {
                 return Ok(LogWalk {
                     nodes,
@@ -1289,58 +1598,94 @@ fn node_index(nodes: &[LogNode]) -> HashMap<gix::ObjectId, usize> {
         .collect()
 }
 
-/// The refs naming one of `commits`, by kind and then name, the checked-out
-/// branch as `HEAD`'s, or `HEAD` itself when it is detached. A remote's
-/// symbolic `HEAD` only repeats one of its branches.
-fn page_refs(
+/// A ref a log page may name, and the object it points at before peeling.
+struct RefTarget {
+    name: String,
+    kind: ScmRefKind,
+    target: gix::ObjectId,
+}
+
+/// Every branch, remote branch and tag that points at an object, the
+/// checked-out branch as `HEAD`'s, and `HEAD` itself when it is detached. A
+/// remote's symbolic `HEAD` only repeats one of its branches. Only the first
+/// [`MAX_LOG_REF_TARGETS`] refs, and names of up to [`MAX_LOG_REF_NAME_BYTES`]
+/// in all, in that order, and only until `deadline`.
+fn ref_targets(
     repository: &gix::Repository,
-    commits: &[ScmCommit],
     head: Option<gix::ObjectId>,
-) -> Result<Vec<ScmRef>, ScmError> {
-    let page: HashSet<&str> = commits.iter().map(|commit| commit.id.as_str()).collect();
+    deadline: Instant,
+    token: &CancellationToken,
+) -> Result<Vec<RefTarget>, ScmError> {
     let current = repository
         .head_name()
         .map_err(|_| ScmError::RepositoryUnavailable)?;
     let platform = repository
         .references()
         .map_err(|_| ScmError::RepositoryUnavailable)?;
-    let mut refs = Vec::new();
-    for (kind, references) in [
+    let mut targets = Vec::new();
+    let mut name_bytes = 0_usize;
+    'kinds: for (kind, references) in [
         (ScmRefKind::Branch, platform.local_branches()),
         (ScmRefKind::Remote, platform.remote_branches()),
         (ScmRefKind::Tag, platform.tags()),
     ] {
         for reference in references.map_err(|_| ScmError::RepositoryUnavailable)? {
-            let mut reference = reference.map_err(|_| ScmError::RepositoryUnavailable)?;
-            if matches!(reference.target(), TargetRef::Symbolic(_)) {
-                continue;
+            check_cancelled(token)?;
+            if Instant::now() >= deadline {
+                return Err(ScmError::ReadTimeLimit);
             }
-            let Ok(target) = reference.peel_to_id() else {
+            let reference = reference.map_err(|_| ScmError::RepositoryUnavailable)?;
+            let TargetRef::Object(target) = reference.target() else {
                 continue;
             };
-            let target = target.to_string();
-            if !page.contains(target.as_str()) {
-                continue;
+            let name = reference.name().shorten().to_string();
+            name_bytes = name_bytes.saturating_add(name.len());
+            if targets.len() == MAX_LOG_REF_TARGETS || name_bytes > MAX_LOG_REF_NAME_BYTES {
+                break 'kinds;
             }
             let checked_out = current
                 .as_ref()
                 .is_some_and(|current| current.as_ref() == reference.name());
-            let kind = match kind {
-                ScmRefKind::Branch if checked_out => ScmRefKind::Head,
-                kind => kind,
-            };
-            refs.push(scm_ref(
-                reference.name().shorten().to_string(),
-                kind,
-                target,
-            )?);
+            targets.push(RefTarget {
+                name,
+                kind: match kind {
+                    ScmRefKind::Branch if checked_out => ScmRefKind::Head,
+                    kind => kind,
+                },
+                target: target.to_owned(),
+            });
         }
     }
     if current.is_none()
-        && let Some(head) = head.map(|head| head.to_string())
-        && page.contains(head.as_str())
+        && let Some(head) = head
     {
-        refs.push(scm_ref(DETACHED_HEAD.to_owned(), ScmRefKind::Head, head)?);
+        targets.push(RefTarget {
+            name: DETACHED_HEAD.to_owned(),
+            kind: ScmRefKind::Head,
+            target: head,
+        });
+    }
+    Ok(targets)
+}
+
+/// The refs of `targets` naming one of `commits` once peeled, by kind and
+/// then name.
+async fn page_refs(
+    objects: &mut impl CommitObjectStore,
+    targets: Vec<RefTarget>,
+    commits: &[ScmCommit],
+) -> Result<Vec<ScmRef>, ScmError> {
+    let page: HashSet<&str> = commits.iter().map(|commit| commit.id.as_str()).collect();
+    let mut buffer = Vec::new();
+    let mut refs = Vec::new();
+    for RefTarget { name, kind, target } in targets {
+        let Some(target) = peel(objects, target, &mut buffer).await? else {
+            continue;
+        };
+        let target = target.to_string();
+        if page.contains(target.as_str()) {
+            refs.push(scm_ref(name, kind, target)?);
+        }
     }
     refs.sort_by(|left, right| {
         (left.kind, left.name.as_str()).cmp(&(right.kind, right.name.as_str()))
@@ -1357,9 +1702,10 @@ fn scm_ref(name: String, kind: ScmRefKind, target: String) -> Result<ScmRef, Scm
     })
 }
 
-/// The short name of the branch the checked-out branch tracks and the commit
-/// it points at, which is `None` when the tracking branch is gone. A detached
-/// `HEAD`, or a branch whose upstream cannot be worked out, tracks nothing.
+/// The short name of the branch the checked-out branch tracks and the object
+/// it points at before peeling, which is `None` when the tracking branch is
+/// gone. A detached `HEAD`, or a branch whose upstream cannot be worked out,
+/// tracks nothing.
 fn tracking(
     repository: &gix::Repository,
 ) -> Result<Option<(String, Option<gix::ObjectId>)>, ScmError> {
@@ -1374,24 +1720,26 @@ fn tracking(
     else {
         return Ok(None);
     };
-    let tip = repository
+    let target = repository
         .try_find_reference(tracking.as_ref())
         .ok()
         .flatten()
-        .and_then(|mut reference| reference.peel_to_id().ok())
-        .map(gix::Id::detach)
-        .filter(|tip| repository.has_object(tip));
-    Ok(Some((tracking.shorten().to_string(), tip)))
+        .and_then(|mut reference| reference.follow_to_object().ok())
+        .map(gix::Id::detach);
+    Ok(Some((tracking.shorten().to_string(), target)))
 }
 
-fn decode_bounded_commit(
-    objects: &impl CommitObjectStore,
+async fn decode_bounded_commit(
+    objects: &mut impl CommitObjectStore,
     id: gix::ObjectId,
     buffer: &mut Vec<u8>,
     retain: bool,
     remaining_scan_bytes: &mut u64,
 ) -> Result<CommitDecode, ScmError> {
-    let (kind, size) = objects.object_header(&id)?;
+    let (kind, size) = objects
+        .object_header(&id)
+        .await?
+        .ok_or(ScmError::RepositoryUnavailable)?;
     if kind != gix::objs::Kind::Commit {
         return Err(ScmError::RepositoryUnavailable);
     }
@@ -1407,7 +1755,7 @@ fn decode_bounded_commit(
     buffer
         .try_reserve_exact(size)
         .map_err(|_| ScmError::OperationFailed)?;
-    let data = objects.load_object(&id, buffer)?;
+    let data = objects.load_object(&id, buffer).await?;
     if data.kind != gix::objs::Kind::Commit {
         return Err(ScmError::RepositoryUnavailable);
     }
@@ -1890,6 +2238,10 @@ fn mutation_entries(
     Ok(entries)
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "callers read only HEAD, refs and config here; objects go through git cat-file"
+)]
 fn verify_repository(resource: &WorkspaceRepositoryResource) -> Result<gix::Repository, ScmError> {
     verify_repository_with(resource, || {
         workcell_git::open_opts(
@@ -2073,7 +2425,7 @@ fn config_file_identity(metadata: &Metadata) -> ConfigFileIdentity {
 }
 
 fn read_shallow_commits(
-    repository: &gix::Repository,
+    object_hash: gix::hash::Kind,
     git_dir: &Path,
     token: &CancellationToken,
 ) -> Result<HashSet<gix::ObjectId>, ScmError> {
@@ -2109,11 +2461,11 @@ fn read_shallow_commits(
     if bytes.len() > MAX_SCM_SHALLOW_BYTES {
         return Err(ScmError::LimitExceeded);
     }
-    parse_shallow_commits(repository, &bytes)
+    parse_shallow_commits(object_hash, &bytes)
 }
 
 fn parse_shallow_commits(
-    repository: &gix::Repository,
+    object_hash: gix::hash::Kind,
     bytes: &[u8],
 ) -> Result<HashSet<gix::ObjectId>, ScmError> {
     if bytes.is_empty() {
@@ -2137,7 +2489,7 @@ fn parse_shallow_commits(
         .map_err(|_| ScmError::OperationFailed)?;
     for line in content.split(|byte| *byte == b'\n') {
         let id = gix::ObjectId::from_hex(line).map_err(|_| ScmError::RepositoryUnavailable)?;
-        if id.kind() != repository.object_hash() {
+        if id.kind() != object_hash {
             return Err(ScmError::RepositoryUnavailable);
         }
         commits.insert(id);
@@ -2363,6 +2715,32 @@ fn git_command(executable: &Path) -> Command {
         .env_remove("GIT_INDEX_FILE")
         .env_remove("GIT_OBJECT_DIRECTORY")
         .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES");
+    command
+}
+
+/// A git child for object reads that keeps of `environment` everything but
+/// the `GIT_*` variables outside [`KEPT_GIT_VARIABLES`], and never prompts or
+/// fetches an object a partial clone lacks.
+fn object_reader_command(
+    executable: &Path,
+    environment: impl IntoIterator<Item = (OsString, OsString)>,
+) -> Command {
+    let mut command = Command::new(executable);
+    for (name, _) in environment {
+        let bytes = name.as_encoded_bytes();
+        let from_git = bytes
+            .get(..GIT_VARIABLE_PREFIX.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(GIT_VARIABLE_PREFIX));
+        let kept = KEPT_GIT_VARIABLES
+            .iter()
+            .any(|kept| bytes.eq_ignore_ascii_case(kept.as_bytes()));
+        if from_git && !kept {
+            command.env_remove(name);
+        }
+    }
+    command
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_NO_LAZY_FETCH", "1");
     command
 }
 
@@ -2658,8 +3036,6 @@ mod tests {
 
     use tempfile::TempDir;
     use test_case::test_case;
-    use workcell_git::MAX_DELTA_CHAIN;
-    use workcell_git::testing::{Link, write_pack};
     use workcell_host_contract::{
         HostBinding, Identifier, ScmDiscoverRequest, ScmLogRequest, ScmStatusRequest,
         WorkspaceRequestBinding,
@@ -2673,6 +3049,18 @@ mod tests {
     const BASE_TIME: i64 = 1_900_000_000;
     const ORIGIN: &str = "origin";
     const UPSTREAM: &str = "origin/main";
+    const OBJECT_ID: &str = "1111111111111111111111111111111111111111";
+    const OTHER_OBJECT_ID: &str = "2222222222222222222222222222222222222222";
+    const STALL_LIMIT: Duration = Duration::from_millis(50);
+    /// Wide enough for every index a test names a tag by, so packed tags sort.
+    const SHORT_REF_NAME: usize = 5;
+    const MAIN_BRANCH: &str = "main";
+    /// Divides what [`MAIN_BRANCH`] leaves of a log's ref name bytes, so
+    /// [`LONG_REF_NAMES`] tags fill them exactly.
+    const LONG_REF_NAME: usize = 1_026;
+    const LONG_REF_NAMES: usize = (MAX_LOG_REF_NAME_BYTES - MAIN_BRANCH.len()) / LONG_REF_NAME;
+    /// A packed tag after every padded index, whose object id is no id.
+    const UNREADABLE_TAG: &str = "not-an-object-id refs/tags/~\n";
 
     #[tokio::test]
     async fn discovery_distinguishes_absent_repositories_from_corrupt_or_missing_roots() {
@@ -2750,36 +3138,71 @@ mod tests {
         repository: ScmRepository,
     }
 
-    struct ObservedCommitStore<'repo> {
-        repository: &'repo gix::Repository,
-        header_reads: RefCell<Vec<gix::ObjectId>>,
-        body_loads: RefCell<Vec<gix::ObjectId>>,
+    struct ObservedCommitStore {
+        objects: CatFile,
+        header_reads: Vec<gix::ObjectId>,
+        body_loads: Vec<gix::ObjectId>,
     }
 
-    impl<'repo> ObservedCommitStore<'repo> {
-        fn new(repository: &'repo gix::Repository) -> Self {
+    impl ObservedCommitStore {
+        async fn new(resource: &WorkspaceRepositoryResource) -> Self {
             Self {
-                repository,
-                header_reads: RefCell::new(Vec::new()),
-                body_loads: RefCell::new(Vec::new()),
+                objects: cat_file(resource).await,
+                header_reads: Vec::new(),
+                body_loads: Vec::new(),
             }
         }
     }
 
-    impl CommitObjectStore for ObservedCommitStore<'_> {
-        fn object_header(&self, id: &gix::ObjectId) -> Result<(gix::objs::Kind, u64), ScmError> {
-            self.header_reads.borrow_mut().push(id.to_owned());
-            self.repository.object_header(id)
+    impl CommitObjectStore for ObservedCommitStore {
+        async fn object_header(
+            &mut self,
+            id: &gix::ObjectId,
+        ) -> Result<Option<(gix::objs::Kind, u64)>, ScmError> {
+            self.header_reads.push(id.to_owned());
+            self.objects.object_header(id).await
         }
 
-        fn load_object<'a>(
-            &self,
+        async fn load_object<'a>(
+            &mut self,
             id: &gix::ObjectId,
             buffer: &'a mut Vec<u8>,
         ) -> Result<gix::objs::Data<'a>, ScmError> {
-            self.body_loads.borrow_mut().push(id.to_owned());
-            self.repository.load_object(id, buffer)
+            self.body_loads.push(id.to_owned());
+            self.objects.load_object(id, buffer).await
         }
+    }
+
+    async fn cat_file(resource: &WorkspaceRepositoryResource) -> CatFile {
+        object_reader(
+            Path::new("git"),
+            resource.git_dir(),
+            GIT_TIMEOUT,
+            &CancellationToken::new(),
+        )
+        .await
+    }
+
+    /// An object reader admitted as a request would be, reading for `limit`.
+    async fn object_reader(
+        git: &Path,
+        git_dir: &Path,
+        limit: Duration,
+        token: &CancellationToken,
+    ) -> CatFile {
+        let admission = ScmAdmission {
+            _permit: acquire(token).await.unwrap(),
+            _observation: None,
+        };
+        CatFile::spawn(git, git_dir, Instant::now() + limit, token, admission)
+            .await
+            .unwrap()
+    }
+
+    #[cfg(unix)]
+    fn reader_pid(objects: &CatFile) -> rustix::process::Pid {
+        let (child, _) = objects.admitted.0.as_ref().unwrap();
+        rustix::process::Pid::from_raw(i32::try_from(child.id().unwrap()).unwrap()).unwrap()
     }
 
     #[tokio::test]
@@ -3384,6 +3807,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the open a raced config reaches, as verify_repository opens"
+    )]
     async fn oversized_and_raced_configs_do_not_enter_the_gix_open_path() {
         let root = tempfile::tempdir().unwrap();
         init_repository(root.path());
@@ -3610,6 +4037,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the sizes the budget counts, read beside the cat-file reads under test"
+    )]
     async fn individually_valid_commits_stop_at_the_aggregate_budget_before_body_load() {
         let fixture = fixture(true).await;
         let root = fixture._root.path();
@@ -3621,10 +4052,10 @@ mod tests {
             .unwrap();
         let repository = verify_repository(&binding.resource).unwrap();
         let head = head_object_id(&repository).unwrap().unwrap();
-        let objects = ObservedCommitStore::new(&repository);
+        let mut objects = ObservedCommitStore::new(&binding.resource).await;
 
         let collected = collect_log_page(
-            &objects,
+            &mut objects,
             Some(head),
             None,
             &HashSet::new(),
@@ -3632,12 +4063,14 @@ mod tests {
             MAX_SCM_LOG_ENTRIES as usize,
             &CancellationToken::new(),
         )
+        .await
         .unwrap();
+        objects.objects.close().await;
 
         assert!(!collected.complete);
         let body_load_count = {
-            let header_reads = objects.header_reads.borrow();
-            let body_loads = objects.body_loads.borrow();
+            let header_reads = &objects.header_reads;
+            let body_loads = &objects.body_loads;
             let walked = body_loads.len() / 2;
             let (walk, page) = body_loads.split_at(walked);
             assert_eq!(walk, page);
@@ -3646,13 +4079,13 @@ mod tests {
             assert_eq!(&header_reads[..walked], walk);
             let scanned_bytes = walk
                 .iter()
-                .map(|id| repository.object_header(id).unwrap().1)
+                .map(|id| repository.find_header(*id).unwrap().size())
                 .sum::<u64>();
-            let blocked_bytes = repository.object_header(&header_reads[walked]).unwrap().1;
+            let blocked_bytes = repository.find_header(header_reads[walked]).unwrap().size();
             assert!(
                 header_reads
                     .iter()
-                    .all(|id| repository.object_header(id).unwrap().1 <= MAX_SCM_COMMIT_BYTES)
+                    .all(|id| repository.find_header(*id).unwrap().size() <= MAX_SCM_COMMIT_BYTES)
             );
             assert!(scanned_bytes <= MAX_SCM_LOG_SCAN_BYTES);
             assert!(scanned_bytes.saturating_add(blocked_bytes) > MAX_SCM_LOG_SCAN_BYTES);
@@ -3690,7 +4123,7 @@ mod tests {
         let repository = verify_repository(&binding.resource).unwrap();
         let head = head_object_id(&repository).unwrap().unwrap();
         let fitting_commits = collect_log_page(
-            &repository,
+            &mut cat_file(&binding.resource).await,
             Some(head),
             None,
             &HashSet::new(),
@@ -3698,6 +4131,7 @@ mod tests {
             MAX_SCM_LOG_ENTRIES as usize,
             &CancellationToken::new(),
         )
+        .await
         .unwrap()
         .commits
         .len();
@@ -3909,7 +4343,7 @@ mod tests {
         symlink(&outside_shallow, &shallow).unwrap();
         assert_eq!(
             read_shallow_commits(
-                &repository,
+                repository.object_hash(),
                 binding.resource.git_dir(),
                 &CancellationToken::new()
             )
@@ -3921,7 +4355,7 @@ mod tests {
         let _listener = UnixListener::bind(&shallow).unwrap();
         assert_eq!(
             read_shallow_commits(
-                &repository,
+                repository.object_hash(),
                 binding.resource.git_dir(),
                 &CancellationToken::new()
             )
@@ -3988,10 +4422,10 @@ mod tests {
             .unwrap();
         let repository = verify_repository(&binding.resource).unwrap();
         let head = head_object_id(&repository).unwrap().unwrap();
-        let objects = ObservedCommitStore::new(&repository);
+        let mut objects = ObservedCommitStore::new(&binding.resource).await;
         assert_eq!(
             collect_log_page(
-                &objects,
+                &mut objects,
                 Some(head),
                 None,
                 &HashSet::new(),
@@ -3999,11 +4433,13 @@ mod tests {
                 1,
                 &CancellationToken::new(),
             )
+            .await
             .unwrap_err(),
             ScmError::LimitExceeded
         );
-        assert_eq!(objects.header_reads.borrow().as_slice(), &[head]);
-        assert!(objects.body_loads.borrow().is_empty());
+        objects.objects.close().await;
+        assert_eq!(objects.header_reads.as_slice(), &[head]);
+        assert!(objects.body_loads.is_empty());
 
         assert_eq!(
             fixture
@@ -4025,40 +4461,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_object_rebuilt_through_too_many_deltas_is_rejected_unread() {
-        let fixture = fixture(true).await;
-        let root = fixture._root.path();
-        let links = MAX_DELTA_CHAIN as usize + 1;
-        let tip = write_pack(
-            &root.join(".git/objects"),
-            1,
-            &vec![Link::Insert(b"tip"); links],
-        );
-
-        let binding = fixture
-            .group
-            .repository(&fixture.repository.handle, &fixture.binding)
-            .await
-            .unwrap();
-        let repository = verify_repository(&binding.resource).unwrap();
-        let objects = ObservedCommitStore::new(&repository);
-        assert_eq!(
-            collect_log_page(
-                &objects,
-                Some(tip),
-                None,
-                &HashSet::new(),
-                0,
-                1,
-                &CancellationToken::new(),
-            )
-            .unwrap_err(),
-            ScmError::LimitExceeded
-        );
-        assert!(objects.body_loads.borrow().is_empty());
-    }
-
-    #[tokio::test]
     async fn an_oversized_ancestor_is_rejected_before_the_body_loader_is_called() {
         let fixture = fixture(true).await;
         let root = fixture._root.path();
@@ -4073,10 +4475,10 @@ mod tests {
             .unwrap();
         let repository = verify_repository(&binding.resource).unwrap();
         let head = head_object_id(&repository).unwrap().unwrap();
-        let objects = ObservedCommitStore::new(&repository);
+        let mut objects = ObservedCommitStore::new(&binding.resource).await;
         assert_eq!(
             collect_log_page(
-                &objects,
+                &mut objects,
                 Some(head),
                 None,
                 &HashSet::new(),
@@ -4084,19 +4486,20 @@ mod tests {
                 2,
                 &CancellationToken::new(),
             )
+            .await
             .unwrap_err(),
             ScmError::LimitExceeded
         );
+        objects.objects.close().await;
         assert_eq!(
             objects
                 .header_reads
-                .borrow()
                 .iter()
                 .map(ToString::to_string)
                 .collect::<Vec<_>>(),
             vec![head.to_string(), oversized]
         );
-        assert_eq!(objects.body_loads.borrow().as_slice(), &[head]);
+        assert_eq!(objects.body_loads.as_slice(), &[head]);
 
         assert_eq!(
             fixture
@@ -4115,6 +4518,350 @@ mod tests {
                 .unwrap_err(),
             ScmError::LimitExceeded
         );
+    }
+
+    #[cfg(unix)]
+    fn fake_git(directory: &Path, script: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+
+        let path = directory.join("git");
+        std_fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
+        std_fs::set_permissions(&path, std_fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    #[cfg(unix)]
+    #[test_case(STALL_LIMIT, false, ScmError::ReadTimeLimit ; "past its time limit")]
+    #[test_case(GIT_TIMEOUT, true, ScmError::Cancelled ; "cancelled")]
+    #[tokio::test]
+    async fn a_stalled_object_reader_is_refused_and_reaped(
+        limit: Duration,
+        cancel: bool,
+        expected: ScmError,
+    ) {
+        let directory = tempfile::tempdir().unwrap();
+        let git = fake_git(directory.path(), "exec sleep 600");
+        let token = CancellationToken::new();
+        let mut objects = object_reader(&git, directory.path(), limit, &token).await;
+        let pid = reader_pid(&objects);
+        if cancel {
+            token.cancel();
+        }
+
+        assert_eq!(
+            objects
+                .object_header(&gix::ObjectId::from_hex(OBJECT_ID.as_bytes()).unwrap())
+                .await
+                .unwrap_err(),
+            expected
+        );
+        objects.close().await;
+        assert!(rustix::process::test_kill_process(pid).is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_log_reaps_its_object_reader() {
+        let _serial = concurrency_test_lock().lock().await;
+        let fixture = fixture(true).await;
+        let scripts = tempfile::tempdir().unwrap();
+        let pid_file = scripts.path().join("pid");
+        let git = fake_git(
+            scripts.path(),
+            &format!("echo $$ > '{}'\nexec git \"$@\"", pid_file.display()),
+        );
+        let group = ScmGroup {
+            git_executable: Arc::new(git),
+            ..fixture.group.clone()
+        };
+
+        group
+            .log(&log_request(&fixture, 10), &CancellationToken::new())
+            .await
+            .unwrap();
+
+        let pid = std_fs::read_to_string(&pid_file).unwrap();
+        let pid = rustix::process::Pid::from_raw(pid.trim().parse().unwrap()).unwrap();
+        assert!(rustix::process::test_kill_process(pid).is_err());
+        assert!(
+            concurrency()
+                .try_acquire_many(u32::try_from(MAX_CONCURRENT_SCM_OPERATIONS).unwrap())
+                .is_ok()
+        );
+    }
+
+    #[cfg(unix)]
+    fn pids(text: &str) -> Vec<rustix::process::Pid> {
+        text.lines()
+            .map(|pid| rustix::process::Pid::from_raw(pid.parse().unwrap()).unwrap())
+            .collect()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_aborted_log_holds_its_admission_until_its_object_reader_is_reaped() {
+        let _serial = concurrency_test_lock().lock().await;
+        let fixture = fixture(true).await;
+        let scripts = tempfile::tempdir().unwrap();
+        let started = scripts.path().join("started");
+        assert!(
+            StdCommand::new("mkfifo")
+                .arg(&started)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let git = fake_git(
+            scripts.path(),
+            &format!("echo $$ > '{}'\nexec sleep 600", started.display()),
+        );
+        let group = ScmGroup {
+            git_executable: Arc::new(git),
+            ..fixture.group.clone()
+        };
+        let request = log_request(&fixture, 10);
+        let log = tokio::spawn(async move { group.log(&request, &CancellationToken::new()).await });
+        let reader = pids(&tokio::fs::read_to_string(&started).await.unwrap());
+
+        log.abort();
+        assert!(log.await.unwrap_err().is_cancelled());
+        let _every_admission = concurrency()
+            .acquire_many(u32::try_from(MAX_CONCURRENT_SCM_OPERATIONS).unwrap())
+            .await
+            .unwrap();
+
+        assert!(rustix::process::test_kill_process(reader[0]).is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_log_replaces_its_object_reader_rather_than_read_a_large_body_nobody_wanted() {
+        let fixture = fixture(true).await;
+        let root = fixture._root.path();
+        std_fs::write(
+            root.join(".git/large"),
+            vec![b'x'; usize::try_from(MAX_SCM_COMMIT_BYTES).unwrap() + 1],
+        )
+        .unwrap();
+        let blob = git_text(root, &["hash-object", "-w", ".git/large"]);
+        git(root, &["tag", "-a", "a-large-blob", &blob, "-m", "a blob"]);
+        git(root, &["tag", "b-head"]);
+        let scripts = tempfile::tempdir().unwrap();
+        let spawned = scripts.path().join("spawned");
+        let git = fake_git(
+            scripts.path(),
+            &format!("echo $$ >> '{}'\nexec git \"$@\"", spawned.display()),
+        );
+        let group = ScmGroup {
+            git_executable: Arc::new(git),
+            ..fixture.group.clone()
+        };
+
+        let log = group
+            .log(&log_request(&fixture, 10), &CancellationToken::new())
+            .await
+            .unwrap();
+
+        let refs: Vec<_> = log
+            .refs
+            .iter()
+            .map(|reference| (reference.kind, reference.name.as_str()))
+            .collect();
+        assert_eq!(
+            refs,
+            [(ScmRefKind::Head, "main"), (ScmRefKind::Tag, "b-head")]
+        );
+        let readers = pids(&std_fs::read_to_string(&spawned).unwrap());
+        assert_eq!(readers.len(), 2);
+        for reader in readers {
+            assert!(rustix::process::test_kill_process(reader).is_err());
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_object_reader_is_replaced_once_bodies_nobody_wanted_spend_its_skip_budget() {
+        let fixture = fixture(true).await;
+        let root = fixture._root.path();
+        let head =
+            gix::ObjectId::from_hex(git_text(root, &["rev-parse", "HEAD"]).as_bytes()).unwrap();
+        let mut objects = object_reader(
+            Path::new("git"),
+            &root.join(".git"),
+            GIT_TIMEOUT,
+            &CancellationToken::new(),
+        )
+        .await;
+        let first = reader_pid(&objects);
+        let (_, size) = objects.object_header(&head).await.unwrap().unwrap();
+        // One byte short of two bodies, each with the newline that ends it.
+        objects.remaining_skip_bytes = 2 * (size + 1) - 1;
+
+        objects.object_header(&head).await.unwrap();
+        assert_eq!(reader_pid(&objects), first);
+        objects.object_header(&head).await.unwrap();
+        let second = reader_pid(&objects);
+        assert_ne!(second, first);
+        assert!(rustix::process::test_kill_process(first).is_err());
+        objects.close().await;
+        assert!(rustix::process::test_kill_process(second).is_err());
+    }
+
+    /// A repository whose `HEAD` is `main`, with `tags` more tags on it,
+    /// each named by its index padded to `name_length`, and after them, when
+    /// `unreadable_after`, a tag no reader can read.
+    fn tagged(
+        tags: usize,
+        name_length: usize,
+        unreadable_after: bool,
+    ) -> (tempfile::TempDir, gix::ObjectId) {
+        let root = tempfile::tempdir().unwrap();
+        init_repository(root.path());
+        git(root.path(), &["commit", "--allow-empty", "-m", "initial"]);
+        let head = git_text(root.path(), &["rev-parse", "HEAD"]);
+        let mut packed = String::from("# pack-refs with: peeled fully-peeled sorted \n");
+        for index in 0..tags {
+            packed.push_str(&format!("{head} refs/tags/{index:0>name_length$}\n"));
+        }
+        if unreadable_after {
+            packed.push_str(UNREADABLE_TAG);
+        }
+        std_fs::write(root.path().join(".git/packed-refs"), packed).unwrap();
+        (root, gix::ObjectId::from_hex(head.as_bytes()).unwrap())
+    }
+
+    /// The repository at `root`, opened as [`verify_repository`] opens it, for its refs.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the refs a log reads, from an open as verify_repository's"
+    )]
+    fn refs_of(root: &Path) -> gix::Repository {
+        gix::open(root).unwrap()
+    }
+
+    #[test_case(MAX_LOG_REF_TARGETS - 1, SHORT_REF_NAME, false, MAX_LOG_REF_TARGETS ; "as many as fit")]
+    #[test_case(MAX_LOG_REF_TARGETS, SHORT_REF_NAME, true, MAX_LOG_REF_TARGETS ; "too many")]
+    #[test_case(LONG_REF_NAMES, LONG_REF_NAME, false, LONG_REF_NAMES + 1 ; "names that fill the bytes")]
+    #[test_case(LONG_REF_NAMES + 1, LONG_REF_NAME, true, LONG_REF_NAMES + 1 ; "names past the bytes")]
+    fn a_log_reads_its_refs_within_their_bounds(
+        tags: usize,
+        name_length: usize,
+        unreadable_after: bool,
+        listed: usize,
+    ) {
+        let (root, head) = tagged(tags, name_length, unreadable_after);
+
+        let targets = ref_targets(
+            &refs_of(root.path()),
+            Some(head),
+            Instant::now() + GIT_TIMEOUT,
+            &CancellationToken::new(),
+        )
+        .unwrap();
+
+        assert_eq!(targets[0].name, MAIN_BRANCH);
+        assert_eq!(targets.len(), listed);
+    }
+
+    #[test_case(true, Instant::now() + GIT_TIMEOUT, ScmError::Cancelled ; "cancelled")]
+    #[test_case(false, Instant::now(), ScmError::ReadTimeLimit ; "past its deadline")]
+    fn a_log_stops_reading_its_refs_when(cancelled: bool, deadline: Instant, expected: ScmError) {
+        let (root, head) = tagged(1, SHORT_REF_NAME, false);
+        let token = CancellationToken::new();
+        if cancelled {
+            token.cancel();
+        }
+
+        let refused = ref_targets(&refs_of(root.path()), Some(head), deadline, &token);
+
+        assert_eq!(refused.err(), Some(expected));
+    }
+
+    #[test]
+    fn object_readers_keep_global_config_and_drop_other_git_variables() {
+        let environment = [
+            ("GIT_DIR", "/elsewhere"),
+            ("git_object_directory", "/elsewhere"),
+            ("GIT_CONFIG_COUNT", "1"),
+            ("GIT_CONFIG_GLOBAL", "/home/user/.gitconfig"),
+            ("GIT_CONFIG_NOSYSTEM", "1"),
+            ("git_config_global", "/home/user/.gitconfig"),
+            ("GITHUB_TOKEN", "token"),
+            ("HOME", "/home/user"),
+            ("XDG_CONFIG_HOME", "/home/user/.config"),
+        ]
+        .map(|(name, value)| (OsString::from(name), OsString::from(value)));
+
+        let command = object_reader_command(Path::new("git"), environment);
+
+        let changes: HashMap<_, _> = command
+            .as_std()
+            .get_envs()
+            .map(|(name, value)| (name.to_owned(), value.map(ToOwned::to_owned)))
+            .collect();
+        let expected: HashMap<_, _> = [
+            ("GIT_DIR", None),
+            ("git_object_directory", None),
+            ("GIT_CONFIG_COUNT", None),
+            ("GIT_TERMINAL_PROMPT", Some("0")),
+            ("GIT_NO_LAZY_FETCH", Some("1")),
+        ]
+        .into_iter()
+        .map(|(name, value)| (OsString::from(name), value.map(OsString::from)))
+        .collect();
+        assert_eq!(changes, expected);
+    }
+
+    #[cfg(unix)]
+    #[test_case("{id} commit 5\nhello\n", Ok(Some(b"hello".as_slice())) ; "a whole object")]
+    #[test_case("{id} missing\n", Ok(None) ; "a missing object")]
+    #[test_case("", Err(ScmError::RepositoryUnavailable) ; "no answer")]
+    #[test_case("{id} commit 5", Err(ScmError::RepositoryUnavailable) ; "an unended header")]
+    #[test_case("{other} commit 5\nhello\n", Err(ScmError::RepositoryUnavailable) ; "another object")]
+    #[test_case("{id} widget 5\nhello\n", Err(ScmError::RepositoryUnavailable) ; "an unknown kind")]
+    #[test_case("{id} commit five\nhello\n", Err(ScmError::RepositoryUnavailable) ; "a size in words")]
+    #[test_case("{id} commit 5 more\nhello\n", Err(ScmError::RepositoryUnavailable) ; "an extra field")]
+    #[test_case("{id} commit {padded}5\nhello\n", Err(ScmError::RepositoryUnavailable) ; "an overlong header")]
+    #[test_case("{id} commit 5\nhel", Err(ScmError::RepositoryUnavailable) ; "a short body")]
+    #[test_case("{id} commit 5\nhe\n", Err(ScmError::RepositoryUnavailable) ; "a short body ending a line")]
+    #[test_case("{id} commit 5\nhello!", Err(ScmError::RepositoryUnavailable) ; "an unended body")]
+    #[test_case("{id} commit {oversized}\n", Err(ScmError::LimitExceeded) ; "an oversized body")]
+    #[tokio::test]
+    async fn object_reader_answers_are_read_within_their_bounds(
+        answer: &str,
+        expected: Result<Option<&[u8]>, ScmError>,
+    ) {
+        let directory = tempfile::tempdir().unwrap();
+        let answer = answer
+            .replace("{id}", OBJECT_ID)
+            .replace("{other}", OTHER_OBJECT_ID)
+            .replace("{padded}", &"0".repeat(MAX_CAT_FILE_HEADER_BYTES as usize))
+            .replace("{oversized}", &(MAX_SCM_COMMIT_BYTES + 1).to_string());
+        std_fs::write(directory.path().join("answer"), answer).unwrap();
+        let git = fake_git(
+            directory.path(),
+            "read request\ncat \"$(dirname \"$0\")/answer\"",
+        );
+        let mut objects = object_reader(
+            &git,
+            directory.path(),
+            GIT_TIMEOUT,
+            &CancellationToken::new(),
+        )
+        .await;
+        let id = gix::ObjectId::from_hex(OBJECT_ID.as_bytes()).unwrap();
+        let mut buffer = Vec::new();
+
+        let read = match objects.object_header(&id).await {
+            Ok(Some(_)) => objects
+                .load_object(&id, &mut buffer)
+                .await
+                .map(|data| Some(data.data.to_vec())),
+            header => header.map(|_| None),
+        };
+        objects.close().await;
+
+        assert_eq!(read, expected.map(|body| body.map(<[u8]>::to_vec)));
     }
 
     #[tokio::test]
@@ -4167,6 +4914,7 @@ mod tests {
         (ScmRefKind::Head, "main", "main-1"),
         (ScmRefKind::Remote, UPSTREAM, "initial"),
         (ScmRefKind::Tag, "light", "initial"),
+        (ScmRefKind::Tag, "nested", "main-1"),
         (ScmRefKind::Tag, "v1", "main-1"),
     ] ; "on a branch")]
     #[test_case(true, &[
@@ -4174,6 +4922,7 @@ mod tests {
         (ScmRefKind::Branch, "main", "main-1"),
         (ScmRefKind::Remote, UPSTREAM, "initial"),
         (ScmRefKind::Tag, "light", "initial"),
+        (ScmRefKind::Tag, "nested", "main-1"),
         (ScmRefKind::Tag, "v1", "main-1"),
     ] ; "detached")]
     #[tokio::test]
@@ -4198,6 +4947,14 @@ mod tests {
         git(root, &["checkout", "--quiet", "main"]);
         commit_at(root, "main-1", BASE_TIME + 200);
         git(root, &["tag", "-a", "v1", "-m", "release"]);
+        git(root, &["tag", "-a", "nested", "v1", "-m", "nested"]);
+        let message = root.join(".git/oversized-tag-message");
+        std_fs::write(&message, "m".repeat(MAX_SCM_COMMIT_BYTES as usize + 1)).unwrap();
+        git(
+            root,
+            &["tag", "-a", "oversized", "-F", message.to_str().unwrap()],
+        );
+        std_fs::write(root.join(".git/refs/tags/ghost"), format!("{OBJECT_ID}\n")).unwrap();
         if detached {
             git(root, &["checkout", "--quiet", "--detach"]);
         }
@@ -4225,6 +4982,8 @@ mod tests {
 
     #[test_case(diverge_from_origin, Some((Some("upstream-1"), 2, 1, Some("initial"))), &["local-2", "local-1", "upstream-1", "initial"] ; "diverged")]
     #[test_case(lose_origin, Some((None, 0, 0, None)), &["local-2", "local-1", "initial"] ; "gone")]
+    #[test_case(break_origin, Some((None, 0, 0, None)), &["local-2", "local-1", "initial"] ; "missing")]
+    #[test_case(tag_origin, Some((Some("upstream-1"), 2, 1, Some("initial"))), &["local-2", "local-1", "upstream-1", "initial"] ; "a tag")]
     #[test_case(commit_locally, None, &["local-2", "local-1", "initial"] ; "untracked")]
     #[test_case(detach_from_origin, None, &["local-2", "local-1", "initial"] ; "detached")]
     #[tokio::test]
@@ -4317,6 +5076,36 @@ mod tests {
     fn lose_origin(root: &Path) {
         track_origin(root);
         commit_locally(root);
+    }
+
+    fn break_origin(root: &Path) {
+        lose_origin(root);
+        let remote = root.join(".git/refs/remotes/origin");
+        std_fs::create_dir_all(&remote).unwrap();
+        std_fs::write(remote.join("main"), format!("{OBJECT_ID}\n")).unwrap();
+    }
+
+    fn tag_origin(root: &Path) {
+        diverge_from_origin(root);
+        git(
+            root,
+            &[
+                "tag",
+                "-a",
+                "incoming",
+                "refs/remotes/origin/main",
+                "-m",
+                "incoming",
+            ],
+        );
+        git(
+            root,
+            &[
+                "update-ref",
+                "refs/remotes/origin/main",
+                "refs/tags/incoming",
+            ],
+        );
     }
 
     fn detach_from_origin(root: &Path) {
