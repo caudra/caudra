@@ -32,7 +32,7 @@ test.each([
   expect(previewKind(input)).toBe(expected)
 })
 
-test("saved and read previewable files attach chat media without executing HTML files", () => {
+test("saved and read previewable files attach chat media, HTML files as worktree pages", () => {
   expect(
     outputMedia({ WriteCode: { path: "results.csv", lines: [], byte_count: 0 } })[0]
   ).toMatchObject({ kind: "csv", source: { type: "file", path: "results.csv" } })
@@ -41,7 +41,7 @@ test("saved and read previewable files attach chat media without executing HTML 
       ReadCode: { path: "notes.md", lines: [], start_line: 1, total_lines: 0, instructions: null }
     })[0]
   ).toMatchObject({ kind: "markdown" })
-  expect(fileMedia("page.html", { contentType: "text/html" })).toBeNull()
+  expect(fileMedia("page.html", { contentType: "text/html" })).toMatchObject({ kind: "html", source: { type: "file", path: "page.html" } })
 })
 
 test("explicit worktree sources remain relative", () => {

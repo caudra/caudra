@@ -627,6 +627,7 @@ impl LinkedProcess {
             frame_prefix: format!("{FRAMES_PREFIX}{}", node_id(&identity)),
             policy: Some(policy.clone()),
             diffs: Arc::default(),
+            pages: Default::default(),
             merges: Arc::default(),
             credentials: Arc::new(Credentials::new(credentials::registry())),
             config_path: caudra_config::global_config_path(),

@@ -47,6 +47,7 @@ mod projects;
 mod push;
 mod qr;
 pub use qr::pairing_qr;
+mod remote_images;
 mod remote_media;
 mod removals;
 mod restart;
@@ -829,6 +830,7 @@ impl Server {
             frame_prefix: SELF_FRAME_PREFIX.to_owned(),
             policy: None,
             diffs: Arc::default(),
+            pages: Default::default(),
             merges: Arc::default(),
             credentials,
             config_path,

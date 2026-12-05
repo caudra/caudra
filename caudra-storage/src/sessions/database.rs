@@ -161,6 +161,14 @@ CREATE TABLE workflow_run_events (
     };
 }
 
+/// Undoes schema 68.
+#[cfg(test)]
+macro_rules! remote_content_downgrade {
+    () => {
+        "DROP TABLE remote_content_trust;\n"
+    };
+}
+
 /// Undoes schema 67.
 #[cfg(test)]
 macro_rules! credential_tables_downgrade {
@@ -292,9 +300,10 @@ macro_rules! workflows_downgrade {
         )
     };
 }
-/// Undoes schemas 67 to 60.
+/// Undoes schemas 68 to 60.
 #[cfg(test)]
 pub(crate) const WORKFLOWS_DOWNGRADE: &str = concat!(
+    remote_content_downgrade!(),
     credential_tables_downgrade!(),
     local_sessions_downgrade!(),
     call_state_downgrade!(),
@@ -380,12 +389,13 @@ macro_rules! tool_call_record_downgrade {
     };
 }
 
-/// Undoes schemas 67 to 52, for the tests here and in the modules below that
+/// Undoes schemas 68 to 52, for the tests here and in the modules below that
 /// start from an older schema.
 #[cfg(test)]
 macro_rules! session_arrangement_downgrade {
     () => {
         concat!(
+            remote_content_downgrade!(),
             credential_tables_downgrade!(),
             local_sessions_downgrade!(),
             call_state_downgrade!(),
@@ -464,7 +474,7 @@ use crate::{
 pub const SESSIONS_DB_FILE: &str = "caudra.db";
 pub const SESSIONS_DB_LOCK_FILE: &str = "caudra.db.lock";
 
-const SCHEMA_VERSION: i64 = 67;
+const SCHEMA_VERSION: i64 = 68;
 const APPLICATION_ID: i64 = i32::from_be_bytes(*b"CAUD") as i64;
 /// Pages copied per step of the pre-migration backup. The whole file is copied
 /// under the initialization lock, so this only bounds how long the backup holds
@@ -1409,6 +1419,11 @@ const MIGRATIONS: &[Migration] = &[
         to: 67,
         sql: CREDENTIAL_TABLES_SET_ASIDE,
     },
+    Migration {
+        from: 67,
+        to: 68,
+        sql: crate::remote_content::TABLE,
+    },
 ];
 
 /// Schema 67: provider accounts are now credentials. Every table that named one
@@ -1821,7 +1836,7 @@ CREATE TABLE pending_archives (
 /// What a fresh database gets: every migration already folded in.
 fn full_schema() -> String {
     format!(
-        "{SCHEMA}{USAGE_LEDGER_TABLE}{PERMISSION_REVISION_SCHEMA}{TOOL_USAGE_TABLES}{JOB_OWNER_CHECKPOINTS_TABLE}{}{}{}{}{}{}{}{}{AUTOMATION_MESSAGING_SCHEMA}{}{}{}{SESSION_PURPOSE_USAGE_TABLE}{}{}{}{}{}{}{}{}{}{}{}{USAGE_NO_COST_ESTIMATE_COLUMNS}{}{}{}{}{}{SESSION_ARRANGEMENT_COLUMNS}{CALL_AND_TURN_RECORDS}{}{}{SESSIONS_LISTING_INDEX}{}{}{TURN_INVOCATIONS}{}{}{}{}{}{}",
+        "{SCHEMA}{USAGE_LEDGER_TABLE}{PERMISSION_REVISION_SCHEMA}{TOOL_USAGE_TABLES}{JOB_OWNER_CHECKPOINTS_TABLE}{}{}{}{}{}{}{}{}{AUTOMATION_MESSAGING_SCHEMA}{}{}{}{SESSION_PURPOSE_USAGE_TABLE}{}{}{}{}{}{}{}{}{}{}{}{USAGE_NO_COST_ESTIMATE_COLUMNS}{}{}{}{}{}{SESSION_ARRANGEMENT_COLUMNS}{CALL_AND_TURN_RECORDS}{}{}{SESSIONS_LISTING_INDEX}{}{}{TURN_INVOCATIONS}{}{}{}{}{}{LOCAL_SESSIONS_SCHEMA}{}",
         crate::background::TABLES,
         crate::shell_history::TABLES,
         crate::background::ARCHIVE_SCHEMA,
@@ -1858,7 +1873,7 @@ fn full_schema() -> String {
         MAIL_REQUESTS_SCHEMA.concat(),
         crate::script_runs::CALL_STATE_COLUMNS,
         crate::messages::COMMISSION_ANSWER_SCHEMA,
-        LOCAL_SESSIONS_SCHEMA
+        crate::remote_content::TABLE
     )
 }
 
@@ -8920,6 +8935,7 @@ mod tests {
     const CHILD_TASK: &str = "child-task";
     const OTHER_CHILD_TASK: &str = "other-child-task";
     const WORKTREE_ORIGINS_DOWNGRADE: &str = concat!(
+        remote_content_downgrade!(),
         credential_tables_downgrade!(),
         local_sessions_downgrade!(),
         call_state_downgrade!(),
@@ -8932,6 +8948,7 @@ mod tests {
     );
     const WORKTREE_ORIGINS_PREVIOUS_SCHEMA: i64 = 58;
     const MAIL_REQUESTS_DOWNGRADE: &str = concat!(
+        remote_content_downgrade!(),
         credential_tables_downgrade!(),
         local_sessions_downgrade!(),
         call_state_downgrade!(),
@@ -8939,6 +8956,7 @@ mod tests {
     );
     const MAIL_REQUESTS_PREVIOUS_SCHEMA: i64 = 63;
     const BROWSER_PROFILES_DOWNGRADE: &str = concat!(
+        remote_content_downgrade!(),
         credential_tables_downgrade!(),
         local_sessions_downgrade!(),
         call_state_downgrade!(),
@@ -8947,6 +8965,7 @@ mod tests {
     );
     const BROWSER_PROFILES_PREVIOUS_SCHEMA: i64 = 62;
     const CALL_STATE_DOWNGRADE: &str = concat!(
+        remote_content_downgrade!(),
         credential_tables_downgrade!(),
         local_sessions_downgrade!(),
         call_state_downgrade!()
@@ -8998,6 +9017,7 @@ mod tests {
     const OLD_CALL_KEPT: &str =
         "a call journaled before schema 65 must load as it was, uncharged and not started";
     const MEMORY_DOWNGRADE: &str = concat!(
+        remote_content_downgrade!(),
         credential_tables_downgrade!(),
         local_sessions_downgrade!(),
         call_state_downgrade!(),
@@ -9013,6 +9033,7 @@ mod tests {
         "an entry stored before schema 62 must load with its body and no provenance";
     const OLD_RUN_KEPT: &str = "a run stored before schema 62 must load with empty counts";
     const MESSAGING_DOWNGRADE: &str = concat!(
+        remote_content_downgrade!(),
         credential_tables_downgrade!(),
         local_sessions_downgrade!(),
         call_state_downgrade!(),
@@ -9032,6 +9053,7 @@ mod tests {
     const JOURNAL_CURRENT: &str = "current";
     const JOURNAL_STALE: &str = "stale";
     const BOARD_DOWNGRADE: &str = concat!(
+        remote_content_downgrade!(),
         credential_tables_downgrade!(),
         local_sessions_downgrade!(),
         call_state_downgrade!(),
@@ -9047,6 +9069,7 @@ mod tests {
     );
     const BOARD_PREVIOUS_SCHEMA: i64 = 54;
     const COMMIT_ORIGINS_DOWNGRADE: &str = concat!(
+        remote_content_downgrade!(),
         credential_tables_downgrade!(),
         local_sessions_downgrade!(),
         call_state_downgrade!(),
@@ -9063,6 +9086,7 @@ mod tests {
     );
     const COMMIT_ORIGINS_PREVIOUS_SCHEMA: i64 = 53;
     const TOOL_CALL_RECORD_DOWNGRADE: &str = concat!(
+        remote_content_downgrade!(),
         credential_tables_downgrade!(),
         local_sessions_downgrade!(),
         call_state_downgrade!(),
@@ -16943,6 +16967,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         let connection = &database.connection;
         connection
             .execute_batch(concat!(
+                remote_content_downgrade!(),
                 credential_tables_downgrade!(),
                 local_sessions_downgrade!()
             ))
@@ -17333,6 +17358,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         database
             .connection
             .execute_batch(concat!(
+                remote_content_downgrade!(),
                 credential_tables_downgrade!(),
                 local_sessions_downgrade!(),
                 call_state_downgrade!(),
@@ -17691,6 +17717,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         database
             .connection
             .execute_batch(concat!(
+                remote_content_downgrade!(),
                 credential_tables_downgrade!(),
                 local_sessions_downgrade!(),
                 call_state_downgrade!(),
@@ -18486,6 +18513,7 @@ CREATE TABLE subagent_history_items (
             .execute_batch(
                 &full_schema()
                     .replace(LOCAL_SESSIONS_SCHEMA, "")
+                    .replace(crate::remote_content::TABLE, "")
                     .replace(crate::messages::COMMISSION_ANSWER_SCHEMA, "")
                     .replace(crate::script_runs::CALL_STATE_COLUMNS, "")
                     .replace(&MAIL_REQUESTS_SCHEMA.concat(), "")
@@ -18623,6 +18651,7 @@ CREATE TABLE subagents (
             .execute_batch(
                 &full_schema()
                     .replace(LOCAL_SESSIONS_SCHEMA, "")
+                    .replace(crate::remote_content::TABLE, "")
                     .replace(crate::messages::COMMISSION_ANSWER_SCHEMA, "")
                     .replace(crate::script_runs::CALL_STATE_COLUMNS, "")
                     .replace(&MAIL_REQUESTS_SCHEMA.concat(), "")
@@ -19663,7 +19692,10 @@ CREATE TABLE subagents (
         let before = CREDENTIAL_TABLES.map(|table| table_rows(&database.connection, table));
         database
             .connection
-            .execute_batch(credential_tables_downgrade!())
+            .execute_batch(concat!(
+                remote_content_downgrade!(),
+                credential_tables_downgrade!()
+            ))
             .unwrap();
         database
             .connection

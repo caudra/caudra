@@ -30,8 +30,10 @@ const compareSlot = new Compartment()
 /** `reveal` scrolls to `line` again whenever it changes, and `find` opens the find panel. Without
  * `onChange` the text is read-only. With `compare`, each conflict block offers to open the merge editor at it.
  * `language` names the syntax to show over the one `path` suggests, and `onLanguage` hears the name of the one shown.
- * `autoFocus` takes the keyboard on mount. `problems` marks what an owner found beside the code intelligence. */
-type Props = { path: string; language?: string; onLanguage?: (name: string) => void; autoFocus?: boolean; value: string; line: number; column?: number; reveal: number; find?: number; onChange?: (value: string) => void; save?: () => void; compare?: (index: number) => void; changes?: FileChanges; intel?: IntelBinding; problems?: Problems }
+ * `autoFocus` takes the keyboard on mount. `problems` marks what an owner found beside the code intelligence.
+ * `onTopLine` hears the first line shown each time the person scrolls, at most once a frame, and
+ * `scrollTo` brings its line to the top whenever its nonce changes, leaving the cursor and focus alone. */
+type Props = { path: string; language?: string; onLanguage?: (name: string) => void; autoFocus?: boolean; value: string; line: number; column?: number; reveal: number; find?: number; onChange?: (value: string) => void; save?: () => void; compare?: (index: number) => void; changes?: FileChanges; intel?: IntelBinding; problems?: Problems; onTopLine?: (line: number) => void; scrollTo?: { line: number; nonce: number } }
 
 export default function CodeEditor(props: Props) {
   const host = useRef<HTMLDivElement>(null)
@@ -39,6 +41,8 @@ export default function CodeEditor(props: Props) {
   const [syntax] = useState(() => new Compartment())
   const current = useRef(props)
   current.current = props
+  /** The line `scrollTo` last brought to the top, whose scroll is no person's. */
+  const placed = useRef<number | null>(null)
   const [showMinimap] = useMinimap()
   const [wrap] = useWordWrap()
   useEffect(() => {
@@ -67,8 +71,27 @@ export default function CodeEditor(props: Props) {
       return empty ? null : { text: editor.state.sliceDoc(from, to), from: doc.lineAt(from).number, to: doc.lineAt(Math.max(from, to - 1)).number }
     })
     const unfollow = followTheme(editor, highlight)
-    return () => { if (focusing !== null) cancelAnimationFrame(focusing); unwatch(); unfollow(); view.current = null; editor.destroy() }
+    let scrolled = 0
+    const onScroll = () => {
+      if (scrolled || !current.current.onTopLine) return
+      scrolled = requestAnimationFrame(() => {
+        scrolled = 0
+        const top = editor.state.doc.lineAt(editor.lineBlockAtHeight(editor.scrollDOM.scrollTop).from).number
+        if (top === placed.current) return
+        placed.current = null
+        current.current.onTopLine?.(top)
+      })
+    }
+    editor.scrollDOM.addEventListener("scroll", onScroll, { passive: true })
+    return () => { if (focusing !== null) cancelAnimationFrame(focusing); cancelAnimationFrame(scrolled); editor.scrollDOM.removeEventListener("scroll", onScroll); unwatch(); unfollow(); view.current = null; editor.destroy() }
   }, [props.path])
+  useEffect(() => {
+    const editor = view.current
+    if (!editor || !props.scrollTo) return
+    const line = editor.state.doc.line(Math.max(1, Math.min(props.scrollTo.line, editor.state.doc.lines)))
+    placed.current = line.number
+    editor.dispatch({ effects: EditorView.scrollIntoView(line.from, { y: "start" }) })
+  }, [props.scrollTo?.nonce])
   useEffect(() => {
     if (view.current && props.onChange) configureIntel(view.current, props.path, props.intel && { ...props.intel, open: target => current.current.intel?.open(target), references: position => current.current.intel?.references?.(position), problem: (position, direction) => current.current.intel?.problem?.(position, direction) })
   }, [props.path, props.intel?.runtime, props.intel?.state?.phase, props.intel?.state?.capabilities, props.intel?.state?.status?.state, props.intel?.preferences])

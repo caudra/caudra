@@ -29,6 +29,8 @@ const BOOK_PATH = "/project/budget.xlsx"
 const OTHER_BOOK_PATH = "/project/forecast.xlsx"
 const FLOW_PATH = "/project/flow.excalidraw"
 const MAP_PATH = "/project/map.excalidraw"
+const PAGE_NAME = "index.html"
+const PAGE_PATH = `/project/site/${PAGE_NAME}`
 const ROW = "tool:batch"
 const NESTED_TOOL = "drawing"
 const OPEN: AutoOpen = { enabled: true, phone: false, panel: "chat", busy: false, dismissed: false }
@@ -119,6 +121,17 @@ describe("sessionArtifacts", () => {
     const write = tool("1", { WriteCode: { path: TABLE_PATH } } as unknown as ToolOutput)
     const [artifact] = sessionArtifacts([write, tool("2", { WriteCode: { path: TABLE_PATH } } as unknown as ToolOutput)])
     expect(artifact).toMatchObject({ kind: "csv", versions: [{ hash: null, origins: ["1", "2"] }] })
+  })
+
+  test("a project HTML file is one page artifact apart from a rendered page of its name", () => {
+    const write = tool("2", { WriteCode: { path: PAGE_PATH } } as unknown as ToolOutput)
+    const artifacts = sessionArtifacts([page("1", FIRST, PAGE_NAME), write, tool("3", { WriteCode: { path: PAGE_PATH } } as unknown as ToolOutput)])
+    expect(artifacts.map(({ id, kind, title, versions }) => [id, kind, title, versions.map((version) => version.hash)])).toEqual([
+      [`file::::${PAGE_PATH}`, "html", PAGE_NAME, [null]],
+      [`page:${PAGE_NAME}`, "html", PAGE_NAME, [FIRST]]
+    ])
+    expect(selectArtifact(artifacts, { artifact: artifacts[0].id })).toMatchObject({ artifact: { kind: "html" }, pinned: false })
+    expect(artifactFileName(artifacts[0].versions[0].item)).toBe(PAGE_NAME)
   })
 })
 

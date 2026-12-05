@@ -1,9 +1,11 @@
 import { expect, test } from "bun:test"
 
 import { nodeIdSchema } from "@/lib/node"
+import { baseName } from "@/lib/paths"
 import { sourceUrl } from "./source"
 import {
   documentMedia,
+  fileMedia,
   markdownImagePath,
   mediaKey,
   outputMedia,
@@ -76,6 +78,22 @@ test.each([
   [{ filename: "books/budget.ods" }, null]
 ] as const)("%o previews as %p", (hint, kind) => {
   expect(previewKind(hint)).toBe(kind)
+})
+
+test.each(["/project/site/index.html", "/project/site/Legacy.HTM"])("%s opens as a worktree page", (path) => {
+  const source = { type: "file", path, worktreeId: TREE.id }
+  expect(fileMedia(path, { worktreeId: TREE.id })).toMatchObject({ kind: "html", title: baseName(path), source })
+})
+
+test("a written or read HTML file shows the file, not a stored page", () => {
+  const path = "/project/site/index.html"
+  const written = outputMedia({ WriteCode: { path, byte_count: 1, lines: [] } })
+  const read = outputMedia({ ReadCode: { path, start_line: 1, lines: [], total_lines: 0, instructions: null } })
+  for (const media of [written, read]) expect(media).toEqual([{ kind: "html", title: "index.html", source: { type: "file", path } }])
+})
+
+test("a page an agent declared HTML stays HTML whatever its name", () => {
+  expect(previewKind({ declared: "html", filename: "notes.md" })).toBe("html")
 })
 
 test("inline images remain available and unknown document bytes are explicit", () => {

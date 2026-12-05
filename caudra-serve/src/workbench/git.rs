@@ -267,7 +267,7 @@ pub(super) struct StashesReply {
     pub stashes: Vec<Stash>,
 }
 
-#[derive(Deserialize, Default)]
+#[derive(Clone, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 enum DiffTarget {
     #[default]
@@ -280,8 +280,9 @@ enum DiffTarget {
     Compare,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 pub(super) struct DiffQuery {
+    #[serde(default)]
     path: String,
     /// The path a rename moved the file from, where its old side is read.
     from: Option<String>,
@@ -358,11 +359,34 @@ enum Side {
 }
 
 /// One side of the diff a [`DiffQuery`] names.
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 pub(super) struct BlobQuery {
     #[serde(flatten)]
     query: DiffQuery,
     side: Side,
+}
+
+impl BlobQuery {
+    pub(super) fn rename_source(&self) -> Option<&str> {
+        self.query.from.as_deref()
+    }
+
+    pub(super) fn at(mut self, path: String, document: bool) -> Self {
+        self.query.path = path;
+        if !document {
+            self.query.from = None;
+        }
+        self
+    }
+
+    pub(super) fn bytes(&self, root: &Root, stop: &dyn Fn() -> bool) -> Result<Vec<u8>, ApiError> {
+        let sides = side_bytes(root, &self.query, false, stop)?;
+        match self.side {
+            Side::Old => sides.old,
+            Side::New => sides.new,
+        }
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, NO_SIDE))
+    }
 }
 
 /// A draft to diff against the old side of the target `query` names.
@@ -845,12 +869,7 @@ pub(super) async fn blob(
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     run_while_asked(state, id, move |root, stop| {
-        let sides = side_bytes(root, &query.query, false, stop)?;
-        let bytes = match query.side {
-            Side::Old => sides.old,
-            Side::New => sides.new,
-        }
-        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, NO_SIDE))?;
+        let bytes = query.bytes(root, stop)?;
         let etag = format!("\"{}\"", content_hash(&bytes));
         let content_type = preview_type(&bytes);
         bytes_response(bytes, &headers, content_type, &etag)

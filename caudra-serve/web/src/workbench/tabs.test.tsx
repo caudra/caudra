@@ -23,6 +23,7 @@ import { WorkbenchError } from "@/workbench/client"
 import type { Document } from "@/workbench/model"
 import { NO_NOTES } from "#web/annotate/notes-list"
 import type { GitStatus } from "@/workbench/schema"
+import type { TextView } from "@/store/center"
 
 const WORKTREE = { node: SELF_NODE, worktree: "w1" }
 const KEY = worktreeKey(WORKTREE)
@@ -124,7 +125,7 @@ test.each<[string, string, "tracked" | "untracked" | "conflicts" | "truncated" |
 ])("the change gutter handles a %s file", async (_, old, kind, marked) => {
   const store = onlineStore()
   store.getState().openFile(WORKTREE, PATH)
-  store.getState().setSourceOpen(FILE_ID, true)
+  store.getState().setTextView(FILE_ID, "source")
   const status: GitStatus = { branch: "main", conflicts: [], staged: [], unstaged: [], untracked: [], truncated: kind === "truncated", operation: null }
   if (kind === "untracked" || kind === "conflicts") status[kind].push({ path: PATH, status: "M" })
   const file: Document = { path: PATH, snapshot: { kind: "text", contents: old, hash: "h1" }, draft: "# Draft", revision: 0, saving: false, issue: null, error: null }
@@ -280,6 +281,7 @@ const BOOK_PATH = "budget.xlsx"
 const XLSX_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 const SETTLE_TIMEOUT_MS = 5000
 const NOT_FOUND = 404
+const MARKDOWN_PREVIEW = 'article[aria-label="Markdown preview"]'
 
 /** Lets reads answer and lazy modules load until `check` holds. */
 async function settled(check: () => unknown) {
@@ -289,6 +291,23 @@ async function settled(check: () => unknown) {
     await act(async () => { await Bun.sleep(1) })
   }
 }
+
+test.each<[TextView, boolean, boolean]>([
+  ["preview", false, true],
+  ["split", true, true],
+  ["source", true, false],
+])("a Markdown file shown as %p has an editor %p and a preview %p", async (view, editor, preview) => {
+  const store = onlineStore()
+  store.getState().openFile(WORKTREE, PATH)
+  store.getState().setTextView(FILE_ID, view)
+  host("# Saved")
+
+  await mount(store, <FileTab id={FILE_ID} tab={FILE} shown focused={false} />)
+  await settled(() => (!editor || document.querySelector(".cm-editor")) && (!preview || document.querySelector(`${MARKDOWN_PREVIEW} h1`)))
+
+  expect(document.querySelector(".cm-editor") !== null).toBe(editor)
+  expect(document.querySelector(MARKDOWN_PREVIEW) !== null).toBe(preview)
+})
 
 /** Opens `path` as a binary file holding `bytes`, served in ranges and whole. */
 async function mountBinary(path: string, contentType: string, bytes: Uint8Array, sourceOpen = false) {

@@ -129,14 +129,14 @@ async function submitDialog(status: number) {
   return { store, sent }
 }
 
-test("a Markdown file made opens kept in its pane, in its editor, and counts as one opened lately", async () => {
+test("a Markdown file made opens kept in its pane, its editor beside its preview, and counts as one opened lately", async () => {
   const { store } = await submitDialog(200)
 
   const file = tabId({ kind: "file", node: SELF_NODE, worktree: TREE, path: NEW_NAME })
   const pane = store.getState().center.groups[GROUP]!
   expect(pane.active).toBe(file)
   expect(pane.preview).not.toBe(file)
-  expect(store.getState().sourceOpen[file]).toBe(true)
+  expect(store.getState().textView[file]).toBe("split")
   expect(store.getState().recentFiles.map(({ path }) => path)).toEqual([NEW_NAME])
   expect(store.getState().creatingFile).toBeNull()
 })

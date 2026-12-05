@@ -2041,6 +2041,7 @@ dependencies = [
  "url",
  "windows-sys 0.61.2",
  "workcell-code-intel",
+ "workcell-net",
  "workspace-hack",
  "x509-parser",
  "zip",

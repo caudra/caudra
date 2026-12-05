@@ -419,6 +419,7 @@ pub(crate) struct NodeState {
     /// What a hub across a link may use besides sessions, `None` for all.
     pub policy: Option<LiveNodePolicy>,
     pub diffs: Arc<Diffs>,
+    pub pages: workbench::page::Pages,
     pub merges: Arc<Merges>,
     pub credentials: Arc<Credentials>,
     /// The global `caudra.toml` its settings edit, `None` without a

@@ -2,10 +2,11 @@ import { expect, test } from "bun:test"
 import fixture from "#web/chat/fixtures/structured/HtmlRender.json"
 import downloadTickets from "./download-ticket.json"
 import frameTicket from "./frame-ticket.json"
+import pageReply from "./page-reply.json"
 import playTickets from "./play-ticket.json"
 import svgFrameTickets from "./svg-frame-ticket.json"
 import { nodeIdSchema } from "@/lib/node"
-import { documentSchema, downloadTicketSchema, frameTicketSchema, frameTicketUrl, htmlRenderSchema, mediaUrl, playTicketSchema, promptMediaSchema, svgFrameTicketSchema } from "./schema"
+import { documentSchema, downloadTicketSchema, frameTicketSchema, frameTicketUrl, htmlRenderSchema, mediaUrl, pageReplySchema, playTicketSchema, promptMediaSchema, svgFrameTicketSchema } from "./schema"
 
 const LINKED = nodeIdSchema.parse("Ab0_-".repeat(8) + "xyz")
 /** Ids no node has: too short, too long, a character outside base64url, and
@@ -87,6 +88,31 @@ test.each([
   for (const ticket of tickets) {
     expect(schema.safeParse({ ...ticket, url: ticket.url.replace("/f/", "/api/n/") }).success).toBe(false)
   }
+})
+
+const CAPABILITY = "c".repeat(43)
+const PAGE_REPLY = {
+  url: `/f/self/worktrees/tree/page/${CAPABILITY}/_/site/my%20page.html`,
+  capability: CAPABILITY,
+  remote: { allowed: false, remembered: false }
+}
+
+test("parses a worktree page the node minted", () => {
+  expect(pageReplySchema.parse(pageReply)).toEqual(pageReply)
+  expect(pageReplySchema.parse(PAGE_REPLY)).toEqual(PAGE_REPLY)
+  expect(pageReplySchema.safeParse({ ...PAGE_REPLY, url: onNode(PAGE_REPLY.url, LINKED).replace("/_/", "/second-instance/") }).success).toBe(true)
+})
+
+test.each([
+  ["an absolute address", { url: `https://example.test${PAGE_REPLY.url}` }],
+  ["an address under the node's interfaces", { url: PAGE_REPLY.url.replace("/f/", "/api/n/") }],
+  ["an address with a query", { url: `${PAGE_REPLY.url}?ticket=1` }],
+  ["another capability's address", { url: PAGE_REPLY.url.replace(CAPABILITY, "d".repeat(43)) }],
+  ["a short capability", { capability: "c".repeat(8), url: PAGE_REPLY.url.replace(CAPABILITY, "c".repeat(8)) }],
+  ["a stored page's frame", { url: frameTicket.url }],
+  ["no remote state", { remote: undefined }]
+])("refuses a page reply with %s", (_, change) => {
+  expect(pageReplySchema.safeParse({ ...PAGE_REPLY, ...change }).success).toBe(false)
 })
 
 test("media URLs are addressed through the node that holds the media", () => {

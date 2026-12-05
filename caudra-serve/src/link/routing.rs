@@ -11,6 +11,7 @@ use super::{Attached, Carries, Linked, PolicyView};
 use crate::node::NOT_SERVED;
 use crate::projects::ProjectError;
 use crate::terminal::TerminalRefusal;
+use crate::workbench::page::{HELPER_SEGMENT, PAGE_SEGMENT, UNSELECTED_INSTANCE};
 
 pub(super) const CONTROL_PAUSED: &str = "Remote control is paused";
 const NEW_SESSIONS_OFF: &str = "this machine lets a hub reach only the sessions it already runs, since its link limits turn new sessions off";
@@ -24,7 +25,7 @@ const NOT_MACHINE_MANAGER: &str = "This instance does not manage the machine. Se
 const TERMINALS_SEGMENT: &str = "terminals";
 const BROWSER_SEGMENT: &str = "browser";
 const OVERVIEW_SEGMENT: &str = "overview";
-const WORKTREES_SEGMENT: &str = "worktrees";
+pub(crate) const WORKTREES_SEGMENT: &str = "worktrees";
 const SESSIONS_SEGMENT: &str = "sessions";
 const PROJECTS_SEGMENT: &str = "projects";
 const FOLDERS_SEGMENT: &str = "folders";
@@ -145,17 +146,30 @@ impl Selection {
             TERMINALS_SEGMENT => Some(LinkService::Terminal),
             BROWSER_SEGMENT => Some(LinkService::Browser),
             OVERVIEW_SEGMENT => Some(LinkService::Workbench),
-            WORKTREES_SEGMENT if parts.nth(1).is_some_and(|part| part != SESSIONS_SEGMENT) => {
-                Some(LinkService::Workbench)
-            }
+            WORKTREES_SEGMENT => match parts.nth(1) {
+                None | Some(SESSIONS_SEGMENT) => None,
+                Some(operation) => {
+                    let segment = match operation {
+                        PAGE_SEGMENT => parts.nth(1),
+                        HELPER_SEGMENT => parts.next(),
+                        _ => None,
+                    };
+                    if let Some(instance) = segment {
+                        self.instance =
+                            (instance != UNSELECTED_INSTANCE).then(|| instance.to_owned());
+                    }
+                    Some(LinkService::Workbench)
+                }
+            },
             SESSIONS_SEGMENT => {
                 if let Some(session) = parts.next().filter(|id| id.parse::<SessionRef>().is_ok()) {
                     self.session = Some(session.to_owned());
                 }
                 None
             }
-            WORKTREES_SEGMENT | PROJECTS_SEGMENT | FOLDERS_SEGMENT | MEDIA_SEGMENT
-            | SHEET_SEGMENT | PDF_SEGMENT => None,
+            PROJECTS_SEGMENT | FOLDERS_SEGMENT | MEDIA_SEGMENT | SHEET_SEGMENT | PDF_SEGMENT => {
+                None
+            }
             MANAGE_SEGMENT => {
                 self.manage = true;
                 None
@@ -415,6 +429,21 @@ mod tests {
 
     const ROOT: &str = "/work/project";
     const TERMINAL: &str = "terminal";
+
+    #[test_case("page/cap/i/file", Some("i"); "page_instance")]
+    #[test_case("page/cap/_/file", None; "no_page_instance")]
+    #[test_case("page-helper/i/page-helper.js", Some("i"); "page_helper_instance")]
+    #[test_case("pages/cap/keep", Some("query"); "page_keep_query_instance")]
+    fn page_routing_uses_instance_segment(path: &str, expected: Option<&str>) {
+        let selection = Selection {
+            instance: Some("query".into()),
+            ..Selection::default()
+        }
+        .for_http(&format!("/worktrees/tree/{path}"), false)
+        .unwrap();
+        assert_eq!(selection.instance.as_deref(), expected);
+        assert_eq!(selection.service, Some(LinkService::Workbench));
+    }
 
     #[test_case("status", false; "intel_status_read")]
     #[test_case("definition", false; "intel_definition_read")]

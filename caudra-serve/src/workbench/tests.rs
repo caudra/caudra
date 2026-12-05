@@ -81,6 +81,7 @@ mod hunk;
 mod intel;
 mod merge;
 mod overview;
+mod page;
 #[cfg(debug_assertions)]
 mod pdfs;
 mod preview;

@@ -11,6 +11,7 @@ mod graphs;
 pub(crate) mod intel;
 mod merges;
 mod overview;
+pub(crate) mod page;
 mod pdfs;
 mod preview;
 mod replace;
@@ -474,6 +475,7 @@ pub(crate) fn reads() -> Router<Arc<NodeState>> {
 
 pub(crate) fn routes() -> Router<Arc<NodeState>> {
     Router::new()
+        .merge(page::routes())
         .route("/worktrees/{id}/git/commit", post(git::commit))
         .route("/worktrees/{id}/read", get(files::read))
         .route(
@@ -561,6 +563,7 @@ pub(crate) fn socket_routes() -> Router<Arc<NodeState>> {
 /// ticket.
 pub(crate) fn frame_routes() -> Router<Arc<NodeState>> {
     Router::new()
+        .merge(page::frame_routes())
         .route(PLAY_PATH, get(files::play))
         .route(SVG_FRAME_PATH, get(files::svg_frame))
         .route(DOWNLOAD_PATH, get(download::download))

@@ -701,6 +701,10 @@ impl Auth {
         self.devices.closer(holder, Timestamp::now())
     }
 
+    pub(crate) fn sign_out_generation(&self) -> u64 {
+        self.sign_in().signed_out_all
+    }
+
     /// A ticket that opens the one socket to a node that `scope` names, for
     /// `holder`.
     pub(crate) fn mint_socket_ticket(
