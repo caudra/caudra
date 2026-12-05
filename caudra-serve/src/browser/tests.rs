@@ -7,6 +7,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::pin::pin;
 use std::process;
+use std::slice;
 use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -232,7 +233,7 @@ impl Fixture {
         let server = TestServer::start_with_projects(limits, |state| {
             let projects = projects_of(state).with_browsers(browsers(state, &cache_path));
             let projects = match rooted {
-                true => projects.within(Arc::new(Roots::new(&[root.clone()]).unwrap())),
+                true => projects.within(Arc::new(Roots::new(slice::from_ref(&root)).unwrap())),
                 false => projects,
             };
             added = Some(projects.add(&root).unwrap().id);
