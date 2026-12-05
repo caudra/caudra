@@ -4286,8 +4286,13 @@ impl Workbench {
     /// One file is armed on the row and confirmed there. A folder or a whole
     /// section is asked about instead, because the row says how many paths it
     /// covers but not what is in them, and git keeps no copy of what a discard
-    /// throws away.
+    /// throws away. Nothing is armed or asked while a write is under way.
     fn revert_selected(&mut self) {
+        if self.scm.is_writing() {
+            self.scm.disarm();
+            self.flash = Some(STILL_WRITING.to_owned());
+            return;
+        }
         if self.scm.selected_change().is_some() {
             self.discard_change();
             return;
@@ -4330,9 +4335,8 @@ impl Workbench {
             } => (relative, moved_from),
         };
         if self.remote_scm.is_none() {
-            self.ask_write(Write::Discard {
-                paths: iter::once(relative).chain(moved_from).collect(),
-            });
+            let paths: Vec<String> = iter::once(relative).chain(moved_from).collect();
+            self.ask_discard(&paths);
             return;
         }
         let Ok(path) = WorkspacePath::new(relative) else {
@@ -4349,14 +4353,24 @@ impl Workbench {
         }
     }
 
+    /// Asks for the discard of `paths` as the last status showed them, which refuses any that
+    /// moved since.
+    fn ask_discard(&mut self, paths: &[String]) {
+        match self.scm.discard_write(paths) {
+            Some(write) => self.ask_write(write),
+            None => self.flash = Some(DISCARD_SCOPE_MOVED.to_owned()),
+        }
+    }
+
     /// Follows up a discard of `paths` once it is done: the tabs showing them read again.
-    fn land_discard(&mut self, paths: &[String], result: Result<(), ScmError>) {
+    fn land_discard(&mut self, paths: &[PathBuf], result: Result<(), ScmError>) {
         match result {
             Ok(()) => {
-                for relative in paths {
-                    self.reload_tabs_for(relative);
+                for path in paths {
+                    self.reload_tab(path);
                 }
             }
+            Err(ScmError::Changed(_)) => self.flash = Some(DISCARD_SCOPE_MOVED.to_owned()),
             Err(error) => self.flash = Some(error.to_string()),
         }
     }
@@ -5075,7 +5089,7 @@ impl Workbench {
             }
             return;
         }
-        self.ask_write(Write::Discard { paths });
+        self.ask_discard(&paths);
     }
 
     /// Puts the tree back on screen. A revealed row is no reveal at all while
@@ -5518,7 +5532,7 @@ mod tests {
     use crate::fs::tree::GitMark;
     use crate::menu::Item as MenuItem;
     use crate::scm::backend::{DiffResult, Snapshot};
-    use crate::scm::reads::ScmReads;
+    use crate::scm::reads::{ScmReads, Write, discarded_paths};
     use crate::scm::remote::STILL_RUNNING;
     use crate::scm::repo::{Change, Commit, Repo, ScmError};
     use crate::scroll::SCROLLBAR_THUMB;
@@ -5787,6 +5801,13 @@ mod tests {
     const WRITE_NOT_BUSY: &str = "a write under way must say so and do nothing for the same key";
     const WRITE_FAILURE_UNSAID: &str = "a stage, unstage or discard that failed must say why";
     const EMPTY_SCOPE_WROTE: &str = "a key on a row that covers no path writes nothing";
+    const SAVED_AGAIN: &str = "saved again once the discard was confirmed\n";
+    const SAVE_DISCARDED: &str =
+        "a discard must refuse, and keep, a file saved again once the discard was confirmed";
+    const UNSEEN_DISCARDED: &str = "a discard must refuse a path its status read nothing of";
+    const WRITE_DROPPED: &str = "a write under way must land however the workbench closes";
+    const ARMED_WHILE_WRITING: &str =
+        "a discard pressed during a write must say so, and neither arm nor ask";
     const INDEX: &str = ".git/index";
     const CORRUPT_INDEX: &str = "not an index";
     const MOVED_TO: &str = "b.txt";
@@ -8410,7 +8431,7 @@ mod tests {
 
     #[test_case(keys::STAGE_TOGGLE, Section::Unstaged, 1, |repo| repo.stage("a.txt") ; "staging")]
     #[test_case(keys::STAGE_TOGGLE, Section::Staged, 1, |repo| repo.unstage_all(&["a.txt"]) ; "unstaging")]
-    #[test_case(keys::DISCARD, Section::Unstaged, 2, |repo| repo.discard(&["a.txt"]) ; "discarding")]
+    #[test_case(keys::DISCARD, Section::Unstaged, 2, |repo| repo.discard(&repo.seen(&["a.txt"])?) ; "discarding")]
     fn a_change_key_whose_write_fails_says_why(
         bind: keys::Bind,
         section: Section,
@@ -8433,6 +8454,120 @@ mod tests {
             Some(refused.to_string()),
             "{WRITE_FAILURE_UNSAID}"
         );
+    }
+
+    #[test_case(false ; "an_untracked_file")]
+    #[test_case(true ; "a_tracked_file")]
+    fn a_discard_keeps_a_file_saved_again_once_it_was_confirmed(tracked: bool) {
+        let (dir, mut workbench) = repository();
+        if tracked {
+            rewritten(&mut workbench);
+        } else {
+            workbench.scm.refresh();
+            workbench.tick();
+        }
+        workbench.scm.select(Section::Unstaged, Some(0));
+        *workbench.scm.reads_mut() = ScmReads::manual();
+
+        workbench.handle_key(press(keys::DISCARD));
+        workbench.handle_key(press(keys::DISCARD));
+        fs::write(dir.path().join("a.txt"), SAVED_AGAIN).expect("a save");
+        workbench.scm.reads_mut().finish_next();
+        let (_, flash) = workbench.tick();
+
+        assert_eq!(
+            flash.as_deref(),
+            Some(DISCARD_SCOPE_MOVED),
+            "{SAVE_DISCARDED}"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join("a.txt")).expect("the file"),
+            SAVED_AGAIN,
+            "{SAVE_DISCARDED}"
+        );
+    }
+
+    #[test_case(keys::STAGE_TOGGLE, 1, REWRITTEN_TEXT, false ; "a_stage_on_the_same_root")]
+    #[test_case(keys::DISCARD, 2, INDEXED_TEXT, false ; "a_discard_on_the_same_root")]
+    #[test_case(keys::DISCARD, 2, INDEXED_TEXT, true ; "a_discard_on_another_root")]
+    fn a_write_under_way_lands_after_closing_and_reopening(
+        bind: keys::Bind,
+        presses: usize,
+        written: &str,
+        elsewhere: bool,
+    ) {
+        let (dir, mut workbench) = repository();
+        rewritten(&mut workbench);
+        workbench.scm.select(Section::Unstaged, Some(0));
+        *workbench.scm.reads_mut() = ScmReads::manual();
+        let other = TempDir::new().expect("another root");
+        for _ in 0..presses {
+            workbench.handle_key(press(bind));
+        }
+
+        workbench.close();
+        workbench.open(if elsewhere { other.path() } else { dir.path() });
+        workbench.scm.reads_mut().finish_next();
+        workbench.tick();
+
+        assert_eq!(
+            indexed_and_on_disk(dir.path()),
+            (Some(written.to_owned()), written.to_owned()),
+            "{WRITE_DROPPED}"
+        );
+        assert!(!workbench.scm.is_writing(), "{WRITE_DROPPED}");
+    }
+
+    #[test_case(|workbench| { workbench.handle_key(press(keys::DISCARD)); } ; "a_key")]
+    #[test_case(|workbench| {
+        let at = control_on_row(workbench, Section::Unstaged, 0, Control::Revert);
+        workbench.handle_mouse(click(at.0, at.1));
+    } ; "a_click_on_the_row")]
+    #[test_case(|workbench| {
+        let at = control_on_header(workbench, Section::Unstaged, Control::Revert);
+        workbench.handle_mouse(click(at.0, at.1));
+    } ; "a_click_on_the_header")]
+    fn a_discard_pressed_once_during_a_write_is_neither_armed_nor_asked(
+        revert: fn(&mut Workbench),
+    ) {
+        let (_dir, mut workbench) = repository();
+        rewritten(&mut workbench);
+        workbench.scm.select(Section::Unstaged, Some(0));
+        *workbench.scm.reads_mut() = ScmReads::manual();
+        workbench.handle_key(press(keys::STAGE_TOGGLE));
+
+        revert(&mut workbench);
+        assert_eq!(
+            workbench.flash.as_deref(),
+            Some(STILL_WRITING),
+            "{ARMED_WHILE_WRITING}"
+        );
+        assert!(workbench.confirm.is_none(), "{ARMED_WHILE_WRITING}");
+        workbench.scm.reads_mut().finish_next();
+        workbench.tick();
+        revert(&mut workbench);
+
+        assert!(!workbench.scm.is_writing(), "{ARMED_WHILE_WRITING}");
+    }
+
+    #[test]
+    fn a_discard_armed_before_a_write_from_elsewhere_needs_arming_again() {
+        let (_dir, mut workbench) = repository();
+        rewritten(&mut workbench);
+        workbench.scm.select(Section::Unstaged, Some(0));
+        *workbench.scm.reads_mut() = ScmReads::manual();
+        workbench.handle_key(press(keys::DISCARD));
+        workbench.ask_write(Write::Stage {
+            paths: vec![MOVED_TO.to_owned()],
+            unstage: false,
+        });
+
+        workbench.handle_key(press(keys::DISCARD));
+        workbench.scm.reads_mut().finish_next();
+        workbench.tick();
+        workbench.handle_key(press(keys::DISCARD));
+
+        assert!(!workbench.scm.is_writing(), "{ARMED_WHILE_WRITING}");
     }
 
     #[test]
@@ -8568,6 +8703,69 @@ mod tests {
             fs::read_to_string(dir.path().join(MOVED_TO)).expect("the new path"),
             MOVED_TEXT,
             "{HALF_DISCARDED}"
+        );
+    }
+
+    #[test]
+    fn a_rename_discard_puts_the_old_path_back_and_removes_the_new_one() {
+        let (dir, mut workbench) = repository();
+        workbench.handle_key(key(KeyCode::Char(' ')));
+        let indexed = fs::read_to_string(dir.path().join("a.txt")).expect("the staged file");
+        fs::remove_file(dir.path().join("a.txt")).expect("the old path");
+        fs::write(dir.path().join(MOVED_TO), MOVED_TEXT).expect("the new path");
+        workbench.handle_key(key(KeyCode::F(5)));
+        workbench.handle_key(key(KeyCode::Down));
+        assert_eq!(
+            selected_change(&workbench),
+            Some((MOVED_TO.to_owned(), false, GitMark::Renamed)),
+            "{CHANGE_MISSING}"
+        );
+
+        workbench.handle_key(key(KeyCode::Char('x')));
+        workbench.handle_key(key(KeyCode::Char('x')));
+        workbench.tick();
+
+        assert_eq!(
+            fs::read_to_string(dir.path().join("a.txt")).ok(),
+            Some(indexed),
+            "{HALF_DISCARDED}"
+        );
+        assert!(!dir.path().join(MOVED_TO).exists(), "{HALF_DISCARDED}");
+    }
+
+    #[test]
+    fn a_discard_of_a_path_its_status_read_nothing_of_is_refused() {
+        let (dir, mut workbench) = repository();
+        rewritten(&mut workbench);
+        let changes = (0..)
+            .map_while(|index| workbench.scm.change(index).cloned())
+            .collect();
+        workbench.scm.reads_mut().ask_status_answering(Ok((
+            StatusRead {
+                changes,
+                truncated: false,
+                head: None,
+                remote: None,
+                operation: None,
+            },
+            Vec::new(),
+        )));
+        workbench.tick();
+        workbench.scm.select(Section::Unstaged, Some(0));
+
+        workbench.handle_key(press(keys::DISCARD));
+        workbench.handle_key(press(keys::DISCARD));
+        let (_, flash) = workbench.tick();
+
+        assert_eq!(
+            flash.as_deref(),
+            Some(DISCARD_SCOPE_MOVED),
+            "{UNSEEN_DISCARDED}"
+        );
+        assert_eq!(
+            indexed_and_on_disk(dir.path()).1,
+            REWRITTEN_TEXT,
+            "{UNSEEN_DISCARDED}"
         );
     }
 
@@ -8979,16 +9177,16 @@ mod tests {
                 }
             })
             .collect();
-        workbench
-            .scm
-            .reads_mut()
-            .ask_status_answering(Ok(StatusRead {
+        workbench.scm.reads_mut().ask_status_answering(Ok((
+            StatusRead {
                 changes,
                 truncated,
                 head: None,
                 remote: None,
                 operation: None,
-            }));
+            },
+            Vec::new(),
+        )));
         workbench.tick();
         let last = workbench.scm.rows(Section::Unstaged).len() - 1;
         workbench.scm.select(Section::Unstaged, Some(last));
@@ -9627,19 +9825,23 @@ mod tests {
     /// [`nested_repository`] with the status it read landed again as cut short.
     fn cut_short_nested() -> (TempDir, Workbench) {
         let (dir, mut workbench) = nested_repository();
-        let changes = (0..)
+        let changes: Vec<Change> = (0..)
             .map_while(|index| workbench.scm.change(index).cloned())
             .collect();
-        workbench
-            .scm
-            .reads_mut()
-            .ask_status_answering(Ok(StatusRead {
+        let seen = Repo::discover(dir.path())
+            .expect("a repository")
+            .seen(&discarded_paths(&changes))
+            .expect("what the status read");
+        workbench.scm.reads_mut().ask_status_answering(Ok((
+            StatusRead {
                 changes,
                 truncated: true,
                 head: None,
                 remote: None,
                 operation: None,
-            }));
+            },
+            seen,
+        )));
         workbench.tick();
         (dir, workbench)
     }

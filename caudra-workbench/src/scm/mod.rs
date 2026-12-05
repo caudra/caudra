@@ -41,7 +41,7 @@ pub(crate) use reads::{ConflictAnswer, Conflicting, Opening, SidesAnswer, Write,
 use reads::{FilesOf, GRAPH_PAGE, GraphAnswer, ScmReads};
 use repo::{
     Change, Commit, CommitFiles, CommitPath, HistoryCommit, HistorySource, Ref, RefKind, Repo,
-    ScmError, Upstream,
+    ScmError, Seen, Upstream,
 };
 use tree::{Dir, Layout, Node, SEPARATOR};
 
@@ -249,6 +249,9 @@ pub struct Scm {
     workspace_repo: Option<ScmRepository>,
     workspace_status: Vec<ScmStatusEntry>,
     changes: Vec<Change>,
+    /// What the status that listed `changes` read of each path a discard of them covers, by
+    /// path, which a discard goes ahead from only while it still stands.
+    seen: HashMap<String, Seen>,
     /// Whether the status listed more changes than `changes` holds.
     changes_cut_short: bool,
     history: History,
@@ -286,16 +289,7 @@ impl Scm {
     /// which leaves nothing to act on and nothing to report beyond an empty
     /// pane, so the rest of the workbench carries on unchanged.
     pub fn open(&mut self, root: &Path) {
-        let carried = (self.flat, self.sections.clone());
-        *self = Self::default();
-        self.flat = carried.0;
-        self.sections = carried.1;
-        for state in &mut self.sections {
-            state.scroll = 0;
-            state.follow_pending = false;
-            state.rows.clear();
-            state.dirs.clear();
-        }
+        self.reset();
         if let Ok(repo) = Repo::discover(root) {
             self.repo = Some(repo);
             self.opening = true;
@@ -304,17 +298,31 @@ impl Scm {
     }
 
     pub fn open_workspace(&mut self) {
-        let carried = (self.flat, self.sections.clone());
-        *self = Self::default();
-        self.flat = carried.0;
-        self.sections = carried.1;
-        for state in &mut self.sections {
+        self.reset();
+        self.error = Some("Loading remote source control…".to_owned());
+    }
+
+    /// Forgets what the pane showed and stops its reads, keeping how it is laid out and a write
+    /// under way, whose answer still lands.
+    fn reset(&mut self) {
+        let (flat, mut sections, mut reads) = (
+            self.flat,
+            mem::take(&mut self.sections),
+            mem::take(&mut self.reads),
+        );
+        reads.cancel();
+        for state in &mut sections {
             state.scroll = 0;
             state.follow_pending = false;
             state.rows.clear();
             state.dirs.clear();
         }
-        self.error = Some("Loading remote source control…".to_owned());
+        *self = Self {
+            flat,
+            sections,
+            reads,
+            ..Self::default()
+        };
     }
 
     pub fn apply_workspace_snapshot(&mut self, snapshot: backend::Snapshot) {
@@ -490,14 +498,19 @@ impl Scm {
         };
         let previous = self.anchor();
         match answer {
-            Ok(read) => {
+            Ok((read, seen)) => {
                 self.head = read.head;
                 self.changes = read.changes;
+                self.seen = seen
+                    .into_iter()
+                    .map(|seen| (seen.relative().to_owned(), seen))
+                    .collect();
                 self.changes_cut_short = read.truncated;
             }
             Err(ScmError::Busy) => return false,
             Err(error) => {
                 self.changes.clear();
+                self.seen.clear();
                 self.changes_cut_short = false;
                 self.error = Some(error.to_string());
             }
@@ -1239,6 +1252,16 @@ impl Scm {
             paths,
             unstage: self.cursor.section == Section::Staged,
         })
+    }
+
+    /// The write that discards `paths` as the last status read them, `None` when it read one of
+    /// them as no unstaged change.
+    pub(crate) fn discard_write(&self, paths: &[String]) -> Option<Write> {
+        let seen = paths
+            .iter()
+            .map(|path| self.seen.get(path).cloned())
+            .collect::<Option<_>>()?;
+        Some(Write::Discard { seen })
     }
 
     #[cfg(test)]
@@ -2095,6 +2118,7 @@ mod tests {
     const NOT_REVEALED: &str = "the cursor must land on the change for the path revealed";
     const CURSOR_MOVED: &str = "the cursor must stay where the reader left it";
     const STALE_LISTED: &str = "the lists must show the newest status that landed";
+    const READ_OUTLIVED_OPEN: &str = "a read asked before the pane opened again must never land";
     const GRAPH_LANDED_EARLY: &str = "the graph must keep what it showed until its walk lands";
     const DROPPED_READ_LANDED: &str =
         "a graph read dropped when the graph closed or changed its history landed";
@@ -3107,6 +3131,22 @@ mod tests {
         scm.reads_mut().finish_next();
         assert!(scm.land_status());
         assert_eq!(listed(&scm), [ONE, TWO], "{STALE_LISTED}");
+    }
+
+    #[test]
+    fn a_read_asked_before_the_pane_opened_again_never_lands() {
+        let (dir, mut scm) = read_by_hand();
+        fs::write(dir.path().join(ONE), ONE).expect("a file");
+        scm.refresh_worktree();
+        scm.reads_mut().finish_next();
+        assert!(scm.land_status());
+        scm.select(Section::Unstaged, Some(0));
+        assert!(scm.ask_selected_sides(), "{READ_OUTLIVED_OPEN}");
+
+        scm.open(dir.path());
+        scm.reads_mut().finish_next();
+
+        assert!(scm.landed_sides().is_none(), "{READ_OUTLIVED_OPEN}");
     }
 
     /// Opening the graph asks for its walk and returns before it ran: the

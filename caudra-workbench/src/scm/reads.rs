@@ -6,7 +6,9 @@
 //! answer to the newest request lands.
 
 use std::io;
+use std::iter;
 use std::mem;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
@@ -17,7 +19,7 @@ use caudra_files::fs::confined::Root;
 use caudra_files::scm::engine::{Checked, Engine, GRAPH_PAGE_LIMIT, SidesOf, StatusRead};
 use caudra_files::scm::repo::{
     Commit, CommitFiles, CommitPath, Expected, GraphPage, HistorySource, HunkEdit, HunkError,
-    Resolution, ResolveError,
+    Resolution, ResolveError, Seen,
 };
 #[cfg(test)]
 use smol::channel::{self, Receiver, Sender};
@@ -39,7 +41,8 @@ const WRITE: &str = "write";
 pub(crate) const GRAPH_PAGE: usize = GRAPH_PAGE_LIMIT;
 const MILLIS_PER_SECOND: f64 = 1000.0;
 
-pub(crate) type StatusAnswer = Result<StatusRead, ScmError>;
+/// A status, and what [`Repo::seen`] read of the paths a discard of its unstaged changes covers.
+pub(crate) type StatusAnswer = Result<(StatusRead, Vec<Seen>), ScmError>;
 pub(crate) type SidesAnswer = (Opening, Result<BlobSides, ScmError>);
 pub(crate) type ConflictAnswer = (Conflicting, Result<Option<Resolver>, ResolveError>);
 /// The key a commit's or range's paths are opened under, and the paths.
@@ -128,8 +131,9 @@ pub(crate) enum Write {
     },
     /// `paths` staged, or unstaged when `unstage` is set.
     Stage { paths: Vec<String>, unstage: bool },
-    /// The worktree's copy of `paths` thrown away and restored from the index.
-    Discard { paths: Vec<String> },
+    /// The worktree's copy of each path `seen` names thrown away and restored from the index,
+    /// unless the path moved away from what `seen` holds.
+    Discard { seen: Vec<Seen> },
 }
 
 /// A [`Write`] done, and what came of it.
@@ -146,8 +150,9 @@ pub(crate) enum Written {
         result: Result<(), ResolveError>,
     },
     Staged(Result<(), ScmError>),
+    /// `paths` are where the files were, in the repository the write ran in.
     Discarded {
-        paths: Vec<String>,
+        paths: Vec<PathBuf>,
         result: Result<(), ScmError>,
     },
 }
@@ -205,15 +210,28 @@ impl Write {
                 None if unstage => repo.unstage_all(&path_strs(&paths)),
                 None => paths.iter().try_for_each(|relative| repo.stage(relative)),
             }),
-            Self::Discard { paths } => {
-                let result = match unstarted {
+            Self::Discard { seen } => Written::Discarded {
+                paths: seen
+                    .iter()
+                    .map(|seen| repo.workdir().join(seen.relative()))
+                    .collect(),
+                result: match unstarted {
                     Some(error) => Err(unstarted_error(error)),
-                    None => repo.discard(&path_strs(&paths)),
-                };
-                Written::Discarded { paths, result }
-            }
+                    None => repo.discard(&seen),
+                },
+            },
         }
     }
+}
+
+/// Every path a discard of the unstaged `changes` covers: each one's, and where a rename moved
+/// it from.
+pub(crate) fn discarded_paths(changes: &[Change]) -> Vec<&str> {
+    changes
+        .iter()
+        .filter(|change| !change.staged)
+        .flat_map(|change| iter::once(change.relative.as_str()).chain(change.from.as_deref()))
+        .collect()
 }
 
 fn path_strs(paths: &[String]) -> Vec<&str> {
@@ -559,13 +577,16 @@ impl ScmReads {
         Self::with_runner(Runner::Thread)
     }
 
-    /// Asks for the status of `repo`, its branch, upstream page and operation.
+    /// Asks for the status of `repo`, its branch, upstream page and operation, and for what
+    /// stands at each path a discard of its unstaged changes covers.
     pub(crate) fn ask_status(&mut self, repo: &Repo) {
         let repo = repo.clone();
         self.status.ask(&self.runner, move |run| match run {
-            Run::Until(stop) => Engine::current()
-                .status(&Checked::worktree(&repo)?, stop)
-                .map(Arc::unwrap_or_clone),
+            Run::Until(stop) => {
+                let read = Engine::current().status(&Checked::worktree(&repo)?, stop)?;
+                let seen = repo.seen(&discarded_paths(&read.changes))?;
+                Ok((Arc::unwrap_or_clone(read), seen))
+            }
             Run::Unstarted(error) => Err(unstarted_error(error)),
         });
     }
@@ -727,14 +748,14 @@ impl ScmReads {
         self.graph.cancel();
     }
 
-    /// Stops every read and forgets what they would answer, without waiting for them.
+    /// Stops every read and forgets what they would answer, without waiting for them. A write
+    /// asked for goes on, and its answer lands, since the user saw it accepted.
     pub(crate) fn cancel(&mut self) {
         self.status.cancel();
         self.sides.cancel();
         self.conflict.cancel();
         self.files.cancel();
         self.graph.cancel();
-        self.write.cancel();
     }
 
     /// Runs the oldest read asked on the calling thread, as its thread would.

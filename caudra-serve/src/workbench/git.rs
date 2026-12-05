@@ -1067,7 +1067,7 @@ async fn mutate(
                 }
             }
             Mutation::Unstage => repo.unstage_all(&paths)?,
-            Mutation::Discard => repo.discard(&paths)?,
+            Mutation::Discard => repo.discard(&repo.seen(&paths)?)?,
         }
         Ok(StatusCode::NO_CONTENT)
     })
