@@ -1328,7 +1328,10 @@ impl Engine {
                     .collect(),
                 limit,
             };
-            let entries = match self.run_within(job, deadline.left()?, stop, &|_| ())? {
+            let entries = match self
+                .run_within(job, deadline.left()?, stop, &|_| ())
+                .map_err(|error| deadline.whole(error))?
+            {
                 (Answer::Entries(found), files) => {
                     checked_entries(found, files, asked.len(), limit)?
                 }
@@ -1915,6 +1918,14 @@ impl Deadline {
         match at.saturating_duration_since(Instant::now()) {
             left if left.is_zero() => Err(ScmError::TimeLimit(self.limit.as_secs())),
             left => Ok(left),
+        }
+    }
+
+    /// `error`, naming this whole limit where an engine ran out of what was left of it.
+    fn whole(&self, error: ScmError) -> ScmError {
+        match error {
+            ScmError::TimeLimit(_) => ScmError::TimeLimit(self.limit.as_secs()),
+            error => error,
         }
     }
 }
