@@ -648,6 +648,14 @@ fn no_route_error(
                 format!("{slug} account `{pinned}` does not offer {model_id}"),
             );
         }
+        NoAccountReason::PinnedUnusable(Unusable::LendOnly) => format!(
+            "{slug} account `{pinned}` is selected but lend only, so this machine's sessions never use it; run `caudra auth use {slug} auto` or pick another account"
+        ),
+        NoAccountReason::NothingUsable if snapshot.accounts.iter().all(|slot| slot.lend_only) => {
+            format!(
+                "every {slug} account here is lend only, so this machine's sessions have none to use; sign in to another account or let this machine use one again"
+            )
+        }
         NoAccountReason::NothingUsable => format!(
             "no {slug} account can take this request; check `caudra auth status` or sign in again"
         ),

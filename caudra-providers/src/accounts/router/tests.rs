@@ -43,6 +43,8 @@ const RENAMED: &str = "renamed";
 const TWIN: &str = "twin";
 const RENAME_SLUG: &str = "test-rename";
 const SIGNED_OUT: &str = "signed out";
+const EVERY_LEND_ONLY: &str = "account here is lend only";
+const PINNED_LEND_ONLY: &str = "is selected but lend only";
 const RENAME_KEEPS_ACCOUNT: &str = "a renamed account is the same account, never a refused one";
 const HUB: &str = "hub-node-id";
 const LENT: &str = "work";
@@ -948,4 +950,40 @@ fn an_offline_hub_moves_its_conversations_to_the_nodes_own_account() {
     harness.send(OTHER_SESSION).unwrap();
 
     assert_eq!(harness.served(), vec![LENT_SLOT, PRIMARY, PRIMARY]);
+}
+
+fn lend_only(name: &str) -> AccountSlot {
+    AccountSlot {
+        lend_only: true,
+        ..slot(subscription(name), false)
+    }
+}
+
+#[test]
+fn a_conversation_leaves_an_account_made_lend_only() {
+    let harness = Harness::new(&[PRIMARY, SECONDARY], AccountSelection::Auto);
+    harness.send(SESSION).unwrap();
+    harness.state.replace_snapshot(snapshot(
+        vec![lend_only(PRIMARY), slot(subscription(SECONDARY), false)],
+        AccountSelection::Auto,
+    ));
+    harness.send(SESSION).unwrap();
+    harness.send(OTHER_SESSION).unwrap();
+    assert_eq!(harness.served(), vec![PRIMARY, SECONDARY, SECONDARY]);
+}
+
+#[test_case(vec![lend_only(PRIMARY), lend_only(SECONDARY)], AccountSelection::Auto, EVERY_LEND_ONLY ; "every_account")]
+#[test_case(vec![slot(subscription(PRIMARY), false), lend_only(SECONDARY)], pinned(SECONDARY), PINNED_LEND_ONLY ; "a_pinned_account")]
+fn a_lend_only_account_never_serves_this_machine(
+    slots: Vec<AccountSlot>,
+    selection: AccountSelection,
+    expected: &str,
+) {
+    let harness = Harness::new(&[PRIMARY, SECONDARY], AccountSelection::Auto);
+    harness.state.replace_snapshot(snapshot(slots, selection));
+
+    let refused = harness.send(SESSION).unwrap_err().to_string();
+
+    assert!(refused.contains(expected), "{refused}");
+    assert!(harness.served().is_empty());
 }

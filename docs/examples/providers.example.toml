@@ -291,6 +291,12 @@ version = 2
 # Type: bool.
 # fallback = false
 
+# Keep this account out of this machine's own sessions. Caudra still stores it,
+# keeps its sign-in fresh, reads its quota, and lends it to the nodes a hub
+# assigns it to. It cannot be pinned.
+# Type: bool.
+# lend_only = false
+
 # [aperture.overrides.llmserver]
 # Aperture routes the models of upstream providers as
 # `aperture/UPSTREAM/MODEL`. Each [aperture.overrides.UPSTREAM] table overrides

@@ -85,6 +85,10 @@ pub struct AccountDef {
     /// every subscription is spent.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub fallback: bool,
+    /// This machine's own sessions never use it. It is still stored,
+    /// refreshed, and lent to the nodes a hub assigns it to.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub lend_only: bool,
 }
 
 impl AccountDef {
@@ -120,6 +124,17 @@ impl AccountDef {
             env: None,
             choices: &[],
             description: "Let Auto move a subscription session onto this pay-per-token account, which it does only when every subscription is spent. A subscription account ignores it",
+            ..ConfigField::GLOBAL
+        },
+        ConfigField {
+            name: "lend_only",
+            ty: "bool",
+            default: ConfigValue::Bool(false),
+            min: None,
+            max: None,
+            env: None,
+            choices: &[],
+            description: "Keep this account out of this machine's own sessions. Caudra still stores it, keeps its sign-in fresh, reads its quota, and lends it to the nodes a hub assigns it to. It cannot be pinned",
             ..ConfigField::GLOBAL
         },
     ];
@@ -684,6 +699,7 @@ mod tests {
     const API: &str = "api";
     const ADDED: &str = "added";
     const API_KEY_ENV: &str = "ANTHROPIC_API_KEY";
+    const LEND_ONLY_LINE: &str = "lend_only = true";
     const RESERVED_NAME_MESSAGE: &str = "is reserved for automatic switching";
     const INVALID_START_MESSAGE: &str = "must start with a lowercase ASCII letter or digit";
     const UNKNOWN_FIELD_MESSAGE: &str = "unknown field `api_key`";
@@ -763,6 +779,7 @@ base_url = "https://openai.example/v1"
             name: name.into(),
             api_key_env: None,
             fallback: false,
+            lend_only: false,
         }
     }
 
@@ -782,6 +799,7 @@ base_url = "https://openai.example/v1"
                 name: API.into(),
                 api_key_env: Some(API_KEY_ENV.into()),
                 fallback: true,
+                lend_only: false,
             }
         );
         assert_eq!(
@@ -910,6 +928,33 @@ base_url = "https://openai.example/v1"
         assert_survives(&file.render(), &[PERSONAL_COMMENT, NAME_COMMENT]);
         assert_eq!(names(&reparsed), [PERSONAL, TEAM, API]);
         assert_eq!(reparsed.get(PROVIDER).unwrap().accounts[0], changed);
+    }
+
+    #[test_case(true, true ; "lend_only")]
+    #[test_case(false, false ; "used_here")]
+    fn lend_only_round_trips_and_is_left_out_when_off(lend_only: bool, written: bool) {
+        let mut file = edited();
+        let changed = AccountDef {
+            lend_only,
+            ..account(TEAM)
+        };
+
+        file.upsert_account(PROVIDER, &changed).unwrap();
+
+        assert_eq!(file.render().contains(LEND_ONLY_LINE), written);
+        assert_eq!(reparsed(&file).get(PROVIDER).unwrap().accounts[1], changed);
+    }
+
+    #[test]
+    fn an_account_written_before_lend_only_is_used_here() {
+        assert!(
+            edited()
+                .get(PROVIDER)
+                .unwrap()
+                .accounts
+                .iter()
+                .all(|account| !account.lend_only)
+        );
     }
 
     #[test]

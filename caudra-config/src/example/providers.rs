@@ -265,6 +265,7 @@ mod tests {
             name: ACCOUNT_NAME.into(),
             api_key_env: Some(TEXT.into()),
             fallback: true,
+            lend_only: true,
         };
         let provider = ProviderDef {
             display_name: Some(TEXT.into()),

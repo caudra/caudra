@@ -660,6 +660,7 @@ Each `[[SLUG.accounts]]` entry takes these keys:
 | `name` | string | required | The account name, which `caudra auth login --name` saves a credential under and `caudra auth use` selects. It takes lowercase letters, digits, `-`, and `_`, and `auto` is reserved |
 | `api_key_env` | string | unset | The environment variable that holds this account's API key. Leave it out to use the credential `caudra auth login` saved |
 | `fallback` | bool | `false` | Let Auto move a subscription session onto this pay-per-token account, which it does only when every subscription is spent. A subscription account ignores it |
+| `lend_only` | bool | `false` | Keep this account out of this machine's own sessions. Caudra still stores it, keeps its sign-in fresh, reads its quota, and lends it to the nodes a hub assigns it to. It cannot be pinned |
 
 See [How Auto switches](/docs/accounts/#how-auto-switches) for what the thresholds do.
 

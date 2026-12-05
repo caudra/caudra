@@ -28,6 +28,7 @@ use tracing::warn;
 use super::credential::{AccountCredential, AccountSecret, CredentialSource, SourceKind};
 use super::health::{HealthBook, QuotaSource};
 use super::hub::{HubAccountKind, HubAssignment, Lease, hub_credentials};
+use super::manage::PoolChangeError;
 use super::policy::{
     Candidate, Lineage, PolicyInput, Selection, Strategy, Thresholds, Unusable, assess, next_up,
 };
@@ -83,6 +84,8 @@ pub(crate) struct AccountSlot {
     pub name: AccountName,
     pub credential: Option<AccountCredential>,
     pub fallback: bool,
+    /// This machine's own sessions never use it, though a hub lends it.
+    pub lend_only: bool,
     pub configured: bool,
     /// The hub that lends a hub account, its own name for it, and how it
     /// signs in.
@@ -369,6 +372,9 @@ impl SlugState {
     }
 
     pub(crate) fn unusable(&self, slot: &AccountSlot, model_id: &str) -> Option<Unusable> {
+        if slot.lend_only {
+            return Some(Unusable::LendOnly);
+        }
         if slot.credential.is_none() {
             return Some(Unusable::SignedOut);
         }
@@ -785,6 +791,7 @@ fn union(
         slots.push(AccountSlot {
             hub: None,
             fallback: definition.fallback,
+            lend_only: definition.lend_only,
             name,
             credential,
             configured: true,
@@ -796,6 +803,7 @@ fn union(
             credential: Some(stored_credential(slug, (name.clone(), account))),
             name,
             fallback: false,
+            lend_only: false,
             configured: false,
         });
     }
@@ -847,6 +855,7 @@ fn union(
                 }),
                 name,
                 fallback: false,
+                lend_only: false,
                 configured: false,
             });
         }
@@ -872,6 +881,7 @@ fn push_implicit(
         credential: Some(api_key_credential(slug, &name, key, source)),
         name,
         fallback: false,
+        lend_only: false,
         configured: false,
     });
 }
@@ -919,6 +929,7 @@ fn add_hub_slots(
             name,
             credential,
             fallback: false,
+            lend_only: false,
             configured: false,
             hub: Some(HubSlot {
                 hub: assignment.hub.clone(),
@@ -1050,6 +1061,24 @@ pub fn select_account(
     selection: &AccountSelection,
 ) -> Result<(), AgentError> {
     let _edits = lock_account_edits(dir)?;
+    if let AccountSelection::Pinned(name) = selection
+        && ProvidersConfig::load()
+            .get(provider)
+            .is_some_and(|definition| {
+                definition
+                    .accounts
+                    .iter()
+                    .any(|account| account.lend_only && account.name == name.as_str())
+            })
+    {
+        return Err(AgentError::Config {
+            message: PoolChangeError::LendOnly {
+                provider: provider.to_owned(),
+                name: name.to_string(),
+            }
+            .to_string(),
+        });
+    }
     persist_saved_selection(dir, provider, &saved_selection(provider, selection)).map_err(
         |error| AgentError::Config {
             message: format!("failed to save the {provider} account selection: {error}"),
@@ -1163,6 +1192,8 @@ pub struct AccountStatus {
     pub kind: AccountKind,
     pub billing: Billing,
     pub fallback: bool,
+    /// This machine's own sessions never use it.
+    pub lend_only: bool,
     pub configured: bool,
     pub identity: AccountIdentity,
     pub masked_key: Option<String>,
@@ -1281,6 +1312,7 @@ pub fn pool_status(provider: &str, model_id: Option<&str>) -> Result<PoolStatus,
                 kind: account_kind(slot),
                 billing: slot.billing(),
                 fallback: slot.fallback,
+                lend_only: slot.lend_only,
                 configured: slot.configured,
                 identity: slot
                     .credential
@@ -1423,6 +1455,7 @@ pub(crate) mod test_support {
             name: credential.id.name.clone(),
             credential: Some(credential),
             fallback,
+            lend_only: false,
             configured: true,
         }
     }
@@ -1494,6 +1527,7 @@ mod tests {
             name: name.to_owned(),
             api_key_env: api_key_env.map(str::to_owned),
             fallback: false,
+            lend_only: false,
         }
     }
 

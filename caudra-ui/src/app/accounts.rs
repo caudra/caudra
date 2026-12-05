@@ -527,6 +527,7 @@ mod tests {
             kind,
             billing: Billing::from_oauth(kind == AccountKind::Subscription),
             fallback: false,
+            lend_only: false,
             configured: false,
             identity: Default::default(),
             masked_key: None,

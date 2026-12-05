@@ -57,7 +57,7 @@ pub(super) const READ_OPERATION: &str = "accounts.read";
 pub(super) const REFRESH_OPERATION: &str = "accounts.refresh";
 pub(super) const WRITE_OPERATION: &str = "accounts.write";
 /// What a write may change, which the hub's audit names without the values.
-pub(super) const WRITE_FIELDS: [&str; 8] = [
+pub(super) const WRITE_FIELDS: [&str; 9] = [
     SELECTION_FIELD,
     STRATEGY_FIELD,
     SWITCH_BELOW_FIELD,
@@ -65,6 +65,7 @@ pub(super) const WRITE_FIELDS: [&str; 8] = [
     WINDOWS_FIELD,
     ORDER_FIELD,
     FALLBACK_FIELD,
+    LEND_ONLY_FIELD,
     PROVIDERS_FIELD,
 ];
 const SELECTION_FIELD: &str = "selection";
@@ -74,14 +75,14 @@ const PREFER_BELOW_FIELD: &str = "prefer_below";
 const WINDOWS_FIELD: &str = "windows";
 const ORDER_FIELD: &str = "order";
 const FALLBACK_FIELD: &str = "fallback";
+const LEND_ONLY_FIELD: &str = "lend_only";
 const PROVIDERS_FIELD: &str = "providers";
 const KEYS_SEPARATOR: &str = ",";
 const SELECTION_SEPARATOR: char = ':';
 const REVISION_REQUIRED: &str = "Send the revision the accounts were read at in If-Match";
 const STALE: &str =
     "The accounts changed since they were read. Read them again and make the change again";
-const INVALID_BODY: &str =
-    "Send any of selection, strategy, switch_below, prefer_below, windows, order and fallback";
+const INVALID_BODY: &str = "Send any of selection, strategy, switch_below, prefer_below, windows, order, fallback and lend_only";
 const INVALID_ORDER_BODY: &str = "Send {\"providers\": [...]}, the providers first to last";
 const INVALID_SELECTION: &str = "Send auto, or the pin of one of the provider's accounts";
 const UNKNOWN_PROVIDER_KIND: &str = "unknown_provider";
@@ -90,6 +91,8 @@ const HUB_ACCOUNT_KIND: &str = "hub_account";
 const NOT_ORDERABLE_KIND: &str = "not_orderable";
 const SIGNED_OUT_KIND: &str = "signed_out";
 const NOT_A_KEY_KIND: &str = "not_a_key";
+const LEND_ONLY_KIND: &str = "lend_only";
+const PINNED_KIND: &str = "pinned";
 const HUB_UNREACHABLE_KIND: &str = "hub_unreachable";
 const TOO_FEW_PROVIDERS_KIND: &str = "too_few_providers";
 const BUSY: &str = "Another Caudra process on the node is changing its accounts. Try again";
@@ -413,6 +416,9 @@ pub(crate) struct Account {
     pub fallback: bool,
     /// A saved key, whose `fallback` a write may change.
     pub takes_fallback: bool,
+    /// This machine's own sessions never use it. A write may change it on
+    /// an `orderable` account.
+    pub lend_only: bool,
     pub plan: Option<String>,
     /// Percent left in the tightest window that counts, when one is known.
     pub left_percent: Option<u8>,
@@ -478,6 +484,8 @@ struct Patch {
     order: Option<Vec<String>>,
     #[serde(default)]
     fallback: BTreeMap<String, bool>,
+    #[serde(default)]
+    lend_only: BTreeMap<String, bool>,
 }
 
 impl Patch {
@@ -491,6 +499,7 @@ impl Patch {
             (WINDOWS_FIELD, self.windows.is_some()),
             (ORDER_FIELD, self.order.is_some()),
             (FALLBACK_FIELD, !self.fallback.is_empty()),
+            (LEND_ONLY_FIELD, !self.lend_only.is_empty()),
         ]
         .into_iter()
         .filter_map(|(field, sent)| sent.then_some(field))
@@ -511,6 +520,7 @@ impl Patch {
             windows: self.windows,
             order: self.order,
             fallback: self.fallback,
+            lend_only: self.lend_only,
         })
     }
 }
@@ -729,6 +739,9 @@ fn refusal(target: &str, error: PoolChangeError) -> Response {
             invalid(NOT_ORDERABLE_KIND)
         }
         PoolChangeError::NotAKey { .. } => invalid(NOT_A_KEY_KIND),
+        PoolChangeError::LendOnly { .. } => invalid(LEND_ONLY_KIND),
+        PoolChangeError::PinnedLendOnly { .. } => invalid(PINNED_KIND),
+        PoolChangeError::NotSaved { .. } => invalid(NOT_ORDERABLE_KIND),
         PoolChangeError::Switching(_) | PoolChangeError::File(ProvidersFileError::Accounts(_)) => {
             invalid(INVALID_KIND)
         }
@@ -883,11 +896,12 @@ fn listed(account: &AccountStatus, pinned: Option<&str>, now_ms: u64) -> Account
         kind,
         state,
         pinned: pinned == Some(account.name.as_str()),
-        pinnable: pinnable(account) && pin.is_some(),
+        pinnable: pinnable(account) && !account.lend_only && pin.is_some(),
         pin: pin.map(|pin| pin.to_string()),
         orderable: orderable(account),
         fallback: account.fallback,
         takes_fallback: takes_fallback(account),
+        lend_only: account.lend_only,
         plan: account.identity.plan.clone(),
         left_percent: account.left_percent,
         windows: account
@@ -994,10 +1008,11 @@ mod tests {
     const MINUTE_MS: u64 = 60_000;
     /// Every field an account lists. One more is a decision to review, as
     /// none may carry a credential.
-    const ACCOUNT_FIELDS: [&str; 15] = [
+    const ACCOUNT_FIELDS: [&str; 16] = [
         "fallback",
         "kind",
         "left_percent",
+        "lend_only",
         "name",
         "observed_at",
         "orderable",
@@ -1139,6 +1154,7 @@ mod tests {
                 _ => Billing::Api,
             },
             fallback: false,
+            lend_only: false,
             configured: true,
             identity: AccountIdentity {
                 subject: Some(SUBJECT.to_owned()),
@@ -1611,6 +1627,7 @@ mod tests {
                 orderable: true,
                 fallback: false,
                 takes_fallback: false,
+                lend_only: false,
                 plan: Some(PLAN.to_owned()),
                 left_percent: Some(LEFT_PERCENT),
                 windows: vec![
@@ -1702,6 +1719,29 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_change_makes_a_saved_account_lend_only() {
+        let managed = Managed::start(both_kinds());
+        let revision = managed.revision();
+
+        let (reply, _) = managed.change(
+            Some(&revision),
+            json!({ LEND_ONLY_FIELD: { SUBSCRIPTION: true } }),
+        );
+
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+        assert_eq!(
+            managed.fixture.changed.lock().unwrap()[0],
+            (
+                PROVIDER.to_owned(),
+                PoolChange {
+                    lend_only: BTreeMap::from([(SUBSCRIPTION.to_owned(), true)]),
+                    ..PoolChange::default()
+                }
+            )
+        );
+    }
+
     #[test_case(Some(STALE_REVISION), StatusCode::PRECONDITION_FAILED, STALE_KIND ; "stale")]
     #[test_case(None, StatusCode::PRECONDITION_REQUIRED, REVISION_REQUIRED_KIND ; "no_revision")]
     fn a_change_without_the_current_revision_changes_nothing(
@@ -1725,6 +1765,7 @@ mod tests {
     #[test_case(json!({ "prefer_below": 101 }), INVALID_KIND ; "prefer_above_full")]
     #[test_case(json!({ "selection": "nobody" }), UNKNOWN_ACCOUNT_KIND ; "pin_of_an_unknown_account")]
     #[test_case(json!({ "fallback": { SUBSCRIPTION: true } }), NOT_A_KEY_KIND ; "fallback_on_a_subscription")]
+    #[test_case(json!({ "lend_only": { HUB_SUBSCRIPTION: true } }), NOT_ORDERABLE_KIND ; "lend_only_on_a_hub_account")]
     fn a_change_the_pool_cannot_take_is_refused(change: Value, kind: &str) {
         let managed = Managed::start(with_hub_account());
         let revision = managed.revision();
