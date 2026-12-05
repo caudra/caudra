@@ -149,16 +149,19 @@ export function useFleetMcp() {
   const [servers, setServers] = useState<FleetMcpServer[] | null>(null)
   const [failure, setFailure] = useState<string | null>(null)
   const [generation, setGeneration] = useState(0)
+  const [readAt, setReadAt] = useState<number | null>(null)
   useEffect(() => {
     const cancel = new AbortController()
     client.fleet(cancel.signal).then(
-      (read) => { if (!cancel.signal.aborted) { setServers(read); setFailure(null) } },
+      (read) => { if (!cancel.signal.aborted) { setServers(read); setFailure(null); setReadAt(generation) } },
       (error: unknown) => { if (!cancel.signal.aborted) setFailure(refusalOf(error)) },
     )
     return () => cancel.abort()
   }, [client, generation])
   const reload = useCallback(() => setGeneration((current) => current + 1), [])
-  return { servers, failure, reload }
+  /** Whether `servers` answers the latest read, which is neither still in flight nor failed. */
+  const current = readAt === generation
+  return { servers, failure, current, reload }
 }
 
 /** The sign-in the dialog shows: the server, and the flow the node began for it, or null once a refusal ended that

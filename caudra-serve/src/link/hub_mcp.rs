@@ -692,6 +692,10 @@ pub(crate) struct FleetMcpServer {
     /// signs in with OAuth.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sign_in: Option<SignIn>,
+    /// Whether its URL reads a reference, so only the hub's own
+    /// `caudra mcp auth` signs in to it.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub url_reference: bool,
     /// The headers whose `{env:NAME}` or `{file:PATH}` reads nothing on the
     /// hub now, so it lends no value for them until it does.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -792,6 +796,7 @@ fn listed(
         reason: unlendable.map(|code| unlendable_message(code).to_owned()),
         headers: definition.map_or_else(Vec::new, |server| server.headers.clone()),
         sign_in,
+        url_reference: exported.written_url.as_deref().is_some_and(holds_reference),
         unresolved,
         nodes: holding(false).collect(),
         shared_identity: signed_in && holding(true).nth(1).is_some(),

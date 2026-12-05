@@ -58,6 +58,8 @@ const serverSchema = z.object({
   headers: z.array(entrySchema).default([]),
   oauth: oauthSchema.optional(),
   sign_in: signInSchema.optional(),
+  /** The URL reads an `{env:}` or `{file:}` reference, which a sign-in from here would show, so only the node signs in. */
+  url_reference: z.boolean().optional(),
   live: liveSchema,
 })
 export type McpServer = z.infer<typeof serverSchema>
@@ -143,6 +145,7 @@ const fleetServerSchema = z.object({
   reason: z.string().optional(),
   headers: z.array(z.string()).default([]),
   sign_in: hubSignInSchema.optional(),
+  url_reference: z.boolean().optional(),
   unresolved: z.array(z.string()).default([]),
   nodes: z.array(z.string()),
   shared_identity: z.boolean(),

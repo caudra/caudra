@@ -118,6 +118,7 @@ export const unlendableText = (code: string | undefined, reason: string | undefi
 export const HUB_MCP_DETAIL = "The MCP servers of this server's global mcp.toml. Its sessions use the ones turned on, and it can lend the remote ones to the nodes it manages, which hold them in memory only and sign in with what this server lends. Values it sends a server never come back to this page."
 export const NO_HUB_MCP = "This server has no MCP servers yet. Add a remote one by its URL to lend it to nodes, or a command that only this server runs."
 export const HUB_REMOVE_DETAIL = "This server deletes it from its global mcp.toml and signs it out. Its running sessions stop it, and the nodes it is lent to lose it."
+export const TURN_OFF_WAITS = "Turning it off waits until this page has read which nodes it is lent to."
 export const turnOffTitle = (name: string) => `Turn ${name} off?`
 export const turnOffLent = (nodes: readonly string[]) => `This server's sessions stop using it, and the nodes it is lent to lose it too: ${nodes.join(", ")}. Turn it on again to give it back.`
 export const AUTH_LABELS = { none: "No sign-in", headers: "Headers", oauth: "OAuth" } as const
@@ -128,6 +129,7 @@ export const HUB_SIGN_IN: Record<HubSignIn, { label: string; tone: PillTone }> =
 }
 export const SIGNED_OUT_DETAIL = "This server is not signed in, so it lends the server to no node until you sign in."
 export const REFUSED_DETAIL = "The server refused to renew this server's sign-in, so no node can use it. Sign in again."
+export const signInOnMachine = (name: string) => `Its address reads an {env:} or {file:} reference, which a sign-in from this page would show. Run caudra mcp auth ${name} on the machine that holds its mcp.toml.`
 export const SHARED_IDENTITY = "Every node it is lent to signs in as this server, with its one sign-in, so the remote server sees them as one user."
 /** The headers whose `{env:}` or `{file:}` reads nothing on the hub now, so no node gets their values. */
 export const unresolvedHeaders = (names: readonly string[]) => `No node gets ${names.join(", ")} until this server can read it: a variable it reads is not set, or a file it reads cannot be read.`

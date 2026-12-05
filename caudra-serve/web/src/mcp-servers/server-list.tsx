@@ -26,6 +26,7 @@ import {
   SIGN_IN,
   SIGN_OUT,
   SIGNED_IN,
+  signInOnMachine,
   signInStayed,
   switchLabel,
   timeoutText,
@@ -41,12 +42,17 @@ const AUTHORIZATION = "authorization"
 export const ICONS = { stdio: TerminalIcon, http: GlobeIcon } as const
 
 const hasAuthorization = (server: McpServer) => server.headers.some((header) => header.name.toLowerCase() === AUTHORIZATION)
-/** Whether the server can sign in from here: a remote one with no Authorization header of its own. */
+/** Whether the server signs in at all: a remote one with no Authorization header of its own. */
 const signsIn = (server: McpServer) => server.transport === "http" && !hasAuthorization(server)
+/** Whether it signs in from here, which one whose URL reads a reference does only on its machine. */
+const signsInHere = (server: McpServer) => signsIn(server) && !server.url_reference
 /** Whether a sign-in is what the server waits for: a session asks for one, or it names a client and holds no tokens. */
-const waitsForSignIn = (server: McpServer) => signsIn(server) && server.sign_in?.signed_in !== true && ((server.live.needs_auth ?? 0) > 0 || server.oauth !== undefined)
+const waitsForSignIn = (server: McpServer, mcp: NodeMcp) =>
+  mcp.canAuth && server.enabled && signsIn(server) && server.sign_in?.signed_in !== true && ((server.live.needs_auth ?? 0) > 0 || server.oauth !== undefined)
 /** Whether the card shows a Sign in button of its own. */
-export const asksSignIn = (server: McpServer, mcp: NodeMcp) => mcp.canAuth && server.enabled && waitsForSignIn(server)
+export const asksSignIn = (server: McpServer, mcp: NodeMcp) => waitsForSignIn(server, mcp) && !server.url_reference
+/** Whether the card says to sign in on the server's machine instead. */
+export const asksSignInOnMachine = (server: McpServer, mcp: NodeMcp) => waitsForSignIn(server, mcp) && server.url_reference === true
 
 export function LivePill({ live }: { live: McpServer["live"] }) {
   const summary = liveSummary(live)
@@ -70,13 +76,17 @@ interface ServerCardProps {
   pills?: ReactNode
   /** Whether to show Signed in, when the page knows better than the node's list. */
   showSignedIn?: boolean
+  /** The URL to show, when the page knows it as written better than the node's list. */
+  shownUrl?: string
+  /** Why the switch cannot turn the server off now. */
+  turnOffWaits?: string
   testId?: string
   children?: ReactNode
 }
 
 /** One of a node's own servers: what it runs and where sessions stand with it, a switch that turns it on or off, and a
  * menu of the rest. */
-export function ServerCard({ server, mcp, signIn, edit, remove, turn = (enabled) => void mcp.toggle(server.name, enabled), pills, showSignedIn, testId = "mcp-server", children }: ServerCardProps) {
+export function ServerCard({ server, mcp, signIn, edit, remove, turn = (enabled) => void mcp.toggle(server.name, enabled), pills, showSignedIn, shownUrl, turnOffWaits, testId = "mcp-server", children }: ServerCardProps) {
   const signedIn = server.sign_in?.signed_in === true
   const start = () => void signIn.start(server.name)
   const actions: RowAction[] = [
@@ -86,7 +96,7 @@ export function ServerCard({ server, mcp, signIn, edit, remove, turn = (enabled)
           ...(server.enabled ? [{ label: RECONNECT, icon: RefreshCwIcon, onSelect: () => void mcp.reconnect(server.name), disabled: mcp.busy, testId: "mcp-reconnect" }] : []),
         ]
       : []),
-    ...(mcp.canAuth && signsIn(server) && !signedIn ? [{ label: SIGN_IN, icon: LogInIcon, onSelect: start, disabled: signIn.busy, movesFocus: true, testId: "mcp-sign-in-menu" }] : []),
+    ...(mcp.canAuth && signsInHere(server) && !signedIn ? [{ label: SIGN_IN, icon: LogInIcon, onSelect: start, disabled: signIn.busy, movesFocus: true, testId: "mcp-sign-in-menu" }] : []),
     ...(mcp.canAuth && signedIn ? [{ label: SIGN_OUT, icon: LogOutIcon, onSelect: () => void mcp.signOut(server.name), disabled: mcp.busy, testId: "mcp-sign-out" }] : []),
     ...(mcp.canWrite ? [{ label: REMOVE, icon: Trash2Icon, onSelect: remove, destructive: true, movesFocus: true, testId: "mcp-remove" }] : []),
   ]
@@ -101,7 +111,7 @@ export function ServerCard({ server, mcp, signIn, edit, remove, turn = (enabled)
   )
   const meta = (
     <>
-      <Target command={server.command} url={server.url} />
+      <Target command={server.command} url={shownUrl ?? server.url} />
       {server.environment.length > 0 && <span>· {setsVariables(server.environment.map((entry) => entry.name))}</span>}
       {server.headers.length > 0 && <span>· {sendsHeaders(server.headers.map((entry) => entry.name))}</span>}
       {server.timeout !== DEFAULT_TIMEOUT_MS && <span>· {timeoutText(server.timeout)}</span>}
@@ -114,7 +124,7 @@ export function ServerCard({ server, mcp, signIn, edit, remove, turn = (enabled)
       title={server.name}
       pills={allPills}
       meta={meta}
-      aside={mcp.canWrite && <Switch className="mx-2" checked={server.enabled} disabled={mcp.busy} onCheckedChange={turn} aria-label={switchLabel(server.name)} data-testid="mcp-switch" />}
+      aside={mcp.canWrite && <Switch className="mx-2" checked={server.enabled} disabled={mcp.busy || (server.enabled && turnOffWaits !== undefined)} title={server.enabled ? turnOffWaits : undefined} onCheckedChange={turn} aria-label={switchLabel(server.name)} data-testid="mcp-switch" />}
       menu={actions.length > 0 && <RowMenu label={actionsFor(server.name)} actions={actions} testId="mcp-menu" />}
       data-testid={testId}
       data-server={server.name}
@@ -123,6 +133,7 @@ export function ServerCard({ server, mcp, signIn, edit, remove, turn = (enabled)
       {asksSignIn(server, mcp) && (
         <Button size="sm" variant="outline" className="mt-2 self-start pointer-coarse:min-h-11" disabled={signIn.busy} onClick={start} data-testid="mcp-sign-in">{SIGN_IN}</Button>
       )}
+      {asksSignInOnMachine(server, mcp) && <p className="mt-1 text-xs text-muted-foreground" data-testid="mcp-sign-in-on-machine">{signInOnMachine(server.name)}</p>}
       {children}
     </ListCard>
   )
