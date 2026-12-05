@@ -30,7 +30,7 @@ use test_case::test_case;
 use super::native::{PROJECT, PROMPT, REPLY, open_tab, queue, texts_until_reply};
 use super::{Host, Reply, isolated, params};
 use crate::server::{CONNECTION_BUDGET_BYTES, Open, TabAutomations, TabParams};
-use crate::test_support::{SELECTED_SPEC, TestAccounts};
+use crate::test_support::{SELECTED_SPEC, TestCredentials};
 use crate::{AcpParams, AcpRuntime, AcpRuntimeResolver, locked};
 
 const TAB_TURNS_PER_HOUR: u32 = 7;
@@ -359,13 +359,13 @@ fn a_tab_session_runs_autopilot_under_the_tabs_limits() {
 }
 
 /// A host whose user is signed out attaches a tab's session on the model the tab hands over,
-/// which needs no account of the host's, and refuses to attach one it would pick the model for.
+/// which needs no credential of the host's, and refuses to attach one it would pick the model for.
 #[test_case(true; "the_tabs_model")]
 #[test_case(false; "the_stored_model")]
 fn a_signed_out_host_attaches_a_session_on_the_model_its_tab_hands_over(handed: bool) {
     isolated(|| {
         let host = Host::tabs_on(|models| AcpParams {
-            accounts: TestAccounts::new(false),
+            credentials: TestCredentials::new(false),
             ..params(SELECTED_SPEC, models)
         });
         let client = host.connect();

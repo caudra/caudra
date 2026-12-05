@@ -1,12 +1,12 @@
 //! `manage/`: what a node serves the hub that manages it, beside its
-//! workloads: which management operations it answers, its accounts, and
+//! workloads: which management operations it answers, its credentials, and
 //! its settings, its decision and embedding models, and its link limits.
 //! The hub's own node serves them to the hub's command line and devices.
 //! A node across a link serves them only to the hub its pin names its
 //! managing hub, acting for someone. Management is not a workload, so
 //! pausing and the services the link limits leave out keep it open.
 
-pub(crate) mod accounts;
+pub(crate) mod credentials;
 pub(crate) mod limits;
 pub(crate) mod logins;
 pub(crate) mod mcp;
@@ -36,9 +36,9 @@ pub(crate) const CAPABILITIES_PATH: &str = "/manage/capabilities";
 /// listed.
 pub(crate) const CAPABILITIES_VERSION: u32 = 1;
 const OPERATIONS: [&str; 18] = [
-    accounts::READ_OPERATION,
-    accounts::REFRESH_OPERATION,
-    accounts::WRITE_OPERATION,
+    credentials::READ_OPERATION,
+    credentials::REFRESH_OPERATION,
+    credentials::WRITE_OPERATION,
     logins::CHOICES_OPERATION,
     logins::BEGIN_OPERATION,
     logins::READ_OPERATION,
@@ -63,23 +63,23 @@ const ROUTE_OPERATIONS: [(Method, &str, &str); 28] = [
     (Method::GET, CAPABILITIES_PATH, CAPABILITIES_OPERATION),
     (
         Method::GET,
-        accounts::ACCOUNTS_PATH,
-        accounts::READ_OPERATION,
+        credentials::CREDENTIALS_PATH,
+        credentials::READ_OPERATION,
     ),
     (
         Method::POST,
-        accounts::ACCOUNTS_REFRESH_PATH,
-        accounts::REFRESH_OPERATION,
+        credentials::CREDENTIALS_REFRESH_PATH,
+        credentials::REFRESH_OPERATION,
     ),
     (
         Method::PUT,
-        accounts::SWITCHING_PATH,
-        accounts::WRITE_OPERATION,
+        credentials::SWITCHING_PATH,
+        credentials::WRITE_OPERATION,
     ),
     (
         Method::PATCH,
-        accounts::PROVIDER_PATH,
-        accounts::WRITE_OPERATION,
+        credentials::PROVIDER_PATH,
+        credentials::WRITE_OPERATION,
     ),
     (
         Method::GET,
@@ -265,7 +265,7 @@ pub(crate) struct Capabilities {
 pub(crate) fn routes(managers: Option<Managers>) -> Router<Arc<NodeState>> {
     Router::new()
         .route(CAPABILITIES_PATH, get(capabilities))
-        .merge(accounts::routes())
+        .merge(credentials::routes())
         .merge(logins::routes())
         .merge(settings::routes())
         .merge(limits::routes())
@@ -313,7 +313,7 @@ pub(crate) fn writes_key(operation: &str, key: &str) -> bool {
     match operation {
         settings::WRITE_OPERATION => SettingKey::find(key).is_some(),
         limits::WRITE_OPERATION => link_limits::KEYS.contains(&key),
-        accounts::WRITE_OPERATION => accounts::WRITE_FIELDS.contains(&key),
+        credentials::WRITE_OPERATION => credentials::WRITE_FIELDS.contains(&key),
         mcp::WRITE_OPERATION => mcp::WRITE_FIELDS.contains(&key),
         _ => false,
     }
@@ -381,9 +381,9 @@ mod tests {
     use crate::test_server::{TestServer, private_dir, self_path};
 
     const OPERATIONS: [&str; 18] = [
-        "accounts.read",
-        "accounts.refresh",
-        "accounts.write",
+        "credentials.read",
+        "credentials.refresh",
+        "credentials.write",
         "logins.choices",
         "logins.begin",
         "logins.read",
@@ -449,11 +449,11 @@ mod tests {
     }
 
     #[test_case(Method::GET, "manage/capabilities", "capabilities.read" ; "capabilities")]
-    #[test_case(Method::GET, "/manage/accounts", "accounts.read" ; "accounts")]
-    #[test_case(Method::POST, "manage/accounts/refresh", "accounts.refresh" ; "refresh")]
-    #[test_case(Method::PATCH, "manage/accounts/anthropic", "accounts.write" ; "accounts_change")]
-    #[test_case(Method::PUT, "manage/accounts/switching", "accounts.write" ; "accounts_across")]
-    #[test_case(Method::PATCH, "manage/accounts/refresh/x", UNKNOWN ; "accounts_change_too_deep")]
+    #[test_case(Method::GET, "/manage/credentials", "credentials.read" ; "credentials")]
+    #[test_case(Method::POST, "manage/credentials/refresh", "credentials.refresh" ; "refresh")]
+    #[test_case(Method::PATCH, "manage/credentials/anthropic", "credentials.write" ; "credentials_change")]
+    #[test_case(Method::PUT, "manage/credentials/switching", "credentials.write" ; "credentials_across")]
+    #[test_case(Method::PATCH, "manage/credentials/refresh/x", UNKNOWN ; "credentials_change_too_deep")]
     #[test_case(Method::PATCH, "manage/settings", "settings.write" ; "settings_write")]
     #[test_case(Method::GET, "manage/settings/schema", "settings.read" ; "settings_schema")]
     #[test_case(Method::PATCH, "manage/limits", "limits.write" ; "limits_write")]
@@ -475,7 +475,7 @@ mod tests {
     #[test_case(Method::DELETE, "manage/mcp/docs/auth", "mcp.auth" ; "mcp_sign_out")]
     #[test_case(Method::POST, "manage/mcp/docs/auth/abc/finish", "mcp.auth" ; "mcp_sign_in_finish")]
     #[test_case(Method::POST, "manage/logins//finish", UNKNOWN ; "an_empty_login_id")]
-    #[test_case(Method::GET, "manage/accounts/refresh", UNKNOWN ; "refresh_by_the_wrong_method")]
+    #[test_case(Method::GET, "manage/credentials/refresh", UNKNOWN ; "refresh_by_the_wrong_method")]
     #[test_case(Method::GET, "manage/sk-ant-api03-secret", UNKNOWN ; "a_path_no_route_answers")]
     fn the_audit_names_only_known_operations(method: Method, path: &str, expected: &str) {
         assert_eq!(operation(&method, path), expected);
@@ -552,7 +552,7 @@ mod tests {
     }
 
     #[test]
-    fn the_hub_serves_accounts_only_under_a_node() {
+    fn the_hub_serves_credentials_only_under_a_node() {
         let server = TestServer::start();
         let token = server.device_token();
 

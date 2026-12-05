@@ -1,5 +1,5 @@
 //! Which backend serves an image call and what it signs with. The built-in
-//! backends reuse the chat providers' accounts where they can; a custom
+//! backends reuse the chat providers' credentials where they can; a custom
 //! `[images.<name>]` endpoint has a key of its own or none.
 
 use caudra_config::global_env_value;
@@ -16,12 +16,12 @@ use tracing::warn;
 
 use super::{ImageEndpoint, image_entry, responses};
 use crate::AgentError;
-use crate::accounts::{api_key_account, oauth_account};
+use crate::credentials::{api_key_credential, oauth_credential};
 use crate::model::Billing;
 
 pub const NO_IMAGE_BACKEND: &str = "no image backend is signed in; sign in to a ChatGPT subscription with `caudra auth login openai`, save a key with `caudra auth login --image`, or set an API key such as OPENAI_API_KEY, GEMINI_API_KEY, OPENROUTER_API_KEY, BFL_API_KEY or FAL_KEY";
 const UNKNOWN_BACKEND: &str = "is not an image backend; use one of chatgpt, openai, google, openrouter, xai, bfl, fal, or an [images.<name>] endpoint in providers.toml";
-const KEYLESS_ACCOUNT: &str = "";
+const KEYLESS_CREDENTIAL: &str = "";
 
 /// A built-in backend or a configured endpoint.
 #[derive(Debug, Clone)]
@@ -123,9 +123,9 @@ impl ImageBackend {
     pub fn ready(&self, dir: &StateDir) -> bool {
         match self {
             Self::Preset(preset) => match preset.credential {
-                ImageCredential::Subscription { provider } => oauth_account(provider).is_some(),
+                ImageCredential::Subscription { provider } => oauth_credential(provider).is_some(),
                 ImageCredential::ProviderKey { provider } => {
-                    api_key_account(provider).is_some() || stored_key(dir, preset.name).is_some()
+                    api_key_credential(provider).is_some() || stored_key(dir, preset.name).is_some()
                 }
                 ImageCredential::OwnKey { env } => {
                     stored_key(dir, preset.name).is_some() || env_key(env).is_some()
@@ -149,13 +149,13 @@ pub fn resolve_backend(
     backend: &ImageBackend,
 ) -> Result<ImageEndpoint, AgentError> {
     let wire = backend.wire();
-    let endpoint = |base_url: &str, key: Option<String>, account: String| ImageEndpoint {
+    let endpoint = |base_url: &str, key: Option<String>, credential: String| ImageEndpoint {
         backend: backend.name().to_owned(),
         wire,
         base_url: base_url.trim_end_matches('/').to_owned(),
         headers: key.map(|key| auth_headers(wire, &key)).unwrap_or_default(),
         billing: Billing::Api,
-        account,
+        credential,
     };
     let missing = || AgentError::Config {
         message: format!(
@@ -167,28 +167,32 @@ pub fn resolve_backend(
     match backend {
         ImageBackend::Preset(preset) => match preset.credential {
             ImageCredential::Subscription { provider } => {
-                let (headers, account) = responses::subscription_auth(provider)?;
+                let (headers, credential) = responses::subscription_auth(provider)?;
                 Ok(ImageEndpoint {
                     headers,
                     billing: Billing::Subscription,
-                    ..endpoint(preset.base_url, None, account)
+                    ..endpoint(preset.base_url, None, credential)
                 })
             }
             ImageCredential::ProviderKey { provider } => {
                 if let Some(key) = stored_key(dir, preset.name) {
-                    return Ok(endpoint(preset.base_url, Some(key), KEYLESS_ACCOUNT.into()));
+                    return Ok(endpoint(
+                        preset.base_url,
+                        Some(key),
+                        KEYLESS_CREDENTIAL.into(),
+                    ));
                 }
-                let account = api_key_account(provider).ok_or_else(missing)?;
-                let key = account.optional_api_key().ok_or_else(missing)?;
+                let credential = api_key_credential(provider).ok_or_else(missing)?;
+                let key = credential.optional_api_key().ok_or_else(missing)?;
                 Ok(endpoint(
                     preset.base_url,
                     Some(key.to_owned()),
-                    account.id.name.to_string(),
+                    credential.id.name.to_string(),
                 ))
             }
             ImageCredential::OwnKey { env } => stored_key(dir, preset.name)
                 .or_else(|| env_key(env))
-                .map(|key| endpoint(preset.base_url, Some(key), KEYLESS_ACCOUNT.into()))
+                .map(|key| endpoint(preset.base_url, Some(key), KEYLESS_CREDENTIAL.into()))
                 .ok_or_else(missing),
         },
         ImageBackend::Custom(configured) => {
@@ -200,7 +204,7 @@ pub fn resolve_backend(
             Ok(endpoint(
                 configured.base_url.as_str(),
                 key,
-                KEYLESS_ACCOUNT.into(),
+                KEYLESS_CREDENTIAL.into(),
             ))
         }
     }

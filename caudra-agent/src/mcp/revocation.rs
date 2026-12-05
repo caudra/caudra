@@ -7,7 +7,7 @@ use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use caudra_providers::accounts::hub::LentMcpAuth;
+use caudra_providers::credentials::hub::LentMcpAuth;
 use event_listener::Event;
 use futures_lite::future;
 use serde_json::Value;

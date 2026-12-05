@@ -5,8 +5,8 @@ import { createServer, type Server } from "node:http"
 import type { AddressInfo } from "node:net"
 import { promisify } from "node:util"
 
-import { MODELS_ASSIGNMENT_SAVED } from "../client/src/headless/use-hub-accounts"
-import { endpointRefusedBecause, NEVER_LENT } from "../client/src/hub-accounts/text"
+import { MODELS_ASSIGNMENT_SAVED } from "../client/src/headless/use-hub-credentials"
+import { endpointRefusedBecause, NEVER_LENT } from "../client/src/hub-credentials/text"
 import { changedNotice, CHOSEN_BUT_OFF, CLASS_EMPTY, FROM_HUB, KEY_LABELS, LAPSED_NOTICES, NOW_IN_USE, OFF, TURNED_OFF } from "../client/src/models/form"
 
 const exec = promisify(execFile)

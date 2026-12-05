@@ -588,8 +588,8 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
         Node::with(MODEL_SUBS, &[]),
     ),
     BuiltinCommand::new(
-        "/accounts",
-        "Choose which account of the model's provider requests go to",
+        "/credentials",
+        "Choose which credential of the model's provider requests go to",
         LEAF,
     )
     .main_only(),

@@ -13,7 +13,7 @@ use caudra_storage::StateDir;
 use caudra_storage::auth::{load_embedding_credentials, validate_name};
 use caudra_storage::embeddings::ACTIVE_EMBEDDING_ENDPOINT;
 
-use super::accounts::read_key;
+use super::credentials::read_key;
 use super::endpoints::{
     self, EndpointKey, INVALID_HOST, StatusLine, active_column, endpoint_choice, render_table,
 };

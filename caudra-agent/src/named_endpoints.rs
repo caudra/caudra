@@ -12,7 +12,7 @@ use caudra_config::decisions::{DecisionEndpoint, DecisionEndpointDef};
 use caudra_config::embeddings::{EmbeddingEndpoint, EmbeddingEndpointDef};
 use caudra_config::named_endpoint::{ApiKey, KeySource, ModelClass};
 use caudra_config::providers::{EndpointTable, PROVIDERS_FILE, ProvidersFile, ProvidersFileError};
-use caudra_providers::accounts::hub::{
+use caudra_providers::credentials::hub::{
     Lent, LentEndpoints, lent_endpoints, lent_key, rescreen_lent,
 };
 use caudra_storage::active_endpoint::{

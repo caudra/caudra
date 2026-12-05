@@ -41,8 +41,8 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::sdk_mode::{
-    ACCOUNT_EXHAUSTED_SYSTEM_SUBTYPE, ACCOUNT_SWITCH_SYSTEM_SUBTYPE, AUTOPILOT_SYSTEM_SUBTYPE,
-    AccountExhaustedPayload, AccountSwitchPayload, AutopilotSystemPayload,
+    AUTOPILOT_SYSTEM_SUBTYPE, AutopilotSystemPayload, CREDENTIAL_EXHAUSTED_SYSTEM_SUBTYPE,
+    CREDENTIAL_SWITCH_SYSTEM_SUBTYPE, CredentialExhaustedPayload, CredentialSwitchPayload,
     MODEL_REROUTED_SYSTEM_SUBTYPE, ModelReroutedPayload,
 };
 
@@ -532,25 +532,25 @@ pub fn run(
             AgentEvent::Autopilot(event) => {
                 note_autopilot(event, &mut tally, verbose_out.as_mut(), &session_id)?;
             }
-            AgentEvent::AccountRouted {
-                account,
+            AgentEvent::CredentialRouted {
+                credential,
                 switch: Some(switch),
             } => match &mut verbose_out {
                 Some(out) => out.emit(&SystemEvent::new(
-                    ACCOUNT_SWITCH_SYSTEM_SUBTYPE,
-                    AccountSwitchPayload {
-                        account,
+                    CREDENTIAL_SWITCH_SYSTEM_SUBTYPE,
+                    CredentialSwitchPayload {
+                        credential,
                         switch,
                         parent_tool_use_id,
                     },
                     &session_id,
                 ))?,
                 None => eprintln!(
-                    "Switched {} account {} → {}",
-                    account.provider, switch.from, account.name
+                    "Switched {} credential {} → {}",
+                    credential.provider, switch.from, credential.name
                 ),
             },
-            AgentEvent::AccountRouted { switch: None, .. } => {}
+            AgentEvent::CredentialRouted { switch: None, .. } => {}
             AgentEvent::ModelRerouted(reroute) => match &mut verbose_out {
                 Some(out) => out.emit(&SystemEvent::new(
                     MODEL_REROUTED_SYSTEM_SUBTYPE,
@@ -562,18 +562,18 @@ pub fn run(
                 ))?,
                 None => eprintln!("Switched model {} → {}", reroute.from, reroute.to),
             },
-            AgentEvent::AccountExhausted(exhaustion) => match &mut verbose_out {
+            AgentEvent::CredentialExhausted(exhaustion) => match &mut verbose_out {
                 Some(out) => out.emit(&SystemEvent::new(
-                    ACCOUNT_EXHAUSTED_SYSTEM_SUBTYPE,
-                    AccountExhaustedPayload {
+                    CREDENTIAL_EXHAUSTED_SYSTEM_SUBTYPE,
+                    CredentialExhaustedPayload {
                         exhaustion,
                         parent_tool_use_id,
                     },
                     &session_id,
                 ))?,
                 None => eprintln!(
-                    "{} account {} is spent; retrying once it refills, or pass --account {}:<name>",
-                    exhaustion.provider, exhaustion.account, exhaustion.provider
+                    "{} credential {} is spent; retrying once it refills, or pass --credential {}:<name>",
+                    exhaustion.provider, exhaustion.credential, exhaustion.provider
                 ),
             },
             AgentEvent::Injected {

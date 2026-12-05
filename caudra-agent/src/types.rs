@@ -8,7 +8,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use caudra_automation::snapshot::AutomationEvent;
-use caudra_providers::accounts::{AccountExhaustion, AccountSwitch, Reroute, RoutedAccount};
+use caudra_providers::credentials::{
+    CredentialExhaustion, CredentialSwitch, Reroute, RoutedCredential,
+};
 use caudra_providers::images::ImageCost;
 use caudra_providers::{
     AgentError, AutomationEventOrigin, AutopilotOrigin, Billing, ContentBlock, DocumentSource,
@@ -3700,9 +3702,9 @@ pub enum AgentEvent {
         provider: String,
         model: String,
         purpose: LedgerPurpose,
-        /// The provider account that paid, when the sender knows it.
-        #[serde(skip_serializing_if = "Option::is_none")]
-        account: Option<String>,
+        /// The credential that paid, when the sender knows it.
+        #[serde(rename = "account", skip_serializing_if = "Option::is_none")]
+        credential: Option<String>,
     },
     /// What one cache-warming episode cost and saved, for the ledger.
     CacheWarmEpisode(Box<CacheWarmEpisode>),
@@ -3805,17 +3807,20 @@ pub enum AgentEvent {
         message: String,
         delay_ms: u64,
     },
-    /// The provider account a conversation's request went to, on its first
+    /// The credential a conversation's request went to, on its first
     /// request, whenever it moves, and whenever a response changes what is
     /// left of its quota.
-    AccountRouted {
-        account: RoutedAccount,
+    #[serde(rename = "account_routed")]
+    CredentialRouted {
+        #[serde(rename = "account")]
+        credential: RoutedCredential,
         #[serde(skip_serializing_if = "Option::is_none")]
-        switch: Option<AccountSwitch>,
+        switch: Option<CredentialSwitch>,
     },
-    /// The conversation's account ran out and no other took over, so the user
+    /// The conversation's credential ran out and no other took over, so the user
     /// may choose one instead of waiting.
-    AccountExhausted(Box<AccountExhaustion>),
+    #[serde(rename = "account_exhausted")]
+    CredentialExhausted(Box<CredentialExhaustion>),
     /// The model or level the user picked while the conversation ran is what
     /// its requests now carry. `thinking` is snapped to `model`, and `None`
     /// when it cannot reason.
@@ -4284,9 +4289,9 @@ pub struct TurnCompleteEvent {
     /// reporting, so the number is only meaningful next to its payer.
     #[serde(skip)]
     pub billing: Billing,
-    /// The provider account that served the turn, when routing named one.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub account: Option<String>,
+    /// The credential that served the turn, when routing named one.
+    #[serde(rename = "account", skip_serializing_if = "Option::is_none")]
+    pub credential: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub context_size: Option<u32>,
     /// The model's context window, so consumers can gauge `context_size`

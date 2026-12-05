@@ -66,7 +66,7 @@ const SHELL: Shell = {
   newSession: mock(),
   openHelp: mock(),
   openDevices: mock(),
-  openAccounts: mock(),
+  openCredentials: mock(),
   openNodes: mock(), openSettings: mock(),
   openIntegrations: mock(),
   openConnect: mock(),

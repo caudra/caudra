@@ -1769,7 +1769,7 @@ pub(crate) mod tests {
             purpose: LedgerPurpose::Chat,
             cost,
             billing: caudra_providers::Billing::Api,
-            account: None,
+            credential: None,
             context_size,
             context_window,
         }

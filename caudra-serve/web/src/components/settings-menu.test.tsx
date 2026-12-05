@@ -17,7 +17,7 @@ import { createAppStore, StoreContext, type AppStore, type ServerInfo, type Webh
 import { RESTART_PATH } from "@/store/shell"
 
 const DEVICES = "Devices"
-const ACCOUNTS = "Accounts"
+const CREDENTIALS = "Credentials"
 const NODES = "Nodes"
 const INTEGRATIONS = "Integrations"
 const WEBHOOKS = "Webhooks"
@@ -206,12 +206,12 @@ test.each([
   expect(document.querySelector('[role="menu"]')).toBeNull()
 })
 
-test.each([ACCOUNTS, INBOX, WEBHOOKS])("%s opens its dialog, which returns the keyboard to the settings button", async (title) => {
+test.each([CREDENTIALS, INBOX, WEBHOOKS])("%s opens its dialog, which returns the keyboard to the settings button", async (title) => {
   await mount("online", null, NO_TOKENS)
   await openMenu()
 
   await select(menuItem(title))
-  if (title === ACCOUNTS) await act(async () => { await import("#web/accounts/panel") })
+  if (title === CREDENTIALS) await act(async () => { await import("#web/credentials/panel") })
   await settle()
 
   const opened = sheet(title)
@@ -239,7 +239,7 @@ test("the menu leads with where to go, then Appearance, which names the current 
   await openMenu()
 
   const items = [...document.querySelectorAll<HTMLElement>('[role="menu"] > [role="menuitem"]')].map((item) => item.textContent)
-  expect(items.slice(0, 10)).toEqual([DEVICES, `${INBOX}…`, NODES, SERVER_SETTINGS, INTEGRATIONS, CONNECT_INTERFACE, NOTIFICATIONS, `${ACCOUNTS}…`, `${WEBHOOKS}…`, `${APPEARANCE}System`])
+  expect(items.slice(0, 10)).toEqual([DEVICES, `${INBOX}…`, NODES, SERVER_SETTINGS, INTEGRATIONS, CONNECT_INTERFACE, NOTIFICATIONS, `${CREDENTIALS}…`, `${WEBHOOKS}…`, `${APPEARANCE}System`])
   expect(document.querySelector('[role="menuitemradio"]')).toBeNull()
 })
 
@@ -252,13 +252,13 @@ test("a server out of reach greys out Devices, Nodes and Restart server, in the 
 })
 
 test("the palette opens Devices, Nodes and Restart server only while the server answers, and sets the theme and effects", () => {
-  const shell: Shell = { openPalette: mock(), newSession: mock(), openHelp: mock(), openDevices: mock(), openAccounts: mock(), openNodes: mock(), openSettings: mock(), openIntegrations: mock(), openConnect: mock(), openPush: mock(), openWebhooks: mock(), openInbox: mock(), openIssues: mock(), askRestart: mock() }
+  const shell: Shell = { openPalette: mock(), newSession: mock(), openHelp: mock(), openDevices: mock(), openCredentials: mock(), openNodes: mock(), openSettings: mock(), openIntegrations: mock(), openConnect: mock(), openPush: mock(), openWebhooks: mock(), openInbox: mock(), openIssues: mock(), askRestart: mock() }
   const labels = (online: boolean, webhooks = false) => settingsActions(shell, online, webhooks).map((action) => action.label)
   const page = ["Theme: Light", "Theme: Dark", "Theme: System", "Effects: Auto", "Effects: Full", "Effects: Reduced"]
   const run = (label: string) => settingsActions(shell, false, false).find((action) => action.label === label)!.run()
 
-  expect(labels(true)).toEqual(["Open Devices", "Open Accounts", "Open Nodes", `Open ${SERVER_SETTINGS}`, "Open Integrations", `Open ${CONNECT_INTERFACE}`, `Open ${NOTIFICATIONS}`, "Open Inbox", RESTART_SERVER, ...page])
-  expect(labels(true, true)).toEqual(["Open Devices", "Open Accounts", "Open Nodes", `Open ${SERVER_SETTINGS}`, "Open Integrations", `Open ${CONNECT_INTERFACE}`, `Open ${NOTIFICATIONS}`, "Open Inbox", "Open Webhooks", RESTART_SERVER, ...page])
+  expect(labels(true)).toEqual(["Open Devices", "Open Credentials", "Open Nodes", `Open ${SERVER_SETTINGS}`, "Open Integrations", `Open ${CONNECT_INTERFACE}`, `Open ${NOTIFICATIONS}`, "Open Inbox", RESTART_SERVER, ...page])
+  expect(labels(true, true)).toEqual(["Open Devices", "Open Credentials", "Open Nodes", `Open ${SERVER_SETTINGS}`, "Open Integrations", `Open ${CONNECT_INTERFACE}`, `Open ${NOTIFICATIONS}`, "Open Inbox", "Open Webhooks", RESTART_SERVER, ...page])
   expect(labels(false, true)).toEqual(page)
   settingsActions(shell, true, false).find((action) => action.label === "Open Nodes")!.run()
   settingsActions(shell, true, false).find((action) => action.label === `Open ${SERVER_SETTINGS}`)!.run()

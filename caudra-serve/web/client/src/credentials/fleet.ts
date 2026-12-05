@@ -1,0 +1,140 @@
+import { ZodError } from "zod"
+
+import type { Credentials } from "@/credentials/api"
+import { Refused } from "@/lib/api"
+import { errorMessage } from "@/lib/error-message"
+import { SELF_NODE, type NodeId } from "@/lib/node"
+import type { LinkedNode } from "@/nodes/api"
+
+/** How many machines the page asks for their credentials at once. */
+export const NODES_AT_ONCE = 4
+const NODE_OFFLINE_STATUS = 503
+const NOT_MANAGING_KIND = "not_managing"
+
+export const NODE_OFFLINE = "Offline. Its credentials show once it links again."
+export const NODE_INCOMPATIBLE = "This node runs a Caudra this server cannot link with. Update Caudra on both machines."
+export const NOT_MANAGED = "Another server manages this node."
+export const MANAGEMENT_OFF = "No server manages this node. Run caudra link manage on it to hand it to this one."
+export const NO_LONGER_MANAGED = "This server no longer manages this node."
+export const UNREADABLE = "The server returned unreadable credential data."
+
+export interface CredentialsClient {
+  list: (node: NodeId, signal?: AbortSignal) => Promise<Credentials>
+  /** Asks the node's subscriptions for new readings. */
+  refresh: (node: NodeId, signal?: AbortSignal) => Promise<void>
+}
+
+/** A machine the page lists credentials for: the server's own, or a paired node. */
+export interface CredentialsSource {
+  node: NodeId
+  label: string
+  /** Why the page asks it nothing now, null when it asks. */
+  skipped: string | null
+}
+
+/** One machine's credentials as the page last read them. Each machine stands
+ * alone: no total adds subscriptions of two machines together. */
+export interface NodeCredentials {
+  node: NodeId
+  label: string
+  /** The last list read, kept while a later read fails. */
+  credentials: Credentials | null
+  /** When `credentials` was read, by the page's clock. */
+  readAt: number | null
+  /** Why the latest list is missing, null once it arrived. */
+  problem: CredentialsProblem | null
+}
+
+/** Why a machine's credentials are missing: `failed` when a read went wrong, not when the machine shares none now. */
+export interface CredentialsProblem {
+  text: string
+  failed: boolean
+}
+
+/** The server's own machine, named `hub`, then each paired node that is not revoked. */
+export function credentialsSources(hub: string, nodes: readonly LinkedNode[]): CredentialsSource[] {
+  const paired = nodes
+    .filter((node) => node.kind === "remote" && node.revoked_at === null)
+    .map((node) => ({ node: node.id, label: node.label, skipped: skipReason(node) }))
+  return [{ node: SELF_NODE, label: hub, skipped: null }, ...paired]
+}
+
+function skipReason(node: LinkedNode): string | null {
+  if (node.incompatible === true && !node.online) return NODE_INCOMPATIBLE
+  if (!node.managed) return node.no_manage ? MANAGEMENT_OFF : NOT_MANAGED
+  return node.online ? null : NODE_OFFLINE
+}
+
+/** What a failed read of a machine's credentials tells the user. */
+function credentialsProblem(cause: unknown): CredentialsProblem {
+  if (cause instanceof Refused) {
+    if (cause.status === NODE_OFFLINE_STATUS) return { text: NODE_OFFLINE, failed: false }
+    if (refusedKind(cause.details) === NOT_MANAGING_KIND) return { text: NO_LONGER_MANAGED, failed: false }
+  }
+  const text = cause instanceof ZodError || cause instanceof SyntaxError ? UNREADABLE : `Could not load credential usage: ${errorMessage(cause)}`
+  return { text, failed: true }
+}
+
+function refusedKind(details: unknown): unknown {
+  return typeof details === "object" && details !== null && "kind" in details ? details.kind : undefined
+}
+
+/** Runs `work` on every item, at most `limit` at a time, answering in the items' order. Once `signal`
+ * aborts, no item starts and the run rejects with its reason. */
+export async function eachAtMost<T, R>(items: readonly T[], limit: number, work: (item: T) => Promise<R>, signal?: AbortSignal): Promise<R[]> {
+  const results: R[] = new Array(items.length)
+  let next = 0
+  async function worker() {
+    while (next < items.length && !signal?.aborted) {
+      const index = next++
+      results[index] = await work(items[index]!)
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker))
+  signal?.throwIfAborted()
+  return results
+}
+
+export interface ReadOptions {
+  /** Stops every read and reading request not yet sent, and rejects the whole read. */
+  signal?: AbortSignal
+  /** Hears each machine's row as soon as it settles, before the rest. */
+  onRow?: (row: NodeCredentials) => void
+  now?: () => number
+}
+
+/** Reads the credentials of every source not skipped, [`NODES_AT_ONCE`] at a time, first asking
+ * each for new readings when `requestReading`. A machine that fails keeps what `previous` read of it. */
+export function readCredentials(
+  client: CredentialsClient,
+  sources: readonly CredentialsSource[],
+  previous: readonly NodeCredentials[],
+  requestReading: boolean,
+  { signal, onRow, now = Date.now }: ReadOptions = {},
+): Promise<NodeCredentials[]> {
+  async function read({ node, label, skipped }: CredentialsSource): Promise<NodeCredentials> {
+    const before = previous.find((row) => row.node === node)
+    const kept = { node, label, credentials: before?.credentials ?? null, readAt: before?.readAt ?? null }
+    if (skipped !== null) return { ...kept, problem: { text: skipped, failed: false } }
+    try {
+      if (requestReading) await client.refresh(node, signal)
+      const credentials = await client.list(node, signal)
+      return { node, label, credentials, readAt: now(), problem: null }
+    } catch (cause) {
+      return { ...kept, problem: credentialsProblem(cause) }
+    }
+  }
+  return eachAtMost(sources, NODES_AT_ONCE, async (source) => {
+    const row = await read(source)
+    if (!signal?.aborted) onRow?.(row)
+    return row
+  }, signal)
+}
+
+/** `rows` with `row` settled in it, in the order of `sources`. A source with no row yet stays out. */
+export function settledRow(rows: readonly NodeCredentials[], row: NodeCredentials, sources: readonly CredentialsSource[]): NodeCredentials[] {
+  return sources.flatMap(({ node }) => {
+    const shown = node === row.node ? row : rows.find((held) => held.node === node)
+    return shown ? [shown] : []
+  })
+}

@@ -144,7 +144,7 @@ The shell keeps running when you leave the terminal or put the app in the backgr
 
 ### Usage
 
-Open **Usage** in **Settings** to see each account's quota windows, reset times, and the age of its last reading. **Refresh** in the header, or pulling the screen down, asks the server for new readings. In a chat, the usage button above the message box shows how full the session's context is. On the paired server, it also shows the lowest remaining quota among the model provider's accounts when a reading is available. Tap it to open **Usage** with the session's totals. Linked nodes do not report quotas here.
+Open **Usage** in **Settings** to see each credential's quota windows, reset times, and the age of its last reading. **Refresh** in the header, or pulling the screen down, asks the server for new readings. In a chat, the usage button above the message box shows how full the session's context is. On the paired server, it also shows the lowest remaining quota among the model provider's credentials when a reading is available. Tap it to open **Usage** with the session's totals. Linked nodes do not report quotas here.
 
 ### Inbox
 
@@ -172,7 +172,7 @@ Until the server answers, the app shows a dated copy of the session list and up 
 
 The report lists the app version, build, and variant, and the Android or iOS version. For each paired server it lists the server version, the features the server offers, the connection state, and how the last check of each address kind went (direct, Tailscale, or `caudra connect`). It also lists the push service kind, the registration status and last error, when the server last accepted a test notification, the notification permission, the number of live cards, and how many messages wait in the outbox.
 
-The report leaves out prompts, session titles and IDs, tokens, pairing keys, addresses, host and node names, file paths, and account names. It calls the servers server 1, server 2, and so on, in the order of **Paired servers**.
+The report leaves out prompts, session titles and IDs, tokens, pairing keys, addresses, host and node names, file paths, and credential names. It calls the servers server 1, server 2, and so on, in the order of **Paired servers**.
 
 ## Push notifications (experimental)
 

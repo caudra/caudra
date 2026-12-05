@@ -4,9 +4,9 @@ import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
 import { TooltipProvider } from "#web/components/ui/tooltip"
-import { MOVED, movedNodes, THIS_HUB } from "#web/hub-accounts/manage-nodes"
+import { MOVED, movedNodes, THIS_HUB } from "#web/hub-credentials/manage-nodes"
 import { HubMcpPage } from "#web/mcp-servers/hub-page"
-import { HUB_ASSIGNMENTS_PATH, type AssignmentsReply } from "@/hub-accounts/api"
+import { HUB_ASSIGNMENTS_PATH, type AssignmentsReply } from "@/hub-credentials/api"
 import { SELF_NODE } from "@/lib/node"
 import { FLEET_MCP_PATH, MCP_AUTH_OPERATION, MCP_READ_OPERATION, MCP_WRITE_OPERATION, mcpPath, serverPath, type FleetMcpServer, type McpReply } from "@/mcp-servers/api"
 import { DEFAULT_TIMEOUT_MS } from "@/mcp-servers/form"
@@ -52,7 +52,7 @@ const OWN: McpReply = {
 }
 const EMPTY: McpReply = { ...OWN, servers: [] }
 const OFF_ON_HUB: McpReply = { ...OWN, servers: [{ ...OWN.servers[0]!, enabled: false, live: {} }, OWN.servers[1]!] }
-const holding = (node: string, label: string) => ({ node, label, managed: true, accounts: [], endpoints: [], mcp: [{ name: "manuals" }] })
+const holding = (node: string, label: string) => ({ node, label, managed: true, credentials: [], endpoints: [], mcp: [{ name: "manuals" }] })
 /** gpu still holds shell from when it was a remote server. */
 const ASSIGNMENTS: AssignmentsReply = { revision: "3", nodes: [{ ...holding(GPU, "gpu"), mcp: [{ name: "manuals" }, { name: "shell" }] }, holding(NAS, "nas")] }
 const TOGGLED = () => Response.json({ revision: "rev-2", applies: "now", ...REACHED })

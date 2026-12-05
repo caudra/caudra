@@ -141,8 +141,8 @@ use lifetime::Lifetime;
 use link::NodeDeadlines;
 use link::{HostedSessions, LinkHub, VaultQuota, node_deadlines};
 #[cfg(test)]
-use manage::accounts::AccountSource;
-use manage::accounts::{self, Accounts};
+use manage::credentials::PoolSource;
+use manage::credentials::{self, Credentials};
 use manage::mcp::McpSignIns;
 use manage::settings;
 use node::{LocalNode, Node, NodeState, Nodes, SELF_FRAME_PREFIX};
@@ -186,9 +186,8 @@ pub use link::{
     collection_lines, create_mail_subscription, create_mail_token, grant_node, hub_lines,
     hub_reach, hub_status, invite_node, leave_collection, limit_lines, mail_command,
     mail_subscriptions, mail_tokens, manage_hub, node_lines, own_node_id, pair_hub,
-    pair_unless_paired, pause_mail, remove_hub,
-    remove_mail_subscription, remove_node, reset_key, reset_key_preview, revoke_mail_token,
-    revoke_node, services_in_force, share_collection,
+    pair_unless_paired, pause_mail, remove_hub, remove_mail_subscription, remove_node, reset_key,
+    reset_key_preview, revoke_mail_token, revoke_node, services_in_force, share_collection,
 };
 pub use pairing::settled_pairing;
 pub use projects::Projects;
@@ -585,9 +584,9 @@ pub struct Access {
     /// place of the server's links.
     #[cfg(test)]
     pub(crate) releaser: Option<Arc<dyn Releaser>>,
-    /// Where the accounts list reads from, in place of the providers' registry.
+    /// Where the credentials list reads from, in place of the providers' registry.
     #[cfg(test)]
-    pub(crate) accounts: Option<Arc<dyn AccountSource>>,
+    pub(crate) credentials: Option<Arc<dyn PoolSource>>,
     /// The global `caudra.toml` the settings routes edit, in place of the
     /// user's.
     #[cfg(test)]
@@ -675,9 +674,9 @@ impl Server {
             }
         };
         let push = push::sender(&state_dir.persistent_path().join(SERVE_DIRECTORY), &access);
-        let accounts = Arc::new(Accounts::new(accounts::source(&access)));
+        let credentials = Arc::new(Credentials::new(credentials::source(&access)));
         let vault_quota = Arc::new(VaultQuota::new(
-            accounts::source(&access),
+            credentials::source(&access),
             node_deadlines(&access),
         ));
         let config_path = settings::config_path(&access);
@@ -831,7 +830,7 @@ impl Server {
             policy: None,
             diffs: Arc::default(),
             merges: Arc::default(),
-            accounts,
+            credentials,
             config_path,
             managers: None,
             limits: None,
@@ -840,7 +839,7 @@ impl Server {
             hub_lending: links
                 .as_ref()
                 .ok()
-                .map(|links| Arc::clone(links.hub_accounts())),
+                .map(|links| Arc::clone(links.hub_credentials())),
         }));
         if let Ok(links) = &links {
             let sessions = HostedSessions::new(Arc::clone(&acp), status, state_dir.clone());

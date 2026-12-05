@@ -7,7 +7,7 @@ use arc_swap::ArcSwapOption;
 
 use caudra_config::ClockFormat;
 use caudra_grab::grab_scope;
-use caudra_providers::accounts::AccountStatus;
+use caudra_providers::credentials::CredentialStatus;
 use caudra_providers::{
     AgentError, Billing, Model, ModelSpend, NOT_BILLED_MARK, ProviderUsage, TokenUsage, add_cost,
     format_hit_rate, format_tokens, model_cost,
@@ -24,7 +24,7 @@ use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
-use crate::components::accounts_modal::account_detail;
+use crate::components::credentials_modal::credential_detail;
 use crate::components::docs_link::DocsTopic;
 use crate::components::input::control_tip;
 use crate::components::keybindings::{Bind, key};
@@ -36,7 +36,7 @@ use crate::repaint::{Dirty, Watch};
 use crate::theme::{self, Theme};
 
 const TITLE: &str = " Token usage ";
-const ACCOUNTS_TITLE: &str = "Accounts";
+const CREDENTIALS_TITLE: &str = "Credentials";
 const LIFETIME_TITLE: &str = " Token usage - lifetime ";
 const SLICE_LIMIT: usize = 8;
 const TIP_RELOAD: &str = "Rereads recorded spend and the provider's usage limits";
@@ -112,12 +112,12 @@ const TIP_BILLED: &str = "Billed at API list prices";
 const TIP_COVERED: &str = "What a subscription covered, at API list prices. Nothing was billed";
 const TIP_USED: &str = "Share of this window's quota used, as the provider reports it";
 const TIP_RESETS: &str = "When this window's quota starts over";
-const TIP_QUOTA: &str = "The usage limits of the account in use, as the provider reports them";
+const TIP_QUOTA: &str = "The usage limits of the credential in use, as the provider reports them";
 const TIP_REFRESH_AGE: &str = "Asks the provider for its usage limits again\nClick";
-const TIP_ACCOUNTS: &str = "Where each of this provider's accounts stands as of its latest reading. /accounts manages them";
+const TIP_CREDENTIALS: &str = "Where each of this provider's credentials stands as of its latest reading. /credentials manages them";
 const TIP_PURPOSE: &str = "Why Caudra called the model: chat is the conversation, the rest is work Caudra did on your behalf";
-const TIP_PER_ACCOUNT: &str =
-    "Turns recorded before Caudra tracked accounts have none and stay out of this list";
+const TIP_PER_CREDENTIAL: &str =
+    "Turns recorded before Caudra tracked credentials have none and stay out of this list";
 const TIP_PER_PROJECT: &str = "Spend by the directory each session ran in";
 const TIP_SHOW_ALL: &str = "Shows every row of this list";
 const TIP_FOLD: &str = "Folds this list back to its costliest ";
@@ -246,9 +246,9 @@ pub struct UsageModalContext<'a> {
     /// `None` when the ledger could not be read, which is different from an
     /// empty ledger and says so.
     pub lifetime: Option<&'a LifetimeUsage>,
-    /// Every account of the model's provider, the one requests go to first.
+    /// Every credential of the model's provider, the one requests go to first.
     /// Listed only once there are two.
-    pub accounts: &'a [AccountStatus],
+    pub credentials: &'a [CredentialStatus],
     /// Cache-warming episodes for the scope on screen. `None` until read, or
     /// when the table could not be.
     pub warming: Option<&'a WarmingSummary>,
@@ -296,7 +296,7 @@ enum TitleAction {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum LifetimeSection {
     Provider,
-    Account,
+    Credential,
     Model,
     Project,
     Month,
@@ -792,8 +792,8 @@ fn build_lines(
             lines.tip(row, age, TIP_REFRESH_AGE);
         }
     }
-    if ctx.accounts.len() > 1 {
-        lines.extend(account_lines(ctx.accounts, theme));
+    if ctx.credentials.len() > 1 {
+        lines.extend(credential_lines(ctx.credentials, theme));
     }
 
     if ctx.by_model.is_empty() {
@@ -1082,11 +1082,11 @@ fn build_lifetime_lines(
             Some(LifetimeSection::Provider),
         ),
         (
-            "Per account",
-            Some(TIP_PER_ACCOUNT),
-            &lifetime.by_account,
+            "Per credential",
+            Some(TIP_PER_CREDENTIAL),
+            &lifetime.by_credential,
             2,
-            Some(LifetimeSection::Account),
+            Some(LifetimeSection::Credential),
         ),
         (
             "Per model",
@@ -1632,24 +1632,28 @@ fn quota_lines(
     }
 }
 
-/// Where each account stands as of its latest reading, which the quota above
+/// Where each credential stands as of its latest reading, which the quota above
 /// covers for one of them only.
-fn account_lines(accounts: &[AccountStatus], theme: &crate::theme::Theme) -> Content {
+fn credential_lines(credentials: &[CredentialStatus], theme: &crate::theme::Theme) -> Content {
     let now_ms = u64::try_from(Timestamp::now().as_millisecond()).unwrap_or_default();
     let fg = Style::new().fg(theme.foreground);
-    let width = accounts
+    let width = credentials
         .iter()
-        .map(|account| account.name.chars().count())
+        .map(|credential| credential.name.chars().count())
         .max()
         .unwrap_or_default();
     let mut lines = Content::default();
     lines.push(Line::default());
-    lines.push_tipped(section_heading(ACCOUNTS_TITLE, Some(TIP_ACCOUNTS), theme));
-    for account in accounts {
+    lines.push_tipped(section_heading(
+        CREDENTIALS_TITLE,
+        Some(TIP_CREDENTIALS),
+        theme,
+    ));
+    for credential in credentials {
         lines.push(Line::from(vec![
-            Span::styled(format!("{PREFIX}{:<width$}", account.name), fg),
+            Span::styled(format!("{PREFIX}{:<width$}", credential.name), fg),
             Span::styled(
-                format!("  {}", account_detail(account, now_ms)),
+                format!("  {}", credential_detail(credential, now_ms)),
                 theme.status_dim,
             ),
         ]));
@@ -2557,7 +2561,7 @@ mod tests {
             fast: false,
             clock_format: ClockFormat::Hour24,
             lifetime: None,
-            accounts: &[],
+            credentials: &[],
             warming: None,
         };
         let rows = line_texts(&build_lines(&ctx, None, &crate::theme::current()).0.lines);
@@ -2622,7 +2626,7 @@ mod tests {
             fast: false,
             clock_format: ClockFormat::Hour24,
             lifetime: None,
-            accounts: &[],
+            credentials: &[],
             warming: None,
         };
 
@@ -3020,7 +3024,7 @@ mod tests {
             fast: false,
             clock_format: ClockFormat::Hour24,
             lifetime: None,
-            accounts: &[],
+            credentials: &[],
             warming: None,
         };
         line_texts(&build_lines(&ctx, None, &crate::theme::current()).0.lines)
@@ -3434,7 +3438,7 @@ mod tests {
             fast: false,
             clock_format: ClockFormat::Hour24,
             lifetime,
-            accounts: &[],
+            credentials: &[],
             warming: None,
         };
         terminal

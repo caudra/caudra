@@ -460,10 +460,10 @@ mod tests {
     };
     use caudra_decision::{DecisionEngine, DecisionError, DecisionRequest, DecisionResponse};
     use caudra_providers::AgentError;
-    use caudra_providers::accounts::hub::{
-        HubAssignment, HubCredentials, Lease, Lent, LentEndpoints, install_hub_credentials,
+    use caudra_providers::credentials::hub::{
+        HubAssignment, HubLeases, Lease, Lent, LentEndpoints, install_hub_leases,
     };
-    use caudra_storage::accounts::{AccountName, StoredAccountHealth};
+    use caudra_storage::credentials::{CredentialName, StoredCredentialHealth};
     use caudra_storage::decision_log::{DecisionEffect, DecisionRecord, EndpointKind};
     use caudra_storage::decisions::{ACTIVE_DECISION_ENDPOINT, read_active_decision_endpoint};
     use caudra_storage::sessions::{SESSIONS_DB_FILE, SessionDatabase};
@@ -895,15 +895,15 @@ mod tests {
     const LENDER: &str = "hub-fingerprint";
     const LENT_ENDPOINT: &str = "hub-judge";
 
-    /// A hub that lends one keyless decision endpoint and no account.
+    /// A hub that lends one keyless decision endpoint and no credential.
     struct LendingHub;
 
-    impl HubCredentials for LendingHub {
+    impl HubLeases for LendingHub {
         fn assigned(&self) -> Vec<HubAssignment> {
             Vec::new()
         }
 
-        fn held(&self, _: &str, _: &str, _: &AccountName) -> Option<Lease> {
+        fn held(&self, _: &str, _: &str, _: &CredentialName) -> Option<Lease> {
             None
         }
 
@@ -911,7 +911,7 @@ mod tests {
             &self,
             hub: &str,
             _: &str,
-            _: &AccountName,
+            _: &CredentialName,
             _: Option<&str>,
         ) -> Result<Lease, AgentError> {
             Err(AgentError::Config {
@@ -919,7 +919,7 @@ mod tests {
             })
         }
 
-        fn report_quota(&self, _: &str, _: &str, _: &AccountName, _: &StoredAccountHealth) {}
+        fn report_quota(&self, _: &str, _: &str, _: &CredentialName, _: &StoredCredentialHealth) {}
 
         fn lent_endpoints(&self) -> LentEndpoints {
             let mut endpoint = endpoint_def(DECISIONS_TEST_BASE_URL)
@@ -944,7 +944,7 @@ mod tests {
     #[test]
     fn a_lent_endpoint_is_listed_and_chosen_with_no_table_of_its_own() {
         let (_tmp, mut app) = isolated_app();
-        install_hub_credentials(Arc::new(LendingHub));
+        install_hub_leases(Arc::new(LendingHub));
         let chosen = EndpointSelection::Hub {
             hub: LENDER.to_owned(),
             name: LENT_ENDPOINT.to_owned(),

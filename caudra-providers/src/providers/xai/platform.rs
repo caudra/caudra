@@ -9,11 +9,11 @@ use jiff::Timestamp;
 use serde_json::{Value, json};
 use tracing::{debug, info};
 
-use crate::accounts::{AccountCredential, AccountSecret};
+use crate::credentials::{CredentialSecret, ResolvedCredential};
 use crate::error::{DETAIL_CAP, provider_detail};
 use crate::model::Model;
 use crate::provider::{BoxFuture, Provider, WireRequest};
-use crate::providers::oauth::{AccountStore, jwt_claims};
+use crate::providers::oauth::{CredentialStore, jwt_claims};
 use crate::providers::openai::responses;
 use crate::providers::openai_compat::{OpenAiCompatConfig, OpenAiCompatProvider};
 use crate::providers::{ResolvedAuth, Timeouts};
@@ -50,18 +50,18 @@ pub struct Xai {
     compat: OpenAiCompatProvider,
     auth: Arc<Mutex<ResolvedAuth>>,
     oauth: AtomicBool,
-    store: Option<AccountStore>,
+    store: Option<CredentialStore>,
     system_prefix: Option<String>,
     observed_quotas: Mutex<BTreeMap<String, ObservedQuota>>,
 }
 
 impl Xai {
-    pub fn new(account: &AccountCredential, timeouts: Timeouts) -> Result<Self, AgentError> {
+    pub fn new(credential: &ResolvedCredential, timeouts: Timeouts) -> Result<Self, AgentError> {
         Ok(Self {
             compat: OpenAiCompatProvider::new(&CONFIG, timeouts),
-            auth: Arc::new(Mutex::new(auth::account_auth(&account.secret)?)),
-            oauth: AtomicBool::new(account.is_oauth()),
-            store: AccountStore::for_account(account)?,
+            auth: Arc::new(Mutex::new(auth::credential_auth(&credential.secret)?)),
+            oauth: AtomicBool::new(credential.is_oauth()),
+            store: CredentialStore::for_credential(credential)?,
             system_prefix: None,
             observed_quotas: Mutex::new(BTreeMap::new()),
         })
@@ -136,10 +136,12 @@ impl Xai {
         bearer_token(&self.current_auth()).into_iter().collect()
     }
 
-    fn install_secret(&self, secret: &AccountSecret) -> Result<(), AgentError> {
-        self.install_auth(auth::account_auth(secret)?);
-        self.oauth
-            .store(matches!(secret, AccountSecret::OAuth(_)), Ordering::Relaxed);
+    fn install_secret(&self, secret: &CredentialSecret) -> Result<(), AgentError> {
+        self.install_auth(auth::credential_auth(secret)?);
+        self.oauth.store(
+            matches!(secret, CredentialSecret::OAuth(_)),
+            Ordering::Relaxed,
+        );
         Ok(())
     }
 
@@ -812,7 +814,7 @@ mod tests {
     #[test_case(429, QUOTA_BODY, false ; "quota_error")]
     #[test_case(500, "{}", false ; "server_error")]
     #[test_case(200, "not json", false ; "malformed_response")]
-    #[test_case(200, BILLING_BODY, true ; "replaced_account_rejects_inflight_billing")]
+    #[test_case(200, BILLING_BODY, true ; "replaced_credential_rejects_inflight_billing")]
     fn oauth_usage_fetches_billing_with_account_headers(
         status: u16,
         body: &str,

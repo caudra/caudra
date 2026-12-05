@@ -383,9 +383,9 @@ pub mod leader {
     pub const EDIT_INPUT: Bind = leader_bind!('e');
     pub const FILE_PICKER: Bind = leader_bind!('f');
     pub const STEER_PROMPT: Bind = leader_bind!('g');
-    /// Opens the picker rather than cycling: a blind move to another account
+    /// Opens the picker rather than cycling: a blind move to another credential
     /// would throw away the prompt cache.
-    pub const ACCOUNTS: Bind = leader_bind!('i');
+    pub const CREDENTIALS: Bind = leader_bind!('i');
     pub const SESSION_PICKER: Bind = leader_bind!('l');
     pub const MODEL_PICKER: Bind = leader_bind!('m');
     pub const NEW_SESSION: Bind = leader_bind!('n');
@@ -412,7 +412,7 @@ pub mod leader {
         EDIT_INPUT,
         FILE_PICKER,
         STEER_PROMPT,
-        ACCOUNTS,
+        CREDENTIALS,
         SESSION_PICKER,
         MODEL_PICKER,
         NEW_SESSION,
@@ -809,8 +809,8 @@ pub const KEYBINDS: &[Keybind] = &[
         context: KeybindContext::General,
     },
     Keybind {
-        label: KeyLabel::Single(leader::ACCOUNTS.label),
-        description: "Choose the provider account requests go to",
+        label: KeyLabel::Single(leader::CREDENTIALS.label),
+        description: "Choose the provider credential requests go to",
         context: KeybindContext::General,
     },
     Keybind {

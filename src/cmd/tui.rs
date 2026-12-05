@@ -768,7 +768,7 @@ fn build_stack(
     super::configure_native_tools(&config);
     if !cli.print {
         caudra_providers::model_data::start_refresh(&config.models);
-        caudra_providers::accounts::start_account_refresh();
+        caudra_providers::credentials::start_credential_refresh();
     }
     super::install_native_permission_rules(&plugin_host.plugin_rules(), cwd, &config.agent.memory);
     skill::refresh(ToolRegistry::global());
@@ -3046,7 +3046,7 @@ mod tests {
                     .record_usage(&LedgerEntry {
                         bucket_start,
                         provider: TEST_MODEL,
-                        account: "",
+                        credential: "",
                         model: TEST_MODEL,
                         cwd: &cwd.to_string_lossy(),
                         purpose: LedgerPurpose::Chat,

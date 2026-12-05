@@ -5,9 +5,9 @@ import { createStore, type StoreApi } from "zustand/vanilla"
 
 import type { StoredText } from "@/chat/outbox"
 import { SILENT, type Notifier } from "@/lib/notifier"
-import { accountsWriter, fetchAccounts, refreshAccounts, type AccountsWriter } from "@/accounts/api"
-import type { AccountsClient } from "@/accounts/fleet"
-import { hubAccountsClient, type HubAccountsClient } from "@/hub-accounts/api"
+import { credentialsWriter, fetchCredentials, refreshCredentials, type CredentialsWriter } from "@/credentials/api"
+import type { CredentialsClient } from "@/credentials/fleet"
+import { hubCredentialsClient, type HubCredentialsClient } from "@/hub-credentials/api"
 import { limitsClient, type LimitsClient } from "@/limits/api"
 import { mcpClient, type McpClient } from "@/mcp-servers/api"
 import { modelsClient, type ModelsClient } from "@/models/api"
@@ -107,12 +107,12 @@ export type AppState = ShellState &
   WebhooksState &
   WatchState &
   InboxState & {
-    accountsClient: AccountsClient
-    accountsWriter: AccountsWriter
+    credentialsClient: CredentialsClient
+    credentialsWriter: CredentialsWriter
     settingsClient: SettingsClient
     limitsClient: LimitsClient
     modelsClient: ModelsClient
-    hubAccountsClient: HubAccountsClient
+    hubCredentialsClient: HubCredentialsClient
     mcpClient: McpClient
   }
 export type AppStore = StoreApi<AppState>
@@ -142,15 +142,15 @@ export function createAppStore(storeDeps: StoreDeps): AppStore {
   const notify = storeDeps.notify ?? SILENT
   const deps = { ...storeDeps, page, notify, server: page }
   const store = createStore<AppState>()(devtools((...slice) => ({
-    accountsClient: {
-      list: (node, signal) => fetchAccounts(deps.fetch, deps.storage, node, signal),
-      refresh: (node, signal) => refreshAccounts(deps.fetch, deps.storage, node, signal),
+    credentialsClient: {
+      list: (node, signal) => fetchCredentials(deps.fetch, deps.storage, node, signal),
+      refresh: (node, signal) => refreshCredentials(deps.fetch, deps.storage, node, signal),
     },
-    accountsWriter: accountsWriter(deps.fetch, deps.storage),
+    credentialsWriter: credentialsWriter(deps.fetch, deps.storage),
     settingsClient: settingsClient(deps.fetch, deps.storage),
     limitsClient: limitsClient(deps.fetch, deps.storage),
     modelsClient: modelsClient(deps.fetch, deps.storage),
-    hubAccountsClient: hubAccountsClient(deps.fetch, deps.storage),
+    hubCredentialsClient: hubCredentialsClient(deps.fetch, deps.storage),
     mcpClient: mcpClient(deps.fetch, deps.storage),
     ...createShellSlice(deps.fetch, deps.storage)(...slice),
     ...createActivitySlice()(...slice),

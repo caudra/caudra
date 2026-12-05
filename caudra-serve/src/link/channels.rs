@@ -808,7 +808,7 @@ fn inventory(
 
 /// Notes each control message the hub sends until the link ends, the
 /// addresses it lists in `pins`, what its direct endpoint offers in
-/// `offers`, the accounts it lends in `leases` and the devices signed in to
+/// `offers`, the credentials it lends in `leases` and the devices signed in to
 /// it in `node`, and answers each Move it asks with `moves`.
 async fn hear(
     link: &Link,
@@ -917,15 +917,15 @@ async fn hear(
                     node.hub_signed_in(hub, devices);
                 }
             }
-            Ok(Message::HubAccounts {
+            Ok(Message::HubLending {
                 tenure,
-                accounts,
+                credentials,
                 providers,
                 endpoints,
                 mcp,
             }) => {
                 if let Some(leases) = leases {
-                    leases.told(hub, tenure, accounts, providers, endpoints, mcp);
+                    leases.told(hub, tenure, credentials, providers, endpoints, mcp);
                 }
             }
             Ok(Message::Lease { request, outcome }) => {
@@ -934,12 +934,12 @@ async fn hear(
                 }
             }
             Ok(Message::LeaseRevoked {
-                resource: LeaseResource::Account,
+                resource: LeaseResource::Credential,
                 provider,
-                account,
+                credential,
             }) => {
                 if let Some(leases) = leases {
-                    leases.revoked(hub, &provider, &account);
+                    leases.revoked(hub, &provider, &credential);
                 }
             }
             Ok(message) => tracing::debug!(?message, "heard a control message from the hub"),

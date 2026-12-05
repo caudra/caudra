@@ -13,7 +13,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "#
 import { HelpButton } from "#web/docs/help-button"
 import { AddEndpointDialog, CLASS_HELP, EditEndpointDialog } from "#web/models/endpoint-dialog"
 import { TestLine, TESTING } from "#web/models/test-line"
-import { NodeHubModels } from "#web/hub-accounts/node-models"
+import { NodeHubModels } from "#web/hub-credentials/node-models"
 import { testKey, useNodeModels, type NodeModels } from "@/headless/use-models"
 import { SELF_NODE, type NodeId } from "@/lib/node"
 import { MODEL_CLASSES, type ClassReply, type Endpoint, type ModelClass } from "@/models/api"

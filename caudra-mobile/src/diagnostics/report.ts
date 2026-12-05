@@ -86,7 +86,7 @@ function places(urls: readonly string[]): string[] {
   })
 }
 
-/** Replaces every known secret, then whatever looks like an address, a path, an account or a token. */
+/** Replaces every known secret, then whatever looks like a network address, a path, an email address or a token. */
 function redactor(servers: readonly ServerFacts[]): (text: string) => string {
   const known = servers.flatMap((server, index) => [
     ...[server.id, ...places(server.urls), ...server.secrets].filter((value): value is string => !!value).map((value) => ({ value, placeholder: REDACTED })),

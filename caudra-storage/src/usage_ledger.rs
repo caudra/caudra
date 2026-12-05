@@ -109,8 +109,8 @@ impl LedgerPurpose {
 #[derive(Debug, Clone, PartialEq)]
 pub struct TurnUsage {
     pub provider: String,
-    /// The provider account that answered, empty when unknown.
-    pub account: String,
+    /// The provider credential that answered, empty when unknown.
+    pub credential: String,
     pub model: String,
     pub cwd: String,
     pub purpose: LedgerPurpose,
@@ -132,7 +132,7 @@ impl TurnUsage {
         LedgerEntry {
             bucket_start: bucket_for(now),
             provider: &self.provider,
-            account: &self.account,
+            credential: &self.credential,
             model: &self.model,
             cwd: &self.cwd,
             purpose: self.purpose,
@@ -251,8 +251,8 @@ pub struct LifetimeUsage {
     /// back it reaches.
     pub since: Option<i64>,
     pub by_provider: Vec<UsageSlice>,
-    /// `provider/account`, for the turns that know which account answered.
-    pub by_account: Vec<UsageSlice>,
+    /// `provider/credential`, for the turns that know which credential answered.
+    pub by_credential: Vec<UsageSlice>,
     pub by_model: Vec<UsageSlice>,
     pub by_project: Vec<UsageSlice>,
     pub by_purpose: Vec<UsageSlice>,
@@ -287,7 +287,7 @@ impl LifetimeUsage {
 fn summarize(buckets: &[UsageBucket]) -> LifetimeUsage {
     let mut summary = LifetimeUsage::default();
     let mut by_provider: BTreeMap<String, UsageSlice> = BTreeMap::new();
-    let mut by_account: BTreeMap<String, UsageSlice> = BTreeMap::new();
+    let mut by_credential: BTreeMap<String, UsageSlice> = BTreeMap::new();
     let mut by_model: BTreeMap<String, UsageSlice> = BTreeMap::new();
     let mut by_project: BTreeMap<String, UsageSlice> = BTreeMap::new();
     let mut by_purpose: BTreeMap<String, UsageSlice> = BTreeMap::new();
@@ -313,10 +313,10 @@ fn summarize(buckets: &[UsageBucket]) -> LifetimeUsage {
                 .map_or(bucket.bucket_start, |since| since.min(bucket.bucket_start)),
         );
         add_slice(&mut by_provider, bucket.provider.clone(), bucket);
-        if !bucket.account.is_empty() {
+        if !bucket.credential.is_empty() {
             add_slice(
-                &mut by_account,
-                format!("{}/{}", bucket.provider, bucket.account),
+                &mut by_credential,
+                format!("{}/{}", bucket.provider, bucket.credential),
                 bucket,
             );
         }
@@ -330,7 +330,7 @@ fn summarize(buckets: &[UsageBucket]) -> LifetimeUsage {
         add_slice(&mut by_month, month_label(bucket.bucket_start), bucket);
     }
     summary.by_provider = ranked(by_provider);
-    summary.by_account = ranked(by_account);
+    summary.by_credential = ranked(by_credential);
     summary.by_model = ranked(by_model);
     summary.by_project = ranked(by_project);
     summary.by_purpose = ranked(by_purpose);
@@ -408,9 +408,9 @@ mod tests {
     const UNPRICED_COUNTED: &str = "an unpriced turn must be counted, not dropped";
     const PURPOSE_SEPARATES: &str =
         "spend Caudra makes on its own must stay tellable from the chat";
-    const PERSONAL_ACCOUNT: &str = "personal";
-    const WORK_ACCOUNT: &str = "work";
-    const ACCOUNT_SEPARATES: &str = "two accounts of one provider must keep separate rows";
+    const PERSONAL_CREDENTIAL: &str = "personal";
+    const WORK_CREDENTIAL: &str = "work";
+    const CREDENTIAL_SEPARATES: &str = "two credentials of one provider must keep separate rows";
 
     fn turn(model: &str, cost: Option<f64>) -> TurnUsage {
         subscription_turn(model, cost, false)
@@ -419,7 +419,7 @@ mod tests {
     fn subscription_turn(model: &str, cost: Option<f64>, subscription: bool) -> TurnUsage {
         TurnUsage {
             provider: PROVIDER.into(),
-            account: String::new(),
+            credential: String::new(),
             model: model.into(),
             cwd: CWD.into(),
             purpose: LedgerPurpose::Chat,
@@ -485,13 +485,13 @@ mod tests {
     }
 
     #[test]
-    fn each_account_keeps_its_own_row() {
+    fn each_credential_keeps_its_own_row() {
         let (_temp, dir) = state_dir();
-        for (account, cost) in [(PERSONAL_ACCOUNT, 1.0), (WORK_ACCOUNT, 2.0)] {
+        for (credential, cost) in [(PERSONAL_CREDENTIAL, 1.0), (WORK_CREDENTIAL, 2.0)] {
             ledger(&dir)
                 .record_at(
                     &TurnUsage {
-                        account: account.into(),
+                        credential: credential.into(),
                         ..turn(MODEL, Some(cost))
                     },
                     0,
@@ -503,27 +503,31 @@ mod tests {
             .buckets(None)
             .unwrap()
             .into_iter()
-            .map(|row| (row.account, row.cost))
+            .map(|row| (row.credential, row.cost))
             .collect();
 
         assert_eq!(
             rows,
             [
-                (PERSONAL_ACCOUNT.to_owned(), 1.0),
-                (WORK_ACCOUNT.to_owned(), 2.0)
+                (PERSONAL_CREDENTIAL.to_owned(), 1.0),
+                (WORK_CREDENTIAL.to_owned(), 2.0)
             ],
-            "{ACCOUNT_SEPARATES}"
+            "{CREDENTIAL_SEPARATES}"
         );
     }
 
     #[test]
-    fn the_lifetime_splits_spend_by_account_and_skips_unknown_ones() {
+    fn the_lifetime_splits_spend_by_credential_and_skips_unknown_ones() {
         let (_temp, dir) = state_dir();
-        for (account, cost) in [(PERSONAL_ACCOUNT, 1.0), (WORK_ACCOUNT, 2.0), ("", 4.0)] {
+        for (credential, cost) in [
+            (PERSONAL_CREDENTIAL, 1.0),
+            (WORK_CREDENTIAL, 2.0),
+            ("", 4.0),
+        ] {
             ledger(&dir)
                 .record_at(
                     &TurnUsage {
-                        account: account.into(),
+                        credential: credential.into(),
                         ..turn(MODEL, Some(cost))
                     },
                     0,
@@ -531,21 +535,21 @@ mod tests {
                 .unwrap();
         }
 
-        let accounts: Vec<(String, f64)> = ledger(&dir)
+        let credentials: Vec<(String, f64)> = ledger(&dir)
             .lifetime()
             .unwrap()
-            .by_account
+            .by_credential
             .into_iter()
             .map(|slice| (slice.label, slice.cost))
             .collect();
 
         assert_eq!(
-            accounts,
+            credentials,
             [
-                (format!("{PROVIDER}/{WORK_ACCOUNT}"), 2.0),
-                (format!("{PROVIDER}/{PERSONAL_ACCOUNT}"), 1.0)
+                (format!("{PROVIDER}/{WORK_CREDENTIAL}"), 2.0),
+                (format!("{PROVIDER}/{PERSONAL_CREDENTIAL}"), 1.0)
             ],
-            "{ACCOUNT_SEPARATES}"
+            "{CREDENTIAL_SEPARATES}"
         );
     }
 

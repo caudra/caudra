@@ -132,7 +132,7 @@ struct MessagePayload {
 }
 
 /// Each dropped block is reasoning the model answered without, whether a
-/// prefix edit, a model switch or another account invalidated it.
+/// prefix edit, a model switch or another credential invalidated it.
 fn warn_dropped_thinking(transformations: &[InputTransformation]) {
     let dropped: Vec<&InputTransformation> = transformations
         .iter()

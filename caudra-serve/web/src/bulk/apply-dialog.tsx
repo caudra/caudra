@@ -11,10 +11,10 @@ import { Dialog, DialogBody, DialogClose, DialogContent, DialogDescription, Dial
 import { Label } from "#web/components/ui/label"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "#web/components/ui/select"
 import { DialogHelpTitle } from "#web/docs/help-button"
-import { BACK, CANCEL, DONE, REVIEW, SEARCH_NODES } from "#web/hub-accounts/manage-nodes"
+import { BACK, CANCEL, DONE, REVIEW, SEARCH_NODES } from "#web/hub-credentials/manage-nodes"
 import { GroupedChoices, SearchBox, type ChoiceGroup } from "#web/bulk/grouped-choices"
 import { writeReceipt } from "#web/bulk/receipt"
-import type { Accounts } from "@/accounts/api"
+import type { Credentials } from "@/credentials/api"
 import {
   planItems,
   plannedResult,
@@ -41,13 +41,13 @@ import { APPLIES_LABELS, fieldLabel, uncopyableReason } from "@/settings/form"
 import { hubName, listedNodes, OFFLINE, ONLINE, useApp } from "@/store"
 
 export const APPLY_SETTING_TITLE = "Apply settings to nodes"
-export const APPLY_STRATEGY_TITLE = "Apply an account strategy to nodes"
+export const APPLY_STRATEGY_TITLE = "Apply a credential strategy to nodes"
 export const APPLY_DETAIL = "Caudra reads each node you choose, then saves the change there once. It skips offline nodes and queues nothing for them."
 export const RUN_DETAIL = "Caudra reads each node first, then saves the change there once. It skips offline nodes and queues nothing for them."
 export const settingDetail = (key: string, after: string) => `Sets ${key} to ${after} on each node you choose.`
 export const resetDetail = (key: string) => `Removes ${key} from the caudra.toml of each node you choose, so its default applies there.`
 export const settingsDetail = (count: number) => `Copies ${count} settings to each node you choose.`
-export const strategyDetail = (providers: string) => `Copies how Auto chooses among ${providers} accounts. Pins and account order stay as each node has them.`
+export const strategyDetail = (providers: string) => `Copies how Auto chooses among ${providers} credentials. Pins and credential order stay as each node has them.`
 export const COPY_FROM = "Copy from"
 export const SEARCH_SETTINGS = "Search settings"
 export const SEARCH_PROVIDERS = "Search providers"
@@ -225,8 +225,8 @@ function settingGroups(view: Extract<SourceView, { state: "settings" }>): Choice
   })).filter((group) => group.choices.length > 0)
 }
 
-function strategyGroups(accounts: Accounts): ChoiceGroup[] {
-  return accounts.providers.map((provider) => ({
+function strategyGroups(credentials: Credentials): ChoiceGroup[] {
+  return credentials.providers.map((provider) => ({
     id: provider.provider,
     title: provider.name,
     choices: STRATEGY_FIELDS.map((field) => ({
@@ -245,8 +245,8 @@ function chosenOperation(source: NodeId, view: SourceView, selected: ReadonlySet
     })
     return items.length === 0 ? null : { kind: "setting", source, items }
   }
-  if (view.state === "accounts") {
-    const items = view.accounts.providers.flatMap((provider) => {
+  if (view.state === "credentials") {
+    const items = view.credentials.providers.flatMap((provider) => {
       const fields = STRATEGY_FIELDS.filter((field) => selected.has(`${provider.provider}${FIELD_MARK}${field}`))
       return fields.length === 0 ? [] : [strategyItem(provider, fields)]
     })
@@ -264,7 +264,7 @@ function Choose({ kind, preset, pick }: { kind: BulkOperation["kind"]; preset: r
   const [query, setQuery] = useState("")
   const view = useBulkSource(kind, source)
   const id = useId()
-  const groups = view.state === "settings" ? settingGroups(view) : view.state === "accounts" ? strategyGroups(view.accounts) : []
+  const groups = view.state === "settings" ? settingGroups(view) : view.state === "credentials" ? strategyGroups(view.credentials) : []
   const operation = chosenOperation(source, view, selected)
   const count = selected.size
   return (
@@ -283,7 +283,7 @@ function Choose({ kind, preset, pick }: { kind: BulkOperation["kind"]; preset: r
         </div>
         {view.state === "loading" && <p role="status" className="text-muted-foreground">{LOADING_SOURCE}</p>}
         {view.state === "failed" && <Notice tone="danger" role="alert">{view.message}</Notice>}
-        {(view.state === "settings" || view.state === "accounts") && (groups.length === 0 ? (
+        {(view.state === "settings" || view.state === "credentials") && (groups.length === 0 ? (
           <p className="text-muted-foreground">{NOTHING_TO_COPY}</p>
         ) : (
           <GroupedChoices

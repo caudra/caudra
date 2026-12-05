@@ -399,7 +399,7 @@ fn structured_events_contract(_: ()) {
         AgentEvent::Decision(Box::new(DecisionNote::new(DecisionFeature::ShellEffect, FeatureMode::Enforce, NoteOutcome::Acted, "Read-only command", Vec::new(), NoteAnchor::Tool(CALL.into())))),
         AgentEvent::DecisionPending(Box::new(pending.clone())),
         AgentEvent::DecisionSettled(Box::new(pending)),
-        AgentEvent::ModelUsage { usage: TokenUsage::default(), cost: Some(0.01), billing: Billing::Api, provider: "openai".into(), model: MODEL.into(), purpose: LedgerPurpose::Title, account: None },
+        AgentEvent::ModelUsage { usage: TokenUsage::default(), cost: Some(0.01), billing: Billing::Api, provider: "openai".into(), model: MODEL.into(), purpose: LedgerPurpose::Title, credential: None },
         AgentEvent::Compacting,
         AgentEvent::CompactionDone { rewrite_generation: 1 },
         AgentEvent::QueueBatchConsumed { items: Vec::new() },

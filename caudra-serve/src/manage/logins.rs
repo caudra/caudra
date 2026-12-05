@@ -5,7 +5,7 @@
 //! `GET manage/logins/{id}` says where it stands, and `DELETE` cancels it.
 //! A device code login waits for the provider in the background from the
 //! moment it begins. Each login answers only whoever began it, and the node
-//! saves the credential it brings back as one more stored account, while
+//! saves the credential it brings back as one more stored credential, while
 //! the hub that asked still manages the node. Ended and abandoned logins
 //! are swept, so a login's secrets never outlive it for long.
 
@@ -22,13 +22,13 @@ use axum::{Extension, Json, Router};
 use caudra_config::providers::{ProviderDef, ProvidersConfig, all_builtins};
 use caudra_link::Acting;
 use caudra_link::identity::random_id;
-use caudra_providers::accounts::login_flow::{
+use caudra_providers::catalog_providers;
+use caudra_providers::copilot_auth::{CopilotAccount, EnterpriseHost};
+use caudra_providers::credentials::login_flow::{
     Challenge, FinishedLogin, LoginError, LoginErrorKind, LoginInput, LoginOptions, LoginRequest,
     LoginState, PendingLogin, Subscription, XaiMethod, begin,
 };
-use caudra_providers::accounts::save_login;
-use caudra_providers::catalog_providers;
-use caudra_providers::copilot_auth::{CopilotAccount, EnterpriseHost};
+use caudra_providers::credentials::save_login;
 use caudra_providers::provider::{ProviderKind, credential_spec};
 use caudra_storage::StateDir;
 use http::StatusCode;
@@ -88,7 +88,7 @@ const NOTICE_REQUIRED_KIND: &str = "notice_required";
 const NO_HOST: &str = "A GitHub Enterprise login needs the enterprise host name";
 const INVALID_BEGIN: &str = "Send {\"provider\": ..., \"method\": \"subscription\" | \"device\" | \"browser\" | \"api_key\"}";
 const INVALID_FINISH: &str = "Send {\"pasted\": ...} or {\"api_key\": ...}";
-const NOT_SAVED: &str = "The node could not save the account the login signed in to";
+const NOT_SAVED: &str = "The node could not save the credential the login signed in to";
 const NOT_SAVED_KIND: &str = "save_failed";
 const LOGIN_PANICKED: &str = "a login did not finish";
 
@@ -282,9 +282,9 @@ pub(crate) struct LoginView {
     pub provider: String,
     pub state: Phase,
     pub challenge: ChallengeView,
-    /// The account the login was saved as, once it is done.
+    /// The credential the login was saved as, once it is done.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub account: Option<String>,
+    pub credential: Option<String>,
     /// Why the last answer did not complete it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub problem: Option<Problem>,
@@ -293,7 +293,7 @@ pub(crate) struct LoginView {
 /// How a login's last attempt went.
 #[derive(Clone, Default)]
 struct Outcome {
-    account: Option<String>,
+    credential: Option<String>,
     problem: Option<Problem>,
     /// The login could not be saved, so it ended failed whatever the
     /// provider said.
@@ -315,12 +315,12 @@ impl Login {
         self.phase(&self.outcome())
     }
 
-    /// Where the login stands with `outcome`: done only once the account
+    /// Where the login stands with `outcome`: done only once the credential
     /// it brought back was saved, failed once it could not be.
     fn phase(&self, outcome: &Outcome) -> Phase {
         match Phase::from(self.pending.state()) {
             _ if outcome.unsaved => Phase::Failed,
-            Phase::Done if outcome.account.is_none() => Phase::InProgress,
+            Phase::Done if outcome.credential.is_none() => Phase::InProgress,
             phase => phase,
         }
     }
@@ -339,7 +339,7 @@ impl Login {
             provider: self.provider.clone(),
             state: self.phase(&outcome),
             challenge: self.challenge.clone(),
-            account: outcome.account,
+            credential: outcome.credential,
             problem: outcome.problem,
         }
     }
@@ -637,7 +637,7 @@ async fn start(
         )
             .into_response();
     }
-    let Some(reservation) = state.accounts.logins.reserve() else {
+    let Some(reservation) = state.credentials.logins.reserve() else {
         return too_many();
     };
     let options = LoginOptions {
@@ -659,7 +659,7 @@ async fn start(
         outcome: Mutex::default(),
         ended: Mutex::default(),
     };
-    let Some((id, login)) = state.accounts.logins.hold(reservation, login) else {
+    let Some((id, login)) = state.credentials.logins.hold(reservation, login) else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
     tracing::info!(provider = %login.provider, "a login began");
@@ -675,7 +675,7 @@ async fn read(
     Extension(principal): Extension<Principal>,
     Path(id): Path<String>,
 ) -> Response {
-    match state.accounts.logins.owned(&id, &Owner::of(&principal)) {
+    match state.credentials.logins.owned(&id, &Owner::of(&principal)) {
         Some(login) => Json(login.view(&id)).into_response(),
         None => unknown(),
     }
@@ -694,7 +694,7 @@ async fn finish(
     let Ok(answer) = serde_json::from_slice::<Finish>(&body) else {
         return refused(StatusCode::BAD_REQUEST, INVALID_FINISH, INVALID_BODY_KIND);
     };
-    let Some(login) = state.accounts.logins.owned(&id, &Owner::of(&principal)) else {
+    let Some(login) = state.credentials.logins.owned(&id, &Owner::of(&principal)) else {
         return unknown();
     };
     let input = match answer {
@@ -716,7 +716,7 @@ async fn cancel(
     Extension(principal): Extension<Principal>,
     Path(id): Path<String>,
 ) -> Response {
-    match state.accounts.logins.owned(&id, &Owner::of(&principal)) {
+    match state.credentials.logins.owned(&id, &Owner::of(&principal)) {
         Some(login) => {
             login.pending.cancel();
             StatusCode::NO_CONTENT.into_response()
@@ -740,8 +740,8 @@ fn attempt(
         Ok(FinishedLogin { credential, .. }) => {
             match guard.commit(|| save_login(state_dir, &login.provider, credential, None)) {
                 Ok(Ok(saved)) => {
-                    tracing::info!(provider = %login.provider, "a login saved an account");
-                    outcome.account = Some(saved.id.name.to_string());
+                    tracing::info!(provider = %login.provider, "a login saved a credential");
+                    outcome.credential = Some(saved.id.name.to_string());
                     None
                 }
                 Ok(Err(error)) => {
@@ -795,8 +795,8 @@ mod tests {
     use tempfile::TempDir;
 
     use caudra_config::providers::Protocol;
-    use caudra_providers::accounts::hub::{CustomProvider, define_hub_providers};
     use caudra_providers::copilot_auth::EnterpriseHostError;
+    use caudra_providers::credentials::hub::{CustomProvider, define_hub_providers};
 
     use super::Method as LoginMethod;
     use super::*;
@@ -839,7 +839,7 @@ mod tests {
 
     #[test_case(PROVIDER ; "keyed")]
     #[test_case(APERTURE ; "key_optional")]
-    fn an_api_key_login_saves_an_account_and_never_answers_the_key(provider: &str) {
+    fn an_api_key_login_saves_a_credential_and_never_answers_the_key(provider: &str) {
         let server = TestServer::start();
         let token = server.device_token();
         let begun = begin_key_for(&server, &token, provider);
@@ -855,7 +855,7 @@ mod tests {
         assert!(!reply.body.contains(API_KEY), "{}", reply.body);
         let done: LoginView = serde_json::from_str(&reply.body).unwrap();
         assert_eq!(done.state, Phase::Done);
-        assert!(done.account.is_some());
+        assert!(done.credential.is_some());
     }
 
     #[test]
@@ -1148,10 +1148,10 @@ mod tests {
         assert_eq!(Phase::from(abandoned.pending.state()), Phase::Cancelled);
     }
 
-    /// A login the provider finished reads in progress until its account
+    /// A login the provider finished reads in progress until its credential
     /// is saved, so its owner never reads done before the save.
     #[test]
-    fn a_login_reads_done_only_once_its_account_is_saved() {
+    fn a_login_reads_done_only_once_its_credential_is_saved() {
         let login = api_key_login(owner());
 
         login

@@ -26,7 +26,8 @@ use super::registry::Grant;
 #[cfg(test)]
 use super::registry::node_id;
 use super::{
-    LinkHub, NodeKind, Removal, hub_accounts, hub_assignments, hub_endpoints, hub_mcp, memory_api,
+    LinkHub, NodeKind, Removal, hub_assignments, hub_credentials, hub_endpoints, hub_mcp,
+    memory_api,
 };
 use crate::Peer;
 use crate::access::Scope;
@@ -228,7 +229,7 @@ pub(crate) fn routes() -> Router<Arc<AppState>> {
         .route(NODE_PATH, patch(change).delete(revoke))
         .route(NODE_REMOVE_PATH, post(remove))
         .merge(memory_api::routes())
-        .merge(hub_accounts::routes())
+        .merge(hub_credentials::routes())
         .merge(hub_endpoints::routes())
         .merge(hub_assignments::routes())
         .merge(hub_mcp::routes())

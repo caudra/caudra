@@ -16,7 +16,7 @@ use super::{
 };
 use crate::events::{NODE_EVENT, NODES_EVENT};
 use crate::manage::CAPABILITIES_PATH;
-use crate::manage::accounts::ACCOUNTS_PATH;
+use crate::manage::credentials::CREDENTIALS_PATH;
 use crate::manage::settings::{SCHEMA_PATH, SETTINGS_PATH};
 use crate::routes::NODE_OFFLINE;
 
@@ -58,7 +58,7 @@ fn kind(body: &str) -> Value {
 }
 
 #[test_case(CAPABILITIES_PATH ; "capabilities")]
-#[test_case(ACCOUNTS_PATH ; "accounts")]
+#[test_case(CREDENTIALS_PATH ; "credentials")]
 #[test_case(SCHEMA_PATH ; "settings_schema")]
 #[test_case(SETTINGS_PATH ; "settings")]
 fn the_managing_hub_reads_a_nodes_management(path: &str) {
@@ -78,7 +78,7 @@ fn a_hub_the_node_does_not_name_managing_refuses_to_manage_it(management: Manage
 
     let reply = linked
         .rig
-        .send(Method::GET, &linked.path(ACCOUNTS_PATH), None);
+        .send(Method::GET, &linked.path(CREDENTIALS_PATH), None);
 
     assert_eq!(reply.status, StatusCode::FORBIDDEN, "{}", reply.body);
     assert_eq!(kind(&reply.body), NOT_MANAGING_KIND);
@@ -100,7 +100,7 @@ fn a_node_refuses_management_its_pin_never_handed_the_hub(method: Method, path: 
 #[test]
 fn managing_a_node_that_is_not_linked_says_so() {
     let linked = linked(Management::Managing, Management::Managing);
-    let path = linked.path(ACCOUNTS_PATH);
+    let path = linked.path(CREDENTIALS_PATH);
     let id = linked.id.clone();
     linked.node.lose(linked.open);
     linked.rig.until_online(&id, false);
@@ -117,7 +117,7 @@ fn managing_a_node_that_is_not_linked_says_so() {
 }
 
 /// A page learns from its event stream that a node handed this hub
-/// management, so it reads the node's accounts without asking again.
+/// management, so it reads the node's credentials without asking again.
 #[test]
 fn the_event_stream_tells_when_a_node_hands_the_hub_management() {
     let linked = linked(Management::Operational, Management::Operational);
