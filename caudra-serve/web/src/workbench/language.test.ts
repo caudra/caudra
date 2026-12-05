@@ -16,6 +16,12 @@ test.each([
   ["src/pages/index.astro", "astro"],
   ["A.ASTRO", "astro"],
   ["paper/report.typ", "typst"],
+  ["Makefile", "make"],
+  ["GNUmakefile", "make"],
+  ["lib/makefile", "make"],
+  ["scripts/cargo-cache.mk", "make"],
+  ["rules.mak", "make"],
+  ["rules.make", "make"],
   ["docs/flow.excalidraw", "json"],
   ["FLOW.EXCALIDRAW", "json"],
   ["file.unknownextension", null],
@@ -33,6 +39,8 @@ test.each([
 
 test.each([
   ["#!/bin/bash\necho hi", "Shell"],
+  ["#!/usr/bin/make -f", "Makefile"],
+  ["# vim: ft=make", "make"],
   ["#!/usr/bin/env python3\nprint(1)", "Python"],
   ["#!/usr/bin/env -S deno run\nconsole.log(1)", "TypeScript"],
   ["#!/usr/bin/env unknown-tool\nrun", null],
@@ -55,7 +63,7 @@ test.each([
 })
 
 test("every name detection gives away is a language the editor knows", async () => {
-  for (const name of ["Shell", "Python", "TypeScript", "JavaScript", "Ruby", "Perl", "PHP", "Lua", "XML", "HTML", "YAML", "Markdown", "JSON", "rust"]) {
+  for (const name of ["Shell", "Python", "TypeScript", "JavaScript", "Ruby", "Perl", "PHP", "Lua", "XML", "HTML", "YAML", "Markdown", "JSON", "rust", "Makefile", "make"]) {
     expect(await named(name)).not.toBeNull()
   }
 })
@@ -67,6 +75,7 @@ test.each([
   ["Markdown", "md"],
   ["R", "r"],
   ["Typst", "typ"],
+  ["Makefile", "mk"],
   ["Plain text", "txt"],
   ["Dockerfile", "txt"],
   [undefined, "txt"],
