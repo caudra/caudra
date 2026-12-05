@@ -359,7 +359,7 @@ fn a_tab_session_runs_autopilot_under_the_tabs_limits() {
 }
 
 /// A host whose user is signed out attaches a tab's session on the model the tab hands over,
-/// which needs no account of the host's, and refuses to attach one it would pick the model for.
+/// which needs no credential of the host's, and refuses to attach one it would pick the model for.
 #[test_case(true; "the_tabs_model")]
 #[test_case(false; "the_stored_model")]
 fn a_signed_out_host_attaches_a_session_on_the_model_its_tab_hands_over(handed: bool) {

@@ -1,5 +1,5 @@
 //! The rows a session's notices draw, worded once for every front end: a goal's checks and
-//! stops, autopilot's engagements and decisions, account moves, and what the harness wrote into
+//! stops, autopilot's engagements and decisions, credential moves, and what the harness wrote into
 //! the conversation. A front end maps a [`SessionNotice`] onto its own rows and keeps only the
 //! side effects of the event to itself.
 
@@ -116,7 +116,7 @@ impl SessionNotice {
     }
 }
 
-/// The row `event` draws, if any. `now_ms` is when it arrived: an account row says how long a
+/// The row `event` draws, if any. `now_ms` is when it arrived: a credential row says how long a
 /// limit lasts from then. A finished goal's row carries no seq, which the verdict before it had,
 /// and an autopilot caveat is drawn only while its engagement runs, which the event alone does
 /// not say: the front end that tracks either decides it. An injected message's row depends on

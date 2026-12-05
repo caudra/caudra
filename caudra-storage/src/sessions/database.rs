@@ -9343,8 +9343,8 @@ CREATE TABLE usage_ledger (
 ) STRICT, WITHOUT ROWID;
 "#;
     const MIGRATION_KEEPS_UNATTRIBUTED_SPEND: &str =
-        "schema 31 must carry every ledger row across with the empty account";
-    const CREDENTIALS_SPLIT_LEDGER: &str = "two accounts on one key must keep a row each";
+        "schema 31 must carry every ledger row across with the empty credential";
+    const CREDENTIALS_SPLIT_LEDGER: &str = "two credentials on one key must keep a row each";
     const MIGRATION_RENAMES_SOURCE_CODE: &str =
         "schema 30 must move every stored code-graph tool name to its source-code name";
     const MIGRATION_KEEPS_RETIRED: &str = "a retired tool's rows must stay byte-identical";

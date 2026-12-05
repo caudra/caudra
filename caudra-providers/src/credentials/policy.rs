@@ -826,7 +826,7 @@ mod tests {
     #[test_case(vec![sub(PRIMARY).with(weekly_in(10.0, 6)), sub(SECONDARY).with(weekly_refilled(99.0))], Lineage::Cold { current: SECONDARY }, chose(0, Some(SwitchReason::Rebalanced)) ; "cold_moves_on_once_the_drained_credential_resets")]
     #[test_case(vec![sub(PRIMARY), sub(SECONDARY).with(weekly_in(50.0, 6))], Lineage::New { parent: None }, chose(1, None) ; "unknown_reset_sorts_last")]
     #[test_case(vec![sub(PRIMARY).with(weekly_in(10.0, 3)), sub(SECONDARY).with(weekly_in(60.0, 3))], Lineage::New { parent: None }, chose(0, None) ; "tie_goes_to_priority")]
-    #[test_case(vec![sub(PRIMARY).with(weekly_in(85.0, 1)), sub(SECONDARY).with(weekly_in(10.0, 6))], Lineage::Cold { current: PRIMARY }, chose(1, Some(SwitchReason::Low { window: WindowKind::Weekly, used_percent: 85 })) ; "cold_leaves_a_low_account_for_a_healthy_one")]
+    #[test_case(vec![sub(PRIMARY).with(weekly_in(85.0, 1)), sub(SECONDARY).with(weekly_in(10.0, 6))], Lineage::Cold { current: PRIMARY }, chose(1, Some(SwitchReason::Low { window: WindowKind::Weekly, used_percent: 85 })) ; "cold_leaves_a_low_credential_for_a_healthy_one")]
     #[test_case(vec![sub(PRIMARY).with(weekly_in(10.0, 2)).with(paced(50.0, 4)), sub(SECONDARY).with(weekly_in(10.0, 6)).with(paced(50.0, 1))], Lineage::New { parent: None }, chose(0, None) ; "five_hour_reset_does_not_decide")]
     fn auto_drain_decides(
         credentials: Vec<Credential>,

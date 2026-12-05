@@ -91,7 +91,7 @@ impl ModelCatalog {
 }
 
 /// The models a client can pick, and the messages waiting for them. Reading
-/// them from the accounts walks every provider's catalog and credentials, so
+/// them walks every provider's catalog and credentials, so
 /// it runs off the server's loop: from the start in a process that serves
 /// clients, else once the first client needs them. What discovery finds
 /// before then follows the models read.
@@ -200,10 +200,10 @@ impl Server {
         if !self.model_specs.begin_read() {
             return;
         }
-        let accounts = Arc::clone(&self.params.credentials);
+        let credentials = Arc::clone(&self.params.credentials);
         let events = self.events.clone();
         smol::spawn(async move {
-            let specs = smol::unblock(move || accounts.model_specs()).await;
+            let specs = smol::unblock(move || credentials.model_specs()).await;
             if let Some(events) = events.upgrade() {
                 let _ = events.send(Incoming::ModelsRead(specs));
             }
@@ -506,7 +506,7 @@ mod tests {
         assert!(test.frames.is_empty());
     }
 
-    /// The read is held inside the accounts, so a read on the server's loop
+    /// The read is held inside the credentials, so a read on the server's loop
     /// would hang the test before the other session's answer.
     #[test]
     fn a_held_read_holds_only_what_needs_the_models() {

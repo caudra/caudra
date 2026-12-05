@@ -598,10 +598,10 @@ pub(crate) fn project_dir() -> &'static str {
         .expect("a temporary directory with a UTF-8 path")
 }
 
-/// Accounts that are signed in or out as the test says, never the machine's.
+/// Credentials that are signed in or out as the test says, never the machine's.
 pub(crate) struct TestCredentials {
     signed_in: AtomicBool,
-    /// A model with an account even while signed out, which resolution names
+    /// A model with a credential even while signed out, which resolution names
     /// once set, as a keyless custom provider's listing does.
     found: Mutex<Option<&'static str>>,
     /// Holds the next read of the models until the test lets it go.
@@ -656,7 +656,7 @@ impl AcpCredentials for TestCredentials {
     }
 }
 
-pub(crate) fn test_params(accounts: Arc<TestCredentials>) -> AcpParams {
+pub(crate) fn test_params(credentials: Arc<TestCredentials>) -> AcpParams {
     let resolver: AcpRuntimeResolver = Arc::new(|_| Ok(AcpRuntime::default()));
     AcpParams {
         model: Model::from_spec(SELECTED_SPEC).unwrap(),
@@ -666,7 +666,7 @@ pub(crate) fn test_params(accounts: Arc<TestCredentials>) -> AcpParams {
         permission_mode: None,
         model_policy: Arc::new(ModelPolicy::default()),
         runtime_resolver: resolver,
-        credentials: accounts,
+        credentials,
         stored_tools: Arc::default(),
         start_steps: None,
         start_threads: None,
@@ -748,18 +748,18 @@ pub(crate) struct TestServer {
 
 impl TestServer {
     pub(crate) fn initialized() -> Self {
-        Self::with_accounts(TestCredentials::new(true))
+        Self::with_credentials(TestCredentials::new(true))
     }
 
     /// A server whose every provider lacks credentials.
     pub(crate) fn signed_out() -> Self {
-        Self::with_accounts(TestCredentials::new(false))
+        Self::with_credentials(TestCredentials::new(false))
     }
 
-    fn with_accounts(accounts: Arc<TestCredentials>) -> Self {
+    fn with_credentials(credentials: Arc<TestCredentials>) -> Self {
         let (outbound, frames) = Outbound::channel();
         let (events, inbox) = flume::unbounded();
-        let params = test_params(Arc::clone(&accounts));
+        let params = test_params(Arc::clone(&credentials));
         let connection = Connection {
             outbound: outbound.clone(),
             client: Some(ClientProfile::default()),
@@ -799,7 +799,7 @@ impl TestServer {
             answers: pending_answer(&AnswerBroker::default()),
             sid: SessionId::from(String::new()),
             permissions: permission_manager(),
-            credentials: accounts,
+            credentials,
             inbox,
             _events: events,
         }

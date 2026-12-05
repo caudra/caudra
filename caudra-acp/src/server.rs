@@ -158,7 +158,7 @@ pub(crate) enum Incoming {
     /// The connection stopped taking frames.
     OutputClosed(ConnectionId, io::Error),
     Models(Vec<String>),
-    /// The models the accounts offer, read off the loop.
+    /// The models the credentials offer, read off the loop.
     ModelsRead(Vec<String>),
     /// The favorite models as storage holds them now.
     Favorites(Vec<String>),
@@ -175,7 +175,7 @@ pub(crate) enum Incoming {
         cwd: PathBuf,
     },
     Authenticated(Box<AuthOutcome>),
-    /// A default with an account, resolved after the one named by `replaces`
+    /// A default with a credential, resolved after the one named by `replaces`
     /// turned out to have none.
     DefaultFound {
         replaces: String,
@@ -542,7 +542,7 @@ pub async fn serve(params: AcpParams) -> color_eyre::Result<()> {
     .await
 }
 
-/// Whether the server lists models from the start, reading the accounts'
+/// Whether the server lists models from the start, reading the credentials'
 /// models and listing them over the wire in the background.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Discovery {
@@ -1705,7 +1705,7 @@ impl Server {
     /// Discovery lands in batches after the client built its selector from the
     /// offline list, so every batch that adds something announces the fuller
     /// list, to each session and, once initialized, as the model catalog.
-    /// A listing can also bring the first model with an account, so the
+    /// A listing can also bring the first model with a credential, so the
     /// default is looked at again.
     pub(crate) fn refresh_models(&mut self, batch: Vec<String>) {
         // Merged even with no session yet, since session/new builds its selector from this list.

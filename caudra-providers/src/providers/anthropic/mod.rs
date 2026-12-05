@@ -61,7 +61,7 @@ const EMPTY_USAGE_ERROR: &str =
 const OAUTH_METADATA_TIMEOUT: Duration = Duration::from_secs(10);
 const AUTH_CHANGED_STATUS: u16 = 503;
 const AUTH_CHANGED_MESSAGE: &str = "Anthropic authentication changed while retrying";
-const NO_CREDENTIAL: &str = "this Anthropic account has neither a login nor an API key";
+const NO_CREDENTIAL: &str = "this Anthropic credential has neither a login nor an API key";
 const STATUS_OK: u16 = 200;
 /// `tool_choice` types that make the model call a tool, so it must output.
 const FORCED_TOOL_CHOICES: &[&str] = &["any", "tool"];

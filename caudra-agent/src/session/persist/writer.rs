@@ -67,7 +67,7 @@ const CHECKPOINT_LOCK_HELD: &str = "another process holds the checkpoint";
 const WRITER_UNAVAILABLE: &str = "storage writer unavailable";
 const WRITER_TIMEOUT: &str = "storage writer operation timed out";
 const DECISION_ROW: &str = "decision";
-const ACCOUNT_SWITCH_ROW: &str = "account switch";
+const CREDENTIAL_SWITCH_ROW: &str = "credential switch";
 const WRITER_DRAIN_FAILED: &str = "storage writer stopped with unsaved session operations";
 const USAGE_DRAIN_FAILED: &str = "storage writer stopped with unsaved usage contributions";
 const PERMISSION_QUEUE_CAPACITY: usize = 16;
@@ -346,7 +346,7 @@ impl SessionWriter {
         let engine_decisions: PendingRows<StoredEngineDecision> = Arc::default();
         let writer_engine_decisions = Arc::clone(&engine_decisions);
         let credential_switches: PendingRows<StoredCredentialSwitch> = Arc::default();
-        let writer_account_switches = Arc::clone(&credential_switches);
+        let writer_credential_switches = Arc::clone(&credential_switches);
         let warming: PendingWarming = Arc::default();
         let writer_warming = Arc::clone(&warming);
         let passes: PendingPasses = Arc::default();
@@ -382,7 +382,7 @@ impl SessionWriter {
                     autopilot_writes: writer_autopilot_writes,
                     goal_writes: writer_goal_writes,
                     engine_decisions: writer_engine_decisions,
-                    credential_switches: writer_account_switches,
+                    credential_switches: writer_credential_switches,
                     warming: writer_warming,
                     passes: writer_passes,
                     warm_ledger: None,
@@ -605,14 +605,14 @@ impl SessionWriter {
         self.queue_row(&self.engine_decisions, session_id, decision, DECISION_ROW);
     }
 
-    /// Keeps an account-switch transcript row for `session_id`, on the same
+    /// Keeps a credential-switch transcript row for `session_id`, on the same
     /// terms as [`Self::record_engine_decision`].
     pub fn record_credential_switch(&self, session_id: SessionId, switch: StoredCredentialSwitch) {
         self.queue_row(
             &self.credential_switches,
             session_id,
             switch,
-            ACCOUNT_SWITCH_ROW,
+            CREDENTIAL_SWITCH_ROW,
         );
     }
 
@@ -1454,13 +1454,13 @@ impl Writer {
     }
 
     /// Dropped with a warning on failure, like decisions.
-    fn write_account_switches(&mut self, switches: Vec<QueuedRow<StoredCredentialSwitch>>) {
+    fn write_credential_switches(&mut self, switches: Vec<QueuedRow<StoredCredentialSwitch>>) {
         let Some(database) = self.decisions_database(switches.len()) else {
             return;
         };
         for QueuedRow { session_id, row } in switches {
             if let Err(error) = database.insert_credential_switches(session_id, &[row]) {
-                warn!(%error, %session_id, "account switch row write failed");
+                warn!(%error, %session_id, "credential switch row write failed");
             }
         }
     }
@@ -1524,7 +1524,7 @@ impl Writer {
         self.write_goal_log(&goal_writes);
         drain_written(&self.goal_writes, goal_writes.len());
         self.write_engine_decisions(engine_decisions);
-        self.write_account_switches(credential_switches);
+        self.write_credential_switches(credential_switches);
         self.flush_permissions();
         if let Some(request) = request {
             self.flush_workspace_tabs(request);

@@ -108,7 +108,7 @@ mod tests {
     const DEFINITION: &str = "definition-digest";
     const STATUS_OK: u16 = 200;
     const WAIT: Duration = Duration::from_secs(30);
-    const UNREACHABLE: &str = "no hub in this test lends accounts";
+    const UNREACHABLE: &str = "no hub in this test lends credentials";
 
     /// A hub that lends this node one decision endpoint, keyed, while
     /// `key` holds its lease.

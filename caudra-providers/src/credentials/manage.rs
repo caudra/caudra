@@ -1,4 +1,4 @@
-//! Changes the user makes to a provider's accounts, shared by `caudra auth`,
+//! Changes the user makes to a provider's credentials, shared by `caudra auth`,
 //! `/credentials`, and the hub's `manage/credentials`. Each keeps the stored
 //! credential, its quota readings, the `providers.toml` entry, and the saved
 //! selection in step, then makes every routed provider of the slug re-read
@@ -34,7 +34,7 @@ use crate::AgentError;
 
 const REVISION_SEPARATOR: &[u8] = &[0];
 
-/// One change of a provider's accounts, as the hub's `manage/credentials` asks
+/// One change of a provider's credentials, as the hub's `manage/credentials` asks
 /// for it. Each `None` keeps what is there.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct PoolChange {
@@ -442,7 +442,7 @@ pub fn change_provider_order(
     Ok(credentials_revision(dir, Some(&file))?)
 }
 
-/// Every provider's accounts as a remote editor reads them, at one revision.
+/// Every provider's credentials as a remote editor reads them, at one revision.
 #[derive(Debug, Clone)]
 pub struct EditableCredentials {
     /// Read before the rest, so a change made while they were read leaves

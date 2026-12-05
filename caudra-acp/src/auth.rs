@@ -28,7 +28,7 @@ const AUTH_METHOD_DESCRIPTION: &str =
 const LOGIN_LABEL: &str = "Caudra login";
 const FALLBACK_COMMAND: &str = "caudra";
 
-/// What the server reads of the user's accounts. Injected, so tests never read
+/// What the server reads of the user's credentials. Injected, so tests never read
 /// the credentials of whoever runs them.
 pub trait AcpCredentials: Send + Sync {
     /// `Err` says what to run to sign in to `model`'s provider.
@@ -90,7 +90,7 @@ pub(crate) struct AuthOutcome {
     pub(crate) result: Result<SignedIn, AcpError>,
 }
 
-/// Re-reads every provider's accounts, then resolves the default model again,
+/// Re-reads every provider's credentials, then resolves the default model again,
 /// since a first sign-in can be what makes one resolvable at all.
 fn sign_in(credentials: &dyn AcpCredentials) -> Result<SignedIn, AcpError> {
     invalidate(None);

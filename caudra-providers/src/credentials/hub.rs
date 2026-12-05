@@ -38,7 +38,7 @@ use crate::providers::{custom, dynamic};
 type Refresh = fn(&OAuthTokens) -> Result<OAuthTokens, AgentError>;
 
 const NO_HUB: &str = "no hub lends this server";
-const NOT_LEASABLE: &str = "a hub lends a Copilot account only when its own GitHub sign-in got the token, never one from gh, the environment, or a paste";
+const NOT_LEASABLE: &str = "a hub lends a Copilot credential only when its own GitHub sign-in got the token, never one from gh, the environment, or a paste";
 
 /// How a hub credential signs in, which is all a node learns of it before a
 /// lease.

@@ -34,7 +34,7 @@ const MIN_INTERVAL_SECS: u64 = 1;
 const PROFILE_EMAIL_CLAIM: &str = "/https:~1~1api.openai.com~1profile/email";
 const EMAIL_CLAIM: &str = "/email";
 const PLAN_CLAIM: &str = "/https:~1~1api.openai.com~1auth/chatgpt_plan_type";
-const NO_CREDENTIAL: &str = "this OpenAI account has neither a login nor an API key";
+const NO_CREDENTIAL: &str = "this OpenAI credential has neither a login nor an API key";
 
 #[derive(Deserialize)]
 struct DeviceCodeResponse {

@@ -3702,7 +3702,7 @@ pub enum AgentEvent {
         provider: String,
         model: String,
         purpose: LedgerPurpose,
-        /// The provider account that paid, when the sender knows it.
+        /// The credential that paid, when the sender knows it.
         #[serde(skip_serializing_if = "Option::is_none")]
         account: Option<String>,
     },
@@ -3807,7 +3807,7 @@ pub enum AgentEvent {
         message: String,
         delay_ms: u64,
     },
-    /// The provider account a conversation's request went to, on its first
+    /// The credential a conversation's request went to, on its first
     /// request, whenever it moves, and whenever a response changes what is
     /// left of its quota.
     AccountRouted {
@@ -3815,7 +3815,7 @@ pub enum AgentEvent {
         #[serde(skip_serializing_if = "Option::is_none")]
         switch: Option<CredentialSwitch>,
     },
-    /// The conversation's account ran out and no other took over, so the user
+    /// The conversation's credential ran out and no other took over, so the user
     /// may choose one instead of waiting.
     AccountExhausted(Box<CredentialExhaustion>),
     /// The model or level the user picked while the conversation ran is what
@@ -4286,7 +4286,7 @@ pub struct TurnCompleteEvent {
     /// reporting, so the number is only meaningful next to its payer.
     #[serde(skip)]
     pub billing: Billing,
-    /// The provider account that served the turn, when routing named one.
+    /// The credential that served the turn, when routing named one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub account: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]

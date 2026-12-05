@@ -1742,12 +1742,12 @@ pub(crate) mod tests {
         .expect("a task card reads")
     }
 
-    fn routed_account() -> RoutedCredential {
+    fn routed_credential() -> RoutedCredential {
         serde_json::from_value(json!({
             "provider": PROVIDER, "name": "work", "billing": "subscription", "mode": "auto",
             "tier": "healthy", "pool_size": 2,
         }))
-        .expect("a routed account reads")
+        .expect("a routed credential reads")
     }
 
     fn permission_request() -> PermissionRequest {
@@ -2075,7 +2075,7 @@ pub(crate) mod tests {
                 delay_ms: 2,
             },
             AgentEvent::AccountRouted {
-                account: routed_account(),
+                account: routed_credential(),
                 switch: None,
             },
             AgentEvent::AccountExhausted(Box::new(

@@ -57,8 +57,8 @@ impl ImageWire {
 pub enum ImageCredential {
     /// The subscription credential of a chat provider, such as ChatGPT.
     Subscription { provider: &'static str },
-    /// The API key of a chat provider's account: saved, configured or from
-    /// its environment variable.
+    /// A chat provider's API key: saved, configured or from its environment
+    /// variable.
     ProviderKey { provider: &'static str },
     /// A key only image generation uses: saved for the backend, else `env`.
     OwnKey { env: &'static str },

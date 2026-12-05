@@ -650,16 +650,16 @@ impl From<StreamError> for AgentError {
 
 /// What a failed request leads to once its provider had its say.
 enum Recovery {
-    /// Another account takes the retry at once.
+    /// Another credential takes the retry at once.
     Switched,
     /// Another provider's model takes it, which the agent switches to.
     Rerouted(Box<Reroute>),
-    /// The same account, after the usual wait if the error is retryable.
+    /// The same credential, after the usual wait if the error is retryable.
     Stay,
 }
 
-/// Lets a provider with several accounts move the conversation off one that
-/// refused it. A spent account nothing took over from is reported so the
+/// Lets a provider with several credentials move the conversation off one that
+/// refused it. A spent credential nothing took over from is reported so the
 /// user can choose.
 async fn fail_over(
     provider: &dyn Provider,

@@ -1,6 +1,6 @@
 //! The notices a session's logs drew while it ran, placed among its restored transcript: the
 //! goal log's checks and cleared goals, the autopilot log's engagements and decisions, and the
-//! account switches.
+//! credential switches.
 
 use std::fmt;
 use std::iter;
@@ -25,7 +25,7 @@ use super::goal::{cleared_notice, stored_evaluation_notice};
 const STALE_LOG_ANCHOR_MS: u64 = 60 * 60 * 1000;
 const GOAL_LOG: &str = "goal";
 const AUTOPILOT_LOG: &str = "autopilot";
-const ACCOUNT_SWITCH_LOG: &str = "account switches";
+const CREDENTIAL_SWITCH_LOG: &str = "credential switches";
 
 /// A logged notice and where it goes: after the first `position` transcript items.
 #[derive(Debug, Clone, PartialEq)]
@@ -134,7 +134,7 @@ impl NoticeLogs {
             switches: read_log(
                 database,
                 session_id,
-                ACCOUNT_SWITCH_LOG,
+                CREDENTIAL_SWITCH_LOG,
                 SessionDatabase::load_credential_switches,
             ),
         }
@@ -280,7 +280,7 @@ mod tests {
     const REASON: &str = "the suite still fails";
     const CONDITION: &str = "the tests pass";
     const MESSAGE: &str = "provider unavailable";
-    const SWITCH: &str = "Switched Anthropic account personal → work: you selected work.";
+    const SWITCH: &str = "Switched Anthropic credential personal → work: you selected work.";
     const EARLY_MS: u64 = 1_000;
     const LATE_MS: u64 = 2_000;
 

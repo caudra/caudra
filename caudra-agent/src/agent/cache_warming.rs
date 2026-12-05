@@ -705,9 +705,9 @@ impl Inner {
             model: Arc::clone(request.model),
             fast: request.fast,
             account: routed
-                .map(|account| account.name.clone())
+                .map(|credential| credential.name.clone())
                 .or(request.account),
-            billing: routed.map_or(request.billing, |account| account.billing),
+            billing: routed.map_or(request.billing, |credential| credential.billing),
             prices,
             ttl,
             settled: None,
@@ -1073,7 +1073,7 @@ impl Records {
                 kind = episode.kind.as_str(),
                 mode = %episode.mode,
                 provider = %episode.provider,
-                account = %episode.credential,
+                credential = %episode.credential,
                 model = %episode.model,
                 gap_ms = episode.gap_ms,
                 prompt_tokens = episode.prompt_tokens,
