@@ -26,7 +26,7 @@ const MAX_RECORD_BYTES: usize = 64 * 1024;
 pub(super) const RECORD_EXTENSION: &str = "json";
 pub(super) const LOCK_EXTENSION: &str = "lock";
 /// Beside the provider directories, where no listing takes it for one.
-pub(super) const EDITS_LOCK: &str = "edits.lock";
+const EDITS_LOCK: &str = "edits.lock";
 /// Every edit holds the lock for one file write and one row, so a longer
 /// wait means another process is stuck.
 pub(super) const EDITS_LOCK_WAIT: Duration = Duration::from_secs(2);
@@ -74,7 +74,7 @@ pub(super) fn credentials_root(dir: &StateDir) -> PathBuf {
     dir.persistent_path().join(AUTH_DIR).join(CREDENTIALS_DIR)
 }
 
-fn credential_file(
+pub(super) fn credential_file(
     dir: &StateDir,
     id: &CredentialId,
     extension: &str,
@@ -85,7 +85,7 @@ fn credential_file(
         .join(format!("{}.{extension}", id.name)))
 }
 
-fn record_exists(path: &Path) -> Result<bool, StorageError> {
+pub(super) fn record_exists(path: &Path) -> Result<bool, StorageError> {
     match fs::symlink_metadata(path) {
         Ok(_) => Ok(true),
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),

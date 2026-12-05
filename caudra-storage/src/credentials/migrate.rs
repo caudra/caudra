@@ -14,8 +14,8 @@ use std::time::{Instant, UNIX_EPOCH};
 use tracing::{info, warn};
 
 use super::store::{
-    EDITS_LOCK, EDITS_LOCK_WAIT, LOCK_EXTENSION, RECORD_EXTENSION, credential_exists,
-    credentials_root, lock_credential, write_credential_locked,
+    EDITS_LOCK_WAIT, LOCK_EXTENSION, RECORD_EXTENSION, credential_exists, credential_file,
+    credentials_root, lock_credential, record_exists, write_credential_locked,
 };
 use super::{
     AccountIdentity, CredentialId, CredentialName, DEFAULT_CREDENTIAL, StoredCredential,
@@ -32,32 +32,62 @@ use crate::{
 const MCP_PREFIX: &str = "mcp-";
 /// Where the store lived while credentials were called accounts.
 const ACCOUNTS_DIR: &str = "accounts";
+/// In `auth/`, beside both stores, so a move holds no handle inside the
+/// directory it renames, which Windows refuses.
+const MOVE_LOCK: &str = "credentials-move.lock";
 
 /// Persistent roots this process already migrated.
 static MIGRATED_ROOTS: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
 
+/// What [`migrate_accounts_dir`] did with `auth/accounts/`.
+#[derive(Debug, PartialEq, Eq)]
+enum AccountsMove {
+    Absent,
+    Moved,
+    /// Records left in `auth/accounts/`: those `auth/credentials/` already
+    /// holds under the same name, and any whose name is not a credential's.
+    Kept(Vec<PathBuf>),
+}
+
 /// Runs [`migrate_accounts_dir`], then [`migrate_legacy_auth`], once per
-/// persistent root for the life of the process. A caller that arrives while another migrates waits for it, so
-/// nobody reads credentials from a half-moved layout. A failure is logged rather
-/// than returned: the old files stay where they were and the next process
-/// tries again.
-pub fn ensure_legacy_auth_migrated(dir: &StateDir) {
+/// persistent root for the life of the process. A caller that arrives while
+/// another migrates waits for it, so nobody reads credentials from a
+/// half-moved layout. A failure is logged, the old files stay where they
+/// were, and the next process tries again. When `auth/accounts/` could not
+/// move, the one-per-provider files wait too, and the line returned tells the
+/// user.
+pub fn ensure_legacy_auth_migrated(dir: &StateDir) -> Option<String> {
     let mut migrated_roots = MIGRATED_ROOTS
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
     if !migrated_roots.insert(dir.persistent_path().to_path_buf()) {
-        return;
+        return None;
     }
     let root = dir.persistent_path().display();
+    let (old, new) = (accounts_root(dir), credentials_root(dir));
     match migrate_accounts_dir(dir) {
-        Ok(true) => info!(%root, "moved auth/accounts to auth/credentials"),
-        Ok(false) => {}
-        Err(error) => warn!(
-            %error,
-            %root,
-            "could not move auth/accounts to auth/credentials; sign in again if a provider \
-             reports no credential"
+        Ok(AccountsMove::Absent) => {}
+        Ok(AccountsMove::Moved) => info!(%root, "moved auth/accounts to auth/credentials"),
+        Ok(AccountsMove::Kept(records)) => warn!(
+            old = %old.display(),
+            new = %new.display(),
+            ?records,
+            "left the old credentials that the new directory already holds by name; Caudra \
+             reads only the new directory"
         ),
+        Err(error) => {
+            warn!(
+                %error,
+                old = %old.display(),
+                new = %new.display(),
+                "could not move auth/accounts to auth/credentials"
+            );
+            return Some(format!(
+                "could not move {} to {} ({error}); Caudra tries again on its next start",
+                old.display(),
+                new.display()
+            ));
+        }
     }
     match migrate_legacy_auth(dir) {
         Ok(providers) if providers.is_empty() => {}
@@ -74,40 +104,84 @@ pub fn ensure_legacy_auth_migrated(dir: &StateDir) {
              sign in again if a provider reports no credential"
         ),
     }
+    None
 }
 
-/// Moves `auth/accounts/` to `auth/credentials/` with one rename, holding the
-/// old store's edits lock, which every edit of an older build takes too. Both
-/// directories present means an older build wrote one after the move, so both
-/// stay as they are and a warning names them. Returns whether it moved.
-pub fn migrate_accounts_dir(dir: &StateDir) -> Result<bool, StorageError> {
-    let old = dir.persistent_path().join(AUTH_DIR).join(ACCOUNTS_DIR);
-    if !old.is_dir() {
-        return Ok(false);
+fn accounts_root(dir: &StateDir) -> PathBuf {
+    dir.persistent_path().join(AUTH_DIR).join(ACCOUNTS_DIR)
+}
+
+/// Moves `auth/accounts/` to `auth/credentials/`: one rename while only the
+/// old directory exists, which renames a symlink itself rather than its
+/// target. With both present, each record the new store lacks moves into it,
+/// and the old directory goes once it holds no record.
+fn migrate_accounts_dir(dir: &StateDir) -> Result<AccountsMove, StorageError> {
+    let old = accounts_root(dir);
+    if !record_exists(&old)? {
+        return Ok(AccountsMove::Absent);
     }
-    let locked = lock_until(Instant::now() + EDITS_LOCK_WAIT, || {
-        try_exclusive_lock_in_place(&old.join(EDITS_LOCK), AUTH_FILE_MODE)
-    });
-    let _lock = match locked {
-        Err(StorageError::Io(error)) if error.kind() == ErrorKind::NotFound => return Ok(false),
-        locked => locked?.ok_or(StorageError::CredentialsBusy)?,
-    };
-    if !old.is_dir() {
-        return Ok(false);
+    let lock_path = dir.persistent_path().join(AUTH_DIR).join(MOVE_LOCK);
+    let _lock = lock_until(Instant::now() + EDITS_LOCK_WAIT, || {
+        try_exclusive_lock_in_place(&lock_path, AUTH_FILE_MODE)
+    })?
+    .ok_or(StorageError::CredentialsBusy)?;
+    if !record_exists(&old)? {
+        return Ok(AccountsMove::Absent);
     }
     let new = credentials_root(dir);
-    if new.exists() {
-        warn!(
-            old = %old.display(),
-            new = %new.display(),
-            "both credential directories exist; Caudra reads only the new one and leaves the \
-             old one alone"
-        );
-        return Ok(false);
+    if !record_exists(&new)? {
+        fs::rename(&old, &new)?;
+        sync_parent_dir(&new);
+        return Ok(AccountsMove::Moved);
     }
-    fs::rename(&old, &new)?;
-    sync_parent_dir(&new);
-    Ok(true)
+    let kept = merge_records(dir, &old)?;
+    if !kept.is_empty() {
+        return Ok(AccountsMove::Kept(kept));
+    }
+    fs::remove_dir_all(&old)?;
+    sync_parent_dir(&old);
+    Ok(AccountsMove::Moved)
+}
+
+/// Moves each `<provider>/<name>.json` under `old` that the store lacks into
+/// it, under that credential's lock, and removes the old locks beside it.
+/// Returns the records it left.
+fn merge_records(dir: &StateDir, old: &Path) -> Result<Vec<PathBuf>, StorageError> {
+    let mut kept = Vec::new();
+    for provider in fs::read_dir(old)? {
+        let provider = provider?;
+        let Some(slug) = provider.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if !provider.file_type()?.is_dir() || validate_provider_slug(&slug).is_err() {
+            continue;
+        }
+        for file in fs::read_dir(provider.path())? {
+            let path = file?.path();
+            let extension = path.extension().and_then(OsStr::to_str);
+            let name = path.file_stem().and_then(OsStr::to_str);
+            match (extension, name) {
+                (Some(RECORD_EXTENSION), Some(name)) => {
+                    let Ok(name) = CredentialName::new(name) else {
+                        kept.push(path);
+                        continue;
+                    };
+                    let id = CredentialId::new(&slug, name);
+                    let _credential_lock = lock_credential(dir, &id)?;
+                    if credential_exists(dir, &id)? {
+                        kept.push(path);
+                    } else {
+                        let moved = credential_file(dir, &id, RECORD_EXTENSION)?;
+                        fs::rename(&path, &moved)?;
+                        sync_parent_dir(&moved);
+                    }
+                }
+                (Some(LOCK_EXTENSION), _) => fs::remove_file(&path)?,
+                _ => {}
+            }
+        }
+    }
+    Ok(kept)
 }
 
 /// Moves every provider credential file to `auth/credentials/<provider>/default.json`
@@ -228,7 +302,12 @@ mod tests {
     const NEW_KEPT: &str = "an existing default credential must win over the leftover old file";
     const ONCE: &str = "the process-wide wrapper must migrate a root only once";
     const DIR_MOVED: &str = "auth/accounts must become auth/credentials with what it holds";
-    const BOTH_KEPT: &str = "with both directories present, neither may change";
+    const BOTH_KEPT: &str =
+        "a name both directories hold must keep the new record and leave the old file";
+    const MERGED: &str = "a record only the old directory holds must join the new one";
+    const LINK_MOVED: &str = "a symlinked auth/accounts must move as the link, not its target";
+    const FAILED_KEPT: &str = "a failed move must leave the old store and skip the legacy files";
+    const LINK_TARGET: &str = "elsewhere";
 
     fn state() -> (TempDir, StateDir) {
         let temp = TempDir::new().unwrap();
@@ -259,16 +338,23 @@ mod tests {
         dir.persistent_path().join(AUTH_DIR).join(ACCOUNTS_DIR)
     }
 
-    /// A store as a build from before the rename left it.
-    fn write_accounts_dir(dir: &StateDir) -> StoredCredential {
-        let credential = StoredCredential {
-            secret: StoredSecret::ApiKey(credentials(API_KEY)),
-            identity: AccountIdentity::default(),
-            created_at: MODIFIED_MS,
-        };
-        save_credential(dir, &default_id(ANTHROPIC), &credential).unwrap();
+    /// A store as a build from before the rename left it, holding each
+    /// provider's `default` credential.
+    fn write_accounts_dir(dir: &StateDir, providers: &[&str]) -> StoredCredential {
+        let credential = api_key_credential(API_KEY, MODIFIED_MS);
+        for provider in providers {
+            save_credential(dir, &default_id(provider), &credential).unwrap();
+        }
         fs::rename(credentials_root(dir), accounts_dir(dir)).unwrap();
         credential
+    }
+
+    fn api_key_credential(key: &str, created_at: u64) -> StoredCredential {
+        StoredCredential {
+            secret: StoredSecret::ApiKey(credentials(key)),
+            identity: AccountIdentity::default(),
+            created_at,
+        }
     }
 
     fn default_id(provider: &str) -> CredentialId {
@@ -401,9 +487,13 @@ mod tests {
     #[test]
     fn the_accounts_directory_moves_once() {
         let (_temp, dir) = state();
-        let credential = write_accounts_dir(&dir);
+        let credential = write_accounts_dir(&dir, &[ANTHROPIC]);
 
-        assert!(migrate_accounts_dir(&dir).unwrap(), "{DIR_MOVED}");
+        assert_eq!(
+            migrate_accounts_dir(&dir).unwrap(),
+            AccountsMove::Moved,
+            "{DIR_MOVED}"
+        );
 
         assert!(!accounts_dir(&dir).exists(), "{DIR_MOVED}");
         assert_eq!(
@@ -411,27 +501,122 @@ mod tests {
             Some(credential),
             "{DIR_MOVED}"
         );
-        assert!(!migrate_accounts_dir(&dir).unwrap(), "{IDEMPOTENT}");
+        assert_eq!(
+            migrate_accounts_dir(&dir).unwrap(),
+            AccountsMove::Absent,
+            "{IDEMPOTENT}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_accounts_directory_moves_as_the_link() {
+        let (temp, dir) = state();
+        let credential = write_accounts_dir(&dir, &[ANTHROPIC]);
+        let target = temp.path().join(LINK_TARGET);
+        fs::rename(accounts_dir(&dir), &target).unwrap();
+        std::os::unix::fs::symlink(&target, accounts_dir(&dir)).unwrap();
+
+        assert_eq!(
+            migrate_accounts_dir(&dir).unwrap(),
+            AccountsMove::Moved,
+            "{DIR_MOVED}"
+        );
+
+        assert!(!accounts_dir(&dir).exists(), "{DIR_MOVED}");
+        assert!(
+            fs::symlink_metadata(credentials_root(&dir))
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "{LINK_MOVED}"
+        );
+        assert!(target.join(ANTHROPIC).is_dir(), "{LINK_MOVED}");
+        assert_eq!(
+            load_credential(&dir, &default_id(ANTHROPIC)).unwrap(),
+            Some(credential),
+            "{LINK_MOVED}"
+        );
     }
 
     #[test]
-    fn both_directories_are_left_alone() {
+    fn records_join_an_existing_credentials_directory() {
         let (_temp, dir) = state();
-        write_accounts_dir(&dir);
-        let newer = StoredCredential {
-            secret: StoredSecret::ApiKey(credentials(NEWER_KEY)),
-            identity: AccountIdentity::default(),
-            created_at: MODIFIED_MS + 1,
-        };
+        let moved = write_accounts_dir(&dir, &[ANTHROPIC]);
+        let kept = api_key_credential(NEWER_KEY, MODIFIED_MS + 1);
+        save_credential(&dir, &default_id(OPENAI), &kept).unwrap();
+
+        assert_eq!(
+            migrate_accounts_dir(&dir).unwrap(),
+            AccountsMove::Moved,
+            "{MERGED}"
+        );
+
+        assert!(!accounts_dir(&dir).exists(), "{MERGED}");
+        assert_eq!(
+            load_credential(&dir, &default_id(ANTHROPIC)).unwrap(),
+            Some(moved),
+            "{MERGED}"
+        );
+        assert_eq!(
+            load_credential(&dir, &default_id(OPENAI)).unwrap(),
+            Some(kept),
+            "{MERGED}"
+        );
+        assert_eq!(
+            migrate_accounts_dir(&dir).unwrap(),
+            AccountsMove::Absent,
+            "{IDEMPOTENT}"
+        );
+    }
+
+    #[test]
+    fn a_name_both_directories_hold_keeps_the_new_record_and_the_old_file() {
+        let (_temp, dir) = state();
+        let moved = write_accounts_dir(&dir, &[ANTHROPIC, OPENAI]);
+        let newer = api_key_credential(NEWER_KEY, MODIFIED_MS + 1);
         save_credential(&dir, &default_id(ANTHROPIC), &newer).unwrap();
+        let old_record = accounts_dir(&dir)
+            .join(ANTHROPIC)
+            .join(format!("{DEFAULT_CREDENTIAL}.{RECORD_EXTENSION}"));
+        let kept = AccountsMove::Kept(vec![old_record.clone()]);
 
-        assert!(!migrate_accounts_dir(&dir).unwrap(), "{BOTH_KEPT}");
+        assert_eq!(migrate_accounts_dir(&dir).unwrap(), kept, "{BOTH_KEPT}");
 
-        assert!(accounts_dir(&dir).is_dir(), "{BOTH_KEPT}");
+        assert!(old_record.is_file(), "{BOTH_KEPT}");
+        assert!(
+            !old_record.with_extension(LOCK_EXTENSION).exists(),
+            "{OLD_REMOVED}"
+        );
         assert_eq!(
             load_credential(&dir, &default_id(ANTHROPIC)).unwrap(),
             Some(newer),
             "{BOTH_KEPT}"
+        );
+        assert_eq!(
+            load_credential(&dir, &default_id(OPENAI)).unwrap(),
+            Some(moved),
+            "{MERGED}"
+        );
+        assert_eq!(migrate_accounts_dir(&dir).unwrap(), kept, "{IDEMPOTENT}");
+    }
+
+    #[test]
+    fn a_failed_move_leaves_the_old_store_and_the_legacy_files() {
+        let (_temp, dir) = state();
+        let credential = write_accounts_dir(&dir, &[ANTHROPIC]);
+        fs::write(credentials_root(&dir), NOT_A_CREDENTIAL).unwrap();
+        let legacy = write_legacy(&dir, OPENAI, &json!(credentials(API_KEY)));
+
+        assert!(ensure_legacy_auth_migrated(&dir).is_some(), "{FAILED_KEPT}");
+
+        assert!(legacy.is_file(), "{FAILED_KEPT}");
+        fs::remove_file(credentials_root(&dir)).unwrap();
+        fs::rename(accounts_dir(&dir), credentials_root(&dir)).unwrap();
+        assert_eq!(
+            load_credential(&dir, &default_id(ANTHROPIC)).unwrap(),
+            Some(credential),
+            "{FAILED_KEPT}"
         );
     }
 
@@ -439,7 +624,11 @@ mod tests {
     fn a_missing_accounts_directory_moves_nothing() {
         let (_temp, dir) = state();
 
-        assert!(!migrate_accounts_dir(&dir).unwrap(), "{IDEMPOTENT}");
+        assert_eq!(
+            migrate_accounts_dir(&dir).unwrap(),
+            AccountsMove::Absent,
+            "{IDEMPOTENT}"
+        );
         assert!(!credentials_root(&dir).exists(), "{IDEMPOTENT}");
     }
 }

@@ -649,8 +649,10 @@ pub fn dispatch(
     }
     report_upgrade_notices(&cli);
     redirect_temp_dir();
-    if let Ok(storage) = StateDir::resolve() {
-        ensure_legacy_auth_migrated(&storage);
+    if let Ok(storage) = StateDir::resolve()
+        && let Some(notice) = ensure_legacy_auth_migrated(&storage)
+    {
+        eprintln!("warning: {notice}");
     }
     apply_credential_overrides(&cli.credentials)?;
     match cli.command.take() {
