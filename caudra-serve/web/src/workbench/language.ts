@@ -12,7 +12,7 @@ const INTERPRETERS: Record<string, string> = {
   sh: "Shell", bash: "Shell", zsh: "Shell", ksh: "Shell", dash: "Shell",
   python: "Python",
   node: "JavaScript", deno: "TypeScript", bun: "TypeScript",
-  ruby: "Ruby", perl: "Perl", php: "PHP", lua: "Lua",
+  ruby: "Ruby", perl: "Perl", php: "PHP", lua: "Lua", make: "Makefile",
 }
 const SHEBANG = /^#!\s*(?:\S*\/)?(?:env\s+(?:-\S+\s+)*)?([\w.-]+)/
 const EMACS_MODE = /-\*-\s*(?:.*?\bmode:\s*)?([\w+#-]+)\s*(?:;.*?)?-\*-/
@@ -39,6 +39,7 @@ const PREFERRED_EXTENSIONS: Record<string, string> = { Python: "py", LaTeX: "tex
 /** Languages `@codemirror/language-data` leaves out. */
 const LOCAL_LANGUAGES = [
   LanguageDescription.of({ name: "Astro", extensions: ["astro"], load: () => import("./astro").then(module => module.astro()) }),
+  LanguageDescription.of({ name: "Makefile", alias: ["make", "mk"], filename: /^(?:GNUmakefile|[Mm]akefile)$/, extensions: ["mk", "mak", "make"], load: () => import("./make").then(module => module.make()) }),
   LanguageDescription.of({ name: "Typst", extensions: ["typ"], load: () => import("./typst").then(module => module.typst()) }),
 ]
 
