@@ -3,7 +3,9 @@ use std::future::Future;
 use std::mem;
 #[cfg(debug_assertions)]
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex as StdMutex, Weak};
+#[cfg(debug_assertions)]
+use std::sync::Mutex as StdMutex;
+use std::sync::{Arc, Weak};
 
 #[cfg(debug_assertions)]
 use arc_swap::ArcSwap;

@@ -49,6 +49,7 @@ use caudra_storage::{StateDir, StorageError, now_epoch};
 use event_listener::Event;
 use flume::{Receiver, Sender};
 use run_loop::{spawn_prepared_session, unprompted_plan};
+#[cfg(debug_assertions)]
 use serde_json::Value;
 use tracing::{error, info, warn};
 
