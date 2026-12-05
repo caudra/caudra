@@ -22,6 +22,7 @@ import { createAppStore, StoreContext, type AppStore } from "@/store"
 import { createSendGate } from "@/store/send-gate"
 import type { TextSnapshot } from "@/workbench/model"
 import { VIEW_PIXELS } from "./drawing-render"
+import { PLACE_WRITE_MS } from "./drawing-present"
 import { keptDrawings, SAVE_DELAY_MS } from "./drawing-saver"
 import DrawingViewer, { AGENT_ANSWER_WAIT_MS } from "./drawing-viewer"
 import {
@@ -40,17 +41,22 @@ import {
   NO_SESSION,
   PASTE_REFUSED,
   PAINT_FAILED,
+  LEAVE_PRESENTING,
+  PRESENT,
+  PRESENTER,
   readOnlyText,
   RESTORE_CUTS,
   RETRY,
   selectionName,
   shownAsText,
   STORED_VERSION,
+  stepPosition,
   UNPRICED_SCALE,
   WEB_IMAGE_REFUSED,
 } from "./drawing-words"
 import { unsavedReason } from "./held-edits"
 import { images } from "./image-store"
+import { PLACES_KEY } from "./present/memory"
 import { AGENT_EDITING, CHANGED_ON_DISK, editsKept, KEPT_CHANGED, NOT_ATTACHED, NOT_SAVED, RELOAD, SAVE_AS_COPY, SAVE_COPY, SAVED, STOP, UNSAVED } from "./sheet-words"
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
@@ -1475,4 +1481,141 @@ test("an edit the file refuses keeps Add to chat from adding a drawing the agent
 
   expect(attached()).toEqual([])
   expect(shown()).toMatchObject([{ type: "error", title: `${NOT_ATTACHED}: ${unsavedReason(NAME, new Refused(STALE, PRECONDITION_FAILED))}` }])
+})
+
+const DECK_TEXT = drawing([
+  { id: "d1", type: "frame", name: "1", x: 0, y: 0, width: 100, height: 100 },
+  { id: "d2", type: "frame", name: "2", x: 200, y: 0, width: 100, height: 100 },
+  { ...BOX, id: "later", x: 210, y: 10, width: 20, height: 20, frameId: "d2", customData: { slide: { step: 1 } } },
+])
+const presentCaption = () => document.querySelector('[data-testid="slide-caption"]')?.textContent
+const presentStep = () => document.querySelector('[data-testid="slide-step"]')?.textContent ?? null
+
+async function pressKey(key: string) {
+  await act(async () => {
+    document.body.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true }))
+  })
+}
+
+/** Lets the place Present settles at reach the address and the page's memory. */
+async function presentSettled(move: () => Promise<void>) {
+  jest.useFakeTimers()
+  await move()
+  await act(async () => jest.advanceTimersByTime(PLACE_WRITE_MS))
+  jest.useRealTimers()
+}
+
+test("a Files tab's address that presents its drawing opens Present at the slide and step it names, follows Present's moves, and leaving drops it", async () => {
+  router = appRouter(createMemoryHistory({ initialEntries: [`/sessions/${SESSION}?panel=files&file=${NAME}&present=1&slide=2&step=1`] }))
+  await router.load()
+  const root = createRoot(document.body.appendChild(document.createElement("div")))
+  mounted.push(root)
+  act(() => root.render(inApp(<DrawingViewer item={FILE_ITEM} snapshot={snapshot(DECK_TEXT)} editable={false} tab="tab" />)))
+  await settled(() => presentCaption() !== undefined)
+  expect([presentCaption(), presentStep()]).toEqual(["2 / 2 2", stepPosition(1, 1)])
+
+  await presentSettled(() => pressKey("ArrowLeft"))
+  await settled(() => router.state.location.search.step === 0)
+  expect(router.state.location.search).toMatchObject({ panel: "files", file: NAME, present: 1, slide: 2, step: 0 })
+
+  await act(async () => document.querySelector<HTMLButtonElement>(`button[aria-label="${LEAVE_PRESENTING}"]`)!.click())
+  await settled(() => router.state.location.search.present === undefined)
+  expect([presentCaption(), router.state.location.search.file]).toEqual([undefined, undefined])
+})
+
+test("going back through the page's history moves the open Present to the place each entry names, and an entry that does not present closes it", async () => {
+  const at = (slide: number) => `/sessions/${SESSION}?panel=files&file=${NAME}&present=1&slide=${slide}`
+  router = appRouter(createMemoryHistory({ initialEntries: [`/sessions/${SESSION}?panel=files`, at(1), at(2)], initialIndex: 2 }))
+  await router.load()
+  const root = createRoot(document.body.appendChild(document.createElement("div")))
+  mounted.push(root)
+  act(() => root.render(inApp(<DrawingViewer item={FILE_ITEM} snapshot={snapshot(DECK_TEXT)} editable={false} tab="tab" />)))
+  await settled(() => presentCaption() !== undefined)
+  expect(presentCaption()).toBe("2 / 2 2")
+  const back = () =>
+    act(async () => {
+      router.history.back()
+      await router.load()
+    })
+  await back()
+  await settled(() => presentCaption() === "1 / 2 1")
+  await back()
+  await settled(() => presentCaption() === undefined)
+})
+
+test("a move not yet in the address stays out of the entry going back or forward reaches, even one naming the same slide, which Present shows", async () => {
+  const first = `/sessions/${SESSION}?panel=files&file=${NAME}&present=1&slide=1`
+  router = appRouter(createMemoryHistory({ initialEntries: [first, first], initialIndex: 1 }))
+  await router.load()
+  const root = createRoot(document.body.appendChild(document.createElement("div")))
+  mounted.push(root)
+  act(() => root.render(inApp(<DrawingViewer item={FILE_ITEM} snapshot={snapshot(DECK_TEXT)} editable={false} tab="tab" />)))
+  await settled(() => presentCaption() !== undefined)
+  for (const travel of [() => router.history.back(), () => router.history.forward()]) {
+    await presentSettled(async () => {
+      await pressKey("ArrowDown")
+      expect(presentCaption()).toBe("2 / 2 2")
+      await act(async () => {
+        travel()
+        await router.load()
+      })
+    })
+    expect([presentCaption(), router.state.location.search.slide]).toEqual(["1 / 2 1", 1])
+  }
+})
+
+test("an address that moves away and back before Present settles takes Present back to where it started", async () => {
+  const at = (slide: number) => `/sessions/${SESSION}?panel=files&file=${NAME}&present=1&slide=${slide}&step=0`
+  router = appRouter(createMemoryHistory({ initialEntries: [at(1)] }))
+  await router.load()
+  const root = createRoot(document.body.appendChild(document.createElement("div")))
+  mounted.push(root)
+  act(() => root.render(inApp(<DrawingViewer item={FILE_ITEM} snapshot={snapshot(DECK_TEXT)} editable={false} tab="tab" />)))
+  await settled(() => presentCaption() !== undefined)
+  const address = (slide: number) =>
+    act(async () => {
+      router.history.replace(at(slide))
+      await router.load()
+    })
+  await presentSettled(async () => {
+    await address(2)
+    expect(presentCaption()).toBe("2 / 2 2")
+    await address(1)
+  })
+  expect([presentCaption(), router.state.location.search.slide]).toEqual(["1 / 2 1", 1])
+})
+
+test("Present in a Files tab of another worktree than the address's writes no place into the address and offers no presenter view", async () => {
+  const placeIn = (worktree: string) => store.setState({ projectTree: [{ id: "app", root: PROJECT, name: "app", worktrees: [{ id: worktree, root: PROJECT, branch: "main", main: true, sessions: [] }], sessions: [] }] })
+  act(() => {
+    placeIn("w2")
+    store.setState({ sessions: { [SESSION]: emptySession(SESSION, PROJECT) } })
+  })
+  router = appRouter(createMemoryHistory({ initialEntries: [`/sessions/${SESSION}?panel=files`] }))
+  await router.load()
+  const root = createRoot(document.body.appendChild(document.createElement("div")))
+  mounted.push(root)
+  act(() => root.render(inApp(<DrawingViewer item={FILE_ITEM} snapshot={snapshot(DECK_TEXT)} editable={false} tab="tab" />)))
+  await settled(() => buttons().includes(PRESENT))
+  await act(async () => button(PRESENT).click())
+  await settled(() => presentCaption() !== undefined)
+  await presentSettled(() => pressKey("ArrowDown"))
+  expect([presentCaption(), router.state.location.search.file, router.state.location.search.present, buttons().includes(PRESENTER)]).toEqual(["2 / 2 2", undefined, undefined, false])
+  act(() => placeIn("w1"))
+  expect(buttons().includes(PRESENTER), "in the address's worktree").toBe(true)
+})
+
+test("Present opens a drawing at the slide it last left", async () => {
+  localStorage.removeItem(PLACES_KEY)
+  mount(FILE_ITEM, snapshot(DECK_TEXT), false)
+  await act(async () => button(PRESENT).click())
+  await settled(() => presentCaption() !== undefined)
+  await pressKey("End")
+  await pressKey("Escape")
+  expect(presentCaption()).toBeUndefined()
+
+  await act(async () => button(PRESENT).click())
+  await settled(() => presentCaption() !== undefined)
+  expect([presentCaption(), presentStep()]).toEqual(["2 / 2 2", stepPosition(0, 1)])
+  localStorage.removeItem(PLACES_KEY)
 })

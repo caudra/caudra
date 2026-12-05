@@ -1061,6 +1061,7 @@ enabled = false
 | `automation_dev` | boolean | `true` | Offer the builtin caudra-automation-dev skill for writing automations. Needs `experimental.automations`. |
 | `docs` | boolean | `true` | Offer the builtin caudra-docs skill: this build's user documentation, loaded one page or section at a time. |
 | `typst` | boolean | `true` | Offer the builtin typst skill: Typst syntax, fixes for common errors, and templates for reports, letters, invoices, CVs, slides, papers and math. |
+| `slide_decks` | boolean | `true` | Offer the builtin slide-decks skill: slide decks as Excalidraw drawings, with layouts, speaker notes, steps, checks and exports. |
 | `pstack` | boolean | `false` | Offer the bundled pstack: its skills as the `pstack` skill, the `/pstack:` commands, the `pstack-poteto-agent` and `pstack-comment-sicko` task profiles, and its scripts as `pstack` calls in `code`. |
 | `mattpocock` | boolean | `false` | Offer Matt Pocock's bundled skills (grilling, TDD, diagnosing bugs, code review, specs, tickets): the `mattpocock` skill and the `/mattpocock:` commands. |
 | `emil` | boolean | `false` | Offer Emil Kowalski's bundled design-engineering skills (animation, motion review, UI stress tests, prototypes, mobile polish, Swift): the `emil` skill and the `/emil:` commands. |
@@ -1112,7 +1113,7 @@ Each TOML config file starts with a top-level `version`, the version of its form
 | `caudra.toml` | 11 | Read as version 1 | Caudra stops with an error |
 | `permissions.toml` | 3 | Read as version 1 | Fails closed. Tool calls are denied until the file is fixed |
 | `mcp.toml` | 2 | Read as version 1 | Servers from that file do not start, and Caudra shows the error |
-| `providers.toml` | 2 | Read as version 1 | Caudra stops with an error |
+| `providers.toml` | 3 | Read as version 1 | Caudra stops with an error |
 | `plugin.toml` | 1 | Read as version 1 | Every permission of that plugin is denied |
 
 When a release changes a format, it raises the version and Caudra upgrades older files as it reads them. A renamed key or tool name gets its new name, and a removed key is commented out rather than deleted. If an old key and its new name are both set, or the upgraded file would not load, Caudra leaves the file unchanged and shows the error.

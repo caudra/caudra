@@ -9,12 +9,14 @@ use std::ops::Range;
 use caudra_diff::wire::content_hash;
 use caudra_diff::{DiffHunk, DiffLine};
 use gix::Repository;
-use gix::index::entry::{Mode, Stage, Stat};
+use gix::index::entry::{Mode, Stat};
 use serde::Deserialize;
 
-use super::{Repo, ScmError, bounded_blob, file_mode, is_conflicted, read_error};
-use crate::fs::confined::{self, Root};
+use super::{Basis, Repo, ScmError, file_mode, set_entry};
+use crate::fs::confined::{self, MAX_FILE_BYTES, Root};
 use crate::fs::read::SaveError;
+use crate::fs::swap::{Replacement, Swap};
+use crate::scm::engine::EntryAt;
 
 const NEWLINE: char = '\n';
 const CARRIAGE_RETURN: char = '\r';
@@ -105,6 +107,14 @@ impl From<confined::Error> for HunkError {
     }
 }
 
+/// [`HunkError::Stale`] for a write refused because what it was prepared from changed.
+fn stale_when_changed(error: ScmError) -> HunkError {
+    match error {
+        ScmError::Changed(_) => HunkError::Stale,
+        error => error.into(),
+    }
+}
+
 /// One side of a diff: its bytes, empty where it has no file, and the mode of
 /// the file where it has one.
 #[derive(Default)]
@@ -187,18 +197,24 @@ impl Repo {
     /// still hash to what `edit` names.
     pub fn apply_hunk(&self, root: &Root, edit: &HunkEdit) -> Result<(), HunkError> {
         let repo = self.open()?;
-        if is_conflicted(&repo, edit.path.as_str().into())? {
+        let before = edit.from.as_deref().unwrap_or(&edit.path);
+        let basis = self.basis(&repo, &[&edit.path, before])?;
+        if basis.conflicted(&edit.path) {
             return Err(HunkError::Conflicted);
         }
-        let before = edit.from.as_deref().unwrap_or(&edit.path);
-        let (old, new) = match edit.action {
+        let (old, new, present) = match edit.action {
             HunkAction::Stage | HunkAction::Revert => {
-                (index_side(&repo, before)?, working_side(root, &edit.path)?)
+                let [old] = self.hunk_sides(&basis, [(EntryAt::Index, before)])?;
+                let present = root.present(&edit.path)?;
+                (old, working_side(root, &edit.path)?, Some(present))
             }
-            HunkAction::Unstage => (
-                self.head_side(&repo, before)?,
-                index_side(&repo, &edit.path)?,
-            ),
+            HunkAction::Unstage => {
+                let [old, new] = self.hunk_sides(
+                    &basis,
+                    [(EntryAt::Head, before), (EntryAt::Index, &edit.path)],
+                )?;
+                (old, new, None)
+            }
         };
         if content_hash(&old.bytes) != edit.old_hash || content_hash(&new.bytes) != edit.new_hash {
             return Err(HunkError::Stale);
@@ -210,25 +226,36 @@ impl Repo {
         match edit.action {
             HunkAction::Stage => {
                 let staged = splice(old_text, &edit.before, new_text, &edit.after)?;
-                self.stage_spliced(&repo, &edit.path, staged, &old, &new)
+                self.stage_spliced(&repo, &basis, &edit.path, staged, &old, &new)
             }
             HunkAction::Unstage => {
                 let unstaged = splice(new_text, &edit.after, old_text, &edit.before)?;
-                self.stage_spliced(&repo, &edit.path, unstaged, &new, &old)
+                self.stage_spliced(&repo, &basis, &edit.path, unstaged, &new, &old)
             }
             HunkAction::Revert => {
                 let reverted = splice(new_text, &edit.after, old_text, &edit.before)?;
-                revert(root, &edit.path, &reverted, &old, &new)
+                let _locked = self
+                    .lock_index(&repo, Some(&basis))
+                    .map_err(stale_when_changed)?;
+                root.swap(vec![Swap {
+                    relative: edit.path.clone(),
+                    expected: present.ok_or(HunkError::Missing)?,
+                    replacement: reverted_file(&reverted, &old, &new),
+                }])?
+                .keep();
+                Ok(())
             }
         }
     }
 
     /// Points the index entry at `relative` at `spliced`, keeping the mode of
     /// the `index` side it replaces, or drops it when `spliced` is empty and
-    /// the `source` it was taken from has no file.
+    /// the `source` it was taken from has no file. Written only while `basis`
+    /// still stands.
     fn stage_spliced(
         &self,
         repo: &Repository,
+        basis: &Basis,
         relative: &str,
         spliced: String,
         index: &Side,
@@ -245,29 +272,32 @@ impl Repo {
             }
             _ => None,
         };
-        Ok(self.update_index(repo, relative, entry)?)
+        let mut locked = self
+            .lock_index(repo, Some(basis))
+            .map_err(stale_when_changed)?;
+        set_entry(&mut locked.index, relative, entry);
+        Ok(locked.write()?)
     }
 
-    fn head_side(&self, repo: &Repository, relative: &str) -> Result<Side, ScmError> {
-        let Some((id, mode)) = self.head_entry(repo, relative)? else {
-            return Ok(Side::default());
-        };
-        Ok(Side {
-            bytes: bounded_blob(repo, id)?,
-            mode: Some(mode),
-        })
+    /// The sides `asks` names, read in the git engine.
+    fn hunk_sides<const N: usize>(
+        &self,
+        basis: &Basis,
+        asks: [(EntryAt, &str); N],
+    ) -> Result<[Side; N], ScmError> {
+        let mut entries = self
+            .entries(basis, &asks, Some(MAX_FILE_BYTES))?
+            .into_iter();
+        Ok(asks.map(|_| {
+            entries
+                .next()
+                .flatten()
+                .map_or_else(Side::default, |entry| Side {
+                    bytes: entry.bytes.unwrap_or_default(),
+                    mode: Some(entry.mode),
+                })
+        }))
     }
-}
-
-fn index_side(repo: &Repository, relative: &str) -> Result<Side, ScmError> {
-    let index = repo.index_or_empty().map_err(read_error)?;
-    let Some(entry) = index.entry_by_path_and_stage(relative.into(), Stage::Unconflicted) else {
-        return Ok(Side::default());
-    };
-    Ok(Side {
-        bytes: bounded_blob(repo, entry.id)?,
-        mode: Some(entry.mode),
-    })
 }
 
 fn working_side(root: &Root, relative: &str) -> Result<Side, HunkError> {
@@ -286,24 +316,17 @@ fn working_side(root: &Root, relative: &str) -> Result<Side, HunkError> {
     })
 }
 
-/// Puts `reverted` on disk at `relative`, through the editor's save while
-/// `working` is still what is there, or removes the file when `reverted` is
-/// empty and `index` has no file.
-fn revert(
-    root: &Root,
-    relative: &str,
-    reverted: &str,
-    index: &Side,
-    working: &Side,
-) -> Result<(), HunkError> {
+/// What takes the place of the `working` file once a hunk is reverted: `reverted`, executable
+/// as the file there is or else as `index` is, or no file when `reverted` is empty and `index`
+/// has no file.
+fn reverted_file<'a>(reverted: &'a str, index: &Side, working: &Side) -> Replacement<'a> {
     if reverted.is_empty() && index.mode.is_none() {
-        return Ok(root.delete(relative)?);
+        return Replacement::Missing;
     }
-    if working.mode.is_some() {
-        return Ok(root.write(relative, reverted, working.text()?)?);
+    Replacement::File {
+        contents: Box::new(reverted.as_bytes()),
+        executable: working.mode.or(index.mode) == Some(Mode::FILE_EXECUTABLE),
     }
-    root.restore(relative, reverted.as_bytes())?;
-    Ok(root.executable(relative, index.mode == Some(Mode::FILE_EXECUTABLE))?)
 }
 
 /// `target` with its lines in `replaced` swapped for `source`'s lines in
@@ -348,6 +371,8 @@ fn line_ending(text: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use std::fs;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
     use std::process::Command;
 
@@ -356,8 +381,12 @@ mod tests {
     use test_case::test_case;
 
     use super::{HunkAction, HunkEdit, HunkError, LineRange, splice};
+    #[cfg(unix)]
+    use crate::fs::confined::Error;
     use crate::fs::confined::Root;
-    use crate::scm::repo::Repo;
+    #[cfg(unix)]
+    use crate::fs::read::SaveError;
+    use crate::scm::repo::{MEANWHILE, Repo};
 
     const FILE: &str = "file.txt";
     const MOVED: &str = "moved.txt";
@@ -378,6 +407,14 @@ mod tests {
     const MOVED_WRONG: &str = "the hunk did not land byte for byte";
     const NOT_ROUND_TRIP: &str = "moving every hunk must equal moving the whole file";
     const NOT_STALE: &str = "a hunk of a diff that changed must be refused as stale";
+    const OVERWRITTEN: &str = "a refused hunk must leave the index as the other write left it";
+    const FILE_OVERWRITTEN: &str = "a refused hunk must leave the file as the other write left it";
+    #[cfg(unix)]
+    const NOT_EXECUTABLE: &str = "a reverted hunk must keep the file executable";
+    #[cfg(unix)]
+    const EXECUTABLE_MODE: u32 = 0o755;
+    const CONFLICT_STAGES: [Option<&str>; 3] =
+        [Some(TWELVE), Some(FIRST_CHANGE), Some(LAST_CHANGE)];
     const NOT_REFUSED: &str = "a hunk outside its file must be refused";
     const HUNKS_LEFT: &str = "the diff kept producing hunks";
     const MAX_HUNKS: usize = 100;
@@ -585,6 +622,140 @@ mod tests {
             HunkAction::Revert => fixture.working(FILE),
         };
         assert_eq!(str::from_utf8(&moved).unwrap(), expected, "{MOVED_WRONG}");
+    }
+
+    #[test_case(HunkAction::Stage, TWELVE ; "stage")]
+    #[test_case(HunkAction::Unstage, TWO_CHANGES ; "unstage")]
+    #[test_case(HunkAction::Revert, TWELVE ; "revert")]
+    fn a_hunk_refuses_an_index_another_write_staged_meanwhile(action: HunkAction, staged: &str) {
+        let fixture = Fixture::new(TWELVE, staged, TWO_CHANGES);
+        let edit = fixture.edit(action, FILE, None, 0).unwrap();
+        let dir = fixture.tmp.path().to_owned();
+        MEANWHILE.set(Some(Box::new(move || {
+            fs::write(dir.join(FILE), ADDED_LINE).unwrap();
+            git(&dir, &["add", FILE]);
+        })));
+
+        let refused = fixture.repo.apply_hunk(&fixture.root, &edit);
+
+        assert!(matches!(refused, Err(HunkError::Stale)), "{NOT_STALE}");
+        assert_eq!(fixture.index(FILE), ADDED_LINE.as_bytes(), "{OVERWRITTEN}");
+        assert_eq!(
+            fixture.working(FILE),
+            ADDED_LINE.as_bytes(),
+            "{FILE_OVERWRITTEN}"
+        );
+    }
+
+    #[test]
+    fn reverting_a_hunk_refuses_a_file_saved_meanwhile_and_keeps_it() {
+        let fixture = Fixture::new(TWELVE, TWELVE, TWO_CHANGES);
+        let edit = fixture.edit(HunkAction::Revert, FILE, None, 0).unwrap();
+        let dir = fixture.tmp.path().to_owned();
+        MEANWHILE.set(Some(Box::new(move || {
+            fs::write(dir.join(FILE), ADDED_LINE).unwrap();
+        })));
+
+        let refused = fixture.repo.apply_hunk(&fixture.root, &edit);
+
+        assert!(matches!(refused, Err(HunkError::Stale)), "{NOT_STALE}");
+        assert_eq!(
+            fixture.working(FILE),
+            ADDED_LINE.as_bytes(),
+            "{FILE_OVERWRITTEN}"
+        );
+    }
+
+    #[test]
+    fn a_hunk_refuses_a_path_conflicted_meanwhile_and_keeps_its_stages() {
+        let fixture = Fixture::new(TWELVE, TWELVE, TWO_CHANGES);
+        let edit = fixture.edit(HunkAction::Stage, FILE, None, 0).unwrap();
+        let repo = fixture.repo.clone();
+        MEANWHILE.set(Some(Box::new(move || {
+            repo.record_conflict(FILE, CONFLICT_STAGES).unwrap();
+        })));
+
+        let refused = fixture.repo.apply_hunk(&fixture.root, &edit);
+
+        assert!(matches!(refused, Err(HunkError::Stale)), "{NOT_STALE}");
+        let conflict = fixture.repo.conflict_sides(FILE).unwrap().unwrap();
+        assert_eq!(
+            [conflict.base, conflict.current, conflict.incoming],
+            CONFLICT_STAGES.map(|stage| stage.map(str::to_owned)),
+            "{OVERWRITTEN}"
+        );
+    }
+
+    #[test]
+    fn unstaging_a_hunk_refuses_a_head_that_moved_meanwhile() {
+        let fixture = Fixture::new(TWELVE, TWO_CHANGES, TWO_CHANGES);
+        let edit = fixture.edit(HunkAction::Unstage, FILE, None, 0).unwrap();
+        let dir = fixture.tmp.path().to_owned();
+        MEANWHILE.set(Some(Box::new(move || {
+            git(&dir, &["commit", "-q", "-m", "moved"]);
+        })));
+
+        let refused = fixture.repo.apply_hunk(&fixture.root, &edit);
+
+        assert!(matches!(refused, Err(HunkError::Stale)), "{NOT_STALE}");
+        assert_eq!(fixture.index(FILE), TWO_CHANGES.as_bytes(), "{OVERWRITTEN}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reverting_a_hunk_over_a_file_another_program_holds_is_busy_and_keeps_it() {
+        let fixture = Fixture::new(TWELVE, TWELVE, TWO_CHANGES);
+        let edit = fixture.edit(HunkAction::Revert, FILE, None, 0).unwrap();
+        let held = fs::File::open(fixture.tmp.path().join(FILE)).unwrap();
+        held.lock().unwrap();
+
+        let refused = fixture.repo.apply_hunk(&fixture.root, &edit);
+
+        assert!(
+            matches!(
+                refused,
+                Err(HunkError::File(Error::Save(SaveError::Busy(_))))
+            ),
+            "{refused:?}"
+        );
+        assert_eq!(
+            fixture.working(FILE),
+            TWO_CHANGES.as_bytes(),
+            "{FILE_OVERWRITTEN}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reverting_a_hunk_keeps_the_file_executable() {
+        let fixture = Fixture::committed(FILE, TWELVE);
+        let path = fixture.tmp.path().join(FILE);
+        fs::set_permissions(&path, fs::Permissions::from_mode(EXECUTABLE_MODE)).unwrap();
+        git(fixture.tmp.path(), &["add", FILE]);
+        fixture.write(FILE, TWO_CHANGES);
+
+        fixture.apply(HunkAction::Revert, FILE, None, 0);
+
+        assert_eq!(
+            fixture.working(FILE),
+            LAST_CHANGE.as_bytes(),
+            "{MOVED_WRONG}"
+        );
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & EXECUTABLE_MODE,
+            EXECUTABLE_MODE,
+            "{NOT_EXECUTABLE}"
+        );
+    }
+
+    #[test]
+    fn reverting_the_only_hunk_of_an_untracked_file_removes_it() {
+        let fixture = Fixture::committed(MOVED, TWELVE);
+        fixture.write(FILE, TERMINATED);
+
+        fixture.apply(HunkAction::Revert, FILE, None, 0);
+
+        assert!(!fixture.tmp.path().join(FILE).exists(), "{MOVED_WRONG}");
     }
 
     #[test]

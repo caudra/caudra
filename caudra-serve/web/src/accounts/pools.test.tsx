@@ -3,7 +3,8 @@ import { act } from "react"
 
 import { providerAccountsPath, switchingPath, type Account, type Accounts } from "@/accounts/api"
 import { PROVIDER } from "@/accounts/fixture"
-import { ACCOUNTS_SAVED, ACCOUNTS_SAVED_RESTART, AUTO, HUB_ORDER, lockedText, nextUpText, partlySavedText, STALE_ACCOUNTS, STRATEGY_LABELS } from "@/accounts/pool"
+import { ACCOUNTS_SAVED, ACCOUNTS_SAVED_RESTART, AUTO, HUB_ORDER, LEND_ONLY_ORDER, lockedText, nextUpText, partlySavedText, STALE_ACCOUNTS, STRATEGY_LABELS } from "@/accounts/pool"
+import { LEND_ONLY } from "@/accounts/usage"
 import { SELF_NODE } from "@/lib/node"
 import { AccountPools } from "#web/accounts/pools"
 import { dropped, pickedUp, REORDER_HELP } from "#web/accounts/reorder-list"
@@ -91,6 +92,15 @@ test("a card says which account comes next, how Auto chooses, and marks both thr
   expect(container.querySelectorAll('[data-testid="quota-tick"]')).toHaveLength(6)
   expect(byTestId(container, "fixed-account")?.textContent).toContain(HUB_ORDER.drain)
   expect(byTestId(container, "accounts-save-bar")).toBeNull()
+})
+
+test("a lend-only account keeps its place in the order, greyed with the reason Auto skips it", async () => {
+  const { container } = await pools(listed({ accounts: [account(WORK), account(HOME, { lend_only: true })] }))
+  const rows = [...container.querySelectorAll<HTMLElement>('[data-testid="pool-account"]')]
+
+  expect(rows.map((row) => row.querySelector('[data-testid="pool-lend-only"]')?.textContent ?? null)).toEqual([null, LEND_ONLY])
+  expect(rows[1]?.textContent).toContain(LEND_ONLY_ORDER)
+  expect(rows[0]?.textContent).not.toContain(LEND_ONLY_ORDER)
 })
 
 test("a new strategy is saved against the revision the page read, and the list is read again", async () => {

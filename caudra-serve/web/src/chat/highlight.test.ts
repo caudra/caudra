@@ -187,6 +187,13 @@ describe("CUDA", () => {
   })
 })
 
+test("mk code fences use Makefile colors", async () => {
+  const source = "all: $(OBJECTS)"
+  const tokens = await highlight(source, "mk")
+  expect(tokens[0]!.length).toBeGreaterThan(1)
+  expect(tokens).toEqual(await highlight(source, "make"))
+})
+
 describe("Typst", () => {
   beforeAll(() => compile("typst", TYPST_SOURCE), GRAMMAR_COMPILE_TIMEOUT_MS)
 

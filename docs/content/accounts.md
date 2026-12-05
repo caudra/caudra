@@ -150,6 +150,12 @@ A node linked to a [`caudra serve` hub](/docs/serve/#hub-accounts) that manages 
 
 The node keeps no credential of a borrowed account on disk. It asks the hub over the link, holds what the hub lends in memory, and asks again over the next link after one ends. Only the hub renews a subscription, so its refresh token never leaves the hub. While the hub is unreachable, `/accounts` and `caudra auth status` show the account as `hub unreachable`, and Auto uses the node's own accounts.
 
+### Lend only
+
+A hub can keep an account for its nodes alone. On the hub's **Accounts** page, open **Manage nodes…** on the account and clear **This hub**, or set `lend_only = true` on the account's entry in the hub's `providers.toml`. The hub still stores the account, renews its token, reads its quota, and lends it to the nodes it is assigned to. Its own sessions never use it: Auto skips it, **Next new session** never names it, image generation and model discovery pass it over, and a conversation that uses it moves to another account with its next request. The hub refuses to pin a lend only account, and refuses to make the pinned account lend only until you choose another selection. When every account of a provider is lend only, the hub's sessions on that provider stop with an error that says so.
+
+Only an account that `caudra auth login` saved can be lend only. `/accounts` and `caudra auth status` mark it `lend only`, but neither can change it.
+
 ## In the TUI
 
 `/accounts` or `Ctrl+X i` lists the accounts of every provider you signed in to, the current model's provider first, with the quota left in each window, such as the 5-hour and weekly windows of a subscription, and when each one resets. Opening it asks every subscription whose reading is more than a minute old for a new one, and the list updates when they answer.
@@ -200,7 +206,7 @@ A machine's **Accounts** tab under **Nodes** in [`caudra serve`](/docs/serve/#no
 - **Selection** chooses **Auto**, or **Pinned** and the account to pin. A pin can name an account that is signed in, or a hub's account while its hub lends it.
 - **How Auto chooses** sets the strategy. **Use the quota that resets soonest first** is `drain`, **Keep to my order** is `ordered`, and **Spread use evenly** is `paced`.
 - **When a conversation moves** sets `prefer_below` and `switch_below` in percent left, with the two handles of the slider or the two fields. Each quota bar marks both, and the marks move as you change them.
-- **Order** moves an account when you drag its handle. From the keyboard, focus the handle, press `Space`, move the account with the arrow keys, and press `Space` again. `Esc` puts it back. Accounts from a hub and keys with no `providers.toml` entry stay below the others, as the TUI lists them.
+- **Order** moves an account when you drag its handle. From the keyboard, focus the handle, press `Space`, move the account with the arrow keys, and press `Space` again. `Esc` puts it back. Accounts from a hub and keys with no `providers.toml` entry stay below the others, as the TUI lists them. A [lend only](#lend-only) account keeps its place, greyed, with a note that Auto skips it.
 - A switch on each saved API key sets its `fallback`.
 
 **Next new session** names the account Auto gives a new session now, and says when that account is out of quota and the session waits for its reset. It ignores limits that apply to one model only. With two or more providers, **Across providers** sets the [order across providers](#across-providers). A bar at the bottom of the page counts the unsaved changes and saves them together, and nothing can be edited while it saves. When the accounts changed elsewhere since the page read them, it saves nothing more, names the providers it already saved, and offers **Reload**. When the server runs with `--account` or `CAUDRA_ACCOUNT`, the card shows the account that process uses and the saved selection, which every other Caudra process on the node uses. The saved selection reaches the server once it runs without them. A new order across providers applies to new sessions, and a running session keeps the one it started with. Every other change applies at once.

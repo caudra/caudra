@@ -1,5 +1,6 @@
-import { readingAge } from "@/accounts/usage"
+import { LEND_ONLY, readingAge } from "@/accounts/usage"
 import type { HubAccountKind, HubReading, HubResource, Login, LoginChoice, LoginMethod, NodeOutcome, QuotaReading } from "@/hub-accounts/api"
+import { nodeRefusedMcp, unlendableText } from "@/mcp-servers/text"
 import type { ModelClass } from "@/models/api"
 
 const MS_PER_SECOND = 1000
@@ -33,6 +34,12 @@ export const HUB_READING_STATES: Record<Exclude<HubReading["state"], "read" | "f
 }
 export const READING_NOW = "Reading…"
 export const NEVER_LENT = "Not lendable"
+/** What This hub's row in Manage nodes says of an account. */
+export const HUB_ACCOUNT_WORDS = {
+  review: { on: "Use on this hub", off: LEND_ONLY },
+  result: { on: "Used on this hub", off: LEND_ONLY },
+} as const
+export const hubOwnAccountsFailed = (reason: string) => `Could not read which of its accounts this hub uses, so Manage nodes may show This hub out of date: ${reason}`
 export const NEVER_LENT_DETAIL = "This server lends a Copilot account only when its own GitHub sign-in got the token. This token came from gh, an environment variable, a paste, or an older sign-in. Sign in to GitHub again here to lend it."
 export const COPILOT_REVOKE_NOTE = "Revoking this token on GitHub signs out this server too, and every node it lends the account to."
 const COPILOT_PROVIDERS = new Set(["copilot", "copilot-enterprise"])
@@ -81,7 +88,7 @@ export const endpointRefusedBecause = (name: string, code: string) => `The node 
 
 /** Why a node refused `resource`, from the node's own code, for a row about that node. */
 export const nodeRefused = (resource: HubResource, code: string) =>
-  `The node refused it: ${(resource.kind === "account" ? REFUSALS : ENDPOINT_REFUSALS)[code] ?? code}.`
+  resource.kind === "mcp" ? nodeRefusedMcp(code) : `The node refused it: ${(resource.kind === "account" ? REFUSALS : ENDPOINT_REFUSALS)[code] ?? code}.`
 
 export const OUTCOME_LABELS: Record<NodeOutcome["outcome"], string> = {
   assigned: "Assigned",
@@ -95,6 +102,7 @@ const OUTCOME_REFUSALS: Record<string, string> = {
   unknown_node: "The node is no longer paired with this server.",
   unknown_account: "This server no longer stores this account.",
   unknown_endpoint: "This server changed this model after the list was read. Close the dialog and open it again.",
+  unknown_mcp_server: "This server removed this MCP server, or changed how it signs in, after the list was read. Close the dialog and open it again.",
   too_many_accounts: "The node's list would no longer fit in one link message. Take something else off the node first.",
 }
 const ENDPOINT_KEPT = "This server keeps this model to itself."
@@ -104,7 +112,10 @@ export function outcomeReason(result: NodeOutcome): string | null {
   if (result.outcome !== "refused") return null
   const code = result.code ?? ""
   if (code === "node_refused") return nodeRefused(result.resource, result.reason ?? "")
-  if (code === "not_leasable") return result.resource.kind === "account" ? unlendableDetail(result.reason) : ENDPOINT_KEPT
+  if (code === "not_leasable") {
+    if (result.resource.kind === "mcp") return unlendableText(result.reason, undefined)
+    return result.resource.kind === "account" ? unlendableDetail(result.reason) : ENDPOINT_KEPT
+  }
   return OUTCOME_REFUSALS[code] ?? code
 }
 

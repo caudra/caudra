@@ -22,6 +22,7 @@ export const HUB_ORDER: Record<Strategy, string> = {
   ordered: "Tried after this node's own accounts.",
   paced: "Tried after this node's own accounts when two are otherwise equal.",
 }
+export const LEND_ONLY_ORDER = "This machine's sessions never use it, so Auto skips it and no pin can choose it. It goes only to the nodes it is lent to."
 export const UNLISTED_ORDER = "Comes after the accounts above in the order. An entry in providers.toml lets it move."
 export const FALLBACK_LABEL = "Take over when every subscription is spent"
 export const FALLBACK_DETAIL = "Auto moves a conversation onto this key only once no subscription has quota left."

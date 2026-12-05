@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useRef, useState, type ReactNode } from "react"
+import { lazy, Suspense, useCallback, useEffect, useRef, useState, type ReactNode } from "react"
 import { Link } from "@tanstack/react-router"
 import { BinaryIcon, KeyRoundIcon, LoaderCircleIcon, MonitorIcon, RefreshCwIcon, ScaleIcon, ServerIcon, type LucideIcon } from "lucide-react"
 import { cn } from "cn"
@@ -13,10 +13,11 @@ import { PageHeader } from "#web/fleet/layout"
 import { HubLoginDialog } from "#web/hub-accounts/login-dialog"
 import type { ManagedResource } from "#web/hub-accounts/manage-nodes"
 import { AddProviderDialog } from "#web/hub-accounts/provider-dialog"
-import type { Thresholds } from "@/accounts/usage"
-import { useFleetHubAccounts, useFleetHubModels } from "@/headless/use-hub-accounts"
+import { LEND_ONLY, LEND_ONLY_DETAIL, type Thresholds } from "@/accounts/usage"
+import { useFleetHubAccounts, useFleetHubModels, useHubOwnAccounts } from "@/headless/use-hub-accounts"
+import type { HubSide } from "@/headless/use-hub-assignments"
 import type { FleetHubAccount, FleetHubEndpoint, HubReading, QuotaReading } from "@/hub-accounts/api"
-import { COPILOT_REVOKE_NOTE, ENDPOINT_CLASS_LABELS, HUB_ACCOUNTS, HUB_READER, HUB_READING_STATES, isCopilot, KIND_LABELS, lentTo, NEVER_LENT, NO_READING, providerName, READING_NOW, readingAgeOf, resetsAt, sendsTo, STALE, STALE_DETAIL, unlendableDetail } from "@/hub-accounts/text"
+import { COPILOT_REVOKE_NOTE, ENDPOINT_CLASS_LABELS, HUB_ACCOUNT_WORDS, HUB_ACCOUNTS, HUB_READER, HUB_READING_STATES, hubOwnAccountsFailed, isCopilot, KIND_LABELS, lentTo, NEVER_LENT, NO_READING, providerName, READING_NOW, readingAgeOf, resetsAt, sendsTo, STALE, STALE_DETAIL, unlendableDetail } from "@/hub-accounts/text"
 import { SELF_NODE } from "@/lib/node"
 import type { ModelClass } from "@/models/api"
 import { KEY_LABELS } from "@/models/form"
@@ -37,7 +38,7 @@ const ManageNodesDialog = lazy(() => import("#web/hub-accounts/manage-nodes").th
 const ENDPOINT_ICONS: Record<ModelClass, LucideIcon> = { decisions: ScaleIcon, embeddings: BinaryIcon }
 
 /** A node's label, or the start of its id once it is no longer paired. Lists the nodes as the page opens. */
-function useNodeLabel() {
+export function useNodeLabel() {
   const listed = useApp(listedNodes)
   const refresh = useApp((state) => state.refreshNodes)
   useEffect(() => {
@@ -48,7 +49,7 @@ function useNodeLabel() {
 
 /** Opens the Manage nodes dialog, loaded the first time it opens and kept so closing it returns focus here. `onOpened`
  * hears it open, so a card keeps it after a save takes the last node off a resource this server cannot lend. */
-function ManageNodes({ onOpened, ...managed }: ManagedResource & { onOpened: () => void }) {
+export function ManageNodes({ onOpened, ...managed }: ManagedResource & { onOpened: () => void }) {
   const [open, setOpen] = useState(false)
   const [loaded, setLoaded] = useState(false)
   const opener = useRef<HTMLButtonElement>(null)
@@ -110,12 +111,13 @@ function HubOwnReading({ reading, account, thresholds }: { reading: HubReading; 
   )
 }
 
-function FleetAccountCard({ account, label, onChanged }: { account: FleetHubAccount; label: (node: string) => string; onChanged: () => void }) {
+function FleetAccountCard({ account, label, hubSide, onChanged }: { account: FleetHubAccount; label: (node: string) => string; hubSide?: HubSide; onChanged: () => void }) {
   const lent = account.leasable ? lentTo(account.nodes.map(label)) : unlendableDetail(account.unlendable)
   const pills = (
     <>
       <StatusPill size="sm" label={KIND_LABELS[account.kind]} />
       {!account.leasable && <StatusPill size="sm" label={NEVER_LENT} />}
+      {account.lend_only && <StatusPill size="sm" label={LEND_ONLY} title={LEND_ONLY_DETAIL} data-testid="hub-account-lend-only" />}
     </>
   )
   const nodeReadings = account.readings.length > 0 || account.nodes.length > 0
@@ -127,11 +129,13 @@ function FleetAccountCard({ account, label, onChanged }: { account: FleetHubAcco
     </>
   )
   const [managed, setManaged] = useState(false)
-  const manage = (account.leasable || account.nodes.length > 0 || managed) && (
+  const manage = (account.leasable || account.nodes.length > 0 || managed || hubSide?.changeable) && (
     <ManageNodes
       resource={{ kind: "account", provider: account.provider, account: account.account, keyless: account.kind === "keyless" }}
       name={`${providerName(account.provider)} · ${account.account}`}
       lendable={account.leasable}
+      unlendable={account.leasable ? undefined : unlendableDetail(account.unlendable)}
+      hub={hubSide && { ...hubSide, ...HUB_ACCOUNT_WORDS }}
       sharingWarning={account.sharing_warning}
       onChanged={onChanged}
       onOpened={() => setManaged(true)}
@@ -198,6 +202,12 @@ function FleetModels({ label }: { label: (node: string) => string }) {
 /** The hub's vault: every account it stores, which nodes borrow each, and what the hub and each node read of its quota. */
 export function HubAccountsPage() {
   const { accounts, failure, refreshFailure, refresh, reload, busy } = useFleetHubAccounts()
+  const own = useHubOwnAccounts(reload)
+  const { reload: reloadOwn } = own
+  const reloadBoth = useCallback(() => {
+    reload()
+    reloadOwn()
+  }, [reload, reloadOwn])
   const label = useNodeLabel()
   const providers = [...new Set(accounts?.map((account) => account.provider))]
   return (
@@ -208,24 +218,25 @@ export function HubAccountsPage() {
         description={HUB_ACCOUNTS_DETAIL}
         actions={
           <>
-            <Button size="sm" variant="outline" className="pointer-coarse:min-h-11" disabled={busy} onClick={() => void refresh()} title={REFRESH} data-testid="hub-accounts-refresh">
+            <Button size="sm" variant="outline" className="pointer-coarse:min-h-11" disabled={busy} onClick={() => { void refresh(); reloadOwn() }} title={REFRESH} data-testid="hub-accounts-refresh">
               <RefreshCwIcon className={cn(busy && "animate-spin motion-reduce:animate-none")} />
               <span className="max-sm:sr-only">{REFRESH}</span>
             </Button>
-            <AddProviderDialog onAdded={reload} />
-            <HubLoginDialog onSigned={reload} />
+            <AddProviderDialog onAdded={reloadBoth} />
+            <HubLoginDialog onSigned={reloadBoth} />
           </>
         }
       />
       {refreshFailure && <Notice tone="danger" role="alert" data-testid="hub-accounts-refresh-failed">{refreshFailure}</Notice>}
       {failure && <Notice tone="danger" role="alert" data-testid="hub-accounts-failed">{failure}</Notice>}
+      {own.failure && <Notice tone="danger" role="alert" data-testid="hub-own-accounts-failed">{hubOwnAccountsFailed(own.failure)}</Notice>}
       {accounts === null && !failure && <p role="status" className="text-muted-foreground">{LOADING_HUB_ACCOUNTS}</p>}
       {accounts?.length === 0 && <EmptyState icon={KeyRoundIcon}>{NO_HUB_ACCOUNTS}</EmptyState>}
       {providers.map((provider) => (
         <section key={provider} aria-label={providerName(provider)} className="flex flex-col gap-2">
           <h2 className="font-medium">{providerName(provider)}</h2>
           <ul className="flex flex-col gap-2">
-            {accounts?.filter((account) => account.provider === provider).map((account) => <FleetAccountCard key={`${account.kind}:${account.account}`} account={account} label={label} onChanged={reload} />)}
+            {accounts?.filter((account) => account.provider === provider).map((account) => <FleetAccountCard key={`${account.kind}:${account.account}`} account={account} label={label} hubSide={account.kind === "keyless" ? undefined : own.hubSide(account.provider, account.account)} onChanged={reload} />)}
           </ul>
         </section>
       ))}

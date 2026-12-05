@@ -317,7 +317,7 @@ Print, SDK, and ACP sessions fail with an actionable error when project startup 
 
 Open the MCP picker with `/mcp` to turn servers on or off. Caudra saves changes to the project or global config file that defined the server.
 
-A [hub that manages](/docs/serve/#manage-a-node) the machine can add, change, turn on or off, and sign in to the servers of its global `mcp.toml` from the web. A stdio server it adds runs its command on the machine as your user, without review. See [Node MCP servers](/docs/serve/#node-mcp-servers).
+A [hub that manages](/docs/serve/#manage-a-node) the machine can change the servers of its global `mcp.toml` from the web too. See [Manage servers from the web](#manage-servers-from-the-web).
 
 A running server's row reads like `stdio · 12 tools via code as my_server`. The model reaches its tools through the `code` tool, and `as` names the [namespace](#naming-and-namespacing) to call when it differs from the server name.
 
@@ -378,6 +378,63 @@ Set `callback_port` when the server only accepts exact redirect URIs. Otherwise 
 ### Headless machines
 
 On a machine without a browser, such as a dev server over SSH, run `caudra mcp auth <server-name>`. Caudra prints the login URL. Open it on your laptop and log in. The browser opens a `http://127.0.0.1:19876/...` page that fails to load. Copy that full URL from the address bar and paste it into the terminal to finish the login. The query alone is refused. The scheme, host, port, and path must match the redirect URI exactly, including any trailing slash.
+
+## Manage servers from the web
+
+With the experimental [web server](/docs/serve/), a machine's **MCP** tab lists the servers of its global `mcp.toml` and changes them. It works on the server's own machine and on each node the server [manages](/docs/serve/#manage-a-node). **Add** takes a remote server by its URL, or a command the machine runs. Each server's menu holds **Edit**, **Turn on** or **Turn off**, **Reconnect**, **Sign in** or **Sign out**, and **Remove**. The sessions that run on the machine apply each change at once. Header values, variables, and client secrets go to the machine and never come back to the page. The tab also shows the servers a hub lends the machine and the servers of its projects, which it never changes. [Node MCP servers](/docs/serve/#node-mcp-servers) describes the tab and its API.
+
+A stdio server added from the web runs its command on the machine as your user. It starts without review, as any global server does.
+
+### Sign in from the web
+
+**Sign in** on a remote server opens a dialog. **Open the sign-in page** opens the authorization server's page in a new tab. After you sign in there, it sends the browser to the redirect URI, an address on `127.0.0.1` that usually fails to load. Copy the full address from the address bar, paste it into **Address you landed on**, and choose **Finish sign-in**. The dialog shows how the address starts.
+
+The scheme, host, port, and path must match the redirect URI exactly, and a trailing slash counts. With a client from dynamic client registration, the path ends in the server's own ID, as in `/mcp/oauth/callback/<id>`. The query alone is refused. The tokens stay on the machine. When the sign-in expired, used its code already, or the server changed since it began, choose **Start again**.
+
+Paste only the address from a sign-in you started. As on a [headless machine](#headless-machines), a sign-in through Caudra's client metadata document or a static client shares one redirect URI with other servers, so only the sign-in's own `state` ties a pasted code to its server.
+
+A server that sends its own `Authorization` header offers no **Sign in**. For a server whose URL holds a user name, password, or query, or reads `{env:NAME}` or `{file:PATH}`, run `caudra mcp auth` on the machine instead. A sign-in from the browser would show the address that a reference reads, so the page says to run the command in place of **Sign in**.
+
+## Servers from a hub
+
+A hub can lend remote servers from its own global `mcp.toml` to the nodes it [manages](/docs/serve/#manage-a-node), so you add a server and sign in to it once. Choose the nodes on the hub's **MCP servers** page, as [Hub MCP servers](/docs/serve/#hub-mcp-servers) describes. Lending is part of the experimental web server.
+
+### What a hub lends
+
+A hub lends a remote HTTP server whose URL has `http` or `https`, a host, and no user name, password, query, or fragment. Lending works for a server with any of these sign-ins:
+
+- None.
+- Up to 16 headers, whose values are written out or read `{env:NAME}` or `{file:PATH}`.
+- OAuth. The hub signs in once, and every node that gets the server uses that one sign-in.
+
+The hub reads a header's `{env:NAME}` or `{file:PATH}` again each time a node asks for the value. `{env:NAME}` reads the environment of the `caudra serve` process on the hub, then the `.env` beside the hub's global `mcp.toml`. Change the variable or the file, and each node gets the new value the next time it asks, within 15 minutes. When a reference reads nothing, because the variable is not set or the file is missing, unreadable, or larger than 1 MiB, the hub lends nothing for the server. Its **MCP servers** page names the header and never shows the value. A value read this way must pass the same checks as one written out.
+
+A URL can read `{env:NAME}` or `{file:PATH}` too. The hub reads it again about every 15 seconds and sends each node the URL it read. The node connects to it with the same checks as any lent server, but never shows it or writes it to a log, and its **MCP** tab says **Address hidden by the hub**. An error from such a server shows only its HTTP status and a known JSON-RPC code, never the server's own words, which could repeat the address. An **always allow** for one of its tools names the hub's mark of the address, never the address itself. The hub's **MCP servers** page shows the URL as `mcp.toml` writes it. When the variable or the file changes, nodes drop the server and take it back at the new URL. When the reference reads nothing, the hub keeps the server to itself until it does.
+
+The hub keeps these servers to itself, and its **MCP servers** page says why:
+
+- A stdio server. Its command runs only on the machine whose `mcp.toml` holds it. Add it on each node's **MCP** tab instead.
+- A server whose URL reads `{env:NAME}` or `{file:PATH}` that the hub cannot read now.
+- A server that sends headers and signs in with OAuth too.
+- A server with a header that the MCP transport sets itself, such as `Host` or `Content-Length`, a header value that HTTP cannot carry, or headers too long for one link message.
+
+`enabled` in the hub's `mcp.toml` says only whether the hub's own sessions run a server. The hub lends a server that is off to every node it is assigned to, and signs in to it and renews that sign-in as for one that is on. To use a server only on nodes, turn it off for the hub and assign it to the nodes. In **Manage nodes…**, clear **This hub** and check the nodes.
+
+A server counts as signing in with OAuth when it has a static `oauth` client or the hub holds a sign-in for it. A server that registers its own client counts as one with no sign-in until the hub signs in to it, so sign in on the hub before you lend it.
+
+### Lent servers on a node
+
+A node holds what the hub lends in memory only, never in its own `mcp.toml` or state directory. Its sessions run each lent server beside their own, under the name the hub gives it, while the node's link to the hub is up. When the link drops, every session stops the hub's servers, and they start again when the link returns. The node drops a server when you take it off the node, revoke the node, or the node hands management to another hub. A node takes at most 8 servers from a hub.
+
+The node sends to a server that signs in only with a credential the hub lends it over the link, and sends nothing while the hub refuses one. It holds header values for up to 15 minutes, then asks again. For OAuth, the hub lends an access token and never its refresh token, and only the hub renews the sign-in. The node stops sending an access token shortly before it expires. When the server turns a token away, the node asks the hub for a new one once. While the hub is signed out of a server, sessions on its nodes show the server as Failed and say that the hub is signed out.
+
+Signing the hub out of a server deletes the hub's tokens, and its nodes drop the access tokens they hold. Caudra revokes nothing at the provider, so an access token a node got stays valid there until it expires. To cut off access sooner, revoke Caudra's access in your account at the provider.
+
+A node sends to a lent server only at a public address, over HTTPS, and without a proxy. Set `allow_private = true` on the server in the hub's `mcp.toml` to let nodes reach it over plain HTTP, at a loopback, private, or link-local address, or through a proxy. Without it, a node whose proxy settings route the server through a proxy refuses the server, because the proxy looks up the host again where the node cannot check the address. A node refuses a server that signs in with what the hub lends over plain HTTP through a proxy even with `allow_private`, because the proxy could read the credential. Sessions on the hub itself ignore `allow_private`.
+
+When a lent server has the name of a server in the node's global `mcp.toml`, the node refuses the lent one and keeps its own. The hub's **Manage nodes…** dialog and the node's **MCP** tab say so. Rename one of the two to lend it. A project server with the name of a lent server does not run. The lent server runs in its place, and `/mcp` shows an error that names the project file.
+
+A lent server never counts as a [recognised server](#recognised-servers), whatever name it reports, so the tools it marks read-only gain nothing in plan mode or read-only agents.
 
 ## Resources
 

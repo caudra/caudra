@@ -6,10 +6,11 @@ use std::time::{Duration, Instant};
 
 use caudra_automation::host::{Failure, FailureKind, GitCompare, GitOperation, MAX_GIT_COMMITS};
 use caudra_automation::untrusted::Untrusted;
+use caudra_files::scm::engine::{Checked, Engine};
+use caudra_files::scm::repo::ScmError;
 use gix::bstr::ByteSlice;
 use gix::refs::FullName;
 use gix::state::InProgress;
-use gix::{ObjectId, Repository};
 
 const QUERY_TIMEOUT: Duration = Duration::from_secs(5);
 const THREAD_NAME: &str = "automation-git";
@@ -44,6 +45,10 @@ fn branch_ref(base: &str) -> Result<FullName, Failure> {
         .map_err(|_| Failure::new(FailureKind::InvalidArgument, INVALID_BASE))
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "a metadata helper: reads HEAD's name and the operation under way; the walk runs in the git engine"
+)]
 fn compare_at(
     cwd: &Path,
     base: &FullName,
@@ -54,13 +59,6 @@ fn compare_at(
         Err(error) if error.is_not_found() => return Ok(None),
         Err(error) => return Err(unavailable(error)),
     };
-    let mut reference = match repo.find_reference(base) {
-        Ok(reference) => reference,
-        Err(error) if error.is_not_found() => return Ok(None),
-        Err(error) => return Err(unavailable(error)),
-    };
-    let base_head = reference.peel_to_id().map_err(unavailable)?.detach();
-    let head = repo.head_id().map_err(unavailable)?.detach();
     let branch = repo
         .head_name()
         .map_err(unavailable)?
@@ -75,47 +73,38 @@ fn compare_at(
         InProgress::Revert | InProgress::RevertSequence => GitOperation::Revert,
         InProgress::Bisect => GitOperation::Bisect,
     });
-    let (ahead, behind) = if head == base_head {
-        (0, 0)
-    } else {
-        (
-            count(&repo, head, base_head, deadline)?,
-            count(&repo, base_head, head, deadline)?,
+    let diverged = Engine::current()
+        .diverged(
+            &Checked::found(&repo).map_err(unavailable)?,
+            &base.as_bstr().to_str_lossy(),
+            MAX_GIT_COMMITS as usize,
+            deadline.saturating_duration_since(Instant::now()),
+            &never,
         )
-    };
+        .map_err(|error| match error {
+            ScmError::TimeLimit(_) | ScmError::Busy => timeout(),
+            error => unavailable(error),
+        })?;
     if Instant::now() >= deadline {
         return Err(timeout());
     }
-    Ok(Some(GitCompare {
+    Ok(diverged.map(|diverged| GitCompare {
         branch,
-        head: head.to_string(),
-        base_head: base_head.to_string(),
-        ahead,
-        behind,
+        head: diverged.head,
+        base_head: diverged.base,
+        ahead: counted(diverged.ahead),
+        behind: counted(diverged.behind),
         operation,
     }))
 }
 
-fn count(
-    repo: &Repository,
-    tip: ObjectId,
-    hidden: ObjectId,
-    deadline: Instant,
-) -> Result<u32, Failure> {
-    let walk = repo
-        .rev_walk([tip])
-        .with_hidden([hidden])
-        .selected(move |_| Instant::now() < deadline)
-        .map_err(unavailable)?;
-    let mut count = 0;
-    for commit in walk.take(MAX_GIT_COMMITS as usize) {
-        commit.map_err(unavailable)?;
-        count += 1;
-    }
-    if Instant::now() >= deadline {
-        return Err(timeout());
-    }
-    Ok(count)
+/// A count of commits the engine stopped at [`MAX_GIT_COMMITS`].
+fn counted(commits: usize) -> u32 {
+    u32::try_from(commits).map_or(MAX_GIT_COMMITS, |commits| commits.min(MAX_GIT_COMMITS))
+}
+
+fn never() -> bool {
+    false
 }
 
 fn unavailable(error: impl Display) -> Failure {
@@ -139,9 +128,11 @@ mod tests {
     use tempfile::TempDir;
     use test_case::test_case;
 
+    use gix::{ObjectId, Repository};
+
     use super::{
-        Duration, FailureKind, GitOperation, INVALID_BASE, Instant, MAX_GIT_COMMITS, ObjectId,
-        Path, Repository, TIMED_OUT, Untrusted, branch_ref, compare, compare_at, count,
+        FailureKind, GitOperation, INVALID_BASE, Instant, MAX_GIT_COMMITS, Path, TIMED_OUT,
+        Untrusted, branch_ref, compare, compare_at,
     };
 
     const BASE: &str = "main";
@@ -161,9 +152,6 @@ mod tests {
     const BENCH_ANCESTOR: &str = "HEAD~50";
     const PERCENTILE: usize = 95;
     const PERCENT: usize = 100;
-    /// Far past how long walking the cap's worth of loose commits takes on a
-    /// loaded host, so only the cap ends the walk.
-    const UNREACHED_DEADLINE: Duration = Duration::from_secs(60 * 60);
 
     fn commit(repo: &Repository, reference: &str, message: &str, parents: &[ObjectId]) -> ObjectId {
         let signature = SignatureRef {
@@ -188,6 +176,7 @@ mod tests {
     }
 
     fn fixture(ahead: u32, behind: u32) -> (TempDir, ObjectId, ObjectId) {
+        crate::engine::run_in_process();
         let dir = tempfile::tempdir().unwrap();
         let repo = gix::init(dir.path()).unwrap();
         let root = commit(&repo, BASE_REF, INITIAL, &[]);
@@ -223,6 +212,7 @@ mod tests {
     #[test_case(false; "missing_base")]
     #[test_case(true; "outside_repository")]
     fn missing_comparisons_return_none(outside: bool) {
+        crate::engine::run_in_process();
         let dir = if outside {
             tempfile::tempdir().unwrap()
         } else {
@@ -301,22 +291,17 @@ mod tests {
 
     #[test]
     fn commit_count_is_capped() {
-        let (dir, _, base) = fixture(MAX_GIT_COMMITS + 1, 0);
-        let repo = gix::open(dir.path()).unwrap();
-        assert_eq!(
-            count(
-                &repo,
-                repo.head_id().unwrap().detach(),
-                base,
-                Instant::now() + UNREACHED_DEADLINE
-            )
-            .unwrap(),
-            MAX_GIT_COMMITS
-        );
+        let (dir, _, _) = fixture(MAX_GIT_COMMITS + 1, 0);
+        let comparison = compare(dir.path().to_owned(), BASE).unwrap().unwrap();
+        assert_eq!((comparison.ahead, comparison.behind), (MAX_GIT_COMMITS, 0));
     }
 
     #[test]
     #[ignore = "set CAUDRA_BENCH_REPO to a repository with at least 50 commits"]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "a benchmark finds its ancestor commit in process, outside the timed compare"
+    )]
     fn git_compare_benchmark() {
         let cwd = env::var_os(BENCH_REPO).expect(BENCH_REPO);
         let cwd = Path::new(&cwd);

@@ -25,17 +25,13 @@ use std::path::Path;
 
 use caudra_files::scm::graph::GraphRow;
 
-use crate::fs::confined::Root;
+use crate::fs::backend::WorkbenchPath;
 use crate::fs::tree::GitMark;
-use conflict::Resolver;
-use diff::DiffSides;
 use graph::{History, Range};
 use hunk::ChangeDiff;
-use reads::{ScmReads, SidesAnswer};
-use repo::{
-    BlobSides, Change, Commit, CommitFiles, CommitPath, Expected, HistorySource, HunkEdit,
-    HunkError, Ref, Repo, Resolution, ResolveError, ScmError,
-};
+pub(crate) use reads::{ConflictAnswer, Conflicting, Opening, SidesAnswer, Write, Written};
+use reads::{FilesOf, GRAPH_PAGE, GraphAnswer, ScmReads};
+use repo::{Change, Commit, CommitFiles, CommitPath, HistorySource, Ref, Repo, ScmError, Seen};
 use tree::{Dir, Layout, Node, SEPARATOR};
 
 /// The body rows a section asks for before the frame has any say. Eight lists a
@@ -58,8 +54,6 @@ const EMPTY_COMMIT: &str = "no files changed";
 const CUT_SHORT: &str = "more files not listed";
 /// What the graph says after the last commit of a shallow clone's history.
 const SHALLOW: &str = "history is shallow: older commits were not cloned";
-/// Commits a local graph reads at a time.
-const GRAPH_PAGE: usize = 200;
 /// How close to the end of the loaded graph the cursor or the scroll gets
 /// before the next page is read.
 const GRAPH_PREFETCH: usize = 20;
@@ -159,7 +153,12 @@ pub struct Cursor {
 pub enum Discard {
     Nothing,
     Armed(String),
-    Done(String),
+    /// Confirmed for the change at `relative`, which an unstaged rename moved
+    /// from `moved_from`.
+    Done {
+        relative: String,
+        moved_from: Option<String>,
+    },
 }
 
 /// Where the cursor was before a rebuild, in the only terms that survive one.
@@ -222,15 +221,28 @@ struct GraphSearch {
     needle: String,
     /// The loaded commits that answer to it, by index into the log.
     matches: Vec<usize>,
+    /// The next match looked for in pages still to read.
+    seeking: Option<Seeking>,
+}
+
+/// A match looked for below the commit `after`, with `pages` more pages left to read for it.
+struct Seeking {
+    after: Option<usize>,
+    pages: usize,
 }
 
 #[derive(Default)]
 pub struct Scm {
     repo: Option<Repo>,
     changes: Vec<Change>,
+    /// What the status that listed `changes` read of each path a discard of them covers, by
+    /// path, which a discard goes ahead from only while it still stands.
+    seen: HashMap<String, Seen>,
     /// Whether the status listed more changes than `changes` holds.
     changes_cut_short: bool,
     history: History,
+    /// The local branches the last read of the graph found, which it can walk instead.
+    branches: Vec<String>,
     view: GraphView,
     sections: [SectionState; Section::COUNT],
     cursor: Cursor,
@@ -262,21 +274,35 @@ impl Scm {
     /// which leaves nothing to act on and nothing to report beyond an empty
     /// pane, so the rest of the workbench carries on unchanged.
     pub fn open(&mut self, root: &Path) {
-        let carried = (self.flat, self.sections.clone());
-        *self = Self::default();
-        self.flat = carried.0;
-        self.sections = carried.1;
-        for state in &mut self.sections {
-            state.scroll = 0;
-            state.follow_pending = false;
-            state.rows.clear();
-            state.dirs.clear();
-        }
+        self.reset();
         if let Ok(repo) = Repo::discover(root) {
             self.repo = Some(repo);
             self.opening = true;
             self.refresh();
         }
+    }
+
+    /// Forgets what the pane showed and stops its reads, keeping how it is laid out and a write
+    /// under way, whose answer still lands.
+    fn reset(&mut self) {
+        let (flat, mut sections, mut reads) = (
+            self.flat,
+            mem::take(&mut self.sections),
+            mem::take(&mut self.reads),
+        );
+        reads.cancel();
+        for state in &mut sections {
+            state.scroll = 0;
+            state.follow_pending = false;
+            state.rows.clear();
+            state.dirs.clear();
+        }
+        *self = Self {
+            flat,
+            sections,
+            reads,
+            ..Self::default()
+        };
     }
 
     /// Rereads the repository. The log costs a walk, so it is only reread when
@@ -293,8 +319,8 @@ impl Scm {
         self.reread(false);
     }
 
-    /// Asks for the worktree's status, which the lists keep showing until it
-    /// lands, and rereads the log at once when `graph` is set.
+    /// Asks for the worktree's status, and for the log when `graph` is set,
+    /// which the pane keeps showing as they were until they land.
     fn reread(&mut self, graph: bool) {
         let Some(repo) = &self.repo else {
             return;
@@ -302,22 +328,69 @@ impl Scm {
         self.reads.ask_status(repo);
         self.error = None;
         if graph && !self.sections[Section::Graph.index()].collapsed {
-            // Read before the lists are replaced: the rows index into them, so a
-            // cursor read afterwards would name whatever slid into its slot.
-            let previous = self.anchor();
             // As many commits as were showing, so a refresh never takes back
             // the pages the reader scrolled into.
-            match read_history(repo, &self.view.source, self.history.len().max(GRAPH_PAGE)) {
-                Ok(history) => self.history = history,
-                Err(error) => {
-                    self.history = History::default();
-                    self.error = Some(error.to_string());
-                }
-            }
-            self.forget_unlisted();
-            self.rebuild(previous);
+            let count = self.history.len().max(GRAPH_PAGE);
+            self.reads.ask_history(repo, &self.view.source, count);
         }
         self.land_status();
+        self.land_graph();
+    }
+
+    /// Lays out the log or the page asked for last once it landed, and goes
+    /// on looking for a search's match in it. Answers whether it had. A read
+    /// refused as busy leaves the graph as it was.
+    pub fn land_graph(&mut self) -> bool {
+        if !self.land_graph_read() {
+            return false;
+        }
+        if self
+            .view
+            .search
+            .as_ref()
+            .is_some_and(|search| search.seeking.is_some())
+        {
+            self.seek();
+        }
+        true
+    }
+
+    fn land_graph_read(&mut self) -> bool {
+        let Some(answer) = self.reads.landed_graph() else {
+            return false;
+        };
+        // Read before the lists are replaced: the rows index into them, so a
+        // cursor read afterwards would name whatever slid into its slot.
+        let previous = self.anchor();
+        match answer {
+            GraphAnswer::Listed(Ok((history, branches))) => {
+                self.history = history;
+                if let Some(branches) = branches {
+                    self.branches = branches;
+                }
+                self.forget_unlisted();
+            }
+            GraphAnswer::Page {
+                next,
+                page: Ok(page),
+            } if self.history.next() == Some(next) => self.history.extend(page),
+            GraphAnswer::Page { page: Ok(_), .. }
+            | GraphAnswer::Listed(Err(ScmError::Busy))
+            | GraphAnswer::Page {
+                page: Err(ScmError::Busy),
+                ..
+            } => return true,
+            GraphAnswer::Listed(Err(error)) => {
+                self.history = History::default();
+                self.forget_unlisted();
+                self.error = Some(error.to_string());
+            }
+            GraphAnswer::Page {
+                page: Err(error), ..
+            } => self.error = Some(error.to_string()),
+        }
+        self.rebuild(previous);
+        true
     }
 
     /// Lists the status asked for last once it landed. Answers whether it
@@ -328,14 +401,19 @@ impl Scm {
         };
         let previous = self.anchor();
         match answer {
-            Ok(read) => {
+            Ok((read, seen)) => {
                 self.head = read.head;
                 self.changes = read.changes;
+                self.seen = seen
+                    .into_iter()
+                    .map(|seen| (seen.relative().to_owned(), seen))
+                    .collect();
                 self.changes_cut_short = read.truncated;
             }
             Err(ScmError::Busy) => return false,
             Err(error) => {
                 self.changes.clear();
+                self.seen.clear();
                 self.changes_cut_short = false;
                 self.error = Some(error.to_string());
             }
@@ -386,24 +464,18 @@ impl Scm {
         if state.collapsed || reach.saturating_add(GRAPH_PREFETCH) < state.rows.len() {
             return;
         }
-        self.read_page();
+        if self.read_page() {
+            self.land_graph();
+        }
     }
 
-    /// Reads the next page of a local graph. Answers whether there was one.
+    /// Asks for the next page of a local graph, unless a read of the graph
+    /// owes an answer. Answers whether it asked.
     fn read_page(&mut self) -> bool {
         let (Some(repo), Some(next)) = (&self.repo, self.history.next()) else {
             return false;
         };
-        match repo.graph(&self.view.source, next, GRAPH_PAGE) {
-            Ok(page) => self.history.extend(page),
-            Err(error) => {
-                self.error = Some(error.to_string());
-                return false;
-            }
-        }
-        let previous = self.anchor();
-        self.rebuild(previous);
-        true
+        self.reads.ask_page(repo, &self.view.source, next)
     }
 
     pub fn source(&self) -> &HistorySource {
@@ -417,20 +489,23 @@ impl Scm {
         }
         self.view.source = source;
         self.history = History::default();
+        self.stop_graph_reads();
         self.refresh();
     }
 
-    /// The local branches the graph can walk on their own.
-    pub fn branches(&self) -> Result<Vec<String>, ScmError> {
-        let Some(repo) = &self.repo else {
-            return Ok(Vec::new());
-        };
-        Ok(repo
-            .refs()?
-            .branches
-            .into_iter()
-            .map(|branch| branch.name)
-            .collect())
+    /// Stops the graph's read and the pages a search seeks, so nothing either would answer lands
+    /// once the graph closed or walks another history.
+    fn stop_graph_reads(&mut self) {
+        self.reads.cancel_graph();
+        if let Some(search) = &mut self.view.search {
+            search.seeking = None;
+        }
+    }
+
+    /// The local branches the graph can walk on their own, as its last read
+    /// found them.
+    pub fn branches(&self) -> &[String] {
+        &self.branches
     }
 
     /// Looks for `query` in the loaded commits' messages and authors, and at
@@ -445,6 +520,7 @@ impl Scm {
         self.view.search = Some(GraphSearch {
             needle,
             matches: Vec::new(),
+            seeking: None,
         });
         self.match_search();
         let after = self
@@ -524,21 +600,46 @@ impl Scm {
         found.is_some_and(|commit| self.land_on_commit(commit))
     }
 
-    /// The first match below `after`, reading up to [`SEARCH_PAGES`] more
-    /// pages for one, and else the first match of all.
+    /// The first match below `after`, else, once up to [`SEARCH_PAGES`] more
+    /// pages were read for one, the first match of all. `None` while those
+    /// pages are read, which lands on the match once they are.
     fn next_match(&mut self, after: Option<usize>) -> Option<usize> {
-        let below = |matches: &[usize]| {
-            matches
-                .iter()
-                .copied()
-                .find(|found| after.is_none_or(|after| *found > after))
-        };
-        for _ in 0..SEARCH_PAGES {
-            if below(self.matches()).is_some() || !self.read_page() {
-                break;
-            }
+        if let Some(found) = match_below(self.matches(), after) {
+            return Some(found);
         }
-        below(self.matches()).or_else(|| self.matches().first().copied())
+        if let Some(search) = &mut self.view.search {
+            search.seeking = Some(Seeking {
+                after,
+                pages: SEARCH_PAGES,
+            });
+        }
+        self.seek()
+    }
+
+    /// Reads pages for the match a search is seeking, as long as each lands
+    /// at once, and lands on it, or on the first match of all once the pages
+    /// ran out. `None` while a read of the graph owes an answer, which goes
+    /// on seeking once it lands.
+    fn seek(&mut self) -> Option<usize> {
+        loop {
+            let search = self.view.search.as_mut()?;
+            let seeking = search.seeking.as_mut()?;
+            let found = match_below(&search.matches, seeking.after);
+            if found.is_none() && seeking.pages > 0 && self.history.next().is_some() {
+                if self.reads.is_graph_pending() {
+                    return None;
+                }
+                seeking.pages -= 1;
+                self.read_page();
+                if !self.land_graph_read() {
+                    return None;
+                }
+                continue;
+            }
+            search.seeking = None;
+            let found = found.or_else(|| search.matches.first().copied())?;
+            return self.land_on_commit(found).then_some(found);
+        }
     }
 
     fn land_on_commit(&mut self, commit: usize) -> bool {
@@ -713,6 +814,9 @@ impl Scm {
         self.sections[section.index()].collapsed = collapsed;
         if collapsed && self.cursor.section == section {
             self.cursor.row = None;
+        }
+        if collapsed && section == Section::Graph && !was_collapsed {
+            self.stop_graph_reads();
         }
         // The log is only walked while the graph is open, so opening it is the
         // moment that walk has to happen.
@@ -961,28 +1065,25 @@ impl Scm {
         self.commit(self.commit_at(self.cursor.section, self.cursor.row?)?)
     }
 
-    /// Stages what the cursor covers, or unstages it when the cursor is in the
-    /// staged section: one file, everything under one folder, or the whole
-    /// section from its header.
-    pub fn stage(&mut self) -> Result<(), ScmError> {
-        let section = self.cursor.section;
-        if !section.is_changes() {
-            return Ok(());
-        }
+    /// The write that stages what the cursor covers, or unstages it when the
+    /// cursor is in the staged section: one file, everything under one folder,
+    /// or the whole section from its header. `None` when it covers nothing.
+    pub(crate) fn stage(&self) -> Option<Write> {
         let paths = self.scope();
-        let Some(repo) = &self.repo else {
-            return Ok(());
-        };
-        for relative in &paths {
-            match section {
-                Section::Staged => repo.unstage(relative)?,
-                _ => repo.stage(relative)?,
-            }
-        }
-        if !paths.is_empty() {
-            self.refresh();
-        }
-        Ok(())
+        (!paths.is_empty()).then(|| Write::Stage {
+            paths,
+            unstage: self.cursor.section == Section::Staged,
+        })
+    }
+
+    /// The write that discards `paths` as the last status read them, `None` when it read one of
+    /// them as no unstaged change.
+    pub(crate) fn discard_write(&self, paths: &[String]) -> Option<Write> {
+        let seen = paths
+            .iter()
+            .map(|path| self.seen.get(path).cloned())
+            .collect::<Option<_>>()?;
+        Some(Write::Discard { seen })
     }
 
     #[cfg(test)]
@@ -994,53 +1095,28 @@ impl Scm {
         Ok(())
     }
 
-    /// Throws away the worktree's copy of the selected change, restoring it
-    /// from the index. A staged change stays staged: this only undoes what has
-    /// not been recorded anywhere yet.
+    /// Arms throwing away the worktree's copy of the selected change, or
+    /// confirms it once armed. A staged change stays staged: this only undoes
+    /// what has not been recorded anywhere yet.
     ///
-    /// One file, armed by the first call and done by the second. Anything
-    /// wider goes through [`Scm::discard_scope`], which the caller has to ask
-    /// about first.
-    pub fn discard(&mut self) -> Result<Discard, ScmError> {
+    /// One file, armed by the first call and confirmed by the second. Anything
+    /// wider is a [`Write::Discard`] of the [`Self::scope`] the caller has to
+    /// ask about first.
+    pub fn discard(&mut self) -> Discard {
         let Some(change) = self.selected_change() else {
-            return Ok(Discard::Nothing);
+            return Discard::Nothing;
         };
         let relative = change.relative.clone();
         let moved_from = change.from.clone().filter(|_| !change.staged);
         if self.armed.as_deref() != Some(relative.as_str()) {
             self.armed = Some(relative.clone());
-            return Ok(Discard::Armed(relative));
+            return Discard::Armed(relative);
         }
         self.armed = None;
-        let Some(repo) = &self.repo else {
-            return Ok(Discard::Nothing);
-        };
-        repo.discard(&relative)?;
-        if let Some(from) = moved_from {
-            repo.discard(&from)?;
+        Discard::Done {
+            relative,
+            moved_from,
         }
-        self.refresh();
-        Ok(Discard::Done(relative))
-    }
-
-    /// Throws away the worktree's copy of `paths`, the [`Self::scope`] a
-    /// question showed when it went up.
-    ///
-    /// No arming here. This is the most destructive thing the pane can do and
-    /// a repeated click is not a careful enough way to ask for it, so the
-    /// caller raises a dialog and only calls this once it is answered.
-    pub fn discard_paths(&mut self, paths: &[String]) -> Result<(), ScmError> {
-        self.armed = None;
-        let Some(repo) = &self.repo else {
-            return Ok(());
-        };
-        for relative in paths {
-            repo.discard(relative)?;
-        }
-        if !paths.is_empty() {
-            self.refresh();
-        }
-        Ok(())
     }
 
     /// Whether the cursor is on a folder or a section header of a status cut
@@ -1073,132 +1149,102 @@ impl Scm {
         let Some(change) = self.selected_change().cloned() else {
             return false;
         };
+        self.ask_sides(Opening::Change(change))
+    }
+
+    /// Asks for the two sides of the path under a commit the cursor is on, read against the
+    /// commit's first parent, which [`Self::landed_sides`] answers. Answers whether it asked.
+    pub fn ask_selected_commit_file(&mut self) -> bool {
+        let Some((commit, file)) = self.selected_commit_file() else {
+            return false;
+        };
+        let opening = Opening::CommitFile(commit.clone(), file.clone());
+        self.ask_sides(opening)
+    }
+
+    /// Asks for the two sides of the path under an incoming or outgoing row the cursor is on, at
+    /// the range's two ends, which [`Self::landed_sides`] answers. Answers whether it asked.
+    pub fn ask_selected_range_file(&mut self) -> bool {
+        let Some((range, file)) = self.selected_range_file() else {
+            return false;
+        };
+        let opening = Opening::RangeFile(range, file.clone());
+        self.ask_sides(opening)
+    }
+
+    /// Asks for the two sides the diff tab filed at `tab` compares again, once a hunk moved,
+    /// which [`Self::landed_sides`] answers.
+    pub fn ask_reread(&mut self, tab: WorkbenchPath, diff: ChangeDiff, near: usize) {
+        self.ask_sides(Opening::Reread { tab, diff, near });
+    }
+
+    pub(crate) fn ask_sides(&mut self, opening: Opening) -> bool {
         let Some(repo) = &self.repo else {
             return false;
         };
-        self.reads.ask_sides(repo, change);
+        self.reads.ask_sides(repo, opening);
         true
     }
 
-    /// The sides asked for last, once they landed, with the change they
-    /// belong to.
+    /// The sides asked for last, once they landed, with what they open.
     pub fn landed_sides(&mut self) -> Option<SidesAnswer> {
         self.reads.landed_sides()
     }
 
-    /// The selected change when git left it conflicted, read as a merge.
-    pub fn selected_conflict(&self) -> Result<Option<(Change, Resolver)>, ResolveError> {
+    /// Asks for the selected change as a merge when git left it conflicted, which
+    /// [`Self::landed_conflict`] answers. Answers whether it asked.
+    pub fn ask_selected_conflict(&mut self) -> bool {
         let Some(change) = self
             .selected_change()
             .filter(|change| change.mark == GitMark::Conflicted)
+            .cloned()
         else {
-            return Ok(None);
+            return false;
         };
-        Ok(self
-            .conflict(&change.relative)?
-            .map(|resolver| (change.clone(), resolver)))
+        self.ask_conflict(Conflicting::Open(change))
     }
 
-    /// The merge stages of `relative` and the file on disk a resolution
-    /// replaces, or `None` once nothing is conflicted there.
-    pub fn conflict(&self, relative: &str) -> Result<Option<Resolver>, ResolveError> {
+    /// Asks for the merge stages of `relative`, which the merge tab filed at `tab` shows, and the
+    /// file on disk a resolution replaces, which [`Self::landed_conflict`] answers.
+    pub fn ask_conflict_reread(&mut self, tab: WorkbenchPath, relative: String) {
+        self.ask_conflict(Conflicting::Reread { tab, relative });
+    }
+
+    fn ask_conflict(&mut self, conflicting: Conflicting) -> bool {
         let Some(repo) = &self.repo else {
-            return Ok(None);
+            return false;
         };
-        let Some(sides) = repo.conflict_sides(relative)? else {
-            return Ok(None);
-        };
-        let on_disk = repo.working_result(&Root::new(repo.workdir())?, relative)?;
-        Ok(Some(Resolver::new(relative.to_owned(), sides, on_disk)))
+        self.reads.ask_conflict(repo, conflicting);
+        true
     }
 
-    /// Writes `resolution` to `relative` and stages it, which ends the
-    /// conflict, unless the stages or the file moved since `expected` was read.
-    pub fn resolve(
-        &mut self,
-        relative: &str,
-        resolution: &Resolution,
-        expected: &Expected,
-    ) -> Result<(), ResolveError> {
+    /// The conflict asked for last, once it landed, with what it opens: `None` once nothing is
+    /// conflicted there.
+    pub fn landed_conflict(&mut self) -> Option<ConflictAnswer> {
+        self.reads.landed_conflict()
+    }
+
+    /// Asks for `write`, which [`Self::landed_write`] answers. Answers whether it asked: not
+    /// while another write is under way.
+    pub(crate) fn ask_write(&mut self, write: Write) -> bool {
         let Some(repo) = &self.repo else {
-            return Ok(());
+            return false;
         };
-        repo.resolve(
-            &Root::new(repo.workdir())?,
-            relative,
-            resolution,
-            expected,
-            true,
-        )?;
-        self.refresh();
-        Ok(())
+        self.reads.ask_write(repo, write)
     }
 
-    /// The bytes of the two sides of a change in the working tree or the
-    /// index, `None` for a side without the file, read as
-    /// [`Self::selected_sides`] reads them.
-    pub fn change_bytes(
-        &self,
-        relative: &str,
-        from: Option<&str>,
-        staged: bool,
-    ) -> Result<Option<BlobSides>, ScmError> {
-        self.repo
-            .as_ref()
-            .map(|repo| repo.side_bytes(relative, from, staged))
-            .transpose()
+    /// The write asked for last, once it is done, the repository read again when it wrote.
+    pub(crate) fn landed_write(&mut self) -> Option<Written> {
+        let written = self.reads.landed_write()?;
+        if written.wrote() {
+            self.refresh();
+        }
+        Some(written)
     }
 
-    /// The bytes of one path's two sides in a commit, read against its first
-    /// parent.
-    pub fn commit_file_bytes(
-        &self,
-        commit: &str,
-        file: &CommitPath,
-    ) -> Result<Option<BlobSides>, ScmError> {
-        self.repo
-            .as_ref()
-            .map(|repo| repo.commit_bytes(commit, &file.relative, file.from.as_deref()))
-            .transpose()
-    }
-
-    /// The bytes of one path's two sides at a range's two ends.
-    pub fn range_file_bytes(
-        &self,
-        range: &Range,
-        file: &CommitPath,
-    ) -> Result<Option<BlobSides>, ScmError> {
-        self.repo
-            .as_ref()
-            .map(|repo| {
-                repo.range_sides(
-                    &range.base,
-                    &range.head,
-                    &file.relative,
-                    file.from.as_deref(),
-                )
-            })
-            .transpose()
-    }
-
-    /// The two sides `diff` compares, read again.
-    pub fn change_sides(&self, diff: &ChangeDiff) -> Result<Option<DiffSides>, ScmError> {
-        let Some(repo) = &self.repo else {
-            return Ok(None);
-        };
-        let (old, new) = repo.sides(diff.relative(), diff.from(), diff.staged())?;
-        Ok(Some(DiffSides { old, new }))
-    }
-
-    /// Moves one hunk between `HEAD`, the index and the working tree, unless
-    /// either side changed since the diff it was read from.
-    pub fn apply_hunk(&mut self, edit: &HunkEdit) -> Result<(), HunkError> {
-        let Some(repo) = &self.repo else {
-            return Ok(());
-        };
-        repo.apply_hunk(&Root::new(repo.workdir())?, edit)?;
-        self.refresh();
-        Ok(())
+    /// Whether a write is under way.
+    pub fn is_writing(&self) -> bool {
+        self.reads.is_writing()
     }
 
     /// The path under a commit the cursor is on, and the commit listing it.
@@ -1237,41 +1283,6 @@ impl Scm {
                 self.selected_range_file()
                     .map(|(_, file)| file.relative.as_str())
             })
-    }
-
-    /// The two sides of that one path, read against the commit's first parent.
-    /// Only this path's blobs are fetched.
-    pub fn selected_commit_file_sides(
-        &self,
-    ) -> Result<Option<(Commit, CommitPath, String, String)>, ScmError> {
-        let Some((repo, (commit, file))) = self.repo.as_ref().zip(self.selected_commit_file())
-        else {
-            return Ok(None);
-        };
-        let (old, new) = repo.commit_sides(&commit.id, &file.relative, file.from.as_deref())?;
-        Ok(Some((commit.clone(), file.clone(), old, new)))
-    }
-
-    /// The two sides of one path under an incoming or outgoing row, read at
-    /// the range's two ends.
-    pub fn selected_range_file_sides(
-        &self,
-    ) -> Result<Option<(Range, CommitPath, String, String)>, ScmError> {
-        let Some((repo, (range, file))) = self.repo.as_ref().zip(self.selected_range_file()) else {
-            return Ok(None);
-        };
-        let (old, new) = repo.range_sides(
-            &range.base,
-            &range.head,
-            &file.relative,
-            file.from.as_deref(),
-        )?;
-        Ok(Some((
-            range,
-            file.clone(),
-            String::from_utf8_lossy(&old.unwrap_or_default()).into_owned(),
-            String::from_utf8_lossy(&new.unwrap_or_default()).into_owned(),
-        )))
     }
 
     /// The marks the explorer paints at the end of its rows. A path changed in
@@ -1579,9 +1590,7 @@ impl Scm {
                 let Some(range) = self.history.range(marker) else {
                     return false;
                 };
-                self.fold_files(range.key(), fold, |repo, _| {
-                    repo.range_files(&range.base, &range.head)
-                })
+                self.fold_files(range.key(), fold, FilesOf::Range(range))
             }
             _ => false,
         }
@@ -1591,18 +1600,13 @@ impl Scm {
         let Some(id) = self.commit(commit).map(|entry| entry.id.clone()) else {
             return false;
         };
-        self.fold_files(id, fold, Repo::commit_files)
+        self.fold_files(id.clone(), fold, FilesOf::Commit(id))
     }
 
-    /// Reads what a commit or range changed and opens it under `key`, or
-    /// closes one already open. Answers whether the graph changed, which is
-    /// what tells `Right` on an open row from `Right` on a closed one.
-    fn fold_files(
-        &mut self,
-        key: String,
-        fold: bool,
-        read: impl FnOnce(&Repo, &str) -> Result<CommitFiles, ScmError>,
-    ) -> bool {
+    /// Asks for what a commit or range changed, which [`Self::land_files`] opens under `key`, or
+    /// closes one already open. Answers whether the graph changed or will once the read lands,
+    /// which is what tells `Right` on an open row from `Right` on a closed one.
+    fn fold_files(&mut self, key: String, fold: bool, of: FilesOf) -> bool {
         if self.cursor.section == Section::Graph {
             self.follow_cursor();
         }
@@ -1624,16 +1628,24 @@ impl Scm {
         let Some(repo) = &self.repo else {
             return false;
         };
-        match read(repo, &key) {
-            Ok(files) => drop(self.opened.insert(key, files)),
-            Err(error) => {
-                self.error = Some(error.to_string());
-                return false;
-            }
-        }
-        let previous = self.anchor();
-        self.rebuild(previous);
+        self.reads.ask_files(repo, key, of);
+        self.land_files();
         true
+    }
+
+    /// Opens what a commit or range changed once its read landed, under the key it was asked
+    /// for, and answers that key.
+    pub fn land_files(&mut self) -> Option<String> {
+        let (key, read) = self.reads.landed_files()?;
+        match read {
+            Ok(files) => {
+                self.opened.insert(key.clone(), files);
+                let previous = self.anchor();
+                self.rebuild(previous);
+            }
+            Err(error) => self.error = Some(error.to_string()),
+        }
+        Some(key)
     }
 
     /// Opens a commit by id rather than by row, so the detail tab and the
@@ -1726,17 +1738,12 @@ impl Scm {
     }
 }
 
-/// The first `count` commits of the history `source` names, or all of it when
-/// it is shorter, read a page at a time.
-fn read_history(repo: &Repo, source: &HistorySource, count: usize) -> Result<History, ScmError> {
-    let mut history = History::default();
-    history.extend(repo.graph(source, 0, count)?);
-    while let Some(next) = history.next()
-        && history.len() < count
-    {
-        history.extend(repo.graph(source, next, count - history.len())?);
-    }
-    Ok(history)
+/// The first of `matches` below the commit `after`.
+fn match_below(matches: &[usize], after: Option<usize>) -> Option<usize> {
+    matches
+        .iter()
+        .copied()
+        .find(|found| after.is_none_or(|after| *found > after))
 }
 
 /// Whether `commit` answers to a search for `needle`: in its message or its
@@ -1775,7 +1782,7 @@ fn commit_scope(id: &str) -> String {
 #[cfg(test)]
 mod tests {
     use std::fs;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::process::Command;
 
     use gix::actor::SignatureRef;
@@ -1788,7 +1795,8 @@ mod tests {
 
     use super::{
         CUT_SHORT, Change, Commit, CommitFiles, CommitPath, Cursor, EMPTY_COMMIT, GRAPH_PAGE,
-        GitMark, History, HistorySource, MIN_ID_PREFIX, NO_MATCH, Row, SHALLOW, Scm, Section,
+        GitMark, History, HistorySource, MIN_ID_PREFIX, NO_MATCH, Opening, Row, SHALLOW, Scm,
+        Section,
     };
     use crate::scm::reads::ScmReads;
     use crate::scm::repo::{HistoryCommit, Upstream};
@@ -1827,6 +1835,10 @@ mod tests {
     const NOT_REVEALED: &str = "the cursor must land on the change for the path revealed";
     const CURSOR_MOVED: &str = "the cursor must stay where the reader left it";
     const STALE_LISTED: &str = "the lists must show the newest status that landed";
+    const READ_OUTLIVED_OPEN: &str = "a read asked before the pane opened again must never land";
+    const GRAPH_LANDED_EARLY: &str = "the graph must keep what it showed until its walk lands";
+    const DROPPED_READ_LANDED: &str =
+        "a graph read dropped when the graph closed or changed its history landed";
     const ONE: &str = "one";
     const TWO: &str = "two";
     const SCROLL_ROWS: usize = 10;
@@ -2656,6 +2668,74 @@ mod tests {
         assert_eq!(listed(&scm), [ONE, TWO], "{STALE_LISTED}");
     }
 
+    #[test]
+    fn a_read_asked_before_the_pane_opened_again_never_lands() {
+        let (dir, mut scm) = read_by_hand();
+        fs::write(dir.path().join(ONE), ONE).expect("a file");
+        scm.refresh_worktree();
+        scm.reads_mut().finish_next();
+        assert!(scm.land_status());
+        scm.select(Section::Unstaged, Some(0));
+        assert!(scm.ask_selected_sides(), "{READ_OUTLIVED_OPEN}");
+
+        scm.open(dir.path());
+        scm.reads_mut().finish_next();
+
+        assert!(scm.landed_sides().is_none(), "{READ_OUTLIVED_OPEN}");
+    }
+
+    /// Opening the graph asks for its walk and returns before it ran: the
+    /// graph shows what it held until the read, run by hand, lands.
+    #[test]
+    fn opening_the_graph_walks_it_off_the_asking_thread() {
+        let (dir, mut scm) = read_by_hand();
+        let repo = opened(dir.path());
+        let tree = repo.write_object(Tree::empty()).expect("a tree").detach();
+        let head = repo.head_id().expect("a commit").detach();
+        repo.commit_as(signature(), signature(), "HEAD", TWO, tree, [head])
+            .expect("a commit");
+        scm.set_collapsed(Section::Graph, true);
+
+        scm.set_collapsed(Section::Graph, false);
+        assert_eq!(scm.log().len(), 1, "{GRAPH_LANDED_EARLY}");
+        assert!(scm.is_reading());
+
+        scm.reads_mut().finish_next();
+        scm.reads_mut().finish_next();
+        assert!(scm.land_graph());
+        assert_eq!(scm.log().len(), 2, "{GRAPH_LANDED_EARLY}");
+        assert!(!scm.reads_mut().is_graph_pending());
+    }
+
+    /// Closing the graph while its walk runs drops the walk: what it read never lands.
+    #[test]
+    fn closing_the_graph_drops_its_walk() {
+        let (dir, mut scm) = read_by_hand();
+        let repo = opened(dir.path());
+        let tree = repo.write_object(Tree::empty()).expect("a tree").detach();
+        let head = repo.head_id().expect("a commit").detach();
+        repo.commit_as(signature(), signature(), "HEAD", TWO, tree, [head])
+            .expect("a commit");
+        scm.refresh();
+
+        scm.set_collapsed(Section::Graph, true);
+        scm.reads_mut().finish_next();
+        scm.reads_mut().finish_next();
+
+        assert!(!scm.land_graph(), "{DROPPED_READ_LANDED}");
+        assert_eq!(scm.log().len(), 1, "{DROPPED_READ_LANDED}");
+        assert!(!scm.reads_mut().is_graph_pending());
+    }
+
+    /// The repository at `path`, to write commits in.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "a test fixture opens the repository to write what the test reads"
+    )]
+    fn opened(path: &Path) -> gix::Repository {
+        gix::open(path).expect("a repository")
+    }
+
     fn signature() -> SignatureRef<'static> {
         SignatureRef {
             name: "Workbench Test".into(),
@@ -2780,6 +2860,52 @@ mod tests {
         assert_eq!(selected_summary(&scm), Some(oldest), "{FOUND}");
     }
 
+    /// A search whose match lies past the loaded pages returns before they are
+    /// read, and lands on the match once they are.
+    #[test]
+    fn a_search_lands_on_a_match_in_pages_read_after_it_returned() {
+        let (dir, _) = committed((0..PAGED_COMMITS).map(|index| format!("{PAGED_MESSAGE}{index}")));
+        let mut scm = Scm::default();
+        scm.open(dir.path());
+        *scm.reads_mut() = ScmReads::manual();
+        let oldest = format!("{PAGED_MESSAGE}0");
+
+        assert!(!scm.search(&oldest), "{FOUND}");
+        assert_ne!(selected_summary(&scm).as_ref(), Some(&oldest), "{FOUND}");
+        while scm.reads_mut().is_graph_pending() {
+            scm.reads_mut().finish_next();
+            assert!(scm.land_graph());
+        }
+
+        assert_eq!(scm.log().len(), PAGED_COMMITS, "{WRONG_PAGES}");
+        assert_eq!(selected_summary(&scm), Some(oldest), "{FOUND}");
+    }
+
+    /// Closing the graph, or walking another history, while a search reads pages for a match
+    /// drops the page read and the search's seeking: once the graph is read again, only its first
+    /// page is, and the cursor stays off the match.
+    #[test_case(|scm| scm.set_collapsed(Section::Graph, true) ; "closing_the_graph")]
+    #[test_case(|scm| scm.set_source(HistorySource::all()) ; "walking_another_history")]
+    fn a_search_seeks_no_further_once_its_history_changed(change: fn(&mut Scm)) {
+        let (dir, _) = committed((0..PAGED_COMMITS).map(|index| format!("{PAGED_MESSAGE}{index}")));
+        let mut scm = Scm::default();
+        scm.open(dir.path());
+        *scm.reads_mut() = ScmReads::manual();
+        let oldest = format!("{PAGED_MESSAGE}0");
+        assert!(!scm.search(&oldest), "{FOUND}");
+
+        change(&mut scm);
+        assert!(!scm.land_graph(), "{DROPPED_READ_LANDED}");
+        scm.set_collapsed(Section::Graph, false);
+        while scm.reads_mut().is_graph_pending() {
+            scm.reads_mut().finish_next();
+            scm.land_graph();
+        }
+
+        assert_eq!(scm.log().len(), GRAPH_PAGE, "{WRONG_PAGES}");
+        assert_ne!(selected_summary(&scm), Some(oldest), "{FOUND}");
+    }
+
     #[test]
     fn clearing_a_search_stops_counting() {
         let (_dir, _, mut scm) = searched();
@@ -2796,7 +2922,7 @@ mod tests {
     #[test_case(HistorySource::Ref(TOPIC.to_owned()) => true ; "the branch on its own")]
     fn the_source_decides_whose_commits_the_graph_lists(source: HistorySource) -> bool {
         let (dir, ids) = committed([BASE.to_owned()]);
-        let repo = gix::open(dir.path()).expect("a repository");
+        let repo = opened(dir.path());
         let tree = repo.write_object(Tree::empty()).expect("a tree").detach();
         let base: gix::ObjectId = ids[0].parse().expect("an id");
         repo.commit_as(
@@ -2810,12 +2936,7 @@ mod tests {
         .expect("a commit");
         let mut scm = Scm::default();
         scm.open(dir.path());
-        assert!(
-            scm.branches()
-                .expect("the branches")
-                .contains(&TOPIC.to_owned()),
-            "{WRONG_SOURCE}"
-        );
+        assert!(scm.branches().contains(&TOPIC.to_owned()), "{WRONG_SOURCE}");
 
         scm.set_source(source.clone());
 
@@ -3172,13 +3293,15 @@ mod tests {
         assert!(scm.unfold(), "{WRONG_RANGE}");
         scm.select(Section::Graph, Some(at + 1));
 
-        let (_, file, old, new) = scm
-            .selected_range_file_sides()
-            .expect("a read")
-            .expect("a path");
+        assert!(scm.ask_selected_range_file(), "{WRONG_RANGE}");
+        let (opening, read) = scm.landed_sides().expect("a landed read");
+        let Opening::RangeFile(_, file) = opening else {
+            panic!("{WRONG_RANGE}");
+        };
+        let (old, new) = read.expect("a read");
         assert_eq!(
-            (file.relative.as_str(), old.as_str(), new.as_bytes()),
-            (THEIRS_FILE, "", THEIRS_TEXT),
+            (file.relative.as_str(), old, new.as_deref()),
+            (THEIRS_FILE, None, Some(THEIRS_TEXT)),
             "{WRONG_RANGE}"
         );
     }

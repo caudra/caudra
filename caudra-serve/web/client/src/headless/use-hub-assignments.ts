@@ -22,6 +22,29 @@ export interface NodeRow {
   refused?: string
 }
 
+/** This hub's own row of the flow: whether its own sessions use the resource, which it sets apart from the nodes. */
+export interface HubSide {
+  /** Whether this hub uses it now. */
+  on: boolean
+  /** Whether the user may change that. */
+  changeable: boolean
+  /** Why the user may not change it, when they may not. */
+  fixed?: string
+  /** Sets whether this hub uses it, against what the page read. */
+  set: (on: boolean) => Promise<HubSet>
+  /** Reads again whether this hub uses it, once `set` found it changed. */
+  reread: () => Promise<unknown>
+}
+
+/** How setting this hub's own use ended: done, refused as changed since it was read, or refused with why. */
+export type HubSet = { outcome: "done" } | { outcome: "stale" } | { outcome: "refused"; reason: string }
+
+/** What a save did for this hub: set its own use to `on`, or was refused with why. */
+export interface HubOutcome {
+  on: boolean
+  refused?: string
+}
+
 /** What saving would change: the nodes that gain the resource and those that lose it. */
 export interface Plan {
   add: NodeRow[]
@@ -33,11 +56,13 @@ const messageOf = (error: unknown) => (error instanceof Error ? error.message : 
 
 function heldBy(holding: NodeHolding, resource: HubResource) {
   if (resource.kind === "account") return holding.accounts.find((held) => held.provider === resource.provider && held.account === resource.account && (held.keyless ?? false) === (resource.keyless ?? false))
+  if (resource.kind === "mcp") return holding.mcp?.find((held) => held.name === resource.name)
   return holding.endpoints.find((held) => held.class === resource.class && held.name === resource.name)
 }
 
 function refusalOf(holding: NodeHolding, resource: HubResource) {
   if (resource.kind === "account") return holding.refused?.find((refusal) => refusal.slug === resource.provider)?.code
+  if (resource.kind === "mcp") return holding.refused_mcp?.find((refusal) => refusal.name === resource.name)?.code
   return holding.refused_endpoints?.find((refusal) => refusal.class === resource.class && refusal.name === resource.name)?.code
 }
 
@@ -79,6 +104,12 @@ function edited(edits: ReadonlyMap<string, boolean>, row: NodeRow, on: boolean):
   return next
 }
 
+/** `earlier` with the outcome of each node `answered` names replaced by the new one, so a retry keeps the rest. */
+function mergedOutcomes(earlier: readonly NodeOutcome[], answered: readonly NodeOutcome[]): NodeOutcome[] {
+  const nodes = new Set(answered.map((result) => result.node))
+  return [...earlier.filter((result) => !nodes.has(result.node)), ...answered]
+}
+
 /** The labels of the nodes whose hold on `resource` differs between two reads. */
 export function movedBetween(before: AssignmentsReply, after: AssignmentsReply, resource: HubResource): string[] {
   const held = (reply: AssignmentsReply) => new Map(reply.nodes.map((holding) => [holding.node, heldBy(holding, resource) !== undefined]))
@@ -86,11 +117,13 @@ export function movedBetween(before: AssignmentsReply, after: AssignmentsReply, 
   return after.nodes.filter((holding) => (was.get(holding.node) ?? false) !== (heldBy(holding, resource) !== undefined)).map((holding) => holding.label)
 }
 
-/** Which nodes may use `resource`, changed for many nodes in one save while `open`. Edits are kept as what the user
- * changed, never as a whole list, so a save after a conflict sends only the nodes the refused save would have changed,
- * against what the hub holds now. A conflict reads the list again, names the nodes that moved, and goes back to
- * review. `onChanged` hears each save that changed something. */
-export function useManageNodes(resource: HubResource, open: boolean, onChanged?: () => void) {
+/** Which nodes may use `resource`, changed for many nodes in one save while `open`, and with `hub` whether this hub
+ * uses it itself, saved first. Edits are kept as what the user changed, never as a whole list, so a save after a
+ * conflict sends only what the refused save would have changed, against what holds now. A conflict reads again, names
+ * what moved, and goes back to review. What a save did for this hub and for each node stays until a later save
+ * answers for it, so neither a failed node write nor a retry loses the other. `onChanged` hears each save that changed
+ * something. */
+export function useManageNodes(resource: HubResource, open: boolean, onChanged?: () => void, hub?: HubSide) {
   const client = useApp((state) => state.hubAccountsClient)
   const listed = useApp(listedNodes)
   const [reply, setReply] = useState<AssignmentsReply | null>(null)
@@ -103,6 +136,10 @@ export function useManageNodes(resource: HubResource, open: boolean, onChanged?:
   const [saving, setSaving] = useState(false)
   const [saveFailure, setSaveFailure] = useState<string | null>(null)
   const [moved, setMoved] = useState<string[] | null>(null)
+  const [hubMoved, setHubMoved] = useState(false)
+  const [hubEdit, setHubEdit] = useState<boolean | null>(null)
+  const [hubResult, setHubResult] = useState<HubOutcome | null>(null)
+  const [hubSubmitted, setHubSubmitted] = useState<boolean | null>(null)
 
   useEffect(() => {
     if (!open) return
@@ -115,6 +152,9 @@ export function useManageNodes(resource: HubResource, open: boolean, onChanged?:
     setResults([])
     setSaveFailure(null)
     setMoved(null)
+    setHubMoved(false)
+    setHubEdit(null)
+    setHubResult(null)
     client.assignments(cancel.signal).then(
       (read) => { if (!cancel.signal.aborted) setReply(read) },
       (error: unknown) => { if (!cancel.signal.aborted) setFailure(messageOf(error)) },
@@ -129,26 +169,63 @@ export function useManageNodes(resource: HubResource, open: boolean, onChanged?:
   const label = (node: string) => reply?.nodes.find((holding) => holding.node === node)?.label ?? node.slice(0, SHORT_ID)
 
   const choose = (row: NodeRow, on: boolean) => setEdits(edited(edits, row, on))
+  const hubChosen = hub !== undefined && (hubEdit ?? hub.on)
+  /** What saving sets this hub's own use to, or null when it changes nothing there. */
+  const hubChange = hub !== undefined && hubEdit !== null && hubEdit !== hub.on ? hubEdit : null
+  const chooseHub = (on: boolean) => setHubEdit(hub === undefined || on === hub.on ? null : on)
 
-  /** Chooses every changeable row matching the search, or none of them once all are chosen. */
+  /** Chooses every changeable row matching the search, and this hub's, or none of them once all are chosen. */
   const chooseMatching = (lendable: boolean) => {
     const shown = matching(rows, query).filter((row) => changeable(row, lendable))
-    const on = !shown.every(chosen)
+    const withHub = hub?.changeable === true
+    const on = !(shown.every(chosen) && (!withHub || hubChosen))
     setEdits(shown.reduce((next, row) => edited(next, row, on), new Map(edits)))
+    if (withHub) chooseHub(on)
   }
 
-  const submit = async (wanted: ReadonlyMap<string, boolean>) => {
+  /** Sets this hub's own use to `on`, answering what it did, or null once it changed since it was read, after reading
+   * it again and going back to review with `delta` still to save. */
+  const submitHub = async (on: boolean, delta: ReadonlyMap<string, boolean>): Promise<HubOutcome | null> => {
+    if (hub === undefined) return null
+    const set = await hub.set(on)
+    if (set.outcome === "done") return { on }
+    if (set.outcome === "refused") return { on, refused: set.reason }
+    await hub.reread()
+    setHubMoved(true)
+    setMoved([])
+    setHubEdit(on)
+    setEdits(delta)
+    setStep("review")
+    return null
+  }
+
+  const submit = async (wanted: ReadonlyMap<string, boolean>, wantedHub: boolean | null) => {
     if (reply === null) return
     const planned = planOf(rows, wanted)
     const delta = editsOf(planned)
     const change: AssignmentChange = { resource, add: planned.add.map((row) => ({ node: row.id })), remove: planned.remove.map((row) => ({ node: row.id })) }
     setSaving(true)
     setSaveFailure(null)
+    setHubMoved(false)
     try {
+      if (wantedHub !== null) {
+        const hubDone = await submitHub(wantedHub, delta)
+        if (hubDone === null) return
+        setHubResult(hubDone)
+        setHubEdit(null)
+        setHubSubmitted(wantedHub)
+        if (hubDone.refused === undefined) onChanged?.()
+      }
+      if (change.add.length + change.remove.length === 0) {
+        setEdits(new Map())
+        setMoved(null)
+        setStep("results")
+        return
+      }
       const answer = await client.changeAssignments(reply.revision, [change])
       setReply(answer)
-      setResults(answer.results ?? [])
-      setSubmitted(delta)
+      setResults((earlier) => mergedOutcomes(earlier, answer.results ?? []))
+      setSubmitted((earlier) => new Map([...earlier, ...delta]))
       setEdits(new Map())
       setMoved(null)
       setStep("results")
@@ -173,8 +250,16 @@ export function useManageNodes(resource: HubResource, open: boolean, onChanged?:
   }
 
   const failed = results.filter((result) => result.outcome === "refused")
-  /** Sends again what the last save wanted for each node it refused. */
-  const retryFailed = () => submit(new Map(failed.flatMap((result) => (submitted.has(result.node) ? [[result.node, submitted.get(result.node) === true] as const] : []))))
+  const hubFailed = hubResult?.refused !== undefined
+  /** Sends again what the last save wanted for each node it refused, and for this hub when it refused that. */
+  const retryFailed = () => submit(
+    new Map(failed.flatMap((result) => (submitted.has(result.node) ? [[result.node, submitted.get(result.node) === true] as const] : []))),
+    hubFailed ? hubSubmitted : null,
+  )
+  const changes = plan.add.length + plan.remove.length + (hubChange === null ? 0 : 1)
 
-  return { reply, failure, rows, plan, chosen, label, choose, chooseMatching, query, setQuery, step, setStep, save: () => submit(edits), retryFailed, results, failed, saving, saveFailure, moved }
+  return {
+    reply, failure, rows, plan, changes, chosen, label, choose, chooseMatching, query, setQuery, step, setStep, save: () => submit(edits, hubChange), retryFailed, results,
+    failed, hubFailed, saving, saveFailure, moved, hubMoved, hubChosen, hubChange, chooseHub, hubResult,
+  }
 }

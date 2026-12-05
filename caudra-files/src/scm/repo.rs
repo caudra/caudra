@@ -5,18 +5,25 @@
 //! unstaging points it back at `HEAD`, and both drop the cached tree extension
 //! so the next reader rebuilds it rather than trusting a stale one.
 
+#[cfg(test)]
+use std::cell::{Cell, RefCell};
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::collections::{BTreeSet, BinaryHeap, HashMap, HashSet};
 use std::error::Error;
 use std::fmt::Display;
 use std::fs;
-use std::io::BufWriter;
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::io::{self, BufWriter, Write};
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex, PoisonError};
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use caudra_engine::{MEBIBYTE, process};
+use gix::Error as GixError;
 use gix::ObjectId;
+use gix::Reference;
 use gix::Repository;
 use gix::attrs::StateRef;
 use gix::bstr::{BStr, ByteSlice};
@@ -26,10 +33,12 @@ use gix::diff::Rewrites;
 use gix::diff::blob::Platform as DiffCache;
 use gix::dir::entry::Kind as DiskKind;
 use gix::fs::SharedPermissions;
+use gix::hash::Kind as HashKind;
 use gix::index::entry::{Flags, Mode, Stage, Stat};
 use gix::lock::File as LockFile;
 use gix::lock::acquire::Fail;
 use gix::object::Kind;
+use gix::object::tree::EntryKind;
 use gix::object::tree::diff::{Action, Change as TreeChange, ChangeDetached};
 use gix::odb::find::Header;
 use gix::prelude::TreeDiffChangeExt;
@@ -47,18 +56,24 @@ use gix::traverse::commit::simple::CommitTimeOrder;
 use gix::url::Scheme;
 use gix::worktree::stack::state::attributes::Source as AttributeSource;
 use serde::{Deserialize, Serialize};
+use tempfile::Builder;
 use tracing::{debug, warn};
 use workcell_git::{MAX_DELTA_CHAIN, MAX_OBJECT_ALLOCATION_BYTES};
 
-use crate::fs::confined::{MAX_FILE_BYTES, MAX_GRAPH_BYTES};
+use crate::fs::confined::{self, MAX_FILE_BYTES, MAX_GRAPH_BYTES, Root};
+use crate::fs::read::SaveError;
+use crate::fs::swap::{Replacement, Swap};
 use crate::fs::tree::GitMark;
-use crate::scm::graph::{self, GraphCommit, GraphContext, GraphLayout};
+use crate::scm::engine::{Checked, Engine, Entry, EntryAt, MAX_RESTORED_BYTES};
+use crate::scm::graph::{self, GraphCommit, GraphContext, GraphLayout, GraphRow};
 use crate::scm::remote::{NamedWebRemote, WebRemote};
+use conflict::index_kind;
 
 mod compare;
 mod conflict;
 mod file_log;
 mod hunk;
+mod mention;
 mod merge;
 mod revision;
 mod templates;
@@ -76,6 +91,8 @@ pub use file_log::{FileLog, FileRevision};
 pub use hunk::{
     HUNK_OUTSIDE, HunkAction, HunkEdit, HunkError, LineRange, NO_HUNK_SIDE, STALE_HUNK,
 };
+pub use mention::{COMMIT_FILES, ChangeKind, CommitDetail, CommitFile, CommitSummary};
+pub(in crate::scm) use mention::{detail_of, log_of};
 pub use merge::{MERGE_CONFLICT_FILES, MergeConflict, MergeConflictKind, Mergeability};
 pub(in crate::scm) use revision::RevisionReader;
 pub use templates::{MAX_TEMPLATE_BYTES, Template, TemplatePaths};
@@ -83,6 +100,12 @@ pub use templates::{MAX_TEMPLATE_BYTES, Template, TemplatePaths};
 pub const NOT_UTF8_SOURCE: &str = "is not a UTF-8 path, so a permission check cannot name it";
 pub const SEPARATE_REPOSITORY: &str =
     "is a separate git repository. Open it on its own to see or commit its changes";
+pub const UNMERGED: &str = "has a merge conflict. Resolve it before discarding it";
+pub const FOLDER_IN_HEAD: &str = "is a folder in HEAD. Unstage the files inside it instead";
+pub const CHANGED_WHILE_WRITING: &str =
+    "changed while this change was being written, so nothing was written. Refresh and try again";
+/// What a discard's folder of blobs read from git is named after, in the git directory.
+const DISCARD_PREFIX: &str = "caudra-discard-";
 const LOG_LIMIT: usize = 200;
 const GRAPH_EXTENSION: &str = "cgraph";
 pub(crate) const ID_LENGTH: usize = 7;
@@ -91,6 +114,17 @@ pub(crate) const ID_LENGTH: usize = 7;
 pub const HISTORY_WALK_LIMIT: usize = 10_000;
 /// The most commits one history page returns, whatever the caller asked for.
 pub const HISTORY_PAGE_LIMIT: usize = 500;
+/// The most bytes of JSON one graph page's commits and rows take, so a page of long messages or
+/// many lanes still fits the git engine's answer. The next page goes on where it stopped.
+pub(in crate::scm) const MAX_GRAPH_PAGE_BYTES: usize = 12 * MIB;
+/// The most bytes of a commit's subject, author or email a history page carries.
+pub(in crate::scm) const MAX_PAGE_LINE_BYTES: usize = 4 * 1024;
+/// The most bytes of a commit's body a history page carries.
+const MAX_PAGE_BODY_BYTES: usize = 64 * 1024;
+/// What ends a subject, author or email a history page cut short.
+pub const LINE_CUT: &str = "…";
+/// What ends a body a history page cut short.
+pub const BODY_CUT: &str = "\n\n(The rest of this message is too long to show here.)";
 /// What a detached `HEAD` is called among the refs of its commit.
 const DETACHED_HEAD: &str = "HEAD";
 const HEAD: &str = "HEAD";
@@ -125,7 +159,7 @@ pub const MAX_DIVERGENCE: usize = 1_000;
 /// so an unrelated or long-diverged branch costs a bounded walk.
 const COMPARE_BUDGET: usize = 20_000;
 /// How many compared pairs of commits stay remembered across calls.
-const MAX_REMEMBERED_COMPARISONS: usize = 4_096;
+pub(super) const MAX_REMEMBERED_COMPARISONS: usize = 4_096;
 /// The folder of the common git directory that holds each linked worktree's.
 const LINKED_WORKTREES: &str = "worktrees";
 /// The commits [`Repo::branch_states`] keeps decoded while it walks from one
@@ -135,6 +169,8 @@ const OPTION_PREFIX: char = '-';
 /// How long an index write waits, backing off, for another git process to
 /// release `index.lock`. `git status` takes it briefly to refresh stat data.
 const INDEX_LOCK_WAIT: Duration = Duration::from_secs(1);
+#[cfg(test)]
+pub(super) const INDEX_WRITE_FAILED: &str = "the index could not be written";
 /// The attribute `binary` unsets, and `-diff` unsets on its own.
 const DIFF_ATTRIBUTE: &str = "diff";
 /// The longest revision a caller may name a commit by.
@@ -168,6 +204,12 @@ pub enum ScmError {
     UnknownCommit(String),
     #[error("{0} {SEPARATE_REPOSITORY}")]
     NestedRepository(String),
+    #[error("{0} {FOLDER_IN_HEAD}")]
+    FolderInHead(String),
+    #[error("{0} {UNMERGED}")]
+    Unmerged(String),
+    #[error("{0} {CHANGED_WHILE_WRITING}")]
+    Changed(String),
     #[error("{0} {INVALID_REVISION}")]
     InvalidRevision(String),
     #[error("nothing is at {0} on that side")]
@@ -269,6 +311,16 @@ pub enum IndexKind {
     Symlink,
 }
 
+impl IndexKind {
+    pub(super) fn mode(&self) -> Mode {
+        match self {
+            Self::File => Mode::FILE,
+            Self::Executable => Mode::FILE_EXECUTABLE,
+            Self::Symlink => Mode::SYMLINK,
+        }
+    }
+}
+
 pub struct IndexedFile {
     pub bytes: Vec<u8>,
     pub kind: IndexKind,
@@ -295,7 +347,7 @@ pub struct LineStats {
 }
 
 /// The tips a history walk starts from.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum HistorySource {
     /// `HEAD` and the branch the checked-out branch tracks, if any.
     Auto,
@@ -338,7 +390,7 @@ pub struct Ref {
     pub name: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HistoryCommit {
     #[serde(flatten)]
     pub commit: Commit,
@@ -351,7 +403,7 @@ pub struct HistoryCommit {
     pub remote_only: bool,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HistoryPage {
     /// Children always before their parents, the newer commit first among
     /// those that could go next.
@@ -366,7 +418,7 @@ pub struct HistoryPage {
     pub shallow: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GraphPage {
     #[serde(flatten)]
     pub history: HistoryPage,
@@ -377,7 +429,7 @@ pub struct GraphPage {
 }
 
 /// The branch the checked-out branch tracks, and how the two have moved apart.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Upstream {
     /// Short form, such as `origin/main`.
     pub name: String,
@@ -391,14 +443,14 @@ pub struct Upstream {
     pub merge_base: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RefTarget {
     pub name: String,
     /// The commit the ref points at, an annotated tag peeled to it.
     pub target: String,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Refs {
     pub branches: Vec<RefTarget>,
     pub remotes: Vec<RefTarget>,
@@ -406,19 +458,66 @@ pub struct Refs {
     /// The checked-out branch, also before its first commit; `None` when
     /// `HEAD` is detached.
     pub current: Option<String>,
+    /// Set when the lists leave names out, as a repository with more refs than one answer holds.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
+}
+
+/// A branch, remote branch or tag an operation names.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NamedRef {
+    pub kind: RefKind,
+    pub name: String,
+    /// The commit the ref points at, an annotated tag peeled to it. `None` where it points at
+    /// another kind of object, or at nothing the repository holds.
+    pub commit: Option<String>,
+}
+
+/// The refs that exist of those an operation names, and the checked-out branch.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NamedRefs {
+    pub found: Vec<NamedRef>,
+    /// The checked-out branch, also before its first commit; `None` when `HEAD` is detached.
+    pub current: Option<String>,
+}
+
+impl NamedRefs {
+    /// Whether a ref of `kind` named `name` exists.
+    pub fn has(&self, kind: RefKind, name: &str) -> bool {
+        self.found
+            .iter()
+            .any(|found| found.kind == kind && found.name == name)
+    }
+
+    /// The commit of the first of the local branch, remote branch and tag named `name` that
+    /// points at one.
+    pub fn commit(&self, name: &str) -> Option<&str> {
+        [RefKind::Branch, RefKind::Remote, RefKind::Tag]
+            .into_iter()
+            .find_map(|kind| {
+                self.found
+                    .iter()
+                    .find(|found| found.kind == kind && found.name == name)?
+                    .commit
+                    .as_deref()
+            })
+    }
 }
 
 /// Every branch and remote branch beside the branch it tracks and beside the
 /// repository's default branch.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BranchStates {
     /// The branch the others merge into, such as `origin/main`; `None` when
     /// nothing names one and neither `main` nor `master` exists.
     pub default: Option<RefTarget>,
     pub branches: Vec<BranchState>,
+    /// Set when `branches` leaves some out, as a repository with more than one answer holds.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BranchState {
     pub name: String,
     /// [`RefKind::Branch`] or [`RefKind::Remote`].
@@ -431,7 +530,7 @@ pub struct BranchState {
     pub base: Option<BaseState>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Divergence {
     pub name: String,
     /// Each count stops past [`MAX_DIVERGENCE`].
@@ -439,7 +538,7 @@ pub struct Divergence {
     pub behind: usize,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "lowercase")]
 pub enum BaseState {
     /// The default branch has every commit of the branch.
@@ -452,7 +551,7 @@ pub enum BaseState {
 }
 
 /// One entry of the stash.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Stash {
     /// The `n` of `stash@{n}`, which shifts as newer entries come and go.
     pub index: usize,
@@ -463,6 +562,17 @@ pub struct Stash {
     pub branch: Option<String>,
     /// Seconds since the Unix epoch.
     pub committed: i64,
+}
+
+/// Where `HEAD` stands against another commit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Diverged {
+    pub head: String,
+    pub base: String,
+    /// Commits `HEAD` reaches that the other does not.
+    pub ahead: usize,
+    /// Commits the other reaches that `HEAD` does not.
+    pub behind: usize,
 }
 
 /// One commit of a walk, as much as ordering it needs.
@@ -484,12 +594,17 @@ struct Topology {
 #[derive(Clone)]
 pub struct Repo {
     git_dir: PathBuf,
+    common_dir: PathBuf,
     workdir: PathBuf,
 }
 
 impl Repo {
     /// Walks up from `root` looking for a repository, so opening a workbench
     /// inside a subdirectory still finds it.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "a metadata helper: finds the repository's paths"
+    )]
     pub fn discover(root: &Path) -> Result<Self, ScmError> {
         let repo = workcell_git::discover(root).map_err(read_error)?;
         Self::at(&repo).ok_or_else(|| ScmError::NotARepository(root.to_path_buf()))
@@ -499,6 +614,7 @@ impl Repo {
     pub(super) fn at(repo: &Repository) -> Option<Self> {
         Some(Self {
             git_dir: repo.git_dir().to_path_buf(),
+            common_dir: repo.common_dir().to_path_buf(),
             workdir: repo.workdir()?.to_path_buf(),
         })
     }
@@ -507,6 +623,10 @@ impl Repo {
     /// snapshot it keeps until the file's modification time moves on, and a
     /// pane that stages and then reads straight back beats that clock: a shared
     /// handle would report the index it staged against.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the open of the metadata helpers and index writes, which read no objects; the reads behind it run in the git engine"
+    )]
     fn open(&self) -> Result<Repository, ScmError> {
         workcell_git::open(&self.git_dir).map_err(read_error)
     }
@@ -522,7 +642,12 @@ impl Repo {
     /// The canonical git directory every worktree of the repository shares,
     /// which names the repository whichever worktree it is opened from.
     pub fn common_dir(&self) -> Result<PathBuf, ScmError> {
-        self.open()?.common_dir().canonicalize().map_err(read_error)
+        self.common_dir.canonicalize().map_err(read_error)
+    }
+
+    /// The kind of hash the repository names its objects by.
+    pub(in crate::scm) fn object_hash(&self) -> Result<HashKind, ScmError> {
+        Ok(self.open()?.object_hash())
     }
 
     /// Whether the repository is a shallow clone, missing the history past
@@ -543,12 +668,17 @@ impl Repo {
         head_label(&self.open().ok()?)
     }
 
-    pub fn status(&self) -> Result<Vec<Change>, ScmError> {
+    #[cfg(test)]
+    pub(in crate::scm) fn status(&self) -> Result<Vec<Change>, ScmError> {
         self.status_on(None)
     }
 
     /// [`Self::status`] checking tracked files for modification on at most `threads` threads,
     /// or on as many as gix picks for this system.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "worker-side: only the git engine's job handler reaches it"
+    )]
     pub(super) fn status_on(&self, threads: Option<usize>) -> Result<Vec<Change>, ScmError> {
         let repo = self.open()?;
         let platform = repo
@@ -591,7 +721,8 @@ impl Repo {
         Ok(changes)
     }
 
-    pub fn log(&self) -> Result<Vec<Commit>, ScmError> {
+    #[cfg(test)]
+    pub(in crate::scm) fn log(&self) -> Result<Vec<Commit>, ScmError> {
         let mut commits = self.log_page(0, LOG_LIMIT)?;
         for commit in &mut commits {
             commit.id.truncate(ID_LENGTH);
@@ -602,7 +733,11 @@ impl Repo {
         Ok(commits)
     }
 
-    pub fn log_page(&self, offset: usize, limit: usize) -> Result<Vec<Commit>, ScmError> {
+    pub(in crate::scm) fn log_page(
+        &self,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Vec<Commit>, ScmError> {
         let repo = self.open()?;
         let Ok(head) = repo.head_id() else {
             return Ok(Vec::new());
@@ -615,9 +750,10 @@ impl Repo {
             .collect()
     }
 
+    #[cfg(test)]
     /// One page of the history `source` reaches, in topological order, each
     /// commit with the refs that point at it whichever source asked.
-    pub fn history(
+    pub(in crate::scm) fn history(
         &self,
         source: &HistorySource,
         offset: usize,
@@ -630,7 +766,7 @@ impl Repo {
     /// A page of [`Repo::history`] with its graph laid out. The layout runs
     /// from the first commit whatever the page, so lanes and colours agree
     /// from one page to the next.
-    pub fn graph(
+    pub(in crate::scm) fn graph(
         &self,
         source: &HistorySource,
         offset: usize,
@@ -648,10 +784,10 @@ impl Repo {
             .iter()
             .filter_map(|(id, refs)| Some((id.to_string(), lane_name(refs, &remotes)?.to_owned())))
             .collect();
-        let history = page_of(&repo, &mut topology, offset, limit)?;
+        let mut history = page_of(&repo, &mut topology, offset, limit)?;
         let upstream = self.upstream()?;
-        let window = offset..offset + history.commits.len();
-        let lineage = lineage(&repo, &topology.nodes, window.end);
+        let end = offset + history.commits.len();
+        let lineage = lineage(&repo, &topology.nodes, end);
         let commits: Vec<GraphCommit<'_>> = lineage
             .iter()
             .map(|(id, parents)| GraphCommit { id, parents })
@@ -661,14 +797,21 @@ impl Repo {
             .iter()
             .map(ObjectId::to_string)
             .collect();
+        let head = history.head.clone();
         let context = GraphContext {
-            head: history.head.as_deref(),
+            head: head.as_deref(),
             upstream: upstream.as_ref(),
             changes: *source == HistorySource::Auto,
             remote_only: Some(&remote_only),
             lane_names: Some(&lane_names),
         };
-        let layout = graph::layout(&commits, &context, window);
+        let mut layout = graph::layout(&commits, &context, offset..end);
+        let fitting = fitting(&history.commits, &layout.rows, MAX_GRAPH_PAGE_BYTES);
+        if fitting < history.commits.len() {
+            history.commits.truncate(fitting);
+            history.next = Some(offset + fitting);
+            layout = graph::layout(&commits, &context, offset..offset + fitting);
+        }
         Ok(GraphPage {
             history,
             layout,
@@ -678,7 +821,11 @@ impl Repo {
 
     /// The branch the checked-out branch tracks. `None` when `HEAD` is
     /// detached or the branch tracks nothing.
-    pub fn upstream(&self) -> Result<Option<Upstream>, ScmError> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "worker-side: only the git engine's job handler reaches it"
+    )]
+    pub(in crate::scm) fn upstream(&self) -> Result<Option<Upstream>, ScmError> {
         let repo = self.open()?;
         let Some(branch) = repo.head_name().map_err(read_error)? else {
             return Ok(None);
@@ -708,7 +855,7 @@ impl Repo {
         }))
     }
 
-    pub fn refs(&self) -> Result<Refs, ScmError> {
+    pub(in crate::scm) fn refs(&self) -> Result<Refs, ScmError> {
         let repo = self.open()?;
         let current = repo.head_name().map_err(read_error)?;
         let mut refs = Refs {
@@ -729,9 +876,52 @@ impl Repo {
         Ok(refs)
     }
 
+    /// The branches, remote branches and tags named one of `names` that exist, each looked up
+    /// by its full name, so no other ref is read.
+    pub(in crate::scm) fn refs_named<'name>(
+        &self,
+        names: impl IntoIterator<Item = &'name str>,
+    ) -> Result<NamedRefs, ScmError> {
+        let repo = self.open()?;
+        let current = repo.head_name().map_err(read_error)?;
+        let names: BTreeSet<&str> = names.into_iter().collect();
+        let mut found = Vec::new();
+        for (kind, prefix) in [
+            (RefKind::Branch, BRANCH_PREFIX),
+            (RefKind::Remote, REMOTE_PREFIX),
+            (RefKind::Tag, TAG_PREFIX),
+        ] {
+            for name in &names {
+                let Ok(full_name) = FullName::try_from(format!("{prefix}{name}")) else {
+                    continue;
+                };
+                let reference = match repo.try_find_reference(full_name.as_ref()) {
+                    Ok(reference) => reference,
+                    Err(error) if too_long_for_a_file(&error) => None,
+                    Err(error) => return Err(read_error(error)),
+                };
+                let Some(mut reference) = reference.filter(|reference| {
+                    reference.name() == full_name.as_ref()
+                        && !matches!(reference.target(), TargetRef::Symbolic(_))
+                }) else {
+                    continue;
+                };
+                found.push(NamedRef {
+                    kind,
+                    name: (*name).to_owned(),
+                    commit: peeled_commit(&repo, &mut reference).map(|id| id.to_string()),
+                });
+            }
+        }
+        Ok(NamedRefs {
+            found,
+            current: current.map(|name| name.shorten().to_string()),
+        })
+    }
+
     /// The branches, remote branches and tags naming the commit `id`, the checked-out branch
     /// first.
-    pub fn refs_at(&self, id: &str) -> Result<Vec<Ref>, ScmError> {
+    pub(in crate::scm) fn refs_at(&self, id: &str) -> Result<Vec<Ref>, ScmError> {
         let id = ObjectId::from_hex(id.as_bytes()).map_err(read_error)?;
         let repo = self.open()?;
         let current = repo.head_name().map_err(read_error)?;
@@ -751,91 +941,35 @@ impl Repo {
         Ok(named)
     }
 
+    #[cfg(test)]
     /// Each branch and remote branch against its upstream and against the
     /// default branch. Each comparison reads at most [`COMPARE_BUDGET`]
     /// commits and leaves its state out past that, and comparisons of tips
     /// that have not moved are remembered from an earlier call.
     /// [`Repo::refs`] stays cheap for the operations that only need names.
-    pub fn branch_states(&self) -> Result<BranchStates, ScmError> {
-        let mut repo = self.open()?;
-        repo.object_cache_size_if_unset(STATES_OBJECT_CACHE);
-        let default = default_branch(&repo);
-        let remotes: Vec<String> = repo
-            .remote_names()
+    pub(in crate::scm) fn branch_states(&self) -> Result<BranchStates, ScmError> {
+        let repo = self.open()?;
+        let lineage = lineage_of(&repo, self.common_dir()?)?;
+        states_of(repo, lineage)
+    }
+
+    /// [`Self::branch_states`] knowing the comparisons in `known` from an earlier call, and the
+    /// comparisons it made that `known` lacked, so the process that asked remembers them.
+    pub(super) fn branch_states_knowing(
+        &self,
+        known: Vec<KnownApart>,
+    ) -> Result<(BranchStates, Vec<KnownApart>), ScmError> {
+        let common_dir = self.common_dir()?;
+        let before: HashSet<KnownApart> = known.iter().cloned().collect();
+        remember(&common_dir, known)?;
+        let repo = self.open()?;
+        let lineage = lineage_of(&repo, common_dir.clone())?;
+        let states = states_of(repo, lineage)?;
+        let learned = remembered(&common_dir)
             .into_iter()
-            .map(|name| name.to_string())
+            .filter(|pair| !before.contains(pair))
             .collect();
-        let named: Vec<_> = named_refs(&repo)?
-            .into_iter()
-            .filter(|(reference, _)| matches!(reference.kind, RefKind::Branch | RefKind::Remote))
-            .map(|(reference, tip)| {
-                let tracked = (reference.kind == RefKind::Branch)
-                    .then(|| local_name(&reference.name))
-                    .flatten()
-                    .and_then(|full| tracking(&repo, full.as_ref()));
-                (reference, tip, tracked)
-            })
-            .collect();
-        // The default branch, the local branch of its name, and the branch
-        // that one tracks all stand for the same line.
-        let copies: HashSet<&str> = default
-            .iter()
-            .flat_map(|(default, _)| {
-                let local = split_remote_branch(default, remotes.iter().map(String::as_str))
-                    .map_or(default.as_str(), |(_, branch)| branch);
-                named
-                    .iter()
-                    .filter(move |(reference, _, _)| {
-                        reference.kind == RefKind::Branch && reference.name == local
-                    })
-                    .flat_map(|(reference, _, tracked)| {
-                        [
-                            Some(reference.name.as_str()),
-                            tracked.as_ref().map(|(name, _)| name.as_str()),
-                        ]
-                    })
-                    .flatten()
-                    .chain([default.as_str()])
-            })
-            .collect();
-        let commit_graph = repo.commit_graph_if_enabled().map_err(read_error)?;
-        let mut compare = Comparison::new(
-            repo.common_dir().to_owned(),
-            repo.revision_graph(commit_graph.as_ref()),
-            COMPARE_BUDGET,
-        );
-        let mut branches = Vec::with_capacity(named.len());
-        for (reference, tip, tracked) in &named {
-            let upstream = match tracked {
-                Some((name, Some(upstream))) => {
-                    compare.of(*tip, *upstream)?.map(|apart| Divergence {
-                        name: name.clone(),
-                        ahead: apart.left.min(MAX_DIVERGENCE + 1),
-                        behind: apart.right.min(MAX_DIVERGENCE + 1),
-                    })
-                }
-                _ => None,
-            };
-            let base = match &default {
-                Some((_, into)) if tip != into && !copies.contains(reference.name.as_str()) => {
-                    compare.of(*tip, *into)?.map(Apart::base)
-                }
-                _ => None,
-            };
-            branches.push(BranchState {
-                name: reference.name.clone(),
-                kind: reference.kind,
-                upstream,
-                base,
-            });
-        }
-        Ok(BranchStates {
-            default: default.map(|(name, id)| RefTarget {
-                name,
-                target: id.to_string(),
-            }),
-            branches,
-        })
+        Ok((states, learned))
     }
 
     /// The checked-out branch, also before its first commit; `None` when
@@ -987,7 +1121,11 @@ impl Repo {
 
     /// The commit `revision` names, which is a full or abbreviated id or any
     /// other revision git understands.
-    pub fn commit(&self, revision: &str) -> Result<Commit, ScmError> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "worker-side: only the git engine's job handler reaches it"
+    )]
+    pub(in crate::scm) fn commit(&self, revision: &str) -> Result<Commit, ScmError> {
         let repo = self.open()?;
         let id = repo
             .rev_parse_single(revision)
@@ -1000,12 +1138,20 @@ impl Repo {
     }
 
     /// The commit `HEAD` points at; `None` before the first commit.
-    pub fn head_commit(&self) -> Result<Option<Commit>, ScmError> {
+    pub(in crate::scm) fn head_commit(&self) -> Result<Option<Commit>, ScmError> {
         let repo = self.open()?;
         let Ok(head) = repo.head_id() else {
             return Ok(None);
         };
         commit_of(&repo, head.detach()).map(Some)
+    }
+
+    /// The id `HEAD` points at as its refs name it, never peeled, so no object is read; `None`
+    /// before the first commit.
+    pub fn head_id(&self) -> Result<Option<String>, ScmError> {
+        let repo = self.open()?;
+        let head = repo.head().map_err(read_error)?;
+        Ok(head.id().map(|id| id.to_string()))
     }
 
     /// Whether a merge is under way, which a commit concludes even when it
@@ -1034,7 +1180,7 @@ impl Repo {
     /// Whether every commit of the local branch `name` is in its upstream, or
     /// in `HEAD` when it tracks nothing that exists, which is when
     /// `git branch -d` deletes it.
-    pub fn branch_merged(&self, name: &str) -> Result<bool, ScmError> {
+    pub(in crate::scm) fn branch_merged(&self, name: &str) -> Result<bool, ScmError> {
         let repo = self.open()?;
         let full = format!("{BRANCH_PREFIX}{name}");
         let reference = repo
@@ -1073,7 +1219,7 @@ impl Repo {
     ///
     /// A root commit is read against the empty tree, so the first commit of a
     /// repository lists its files rather than failing.
-    pub fn commit_files(&self, id: &str) -> Result<CommitFiles, ScmError> {
+    pub(in crate::scm) fn commit_files(&self, id: &str) -> Result<CommitFiles, ScmError> {
         let repo = self.open()?;
         let (tree, parent) = self.sides_of(&repo, id)?;
         tree_files(&repo, &parent, &tree)
@@ -1082,17 +1228,22 @@ impl Repo {
     /// Every path that differs between the trees of `base` and `head`, the
     /// way [`Repo::commit_files`] lists one commit's: what a branch brought
     /// in since it left `base`, when `base` is where the two met.
-    pub fn range_files(&self, base: &str, head: &str) -> Result<CommitFiles, ScmError> {
+    pub(in crate::scm) fn range_files(
+        &self,
+        base: &str,
+        head: &str,
+    ) -> Result<CommitFiles, ScmError> {
         let repo = self.open()?;
         let (old, _) = self.sides_of(&repo, base)?;
         let (new, _) = self.sides_of(&repo, head)?;
         tree_files(&repo, &old, &new)
     }
 
+    #[cfg(test)]
     /// The two sides of one path a commit touched. A path absent from a side
     /// reads as empty, which is what an addition and a deletion are. A renamed
     /// path's old side is read at `from`.
-    pub fn commit_sides(
+    pub(in crate::scm) fn commit_sides(
         &self,
         id: &str,
         relative: &str,
@@ -1108,6 +1259,10 @@ impl Repo {
     /// A commit's tree and the tree it is read against, which is its first
     /// parent's or the empty one. Past a shallow clone's edge the parent was
     /// never fetched, so the commit reads as adding every file it has.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "worker-side: only the git engine's job handler reaches it"
+    )]
     fn sides_of<'a>(
         &self,
         repo: &'a Repository,
@@ -1131,12 +1286,13 @@ impl Repo {
         Ok((tree, parent))
     }
 
+    #[cfg(test)]
     /// The two sides of a change, as text. `staged` picks `HEAD` against the
     /// index; otherwise it is the index against what is on disk. A conflicted
     /// path has no index entry of its own, so what is on disk is read against
     /// `HEAD`, which is our side of the merge. A renamed path's old side is
     /// read at `from`.
-    pub fn sides(
+    pub(in crate::scm) fn sides(
         &self,
         relative: &str,
         from: Option<&str>,
@@ -1194,12 +1350,7 @@ impl Repo {
                     .write_blob(file.bytes)
                     .map_err(|error| ScmError::Write(error.to_string()))?
                     .detach();
-                let mode = match file.kind {
-                    IndexKind::File => Mode::FILE,
-                    IndexKind::Executable => Mode::FILE_EXECUTABLE,
-                    IndexKind::Symlink => Mode::SYMLINK,
-                };
-                Ok::<_, ScmError>((id, mode, Stat::default()))
+                Ok::<_, ScmError>((id, file.kind.mode(), Stat::default()))
             })
             .transpose()?;
         self.update_index(&repo, relative, file)
@@ -1212,25 +1363,7 @@ impl Repo {
         file: Option<(ObjectId, Mode, Stat)>,
     ) -> Result<(), ScmError> {
         self.edit_index(repo, |index| {
-            let name: &BStr = relative.into();
-            let Some((id, mode, stat)) = file else {
-                index.remove_entries(|_, entry, _| entry == name);
-                return Ok(());
-            };
-            index.remove_entries(|_, path, entry| {
-                path == name && entry.stage() != Stage::Unconflicted
-            });
-            match index.entry_mut_by_path_and_stage(name, Stage::Unconflicted) {
-                Some(entry) => {
-                    entry.id = id;
-                    entry.mode = mode;
-                    entry.stat = stat;
-                }
-                None => {
-                    index.dangerously_push_entry(stat, id, Flags::empty(), mode, name);
-                    index.sort_entries();
-                }
-            }
+            set_entry(index, relative, file);
             Ok(())
         })
     }
@@ -1245,6 +1378,37 @@ impl Repo {
         repo: &Repository,
         edit: impl FnOnce(&mut gix::index::File) -> Result<(), ScmError>,
     ) -> Result<(), ScmError> {
+        let mut locked = self.lock_index(repo, None)?;
+        edit(&mut locked.index)?;
+        locked.write()
+    }
+
+    /// `HEAD`'s commit and every stage the index holds of each of `paths`, read before the git
+    /// engine reads what a write starts from.
+    pub(super) fn basis(&self, repo: &Repository, paths: &[&str]) -> Result<Basis, ScmError> {
+        let index = self.open_index(repo)?;
+        Ok(Basis {
+            head: head_commit_id(repo)?,
+            entries: paths
+                .iter()
+                .map(|path| ((*path).to_owned(), staged(&index, path)))
+                .collect(),
+        })
+    }
+
+    /// Takes `index.lock` and reads the index it guards, refused as [`ScmError::Changed`] unless
+    /// `basis` still stands. Dropping the lock unwritten leaves the index as it was.
+    pub(super) fn lock_index(
+        &self,
+        repo: &Repository,
+        basis: Option<&Basis>,
+    ) -> Result<IndexLock, ScmError> {
+        #[cfg(test)]
+        if basis.is_some()
+            && let Some(meanwhile) = MEANWHILE.with_borrow_mut(Option::take)
+        {
+            meanwhile();
+        }
         let lock = LockFile::acquire_to_update_resource(
             repo.index_path(),
             Fail::AfterDurationWithBackoff(INDEX_LOCK_WAIT),
@@ -1252,33 +1416,31 @@ impl Repo {
             SharedPermissions::Umask,
         )
         .map_err(write_error)?;
-        let mut index = self.open_index(repo)?;
-        edit(&mut index)?;
-        let mut out = BufWriter::new(lock);
-        index
-            .write_to(&mut out, gix::index::write::Options::default())
-            .map_err(write_error)?;
-        out.into_inner()
-            .map_err(|error| write_error(error.error()))?
-            .commit()
-            .map_err(write_error)?;
-        Ok(())
+        let index = self.open_index(repo)?;
+        if let Some(basis) = basis {
+            if head_commit_id(repo)? != basis.head {
+                return Err(ScmError::Changed(HEAD.to_owned()));
+            }
+            if let Some((path, _)) = basis
+                .entries
+                .iter()
+                .find(|(path, entries)| staged(&index, path) != *entries)
+            {
+                return Err(ScmError::Changed(path.clone()));
+            }
+        }
+        Ok(IndexLock { lock, index })
     }
 
-    pub fn indexed_file(&self, relative: &str) -> Result<Option<IndexedFile>, ScmError> {
+    pub(super) fn indexed_file(&self, relative: &str) -> Result<Option<IndexedFile>, ScmError> {
         let repo = self.open()?;
         let index = self.open_index(&repo)?;
         index
             .entry_by_path_and_stage(relative.into(), Stage::Unconflicted)
             .map(|entry| {
-                let kind = match entry.mode {
-                    Mode::SYMLINK => IndexKind::Symlink,
-                    Mode::FILE_EXECUTABLE => IndexKind::Executable,
-                    _ => IndexKind::File,
-                };
                 Ok(IndexedFile {
                     bytes: bounded_blob(&repo, entry.id)?,
-                    kind,
+                    kind: index_kind(entry.mode),
                 })
             })
             .transpose()
@@ -1286,7 +1448,7 @@ impl Repo {
 
     /// The bytes of both sides of a change, read as [`Self::sides`] reads
     /// them, `None` for a side without the file.
-    pub fn side_bytes(
+    pub(in crate::scm) fn side_bytes(
         &self,
         relative: &str,
         from: Option<&str>,
@@ -1307,15 +1469,15 @@ impl Repo {
     }
 
     /// The path's bytes at `HEAD`, `None` when `HEAD` has no such file.
-    pub fn head_bytes(&self, relative: &str) -> Result<Option<Vec<u8>>, ScmError> {
+    pub(in crate::scm) fn head_bytes(&self, relative: &str) -> Result<Option<Vec<u8>>, ScmError> {
         let repo = self.open()?;
-        optional_blob(&repo, self.head_entry(&repo, relative)?.map(|(id, _)| id))
+        optional_blob(&repo, head_entry(&repo, relative)?.map(|(id, _)| id))
     }
 
     /// Whether `.gitattributes` keep the path out of text diffs: `binary`,
     /// or `diff` unset. A `diff=<driver>` names a textconv driver, which this
     /// never runs, so the file still diffs as its bytes decode.
-    pub fn diff_unset(&self, relative: &str) -> Result<bool, ScmError> {
+    pub(in crate::scm) fn diff_unset(&self, relative: &str) -> Result<bool, ScmError> {
         let repo = self.open()?;
         let index = repo.index_or_empty().map_err(read_error)?;
         let mut stack = repo
@@ -1333,7 +1495,7 @@ impl Repo {
 
     /// One path's side before and after `commit`, `None` for a side
     /// without the file.
-    pub fn commit_bytes(
+    pub(in crate::scm) fn commit_bytes(
         &self,
         commit: &str,
         relative: &str,
@@ -1350,7 +1512,7 @@ impl Repo {
 
     /// One path's side at `base` and at `head`, its `base` side read at
     /// `from` when it was renamed, `None` for a side without the file.
-    pub fn range_sides(
+    pub(in crate::scm) fn range_sides(
         &self,
         base: &str,
         head: &str,
@@ -1371,41 +1533,158 @@ impl Repo {
     /// is zeroed so the next status re-reads the file rather than trusting a
     /// stat that described the staged content.
     pub fn unstage(&self, relative: &str) -> Result<(), ScmError> {
+        self.unstage_all(&[relative])
+    }
+
+    /// [`Self::unstage`] for each of `paths`, all of them or none: their `HEAD` entries are read
+    /// in the git engine first, and the index is written once, only while `HEAD` and every entry
+    /// of `paths` are what they were before that read.
+    pub fn unstage_all(&self, paths: &[&str]) -> Result<(), ScmError> {
         let repo = self.open()?;
-        let head = self.head_entry(&repo, relative)?;
-        self.update_index(
-            &repo,
-            relative,
-            head.map(|(id, mode)| (id, mode, Stat::default())),
+        let basis = self.basis(&repo, paths)?;
+        let asks: Vec<_> = paths.iter().map(|path| (EntryAt::Head, *path)).collect();
+        let heads = self.entries(&basis, &asks, None)?;
+        let mut locked = self.lock_index(&repo, Some(&basis))?;
+        for (relative, head) in paths.iter().zip(heads) {
+            let file = head.map(|head| (head.id, head.mode, Stat::default()));
+            set_entry(&mut locked.index, relative, file);
+        }
+        locked.write()
+    }
+
+    /// The entries `asks` names, read in the git engine, `HEAD`'s at the commit `basis` names,
+    /// with the bytes of their blobs up to `limit` when it is given.
+    pub(super) fn entries(
+        &self,
+        basis: &Basis,
+        asks: &[(EntryAt, &str)],
+        limit: Option<u64>,
+    ) -> Result<Vec<Option<Entry>>, ScmError> {
+        Engine::current().entries(
+            &Checked::worktree(self)?,
+            basis.head_name().as_deref(),
+            asks,
+            limit,
+            &|| false,
         )
     }
 
-    /// Puts the indexed content back on disk, which is what makes a discarded
-    /// change disappear from both listings at once. An untracked file has
-    /// nothing to restore and is removed instead.
     /// Refuses a path that is another repository: reading, staging or
     /// discarding it as a file would fail, or delete a whole clone.
     pub fn refuse_repository(&self, relative: &str) -> Result<(), ScmError> {
         nested_repository(&self.workdir, relative)
     }
 
-    pub fn discard(&self, relative: &str) -> Result<(), ScmError> {
-        self.refuse_repository(relative)?;
+    /// What the index and the working tree hold of each of `paths` now, which a
+    /// [`Self::discard`] of them goes ahead from only while it still stands.
+    pub fn seen(&self, paths: &[&str]) -> Result<Vec<Seen>, ScmError> {
+        let index = self.open_index(&self.open()?)?;
+        paths
+            .iter()
+            .map(|path| {
+                Ok(Seen {
+                    relative: (*path).to_owned(),
+                    entries: staged(&index, path),
+                    worktree: Stamp::of(&self.workdir.join(path))?,
+                })
+            })
+            .collect()
+    }
+
+    /// Puts the index's content of each path `seen` names back on disk, which is what makes a
+    /// discarded change disappear from both listings at once, and removes a file the index has
+    /// no entry of. All of them or none: every blob is read in the git engine into a folder of
+    /// the git directory first, and the files are replaced while `index.lock` is held, only
+    /// while the index holds what it held before that read and each file on disk is what was
+    /// there then. Refuses as [`ScmError::Changed`] a path the index or the working tree moved
+    /// away from what `seen` holds, and a path with a merge conflict, which the index holds no
+    /// content of its own for.
+    pub fn discard(&self, seen: &[Seen]) -> Result<(), ScmError> {
+        let paths: Vec<&str> = seen.iter().map(Seen::relative).collect();
+        for path in &paths {
+            self.refuse_repository(path)?;
+        }
+        let root = Root::new(&self.workdir).map_err(write_error)?;
         let repo = self.open()?;
-        let path = self.workdir.join(relative);
-        match self.index_blob_bytes(&repo, relative.into())? {
-            Some(bytes) => {
-                if let Some(parent) = path.parent() {
-                    fs::create_dir_all(parent)
-                        .map_err(|error| ScmError::Write(error.to_string()))?;
-                }
-                fs::write(&path, bytes).map_err(|error| ScmError::Write(error.to_string()))
+        let basis = self.basis(&repo, &paths)?;
+        if let Some(path) = paths.iter().find(|path| basis.conflicted(path)) {
+            return Err(ScmError::Unmerged((*path).to_owned()));
+        }
+        let expected = paths
+            .iter()
+            .map(|path| root.present(path))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| self.file_error(error))?;
+        // After `expected`, so a file written while it was hashed is refused here.
+        for (seen, (_, entries)) in seen.iter().zip(&basis.entries) {
+            if seen.entries != *entries
+                || seen.worktree != Stamp::of(&self.workdir.join(&seen.relative))?
+            {
+                return Err(ScmError::Changed(seen.relative.clone()));
             }
-            None => match fs::remove_file(&path) {
-                Ok(()) => Ok(()),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                Err(error) => Err(ScmError::Write(error.to_string())),
+        }
+        let prepared = Builder::new()
+            .prefix(DISCARD_PREFIX)
+            .tempdir_in(&self.git_dir)
+            .map_err(write_error)?;
+        let asks: Vec<_> = paths.iter().map(|path| (EntryAt::Index, *path)).collect();
+        let mut blobs = Vec::with_capacity(paths.len());
+        Engine::current().entries_each(
+            &Checked::worktree(self)?,
+            None,
+            &asks,
+            Some(MAX_RESTORED_BYTES),
+            &|| false,
+            |entries| {
+                for entry in entries {
+                    blobs.push(match entry {
+                        None => None,
+                        Some(entry) => {
+                            let blob = prepared.path().join(blobs.len().to_string());
+                            fs::write(&blob, entry.bytes.unwrap_or_default())
+                                .map_err(write_error)?;
+                            Some((blob, entry.mode))
+                        }
+                    });
+                }
+                Ok::<_, ScmError>(())
             },
+        )?;
+        let mut swaps = Vec::with_capacity(paths.len());
+        for ((path, expected), blob) in paths.iter().zip(expected).zip(blobs) {
+            let replacement = match blob {
+                None => Replacement::Missing,
+                Some((blob, Mode::SYMLINK)) => {
+                    Replacement::Symlink(fs::read(blob).map_err(write_error)?)
+                }
+                Some((blob, mode)) => Replacement::File {
+                    contents: Box::new(fs::File::open(blob).map_err(write_error)?),
+                    executable: mode == Mode::FILE_EXECUTABLE,
+                },
+            };
+            swaps.push(Swap {
+                relative: (*path).to_owned(),
+                expected,
+                replacement,
+            });
+        }
+        let _locked = self.lock_index(&repo, Some(&basis))?;
+        root.swap(swaps)
+            .map_err(|error| self.file_error(error))?
+            .keep();
+        Ok(())
+    }
+
+    /// [`ScmError::Changed`] for a file a write found changed, else [`ScmError::Write`].
+    fn file_error(&self, error: confined::Error) -> ScmError {
+        match error {
+            confined::Error::Save(SaveError::Stale(path)) => ScmError::Changed(
+                path.strip_prefix(&self.workdir)
+                    .unwrap_or(&path)
+                    .display()
+                    .to_string(),
+            ),
+            error => write_error(error),
         }
     }
 
@@ -1423,36 +1702,15 @@ impl Repo {
         Ok(index)
     }
 
-    fn head_entry(
-        &self,
-        repo: &Repository,
-        relative: &str,
-    ) -> Result<Option<(gix::ObjectId, Mode)>, ScmError> {
-        let Ok(head) = repo.head_commit() else {
-            return Ok(None);
-        };
-        let mut tree = head.tree().map_err(read_error)?;
-        let Some(entry) = tree
-            .peel_to_entry_by_path(Path::new(relative))
-            .map_err(read_error)?
-        else {
-            return Ok(None);
-        };
-        let mode = match entry.mode().kind() {
-            gix::object::tree::EntryKind::BlobExecutable => Mode::FILE_EXECUTABLE,
-            gix::object::tree::EntryKind::Link => Mode::SYMLINK,
-            _ => Mode::FILE,
-        };
-        Ok(Some((entry.id().detach(), mode)))
-    }
-
+    #[cfg(test)]
     fn head_blob(&self, repo: &Repository, relative: &str) -> Result<Option<String>, ScmError> {
-        let Some((id, _)) = self.head_entry(repo, relative)? else {
+        let Some((id, _)) = head_entry(repo, relative)? else {
             return Ok(None);
         };
         Ok(Some(text_of(repo, id)?))
     }
 
+    #[cfg(test)]
     fn index_blob(&self, repo: &Repository, path: &BStr) -> Result<Option<String>, ScmError> {
         let Some(bytes) = self.index_blob_bytes(repo, path)? else {
             return Ok(None);
@@ -1460,6 +1718,11 @@ impl Repo {
         Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
     }
 
+    #[cfg(test)]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test-only: reads the blob a test checks"
+    )]
     fn index_blob_bytes(
         &self,
         repo: &Repository,
@@ -1472,6 +1735,329 @@ impl Repo {
         let object = repo.find_object(entry.id).map_err(read_error)?;
         Ok(Some(object.data.clone()))
     }
+}
+
+/// One stage of a path in the index.
+type Staged = (Stage, ObjectId, Mode);
+
+/// What [`Repo::seen`] read of one path: its index entries, and what stood in the working tree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Seen {
+    relative: String,
+    entries: Vec<Staged>,
+    worktree: Option<Stamp>,
+}
+
+impl Seen {
+    pub fn relative(&self) -> &str {
+        &self.relative
+    }
+}
+
+/// Enough of a working-tree entry's metadata to tell that it was written, replaced or retyped
+/// since, without reading it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Stamp {
+    kind: fs::FileType,
+    len: u64,
+    modified: Option<SystemTime>,
+    /// Device, inode, change time and mode, which no write leaves as they were.
+    #[cfg(unix)]
+    changed: (u64, u64, i64, i64, u32),
+}
+
+impl Stamp {
+    /// The stamp of what stands at `path`, `None` where nothing does.
+    fn of(path: &Path) -> Result<Option<Self>, ScmError> {
+        let metadata = match fs::symlink_metadata(path) {
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) =>
+            {
+                return Ok(None);
+            }
+            Err(error) => return Err(read_error(error)),
+            Ok(metadata) => metadata,
+        };
+        Ok(Some(Self {
+            kind: metadata.file_type(),
+            len: metadata.len(),
+            modified: metadata.modified().ok(),
+            #[cfg(unix)]
+            changed: (
+                metadata.dev(),
+                metadata.ino(),
+                metadata.ctime(),
+                metadata.ctime_nsec(),
+                metadata.mode(),
+            ),
+        }))
+    }
+}
+
+/// What a write's preparation starts from: `HEAD`'s commit and every stage the index holds of
+/// each path it writes. The write goes ahead only while all of it still stands.
+pub(super) struct Basis {
+    pub(super) head: Option<ObjectId>,
+    entries: Vec<(String, Vec<Staged>)>,
+}
+
+impl Basis {
+    /// Whether the index held more than its own entry of `relative`.
+    pub(super) fn conflicted(&self, relative: &str) -> bool {
+        self.entries
+            .iter()
+            .filter(|(path, _)| path == relative)
+            .flat_map(|(_, entries)| entries)
+            .any(|(stage, ..)| *stage != Stage::Unconflicted)
+    }
+
+    /// The blob and mode the index held at `stage` of `relative`.
+    pub(super) fn stage(&self, relative: &str, stage: Stage) -> Option<(ObjectId, Mode)> {
+        self.entries
+            .iter()
+            .filter(|(path, _)| path == relative)
+            .flat_map(|(_, entries)| entries)
+            .find(|(at, ..)| *at == stage)
+            .map(|(_, id, mode)| (*id, *mode))
+    }
+
+    /// `HEAD`'s commit as the git engine names it.
+    pub(super) fn head_name(&self) -> Option<String> {
+        self.head.map(|id| id.to_string())
+    }
+}
+
+/// `index.lock` held, and the index as it stood once it was taken.
+pub(super) struct IndexLock {
+    lock: LockFile,
+    pub(super) index: gix::index::File,
+}
+
+impl IndexLock {
+    /// Writes the index back and lets go of the lock.
+    pub(super) fn write(self) -> Result<(), ScmError> {
+        #[cfg(test)]
+        if FAIL_INDEX_WRITE.take() {
+            return Err(ScmError::Write(INDEX_WRITE_FAILED.to_owned()));
+        }
+        let mut out = BufWriter::new(self.lock);
+        self.index
+            .write_to(&mut out, gix::index::write::Options::default())
+            .map_err(write_error)?;
+        out.into_inner()
+            .map_err(|error| write_error(error.error()))?
+            .commit()
+            .map_err(write_error)?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// What a test makes happen once a write is prepared, just before it takes `index.lock`.
+    pub(super) static MEANWHILE: RefCell<Option<Box<dyn FnOnce()>>> =
+        const { RefCell::new(None) };
+    /// Whether the next index write a test makes fails once the lock is taken and the index read.
+    pub(super) static FAIL_INDEX_WRITE: Cell<bool> = const { Cell::new(false) };
+}
+
+fn staged(index: &gix::index::File, relative: &str) -> Vec<Staged> {
+    index
+        .entry_range(relative.into())
+        .map(|range| {
+            index.entries()[range]
+                .iter()
+                .map(|entry| (entry.stage(), entry.id, entry.mode))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Points the index's own entry of `relative` at `file`, dropping its conflict stages, or drops
+/// every entry of it without `file`.
+fn set_entry(index: &mut gix::index::File, relative: &str, file: Option<(ObjectId, Mode, Stat)>) {
+    let name: &BStr = relative.into();
+    let Some((id, mode, stat)) = file else {
+        index.remove_entries(|_, entry, _| entry == name);
+        return;
+    };
+    index.remove_entries(|_, path, entry| path == name && entry.stage() != Stage::Unconflicted);
+    match index.entry_mut_by_path_and_stage(name, Stage::Unconflicted) {
+        Some(entry) => {
+            entry.id = id;
+            entry.mode = mode;
+            entry.stat = stat;
+        }
+        None => {
+            index.dangerously_push_entry(stat, id, Flags::empty(), mode, name);
+            index.sort_entries();
+        }
+    }
+}
+
+/// The commit `HEAD` names, read from its refs alone, `None` before the first commit.
+fn head_commit_id(repo: &Repository) -> Result<Option<ObjectId>, ScmError> {
+    Ok(repo.head().map_err(read_error)?.id().map(|id| id.detach()))
+}
+
+/// The blob and mode of the file at `relative` in `HEAD` of `repo`, `None` when `HEAD` has no
+/// such file or no commit yet.
+pub(super) fn head_entry(
+    repo: &Repository,
+    relative: &str,
+) -> Result<Option<(ObjectId, Mode)>, ScmError> {
+    let Some(head) = head_commit_id(repo)? else {
+        return Ok(None);
+    };
+    commit_entry(repo, head, relative)
+}
+
+/// [`head_entry`] in the commit `commit` of `repo`.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "worker-side: only the git engine's job handler reaches it"
+)]
+pub(super) fn commit_entry(
+    repo: &Repository,
+    commit: ObjectId,
+    relative: &str,
+) -> Result<Option<(ObjectId, Mode)>, ScmError> {
+    let commit = repo.find_commit(commit).map_err(read_error)?;
+    let mut tree = commit.tree().map_err(read_error)?;
+    let Some(entry) = tree
+        .peel_to_entry_by_path(Path::new(relative))
+        .map_err(read_error)?
+    else {
+        return Ok(None);
+    };
+    let mode = match entry.mode().kind() {
+        EntryKind::Blob => Mode::FILE,
+        EntryKind::BlobExecutable => Mode::FILE_EXECUTABLE,
+        EntryKind::Link => Mode::SYMLINK,
+        EntryKind::Commit => Mode::COMMIT,
+        EntryKind::Tree => return Err(ScmError::FolderInHead(relative.to_owned())),
+    };
+    Ok(Some((entry.id().detach(), mode)))
+}
+
+/// Where `HEAD` of `repo` stands against the ref `reference` names in full: the commits each
+/// reaches that the other does not, each count stopping at `cap`. `None` when there is no such
+/// ref.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "worker-side: only the git engine's job handler reaches it"
+)]
+pub(super) fn diverged_of(
+    repo: &Repository,
+    reference: &str,
+    cap: usize,
+) -> Result<Option<Diverged>, ScmError> {
+    let Some(mut found) = repo.try_find_reference(reference).map_err(read_error)? else {
+        return Ok(None);
+    };
+    let base = found.peel_to_id().map_err(read_error)?.detach();
+    let head = repo.head_id().map_err(read_error)?.detach();
+    let count = |from, hidden| -> Result<usize, ScmError> {
+        let walk = repo.rev_walk([from]).with_hidden([hidden]).all();
+        walk.map_err(read_error)?
+            .take(cap)
+            .try_fold(0, |count, info| info.map(|_| count + 1))
+            .map_err(read_error)
+    };
+    let (ahead, behind) = match head == base {
+        true => (0, 0),
+        false => (count(head, base)?, count(base, head)?),
+    };
+    Ok(Some(Diverged {
+        head: head.to_string(),
+        base: base.to_string(),
+        ahead,
+        behind,
+    }))
+}
+
+/// [`Repo::branch_states`] of `repo`, its comparisons remembered under `lineage`.
+fn states_of(mut repo: Repository, lineage: Lineage) -> Result<BranchStates, ScmError> {
+    repo.object_cache_size_if_unset(STATES_OBJECT_CACHE);
+    let default = default_branch(&repo);
+    let remotes: Vec<String> = repo
+        .remote_names()
+        .into_iter()
+        .map(|name| name.to_string())
+        .collect();
+    let named: Vec<_> = named_refs(&repo)?
+        .into_iter()
+        .filter(|(reference, _)| matches!(reference.kind, RefKind::Branch | RefKind::Remote))
+        .map(|(reference, tip)| {
+            let tracked = (reference.kind == RefKind::Branch)
+                .then(|| local_name(&reference.name))
+                .flatten()
+                .and_then(|full| tracking(&repo, full.as_ref()));
+            (reference, tip, tracked)
+        })
+        .collect();
+    // The default branch, the local branch of its name, and the branch
+    // that one tracks all stand for the same line.
+    let copies: HashSet<&str> = default
+        .iter()
+        .flat_map(|(default, _)| {
+            let local = split_remote_branch(default, remotes.iter().map(String::as_str))
+                .map_or(default.as_str(), |(_, branch)| branch);
+            named
+                .iter()
+                .filter(move |(reference, _, _)| {
+                    reference.kind == RefKind::Branch && reference.name == local
+                })
+                .flat_map(|(reference, _, tracked)| {
+                    [
+                        Some(reference.name.as_str()),
+                        tracked.as_ref().map(|(name, _)| name.as_str()),
+                    ]
+                })
+                .flatten()
+                .chain([default.as_str()])
+        })
+        .collect();
+    let commit_graph = repo.commit_graph_if_enabled().map_err(read_error)?;
+    let mut compare = Comparison::new(
+        lineage,
+        repo.revision_graph(commit_graph.as_ref()),
+        COMPARE_BUDGET,
+    );
+    let mut branches = Vec::with_capacity(named.len());
+    for (reference, tip, tracked) in &named {
+        let upstream = match tracked {
+            Some((name, Some(upstream))) => compare.of(*tip, *upstream)?.map(|apart| Divergence {
+                name: name.clone(),
+                ahead: apart.left.min(MAX_DIVERGENCE + 1),
+                behind: apart.right.min(MAX_DIVERGENCE + 1),
+            }),
+            _ => None,
+        };
+        let base = match &default {
+            Some((_, into)) if tip != into && !copies.contains(reference.name.as_str()) => {
+                compare.of(*tip, *into)?.map(Apart::base)
+            }
+            _ => None,
+        };
+        branches.push(BranchState {
+            name: reference.name.clone(),
+            kind: reference.kind,
+            upstream,
+            base,
+        });
+    }
+    Ok(BranchStates {
+        default: default.map(|(name, id)| RefTarget {
+            name,
+            target: id.to_string(),
+        }),
+        branches,
+        truncated: false,
+    })
 }
 
 /// Whether git's config outside any repository sets `key`: the system's,
@@ -1574,6 +2160,10 @@ pub(super) fn read_error(error: impl Error + 'static) -> ScmError {
     ScmError::Read(error.to_string())
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "worker-side: only the git engine's job handler reaches it"
+)]
 fn commit_of(repo: &Repository, id: ObjectId) -> Result<Commit, ScmError> {
     let commit = repo.find_commit(id).map_err(read_error)?;
     let message = commit.message().map_err(read_error)?;
@@ -1612,7 +2202,7 @@ fn page_of(
         .iter()
         .map(|node| {
             Ok(HistoryCommit {
-                commit: commit_of(repo, node.id)?,
+                commit: shortened(commit_of(repo, node.id)?),
                 refs: topology.refs.remove(&node.id).unwrap_or_default(),
                 boundary: edge.as_ref().is_some_and(|edge| edge.contains(&node.id)),
                 remote_only: topology.remote_only.contains(&node.id),
@@ -1625,6 +2215,66 @@ fn page_of(
         head: topology.head.map(|id| id.to_string()),
         shallow: edge.is_some(),
     })
+}
+
+/// `commit` with its subject, author, email and body cut to what a history page carries, each
+/// ending in a marker where it was cut.
+fn shortened(mut commit: Commit) -> Commit {
+    for line in [&mut commit.summary, &mut commit.author, &mut commit.email] {
+        shorten(line, MAX_PAGE_LINE_BYTES, LINE_CUT);
+    }
+    if let Some(body) = &mut commit.body {
+        shorten(body, MAX_PAGE_BODY_BYTES, BODY_CUT);
+    }
+    commit
+}
+
+/// Cuts `text` to at most `max` bytes at a character boundary, `marker` taking the last of them.
+pub(in crate::scm) fn shorten(text: &mut String, max: usize, marker: &str) {
+    if text.len() > max {
+        text.truncate(text.floor_char_boundary(max - marker.len()));
+        text.push_str(marker);
+    }
+}
+
+/// How many of `commits`, from the first, fit `budget` bytes of JSON with the rows `rows` lays
+/// out for them, and never fewer than one.
+fn fitting(commits: &[HistoryCommit], rows: &[GraphRow], budget: usize) -> usize {
+    let mut rows = rows.iter();
+    let mut taken: usize = 0;
+    for (index, commit) in commits.iter().enumerate() {
+        taken = taken.saturating_add(json_bytes(commit));
+        for row in rows.by_ref() {
+            taken = taken.saturating_add(json_bytes(row));
+            if row.id.is_some() {
+                break;
+            }
+        }
+        if taken > budget {
+            return index.max(1);
+        }
+    }
+    commits.len()
+}
+
+/// The bytes `value` takes as JSON.
+pub(in crate::scm) fn json_bytes(value: &impl Serialize) -> usize {
+    let mut counted = Counted(0);
+    serde_json::to_writer(&mut counted, value).map_or(usize::MAX, |()| counted.0)
+}
+
+/// A writer that only counts what it is given.
+struct Counted(usize);
+
+impl Write for Counted {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0 += bytes.len();
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 /// The first `end` commits of a walk as the graph lays them out. A parent
@@ -1724,6 +2374,10 @@ fn topology(repo: &Repository, source: &HistorySource) -> Result<Topology, ScmEr
 /// reaches, nor any of `local`. A local tip the walk left out, as `Auto` and
 /// one ref leave out branches, is walked from too, back to the oldest commit
 /// still in question.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "worker-side: only the git engine's job handler reaches it"
+)]
 fn remote_only(
     repo: &Repository,
     nodes: &[Node],
@@ -1794,21 +2448,37 @@ fn named_refs(repo: &Repository) -> Result<Vec<(Ref, ObjectId)>, ScmError> {
             if matches!(reference.target(), TargetRef::Symbolic(_)) {
                 continue;
             }
-            let name = reference.name().shorten().to_string();
-            let id = match reference.peel_to_id() {
-                Ok(id) => id.detach(),
-                Err(error) => {
-                    debug!(reference = %name, %error, "skipping a ref that does not peel");
-                    continue;
-                }
-            };
-            if !is_commit(repo, id) {
-                continue;
+            if let Some(id) = peeled_commit(repo, &mut reference) {
+                let name = reference.name().shorten().to_string();
+                named.push((Ref { kind, name }, id));
             }
-            named.push((Ref { kind, name }, id));
         }
     }
     Ok(named)
+}
+
+/// Whether `error` says a ref's name is too long for the file a loose ref is stored in, so git
+/// reads no ref of that name.
+fn too_long_for_a_file(error: &GixError) -> bool {
+    error
+        .downcast_any_ref::<io::Error>()
+        .is_some_and(|error| error.kind() == io::ErrorKind::InvalidFilename)
+}
+
+/// The commit `reference` peels to, `None` where it peels to another kind of object or to
+/// nothing this repository holds.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "worker-side: only the git engine's job handler reaches it"
+)]
+fn peeled_commit(repo: &Repository, reference: &mut Reference<'_>) -> Option<ObjectId> {
+    match reference.peel_to_id() {
+        Ok(id) => Some(id.detach()).filter(|id| is_commit(repo, *id)),
+        Err(error) => {
+            debug!(reference = %reference.name().shorten(), %error, "skipping a ref that does not peel");
+            None
+        }
+    }
 }
 
 fn local_tips(named: &[(Ref, ObjectId)]) -> impl Iterator<Item = ObjectId> {
@@ -1850,6 +2520,10 @@ pub fn lane_name<'a>(refs: &'a [Ref], remotes: &[String]) -> Option<&'a str> {
     })
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "worker-side: only the git engine's job handler reaches it"
+)]
 fn is_commit(repo: &Repository, id: ObjectId) -> bool {
     repo.find_header(id)
         .is_ok_and(|header| header.kind() == Kind::Commit)
@@ -1870,6 +2544,10 @@ fn head_branch(repo: &Repository) -> Option<FullName> {
 /// which is `None` when the tracking branch is gone. A branch whose upstream
 /// cannot be worked out, such as one naming a remote that was removed, tracks
 /// nothing.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "worker-side: only the git engine's job handler reaches it"
+)]
 fn tracking(repo: &Repository, branch: &FullNameRef) -> Option<(String, Option<ObjectId>)> {
     let tracking = match repo.branch_remote_tracking_ref_name(branch, Direction::Fetch)? {
         Ok(tracking) => tracking,
@@ -1909,6 +2587,10 @@ fn local_name(branch: &str) -> Option<FullName> {
 /// `HEAD` of the remote the checked-out branch tracks names, else that of the
 /// default remote, else `init.defaultBranch`, else `main` or `master`, each
 /// only when that branch exists.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "worker-side: only the git engine's job handler reaches it"
+)]
 fn default_branch(repo: &Repository) -> Option<(String, ObjectId)> {
     let tracked = repo
         .head_name()
@@ -1946,8 +2628,8 @@ fn default_branch(repo: &Repository) -> Option<(String, ObjectId)> {
 
 /// What two commits each reach that the other does not, and whether they
 /// share any history.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Apart {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub(super) struct Apart {
     left: usize,
     right: usize,
     shared: bool,
@@ -1987,25 +2669,97 @@ type PaintGraph<'find, 'cache> = Graph<'find, 'cache, GraphNode<Paint>>;
 /// A commit's place in a comparison's queue, its generation then its time,
 /// the greatest taken first.
 type Order = (u32, i64);
-type Remembered = HashMap<(PathBuf, ObjectId, ObjectId), Option<Apart>>;
+type Remembered = HashMap<(Lineage, ObjectId, ObjectId), Option<Apart>>;
 
-/// Comparisons of earlier calls, by repository and the two commits; `None`
+/// Comparisons of earlier calls, by the history they were made over and the two commits; `None`
 /// for one that ran out of budget.
 static REMEMBERED: LazyLock<Mutex<Remembered>> = LazyLock::new(Mutex::default);
+
+/// The history a comparison was made over: the repository's common directory and a hash of where
+/// a shallow clone's history ends, 0 for a whole one. Two commits stand apart the same way in any
+/// history that ends in the same place, so a deepened clone, or one made again in the same place
+/// with another edge, is compared again.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct Lineage {
+    common_dir: PathBuf,
+    edge: u64,
+}
+
+/// The [`Lineage`] of `repo`, whose common directory is `common_dir`.
+fn lineage_of(repo: &Repository, common_dir: PathBuf) -> Result<Lineage, ScmError> {
+    let edge = repo
+        .shallow_commits()
+        .map_err(read_error)?
+        .map_or(0, |edge| {
+            let mut hasher = DefaultHasher::new();
+            edge.hash(&mut hasher);
+            hasher.finish()
+        });
+    Ok(Lineage { common_dir, edge })
+}
+
+/// A comparison of two commits, by id, as [`Repo::branch_states`] remembers it, with the edge
+/// of the history it was made over.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub(super) struct KnownApart {
+    pub(super) left: String,
+    pub(super) right: String,
+    pub(super) edge: u64,
+    pub(super) apart: Option<Apart>,
+}
+
+/// The comparisons remembered of the repository whose common directory is `common_dir`, over
+/// any history it had.
+pub(super) fn remembered(common_dir: &Path) -> Vec<KnownApart> {
+    REMEMBERED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .filter(|((lineage, _, _), _)| lineage.common_dir == common_dir)
+        .map(|((lineage, left, right), apart)| KnownApart {
+            left: left.to_string(),
+            right: right.to_string(),
+            edge: lineage.edge,
+            apart: *apart,
+        })
+        .collect()
+}
+
+/// Remembers `known` as comparisons of the repository whose common directory is `common_dir`,
+/// all of them or, when one does not name two commits, none.
+pub(super) fn remember(common_dir: &Path, known: Vec<KnownApart>) -> Result<(), ScmError> {
+    let id = |hex: &str| ObjectId::from_hex(hex.as_bytes()).map_err(read_error);
+    let pairs = known
+        .into_iter()
+        .map(|pair| {
+            let lineage = Lineage {
+                common_dir: common_dir.to_owned(),
+                edge: pair.edge,
+            };
+            Ok(((lineage, id(&pair.left)?, id(&pair.right)?), pair.apart))
+        })
+        .collect::<Result<Vec<_>, ScmError>>()?;
+    let mut remembered = REMEMBERED.lock().unwrap_or_else(PoisonError::into_inner);
+    if remembered.len().saturating_add(pairs.len()) > MAX_REMEMBERED_COMPARISONS {
+        remembered.clear();
+    }
+    remembered.extend(pairs);
+    Ok(())
+}
 
 /// Compares pairs of commits over one graph, so each commit is decoded once
 /// however many comparisons read it.
 struct Comparison<'find, 'cache> {
-    repository: PathBuf,
+    lineage: Lineage,
     graph: PaintGraph<'find, 'cache>,
     budget: usize,
     round: u32,
 }
 
 impl<'find, 'cache> Comparison<'find, 'cache> {
-    fn new(repository: PathBuf, graph: PaintGraph<'find, 'cache>, budget: usize) -> Self {
+    fn new(lineage: Lineage, graph: PaintGraph<'find, 'cache>, budget: usize) -> Self {
         Self {
-            repository,
+            lineage,
             graph,
             budget,
             round: 0,
@@ -2015,7 +2769,7 @@ impl<'find, 'cache> Comparison<'find, 'cache> {
     /// How `left` and `right` stand apart, remembered across calls. `None`
     /// when telling that takes more than the budget.
     fn of(&mut self, left: ObjectId, right: ObjectId) -> Result<Option<Apart>, ScmError> {
-        let key = (self.repository.clone(), left, right);
+        let key = (self.lineage.clone(), left, right);
         if let Some(known) = REMEMBERED
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -2146,6 +2900,10 @@ impl<'find, 'cache> Comparison<'find, 'cache> {
     }
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "worker-side: only the git engine's job handler reaches it"
+)]
 fn resolve(repo: &Repository, name: &str) -> Result<ObjectId, ScmError> {
     let mut reference = repo
         .try_find_reference(name)
@@ -2157,6 +2915,10 @@ fn resolve(repo: &Repository, name: &str) -> Result<ObjectId, ScmError> {
 /// The commits reachable from `tips`, newest commit first, up to
 /// [`HISTORY_WALK_LIMIT`]. The walk honours a shallow clone's edge, so its
 /// missing parents end the history rather than failing it.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "worker-side: only the git engine's job handler reaches it"
+)]
 fn walk(repo: &Repository, tips: Vec<ObjectId>) -> Result<Vec<Node>, ScmError> {
     let tips: Vec<ObjectId> = tips.into_iter().filter(|id| repo.has_object(id)).collect();
     if tips.is_empty() {
@@ -2219,6 +2981,10 @@ fn topological(nodes: Vec<Node>) -> Vec<Node> {
 }
 
 /// How many commits `from` reaches that `hidden` does not.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "worker-side: only the git engine's job handler reaches it"
+)]
 fn count_hiding(repo: &Repository, from: ObjectId, hidden: ObjectId) -> Result<usize, ScmError> {
     repo.rev_walk([from])
         .with_hidden([hidden])
@@ -2342,6 +3108,10 @@ fn is_conflicted(repo: &Repository, path: &BStr) -> Result<bool, ScmError> {
 
 /// The file or link at `relative` in `tree`, `None` where a folder or a
 /// submodule stands there instead, as one does where a file turned into one.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "worker-side: only the git engine's job handler reaches it"
+)]
 fn entry_id(tree: &mut gix::Tree<'_>, relative: &str) -> Result<Option<ObjectId>, ScmError> {
     let entry = tree
         .peel_to_entry_by_path(Path::new(relative))
@@ -2351,6 +3121,7 @@ fn entry_id(tree: &mut gix::Tree<'_>, relative: &str) -> Result<Option<ObjectId>
         .map(|entry| entry.id().detach()))
 }
 
+#[cfg(test)]
 /// A side of a change, which is empty where the path did not exist yet or does
 /// not exist any more.
 fn blob_text(repo: &Repository, id: Option<ObjectId>) -> Result<String, ScmError> {
@@ -2392,6 +3163,10 @@ pub(super) fn blob_limit(relative: &str) -> u64 {
     }
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "worker-side: only the git engine's job handler reaches it"
+)]
 pub(super) fn blob_within(
     repo: &Repository,
     id: ObjectId,
@@ -2407,6 +3182,10 @@ pub(super) fn blob_within(
 
 /// The header of `id`, refused when rebuilding the object takes more than
 /// [`MAX_DELTA_CHAIN`] deltas.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "worker-side: only the git engine's job handler reaches it"
+)]
 fn checked_header(repo: &Repository, id: ObjectId) -> Result<Header, ScmError> {
     let header = repo.find_header(id).map_err(read_error)?;
     match workcell_git::chain_too_long(&header) {
@@ -2415,6 +3194,11 @@ fn checked_header(repo: &Repository, id: ObjectId) -> Result<Header, ScmError> {
     }
 }
 
+#[cfg(test)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test-only: reads the blob a test checks"
+)]
 fn text_of(repo: &Repository, id: gix::ObjectId) -> Result<String, ScmError> {
     let object = repo.find_object(id).map_err(read_error)?;
     Ok(String::from_utf8_lossy(&object.data).into_owned())
@@ -2503,14 +3287,20 @@ fn worktree_mark(item: &WorktreeItem) -> Option<(GitMark, Option<&BStr>)> {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "tests build and read the repositories they check in process"
+)]
 mod tests {
     use super::{
-        Apart, BaseState, BranchState, COMMIT_DIFF_FILES, COMPARE_BUDGET, Comparison, ConflictKind,
-        DETACHED_HEAD, GitMark, HistorySource, ID_LENGTH, LineStats, MAX_FILE_BYTES,
-        MAX_REVISION_BYTES, Ref, RefKind, RefTarget, Repo, ScmError, Upstream, lane_name, mirrored,
-        split_remote_branch,
+        Apart, BODY_CUT, BaseState, BranchState, COMMIT_DIFF_FILES, COMPARE_BUDGET, Comparison,
+        ConflictKind, DETACHED_HEAD, GitMark, HEAD, HistorySource, ID_LENGTH, KnownApart, LINE_CUT,
+        LineStats, MAX_FILE_BYTES, MAX_GRAPH_PAGE_BYTES, MAX_PAGE_BODY_BYTES, MAX_PAGE_LINE_BYTES,
+        MAX_REMEMBERED_COMPARISONS, MAX_REVISION_BYTES, MEANWHILE, NamedRef, Ref, RefKind,
+        RefTarget, Repo, ScmError, TAG_PREFIX, Upstream, fitting, json_bytes, lane_name,
+        lineage_of, mirrored, remember, remembered, shorten, split_remote_branch,
     };
-    use crate::scm::engine::Engine;
+    use crate::scm::engine::{Engine, MAX_LISTED_REFS};
     use crate::scm::graph::RowKind;
     use gix::bstr::BString;
     use gix::zlib::Compression;
@@ -2520,6 +3310,8 @@ mod tests {
     use std::collections::HashMap;
     use std::fs;
     use std::io::Write;
+    #[cfg(unix)]
+    use std::os::unix::fs::{PermissionsExt, symlink};
     use std::path::{Path, PathBuf};
     use std::process::Command;
     use std::thread;
@@ -2531,6 +3323,9 @@ mod tests {
     /// reading it whole fails while its header still reads.
     const UNREADABLE_BLOB: &str = "0123456789abcdef0123456789abcdef01234567";
     const NOT_LISTED: &str = "the change the test made is not in the status";
+    const REMEMBERING: &str = "remembering";
+    /// Where a shallow history ends, as a [`KnownApart`] names it.
+    const SHALLOW_EDGE: u64 = 1;
     const ADDED_FILE: &str = "added.txt";
     const MOVED_FROM: &str = "original.txt";
     const MOVED_TO: &str = "a-moved.txt";
@@ -2554,6 +3349,8 @@ mod tests {
     const OURS_TEXT: &str = "one\nours\n";
     const THEIRS_TEXT: &str = "one\ntheirs\n";
     const MARKED_TEXT: &str = "one\n<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> feature\n";
+    #[cfg(unix)]
+    const EXECUTABLE_MODE: u32 = 0o755;
     const ALL_STAGES: [Option<&str>; 3] = [Some(BASE_TEXT), Some(OURS_TEXT), Some(THEIRS_TEXT)];
     const OUT_OF_ORDER: &str = "the history is not in the order expected";
     const WRONG_EDGE: &str = "the history does not mark the shallow clone's edge";
@@ -2562,7 +3359,22 @@ mod tests {
     const WRONG_UPSTREAM: &str = "the upstream does not describe how the branches diverged";
     const WRONG_STATS: &str = "the line counts do not match what the commit changed";
     const MAIN: &str = "main";
+    const SUBMODULE: &str = "sub";
+    const GITLINK_COMMITTED: &str = "160000,1111111111111111111111111111111111111111,sub";
+    const GITLINK_STAGED: &str = "160000,2222222222222222222222222222222222222222,sub";
+    const LINK: &str = "link";
+    const LINK_COMMITTED: &str = "first-target";
+    const LINK_STAGED: &str = "second-target";
+    const FOLDER: &str = "folder";
     const SIDE: &str = "side";
+    /// A loose branch whose file holds no ref.
+    const UNREADABLE_REF: &str = "refs/heads/unreadable";
+    const PACKED_REFS: &str = "packed-refs";
+    /// A directory of the git directory where gix looks for a ref of a short name it does not
+    /// find under `refs/`, the name joined to it.
+    const MISSED_LOOKUP: &str = "tags";
+    /// Past the 255 bytes Linux and macOS allow a file name.
+    const LONGER_THAN_A_FILE_NAME: usize = 300;
     const ORIGIN: &str = "origin";
     const CLONE: &str = "clone";
     const ORIGIN_MAIN: &str = "origin/main";
@@ -2616,6 +3428,10 @@ mod tests {
     const NESTED_INSIDE: &str = "nested/inside.txt";
     const NOT_ONE_ENTRY: &str = "a nested repository must be one entry marked as a repository";
     const NOT_REFUSED: &str = "a nested repository must be refused, not read, staged or deleted";
+    const RUINED_TEXT: &str = "ruined\n";
+    const SAVED_AGAIN: &str = "saved again once the discard was confirmed\n";
+    const SEEN_IGNORED: &str =
+        "a discard must refuse, and keep, a path that moved since the status it was confirmed on";
 
     /// A repository with one committed file, so both `HEAD` and the index have
     /// something to say.
@@ -2832,7 +3648,7 @@ mod tests {
 
     #[test_case(|repo| repo.sides(NESTED_REPOSITORY, None, false).map(drop) ; "read")]
     #[test_case(|repo| repo.stage(NESTED_REPOSITORY) ; "staged")]
-    #[test_case(|repo| repo.discard(NESTED_REPOSITORY) ; "discarded")]
+    #[test_case(|repo| discard_now(repo, &[NESTED_REPOSITORY]) ; "discarded")]
     fn a_nested_repository_is_refused_when(action: fn(&Repo) -> Result<(), ScmError>) {
         let (tmp, repo) = nested_repository();
 
@@ -2940,13 +3756,113 @@ mod tests {
         );
     }
 
+    #[test_case(SUBMODULE, |dir| { git(dir, &["update-index", "--add", "--cacheinfo", GITLINK_COMMITTED]); }, |dir| { git(dir, &["update-index", "--cacheinfo", GITLINK_STAGED]); } ; "a_submodule_pointer")]
+    #[cfg_attr(unix, test_case(LINK, |dir| linked(dir, LINK_COMMITTED), |dir| linked(dir, LINK_STAGED) ; "a_symlink"))]
+    fn unstaging_puts_back_what_head_holds_with_its_mode(
+        path: &str,
+        committed: fn(&Path),
+        staged: fn(&Path),
+    ) {
+        let tmp = TempDir::new().unwrap();
+        let dir = git_repo(tmp.path(), MAIN);
+        committed(&dir);
+        commit_at(&dir, SUBJECT, TEST_SECONDS);
+        let at_head = git(&dir, &["ls-files", "--stage", path]);
+        staged(&dir);
+        assert_ne!(git(&dir, &["ls-files", "--stage", path]), at_head);
+
+        Repo::discover(&dir).unwrap().unstage(path).unwrap();
+
+        assert_eq!(git(&dir, &["ls-files", "--stage", path]), at_head);
+    }
+
+    #[test]
+    fn unstaging_paths_another_write_staged_meanwhile_unstages_none_of_them() {
+        let (tmp, repo) = repository();
+        fs::write(tmp.path().join("tracked.txt"), "one\nchanged\n").unwrap();
+        fs::write(tmp.path().join(ADDED_FILE), BASE_TEXT).unwrap();
+        repo.stage("tracked.txt").unwrap();
+        repo.stage(ADDED_FILE).unwrap();
+        let (dir, other) = (tmp.path().to_owned(), repo.clone());
+        MEANWHILE.set(Some(Box::new(move || {
+            fs::write(dir.join(ADDED_FILE), OURS_TEXT).unwrap();
+            other.stage(ADDED_FILE).unwrap();
+        })));
+
+        let refused = repo.unstage_all(&["tracked.txt", ADDED_FILE]);
+
+        assert!(
+            matches!(&refused, Err(ScmError::Changed(path)) if path == ADDED_FILE),
+            "{refused:?}"
+        );
+        assert_eq!(
+            marks(&repo),
+            vec![
+                (ADDED_FILE.to_owned(), true, GitMark::Added),
+                ("tracked.txt".to_owned(), true, GitMark::Modified),
+            ],
+            "{WRONG_SIDE}"
+        );
+        assert_eq!(
+            repo.indexed_file(ADDED_FILE).unwrap().unwrap().bytes,
+            OURS_TEXT.as_bytes()
+        );
+    }
+
+    #[test]
+    fn unstaging_after_head_moved_meanwhile_is_refused() {
+        let (tmp, repo) = repository();
+        fs::write(tmp.path().join("tracked.txt"), "one\nchanged\n").unwrap();
+        repo.stage("tracked.txt").unwrap();
+        let dir = tmp.path().to_owned();
+        MEANWHILE.set(Some(Box::new(move || {
+            commit_at(&dir, SUBJECT, TEST_SECONDS);
+        })));
+
+        let refused = repo.unstage("tracked.txt");
+
+        assert!(
+            matches!(&refused, Err(ScmError::Changed(path)) if path == HEAD),
+            "{refused:?}"
+        );
+    }
+
+    #[test]
+    fn unstaging_a_file_where_head_has_a_folder_is_refused_and_leaves_the_index_alone() {
+        let tmp = TempDir::new().unwrap();
+        let dir = git_repo(tmp.path(), MAIN);
+        fs::create_dir(dir.join(FOLDER)).unwrap();
+        fs::write(dir.join(FOLDER).join(MOVED_FROM), BASE_TEXT).unwrap();
+        git(&dir, &["add", "."]);
+        commit_at(&dir, SUBJECT, TEST_SECONDS);
+        fs::remove_dir_all(dir.join(FOLDER)).unwrap();
+        fs::write(dir.join(FOLDER), BASE_TEXT).unwrap();
+        git(&dir, &["add", "-A"]);
+        let staged = git(&dir, &["ls-files", "--stage"]);
+
+        let refused = Repo::discover(&dir).unwrap().unstage(FOLDER);
+
+        assert!(
+            matches!(&refused, Err(ScmError::FolderInHead(path)) if path == FOLDER),
+            "{refused:?}"
+        );
+        assert_eq!(git(&dir, &["ls-files", "--stage"]), staged);
+    }
+
+    #[cfg(unix)]
+    fn linked(dir: &Path, target: &str) {
+        let _ = fs::remove_file(dir.join(LINK));
+        symlink(target, dir.join(LINK)).unwrap();
+        git(dir, &["add", LINK]);
+    }
+
     #[test]
     fn discarding_restores_the_indexed_content() {
         let (tmp, repo) = repository();
         let path = tmp.path().join("tracked.txt");
         fs::write(&path, "ruined\n").unwrap();
 
-        repo.discard("tracked.txt").unwrap();
+        discard_now(&repo, &["tracked.txt"]).unwrap();
 
         assert_eq!(fs::read_to_string(&path).unwrap(), "one\ntwo\n");
         assert!(marks(&repo).is_empty(), "{NOT_LISTED}");
@@ -2958,9 +3874,206 @@ mod tests {
         let path = tmp.path().join("new.txt");
         fs::write(&path, "hello\n").unwrap();
 
-        repo.discard("new.txt").unwrap();
+        discard_now(&repo, &["new.txt"]).unwrap();
 
         assert!(!path.exists(), "{NOT_LISTED}");
+    }
+
+    /// Discards `paths` as they stand now.
+    fn discard_now(repo: &Repo, paths: &[&str]) -> Result<(), ScmError> {
+        repo.discard(&repo.seen(paths)?)
+    }
+
+    #[test_case("new.txt", SAVED_AGAIN, |repo| fs::write(repo.workdir().join("new.txt"), SAVED_AGAIN).unwrap() ; "an_untracked_file_saved_again")]
+    #[test_case("tracked.txt", SAVED_AGAIN, |repo| fs::write(repo.workdir().join("tracked.txt"), SAVED_AGAIN).unwrap() ; "a_tracked_file_saved_again")]
+    #[test_case("tracked.txt", RUINED_TEXT, |repo| repo.stage("tracked.txt").unwrap() ; "a_tracked_file_staged")]
+    fn a_discard_refuses_a_path_that_moved_since_it_was_seen(
+        relative: &str,
+        kept: &str,
+        meanwhile: fn(&Repo),
+    ) {
+        let (tmp, repo) = repository();
+        fs::write(tmp.path().join("tracked.txt"), RUINED_TEXT).unwrap();
+        fs::write(tmp.path().join("new.txt"), RUINED_TEXT).unwrap();
+        let seen = repo.seen(&[relative]).unwrap();
+        meanwhile(&repo);
+
+        let refused = repo.discard(&seen);
+
+        assert!(
+            matches!(&refused, Err(ScmError::Changed(path)) if path == relative),
+            "{SEEN_IGNORED}: {refused:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(tmp.path().join(relative)).unwrap(),
+            kept,
+            "{SEEN_IGNORED}"
+        );
+    }
+
+    #[test]
+    fn discarding_paths_one_of_which_was_edited_meanwhile_discards_none_of_them() {
+        let (tmp, repo) = repository();
+        fs::write(tmp.path().join(ADDED_FILE), BASE_TEXT).unwrap();
+        repo.stage(ADDED_FILE).unwrap();
+        fs::write(tmp.path().join("tracked.txt"), OURS_TEXT).unwrap();
+        fs::write(tmp.path().join(ADDED_FILE), OURS_TEXT).unwrap();
+        let dir = tmp.path().to_owned();
+        MEANWHILE.set(Some(Box::new(move || {
+            fs::write(dir.join(ADDED_FILE), THEIRS_TEXT).unwrap();
+        })));
+
+        let refused = discard_now(&repo, &["tracked.txt", ADDED_FILE]);
+
+        assert!(
+            matches!(&refused, Err(ScmError::Changed(path)) if path == ADDED_FILE),
+            "{refused:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(tmp.path().join("tracked.txt")).unwrap(),
+            OURS_TEXT
+        );
+        assert_eq!(
+            fs::read_to_string(tmp.path().join(ADDED_FILE)).unwrap(),
+            THEIRS_TEXT
+        );
+        assert_eq!(leftovers(tmp.path()), Vec::<String>::new());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discarding_paths_one_of_which_another_program_holds_discards_none_of_them() {
+        let (tmp, repo) = repository();
+        fs::write(tmp.path().join(ADDED_FILE), BASE_TEXT).unwrap();
+        repo.stage(ADDED_FILE).unwrap();
+        fs::write(tmp.path().join("tracked.txt"), OURS_TEXT).unwrap();
+        fs::write(tmp.path().join(ADDED_FILE), OURS_TEXT).unwrap();
+        let held = fs::File::open(tmp.path().join(ADDED_FILE)).unwrap();
+        held.lock().unwrap();
+
+        let refused = discard_now(&repo, &["tracked.txt", ADDED_FILE]);
+
+        assert!(matches!(refused, Err(ScmError::Write(_))), "{refused:?}");
+        for path in ["tracked.txt", ADDED_FILE] {
+            assert_eq!(
+                fs::read_to_string(tmp.path().join(path)).unwrap(),
+                OURS_TEXT
+            );
+        }
+        assert_eq!(leftovers(tmp.path()), Vec::<String>::new());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discarding_a_file_made_executable_meanwhile_keeps_it() {
+        let (tmp, repo) = repository();
+        let edited = tmp.path().join("tracked.txt");
+        fs::write(&edited, OURS_TEXT).unwrap();
+        let made_executable = edited.clone();
+        MEANWHILE.set(Some(Box::new(move || {
+            fs::set_permissions(
+                &made_executable,
+                fs::Permissions::from_mode(EXECUTABLE_MODE),
+            )
+            .unwrap();
+        })));
+
+        let refused = discard_now(&repo, &["tracked.txt"]);
+
+        assert!(
+            matches!(&refused, Err(ScmError::Changed(path)) if path == "tracked.txt"),
+            "{refused:?}"
+        );
+        assert_eq!(fs::read_to_string(&edited).unwrap(), OURS_TEXT);
+        assert_eq!(
+            fs::metadata(&edited).unwrap().permissions().mode() & EXECUTABLE_MODE,
+            EXECUTABLE_MODE
+        );
+    }
+
+    #[test]
+    fn discarding_paths_another_write_staged_meanwhile_discards_none_of_them() {
+        let (tmp, repo) = repository();
+        fs::write(tmp.path().join("tracked.txt"), OURS_TEXT).unwrap();
+        let other = repo.clone();
+        MEANWHILE.set(Some(Box::new(move || {
+            other.stage("tracked.txt").unwrap();
+        })));
+
+        let refused = discard_now(&repo, &["tracked.txt"]);
+
+        assert!(
+            matches!(&refused, Err(ScmError::Changed(path)) if path == "tracked.txt"),
+            "{refused:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(tmp.path().join("tracked.txt")).unwrap(),
+            OURS_TEXT
+        );
+    }
+
+    #[test]
+    fn discarding_a_conflicted_path_is_refused_and_keeps_the_file() {
+        let (tmp, repo) = repository();
+        repo.record_conflict("tracked.txt", ALL_STAGES).unwrap();
+        fs::write(tmp.path().join("tracked.txt"), MARKED_TEXT).unwrap();
+
+        let refused = discard_now(&repo, &["tracked.txt"]);
+
+        assert!(
+            matches!(&refused, Err(ScmError::Unmerged(path)) if path == "tracked.txt"),
+            "{refused:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(tmp.path().join("tracked.txt")).unwrap(),
+            MARKED_TEXT
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discarding_a_file_turned_into_a_link_leaves_what_the_link_points_at_alone() {
+        let (tmp, repo) = repository();
+        let outside = TempDir::new().unwrap();
+        let target = outside.path().join(MOVED_FROM);
+        fs::write(&target, THEIRS_TEXT).unwrap();
+        fs::remove_file(tmp.path().join("tracked.txt")).unwrap();
+        symlink(&target, tmp.path().join("tracked.txt")).unwrap();
+
+        discard_now(&repo, &["tracked.txt"]).unwrap();
+
+        assert_eq!(fs::read_to_string(&target).unwrap(), THEIRS_TEXT);
+        let restored = tmp.path().join("tracked.txt");
+        assert!(!fs::symlink_metadata(&restored).unwrap().is_symlink());
+        assert_eq!(fs::read_to_string(restored).unwrap(), "one\ntwo\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discarding_a_link_turned_into_a_file_puts_the_link_back() {
+        let tmp = TempDir::new().unwrap();
+        let dir = git_repo(tmp.path(), MAIN);
+        linked(&dir, LINK_COMMITTED);
+        commit_at(&dir, SUBJECT, TEST_SECONDS);
+        fs::remove_file(dir.join(LINK)).unwrap();
+        fs::write(dir.join(LINK), BASE_TEXT).unwrap();
+
+        discard_now(&Repo::discover(&dir).unwrap(), &[LINK]).unwrap();
+
+        assert_eq!(
+            fs::read_link(dir.join(LINK)).unwrap(),
+            Path::new(LINK_COMMITTED)
+        );
+    }
+
+    /// What a write left in `dir` or its git directory that only it should have made.
+    fn leftovers(dir: &Path) -> Vec<String> {
+        [dir.to_owned(), dir.join(".git")]
+            .iter()
+            .flat_map(|folder| fs::read_dir(folder).unwrap())
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with(".caudra-tmp-") || name.starts_with("caudra-discard-"))
+            .collect()
     }
 
     #[test]
@@ -3204,6 +4317,145 @@ mod tests {
         commit(tmp.path(), &subject);
 
         assert_eq!(repo.log().unwrap()[0].summary, subject, "{NO_MESSAGE}");
+    }
+
+    /// A graph page carries a subject and a body no longer than it shows, each ending in a
+    /// marker where it was cut.
+    #[test]
+    fn a_page_cuts_a_message_past_what_it_carries() {
+        let (tmp, repo) = repository();
+        let subject = "s".repeat(2 * MAX_PAGE_LINE_BYTES);
+        let body = "b".repeat(2 * MAX_PAGE_BODY_BYTES);
+        commit(tmp.path(), &format!("{subject}\n\n{body}"));
+
+        let page = repo.graph(&HistorySource::Auto, 0, PAGE).unwrap();
+        let commit = &page.history.commits[0].commit;
+
+        assert_eq!(commit.summary.len(), MAX_PAGE_LINE_BYTES);
+        assert!(commit.summary.ends_with(LINE_CUT));
+        let shown = commit.body.as_deref().expect("a body");
+        assert_eq!(shown.len(), MAX_PAGE_BODY_BYTES);
+        assert!(shown.ends_with(BODY_CUT));
+    }
+
+    /// A page of commits whose messages together outgrow what one answer carries stops where
+    /// they run out, and the next page goes on from there.
+    #[test]
+    fn a_page_stops_where_its_bytes_run_out() {
+        let (tmp, repo) = repository();
+        let body = "b".repeat(MAX_PAGE_BODY_BYTES);
+        let made = MAX_GRAPH_PAGE_BYTES / MAX_PAGE_BODY_BYTES + 1;
+        for index in 0..made {
+            commit(tmp.path(), &format!("{index}\n\n{body}"));
+        }
+
+        let first = repo.graph(&HistorySource::Auto, 0, made + 1).unwrap();
+        let shown = first.history.commits.len();
+        let rest = repo.graph(&HistorySource::Auto, shown, made + 1).unwrap();
+
+        assert!(shown < made, "{shown}");
+        assert_eq!(first.history.next, Some(shown));
+        assert_eq!(shown + rest.history.commits.len(), made + 1);
+        assert!(json_bytes(&first.history.commits) <= MAX_GRAPH_PAGE_BYTES);
+        let laid = first.layout.rows.iter().filter(|row| row.id.is_some());
+        assert_eq!(laid.count(), shown);
+    }
+
+    #[test_case(0, false, 1 ; "a_commit_past_the_budget_still_shows")]
+    #[test_case(2, false, 2 ; "as_many_as_fit")]
+    #[test_case(3, false, 3 ; "all_that_fit")]
+    #[test_case(2, true, 1 ; "rows_take_from_the_budget")]
+    fn a_page_holds_the_commits_its_budget_fits(budget_commits: usize, rowed: bool, fit: usize) {
+        let (_tmp, repo) = repository();
+        let page = repo.graph(&HistorySource::Auto, 0, PAGE).unwrap();
+        let commits = vec![page.history.commits[0].clone(); 3];
+        let row = page
+            .layout
+            .rows
+            .iter()
+            .find(|row| row.id.is_some())
+            .unwrap();
+        let rows = match rowed {
+            true => vec![row.clone(); commits.len()],
+            false => Vec::new(),
+        };
+        let budget = budget_commits * json_bytes(&commits[0]);
+
+        assert_eq!(fitting(&commits, &rows, budget), fit);
+    }
+
+    /// A comparison is remembered with where the history it was made over ends.
+    #[test]
+    fn a_comparison_is_remembered_with_the_edge_of_its_history() {
+        let key = Path::new(REMEMBERING);
+        let known = KnownApart {
+            left: UNREADABLE_BLOB.to_owned(),
+            right: UNREADABLE_BLOB.to_owned(),
+            edge: SHALLOW_EDGE,
+            apart: None,
+        };
+
+        remember(key, vec![known.clone()]).unwrap();
+
+        assert_eq!(remembered(key), [known]);
+    }
+
+    /// Comparisons handed back with one that names no commit are none of them remembered, and
+    /// what was remembered before stays.
+    #[test]
+    fn comparisons_naming_no_commit_are_not_remembered() {
+        let key = Path::new(REMEMBERING);
+        let pair = |left: &str| KnownApart {
+            left: left.to_owned(),
+            right: UNREADABLE_BLOB.to_owned(),
+            edge: 0,
+            apart: None,
+        };
+        let kept = pair(UNREADABLE_BLOB);
+        remember(key, vec![kept.clone()]).unwrap();
+
+        let refused = remember(
+            key,
+            vec![pair(&"a".repeat(UNREADABLE_BLOB.len())), pair(NOT_LISTED)],
+        );
+
+        assert!(refused.is_err());
+        assert_eq!(remembered(key), [kept]);
+    }
+
+    /// A comparison that would take what is remembered past its most replaces all of it, and one
+    /// that fits joins it.
+    #[test_case(MAX_REMEMBERED_COMPARISONS - 1, MAX_REMEMBERED_COMPARISONS - 1 ; "one_that_fits")]
+    #[test_case(MAX_REMEMBERED_COMPARISONS, 0 ; "one_past_the_most")]
+    fn remembering_past_the_most_starts_over(held: usize, kept: usize) {
+        let pairs = |count: usize| -> Vec<KnownApart> {
+            (0..count)
+                .map(|index| KnownApart {
+                    left: format!("{index:0width$x}", width = UNREADABLE_BLOB.len()),
+                    right: UNREADABLE_BLOB.to_owned(),
+                    edge: 0,
+                    apart: None,
+                })
+                .collect()
+        };
+        let (full, other) = (Path::new(REMEMBERING), Path::new(NOT_LISTED));
+        remember(full, pairs(held)).unwrap();
+
+        remember(other, pairs(1)).unwrap();
+
+        assert_eq!(remembered(full).len(), kept);
+        assert_eq!(remembered(other).len(), 1);
+    }
+
+    #[test_case("é", MAX_PAGE_LINE_BYTES ; "between_characters")]
+    #[test_case("a", MAX_PAGE_LINE_BYTES + 1 ; "one_byte_past_a_line")]
+    fn a_message_past_a_line_is_cut(character: &str, count: usize) {
+        let mut text = character.repeat(count);
+
+        shorten(&mut text, MAX_PAGE_LINE_BYTES, LINE_CUT);
+
+        assert!(text.len() <= MAX_PAGE_LINE_BYTES, "{}", text.len());
+        assert!(text.ends_with(LINE_CUT));
     }
 
     #[test]
@@ -3936,6 +5188,49 @@ mod tests {
         );
     }
 
+    /// Two commits compared in a shallow clone are compared again once the clone was deepened or
+    /// made again whole in the same place, never answered from the shallow history.
+    #[test_case(&["fetch", "-q", "--unshallow"], false ; "deepened")]
+    #[test_case(&["clone", "-q", "--no-single-branch"], true ; "cloned_again")]
+    fn a_comparison_follows_where_the_history_ends(whole: &[&str], again: bool) {
+        let tmp = TempDir::new().unwrap();
+        let origin = git_repo(tmp.path(), ORIGIN);
+        let ids = commit_all(&origin, &["one", "two", "three", "four"]);
+        git(&origin, &["branch", SIDE, &ids[0]]);
+        let url = format!("file://{}", origin.display());
+        let shallow = [
+            "clone",
+            "-q",
+            "--depth",
+            "1",
+            "--no-single-branch",
+            &url,
+            CLONE,
+        ];
+        git(tmp.path(), &shallow);
+        let clone = tmp.path().join(CLONE);
+        let apart = || {
+            let range = Repo::discover(&clone)
+                .unwrap()
+                .compare_commits(&ids[0], &ids[3])
+                .unwrap();
+            (range.ahead, range.behind)
+        };
+        assert_eq!(apart(), (Some(1), Some(1)), "{WRONG_APART}");
+
+        match again {
+            true => {
+                fs::remove_dir_all(&clone).unwrap();
+                git(tmp.path(), &[whole, &[url.as_str(), CLONE]].concat());
+            }
+            false => {
+                git(&clone, whole);
+            }
+        }
+
+        assert_eq!(apart(), (Some(3), Some(0)), "{WRONG_APART}");
+    }
+
     #[test]
     fn a_commit_at_a_shallow_edge_reads_as_adding_every_file() {
         let tmp = TempDir::new().unwrap();
@@ -4010,6 +5305,118 @@ mod tests {
         assert_eq!(refs.remotes, [at_head(ORIGIN_MAIN)], "{WRONG_REFS}");
         assert_eq!(refs.tags, [at_head("v1")], "{WRONG_REFS}");
         assert_eq!(refs.current.as_deref(), Some(MAIN), "{WRONG_REFS}");
+    }
+
+    #[test]
+    fn the_named_refs_list_only_the_refs_of_those_names() {
+        let (_tmp, _origin, clone) = cloned(&["first"]);
+        git(&clone, &["branch", SIDE]);
+        git(&clone, &["tag", SIDE]);
+        git(&clone, &["tag", "v1"]);
+        let head = git(&clone, &["rev-parse", "HEAD"]);
+        let at_head = |kind, name: &str| NamedRef {
+            kind,
+            name: name.to_owned(),
+            commit: Some(head.clone()),
+        };
+
+        let missed = clone.join(".git").join(MISSED_LOOKUP).join(TAG_PREFIX);
+        fs::create_dir_all(&missed).unwrap();
+        fs::write(missed.join(LOCAL), format!("{head}\n")).unwrap();
+        let symbolic = format!("{ORIGIN}/{HEAD}");
+
+        let refs = Repo::discover(&clone)
+            .unwrap()
+            .refs_named([SIDE, ORIGIN_MAIN, SIDE, &symbolic, LOCAL])
+            .unwrap();
+
+        assert_eq!(
+            refs.found,
+            [
+                at_head(RefKind::Branch, SIDE),
+                at_head(RefKind::Remote, ORIGIN_MAIN),
+                at_head(RefKind::Tag, SIDE)
+            ],
+            "{WRONG_REFS}"
+        );
+        assert_eq!(refs.current.as_deref(), Some(MAIN), "{WRONG_REFS}");
+    }
+
+    #[test]
+    fn a_named_ref_reads_beside_a_ref_that_does_not() {
+        let (_tmp, _origin, clone) = cloned(&["first"]);
+        git(&clone, &["tag", SIDE]);
+        fs::write(clone.join(".git").join(UNREADABLE_REF), "not a ref\n").unwrap();
+        let repo = Repo::discover(&clone).unwrap();
+
+        let refs = repo.refs_named([SIDE]).unwrap();
+
+        assert!(repo.refs().is_err(), "{WRONG_REFS}");
+        let named: Vec<(RefKind, &str)> = refs
+            .found
+            .iter()
+            .map(|found| (found.kind, found.name.as_str()))
+            .collect();
+        assert_eq!(named, [(RefKind::Tag, SIDE)], "{WRONG_REFS}");
+    }
+
+    #[test]
+    fn a_named_ref_listed_past_one_answer_of_refs_is_found() {
+        let (_tmp, _origin, clone) = cloned(&["first"]);
+        let head = git(&clone, &["rev-parse", "HEAD"]);
+        let packed: String = (0..=MAX_LISTED_REFS)
+            .map(|index| format!("{head} refs/tags/{}\n", numbered_tag(index)))
+            .collect();
+        fs::write(clone.join(".git").join(PACKED_REFS), packed).unwrap();
+        let last = numbered_tag(MAX_LISTED_REFS);
+
+        let refs = Repo::discover(&clone)
+            .unwrap()
+            .refs_named([last.as_str()])
+            .unwrap();
+
+        let expected = NamedRef {
+            kind: RefKind::Tag,
+            name: last,
+            commit: Some(head),
+        };
+        assert_eq!(refs.found, [expected], "{WRONG_REFS}");
+    }
+
+    #[test]
+    fn a_named_tag_at_a_blob_is_found_at_no_commit() {
+        let (_tmp, _origin, clone) = cloned(&["first"]);
+        fs::write(clone.join(ADDED_FILE), SUBJECT).unwrap();
+        let blob = git(&clone, &["hash-object", "-w", ADDED_FILE]);
+        git(&clone, &["tag", SIDE, &blob]);
+
+        let refs = Repo::discover(&clone).unwrap().refs_named([SIDE]).unwrap();
+
+        let expected = NamedRef {
+            kind: RefKind::Tag,
+            name: SIDE.to_owned(),
+            commit: None,
+        };
+        assert_eq!(refs.found, [expected], "{WRONG_REFS}");
+        assert_eq!(refs.commit(SIDE), None, "{WRONG_REFS}");
+    }
+
+    /// A name longer than any file a loose ref is stored in names no ref, as git reads it.
+    #[test]
+    fn a_name_longer_than_a_ref_file_names_no_ref() {
+        let (_tmp, _origin, clone) = cloned(&["first"]);
+        let name = "a".repeat(LONGER_THAN_A_FILE_NAME);
+
+        let refs = Repo::discover(&clone)
+            .unwrap()
+            .refs_named([name.as_str()])
+            .unwrap();
+
+        assert_eq!(refs.found, [], "{WRONG_REFS}");
+    }
+
+    fn numbered_tag(index: usize) -> String {
+        format!("t{index:05}")
     }
 
     #[test]
@@ -4154,9 +5561,13 @@ mod tests {
         let open = gix::open(&workdir).unwrap();
         let id = |hex: &str| hex.parse().unwrap();
         let compare = |key: &str, budget: usize| {
-            Comparison::new(tmp.path().join(key), open.revision_graph(None), budget)
-                .of(id(&ids[3]), id(&side))
-                .unwrap()
+            Comparison::new(
+                lineage_of(&open, tmp.path().join(key)).unwrap(),
+                open.revision_graph(None),
+                budget,
+            )
+            .of(id(&ids[3]), id(&side))
+            .unwrap()
         };
 
         let apart = Apart {
@@ -4193,7 +5604,8 @@ mod tests {
             git(&workdir, &["merge", "-q", "--no-ff", SIDE, "-m", "merge"]);
             let merge = git(&workdir, &["rev-parse", "HEAD"]).parse().unwrap();
             let open = gix::open(&workdir).unwrap();
-            let apart = Comparison::new(workdir.clone(), open.revision_graph(None), COMPARE_BUDGET)
+            let lineage = lineage_of(&open, workdir.clone()).unwrap();
+            let apart = Comparison::new(lineage, open.revision_graph(None), COMPARE_BUDGET)
                 .of(tip, merge)
                 .unwrap();
 

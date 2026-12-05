@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use caudra_agent::tools::native::browser::{Answer, BrowserReach};
 use caudra_browser::agent::{AgentCall, AgentReply};
+use caudra_browser::deck_export::EXPORT_DEADLINE;
 use caudra_browser::discover::{self, Places};
 use caudra_storage::StateDir;
 use tokio::runtime::Handle;
@@ -19,8 +20,10 @@ use super::{Browsers, answer};
 use crate::client::Client;
 use crate::instance::{read_record, record_path, served_elsewhere};
 
-/// Longer than the longest call: a `wait_for` of a minute on a page still loading.
+/// Longer than the longest call: a `wait_for` of a minute on a page still loading, or a drawing
+/// export, whose deadline counts starting the browser.
 pub(super) const AGENT_CALL_TIMEOUT: Duration = Duration::from_secs(120);
+const _: () = assert!(AGENT_CALL_TIMEOUT.as_secs() > EXPORT_DEADLINE.as_secs());
 const STOPPING: &str = "The server is stopping";
 pub(super) const NOT_SERVING: &str = "browser is unavailable: no `caudra serve` is running for this state directory. Start it with `caudra serve`, which runs the browser.";
 pub(super) const UNREACHABLE: &str = "could not reach `caudra serve`";

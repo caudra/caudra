@@ -38,17 +38,19 @@ use crate::{
     WIRE_VERSION,
     clock::{Clock, SystemClock},
     control::{
-        Counter, HUB_ENDPOINT_VERSION, HUB_MCP_VERSION, HUB_PROVIDER_VERSION, Heartbeat, Hello,
-        Holder, HubAccount, HubAccountKind, HubEndpoint, HubMcpAuth, HubMcpServer, HubProvider,
-        Inventory, InventorySession, LIVENESS_TIMEOUT, LOCAL_CONTROL_SERVICE, LeaseGrant,
-        LeaseOutcome, LeaseResource, LeasedSecret, MAX_HUB_MCP_TIMEOUT_MS, MAX_HUB_MODEL_ID_CHARS,
-        MAX_HUB_PROVIDER_MODELS, MAX_HUB_PROVIDER_SLUG_CHARS, MAX_HUB_PROVIDER_URL_CHARS,
-        MAX_INVENTORY_ENTRIES, MAX_LABEL_CHARS, Message, MessageQueue, ModelClass, MoveOutcome,
-        MoveWhen, NodeLabel, PING_INTERVAL, Policy, ProcessKind, QuotaWindowReading,
-        REFUSED_BASE_URL, REFUSED_DEFINITION, REFUSED_ENDPOINT_NAME, REFUSED_MCP_NAME,
-        REFUSED_MODELS, REFUSED_NAME_TAKEN, REFUSED_PROTOCOL, REFUSED_SLUG, REFUSED_TAKEN,
-        REFUSED_VERSION, RefusedEndpoint, RefusedMcpServer, RefusedProvider, StatusActivity,
-        StatusShell, StatusSubagent, read_json, write_json,
+        Counter, HUB_ENDPOINT_VERSION, HUB_MCP_URL_MARK_CHARS, HUB_MCP_VERSION,
+        HUB_PROVIDER_VERSION, Heartbeat, Hello, Holder, HubAccount, HubAccountKind, HubEndpoint,
+        HubMcpAuth, HubMcpServer, HubProvider, Inventory, InventorySession, LIVENESS_TIMEOUT,
+        LOCAL_CONTROL_SERVICE, LeaseGrant, LeaseOutcome, LeaseResource, LeasedSecret,
+        MAX_CONTROL_MESSAGE, MAX_HUB_MCP_HEADERS, MAX_HUB_MCP_SIGN_IN_CHARS,
+        MAX_HUB_MCP_TIMEOUT_MS, MAX_HUB_MODEL_ID_CHARS, MAX_HUB_PROVIDER_MODELS,
+        MAX_HUB_PROVIDER_SLUG_CHARS, MAX_HUB_PROVIDER_URL_CHARS, MAX_INVENTORY_ENTRIES,
+        MAX_LABEL_CHARS, Message, MessageQueue, ModelClass, MoveOutcome, MoveWhen, NodeLabel,
+        PING_INTERVAL, Policy, ProcessKind, QuotaWindowReading, REFUSED_BASE_URL,
+        REFUSED_DEFINITION, REFUSED_ENDPOINT_NAME, REFUSED_MCP_NAME, REFUSED_MODELS,
+        REFUSED_NAME_TAKEN, REFUSED_PROTOCOL, REFUSED_SLUG, REFUSED_TAKEN, REFUSED_VERSION,
+        RefusedEndpoint, RefusedMcpServer, RefusedProvider, StatusActivity, StatusShell,
+        StatusSubagent, header_value_takes, read_json, write_json,
     },
     handshake::{CLOSE_DEADLINE, HANDSHAKE_DEADLINE},
     identity::{Encoded, Locator, random_id},
@@ -121,9 +123,11 @@ const DEFINED_MODEL: &str = "ninfer-large";
 const LENT_ENDPOINT: &str = "tunnel";
 const LENT_MCP: &str = "issues";
 const LENT_MCP_URL: &str = "https://mcp.example.com/mcp";
+const LENT_URL_MARK: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const LENT_MCP_TIMEOUT_MS: u64 = 30_000;
-const UNKNOWN_MCP_FIELD: &str = "headers";
+const UNKNOWN_MCP_FIELD: &str = "scopes";
 const LEASED_HEADER: &str = "X-Api-Key";
+const LENT_SIGN_IN: &str = "sgn_01jcz6vq8hf3t9xw2y5kbn4m7a";
 const LENT_PROTOCOL: &str = "openai";
 /// Well inside the close deadline, which the manual clock never reaches.
 const BEFORE_THE_CLOSE_DEADLINE: Duration = HANDSHAKE_DEADLINE.checked_div(2).unwrap();
@@ -263,7 +267,7 @@ impl HubAuthenticator for Arc<Authority> {
             self.invitations
                 .lock()
                 .unwrap()
-                .redeem(locator, Instant::now(), || {
+                .redeem(locator, Instant::now(), |_| {
                     if self.fail_persistence.load(Ordering::Acquire) {
                         return Err(LinkError::Authentication);
                     }
@@ -1623,7 +1627,29 @@ fn lent_mcp() -> HubMcpServer {
         timeout: LENT_MCP_TIMEOUT_MS,
         auth: HubMcpAuth::None,
         allow_private: false,
+        headers: Vec::new(),
+        sign_in: None,
+        url_hidden: false,
+        url_mark: None,
         unknown: BTreeMap::new(),
+    }
+}
+
+fn signed_in_mcp(lent: &mut HubMcpServer) {
+    lent.auth = HubMcpAuth::Oauth;
+    lent.sign_in = Some(LENT_SIGN_IN.to_owned());
+}
+
+fn hidden_mcp(lent: &mut HubMcpServer) {
+    lent.url_hidden = true;
+    lent.url_mark = Some(LENT_URL_MARK.to_owned());
+}
+
+fn keyed_mcp(headers: &[&str]) -> impl Fn(&mut HubMcpServer) {
+    let headers: Vec<String> = headers.iter().map(|&name| name.to_owned()).collect();
+    move |lent| {
+        lent.auth = HubMcpAuth::Headers;
+        lent.headers.clone_from(&headers);
     }
 }
 
@@ -1639,6 +1665,29 @@ fn lent_mcp() -> HubMcpServer {
 #[test_case(|lent| lent.timeout = 0, Some(REFUSED_DEFINITION) ; "no_timeout")]
 #[test_case(|lent| lent.timeout = MAX_HUB_MCP_TIMEOUT_MS + 1, Some(REFUSED_DEFINITION) ; "long_timeout")]
 #[test_case(|lent| drop(lent.unknown.insert(UNKNOWN_MCP_FIELD.into(), Value::Bool(true))), Some(REFUSED_DEFINITION) ; "unknown_field")]
+#[test_case(|lent| keyed_mcp(&[LEASED_HEADER, "x-org"])(lent), None ; "headers_in_order")]
+#[test_case(|lent| keyed_mcp(&["x-org", LEASED_HEADER])(lent), Some(REFUSED_DEFINITION) ; "headers_out_of_order")]
+#[test_case(|lent| keyed_mcp(&[LEASED_HEADER, "x-api-key"])(lent), Some(REFUSED_DEFINITION) ; "header_named_twice")]
+#[test_case(|lent| keyed_mcp(&["X Api"])(lent), Some(REFUSED_DEFINITION) ; "header_not_a_token")]
+#[test_case(|lent| keyed_mcp(&[])(lent), Some(REFUSED_DEFINITION) ; "headers_auth_without_headers")]
+#[test_case(|lent| lent.headers = vec![LEASED_HEADER.into()], Some(REFUSED_DEFINITION) ; "headers_without_headers_auth")]
+#[test_case(|lent| { lent.auth = HubMcpAuth::Headers; lent.headers = (0..=MAX_HUB_MCP_HEADERS).map(|index| format!("x-{index:02}")).collect() }, Some(REFUSED_DEFINITION) ; "too_many_headers")]
+#[test_case(|lent| keyed_mcp(&["Authorization", "Cookie"])(lent), None ; "authorization_and_cookie")]
+#[test_case(|lent| keyed_mcp(&["Host"])(lent), Some(REFUSED_DEFINITION) ; "host")]
+#[test_case(|lent| keyed_mcp(&["content-length"])(lent), Some(REFUSED_DEFINITION) ; "content_length")]
+#[test_case(|lent| keyed_mcp(&["Transfer-Encoding"])(lent), Some(REFUSED_DEFINITION) ; "transfer_encoding")]
+#[test_case(|lent| keyed_mcp(&["Connection"])(lent), Some(REFUSED_DEFINITION) ; "connection")]
+#[test_case(|lent| keyed_mcp(&["Proxy-Authorization"])(lent), Some(REFUSED_DEFINITION) ; "proxy_authorization")]
+#[test_case(|lent| keyed_mcp(&["Mcp-Session-Id"])(lent), Some(REFUSED_DEFINITION) ; "the_transports_own")]
+#[test_case(signed_in_mcp, None ; "a_named_sign_in")]
+#[test_case(|lent| { signed_in_mcp(lent); lent.auth = HubMcpAuth::None }, Some(REFUSED_DEFINITION) ; "a_sign_in_without_oauth")]
+#[test_case(|lent| { signed_in_mcp(lent); lent.sign_in = Some("a b".into()) }, Some(REFUSED_DEFINITION) ; "a_sign_in_out_of_shape")]
+#[test_case(|lent| { signed_in_mcp(lent); lent.sign_in = Some("a".repeat(MAX_HUB_MCP_SIGN_IN_CHARS + 1)) }, Some(REFUSED_DEFINITION) ; "a_long_sign_in")]
+#[test_case(hidden_mcp, None ; "a_hidden_url_with_its_mark")]
+#[test_case(|lent| lent.url_hidden = true, Some(REFUSED_DEFINITION) ; "a_hidden_url_without_a_mark")]
+#[test_case(|lent| { hidden_mcp(lent); lent.url_hidden = false }, Some(REFUSED_DEFINITION) ; "a_mark_without_a_hidden_url")]
+#[test_case(|lent| { hidden_mcp(lent); lent.url_mark = Some("a".repeat(HUB_MCP_URL_MARK_CHARS - 1)) }, Some(REFUSED_DEFINITION) ; "a_short_mark")]
+#[test_case(|lent| { hidden_mcp(lent); lent.url_mark = Some(format!("{}/", "a".repeat(HUB_MCP_URL_MARK_CHARS - 1))) }, Some(REFUSED_DEFINITION) ; "a_mark_out_of_shape")]
 fn a_node_takes_a_hub_mcp_server_only_within_bounds(
     change: fn(&mut HubMcpServer),
     expected: Option<&str>,
@@ -1667,12 +1716,65 @@ fn a_hub_mcp_server_keeps_a_field_it_does_not_read() {
 #[test_case(|lent| lent.timeout += 1 ; "timeout")]
 #[test_case(|lent| lent.auth = HubMcpAuth::Oauth ; "auth")]
 #[test_case(|lent| lent.allow_private = true ; "allow_private")]
+#[test_case(|lent| keyed_mcp(&[LEASED_HEADER])(lent) ; "headers")]
+#[test_case(signed_in_mcp ; "sign_in")]
+#[test_case(hidden_mcp ; "hidden_url")]
 fn a_hub_mcp_server_digest_moves_with_its_definition(change: fn(&mut HubMcpServer)) {
     let mut changed = lent_mcp();
     change(&mut changed);
 
     assert_eq!(lent_mcp().digest(), lent_mcp().digest());
     assert_ne!(changed.digest(), lent_mcp().digest());
+}
+
+/// A hidden URL's digest moves with its mark and holds nothing of the URL
+/// itself, so nobody who sees the digest learns the URL.
+#[test]
+fn a_hidden_url_reaches_the_digest_only_through_its_mark() {
+    let mut hidden = lent_mcp();
+    hidden_mcp(&mut hidden);
+    let mut elsewhere = hidden.clone();
+    elsewhere.url = format!("{LENT_MCP_URL}/moved");
+    let mut remarked = hidden.clone();
+    remarked.url_mark = Some("b".repeat(HUB_MCP_URL_MARK_CHARS));
+
+    assert_eq!(elsewhere.digest(), hidden.digest());
+    assert_ne!(remarked.digest(), hidden.digest());
+}
+
+/// A hidden URL prints as a placeholder, so a debug line never shows it.
+#[test_case(false, true ; "shown_url")]
+#[test_case(true, false ; "hidden_url")]
+fn a_hub_mcp_server_prints_its_url_unless_hidden(hidden: bool, shows_url: bool) {
+    let mut lent = lent_mcp();
+    if hidden {
+        hidden_mcp(&mut lent);
+    }
+
+    let printed = format!("{lent:?}");
+
+    assert_eq!(printed.contains(LENT_MCP_URL), shows_url, "{printed}");
+}
+
+#[test_case("Bearer sk-1", true ; "a_token")]
+#[test_case("a\tb c", true ; "spaces_and_tabs")]
+#[test_case("a\r\nHost: b", false ; "a_line_break")]
+#[test_case("", false ; "empty")]
+#[test_case("caf\u{e9}", false ; "not_ascii")]
+fn a_lent_header_value_is_one_http_carries_as_sent(value: &str, takes: bool) {
+    assert_eq!(header_value_takes(value), takes);
+}
+
+#[test_case(1, true ; "a_short_token")]
+#[test_case(MAX_CONTROL_MESSAGE, false ; "a_token_as_long_as_a_message")]
+fn a_lease_grant_fits_only_within_one_control_message(length: usize, fits: bool) {
+    let grant = LeaseGrant::Access {
+        access: LeasedSecret::new("a".repeat(length)),
+        expires_ms: 0,
+        account_id: None,
+    };
+
+    assert_eq!(grant.fits(), fits);
 }
 
 #[test]
@@ -2227,9 +2329,9 @@ async fn local_enrollment_requires_same_identity_verified_uid_and_policy() {
 fn expired_invitations_and_failed_redemption_are_not_successful() {
     let fixture = Fixture::new();
     let now = Instant::now();
-    let mut invitations = Invitations::new();
+    let mut invitations: Invitations = Invitations::new();
     invitations.insert(&fixture.invitation, now).unwrap();
-    let failed: Result<()> = invitations.redeem(&fixture.invitation.locator, now, || {
+    let failed: Result<()> = invitations.redeem(&fixture.invitation.locator, now, |_| {
         Err(LinkError::Authentication)
     });
     assert!(failed.is_err());

@@ -2,7 +2,7 @@
 //! caret is in, step between conflicts, and write the result back, which
 //! stages it and ends the conflict.
 //!
-//! Resolving runs on the UI thread, the way staging and discarding do. It
+//! Resolving runs on the source control's write lane, one write at a time. It
 //! refuses a conflict that moved since the tab read it, and the tab reads it
 //! again rather than writing over what changed.
 
@@ -11,9 +11,10 @@ use crossterm::event::KeyEvent;
 use crate::editor::Tab;
 use crate::editor::buffer::Cursor;
 use crate::menu::{Action as MenuAction, Menu};
+use crate::scm::Write;
 use crate::scm::conflict::{Accept, Resolver, UNRESOLVED};
 use crate::scm::repo::{Change, Choice, Resolution, ResolveError};
-use crate::{CONFLICT, Drag, Focus, Workbench, WorkbenchAction, keys};
+use crate::{CONFLICT, Drag, Focus, Workbench, WorkbenchAction, WorkbenchPath, keys};
 
 const ACCEPTS: [(keys::Bind, Accept); 3] = [
     (keys::ACCEPT_CURRENT, Accept::Current),
@@ -159,39 +160,70 @@ impl Workbench {
         self.resolve_tab(index, &Resolution::Choice(choice));
     }
 
-    /// Settles the conflict the tab at `index` shows. Done, the tab closes and
-    /// the path moves to the staged changes. Refused as stale, the tab reads
-    /// the conflict again and says so.
+    /// Asks for the conflict the tab at `index` shows to be settled, which
+    /// [`Self::land_resolution`] follows up once it is.
     fn resolve_tab(&mut self, index: usize, resolution: &Resolution) {
-        let Some(resolver) = self.editor.tabs().get(index).and_then(Tab::resolver) else {
+        let Some(tab) = self.editor.tabs().get(index) else {
             return;
         };
-        let relative = resolver.relative().to_owned();
-        match self.scm.resolve(&relative, resolution, resolver.expected()) {
+        let Some(resolver) = tab.resolver() else {
+            return;
+        };
+        let write = Write::Resolve {
+            tab: tab.path.clone(),
+            relative: resolver.relative().to_owned(),
+            resolution: resolution.clone(),
+            expected: resolver.expected().clone(),
+        };
+        self.ask_write(write);
+    }
+
+    /// Follows up the conflict at `relative` the merge tab filed at `tab` settled. Done, the tab
+    /// closes and the path moves to the staged changes. Refused as stale, the tab reads the
+    /// conflict again and says so.
+    pub(crate) fn land_resolution(
+        &mut self,
+        tab: &WorkbenchPath,
+        relative: &str,
+        result: Result<(), ResolveError>,
+    ) {
+        let shows = |open: &Tab| open.path == *tab && open.resolver().is_some();
+        let index = self.editor.tabs().iter().position(shows);
+        match result {
             Ok(()) => {
-                self.close_conflict(index);
-                self.reload_tabs_for(&relative);
+                if let Some(index) = index {
+                    self.close_conflict(index);
+                }
+                self.reload_tabs_for(relative);
                 self.apply_marks();
             }
             Err(ResolveError::Stale) => {
-                self.reread_conflict(index, &relative);
+                if index.is_some() {
+                    self.scm
+                        .ask_conflict_reread(tab.clone(), relative.to_owned());
+                    self.land_conflict();
+                }
                 self.flash = Some(STALE_RELOADED.to_owned());
             }
             Err(error) => self.flash = Some(error.to_string()),
         }
     }
 
-    /// Reads the conflict at `relative` into the tab at `index` again, or
-    /// closes the tab when nothing is conflicted there anymore.
-    fn reread_conflict(&mut self, index: usize, relative: &str) {
-        match self.scm.conflict(relative) {
-            Ok(Some(resolver)) => {
+    /// Reads `read`, a conflict read again, into the merge tab filed at `tab`
+    /// while it is still one, or closes the tab when nothing is conflicted
+    /// there anymore.
+    pub(crate) fn land_conflict_reread(&mut self, tab: &WorkbenchPath, read: Option<Resolver>) {
+        let shows = |open: &Tab| open.path == *tab && open.resolver().is_some();
+        let Some(index) = self.editor.tabs().iter().position(shows) else {
+            return;
+        };
+        match read {
+            Some(resolver) => {
                 if let Some(tab) = self.editor.tabs_mut().get_mut(index) {
                     tab.set_resolver(resolver);
                 }
             }
-            Ok(None) => self.close_conflict(index),
-            Err(error) => self.flash = Some(error.to_string()),
+            None => self.close_conflict(index),
         }
     }
 
@@ -208,6 +240,7 @@ pub(crate) mod tests {
     use std::path::Path;
     use std::process::{Command, Output};
 
+    use caudra_files::scm::engine::{Checked, Engine};
     use ratatui::layout::Position;
     use tempfile::TempDir;
     use test_case::test_case;
@@ -217,9 +250,10 @@ pub(crate) mod tests {
     use crate::menu::{Action as MenuAction, Item, Target};
     use crate::scm::Section;
     use crate::scm::conflict::UNRESOLVED;
+    use crate::scm::reads::ScmReads;
     use crate::scm::repo::Repo;
     use crate::tests::{click, paint, press};
-    use crate::{PointerShape, Workbench, WorkbenchStyles, keys};
+    use crate::{Focus, PointerShape, Workbench, WorkbenchStyles, keys};
 
     const FILE: &str = "file.txt";
     const MAIN: &str = "main";
@@ -251,6 +285,17 @@ pub(crate) mod tests {
     const NOT_RELOADED: &str = "a conflict that moved is read again rather than written over";
     const WRONG_CHOOSER: &str = "a file deleted on one side is settled from a chooser";
     const NOT_CLICKABLE: &str = "an accept hint is a control, and a click on it accepts";
+    const OPENED_EARLY: &str = "a conflict must wait for its read to land";
+    const REREAD_EARLY: &str = "a conflict read again must wait for its read to land";
+    const NOT_DIFF: &str = "a change no longer conflicted when its read lands opens as a diff";
+    const CLOSED_READ_OWED: &str = "closing the workbench stops the conflict read it asked for";
+    const NOT_CLOSED: &str = "a merge tab closes once nothing is conflicted at its path";
+    const REREAD_ELSEWHERE: &str = "a conflict read again lands only in the tab it was read for";
+    /// A second conflicted file, listed after `FILE`.
+    const OTHER: &str = "other.txt";
+    /// Listed after [`FILE`].
+    const LATER: &str = "later.txt";
+    const OPENED_STALE: &str = "a read for an open the user moved on from opened anyway";
 
     fn run(dir: &Path, args: &[&str]) -> Output {
         Command::new("git")
@@ -278,10 +323,12 @@ pub(crate) mod tests {
         String::from_utf8_lossy(&output.stdout).trim().to_owned()
     }
 
-    fn commit(dir: &Path, side: Option<&str>) {
-        match side {
-            Some(text) => fs::write(dir.join(FILE), text).expect("a file"),
-            None => fs::remove_file(dir.join(FILE)).expect("a deletion"),
+    fn commit(dir: &Path, files: &[&str], side: Option<&str>) {
+        for file in files {
+            match side {
+                Some(text) => fs::write(dir.join(file), text).expect("a file"),
+                None => fs::remove_file(dir.join(file)).expect("a deletion"),
+            }
         }
         git(dir, &["add", "-A"]);
         git(dir, &["commit", "-q", "-m", FILE]);
@@ -290,14 +337,27 @@ pub(crate) mod tests {
     /// `main` made `current` of the file and `feature` made `incoming` of it,
     /// and merging `feature` stopped on the conflict, which is open in a tab.
     fn conflicted(current: Option<&str>) -> (TempDir, Workbench) {
+        let (tmp, mut workbench) = merged(current);
+        workbench.handle_key(press(keys::OPEN_DIFF));
+        paint(&mut workbench, WIDTH, HEIGHT);
+        (tmp, workbench)
+    }
+
+    /// [`conflicted`] with the conflict selected rather than open.
+    fn merged(current: Option<&str>) -> (TempDir, Workbench) {
+        merged_in(&[FILE], current)
+    }
+
+    /// [`merged`] with each of `files` conflicted the same way.
+    fn merged_in(files: &[&str], current: Option<&str>) -> (TempDir, Workbench) {
         let tmp = TempDir::new().expect("a temporary directory");
         let dir = tmp.path();
         git(dir, &["init", "-q", "-b", MAIN]);
-        commit(dir, Some(BASE));
+        commit(dir, files, Some(BASE));
         git(dir, &["checkout", "-q", "-b", FEATURE]);
-        commit(dir, Some(INCOMING));
+        commit(dir, files, Some(INCOMING));
         git(dir, &["checkout", "-q", MAIN]);
-        commit(dir, current);
+        commit(dir, files, current);
         assert!(
             !run(dir, &["merge", "-q", FEATURE]).status.success(),
             "{DID_NOT_CONFLICT}"
@@ -306,8 +366,6 @@ pub(crate) mod tests {
         workbench.open(dir);
         workbench.handle_leader(press(keys::VIEW_SOURCE_CONTROL));
         workbench.scm.select(Section::Unstaged, Some(0));
-        paint(&mut workbench, WIDTH, HEIGHT);
-        workbench.handle_key(press(keys::OPEN_DIFF));
         paint(&mut workbench, WIDTH, HEIGHT);
         (tmp, workbench)
     }
@@ -318,9 +376,13 @@ pub(crate) mod tests {
     }
 
     fn still_conflicted(dir: &Path) -> bool {
-        Repo::discover(dir)
-            .expect("a repository")
-            .conflict_sides(FILE)
+        let repo = Repo::discover(dir).expect("a repository");
+        Engine::current()
+            .conflict_sides(
+                &Checked::worktree(&repo).expect("a worktree"),
+                FILE,
+                &|| false,
+            )
             .expect("the index")
             .is_some()
     }
@@ -450,6 +512,184 @@ pub(crate) mod tests {
         );
         assert!(still_conflicted(tmp.path()), "{NOT_RELOADED}");
         assert_eq!(unresolved(&workbench), Some(2), "{NOT_RELOADED}");
+    }
+
+    #[test]
+    fn a_conflict_opens_once_its_read_lands() {
+        let (_tmp, mut workbench) = merged(Some(CURRENT));
+        *workbench.scm.reads_mut() = ScmReads::manual();
+
+        workbench.handle_key(press(keys::OPEN_DIFF));
+        assert_eq!(unresolved(&workbench), None, "{OPENED_EARLY}");
+        assert!(workbench.is_reading_git(), "{OPENED_EARLY}");
+        workbench.scm.reads_mut().finish_next();
+        assert!(workbench.tick().0);
+
+        assert_eq!(unresolved(&workbench), Some(2), "{NOT_MERGE_TAB}");
+        assert_eq!(caret_conflict(&workbench), Some(0), "{NOT_MERGE_TAB}");
+    }
+
+    #[test]
+    fn a_conflict_settled_before_its_read_lands_opens_as_a_diff() {
+        let (tmp, mut workbench) = merged(Some(CURRENT));
+        *workbench.scm.reads_mut() = ScmReads::manual();
+        workbench.handle_key(press(keys::OPEN_DIFF));
+        git(tmp.path(), &["add", FILE]);
+
+        workbench.scm.reads_mut().finish_next();
+        workbench.tick();
+        assert!(workbench.is_reading_git(), "{NOT_DIFF}");
+        workbench.scm.reads_mut().finish_next();
+        workbench.tick();
+
+        let tab = workbench.editor.active().expect(NOT_DIFF);
+        assert!(tab.diff_rows().is_some(), "{NOT_DIFF}");
+        assert!(tab.resolver().is_none(), "{NOT_DIFF}");
+    }
+
+    #[test]
+    fn a_conflict_landing_after_another_change_was_opened_opens_nothing() {
+        let (tmp, mut workbench) = merged(Some(CURRENT));
+        fs::write(tmp.path().join(LATER), EDITED).expect("a later change");
+        workbench.handle_key(press(keys::REFRESH));
+        *workbench.scm.reads_mut() = ScmReads::manual();
+        workbench.handle_key(press(keys::OPEN_DIFF));
+        workbench.focus = Focus::Sidebar;
+        workbench.scm.select(Section::Unstaged, Some(1));
+        assert_eq!(
+            workbench
+                .scm
+                .selected_change()
+                .map(|change| change.relative.as_str()),
+            Some(LATER),
+            "{OPENED_STALE}"
+        );
+        workbench.handle_key(press(keys::OPEN_DIFF));
+
+        workbench.scm.reads_mut().finish_next();
+        workbench.scm.reads_mut().finish_next();
+        workbench.tick();
+
+        assert_eq!(workbench.editor.tabs().len(), 1, "{OPENED_STALE}");
+        let tab = workbench.editor.active().expect(OPENED_STALE);
+        assert!(tab.resolver().is_none(), "{OPENED_STALE}");
+        assert!(tab.diff_rows().is_some(), "{OPENED_STALE}");
+    }
+
+    #[test]
+    fn a_diff_landing_after_a_conflict_was_opened_opens_nothing() {
+        let (tmp, mut workbench) = merged(Some(CURRENT));
+        fs::write(tmp.path().join(LATER), EDITED).expect("a later change");
+        workbench.handle_key(press(keys::REFRESH));
+        *workbench.scm.reads_mut() = ScmReads::manual();
+        workbench.scm.select(Section::Unstaged, Some(1));
+        workbench.handle_key(press(keys::OPEN_DIFF));
+        workbench.focus = Focus::Sidebar;
+        workbench.scm.select(Section::Unstaged, Some(0));
+        workbench.handle_key(press(keys::OPEN_DIFF));
+
+        workbench.scm.reads_mut().finish_next();
+        workbench.scm.reads_mut().finish_next();
+        workbench.tick();
+
+        assert_eq!(workbench.editor.tabs().len(), 1, "{OPENED_STALE}");
+        assert_eq!(unresolved(&workbench), Some(2), "{OPENED_STALE}");
+    }
+
+    #[test]
+    fn a_conflict_asked_before_the_workbench_closed_owes_nothing() {
+        let (_tmp, mut workbench) = merged(Some(CURRENT));
+        *workbench.scm.reads_mut() = ScmReads::manual();
+        workbench.handle_key(press(keys::OPEN_DIFF));
+
+        workbench.close();
+
+        assert!(!workbench.is_reading_git(), "{CLOSED_READ_OWED}");
+    }
+
+    #[test]
+    fn a_conflict_settled_elsewhere_closes_its_tab_once_read_again() {
+        let (tmp, mut workbench) = conflicted(Some(CURRENT));
+        *workbench.scm.reads_mut() = ScmReads::manual();
+        workbench.handle_key(press(keys::ACCEPT_CURRENT));
+        workbench.handle_key(press(keys::NEXT_CONFLICT));
+        workbench.handle_key(press(keys::ACCEPT_CURRENT));
+        git(tmp.path(), &["add", FILE]);
+
+        workbench.handle_key(press(keys::MARK_RESOLVED));
+        workbench.scm.reads_mut().finish_next();
+        assert_eq!(
+            workbench.tick().1.as_deref(),
+            Some(STALE_RELOADED),
+            "{NOT_RELOADED}"
+        );
+        assert!(workbench.editor.active().is_some(), "{REREAD_EARLY}");
+        workbench.scm.reads_mut().finish_next();
+        workbench.tick();
+
+        assert!(workbench.editor.active().is_none(), "{NOT_CLOSED}");
+    }
+
+    #[test]
+    fn a_conflict_read_again_lands_in_no_other_merge_tab() {
+        let (tmp, mut workbench) = merged_in(&[FILE, OTHER], Some(CURRENT));
+        workbench.handle_key(press(keys::OPEN_DIFF));
+        workbench.focus = Focus::Sidebar;
+        workbench.scm.select(Section::Unstaged, Some(1));
+        workbench.handle_key(press(keys::OPEN_DIFF));
+        workbench.handle_key(press(keys::ACCEPT_CURRENT));
+        workbench.editor.select(0);
+        *workbench.scm.reads_mut() = ScmReads::manual();
+        fs::write(tmp.path().join(FILE), EDITED).expect("an edit");
+
+        workbench.handle_key(press(keys::ACCEPT_CURRENT));
+        workbench.handle_key(press(keys::NEXT_CONFLICT));
+        workbench.handle_key(press(keys::ACCEPT_CURRENT));
+        workbench.handle_key(press(keys::MARK_RESOLVED));
+        workbench.scm.reads_mut().finish_next();
+        assert_eq!(
+            workbench.tick().1.as_deref(),
+            Some(STALE_RELOADED),
+            "{NOT_RELOADED}"
+        );
+        workbench.editor.close_active();
+        workbench.scm.reads_mut().finish_next();
+        workbench.tick();
+
+        assert_eq!(workbench.editor.tabs().len(), 1, "{REREAD_ELSEWHERE}");
+        assert_eq!(unresolved(&workbench), Some(1), "{REREAD_ELSEWHERE}");
+    }
+
+    #[test_case(false ; "into its tab")]
+    #[test_case(true ; "not into the file opened where its tab was")]
+    fn a_conflict_read_again_lands(replaced: bool) {
+        let (tmp, mut workbench) = conflicted(Some(CURRENT));
+        *workbench.scm.reads_mut() = ScmReads::manual();
+        for bind in [
+            keys::ACCEPT_CURRENT,
+            keys::NEXT_CONFLICT,
+            keys::ACCEPT_CURRENT,
+        ] {
+            workbench.handle_key(press(bind));
+        }
+        fs::write(tmp.path().join(FILE), EDITED).expect("an edit");
+
+        workbench.handle_key(press(keys::MARK_RESOLVED));
+        workbench.scm.reads_mut().finish_next();
+        workbench.tick();
+        assert_eq!(unresolved(&workbench), Some(0), "{REREAD_EARLY}");
+        if replaced {
+            workbench.editor.close_active();
+            workbench.open_file(&tmp.path().join(FILE).into(), None);
+        }
+        workbench.scm.reads_mut().finish_next();
+        workbench.tick();
+
+        let expected = match replaced {
+            true => None,
+            false => Some(2),
+        };
+        assert_eq!(unresolved(&workbench), expected, "{NOT_RELOADED}");
     }
 
     #[test_case(MenuAction::KeepCurrent, None, AS_HEAD ; "keep the deletion")]

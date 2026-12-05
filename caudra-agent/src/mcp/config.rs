@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 use toml_edit::{DocumentMut, Value};
 use url::{Host, Url};
 
-use super::error::McpError;
+use super::error::{HIDDEN_URL, McpError};
 use super::kind::McpServerKind;
 use super::protocol::ServerDiscovery;
 use super::revocation::Revocation;
@@ -36,6 +36,9 @@ pub const HTTP_TRANSPORT: &str = "http";
 pub const UNKNOWN_TRANSPORT: &str = "unknown";
 /// What a review shows in place of a credential.
 const REDACTED: &str = "REDACTED";
+/// What stands for a hidden URL in a server's authority, before the hub's
+/// mark of it.
+const URL_MARK_PREFIX: &str = "hub-url-mark:";
 /// The words that mark a flag, the name before an argument's `=`, or a header's name as naming
 /// a secret. Each is matched as a substring of the name in lowercase, with `_` read as `-` and
 /// a `-` added at each end, so a word written between hyphens matches only a whole word.
@@ -228,9 +231,9 @@ pub struct McpConfig {
     pub sources: HashMap<String, McpConfigSource>,
     #[serde(skip)]
     pub project_root: Option<PathBuf>,
-    /// What binds each server the hub lends to its lend, by name.
+    /// The lend of each server the hub lends, by name.
     #[serde(skip)]
-    pub lent_bindings: HashMap<String, String>,
+    pub lent_bindings: HashMap<String, Revocation>,
 }
 
 #[derive(Deserialize, Clone)]
@@ -350,6 +353,14 @@ impl McpConfig {
                 } else {
                     McpServerStatus::Connecting
                 };
+                let hides_url = self
+                    .lent_bindings
+                    .get(name)
+                    .is_some_and(Revocation::hides_url);
+                let mut review = review_summary(&raw.transport, source);
+                if hides_url {
+                    review.url = Some(HIDDEN_URL.into());
+                }
                 McpServerInfo {
                     name: name.clone(),
                     transport_kind: transport_kind(&raw.transport),
@@ -358,7 +369,7 @@ impl McpConfig {
                     status,
                     config_path: self.origins.get(name).cloned().unwrap_or_default(),
                     url: match &raw.transport {
-                        RawTransport::Http(h) => Some(h.url.clone()),
+                        RawTransport::Http(h) if !hides_url => Some(h.url.clone()),
                         _ => None,
                     },
                     oauth: match &raw.transport {
@@ -366,7 +377,7 @@ impl McpConfig {
                         _ => None,
                     },
                     resolved_addresses: Vec::new(),
-                    review: review_summary(&raw.transport, source),
+                    review,
                     kind: None,
                     discovery: None,
                 }
@@ -451,6 +462,17 @@ pub fn authority_digest(source: McpConfigSource, server: &RawServerConfig) -> St
         },
         "config": security_digest(server),
     }))
+}
+
+/// The authority of a server the hub lends at a URL it hides: the hub's
+/// `url_mark` stands in for the URL, so a grant bound to it holds nothing a
+/// guess at the URL could be checked against.
+pub fn marked_authority_digest(server: &RawServerConfig, url_mark: &str) -> String {
+    let mut marked = server.clone();
+    if let RawTransport::Http(http) = &mut marked.transport {
+        http.url = format!("{URL_MARK_PREFIX}{url_mark}");
+    }
+    authority_digest(McpConfigSource::Hub, &marked)
 }
 
 /// The authority of `server` as the global mcp.toml in `global_dir` defines
@@ -829,9 +851,10 @@ pub(super) fn merge_lent(merged: &mut McpConfig, errors: &mut McpConfigErrors, l
         merged
             .sources
             .insert(server.name.clone(), McpConfigSource::Hub);
-        merged
-            .lent_bindings
-            .insert(server.name.clone(), server.definition);
+        merged.lent_bindings.insert(
+            server.name.clone(),
+            Revocation::new(&server.definition, server.auth, server.url_mark.as_deref()),
+        );
         merged.mcp.insert(
             server.name,
             RawServerConfig {
@@ -1136,6 +1159,7 @@ timeout = 5000
         LentMcpServer {
             name: name.to_string(),
             url: LENT_URL.to_string(),
+            url_mark: None,
             timeout_ms: DEFAULT_TIMEOUT_MS,
             allow_private: true,
             auth: LentMcpAuth::None,

@@ -152,7 +152,9 @@ const MODULE_SKIPS: SkipReasons = SkipReasons {
 const MODULE_SUGGESTED: &str = "suggested module";
 const MODULE_FALLBACK: &str = "suggested no code module";
 const MODULE_USED_WEAK: &str = "module_used_weak";
-const SOURCE_NOUNS: &[&str] = &[
+/// Nouns of code whose modifier names its technology or its subject rather than what the user
+/// wants done: `react component`, `message struct`.
+const CODE_NOUNS: &[&str] = &[
     "component",
     "crate",
     "function",
@@ -165,6 +167,27 @@ const SOURCE_NOUNS: &[&str] = &[
     "tests",
     "type",
 ];
+/// Nouns whose modifier says what kind of thing they are: `presentation layer`, `slide-in
+/// animation`, `board meeting`.
+const KIND_NOUNS: &[&str] = &[
+    "animation",
+    "animations",
+    "layer",
+    "meeting",
+    "transition",
+    "transitions",
+];
+/// The word that joins a modifier to its head, as `deck of cards component` joins `deck`.
+const MODIFIER_JOINER: &str = "of";
+/// Directions after which `slide` is a motion, as in `the drawer should slide in`.
+const MOTION_PARTICLES: &[&str] = &["in", "out", "up", "down", "away", "over"];
+/// Words before `slide` that make it a noun, as in `add a slide in the middle`.
+const NOUN_MARKERS: &[&str] = &[
+    "a", "the", "one", "new", "another", "each", "every", "this", "that",
+];
+const SLIDE_VERB: &str = "slide";
+/// Document formats a filename names that a code module reads, kept from `deck.pptx` as `pptx`.
+const DOCUMENT_EXTENSIONS: &[&str] = &["docx", "pptx", "xlsx", "pdf", "excalidraw"];
 const SKILL_LOADED_WEAK: &str = "skill_loaded_weak";
 /// Member-name words specific enough to route on without a namespace, in their singular form.
 /// Generic verbs like `list` and `send` still help pick an example after the module qualifies.
@@ -5681,29 +5704,83 @@ fn member_text(member: &MemberDoc) -> String {
     format!("{} {first_sentence}", member.name)
 }
 
-/// A filename or the modifier in `message struct` describes code, not a requested action.
-/// Drop just that occurrence: `message @qa about the browser tests` still asks to send mail.
-fn module_words(task: &str) -> BTreeSet<String> {
-    let lower = task.to_lowercase();
-    let mut tokens = lower
-        .split_whitespace()
-        .map(|token| token.trim_matches(|c: char| !c.is_alphanumeric()))
-        .peekable();
-    let mut words = BTreeSet::new();
-    while let Some(token) = tokens.next() {
-        if !token.contains(['.', '/', '\\', '_'])
-            && !tokens
-                .peek()
-                .is_some_and(|next| SOURCE_NOUNS.contains(next))
-        {
-            words.extend(
-                significant_words(token)
-                    .iter()
-                    .map(|word| cue_form(word).into_owned()),
-            );
+/// The tokens of `lower` that ask for something. `slide` as a motion goes, and so does a modifier
+/// that describes a noun: the one before a kind noun, as in `presentation layer`, the one joined
+/// through `of`, as in `deck of cards component`, and the one before a code noun, as in `message
+/// struct`, unless `keeps_technology`. Only that occurrence goes: `message @qa about the browser
+/// tests` still asks to send mail. Skills keep the technology, since `react` in `react component`
+/// names what a skill is for.
+fn requested_tokens(lower: &str, keeps_technology: bool) -> Vec<&str> {
+    let tokens = word_tokens(lower);
+    let mut modifiers = vec![false; tokens.len()];
+    for (head, noun) in tokens.iter().enumerate().skip(1) {
+        let kind = KIND_NOUNS.contains(noun);
+        if !kind && !CODE_NOUNS.contains(noun) {
+            continue;
+        }
+        modifiers[head - 1] |= kind || !keeps_technology;
+        if head >= 3 && tokens[head - 2] == MODIFIER_JOINER {
+            modifiers[head - 3] = true;
         }
     }
+    tokens
+        .iter()
+        .enumerate()
+        .filter(|&(index, _)| !modifiers[index] && !motion_at(&tokens, index))
+        .map(|(_, &token)| token)
+        .collect()
+}
+
+/// The whitespace-separated tokens of `lower` without the punctuation around them.
+fn word_tokens(lower: &str) -> Vec<&str> {
+    lower
+        .split_whitespace()
+        .map(|token| token.trim_matches(|c: char| !c.is_alphanumeric()))
+        .collect()
+}
+
+/// Whether `tokens[index]` is `slide` as a motion, by [`slides_as_motion`].
+fn motion_at(tokens: &[&str], index: usize) -> bool {
+    let previous = index.checked_sub(1).map(|before| tokens[before]);
+    slides_as_motion(previous, tokens[index], tokens.get(index + 1).copied())
+}
+
+/// The [`requested_tokens`] of `task` in their cue form. A filename describes code too, and keeps
+/// only a document format: `deck.pptx` gives `pptx`.
+fn module_words(task: &str) -> BTreeSet<String> {
+    let lower = task.to_lowercase();
+    let mut words = BTreeSet::new();
+    for token in requested_tokens(&lower, false) {
+        if token.contains(['.', '/', '\\', '_']) {
+            words.extend(
+                token
+                    .rsplit_once('.')
+                    .map(|(_, extension)| extension)
+                    .filter(|extension| DOCUMENT_EXTENSIONS.contains(extension))
+                    .map(str::to_owned),
+            );
+            continue;
+        }
+        words.extend(
+            significant_words(token)
+                .iter()
+                .map(|word| cue_form(word).into_owned()),
+        );
+    }
     words
+}
+
+/// Whether `token` is `slide` the verb, as in `slide-out menu` or `the drawer should slide in`,
+/// rather than a slide of a deck: a particle follows it, and no article makes it a noun.
+fn slides_as_motion(previous: Option<&str>, token: &str, next: Option<&str>) -> bool {
+    let particle = match token.split_once('-') {
+        Some((SLIDE_VERB, particle)) => Some(particle),
+        _ if token == SLIDE_VERB && !previous.is_some_and(|word| NOUN_MARKERS.contains(&word)) => {
+            next
+        }
+        _ => None,
+    };
+    particle.is_some_and(|particle| MOTION_PARTICLES.contains(&particle))
 }
 
 /// `word` as its singular when it ends like a plain English plural, so `tickets` meets the cue
@@ -5829,7 +5906,7 @@ pub(crate) fn skill_shortlist(
         return Err(Skip::Named);
     }
     let english = caudra_language::is_english(task);
-    let words = significant_words(task);
+    let words = significant_words(&requested_tokens(&lowercase, true).join(" "));
     let (covered, offered): (Vec<_>, Vec<_>) = inventory
         .into_iter()
         .filter(|skill| {
@@ -6591,7 +6668,9 @@ mod tests {
     use crate::agent::mention_preamble::test_support::{pdf_bytes, register_text_read};
     use crate::background_reminder::{RuntimeHealth, RuntimeSnapshot, render};
     use crate::cancel::CancelTrigger;
-    use crate::code::names::BOARD_MODULE;
+    use crate::code::drawing::skill::slide_decks_skill;
+    use crate::code::names::{BOARD_MODULE, DOCS_MODULE, DRAWING_MODULE};
+    use crate::code::typst::skill::typst_skill;
     use crate::context::{ContextKey, ContextStore};
     use crate::decisions::{DecisionNote, DecisionState};
     use crate::mcp::tool_names;
@@ -6604,6 +6683,7 @@ mod tests {
     use crate::restart::{StopCause, nudge};
     use crate::session_fork::before_prompt;
     use crate::tools::native::batch::BatchTool;
+    use crate::tools::native::skill::BuiltinSkill;
     use crate::tools::native::tests::tempdir;
     use crate::tools::native::todo_write::TodoWrite;
     use crate::tools::registry::ToolSource;
@@ -6633,6 +6713,9 @@ mod tests {
         "the run that was busy when a goal arrived must end without judging it";
     const DECISION_VERDICT: &str = "not yet verified";
     const DECISION_SKILL: &str = "test-helper";
+    const SLIDES_TASK: &str = "make me slides about our Q3 roadmap";
+    const REACT_SKILL: &str = "ui-kit";
+    const PLAYWRIGHT_SKILL: &str = "browser-e2e";
     const DECISION_SKILL_TASK: &str = "effect-suggestion-regression";
     const DECISION_NOTE_SUMMARY: &str = "named 1 note";
     const DECISION_NOTE_ROUNDS: usize = 2;
@@ -8037,6 +8120,164 @@ mod tests {
         assert_eq!(
             candidates.map(|candidates| candidates[0].name.clone()),
             expected.map(str::to_owned)
+        );
+    }
+
+    fn shortlisted_modules(task: &str) -> Vec<String> {
+        module_shortlist(
+            task,
+            all_module_docs().map(|doc| (doc, doc.members)),
+            &BTreeSet::new(),
+        )
+        .unwrap_or_default()
+        .into_iter()
+        .map(|candidate| candidate.name)
+        .collect()
+    }
+
+    #[test_case(SLIDES_TASK; "slides")]
+    #[test_case("create a presentation for the kickoff"; "presentation")]
+    #[test_case("turn the README into a pitch deck"; "pitch_deck")]
+    #[test_case("add speaker notes to talk.excalidraw"; "speaker_notes_in_a_drawing")]
+    #[test_case("a 10 minute keynote on caching"; "keynote")]
+    #[test_case("build a slideshow for the workshop"; "slideshow")]
+    #[test_case("I need a deck for the board meeting"; "deck_for_a_meeting")]
+    fn slide_requests_rank_drawing_first(task: &str) {
+        let shortlisted = shortlisted_modules(task);
+        assert_eq!(
+            shortlisted.first().map(String::as_str),
+            Some(DRAWING_MODULE),
+            "{shortlisted:?}"
+        );
+    }
+
+    /// `pdf` and `typst` match `pdf` as well as `drawing` matches `slides`.
+    #[test]
+    fn exporting_slides_to_pdf_offers_drawing() {
+        let shortlisted = shortlisted_modules("export my slides to pdf");
+        assert!(
+            shortlisted.iter().any(|name| name == DRAWING_MODULE),
+            "{shortlisted:?}"
+        );
+    }
+
+    #[test_case("summarise the speaker notes in deck.pptx"; "a_pptx_file")]
+    #[test_case("summarise the speaker notes in the quarterly review deck (pptx)"; "a_pptx_deck")]
+    #[test_case("what does the PowerPoint deck say about pricing"; "a_powerpoint_deck")]
+    fn powerpoint_decks_rank_docs_first(task: &str) {
+        let shortlisted = shortlisted_modules(task);
+        assert_eq!(
+            shortlisted.first().map(String::as_str),
+            Some(DOCS_MODULE),
+            "{shortlisted:?}"
+        );
+    }
+
+    #[test]
+    fn slides_without_powerpoint_leave_docs_out() {
+        let shortlisted = shortlisted_modules(SLIDES_TASK);
+        assert!(
+            shortlisted.iter().all(|name| name != DOCS_MODULE),
+            "{shortlisted:?}"
+        );
+    }
+
+    #[test_case("move this into the presentation layer"; "presentation_layer")]
+    #[test_case("make the drawer slide in from the left"; "slide_in_motion")]
+    #[test_case("add a slide-in animation"; "slide_in_animation")]
+    #[test_case("the slide-out menu flickers"; "slide_out_menu")]
+    #[test_case("the deck of cards component"; "deck_of_cards_component")]
+    #[test_case("add slide transitions to the modal"; "slide_transitions")]
+    fn interface_code_leaves_drawing_out(task: &str) {
+        let shortlisted = shortlisted_modules(task);
+        assert!(
+            shortlisted.iter().all(|name| name != DRAWING_MODULE),
+            "{shortlisted:?}"
+        );
+    }
+
+    #[test_case("add a slide in the middle", true; "a_slide_in")]
+    #[test_case("the panel should slide in", false; "slide_in")]
+    #[test_case("a slide-up sheet", false; "slide_up")]
+    #[test_case("put the numbers on one slide", true; "one_slide")]
+    fn slide_is_a_noun_unless_a_particle_follows_it(task: &str, noun: bool) {
+        assert_eq!(
+            module_words(task).contains(cue_form(SLIDE_VERB).as_ref()),
+            noun
+        );
+    }
+
+    fn builtin_candidate(skill: BuiltinSkill) -> SuggestionCandidate {
+        SuggestionCandidate {
+            name: skill.name,
+            description: skill.description,
+            example: None,
+        }
+    }
+
+    /// Slide requests offer the `slide-decks` skill and never `typst`, whose description leaves out
+    /// `slide` and `slides` because skill matching compares exact words. Only the skill's whole
+    /// name names it.
+    #[test_case(SLIDES_TASK, Ok(true); "slides_about_a_topic")]
+    #[test_case("make me slides", Ok(true); "slides")]
+    #[test_case("create a presentation", Ok(true); "presentation")]
+    #[test_case("pitch deck", Ok(true); "pitch_deck")]
+    #[test_case("a slide deck for the all-hands", Ok(true); "slide_deck")]
+    #[test_case("load slide-decks and start the talk", Err(Skip::Named); "named")]
+    fn slide_requests_offer_the_slide_decks_skill_and_not_typst(
+        task: &str,
+        expected: Result<bool, Skip>,
+    ) {
+        let slides = slide_decks_skill().name;
+        assert_eq!(
+            skill_shortlist(task, slide_and_typst_skills(), &BTreeSet::new())
+                .map(|offered| offered.len() == 1 && offered[0].name == slides),
+            expected
+        );
+    }
+
+    /// A word before a noun such as `component` or `tests` names the technology a skill is for, so
+    /// skill matching keeps it, as module routing does not.
+    #[test_case("fix the react component", REACT_SKILL; "react_component")]
+    #[test_case("write playwright tests for the login page", PLAYWRIGHT_SKILL; "playwright_tests")]
+    #[test_case("make a slide deck about the react component library", "slide-decks"; "deck_about_a_component")]
+    fn a_word_before_a_kind_of_code_offers_its_skill(task: &str, expected: &str) {
+        let technology = |name: &str, description: &str| SuggestionCandidate {
+            name: name.into(),
+            description: description.into(),
+            example: None,
+        };
+        let inventory = vec![
+            technology(REACT_SKILL, "Patterns for React apps"),
+            technology(PLAYWRIGHT_SKILL, "Playwright suites that drive a browser"),
+            builtin_candidate(slide_decks_skill()),
+        ];
+        let offered = skill_shortlist(task, inventory, &BTreeSet::new()).unwrap();
+        assert_eq!(offered[0].name, expected, "{offered:?}");
+    }
+
+    fn slide_and_typst_skills() -> Vec<SuggestionCandidate> {
+        vec![
+            builtin_candidate(slide_decks_skill()),
+            builtin_candidate(typst_skill()),
+        ]
+    }
+
+    #[test_case("convert the logo to png"; "png")]
+    #[test_case("compile the report to pdf"; "pdf")]
+    #[test_case("the server should talk to redis"; "talk")]
+    #[test_case("add a module for auth"; "module")]
+    #[test_case("move this into the presentation layer"; "presentation_layer")]
+    #[test_case("make the drawer slide in from the left"; "slide_in_motion")]
+    #[test_case("the slide-out menu flickers"; "slide_out_menu")]
+    #[test_case("the deck of cards component"; "deck_of_cards_component")]
+    fn other_requests_leave_the_slide_decks_skill_out(task: &str) {
+        let slides = slide_decks_skill().name;
+        let offered =
+            skill_shortlist(task, slide_and_typst_skills(), &BTreeSet::new()).unwrap_or_default();
+        assert!(
+            offered.iter().all(|skill| skill.name != slides),
+            "{offered:?}"
         );
     }
 

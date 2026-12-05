@@ -10,6 +10,8 @@
 
 mod flights;
 
+use std::cmp::Reverse;
+use std::collections::{BTreeSet, HashSet};
 #[cfg(debug_assertions)]
 use std::env;
 #[cfg(all(debug_assertions, target_os = "linux"))]
@@ -21,7 +23,7 @@ use std::process::{Command, ExitCode};
 use std::sync::Arc;
 #[cfg(debug_assertions)]
 use std::sync::OnceLock;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use caudra_diff::{Merge, MergeRegion, merge3};
 use caudra_engine::frame::{Layout, MAGIC_START};
@@ -29,18 +31,25 @@ use caudra_engine::{
     self as engine, EngineError, EngineProcess, MEBIBYTE, Slot, Slots, Spec, process,
 };
 use gix::ObjectId;
+use gix::hash::Kind as HashKind;
+use gix::index::entry::{Mode, Stage};
 use serde::{Deserialize, Serialize};
 
 pub use caudra_engine::Limits;
 
 use super::remote::WebRemote;
 use super::repo::{
-    BlobSides, Change, Commit, CommitFiles, CompareRequest, Compared, ConflictKind, ConflictLabels,
-    ConflictSides, ConflictStages, FileLog, Mergeability, Operation, Ref, Repo, Resolved,
-    RevisionReader, ScmError, SideAt, Template, TemplatePaths, bounded_blob, file_log_in,
-    object_sources_of, read_error,
+    BaseState, BlobSides, BranchStates, COMMIT_FILES, Change, Commit, CommitDetail, CommitFiles,
+    CommitSummary, CompareRequest, Compared, ConflictKind, ConflictLabels, ConflictSides,
+    ConflictStages, Diverged, FileLog, GraphPage, HISTORY_WALK_LIMIT, HistorySource, KnownApart,
+    LINE_CUT, MAX_DIVERGENCE, MAX_GRAPH_PAGE_BYTES, MAX_PAGE_LINE_BYTES,
+    MAX_REMEMBERED_COMPARISONS, Mergeability, NamedRefs, Operation, Ref, RefKind, Refs, Repo,
+    Resolved, RevisionReader, ScmError, SideAt, Stash, Template, TemplatePaths, Upstream,
+    blob_within, bounded_blob, commit_entry, detail_of, diverged_of, file_log_in, json_bytes,
+    log_of, object_sources_of, read_error, remember, remembered, shorten,
 };
 use crate::fs::confined::{MAX_FILE_BYTES, MAX_GRAPH_BYTES};
+use crate::fs::tree::GitMark;
 use flights::Flights;
 
 /// The hidden subcommand that runs the engine.
@@ -55,6 +64,28 @@ pub const INTERACTIVE_LIMITS: Limits = Limits {
     memory: 1024 * MEBIBYTE,
 };
 pub const WALK_LIMITS: Limits = INTERACTIVE_LIMITS;
+/// The most commits one page of a graph walks to lay out.
+pub const GRAPH_PAGE_LIMIT: usize = 200;
+/// The most lanes a graph page lays out side by side: each runs to a commit, and a walk finds no
+/// more than [`HISTORY_WALK_LIMIT`].
+const MAX_GRAPH_LANES: usize = HISTORY_WALK_LIMIT;
+/// The most branches, remote branches and tags one answer lists, or branches it compares; a
+/// repository with more lists the first and says it left some out.
+pub const MAX_LISTED_REFS: usize = 10_000;
+/// The most bytes of JSON those names take in one answer.
+const MAX_REFS_BYTES: usize = 4 * MEBIBYTE as usize;
+/// The most stash entries one answer lists, the newest.
+pub const MAX_LISTED_STASHES: usize = 1_000;
+/// The most names one job of [`Engine::refs_named`] asks for: a branch and the one it starts at,
+/// or a remote branch and the local branch of its name.
+pub const MAX_NAMED_REFS: usize = 2;
+/// The longest path Linux opens, so longer than the name of any loose ref.
+const MAX_REF_PATH_BYTES: usize = 4096;
+/// The most bytes the names of one job of [`Engine::refs_named`] take together.
+const MAX_NAMED_REF_BYTES: usize = MAX_NAMED_REFS * MAX_REF_PATH_BYTES;
+/// The rows a graph lays out besides its commits: one for what is incoming, one for what is
+/// outgoing.
+const MARKER_ROWS: usize = 2;
 pub const MERGE_LIMITS: Limits = Limits {
     time: Duration::from_secs(60),
     memory: 2048 * MEBIBYTE,
@@ -83,6 +114,7 @@ const STACK_BYTES: usize = 16 * 1024 * 1024;
 const MAGIC: [u8; 4] = [MAGIC_START, b'G', b'I', b'T'];
 /// The largest JSON head a frame carries: a status of 10,000 entries, or a page of commits.
 const MAX_HEAD_BYTES: usize = 16 * 1024 * 1024;
+const _: () = assert!(MAX_GRAPH_PAGE_BYTES + MEBIBYTE as usize <= MAX_HEAD_BYTES);
 /// The most files one frame carries: a conflicted path's three sides, and their merge.
 const MAX_FILES: u8 = 4;
 /// The most bytes of files one frame carries: three sides and their merge, which holds no more
@@ -92,6 +124,11 @@ const MAX_FILES_BYTES: usize = if MAX_GRAPH_BYTES > 2 * 3 * MAX_FILE_BYTES {
 } else {
     2 * 3 * MAX_FILE_BYTES as usize
 };
+/// The most bytes of one file a write restores from git: all one frame carries.
+pub const MAX_RESTORED_BYTES: u64 = MAX_FILES_BYTES as u64;
+/// The most entries one job of [`Engine::entries`] asks for, so its request stays small however
+/// many paths a write names.
+pub const MAX_ENTRY_ASKS: usize = 1_000;
 /// The most regions a conflicted path's merge answers with. Each takes under a hundred bytes of
 /// the head, and the page that shows them holds every one.
 pub const MAX_MERGE_REGIONS: usize = 50_000;
@@ -120,6 +157,7 @@ const ENGINE_NAME: &str = "the git engine";
 const JOB_THREAD: &str = "git-engine";
 const PANICKED: &str = "the git engine failed on this repository";
 const MISMATCHED: &str = "the git engine answered another job than the one asked";
+const MALFORMED: &str = "the git engine answered with a reply that does not hold together";
 pub const REPOSITORY_CHANGED: &str =
     "the repository reads its objects from other places than when it was checked";
 #[cfg(all(debug_assertions, target_os = "linux"))]
@@ -190,6 +228,8 @@ impl Class {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Checked {
     git_dir: PathBuf,
+    /// The git directory every worktree of the repository shares, which holds its objects.
+    common_dir: PathBuf,
     workdir: Option<PathBuf>,
     /// `None` where the repository may read objects from wherever it reads them as a job starts.
     sources: Option<Vec<PathBuf>>,
@@ -212,12 +252,25 @@ impl Checked {
     pub fn worktree(repo: &Repo) -> Result<Self, ScmError> {
         Ok(Self {
             git_dir: repo.git_dir().to_path_buf(),
+            common_dir: repo.common_dir()?,
             workdir: Some(canonical(repo.workdir())?),
             sources: None,
         })
     }
 
+    /// `repo` as found, a bare one included, to read objects from wherever the repository reads
+    /// them as each job starts. Reads none of the repository's files.
+    pub fn found(repo: &gix::Repository) -> Result<Self, ScmError> {
+        Ok(Self {
+            git_dir: repo.git_dir().to_path_buf(),
+            common_dir: canonical(repo.common_dir())?,
+            workdir: repo.workdir().map(canonical).transpose()?,
+            sources: None,
+        })
+    }
+
     /// The repository with a worktree that holds `folder`, as it stands now.
+    #[expect(clippy::disallowed_methods, reason = "runs in the __git-engine worker")]
     fn holding(folder: &Path) -> Result<Self, ScmError> {
         let repo = workcell_git::discover(folder).map_err(read_error)?;
         let workdir = repo
@@ -225,6 +278,7 @@ impl Checked {
             .ok_or_else(|| ScmError::NotARepository(folder.to_path_buf()))?;
         Ok(Self {
             git_dir: repo.git_dir().to_path_buf(),
+            common_dir: canonical(repo.common_dir())?,
             workdir: Some(canonical(workdir)?),
             sources: Some(object_sources_of(&repo)?),
         })
@@ -235,6 +289,7 @@ impl Checked {
     fn of(repo: &Repo, approved: &[PathBuf]) -> Result<Self, ScmError> {
         Ok(Self {
             git_dir: repo.git_dir().to_path_buf(),
+            common_dir: repo.common_dir()?,
             workdir: Some(canonical(repo.workdir())?),
             sources: Some(approved.to_vec()),
         })
@@ -244,6 +299,7 @@ impl Checked {
     /// never looked up again, while its git directory, worktree and approved object stores are
     /// those checked. Opening by the worktree finds a git directory that names no worktree of
     /// its own, as `git init --separate-git-dir` leaves one.
+    #[expect(clippy::disallowed_methods, reason = "runs in the __git-engine worker")]
     fn open(&self) -> Result<gix::Repository, ScmError> {
         let at = self.workdir.as_deref().unwrap_or(&self.git_dir);
         let mut repo = workcell_git::open(at).map_err(read_error)?;
@@ -310,6 +366,45 @@ pub struct MergePreview {
     pub labels: ConflictLabels,
 }
 
+/// The refs of a repository, the branch the checked-out one tracks, and where each branch
+/// stands, as a branch list shows them.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct BranchesRead {
+    pub refs: Refs,
+    pub upstream: Option<Upstream>,
+    pub states: BranchStates,
+}
+
+/// The newest commits of several repositories' checkouts, as [`Engine::logs`] reads them.
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct Logs {
+    /// Newest first, each commit once per repository, under the first of its checkouts that has
+    /// it.
+    pub commits: Vec<Logged>,
+    /// Each checkout whose history could not be read.
+    pub unread: Vec<Unread>,
+}
+
+/// A commit of [`Logs`], under its repository and checkout by their places in the request.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Logged {
+    pub repository: usize,
+    pub checkout: usize,
+    pub id: String,
+    pub summary: String,
+    pub author: String,
+    /// Unix seconds, as git records them.
+    pub committed: i64,
+}
+
+/// A checkout of [`Logs`] whose history could not be read, and why.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Unread {
+    pub repository: usize,
+    pub checkout: usize,
+    pub error: String,
+}
+
 /// A commit as [`Engine::commit`] reads it.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct CommitRead {
@@ -349,6 +444,60 @@ impl StatusRead {
             operation: repo.operation()?,
         })
     }
+}
+
+/// What the whole status of a worktree holds, as a write checks it before it runs, however many
+/// changes a status would list.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Pending {
+    /// Whether a change is staged.
+    pub staged: bool,
+    /// Whether a tracked file changed, staged or not.
+    pub tracked: bool,
+    /// Whether a path is conflicted.
+    pub conflicted: bool,
+}
+
+impl Pending {
+    fn of(changes: &[Change]) -> Self {
+        Self {
+            staged: changes.iter().any(|change| change.staged),
+            tracked: changes
+                .iter()
+                .any(|change| change.mark != GitMark::Untracked),
+            conflicted: changes
+                .iter()
+                .any(|change| change.mark == GitMark::Conflicted),
+        }
+    }
+}
+
+/// Where a write reads the entry it starts from: `HEAD`, or a stage of the index.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EntryAt {
+    Head,
+    /// The index's own entry, of a path not conflicted.
+    Index,
+    /// Ours, of a conflicted path.
+    Current,
+    /// Theirs, of a conflicted path.
+    Incoming,
+}
+
+/// An entry a write starts from, as [`Engine::entries`] reads it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Entry {
+    pub id: ObjectId,
+    pub mode: Mode,
+    /// The blob's bytes, when they were asked for.
+    pub bytes: Option<Vec<u8>>,
+}
+
+/// An [`Entry`] as the engine answers it, its bytes among the frame's files.
+#[derive(Debug, Serialize, Deserialize)]
+struct Found {
+    id: String,
+    mode: u32,
 }
 
 /// Cuts `changes` to [`MAX_STATUS_CHANGES`] and to those whose JSON fits `bytes`. Answers
@@ -655,6 +804,18 @@ enum Job {
     /// Reads the worktree's status, the branch `HEAD` names, the remote's page and the operation
     /// git stopped partway through.
     Status { repository: Checked },
+    /// Tells what the worktree's whole status holds.
+    Pending { repository: Checked },
+    /// Reads the entry each of `asks` names, and with `limit`, its blob, refused past `limit`.
+    /// Gives the blob of each entry found, in order, for as many entries as one frame carries.
+    /// [`EntryAt::Head`] reads the commit `head`, the one `HEAD` named when the write began, and
+    /// finds nothing without one.
+    Entries {
+        repository: Checked,
+        head: Option<String>,
+        asks: Vec<(EntryAt, String)>,
+        limit: Option<u64>,
+    },
     /// Lists the page from `offset` of at most `limit` commits `HEAD` reaches that wrote the file
     /// at `relative` new bytes.
     FileLog {
@@ -663,6 +824,53 @@ enum Job {
         offset: usize,
         limit: usize,
     },
+    /// Reads one page, from `offset` and at most `limit` long, of the history `source` names,
+    /// with its graph laid out.
+    Graph {
+        repository: Checked,
+        source: HistorySource,
+        offset: usize,
+        limit: usize,
+    },
+    /// Lists every branch, remote branch and tag with the commit it names.
+    Refs { repository: Checked },
+    /// Lists the branches, remote branches and tags named one of `names`, with the commit each
+    /// names.
+    NamedRefs {
+        repository: Checked,
+        names: [Option<String>; MAX_NAMED_REFS],
+    },
+    /// Reads the branch the checked-out one tracks, and how far the two moved apart.
+    Upstream { repository: Checked },
+    /// Tells whether every commit of the local branch `branch` is in its upstream, or in `HEAD`.
+    Merged { repository: Checked, branch: String },
+    /// Reads the refs, the upstream, and where each branch stands, knowing the comparisons in
+    /// `known`. Gives the comparisons it made that `known` lacked.
+    Branches {
+        repository: Checked,
+        known: Vec<KnownApart>,
+    },
+    /// Lists the stash, newest first.
+    Stashes { repository: Checked },
+    /// Lists the newest `limit` commits on the `HEAD`s of the checkouts of the repositories, each
+    /// commit once per repository.
+    Logs {
+        repositories: Vec<Vec<Checked>>,
+        limit: usize,
+    },
+    /// Reads where `HEAD` stands against the ref `reference` names in full, each count stopping
+    /// at `cap`.
+    Diverged {
+        repository: Checked,
+        reference: String,
+        cap: usize,
+    },
+    /// Lists the newest `limit` commits on `HEAD` of the repository holding `folder`, as a commit
+    /// mention searches them.
+    MentionLog { folder: PathBuf, limit: usize },
+    /// Reads the commit `revision` names in the repository holding `folder`, as a commit mention
+    /// shows it.
+    Mention { folder: PathBuf, revision: String },
     /// Computes as a job of the class given until a limit ends it.
     #[cfg(debug_assertions)]
     Spin(Class),
@@ -700,7 +908,24 @@ enum Answer {
     Conflict(Option<Conflict>),
     Mergeability(Mergeability),
     Status(StatusRead),
+    Pending(Pending),
+    /// Gives the blob of each entry found when they were asked for, in order.
+    Entries(Vec<Option<Found>>),
     FileLog(FileLog),
+    Graph(GraphPage),
+    Refs(Refs),
+    NamedRefs(NamedRefs),
+    Upstream(Option<Upstream>),
+    Merged(bool),
+    Branches {
+        read: BranchesRead,
+        learned: Vec<KnownApart>,
+    },
+    Stashes(Vec<Stash>),
+    Logs(Logs),
+    Diverged(Option<Diverged>),
+    MentionLog(Vec<CommitSummary>),
+    Mention(CommitDetail),
     #[cfg(debug_assertions)]
     Names(Vec<String>),
     #[cfg(debug_assertions)]
@@ -721,10 +946,23 @@ impl Job {
             | Self::Compare { .. }
             | Self::Resolve { .. }
             | Self::Templates { .. }
-            | Self::Conflict { .. } => Class::Interactive,
+            | Self::Conflict { .. }
+            | Self::Pending { .. }
+            | Self::Entries { .. } => Class::Interactive,
             Self::Status { .. } => Class::Status,
             Self::Mergeability { .. } | Self::MergePreview { .. } => Class::Merge,
-            Self::FileLog { .. } => Class::Walk,
+            Self::FileLog { .. }
+            | Self::Graph { .. }
+            | Self::Refs { .. }
+            | Self::NamedRefs { .. }
+            | Self::Stashes { .. }
+            | Self::Upstream { .. }
+            | Self::Merged { .. }
+            | Self::Branches { .. }
+            | Self::Logs { .. }
+            | Self::Diverged { .. }
+            | Self::MentionLog { .. }
+            | Self::Mention { .. } => Class::Walk,
             #[cfg(debug_assertions)]
             Self::Spin(class) => *class,
             #[cfg(debug_assertions)]
@@ -1038,12 +1276,89 @@ impl Engine {
             move |stop, begun| match engine.run_begun(
                 Job::Status { repository: asked },
                 stop,
-                begun,
+                &|_| begun(),
             )? {
                 (Answer::Status(read), files) if files.is_empty() => Ok(read),
                 _ => Err(mismatched()),
             },
         )
+    }
+
+    /// What the whole status of the worktree `repository` holds, read however many changes it
+    /// lists. Refused once `stop` answers true.
+    pub fn pending(
+        &self,
+        repository: &Checked,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<Pending, ScmError> {
+        let job = Job::Pending {
+            repository: repository.clone(),
+        };
+        match self.run(job, stop)? {
+            (Answer::Pending(pending), files) if files.is_empty() => Ok(pending),
+            _ => Err(mismatched()),
+        }
+    }
+
+    /// The entry each of `asks` names in the worktree `repository`, `None` where there is none,
+    /// and with `limit`, the bytes of its blob, refused past `limit`. Reads in as many engines as
+    /// the blobs take frames, so the process that writes them never reads an object itself.
+    /// Refused once `stop` answers true.
+    pub fn entries(
+        &self,
+        repository: &Checked,
+        head: Option<&str>,
+        asks: &[(EntryAt, &str)],
+        limit: Option<u64>,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<Vec<Option<Entry>>, ScmError> {
+        let mut entries = Vec::with_capacity(asks.len());
+        self.entries_each(repository, head, asks, limit, stop, |frame| {
+            entries.extend(frame);
+            Ok::<_, ScmError>(())
+        })?;
+        Ok(entries)
+    }
+
+    /// [`Self::entries`], handing `each` the entries of one frame at a time, in order, so no
+    /// more than one frame of blobs is held at once. Every frame's engine runs within the one
+    /// time limit of the whole read, and a job asks for at most [`MAX_ENTRY_ASKS`] entries.
+    pub fn entries_each<E: From<ScmError>>(
+        &self,
+        repository: &Checked,
+        head: Option<&str>,
+        asks: &[(EntryAt, &str)],
+        limit: Option<u64>,
+        stop: &dyn Fn() -> bool,
+        mut each: impl FnMut(Vec<Option<Entry>>) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let limit = limit.map(|limit| limit.min(MAX_RESTORED_BYTES));
+        let deadline = Deadline::new(self.time_limit(Class::Interactive));
+        let mut answered = 0;
+        while let Some(rest) = asks.get(answered..).filter(|rest| !rest.is_empty()) {
+            let asked = &rest[..rest.len().min(MAX_ENTRY_ASKS)];
+            let job = Job::Entries {
+                repository: repository.clone(),
+                head: head.map(str::to_owned),
+                asks: asked
+                    .iter()
+                    .map(|(at, path)| (*at, (*path).to_owned()))
+                    .collect(),
+                limit,
+            };
+            let entries = match self
+                .run_within(job, deadline.left()?, stop, &|_| ())
+                .map_err(|error| deadline.whole(error))?
+            {
+                (Answer::Entries(found), files) => {
+                    checked_entries(found, files, asked.len(), limit)?
+                }
+                _ => return Err(mismatched().into()),
+            };
+            answered += entries.len();
+            each(entries)?;
+        }
+        Ok(())
     }
 
     /// One page, from `offset` and at most `limit` long, of the commits `HEAD` reaches in
@@ -1071,11 +1386,241 @@ impl Engine {
         }
     }
 
+    /// One page, from `offset` and at most `limit` long, and never longer than
+    /// [`GRAPH_PAGE_LIMIT`], of the history `source` names in `repository`, as [`Repo::graph`]
+    /// reads it, under a walk's limits. Refused once `stop` answers true.
+    pub fn graph(
+        &self,
+        repository: &Checked,
+        source: &HistorySource,
+        offset: usize,
+        limit: usize,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<GraphPage, ScmError> {
+        let limit = limit.min(GRAPH_PAGE_LIMIT);
+        let job = Job::Graph {
+            repository: repository.clone(),
+            source: source.clone(),
+            offset,
+            limit,
+        };
+        match self.run(job, stop)? {
+            (Answer::Graph(page), files) if files.is_empty() => checked_page(page, offset, limit),
+            _ => Err(mismatched()),
+        }
+    }
+
+    /// Every branch, remote branch and tag of `repository`, as [`Repo::refs`] reads them.
+    pub fn refs(&self, repository: &Checked, stop: &dyn Fn() -> bool) -> Result<Refs, ScmError> {
+        let job = Job::Refs {
+            repository: repository.clone(),
+        };
+        match self.run(job, stop)? {
+            (Answer::Refs(refs), files) if files.is_empty() => checked_refs(refs),
+            _ => Err(mismatched()),
+        }
+    }
+
+    /// The branches, remote branches and tags of `repository` named one of `names`, as
+    /// [`Repo::refs_named`] reads them, each at a full object id of the `hash` kind. Refused
+    /// past [`MAX_NAMED_REF_BYTES`] of names before the job is built.
+    pub fn refs_named(
+        &self,
+        repository: &Checked,
+        names: [Option<&str>; MAX_NAMED_REFS],
+        hash: HashKind,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<NamedRefs, ScmError> {
+        bounded_names(names.iter().flatten().copied())?;
+        let job = Job::NamedRefs {
+            repository: repository.clone(),
+            names: names.map(|name| name.map(str::to_owned)),
+        };
+        match self.run(job, stop)? {
+            (Answer::NamedRefs(refs), files) if files.is_empty() => {
+                checked_named_refs(refs, &names, hash)
+            }
+            _ => Err(mismatched()),
+        }
+    }
+
+    /// The branch the checked-out branch of `repository` tracks, as [`Repo::upstream`] reads it,
+    /// under a walk's limits.
+    pub fn upstream(
+        &self,
+        repository: &Checked,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<Option<Upstream>, ScmError> {
+        let job = Job::Upstream {
+            repository: repository.clone(),
+        };
+        match self.run(job, stop)? {
+            (Answer::Upstream(upstream), files) if files.is_empty() => Ok(upstream),
+            _ => Err(mismatched()),
+        }
+    }
+
+    /// Whether `git branch -d` would delete the local branch `branch` of `repository`, as
+    /// [`Repo::branch_merged`] tells, under a walk's limits.
+    pub fn merged(
+        &self,
+        repository: &Checked,
+        branch: &str,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<bool, ScmError> {
+        let job = Job::Merged {
+            repository: repository.clone(),
+            branch: branch.to_owned(),
+        };
+        match self.run(job, stop)? {
+            (Answer::Merged(merged), files) if files.is_empty() => Ok(merged),
+            _ => Err(mismatched()),
+        }
+    }
+
+    /// The refs of `repository`, the branch the checked-out one tracks, and where each branch
+    /// stands, as [`Repo::branch_states`] reads them, under a walk's limits. The comparisons of
+    /// earlier calls for any worktree of the same repository are handed to the engine once the
+    /// job holds its place, and those it makes remembered here.
+    pub fn branches(
+        &self,
+        repository: &Checked,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<BranchesRead, ScmError> {
+        let job = Job::Branches {
+            repository: repository.clone(),
+            known: Vec::new(),
+        };
+        let handed = |job: &mut Job| {
+            if let Job::Branches { known, .. } = job {
+                *known = remembered(&repository.common_dir);
+            }
+        };
+        match self.run_begun(job, stop, &handed)? {
+            (Answer::Branches { read, learned }, files) if files.is_empty() => {
+                let read = checked_branches(read)?;
+                remember(&repository.common_dir, checked_learned(learned)?)?;
+                Ok(read)
+            }
+            _ => Err(mismatched()),
+        }
+    }
+
+    /// The stash of `repository`, newest first, as [`Repo::stashes`] reads it.
+    pub fn stashes(
+        &self,
+        repository: &Checked,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<Vec<Stash>, ScmError> {
+        let job = Job::Stashes {
+            repository: repository.clone(),
+        };
+        match self.run(job, stop)? {
+            (Answer::Stashes(stashes), files) if files.is_empty() => checked_stashes(stashes),
+            _ => Err(mismatched()),
+        }
+    }
+
+    /// The newest `limit` commits on the `HEAD`s of the checkouts of `repositories`, each listed
+    /// once per repository under the first of its checkouts that has it, read in one engine under
+    /// a walk's limits. A checkout that cannot be read is listed as unread.
+    pub fn logs(
+        &self,
+        repositories: Vec<Vec<Checked>>,
+        limit: usize,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<Logs, ScmError> {
+        let checkouts: Vec<usize> = repositories.iter().map(Vec::len).collect();
+        let job = Job::Logs {
+            repositories,
+            limit,
+        };
+        match self.run(job, stop)? {
+            (Answer::Logs(logs), files) if files.is_empty() => {
+                checked_logs(logs, &checkouts, limit)
+            }
+            _ => Err(mismatched()),
+        }
+    }
+
+    /// Where `HEAD` of `repository` stands against the ref `reference` names in full, each count
+    /// stopping at `cap`, `None` when there is no such ref. Walked under a walk's limits, its wait
+    /// for a place and its walk together no longer than `within`.
+    pub fn diverged(
+        &self,
+        repository: &Checked,
+        reference: &str,
+        cap: usize,
+        within: Duration,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<Option<Diverged>, ScmError> {
+        let job = Job::Diverged {
+            repository: repository.clone(),
+            reference: reference.to_owned(),
+            cap,
+        };
+        match self.run_within(job, within, stop, &|_| ())? {
+            (Answer::Diverged(diverged), files) if files.is_empty() => {
+                checked_diverged(diverged, cap)
+            }
+            _ => Err(mismatched()),
+        }
+    }
+
+    /// The newest `limit` commits on `HEAD` of the repository holding `folder`, as a commit
+    /// mention searches them, found and walked by the engine.
+    pub fn mention_log(
+        &self,
+        folder: &Path,
+        limit: usize,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<Vec<CommitSummary>, ScmError> {
+        let job = Job::MentionLog {
+            folder: folder.to_path_buf(),
+            limit,
+        };
+        match self.run(job, stop)? {
+            (Answer::MentionLog(log), files) if files.is_empty() => checked_log(log, limit),
+            _ => Err(mismatched()),
+        }
+    }
+
+    /// The commit `revision` names in the repository holding `folder`, as a commit mention shows
+    /// it, found and read by the engine.
+    pub fn mention(
+        &self,
+        folder: &Path,
+        revision: &str,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<CommitDetail, ScmError> {
+        let job = Job::Mention {
+            folder: folder.to_path_buf(),
+            revision: revision.to_owned(),
+        };
+        match self.run(job, stop)? {
+            (Answer::Mention(detail), files) if files.is_empty() => checked_mention(detail),
+            _ => Err(mismatched()),
+        }
+    }
+
     /// Computes in a job of `class` until a limit ends it or `stop` answers true. Debug builds
     /// only.
     #[cfg(debug_assertions)]
     pub fn spin(&self, class: Class, stop: &dyn Fn() -> bool) -> Result<(), ScmError> {
         self.run(Job::Spin(class), stop).map(|_| ())
+    }
+
+    /// [`Self::spin`], its wait for a place and its run together no longer than `within`. Debug
+    /// builds only.
+    #[cfg(debug_assertions)]
+    pub fn spin_within(
+        &self,
+        class: Class,
+        within: Duration,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<(), ScmError> {
+        self.run_within(Job::Spin(class), within, stop, &|_| ())
+            .map(|_| ())
     }
 
     /// The limits the engine of [`Self::Binary`] holds its job to when the request asks for
@@ -1116,17 +1661,43 @@ impl Engine {
     /// Runs `job` once a place for its class is free, ending a child process that runs it once
     /// `stop` answers true.
     fn run(&self, job: Job, stop: &dyn Fn() -> bool) -> Response {
-        self.run_begun(job, stop, &|| ())
+        self.run_begun(job, stop, &|_| ())
     }
 
-    /// [`Self::run`], calling `begun` once the job took its place, just before it starts.
-    fn run_begun(&self, job: Job, stop: &dyn Fn() -> bool, begun: &dyn Fn()) -> Response {
+    /// [`Self::run`], handing the job to `begun` once it took its place, just before it starts,
+    /// so what it carries is read while it holds the place.
+    fn run_begun(&self, job: Job, stop: &dyn Fn() -> bool, begun: &dyn Fn(&mut Job)) -> Response {
+        self.run_within(job, Duration::MAX, stop, begun)
+    }
+
+    /// How long a job of `class` may run in this engine.
+    fn time_limit(&self, class: Class) -> Duration {
+        match self {
+            Self::Own => class.limits().time,
+            #[cfg(debug_assertions)]
+            Self::InProcess => Duration::MAX,
+            #[cfg(debug_assertions)]
+            Self::Binary(_, limits) => limits.time,
+            #[cfg(all(debug_assertions, target_os = "linux"))]
+            Self::Arena(_, limits) => limits.time,
+        }
+    }
+
+    /// [`Self::run_begun`], its wait for a place and its run together no longer than `within`.
+    fn run_within(
+        &self,
+        mut job: Job,
+        within: Duration,
+        stop: &dyn Fn() -> bool,
+        begun: &dyn Fn(&mut Job),
+    ) -> Response {
+        let deadline = Instant::now().checked_add(within);
         let class = job.class();
         let (command, limits) = match self {
             Self::Own => (lifted(process::own_command::<Git>()?), class.limits()),
             #[cfg(debug_assertions)]
             Self::InProcess => {
-                begun();
+                begun(&mut job);
                 return answer(job);
             }
             #[cfg(debug_assertions)]
@@ -1140,8 +1711,20 @@ impl Engine {
                 limits.clone(),
             ),
         };
+        let limits = Limits {
+            time: limits.time.min(within),
+            ..limits
+        };
         let _slot = class.place(&limits, stop)?;
-        begun();
+        let limits = Limits {
+            time: deadline.map_or(limits.time, |deadline| {
+                limits
+                    .time
+                    .min(deadline.saturating_duration_since(Instant::now()))
+            }),
+            ..limits
+        };
+        begun(&mut job);
         process::held_with::<Git>(at_root(command), &limits, job, &[], stop)
     }
 }
@@ -1177,7 +1760,393 @@ fn mismatched() -> ScmError {
     ScmError::Read(MISMATCHED.to_owned())
 }
 
+fn malformed() -> ScmError {
+    ScmError::Read(MALFORMED.to_owned())
+}
+
+/// `answer` when it `holds` together, else refused as malformed.
+fn held<T>(answer: T, holds: bool) -> Result<T, ScmError> {
+    holds.then_some(answer).ok_or_else(malformed)
+}
+
+/// `stashes` once they are no more than one answer lists, each at its place in the stash.
+fn checked_stashes(stashes: Vec<Stash>) -> Result<Vec<Stash>, ScmError> {
+    let holds = stashes.len() <= MAX_LISTED_STASHES
+        && stashes
+            .iter()
+            .enumerate()
+            .all(|(at, stash)| stash.index == at);
+    held(stashes, holds)
+}
+
+/// `diverged` once neither of its counts goes past `cap`.
+fn checked_diverged(diverged: Option<Diverged>, cap: usize) -> Result<Option<Diverged>, ScmError> {
+    let holds = diverged
+        .as_ref()
+        .is_none_or(|apart| apart.ahead <= cap && apart.behind <= cap);
+    held(diverged, holds)
+}
+
+/// `detail` once it lists no more files than a mention shows.
+fn checked_mention(detail: CommitDetail) -> Result<CommitDetail, ScmError> {
+    let holds = detail.files.len() <= COMMIT_FILES;
+    held(detail, holds)
+}
+
+/// `learned` once it holds no more comparisons than are remembered at once.
+fn checked_learned(learned: Vec<KnownApart>) -> Result<Vec<KnownApart>, ScmError> {
+    let holds = learned.len() <= MAX_REMEMBERED_COMPARISONS;
+    held(learned, holds)
+}
+
+/// `log` once it holds no more than the `limit` commits asked for.
+fn checked_log(log: Vec<CommitSummary>, limit: usize) -> Result<Vec<CommitSummary>, ScmError> {
+    let holds = log.len() <= limit;
+    held(log, holds)
+}
+
+/// `refs` once they list no more names than one answer holds.
+fn checked_refs(refs: Refs) -> Result<Refs, ScmError> {
+    let listed = refs.branches.len() + refs.remotes.len() + refs.tags.len();
+    held(refs, listed <= MAX_LISTED_REFS)
+}
+
+/// `refs` once they hold only refs named one of `names`, each kind of each name at most once,
+/// each at no commit or at a full object id of the `hash` kind.
+fn checked_named_refs(
+    refs: NamedRefs,
+    names: &[Option<&str>],
+    hash: HashKind,
+) -> Result<NamedRefs, ScmError> {
+    let distinct: BTreeSet<(RefKind, &str)> = refs
+        .found
+        .iter()
+        .map(|found| (found.kind, found.name.as_str()))
+        .collect();
+    let holds = distinct.len() == refs.found.len()
+        && refs.found.iter().all(|found| {
+            names.contains(&Some(found.name.as_str()))
+                && found
+                    .commit
+                    .as_deref()
+                    .is_none_or(|commit| is_full_id(commit, hash))
+        });
+    held(refs, holds)
+}
+
+/// Refuses `names` once they take more than [`MAX_NAMED_REF_BYTES`] together, as a request past
+/// its frame is refused.
+fn bounded_names<'name>(names: impl IntoIterator<Item = &'name str>) -> Result<(), ScmError> {
+    let size: usize = names.into_iter().map(str::len).sum();
+    if size <= MAX_NAMED_REF_BYTES {
+        return Ok(());
+    }
+    Err(EngineError::TooLarge {
+        what: process::CALL_INPUT,
+        size: size as u64,
+        limit: MAX_NAMED_REF_BYTES as u64,
+    }
+    .into())
+}
+
+/// Whether `id` is a full object id of the `hash` kind as git writes one, so no option or
+/// revision expression passes for it.
+fn is_full_id(id: &str, hash: HashKind) -> bool {
+    id.len() == hash.len_in_hex()
+        && id
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// `read` once its refs and branches are no more than one answer holds, and each count of
+/// commits apart stops where [`MAX_DIVERGENCE`] says.
+fn checked_branches(read: BranchesRead) -> Result<BranchesRead, ScmError> {
+    let counted = |ahead: usize| ahead <= MAX_DIVERGENCE + 1;
+    let holds = read.states.branches.len() <= MAX_LISTED_REFS
+        && read.states.branches.iter().all(|state| {
+            state
+                .upstream
+                .as_ref()
+                .is_none_or(|apart| counted(apart.ahead) && counted(apart.behind))
+                && match state.base {
+                    Some(BaseState::Unmerged { ahead }) => counted(ahead),
+                    _ => true,
+                }
+        });
+    let read = held(read, holds)?;
+    Ok(BranchesRead {
+        refs: checked_refs(read.refs)?,
+        ..read
+    })
+}
+
+/// The entries `found` names, with the blobs `files` holds once `limit` asked for them, as long
+/// as they answer at least one and at most `asked` entries, one blob each found, none past
+/// `limit`, and each a valid id and mode.
+fn checked_entries(
+    found: Vec<Option<Found>>,
+    files: Vec<Vec<u8>>,
+    asked: usize,
+    limit: Option<u64>,
+) -> Result<Vec<Option<Entry>>, ScmError> {
+    let blobs = found.iter().flatten().count();
+    let holds = (1..=asked).contains(&found.len())
+        && match limit {
+            Some(limit) => {
+                files.len() == blobs && files.iter().all(|file| file.len() as u64 <= limit)
+            }
+            None => files.is_empty(),
+        };
+    let found = held(found, holds)?;
+    let mut files = files.into_iter();
+    found
+        .into_iter()
+        .map(|found| {
+            found
+                .map(|found| {
+                    Ok(Entry {
+                        id: ObjectId::from_hex(found.id.as_bytes()).map_err(|_| malformed())?,
+                        mode: Mode::from_bits(found.mode).ok_or_else(malformed)?,
+                        bytes: limit.and_then(|_| files.next()),
+                    })
+                })
+                .transpose()
+        })
+        .collect()
+}
+
+/// What [`Engine::entries`] answers in the engine: the entry each of `asks` names, and with
+/// `limit`, its blob, for as many entries as the frame's files hold, never fewer than one.
+fn entries_of(
+    repository: &Checked,
+    head: Option<&str>,
+    asks: &[(EntryAt, String)],
+    limit: Option<u64>,
+) -> Response {
+    let repo = repository.open()?;
+    let index = repo.index_or_empty().map_err(read_error)?;
+    let head = head
+        .map(|head| ObjectId::from_hex(head.as_bytes()).map_err(read_error))
+        .transpose()?;
+    let (mut found, mut files, mut room) = (Vec::new(), Vec::new(), MAX_FILES_BYTES);
+    for (at, path) in asks {
+        let stage = match at {
+            EntryAt::Head => None,
+            EntryAt::Index => Some(Stage::Unconflicted),
+            EntryAt::Current => Some(Stage::Ours),
+            EntryAt::Incoming => Some(Stage::Theirs),
+        };
+        let entry = match stage {
+            None => match head {
+                Some(head) => commit_entry(&repo, head, path)?,
+                None => None,
+            },
+            Some(stage) => index
+                .entry_by_path_and_stage(path.as_str().into(), stage)
+                .map(|entry| (entry.id, entry.mode)),
+        };
+        if let (Some(limit), Some((id, _))) = (limit, entry) {
+            if files.len() == usize::from(MAX_FILES) {
+                break;
+            }
+            let blob = blob_within(&repo, id, limit)?;
+            if blob.len() > room && !found.is_empty() {
+                break;
+            }
+            room = room.saturating_sub(blob.len());
+            files.push(blob);
+        }
+        found.push(entry.map(|(id, mode)| Found {
+            id: id.to_string(),
+            mode: mode.bits(),
+        }));
+    }
+    Ok((Answer::Entries(found), files))
+}
+
+/// `refs` cut to [`MAX_LISTED_REFS`] names that take at most [`MAX_REFS_BYTES`] of JSON:
+/// branches first, then remote branches, then tags.
+fn listed_refs(mut refs: Refs) -> Refs {
+    let mut room = Room::new();
+    for list in [&mut refs.branches, &mut refs.remotes, &mut refs.tags] {
+        let fitting = room.take(list);
+        refs.truncated |= fitting < list.len();
+        list.truncate(fitting);
+    }
+    refs
+}
+
+/// `states` with their branches cut as [`listed_refs`] cuts names.
+fn listed_states(mut states: BranchStates) -> BranchStates {
+    let fitting = Room::new().take(&states.branches);
+    states.truncated = fitting < states.branches.len();
+    states.branches.truncate(fitting);
+    states
+}
+
+/// The one time limit every engine of an operation runs within together.
+struct Deadline {
+    at: Option<Instant>,
+    limit: Duration,
+}
+
+impl Deadline {
+    fn new(limit: Duration) -> Self {
+        Self {
+            at: Instant::now().checked_add(limit),
+            limit,
+        }
+    }
+
+    /// What is left of it, refused once nothing is.
+    fn left(&self) -> Result<Duration, ScmError> {
+        let Some(at) = self.at else {
+            return Ok(Duration::MAX);
+        };
+        match at.saturating_duration_since(Instant::now()) {
+            left if left.is_zero() => Err(ScmError::TimeLimit(self.limit.as_secs())),
+            left => Ok(left),
+        }
+    }
+
+    /// `error`, naming this whole limit where an engine ran out of what was left of it.
+    fn whole(&self, error: ScmError) -> ScmError {
+        match error {
+            ScmError::TimeLimit(_) => ScmError::TimeLimit(self.limit.as_secs()),
+            error => error,
+        }
+    }
+}
+
+/// What is left of one answer's room for listed names.
+struct Room {
+    names: usize,
+    bytes: usize,
+}
+
+impl Room {
+    fn new() -> Self {
+        Self {
+            names: MAX_LISTED_REFS,
+            bytes: MAX_REFS_BYTES,
+        }
+    }
+
+    /// How many of `listed`, from the first, fit what is left, which they then take. Once one
+    /// does not fit, nothing later does.
+    fn take<T: Serialize>(&mut self, listed: &[T]) -> usize {
+        listed
+            .iter()
+            .take_while(|item| {
+                let bytes = json_bytes(*item);
+                let fits = self.names > 0 && bytes <= self.bytes;
+                match fits {
+                    true => (self.names, self.bytes) = (self.names - 1, self.bytes - bytes),
+                    false => self.names = 0,
+                }
+                fits
+            })
+            .count()
+    }
+}
+
+/// `page` once it holds at most `limit` commits from `offset`, goes on past them when it says it
+/// does, and lays out exactly its commits, in order, on at most [`MAX_GRAPH_LANES`] lanes with
+/// every node on one of them. A page the engine answered otherwise is refused before anything
+/// sizes or loops by it.
+fn checked_page(page: GraphPage, offset: usize, limit: usize) -> Result<GraphPage, ScmError> {
+    let commits = &page.history.commits;
+    let layout = &page.layout;
+    let end = offset.checked_add(commits.len()).ok_or_else(malformed)?;
+    let goes_on = page
+        .history
+        .next
+        .is_none_or(|next| !commits.is_empty() && next == end);
+    let lanes = layout.max_lanes <= MAX_GRAPH_LANES
+        && layout.rows.iter().all(|row| {
+            row.column < layout.max_lanes
+                && row.input.len() <= layout.max_lanes
+                && row.output.len() <= layout.max_lanes
+        });
+    let laid = layout.rows.len() <= commits.len() + MARKER_ROWS
+        && layout
+            .rows
+            .iter()
+            .filter_map(|row| row.id.as_deref())
+            .eq(commits.iter().map(|commit| commit.commit.id.as_str()));
+    match commits.len() <= limit && goes_on && lanes && laid {
+        true => Ok(page),
+        false => Err(malformed()),
+    }
+}
+
+/// What [`Engine::logs`] answers for `repositories`: the newest `limit` of their commits, each
+/// once per repository, its messages and the reasons a checkout was not read cut to a page line.
+fn logs_of(repositories: &[Vec<Checked>], limit: usize) -> Logs {
+    let mut logs = Logs::default();
+    for (repository, checkouts) in repositories.iter().enumerate() {
+        let mut seen = HashSet::new();
+        for (checkout, checked) in checkouts.iter().enumerate() {
+            match checked.repo().and_then(|repo| repo.log_page(0, limit)) {
+                Ok(page) => logs.commits.extend(
+                    page.into_iter()
+                        .filter(|commit| seen.insert(commit.id.clone()))
+                        .map(|commit| {
+                            let mut logged = Logged {
+                                repository,
+                                checkout,
+                                id: commit.id,
+                                summary: commit.summary,
+                                author: commit.author,
+                                committed: commit.committed,
+                            };
+                            shorten(&mut logged.summary, MAX_PAGE_LINE_BYTES, LINE_CUT);
+                            shorten(&mut logged.author, MAX_PAGE_LINE_BYTES, LINE_CUT);
+                            logged
+                        }),
+                ),
+                Err(error) => {
+                    let mut error = error.to_string();
+                    shorten(&mut error, MAX_PAGE_LINE_BYTES, LINE_CUT);
+                    logs.unread.push(Unread {
+                        repository,
+                        checkout,
+                        error,
+                    });
+                }
+            }
+        }
+    }
+    logs.commits.sort_by_key(|commit| Reverse(commit.committed));
+    logs.commits.truncate(limit);
+    logs
+}
+
+/// `logs` once it lists at most `limit` commits and as many unread checkouts as were asked for,
+/// each under a checkout asked for, and no text longer than a page line. `checkouts` counts the
+/// checkouts asked for of each repository.
+fn checked_logs(logs: Logs, checkouts: &[usize], limit: usize) -> Result<Logs, ScmError> {
+    let asked = |repository: usize, checkout: usize| {
+        checkouts
+            .get(repository)
+            .is_some_and(|count| checkout < *count)
+    };
+    let lines = |texts: &[&String]| texts.iter().all(|text| text.len() <= MAX_PAGE_LINE_BYTES);
+    let holds = logs.commits.len() <= limit
+        && logs.unread.len() <= checkouts.iter().sum()
+        && logs.commits.iter().all(|commit| {
+            asked(commit.repository, commit.checkout)
+                && lines(&[&commit.id, &commit.summary, &commit.author])
+        })
+        && logs
+            .unread
+            .iter()
+            .all(|unread| asked(unread.repository, unread.checkout) && lines(&[&unread.error]));
+    held(logs, holds)
+}
+
 /// Runs `job`: what the engine's process does with a request.
+#[expect(clippy::disallowed_methods, reason = "runs in the __git-engine worker")]
 fn answer(job: Job) -> Response {
     match job {
         Job::Noop => Ok((Answer::Done, Vec::new())),
@@ -1308,6 +2277,16 @@ fn answer(job: Job) -> Response {
             Answer::Status(StatusRead::of(&repository.repo()?)?),
             Vec::new(),
         )),
+        Job::Pending { repository } => {
+            let changes = repository.repo()?.status_on(Some(STATUS_THREADS))?;
+            Ok((Answer::Pending(Pending::of(&changes)), Vec::new()))
+        }
+        Job::Entries {
+            repository,
+            head,
+            asks,
+            limit,
+        } => entries_of(&repository, head.as_deref(), &asks, limit),
         Job::FileLog {
             repository,
             relative,
@@ -1317,6 +2296,72 @@ fn answer(job: Job) -> Response {
             let log = file_log_in(&repository.open()?, &relative, offset, limit)?;
             Ok((Answer::FileLog(log), Vec::new()))
         }
+        Job::Graph {
+            repository,
+            source,
+            offset,
+            limit,
+        } => Ok((
+            Answer::Graph(repository.repo()?.graph(&source, offset, limit)?),
+            Vec::new(),
+        )),
+        Job::Refs { repository } => Ok((
+            Answer::Refs(listed_refs(repository.repo()?.refs()?)),
+            Vec::new(),
+        )),
+        Job::NamedRefs { repository, names } => {
+            let names = names.iter().flatten().map(String::as_str);
+            bounded_names(names.clone())?;
+            Ok((
+                Answer::NamedRefs(repository.repo()?.refs_named(names)?),
+                Vec::new(),
+            ))
+        }
+        Job::Upstream { repository } => {
+            Ok((Answer::Upstream(repository.repo()?.upstream()?), Vec::new()))
+        }
+        Job::Merged { repository, branch } => Ok((
+            Answer::Merged(repository.repo()?.branch_merged(&branch)?),
+            Vec::new(),
+        )),
+        Job::Branches { repository, known } => {
+            let repo = repository.repo()?;
+            let (states, learned) = repo.branch_states_knowing(known)?;
+            let read = BranchesRead {
+                refs: listed_refs(repo.refs()?),
+                upstream: repo.upstream()?,
+                states: listed_states(states),
+            };
+            Ok((Answer::Branches { read, learned }, Vec::new()))
+        }
+        Job::Stashes { repository } => {
+            let mut stashes = repository.repo()?.stashes()?;
+            stashes.truncate(MAX_LISTED_STASHES);
+            for stash in &mut stashes {
+                shorten(&mut stash.message, MAX_PAGE_LINE_BYTES, LINE_CUT);
+            }
+            Ok((Answer::Stashes(stashes), Vec::new()))
+        }
+        Job::Logs {
+            repositories,
+            limit,
+        } => Ok((Answer::Logs(logs_of(&repositories, limit)), Vec::new())),
+        Job::Diverged {
+            repository,
+            reference,
+            cap,
+        } => Ok((
+            Answer::Diverged(diverged_of(&repository.open()?, &reference, cap)?),
+            Vec::new(),
+        )),
+        Job::MentionLog { folder, limit } => Ok((
+            Answer::MentionLog(log_of(&mentioned(&folder)?, limit)?),
+            Vec::new(),
+        )),
+        Job::Mention { folder, revision } => Ok((
+            Answer::Mention(detail_of(&mentioned(&folder)?, &revision)?),
+            Vec::new(),
+        )),
         #[cfg(debug_assertions)]
         Job::Spin(_) => loop {
             hint::spin_loop();
@@ -1338,6 +2383,17 @@ fn answer(job: Job) -> Response {
         #[cfg(all(debug_assertions, target_os = "linux"))]
         Job::Descriptors => Ok((Answer::Names(descriptors()?), Vec::new())),
     }
+}
+
+/// The repository holding `folder`, found as a commit mention finds it, a bare one included.
+#[expect(clippy::disallowed_methods, reason = "runs in the __git-engine worker")]
+fn mentioned(folder: &Path) -> Result<gix::Repository, ScmError> {
+    let mut repo = workcell_git::discover(folder).map_err(|error| match error.is_not_found() {
+        true => ScmError::NotARepository(folder.to_path_buf()),
+        false => read_error(error),
+    })?;
+    repo.objects.refresh_never();
+    Ok(repo)
 }
 
 fn read_sides(repo: &Repo, sides: &SidesOf) -> Result<BlobSides, ScmError> {
@@ -1391,6 +2447,11 @@ mod tests {
 
     use super::*;
     use crate::fs::tree::GitMark;
+    use crate::scm::graph::{GraphLayout, GraphRow, Lane, LaneColor, RowKind};
+    use crate::scm::repo::{
+        BranchState, ChangeKind, CommitFile, Divergence, HistoryCommit, HistoryPage, NamedRef,
+        RefTarget,
+    };
 
     const TIP: &[u8] = b"tip";
     const SMALL_BASE: u64 = 1024;
@@ -1434,6 +2495,75 @@ mod tests {
                 .unwrap(),
             TIP
         );
+    }
+
+    #[test]
+    fn an_operation_past_its_one_time_limit_admits_no_further_engine() {
+        let spent = Deadline::new(Duration::ZERO);
+        let unbounded = Deadline::new(Duration::MAX);
+
+        assert!(matches!(spent.left(), Err(ScmError::TimeLimit(0))));
+        assert_eq!(unbounded.left().unwrap(), Duration::MAX);
+    }
+
+    #[test_case(usize::from(MAX_FILES) + 1, 1, usize::from(MAX_FILES) ; "more_files_than_a_frame_carries")]
+    #[test_case(2, MAX_FILES_BYTES / 2 + 1, 1 ; "more_bytes_than_a_frame_carries")]
+    fn a_frame_carries_at_most_its_files_and_the_entries_past_them_follow(
+        count: usize,
+        size: usize,
+        framed: usize,
+    ) {
+        let (dir, repo, _) = repository();
+        let paths: Vec<String> = (0..count).map(|index| format!("{index}.txt")).collect();
+        let contents: Vec<Vec<u8>> = (0..count)
+            .map(|index| vec![b'a' + u8::try_from(index).unwrap(); size])
+            .collect();
+        for (path, content) in paths.iter().zip(&contents) {
+            fs::write(dir.path().join(path), content).unwrap();
+            repo.stage(path).unwrap();
+        }
+        let checked = Checked::worktree(&repo).unwrap();
+        let owned: Vec<_> = paths
+            .iter()
+            .map(|path| (EntryAt::Index, path.clone()))
+            .collect();
+
+        let (answer, files) = entries_of(&checked, None, &owned, Some(MAX_RESTORED_BYTES)).unwrap();
+        let Answer::Entries(found) = answer else {
+            panic!("an entries answer");
+        };
+        assert_eq!((found.len(), files.len()), (framed, framed));
+
+        let asks: Vec<_> = paths
+            .iter()
+            .map(|path| (EntryAt::Index, path.as_str()))
+            .collect();
+        let entries = Engine::current()
+            .entries(&checked, None, &asks, Some(MAX_RESTORED_BYTES), &never)
+            .unwrap();
+        let read: Vec<_> = entries
+            .into_iter()
+            .map(|entry| entry.and_then(|entry| entry.bytes))
+            .collect();
+        let expected: Vec<_> = contents.into_iter().map(Some).collect();
+        assert!(read == expected, "every entry reads back whole");
+    }
+
+    #[test]
+    fn entries_past_what_one_job_asks_for_are_read_by_further_jobs() {
+        let (_dir, repo, _) = repository();
+        let checked = Checked::worktree(&repo).unwrap();
+        let asks = vec![(EntryAt::Index, PLAIN); MAX_ENTRY_ASKS + 1];
+        let mut answered = Vec::new();
+
+        Engine::current()
+            .entries_each(&checked, None, &asks, None, &never, |entries| {
+                answered.push(entries.len());
+                Ok::<_, ScmError>(())
+            })
+            .unwrap();
+
+        assert_eq!(answered, [MAX_ENTRY_ASKS, 1]);
     }
 
     /// A repository that borrows objects from another store since it was checked is refused
@@ -1483,5 +2613,451 @@ mod tests {
         assert!(cut(&mut changes, usize::MAX));
         assert_eq!(changes.len(), MAX_STATUS_CHANGES);
         assert!(!cut(&mut changes, usize::MAX));
+    }
+
+    const OFFSET: usize = 10;
+    /// A binary no engine starts from.
+    const MISSING_ENGINE: &str = "/nonexistent/caudra";
+    const FIRST: &str = "1111111111111111111111111111111111111111";
+    const SECOND: &str = "2222222222222222222222222222222222222222";
+    const OTHER: &str = "3333333333333333333333333333333333333333";
+
+    fn lane(id: &str) -> Lane {
+        Lane {
+            id: id.to_owned(),
+            color: LaneColor::Current,
+            remote_only: false,
+        }
+    }
+
+    fn row(id: &str, parent: &str) -> GraphRow {
+        GraphRow {
+            id: Some(id.to_owned()),
+            kind: RowKind::Node,
+            column: 0,
+            color: LaneColor::Current,
+            input: vec![lane(id)],
+            output: vec![lane(parent)],
+        }
+    }
+
+    fn history_commit(id: &str, parent: &str) -> HistoryCommit {
+        HistoryCommit {
+            commit: Commit {
+                id: id.to_owned(),
+                summary: String::new(),
+                body: None,
+                author: String::new(),
+                email: String::new(),
+                committed: 0,
+                parents: vec![parent.to_owned()],
+            },
+            refs: Vec::new(),
+            boundary: false,
+            remote_only: false,
+        }
+    }
+
+    /// Two commits from [`OFFSET`] on one lane, the walk going on past them.
+    fn page() -> GraphPage {
+        GraphPage {
+            history: HistoryPage {
+                commits: vec![history_commit(FIRST, SECOND), history_commit(SECOND, OTHER)],
+                next: Some(OFFSET + 2),
+                head: None,
+                shallow: false,
+            },
+            layout: GraphLayout {
+                rows: vec![row(FIRST, SECOND), row(SECOND, OTHER)],
+                max_lanes: 1,
+            },
+            upstream: None,
+        }
+    }
+
+    #[test]
+    fn a_page_that_holds_together_is_taken() {
+        assert_eq!(
+            checked_page(page(), OFFSET, GRAPH_PAGE_LIMIT).unwrap(),
+            page()
+        );
+    }
+
+    #[test_case(|_| (), 1 ; "more_commits_than_asked_for")]
+    #[test_case(|page| { page.history.commits.clear(); page.layout.rows.clear(); page.history.next = Some(OFFSET) }, GRAPH_PAGE_LIMIT ; "an_empty_page_that_goes_on")]
+    #[test_case(|page| page.history.next = Some(OFFSET + 1), GRAPH_PAGE_LIMIT ; "a_next_page_inside_this_one")]
+    #[test_case(|page| page.history.next = Some(OFFSET + 3), GRAPH_PAGE_LIMIT ; "a_next_page_past_a_gap")]
+    #[test_case(|page| page.layout.rows[0].column = usize::MAX, GRAPH_PAGE_LIMIT ; "a_node_off_every_lane")]
+    #[test_case(|page| page.layout.rows[0].column = 1, GRAPH_PAGE_LIMIT ; "a_node_past_the_widest_row")]
+    #[test_case(|page| { page.layout.max_lanes = MAX_GRAPH_LANES + 1 }, GRAPH_PAGE_LIMIT ; "more_lanes_than_a_walk_reaches")]
+    #[test_case(|page| page.layout.rows[1].output.push(lane(OTHER)), GRAPH_PAGE_LIMIT ; "a_row_wider_than_the_page_says")]
+    #[test_case(|page| page.layout.rows[1].input.push(lane(OTHER)), GRAPH_PAGE_LIMIT ; "a_row_coming_in_wider_than_the_page_says")]
+    #[test_case(|page| page.layout.rows[1].id = Some(OTHER.to_owned()), GRAPH_PAGE_LIMIT ; "a_row_for_another_commit")]
+    #[test_case(|page| { page.layout.rows.pop(); }, GRAPH_PAGE_LIMIT ; "a_commit_without_a_row")]
+    #[test_case(|page| page.layout.rows.extend((0..=MARKER_ROWS).map(|_| GraphRow { id: None, kind: RowKind::Incoming, ..row(FIRST, SECOND) })), GRAPH_PAGE_LIMIT ; "more_rows_than_commits_and_markers")]
+    fn a_page_that_does_not_hold_together_is_refused(spoil: fn(&mut GraphPage), limit: usize) {
+        let mut page = page();
+        spoil(&mut page);
+        assert!(matches!(
+            checked_page(page, OFFSET, limit),
+            Err(ScmError::Read(why)) if why == MALFORMED
+        ));
+    }
+
+    fn target(name: String) -> RefTarget {
+        RefTarget {
+            name,
+            target: FIRST.to_owned(),
+        }
+    }
+
+    fn names(count: usize) -> Vec<RefTarget> {
+        (0..count).map(|index| target(index.to_string())).collect()
+    }
+
+    /// The names a request asks for: the first of [`names`].
+    const ASKED_NAMES: [Option<&str>; MAX_NAMED_REFS] = [Some("0"), None];
+
+    /// A ref of `kind` named the `index`th of [`names`], at `commit`.
+    fn found(kind: RefKind, index: usize, commit: Option<&str>) -> NamedRef {
+        NamedRef {
+            kind,
+            name: index.to_string(),
+            commit: commit.map(str::to_owned),
+        }
+    }
+
+    fn named(found: Vec<NamedRef>) -> NamedRefs {
+        NamedRefs {
+            found,
+            current: None,
+        }
+    }
+
+    /// The name [`ASKED_NAMES`] asks for as a branch at `commit`.
+    fn named_at(commit: &str) -> NamedRefs {
+        named(vec![found(RefKind::Branch, 0, Some(commit))])
+    }
+
+    #[test]
+    fn named_refs_of_one_name_each_at_a_full_id_or_no_commit_hold() {
+        let refs = named(vec![
+            found(RefKind::Branch, 0, Some(FIRST)),
+            found(RefKind::Remote, 0, None),
+            found(RefKind::Tag, 0, Some(SECOND)),
+        ]);
+        let held = checked_named_refs(refs.clone(), &ASKED_NAMES, HashKind::Sha1).unwrap();
+        assert_eq!(held, refs);
+    }
+
+    /// What refusing names of `size` bytes in all says.
+    fn names_too_large(size: usize) -> String {
+        EngineError::TooLarge {
+            what: process::CALL_INPUT,
+            size: size as u64,
+            limit: MAX_NAMED_REF_BYTES as u64,
+        }
+        .to_string()
+    }
+
+    /// Names past what one job carries are refused before any engine starts, so an engine that
+    /// cannot start never fails them.
+    #[test_case(MAX_NAMED_REF_BYTES / MAX_NAMED_REFS, true ; "names_as_long_as_one_job_carries")]
+    #[test_case(MAX_NAMED_REF_BYTES / MAX_NAMED_REFS + 1, false ; "names_past_what_one_job_carries")]
+    fn named_refs_past_what_one_job_carries_are_refused_before_an_engine_starts(
+        length: usize,
+        starts: bool,
+    ) {
+        let (_dir, repo, _) = repository();
+        let checked = Checked::worktree(&repo).unwrap();
+        let name = "a".repeat(length);
+        let engine = Engine::Binary(PathBuf::from(MISSING_ENGINE), INTERACTIVE_LIMITS);
+
+        let refused = engine.refs_named(
+            &checked,
+            [Some(name.as_str()), Some(name.as_str())],
+            HashKind::Sha1,
+            &never,
+        );
+
+        let too_large = names_too_large(MAX_NAMED_REFS * length);
+        assert!(
+            matches!(&refused, Err(ScmError::Read(why)) if (*why == too_large) != starts),
+            "{refused:?}"
+        );
+    }
+
+    #[test]
+    fn an_engine_refuses_names_past_what_one_job_carries() {
+        let (_dir, repo, _) = repository();
+        let name = "a".repeat(MAX_NAMED_REF_BYTES + 1);
+        let job = Job::NamedRefs {
+            repository: Checked::worktree(&repo).unwrap(),
+            names: [Some(name.clone()), None],
+        };
+
+        let refused = answer(job).map(drop);
+
+        let too_large = names_too_large(name.len());
+        assert!(
+            matches!(&refused, Err(ScmError::Read(why)) if *why == too_large),
+            "{refused:?}"
+        );
+    }
+
+    fn state(upstream: usize, ahead: usize) -> BranchState {
+        BranchState {
+            name: String::new(),
+            kind: RefKind::Branch,
+            upstream: Some(Divergence {
+                name: String::new(),
+                ahead: upstream,
+                behind: upstream,
+            }),
+            base: Some(BaseState::Unmerged { ahead }),
+        }
+    }
+
+    fn branches(states: Vec<BranchState>, refs: usize) -> BranchesRead {
+        BranchesRead {
+            refs: Refs {
+                branches: names(refs),
+                ..Refs::default()
+            },
+            upstream: None,
+            states: BranchStates {
+                default: None,
+                branches: states,
+                truncated: false,
+            },
+        }
+    }
+
+    fn stash(index: usize) -> Stash {
+        Stash {
+            index,
+            id: FIRST.to_owned(),
+            message: String::new(),
+            branch: None,
+            committed: 0,
+        }
+    }
+
+    /// Once the remote branches fill the answer, no tag is listed after them.
+    #[test]
+    fn refs_past_the_most_one_answer_lists_are_cut_in_order() {
+        let refs = listed_refs(Refs {
+            branches: names(2),
+            remotes: names(MAX_LISTED_REFS),
+            tags: names(1),
+            ..Refs::default()
+        });
+        assert!(refs.truncated);
+        assert_eq!(
+            (refs.branches.len(), refs.remotes.len(), refs.tags.len()),
+            (2, MAX_LISTED_REFS - 2, 0)
+        );
+    }
+
+    /// Once a name does not fit, no shorter one after it is listed in its place.
+    #[test]
+    fn refs_past_the_bytes_one_answer_holds_are_cut() {
+        let long = target("r".repeat(MAX_REFS_BYTES / 2));
+        let refs = listed_refs(Refs {
+            branches: vec![long.clone(), long],
+            tags: names(1),
+            ..Refs::default()
+        });
+        assert!(refs.truncated);
+        assert_eq!((refs.branches.len(), refs.tags.len()), (1, 0));
+    }
+
+    #[test]
+    fn refs_that_fit_are_listed_whole() {
+        let refs = listed_refs(Refs {
+            branches: names(3),
+            tags: names(3),
+            ..Refs::default()
+        });
+        assert!(!refs.truncated);
+        assert_eq!(refs.tags.len(), 3);
+    }
+
+    #[test]
+    fn branches_past_the_most_one_answer_lists_are_cut() {
+        let states = listed_states(BranchStates {
+            branches: vec![state(0, 0); MAX_LISTED_REFS + 1],
+            ..BranchStates::default()
+        });
+        assert!(states.truncated);
+        assert_eq!(states.branches.len(), MAX_LISTED_REFS);
+    }
+
+    #[test]
+    fn answers_within_their_bounds_are_taken() {
+        let counted = MAX_DIVERGENCE + 1;
+        assert!(
+            checked_refs(Refs {
+                branches: names(MAX_LISTED_REFS),
+                ..Refs::default()
+            })
+            .is_ok()
+        );
+        assert!(checked_branches(branches(vec![state(counted, counted)], MAX_LISTED_REFS)).is_ok());
+        assert!(checked_stashes((0..MAX_LISTED_STASHES).map(stash).collect()).is_ok());
+        assert!(checked_diverged(Some(apart(ASKED)), ASKED).is_ok());
+        assert!(checked_mention(detail_listing(COMMIT_FILES)).is_ok());
+        assert!(checked_log(logged(ASKED), ASKED).is_ok());
+        assert!(checked_learned(learned(MAX_REMEMBERED_COMPARISONS)).is_ok());
+        assert!(
+            checked_logs(
+                overview(ASKED, (1, 1), 1, MAX_PAGE_LINE_BYTES),
+                &[1, 2],
+                ASKED
+            )
+            .is_ok()
+        );
+    }
+
+    /// Logs of `commits` commits and `unread` unread checkouts, each under `at`, each text
+    /// `bytes` long.
+    fn overview(commits: usize, at: (usize, usize), unread: usize, bytes: usize) -> Logs {
+        let (repository, checkout) = at;
+        let text = "a".repeat(bytes);
+        Logs {
+            commits: (0..commits)
+                .map(|_| Logged {
+                    repository,
+                    checkout,
+                    id: FIRST.to_owned(),
+                    summary: text.clone(),
+                    author: text.clone(),
+                    committed: 0,
+                })
+                .collect(),
+            unread: (0..unread)
+                .map(|_| Unread {
+                    repository,
+                    checkout,
+                    error: text.clone(),
+                })
+                .collect(),
+        }
+    }
+
+    fn learned(count: usize) -> Vec<KnownApart> {
+        let pair = KnownApart {
+            left: FIRST.to_owned(),
+            right: SECOND.to_owned(),
+            edge: 0,
+            apart: None,
+        };
+        vec![pair; count]
+    }
+
+    fn logged(count: usize) -> Vec<CommitSummary> {
+        let summary = CommitSummary {
+            id: FIRST.to_owned(),
+            subject: String::new(),
+            author: String::new(),
+            committed_unix_seconds: 0,
+        };
+        vec![summary; count]
+    }
+
+    const ASKED: usize = 10;
+
+    fn detail_listing(files: usize) -> CommitDetail {
+        CommitDetail {
+            id: FIRST.to_owned(),
+            parents: Vec::new(),
+            author_name: String::new(),
+            author_email: String::new(),
+            committed_unix_seconds: 0,
+            subject: String::new(),
+            body: String::new(),
+            files: vec![
+                CommitFile {
+                    path: String::new(),
+                    change: ChangeKind::Modified,
+                };
+                files
+            ],
+            files_truncated: false,
+        }
+    }
+
+    fn apart(count: usize) -> Diverged {
+        Diverged {
+            head: FIRST.to_owned(),
+            base: SECOND.to_owned(),
+            ahead: count,
+            behind: 0,
+        }
+    }
+
+    #[test_case(|| checked_refs(Refs { tags: names(MAX_LISTED_REFS + 1), ..Refs::default() }).map(drop) ; "more_refs_than_one_answer_lists")]
+    #[test_case(|| checked_named_refs(named(vec![found(RefKind::Tag, 0, None), found(RefKind::Tag, 1, None)]), &ASKED_NAMES, HashKind::Sha1).map(drop) ; "a_ref_not_named")]
+    #[test_case(|| checked_named_refs(named(vec![found(RefKind::Remote, 0, None), found(RefKind::Remote, 0, Some(FIRST))]), &ASKED_NAMES, HashKind::Sha1).map(drop) ; "a_named_ref_listed_twice")]
+    #[test_case(|| checked_named_refs(named_at("HEAD~1"), &ASKED_NAMES, HashKind::Sha1).map(drop) ; "a_named_ref_at_a_revision_expression")]
+    #[test_case(|| checked_named_refs(named_at("--orphan"), &ASKED_NAMES, HashKind::Sha1).map(drop) ; "a_named_ref_at_an_option")]
+    #[test_case(|| checked_named_refs(named_at(&FIRST[1..]), &ASKED_NAMES, HashKind::Sha1).map(drop) ; "a_named_ref_at_a_shortened_id")]
+    #[test_case(|| checked_named_refs(named_at(&FIRST.repeat(2)), &ASKED_NAMES, HashKind::Sha1).map(drop) ; "a_named_ref_at_a_longer_id")]
+    #[test_case(|| checked_named_refs(named_at(&FIRST.replace('1', "A")), &ASKED_NAMES, HashKind::Sha1).map(drop) ; "a_named_ref_at_an_uppercase_id")]
+    #[test_case(|| checked_branches(branches(Vec::new(), MAX_LISTED_REFS + 1)).map(drop) ; "branches_listing_more_refs_than_one_answer_lists")]
+    #[test_case(|| checked_branches(branches(vec![state(0, 0); MAX_LISTED_REFS + 1], 0)).map(drop) ; "more_branch_states_than_one_answer_lists")]
+    #[test_case(|| checked_branches(branches(vec![BranchState { upstream: Some(Divergence { name: String::new(), ahead: MAX_DIVERGENCE + 2, behind: 0 }), ..state(0, 0) }], 0)).map(drop) ; "a_branch_further_ahead_of_its_upstream_than_counted")]
+    #[test_case(|| checked_branches(branches(vec![state(0, MAX_DIVERGENCE + 2)], 0)).map(drop) ; "a_branch_further_from_the_default_than_counted")]
+    #[test_case(|| checked_branches(branches(vec![BranchState { upstream: Some(Divergence { name: String::new(), ahead: 0, behind: MAX_DIVERGENCE + 2 }), ..state(0, 0) }], 0)).map(drop) ; "a_branch_further_behind_its_upstream_than_counted")]
+    #[test_case(|| checked_stashes((0..=MAX_LISTED_STASHES).map(stash).collect()).map(drop) ; "more_stashes_than_one_answer_lists")]
+    #[test_case(|| checked_stashes(vec![stash(0), stash(2)]).map(drop) ; "a_stash_out_of_its_place")]
+    #[test_case(|| checked_diverged(Some(apart(ASKED + 1)), ASKED).map(drop) ; "a_divergence_counted_ahead_past_its_cap")]
+    #[test_case(|| checked_diverged(Some(Diverged { behind: ASKED + 1, ..apart(0) }), ASKED).map(drop) ; "a_divergence_counted_behind_past_its_cap")]
+    #[test_case(|| checked_mention(detail_listing(COMMIT_FILES + 1)).map(drop) ; "a_mention_listing_more_files_than_it_shows")]
+    #[test_case(|| checked_log(logged(ASKED + 1), ASKED).map(drop) ; "a_mention_log_longer_than_asked")]
+    #[test_case(|| checked_learned(learned(MAX_REMEMBERED_COMPARISONS + 1)).map(drop) ; "more_comparisons_learned_than_are_remembered")]
+    #[test_case(|| checked_logs(overview(ASKED + 1, (0, 0), 0, 0), &[1], ASKED).map(drop) ; "more_logged_commits_than_asked")]
+    #[test_case(|| checked_logs(overview(0, (0, 0), 2, 0), &[1], ASKED).map(drop) ; "more_unread_checkouts_than_asked")]
+    #[test_case(|| checked_logs(overview(1, (1, 0), 0, 0), &[1], ASKED).map(drop) ; "a_commit_of_a_repository_not_asked_for")]
+    #[test_case(|| checked_logs(overview(1, (0, 1), 0, 0), &[1], ASKED).map(drop) ; "a_commit_of_a_checkout_not_asked_for")]
+    #[test_case(|| checked_logs(overview(0, (0, 1), 1, 0), &[1], ASKED).map(drop) ; "an_unread_checkout_not_asked_for")]
+    #[test_case(|| checked_logs(overview(1, (0, 0), 0, MAX_PAGE_LINE_BYTES + 1), &[1], ASKED).map(drop) ; "a_logged_line_past_a_page_line")]
+    #[test_case(|| checked_logs(overview(0, (0, 0), 1, MAX_PAGE_LINE_BYTES + 1), &[1], ASKED).map(drop) ; "a_reason_past_a_page_line")]
+    fn an_answer_past_its_bounds_is_refused(checked: fn() -> Result<(), ScmError>) {
+        assert!(matches!(checked(), Err(ScmError::Read(why)) if why == MALFORMED));
+    }
+
+    /// Why a checkout was not read is cut to a page line, however long the path it names.
+    #[test]
+    fn a_reason_a_checkout_was_not_read_is_cut() {
+        let deep = Path::new("/").join("a/".repeat(MAX_PAGE_LINE_BYTES));
+        let checked = Checked {
+            git_dir: deep.clone(),
+            common_dir: deep.clone(),
+            workdir: Some(deep),
+            sources: None,
+        };
+
+        let logs = logs_of(&[vec![checked]], ASKED);
+
+        let [unread] = logs.unread.as_slice() else {
+            panic!("{:?}", logs.unread);
+        };
+        assert!(
+            unread.error.len() <= MAX_PAGE_LINE_BYTES,
+            "{}",
+            unread.error.len()
+        );
+        assert!(unread.error.ends_with(LINE_CUT), "{}", unread.error);
+    }
+
+    /// Listing every ref or stash entry walks files a repository can hold without bound, so it
+    /// waits for a place past the one kept for reads a person waits on.
+    #[test_case(|repository| Job::Refs { repository } ; "refs")]
+    #[test_case(|repository| Job::NamedRefs { repository, names: [None, None] } ; "named_refs")]
+    #[test_case(|repository| Job::Stashes { repository } ; "stashes")]
+    fn a_listing_never_takes_the_place_kept_for_a_person(job: fn(Checked) -> Job) {
+        let (_dir, repo, _) = repository();
+        assert_eq!(job(Checked::worktree(&repo).unwrap()).class(), Class::Walk);
     }
 }

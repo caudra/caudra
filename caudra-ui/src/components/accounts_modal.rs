@@ -57,6 +57,9 @@ const FALLBACK_HINT: &str = "Auto moves a session onto it once every subscriptio
 const NOT_FALLBACK_HINT: &str =
     "Auto never moves a subscription session onto it unless providers.toml marks it fallback.";
 const KEYLESS_HINT: &str = "The provider needs no key.";
+const LEND_ONLY: &str = "lend only";
+const LEND_ONLY_HINT: &str =
+    "Lend only: this machine's sessions never use it. Change it in the web UI or providers.toml.";
 const OVERRIDDEN_NOTE: &str = "--account or CAUDRA_ACCOUNT set it for this run.";
 const NOT_SAVED: &str = "is not a saved account";
 const WAIT: &str = "Wait for it to refill";
@@ -1167,6 +1170,9 @@ pub(crate) fn account_detail(account: &AccountStatus, now_ms: u64) -> String {
     if account.fallback {
         details.push("fallback".into());
     }
+    if account.lend_only {
+        details.push(LEND_ONLY.into());
+    }
     details.extend(account.windows.iter().map(|window| {
         format!(
             "{} {}% left",
@@ -1204,6 +1210,9 @@ fn info_lines(
     if account.kind == AccountKind::SignedOut {
         lines.push(note(SIGNED_OUT_HINT));
         return lines;
+    }
+    if account.lend_only {
+        lines.push(note(LEND_ONLY_HINT));
     }
     if let Some(until_ms) = account.blocked_until {
         lines.push(Line::from(Span::styled(
@@ -1422,6 +1431,7 @@ pub(crate) mod tests {
             kind,
             billing,
             fallback: false,
+            lend_only: false,
             configured: false,
             identity: AccountIdentity::default(),
             masked_key: None,
@@ -1973,5 +1983,13 @@ pub(crate) mod tests {
             account_detail(&account, NOW_MS),
             "Max · me@example.com · 5h 41% left · blocked for 2h00m"
         );
+    }
+
+    #[test]
+    fn the_detail_says_an_account_is_lend_only() {
+        let mut account = subscription(PERSONAL);
+        account.lend_only = true;
+
+        assert!(account_detail(&account, NOW_MS).ends_with(LEND_ONLY));
     }
 }

@@ -20,6 +20,7 @@ const ALIASES: Record<string, string> = {
   ts: "typescript",
   py: "python",
   rs: "rust",
+  mk: "make",
   sh: "shellscript",
   bash: "shellscript",
   cu: "cpp",

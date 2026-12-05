@@ -11,6 +11,8 @@ const WHOLE = 100
 export const accountStates: Record<Account["state"], string> = { healthy: "Healthy", low: "Low", spent: "Spent", signed_out: "Signed out", hub_unreachable: "Hub unreachable" }
 export const NO_ACCOUNTS = "This server has no provider accounts."
 export const NODE_NO_ACCOUNTS = "This node has no provider accounts."
+export const LEND_ONLY = "Lend only"
+export const LEND_ONLY_DETAIL = "This server's own sessions never use it. It still lends it to the nodes you assign it to."
 
 /** An account's name as Caudra lists it: a hub account's own name, marked as the hub's. */
 export function accountName(account: Pick<Account, "name" | "hub_account">) {

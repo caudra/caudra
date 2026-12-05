@@ -59,7 +59,7 @@ use caudra_link::control::{
     QuotaWindowReading, StatusActivity, StatusShell, StatusSubagent,
 };
 use caudra_link::identity::{Locator, random_id};
-use caudra_link::invitation::{INVITATION_TTL, Invitations};
+use caudra_link::invitation::Invitations;
 use caudra_link::todos::TodoSummary;
 use caudra_link::transport::{Frames, VerifiedLocalFrames};
 use caudra_link::{
@@ -115,12 +115,14 @@ use directory::announced_name;
 pub(crate) use headless::machine_name;
 pub use headless::{
     HeadlessNode, LinkedProcess, NO_PAIRED_HUB_LINE, NODE_READY_LINE, NodeError, NodeParts,
-    NodePolicy, hub_lines, hub_status, manage_hub, pair_hub, remove_hub, reset_key,
-    reset_key_preview,
+    NodePolicy, hub_lines, hub_status, manage_hub, own_node_id, pair_hub, pair_unless_paired,
+    remove_hub, reset_key, reset_key_preview,
 };
+pub(crate) use hub_accounts::HubAccountsStore;
 #[cfg(test)]
 use hub_accounts::Pause;
-use hub_accounts::{Assignment, HubAccountsStore, Lending, NodeReading, Refusals};
+use hub_accounts::{Assignment, Lending, NodeReading, Refusals};
+use hub_mcp::McpSignIns;
 use lease_work::{InFlight, LeaseWork, LinkWork};
 pub use limits::{LimitDefaults, LimitsChange, change_limits, limit_lines, services_in_force};
 pub(crate) use limits::{NodeLimits, limits_in_force};
@@ -144,7 +146,7 @@ pub(crate) use policy::{ChannelPolicy, PolicyAdmission, spawn, spawn_blocking};
 pub use policy::{LiveNodePolicy, PolicySnapshot};
 pub use quic::LinkTransport;
 pub(crate) use registry::Removal;
-use registry::{NodeRecord, NodeRegistry, node_id};
+use registry::{Grant, NodeRecord, NodeRegistry, node_id};
 pub(crate) use routing::{RoutingRefusal, Selection};
 #[cfg(test)]
 pub(crate) use vault_quota::NodeDeadlines;
@@ -230,7 +232,7 @@ struct Pairing {
     registry: NodeRegistry,
     /// Held by each redemption, on a blocking thread, while it saves the
     /// node it trusts, so a worker that wants it awaits it instead.
-    invitations: AsyncMutex<Invitations>,
+    invitations: AsyncMutex<Invitations<Grant>>,
 }
 
 impl Pairing {
@@ -301,7 +303,9 @@ impl HubAuthenticator for Trust {
                 pairing
                     .invitations
                     .blocking_lock()
-                    .redeem(&locator, now, || pairing.registry.trust(&peer, now_ms()))
+                    .redeem(&locator, now, |grant| {
+                        pairing.registry.trust(&peer, now_ms(), grant)
+                    })
             })
             .await??;
             tracing::info!(node = %record.id, "paired a node");
@@ -450,6 +454,8 @@ pub(crate) struct LinkHub {
     /// The lease requests and quota readings the hub works on for its
     /// nodes, and the lends they share.
     lease_work: LeaseWork,
+    /// What the hub knows of its own sign-ins to the MCP servers it lends.
+    mcp_sign_ins: McpSignIns,
     /// Starts the hub's end of each link on a clock that stands still.
     #[cfg(test)]
     still_clocks: AtomicBool,
@@ -499,6 +505,7 @@ impl LinkHub {
             store: StateDir::from_path(root),
             hub_accounts,
             lease_work: LeaseWork::default(),
+            mcp_sign_ins: McpSignIns::default(),
             #[cfg(test)]
             still_clocks: AtomicBool::default(),
         };
@@ -506,9 +513,15 @@ impl LinkHub {
         Ok(hub)
     }
 
-    /// Mints an invitation that pairs one node, once, within five minutes,
-    /// with a URL for each of `addresses` the node may dial.
-    pub(crate) async fn invite(&self, addresses: &[Url]) -> Result<NodeInvitation, LinkError> {
+    /// Mints an invitation that pairs one node, once, within `ttl`, with a
+    /// URL for each of `addresses` the node may dial, and grants that node
+    /// `grant`, noted as paired with this invitation.
+    pub(crate) async fn invite(
+        &self,
+        addresses: &[Url],
+        ttl: Duration,
+        grant: Grant,
+    ) -> Result<NodeInvitation, LinkError> {
         self.set_addresses(addresses)?;
         let addresses = self.addresses.borrow().clone();
         let first = addresses.first().ok_or(LinkError::Invitation)?;
@@ -516,11 +529,16 @@ impl LinkHub {
             Url::parse(&first.url).map_err(|_| LinkError::Invitation)?,
             self.acceptor.identity().fingerprint(),
         )?;
+        let invitation_id = invitation.locator.to_string();
+        let grant = Grant {
+            invitation_id: Some(invitation_id.clone()),
+            ..grant
+        };
         self.pairing
             .invitations
             .lock()
             .await
-            .insert(&invitation, Instant::now())?;
+            .grant(&invitation, Instant::now(), ttl, grant)?;
         let pairing_url = invitation.pairing_url();
         let (_, fragment) = pairing_url
             .split_once(FRAGMENT)
@@ -539,7 +557,8 @@ impl LinkHub {
             .collect::<Result<_, _>>()?;
         Ok(NodeInvitation {
             urls,
-            expires_at: now_ms() + duration_ms(INVITATION_TTL),
+            expires_at: now_ms() + duration_ms(ttl),
+            invitation_id,
         })
     }
 
@@ -811,6 +830,10 @@ impl LinkHub {
     /// replaced. Reads the hub's accounts again every [`VAULT_REREAD_EVERY`]
     /// too, as another process may change them. Ends once the link refused
     /// a message.
+    pub(crate) fn hub_accounts(&self) -> &Arc<HubAccountsStore> {
+        &self.hub_accounts
+    }
+
     async fn tell_hub_accounts(self: &Arc<Self>, id: &str, link: &HubLink) {
         let mut changes = self.hub_accounts.changes();
         let mut rereads = time::interval(VAULT_REREAD_EVERY);
@@ -820,28 +843,30 @@ impl LinkHub {
         loop {
             changes.borrow_and_update();
             let (links, node) = (Arc::clone(self), id.to_owned());
-            match blocking(move || hub_accounts::lent_to(&links, &node)).await {
-                Ok(Ok(lending)) if told.as_ref() != Some(&lending) => {
-                    let before = told.take().unwrap_or_default();
-                    let messages = lending_changes(&before, &lending);
-                    if lending.providers.is_empty()
-                        && lending.endpoints.is_empty()
-                        && lending.mcp.is_empty()
-                    {
-                        self.hub_accounts.note_refused(id, Refusals::default());
-                    }
-                    for message in messages {
-                        if let Err(error) = link.link.control().send(message) {
-                            link.close(error.close_code());
-                            return;
-                        }
-                    }
-                    told = Some(lending);
-                }
-                Ok(Ok(_)) => {}
+            let lending = match blocking(move || hub_accounts::lent_to(&links, &node)).await {
+                Ok(Ok(lending)) => Some(lending),
                 Ok(Err(_)) | Err(_) => {
                     tracing::warn!(node = %id, "could not read which hub accounts a node may use");
+                    self.mcp_alone(id, told.as_ref()).await
                 }
+            };
+            if let Some(lending) = lending
+                && told.as_ref() != Some(&lending)
+            {
+                let before = told.take().unwrap_or_default();
+                if lending.providers.is_empty()
+                    && lending.endpoints.is_empty()
+                    && lending.mcp.is_empty()
+                {
+                    self.hub_accounts.note_refused(id, Refusals::default());
+                }
+                for message in lending_changes(&before, &lending) {
+                    if let Err(error) = link.link.control().send(message) {
+                        link.close(error.close_code());
+                        return;
+                    }
+                }
+                told = Some(lending);
             }
             tokio::select! {
                 changed = changes.changed() => if changed.is_err() {
@@ -850,6 +875,22 @@ impl LinkHub {
                 _ = rereads.tick() => {}
             }
         }
+    }
+
+    /// What node `id` was `told` it may use with the hub's MCP servers read
+    /// again alone, for when the rest of what the hub lends cannot be read.
+    async fn mcp_alone(self: &Arc<Self>, id: &str, told: Option<&Lending>) -> Option<Lending> {
+        let told = told?;
+        let tenure = told.tenure.clone()?;
+        let (links, node) = (Arc::clone(self), id.to_owned());
+        let mcp = blocking(move || hub_accounts::lent_mcp_alone(&links, &node, &tenure))
+            .await
+            .ok()?
+            .ok()?;
+        Some(Lending {
+            mcp,
+            ..told.clone()
+        })
     }
 
     /// Keeps what node `id` read of the quota of a hub account it may use,
@@ -1572,7 +1613,13 @@ impl LinkHub {
                         let _in_flight = in_flight;
                         let outcome = blocking(move || {
                             if resource == LeaseResource::McpServer {
-                                return hub_mcp::lend(&node, &account);
+                                return hub_mcp::lend(
+                                    &links,
+                                    &node,
+                                    &account,
+                                    rejected.as_ref(),
+                                    definition.as_deref(),
+                                );
                             }
                             hub_accounts::lend(
                                 &links,
@@ -1958,6 +2005,7 @@ fn paired_view(record: NodeRecord, linked: Option<&Linked>) -> NodeView {
         last_seen: Some(record.last_seen),
         revoked_at: record.revoked_at,
         scopes: record.scopes,
+        invitation_id: record.invitation_id,
         ..linked_view(
             record.id,
             label,
@@ -2015,6 +2063,7 @@ fn linked_view(
         managed: management == Management::Managing,
         no_manage: management == Management::OptedOut,
         incompatible: false,
+        invitation_id: None,
     }
 }
 

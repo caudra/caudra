@@ -33,6 +33,10 @@ pub struct FileLog {
 /// One page of the commits `HEAD` reaches in `repo`, newest first, that left `relative` with
 /// other bytes than their first parent did. A commit that deleted it is left out: it has no
 /// version to read. The git engine runs it, as [`crate::scm::engine::Engine::file_log`].
+#[expect(
+    clippy::disallowed_methods,
+    reason = "worker-side: only the git engine's job handler reaches it"
+)]
 pub(in crate::scm) fn file_log_in(
     repo: &Repository,
     relative: &str,

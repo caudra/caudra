@@ -1,0 +1,8 @@
+[
+  { "number": 3, "title": "Results & Next Steps!", "step": null, "name": "03-results-next-steps.png" },
+  { "number": 12, "title": "Über Café", "step": null, "name": "12-ber-caf.png" },
+  { "number": 12, "title": "Über Café", "step": 2, "name": "12-ber-caf-2.png" },
+  { "number": 1, "title": "  ***  ", "step": null, "name": "01-slide.png" },
+  { "number": 1, "title": "a very long title that keeps going well past the forty characters", "step": null, "name": "01-a-very-long-title-that-keeps-going-well.png" },
+  { "number": 120, "title": "Slide 120", "step": 4, "name": "120-slide-120-4.png" }
+]

@@ -126,6 +126,7 @@ test("a node's pages name it and mark the section shown", async () => {
     [`/nodes/${GPU}/overview`, null],
     [`/nodes/${GPU}/accounts`, "page"],
     [`/nodes/${GPU}/models`, null],
+    [`/nodes/${GPU}/mcp`, null],
     [`/nodes/${GPU}/settings`, null],
   ])
 })

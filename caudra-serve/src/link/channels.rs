@@ -1026,6 +1026,7 @@ mod tests {
     use caudra_agent::peers::{MAX_LABEL_BYTES, MAX_LISTED_SHELLS};
     use caudra_link::control::{Counter, Holder, MAX_CONTROL_MESSAGE, Message, ProcessKind};
     use caudra_link::identity::{Locator, random_id};
+    use caudra_link::invitation::INVITATION_TTL;
     use caudra_link::todos::{MAX_LIVE_TODOS, MAX_TODO_TEXT_BYTES, TodoState, TodoSummary};
     use caudra_link::transport::{WebSocketTransport, memory_pair};
     use caudra_link::{
@@ -1053,6 +1054,7 @@ mod tests {
     use crate::events::{Activity, MAX_LISTED_SUBAGENTS};
     use crate::link::headless::NodePolicy;
     use crate::link::policy::LiveNodePolicy;
+    use crate::link::registry::Grant;
     use crate::link::tests::link_hub;
     use crate::link::{LinkHub, hello, now_ms};
     use crate::roots::Roots;
@@ -1239,7 +1241,10 @@ mod tests {
             saved,
         });
         let identity = NodeIdentity::generate().unwrap();
-        let invited = hub.invite(&advertised).await.unwrap();
+        let invited = hub
+            .invite(&advertised, INVITATION_TTL, Grant::default())
+            .await
+            .unwrap();
         let invitation = Invitation::parse(&invited.urls[0]).unwrap();
         let (node_frames, hub_frames) = memory_pair();
         let (node_session, hub_session) = futures_util::try_join!(

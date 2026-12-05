@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useContext, useEffect, useId, useMemo, useReducer, useRef, useState, useSyncExternalStore } from "react"
+import { lazy, Suspense, useContext, useEffect, useId, useMemo, useReducer, useRef, useState, useSyncExternalStore } from "react"
 import { AtSignIcon, PresentationIcon, TextQuoteIcon } from "lucide-react"
 import { toast } from "sonner"
 import { useShallow } from "zustand/react/shallow"
@@ -7,10 +7,11 @@ import { useResolvedTheme } from "#web/components/theme"
 import { DocsLinks, docsLinkPlace } from "#web/docs/links"
 import { usePhoneLayout } from "#web/hooks/use-mobile"
 import { useSnippetParser } from "#web/hooks/use-snippet-parser"
-import { usePanel } from "#web/router"
+import { useHistoryEntry, usePanel, useReplaceSearch, useSearchHref } from "#web/router"
 import { WorkbenchDialog, type ActionDialog } from "#web/workbench/dialogs"
 import { useAddToChat } from "#web/workbench/open"
-import { worktreeRef } from "@/center/model"
+import { keyOf as treeKeyOf, useWorktree } from "#web/workbench/use-worktree"
+import { worktreeKey, worktreeRef } from "@/center/model"
 import { linkable } from "@/chat/markdown-blocks"
 import { byteLength } from "@/composer/draft"
 import { readDrawing, type DrawingFile, type DrawingTarget } from "@/drawing/file"
@@ -22,11 +23,17 @@ import { copyPath, freeCopyPath, writeFileBytes } from "@/media/sheet"
 import { agentDrawing, agentTurn, agentWrites, takenWith } from "@/sheet/editing"
 import { StoreContext, useApp } from "@/store"
 import { EVERY_SESSION } from "@/store/send-gate"
-import type { TextSnapshot } from "@/workbench/model"
+import { fileLocation, type TextSnapshot } from "@/workbench/model"
 import { mediaError, mediaRequest } from "./client"
 import { useMediaSession, useMediaTarget, useMediaWorktree } from "./context"
 import { drawingAttachments } from "./drawing-chat"
-import { deckOf, DrawingPresent } from "./drawing-present"
+import { deckOptions, downloadDeck, DrawingExportMenu, useExports, type DeckExport } from "./drawing-export-menu"
+import { deckOf, DrawingPresent, type Talk } from "./drawing-present"
+import type { Place } from "./present/navigation"
+import { linkedPlace, NOT_PRESENTING, presentSearch } from "./present/link"
+import { deckKey, rememberedPlace, rememberPlace } from "./present/memory"
+import type { DeckChange } from "./present/change"
+import { writeChange } from "./present/notes"
 import type { Slide } from "@/drawing/slides"
 import { drawingPicture, EmptyDrawing, loadExcalidraw, NotDrawn, pictureKey, pictureLeftOut, usePicture, VIEW_PIXELS } from "./drawing-render"
 import { DrawingSaver, keptDrawings, type SaveState, type Unsaved } from "./drawing-saver"
@@ -128,7 +135,9 @@ export default function DrawingViewer({
   const [action, setAction] = useState<ActionDialog | null>(null)
   const [selection, setSelection] = useState(NONE_SELECTED)
   const [adding, setAdding] = useState(false)
-  const { sessionId } = usePanel()
+  const { sessionId, search } = usePanel()
+  const replaceSearch = useReplaceSearch()
+  const searchHref = useSearchHref()
   const addToChat = useAddToChat()
   const gateKey = useId()
   const save = useSyncExternalStore(editing?.saver.subscribe ?? subscribeNone, editing?.saver.state ?? notEditing)
@@ -164,7 +173,17 @@ export default function DrawingViewer({
   )
   const opened = useMemo(() => file && openDrawing(file.text, file.bytes), [file])
   const deck = useMemo(() => file && deckOf(file.text), [file])
-  const [presenting, setPresenting] = useState<{ hash: string; deck: NonNullable<typeof deck> } | null>(null)
+  const [presenting, setPresenting] = useState<{ hash: string; deck: NonNullable<typeof deck>; start: Place | null } | null>(null)
+  const placeKey = source && deckKey(source)
+  const sessionTree = useWorktree()
+  /** The file, when the viewer is a Files tab's of the worktree the address opens files in, so the
+   * address can name it by its path. */
+  const addressable = source !== null && tab !== undefined && inTree(source, sessionTree === null ? null : treeKeyOf(sessionTree)) ? source : null
+  /** Where the address presents this drawing, when it does and names this file. */
+  const linked = addressable !== null && search.file !== undefined && fileLocation(search.file).path === addressable.path ? linkedPlace(search) : null
+  const historyEntry = useHistoryEntry()
+  const linkTaken = useRef(false)
+  const exports = useExports()
   const drawing = opened && "scene" in opened ? opened : null
   const picture = file && drawing ? pictureKey(file.hash, { theme, pixels: VIEW_PIXELS }) : null
   const url = usePicture(picture)
@@ -379,19 +398,31 @@ export default function DrawingViewer({
       .catch((error: unknown) => toast.error(`${NOT_ATTACHED}: ${error instanceof NotDrawn ? notDrawn(error.message) : mediaError(error)}`))
       .finally(() => setAdding(false))
   }
+  /** The file once it holds every edit the editor made. */
+  const savedFile = async () => {
+    const saver = editing?.saver
+    if (saver && !saver.clean())
+      await saver.drain().catch((error: unknown) => {
+        throw new Error(unsavedReason(item.title, error))
+      })
+    return saver?.saved ?? file
+  }
   /** Presents the drawing as the file holds it once it holds every edit the editor made. */
   const present = () => {
-    const saver = editing?.saver
     void (async () => {
-      if (saver && !saver.clean())
-        await saver.drain().catch((error: unknown) => {
-          throw new Error(unsavedReason(item.title, error))
-        })
-      const shown = saver?.saved ?? file
+      const shown = await savedFile()
       const shownDeck = shown && deckOf(shown.text)
-      if (shown && shownDeck && shownDeck.slides.length > 0) setPresenting({ hash: shown.hash, deck: shownDeck })
+      if (shown && shownDeck && shownDeck.slides.length > 0) setPresenting({ hash: shown.hash, deck: shownDeck, start: placeKey ? rememberedPlace(localStorage, placeKey) : null })
     })().catch((error: unknown) => toast.error(mediaError(error)))
   }
+  /** Exports the slides of the file once it holds every edit the editor made. */
+  const exportDeck =
+    source === null
+      ? undefined
+      : async (kind: DeckExport) => {
+          const shown = await savedFile()
+          if (shown) await downloadDeck(source, target(), shown, deckOptions(kind, theme))
+        }
   const addSlide = (slide: Slide, title: string, ids: string[]) => {
     const shown = presenting && (editing?.saver.saved ?? file)
     if (filePath === undefined || !shown) return
@@ -405,7 +436,58 @@ export default function DrawingViewer({
   attachWhole.current = adding ? null : () => attach(null)
   useEffect(() => (tab === undefined || !attachable ? undefined : offerAttach(tab, () => attachWhole.current?.())), [tab, attachable])
 
-  const closePresenting = useCallback(() => setPresenting(null), [])
+  const closePresenting = (place?: Place) => {
+    if (place && placeKey) rememberPlace(localStorage, placeKey, place)
+    setPresenting(null)
+    if (linked) replaceSearch({ file: undefined, ...NOT_PRESENTING })
+  }
+  /** Keeps where Present settled for the next time the drawing presents, and in the address of a
+   * Files tab of the address's worktree, which a reload or a shared link opens Present at. */
+  const presentMoved = (place: Place) => {
+    if (placeKey) rememberPlace(localStorage, placeKey, place)
+    if (addressable !== null) replaceSearch({ file: addressable.path, ...presentSearch(place) })
+  }
+  /** Present in a Files tab of the address's worktree runs a talk across windows, each of which its
+   * address names. */
+  const talk: Talk | undefined =
+    addressable !== null && placeKey !== null
+      ? {
+          role: linked ? (search.role ?? null) : null,
+          id: linked ? (search.talk ?? null) : null,
+          become: (role, talk) => replaceSearch({ file: addressable.path, present: 1, role, talk }),
+          audienceHref: (place, talk) => searchHref({ file: addressable.path, ...presentSearch(place), role: "audience", talk }),
+          deck: placeKey,
+        }
+      : undefined
+  /** Writes `change` of the file once it holds every edit the editor made, then reads the file anew,
+   * so Present and the editor show the change, or what changed instead when the change was refused. */
+  const changeDeck = async (change: DeckChange) => {
+    const shown = await savedFile()
+    if (source === null || !shown) return
+    const where = target()
+    const write = async (text: string, base: string) => (await writeFileBytes(source, where, encoded(text), base, mediaRequest)).hash
+    try {
+      await writeChange(shown, change, write, () => readDrawing(item, where, mediaRequest))
+    } finally {
+      await readAnew()
+    }
+  }
+  const deckEditable = editable && source !== null && drawing !== null && !unopened
+  useEffect(() => {
+    if (linked === null) {
+      if (presenting && linkTaken.current) setPresenting(null)
+      linkTaken.current = false
+    } else if (presenting) linkTaken.current = true
+    else if (!linkTaken.current && file && deck && deck.slides.length > 0) {
+      linkTaken.current = true
+      setPresenting({ hash: file.hash, deck, start: linked })
+    }
+  }, [linked?.slide, linked?.step, linked === null, presenting, file, deck])
+  useEffect(() => {
+    if (!presenting || !file || !deck || file.hash === presenting.hash) return
+    if (deck.slides.length === 0) closePresenting()
+    else setPresenting({ ...presenting, hash: file.hash, deck })
+  }, [file, deck])
   const conflict = editing !== null && save.status === "conflict" && !locked && !fromAgent && !awaited ? { saver: editing.saver, error: save.error } : null
   return (
     <section className="flex min-h-0 flex-1 flex-col" aria-label={item.title} data-testid="drawing-viewer">
@@ -446,9 +528,10 @@ export default function DrawingViewer({
             {PRESENT}
           </button>
         )}
+        {deck && deck.slides.length > 0 && exportDeck && <DrawingExportMenu exports={exports} exportDeck={exportDeck} />}
         {!editing && !canEdit && url !== undefined && <ZoomControls zoom={zoom} setZoom={setZoom} />}
       </div>
-      {presenting && <DrawingPresent hash={presenting.hash} deck={presenting.deck} close={closePresenting} addSlide={filePath !== undefined && sessionId ? addSlide : undefined} />}
+      {presenting && <DrawingPresent deck={presenting.deck} start={presenting.start} addressed={linked} historyEntry={historyEntry} close={closePresenting} moved={presentMoved} addSlide={filePath !== undefined && sessionId ? addSlide : undefined} exports={exports} exportDeck={exportDeck} talk={talk} changeDeck={deckEditable ? changeDeck : undefined} />}
       {conflict && (
         <HeldEdits
           testId="drawing-conflict"
@@ -530,6 +613,11 @@ function FileText({ text }: { text: string }) {
       {start.truncated && <p className="mt-2 text-xs text-muted-foreground">{TEXT_CUT}</p>}
     </div>
   )
+}
+
+/** Whether `file` is in the worktree whose key is `tree`, as far as either is known. */
+function inTree(file: FileSource, tree: string | null): boolean {
+  return tree === null || file.worktreeId === undefined || worktreeKey(worktreeRef({ node: nodeOf(file), instance: file.instance, worktree: file.worktreeId })) === tree
 }
 
 function keyOf(file: FileSource): string {

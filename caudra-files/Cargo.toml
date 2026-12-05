@@ -22,6 +22,7 @@ memchr.workspace = true
 notify.workspace = true
 nucleo.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 sha2.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
@@ -34,7 +35,6 @@ getrandom.workspace = true
 rustix = { workspace = true, features = ["fs", "std"] }
 
 [dev-dependencies]
-serde_json.workspace = true
 test-case.workspace = true
 
 [lints]

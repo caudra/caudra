@@ -131,6 +131,14 @@ pub enum NodeError {
     )]
     KeyInUse,
     #[error(
+        "this machine has no link key yet. caudra link with an invitation URL, or caudra node, makes one"
+    )]
+    NoKey,
+    #[error(
+        "could not pair with the hub at {0}: {1}. If the hub is up, the invitation expired or another node used it. Ask the hub for a new one"
+    )]
+    NotPaired(String, LinkError),
+    #[error(
         "hub {0} manages this machine and sets its link limits. Change them on the hub, or run caudra link manage --none first"
     )]
     ManagedLimits(String),
@@ -210,6 +218,37 @@ pub(super) fn pair_pin(
         pin.management = Management::OptedOut;
     }
     Ok(pin)
+}
+
+/// Pairs this machine with the hub the invitation `url` names, as `caudra
+/// link` does, unless it paired with that hub before and may still link to
+/// it. Answers what `caudra node` prints once it paired, `None` when it
+/// did not need to.
+pub fn pair_unless_paired(store: &LinkStore, url: &str) -> Result<Option<String>, NodeError> {
+    let invitation = Invitation::parse(url)?;
+    if store
+        .pin(&invitation.hub.to_string())?
+        .is_some_and(|pin| pin.authorize(now_ms()).is_ok())
+    {
+        return Ok(None);
+    }
+    let pin = pair_pin(store, url, None, true).map_err(|error| match error {
+        NodeError::Link(error) => NodeError::NotPaired(address(invitation.dial_address()), error),
+        error => error,
+    })?;
+    Ok(Some(format!("Paired with hub {} ({}).", pin.label, pin.id)))
+}
+
+/// This machine's node id, as its hubs list it: the fingerprint of its
+/// link key. Makes no key.
+pub fn own_node_id(state_dir: &StateDir) -> Result<String, NodeError> {
+    let root = match state_dir.persistent_path().canonicalize() {
+        Ok(root) => root,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Err(NodeError::NoKey),
+        Err(error) => return Err(error.into()),
+    };
+    let identity = NodeIdentity::existing(&root)?.ok_or(NodeError::NoKey)?;
+    Ok(node_id(&identity))
 }
 
 /// Hands management of this machine to hub `name`, or with `None` stops
@@ -595,6 +634,7 @@ impl LinkedProcess {
             limits,
             model_tests: Arc::default(),
             mcp_sign_ins: McpSignIns::default(),
+            hub_lending: None,
         }));
         let sessions = Arc::new(HostedSessions::new(
             Arc::clone(&acp),

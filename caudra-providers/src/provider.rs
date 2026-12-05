@@ -17,7 +17,8 @@ use caudra_storage::StateDir;
 use caudra_storage::thinking::{self, StoredThinking};
 
 use crate::accounts::{
-    AccountCredential, Failover, QuotaWindow, RoutedAccount, RoutedProvider, require_account,
+    AccountCredential, Failover, QuotaWindow, RoutedAccount, RoutedProvider, lend_only_here,
+    require_account,
 };
 use crate::manifest::{ManifestRegistry, ProviderManifest};
 use crate::model::{Model, ModelFamily, ModelInfo, ModelPurpose, TokenUsage};
@@ -672,7 +673,7 @@ fn provider_available_offline(slug: &str) -> bool {
     {
         return provider_available(slug);
     }
-    available(slug)
+    available(slug) && !lend_only_here(slug)
 }
 
 pub fn from_model(model: &mut Model, timeouts: Timeouts) -> Result<Box<dyn Provider>, AgentError> {

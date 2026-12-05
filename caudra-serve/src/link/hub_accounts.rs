@@ -10,6 +10,7 @@ use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Display;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -97,6 +98,8 @@ pub(crate) const LEASE_SIGNED_OUT: &str = "signed_out";
 pub(crate) const LEASE_FAILED: &str = "failed";
 /// The hub works on as many lease requests as it takes now: ask again.
 pub(crate) const LEASE_BUSY: &str = "busy";
+/// What the hub would lend does not fit in one link message.
+pub(crate) const LEASE_TOO_LARGE: &str = "too_large";
 /// A tenure, each as long as any other, which measures a list's message.
 const MEASURED_TENURE: Locator = Encoded([0; 16]);
 /// How many nodes a refresh asks at once to read their quota again.
@@ -260,11 +263,14 @@ pub(crate) struct HubAccountsStore {
     /// Moves each time a node's accounts change or are taken off it, so a
     /// lease authorized before the change is checked again before it goes.
     generations: Mutex<HashMap<String, u64>>,
+    /// Moves each time the hub's own MCP servers change, which every
+    /// node's generation takes in.
+    mcp_generation: AtomicU64,
     /// The hub's custom providers and model endpoints each node last
     /// refused.
     refusals: Mutex<HashMap<String, Refusals>>,
-    /// The leases of accounts the hub granted each node, in memory only.
-    grants: Mutex<BTreeMap<(String, Assignment), Grant>>,
+    /// The leases the hub granted each node, in memory only.
+    grants: Mutex<BTreeMap<(String, Granted), Grant>>,
     /// The nodes the latest refresh asked that have yet to report.
     awaited: Mutex<Awaited>,
     #[cfg(test)]
@@ -293,6 +299,14 @@ struct Awaited {
     nodes: BTreeSet<String>,
     /// When the refresh stops waiting for them.
     until: Option<Instant>,
+}
+
+/// What a lease the hub granted lends: one of its accounts, or what its MCP
+/// server by that name signs in with.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Granted {
+    Account(Assignment),
+    McpServer(String),
 }
 
 /// A lease the hub granted a node, held while the tenure it was granted in
@@ -331,6 +345,7 @@ impl HubAccountsStore {
             changed: watch::Sender::new(0),
             readings: Mutex::default(),
             generations: Mutex::default(),
+            mcp_generation: AtomicU64::default(),
             refusals: Mutex::default(),
             grants: Mutex::default(),
             awaited: Mutex::default(),
@@ -391,33 +406,42 @@ impl HubAccountsStore {
         !awaited.nodes.is_empty() && awaited.until.is_some_and(|until| now < until)
     }
 
-    fn grants(&self) -> MutexGuard<'_, BTreeMap<(String, Assignment), Grant>> {
+    fn grants(&self) -> MutexGuard<'_, BTreeMap<(String, Granted), Grant>> {
         self.grants.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Notes that node `id` was lent `assignment` in `tenure` at `now_ms`,
-    /// unless its accounts moved on from `generation`: answers whether it
-    /// noted it.
-    fn note_grant(
+    /// Notes that node `id` was lent `granted` in `tenure` until `until_ms`,
+    /// unless its assignments moved on from `generation`: answers whether
+    /// it noted it.
+    pub(super) fn note_grant(
         &self,
         id: &str,
         generation: u64,
-        assignment: Assignment,
+        granted: Granted,
         tenure: Locator,
-        now_ms: u64,
+        until_ms: u64,
     ) -> bool {
         let _writing = self.writing();
         if self.generation(id) != generation {
             return false;
         }
-        self.grants().insert(
-            (id.to_owned(), assignment),
-            Grant {
-                tenure,
-                until_ms: now_ms.saturating_add(LEASE_TERM.as_millis() as u64),
-            },
-        );
+        self.grants()
+            .insert((id.to_owned(), granted), Grant { tenure, until_ms });
         true
+    }
+
+    /// The MCP servers node `id` holds a lease of at `now_ms`.
+    #[cfg(test)]
+    pub(crate) fn lent_mcp_servers(&self, id: &str, now_ms: u64) -> Vec<String> {
+        self.grants()
+            .iter()
+            .filter_map(|((node, granted), grant)| match granted {
+                Granted::McpServer(name) if node == id && grant.until_ms > now_ms => {
+                    Some(name.clone())
+                }
+                _ => None,
+            })
+            .collect()
     }
 
     /// The accounts each node holds a lease of at `now_ms`, of those lent
@@ -430,8 +454,10 @@ impl HubAccountsStore {
         let mut grants = self.grants();
         grants.retain(|_, grant| grant.until_ms > now_ms);
         let mut borrowed: BTreeMap<String, Vec<Assignment>> = BTreeMap::new();
-        for ((node, assignment), grant) in grants.iter() {
-            if tenures.get(node) == Some(&grant.tenure) {
+        for ((node, granted), grant) in grants.iter() {
+            if let Granted::Account(assignment) = granted
+                && tenures.get(node) == Some(&grant.tenure)
+            {
                 borrowed
                     .entry(node.clone())
                     .or_default()
@@ -464,7 +490,8 @@ impl HubAccountsStore {
             .unwrap_or_default()
     }
 
-    /// Where node `id`'s accounts stand: moves with each change to them.
+    /// Where node `id`'s accounts stand: moves with each change to them and
+    /// to the hub's own MCP servers.
     pub(crate) fn generation(&self, id: &str) -> u64 {
         self.generations
             .lock()
@@ -472,6 +499,18 @@ impl HubAccountsStore {
             .get(id)
             .copied()
             .unwrap_or_default()
+            .wrapping_add(self.mcp_generation.load(Ordering::SeqCst))
+    }
+
+    /// Moves every node on after the hub's own MCP servers changed, so a
+    /// lease authorized before is checked again before it goes, and wakes
+    /// each link to tell its node what it may use now.
+    pub(crate) fn mcp_servers_changed(&self) {
+        {
+            let _writing = self.writing();
+            self.mcp_generation.fetch_add(1, Ordering::SeqCst);
+        }
+        self.changed.send_modify(|_| {});
     }
 
     fn moved_on(&self, id: &str) {
@@ -509,6 +548,13 @@ impl HubAccountsStore {
                     .iter()
                     .any(|held| !held.keyless && held.class == class && held.name == name)
             })
+    }
+
+    /// Whether node `id` may be lent what the hub's MCP server `name` signs
+    /// in with in `tenure`, which no keyless assignment allows.
+    pub(crate) fn allows_mcp(&self, id: &str, tenure: &Locator, name: &str) -> bool {
+        self.mcp(id, Some(tenure))
+            .is_ok_and(|held| held.iter().any(|held| !held.keyless && held.name == name))
     }
 
     /// Whether node `id` may be lent `provider`'s `account` in `tenure`,
@@ -684,33 +730,43 @@ impl HubAccountsStore {
     ) -> Result<Option<u64>, StoreError> {
         assigned.sort();
         assigned.dedup();
+        let mut mcp = Vec::new();
         let writing = self.writing();
         let saved = self.save(&writing, |stored| {
             if stored.revision != expected {
                 return None;
             }
             give(stored, id, tenure, |given| {
-                given.assigned = assigned.clone()
+                given.assigned = assigned.clone();
+                mcp.clone_from(&given.mcp);
             });
             Some(())
         })?;
         if saved.is_some() {
-            self.settle(id, &assigned);
+            self.settle(id, &assigned, &mcp);
         }
         self.announce(saved);
         Ok(saved)
     }
 
-    /// Moves node `id` on after its accounts became `assigned`, dropping
-    /// the readings and leases of those it lost. Runs under `writing`.
-    fn settle(&self, id: &str, assigned: &[Assignment]) {
+    /// Moves node `id` on after its accounts became `assigned` and its MCP
+    /// servers `mcp`, dropping the readings and leases of those it lost.
+    /// Runs under `writing`.
+    fn settle(&self, id: &str, assigned: &[Assignment], mcp: &[McpHeld]) {
         self.moved_on(id);
         self.readings
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .retain(|(node, held), _| node != id || assigned.contains(held));
-        self.grants()
-            .retain(|(node, held), _| node != id || assigned.contains(held));
+        self.grants().retain(|(node, granted), _| {
+            node != id
+                || match granted {
+                    Granted::Account(held) => assigned.contains(held),
+                    Granted::McpServer(name) => {
+                        mcp.iter().any(|held| !held.keyless && held.name == *name)
+                    }
+                }
+        });
     }
 
     /// The store's revision and what each node `tenures` names holds now.
@@ -753,7 +809,7 @@ impl HubAccountsStore {
                         given.endpoints = held.endpoints.clone();
                         given.mcp = held.mcp.clone();
                     });
-                    moved.insert(id, held.accounts);
+                    moved.insert(id, held);
                 }
             }
             (!moved.is_empty()).then_some(())
@@ -761,8 +817,8 @@ impl HubAccountsStore {
         if stale {
             return Ok(None);
         }
-        for (id, accounts) in &moved {
-            self.settle(id, accounts);
+        for (id, held) in &moved {
+            self.settle(id, &held.accounts, &held.mcp);
         }
         self.announce(saved);
         Ok(Some(saved.unwrap_or(expected)))
@@ -894,7 +950,7 @@ fn decode(data: Option<&[u8]>) -> Result<Stored, StoreError> {
 /// still stores and may lend, with how each signs in, and a digest of each
 /// key, which moves when the key is replaced, in the tenure of this hub's
 /// management of the node.
-#[derive(Debug, Default, PartialEq)]
+#[derive(Debug, Default, Clone, PartialEq)]
 pub(super) struct Lending {
     pub tenure: Option<Locator>,
     pub accounts: Vec<HubAccount>,
@@ -918,12 +974,13 @@ pub(super) fn lent_to(links: &LinkHub, id: &str) -> Result<Lending, Failure> {
     let (assigned, endpoints, mcp) = given.map_or_else(Default::default, |given| {
         (given.assigned, given.endpoints, given.mcp)
     });
-    let stored = vault(&links.store)?;
-    let exports = Exports::read()?;
     let mut lending = Lending {
         tenure: Some(tenure),
+        mcp: lendable_mcp(links, id, &mcp),
         ..Lending::default()
     };
+    let stored = vault(&links.store)?;
+    let exports = Exports::read()?;
     for held in assigned {
         let Some(account) = stored.iter().find(|account| {
             unlendable(account, &exports).is_none() && Assignment::of(account) == held
@@ -955,16 +1012,34 @@ pub(super) fn lent_to(links: &LinkHub, id: &str) -> Result<Lending, Failure> {
             lending.endpoints.push(endpoint.clone());
         }
     }
-    if !mcp.is_empty() {
-        lending.mcp = match McpExports::read(&links.store) {
-            Ok(exports) => exports.lendable_all(&mcp),
-            Err(error) => {
-                tracing::warn!(node = %id, %error, "lent no MCP server: the hub's mcp.toml did not load");
-                Vec::new()
-            }
-        };
-    }
     Ok(lending)
+}
+
+/// What node `id` may use of the hub's MCP servers in `tenure`, read apart
+/// from the rest it lends, so a hub whose accounts or `providers.toml`
+/// cannot be read still withdraws a server it no longer lends.
+pub(super) fn lent_mcp_alone(
+    links: &LinkHub,
+    id: &str,
+    tenure: &Locator,
+) -> Result<Vec<HubMcpServer>, Failure> {
+    let held = links.hub_accounts.mcp(id, Some(tenure))?;
+    Ok(lendable_mcp(links, id, &held))
+}
+
+/// The definitions of `held` the hub may lend node `id` now, none while its
+/// `mcp.toml` does not load.
+fn lendable_mcp(links: &LinkHub, id: &str, held: &[McpHeld]) -> Vec<HubMcpServer> {
+    if held.is_empty() {
+        return Vec::new();
+    }
+    match McpExports::read(links) {
+        Ok(exports) => exports.lendable_all(held),
+        Err(error) => {
+            tracing::warn!(node = %id, %error, "lent no MCP server: the hub's mcp.toml did not load");
+            Vec::new()
+        }
+    }
 }
 
 /// The definitions of the MCP servers node `id` was given in `tenure`
@@ -978,7 +1053,7 @@ pub(super) fn lent_mcp(
     if held.is_empty() {
         return Ok(Vec::new());
     }
-    Ok(McpExports::read(&links.store)?.lendable_all(&held))
+    Ok(McpExports::read(links)?.lendable_all(&held))
 }
 
 /// Why the hub may not lend `account`: a Copilot token its own GitHub
@@ -1154,10 +1229,14 @@ pub(super) fn lend(
     loop {
         #[cfg(test)]
         links.hub_accounts.paused(Pause::Granting);
-        if links
-            .hub_accounts
-            .note_grant(id, generation, lent.clone(), tenure.clone(), now_millis())
-        {
+        let until_ms = now_millis().saturating_add(LEASE_TERM.as_millis() as u64);
+        if links.hub_accounts.note_grant(
+            id,
+            generation,
+            Granted::Account(lent.clone()),
+            tenure.clone(),
+            until_ms,
+        ) {
             return LeaseOutcome::Granted { grant, tenure };
         }
         generation = links.hub_accounts.generation(id);
@@ -1241,6 +1320,15 @@ pub(crate) struct Thresholds {
     pub prefer_below: u8,
 }
 
+fn lend_only(config: &ProvidersConfig, account: &VaultAccount) -> bool {
+    config.get(&account.provider).is_some_and(|definition| {
+        definition
+            .accounts
+            .iter()
+            .any(|entry| entry.lend_only && entry.name == account.account.as_str())
+    })
+}
+
 fn thresholds(config: &ProvidersConfig, provider: &str) -> Thresholds {
     let switching = config
         .get(provider)
@@ -1263,6 +1351,8 @@ pub(crate) struct FleetAccount {
     pub leasable: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unlendable: Option<String>,
+    /// The hub's own sessions never use it.
+    pub lend_only: bool,
     pub nodes: Vec<String>,
     pub readings: Vec<NodeReading>,
     /// What the hub itself last read of a subscription's quota.
@@ -1308,6 +1398,7 @@ async fn fleet(State(state): State<Arc<AppState>>) -> Response {
                 let key = Assignment::of(&account);
                 let unlendable = unlendable(&account, &exports);
                 FleetAccount {
+                    lend_only: lend_only(&config, &account),
                     nodes: assigned
                         .iter()
                         .filter(|(_, held)| held.contains(&key))

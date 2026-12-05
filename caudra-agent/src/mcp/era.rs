@@ -212,6 +212,9 @@ fn verdict(probe: Result<Value, McpError>) -> Verdict {
             | McpError::OAuthRequired { .. }
             | McpError::OAuthFailed { .. }
             | McpError::Refused { .. }
+            | McpError::HubSignedOut { .. }
+            | McpError::HubUnlent { .. }
+            | McpError::Withdrawn { .. }
             | McpError::HttpError {
                 status: HTTP_UNAUTHORIZED,
                 ..

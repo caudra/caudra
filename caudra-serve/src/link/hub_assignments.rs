@@ -361,7 +361,7 @@ async fn change(
                 (
                     Exports::read()?,
                     EndpointExports::read(&links.store)?,
-                    McpExports::read(&links.store)?,
+                    McpExports::read(&links)?,
                 )
             } else {
                 Default::default()

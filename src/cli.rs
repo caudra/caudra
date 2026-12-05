@@ -598,6 +598,13 @@ pub enum Command {
     },
     /// Serve this machine's sessions, files, and terminals to the hubs it
     /// paired with, until stopped
+    ///
+    /// It runs without a terminal. It needs [experimental] serve = true in
+    /// caudra.toml, and [link] auto_local = false unless this machine runs
+    /// caudra serve, which it otherwise also dials and waits for. Neither
+    /// the state directory nor its parents may be writable by your group or
+    /// by others. It prints "Caudra node ready" once it starts, and stops on
+    /// SIGINT or SIGTERM
     Node {
         /// A directory hubs may start sessions in and reach files,
         /// terminals, and browser file URLs under. Repeat for more.
@@ -615,6 +622,11 @@ pub enum Command {
         /// time, the host name by default. A rename on the hub wins
         #[arg(long, value_name = "NAME")]
         name: Option<NodeLabel>,
+        /// A file holding the pairing URL caudra serve pair --node printed,
+        /// which keeps it out of the process list. Pairs with that hub
+        /// first, unless this machine already did and may still link to it
+        #[arg(long, value_name = "FILE")]
+        invitation_file: Option<PathBuf>,
     },
     /// Pair this machine with a hub, or list, check, and forget the hubs it
     /// paired with
@@ -1601,6 +1613,13 @@ pub enum LinkAction {
         /// Confirm without prompting
         #[arg(long)]
         yes: bool,
+    },
+    /// Print this machine's node id, the one hubs list it under. Makes no
+    /// link key when it has none
+    Whoami {
+        /// Print {"node_id": "..."}
+        #[arg(long)]
+        json: bool,
     },
     /// Hand management of this machine to a paired hub, or stop every hub
     /// managing it. The managing hub reads this machine's accounts. The

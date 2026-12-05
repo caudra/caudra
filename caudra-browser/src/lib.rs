@@ -8,6 +8,7 @@ pub mod approval;
 mod cdp;
 pub mod codrive;
 pub mod cookies;
+pub mod deck_export;
 pub mod devtools;
 pub mod discover;
 pub mod dom;
@@ -87,6 +88,8 @@ pub enum BrowserError {
     /// An exception the page threw, in its own words: untrusted.
     #[error("the page threw: {0}")]
     Page(String),
+    #[error("{}", deck_export::EXPORT_BUSY)]
+    ExportBusy,
 }
 
 fn holder_note(holder: Option<u32>) -> String {

@@ -42,15 +42,22 @@ pub use accounts::{
 };
 
 pub const PROVIDERS_FILE: &str = "providers.toml";
-pub(crate) const PROVIDERS_VERSION: u32 = 2;
+pub(crate) const PROVIDERS_VERSION: u32 = 3;
 pub const PROVIDERS_FORMAT: ConfigFormat = ConfigFormat {
     file: PROVIDERS_FILE,
     latest: PROVIDERS_VERSION,
-    steps: &[Step {
-        from: 1,
-        why: None,
-        apply: upgrade_from_1,
-    }],
+    steps: &[
+        Step {
+            from: 1,
+            why: None,
+            apply: upgrade_from_1,
+        },
+        Step {
+            from: 2,
+            why: None,
+            apply: upgrade_from_2,
+        },
+    ],
     requires_version: false,
 };
 /// Why a version 1 file with a provider named `embeddings` stops the upgrade:
@@ -1747,6 +1754,13 @@ fn upgrade_from_1(upgrade: &mut Upgrade<'_>) -> Result<(), MigrationError> {
     Ok(())
 }
 
+/// Version 3 lets an account entry say `lend_only`, which a build that reads
+/// version 2 refuses as an unknown key. A version 2 file holds none, so only
+/// its version changes.
+fn upgrade_from_2(_: &mut Upgrade<'_>) -> Result<(), MigrationError> {
+    Ok(())
+}
+
 /// What the file held for an entry before an edit, as serde renders it.
 fn rendered(previous: Option<&impl Serialize>) -> Result<Option<Item>, toml::ser::Error> {
     previous
@@ -2530,7 +2544,7 @@ best = "gpt-4.1"
     }
 
     const EDITED_FILE: &str = r#"# providers I use
-version = 2
+version = 3
 
 # my proxy, keep this note
 [proxy]
@@ -2629,13 +2643,13 @@ protocol = "anthropic"
     }
 
     #[test_case(
-        "version = 2\n[proxy]\nprotocol = 'openai' # inline note\nbase_url = \"https://{env:PROXY_HOST}/v1\"\n",
-        "version = 2\n[proxy]\nprotocol = 'openai' # inline note\nbase_url = \"https://{env:PROXY_HOST}/v1\"\ndefault_model = \"model\"\n";
+        "version = 3\n[proxy]\nprotocol = 'openai' # inline note\nbase_url = \"https://{env:PROXY_HOST}/v1\"\n",
+        "version = 3\n[proxy]\nprotocol = 'openai' # inline note\nbase_url = \"https://{env:PROXY_HOST}/v1\"\ndefault_model = \"model\"\n";
         "table"
     )]
     #[test_case(
-        "version = 2\nproxy = { protocol = 'openai', base_url = 'https://example.test/v1' } # inline note\n",
-        "version = 2\nproxy = { protocol = 'openai', base_url = 'https://example.test/v1', default_model = \"model\" } # inline note\n";
+        "version = 3\nproxy = { protocol = 'openai', base_url = 'https://example.test/v1' } # inline note\n",
+        "version = 3\nproxy = { protocol = 'openai', base_url = 'https://example.test/v1', default_model = \"model\" } # inline note\n";
         "inline_table"
     )]
     fn a_provider_edit_changes_only_the_edited_key(source: &str, expected: &str) {
@@ -2796,7 +2810,7 @@ protocol = "anthropic"
     /// is refused rather than writing over the first.
     #[test]
     fn a_save_after_another_edit_since_the_read_is_refused() {
-        const ON_DISK: &str = "version = 2\n";
+        const ON_DISK: &str = "version = 3\n";
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(PROVIDERS_FILE);
         fs::write(&path, ON_DISK).unwrap();
@@ -2856,7 +2870,7 @@ protocol = "anthropic"
 
     #[test]
     fn a_save_over_a_file_behind_its_format_is_refused() {
-        const ON_DISK: &str = "version = 2\n[local]\nprotocol = \"openai\"\n";
+        const ON_DISK: &str = "version = 3\n[local]\nprotocol = \"openai\"\n";
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(PROVIDERS_FILE);
         fs::write(&path, ON_DISK).unwrap();
@@ -2886,7 +2900,7 @@ protocol = "anthropic"
 
     #[test]
     fn an_endpoint_in_an_inline_table_is_removed() {
-        const INLINE: &str = "version = 2\nembeddings = { local = { protocol = \"openai\", base_url = \"http://127.0.0.1:11434/v1\", model = \"a\" }, other = { protocol = \"openai\", base_url = \"http://127.0.0.1:8080/v1\", model = \"b\" } }\n";
+        const INLINE: &str = "version = 3\nembeddings = { local = { protocol = \"openai\", base_url = \"http://127.0.0.1:11434/v1\", model = \"a\" }, other = { protocol = \"openai\", base_url = \"http://127.0.0.1:8080/v1\", model = \"b\" } }\n";
         let mut file = ProvidersFile::parse(INLINE).unwrap();
 
         assert!(file.remove_endpoint::<EmbeddingEndpointDef>("local"));
@@ -2911,7 +2925,7 @@ protocol = "anthropic"
         const UNSET: &str = "TEST_CAUDRA_PROVIDERS_UNSET_KEY";
         const BASE_URL: &str = "http://127.0.0.1:11434/v1";
         let text = format!(
-            "version = 2\n[local]\nprotocol = \"openai\"\napi_key = \"{{env:{UNSET}}}\"\n[embeddings.ollama]\nprotocol = \"openai\"\nbase_url = \"{{env:{VARIABLE}}}\"\nmodel = \"m\"\n"
+            "version = 3\n[local]\nprotocol = \"openai\"\napi_key = \"{{env:{UNSET}}}\"\n[embeddings.ollama]\nprotocol = \"openai\"\nbase_url = \"{{env:{VARIABLE}}}\"\nmodel = \"m\"\n"
         );
         unsafe { std::env::set_var(VARIABLE, BASE_URL) };
         let file = ProvidersFile::parse(&text).unwrap();

@@ -40,6 +40,11 @@ impl Rejection {
         }
     }
 
+    /// The known error code the server answered with.
+    pub(super) fn code(&self) -> Option<&'static str> {
+        self.code
+    }
+
     /// The RFC 6749 error a JSON `body` carries, if any.
     pub(super) fn from_body(body: &str, submitted: &[&str]) -> Self {
         let Ok(value) = serde_json::from_str::<Value>(body) else {

@@ -158,6 +158,10 @@ pub fn bounded(options: Options) -> Options {
 }
 
 /// [`gix::open`] with every object read bounded and every file it opens with checked.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the guarded open every other open goes through"
+)]
 pub fn open(path: impl Into<PathBuf>) -> Result<Repository, OpenError> {
     open_opts(path, Options::default())
 }
@@ -165,6 +169,10 @@ pub fn open(path: impl Into<PathBuf>) -> Result<Repository, OpenError> {
 /// [`gix::open_opts`] with every object read bounded and every file it opens with checked, as
 /// `options.permissions` let gix read them. The check cannot see the CLI overrides and the
 /// configuration paths `options` may set, which gix keeps private, so leave those unset.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the guarded open every other open goes through"
+)]
 pub fn open_opts(path: impl Into<PathBuf>, options: Options) -> Result<Repository, OpenError> {
     let path = path.into();
     check_repository_at(&path, &Environment::current(&options.permissions))?;
@@ -174,6 +182,10 @@ pub fn open_opts(path: impl Into<PathBuf>, options: Options) -> Result<Repositor
 /// [`gix::discover`] with every object read bounded and every file it opens with checked,
 /// keeping the options gix picks for the repository's trust level, all of which permit
 /// everything.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the guarded discovery every other discovery goes through"
+)]
 pub fn discover(directory: &Path) -> Result<Repository, OpenError> {
     check_discovered(directory, &Environment::current(&Permissions::all()))?;
     let repository =
@@ -650,6 +662,10 @@ pub fn is_out_of_memory(error: &(dyn Error + 'static)) -> bool {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the guard's tests open the repositories they check and read objects to prove the bound"
+)]
 mod tests {
     use std::fs;
 
@@ -760,6 +776,10 @@ mod tests {
 }
 
 #[cfg(all(test, unix))]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the guard's tests open the repositories they check"
+)]
 mod guard_tests {
     use std::ffi::OsStr;
     use std::fs::{self, File};

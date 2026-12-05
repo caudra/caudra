@@ -16,7 +16,7 @@ use caudra_diff::wire::{VERSION, content_hash};
 use caudra_diff::{ENGINE_REVISION, Effort};
 use caudra_files::fs::confined::{self, MAX_FILE_BYTES, Root};
 use caudra_files::fs::tree::GitMark;
-use caudra_files::scm::engine::{Checked, Engine, Sides as ReadSides, SidesOf};
+use caudra_files::scm::engine::{Checked, Engine, GRAPH_PAGE_LIMIT, Sides as ReadSides, SidesOf};
 use caudra_files::scm::ops::{
     self, AbortRequest, BranchRequest, CommitRequest, DeleteBranchRequest,
     DeleteRemoteBranchRequest, DeleteTagRequest, FetchRequest, GitOutput, MergeRequest, OpsError,
@@ -55,7 +55,7 @@ use crate::node::NodeState;
 
 const MAX_PATHS: usize = 1000;
 const GRAPH_PAGE: usize = 100;
-pub(super) const MAX_GRAPH_PAGE: usize = 200;
+pub(super) const MAX_GRAPH_PAGE: usize = GRAPH_PAGE_LIMIT;
 /// How long a git operation holds the connection open: past
 /// [`ops::GIT_TIMEOUT`], so the reply reports git's own deadline.
 const GIT_LIFETIME: Duration = Duration::from_secs(125);
@@ -552,9 +552,15 @@ pub(super) async fn graph(
         ),
     };
     let node = Arc::clone(&state);
-    run(state, id, Access::Read, move |root, _| {
+    run_while_asked(state, id, move |root, stop| {
         let repo = repository(root)?;
-        let page = repo.graph(&source, query.offset, query.limit)?;
+        let page = Engine::current().graph(
+            &Checked::worktree(&repo)?,
+            &source,
+            query.offset,
+            query.limit,
+            stop,
+        )?;
         let commits: Vec<&str> = page
             .history
             .commits
@@ -637,13 +643,14 @@ pub(super) async fn refs(
     State(state): State<Arc<NodeState>>,
     Path(id): Path<String>,
 ) -> Result<Json<RefsReply>, ApiError> {
-    run(state, id, Access::Read, |root, _| {
+    run_while_asked(state, id, |root, stop| {
         let repo = repository(root)?;
+        let read = Engine::current().branches(&Checked::worktree(&repo)?, stop)?;
         Ok(Json(RefsReply {
-            refs: repo.refs()?,
-            upstream: repo.upstream()?,
+            refs: read.refs,
+            upstream: read.upstream,
             remote_names: repo.remote_names()?,
-            branch_states: repo.branch_states()?,
+            branch_states: read.states,
             fetched_at: repo.fetched_at()?,
         }))
     })
@@ -710,9 +717,9 @@ pub(super) async fn stashes(
     State(state): State<Arc<NodeState>>,
     Path(id): Path<String>,
 ) -> Result<Json<StashesReply>, ApiError> {
-    run(state, id, Access::Read, |root, _| {
+    run_while_asked(state, id, |root, stop| {
         Ok(Json(StashesReply {
-            stashes: repository(root)?.stashes()?,
+            stashes: Engine::current().stashes(&checked(root)?, stop)?,
         }))
     })
     .await
@@ -1052,28 +1059,15 @@ async fn mutate(
                 repo.refuse_repository(path)?;
             }
         }
-        for path in request.paths {
-            match mutation {
-                Mutation::Stage => repo.stage_bytes(&path, working_file(root, &path)?)?,
-                Mutation::Unstage => repo.unstage(&path)?,
-                Mutation::Discard => match repo.indexed_file(&path)? {
-                    Some(file) => match file.kind {
-                        IndexKind::Symlink => root.restore_symlink(
-                            &path,
-                            str::from_utf8(&file.bytes).map_err(ApiError::bad)?,
-                        )?,
-                        kind => {
-                            root.restore(&path, &file.bytes)?;
-                            root.executable(&path, matches!(kind, IndexKind::Executable))?;
-                        }
-                    },
-                    None => match root.delete(&path) {
-                        Ok(()) => (),
-                        Err(confined::Error::Io(error)) if error.kind() == ErrorKind::NotFound => {}
-                        Err(error) => return Err(error.into()),
-                    },
-                },
+        let paths: Vec<&str> = request.paths.iter().map(String::as_str).collect();
+        match mutation {
+            Mutation::Stage => {
+                for path in paths {
+                    repo.stage_bytes(path, working_file(root, path)?)?;
+                }
             }
+            Mutation::Unstage => repo.unstage_all(&paths)?,
+            Mutation::Discard => repo.discard(&repo.seen(&paths)?)?,
         }
         Ok(StatusCode::NO_CONTENT)
     })

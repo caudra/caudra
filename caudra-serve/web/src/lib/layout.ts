@@ -2,6 +2,7 @@ import type { ArtifactChoice } from "@/media/artifacts"
 import type { TokenStorage } from "@/store/shell"
 import { mediaHashSchema } from "@/media/schema"
 import { parseGraphLink, type GraphAddress } from "@/graph/link"
+import { presentSearchOf, type PresentSearch } from "#web/media/present/link"
 
 export const PANEL_IDS = ["files", "changes", "preview", "tasks", "docs"] as const
 export type PanelId = (typeof PANEL_IDS)[number]
@@ -22,7 +23,7 @@ export const CLEARED_SEARCH_LINK: Record<keyof SearchLink, undefined> = {
   word: undefined,
   ignored: undefined,
 }
-export interface PanelSearch extends SearchLink, ArtifactChoice {
+export interface PanelSearch extends SearchLink, ArtifactChoice, PresentSearch {
   panel?: PanelSelection
   /** A file to open in a tab, with an optional `:line`. */
   file?: string
@@ -67,6 +68,7 @@ export function panelSearch(search: Record<string, unknown>): PanelSearch {
     if (value) result[key] = value
   }
   if (result.diff !== undefined && isFlag(search.staged)) result.staged = true
+  if (result.file !== undefined) Object.assign(result, presentSearchOf(search))
   const graph = parseGraphLink(search.graph)
   if (graph) result.graph = graph
   const query = linkText(search.search)

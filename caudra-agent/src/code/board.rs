@@ -281,6 +281,10 @@ impl HostModule for BoardModule {
 /// The key of the board `root` shows, as commit origins are keyed: the
 /// canonical git common directory of the repository `root` is in, shared by
 /// all its worktrees, else `root` itself, canonical, outside any repository.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "a metadata helper: reads only the repository's paths"
+)]
 pub fn repository_key(root: &Path) -> io::Result<PathBuf> {
     match workcell_git::discover(root) {
         Ok(repository) => repository.common_dir().canonicalize(),

@@ -124,7 +124,7 @@ use windows_sys::Win32::Networking::WinSock::{SO_EXCLUSIVEADDRUSE, SOL_SOCKET, s
 
 use acp_socket::{SocketLimits, Sockets};
 #[cfg(feature = "web-ui")]
-use assets::web_ui_build;
+use assets::{print_assets, web_ui_build};
 use auth::{Auth, Hosts, Principal, Secret};
 use connect::Connect;
 use console::print_warning;
@@ -147,7 +147,7 @@ use manage::mcp::McpSignIns;
 use manage::settings;
 use node::{LocalNode, Node, NodeState, Nodes, SELF_FRAME_PREFIX};
 #[cfg(not(feature = "web-ui"))]
-use placeholder::web_ui_build;
+use placeholder::{print_assets, web_ui_build};
 use projects::{Changing, WORKTREE_LIFETIME};
 use push::{Live, LiveNotifier, Notifier, Timing};
 use route::{DirectVia, RoutePath};
@@ -185,7 +185,8 @@ pub use link::{
     ProcessLinkStatus, SHELL_HISTORY_LINE, accept_collection, change_limits, change_mail_token,
     collection_lines, create_mail_subscription, create_mail_token, grant_node, hub_lines,
     hub_reach, hub_status, invite_node, leave_collection, limit_lines, mail_command,
-    mail_subscriptions, mail_tokens, manage_hub, node_lines, pair_hub, pause_mail, remove_hub,
+    mail_subscriptions, mail_tokens, manage_hub, node_lines, own_node_id, pair_hub,
+    pair_unless_paired, pause_mail, remove_hub,
     remove_mail_subscription, remove_node, reset_key, reset_key_preview, revoke_mail_token,
     revoke_node, services_in_force, share_collection,
 };
@@ -836,6 +837,10 @@ impl Server {
             limits: None,
             model_tests: Arc::default(),
             mcp_sign_ins: McpSignIns::default(),
+            hub_lending: links
+                .as_ref()
+                .ok()
+                .map(|links| Arc::clone(links.hub_accounts())),
         }));
         if let Ok(links) = &links {
             let sessions = HostedSessions::new(Arc::clone(&acp), status, state_dir.clone());

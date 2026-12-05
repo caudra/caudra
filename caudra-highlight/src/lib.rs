@@ -458,6 +458,9 @@ mod tests {
 
     #[test_case(TYPST_TOKEN => TYPST_NAME; "typst_name")]
     #[test_case("typ" => TYPST_NAME; "typst_extension")]
+    #[test_case("make" => "Makefile"; "make_alias")]
+    #[test_case("makefile" => "Makefile"; "makefile_name")]
+    #[test_case("mk" => "Makefile"; "makefile_extension")]
     fn syntax_for_token_resolves(token: &str) -> String {
         warmup();
         syntax_for_token(token).name.to_string()
@@ -536,6 +539,9 @@ mod tests {
     #[test_case("script.rhai" => "Rhai"; "rhai_extension")]
     #[test_case("missing/directory/script.rhai" => "Rhai"; "rhai_without_local_file")]
     #[test_case("Makefile" => "Makefile"; "makefile_no_ext")]
+    #[test_case("build/GNUmakefile" => "Makefile"; "gnu_makefile")]
+    #[test_case("build/rules.mk" => "Makefile"; "makefile_mk")]
+    #[test_case("build/rules.mak" => "Makefile"; "makefile_mak")]
     #[test_case("Cargo.toml" => "TOML"; "toml_extension")]
     #[test_case(TLA_PATH => TLA_NAME; "tla_extension")]
     #[test_case("specs/Counter.cfg" => INI_NAME; "cfg_stays_ini")]
@@ -729,6 +735,12 @@ mod tests {
     #[test_case(r###"let s = ##"raw "# text"##;"###, "text", "string.quoted.double.raw"; "raw_string")]
     fn rhai_token_has_scope(code: &str, token: &str, scope: &str) {
         assert_token_scope(RHAI_TOKEN, code, token, scope);
+    }
+
+    #[test_case("echo", "source.shell"; "recipe_shell")]
+    #[test_case("CC", "variable"; "make_variable")]
+    fn makefile_token_has_scope(token: &str, scope: &str) {
+        assert_token_scope("makefile", "build:\n\techo $(CC)\n", token, scope);
     }
 
     fn assert_token_scope(lang: &str, code: &str, token: &str, scope: &str) {

@@ -98,6 +98,11 @@ so you can raise one target without raising the rest:
 RUST_LOG=caudra::provider=debug caudra
 ```
 
+`RUST_LOG` cannot lower these HTTP targets below `info`: `hyper`,
+`hyper_util`, `reqwest`, `h2`, `h3`, `h3_quinn`, `quinn`, `quinn_proto`, and
+`rustls`. Their `debug` and `trace` lines name the addresses they dial, which
+can include an MCP server address the hub hides.
+
 `RUST_LOG` never affects telemetry export, which has its own filter. See
 [Telemetry](/docs/telemetry/).
 

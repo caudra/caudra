@@ -1756,6 +1756,11 @@ version = 11
 # Type: boolean.
 # typst = true
 
+# Offer the builtin slide-decks skill: slide decks as Excalidraw drawings, with
+# layouts, speaker notes, steps, checks and exports.
+# Type: boolean.
+# slide_decks = true
+
 # Offer the bundled pstack: its skills as the `pstack` skill, the `/pstack:`
 # commands, the `pstack-poteto-agent` and `pstack-comment-sicko` task profiles,
 # and its scripts as `pstack` calls in `code`.
@@ -2014,7 +2019,7 @@ version = 2
 #
 # Full reference: https://caudra.ai/docs/providers/#providers-toml
 
-version = 2
+version = 3
 
 # [my-provider]
 # Each top-level table is one provider, named by its slug. A new slug, such as
@@ -2289,6 +2294,12 @@ version = 2
 # it.
 # Type: bool.
 # fallback = false
+
+# Keep this account out of this machine's own sessions. Caudra still stores it,
+# keeps its sign-in fresh, reads its quota, and lends it to the nodes a hub
+# assigns it to. It cannot be pinned.
+# Type: bool.
+# lend_only = false
 
 # [aperture.overrides.llmserver]
 # Aperture routes the models of upstream providers as

@@ -5,7 +5,8 @@ import { AppError } from "#web/components/app-error"
 import { FleetLayout } from "#web/fleet/layout"
 import { ConnectPage, DevicesPage, IntegrationsPage, PushPage } from "#web/fleet/hub-pages"
 import { HubAccountsPage } from "#web/hub-accounts/accounts-page"
-import { NodeAccountsPage, NodeModelsPage, NodeOverviewPage, NodePage, NodeSettingsPage, NodesPage } from "#web/fleet/node-pages"
+import { HubMcpPage } from "#web/mcp-servers/hub-page"
+import { NodeAccountsPage, NodeMcpPage, NodeModelsPage, NodeOverviewPage, NodePage, NodeSettingsPage, NodesPage } from "#web/fleet/node-pages"
 import { NODE_SECTIONS, type NodeSection } from "@/nodes/fleet"
 import { panelSearch, readLayout, saveLayout, type PanelSearch, type PanelSelection } from "#web/lib/layout"
 import { randomId } from "@/lib/random-id"
@@ -35,9 +36,11 @@ const nodeIndexRoute = createRoute({
 const nodeOverviewRoute = createRoute({ getParentRoute: () => nodeRoute, path: "overview", component: NodeOverviewPage })
 const nodeAccountsRoute = createRoute({ getParentRoute: () => nodeRoute, path: "accounts", component: NodeAccountsPage })
 const nodeModelsRoute = createRoute({ getParentRoute: () => nodeRoute, path: "models", component: NodeModelsPage })
+const nodeMcpRoute = createRoute({ getParentRoute: () => nodeRoute, path: "mcp", component: NodeMcpPage })
 const nodeSettingsRoute = createRoute({ getParentRoute: () => nodeRoute, path: "settings", component: NodeSettingsPage })
 const nodeSettingsSectionRoute = createRoute({ getParentRoute: () => nodeRoute, path: "settings/$section", component: NodeSettingsPage })
 const hubAccountsRoute = createRoute({ getParentRoute: () => fleetRoute, path: "/hub/accounts", component: HubAccountsPage })
+const hubMcpRoute = createRoute({ getParentRoute: () => fleetRoute, path: "/hub/mcp", component: HubMcpPage })
 const devicesRoute = createRoute({ getParentRoute: () => fleetRoute, path: "/hub/devices", component: DevicesPage })
 const integrationsRoute = createRoute({ getParentRoute: () => fleetRoute, path: "/hub/integrations", component: IntegrationsPage })
 const connectRoute = createRoute({ getParentRoute: () => fleetRoute, path: "/hub/connect", component: ConnectPage })
@@ -46,8 +49,9 @@ const routeTree = rootRoute.addChildren([
   workspaceRoute.addChildren([homeRoute, sessionRoute, newSessionRoute]),
   fleetRoute.addChildren([
     nodesRoute,
-    nodeRoute.addChildren([nodeIndexRoute, nodeOverviewRoute, nodeAccountsRoute, nodeModelsRoute, nodeSettingsRoute, nodeSettingsSectionRoute]),
+    nodeRoute.addChildren([nodeIndexRoute, nodeOverviewRoute, nodeAccountsRoute, nodeModelsRoute, nodeMcpRoute, nodeSettingsRoute, nodeSettingsSectionRoute]),
     hubAccountsRoute,
+    hubMcpRoute,
     devicesRoute,
     integrationsRoute,
     connectRoute,
@@ -247,6 +251,29 @@ export function usePanel() {
 export function useShowPanel() {
   const router = useRouter({ warn: false }) as AppRouter | undefined
   return (panel: PanelSelection, details: Omit<PanelSearch, "panel"> = {}) => { if (router) showPanel(router, panel, details) }
+}
+
+/** The page's place in its history, which going back or forward changes, as each push writes the
+ * next, and a replace keeps. A subscriber to the history instead would stop a router outside
+ * `RouterProvider`, as in tests, from loading what it navigates to. */
+export function useHistoryEntry(): number {
+  return useRouterState({ select: (state) => state.location.state.__TSR_index })
+}
+
+/** Changes `details` in the workspace's address in place, from a component that may render outside
+ * the router, as in its own tests, where it changes nothing. A fleet page keeps its address. */
+export function useReplaceSearch(): (details: Omit<PanelSearch, "panel">) => void {
+  const router = useRouter({ warn: false }) as AppRouter | undefined
+  return (details) => {
+    if (router && !onFleetPage(router, router.latestLocation.pathname)) void router.navigate({ to: ".", search: (previous) => ({ ...previous, ...details }), replace: true })
+  }
+}
+
+/** The workspace's address with `details` changed, for another window to open, or null from a
+ * component rendered outside the router. */
+export function useSearchHref(): (details: Omit<PanelSearch, "panel">) => string | null {
+  const router = useRouter({ warn: false }) as AppRouter | undefined
+  return (details) => (router ? router.history.createHref(router.buildLocation({ to: ".", search: (previous) => ({ ...previous, ...details }) }).href) : null)
 }
 
 /** Shows `panel` for the address the router is at when called, so a

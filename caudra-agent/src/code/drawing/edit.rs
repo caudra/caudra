@@ -17,13 +17,14 @@ use super::element::{
 use super::index::sync_invalid_indices;
 use super::measure::{Metrics, metrics};
 use super::scene::Scene;
-use super::skeleton::{self, CONTAINERS, Unbound, bounded_text, numbers, points_of};
+use super::skeleton::{self, CONTAINERS, Placed, Unbound, bounded_text, numbers, points_of};
+use super::slides::{SETTINGS, apply_settings};
 use super::text::{self, LABEL_POSITION, Placement};
-use super::{DrawingError, MAX_ELEMENTS, MAX_SKELETONS, linear};
+use super::{DrawingError, MAX_ELEMENTS, MAX_SKELETONS, deck, linear};
 
-const CAMERA_UPDATE: &str = "cameraUpdate";
-const DELETE: &str = "delete";
-const RESTORE_CHECKPOINT: &str = "restoreCheckpoint";
+pub(super) const CAMERA_UPDATE: &str = "cameraUpdate";
+pub(super) const DELETE: &str = "delete";
+pub(super) const RESTORE_CHECKPOINT: &str = "restoreCheckpoint";
 const NO_CHECKPOINTS: &str = "drawings keep no checkpoints; add, update or delete elements instead";
 const NO_DELETE_IDS: &str =
     "a delete entry needs ids: a list, or one string of comma-separated ids";
@@ -32,6 +33,7 @@ const ID_SEPARATOR: char = ',';
 const LABEL: &str = "label";
 const TEXT_FIELD: &str = "text";
 const POINTS: &str = "points";
+const CUSTOM_DATA: &str = "customData";
 /// Fields the drawing keeps itself: identity, order, history and the links between elements.
 const KEPT: [&str; 17] = [
     "id",
@@ -155,32 +157,38 @@ impl Scene {
     /// gives the view to show, and a `delete` entry's `ids` are deleted before anything is added.
     pub fn add(&mut self, skeletons: &[Value]) -> Result<Change, DrawingError> {
         self.writable()?;
-        if skeletons.len() > MAX_SKELETONS {
-            return Err(DrawingError::TooManySkeletons {
-                count: skeletons.len(),
-            });
+        let count = skeletons
+            .iter()
+            .map(|skeleton| skeleton.as_object().map_or(1, deck::count))
+            .sum();
+        if count > MAX_SKELETONS {
+            return Err(DrawingError::TooManySkeletons { count });
         }
         let metrics = metrics()?;
         let mut camera = None;
         let mut doomed = Vec::new();
-        let mut ignored = Vec::new();
         let mut adding = Vec::with_capacity(skeletons.len());
         for (index, skeleton) in skeletons.iter().enumerate() {
-            let skeleton = skeleton.as_object().ok_or_else(|| {
-                DrawingError::Skeleton(format!("element {index} is not an object"))
-            })?;
+            let path = format!("elements[{index}]");
+            let skeleton = skeleton
+                .as_object()
+                .ok_or_else(|| DrawingError::Skeleton(format!("{path} is not an object")))?;
             match skeleton.get("type").and_then(Value::as_str) {
                 Some(CAMERA_UPDATE) => camera = Some(Camera::of(skeleton)?),
                 Some(DELETE) => doomed.extend(listed_ids(skeleton)?),
                 Some(RESTORE_CHECKPOINT) => {
                     return Err(DrawingError::Unsupported(NO_CHECKPOINTS.to_owned()));
                 }
-                _ => adding.push(skeleton::unaliased(index, skeleton, &mut ignored)?),
+                _ => adding.push(Placed::new(path, Cow::Borrowed(skeleton))),
             }
         }
-        let adding: Vec<&Map<String, Value>> = adding.iter().map(Cow::as_ref).collect();
         let mut elements = self.elements.clone();
         remove(&mut elements, &doomed)?;
+        let mut ignored = Vec::new();
+        let adding = deck::unfold(&elements, adding)?
+            .into_iter()
+            .map(|placed| skeleton::unaliased(placed, &mut ignored))
+            .collect::<Result<Vec<_>, _>>()?;
         let unbound = skeleton::expand(&mut elements, metrics, &adding)?;
         let change = self.commit(elements, camera)?;
         Ok(Change {
@@ -229,9 +237,11 @@ impl Scene {
                         element.set(TEXT_FIELD, value.clone());
                         element.set("originalText", value.clone());
                     }
+                    key if key == CUSTOM_DATA || SETTINGS.contains(&key) => {}
                     _ => element.set(key, value.clone()),
                 }
             }
+            apply_settings(element.as_map_mut(), props).map_err(DrawingError::Props)?;
         }
         if SIZE.iter().any(|key| props.contains_key(*key)) {
             text::fit_label(&mut elements, metrics, id)?;
@@ -552,6 +562,10 @@ mod tests {
     use test_case::test_case;
 
     use super::super::MAX_TEXT_BYTES;
+    use super::super::slides::{
+        BAD_CUSTOM_DATA, BAD_HIDDEN, BAD_SLIDE_DATA, BAD_STEP, NOT_A_FRAME, STEP_ON_A_FRAME,
+        STEP_ON_A_LABEL,
+    };
     use super::*;
 
     const GOLDEN: &str = include_str!("testdata/golden.json");
@@ -1024,6 +1038,81 @@ mod tests {
             { "type": "ellipse", "id": "c", "x": 900 },
         ]));
         assert_eq!(ordered_ids(&scene), ["a", "b", "f", "c"]);
+    }
+
+    #[test]
+    fn a_frame_given_its_size_keeps_its_box_around_its_children() {
+        let scene = drawing(json!([
+            { "type": "frame", "id": "f", "x": 0, "y": 0, "width": 500, "height": 300, "children": ["a"] },
+            { "type": "rectangle", "id": "a", "x": 100, "y": 100 },
+        ]));
+        let frame = element(&scene, "f");
+        assert_eq!(
+            [frame.x(), frame.y(), frame.width(), frame.height()],
+            [0.0, 0.0, 500.0, 300.0]
+        );
+    }
+
+    #[test]
+    fn slide_settings_are_updated_in_custom_data_and_removed_with_null() {
+        let mut scene = drawing(json!([
+            { "type": "frame", "id": "f", "x": 0, "y": 0, "width": 160, "height": 90, "children": [], "customData": { "owner": "me" } },
+            { "type": "rectangle", "id": "r", "x": 10, "y": 10, "step": 1 },
+        ]));
+        scene
+            .update(
+                "f",
+                &props(json!({ "notes": "Say hi", "transition": "fade" })),
+            )
+            .expect("the frame takes notes");
+        scene
+            .update("r", &props(json!({ "step": null })))
+            .expect("the step is removed");
+        assert_eq!(
+            element(&scene, "f").get(CUSTOM_DATA),
+            Some(&json!({ "owner": "me", "slide": { "notes": "Say hi", "transition": "fade" } }))
+        );
+        assert_eq!(element(&scene, "r").get(CUSTOM_DATA), None);
+    }
+
+    #[test_case(json!({ "customData": { "owner": "me" }, "step": 2 }); "custom_data_first")]
+    #[test_case(json!({ "step": 2, "customData": { "owner": "me" } }); "settings_first")]
+    fn settings_land_in_the_custom_data_given_beside_them(given: Value) {
+        let mut scene = drawing(json!([{ "type": "rectangle", "id": "r" }]));
+        scene
+            .update("r", &props(given))
+            .expect("the settings are set");
+        assert_eq!(
+            element(&scene, "r").get(CUSTOM_DATA),
+            Some(&json!({ "owner": "me", "slide": { "step": 2 } }))
+        );
+    }
+
+    #[test_case("r", json!({ "notes": "Hi" }) => format!("notes {NOT_A_FRAME}"); "notes_on_a_shape")]
+    #[test_case("f", json!({ "hidden": "yes" }) => BAD_HIDDEN.to_owned(); "hidden_not_a_flag")]
+    #[test_case("r", json!({ "step": 0 }) => BAD_STEP.to_owned(); "step_zero")]
+    #[test_case("f", json!({ "step": 1 }) => STEP_ON_A_FRAME.to_owned(); "step_on_a_frame")]
+    #[test_case("l", json!({ "step": 1 }) => STEP_ON_A_LABEL.to_owned(); "step_on_a_label")]
+    #[test_case("s", json!({ "step": 1 }) => BAD_SLIDE_DATA.to_owned(); "slide_data_not_an_object")]
+    #[test_case("r", json!({ "customData": { "slide": 3 } }) => BAD_SLIDE_DATA.to_owned(); "given_slide_data_not_an_object")]
+    #[test_case("r", json!({ "step": 1, "customData": "mine" }) => BAD_CUSTOM_DATA.to_owned(); "custom_data_not_an_object")]
+    fn wrong_slide_settings_are_refused(id: &str, given: Value) -> String {
+        let mut scene = drawing(json!([
+            { "type": "frame", "id": "f", "x": 0, "y": 0, "width": 160, "height": 90, "children": [] },
+            { "type": "rectangle", "id": "r", "label": { "text": "Hi" } },
+            { "type": "rectangle", "id": "s", "x": 500 },
+        ]));
+        scene
+            .elements
+            .get_mut("s")
+            .expect("s is there")
+            .set(CUSTOM_DATA, json!({ "slide": "x" }));
+        let label = element(&scene, "r").bound_text_id().expect("r has a label");
+        let id = if id == "l" { label.as_str() } else { id };
+        match scene.update(id, &props(given)).map(|_| ()) {
+            Err(DrawingError::Props(problem)) => problem,
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]

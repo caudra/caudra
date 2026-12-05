@@ -24,7 +24,7 @@ use serde_json::{Value, json};
 
 use super::{KIND_FIELD, Linked, Rig, TestNode, eventually};
 use crate::link::hub_accounts::{LEASE_NOT_ASSIGNED, LEASE_NOT_MANAGING, Lending, lend, lent_to};
-use crate::link::hub_endpoints::ENV_KEY_KIND;
+use crate::link::hub_endpoints::KEY_UNSET_KIND;
 use crate::link::hub_leases::own_endpoint_names;
 use crate::link::hub_providers::REFERENCE_KIND;
 use crate::link::lending_changes;
@@ -47,7 +47,7 @@ const CANARY: &str = "sk-canary-endpoint-path";
 const QUERY_CANARY: &str = "sk-canary-endpoint-query";
 const KEY_ENV: &str = "CAUDRA_TEST_ENDPOINT_KEY";
 const ENV_CANARY: &str = "sk-canary-endpoint-env";
-const UNLENDABLE: [(&str, &str, &str); 3] = [
+const UNLENDABLE: [(&str, &str, &str); 2] = [
     (
         "refgw",
         "https://gw.example.com/{env:CAUDRA_TEST_ENDPOINT_CANARY}/v1",
@@ -58,8 +58,12 @@ const UNLENDABLE: [(&str, &str, &str); 3] = [
         "https://gw.example.com/v1?key=sk-canary-endpoint-query",
         REFUSED_BASE_URL,
     ),
-    ("envkey", "https://env.example.com/v1", ENV_KEY_KIND),
 ];
+const ENV_KEYED: &str = "envkey";
+const UNSET_KEYED: &str = "unsetkey";
+const UNSET_KEY_ENV: &str = "CAUDRA_TEST_ENDPOINT_KEY_UNSET";
+const ENV_KEY_TEST: &str =
+    "link::tests::hub_endpoints::an_endpoint_key_from_a_hub_variable_is_lent_as_the_hub_reads_it";
 const ENDPOINTS_FIELD: &str = "endpoints";
 const REFUSED_FIELD: &str = "refused";
 const REVISION_FIELD: &str = "revision";
@@ -170,10 +174,9 @@ fn write_endpoints(rig: &Rig) {
     save_decision_credentials(&rig.hub.state_dir, KEYED, KEY).unwrap();
     let path = config_dir_path().unwrap().join(PROVIDERS_FILE);
     let mut written = fs::read_to_string(&path).unwrap();
-    for (name, base_url, kind) in UNLENDABLE {
+    for (name, base_url, _) in UNLENDABLE {
         let def = DecisionEndpointDef {
             base_url: base_url.to_owned(),
-            api_key_env: (kind == ENV_KEY_KIND).then(|| KEY_ENV.to_owned()),
             ..keyed.clone()
         };
         written.push_str(&format!("\n{}", def.to_table(name)));
@@ -359,6 +362,95 @@ fn a_hub_lends_its_model_endpoints_by_name_and_never_a_secret() {
             code: LEASE_NOT_MANAGING.to_owned()
         }
     );
+    println!("{OWN_CONFIG_DONE}");
+}
+
+/// An endpoint whose key comes from a variable of the hub is lent with what
+/// the variable holds on the hub when the node asks, and one whose variable
+/// is not set stays on the hub with `key_unset`, which assigning it answers
+/// too. The key reaches no answer, log line, or link message.
+#[test]
+fn an_endpoint_key_from_a_hub_variable_is_lent_as_the_hub_reads_it() {
+    if env::var_os(OWN_CONFIG_ENV).is_none() {
+        in_own_config(ENV_KEY_TEST, &[(KEY_ENV, ENV_CANARY)]);
+        return;
+    }
+    let logs = capture_logs();
+    let linked = Linked::start_with(TestNode::local(Arc::default()).with_store());
+    super::hub_accounts::manage(&linked.rig, &linked.node, &linked.open);
+    let mut file = ProvidersFile::load().unwrap();
+    for (name, variable) in [(ENV_KEYED, KEY_ENV), (UNSET_KEYED, UNSET_KEY_ENV)] {
+        let def = DecisionEndpointDef {
+            protocol: DecisionProtocol::OpenAI,
+            base_url: KEYED_URL.to_owned(),
+            model: Some(MODEL.to_owned()),
+            api_key_env: Some(variable.to_owned()),
+            allow_http: None,
+            images: None,
+        };
+        file.upsert_endpoint(name, &def).unwrap();
+    }
+    file.save().unwrap();
+    let links = Arc::clone(linked.rig.hub.server.links().unwrap());
+
+    let fleet = linked.rig.send(Method::GET, FLEET_PATH, None);
+    let before = read(&linked.rig, &linked.id);
+    let unset = put(
+        &linked.rig,
+        &linked.id,
+        &etag(&before),
+        json!([{ "class": "decisions", "name": UNSET_KEYED }]),
+    );
+    let given = put(
+        &linked.rig,
+        &linked.id,
+        &etag(&before),
+        json!([{ "class": "decisions", "name": ENV_KEYED }]),
+    );
+    let Ok(lending) = lent_to(&links, &linked.id) else {
+        panic!("the hub could not say what it lends");
+    };
+    let leased = lend(
+        &links,
+        &linked.id,
+        ModelClass::Decisions.as_str(),
+        ENV_KEYED,
+        None,
+        Some(&definition_of(&lending, ENV_KEYED)),
+    );
+
+    let page: Value = serde_json::from_str(&fleet.body).unwrap();
+    let lent_row = listed(&page, ENV_KEYED);
+    assert_eq!(lent_row["lendable"], true, "{lent_row}");
+    assert_eq!(lent_row["keyed"], true, "{lent_row}");
+    let unset_row = listed(&page, UNSET_KEYED);
+    assert_eq!(unset_row["unlendable"], KEY_UNSET_KIND, "{unset_row}");
+    assert_eq!(unset.status, StatusCode::UNPROCESSABLE_ENTITY);
+    let refusal: Value = serde_json::from_str(&unset.body).unwrap();
+    assert_eq!(refusal[KIND_FIELD], KEY_UNSET_KIND);
+    assert_eq!(given.status, StatusCode::OK, "{}", given.body);
+    assert!(
+        matches!(&leased, LeaseOutcome::Granted { grant: LeaseGrant::ApiKey { key, host: None }, .. } if key.expose() == ENV_CANARY),
+        "the variable's key was not lent"
+    );
+    let told = ControlMessage::HubAccounts {
+        tenure: lending.tenure.clone(),
+        accounts: lending.accounts,
+        providers: lending.providers,
+        endpoints: lending.endpoints,
+        mcp: lending.mcp,
+    }
+    .encode()
+    .unwrap();
+    for text in [
+        fleet.body,
+        unset.body,
+        given.body,
+        String::from_utf8_lossy(&told).into_owned(),
+        logs.text(),
+    ] {
+        assert!(!text.contains(ENV_CANARY), "{ENV_CANARY} in {text}");
+    }
     println!("{OWN_CONFIG_DONE}");
 }
 

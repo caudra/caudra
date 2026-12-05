@@ -7,6 +7,7 @@ use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use caudra_providers::accounts::hub::LentMcpAuth;
 use event_listener::Event;
 use futures_lite::future;
 use serde_json::Value;
@@ -25,23 +26,44 @@ struct Revoked {
 }
 
 /// The lend of one server: its definition and the tenure the hub lent it
-/// in, as `binding` names them, and whether the hub took it back.
+/// in, as `binding` names them, how it signs in, the hub's mark of a URL
+/// it hides, and whether the hub took it back.
 #[derive(Clone)]
 pub struct Revocation {
     binding: Arc<str>,
+    auth: LentMcpAuth,
+    url_mark: Option<Arc<str>>,
     state: Arc<Revoked>,
 }
 
 impl Revocation {
-    pub fn new(binding: &str) -> Self {
+    pub fn new(binding: &str, auth: LentMcpAuth, url_mark: Option<&str>) -> Self {
         Self {
             binding: Arc::from(binding),
+            auth,
+            url_mark: url_mark.map(Arc::from),
             state: Arc::default(),
         }
     }
 
     pub fn binding(&self) -> &str {
         &self.binding
+    }
+
+    pub fn auth(&self) -> LentMcpAuth {
+        self.auth
+    }
+
+    /// Whether the hub read the server's URL from a variable or a file, so
+    /// this process never shows or logs it.
+    pub fn hides_url(&self) -> bool {
+        self.url_mark.is_some()
+    }
+
+    /// The hub's mark of the URL it hides, which stands in for it wherever
+    /// this process would bind to it.
+    pub fn url_mark(&self) -> Option<&str> {
+        self.url_mark.as_deref()
     }
 
     /// Takes the lend back: every request through a transport it guards
@@ -70,7 +92,7 @@ impl Revocation {
 
     /// Runs `request` until it ends or the lend is taken back, whichever
     /// comes first, and refuses it when that already happened.
-    async fn guard<T>(
+    pub(super) async fn guard<T>(
         &self,
         server: &str,
         request: impl Future<Output = Result<T, McpError>>,

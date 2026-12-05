@@ -14,14 +14,15 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tracing::debug;
 
-use crate::fs::tree::GitMark;
+use crate::scm::engine::{Checked, Engine, MAX_NAMED_REFS, Pending};
 use crate::scm::repo::{
-    Commit, ID_LENGTH, Operation, RefTarget, Refs, Repo, ScmError, configured_globally,
-    split_remote_branch, valid_branch_name, valid_tag_name,
+    Commit, ID_LENGTH, NamedRefs, Operation, RefKind, Repo, ScmError, Upstream,
+    configured_globally, split_remote_branch, valid_branch_name, valid_tag_name,
 };
 
 /// How long one git command may run.
 pub const GIT_TIMEOUT: Duration = Duration::from_secs(120);
+const HEAD: &str = "HEAD";
 const MAX_MESSAGE: usize = 64 * 1024;
 const MIN_ID: usize = 4;
 const MAX_ID: usize = 64;
@@ -613,22 +614,15 @@ pub fn commit(
     {
         return Err(OpsError::MessageRequired);
     }
-    let changes = repo.status()?;
-    if changes
-        .iter()
-        .any(|change| change.mark == GitMark::Conflicted)
-    {
+    let pending = pending(repo)?;
+    if pending.conflicted {
         return Err(OpsError::Unresolved);
     }
     if request.amend {
-        if repo.head_commit()?.is_none() {
+        if repo.head_id()?.is_none() {
             return Err(OpsError::NothingToAmend);
         }
-    } else if !changes
-        .iter()
-        .any(|change| change.staged || (request.all && change.mark != GitMark::Untracked))
-        && !repo.merging()?
-    {
+    } else if !(pending.staged || (request.all && pending.tracked)) && !repo.merging()? {
         return Err(if request.all {
             OpsError::NothingTracked
         } else {
@@ -652,13 +646,17 @@ pub fn commit(
 
 /// Takes the last commit back, keeping its changes staged.
 pub fn undo_commit(repo: &Repo, runner: &dyn Runner) -> Result<Undone, OpsError> {
-    let commit = repo.head_commit()?.ok_or(OpsError::NothingToUndo)?;
+    if repo.head_id()?.is_none() {
+        return Err(OpsError::NothingToUndo);
+    }
+    let commit = Engine::current()
+        .commit(&Checked::worktree(repo)?, HEAD, &|| false)?
+        .commit;
     if commit.parents.is_empty() {
         return Err(OpsError::RootCommit);
     }
-    let pushed = repo
-        .upstream()?
-        .is_some_and(|upstream| upstream.tip.is_some() && upstream.ahead == 0);
+    let pushed =
+        upstream(repo)?.is_some_and(|upstream| upstream.tip.is_some() && upstream.ahead == 0);
     let output = git(repo, runner, &args(&["reset", "--soft", "HEAD~1"]))?;
     Ok(Undone {
         output,
@@ -784,7 +782,7 @@ pub fn publish(
     if pointed.as_ref().is_some_and(|url| !urls.contains(url)) {
         return Err(OpsError::RemoteTaken(request.remote));
     }
-    let empty = repo.head_commit()?.is_none();
+    let empty = repo.head_id()?.is_none();
     let mut failures = Vec::new();
     for url in urls {
         let verb = match &pointed {
@@ -877,7 +875,7 @@ pub fn pull(repo: &Repo, runner: &dyn Runner, request: PullRequest) -> Result<Gi
             "--ff-only"
         },
     ]);
-    if request.remote.is_some() || repo.upstream()?.is_none() {
+    if request.remote.is_some() || upstream(repo)?.is_none() {
         command.extend([remote_for(repo, request.remote.as_deref())?, branch]);
     }
     git(repo, runner, &command)
@@ -885,17 +883,18 @@ pub fn pull(repo: &Repo, runner: &dyn Runner, request: PullRequest) -> Result<Gi
 
 /// Switches to a branch. A remote branch switches to the local branch of its
 /// name, moved up to it first when the request asks, or to a new one
-/// tracking it.
+/// tracking it. Refuses a branch, or a local branch for a remote one, that git
+/// would read as an option, such as `-` for the branch checked out before.
 pub fn switch(
     repo: &Repo,
     runner: &dyn Runner,
     request: SwitchRequest,
 ) -> Result<GitOutput, OpsError> {
+    if !valid_branch_name(&request.branch) {
+        return Err(OpsError::InvalidBranch);
+    }
     if let Some(subject) = &request.refuse_dirty
-        && repo
-            .status()?
-            .iter()
-            .any(|change| change.mark != GitMark::Untracked)
+        && pending(repo)?.tracked
     {
         return Err(OpsError::Uncommitted(
             subject
@@ -905,15 +904,21 @@ pub fn switch(
                 .collect(),
         ));
     }
-    let refs = repo.refs()?;
-    let named = |targets: &[RefTarget]| targets.iter().any(|target| target.name == request.branch);
-    if named(&refs.branches) {
+    let tracking = tracking_name(repo, &request.branch)?;
+    let refs = refs(repo, [Some(&request.branch), tracking.as_deref()])?;
+    if refs.has(RefKind::Branch, &request.branch) {
         return git(repo, runner, &args(&["switch", &request.branch]));
     }
-    if !named(&refs.remotes) {
+    if !refs.has(RefKind::Remote, &request.branch) {
         return Err(OpsError::NoSuchBranch(request.branch));
     }
-    let Some(local) = local_branch_of(repo, &refs, &request.branch)? else {
+    if tracking
+        .as_deref()
+        .is_some_and(|local| !valid_branch_name(local))
+    {
+        return Err(OpsError::InvalidBranch);
+    }
+    let Some(local) = tracking.filter(|local| refs.has(RefKind::Branch, local)) else {
         return git(repo, runner, &args(&["switch", "--track", &request.branch]));
     };
     if !request.fast_forward {
@@ -941,15 +946,13 @@ pub fn switch(
     })
 }
 
-/// The local branch that `git switch --track` would create for the remote
-/// branch `remote`, when one of that name already exists.
-fn local_branch_of(repo: &Repo, refs: &Refs, remote: &str) -> Result<Option<String>, OpsError> {
+/// The local branch that `git switch --track` would create for `branch`,
+/// when it names a remote branch.
+fn tracking_name(repo: &Repo, branch: &str) -> Result<Option<String>, OpsError> {
     let remotes = repo.remote_names()?;
     Ok(
-        split_remote_branch(remote, remotes.iter().map(String::as_str))
-            .map(|(_, branch)| branch)
-            .filter(|local| refs.branches.iter().any(|branch| branch.name == *local))
-            .map(str::to_owned),
+        split_remote_branch(branch, remotes.iter().map(String::as_str))
+            .map(|(_, local)| local.to_owned()),
     )
 }
 
@@ -963,12 +966,8 @@ pub fn branch(
     if !valid_branch_name(&request.name) {
         return Err(OpsError::InvalidBranch);
     }
-    let refs = repo.refs()?;
-    if refs
-        .branches
-        .iter()
-        .any(|branch| branch.name == request.name)
-    {
+    let refs = refs(repo, [Some(&request.name), request.from.as_deref()])?;
+    if refs.has(RefKind::Branch, &request.name) {
         return Err(OpsError::BranchExists(request.name));
     }
     let mut command = args(&["switch", "-c", &request.name]);
@@ -980,18 +979,14 @@ pub fn branch(
 
 /// The commit a branch, remote branch or tag named `from` points at, or the
 /// commit `from` is the id of.
-fn start_point(repo: &Repo, refs: &Refs, from: String) -> Result<String, OpsError> {
-    let named = [&refs.branches, &refs.remotes, &refs.tags]
-        .into_iter()
-        .flatten()
-        .find(|target| target.name == from);
-    if let Some(target) = named {
-        return Ok(target.target.clone());
+fn start_point(repo: &Repo, refs: &NamedRefs, from: String) -> Result<String, OpsError> {
+    if let Some(commit) = refs.commit(&from) {
+        return Ok(commit.to_owned());
     }
     if checked_id(&from).is_err() {
         return Err(ScmError::UnknownRef(from).into());
     }
-    Ok(repo.commit(&from)?.id)
+    Ok(commit_id(repo, &from)?)
 }
 
 /// Deletes a local branch other than the checked-out one, refusing one whose
@@ -1004,18 +999,16 @@ pub fn delete_branch(
     if !valid_branch_name(&request.name) {
         return Err(OpsError::InvalidBranch);
     }
-    let refs = repo.refs()?;
-    if !refs
-        .branches
-        .iter()
-        .any(|branch| branch.name == request.name)
-    {
+    let refs = refs(repo, [Some(&request.name), None])?;
+    if !refs.has(RefKind::Branch, &request.name) {
         return Err(OpsError::NoSuchBranch(request.name));
     }
     if refs.current.as_deref() == Some(&request.name) {
         return Err(OpsError::CurrentBranch);
     }
-    if !request.force && !repo.branch_merged(&request.name)? {
+    if !request.force
+        && !Engine::current().merged(&Checked::worktree(repo)?, &request.name, &|| false)?
+    {
         return Err(OpsError::Unmerged(request.name));
     }
     let flag = if request.force { "-D" } else { "-d" };
@@ -1028,12 +1021,7 @@ pub fn delete_remote_branch(
     runner: &dyn Runner,
     request: DeleteRemoteBranchRequest,
 ) -> Result<GitOutput, OpsError> {
-    if !repo
-        .refs()?
-        .remotes
-        .iter()
-        .any(|remote| remote.name == request.name)
-    {
+    if !refs(repo, [Some(&request.name), None])?.has(RefKind::Remote, &request.name) {
         return Err(OpsError::NoSuchBranch(request.name));
     }
     let remotes = repo.remote_names()?;
@@ -1071,7 +1059,7 @@ pub fn delete_tag(
     if !valid_tag_name(&request.name) {
         return Err(OpsError::InvalidTag);
     }
-    if !repo.refs()?.tags.iter().any(|tag| tag.name == request.name) {
+    if !refs(repo, [Some(&request.name), None])?.has(RefKind::Tag, &request.name) {
         return Err(OpsError::NoSuchTag(request.name));
     }
     git(repo, runner, &args(&["tag", "-d", &request.name]))
@@ -1083,7 +1071,7 @@ pub fn checkout_detached(
     request: RevisionRequest,
 ) -> Result<GitOutput, OpsError> {
     checked_id(&request.id)?;
-    let id = repo.commit(&request.id)?.id;
+    let id = commit_id(repo, &request.id)?;
     git(repo, runner, &args(&["switch", "--detach", &id]))
 }
 
@@ -1094,10 +1082,10 @@ pub fn tag(repo: &Repo, runner: &dyn Runner, request: TagRequest) -> Result<GitO
     }
     checked_id(&request.id)?;
     let message = checked_message(request.message, OpsError::TagMessageTooLong)?;
-    if repo.refs()?.tags.iter().any(|tag| tag.name == request.name) {
+    if refs(repo, [Some(&request.name), None])?.has(RefKind::Tag, &request.name) {
         return Err(OpsError::TagExists(request.name));
     }
-    let target = repo.commit(&request.id)?.id;
+    let target = commit_id(repo, &request.id)?;
     let mut command = args(&["tag"]);
     if let Some(message) = message {
         command.extend(["-m".to_owned(), message]);
@@ -1112,7 +1100,7 @@ pub fn cherry_pick(
     request: RevisionRequest,
 ) -> Result<GitOutput, OpsError> {
     checked_id(&request.id)?;
-    let id = repo.commit(&request.id)?.id;
+    let id = commit_id(repo, &request.id)?;
     git(repo, runner, &args(&["cherry-pick", &id]))
 }
 
@@ -1131,7 +1119,7 @@ pub fn merge(
         return Err(OpsError::InProgress(operation));
     }
     let current = current_branch(repo)?;
-    let head = repo.head_commit()?.map(|head| head.id);
+    let head = repo.head_id()?;
     if head
         .as_ref()
         .is_some_and(|head| head.len() != request.expected_head.len())
@@ -1143,7 +1131,7 @@ pub fn merge(
     {
         return Err(OpsError::StaleHead);
     }
-    let revision = repo.commit(&request.revision)?.id;
+    let revision = commit_id(repo, &request.revision)?;
     let merged = name.unwrap_or_else(|| revision[..ID_LENGTH].to_owned());
     let mut command = args(&["merge", "--no-edit"]);
     command.extend(request.strategy.flag().map(str::to_owned));
@@ -1174,10 +1162,34 @@ fn merge_name(name: Option<String>) -> Result<Option<String>, OpsError> {
 }
 
 fn conflicted(repo: &Repo) -> Result<bool, OpsError> {
-    Ok(repo
-        .status()?
-        .iter()
-        .any(|change| change.mark == GitMark::Conflicted))
+    Ok(pending(repo)?.conflicted)
+}
+
+/// What the whole status of `repo` holds, read in the git engine.
+fn pending(repo: &Repo) -> Result<Pending, ScmError> {
+    Engine::current().pending(&Checked::worktree(repo)?, &|| false)
+}
+
+/// The branches, remote branches and tags of `repo` named one of `names`, read in the git
+/// engine.
+fn refs(repo: &Repo, names: [Option<&str>; MAX_NAMED_REFS]) -> Result<NamedRefs, ScmError> {
+    Engine::current().refs_named(
+        &Checked::worktree(repo)?,
+        names,
+        repo.object_hash()?,
+        &|| false,
+    )
+}
+
+/// The branch the checked-out branch of `repo` tracks, read in the git engine.
+pub fn upstream(repo: &Repo) -> Result<Option<Upstream>, ScmError> {
+    Engine::current().upstream(&Checked::worktree(repo)?, &|| false)
+}
+
+/// The full id of the commit `id` names, read in the git engine.
+fn commit_id(repo: &Repo, id: &str) -> Result<String, ScmError> {
+    let [resolved] = Engine::current().resolve(&Checked::worktree(repo)?, [id], &|| false)?;
+    Ok(resolved.id)
 }
 
 /// Aborts the merge, cherry-pick, revert or rebase under way, which puts
@@ -1254,6 +1266,7 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
+    use crate::scm::engine::MAX_STATUS_CHANGES;
 
     const FILE: &str = "tracked.txt";
     const FIRST: &str = "first";
@@ -1268,6 +1281,9 @@ mod tests {
     const BRANCH: &str = "topic";
     const TAG: &str = "v1";
     const REMOTE_BRANCH: &str = "origin/topic";
+    /// A branch git takes for the branch checked out before.
+    const OPTION_BRANCH: &str = "-";
+    const REMOTE_OPTION_BRANCH: &str = "origin/-";
     const MAIN: &str = "main";
     const MERGED: &str = "merged";
     const ORIGIN_MAIN: &str = "origin/main";
@@ -1519,6 +1535,67 @@ mod tests {
         assert!(runner.ran.borrow().is_empty(), "{RAN_GIT}");
     }
 
+    /// `git switch -` goes back to the branch checked out before, whatever branch `-` names.
+    #[test_case(OPTION_BRANCH ; "a_local_branch")]
+    #[test_case(REMOTE_OPTION_BRANCH ; "a_remote_branch_whose_local_branch_reads_as_one")]
+    fn a_switch_to_a_branch_git_reads_as_an_option_never_runs_git(branch: &str) {
+        let (tmp, repo) = repository();
+        let head = run_git(tmp.path(), &["rev-parse", "HEAD"]);
+        run_git(tmp.path(), &["remote", "add", ORIGIN, REMOTE_URL]);
+        for name in [
+            format!("{BRANCH_REFS}{OPTION_BRANCH}"),
+            format!("{REMOTE_REFS}{REMOTE_OPTION_BRANCH}"),
+        ] {
+            run_git(tmp.path(), &["update-ref", &name, &head]);
+        }
+        let runner = Recording::default();
+        let request = SwitchRequest {
+            branch: branch.to_owned(),
+            refuse_dirty: None,
+            fast_forward: false,
+        };
+
+        let refused = switch(&repo, &runner, request);
+
+        assert!(
+            matches!(refused, Err(OpsError::InvalidBranch)),
+            "{refused:?}"
+        );
+        assert!(runner.ran.borrow().is_empty(), "{RAN_GIT}");
+    }
+
+    /// A tag at a blob is a tag of that name, though it names no commit to start a branch at.
+    #[test]
+    fn a_tag_at_a_blob_is_there_to_delete_but_no_start_point() {
+        let (tmp, repo) = repository();
+        let blob = run_git(tmp.path(), &["hash-object", "-w", FILE]);
+        run_git(tmp.path(), &["tag", TAG, &blob]);
+        let runner = Recording::default();
+        let tagging = TagRequest {
+            name: TAG.to_owned(),
+            id: ZEROS.to_owned(),
+            message: None,
+        };
+
+        let retagged = tag(&repo, &runner, tagging);
+        let branched = branch(&repo, &runner, branch_from(TAG));
+
+        assert!(
+            matches!(&retagged, Err(OpsError::TagExists(name)) if name == TAG),
+            "{retagged:?}"
+        );
+        assert!(
+            matches!(&branched, Err(OpsError::Scm(ScmError::UnknownRef(name))) if name == TAG),
+            "{branched:?}"
+        );
+        assert!(runner.ran.borrow().is_empty(), "{RAN_GIT}");
+        let deleting = DeleteTagRequest {
+            name: TAG.to_owned(),
+        };
+        delete_tag(&repo, &runner, deleting).unwrap();
+        assert_eq!(run_git(tmp.path(), &["tag", "--list"]), "");
+    }
+
     #[test_case(&[], None, Err(Refusal::Conflict) ; "no_remote")]
     #[test_case(&[FORK], None, Ok(FORK) ; "the_only_one")]
     #[test_case(&[FORK, ORIGIN], None, Ok(ORIGIN) ; "origin_among_several")]
@@ -1538,6 +1615,49 @@ mod tests {
         let chosen = remote_for(&repo, asked);
 
         assert_eq!(chosen.as_deref().map_err(OpsError::refusal), expected,);
+    }
+
+    #[test]
+    fn undoing_before_the_first_commit_finds_nothing_to_undo() {
+        let tmp = TempDir::new().unwrap();
+        run_git(tmp.path(), &["init", "-q", "-b", "main"]);
+        let repo = Repo::discover(tmp.path()).unwrap();
+        let git = Recording::default();
+
+        let undone = undo_commit(&repo, &git);
+
+        assert!(matches!(undone, Err(OpsError::NothingToUndo)));
+        assert!(git.ran.borrow().is_empty());
+    }
+
+    /// Untracked files past [`MAX_STATUS_CHANGES`], each listed before [`FILE`].
+    fn crowd(root: &Path) {
+        for index in 0..=MAX_STATUS_CHANGES {
+            fs::write(root.join(format!("a{index:05}")), FIRST).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_tracked_change_past_the_status_cap_is_committed() {
+        let (tmp, repo) = repository();
+        crowd(tmp.path());
+        fs::write(tmp.path().join(FILE), SECOND).unwrap();
+
+        commit(&repo, &Recording::default(), tracked(SECOND)).unwrap();
+
+        assert_eq!(run_git(tmp.path(), &["log", "-1", "--format=%s"]), SECOND);
+    }
+
+    #[test]
+    fn a_conflict_past_the_status_cap_refuses_a_commit() {
+        let (tmp, repo) = repository();
+        crowd(tmp.path());
+        repo.record_conflict(FILE, [Some(FIRST), Some(SECOND), Some(TAG)])
+            .unwrap();
+
+        let error = commit(&repo, &Recording::default(), tracked(SECOND)).unwrap_err();
+
+        assert!(matches!(error, OpsError::Unresolved), "{error}");
     }
 
     #[test]

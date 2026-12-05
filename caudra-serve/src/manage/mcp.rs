@@ -141,6 +141,8 @@ const TOO_LARGE_KIND: &str = "too_large";
 const INVALID_URL: &str = "Send an http or https address with a host, and without a user name, password, query or fragment. A secret the address must carry goes in a reference the node writes";
 const COMMAND_REQUIRED: &str =
     "Enter the command again. Only a server that runs one keeps its saved command";
+const URL_REQUIRED: &str =
+    "Enter the address again. Only a server with a url keeps its saved address";
 const REFERENCE_REFUSED: &str = "An {env:} or {file:} reference reads the node's environment or files, so only the node writes a new one. Enter the value itself, or edit mcp.toml on the node";
 const REFERENCE_REFUSED_KIND: &str = "reference_refused";
 const SECRET_REQUIRED_KIND: &str = "secret_required";
@@ -167,6 +169,8 @@ const FINISH_FAILED: &str = "The authorization server did not accept the sign-in
 const SIGN_IN_FAILED_KIND: &str = "sign_in_failed";
 const URL_HAS_CREDENTIALS: &str = "This server's address carries a user name, password or query, which a sign-in sends on to the authorization server. Sign in on the node with caudra mcp auth";
 const URL_HAS_CREDENTIALS_KIND: &str = "url_has_credentials";
+const URL_REFERENCE: &str = "This server's address reads an {env:} or {file:} reference, which a sign-in in the browser would show. Sign in on the node with caudra mcp auth";
+const URL_REFERENCE_KIND: &str = "url_reference";
 const BEGINNING: &str = "A sign-in to this server is beginning. Wait for it, then try again";
 const BEGINNING_KIND: &str = "sign_in_beginning";
 const SIGN_IN_BUSY: &str = "This server's sign-in is being renewed or saved. Try again";
@@ -223,7 +227,12 @@ struct LentListed {
 #[derive(Serialize)]
 struct LentServer {
     name: String,
-    url: String,
+    /// Absent while the hub hides it, as it reads it from a variable or a
+    /// file.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    url: Option<String>,
+    #[serde(skip_serializing_if = "is_false")]
+    url_hidden: bool,
     timeout: u64,
     live: Live,
 }
@@ -262,6 +271,10 @@ struct Listed {
     oauth: Option<OauthListed>,
     #[serde(skip_serializing_if = "Option::is_none")]
     sign_in: Option<SignInState>,
+    /// Whether the URL reads a reference. A sign-in from a browser would
+    /// show what it reads, so only the node's own `caudra mcp auth` signs in.
+    #[serde(skip_serializing_if = "is_false")]
+    url_reference: bool,
     live: Live,
 }
 
@@ -347,8 +360,8 @@ enum Trust {
 
 /// A server as a form sends it. Never printed: it may hold secrets. A value
 /// sent as `null` or blank keeps the one saved, only while the command or
-/// URL it goes to stays, and a command sent as `null` keeps the saved one.
-/// `enabled` and `timeout` left out keep what is saved.
+/// URL it goes to stays, and a command or URL sent as `null` keeps the saved
+/// one as written. `enabled` and `timeout` left out keep what is saved.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Draft {
@@ -360,8 +373,8 @@ struct Draft {
     command: Option<Option<Vec<String>>>,
     #[serde(default)]
     environment: BTreeMap<String, Option<String>>,
-    #[serde(default)]
-    url: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    url: Option<Option<String>>,
     #[serde(default)]
     headers: BTreeMap<String, Option<String>>,
     #[serde(default)]
@@ -461,6 +474,7 @@ enum Refusal {
     NoConfigDirectory,
     Invalid(String),
     CommandRequired,
+    UrlRequired,
     TooLarge,
     ReferenceRefused,
     SecretRequired {
@@ -473,6 +487,7 @@ enum Refusal {
     Reference,
     BeginFailed,
     UrlHasCredentials,
+    UrlReference,
     Beginning,
     TooMany,
     UnknownSignIn,
@@ -676,6 +691,15 @@ async fn tell(state: &NodeState, command: impl Fn() -> McpCommand) -> Reached {
     told
 }
 
+/// Has the running sessions read the global file again after a change,
+/// and a hub that lends from it tell each node what it may use now.
+async fn reread(state: &NodeState) -> Reached {
+    if let Some(lending) = &state.hub_lending {
+        lending.mcp_servers_changed();
+    }
+    tell(state, || McpCommand::Reread).await
+}
+
 async fn read(State(state): State<Arc<NodeState>>) -> Response {
     let path = match global_file(&state) {
         Ok(path) => path,
@@ -755,7 +779,8 @@ fn lent_listed(lent: LentMcp, live: &HashMap<String, Live>) -> Option<LentListed
             .into_iter()
             .map(|server| LentServer {
                 live: live.get(&server.name).cloned().unwrap_or_default(),
-                url: shown_url(&server.url),
+                url: server.url_mark.is_none().then(|| shown_url(&server.url)),
+                url_hidden: server.url_mark.is_some(),
                 timeout: server.timeout_ms,
                 name: server.name,
             })
@@ -801,6 +826,7 @@ fn listed(
         headers: Vec::new(),
         oauth: None,
         sign_in: None,
+        url_reference: false,
         live: live.get(name).cloned().unwrap_or_default(),
     };
     match &server.transport {
@@ -818,11 +844,12 @@ fn listed(
                 callback_path: oauth.callback_path.clone(),
                 callback_hostname: oauth.callback_hostname.clone(),
             });
-            listed.sign_in = Some(sign_in_state(
-                storage,
-                name,
-                expanded_url.unwrap_or(&http.url),
-            ));
+            listed.url_reference = holds_reference(&http.url);
+            let mut sign_in = sign_in_state(storage, name, expanded_url.unwrap_or(&http.url));
+            if listed.url_reference {
+                sign_in.issuer = None;
+            }
+            listed.sign_in = Some(sign_in);
         }
     }
     listed
@@ -1065,7 +1092,7 @@ async fn save(
         Ok((added, revision)) => {
             tracing::info!(server = %name, added, fields = %named.join(KEYS_SEPARATOR), "saved an MCP server for the hub");
             let revision = etag(&revision);
-            let told = tell(&state, || McpCommand::Reread).await;
+            let told = reread(&state).await;
             let status = if added {
                 StatusCode::CREATED
             } else {
@@ -1119,8 +1146,9 @@ impl Draft {
             command.len() > MAX_COMMAND_PARTS || command.iter().any(|part| long(part))
         }) || self
             .url
-            .as_ref()
-            .is_some_and(|url| url.len() > MAX_URL_BYTES)
+            .iter()
+            .flatten()
+            .any(|url| url.len() > MAX_URL_BYTES)
             || long_map(&self.environment)
             || long_map(&self.headers)
             || self.oauth.as_ref().is_some_and(|oauth| {
@@ -1194,12 +1222,17 @@ fn resolve(
             if !environment.is_empty() {
                 return Err(Refusal::Invalid(ENVIRONMENT_FOR_STDIO.to_owned()));
             }
-            let url = url.trim().to_owned();
-            let saved = existing.and_then(|server| match &server.transport {
-                RawTransport::Http(http) => Some(http).filter(|http| http.url == url),
+            let saved_http = existing.and_then(|server| match &server.transport {
+                RawTransport::Http(http) => Some(http),
                 RawTransport::Stdio(_) => None,
             });
-            match (holds_reference(&url), saved) {
+            let kept = url.is_none();
+            let url = match url {
+                Some(url) => url.trim().to_owned(),
+                None => saved_http.ok_or(Refusal::UrlRequired)?.url.clone(),
+            };
+            let saved = saved_http.filter(|http| http.url == url);
+            match (kept || holds_reference(&url), saved) {
                 (true, None) => return Err(Refusal::ReferenceRefused),
                 (true, Some(_)) => {
                     destination(&saved_url().ok_or(Refusal::Reference)?, allow_http, false)?;
@@ -1432,7 +1465,7 @@ async fn toggle(
         Ok(revision) => {
             tracing::info!(server = %name, enabled, "turned an MCP server on or off for the hub");
             let revision = etag(&revision);
-            let told = tell(&state, || McpCommand::Reread).await;
+            let told = reread(&state).await;
             with_etag(
                 &revision.clone(),
                 Json(Toggled {
@@ -1489,7 +1522,7 @@ async fn remove(
         Err(refusal) => return refusal.into(),
     };
     let told = if configured {
-        tell(&state, || McpCommand::Reread).await
+        reread(&state).await
     } else {
         Reached::default()
     };
@@ -1569,6 +1602,9 @@ fn sign_in_target(path: &Path, name: &str) -> Result<(String, Option<OauthClient
         .any(|header| header.eq_ignore_ascii_case(AUTHORIZATION_HEADER))
     {
         return Err(Refusal::StaticAuthorization);
+    }
+    if holds_reference(&http.url) {
+        return Err(Refusal::UrlReference);
     }
     let expanded = read_config(path, McpConfigSource::Global)
         .ok()
@@ -1825,6 +1861,11 @@ impl Refusal {
                 SECRET_REQUIRED_KIND,
                 COMMAND_REQUIRED,
             ),
+            Self::UrlRequired => fixed(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                SECRET_REQUIRED_KIND,
+                URL_REQUIRED,
+            ),
             Self::TooLarge => fixed(StatusCode::UNPROCESSABLE_ENTITY, TOO_LARGE_KIND, TOO_LARGE),
             Self::ReferenceRefused => fixed(
                 StatusCode::UNPROCESSABLE_ENTITY,
@@ -1855,6 +1896,11 @@ impl Refusal {
                 StatusCode::UNPROCESSABLE_ENTITY,
                 URL_HAS_CREDENTIALS_KIND,
                 URL_HAS_CREDENTIALS,
+            ),
+            Self::UrlReference => fixed(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                URL_REFERENCE_KIND,
+                URL_REFERENCE,
             ),
             Self::Beginning => fixed(StatusCode::CONFLICT, BEGINNING_KIND, BEGINNING),
             Self::TooMany => fixed(StatusCode::TOO_MANY_REQUESTS, TOO_MANY_KIND, TOO_MANY),
@@ -1970,6 +2016,7 @@ mod tests {
     use caudra_config::PROJECT_DIR;
     use caudra_config::config_file::CONFIG_FILE;
     use caudra_config::mcp::{DEFAULT_TIMEOUT_MS, MCP_FILE, MCP_VERSION};
+    use caudra_providers::accounts::hub::{LentMcp, LentMcpAuth, LentMcpServer};
     use caudra_storage::StateDir;
     use caudra_storage::auth::{
         McpAuthData, McpServerName, OAuthTokens, load_mcp_auth, save_mcp_auth,
@@ -1990,8 +2037,8 @@ mod tests {
         McpSignIns, OMITTED, PARTLY_REMOVED_KIND, PLAIN_HTTP_KIND, RECONNECT_PATH, REDIRECT_KIND,
         REFERENCE_REFUSED_KIND, RETRY_KIND, Refusal, SECRET_REQUIRED_KIND, SERVER_CHANGED_KIND,
         SERVER_PATH, SIGN_IN_FAILED_KIND, SPENT_KIND, STATIC_AUTHORIZATION_KIND, TOO_MANY_KIND,
-        UNKNOWN_SERVER_KIND, UNKNOWN_SIGN_IN_KIND, URL_HAS_CREDENTIALS_KIND, WRITE_OPERATION,
-        command_summary, project_server,
+        UNKNOWN_SERVER_KIND, UNKNOWN_SIGN_IN_KIND, URL_HAS_CREDENTIALS_KIND, URL_REFERENCE_KIND,
+        URL_REQUIRED, WRITE_OPERATION, command_summary, lent_listed, project_server,
     };
     use crate::manage::settings::INVALID_KIND;
     use crate::precondition::{REVISION_REQUIRED_KIND, STALE_KIND};
@@ -2014,7 +2061,11 @@ mod tests {
     const COMMAND: &str = "docs-server";
     const OTHER_COMMAND: &str = "other-server";
     const REMOTE_URL: &str = "https://mcp.example.com/mcp";
+    const URL_MARK: &str = "hub-mark";
+    const URL_FILE: &str = "url";
+    const ISSUER_URL: &str = "https://issuer-canary.example.com";
     const PLAIN_URL: &str = "http://mcp.example.com/mcp";
+    const KEPT_URL: &str = "https://mcp.example.com#part";
     const CLIENT_ID: &str = "static-client";
     const TOKEN_PATH: &str = "/token";
     const OK: &str = "200 OK";
@@ -2361,9 +2412,66 @@ mod tests {
         }
     }
 
+    #[test_case(KEPT_URL ; "with_a_fragment_and_no_trailing_slash")]
+    #[test_case(&format!("{REMOTE_URL}?key={CANARY}") ; "with_a_query_the_page_never_sees")]
+    fn a_null_url_keeps_the_saved_one_as_written_with_its_headers(url: &str) {
+        let node = Node::serving(&format!(
+            "[mcp.{HTTP}]\nurl = \"{url}\"\nheaders = {{ X-Key = \"{CANARY}\" }}\n"
+        ));
+
+        let reply = node.put(
+            HTTP,
+            json!({ "url": null, "headers": { "X-Key": null }, "timeout": 5000 }),
+        );
+
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+        let written = node.file();
+        for kept in [&format!("url = \"{url}\""), CANARY, "timeout = 5000"] {
+            assert!(written.contains(kept), "{written}");
+        }
+    }
+
+    #[test_case("" ; "no_server")]
+    #[test_case(&stdio_server() ; "a_command_server")]
+    fn a_null_url_needs_a_saved_one(file: &str) {
+        let node = Node::serving(file);
+        let before = node.file();
+
+        let reply = node.put(STDIO, json!({ "url": null }));
+
+        assert_eq!(
+            reply.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{}",
+            reply.body
+        );
+        assert!(reply.body.contains(URL_REQUIRED), "{}", reply.body);
+        assert_eq!(node.file(), before);
+    }
+
+    #[test_case(false, StatusCode::UNPROCESSABLE_ENTITY ; "without_consent")]
+    #[test_case(true, StatusCode::OK ; "with_consent")]
+    fn a_kept_plain_http_url_needs_consent(allow_http: bool, status: StatusCode) {
+        let node = Node::serving(&format!("[mcp.{HTTP}]\nurl = \"{PLAIN_URL}\"\n"));
+
+        let reply = node.put(
+            HTTP,
+            json!({ "url": null, "timeout": 5000, "allow_http": allow_http }),
+        );
+
+        assert_eq!(reply.status, status, "{}", reply.body);
+        if !allow_http {
+            assert_eq!(kind(&reply), PLAIN_HTTP_KIND);
+        }
+    }
+
+    /// A change reaches the running sessions, and the links of the hub,
+    /// which tell its nodes at once what they may use of its servers now.
     #[test]
     fn toggling_reconnecting_and_removing_reach_every_running_session() {
         let node = Node::serving(&stdio_server());
+        let mut lending = node.server.server.links().unwrap().hub_accounts().changes();
+        lending.borrow_and_update();
 
         let toggled = node.send(
             Method::PATCH,
@@ -2374,6 +2482,7 @@ mod tests {
         assert_eq!(toggled.status, StatusCode::OK, "{}", toggled.body);
         assert!(node.file().contains("enabled = false"), "{}", node.file());
         assert!(node.told(|command| matches!(command, McpCommand::Reread)));
+        assert!(lending.has_changed().unwrap());
 
         let reconnected = node.send(
             Method::POST,
@@ -2636,6 +2745,25 @@ mod tests {
         }
     }
 
+    /// A server turned off for this machine's own sessions still signs in,
+    /// as a hub lends it with that sign-in to the nodes it is assigned to.
+    #[test]
+    fn a_server_turned_off_still_signs_in() {
+        let url = auth_server(minted(), None);
+        let node = Node::serving(&format!(
+            "[mcp.{HTTP}]\nurl = \"{url}\"\nenabled = false\n[mcp.{HTTP}.oauth]\nclient_id = \"{CLIENT_ID}\"\n"
+        ));
+        let (flow, redirect) = begin(&node);
+
+        let finished = finish(&node, &flow, redirect.as_str());
+
+        assert_eq!(finished.status, StatusCode::OK, "{}", finished.body);
+        assert_eq!(
+            stored(&node, &url).unwrap().tokens.unwrap().access,
+            ACCESS_CANARY
+        );
+    }
+
     #[test]
     fn a_sign_in_whose_code_was_used_answers_spent() {
         let (node, _url) = signing_in((BAD_REQUEST, r#"{"error":"invalid_grant"}"#.to_owned()));
@@ -2760,6 +2888,7 @@ mod tests {
             redirect_uri: None,
             token_endpoint: None,
             issuer: Some(issuer.to_owned()),
+            sign_in: None,
         };
         save_mcp_auth(node.storage(), &McpServerName::new(name).unwrap(), &data).unwrap();
     }
@@ -2942,6 +3071,40 @@ mod tests {
         assert_eq!(kind(&reply), URL_HAS_CREDENTIALS_KIND);
         for shown in [reply.body, logs.text()] {
             assert!(!shown.contains(CANARY), "{shown}");
+        }
+    }
+
+    /// A sign-in from a browser would show what a reference in the URL
+    /// reads, in the resource it asks for, so it never begins, and a read
+    /// says the node signs in on its own and leaves its issuer out.
+    #[test]
+    fn a_url_that_reads_a_reference_signs_in_only_on_the_node() {
+        let logs = capture_logs();
+        let url = auth_server(minted(), None);
+        let references = TempDir::new().unwrap();
+        let reference = references.path().join(URL_FILE);
+        fs::write(&reference, &url).unwrap();
+        let node = serving_sign_in(&format!("{{file:{}}}", reference.display()));
+        store_tokens(&node, HTTP, &url, ISSUER_URL);
+
+        let reply = begun_again(&node, "");
+        let listed = node.listed();
+
+        assert_eq!(
+            reply.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{}",
+            reply.body
+        );
+        assert_eq!(kind(&reply), URL_REFERENCE_KIND);
+        assert_eq!(listed["servers"][0]["url_reference"], true, "{listed}");
+        assert_eq!(
+            listed["servers"][0]["sign_in"]["signed_in"], true,
+            "{listed}"
+        );
+        for shown in [reply.body, listed.to_string(), logs.text()] {
+            assert!(!shown.contains(&url), "{shown}");
+            assert!(!shown.contains(ISSUER_URL), "{shown}");
         }
     }
 
@@ -3159,5 +3322,32 @@ mod tests {
         assert_eq!(refused_kind(sign_ins.begin(HTTP)), Some(TOO_MANY_KIND));
         drop(others);
         assert!(sign_ins.begin(HTTP).is_ok());
+    }
+
+    /// A lent server whose URL the hub hides is listed without it, marked
+    /// hidden, and one the hub shows is listed with it.
+    #[test_case(true ; "hidden")]
+    #[test_case(false ; "shown")]
+    fn a_lent_url_the_hub_hides_is_never_listed(hidden: bool) {
+        let lent = LentMcp {
+            hub: HTTP.to_owned(),
+            servers: vec![LentMcpServer {
+                name: HTTP.to_owned(),
+                url: REMOTE_URL.to_owned(),
+                url_mark: hidden.then(|| URL_MARK.to_owned()),
+                timeout_ms: DEFAULT_TIMEOUT_MS,
+                allow_private: false,
+                auth: LentMcpAuth::None,
+                definition: String::new(),
+            }],
+            refused: Vec::new(),
+        };
+
+        let listed = serde_json::to_value(lent_listed(lent, &HashMap::new())).unwrap();
+
+        let server = &listed["servers"][0];
+        assert_eq!(server.get("url_hidden").is_some(), hidden, "{server}");
+        assert_eq!(server.get("url").is_none(), hidden, "{server}");
+        assert_eq!(listed.to_string().contains(REMOTE_URL), !hidden, "{listed}");
     }
 }

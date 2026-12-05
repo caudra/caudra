@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use caudra_config::providers::{PROVIDERS_FILE, ProvidersFile};
+use caudra_config::providers::{AccountDef, PROVIDERS_FILE, ProvidersFile};
 use caudra_link::control::{
     HubAccount, HubAccountKind as WireKind, LeaseGrant, LeaseOutcome, Message as ControlMessage,
     REFUSED_BASE_URL, REFUSED_TAKEN,
@@ -129,6 +129,9 @@ const NEVER_REFUSED: &str = "the hub never showed the node's refusal";
 const REFUSAL_TEST: &str =
     "link::tests::hub_accounts::a_hub_shows_which_custom_provider_a_node_refused";
 const EXPORT_TEST: &str = "link::tests::hub_accounts::a_custom_provider_whose_definition_holds_a_secret_never_leaves_the_hub";
+const LEND_ONLY_TEST: &str =
+    "link::tests::hub_accounts::a_lend_only_account_is_still_lent_to_its_node";
+const LEND_ONLY_FIELD: &str = "lend_only";
 const CANARY_ENV: &str = "CAUDRA_TEST_GATEWAY_CANARY";
 const CANARY: &str = "sk-canary-gateway";
 const USER_CANARY: &str = "sk-canary-user";
@@ -1652,5 +1655,33 @@ fn a_custom_provider_whose_definition_holds_a_secret_never_leaves_the_hub() {
             assert!(!text.contains(secret), "{secret} in {text}");
         }
     }
+    println!("{OWN_CONFIG_DONE}");
+}
+
+/// An account the hub keeps out of its own sessions is still lent: the
+/// node leases it, and the hub's page says it is lend only.
+#[test]
+fn a_lend_only_account_is_still_lent_to_its_node() {
+    if env::var_os(OWN_CONFIG_ENV).is_none() {
+        in_own_config(LEND_ONLY_TEST, &[]);
+        return;
+    }
+    let mut file = ProvidersFile::load().unwrap();
+    let entry = AccountDef {
+        name: WORK.to_owned(),
+        api_key_env: None,
+        fallback: false,
+        lend_only: true,
+    };
+    file.upsert_account(SUBSCRIPTION_PROVIDER, &entry).unwrap();
+    file.save().unwrap();
+
+    let linked = leased();
+
+    let listed = fleet_account(&linked.rig, SUBSCRIPTION_PROVIDER);
+    assert_eq!(
+        (&listed[LEND_ONLY_FIELD], &listed["nodes"]),
+        (&json!(true), &json!([linked.id]))
+    );
     println!("{OWN_CONFIG_DONE}");
 }

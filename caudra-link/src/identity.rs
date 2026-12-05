@@ -216,6 +216,16 @@ impl NodeIdentity {
         }
     }
 
+    /// The public half of the key of the state at `state_dir`, `None` until
+    /// one is made. Neither makes one nor waits for a process using it.
+    pub fn existing(state_dir: &Path) -> Result<Option<PublicIdentity>> {
+        key_file(state_dir)?
+            .load()?
+            .data
+            .map(|bytes| Self::decode(&bytes).map(|identity| identity.public))
+            .transpose()
+    }
+
     /// Holds the key of the state at `state_dir` for its replacement: no
     /// process opens the key until the hold drops, so what the replacement
     /// changes beside the key changes with it. Fails `Busy` while a process
@@ -419,5 +429,18 @@ mod tests {
             );
         }
         assert_ne!(loaded.public(), &old);
+    }
+
+    /// Reading the key makes none, and reads one a running process holds.
+    #[test]
+    fn the_existing_key_is_read_without_making_one() {
+        let directory = private_directory();
+
+        let before = NodeIdentity::existing(directory.path()).unwrap();
+        let used = NodeIdentity::load_or_create(directory.path()).unwrap();
+        let after = NodeIdentity::existing(directory.path()).unwrap();
+
+        assert_eq!(before, None);
+        assert_eq!(after.as_ref(), Some(used.public()));
     }
 }

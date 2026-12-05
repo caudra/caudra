@@ -503,7 +503,7 @@ supports_thinking = true
 supports_vision = false
 ```
 
-The file starts with `version = 1`. A file without it counts as version 1, and Caudra adds the key when it saves or upgrades the file. A newer version stops Caudra with an error rather than being misread. Because `version` belongs to the file, a custom provider cannot use it as a name. See [Config file versions](/docs/configuration/#config-file-versions).
+The file starts with `version = 3`. A file without it counts as version 1, and Caudra adds the key when it saves or upgrades the file. A newer version stops Caudra with an error rather than being misread. Because `version` belongs to the file, a custom provider cannot use it as a name. See [Config file versions](/docs/configuration/#config-file-versions).
 
 `caudra config example providers` prints every `providers.toml` key with its default, all commented out. [Reference configs](/docs/reference-configs/#providers-toml) shows the same text.
 
@@ -660,6 +660,7 @@ Each `[[SLUG.accounts]]` entry takes these keys:
 | `name` | string | required | The account name, which `caudra auth login --name` saves a credential under and `caudra auth use` selects. It takes lowercase letters, digits, `-`, and `_`, and `auto` is reserved |
 | `api_key_env` | string | unset | The environment variable that holds this account's API key. Leave it out to use the credential `caudra auth login` saved |
 | `fallback` | bool | `false` | Let Auto move a subscription session onto this pay-per-token account, which it does only when every subscription is spent. A subscription account ignores it |
+| `lend_only` | bool | `false` | Keep this account out of this machine's own sessions. Caudra still stores it, keeps its sign-in fresh, reads its quota, and lends it to the nodes a hub assigns it to. It cannot be pinned |
 
 See [How Auto switches](/docs/accounts/#how-auto-switches) for what the thresholds do.
 

@@ -1588,17 +1588,23 @@ pub(super) fn listed_pages(pages: &[usize]) -> String {
     }
 }
 
-fn write(path: &Path, bytes: &[u8]) -> Result<(), ToolError> {
+/// Writes `bytes` to `path` once it still leads where it led when asked for, checked before the
+/// folders it needs are made, so none is made through a link, and again after.
+pub(super) fn write(path: &Path, bytes: &[u8]) -> Result<(), ToolError> {
     let failed = |why: String| {
         ToolError::new(
             ToolFailure::Other,
             format!("{WRITE_FAILED}: {}: {why}", path.display()),
         )
     };
+    let still_leads_there = || incremental_canonicalize(path).as_deref() == Some(path);
+    if !still_leads_there() {
+        return Err(failed(OUTPUT_MOVED.to_owned()));
+    }
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|error| failed(error.to_string()))?;
     }
-    if incremental_canonicalize(path).as_deref() != Some(path) {
+    if !still_leads_there() {
         return Err(failed(OUTPUT_MOVED.to_owned()));
     }
     save(path, bytes, None)
@@ -1670,6 +1676,12 @@ mod tests {
     const INNER_SUFFIX: &str = "-inner";
     const FAKE_VERSION: &str = "0.1.0";
     const MANIFEST: &str = "typst.toml";
+    #[cfg(unix)]
+    const OUT_FOLDER: &str = "out";
+    #[cfg(unix)]
+    const SUB_FOLDER: &str = "sub";
+    #[cfg(unix)]
+    const OUTSIDE_FOLDER: &str = "elsewhere";
     const LIBRARY: &str = "lib.typ";
     /// More pages than a preview shows, and than PNG or SVG output renders at once.
     const MANY_PAGES: usize = 70;
@@ -2539,5 +2551,21 @@ mod tests {
     #[test]
     fn an_unknown_pdf_standard_is_refused() {
         assert!(pdf_standards("pdf/z-9").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_write_through_a_folder_that_became_a_link_makes_nothing_where_it_leads() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let elsewhere = root.join(OUTSIDE_FOLDER);
+        fs::create_dir(&elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, root.join(OUT_FOLDER)).unwrap();
+
+        let error =
+            write(&root.join(OUT_FOLDER).join(SUB_FOLDER).join(PDF), PDF_MAGIC).unwrap_err();
+
+        assert!(error.message.contains(OUTPUT_MOVED), "{}", error.message);
+        assert!(!elsewhere.join(SUB_FOLDER).exists());
     }
 }

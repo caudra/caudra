@@ -53,7 +53,7 @@ use caudra_config::{
     AgentConfig, ProfileToolExposure, ProfileToolPolicy, ProfileToolSource, global_config_dir,
     proxy_route,
 };
-use caudra_providers::accounts::hub::lent_mcp;
+use caudra_providers::accounts::hub::{LentMcpAuth, lent_mcp};
 use caudra_storage::StateDir;
 use caudra_storage::mcp_trust::{is_project_trusted, revoke_project_trust, trust_project};
 use event_listener::{Event, EventListener};
@@ -62,7 +62,7 @@ use smol::Timer;
 use tracing::{debug, info, warn};
 use url::Url;
 
-use self::auth_source::{AuthSource, NoSignIn};
+use self::auth_source::AuthSource;
 use self::call::{CallScope, Elicitor};
 use self::code::view::{ServerState, ServerView, ToolView, cut_instructions};
 #[cfg(debug_assertions)]
@@ -70,11 +70,12 @@ use self::config::STDIO_TRANSPORT;
 use self::config::{
     McpConfig, McpConfigErrors, McpConfigSource, McpReviewSummary, McpServerInfo, McpServerStatus,
     OauthClientConfig, RawServerConfig, RawTransport, ServerConfig, Transport, authority_digest,
-    complete, load_config, load_config_from, merge_lent, parse_server, requires_project_trust,
-    resolve_http_addresses, review_summary, risky_ip, security_digest, transport_kind,
+    complete, load_config, load_config_from, marked_authority_digest, merge_lent, parse_server,
+    requires_project_trust, resolve_http_addresses, review_summary, risky_ip, security_digest,
+    transport_kind,
 };
 use self::elicitor::ElicitorFactory;
-use self::error::McpError;
+use self::error::{HIDDEN_URL, McpError};
 use self::http::HttpTransport;
 use self::inbound::ListKind;
 use self::kind::{McpCallFacts, McpServerKind, PausedRuns};
@@ -105,6 +106,8 @@ pub const LENT_PRIVATE: &str = "the hub lends this server at a private address o
 const LENT_NOT_HTTP: &str = "a hub lends only HTTP servers";
 /// Why a server the hub lends does not start: a proxy would resolve its
 /// host again, past the addresses this node vetted.
+const HTTP_SCHEME: &str = "http";
+pub const LENT_PROXIED_PLAINTEXT: &str = "this node reaches the server the hub lends over plain HTTP through a proxy, which would read what the hub lends it to sign in with";
 pub const LENT_PROXIED: &str = "this node reaches the server the hub lends through a proxy, which could send it to an address this node never vetted; the hub's allow_private lets it";
 /// How long a server's list changes settle before it is listed again, so a
 /// burst of them costs one listing.
@@ -366,15 +369,19 @@ impl ServerEntry {
             .is_some_and(|discovery| discovery.capabilities.resources.is_some());
         self.list_watch = Some(smol::spawn(async move {
             loop {
-                let first = futures_lite::future::or(
-                    async { changes.recv_async().await.map(Some) },
-                    async { refusals.recv_async().await.map(|()| None) },
-                )
-                .await;
+                let first =
+                    futures_lite::future::or(async { changes.recv_async().await.map(Ok) }, async {
+                        refusals.recv_async().await.map(Err)
+                    })
+                    .await;
                 let first = match first {
-                    Ok(Some(first)) => first,
-                    Ok(None) => {
-                        let refusal = Refusal { server, connection };
+                    Ok(Ok(first)) => first,
+                    Ok(Err(status)) => {
+                        let refusal = Refusal {
+                            server,
+                            connection,
+                            status,
+                        };
                         let _ = refused.send_async(refusal).await;
                         return;
                     }
@@ -436,6 +443,7 @@ struct Relisted {
 struct Refusal {
     server: String,
     connection: Arc<dyn McpTransport>,
+    status: McpServerStatus,
 }
 
 /// The entry `server` names while `connection` is still its connection.
@@ -2091,7 +2099,7 @@ async fn apply_refusal(inner: &mut McpManagerInner, refusal: Refusal) -> bool {
     };
     warn!(server = %entry.name, "MCP server refused its sign-in");
     entry.clear_connection().await;
-    entry.status = McpServerStatus::Refused;
+    entry.status = refusal.status;
     true
 }
 
@@ -2141,12 +2149,11 @@ async fn start_server(config: &ServerConfig) -> Result<StartResult, McpError> {
             headers,
             resolved,
             config.timeout,
-            if config.lent.is_some() {
-                Some(AuthSource::Lent(Arc::new(NoSignIn)))
-            } else {
-                caudra_storage::StateDir::resolve()
+            match &config.lent {
+                Some(lend) => Some(AuthSource::lent(&config.name, lend)),
+                None => caudra_storage::StateDir::resolve()
                     .ok()
-                    .map(AuthSource::Stored)
+                    .map(AuthSource::Stored),
             },
         )?),
     };
@@ -2217,9 +2224,8 @@ fn parse_entries(config: McpConfig, state_dir: Option<StateDir>) -> McpManagerIn
         let transport_kind = transport_kind(&raw.transport);
         let origin = origins.get(&name).cloned().unwrap_or_default();
         let source = sources.get(&name).copied().unwrap_or_default();
-        let review = review_summary(&raw.transport, source);
+        let mut review = review_summary(&raw.transport, source);
         let config_digest = security_digest(&raw);
-        let authority_digest = authority_digest(source, &raw);
         let resolved = resolve_http_addresses(&raw.transport);
         let resolution_failed = resolved.is_err();
         let resolved_risk = resolved
@@ -2233,23 +2239,45 @@ fn parse_entries(config: McpConfig, state_dir: Option<StateDir>) -> McpManagerIn
             });
         let disabled = !raw.enabled;
         let lent = source == McpConfigSource::Hub;
+        let lend = lent.then(|| {
+            bindings
+                .get(&name)
+                .cloned()
+                .unwrap_or_else(|| Revocation::new("", LentMcpAuth::None, None))
+        });
+        let authority_digest = match lend.as_ref().and_then(Revocation::url_mark) {
+            Some(mark) => marked_authority_digest(&raw, mark),
+            None => authority_digest(source, &raw),
+        };
         let refused = lent
             .then(|| {
                 lent_refusal(
                     &raw.transport,
                     resolved.as_deref().map_err(String::as_str),
                     proxied(&raw.transport),
+                    lend.as_ref()
+                        .is_some_and(|lend| lend.auth() != LentMcpAuth::None),
                 )
             })
             .flatten();
+        let hidden_url = match &raw.transport {
+            RawTransport::Http(http) if lend.as_ref().is_some_and(Revocation::hides_url) => {
+                review.url = Some(HIDDEN_URL.into());
+                Some(http.url.clone())
+            }
+            _ => None,
+        };
         let parsed = match refused {
             Some(reason) => Err(McpError::Config(reason)),
             None => parse_server(name.clone(), raw),
         }
         .map(|mut server| {
-            server.lent =
-                lent.then(|| Revocation::new(bindings.get(&name).map_or("", String::as_str)));
+            server.lent = lend;
             server
+        })
+        .map_err(|error| match &hidden_url {
+            Some(url) => error.without_url(url),
+            None => error,
         });
         let (config, status) = match parsed {
             Ok(mut sc) if disabled => {
@@ -2334,18 +2362,23 @@ fn parse_entries(config: McpConfig, state_dir: Option<StateDir>) -> McpManagerIn
 /// Why this node does not send to a server the hub lends: its address
 /// could not be pinned, it is reached over plain HTTP or at an address
 /// other than a public one, or through a proxy that would look the name up
-/// again, each of which only the hub's `allow_private` lets it do. `None`
-/// when it may.
+/// again, each of which only the hub's `allow_private` lets it do, or it
+/// signs in with what the hub lends over plain HTTP through a proxy, which
+/// would read it. `None` when it may.
 fn lent_refusal(
     transport: &RawTransport,
     resolved: Result<&[IpAddr], &str>,
     proxied: bool,
+    signs_in: bool,
 ) -> Option<String> {
     let RawTransport::Http(http) = transport else {
         return Some(LENT_NOT_HTTP.into());
     };
     match resolved {
         Err(error) => Some(format!("cannot resolve MCP URL: {error}")),
+        Ok(_) if signs_in && proxied && plain_http(&http.url) => {
+            Some(LENT_PROXIED_PLAINTEXT.into())
+        }
         Ok(_) if http.allow_private => None,
         Ok(_) if proxied => Some(LENT_PROXIED.into()),
         Ok(addresses)
@@ -2355,6 +2388,10 @@ fn lent_refusal(
         }
         Ok(_) => None,
     }
+}
+
+fn plain_http(url: &str) -> bool {
+    Url::parse(url).is_ok_and(|url| url.scheme() == HTTP_SCHEME)
 }
 
 /// Whether this process sends to `transport`'s URL through a proxy.
@@ -2424,9 +2461,15 @@ fn publish(inner: &McpManagerInner, index: &ArcSwap<ToolIndex>, snapshot: &Publi
     let mut pids = Vec::new();
 
     for entry in &inner.entries {
+        let hides_url = entry
+            .config
+            .as_ref()
+            .and_then(|config| config.lent.as_ref())
+            .is_some_and(Revocation::hides_url);
         let url = entry
             .config
             .as_ref()
+            .filter(|_| !hides_url)
             .and_then(|c| transport_url(&c.transport));
         let oauth = entry
             .config
@@ -2436,6 +2479,7 @@ fn publish(inner: &McpManagerInner, index: &ArcSwap<ToolIndex>, snapshot: &Publi
             entry
                 .config
                 .as_ref()
+                .filter(|_| !hides_url)
                 .map_or_else(Vec::new, |config| match &config.transport {
                     Transport::Http { resolved, .. } => resolved.clone(),
                     Transport::Stdio { .. } => Vec::new(),
@@ -2915,6 +2959,9 @@ mod tests {
     const BROKEN_TOML: &str = "this is not valid toml {{";
     const PUBLIC_URL: &str = "https://8.8.8.8/mcp";
     const PUBLIC_ADDRESS: [u8; 4] = [8, 8, 8, 8];
+    const PLAIN_URL: &str = "http://8.8.8.8/mcp";
+    const URL_MARK: &str = "first-mark";
+    const OTHER_URL_MARK: &str = "second-mark";
 
     fn stdio_raw(cmd: &[&str]) -> RawServerConfig {
         RawServerConfig {
@@ -4251,7 +4298,7 @@ mod tests {
             let (refused_tx, refused_rx) = flume::unbounded();
             inner.entries[0].watch_lists(&flume::unbounded().0, &refused_tx);
 
-            transport.inbound.refuse();
+            transport.inbound.refuse(McpServerStatus::Refused);
             let refusal = refused_rx.recv_async().await.unwrap();
             assert!(apply_refusal(&mut inner, refusal).await);
             publish(&inner, &handle.index, &handle.snapshot);
@@ -4625,7 +4672,7 @@ mod tests {
     fn a_withdrawal_ends_every_call_bound_to_the_lent_server(in_flight: bool) {
         smol::block_on(async {
             let fake = FakeTransport::new();
-            let revocation = Revocation::new(LENT_BINDING);
+            let revocation = Revocation::new(LENT_BINDING, LentMcpAuth::None, None);
             let (mut inner, session) = setup(vec![lent_entry(&fake, &revocation)]);
             let binding = session.bind_tool(TOOL_NAME).unwrap();
             let held = fake.call_gate.lock().await;
@@ -4657,8 +4704,14 @@ mod tests {
     /// bound under the old one never reaches it.
     #[test]
     fn a_new_tenure_is_a_new_lend() {
-        let running = lent_entry(&FakeTransport::new(), &Revocation::new(LENT_BINDING));
-        let moved = lent_entry(&FakeTransport::new(), &Revocation::new(MOVED_BINDING));
+        let running = lent_entry(
+            &FakeTransport::new(),
+            &Revocation::new(LENT_BINDING, LentMcpAuth::None, None),
+        );
+        let moved = lent_entry(
+            &FakeTransport::new(),
+            &Revocation::new(MOVED_BINDING, LentMcpAuth::None, None),
+        );
 
         assert!(same_definition(&running, &running));
         assert!(!same_definition(&running, &moved));
@@ -4680,7 +4733,7 @@ mod tests {
             )
             .unwrap();
             let fake = FakeTransport::new();
-            let revocation = Revocation::new(LENT_BINDING);
+            let revocation = Revocation::new(LENT_BINDING, LentMcpAuth::None, None);
             let local = ServerEntry {
                 source: McpConfigSource::Global,
                 ..fake_entry(OTHER_SERVER, FakeTransport::new())
@@ -4734,23 +4787,62 @@ mod tests {
     }
 
     /// A lent server reached through a proxy is refused unless the hub
-    /// allowed private addresses, as the proxy looks its host up again.
-    #[test_case(false, false, None ; "direct")]
-    #[test_case(true, false, Some(LENT_PROXIED) ; "proxied")]
-    #[test_case(true, true, None ; "proxied_with_allow_private")]
+    /// allowed private addresses, as the proxy looks its host up again, and
+    /// one that signs in with what the hub lends is refused over plain HTTP
+    /// through a proxy even then, as the proxy would read it.
+    #[test_case(PUBLIC_URL, false, false, false, None ; "direct")]
+    #[test_case(PUBLIC_URL, true, false, false, Some(LENT_PROXIED) ; "proxied")]
+    #[test_case(PUBLIC_URL, true, true, false, None ; "proxied_with_allow_private")]
+    #[test_case(PUBLIC_URL, true, true, true, None ; "signing_in_through_a_proxy_over_https")]
+    #[test_case(PLAIN_URL, true, true, true, Some(LENT_PROXIED_PLAINTEXT) ; "signing_in_through_a_proxy_over_http")]
+    #[test_case(PLAIN_URL, false, true, true, None ; "signing_in_directly_over_http")]
     fn a_proxied_lent_server_needs_allow_private(
+        url: &str,
         proxied: bool,
         allow_private: bool,
+        signs_in: bool,
         refused: Option<&str>,
     ) {
-        let mut raw = http_raw(PUBLIC_URL);
+        let mut raw = http_raw(url);
         if let RawTransport::Http(http) = &mut raw.transport {
             http.allow_private = allow_private;
         }
         let public = [IpAddr::from(PUBLIC_ADDRESS)];
 
-        let refusal = lent_refusal(&raw.transport, Ok(&public), proxied);
+        let refusal = lent_refusal(&raw.transport, Ok(&public), proxied, signs_in);
 
         assert_eq!(refusal.as_deref(), refused);
+    }
+
+    /// The authority a permission grant of a lent server binds to, which an
+    /// "always allow" keeps on disk.
+    fn lent_authority(url: &str, url_mark: Option<&str>) -> String {
+        let mut config = make_config(vec![(RELOAD_SERVER, http_raw(url))]);
+        config
+            .sources
+            .insert(RELOAD_SERVER.into(), McpConfigSource::Hub);
+        config.lent_bindings.insert(
+            RELOAD_SERVER.into(),
+            Revocation::new(LENT_BINDING, LentMcpAuth::None, url_mark),
+        );
+        parse_entries(config, None).entries[0]
+            .authority_digest
+            .clone()
+    }
+
+    /// A grant to a server at a URL the hub hides binds to the hub's mark
+    /// of it, never to the URL, which a guess could be checked against, and
+    /// moves with the mark. One at a URL the hub shows binds to the URL.
+    #[test]
+    fn a_hidden_url_reaches_a_grant_only_through_its_mark() {
+        let hidden = lent_authority(PUBLIC_URL, Some(URL_MARK));
+
+        assert_eq!(hidden, lent_authority(PLAIN_URL, Some(URL_MARK)));
+        assert_ne!(hidden, lent_authority(PUBLIC_URL, Some(OTHER_URL_MARK)));
+        assert_ne!(hidden, lent_authority(PUBLIC_URL, None));
+        assert_eq!(
+            lent_authority(PUBLIC_URL, None),
+            authority_digest(McpConfigSource::Hub, &http_raw(PUBLIC_URL))
+        );
     }
 }

@@ -50,6 +50,13 @@ describe("structured cards", () => {
       expect(html).not.toContain("No output yet")
     })
   }
+  test("a drawing.slides answer parses and renders through the drawing card", () => {
+    const fixture = toolOutputSchema.parse(JSON.parse(readFileSync(new URL("Drawing.json", fixtures), "utf8")).output)
+    if (!("Drawing" in fixture)) throw new Error("Drawing.json holds no drawing output")
+    const { path, media } = fixture.Drawing
+    const slides = toolOutputSchema.parse({ Drawing: { action: "slides", path, media, text: "Read the slides of flow.excalidraw: 2 slides, 1 issue." } })
+    expect(renderToStaticMarkup(<OutputBody output={slides} scope="fixture" />)).toContain('data-card-kind="Drawing"')
+  })
   test.each([
     [".", false],
     ["packages/web", true],

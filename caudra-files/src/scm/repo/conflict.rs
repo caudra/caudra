@@ -13,16 +13,19 @@ use gix::Repository;
 #[cfg(debug_assertions)]
 use gix::bstr::BStr;
 #[cfg(debug_assertions)]
-use gix::index::entry::{Flags, Stat};
-use gix::index::entry::{Mode, Stage};
+use gix::index::entry::Flags;
+use gix::index::entry::{Mode, Stage, Stat};
 use gix::object::Kind;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    BRANCH_PREFIX, ID_LENGTH, IndexKind, IndexedFile, MERGE_HEAD, Repo, STASH_REF, ScmError,
-    head_label, read_error,
+    BRANCH_PREFIX, Basis, ID_LENGTH, IndexKind, IndexedFile, MERGE_HEAD, Repo, STASH_REF, ScmError,
+    head_label, read_error, set_entry, write_error,
 };
 use crate::fs::confined::{self, MAX_FILE_BYTES, Root};
+use crate::fs::read::SaveError;
+use crate::fs::swap::{Replacement, Swap};
+use crate::scm::engine::{Entry, EntryAt};
 
 const REBASE_HEAD: &str = "REBASE_HEAD";
 const CHERRY_PICK_HEAD: &str = "CHERRY_PICK_HEAD";
@@ -156,7 +159,10 @@ pub(super) type Stages = [Option<StageEntry>; 3];
 impl Repo {
     /// What each stage of a conflicted path holds, or `None` when the path is
     /// not conflicted.
-    pub fn conflict_sides(&self, relative: &str) -> Result<Option<ConflictSides>, ScmError> {
+    pub(in crate::scm) fn conflict_sides(
+        &self,
+        relative: &str,
+    ) -> Result<Option<ConflictSides>, ScmError> {
         let repo = self.open()?;
         let stages = stages(&repo, relative)?;
         if stages.iter().all(Option::is_none) {
@@ -191,7 +197,10 @@ impl Repo {
     /// Writes `resolution` to the file on disk and, with `stage`, records it
     /// in the index, which ends the conflict. Refuses with
     /// [`ResolveError::Stale`] unless the stages and the file on disk are
-    /// still the ones `expected` names.
+    /// still the ones `expected` names. A side is read in the git engine first,
+    /// and the file is replaced while `index.lock` is held, only while `HEAD`,
+    /// every stage and the file are still what they were then. An index that
+    /// cannot be written puts the file back.
     pub fn resolve(
         &self,
         root: &Root,
@@ -201,7 +210,13 @@ impl Repo {
         stage: bool,
     ) -> Result<(), ResolveError> {
         let repo = self.open()?;
-        let stages = stages(&repo, relative)?;
+        let basis = self.basis(&repo, &[relative])?;
+        let stages = [Stage::Base, Stage::Ours, Stage::Theirs].map(|stage| {
+            basis
+                .stage(relative, stage)
+                .map(|(id, mode)| StageEntry { id, mode })
+        });
+        let present = root.present(relative)?;
         let on_disk = self.working_result(root, relative)?.map(|file| file.hash);
         if stages.iter().all(Option::is_none)
             || stage_ids(&stages) != expected.stage_ids
@@ -222,19 +237,64 @@ impl Repo {
                     kind: index_kind(mode),
                 })
             }
-            Resolution::Choice(Choice::Current) => {
-                current.map(|stage| blob(&repo, stage)).transpose()?
-            }
-            Resolution::Choice(Choice::Incoming) => {
-                incoming.map(|stage| blob(&repo, stage)).transpose()?
-            }
+            Resolution::Choice(Choice::Current) => current
+                .map(|stage| self.stage_file(&basis, relative, EntryAt::Current, stage))
+                .transpose()?,
+            Resolution::Choice(Choice::Incoming) => incoming
+                .map(|stage| self.stage_file(&basis, relative, EntryAt::Incoming, stage))
+                .transpose()?,
             Resolution::Choice(Choice::Delete) => None,
         };
-        write(root, relative, kept.as_ref())?;
+        let entry = match (stage, &kept) {
+            (true, Some(file)) => Some((
+                repo.write_blob(&file.bytes).map_err(write_error)?.detach(),
+                file.kind.mode(),
+                Stat::default(),
+            )),
+            _ => None,
+        };
+        let mut locked = self
+            .lock_index(&repo, Some(&basis))
+            .map_err(stale_when_changed)?;
+        let swapped = root
+            .swap(vec![Swap {
+                relative: relative.to_owned(),
+                expected: present,
+                replacement: replacement(kept.as_ref()),
+            }])
+            .map_err(stale_when_file_changed)?;
         if stage {
-            self.stage_bytes(relative, kept)?;
+            set_entry(&mut locked.index, relative, entry);
+            locked.write()?;
         }
+        swapped.keep();
         Ok(())
+    }
+
+    /// The file the stage `at` of `relative` holds, read in the git engine at `basis`, refused as
+    /// stale unless that stage still holds `stage`'s blob.
+    fn stage_file(
+        &self,
+        basis: &Basis,
+        relative: &str,
+        at: EntryAt,
+        stage: StageEntry,
+    ) -> Result<IndexedFile, ResolveError> {
+        match self
+            .entries(basis, &[(at, relative)], Some(MAX_FILE_BYTES))?
+            .pop()
+            .flatten()
+        {
+            Some(Entry {
+                id,
+                mode,
+                bytes: Some(bytes),
+            }) if id == stage.id => Ok(IndexedFile {
+                bytes,
+                kind: index_kind(mode),
+            }),
+            _ => Err(ResolveError::Stale),
+        }
     }
 
     /// Leaves `relative` the way a merge that stopped on it does: no entry of
@@ -329,6 +389,10 @@ fn stage_ids(stages: &Stages) -> ConflictStages {
 
 /// A stage's text, or `None` when it is not a regular file, is past the size
 /// limit, or is not UTF-8 text.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "worker-side: only the git engine's job handler reaches it"
+)]
 fn stage_text(repo: &Repository, stage: StageEntry) -> Result<Option<String>, ScmError> {
     if !matches!(stage.mode, Mode::FILE | Mode::FILE_EXECUTABLE)
         || repo.find_header(stage.id).map_err(read_error)?.size() > MAX_FILE_BYTES
@@ -342,14 +406,7 @@ fn stage_text(repo: &Repository, stage: StageEntry) -> Result<Option<String>, Sc
     Ok(String::from_utf8(blob.data.clone()).ok())
 }
 
-fn blob(repo: &Repository, stage: StageEntry) -> Result<IndexedFile, ScmError> {
-    Ok(IndexedFile {
-        bytes: super::bounded_blob(repo, stage.id)?,
-        kind: index_kind(stage.mode),
-    })
-}
-
-fn index_kind(mode: Mode) -> IndexKind {
+pub(super) fn index_kind(mode: Mode) -> IndexKind {
     match mode {
         Mode::SYMLINK => IndexKind::Symlink,
         Mode::FILE_EXECUTABLE => IndexKind::Executable,
@@ -357,24 +414,33 @@ fn index_kind(mode: Mode) -> IndexKind {
     }
 }
 
-/// Puts `file` on disk at `relative`, replacing what is there in one step, or
-/// removes what is there when `file` is `None`.
-fn write(root: &Root, relative: &str, file: Option<&IndexedFile>) -> Result<(), confined::Error> {
+/// What takes the place of the file on disk: `file`, or no file at all.
+fn replacement(file: Option<&IndexedFile>) -> Replacement<'_> {
     let Some(file) = file else {
-        return match root.delete(relative) {
-            Err(confined::Error::Io(error)) if error.kind() == ErrorKind::NotFound => Ok(()),
-            result => result,
-        };
+        return Replacement::Missing;
     };
     match file.kind {
-        IndexKind::Symlink => root.restore_symlink(
-            relative,
-            str::from_utf8(&file.bytes).map_err(|_| confined::Error::Path)?,
-        ),
-        IndexKind::Executable | IndexKind::File => {
-            root.restore(relative, &file.bytes)?;
-            root.executable(relative, matches!(file.kind, IndexKind::Executable))
-        }
+        IndexKind::Symlink => Replacement::Symlink(file.bytes.clone()),
+        IndexKind::Executable | IndexKind::File => Replacement::File {
+            contents: Box::new(file.bytes.as_slice()),
+            executable: matches!(file.kind, IndexKind::Executable),
+        },
+    }
+}
+
+/// [`ResolveError::Stale`] for a write refused because the index changed since it was read.
+fn stale_when_changed(error: ScmError) -> ResolveError {
+    match error {
+        ScmError::Changed(_) => ResolveError::Stale,
+        error => error.into(),
+    }
+}
+
+/// [`ResolveError::Stale`] for a file on disk that changed since it was read.
+fn stale_when_file_changed(error: confined::Error) -> ResolveError {
+    match error {
+        confined::Error::Save(SaveError::Stale(_)) => ResolveError::Stale,
+        error => error.into(),
     }
 }
 
@@ -393,6 +459,10 @@ fn operation(repo: &Repository) -> Option<Operation> {
         .or_else(|| head(STASH_REF).map(|_| Operation::Stash))
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "worker-side: only the git engine's job handler reaches it"
+)]
 fn labels(repo: &Repository) -> ConflictLabels {
     let current = head_label(repo);
     let Some(operation) = operation(repo) else {
@@ -447,6 +517,10 @@ fn rebase_state(repo: &Repository, name: &str) -> Option<String> {
     })
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "worker-side: only the git engine's job handler reaches it"
+)]
 fn parent(repo: &Repository, id: ObjectId) -> Option<ObjectId> {
     let commit = repo.find_commit(id).ok()?;
     commit.parent_ids().next().map(|parent| parent.detach())
@@ -475,6 +549,8 @@ pub(super) fn short(id: ObjectId) -> String {
 #[cfg(test)]
 mod tests {
     use std::fs;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
     use std::process::{Command, Output};
 
@@ -482,10 +558,15 @@ mod tests {
     use test_case::test_case;
 
     use super::{
-        Choice, ConflictKind, ConflictLabels, Expected, ID_LENGTH, Repo, Resolution, ResolveError,
-        STASHED,
+        Choice, ConflictKind, ConflictLabels, ConflictStages, Expected, ID_LENGTH, Repo,
+        Resolution, ResolveError, STASHED, ScmError,
     };
+    #[cfg(unix)]
+    use crate::fs::confined::Error;
     use crate::fs::confined::Root;
+    #[cfg(unix)]
+    use crate::fs::read::SaveError;
+    use crate::scm::repo::{FAIL_INDEX_WRITE, INDEX_WRITE_FAILED, MEANWHILE};
 
     const FILE: &str = "file.txt";
     const MAIN: &str = "main";
@@ -508,6 +589,16 @@ mod tests {
     const NOT_RESOLVED: &str = "a staged resolution must end the conflict";
     const WRONG_RESULT: &str = "the file on disk is not what the resolution chose";
     const NOT_STALE: &str = "a resolution of a conflict that changed must be refused as stale";
+    const NOT_KEPT: &str = "a refused resolution must leave the file and every stage as they were";
+    const SAVED_TEXT: &str = "one\nsaved meanwhile\nthree\n";
+    const SWAPPED_STAGES: [Option<&str>; 3] =
+        [Some(BASE_TEXT), Some(INCOMING_TEXT), Some(CURRENT_TEXT)];
+    /// `.git` and [`FILE`].
+    const CHECKOUT_ENTRIES: usize = 2;
+    #[cfg(unix)]
+    const EXECUTABLE_MODE: u32 = 0o755;
+    #[cfg(unix)]
+    const EXECUTABLE_BITS: u32 = 0o111;
 
     #[derive(Clone, Copy)]
     enum Operation {
@@ -776,5 +867,159 @@ mod tests {
         );
 
         assert!(matches!(refused, Err(ResolveError::Stale)), "{NOT_STALE}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_resolution_over_a_file_another_program_holds_is_busy_and_keeps_it() {
+        let (tmp, repo, _) = conflicted(Operation::Merge, Edit::Text);
+        let root = Root::new(tmp.path()).unwrap();
+        let expected = expected(&repo, &root);
+        let on_disk = fs::read(tmp.path().join(FILE)).unwrap();
+        let stages = stage_ids(&repo);
+        let held = fs::File::open(tmp.path().join(FILE)).unwrap();
+        held.lock().unwrap();
+
+        let refused = repo.resolve(
+            &root,
+            FILE,
+            &Resolution::Choice(Choice::Incoming),
+            &expected,
+            true,
+        );
+
+        assert!(
+            matches!(
+                refused,
+                Err(ResolveError::File(Error::Save(SaveError::Busy(_))))
+            ),
+            "{refused:?}"
+        );
+        assert_eq!(
+            fs::read(tmp.path().join(FILE)).unwrap(),
+            on_disk,
+            "{NOT_KEPT}"
+        );
+        assert_eq!(stage_ids(&repo), stages, "{NOT_KEPT}");
+    }
+
+    #[cfg(unix)]
+    #[test_case(Choice::Current, false ; "current")]
+    #[test_case(Choice::Incoming, true ; "incoming")]
+    fn a_side_keeps_its_executable_bit(choice: Choice, executable: bool) {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        git(dir, &["init", "-q", "-b", MAIN]);
+        fs::write(dir.join(FILE), BASE_TEXT).unwrap();
+        commit(dir, "base");
+        git(dir, &["checkout", "-q", "-b", FEATURE]);
+        fs::write(dir.join(FILE), INCOMING_TEXT).unwrap();
+        fs::set_permissions(dir.join(FILE), fs::Permissions::from_mode(EXECUTABLE_MODE)).unwrap();
+        commit(dir, "incoming");
+        git(dir, &["checkout", "-q", MAIN]);
+        fs::write(dir.join(FILE), CURRENT_TEXT).unwrap();
+        commit(dir, "current");
+        assert!(
+            !run(dir, &["merge", "-q", FEATURE]).status.success(),
+            "{DID_NOT_CONFLICT}"
+        );
+        let repo = Repo::discover(dir).unwrap();
+
+        resolve(
+            &repo,
+            &Root::new(dir).unwrap(),
+            Resolution::Choice(choice),
+            true,
+        );
+
+        let mode = fs::metadata(dir.join(FILE)).unwrap().permissions().mode();
+        assert_eq!(mode & EXECUTABLE_BITS != 0, executable, "{WRONG_RESULT}");
+    }
+
+    fn stage_ids(repo: &Repo) -> Option<ConflictStages> {
+        repo.conflict_sides(FILE).unwrap().map(|sides| sides.stages)
+    }
+
+    #[test_case(Resolution::Choice(Choice::Current) ; "current")]
+    #[test_case(Resolution::Choice(Choice::Incoming) ; "incoming")]
+    #[test_case(Resolution::Contents(RESOLVED_TEXT.to_owned()) ; "edited contents")]
+    fn a_resolution_refuses_a_file_saved_meanwhile_and_keeps_it(resolution: Resolution) {
+        let (tmp, repo, _) = conflicted(Operation::Merge, Edit::Text);
+        let root = Root::new(tmp.path()).unwrap();
+        let expected = expected(&repo, &root);
+        let stages = stage_ids(&repo);
+        let dir = tmp.path().to_owned();
+        MEANWHILE.set(Some(Box::new(move || {
+            fs::write(dir.join(FILE), SAVED_TEXT).unwrap();
+        })));
+
+        let refused = repo.resolve(&root, FILE, &resolution, &expected, true);
+
+        assert!(matches!(refused, Err(ResolveError::Stale)), "{NOT_STALE}");
+        assert_eq!(
+            fs::read_to_string(tmp.path().join(FILE)).unwrap(),
+            SAVED_TEXT,
+            "{NOT_KEPT}"
+        );
+        assert_eq!(stage_ids(&repo), stages, "{NOT_KEPT}");
+    }
+
+    #[test_case(Choice::Current ; "current")]
+    #[test_case(Choice::Incoming ; "incoming")]
+    fn a_resolution_refuses_stages_recorded_meanwhile_and_keeps_the_file(choice: Choice) {
+        let (tmp, repo, _) = conflicted(Operation::Merge, Edit::Text);
+        let root = Root::new(tmp.path()).unwrap();
+        let expected = expected(&repo, &root);
+        let on_disk = fs::read(tmp.path().join(FILE)).unwrap();
+        let other = repo.clone();
+        MEANWHILE.set(Some(Box::new(move || {
+            other.record_conflict(FILE, SWAPPED_STAGES).unwrap();
+        })));
+
+        let refused = repo.resolve(&root, FILE, &Resolution::Choice(choice), &expected, true);
+
+        assert!(matches!(refused, Err(ResolveError::Stale)), "{NOT_STALE}");
+        assert_eq!(
+            fs::read(tmp.path().join(FILE)).unwrap(),
+            on_disk,
+            "{NOT_KEPT}"
+        );
+        let sides = repo.conflict_sides(FILE).unwrap().unwrap();
+        assert_eq!(
+            [sides.base, sides.current, sides.incoming],
+            SWAPPED_STAGES.map(|stage| stage.map(str::to_owned)),
+            "{NOT_KEPT}"
+        );
+    }
+
+    #[test_case(Resolution::Choice(Choice::Current) ; "current")]
+    #[test_case(Resolution::Choice(Choice::Incoming) ; "incoming")]
+    #[test_case(Resolution::Choice(Choice::Delete) ; "delete")]
+    #[test_case(Resolution::Contents(RESOLVED_TEXT.to_owned()) ; "edited contents")]
+    fn a_resolution_whose_index_cannot_be_written_puts_the_file_back(resolution: Resolution) {
+        let (tmp, repo, _) = conflicted(Operation::Merge, Edit::Text);
+        let root = Root::new(tmp.path()).unwrap();
+        let expected = expected(&repo, &root);
+        let on_disk = fs::read(tmp.path().join(FILE)).unwrap();
+        let stages = stage_ids(&repo);
+        FAIL_INDEX_WRITE.set(true);
+
+        let refused = repo.resolve(&root, FILE, &resolution, &expected, true);
+
+        assert!(
+            matches!(&refused, Err(ResolveError::Scm(ScmError::Write(message))) if message == INDEX_WRITE_FAILED),
+            "{refused:?}"
+        );
+        assert_eq!(
+            fs::read(tmp.path().join(FILE)).unwrap(),
+            on_disk,
+            "{NOT_KEPT}"
+        );
+        assert_eq!(stage_ids(&repo), stages, "{NOT_KEPT}");
+        assert_eq!(
+            fs::read_dir(tmp.path()).unwrap().count(),
+            CHECKOUT_ENTRIES,
+            "{NOT_KEPT}"
+        );
     }
 }

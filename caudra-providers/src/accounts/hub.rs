@@ -21,6 +21,7 @@ use caudra_storage::accounts::{
     list_accounts, load_account,
 };
 use caudra_storage::auth::OAuthTokens;
+use caudra_storage::log::HIDDEN_URL;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -36,6 +37,7 @@ use crate::providers::{custom, dynamic};
 
 type Refresh = fn(&OAuthTokens) -> Result<OAuthTokens, AgentError>;
 
+const NO_HUB: &str = "no hub lends this server";
 const NOT_LEASABLE: &str = "a hub lends a Copilot account only when its own GitHub sign-in got the token, never one from gh, the environment, or a paste";
 
 /// How a hub account signs in, which is all a node learns of it before a
@@ -239,6 +241,50 @@ pub trait HubCredentials: Send + Sync {
     fn lent_mcp(&self) -> LentMcp {
         LentMcp::default()
     }
+
+    /// What the lent MCP server `server` signs in with, for the lend
+    /// [`LentMcpServer::definition`] names as `lend`: the one held, unless
+    /// it is `rejected`, the one the server just turned away, else a new
+    /// lease asked of the hub. Blocks, so async code calls it off the
+    /// runtime's workers.
+    fn lent_mcp_credential(
+        &self,
+        _server: &str,
+        _lend: &str,
+        _rejected: Option<&LentMcpCredential>,
+    ) -> Result<LentMcpCredential, LentMcpRefusal> {
+        Err(LentMcpRefusal::Refused(NO_HUB.into()))
+    }
+}
+
+/// What a hub lends a node for one of its MCP servers: its own OAuth
+/// sign-in's access token, or the values of its headers by name. No
+/// `Debug` output shows either.
+#[derive(Clone, PartialEq, Eq)]
+pub enum LentMcpCredential {
+    Bearer(String),
+    Headers(BTreeMap<String, String>),
+}
+
+impl fmt::Debug for LentMcpCredential {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::Bearer(_) => "LentMcpCredential::Bearer",
+            Self::Headers(_) => "LentMcpCredential::Headers",
+        })
+    }
+}
+
+/// Why a node holds nothing to sign in to a lent MCP server with.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum LentMcpRefusal {
+    /// The hub is signed out of the server, or the server refused the
+    /// hub's sign-in when the hub renewed it, until someone signs in on
+    /// the hub again.
+    #[error("the hub that lends this server is signed out of it; sign in to it on the hub")]
+    SignedOut,
+    #[error("{0}")]
+    Refused(String),
 }
 
 /// How a lent MCP server signs in.
@@ -254,14 +300,39 @@ pub enum LentMcpAuth {
 /// private address, how it signs in, and `definition`, which binds it to
 /// its lend: the tenure the hub lent it in and the digest of its
 /// definition, which whatever it signs in with is leased for alone.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// `url_mark`, the hub's mark of a URL it read from a variable or a file,
+/// marks one this process sends to but never shows or logs.
+#[derive(Clone, PartialEq, Eq)]
 pub struct LentMcpServer {
     pub name: String,
     pub url: String,
+    pub url_mark: Option<String>,
     pub timeout_ms: u64,
     pub allow_private: bool,
     pub auth: LentMcpAuth,
     pub definition: String,
+}
+
+/// Shows a hidden URL as [`HIDDEN_URL`].
+impl fmt::Debug for LentMcpServer {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("LentMcpServer")
+            .field("name", &self.name)
+            .field(
+                "url",
+                &match self.url_mark {
+                    Some(_) => HIDDEN_URL,
+                    None => &self.url,
+                },
+            )
+            .field("url_mark", &self.url_mark)
+            .field("timeout_ms", &self.timeout_ms)
+            .field("allow_private", &self.allow_private)
+            .field("auth", &self.auth)
+            .field("definition", &self.definition)
+            .finish()
+    }
 }
 
 /// A server the managing hub lends that this node refused, and the code
@@ -285,6 +356,18 @@ pub fn lent_mcp() -> LentMcp {
     hub_credentials()
         .map(|hub| hub.lent_mcp())
         .unwrap_or_default()
+}
+
+/// [`HubCredentials::lent_mcp_credential`] of the installed one, refused
+/// without one.
+pub fn lent_mcp_credential(
+    server: &str,
+    lend: &str,
+    rejected: Option<&LentMcpCredential>,
+) -> Result<LentMcpCredential, LentMcpRefusal> {
+    hub_credentials()
+        .ok_or_else(|| LentMcpRefusal::Refused(NO_HUB.into()))?
+        .lent_mcp_credential(server, lend, rejected)
 }
 
 /// A decision or embedding endpoint the managing hub lends, as this process
