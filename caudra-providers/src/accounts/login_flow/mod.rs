@@ -19,8 +19,8 @@ use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
 use caudra_config::providers::{ProvidersConfig, resolve_api_key_env};
-use caudra_storage::accounts::{AccountIdentity, StoredSecret};
 use caudra_storage::auth::ProviderCredentials;
+use caudra_storage::credentials::{AccountIdentity, StoredSecret};
 
 pub use error::{LoginError, LoginErrorKind};
 

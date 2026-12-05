@@ -11,12 +11,12 @@ use caudra_providers::Timeouts;
 use caudra_providers::accounts::login_flow::{LoginInput, LoginOptions, LoginRequest, begin};
 use caudra_providers::accounts::{
     AccountKind, AccountStatus, AccountTier, LoginCredential, LoginTarget, PoolStatus, SavedLogin,
-    fetch_account_usage, login_target, pool_status, rename_account, save_login, select_account,
+    fetch_account_usage, login_target, pool_status, rename_credential, save_login, select_account,
     sign_out,
 };
 use caudra_storage::StateDir;
-use caudra_storage::accounts::{AccountIdentity, AccountName, AccountSelection};
 use caudra_storage::auth::now_millis;
+use caudra_storage::credentials::{AccountIdentity, CredentialName, CredentialSelection};
 
 use super::subcmd::PROVIDER_SLUG_WIDTH;
 
@@ -96,7 +96,7 @@ fn render_pool(slug: &str, display: &str, pool: &PoolStatus, now_ms: u64) -> Str
         .max()
         .unwrap_or_default();
     for account in &pool.accounts {
-        let pinned = matches!(&pool.selection, AccountSelection::Pinned(name) if name.as_str() == account.name);
+        let pinned = matches!(&pool.selection, CredentialSelection::Pinned(name) if name.as_str() == account.name);
         let marker = if pinned {
             PINNED_MARKER
         } else {
@@ -116,9 +116,9 @@ fn render_pool(slug: &str, display: &str, pool: &PoolStatus, now_ms: u64) -> Str
 /// unsaid.
 fn selection_label(pool: &PoolStatus) -> Option<String> {
     let label = match &pool.selection {
-        AccountSelection::Auto if pool.accounts.len() < 2 => return None,
-        AccountSelection::Auto => format!("auto, {}", pool.strategy.as_str()),
-        AccountSelection::Pinned(name) => format!("pinned to {name}"),
+        CredentialSelection::Auto if pool.accounts.len() < 2 => return None,
+        CredentialSelection::Auto => format!("auto, {}", pool.strategy.as_str()),
+        CredentialSelection::Pinned(name) => format!("pinned to {name}"),
     };
     Some(if pool.overridden {
         format!("{label} for this run")
@@ -189,10 +189,10 @@ fn format_wait(millis: u64) -> String {
 pub(super) fn use_account(
     storage: &StateDir,
     slug: &str,
-    selection: &AccountSelection,
+    selection: &CredentialSelection,
 ) -> Result<()> {
     let pool = pool_status(slug, None)?;
-    if let AccountSelection::Pinned(name) = selection {
+    if let CredentialSelection::Pinned(name) = selection {
         match pool
             .accounts
             .iter()
@@ -214,8 +214,8 @@ pub(super) fn use_account(
     }
     select_account(storage, slug, selection)?;
     match selection {
-        AccountSelection::Auto => println!("{slug} now switches accounts automatically."),
-        AccountSelection::Pinned(name) => println!("{slug} now uses account `{name}`."),
+        CredentialSelection::Auto => println!("{slug} now switches accounts automatically."),
+        CredentialSelection::Pinned(name) => println!("{slug} now uses account `{name}`."),
     }
     if pool.overridden {
         println!("--account or CAUDRA_ACCOUNT still decides for the run that sets it.");
@@ -226,10 +226,10 @@ pub(super) fn use_account(
 pub(super) fn rename(
     storage: &StateDir,
     slug: &str,
-    from: &AccountName,
-    to: &AccountName,
+    from: &CredentialName,
+    to: &CredentialName,
 ) -> Result<()> {
-    rename_account(storage, slug, from, to)?;
+    rename_credential(storage, slug, from, to)?;
     println!("Renamed {slug} account `{from}` to `{to}`.");
     Ok(())
 }
@@ -239,7 +239,7 @@ pub(super) fn rename(
 pub(super) fn logout(
     storage: &StateDir,
     slug: &str,
-    name: Option<AccountName>,
+    name: Option<CredentialName>,
     all: bool,
 ) -> Result<()> {
     let pool = pool_status(slug, None)?;
@@ -253,7 +253,7 @@ pub(super) fn logout(
             )
         })
         .collect();
-    let targets: Vec<AccountName> = match name {
+    let targets: Vec<CredentialName> = match name {
         Some(name) => {
             if let Some(account) = pool.accounts.iter().find(|account| {
                 account.name == name.as_str() && account.kind == AccountKind::EnvKey
@@ -273,7 +273,7 @@ pub(super) fn logout(
             [only] => vec![only.name.parse()?],
             _ if all => stored
                 .iter()
-                .map(|account| account.name.parse::<AccountName>())
+                .map(|account| account.name.parse::<CredentialName>())
                 .collect::<Result<Vec<_>, _>>()?,
             many => {
                 let names: Vec<&str> = many.iter().map(|account| account.name.as_str()).collect();
@@ -304,7 +304,7 @@ pub(super) fn save_key(
     storage: &StateDir,
     slug: &str,
     api_key: String,
-    name: Option<AccountName>,
+    name: Option<CredentialName>,
 ) -> Result<SavedLogin> {
     let request = LoginRequest::ApiKey {
         provider: slug.to_owned(),
@@ -319,7 +319,7 @@ pub(super) fn save(
     storage: &StateDir,
     slug: &str,
     login: LoginCredential,
-    name: Option<AccountName>,
+    name: Option<CredentialName>,
 ) -> Result<SavedLogin> {
     let name = match name {
         Some(name) => Some(name),
@@ -341,7 +341,7 @@ pub(super) fn save(
 /// Which account a login with no `--name` is for. A provider with accounts a
 /// login can renew asks at a terminal; anywhere else, or with none, the
 /// login lands as [`login_name`] decides.
-pub(super) fn pick_account(slug: &str) -> Result<Option<AccountName>> {
+pub(super) fn pick_account(slug: &str) -> Result<Option<CredentialName>> {
     if !io::stdin().is_terminal() {
         return Ok(None);
     }
@@ -375,7 +375,7 @@ pub(super) fn pick_account(slug: &str) -> Result<Option<AccountName>> {
 
 /// "Add an account" and a way to sign in again to each account a login can
 /// renew, or nothing while there is none.
-fn account_menu(accounts: &[AccountStatus]) -> Vec<(String, Option<AccountName>)> {
+fn account_menu(accounts: &[AccountStatus]) -> Vec<(String, Option<CredentialName>)> {
     let again: Vec<_> = accounts
         .iter()
         .filter_map(|account| {
@@ -415,7 +415,7 @@ fn login_name(
     storage: &StateDir,
     slug: &str,
     login: &LoginCredential,
-) -> Result<Option<AccountName>> {
+) -> Result<Option<CredentialName>> {
     let LoginTarget::New(suggested) = login_target(storage, slug, login)? else {
         return Ok(None);
     };
@@ -440,7 +440,7 @@ fn login_name(
     if typed.is_empty() {
         return Ok(Some(default));
     }
-    let name: AccountName = typed.parse().context("account name")?;
+    let name: CredentialName = typed.parse().context("account name")?;
     let taken = accounts
         .iter()
         .any(|account| account.name == name.as_str() && account.kind != AccountKind::SignedOut);
@@ -508,7 +508,7 @@ mod tests {
         }
     }
 
-    fn pool(selection: AccountSelection, accounts: Vec<AccountStatus>) -> PoolStatus {
+    fn pool(selection: CredentialSelection, accounts: Vec<AccountStatus>) -> PoolStatus {
         PoolStatus {
             provider: SLUG.into(),
             selection,
@@ -522,16 +522,16 @@ mod tests {
         }
     }
 
-    fn pinned(name: &str) -> AccountSelection {
-        AccountSelection::Pinned(name.parse().unwrap())
+    fn pinned(name: &str) -> CredentialSelection {
+        CredentialSelection::Pinned(name.parse().unwrap())
     }
 
-    #[test_case(AccountSelection::Auto, 1, false => None ; "auto_alone_goes_unsaid")]
-    #[test_case(AccountSelection::Auto, 2, false => Some("auto, ordered".to_owned()) ; "auto_names_the_strategy")]
+    #[test_case(CredentialSelection::Auto, 1, false => None ; "auto_alone_goes_unsaid")]
+    #[test_case(CredentialSelection::Auto, 2, false => Some("auto, ordered".to_owned()) ; "auto_names_the_strategy")]
     #[test_case(pinned(PERSONAL), 1, false => Some("pinned to personal".to_owned()) ; "a_pin_is_always_said")]
     #[test_case(pinned(PERSONAL), 2, true => Some("pinned to personal for this run".to_owned()) ; "an_override_says_it_is_for_this_run")]
     fn the_selection_is_said_when_it_matters(
-        selection: AccountSelection,
+        selection: CredentialSelection,
         accounts: usize,
         overridden: bool,
     ) -> Option<String> {

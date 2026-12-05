@@ -1,4 +1,4 @@
-//! One credential file per named account, `auth/accounts/<provider>/<name>.json`,
+//! One credential file per named credential, `auth/credentials/<provider>/<name>.json`,
 //! owner-only, beside the `<name>.lock` its writers serialize on.
 
 use std::ffi::OsStr;
@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
-use super::{AccountId, AccountIdentity, AccountName, validate_provider_slug};
+use super::{AccountIdentity, CredentialId, CredentialName, validate_provider_slug};
 use crate::auth::{
     AUTH_DIR, AUTH_FILE_MODE, OAuthTokens, ProviderCredentials, delete_auth,
     read_private_credential, save_auth,
@@ -20,18 +20,18 @@ use crate::{
     try_exclusive_state_lock,
 };
 
-const ACCOUNTS_DIR: &str = "accounts";
+const CREDENTIALS_DIR: &str = "credentials";
 const RECORD_VERSION: u32 = 1;
 const MAX_RECORD_BYTES: usize = 64 * 1024;
 pub(super) const RECORD_EXTENSION: &str = "json";
 pub(super) const LOCK_EXTENSION: &str = "lock";
 /// Beside the provider directories, where no listing takes it for one.
-const EDITS_LOCK: &str = "edits.lock";
+pub(super) const EDITS_LOCK: &str = "edits.lock";
 /// Every edit holds the lock for one file write and one row, so a longer
 /// wait means another process is stuck.
-const EDITS_LOCK_WAIT: Duration = Duration::from_secs(2);
+pub(super) const EDITS_LOCK_WAIT: Duration = Duration::from_secs(2);
 
-/// What signs an account in. Tagged by `kind` so a record names its own
+/// What signs a credential in. Tagged by `kind` so a record names its own
 /// shape rather than leaving a reader to sniff fields.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind")]
@@ -43,10 +43,10 @@ pub enum StoredSecret {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StoredAccount {
+pub struct StoredCredential {
     pub secret: StoredSecret,
     pub identity: AccountIdentity,
-    /// Unix milliseconds of the first login, which orders the accounts no
+    /// Unix milliseconds of the first login, which orders the credentials no
     /// configuration places.
     pub created_at: u64,
 }
@@ -70,13 +70,17 @@ struct Record {
     created_at: u64,
 }
 
-fn accounts_root(dir: &StateDir) -> PathBuf {
-    dir.persistent_path().join(AUTH_DIR).join(ACCOUNTS_DIR)
+pub(super) fn credentials_root(dir: &StateDir) -> PathBuf {
+    dir.persistent_path().join(AUTH_DIR).join(CREDENTIALS_DIR)
 }
 
-fn account_file(dir: &StateDir, id: &AccountId, extension: &str) -> Result<PathBuf, StorageError> {
+fn credential_file(
+    dir: &StateDir,
+    id: &CredentialId,
+    extension: &str,
+) -> Result<PathBuf, StorageError> {
     validate_provider_slug(&id.provider)?;
-    Ok(accounts_root(dir)
+    Ok(credentials_root(dir)
         .join(&id.provider)
         .join(format!("{}.{extension}", id.name)))
 }
@@ -89,136 +93,145 @@ fn record_exists(path: &Path) -> Result<bool, StorageError> {
     }
 }
 
-fn read_account(path: &Path) -> Result<Option<StoredAccount>, StorageError> {
-    let Some(data) =
-        read_private_credential(path, MAX_RECORD_BYTES, StorageError::InvalidAccountRecord)?
+fn read_credential(path: &Path) -> Result<Option<StoredCredential>, StorageError> {
+    let Some(data) = read_private_credential(
+        path,
+        MAX_RECORD_BYTES,
+        StorageError::InvalidCredentialRecord,
+    )?
     else {
         return Ok(None);
     };
     let record: Record = serde_json::from_str(&data).map_err(|error| {
-        StorageError::InvalidAccountRecord(format!("{}: {error}", path.display()))
+        StorageError::InvalidCredentialRecord(format!("{}: {error}", path.display()))
     })?;
     if record.version != RECORD_VERSION {
-        return Err(StorageError::InvalidAccountRecord(format!(
+        return Err(StorageError::InvalidCredentialRecord(format!(
             "{}: record version {} is not {RECORD_VERSION}; a newer Caudra wrote it",
             path.display(),
             record.version
         )));
     }
-    Ok(Some(StoredAccount {
+    Ok(Some(StoredCredential {
         secret: record.secret,
         identity: record.identity,
         created_at: record.created_at,
     }))
 }
 
-pub fn load_account(dir: &StateDir, id: &AccountId) -> Result<Option<StoredAccount>, StorageError> {
-    read_account(&account_file(dir, id, RECORD_EXTENSION)?)
-}
-
-pub(super) fn account_exists(dir: &StateDir, id: &AccountId) -> Result<bool, StorageError> {
-    record_exists(&account_file(dir, id, RECORD_EXTENSION)?)
-}
-
-pub fn save_account(
+pub fn load_credential(
     dir: &StateDir,
-    id: &AccountId,
-    account: &StoredAccount,
+    id: &CredentialId,
+) -> Result<Option<StoredCredential>, StorageError> {
+    read_credential(&credential_file(dir, id, RECORD_EXTENSION)?)
+}
+
+pub(super) fn credential_exists(dir: &StateDir, id: &CredentialId) -> Result<bool, StorageError> {
+    record_exists(&credential_file(dir, id, RECORD_EXTENSION)?)
+}
+
+pub fn save_credential(
+    dir: &StateDir,
+    id: &CredentialId,
+    credential: &StoredCredential,
 ) -> Result<(), StorageError> {
-    let _lock = lock_account(dir, id)?;
-    write_account_locked(dir, id, account)
+    let _lock = lock_credential(dir, id)?;
+    write_credential_locked(dir, id, credential)
 }
 
-/// For a caller already holding [`lock_account`].
-pub fn write_account_locked(
+/// For a caller already holding [`lock_credential`].
+pub fn write_credential_locked(
     dir: &StateDir,
-    id: &AccountId,
-    account: &StoredAccount,
+    id: &CredentialId,
+    credential: &StoredCredential,
 ) -> Result<(), StorageError> {
     save_auth(
-        &account_file(dir, id, RECORD_EXTENSION)?,
+        &credential_file(dir, id, RECORD_EXTENSION)?,
         &RecordRef {
             version: RECORD_VERSION,
-            secret: &account.secret,
-            identity: &account.identity,
-            created_at: account.created_at,
+            secret: &credential.secret,
+            identity: &credential.identity,
+            created_at: credential.created_at,
         },
     )
 }
 
-/// Replaces a refreshed OAuth account's tokens and keeps who it is and when
-/// it was added. For a caller already holding [`lock_account`]. A refresh
-/// that lost a race with logout must not bring the account back, so a missing
-/// account is an error rather than a fresh record.
-pub fn save_account_tokens_locked(
+/// Replaces a refreshed OAuth credential's tokens and keeps who it is and when
+/// it was added. For a caller already holding [`lock_credential`]. A refresh
+/// that lost a race with logout must not bring the credential back, so a missing
+/// credential is an error rather than a fresh record.
+pub fn save_credential_tokens_locked(
     dir: &StateDir,
-    id: &AccountId,
+    id: &CredentialId,
     tokens: &OAuthTokens,
 ) -> Result<(), StorageError> {
-    let mut account =
-        load_account(dir, id)?.ok_or_else(|| StorageError::NotFound(format!("account {id}")))?;
-    if !matches!(account.secret, StoredSecret::OAuth(_)) {
-        return Err(StorageError::InvalidAccountRecord(format!(
+    let mut credential = load_credential(dir, id)?
+        .ok_or_else(|| StorageError::NotFound(format!("credential {id}")))?;
+    if !matches!(credential.secret, StoredSecret::OAuth(_)) {
+        return Err(StorageError::InvalidCredentialRecord(format!(
             "{id} holds an API key, so it has no OAuth tokens to refresh"
         )));
     }
-    account.secret = StoredSecret::OAuth(tokens.clone());
-    write_account_locked(dir, id, &account)
+    credential.secret = StoredSecret::OAuth(tokens.clone());
+    write_credential_locked(dir, id, &credential)
 }
 
-pub fn lock_account(dir: &StateDir, id: &AccountId) -> Result<File, StorageError> {
-    exclusive_state_lock(&account_file(dir, id, LOCK_EXTENSION)?, AUTH_FILE_MODE)
+pub fn lock_credential(dir: &StateDir, id: &CredentialId) -> Result<File, StorageError> {
+    exclusive_state_lock(&credential_file(dir, id, LOCK_EXTENSION)?, AUTH_FILE_MODE)
 }
 
-pub fn try_lock_account(dir: &StateDir, id: &AccountId) -> Result<Option<File>, StorageError> {
-    try_exclusive_state_lock(&account_file(dir, id, LOCK_EXTENSION)?, AUTH_FILE_MODE)
+pub fn try_lock_credential(
+    dir: &StateDir,
+    id: &CredentialId,
+) -> Result<Option<File>, StorageError> {
+    try_exclusive_state_lock(&credential_file(dir, id, LOCK_EXTENSION)?, AUTH_FILE_MODE)
 }
 
-/// Holds every other change of the accounts' order, strategy, thresholds or
+/// Holds every other change of the credentials' order, strategy, thresholds or
 /// selection, in this process and any other on the same state directory,
 /// until dropped, so a change checked against a revision cannot interleave
 /// with another. Waits a moment, then refuses with
-/// [`StorageError::AccountsBusy`].
-pub fn lock_account_edits(dir: &StateDir) -> Result<File, StorageError> {
-    let path = accounts_root(dir).join(EDITS_LOCK);
+/// [`StorageError::CredentialsBusy`].
+pub fn lock_credential_edits(dir: &StateDir) -> Result<File, StorageError> {
+    let path = credentials_root(dir).join(EDITS_LOCK);
     lock_until(Instant::now() + EDITS_LOCK_WAIT, || {
         try_exclusive_state_lock(&path, AUTH_FILE_MODE)
     })?
-    .ok_or(StorageError::AccountsBusy)
+    .ok_or(StorageError::CredentialsBusy)
 }
 
-pub fn delete_account(dir: &StateDir, id: &AccountId) -> Result<bool, StorageError> {
-    let _lock = lock_account(dir, id)?;
-    delete_auth(&account_file(dir, id, RECORD_EXTENSION)?)
+pub fn delete_credential(dir: &StateDir, id: &CredentialId) -> Result<bool, StorageError> {
+    let _lock = lock_credential(dir, id)?;
+    delete_auth(&credential_file(dir, id, RECORD_EXTENSION)?)
 }
 
 /// Both locks are taken in name order, so two renames of the same pair in
 /// opposite directions cannot deadlock.
-pub fn rename_account(
+pub fn rename_credential(
     dir: &StateDir,
     provider: &str,
-    from: &AccountName,
-    to: &AccountName,
+    from: &CredentialName,
+    to: &CredentialName,
 ) -> Result<(), StorageError> {
-    let source = AccountId::new(provider, from.clone());
-    let target = AccountId::new(provider, to.clone());
+    let source = CredentialId::new(provider, from.clone());
+    let target = CredentialId::new(provider, to.clone());
     if from == to {
-        return Err(StorageError::AccountExists(target.to_string()));
+        return Err(StorageError::CredentialExists(target.to_string()));
     }
     let (first, second) = if from < to {
         (&source, &target)
     } else {
         (&target, &source)
     };
-    let _first = lock_account(dir, first)?;
-    let _second = lock_account(dir, second)?;
-    let destination = account_file(dir, &target, RECORD_EXTENSION)?;
+    let _first = lock_credential(dir, first)?;
+    let _second = lock_credential(dir, second)?;
+    let destination = credential_file(dir, &target, RECORD_EXTENSION)?;
     if record_exists(&destination)? {
-        return Err(StorageError::AccountExists(target.to_string()));
+        return Err(StorageError::CredentialExists(target.to_string()));
     }
-    let origin = account_file(dir, &source, RECORD_EXTENSION)?;
+    let origin = credential_file(dir, &source, RECORD_EXTENSION)?;
     if !record_exists(&origin)? {
-        return Err(StorageError::NotFound(format!("account {source}")));
+        return Err(StorageError::NotFound(format!("credential {source}")));
     }
     durable_rename(&origin, &destination)?;
     sync_parent_dir(&destination);
@@ -226,33 +239,33 @@ pub fn rename_account(
 }
 
 /// Oldest first, then by name. An unreadable entry is skipped with a warning
-/// so one damaged file does not hide every other account.
-pub fn list_accounts(
+/// so one damaged file does not hide every other credential.
+pub fn list_credentials(
     dir: &StateDir,
     provider: &str,
-) -> Result<Vec<(AccountName, StoredAccount)>, StorageError> {
+) -> Result<Vec<(CredentialName, StoredCredential)>, StorageError> {
     validate_provider_slug(provider)?;
-    let mut accounts = Vec::new();
-    for path in record_paths(&accounts_root(dir).join(provider))? {
+    let mut credentials = Vec::new();
+    for path in record_paths(&credentials_root(dir).join(provider))? {
         match read_entry(&path) {
-            Ok(Some(entry)) => accounts.push(entry),
+            Ok(Some(entry)) => credentials.push(entry),
             Ok(None) => {}
             Err(error) => {
-                warn!(path = %path.display(), %error, "skipping unreadable account credential");
+                warn!(path = %path.display(), %error, "skipping an unreadable credential");
             }
         }
     }
-    accounts.sort_by(|(left_name, left), (right_name, right)| {
+    credentials.sort_by(|(left_name, left), (right_name, right)| {
         left.created_at
             .cmp(&right.created_at)
             .then_with(|| left_name.cmp(right_name))
     });
-    Ok(accounts)
+    Ok(credentials)
 }
 
-/// Providers with at least one stored account, sorted.
-pub fn list_account_providers(dir: &StateDir) -> Result<Vec<String>, StorageError> {
-    let entries = match fs::read_dir(accounts_root(dir)) {
+/// Providers with at least one stored credential, sorted.
+pub fn list_credential_providers(dir: &StateDir) -> Result<Vec<String>, StorageError> {
+    let entries = match fs::read_dir(credentials_root(dir)) {
         Ok(entries) => entries,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(error.into()),
@@ -290,10 +303,10 @@ fn record_paths(directory: &Path) -> Result<Vec<PathBuf>, StorageError> {
     Ok(paths)
 }
 
-fn read_entry(path: &Path) -> Result<Option<(AccountName, StoredAccount)>, StorageError> {
+fn read_entry(path: &Path) -> Result<Option<(CredentialName, StoredCredential)>, StorageError> {
     let stem = path.file_stem().and_then(OsStr::to_str).unwrap_or_default();
-    let name = AccountName::new(stem)?;
-    Ok(read_account(path)?.map(|account| (name, account)))
+    let name = CredentialName::new(stem)?;
+    Ok(read_credential(path)?.map(|credential| (name, credential)))
 }
 
 #[cfg(test)]
@@ -324,11 +337,11 @@ mod tests {
     const GROUP_READABLE: u32 = 0o640;
     #[cfg(unix)]
     const MODE_MASK: u32 = 0o777;
-    const ROUND_TRIPS: &str = "a stored account must load back exactly as written";
+    const ROUND_TRIPS: &str = "a stored credential must load back exactly as written";
     const KIND_TAGGED: &str = "a record must name its own kind";
     const REFUSED: &str = "an unsafe credential file must be refused, not read";
-    const TARGET_KEPT: &str = "a refused rename must leave both accounts as they were";
-    const LIST_ORDER: &str = "accounts list oldest first, then by name";
+    const TARGET_KEPT: &str = "a refused rename must leave both credentials as they were";
+    const LIST_ORDER: &str = "credentials list oldest first, then by name";
     const TOKENS_KEEP_IDENTITY: &str = "refreshed tokens must keep identity and created_at";
 
     fn state() -> (TempDir, StateDir) {
@@ -337,8 +350,8 @@ mod tests {
         (temp, dir)
     }
 
-    fn id(provider: &str, name: &str) -> AccountId {
-        AccountId::new(provider, AccountName::new(name).unwrap())
+    fn id(provider: &str, name: &str) -> CredentialId {
+        CredentialId::new(provider, CredentialName::new(name).unwrap())
     }
 
     fn tokens(access: &str) -> OAuthTokens {
@@ -350,8 +363,8 @@ mod tests {
         }
     }
 
-    fn oauth(created_at: u64) -> StoredAccount {
-        StoredAccount {
+    fn oauth(created_at: u64) -> StoredCredential {
+        StoredCredential {
             secret: StoredSecret::OAuth(tokens(ACCESS)),
             identity: AccountIdentity {
                 email: Some(EMAIL.into()),
@@ -361,8 +374,8 @@ mod tests {
         }
     }
 
-    fn api_key(created_at: u64) -> StoredAccount {
-        StoredAccount {
+    fn api_key(created_at: u64) -> StoredCredential {
+        StoredCredential {
             secret: StoredSecret::ApiKey(ProviderCredentials {
                 api_key: API_KEY.into(),
                 host: Some(HOST.into()),
@@ -373,24 +386,24 @@ mod tests {
         }
     }
 
-    fn record_path(dir: &StateDir, account: &AccountId) -> PathBuf {
-        account_file(dir, account, RECORD_EXTENSION).unwrap()
+    fn record_path(dir: &StateDir, credential: &CredentialId) -> PathBuf {
+        credential_file(dir, credential, RECORD_EXTENSION).unwrap()
     }
 
     #[test_case(oauth(CREATED_AT), "oauth" ; "oauth")]
     #[test_case(api_key(CREATED_AT), "api_key" ; "api_key")]
-    fn accounts_round_trip_tagged_by_kind(account: StoredAccount, kind: &str) {
+    fn credentials_round_trip_tagged_by_kind(credential: StoredCredential, kind: &str) {
         let (_temp, dir) = state();
-        let account_id = id(PROVIDER, PERSONAL);
+        let credential_id = id(PROVIDER, PERSONAL);
 
-        save_account(&dir, &account_id, &account).unwrap();
+        save_credential(&dir, &credential_id, &credential).unwrap();
 
         assert_eq!(
-            load_account(&dir, &account_id).unwrap(),
-            Some(account),
+            load_credential(&dir, &credential_id).unwrap(),
+            Some(credential),
             "{ROUND_TRIPS}"
         );
-        let path = record_path(&dir, &account_id);
+        let path = record_path(&dir, &credential_id);
         let written: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(written["kind"], kind, "{KIND_TAGGED}");
         assert_eq!(written["version"], RECORD_VERSION, "{KIND_TAGGED}");
@@ -405,9 +418,12 @@ mod tests {
     }
 
     #[test]
-    fn missing_accounts_load_as_none() {
+    fn missing_credentials_load_as_none() {
         let (_temp, dir) = state();
-        assert_eq!(load_account(&dir, &id(PROVIDER, PERSONAL)).unwrap(), None);
+        assert_eq!(
+            load_credential(&dir, &id(PROVIDER, PERSONAL)).unwrap(),
+            None
+        );
     }
 
     #[test_case(".." ; "parent")]
@@ -415,11 +431,11 @@ mod tests {
     fn provider_slugs_are_validated_before_any_path(provider: &str) {
         let (_temp, dir) = state();
         assert!(matches!(
-            save_account(&dir, &id(provider, PERSONAL), &oauth(CREATED_AT)),
+            save_credential(&dir, &id(provider, PERSONAL), &oauth(CREATED_AT)),
             Err(StorageError::InvalidProviderSlug(_))
         ));
         assert!(matches!(
-            list_accounts(&dir, provider),
+            list_credentials(&dir, provider),
             Err(StorageError::InvalidProviderSlug(_))
         ));
     }
@@ -427,32 +443,32 @@ mod tests {
     #[test]
     fn unsupported_versions_are_refused() {
         let (_temp, dir) = state();
-        let account_id = id(PROVIDER, PERSONAL);
-        save_account(&dir, &account_id, &api_key(CREATED_AT)).unwrap();
-        let path = record_path(&dir, &account_id);
+        let credential_id = id(PROVIDER, PERSONAL);
+        save_credential(&dir, &credential_id, &api_key(CREATED_AT)).unwrap();
+        let path = record_path(&dir, &credential_id);
         let mut record: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         record["version"] = json!(RECORD_VERSION + 1);
         save_auth(&path, &record).unwrap();
 
         assert!(matches!(
-            load_account(&dir, &account_id),
-            Err(StorageError::InvalidAccountRecord(_))
+            load_credential(&dir, &credential_id),
+            Err(StorageError::InvalidCredentialRecord(_))
         ));
     }
 
     #[test]
     fn oversized_records_are_refused() {
         let (_temp, dir) = state();
-        let account_id = id(PROVIDER, PERSONAL);
-        let mut account = oauth(CREATED_AT);
-        account.identity.organization = Some("x".repeat(MAX_RECORD_BYTES));
+        let credential_id = id(PROVIDER, PERSONAL);
+        let mut credential = oauth(CREATED_AT);
+        credential.identity.organization = Some("x".repeat(MAX_RECORD_BYTES));
 
-        save_account(&dir, &account_id, &account).unwrap();
+        save_credential(&dir, &credential_id, &credential).unwrap();
 
         assert!(
             matches!(
-                load_account(&dir, &account_id),
-                Err(StorageError::InvalidAccountRecord(_))
+                load_credential(&dir, &credential_id),
+                Err(StorageError::InvalidCredentialRecord(_))
             ),
             "{REFUSED}"
         );
@@ -464,18 +480,18 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
 
         let (_temp, dir) = state();
-        let account_id = id(PROVIDER, PERSONAL);
-        save_account(&dir, &account_id, &oauth(CREATED_AT)).unwrap();
+        let credential_id = id(PROVIDER, PERSONAL);
+        save_credential(&dir, &credential_id, &oauth(CREATED_AT)).unwrap();
         fs::set_permissions(
-            record_path(&dir, &account_id),
+            record_path(&dir, &credential_id),
             fs::Permissions::from_mode(GROUP_READABLE),
         )
         .unwrap();
 
         assert!(
             matches!(
-                load_account(&dir, &account_id),
-                Err(StorageError::InvalidAccountRecord(_))
+                load_credential(&dir, &credential_id),
+                Err(StorageError::InvalidCredentialRecord(_))
             ),
             "{REFUSED}"
         );
@@ -487,15 +503,19 @@ mod tests {
         use std::os::unix::fs::symlink;
 
         let (_temp, dir) = state();
-        let account_id = id(PROVIDER, PERSONAL);
+        let credential_id = id(PROVIDER, PERSONAL);
         let target = id(PROVIDER, WORK);
-        save_account(&dir, &target, &oauth(CREATED_AT)).unwrap();
-        symlink(record_path(&dir, &target), record_path(&dir, &account_id)).unwrap();
+        save_credential(&dir, &target, &oauth(CREATED_AT)).unwrap();
+        symlink(
+            record_path(&dir, &target),
+            record_path(&dir, &credential_id),
+        )
+        .unwrap();
 
         assert!(
             matches!(
-                load_account(&dir, &account_id),
-                Err(StorageError::InvalidAccountRecord(_))
+                load_credential(&dir, &credential_id),
+                Err(StorageError::InvalidCredentialRecord(_))
             ),
             "{REFUSED}"
         );
@@ -504,18 +524,18 @@ mod tests {
     #[test]
     fn refreshed_tokens_keep_identity_and_creation() {
         let (_temp, dir) = state();
-        let account_id = id(PROVIDER, PERSONAL);
-        let account = oauth(CREATED_AT);
-        save_account(&dir, &account_id, &account).unwrap();
+        let credential_id = id(PROVIDER, PERSONAL);
+        let credential = oauth(CREATED_AT);
+        save_credential(&dir, &credential_id, &credential).unwrap();
 
-        let _lock = lock_account(&dir, &account_id).unwrap();
-        save_account_tokens_locked(&dir, &account_id, &tokens(REFRESHED_ACCESS)).unwrap();
+        let _lock = lock_credential(&dir, &credential_id).unwrap();
+        save_credential_tokens_locked(&dir, &credential_id, &tokens(REFRESHED_ACCESS)).unwrap();
 
         assert_eq!(
-            load_account(&dir, &account_id).unwrap(),
-            Some(StoredAccount {
+            load_credential(&dir, &credential_id).unwrap(),
+            Some(StoredCredential {
                 secret: StoredSecret::OAuth(tokens(REFRESHED_ACCESS)),
-                ..account
+                ..credential
             }),
             "{TOKENS_KEEP_IDENTITY}"
         );
@@ -523,68 +543,71 @@ mod tests {
 
     #[test_case(None ; "missing")]
     #[test_case(Some(api_key(CREATED_AT)) ; "api_key")]
-    fn refreshed_tokens_need_an_oauth_account(existing: Option<StoredAccount>) {
+    fn refreshed_tokens_need_an_oauth_credential(existing: Option<StoredCredential>) {
         let (_temp, dir) = state();
-        let account_id = id(PROVIDER, PERSONAL);
-        if let Some(account) = &existing {
-            save_account(&dir, &account_id, account).unwrap();
+        let credential_id = id(PROVIDER, PERSONAL);
+        if let Some(credential) = &existing {
+            save_credential(&dir, &credential_id, credential).unwrap();
         }
 
-        assert!(save_account_tokens_locked(&dir, &account_id, &tokens(ACCESS)).is_err());
-        assert_eq!(load_account(&dir, &account_id).unwrap(), existing);
+        assert!(save_credential_tokens_locked(&dir, &credential_id, &tokens(ACCESS)).is_err());
+        assert_eq!(load_credential(&dir, &credential_id).unwrap(), existing);
     }
 
     /// Two holders on one state directory, as two processes would be: the
     /// second waits, then refuses while the first still holds it.
     #[test]
-    fn account_edits_wait_for_each_other() {
+    fn credential_edits_wait_for_each_other() {
         let (_temp, dir) = state();
-        let held = lock_account_edits(&dir).unwrap();
+        let held = lock_credential_edits(&dir).unwrap();
 
         assert!(matches!(
-            lock_account_edits(&dir),
-            Err(StorageError::AccountsBusy)
+            lock_credential_edits(&dir),
+            Err(StorageError::CredentialsBusy)
         ));
         drop(held);
-        assert!(lock_account_edits(&dir).is_ok());
+        assert!(lock_credential_edits(&dir).is_ok());
     }
 
     #[test]
     fn try_lock_reports_a_held_lock() {
         let (_temp, dir) = state();
-        let account_id = id(PROVIDER, PERSONAL);
-        let held = lock_account(&dir, &account_id).unwrap();
+        let credential_id = id(PROVIDER, PERSONAL);
+        let held = lock_credential(&dir, &credential_id).unwrap();
 
-        assert!(try_lock_account(&dir, &account_id).unwrap().is_none());
+        assert!(try_lock_credential(&dir, &credential_id).unwrap().is_none());
         drop(held);
-        assert!(try_lock_account(&dir, &account_id).unwrap().is_some());
+        assert!(try_lock_credential(&dir, &credential_id).unwrap().is_some());
     }
 
     #[test]
-    fn delete_reports_whether_an_account_was_removed() {
+    fn delete_reports_whether_a_credential_was_removed() {
         let (_temp, dir) = state();
-        let account_id = id(PROVIDER, PERSONAL);
-        save_account(&dir, &account_id, &oauth(CREATED_AT)).unwrap();
+        let credential_id = id(PROVIDER, PERSONAL);
+        save_credential(&dir, &credential_id, &oauth(CREATED_AT)).unwrap();
 
-        assert!(delete_account(&dir, &account_id).unwrap());
-        assert_eq!(load_account(&dir, &account_id).unwrap(), None);
-        assert!(!delete_account(&dir, &account_id).unwrap());
+        assert!(delete_credential(&dir, &credential_id).unwrap());
+        assert_eq!(load_credential(&dir, &credential_id).unwrap(), None);
+        assert!(!delete_credential(&dir, &credential_id).unwrap());
     }
 
     #[test]
     fn rename_moves_the_record() {
         let (_temp, dir) = state();
-        let from = AccountName::new(PERSONAL).unwrap();
-        let to = AccountName::new(TEAM).unwrap();
-        let account = oauth(CREATED_AT);
-        save_account(&dir, &id(PROVIDER, PERSONAL), &account).unwrap();
+        let from = CredentialName::new(PERSONAL).unwrap();
+        let to = CredentialName::new(TEAM).unwrap();
+        let credential = oauth(CREATED_AT);
+        save_credential(&dir, &id(PROVIDER, PERSONAL), &credential).unwrap();
 
-        rename_account(&dir, PROVIDER, &from, &to).unwrap();
+        rename_credential(&dir, PROVIDER, &from, &to).unwrap();
 
-        assert_eq!(load_account(&dir, &id(PROVIDER, PERSONAL)).unwrap(), None);
         assert_eq!(
-            load_account(&dir, &id(PROVIDER, TEAM)).unwrap(),
-            Some(account)
+            load_credential(&dir, &id(PROVIDER, PERSONAL)).unwrap(),
+            None
+        );
+        assert_eq!(
+            load_credential(&dir, &id(PROVIDER, TEAM)).unwrap(),
+            Some(credential)
         );
     }
 
@@ -592,81 +615,81 @@ mod tests {
     #[test_case(PERSONAL, PERSONAL ; "same_name")]
     fn rename_refuses_an_existing_target(from: &str, to: &str) {
         let (_temp, dir) = state();
-        save_account(&dir, &id(PROVIDER, PERSONAL), &oauth(CREATED_AT)).unwrap();
-        save_account(&dir, &id(PROVIDER, WORK), &api_key(CREATED_AT)).unwrap();
+        save_credential(&dir, &id(PROVIDER, PERSONAL), &oauth(CREATED_AT)).unwrap();
+        save_credential(&dir, &id(PROVIDER, WORK), &api_key(CREATED_AT)).unwrap();
 
-        let result = rename_account(
+        let result = rename_credential(
             &dir,
             PROVIDER,
-            &AccountName::new(from).unwrap(),
-            &AccountName::new(to).unwrap(),
+            &CredentialName::new(from).unwrap(),
+            &CredentialName::new(to).unwrap(),
         );
 
         assert!(
-            matches!(&result, Err(StorageError::AccountExists(target)) if *target == id(PROVIDER, to).to_string()),
+            matches!(&result, Err(StorageError::CredentialExists(target)) if *target == id(PROVIDER, to).to_string()),
             "{result:?}"
         );
         assert_eq!(
-            load_account(&dir, &id(PROVIDER, PERSONAL)).unwrap(),
+            load_credential(&dir, &id(PROVIDER, PERSONAL)).unwrap(),
             Some(oauth(CREATED_AT)),
             "{TARGET_KEPT}"
         );
         assert_eq!(
-            load_account(&dir, &id(PROVIDER, WORK)).unwrap(),
+            load_credential(&dir, &id(PROVIDER, WORK)).unwrap(),
             Some(api_key(CREATED_AT)),
             "{TARGET_KEPT}"
         );
     }
 
     #[test]
-    fn rename_of_a_missing_account_is_not_found() {
+    fn rename_of_a_missing_credential_is_not_found() {
         let (_temp, dir) = state();
         assert!(matches!(
-            rename_account(
+            rename_credential(
                 &dir,
                 PROVIDER,
-                &AccountName::new(PERSONAL).unwrap(),
-                &AccountName::new(TEAM).unwrap(),
+                &CredentialName::new(PERSONAL).unwrap(),
+                &CredentialName::new(TEAM).unwrap(),
             ),
             Err(StorageError::NotFound(_))
         ));
     }
 
     #[test]
-    fn accounts_list_oldest_first_then_by_name_skipping_unreadable() {
+    fn credentials_list_oldest_first_then_by_name_skipping_unreadable() {
         let (_temp, dir) = state();
-        save_account(&dir, &id(PROVIDER, WORK), &oauth(CREATED_AT)).unwrap();
-        save_account(&dir, &id(PROVIDER, TEAM), &api_key(CREATED_AT + 1)).unwrap();
-        save_account(&dir, &id(PROVIDER, PERSONAL), &oauth(CREATED_AT)).unwrap();
+        save_credential(&dir, &id(PROVIDER, WORK), &oauth(CREATED_AT)).unwrap();
+        save_credential(&dir, &id(PROVIDER, TEAM), &api_key(CREATED_AT + 1)).unwrap();
+        save_credential(&dir, &id(PROVIDER, PERSONAL), &oauth(CREATED_AT)).unwrap();
         let broken = id(PROVIDER, "broken");
-        save_account(&dir, &broken, &oauth(CREATED_AT)).unwrap();
+        save_credential(&dir, &broken, &oauth(CREATED_AT)).unwrap();
         save_auth(
             &record_path(&dir, &broken),
             &json!({"version": RECORD_VERSION}),
         )
         .unwrap();
 
-        let names: Vec<String> = list_accounts(&dir, PROVIDER)
+        let names: Vec<String> = list_credentials(&dir, PROVIDER)
             .unwrap()
             .into_iter()
             .map(|(name, _)| name.to_string())
             .collect();
 
         assert_eq!(names, [PERSONAL, WORK, TEAM], "{LIST_ORDER}");
-        assert!(list_accounts(&dir, OTHER_PROVIDER).unwrap().is_empty());
+        assert!(list_credentials(&dir, OTHER_PROVIDER).unwrap().is_empty());
     }
 
     #[test]
-    fn providers_list_only_those_with_accounts() {
+    fn providers_list_only_those_with_credentials() {
         let (_temp, dir) = state();
-        save_account(&dir, &id(OTHER_PROVIDER, PERSONAL), &oauth(CREATED_AT)).unwrap();
-        save_account(&dir, &id(PROVIDER, PERSONAL), &oauth(CREATED_AT)).unwrap();
+        save_credential(&dir, &id(OTHER_PROVIDER, PERSONAL), &oauth(CREATED_AT)).unwrap();
+        save_credential(&dir, &id(PROVIDER, PERSONAL), &oauth(CREATED_AT)).unwrap();
         let removed = id("mistral", PERSONAL);
-        save_account(&dir, &removed, &api_key(CREATED_AT)).unwrap();
-        delete_account(&dir, &removed).unwrap();
+        save_credential(&dir, &removed, &api_key(CREATED_AT)).unwrap();
+        delete_credential(&dir, &removed).unwrap();
 
         assert_eq!(
-            list_account_providers(&dir).unwrap(),
+            list_credential_providers(&dir).unwrap(),
             [PROVIDER, OTHER_PROVIDER]
         );
     }

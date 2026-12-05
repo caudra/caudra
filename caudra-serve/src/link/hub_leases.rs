@@ -33,8 +33,8 @@ use caudra_providers::accounts::hub::{
     LentMcp, LentMcpCredential, LentMcpRefusal, define_hub_providers, names_own_provider,
 };
 use caudra_providers::accounts::invalidate;
-use caudra_storage::accounts::{AccountName, StoredAccountHealth};
 use caudra_storage::auth::{OAuthTokens, now_millis};
+use caudra_storage::credentials::{CredentialName, StoredCredentialHealth};
 use caudra_storage::paths::config_dir_path;
 use caudra_storage::private_file::PrivateFile;
 use serde::de::DeserializeOwned;
@@ -1330,7 +1330,7 @@ impl HubCredentials for HubLeases {
                     Some(HubAssignment {
                         hub: hub.clone(),
                         provider: account.provider.clone(),
-                        account: AccountName::new(account.account.as_str()).ok()?,
+                        account: CredentialName::new(account.account.as_str()).ok()?,
                         kind: match account.kind {
                             WireKind::Subscription => HubAccountKind::Subscription,
                             WireKind::ApiKey => HubAccountKind::ApiKey,
@@ -1342,7 +1342,7 @@ impl HubCredentials for HubLeases {
             .collect()
     }
 
-    fn held(&self, hub: &str, provider: &str, account: &AccountName) -> Option<Lease> {
+    fn held(&self, hub: &str, provider: &str, account: &CredentialName) -> Option<Lease> {
         self.held_at(
             &(hub.to_owned(), provider.to_owned(), account.to_string()),
             None,
@@ -1354,7 +1354,7 @@ impl HubCredentials for HubLeases {
         &self,
         hub: &str,
         provider: &str,
-        account: &AccountName,
+        account: &CredentialName,
         rejected: Option<&str>,
     ) -> Result<Lease, AgentError> {
         let control = self.control(hub).ok_or_else(|| unreachable(hub))?;
@@ -1436,8 +1436,8 @@ impl HubCredentials for HubLeases {
         &self,
         hub: &str,
         provider: &str,
-        account: &AccountName,
-        reading: &StoredAccountHealth,
+        account: &CredentialName,
+        reading: &StoredCredentialHealth,
     ) {
         let Some(control) = self.control(hub) else {
             return;
@@ -1486,7 +1486,7 @@ mod tests {
     use caudra_link::identity::{Locator, random_id};
     use caudra_link::{AddressKind, HubPin, HubTrust, Management, NodeIdentity, TrustState};
     use caudra_providers::accounts::hub::HubCredentials;
-    use caudra_storage::accounts::AccountName;
+    use caudra_storage::credentials::CredentialName;
     use caudra_storage::paths::config_dir_path;
     use tempfile::TempDir;
 
@@ -1750,8 +1750,8 @@ mod tests {
         }
     }
 
-    fn work() -> AccountName {
-        AccountName::new(WORK).unwrap()
+    fn work() -> CredentialName {
+        CredentialName::new(WORK).unwrap()
     }
 
     #[test]

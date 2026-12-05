@@ -51,7 +51,7 @@ use caudra_config::providers::slugify;
 use caudra_config::{Config, Feature, FeatureDisabled, FeatureFlags, RawConfig};
 use caudra_lua::{PluginHost, ProjectInit, ProjectInitRun, UntrustedInit};
 use caudra_providers::accounts::{parse_account_overrides, set_process_selection};
-use caudra_storage::accounts::{AccountSelection, ensure_legacy_auth_migrated};
+use caudra_storage::credentials::{CredentialSelection, ensure_legacy_auth_migrated};
 use caudra_storage::paths;
 use caudra_storage::sessions::PermissionMode;
 use caudra_storage::{EphemeralRoot, StateDir};
@@ -91,7 +91,7 @@ impl HeldToExit {
 
 /// `CAUDRA_ACCOUNT` first, so a `--account` for the same provider wins. Both
 /// hold for this process only.
-fn apply_account_overrides(flags: &[(String, AccountSelection)]) -> Result<()> {
+fn apply_account_overrides(flags: &[(String, CredentialSelection)]) -> Result<()> {
     let from_env = match env::var(ACCOUNT_ENV) {
         Ok(specs) => {
             parse_account_overrides(&specs).with_context(|| format!("invalid {ACCOUNT_ENV}"))?

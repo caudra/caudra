@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use caudra_config::providers::{AccountDef, PROVIDERS_FILE, ProvidersFile};
+use caudra_config::providers::{CredentialDef, PROVIDERS_FILE, ProvidersFile};
 use caudra_link::control::{
     HubAccount, HubAccountKind as WireKind, LeaseGrant, LeaseOutcome, Message as ControlMessage,
     REFUSED_BASE_URL, REFUSED_TAKEN,
@@ -26,11 +26,11 @@ use caudra_providers::accounts::{
     QuotaWindow, WindowKind,
 };
 use caudra_storage::StateDir;
-use caudra_storage::accounts::{
-    AccountId, AccountIdentity, AccountName, StoredAccount, StoredAccountHealth, StoredQuotaWindow,
-    StoredSecret, load_account, load_account_health, save_account,
-};
 use caudra_storage::auth::{KeyOrigin, OAuthTokens, ProviderCredentials};
+use caudra_storage::credentials::{
+    AccountIdentity, CredentialId, CredentialName, StoredCredential, StoredCredentialHealth,
+    StoredQuotaWindow, StoredSecret, load_credential, load_credential_health, save_credential,
+};
 use caudra_storage::paths::config_dir_path;
 use futures_lite::future;
 use http::header::{ETAG, IF_MATCH};
@@ -163,10 +163,10 @@ fn path(id: &str) -> String {
 }
 
 pub(super) fn store(rig: &Rig, provider: &str, name: &str, secret: StoredSecret) {
-    save_account(
+    save_credential(
         &rig.hub.state_dir,
-        &AccountId::new(provider, AccountName::new(name).unwrap()),
-        &StoredAccount {
+        &CredentialId::new(provider, CredentialName::new(name).unwrap()),
+        &StoredCredential {
             secret,
             identity: AccountIdentity::default(),
             created_at: CREATED_AT,
@@ -386,8 +386,8 @@ pub(super) fn leases(linked: &Linked) -> Arc<HubLeases> {
     Arc::clone(linked.node.store.as_ref().unwrap().hub_leases())
 }
 
-pub(super) fn work_name() -> AccountName {
-    AccountName::new(WORK).unwrap()
+pub(super) fn work_name() -> CredentialName {
+    CredentialName::new(WORK).unwrap()
 }
 
 /// Gives the node `work` and waits until it holds the hub's lease.
@@ -477,9 +477,9 @@ fn revoking_a_node_withdraws_its_leases() {
 #[test]
 fn a_nodes_quota_reading_shows_on_the_hub_as_its_own() {
     let linked = leased();
-    let reading = StoredAccountHealth {
+    let reading = StoredCredentialHealth {
         provider: SUBSCRIPTION_PROVIDER.to_owned(),
-        account: WORK.to_owned(),
+        credential: WORK.to_owned(),
         windows: vec![StoredQuotaWindow {
             kind: WINDOW_KIND.to_owned(),
             scope: None,
@@ -556,7 +556,7 @@ fn a_lease_of_another_nodes_account_is_refused() {
         .lease(
             &hub_id(&linked),
             KEY_PROVIDER,
-            &AccountName::new(SPARE).unwrap(),
+            &CredentialName::new(SPARE).unwrap(),
             None,
         )
         .unwrap_err();
@@ -781,7 +781,7 @@ fn a_replaced_key_withdraws_the_old_lease() {
     let (leases, hub, spare) = (
         leases(&linked),
         hub_id(&linked),
-        AccountName::new(SPARE).unwrap(),
+        CredentialName::new(SPARE).unwrap(),
     );
     let holds = |expected: &str| {
         leases.held(&hub, KEY_PROVIDER, &spare)
@@ -805,9 +805,9 @@ fn a_replaced_key_withdraws_the_old_lease() {
     eventually(NEVER_ROTATED, || holds(ROTATED_KEY));
 }
 
-fn long_named(index: usize) -> AccountName {
+fn long_named(index: usize) -> CredentialName {
     let name = format!("a{index:0>width$}", width = LONG_NAME_BYTES - 1);
-    AccountName::new(name).unwrap()
+    CredentialName::new(name).unwrap()
 }
 
 /// A node's list must fit in one control message, or its link would close
@@ -1039,11 +1039,11 @@ fn a_refresh_reads_the_hubs_own_store_and_records_no_health() {
     let rig = reading_hub(Arc::clone(&source));
     vault(&rig);
     let routed = StateDir::resolve().unwrap();
-    let id = AccountId::new(SUBSCRIPTION_PROVIDER, work_name());
-    save_account(
+    let id = CredentialId::new(SUBSCRIPTION_PROVIDER, work_name());
+    save_credential(
         &routed,
         &id,
-        &StoredAccount {
+        &StoredCredential {
             secret: StoredSecret::OAuth(OAuthTokens {
                 access: DECOY_ACCESS.into(),
                 refresh: DECOY_ACCESS.into(),
@@ -1057,8 +1057,8 @@ fn a_refresh_reads_the_hubs_own_store_and_records_no_health() {
     .unwrap();
     let health = || {
         (
-            load_account_health(&rig.hub.state_dir).unwrap(),
-            load_account_health(&routed).unwrap(),
+            load_credential_health(&rig.hub.state_dir).unwrap(),
+            load_credential_health(&routed).unwrap(),
         )
     };
     let before = health();
@@ -1072,7 +1072,7 @@ fn a_refresh_reads_the_hubs_own_store_and_records_no_health() {
     let CredentialSource::StoredAt(store) = &credential.source else {
         panic!("read from {:?}", credential.source);
     };
-    let renewed_from = load_account(store, &id).unwrap().unwrap().secret;
+    let renewed_from = load_credential(store, &id).unwrap().unwrap().secret;
     for secret in [credential.secret.clone(), renewed_from.into()] {
         assert!(
             matches!(secret, AccountSecret::OAuth(tokens) if tokens.access == ACCESS),
@@ -1150,7 +1150,7 @@ fn a_refresh_asks_only_the_nodes_that_may_use_a_hub_subscription() {
             KEY_PROVIDER.to_owned(),
             vec![Assignment {
                 provider: KEY_PROVIDER.to_owned(),
-                account: AccountName::new(SPARE).unwrap(),
+                account: CredentialName::new(SPARE).unwrap(),
                 keyless: false,
             }],
         ),
@@ -1158,7 +1158,7 @@ fn a_refresh_asks_only_the_nodes_that_may_use_a_hub_subscription() {
             DEFINED.to_owned(),
             vec![Assignment {
                 provider: DEFINED.to_owned(),
-                account: AccountName::new(KEYLESS_ACCOUNT).unwrap(),
+                account: CredentialName::new(KEYLESS_ACCOUNT).unwrap(),
                 keyless: true,
             }],
         ),
@@ -1667,13 +1667,14 @@ fn a_lend_only_account_is_still_lent_to_its_node() {
         return;
     }
     let mut file = ProvidersFile::load().unwrap();
-    let entry = AccountDef {
+    let entry = CredentialDef {
         name: WORK.to_owned(),
         api_key_env: None,
         fallback: false,
         lend_only: true,
     };
-    file.upsert_account(SUBSCRIPTION_PROVIDER, &entry).unwrap();
+    file.upsert_credential(SUBSCRIPTION_PROVIDER, &entry)
+        .unwrap();
     file.save().unwrap();
 
     let linked = leased();

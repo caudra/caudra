@@ -25,9 +25,9 @@ pub use login::{
 };
 pub use manage::{
     EditableAccounts, PoolChange, PoolChangeError, PoolChanged, SignedOut, accounts_revision,
-    change_pool, change_provider_order, editable_accounts, forget_account, move_account, orderable,
-    pinnable, rename_account, set_provider_order, set_strategy, set_thresholds, sign_out,
-    takes_fallback, takes_lend_only,
+    change_pool, change_provider_order, editable_accounts, forget_account, move_credential,
+    orderable, pinnable, rename_credential, set_provider_order, set_strategy, set_thresholds,
+    sign_out, takes_fallback, takes_lend_only,
 };
 pub use quota::{QuotaWindow, WindowKind};
 pub use registry::{

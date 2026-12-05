@@ -212,8 +212,8 @@ const = "LOG_FORMAT_VERSION"
 kind = "record"
 
 [[tracked]]
-name = "account-credentials"
-path = "caudra-storage/src/accounts/credentials.rs"
+name = "credential-records"
+path = "caudra-storage/src/credentials/store.rs"
 const = "RECORD_VERSION"
 kind = "record"
 

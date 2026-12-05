@@ -7,8 +7,8 @@ use std::iter;
 
 use caudra_providers::HistoryItem;
 use caudra_storage::StateDir;
-use caudra_storage::account_switches::StoredAccountSwitch;
 use caudra_storage::autopilot::{StoredAutopilotDecision, StoredAutopilotEngagement};
+use caudra_storage::credential_switches::StoredCredentialSwitch;
 use caudra_storage::goal_log::{GoalEnd, StoredGoalEvaluation, StoredGoalRecord};
 use caudra_storage::id::SessionId;
 use caudra_storage::sessions::{SessionDatabase, SessionError};
@@ -72,7 +72,7 @@ pub struct NoticeLogs {
     pub engagements: Vec<StoredAutopilotEngagement>,
     pub evaluations: Vec<StoredGoalEvaluation>,
     pub goals: Vec<StoredGoalRecord>,
-    pub switches: Vec<StoredAccountSwitch>,
+    pub switches: Vec<StoredCredentialSwitch>,
 }
 
 /// Where a restored log row goes among an engagement's others at the same history length: its
@@ -135,7 +135,7 @@ impl NoticeLogs {
                 database,
                 session_id,
                 ACCOUNT_SWITCH_LOG,
-                SessionDatabase::load_account_switches,
+                SessionDatabase::load_credential_switches,
             ),
         }
     }
@@ -340,14 +340,14 @@ mod tests {
         }
     }
 
-    fn switch(history_len: usize, at_ms: u64) -> StoredAccountSwitch {
-        StoredAccountSwitch {
+    fn switch(history_len: usize, at_ms: u64) -> StoredCredentialSwitch {
+        StoredCredentialSwitch {
             seq: 0,
             at_ms,
             history_len,
             provider: String::new(),
-            from_account: String::new(),
-            to_account: String::new(),
+            from_credential: String::new(),
+            to_credential: String::new(),
             summary: SWITCH.into(),
         }
     }

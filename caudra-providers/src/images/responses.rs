@@ -252,8 +252,8 @@ mod tests {
     use futures_lite::io::Cursor;
     use test_case::test_case;
 
-    use caudra_storage::accounts::{AccountName, StoredAccountHealth};
     use caudra_storage::auth::OAuthTokens;
+    use caudra_storage::credentials::{CredentialName, StoredCredentialHealth};
 
     use super::*;
     use crate::accounts::hub::{
@@ -276,12 +276,12 @@ mod tests {
             vec![HubAssignment {
                 hub: HUB.to_owned(),
                 provider: PROVIDER.to_owned(),
-                account: AccountName::new(HUB_ACCOUNT).unwrap(),
+                account: CredentialName::new(HUB_ACCOUNT).unwrap(),
                 kind: HubAccountKind::Subscription,
             }]
         }
 
-        fn held(&self, _: &str, _: &str, _: &AccountName) -> Option<Lease> {
+        fn held(&self, _: &str, _: &str, _: &CredentialName) -> Option<Lease> {
             Some(Lease::Access(OAuthTokens {
                 access: LENT_ACCESS.to_owned(),
                 refresh: String::new(),
@@ -294,13 +294,13 @@ mod tests {
             &self,
             hub: &str,
             provider: &str,
-            account: &AccountName,
+            account: &CredentialName,
             _: Option<&str>,
         ) -> Result<Lease, AgentError> {
             Ok(self.held(hub, provider, account).unwrap())
         }
 
-        fn report_quota(&self, _: &str, _: &str, _: &AccountName, _: &StoredAccountHealth) {}
+        fn report_quota(&self, _: &str, _: &str, _: &CredentialName, _: &StoredCredentialHealth) {}
     }
 
     /// Image generation over a hub's subscription signs with what the hub

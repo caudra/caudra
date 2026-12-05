@@ -13,12 +13,12 @@ use caudra_agent::notice::accounts::{account_switch_record, provider_display_nam
 use caudra_config::providers::ProvidersConfig;
 use caudra_providers::accounts::{
     AccountExhaustion, AccountKind, AccountStatus, PoolStatus, RoutedAccount, SelectionMode,
-    account_providers, fetch_account_usage, forget_account, move_account, pool_status,
-    rename_account, select_account, set_process_selection, set_provider_order, set_strategy,
+    account_providers, fetch_account_usage, forget_account, move_credential, pool_status,
+    rename_credential, select_account, set_process_selection, set_provider_order, set_strategy,
     set_thresholds,
 };
 use caudra_providers::{AgentError, Timeouts};
-use caudra_storage::accounts::{AccountName, AccountSelection};
+use caudra_storage::credentials::{CredentialName, CredentialSelection};
 use crossterm::event::{KeyEvent, MouseEvent};
 use tracing::warn;
 
@@ -112,13 +112,13 @@ impl App {
                 self.flash(format!(
                     "{display} requests go to {name} until Caudra exits"
                 ));
-                set_process_selection(&provider, Some(AccountSelection::Pinned(name)));
+                set_process_selection(&provider, Some(CredentialSelection::Pinned(name)));
                 self.retry_now();
                 Ok(())
             }
             AccountsAction::Rename { from, to } => {
                 keep = Some(to.to_string());
-                rename_account(&self.storage, &provider, &from, &to).map(|()| {
+                rename_credential(&self.storage, &provider, &from, &to).map(|()| {
                     follow_rename(self.routed_account.as_mut(), &provider, &from, &to);
                 })
             }
@@ -127,7 +127,7 @@ impl App {
             }
             AccountsAction::Move { name, offset } => {
                 keep = Some(name.to_string());
-                move_account(&self.storage, &provider, &name, offset).map(drop)
+                move_credential(&self.storage, &provider, &name, offset).map(drop)
             }
             AccountsAction::Strategy(strategy) => set_strategy(&self.storage, &provider, strategy),
             AccountsAction::Thresholds {
@@ -423,8 +423,8 @@ pub(super) fn account_chip<'a>(
 fn follow_rename(
     routed: Option<&mut RoutedAccount>,
     provider: &str,
-    from: &AccountName,
-    to: &AccountName,
+    from: &CredentialName,
+    to: &CredentialName,
 ) {
     if let Some(account) =
         routed.filter(|account| account.provider == provider && account.name == from.as_str())
@@ -459,8 +459,8 @@ fn subscriptions(
 /// `current`, else the pinned account, moved to the front.
 fn current_first(pool: PoolStatus, current: Option<&str>) -> Vec<AccountStatus> {
     let pinned = match &pool.selection {
-        AccountSelection::Pinned(name) => Some(name.as_str()),
-        AccountSelection::Auto => None,
+        CredentialSelection::Pinned(name) => Some(name.as_str()),
+        CredentialSelection::Auto => None,
     };
     let lead = current.or(pinned).map(str::to_owned);
     let mut accounts = pool.accounts;
@@ -473,10 +473,10 @@ fn current_first(pool: PoolStatus, current: Option<&str>) -> Vec<AccountStatus> 
     accounts
 }
 
-fn selected_message(display: &str, selection: &AccountSelection) -> String {
+fn selected_message(display: &str, selection: &CredentialSelection) -> String {
     match selection {
-        AccountSelection::Pinned(name) => format!("{display} requests go to {name}"),
-        AccountSelection::Auto => format!("{display} accounts switch automatically"),
+        CredentialSelection::Pinned(name) => format!("{display} requests go to {name}"),
+        CredentialSelection::Auto => format!("{display} accounts switch automatically"),
     }
 }
 
@@ -511,8 +511,8 @@ mod tests {
             tier: AccountTier::Healthy,
             pool_size: 2,
         };
-        let from = AccountName::new(PERSONAL).unwrap();
-        let to = AccountName::new(WORK).unwrap();
+        let from = CredentialName::new(PERSONAL).unwrap();
+        let to = CredentialName::new(WORK).unwrap();
 
         follow_rename(Some(&mut routed), provider, &from, &to);
 
@@ -554,7 +554,7 @@ mod tests {
                 display: DISPLAY.into(),
                 pool: PoolStatus {
                     provider: PROVIDER.into(),
-                    selection: AccountSelection::Auto,
+                    selection: CredentialSelection::Auto,
                     overridden: false,
                     strategy: Default::default(),
                     switch_below: 5,

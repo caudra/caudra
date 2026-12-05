@@ -31,7 +31,58 @@ const WARMS_FIELD: &str = "cache_warm_episodes.warms";
 const PAIRS_FIELD: &str = "cache_hit_baseline.pairs";
 const HITS_FIELD: &str = "cache_hit_baseline.hits";
 
-pub(crate) const TABLES: &str = r#"
+macro_rules! episodes_table {
+    () => {
+        r#"
+CREATE TABLE cache_warm_episodes (
+    id              INTEGER PRIMARY KEY,
+    session_id      TEXT NOT NULL,
+    agent           TEXT NOT NULL,
+    kind            TEXT NOT NULL CHECK(kind IN ('real', 'shadow')),
+    mode            TEXT NOT NULL,
+    provider        TEXT NOT NULL,
+    credential      TEXT NOT NULL,
+    model           TEXT NOT NULL,
+    cwd             TEXT NOT NULL,
+    started_at      INTEGER NOT NULL,
+    ended_at        INTEGER NOT NULL,
+    gap_ms          INTEGER,
+    boundary        TEXT CHECK(boundary IN ('within_run', 'new_run')),
+    prompt_tokens   INTEGER NOT NULL,
+    warms           INTEGER NOT NULL,
+    input_tokens    INTEGER NOT NULL,
+    cache_read      INTEGER NOT NULL,
+    cache_creation  INTEGER NOT NULL,
+    warm_cost       REAL NOT NULL,
+    subscription    INTEGER NOT NULL CHECK(subscription IN (0, 1)),
+    outcome         TEXT NOT NULL,
+    next_cache_read INTEGER,
+    saved_tokens    INTEGER NOT NULL,
+    saved_cost      REAL NOT NULL,
+    stop_reason     TEXT NOT NULL
+) STRICT;
+CREATE INDEX cache_warm_episodes_session ON cache_warm_episodes(session_id);
+"#
+    };
+}
+
+pub(crate) const TABLES: &str = concat!(
+    episodes_table!(),
+    r#"CREATE TABLE cache_hit_baseline (
+    provider TEXT NOT NULL,
+    model    TEXT NOT NULL,
+    boundary TEXT NOT NULL CHECK(boundary IN ('within_run', 'new_run')),
+    pairs    INTEGER NOT NULL,
+    hits     INTEGER NOT NULL,
+    PRIMARY KEY(provider, model, boundary)
+) STRICT, WITHOUT ROWID;
+"#
+);
+/// The episodes alone, which schema 67 rebuilt to rename the column.
+pub(crate) const EPISODES_TABLE: &str = episodes_table!();
+/// What schema 32 created, while credentials were still accounts. Frozen so
+/// replaying history rebuilds the shape of the day.
+pub(crate) const TABLES_V32: &str = r#"
 CREATE TABLE cache_warm_episodes (
     id              INTEGER PRIMARY KEY,
     session_id      TEXT NOT NULL,
@@ -152,7 +203,8 @@ pub struct CacheWarmEpisode {
     /// The mode in force, or the one a shadow episode simulated.
     pub mode: String,
     pub provider: String,
-    pub account: String,
+    #[serde(rename = "credential")]
+    pub credential: String,
     pub model: String,
     pub cwd: String,
     /// Unix milliseconds of the request that armed the episode.
@@ -232,7 +284,7 @@ impl CacheWarmLedger {
 
     pub fn record_episode(&self, episode: &CacheWarmEpisode) -> Result<(), SessionError> {
         self.database.connection().execute(
-            "INSERT INTO cache_warm_episodes (session_id, agent, kind, mode, provider, account, \
+            "INSERT INTO cache_warm_episodes (session_id, agent, kind, mode, provider, credential, \
              model, cwd, started_at, ended_at, gap_ms, boundary, prompt_tokens, warms, \
              input_tokens, cache_read, cache_creation, warm_cost, subscription, outcome, \
              next_cache_read, saved_tokens, saved_cost, stop_reason) \
@@ -244,7 +296,7 @@ impl CacheWarmLedger {
                 episode.kind.as_str(),
                 episode.mode,
                 episode.provider,
-                episode.account,
+                episode.credential,
                 episode.model,
                 episode.cwd,
                 to_i64(episode.started_at, STARTED_AT_FIELD)?,
@@ -403,7 +455,7 @@ mod tests {
             kind,
             mode: RUNNING.into(),
             provider: PROVIDER.into(),
-            account: String::new(),
+            credential: String::new(),
             model: MODEL.into(),
             cwd: CWD.into(),
             started_at: 1_000,

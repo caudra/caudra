@@ -248,7 +248,7 @@ impl<'a> Spend<'a> {
         }
         Some(TurnUsage {
             provider: self.provider.to_owned(),
-            account: self.account.unwrap_or_default().to_owned(),
+            credential: self.account.unwrap_or_default().to_owned(),
             model: self.model.to_owned(),
             cwd: cwd.to_owned(),
             purpose: self.purpose,

@@ -10,8 +10,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use caudra_config::client::{HttpClient, RequestTimeoutExt, Response};
-use caudra_storage::accounts::AccountIdentity;
 use caudra_storage::auth::OAuthTokens;
+use caudra_storage::credentials::AccountIdentity;
 use caudra_storage::log::{outcome, target};
 use flume::Sender;
 use futures_lite::io::{AsyncBufReadExt, BufReader};

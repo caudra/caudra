@@ -7,7 +7,9 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use caudra_storage::StateDir;
-use caudra_storage::accounts::{StoredAccountHealth, StoredQuotaWindow, load_account_health};
+use caudra_storage::credentials::{
+    StoredCredentialHealth, StoredQuotaWindow, load_credential_health,
+};
 use tracing::warn;
 
 use super::quota::{QuotaWindow, WindowKind};
@@ -114,7 +116,7 @@ impl HealthBook {
     }
 
     /// The row of the account's latest reading, while it holds windows.
-    pub(crate) fn reading(&self, account: &str) -> Option<StoredAccountHealth> {
+    pub(crate) fn reading(&self, account: &str) -> Option<StoredCredentialHealth> {
         let book = self.book.lock().unwrap();
         let health = &book.entries.get(account)?.health;
         (!health.windows.is_empty()).then(|| to_stored(&self.slug, account, health))
@@ -132,7 +134,7 @@ impl HealthBook {
         if !due {
             return;
         }
-        let rows = match load_account_health(dir) {
+        let rows = match load_credential_health(dir) {
             Ok(rows) => rows,
             Err(error) => {
                 warn!(provider = %self.slug, %error, "failed to read account health");
@@ -143,7 +145,7 @@ impl HealthBook {
         book.loaded_at = Some(Instant::now());
         for row in rows.into_iter().filter(|row| row.provider == self.slug) {
             let health = from_stored(&row);
-            let entry = book.entries.entry(row.account).or_default();
+            let entry = book.entries.entry(row.credential).or_default();
             if health.observed_at > entry.health.observed_at {
                 entry.persisted = Some(health.clone());
                 entry.health = AccountHealth {
@@ -164,7 +166,7 @@ impl HealthBook {
         source: QuotaSource,
         windows: Vec<QuotaWindow>,
         now_ms: u64,
-    ) -> Option<StoredAccountHealth> {
+    ) -> Option<StoredCredentialHealth> {
         if windows.is_empty() {
             return None;
         }
@@ -206,7 +208,7 @@ impl HealthBook {
     }
 
     /// A request went through, so whatever blocked the account is over.
-    pub(crate) fn served(&self, account: &str, now_ms: u64) -> Option<StoredAccountHealth> {
+    pub(crate) fn served(&self, account: &str, now_ms: u64) -> Option<StoredCredentialHealth> {
         let mut book = self.book.lock().unwrap();
         let entry = book.entries.get_mut(account)?;
         entry.health.blocked_until.take()?;
@@ -221,7 +223,7 @@ impl HealthBook {
         until_ms: u64,
         reason: &str,
         now_ms: u64,
-    ) -> Option<StoredAccountHealth> {
+    ) -> Option<StoredCredentialHealth> {
         let mut book = self.book.lock().unwrap();
         let entry = book.entries.entry(account.to_owned()).or_default();
         entry.health.blocked_until = Some(until_ms);
@@ -265,7 +267,7 @@ impl HealthBook {
             .no_usage = true;
     }
 
-    fn persist_if_moved(&self, account: &str, entry: &mut Entry) -> Option<StoredAccountHealth> {
+    fn persist_if_moved(&self, account: &str, entry: &mut Entry) -> Option<StoredCredentialHealth> {
         if entry
             .persisted
             .as_ref()
@@ -294,10 +296,10 @@ fn moved(before: &AccountHealth, after: &AccountHealth) -> bool {
         })
 }
 
-fn to_stored(provider: &str, account: &str, health: &AccountHealth) -> StoredAccountHealth {
-    StoredAccountHealth {
+fn to_stored(provider: &str, account: &str, health: &AccountHealth) -> StoredCredentialHealth {
+    StoredCredentialHealth {
         provider: provider.to_owned(),
-        account: account.to_owned(),
+        credential: account.to_owned(),
         windows: health
             .windows
             .iter()
@@ -309,7 +311,7 @@ fn to_stored(provider: &str, account: &str, health: &AccountHealth) -> StoredAcc
     }
 }
 
-fn from_stored(row: &StoredAccountHealth) -> AccountHealth {
+fn from_stored(row: &StoredCredentialHealth) -> AccountHealth {
     let mut health = AccountHealth {
         blocked_until: row.blocked_until,
         blocked_reason: row.blocked_reason.clone(),

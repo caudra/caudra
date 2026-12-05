@@ -269,7 +269,7 @@ Env `<SLUG>_BASE_URL` still wins over both the plan and a `base_url` in this fil
     let model_fields = keys_table(&document, &[example::providers::MODELS]);
     let override_fields = keys_table(&document, &[example::providers::UPSTREAM]);
     let switching_fields = keys_table(&document, &[example::providers::SWITCHING]);
-    let account_fields = keys_table(&document, &[example::providers::ACCOUNTS]);
+    let account_fields = keys_table(&document, &[example::providers::CREDENTIALS]);
     let decision_fields = keys_table(&document, &[example::providers::DECISION_ENDPOINT]);
     let decision_prices = decision_prices_table();
     let image_fields = keys_table(&document, &[example::providers::IMAGE_ENDPOINT]);

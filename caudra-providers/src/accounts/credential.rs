@@ -1,10 +1,10 @@
 use std::fmt;
 
 use caudra_storage::StateDir;
-use caudra_storage::accounts::{
-    AccountId, AccountIdentity, AccountName, StoredAccount, StoredSecret,
-};
 use caudra_storage::auth::OAuthTokens;
+use caudra_storage::credentials::{
+    AccountIdentity, CredentialId, CredentialName, StoredCredential, StoredSecret,
+};
 use sha2::{Digest, Sha256};
 
 use crate::AgentError;
@@ -54,7 +54,10 @@ pub enum CredentialSource {
     /// The provider-level `api_key` in `providers.toml`.
     Config,
     /// What hub `hub` lends for its account `account`, held in memory only.
-    Hub { hub: String, account: AccountName },
+    Hub {
+        hub: String,
+        account: CredentialName,
+    },
 }
 
 /// Which kinds of credential source a pool takes.
@@ -81,14 +84,14 @@ impl CredentialSource {
 /// provider never reads storage or the environment for its credential itself.
 #[derive(Clone, PartialEq, Eq)]
 pub struct AccountCredential {
-    pub id: AccountId,
+    pub id: CredentialId,
     pub secret: AccountSecret,
     pub source: CredentialSource,
     pub identity: AccountIdentity,
 }
 
 impl AccountCredential {
-    pub fn stored(id: AccountId, account: StoredAccount) -> Self {
+    pub fn stored(id: CredentialId, account: StoredCredential) -> Self {
         Self {
             id,
             secret: account.secret.into(),
@@ -99,7 +102,7 @@ impl AccountCredential {
 
     /// `account` as the account store at `store` holds it, which refreshes
     /// and re-reads its tokens there.
-    pub fn stored_at(store: StateDir, id: AccountId, account: StoredAccount) -> Self {
+    pub fn stored_at(store: StateDir, id: CredentialId, account: StoredCredential) -> Self {
         Self {
             source: CredentialSource::StoredAt(store),
             ..Self::stored(id, account)
@@ -193,13 +196,13 @@ impl fmt::Debug for AccountCredential {
 
 #[cfg(test)]
 pub(crate) mod test_support {
-    use caudra_storage::accounts::{AccountId, AccountIdentity, AccountName};
+    use caudra_storage::credentials::{AccountIdentity, CredentialId, CredentialName};
 
     use super::{AccountCredential, AccountSecret, CredentialSource};
 
     pub(crate) fn api_key_account(provider: &str, name: &str, key: &str) -> AccountCredential {
         AccountCredential {
-            id: AccountId::new(provider, AccountName::new(name).unwrap()),
+            id: CredentialId::new(provider, CredentialName::new(name).unwrap()),
             secret: AccountSecret::ApiKey {
                 key: key.to_owned(),
                 host: None,
@@ -211,7 +214,7 @@ pub(crate) mod test_support {
 
     pub(crate) fn keyless_account(provider: &str) -> AccountCredential {
         AccountCredential {
-            id: AccountId::new(provider, AccountName::new("default").unwrap()),
+            id: CredentialId::new(provider, CredentialName::new("default").unwrap()),
             secret: AccountSecret::Keyless,
             source: CredentialSource::Config,
             identity: AccountIdentity::default(),
@@ -221,7 +224,7 @@ pub(crate) mod test_support {
 
 #[cfg(test)]
 mod tests {
-    use caudra_storage::accounts::{AccountName, StoredAccount};
+    use caudra_storage::credentials::{CredentialName, StoredCredential};
     use test_case::test_case;
 
     use super::test_support::api_key_account;
@@ -233,8 +236,8 @@ mod tests {
 
     fn oauth_account(provider: &str) -> AccountCredential {
         AccountCredential::stored(
-            AccountId::new(provider, AccountName::new("personal").unwrap()),
-            StoredAccount {
+            CredentialId::new(provider, CredentialName::new("personal").unwrap()),
+            StoredCredential {
                 secret: StoredSecret::OAuth(OAuthTokens {
                     access: ACCESS.into(),
                     refresh: ACCESS.into(),

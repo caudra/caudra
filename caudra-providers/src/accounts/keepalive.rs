@@ -8,7 +8,7 @@ use std::thread;
 use std::time::Duration;
 
 use caudra_storage::StateDir;
-use caudra_storage::accounts::list_account_providers;
+use caudra_storage::credentials::list_credential_providers;
 use tracing::warn;
 
 use super::credential::CredentialSource;
@@ -42,7 +42,7 @@ pub fn start_account_refresh() {
 async fn refresh_pass() {
     let providers = StateDir::resolve()
         .map_err(|error| error.to_string())
-        .and_then(|dir| list_account_providers(&dir).map_err(|error| error.to_string()));
+        .and_then(|dir| list_credential_providers(&dir).map_err(|error| error.to_string()));
     let mut providers = match providers {
         Ok(providers) => providers,
         Err(error) => {
@@ -90,8 +90,10 @@ async fn renew_pool(state: &SlugState, data: &Arc<Current>) {
 mod tests {
     use std::sync::Mutex;
 
-    use caudra_storage::accounts::{AccountId, AccountIdentity, AccountName, AccountSelection};
     use caudra_storage::auth::OAuthTokens;
+    use caudra_storage::credentials::{
+        AccountIdentity, CredentialId, CredentialName, CredentialSelection,
+    };
     use flume::Sender;
     use serde_json::Value;
 
@@ -158,7 +160,7 @@ mod tests {
         source: CredentialSource,
     ) -> AccountCredential {
         AccountCredential {
-            id: AccountId::new(SLUG, AccountName::new(name).unwrap()),
+            id: CredentialId::new(SLUG, CredentialName::new(name).unwrap()),
             secret,
             source,
             identity: AccountIdentity::default(),
@@ -189,7 +191,7 @@ mod tests {
             .into_iter()
             .map(|credential| slot(credential, false))
             .collect();
-        let state = SlugState::fixed(SLUG, factory, snapshot(slots, AccountSelection::Auto));
+        let state = SlugState::fixed(SLUG, factory, snapshot(slots, CredentialSelection::Auto));
         smol::block_on(renew_pool(&state, &current()));
         renewals.renewed.lock().unwrap().clone()
     }

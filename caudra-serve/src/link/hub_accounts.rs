@@ -34,8 +34,8 @@ use caudra_providers::accounts::hub::{
 };
 use caudra_providers::accounts::login_flow::{LoginRequest, Subscription};
 use caudra_providers::copilot_auth::CopilotIdentity;
-use caudra_storage::accounts::AccountName;
 use caudra_storage::auth::now_millis;
+use caudra_storage::credentials::CredentialName;
 use caudra_storage::private_file::{PrivateFile, PrivateFileError};
 use futures_util::{StreamExt, stream};
 use http::{HeaderMap, StatusCode};
@@ -112,7 +112,7 @@ pub(super) const NODES_AT_ONCE: usize = 4;
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub(crate) struct Assignment {
     pub provider: String,
-    pub account: AccountName,
+    pub account: CredentialName,
     #[serde(default, skip_serializing_if = "is_false")]
     pub keyless: bool,
 }
@@ -1145,11 +1145,11 @@ fn may_lend(
     id: &str,
     provider: &str,
     account: &str,
-) -> Result<(AccountName, Locator), &'static str> {
+) -> Result<(CredentialName, Locator), &'static str> {
     let Some(tenure) = managed_in(links, id).ok().flatten() else {
         return Err(LEASE_NOT_MANAGING);
     };
-    let name = match AccountName::new(account) {
+    let name = match CredentialName::new(account) {
         Ok(name) if links.hub_accounts.allows(id, &tenure, provider, account) => name,
         _ => return Err(LEASE_NOT_ASSIGNED),
     };
@@ -1323,7 +1323,7 @@ pub(crate) struct Thresholds {
 fn lend_only(config: &ProvidersConfig, account: &VaultAccount) -> bool {
     config.get(&account.provider).is_some_and(|definition| {
         definition
-            .accounts
+            .credentials
             .iter()
             .any(|entry| entry.lend_only && entry.name == account.account.as_str())
     })

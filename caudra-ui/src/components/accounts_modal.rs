@@ -13,7 +13,7 @@ use caudra_providers::accounts::{
     AccountExhaustion, AccountKind, AccountStatus, AccountTier, PoolStatus, QuotaWindow,
     SelectionMode, pinnable,
 };
-use caudra_storage::accounts::{AccountIdentity, AccountName, AccountSelection};
+use caudra_storage::credentials::{AccountIdentity, CredentialName, CredentialSelection};
 use caudra_workbench::keys::list_end;
 use caudra_workbench::text_field::{FieldKind, TextField, TextKey};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent};
@@ -145,20 +145,20 @@ pub enum AccountsAction {
     Copy(String),
     /// `retry` cuts the wait of a request a spent account holds up.
     Select {
-        selection: AccountSelection,
+        selection: CredentialSelection,
         retry: bool,
     },
     /// For the rest of this process only, as `--account` would.
-    UseForRun(AccountName),
+    UseForRun(CredentialName),
     /// `None` adds an account; a name signs in to that one again.
-    SignIn(Option<AccountName>),
+    SignIn(Option<CredentialName>),
     Rename {
-        from: AccountName,
-        to: AccountName,
+        from: CredentialName,
+        to: CredentialName,
     },
-    Remove(AccountName),
+    Remove(CredentialName),
     Move {
-        name: AccountName,
+        name: CredentialName,
         offset: isize,
     },
     Strategy(SwitchStrategy),
@@ -245,9 +245,9 @@ impl PickerItem for AccountRow {
 }
 
 enum CardChoice {
-    Pin(AccountName),
+    Pin(CredentialName),
     Auto,
-    ForRun(AccountName),
+    ForRun(CredentialName),
     Wait,
     Browse,
     OtherModel,
@@ -543,7 +543,7 @@ impl AccountsModal {
         }
         if AUTO_KEY.matches(event) {
             return AccountsAction::Select {
-                selection: AccountSelection::Auto,
+                selection: CredentialSelection::Auto,
                 retry: false,
             };
         }
@@ -653,7 +653,7 @@ impl AccountsModal {
                 match row.signed_out {
                     true => AccountsAction::SignIn(Some(name)),
                     false => AccountsAction::Select {
-                        selection: AccountSelection::Pinned(name),
+                        selection: CredentialSelection::Pinned(name),
                         retry: false,
                     },
                 }
@@ -679,11 +679,11 @@ impl AccountsModal {
                 self.close();
                 match row.choice {
                     CardChoice::Pin(name) => AccountsAction::Select {
-                        selection: AccountSelection::Pinned(name),
+                        selection: CredentialSelection::Pinned(name),
                         retry: true,
                     },
                     CardChoice::Auto => AccountsAction::Select {
-                        selection: AccountSelection::Auto,
+                        selection: CredentialSelection::Auto,
                         retry: true,
                     },
                     CardChoice::ForRun(name) => AccountsAction::UseForRun(name),
@@ -826,7 +826,7 @@ impl AccountsModal {
             self.back_to_list();
             return AccountsAction::Consumed;
         }
-        match (AccountName::new(&from), AccountName::new(&typed)) {
+        match (CredentialName::new(&from), CredentialName::new(&typed)) {
             (Ok(from), Ok(to)) => {
                 self.back_to_list();
                 AccountsAction::Rename { from, to }
@@ -947,8 +947,8 @@ impl Overlay for AccountsModal {
     }
 }
 
-fn parse_name(name: &str) -> Option<AccountName> {
-    AccountName::new(name).ok()
+fn parse_name(name: &str) -> Option<CredentialName> {
+    CredentialName::new(name).ok()
 }
 
 fn same_spell(left: &AccountExhaustion, right: &AccountExhaustion) -> bool {
@@ -969,8 +969,8 @@ fn orderable(account: &AccountStatus) -> bool {
 
 fn in_use(pool: &ProviderAccounts) -> Option<&str> {
     match &pool.pool.selection {
-        AccountSelection::Pinned(name) => Some(name.as_str()),
-        AccountSelection::Auto => pool.current.as_deref(),
+        CredentialSelection::Pinned(name) => Some(name.as_str()),
+        CredentialSelection::Auto => pool.current.as_deref(),
     }
 }
 
@@ -1047,13 +1047,13 @@ fn tier_style(tier: AccountTier) -> Style {
 
 fn policy_line(pool: &PoolStatus) -> String {
     let line = match &pool.selection {
-        AccountSelection::Pinned(name) => {
+        CredentialSelection::Pinned(name) => {
             format!("Pinned to {name}: every request goes to it. a turns Auto on.")
         }
-        AccountSelection::Auto if pool.accounts.len() < 2 => {
+        CredentialSelection::Auto if pool.accounts.len() < 2 => {
             "One account: every request goes to it. n adds another.".to_owned()
         }
-        AccountSelection::Auto => {
+        CredentialSelection::Auto => {
             let order = match pool.strategy {
                 SwitchStrategy::Drain => "uses the one whose quota resets soonest",
                 SwitchStrategy::Ordered => "tries them top to bottom",
@@ -1402,7 +1402,7 @@ fn card_footer() -> Vec<Hint> {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use caudra_config::providers::AccountsConfigError;
+    use caudra_config::providers::CredentialsConfigError;
     use caudra_providers::accounts::{AccountAlternative, WindowKind};
     use crossterm::event::{KeyEvent, MouseEventKind};
     use test_case::test_case;
@@ -1453,7 +1453,7 @@ pub(crate) mod tests {
     fn provider(
         provider: &str,
         display: &str,
-        selection: AccountSelection,
+        selection: CredentialSelection,
         accounts: Vec<AccountStatus>,
     ) -> ProviderAccounts {
         ProviderAccounts {
@@ -1474,7 +1474,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn view(selection: AccountSelection, accounts: Vec<AccountStatus>) -> AccountsView {
+    fn view(selection: CredentialSelection, accounts: Vec<AccountStatus>) -> AccountsView {
         AccountsView {
             providers: vec![provider(PROVIDER, DISPLAY, selection, accounts)],
             order: Vec::new(),
@@ -1489,7 +1489,7 @@ pub(crate) mod tests {
         shown.providers.push(provider(
             OPENAI,
             OPENAI_DISPLAY,
-            AccountSelection::Auto,
+            CredentialSelection::Auto,
             vec![subscription(PERSONAL)],
         ));
         shown.order = order
@@ -1563,7 +1563,7 @@ pub(crate) mod tests {
 
     pub(crate) fn pool() -> AccountsView {
         view(
-            AccountSelection::Auto,
+            CredentialSelection::Auto,
             vec![
                 subscription(PERSONAL),
                 subscription(WORK),
@@ -1572,8 +1572,8 @@ pub(crate) mod tests {
         )
     }
 
-    fn name(name: &str) -> AccountName {
-        AccountName::new(name).unwrap()
+    fn name(name: &str) -> CredentialName {
+        CredentialName::new(name).unwrap()
     }
 
     fn press(modal: &mut AccountsModal, bind: Bind) -> AccountsAction {
@@ -1657,7 +1657,7 @@ pub(crate) mod tests {
         assert_eq!(
             press(&mut modal, key::ENTER),
             AccountsAction::Select {
-                selection: AccountSelection::Pinned(name(WORK)),
+                selection: CredentialSelection::Pinned(name(WORK)),
                 retry: false,
             }
         );
@@ -1666,7 +1666,7 @@ pub(crate) mod tests {
     #[test]
     fn enter_on_a_signed_out_account_signs_in_to_it() {
         let mut modal = opened(view(
-            AccountSelection::Auto,
+            CredentialSelection::Auto,
             vec![account(PERSONAL, AccountKind::SignedOut, Billing::Api)],
         ));
 
@@ -1679,14 +1679,14 @@ pub(crate) mod tests {
     #[test]
     fn the_list_opens_on_the_pinned_account() {
         let modal = opened(view(
-            AccountSelection::Pinned(name(WORK)),
+            CredentialSelection::Pinned(name(WORK)),
             vec![subscription(PERSONAL), subscription(WORK)],
         ));
 
         assert_eq!(modal.selected_name(), Some(WORK));
     }
 
-    #[test_case(AUTO_KEY, AccountsAction::Select { selection: AccountSelection::Auto, retry: false } ; "a_turns_auto_on")]
+    #[test_case(AUTO_KEY, AccountsAction::Select { selection: CredentialSelection::Auto, retry: false } ; "a_turns_auto_on")]
     #[test_case(ADD_KEY, AccountsAction::SignIn(None) ; "n_adds_an_account")]
     #[test_case(key::REFRESH, AccountsAction::Refresh ; "ctrl_r_refreshes")]
     #[test_case(MOVE_DOWN_KEY, AccountsAction::Move { name: name(PERSONAL), offset: 1 } ; "ctrl_down_moves_later")]
@@ -1763,7 +1763,7 @@ pub(crate) mod tests {
     #[test_case("abc", THRESHOLDS_FORMAT.to_owned() ; "not_numbers")]
     #[test_case("5", THRESHOLDS_FORMAT.to_owned() ; "one_number")]
     #[test_case("300 400", THRESHOLDS_FORMAT.to_owned() ; "too_large")]
-    #[test_case("20 5", AccountsConfigError::Thresholds { provider: PROVIDER.into(), switch_below: 20, prefer_below: 5 }.to_string() ; "crossed")]
+    #[test_case("20 5", CredentialsConfigError::Thresholds { provider: PROVIDER.into(), switch_below: 20, prefer_below: 5 }.to_string() ; "crossed")]
     fn bad_thresholds_are_refused_in_place(text: &str, expected: String) {
         let (modal, action) = typed_thresholds(text);
 
@@ -1901,7 +1901,7 @@ pub(crate) mod tests {
         assert_eq!(
             press(&mut modal, key::ENTER),
             AccountsAction::Select {
-                selection: AccountSelection::Pinned(name(WORK)),
+                selection: CredentialSelection::Pinned(name(WORK)),
                 retry: true,
             }
         );
@@ -1943,7 +1943,7 @@ pub(crate) mod tests {
     ) {
         let mut shown = match strategy {
             Some(_) => pool(),
-            None => view(AccountSelection::Auto, vec![subscription(PERSONAL)]),
+            None => view(CredentialSelection::Auto, vec![subscription(PERSONAL)]),
         };
         if let Some(strategy) = strategy {
             shown.providers[0].pool.strategy = strategy;

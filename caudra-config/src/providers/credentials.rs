@@ -1,10 +1,10 @@
-//! `[[SLUG.accounts]]` and `[SLUG.switching]`: the accounts a provider signs
+//! `[[SLUG.credentials]]` and `[SLUG.switching]`: the credentials a provider signs
 //! in with, in priority order, and when Auto moves a session between them.
 
 use std::collections::HashSet;
 use std::mem;
 
-use caudra_storage::accounts::{AccountName, AccountNameError};
+use caudra_storage::credentials::{CredentialName, CredentialNameError};
 use serde::de::Error as _;
 use serde::ser::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -22,33 +22,35 @@ const MAX_PERCENT: u8 = 100;
 /// `[switching]` at the top of the file.
 pub const SWITCHING_KEY: &str = "switching";
 pub const MIN_PROVIDER_ORDER: usize = 2;
-const ACCOUNTS_KEY: &str = "accounts";
+pub(super) const CREDENTIALS_KEY: &str = "credentials";
 const NAME_KEY: &str = "name";
-const DUPLICATE_ACCOUNT_MESSAGE: &str = "account names must be unique per provider";
+const DUPLICATE_CREDENTIAL_MESSAGE: &str = "credential names must be unique per provider";
 const EMPTY_API_KEY_ENV_MESSAGE: &str = "must name an environment variable";
 const THRESHOLDS_MESSAGE: &str = "needs 0 <= switch_below < prefer_below <= 100";
 const EMPTY_WINDOWS_MESSAGE: &str =
     "must list at least one window, or be left out to watch every window";
 const UNKNOWN_WINDOW_MESSAGE: &str = "`switching.windows` has an unknown quota window";
-const UNKNOWN_ACCOUNT_MESSAGE: &str = "has no account named";
-const ACCOUNT_EXISTS_MESSAGE: &str = "already has an account named";
+const UNKNOWN_CREDENTIAL_MESSAGE: &str = "has no credential named";
+const CREDENTIAL_EXISTS_MESSAGE: &str = "already has a credential named";
 const SHORT_PROVIDER_ORDER_MESSAGE: &str =
     "must list at least two providers, or be left out to keep conversations on their provider";
 const DUPLICATE_PROVIDER_MESSAGE: &str = "lists a provider more than once";
 const BLANK_PROVIDER_MESSAGE: &str = "has an empty provider slug";
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
-pub enum AccountsConfigError {
-    #[error("{provider}.accounts: `{name}` is not a valid account name: {source}")]
+pub enum CredentialsConfigError {
+    #[error("{provider}.credentials: `{name}` is not a valid credential name: {source}")]
     InvalidName {
         provider: String,
         name: String,
         #[source]
-        source: AccountNameError,
+        source: CredentialNameError,
     },
-    #[error("{provider}.accounts lists `{name}` more than once, and {DUPLICATE_ACCOUNT_MESSAGE}")]
+    #[error(
+        "{provider}.credentials lists `{name}` more than once, and {DUPLICATE_CREDENTIAL_MESSAGE}"
+    )]
     DuplicateName { provider: String, name: String },
-    #[error("{provider}.accounts: the api_key_env of `{name}` {EMPTY_API_KEY_ENV_MESSAGE}")]
+    #[error("{provider}.credentials: the api_key_env of `{name}` {EMPTY_API_KEY_ENV_MESSAGE}")]
     EmptyApiKeyEnv { provider: String, name: String },
     #[error(
         "{provider}.switching {THRESHOLDS_MESSAGE}, but switch_below is {switch_below} and prefer_below is {prefer_below}"
@@ -60,10 +62,10 @@ pub enum AccountsConfigError {
     },
     #[error("{provider}.switching.windows {EMPTY_WINDOWS_MESSAGE}")]
     EmptyWindows { provider: String },
-    #[error("{provider}.accounts {UNKNOWN_ACCOUNT_MESSAGE} `{name}`")]
-    UnknownAccount { provider: String, name: String },
-    #[error("{provider}.accounts {ACCOUNT_EXISTS_MESSAGE} `{name}`")]
-    AccountExists { provider: String, name: String },
+    #[error("{provider}.credentials {UNKNOWN_CREDENTIAL_MESSAGE} `{name}`")]
+    UnknownCredential { provider: String, name: String },
+    #[error("{provider}.credentials {CREDENTIAL_EXISTS_MESSAGE} `{name}`")]
+    CredentialExists { provider: String, name: String },
     #[error("{SWITCHING_KEY}.providers {SHORT_PROVIDER_ORDER_MESSAGE}, but lists {count}")]
     ShortProviderOrder { count: usize },
     #[error("{SWITCHING_KEY}.providers {DUPLICATE_PROVIDER_MESSAGE}: `{provider}`")]
@@ -72,16 +74,16 @@ pub enum AccountsConfigError {
     BlankProvider,
 }
 
-/// One `[[SLUG.accounts]]` entry. The list order is the priority order.
+/// One `[[SLUG.credentials]]` entry. The list order is the priority order.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct AccountDef {
+pub struct CredentialDef {
     pub name: String,
-    /// Where an API-key account reads its key, in place of the credential
+    /// Where an API-key credential reads its key, in place of the credential
     /// `caudra auth login` saved.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_key_env: Option<String>,
-    /// A metered account Auto may move a subscription session onto, once
+    /// A metered credential Auto may move a subscription session onto, once
     /// every subscription is spent.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub fallback: bool,
@@ -91,7 +93,7 @@ pub struct AccountDef {
     pub lend_only: bool,
 }
 
-impl AccountDef {
+impl CredentialDef {
     pub(crate) const FIELDS: &[ConfigField] = &[
         ConfigField {
             name: NAME_KEY,
@@ -101,7 +103,7 @@ impl AccountDef {
             max: None,
             env: None,
             choices: &[],
-            description: "The account name, which `caudra auth login --name` saves a credential under and `caudra auth use` selects. It takes lowercase letters, digits, `-`, and `_`, and `auto` is reserved",
+            description: "The credential name, which `caudra auth login --name` saves a credential under and `caudra auth use` selects. It takes lowercase letters, digits, `-`, and `_`, and `auto` is reserved",
             ..ConfigField::GLOBAL
         },
         ConfigField {
@@ -112,7 +114,7 @@ impl AccountDef {
             max: None,
             env: None,
             choices: &[],
-            description: "The environment variable that holds this account's API key. Leave it out to use the credential `caudra auth login` saved",
+            description: "The environment variable that holds this credential's API key. Leave it out to use the credential `caudra auth login` saved",
             ..ConfigField::GLOBAL
         },
         ConfigField {
@@ -123,7 +125,7 @@ impl AccountDef {
             max: None,
             env: None,
             choices: &[],
-            description: "Let Auto move a subscription session onto this pay-per-token account, which it does only when every subscription is spent. A subscription account ignores it",
+            description: "Let Auto move a subscription session onto this pay-per-token credential, which it does only when every subscription is spent. A subscription credential ignores it",
             ..ConfigField::GLOBAL
         },
         ConfigField {
@@ -134,14 +136,14 @@ impl AccountDef {
             max: None,
             env: None,
             choices: &[],
-            description: "Keep this account out of this machine's own sessions. Caudra still stores it, keeps its sign-in fresh, reads its quota, and lends it to the nodes a hub assigns it to. It cannot be pinned",
+            description: "Keep this credential out of this machine's own sessions. Caudra still stores it, keeps its sign-in fresh, reads its quota, and lends it to the nodes a hub assigns it to. It cannot be pinned",
             ..ConfigField::GLOBAL
         },
     ];
 
-    fn validate(&self, provider: &str) -> Result<(), AccountsConfigError> {
-        AccountName::new(self.name.as_str()).map_err(|source| {
-            AccountsConfigError::InvalidName {
+    fn validate(&self, provider: &str) -> Result<(), CredentialsConfigError> {
+        CredentialName::new(self.name.as_str()).map_err(|source| {
+            CredentialsConfigError::InvalidName {
                 provider: provider.into(),
                 name: self.name.clone(),
                 source,
@@ -152,7 +154,7 @@ impl AccountDef {
             .as_deref()
             .is_some_and(|env| env.trim().is_empty())
         {
-            return Err(AccountsConfigError::EmptyApiKeyEnv {
+            return Err(CredentialsConfigError::EmptyApiKeyEnv {
                 provider: provider.into(),
                 name: self.name.clone(),
             });
@@ -161,16 +163,16 @@ impl AccountDef {
     }
 }
 
-/// How Auto ranks the accounts it may move a session to.
+/// How Auto ranks the credentials it may move a session to.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SwitchStrategy {
-    /// The account whose quota resets soonest.
+    /// The credential whose quota resets soonest.
     #[default]
     Drain,
-    /// The first usable account in priority order.
+    /// The first usable credential in priority order.
     Ordered,
-    /// The account furthest ahead of its quota schedule.
+    /// The credential furthest ahead of its quota schedule.
     Paced,
 }
 
@@ -265,7 +267,7 @@ impl SwitchingDef {
             max: None,
             env: None,
             choices: &[],
-            description: "How Auto picks an account. `drain` takes the account whose quota resets soonest, so quota that would expire gets used first. `ordered` takes the first usable account in `accounts` order and returns to it after its quota resets. `paced` takes the account furthest ahead of its quota schedule",
+            description: "How Auto picks a credential. `drain` takes the credential whose quota resets soonest, so quota that would expire gets used first. `ordered` takes the first usable credential in `credentials` order and returns to it after its quota resets. `paced` takes the credential furthest ahead of its quota schedule",
             ..ConfigField::GLOBAL
         },
         ConfigField {
@@ -276,7 +278,7 @@ impl SwitchingDef {
             max: Some(MAX_PERCENT as u64 - 1),
             env: None,
             choices: &[],
-            description: "The quota left in a watched window, in percent, below which a session moves to another account at its next request, even when that loses a warm prompt cache. It has to be lower than `prefer_below`",
+            description: "The quota left in a watched window, in percent, below which a session moves to another credential at its next request, even when that loses a warm prompt cache. It has to be lower than `prefer_below`",
             ..ConfigField::GLOBAL
         },
         ConfigField {
@@ -287,7 +289,7 @@ impl SwitchingDef {
             max: Some(MAX_PERCENT as u64),
             env: None,
             choices: &[],
-            description: "The quota left in a watched window, in percent, below which a session moves to another account once its prompt cache is cold anyway, such as in a new session or after compaction",
+            description: "The quota left in a watched window, in percent, below which a session moves to another credential once its prompt cache is cold anyway, such as in a new session or after compaction",
             ..ConfigField::GLOBAL
         },
         ConfigField {
@@ -303,16 +305,16 @@ impl SwitchingDef {
         },
     ];
 
-    pub fn validate(&self, provider: &str) -> Result<(), AccountsConfigError> {
+    pub fn validate(&self, provider: &str) -> Result<(), CredentialsConfigError> {
         if self.switch_below >= self.prefer_below || self.prefer_below > MAX_PERCENT {
-            return Err(AccountsConfigError::Thresholds {
+            return Err(CredentialsConfigError::Thresholds {
                 provider: provider.into(),
                 switch_below: self.switch_below,
                 prefer_below: self.prefer_below,
             });
         }
         if self.windows.as_ref().is_some_and(Vec::is_empty) {
-            return Err(AccountsConfigError::EmptyWindows {
+            return Err(CredentialsConfigError::EmptyWindows {
                 provider: provider.into(),
             });
         }
@@ -338,23 +340,23 @@ impl GlobalSwitchingDef {
         max: None,
         env: None,
         choices: &[],
-        description: "The provider slugs Auto may move a conversation across, in the order it tries them, when every subscription of the conversation's provider is spent or running low. The conversation moves to a subscription account of the next provider with quota left, on a model of the same size, and comes back once its own provider has quota again. Leave the table out to keep every conversation on its provider",
+        description: "The provider slugs Auto may move a conversation across, in the order it tries them, when every subscription of the conversation's provider is spent or running low. The conversation moves to a subscription credential of the next provider with quota left, on a model of the same size, and comes back once its own provider has quota again. Leave the table out to keep every conversation on its provider",
         ..ConfigField::GLOBAL
     }];
 
-    fn validate(&self) -> Result<(), AccountsConfigError> {
+    fn validate(&self) -> Result<(), CredentialsConfigError> {
         if self.providers.len() < MIN_PROVIDER_ORDER {
-            return Err(AccountsConfigError::ShortProviderOrder {
+            return Err(CredentialsConfigError::ShortProviderOrder {
                 count: self.providers.len(),
             });
         }
         let mut seen = HashSet::new();
         for provider in &self.providers {
             if provider.trim().is_empty() {
-                return Err(AccountsConfigError::BlankProvider);
+                return Err(CredentialsConfigError::BlankProvider);
             }
             if !seen.insert(provider.as_str()) {
-                return Err(AccountsConfigError::DuplicateProvider {
+                return Err(CredentialsConfigError::DuplicateProvider {
                     provider: provider.clone(),
                 });
             }
@@ -388,14 +390,14 @@ fn is_default_prefer_below(percent: &u8) -> bool {
 
 /// What serde cannot check on its own: valid names that are unique within
 /// the provider, and thresholds in order.
-pub(super) fn validate(provider: &str, def: &ProviderDef) -> Result<(), AccountsConfigError> {
+pub(super) fn validate(provider: &str, def: &ProviderDef) -> Result<(), CredentialsConfigError> {
     let mut names = HashSet::new();
-    for account in &def.accounts {
-        account.validate(provider)?;
-        if !names.insert(account.name.as_str()) {
-            return Err(AccountsConfigError::DuplicateName {
+    for credential in &def.credentials {
+        credential.validate(provider)?;
+        if !names.insert(credential.name.as_str()) {
+            return Err(CredentialsConfigError::DuplicateName {
                 provider: provider.into(),
-                name: account.name.clone(),
+                name: credential.name.clone(),
             });
         }
     }
@@ -407,19 +409,19 @@ pub(super) fn validate(provider: &str, def: &ProviderDef) -> Result<(), Accounts
 impl ProvidersFile {
     /// Replaces the entry with the same name where it stands, or appends it
     /// at the lowest priority.
-    pub fn upsert_account(
+    pub fn upsert_credential(
         &mut self,
         provider: &str,
-        account: &AccountDef,
+        credential: &CredentialDef,
     ) -> Result<(), ProvidersFileError> {
-        account.validate(provider)?;
-        let desired = to_table(account)?;
-        let index = self.account_index(provider, &account.name);
+        credential.validate(provider)?;
+        let desired = to_table(credential)?;
+        let index = self.credential_index(provider, &credential.name);
         let previous = index
-            .and_then(|index| self.configured_accounts(provider).get(index))
+            .and_then(|index| self.configured_credentials(provider).get(index))
             .map(to_table)
             .transpose()?;
-        let tables = account_tables(&mut self.document, provider)?;
+        let tables = credential_tables(&mut self.document, provider)?;
         match (index.and_then(|index| tables.get_mut(index)), previous) {
             (Some(current), Some(previous)) => merge_table(current, &previous, &desired),
             _ => {
@@ -428,43 +430,43 @@ impl ProvidersFile {
                 tables.push(desired);
             }
         }
-        let accounts = &mut self
+        let credentials = &mut self
             .config
             .providers
             .entry(provider.to_owned())
             .or_default()
-            .accounts;
+            .credentials;
         match index {
-            Some(index) => accounts[index] = account.clone(),
-            None => accounts.push(account.clone()),
+            Some(index) => credentials[index] = credential.clone(),
+            None => credentials.push(credential.clone()),
         }
         Ok(())
     }
 
-    pub fn remove_account(&mut self, provider: &str, name: &str) -> bool {
-        let Some(index) = self.account_index(provider, name) else {
+    pub fn remove_credential(&mut self, provider: &str, name: &str) -> bool {
+        let Some(index) = self.credential_index(provider, name) else {
             return false;
         };
-        if let Ok(tables) = account_tables(&mut self.document, provider)
+        if let Ok(tables) = credential_tables(&mut self.document, provider)
             && index < tables.len()
         {
             tables.remove(index);
         }
         if let Some(def) = self.config.providers.get_mut(provider) {
-            def.accounts.remove(index);
+            def.credentials.remove(index);
         }
         self.prune(provider);
         true
     }
 
-    pub fn rename_account(
+    pub fn rename_credential(
         &mut self,
         provider: &str,
         from: &str,
         to: &str,
     ) -> Result<(), ProvidersFileError> {
-        let index = self.account_index(provider, from).ok_or_else(|| {
-            AccountsConfigError::UnknownAccount {
+        let index = self.credential_index(provider, from).ok_or_else(|| {
+            CredentialsConfigError::UnknownCredential {
                 provider: provider.into(),
                 name: from.into(),
             }
@@ -472,55 +474,55 @@ impl ProvidersFile {
         if from == to {
             return Ok(());
         }
-        AccountName::new(to).map_err(|source| AccountsConfigError::InvalidName {
+        CredentialName::new(to).map_err(|source| CredentialsConfigError::InvalidName {
             provider: provider.into(),
             name: to.into(),
             source,
         })?;
-        if self.account_index(provider, to).is_some() {
-            return Err(AccountsConfigError::AccountExists {
+        if self.credential_index(provider, to).is_some() {
+            return Err(CredentialsConfigError::CredentialExists {
                 provider: provider.into(),
                 name: to.into(),
             }
             .into());
         }
-        if let Some(table) = account_tables(&mut self.document, provider)?.get_mut(index) {
+        if let Some(table) = credential_tables(&mut self.document, provider)?.get_mut(index) {
             set_value(table, NAME_KEY, Value::from(to));
         }
-        if let Some(account) = self
+        if let Some(credential) = self
             .config
             .providers
             .get_mut(provider)
-            .and_then(|def| def.accounts.get_mut(index))
+            .and_then(|def| def.credentials.get_mut(index))
         {
-            account.name = to.into();
+            credential.name = to.into();
         }
         Ok(())
     }
 
     /// Moves `name` by `offset` places in the priority order, towards the
     /// front when negative, and stops at either end. False when it stayed.
-    pub fn move_account(&mut self, provider: &str, name: &str, offset: isize) -> bool {
-        let Some(from) = self.account_index(provider, name) else {
+    pub fn move_credential(&mut self, provider: &str, name: &str, offset: isize) -> bool {
+        let Some(from) = self.credential_index(provider, name) else {
             return false;
         };
-        let Some(accounts) = self
+        let Some(credentials) = self
             .config
             .providers
             .get_mut(provider)
-            .map(|def| &mut def.accounts)
+            .map(|def| &mut def.credentials)
         else {
             return false;
         };
         let to = from
             .saturating_add_signed(offset)
-            .min(accounts.len().saturating_sub(1));
+            .min(credentials.len().saturating_sub(1));
         if to == from {
             return false;
         }
-        let account = accounts.remove(from);
-        accounts.insert(to, account);
-        if let Ok(tables) = account_tables(&mut self.document, provider) {
+        let credential = credentials.remove(from);
+        credentials.insert(to, credential);
+        if let Ok(tables) = credential_tables(&mut self.document, provider) {
             reorder(tables, from, to);
         }
         true
@@ -592,30 +594,30 @@ impl ProvidersFile {
         Ok(())
     }
 
-    fn configured_accounts(&self, provider: &str) -> &[AccountDef] {
+    fn configured_credentials(&self, provider: &str) -> &[CredentialDef] {
         self.config
             .get(provider)
-            .map_or(&[], |def| def.accounts.as_slice())
+            .map_or(&[], |def| def.credentials.as_slice())
     }
 
-    fn account_index(&self, provider: &str, name: &str) -> Option<usize> {
-        self.configured_accounts(provider)
+    fn credential_index(&self, provider: &str, name: &str) -> Option<usize> {
+        self.configured_credentials(provider)
             .iter()
-            .position(|account| account.name == name)
+            .position(|credential| credential.name == name)
     }
 
-    /// Drops an `accounts` list an edit emptied, then a provider table that
+    /// Drops an `credentials` list an edit emptied, then a provider table that
     /// only existed to hold what the edit removed.
     fn prune(&mut self, provider: &str) {
         let Some(table) = self.document.get_mut(provider).and_then(Item::as_table_mut) else {
             return;
         };
         if table
-            .get(ACCOUNTS_KEY)
+            .get(CREDENTIALS_KEY)
             .and_then(Item::as_array_of_tables)
             .is_some_and(ArrayOfTables::is_empty)
         {
-            table.remove(ACCOUNTS_KEY);
+            table.remove(CREDENTIALS_KEY);
         }
         if table.is_empty() && table.is_implicit() {
             self.document.remove(provider);
@@ -626,7 +628,7 @@ impl ProvidersFile {
 
 /// `[provider]`, created without a header of its own when the file lacks it.
 /// An inline table becomes a standard one, since it cannot hold
-/// `[[provider.accounts]]`.
+/// `[[provider.credentials]]`.
 fn provider_table<'a>(
     document: &'a mut DocumentMut,
     provider: &str,
@@ -643,13 +645,13 @@ fn provider_table<'a>(
         .ok_or_else(|| toml::ser::Error::custom(format!("`{provider}` must be a table")))
 }
 
-/// `[[provider.accounts]]`, from an inline array when the file wrote one.
-fn account_tables<'a>(
+/// `[[provider.credentials]]`, from an inline array when the file wrote one.
+fn credential_tables<'a>(
     document: &'a mut DocumentMut,
     provider: &str,
 ) -> Result<&'a mut ArrayOfTables, toml::ser::Error> {
     let item = provider_table(document, provider)?
-        .entry(ACCOUNTS_KEY)
+        .entry(CREDENTIALS_KEY)
         .or_insert_with(|| Item::ArrayOfTables(ArrayOfTables::new()));
     *item = match mem::take(item).into_array_of_tables() {
         Ok(tables) => Item::ArrayOfTables(tables),
@@ -659,7 +661,7 @@ fn account_tables<'a>(
         Err(kept) => kept,
     };
     item.as_array_of_tables_mut().ok_or_else(|| {
-        toml::ser::Error::custom(format!("`{provider}.{ACCOUNTS_KEY}` must be tables"))
+        toml::ser::Error::custom(format!("`{provider}.{CREDENTIALS_KEY}` must be tables"))
     })
 }
 
@@ -683,10 +685,10 @@ mod tests {
 
     use test_case::test_case;
 
-    use caudra_storage::accounts::AUTO_SELECTION;
+    use caudra_storage::credentials::AUTO_SELECTION;
 
     use super::*;
-    use crate::migration;
+    use crate::migration::{self, MigrationError};
     use crate::providers::tests::parse_config;
     use crate::providers::{
         PROVIDERS_FILE, PROVIDERS_FORMAT, PROVIDERS_VERSION, ProvidersConfig, resolve_base_url,
@@ -716,8 +718,10 @@ mod tests {
     const TEAM_COMMENT: &str = "# team note";
     const API_COMMENT: &str = "# api note";
     const OTHER_TABLE: &str = "[openai]\nbase_url = \"https://openai.example/v1\"\n";
+    const CREDENTIALS_TABLE: &str = "[[anthropic.credentials]]";
+    const ACCOUNTS_TABLE: &str = "[[anthropic.accounts]]";
     const EDITED_FILE: &str = r#"# providers I use
-version = 3
+version = 4
 
 # my anthropic setup
 [anthropic]
@@ -728,15 +732,15 @@ base_url = "https://proxy.example/v1" # proxy note
 strategy = "paced" # pace note
 
 # personal note
-[[anthropic.accounts]]
+[[anthropic.credentials]]
 name = "personal" # name note
 
 # team note
-[[anthropic.accounts]]
+[[anthropic.credentials]]
 name = "team"
 
 # api note
-[[anthropic.accounts]]
+[[anthropic.credentials]]
 name = "api"
 api_key_env = "ANTHROPIC_API_KEY"
 fallback = true
@@ -771,14 +775,14 @@ base_url = "https://openai.example/v1"
     }
 
     fn names(file: &ProvidersFile) -> Vec<String> {
-        file.configured_accounts(PROVIDER)
+        file.configured_credentials(PROVIDER)
             .iter()
-            .map(|account| account.name.clone())
+            .map(|credential| credential.name.clone())
             .collect()
     }
 
-    fn account(name: &str) -> AccountDef {
-        AccountDef {
+    fn credential(name: &str) -> CredentialDef {
+        CredentialDef {
             name: name.into(),
             api_key_env: None,
             fallback: false,
@@ -791,14 +795,14 @@ base_url = "https://openai.example/v1"
     }
 
     #[test]
-    fn accounts_and_switching_parse_in_file_order() {
+    fn credentials_and_switching_parse_in_file_order() {
         let file = edited();
         let def = file.get(PROVIDER).unwrap();
 
         assert_eq!(names(&file), [PERSONAL, TEAM, API]);
         assert_eq!(
-            def.accounts[2],
-            AccountDef {
+            def.credentials[2],
+            CredentialDef {
                 name: API.into(),
                 api_key_env: Some(API_KEY_ENV.into()),
                 fallback: true,
@@ -847,26 +851,26 @@ base_url = "https://openai.example/v1"
         );
     }
 
-    #[test_case("[[anthropic.accounts]]\nname = \"personal\"\n", true ; "accounts_only")]
+    #[test_case("[[anthropic.credentials]]\nname = \"personal\"\n", true ; "credentials_only")]
     #[test_case("[anthropic.switching]\nstrategy = \"paced\"\n", true ; "switching_only")]
     #[test_case("[anthropic]\n", true ; "empty_table")]
-    #[test_case("[anthropic]\nbase_url = \"https://proxy.example/v1\"\n[[anthropic.accounts]]\nname = \"personal\"\n", false ; "with_a_base_url")]
+    #[test_case("[anthropic]\nbase_url = \"https://proxy.example/v1\"\n[[anthropic.credentials]]\nname = \"personal\"\n", false ; "with_a_base_url")]
     #[test_case("[anthropic]\napi_key = \"sk-test\"\n", false ; "with_a_provider_key")]
-    fn only_accounts_and_switching_leave_the_provider_alone(text: &str, accounts_only: bool) {
+    fn only_credentials_and_switching_leave_the_provider_alone(text: &str, credentials_only: bool) {
         let config: ProvidersConfig = parse_config(text).unwrap();
 
         assert_eq!(
-            config.get(PROVIDER).unwrap().is_accounts_only(),
-            accounts_only
+            config.get(PROVIDER).unwrap().is_credentials_only(),
+            credentials_only
         );
-        assert_eq!(config.defines_provider(PROVIDER), !accounts_only);
+        assert_eq!(config.defines_provider(PROVIDER), !credentials_only);
     }
 
     #[test]
-    fn an_accounts_only_table_keeps_the_built_in_base_url() {
-        let slug = "caudra-test-accounts-only-slug";
+    fn a_credentials_only_table_keeps_the_built_in_base_url() {
+        let slug = "caudra-test-credentials-only-slug";
         let config: ProvidersConfig =
-            parse_config(&format!("[[{slug}.accounts]]\nname = \"personal\"\n")).unwrap();
+            parse_config(&format!("[[{slug}.credentials]]\nname = \"personal\"\n")).unwrap();
 
         assert_eq!(
             resolve_base_url(slug, config.get(slug)),
@@ -874,16 +878,16 @@ base_url = "https://openai.example/v1"
         );
     }
 
-    #[test_case("[[anthropic.accounts]]\nname = \"Personal\"\n", INVALID_START_MESSAGE ; "invalid_name")]
-    #[test_case("[[anthropic.accounts]]\nname = \"auto\"\n", RESERVED_NAME_MESSAGE ; "reserved_name")]
-    #[test_case("[[anthropic.accounts]]\nname = \"team\"\n[[anthropic.accounts]]\nname = \"team\"\n", DUPLICATE_ACCOUNT_MESSAGE ; "duplicate_name")]
-    #[test_case("[[anthropic.accounts]]\nname = \"api\"\napi_key_env = \" \"\n", EMPTY_API_KEY_ENV_MESSAGE ; "blank_api_key_env")]
+    #[test_case("[[anthropic.credentials]]\nname = \"Personal\"\n", INVALID_START_MESSAGE ; "invalid_name")]
+    #[test_case("[[anthropic.credentials]]\nname = \"auto\"\n", RESERVED_NAME_MESSAGE ; "reserved_name")]
+    #[test_case("[[anthropic.credentials]]\nname = \"team\"\n[[anthropic.credentials]]\nname = \"team\"\n", DUPLICATE_CREDENTIAL_MESSAGE ; "duplicate_name")]
+    #[test_case("[[anthropic.credentials]]\nname = \"api\"\napi_key_env = \" \"\n", EMPTY_API_KEY_ENV_MESSAGE ; "blank_api_key_env")]
     #[test_case("[anthropic.switching]\nswitch_below = 20\n", THRESHOLDS_MESSAGE ; "switch_not_below_prefer")]
     #[test_case("[anthropic.switching]\nprefer_below = 101\n", THRESHOLDS_MESSAGE ; "prefer_above_100")]
     #[test_case("[anthropic.switching]\nwindows = []\n", EMPTY_WINDOWS_MESSAGE ; "no_windows")]
     #[test_case("[anthropic.switching]\nwindows = [\"5h\", \"daily\"]\n", UNKNOWN_WINDOW_MESSAGE ; "unknown_window")]
-    #[test_case("[[anthropic.accounts]]\nname = \"api\"\napi_key = \"sk\"\n", UNKNOWN_FIELD_MESSAGE ; "unknown_account_field")]
-    fn invalid_accounts_config_names_the_provider(text: &str, expected: &str) {
+    #[test_case("[[anthropic.credentials]]\nname = \"api\"\napi_key = \"sk\"\n", UNKNOWN_FIELD_MESSAGE ; "unknown_credential_field")]
+    fn invalid_credentials_config_names_the_provider(text: &str, expected: &str) {
         let error = parse_error(text);
 
         assert!(error.contains(expected), "{error}");
@@ -891,10 +895,10 @@ base_url = "https://openai.example/v1"
     }
 
     #[test]
-    fn loading_a_file_with_invalid_accounts_fails() {
+    fn loading_a_file_with_invalid_credentials_fails() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(PROVIDERS_FILE);
-        fs::write(&path, "[[anthropic.accounts]]\nname = \"auto\"\n").unwrap();
+        fs::write(&path, "[[anthropic.credentials]]\nname = \"auto\"\n").unwrap();
 
         let error = ProvidersConfig::parse_file(&path).unwrap_err();
 
@@ -903,10 +907,11 @@ base_url = "https://openai.example/v1"
     }
 
     #[test]
-    fn upserting_a_new_account_appends_it_last() {
+    fn upserting_a_new_credential_appends_it_last() {
         let mut file = edited();
 
-        file.upsert_account(PROVIDER, &account(ADDED)).unwrap();
+        file.upsert_credential(PROVIDER, &credential(ADDED))
+            .unwrap();
         let rendered = file.render();
 
         assert_survives(&rendered, &KEPT);
@@ -918,40 +923,103 @@ base_url = "https://openai.example/v1"
     }
 
     #[test]
-    fn upserting_an_existing_account_replaces_it_in_place() {
+    fn upserting_an_existing_credential_replaces_it_in_place() {
         let mut file = edited();
-        let changed = AccountDef {
+        let changed = CredentialDef {
             api_key_env: Some(API_KEY_ENV.into()),
-            ..account(PERSONAL)
+            ..credential(PERSONAL)
         };
 
-        file.upsert_account(PROVIDER, &changed).unwrap();
+        file.upsert_credential(PROVIDER, &changed).unwrap();
         let reparsed = reparsed(&file);
 
         assert_survives(&file.render(), &[PERSONAL_COMMENT, NAME_COMMENT]);
         assert_eq!(names(&reparsed), [PERSONAL, TEAM, API]);
-        assert_eq!(reparsed.get(PROVIDER).unwrap().accounts[0], changed);
+        assert_eq!(reparsed.get(PROVIDER).unwrap().credentials[0], changed);
     }
 
     #[test_case(true, true ; "lend_only")]
     #[test_case(false, false ; "used_here")]
     fn lend_only_round_trips_and_is_left_out_when_off(lend_only: bool, written: bool) {
         let mut file = edited();
-        let changed = AccountDef {
+        let changed = CredentialDef {
             lend_only,
-            ..account(TEAM)
+            ..credential(TEAM)
         };
 
-        file.upsert_account(PROVIDER, &changed).unwrap();
+        file.upsert_credential(PROVIDER, &changed).unwrap();
 
         assert_eq!(file.render().contains(LEND_ONLY_LINE), written);
-        assert_eq!(reparsed(&file).get(PROVIDER).unwrap().accounts[1], changed);
+        assert_eq!(
+            reparsed(&file).get(PROVIDER).unwrap().credentials[1],
+            changed
+        );
+    }
+
+    fn with_version(text: &str, version: u32) -> String {
+        text.replace(
+            &format!("version = {PROVIDERS_VERSION}"),
+            &format!("version = {version}"),
+        )
+    }
+
+    fn with_accounts(text: &str) -> String {
+        text.replace(CREDENTIALS_TABLE, ACCOUNTS_TABLE)
+    }
+
+    #[test_case(with_accounts(EDITED_FILE) ; "accounts")]
+    #[test_case(EDITED_FILE.to_owned() ; "already_credentials")]
+    fn a_version_3_file_upgrades_to_credentials(text: String) {
+        let loaded = migration::upgrade_text(with_version(&text, 3), &PROVIDERS_FORMAT).unwrap();
+        let file = ProvidersFile::parse(&loaded.text).unwrap();
+
+        assert_eq!((loaded.from, loaded.migrated), (3, true));
+        assert!(!loaded.text.contains(ACCOUNTS_TABLE), "{}", loaded.text);
+        assert_survives(&loaded.text, &KEPT);
+        assert_eq!(names(&file), [PERSONAL, TEAM, API]);
+    }
+
+    #[test]
+    fn a_version_3_global_file_loads_its_accounts_as_credentials() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(PROVIDERS_FILE);
+        fs::write(&path, with_version(&with_accounts(EDITED_FILE), 3)).unwrap();
+
+        let config = ProvidersConfig::parse_file(&path).unwrap();
+
+        assert_eq!(
+            config
+                .get(PROVIDER)
+                .unwrap()
+                .credentials
+                .iter()
+                .map(|credential| credential.name.as_str())
+                .collect::<Vec<_>>(),
+            [PERSONAL, TEAM, API]
+        );
+    }
+
+    #[test]
+    fn a_version_3_file_with_both_keys_is_refused() {
+        let text = format!(
+            "version = 3\n{ACCOUNTS_TABLE}\nname = \"{PERSONAL}\"\n{CREDENTIALS_TABLE}\nname = \"{TEAM}\"\n"
+        );
+
+        let error = migration::upgrade_text(text, &PROVIDERS_FORMAT).unwrap_err();
+
+        assert_eq!(
+            error,
+            MigrationError::Conflict {
+                file: PROVIDERS_FILE,
+                old: format!("{PROVIDER}.accounts"),
+                new: format!("{PROVIDER}.credentials"),
+            }
+        );
     }
 
     #[test]
     fn a_version_2_file_upgrades_to_the_version_that_takes_lend_only() {
-        let version_2 =
-            EDITED_FILE.replace(&format!("version = {PROVIDERS_VERSION}"), "version = 2");
+        let version_2 = with_version(&with_accounts(EDITED_FILE), 2);
         let loaded = migration::upgrade_text(version_2, &PROVIDERS_FORMAT).unwrap();
         let file = ProvidersFile::parse(&loaded.text).unwrap();
 
@@ -967,31 +1035,32 @@ base_url = "https://openai.example/v1"
         assert!(
             file.get(PROVIDER)
                 .unwrap()
-                .accounts
+                .credentials
                 .iter()
-                .all(|account| !account.lend_only)
+                .all(|credential| !credential.lend_only)
         );
     }
 
     #[test]
-    fn the_first_account_needs_no_provider_header() {
+    fn the_first_credential_needs_no_provider_header() {
         let mut file = ProvidersFile::default();
 
-        file.upsert_account(PROVIDER, &account(PERSONAL)).unwrap();
+        file.upsert_credential(PROVIDER, &credential(PERSONAL))
+            .unwrap();
 
         assert_eq!(
             file.render(),
-            "[[anthropic.accounts]]\nname = \"personal\"\n"
+            "[[anthropic.credentials]]\nname = \"personal\"\n"
         );
         assert!(!reparsed(&file).config.defines_provider(PROVIDER));
     }
 
     #[test]
-    fn upsert_refuses_an_invalid_account() {
+    fn upsert_refuses_an_invalid_credential() {
         let mut file = edited();
 
         let error = file
-            .upsert_account(PROVIDER, &account(AUTO_SELECTION))
+            .upsert_credential(PROVIDER, &credential(AUTO_SELECTION))
             .unwrap_err();
 
         assert!(error.to_string().contains(RESERVED_NAME_MESSAGE), "{error}");
@@ -999,11 +1068,11 @@ base_url = "https://openai.example/v1"
     }
 
     #[test]
-    fn removing_accounts_keeps_the_rest_of_the_file() {
+    fn removing_credentials_keeps_the_rest_of_the_file() {
         let mut file = edited();
 
-        assert!(file.remove_account(PROVIDER, TEAM));
-        assert!(!file.remove_account(PROVIDER, TEAM));
+        assert!(file.remove_credential(PROVIDER, TEAM));
+        assert!(!file.remove_credential(PROVIDER, TEAM));
         let rendered = file.render();
 
         assert!(!rendered.contains(TEAM_COMMENT), "{rendered}");
@@ -1015,11 +1084,12 @@ base_url = "https://openai.example/v1"
     }
 
     #[test]
-    fn removing_the_last_account_drops_a_table_it_created() {
+    fn removing_the_last_credential_drops_a_table_it_created() {
         let mut file = ProvidersFile::default();
-        file.upsert_account(PROVIDER, &account(PERSONAL)).unwrap();
+        file.upsert_credential(PROVIDER, &credential(PERSONAL))
+            .unwrap();
 
-        assert!(file.remove_account(PROVIDER, PERSONAL));
+        assert!(file.remove_credential(PROVIDER, PERSONAL));
 
         assert_eq!(file.render(), "");
         assert!(file.get(PROVIDER).is_none());
@@ -1029,20 +1099,20 @@ base_url = "https://openai.example/v1"
     fn renaming_keeps_the_entry_and_its_comments() {
         let mut file = edited();
 
-        file.rename_account(PROVIDER, PERSONAL, ADDED).unwrap();
+        file.rename_credential(PROVIDER, PERSONAL, ADDED).unwrap();
         let rendered = file.render();
 
         assert_survives(&rendered, &[PERSONAL_COMMENT, NAME_COMMENT]);
         assert_eq!(names(&reparsed(&file)), [ADDED, TEAM, API]);
     }
 
-    #[test_case(TEAM, API, ACCOUNT_EXISTS_MESSAGE ; "taken_name")]
-    #[test_case(ADDED, TEAM, UNKNOWN_ACCOUNT_MESSAGE ; "unknown_account")]
+    #[test_case(TEAM, API, CREDENTIAL_EXISTS_MESSAGE ; "taken_name")]
+    #[test_case(ADDED, TEAM, UNKNOWN_CREDENTIAL_MESSAGE ; "unknown_credential")]
     #[test_case(TEAM, AUTO_SELECTION, RESERVED_NAME_MESSAGE ; "reserved_name")]
     fn renaming_refuses(from: &str, to: &str, expected: &str) {
         let mut file = edited();
 
-        let error = file.rename_account(PROVIDER, from, to).unwrap_err();
+        let error = file.rename_credential(PROVIDER, from, to).unwrap_err();
 
         assert!(error.to_string().contains(expected), "{error}");
         assert_eq!(file.render(), EDITED_FILE);
@@ -1053,7 +1123,7 @@ base_url = "https://openai.example/v1"
     #[test_case(PERSONAL, 10, &[TEAM, API, PERSONAL], true ; "clamped_to_the_end")]
     #[test_case(API, -10, &[API, PERSONAL, TEAM], true ; "clamped_to_the_front")]
     #[test_case(PERSONAL, -1, &[PERSONAL, TEAM, API], false ; "already_first")]
-    #[test_case(ADDED, 1, &[PERSONAL, TEAM, API], false ; "unknown_account")]
+    #[test_case(ADDED, 1, &[PERSONAL, TEAM, API], false ; "unknown_credential")]
     fn moving_reorders_the_rendered_entries(
         name: &str,
         offset: isize,
@@ -1062,7 +1132,7 @@ base_url = "https://openai.example/v1"
     ) {
         let mut file = edited();
 
-        assert_eq!(file.move_account(PROVIDER, name, offset), moved);
+        assert_eq!(file.move_credential(PROVIDER, name, offset), moved);
         let rendered = file.render();
 
         assert_survives(&rendered, &KEPT);
@@ -1079,7 +1149,7 @@ base_url = "https://openai.example/v1"
     fn moving_carries_the_comment_above_an_entry() {
         let mut file = edited();
 
-        file.move_account(PROVIDER, API, -2);
+        file.move_credential(PROVIDER, API, -2);
         let rendered = file.render();
 
         assert!(
@@ -1271,7 +1341,7 @@ base_url = "https://openai.example/v1"
     }
 
     #[test]
-    fn a_provider_edit_leaves_its_accounts_as_written() {
+    fn a_provider_edit_leaves_its_credentials_as_written() {
         let mut file = edited();
         let mut def = file.get(PROVIDER).unwrap().clone();
         def.default_model = Some(format!("{PROVIDER}/{ADDED}"));

@@ -22,8 +22,8 @@ use caudra_providers::{
     StaticReasoningOption, ThinkingConfig, Timeouts, TokenUsage, catalog_providers, model_ids,
     model_meta,
 };
-use caudra_storage::accounts::{AccountId, AccountIdentity, AccountName};
 use caudra_storage::auth::OAuthTokens;
+use caudra_storage::credentials::{AccountIdentity, CredentialId, CredentialName};
 use color_eyre::eyre::{Result, WrapErr, bail, eyre};
 use jiff::Timestamp;
 use serde_json::{Map, Value, json};
@@ -246,7 +246,7 @@ fn requests() -> Result<Value> {
                 }
             };
             let account = AccountCredential {
-                id: AccountId::new(slug, AccountName::new(PROBE_ACCOUNT)?),
+                id: CredentialId::new(slug, CredentialName::new(PROBE_ACCOUNT)?),
                 secret,
                 source: CredentialSource::Config,
                 identity: AccountIdentity::default(),

@@ -129,8 +129,8 @@ use caudra_providers::{
     AutomationEventOrigin, COUNT_SUFFIXES, HistoryItem, ItemId, ModelPurpose, PeerMessageOrigin,
     TaskEventOrigin, compact_count,
 };
-use caudra_storage::accounts::AccountName;
 use caudra_storage::active_endpoint::EndpointSelection;
+use caudra_storage::credentials::CredentialName;
 use caudra_storage::id::SessionId;
 use caudra_storage::sessions::SessionRelocation;
 use caudra_storage::version::UpdateChannel;
@@ -1226,7 +1226,7 @@ pub enum Action {
     AuthenticateProvider {
         provider: SubscriptionProvider,
         model_spec: String,
-        account: Option<AccountName>,
+        account: Option<CredentialName>,
     },
     Bind(ModelPurpose, Binding),
     Unbind(ModelPurpose),

@@ -1726,7 +1726,7 @@ fn the_lifetime_view_reads_spend_the_current_session_never_produced() {
     ledger
         .record(&TurnUsage {
             provider: LEDGER_PROVIDER.into(),
-            account: String::new(),
+            credential: String::new(),
             model: LEDGER_MODEL.into(),
             cwd: LEDGER_CWD.into(),
             purpose: LedgerPurpose::Chat,

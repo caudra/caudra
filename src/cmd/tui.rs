@@ -3046,7 +3046,7 @@ mod tests {
                     .record_usage(&LedgerEntry {
                         bucket_start,
                         provider: TEST_MODEL,
-                        account: "",
+                        credential: "",
                         model: TEST_MODEL,
                         cwd: &cwd.to_string_lossy(),
                         purpose: LedgerPurpose::Chat,

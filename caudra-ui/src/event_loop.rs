@@ -135,9 +135,9 @@ use caudra_providers::provider::{Provider, fetch_all_models, from_model, unconfi
 use caudra_providers::{AgentError, Message, Model, UserFailure};
 use caudra_storage::StateDir;
 use caudra_storage::StorageError;
-use caudra_storage::accounts::AccountName;
 use caudra_storage::active_endpoint::EndpointSelection;
 use caudra_storage::checkout;
+use caudra_storage::credentials::CredentialName;
 use caudra_storage::history_search::HistoryRef;
 use caudra_storage::id::{IdParseError, SessionId};
 use caudra_storage::sessions::change_stores::{registered_change_stores, store_summaries};
@@ -274,7 +274,7 @@ const ERROR_CAUSE_SEPARATOR: &str = ": ";
 /// instead of competing with the TUI for input.
 fn oauth_login_command(
     provider: SubscriptionProvider,
-    account: Option<&AccountName>,
+    account: Option<&CredentialName>,
 ) -> Result<Command> {
     let mut command = Command::new(env::current_exe().wrap_err(AUTH_EXECUTABLE_ERR)?);
     command
@@ -6552,7 +6552,7 @@ mod tests {
         account: Option<&str>,
         expected: &[&str],
     ) {
-        let account = account.map(|name| AccountName::new(name).unwrap());
+        let account = account.map(|name| CredentialName::new(name).unwrap());
         let command = oauth_login_command(provider, account.as_ref()).unwrap();
         assert_eq!(command.get_program(), env::current_exe().unwrap());
         assert_eq!(command.get_args().collect::<Vec<_>>(), expected);

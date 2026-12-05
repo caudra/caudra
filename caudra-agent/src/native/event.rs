@@ -1799,7 +1799,7 @@ pub(crate) mod tests {
             kind: EpisodeKind::Shadow,
             mode: TEXT.to_owned(),
             provider: PROVIDER.to_owned(),
-            account: TEXT.to_owned(),
+            credential: TEXT.to_owned(),
             model: MODEL.to_owned(),
             cwd: TEXT.to_owned(),
             started_at: 1,

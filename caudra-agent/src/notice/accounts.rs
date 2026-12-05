@@ -6,7 +6,7 @@ use caudra_providers::accounts::{
     SwitchReason, WindowKind,
 };
 use caudra_providers::{Billing, COUNT_SUFFIXES, compact_count};
-use caudra_storage::account_switches::StoredAccountSwitch;
+use caudra_storage::credential_switches::StoredCredentialSwitch;
 
 use super::format::format_elapsed;
 use super::{NoticeKind, NoticeTone, SessionNotice};
@@ -144,7 +144,7 @@ fn alternative(alternative: &AccountAlternative) -> String {
 }
 
 /// A stored switch's row, as it drew when the switch was made.
-pub fn stored_switch_notice(switch: &StoredAccountSwitch) -> SessionNotice {
+pub fn stored_switch_notice(switch: &StoredCredentialSwitch) -> SessionNotice {
     SessionNotice::new(
         NoticeKind::AccountSwitched,
         NoticeTone::Info,
@@ -202,8 +202,8 @@ pub fn account_switch_record(
     event: &AgentEvent,
     now_ms: u64,
     history_len: usize,
-) -> Option<StoredAccountSwitch> {
-    let (provider, from_account, to_account, summary) = match event {
+) -> Option<StoredCredentialSwitch> {
+    let (provider, from_credential, to_credential, summary) = match event {
         AgentEvent::AccountRouted {
             account,
             switch: Some(switch),
@@ -226,13 +226,13 @@ pub fn account_switch_record(
         ),
         _ => return None,
     };
-    Some(StoredAccountSwitch {
+    Some(StoredCredentialSwitch {
         seq: 0,
         at_ms: now_ms,
         history_len,
         provider,
-        from_account,
-        to_account,
+        from_credential,
+        to_credential,
         summary,
     })
 }

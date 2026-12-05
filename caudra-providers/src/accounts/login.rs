@@ -3,11 +3,11 @@
 
 use std::fmt;
 
-use caudra_storage::accounts::{
-    AccountId, AccountIdentity, AccountName, DEFAULT_ACCOUNT, StoredAccount, StoredSecret,
-    list_accounts, load_account, save_account,
-};
 use caudra_storage::auth::now_millis;
+use caudra_storage::credentials::{
+    AccountIdentity, CredentialId, CredentialName, DEFAULT_CREDENTIAL, StoredCredential,
+    StoredSecret, list_credentials, load_credential, save_credential,
+};
 use caudra_storage::{StateDir, StorageError};
 
 use super::registry::invalidate;
@@ -41,7 +41,7 @@ impl fmt::Debug for LoginCredential {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SavedLogin {
-    pub id: AccountId,
+    pub id: CredentialId,
     /// The login replaced the credential of an account that already existed.
     pub refreshed: bool,
 }
@@ -50,9 +50,9 @@ pub struct SavedLogin {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LoginTarget {
     /// The stored account it signs in as again.
-    Existing(AccountName),
+    Existing(CredentialName),
     /// A new account, under the name [`save_login`] would give it.
-    New(AccountName),
+    New(CredentialName),
 }
 
 /// Where [`save_login`] puts `login` when it is given no name, so a caller
@@ -62,7 +62,7 @@ pub fn login_target(
     provider: &str,
     login: &LoginCredential,
 ) -> Result<LoginTarget, AgentError> {
-    let existing = list_accounts(dir, provider)?;
+    let existing = list_credentials(dir, provider)?;
     Ok(match signed_in_as(&existing, login) {
         Some((name, _)) => LoginTarget::Existing(name.clone()),
         None => LoginTarget::New(free_name(&existing, &login.identity)?),
@@ -75,22 +75,22 @@ pub fn save_login(
     dir: &StateDir,
     provider: &str,
     login: LoginCredential,
-    name: Option<&AccountName>,
+    name: Option<&CredentialName>,
 ) -> Result<SavedLogin, AgentError> {
     let (name, previous) = match name {
         Some(name) => (
             name.clone(),
-            load_account(dir, &AccountId::new(provider, name.clone()))?,
+            load_credential(dir, &CredentialId::new(provider, name.clone()))?,
         ),
         None => {
-            let existing = list_accounts(dir, provider)?;
+            let existing = list_credentials(dir, provider)?;
             match signed_in_as(&existing, &login) {
                 Some((name, account)) => (name.clone(), Some(account.clone())),
                 None => (free_name(&existing, &login.identity)?, None),
             }
         }
     };
-    let id = AccountId::new(provider, name);
+    let id = CredentialId::new(provider, name);
     let refreshed = previous.is_some();
     let (created_at, identity) = match previous {
         Some(previous) if login.identity == AccountIdentity::default() => {
@@ -99,10 +99,10 @@ pub fn save_login(
         Some(previous) => (previous.created_at, login.identity),
         None => (now_millis(), login.identity),
     };
-    save_account(
+    save_credential(
         dir,
         &id,
-        &StoredAccount {
+        &StoredCredential {
             secret: login.secret,
             identity,
             created_at,
@@ -117,20 +117,20 @@ pub fn suggest_account_name(
     dir: &StateDir,
     provider: &str,
     identity: &AccountIdentity,
-) -> Result<AccountName, AgentError> {
-    free_name(&list_accounts(dir, provider)?, identity)
+) -> Result<CredentialName, AgentError> {
+    free_name(&list_credentials(dir, provider)?, identity)
 }
 
 fn signed_in_as<'a>(
-    existing: &'a [(AccountName, StoredAccount)],
+    existing: &'a [(CredentialName, StoredCredential)],
     login: &LoginCredential,
-) -> Option<&'a (AccountName, StoredAccount)> {
+) -> Option<&'a (CredentialName, StoredCredential)> {
     existing
         .iter()
         .find(|(_, account)| signs_in_as(account, login))
 }
 
-fn signs_in_as(account: &StoredAccount, login: &LoginCredential) -> bool {
+fn signs_in_as(account: &StoredCredential, login: &LoginCredential) -> bool {
     match (&account.secret, &login.secret) {
         (StoredSecret::ApiKey(stored), StoredSecret::ApiKey(new))
             if stored.api_key == new.api_key =>
@@ -142,15 +142,15 @@ fn signs_in_as(account: &StoredAccount, login: &LoginCredential) -> bool {
 }
 
 fn free_name(
-    existing: &[(AccountName, StoredAccount)],
+    existing: &[(CredentialName, StoredCredential)],
     identity: &AccountIdentity,
-) -> Result<AccountName, AgentError> {
-    let taken = |name: &AccountName| existing.iter().any(|(existing, _)| existing == name);
+) -> Result<CredentialName, AgentError> {
+    let taken = |name: &CredentialName| existing.iter().any(|(existing, _)| existing == name);
     if let Some(name) = identity.suggested_name().filter(|name| !taken(name)) {
         return Ok(name);
     }
     if existing.is_empty() {
-        return account_name(DEFAULT_ACCOUNT.to_owned());
+        return account_name(DEFAULT_CREDENTIAL.to_owned());
     }
     let mut number = FIRST_NUMBERED_ACCOUNT;
     loop {
@@ -162,14 +162,14 @@ fn free_name(
     }
 }
 
-fn account_name(name: String) -> Result<AccountName, AgentError> {
-    AccountName::new(name).map_err(|error| StorageError::from(error).into())
+fn account_name(name: String) -> Result<CredentialName, AgentError> {
+    CredentialName::new(name).map_err(|error| StorageError::from(error).into())
 }
 
 #[cfg(test)]
 mod tests {
-    use caudra_storage::accounts::save_account;
     use caudra_storage::auth::{OAuthTokens, ProviderCredentials};
+    use caudra_storage::credentials::save_credential;
     use tempfile::TempDir;
     use test_case::test_case;
 
@@ -195,8 +195,8 @@ mod tests {
         (temp, dir)
     }
 
-    fn name(name: &str) -> AccountName {
-        AccountName::new(name).unwrap()
+    fn name(name: &str) -> CredentialName {
+        CredentialName::new(name).unwrap()
     }
 
     fn identity(subject: Option<&str>, email: Option<&str>) -> AccountIdentity {
@@ -231,10 +231,10 @@ mod tests {
     }
 
     fn store(dir: &StateDir, account: &str, login: LoginCredential) {
-        save_account(
+        save_credential(
             dir,
-            &AccountId::new(PROVIDER, name(account)),
-            &StoredAccount {
+            &CredentialId::new(PROVIDER, name(account)),
+            &StoredCredential {
                 secret: login.secret,
                 identity: login.identity,
                 created_at: CREATED_AT,
@@ -243,14 +243,14 @@ mod tests {
         .unwrap();
     }
 
-    fn stored(dir: &StateDir, account: &str) -> StoredAccount {
-        load_account(dir, &AccountId::new(PROVIDER, name(account)))
+    fn stored(dir: &StateDir, account: &str) -> StoredCredential {
+        load_credential(dir, &CredentialId::new(PROVIDER, name(account)))
             .unwrap()
             .unwrap()
     }
 
     #[test_case(Some(EMAIL), &[], SUGGESTED ; "named_after_the_email")]
-    #[test_case(None, &[], DEFAULT_ACCOUNT ; "first_without_identity_is_default")]
+    #[test_case(None, &[], DEFAULT_CREDENTIAL ; "first_without_identity_is_default")]
     #[test_case(None, &[WORK], "account-2" ; "next_without_identity_is_numbered")]
     #[test_case(Some(EMAIL), &[SUGGESTED], "account-2" ; "suggestion_taken_by_another")]
     #[test_case(None, &[WORK, "account-2"], "account-3" ; "skips_taken_numbers")]
@@ -271,7 +271,7 @@ mod tests {
         );
         let saved = save_login(&dir, PROVIDER, login, None).unwrap();
 
-        assert_eq!(saved.id, AccountId::new(PROVIDER, name(expected)));
+        assert_eq!(saved.id, CredentialId::new(PROVIDER, name(expected)));
         assert!(!saved.refreshed);
     }
 
@@ -285,7 +285,7 @@ mod tests {
 
         assert_eq!(
             saved.id,
-            AccountId::new(PROVIDER, name(WORK)),
+            CredentialId::new(PROVIDER, name(WORK)),
             "{SAME_ACCOUNT}"
         );
         assert!(saved.refreshed, "{SAME_ACCOUNT}");
@@ -347,7 +347,7 @@ mod tests {
 
         let saved = save_login(&dir, PROVIDER, api_key(API_KEY), Some(&name(WORK))).unwrap();
 
-        assert_eq!(saved.id, AccountId::new(PROVIDER, name(WORK)));
+        assert_eq!(saved.id, CredentialId::new(PROVIDER, name(WORK)));
         assert!(!saved.refreshed);
         assert_eq!(stored(&dir, WORK).secret, api_key(API_KEY).secret);
     }

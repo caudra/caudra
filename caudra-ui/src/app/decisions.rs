@@ -463,7 +463,7 @@ mod tests {
     use caudra_providers::accounts::hub::{
         HubAssignment, HubCredentials, Lease, Lent, LentEndpoints, install_hub_credentials,
     };
-    use caudra_storage::accounts::{AccountName, StoredAccountHealth};
+    use caudra_storage::credentials::{CredentialName, StoredCredentialHealth};
     use caudra_storage::decision_log::{DecisionEffect, DecisionRecord, EndpointKind};
     use caudra_storage::decisions::{ACTIVE_DECISION_ENDPOINT, read_active_decision_endpoint};
     use caudra_storage::sessions::{SESSIONS_DB_FILE, SessionDatabase};
@@ -903,7 +903,7 @@ mod tests {
             Vec::new()
         }
 
-        fn held(&self, _: &str, _: &str, _: &AccountName) -> Option<Lease> {
+        fn held(&self, _: &str, _: &str, _: &CredentialName) -> Option<Lease> {
             None
         }
 
@@ -911,7 +911,7 @@ mod tests {
             &self,
             hub: &str,
             _: &str,
-            _: &AccountName,
+            _: &CredentialName,
             _: Option<&str>,
         ) -> Result<Lease, AgentError> {
             Err(AgentError::Config {
@@ -919,7 +919,7 @@ mod tests {
             })
         }
 
-        fn report_quota(&self, _: &str, _: &str, _: &AccountName, _: &StoredAccountHealth) {}
+        fn report_quota(&self, _: &str, _: &str, _: &CredentialName, _: &StoredCredentialHealth) {}
 
         fn lent_endpoints(&self) -> LentEndpoints {
             let mut endpoint = endpoint_def(DECISIONS_TEST_BASE_URL)

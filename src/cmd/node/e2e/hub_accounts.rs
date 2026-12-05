@@ -13,10 +13,10 @@ use caudra_config::config_file::CONFIG_VERSION;
 use caudra_config::providers::PROVIDERS_FORMAT;
 use caudra_serve::{HeadlessNode, LinkStore, NodeLabel, pair_hub};
 use caudra_storage::StateDir;
-use caudra_storage::accounts::{
-    AccountId, AccountIdentity, AccountName, StoredAccount, StoredSecret, save_account,
-};
 use caudra_storage::auth::ProviderCredentials;
+use caudra_storage::credentials::{
+    AccountIdentity, CredentialId, CredentialName, StoredCredential, StoredSecret, save_credential,
+};
 use caudra_storage::sessions::SessionDatabase;
 use caudra_storage::{log, paths};
 use clap::Parser;
@@ -154,10 +154,10 @@ base_url = "{base_url}"
 
 /// Stores [`CANARY`] in the hub's vault as its [`PROVIDER`] account.
 fn vault(hub_state: &StateDir) {
-    save_account(
+    save_credential(
         hub_state,
-        &AccountId::new(PROVIDER, AccountName::new(WORK).unwrap()),
-        &StoredAccount {
+        &CredentialId::new(PROVIDER, CredentialName::new(WORK).unwrap()),
+        &StoredCredential {
             secret: StoredSecret::ApiKey(ProviderCredentials {
                 api_key: CANARY.into(),
                 host: None,

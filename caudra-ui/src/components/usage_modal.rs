@@ -1084,7 +1084,7 @@ fn build_lifetime_lines(
         (
             "Per account",
             Some(TIP_PER_ACCOUNT),
-            &lifetime.by_account,
+            &lifetime.by_credential,
             2,
             Some(LifetimeSection::Account),
         ),

@@ -44,11 +44,11 @@ use caudra_providers::{
 };
 use caudra_providers::{copilot_auth, dynamic};
 use caudra_storage::StateDir;
-use caudra_storage::accounts::{AccountName, StoredSecret, list_accounts};
 use caudra_storage::auth::{
     McpAuthData, McpServerName, delete_mcp_auth, load_decision_credentials, load_mcp_auth,
     validate_name,
 };
+use caudra_storage::credentials::{CredentialName, StoredSecret, list_credentials};
 use caudra_storage::decisions::read_active_decision_endpoint;
 use caudra_storage::model::persist_model_for_every_mode;
 use caudra_storage::sessions::StoredMode;
@@ -127,7 +127,7 @@ pub fn auth_login(
     decision: bool,
     method: Option<AuthMethod>,
     hostname: Option<&str>,
-    name: Option<AccountName>,
+    name: Option<CredentialName>,
     storage: &StateDir,
 ) -> Result<()> {
     match provider {
@@ -144,7 +144,7 @@ fn login_slug(
     decision: bool,
     method: Option<AuthMethod>,
     hostname: Option<&str>,
-    name: Option<AccountName>,
+    name: Option<CredentialName>,
     storage: &StateDir,
 ) -> Result<()> {
     let route = login_route(slug, decision, method, hostname.is_some())?;
@@ -232,7 +232,7 @@ fn env_credential(slug: &str, default_env: &'static str) -> Option<&'static str>
     }
 }
 
-fn login_api_key_slug(slug: &str, name: Option<AccountName>, storage: &StateDir) -> Result<()> {
+fn login_api_key_slug(slug: &str, name: Option<CredentialName>, storage: &StateDir) -> Result<()> {
     if builtin_provider(slug).is_none()
         && dynamic::display_name(slug).is_none()
         && !ProvidersConfig::load().defines_provider(slug)
@@ -264,7 +264,7 @@ fn prompt_auth_method(display_name: &str) -> Result<AuthMethod> {
     }
 }
 
-fn login_provider(slug: &str, name: Option<AccountName>, storage: &StateDir) -> Result<()> {
+fn login_provider(slug: &str, name: Option<CredentialName>, storage: &StateDir) -> Result<()> {
     let builtin = builtin_provider(slug);
     let is_custom = ProvidersConfig::load().defines_provider(slug);
     if builtin.is_none() && dynamic::display_name(slug).is_none() && !is_custom {
@@ -458,7 +458,7 @@ fn login_interactive(storage: &StateDir) -> Result<()> {
 /// How the login menu marks a provider with a stored account: OAuth wins,
 /// since one subscription is what most users came to sign in with.
 fn stored_badge(storage: &StateDir, slug: &str) -> Option<&'static str> {
-    let accounts = list_accounts(storage, slug).ok()?;
+    let accounts = list_credentials(storage, slug).ok()?;
     if accounts
         .iter()
         .any(|(_, account)| matches!(account.secret, StoredSecret::OAuth(_)))
@@ -812,7 +812,7 @@ pub(super) fn prompt_line(prompt: &str) -> Result<String> {
 
 fn login_catalog_provider(
     provider: &ProviderData,
-    name: Option<AccountName>,
+    name: Option<CredentialName>,
     storage: &StateDir,
 ) -> Result<()> {
     println!();
@@ -978,14 +978,14 @@ fn prompt_api_key(url: Option<&str>, display_name: &str, optional: bool) -> Resu
 /// scripted provider with its own sign-in signs out through its script.
 pub fn auth_logout(
     provider: &str,
-    name: Option<AccountName>,
+    name: Option<CredentialName>,
     all: bool,
     storage: &StateDir,
 ) -> Result<()> {
     let slug = slugify(provider);
     let scripted = builtin_provider(&slug).is_none()
         && dynamic::auth_providers().iter().any(|(s, _)| *s == slug);
-    if scripted && list_accounts(storage, &slug)?.is_empty() {
+    if scripted && list_credentials(storage, &slug)?.is_empty() {
         dynamic::logout(&slug)?;
         return Ok(());
     }

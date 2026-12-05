@@ -55,7 +55,7 @@ impl ImageWire {
 /// Where a built-in backend's credential comes from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ImageCredential {
-    /// The subscription account of a chat provider, such as ChatGPT.
+    /// The subscription credential of a chat provider, such as ChatGPT.
     Subscription { provider: &'static str },
     /// The API key of a chat provider's account: saved, configured or from
     /// its environment variable.

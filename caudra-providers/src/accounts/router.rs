@@ -40,7 +40,7 @@ use crate::types::{
     CacheKey, Message, ProviderEvent, ProviderUsage, ReasoningTransport, RequestOptions,
     StreamResponse,
 };
-use caudra_storage::accounts::AccountSelection;
+use caudra_storage::credentials::CredentialSelection;
 
 /// A rate limit this short waits on the same account, which keeps its cache.
 pub(crate) const MAX_SAME_ACCOUNT_WAIT: Duration = Duration::from_secs(30);
@@ -252,8 +252,8 @@ impl RoutedProvider {
         policy::decide(&PolicyInput {
             candidates: &candidates,
             selection: match &snapshot.selection {
-                AccountSelection::Auto => Selection::Auto,
-                AccountSelection::Pinned(name) => Selection::Pinned(name.as_str()),
+                CredentialSelection::Auto => Selection::Auto,
+                CredentialSelection::Pinned(name) => Selection::Pinned(name.as_str()),
             },
             strategy: snapshot.strategy,
             thresholds: snapshot.thresholds,
@@ -635,8 +635,8 @@ fn no_route_error(
     model_id: &str,
 ) -> AgentError {
     let pinned = match &snapshot.selection {
-        AccountSelection::Pinned(name) => name.to_string(),
-        AccountSelection::Auto => String::new(),
+        CredentialSelection::Pinned(name) => name.to_string(),
+        CredentialSelection::Auto => String::new(),
     };
     let message = match reason {
         NoAccountReason::Empty => return no_account_error(slug),
@@ -1112,7 +1112,7 @@ impl Provider for RoutedProvider {
                 return Failover::STAY;
             };
             let now_ms = self.state.now_ms();
-            let pinned = matches!(snapshot.selection, AccountSelection::Pinned(_));
+            let pinned = matches!(snapshot.selection, CredentialSelection::Pinned(_));
             let Some(refusal) = self.classify(error, &snapshot, current, &model_id, now_ms) else {
                 return Failover::STAY;
             };

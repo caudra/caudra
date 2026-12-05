@@ -24,12 +24,12 @@ use caudra_providers::accounts::{LoginCredential, save_login};
 use caudra_providers::catalog_providers;
 use caudra_providers::copilot_auth::{self, CopilotIdentity};
 use caudra_storage::StateDir;
-use caudra_storage::accounts::{
-    AccountIdentity, AccountName, StoredAccount, StoredSecret, list_accounts,
-};
 use caudra_storage::auth::{
     NameError, ProviderAuthKind, ProviderCredentials, load_decision_credentials,
     load_embedding_credentials, validate_name,
+};
+use caudra_storage::credentials::{
+    AccountIdentity, CredentialName, StoredCredential, StoredSecret, list_credentials,
 };
 use caudra_storage::decisions::read_active_decision_endpoint;
 use caudra_storage::embeddings::ACTIVE_EMBEDDING_ENDPOINT;
@@ -436,7 +436,7 @@ impl PickerItem for AuthMethodItem {
 struct AccountChoice {
     label: String,
     detail: Option<String>,
-    account: Option<AccountName>,
+    account: Option<CredentialName>,
 }
 
 impl PickerItem for AccountChoice {
@@ -627,7 +627,7 @@ pub struct LoginPicker {
     save_decision: SaveDecision,
     save_embedding: SaveEmbedding,
     /// The account this sign-in refreshes; `None` adds one.
-    account: Option<AccountName>,
+    account: Option<CredentialName>,
 }
 
 impl LoginPicker {
@@ -648,7 +648,7 @@ impl LoginPicker {
         &mut self,
         storage: StateDir,
         slug: &str,
-        account: Option<AccountName>,
+        account: Option<CredentialName>,
     ) -> LoginPickerAction {
         self.open(storage);
         self.account = account;
@@ -728,7 +728,7 @@ impl LoginPicker {
         for (slug, def) in &config.providers {
             if slug == "opencode"
                 || providers::builtin_provider(slug).is_some()
-                || def.is_accounts_only()
+                || def.is_credentials_only()
             {
                 continue;
             }
@@ -1200,7 +1200,7 @@ impl LoginPicker {
         action: PickerAction<AccountChoice>,
         slug: String,
         display_name: String,
-    ) -> (StepAction, Option<AccountName>) {
+    ) -> (StepAction, Option<CredentialName>) {
         match action {
             PickerAction::Select(choice) => (provider_route(slug, display_name), choice.account),
             PickerAction::Close => (StepAction::Back, None),
@@ -1677,7 +1677,7 @@ pub enum LoginPickerAction {
     AuthenticateProvider {
         provider: SubscriptionProvider,
         model_spec: String,
-        account: Option<AccountName>,
+        account: Option<CredentialName>,
     },
     /// `name` was saved; `activate` when it is the active endpoint now, new
     /// or re-keyed, so the running engine has to be rebuilt from it.
@@ -1691,7 +1691,7 @@ pub enum LoginPickerAction {
 /// The strongest kind of credential the provider has stored: a subscription
 /// outranks a key, as the picker labels it.
 fn stored_kind(storage: &StateDir, slug: &str) -> Option<ProviderAuthKind> {
-    let accounts = list_accounts(storage, slug).ok()?;
+    let accounts = list_credentials(storage, slug).ok()?;
     let oauth = accounts
         .iter()
         .any(|(_, account)| matches!(account.secret, StoredSecret::OAuth(_)));
@@ -1734,13 +1734,13 @@ fn account_choices(
     slug: &str,
     def: Option<&ProviderDef>,
 ) -> Vec<AccountChoice> {
-    let stored = list_accounts(storage, slug).unwrap_or_default();
+    let stored = list_credentials(storage, slug).unwrap_or_default();
     let signed_out = def
         .into_iter()
-        .flat_map(|def| &def.accounts)
+        .flat_map(|def| &def.credentials)
         .filter(|entry| entry.api_key_env.is_none())
         .filter(|entry| stored.iter().all(|(name, _)| name.as_str() != entry.name))
-        .filter_map(|entry| AccountName::new(&entry.name).ok())
+        .filter_map(|entry| CredentialName::new(&entry.name).ok())
         .map(|name| (name, SIGNED_OUT_DETAIL.to_owned()));
     let again: Vec<AccountChoice> = stored
         .iter()
@@ -1763,7 +1763,7 @@ fn account_choices(
     iter::once(add).chain(again).collect()
 }
 
-fn stored_detail(account: &StoredAccount) -> String {
+fn stored_detail(account: &StoredCredential) -> String {
     match &account.secret {
         StoredSecret::OAuth(_) => account
             .identity
@@ -1778,7 +1778,7 @@ fn save_provider_key(
     storage: &StateDir,
     provider: ProviderKey,
     api_key: String,
-    account: Option<&AccountName>,
+    account: Option<&CredentialName>,
 ) -> StepAction {
     let ProviderKey {
         slug,
@@ -2554,8 +2554,8 @@ mod tests {
     const WORK: &str = "work";
     const SPARE: &str = "spare";
 
-    fn account_name(name: &str) -> AccountName {
-        AccountName::new(name).unwrap()
+    fn account_name(name: &str) -> CredentialName {
+        CredentialName::new(name).unwrap()
     }
 
     fn with_saved_key(tmp: &TempDir) -> StateDir {
@@ -2574,9 +2574,9 @@ mod tests {
 
     fn listing(names: &[&str]) -> ProviderDef {
         ProviderDef {
-            accounts: names
+            credentials: names
                 .iter()
-                .map(|name| providers::AccountDef {
+                .map(|name| providers::CredentialDef {
                     name: (*name).into(),
                     api_key_env: None,
                     fallback: false,

@@ -11,14 +11,14 @@ use std::fmt::Write;
 
 use caudra_config::atomic_file::Locking;
 use caudra_config::providers::{
-    AccountDef, AccountsConfigError, MIN_PROVIDER_ORDER, ProvidersConfig, ProvidersFile,
+    CredentialDef, CredentialsConfigError, MIN_PROVIDER_ORDER, ProvidersConfig, ProvidersFile,
     ProvidersFileError, QuotaWindowName, SwitchStrategy, SwitchingDef,
 };
-use caudra_storage::accounts::{
-    AccountId, AccountName, AccountSelection, SavedSelection, delete_account,
-    delete_account_health, load_account, lock_account_edits, persist_account_selection,
-    persist_saved_selection, read_account_selection, rename_account_health,
-    try_read_account_selections,
+use caudra_storage::credentials::{
+    CredentialId, CredentialName, CredentialSelection, SavedSelection, delete_credential,
+    delete_credential_health, load_credential, lock_credential_edits, persist_credential_selection,
+    persist_saved_selection, read_credential_selection, rename_credential_health,
+    try_read_credential_selections,
 };
 use caudra_storage::private_file::FileRevision;
 use caudra_storage::{StateDir, StorageError};
@@ -219,7 +219,7 @@ pub enum PoolChangeError {
     )]
     NotSaved { provider: String, name: String },
     #[error(transparent)]
-    Switching(#[from] AccountsConfigError),
+    Switching(#[from] CredentialsConfigError),
     #[error(transparent)]
     File(#[from] ProvidersFileError),
     #[error(transparent)]
@@ -240,7 +240,7 @@ pub fn accounts_revision(
     dir: &StateDir,
     file: Option<&ProvidersFile>,
 ) -> Result<String, StorageError> {
-    Ok(revision_of(file, &try_read_account_selections(dir)?))
+    Ok(revision_of(file, &try_read_credential_selections(dir)?))
 }
 
 fn revision_of(
@@ -299,14 +299,14 @@ fn change_pool_with(
     change: &PoolChange,
     save_selection: impl FnOnce(&SavedSelection) -> Result<(), StorageError>,
 ) -> Result<PoolChanged, PoolChangeError> {
-    let _edits = lock_account_edits(dir)?;
+    let _edits = lock_credential_edits(dir)?;
     let mut file = ProvidersFile::load()?;
     check_revision(dir, &file, expected)?;
     if !listed_providers().iter().any(|listed| listed == provider) {
         return Err(PoolChangeError::UnknownProvider(provider.to_owned()));
     }
     let pool = pool_status(provider, None)?;
-    let saved = try_read_account_selections(dir)?
+    let saved = try_read_credential_selections(dir)?
         .remove(provider)
         .unwrap_or_default();
     change.check(&pool, &saved)?;
@@ -322,12 +322,12 @@ fn change_pool_with(
                 .get(provider)
                 .and_then(|definition| {
                     definition
-                        .accounts
+                        .credentials
                         .iter()
                         .position(|account| &account.name == name)
                 })
                 .unwrap_or(index);
-            file.move_account(provider, name, offset(at, index));
+            file.move_credential(provider, name, offset(at, index));
         }
     }
     for (name, fallback) in &change.fallback {
@@ -384,13 +384,13 @@ fn edit_entry(
     file: &mut ProvidersFile,
     provider: &str,
     name: &str,
-    edit: impl FnOnce(&mut AccountDef),
+    edit: impl FnOnce(&mut CredentialDef),
 ) -> Result<(), ProvidersFileError> {
     let Some(mut entry) = file
         .get(provider)
         .and_then(|definition| {
             definition
-                .accounts
+                .credentials
                 .iter()
                 .find(|account| account.name == name)
         })
@@ -399,7 +399,7 @@ fn edit_entry(
         return Ok(());
     };
     edit(&mut entry);
-    file.upsert_account(provider, &entry)
+    file.upsert_credential(provider, &entry)
 }
 
 fn check_revision(
@@ -427,7 +427,7 @@ pub fn change_provider_order(
     if (1..MIN_PROVIDER_ORDER).contains(&providers.len()) {
         return Err(PoolChangeError::TooFewProviders);
     }
-    let _edits = lock_account_edits(dir)?;
+    let _edits = lock_credential_edits(dir)?;
     let mut file = ProvidersFile::load()?;
     check_revision(dir, &file, expected)?;
     let listed = listed_providers();
@@ -457,8 +457,8 @@ pub struct EditableAccounts {
 /// Reads [`EditableAccounts`] while no account edit can run, and fails when
 /// the saved selections cannot be read.
 pub fn editable_accounts(dir: &StateDir) -> Result<EditableAccounts, PoolChangeError> {
-    let _edits = lock_account_edits(dir)?;
-    let stored = try_read_account_selections(dir)?;
+    let _edits = lock_credential_edits(dir)?;
+    let stored = try_read_credential_selections(dir)?;
     let revision = revision_of(ProvidersFile::load().ok().as_ref(), &stored);
     let pools = listed_providers()
         .into_iter()
@@ -494,35 +494,35 @@ pub struct SignedOut {
 /// Renames the stored credential, its quota readings, its `providers.toml`
 /// entry, and the pin on it, whichever of them exist. Conversations on it
 /// stay on it.
-pub fn rename_account(
+pub fn rename_credential(
     dir: &StateDir,
     provider: &str,
-    from: &AccountName,
-    to: &AccountName,
+    from: &CredentialName,
+    to: &CredentialName,
 ) -> Result<(), AgentError> {
-    let _edits = lock_account_edits(dir)?;
+    let _edits = lock_credential_edits(dir)?;
     let mut file = ProvidersFile::load().map_err(config_error)?;
     let configured = file.get(provider).is_some_and(|definition| {
         definition
-            .accounts
+            .credentials
             .iter()
             .any(|account| account.name == from.as_str())
     });
-    let stored = load_account(dir, &AccountId::new(provider, from.clone()))?.is_some();
+    let stored = load_credential(dir, &CredentialId::new(provider, from.clone()))?.is_some();
     if !configured && !stored {
         return Err(missing(provider, from));
     }
     if stored {
-        caudra_storage::accounts::rename_account(dir, provider, from, to)?;
-        rename_account_health(dir, provider, from.as_str(), to.as_str())?;
+        caudra_storage::credentials::rename_credential(dir, provider, from, to)?;
+        rename_credential_health(dir, provider, from.as_str(), to.as_str())?;
     }
     if configured {
-        file.rename_account(provider, from.as_str(), to.as_str())
+        file.rename_credential(provider, from.as_str(), to.as_str())
             .and_then(|()| file.save())
             .map_err(config_error)?;
     }
-    if read_account_selection(dir, provider) == AccountSelection::Pinned(from.clone()) {
-        persist_account_selection(dir, provider, &AccountSelection::Pinned(to.clone()))?;
+    if read_credential_selection(dir, provider) == CredentialSelection::Pinned(from.clone()) {
+        persist_credential_selection(dir, provider, &CredentialSelection::Pinned(to.clone()))?;
     }
     follow_rename(provider, from, to);
     invalidate(Some(provider));
@@ -535,22 +535,23 @@ pub fn rename_account(
 pub fn sign_out(
     dir: &StateDir,
     provider: &str,
-    name: &AccountName,
+    name: &CredentialName,
 ) -> Result<SignedOut, AgentError> {
-    let _edits = lock_account_edits(dir)?;
+    let _edits = lock_credential_edits(dir)?;
     sign_out_locked(dir, provider, name)
 }
 
 fn sign_out_locked(
     dir: &StateDir,
     provider: &str,
-    name: &AccountName,
+    name: &CredentialName,
 ) -> Result<SignedOut, AgentError> {
-    let had_credential = delete_account(dir, &AccountId::new(provider, name.clone()))?;
-    delete_account_health(dir, provider, name.as_str())?;
-    let unpinned = read_account_selection(dir, provider) == AccountSelection::Pinned(name.clone());
+    let had_credential = delete_credential(dir, &CredentialId::new(provider, name.clone()))?;
+    delete_credential_health(dir, provider, name.as_str())?;
+    let unpinned =
+        read_credential_selection(dir, provider) == CredentialSelection::Pinned(name.clone());
     if unpinned {
-        persist_account_selection(dir, provider, &AccountSelection::Auto)?;
+        persist_credential_selection(dir, provider, &CredentialSelection::Auto)?;
     }
     invalidate(Some(provider));
     Ok(SignedOut {
@@ -563,11 +564,11 @@ fn sign_out_locked(
 pub fn forget_account(
     dir: &StateDir,
     provider: &str,
-    name: &AccountName,
+    name: &CredentialName,
 ) -> Result<SignedOut, AgentError> {
-    let _edits = lock_account_edits(dir)?;
+    let _edits = lock_credential_edits(dir)?;
     let mut file = ProvidersFile::load().map_err(config_error)?;
-    if file.remove_account(provider, name.as_str()) {
+    if file.remove_credential(provider, name.as_str()) {
         file.save().map_err(config_error)?;
     }
     sign_out_locked(dir, provider, name)
@@ -577,13 +578,13 @@ pub fn forget_account(
 /// towards the front when negative. That order lives in `providers.toml`, so
 /// the saved accounts it does not list yet join it first, in the order they
 /// are tried now. False when the account was already at that end.
-pub fn move_account(
+pub fn move_credential(
     dir: &StateDir,
     provider: &str,
-    name: &AccountName,
+    name: &CredentialName,
     offset: isize,
 ) -> Result<bool, AgentError> {
-    let _edits = lock_account_edits(dir)?;
+    let _edits = lock_credential_edits(dir)?;
     let pool = pool_status(provider, None)?;
     let account = pool
         .accounts
@@ -599,7 +600,7 @@ pub fn move_account(
     }
     let mut file = ProvidersFile::load().map_err(config_error)?;
     list_saved_accounts(&mut file, &pool).map_err(config_error)?;
-    let moved = file.move_account(provider, name.as_str(), offset);
+    let moved = file.move_credential(provider, name.as_str(), offset);
     if moved {
         file.save().map_err(config_error)?;
         invalidate(Some(provider));
@@ -634,7 +635,7 @@ fn edit_switching(
     provider: &str,
     edit: impl FnOnce(&mut SwitchingDef),
 ) -> Result<(), AgentError> {
-    let _edits = lock_account_edits(dir)?;
+    let _edits = lock_credential_edits(dir)?;
     let mut file = ProvidersFile::load().map_err(config_error)?;
     edit_switching_in(&mut file, provider, edit)
         .and_then(|()| file.save())
@@ -659,7 +660,7 @@ fn edit_switching_in(
 /// The providers Auto moves a conversation across, first to last. Fewer
 /// than two drops the order, which keeps every conversation on its provider.
 pub fn set_provider_order(dir: &StateDir, providers: &[String]) -> Result<(), AgentError> {
-    let _edits = lock_account_edits(dir)?;
+    let _edits = lock_credential_edits(dir)?;
     let mut file = ProvidersFile::load().map_err(config_error)?;
     file.set_provider_order(kept_order(providers))
         .and_then(|()| file.save())
@@ -685,13 +686,13 @@ fn list_saved_accounts(
         .iter()
         .filter(|account| orderable(account) && !account.configured)
     {
-        let entry = AccountDef {
+        let entry = CredentialDef {
             name: account.name.clone(),
             api_key_env: None,
             fallback: false,
             lend_only: false,
         };
-        file.upsert_account(&pool.provider, &entry)?;
+        file.upsert_credential(&pool.provider, &entry)?;
     }
     Ok(())
 }
@@ -737,7 +738,7 @@ pub fn takes_fallback(account: &AccountStatus) -> bool {
         )
 }
 
-fn missing(provider: &str, name: &AccountName) -> AgentError {
+fn missing(provider: &str, name: &CredentialName) -> AgentError {
     AgentError::Config {
         message: format!("{provider} has no account named `{name}`"),
     }
@@ -751,7 +752,7 @@ fn config_error(error: ProvidersFileError) -> AgentError {
 
 #[cfg(test)]
 mod tests {
-    use caudra_storage::accounts::AccountIdentity;
+    use caudra_storage::credentials::AccountIdentity;
     use tempfile::TempDir;
     use test_case::test_case;
 
@@ -797,7 +798,7 @@ mod tests {
     fn pool() -> PoolStatus {
         PoolStatus {
             provider: PROVIDER.to_owned(),
-            selection: AccountSelection::Auto,
+            selection: CredentialSelection::Auto,
             overridden: false,
             strategy: SwitchStrategy::default(),
             switch_below: 5,
@@ -1024,17 +1025,17 @@ mod tests {
         let dir = StateDir::from_path(temp.path().to_path_buf());
         let revision = || accounts_revision(&dir, None).unwrap();
         let auto = revision();
-        let pinned = AccountSelection::Pinned(AccountName::new(WORK).unwrap());
+        let pinned = CredentialSelection::Pinned(CredentialName::new(WORK).unwrap());
 
-        persist_account_selection(&dir, PROVIDER, &pinned).unwrap();
+        persist_credential_selection(&dir, PROVIDER, &pinned).unwrap();
         let pinned_revision = revision();
         let hub_pin = SavedSelection::Hub {
             hub: HUB.to_owned(),
-            account: AccountName::new(WORK).unwrap(),
+            credential: CredentialName::new(WORK).unwrap(),
         };
         persist_saved_selection(&dir, PROVIDER, &hub_pin).unwrap();
         let hub_revision = revision();
-        persist_account_selection(&dir, PROVIDER, &AccountSelection::Auto).unwrap();
+        persist_credential_selection(&dir, PROVIDER, &CredentialSelection::Auto).unwrap();
 
         assert_ne!(auto, pinned_revision);
         assert_ne!(pinned_revision, hub_revision);
@@ -1111,13 +1112,13 @@ mod tests {
             };
             let mut file = ProvidersFile::load().unwrap();
             for name in [WORK, PERSONAL] {
-                let entry = AccountDef {
+                let entry = CredentialDef {
                     name: name.to_owned(),
                     api_key_env: Some(KEY_ENV.to_owned()),
                     fallback: false,
                     lend_only: false,
                 };
-                file.upsert_account(PROVIDER, &entry).unwrap();
+                file.upsert_credential(PROVIDER, &entry).unwrap();
             }
             file.save().unwrap();
             body(&StateDir::from_path(PathBuf::from(root).join("state")));
@@ -1125,8 +1126,8 @@ mod tests {
 
         fn pin(name: &str) -> PoolChange {
             PoolChange {
-                selection: Some(SavedSelection::Own(AccountSelection::Pinned(
-                    AccountName::new(name).unwrap(),
+                selection: Some(SavedSelection::Own(CredentialSelection::Pinned(
+                    CredentialName::new(name).unwrap(),
                 ))),
                 ..PoolChange::default()
             }
@@ -1191,7 +1192,7 @@ mod tests {
                     Some(&read),
                     Locking::BestEffort,
                     &change,
-                    |_| Err(StorageError::AccountsBusy),
+                    |_| Err(StorageError::CredentialsBusy),
                 );
 
                 assert!(
@@ -1217,10 +1218,10 @@ mod tests {
                         ..PoolChange::default()
                     };
                     let mut file = ProvidersFile::load().unwrap();
-                    let entry = file.get(PROVIDER).unwrap().accounts[0].clone();
-                    file.upsert_account(
+                    let entry = file.get(PROVIDER).unwrap().credentials[0].clone();
+                    file.upsert_credential(
                         PROVIDER,
-                        &AccountDef {
+                        &CredentialDef {
                             lend_only: true,
                             ..entry
                         },
@@ -1241,7 +1242,7 @@ mod tests {
                         change_pool(dir, PROVIDER, None, Locking::BestEffort, &pin(WORK)),
                         Err(PoolChangeError::LendOnly { .. })
                     ));
-                    let pinned = AccountSelection::Pinned(AccountName::new(WORK).unwrap());
+                    let pinned = CredentialSelection::Pinned(CredentialName::new(WORK).unwrap());
                     assert!(select_account(dir, PROVIDER, &pinned).is_err());
                     assert!(matches!(
                         change_pool(

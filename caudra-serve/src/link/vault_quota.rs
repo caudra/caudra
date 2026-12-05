@@ -12,8 +12,8 @@ use caudra_link::control::QuotaWindowReading;
 use caudra_providers::AgentError;
 use caudra_providers::accounts::{AccountCredential, QUOTA_STALE, QuotaWindow};
 use caudra_storage::StateDir;
-use caudra_storage::accounts::{AccountId, load_account};
 use caudra_storage::auth::now_millis;
+use caudra_storage::credentials::{CredentialId, load_credential};
 use serde::Serialize;
 
 use super::hub_accounts::Assignment;
@@ -184,8 +184,8 @@ impl VaultQuota {
     }
 
     fn read(&self, store: &StateDir, account: &Assignment) -> Outcome {
-        let id = AccountId::new(&account.provider, account.account.clone());
-        let credential = match load_account(store, &id) {
+        let id = CredentialId::new(&account.provider, account.account.clone());
+        let credential = match load_credential(store, &id) {
             Ok(Some(stored)) => AccountCredential::stored_at(store.clone(), id, stored),
             Ok(None) => {
                 return Outcome::Failed {
