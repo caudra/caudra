@@ -23,7 +23,7 @@ export interface Shell {
   newSession: () => void
   openHelp: () => void
   openDevices: () => void
-  openAccounts: () => void
+  openCredentials: () => void
   openNodes: () => void
   /** The server's own settings page, as `/settings` edits them in its terminal UI. */
   openSettings: () => void

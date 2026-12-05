@@ -3,7 +3,7 @@ import { AppState } from "react-native"
 import { act, fireEvent, render, screen } from "@testing-library/react-native"
 import { router } from "expo-router"
 
-import { PROVIDER } from "@/accounts/fixture"
+import { PROVIDER } from "@/credentials/fixture"
 import { emptySession } from "@/chat/reducer"
 import { Refused } from "@/lib/api"
 import { nodeIdSchema, SELF_NODE } from "@/lib/node"
@@ -29,12 +29,12 @@ function setup(model = "anthropic/model", node = SELF_NODE) {
   const session = emptySession(SESSION, null, node)
   session.configOptions = [{ type: "select", id: "model", name: "Model", options: [], currentValue: model }]
   session.totals = { ...session.totals, reports: 1, priced: 1, costUsd: 0.32, inputTokens: 123, outputTokens: 42 }
-  const account = PROVIDER.accounts[0]!
+  const credential = PROVIDER.credentials[0]!
   const client = {
-    list: jest.fn(async () => ({ providers: [{ ...PROVIDER, accounts: [{ ...account, name: "home", left_percent: 72 }, account] }] })),
+    list: jest.fn(async () => ({ providers: [{ ...PROVIDER, credentials: [{ ...credential, name: "home", left_percent: 72 }, credential] }] })),
     refresh: jest.fn(async () => {}),
   }
-  store.setState({ accountsClient: client, sessions: { [SESSION]: session } })
+  store.setState({ credentialsClient: client, sessions: { [SESSION]: session } })
   return { store, client }
 }
 
@@ -77,11 +77,11 @@ test("Usage polls only while focused with the app in front, and once refocused p
   expect(client.list).toHaveBeenCalledTimes(2)
 })
 
-test("an older server explains why account usage is missing", async () => {
+test("Usage shows the server's refusal when it cannot read credentials", async () => {
   const { store, client } = setup()
   client.list.mockRejectedValue(new Refused("Not found", 404))
   await render(<StoreContext value={store}><UsageScreen /></StoreContext>)
-  expect(screen.getByText("This server is too old for account usage. Update Caudra on the computer.")).toBeTruthy()
+  expect(screen.getByText("Could not load credential usage: Not found")).toBeTruthy()
 })
 
 test("the usage chip opens Usage for its session at the lowest known quota", async () => {

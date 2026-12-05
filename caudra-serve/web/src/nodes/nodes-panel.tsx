@@ -1,7 +1,7 @@
 import { useState, type FormEvent } from "react"
 import { CircleAlertIcon, CloudOffIcon, InfoIcon, NetworkIcon, OctagonXIcon, PauseIcon, PencilIcon, RotateCcwIcon, ServerIcon, Trash2Icon, UnlinkIcon } from "lucide-react"
 
-import { NODE_INCOMPATIBLE, type NodeAccounts } from "@/accounts/fleet"
+import { NODE_INCOMPATIBLE, type NodeCredentials } from "@/credentials/fleet"
 import { ConfirmAction, type ConfirmActionProps } from "#web/components/surfaces/confirm-action"
 import { DetailList, DetailRow, DetailSection } from "#web/components/surfaces/details"
 import { EmptyState } from "#web/components/surfaces/empty-state"
@@ -33,7 +33,7 @@ export const NEEDS_UPDATE = "Needs update"
 export const REVOKE_DETAIL =
   "For a lost machine or a key that may be compromised. Its links and sockets close, and it can never link again, even with a new invitation. To pair it again later, remove it instead. Its sessions keep running where it runs."
 export const REMOVE_DETAIL =
-  "Its links and sockets close, and this server takes back the accounts, models and memory collections it shared with the node. A new invitation pairs it again as a new node, without them. Its sessions keep running where it runs."
+  "Its links and sockets close, and this server takes back the credentials, models and memory collections it shared with the node. A new invitation pairs it again as a new node, without them. Its sessions keep running where it runs."
 export const GRANTS_DETAIL = "What this server may use on the node. The node's link limits can still narrow it."
 export const SCOPE_TEXT: Record<NodeScope, { label: string; detail: string }> = {
   sessions: { label: "Sessions", detail: "Open, start and attach to its sessions" },
@@ -244,8 +244,8 @@ function ManagementPill({ node }: { node: LinkedNode }) {
   return <StatusPill size="sm" tone={managed === "managed" ? "ok" : "muted"} label={label} title={detail} data-testid="node-management" />
 }
 
-/** A machine's quotas in one line, and why it needs its owner, when the hub read its accounts. */
-function quotaOf(row: NodeAccounts | undefined, skew: string | null) {
+/** A machine's quotas in one line, and why it needs its owner, when the hub read its credentials. */
+function quotaOf(row: NodeCredentials | undefined, skew: string | null) {
   return { summary: quotaSummary(row), reasons: attention(skew, row) }
 }
 
@@ -256,12 +256,12 @@ function AttentionPill({ reasons }: { reasons: string[] }) {
 
 /** The server itself, by the name every device shows for it, with the
  * processes of its machine that link to it. */
-function HubCard({ locals, accounts, onOpen, selection }: { locals: LinkedNode[]; accounts: NodeAccounts | undefined; onOpen: () => void; selection?: NodeSelection }) {
+function HubCard({ locals, credentials, onOpen, selection }: { locals: LinkedNode[]; credentials: NodeCredentials | undefined; onOpen: () => void; selection?: NodeSelection }) {
   const name = useApp(hubName)
   const host = useApp((state) => state.info?.host ?? null)
   const renameHub = useApp((state) => state.renameHub)
   const skew = useSkew(locals)
-  const { summary, reasons } = quotaOf(accounts, skew)
+  const { summary, reasons } = quotaOf(credentials, skew)
   const [renaming, setRenaming] = useState(false)
   const chosen = host !== null && host !== name
   const processes = localProcesses(locals)
@@ -303,10 +303,10 @@ function HubCard({ locals, accounts, onOpen, selection }: { locals: LinkedNode[]
   )
 }
 
-function NodeCard({ node, accounts, onOpen, selection }: { node: LinkedNode; accounts: NodeAccounts | undefined; onOpen: () => void; selection?: NodeSelection }) {
+function NodeCard({ node, credentials, onOpen, selection }: { node: LinkedNode; credentials: NodeCredentials | undefined; onOpen: () => void; selection?: NodeSelection }) {
   const renameNode = useApp((state) => state.renameNode)
   const skew = useSkew([node])
-  const { summary, reasons } = quotaOf(accounts, skew)
+  const { summary, reasons } = quotaOf(credentials, skew)
   const [renaming, setRenaming] = useState(false)
   const [revoking, setRevoking] = useState(false)
   const [removing, setRemoving] = useState(false)
@@ -373,10 +373,10 @@ export function NodesProblem() {
   )
 }
 
-/** The server's own card, then each paired node's, a page at a time, with its quotas from `accounts`. `onOpen` shows a
+/** The server's own card, then each paired node's, a page at a time, with its quotas from `credentials`. `onOpen` shows a
  * machine's pages. With `selection`, each machine that can be chosen has a box, and the list shows only those matching
  * its search. */
-export function NodeList({ accounts, onOpen, selection }: { accounts?: NodeAccounts[] | null; onOpen: (node: NodeId) => void; selection?: NodeSelection }) {
+export function NodeList({ credentials, onOpen, selection }: { credentials?: NodeCredentials[] | null; onOpen: (node: NodeId) => void; selection?: NodeSelection }) {
   const listing = useApp((state) => state.nodeListing)
   const hub = useApp(hubName)
   const listed = listing?.kind === "listed" ? listing.nodes : []
@@ -386,13 +386,13 @@ export function NodeList({ accounts, onOpen, selection }: { accounts?: NodeAccou
   const [page, setPage] = usePage(query)
   const shown = pageOf(matchingNodes(nodes, query), page)
   const hubShown = shown.page === 0 && matchingNodes([{ id: SELF_NODE, label: hub }], query).length > 0
-  const accountsOf = (node: NodeId) => accounts?.find((row) => row.node === node)
+  const credentialsOf = (node: NodeId) => credentials?.find((row) => row.node === node)
   return (
     <div className="flex flex-col gap-3">
       <ul className="flex flex-col gap-2">
-        {hubShown && <HubCard locals={locals} accounts={accountsOf(SELF_NODE)} onOpen={() => onOpen(SELF_NODE)} selection={selection} />}
+        {hubShown && <HubCard locals={locals} credentials={credentialsOf(SELF_NODE)} onOpen={() => onOpen(SELF_NODE)} selection={selection} />}
         {shown.rows.map((node) => (
-          <NodeCard key={node.id} node={node} accounts={accountsOf(node.id)} onOpen={() => onOpen(node.id)} selection={selection} />
+          <NodeCard key={node.id} node={node} credentials={credentialsOf(node.id)} onOpen={() => onOpen(node.id)} selection={selection} />
         ))}
       </ul>
       <Pager page={shown.page} pages={shown.pages} onPage={setPage} label={NODE_PAGES} />

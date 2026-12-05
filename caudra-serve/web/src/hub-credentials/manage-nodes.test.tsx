@@ -1,0 +1,361 @@
+import { afterEach, expect, test } from "bun:test"
+import { createMemoryHistory, RouterContextProvider } from "@tanstack/react-router"
+import { act } from "react"
+import { createRoot, type Root } from "react-dom/client"
+
+import { credentialsPath, providerCredentialsPath, type Credentials } from "@/credentials/api"
+import { PROVIDER } from "@/credentials/fixture"
+import { TooltipProvider } from "#web/components/ui/tooltip"
+import { HubCredentialsPage } from "#web/hub-credentials/credentials-page"
+import { addsTo, ASSIGNED_KEYLESS, LEND_KEY_ON_MODELS, MOVED, movedNodes, NOT_LENDABLE, NOT_MANAGED, removesFrom, signsInAsHub, WHEN_ONLINE } from "#web/hub-credentials/manage-nodes"
+import { NOT_SAVED_HERE } from "@/headless/use-hub-credentials"
+import { planOf, rowsOf, type NodeRow } from "@/headless/use-hub-assignments"
+import { FLEET_HUB_CREDENTIALS_PATH, FLEET_HUB_MODELS_PATH, HUB_ASSIGNMENTS_PATH, type AssignmentsReply, type FleetHubCredential, type FleetHubEndpoint, type HubResource } from "@/hub-credentials/api"
+import { HUB_CREDENTIAL_WORDS, nodeRefused } from "@/hub-credentials/text"
+import { nodeIdSchema, SELF_NODE, type NodeId } from "@/lib/node"
+import { NODES_PATH, type LinkedNode } from "@/nodes/api"
+import { appRouter } from "#web/router"
+import { createAppStore, StoreContext } from "@/store"
+
+const GPU = nodeIdSchema.parse("g".repeat(43))
+const NAS = nodeIdSchema.parse("n".repeat(43))
+const LAB = nodeIdSchema.parse("l".repeat(43))
+const linked = (id: NodeId, label: string, online: boolean): LinkedNode => ({
+  id, label, kind: "remote", online, managed: true, no_manage: false, instances: [], sessions: { total: 0, offline: 0 },
+  scopes: [], created_at: null, last_seen: null, revoked_at: null,
+})
+const NODES = [linked(GPU, "gpu", true), linked(NAS, "nas", false), linked(LAB, "lab", true)]
+const WORK = { provider: "anthropic", credential: "work" }
+const RESOURCE: HubResource = { kind: "credential", ...WORK, keyless: false }
+const FLEET: FleetHubCredential[] = [{ ...WORK, kind: "subscription", leasable: true, nodes: [GPU], readings: [], switch_below: 5, prefer_below: 20, sharing_warning: "Sharing a subscription may break its terms." }]
+const holding = (node: string, label: string, held: boolean, managed = true) => ({ node, label, managed, credentials: held ? [WORK] : [], endpoints: [] })
+const ASSIGNMENTS: AssignmentsReply = { revision: "3", nodes: [holding(GPU, "gpu", true), holding(NAS, "nas", false), holding(LAB, "lab", false, false)] }
+const VECTORS = { class: "embeddings", name: "vectors" } as const
+const MODEL: FleetHubEndpoint = { ...VECTORS, protocol: "openai", model: "nomic", keyed: true, lendable: true, nodes: [GPU] }
+const MODEL_RESOURCE: HubResource = { kind: "endpoint", ...VECTORS, keyless: false }
+const KEYLESS_HOLDER: AssignmentsReply = { revision: "3", nodes: [{ node: GPU, label: "gpu", managed: true, credentials: [], endpoints: [{ ...VECTORS, keyless: true }] }, holding(NAS, "nas", false)] }
+const STALE_STATUS = 412
+const OWN_REVISION = "r1"
+const ownCredentials = (lendOnly: boolean, orderable = true, takesLendOnly = orderable): Credentials => ({
+  revision: OWN_REVISION,
+  across: [],
+  providers: [{ ...PROVIDER, credentials: [{ ...PROVIDER.credentials[0]!, name: WORK.credential, orderable, lend_only: lendOnly, takes_lend_only: takesLendOnly }] }],
+})
+const OWN_CHANGED = () => Response.json({ revision: OWN_REVISION, applies: "now" })
+const HUB_REFUSED = "The hub's credentials could not be saved."
+const NODES_FAILED = "The assignments could not be saved."
+const SERVER_ERROR = 500
+
+interface Sent {
+  path?: string
+  method: string
+  ifMatch: string | null
+  body: unknown
+}
+
+globalThis.IS_REACT_ACT_ENVIRONMENT = true
+const mounted: Root[] = []
+
+afterEach(() => {
+  for (const root of mounted.splice(0)) act(() => root.unmount())
+  document.body.replaceChildren()
+})
+
+const settled = () => act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)) })
+
+/** The hub's credentials page with `answer` behind the assignments path, and every change sent to it, with the Manage
+ * nodes dialog of its first credential open, or of its first model when it has `models`. `own` answers the hub's own
+ * credentials list, and changes sent to it are noted with their path and answered by `ownChanged`. */
+async function mount(answer: (sent: Sent) => Response, models: FleetHubEndpoint[] = [], own?: () => Credentials, ownChanged = OWN_CHANGED) {
+  const sent: Sent[] = []
+  const store = createAppStore({
+    fetch: async (requested, init) => {
+      const path = String(requested)
+      if (path === NODES_PATH) return Response.json(NODES)
+      if (own && path === credentialsPath(SELF_NODE)) return Response.json(own())
+      if (own && path === providerCredentialsPath(SELF_NODE, WORK.provider)) {
+        sent.push({ path, method: init?.method ?? "GET", ifMatch: new Headers(init?.headers).get("If-Match"), body: JSON.parse(String(init?.body)) as unknown })
+        return ownChanged()
+      }
+      if (path === FLEET_HUB_CREDENTIALS_PATH) return Response.json({ credentials: FLEET, refreshing: false })
+      if (path === FLEET_HUB_MODELS_PATH) return Response.json({ endpoints: models })
+      if (path !== HUB_ASSIGNMENTS_PATH) return new Promise<Response>(() => undefined)
+      const request = { method: init?.method ?? "GET", ifMatch: new Headers(init?.headers).get("If-Match"), body: init?.body ? JSON.parse(String(init.body)) as unknown : null }
+      if (request.method !== "GET") sent.push(request)
+      return answer(request)
+    },
+    storage: { getItem: () => "device-token", setItem: () => {}, removeItem: () => {} },
+    openSocket: () => new Promise(() => {}),
+    route: { read: () => null, write: () => {} },
+    schedule: (flush) => queueMicrotask(flush),
+    newPromptId: () => crypto.randomUUID(),
+    setTimeout: () => () => {},
+  })
+  const router = appRouter(createMemoryHistory({ initialEntries: ["/hub/credentials"] }))
+  await router.load()
+  const root = createRoot(document.body.appendChild(document.createElement("div")))
+  mounted.push(root)
+  await act(async () => root.render(
+    <RouterContextProvider router={router}>
+      <StoreContext.Provider value={store}>
+        <TooltipProvider><HubCredentialsPage /></TooltipProvider>
+      </StoreContext.Provider>
+    </RouterContextProvider>,
+  ))
+  await settled()
+  const card = models.length > 0 ? testId("hub-model") : testId("hub-credential")
+  await click(card.querySelector<HTMLElement>('[data-testid="manage-nodes"]')!)
+  return sent
+}
+
+const testId = (id: string) => document.querySelector<HTMLElement>(`[data-testid="${id}"]`)!
+const row = (node: string) => document.querySelector<HTMLElement>(`[data-testid="manage-nodes-row"][data-node="${node}"]`)!
+const box = (node: string) => row(node).querySelector<HTMLButtonElement>('[role="checkbox"]')!
+
+async function click(element: HTMLElement) {
+  await act(async () => element.click())
+  await settled()
+}
+
+test("giving a credential to an offline node reviews, saves one change at the revision read, and shows each node's outcome", async () => {
+  const sent = await mount(({ method }) => method === "GET"
+    ? Response.json(ASSIGNMENTS)
+    : Response.json({ ...ASSIGNMENTS, revision: "4", results: [{ resource: RESOURCE, node: NAS, outcome: "assigned" }, { resource: RESOURCE, node: GPU, outcome: "refused", code: "too_many_credentials" }] }))
+
+  expect(box(GPU).getAttribute("aria-checked")).toBe("true")
+  expect(box(LAB).disabled).toBe(true)
+  expect(row(LAB).textContent).toContain(NOT_MANAGED)
+  await click(box(NAS))
+  expect(row(NAS).textContent).toContain(WHEN_ONLINE)
+  await click(testId("manage-nodes-review"))
+
+  expect(testId("manage-nodes-adds").textContent).toContain(addsTo(1))
+  expect(testId("manage-nodes-adds").textContent).toContain("nas")
+  expect(testId("manage-nodes-warning")).not.toBeNull()
+  await click(testId("manage-nodes-save"))
+
+  expect(sent).toEqual([{ method: "POST", ifMatch: '"3"', body: { changes: [{ resource: RESOURCE, add: [{ node: NAS }], remove: [] }] } }])
+  expect(testId("manage-nodes-summary").textContent).toBe("1 assigned, 1 refused")
+  await click(testId("manage-nodes-refused-only"))
+  expect([...document.querySelectorAll('[data-testid="manage-nodes-result"]')].map((result) => result.getAttribute("data-node"))).toEqual([GPU])
+})
+
+test("retrying sends only what a refused node was meant to get", async () => {
+  const sent = await mount(({ method }) => method === "GET"
+    ? Response.json(ASSIGNMENTS)
+    : Response.json({ ...ASSIGNMENTS, revision: "4", results: [{ resource: RESOURCE, node: NAS, outcome: "refused", code: "not_managing" }] }))
+  await click(box(NAS))
+  await click(box(GPU))
+  await click(testId("manage-nodes-review"))
+  expect(testId("manage-nodes-removes").textContent).toContain(removesFrom(1))
+  await click(testId("manage-nodes-save"))
+
+  await click(testId("manage-nodes-retry"))
+
+  expect(sent.map((request) => request.body)).toEqual([
+    { changes: [{ resource: RESOURCE, add: [{ node: NAS }], remove: [{ node: GPU }] }] },
+    { changes: [{ resource: RESOURCE, add: [{ node: NAS }], remove: [] }] },
+  ])
+})
+
+test("a conflict reads the list again, names the nodes that moved, and saves nothing until saved again", async () => {
+  const moved: AssignmentsReply = { revision: "5", nodes: [holding(GPU, "gpu", false), holding(NAS, "nas", false), holding(LAB, "lab", false, false)] }
+  let posts = 0
+  const sent = await mount(({ method }) => {
+    if (method === "GET") return Response.json(posts === 0 ? ASSIGNMENTS : moved)
+    posts += 1
+    return posts === 1 ? Response.json({ error: "stale", kind: "stale_revision" }, { status: STALE_STATUS }) : Response.json({ ...moved, revision: "6", results: [] })
+  })
+  await click(box(NAS))
+  await click(testId("manage-nodes-review"))
+
+  await click(testId("manage-nodes-save"))
+
+  expect(testId("manage-nodes-moved").textContent).toBe(`${MOVED} ${movedNodes(["gpu"])}`)
+  expect(testId("manage-nodes-adds").textContent).toContain("nas")
+  expect(testId("manage-nodes-removes")).toBeNull()
+  expect(sent).toHaveLength(1)
+  await click(testId("manage-nodes-save"))
+  expect(sent.map((request) => request.ifMatch)).toEqual(['"3"', '"5"'])
+})
+
+test("a conflict after select all sends only what the save would have changed, never a holder taken off meanwhile", async () => {
+  const taken: AssignmentsReply = { revision: "5", nodes: [holding(GPU, "gpu", false), holding(NAS, "nas", false), holding(LAB, "lab", false, false)] }
+  let posts = 0
+  const sent = await mount(({ method }) => {
+    if (method === "GET") return Response.json(posts === 0 ? ASSIGNMENTS : taken)
+    posts += 1
+    return posts === 1 ? Response.json({ error: "stale", kind: "stale_revision" }, { status: STALE_STATUS }) : Response.json({ ...taken, revision: "6", results: [] })
+  })
+  await click(testId("manage-nodes-all"))
+  await click(testId("manage-nodes-review"))
+  await click(testId("manage-nodes-save"))
+
+  expect(testId("manage-nodes-adds").textContent).toBe(`${addsTo(1)}nas${WHEN_ONLINE}`)
+  await click(testId("manage-nodes-save"))
+
+  const added = { changes: [{ resource: RESOURCE, add: [{ node: NAS }], remove: [] }] }
+  expect(sent.map((request) => request.body)).toEqual([added, added])
+})
+
+test("a retry that succeeds shows every result, the earlier ones kept, though only refused ones were shown", async () => {
+  let posts = 0
+  await mount(({ method }) => {
+    if (method === "GET") return Response.json(ASSIGNMENTS)
+    posts += 1
+    const results = posts === 1
+      ? [{ resource: RESOURCE, node: NAS, outcome: "refused", code: "too_many_credentials" }, { resource: RESOURCE, node: GPU, outcome: "removed" }]
+      : [{ resource: RESOURCE, node: NAS, outcome: "assigned" }]
+    return Response.json({ ...ASSIGNMENTS, revision: String(3 + posts), results })
+  })
+  await click(box(NAS))
+  await click(box(GPU))
+  await click(testId("manage-nodes-review"))
+  await click(testId("manage-nodes-save"))
+  await click(testId("manage-nodes-refused-only"))
+
+  await click(testId("manage-nodes-retry"))
+
+  const shown = [...document.querySelectorAll('[data-testid="manage-nodes-result"]')]
+  expect(shown.map((result) => [result.getAttribute("data-node"), result.getAttribute("data-outcome")])).toEqual([[GPU, "removed"], [NAS, "assigned"]])
+  expect(document.querySelector('[data-testid="manage-nodes-refused-only"]')).toBeNull()
+})
+
+const outcomes = () => [...document.querySelectorAll('[data-testid="manage-nodes-result"]')].map((result) => [result.getAttribute("data-node"), result.getAttribute("data-outcome")])
+
+test("a node write that fails after this hub saved keeps what this hub did through the save that follows", async () => {
+  let lendOnly = true
+  let posts = 0
+  const sent = await mount(({ method }) => {
+    if (method === "GET") return Response.json(ASSIGNMENTS)
+    posts += 1
+    return posts === 1
+      ? Response.json({ error: NODES_FAILED }, { status: SERVER_ERROR })
+      : Response.json({ ...ASSIGNMENTS, revision: "4", results: [{ resource: RESOURCE, node: NAS, outcome: "assigned" }] })
+  }, [], () => ownCredentials(lendOnly))
+  await click(hubBox())
+  await click(box(NAS))
+  await click(testId("manage-nodes-review"))
+  lendOnly = false
+
+  await click(testId("manage-nodes-save"))
+  const failed = [testId("manage-nodes-save-failed").textContent, testId("manage-nodes-hub-saved").getAttribute("data-outcome")]
+  await click(testId("manage-nodes-save"))
+
+  expect(failed).toEqual([NODES_FAILED, "on"])
+  expect(sent.map((request) => request.method)).toEqual(["PATCH", "POST", "POST"])
+  expect([testId("manage-nodes-hub-result").getAttribute("data-outcome"), outcomes()]).toEqual(["on", [[NAS, "assigned"]]])
+})
+
+test("retrying a refused hub change keeps the outcome of each node", async () => {
+  let patches = 0
+  const sent = await mount(
+    ({ method }) => (method === "GET" ? Response.json(ASSIGNMENTS) : Response.json({ ...ASSIGNMENTS, revision: "4", results: [{ resource: RESOURCE, node: NAS, outcome: "assigned" }] })),
+    [],
+    () => ownCredentials(patches < 2),
+    () => (++patches === 1 ? Response.json({ error: HUB_REFUSED }, { status: SERVER_ERROR }) : OWN_CHANGED()),
+  )
+  await click(hubBox())
+  await click(box(NAS))
+  await click(testId("manage-nodes-review"))
+  await click(testId("manage-nodes-save"))
+  const refused = [testId("manage-nodes-hub-result").getAttribute("data-outcome"), testId("manage-nodes-hub-result").textContent?.includes(HUB_REFUSED)]
+
+  await click(testId("manage-nodes-retry"))
+
+  expect(refused).toEqual(["refused", true])
+  expect(sent.map((request) => request.method)).toEqual(["PATCH", "POST", "PATCH"])
+  expect([testId("manage-nodes-hub-result").getAttribute("data-outcome"), outcomes()]).toEqual(["on", [[NAS, "assigned"]]])
+})
+
+test("a model no node may gain lists only the nodes that hold it, and says why when none does", async () => {
+  await mount(() => Response.json(ASSIGNMENTS), [{ ...MODEL, lendable: false, nodes: [GPU] }])
+
+  expect(document.querySelectorAll('[data-testid="manage-nodes-row"]')).toHaveLength(0)
+  expect(testId("manage-nodes-none").textContent).toBe(NOT_LENDABLE)
+})
+
+test("a node that holds a model without its key is said to, and pointed to its Models tab to lend the key", async () => {
+  await mount(({ method }) => method === "GET"
+    ? Response.json(KEYLESS_HOLDER)
+    : Response.json({ ...KEYLESS_HOLDER, revision: "4", results: [{ resource: MODEL_RESOURCE, node: NAS, outcome: "already_assigned", keyless: true }] }), [MODEL])
+
+  expect(row(GPU).textContent).toContain(`${ASSIGNED_KEYLESS} ${LEND_KEY_ON_MODELS}.`)
+  await click(box(NAS))
+  await click(testId("manage-nodes-review"))
+  await click(testId("manage-nodes-save"))
+
+  const kept = testId("manage-nodes-kept-keyless")
+  expect(kept.textContent).toBe(`${ASSIGNED_KEYLESS} ${LEND_KEY_ON_MODELS}.`)
+  expect(kept.querySelector("a")?.getAttribute("href")).toBe(`/nodes/${NAS}/models`)
+})
+
+test("select all chooses only the nodes matching the search that may change", async () => {
+  await mount(() => Response.json(ASSIGNMENTS))
+  const search = testId("manage-nodes-search") as HTMLInputElement
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(search, "a")
+    search.dispatchEvent(new Event("input", { bubbles: true }))
+  })
+
+  expect(testId("manage-nodes-all").getAttribute("aria-checked")).toBe("false")
+  await click(testId("manage-nodes-all"))
+
+  expect(box(NAS).getAttribute("aria-checked")).toBe("true")
+  expect(box(LAB).getAttribute("aria-checked")).toBe("false")
+  expect(row(GPU)).toBeNull()
+})
+
+const nodeRow = (id: NodeId, holds: boolean, keyless = false): NodeRow => ({ id, label: id, online: true, managed: true, holds, keyless })
+const WIKI: HubResource = { kind: "mcp", name: "wiki", keyless: false }
+
+test.each([
+  ["a keyed holder and one added", [nodeRow(GPU, true)], { add: [nodeRow(NAS, false)], remove: [] }, WIKI, 2],
+  ["a holder without the sign-in and one added", [nodeRow(GPU, true, true)], { add: [nodeRow(NAS, false)], remove: [] }, WIKI, 1],
+  ["a holder taken off and one added", [nodeRow(GPU, true)], { add: [nodeRow(NAS, false)], remove: [nodeRow(GPU, true)] }, WIKI, 1],
+  ["two added without the sign-in", [], { add: [nodeRow(GPU, false), nodeRow(NAS, false)], remove: [] }, { ...WIKI, keyless: true }, 0],
+] as const)("only nodes that hold the credential count as signing in as the hub: %s", (_, rows, plan, resource, expected) => {
+  expect(signsInAsHub(rows, { add: [...plan.add], remove: [...plan.remove] }, resource)).toBe(expected)
+})
+
+test("an edit the hub now holds anyway leaves nothing to save, and a known refusal blocks the node", () => {
+  const refused: AssignmentsReply = { revision: "1", nodes: [{ ...holding(NAS, "nas", false), refused: [{ slug: "anthropic", code: "slug_taken" }] }, holding(GPU, "gpu", true)] }
+  const rows = rowsOf(refused, RESOURCE, () => true)
+
+  expect(planOf(rows, new Map([[GPU, true]]))).toEqual({ add: [], remove: [] })
+  expect(rows.find((shown) => shown.id === NAS)?.refused).toBe("slug_taken")
+  expect(nodeRefused(RESOURCE, "slug_taken")).toBe("The node refused it: the node has a provider of its own under this name.")
+})
+
+const hubBox = () => document.querySelector<HTMLButtonElement>('[data-testid="manage-nodes-hub"] [role="checkbox"]')!
+
+test("a credential this hub only lends is unchecked on its row, and checking it saves the hub's own list at the revision read", async () => {
+  let own = ownCredentials(true)
+  const sent = await mount(() => Response.json(ASSIGNMENTS), [], () => own)
+
+  expect(hubBox().getAttribute("aria-checked")).toBe("false")
+  await click(hubBox())
+  await click(testId("manage-nodes-review"))
+  expect(testId("manage-nodes-hub-change").textContent).toBe(HUB_CREDENTIAL_WORDS.review.on)
+  own = ownCredentials(false)
+  await click(testId("manage-nodes-save"))
+
+  expect(sent).toEqual([{ path: providerCredentialsPath(SELF_NODE, WORK.provider), method: "PATCH", ifMatch: `"${OWN_REVISION}"`, body: { lend_only: { [WORK.credential]: false } } }])
+  expect(testId("manage-nodes-hub-result").getAttribute("data-outcome")).toBe("on")
+})
+
+test.each([
+  ["a key no entry names", ownCredentials(false, false)],
+  ["an entry that reads a variable", ownCredentials(false, true, false)],
+] as const)("a credential caudra auth login did not save keeps this hub's row fixed, and says why: %s", async (_, own) => {
+  await mount(() => Response.json(ASSIGNMENTS), [], () => own)
+
+  expect([hubBox().getAttribute("aria-checked"), hubBox().disabled]).toEqual(["true", true])
+  expect(testId("manage-nodes-hub").textContent).toContain(NOT_SAVED_HERE)
+})
+
+test("lend only is cleared on any entry, so this hub can use one that no longer takes it again", async () => {
+  await mount(() => Response.json(ASSIGNMENTS), [], () => ownCredentials(true, true, false))
+
+  expect([hubBox().getAttribute("aria-checked"), hubBox().disabled]).toEqual(["false", false])
+})

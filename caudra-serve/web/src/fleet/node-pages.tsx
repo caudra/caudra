@@ -3,7 +3,7 @@ import { Link, Outlet, useNavigate } from "@tanstack/react-router"
 import { NetworkIcon, RefreshCwIcon, SearchIcon } from "lucide-react"
 import { cn } from "cn"
 
-import { MachineAccounts } from "#web/accounts/panel"
+import { MachineCredentials } from "#web/credentials/panel"
 import { BulkApply } from "#web/bulk/bulk-apply"
 import { BulkReceipt } from "#web/bulk/receipt"
 import { EmptyState } from "#web/components/surfaces/empty-state"
@@ -16,12 +16,12 @@ import { Label } from "#web/components/ui/label"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "#web/components/ui/select"
 import type { HelpTopic } from "#web/docs/help-button"
 import { PageHeader } from "#web/fleet/layout"
-import { NodeHubAccounts } from "#web/hub-accounts/node-assignment"
-import type { Accounts } from "@/accounts/api"
+import { NodeHubCredentials } from "#web/hub-credentials/node-assignment"
+import type { Credentials } from "@/credentials/api"
 import { APPLY_SETTING, APPLY_STRATEGY } from "@/bulk/words"
-import { useFleetAccounts } from "@/headless/use-accounts"
+import { useFleetCredentials } from "@/headless/use-credentials"
 import { nodeIdSchema, SELF_NODE, type NodeId } from "@/lib/node"
-import { ACCOUNTS_NOT_READ, LOADING_ACCOUNTS, LOADING_SETTINGS, matchingNodes, NODE_SECTION_LABELS, NODE_SECTIONS, REVOKED_ACCOUNTS, selectAll, type NodeSection } from "@/nodes/fleet"
+import { CREDENTIALS_NOT_READ, LOADING_CREDENTIALS, LOADING_SETTINGS, matchingNodes, NODE_SECTION_LABELS, NODE_SECTIONS, REVOKED_CREDENTIALS, selectAll, type NodeSection } from "@/nodes/fleet"
 import { HubOverview, NodeList, NodeOverview, NODES_DETAIL, NodesProblem } from "#web/nodes/nodes-panel"
 import { PairDialog } from "#web/nodes/pair-dialog"
 import { useNodeParam, useNodeSection, useSettingsSection } from "#web/router"
@@ -29,7 +29,7 @@ import { hubName, listedNodes, useApp } from "@/store"
 
 export const NO_SUCH_NODE = "No node with this id is paired with this server."
 export const NODE_PICKER = "Node"
-export const ACCOUNTS_NOT_READ_AGAIN = "Caudra could not read the accounts again. The page shows them as last read and keeps your unsaved changes."
+export const CREDENTIALS_NOT_READ_AGAIN = "Caudra could not read the credentials again. The page shows them as last read and keeps your unsaved changes."
 export const SEARCH_MACHINES = "Search nodes"
 export const CLEAR_SELECTION = "Clear"
 export const selectedCount = (count: number) => `${count} selected`
@@ -38,8 +38,8 @@ const SECTION_LINK =
 const ModelsPage = lazy(() => import("#web/models/models-page").then((module) => ({ default: module.ModelsPage })))
 const McpServersPage = lazy(() => import("#web/mcp-servers/servers-page").then((module) => ({ default: module.McpServersPage })))
 const SettingsPage = lazy(() => import("#web/settings/settings-page").then((module) => ({ default: module.SettingsPage })))
-const AccountPools = lazy(() => import("#web/accounts/pools").then((module) => ({ default: module.AccountPools })))
-const SECTION_HELP: Record<NodeSection, HelpTopic> = { overview: "node", accounts: "node-accounts", models: "node-models", mcp: "node-mcp", settings: "node-settings" }
+const CredentialPools = lazy(() => import("#web/credentials/pools").then((module) => ({ default: module.CredentialPools })))
+const SECTION_HELP: Record<NodeSection, HelpTopic> = { overview: "node", credentials: "node-credentials", models: "node-models", mcp: "node-mcp", settings: "node-settings" }
 
 /** Where `section` of a node's pages lives. */
 function sectionPath(section: NodeSection) {
@@ -64,10 +64,10 @@ function useListedNodes() {
 }
 
 /** Every machine with its state and quotas; each opens its own pages. Once another machine is paired, a search
- * narrows the list and boxes choose machines to apply a setting or an account strategy to at once. */
+ * narrows the list and boxes choose machines to apply a setting or a credential strategy to at once. */
 export function NodesPage() {
   const navigate = useNavigate()
-  const { nodes } = useFleetAccounts()
+  const { nodes } = useFleetCredentials()
   useListedNodes()
   const hub = useApp(hubName)
   const paired = useApp(listedNodes).filter((node) => node.kind === "remote" && node.revoked_at === null)
@@ -118,7 +118,7 @@ export function NodesPage() {
           )}
         </Sticky>
       )}
-      <NodeList accounts={nodes} onOpen={(node) => void navigate({ to: "/nodes/$node/overview", params: { node } })} selection={selecting ? { chosen, choose, query } : undefined} />
+      <NodeList credentials={nodes} onOpen={(node) => void navigate({ to: "/nodes/$node/overview", params: { node } })} selection={selecting ? { chosen, choose, query } : undefined} />
       {chosen.size > 0 && (
         <div role="region" aria-label={selectedCount(chosen.size)} className="sticky bottom-0 z-10 -mx-1 bg-background/95 px-1 pt-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] backdrop-blur supports-backdrop-filter:bg-background/80" data-testid="nodes-selection-bar">
           <div className="flex flex-wrap items-center gap-2 rounded-xl border bg-card p-2 pl-3 shadow-sm">
@@ -206,25 +206,25 @@ export function NodeOverviewPage() {
   return node ? <NodeOverview key={node.id} node={node} onRemoved={() => void navigate({ to: "/nodes" })} /> : null
 }
 
-export function NodeAccountsPage() {
+export function NodeCredentialsPage() {
   const { id } = useRoutedNode()
-  return id === null ? null : <NodeAccounts key={id} node={id} />
+  return id === null ? null : <NodeCredentials key={id} node={id} />
 }
 
-/** One machine's accounts, read again with new readings each time the page opens, and polled while it shows them. A
- * read that fails keeps the accounts last read on the page, and with them every unsaved change. */
-function NodeAccounts({ node }: { node: NodeId }) {
-  const { nodes, busy, refresh, reload } = useFleetAccounts(true, node, true)
+/** One machine's credentials, read again with new readings each time the page opens, and polled while it shows them. A
+ * read that fails keeps the credentials last read on the page, and with them every unsaved change. */
+function NodeCredentials({ node }: { node: NodeId }) {
+  const { nodes, busy, refresh, reload } = useFleetCredentials(true, node, true)
   const revoked = useApp((state) => listedNodes(state).some((listed) => listed.id === node && listed.revoked_at !== null))
   const row = nodes?.find((shown) => shown.node === node)
-  const status = nodes === null ? LOADING_ACCOUNTS : revoked ? REVOKED_ACCOUNTS : ACCOUNTS_NOT_READ
-  const read = row?.problem === null && row.accounts?.revision !== undefined && row.accounts.providers.length > 0 ? row.accounts : null
-  const [held, setHeld] = useState<Accounts | null>(null)
+  const status = nodes === null ? LOADING_CREDENTIALS : revoked ? REVOKED_CREDENTIALS : CREDENTIALS_NOT_READ
+  const read = row?.problem === null && row.credentials?.revision !== undefined && row.credentials.providers.length > 0 ? row.credentials : null
+  const [held, setHeld] = useState<Credentials | null>(null)
   if (read !== null && read !== held) setHeld(read)
   const unread = row !== undefined && row.problem !== null
   const changeable = revoked ? null : (read ?? (unread ? held : null))
   return (
-    <section aria-label="Accounts" className="flex flex-col gap-3" data-testid="node-accounts">
+    <section aria-label="Credentials" className="flex flex-col gap-3" data-testid="node-credentials">
       <div className="flex items-center">
         <Button size="sm" variant="outline" className="ml-auto pointer-coarse:min-h-11" disabled={busy} onClick={refresh}>
           <RefreshCwIcon className={cn(busy && "animate-spin motion-reduce:animate-none")} />
@@ -233,17 +233,17 @@ function NodeAccounts({ node }: { node: NodeId }) {
       </div>
       {row && changeable ? (
         <>
-          {unread && <Notice tone="warning" data-testid="accounts-not-read-again">{ACCOUNTS_NOT_READ_AGAIN}</Notice>}
-          <Suspense fallback={<MachineAccounts row={row} named={false} />}>
-            <AccountPools node={node} accounts={changeable} reload={reload} />
+          {unread && <Notice tone="warning" data-testid="credentials-not-read-again">{CREDENTIALS_NOT_READ_AGAIN}</Notice>}
+          <Suspense fallback={<MachineCredentials row={row} named={false} />}>
+            <CredentialPools node={node} credentials={changeable} reload={reload} />
           </Suspense>
         </>
       ) : row ? (
-        <MachineAccounts row={row} named={false} />
+        <MachineCredentials row={row} named={false} />
       ) : (
-        <p role="status" className="text-muted-foreground" data-testid="node-accounts-status">{status}</p>
+        <p role="status" className="text-muted-foreground" data-testid="node-credentials-status">{status}</p>
       )}
-      {node !== SELF_NODE && !revoked && <NodeHubAccounts node={node} />}
+      {node !== SELF_NODE && !revoked && <NodeHubCredentials node={node} />}
     </section>
   )
 }
