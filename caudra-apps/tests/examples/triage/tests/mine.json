@@ -1,0 +1,26 @@
+{
+  "tool": "mine",
+  "connections": [
+    {
+      "role": "tracker",
+      "request": { "search": "" },
+      "response": {
+        "json": {
+          "items": [
+            { "key": "PROJ-9", "title": "Fix login", "url": "https://acme.atlassian.net/browse/PROJ-9", "state": "In Progress", "done": false, "kind": "Bug", "assignee": null, "updated_at": "2025-12-30T10:00:00Z", "labels": [] },
+            { "key": "PROJ-7", "title": "Write docs", "url": "https://acme.atlassian.net/browse/PROJ-7", "state": "To Do", "done": false, "kind": "Task", "assignee": null, "updated_at": "2025-12-01T10:00:00Z", "labels": [] },
+            { "key": "PROJ-3", "title": "Old work", "url": "https://acme.atlassian.net/browse/PROJ-3", "state": "Done", "done": true, "kind": "Task", "assignee": null, "updated_at": "2025-11-01T10:00:00Z", "labels": [] }
+          ],
+          "next_cursor": null
+        }
+      }
+    }
+  ],
+  "expect": {
+    "result": [
+      { "key": "PROJ-7", "title": "Write docs", "updated_at": "2025-12-01T10:00:00Z" },
+      { "key": "PROJ-9", "title": "Fix login", "updated_at": "2025-12-30T10:00:00Z" }
+    ],
+    "effects": [{ "kind": "connection", "role": "tracker", "connection": "tracker", "method": "GET", "operation": "search" }]
+  }
+}

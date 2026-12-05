@@ -3,8 +3,8 @@
 //! [`Program::compile`] reads the header and strips the types; [`check`] type checks the source
 //! against [`DECLARATIONS`]. A call restores the process's prepared image of the prelude, runs
 //! the app's JavaScript with the tool's name appended, and serves `ctx` from the host side:
-//! state from an [`Overlay`], `log` and `now` synchronously, and `http` as a promise the driver
-//! settles once the request is sent. Policy refusals and limits end the call uncatchably;
+//! state from an [`Overlay`], `log` and `now` synchronously, and `http` and `connections` as
+//! promises the driver settles once the request is sent. Policy refusals and limits end the call uncatchably;
 //! failures the tool may handle reject its promise.
 
 use std::collections::{HashMap, VecDeque};
@@ -12,7 +12,7 @@ use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use caudra_storage::apps::StateWrite;
+use caudra_storage::apps::{AppBinding, StateWrite};
 use jsonschema::Validator;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -21,8 +21,9 @@ use workcell_js_runtime::{
     PhaseSink, RunOptions, Runtime, SourceMap, State, Stop, Termination,
 };
 
+use crate::connections;
 use crate::host::{AppHost, FailureKind, Method, Redactor};
-use crate::http::{self, Pending, Refusal as HttpRefusal};
+use crate::http::{self, Refusal as HttpRefusal};
 use crate::meta::{AppMeta, MetaError, ToolSpec, Uses, compile_schema, parse_app};
 use crate::state::{Committed, DEFAULT_LIST_LIMIT, Op, Overlay, STATE_TOO_LARGE, StateError};
 
@@ -53,6 +54,8 @@ const SYNC_DELETE: &str = "state_delete";
 const SYNC_LIST: &str = "state_list";
 const SYNC_BATCH: &str = "state_batch";
 const SYNC_HTTP: &str = "http";
+const SYNC_ROLES: &str = "roles";
+const SYNC_CONNECTION: &str = "connection";
 
 pub const POLLS_EXCEEDED: &str = "the call used up its compute budget";
 pub const WALL_TIME_EXCEEDED: &str = "the call ran past its wall-time limit";
@@ -100,6 +103,32 @@ pub enum Effect {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<FailureKind>,
     },
+    Connection {
+        role: String,
+        /// How the bound connection is shown, such as its host.
+        connection: String,
+        method: Method,
+        /// Under the service's API root. Absent for a typed operation.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path: Option<String>,
+        /// A typed operation, such as `issue`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        operation: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        status: Option<u16>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<FailureKind>,
+        /// `unknown` when a write may have reached the service before the call gave up on it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        outcome: Option<Outcome>,
+    },
+}
+
+/// What is known of whether a connection call took effect, when that is in doubt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Outcome {
+    Unknown,
 }
 
 /// Why a call did not return a result, placed at its line in `app.ts` when known.
@@ -118,13 +147,17 @@ pub enum ErrorKind {
     Script,
     /// The result is not what the tool declares: too large, or against its output schema.
     Output,
-    /// An origin or secret `meta.uses` does not declare.
+    /// An origin, secret or role `meta.uses` does not declare, a method no grant allows, or a
+    /// connection path that could leave the service's API.
     Capability,
     /// A read-only tool wrote state or sent a request other than GET or HEAD.
     ReadOnly,
     /// Compute, wall time, memory, `ctx` calls, logs or state size.
     Limit,
     Cancelled,
+    /// A write through a connection may have reached the service before its timeout or
+    /// cancellation. Nothing retries it.
+    UnknownOutcome,
     /// The runtime or storage failed: not the tool's doing.
     Internal,
 }
@@ -160,6 +193,8 @@ pub(crate) struct Call<'a> {
     pub(crate) committed: Box<dyn Committed>,
     pub(crate) host: &'a dyn AppHost,
     pub(crate) limits: &'a AppLimits,
+    /// The installation's roles bound to connections, with their grants.
+    pub(crate) bindings: &'a [AppBinding],
 }
 
 /// What a call came to. `writes` is empty unless it returned a result.
@@ -168,6 +203,12 @@ pub(crate) struct Execution {
     pub(crate) effects: Vec<Effect>,
     pub(crate) logs: Vec<String>,
     pub(crate) writes: Vec<StateWrite>,
+}
+
+/// A checked request waiting for its turn.
+enum Outbound {
+    Http(http::Pending),
+    Connection(connections::Pending),
 }
 
 /// What a `ctx` call came to: its reply, a failure the tool may catch, or the end of the call.
@@ -181,6 +222,7 @@ struct Shared {
     input: Value,
     overlay: Overlay,
     uses: Uses,
+    bindings: Vec<AppBinding>,
     read_only: bool,
     limits: AppLimits,
     calls: u32,
@@ -188,7 +230,7 @@ struct Shared {
     log_bytes: usize,
     now_ms: u64,
     /// Checked requests in the order the guest made them, which is the order their calls issue.
-    pending: VecDeque<Pending>,
+    pending: VecDeque<Outbound>,
     halt: Option<ToolError>,
     source_map: Arc<SourceMap>,
 }
@@ -267,6 +309,7 @@ impl ErrorKind {
             Self::ReadOnly => "read_only",
             Self::Limit => "limit",
             Self::Cancelled => "cancelled",
+            Self::UnknownOutcome => "unknown_outcome",
             Self::Internal => "internal",
         }
     }
@@ -398,6 +441,7 @@ pub(crate) fn execute(call: Call<'_>) -> Execution {
         committed,
         host,
         limits,
+        bindings,
     } = call;
     let shared = Arc::new(Mutex::new(Shared {
         input,
@@ -406,6 +450,7 @@ pub(crate) fn execute(call: Call<'_>) -> Execution {
             usize::try_from(limits.state_bytes).unwrap_or(usize::MAX),
         ),
         uses: program.meta.uses.clone(),
+        bindings: bindings.to_vec(),
         read_only: tool.read_only,
         limits: limits.clone(),
         calls: 0,
@@ -472,6 +517,25 @@ pub(crate) fn execute(call: Call<'_>) -> Execution {
                     status,
                     error,
                 },
+                Effect::Connection {
+                    role,
+                    connection,
+                    method,
+                    path,
+                    operation,
+                    status,
+                    error,
+                    outcome,
+                } => Effect::Connection {
+                    role,
+                    connection: redactor.text(&connection),
+                    method,
+                    path: path.map(|path| redactor.text(&path)),
+                    operation,
+                    status,
+                    error,
+                    outcome,
+                },
             })
             .collect(),
         logs: shared.logs.iter().map(|line| redactor.text(line)).collect(),
@@ -521,8 +585,16 @@ fn drive(
         let Some(pending) = lock(shared).pending.pop_front() else {
             return Err(ToolError::new(ErrorKind::Internal, UNKNOWN_CALL));
         };
-        let performed = http::perform(pending, host, time_left, redactor);
+        let performed = match pending {
+            Outbound::Http(pending) => http::perform(pending, host, time_left, redactor),
+            Outbound::Connection(pending) => {
+                connections::perform(pending, host, time_left, redactor)
+            }
+        };
         effects.push(performed.effect);
+        if let Some(halt) = performed.halt {
+            return Err(halt);
+        }
         lock(shared).now_ms = host.now_ms();
         let settlement = performed.settlement.as_deref().map_err(String::as_str);
         progress = run.settle(issued.id, settlement).map_err(internal)?;
@@ -656,16 +728,29 @@ impl Shared {
                 Ok(Value::Null)
             }
             SYNC_HTTP => {
-                let pending =
-                    http::check(take(0), &self.uses, self.read_only).map_err(|refusal| {
-                        match refusal {
-                            HttpRefusal::Stop(kind, message) => Refusal::Stop(kind, message),
-                            HttpRefusal::Invalid(message) => {
-                                Refusal::Fail(FailureKind::InvalidArgument, message)
-                            }
-                        }
-                    })?;
-                self.pending.push_back(pending);
+                let pending = http::check(take(0), &self.uses, self.read_only).map_err(refused)?;
+                self.pending.push_back(Outbound::Http(pending));
+                Ok(Value::Null)
+            }
+            SYNC_ROLES => Ok(self
+                .uses
+                .connections
+                .iter()
+                .map(|role| Value::String(role.name.clone()))
+                .collect()),
+            SYNC_CONNECTION => {
+                let role = string(take(0), SYNC_CONNECTION)?;
+                let kind = string(take(1), SYNC_CONNECTION)?;
+                let pending = connections::check(
+                    &role,
+                    &kind,
+                    take(2),
+                    &self.uses,
+                    &self.bindings,
+                    self.read_only,
+                )
+                .map_err(refused)?;
+                self.pending.push_back(Outbound::Connection(pending));
                 Ok(Value::Null)
             }
             other => Err(Refusal::Stop(
@@ -703,6 +788,13 @@ fn string(value: Value, call: &str) -> Result<String, Refusal> {
             FailureKind::InvalidArgument,
             format!("{call}: the key or text {NOT_A_STRING}"),
         )),
+    }
+}
+
+fn refused(refusal: HttpRefusal) -> Refusal {
+    match refusal {
+        HttpRefusal::Stop(kind, message) => Refusal::Stop(kind, message),
+        HttpRefusal::Invalid(message) => Refusal::Fail(FailureKind::InvalidArgument, message),
     }
 }
 
@@ -839,6 +931,7 @@ mod tests {
             committed: Box::new(memory),
             host,
             limits: &limits,
+            bindings: &[],
         })
     }
 

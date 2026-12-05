@@ -31,6 +31,7 @@ const PRINCIPAL_FIELD: &str = "app_runs.principal";
 const STATUS_FIELD: &str = "app_runs.status";
 const STARTED_AT_FIELD: &str = "app_runs.started_at";
 const FINISHED_AT_FIELD: &str = "app_runs.finished_at";
+const GRANTED_AT_FIELD: &str = "app_bindings.granted_at";
 const CONFLICT_ERROR: &str = "state_conflict";
 const LIMIT_ERROR: &str = "state_limit";
 const STATE_VERSION_ERROR: &str = "state_version";
@@ -67,6 +68,18 @@ CREATE TABLE app_runs (
     finished_at  INTEGER
 ) STRICT;
 CREATE INDEX app_runs_installation ON app_runs(installation, started_at, id);
+CREATE TABLE app_bindings (
+    installation    BLOB NOT NULL REFERENCES app_installations(id) ON DELETE CASCADE,
+    role            TEXT NOT NULL,
+    service         TEXT NOT NULL,
+    connection      TEXT NOT NULL,
+    label           TEXT NOT NULL,
+    identity        TEXT NOT NULL,
+    granted_methods TEXT NOT NULL CHECK(json_valid(granted_methods)),
+    revision        TEXT NOT NULL,
+    granted_at      INTEGER NOT NULL,
+    PRIMARY KEY (installation, role)
+) STRICT, WITHOUT ROWID;
 "#;
 
 const INSTALL: &str = "INSERT INTO app_installations (id, name, created_at, updated_at) \
@@ -112,6 +125,18 @@ const SELECT_RUNS: &str = "SELECT id, installation, revision, tool, principal, p
      WHERE installation = ?1 AND (?2 IS NULL \
      OR (started_at, id) < (SELECT started_at, id FROM app_runs WHERE id = ?2)) \
      ORDER BY started_at DESC, id DESC LIMIT ?3";
+
+const UNBIND_ALL: &str = "DELETE FROM app_bindings WHERE installation = ?1";
+const BIND: &str = "INSERT INTO app_bindings (installation, role, service, connection, label, \
+     identity, granted_methods, revision, granted_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) \
+     ON CONFLICT (installation, role) DO UPDATE SET service = excluded.service, \
+     connection = excluded.connection, label = excluded.label, identity = excluded.identity, \
+     granted_methods = excluded.granted_methods, revision = excluded.revision, \
+     granted_at = excluded.granted_at";
+const SELECT_BINDINGS: &str = "SELECT role, service, connection, label, identity, \
+     granted_methods, revision, granted_at FROM app_bindings WHERE installation = ?1 ORDER BY role";
+const OTHER_REVISION_BOUND: &str =
+    "SELECT revision FROM app_bindings WHERE installation = ?1 AND revision != ?2 LIMIT 1";
 
 text_enum!(Principal as "app run principal" {
     Session = "session",
@@ -298,6 +323,28 @@ pub struct RunRecord {
     pub finished_at: Option<u64>,
 }
 
+/// One of an app's roles bound to one of the user's connections, and what
+/// the user granted it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppBinding {
+    pub role: String,
+    /// The integration the role names, such as `jira`.
+    pub service: String,
+    /// The connection's id.
+    pub connection: String,
+    /// How the connection is shown, such as its host.
+    pub label: String,
+    /// The user the connection signed in as when the role was bound, empty when the service
+    /// named none.
+    pub identity: String,
+    /// The HTTP methods granted, such as `["GET", "HEAD"]`.
+    pub methods: Vec<String>,
+    /// The revision active when the grant was made.
+    pub revision: String,
+    /// Unix milliseconds; set when the binding is written.
+    pub granted_at: u64,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum AppError {
     #[error(transparent)]
@@ -310,6 +357,12 @@ pub enum AppError {
     RunNotFound(AppRunId),
     #[error("app run {run} already finished as {status}")]
     AlreadyFinished { run: AppRunId, status: RunStatus },
+    #[error("app binding {role} holds unreadable methods: {reason}")]
+    InvalidBinding { role: String, reason: String },
+    #[error(
+        "the app's roles are bound for revision {bound}, not {expected}: read apps.list() and bind again"
+    )]
+    BoundElsewhere { expected: String, bound: String },
 }
 
 impl From<rusqlite::Error> for AppError {
@@ -487,6 +540,72 @@ impl SessionDatabase {
         Ok(refusal.map_or(FinishOutcome::Applied, FinishOutcome::Refused))
     }
 
+    /// Replaces every binding of the app with `bindings`, in one transaction.
+    pub fn set_app_bindings(&self, app: AppId, bindings: &[AppBinding]) -> Result<(), AppError> {
+        let now = now()?;
+        let transaction =
+            Transaction::new_unchecked(self.connection(), TransactionBehavior::Immediate)?;
+        transaction
+            .prepare_cached(UNBIND_ALL)?
+            .execute([app.as_bytes().as_slice()])?;
+        for binding in bindings {
+            bind(&transaction, app, binding, now)?;
+        }
+        transaction.commit()?;
+        Ok(())
+    }
+
+    /// Binds one role, in place of any binding it had, unless a role of the app is bound for
+    /// another revision than `binding`'s: a publish or rollback since rebound them all.
+    pub fn bind_app_role(&self, app: AppId, binding: &AppBinding) -> Result<(), AppError> {
+        let now = now()?;
+        let transaction =
+            Transaction::new_unchecked(self.connection(), TransactionBehavior::Immediate)?;
+        let bound: Option<String> = transaction
+            .prepare_cached(OTHER_REVISION_BOUND)?
+            .query_row(
+                params![app.as_bytes().as_slice(), binding.revision],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(bound) = bound {
+            return Err(AppError::BoundElsewhere {
+                expected: binding.revision.clone(),
+                bound,
+            });
+        }
+        bind(&transaction, app, binding, now)?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    /// The app's bindings, by role.
+    pub fn app_bindings(&self, app: AppId) -> Result<Vec<AppBinding>, AppError> {
+        let mut statement = self.connection().prepare_cached(SELECT_BINDINGS)?;
+        let mut rows = statement.query([app.as_bytes().as_slice()])?;
+        let mut bindings = Vec::new();
+        while let Some(row) = rows.next()? {
+            let role: String = row.get(0)?;
+            let methods: String = row.get(5)?;
+            let methods =
+                serde_json::from_str(&methods).map_err(|error| AppError::InvalidBinding {
+                    role: role.clone(),
+                    reason: error.to_string(),
+                })?;
+            bindings.push(AppBinding {
+                role,
+                service: row.get(1)?,
+                connection: row.get(2)?,
+                label: row.get(3)?,
+                identity: row.get(4)?,
+                methods,
+                revision: row.get(6)?,
+                granted_at: from_i64(row.get(7)?, GRANTED_AT_FIELD)?,
+            });
+        }
+        Ok(bindings)
+    }
+
     /// Up to `limit` of the app's runs, newest first, before the run `before`
     /// when one is given.
     pub fn app_runs(
@@ -523,6 +642,31 @@ impl SessionDatabase {
         }
         Ok(runs)
     }
+}
+
+fn bind(
+    connection: &Connection,
+    app: AppId,
+    binding: &AppBinding,
+    now: i64,
+) -> Result<(), AppError> {
+    let methods =
+        serde_json::to_string(&binding.methods).map_err(|error| AppError::InvalidBinding {
+            role: binding.role.clone(),
+            reason: error.to_string(),
+        })?;
+    connection.prepare_cached(BIND)?.execute(params![
+        app.as_bytes().as_slice(),
+        binding.role,
+        binding.service,
+        binding.connection,
+        binding.label,
+        binding.identity,
+        methods,
+        binding.revision,
+        now
+    ])?;
+    Ok(())
 }
 
 fn now() -> Result<i64, SessionError> {
@@ -652,6 +796,7 @@ mod tests {
     const NAME: &str = "weather";
     const OTHER_NAME: &str = "notes";
     const REVISION: &str = "sha256:0123";
+    const OTHER_REVISION: &str = "sha256:4567";
     const TOOL: &str = "forecast";
     const TRIGGER: &str = "hourly";
     const INPUT_DIGEST: &str = "sha256:4567";
@@ -669,7 +814,16 @@ mod tests {
     const STALE_AFTER_RECREATE: &str =
         "a writer expecting a revision from before a delete must conflict with the recreated key";
     const LITERAL_PREFIX: &str = "a prefix must match literally";
-    const CASCADE: &str = "uninstalling must remove the app's state and runs";
+    const CASCADE: &str = "uninstalling must remove the app's state, runs and bindings";
+    const ROLE: &str = "tracker";
+    const OTHER_ROLE: &str = "code";
+    const SERVICE: &str = "jira";
+    const CONNECTION: &str = "conn_01j2jxsb4pex5vsjsg42ctg1bz";
+    const LABEL: &str = "team.atlassian.net";
+    const IDENTITY: &str = "alice";
+    const OTHER_CONNECTION: &str = "conn_01j2jxsb4pex5vsjsg42ctg1c0";
+    const GET: &str = "GET";
+    const POST: &str = "POST";
     const UNFINISHED: &str = "a run never finished must stay started and change no state";
     const NEWEST_FIRST: &str = "runs must list newest first, paging before a run";
     const NEVER_LOWERED: &str = "the state version must rise to a higher one and never fall";
@@ -1052,9 +1206,10 @@ mod tests {
     }
 
     #[test]
-    fn uninstalling_removes_state_and_runs() {
+    fn uninstalling_removes_state_runs_and_bindings() {
         let (_temp, database, app) = installed();
         run(&database, app, LIMIT, vec![put(KEY, VALUE, Expect::Any)]);
+        database.bind_app_role(app, &binding(ROLE, &[GET])).unwrap();
 
         database.uninstall_app(app).unwrap();
 
@@ -1064,11 +1219,67 @@ mod tests {
             database.app_runs(app, None, PAGE).unwrap().is_empty(),
             "{CASCADE}"
         );
+        assert!(database.app_bindings(app).unwrap().is_empty(), "{CASCADE}");
         let error = database.uninstall_app(app).unwrap_err();
         assert!(
             matches!(error, AppError::NotInstalled(id) if id == app),
             "{error}"
         );
+    }
+
+    fn binding(role: &str, methods: &[&str]) -> AppBinding {
+        AppBinding {
+            role: role.to_owned(),
+            service: SERVICE.to_owned(),
+            connection: CONNECTION.to_owned(),
+            label: LABEL.to_owned(),
+            identity: IDENTITY.to_owned(),
+            methods: methods.iter().map(|method| (*method).to_owned()).collect(),
+            revision: REVISION.to_owned(),
+            granted_at: 0,
+        }
+    }
+
+    #[test]
+    fn setting_bindings_replaces_every_earlier_one() {
+        let (_temp, database, app) = installed();
+        database
+            .bind_app_role(app, &binding(OTHER_ROLE, &[GET]))
+            .unwrap();
+
+        database
+            .set_app_bindings(app, &[binding(ROLE, &[GET, POST])])
+            .unwrap();
+
+        let bindings = database.app_bindings(app).unwrap();
+        assert_eq!(bindings.len(), 1);
+        assert_eq!(bindings[0].role, ROLE);
+        assert_eq!(bindings[0].methods, [GET, POST]);
+        assert_eq!(bindings[0].identity, IDENTITY);
+        assert!(bindings[0].granted_at > 0);
+    }
+
+    #[test]
+    fn binding_a_role_for_a_revision_the_app_was_rebound_from_is_refused() {
+        let (_temp, database, app) = installed();
+        database
+            .set_app_bindings(app, &[binding(ROLE, &[GET])])
+            .unwrap();
+        let stale = AppBinding {
+            revision: OTHER_REVISION.to_owned(),
+            connection: OTHER_CONNECTION.to_owned(),
+            ..binding(OTHER_ROLE, &[GET, POST])
+        };
+
+        let error = database.bind_app_role(app, &stale).unwrap_err();
+
+        assert!(
+            matches!(&error, AppError::BoundElsewhere { bound, .. } if bound == REVISION),
+            "{error}"
+        );
+        let bindings = database.app_bindings(app).unwrap();
+        assert_eq!(bindings.len(), 1);
+        assert_eq!(bindings[0].connection, CONNECTION);
     }
 
     #[test]

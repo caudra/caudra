@@ -1,24 +1,32 @@
 //! What an app's tool reaches from an agent session: the system clock, the secrets the session's
-//! shell commands receive, and requests through the installed transport under `[apps]`'s network
-//! policy. A session's cancellation stops the call.
+//! shell commands receive, requests through the installed transport under `[apps]`'s network
+//! policy, and the user's connections. A session's cancellation stops the call.
 
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use caudra_apps::{AppHost, FailureKind, HostFailure, HttpAnswer, OutboundRequest, Secret};
+use caudra_apps::host::{NO_CONNECTIONS, Operation};
+use caudra_apps::{
+    AppHost, ConnectionAnswer, ConnectionCall, FailureKind, HostFailure, HttpAnswer,
+    OutboundRequest, Secret,
+};
 use caudra_config::global_env_value;
 use caudra_config::shell_env::ShellEnvConfig;
+use caudra_integrations::cutoff::Cutoff;
+use caudra_integrations::transport::Method;
 use futures_lite::future;
-use smol::Task;
+use smol::{Task, Timer};
 use workcell_js_runtime::StopHandle;
 
-use super::{AppTransport, settings};
+use super::{AppTransport, Connections, settings};
 use crate::cancel::CancelToken;
 use crate::secrets::SessionSecrets;
 
 pub const UNSET_SECRET: &str = "is not set: save it with request_secret, or in /secrets";
 pub const NO_TRANSPORT: &str = "HTTP is unavailable in this process";
 pub const CANCELLED: &str = "the call was cancelled";
+pub const CONNECTION_TIMED_OUT: &str = "the connection call took longer than its timeout";
+pub const UNKNOWN_OUTCOME: &str = "the request may already have reached the service";
 
 /// Where a session's secrets come from, in the order a name is looked up.
 #[derive(Clone, Default)]
@@ -33,17 +41,23 @@ pub struct AgentAppHost {
     secrets: SecretSources,
     transport: Option<Arc<dyn AppTransport>>,
     allow_private_network: bool,
+    connections: Option<Arc<dyn Connections>>,
     cancel: CancelToken,
     watcher: Mutex<Option<Task<()>>>,
 }
 
 impl AgentAppHost {
-    pub fn new(secrets: SecretSources, cancel: CancelToken) -> Self {
+    pub fn new(
+        secrets: SecretSources,
+        connections: Option<Arc<dyn Connections>>,
+        cancel: CancelToken,
+    ) -> Self {
         let settings = settings();
         Self {
             secrets,
             transport: settings.transport,
             allow_private_network: settings.config.allow_private_network,
+            connections,
             cancel,
             watcher: Mutex::default(),
         }
@@ -91,6 +105,43 @@ impl AppHost for AgentAppHost {
         smol::block_on(future::or(cancelled, sending))
     }
 
+    /// The hub blocks for the whole call, so it runs on a thread of its own, which a timeout or
+    /// a cancellation leaves to finish unheard. Either cuts the call off, so the hub sends
+    /// nothing more, and a write it may have sent already fails as an unknown outcome.
+    fn connection(&self, call: ConnectionCall) -> ConnectionAnswer {
+        let Some(connections) = self.connections.clone() else {
+            return ConnectionAnswer::failed(HostFailure::new(
+                FailureKind::Unavailable,
+                NO_CONNECTIONS,
+            ));
+        };
+        let timeout = call.timeout;
+        let writes = matches!(
+            &call.operation,
+            Operation::Request(request) if !matches!(request.method, Method::Get | Method::Head)
+        );
+        let cutoff = Arc::new(Cutoff::new(Instant::now() + timeout));
+        let sending = Arc::clone(&cutoff);
+        let calling = async { Ok(smol::unblock(move || connections.call(call, sending)).await) };
+        let timed_out = async {
+            Timer::after(timeout).await;
+            HostFailure::new(FailureKind::Timeout, CONNECTION_TIMED_OUT)
+        };
+        let cancelled = async {
+            self.cancel.cancelled().await;
+            HostFailure::new(FailureKind::Unavailable, CANCELLED)
+        };
+        let gave_up = async { Err(future::or(cancelled, timed_out).await) };
+        match smol::block_on(future::or(gave_up, calling)) {
+            Ok(answer) => answer,
+            Err(failure) if cutoff.cut() && writes => ConnectionAnswer::failed(HostFailure::new(
+                FailureKind::UnknownOutcome,
+                format!("{}: {UNKNOWN_OUTCOME}", failure.message),
+            )),
+            Err(failure) => ConnectionAnswer::failed(failure),
+        }
+    }
+
     fn watch(&self, stop: StopHandle) {
         let cancel = self.cancel.clone();
         let watcher = smol::spawn(async move {
@@ -104,8 +155,18 @@ impl AppHost for AgentAppHost {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+    use std::sync::mpsc::{self, Receiver, Sender};
+    use std::thread;
+    use std::time::Duration;
+
+    use caudra_apps::bindings::Available;
+    use caudra_apps::host::MAX_HTTP_TIMEOUT;
+    use caudra_integrations::api::ApiRequest;
+    use caudra_integrations::transport::MAX_JSON_BYTES;
+    use test_case::test_case;
 
     use super::*;
+    use crate::apps::Connections;
 
     const NAME: &str = "CAUDRA_TEST_APP_HOST_TOKEN";
     const CONFIGURED: &str = "from-shell-env";
@@ -123,6 +184,7 @@ mod tests {
                 session: None,
                 shell_env,
             },
+            None,
             CancelToken::none(),
         )
     }
@@ -140,5 +202,81 @@ mod tests {
         let failure = host(&[]).secret(NAME).unwrap_err();
         assert_eq!(failure.kind, FailureKind::Refused);
         assert_eq!(failure.message, format!("{NAME} {UNSET_SECRET}"));
+    }
+
+    /// Claims a send first when `claims`, says it was reached, waits for the test to release it,
+    /// then reports whether it could still claim one.
+    struct Held {
+        claims: bool,
+        reached: Sender<()>,
+        release: Mutex<Receiver<()>>,
+        claimed_after: Sender<bool>,
+    }
+
+    impl Connections for Held {
+        fn available(&self) -> Result<Vec<Available>, String> {
+            Ok(Vec::new())
+        }
+
+        fn call(&self, _call: ConnectionCall, cutoff: Arc<Cutoff>) -> ConnectionAnswer {
+            if self.claims {
+                cutoff.claim().unwrap();
+            }
+            self.reached.send(()).unwrap();
+            self.release.lock().unwrap().recv().unwrap();
+            self.claimed_after.send(cutoff.claim().is_ok()).unwrap();
+            ConnectionAnswer::failed(HostFailure::new(FailureKind::Transport, CANCELLED))
+        }
+    }
+
+    fn request(method: Method) -> ConnectionCall {
+        ConnectionCall {
+            connection: NAME.to_owned(),
+            identity: String::new(),
+            operation: Operation::Request(ApiRequest {
+                method,
+                path: NAME.to_owned(),
+                query: Vec::new(),
+                headers: Vec::new(),
+                body: None,
+                max_body: MAX_JSON_BYTES,
+            }),
+            timeout: MAX_HTTP_TIMEOUT,
+        }
+    }
+
+    #[test_case(Method::Post, true, FailureKind::UnknownOutcome; "a_write_that_may_have_gone_out")]
+    #[test_case(Method::Post, false, FailureKind::Unavailable; "a_write_not_yet_sent")]
+    #[test_case(Method::Get, true, FailureKind::Unavailable; "a_read")]
+    fn a_cancelled_connection_call_sends_nothing_more(
+        method: Method,
+        claims: bool,
+        kind: FailureKind,
+    ) {
+        let (reached, arrived) = mpsc::channel();
+        let (release, released) = mpsc::channel();
+        let (claimed_after, claims_after) = mpsc::channel();
+        let held: Arc<dyn Connections> = Arc::new(Held {
+            claims,
+            reached,
+            release: Mutex::new(released),
+            claimed_after,
+        });
+        let (trigger, cancel) = CancelToken::new();
+        let host = AgentAppHost::new(SecretSources::default(), Some(held), cancel);
+
+        let answer = thread::scope(|scope| {
+            let calling = scope.spawn(|| host.connection(request(method)));
+            arrived.recv().unwrap();
+            trigger.cancel();
+            calling.join().unwrap()
+        });
+        release.send(()).unwrap();
+
+        assert_eq!(answer.reply.err().map(|failure| failure.kind), Some(kind));
+        assert_eq!(
+            claims_after.recv_timeout(Duration::from_secs(60)),
+            Ok(false)
+        );
     }
 }

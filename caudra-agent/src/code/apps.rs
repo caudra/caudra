@@ -12,13 +12,14 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use caudra_apps::bindings::{self, Plan};
 use caudra_apps::{
     AppMeta, Apps, Bundle, Caller, Installed, InvokeError, MAX_RUNS_PAGE, Revision, ToolSpec,
     TrialState, parse_app, run_tests, validate_dir,
 };
 use caudra_config::{Feature, ToolKey};
 use caudra_storage::StateDir;
-use caudra_storage::apps::{Principal, RunRecord};
+use caudra_storage::apps::{AppBinding, Principal, RunRecord};
 use caudra_storage::id::AppRunId;
 use serde_json::{Map, Value, json};
 use similar::TextDiff;
@@ -37,7 +38,7 @@ use super::runner::{
 };
 use super::types::{Fallback, Param, Type};
 use crate::apps::host::{AgentAppHost, SecretSources};
-use crate::apps::shared;
+use crate::apps::{Connections, connections, shared};
 use crate::mcp::code::signature::{namespace_declaration, signature};
 use crate::mcp::code::view::ToolView;
 use crate::mcp::output::{McpBlock, McpOutput};
@@ -72,6 +73,8 @@ const ACTIVE_SOURCE: &str = "active/app.ts";
 const DRAFT_SOURCE: &str = "draft/app.ts";
 const TARGET_SOURCE: &str = "target/app.ts";
 const MCP: &str = "mcp";
+/// How a prompt line that changes what an app may reach starts.
+const CHANGE_MARKS: [char; 3] = ['+', '-', '~'];
 
 const LIST: &str = "list";
 const CHECKOUT: &str = "checkout";
@@ -80,6 +83,7 @@ const TEST: &str = "test";
 const TRY: &str = "try";
 const PUBLISH: &str = "publish";
 const ROLLBACK: &str = "rollback";
+const BIND: &str = "bind";
 const LOGS: &str = "logs";
 const CALL: &str = "call";
 
@@ -91,10 +95,14 @@ const REVISION_PARAM: &str = "revision";
 const EXPECTED_PARAM: &str = "expected";
 const LIMIT_PARAM: &str = "limit";
 const BEFORE_PARAM: &str = "before";
+const CONNECTIONS_PARAM: &str = "connections";
+const ROLE_PARAM: &str = "role";
+const CONNECTION_PARAM: &str = "connection";
 const CHECKOUT_PARAMS: &[&str] = &[NAME_PARAM, REVISION_PARAM];
 const DIR_PARAMS: &[&str] = &[DIR_PARAM];
 const TRY_PARAMS: &[&str] = &[DIR_PARAM, TOOL_PARAM, INPUT_PARAM];
-const PUBLISH_PARAMS: &[&str] = &[DIR_PARAM, EXPECTED_PARAM];
+const PUBLISH_PARAMS: &[&str] = &[DIR_PARAM, EXPECTED_PARAM, CONNECTIONS_PARAM];
+const BIND_PARAMS: &[&str] = &[NAME_PARAM, ROLE_PARAM, CONNECTION_PARAM];
 const ROLLBACK_PARAMS: &[&str] = &[NAME_PARAM, REVISION_PARAM];
 const LOGS_PARAMS: &[&str] = &[NAME_PARAM, LIMIT_PARAM, BEFORE_PARAM];
 const CALL_PARAMS: &[&str] = &[NAME_PARAM, TOOL_PARAM, INPUT_PARAM];
@@ -117,7 +125,7 @@ pub static DOC: ModuleDoc = ModuleDoc {
     namespace: APPS_MODULE,
     summary: "`apps`: TypeScript tools with durable state that you write and publish, each app a namespace; drafts, tests, publish, run logs",
     page: "apps: published bundles of TypeScript tools with durable state. Each installed app is a namespace whose tools take one input object: `await standup.add_note({ text: \"ship it\" })`. Load the `caudra-app-dev` skill before writing or changing an app.\n\
-A draft is a directory holding `app.ts` and optional `tests/*.json`. Check it with `validate` and `test`, then `publish` it. Each tool call asks permission as `app:<app>.<tool>`. A `read_only` tool may run in plan mode. A run calls each app at the revision it started with, and refuses the call once the app was published again.\n\
+A draft is a directory holding `app.ts` and optional `tests/*.json`. Check it with `validate` and `test`, then `publish` it. Publishing binds each role in `meta.uses.connections` to one of the user's connections, and `bind` changes a binding. Each tool call asks permission as `app:<app>.<tool>`. A `read_only` tool may run in plan mode. A run calls each app at the revision it started with, and refuses the call once the app was published again.\n\
 An app whose name a builtin module or an MCP server holds is shadowed: `list()` flags it, and `call()` still reaches it.",
     members: &[
         MemberDoc {
@@ -170,7 +178,7 @@ An app whose name a builtin module or an MCP server holds is shadowed: `list()` 
             returns: Type::Dict,
             replay_safe: true,
             read_first: false,
-            page: "Runs a read-only tool of the draft for real and records nothing. It reads the installed app's state only when the draft has that app's name and could be published under it, and starts from an empty state otherwise. It never gets secret values. It asks first. Returns `{result, effects, logs}`.",
+            page: "Runs a read-only tool of the draft for real and records nothing. It reads the installed app's state only when the draft has that app's name and could be published under it, and starts from an empty state otherwise. It never gets secret values or reaches a connection. It asks first. Returns `{result, effects, logs}`.",
         },
         MemberDoc {
             name: PUBLISH,
@@ -182,11 +190,17 @@ An app whose name a builtin module or an MCP server holds is shadowed: `list()` 
                     Fallback::Null,
                     "The revision that must still be active, null for a new app. Without it, the revision active when the call is made.",
                 ),
+                Param::optional(
+                    CONNECTIONS_PARAM,
+                    Type::Dict,
+                    Fallback::Null,
+                    "The connection for each role, by id or label: `{ tracker: \"<id or label>\" }`.",
+                ),
             ],
             returns: Type::Dict,
             replay_safe: false,
             read_first: false,
-            page: "Validates the draft and makes it the app's active revision. The prompt shows the previous and new revisions, the capability changes and a diff of `app.ts`, and always appears when the new revision may reach more. Refused in plan mode, and for a name a builtin module or an MCP server holds. Returns `{name, revision, previous}`.",
+            page: "Validates the draft and makes it the app's active revision. Each role in `meta.uses.connections` keeps its connection while its service stays the same. A new role gets the only connection of its service, or the one `connections` names when there are several. With no connection of a service, the publish is refused until the user connects one on the web UI's Integrations page. The prompt shows the previous and new revisions, the capability changes, the connection each role uses and the methods it may send, and a diff of `app.ts`. It always appears when the new revision may reach more, a new role, service or write method included. Refused in plan mode, and for a name a builtin module or an MCP server holds. Returns `{name, revision, previous, connections}`.",
         },
         MemberDoc {
             name: ROLLBACK,
@@ -202,6 +216,26 @@ An app whose name a builtin module or an MCP server holds is shadowed: `list()` 
             replay_safe: false,
             read_first: false,
             page: "Makes an earlier revision active again after asking, and always asks when it may reach more than the active one. Refused when another revision became active since. Returns `{name, revision, previous}`.",
+        },
+        MemberDoc {
+            name: BIND,
+            params: &[
+                NAME,
+                Param::required(
+                    ROLE_PARAM,
+                    Type::Str,
+                    "A role in the app's `meta.uses.connections`.",
+                ),
+                Param::required(
+                    CONNECTION_PARAM,
+                    Type::Str,
+                    "The id or label of a connection of the role's service.",
+                ),
+            ],
+            returns: Type::Dict,
+            replay_safe: false,
+            read_first: false,
+            page: "Binds a role of the installed app to another connection of its service, granting the write methods the active revision declares. Always asks. Returns `{name, role, connection, label, methods}`.",
         },
         MemberDoc {
             name: LOGS,
@@ -270,6 +304,7 @@ impl AppView {
 /// The installed apps as one run sees them when it starts.
 pub struct AppsModule {
     service: Result<Arc<Apps>, String>,
+    connections: Option<Arc<dyn Connections>>,
     views: Vec<AppView>,
     taken: BTreeSet<String>,
 }
@@ -286,21 +321,22 @@ pub async fn module(ctx: &ToolContext, taken: Vec<String>) -> Arc<dyn HostModule
 
 impl AppsModule {
     fn open(taken: BTreeSet<String>) -> Self {
-        let service = StateDir::resolve()
-            .map_err(|_| NO_STATE.to_owned())
-            .and_then(|state| shared(&state).map_err(|error| error.to_string()));
+        let state = StateDir::resolve().map_err(|_| NO_STATE.to_owned());
+        let connections = state.as_ref().ok().map(connections);
+        let service = state.and_then(|state| shared(&state).map_err(|error| error.to_string()));
         let installed = service
             .as_ref()
             .map_err(Clone::clone)
             .and_then(|apps| apps.installed().map_err(|error| error.to_string()));
         match installed {
-            Ok(installed) => Self::over(service, installed, taken),
-            Err(reason) => Self::over(Err(reason), Vec::new(), taken),
+            Ok(installed) => Self::over(service, connections, installed, taken),
+            Err(reason) => Self::over(Err(reason), connections, Vec::new(), taken),
         }
     }
 
     fn over(
         service: Result<Arc<Apps>, String>,
+        connections: Option<Arc<dyn Connections>>,
         installed: Vec<Installed>,
         taken: BTreeSet<String>,
     ) -> Self {
@@ -314,6 +350,7 @@ impl AppsModule {
         views.sort_by(|a, b| a.name().cmp(b.name()));
         Self {
             service,
+            connections,
             views,
             taken,
         }
@@ -435,9 +472,10 @@ impl AppsModule {
         };
         let (name, tool) = (name.to_owned(), tool.to_owned());
         let revision = view.installed.revision.digest.clone();
+        let connections = self.connections.clone();
         let run: CallRun = Box::new(move |child: ToolContext| {
             Box::pin(async move {
-                let host = host(&child);
+                let host = host(&child, connections);
                 let session = child
                     .session_id
                     .as_ref()
@@ -580,7 +618,7 @@ impl AppsModule {
             );
             let run: CallRun = Box::new(move |child: ToolContext| {
                 Box::pin(async move {
-                    let host = host(&child);
+                    let host = host(&child, None);
                     let trial =
                         smol::unblock(move || apps.try_draft(&bundle, &tool, input, state, &host))
                             .await
@@ -610,49 +648,67 @@ impl AppsModule {
     fn publish(&self, ctx: &ToolContext, call: &ScriptCall) -> Prepared {
         let planned = (|| {
             let (arguments, dir) = draft_arguments(ctx, PUBLISH, PUBLISH_PARAMS, call)?;
+            let helper = qualified(PUBLISH);
             let expected = match arguments.get(EXPECTED_PARAM) {
                 None => Expected::Active,
                 Some(Value::Null) => Expected::Revision(None),
-                Some(_) => {
-                    Expected::Revision(text(&arguments, &qualified(PUBLISH), EXPECTED_PARAM)?)
-                }
+                Some(_) => Expected::Revision(text(&arguments, &helper, EXPECTED_PARAM)?),
             };
-            Ok::<_, ScriptError>((arguments, dir, expected, self.service()?))
+            let chosen = chosen_connections(&arguments, &helper)?;
+            Ok::<_, ScriptError>((arguments, dir, expected, chosen, self.service()?))
         })();
-        let (arguments, dir, expected, apps) = match planned {
+        let (arguments, dir, expected, chosen, apps) = match planned {
             Ok(planned) => planned,
             Err(error) => return Prepared::Plan(Err(error)),
         };
         let taken = self.taken.clone();
+        let connections = self.connections.clone();
         Prepared::Later(Box::pin(async move {
-            let staged = smol::unblock(move || stage(apps, &dir, &taken, expected))
-                .await
-                .map_err(runtime)?;
+            let staged = smol::unblock(move || {
+                stage(
+                    apps,
+                    connections.as_deref(),
+                    &dir,
+                    &taken,
+                    expected,
+                    &chosen,
+                )
+            })
+            .await
+            .map_err(runtime)?;
             let Staged {
                 apps,
                 bundle,
                 name,
                 previous,
-                change,
+                change:
+                    Change {
+                        context,
+                        widens,
+                        bindings: bound,
+                    },
             } = staged;
             let permission = code_permission(
                 format!("{APPS_MODULE}.{PUBLISH}:{name}"),
                 &name,
                 PermissionResourceAccess::Write,
                 PermissionRisk::Medium,
-                change.widens,
-                change.context,
+                widens,
+                context,
             );
             let run: CallRun = Box::new(move |_| {
                 Box::pin(async move {
-                    let published =
-                        smol::unblock(move || apps.publish(&bundle, previous.as_deref()))
-                            .await
-                            .map_err(failure)?;
+                    let (published, bound) = smol::unblock(move || {
+                        apps.publish(&bundle, previous.as_deref(), &bound)
+                            .map(|published| (published, bound))
+                    })
+                    .await
+                    .map_err(failure)?;
                     let value = json!({
                         "name": name,
                         "revision": published.digest,
                         "previous": published.previous,
+                        "connections": bound_value(&bound),
                     });
                     Ok(answer(value, &[]))
                 })
@@ -667,6 +723,7 @@ impl AppsModule {
     }
 
     fn rollback(&self, call: &ScriptCall) -> Prepared {
+        let connections = self.connections.clone();
         let helper = qualified(ROLLBACK);
         let planned = (|| {
             let arguments = bind(&helper, ROLLBACK_PARAMS, call)?;
@@ -690,7 +747,15 @@ impl AppsModule {
                     .bundle(&target)
                     .map_err(|error| error.to_string())?;
                 let meta = apps.meta(&target).map_err(|error| error.to_string())?;
-                let change = change(&apps, &bundle, &meta, Some(&active), TARGET_SOURCE)?;
+                let change = change(
+                    &apps,
+                    connections.as_deref(),
+                    &bundle,
+                    &meta,
+                    Some(&active),
+                    TARGET_SOURCE,
+                    &BTreeMap::new(),
+                )?;
                 Ok::<_, String>(((name, target.digest), active.revision.digest, change, apps))
             })
             .await
@@ -704,10 +769,11 @@ impl AppsModule {
                 change.widens,
                 change.context,
             );
+            let bound = change.bindings;
             let run: CallRun = Box::new(move |_| {
                 Box::pin(async move {
                     let published = smol::unblock(move || {
-                        apps.rollback(&name, &digest, &active)
+                        apps.rollback(&name, &digest, &active, &bound)
                             .map(|published| (name, published))
                     })
                     .await
@@ -723,6 +789,67 @@ impl AppsModule {
             });
             Ok(Box::new(HostCallPlan {
                 row: row(ROLLBACK, arguments),
+                permission,
+                read_only: false,
+                run,
+            }))
+        }))
+    }
+
+    fn bind(&self, call: &ScriptCall) -> Prepared {
+        let helper = qualified(BIND);
+        let planned = (|| {
+            let arguments = bind(&helper, BIND_PARAMS, call)?;
+            let name = required_text(&arguments, &helper, NAME_PARAM)?;
+            let role = required_text(&arguments, &helper, ROLE_PARAM)?;
+            let given = required_text(&arguments, &helper, CONNECTION_PARAM)?;
+            Ok::<_, ScriptError>((arguments, name, role, given, self.service()?))
+        })();
+        let (arguments, name, role, given, apps) = match planned {
+            Ok(planned) => planned,
+            Err(error) => return Prepared::Plan(Err(error)),
+        };
+        let connections = self.connections.clone();
+        Prepared::Later(Box::pin(async move {
+            let (apps, name, binding) = smol::unblock(move || {
+                let binding = rebind(&apps, connections.as_deref(), &name, &role, &given)?;
+                Ok::<_, String>((apps, name, binding))
+            })
+            .await
+            .map_err(runtime)?;
+            let permission = code_permission(
+                format!("{APPS_MODULE}.{BIND}:{name}"),
+                &name,
+                PermissionResourceAccess::Write,
+                PermissionRisk::Medium,
+                true,
+                format!(
+                    "Binds the role `{}` of the app `{name}` at revision {} to the {} connection {} ({})",
+                    binding.role,
+                    short(&binding.revision),
+                    binding.service,
+                    binding.label,
+                    bindings::grant(&binding.methods)
+                ),
+            );
+            let run: CallRun = Box::new(move |_| {
+                Box::pin(async move {
+                    let (name, binding) =
+                        smol::unblock(move || apps.bind(&name, &binding).map(|()| (name, binding)))
+                            .await
+                            .map_err(failure)?;
+                    let value = json!({
+                        "name": name,
+                        "role": binding.role,
+                        "connection": binding.connection,
+                        "label": binding.label,
+                        "methods": binding.methods,
+                    });
+                    Ok(answer(value, &[]))
+                })
+            });
+            Ok(Box::new(HostCallPlan {
+                row: row(BIND, arguments),
                 permission,
                 read_only: false,
                 run,
@@ -775,15 +902,19 @@ struct Staged {
 struct Change {
     context: String,
     widens: bool,
+    /// The roles' connections once the revision is active.
+    bindings: Vec<AppBinding>,
 }
 
 /// Reads the draft once, refuses a name the session already uses, and finds the revision it
 /// would replace, which must be the expected one.
 fn stage(
     apps: Arc<Apps>,
+    connections: Option<&dyn Connections>,
     dir: &Path,
     taken: &BTreeSet<String>,
     expected: Expected,
+    chosen: &BTreeMap<String, String>,
 ) -> Result<Staged, String> {
     let (bundle, meta) = draft(dir)?;
     if let Some(shadow) = shadow(&meta.name, taken) {
@@ -808,7 +939,15 @@ fn stage(
             expected.as_deref().unwrap_or("none")
         ));
     }
-    let change = change(&apps, &bundle, &meta, active.as_ref(), DRAFT_SOURCE)?;
+    let change = change(
+        &apps,
+        connections,
+        &bundle,
+        &meta,
+        active.as_ref(),
+        DRAFT_SOURCE,
+        chosen,
+    )?;
     Ok(Staged {
         apps,
         bundle,
@@ -819,19 +958,37 @@ fn stage(
 }
 
 /// What making `bundle` the active revision in place of `active` changes, its source shown as
-/// `label` in the diff against the active one.
+/// `label` in the diff against the active one, and its roles bound as `chosen` says or as
+/// [`bindings::plan`] proposes.
 fn change(
     apps: &Apps,
+    connections: Option<&dyn Connections>,
     bundle: &Bundle,
     meta: &AppMeta,
     active: Option<&Installed>,
     label: &str,
+    chosen: &BTreeMap<String, String>,
 ) -> Result<Change, String> {
     let digest = bundle.digest();
+    let roles = &meta.uses.connections;
+    let available = match connections {
+        Some(connections) if !roles.is_empty() => connections.available()?,
+        _ => Vec::new(),
+    };
+    let current = apps
+        .bindings(&meta.name)
+        .map_err(|error| error.to_string())?;
+    let Plan {
+        bindings,
+        lines,
+        widens: binds_more,
+    } = bindings::plan(roles, &current, &available, chosen, &digest)
+        .map_err(|error| error.to_string())?;
     let Some(active) = active else {
         return Ok(Change {
-            context: publish_context(meta, &digest, None),
+            context: publish_context(meta, &digest, None, &lines),
             widens: true,
+            bindings,
         });
     };
     let before = apps
@@ -846,9 +1003,15 @@ fn change(
     Ok(Change {
         context: format!(
             "{}\n{diff}",
-            publish_context(meta, &digest, Some((&active.revision.digest, &active.meta)))
+            publish_context(
+                meta,
+                &digest,
+                Some((&active.revision.digest, &active.meta)),
+                &lines
+            )
         ),
-        widens: widens(&active.meta, meta),
+        widens: binds_more || widens(&active.meta, meta),
+        bindings,
     })
 }
 
@@ -870,15 +1033,23 @@ fn tool_widens(before: &ToolSpec, next: &ToolSpec) -> bool {
 }
 
 /// What a publish or rollback prompt says under the call: the app, the revision it replaces
-/// and the new one, and what the new one may reach that the old could not, or no longer reach.
-fn publish_context(next: &AppMeta, digest: &str, previous: Option<(&str, &AppMeta)>) -> String {
+/// and the new one, what the new one may reach that the old could not, or no longer reach, and
+/// the `connections` lines of its roles.
+fn publish_context(
+    next: &AppMeta,
+    digest: &str,
+    previous: Option<(&str, &AppMeta)>,
+    connections: &[String],
+) -> String {
     let Some((previous_digest, previous)) = previous else {
-        return format!(
-            "Publishes the new app `{}` at revision {}\n{}",
+        let mut lines = vec![format!(
+            "Publishes the new app `{}` at revision {}",
             next.name,
-            short(digest),
-            capabilities(next)
-        );
+            short(digest)
+        )];
+        reach(&mut lines, None, next);
+        lines.extend_from_slice(connections);
+        return lines.join("\n");
     };
     let mut lines = vec![format!(
         "Publishes the app `{}`: revision {} -> {}",
@@ -887,7 +1058,8 @@ fn publish_context(next: &AppMeta, digest: &str, previous: Option<(&str, &AppMet
         short(digest)
     )];
     reach(&mut lines, Some(previous), next);
-    if lines.len() == 1 {
+    lines.extend_from_slice(connections);
+    if !lines[1..].iter().any(|line| line.starts_with(CHANGE_MARKS)) {
         lines.push("No capability changes".to_owned());
     }
     lines.join("\n")
@@ -990,6 +1162,83 @@ fn source_diff(before: &str, after: &str, label: &str) -> String {
     shown
 }
 
+/// The binding of `role` of the active revision of `name` to the connection `given` names,
+/// granting the writes the revision declares.
+fn rebind(
+    apps: &Apps,
+    connections: Option<&dyn Connections>,
+    name: &str,
+    role: &str,
+    given: &str,
+) -> Result<AppBinding, String> {
+    let active = apps
+        .active(name)
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| format!("app `{name}` has no active revision"))?;
+    let declared = active.meta.uses.role(role).ok_or_else(|| {
+        format!("app `{name}` declares no role `{role}` in meta.uses.connections")
+    })?;
+    let available = connections
+        .map(Connections::available)
+        .transpose()?
+        .unwrap_or_default();
+    let connection =
+        bindings::find(declared, &available, given).map_err(|error| error.to_string())?;
+    Ok(AppBinding {
+        role: declared.name.clone(),
+        service: declared.service.clone(),
+        connection: connection.id,
+        label: connection.label,
+        identity: connection.identity,
+        methods: declared
+            .write
+            .iter()
+            .map(|method| method.as_str().to_owned())
+            .collect(),
+        revision: active.revision.digest,
+        granted_at: 0,
+    })
+}
+
+/// `connections: { role: "<id or label>" }` of a publish.
+fn chosen_connections(
+    arguments: &Map<String, Value>,
+    helper: &str,
+) -> Result<BTreeMap<String, String>, ScriptError> {
+    let Some(Value::Object(chosen)) = arguments.get(CONNECTIONS_PARAM) else {
+        return Ok(BTreeMap::new());
+    };
+    chosen
+        .iter()
+        .map(|(role, given)| match given {
+            Value::String(given) => Ok((role.clone(), given.clone())),
+            _ => Err(ScriptError::new(
+                ScriptErrorKind::Type,
+                format!("{helper}() option '{CONNECTIONS_PARAM}.{role}' must be a string"),
+            )),
+        })
+        .collect()
+}
+
+/// The roles' connections as a publish answers them.
+fn bound_value(bound: &[AppBinding]) -> Value {
+    bound
+        .iter()
+        .map(|binding| {
+            (
+                binding.role.clone(),
+                json!({
+                    "service": binding.service,
+                    "connection": binding.connection,
+                    "label": binding.label,
+                    "methods": binding.methods,
+                }),
+            )
+        })
+        .collect::<Map<String, Value>>()
+        .into()
+}
+
 /// The draft in `dir`, read once, and its header.
 fn draft(dir: &Path) -> Result<(Bundle, AppMeta), String> {
     let bundle = Bundle::read(dir).map_err(|error| error.to_string())?;
@@ -1047,12 +1296,13 @@ fn shadow(name: &str, taken: &BTreeSet<String>) -> Option<Shadow> {
     }
 }
 
-fn host(ctx: &ToolContext) -> AgentAppHost {
+fn host(ctx: &ToolContext, connections: Option<Arc<dyn Connections>>) -> AgentAppHost {
     AgentAppHost::new(
         SecretSources {
             session: ctx.secrets.clone(),
             shell_env: ctx.config.shell_env.clone(),
         },
+        connections,
         ctx.cancel.clone(),
     )
 }
@@ -1421,6 +1671,7 @@ impl HostModule for AppsModule {
             TRY => return self.try_draft(ctx, &call),
             PUBLISH => return self.publish(ctx, &call),
             ROLLBACK => return self.rollback(&call),
+            BIND => return self.bind(&call),
             LOGS => self.logs(&call),
             CALL => {
                 let helper = qualified(CALL);
@@ -1495,6 +1746,7 @@ mod tests {
             uses: caudra_apps::Uses {
                 http: http.iter().map(|origin| (*origin).to_owned()).collect(),
                 secrets: secrets.iter().map(|secret| (*secret).to_owned()).collect(),
+                connections: Vec::new(),
             },
             state_version: 0,
         }
@@ -1520,6 +1772,7 @@ mod tests {
     fn module(apps: &[(&str, &str)]) -> AppsModule {
         AppsModule::over(
             Err(NO_STATE.to_owned()),
+            None,
             apps.iter()
                 .map(|(name, digest)| installed(name, digest))
                 .collect(),
@@ -1620,7 +1873,7 @@ mod tests {
     fn a_new_app_lists_everything_it_may_reach() {
         let next = meta(APP, &[ORIGIN], &[SECRET], vec![spec(TOOL, false)]);
         assert_eq!(
-            publish_context(&next, DIGEST, None),
+            publish_context(&next, DIGEST, None, &[]),
             format!(
                 "Publishes the new app `standup` at revision 0123456789ab\n+ http {ORIGIN}\n+ secret {SECRET}\n+ tool {TOOL} (writes)"
             )
@@ -1637,7 +1890,7 @@ mod tests {
         );
         let next = meta(APP, &[NEW_ORIGIN], &[SECRET], vec![spec(TOOL, false)]);
         assert_eq!(
-            publish_context(&next, NEXT_DIGEST, Some((DIGEST, &previous))),
+            publish_context(&next, NEXT_DIGEST, Some((DIGEST, &previous)), &[]),
             format!(
                 "Publishes the app `standup`: revision 0123456789ab -> fedcba987654\n+ http {NEW_ORIGIN}\n- http {ORIGIN}\n~ tool {TOOL} was read-only, now writes\n- tool {READ_TOOL}"
             )
@@ -1648,7 +1901,7 @@ mod tests {
     fn an_unchanged_reach_says_so() {
         let same = meta(APP, &[ORIGIN], &[], vec![spec(TOOL, false)]);
         assert!(
-            publish_context(&same, NEXT_DIGEST, Some((DIGEST, &same)))
+            publish_context(&same, NEXT_DIGEST, Some((DIGEST, &same)), &[])
                 .ends_with("\nNo capability changes")
         );
     }
@@ -1736,13 +1989,16 @@ mod tests {
         use std::path::PathBuf;
         use std::sync::Mutex;
 
-        use caudra_apps::AppLimits;
+        use caudra_apps::bindings::{Available, INTEGRATIONS_DOCS};
+        use caudra_apps::{AppLimits, ConnectionAnswer, ConnectionCall, ConnectionReply};
         use caudra_config::{Effect, PermissionRule, PermissionsConfig};
+        use caudra_integrations::cutoff::Cutoff;
         use caudra_storage::sessions::SessionDatabase;
         use flume::Receiver;
         use futures_lite::future;
         use serde_json::json;
         use tempfile::{Builder, TempDir};
+        use test_case::test_case;
 
         use super::super::*;
         use super::{APP, TOOL};
@@ -1772,10 +2028,71 @@ mod tests {
         const MORE_ORIGINS: &str =
             r#"http: ["https://status.example.com", "https://api.example.com"]"#;
         const NEW_ORIGIN_LINE: &str = "+ http https://api.example.com";
+        const TRIAGE_DRAFT: &str = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../caudra-apps/tests/examples/triage"
+        );
+        const TRIAGE: &str = "triage";
+        const ROLE: &str = "tracker";
+        const JIRA: &str = "jira";
+        const GITHUB: &str = "github";
+        const FIRST_JIRA: &str = "jira-1";
+        const SECOND_JIRA: &str = "jira-2";
+        const FIRST_GITHUB: &str = "github-1";
+        const ROLES: &str = r#"tracker: { service: "jira", write: ["POST"] }"#;
+        const DESCRIPTION: &str = "least recently updated first";
+        const ROLE_LINE: &str = "+ connection tracker";
+        const NO_CHANGES: &str = "No capability changes";
+        const ALICE: &str = "alice";
+        const BOB: &str = "bob";
+
+        /// Lists the connections it was given and answers every call with an empty page.
+        #[derive(Default)]
+        struct FakeConnections {
+            available: Mutex<Vec<Available>>,
+            called: Mutex<Vec<String>>,
+        }
+
+        impl Connections for FakeConnections {
+            fn available(&self) -> Result<Vec<Available>, String> {
+                Ok(self.available.lock().unwrap().clone())
+            }
+
+            fn call(&self, call: ConnectionCall, _cutoff: Arc<Cutoff>) -> ConnectionAnswer {
+                self.called.lock().unwrap().push(call.connection);
+                ConnectionAnswer {
+                    reply: Ok(ConnectionReply::Data(
+                        json!({ "items": [], "next_cursor": null }),
+                    )),
+                    hidden: Vec::new(),
+                }
+            }
+        }
+
+        fn connection(id: &str, service: &str) -> Available {
+            Available {
+                id: id.to_owned(),
+                service: service.to_owned(),
+                label: format!("{ALICE} on {id}.example.com"),
+                identity: ALICE.to_owned(),
+            }
+        }
+
+        fn allow_everything() -> PermissionsConfig {
+            PermissionsConfig {
+                rules: vec![PermissionRule {
+                    tool: ToolKey::native(CODE_TOOL_NAME),
+                    scope: Some(ANY_SCOPE.to_owned()),
+                    effect: Effect::Allow,
+                }],
+                ..PermissionsConfig::default()
+            }
+        }
 
         struct Fixture {
             directory: TempDir,
             apps: Arc<Apps>,
+            connections: Arc<FakeConnections>,
             ctx: ToolContext,
             permissions: Arc<PermissionManager>,
             events: Receiver<Envelope>,
@@ -1785,6 +2102,17 @@ mod tests {
             /// A state directory with nothing installed, a draft of the standup example, and
             /// a session asking under `config` in `mode`.
             fn new(config: PermissionsConfig, mode: Option<PermissionMode>) -> Self {
+                Self::with_draft(config, mode, STANDUP_DRAFT, Vec::new())
+            }
+
+            /// As [`Fixture::new`], with a draft of the example in `example` and the user's
+            /// connections `available`.
+            fn with_draft(
+                config: PermissionsConfig,
+                mode: Option<PermissionMode>,
+                example: &str,
+                available: Vec<Available>,
+            ) -> Self {
                 let directory = Builder::new()
                     .permissions(Permissions::from_mode(DIRECTORY_MODE))
                     .tempdir()
@@ -1796,11 +2124,7 @@ mod tests {
                 let apps = Arc::new(Apps::new(&state, database, AppLimits::default()).unwrap());
                 let draft = directory.path().join(DRAFT_DIRECTORY);
                 fs::create_dir(&draft).unwrap();
-                fs::copy(
-                    Path::new(STANDUP_DRAFT).join(APP_FILE),
-                    draft.join(APP_FILE),
-                )
-                .unwrap();
+                fs::copy(Path::new(example).join(APP_FILE), draft.join(APP_FILE)).unwrap();
                 let permissions = Arc::new(PermissionManager::new_nonpersistent(
                     config,
                     directory.path().to_owned(),
@@ -1816,6 +2140,10 @@ mod tests {
                 Self {
                     directory,
                     apps,
+                    connections: Arc::new(FakeConnections {
+                        available: Mutex::new(available),
+                        ..FakeConnections::default()
+                    }),
                     ctx,
                     permissions,
                     events,
@@ -1841,10 +2169,23 @@ mod tests {
                 format!("return await apps.publish({:?});", self.draft().display())
             }
 
+            /// Publishes with `options`, answering a refusal as its message.
+            fn publish_with(&self, options: &str) -> String {
+                format!(
+                    "try {{ return await apps.publish({:?}, {options}); }} catch (error) {{ return String(error); }}",
+                    self.draft().display()
+                )
+            }
+
+            fn bound(&self) -> String {
+                self.apps.bindings(TRIAGE).unwrap()[0].connection.clone()
+            }
+
             /// An `apps` module over what is installed now, as a run starting now sees it.
             fn module(&self) -> AppsModule {
                 AppsModule::over(
                     Ok(Arc::clone(&self.apps)),
+                    Some(Arc::clone(&self.connections) as Arc<dyn Connections>),
                     self.apps.installed().unwrap(),
                     BTreeSet::new(),
                 )
@@ -1922,17 +2263,7 @@ mod tests {
         #[test]
         fn publishing_more_reach_asks_even_where_a_rule_allows_everything() {
             smol::block_on(async {
-                let fixture = Fixture::new(
-                    PermissionsConfig {
-                        rules: vec![PermissionRule {
-                            tool: ToolKey::native(CODE_TOOL_NAME),
-                            scope: Some(ANY_SCOPE.to_owned()),
-                            effect: Effect::Allow,
-                        }],
-                        ..PermissionsConfig::default()
-                    },
-                    None,
-                );
+                let fixture = Fixture::new(allow_everything(), None);
                 let (first, asked) = fixture.answering(&fixture.publish()).await;
                 assert_eq!(first.result[NAME_PARAM], APP, "{first:?}");
                 assert_eq!(asked.len(), 1, "a new app always asks");
@@ -1986,6 +2317,153 @@ mod tests {
                         .unwrap()
                         .is_empty()
                 );
+            });
+        }
+        #[test]
+        fn a_role_is_bound_to_the_only_connection_of_its_service_and_reached_through_it() {
+            smol::block_on(async {
+                let fixture = Fixture::with_draft(
+                    PermissionsConfig::default(),
+                    Some(PermissionMode::Yolo),
+                    TRIAGE_DRAFT,
+                    vec![
+                        connection(FIRST_JIRA, JIRA),
+                        connection(FIRST_GITHUB, GITHUB),
+                    ],
+                );
+                let published = fixture.run(&fixture.publish()).await;
+                assert_eq!(
+                    published.result[CONNECTIONS_PARAM][ROLE][CONNECTION_PARAM], FIRST_JIRA,
+                    "{published:?}"
+                );
+                let listed = fixture.run(&format!("return await {TRIAGE}.mine();")).await;
+                assert_eq!(listed.result, json!([]), "{listed:?}");
+                assert_eq!(*fixture.connections.called.lock().unwrap(), [FIRST_JIRA]);
+            });
+        }
+
+        #[test]
+        fn several_connections_of_a_service_need_a_choice() {
+            smol::block_on(async {
+                let fixture = Fixture::with_draft(
+                    PermissionsConfig::default(),
+                    Some(PermissionMode::Yolo),
+                    TRIAGE_DRAFT,
+                    vec![connection(FIRST_JIRA, JIRA), connection(SECOND_JIRA, JIRA)],
+                );
+                let refused = fixture.run(&fixture.publish_with("{}")).await;
+                let refusal = refused.result.as_str().unwrap_or_default();
+                assert!(
+                    refusal.contains(FIRST_JIRA) && refusal.contains(SECOND_JIRA),
+                    "{refused:?}"
+                );
+                assert!(fixture.apps.active(TRIAGE).unwrap().is_none());
+                let chosen =
+                    fixture
+                        .run(&fixture.publish_with(&format!(
+                            "{{ connections: {{ {ROLE}: {SECOND_JIRA:?} }} }}"
+                        )))
+                        .await;
+                assert_eq!(chosen.result[NAME_PARAM], TRIAGE, "{chosen:?}");
+                assert_eq!(fixture.bound(), SECOND_JIRA);
+            });
+        }
+
+        #[test]
+        fn a_role_without_a_connection_of_its_service_points_to_the_integrations_page() {
+            smol::block_on(async {
+                let fixture = Fixture::with_draft(
+                    PermissionsConfig::default(),
+                    Some(PermissionMode::Yolo),
+                    TRIAGE_DRAFT,
+                    vec![connection(FIRST_GITHUB, GITHUB)],
+                );
+                let refused = fixture.run(&fixture.publish_with("{}")).await;
+                let refusal = refused.result.as_str().unwrap_or_default();
+                assert!(refusal.contains(INTEGRATIONS_DOCS), "{refused:?}");
+                assert!(fixture.apps.active(TRIAGE).unwrap().is_none());
+            });
+        }
+
+        #[test_case(r#"write: ["POST"]"#, r#"write: ["POST", "PUT"]"# ; "a_new_write_method")]
+        #[test_case(r#"service: "jira""#, r#"service: "github""# ; "a_changed_service")]
+        #[test_case(ROLES, r#"tracker: { service: "jira", write: ["POST"] }, code: "github""# ; "a_new_role")]
+        fn a_wider_grant_asks_even_where_a_rule_allows_everything(from: &str, to: &str) {
+            smol::block_on(async {
+                let fixture = Fixture::with_draft(
+                    allow_everything(),
+                    None,
+                    TRIAGE_DRAFT,
+                    vec![
+                        connection(FIRST_JIRA, JIRA),
+                        connection(FIRST_GITHUB, GITHUB),
+                    ],
+                );
+                let (first, asked) = fixture.answering(&fixture.publish()).await;
+                assert_eq!(first.result[NAME_PARAM], TRIAGE, "{first:?}");
+                assert_eq!(asked.len(), 1, "a new app always asks");
+                assert!(asked[0].contains(ROLE_LINE), "{}", asked[0]);
+
+                fixture.edit(DESCRIPTION, "oldest first");
+                let (same, asked) = fixture.answering(&fixture.publish()).await;
+                assert_eq!(same.result[NAME_PARAM], TRIAGE, "{same:?}");
+                assert!(asked.is_empty(), "{asked:?}");
+
+                fixture.edit(from, to);
+                let (wider, asked) = fixture.answering(&fixture.publish()).await;
+                assert_eq!(wider.result[NAME_PARAM], TRIAGE, "{wider:?}");
+                assert_eq!(asked.len(), 1, "{asked:?}");
+                assert!(asked[0].contains("+ connection"), "{}", asked[0]);
+                assert!(!asked[0].contains(NO_CHANGES), "{}", asked[0]);
+            });
+        }
+
+        #[test]
+        fn binding_a_role_always_asks() {
+            smol::block_on(async {
+                let fixture = Fixture::with_draft(
+                    allow_everything(),
+                    None,
+                    TRIAGE_DRAFT,
+                    vec![connection(FIRST_JIRA, JIRA), connection(SECOND_JIRA, JIRA)],
+                );
+                let (first, _) =
+                    fixture
+                        .answering(&fixture.publish_with(&format!(
+                            "{{ connections: {{ {ROLE}: {FIRST_JIRA:?} }} }}"
+                        )))
+                        .await;
+                assert_eq!(first.result[NAME_PARAM], TRIAGE, "{first:?}");
+                let (bound, asked) = fixture
+                    .answering(&format!(
+                        "return await apps.bind({TRIAGE:?}, {ROLE:?}, {SECOND_JIRA:?});"
+                    ))
+                    .await;
+                assert_eq!(bound.result[CONNECTION_PARAM], SECOND_JIRA, "{bound:?}");
+                assert_eq!(asked.len(), 1, "{asked:?}");
+                assert_eq!(fixture.bound(), SECOND_JIRA);
+            });
+        }
+
+        #[test]
+        fn a_connection_that_now_signs_in_as_another_user_asks_again() {
+            smol::block_on(async {
+                let fixture = Fixture::with_draft(
+                    allow_everything(),
+                    None,
+                    TRIAGE_DRAFT,
+                    vec![connection(FIRST_JIRA, JIRA)],
+                );
+                let (first, _) = fixture.answering(&fixture.publish()).await;
+                assert_eq!(first.result[NAME_PARAM], TRIAGE, "{first:?}");
+                fixture.connections.available.lock().unwrap()[0].identity = BOB.to_owned();
+
+                fixture.edit(DESCRIPTION, "oldest first");
+                let (again, asked) = fixture.answering(&fixture.publish()).await;
+
+                assert_eq!(again.result[NAME_PARAM], TRIAGE, "{again:?}");
+                assert_eq!(asked.len(), 1, "{asked:?}");
+                assert_eq!(fixture.apps.bindings(TRIAGE).unwrap()[0].identity, BOB);
             });
         }
     }

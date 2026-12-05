@@ -9,6 +9,7 @@ repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+caudra-integrations = { workspace = true }
 caudra-storage = { workspace = true }
 jsonschema = { workspace = true }
 serde = { workspace = true }

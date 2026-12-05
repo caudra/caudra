@@ -1175,6 +1175,7 @@ dependencies = [
  "caudra-files",
  "caudra-graph",
  "caudra-graph-index",
+ "caudra-integrations",
  "caudra-knowledge-work",
  "caudra-language",
  "caudra-mattpocock",
@@ -1247,6 +1248,7 @@ dependencies = [
 name = "caudra-apps"
 version = "0.2.0-preview.17"
 dependencies = [
+ "caudra-integrations",
  "caudra-storage",
  "jsonschema",
  "rustix",
@@ -12953,7 +12955,6 @@ dependencies = [
  "futures-io",
  "futures-sink",
  "futures-util",
- "getrandom 0.3.4",
  "getrandom 0.4.3",
  "gix-error",
  "half",

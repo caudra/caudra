@@ -15,7 +15,7 @@ An app is a directory with one `app.ts` and, optionally, `tests/*.json`. `app.ts
 const { count } = await standup.add_note({ text: "ship the release" });
 ```
 
-A tool takes one input object, checked against its JSON Schema before the tool runs, and returns a JSON value. It keeps durable key-value state in `ctx.state`, and it may call the HTTP origins its header declares, with secrets the host adds for it. Every call runs in a fresh isolate on the app's published revision and is recorded in the app's run log.
+A tool takes one input object, checked against its JSON Schema before the tool runs, and returns a JSON value. It keeps durable key-value state in `ctx.state`, and it may call the HTTP origins its header declares, with secrets the host adds for it, and the user's connections to services such as Jira or GitHub, with tokens the host adds for it. Every call runs in a fresh isolate on the app's published revision and is recorded in the app's run log.
 
 Write an app when a rule should apply the same way every time: a checklist with limits, a tracker that refuses duplicates, or an API wrapper that always sends the right headers. Code enforces the rule, so the model cannot skip it. For a one-off computation, a `code` snippet is enough.
 
@@ -27,9 +27,9 @@ Draft, check, test, publish, then call:
 
 1. Start from a directory. For a new app, write `app.ts` into a new directory under the scratch directory. To change a published app, `const { dir, revision } = await apps.checkout("standup")` writes its active revision into a fresh scratch directory. Keep `revision` for the publish in step 5.
 2. `await apps.validate(dir)` parses the header, type-checks `app.ts` against the `ctx` declarations below, and parses every test. It returns `{ ok, meta, diagnostics }`. Each diagnostic names its file, line and column.
-3. `await apps.test(dir)` runs every `tests/*.json` case offline with scripted HTTP answers and a fixed clock. It returns `{ passed, failed, results }`, where each result lists its failures.
-4. `await apps.try(dir, "notes", {})` runs one read-only tool of the draft for real. It asks the user first, and it records nothing. It reads the installed app's state only when the draft has the installed app's name and could be published under it. Otherwise it starts from an empty state. A try never gets secret values, so a request that needs one throws a `"refused"` error.
-5. `await apps.publish(dir, { expected: revision })` publishes the draft if `revision` is still the active one. Without `expected`, publish expects the revision active when the call is made. Use `null` for an app that was never published. It refuses a draft that does not validate. The prompt shows the name, the previous and new revisions, a diff of `app.ts`, and what the new revision may reach that the old one could not. A new origin, secret, or tool, or a tool that may now write or delete, makes the prompt appear even when the user's permission rules allow the call. A rollback to a revision that may reach more asks the same way.
+3. `await apps.test(dir)` runs every `tests/*.json` case offline with scripted HTTP and connection answers and a fixed clock. It returns `{ passed, failed, results }`, where each result lists its failures.
+4. `await apps.try(dir, "notes", {})` runs one read-only tool of the draft for real. It asks the user first, and it records nothing. It reads the installed app's state only when the draft has the installed app's name and could be published under it. Otherwise it starts from an empty state. A try never gets secret values or reaches a connection, so a request that needs either throws a `"refused"` error.
+5. `await apps.publish(dir, { expected: revision })` publishes the draft if `revision` is still the active one. Without `expected`, publish expects the revision active when the call is made. Use `null` for an app that was never published. It refuses a draft that does not validate. The prompt shows the name, the previous and new revisions, a diff of `app.ts`, and what the new revision may reach that the old one could not. A new origin, secret, or tool, a tool that may now write or delete, or a new role, service, or write method under `uses.connections` makes the prompt appear even when the user's permission rules allow the call. A rollback to a revision that may reach more asks the same way. Publishing also binds each role to a connection, as section 4 describes.
 6. Call the tools: `await standup.notes({})`. Read the run log with `await apps.logs("standup")`.
 
 `apps.list()` shows every installed app with its active revision, tools, capabilities, and whether a builtin module or an MCP server shadows its name. `apps.rollback(name, revision)` makes an earlier revision active again, and `apps.call(name, tool, input)` calls a tool by name, which reaches a shadowed app too.
@@ -67,9 +67,10 @@ export const meta = {
   - `destructive` (optional, default `false`): the tool deletes or overwrites something that cannot be recovered.
 - `uses.http`: origins such as `"https://api.example.com"`, at most 16. HTTPS, or plain HTTP for `localhost`, names under `.localhost`, and loopback or private IP addresses. A request to any other origin fails.
 - `uses.secrets`: names such as `"GITHUB_TOKEN"` (`[A-Z_][A-Z0-9_]*`), at most 16. A tool can send a declared secret in a header but can never read its value.
+- `uses.connections`: roles, at most 16, each a connection to a service the user connected on the Integrations page of the web UI. The key is the role's name, a lowercase identifier the tools use. The value is the service, one of `"github"`, `"gitlab"`, `"gitea"`, `"forgejo"`, `"codeberg"` or `"jira"`, or `{ service, write }`, where `write` lists the methods besides GET and HEAD the role may send, such as `["POST"]`.
 - `state_version` (optional, default `0`): see section 6.
 
-`uses.connections` and `uses.apps` are reserved for later releases and are refused for now.
+`uses.apps` is reserved for a later release and is refused for now.
 
 ## 4. Tools and `ctx`
 
@@ -79,6 +80,8 @@ Every tool is `export async function <name>(input, ctx)`. `app.ts` has no import
 interface AppContext {
   state: AppState;
   http(request: HttpRequest): Promise<HttpResponse>;
+  /** The roles in `meta.uses.connections`. */
+  connections: Record<string, Connection>;
   log(...parts: unknown[]): void;
   /** Unix milliseconds. */
   now(): number;
@@ -139,6 +142,36 @@ interface HttpResponse {
 
 Secrets come from the session's secrets (`request_secret`), then `[agent.shell_env] set`, then the environment Caudra started in. When one is unset, the request throws a `"refused"` error that names it. Ask the user to save it with `request_secret`. The host replaces each secret value a call sent with `[secret:NAME]` in the call's result, error, logs and effects, and in the response headers and bodies the tool reads, including the value written as a JSON string. It matches the exact value only, so never return a secret, encoded or not.
 
+### Connections
+
+```ts
+interface Connection {
+  request(
+    method: "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE",
+    path: string,
+    options?: { query?: Record<string, string | number | boolean>; headers?: Record<string, string>; json?: unknown; body?: string; timeout?: number },
+  ): Promise<HttpResponse>;
+  /** One issue, with its description and comments. */
+  issue(key: string, options?: { repo?: string }): Promise<IssueDetail>;
+  /** Open issues assigned to the user for an empty query, else issues matching it. */
+  search(query: string, options?: { cursor?: string; repo?: string }): Promise<{ items: Issue[]; next_cursor: string | null }>;
+}
+```
+
+`ctx.connections.tracker.issue("PROJ-7")` and `search(query)` read an issue tracker and answer in the same shape for every service. On GitHub and GitLab, pass the repository: `issue("12", { repo: "octo/hello" })`, `search("", { repo: "group/project" })`. On Gitea, Forgejo and Codeberg, `repo` is optional and a key such as `octo/hello#12` names it. Jira takes no `repo`.
+
+`request` calls the service's REST API with the connection's token, which the tool never sees. Its `path` is relative to the API root and unencoded: `issue/PROJ-7/comment` on Jira (root `/rest/api/3`), `repos/octo/hello/issues` on GitHub. A path holding `..`, `%`, `?`, a scheme or an empty segment stops the call. Put query parameters in `query`; `sudo` and `_method` stop the call. Only these headers may be set: `accept`, `content-type`, `if-match`, `if-none-match`, `if-modified-since`, `if-unmodified-since`, `x-github-api-version` and `x-atlassian-token`. Any other header stops the call. A redirect out of the API root fails the request.
+
+The API root bounds what a role reaches. Jira's `/rest/agile/1.0` lies outside `rest/api/3`, and GitHub Enterprise's GraphQL lies outside `/api/v3`. On github.com, GraphQL queries are POSTs to the REST root, so a role granted POST can also send mutations. A response past 1 MiB fails with a catchable error, where `ctx.http` would cut the body. Connection requests are never answered from a cache.
+
+Publishing binds each role to one of the user's connections of its service. With one, the publish uses it. With several, the publish fails and lists them by id and label, and you publish again naming one: `apps.publish(dir, { connections: { tracker: "<id or label>" } })`. With none, the publish fails, and the user must connect the service on the Integrations page first. A role keeps its connection while its service stays the same. `apps.bind(name, role, connection)` moves a role to another connection and always asks the user.
+
+Every role may send GET and HEAD. Caudra treats them as reads, so a service whose GET or HEAD changes data is outside what a grant controls. A role sends another method only when `write` lists it and the user granted it at publish. A read-only tool sends only GET and HEAD. Any other request stops the call before it is sent, and no `catch` hides that. The token is hidden as `[secret:connection:<role>]` everywhere the tool and the run log see. A failed connection call throws an `AppError`, with `kind` `"not_found"` for an unknown issue.
+
+A call through a connection that was removed, or that now signs in as another user than the one the role was bound to, throws a `"refused"` error before anything is sent: ask the user to bind the role again with `apps.bind`, or publish again. `apps.bind` binds for the revision its prompt shows and fails once the app was published again since.
+
+A connection call that runs out of time or is cancelled before it was sent throws a catchable `"timeout"`. A method other than GET or HEAD that may already have reached the service ends the call with the error kind `unknown_outcome`, which no `catch` hides, and its effect records `"outcome": "unknown"`. Never retry it blindly: read the service first.
+
 ### Limits
 
 Each call gets 30 seconds of wall time, 64 MiB of memory and 1000 `ctx` calls by default. The user can change these under `[apps]` in `caudra.toml`. A call past a limit fails with an error that names it.
@@ -169,12 +202,13 @@ Each `tests/<case>.json` runs one call offline:
 - `state`: the keys the app holds before the call.
 - `http`: the requests the call must send, in order, each with its scripted answer: `{ "request": { "method": "GET", "url": "https://…?a=1" }, "response": { "status": 200, "json": {…} } }`. A response has `status` (default 200), `headers`, and `json` or `text`. An unscripted request fails the case, and so does a scripted one the call never sends.
 - `expect.result`: the exact result. `expect.error`: text the error must contain, for a call that must fail. Give one or the other.
-- `expect.effects`: the exact list of requests the call made, as `{ "kind": "http", "method", "origin", "path", "status" }`.
+- `connections`: the connection calls the call must make, in order, each with its scripted answer: `{ "role": "tracker", "request": { "method": "POST", "path": "issue/PROJ-7/comment" }, "response": { "status": 201, "json": {…} } }`. Script `issue` and `search` as `"request": { "issue": "PROJ-7" }` and `"request": { "search": "" }`, with the data they return as `json`. Each role is bound to a connection named after the role, with every method its `write` lists granted.
+- `expect.effects`: the exact list of requests the call made, as `{ "kind": "http", "method", "origin", "path", "status" }`, and connection calls as `{ "kind": "connection", "role", "connection", "method", "path", "status" }`, or with `"operation": "issue"` or `"search"` in place of `path` and `status`.
 - `expect.state`: keys and their values after the call; `null` means the key must be absent.
 
 The clock reads 2026-01-01T00:00:00Z (`1767225600000`), and a secret `NAME` reads `test-secret-NAME`. Tests never touch the network or real secrets.
 
-Write a test for each rule a tool enforces, including each refusal, and one for each HTTP path.
+Write a test for each rule a tool enforces, including each refusal, and one for each HTTP path and connection call.
 
 ## 6. Changing a published app
 
@@ -268,6 +302,6 @@ The test in section 5 is its `tests/add_note.json`.
 ## 8. Debugging
 
 - `apps.validate` reports header and type errors with their line and column. Fix those first.
-- A failed call throws an `Error` whose message gives the error's kind and its line in `app.ts` when known. The kinds are `script` (the tool threw), `output` (the result is too large or against its schema), `capability` (an origin or secret the header does not declare), `read_only` (a read-only tool wrote state or sent a non-GET request), `limit`, `cancelled` and `internal`.
+- A failed call throws an `Error` whose message gives the error's kind and its line in `app.ts` when known. The kinds are `script` (the tool threw), `output` (the result is too large or against its schema), `capability` (an origin or secret the header does not declare), `read_only` (a read-only tool wrote state or sent a non-GET request), `limit`, `cancelled`, `unknown_outcome` (a write through a connection may have reached the service before its timeout or cancellation) and `internal`.
 - `apps.logs(name)` lists the app's runs, newest first: tool, revision, status, the requests made, and the outcome. A run still marked `started` is either still running or stopped before it finished. Its state writes did not apply, but the HTTP requests it sent may already have changed something upstream. Check the upstream service before calling the tool again. Caudra never retries it for you.
 - When a tool works in `apps.try` but fails when called, compare revisions in `apps.list()`: the call runs the published revision, not the draft.

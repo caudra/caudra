@@ -1,12 +1,14 @@
-//! What an embedder provides to run an app's tools: the clock, secret values and HTTP. The
-//! engine checks every request against the app's `meta.uses` before asking the host, injects
-//! secrets into headers itself, and hides their values in all the tool sees, so the guest, its
-//! result, its logs, its effects and the run ledger never hold one.
+//! What an embedder provides to run an app's tools: the clock, secret values, HTTP and the
+//! user's connections. The engine checks every request against the app's `meta.uses` and
+//! its grants before asking the host, injects secrets into headers itself, and hides every secret
+//! and credential value in all the tool sees, so the guest, its result, its logs, its effects and
+//! the run ledger never hold one.
 
 use std::cmp::Reverse;
 use std::fmt;
 use std::time::Duration;
 
+use caudra_integrations::api::ApiRequest;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use url::Url;
@@ -32,8 +34,64 @@ pub trait AppHost: Send + Sync {
     /// network policy, such as refusing private addresses, as [`FailureKind::Refused`].
     fn send(&self, request: OutboundRequest) -> Result<HttpAnswer, HostFailure>;
 
+    /// Sends `call` through one of the user's connections, the credential added on the host's
+    /// side, and names every credential value it carried so the engine hides them. Nothing is
+    /// sent once the call's timeout passes or the call is cancelled. A method other than GET and
+    /// HEAD that may have gone out before either fails as [`FailureKind::UnknownOutcome`].
+    fn connection(&self, _call: ConnectionCall) -> ConnectionAnswer {
+        ConnectionAnswer::failed(HostFailure::new(FailureKind::Unavailable, NO_CONNECTIONS))
+    }
+
     /// Receives the running call's stop handle; stopping it ends the call as cancelled.
     fn watch(&self, _stop: StopHandle) {}
+}
+
+/// A checked call through the connection a role is bound to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConnectionCall {
+    /// The connection's id.
+    pub connection: String,
+    /// The user the binding expects the connection to sign in as.
+    pub identity: String,
+    pub operation: Operation,
+    /// The tool's timeout, cut to what the call's wall time has left.
+    pub timeout: Duration,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Operation {
+    /// A request on the service's REST API, its path already checked.
+    Request(ApiRequest),
+    /// One issue of an issue tracker, in `repo` on a service whose issues live in repositories.
+    Issue { key: String, repo: Option<String> },
+    /// A page of an issue tracker's search, in `repo` on a service whose issues live in
+    /// repositories.
+    Search {
+        query: String,
+        cursor: Option<String>,
+        repo: Option<String>,
+    },
+}
+
+/// What a connection call came to, with every credential value it carried.
+pub struct ConnectionAnswer {
+    pub reply: Result<ConnectionReply, HostFailure>,
+    pub hidden: Vec<Secret>,
+}
+
+pub enum ConnectionReply {
+    Http(HttpAnswer),
+    /// What a typed operation answered.
+    Data(Value),
+}
+
+impl ConnectionAnswer {
+    pub fn failed(failure: HostFailure) -> Self {
+        Self {
+            reply: Err(failure),
+            hidden: Vec::new(),
+        }
+    }
 }
 
 /// A secret value. It never prints and never serializes.
@@ -137,13 +195,24 @@ pub enum FailureKind {
     /// Policy refused the request, or a secret is unset.
     Refused,
     Unavailable,
+    /// The service has no such thing, such as an issue key.
+    NotFound,
+    /// A write may have reached the service before its timeout or cancellation, so whether it
+    /// took effect is unknown. It ends the call and is never retried.
+    UnknownOutcome,
 }
 
 /// What a draft's host answers for any secret: a trial runs code no one approved to send one.
 pub const TRIAL_SECRET: &str =
     "secrets are not available to apps.try; test with fixtures in tests/*.json or publish the app";
 
-/// The host of a draft's trial: the clock and HTTP of the host it wraps, and no secrets.
+/// What a host without connections answers a connection call.
+pub const NO_CONNECTIONS: &str = "connections are unavailable in this process";
+/// What a draft's host answers for any connection call: no one granted unpublished code one.
+pub const TRIAL_CONNECTION: &str = "connections are not available to apps.try; test with fixtures in tests/*.json or publish the app";
+
+/// The host of a draft's trial: the clock and HTTP of the host it wraps, and no secrets or
+/// connections.
 pub(crate) struct WithoutSecrets<'a>(pub(crate) &'a dyn AppHost);
 
 impl AppHost for WithoutSecrets<'_> {
@@ -157,6 +226,10 @@ impl AppHost for WithoutSecrets<'_> {
 
     fn send(&self, request: OutboundRequest) -> Result<HttpAnswer, HostFailure> {
         self.0.send(request)
+    }
+
+    fn connection(&self, _call: ConnectionCall) -> ConnectionAnswer {
+        ConnectionAnswer::failed(HostFailure::new(FailureKind::Refused, TRIAL_CONNECTION))
     }
 
     fn watch(&self, stop: StopHandle) {

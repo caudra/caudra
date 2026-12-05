@@ -2,7 +2,8 @@
 //! state directory, and resolved by exact host for each call.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::mem;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use caudra_storage::integrations::{
     ConnectionRecord, StoredAccount, StoredCredential, StoredSource, delete_credential,
@@ -12,18 +13,20 @@ use caudra_storage::{StateDir, StorageError};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
+use crate::api::{self, ApiRequest, AppTarget, Sent};
 use crate::change_requests::{
     ChangeRequestBranches, ChangeRequestEditing, ChangeRequestReview, ChangeRequestTriage,
     ChangeRequests, ViewedFiles,
 };
 use crate::connection::{Connection, Credential, CredentialSource, Host, Http, Secret};
+use crate::cutoff::Cutoff;
 use crate::integration::{Descriptor, Integration, ViewedFilesMode};
 use crate::issues::IssueTracker;
 use crate::media::Media;
 use crate::model::{Account, ChangeRequestRef, RepoRef, Side};
 use crate::references::References;
 use crate::repositories::Repositories;
-use crate::transport::StreamResponse;
+use crate::transport::{Response, StreamResponse};
 use crate::viewed_store::{KeptViewedFiles, ViewedStore};
 use crate::{IntegrationError, registry};
 
@@ -41,6 +44,8 @@ const UNREADABLE: &str = "The saved connection could not be read";
 const CONNECTS_ONLY_TO: &str = "connects only to";
 const ALREADY_CONNECTED_AS: &str = "is already connected as";
 const DISCONNECT_THERE_FIRST: &str = "Disconnect it there first";
+pub const SIGNS_IN_AS: &str = "The connection now signs in as";
+const REBIND: &str = "so bind the role to it again with apps.bind";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -63,6 +68,18 @@ pub struct ConnectionView {
     pub status: ConnectionStatus,
     /// Why, when the status is not `connected`.
     pub detail: Option<String>,
+}
+
+/// A saved connection as an app's role binds to it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppConnection {
+    pub id: String,
+    /// The integration id, such as `jira`.
+    pub service: String,
+    pub host: String,
+    /// The user it signs in as when it was made or last checked, empty when the service named
+    /// none.
+    pub identity: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -577,7 +594,119 @@ impl Hub {
             .into_iter()
             .find_map(|(service, record)| Some((service, capability(service)?, record)))
             .ok_or_else(|| IntegrationError::Unsupported(format!("{name} {NOT_OFFERED}")))?;
-        self.call_on(service, &record, |connection| call(able, connection))
+        self.call_on(service, &record, None, |connection| call(able, connection))
+    }
+
+    /// Reads the saved connections again, for a hub beside the server that
+    /// makes them. A connection still saved keeps its status.
+    pub fn reload(&self) {
+        if let Err(error) = self.refresh() {
+            tracing::warn!(%error, "the saved integrations could not be read");
+        }
+    }
+
+    /// Reads the saved connections again. A connection still saved as it was keeps its status;
+    /// one removed or changed loses the command-line login and the answers kept for it.
+    fn refresh(&self) -> Result<(), StorageError> {
+        let records = load_connections(&self.state_dir)?;
+        let mut saved = self.saved();
+        let kept = mem::take(&mut *saved);
+        for gone in kept.iter().filter(|known| !records.contains(&known.record)) {
+            self.cli_credentials().remove(&gone.record.id);
+            self.http.forget(&gone.record.id);
+        }
+        *saved = records
+            .into_iter()
+            .map(|record| {
+                let known = kept.iter().find(|saved| saved.record == record);
+                Saved {
+                    status: known.map_or(ConnectionStatus::Unchecked, |known| known.status),
+                    detail: known.and_then(|known| known.detail.clone()),
+                    record,
+                }
+            })
+            .collect();
+        Ok(())
+    }
+
+    /// Every saved connection as an app binds it, read again from the state directory.
+    pub fn app_connections(&self) -> Result<Vec<AppConnection>, IntegrationError> {
+        self.refresh().map_err(unreadable)?;
+        Ok(self
+            .saved()
+            .iter()
+            .map(|saved| AppConnection {
+                id: saved.record.id.clone(),
+                service: saved.record.integration.clone(),
+                host: saved.record.host.clone(),
+                identity: identity(&saved.record).to_owned(),
+            })
+            .collect())
+    }
+
+    /// Sends an app's `request` through the connection `target` names to its service's API,
+    /// with the credential values the answer must never show.
+    pub fn app_request(&self, target: &AppTarget, request: ApiRequest) -> Sent<Response> {
+        self.for_app(target, |service, connection| {
+            api::send(connection, service.authorize(connection)?, request)
+        })
+    }
+
+    /// Runs an app's read `call` against the issues of the connection `target` names, with the
+    /// credential values its answer must never show.
+    pub fn app_issues<T>(
+        &self,
+        target: &AppTarget,
+        call: impl FnOnce(&dyn IssueTracker, &Connection) -> Result<T, IntegrationError>,
+    ) -> Sent<T> {
+        self.for_app(target, |service, connection| {
+            let issues = service.issues().ok_or_else(|| {
+                IntegrationError::Unsupported(format!("{} {NO_ISSUES}", service.descriptor().name))
+            })?;
+            call(issues, connection)
+        })
+    }
+
+    /// Runs `call` against the connection `target` names, as the saved list on disk holds it
+    /// now. A connection removed since, or signed in as another user than the app's binding
+    /// expects, is refused before anything is sent.
+    fn for_app<T>(
+        &self,
+        target: &AppTarget,
+        call: impl FnOnce(&'static dyn Integration, &Connection) -> Result<T, IntegrationError>,
+    ) -> Sent<T> {
+        let mut hidden = Vec::new();
+        let answer = self.app_record(target).and_then(|record| {
+            let service = self.known(&record)?;
+            self.call_on(
+                service,
+                &record,
+                Some(Arc::clone(&target.cutoff)),
+                |connection| {
+                    hidden = api::hidden(service, connection);
+                    call(service, connection)
+                },
+            )
+        });
+        Sent { answer, hidden }
+    }
+
+    fn app_record(&self, target: &AppTarget) -> Result<ConnectionRecord, IntegrationError> {
+        self.refresh().map_err(unreadable)?;
+        let record = self
+            .saved()
+            .iter()
+            .find(|saved| saved.record.id == target.connection)
+            .map(|saved| saved.record.clone())
+            .ok_or_else(|| unknown_connection(&target.connection))?;
+        let signs_in_as = identity(&record);
+        if signs_in_as != target.identity {
+            return Err(IntegrationError::Forbidden(format!(
+                "{SIGNS_IN_AS} {signs_in_as}, not as {}, {REBIND}",
+                target.identity
+            )));
+        }
+        Ok(record)
     }
 
     /// Runs `call` against the issues of the connection `id`.
@@ -640,18 +769,23 @@ impl Hub {
         let able = capability(service).ok_or_else(|| {
             IntegrationError::Unsupported(format!("{} {missing}", service.descriptor().name))
         })?;
-        self.call_on(service, &record, |connection| call(able, connection))
+        self.call_on(service, &record, None, |connection| call(able, connection))
     }
 
-    /// Runs `call` against the connection `record` saves, and marks it
-    /// unauthorized when the service refused its credential.
+    /// Runs `call` against the connection `record` saves, for an app's call when it has a
+    /// `cutoff`, and marks it unauthorized when the service refused its credential.
     fn call_on<T>(
         &self,
         service: &dyn Integration,
         record: &ConnectionRecord,
+        cutoff: Option<Arc<Cutoff>>,
         call: impl FnOnce(&Connection) -> Result<T, IntegrationError>,
     ) -> Result<T, IntegrationError> {
         let connection = self.connection(service, record)?;
+        let connection = match cutoff {
+            Some(cutoff) => connection.for_app(cutoff),
+            None => connection,
+        };
         let answer = call(&connection);
         if let Err(error @ IntegrationError::Unauthorized(_)) = &answer {
             self.cli_credentials().remove(&record.id);
@@ -852,6 +986,19 @@ fn unknown_connection(id: &str) -> IntegrationError {
     IntegrationError::NotConnected(format!("{UNKNOWN_CONNECTION} {id}"))
 }
 
+/// The login `record` signs in as, empty when the service named none.
+fn identity(record: &ConnectionRecord) -> &str {
+    record
+        .account
+        .as_ref()
+        .map_or("", |signed_in| signed_in.login.as_str())
+}
+
+fn unreadable(error: StorageError) -> IntegrationError {
+    tracing::warn!(%error, "{UNREADABLE}");
+    IntegrationError::Failed(UNREADABLE.to_owned())
+}
+
 fn unsaved(error: StorageError) -> IntegrationError {
     tracing::warn!(%error, "{UNSAVED}");
     IntegrationError::Failed(UNSAVED.to_owned())
@@ -860,7 +1007,7 @@ fn unsaved(error: StorageError) -> IntegrationError {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use serde_json::json;
     use tempfile::TempDir;
@@ -868,9 +1015,10 @@ mod tests {
 
     use super::*;
     use crate::connection::RequestPolicy;
-    use crate::integration::{Capabilities, CredentialField, TemplateLocations};
-    use crate::testing::{Fake, TOKEN, TOKEN_FIELD, http};
-    use crate::transport::Request;
+    use crate::cutoff::CUT_OFF;
+    use crate::integration::{ApiAccess, Capabilities, CredentialField, TemplateLocations};
+    use crate::testing::{CONNECTION_ID, Fake, TOKEN, TOKEN_FIELD, http};
+    use crate::transport::{AUTHORIZATION_HEADER, ApiBase, MAX_JSON_BYTES, Method, Request};
 
     const SELF_HOSTED_ID: &str = "self_hosted";
     const SELF_HOSTED_NAME: &str = "Self Hosted";
@@ -880,11 +1028,17 @@ mod tests {
     const FIXED_NAME: &str = "Fixed";
     const FIXED_HOST: &str = "fixed.example";
     const FIXED_HOST_WITH_DEFAULT_PORT: &str = "fixed.example:443";
+    const CLI_ID: &str = "command_line";
+    const CLI_NAME: &str = "Command Line";
+    const TOKENS: &[CredentialSource] = &[CredentialSource::Token];
     const HOST: &str = "code.example";
-    const LOGIN: &str = "ada";
+    const CLI_HOST: &str = "cli.example";
+    const OTHER_TOKEN: &str = "ghp_other0815";
+    const FAR: Duration = Duration::from_secs(60);
     const JSON: &str = "application/json";
     const USER_PATH: &str = "user";
     const PROBE_READS: usize = 2;
+    const BEARER: &str = "Bearer";
     const REVALIDATING: RequestPolicy = RequestPolicy {
         fresh_for: Duration::ZERO,
         ..RequestPolicy::DEFAULT
@@ -906,15 +1060,38 @@ mod tests {
             self.policy.clone()
         }
 
+        fn authorize(&self, connection: &Connection) -> Result<ApiAccess, IntegrationError> {
+            let token = connection.credential().field(TOKEN_FIELD).unwrap();
+            Ok(ApiAccess {
+                root: ApiBase::parse(&format!("https://{}", connection.host()))?,
+                accept: JSON,
+                headers: &[],
+                credential_header: AUTHORIZATION_HEADER,
+                credential: Secret::new(format!("{BEARER} {}", token.expose())),
+            })
+        }
+
+        /// Signs in as the token itself, so another token is another user.
         fn probe(&self, connection: &Connection) -> Result<Account, IntegrationError> {
             for _ in 0..PROBE_READS {
                 connection.send(Request::get(user_url(connection.host().as_str()), JSON))?;
             }
             Ok(Account {
-                login: LOGIN.to_owned(),
+                login: connection
+                    .credential()
+                    .field(TOKEN_FIELD)
+                    .unwrap()
+                    .expose()
+                    .to_owned(),
                 name: None,
                 url: None,
             })
+        }
+
+        fn cli_credential(&self, _host: &Host) -> Result<Credential, IntegrationError> {
+            Ok(Credential::new(
+                [(TOKEN_FIELD.to_owned(), Secret::new(TOKEN.to_owned()))].into(),
+            ))
         }
     }
 
@@ -922,6 +1099,7 @@ mod tests {
         id: &'static str,
         name: &'static str,
         fixed_host: Option<&'static str>,
+        sources: &'static [CredentialSource],
     ) -> Descriptor {
         Descriptor {
             id,
@@ -930,7 +1108,7 @@ mod tests {
             fixed_host,
             host_label: "",
             host_placeholder: "",
-            sources: &[CredentialSource::Token],
+            sources,
             fields: &[CredentialField {
                 id: TOKEN_FIELD,
                 label: "",
@@ -978,10 +1156,15 @@ mod tests {
         }
     }
 
-    static SELF_HOSTED: Descriptor = descriptor(SELF_HOSTED_ID, SELF_HOSTED_NAME, None);
-    static NEIGHBOUR: Descriptor = descriptor(NEIGHBOUR_ID, NEIGHBOUR_NAME, None);
-    static FIXED: Descriptor = descriptor(FIXED_ID, FIXED_NAME, Some(FIXED_HOST));
-    static SERVICES: [&dyn Integration; 3] = [
+    static SELF_HOSTED: Descriptor = descriptor(SELF_HOSTED_ID, SELF_HOSTED_NAME, None, TOKENS);
+    static NEIGHBOUR: Descriptor = descriptor(NEIGHBOUR_ID, NEIGHBOUR_NAME, None, TOKENS);
+    static FIXED: Descriptor = descriptor(FIXED_ID, FIXED_NAME, Some(FIXED_HOST), TOKENS);
+    static COMMAND_LINE: Descriptor = descriptor(CLI_ID, CLI_NAME, None, &[CredentialSource::Cli]);
+    static SERVICES: [&dyn Integration; 4] = [
+        &Service {
+            descriptor: &COMMAND_LINE,
+            policy: RequestPolicy::DEFAULT,
+        },
         &Service {
             descriptor: &SELF_HOSTED,
             policy: RequestPolicy::DEFAULT,
@@ -1003,7 +1186,7 @@ mod tests {
     fn hub() -> (Hub, Arc<Fake>, TempDir) {
         let temp = TempDir::new().unwrap();
         let fake = Arc::new(Fake::default());
-        for host in [HOST, FIXED_HOST] {
+        for host in [HOST, FIXED_HOST, CLI_HOST] {
             fake.json(user_url(host).as_str(), &json!({}));
         }
         let hub = Hub::serving(
@@ -1091,6 +1274,158 @@ mod tests {
 
         assert_eq!(first.id, second.id);
         assert_eq!(hub.overview().connections, vec![second]);
+    }
+
+    fn user_request() -> ApiRequest {
+        ApiRequest {
+            method: Method::Get,
+            path: USER_PATH.to_owned(),
+            query: Vec::new(),
+            headers: Vec::new(),
+            body: None,
+            max_body: MAX_JSON_BYTES,
+        }
+    }
+
+    fn target(connection: &str, identity: &str) -> AppTarget {
+        AppTarget {
+            connection: connection.to_owned(),
+            identity: identity.to_owned(),
+            cutoff: Arc::new(Cutoff::new(Instant::now() + FAR)),
+        }
+    }
+
+    /// A hub beside the server's on the same state directory, as an agent process opens it.
+    fn beside(fake: &Arc<Fake>, temp: &TempDir) -> Hub {
+        Hub::serving(
+            StateDir::from_path(temp.path().to_path_buf()),
+            http(fake),
+            &SERVICES,
+        )
+    }
+
+    #[test]
+    fn an_app_request_carries_the_credential_and_names_every_value_to_hide() {
+        let (hub, fake, _temp) = hub();
+        let id = hub.connect(with_token(NEIGHBOUR_ID, HOST)).unwrap().id;
+
+        let sent = hub.app_request(&target(&id, TOKEN), user_request());
+
+        assert_eq!(sent.answer.unwrap().status, 200);
+        let bearer = format!("{BEARER} {TOKEN}");
+        assert_eq!(
+            fake.sent().last().unwrap().authorization.as_deref(),
+            Some(bearer.as_str())
+        );
+        let hidden: Vec<&str> = sent.hidden.iter().map(Secret::expose).collect();
+        assert!(hidden.contains(&TOKEN) && hidden.contains(&bearer.as_str()));
+    }
+
+    #[test]
+    fn an_app_finds_a_connection_the_server_saved_after_its_hub_opened() {
+        let (server, fake, temp) = hub();
+        let beside = beside(&fake, &temp);
+        let id = server.connect(with_token(SELF_HOSTED_ID, HOST)).unwrap().id;
+
+        let sent = beside.app_request(&target(&id, TOKEN), user_request());
+
+        assert_eq!(sent.answer.unwrap().status, 200);
+    }
+
+    #[test]
+    fn an_app_request_through_an_unknown_connection_sends_nothing() {
+        let (hub, fake, _temp) = hub();
+
+        let sent = hub.app_request(&target(CONNECTION_ID, TOKEN), user_request());
+
+        assert!(matches!(
+            sent.answer,
+            Err(IntegrationError::NotConnected(_))
+        ));
+        assert!(sent.hidden.is_empty() && fake.sent().is_empty());
+    }
+
+    #[test]
+    fn a_command_line_connection_the_server_removed_is_refused() {
+        let (server, fake, temp) = hub();
+        let beside = beside(&fake, &temp);
+        let id = server
+            .connect(NewConnection {
+                source: CredentialSource::Cli,
+                ..without_token(CLI_ID, CLI_HOST)
+            })
+            .unwrap()
+            .id;
+        let reached = beside.app_request(&target(&id, TOKEN), user_request());
+        assert_eq!(reached.answer.unwrap().status, 200);
+        let sent = fake.sent().len();
+
+        server.disconnect(&id).unwrap();
+        let refused = beside.app_request(&target(&id, TOKEN), user_request());
+
+        assert!(matches!(
+            refused.answer,
+            Err(IntegrationError::NotConnected(_))
+        ));
+        assert_eq!(fake.sent().len(), sent);
+    }
+
+    #[test]
+    fn a_connection_made_again_as_another_user_is_refused_until_bound_again() {
+        let (server, fake, temp) = hub();
+        let beside = beside(&fake, &temp);
+        let id = server.connect(with_token(SELF_HOSTED_ID, HOST)).unwrap().id;
+        let mut other = with_token(SELF_HOSTED_ID, HOST);
+        other.fields = [(TOKEN_FIELD.to_owned(), Secret::new(OTHER_TOKEN.to_owned()))].into();
+        server.connect(other).unwrap();
+        let sent = fake.sent().len();
+
+        let refused = beside.app_request(&target(&id, TOKEN), user_request());
+
+        assert_eq!(
+            refused.answer.err(),
+            Some(IntegrationError::Forbidden(format!(
+                "{SIGNS_IN_AS} {OTHER_TOKEN}, not as {TOKEN}, {REBIND}"
+            )))
+        );
+        assert_eq!(fake.sent().len(), sent);
+        let rebound = beside.app_request(&target(&id, OTHER_TOKEN), user_request());
+        assert_eq!(rebound.answer.unwrap().status, 200);
+    }
+
+    #[test]
+    fn an_app_request_cut_off_before_it_was_sent_sends_nothing() {
+        let (hub, fake, _temp) = hub();
+        let id = hub.connect(with_token(SELF_HOSTED_ID, HOST)).unwrap().id;
+        let sent = fake.sent().len();
+        let target = target(&id, TOKEN);
+
+        assert!(!target.cutoff.cut());
+        let refused = hub.app_request(&target, user_request());
+
+        assert_eq!(
+            refused.answer.err(),
+            Some(IntegrationError::Unreachable(CUT_OFF.to_owned()))
+        );
+        assert_eq!(fake.sent().len(), sent);
+    }
+
+    #[test]
+    fn app_connections_name_who_each_signs_in_as() {
+        let (server, fake, temp) = hub();
+        let id = server.connect(with_token(SELF_HOSTED_ID, HOST)).unwrap().id;
+
+        let listed = beside(&fake, &temp).app_connections().unwrap();
+
+        assert_eq!(
+            listed,
+            [AppConnection {
+                id,
+                service: SELF_HOSTED_ID.to_owned(),
+                host: HOST.to_owned(),
+                identity: TOKEN.to_owned(),
+            }]
+        );
     }
 
     #[test_case(SELF_HOSTED_ID, 1; "fresh_answers_are_reused")]

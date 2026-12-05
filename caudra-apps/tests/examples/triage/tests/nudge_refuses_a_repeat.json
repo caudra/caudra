@@ -1,0 +1,6 @@
+{
+  "tool": "nudge",
+  "input": { "key": "PROJ-7", "text": "Any update on this?" },
+  "state": { "nudged/PROJ-7": 1767225000000 },
+  "expect": { "error": "PROJ-7 was already nudged", "effects": [] }
+}

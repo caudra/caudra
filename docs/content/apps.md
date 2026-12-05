@@ -9,7 +9,7 @@ An app is a small set of tools that the agent writes in TypeScript and publishes
 const { count } = await standup.add_note({ text: "ship the release" });
 ```
 
-Each tool takes one input object and returns JSON. An app keeps its own state, which lasts across sessions and across new versions of the app. It can also call the web services its header names, with secrets that Caudra adds for it.
+Each tool takes one input object and returns JSON. An app keeps its own state, which lasts across sessions and across new versions of the app. It can also call the web services its header names, with secrets that Caudra adds for it, and services you connected on the [Integrations](/docs/integrations/) page, with tokens it never sees.
 
 Use an app when a rule must hold every time: a checklist with limits, a tracker that refuses duplicates, or a wrapper around an API that always sends the right headers. The code enforces the rule, so the model cannot skip it. For a one-off calculation, a plain `code` snippet is enough.
 
@@ -34,11 +34,11 @@ You describe what you want, and the agent does the rest in a `code` snippet:
 
 1. It writes a draft: a directory with `app.ts` and, optionally, test cases in `tests/*.json`. To change a published app, `apps.checkout(name)` copies the active version into a scratch directory and returns the directory and the revision it copied.
 2. `apps.validate(dir)` type-checks the draft and reports each problem with its file, line, and column.
-3. `apps.test(dir)` runs the test cases offline, with a fixed clock and scripted HTTP answers.
-4. `apps.try(dir, tool, input)` runs one read-only tool of the draft for real and records nothing. It reads the installed app's state only when the draft has the installed app's name and could be published under it. Otherwise it starts from an empty state. It never gets secret values, so a request that needs one fails.
-5. `apps.publish(dir, { expected: revision })` makes the draft the active version, if `revision` is still the active one.
+3. `apps.test(dir)` runs the test cases offline, with a fixed clock and scripted answers for HTTP requests and connection calls.
+4. `apps.try(dir, tool, input)` runs one read-only tool of the draft for real and records nothing. It reads the installed app's state only when the draft has the installed app's name and could be published under it. Otherwise it starts from an empty state. It never gets secret values or reaches a connection, so a request that needs either fails.
+5. `apps.publish(dir, { expected: revision })` makes the draft the active version, if `revision` is still the active one. It also binds each connection the app asks for, as [Connections](#connections) describes.
 
-Publishing asks you first. The prompt shows the app's name, the version it replaces, a diff of `app.ts`, and anything the new version may reach that the old one could not: a new web origin, secret, or tool, or a tool that may now write or delete. When the new version may reach more, Caudra asks even if your [permission rules](/docs/permissions/) allow the call. Rolling back to a version that may reach more asks the same way.
+Publishing asks you first. The prompt shows the app's name, the version it replaces, a diff of `app.ts`, and anything the new version may reach that the old one could not: a new web origin, secret, or tool, a tool that may now write or delete, or a connection it did not have or may now write to. When the new version may reach more, Caudra asks even if your [permission rules](/docs/permissions/) allow the call. Rolling back to a version that may reach more asks the same way.
 
 Each published version is a revision, named by a digest of its files. Publishing fails when another revision became active since the agent read the app, so two sessions cannot overwrite each other. `apps.rollback(name, revision)` makes an earlier revision active again. It fails when another revision became active after you answered, or when the earlier revision expects an older state version than the app's state has.
 
@@ -55,8 +55,9 @@ The management namespace `apps` has these calls:
 | `apps.validate(dir)` | Type-checks a draft |
 | `apps.test(dir)` | Runs a draft's test cases offline |
 | `apps.try(dir, tool, input?)` | Runs a read-only tool of a draft once, recording nothing |
-| `apps.publish(dir, { expected? })` | Makes a draft the active revision |
+| `apps.publish(dir, { expected?, connections? })` | Makes a draft the active revision |
 | `apps.rollback(name, revision)` | Makes an earlier revision active again |
+| `apps.bind(name, role, connection)` | Moves a role to another connection of its service |
 | `apps.logs(name, { limit?, before? })` | The app's runs, newest first |
 | `apps.call(name, tool, input?)` | Calls a tool by name |
 
@@ -78,6 +79,66 @@ An app can send a secret it declares under `uses.secrets` in a request header, b
 
 Caudra replaces each secret value a call sent with `[secret:NAME]` in that call's result, error, logs, and run log entry, and in the response headers and bodies the app reads. It also catches the value written as a JSON string. It matches the exact value only, so an app that encodes or transforms a secret can still reveal it.
 
+## Connections
+
+An app can use the services you connected on the web UI's [Integrations](/docs/integrations/) page, such as Jira or GitHub. Caudra adds the connection's token to each request, and the app never sees it. Sessions reach your connections whether or not `caudra serve` is running.
+
+The app's header names each connection it needs as a role, with the service the role expects:
+
+```ts
+uses: {
+  connections: {
+    tracker: "jira",
+    code: { service: "github", write: ["POST"] },
+  },
+},
+```
+
+Every role may send GET and HEAD requests. A role may also send the methods it lists under `write`, once you allow them when the app is published.
+
+A tool reaches a role as `ctx.connections.<role>`:
+
+```ts
+const issue = await ctx.connections.tracker.issue("PROJ-7");
+const mine = await ctx.connections.tracker.search("");
+const response = await ctx.connections.code.request("POST", "repos/octo/hello/issues/1/comments", {
+  json: { body: "Looks good" },
+});
+```
+
+`issue(key, { repo })` and `search(query, { cursor, repo })` read an issue tracker and answer in the same shape for every service. GitHub and GitLab issues live in repositories, so they need `repo`, such as `octo/hello` or `group/project`. On Gitea, Forgejo, and Codeberg, `repo` is optional: a key such as `octo/hello#12` names it, and a search without it covers every repository. Jira needs no `repo`. An empty query lists the open issues assigned to you.
+
+`request(method, path, options?)` sends a request to the service's REST API. Its path is relative to the API root, such as `issue/PROJ-7` on Jira or `repos/octo/hello/issues` on GitHub. Caudra refuses a path that holds `..`, `%`, `?`, a scheme, or an empty segment, and refuses a redirect that leads out of the API root, even on the same host. Query parameters go in the `query` option, which may not hold `sudo` or `_method` in any case. An app may set only these headers: `accept`, `content-type`, `if-match`, `if-none-match`, `if-modified-since`, `if-unmodified-since`, `x-github-api-version`, and `x-atlassian-token`. Caudra refuses any other header before the request is sent, so an app cannot set `Authorization`, act as another user, or override the method.
+
+The API root bounds what a role can reach:
+
+- On Jira, the root is `rest/api/3`, so Jira Software endpoints under `/rest/agile/1.0` are out of reach.
+- On GitHub Enterprise Server, the root is `/api/v3`, so its GraphQL endpoint at `/api/graphql` is out of reach.
+- On github.com, the REST API and GraphQL share `api.github.com`, and every GraphQL query is a POST. A role granted POST can send GraphQL mutations as well as queries.
+
+A response larger than 1 MiB fails, and the tool can catch the failure. `ctx.http` cuts such a body to 1 MiB and marks the response as truncated instead.
+
+Each request reaches the service: Caudra never answers an app from a cached response. When an app sends a method other than GET or HEAD, the agent process drops the responses it kept for that connection. A running `caudra serve` keeps its own, so the web UI may show what the service held before the write until they expire.
+
+Publishing binds each role to one of your connections:
+
+- If you have one connection of the role's service, the publish uses it.
+- If you have several, the publish fails and lists them. The agent then names one by id or label: `apps.publish(dir, { connections: { tracker: "<id or label>" } })`.
+- If you have none, the publish fails until you connect one on the Integrations page.
+- A role keeps its connection in later revisions while its service stays the same.
+
+Each binding records the user the connection signed in as. The publish prompt shows the connection each role uses and the methods it may send. A new role, a changed service, a new write method, or a connection that now signs in as another user always asks, even if your permission rules allow the call. `apps.bind(name, role, connection)` moves a role to another connection of its service, and it always asks too. Its prompt names the revision it binds for, and the bind fails if the app was published again or rolled back since.
+
+A tool may send a method other than GET or HEAD only when its revision lists the method under `write` and the binding grants it. A `read_only` tool sends only GET and HEAD. Caudra refuses any other request before it is sent, and the tool cannot catch the refusal. `apps.try` and test cases never reach a connection.
+
+Caudra treats GET and HEAD as reads: any bound role may send them, `read_only` tools included, and no prompt grants them. A service whose GET or HEAD endpoints change data is outside that guarantee.
+
+Before each call, Caudra reads your saved connections again. A call fails without sending anything when its connection was removed, or when the connection now signs in as another user than the one the role was bound to. Bind the role again with `apps.bind` or publish the app again. A call also fails when the role's binding was made for another revision that declares the role differently, as an interrupted publish can leave it.
+
+A connection call that runs out of time or is cancelled before it is sent sends nothing, and the tool can catch the `timeout`. When a method other than GET or HEAD may already have reached the service, the call ends with an `unknown_outcome` error that the tool cannot catch, and the run log records the call with `outcome: "unknown"`. Caudra never sends it again. Check the service before you call the tool again.
+
+Caudra hides the token as it hides a secret, as `[secret:connection:<role>]`. The run log records each connection call with its role, the connection, the method, the path without its query, and the status.
+
 ## Limits
 
 Each tool call runs in a fresh sandbox with its own limits. By default, a call may run for 30 seconds, use 64 MiB of memory, and make 1000 `ctx` calls, and an app may keep 16 MiB of state. Change them in the global [`[apps]`](/docs/configuration/#apps) table:
@@ -94,8 +155,8 @@ A call that passes a limit fails with an error that names the limit, and none of
 
 ## Run log
 
-Caudra records every tool call in the app's run log: the tool, the revision, who called it, the outcome, and the HTTP requests it made. Ask the agent to read it with `apps.logs(name)`. A run still marked `started` is either still running or stopped before it finished. Its state writes did not apply, but the HTTP requests it sent may already have changed something upstream. Check the upstream service before you call the tool again.
+Caudra records every tool call in the app's run log: the tool, the revision, who called it, the outcome, and the HTTP requests and connection calls it made. Ask the agent to read it with `apps.logs(name)`. A run still marked `started` is either still running or stopped before it finished. Its state writes did not apply, but the HTTP requests it sent may already have changed something upstream. Check the upstream service before you call the tool again.
 
 ## Storage
 
-Published revisions live under `apps/` in the [state directory](/docs/configuration/#directory-layout). App state and run logs live in `caudra.db` in the same directory. Every session and project on the machine shares them.
+Published revisions live under `apps/` in the [state directory](/docs/configuration/#directory-layout). App state, run logs, and the connections each app's roles use live in `caudra.db` in the same directory. Every session and project on the machine shares them.

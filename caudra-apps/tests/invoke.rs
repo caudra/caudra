@@ -9,17 +9,19 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use caudra_apps::testing::TEST_NOW_MS;
 use caudra_apps::{
-    AppHost, AppLimits, Apps, Bundle, Caller, ErrorKind, HostFailure, HttpAnswer, InvokeError,
-    OutboundRequest, Secret, StoreError, TRIAL_SECRET, TrialState, run_tests, validate,
+    AppHost, AppLimits, Apps, Bundle, Caller, ConnectionAnswer, ConnectionCall, ConnectionReply,
+    ErrorKind, HostFailure, HttpAnswer, InvokeError, OutboundRequest, Secret, StoreError,
+    TRIAL_CONNECTION, TRIAL_SECRET, TrialState, run_tests, validate,
 };
 use caudra_storage::StateDir;
 use caudra_storage::apps::{
-    Expect, Principal, RunEnd, RunFinish, RunStart, RunStatus, StateRefusal, StateWrite,
+    AppBinding, Expect, Principal, RunEnd, RunFinish, RunStart, RunStatus, StateRefusal, StateWrite,
 };
 use caudra_storage::id::AppId;
 use caudra_storage::sessions::SessionDatabase;
 use serde_json::{Value, json};
 use tempfile::TempDir;
+use test_case::test_case;
 
 #[cfg(unix)]
 const OWNER_ONLY: u32 = 0o700;
@@ -34,6 +36,15 @@ const REDACTED_SECRET: &str = "[secret:API_TOKEN]";
 const AUTHORIZATION: &str = "authorization";
 const ECHO_HEADER: &str = "x-echo";
 const EXAMPLE: &str = "tests/examples/standup";
+const CONNECTED_EXAMPLE: &str = "tests/examples/triage";
+const TRIAGE: &str = "triage";
+const TRACKER: &str = "tracker";
+const JIRA: &str = "jira";
+const POST: &str = "POST";
+const CONNECTION_ID: &str = "jira-1";
+const CONNECTION_LABEL: &str = "alice@acme.atlassian.net";
+const CONNECTION_IDENTITY: &str = "alice";
+const NEVER_ACTIVE: &str = "a revision a publish never switched to";
 const STATE_LIMIT_BYTES: u64 = 100;
 const FILL_BYTES: u64 = 50;
 const RUN_PAGE: usize = 100;
@@ -143,6 +154,8 @@ type Hook = Box<dyn Fn() + Send + Sync>;
 struct Host {
     authorizations: Mutex<Vec<String>>,
     on_send: Option<Hook>,
+    /// The connection each connection call went through.
+    connections: Mutex<Vec<String>>,
 }
 
 impl Host {
@@ -183,6 +196,16 @@ impl AppHost for Host {
             truncated: false,
         })
     }
+
+    fn connection(&self, call: ConnectionCall) -> ConnectionAnswer {
+        lock(&self.connections).push(call.connection);
+        ConnectionAnswer {
+            reply: Ok(ConnectionReply::Data(
+                json!({ "items": [], "next_cursor": null }),
+            )),
+            hidden: Vec::new(),
+        }
+    }
 }
 
 struct Fixture {
@@ -200,7 +223,7 @@ impl Fixture {
         let apps = Apps::new(&state_dir, Arc::clone(&database), limits).unwrap();
         let draft = TempDir::new().unwrap();
         fs::write(draft.path().join(APP_SOURCE), source("")).unwrap();
-        apps.publish(&Bundle::read(draft.path()).unwrap(), None)
+        apps.publish(&Bundle::read(draft.path()).unwrap(), None, &[])
             .unwrap();
         Self {
             _root: root,
@@ -621,7 +644,7 @@ fn what_is_published_is_the_bundle_that_was_read() {
     fs::write(&draft, source("// changed after it was read")).unwrap();
     let published = fixture
         .apps
-        .publish(&read, Some(&fixture.active()))
+        .publish(&read, Some(&fixture.active()), &[])
         .unwrap();
     assert_eq!(published.digest, read.digest());
     assert_ne!(published.digest, fixture.draft().digest());
@@ -634,7 +657,7 @@ fn a_call_approved_on_one_revision_is_refused_on_another() {
     let approved = fixture.active();
     let republished = fixture
         .apps
-        .publish(&bundle("// republished"), Some(&approved))
+        .publish(&bundle("// republished"), Some(&approved), &[])
         .unwrap();
     let error = fixture
         .apps
@@ -713,11 +736,12 @@ fn a_rollback_to_an_older_state_version_is_refused() {
         .publish(
             &bundle(&format!("state_version: {NEXT_STATE_VERSION},")),
             Some(&first),
+            &[],
         )
         .unwrap();
     let error = fixture
         .apps
-        .rollback(APP, &first, &next.digest)
+        .rollback(APP, &first, &next.digest, &[])
         .unwrap_err();
     assert!(
         matches!(error, InvokeError::StateVersion { .. }),
@@ -725,9 +749,10 @@ fn a_rollback_to_an_older_state_version_is_refused() {
     );
 }
 
-#[test]
-fn the_example_app_validates_and_passes_its_own_tests() {
-    let example = Bundle::read(&Path::new(env!("CARGO_MANIFEST_DIR")).join(EXAMPLE)).unwrap();
+#[test_case(EXAMPLE ; "standup")]
+#[test_case(CONNECTED_EXAMPLE ; "triage")]
+fn the_example_app_validates_and_passes_its_own_tests(example: &str) {
+    let example = Bundle::read(&Path::new(env!("CARGO_MANIFEST_DIR")).join(example)).unwrap();
     let report = validate(&example).unwrap();
     assert!(report.is_ok(), "{:?}", report.diagnostics);
     let results = run_tests(&example).unwrap();
@@ -749,7 +774,7 @@ fn the_example_app_runs_once_published() {
         .try_draft(&example, "notes", json!({}), TrialState::Installed, &host)
         .unwrap();
     assert_eq!(empty.result, Ok(json!([])));
-    let revision = apps.publish(&example, None).unwrap().digest;
+    let revision = apps.publish(&example, None, &[]).unwrap().digest;
     let added = apps
         .invoke(
             "standup",
@@ -778,5 +803,125 @@ fn the_example_app_runs_once_published() {
     assert_eq!(
         notes.result,
         json!([{ "text": "ship it", "at": TEST_NOW_MS }])
+    );
+}
+
+fn tracker_binding() -> AppBinding {
+    AppBinding {
+        role: TRACKER.to_owned(),
+        service: JIRA.to_owned(),
+        connection: CONNECTION_ID.to_owned(),
+        label: CONNECTION_LABEL.to_owned(),
+        identity: CONNECTION_IDENTITY.to_owned(),
+        methods: vec![POST.to_owned()],
+        revision: String::new(),
+        granted_at: 0,
+    }
+}
+
+#[test]
+fn a_published_role_reaches_only_the_connection_it_is_bound_to() {
+    let root = private_dir();
+    let state_dir = StateDir::from_path(root.path().to_path_buf());
+    let database = Arc::new(Mutex::new(SessionDatabase::open(&state_dir).unwrap()));
+    let apps = Apps::new(&state_dir, database, AppLimits::default()).unwrap();
+    let example =
+        Bundle::read(&Path::new(env!("CARGO_MANIFEST_DIR")).join(CONNECTED_EXAMPLE)).unwrap();
+    let host = Host::default();
+    let tried = apps
+        .try_draft(&example, "mine", json!({}), TrialState::Empty, &host)
+        .unwrap();
+    assert!(
+        matches!(&tried.result, Err(error) if error.message.contains(TRIAL_CONNECTION)),
+        "{:?}",
+        tried.result
+    );
+    let revision = apps
+        .publish(&example, None, &[tracker_binding()])
+        .unwrap()
+        .digest;
+    assert_eq!(apps.bindings(TRIAGE).unwrap()[0].connection, CONNECTION_ID);
+    let listed = apps
+        .invoke(TRIAGE, "mine", json!({}), &revision, caller(), &host)
+        .unwrap();
+    assert_eq!(listed.result, json!([]));
+    assert_eq!(*lock(&host.connections), [CONNECTION_ID]);
+    let unbound = apps.publish(&example, Some(&revision), &[]).unwrap().digest;
+    let error = apps
+        .invoke(TRIAGE, "mine", json!({}), &unbound, caller(), &host)
+        .unwrap_err();
+    assert!(
+        matches!(&error, InvokeError::Failed { error, .. } if error.kind == ErrorKind::Capability),
+        "{error:?}"
+    );
+    assert_eq!(lock(&host.connections).len(), 1);
+}
+
+fn published_triage() -> (TempDir, Arc<Mutex<SessionDatabase>>, Apps, String) {
+    let root = private_dir();
+    let state_dir = StateDir::from_path(root.path().to_path_buf());
+    let database = Arc::new(Mutex::new(SessionDatabase::open(&state_dir).unwrap()));
+    let apps = Apps::new(&state_dir, Arc::clone(&database), AppLimits::default()).unwrap();
+    let example =
+        Bundle::read(&Path::new(env!("CARGO_MANIFEST_DIR")).join(CONNECTED_EXAMPLE)).unwrap();
+    let revision = apps
+        .publish(&example, None, &[tracker_binding()])
+        .unwrap()
+        .digest;
+    (root, database, apps, revision)
+}
+
+#[test_case(&[POST], true; "declared_alike")]
+#[test_case(&[], false; "declared_otherwise")]
+fn bindings_written_for_a_revision_never_activated_serve_only_roles_declared_alike(
+    methods: &[&str],
+    reaches: bool,
+) {
+    let (_root, database, apps, revision) = published_triage();
+    assert_eq!(apps.bindings(TRIAGE).unwrap()[0].revision, revision);
+    let installation = lock(&database)
+        .app_installation(TRIAGE)
+        .unwrap()
+        .unwrap()
+        .id;
+    lock(&database)
+        .set_app_bindings(
+            installation,
+            &[AppBinding {
+                revision: NEVER_ACTIVE.to_owned(),
+                methods: methods.iter().map(|method| (*method).to_owned()).collect(),
+                ..tracker_binding()
+            }],
+        )
+        .unwrap();
+    let host = Host::default();
+
+    let called = apps.invoke(TRIAGE, "mine", json!({}), &revision, caller(), &host);
+
+    assert_eq!(called.is_ok(), reaches, "{called:?}");
+    assert_eq!(lock(&host.connections).len(), usize::from(reaches));
+}
+
+#[test]
+fn a_bind_prepared_for_another_revision_is_refused() {
+    let (_root, _database, apps, revision) = published_triage();
+    let stale = AppBinding {
+        revision: NEVER_ACTIVE.to_owned(),
+        connection: CONNECTION_LABEL.to_owned(),
+        ..tracker_binding()
+    };
+
+    let error = apps.bind(TRIAGE, &stale).unwrap_err();
+
+    assert!(
+        matches!(&error, InvokeError::RevisionChanged { active, .. } if *active == revision),
+        "{error:?}"
+    );
+    assert_eq!(apps.bindings(TRIAGE).unwrap()[0].connection, CONNECTION_ID);
+    let current = AppBinding { revision, ..stale };
+    apps.bind(TRIAGE, &current).unwrap();
+    assert_eq!(
+        apps.bindings(TRIAGE).unwrap()[0].connection,
+        CONNECTION_LABEL
     );
 }

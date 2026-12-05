@@ -23,8 +23,8 @@ use crate::change_requests::{
 };
 use crate::connection::{Connection, Credential, CredentialSource, Host};
 use crate::integration::{
-    Autolink, AutolinkForm, Capabilities, CredentialField, Descriptor, Integration, ReferenceSigil,
-    TemplateLocations, ViewedFilesMode,
+    ApiAccess, Autolink, AutolinkForm, Capabilities, CredentialField, Descriptor, Integration,
+    ReferenceSigil, TemplateLocations, ViewedFilesMode,
 };
 use crate::issues::IssueTracker;
 use crate::media::Media;
@@ -157,6 +157,10 @@ pub struct GitLab;
 impl Integration for GitLab {
     fn descriptor(&self) -> &'static Descriptor {
         &DESCRIPTOR
+    }
+
+    fn authorize(&self, connection: &Connection) -> Result<ApiAccess, IntegrationError> {
+        Ok(Api::new(connection)?.access())
     }
 
     fn probe(&self, connection: &Connection) -> Result<Account, IntegrationError> {

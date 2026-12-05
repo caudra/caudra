@@ -66,9 +66,95 @@ interface HttpResponse {
   json?: any;
 }
 
+/** A request through a connection, beside its method and path. */
+interface ConnectionRequestOptions {
+  /** Any parameter but `sudo` and `_method`. */
+  query?: Record<string, string | number | boolean>;
+  /**
+   * Only accept, content-type, if-match, if-none-match, if-modified-since,
+   * if-unmodified-since, x-github-api-version and x-atlassian-token.
+   */
+  headers?: Record<string, string>;
+  json?: unknown;
+  body?: string;
+  /** Seconds, at most 30. */
+  timeout?: number;
+}
+
+interface Person {
+  login: string;
+  name: string | null;
+  url: string | null;
+}
+
+/** An issue as every tracker describes it. */
+interface Issue {
+  /** Such as `PROJ-12` or `octo/hello#12`. */
+  key: string;
+  title: string;
+  url: string;
+  /** The service's own status name. */
+  state: string;
+  done: boolean;
+  kind: string | null;
+  assignee: Person | null;
+  updated_at: string;
+  labels: string[];
+}
+
+interface IssueDetail extends Issue {
+  /** Markdown. */
+  body: string;
+  reporter: Person | null;
+  created_at: string;
+  comments_list: { id: string; author: Person | null; body: string; created_at: string }[];
+}
+
+interface IssuePage {
+  items: Issue[];
+  next_cursor: string | null;
+}
+
+/**
+ * One of the user's connections, as a role in `meta.uses.connections` names it. The
+ * credential is added by the host and hidden in every answer.
+ */
+interface Connection {
+  /**
+   * Sends a request on the service's REST API. `path` lies under the API root, such as
+   * `issue/PROJ-1` on Jira or `repos/octo/hello/issues` on GitHub, and is written unencoded.
+   * GET and HEAD are always allowed; another method only when the role declares it in `write`
+   * and the user granted it.
+   */
+  request(
+    method: "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE",
+    path: string,
+    options?: ConnectionRequestOptions,
+  ): Promise<HttpResponse>;
+  /**
+   * One issue, on a service that tracks issues. GitHub and GitLab need `repo`, such as
+   * `octo/hello` or `group/project`. Gitea, Forgejo and Codeberg take it, or a key such as
+   * `octo/hello#12`. Jira needs none.
+   */
+  issue(key: string, options?: { repo?: string }): Promise<IssueDetail>;
+  /**
+   * Open issues assigned to the connection's user for an empty query, else issues matching it.
+   * GitHub and GitLab need `repo`. On Gitea, Forgejo and Codeberg, `repo` narrows the search
+   * to that repository.
+   */
+  search(query: string, options?: { cursor?: string; repo?: string }): Promise<IssuePage>;
+}
+
 /** A failed host call. A tool may catch it. */
 interface AppError extends Error {
-  kind: "invalid_argument" | "conflict" | "timeout" | "transport" | "refused" | "unavailable";
+  kind:
+    | "invalid_argument"
+    | "conflict"
+    | "timeout"
+    | "transport"
+    | "refused"
+    | "unavailable"
+    | "not_found";
 }
 
 /** The second argument of every tool. */
@@ -76,6 +162,8 @@ interface AppContext {
   state: AppState;
   /** Secrets are added by the host and hidden in the response. */
   http(request: HttpRequest): Promise<HttpResponse>;
+  /** The roles in `meta.uses.connections`, each bound to one of the user's connections. */
+  connections: Record<string, Connection>;
   log(...parts: unknown[]): void;
   /** Unix milliseconds. */
   now(): number;

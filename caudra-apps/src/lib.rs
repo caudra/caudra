@@ -2,7 +2,9 @@
 //! with durable key-value state. Chat, the web UI and triggers all call a tool through
 //! [`Apps::invoke`], so a rule lives once and is refused or applied the same way from each.
 
+pub mod bindings;
 pub mod bundle;
+pub mod connections;
 pub mod engine;
 pub mod host;
 mod http;
@@ -17,7 +19,8 @@ pub mod validate;
 pub use bundle::{Bundle, BundleError};
 pub use engine::{AppLimits, DECLARATIONS, Effect, EngineError, ErrorKind, Program, ToolError};
 pub use host::{
-    AppHost, FailureKind, HostFailure, HttpAnswer, Method, OutboundRequest, Secret, TRIAL_SECRET,
+    AppHost, ConnectionAnswer, ConnectionCall, ConnectionReply, FailureKind, HostFailure,
+    HttpAnswer, Method, Operation, OutboundRequest, Secret, TRIAL_CONNECTION, TRIAL_SECRET,
 };
 pub use invoke::{
     Apps, Caller, Installed, Invocation, InvokeError, MAX_RUNS_PAGE, Trial, TrialState,

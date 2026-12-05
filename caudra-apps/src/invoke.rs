@@ -14,8 +14,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use caudra_storage::StateDir;
 use caudra_storage::apps::{
-    AppError, FinishOutcome, Installation, Principal, RunEnd, RunFinish, RunRecord, RunStart,
-    StateRefusal,
+    AppBinding, AppError, FinishOutcome, Installation, Principal, RunEnd, RunFinish, RunRecord,
+    RunStart, StateRefusal,
 };
 use caudra_storage::id::{AppId, AppRunId};
 use caudra_storage::sessions::SessionDatabase;
@@ -23,6 +23,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use workcell_js_runtime::{canonical_json, sha256_hex};
 
+use crate::bindings::stand_ins;
 use crate::bundle::{Bundle, BundleError};
 use crate::engine::{
     AppLimits, Call, Effect, EngineError, ErrorKind, Execution, Program, ToolError, execute,
@@ -204,13 +205,16 @@ impl Apps {
     }
 
     /// Validates `bundle`, installs the app on its first publish, and makes the bundle its
-    /// active revision if the active one is still `expected`. A revision may move the app's
-    /// state version forward but never back. What is published is exactly what was validated.
-    /// Blocks.
+    /// active revision if the active one is still `expected`, its roles bound as `bindings`
+    /// says. The bindings are written, for the new revision, before the active revision
+    /// changes: a crash between the two leaves the old revision active, and it keeps only the
+    /// bindings it would grant the same way. A revision may move the app's state version
+    /// forward but never back. What is published is exactly what was validated. Blocks.
     pub fn publish(
         &self,
         bundle: &Bundle,
         expected: Option<&str>,
+        bindings: &[AppBinding],
     ) -> Result<Published, InvokeError> {
         let report = validate(bundle)?;
         let Some(meta) = report.meta.as_ref().filter(|_| report.is_ok()) else {
@@ -218,7 +222,8 @@ impl Apps {
         };
         let installation = self.install(&meta.name)?;
         let published = self.store.publish(bundle, expected, |revision| {
-            self.admit_state_version(&meta.name, revision)
+            self.admit_state_version(&meta.name, revision)?;
+            self.bind_all(installation.id, revision, bindings)
         })?;
         self.database()
             .raise_app_state_version(installation.id, meta.state_version.into())?;
@@ -226,21 +231,68 @@ impl Apps {
     }
 
     /// Switches the app back to `digest` from its history if the active revision is still
-    /// `expected`, unless `digest` expects an older state version than the installed state has.
+    /// `expected`, its roles bound as `bindings` says, written as a publish writes them, unless
+    /// `digest` expects an older state version than the installed state has.
     pub fn rollback(
         &self,
         name: &str,
         digest: &str,
         expected: &str,
+        bindings: &[AppBinding],
     ) -> Result<Published, InvokeError> {
         let installation = self.installation(name)?;
         let published = self.store.rollback(name, digest, expected, |revision| {
-            self.admit_state_version(name, revision)
+            self.admit_state_version(name, revision)?;
+            self.bind_all(installation.id, revision, bindings)
         })?;
         let revision = self.store.revision(name, Some(digest))?;
         self.database()
             .raise_app_state_version(installation.id, revision.state_version.into())?;
         Ok(published)
+    }
+
+    /// Replaces every binding of the app with `bindings`, each for `revision`.
+    fn bind_all(
+        &self,
+        app: AppId,
+        revision: &Revision,
+        bindings: &[AppBinding],
+    ) -> Result<(), InvokeError> {
+        let tagged: Vec<AppBinding> = bindings
+            .iter()
+            .map(|binding| AppBinding {
+                revision: revision.digest.clone(),
+                ..binding.clone()
+            })
+            .collect();
+        Ok(self.database().set_app_bindings(app, &tagged)?)
+    }
+
+    /// The installed app's roles and the connections they are bound to.
+    pub fn bindings(&self, name: &str) -> Result<Vec<AppBinding>, InvokeError> {
+        let database = self.database();
+        match database.app_installation(name)? {
+            Some(installation) => Ok(database.app_bindings(installation.id)?),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    /// Binds one role of the installed app, in place of its binding, if the app is still active
+    /// at `binding.revision`, the revision the binding was made for and the prompt showed.
+    pub fn bind(&self, name: &str, binding: &AppBinding) -> Result<(), InvokeError> {
+        let installation = self.installation(name)?;
+        let active = self
+            .store
+            .active(name)?
+            .ok_or_else(|| StoreError::NotPublished(name.to_owned()))?;
+        if active.digest != binding.revision {
+            return Err(InvokeError::RevisionChanged {
+                name: name.to_owned(),
+                expected: binding.revision.clone(),
+                active: active.digest,
+            });
+        }
+        Ok(self.database().bind_app_role(installation.id, binding)?)
     }
 
     /// Calls `tool` of the installed app `name` on its active revision, which must still be
@@ -280,6 +332,7 @@ impl Apps {
             principal_id: caller.id,
             input_digest: Some(&input_digest),
         })?;
+        let bindings = self.bindings_for(&revision, program.meta(), installation.id)?;
         let execution = execute(Call {
             program: &program,
             tool: spec,
@@ -287,13 +340,39 @@ impl Apps {
             committed: self.stored(installation.id),
             host,
             limits: &self.limits,
+            bindings: &bindings,
         });
         self.finish(run, revision.digest, state_version, execution)
     }
 
+    /// The bindings a call on `revision` may use. A binding made for another revision, as a
+    /// publish interrupted between writing the bindings and switching the revision leaves, counts
+    /// only for a role `meta` declares with the binding's service and exactly the writes it
+    /// grants; any other role counts as unbound, so its calls are refused.
+    fn bindings_for(
+        &self,
+        revision: &Revision,
+        meta: &AppMeta,
+        app: AppId,
+    ) -> Result<Vec<AppBinding>, InvokeError> {
+        let mut bindings = self.database().app_bindings(app)?;
+        bindings.retain(|binding| {
+            binding.revision == revision.digest
+                || meta.uses.role(&binding.role).is_some_and(|declared| {
+                    declared.service == binding.service
+                        && declared
+                            .write
+                            .iter()
+                            .map(|method| method.as_str())
+                            .eq(binding.methods.iter().map(String::as_str))
+                })
+        });
+        Ok(bindings)
+    }
+
     /// Calls a read-only `tool` of `bundle` against the state `state` names. Nothing is
-    /// recorded, and the draft never receives a secret: unpublished code was never approved to
-    /// send one. Blocks.
+    /// recorded, and the draft never receives a secret or reaches a connection: unpublished code
+    /// was never approved to use either. Blocks.
     pub fn try_draft(
         &self,
         bundle: &Bundle,
@@ -323,6 +402,7 @@ impl Apps {
             committed,
             host: &WithoutSecrets(host),
             limits: &self.limits,
+            bindings: &stand_ins(&program.meta().uses.connections),
         });
         Ok(Trial {
             result: execution.end,

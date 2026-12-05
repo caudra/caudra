@@ -64,11 +64,11 @@
   });
 
   // A failed request settles after the tool's frames are gone, so it reports where it was made.
-  const http = (request) =>
+  const outbound = (name, ...args) =>
     deferred(() => {
       const stack = new NativeError().stack;
-      host("http", request);
-      return call("http", "[]").then(undefined, (error) => {
+      host(name, ...args);
+      return call(name, "[]").then(undefined, (error) => {
         let reason;
         try {
           reason = parse(error.message);
@@ -81,16 +81,30 @@
       });
     });
 
+  const http = (request) => outbound("http", request);
+
+  const connection = (role) =>
+    freeze({
+      request: (method, path, options) => outbound("connection", role, "request", { ...options, method, path }),
+      issue: (key, options) => outbound("connection", role, "issue", { key, repo: options?.repo ?? null }),
+      search: (query, options) =>
+        outbound("connection", role, "search", {
+          query: query ?? "",
+          cursor: options?.cursor ?? null,
+          repo: options?.repo ?? null,
+        }),
+    });
+
   const shown = (part) => (part !== null && typeof part === "object" ? stringify(part) : String(part));
   const log = (...parts) => {
     host("log", parts.map(shown).join(" "));
   };
   const now = () => host("now");
 
-  const ctx = freeze({ state, http, log, now });
-
   Object.defineProperty(g, "__app_run", {
     value: async (tool) => {
+      const connections = freeze(Object.fromEntries(host("roles").map((role) => [role, connection(role)])));
+      const ctx = freeze({ state, http, connections, log, now });
       const result = await tool(host("input"), ctx);
       return result === undefined ? null : result;
     },

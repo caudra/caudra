@@ -10,7 +10,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use url::Url;
 
-use crate::engine::{Effect, ErrorKind};
+use crate::engine::{Effect, ErrorKind, ToolError};
 use crate::host::{
     AppHost, FailureKind, HostFailure, HttpAnswer, MAX_HTTP_TIMEOUT, MAX_REQUEST_BODY_BYTES,
     MAX_RESPONSE_BYTES, Method, OutboundRequest, Redactor,
@@ -90,6 +90,8 @@ pub(crate) enum Refusal {
 pub(crate) struct Performed {
     pub(crate) effect: Effect,
     pub(crate) settlement: Result<String, String>,
+    /// Ends the call instead of settling it.
+    pub(crate) halt: Option<ToolError>,
 }
 
 const fn default_method() -> Method {
@@ -183,7 +185,7 @@ pub(crate) fn check(request: Value, uses: &Uses, read_only: bool) -> Result<Pend
     })
 }
 
-fn query_value(value: &Value) -> Result<String, Refusal> {
+pub(crate) fn query_value(value: &Value) -> Result<String, Refusal> {
     match value {
         Value::String(text) => Ok(text.clone()),
         Value::Number(number) => Ok(number.to_string()),
@@ -192,7 +194,7 @@ fn query_value(value: &Value) -> Result<String, Refusal> {
     }
 }
 
-fn timeout(seconds: Option<f64>) -> Result<Duration, Refusal> {
+pub(crate) fn timeout(seconds: Option<f64>) -> Result<Duration, Refusal> {
     let Some(seconds) = seconds else {
         return Ok(MAX_HTTP_TIMEOUT);
     };
@@ -205,7 +207,7 @@ fn timeout(seconds: Option<f64>) -> Result<Duration, Refusal> {
 }
 
 /// Header names are tokens set once in any case, and literal values are visible ASCII.
-fn check_headers(
+pub(crate) fn check_headers(
     headers: &BTreeMap<String, String>,
     secret_headers: &[(String, String, &'static str)],
 ) -> Result<(), Refusal> {
@@ -249,13 +251,7 @@ pub(crate) fn perform(
         body,
         timeout,
     } = pending;
-    let mut effect = Effect::Http {
-        method,
-        origin,
-        path: url.path().to_owned(),
-        status: None,
-        error: None,
-    };
+    let path = url.path().to_owned();
     let mut answered = Ok(());
     for (header, name, prefix) in secret_headers {
         match host.secret(&name) {
@@ -286,26 +282,37 @@ pub(crate) fn perform(
             max_response_bytes: MAX_RESPONSE_BYTES + redactor.longest(),
         })
     });
-    let settlement = match answer {
-        Ok(answer) => {
-            set_status(&mut effect, Some(answer.status), None);
-            Ok(response_json(answer, redactor).to_string())
-        }
-        Err(failure) => {
-            set_status(&mut effect, None, Some(failure.kind));
-            Err(
-                json!({ "kind": failure.kind, "message": redactor.text(&failure.message) })
-                    .to_string(),
-            )
-        }
+    let (status, error) = match &answer {
+        Ok(answer) => (Some(answer.status), None),
+        Err(failure) => (None, Some(failure.kind)),
     };
-    Performed { effect, settlement }
+    Performed {
+        effect: Effect::Http {
+            method,
+            origin,
+            path,
+            status,
+            error,
+        },
+        settlement: settle(answer, redactor),
+        halt: None,
+    }
 }
 
-fn set_status(effect: &mut Effect, answered: Option<u16>, failed: Option<FailureKind>) {
-    let Effect::Http { status, error, .. } = effect;
-    *status = answered;
-    *error = failed;
+/// The guest's settlement of a request that answered or failed, every secret hidden.
+pub(crate) fn settle(
+    answer: Result<HttpAnswer, HostFailure>,
+    redactor: &Redactor,
+) -> Result<String, String> {
+    match answer {
+        Ok(answer) => Ok(response_json(answer, redactor).to_string()),
+        Err(failure) => Err(failed(&failure, redactor)),
+    }
+}
+
+/// A failure as the guest's promise rejects with it, its message hidden.
+pub(crate) fn failed(failure: &HostFailure, redactor: &Redactor) -> String {
+    json!({ "kind": failure.kind, "message": redactor.text(&failure.message) }).to_string()
 }
 
 /// `{status, headers, text, json?}`, every representation hidden after it is decoded: a JSON body

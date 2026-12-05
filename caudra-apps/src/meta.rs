@@ -2,10 +2,12 @@
 //! `app.ts`. The header holds literals only; each tool in `meta.tools` must be an exported
 //! function of the same name, and every exported function must be a tool.
 
+use std::collections::HashSet;
 use std::net::IpAddr;
 use std::ops::Range;
 use std::time::{Duration, Instant};
 
+use caudra_integrations::registry;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -13,13 +15,15 @@ use url::{Host, Url};
 use workcell_js_runtime::{HeaderError, ScalarKind, parse_header};
 use workcell_syntax_runtime::{Grammar, Node, ParseOptions, SyntaxRuntime};
 
+use crate::host::Method;
+
 pub const META_VARIABLE: &str = "meta";
 pub const MAX_SOURCE_BYTES: usize = 256 * 1024;
 pub const MAX_NAME_BYTES: usize = 32;
 pub const MAX_TOOL_NAME_BYTES: usize = 64;
 pub const MAX_DESCRIPTION_BYTES: usize = 1024;
 pub const MAX_TOOLS: usize = 32;
-/// The most entries `meta.uses.http` or `meta.uses.secrets` holds.
+/// The most entries `meta.uses.http`, `meta.uses.secrets` or `meta.uses.connections` holds.
 pub const MAX_ENTRIES: usize = 16;
 pub const MAX_SECRET_BYTES: usize = 128;
 /// Names the engine defines beside the app's own, which no tool may take.
@@ -54,6 +58,8 @@ const FIELD_HTTP: &str = "http";
 const FIELD_SECRETS: &str = "secrets";
 const FIELD_CONNECTIONS: &str = "connections";
 const FIELD_APPS: &str = "apps";
+const FIELD_SERVICE: &str = "service";
+const FIELD_WRITE: &str = "write";
 const FIELD_STATE_VERSION: &str = "state_version";
 
 pub const INVALID_NAME: &str =
@@ -72,6 +78,13 @@ pub const INVALID_SECRET: &str = "must be an upper-case name such as API_TOKEN";
 pub const TOO_MANY_ENTRIES: &str = "holds more than 16 entries";
 pub const DUPLICATE_ENTRY: &str = "repeats an earlier entry";
 pub const NOT_SUPPORTED_YET: &str = "is not supported yet and must be empty";
+pub const INVALID_ROLE: &str =
+    "must be a lowercase identifier: a letter, then letters, digits or `_`, at most 32 bytes";
+pub const ROLE_SHAPE: &str =
+    "must be a service name such as \"jira\", or { service: \"jira\", write: [\"POST\"] }";
+pub const UNKNOWN_SERVICE: &str = "is not a service Caudra connects to; one of";
+pub const SAFE_WRITE: &str =
+    "lists GET or HEAD, which every role may send: list only POST, PUT, PATCH or DELETE";
 pub const STATE_VERSION_RANGE: &str = "must be a non-negative integer that fits 32 bits";
 
 /// JavaScript's reserved words, and the globals no binding may shadow.
@@ -159,6 +172,25 @@ pub struct Uses {
     pub http: Vec<String>,
     /// Secret names `ctx.http` may send in a header.
     pub secrets: Vec<String>,
+    /// Connections the tools reach through `ctx.connections`, by role.
+    pub connections: Vec<Role>,
+}
+
+/// A connection an app asks for: the name its tools use, the service, and the methods
+/// besides GET and HEAD it may send once the user grants them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Role {
+    pub name: String,
+    /// An integration id, such as `jira` or `github`.
+    pub service: String,
+    /// In declared order, without GET and HEAD.
+    pub write: Vec<Method>,
+}
+
+impl Uses {
+    pub fn role(&self, name: &str) -> Option<&Role> {
+        self.connections.iter().find(|role| role.name == name)
+    }
 }
 
 /// `app.ts` read statically: its header and the source that runs, with every `export` keyword
@@ -227,6 +259,14 @@ struct RawTool {
     read_only: bool,
     #[serde(default)]
     destructive: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawRole {
+    service: String,
+    #[serde(default)]
+    write: Vec<Method>,
 }
 
 #[derive(Deserialize)]
@@ -412,9 +452,6 @@ fn parse_tool(path: &str, name: String, value: Value) -> Result<ToolSpec, MetaEr
 
 fn parse_uses(path: &str, value: Value) -> Result<Uses, MetaError> {
     let raw: RawUses = section(path, value)?;
-    if !raw.connections.is_empty() {
-        return Err(invalid(&field(path, FIELD_CONNECTIONS), NOT_SUPPORTED_YET));
-    }
     if !raw.apps.is_empty() {
         return Err(invalid(&field(path, FIELD_APPS), NOT_SUPPORTED_YET));
     }
@@ -427,7 +464,54 @@ fn parse_uses(path: &str, value: Value) -> Result<Uses, MetaError> {
                 Err(invalid(path, INVALID_SECRET))
             }
         })?,
+        connections: roles(&field(path, FIELD_CONNECTIONS), raw.connections)?,
     })
+}
+
+/// Each role of `meta.uses.connections`, as a service name or `{ service, write }`.
+fn roles(path: &str, given: Map<String, Value>) -> Result<Vec<Role>, MetaError> {
+    if given.len() > MAX_ENTRIES {
+        return Err(invalid(path, TOO_MANY_ENTRIES));
+    }
+    given
+        .into_iter()
+        .map(|(name, value)| {
+            let path = field(path, &name);
+            if !is_app_name(&name) || is_reserved(&name) {
+                return Err(invalid(&path, INVALID_ROLE));
+            }
+            let raw = match value {
+                Value::String(service) => RawRole {
+                    service,
+                    write: Vec::new(),
+                },
+                Value::Object(_) => section(&path, value)?,
+                _ => return Err(invalid(&path, ROLE_SHAPE)),
+            };
+            if registry::integration(&raw.service).is_none() {
+                let known: Vec<&str> = registry::integrations()
+                    .iter()
+                    .map(|integration| integration.descriptor().id)
+                    .collect();
+                return Err(invalid(
+                    &field(&path, FIELD_SERVICE),
+                    format!("{UNKNOWN_SERVICE} {}", known.join(", ")),
+                ));
+            }
+            let write_path = field(&path, FIELD_WRITE);
+            if raw.write.iter().any(|method| method.is_safe()) {
+                return Err(invalid(&write_path, SAFE_WRITE));
+            }
+            if raw.write.iter().collect::<HashSet<_>>().len() != raw.write.len() {
+                return Err(invalid(&write_path, DUPLICATE_ENTRY));
+            }
+            Ok(Role {
+                name,
+                service: raw.service,
+                write: raw.write,
+            })
+        })
+        .collect()
 }
 
 /// Compiles `schema` offline, so a `$ref` never reaches the network.
@@ -629,13 +713,51 @@ mod tests {
     #[test_case(", uses: { http: [\"https://api.example.com/v1\"] }", "meta.uses.http[0]", INVALID_ORIGIN ; "origin_with_path")]
     #[test_case(", uses: { http: [\"https://a.example\", \"https://A.example/\"] }", "meta.uses.http[1]", DUPLICATE_ENTRY ; "duplicate_origin")]
     #[test_case(", uses: { secrets: [\"api_token\"] }", "meta.uses.secrets[0]", INVALID_SECRET ; "lower_case_secret")]
-    #[test_case(", uses: { connections: { tracker: \"jira\" } }", "meta.uses.connections", NOT_SUPPORTED_YET ; "connections")]
+    #[test_case(", uses: { connections: { Tracker: \"jira\" } }", "meta.uses.connections.Tracker", INVALID_ROLE ; "upper_case_role")]
+    #[test_case(", uses: { connections: { tracker: 1 } }", "meta.uses.connections.tracker", ROLE_SHAPE ; "role_not_a_service")]
+    #[test_case(", uses: { connections: { tracker: { service: \"jira\", write: [\"GET\"] } } }", "meta.uses.connections.tracker.write", SAFE_WRITE ; "safe_write")]
+    #[test_case(", uses: { connections: { tracker: { service: \"jira\", write: [\"POST\", \"POST\"] } } }", "meta.uses.connections.tracker.write", DUPLICATE_ENTRY ; "duplicate_write")]
     #[test_case(", uses: { apps: [\"other\"] }", "meta.uses.apps", NOT_SUPPORTED_YET ; "apps")]
     #[test_case(", state_version: -1", "meta.state_version", STATE_VERSION_RANGE ; "negative_state_version")]
     fn invalid_uses_name_their_path(extra: &str, path: &str, expected: &str) {
         let (found_path, found_reason) = reason(&with_tool(extra));
         assert_eq!(found_path, path);
         assert_eq!(found_reason, expected);
+    }
+
+    #[test]
+    fn a_role_names_its_service_alone_or_with_the_writes_it_may_send() {
+        let parsed = parse_app(&with_tool(
+            ", uses: { connections: { tracker: \"jira\", code: { service: \"github\", write: [\"POST\", \"PATCH\"] } } }",
+        ))
+        .unwrap();
+        assert_eq!(
+            parsed.meta.uses.connections,
+            [
+                Role {
+                    name: "tracker".to_owned(),
+                    service: "jira".to_owned(),
+                    write: Vec::new(),
+                },
+                Role {
+                    name: "code".to_owned(),
+                    service: "github".to_owned(),
+                    write: vec![Method::Post, Method::Patch],
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn an_unknown_service_lists_the_known_ones() {
+        let (path, reason) = reason(&with_tool(
+            ", uses: { connections: { tracker: \"jiraa\" } }",
+        ));
+        assert_eq!(path, "meta.uses.connections.tracker.service");
+        assert!(
+            reason.starts_with(UNKNOWN_SERVICE) && reason.contains("jira"),
+            "{reason}"
+        );
     }
 
     #[test]
