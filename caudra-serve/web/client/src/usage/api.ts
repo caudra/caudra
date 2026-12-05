@@ -6,7 +6,6 @@ import type { Fetch, TokenStorage } from "@/store/shell"
 
 const USAGE_PATH = "/manage/usage"
 const SESSIONS_SEGMENT = "/sessions"
-export const USAGE_READ_OPERATION = "usage.read"
 export const STEPS = ["hour", "day", "week", "month"] as const
 /** What the ledger splits spend by, as `split` names it. `token_type` splits tokens alone. */
 export const SPLITS = ["provider", "credential", "model", "project", "purpose", "token_type"] as const

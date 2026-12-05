@@ -4,7 +4,6 @@ import { UsageView } from "#web/usage/usage-view"
 import { nodeIdSchema } from "@/lib/node"
 import { USAGE, USAGE_DETAIL } from "@/usage/text"
 
-/** Usage across this server and every node it manages. */
 export function UsagePage() {
   return (
     <>
@@ -14,7 +13,6 @@ export function UsagePage() {
   )
 }
 
-/** One machine's usage, under its node pages. */
 export function NodeUsagePage() {
   const parsed = nodeIdSchema.safeParse(useNodeParam())
   return parsed.success ? <UsageView key={parsed.data} only={parsed.data} /> : null

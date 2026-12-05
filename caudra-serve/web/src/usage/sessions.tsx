@@ -13,6 +13,7 @@ import { useUsageSession } from "@/headless/use-usage"
 import type { NodeId } from "@/lib/node"
 import { useApp } from "@/store"
 import type { SessionSlice } from "@/usage/api"
+import { MS_PER_SECOND } from "@/usage/calendar"
 import { sliceTokens, type FleetSession } from "@/usage/fleet"
 import { cacheHitRate, formatCost, formatCount, formatShare } from "@/usage/format"
 import {
@@ -31,7 +32,10 @@ import {
   OPEN_SESSION,
   PROJECT,
   SESSION,
+  SESSION_BILLED,
+  SESSION_COVERED,
   SESSION_DETAIL,
+  SESSION_TOKENS,
   SESSIONS_PROJECT_ONLY,
   TOKENS,
   TOP_SESSIONS,
@@ -39,9 +43,7 @@ import {
   UNTITLED,
 } from "@/usage/text"
 
-const MS_PER_SECOND = 1000
-
-const priced = (cost: number | null) => (cost === null ? NO_PRICE : formatCost(cost))
+const shownCost = (cost: number | null) => (cost === null ? NO_PRICE : formatCost(cost))
 const lastActive = (seconds: number) => formatTime(seconds * MS_PER_SECOND)
 
 /** The costliest sessions active in the range. A row opens its sheet. */
@@ -61,9 +63,9 @@ export function TopSessions({ sessions, aggregate, narrowed, onOpen }: { session
               <Th numeric={false}>{SESSION}</Th>
               {aggregate && <Th numeric={false}>{NODE}</Th>}
               <Th numeric={false}>{MODEL}</Th>
-              <Th>{BILLED}</Th>
-              <Th>{COVERED_SHORT}</Th>
-              <Th>{TOKENS}</Th>
+              <Th>{SESSION_BILLED}</Th>
+              <Th>{SESSION_COVERED}</Th>
+              <Th>{SESSION_TOKENS}</Th>
               <Th>{LAST_ACTIVE}</Th>
             </StackHead>
             <StackBody>
@@ -77,9 +79,9 @@ export function TopSessions({ sessions, aggregate, narrowed, onOpen }: { session
                   </Td>
                   {aggregate && <Td label={NODE} className="text-left">{session.nodeLabel}</Td>}
                   <Td label={MODEL} className="max-w-48 truncate text-left">{session.model}</Td>
-                  <Td label={BILLED}>{priced(session.cost)}</Td>
-                  <Td label={COVERED_SHORT}>{priced(session.subscription_cost)}</Td>
-                  <Td label={TOKENS}>{formatCount(sliceTokens(session))}</Td>
+                  <Td label={SESSION_BILLED}>{shownCost(session.cost)}</Td>
+                  <Td label={SESSION_COVERED}>{shownCost(session.subscription_cost)}</Td>
+                  <Td label={SESSION_TOKENS}>{formatCount(sliceTokens(session))}</Td>
                   <Td label={LAST_ACTIVE}>{lastActive(session.updated_at)}</Td>
                 </StackRow>
               ))}
@@ -108,8 +110,8 @@ function SliceTable({ title, slices }: { title: string; slices: readonly Session
           {slices.map((slice) => (
             <StackRow key={slice.label}>
               <Td lead label={NAME} className="break-all">{slice.label}</Td>
-              <Td label={BILLED}>{priced(slice.cost)}</Td>
-              <Td label={COVERED_SHORT}>{priced(slice.subscription_cost)}</Td>
+              <Td label={BILLED}>{shownCost(slice.cost)}</Td>
+              <Td label={COVERED_SHORT}>{shownCost(slice.subscription_cost)}</Td>
               <Td label={TOKENS}>{formatCount(sliceTokens(slice))}</Td>
               <Td label={CACHE_HIT}>{formatShare(cacheHitRate(slice))}</Td>
             </StackRow>
@@ -129,7 +131,7 @@ function Fact({ label, children }: { label: string; children: ReactNode }) {
   )
 }
 
-/** One session's usage, as the terminal's Session scope shows it, and a way to open it when the workspace lists it. */
+/** The spend one session recorded, and a way to open it when the workspace lists it. */
 export function SessionSheet({ node, id, nodeLabel, onClose }: { node: NodeId; id: string; nodeLabel: string | null; onClose: () => void }) {
   const view = useUsageSession(node, id)
   const listed = useApp((state) => state.known[id] !== undefined)
@@ -152,8 +154,8 @@ export function SessionSheet({ node, id, nodeLabel, onClose }: { node: NodeId; i
                 {nodeLabel !== null && <Fact label={NODE}>{nodeLabel}</Fact>}
                 {detail.model && <Fact label={MODEL}>{detail.model}</Fact>}
                 <Fact label={LAST_ACTIVE}>{lastActive(detail.updated_at)}</Fact>
-                <Fact label={BILLED}>{priced(detail.totals.cost)}</Fact>
-                <Fact label={COVERED_SHORT}>{priced(detail.totals.subscription_cost)}</Fact>
+                <Fact label={BILLED}>{shownCost(detail.totals.cost)}</Fact>
+                <Fact label={COVERED_SHORT}>{shownCost(detail.totals.subscription_cost)}</Fact>
                 <Fact label={TOKENS}>{formatCount(sliceTokens(detail.totals))}</Fact>
                 <Fact label={CACHE_HIT}>{formatShare(cacheHitRate(detail.totals))}</Fact>
               </dl>

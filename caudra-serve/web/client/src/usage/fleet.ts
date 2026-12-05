@@ -6,7 +6,7 @@ import { errorMessage } from "@/lib/error-message"
 import type { NodeId } from "@/lib/node"
 import { DIMENSIONS, type Dimension, type Part, type SessionRow, type Slice, type Step, type Totals, type UsageClient, type UsageParams, type UsageReport, type Warming } from "@/usage/api"
 import { stepStarts } from "@/usage/calendar"
-import type { ChartSplit, Measure, Payer } from "@/usage/query"
+import type { BreakdownKey, ChartSplit, Measure, Payer } from "@/usage/query"
 
 const NOT_FOUND = 404
 /** How many sessions the page lists, and asks each node for. */
@@ -21,13 +21,11 @@ const KEY_SEPARATOR = "\n"
 export const USAGE_OFFLINE = "Offline. Its usage shows once it links again."
 export const OLDER_NODE = "This node runs an older Caudra that cannot report usage. Update Caudra on it."
 export const USAGE_UNREADABLE = "The node returned unreadable usage data."
+export const UNKNOWN_ZONE = "This node does not know your time zone, so its usage stays out of these numbers."
+export const nodesUnlisted = (message: string) => `Could not list the linked nodes, so some may be missing: ${message}`
 export const SESSION_GONE = "This session no longer exists on its node."
 export const usageFailed = (message: string) => `Could not load usage: ${message}`
 const UNKNOWN_SESSION_KIND = "unknown_session"
-
-/** The breakdowns the page shows: the ledger's, and across nodes one by node. */
-export const BREAKDOWNS = [...DIMENSIONS, "node"] as const
-export type BreakdownKey = (typeof BREAKDOWNS)[number]
 
 /** One machine's ledger as one load read it. */
 export interface NodeUsage {
@@ -97,6 +95,8 @@ export interface FleetUsage {
   warming: Warming[]
   sessions: FleetSession[]
   coverage: Coverage[]
+  /** Why the server could not list its nodes, which may leave some out of `coverage`. */
+  unlisted: string | null
 }
 
 /** What a failed read of a machine's usage tells the user. */
@@ -125,6 +125,7 @@ export async function readUsage(client: UsageClient, sources: readonly Credentia
         client.report(node, params, signal),
         client.sessions(node, { from: params.from, to: params.to, project, limit: SESSIONS_LIMIT }, signal),
       ])
+      if (report.tz.toLowerCase() !== params.tz.toLowerCase()) return { node, label, problem: { text: UNKNOWN_ZONE, failed: false } }
       return { node, label, report, sessions: listed.sessions }
     } catch (cause) {
       if (signal?.aborted) throw cause
@@ -149,11 +150,11 @@ function add<T extends object>(into: T, from: object): T {
 }
 
 export const sliceTokens = (slice: Pick<Slice, "input" | "output" | "cache_creation" | "cache_read">) => slice.input + slice.output + slice.cache_creation + slice.cache_read
-const priced = (slice: Pick<Slice, "cost" | "subscription_cost">) => slice.cost + slice.subscription_cost
+const pricedSpend = (slice: Pick<Slice, "cost" | "subscription_cost">) => slice.cost + slice.subscription_cost
 
 /** Ranked as the ledger ranks: priced spend, then tokens, then label. */
 function byRank(left: UsageRow, right: UsageRow): number {
-  return priced(right) - priced(left) || sliceTokens(right) - sliceTokens(left) || left.label.localeCompare(right.label)
+  return pricedSpend(right) - pricedSpend(left) || sliceTokens(right) - sliceTokens(left) || left.label.localeCompare(right.label)
 }
 
 const scoped = (node: NodeId, key: string) => `${node}${KEY_SEPARATOR}${key}`
@@ -252,7 +253,7 @@ function mergeSessions(read: readonly NodeUsage[]): FleetSession[] {
 
 /** Every machine a load counted as one: totals summed, rows of the same label summed, each project kept to its
  * machine, a breakdown by node, and the series on one list of buckets. */
-export function mergeUsage(read: readonly NodeUsage[], coverage: Coverage[], params: Pick<UsageParams, "from" | "to" | "step" | "tz">, split: ChartSplit): FleetUsage {
+export function mergeUsage(read: readonly NodeUsage[], coverage: Coverage[], params: Pick<UsageParams, "from" | "to" | "step" | "tz">, split: ChartSplit, unlisted: string | null = null): FleetUsage {
   const totals = read.reduce((sum, { report }) => add(sum, report.totals), emptyTotals())
   const previous = read.length === 0 || read.some(({ report }) => report.previous === null) ? null : read.reduce((sum, { report }) => add(sum, report.previous!), emptyTotals())
   const sinces = read.flatMap(({ report }) => (report.since === null ? [] : [report.since]))
@@ -270,6 +271,7 @@ export function mergeUsage(read: readonly NodeUsage[], coverage: Coverage[], par
     warming: mergeWarming(read),
     sessions: mergeSessions(read),
     coverage,
+    unlisted,
   }
 }
 
@@ -285,6 +287,16 @@ export function rowValue(measure: Measure, payer: Payer): (row: Omit<Slice, "lab
   if (measure === "tokens") return sliceTokens
   if (measure === "turns") return (row) => row.turns
   return payer === "billed" ? (row) => row.cost : (row) => row.subscription_cost
+}
+
+/** Why a chart of `measure` paid by `payer` has nothing to draw: no turn at all, no turn with a price, or priced
+ * turns another payer paid for. */
+export type EmptyChart = "nothing" | "unpriced" | "unbilled" | "uncovered"
+
+export function emptyChart(totals: Totals, measure: Measure, payer: Payer): EmptyChart {
+  if (measure !== "cost" || totals.priced_turns + totals.unpriced_turns === 0) return "nothing"
+  if (totals.priced_turns === 0) return "unpriced"
+  return payer === "billed" ? "unbilled" : "uncovered"
 }
 
 /** One bucket as the chart draws it: each shown key's value, and the rest folded into `other`. */

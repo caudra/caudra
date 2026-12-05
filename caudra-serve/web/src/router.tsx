@@ -142,18 +142,17 @@ function sessionAt(router: AppRouter, pathname: string): string | null {
   return match ? currentSessionId((match.params as { sessionId: string }).sessionId) : null
 }
 
+function showSession(router: AppRouter, storage: TokenStorage, sessionId: string, replace: boolean) {
+  void router.navigate({ to: "/sessions/$sessionId", params: { sessionId }, search: { panel: readLayout(storage, sessionId).panel }, replace })
+}
+
 export function routerSessionRoute(router: AppRouter, storage: TokenStorage): SessionRoute {
   return {
     read: () => routedSession(router),
     write: (sessionId, takesOver = false) => {
       const routed = routedSession(router)
       if (routed === sessionId) return
-      void router.navigate({
-        to: "/sessions/$sessionId",
-        params: { sessionId },
-        search: { panel: readLayout(storage, sessionId).panel },
-        replace: takesOver && routed === null && !onFleetPage(router, router.latestLocation.pathname),
-      })
+      showSession(router, storage, sessionId, takesOver && routed === null && !onFleetPage(router, router.latestLocation.pathname))
     },
   }
 }
@@ -217,10 +216,14 @@ export function syncSessionRoute(router: AppRouter, store: AppStore) {
   })
 }
 
-/** Opens a session's chat, in the panel it last showed. */
+/** Opens a session's chat, in the panel it last showed, leaving a fleet page even for the session the workspace
+ * behind it shows. */
 export function useOpenSession(): (sessionId: string) => void {
   const router = useRouter()
-  return (sessionId) => routerSessionRoute(router, localStorage).write(sessionId)
+  return (sessionId) => {
+    if (onFleetPage(router, router.latestLocation.pathname)) showSession(router, localStorage, sessionId, false)
+    else routerSessionRoute(router, localStorage).write(sessionId)
+  }
 }
 
 /** Shows the home route in the panel the workspace shows, leaving any open session. */

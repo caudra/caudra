@@ -7,6 +7,7 @@ import { nodeIdSchema, SELF_NODE, type NodeId } from "@/lib/node"
 import type { UsageClient, UsageParams, UsageReport } from "@/usage/api"
 import { part, report, slice, TOTALS } from "@/usage/fixture"
 import {
+  emptyChart,
   foldSeries,
   mergeSeries,
   mergeUsage,
@@ -15,6 +16,7 @@ import {
   readUsage,
   SESSION_GONE,
   sessionProblem,
+  UNKNOWN_ZONE,
   USAGE_OFFLINE,
   USAGE_UNREADABLE,
   type NodeUsage,
@@ -33,6 +35,8 @@ const PARAMS: UsageParams = { from: MONDAY, to: MONDAY + 3 * DAY, tz: "UTC", ste
 
 const usage = (node: NodeId, label: string, answer: UsageReport): NodeUsage => ({ node, label, report: answer, sessions: [] })
 const source = (node: NodeId, label: string, skipped: string | null = null): CredentialsSource => ({ node, label, skipped })
+
+const BERLIN = "Europe/Berlin"
 
 function client(answers: Record<string, () => Promise<UsageReport>>) {
   const asked: string[] = []
@@ -160,4 +164,26 @@ test.each([
 test("a session the node no longer holds says so, not that the node is too old", () => {
   expect(sessionProblem(new Refused("no such session", NOT_FOUND, { error: "x", kind: "unknown_session" }))).toBe(SESSION_GONE)
   expect(sessionProblem(new Refused("Not Found", NOT_FOUND))).toBe(OLDER_NODE)
+})
+
+test("a node that answers in another time zone than asked stays out of the numbers, and coverage says why", async () => {
+  const { usageClient } = client({
+    [SELF_NODE]: async () => report({ tz: BERLIN, totals: { ...TOTALS, cost: 1 } }),
+    [GPU]: async () => report({ tz: "UTC", totals: { ...TOTALS, cost: 5 } }),
+  })
+
+  const { read, coverage } = await readUsage(usageClient, [source(SELF_NODE, HUB), source(GPU, "gpu")], { ...PARAMS, tz: BERLIN })
+
+  expect(read.map((row) => row.node)).toEqual([SELF_NODE])
+  expect(coverage.map((row) => [row.label, row.problem?.text ?? null])).toEqual([[HUB, null], ["gpu", UNKNOWN_ZONE]])
+})
+
+test.each([
+  ["no turn at all", { ...TOTALS }, "cost", "billed", "nothing"],
+  ["turns without a price", { ...TOTALS, unpriced_turns: 2, input: 10 }, "cost", "billed", "unpriced"],
+  ["priced turns a subscription covered", { ...TOTALS, priced_turns: 1, subscription_cost: 3 }, "cost", "billed", "unbilled"],
+  ["priced turns that were billed", { ...TOTALS, priced_turns: 1, cost: 3 }, "cost", "covered", "uncovered"],
+  ["tokens of no turn", { ...TOTALS }, "tokens", "billed", "nothing"],
+] as const)("an empty chart of %s says so", (_, totals, measure, payer, reason) => {
+  expect(emptyChart(totals, measure, payer)).toBe(reason)
 })

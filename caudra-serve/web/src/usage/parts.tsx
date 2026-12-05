@@ -1,23 +1,24 @@
 import type { ComponentProps, ReactNode } from "react"
 import { cn } from "cn"
 
-import type { SeriesKey } from "@/usage/fleet"
+import { CHART_KEYS, type SeriesKey } from "@/usage/fleet"
 import { formatCost, formatCount } from "@/usage/format"
 import type { ChartSplit, Measure } from "@/usage/query"
-import { OTHER, TOKEN_TYPE_LABELS } from "@/usage/text"
+import { onNode, OTHER, TOKEN_TYPE_LABELS, UNKNOWN_CREDENTIAL } from "@/usage/text"
 
-/** How many categorical colours the palette holds before Other's neutral. */
-const HUES = 7
-
-/** A series or a share's colour by its rank, from the colour-blind safe palette in index.css. */
-export const seriesColor = (index: number) => `var(--usage-${(index % HUES) + 1})`
-export const OTHER_COLOR = "var(--usage-8)"
+/** A series or a share's colour by its rank, from the colour-blind safe palette in index.css: one hue per key a chart
+ * shows, then Other's neutral. */
+export const seriesColor = (index: number) => `var(--usage-${(index % CHART_KEYS) + 1})`
+export const OTHER_COLOR = `var(--usage-${CHART_KEYS + 1})`
 
 export const formatMeasure = (measure: Measure) => (measure === "cost" ? formatCost : formatCount)
 
-/** A series key as a legend or a table names it: a token type in words, the rest as the ledger names them. */
-export function keyLabel(key: Pick<SeriesKey, "label">, split: ChartSplit): string {
-  return split === "token_type" ? (TOKEN_TYPE_LABELS[key.label] ?? key.label) : key.label || OTHER
+/** A series key as a legend or a table names it: a token type in words, usage with no recorded credential as such,
+ * and on the server page a project with its machine, as two machines may share a path. */
+export function keyLabel(key: Pick<SeriesKey, "label" | "nodeLabel">, split: ChartSplit, aggregate: boolean): string {
+  if (split === "token_type") return TOKEN_TYPE_LABELS[key.label] ?? key.label
+  if (key.label === "") return split === "credential" ? UNKNOWN_CREDENTIAL : OTHER
+  return aggregate && split === "project" && key.nodeLabel !== null ? onNode(key.label, key.nodeLabel) : key.label
 }
 
 /** A table that turns into stacked rows on a phone, each cell named by its `data-label`. */
@@ -60,7 +61,6 @@ export function Td({ label, lead = false, className, ...props }: ComponentProps<
   )
 }
 
-/** A swatch of a series' colour. */
 export function Swatch({ color }: { color: string }) {
   return <span aria-hidden className="size-2.5 shrink-0 rounded-[2px]" style={{ background: color }} />
 }

@@ -1,6 +1,7 @@
 import type { Step } from "@/usage/api"
+import { MS_PER_SECOND } from "@/usage/calendar"
+import { weekOf } from "@/usage/text"
 
-const MS_PER_SECOND = 1000
 const WHOLE = 100
 /** Below this a cost shows its cents in more detail, so a few small turns do not read as nothing. */
 const SMALL_COST = 1
@@ -33,14 +34,19 @@ export function cacheHitRate({ input, cache_creation, cache_read }: { input: num
   return prompt === 0 ? null : cache_read / prompt
 }
 
+/** A share from 0 to 1 in percent. */
+export const toPercent = (share: number) => share * WHOLE
+
+export const formatPercent = (percent: number) => `${PERCENT.format(percent)}%`
+
 /** A share from 0 to 1 as a whole percent, a dash for none. */
 export function formatShare(share: number | null): string {
-  return share === null ? "—" : `${PERCENT.format(share * WHOLE)}%`
+  return share === null ? "—" : formatPercent(toPercent(share))
 }
 
 /** How far `current` moved from `previous`, as a signed whole percent. Null when there was nothing before. */
 export function deltaPercent(current: number, previous: number): number | null {
-  return previous === 0 ? null : ((current - previous) / previous) * WHOLE
+  return previous === 0 ? null : toPercent((current - previous) / previous)
 }
 
 export function formatDelta(delta: number): string {
@@ -79,5 +85,5 @@ export function bucketLabel(start: number, step: Step, tz: string): string {
 /** A bucket's start as a tooltip or a table names it, in `tz`. A week names its Monday. */
 export function longBucketLabel(start: number, step: Step, tz: string): string {
   const label = bucketFormat(step, tz, true).format(start * MS_PER_SECOND)
-  return step === "week" ? `Week of ${label}` : label
+  return step === "week" ? weekOf(label) : label
 }

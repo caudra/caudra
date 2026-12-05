@@ -13,7 +13,8 @@ import { createAppStore, StoreContext } from "@/store"
 import { usagePath, usageSessionPath, usageSessionsPath, type SessionDetail, type UsageReport } from "@/usage/api"
 import { part, report, slice, TOTALS } from "@/usage/fixture"
 import { OLDER_NODE, USAGE_OFFLINE } from "@/usage/fleet"
-import { coverageSummary, LOADING_SESSION, removeFilter } from "@/usage/text"
+import { browserZone } from "@/usage/query"
+import { CAPPED, CHART_CAPPED, coverageSummary, LOADING_SESSION, LOADING_USAGE, NO_BILLED_USAGE, NO_PRICED_USAGE, onNode, removeFilter } from "@/usage/text"
 
 const HUB = "home"
 const GPU = nodeIdSchema.parse("g".repeat(43))
@@ -24,6 +25,7 @@ const NODE: LinkedNode = {
 }
 const OFFLINE_NODE: LinkedNode = { ...NODE, id: NAS, label: "nas", online: false }
 const NOT_FOUND = 404
+const SERVER_ERROR = 500
 const DAY = 86_400
 const OPUS = "anthropic/opus"
 const GPT = "openai/gpt"
@@ -31,7 +33,10 @@ const REPO = "/home/me/repo"
 const SESSION_ID = "ses_01"
 const SESSION_TITLE = "Fix the parser"
 
+const today = () => Math.floor(Date.now() / 1000 / DAY) * DAY
+
 const answer = (cost: number, model: string, subscription = 0): UsageReport => report({
+  tz: browserZone(),
   totals: { ...TOTALS, cost, subscription_cost: subscription, input: 100, cache_read: 300, priced_turns: 2 },
   previous: { ...TOTALS, cost: cost / 2 },
   breakdowns: {
@@ -39,7 +44,7 @@ const answer = (cost: number, model: string, subscription = 0): UsageReport => r
     model: { rows: [slice(model, cost, { subscription_cost: subscription })], other: null },
     project: { rows: [slice(REPO, cost)], other: null },
   },
-  series: { step: "day", split: "model", points: [{ start: Math.floor(Date.now() / 1000 / DAY) * DAY, parts: { [model]: part(cost, { subscription_cost: subscription }) }, other: null }] },
+  series: { step: "day", split: "model", points: [{ start: today(), parts: { [model]: part(cost, { subscription_cost: subscription }) }, other: null }] },
 })
 
 const DETAIL: SessionDetail = {
@@ -56,21 +61,23 @@ const mounted: Root[] = []
 afterEach(() => {
   for (const root of mounted.splice(0)) act(() => root.unmount())
   document.body.replaceChildren()
+  Reflect.deleteProperty(document, "hidden")
 })
 
 const settled = () => act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)) })
 
-/** Renders `page` at `path` against a hub that lists `nodes`, answering each node's usage from `reports`, a status
- * for a node that refuses, and noting each usage read. */
-async function mountAt(path: string, page: ReactNode, nodes: LinkedNode[], reports: Partial<Record<NodeId, UsageReport | number>>) {
+/** Renders `page` at `path` against a hub that lists `nodes`, or answers that status, answering each node's usage
+ * from `reports`, a status for a node that refuses, once `held` settles, and noting each usage read. */
+async function mountAt(path: string, page: ReactNode, nodes: LinkedNode[] | number, reports: Partial<Record<NodeId, UsageReport | number>>, held?: Promise<unknown>) {
   const asked: string[] = []
   const store = createAppStore({
     fetch: async (requested) => {
       const url = String(requested)
-      if (url === NODES_PATH) return Response.json(nodes)
+      if (url === NODES_PATH) return typeof nodes === "number" ? new Response("failed", { status: nodes }) : Response.json(nodes)
       for (const [node, answered] of Object.entries(reports) as [NodeId, UsageReport | number][]) {
         if (url.startsWith(`${usagePath(node)}?`)) {
           asked.push(url)
+          await held
           return typeof answered === "number" ? new Response("Not Found", { status: answered }) : Response.json(answered)
         }
         if (url.startsWith(`${usageSessionsPath(node)}?`)) {
@@ -188,4 +195,91 @@ test("the chart's numbers show as a table on request", async () => {
   await act(async () => document.querySelector<HTMLButtonElement>('[data-testid="usage-chart-table-toggle"]')!.click())
 
   expect(text("usage-chart-table")).toContain("$2.00")
+})
+
+const shown = (testId: string) => document.querySelector(`[data-testid="${testId}"]`) !== null
+
+test("a first load cancelled by hiding the page loads again as soon as the page shows", async () => {
+  let hidden = false
+  Object.defineProperty(document, "hidden", { configurable: true, get: () => hidden })
+  const toggle = (now: boolean) => act(async () => {
+    hidden = now
+    document.dispatchEvent(new Event("visibilitychange"))
+  })
+  const { promise: held, resolve: release } = Promise.withResolvers<void>()
+  const { asked } = await mountAt("/usage", <UsagePage />, [], { [SELF_NODE]: answer(2, OPUS) }, held)
+  expect(asked).toHaveLength(1)
+
+  await toggle(true)
+  await toggle(false)
+  await act(async () => release())
+  await settled()
+
+  expect(asked).toHaveLength(2)
+  expect(text("usage-kpi-billed-value")).toBe("$2.00")
+  expect(document.body.textContent).not.toContain(LOADING_USAGE)
+})
+
+test("a node list the hub could not give is told, beside the usage the hub's own machine answered", async () => {
+  await mountAt("/usage", <UsagePage />, SERVER_ERROR, { [SELF_NODE]: answer(2, OPUS) })
+
+  expect(shown("usage-unlisted")).toBe(true)
+  expect(text("usage-kpi-billed-value")).toBe("$2.00")
+})
+
+test("when no chosen machine answered, only why shows, not empty numbers", async () => {
+  await mountAt("/usage", <UsagePage />, [NODE], { [SELF_NODE]: NOT_FOUND, [GPU]: NOT_FOUND })
+
+  expect(text("usage-coverage")).toContain(OLDER_NODE)
+  expect(shown("usage-kpis")).toBe(false)
+  expect(shown("usage-time-chart")).toBe(false)
+  expect(shown("usage-sessions")).toBe(false)
+})
+
+test("rows a node folded past its top 50 are said to count under Other", async () => {
+  const folded = answer(2, OPUS)
+  folded.breakdowns.model = { rows: folded.breakdowns.model.rows, other: slice("", 1) }
+  folded.series.points[0]!.other = part(1)
+
+  await mountAt("/usage", <UsagePage />, [], { [SELF_NODE]: folded })
+
+  expect(text("usage-breakdown-capped")).toBe(CAPPED)
+  expect(text("usage-chart-capped")).toBe(CHART_CAPPED)
+})
+
+test("the same path on two nodes stays two projects in the chart, each named with its node and filtering by both", async () => {
+  const byProject = (cost: number) => ({ ...answer(cost, OPUS), series: { step: "day" as const, split: "project" as const, points: [{ start: today(), parts: { [REPO]: part(cost) }, other: null }] } })
+  const { router } = await mountAt("/usage?split=project", <UsagePage />, [NODE], { [SELF_NODE]: byProject(2), [GPU]: byProject(3) })
+
+  const legend = [...document.querySelectorAll('[data-testid="usage-chart-legend"] button')]
+  expect(legend.map((entry) => entry.textContent)).toEqual([onNode(REPO, "gpu"), onNode(REPO, HUB)])
+  await act(async () => (legend[0] as HTMLButtonElement).click())
+  await settled()
+
+  expect(router.state.location.search).toMatchObject({ project: REPO, node: [GPU] })
+})
+
+test.each([
+  ["a subscription covered every turn", { ...TOTALS, priced_turns: 1, subscription_cost: 4 }, NO_BILLED_USAGE],
+  ["no turn had a price", { ...TOTALS, unpriced_turns: 1, input: 10 }, NO_PRICED_USAGE],
+])("an empty chart of billed spend says why when %s", async (_, totals, said) => {
+  await mountAt("/usage?payer=billed", <UsagePage />, [], { [SELF_NODE]: report({ tz: browserZone(), totals }) })
+
+  expect(text("usage-chart-empty")).toBe(said)
+})
+
+test("the project picker names each node's copy of a path and picks it as a project row does", async () => {
+  const { router } = await mountAt("/usage", <UsagePage />, [NODE], { [SELF_NODE]: answer(2, OPUS), [GPU]: answer(3, GPT) })
+
+  await act(async () => document.querySelector('[data-testid="usage-project"]')!.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0, pointerType: "mouse" })))
+  const options = [...document.querySelectorAll('[role="option"]')]
+  expect(options.map((option) => option.textContent)).toContain(onNode(REPO, "gpu"))
+  const gpu = options.find((option) => option.textContent === onNode(REPO, "gpu"))!
+  await act(async () => {
+    gpu.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, button: 0, pointerType: "mouse" }))
+    ;(gpu as HTMLElement).click()
+  })
+  await settled()
+
+  expect(router.state.location.search).toMatchObject({ project: REPO, node: [GPU] })
 })

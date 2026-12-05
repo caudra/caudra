@@ -2,9 +2,8 @@ import { z } from "zod"
 
 import { nodeIdSchema, type NodeId } from "@/lib/node"
 import { DIMENSIONS, SPLITS, type Split, type Step, type UsageFilters, type UsageParams } from "@/usage/api"
-import { addSteps, monthsBefore, startOf } from "@/usage/calendar"
+import { addSteps, monthsBefore, MS_PER_SECOND, startOf } from "@/usage/calendar"
 
-const MS_PER_SECOND = 1000
 const MONTHS_PER_YEAR = 12
 
 export const RANGES = ["24h", "7d", "30d", "90d", "12m", "all"] as const
@@ -13,6 +12,9 @@ export const MEASURES = ["cost", "tokens", "turns"] as const
 export const PAYERS = ["billed", "covered"] as const
 /** What the time chart splits by: the ledger's splits, and on the server page each node. */
 export const CHART_SPLITS = [...SPLITS, "node"] as const
+/** The breakdowns the page shows: the ledger's, and across nodes one by node. */
+export const BREAKDOWNS = [...DIMENSIONS, "node"] as const
+export type BreakdownKey = (typeof BREAKDOWNS)[number]
 export type Range = (typeof RANGES)[number]
 export type Measure = (typeof MEASURES)[number]
 export type Payer = (typeof PAYERS)[number]
@@ -21,6 +23,7 @@ export type ChartSplit = (typeof CHART_SPLITS)[number]
 export const DEFAULT_RANGE: Range = "30d"
 export const DEFAULT_MEASURE: Measure = "cost"
 export const DEFAULT_SPLIT: ChartSplit = "model"
+export const DEFAULT_TAB: BreakdownKey = "model"
 
 /** How each range steps, and how many steps back from the current one it starts. */
 const RANGE_STEPS: Record<Exclude<Range, "all" | "12m">, { step: Step; back: number }> = {
@@ -40,6 +43,8 @@ export const usageSearchSchema = z.object({
   measure: optional(z.enum(MEASURES)),
   payer: optional(z.enum(PAYERS)),
   split: optional(z.enum(CHART_SPLITS)),
+  /** The breakdown shown. */
+  tab: optional(z.enum(BREAKDOWNS)),
   provider: optional(text),
   credential: optional(text),
   model: optional(text),
@@ -107,11 +112,18 @@ export function browserZone(): string {
   return new Intl.DateTimeFormat().resolvedOptions().timeZone
 }
 
+/** Whether anything filters by `dimension`: never by a token type, and by a node only on the server page. */
+export function filterable(dimension: ChartSplit, aggregate: boolean): boolean {
+  return dimension !== "token_type" && (aggregate || dimension !== "node")
+}
+
 /** The change of the address that filters by a breakdown row or a series key of `dimension`: its label, and on the
- * server page a project's own node too. Null where nothing filters by it, as a token type, or a node on a node's page. */
+ * server page a project's own node too. Null where nothing filters by it, as a key with no label, which usage with
+ * no recorded credential has. */
 export function pickFilter(dimension: ChartSplit, key: { label: string; node: NodeId | null }, aggregate: boolean): Partial<UsageSearch> | null {
-  if (dimension === "token_type") return null
-  if (dimension === "node") return aggregate && key.node !== null ? { node: [key.node] } : null
+  if (!filterable(dimension, aggregate)) return null
+  if (dimension === "node") return key.node === null ? null : { node: [key.node] }
+  if (key.label === "") return null
   return { [dimension]: key.label, ...(dimension === "project" && aggregate && key.node !== null && { node: [key.node] }) }
 }
 

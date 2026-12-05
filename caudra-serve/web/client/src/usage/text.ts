@@ -1,5 +1,4 @@
-import type { BreakdownKey } from "@/usage/fleet"
-import type { ChartSplit, Measure, Payer, Range } from "@/usage/query"
+import type { BreakdownKey, ChartSplit, Measure, Payer, Range } from "@/usage/query"
 
 export const USAGE = "Usage"
 export const USAGE_DETAIL = "Spend, tokens and turns of this server and the nodes it manages, read live from each machine."
@@ -14,8 +13,16 @@ export const ALL_NODES = "All nodes"
 export const REFRESH = "Refresh"
 export const OTHER = "Other"
 export const LOADING_USAGE = "Loading usage…"
+export const UPDATING = "Updating…"
 export const NO_USAGE = "No usage in this range."
 export const NO_MATCHING_USAGE = "No usage matches these filters."
+export const NO_PRICED_USAGE = "No turn in this range has a recorded price."
+export const NO_BILLED_USAGE = "No billed spend in this range."
+export const NO_COVERED_USAGE = "No covered spend in this range."
+export const NOTHING_READ = "No machine answered, so there is no usage to show."
+export const UNKNOWN_CREDENTIAL = "Unknown credential"
+export const CAPPED = "Each node reports its top 50 rows. The rest count under Other."
+export const CHART_CAPPED = "Each node reports its top 50 keys. The rest count under Other."
 export const CLEAR_FILTERS = "Clear filters"
 export const VIEW_AS_TABLE = "View as table"
 export const VIEW_AS_CHART = "View as chart"
@@ -46,27 +53,39 @@ export const cacheHit = (share: string) => `${share} cache hit`
 export const unpriced = (count: string) => `${count} without a price`
 export const UNPRICED_DETAIL = "A turn has no price when its model is missing from the price table, so the totals understate by an unknown amount."
 export const COVERED_DETAIL = "What subscriptions covered, at API prices. Nothing was billed."
-export const sinceBefore = (range: string) => `against the previous ${range}`
+export const PREVIOUS_PERIOD = "against the previous period of the same length"
 export const NOTHING_BEFORE = "Nothing in the previous period"
 
 export const BREAKDOWNS_TITLE = "Breakdown"
 export const SHARE = "Share"
 export const NAME = "Name"
+export const shareOf = (label: string, share: string) => `${label} at ${share}`
+export const onNode = (name: string, node: string) => `${name} on ${node}`
+
+export const PERIOD = "Period"
+export const TOTAL = "Total"
+export const weekOf = (day: string) => `Week of ${day}`
+export const chartTitle = (measure: Measure, payer: Payer, split: ChartSplit) =>
+  `${MEASURE_LABELS[measure]}${measure === "cost" ? ` (${PAYER_LABELS[payer].toLowerCase()})` : ""} by ${SPLIT_LABELS[split].toLowerCase()}`
+export const chartLegend = (title: string) => `${title} legend`
 
 export const TOP_SESSIONS = "Top sessions"
-export const TOP_SESSIONS_DETAIL = "Sessions whose last activity falls in the range, costliest first."
+export const TOP_SESSIONS_DETAIL = "Sessions whose last activity falls in the range, costliest first. Each row shows the session's whole total, not only what it spent in the range."
 export const SESSIONS_PROJECT_ONLY = "Of the filters, only Project narrows this list."
-export const NO_SESSIONS = "No session was active in this range."
+export const NO_SESSIONS = "No session with recorded usage was active in this range."
 export const SESSION = "Session"
 export const UNTITLED = "Untitled session"
 export const MODEL = "Model"
 export const NODE = "Node"
 export const LAST_ACTIVE = "Last active"
+export const SESSION_BILLED = "Session billed"
+export const SESSION_COVERED = "Session covered"
+export const SESSION_TOKENS = "Session tokens"
 export const OPEN_SESSION = "Open session"
 export const BY_MODEL = "By model"
 export const BY_PURPOSE = "By purpose"
 export const LOADING_SESSION = "Loading session…"
-export const SESSION_DETAIL = "This session's own usage, as /usage in the terminal shows it for one session."
+export const SESSION_DETAIL = "The spend and tokens this session recorded."
 export const NO_PRICE = "No price"
 
 export const WARMING = "Cache warming"

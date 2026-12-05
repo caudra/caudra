@@ -8,23 +8,25 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "#web/components/ui/tab
 import { useReducedMotion } from "#web/hooks/use-reduced-motion"
 import { OTHER_COLOR, seriesColor, StackBody, StackHead, StackRow, StackTable, Td, Th } from "#web/usage/parts"
 import { DIMENSIONS } from "@/usage/api"
-import { BREAKDOWNS, CHART_KEYS, rowValue, sliceTokens, type BreakdownKey, type MergedBreakdown, type UsageRow } from "@/usage/fleet"
-import { cacheHitRate, formatCost, formatCount, formatShare } from "@/usage/format"
-import type { Measure, Payer } from "@/usage/query"
-import { BILLED, BREAKDOWN_LABELS, BREAKDOWNS_TITLE, CACHE_HIT, CACHE_HIT_DETAIL, COVERED_SHORT, NAME, OTHER, SHARE, shareSummary, SHOW_FEWER, showAll, TOKENS, TURNS } from "@/usage/text"
+import { CHART_KEYS, rowValue, sliceTokens, type MergedBreakdown, type UsageRow } from "@/usage/fleet"
+import { cacheHitRate, formatCost, formatCount, formatShare, toPercent } from "@/usage/format"
+import { BREAKDOWNS, DEFAULT_TAB, type BreakdownKey, type Measure, type Payer } from "@/usage/query"
+import { BILLED, BREAKDOWN_LABELS, BREAKDOWNS_TITLE, CACHE_HIT, CACHE_HIT_DETAIL, CAPPED, COVERED_SHORT, NAME, OTHER, SHARE, shareOf, shareSummary, SHOW_FEWER, showAll, TOKENS, TURNS } from "@/usage/text"
 
-/** How many rows a breakdown shows before Show all. */
 const FIRST_ROWS = 8
 const DONUT_PX = 128
 const DONUT_INNER = 36
 const DONUT_OUTER = 60
-const WHOLE = 100
+/** Other's donut slice key. Row keys are labels, or a node and a label joined by a newline, never a bare newline. */
+const OTHER_KEY = "\n"
 
 interface BreakdownsProps {
   breakdowns: Record<BreakdownKey, MergedBreakdown>
   measure: Measure
   payer: Payer
   aggregate: boolean
+  tab: BreakdownKey
+  onTab: (tab: BreakdownKey) => void
   /** Filters by the row the reader clicked, null where nothing filters by it. */
   onPick: (dimension: BreakdownKey, row: UsageRow) => void
   pickable: (dimension: BreakdownKey) => boolean
@@ -32,16 +34,15 @@ interface BreakdownsProps {
 
 /** A tab for each breakdown: the share of the measure each row holds, its billed and covered spend side by side, its
  * tokens, cache hits and turns, and a donut of the largest shares. Clicking a row filters by it. */
-export function Breakdowns({ breakdowns, measure, payer, aggregate, onPick, pickable }: BreakdownsProps) {
-  const [tab, setTab] = useState<BreakdownKey>("model")
-  const tabs = aggregate ? BREAKDOWNS : DIMENSIONS
+export function Breakdowns({ breakdowns, measure, payer, aggregate, tab, onTab, onPick, pickable }: BreakdownsProps) {
+  const tabs: readonly BreakdownKey[] = aggregate ? BREAKDOWNS : DIMENSIONS
   return (
     <Card size="sm" data-testid="usage-breakdowns">
       <CardHeader>
         <CardTitle>{BREAKDOWNS_TITLE}</CardTitle>
       </CardHeader>
       <CardContent>
-        <Tabs value={tab} onValueChange={(value) => setTab(value as BreakdownKey)}>
+        <Tabs value={tabs.includes(tab) ? tab : DEFAULT_TAB} onValueChange={(value) => onTab(value as BreakdownKey)}>
           <div className="overflow-x-auto">
             <TabsList>
               {tabs.map((key) => (
@@ -81,8 +82,8 @@ function BreakdownTable({ dimension, breakdown, measure, payer, aggregate, onPic
   const colours = new Map(shares.slice(0, CHART_KEYS).map((row, index) => [row.key, seriesColor(index)]))
   const rest = shares.slice(CHART_KEYS).reduce((sum, row) => sum + value(row), breakdown.other === null ? 0 : value(breakdown.other))
   const donut = [
-    ...shares.slice(0, CHART_KEYS).filter((row) => value(row) > 0).map((row) => ({ label: row.label || OTHER, value: value(row), fill: colours.get(row.key)! })),
-    ...(rest > 0 ? [{ label: OTHER, value: rest, fill: OTHER_COLOR }] : []),
+    ...shares.slice(0, CHART_KEYS).filter((row) => value(row) > 0).map((row) => ({ key: row.key, label: row.label || OTHER, value: value(row), fill: colours.get(row.key)! })),
+    ...(rest > 0 ? [{ key: OTHER_KEY, label: OTHER, value: rest, fill: OTHER_COLOR }] : []),
   ]
   const whole = all || breakdown.rows.length <= FIRST_ROWS
   const shown = whole ? breakdown.rows : breakdown.rows.slice(0, FIRST_ROWS)
@@ -94,7 +95,7 @@ function BreakdownTable({ dimension, breakdown, measure, payer, aggregate, onPic
       <Td label={SHARE} className="w-40 max-sm:w-auto">
         <span className="flex items-center justify-end gap-2 max-sm:justify-start">
           <span aria-hidden className="h-1.5 w-20 overflow-hidden rounded-full bg-muted">
-            <span className="block h-full rounded-full" style={{ width: `${(share(row) ?? 0) * WHOLE}%`, background: colour }} />
+            <span className="block h-full rounded-full" style={{ width: `${toPercent(share(row) ?? 0)}%`, background: colour }} />
           </span>
           <span className="w-9 text-right">{formatShare(share(row))}</span>
         </span>
@@ -113,14 +114,14 @@ function BreakdownTable({ dimension, breakdown, measure, payer, aggregate, onPic
         <ChartContainer
           config={{} satisfies ChartConfig}
           role="img"
-          aria-label={shareSummary(name, top === undefined || total === 0 ? null : `${top.label || OTHER} at ${formatShare(share(top))}`)}
+          aria-label={shareSummary(name, top === undefined || total === 0 ? null : shareOf(top.label || OTHER, formatShare(share(top))))}
           className="aspect-square shrink-0 self-center"
           style={{ width: DONUT_PX }}
           initialDimension={{ width: DONUT_PX, height: DONUT_PX }}
         >
           <PieChart>
             <Pie data={donut} dataKey="value" nameKey="label" innerRadius={DONUT_INNER} outerRadius={DONUT_OUTER} strokeWidth={1} isAnimationActive={!reduced}>
-              {donut.map((slice) => <Cell key={slice.label} fill={slice.fill} />)}
+              {donut.map((slice) => <Cell key={slice.key} fill={slice.fill} />)}
             </Pie>
           </PieChart>
         </ChartContainer>
@@ -159,6 +160,7 @@ function BreakdownTable({ dimension, breakdown, measure, payer, aggregate, onPic
             )}
           </StackBody>
         </StackTable>
+        {breakdown.other !== null && <p className="mt-1 text-xs text-muted-foreground" data-testid="usage-breakdown-capped">{CAPPED}</p>}
         {breakdown.rows.length > FIRST_ROWS && (
           <Button size="sm" variant="ghost" className="mt-1 pointer-coarse:min-h-11" onClick={() => setAll(!all)} data-testid="usage-breakdown-show-all">
             {all ? SHOW_FEWER : showAll(breakdown.rows.length)}
