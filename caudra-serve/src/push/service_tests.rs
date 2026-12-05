@@ -902,11 +902,12 @@ fn live_pushes_leave_the_alert_budget_alone() {
     for session in sessions {
         doing(&status, session, PaneState::Working, 0, 0);
     }
-    let server = TestServer::start_with_access_and_status(service.access(), status.clone());
+    let server = TestServer::start_with_access(service.access());
     let token = server.device_token();
     let device = DeviceId::try_from(server.device_id(&token)).unwrap();
     let stop = CancellationToken::new();
-    let (live, _runtime) = live_notifier(&server, &service, &status, &stop);
+    let rig = Rig::start(&server, &service, &status, &stop);
+    let live = rig.push_live(&stop);
     let subscriber = Subscriber::new();
     subscribe(
         &server,
@@ -1272,7 +1273,8 @@ struct Rig {
     devices: Arc<Devices>,
     sockets: Arc<Sockets>,
     settings: Arc<DeviceSessions>,
-    _runtime: Runtime,
+    live: Arc<Live>,
+    runtime: Runtime,
 }
 
 impl Rig {
@@ -1302,7 +1304,7 @@ impl Rig {
         let _context = runtime.enter();
         Notifier {
             host: echo(),
-            live,
+            live: Arc::clone(&live),
             push: Arc::clone(&push),
             devices: Arc::clone(server.server.auth.devices()),
             device_sessions: Arc::clone(&settings),
@@ -1317,8 +1319,24 @@ impl Rig {
             devices: Arc::clone(server.server.auth.devices()),
             sockets,
             settings,
-            _runtime: runtime,
+            live,
+            runtime,
         }
+    }
+
+    /// Starts pushing the live card of each session the returned follows
+    /// name, through the push and follows the notifier uses, as a server
+    /// wires them. Each feed wakes one live notifier per change, so the
+    /// server's own must wait on another feed than this one.
+    fn push_live(&self, stop: &CancellationToken) -> Arc<Live> {
+        let _context = self.runtime.enter();
+        LiveNotifier::new(
+            Arc::clone(&self.live),
+            Arc::clone(&self.push),
+            Arc::clone(&self.devices),
+        )
+        .start(stop.clone());
+        Arc::clone(&self.live)
     }
 
     /// What was logged for `device` at the subscription it holds.

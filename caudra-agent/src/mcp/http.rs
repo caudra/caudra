@@ -10,7 +10,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use caudra_config::ProxyRoute;
 use caudra_config::client::{self, Body, HttpClient, Response as HttpResponse, TransportError};
-use caudra_providers::accounts::hub::{LentMcpAuth, LentMcpCredential, LentMcpRefusal};
+use caudra_providers::credentials::hub::{LentMcpAuth, LentMcpCredential, LentMcpRefusal};
 use caudra_storage::auth::{McpServerName, load_mcp_auth};
 use futures_lite::io::BufReader;
 use futures_lite::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, future};

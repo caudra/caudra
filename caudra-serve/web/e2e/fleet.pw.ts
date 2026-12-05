@@ -3,7 +3,7 @@ import { execFile } from "node:child_process"
 import { readFile } from "node:fs/promises"
 import { promisify } from "node:util"
 
-import { REVOKED_ACCOUNTS } from "../client/src/nodes/fleet"
+import { REVOKED_CREDENTIALS } from "../client/src/nodes/fleet"
 import { PHONE_LAYOUT_PX } from "../src/lib/breakpoints"
 import { startSession } from "./actions"
 import { openServerPage } from "./settings"
@@ -39,9 +39,9 @@ test("the server's pages open from Settings, follow Back, and return to the work
   await main.getByTestId("hub-card").getByRole("button", { name: await main.getByTestId("hub-label").innerText(), exact: true }).click()
   await expect.poll(() => path(page)).toBe("/nodes/self/overview")
   await expect(main.getByTestId("hub-details")).toBeVisible()
-  await main.getByTestId("node-section-accounts").click()
-  await expect.poll(() => path(page)).toBe("/nodes/self/accounts")
-  await expect(main.getByTestId("node-accounts")).toBeVisible()
+  await main.getByTestId("node-section-credentials").click()
+  await expect.poll(() => path(page)).toBe("/nodes/self/credentials")
+  await expect(main.getByTestId("node-credentials")).toBeVisible()
 
   await page.getByTestId("fleet-page-devices").click()
   await expect(main.getByRole("heading", { level: 1, name: "Devices", exact: true })).toBeFocused()
@@ -53,7 +53,7 @@ test("the server's pages open from Settings, follow Back, and return to the work
   await page.getByTestId("fleet-page-push").click()
   await expect(main.getByRole("heading", { level: 1, name: "Notifications", exact: true })).toBeFocused()
 
-  for (const expected of ["/hub/connect", "/hub/integrations", "/hub/devices", "/nodes/self/accounts", "/nodes/self/overview", "/nodes"]) {
+  for (const expected of ["/hub/connect", "/hub/integrations", "/hub/devices", "/nodes/self/credentials", "/nodes/self/overview", "/nodes"]) {
     await page.goBack()
     await expect.poll(() => path(page)).toBe(expected)
   }
@@ -72,15 +72,15 @@ test("a node's address opens its overview, survives a reload, and the picker kee
   const main = page.getByRole("main")
   await expect(main.getByTestId("hub-details")).toBeVisible()
 
-  await page.goto("/nodes/self/accounts")
-  await expect(main.getByTestId("node-accounts")).toBeVisible()
+  await page.goto("/nodes/self/credentials")
+  await expect(main.getByTestId("node-credentials")).toBeVisible()
   await page.reload()
-  await expect(main.getByTestId("node-accounts")).toBeVisible()
-  await expect(page.getByTestId("node-section-accounts")).toHaveAttribute("aria-current", "page")
+  await expect(main.getByTestId("node-credentials")).toBeVisible()
+  await expect(page.getByTestId("node-section-credentials")).toHaveAttribute("aria-current", "page")
 
   await page.getByTestId("node-picker").click()
   await page.getByRole("option").first().click()
-  await expect.poll(() => path(page)).toBe("/nodes/self/accounts")
+  await expect.poll(() => path(page)).toBe("/nodes/self/credentials")
 
   await page.goto("/nodes/missing-node/overview")
   await expect(main.getByTestId("no-such-node")).toBeVisible()
@@ -148,7 +148,7 @@ test("signing this browser out on Devices shows the sign-in in place of the page
   await expect(page.getByTestId("fleet")).toHaveCount(0)
 })
 
-test("a rename left open on one node never reaches another, and a revoked node's accounts say why they are missing", async ({ page }) => {
+test("a rename left open on one node never reaches another, and a revoked node's credentials say why they are missing", async ({ page }) => {
   const renamed: string[] = []
   await page.route((url) => url.pathname === NODES, (route) => route.fulfill({ json: [paired(GPU, "gpu"), paired(NAS, "nas"), { ...paired(OLD, "old"), online: false, revoked_at: Date.now() }] }))
   await page.route((url) => url.pathname.startsWith(`${NODES}/`), (route) => {
@@ -169,8 +169,8 @@ test("a rename left open on one node never reaches another, and a revoked node's
   await expect(main.getByRole("textbox", { name: "Node name", exact: true })).toHaveValue("nas")
   expect(renamed).toEqual([])
 
-  await page.goto(`/nodes/${OLD}/accounts`)
-  await expect(main.getByTestId("node-accounts-status")).toHaveText(REVOKED_ACCOUNTS)
+  await page.goto(`/nodes/${OLD}/credentials`)
+  await expect(main.getByTestId("node-credentials-status")).toHaveText(REVOKED_CREDENTIALS)
 })
 
 test("an edge swipe on a phone leaves a server page as it is", async ({ page, context }) => {

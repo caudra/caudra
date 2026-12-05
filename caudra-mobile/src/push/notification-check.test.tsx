@@ -5,6 +5,7 @@ import { createStore } from "zustand/vanilla"
 import { signedIn } from "@/lib/api"
 import type { Fetch, TokenStorage } from "@/store"
 import { ALL_GOOD, NEEDS_ATTENTION, NotificationCheck } from "~/push/notification-check"
+import { FOLLOWS_PATH } from "~/push/live"
 import { createPushManager, PushProvider, type PushManager } from "~/push/provider"
 import { MISSED_PATH, PUSH_PATH, TEST_PUSH_PATH } from "~/push/registration"
 import { backgroundLimited, GOOGLE_LOST, MISSED_IN_APP, MISSED_TOO_OLD, PERMISSION_OFF, SERVER_TOO_OLD, TEST_UNCONFIRMED } from "~/push/check"
@@ -98,6 +99,7 @@ beforeEach(() => {
   beatsAnswer = false
   native.channels.mockReturnValue([GOOGLE])
   fetch.mockReset().mockImplementation(async (path, init) => {
+    if (path === FOLLOWS_PATH) return Response.json({ follows: [] })
     if (path === TEST_PUSH_PATH) {
       const arrive = () => manager.probes.setState({ instance: SERVER, probe: JSON.parse(String(init?.body)).probe }, true)
       if (delivered && beatsAnswer) arrive()

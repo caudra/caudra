@@ -23,7 +23,7 @@ const MARKERS = {
   prompt: "Marker prompt text about the secret plan",
   title: "Marker session title",
   path: "/home/marker-user/projects/secret",
-  account: "marker.person@example.org",
+  email: "marker.person@example.org",
 }
 
 const SERVER: ServerFacts = {
@@ -42,7 +42,7 @@ const SERVER: ServerFacts = {
     status: "error",
     error: pushFailure(
       new Refused(
-        `Could not reach ${MARKERS.directHost} (${MARKERS.tailnetAddress}) at ${MARKERS.lastWorking}/api/devices for ${MARKERS.account} in ${MARKERS.path}, session ${MARKERS.session} on ${MARKERS.name} with ${MARKERS.token} and https://${MARKERS.connectHost}/x`,
+        `Could not reach ${MARKERS.directHost} (${MARKERS.tailnetAddress}) at ${MARKERS.lastWorking}/api/devices for ${MARKERS.email} in ${MARKERS.path}, session ${MARKERS.session} on ${MARKERS.name} with ${MARKERS.token} and https://${MARKERS.connectHost}/x`,
         FORBIDDEN,
       ),
     ).failure,

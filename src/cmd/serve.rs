@@ -958,7 +958,7 @@ mod tests {
     use std::sync::mpsc;
     use std::thread;
 
-    use caudra_acp::{AcpAccounts, AcpRuntime, AcpRuntimeResolver};
+    use caudra_acp::{AcpCredentials, AcpRuntime, AcpRuntimeResolver};
     use caudra_providers::Timeouts;
     use caudra_providers::model::Model;
     use caudra_storage::try_instance_lock;
@@ -1057,10 +1057,10 @@ mod tests {
         );
     }
 
-    /// Accounts that are signed in, never the machine's.
+    /// Credentials that are signed in, never the machine's.
     struct SignedIn;
 
-    impl AcpAccounts for SignedIn {
+    impl AcpCredentials for SignedIn {
         fn check(&self, _model: &Model) -> Result<(), String> {
             Ok(())
         }
@@ -1090,7 +1090,7 @@ mod tests {
             permission_mode: None,
             model_policy: Arc::default(),
             runtime_resolver,
-            accounts: Arc::new(SignedIn),
+            credentials: Arc::new(SignedIn),
             stored_tools: Arc::default(),
         }
     }

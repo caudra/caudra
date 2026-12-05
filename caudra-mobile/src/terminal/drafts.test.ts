@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test"
+import { expect, spyOn, test } from "bun:test"
 
 import type { TokenStorage } from "@/store"
 import { DRAFTS_KEY, keepTerminalDraft, MAX_DRAFT_LENGTH, MAX_DRAFTS, terminalDraft } from "~/terminal/drafts"
@@ -48,9 +48,11 @@ test("past the limit, the terminal written longest ago loses its draft", () => {
 })
 
 test("unreadable drafts read as none and are replaced by the next one", () => {
+  using warning = spyOn(console, "warn").mockImplementation(() => {})
   const storage = memoryStorage()
   storage.setItem(DRAFTS_KEY, "{")
   expect(terminalDraft(storage, KEY)).toBe("")
   keepTerminalDraft(storage, KEY, DRAFT)
   expect(terminalDraft(storage, KEY)).toBe(DRAFT)
+  expect(warning.mock.calls).toEqual(Array(2).fill(["Caudra could not read the terminal drafts", expect.any(SyntaxError)]))
 })

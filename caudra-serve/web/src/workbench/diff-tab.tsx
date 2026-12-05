@@ -18,12 +18,14 @@ import { errorMessage } from "@/lib/error-message"
 import { WORKING_TREE } from "@/workbench/compare"
 import { changedFiles, dirty, SHORT_HASH } from "@/workbench/model"
 import { useOpenInTab } from "./open"
+import { DiffViewToggle, renderedKind, setDiffView, useDiffView } from "./rendered-diff-setting"
 import { WORKING_REREAD_MS } from "./source-control/compare-tab/use-compare"
 import { commitDetail } from "./source-control/commit-detail"
 import { changePaths, changeTitle } from "./source-control/model"
 import type { DiffQuery } from "@/workbench/schema"
 
 const CodeEditor = lazy(() => import("./code-editor"))
+const RenderedDiff = lazy(() => import("./rendered-diff"))
 type DiffTabProps = { id: TabId; tab: Extract<WorktreeTab, { kind: "diff" }> }
 
 const shortSide = (id: string | undefined) => id?.slice(0, SHORT_HASH) ?? WORKING_TREE
@@ -97,6 +99,10 @@ function Diff({ id, tab, hosted: { workbench, client } }: DiffTabProps & { hoste
     },
     report: setError, confirm: setDialog,
   })
+  const rendersAs = atRevision ? null : renderedKind(path)
+  const offersRendered = rendersAs !== null && !(diff.kind === "ready" && diff.value.binary)
+  const diffView = useDiffView()
+  const rendered = offersRendered && diffView === "rendered"
   const stage = async () => {
     setBusy(true)
     setError(null)
@@ -112,7 +118,8 @@ function Diff({ id, tab, hosted: { workbench, client } }: DiffTabProps & { hoste
       {draft !== null && <button className="wb-action" disabled={document?.saving || !edited} onClick={save}>{document?.saving ? "Saving…" : "Save"}</button>}
       {!history && <button className="wb-action" disabled={busy} onClick={() => { void stage() }}>{staged ? "Unstage" : "Stage"}</button>}
       <button className="wb-action" onClick={() => open.file(tab, path)}>Open file</button>
-      {!smallScreen && !atRevision && <DiffLayoutToggle split={split} fits={fits} onSplit={setSplit} />}
+      {offersRendered && <DiffViewToggle view={diffView} onView={setDiffView} />}
+      {!smallScreen && !atRevision && !rendered && <DiffLayoutToggle split={split} fits={fits} onSplit={setSplit} />}
       <Button variant="ghost" size="icon-sm" className="min-h-11 min-w-11" aria-label="Previous changed file" disabled={index <= 0} onClick={() => show(files[index - 1]!)}><ChevronLeftIcon /></Button>
       <Button variant="ghost" size="icon-sm" className="min-h-11 min-w-11" aria-label="Next changed file" disabled={index < 0 || index >= files.length - 1} onClick={() => show(files[index + 1]!)}><ChevronRightIcon /></Button>
     </div>
@@ -121,7 +128,9 @@ function Diff({ id, tab, hosted: { workbench, client } }: DiffTabProps & { hoste
     {atRevision && diff.kind === "ready"
       ? diff.value.binary ? <p className="wb-empty">Binary file. A text view is not available.</p>
         : <Suspense fallback={<p className="wb-empty">Loading file…</p>}><CodeEditor path={path} value={diff.value.new} line={1} reveal={0} /></Suspense>
-      : <DiffBody path={path} diff={diff} origin={{ client, query }} split={!smallScreen && split && fits} edit={edit} actions={hunks} />}
+      : rendered && rendersAs !== null && diff.kind === "ready"
+        ? <Suspense fallback={<p className="wb-empty">Loading preview…</p>}><RenderedDiff kind={rendersAs} client={client} query={query} old={diff.value.old} next={diff.value.new} draft={draft} /></Suspense>
+        : <DiffBody path={path} diff={diff} origin={{ client, query }} split={!smallScreen && split && fits} edit={edit} actions={hunks} />}
     {dialog && <WorkbenchDialog action={dialog} close={() => setDialog(null)} />}
   </>
 }

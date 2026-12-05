@@ -76,7 +76,7 @@ test("the Files panel shows Caudra's folders, keeps their split, lists plans new
 
   await showFiles()
   await planRows.filter({ hasText: NEWER }).click()
-  await page.getByRole("button", { name: "Source", exact: true }).filter({ visible: true }).click()
+  await page.getByRole("radio", { name: "Source", exact: true }).filter({ visible: true }).click()
   const editor = page.getByRole("textbox", { name: `Editor for ${NEWER}`, exact: true })
   await expect(editor).toContainText("# Newer")
   await expect(page.getByTestId("config-banner").filter({ visible: true })).toHaveCount(0)

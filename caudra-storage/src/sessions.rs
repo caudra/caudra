@@ -54,6 +54,8 @@ mod types;
 
 pub use crate::media::StoredImage;
 #[cfg(test)]
+pub(crate) use database::APPS_DOWNGRADE;
+#[cfg(test)]
 pub(crate) use database::WORKFLOWS_DOWNGRADE;
 pub(crate) use database::{
     AFTER_SEPARATOR, MAX_DECOMPRESSED_PAYLOAD_BYTES, MAX_SQLITE_VALUE_BYTES, WriteTiming,

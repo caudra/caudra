@@ -6,6 +6,8 @@ import rehypeSanitize, { defaultSchema, type Options as Schema } from "rehype-sa
 
 import { COMPONENTS, MarkdownPlugins, REMARK_PLUGINS, TaskBox } from "#web/chat/markdown"
 import { rehypeTaskStates } from "#web/chat/task-states"
+import { rehypeHeadingIds } from "#web/chat/heading-ids"
+import { rehypeSourceSpans } from "@/chat/source-spans"
 
 const UNPREFIXED_IDS = { clobberPrefix: "" }
 const MATH_CLASSES = ["math-inline", "math-display"]
@@ -41,11 +43,15 @@ function prefixFootnoteLinks(prefix: string) {
 
 /** Markdown with the HTML in it parsed and cut down to GitHub's allow-list.
  * Its own module, so the HTML parser loads only for a document that asks. */
-export default function HtmlMarkdown({ text, prefix, onTaskToggle }: { text: string; prefix: string; onTaskToggle?: (offset: number) => void }) {
+export default function HtmlMarkdown({ text, prefix, page = false, onTaskToggle }: { text: string; prefix: string; page?: boolean; onTaskToggle?: (offset: number) => void }) {
   const extraPlugins = useContext(MarkdownPlugins)
   const rehypePlugins = useMemo<Options["rehypePlugins"]>(
-    () => [rehypeRaw, [rehypeSanitize, schemaFor(prefix)], prefixFootnoteLinks(prefix), rehypeTaskStates, ...extraPlugins],
-    [prefix, extraPlugins]
+    () => [
+      rehypeRaw, [rehypeSanitize, schemaFor(prefix)], prefixFootnoteLinks(prefix), rehypeTaskStates,
+      ...(page ? [[rehypeHeadingIds, { prefix }], [rehypeSourceSpans, { base: 0 }]] satisfies Options["rehypePlugins"] : []),
+      ...extraPlugins,
+    ],
+    [prefix, page, extraPlugins]
   )
   return (
     <ReactMarkdown

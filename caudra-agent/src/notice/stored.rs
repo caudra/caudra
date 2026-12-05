@@ -1,22 +1,22 @@
 //! The notices a session's logs drew while it ran, placed among its restored transcript: the
 //! goal log's checks and cleared goals, the autopilot log's engagements and decisions, and the
-//! account switches.
+//! credential switches.
 
 use std::fmt;
 use std::iter;
 
 use caudra_providers::HistoryItem;
 use caudra_storage::StateDir;
-use caudra_storage::account_switches::StoredAccountSwitch;
 use caudra_storage::autopilot::{StoredAutopilotDecision, StoredAutopilotEngagement};
+use caudra_storage::credential_switches::StoredCredentialSwitch;
 use caudra_storage::goal_log::{GoalEnd, StoredGoalEvaluation, StoredGoalRecord};
 use caudra_storage::id::SessionId;
 use caudra_storage::sessions::{SessionDatabase, SessionError};
 use tracing::warn;
 
 use super::SessionNotice;
-use super::accounts::stored_switch_notice;
 use super::autopilot::{ENGAGED_ROW, autopilot_row, decision_notice, ended_row};
+use super::credentials::stored_switch_notice;
 use super::goal::{cleared_notice, stored_evaluation_notice};
 
 /// How much older than a log row the item its count points at may be before the count is
@@ -25,7 +25,7 @@ use super::goal::{cleared_notice, stored_evaluation_notice};
 const STALE_LOG_ANCHOR_MS: u64 = 60 * 60 * 1000;
 const GOAL_LOG: &str = "goal";
 const AUTOPILOT_LOG: &str = "autopilot";
-const ACCOUNT_SWITCH_LOG: &str = "account switches";
+const CREDENTIAL_SWITCH_LOG: &str = "credential switches";
 
 /// A logged notice and where it goes: after the first `position` transcript items.
 #[derive(Debug, Clone, PartialEq)]
@@ -49,7 +49,7 @@ pub enum NoticeSource {
     Engaged(u32),
     Ended(u32),
     AutopilotDecision(u64),
-    AccountSwitch(u64),
+    CredentialSwitch(u64),
 }
 
 impl fmt::Display for NoticeSource {
@@ -60,7 +60,7 @@ impl fmt::Display for NoticeSource {
             Self::Engaged(engagement) => write!(f, "autopilot:{engagement}:engaged"),
             Self::Ended(engagement) => write!(f, "autopilot:{engagement}:ended"),
             Self::AutopilotDecision(seq) => write!(f, "autopilot_decision:{seq}"),
-            Self::AccountSwitch(seq) => write!(f, "account_switch:{seq}"),
+            Self::CredentialSwitch(seq) => write!(f, "account_switch:{seq}"),
         }
     }
 }
@@ -72,7 +72,7 @@ pub struct NoticeLogs {
     pub engagements: Vec<StoredAutopilotEngagement>,
     pub evaluations: Vec<StoredGoalEvaluation>,
     pub goals: Vec<StoredGoalRecord>,
-    pub switches: Vec<StoredAccountSwitch>,
+    pub switches: Vec<StoredCredentialSwitch>,
 }
 
 /// Where a restored log row goes among an engagement's others at the same history length: its
@@ -134,8 +134,8 @@ impl NoticeLogs {
             switches: read_log(
                 database,
                 session_id,
-                ACCOUNT_SWITCH_LOG,
-                SessionDatabase::load_account_switches,
+                CREDENTIAL_SWITCH_LOG,
+                SessionDatabase::load_credential_switches,
             ),
         }
     }
@@ -219,7 +219,7 @@ impl NoticeLogs {
                 switch.history_len,
                 switch.at_ms,
                 stored_switch_notice(switch),
-                NoticeSource::AccountSwitch(switch.seq),
+                NoticeSource::CredentialSwitch(switch.seq),
             )
         });
         let mut placed: Vec<_> = autopilot
@@ -280,7 +280,7 @@ mod tests {
     const REASON: &str = "the suite still fails";
     const CONDITION: &str = "the tests pass";
     const MESSAGE: &str = "provider unavailable";
-    const SWITCH: &str = "Switched Anthropic account personal → work: you selected work.";
+    const SWITCH: &str = "Switched Anthropic credential personal → work: you selected work.";
     const EARLY_MS: u64 = 1_000;
     const LATE_MS: u64 = 2_000;
 
@@ -340,14 +340,14 @@ mod tests {
         }
     }
 
-    fn switch(history_len: usize, at_ms: u64) -> StoredAccountSwitch {
-        StoredAccountSwitch {
+    fn switch(history_len: usize, at_ms: u64) -> StoredCredentialSwitch {
+        StoredCredentialSwitch {
             seq: 0,
             at_ms,
             history_len,
             provider: String::new(),
-            from_account: String::new(),
-            to_account: String::new(),
+            from_credential: String::new(),
+            to_credential: String::new(),
             summary: SWITCH.into(),
         }
     }
@@ -371,7 +371,7 @@ mod tests {
         assert_eq!(
             placed,
             [
-                (0, NoticeKind::AccountSwitched),
+                (0, NoticeKind::CredentialSwitched),
                 (1, NoticeKind::GoalCleared),
                 (1, NoticeKind::Autopilot),
                 (1, NoticeKind::Autopilot),

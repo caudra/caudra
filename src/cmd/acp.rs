@@ -6,7 +6,7 @@ use std::time::Instant;
 
 use caudra_acp::native::{FORK_ADOPTION_INTENT, HostPlanHandoff, IMPLEMENT_INTENT, Resolving};
 use caudra_acp::{
-    AcpAccounts, AcpParams, AcpRuntime, AcpRuntimeGuard, AcpRuntimeResolver, ForkRunner, HostLua,
+    AcpCredentials, AcpParams, AcpRuntime, AcpRuntimeGuard, AcpRuntimeResolver, ForkRunner, HostLua,
 };
 use color_eyre::Result;
 use color_eyre::eyre::Context;
@@ -117,27 +117,27 @@ impl HostLua for SessionLua {
     }
 }
 
-/// The accounts as `caudra acp` was started on: the same model resolution
+/// The credentials as `caudra acp` was started on: the same model resolution
 /// and provider config, read again whenever the server asks.
-struct CliAccounts {
+struct CliCredentials {
     model_arg: Option<String>,
     provider: ProviderConfig,
     storage: StateDir,
 }
 
-pub(super) fn accounts(
+pub(super) fn credentials(
     model_arg: Option<&str>,
     provider: &ProviderConfig,
     storage: &StateDir,
-) -> Arc<dyn AcpAccounts> {
-    Arc::new(CliAccounts {
+) -> Arc<dyn AcpCredentials> {
+    Arc::new(CliCredentials {
         model_arg: model_arg.map(str::to_owned),
         provider: provider.clone(),
         storage: storage.clone(),
     })
 }
 
-impl AcpAccounts for CliAccounts {
+impl AcpCredentials for CliCredentials {
     fn check(&self, model: &Model) -> std::result::Result<(), String> {
         caudra_acp::check_credentials(model)
     }
@@ -344,7 +344,7 @@ pub(super) fn prepare(
         super::run_storage(storage, cli.ephemeral || config.storage.ephemeral)?;
     super::configure_native_tools(&config);
     caudra_providers::model_data::start_refresh(&config.models);
-    caudra_providers::accounts::start_account_refresh();
+    caudra_providers::credentials::start_credential_refresh();
     super::install_native_permission_rules(&plugin_host.plugin_rules(), &cwd, &config.agent.memory);
 
     let timeouts = Timeouts {
@@ -380,7 +380,7 @@ pub(super) fn prepare(
 
     plugin_host.shutdown_checked()?;
     let stored_tools = stored_tools(cli.startup.features)?;
-    let accounts = accounts(model_arg, &config.provider, &storage);
+    let credentials = credentials(model_arg, &config.provider, &storage);
     let forks = HostForks::default();
     let peer_host = headless::messaging_host(config.agent.features);
     Ok(Served {
@@ -391,7 +391,7 @@ pub(super) fn prepare(
             system_prompt_profile_override: cli.system_prompt_profile.clone(),
             permission_mode: cli.permission_mode_override(),
             model_policy: Arc::new(config.provider.model_policy.clone()),
-            accounts,
+            credentials,
             stored_tools,
             runtime_resolver: runtime_resolver(
                 storage.clone(),

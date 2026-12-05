@@ -81,6 +81,7 @@ mod hunk;
 mod intel;
 mod merge;
 mod overview;
+mod page;
 #[cfg(debug_assertions)]
 mod pdfs;
 mod preview;
@@ -3070,7 +3071,10 @@ fn watch_reconnects_rescans_new_directories_and_closes_for_removal(_: ()) {
         fs::write(nested, CHANGED).unwrap();
         let told = changes_until(&mut connection, NESTED_FILE).await;
         assert_eq!(told.last().unwrap()["structural"], false);
-        let _removal = fixture.removals.claim(fixture.root.path()).unwrap();
+        let _removal = fixture
+            .removals
+            .claim_once_unused(fixture.root.path())
+            .await;
         timeout(SOCKET_DEADLINE, async {
             while let Some(Ok(message)) = connection.next().await {
                 if let Message::Close(_) = message {

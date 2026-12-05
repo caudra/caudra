@@ -16,9 +16,9 @@ import {
   type NodePolicy,
 } from "@/nodes/api"
 import { connectionText, HUB, HubOverview, LOCAL_PROCESSES_DETAIL, NodeList, NodeOverview, NO_NODES, PAUSED, REVOKED, versionSkew } from "#web/nodes/nodes-panel"
-import type { NodeAccounts } from "@/accounts/fleet"
-import { PROVIDER } from "@/accounts/fixture"
-import { ACCOUNT_LOW, MANAGEMENT_TEXT, NEEDS_ATTENTION } from "@/nodes/fleet"
+import type { NodeCredentials } from "@/credentials/fleet"
+import { PROVIDER } from "@/credentials/fixture"
+import { CREDENTIAL_LOW, MANAGEMENT_TEXT, NEEDS_ATTENTION } from "@/nodes/fleet"
 import { ROUTE_PATHS, type Route } from "@/lib/route"
 import { countdown } from "#web/lib/countdown"
 import { PAIR_INTERFACE_KEY } from "@/lib/pair-interface"
@@ -195,8 +195,8 @@ async function menuOf(card: HTMLElement): Promise<(string | undefined)[]> {
 }
 
 /** The node list, telling `opened` which machine each card opened. */
-function mountList(store: AppStore, accounts: NodeAccounts[] | null = null, opened: NodeId[] = []): HTMLElement {
-  return mount(store, <NodeList accounts={accounts} onOpen={(node) => opened.push(node)} />)
+function mountList(store: AppStore, credentials: NodeCredentials[] | null = null, opened: NodeId[] = []): HTMLElement {
+  return mount(store, <NodeList credentials={credentials} onOpen={(node) => opened.push(node)} />)
 }
 
 /** `id`'s overview as the store lists it now, as its page shows it. */
@@ -476,17 +476,17 @@ test.each([
 test("each machine's card sums up its own quotas, and one running low needs attention", async () => {
   const node = { ...REMOTE, instances: [{ ...REMOTE.instances[1]! }] }
   const store = hubStore(fakeHub([node]).fetch)
-  const low: NodeAccounts = { node: node.id, label: node.label, accounts: { providers: [PROVIDER] }, readAt: SEEN, problem: null }
-  const own: NodeAccounts = { node: SELF_NODE, label: HUB_HOST, accounts: { providers: [] }, readAt: SEEN, problem: null }
+  const low: NodeCredentials = { node: node.id, label: node.label, credentials: { providers: [PROVIDER] }, readAt: SEEN, problem: null }
+  const own: NodeCredentials = { node: SELF_NODE, label: HUB_HOST, credentials: { providers: [] }, readAt: SEEN, problem: null }
   const container = mountList(store, [own, low])
   await act(() => store.getState().refreshNodes())
 
   const card = cardOf(container, node)
-  expect(card.querySelector('[data-testid="node-quota"]')?.textContent).toBe("1 account · lowest 12% left")
+  expect(card.querySelector('[data-testid="node-quota"]')?.textContent).toBe("1 credential · lowest 12% left")
   expect(card.querySelector('[data-testid="node-attention"]')?.textContent).toBe(NEEDS_ATTENTION)
-  expect(card.querySelector('[data-testid="node-attention"]')?.getAttribute("title")).toBe(ACCOUNT_LOW)
+  expect(card.querySelector('[data-testid="node-attention"]')?.getAttribute("title")).toBe(CREDENTIAL_LOW)
   const hub = container.querySelector(HUB_CARD)!
-  expect(hub.querySelector('[data-testid="node-quota"]')?.textContent).toBe("No provider accounts")
+  expect(hub.querySelector('[data-testid="node-quota"]')?.textContent).toBe("No provider credentials")
   expect(hub.querySelector('[data-testid="node-attention"]')).toBeNull()
 })
 

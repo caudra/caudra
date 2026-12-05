@@ -42,7 +42,7 @@ export type ImageSource =
   | RevisionSource
 export type ImageMedia = { kind: "image"; title: string; source: ImageSource }
 export type PdfMedia = { kind: "pdf"; title: string; source: MediaSource | null; pages: number }
-export type HtmlMedia = { kind: "html"; title: string; source: StoredSource }
+export type HtmlMedia = { kind: "html"; title: string; source: MediaSource }
 export type FileMedia = {
   kind: "csv" | "tsv" | "svg" | "markdown" | "audio" | "video"
   title: string
@@ -69,6 +69,8 @@ const EXTENSIONS: Record<string, PreviewKind> = {
   md: "markdown",
   markdown: "markdown",
   mdx: "markdown",
+  html: "html",
+  htm: "html",
   mp3: "audio",
   wav: "audio",
   ogg: "audio",
@@ -171,7 +173,7 @@ export function fileMedia(
   }: Omit<FileSource, "type" | "path"> & { contentType?: string } = {}
 ): MediaItem | null {
   const kind = previewKind({ filename: path, contentType })
-  if (!kind || kind === "html") return null
+  if (!kind) return null
   const source: FileSource = { type: "file", path, worktreeId, version, node, instance }
   const title = path.split("/").at(-1) || path
   return kind === "pdf" ? { kind, title, source, pages: 0 } : { kind, title, source }

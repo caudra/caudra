@@ -39,10 +39,10 @@ use crate::{
     clock::{Clock, SystemClock},
     control::{
         Counter, HUB_ENDPOINT_VERSION, HUB_MCP_URL_MARK_CHARS, HUB_MCP_VERSION,
-        HUB_PROVIDER_VERSION, Heartbeat, Hello, Holder, HubAccount, HubAccountKind, HubEndpoint,
-        HubMcpAuth, HubMcpServer, HubProvider, Inventory, InventorySession, LIVENESS_TIMEOUT,
-        LOCAL_CONTROL_SERVICE, LeaseGrant, LeaseOutcome, LeaseResource, LeasedSecret,
-        MAX_CONTROL_MESSAGE, MAX_HUB_MCP_HEADERS, MAX_HUB_MCP_SIGN_IN_CHARS,
+        HUB_PROVIDER_VERSION, Heartbeat, Hello, Holder, HubCredential, HubCredentialKind,
+        HubEndpoint, HubMcpAuth, HubMcpServer, HubProvider, Inventory, InventorySession,
+        LIVENESS_TIMEOUT, LOCAL_CONTROL_SERVICE, LeaseGrant, LeaseOutcome, LeaseResource,
+        LeasedSecret, MAX_CONTROL_MESSAGE, MAX_HUB_MCP_HEADERS, MAX_HUB_MCP_SIGN_IN_CHARS,
         MAX_HUB_MCP_TIMEOUT_MS, MAX_HUB_MODEL_ID_CHARS, MAX_HUB_PROVIDER_MODELS,
         MAX_HUB_PROVIDER_SLUG_CHARS, MAX_HUB_PROVIDER_URL_CHARS, MAX_INVENTORY_ENTRIES,
         MAX_LABEL_CHARS, Message, MessageQueue, ModelClass, MoveOutcome, MoveWhen, NodeLabel,
@@ -111,7 +111,7 @@ const INVENTORY_PROMPT: &str = "why does the test fail";
 const HOLDER_EPOCH: Counter = Counter(42);
 const IDLE_STATE: &str = "idle";
 const LEASED_PROVIDER: &str = "anthropic";
-const LEASED_ACCOUNT: &str = "work";
+const LEASED_CREDENTIAL: &str = "work";
 const LEASED_ACCESS: &str = "sk-ant-oat-leased-canary";
 const LEASED_KEY: &str = "sk-leased-key-canary";
 const LEASED_WINDOW: &str = "5h";
@@ -1365,36 +1365,36 @@ fn an_inventory_keeps_a_prompt_out_of_the_title(title: &str, prompt: Option<&str
     );
 }
 
-fn hub_account_messages() -> Vec<(Message, &'static str)> {
+fn hub_lending_messages() -> Vec<(Message, &'static str)> {
     let (request, tenure) = (random_id().unwrap(), random_id().unwrap());
     vec![
         (
-            Message::HubAccounts {
+            Message::HubLending {
                 tenure: Some(tenure.clone()),
-                accounts: vec![HubAccount {
+                credentials: vec![HubCredential {
                     provider: LEASED_PROVIDER.into(),
-                    account: LEASED_ACCOUNT.into(),
-                    kind: HubAccountKind::Subscription,
+                    credential: LEASED_CREDENTIAL.into(),
+                    kind: HubCredentialKind::Subscription,
                 }],
                 providers: Vec::new(),
                 endpoints: Vec::new(),
                 mcp: Vec::new(),
             },
-            "hub_accounts",
+            "hub_lending",
         ),
         (
-            Message::HubAccounts {
+            Message::HubLending {
                 tenure: Some(tenure.clone()),
-                accounts: vec![HubAccount {
+                credentials: vec![HubCredential {
                     provider: DEFINED_PROVIDER.into(),
-                    account: LEASED_ACCOUNT.into(),
-                    kind: HubAccountKind::Keyless,
+                    credential: LEASED_CREDENTIAL.into(),
+                    kind: HubCredentialKind::Keyless,
                 }],
                 providers: vec![defined_provider()],
                 endpoints: vec![lent_endpoint()],
                 mcp: vec![lent_mcp()],
             },
-            "hub_accounts",
+            "hub_lending",
         ),
         (
             Message::HubProvidersRefused {
@@ -1417,9 +1417,9 @@ fn hub_account_messages() -> Vec<(Message, &'static str)> {
         (
             Message::LeaseRequest {
                 request: request.clone(),
-                resource: LeaseResource::Account,
+                resource: LeaseResource::Credential,
                 provider: ModelClass::Decisions.as_str().into(),
-                account: LENT_ENDPOINT.into(),
+                credential: LENT_ENDPOINT.into(),
                 rejected: None,
                 definition: Some(lent_endpoint().digest()),
             },
@@ -1428,9 +1428,9 @@ fn hub_account_messages() -> Vec<(Message, &'static str)> {
         (
             Message::LeaseRequest {
                 request: request.clone(),
-                resource: LeaseResource::Account,
+                resource: LeaseResource::Credential,
                 provider: LEASED_PROVIDER.into(),
-                account: LEASED_ACCOUNT.into(),
+                credential: LEASED_CREDENTIAL.into(),
                 rejected: Some(LeasedSecret::new(LEASED_ACCESS)),
                 definition: None,
             },
@@ -1468,7 +1468,7 @@ fn hub_account_messages() -> Vec<(Message, &'static str)> {
                 request: request.clone(),
                 resource: LeaseResource::McpServer,
                 provider: String::new(),
-                account: LENT_MCP.into(),
+                credential: LENT_MCP.into(),
                 rejected: None,
                 definition: Some(lent_mcp().digest()),
             },
@@ -1488,16 +1488,16 @@ fn hub_account_messages() -> Vec<(Message, &'static str)> {
         ),
         (
             Message::LeaseRevoked {
-                resource: LeaseResource::Account,
+                resource: LeaseResource::Credential,
                 provider: LEASED_PROVIDER.into(),
-                account: LEASED_ACCOUNT.into(),
+                credential: LEASED_CREDENTIAL.into(),
             },
             "lease_revoked",
         ),
         (
             Message::QuotaReading {
                 provider: LEASED_PROVIDER.into(),
-                account: LEASED_ACCOUNT.into(),
+                credential: LEASED_CREDENTIAL.into(),
                 observed_at_ms: NOW_MS,
                 windows: vec![QuotaWindowReading {
                     label: LEASED_WINDOW.into(),
@@ -1510,11 +1510,11 @@ fn hub_account_messages() -> Vec<(Message, &'static str)> {
     ]
 }
 
-/// Each hub account message round-trips under its own type, and no debug
+/// Each hub credential message round-trips under its own type, and no debug
 /// output, as a log line prints one, shows a leased credential.
 #[test]
-fn hub_account_messages_round_trip_and_never_print_a_secret() {
-    for (message, kind) in hub_account_messages() {
+fn hub_lending_messages_round_trip_and_never_print_a_secret() {
+    for (message, kind) in hub_lending_messages() {
         let encoded = message.encode().unwrap();
 
         let wire: Value = serde_json::from_slice(&encoded).unwrap();

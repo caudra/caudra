@@ -1085,7 +1085,7 @@ mod tests {
 
     #[test_case(false; "existing_model_limit")]
     #[test_case(true; "new_catalog_model")]
-    fn account_router_uses_refreshed_catalog_on_next_turn(added: bool) {
+    fn credential_router_uses_refreshed_catalog_on_next_turn(added: bool) {
         unsafe {
             std::env::set_var(TURN_KEY, TEST_KEY);
         }

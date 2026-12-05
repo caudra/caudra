@@ -1269,6 +1269,8 @@ mod tests {
         connection
             .execute_batch(concat!(
                 apps_downgrade!(),
+                remote_content_downgrade!(),
+                credential_tables_downgrade!(),
                 local_sessions_downgrade!(),
                 call_state_downgrade!(),
                 mail_requests_downgrade!(),

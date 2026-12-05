@@ -760,7 +760,8 @@ pub enum WireAutomationSignal {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WireClientSpend {
     pub provider: String,
-    pub account: Option<String>,
+    #[serde(rename = "account")]
+    pub credential: Option<String>,
     pub model: String,
     pub usage: TokenUsage,
     pub cost: Option<f64>,

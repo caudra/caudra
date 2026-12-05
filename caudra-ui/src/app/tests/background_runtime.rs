@@ -1298,7 +1298,7 @@ mod ledgered_once {
                     provider: LEDGER_PROVIDER.into(),
                     model: LEDGER_MODEL.into(),
                     purpose: LedgerPurpose::Compaction,
-                    account: None,
+                    credential: None,
                 }],
                 Self::CacheWarm => vec![AgentEvent::CacheWarmEpisode(Box::new(episode()))],
                 Self::Calibration => vec![AgentEvent::TokenCalibration(StoredCalibration {
@@ -1388,7 +1388,7 @@ mod ledgered_once {
             kind: EpisodeKind::Real,
             mode: ANNOUNCED.into(),
             provider: LEDGER_PROVIDER.into(),
-            account: String::new(),
+            credential: String::new(),
             model: LEDGER_MODEL.into(),
             cwd: ANNOUNCED.into(),
             started_at: 1_000,
@@ -1558,7 +1558,7 @@ mod ledgered_once {
                     app.engage_autopilot(false);
                     app.settle_side_spend(ClientSpend {
                         provider: LEDGER_PROVIDER.into(),
-                        account: None,
+                        credential: None,
                         model: LEDGER_MODEL.into(),
                         purpose: LedgerPurpose::Extract,
                         usage: LEDGER_USAGE,

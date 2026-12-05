@@ -131,7 +131,7 @@ impl HistoryMerge {
 /// Who answered a request and what it cost, before it becomes a ledger row.
 pub struct Spend<'a> {
     pub provider: &'a str,
-    pub account: Option<&'a str>,
+    pub credential: Option<&'a str>,
     pub model: &'a str,
     pub purpose: LedgerPurpose,
     pub usage: TokenUsage,
@@ -146,7 +146,7 @@ impl<'a> Spend<'a> {
         match event {
             AgentEvent::TurnComplete(turn) => Some(Self {
                 provider: &turn.provider,
-                account: turn.account.as_deref(),
+                credential: turn.credential.as_deref(),
                 model: &turn.model,
                 purpose: turn.purpose,
                 usage: turn.usage,
@@ -160,10 +160,10 @@ impl<'a> Spend<'a> {
                 provider,
                 model,
                 purpose,
-                account,
+                credential,
             } => Some(Self {
                 provider,
-                account: account.as_deref(),
+                credential: credential.as_deref(),
                 model,
                 purpose: *purpose,
                 usage: *usage,
@@ -179,7 +179,7 @@ impl<'a> Spend<'a> {
                 ..
             } => Some(Self {
                 provider,
-                account: None,
+                credential: None,
                 model,
                 purpose: LedgerPurpose::Title,
                 usage: *usage,
@@ -221,7 +221,7 @@ impl<'a> Spend<'a> {
         let (provider, model) = spec.split_once('/').unwrap_or((chat_provider, spec));
         Some(Self {
             provider,
-            account: None,
+            credential: None,
             model,
             purpose: LedgerPurpose::Goal,
             usage,
@@ -248,7 +248,7 @@ impl<'a> Spend<'a> {
         }
         Some(TurnUsage {
             provider: self.provider.to_owned(),
-            account: self.account.unwrap_or_default().to_owned(),
+            credential: self.credential.unwrap_or_default().to_owned(),
             model: self.model.to_owned(),
             cwd: cwd.to_owned(),
             purpose: self.purpose,

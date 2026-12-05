@@ -210,6 +210,7 @@ test("streaming into the pinned fold updates its line without measuring or rende
 })
 
 test("a reveal scrolls to its row, marks it and says so, and the mark goes once the reader scrolls", async () => {
+  jest.useFakeTimers()
   const go = jest.spyOn(FlatList.prototype, "scrollToIndex").mockImplementation(() => {})
   const announce = jest.spyOn(AccessibilityInfo, "announceForAccessibility").mockImplementation(() => {})
   const done = jest.fn()

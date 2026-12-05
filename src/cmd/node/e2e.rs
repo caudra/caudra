@@ -5,7 +5,7 @@
 //! fresh, because a session's store resolves from the process's own.
 
 mod commissions;
-mod hub_accounts;
+mod hub_credentials;
 mod messaging;
 mod tui;
 mod tui_stack;
@@ -405,12 +405,22 @@ impl AcpConnector for NoSessions {
 
 /// A client for the hub on loopback, never through a proxy, and bounded by `timeout` when set.
 fn loopback_http(timeout: Option<Duration>) -> HttpClient {
-    let builder = client::builder(&ProxyRoute::direct()).unwrap();
+    // The server ends a connection a fixed time after it opened, and a request sent on a
+    // pooled connection as that close arrives is lost, so each request opens its own.
+    let builder = client::builder(&ProxyRoute::direct())
+        .unwrap()
+        .pool_max_idle_per_host(0);
     let builder = match timeout {
         Some(timeout) => builder.timeout(timeout),
         None => builder,
     };
     HttpClient::build(builder).unwrap()
+}
+
+/// A client for a long-lived stream from the hub on loopback, bounded by `idle` between reads.
+fn loopback_stream(idle: Duration) -> HttpClient {
+    let builder = client::builder(&ProxyRoute::direct()).unwrap();
+    HttpClient::build(builder.read_timeout(idle)).unwrap()
 }
 
 /// `caudra serve`'s server on `state`, with a browser signed in to it. `server` is `None` for

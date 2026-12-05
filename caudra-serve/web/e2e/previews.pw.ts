@@ -14,6 +14,8 @@ const exec = promisify(execFile)
 const FILES_PRELOAD = "metadata"
 /** What an audio player on a chat card loads before it plays. */
 const CHAT_PRELOAD = "none"
+/** The formats whose tabs choose between Preview, Split and Source rather than toggle the source. */
+const VIEW_CHOICES = new Set(["csv", "md"])
 
 /** Checks the preview of a `preview.<extension>` file in `scope`, where an audio player loads
  * `preload` before it plays. */
@@ -128,11 +130,12 @@ test("shared previews in Files and chat, with themed auto-sized HTML", async ({
     const panel = page.getByTestId("center-pane")
     await checkPreview(panel, extension, FILES_PRELOAD)
     if (extension !== "wav") {
-      await panel.getByRole("button", { name: "Source", exact: true }).click()
+      const choice = VIEW_CHOICES.has(extension) ? "radio" : "button"
+      await panel.getByRole(choice, { name: "Source", exact: true }).click()
       await expect(
         panel.getByRole("textbox", { name: `Editor for preview.${extension}`, exact: true })
       ).toBeVisible()
-      await panel.getByRole("button", { name: "Preview", exact: true }).click()
+      await panel.getByRole(choice, { name: "Preview", exact: true }).click()
       await checkPreview(panel, extension, FILES_PRELOAD)
     } else {
       await expect(panel.getByRole("textbox", { name: /Editor for/ })).toHaveCount(0)

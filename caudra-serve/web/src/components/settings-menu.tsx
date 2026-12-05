@@ -82,7 +82,7 @@ export function settingsActions(shell: Shell, online: boolean, webhooks: boolean
     ...(online
       ? [
           { id: "devices", label: "Open Devices", run: shell.openDevices },
-          { id: "accounts", label: "Open Accounts", run: shell.openAccounts },
+          { id: "credentials", label: "Open Credentials", run: shell.openCredentials },
           { id: "nodes", label: "Open Nodes", run: shell.openNodes },
           { id: "server-settings", label: `Open ${SERVER_SETTINGS}`, run: shell.openSettings },
           { id: "integrations", label: "Open Integrations", run: shell.openIntegrations },
@@ -101,7 +101,7 @@ export function settingsActions(shell: Shell, online: boolean, webhooks: boolean
 /** The page's settings and the server's administration, behind one button. `iconOnly` is the
  * button of the collapsed sidebar. */
 export function SettingsMenu({ iconOnly = false }: { iconOnly?: boolean }) {
-  const { openHelp, openDevices, openAccounts, openNodes, openSettings, openIntegrations, openConnect, openPush, openWebhooks, openInbox, askRestart } = useShell()
+  const { openHelp, openDevices, openCredentials, openNodes, openSettings, openIntegrations, openConnect, openPush, openWebhooks, openInbox, askRestart } = useShell()
   const online = useApp((state) => state.connection === "online")
   const webhooks = useApp(webhooksOn)
   const version = useApp(serverVersion)
@@ -195,9 +195,9 @@ export function SettingsMenu({ iconOnly = false }: { iconOnly?: boolean }) {
               <BellIcon />
               {NOTIFICATIONS}
             </DropdownMenuItem>
-            <DropdownMenuItem disabled={!online} onSelect={opens(openAccounts)} data-testid="open-accounts">
+            <DropdownMenuItem disabled={!online} onSelect={opens(openCredentials)} data-testid="open-credentials">
               <GaugeIcon />
-              Accounts…
+              Credentials…
             </DropdownMenuItem>
             {webhooks && (
               <DropdownMenuItem disabled={!online} onSelect={opens(openWebhooks)} data-testid="open-webhooks">

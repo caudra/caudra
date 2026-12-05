@@ -58,7 +58,7 @@ use crate::inbox;
 use crate::integrations;
 use crate::interfaces::PairInterface;
 use crate::lifetime::Lifetime;
-use crate::link::{self, HUB_HEADER_PREFIX, Selection, VaultQuota};
+use crate::link::{self, HUB_HEADER_PREFIX, Selection, VaultQuota, WORKTREES_SEGMENT};
 use crate::mail_ingress::{self, MailIngress};
 use crate::mail_stream;
 use crate::mail_tokens;
@@ -76,6 +76,7 @@ use crate::restart::{self, RESTART_PATH, Restarts};
 use crate::route::Route;
 use crate::terminal::TERMINAL_TICKET_PATH;
 use crate::websocket::{self, H3Upgrade};
+use crate::workbench::page::PAGE_SEGMENT;
 use crate::workbench::sheets::{
     SHEET_DROPPED_HEADER, SHEET_HASH_HEADER, SHEET_NUMBERS_HEADER, SHEET_READ_ONLY_HEADER,
     SHEET_SAVE_REFUSED_HEADER,
@@ -119,6 +120,12 @@ const FRAME_ROUTE: &str = "/f/{node}/{*path}";
 /// never reach the device token.
 pub(crate) const FRAME_SANDBOX: &str =
     "sandbox allow-scripts allow-popups allow-modals allow-downloads; frame-ancestors 'self'";
+/// [`FRAME_SANDBOX`] without `frame-ancestors`, for a worktree page and what it
+/// loads: its opaque origin matches no source, so a page could never frame its
+/// sibling pages, and with no cookie or origin of its own it holds nothing a
+/// framing site could abuse.
+pub(crate) const PAGE_SANDBOX: &str =
+    "sandbox allow-scripts allow-popups allow-modals allow-downloads";
 /// What the hub adds to every reply of a node's interfaces, which no page
 /// renders.
 pub(crate) const INTERFACE_SANDBOX: &str = "sandbox; default-src 'none'";
@@ -268,6 +275,10 @@ pub(crate) fn router(state: AppState) -> Router {
         .route_layer(middleware::from_fn(require_cli));
     let api = Router::new()
         .route(INFO_PATH, get(info))
+        .route(
+            crate::remote_images::PATH,
+            post(crate::remote_images::fetch),
+        )
         .route(RESTART_PATH, post(restart::restart))
         .route(TICKET_PATH, post(acp_socket::ticket))
         .route(EVENTS_PATH, get(events::stream))
@@ -672,7 +683,20 @@ async fn addressed(
     } else {
         Resource::Routes(selection.service)
     };
-    let node = reach(nodes, &id, &selection, requester, resource, action).await?;
+    let node = reach(nodes, &id, &selection, requester, resource, action)
+        .await
+        .map_err(|refusal| {
+            // An unrouteable page capability is indistinguishable from an unknown one,
+            // whether its node or its instance is missing.
+            if class == NodeClass::Frame
+                && refusal.status() == StatusCode::UNAUTHORIZED
+                && names_page(&path)
+            {
+                Box::new(StatusCode::NOT_FOUND.into_response())
+            } else {
+                refusal
+            }
+        })?;
     let routed = class.routed(&path);
     let relative = match request.uri().query() {
         Some(query) => format!("{routed}?{query}"),
@@ -761,11 +785,24 @@ fn strip_credentials(headers: &mut HeaderMap) {
     }
 }
 
+/// Whether `path`, relative to a node's prefix, is under a worktree page's
+/// capability.
+fn names_page(path: &str) -> bool {
+    let mut segments = path.split('/');
+    segments.next() == Some(WORKTREES_SEGMENT) && segments.nth(1) == Some(PAGE_SEGMENT)
+}
+
 /// The sandbox the hub joins to every reply under `path`, whoever made it:
 /// a node, or the hub refusing before the request reached one.
 fn sandbox_of(path: &str) -> Option<&'static str> {
     if path.starts_with(NODES_PREFIX) {
         Some(INTERFACE_SANDBOX)
+    } else if path
+        .strip_prefix(FRAMES_PREFIX)
+        .and_then(|within| within.split_once('/'))
+        .is_some_and(|(_, within)| names_page(within))
+    {
+        Some(PAGE_SANDBOX)
     } else if path.starts_with(FRAMES_PREFIX) || path.starts_with(remote_media::MEDIA_PREFIX) {
         Some(FRAME_SANDBOX)
     } else {
@@ -957,6 +994,9 @@ mod tests {
     const LEAKED_TICKET: &str = "nEvErLoGgEdTiCkEtnEvErLoGgEdTiCkEtnEvErLoG";
     const MEDIA_HASH: &str = "4d1e5c0f9b2a7d3e8c6f0a1b2c3d4e5f60718293a4b5c6d7e8f9011223344556";
     const WORKTREE_PLAY: &str = "/f/self/worktrees/AAAAAAAAAAAAAAAAAAAAAA/play";
+    const UNKNOWN_PAGE: &str = "/f/self/worktrees/AAAAAAAAAAAAAAAAAAAAAA/page/cap/_/a.html";
+    const PAGE_HELPER: &str =
+        "/f/node/worktrees/AAAAAAAAAAAAAAAAAAAAAA/page-helper/_/page-helper.js";
     const DOM_FRAME: &str = "/f/self/browser/project/dom/frame/capability";
     const DEVTOOLS: &str = "/f/self/browser/project/devtools/tab";
     const UNROUTED: &str = "unrouted";
@@ -1092,6 +1132,7 @@ mod tests {
     #[test_case(None, "/f/self", StatusCode::NOT_FOUND, FRAME_SANDBOX ; "frame_prefix_without_a_route")]
     #[test_case(Some(FOREIGN_HOST), DOM_FRAME, StatusCode::MISDIRECTED_REQUEST, FRAME_SANDBOX ; "frame_for_an_unknown_host")]
     #[test_case(None, "/remote-media/ticket/extra", StatusCode::NOT_FOUND, FRAME_SANDBOX ; "media_without_a_route")]
+    #[test_case(None, UNKNOWN_PAGE, StatusCode::NOT_FOUND, PAGE_SANDBOX ; "page_without_a_capability")]
     fn hub_refusal_under_a_node_prefix_runs_in_its_sandbox(
         host: Option<&str>,
         path: &str,
@@ -1113,6 +1154,16 @@ mod tests {
             .map(HeaderValue::as_bytes)
             .collect();
         assert_eq!(policies, [sandbox.as_bytes()]);
+    }
+
+    /// Only a worktree page may be framed by another page, which never shares
+    /// the hub's origin.
+    #[test_case(UNKNOWN_PAGE, PAGE_SANDBOX ; "page")]
+    #[test_case(PAGE_HELPER, FRAME_SANDBOX ; "page_helper")]
+    #[test_case(WORKTREE_PLAY, FRAME_SANDBOX ; "worktree_play")]
+    #[test_case(DOM_FRAME, FRAME_SANDBOX ; "dom_frame")]
+    fn frame_ancestors_are_left_open_for_pages_only(path: &str, sandbox: &str) {
+        assert_eq!(sandbox_of(path), Some(sandbox));
     }
 
     #[cfg(not(feature = "web-ui"))]

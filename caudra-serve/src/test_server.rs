@@ -502,6 +502,10 @@ impl TestServer {
             client: Client::builder()
                 .no_proxy()
                 .timeout(CLIENT_TIMEOUT)
+                // The server ends a connection a fixed time after it opened,
+                // and this runtime idles between requests, so the pool would
+                // never see that close and would reuse a dead connection.
+                .pool_max_idle_per_host(0)
                 .build()
                 .unwrap(),
             runtime: Builder::new_current_thread().enable_all().build().unwrap(),

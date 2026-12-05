@@ -22,7 +22,7 @@ use caudra_link::identity::random_id;
 use caudra_link::{
     HubPin, HubTrust, Invitation, LinkError, Management, NodeIdentity, PublicIdentity, TrustState,
 };
-use caudra_providers::accounts::hub::{HubCredentials, install_hub_credentials};
+use caudra_providers::credentials::hub::{HubLeases, install_hub_leases};
 use caudra_storage::StateDir;
 use caudra_storage::backups::back_up_link;
 use caudra_storage::private_file::PrivateFileError;
@@ -53,7 +53,7 @@ use crate::devices::Devices;
 use crate::instance::SERVE_DIRECTORY;
 #[cfg(unix)]
 use crate::instance::{SOCKET_DIRECTORY, SOCKET_FILE};
-use crate::manage::accounts::{self, Accounts};
+use crate::manage::credentials::{self, Credentials};
 use crate::manage::mcp::McpSignIns;
 use crate::node::{FRAMES_PREFIX, LocalNode, Node, NodeState};
 use crate::projects::Changing;
@@ -96,7 +96,7 @@ const MANAGING: &str = "manages this machine";
 const OPERATIONAL: &str = "does not manage this machine";
 const NO_MANAGE: &str = "may not manage this machine (--no-manage)";
 const MANAGES_LINE: &str =
-    "It manages this machine: its owner may change this machine's settings and accounts.";
+    "It manages this machine: its owner may change this machine's settings and credentials.";
 const NOT_MANAGING_LINE: &str =
     "It does not manage this machine. Hand it management with caudra link manage.";
 const NO_MANAGE_LINE: &str = "It may not manage this machine.";
@@ -627,8 +627,9 @@ impl LinkedProcess {
             frame_prefix: format!("{FRAMES_PREFIX}{}", node_id(&identity)),
             policy: Some(policy.clone()),
             diffs: Arc::default(),
+            pages: Default::default(),
             merges: Arc::default(),
-            accounts: Arc::new(Accounts::new(accounts::registry())),
+            credentials: Arc::new(Credentials::new(credentials::registry())),
             config_path: caudra_config::global_config_path(),
             managers: Some(store.managers()),
             limits,
@@ -652,7 +653,7 @@ impl LinkedProcess {
                 .clone()
                 .map(|host| Arc::new(host) as Arc<dyn Releases>),
         };
-        install_hub_credentials(Arc::clone(store.hub_leases()) as Arc<dyn HubCredentials>);
+        install_hub_leases(Arc::clone(store.hub_leases()) as Arc<dyn HubLeases>);
         runtime.spawn(reread_lent_mcp(
             store.hub_leases().mcp_changes(),
             Arc::clone(&acp),

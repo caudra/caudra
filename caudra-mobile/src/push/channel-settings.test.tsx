@@ -6,6 +6,7 @@ import { createStore } from "zustand/vanilla"
 import { signedIn } from "@/lib/api"
 import type { Fetch, TokenStorage } from "@/store"
 import SettingsScreen from "~/app/settings"
+import { FOLLOWS_PATH } from "~/push/live"
 import { createPushManager, PushProvider } from "~/push/provider"
 import { DISTRIBUTOR_REQUIRED } from "~/push/registration"
 import type { Registry, RegistryState } from "~/servers/registry"
@@ -79,7 +80,10 @@ async function renderWithPush(children: ReactNode) {
 
 beforeEach(() => {
   storage = memoryStorage()
-  fetch.mockReset().mockImplementation(async (_path, init) => init?.method ? new Response(null, { status: 204 }) : Response.json({ public_key: VAPID_KEY, last_accepted: null }))
+  fetch.mockReset().mockImplementation(async (path, init) => {
+    if (path === FOLLOWS_PATH) return Response.json({ follows: [] })
+    return init?.method ? new Response(null, { status: 204 }) : Response.json({ public_key: VAPID_KEY, last_accepted: null })
+  })
   jest.clearAllMocks()
 })
 

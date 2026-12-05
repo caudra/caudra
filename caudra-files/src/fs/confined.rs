@@ -302,10 +302,7 @@ impl Root {
         let Ok(path) = self.resolve(relative) else {
             return false;
         };
-        path.strip_prefix(&self.path)
-            .ok()
-            .and_then(Path::to_str)
-            .map(|inside| inside.replace('\\', "/"))
+        self.inside(&path)
             .is_some_and(|inside| inside != relative && self.ignored_as_written(&inside))
     }
 
@@ -392,17 +389,32 @@ impl Root {
         if relative.is_empty() {
             return Err(Error::Path);
         }
-        let bound = bound(&path);
-        let file = open_no_follow(&path)?;
-        if file.metadata()?.len() > bound.bytes() {
-            return Err(bound.exceeded());
+        read_resolved(&path, bound(&path))
+    }
+
+    /// [`Root::read`] of the file `relative` resolves to, `None` unless
+    /// `accept` takes that file's root-relative path. The file read is the one
+    /// `accept` saw, never resolved again.
+    pub fn read_accepted(
+        &self,
+        relative: &str,
+        accept: impl FnOnce(&str) -> bool,
+    ) -> Result<Option<Vec<u8>>, Error> {
+        let path = self.resolve(relative)?;
+        if relative.is_empty() {
+            return Err(Error::Path);
         }
-        let mut bytes = Vec::new();
-        file.take(bound.bytes() + 1).read_to_end(&mut bytes)?;
-        if bytes.len() as u64 > bound.bytes() {
-            return Err(bound.exceeded());
+        if !self.inside(&path).is_some_and(|inside| accept(&inside)) {
+            return Ok(None);
         }
-        Ok(bytes)
+        read_resolved(&path, Bound::File).map(Some)
+    }
+
+    fn inside(&self, path: &Path) -> Option<String> {
+        path.strip_prefix(&self.path)
+            .ok()
+            .and_then(Path::to_str)
+            .map(|inside| inside.replace('\\', "/"))
     }
 
     pub fn read_link(&self, relative: &str) -> Result<Vec<u8>, Error> {
@@ -781,6 +793,19 @@ pub fn open_no_follow(path: &Path) -> Result<File, Error> {
         return Err(Error::Path);
     }
     Ok(file)
+}
+
+fn read_resolved(path: &Path, bound: Bound) -> Result<Vec<u8>, Error> {
+    let file = open_no_follow(path)?;
+    if file.metadata()?.len() > bound.bytes() {
+        return Err(bound.exceeded());
+    }
+    let mut bytes = Vec::new();
+    file.take(bound.bytes() + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > bound.bytes() {
+        return Err(bound.exceeded());
+    }
+    Ok(bytes)
 }
 
 /// A walk of `path` with dotfiles, and with ignored entries only with
@@ -1426,6 +1451,30 @@ mod tests {
         let bytes = root.read_whole(relative)?;
         assert_eq!(bytes.len() as u64, size);
         Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test_case(true; "accepted")]
+    #[test_case(false; "refused")]
+    fn read_accepted_judges_the_file_a_link_resolves_to(accepted: bool) {
+        let directory = TempDir::new().unwrap();
+        let root = Root::new(directory.path()).unwrap();
+        fs::create_dir(directory.path().join(FOLDER)).unwrap();
+        fs::write(directory.path().join(FOLDER).join(FILE), FILE).unwrap();
+        symlink(
+            Path::new(FOLDER).join(FILE),
+            directory.path().join(LINKED_FILE),
+        )
+        .unwrap();
+        let mut judged = String::new();
+        let read = root
+            .read_accepted(LINKED_FILE, |inside| {
+                judged = inside.to_owned();
+                accepted
+            })
+            .unwrap();
+        assert_eq!(judged, format!("{FOLDER}/{FILE}"));
+        assert_eq!(read, accepted.then(|| FILE.as_bytes().to_vec()));
     }
 
     #[test]

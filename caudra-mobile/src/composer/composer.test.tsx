@@ -22,6 +22,7 @@ import { DISCARD_QUESTION, PASTE_TITLE } from "~/composer/paste-editor"
 import { nativeNotifier } from "~/servers/notifier"
 import { openStore } from "~/test/chat-session"
 import { quietStore } from "~/test/quiet-store"
+import { doubleTap } from "~/test/double-tap"
 
 const SESSION = "s1"
 const PROMPT = "Explain the failing test"
@@ -96,7 +97,7 @@ test("Save edits the owner's entry once and restores even text added while it wa
   answerQueue(store, changeOwnerQueue)
   await fireEvent.changeText(screen.getByTestId("prompt"), EDITED)
   const save = screen.getByRole("button", { name: EDIT_SAVE })
-  await act(() => { fireEvent.press(save); fireEvent.press(save) })
+  await doubleTap(save)
   expect(changeOwnerQueue.mock.calls).toEqual([[SESSION, QUEUE.revision, { kind: "edit", id: QUEUE.items[0].id, prompt: [{ type: "text", text: EDITED }] }]])
   await act(async () => {
     store.getState().updateOutsideDraft(SESSION, (draft) => ({ ...draft, text: `${draft.text}\n${PASTED}` }))
@@ -126,7 +127,7 @@ test("other rows cannot replace an edit, and a prompt starting during Save waits
   const answer = Promise.withResolvers<QueueMutation>()
   answerQueue(store, () => answer.promise)
   const submitDraft = jest.fn<AppState["submitDraft"]>(() => true)
-  store.setState({ submitDraft })
+  await act(() => store.setState({ submitDraft }))
   await fireEvent.press(screen.getByTestId("queued-menu"))
   expect(screen.queryByTestId("queued-edit")).toBeNull()
   expect(screen.getByTestId("queued-delete")).toBeOnTheScreen()
@@ -155,7 +156,7 @@ test("when the entry starts, Send submits the edit once and never the restored d
   })
   expect(screen.getByText(EDIT_GONE)).toBeOnTheScreen()
   const send = screen.getByRole("button", { name: EDIT_SEND })
-  await act(() => { fireEvent.press(send); fireEvent.press(send) })
+  await doubleTap(send)
   expect(submitDraft.mock.calls).toEqual([[SESSION, expect.objectContaining({ text: QUEUED }), SEND_DELIVERY.next]])
   expect(screen.getByTestId("prompt")).toHaveDisplayValue(PROMPT)
 })
@@ -228,10 +229,7 @@ test("a second tap on Send before the screen catches up sends nothing more", asy
 
   await fireEvent.changeText(screen.getByTestId("prompt"), PROMPT)
   const send = screen.getByTestId("send")
-  await act(() => {
-    fireEvent.press(send)
-    fireEvent.press(send)
-  })
+  await doubleTap(send)
   expect(store.getState().outbox.map((entry) => entry.text)).toEqual([PROMPT])
 })
 

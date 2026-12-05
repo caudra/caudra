@@ -1,7 +1,7 @@
 //! The hub's own quota readings of the subscriptions its vault stores,
-//! which `/api/hub-accounts` lists beside each node's reading and never adds
+//! which `/api/hub-credentials` lists beside each node's reading and never adds
 //! to them. A read of the list only shows what was read: `POST
-//! /api/hub-accounts/refresh` asks the providers, and answers before they do.
+//! /api/hub-credentials/refresh` asks the providers, and answers before they do.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -10,26 +10,26 @@ use std::time::Duration;
 
 use caudra_link::control::QuotaWindowReading;
 use caudra_providers::AgentError;
-use caudra_providers::accounts::{AccountCredential, QUOTA_STALE, QuotaWindow};
+use caudra_providers::credentials::{QUOTA_STALE, QuotaWindow, ResolvedCredential};
 use caudra_storage::StateDir;
-use caudra_storage::accounts::{AccountId, load_account};
 use caudra_storage::auth::now_millis;
+use caudra_storage::credentials::{CredentialId, load_credential};
 use serde::Serialize;
 
-use super::hub_accounts::Assignment;
+use super::hub_credentials::Assignment;
 use crate::Access;
-use crate::manage::accounts::{AccountSource, reading_due};
+use crate::manage::credentials::{PoolSource, reading_due};
 
 const FULL_PERCENT: f32 = 100.0;
 const SIGN_IN_REFUSED_STATUSES: [u16; 2] = [401, 403];
 pub(crate) const SIGN_IN_REFUSED: &str =
-    "The provider refused the account's sign-in. Sign in to it again on this server.";
+    "The provider refused the credential's sign-in. Sign in to it again on this server.";
 const UNREACHABLE: &str = "The provider could not be reached.";
 const UNREADABLE: &str = "This server could not read the quota. See its log.";
-const NOT_STORED: &str = "This server no longer stores the account.";
+const NOT_STORED: &str = "This server no longer stores the credential.";
 /// What the log says of a failed read, which never quotes the provider's
-/// answer: it may echo a credential or an account's email.
-const NO_READING: &str = "no quota reading of a hub account";
+/// answer: it may echo a credential or a credential's email.
+const NO_READING: &str = "no quota reading of a hub credential";
 const ASK_WITHIN: Duration = Duration::from_secs(10);
 const REPORT_WITHIN: Duration = Duration::from_secs(20);
 
@@ -83,7 +83,7 @@ struct Entry {
 
 impl Entry {
     /// When the provider last reported windows, in Unix milliseconds, 0 for
-    /// never: a failure or an account with no quota leaves the next refresh
+    /// never: a failure or a credential with no quota leaves the next refresh
     /// free to ask again.
     fn read_at_ms(&self) -> u64 {
         match &self.last {
@@ -95,7 +95,7 @@ impl Entry {
 
 /// The hub's readings, in memory only, and the refresh that renews them.
 pub(crate) struct VaultQuota {
-    source: Arc<dyn AccountSource>,
+    source: Arc<dyn PoolSource>,
     entries: Mutex<BTreeMap<Assignment, Entry>>,
     refreshing: AtomicBool,
     pub deadlines: NodeDeadlines,
@@ -123,7 +123,7 @@ pub(crate) enum LastReading {
         stale: bool,
         windows: Vec<QuotaWindowReading>,
     },
-    /// The provider reports no quota for the account.
+    /// The provider reports no quota for the credential.
     Unsupported,
     Failed {
         reason: String,
@@ -131,7 +131,7 @@ pub(crate) enum LastReading {
 }
 
 impl VaultQuota {
-    pub(crate) fn new(source: Arc<dyn AccountSource>, deadlines: NodeDeadlines) -> Self {
+    pub(crate) fn new(source: Arc<dyn PoolSource>, deadlines: NodeDeadlines) -> Self {
         Self {
             source,
             entries: Mutex::default(),
@@ -140,10 +140,10 @@ impl VaultQuota {
         }
     }
 
-    /// The hub's reading of `account`, as it stands at `now_ms`.
-    pub(crate) fn reading(&self, account: &Assignment, now_ms: u64) -> HubReading {
+    /// The hub's reading of `credential`, as it stands at `now_ms`.
+    pub(crate) fn reading(&self, credential: &Assignment, now_ms: u64) -> HubReading {
         let entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
-        let entry = entries.get(account);
+        let entry = entries.get(credential);
         HubReading {
             reading: entry.is_some_and(|entry| entry.reading),
             last: match entry.and_then(|entry| entry.last.as_ref()) {
@@ -183,10 +183,10 @@ impl VaultQuota {
         (!self.refreshing.swap(true, Ordering::AcqRel)).then(|| Refresh(Arc::clone(self)))
     }
 
-    fn read(&self, store: &StateDir, account: &Assignment) -> Outcome {
-        let id = AccountId::new(&account.provider, account.account.clone());
-        let credential = match load_account(store, &id) {
-            Ok(Some(stored)) => AccountCredential::stored_at(store.clone(), id, stored),
+    fn read(&self, store: &StateDir, assignment: &Assignment) -> Outcome {
+        let id = CredentialId::new(&assignment.provider, assignment.credential.clone());
+        let credential = match load_credential(store, &id) {
+            Ok(Some(stored)) => ResolvedCredential::stored_at(store.clone(), id, stored),
             Ok(None) => {
                 return Outcome::Failed {
                     reason: NOT_STORED.to_owned(),
@@ -194,8 +194,8 @@ impl VaultQuota {
             }
             Err(error) => {
                 tracing::warn!(
-                    provider = %account.provider,
-                    account = %account.account,
+                    provider = %assignment.provider,
+                    credential = %assignment.credential,
                     %error,
                     "{NO_READING}"
                 );
@@ -212,8 +212,8 @@ impl VaultQuota {
             Ok(_) => Outcome::Unsupported,
             Err(error) => {
                 tracing::warn!(
-                    provider = %account.provider,
-                    account = %account.account,
+                    provider = %assignment.provider,
+                    credential = %assignment.credential,
                     kind = error.kind(),
                     status = error.status(),
                     "{NO_READING}"
@@ -233,8 +233,8 @@ pub(crate) struct Refresh(Arc<VaultQuota>);
 
 impl Refresh {
     /// Reads each of `subscriptions` whose reading is [`reading_due`] as the
-    /// account store at `store` holds it, one after another, and forgets the
-    /// readings of accounts it no longer stores. Blocks until the providers
+    /// credential store at `store` holds it, one after another, and forgets the
+    /// readings of credentials it no longer stores. Blocks until the providers
     /// answer.
     pub(crate) fn run(&self, store: &StateDir, subscriptions: Vec<Assignment>) {
         let due: Vec<Assignment> = {
@@ -244,25 +244,25 @@ impl Refresh {
                 .entries
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            entries.retain(|account, _| kept.contains(account));
+            entries.retain(|credential, _| kept.contains(credential));
             let now_ms = now_millis();
             subscriptions
                 .into_iter()
-                .filter(|account| {
-                    let entry = entries.entry(account.clone()).or_default();
+                .filter(|credential| {
+                    let entry = entries.entry(credential.clone()).or_default();
                     entry.reading = reading_due(entry.read_at_ms(), now_ms);
                     entry.reading
                 })
                 .collect()
         };
-        for account in due {
-            let outcome = self.0.read(store, &account);
+        for credential in due {
+            let outcome = self.0.read(store, &credential);
             let mut entries = self
                 .0
                 .entries
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            let entry = entries.entry(account).or_default();
+            let entry = entries.entry(credential).or_default();
             entry.reading = false;
             entry.last = Some(outcome);
         }

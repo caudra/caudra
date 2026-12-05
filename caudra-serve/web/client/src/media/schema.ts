@@ -9,6 +9,10 @@ const FILE_QUERY = "\\?path=[^&#]+&"
 const VERSION_QUERY = "(v=[a-f0-9]{32}&)?"
 /** A worktree path a download names, which is empty for the whole worktree. */
 const DOWNLOAD_QUERY = "\\?path=[^&#]*&"
+/** The unguessable path segment that alone grants a frame a worktree page and what it loads. */
+const PAGE_CAPABILITY = "[A-Za-z0-9_-]{22,128}"
+/** The instance a page's path names, or `_` for the node's own. */
+const PAGE_INSTANCE = "[A-Za-z0-9_%+.-]+"
 
 /** A ticketed URL of a stored file or a worktree file in any node's frame
  * content. */
@@ -89,6 +93,18 @@ export const downloadTicketSchema = z.strictObject({
 export const svgFrameTicketSchema = z.strictObject({
   url: z.string().regex(ticketUrl(`(${MEDIA}svg-frame\\?|${WORKTREE_FILE}svg-frame${FILE_QUERY})`)),
 })
+export const pageCapabilitySchema = z.string().regex(new RegExp(`^${PAGE_CAPABILITY}$`))
+export const remoteContentSchema = z.strictObject({ allowed: z.boolean(), remembered: z.boolean() })
+/** A worktree page the server minted: the frame address that serves it, whose path holds the
+ * capability, and whether the page may load remote content. */
+export const pageReplySchema = z
+  .strictObject({
+    url: z.string().regex(new RegExp(`^\\/f\\/${NODE_ID_SOURCE}\\/${WORKTREE_FILE}page\\/${PAGE_CAPABILITY}\\/${PAGE_INSTANCE}\\/[^?#]*$`)),
+    capability: pageCapabilitySchema,
+    remote: remoteContentSchema,
+  })
+  .refine((page) => page.url.includes(`/page/${page.capability}/`), "The page address must hold its capability")
+export const rememberedRemoteSchema = z.strictObject({ remembered: z.boolean() })
 
 export function mediaUrl(hash: string, node?: NodeId, instance?: string): string {
   return instancePath(`${nodePrefix(node)}/media/${mediaHashSchema.parse(hash)}`, instance)
@@ -106,3 +122,5 @@ export type SheetOutput = z.infer<typeof sheetOutputSchema>
 export type DrawingOutput = z.infer<typeof drawingOutputSchema>
 export type GraphOutput = z.infer<typeof graphOutputSchema>
 export type DrawingCamera = NonNullable<DrawingOutput["camera"]>
+export type PageReply = z.infer<typeof pageReplySchema>
+export type RemoteContent = z.infer<typeof remoteContentSchema>

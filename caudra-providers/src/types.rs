@@ -22,7 +22,7 @@ use caudra_storage::thinking::{EFFORT_NONE, StoredThinking, effort_rank};
 use caudra_storage::tool_outputs::ToolOutputRef;
 use serde::{Deserialize, Serialize};
 
-use crate::accounts::{AccountSwitch, CrossRoute, QuotaWindow, RoutedAccount, WindowKind};
+use crate::credentials::{CredentialSwitch, CrossRoute, QuotaWindow, RoutedCredential, WindowKind};
 use serde_json::{Map, Value, json};
 use strum::{Display, IntoStaticStr};
 use tracing::warn;
@@ -1456,13 +1456,13 @@ pub enum ProviderEvent {
         total: u32,
         cache: u32,
     },
-    /// The account a request goes to, sent before it does, and again once its
-    /// response changed what the account has left. `switch` is set when a
-    /// conversation moved from another account.
-    AccountRouted {
-        account: RoutedAccount,
+    /// The credential a request goes to, sent before it does, and again once its
+    /// response changed what the credential has left. `switch` is set when a
+    /// conversation moved from another credential.
+    CredentialRouted {
+        credential: RoutedCredential,
         #[serde(skip_serializing_if = "Option::is_none")]
-        switch: Option<AccountSwitch>,
+        switch: Option<CredentialSwitch>,
     },
 }
 
@@ -2095,24 +2095,26 @@ pub struct StreamResponse {
     pub stop_reason: Option<StopReason>,
     pub tool_name_aliases: Option<ToolNameAliases>,
     pub invalid_tool_inputs: HashMap<String, InvalidToolInput>,
-    /// The account that served the request, set by the routing provider.
-    pub account: Option<RoutedAccount>,
+    /// The credential that served the request, set by the routing provider.
+    pub credential: Option<RoutedCredential>,
     /// Quota windows the response headers reported, which the routing
     /// provider takes before the response leaves it.
     pub quota: Vec<QuotaWindow>,
 }
 
 impl StreamResponse {
-    /// Who pays for this response: the account that served it, else whatever
+    /// Who pays for this response: the credential that served it, else whatever
     /// the model was resolved with.
     pub fn billing(&self, model: &Model) -> Billing {
-        self.account
+        self.credential
             .as_ref()
-            .map_or(model.billing, |account| account.billing)
+            .map_or(model.billing, |credential| credential.billing)
     }
 
-    pub fn account_name(&self) -> Option<String> {
-        self.account.as_ref().map(|account| account.name.clone())
+    pub fn credential_name(&self) -> Option<String> {
+        self.credential
+            .as_ref()
+            .map(|credential| credential.name.clone())
     }
 }
 

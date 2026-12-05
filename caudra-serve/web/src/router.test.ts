@@ -79,7 +79,7 @@ test("any other address opens nothing", async () => {
 test.each([
   ["/nodes", true],
   ["/nodes/self/overview", true],
-  [`/nodes/${"g".repeat(43)}/accounts`, true],
+  [`/nodes/${"g".repeat(43)}/credentials`, true],
   ["/hub/devices", true],
   ["/hub/integrations", true],
   ["/hub/connect", true],

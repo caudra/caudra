@@ -1,6 +1,6 @@
 use std::sync::{Arc, Mutex, PoisonError};
 
-use caudra_providers::accounts::hub::{
+use caudra_providers::credentials::hub::{
     LentMcpAuth, LentMcpCredential, LentMcpRefusal, lent_mcp_credential,
 };
 use caudra_storage::StateDir;

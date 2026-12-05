@@ -49,7 +49,7 @@ use crate::ownership::SessionOwnership;
 use crate::policy::{ConnectionPolicy, PolicySource, RemotePolicy};
 use crate::server::{AcpHost, CONNECTION_BUDGET_BYTES, Discovery, serve_on};
 use crate::tabs::TabChannel;
-use crate::test_support::{FRAME_TIMEOUT, SELECTED_SPEC, StopsInto, TestAccounts};
+use crate::test_support::{FRAME_TIMEOUT, SELECTED_SPEC, StopsInto, TestCredentials};
 use crate::transport::UNLIMITED_LINE_BYTES;
 use crate::{AcpParams, AcpRuntime, AcpRuntimeGuard, AcpRuntimeResolver, locked};
 
@@ -539,7 +539,7 @@ fn params(spec: &str, models: &Models) -> AcpParams {
         permission_mode: None,
         model_policy: Arc::new(ModelPolicy::default()),
         runtime_resolver: resolver,
-        accounts: TestAccounts::new(true),
+        credentials: TestCredentials::new(true),
         stored_tools: Arc::default(),
         start_steps: None,
         start_threads: None,

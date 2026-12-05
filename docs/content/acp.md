@@ -40,22 +40,22 @@ caudra --auto acp
 
 `-m` / `--model` picks the model new sessions open on. `--yolo` and `--auto` set the starting [permission mode](#config-options) and work on either side of `acp`. `--login` signs in as `caudra auth login` does and exits instead of serving. Other flags go before the subcommand, and [`caudra acp`](/docs/cli/#caudra-acp) lists the ones that also work after it. `--automation` and `--autopilot` are refused with `acp`.
 
-Providers and permissions come from your normal Caudra config, and accounts from `caudra auth login`. See [providers](/docs/providers/).
+ACP uses your normal [provider configuration](/docs/providers/) and permissions.
 
 ## Authentication
 
-Caudra uses the provider accounts that `caudra auth login` signs in, the same accounts the TUI uses. `initialize` offers one auth method, `caudra-login`, in the form the editor can run:
+ACP and the TUI share [provider credentials](/docs/credentials/). `initialize` offers one auth method, `caudra-login`, in the form the editor can run:
 
 | Editor advertises | Auth method |
 | --- | --- |
 | `clientCapabilities.auth.terminal: true` | `type: "terminal"` with `args: ["--login"]`. The editor runs its `caudra acp` command with `--login` added, which opens the provider picker of `caudra auth login`. |
 | Anything else | A plain method whose `_meta["terminal-auth"]` holds `command` (the path of the running `caudra`), `args: ["auth", "login"]`, and `label`. Zed reads this form. |
 
-A session needs credentials for the provider of its model. `session/new`, `session/load`, `session/resume`, and `session/fork` check this before they start anything. When the provider has no account, the request fails with `auth_required` (`-32000`), and `message` and `data.details` say which `caudra auth login` command to run. Credentials a provider rejects during a turn fail the prompt the same way. Local providers such as Ollama need no key, so they always pass.
+A session needs credentials for the provider of its model. `session/new`, `session/load`, `session/resume`, and `session/fork` check this before they start anything. When the provider has no credential, the request fails with `auth_required` (`-32000`), and `message` and `data.details` say which `caudra auth login` command to run. Credentials a provider rejects during a turn fail the prompt the same way. Local providers such as Ollama need no key, so they always pass.
 
-`authenticate` with `methodId: "caudra-login"` reads your accounts again after you sign in. It also resolves the default model again, the way `caudra acp` did at startup, and adds the models of the providers you signed in to. It answers `{}` when the default model now has credentials, and `auth_required` with details when it still has none. Any other method id gets `invalid_params`. Caudra does not offer `logout`. Run `caudra auth logout` in a terminal instead.
+`authenticate` with `methodId: "caudra-login"` reads your credentials again after you sign in. It also resolves the default model again, the way `caudra acp` did at startup, and adds the models of the providers you signed in to. It answers `{}` when the default model now has credentials, and `auth_required` with details when it still has none. Any other method id gets `invalid_params`. Caudra does not offer `logout`. Run `caudra auth logout` in a terminal instead.
 
-When no provider is signed in and neither `-m` nor `default_model` names a model, `caudra acp` still starts, so the editor can connect and offer the sign-in. A custom provider with an account counts as signed in, and new sessions open on one of its models, as [Default model](/docs/quick-start/#default-model-optional) describes.
+When no provider is signed in and neither `-m` nor `default_model` names a model, `caudra acp` still starts, so the editor can connect and offer the sign-in. A custom provider with a credential counts as signed in, and new sessions open on one of its models, as [Default model](/docs/quick-start/#default-model-optional) describes.
 
 ## What works
 
@@ -298,7 +298,7 @@ A session loaded again reads its goal and autopilot from the owner or saved sess
 
 #### Session notices
 
-Structured clients whose session lists `session/notices` get the rows the TUI writes into a session as `_caudra/event` events of type `notice`. These cover goal checks and results, autopilot rows, model reroutes, account switches, and reminders and messages Caudra added to the conversation. Each event has `kind`, `tone` (`info`, `success`, `warning`, `error`, or `autopilot`), and `text`. `observation: true` marks text the model was shown, whose first line is its title. A later notice with the same `slot` replaces the earlier row. Without a `slot`, show one row per `eventId`, even if two rows have the same text.
+Structured clients whose session lists `session/notices` get the rows the TUI writes into a session as `_caudra/event` events of type `notice`. These cover goal checks and results, autopilot rows, model reroutes, credential switches, and reminders and messages Caudra added to the conversation. Each event has `kind`, `tone` (`info`, `success`, `warning`, `error`, or `autopilot`), and `text`. `observation: true` marks text the model was shown, whose first line is its title. A later notice with the same `slot` replaces the earlier row. Without a `slot`, show one row per `eventId`, even if two rows have the same text.
 
 Live notices carry the run's `runId`, and a connection that attaches mid-turn gets each one once. A load replays the saved ones after the message they follow, with a `null` `runId`. Notices that only report a wait, such as a deferred goal check, are not saved.
 
@@ -379,7 +379,7 @@ An editor can show models before it opens a session. The `initialize` response c
 | `fast` | Whether the model sells fast mode |
 | `favorite` | `true` for a model you marked as a favorite. Other models leave the field out. Experimental |
 
-The list holds the models known when the editor initializes. `_caudra/models/list` answers with the same `models` and `defaultModel` at any time after `initialize`, with no session. Caudra also sends the `_caudra/models/changed` notification with the same params whenever discovery or a sign-in adds models, or the favorites change. It also sends one when the default model had no account and discovery listed a model that has one, which becomes the new `defaultModel`. An editor that does not know these extension methods ignores them.
+The list holds the models known when the editor initializes. `_caudra/models/list` answers with the same `models` and `defaultModel` at any time after `initialize`, with no session. Caudra also sends the `_caudra/models/changed` notification with the same params whenever discovery or a sign-in adds models, or the favorites change. It also sends one when the default model had no credential and discovery listed a model that has one, which becomes the new `defaultModel`. An editor that does not know these extension methods ignores them.
 
 Favorites are the [favorite models](/docs/providers/#model-jobs) you star with `Ctrl+F` in `/model`, saved globally, so the TUI and every editor share them. The experimental `_caudra/models/favorite` request takes `modelId`, a `provider/model-id` spec, and `favorite`, a boolean. It marks or unmarks the model, saves the favorites, and answers with the catalog as `_caudra/models/list` does. Marking a model that `_caudra/models/list` does not list fails with `invalid_params`. Unmarking works for any model, so a favorite whose provider is gone can still be removed. Each `_caudra/models/list` reads the saved favorites again, so a star set in the TUI shows up there, and every connected editor gets `_caudra/models/changed` when the favorites differ from what it last heard.
 
@@ -776,7 +776,7 @@ A line on stdin that is not JSON is skipped. A line over 64 MiB is skipped too, 
 A desktop app or orchestrator such as [Orca](https://github.com/stablyai/orca) runs Caudra the way an editor does, and uses these parts of the protocol:
 
 - **Launch.** Run `caudra acp` with the session's working directory in `session/new`. Put flags before the subcommand: `caudra --yolo acp` for full access, `caudra --auto acp` for auto mode, and `caudra -m provider/model-id acp` for the starting model. Caudra speaks protocol version 1 and needs no client file system or terminal capabilities, because it runs its own tools.
-- **Sign-in.** Run `caudra auth login`, or `caudra acp --login`, in a terminal for the person. After it exits, call `authenticate` with `caudra-login` and retry the session request. Session requests fail with `-32000` and `data.details` while the model's provider has no account. See [Authentication](#authentication).
+- **Sign-in.** Run `caudra auth login`, or `caudra acp --login`, in a terminal for the person. After it exits, call `authenticate` with `caudra-login` and retry the session request. Session requests fail with `-32000` and `data.details` while the model's provider has no credential. See [Authentication](#authentication).
 - **Models without a session.** Read `_meta.caudra.models` and `_meta.caudra.defaultModel` from `initialize`, or call `_caudra/models/list`, and listen for `_caudra/models/changed`. Each model lists its context window and effort levels. See [Model catalog](#model-catalog).
 - **Pickers.** Find the options by category: `model`, `thought_level` for effort, and `mode`. The `permissions` option has no category. See [Config options](#config-options).
 - **Turn identity.** Send your own id in `session/prompt` `_meta.promptId`. Caudra echoes it in `_meta.caudra.promptId` on every update of the turn and in the response. See [Prompts, cancellation, and steering](#prompts-cancellation-and-steering).

@@ -35,7 +35,8 @@ import { rehypeStreamReveal } from "@/chat/stream-reveal"
 import { rehypeTaskStates } from "#web/chat/task-states"
 import { cn } from "#web/lib/utils"
 import { useMediaCwd, useMediaTarget } from "#web/media/context"
-import { markdownImagePath } from "@/media/model"
+import { markdownImagePath, type FileSource, type RevisionSource } from "@/media/model"
+import type { InstanceTarget } from "@/nodes/routing"
 import { ImageThumbnail } from "#web/media/row"
 import { MediaResolver, RemoteImage, RemoteVideo } from "#web/media/remote"
 import "#web/chat/streaming.css"
@@ -139,36 +140,74 @@ function Link({ href, children }: { href: string; children: ReactNode }) {
   )
 }
 
-/** Whether a local image shows. A Markdown file's preview turns it off,
- * since its paths start from the file rather than the session. */
+/** Whether a local image shows. A Markdown preview without a file of its own
+ * turns it off, since its paths start from the file rather than the session. */
 export const LocalImages = createContext(true)
+/** Where a Markdown file's preview reads an image its text names by a path,
+ * which starts from the file's folder: null where it reads none. */
+export const ImagesBeside = createContext<((src: string) => FileSource | RevisionSource | null) | null>(null)
+/** How a Markdown file's preview follows a link that is no web address: the
+ * action for `href`, or null where the link stays text. */
+export const LocalLinks = createContext<((href: string) => (() => void) | null) | null>(null)
+/** Counts the remote images a preview shows: each calls it with its address
+ * while it shows, and the function it returns once it goes. */
+export const RemoteImages = createContext<((url: string) => () => void) | null>(null)
+/** What a remote image is drawn as once the person allowed a file's preview to
+ * load remote content: `fallback` is the image as it shows when blocked. Null,
+ * as everywhere outside such a preview, keeps every remote image unfetched. */
+export type RemoteImageLoader = ComponentType<{ url: string; alt: string | undefined; fallback: ReactNode }>
+export const LoadRemoteImages = createContext<RemoteImageLoader | null>(null)
 
-/** A remote image as a link to it, never fetched, or as its label inside
- * another link, such as a badge. A local one as a thumbnail read through the
- * session's worktree, opening in the viewer. One without a source, as a
- * streaming reply's half-written image has, as its label alone. */
+/** A remote image, unfetched unless a preview loads it: a link to it, or its
+ * label inside another link, such as a badge. */
+function RemoteImageLink({ url, alt, insideLink }: { url: string; alt: string | undefined; insideLink: boolean }) {
+  const count = useContext(RemoteImages)
+  const Loader = useContext(LoadRemoteImages)
+  useEffect(() => count?.(url), [count, url])
+  const label = (
+    <>
+      <ImageIcon aria-hidden className="mr-1 inline size-4 align-text-bottom" />
+      Remote image: {alt || url}
+    </>
+  )
+  const blocked = insideLink ? label : <Link href={url}>{label}</Link>
+  return Loader ? <Loader url={url} alt={alt} fallback={blocked} /> : blocked
+}
+
+/** A remote image as a link to it, or as its label inside another link. A
+ * local one as a thumbnail read through the session's worktree, or beside the
+ * Markdown file a preview shows, opening in the viewer. One without a source,
+ * as a streaming reply's half-written image has, as its label alone. */
 function MarkdownImage({ src, alt }: { src: unknown; alt: string | undefined }) {
   const cwd = useMediaCwd()
   const target = useMediaTarget()
   const local = useContext(LocalImages)
+  const beside = useContext(ImagesBeside)
   const insideLink = useContext(InsideLink)
   const resolver = useContext(MediaResolver)
   if (!src) return <span>{alt}</span>
   const resolved = typeof src === "string" ? resolver?.resolve(src) : null
   if (resolved) return <RemoteImage url={resolved} alt={alt} linked={insideLink} />
   const remote = linkable(src)
-  if (remote !== null) {
-    const label = (
-      <>
-        <ImageIcon aria-hidden className="mr-1 inline size-4 align-text-bottom" />
-        Remote image: {alt || remote}
-      </>
-    )
-    return insideLink ? label : <Link href={remote}>{label}</Link>
-  }
-  const path = local && typeof src === "string" ? markdownImagePath(src, cwd) : null
-  if (path === null) return <span>{alt}</span>
-  return <ImageThumbnail item={{ kind: "image", title: alt || path.split("/").at(-1)!, source: { type: "file", path, ...target } }} />
+  if (remote !== null) return <RemoteImageLink url={remote} alt={alt} insideLink={insideLink} />
+  if (typeof src !== "string") return <span>{alt}</span>
+  const source = beside ? beside(src) : local ? fileSource(markdownImagePath(src, cwd), target) : null
+  if (source === null) return <span>{alt}</span>
+  return <ImageThumbnail item={{ kind: "image", title: alt || source.path.split("/").at(-1)!, source }} />
+}
+
+function fileSource(path: string | null, target: InstanceTarget): FileSource | null {
+  return path === null ? null : { type: "file", path, ...target }
+}
+
+/** A link a Markdown file's preview follows itself, to a place in the file or
+ * to another file, leaving the page's address alone. */
+function LocalLink({ href, follow, children }: { href: string; follow: () => void; children: ReactNode }) {
+  return (
+    <a href={href} className={LINK_STYLE} onClick={(event) => { event.preventDefault(); follow() }}>
+      <InsideLink value>{children}</InsideLink>
+    </a>
+  )
 }
 
 type TaskBoxProps = ComponentProps<"input"> & { "data-task-state"?: string }
@@ -189,7 +228,8 @@ export const COMPONENTS: Components = {
     const url = bare && typeof href === "string" ? resolver?.resolve(href) : null
     return <p {...props}>{url ? <RemoteVideo url={url} fallback={children} /> : children}</p>
   },
-  a: ({ href, id, node, children }) => {
+  a: function Anchor({ href, id, node, children }) {
+    const local = useContext(LocalLinks)
     if (href !== undefined && isFootnoteLink(node)) {
       return (
         <FootnoteLink href={href} id={id}>
@@ -198,7 +238,10 @@ export const COMPONENTS: Components = {
       )
     }
     const target = linkable(href)
-    return target === null ? <span {...sourceAttributes(node?.properties)}>{children}</span> : <Sourced node={node}><Link href={target}>{children}</Link></Sourced>
+    if (target !== null) return <Sourced node={node}><Link href={target}>{children}</Link></Sourced>
+    const follow = local && href ? local(href) : null
+    if (follow && href) return <Sourced node={node}><LocalLink href={href} follow={follow}>{children}</LocalLink></Sourced>
+    return <span id={id} {...sourceAttributes(node?.properties)}>{children}</span>
   },
   img: ({ src, alt, node }) => <Sourced node={node}><MarkdownImage src={src} alt={alt} /></Sourced>,
   picture: ({ children }) => <>{children}</>,
@@ -300,6 +343,7 @@ export function Markdown({
   density = "compact",
   streaming = false,
   html = false,
+  page,
   onTaskToggle,
 }: {
   text: string
@@ -307,6 +351,9 @@ export function Markdown({
   density?: Density
   streaming?: boolean
   html?: boolean
+  /** For a file's preview with `html`: the prefix of every id in it, headings given GitHub's
+   * anchors under it, and each element marked with where its source starts. */
+  page?: string
   onTaskToggle?: (offset: number) => void
 }) {
   const [pages, setPages] = useState(1)
@@ -315,7 +362,8 @@ export function Markdown({
     const math = mathDelimiters(clipped)
     return streaming ? streamingText(math) : math
   }, [clipped, streaming])
-  const prefix = `${useId()}-`
+  const ownPrefix = `${useId()}-`
+  const prefix = page ?? ownPrefix
   const document = wholeDocument(clipped)
   const whole = useThrottled(document ? shown : "", WHOLE_PARSE_MS)
   const blocks = useMemo(
@@ -339,7 +387,7 @@ export function Markdown({
       <Streaming value={streaming}><div ref={host} className={cn("markdown relative min-w-0 break-words", className)} data-density={density} data-streaming={streaming || undefined} {...{ [MARKDOWN_SOURCE]: html ? undefined : true }}>
         {html ? (
           <Suspense fallback={<Block text={shown} prefix={prefix} skipHtml />}>
-            <HtmlMarkdown text={onTaskToggle ? clipped : shown} prefix={prefix} onTaskToggle={onTaskToggle} />
+            <HtmlMarkdown text={onTaskToggle ? clipped : shown} prefix={prefix} page={page !== undefined} onTaskToggle={onTaskToggle} />
           </Suspense>
         ) : (
           blocks.map((block, index) => <Block key={index} text={block} base={bases[index]} prefix={prefix} />)

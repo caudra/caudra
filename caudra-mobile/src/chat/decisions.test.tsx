@@ -45,6 +45,8 @@ const RERANK_INPUT: CodeCall["input"] = { query: "crashes", candidates: [{ name:
 const RERANK_ANSWER = [{ index: 1, score: 0.9 }, { index: 0, score: 0.4 }]
 
 jest.mock("@legendapp/list/react-native", () => ({ LegendList: require("react-native").FlatList }))
+// Decision chips and folds don't depend on the colour of the snippet behind them.
+jest.mock("@/headless/highlighted", () => ({ useHighlighted: () => null }))
 jest.mock("react-native-safe-area-context", () => require("react-native-safe-area-context/jest/mock").default)
 
 function settledCall(id: string, toolName: string, output: ToolOutput, decisions?: Decision[]): ToolItem {

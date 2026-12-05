@@ -4,12 +4,12 @@
 //! places, one per transition: `start_run`, `handle_cancel`, and
 //! `AgentHandles::respawn`. Everything else only reads it.
 
-mod accounts;
 mod answers;
 pub(crate) mod automation;
 pub(crate) mod autopilot;
 pub(crate) mod background_delivery;
 mod btw;
+mod credentials;
 #[cfg(test)]
 pub(crate) use btw::ASKED_FROM_PREFIX;
 mod command_sources;
@@ -100,7 +100,6 @@ use crate::app::workbench::MountScope;
 use crate::chat::Chat;
 use crate::chat::{CANCELLED_TEXT, ChatEventResult, DONE_TEXT, ERROR_TEXT, format_with_images};
 use crate::clipboard::{ClipboardState, CopyResult};
-use crate::components::accounts_modal::AccountsModal;
 use crate::components::attach_picker::{AttachPicker, AttachPickerAction};
 use crate::components::audit_log::PanelTab;
 use crate::components::automation_inspector::{AutomationAction, AutomationInspector};
@@ -122,6 +121,7 @@ use crate::components::commission_watch::{
 };
 use crate::components::commit_popup::{CommitAction, CommitIndex, CommitPopup};
 use crate::components::context_modal::ContextModal;
+use crate::components::credentials_modal::CredentialsModal;
 use crate::components::decisions_modal::{DecisionsFetchState, DecisionsModal};
 use crate::components::docs_link::DocsTopic;
 use crate::components::docs_modal::{DocsAction, DocsModal};
@@ -246,8 +246,8 @@ use caudra_lua::{
     BuiltinAction, EventHandle, HintReader, HintSnapshot, KeymapReader, LuaCommandReader,
     UntrustedInit, WinView,
 };
-use caudra_providers::accounts::{AccountStatus, RoutedAccount};
 use caudra_providers::calibration;
+use caudra_providers::credentials::{CredentialStatus, RoutedCredential};
 use caudra_providers::images::choices as image_choices;
 use caudra_providers::model_data::RefreshOutcome;
 use caudra_providers::provider::{adjust_model_for_inspection, setup_thinking};
@@ -569,16 +569,16 @@ pub struct App {
     pub(super) command_modal: CommandModal,
     pub(super) theme_picker: ThemePicker,
     pub(super) thinking_picker: ThinkingPicker,
-    pub(super) accounts_modal: AccountsModal,
+    pub(super) credentials_modal: CredentialsModal,
     /// Where the main agent's latest request went, for the status chip.
-    pub(super) routed_account: Option<RoutedAccount>,
-    /// Filled once a `/accounts` refresh has asked every subscription for
+    pub(super) routed_credential: Option<RoutedCredential>,
+    /// Filled once a `/credentials` refresh has asked every subscription for
     /// its quota, with the failures to show.
-    accounts_refresh: Arc<ArcSwapOption<Vec<String>>>,
+    credentials_refresh: Arc<ArcSwapOption<Vec<String>>>,
     last_footer_quota: Option<Instant>,
-    /// What `/usage` lists per account, read when it opens and after each
+    /// What `/usage` lists per credential, read when it opens and after each
     /// quota fetch.
-    pub(super) usage_accounts: Vec<AccountStatus>,
+    pub(super) usage_credentials: Vec<CredentialStatus>,
     pub(super) prompt_profile_picker: PromptProfilePicker,
     pub(super) attach_picker: AttachPicker,
     pub(super) model_picker: ModelPicker,
@@ -913,7 +913,7 @@ pub struct App {
     pub(crate) run_cancels: Option<Arc<RunCancels>>,
     /// Each running task's picks and backoff wake, by task id.
     pub(crate) subagent_controls: HashMap<String, caudra_agent::ConversationControl>,
-    /// The task the spent-account card came up for, `None` for the main chat.
+    /// The task the spent-credential card came up for, `None` for the main chat.
     exhausted_task: Option<String>,
     pub(crate) execution_mode: Option<SharedMode>,
     pub(crate) image_paste_rx: Vec<flume::Receiver<Result<ImageSource, String>>>,
@@ -1049,11 +1049,11 @@ impl App {
             command_modal: CommandModal::new(),
             theme_picker: ThemePicker::new(Arc::clone(&prefs)),
             thinking_picker: ThinkingPicker::new(),
-            accounts_modal: AccountsModal::new(),
-            routed_account: None,
-            accounts_refresh: Arc::new(ArcSwapOption::empty()),
+            credentials_modal: CredentialsModal::new(),
+            routed_credential: None,
+            credentials_refresh: Arc::new(ArcSwapOption::empty()),
             last_footer_quota: None,
-            usage_accounts: Vec::new(),
+            usage_credentials: Vec::new(),
             prompt_profile_picker: PromptProfilePicker::new(Arc::clone(&prompt_profiles)),
             attach_picker: AttachPicker::new(),
             model_picker: ModelPicker::new(available_models)
@@ -2183,7 +2183,7 @@ impl App {
                 }
                 if self.session_relocation_picker.is_open()
                     || self.worktree_picker.is_open()
-                    || self.accounts_modal.is_open()
+                    || self.credentials_modal.is_open()
                     || self.logs_modal.is_open()
                     || self.help_modal.is_open()
                 {
@@ -3284,10 +3284,13 @@ impl App {
             let action = self.worktree_picker.handle_key(key);
             return Some(self.handle_worktree_action(action));
         }
-        if self.accounts_modal.is_open() {
-            keyboard_text!(accounts_modal, self.accounts_modal.text_input_active());
-            guard_repeat!(self.accounts_modal.text_input_active());
-            return Some(self.accounts_key(key));
+        if self.credentials_modal.is_open() {
+            keyboard_text!(
+                credentials_modal,
+                self.credentials_modal.text_input_active()
+            );
+            guard_repeat!(self.credentials_modal.text_input_active());
+            return Some(self.credentials_key(key));
         }
         if self.task_picker.is_open() {
             keyboard_text!(task_picker, true);
@@ -3727,11 +3730,11 @@ impl App {
             LoginPickerAction::AuthenticateProvider {
                 provider,
                 model_spec,
-                account,
+                credential,
             } => vec![Action::AuthenticateProvider {
                 provider,
                 model_spec,
-                account,
+                credential,
             }],
             LoginPickerAction::DecisionConfigured { name, activate } => activate
                 .then(|| Action::SetDecisionEndpoint(Some(EndpointSelection::Own(name))))
@@ -4388,8 +4391,8 @@ impl App {
         if leader::CYCLE_DECISION.matches(key) {
             return self.cycle_decision_endpoint(ProvidersConfig::load);
         }
-        if leader::ACCOUNTS.matches(key) {
-            self.open_accounts();
+        if leader::CREDENTIALS.matches(key) {
+            self.open_credentials();
             return vec![];
         }
         if leader::SESSION_PICKER.matches(key) {
@@ -4737,7 +4740,7 @@ impl App {
         if self.usage_modal.is_open() {
             self.warming_summary = None;
             self.load_lifetime_usage();
-            self.reload_usage_accounts();
+            self.reload_usage_credentials();
             vec![Action::RefreshUsage]
         } else {
             vec![]
@@ -5513,7 +5516,7 @@ impl App {
             self.add_session_spend(cost, billing);
             self.record_model_usage(Spend {
                 provider: &provider,
-                account: None,
+                credential: None,
                 model: &model,
                 purpose: LedgerPurpose::Title,
                 usage,
@@ -5936,7 +5939,7 @@ impl App {
             }
             self.record_model_usage(Spend {
                 provider: &tc.provider,
-                account: tc.account.as_deref(),
+                credential: tc.credential.as_deref(),
                 model: &tc.model,
                 purpose: tc.purpose,
                 usage: tc.usage,
@@ -5989,14 +5992,14 @@ impl App {
                 provider,
                 model,
                 purpose,
-                account,
+                credential,
             } => {
                 self.state.token_usage += usage;
                 self.add_session_spend(cost, billing);
                 add_chat_spend(&mut self.chats[chat_idx], cost, billing);
                 let spend = Spend {
                     provider: &provider,
-                    account: account.as_deref(),
+                    credential: credential.as_deref(),
                     model: &model,
                     purpose,
                     usage,
@@ -6115,18 +6118,18 @@ impl App {
                 self.flush_goal_log();
                 return vec![];
             }
-            AgentEvent::AccountRouted { .. } => {
-                let notice = session_notice(&envelope.event, accounts::now_ms());
-                self.account_routed(chat_idx, main_agent, &envelope.event, notice);
+            AgentEvent::CredentialRouted { .. } => {
+                let notice = session_notice(&envelope.event, credentials::now_ms());
+                self.credential_routed(chat_idx, main_agent, &envelope.event, notice);
                 return vec![];
             }
-            AgentEvent::AccountExhausted(ref exhaustion) => {
-                let notice = session_notice(&envelope.event, accounts::now_ms());
-                self.account_exhausted(chat_idx, main_agent, exhaustion, notice);
+            AgentEvent::CredentialExhausted(ref exhaustion) => {
+                let notice = session_notice(&envelope.event, credentials::now_ms());
+                self.credential_exhausted(chat_idx, main_agent, exhaustion, notice);
                 return vec![];
             }
             AgentEvent::ModelRerouted(_) => {
-                let notice = session_notice(&envelope.event, accounts::now_ms());
+                let notice = session_notice(&envelope.event, credentials::now_ms());
                 return self.model_rerouted(chat_idx, main_agent, &envelope.event, notice);
             }
             AgentEvent::SettingsChanged { model, thinking } => {
@@ -6705,8 +6708,8 @@ impl App {
                 (word, "") if word == IMAGES_ARG => self.open_image_model_picker(),
                 _ => self.flash_usage(MODEL_USAGE),
             },
-            "/accounts" => {
-                self.open_accounts();
+            "/credentials" => {
+                self.open_credentials();
                 vec![]
             }
             "/system-prompt" => {
@@ -7202,7 +7205,7 @@ impl App {
             &self.session_picker,
             &self.session_relocation_picker,
             &self.worktree_picker,
-            &self.accounts_modal,
+            &self.credentials_modal,
             &self.permission_prompt,
         ]
     }
@@ -7261,7 +7264,7 @@ impl App {
             &mut self.session_picker,
             &mut self.session_relocation_picker,
             &mut self.worktree_picker,
-            &mut self.accounts_modal,
+            &mut self.credentials_modal,
             &mut self.permission_prompt,
         ]
     }
@@ -7601,17 +7604,17 @@ impl App {
             | self.poll_commit_index()
             | self.poll_prefs()
             | self.thinking_picker.tick()
-            | self.poll_accounts_refresh()
+            | self.poll_credentials_refresh()
             | self.poll_footer_quota()
             | self.poll_model_list_refresh()
             | Dirty::any(self.chats.iter_mut().map(Chat::tick))
     }
 
-    /// A settled quota fetch also moved the readings `/usage` lists per account.
+    /// A settled quota fetch also moved the readings `/usage` lists per credential.
     fn poll_usage(&mut self) -> Dirty {
         let dirty = self.usage_modal.poll(&self.usage_slot);
         if dirty == Dirty::YES {
-            self.reload_usage_accounts();
+            self.reload_usage_credentials();
         }
         dirty
     }
@@ -7880,8 +7883,8 @@ impl App {
     /// `provider` comes from whoever answered rather than from the chat model.
     /// Goal evaluation, compaction and titles can each resolve to another
     /// provider, and billing them to the conversation's provider would make
-    /// `--group-by provider` describe a session that never happened. `account`
-    /// is the provider account that served the turn, when routing named one.
+    /// `--group-by provider` describe a session that never happened. `credential`
+    /// is the provider credential that served the turn, when routing named one.
     /// The ledger row is the one headless records, and a runtime that writes the session
     /// records it itself.
     fn record_model_usage(&mut self, spend: Spend<'_>) {
@@ -7946,7 +7949,7 @@ impl App {
         }
         let ClientSpend {
             provider,
-            account,
+            credential,
             model,
             purpose,
             usage,
@@ -7958,7 +7961,7 @@ impl App {
         add_chat_spend(self.main_chat(), cost, billing);
         let spend = Spend {
             provider: &provider,
-            account: account.as_deref(),
+            credential: credential.as_deref(),
             model: &model,
             purpose,
             usage,
@@ -8138,7 +8141,7 @@ impl App {
         try_picker!(self.session_picker);
         try_picker!(self.session_relocation_picker);
         try_picker!(self.worktree_picker);
-        try_picker!(self.accounts_modal);
+        try_picker!(self.credentials_modal);
         try_picker!(self.question_form);
         try_picker!(self.login_picker);
         if !self.is_main_chat()

@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test"
+import { expect, spyOn, test } from "bun:test"
 
 import type { TokenStorage } from "@/store"
 import { chooseClipboardAccess, CLIPBOARD_ACCESS_KEY, clipboardAccess, DEFAULT_CLIPBOARD_ACCESS } from "~/terminal/clipboard-access"
@@ -26,11 +26,13 @@ test("a choice stays with its own server's storage and leaves the other choice a
 })
 
 test.each([
-  ["unreadable choices", "{", DEFAULT_CLIPBOARD_ACCESS],
-  ["an unknown choice", JSON.stringify({ write: "sometimes" }), DEFAULT_CLIPBOARD_ACCESS],
-  ["choices kept before one was added", JSON.stringify({ write: "never" }), { write: "never", read: "never" }],
-])("%s read over the defaults", (_, stored, access) => {
+  ["unreadable choices", "{", DEFAULT_CLIPBOARD_ACCESS, true],
+  ["an unknown choice", JSON.stringify({ write: "sometimes" }), DEFAULT_CLIPBOARD_ACCESS, true],
+  ["choices kept before one was added", JSON.stringify({ write: "never" }), { write: "never", read: "never" }, false],
+])("%s read over the defaults", (_, stored, access, invalid) => {
+  using warning = spyOn(console, "warn").mockImplementation(() => {})
   const storage = memoryStorage()
   storage.setItem(CLIPBOARD_ACCESS_KEY, stored)
   expect(clipboardAccess(storage)).toEqual(access)
+  expect(warning.mock.calls).toEqual(invalid ? [["Caudra could not read the terminal clipboard choices", expect.any(Error)]] : [])
 })

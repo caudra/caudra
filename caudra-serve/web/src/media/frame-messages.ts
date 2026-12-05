@@ -3,6 +3,8 @@ import { z } from "zod"
 export const FRAME_MIN_HEIGHT = 200
 export const FRAME_MAX_HEIGHT = 1200
 export const FRAME_DEFAULT_HEIGHT = 360
+/** The corner of a frame's box whose drag resizes it, after which its page no longer sets its height. */
+export const RESIZE_CORNER = 24
 export const THEME_COLORS = [
   "background",
   "foreground",

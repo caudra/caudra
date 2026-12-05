@@ -30,19 +30,20 @@ use crate::named_endpoint::Destination;
 use crate::toml_document::{merge_item, to_table};
 use crate::{ConfigField, ConfigValue};
 
-mod accounts;
+mod credentials;
 mod hub_defined;
 
 pub use hub_defined::replace_hub_defined;
 
-pub use accounts::{
-    AccountDef, AccountsConfigError, DEFAULT_PREFER_BELOW, DEFAULT_SWITCH_BELOW,
+use credentials::CREDENTIALS_KEY;
+pub use credentials::{
+    CredentialDef, CredentialsConfigError, DEFAULT_PREFER_BELOW, DEFAULT_SWITCH_BELOW,
     GlobalSwitchingDef, MIN_PROVIDER_ORDER, QuotaWindowName, SWITCHING_KEY, SwitchStrategy,
     SwitchingDef,
 };
 
 pub const PROVIDERS_FILE: &str = "providers.toml";
-pub(crate) const PROVIDERS_VERSION: u32 = 3;
+pub(crate) const PROVIDERS_VERSION: u32 = 4;
 pub const PROVIDERS_FORMAT: ConfigFormat = ConfigFormat {
     file: PROVIDERS_FILE,
     latest: PROVIDERS_VERSION,
@@ -57,12 +58,28 @@ pub const PROVIDERS_FORMAT: ConfigFormat = ConfigFormat {
             why: None,
             apply: upgrade_from_2,
         },
+        Step {
+            from: 3,
+            why: Some(CREDENTIALS_WHY),
+            apply: upgrade_from_3,
+        },
     ],
     requires_version: false,
 };
 /// Why a version 1 file with a provider named `embeddings` stops the upgrade:
 /// renaming it would strand its saved keys and every model that names it.
 const EMBEDDINGS_PROVIDER_REFUSED: &str = "version 2 keeps embedding endpoints under `[embeddings]`, so a provider can no longer be named `embeddings`: rename that provider and the models that name it, start Caudra again, then log in to the renamed provider, because its saved keys stay under the old name";
+const CREDENTIALS_WHY: &str = "a provider's accounts are now called credentials";
+/// What version 3 called a provider's `credentials`.
+const ACCOUNTS_KEY: &str = "accounts";
+/// Top-level keys of `providers.toml` that are not provider slugs.
+const RESERVED_KEYS: [&str; 5] = [
+    CONFIG_VERSION_KEY,
+    DECISIONS_TABLE,
+    EMBEDDINGS_TABLE,
+    IMAGES_TABLE,
+    SWITCHING_KEY,
+];
 const BAD_CONFIG_EXIT_CODE: i32 = 2;
 /// The only built-in that reads `enable_free_models`.
 const OPENCODE_SLUG: &str = "opencode";
@@ -652,20 +669,12 @@ pub enum ProviderSlugError {
 /// `switching` keys cannot be one.
 pub fn custom_provider_slug(name: &str) -> Result<String, ProviderSlugError> {
     let slug = slugify(name);
-    match slug.as_str() {
-        "" => Err(ProviderSlugError::Empty),
-        CONFIG_VERSION_KEY => Err(ProviderSlugError::Reserved {
-            key: CONFIG_VERSION_KEY,
-        }),
-        DECISIONS_TABLE => Err(ProviderSlugError::Reserved {
-            key: DECISIONS_TABLE,
-        }),
-        EMBEDDINGS_TABLE => Err(ProviderSlugError::Reserved {
-            key: EMBEDDINGS_TABLE,
-        }),
-        IMAGES_TABLE => Err(ProviderSlugError::Reserved { key: IMAGES_TABLE }),
-        SWITCHING_KEY => Err(ProviderSlugError::Reserved { key: SWITCHING_KEY }),
-        _ => Ok(slug),
+    if slug.is_empty() {
+        return Err(ProviderSlugError::Empty);
+    }
+    match RESERVED_KEYS.into_iter().find(|key| *key == slug) {
+        Some(key) => Err(ProviderSlugError::Reserved { key }),
+        None => Ok(slug),
     }
 }
 
@@ -674,7 +683,7 @@ pub fn custom_api_key_env(slug: &str) -> String {
     format!("{}_API_KEY", slug.to_uppercase().replace('-', "_"))
 }
 
-/// A new custom provider as `caudra auth login` and a hub's Accounts page
+/// A new custom provider as `caudra auth login` and a hub's Credentials page
 /// add it: `models` declared, or discovered from the endpoint when it lists
 /// none. A `keyed` one reads [`custom_api_key_env`] too, and any other runs
 /// with no key.
@@ -933,9 +942,9 @@ pub struct ProviderDef {
     pub models: Vec<ModelDef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub switching: Option<SwitchingDef>,
-    /// The accounts to sign in with, highest priority first.
+    /// The credentials to sign in with, highest priority first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub accounts: Vec<AccountDef>,
+    pub credentials: Vec<CredentialDef>,
 }
 
 impl ProviderDef {
@@ -1093,26 +1102,26 @@ impl ProviderDef {
             max: None,
             env: None,
             choices: &[],
-            description: "When Auto moves a session to another of the provider's accounts",
+            description: "When Auto moves a session to another of the provider's credentials",
             ..ConfigField::GLOBAL
         },
         ConfigField {
-            name: "accounts",
+            name: "credentials",
             ty: "table[]",
             default: ConfigValue::Unset,
             min: None,
             max: None,
             env: None,
             choices: &[],
-            description: "The accounts to sign in with, highest priority first",
+            description: "The credentials to sign in with, highest priority first",
             ..ConfigField::GLOBAL
         },
     ];
 
-    /// Whether the entry sets nothing beyond `accounts` and `switching`, so it
+    /// Whether the entry sets nothing beyond `credentials` and `switching`, so it
     /// tunes how Caudra signs in to the slug and neither declares a custom
     /// provider nor changes a built-in one. An empty table counts too.
-    pub fn is_accounts_only(&self) -> bool {
+    pub fn is_credentials_only(&self) -> bool {
         let Self {
             display_name,
             protocol,
@@ -1128,7 +1137,7 @@ impl ProviderDef {
             purposes,
             models,
             switching: _,
-            accounts: _,
+            credentials: _,
         } = self;
         display_name.is_none()
             && protocol.is_none()
@@ -1180,7 +1189,7 @@ pub struct ProvidersConfig {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "accounts::deserialize_global_switching"
+        deserialize_with = "credentials::deserialize_global_switching"
     )]
     pub switching: Option<GlobalSwitchingDef>,
     #[serde(flatten, deserialize_with = "deserialize_providers")]
@@ -1189,7 +1198,7 @@ pub struct ProvidersConfig {
     #[serde(skip)]
     hub_defined: BTreeSet<String>,
     /// The slugs the managing hub defined that the file defines too, which
-    /// refuses the hub's definition and every account the hub lends for it.
+    /// refuses the hub's definition and every credential the hub lends for it.
     #[serde(skip)]
     hub_refused: BTreeSet<String>,
 }
@@ -1202,7 +1211,7 @@ where
 }
 
 /// A flattened table loses its place in the file, so each error names the
-/// provider it came from. Account rules span a provider's entries, so they are
+/// provider it came from. Credential rules span a provider's entries, so they are
 /// checked once it parsed.
 struct ProvidersVisitor;
 
@@ -1222,7 +1231,7 @@ impl<'de> Visitor<'de> for ProvidersVisitor {
             let def: ProviderDef = map
                 .next_value()
                 .map_err(|error| A::Error::custom(format!("{slug}: {error}")))?;
-            accounts::validate(&slug, &def).map_err(A::Error::custom)?;
+            credentials::validate(&slug, &def).map_err(A::Error::custom)?;
             providers.insert(slug, def);
         }
         Ok(providers)
@@ -1324,9 +1333,9 @@ impl ProvidersConfig {
     }
 
     /// Whether `slug` has an entry that declares or changes a provider, as
-    /// opposed to one that only lists its accounts.
+    /// opposed to one that only lists its credentials.
     pub fn defines_provider(&self, slug: &str) -> bool {
-        self.get(slug).is_some_and(|def| !def.is_accounts_only())
+        self.get(slug).is_some_and(|def| !def.is_credentials_only())
     }
 
     pub fn upsert(&mut self, slug: String, def: ProviderDef) {
@@ -1363,7 +1372,7 @@ pub enum ProvidersFileError {
     #[error("render {PROVIDERS_FILE}: {0}")]
     Render(#[from] toml::ser::Error),
     #[error("{PROVIDERS_FILE}: {0}")]
-    Accounts(#[from] AccountsConfigError),
+    Credentials(#[from] CredentialsConfigError),
     #[error("[{table}.{name}] in {PROVIDERS_FILE}: {source}")]
     Reference {
         table: &'static str,
@@ -1383,7 +1392,7 @@ impl ProvidersFileError {
             Self::File(_) => "file",
             Self::Format(_) => "format",
             Self::Render(_) => "render",
-            Self::Accounts(_) => "accounts",
+            Self::Credentials(_) => "credentials",
             Self::Reference { .. } => "reference",
         }
     }
@@ -1754,10 +1763,25 @@ fn upgrade_from_1(upgrade: &mut Upgrade<'_>) -> Result<(), MigrationError> {
     Ok(())
 }
 
-/// Version 3 lets an account entry say `lend_only`, which a build that reads
+/// Version 3 lets a credential entry say `lend_only`, which a build that reads
 /// version 2 refuses as an unknown key. A version 2 file holds none, so only
 /// its version changes.
 fn upgrade_from_2(_: &mut Upgrade<'_>) -> Result<(), MigrationError> {
+    Ok(())
+}
+
+/// Version 4 calls a provider's `accounts` its `credentials`. Only provider
+/// tables hold them: a decision or embedding endpoint may be named `accounts`.
+fn upgrade_from_3(upgrade: &mut Upgrade<'_>) -> Result<(), MigrationError> {
+    let slugs: Vec<String> = upgrade
+        .document()
+        .iter()
+        .filter(|(key, item)| item.is_table_like() && !RESERVED_KEYS.contains(key))
+        .map(|(slug, _)| slug.to_owned())
+        .collect();
+    for slug in slugs {
+        upgrade.rename_key(&[slug.as_str()], ACCOUNTS_KEY, CREDENTIALS_KEY)?;
+    }
     Ok(())
 }
 
@@ -2544,7 +2568,7 @@ best = "gpt-4.1"
     }
 
     const EDITED_FILE: &str = r#"# providers I use
-version = 3
+version = 4
 
 # my proxy, keep this note
 [proxy]
@@ -2643,13 +2667,13 @@ protocol = "anthropic"
     }
 
     #[test_case(
-        "version = 3\n[proxy]\nprotocol = 'openai' # inline note\nbase_url = \"https://{env:PROXY_HOST}/v1\"\n",
-        "version = 3\n[proxy]\nprotocol = 'openai' # inline note\nbase_url = \"https://{env:PROXY_HOST}/v1\"\ndefault_model = \"model\"\n";
+        "version = 4\n[proxy]\nprotocol = 'openai' # inline note\nbase_url = \"https://{env:PROXY_HOST}/v1\"\n",
+        "version = 4\n[proxy]\nprotocol = 'openai' # inline note\nbase_url = \"https://{env:PROXY_HOST}/v1\"\ndefault_model = \"model\"\n";
         "table"
     )]
     #[test_case(
-        "version = 3\nproxy = { protocol = 'openai', base_url = 'https://example.test/v1' } # inline note\n",
-        "version = 3\nproxy = { protocol = 'openai', base_url = 'https://example.test/v1', default_model = \"model\" } # inline note\n";
+        "version = 4\nproxy = { protocol = 'openai', base_url = 'https://example.test/v1' } # inline note\n",
+        "version = 4\nproxy = { protocol = 'openai', base_url = 'https://example.test/v1', default_model = \"model\" } # inline note\n";
         "inline_table"
     )]
     fn a_provider_edit_changes_only_the_edited_key(source: &str, expected: &str) {
@@ -2810,7 +2834,7 @@ protocol = "anthropic"
     /// is refused rather than writing over the first.
     #[test]
     fn a_save_after_another_edit_since_the_read_is_refused() {
-        const ON_DISK: &str = "version = 3\n";
+        const ON_DISK: &str = "version = 4\n";
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(PROVIDERS_FILE);
         fs::write(&path, ON_DISK).unwrap();
@@ -2870,7 +2894,7 @@ protocol = "anthropic"
 
     #[test]
     fn a_save_over_a_file_behind_its_format_is_refused() {
-        const ON_DISK: &str = "version = 3\n[local]\nprotocol = \"openai\"\n";
+        const ON_DISK: &str = "version = 4\n[local]\nprotocol = \"openai\"\n";
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(PROVIDERS_FILE);
         fs::write(&path, ON_DISK).unwrap();
@@ -2900,7 +2924,7 @@ protocol = "anthropic"
 
     #[test]
     fn an_endpoint_in_an_inline_table_is_removed() {
-        const INLINE: &str = "version = 3\nembeddings = { local = { protocol = \"openai\", base_url = \"http://127.0.0.1:11434/v1\", model = \"a\" }, other = { protocol = \"openai\", base_url = \"http://127.0.0.1:8080/v1\", model = \"b\" } }\n";
+        const INLINE: &str = "version = 4\nembeddings = { local = { protocol = \"openai\", base_url = \"http://127.0.0.1:11434/v1\", model = \"a\" }, other = { protocol = \"openai\", base_url = \"http://127.0.0.1:8080/v1\", model = \"b\" } }\n";
         let mut file = ProvidersFile::parse(INLINE).unwrap();
 
         assert!(file.remove_endpoint::<EmbeddingEndpointDef>("local"));
@@ -2925,7 +2949,7 @@ protocol = "anthropic"
         const UNSET: &str = "TEST_CAUDRA_PROVIDERS_UNSET_KEY";
         const BASE_URL: &str = "http://127.0.0.1:11434/v1";
         let text = format!(
-            "version = 3\n[local]\nprotocol = \"openai\"\napi_key = \"{{env:{UNSET}}}\"\n[embeddings.ollama]\nprotocol = \"openai\"\nbase_url = \"{{env:{VARIABLE}}}\"\nmodel = \"m\"\n"
+            "version = 4\n[local]\nprotocol = \"openai\"\napi_key = \"{{env:{UNSET}}}\"\n[embeddings.ollama]\nprotocol = \"openai\"\nbase_url = \"{{env:{VARIABLE}}}\"\nmodel = \"m\"\n"
         );
         unsafe { std::env::set_var(VARIABLE, BASE_URL) };
         let file = ProvidersFile::parse(&text).unwrap();
