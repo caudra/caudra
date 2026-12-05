@@ -1,10 +1,10 @@
-mod accounts;
 mod acp;
 mod agents;
 mod browser_profiles;
 mod commissions;
 mod config;
 mod connect;
+mod credentials;
 mod decisions;
 mod embeddings;
 mod endpoints;
@@ -76,7 +76,7 @@ const INIT_LUA_UNTRUSTED: &str = "project init.lua not run, because these exact 
 const SHORT_DIGEST_LEN: usize = 12;
 const FEATURES_CHANGED: &str =
     "the [experimental] table in the global caudra.toml changed; restart Caudra to apply it";
-const ACCOUNT_ENV: &str = "CAUDRA_ACCOUNT";
+const CREDENTIAL_ENV: &str = "CAUDRA_CREDENTIAL";
 
 /// Guards a command hands back because work they guard may outlive it:
 /// `main` drops them last, after the final telemetry and log flushes.
@@ -89,13 +89,12 @@ impl HeldToExit {
     }
 }
 
-/// `CAUDRA_ACCOUNT` first, so a `--account` for the same provider wins. Both
+/// `CAUDRA_CREDENTIAL` first, so a `--credential` for the same provider wins. Both
 /// hold for this process only.
-fn apply_account_overrides(flags: &[(String, CredentialSelection)]) -> Result<()> {
-    let from_env = match env::var(ACCOUNT_ENV) {
-        Ok(specs) => {
-            parse_credential_overrides(&specs).with_context(|| format!("invalid {ACCOUNT_ENV}"))?
-        }
+fn apply_credential_overrides(flags: &[(String, CredentialSelection)]) -> Result<()> {
+    let from_env = match env::var(CREDENTIAL_ENV) {
+        Ok(specs) => parse_credential_overrides(&specs)
+            .with_context(|| format!("invalid {CREDENTIAL_ENV}"))?,
         Err(_) => Vec::new(),
     };
     for (provider, selection) in from_env.into_iter().chain(flags.iter().cloned()) {
@@ -640,7 +639,7 @@ pub fn dispatch(
     if let Ok(storage) = StateDir::resolve() {
         ensure_legacy_auth_migrated(&storage);
     }
-    apply_account_overrides(&cli.accounts)?;
+    apply_credential_overrides(&cli.credentials)?;
     match cli.command.take() {
         Some(Command::Permissions { action, database }) => {
             if cli.ephemeral {
@@ -710,11 +709,12 @@ pub fn dispatch(
                     ..
                 } => subcmd::auth_logout(&provider, name, all, &storage)?,
                 AuthAction::Status { refresh } => subcmd::auth_status(&storage, refresh)?,
-                AuthAction::Use { provider, account } => {
-                    accounts::use_account(&storage, &slugify(&provider), &account)?
-                }
+                AuthAction::Use {
+                    provider,
+                    credential,
+                } => credentials::use_credential(&storage, &slugify(&provider), &credential)?,
                 AuthAction::Rename { provider, from, to } => {
-                    accounts::rename(&storage, &slugify(&provider), &from, &to)?
+                    credentials::rename(&storage, &slugify(&provider), &from, &to)?
                 }
             }
         }

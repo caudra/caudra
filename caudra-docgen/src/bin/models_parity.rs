@@ -33,7 +33,7 @@ const USAGE: &str = "usage: caudra-models-parity [--sandbox DIR] [--requests]";
 const REQUESTS_FLAG: &str = "--requests";
 const REQUESTS_ENV: &str = "CAUDRA_MODELS_PARITY_REQUESTS";
 const PROBE_CREDENTIAL: &str = "parity-not-a-credential";
-const PROBE_ACCOUNT: &str = "parity";
+const PROBE_CREDENTIAL_NAME: &str = "parity";
 const PROBE_SYSTEM: &str = "Reply briefly.";
 const PROBE_MESSAGE: &str = "Hello.";
 const PROBE_CACHE_KEY: &str = "parity-cache";
@@ -245,13 +245,13 @@ fn requests() -> Result<Value> {
                     host: None,
                 }
             };
-            let account = ResolvedCredential {
-                id: CredentialId::new(slug, CredentialName::new(PROBE_ACCOUNT)?),
+            let credential = ResolvedCredential {
+                id: CredentialId::new(slug, CredentialName::new(PROBE_CREDENTIAL_NAME)?),
                 secret,
                 source: CredentialSource::Config,
                 identity: AccountIdentity::default(),
             };
-            let provider = kind.create(&account, Timeouts::default())?;
+            let provider = kind.create(&credential, Timeouts::default())?;
             let mut models = Map::new();
             for id in &ids {
                 let mut model = Model::from_spec(&format!("{slug}/{id}"))?;

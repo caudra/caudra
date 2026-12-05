@@ -23,7 +23,9 @@ use http::{Method, StatusCode};
 use serde_json::{Value, json};
 
 use super::{KIND_FIELD, Linked, Rig, TestNode, eventually};
-use crate::link::hub_accounts::{LEASE_NOT_ASSIGNED, LEASE_NOT_MANAGING, Lending, lend, lent_to};
+use crate::link::hub_credentials::{
+    LEASE_NOT_ASSIGNED, LEASE_NOT_MANAGING, Lending, lend, lent_to,
+};
 use crate::link::hub_endpoints::KEY_UNSET_KIND;
 use crate::link::hub_leases::own_endpoint_names;
 use crate::link::hub_providers::REFERENCE_KIND;
@@ -199,7 +201,7 @@ fn a_hub_lends_its_model_endpoints_by_name_and_never_a_secret() {
     }
     let logs = capture_logs();
     let linked = Linked::start_with(TestNode::local(Arc::default()).with_store());
-    super::hub_accounts::manage(&linked.rig, &linked.node, &linked.open);
+    super::hub_credentials::manage(&linked.rig, &linked.node, &linked.open);
     write_endpoints(&linked.rig);
     let links = Arc::clone(linked.rig.hub.server.links().unwrap());
 
@@ -292,9 +294,9 @@ fn a_hub_lends_its_model_endpoints_by_name_and_never_a_secret() {
     let audited = logs.text();
     assert_eq!(audited.matches(LENT_LINE).count(), 2, "{audited}");
     assert_eq!(audited.matches(WITHDREW_LINE).count(), 2, "{audited}");
-    let told = ControlMessage::HubAccounts {
+    let told = ControlMessage::HubLending {
         tenure: lending.tenure.clone(),
-        accounts: lending.accounts,
+        credentials: lending.credentials,
         providers: lending.providers,
         endpoints: lending.endpoints,
         mcp: lending.mcp,
@@ -340,7 +342,7 @@ fn a_hub_lends_its_model_endpoints_by_name_and_never_a_secret() {
         matches!(renewed(&definition_of(&moved, KEYED)), LeaseOutcome::Granted { grant: LeaseGrant::ApiKey { key, .. }, .. } if key.expose() == MOVED_KEY),
         "the moved endpoint's new key was not lent for its new definition"
     );
-    super::hub_accounts::tell_management(
+    super::hub_credentials::tell_management(
         &linked.rig,
         &linked.node,
         &linked.open,
@@ -377,7 +379,7 @@ fn an_endpoint_key_from_a_hub_variable_is_lent_as_the_hub_reads_it() {
     }
     let logs = capture_logs();
     let linked = Linked::start_with(TestNode::local(Arc::default()).with_store());
-    super::hub_accounts::manage(&linked.rig, &linked.node, &linked.open);
+    super::hub_credentials::manage(&linked.rig, &linked.node, &linked.open);
     let mut file = ProvidersFile::load().unwrap();
     for (name, variable) in [(ENV_KEYED, KEY_ENV), (UNSET_KEYED, UNSET_KEY_ENV)] {
         let def = DecisionEndpointDef {
@@ -433,9 +435,9 @@ fn an_endpoint_key_from_a_hub_variable_is_lent_as_the_hub_reads_it() {
         matches!(&leased, LeaseOutcome::Granted { grant: LeaseGrant::ApiKey { key, host: None }, .. } if key.expose() == ENV_CANARY),
         "the variable's key was not lent"
     );
-    let told = ControlMessage::HubAccounts {
+    let told = ControlMessage::HubLending {
         tenure: lending.tenure.clone(),
-        accounts: lending.accounts,
+        credentials: lending.credentials,
         providers: lending.providers,
         endpoints: lending.endpoints,
         mcp: lending.mcp,
@@ -518,9 +520,9 @@ fn a_replaced_endpoint_key_revokes_the_nodes_lease() {
     assert_eq!(
         replaced,
         [ControlMessage::LeaseRevoked {
-            resource: LeaseResource::Account,
+            resource: LeaseResource::Credential,
             provider: ModelClass::Decisions.as_str().to_owned(),
-            account: KEYED.to_owned(),
+            credential: KEYED.to_owned(),
         }]
     );
 }
@@ -535,7 +537,7 @@ fn a_keyless_assignment_stays_keyless_when_the_hub_adds_a_key() {
         return;
     }
     let linked = Linked::start_with(TestNode::local(Arc::default()).with_store());
-    super::hub_accounts::manage(&linked.rig, &linked.node, &linked.open);
+    super::hub_credentials::manage(&linked.rig, &linked.node, &linked.open);
     write_keyless(&[KEYLESS_DECISION, SPARE_DECISION]);
     let links = Arc::clone(linked.rig.hub.server.links().unwrap());
     let first = read(&linked.rig, &linked.id);

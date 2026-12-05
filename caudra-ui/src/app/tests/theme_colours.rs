@@ -213,7 +213,7 @@ const SURFACES: &[Surface] = &[
         shown: |app| app.decisions_modal.is_open(),
     },
     Surface {
-        name: "accounts_modal",
+        name: "credentials_modal",
         open: |app, _| app.credentials_modal.open(credentials_modal::tests::pool()),
         shown: |app| app.credentials_modal.is_open(),
     },

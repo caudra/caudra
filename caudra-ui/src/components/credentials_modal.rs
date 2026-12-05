@@ -1,4 +1,4 @@
-//! `/credentials`: where every provider's accounts stand, which one requests go
+//! `/credentials`: where every provider's credentials stand, which one requests go
 //! to, the order Auto moves conversations across providers in, and the card a
 //! spent credential raises so the user can move elsewhere instead of waiting for
 //! it to refill.
@@ -60,44 +60,45 @@ const KEYLESS_HINT: &str = "The provider needs no key.";
 const LEND_ONLY: &str = "lend only";
 const LEND_ONLY_HINT: &str =
     "Lend only: this machine's sessions never use it. Change it in the web UI or providers.toml.";
-const OVERRIDDEN_NOTE: &str = "--account or CAUDRA_ACCOUNT set it for this run.";
-const NOT_SAVED: &str = "is not a saved account";
+const OVERRIDDEN_NOTE: &str = "--credential or CAUDRA_CREDENTIAL set it for this run.";
+const NOT_SAVED: &str = "is not a saved credential";
 const WAIT: &str = "Wait for it to refill";
-const BROWSE: &str = "Choose another account…";
+const BROWSE: &str = "Choose another credential…";
 const OTHER_MODEL: &str = "Use another model…";
 const TURN_ON_AUTO: &str = "Switch and turn on Auto";
 const ORDER_ARROW: &str = " → ";
 const ORDER_HINT: &str = "o adds or drops a provider, Alt+↑↓ moves it.";
 const SAME_PROVIDER: &str =
-    "Select another provider's account: o lets Auto move conversations there.";
+    "Select another provider's credential: o lets Auto move conversations there.";
 /// The group hint for [`MOVE_UP_KEY`] and [`MOVE_DOWN_KEY`].
 const ORDER_KEYS: &str = "Ctrl+↑↓";
-const TIP_USE: &str = "Pins the selected account so every request goes to it. On a signed-out account, signs in again";
+const TIP_USE: &str = "Pins the selected credential so every request goes to it. On a signed-out credential, signs in again";
 const TIP_AUTO: &str =
-    "Turns on Auto: requests move between this provider's accounts as their quotas run low";
-const TIP_ADD: &str = "Signs in to another account for this provider";
-const TIP_RENAME: &str = "Renames the selected account";
+    "Turns on Auto: requests move between this provider's credentials as their quotas run low";
+const TIP_ADD: &str = "Signs in to another credential for this provider";
+const TIP_RENAME: &str = "Renames the selected credential";
 const TIP_REMOVE: &str =
-    "Signs out of the selected account and removes its providers.toml entry. Asks twice";
-const TIP_ORDER: &str = "Moves the selected account up or down the order Auto tries";
-const TIP_STRATEGY: &str = "Cycles Auto through drain (the account that resets soonest), ordered (top to bottom), and paced (the account furthest ahead of its quota)";
+    "Signs out of the selected credential and removes its providers.toml entry. Asks twice";
+const TIP_ORDER: &str = "Moves the selected credential up or down the order Auto tries";
+const TIP_STRATEGY: &str = "Cycles Auto through drain (the credential that resets soonest), ordered (top to bottom), and paced (the credential furthest ahead of its quota)";
 const TIP_THRESHOLDS: &str =
-    "Sets the quota left at which Auto moves a conversation off an account";
-const TIP_ACROSS: &str = "Adds the selected account's provider to the order Auto moves conversations across, or drops it. Alt+↑↓ moves it";
+    "Sets the quota left at which Auto moves a conversation off a credential";
+const TIP_ACROSS: &str = "Adds the selected credential's provider to the order Auto moves conversations across, or drops it. Alt+↑↓ moves it";
 const TIP_REFRESH: &str = "Asks each subscription for a new quota reading";
-const TIP_CLOSE: &str = "Closes the accounts list";
+const TIP_CLOSE: &str = "Closes the credentials list";
 const TIP_SAVE_NAME: &str = "Saves the new name";
 const TIP_KEEP_NAME: &str = "Keeps the old name and goes back to the list";
 const TIP_SAVE_THRESHOLDS: &str = "Saves the thresholds to providers.toml";
 const TIP_KEEP_THRESHOLDS: &str = "Keeps the thresholds and goes back to the list";
-const THRESHOLDS_HINT: &str = "Two numbers, percent left: switch_below, then prefer_below. 5 20 is the default. 0 1 uses each account until the provider refuses it.";
+const THRESHOLDS_HINT: &str = "Two numbers, percent left: switch_below, then prefer_below. 5 20 is the default. 0 1 uses each credential until the provider refuses it.";
 const THRESHOLDS_FORMAT: &str = "Type two whole numbers, such as 5 20.";
 const WARM_SWITCH_WARNING: &str =
-    "Each account then runs out mid-conversation, and the switch rebuilds the prompt cache.";
+    "Each credential then runs out mid-conversation, and the switch rebuilds the prompt cache.";
 const OVERAGE_WARNING: &str = "A Claude account with extra usage turned on may start paid overage at 100% instead of refusing. Caudra has not verified this.";
 const TIP_CARD_SELECT: &str = "Moves between the choices";
 const TIP_CARD_CHOOSE: &str = "Takes the highlighted choice";
-const TIP_CARD_WAIT: &str = "Closes the card and lets the request wait for the account to refill";
+const TIP_CARD_WAIT: &str =
+    "Closes the card and lets the request wait for the credential to refill";
 
 const AUTO_KEY: Bind = letter('a', "a");
 const ADD_KEY: Bind = letter('n', "n");
@@ -135,7 +136,7 @@ const fn letter(char: char, label: &'static str) -> Bind {
     }
 }
 
-/// What the user asked of the selected provider's accounts, or of the order
+/// What the user asked of the selected provider's credentials, or of the order
 /// across providers. The modal changes nothing itself: the app applies it and
 /// hands back a fresh [`CredentialsView`].
 #[derive(Debug, PartialEq, Eq)]
@@ -430,7 +431,7 @@ impl CredentialsModal {
     }
 
     pub fn view(&mut self, frame: &mut Frame, area: Rect) -> Rect {
-        grab_scope!("accounts_modal", area);
+        grab_scope!("credentials_modal", area);
         match self.on_card() {
             true => self.card.view(frame, area),
             false => self.picker.view(frame, area),
@@ -883,8 +884,8 @@ impl CredentialsModal {
             })
         });
         let title = match (several, view.providers.first()) {
-            (false, Some(pool)) => format!(" Accounts{SEPARATOR}{} ", pool.display),
-            _ => " Accounts ".to_owned(),
+            (false, Some(pool)) => format!(" Credentials{SEPARATOR}{} ", pool.display),
+            _ => " Credentials ".to_owned(),
         };
         self.picker.set_error_text(None);
         self.picker.set_footer_builder(list_footer);
@@ -921,7 +922,7 @@ impl CredentialsModal {
 
 impl Overlay for CredentialsModal {
     fn docs_topic(&self) -> Option<DocsTopic> {
-        Some(DocsTopic::Accounts)
+        Some(DocsTopic::Credentials)
     }
 
     fn is_open(&self) -> bool {
@@ -1024,7 +1025,7 @@ fn order_line(view: &CredentialsView) -> Option<String> {
         let home = view.providers.first()?;
         return (view.providers.len() > 1).then(|| {
             format!(
-                "Conversations stay on their provider. o on another provider's account lets Auto move them there once every {} subscription is spent.",
+                "Conversations stay on their provider. o on another provider's credential lets Auto move them there once every {} subscription is spent.",
                 home.display
             )
         });
@@ -1055,7 +1056,7 @@ fn policy_line(pool: &PoolStatus) -> String {
             format!("Pinned to {name}: every request goes to it. a turns Auto on.")
         }
         CredentialSelection::Auto if pool.credentials.len() < 2 => {
-            "One account: every request goes to it. n adds another.".to_owned()
+            "One credential: every request goes to it. n adds another.".to_owned()
         }
         CredentialSelection::Auto => {
             let order = match pool.strategy {
@@ -1067,7 +1068,7 @@ fn policy_line(pool: &PoolStatus) -> String {
             let prefer_below = pool.prefer_below;
             match pool.switch_below {
                 0 => format!(
-                    "Auto, {strategy}: {order}, moves when the provider refuses an account, or below {prefer_below}% once the prompt cache is cold. {}",
+                    "Auto, {strategy}: {order}, moves when the provider refuses a credential, or below {prefer_below}% once the prompt cache is cold. {}",
                     full_drain_warning(&pool.provider)
                 ),
                 switch_below => format!(
@@ -1296,8 +1297,10 @@ fn quota_line(
 
 fn card_title(display: &str, exhaustion: &CredentialExhaustion) -> String {
     match exhaustion.mode {
-        SelectionMode::Pinned => format!(" {display} account {} is spent ", exhaustion.credential),
-        SelectionMode::Auto => format!(" Every {display} account is spent "),
+        SelectionMode::Pinned => {
+            format!(" {display} credential {} is spent ", exhaustion.credential)
+        }
+        SelectionMode::Auto => format!(" Every {display} credential is spent "),
     }
 }
 
@@ -1556,7 +1559,7 @@ pub(crate) mod tests {
         );
     }
 
-    #[test_case(&[], Some("Conversations stay on their provider. o on another provider's account lets Auto move them there once every Anthropic subscription is spent.") ; "off")]
+    #[test_case(&[], Some("Conversations stay on their provider. o on another provider's credential lets Auto move them there once every Anthropic subscription is spent.") ; "off")]
     #[test_case(&[OPENAI, PROVIDER], Some("Across providers: OpenAI → Anthropic, once every subscription of one is spent. o adds or drops a provider, Alt+↑↓ moves it.") ; "on")]
     fn the_order_line_says_where_conversations_go(current: &[&str], expected: Option<&str>) {
         assert_eq!(order_line(&two_providers(current)).as_deref(), expected);
@@ -1954,7 +1957,7 @@ pub(crate) mod tests {
         assert_eq!(modal.selected_name(), Some(PERSONAL));
     }
 
-    #[test_case(None, "One account: every request goes to it. n adds another." ; "a_single_credential")]
+    #[test_case(None, "One credential: every request goes to it. n adds another." ; "a_single_credential")]
     #[test_case(Some(SwitchStrategy::Paced), "Auto, paced: uses the one furthest ahead of its quota, moves below 5% left, or below 20% once the prompt cache is cold." ; "paced")]
     #[test_case(Some(SwitchStrategy::Drain), "Auto, drain: uses the one whose quota resets soonest, moves below 5% left, or below 20% once the prompt cache is cold." ; "drain")]
     fn the_policy_line_says_how_requests_are_routed(
@@ -1984,7 +1987,7 @@ pub(crate) mod tests {
         let line = policy_line(pool);
 
         assert!(
-            line.contains("moves when the provider refuses an account, or below 1%"),
+            line.contains("moves when the provider refuses a credential, or below 1%"),
             "{line}"
         );
         assert!(line.contains(WARM_SWITCH_WARNING), "{line}");

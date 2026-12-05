@@ -77,8 +77,8 @@ const AUTO_LABEL: &str = " [auto]";
 const AUTO_SHORT_LABEL: &str = " [a]";
 const DECISIONS_PREFIX: &str = "[decisions: ";
 const DECISIONS_SUFFIX: &str = "]";
-/// `[auto·personal 41%]`: Auto's pick, or the pinned account alone.
-const ACCOUNT_AUTO_PREFIX: &str = "auto\u{b7}";
+/// `[auto·personal 41%]`: Auto's pick, or the pinned credential alone.
+const CREDENTIAL_AUTO_PREFIX: &str = "auto\u{b7}";
 /// `[? 2]`: deferred questions waiting off the dock.
 const QUESTIONS_MARK: &str = "?";
 /// `[permissions.toml invalid]` names the one file; past one, the count.
@@ -135,10 +135,10 @@ const TIP_AUTO: &str = "Auto: the decision engine approves calls no rule covers"
 const TIP_FAST: &str = "Fast mode is on";
 const TIP_DECISIONS: &str = "Decision endpoint: ";
 const TIP_DECISIONS_OFFLINE: &str = "\nUnreachable on the last attempt";
-const TIP_ACCOUNT: &str = "Requests go to account ";
-const TIP_ACCOUNT_AUTO: &str = "\nAuto moves them when it runs low";
-const TIP_ACCOUNT_PINNED: &str = "\nPinned: they stay on it";
-const TIP_ACCOUNT_LEFT: &str = "% left in ";
+const TIP_CREDENTIAL: &str = "Requests go to credential ";
+const TIP_CREDENTIAL_AUTO: &str = "\nAuto moves them when it runs low";
+const TIP_CREDENTIAL_PINNED: &str = "\nPinned: they stay on it";
+const TIP_CREDENTIAL_LEFT: &str = "% left in ";
 const TIP_TIGHTEST_WINDOW: &str = "its tightest window";
 const TIP_CONFIG_PROBLEMS: &str = "Config failed to load";
 const TIP_TRUST_REVIEW: &str = "Project config is waiting for your trust";
@@ -156,7 +156,7 @@ const CLICK_RETRY: &str = "Click to retry now";
 const CLICK_ASK: &str = "Click to go back to Ask";
 const CLICK_FAST: &str = "Click to turn it off";
 const CLICK_DETAILS: &str = "Click for details";
-const CLICK_ACCOUNT: &str = "Click to choose another account";
+const CLICK_CREDENTIAL: &str = "Click to choose another credential";
 const CLICK_TRUST_REVIEW: &str = "Click to review it";
 const CLICK_AUTOMATIONS: &str = "Click to open automations";
 const CLICK_LINK: &str = "Click for link status. /link pause refuses remote changes.";
@@ -297,7 +297,7 @@ pub enum StatusBarHitTarget {
     Auto,
     Fast,
     Decisions,
-    Account,
+    Credential,
     ConfigProblems,
     TrustReview,
     Automations,
@@ -354,7 +354,7 @@ impl StatusBarHitTarget {
             | Self::Goal
             | Self::Automations
             | Self::Autopilot
-            | Self::Account
+            | Self::Credential
             | Self::Fast => ChatScope::MainOnly,
         }
     }
@@ -411,7 +411,7 @@ pub struct DecisionsChip<'a> {
     pub offline: bool,
 }
 
-/// The provider account the main agent's requests go to, shown once the
+/// The provider credential the main agent's requests go to, shown once the
 /// provider has more than one.
 pub struct CredentialChip<'a> {
     pub name: &'a str,
@@ -445,7 +445,7 @@ pub struct StatusBarContext<'a> {
     pub permission_mode: PermissionMode,
     /// `None` while decisions are off.
     pub decisions: Option<DecisionsChip<'a>>,
-    pub account: Option<CredentialChip<'a>>,
+    pub credential: Option<CredentialChip<'a>>,
     /// Deferred questions waiting off the dock.
     pub waiting_questions: usize,
     /// Config files the session runs without because they failed to load.
@@ -534,7 +534,7 @@ enum ContextTier {
 
 /// `[auto·personal 41%]`, squeezed to `[41%]`, or nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AccountSlot {
+enum CredentialSlot {
     Named,
     Share,
     Hidden,
@@ -552,8 +552,8 @@ enum Reduction {
     ShortPermission,
     DropTransition,
     ShortSpend,
-    ShortAccount,
-    DropAccount,
+    ShortCredential,
+    DropCredential,
     DropSpend,
     DropContext,
     DropFast,
@@ -588,8 +588,8 @@ impl Reduction {
             | Self::DropCompactionBorder
             | Self::CompactContext
             | Self::ShortSpend
-            | Self::ShortAccount
-            | Self::DropAccount
+            | Self::ShortCredential
+            | Self::DropCredential
             | Self::DropSpend
             | Self::DropContext => Band::Live,
         }
@@ -605,8 +605,8 @@ impl Reduction {
 /// more than the one it is leaving.
 ///
 /// A session that mixes payers gives up its smaller figure before it gives up
-/// the price altogether. The account sits between the two: its quota is the
-/// half of the chip worth keeping, and the price outranks which account pays.
+/// the price altogether. The credential sits between the two: its quota is the
+/// half of the chip worth keeping, and the price outranks which credential pays.
 ///
 /// A split footer walks this same ladder once per row, skipping the rungs of
 /// the other [`Band`], so both layouts give up their chips in one order.
@@ -619,8 +619,8 @@ const LADDER: [Reduction; 16] = [
     Reduction::ShortPermission,
     Reduction::DropTransition,
     Reduction::ShortSpend,
-    Reduction::ShortAccount,
-    Reduction::DropAccount,
+    Reduction::ShortCredential,
+    Reduction::DropCredential,
     Reduction::DropSpend,
     Reduction::DropContext,
     Reduction::DropFast,
@@ -632,7 +632,7 @@ const LADDER: [Reduction; 16] = [
 /// Where a row that shares its columns with the messages stops giving way to
 /// them: the rungs before it are taken before a message is cut, and the ones
 /// from it on only once the messages have what is left.
-const MESSAGES_FLOOR: Reduction = Reduction::DropAccount;
+const MESSAGES_FLOOR: Reduction = Reduction::DropCredential;
 
 /// The counters and prices, rendered once per frame so walking the ladder is
 /// pure arithmetic over widths the bar already knows. The counter and the money
@@ -777,14 +777,14 @@ struct Fit {
     transition: bool,
     fast: bool,
     permission: PermissionTier,
-    account: AccountSlot,
+    credential: CredentialSlot,
 }
 
 impl Fit {
     const FULL: Self = Self {
         spend: true,
         short_spend: false,
-        account: AccountSlot::Named,
+        credential: CredentialSlot::Named,
         context: ContextTier::Gauge,
         compaction_border: true,
         thinking: ThinkingTier::Full,
@@ -804,8 +804,8 @@ impl Fit {
             Reduction::ShortPermission => self.permission = PermissionTier::Sigil,
             Reduction::DropTransition => self.transition = false,
             Reduction::ShortSpend => self.short_spend = true,
-            Reduction::ShortAccount => self.account = AccountSlot::Share,
-            Reduction::DropAccount => self.account = AccountSlot::Hidden,
+            Reduction::ShortCredential => self.credential = CredentialSlot::Share,
+            Reduction::DropCredential => self.credential = CredentialSlot::Hidden,
             Reduction::DropSpend => self.spend = false,
             Reduction::DropContext => self.context = ContextTier::Hidden,
             Reduction::DropFast => self.fast = false,
@@ -843,18 +843,18 @@ impl Fit {
     fn live_width(self, ctx: &StatusBarContext<'_>, spend: &SpendText) -> usize {
         self.spend_width(spend)
             + self
-                .account_label(ctx)
+                .credential_label(ctx)
                 .map_or(0, |label| GAP.width() + label.width())
     }
 
-    /// The account and its quota, then the quota alone, which is the half of
-    /// the chip that warns. An account without a reading has no shorter form.
-    fn account_label(self, ctx: &StatusBarContext<'_>) -> Option<String> {
-        let chip = ctx.account.as_ref()?;
-        match (self.account, account_share(chip)) {
-            (AccountSlot::Hidden, _) => None,
-            (AccountSlot::Share, Some(share)) => Some(format!("[{share}]")),
-            (AccountSlot::Named | AccountSlot::Share, _) => Some(account_label(chip)),
+    /// The credential and its quota, then the quota alone, which is the half of
+    /// the chip that warns. A credential without a reading has no shorter form.
+    fn credential_label(self, ctx: &StatusBarContext<'_>) -> Option<String> {
+        let chip = ctx.credential.as_ref()?;
+        match (self.credential, credential_share(chip)) {
+            (CredentialSlot::Hidden, _) => None,
+            (CredentialSlot::Share, Some(share)) => Some(format!("[{share}]")),
+            (CredentialSlot::Named | CredentialSlot::Share, _) => Some(credential_label(chip)),
         }
     }
 
@@ -1704,11 +1704,11 @@ fn push_meters(strip: &mut Strip<'_>, ctx: &StatusBarContext<'_>, fit: Fit, spen
     if let Some(text) = fit.money_text(spend) {
         strip.padded(ctx, StatusBarHitTarget::Usage, &text, counters);
     }
-    if let (Some(chip), Some(label)) = (&ctx.account, fit.account_label(ctx)) {
+    if let (Some(chip), Some(label)) = (&ctx.credential, fit.credential_label(ctx)) {
         strip.chip(
             ctx,
-            StatusBarHitTarget::Account,
-            [Span::styled(label, account_style(ctx, chip))],
+            StatusBarHitTarget::Credential,
+            [Span::styled(label, credential_style(ctx, chip))],
         );
     }
 }
@@ -2012,7 +2012,7 @@ fn chip_body(
                 false => format!("{TIP_DECISIONS}{}", chip.endpoint),
             }
         }
-        StatusBarHitTarget::Account => account_tip(ctx.account.as_ref()?),
+        StatusBarHitTarget::Credential => credential_tip(ctx.credential.as_ref()?),
         StatusBarHitTarget::ConfigProblems => TIP_CONFIG_PROBLEMS.to_owned(),
         StatusBarHitTarget::TrustReview => TIP_TRUST_REVIEW.to_owned(),
         StatusBarHitTarget::Automations => match automations.unseen_failures {
@@ -2047,7 +2047,7 @@ fn click_tip(target: StatusBarHitTarget) -> Option<&'static str> {
         StatusBarHitTarget::Yolo | StatusBarHitTarget::Auto => CLICK_ASK,
         StatusBarHitTarget::Fast => CLICK_FAST,
         StatusBarHitTarget::Decisions | StatusBarHitTarget::ConfigProblems => CLICK_DETAILS,
-        StatusBarHitTarget::Account => CLICK_ACCOUNT,
+        StatusBarHitTarget::Credential => CLICK_CREDENTIAL,
         StatusBarHitTarget::TrustReview => CLICK_TRUST_REVIEW,
         StatusBarHitTarget::Automations => CLICK_AUTOMATIONS,
         StatusBarHitTarget::Link => CLICK_LINK,
@@ -2097,26 +2097,30 @@ fn usage_tip(stats: &UsageStats) -> Option<String> {
     Some(lines.join("\n"))
 }
 
-/// A control rather than a label: the click opens `/accounts`. An account
+/// A control rather than a label: the click opens `/credentials`. A credential
 /// running low draws as a warning, a spent one as an error.
-fn account_style(ctx: &StatusBarContext<'_>, chip: &CredentialChip<'_>) -> Style {
+fn credential_style(ctx: &StatusBarContext<'_>, chip: &CredentialChip<'_>) -> Style {
     match chip.tier {
-        CredentialTier::Healthy => control_style(ctx, StatusBarHitTarget::Account),
+        CredentialTier::Healthy => control_style(ctx, StatusBarHitTarget::Credential),
         CredentialTier::Low => theme::current().tool_warning,
         CredentialTier::Spent => theme::current().error,
     }
 }
 
-fn account_label(chip: &CredentialChip<'_>) -> String {
-    let mode = if chip.auto { ACCOUNT_AUTO_PREFIX } else { "" };
-    match account_share(chip) {
+fn credential_label(chip: &CredentialChip<'_>) -> String {
+    let mode = if chip.auto {
+        CREDENTIAL_AUTO_PREFIX
+    } else {
+        ""
+    };
+    match credential_share(chip) {
         Some(share) => format!("[{mode}{} {share}]", chip.name),
         None => format!("[{mode}{}]", chip.name),
     }
 }
 
 /// What is left and the window it is left in, as `41% wk`.
-fn account_share(chip: &CredentialChip<'_>) -> Option<String> {
+fn credential_share(chip: &CredentialChip<'_>) -> Option<String> {
     let left = chip.left_percent?;
     Some(match chip.window {
         Some(window) => format!("{left}% {}", window.short_label()),
@@ -2124,19 +2128,19 @@ fn account_share(chip: &CredentialChip<'_>) -> Option<String> {
     })
 }
 
-fn account_tip(chip: &CredentialChip<'_>) -> String {
-    let mut tip = format!("{TIP_ACCOUNT}{}", chip.name);
+fn credential_tip(chip: &CredentialChip<'_>) -> String {
+    let mut tip = format!("{TIP_CREDENTIAL}{}", chip.name);
     if let Some(left) = chip.left_percent {
         let window = chip
             .window
             .map_or(TIP_TIGHTEST_WINDOW.to_owned(), |window| {
                 format!("the {} window", window.label())
             });
-        tip.push_str(&format!(", {left}{TIP_ACCOUNT_LEFT}{window}"));
+        tip.push_str(&format!(", {left}{TIP_CREDENTIAL_LEFT}{window}"));
     }
     tip.push_str(match chip.auto {
-        true => TIP_ACCOUNT_AUTO,
-        false => TIP_ACCOUNT_PINNED,
+        true => TIP_CREDENTIAL_AUTO,
+        false => TIP_CREDENTIAL_PINNED,
     });
     tip
 }
@@ -2983,7 +2987,7 @@ mod tests {
         show_global: bool,
         permission_mode: PermissionMode,
         decisions: Option<DecisionsChip<'a>>,
-        account: Option<CredentialChip<'a>>,
+        credential: Option<CredentialChip<'a>>,
         waiting_questions: usize,
         config_problems: &'a [ConfigProblem],
         pending_trust: PendingTrust,
@@ -3017,7 +3021,7 @@ mod tests {
                 show_global: false,
                 permission_mode: PermissionMode::Ask,
                 decisions: None,
-                account: None,
+                credential: None,
                 waiting_questions: 0,
                 config_problems: &[],
                 pending_trust: PendingTrust::default(),
@@ -3070,7 +3074,7 @@ mod tests {
                 fast: self.fast,
                 permission_mode: self.permission_mode,
                 decisions: self.decisions,
-                account: self.account,
+                credential: self.credential,
                 waiting_questions: self.waiting_questions,
                 config_problems: self.config_problems,
                 pending_trust: self.pending_trust,
@@ -3318,7 +3322,7 @@ mod tests {
             fast: true,
             permission_mode: PermissionMode::Yolo,
             decisions: None,
-            account: None,
+            credential: None,
             waiting_questions: 0,
             config_problems: &[],
             pending_trust: PendingTrust::default(),
@@ -5641,7 +5645,7 @@ mod tests {
     /// bar cannot refuse a click the palette accepts. `Mode`, `BackToMain`,
     /// `Retry` and `Thinking` are absent because their click runs no command.
     const SCOPED_COMMANDS: [(StatusBarHitTarget, &str); 10] = [
-        (StatusBarHitTarget::Account, "/accounts"),
+        (StatusBarHitTarget::Credential, "/credentials"),
         (StatusBarHitTarget::Model, "/model"),
         (StatusBarHitTarget::Goal, "/goal"),
         (StatusBarHitTarget::Autopilot, "/autopilot"),
@@ -5721,7 +5725,7 @@ mod tests {
         assert!(tip.ends_with(CLICK_DETAILS), "{TIP_MISSING}: {tip}");
     }
 
-    const ACCOUNT_NAME: &str = "personal";
+    const CREDENTIAL_NAME: &str = "personal";
     const WEEKLY_TIP: &str = "41% left in the weekly window";
     static FIVE_HOUR: WindowKind = WindowKind::FiveHour;
     static WEEKLY: WindowKind = WindowKind::Weekly;
@@ -5739,7 +5743,7 @@ mod tests {
         tier: CredentialTier,
     ) -> CredentialChip<'static> {
         CredentialChip {
-            name: ACCOUNT_NAME,
+            name: CREDENTIAL_NAME,
             auto,
             left_percent,
             window,
@@ -5751,14 +5755,14 @@ mod tests {
     #[test_case(false, Some(12), Some(&FIVE_HOUR), "[personal 12% 5h]" ; "pinned_with_a_five_hour_reading")]
     #[test_case(true, Some(41), Some(opus_week()), "[auto\u{b7}personal 41% wk]" ; "a_model_scoped_week_reads_wk")]
     #[test_case(true, None, None, "[auto\u{b7}personal]" ; "no_reading_yet")]
-    fn the_account_chip_names_the_account_and_what_is_left(
+    fn the_credential_chip_names_the_credential_and_what_is_left(
         auto: bool,
         left_percent: Option<u8>,
         window: Option<&'static WindowKind>,
         expected: &str,
     ) {
         let (text, hits, _) = render_at(Fixture {
-            account: Some(credential_chip(
+            credential: Some(credential_chip(
                 auto,
                 left_percent,
                 window,
@@ -5770,18 +5774,18 @@ mod tests {
         assert!(text.contains(expected), "{text}");
         assert!(
             hits.iter()
-                .any(|hit| hit.target == StatusBarHitTarget::Account)
+                .any(|hit| hit.target == StatusBarHitTarget::Credential)
         );
     }
 
     #[test_case(CredentialTier::Low ; "low")]
     #[test_case(CredentialTier::Spent ; "spent")]
-    fn an_account_running_out_is_not_drawn_as_a_plain_control(tier: CredentialTier) {
+    fn a_credential_running_out_is_not_drawn_as_a_plain_control(tier: CredentialTier) {
         let drawn = render_rows(Fixture {
-            account: Some(credential_chip(true, Some(3), Some(&FIVE_HOUR), tier)),
+            credential: Some(credential_chip(true, Some(3), Some(&FIVE_HOUR), tier)),
             ..Default::default()
         });
-        let hit = drawn.hit(StatusBarHitTarget::Account);
+        let hit = drawn.hit(StatusBarHitTarget::Credential);
         let expected = match tier {
             CredentialTier::Low => theme::current().tool_warning,
             _ => theme::current().error,
@@ -5795,13 +5799,13 @@ mod tests {
         );
     }
 
-    #[test_case(true, TIP_ACCOUNT_AUTO ; "auto")]
-    #[test_case(false, TIP_ACCOUNT_PINNED ; "pinned")]
-    fn the_account_tip_says_whether_auto_may_move_it(auto: bool, meaning: &str) {
+    #[test_case(true, TIP_CREDENTIAL_AUTO ; "auto")]
+    #[test_case(false, TIP_CREDENTIAL_PINNED ; "pinned")]
+    fn the_credential_tip_says_whether_auto_may_move_it(auto: bool, meaning: &str) {
         let tip = tip_for(
-            StatusBarHitTarget::Account,
+            StatusBarHitTarget::Credential,
             Fixture {
-                account: Some(credential_chip(
+                credential: Some(credential_chip(
                     auto,
                     Some(41),
                     Some(&WEEKLY),
@@ -5811,10 +5815,10 @@ mod tests {
             },
         );
 
-        assert!(tip.contains(ACCOUNT_NAME), "{TIP_MISSING}: {tip}");
+        assert!(tip.contains(CREDENTIAL_NAME), "{TIP_MISSING}: {tip}");
         assert!(tip.contains(WEEKLY_TIP), "{TIP_MISSING}: {tip}");
         assert!(tip.contains(meaning), "{TIP_MISSING}: {tip}");
-        assert!(tip.ends_with(CLICK_ACCOUNT), "{TIP_MISSING}: {tip}");
+        assert!(tip.ends_with(CLICK_CREDENTIAL), "{TIP_MISSING}: {tip}");
     }
 
     #[test]
@@ -5857,14 +5861,14 @@ mod tests {
     const INVALID_CONFIG_CHIP: &str = "[caudra.toml invalid]";
     const QUESTIONS_CHIP: &str = "[? 2]";
     const FOLDED_CHIP: &str = "[+2]";
-    const ACCOUNT_LEFT: u8 = 41;
-    const FULL_ACCOUNT_CHIP: &str = "[auto\u{b7}personal 41% wk]";
-    const SHORT_ACCOUNT_CHIP: &str = "[41% wk]";
+    const CREDENTIAL_LEFT: u8 = 41;
+    const FULL_CREDENTIAL_CHIP: &str = "[auto\u{b7}personal 41% wk]";
+    const SHORT_CREDENTIAL_CHIP: &str = "[41% wk]";
     /// The live row fits the context share, the price and `[41% wk]`, not
-    /// the account's name.
-    const SHORT_ACCOUNT_WIDTH: u16 = 25;
+    /// the credential's name.
+    const SHORT_CREDENTIAL_WIDTH: u16 = 25;
     /// The live row fits the context share and the price alone.
-    const NO_ACCOUNT_WIDTH: u16 = 12;
+    const NO_CREDENTIAL_WIDTH: u16 = 12;
     const METERS_MOVED_MSG: &str = "a message on its own row moved a meter";
     const CUT_MISSING_MSG: &str = "a message too long for its row must be cut in the middle";
     const CUT_TIP_MSG: &str = "a cut message must read whole under the pointer";
@@ -5874,8 +5878,8 @@ mod tests {
     const FOLDED_CLICK_MSG: &str = "a click on the overflow chip must open the first folded alert";
     const FLOOR_MSG: &str = "a message must not cost a meter its compact tier";
     const WAITING_SHORT_MSG: &str = "a crowded row must keep the waiting label's verb";
-    const ACCOUNT_TIER_MSG: &str =
-        "the account must give up its name, then itself, before the price";
+    const CREDENTIAL_TIER_MSG: &str =
+        "the credential must give up its name, then itself, before the price";
 
     #[test_case(19, SINGLE_ROW ; "short")]
     #[test_case(20, SPLIT_ROWS ; "split")]
@@ -6089,15 +6093,15 @@ mod tests {
         );
     }
 
-    #[test_case(BAR_WIDTH, Some(FULL_ACCOUNT_CHIP) ; "named")]
-    #[test_case(SHORT_ACCOUNT_WIDTH, Some(SHORT_ACCOUNT_CHIP) ; "share")]
-    #[test_case(NO_ACCOUNT_WIDTH, None ; "dropped")]
-    fn the_account_gives_way_before_the_price(width: u16, expected: Option<&str>) {
+    #[test_case(BAR_WIDTH, Some(FULL_CREDENTIAL_CHIP) ; "named")]
+    #[test_case(SHORT_CREDENTIAL_WIDTH, Some(SHORT_CREDENTIAL_CHIP) ; "share")]
+    #[test_case(NO_CREDENTIAL_WIDTH, None ; "dropped")]
+    fn the_credential_gives_way_before_the_price(width: u16, expected: Option<&str>) {
         let drawn = render_rows(Fixture {
             width,
-            account: Some(credential_chip(
+            credential: Some(credential_chip(
                 true,
-                Some(ACCOUNT_LEFT),
+                Some(CREDENTIAL_LEFT),
                 Some(&WEEKLY),
                 CredentialTier::Healthy,
             )),
@@ -6105,15 +6109,15 @@ mod tests {
         });
         let row = drawn.row(LIVE_ROW);
 
-        assert!(row.contains(CHAT_COST_TEXT), "{ACCOUNT_TIER_MSG}: {row}");
+        assert!(row.contains(CHAT_COST_TEXT), "{CREDENTIAL_TIER_MSG}: {row}");
         assert_eq!(
             drawn
                 .hits_on(LIVE_ROW)
                 .into_iter()
-                .find(|hit| hit.target == StatusBarHitTarget::Account)
+                .find(|hit| hit.target == StatusBarHitTarget::Credential)
                 .map(|hit| drawn.glyphs(hit)),
             expected.map(str::to_owned),
-            "{ACCOUNT_TIER_MSG}: {row}"
+            "{CREDENTIAL_TIER_MSG}: {row}"
         );
     }
 }

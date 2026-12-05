@@ -546,7 +546,7 @@ pub fn run(
                     &session_id,
                 ))?,
                 None => eprintln!(
-                    "Switched {} account {} → {}",
+                    "Switched {} credential {} → {}",
                     account.provider, switch.from, account.name
                 ),
             },
@@ -572,7 +572,7 @@ pub fn run(
                     &session_id,
                 ))?,
                 None => eprintln!(
-                    "{} account {} is spent; retrying once it refills, or pass --account {}:<name>",
+                    "{} credential {} is spent; retrying once it refills, or pass --credential {}:<name>",
                     exhaustion.provider, exhaustion.credential, exhaustion.provider
                 ),
             },

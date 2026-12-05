@@ -1,6 +1,6 @@
 //! A live model rebuilds PDFs as Typst with the `typst` skill's `typst/from-pdf` page, run as a
 //! user runs `caudra -p`, and `pdf.diff` measures how far each rebuild is from its original. It
-//! bills a real model with the accounts this machine is signed in to, so it runs only when
+//! bills a real model with the credentials this machine is signed in to, so it runs only when
 //! [`EVAL_ENV`] is `1`:
 //!
 //! `CAUDRA_PDF_TO_TYPST_EVAL=1 cargo test --features caudra-serve/web-ui --test pdf_to_typst -- --ignored --nocapture`
@@ -10,7 +10,7 @@
 //!
 //! The originals compile from this crate's `tests/pdf_to_typst/` sources at test time, and the
 //! model sees only their PDFs. The run gets folders of its own, signed in through a link to the
-//! accounts folder [`AUTH_ENV`] names, by default a debug build's.
+//! credentials folder [`AUTH_ENV`] names, by default a debug build's.
 #![cfg(all(unix, debug_assertions))]
 
 use std::env;
@@ -34,7 +34,7 @@ const EVAL_ON: &str = "1";
 const MODEL_ENV: &str = "CAUDRA_PDF_TO_TYPST_MODEL";
 const DEFAULT_MODEL: &str = "anthropic/claude-sonnet-5-5";
 const AUTH_ENV: &str = "CAUDRA_PDF_TO_TYPST_AUTH";
-/// A debug build's accounts folder, below `HOME`.
+/// A debug build's credentials folder, below `HOME`.
 const DEFAULT_AUTH: &str = ".local/state/caudra-debug/auth";
 const HOME_ENV: &str = "HOME";
 const CAUDRA_ENV_PREFIX: &str = "CAUDRA_";
@@ -112,7 +112,7 @@ fn original(name: &str) -> Vec<u8> {
     compiled.output.remove(0)
 }
 
-/// Runs `caudra -p` in `home`'s project with folders below `home`, signed in with the accounts
+/// Runs `caudra -p` in `home`'s project with folders below `home`, signed in with the credentials
 /// in `auth`, and returns the events it printed, one JSON value a line. They go to a file, since
 /// a pipe nobody reads until the run ends fills up and stops the run.
 fn print_run(home: &Path, auth: &Path, prompt: &str, model: &str) -> Vec<Value> {

@@ -753,7 +753,7 @@ impl App {
                 fast: self.state.fast,
                 clock_format: self.ui_config.clock_format,
                 lifetime: self.lifetime_usage.as_ref(),
-                accounts: &self.usage_credentials,
+                credentials: &self.usage_credentials,
                 warming: self
                     .warming_summary
                     .as_ref()
@@ -974,7 +974,10 @@ impl App {
                     offline: decisions.status().reachable == Some(false),
                 })
             }),
-            account: credential_chip(self.routed_credential.as_ref(), &self.state.model.provider),
+            credential: credential_chip(
+                self.routed_credential.as_ref(),
+                &self.state.model.provider,
+            ),
             waiting_questions: self.waiting_question_count(),
             config_problems: &config_problems,
             pending_trust,

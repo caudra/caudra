@@ -1,4 +1,4 @@
-//! Which hub accounts a node may use: the hub's own list, read and
+//! Which hub credentials a node may use: the hub's own list, read and
 //! replaced against its revision, with no secret in any answer, and what
 //! the hub lends a node over its link.
 
@@ -15,8 +15,8 @@ use std::time::{Duration, Instant};
 
 use caudra_config::providers::{CredentialDef, PROVIDERS_FILE, ProvidersFile};
 use caudra_link::control::{
-    HubAccount, HubAccountKind as WireKind, LeaseGrant, LeaseOutcome, Message as ControlMessage,
-    REFUSED_BASE_URL, REFUSED_TAKEN,
+    HubCredential, HubCredentialKind as WireKind, LeaseGrant, LeaseOutcome,
+    Message as ControlMessage, REFUSED_BASE_URL, REFUSED_TAKEN,
 };
 use caudra_link::{HubTrust, Management};
 use caudra_providers::AgentError;
@@ -44,15 +44,15 @@ use super::{KIND_FIELD, Linked, OpenLink, Probe, Rig, TestNode, eventually, now_
 use crate::Access;
 use crate::instance::SERVE_DIRECTORY;
 use crate::link::NodeDeadlines;
-use crate::link::hub_accounts::{
-    Assignment, HubAccountsStore, LEASE_NOT_ASSIGNED, LEASE_NOT_MANAGING, NODES_AT_ONCE,
+use crate::link::hub_credentials::{
+    Assignment, HubCredentialsStore, LEASE_NOT_ASSIGNED, LEASE_NOT_MANAGING, NODES_AT_ONCE,
     NodeReading, ask_each, fits, lend, lent_to, lessees, managed_in,
 };
 use crate::link::hub_leases::HubLeases;
 use crate::link::hub_providers::{Exports, HUB_PROVIDERS_PATH, REFERENCE_KIND};
 use crate::link::vault_quota::SIGN_IN_REFUSED;
 use crate::manage::Managers;
-use crate::manage::accounts::{ACCOUNTS_REFRESH_PATH, AccountSource, Editable, ProviderPool};
+use crate::manage::credentials::{CREDENTIALS_REFRESH_PATH, Editable, PoolSource, ProviderPool};
 use crate::test_logs::{LogCapture, capture_logs};
 use crate::test_server::{OWN_CONFIG_DONE, OWN_CONFIG_ENV, Reply, TestServer, in_own_config};
 
@@ -65,22 +65,22 @@ pub(super) const REFRESH: &str = "sk-ant-ort-canary-refresh";
 pub(super) const KEY: &str = "sk-or-canary-key";
 const CREATED_AT: u64 = 1_767_225_600_000;
 const STALE_REVISION: &str = "\"41\"";
-const ACCOUNTS_FIELD: &str = "accounts";
+const CREDENTIALS_FIELD: &str = "credentials";
 const WARNING_FIELD: &str = "warning";
 const REVISION_FIELD: &str = "revision";
-const NODE_FILE: &str = "link/hub-accounts.json";
-pub(super) const HUB_FILE: &str = "hub-accounts.json";
+const NODE_FILE: &str = "link/hub-credentials.json";
+pub(super) const HUB_FILE: &str = "hub-credentials.json";
 const NEVER_LEASED: &str = "the node never held the hub's lease";
 const NEVER_WITHDRAWN: &str = "the hub never withdrew the node's lease";
 const NEVER_READ: &str = "the hub never showed the node's quota reading";
-const FLEET_PATH: &str = "/api/hub-accounts";
-const FLEET_REFRESH_PATH: &str = "/api/hub-accounts/refresh";
+const FLEET_PATH: &str = "/api/hub-credentials";
+const FLEET_REFRESH_PATH: &str = "/api/hub-credentials/refresh";
 const HUB_READING_FIELD: &str = "hub_reading";
 const STATE_FIELD: &str = "state";
 const NOT_READ: &str = "not_read";
 const READ_STATE: &str = "read";
 const UNSUPPORTED_STATE: &str = "unsupported";
-const NEVER_READ_ITSELF: &str = "the hub never read its own account's quota";
+const NEVER_READ_ITSELF: &str = "the hub never read its own credential's quota";
 const NEVER_ASKED_NODE: &str = "the hub never asked the node to read its quota";
 /// More nodes than a refresh asks at once.
 const MANY_NODES: usize = 6;
@@ -90,7 +90,7 @@ const IDLE_NODE: &str = "idle";
 /// pass.
 const REPORT_WITHIN: Duration = Duration::from_secs(20);
 const MANAGED_A_NODE: &str = "a request managed a node";
-const REFRESH_OPERATION: &str = "accounts.refresh";
+const REFRESH_OPERATION: &str = "credentials.refresh";
 const ACCEPTED_STATUS: &str = "status=202";
 const TIMEOUT_STATUS: &str = "status=504";
 /// What a provider that refuses a read says, which the hub must never pass on.
@@ -112,7 +112,7 @@ const LEASABLE_FIELD: &str = "leasable";
 const LIMIT_FIELD: &str = "limit_bytes";
 const NOT_MANAGING_KIND: &str = "not_managing";
 const NOT_LEASABLE_KIND: &str = "not_leasable";
-const TOO_MANY_KIND: &str = "too_many_accounts";
+const TOO_MANY_KIND: &str = "too_many_credentials";
 const NEVER_SET: &str = "the node's pins stayed busy";
 const NEVER_MANAGED: &str = "the hub never heard that it manages the node";
 const NEVER_ROTATED: &str = "the node never held the hub's new key";
@@ -122,15 +122,15 @@ const DEFINED_PROTOCOL: &str = "openai";
 pub(super) const DEFINED_URL: &str = "https://ninfer.example.com/v1";
 const UNSAFE_URL: &str = "https://ninfer.example.com/v1?key=sk";
 const KEYLESS_KIND: &str = "keyless";
-pub(super) const KEYLESS_ACCOUNT: &str = "default";
+pub(super) const KEYLESS_CREDENTIAL: &str = "default";
 const BASE_URL_FIELD: &str = "base_url";
 const REFUSED_FIELD: &str = "refused";
 const NEVER_REFUSED: &str = "the hub never showed the node's refusal";
 const REFUSAL_TEST: &str =
-    "link::tests::hub_accounts::a_hub_shows_which_custom_provider_a_node_refused";
-const EXPORT_TEST: &str = "link::tests::hub_accounts::a_custom_provider_whose_definition_holds_a_secret_never_leaves_the_hub";
+    "link::tests::hub_credentials::a_hub_shows_which_custom_provider_a_node_refused";
+const EXPORT_TEST: &str = "link::tests::hub_credentials::a_custom_provider_whose_definition_holds_a_secret_never_leaves_the_hub";
 const LEND_ONLY_TEST: &str =
-    "link::tests::hub_accounts::a_lend_only_account_is_still_lent_to_its_node";
+    "link::tests::hub_credentials::a_lend_only_credential_is_still_lent_to_its_node";
 const LEND_ONLY_FIELD: &str = "lend_only";
 const CANARY_ENV: &str = "CAUDRA_TEST_GATEWAY_CANARY";
 const CANARY: &str = "sk-canary-gateway";
@@ -149,17 +149,17 @@ const SECRET_REASONS: [(&str, &str); 3] = [
 ];
 const UNLENDABLE_FIELD: &str = "unlendable";
 const KEYLESS_TEST: &str =
-    "link::tests::hub_accounts::a_key_added_later_never_rides_on_a_keyless_assignment";
+    "link::tests::hub_credentials::a_key_added_later_never_rides_on_a_keyless_assignment";
 const API_KEY_KIND: &str = "api_key";
 const SIMULTANEOUS_TEST: &str =
-    "link::tests::hub_accounts::simultaneous_additions_of_one_provider_save_it_once";
+    "link::tests::hub_credentials::simultaneous_additions_of_one_provider_save_it_once";
 const FIRST_GATEWAY: &str = "first-gateway";
 const SECOND_GATEWAY: &str = "second-gateway";
-/// An account name as long as a name may be, so few fill a message.
+/// A credential name as long as a name may be, so few fill a message.
 const LONG_NAME_BYTES: usize = 60;
 
 fn path(id: &str) -> String {
-    format!("/api/nodes/{id}/hub-accounts")
+    format!("/api/nodes/{id}/hub-credentials")
 }
 
 pub(super) fn store(rig: &Rig, provider: &str, name: &str, secret: StoredSecret) {
@@ -272,26 +272,26 @@ pub(super) fn etag(reply: &Reply) -> String {
 
 fn assigned(reply: &Reply) -> Vec<(String, String)> {
     let body: Value = serde_json::from_str(&reply.body).unwrap();
-    body[ACCOUNTS_FIELD]
+    body[CREDENTIALS_FIELD]
         .as_array()
         .unwrap()
         .iter()
-        .filter(|account| account["assigned"] == true)
-        .map(|account| {
+        .filter(|credential| credential["assigned"] == true)
+        .map(|credential| {
             (
-                account["provider"].as_str().unwrap().to_owned(),
-                account["account"].as_str().unwrap().to_owned(),
+                credential["provider"].as_str().unwrap().to_owned(),
+                credential["credential"].as_str().unwrap().to_owned(),
             )
         })
         .collect()
 }
 
 pub(super) fn work() -> Value {
-    json!([{ "provider": SUBSCRIPTION_PROVIDER, "account": WORK }])
+    json!([{ "provider": SUBSCRIPTION_PROVIDER, "credential": WORK }])
 }
 
 #[test]
-fn a_node_is_given_hub_accounts_by_name_and_never_their_secrets() {
+fn a_node_is_given_hub_credentials_by_name_and_never_their_secrets() {
     let linked = managed(TestNode::local(Arc::default()));
     vault(&linked.rig);
 
@@ -328,7 +328,7 @@ fn a_change_names_the_revision_it_read(revision: Option<&str>, status: StatusCod
 }
 
 #[test]
-fn only_an_account_the_hub_stores_can_be_given() {
+fn only_a_credential_the_hub_stores_can_be_given() {
     let linked = managed(TestNode::local(Arc::default()));
     let listed = read(&linked.rig, &linked.id);
 
@@ -343,7 +343,7 @@ fn only_an_account_the_hub_stores_can_be_given() {
 }
 
 #[test]
-fn an_unknown_node_has_no_hub_accounts() {
+fn an_unknown_node_has_no_hub_credentials() {
     let rig = Rig::start();
 
     assert_eq!(read(&rig, "no-such-node").status, StatusCode::NOT_FOUND);
@@ -367,13 +367,13 @@ fn sharing_a_consumer_subscription_with_a_second_node_warns() {
     assert_eq!(warnings(&body).len(), 1, "{body}");
 }
 
-/// The warnings a listing shows, each under the account it concerns.
+/// The warnings a listing shows, each under the credential it concerns.
 fn warnings(listing: &Value) -> Vec<&str> {
-    listing[ACCOUNTS_FIELD]
+    listing[CREDENTIALS_FIELD]
         .as_array()
         .into_iter()
         .flatten()
-        .filter_map(|account| account[WARNING_FIELD].as_str())
+        .filter_map(|credential| credential[WARNING_FIELD].as_str())
         .collect()
 }
 
@@ -426,10 +426,10 @@ fn files_under(root: &Path) -> Vec<(PathBuf, Vec<u8>)> {
     files
 }
 
-/// The node keeps the names of the accounts it may use on disk, and what
+/// The node keeps the names of the credentials it may use on disk, and what
 /// the hub lent it in memory only: no token reaches any file of its state.
 #[test]
-fn a_node_leases_its_hub_accounts_and_keeps_no_secret_on_disk() {
+fn a_node_leases_its_hub_credentials_and_keeps_no_secret_on_disk() {
     let linked = leased();
 
     let kept = fs::read_to_string(linked.node.root().join(NODE_FILE)).unwrap();
@@ -443,7 +443,7 @@ fn a_node_leases_its_hub_accounts_and_keeps_no_secret_on_disk() {
 }
 
 #[test]
-fn taking_an_account_off_a_node_withdraws_its_lease() {
+fn taking_a_credential_off_a_node_withdraws_its_lease() {
     let linked = leased();
     let listed = read(&linked.rig, &linked.id);
 
@@ -472,8 +472,8 @@ fn revoking_a_node_withdraws_its_leases() {
     });
 }
 
-/// A node's quota reading of a hub account reaches the hub, which shows it
-/// as that node's, beside the account, never added to another's.
+/// A node's quota reading of a hub credential reaches the hub, which shows it
+/// as that node's, beside the credential, never added to another's.
 #[test]
 fn a_nodes_quota_reading_shows_on_the_hub_as_its_own() {
     let linked = leased();
@@ -507,22 +507,22 @@ fn a_nodes_quota_reading_shows_on_the_hub_as_its_own() {
         serde_json::from_str::<Value>(&reply.body).unwrap()
     };
     eventually(NEVER_READ, || {
-        fleet()[ACCOUNTS_FIELD]
+        fleet()[CREDENTIALS_FIELD]
             .as_array()
             .unwrap()
             .iter()
-            .any(|account| {
-                account[READINGS_FIELD]
+            .any(|credential| {
+                credential[READINGS_FIELD]
                     .as_array()
                     .is_some_and(|readings| !readings.is_empty())
             })
     });
     let body = fleet();
-    let work = body[ACCOUNTS_FIELD]
+    let work = body[CREDENTIALS_FIELD]
         .as_array()
         .unwrap()
         .iter()
-        .find(|account| account["account"] == WORK)
+        .find(|credential| credential["credential"] == WORK)
         .unwrap();
     assert_eq!(work["nodes"], json!([linked.id]));
     assert_eq!(work[READINGS_FIELD][0]["node"], linked.id.as_str());
@@ -531,25 +531,25 @@ fn a_nodes_quota_reading_shows_on_the_hub_as_its_own() {
         json!(USED_PERCENT)
     );
     let node: Value = serde_json::from_str(&read(&linked.rig, &linked.id).body).unwrap();
-    let listed = node[ACCOUNTS_FIELD]
+    let listed = node[CREDENTIALS_FIELD]
         .as_array()
         .unwrap()
         .iter()
-        .find(|account| account["account"] == WORK)
+        .find(|credential| credential["credential"] == WORK)
         .unwrap();
     assert_eq!(listed["usage"]["node"], linked.id.as_str());
 }
 
-/// A node that asks for an account the hub gave only another node, as a
+/// A node that asks for a credential the hub gave only another node, as a
 /// node that lies about its list would, is refused.
 #[test]
-fn a_lease_of_another_nodes_account_is_refused() {
+fn a_lease_of_another_nodes_credential_is_refused() {
     let linked = leased();
     let other = TestNode::local(Arc::default());
     let open = other.pair(&linked.rig.invite()).unwrap();
     manage(&linked.rig, &other, &open);
     let listed = read(&linked.rig, &other.id());
-    let spare = json!([{ "provider": KEY_PROVIDER, "account": SPARE }]);
+    let spare = json!([{ "provider": KEY_PROVIDER, "credential": SPARE }]);
     put(&linked.rig, &other.id(), Some(&etag(&listed)), spare);
 
     let refused = leases(&linked)
@@ -567,10 +567,10 @@ fn a_lease_of_another_nodes_account_is_refused() {
     );
 }
 
-/// A node that starts while its hub is offline still lists the accounts it
-/// was given, with nothing lent, so its own accounts serve instead.
+/// A node that starts while its hub is offline still lists the credentials it
+/// was given, with nothing lent, so its own credentials serve instead.
 #[test]
-fn a_node_restarted_with_its_hub_offline_lists_its_hub_accounts_unleased() {
+fn a_node_restarted_with_its_hub_offline_lists_its_hub_credentials_unleased() {
     let linked = leased();
     let (root, hub) = (linked.node.root().to_path_buf(), hub_id(&linked));
 
@@ -592,7 +592,7 @@ fn a_node_restarted_with_its_hub_offline_lists_its_hub_accounts_unleased() {
 }
 
 #[test]
-fn a_revoked_node_loses_its_hub_accounts() {
+fn a_revoked_node_loses_its_hub_credentials() {
     let linked = managed(TestNode::local(Arc::default()));
     vault(&linked.rig);
     let listed = read(&linked.rig, &linked.id);
@@ -616,7 +616,7 @@ fn a_revoked_node_loses_its_hub_accounts() {
 /// drops what it gave the node in the old one, and the node holds none of
 /// it.
 #[test]
-fn a_hand_over_and_back_the_hub_never_saw_drops_the_old_accounts() {
+fn a_hand_over_and_back_the_hub_never_saw_drops_the_old_credentials() {
     let linked = leased();
     let (leases, hub) = (leases(&linked), hub_id(&linked));
     eventually(NEVER_SET, || {
@@ -638,9 +638,9 @@ fn a_hand_over_and_back_the_hub_never_saw_drops_the_old_accounts() {
     });
 }
 
-/// A hub may give its accounts only to a node that lets it manage it.
+/// A hub may give its credentials only to a node that lets it manage it.
 #[test]
-fn a_node_the_hub_does_not_manage_is_given_no_hub_accounts() {
+fn a_node_the_hub_does_not_manage_is_given_no_hub_credentials() {
     let linked = Linked::start(Arc::default());
     vault(&linked.rig);
     let listed = read(&linked.rig, &linked.id);
@@ -655,9 +655,9 @@ fn a_node_the_hub_does_not_manage_is_given_no_hub_accounts() {
 }
 
 /// Once the node no longer lets the hub manage it, the hub lends nothing
-/// more, takes the accounts off the node, and the node drops what it held.
+/// more, takes the credentials off the node, and the node drops what it held.
 #[test]
-fn handing_management_away_withdraws_every_hub_account() {
+fn handing_management_away_withdraws_every_hub_credential() {
     let linked = leased();
     let (leases, hub) = (leases(&linked), hub_id(&linked));
 
@@ -693,13 +693,13 @@ fn an_imported_copilot_token_is_never_given_to_a_node() {
     store(&linked.rig, COPILOT, WORK, key(KEY));
     let listed = read(&linked.rig, &linked.id);
     let body: Value = serde_json::from_str(&listed.body).unwrap();
-    assert_eq!(body[ACCOUNTS_FIELD][0][LEASABLE_FIELD], false, "{body}");
+    assert_eq!(body[CREDENTIALS_FIELD][0][LEASABLE_FIELD], false, "{body}");
 
     let refused = put(
         &linked.rig,
         &linked.id,
         Some(&etag(&listed)),
-        json!([{ "provider": COPILOT, "account": WORK }]),
+        json!([{ "provider": COPILOT, "credential": WORK }]),
     );
 
     assert_eq!(
@@ -724,15 +724,15 @@ fn signed_in_copilot() -> StoredSecret {
 
 /// A Copilot token the hub's own GitHub sign-in got is lent with its
 /// enterprise host, held in the node's memory only, and lending the
-/// account to a second node warns that both use one subscription.
+/// credential to a second node warns that both use one subscription.
 #[test]
-fn a_signed_in_copilot_account_is_lent_in_memory_and_sharing_it_warns() {
+fn a_signed_in_copilot_credential_is_lent_in_memory_and_sharing_it_warns() {
     let linked = managed(TestNode::local(Arc::default()).with_store());
     store(&linked.rig, COPILOT_ENTERPRISE, WORK, signed_in_copilot());
-    let given = json!([{ "provider": COPILOT_ENTERPRISE, "account": WORK }]);
+    let given = json!([{ "provider": COPILOT_ENTERPRISE, "credential": WORK }]);
     let listed = read(&linked.rig, &linked.id);
     let body: Value = serde_json::from_str(&listed.body).unwrap();
-    assert_eq!(body[ACCOUNTS_FIELD][0][LEASABLE_FIELD], true, "{body}");
+    assert_eq!(body[CREDENTIALS_FIELD][0][LEASABLE_FIELD], true, "{body}");
 
     let lent = put(&linked.rig, &linked.id, Some(&etag(&listed)), given.clone());
 
@@ -776,7 +776,7 @@ fn a_replaced_key_withdraws_the_old_lease() {
         &linked.rig,
         &linked.id,
         Some(&etag(&listed)),
-        json!([{ "provider": KEY_PROVIDER, "account": SPARE }]),
+        json!([{ "provider": KEY_PROVIDER, "credential": SPARE }]),
     );
     let (leases, hub, spare) = (
         leases(&linked),
@@ -799,7 +799,7 @@ fn a_replaced_key_withdraws_the_old_lease() {
         .server
         .links()
         .unwrap()
-        .hub_accounts
+        .hub_credentials
         .vault_changed();
 
     eventually(NEVER_ROTATED, || holds(ROTATED_KEY));
@@ -811,7 +811,7 @@ fn long_named(index: usize) -> CredentialName {
 }
 
 /// A node's list must fit in one control message, or its link would close
-/// each time it opened: a list one account too long is refused, and the
+/// each time it opened: a list one credential too long is refused, and the
 /// longest that fits reaches the node whole.
 #[test]
 fn a_nodes_list_is_bounded_by_one_control_message() {
@@ -820,7 +820,7 @@ fn a_nodes_list_is_bounded_by_one_control_message() {
         (0..count)
             .map(|index| Assignment {
                 provider: KEY_PROVIDER.to_owned(),
-                account: long_named(index),
+                credential: long_named(index),
                 keyless: false,
             })
             .collect()
@@ -861,18 +861,18 @@ fn a_nodes_list_is_bounded_by_one_control_message() {
     assert_eq!(given.status, StatusCode::OK, "{}", given.body);
     let leases = leases(&linked);
     eventually(NEVER_TOLD, || leases.assigned().len() == most);
-    let encoded = ControlMessage::HubAccounts {
+    let encoded = ControlMessage::HubLending {
         tenure: linked
             .node
             .trust
             .managing_hub(now_ms())
             .unwrap()
             .map(|(_, enrollment)| enrollment.tenure().clone()),
-        accounts: assignments(most)
+        credentials: assignments(most)
             .into_iter()
-            .map(|held| HubAccount {
+            .map(|held| HubCredential {
                 provider: held.provider,
-                account: held.account.to_string(),
+                credential: held.credential.to_string(),
                 kind: WireKind::ApiKey,
             })
             .collect(),
@@ -883,7 +883,7 @@ fn a_nodes_list_is_bounded_by_one_control_message() {
     assert!(encoded.encode().is_ok());
 }
 
-/// A provider that answers the hub's own read of a stored account's quota
+/// A provider that answers the hub's own read of a stored credential's quota
 /// with `Ok` windows, `Ok(None)` for none, or `Err` with a status, and
 /// keeps the credential each read was given. A gated one answers only once
 /// the test opens its gate.
@@ -914,7 +914,7 @@ impl ProviderQuota {
     }
 }
 
-impl AccountSource for ProviderQuota {
+impl PoolSource for ProviderQuota {
     fn pools(&self) -> Vec<ProviderPool> {
         Vec::new()
     }
@@ -977,7 +977,7 @@ fn five_hours_used() -> Vec<QuotaWindow> {
 
 fn reading_hub(source: Arc<ProviderQuota>) -> Rig {
     Rig::around(TestServer::start_with_access(Access {
-        accounts: Some(source),
+        credentials: Some(source),
         ..Access::default()
     }))
 }
@@ -987,11 +987,11 @@ fn fleet(rig: &Rig) -> Value {
 }
 
 fn hub_reading(rig: &Rig, provider: &str) -> Value {
-    fleet(rig)[ACCOUNTS_FIELD]
+    fleet(rig)[CREDENTIALS_FIELD]
         .as_array()
         .unwrap()
         .iter()
-        .find(|account| account["provider"] == provider)
+        .find(|credential| credential["provider"] == provider)
         .unwrap()[HUB_READING_FIELD]
         .clone()
 }
@@ -1076,7 +1076,7 @@ fn a_refresh_reads_the_hubs_own_store_and_records_no_health() {
     for secret in [credential.secret.clone(), renewed_from.into()] {
         assert!(
             matches!(secret, CredentialSecret::OAuth(tokens) if tokens.access == ACCESS),
-            "not the hub's own account"
+            "not the hub's own credential"
         );
     }
     assert_eq!(health(), before);
@@ -1141,7 +1141,7 @@ fn a_refresh_right_after_a_failed_read_asks_the_provider_again() {
 fn a_refresh_asks_only_the_nodes_that_may_use_a_hub_subscription() {
     let subscription = Assignment {
         provider: SUBSCRIPTION_PROVIDER.to_owned(),
-        account: work_name(),
+        credential: work_name(),
         keyless: false,
     };
     let assigned = BTreeMap::from([
@@ -1150,7 +1150,7 @@ fn a_refresh_asks_only_the_nodes_that_may_use_a_hub_subscription() {
             KEY_PROVIDER.to_owned(),
             vec![Assignment {
                 provider: KEY_PROVIDER.to_owned(),
-                account: CredentialName::new(SPARE).unwrap(),
+                credential: CredentialName::new(SPARE).unwrap(),
                 keyless: false,
             }],
         ),
@@ -1158,7 +1158,7 @@ fn a_refresh_asks_only_the_nodes_that_may_use_a_hub_subscription() {
             DEFINED.to_owned(),
             vec![Assignment {
                 provider: DEFINED.to_owned(),
-                account: CredentialName::new(KEYLESS_ACCOUNT).unwrap(),
+                credential: CredentialName::new(KEYLESS_CREDENTIAL).unwrap(),
                 keyless: true,
             }],
         ),
@@ -1209,12 +1209,12 @@ fn a_refresh_asks_only_a_node_that_holds_a_subscriptions_lease() {
     refresh_and_wait(&linked.rig);
 
     eventually(NEVER_ASKED_NODE, || {
-        leased.asked(ACCOUNTS_REFRESH_PATH) == 1
+        leased.asked(CREDENTIALS_REFRESH_PATH) == 1
     });
-    assert_eq!(idle.asked(ACCOUNTS_REFRESH_PATH), 0);
+    assert_eq!(idle.asked(CREDENTIALS_REFRESH_PATH), 0);
 }
 
-/// Gives node `id` `work` and lends it, as its first use of the account does.
+/// Gives node `id` `work` and lends it, as its first use of the credential does.
 fn borrow_work(rig: &Rig, id: &str) {
     let listed = read(rig, id);
     let given = put(rig, id, Some(&etag(&listed)), work());
@@ -1240,7 +1240,7 @@ fn a_refresh_holds_its_claim_until_every_node_it_asked_answered() {
     borrow_work(&linked.rig, &linked.id);
     borrow_work(&linked.rig, &other.id());
     let probes = [&first, &second];
-    let asked = || probes.map(|probe| probe.asked(ACCOUNTS_REFRESH_PATH));
+    let asked = || probes.map(|probe| probe.asked(CREDENTIALS_REFRESH_PATH));
 
     let started = linked.rig.send(Method::POST, FLEET_REFRESH_PATH, None);
     eventually(NEVER_ASKED_NODE, || asked() == [1, 1]);
@@ -1277,7 +1277,7 @@ fn reading(observed_at_ms: u64) -> NodeReading {
 #[test]
 fn a_refresh_awaits_each_node_it_asked_until_it_reports_or_the_deadline_passes() {
     let dir = TempDir::new().unwrap();
-    let store = HubAccountsStore::open(dir.path()).unwrap();
+    let store = HubCredentialsStore::open(dir.path()).unwrap();
     let now = Instant::now();
     let until = now + REPORT_WITHIN;
     let nodes = [LEASED_NODE.to_owned(), IDLE_NODE.to_owned()];
@@ -1288,7 +1288,7 @@ fn a_refresh_awaits_each_node_it_asked_until_it_reports_or_the_deadline_passes()
         LEASED_NODE,
         Assignment {
             provider: SUBSCRIPTION_PROVIDER.to_owned(),
-            account: work_name(),
+            credential: work_name(),
             keyless: false,
         },
         reading(CREATED_AT),
@@ -1330,7 +1330,7 @@ fn a_refresh_shows_as_under_way_until_the_node_it_asked_reports() {
         .control()
         .send(ControlMessage::QuotaReading {
             provider: SUBSCRIPTION_PROVIDER.to_owned(),
-            account: WORK.to_owned(),
+            credential: WORK.to_owned(),
             observed_at_ms: now_ms(),
             windows: Vec::new(),
         })
@@ -1357,7 +1357,7 @@ fn a_node_too_slow_to_start_reading_is_audited_as_a_timeout() {
     let logs = capture_logs();
     let source = ProviderQuota::answering(Ok(None));
     let rig = Rig::around(TestServer::start_with_access(Access {
-        accounts: Some(source),
+        credentials: Some(source),
         node_deadlines: Some(NodeDeadlines {
             ask: Duration::ZERO,
             report: REPORT_WITHIN,
@@ -1388,17 +1388,17 @@ pub(super) fn add_provider(rig: &Rig, base_url: &str) -> Reply {
     )
 }
 
-fn fleet_account(rig: &Rig, provider: &str) -> Value {
-    fleet(rig)[ACCOUNTS_FIELD]
+fn fleet_credential(rig: &Rig, provider: &str) -> Value {
+    fleet(rig)[CREDENTIALS_FIELD]
         .as_array()
         .unwrap()
         .iter()
-        .find(|account| account["provider"] == provider)
+        .find(|credential| credential["provider"] == provider)
         .cloned()
         .unwrap_or_default()
 }
 
-/// A keyless custom provider the hub adds lists as one account a node may
+/// A keyless custom provider the hub adds lists as one credential a node may
 /// use, with where it sends. This node shares the hub's `providers.toml`,
 /// so a provider of its own already answers to the slug: it refuses the
 /// definition, and the hub's page shows why.
@@ -1419,7 +1419,7 @@ fn a_hub_shows_which_custom_provider_a_node_refused() {
     assert_eq!(unsafe_url.status, StatusCode::UNPROCESSABLE_ENTITY);
     let body: Value = serde_json::from_str(&unsafe_url.body).unwrap();
     assert_eq!(body[KIND_FIELD], REFUSED_BASE_URL);
-    let listed = fleet_account(&linked.rig, DEFINED);
+    let listed = fleet_credential(&linked.rig, DEFINED);
     assert_eq!(listed["kind"], KEYLESS_KIND);
     assert_eq!(listed[BASE_URL_FIELD], DEFINED_URL);
     let before = read(&linked.rig, &linked.id);
@@ -1438,12 +1438,12 @@ fn a_hub_shows_which_custom_provider_a_node_refused() {
 }
 
 pub(super) fn keyless_default() -> Value {
-    json!([{ "provider": DEFINED, "account": KEYLESS_ACCOUNT, "keyless": true }])
+    json!([{ "provider": DEFINED, "credential": KEYLESS_CREDENTIAL, "keyless": true }])
 }
 
-/// A key stored later under the name of a keyless provider's one account
+/// A key stored later under the name of a keyless provider's one credential
 /// never takes the keyless assignment's place: the hub lends it only once
-/// the key's account is assigned itself.
+/// the key's credential is assigned itself.
 #[test]
 fn a_key_added_later_never_rides_on_a_keyless_assignment() {
     if env::var_os(OWN_CONFIG_ENV).is_none() {
@@ -1461,18 +1461,18 @@ fn a_key_added_later_never_rides_on_a_keyless_assignment() {
         keyless_default(),
     );
     assert_eq!(given.status, StatusCode::OK, "{}", given.body);
-    store(&linked.rig, DEFINED, KEYLESS_ACCOUNT, key(KEY));
+    store(&linked.rig, DEFINED, KEYLESS_CREDENTIAL, key(KEY));
     let links = Arc::clone(linked.rig.hub.server.links().unwrap());
 
-    let before_assigned = lend(&links, &linked.id, DEFINED, KEYLESS_ACCOUNT, None, None);
+    let before_assigned = lend(&links, &linked.id, DEFINED, KEYLESS_CREDENTIAL, None, None);
     let listed = read(&linked.rig, &linked.id);
     let keyed = put(
         &linked.rig,
         &linked.id,
         Some(&etag(&listed)),
-        json!([{ "provider": DEFINED, "account": KEYLESS_ACCOUNT }]),
+        json!([{ "provider": DEFINED, "credential": KEYLESS_CREDENTIAL }]),
     );
-    let after_assigned = lend(&links, &linked.id, DEFINED, KEYLESS_ACCOUNT, None, None);
+    let after_assigned = lend(&links, &linked.id, DEFINED, KEYLESS_CREDENTIAL, None, None);
 
     assert_eq!(
         before_assigned,
@@ -1481,15 +1481,15 @@ fn a_key_added_later_never_rides_on_a_keyless_assignment() {
         }
     );
     let listed: Value = serde_json::from_str(&listed.body).unwrap();
-    let mut rows: Vec<(String, bool)> = listed[ACCOUNTS_FIELD]
+    let mut rows: Vec<(String, bool)> = listed[CREDENTIALS_FIELD]
         .as_array()
         .unwrap()
         .iter()
-        .filter(|account| account["provider"] == DEFINED)
-        .map(|account| {
+        .filter(|credential| credential["provider"] == DEFINED)
+        .map(|credential| {
             (
-                account["kind"].as_str().unwrap().to_owned(),
-                account["assigned"] == true,
+                credential["kind"].as_str().unwrap().to_owned(),
+                credential["assigned"] == true,
             )
         })
         .collect();
@@ -1554,12 +1554,12 @@ fn simultaneous_additions_of_one_provider_save_it_once() {
     println!("{OWN_CONFIG_DONE}");
 }
 
-fn account_in<'a>(listed: &'a Value, provider: &str) -> &'a Value {
-    listed[ACCOUNTS_FIELD]
+fn credential_in<'a>(listed: &'a Value, provider: &str) -> &'a Value {
+    listed[CREDENTIALS_FIELD]
         .as_array()
         .unwrap()
         .iter()
-        .find(|account| account["provider"] == provider)
+        .find(|credential| credential["provider"] == provider)
         .unwrap()
 }
 
@@ -1595,7 +1595,7 @@ fn a_custom_provider_whose_definition_holds_a_secret_never_leaves_the_hub() {
         .iter()
         .map(|(slug, _)| Assignment {
             provider: (*slug).to_owned(),
-            account: work_name(),
+            credential: work_name(),
             keyless: false,
         })
         .collect();
@@ -1611,7 +1611,7 @@ fn a_custom_provider_whose_definition_holds_a_secret_never_leaves_the_hub() {
         serde_json::to_value(&assigned).unwrap(),
     );
     links
-        .hub_accounts
+        .hub_credentials
         .replace(&linked.id, revision, tenure.as_ref(), assigned)
         .unwrap()
         .unwrap();
@@ -1622,10 +1622,10 @@ fn a_custom_provider_whose_definition_holds_a_secret_never_leaves_the_hub() {
     assert_eq!(refused.status, StatusCode::UNPROCESSABLE_ENTITY);
     let body: Value = serde_json::from_str(&refused.body).unwrap();
     assert_eq!(body[KIND_FIELD], NOT_LEASABLE_KIND);
-    assert!(lending.accounts.is_empty() && lending.providers.is_empty());
-    let told = ControlMessage::HubAccounts {
+    assert!(lending.credentials.is_empty() && lending.providers.is_empty());
+    let told = ControlMessage::HubLending {
         tenure: lending.tenure.clone(),
-        accounts: lending.accounts,
+        credentials: lending.credentials,
         providers: lending.providers,
         endpoints: lending.endpoints,
         mcp: lending.mcp,
@@ -1637,12 +1637,12 @@ fn a_custom_provider_whose_definition_holds_a_secret_never_leaves_the_hub() {
     for page in [&node_page, &fleet_page] {
         let listed: Value = serde_json::from_str(page).unwrap();
         for (slug, reason) in SECRET_REASONS {
-            let account = account_in(&listed, slug);
-            assert_eq!(account[LEASABLE_FIELD], false, "{account}");
-            assert_eq!(account[UNLENDABLE_FIELD], reason, "{account}");
-            assert!(account.get(BASE_URL_FIELD).is_none(), "{account}");
+            let credential = credential_in(&listed, slug);
+            assert_eq!(credential[LEASABLE_FIELD], false, "{credential}");
+            assert_eq!(credential[UNLENDABLE_FIELD], reason, "{credential}");
+            assert!(credential.get(BASE_URL_FIELD).is_none(), "{credential}");
         }
-        assert_eq!(account_in(&listed, DEFINED)[BASE_URL_FIELD], DEFINED_URL);
+        assert_eq!(credential_in(&listed, DEFINED)[BASE_URL_FIELD], DEFINED_URL);
     }
     let said = [
         node_page,
@@ -1658,10 +1658,10 @@ fn a_custom_provider_whose_definition_holds_a_secret_never_leaves_the_hub() {
     println!("{OWN_CONFIG_DONE}");
 }
 
-/// An account the hub keeps out of its own sessions is still lent: the
+/// A credential the hub keeps out of its own sessions is still lent: the
 /// node leases it, and the hub's page says it is lend only.
 #[test]
-fn a_lend_only_account_is_still_lent_to_its_node() {
+fn a_lend_only_credential_is_still_lent_to_its_node() {
     if env::var_os(OWN_CONFIG_ENV).is_none() {
         in_own_config(LEND_ONLY_TEST, &[]);
         return;
@@ -1679,7 +1679,7 @@ fn a_lend_only_account_is_still_lent_to_its_node() {
 
     let linked = leased();
 
-    let listed = fleet_account(&linked.rig, SUBSCRIPTION_PROVIDER);
+    let listed = fleet_credential(&linked.rig, SUBSCRIPTION_PROVIDER);
     assert_eq!(
         (&listed[LEND_ONLY_FIELD], &listed["nodes"]),
         (&json!(true), &json!([linked.id]))

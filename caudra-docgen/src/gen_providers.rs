@@ -109,7 +109,7 @@ const AUTH_RELOADING: &str = r#"## Auth Reloading
 
 Caudra re-reads auth from storage and environment variables each time a new agent spawns (`/new`, retry, session load). If you run `caudra auth login` in another terminal or change an env var, the next session picks it up without a restart.
 
-A provider can have several accounts, such as two subscriptions and an API key, and an env var with keys separated by commas (`ANTHROPIC_API_KEY=sk-1,sk-2`) gives one account per key. A login, a logout, or an account choice made in another process reaches a running conversation at its next [cold point](/docs/accounts/#how-auto-switches). See [Accounts](/docs/accounts/) for how Caudra chooses between them."#;
+A provider can have several credentials, such as two subscriptions and an API key, and an env var with keys separated by commas (`ANTHROPIC_API_KEY=sk-1,sk-2`) gives one credential per key. A login, a logout, or a credential choice made in another process reaches a running conversation at its next [cold point](/docs/credentials/#how-auto-switches). See [Credentials](/docs/credentials/) for how Caudra chooses between them."#;
 
 const BASE_URL_OVERRIDES: &str = r#"## Base URL Overrides
 
@@ -269,7 +269,7 @@ Env `<SLUG>_BASE_URL` still wins over both the plan and a `base_url` in this fil
     let model_fields = keys_table(&document, &[example::providers::MODELS]);
     let override_fields = keys_table(&document, &[example::providers::UPSTREAM]);
     let switching_fields = keys_table(&document, &[example::providers::SWITCHING]);
-    let account_fields = keys_table(&document, &[example::providers::CREDENTIALS]);
+    let credential_fields = keys_table(&document, &[example::providers::CREDENTIALS]);
     let decision_fields = keys_table(&document, &[example::providers::DECISION_ENDPOINT]);
     let decision_prices = decision_prices_table();
     let image_fields = keys_table(&document, &[example::providers::IMAGE_ENDPOINT]);
@@ -399,19 +399,19 @@ Provider-level fields apply to every model from that upstream. Per-model entries
 {override_fields}
 Caudra sends `/v1` (or `/v1beta` for Gemini routes, nothing for Anthropic and Z.AI), and Aperture appends that path to the upstream's base url. If an upstream base url already carries its own path, set `path_prefix = ""` for it to avoid a doubled path. Z.AI defaults to no prefix since its API path has no `/v1` segment. Point the upstream base url at the full API root, such as `https://api.z.ai/api/paas/v4`.
 
-### Accounts
+### Credentials
 
-`[[SLUG.accounts]]` entries list a provider's [accounts](/docs/accounts/) in priority order, and `[SLUG.switching]` sets how Auto moves conversations between them. A table that holds only these two changes nothing else about a built-in provider:
+`[[SLUG.credentials]]` entries list a provider's [credentials](/docs/credentials/) in priority order, and `[SLUG.switching]` sets how Auto moves conversations between them. A table that holds only these two changes nothing else about a built-in provider:
 
 ```toml
 [anthropic.switching]
 strategy = "paced"
 prefer_below = 25
 
-[[anthropic.accounts]]
+[[anthropic.credentials]]
 name = "personal"
 
-[[anthropic.accounts]]
+[[anthropic.credentials]]
 name = "api"
 fallback = true
 ```
@@ -419,10 +419,10 @@ fallback = true
 A `[SLUG.switching]` table takes these keys:
 
 {switching_fields}
-Each `[[SLUG.accounts]]` entry takes these keys:
+Each `[[SLUG.credentials]]` entry takes these keys:
 
-{account_fields}
-See [How Auto switches](/docs/accounts/#how-auto-switches) for what the thresholds do.
+{credential_fields}
+See [How Auto switches](/docs/credentials/#how-auto-switches) for what the thresholds do.
 
 A top-level `[switching]` table lets Auto move a conversation to another provider's subscription once its own provider's subscriptions run low. It is off until the table lists at least two providers:
 
@@ -432,7 +432,7 @@ providers = ["anthropic", "openai"]
 ```
 
 {provider_order_fields}
-See [Across providers](/docs/accounts/#across-providers) for which model the conversation moves to and when it comes back.
+See [Across providers](/docs/credentials/#across-providers) for which model the conversation moves to and when it comes back.
 
 ### Decision endpoints
 

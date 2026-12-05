@@ -75,8 +75,8 @@ const EMBEDDING_LABELS: EndpointLabels = EndpointLabels {
 const KEEPS_SAVED_KEY: &str = "Enter keeps the saved key";
 const SKIPS_KEY: &str = "Enter to skip";
 const NOT_ACTIVE: &str = "; saved, not active";
-const ADD_ACCOUNT: &str = "Add an account";
-const ADD_ACCOUNT_DETAIL: &str = "named after whoever signs in";
+const ADD_CREDENTIAL: &str = "Add a credential";
+const ADD_CREDENTIAL_DETAIL: &str = "named after whoever signs in";
 const SIGNED_OUT_DETAIL: &str = "signed out";
 const SUBSCRIPTION_DETAIL: &str = "subscription";
 const API_KEY_DETAIL: &str = "API key";
@@ -432,14 +432,14 @@ impl PickerItem for AuthMethodItem {
     }
 }
 
-/// Where a sign-in to a provider that already has accounts lands.
-struct AccountChoice {
+/// Where a sign-in to a provider that already has credentials lands.
+struct CredentialChoice {
     label: String,
     detail: Option<String>,
-    account: Option<CredentialName>,
+    credential: Option<CredentialName>,
 }
 
-impl PickerItem for AccountChoice {
+impl PickerItem for CredentialChoice {
     fn label(&self) -> &str {
         &self.label
     }
@@ -508,8 +508,8 @@ impl KeyTarget {
 enum Step {
     Closed,
     PickProvider(ListPicker<ProviderItem>),
-    PickAccount {
-        picker: ListPicker<AccountChoice>,
+    PickCredential {
+        picker: ListPicker<CredentialChoice>,
         slug: String,
         display_name: String,
     },
@@ -569,10 +569,10 @@ enum Step {
 
 enum StepAction {
     None,
-    GoPickAccount {
+    GoPickCredential {
         slug: String,
         display_name: String,
-        choices: Vec<AccountChoice>,
+        choices: Vec<CredentialChoice>,
     },
     GoEnterKey(KeyTarget),
     GoPickAuthMethod {
@@ -626,8 +626,8 @@ pub struct LoginPicker {
     storage: Option<caudra_storage::StateDir>,
     save_decision: SaveDecision,
     save_embedding: SaveEmbedding,
-    /// The account this sign-in refreshes; `None` adds one.
-    account: Option<CredentialName>,
+    /// The credential this sign-in refreshes; `None` adds one.
+    credential: Option<CredentialName>,
 }
 
 impl LoginPicker {
@@ -638,20 +638,20 @@ impl LoginPicker {
             storage: None,
             save_decision: save_decision_endpoint,
             save_embedding: save_embedding_endpoint,
-            account: None,
+            credential: None,
         }
     }
 
-    /// Starts a sign-in to `slug` past the provider list, as `/accounts`
-    /// asks: to `account` again, or as a new account when `None`.
+    /// Starts a sign-in to `slug` past the provider list, as `/credentials`
+    /// asks: to `credential` again, or as a new credential when `None`.
     pub fn open_provider(
         &mut self,
         storage: StateDir,
         slug: &str,
-        account: Option<CredentialName>,
+        credential: Option<CredentialName>,
     ) -> LoginPickerAction {
         self.open(storage);
-        self.account = account;
+        self.credential = credential;
         let display_name = self
             .provider_items
             .iter()
@@ -790,7 +790,7 @@ impl LoginPicker {
         let mut picker = ListPicker::new();
         picker.open(items, TITLE);
         self.storage = Some(storage);
-        self.account = None;
+        self.credential = None;
         self.step = Step::PickProvider(picker);
     }
 
@@ -801,7 +801,7 @@ impl LoginPicker {
     pub fn handle_text(&mut self, text: &str, paste: bool) -> bool {
         match &mut self.step {
             Step::PickProvider(picker) => picker.handle_text(text, paste),
-            Step::PickAccount { picker, .. } => picker.handle_text(text, paste),
+            Step::PickCredential { picker, .. } => picker.handle_text(text, paste),
             Step::PickAuthMethod { picker, .. } => picker.handle_text(text, paste),
             Step::PickPlan { picker, .. } => picker.handle_text(text, paste),
             Step::CustomProtocol { picker, .. } => picker.handle_text(text, paste),
@@ -839,17 +839,17 @@ impl LoginPicker {
             Step::PickProvider(picker) => {
                 Self::map_provider_action(picker.handle_key(key), self.storage.as_ref())
             }
-            Step::PickAccount {
+            Step::PickCredential {
                 picker,
                 slug,
                 display_name,
             } => {
-                let (action, account) = Self::map_account_action(
+                let (action, credential) = Self::map_credential_action(
                     picker.handle_key(key),
                     slug.clone(),
                     display_name.clone(),
                 );
-                self.account = account;
+                self.credential = credential;
                 action
             }
             Step::PickAuthMethod { picker, provider } => {
@@ -972,7 +972,7 @@ impl LoginPicker {
                     };
                     match target {
                         KeyTarget::Provider(provider) => {
-                            save_provider_key(&storage, provider, api_key, self.account.as_ref())
+                            save_provider_key(&storage, provider, api_key, self.credential.as_ref())
                         }
                         KeyTarget::Endpoint(draft) => self.save_endpoint(&storage, draft, &api_key),
                     }
@@ -1026,17 +1026,17 @@ impl LoginPicker {
             Step::PickProvider(picker) => {
                 Self::map_provider_action(picker.handle_mouse(event), self.storage.as_ref())
             }
-            Step::PickAccount {
+            Step::PickCredential {
                 picker,
                 slug,
                 display_name,
             } => {
-                let (action, account) = Self::map_account_action(
+                let (action, credential) = Self::map_credential_action(
                     picker.handle_mouse(event),
                     slug.clone(),
                     display_name.clone(),
                 );
-                self.account = account;
+                self.credential = credential;
                 action
             }
             Step::PickAuthMethod { picker, provider } => {
@@ -1071,7 +1071,7 @@ impl LoginPicker {
     pub fn contains(&self, pos: Position) -> bool {
         match &self.step {
             Step::PickProvider(picker) => picker.contains(pos),
-            Step::PickAccount { picker, .. } => picker.contains(pos),
+            Step::PickCredential { picker, .. } => picker.contains(pos),
             Step::PickAuthMethod { picker, .. } => picker.contains(pos),
             Step::PickPlan { picker, .. } => picker.contains(pos),
             Step::CustomProtocol { picker, .. } => picker.contains(pos),
@@ -1092,7 +1092,7 @@ impl LoginPicker {
     pub fn scroll(&mut self, delta: i32) {
         match &mut self.step {
             Step::PickProvider(picker) => picker.scroll(delta),
-            Step::PickAccount { picker, .. } => picker.scroll(delta),
+            Step::PickCredential { picker, .. } => picker.scroll(delta),
             Step::PickAuthMethod { picker, .. } => picker.scroll(delta),
             Step::PickPlan { picker, .. } => picker.scroll(delta),
             Step::CustomProtocol { picker, .. } => picker.scroll(delta),
@@ -1152,7 +1152,7 @@ impl LoginPicker {
         }
     }
 
-    /// A provider that already has accounts asks which one the sign-in is
+    /// A provider that already has credentials asks which one the sign-in is
     /// for before it goes on.
     fn map_provider_action(
         action: PickerAction<ProviderItem>,
@@ -1176,11 +1176,11 @@ impl LoginPicker {
                             item.display_name.clone()
                         };
                     let choices = storage
-                        .map(|storage| account_choices(storage, &item.slug, def))
+                        .map(|storage| credential_choices(storage, &item.slug, def))
                         .unwrap_or_default();
                     match choices.is_empty() {
                         true => provider_route(item.slug, display_name),
-                        false => StepAction::GoPickAccount {
+                        false => StepAction::GoPickCredential {
                             slug: item.slug,
                             display_name,
                             choices,
@@ -1196,13 +1196,13 @@ impl LoginPicker {
         }
     }
 
-    fn map_account_action(
-        action: PickerAction<AccountChoice>,
+    fn map_credential_action(
+        action: PickerAction<CredentialChoice>,
         slug: String,
         display_name: String,
     ) -> (StepAction, Option<CredentialName>) {
         match action {
-            PickerAction::Select(choice) => (provider_route(slug, display_name), choice.account),
+            PickerAction::Select(choice) => (provider_route(slug, display_name), choice.credential),
             PickerAction::Close => (StepAction::Back, None),
             PickerAction::Copy(text) => (StepAction::Copy(text), None),
             PickerAction::Consumed | PickerAction::Toggle(..) | PickerAction::Key(_) => {
@@ -1400,17 +1400,17 @@ impl LoginPicker {
                 LoginPickerAction::AuthenticateProvider {
                     provider,
                     model_spec,
-                    account: self.account.take(),
+                    credential: self.credential.take(),
                 }
             }
-            StepAction::GoPickAccount {
+            StepAction::GoPickCredential {
                 slug,
                 display_name,
                 choices,
             } => {
                 let mut picker = ListPicker::new();
-                picker.open(choices, format!(" {display_name} account "));
-                self.step = Step::PickAccount {
+                picker.open(choices, format!(" {display_name} credential "));
+                self.step = Step::PickCredential {
                     picker,
                     slug,
                     display_name,
@@ -1490,7 +1490,7 @@ impl LoginPicker {
             }
             StepAction::Copy(text) => LoginPickerAction::Copy(text),
             StepAction::Back => {
-                self.account = None;
+                self.credential = None;
                 let mut picker = ListPicker::new();
                 picker.open(self.provider_items.clone(), TITLE);
                 self.step = Step::PickProvider(picker);
@@ -1508,7 +1508,7 @@ impl LoginPicker {
         match &mut self.step {
             Step::Closed => Rect::default(),
             Step::PickProvider(picker) => picker.view(frame, area),
-            Step::PickAccount { picker, .. } => picker.view(frame, area),
+            Step::PickCredential { picker, .. } => picker.view(frame, area),
             Step::PickAuthMethod { picker, .. } => picker.view(frame, area),
             Step::PickPlan { picker, .. } => picker.view(frame, area),
             Step::CustomName { input } => render_prompt(
@@ -1654,7 +1654,7 @@ impl Overlay for LoginPicker {
     fn tooltip(&self) -> Option<Tip> {
         match &self.step {
             Step::PickProvider(picker) => picker.tooltip(),
-            Step::PickAccount { picker, .. } => picker.tooltip(),
+            Step::PickCredential { picker, .. } => picker.tooltip(),
             Step::PickAuthMethod { picker, .. } => picker.tooltip(),
             Step::PickPlan { picker, .. } => picker.tooltip(),
             Step::CustomProtocol { picker, .. } => picker.tooltip(),
@@ -1673,11 +1673,11 @@ pub enum LoginPickerAction {
     Configured {
         slug: String,
     },
-    /// `account` is the one the sign-in refreshes; `None` adds one.
+    /// `credential` is the one the sign-in refreshes; `None` adds one.
     AuthenticateProvider {
         provider: SubscriptionProvider,
         model_spec: String,
-        account: Option<CredentialName>,
+        credential: Option<CredentialName>,
     },
     /// `name` was saved; `activate` when it is the active endpoint now, new
     /// or re-keyed, so the running engine has to be rebuilt from it.
@@ -1691,18 +1691,18 @@ pub enum LoginPickerAction {
 /// The strongest kind of credential the provider has stored: a subscription
 /// outranks a key, as the picker labels it.
 fn stored_kind(storage: &StateDir, slug: &str) -> Option<ProviderAuthKind> {
-    let accounts = list_credentials(storage, slug).ok()?;
-    let oauth = accounts
+    let credentials = list_credentials(storage, slug).ok()?;
+    let oauth = credentials
         .iter()
-        .any(|(_, account)| matches!(account.secret, StoredSecret::OAuth(_)));
-    match (oauth, accounts.is_empty()) {
+        .any(|(_, credential)| matches!(credential.secret, StoredSecret::OAuth(_)));
+    match (oauth, credentials.is_empty()) {
         (true, _) => Some(ProviderAuthKind::OAuth),
         (false, false) => Some(ProviderAuthKind::ApiKey),
         (false, true) => None,
     }
 }
 
-/// The way into a sign-in to `slug`, once the account it is for is known.
+/// The way into a sign-in to `slug`, once the credential it is for is known.
 fn provider_route(slug: String, display_name: String) -> StepAction {
     if let Some(provider) = SubscriptionProvider::from_slug(&slug) {
         return match provider.offers_api_key() {
@@ -1727,13 +1727,13 @@ fn provider_route(slug: String, display_name: String) -> StepAction {
     }))
 }
 
-/// "Add an account" and a way to sign in to each account a login can renew,
+/// "Add a credential" and a way to sign in to each credential a login can renew,
 /// saved or listed in `providers.toml`, or nothing while there is none.
-fn account_choices(
+fn credential_choices(
     storage: &StateDir,
     slug: &str,
     def: Option<&ProviderDef>,
-) -> Vec<AccountChoice> {
+) -> Vec<CredentialChoice> {
     let stored = list_credentials(storage, slug).unwrap_or_default();
     let signed_out = def
         .into_iter()
@@ -1742,30 +1742,30 @@ fn account_choices(
         .filter(|entry| stored.iter().all(|(name, _)| name.as_str() != entry.name))
         .filter_map(|entry| CredentialName::new(&entry.name).ok())
         .map(|name| (name, SIGNED_OUT_DETAIL.to_owned()));
-    let again: Vec<AccountChoice> = stored
+    let again: Vec<CredentialChoice> = stored
         .iter()
-        .map(|(name, account)| (name.clone(), stored_detail(account)))
+        .map(|(name, credential)| (name.clone(), stored_detail(credential)))
         .chain(signed_out)
-        .map(|(name, detail)| AccountChoice {
+        .map(|(name, detail)| CredentialChoice {
             label: format!("Sign in again as {name}"),
             detail: Some(detail),
-            account: Some(name),
+            credential: Some(name),
         })
         .collect();
     if again.is_empty() {
         return again;
     }
-    let add = AccountChoice {
-        label: ADD_ACCOUNT.into(),
-        detail: Some(ADD_ACCOUNT_DETAIL.into()),
-        account: None,
+    let add = CredentialChoice {
+        label: ADD_CREDENTIAL.into(),
+        detail: Some(ADD_CREDENTIAL_DETAIL.into()),
+        credential: None,
     };
     iter::once(add).chain(again).collect()
 }
 
-fn stored_detail(account: &StoredCredential) -> String {
-    match &account.secret {
-        StoredSecret::OAuth(_) => account
+fn stored_detail(credential: &StoredCredential) -> String {
+    match &credential.secret {
+        StoredSecret::OAuth(_) => credential
             .identity
             .email
             .clone()
@@ -1778,7 +1778,7 @@ fn save_provider_key(
     storage: &StateDir,
     provider: ProviderKey,
     api_key: String,
-    account: Option<&CredentialName>,
+    credential: Option<&CredentialName>,
 ) -> StepAction {
     let ProviderKey {
         slug,
@@ -1799,7 +1799,7 @@ fn save_provider_key(
             }),
             identity: AccountIdentity::default(),
         };
-        match save_login(storage, &slug, login, account) {
+        match save_login(storage, &slug, login, credential) {
             Ok(saved) => Some(saved),
             Err(e) => {
                 return StepAction::GoError {
@@ -1879,7 +1879,7 @@ fn save_provider_key(
                 .map(|p| format!(" ({p})"))
                 .unwrap_or_default(),
             saved
-                .map(|saved| format!(", account {}", saved.id.name))
+                .map(|saved| format!(", credential {}", saved.id.name))
                 .unwrap_or_default()
         ),
         model_spec: default_model,
@@ -2196,7 +2196,7 @@ mod tests {
             LoginPickerAction::AuthenticateProvider {
                 provider: SubscriptionProvider::Copilot(selected),
                 model_spec,
-                account: None,
+                credential: None,
             } if selected == identity && model_spec.starts_with(&format!("{}/", identity.slug()))
         ));
     }
@@ -2550,11 +2550,11 @@ mod tests {
         assert_eq!(item.detail(), expected);
     }
 
-    const ACCOUNT_SLUG: &str = "anthropic";
+    const CREDENTIAL_SLUG: &str = "anthropic";
     const WORK: &str = "work";
     const SPARE: &str = "spare";
 
-    fn account_name(name: &str) -> CredentialName {
+    fn credential_name(name: &str) -> CredentialName {
         CredentialName::new(name).unwrap()
     }
 
@@ -2568,7 +2568,13 @@ mod tests {
             }),
             identity: AccountIdentity::default(),
         };
-        save_login(&storage, ACCOUNT_SLUG, login, Some(&account_name(WORK))).unwrap();
+        save_login(
+            &storage,
+            CREDENTIAL_SLUG,
+            login,
+            Some(&credential_name(WORK)),
+        )
+        .unwrap();
         storage
     }
 
@@ -2587,21 +2593,21 @@ mod tests {
         }
     }
 
-    fn choice_labels(choices: &[AccountChoice]) -> Vec<&str> {
+    fn choice_labels(choices: &[CredentialChoice]) -> Vec<&str> {
         choices.iter().map(|choice| choice.label.as_str()).collect()
     }
 
     #[test]
-    fn a_provider_with_accounts_offers_to_add_or_sign_in_again() {
+    fn a_provider_with_credentials_offers_to_add_or_sign_in_again() {
         let tmp = TempDir::new().unwrap();
         let storage = with_saved_key(&tmp);
 
-        let choices = account_choices(&storage, ACCOUNT_SLUG, Some(&listing(&[WORK, SPARE])));
+        let choices = credential_choices(&storage, CREDENTIAL_SLUG, Some(&listing(&[WORK, SPARE])));
 
         assert_eq!(
             choice_labels(&choices),
             [
-                ADD_ACCOUNT,
+                ADD_CREDENTIAL,
                 "Sign in again as work",
                 "Sign in again as spare"
             ]
@@ -2611,31 +2617,31 @@ mod tests {
     }
 
     #[test]
-    fn a_provider_without_accounts_asks_nothing() {
+    fn a_provider_without_credentials_asks_nothing() {
         let tmp = TempDir::new().unwrap();
         let storage = StateDir::from_path(tmp.path().to_path_buf());
 
-        assert!(account_choices(&storage, ACCOUNT_SLUG, None).is_empty());
+        assert!(credential_choices(&storage, CREDENTIAL_SLUG, None).is_empty());
     }
 
     #[test]
-    fn signing_in_again_remembers_the_account_until_back() {
+    fn signing_in_again_remembers_the_credential_until_back() {
         let tmp = TempDir::new().unwrap();
         let storage = with_saved_key(&tmp);
         let mut picker = LoginPicker::new();
         picker.storage = Some(storage.clone());
-        picker.transition(StepAction::GoPickAccount {
-            slug: ACCOUNT_SLUG.into(),
-            display_name: ACCOUNT_SLUG.into(),
-            choices: account_choices(&storage, ACCOUNT_SLUG, None),
+        picker.transition(StepAction::GoPickCredential {
+            slug: CREDENTIAL_SLUG.into(),
+            display_name: CREDENTIAL_SLUG.into(),
+            choices: credential_choices(&storage, CREDENTIAL_SLUG, None),
         });
 
         picker.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
         picker.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
 
         assert!(matches!(picker.step, Step::PickAuthMethod { .. }));
-        assert_eq!(picker.account, Some(account_name(WORK)));
+        assert_eq!(picker.credential, Some(credential_name(WORK)));
         picker.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
-        assert_eq!(picker.account, None);
+        assert_eq!(picker.credential, None);
     }
 }

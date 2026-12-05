@@ -27,7 +27,7 @@ use caudra_storage::auth::now_millis;
 use tokio::sync::watch;
 
 use super::{FileStamp, HubLeases, LEASE_TERM, LEASE_TIMEOUT, Leasing, millis};
-use crate::link::hub_accounts::LEASE_SIGNED_OUT;
+use crate::link::hub_credentials::LEASE_SIGNED_OUT;
 
 /// Parts [`LentMcpServer::definition`]: the tenure, then the digest.
 const LEND_SEPARATOR: char = '/';
@@ -362,7 +362,7 @@ impl HubLeases {
             request,
             resource: LeaseResource::McpServer,
             provider: String::new(),
-            account: server.to_owned(),
+            credential: server.to_owned(),
             rejected,
             definition: Some(definition),
         });

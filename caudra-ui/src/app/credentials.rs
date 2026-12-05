@@ -1,4 +1,4 @@
-//! Where a session's requests go among a provider's accounts, and across
+//! Where a session's requests go among a provider's credentials, and across
 //! providers when their subscriptions run out: `/credentials`, the row a switch
 //! or a move leaves in the transcript, kept so a restore draws it again, and
 //! the card and row a spent credential raises so the user can move elsewhere.
@@ -236,7 +236,7 @@ impl App {
                 Ok(pool) => pool,
                 Err(error) if provider == home => return Err(error),
                 Err(error) => {
-                    warn!(%provider, %error, "provider left out of /accounts");
+                    warn!(%provider, %error, "provider left out of /credentials");
                     continue;
                 }
             };
@@ -259,7 +259,7 @@ impl App {
         })
     }
 
-    /// The model's provider's accounts for `/usage`, the one requests go to
+    /// The model's provider's credentials for `/usage`, the one requests go to
     /// first. None when its pool cannot be read: the list is a footnote to
     /// the quota, which says what went wrong on its own.
     pub(super) fn reload_usage_credentials(&mut self) {
@@ -402,7 +402,7 @@ impl App {
                 self.credentials_modal
                     .show_exhaustion(view, exhaustion.clone());
             }
-            Err(error) => warn!(%error, "spent account card unavailable"),
+            Err(error) => warn!(%error, "spent credential card unavailable"),
         }
     }
 }
@@ -491,7 +491,7 @@ fn current_first(pool: PoolStatus, current: Option<&str>) -> Vec<CredentialStatu
 fn selected_message(display: &str, selection: &CredentialSelection) -> String {
     match selection {
         CredentialSelection::Pinned(name) => format!("{display} requests go to {name}"),
-        CredentialSelection::Auto => format!("{display} accounts switch automatically"),
+        CredentialSelection::Auto => format!("{display} credentials switch automatically"),
     }
 }
 

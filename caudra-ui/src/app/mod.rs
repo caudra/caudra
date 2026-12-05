@@ -572,11 +572,11 @@ pub struct App {
     pub(super) credentials_modal: CredentialsModal,
     /// Where the main agent's latest request went, for the status chip.
     pub(super) routed_credential: Option<RoutedCredential>,
-    /// Filled once a `/accounts` refresh has asked every subscription for
+    /// Filled once a `/credentials` refresh has asked every subscription for
     /// its quota, with the failures to show.
     credentials_refresh: Arc<ArcSwapOption<Vec<String>>>,
     last_footer_quota: Option<Instant>,
-    /// What `/usage` lists per account, read when it opens and after each
+    /// What `/usage` lists per credential, read when it opens and after each
     /// quota fetch.
     pub(super) usage_credentials: Vec<CredentialStatus>,
     pub(super) prompt_profile_picker: PromptProfilePicker,
@@ -913,7 +913,7 @@ pub struct App {
     pub(crate) run_cancels: Option<Arc<RunCancels>>,
     /// Each running task's picks and backoff wake, by task id.
     pub(crate) subagent_controls: HashMap<String, caudra_agent::ConversationControl>,
-    /// The task the spent-account card came up for, `None` for the main chat.
+    /// The task the spent-credential card came up for, `None` for the main chat.
     exhausted_task: Option<String>,
     pub(crate) execution_mode: Option<SharedMode>,
     pub(crate) image_paste_rx: Vec<flume::Receiver<Result<ImageSource, String>>>,
@@ -3730,11 +3730,11 @@ impl App {
             LoginPickerAction::AuthenticateProvider {
                 provider,
                 model_spec,
-                account,
+                credential,
             } => vec![Action::AuthenticateProvider {
                 provider,
                 model_spec,
-                account,
+                credential,
             }],
             LoginPickerAction::DecisionConfigured { name, activate } => activate
                 .then(|| Action::SetDecisionEndpoint(Some(EndpointSelection::Own(name))))
@@ -4391,7 +4391,7 @@ impl App {
         if leader::CYCLE_DECISION.matches(key) {
             return self.cycle_decision_endpoint(ProvidersConfig::load);
         }
-        if leader::ACCOUNTS.matches(key) {
+        if leader::CREDENTIALS.matches(key) {
             self.open_credentials();
             return vec![];
         }
@@ -5992,14 +5992,14 @@ impl App {
                 provider,
                 model,
                 purpose,
-                account,
+                account: credential,
             } => {
                 self.state.token_usage += usage;
                 self.add_session_spend(cost, billing);
                 add_chat_spend(&mut self.chats[chat_idx], cost, billing);
                 let spend = Spend {
                     provider: &provider,
-                    account: account.as_deref(),
+                    account: credential.as_deref(),
                     model: &model,
                     purpose,
                     usage,
@@ -6708,7 +6708,7 @@ impl App {
                 (word, "") if word == IMAGES_ARG => self.open_image_model_picker(),
                 _ => self.flash_usage(MODEL_USAGE),
             },
-            "/accounts" => {
+            "/credentials" => {
                 self.open_credentials();
                 vec![]
             }
@@ -7610,7 +7610,7 @@ impl App {
             | Dirty::any(self.chats.iter_mut().map(Chat::tick))
     }
 
-    /// A settled quota fetch also moved the readings `/usage` lists per account.
+    /// A settled quota fetch also moved the readings `/usage` lists per credential.
     fn poll_usage(&mut self) -> Dirty {
         let dirty = self.usage_modal.poll(&self.usage_slot);
         if dirty == Dirty::YES {
@@ -7883,8 +7883,8 @@ impl App {
     /// `provider` comes from whoever answered rather than from the chat model.
     /// Goal evaluation, compaction and titles can each resolve to another
     /// provider, and billing them to the conversation's provider would make
-    /// `--group-by provider` describe a session that never happened. `account`
-    /// is the provider account that served the turn, when routing named one.
+    /// `--group-by provider` describe a session that never happened. `credential`
+    /// is the provider credential that served the turn, when routing named one.
     /// The ledger row is the one headless records, and a runtime that writes the session
     /// records it itself.
     fn record_model_usage(&mut self, spend: Spend<'_>) {
@@ -7949,7 +7949,7 @@ impl App {
         }
         let ClientSpend {
             provider,
-            account,
+            account: credential,
             model,
             purpose,
             usage,
@@ -7961,7 +7961,7 @@ impl App {
         add_chat_spend(self.main_chat(), cost, billing);
         let spend = Spend {
             provider: &provider,
-            account: account.as_deref(),
+            account: credential.as_deref(),
             model: &model,
             purpose,
             usage,

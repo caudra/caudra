@@ -895,7 +895,7 @@ mod tests {
     const LENDER: &str = "hub-fingerprint";
     const LENT_ENDPOINT: &str = "hub-judge";
 
-    /// A hub that lends one keyless decision endpoint and no account.
+    /// A hub that lends one keyless decision endpoint and no credential.
     struct LendingHub;
 
     impl HubLeases for LendingHub {

@@ -1421,7 +1421,7 @@ impl App {
                 self.execute_decisions();
                 Vec::new()
             }
-            StatusBarHitTarget::Account => {
+            StatusBarHitTarget::Credential => {
                 self.clear_control_hovers();
                 self.open_credentials();
                 Vec::new()

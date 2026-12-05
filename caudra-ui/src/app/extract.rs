@@ -230,12 +230,12 @@ impl App {
                     provider,
                     model,
                     purpose,
-                    account,
+                    account: credential,
                 } => {
                     extraction.window.record_request(usage, cost, billing);
                     self.settle_side_spend(ClientSpend {
                         provider,
-                        account,
+                        account: credential,
                         model,
                         purpose,
                         usage,

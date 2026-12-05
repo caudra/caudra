@@ -1057,7 +1057,7 @@ mod tests {
         );
     }
 
-    /// Accounts that are signed in, never the machine's.
+    /// Credentials that are signed in, never the machine's.
     struct SignedIn;
 
     impl AcpCredentials for SignedIn {

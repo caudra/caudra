@@ -53,7 +53,7 @@ use caudra_storage::decisions::read_active_decision_endpoint;
 use caudra_storage::model::persist_model_for_every_mode;
 use caudra_storage::sessions::StoredMode;
 
-use super::accounts;
+use super::credentials;
 use super::decisions::{self, DecisionRow};
 use super::endpoints::{self, ACTIVE_MARKER, EndpointKey, StatusLine};
 use crate::cli::{AuthMethod, Cli, normalize_tool_name};
@@ -149,7 +149,7 @@ fn login_slug(
 ) -> Result<()> {
     let route = login_route(slug, decision, method, hostname.is_some())?;
     let name = match name {
-        None if !decision => accounts::pick_account(slug)?,
+        None if !decision => credentials::pick_credential(slug)?,
         name => name,
     };
     let login = match route {
@@ -165,7 +165,7 @@ fn login_slug(
             copilot_auth::import(&copilot_account(identity, hostname)?)?
         }
     };
-    accounts::save(storage, slug, login, name)?;
+    credentials::save(storage, slug, login, name)?;
     Ok(())
 }
 
@@ -310,7 +310,7 @@ fn login_provider(slug: &str, name: Option<CredentialName>, storage: &StateDir) 
 
     let has_key = !api_key.is_empty();
     if has_key {
-        accounts::save_key(storage, slug, api_key, name)?;
+        credentials::save_key(storage, slug, api_key, name)?;
     }
 
     if plan.is_some() || needs_url || host_url.is_some() || builtin.is_none() {
@@ -443,11 +443,11 @@ fn login_interactive(storage: &StateDir) -> Result<()> {
         }
         LoginChoice::CustomSlug(index) => {
             let slug = custom_slugs[index];
-            login_provider(slug, accounts::pick_account(slug)?, storage)?
+            login_provider(slug, credentials::pick_credential(slug)?, storage)?
         }
         LoginChoice::Catalog(index) => {
             let entry = &catalog_entries[index];
-            login_catalog_provider(entry, accounts::pick_account(&entry.slug)?, storage)?
+            login_catalog_provider(entry, credentials::pick_credential(&entry.slug)?, storage)?
         }
         LoginChoice::Decision(choice) => configure_decision(choice, decision_entries, storage)?,
     }
@@ -455,17 +455,17 @@ fn login_interactive(storage: &StateDir) -> Result<()> {
     Ok(())
 }
 
-/// How the login menu marks a provider with a stored account: OAuth wins,
+/// How the login menu marks a provider with a stored credential: OAuth wins,
 /// since one subscription is what most users came to sign in with.
 fn stored_badge(storage: &StateDir, slug: &str) -> Option<&'static str> {
-    let accounts = list_credentials(storage, slug).ok()?;
-    if accounts
+    let credentials = list_credentials(storage, slug).ok()?;
+    if credentials
         .iter()
-        .any(|(_, account)| matches!(account.secret, StoredSecret::OAuth(_)))
+        .any(|(_, credential)| matches!(credential.secret, StoredSecret::OAuth(_)))
     {
         return Some(AUTH_STATUS_OAUTH);
     }
-    accounts.first()?;
+    credentials.first()?;
     Some(match CopilotIdentity::from_slug(slug) {
         Some(_) => AUTH_STATUS_TOKEN,
         None => AUTH_STATUS_KEY,
@@ -821,12 +821,12 @@ fn login_catalog_provider(
     } else {
         println!("  Provider: {}", provider.slug);
     }
-    let key = accounts::read_key("  API key: ")?;
+    let key = credentials::read_key("  API key: ")?;
     if key.is_empty() {
         println!("  Skipped (no key entered)");
         return Ok(());
     }
-    accounts::save_key(storage, &provider.slug, key, name)?;
+    credentials::save_key(storage, &provider.slug, key, name)?;
     println!(
         "  You can also set via: {}",
         provider
@@ -878,7 +878,7 @@ fn login_custom(storage: &StateDir) -> Result<()> {
 
     let api_key_env = custom_api_key_env(&slug);
 
-    let api_key = accounts::read_key("  API key (or Enter to skip): ")?;
+    let api_key = credentials::read_key("  API key (or Enter to skip): ")?;
 
     let provider_def = custom_provider_def(
         &slug,
@@ -892,7 +892,7 @@ fn login_custom(storage: &StateDir) -> Result<()> {
 
     let has_key = !api_key.is_empty();
     if has_key {
-        accounts::save_key(storage, &slug, api_key, None)?;
+        credentials::save_key(storage, &slug, api_key, None)?;
     }
 
     println!();
@@ -970,11 +970,11 @@ fn prompt_api_key(url: Option<&str>, display_name: &str, optional: bool) -> Resu
     } else {
         format!("  {display_name} API key: ")
     };
-    accounts::read_key(&prompt)
+    credentials::read_key(&prompt)
 }
 
-/// Signs out of provider accounts and leaves `providers.toml` alone, so a
-/// configured provider and the accounts it lists stay for the next login. A
+/// Signs out of provider credentials and leaves `providers.toml` alone, so a
+/// configured provider and the credentials it lists stay for the next login. A
 /// scripted provider with its own sign-in signs out through its script.
 pub fn auth_logout(
     provider: &str,
@@ -989,7 +989,7 @@ pub fn auth_logout(
         dynamic::logout(&slug)?;
         return Ok(());
     }
-    accounts::logout(storage, &slug, name, all)
+    credentials::logout(storage, &slug, name, all)
 }
 
 pub fn decision_logout(name: &str, storage: &StateDir) -> Result<()> {
@@ -1067,10 +1067,10 @@ pub fn auth_status(storage: &StateDir, refresh: bool) -> Result<()> {
     Ok(())
 }
 
-/// A provider that cannot list its accounts still gets its line, with the
+/// A provider that cannot list its credentials still gets its line, with the
 /// reason, so one broken entry leaves the rest of the status readable.
 fn print_provider_status(slug: &str, display: &str, refresh: bool, configured: bool) {
-    match accounts::provider_status(slug, display, refresh) {
+    match credentials::provider_status(slug, display, refresh) {
         Ok(Some(lines)) => print!("{lines}"),
         Ok(None) if configured => {
             println!("  \x1b[34m●\x1b[0m {slug:<PROVIDER_SLUG_WIDTH$} {display} (configured)");

@@ -1226,7 +1226,7 @@ pub enum Action {
     AuthenticateProvider {
         provider: SubscriptionProvider,
         model_spec: String,
-        account: Option<CredentialName>,
+        credential: Option<CredentialName>,
     },
     Bind(ModelPurpose, Binding),
     Unbind(ModelPurpose),

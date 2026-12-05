@@ -62,7 +62,7 @@ pub const MAX_LABEL_CHARS: usize = 64;
 const DEFAULT_PERMISSION_MODE: &str = "ask";
 /// The shape of [`HubProvider`] this build reads.
 pub const HUB_PROVIDER_VERSION: u32 = 1;
-/// The most providers one [`Message::HubAccounts`] defines.
+/// The most providers one [`Message::HubLending`] defines.
 pub const MAX_HUB_PROVIDERS: usize = 8;
 /// The most models one [`HubProvider`] declares.
 pub const MAX_HUB_PROVIDER_MODELS: usize = 32;
@@ -82,7 +82,7 @@ pub const REFUSED_TOO_MANY: &str = "too_many_providers";
 pub const REFUSED_TAKEN: &str = "slug_taken";
 /// The shape of [`HubEndpoint`] this build reads.
 pub const HUB_ENDPOINT_VERSION: u32 = 1;
-/// The most model endpoints one [`Message::HubAccounts`] defines.
+/// The most model endpoints one [`Message::HubLending`] defines.
 pub const MAX_HUB_ENDPOINTS: usize = 8;
 /// The codes a node refuses a [`HubEndpoint`] with, beside
 /// [`REFUSED_VERSION`], [`REFUSED_BASE_URL`] and [`REFUSED_TOO_MANY`].
@@ -94,7 +94,7 @@ pub const REFUSED_NAME_TAKEN: &str = "name_taken";
 pub const REFUSED_STALE_DEFINITION: &str = "stale_definition";
 /// The shape of [`HubMcpServer`] this build reads.
 pub const HUB_MCP_VERSION: u32 = 1;
-/// The most MCP servers one [`Message::HubAccounts`] lends.
+/// The most MCP servers one [`Message::HubLending`] lends.
 pub const MAX_HUB_MCP_SERVERS: usize = 8;
 /// The longest `timeout` a [`HubMcpServer`] may ask, in milliseconds, as
 /// `mcp.toml` bounds it.
@@ -548,11 +548,11 @@ impl fmt::Debug for LeasedSecret {
     }
 }
 
-/// How one of a hub's accounts signs in, which is all a node learns of it
+/// How one of a hub's credentials signs in, which is all a node learns of it
 /// before it holds a lease.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum HubAccountKind {
+pub enum HubCredentialKind {
     Subscription,
     ApiKey,
     /// A hub-defined provider that runs with no key, which the hub never
@@ -560,16 +560,16 @@ pub enum HubAccountKind {
     Keyless,
 }
 
-/// One of a hub's accounts that a node may use, by name only.
+/// One of a hub's credentials that a node may use, by name only.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HubAccount {
+pub struct HubCredential {
     pub provider: String,
-    pub account: String,
-    pub kind: HubAccountKind,
+    pub credential: String,
+    pub kind: HubCredentialKind,
 }
 
 /// A custom provider the hub defines, which a node it lends the provider's
-/// accounts to builds them with, in memory only. It holds no secret and no
+/// credentials to builds them with, in memory only. It holds no secret and no
 /// reference to a file, a variable, or a script, and `version` says which
 /// shape of definition it is.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -630,7 +630,7 @@ pub struct RefusedProvider {
 
 /// A class of model endpoint a hub lends. Its name is also the `provider`
 /// of a [`Message::LeaseRequest`] or [`Message::LeaseRevoked`] for one of
-/// its endpoints' keys, whose `account` names the endpoint: no provider
+/// its endpoints' keys, whose `credential` names the endpoint: no provider
 /// answers to either name, as `providers.toml` keeps both tables for them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -661,7 +661,7 @@ impl ModelClass {
 /// which a node it lends it to keeps in memory only and calls at
 /// `base_url` alone. It holds no secret and no reference to a file or a
 /// variable. `keyed` says the hub leases a key for it, which a node asks
-/// for as it would an account's.
+/// for as it would a credential's.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HubEndpoint {
     pub version: u32,
@@ -718,20 +718,20 @@ pub struct RefusedEndpoint {
     pub code: String,
 }
 
-/// What a lease is for: one of the hub's accounts or the key of one of its
-/// model endpoints, which `provider` and `account` name, or what one of its
-/// MCP servers signs in with, which `account` names.
+/// What a lease is for: one of the hub's credentials or the key of one of its
+/// model endpoints, which `provider` and `credential` name, or what one of its
+/// MCP servers signs in with, which `credential` names.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LeaseResource {
     #[default]
-    Account,
+    Credential,
     McpServer,
 }
 
 impl LeaseResource {
-    fn is_account(&self) -> bool {
-        *self == Self::Account
+    fn is_credential(&self) -> bool {
+        *self == Self::Credential
     }
 }
 
@@ -939,7 +939,7 @@ fn base_url_takes(base_url: &str) -> bool {
     })
 }
 
-/// What a hub lends a node for one of its accounts: a subscription's
+/// What a hub lends a node for one of its credentials: a subscription's
 /// access token without the refresh token that renews it, or an API key.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -1130,17 +1130,17 @@ pub enum Message {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tenure: Option<Locator>,
     },
-    /// The hub's accounts the node may use in the tenure `tenure` of the
+    /// The hub's credentials the node may use in the tenure `tenure` of the
     /// hub's management, told when a link opens and each time the list
-    /// changes. A lease for an account the list no longer names ends with
+    /// changes. A lease for a credential the list no longer names ends with
     /// it, and a node in another tenure takes the list as empty. `providers`
-    /// defines the custom providers the accounts belong to, `endpoints` the
+    /// defines the custom providers the credentials belong to, `endpoints` the
     /// hub's decision and embedding endpoints the node may use, and `mcp`
     /// the hub's MCP servers, which hold only as long as the list does.
-    HubAccounts {
+    HubLending {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tenure: Option<Locator>,
-        accounts: Vec<HubAccount>,
+        credentials: Vec<HubCredential>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         providers: Vec<HubProvider>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1149,7 +1149,7 @@ pub enum Message {
         mcp: Vec<HubMcpServer>,
     },
     /// The hub-defined providers, endpoints, and MCP servers of the last
-    /// [`Message::HubAccounts`] that the node refused, none once it took
+    /// [`Message::HubLending`] that the node refused, none once it took
     /// them all.
     HubProvidersRefused {
         refused: Vec<RefusedProvider>,
@@ -1158,9 +1158,9 @@ pub enum Message {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         mcp: Vec<RefusedMcpServer>,
     },
-    /// Asks the hub to lend what `resource` names: one of its accounts, or
+    /// Asks the hub to lend what `resource` names: one of its credentials, or
     /// the key of one of its model endpoints when `provider` names a
-    /// [`ModelClass`], or what its MCP server `account` signs in with.
+    /// [`ModelClass`], or what its MCP server `credential` signs in with.
     /// `rejected` is the access token the provider refused, which the hub
     /// renews only while it is still the current one. `definition` is the
     /// digest of the endpoint or MCP server the node holds, which the hub
@@ -1168,10 +1168,10 @@ pub enum Message {
     /// with [`REFUSED_STALE_DEFINITION`] otherwise.
     LeaseRequest {
         request: Locator,
-        #[serde(default, skip_serializing_if = "LeaseResource::is_account")]
+        #[serde(default, skip_serializing_if = "LeaseResource::is_credential")]
         resource: LeaseResource,
         provider: String,
-        account: String,
+        credential: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         rejected: Option<LeasedSecret>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1184,15 +1184,15 @@ pub enum Message {
     },
     /// Withdraws what the hub lent for what `resource` names.
     LeaseRevoked {
-        #[serde(default, skip_serializing_if = "LeaseResource::is_account")]
+        #[serde(default, skip_serializing_if = "LeaseResource::is_credential")]
         resource: LeaseResource,
         provider: String,
-        account: String,
+        credential: String,
     },
-    /// What the node last read of a hub account's quota.
+    /// What the node last read of a hub credential's quota.
     QuotaReading {
         provider: String,
-        account: String,
+        credential: String,
         /// Unix milliseconds.
         observed_at_ms: u64,
         windows: Vec<QuotaWindowReading>,

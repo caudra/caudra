@@ -2470,7 +2470,13 @@ mod tests {
     #[test]
     fn toggling_reconnecting_and_removing_reach_every_running_session() {
         let node = Node::serving(&stdio_server());
-        let mut lending = node.server.server.links().unwrap().hub_accounts().changes();
+        let mut lending = node
+            .server
+            .server
+            .links()
+            .unwrap()
+            .hub_credentials()
+            .changes();
         lending.borrow_and_update();
 
         let toggled = node.send(

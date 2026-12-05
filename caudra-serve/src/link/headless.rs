@@ -53,7 +53,7 @@ use crate::devices::Devices;
 use crate::instance::SERVE_DIRECTORY;
 #[cfg(unix)]
 use crate::instance::{SOCKET_DIRECTORY, SOCKET_FILE};
-use crate::manage::accounts::{self, Accounts};
+use crate::manage::credentials::{self, Credentials};
 use crate::manage::mcp::McpSignIns;
 use crate::node::{FRAMES_PREFIX, LocalNode, Node, NodeState};
 use crate::projects::Changing;
@@ -96,7 +96,7 @@ const MANAGING: &str = "manages this machine";
 const OPERATIONAL: &str = "does not manage this machine";
 const NO_MANAGE: &str = "may not manage this machine (--no-manage)";
 const MANAGES_LINE: &str =
-    "It manages this machine: its owner may change this machine's settings and accounts.";
+    "It manages this machine: its owner may change this machine's settings and credentials.";
 const NOT_MANAGING_LINE: &str =
     "It does not manage this machine. Hand it management with caudra link manage.";
 const NO_MANAGE_LINE: &str = "It may not manage this machine.";
@@ -628,7 +628,7 @@ impl LinkedProcess {
             policy: Some(policy.clone()),
             diffs: Arc::default(),
             merges: Arc::default(),
-            accounts: Arc::new(Accounts::new(accounts::registry())),
+            credentials: Arc::new(Credentials::new(credentials::registry())),
             config_path: caudra_config::global_config_path(),
             managers: Some(store.managers()),
             limits,

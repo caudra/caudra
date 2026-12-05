@@ -93,7 +93,7 @@ pub struct LinkStore {
     /// Told each time a pin is saved, as when a hub tells its addresses.
     pins_saved: watch::Sender<()>,
     direct_offers: DirectOffers,
-    /// The hub accounts this node may use, and what its hubs lend it.
+    /// The hub credentials this node may use, and what its hubs lend it.
     hub_leases: Arc<HubLeases>,
     /// Counts each probe that no target took a link at.
     #[cfg(test)]
@@ -180,7 +180,7 @@ impl LinkStore {
         &self.direct_offers
     }
 
-    /// The hub accounts this node may use, and what its hubs lend it.
+    /// The hub credentials this node may use, and what its hubs lend it.
     pub(crate) fn hub_leases(&self) -> &Arc<HubLeases> {
         &self.hub_leases
     }

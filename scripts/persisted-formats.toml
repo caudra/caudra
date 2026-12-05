@@ -33,17 +33,17 @@ const = "HUBS_VERSION"
 kind = "record"
 
 [[tracked]]
-name = "serve-hub-accounts"
-path = "caudra-serve/src/link/hub_accounts.rs"
-const = "HUB_ACCOUNTS_VERSION"
-# v1 lists which of the hub's accounts each node may lease, with no secrets.
+name = "serve-hub-credentials"
+path = "caudra-serve/src/link/hub_credentials.rs"
+const = "HUB_CREDENTIALS_VERSION"
+# v1 lists which of the hub's credentials each node may lease, with no secrets.
 kind = "record"
 
 [[tracked]]
-name = "link-hub-accounts"
+name = "link-hub-credentials"
 path = "caudra-serve/src/link/hub_leases.rs"
 const = "HUB_LEASES_VERSION"
-# v1 is the node's copy of the hub accounts each paired hub lets it use,
+# v1 is the node's copy of the hub credentials each paired hub lets it use,
 # names only, so they stay listed while the hub is unreachable.
 kind = "record"
 
@@ -93,7 +93,7 @@ name = "link-hub-provider"
 path = "caudra-link/src/control.rs"
 const = "HUB_PROVIDER_VERSION"
 # v1 is the shape of a custom provider a hub defines for a node in its
-# `hub_accounts` message. A node refuses a definition of another version.
+# `hub_lending` message. A node refuses a definition of another version.
 kind = "protocol"
 
 [[tracked]]
@@ -101,7 +101,7 @@ name = "link-hub-endpoint"
 path = "caudra-link/src/control.rs"
 const = "HUB_ENDPOINT_VERSION"
 # v1 is the shape of a decision or embedding endpoint a hub lends a node in
-# its `hub_accounts` message. A node refuses a definition of another version.
+# its `hub_lending` message. A node refuses a definition of another version.
 kind = "protocol"
 
 [[tracked]]
@@ -109,7 +109,7 @@ name = "link-hub-mcp-server"
 path = "caudra-link/src/control.rs"
 const = "HUB_MCP_VERSION"
 # v1 is the shape of a remote MCP server a hub lends a node in its
-# `hub_accounts` message. A node refuses a definition of another version.
+# `hub_lending` message. A node refuses a definition of another version.
 kind = "protocol"
 
 [[tracked]]
@@ -117,7 +117,8 @@ name = "serve-manage-capabilities"
 path = "caudra-serve/src/manage/mod.rs"
 const = "CAPABILITIES_VERSION"
 # v1 lists the management operations a node answers under `manage/`:
-# `accounts.read`, `accounts.refresh`, `settings.read` and `settings.write`.
+# `credentials.read`, `credentials.write`, `credentials.refresh`,
+# `settings.read` and `settings.write`.
 kind = "protocol"
 
 [[tracked]]
