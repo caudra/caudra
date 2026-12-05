@@ -76,6 +76,13 @@ pub const MAX_LISTED_REFS: usize = 10_000;
 const MAX_REFS_BYTES: usize = 4 * MEBIBYTE as usize;
 /// The most stash entries one answer lists, the newest.
 pub const MAX_LISTED_STASHES: usize = 1_000;
+/// The most names one job of [`Engine::refs_named`] asks for: a branch and the one it starts at,
+/// or a remote branch and the local branch of its name.
+pub const MAX_NAMED_REFS: usize = 2;
+/// The longest path Linux opens, so longer than the name of any loose ref.
+const MAX_REF_PATH_BYTES: usize = 4096;
+/// The most bytes the names of one job of [`Engine::refs_named`] take together.
+const MAX_NAMED_REF_BYTES: usize = MAX_NAMED_REFS * MAX_REF_PATH_BYTES;
 /// The rows a graph lays out besides its commits: one for what is incoming, one for what is
 /// outgoing.
 const MARKER_ROWS: usize = 2;
@@ -831,7 +838,7 @@ enum Job {
     /// names.
     NamedRefs {
         repository: Checked,
-        names: Vec<String>,
+        names: [Option<String>; MAX_NAMED_REFS],
     },
     /// Reads the branch the checked-out one tracks, and how far the two moved apart.
     Upstream { repository: Checked },
@@ -1415,21 +1422,23 @@ impl Engine {
     }
 
     /// The branches, remote branches and tags of `repository` named one of `names`, as
-    /// [`Repo::refs_named`] reads them, each at a full object id of the `hash` kind.
+    /// [`Repo::refs_named`] reads them, each at a full object id of the `hash` kind. Refused
+    /// past [`MAX_NAMED_REF_BYTES`] of names before the job is built.
     pub fn refs_named(
         &self,
         repository: &Checked,
-        names: &[String],
+        names: [Option<&str>; MAX_NAMED_REFS],
         hash: HashKind,
         stop: &dyn Fn() -> bool,
     ) -> Result<NamedRefs, ScmError> {
+        bounded_names(names.iter().flatten().copied())?;
         let job = Job::NamedRefs {
             repository: repository.clone(),
-            names: names.to_vec(),
+            names: names.map(|name| name.map(str::to_owned)),
         };
         match self.run(job, stop)? {
             (Answer::NamedRefs(refs), files) if files.is_empty() => {
-                checked_named_refs(refs, names, hash)
+                checked_named_refs(refs, &names, hash)
             }
             _ => Err(mismatched()),
         }
@@ -1806,7 +1815,7 @@ fn checked_refs(refs: Refs) -> Result<Refs, ScmError> {
 /// each at no commit or at a full object id of the `hash` kind.
 fn checked_named_refs(
     refs: NamedRefs,
-    names: &[String],
+    names: &[Option<&str>],
     hash: HashKind,
 ) -> Result<NamedRefs, ScmError> {
     let distinct: BTreeSet<(RefKind, &str)> = refs
@@ -1816,13 +1825,28 @@ fn checked_named_refs(
         .collect();
     let holds = distinct.len() == refs.found.len()
         && refs.found.iter().all(|found| {
-            names.contains(&found.name)
+            names.contains(&Some(found.name.as_str()))
                 && found
                     .commit
                     .as_deref()
                     .is_none_or(|commit| is_full_id(commit, hash))
         });
     held(refs, holds)
+}
+
+/// Refuses `names` once they take more than [`MAX_NAMED_REF_BYTES`] together, as a request past
+/// its frame is refused.
+fn bounded_names<'name>(names: impl IntoIterator<Item = &'name str>) -> Result<(), ScmError> {
+    let size: usize = names.into_iter().map(str::len).sum();
+    if size <= MAX_NAMED_REF_BYTES {
+        return Ok(());
+    }
+    Err(EngineError::TooLarge {
+        what: process::CALL_INPUT,
+        size: size as u64,
+        limit: MAX_NAMED_REF_BYTES as u64,
+    }
+    .into())
 }
 
 /// Whether `id` is a full object id of the `hash` kind as git writes one, so no option or
@@ -2285,10 +2309,14 @@ fn answer(job: Job) -> Response {
             Answer::Refs(listed_refs(repository.repo()?.refs()?)),
             Vec::new(),
         )),
-        Job::NamedRefs { repository, names } => Ok((
-            Answer::NamedRefs(repository.repo()?.refs_named(&names)?),
-            Vec::new(),
-        )),
+        Job::NamedRefs { repository, names } => {
+            let names = names.iter().flatten().map(String::as_str);
+            bounded_names(names.clone())?;
+            Ok((
+                Answer::NamedRefs(repository.repo()?.refs_named(names)?),
+                Vec::new(),
+            ))
+        }
         Job::Upstream { repository } => {
             Ok((Answer::Upstream(repository.repo()?.upstream()?), Vec::new()))
         }
@@ -2588,6 +2616,8 @@ mod tests {
     }
 
     const OFFSET: usize = 10;
+    /// A binary no engine starts from.
+    const MISSING_ENGINE: &str = "/nonexistent/caudra";
     const FIRST: &str = "1111111111111111111111111111111111111111";
     const SECOND: &str = "2222222222222222222222222222222222222222";
     const OTHER: &str = "3333333333333333333333333333333333333333";
@@ -2685,12 +2715,10 @@ mod tests {
         (0..count).map(|index| target(index.to_string())).collect()
     }
 
-    /// The names of the first `count` of [`names`], as a request asks for them.
-    fn asked(count: usize) -> Vec<String> {
-        names(count).into_iter().map(|target| target.name).collect()
-    }
+    /// The names a request asks for: the first of [`names`].
+    const ASKED_NAMES: [Option<&str>; MAX_NAMED_REFS] = [Some("0"), None];
 
-    /// A ref of `kind` named the `index`th of [`asked`], at `commit`.
+    /// A ref of `kind` named the `index`th of [`names`], at `commit`.
     fn found(kind: RefKind, index: usize, commit: Option<&str>) -> NamedRef {
         NamedRef {
             kind,
@@ -2706,7 +2734,7 @@ mod tests {
         }
     }
 
-    /// The first of [`asked`] as a branch at `commit`.
+    /// The name [`ASKED_NAMES`] asks for as a branch at `commit`.
     fn named_at(commit: &str) -> NamedRefs {
         named(vec![found(RefKind::Branch, 0, Some(commit))])
     }
@@ -2718,8 +2746,63 @@ mod tests {
             found(RefKind::Remote, 0, None),
             found(RefKind::Tag, 0, Some(SECOND)),
         ]);
-        let held = checked_named_refs(refs.clone(), &asked(1), HashKind::Sha1).unwrap();
+        let held = checked_named_refs(refs.clone(), &ASKED_NAMES, HashKind::Sha1).unwrap();
         assert_eq!(held, refs);
+    }
+
+    /// What refusing names of `size` bytes in all says.
+    fn names_too_large(size: usize) -> String {
+        EngineError::TooLarge {
+            what: process::CALL_INPUT,
+            size: size as u64,
+            limit: MAX_NAMED_REF_BYTES as u64,
+        }
+        .to_string()
+    }
+
+    /// Names past what one job carries are refused before any engine starts, so an engine that
+    /// cannot start never fails them.
+    #[test_case(MAX_NAMED_REF_BYTES / MAX_NAMED_REFS, true ; "names_as_long_as_one_job_carries")]
+    #[test_case(MAX_NAMED_REF_BYTES / MAX_NAMED_REFS + 1, false ; "names_past_what_one_job_carries")]
+    fn named_refs_past_what_one_job_carries_are_refused_before_an_engine_starts(
+        length: usize,
+        starts: bool,
+    ) {
+        let (_dir, repo, _) = repository();
+        let checked = Checked::worktree(&repo).unwrap();
+        let name = "a".repeat(length);
+        let engine = Engine::Binary(PathBuf::from(MISSING_ENGINE), INTERACTIVE_LIMITS);
+
+        let refused = engine.refs_named(
+            &checked,
+            [Some(name.as_str()), Some(name.as_str())],
+            HashKind::Sha1,
+            &never,
+        );
+
+        let too_large = names_too_large(MAX_NAMED_REFS * length);
+        assert!(
+            matches!(&refused, Err(ScmError::Read(why)) if (*why == too_large) != starts),
+            "{refused:?}"
+        );
+    }
+
+    #[test]
+    fn an_engine_refuses_names_past_what_one_job_carries() {
+        let (_dir, repo, _) = repository();
+        let name = "a".repeat(MAX_NAMED_REF_BYTES + 1);
+        let job = Job::NamedRefs {
+            repository: Checked::worktree(&repo).unwrap(),
+            names: [Some(name.clone()), None],
+        };
+
+        let refused = answer(job).map(drop);
+
+        let too_large = names_too_large(name.len());
+        assert!(
+            matches!(&refused, Err(ScmError::Read(why)) if *why == too_large),
+            "{refused:?}"
+        );
     }
 
     fn state(upstream: usize, ahead: usize) -> BranchState {
@@ -2914,13 +2997,13 @@ mod tests {
     }
 
     #[test_case(|| checked_refs(Refs { tags: names(MAX_LISTED_REFS + 1), ..Refs::default() }).map(drop) ; "more_refs_than_one_answer_lists")]
-    #[test_case(|| checked_named_refs(named(vec![found(RefKind::Tag, 0, None), found(RefKind::Tag, 1, None)]), &asked(1), HashKind::Sha1).map(drop) ; "a_ref_not_named")]
-    #[test_case(|| checked_named_refs(named(vec![found(RefKind::Remote, 0, None), found(RefKind::Remote, 0, Some(FIRST))]), &asked(1), HashKind::Sha1).map(drop) ; "a_named_ref_listed_twice")]
-    #[test_case(|| checked_named_refs(named_at("HEAD~1"), &asked(1), HashKind::Sha1).map(drop) ; "a_named_ref_at_a_revision_expression")]
-    #[test_case(|| checked_named_refs(named_at("--orphan"), &asked(1), HashKind::Sha1).map(drop) ; "a_named_ref_at_an_option")]
-    #[test_case(|| checked_named_refs(named_at(&FIRST[1..]), &asked(1), HashKind::Sha1).map(drop) ; "a_named_ref_at_a_shortened_id")]
-    #[test_case(|| checked_named_refs(named_at(&FIRST.repeat(2)), &asked(1), HashKind::Sha1).map(drop) ; "a_named_ref_at_a_longer_id")]
-    #[test_case(|| checked_named_refs(named_at(&FIRST.replace('1', "A")), &asked(1), HashKind::Sha1).map(drop) ; "a_named_ref_at_an_uppercase_id")]
+    #[test_case(|| checked_named_refs(named(vec![found(RefKind::Tag, 0, None), found(RefKind::Tag, 1, None)]), &ASKED_NAMES, HashKind::Sha1).map(drop) ; "a_ref_not_named")]
+    #[test_case(|| checked_named_refs(named(vec![found(RefKind::Remote, 0, None), found(RefKind::Remote, 0, Some(FIRST))]), &ASKED_NAMES, HashKind::Sha1).map(drop) ; "a_named_ref_listed_twice")]
+    #[test_case(|| checked_named_refs(named_at("HEAD~1"), &ASKED_NAMES, HashKind::Sha1).map(drop) ; "a_named_ref_at_a_revision_expression")]
+    #[test_case(|| checked_named_refs(named_at("--orphan"), &ASKED_NAMES, HashKind::Sha1).map(drop) ; "a_named_ref_at_an_option")]
+    #[test_case(|| checked_named_refs(named_at(&FIRST[1..]), &ASKED_NAMES, HashKind::Sha1).map(drop) ; "a_named_ref_at_a_shortened_id")]
+    #[test_case(|| checked_named_refs(named_at(&FIRST.repeat(2)), &ASKED_NAMES, HashKind::Sha1).map(drop) ; "a_named_ref_at_a_longer_id")]
+    #[test_case(|| checked_named_refs(named_at(&FIRST.replace('1', "A")), &ASKED_NAMES, HashKind::Sha1).map(drop) ; "a_named_ref_at_an_uppercase_id")]
     #[test_case(|| checked_branches(branches(Vec::new(), MAX_LISTED_REFS + 1)).map(drop) ; "branches_listing_more_refs_than_one_answer_lists")]
     #[test_case(|| checked_branches(branches(vec![state(0, 0); MAX_LISTED_REFS + 1], 0)).map(drop) ; "more_branch_states_than_one_answer_lists")]
     #[test_case(|| checked_branches(branches(vec![BranchState { upstream: Some(Divergence { name: String::new(), ahead: MAX_DIVERGENCE + 2, behind: 0 }), ..state(0, 0) }], 0)).map(drop) ; "a_branch_further_ahead_of_its_upstream_than_counted")]
@@ -2971,7 +3054,7 @@ mod tests {
     /// Listing every ref or stash entry walks files a repository can hold without bound, so it
     /// waits for a place past the one kept for reads a person waits on.
     #[test_case(|repository| Job::Refs { repository } ; "refs")]
-    #[test_case(|repository| Job::NamedRefs { repository, names: Vec::new() } ; "named_refs")]
+    #[test_case(|repository| Job::NamedRefs { repository, names: [None, None] } ; "named_refs")]
     #[test_case(|repository| Job::Stashes { repository } ; "stashes")]
     fn a_listing_never_takes_the_place_kept_for_a_person(job: fn(Checked) -> Job) {
         let (_dir, repo, _) = repository();

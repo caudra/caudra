@@ -21,6 +21,7 @@ use std::sync::{LazyLock, Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use caudra_engine::{MEBIBYTE, process};
+use gix::Error as GixError;
 use gix::ObjectId;
 use gix::Reference;
 use gix::Repository;
@@ -877,10 +878,13 @@ impl Repo {
 
     /// The branches, remote branches and tags named one of `names` that exist, each looked up
     /// by its full name, so no other ref is read.
-    pub(in crate::scm) fn refs_named(&self, names: &[String]) -> Result<NamedRefs, ScmError> {
+    pub(in crate::scm) fn refs_named<'name>(
+        &self,
+        names: impl IntoIterator<Item = &'name str>,
+    ) -> Result<NamedRefs, ScmError> {
         let repo = self.open()?;
         let current = repo.head_name().map_err(read_error)?;
-        let names: BTreeSet<&str> = names.iter().map(String::as_str).collect();
+        let names: BTreeSet<&str> = names.into_iter().collect();
         let mut found = Vec::new();
         for (kind, prefix) in [
             (RefKind::Branch, BRANCH_PREFIX),
@@ -891,9 +895,11 @@ impl Repo {
                 let Ok(full_name) = FullName::try_from(format!("{prefix}{name}")) else {
                     continue;
                 };
-                let reference = repo
-                    .try_find_reference(full_name.as_ref())
-                    .map_err(read_error)?;
+                let reference = match repo.try_find_reference(full_name.as_ref()) {
+                    Ok(reference) => reference,
+                    Err(error) if too_long_for_a_file(&error) => None,
+                    Err(error) => return Err(read_error(error)),
+                };
                 let Some(mut reference) = reference.filter(|reference| {
                     reference.name() == full_name.as_ref()
                         && !matches!(reference.target(), TargetRef::Symbolic(_))
@@ -2451,6 +2457,14 @@ fn named_refs(repo: &Repository) -> Result<Vec<(Ref, ObjectId)>, ScmError> {
     Ok(named)
 }
 
+/// Whether `error` says a ref's name is too long for the file a loose ref is stored in, so git
+/// reads no ref of that name.
+fn too_long_for_a_file(error: &GixError) -> bool {
+    error
+        .downcast_any_ref::<io::Error>()
+        .is_some_and(|error| error.kind() == io::ErrorKind::InvalidFilename)
+}
+
 /// The commit `reference` peels to, `None` where it peels to another kind of object or to
 /// nothing this repository holds.
 #[expect(
@@ -3300,7 +3314,6 @@ mod tests {
     use std::os::unix::fs::{PermissionsExt, symlink};
     use std::path::{Path, PathBuf};
     use std::process::Command;
-    use std::slice;
     use std::thread;
     use std::time::Duration;
     use tempfile::TempDir;
@@ -3360,6 +3373,8 @@ mod tests {
     /// A directory of the git directory where gix looks for a ref of a short name it does not
     /// find under `refs/`, the name joined to it.
     const MISSED_LOOKUP: &str = "tags";
+    /// Past the 255 bytes Linux and macOS allow a file name.
+    const LONGER_THAN_A_FILE_NAME: usize = 300;
     const ORIGIN: &str = "origin";
     const CLONE: &str = "clone";
     const ORIGIN_MAIN: &str = "origin/main";
@@ -5312,13 +5327,7 @@ mod tests {
 
         let refs = Repo::discover(&clone)
             .unwrap()
-            .refs_named(&[
-                SIDE.to_owned(),
-                ORIGIN_MAIN.to_owned(),
-                SIDE.to_owned(),
-                symbolic,
-                LOCAL.to_owned(),
-            ])
+            .refs_named([SIDE, ORIGIN_MAIN, SIDE, &symbolic, LOCAL])
             .unwrap();
 
         assert_eq!(
@@ -5340,7 +5349,7 @@ mod tests {
         fs::write(clone.join(".git").join(UNREADABLE_REF), "not a ref\n").unwrap();
         let repo = Repo::discover(&clone).unwrap();
 
-        let refs = repo.refs_named(&[SIDE.to_owned()]).unwrap();
+        let refs = repo.refs_named([SIDE]).unwrap();
 
         assert!(repo.refs().is_err(), "{WRONG_REFS}");
         let named: Vec<(RefKind, &str)> = refs
@@ -5363,7 +5372,7 @@ mod tests {
 
         let refs = Repo::discover(&clone)
             .unwrap()
-            .refs_named(slice::from_ref(&last))
+            .refs_named([last.as_str()])
             .unwrap();
 
         let expected = NamedRef {
@@ -5381,10 +5390,7 @@ mod tests {
         let blob = git(&clone, &["hash-object", "-w", ADDED_FILE]);
         git(&clone, &["tag", SIDE, &blob]);
 
-        let refs = Repo::discover(&clone)
-            .unwrap()
-            .refs_named(&[SIDE.to_owned()])
-            .unwrap();
+        let refs = Repo::discover(&clone).unwrap().refs_named([SIDE]).unwrap();
 
         let expected = NamedRef {
             kind: RefKind::Tag,
@@ -5393,6 +5399,20 @@ mod tests {
         };
         assert_eq!(refs.found, [expected], "{WRONG_REFS}");
         assert_eq!(refs.commit(SIDE), None, "{WRONG_REFS}");
+    }
+
+    /// A name longer than any file a loose ref is stored in names no ref, as git reads it.
+    #[test]
+    fn a_name_longer_than_a_ref_file_names_no_ref() {
+        let (_tmp, _origin, clone) = cloned(&["first"]);
+        let name = "a".repeat(LONGER_THAN_A_FILE_NAME);
+
+        let refs = Repo::discover(&clone)
+            .unwrap()
+            .refs_named([name.as_str()])
+            .unwrap();
+
+        assert_eq!(refs.found, [], "{WRONG_REFS}");
     }
 
     fn numbered_tag(index: usize) -> String {

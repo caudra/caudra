@@ -4,10 +4,8 @@
 //! long it runs and how much of its output is kept.
 
 use std::env;
-use std::iter;
 use std::num::NonZeroU32;
 use std::process::{Command, ExitStatus};
-use std::slice;
 use std::time::Duration;
 
 use gix::bstr::ByteSlice;
@@ -16,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tracing::debug;
 
-use crate::scm::engine::{Checked, Engine, Pending};
+use crate::scm::engine::{Checked, Engine, MAX_NAMED_REFS, Pending};
 use crate::scm::repo::{
     Commit, ID_LENGTH, NamedRefs, Operation, RefKind, Repo, ScmError, Upstream,
     configured_globally, split_remote_branch, valid_branch_name, valid_tag_name,
@@ -907,10 +905,7 @@ pub fn switch(
         ));
     }
     let tracking = tracking_name(repo, &request.branch)?;
-    let names: Vec<String> = iter::once(request.branch.clone())
-        .chain(tracking.clone())
-        .collect();
-    let refs = refs(repo, &names)?;
+    let refs = refs(repo, [Some(&request.branch), tracking.as_deref()])?;
     if refs.has(RefKind::Branch, &request.branch) {
         return git(repo, runner, &args(&["switch", &request.branch]));
     }
@@ -971,10 +966,7 @@ pub fn branch(
     if !valid_branch_name(&request.name) {
         return Err(OpsError::InvalidBranch);
     }
-    let names: Vec<String> = iter::once(request.name.clone())
-        .chain(request.from.clone())
-        .collect();
-    let refs = refs(repo, &names)?;
+    let refs = refs(repo, [Some(&request.name), request.from.as_deref()])?;
     if refs.has(RefKind::Branch, &request.name) {
         return Err(OpsError::BranchExists(request.name));
     }
@@ -1007,7 +999,7 @@ pub fn delete_branch(
     if !valid_branch_name(&request.name) {
         return Err(OpsError::InvalidBranch);
     }
-    let refs = refs(repo, slice::from_ref(&request.name))?;
+    let refs = refs(repo, [Some(&request.name), None])?;
     if !refs.has(RefKind::Branch, &request.name) {
         return Err(OpsError::NoSuchBranch(request.name));
     }
@@ -1029,7 +1021,7 @@ pub fn delete_remote_branch(
     runner: &dyn Runner,
     request: DeleteRemoteBranchRequest,
 ) -> Result<GitOutput, OpsError> {
-    if !refs(repo, slice::from_ref(&request.name))?.has(RefKind::Remote, &request.name) {
+    if !refs(repo, [Some(&request.name), None])?.has(RefKind::Remote, &request.name) {
         return Err(OpsError::NoSuchBranch(request.name));
     }
     let remotes = repo.remote_names()?;
@@ -1067,7 +1059,7 @@ pub fn delete_tag(
     if !valid_tag_name(&request.name) {
         return Err(OpsError::InvalidTag);
     }
-    if !refs(repo, slice::from_ref(&request.name))?.has(RefKind::Tag, &request.name) {
+    if !refs(repo, [Some(&request.name), None])?.has(RefKind::Tag, &request.name) {
         return Err(OpsError::NoSuchTag(request.name));
     }
     git(repo, runner, &args(&["tag", "-d", &request.name]))
@@ -1090,7 +1082,7 @@ pub fn tag(repo: &Repo, runner: &dyn Runner, request: TagRequest) -> Result<GitO
     }
     checked_id(&request.id)?;
     let message = checked_message(request.message, OpsError::TagMessageTooLong)?;
-    if refs(repo, slice::from_ref(&request.name))?.has(RefKind::Tag, &request.name) {
+    if refs(repo, [Some(&request.name), None])?.has(RefKind::Tag, &request.name) {
         return Err(OpsError::TagExists(request.name));
     }
     let target = commit_id(repo, &request.id)?;
@@ -1180,7 +1172,7 @@ fn pending(repo: &Repo) -> Result<Pending, ScmError> {
 
 /// The branches, remote branches and tags of `repo` named one of `names`, read in the git
 /// engine.
-fn refs(repo: &Repo, names: &[String]) -> Result<NamedRefs, ScmError> {
+fn refs(repo: &Repo, names: [Option<&str>; MAX_NAMED_REFS]) -> Result<NamedRefs, ScmError> {
     Engine::current().refs_named(
         &Checked::worktree(repo)?,
         names,
