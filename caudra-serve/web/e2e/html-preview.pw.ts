@@ -105,7 +105,7 @@ async function serveRemote(context: BrowserContext): Promise<string[]> {
 
 function pagePreview(page: Page) {
   const preview = page.getByTestId("page-preview").filter({ visible: true })
-  const frame = preview.locator("iframe")
+  const frame = preview.locator("iframe:not([inert])")
   return { preview, frame, inside: frame.contentFrame() }
 }
 

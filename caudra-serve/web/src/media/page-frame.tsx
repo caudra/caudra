@@ -23,12 +23,15 @@ const VIEWPORTS = ["fit", 1280, 768, 390] as const
 const LOADING_PAGE = "Loading preview…"
 const PAGE_FAILED = "Could not load the preview. Try reloading it."
 const NOT_FOUND = 404
-const NOTHING_BLOCKED = { frame: "", blocked: 0, hosts: [] as readonly string[], fetch: 0 }
+const NOTHING_BLOCKED: Blocked = { frame: "", blocked: 0, hosts: [], fetch: 0 }
 
 type Viewport = (typeof VIEWPORTS)[number]
 type PageState = { status: "loading" } | { status: "ready"; page: Page } | { status: "failed"; message: string }
 type Resolved = { file: PageFile; error?: never } | { file?: never; error: string }
 type Scrolled = { path: string; x: number; y: number }
+type Blocked = { frame: string; blocked: number; hosts: readonly string[]; fetch: number }
+/** A frame that loaded, which stays on screen until the next one has. */
+type ShownFrame = { key: string; url: string }
 
 export type PageFrameProps = {
   item: HtmlMedia & { source: PageSource }
@@ -68,8 +71,8 @@ export default function PageFrame({ item, contents, panel, sync, onOpenFile }: P
   const remote = useRemoteContent(file, page?.remote ?? null)
   const [generation, setGeneration] = useState(0)
   const [nonce, setNonce] = useState(0)
-  const [readyFrame, setReadyFrame] = useState<string | null>(null)
-  const [blocked, setBlocked] = useState(NOTHING_BLOCKED)
+  const [shownFrame, setShownFrame] = useState<ShownFrame | null>(null)
+  const [blocked, setBlocked] = useState<readonly Blocked[]>([])
   const [viewport, setViewport] = useState<Viewport>("fit")
   const [height, setHeight] = useState(FRAME_DEFAULT_HEIGHT)
   const [interacting, setInteracting] = useState(false)
@@ -89,11 +92,17 @@ export default function PageFrame({ item, contents, panel, sync, onOpenFile }: P
   const scrolled = useRef<Scrolled | null>(null)
   const follow = useContext(FollowOutput)
   const frameKey = page ? `${page.url}#${nonce}` : ""
-  const ready = readyFrame === frameKey && frameKey !== ""
-  const shownBlocked = blocked.frame === frameKey ? blocked : NOTHING_BLOCKED
+  const ready = shownFrame?.key === frameKey && frameKey !== ""
   const failure = resolved.error ?? (state.status === "failed" ? state.message : null)
+  const previous = failure === null && !ready ? shownFrame : null
+  const shownBlocked = blocked.find((entry) => entry.frame === (previous?.key ?? frameKey)) ?? NOTHING_BLOCKED
+  const frames = [
+    ...(previous ? [{ ...previous, live: false }] : []),
+    ...(page ? [{ key: frameKey, url: page.url, live: true }] : [])
+  ]
 
   const post = (message: ParentMessage) => frame.current?.contentWindow?.postMessage(message, "*")
+  const frameLoaded = () => page && setShownFrame({ key: frameKey, url: page.url })
   const mintAgain = () => {
     if (retried.current) return false
     retried.current = true
@@ -105,6 +114,7 @@ export default function PageFrame({ item, contents, panel, sync, onOpenFile }: P
   useEffect(() => {
     scrolled.current = null
     retried.current = false
+    setShownFrame(null)
   }, [key])
   useEffect(() => {
     if (!file) return
@@ -184,7 +194,7 @@ export default function PageFrame({ item, contents, panel, sync, onOpenFile }: P
         post(embed(!!onOpenFile))
         shownPath.current = message.path
         retried.current = false
-        setReadyFrame(frameKey)
+        frameLoaded()
         const last = scrolled.current
         if (last?.path === message.path) post(restoreScroll(last.x, last.y))
         return
@@ -197,7 +207,10 @@ export default function PageFrame({ item, contents, panel, sync, onOpenFile }: P
         sync?.report({ fraction: message.fraction })
         return
       case "blocked":
-        setBlocked({ frame: frameKey, blocked: message.remote, hosts: message.hosts, fetch: message.fetch })
+        setBlocked((known) => [
+          ...known.filter((entry) => entry.frame !== frameKey).slice(-1),
+          { frame: frameKey, blocked: message.remote, hosts: message.hosts, fetch: message.fetch }
+        ])
         return
       case "open":
         onOpenFile?.(message.path, message.fragment)
@@ -304,22 +317,30 @@ export default function PageFrame({ item, contents, panel, sync, onOpenFile }: P
             manualHeight.current = true
         }}
       >
-        {page && (
+        {frames.length > 0 && (
           <div className="media-page-stage">
-            <iframe
-              key={frameKey}
-              ref={frame}
-              src={page.url}
-              title={item.title}
-              sandbox="allow-scripts allow-popups"
-              referrerPolicy="no-referrer"
-              data-viewport={viewport}
-              style={viewport === "fit" ? undefined : { width: viewport }}
-              onLoad={() => setReadyFrame(frameKey)}
-              onError={() => {
-                if (!mintAgain()) setState({ status: "failed", message: PAGE_FAILED })
-              }}
-            />
+            {frames.map(({ key, url, live }) => (
+              <iframe
+                key={key}
+                ref={live ? frame : undefined}
+                src={url}
+                title={item.title}
+                sandbox="allow-scripts allow-popups"
+                referrerPolicy="no-referrer"
+                className={live ? undefined : "media-page-previous"}
+                inert={!live}
+                data-viewport={viewport}
+                style={viewport === "fit" ? undefined : { width: viewport }}
+                onLoad={live ? frameLoaded : undefined}
+                onError={
+                  live
+                    ? () => {
+                        if (!mintAgain()) setState({ status: "failed", message: PAGE_FAILED })
+                      }
+                    : undefined
+                }
+              />
+            ))}
           </div>
         )}
         {failure !== null ? (
@@ -327,7 +348,8 @@ export default function PageFrame({ item, contents, panel, sync, onOpenFile }: P
             {failure}
           </p>
         ) : (
-          !ready && (
+          !ready &&
+          !previous && (
             <p className="media-placeholder" role="status">
               {LOADING_PAGE}
             </p>

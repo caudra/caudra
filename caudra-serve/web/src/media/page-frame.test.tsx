@@ -176,9 +176,11 @@ test("a draft the node no longer knows mints the page again with the edits", asy
  * parent posts to it. */
 function frameWindow() {
   const window = { postMessage: mock() } as unknown as Window
-  Object.defineProperty(document.querySelector("iframe")!, "contentWindow", { value: window, configurable: true })
+  Object.defineProperty(liveFrame()!, "contentWindow", { value: window, configurable: true })
   return window
 }
+
+const liveFrame = () => document.querySelector<HTMLIFrameElement>("iframe:not([inert])")
 
 async function say(source: Window, message: object) {
   await act(async () => {
@@ -233,6 +235,22 @@ test("a reloaded page returns to where it was scrolled", async () => {
   const reloaded = frameWindow()
   await say(reloaded, { kind: "ready", path: "site/index.html" })
   expect(reloaded.postMessage).toHaveBeenCalledWith({ type: "caudra:page", version: 1, kind: "restore", x: 0, y: 640 }, "*")
+})
+
+test("a reloading page stays on screen, out of reach, until the next one is ready", async () => {
+  node()
+  await mount(page())
+  await say(frameWindow(), { kind: "ready", path: "site/index.html" })
+  const shown = liveFrame()
+  await act(async () => document.querySelector<HTMLButtonElement>('[aria-label="Reload preview"]')!.click())
+  const frames = [...document.querySelectorAll("iframe")]
+  expect(frames).toHaveLength(2)
+  expect(frames[0]).toBe(shown!)
+  expect(frames[0].hasAttribute("inert")).toBe(true)
+  expect(liveFrame()?.getAttribute("src")).toBe(pageUrl(CAPABILITIES[1]))
+  expect(document.body.textContent).not.toContain("Loading preview")
+  await say(frameWindow(), { kind: "ready", path: "site/index.html" })
+  expect([...document.querySelectorAll("iframe")]).toEqual([liveFrame()!])
 })
 
 test("remote content the page reports blocked loads once when asked", async () => {
