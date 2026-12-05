@@ -25,7 +25,9 @@ pub(super) const READ_OPERATION: &str = "usage.read";
 pub(crate) const USAGE_PATH: &str = "/manage/usage";
 pub(super) const SESSIONS_PATH: &str = "/manage/usage/sessions";
 pub(super) const SESSION_PATH: &str = "/manage/usage/sessions/{id}";
-const VERSION: u32 = 1;
+/// The shape of every answer under `manage/usage`. Raised when a field
+/// changes meaning or goes; a new field is only added.
+const USAGE_VERSION: u32 = 1;
 const UTC: &str = "UTC";
 const DEFAULT_LIMIT: u32 = 20;
 const MAX_LIMIT: u32 = 100;
@@ -201,7 +203,7 @@ async fn report(
             query.filters.cwd.as_deref(),
         )?;
         Ok(Report {
-            version: VERSION,
+            version: USAGE_VERSION,
             tz: tz.iana_name().unwrap_or(UTC).to_owned(),
             from: query.from,
             to,
@@ -226,7 +228,7 @@ async fn sessions(
     }
     read(state, move |dir| {
         Ok(Sessions {
-            version: VERSION,
+            version: USAGE_VERSION,
             sessions: SessionDatabase::open_state(dir)?.session_usage_ranking(
                 p.from,
                 to,
@@ -249,7 +251,7 @@ async fn session(
             .ok_or(UsageError::UnknownSession)?;
         let summary = CacheWarmLedger::open(dir)?.summary(Some(&id.to_string()))?;
         Ok(Detail {
-            version: VERSION,
+            version: USAGE_VERSION,
             usage,
             warming: warming(summary),
         })
@@ -271,7 +273,9 @@ mod tests {
     use std::error::Error;
     use test_case::test_case;
 
-    use super::{BAD_QUERY, SESSIONS_PATH, UNKNOWN_SESSION, USAGE_PATH, UTC, VERSION, warming};
+    use super::{
+        BAD_QUERY, SESSIONS_PATH, UNKNOWN_SESSION, USAGE_PATH, USAGE_VERSION, UTC, warming,
+    };
     use crate::test_server::{Reply, TestServer, self_path};
 
     const PROVIDER: &str = "anthropic";
@@ -365,7 +369,7 @@ mod tests {
         );
         assert_eq!(response.status, StatusCode::OK, "{}", response.body);
         let body: Value = serde_json::from_str(&response.body)?;
-        assert_eq!(body["version"], VERSION);
+        assert_eq!(body["version"], USAGE_VERSION);
         assert_eq!(body["tz"], expected_zone);
         assert_eq!(body["since"], 0);
         assert_eq!(body["previous"], Value::Null);
