@@ -21,14 +21,15 @@ export function ConnectionNote({ connection, kind }: { connection: Pick<ServerCo
   const failure = useApp((app) => app.connectionFailure)
   const version = useApp((app) => versionNotice(app.info?.version))
   const probed = useStore(connection.probeFailure)
+  const shown = bestFailure(failure ?? "unreachable", probed ?? "unreachable")
   const note = {
     online: version,
     connecting: "Connecting…",
-    unreachable: mobileConnectionNote(bestFailure(failure ?? "unreachable", probed ?? "unreachable"), kind),
+    unreachable: mobileConnectionNote(shown, kind),
     "signed-out": CONNECTION_NOTES["signed-out"],
   }[state]
   if (!note) return null
-  const canPair = state === "signed-out" || (state === "unreachable" && (probed === "pairing-unreadable" || probed === "unpaired-address"))
+  const canPair = state === "signed-out" || (state === "unreachable" && (probed === "pairing-unreadable" || probed === "unpaired-address" || (shown === "tls" && kind === "connect")))
   return (
     <Notice testID="connection-note" className={SCREEN_NOTICE} text={note} tone={state === "unreachable" || state === "signed-out" ? "warning" : "info"}
       action={<>

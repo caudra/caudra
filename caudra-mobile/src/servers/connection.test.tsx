@@ -502,6 +502,39 @@ test("a pick notes how the address of each kind answered", async () => {
   expect(connection.probes.getState()).toEqual({ direct: "answered" })
 })
 
+test("a wake that reaches the server at another address while it stays online makes that address the one that worked last", async () => {
+  let relayAnswers = true
+  mockFetch.mockImplementation(async (url, init) => {
+    const { origin, pathname } = new URL(url)
+    if (origin === RELAY && !relayAnswers) throw new TypeError(UNREACHABLE)
+    if (pathname === CHALLENGE_PATH) return Response.json({ proof: await proofFor(init) })
+    if (pathname === INFO_PATH) return Response.json(INFO)
+    return new Promise<Response>(() => undefined)
+  })
+  jest.useFakeTimers({ doNotFake: ["setImmediate", "nextTick", "queueMicrotask"] })
+  const changes: RecordChange[] = []
+  const connection = connect(undefined, RELAYED, (change) => void changes.push(change))
+  try {
+    void connection.wake()
+    await untilFaked(() => connection.store.getState().connection === "online")
+    expect(connection.route.getState()?.url).toBe(RELAY)
+    const states: string[] = []
+    connection.store.subscribe(({ connection: state }) => void states.push(state))
+
+    connection.suspend()
+    relayAnswers = false
+    void connection.wake()
+    await untilFaked(() => changes.some((change) => change.lastWorking === HOME_LAN))
+
+    expect(connection.route.getState()?.url).toBe(HOME_LAN)
+    expect(changes).toContainEqual({ lastWorking: HOME_LAN })
+    expect(new Set(states)).toEqual(new Set(["online"]))
+  } finally {
+    connection.suspend()
+    jest.useRealTimers()
+  }
+})
+
 test("once Wi-Fi goes off and no address answers, the store and a chat's failure say the server is unreachable, not another server", async () => {
   const server = homeServer()
   const connection = connect()
