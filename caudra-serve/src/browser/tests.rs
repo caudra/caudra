@@ -7,7 +7,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::pin::pin;
 use std::process;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -185,11 +185,13 @@ const ALLOW_UNSANDBOXED: bool = true;
 
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
-/// A server with one project, whose browser is `executable`, and a signed-in device.
+/// A server with one project, whose browser is `executable`, and a device signed in once a
+/// request needs it. The project is added before the server starts, so a fixture whose
+/// connections live briefly sends nothing before its test does.
 struct Fixture {
     project: TempDir,
     server: TestServer,
-    token: String,
+    token: OnceLock<String>,
     id: String,
     _cache: TempDir,
 }
@@ -226,26 +228,21 @@ impl Fixture {
         let cache = TempDir::new().unwrap();
         let cache_path = cache.path().to_owned();
         let root = project.path().to_owned();
-        let server = TestServer::start_with_projects(limits, move |state| {
+        let mut added = None;
+        let server = TestServer::start_with_projects(limits, |state| {
             let projects = projects_of(state).with_browsers(browsers(state, &cache_path));
-            match rooted {
-                true => projects.within(Arc::new(Roots::new(&[root]).unwrap())),
+            let projects = match rooted {
+                true => projects.within(Arc::new(Roots::new(&[root.clone()]).unwrap())),
                 false => projects,
-            }
+            };
+            added = Some(projects.add(&root).unwrap().id);
+            projects
         });
-        let token = server.device_token();
-        let reply = server.send(Method::POST, &self_path(PROJECTS_PATH), |request| {
-            request
-                .bearer_auth(&token)
-                .json(&json!({"path": project.path()}))
-        });
-        assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.body);
-        let id = body(&reply)["id"].as_str().unwrap().to_owned();
         Self {
             project,
             server,
-            token,
-            id,
+            token: OnceLock::new(),
+            id: added.unwrap(),
             _cache: cache,
         }
     }
@@ -296,7 +293,8 @@ impl Fixture {
 
     fn device(&self, method: Method, path: &str, body: Option<Value>) -> Reply {
         self.server.send(method, path, |request| {
-            let request = request.bearer_auth(&self.token);
+            let request =
+                request.bearer_auth(self.token.get_or_init(|| self.server.device_token()));
             match body {
                 Some(body) => request.json(&body),
                 None => request,
