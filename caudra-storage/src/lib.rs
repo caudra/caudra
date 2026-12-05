@@ -8,6 +8,7 @@ pub mod accounts;
 pub mod active_endpoint;
 pub mod agents;
 pub mod anchored;
+pub mod apps;
 pub mod auth;
 #[path = "sessions/automation.rs"]
 pub mod automation;

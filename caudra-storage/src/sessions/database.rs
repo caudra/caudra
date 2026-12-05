@@ -161,6 +161,14 @@ CREATE TABLE workflow_run_events (
     };
 }
 
+/// Undoes schema 67.
+#[cfg(test)]
+macro_rules! apps_downgrade {
+    () => {
+        "DROP TABLE app_runs; DROP TABLE app_state; DROP TABLE app_installations;"
+    };
+}
+
 /// Undoes schema 66's columns. The sessions it deleted stay deleted.
 #[cfg(test)]
 macro_rules! local_sessions_downgrade {
@@ -278,9 +286,10 @@ macro_rules! workflows_downgrade {
         )
     };
 }
-/// Undoes schemas 66 to 60.
+/// Undoes schemas 67 to 60.
 #[cfg(test)]
 pub(crate) const WORKFLOWS_DOWNGRADE: &str = concat!(
+    apps_downgrade!(),
     local_sessions_downgrade!(),
     call_state_downgrade!(),
     mail_requests_downgrade!(),
@@ -365,12 +374,13 @@ macro_rules! tool_call_record_downgrade {
     };
 }
 
-/// Undoes schemas 66 to 52, for the tests here and in the modules below that
+/// Undoes schemas 67 to 52, for the tests here and in the modules below that
 /// start from an older schema.
 #[cfg(test)]
 macro_rules! session_arrangement_downgrade {
     () => {
         concat!(
+            apps_downgrade!(),
             local_sessions_downgrade!(),
             call_state_downgrade!(),
             mail_requests_downgrade!(),
@@ -448,7 +458,7 @@ use crate::{
 pub const SESSIONS_DB_FILE: &str = "caudra.db";
 pub const SESSIONS_DB_LOCK_FILE: &str = "caudra.db.lock";
 
-const SCHEMA_VERSION: i64 = 66;
+const SCHEMA_VERSION: i64 = 67;
 const APPLICATION_ID: i64 = i32::from_be_bytes(*b"CAUD") as i64;
 /// Pages copied per step of the pre-migration backup. The whole file is copied
 /// under the initialization lock, so this only bounds how long the backup holds
@@ -1388,6 +1398,11 @@ const MIGRATIONS: &[Migration] = &[
         to: 66,
         sql: "",
     },
+    Migration {
+        from: 66,
+        to: 67,
+        sql: crate::apps::TABLES,
+    },
 ];
 
 /// Schema 49: workflows run as TypeScript, and a Rhai run (language version 1)
@@ -1781,7 +1796,7 @@ CREATE TABLE pending_archives (
 /// What a fresh database gets: every migration already folded in.
 fn full_schema() -> String {
     format!(
-        "{SCHEMA}{USAGE_LEDGER_TABLE}{PERMISSION_REVISION_SCHEMA}{TOOL_USAGE_TABLES}{JOB_OWNER_CHECKPOINTS_TABLE}{}{}{}{}{}{}{}{}{AUTOMATION_MESSAGING_SCHEMA}{}{}{}{SESSION_PURPOSE_USAGE_TABLE}{}{}{}{}{}{}{}{}{}{}{}{USAGE_NO_COST_ESTIMATE_COLUMNS}{}{}{}{}{}{SESSION_ARRANGEMENT_COLUMNS}{CALL_AND_TURN_RECORDS}{}{}{SESSIONS_LISTING_INDEX}{}{}{TURN_INVOCATIONS}{}{}{}{}{}{}",
+        "{SCHEMA}{USAGE_LEDGER_TABLE}{PERMISSION_REVISION_SCHEMA}{TOOL_USAGE_TABLES}{JOB_OWNER_CHECKPOINTS_TABLE}{}{}{}{}{}{}{}{}{AUTOMATION_MESSAGING_SCHEMA}{}{}{}{SESSION_PURPOSE_USAGE_TABLE}{}{}{}{}{}{}{}{}{}{}{}{USAGE_NO_COST_ESTIMATE_COLUMNS}{}{}{}{}{}{SESSION_ARRANGEMENT_COLUMNS}{CALL_AND_TURN_RECORDS}{}{}{SESSIONS_LISTING_INDEX}{}{}{TURN_INVOCATIONS}{}{}{}{}{}{}{}",
         crate::background::TABLES,
         crate::shell_history::TABLES,
         crate::background::ARCHIVE_SCHEMA,
@@ -1818,7 +1833,8 @@ fn full_schema() -> String {
         MAIL_REQUESTS_SCHEMA.concat(),
         crate::script_runs::CALL_STATE_COLUMNS,
         crate::messages::COMMISSION_ANSWER_SCHEMA,
-        LOCAL_SESSIONS_SCHEMA
+        LOCAL_SESSIONS_SCHEMA,
+        crate::apps::TABLES
     )
 }
 
@@ -8868,6 +8884,7 @@ mod tests {
     const CHILD_TASK: &str = "child-task";
     const OTHER_CHILD_TASK: &str = "other-child-task";
     const WORKTREE_ORIGINS_DOWNGRADE: &str = concat!(
+        apps_downgrade!(),
         local_sessions_downgrade!(),
         call_state_downgrade!(),
         mail_requests_downgrade!(),
@@ -8879,22 +8896,28 @@ mod tests {
     );
     const WORKTREE_ORIGINS_PREVIOUS_SCHEMA: i64 = 58;
     const MAIL_REQUESTS_DOWNGRADE: &str = concat!(
+        apps_downgrade!(),
         local_sessions_downgrade!(),
         call_state_downgrade!(),
         mail_requests_downgrade!()
     );
     const MAIL_REQUESTS_PREVIOUS_SCHEMA: i64 = 63;
     const BROWSER_PROFILES_DOWNGRADE: &str = concat!(
+        apps_downgrade!(),
         local_sessions_downgrade!(),
         call_state_downgrade!(),
         mail_requests_downgrade!(),
         browser_profiles_downgrade!()
     );
     const BROWSER_PROFILES_PREVIOUS_SCHEMA: i64 = 62;
-    const CALL_STATE_DOWNGRADE: &str =
-        concat!(local_sessions_downgrade!(), call_state_downgrade!());
+    const CALL_STATE_DOWNGRADE: &str = concat!(
+        apps_downgrade!(),
+        local_sessions_downgrade!(),
+        call_state_downgrade!()
+    );
     const CALL_STATE_PREVIOUS_SCHEMA: i64 = 64;
     const LOCAL_SESSIONS_PREVIOUS_SCHEMA: i64 = 65;
+    const APPS_PREVIOUS_SCHEMA: i64 = 66;
     const REMOTE_WORKSPACE_SOURCE: &str = "https://workcell.example";
     /// A managed sandbox's binding named its provider's proxy endpoint.
     const SANDBOX_WORKSPACE_SOURCE: &str = "https://sandbox.example";
@@ -8932,6 +8955,7 @@ mod tests {
     const OLD_CALL_KEPT: &str =
         "a call journaled before schema 65 must load as it was, uncharged and not started";
     const MEMORY_DOWNGRADE: &str = concat!(
+        apps_downgrade!(),
         local_sessions_downgrade!(),
         call_state_downgrade!(),
         mail_requests_downgrade!(),
@@ -8946,6 +8970,7 @@ mod tests {
         "an entry stored before schema 62 must load with its body and no provenance";
     const OLD_RUN_KEPT: &str = "a run stored before schema 62 must load with empty counts";
     const MESSAGING_DOWNGRADE: &str = concat!(
+        apps_downgrade!(),
         local_sessions_downgrade!(),
         call_state_downgrade!(),
         mail_requests_downgrade!(),
@@ -8964,6 +8989,7 @@ mod tests {
     const JOURNAL_CURRENT: &str = "current";
     const JOURNAL_STALE: &str = "stale";
     const BOARD_DOWNGRADE: &str = concat!(
+        apps_downgrade!(),
         local_sessions_downgrade!(),
         call_state_downgrade!(),
         mail_requests_downgrade!(),
@@ -8978,6 +9004,7 @@ mod tests {
     );
     const BOARD_PREVIOUS_SCHEMA: i64 = 54;
     const COMMIT_ORIGINS_DOWNGRADE: &str = concat!(
+        apps_downgrade!(),
         local_sessions_downgrade!(),
         call_state_downgrade!(),
         mail_requests_downgrade!(),
@@ -8993,6 +9020,7 @@ mod tests {
     );
     const COMMIT_ORIGINS_PREVIOUS_SCHEMA: i64 = 53;
     const TOOL_CALL_RECORD_DOWNGRADE: &str = concat!(
+        apps_downgrade!(),
         local_sessions_downgrade!(),
         call_state_downgrade!(),
         mail_requests_downgrade!(),
@@ -16717,6 +16745,32 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
     }
 
     #[test]
+    fn apps_migration_adds_the_tables() {
+        let (_temp, state) = state_dir();
+        let database = SessionDatabase::open_state(&state).unwrap();
+        database
+            .connection
+            .execute_batch(apps_downgrade!())
+            .unwrap();
+        database
+            .connection
+            .pragma_update(None, "user_version", APPS_PREVIOUS_SCHEMA)
+            .unwrap();
+        drop(database);
+
+        let migrated = SessionDatabase::open_state(&state).unwrap();
+
+        assert_eq!(migrated.stats().unwrap().schema_version, SCHEMA_VERSION);
+        let (_fresh_temp, fresh_state) = state_dir();
+        let fresh = SessionDatabase::open_state(&fresh_state).unwrap();
+        assert_eq!(
+            schema_objects(&migrated),
+            schema_objects(&fresh),
+            "{MIGRATED_MATCHES_FRESH}"
+        );
+    }
+
+    #[test]
     fn call_state_migration_keeps_journaled_calls_uncharged_and_not_started() {
         let (_temp, state) = state_dir();
         let mut database = SessionDatabase::open_state(&state).unwrap();
@@ -16867,7 +16921,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         }
         let connection = &database.connection;
         connection
-            .execute_batch(local_sessions_downgrade!())
+            .execute_batch(concat!(apps_downgrade!(), local_sessions_downgrade!()))
             .unwrap();
         let identity = remote_identity();
         let remote_selector = json!({"match": "remote_subtree", "identity": identity, "scope": []});
@@ -17255,6 +17309,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         database
             .connection
             .execute_batch(concat!(
+                apps_downgrade!(),
                 local_sessions_downgrade!(),
                 call_state_downgrade!(),
                 mail_requests_downgrade!(),
@@ -17612,6 +17667,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         database
             .connection
             .execute_batch(concat!(
+                apps_downgrade!(),
                 local_sessions_downgrade!(),
                 call_state_downgrade!(),
                 mail_requests_downgrade!(),
@@ -18405,6 +18461,7 @@ CREATE TABLE subagent_history_items (
         connection
             .execute_batch(
                 &full_schema()
+                    .replace(crate::apps::TABLES, "")
                     .replace(LOCAL_SESSIONS_SCHEMA, "")
                     .replace(crate::messages::COMMISSION_ANSWER_SCHEMA, "")
                     .replace(crate::script_runs::CALL_STATE_COLUMNS, "")
@@ -18542,6 +18599,7 @@ CREATE TABLE subagents (
         connection
             .execute_batch(
                 &full_schema()
+                    .replace(crate::apps::TABLES, "")
                     .replace(LOCAL_SESSIONS_SCHEMA, "")
                     .replace(crate::messages::COMMISSION_ANSWER_SCHEMA, "")
                     .replace(crate::script_runs::CALL_STATE_COLUMNS, "")

@@ -131,6 +131,10 @@ id_kinds! {
     Subscription / SubscriptionId => "sub",
     /// An interactive OAuth sign-in to an MCP server.
     SignIn / SignInId => "sgn",
+    /// An installed app: its namespace, state and run ledger.
+    App / AppId => "app",
+    /// One call of an app's tool.
+    AppRun / AppRunId => "aprun",
 }
 
 /// A unique id: time-ordered UUIDv7 bytes that print as `<prefix>_<TypeID>`,
