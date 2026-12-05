@@ -842,8 +842,13 @@ pub fn dispatch(
             replace,
             no_startup_link,
         }) => return serve::run(port, bind, replace, no_startup_link, &cli, held),
-        Some(Command::Node { roots, hubs, name }) => {
-            return node::run(roots, hubs, name, &cli, held).map(Finish::Exit);
+        Some(Command::Node {
+            roots,
+            hubs,
+            name,
+            invitation_file,
+        }) => {
+            return node::run(roots, hubs, name, invitation_file, &cli, held).map(Finish::Exit);
         }
         Some(Command::Link {
             action,

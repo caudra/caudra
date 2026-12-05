@@ -11,6 +11,7 @@ use std::thread;
 
 use caudra_link::control::{Counter, Hello, NodeLabel, ProcessKind};
 use caudra_link::identity::random_id;
+use caudra_link::invitation::INVITATION_TTL;
 use caudra_link::transport::memory_pair;
 use caudra_link::{
     CloseCode, HubAuthenticator, HubTrust, Invitation, Link, LinkOptions, Management, NodeIdentity,
@@ -28,7 +29,7 @@ use super::{
 };
 use crate::link::dial::{self, Dialer, Hub, HubEnd, LinkStore};
 use crate::link::linked::HubLink;
-use crate::link::registry::node_id;
+use crate::link::registry::{Grant, node_id};
 use crate::link::{Carries, LINK_PATH, LinkHub, NodeKind, Selection, Trust, hello, now_ms};
 use crate::node::NodeLookup;
 use crate::route::tests::loopback;
@@ -94,7 +95,10 @@ impl Call {
             Self::Pair => {
                 let address =
                     Url::parse(&format!("{WEBSOCKET_SCHEME}{HUB_ADDRESS}{LINK_PATH}")).unwrap();
-                let invited = hub.invite(&[address]).await.unwrap();
+                let invited = hub
+                    .invite(&[address], INVITATION_TTL, Grant::default())
+                    .await
+                    .unwrap();
                 let invitation = Invitation::parse(&invited.urls[0]).unwrap();
                 Trust(Arc::clone(&hub.pairing))
                     .commit_pair(&invitation.locator, &node)
@@ -167,7 +171,10 @@ fn a_stalled_disk_never_holds_the_hubs_runtime(call: Call) {
     let hub = Arc::new(link_hub(&state.path().canonicalize().unwrap()));
     let node = NodeIdentity::generate().unwrap().public().clone();
     if call != Call::Pair {
-        hub.pairing.registry.trust(&node, PAIRED_AT).unwrap();
+        hub.pairing
+            .registry
+            .trust(&node, PAIRED_AT, &Grant::default())
+            .unwrap();
     }
     let disk = Arc::new(StalledDisk::default());
     let stalled = Arc::clone(&disk);
@@ -259,8 +266,13 @@ fn a_stalled_disk_never_holds_the_nodes_runtime(call: NodeCall) {
         listener.local_addr().unwrap()
     ))
     .unwrap();
-    let invitation =
-        Invitation::parse(&runtime.block_on(hub.invite(&[address])).unwrap().urls[0]).unwrap();
+    let invitation = Invitation::parse(
+        &runtime
+            .block_on(hub.invite(&[address], INVITATION_TTL, Grant::default()))
+            .unwrap()
+            .urls[0],
+    )
+    .unwrap();
     let store = LinkStore::open(node_state.path()).unwrap();
     let node = node_id(store.identity().public());
     if call != NodeCall::Pair {
@@ -338,7 +350,10 @@ impl Woken {
 /// memory, pinned in `pins`.
 async fn paired_link(hub: &LinkHub, node: &NodeIdentity, pins: &HubTrust) -> HubLink {
     let address = Url::parse(&format!("{WEBSOCKET_SCHEME}{HUB_ADDRESS}{LINK_PATH}")).unwrap();
-    let invited = hub.invite(&[address]).await.unwrap();
+    let invited = hub
+        .invite(&[address], INVITATION_TTL, Grant::default())
+        .await
+        .unwrap();
     let invitation = Invitation::parse(&invited.urls[0]).unwrap();
     let (node_frames, hub_frames) = memory_pair();
     let (_, session) = futures_util::try_join!(

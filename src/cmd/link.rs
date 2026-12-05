@@ -4,16 +4,18 @@ use std::process::ExitCode;
 use caudra_config::LinkService;
 use caudra_serve::{
     LimitsChange, LinkStore, NodeError, change_limits, hub_lines, hub_status, limit_lines,
-    manage_hub, pair_hub, remove_hub, reset_key, reset_key_preview,
+    manage_hub, own_node_id, pair_hub, remove_hub, reset_key, reset_key_preview,
 };
 use caudra_storage::StateDir;
 use color_eyre::Result;
 use color_eyre::eyre::Context;
+use serde_json::json;
 
 use super::mobile::confirm;
 use crate::cli::LinkAction;
 
 const RESET_KEY_QUESTION: &str = "Make a new link key?";
+const NODE_ID_FIELD: &str = "node_id";
 
 /// `caudra link`: pairs with the hub `url` names, managed by it with
 /// `manage` unless another hub manages this machine, or runs `action` on
@@ -25,12 +27,16 @@ pub fn run(
     manage: bool,
 ) -> Result<ExitCode> {
     let storage = StateDir::resolve().context("resolve data directory")?;
+    if let Some(LinkAction::Whoami { json }) = action {
+        return Ok(finish(node_id_line(&storage, json)));
+    }
     let store = match LinkStore::open(storage.persistent_path()) {
         Ok(store) => store,
         Err(refused) => return Ok(failed(&refused.into())),
     };
     let printed = match (action, url) {
         (Some(LinkAction::List), _) | (None, None) => hub_lines(&store),
+        (Some(LinkAction::Whoami { json }), _) => node_id_line(&storage, json),
         (Some(LinkAction::Status { hub }), _) => hub_status(&store, hub.as_deref()),
         (Some(LinkAction::Remove { hub }), _) => remove_hub(&store, &hub),
         (Some(LinkAction::Manage { hub, .. }), _) => manage_hub(&store, hub.as_deref()),
@@ -64,13 +70,18 @@ pub fn run(
         }
         (None, Some(url)) => pair_hub(&store, &url, label, manage),
     };
-    Ok(match printed {
+    Ok(finish(printed))
+}
+
+/// Prints what a link command answered, or why it failed, and exits so.
+fn finish(printed: Result<String, NodeError>) -> ExitCode {
+    match printed {
         Ok(printed) => {
             println!("{printed}");
             ExitCode::SUCCESS
         }
         Err(error) => failed(&error),
-    })
+    }
 }
 
 /// `caudra link reset-key`: tells what a new key changes, and once
@@ -84,12 +95,17 @@ fn reset(storage: &StateDir, yes: bool) -> Result<ExitCode> {
     if !confirm(yes, RESET_KEY_QUESTION)? {
         return Ok(ExitCode::FAILURE);
     }
-    Ok(match reset_key(storage) {
-        Ok(printed) => {
-            println!("{printed}");
-            ExitCode::SUCCESS
-        }
-        Err(error) => failed(&error),
+    Ok(finish(reset_key(storage)))
+}
+
+/// What `caudra link whoami` prints: this machine's node id, as `{"node_id":
+/// ...}` with `json`. Runs before the link store opens, which makes a key.
+fn node_id_line(storage: &StateDir, json: bool) -> Result<String, NodeError> {
+    let id = own_node_id(storage)?;
+    Ok(if json {
+        json!({ NODE_ID_FIELD: id }).to_string()
+    } else {
+        id
     })
 }
 
