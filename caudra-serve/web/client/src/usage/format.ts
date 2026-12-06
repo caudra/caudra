@@ -3,6 +3,7 @@ import { MS_PER_SECOND } from "@/usage/calendar"
 import { weekOf } from "@/usage/text"
 
 const WHOLE = 100
+const ONE_PERCENT = 1 / WHOLE
 /** Below this a cost shows its cents in more detail, so a few small turns do not read as nothing. */
 const SMALL_COST = 1
 /** From this on a cost or a count shows compactly, as $12K or 1.2M. */
@@ -42,6 +43,17 @@ export const formatPercent = (percent: number) => `${PERCENT.format(percent)}%`
 /** A share from 0 to 1 as a whole percent, a dash for none. */
 export function formatShare(share: number | null): string {
   return share === null ? "—" : formatPercent(toPercent(share))
+}
+
+/** `part` as a share from 0 to 1 of `whole`, null when the whole is nothing. */
+export const fraction = (part: number, whole: number) => (whole > 0 ? part / whole : null)
+
+/** A share from 0 to 1 of a whole that other parts share too, as a whole percent that reads 0% or 100% only when it
+ * is exactly that, a dash for none. */
+export function formatPart(share: number | null): string {
+  if (share !== null && share > 0 && share < ONE_PERCENT) return `<${formatPercent(1)}`
+  if (share !== null && share < 1 && share > 1 - ONE_PERCENT) return `>${formatPercent(WHOLE - 1)}`
+  return formatShare(share)
 }
 
 /** How far `current` moved from `previous`, as a signed whole percent. Null when there was nothing before. */

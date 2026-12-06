@@ -29,6 +29,7 @@ import {
   CHART_SPLITS,
   DEFAULT_MEASURE,
   DEFAULT_RANGE,
+  DEFAULT_SCALE,
   DEFAULT_SPLIT,
   DEFAULT_TAB,
   available,
@@ -138,7 +139,15 @@ export function UsageView({ only }: { only?: NodeId }) {
           {included.length > 0 && (
             <>
               <Kpis data={data} />
-              <TimeChart key={data.series.split} data={data} range={range} measure={measure} payer={payer} aggregate={aggregate} filtered={filtered} onPick={(key) => pickOf(data.series.split, key)} />
+              <TimeChart
+                key={data.series.split}
+                data={data}
+                range={range}
+                measure={measure}
+                payer={payer}
+                scale={search.scale ?? DEFAULT_SCALE}
+                onScale={(scale) => change({ scale: scale === DEFAULT_SCALE ? undefined : scale }, true)}
+                aggregate={aggregate} filtered={filtered} onPick={(key) => pickOf(data.series.split, key)} />
               <Breakdowns
                 breakdowns={data.breakdowns}
                 measure={measure}

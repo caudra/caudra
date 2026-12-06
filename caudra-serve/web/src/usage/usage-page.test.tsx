@@ -14,7 +14,7 @@ import { USAGE_VERSION, usagePath, usageSessionPath, usageSessionsPath, type Ses
 import { part, report, slice, TOTALS, worktreeSlice } from "@/usage/fixture"
 import { OLDER_NODE, USAGE_OFFLINE } from "@/usage/fleet"
 import { browserZone } from "@/usage/query"
-import { ALL_WORKTREES, CAPPED, CHART_CAPPED, coverageSummary, LOADING_SESSION, LOADING_USAGE, MAIN_CHECKOUT, NO_BILLED_USAGE, NO_PRICED_USAGE, onNode, PERIOD, PROJECT, removeFilter, TOTAL, WORKTREE } from "@/usage/text"
+import { ALL_WORKTREES, CAPPED, CHART_CAPPED, coverageSummary, LOADING_SESSION, LOADING_USAGE, MAIN_CHECKOUT, NO_BILLED_USAGE, NO_PRICED_USAGE, onNode, PERIOD, PROJECT, removeFilter, SCALE_LABELS, SHARES_SUMMARY, TOTAL, WORKTREE } from "@/usage/text"
 
 const HUB = "home"
 const GPU = nodeIdSchema.parse("g".repeat(43))
@@ -283,6 +283,37 @@ test("legend entries hide and show their keys one at a time, keeping every entry
   await act(async () => document.querySelector<HTMLButtonElement>('[data-testid="usage-chart-show-all"]')!.click())
   expect(pressed()).toEqual(["true", "true"])
   expect(shown("usage-chart-show-all")).toBe(false)
+})
+
+const cells = () => [...document.querySelectorAll('[data-testid="usage-chart-table"] tbody tr')].map((row) => [...row.querySelectorAll("td")].slice(1).map((cell) => cell.textContent))
+
+test("at the 100% scale each period's visible keys add up to 100%, and a period with nothing visible has no shares", async () => {
+  await mountAt("/usage?split=node&scale=share", <UsagePage />, [NODE], { [SELF_NODE]: answer(1, OPUS), [GPU]: answer(3, GPT) })
+  await act(async () => document.querySelector<HTMLButtonElement>('[data-testid="usage-chart-table-toggle"]')!.click())
+  const ends = () => [cells().at(0), cells().at(-1)]
+
+  expect(ends()).toEqual([["—", "—", "$0.00"], ["75%", "25%", "$4.00"]])
+
+  await act(async () => document.querySelector<HTMLButtonElement>('[data-testid="usage-chart-legend"] button')!.click())
+  expect(ends()).toEqual([["—", "$0.00"], ["100%", "$1.00"]])
+})
+
+test("the scale toggle keeps its choice in the address without reading usage again, and Absolute is the default", async () => {
+  const { asked, router } = await mountAt("/usage", <UsagePage />, [], { [SELF_NODE]: answer(2, OPUS) })
+  const scale = (label: string) => [...document.querySelectorAll<HTMLButtonElement>('[data-testid="usage-chart-scale"] button')].find((item) => item.textContent === label)!
+  const summary = () => document.querySelector('[data-testid="usage-time-chart"] [role="img"]')?.getAttribute("aria-label") ?? ""
+  expect(scale(SCALE_LABELS.amount).getAttribute("aria-checked")).toBe("true")
+  expect(summary()).not.toContain(SHARES_SUMMARY)
+
+  await act(async () => scale(SCALE_LABELS.share).click())
+  await settled()
+  expect(router.state.location.search).toEqual({ scale: "share" })
+  expect(summary()).toContain(SHARES_SUMMARY)
+
+  await act(async () => scale(SCALE_LABELS.amount).click())
+  await settled()
+  expect(router.state.location.search).toEqual({})
+  expect(asked).toHaveLength(1)
 })
 
 test.each([
