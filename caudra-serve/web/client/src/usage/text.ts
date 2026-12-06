@@ -68,6 +68,9 @@ export const weekOf = (day: string) => `Week of ${day}`
 export const chartTitle = (measure: Measure, payer: Payer, split: ChartSplit) =>
   `${MEASURE_LABELS[measure]}${measure === "cost" ? ` (${PAYER_LABELS[payer].toLowerCase()})` : ""} by ${SPLIT_LABELS[split].toLowerCase()}`
 export const chartLegend = (title: string) => `${title} legend`
+export const SHOW_EVERY_SERIES = "Show all"
+export const LEGEND_HINT = "Click a legend entry to hide or show it."
+export const LEGEND_FILTER_HINT = "Click a legend entry to hide or show it, or a bar to filter by it."
 
 export const TOP_SESSIONS = "Top sessions"
 export const TOP_SESSIONS_DETAIL = "Sessions whose last activity falls in the range, costliest first. Each row shows the session's whole total, not only what it spent in the range."

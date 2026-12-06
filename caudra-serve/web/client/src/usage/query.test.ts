@@ -2,7 +2,7 @@ import { expect, test } from "bun:test"
 
 import { nodeIdSchema } from "@/lib/node"
 import { addSteps, startOf } from "@/usage/calendar"
-import { loadKey, rangeStart, shownMeasure, shownPayer, usageParams, validateUsageSearch, type UsageSearch } from "@/usage/query"
+import { loadKey, pickFilter, rangeStart, shownMeasure, shownPayer, usageParams, validateUsageSearch, type UsageSearch } from "@/usage/query"
 
 const GPU = nodeIdSchema.parse("g".repeat(43))
 const BERLIN = "Europe/Berlin"
@@ -70,4 +70,18 @@ test("Cost shows billed spend unless the range holds only covered spend, and a c
 test("a split by token type charts tokens", () => {
   expect(shownMeasure({ split: "token_type", measure: "cost" })).toBe("tokens")
   expect(shownMeasure({ split: "model" })).toBe("cost")
+})
+
+const REPO = "/home/me/repo"
+
+test.each<[string, Parameters<typeof pickFilter>, Partial<UsageSearch> | null]>([
+  ["a project on the server page filters by its node too", ["project", { label: REPO, node: GPU }, true], { project: REPO, node: [GPU] }],
+  ["a project on a node's page filters by the path alone", ["project", { label: REPO, node: GPU }, false], { project: REPO }],
+  ["a model filters by its label", ["model", { label: "opus", node: null }, true], { model: "opus" }],
+  ["a node filters by itself", ["node", { label: "gpu", node: GPU }, true], { node: [GPU] }],
+  ["a node on a node's page filters by nothing", ["node", { label: "gpu", node: GPU }, false], null],
+  ["a token type filters by nothing", ["token_type", { label: "input", node: null }, true], null],
+  ["a key with no label filters by nothing", ["credential", { label: "", node: null }, true], null],
+])("%s", (_, args, filter) => {
+  expect(pickFilter(...args)).toEqual(filter)
 })

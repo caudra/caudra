@@ -1,5 +1,6 @@
 import * as React from "react"
 import { cn } from "cn"
+import { getNonce } from "get-nonce"
 import * as RechartsPrimitive from "recharts"
 import type { TooltipValueType } from "recharts"
 
@@ -89,6 +90,7 @@ const ChartStyle = ({ id, config }: { id: string; config: ChartConfig }) => {
 
   return (
     <style
+      nonce={getNonce()}
       dangerouslySetInnerHTML={{
         __html: Object.entries(THEMES)
           .map(
