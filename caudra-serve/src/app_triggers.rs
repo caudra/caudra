@@ -1,0 +1,1827 @@
+//! Apps' triggers under `caudra serve` (experimental): the scheduler that records and runs the
+//! occurrences of every active app's triggers, the route webhook deliveries arrive on, and the
+//! sessions a handler commissions.
+//!
+//! The scheduler passes over the apps when the next schedule falls due, when a delivery was
+//! received, and at least every [`POLL_INTERVAL`], so an app published or rolled back in any
+//! process takes effect by its next pass. A pass records what fell due, leases waiting
+//! occurrences, and runs each handler as the trigger, with the grants its publish approved,
+//! recording what fell due again between handlers. A deny or an ask of the user's global
+//! permission rules refuses the handler, since no one is there to answer, and the ledger says
+//! which rule. One app or trigger that fails is logged and the others go on. Stopping the server
+//! cancels the run in progress; an occurrence it leased and never started is leased again by the
+//! next server.
+//!
+//! `POST /apps/hooks/{app}/{trigger}` takes a delivery without a device credential: the
+//! trigger's secret signs it. Before the body is read, a delivery must carry the headers of a
+//! signing scheme, fit its route's rate, and find one of [`MAX_DELIVERIES`] slots free. A
+//! delivery turned away for any reason of the hook answers the same 404, so the route tells no
+//! one which apps and triggers exist; one that verified and could not be recorded answers 503.
+//!
+//! A commissioned session opens on this server's own ACP host as a page's would, in the
+//! canonical form of a directory under one of the roots the app declares, titled for the app and
+//! the trigger, in Ask mode whatever the default mode, with the handler's prompt as its first user
+//! message. The handler gets the session's id once the prompt went in, never how the session's
+//! work ended. A session that opened and never took its prompt is deleted. At most
+//! [`MAX_WORKING_COMMISSIONS`] commissioned sessions work at once: one counts while its first
+//! turn runs, and stops counting once that turn ends or waits on an answer. One whose connection
+//! was lost counts until the server sees its turn stop.
+
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use axum::body::to_bytes;
+use axum::extract::rejection::PathRejection;
+use axum::extract::{Path as RoutePath, Request, State};
+use axum::response::{IntoResponse, Response};
+use axum::routing::post;
+use axum::{Json, Router};
+use caudra_agent::apps::host::AgentAppHost;
+use caudra_agent::apps::{connections, shared, trigger_policy, web_secrets};
+use caudra_agent::cancel::CancelToken;
+use caudra_agent::code::apps::trigger_refusal;
+use caudra_apps::host::StopHandle;
+use caudra_apps::webhook::{Delivery, MAX_BODY_BYTES, has_envelope};
+use caudra_apps::{
+    AppHost, Apps, CommissionFailure, CommissionRequest, ConnectionAnswer, ConnectionCall,
+    FailureKind, Fired, HostFailure, HttpAnswer, OutboundRequest, Received, Secret, ToolSpec,
+    TriggerPolicy, Unreceived,
+};
+use caudra_config::load_global_permissions;
+use caudra_storage::StateDir;
+use caudra_storage::id::SessionId;
+use caudra_terminal_host::status::PaneState;
+use futures_lite::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use http::header::RETRY_AFTER;
+use http::{HeaderMap, StatusCode};
+use serde_json::{Value, json};
+use tokio::runtime::Handle;
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, watch};
+use tokio::task;
+use tokio_util::sync::CancellationToken;
+
+use crate::acp_socket::{AcpInput, AcpOutput, SOCKET_LIMITS};
+use crate::events::StatusFeed;
+use crate::routes::AppState;
+
+pub(crate) const HOOK_PATH: &str = "/apps/hooks/{app}/{trigger}";
+/// The longest a publish or a rollback waits for the scheduler to see it.
+const POLL_INTERVAL: Duration = Duration::from_secs(15);
+/// How many occurrences one pass leases; a full batch starts the next pass at once.
+const CLAIM_BATCH: usize = 4;
+/// How long a settled schedule occurrence stays in the ledger. Longer than the budget's window,
+/// so every run the budget counts is still there.
+const OCCURRENCE_RETENTION: Duration = Duration::from_secs(7 * 24 * 3_600);
+/// The most commissioned sessions whose first turn runs at once, across every app.
+pub(crate) const MAX_WORKING_COMMISSIONS: usize = 4;
+/// How long a commission waits for the host to open its session and take the prompt, at most.
+const OPEN_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long deleting a session that never took its prompt may take.
+const DELETE_TIMEOUT: Duration = Duration::from_secs(5);
+/// The most webhook deliveries verified and recorded at once.
+pub(crate) const MAX_DELIVERIES: usize = 8;
+/// How many deliveries one route takes in [`ROUTE_WINDOW`], whatever they come to.
+pub(crate) const ROUTE_DELIVERIES: u32 = 120;
+const ROUTE_WINDOW: Duration = Duration::from_secs(60);
+/// The routes whose rate is tracked at once; past it, the windows start over.
+const MAX_ROUTES: usize = 1_024;
+const RETRY_AFTER_SECONDS: u64 = 60;
+const HOLDER_PREFIX: &str = "serve:";
+const CONTROLLER_PREFIX: &str = "app:";
+const TITLE_SEPARATOR: &str = " · ";
+const ACP_PROTOCOL_VERSION: u64 = 1;
+const PIPE_CAPACITY: usize = 64 * 1024;
+const LINE_END: u8 = b'\n';
+const INITIALIZE: &str = "initialize";
+const SESSION_NEW: &str = "session/new";
+const SET_CONFIG_OPTION: &str = "session/set_config_option";
+const SESSION_RENAME: &str = "_caudra/session/rename";
+const SESSION_PROMPT: &str = "session/prompt";
+const SESSION_DELETE: &str = "session/delete";
+const PERMISSIONS_OPTION: &str = "permissions";
+const ASK_MODE: &str = "ask";
+const INITIALIZE_ID: u64 = 1;
+const NEW_ID: u64 = 2;
+const MODE_ID: u64 = 3;
+const RENAME_ID: u64 = 4;
+const PROMPT_ID: u64 = 5;
+const DELETE_ID: u64 = 6;
+pub(crate) const NO_HOOK: &str = "no such hook";
+pub(crate) const HOOK_LIMITED: &str =
+    "the trigger started its most runs in the last hour; deliver again later";
+pub(crate) const ROUTE_LIMITED: &str = "too many deliveries to this hook; deliver again later";
+pub(crate) const HOOKS_BUSY: &str = "too many deliveries at once; deliver again later";
+pub(crate) const NO_CWD: &str = "cwd is not an existing directory";
+pub(crate) const OUTSIDE_ROOTS: &str =
+    "cwd resolves outside every directory meta.uses.sessions.cwd names";
+pub(crate) const COMMISSIONS_BUSY: &str =
+    "sessions apps opened are still on their first turn; at most";
+pub(crate) const NOT_OPENED: &str = "the session did not open";
+pub(crate) const NOT_PROMPTED: &str = "the session opened, and the prompt did not go in";
+pub(crate) const HOST_GONE: &str = "the server's session host stopped answering";
+pub(crate) const OPEN_TIMED_OUT: &str = "the session host did not answer in time";
+pub(crate) const STOPPED: &str = "the server is stopping";
+pub(crate) const UNKNOWN_OPENING: &str =
+    "the session may have opened, or taken its prompt, before the commission gave up";
+const FAILED: &str = "the delivery verified and was not recorded";
+
+/// The commissioned sessions on their first turn, which a [`Working`] counts.
+type WorkingCount = Arc<watch::Sender<usize>>;
+
+/// Opens the sessions trigger handlers commission, through `connect`, which serves one more ACP
+/// client of this server's host, named by the controller it gets, and answers whether it did.
+pub(crate) struct Commissioner {
+    connect: Box<dyn Fn(AcpInput, AcpOutput, String) -> bool + Send + Sync>,
+    runtime: Handle,
+    working: WorkingCount,
+    status: StatusFeed,
+}
+
+/// One commissioned session still on its first turn.
+struct Working(WorkingCount);
+
+impl Working {
+    fn take(working: &WorkingCount) -> Option<Self> {
+        working
+            .send_if_modified(|count| {
+                let free = *count < MAX_WORKING_COMMISSIONS;
+                *count += usize::from(free);
+                free
+            })
+            .then(|| Self(Arc::clone(working)))
+    }
+}
+
+impl Drop for Working {
+    fn drop(&mut self) {
+        self.0.send_modify(|count| *count -= 1);
+    }
+}
+
+/// How far a commission got with the host, which says what giving up on it means.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Stage {
+    /// Nothing that opens a session was sent.
+    Unsent,
+    /// `session/new` was sent and not answered: a session may have opened.
+    Opening,
+    /// The session opened, and its prompt was not sent.
+    Opened(String),
+    /// The prompt is on its way: the session may have taken it.
+    Prompting(String),
+}
+
+/// Why opening a session stopped short.
+enum Stopped {
+    /// The host refused a request.
+    Refused(HostFailure),
+    /// The host's connection closed.
+    Gone,
+    TimedOut,
+    Cancelled,
+}
+
+impl Commissioner {
+    pub(crate) fn new(
+        connect: impl Fn(AcpInput, AcpOutput, String) -> bool + Send + Sync + 'static,
+        runtime: Handle,
+        status: StatusFeed,
+    ) -> Self {
+        Self {
+            connect: Box::new(connect),
+            runtime,
+            working: Arc::default(),
+            status,
+        }
+    }
+
+    /// Opens the session `request` asks for on behalf of `app`'s `trigger`, and answers its id
+    /// once the prompt went in. Gives up once the request's time is up or `cancel` fires; one
+    /// given up on after `session/new` was sent fails as an unknown outcome. Blocks; never call
+    /// it on the runtime.
+    fn commission(
+        &self,
+        app: &str,
+        trigger: &str,
+        request: CommissionRequest,
+        cancel: &CancelToken,
+    ) -> Result<String, CommissionFailure> {
+        let cwd = admitted_cwd(&request.cwd, &request.roots)?;
+        let slot = Working::take(&self.working).ok_or_else(|| {
+            HostFailure::new(
+                FailureKind::Unavailable,
+                format!("{COMMISSIONS_BUSY} {MAX_WORKING_COMMISSIONS} work at once"),
+            )
+        })?;
+        if cancel.is_cancelled() {
+            return Err(HostFailure::new(FailureKind::Unavailable, STOPPED).into());
+        }
+        let (input, to_host) = piper::pipe(PIPE_CAPACITY);
+        let (from_host, output) = piper::pipe(PIPE_CAPACITY);
+        if !(self.connect)(
+            Box::new(BufReader::new(input)),
+            Box::new(output),
+            format!("{CONTROLLER_PREFIX}{app}"),
+        ) {
+            return Err(HostFailure::new(FailureKind::Unavailable, HOST_GONE).into());
+        }
+        let mut client = Client {
+            to_host,
+            from_host: BufReader::new(from_host),
+        };
+        let title = format!("{app}{TITLE_SEPARATOR}{trigger}");
+        let mut stage = Stage::Unsent;
+        let deadline = OPEN_TIMEOUT.min(request.timeout);
+        let opened = self.runtime.block_on(async {
+            let opening = client.open(&request.prompt, &request.model, &cwd, &title, &mut stage);
+            tokio::select! {
+                opened = tokio::time::timeout(deadline, opening) => {
+                    opened.unwrap_or(Err(Stopped::TimedOut))
+                }
+                () = cancel.cancelled() => Err(Stopped::Cancelled),
+            }
+        });
+        let (cwd, model) = (cwd.display(), &request.model);
+        let stopped = match opened {
+            Ok(session) => {
+                tracing::info!(%app, %trigger, %session, %cwd, ?model, "an app commissioned a session");
+                self.watch_first_turn(client, &session, slot);
+                return Ok(session);
+            }
+            Err(stopped) => stopped,
+        };
+        let failure = match (stopped, &stage) {
+            (Stopped::Refused(failure), _) => failure,
+            (_, Stage::Opening | Stage::Prompting(_)) => {
+                HostFailure::new(FailureKind::UnknownOutcome, UNKNOWN_OPENING)
+            }
+            (Stopped::Cancelled, _) => HostFailure::new(FailureKind::Unavailable, STOPPED),
+            (Stopped::TimedOut, _) => HostFailure::new(FailureKind::Unavailable, OPEN_TIMED_OUT),
+            (Stopped::Gone, _) => HostFailure::new(FailureKind::Unavailable, HOST_GONE),
+        };
+        let session = match stage {
+            Stage::Unsent | Stage::Opening => None,
+            Stage::Opened(session) => (!self.delete(&mut client, &session)).then_some(session),
+            Stage::Prompting(session) => Some(session),
+        };
+        tracing::info!(%app, %trigger, ?session, %cwd, ?model, kind = ?failure.kind, reason = %failure.message, "a commissioned session did not open");
+        Err(CommissionFailure { failure, session })
+    }
+
+    /// Deletes `session`, which opened and never took its prompt, and answers whether the host
+    /// did in time.
+    fn delete(&self, client: &mut Client, session: &str) -> bool {
+        let deleting = client.call(DELETE_ID, SESSION_DELETE, json!({ "sessionId": session }));
+        let deleted = self
+            .runtime
+            .block_on(async { tokio::time::timeout(DELETE_TIMEOUT, deleting).await });
+        let deleted = matches!(deleted, Ok(Ok(Ok(_))));
+        if !deleted {
+            tracing::warn!(%session, "could not delete a commissioned session that never took its prompt");
+        }
+        deleted
+    }
+
+    /// Holds `slot` while the session's first turn runs: until its prompt is answered or the
+    /// host asks the session's clients something. Once the connection is lost, until the status
+    /// feed sees the session do anything but work.
+    fn watch_first_turn(&self, mut client: Client, session: &str, slot: Working) {
+        let session_id = session.parse::<SessionId>().ok();
+        let status = self.status.clone();
+        self.runtime.spawn(async move {
+            let mut slot = Some(slot);
+            loop {
+                match client.frame().await {
+                    Frame::Answer { id, .. } if id == PROMPT_ID => return,
+                    Frame::Asked => drop(slot.take()),
+                    Frame::Answer { .. } | Frame::Notice => {}
+                    Frame::Gone => break,
+                }
+            }
+            if let (Some(slot), Some(session)) = (slot, session_id) {
+                until_not_working(&status, session).await;
+                drop(slot);
+            }
+        });
+    }
+}
+
+/// Waits until the status feed holds `session` doing anything but work, or nothing of it.
+async fn until_not_working(status: &StatusFeed, session: SessionId) {
+    let mut changes = status.session_changes();
+    while status
+        .activity(session)
+        .is_some_and(|activity| activity.state == PaneState::Working)
+    {
+        if changes.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+/// The canonical form of `cwd` when it is an existing directory under the canonical form of one
+/// of `roots`, so a link inside a root cannot lead a session outside it.
+fn admitted_cwd(cwd: &str, roots: &[String]) -> Result<PathBuf, HostFailure> {
+    let canonical = fs::canonicalize(cwd)
+        .ok()
+        .filter(|path| path.is_dir())
+        .ok_or_else(|| HostFailure::new(FailureKind::NotFound, format!("{NO_CWD}: {cwd}")))?;
+    roots
+        .iter()
+        .filter_map(|root| fs::canonicalize(root).ok())
+        .any(|root| canonical.starts_with(root))
+        .then_some(canonical)
+        .ok_or_else(|| HostFailure::new(FailureKind::Refused, format!("{OUTSIDE_ROOTS}: {cwd}")))
+}
+
+/// One frame from the host.
+enum Frame {
+    /// A request of the host's, which waits on a client's answer.
+    Asked,
+    /// The host's answer to request `id`: its result, or its refusal.
+    Answer {
+        id: u64,
+        answer: Result<Value, String>,
+    },
+    Notice,
+    Gone,
+}
+
+/// This server's side of one ACP connection to its own host.
+struct Client {
+    to_host: piper::Writer,
+    from_host: BufReader<piper::Reader>,
+}
+
+impl Client {
+    /// Opens the session in `cwd`, switches it to Ask, names it, and sends the prompt without
+    /// waiting for its turn, telling `stage` how far it got.
+    async fn open(
+        &mut self,
+        prompt: &str,
+        model: &Option<String>,
+        cwd: &Path,
+        title: &str,
+        stage: &mut Stage,
+    ) -> Result<String, Stopped> {
+        let initialize =
+            json!({ "protocolVersion": ACP_PROTOCOL_VERSION, "clientCapabilities": {} });
+        self.call(INITIALIZE_ID, INITIALIZE, initialize)
+            .await?
+            .map_err(|refusal| {
+                Stopped::Refused(HostFailure::new(
+                    FailureKind::Unavailable,
+                    format!("{HOST_GONE}: {refusal}"),
+                ))
+            })?;
+        let mut new = json!({ "cwd": cwd, "mcpServers": [] });
+        if let Some(model) = model {
+            new["_meta"] = json!({ "caudra": { "model": model } });
+        }
+        *stage = Stage::Opening;
+        let opened = self
+            .call(NEW_ID, SESSION_NEW, new)
+            .await?
+            .map_err(|refusal| {
+                Stopped::Refused(HostFailure::new(
+                    FailureKind::InvalidArgument,
+                    format!("{NOT_OPENED}: {refusal}"),
+                ))
+            })?;
+        let session = opened["sessionId"]
+            .as_str()
+            .ok_or(Stopped::Refused(HostFailure::new(
+                FailureKind::Unavailable,
+                NOT_OPENED,
+            )))?
+            .to_owned();
+        *stage = Stage::Opened(session.clone());
+        let not_prompted = |refusal: String| {
+            Stopped::Refused(HostFailure::new(
+                FailureKind::Refused,
+                format!("{NOT_PROMPTED}: {refusal}"),
+            ))
+        };
+        let ask =
+            json!({ "sessionId": session, "configId": PERMISSIONS_OPTION, "value": ASK_MODE });
+        self.call(MODE_ID, SET_CONFIG_OPTION, ask)
+            .await?
+            .map_err(not_prompted)?;
+        let rename = json!({ "sessionId": session, "title": title });
+        self.call(RENAME_ID, SESSION_RENAME, rename)
+            .await?
+            .map_err(not_prompted)?;
+        let prompt = json!({
+            "sessionId": session,
+            "prompt": [{ "type": "text", "text": prompt }],
+        });
+        *stage = Stage::Prompting(session.clone());
+        self.send(PROMPT_ID, SESSION_PROMPT, prompt).await?;
+        Ok(session)
+    }
+
+    async fn send(&mut self, id: u64, method: &str, params: Value) -> Result<(), Stopped> {
+        let request = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
+        self.to_host
+            .write_all(format!("{request}\n").as_bytes())
+            .await
+            .map_err(|_| Stopped::Gone)
+    }
+
+    /// Sends request `id` and answers its result, or the host's refusal of it.
+    async fn call(
+        &mut self,
+        id: u64,
+        method: &str,
+        params: Value,
+    ) -> Result<Result<Value, String>, Stopped> {
+        self.send(id, method, params).await?;
+        loop {
+            match self.frame().await {
+                Frame::Answer {
+                    id: answered,
+                    answer,
+                } if answered == id => return Ok(answer),
+                Frame::Gone => return Err(Stopped::Gone),
+                Frame::Answer { .. } | Frame::Asked | Frame::Notice => {}
+            }
+        }
+    }
+
+    /// The next frame from the host; one that does not parse is a notice.
+    async fn frame(&mut self) -> Frame {
+        let longest =
+            u64::try_from(SOCKET_LIMITS.max_frame_bytes).map_or(u64::MAX, |bytes| bytes + 1);
+        let mut line = Vec::new();
+        let read = (&mut self.from_host)
+            .take(longest)
+            .read_until(LINE_END, &mut line)
+            .await;
+        if !read.is_ok_and(|read| read > 0) || line.last() != Some(&LINE_END) {
+            return Frame::Gone;
+        }
+        let Ok(mut frame) = serde_json::from_slice::<Value>(&line) else {
+            return Frame::Notice;
+        };
+        let asks = !frame["id"].is_null();
+        match (frame.get("method").is_some(), frame["id"].as_u64()) {
+            (true, _) if asks => Frame::Asked,
+            (true, _) => Frame::Notice,
+            (false, Some(id)) => Frame::Answer {
+                id,
+                answer: match frame["error"].take() {
+                    Value::Null => Ok(frame["result"].take()),
+                    error => Err(refusal(&error)),
+                },
+            },
+            (false, None) => Frame::Notice,
+        }
+    }
+}
+
+/// What the host's refusal says: its message, and the detail it carries.
+fn refusal(error: &Value) -> String {
+    let message = error["message"].as_str().unwrap_or_default();
+    match &error["data"] {
+        Value::String(detail) => format!("{message}: {detail}"),
+        Value::Null => message.to_owned(),
+        detail => format!("{message}: {detail}"),
+    }
+}
+
+/// A trigger handler's host: the web UI's, which opens sessions besides.
+struct TriggerHost<'a> {
+    host: AgentAppHost,
+    commissioner: &'a Commissioner,
+    cancel: CancelToken,
+    app: &'a str,
+    trigger: &'a str,
+}
+
+impl AppHost for TriggerHost<'_> {
+    fn now_ms(&self) -> u64 {
+        self.host.now_ms()
+    }
+
+    fn secret(&self, name: &str) -> Result<Secret, HostFailure> {
+        self.host.secret(name)
+    }
+
+    fn send(&self, request: OutboundRequest) -> Result<HttpAnswer, HostFailure> {
+        self.host.send(request)
+    }
+
+    fn connection(&self, call: ConnectionCall) -> ConnectionAnswer {
+        self.host.connection(call)
+    }
+
+    fn commission(&self, request: CommissionRequest) -> Result<String, CommissionFailure> {
+        self.commissioner
+            .commission(self.app, self.trigger, request, &self.cancel)
+    }
+
+    fn watch(&self, stop: StopHandle) {
+        self.host.watch(stop);
+    }
+}
+
+/// What one pass leaves the next to do.
+#[derive(Default)]
+pub(crate) struct Pass {
+    /// When the next schedule falls due, unix milliseconds.
+    pub next: Option<u64>,
+    /// The pass leased a full batch, so more may be waiting.
+    pub full: bool,
+}
+
+/// Why a delivery was turned away before its body was read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Unadmitted {
+    /// It carries no signing scheme's headers, so it is an unknown hook.
+    Unsigned,
+    RouteLimited,
+    /// Every delivery slot is taken.
+    Busy,
+}
+
+impl IntoResponse for Unadmitted {
+    fn into_response(self) -> Response {
+        match self {
+            Self::Unsigned => unknown_hook(),
+            Self::RouteLimited => come_back(StatusCode::TOO_MANY_REQUESTS, ROUTE_LIMITED),
+            Self::Busy => come_back(StatusCode::SERVICE_UNAVAILABLE, HOOKS_BUSY),
+        }
+    }
+}
+
+/// How many deliveries one route took in its current window.
+struct RouteWindow {
+    since: Instant,
+    deliveries: u32,
+}
+
+/// The scheduler of the apps of one state directory, and the gate its webhooks pass.
+pub(crate) struct Triggers {
+    state_dir: StateDir,
+    commissioner: Commissioner,
+    holder: String,
+    /// When this server started, unix milliseconds: a schedule missed before it was missed
+    /// while no server ran.
+    started_at: u64,
+    received: Notify,
+    deliveries: Arc<Semaphore>,
+    routes: Mutex<HashMap<String, RouteWindow>>,
+}
+
+impl Triggers {
+    pub(crate) fn new(state_dir: StateDir, commissioner: Commissioner) -> Self {
+        Self {
+            state_dir,
+            commissioner,
+            holder: format!("{HOLDER_PREFIX}{}", process::id()),
+            started_at: now_ms(),
+            received: Notify::new(),
+            deliveries: Arc::new(Semaphore::new(MAX_DELIVERIES)),
+            routes: Mutex::default(),
+        }
+    }
+
+    /// Passes over the apps until `stop`, which cancels the pass running then and waits for it.
+    pub(crate) async fn run(self: Arc<Self>, stop: CancellationToken) {
+        loop {
+            let (cancel_on_stop, cancel) = CancelToken::new();
+            let triggers = Arc::clone(&self);
+            let mut passing = task::spawn_blocking(move || triggers.pass(now_ms(), &cancel));
+            let passed = tokio::select! {
+                passed = &mut passing => passed,
+                () = stop.cancelled() => {
+                    drop(cancel_on_stop);
+                    passing.await.ok();
+                    return;
+                }
+            };
+            let wait = match passed {
+                Ok(Pass { full: true, .. }) => Duration::ZERO,
+                Ok(Pass { next, .. }) => next.map_or(POLL_INTERVAL, |due| {
+                    Duration::from_millis(due.saturating_sub(now_ms())).min(POLL_INTERVAL)
+                }),
+                Err(error) => {
+                    tracing::error!(%error, "an apps trigger pass did not finish");
+                    POLL_INTERVAL
+                }
+            };
+            tokio::select! {
+                () = stop.cancelled() => return,
+                () = tokio::time::sleep(wait) => {}
+                () = self.received.notified() => {}
+            }
+        }
+    }
+
+    /// Records what fell due at `now_ms` and runs a batch of what waits, recording what fell due
+    /// again after each handler, on a clock that moves on from `now_ms`. Blocks.
+    pub(crate) fn pass(&self, now_ms: u64, cancel: &CancelToken) -> Pass {
+        let apps = match shared(&self.state_dir) {
+            Ok(apps) => apps,
+            Err(error) => {
+                tracing::error!(%error, "the apps did not open for their triggers");
+                return Pass::default();
+            }
+        };
+        let policy = trigger_policy();
+        let began = Instant::now();
+        let clock = || now_ms.saturating_add(millis(began.elapsed()));
+        let mut next = self.record_due(&apps, clock(), &policy);
+        if let Err(error) =
+            apps.prune_occurrences(clock().saturating_sub(millis(OCCURRENCE_RETENTION)))
+        {
+            tracing::warn!(%error, "could not prune the apps' settled occurrences");
+        }
+        let claim = match apps.claim(&self.holder, clock(), &policy, CLAIM_BATCH) {
+            Ok(claim) => claim,
+            Err(error) => {
+                tracing::error!(%error, "could not lease the apps' occurrences");
+                return Pass { next, full: false };
+            }
+        };
+        for occurrence in &claim.occurrences {
+            if cancel.is_cancelled() {
+                break;
+            }
+            let host = TriggerHost {
+                host: AgentAppHost::new(
+                    web_secrets(),
+                    Some(connections(&self.state_dir)),
+                    cancel.clone(),
+                ),
+                commissioner: &self.commissioner,
+                cancel: cancel.clone(),
+                app: &occurrence.app,
+                trigger: &occurrence.trigger,
+            };
+            let denied = |spec: &ToolSpec, event: &Value| {
+                trigger_refusal(load_global_permissions(), &occurrence.app, spec, event)
+            };
+            let (app, trigger, key) = (&occurrence.app, &occurrence.trigger, &occurrence.key);
+            match apps.fire(occurrence, &self.holder, &policy, &host, &denied) {
+                Ok(Fired::Ran(invocation)) => {
+                    tracing::info!(%app, %trigger, occurrence = %key, run = %invocation.run, "an app's trigger ran");
+                }
+                Ok(Fired::Settled { status, reason }) => {
+                    tracing::info!(%app, %trigger, occurrence = %key, status = status.as_str(), %reason, "an app's trigger occurrence settled without a run");
+                }
+                Ok(Fired::Failed(reason)) => {
+                    tracing::warn!(%app, %trigger, occurrence = %key, %reason, "an app's trigger occurrence failed before its run started");
+                }
+                Ok(Fired::LeaseLost) => {
+                    tracing::warn!(%app, %trigger, occurrence = %key, "another server leased an app's trigger occurrence first; nothing ran");
+                }
+                Err(error) => {
+                    tracing::warn!(%app, %trigger, occurrence = %key, %error, "an app's trigger did not run");
+                }
+            }
+            next = self.record_due(&apps, clock(), &policy);
+        }
+        Pass {
+            next,
+            full: claim.full,
+        }
+    }
+
+    /// Records the schedules due at `now_ms`, logging each app or trigger that could not be.
+    fn record_due(&self, apps: &Apps, now_ms: u64, policy: &TriggerPolicy) -> Option<u64> {
+        let due = match apps.record_due(now_ms, self.started_at, policy) {
+            Ok(due) => due,
+            Err(error) => {
+                tracing::error!(%error, "could not record the apps' due schedules");
+                return None;
+            }
+        };
+        for failure in &due.failures {
+            tracing::error!(app = %failure.app, trigger = ?failure.trigger, error = %failure.error, "could not record an app's due schedule");
+        }
+        due.next
+    }
+
+    /// Takes a delivery to the route `app`/`trigger` that carries `headers`, at `now`, into one
+    /// of the delivery slots, before its body is read: refused as an unknown hook without the
+    /// headers of a signing scheme, and asked to come back past the route's rate or when no slot
+    /// is free.
+    fn admit(
+        &self,
+        app: &str,
+        trigger: &str,
+        headers: &[(String, String)],
+        now: Instant,
+    ) -> Result<OwnedSemaphorePermit, Unadmitted> {
+        if !has_envelope(headers) {
+            tracing::debug!(%app, %trigger, "turned away an unsigned webhook delivery");
+            return Err(Unadmitted::Unsigned);
+        }
+        if !self.within_rate(&format!("{app}/{trigger}"), now) {
+            tracing::debug!(%app, %trigger, "turned away a webhook delivery past its route's rate");
+            return Err(Unadmitted::RouteLimited);
+        }
+        Arc::clone(&self.deliveries)
+            .try_acquire_owned()
+            .map_err(|_| Unadmitted::Busy)
+    }
+
+    /// Counts a delivery to `route` at `now`, and answers whether its window had room.
+    fn within_rate(&self, route: &str, now: Instant) -> bool {
+        let mut routes = self.routes.lock().unwrap_or_else(PoisonError::into_inner);
+        let fresh = |window: &RouteWindow| now.duration_since(window.since) < ROUTE_WINDOW;
+        if routes.len() >= MAX_ROUTES && !routes.contains_key(route) {
+            routes.retain(|_, window| fresh(window));
+            if routes.len() >= MAX_ROUTES {
+                routes.clear();
+            }
+        }
+        let window = routes.entry(route.to_owned()).or_insert(RouteWindow {
+            since: now,
+            deliveries: 0,
+        });
+        if !fresh(window) {
+            *window = RouteWindow {
+                since: now,
+                deliveries: 0,
+            };
+        }
+        window.deliveries += 1;
+        window.deliveries <= ROUTE_DELIVERIES
+    }
+
+    /// Verifies a delivery to `app`'s webhook trigger `trigger` and records it, or answers
+    /// `None` when the apps did not open. Blocks.
+    fn receive(
+        &self,
+        app: &str,
+        trigger: &str,
+        delivery: &Delivery<'_>,
+    ) -> Option<Result<Received, Unreceived>> {
+        let apps = shared(&self.state_dir)
+            .inspect_err(|error| tracing::error!(%app, %trigger, %error, "the apps did not open for a webhook"))
+            .ok()?;
+        let host = AgentAppHost::new(web_secrets(), None, CancelToken::none());
+        Some(apps.receive_webhook(app, trigger, delivery, &trigger_policy(), &host))
+    }
+}
+
+/// The route webhook deliveries arrive on, which no device credential opens.
+pub(crate) fn hook_routes() -> Router<Arc<AppState>> {
+    Router::new().route(HOOK_PATH, post(hook))
+}
+
+/// `POST /apps/hooks/{app}/{trigger}`: 202 once the delivery is recorded to run, or was before;
+/// 429 past the route's rate or the trigger's runs; 503 when no slot is free, or a delivery that
+/// verified could not be recorded; 413 past [`MAX_BODY_BYTES`]; 404 for anything else.
+async fn hook(
+    State(state): State<Arc<AppState>>,
+    route: Result<RoutePath<(String, String)>, PathRejection>,
+    request: Request,
+) -> Response {
+    let (Some(triggers), Ok(RoutePath((app, trigger)))) = (state.triggers.clone(), route) else {
+        return unknown_hook();
+    };
+    let received_at = now_ms();
+    let (parts, body) = request.into_parts();
+    let headers = header_pairs(&parts.headers);
+    let slot = match triggers.admit(&app, &trigger, &headers, Instant::now()) {
+        Ok(slot) => slot,
+        Err(refused) => return refused.into_response(),
+    };
+    let Ok(body) = to_bytes(body, MAX_BODY_BYTES).await else {
+        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    };
+    let (method, path) = (
+        parts.method.as_str().to_owned(),
+        parts.uri.path().to_owned(),
+    );
+    let receiving = Arc::clone(&triggers);
+    let (app_name, trigger_name) = (app.clone(), trigger.clone());
+    let received = task::spawn_blocking(move || {
+        let _slot = slot;
+        let delivery = Delivery {
+            method: &method,
+            path: &path,
+            headers: &headers,
+            body: &body,
+            received_at,
+        };
+        receiving.receive(&app_name, &trigger_name, &delivery)
+    })
+    .await;
+    match received {
+        Ok(Some(Ok(Received::Accepted(key)))) => {
+            tracing::info!(%app, %trigger, occurrence = %key, "an app's webhook was delivered");
+            triggers.received.notify_one();
+            (StatusCode::ACCEPTED, Json(json!({ "occurrence": key }))).into_response()
+        }
+        Ok(Some(Ok(Received::Duplicate(key)))) => (
+            StatusCode::ACCEPTED,
+            Json(json!({ "occurrence": key, "duplicate": true })),
+        )
+            .into_response(),
+        Ok(Some(Ok(Received::Limited))) => {
+            tracing::info!(%app, %trigger, "an app's webhook was past its trigger's runs this hour");
+            come_back(StatusCode::TOO_MANY_REQUESTS, HOOK_LIMITED)
+        }
+        Ok(Some(Err(Unreceived::Failed(error)))) => {
+            tracing::error!(%app, %trigger, %error, "a verified webhook delivery was not recorded");
+            (StatusCode::SERVICE_UNAVAILABLE, FAILED).into_response()
+        }
+        Ok(Some(Err(refused))) => {
+            tracing::debug!(%app, %trigger, reason = %refused, "turned an app's webhook delivery away");
+            unknown_hook()
+        }
+        Ok(None) => (StatusCode::SERVICE_UNAVAILABLE, FAILED).into_response(),
+        Err(error) => {
+            tracing::error!(%app, %trigger, %error, "an app's webhook delivery did not finish");
+            (StatusCode::SERVICE_UNAVAILABLE, FAILED).into_response()
+        }
+    }
+}
+
+fn header_pairs(headers: &HeaderMap) -> Vec<(String, String)> {
+    headers
+        .iter()
+        .filter_map(|(name, value)| {
+            Some((name.as_str().to_owned(), value.to_str().ok()?.to_owned()))
+        })
+        .collect()
+}
+
+fn unknown_hook() -> Response {
+    (StatusCode::NOT_FOUND, NO_HOOK).into_response()
+}
+
+/// `status` with `reason`, asking the sender to deliver again a minute later.
+fn come_back(status: StatusCode, reason: &'static str) -> Response {
+    let mut response = (status, reason).into_response();
+    response
+        .headers_mut()
+        .insert(RETRY_AFTER, RETRY_AFTER_SECONDS.into());
+    response
+}
+
+fn millis(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
+pub(crate) fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, millis)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::env;
+    use std::fs;
+    #[cfg(unix)]
+    use std::os::unix::fs::symlink as link_dir;
+    #[cfg(windows)]
+    use std::os::windows::fs::symlink_dir as link_dir;
+    use std::path::{Path, PathBuf};
+    use std::sync::mpsc::{self, Receiver, Sender};
+    use std::thread;
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+    use axum::response::IntoResponse;
+    use caudra_agent::apps::shared;
+    use caudra_agent::cancel::CancelToken;
+    use caudra_agent::code::apps::TRIGGER_ASKED;
+    use caudra_apps::webhook::{
+        HUB_SIGNATURE_HEADER, REPLAY_WINDOW_MS, SIGNATURE_HEADER, TIMESTAMP_HEADER,
+        caudra_signature, hub_signature,
+    };
+    use caudra_apps::{Apps, Bundle, CommissionFailure, CommissionRequest, FailureKind};
+    use caudra_config::global_config_dir;
+    use caudra_storage::StateDir;
+    use caudra_storage::apps::{Principal, RunRecord, RunStatus};
+    use caudra_storage::id::SessionId;
+    use caudra_terminal_host::status::PaneState;
+    use futures_lite::future;
+    use futures_lite::io::{AsyncBufReadExt, AsyncWriteExt};
+    use http::header::RETRY_AFTER;
+    use http::{Method, StatusCode};
+    use serde_json::{Value, json};
+    use tempfile::TempDir;
+    use test_case::test_case;
+    use tokio::runtime::Runtime;
+    use tokio::time;
+
+    use super::{
+        ASK_MODE, COMMISSIONS_BUSY, Commissioner, HOOKS_BUSY, INITIALIZE, MAX_DELIVERIES,
+        MAX_WORKING_COMMISSIONS, NO_CWD, NO_HOOK, NOT_OPENED, NOT_PROMPTED, OPEN_TIMED_OUT,
+        OUTSIDE_ROOTS, PERMISSIONS_OPTION, ROUTE_DELIVERIES, ROUTE_LIMITED, ROUTE_WINDOW,
+        SESSION_DELETE, SESSION_NEW, SESSION_PROMPT, SESSION_RENAME, SET_CONFIG_OPTION, STOPPED,
+        Triggers, UNKNOWN_OPENING, Unadmitted, Working, now_ms,
+    };
+    use crate::Access;
+    use crate::events::{Activity, StatusFeed};
+    use crate::test_server::{OWN_CONFIG_DONE, OWN_CONFIG_ENV, TestServer, in_own_config};
+
+    const APP: &str = "ticker";
+    const OPENER: &str = "opener";
+    const APP_FILE: &str = "app.ts";
+    const HOURLY: &str = "hourly";
+    const PUSHED: &str = "pushed";
+    const HUB: &str = "hub";
+    const SCHEDULE_KIND: &str = "schedule";
+    const WEBHOOK_KIND: &str = "webhook";
+    const SECRET_NAME: &str = "CAUDRA_TEST_TICKER_HOOK";
+    const SECRET_VALUE: &str = "hook-secret-value";
+    const OTHER_SECRET: &str = "another-secret";
+    const BODY: &str = r#"{"ref":"refs/heads/main"}"#;
+    const PROMPT: &str = "Merge main into this worktree and run make check.";
+    const MODEL: &str = "anthropic/claude-sonnet-4-5";
+    const UNKNOWN_MODEL: &str = "nobody/no-model";
+    const INVALID_PARAMS: &str = "Invalid params";
+    const REFUSAL: &str = "model is not allowed";
+    const INVALID_PARAMS_CODE: i64 = -32602;
+    const PERMISSION_REQUEST: &str = "session/request_permission";
+    const ASK_ID: &str = "ask-1";
+    const WORK_DIR: &str = "work";
+    const MISSING_DIR: &str = "gone";
+    const PARENT_DIR: &str = "..";
+    const SIBLING_SUFFIX: &str = "-sibling";
+    const HOUR_MS: u64 = 3_600_000;
+    const PAGE: usize = 100;
+    const PAST_THE_REPLAY_WINDOW: Duration = Duration::from_secs(60);
+    const TIME_LEFT: Duration = Duration::from_secs(60);
+    const BRIEF: Duration = Duration::from_millis(200);
+    const HEARING_TIMEOUT: Duration = Duration::from_secs(10);
+    const ROOT_MARK: &str = "ROOT";
+    const PERMISSIONS_FILE: &str = "permissions.toml";
+    const DENY_TICKER: &str = "version = 3\n\n[code]\ndeny = [\"ticker\"]\n";
+    const ASK_TICKER: &str = "version = 3\n\n[code]\nask = [\"ticker\"]\n";
+    const RUN_AS_TRIGGER: &str = "the due occurrence must run once, as its trigger";
+    const UNHEARD: &str = "the host heard less than the test waits for";
+    const UNSETTLED: &str = "the working commissions did not come to the count the test waits for";
+    const UNWATCHED: &str = "nothing watched the status of the session whose connection was lost";
+    const UNFINISHED: &str = "the commission did not give up";
+    const UNPASSED: &str = "the pass did not stop with the server";
+    const SIGNED_PATH: &str = "/apps/hooks/ticker/other";
+    const UNDECODABLE_PATH: &str = "/apps/hooks/%FF/pushed";
+    const ROUTE: &str = "ticker";
+    const OTHER_ROUTE: &str = "other";
+    const SOME_SIGNATURE: &str = "sha256=00";
+
+    const SOURCE: &str = r#"export const meta = {
+  name: "ticker",
+  description: "Counts its schedule and webhook occurrences.",
+  tools: {
+    count: { description: "Reads the count.", input: { type: "object" }, read_only: true },
+  },
+  triggers: {
+    hourly: { schedule: { cron: "0 * * * *", tz: "UTC" } },
+    pushed: { webhook: { secret: "CAUDRA_TEST_TICKER_HOOK" } },
+    hub: { webhook: { secret: "CAUDRA_TEST_TICKER_HOOK", scheme: "github" } },
+  },
+};
+
+export async function count(_input: {}, ctx: AppContext) {
+  return (await ctx.state.get<number>("count")) ?? 0;
+}
+
+export async function on_hourly(_event: ScheduleEvent, ctx: AppContext) {
+  await ctx.state.put("count", ((await ctx.state.get<number>("count")) ?? 0) + 1);
+}
+
+export async function on_pushed(event: WebhookEvent, ctx: AppContext) {
+  await ctx.state.put("pushed", event.body);
+}
+
+export async function on_hub(event: WebhookEvent, ctx: AppContext) {
+  await ctx.state.put("hub", event.body);
+}
+"#;
+
+    const OPENER_SOURCE: &str = r#"export const meta = {
+  name: "opener",
+  description: "Opens a session every hour.",
+  tools: {
+    noop: { description: "Does nothing.", input: { type: "object" }, read_only: true },
+  },
+  triggers: { hourly: { schedule: { cron: "0 * * * *", tz: "UTC" } } },
+  uses: { sessions: { cwd: ["ROOT"] } },
+};
+
+export async function noop(_input: {}, _ctx: AppContext) {}
+
+export async function on_hourly(_event: ScheduleEvent, ctx: AppContext) {
+  await ctx.sessions.commission("Say hello.", { cwd: "ROOT" });
+}
+"#;
+
+    fn bundle(source: &str) -> Bundle {
+        Bundle::new(vec![(APP_FILE.to_owned(), source.as_bytes().to_vec())]).unwrap()
+    }
+
+    /// How the fake host takes a session's prompt.
+    #[derive(Clone, Copy, Default)]
+    enum Turn {
+        /// The turn runs on and never ends.
+        #[default]
+        Runs,
+        Ends,
+        /// The turn waits on an answer to a permission request.
+        Asks,
+        /// The connection is lost while the turn runs.
+        HangsUp,
+    }
+
+    /// What the fake host does besides answering each request.
+    #[derive(Clone, Copy, Default)]
+    struct Script {
+        /// The method it never answers.
+        silent: Option<&'static str>,
+        /// The method it refuses.
+        refused: Option<&'static str>,
+        turn: Turn,
+    }
+
+    /// What the fake host heard: the controller of each connection, then each request.
+    enum Heard {
+        Connected(String),
+        Request(Value),
+    }
+
+    struct Fake {
+        commissioner: Commissioner,
+        hearing: Receiver<Heard>,
+        status: StatusFeed,
+        session: SessionId,
+    }
+
+    /// A commissioner whose host follows `script`, and refuses a session on [`UNKNOWN_MODEL`]
+    /// as the real host refuses it.
+    fn fake(runtime: &Runtime, script: Script) -> Fake {
+        let session = SessionId::generate();
+        let status = StatusFeed::default();
+        let (heard, hearing) = mpsc::channel();
+        let opened = session.to_string();
+        let commissioner = Commissioner::new(
+            move |mut input, mut output, controller| {
+                let heard: Sender<Heard> = heard.clone();
+                let opened = opened.clone();
+                heard.send(Heard::Connected(controller)).ok();
+                thread::spawn(move || {
+                    future::block_on(async {
+                        let mut line = String::new();
+                        while input.read_line(&mut line).await.is_ok_and(|read| read > 0) {
+                            let request: Value = serde_json::from_str(&line).unwrap();
+                            line.clear();
+                            heard.send(Heard::Request(request.clone())).ok();
+                            let id = &request["id"];
+                            let method = request["method"].as_str().unwrap_or_default();
+                            let refused = script.refused == Some(method)
+                                || (method == SESSION_NEW
+                                    && request["params"]["_meta"]["caudra"]["model"]
+                                        == UNKNOWN_MODEL);
+                            let answer = if script.silent == Some(method) {
+                                continue;
+                            } else if refused {
+                                json!({ "jsonrpc": "2.0", "id": id, "error": {
+                                    "code": INVALID_PARAMS_CODE,
+                                    "message": INVALID_PARAMS,
+                                    "data": REFUSAL,
+                                } })
+                            } else if method == SESSION_NEW {
+                                json!({ "jsonrpc": "2.0", "id": id, "result": { "sessionId": opened } })
+                            } else if method == SESSION_PROMPT {
+                                match script.turn {
+                                    Turn::Runs => continue,
+                                    Turn::Ends => json!({
+                                        "jsonrpc": "2.0", "id": id, "result": { "stopReason": "end_turn" },
+                                    }),
+                                    Turn::Asks => json!({
+                                        "jsonrpc": "2.0",
+                                        "id": ASK_ID,
+                                        "method": PERMISSION_REQUEST,
+                                        "params": { "sessionId": opened },
+                                    }),
+                                    Turn::HangsUp => return,
+                                }
+                            } else {
+                                json!({ "jsonrpc": "2.0", "id": id, "result": {} })
+                            };
+                            if output
+                                .write_all(format!("{answer}\n").as_bytes())
+                                .await
+                                .is_err()
+                            {
+                                return;
+                            }
+                        }
+                    });
+                });
+                true
+            },
+            runtime.handle().clone(),
+            status.clone(),
+        );
+        Fake {
+            commissioner,
+            hearing,
+            status,
+            session,
+        }
+    }
+
+    fn request(cwd: &Path, root: &Path, model: Option<&str>) -> CommissionRequest {
+        CommissionRequest {
+            prompt: PROMPT.to_owned(),
+            cwd: cwd.to_string_lossy().into_owned(),
+            model: model.map(str::to_owned),
+            roots: vec![root.to_string_lossy().into_owned()],
+            timeout: TIME_LEFT,
+        }
+    }
+
+    /// A root with a working directory in it.
+    fn rooted() -> (TempDir, PathBuf) {
+        let root = TempDir::new().unwrap();
+        let cwd = root.path().join(WORK_DIR);
+        fs::create_dir(&cwd).unwrap();
+        (root, cwd)
+    }
+
+    fn commission(fake: &Fake, request: CommissionRequest) -> Result<String, CommissionFailure> {
+        fake.commissioner
+            .commission(APP, HOURLY, request, &CancelToken::none())
+    }
+
+    /// The next `count` requests the host heard, or a failed test once it hears no more.
+    fn requests(hearing: &Receiver<Heard>, count: usize) -> Vec<Value> {
+        let mut requests = Vec::with_capacity(count);
+        while requests.len() < count {
+            match hearing.recv_timeout(HEARING_TIMEOUT) {
+                Ok(Heard::Request(request)) => requests.push(request),
+                Ok(Heard::Connected(_)) => {}
+                Err(error) => panic!("{UNHEARD}: {error}"),
+            }
+        }
+        requests
+    }
+
+    fn methods(requests: &[Value]) -> Vec<&str> {
+        requests
+            .iter()
+            .map(|request| request["method"].as_str().unwrap())
+            .collect()
+    }
+
+    /// Waits until `count` commissioned sessions work.
+    fn settle_working(runtime: &Runtime, commissioner: &Commissioner, count: usize) {
+        let mut working = commissioner.working.subscribe();
+        runtime
+            .block_on(async {
+                time::timeout(HEARING_TIMEOUT, working.wait_for(|&now| now == count)).await
+            })
+            .expect(UNSETTLED)
+            .unwrap();
+    }
+
+    #[test]
+    fn a_commission_opens_a_titled_session_in_ask_mode_and_prompts_it_as_the_user() {
+        let runtime = Runtime::new().unwrap();
+        let (root, cwd) = rooted();
+        let roundabout = cwd.join(PARENT_DIR).join(WORK_DIR);
+        let fake = fake(&runtime, Script::default());
+
+        let session = commission(&fake, request(&roundabout, root.path(), Some(MODEL))).unwrap();
+
+        assert_eq!(session, fake.session.to_string());
+        let Ok(Heard::Connected(controller)) = fake.hearing.recv_timeout(HEARING_TIMEOUT) else {
+            panic!("the host must be connected first");
+        };
+        assert_eq!(controller, format!("app:{APP}"));
+        let requests = requests(&fake.hearing, 5);
+        assert_eq!(
+            methods(&requests),
+            [
+                INITIALIZE,
+                SESSION_NEW,
+                SET_CONFIG_OPTION,
+                SESSION_RENAME,
+                SESSION_PROMPT
+            ]
+        );
+        let [_, new, mode, rename, prompt] = &requests[..] else {
+            unreachable!();
+        };
+        assert_eq!(new["params"]["cwd"], json!(fs::canonicalize(&cwd).unwrap()));
+        assert_eq!(new["params"]["_meta"]["caudra"]["model"], MODEL);
+        assert_eq!(mode["params"]["configId"], PERMISSIONS_OPTION);
+        assert_eq!(mode["params"]["value"], ASK_MODE);
+        assert_eq!(rename["params"]["title"], format!("{APP} · {HOURLY}"));
+        assert_eq!(
+            prompt["params"]["prompt"],
+            json!([{ "type": "text", "text": PROMPT }])
+        );
+        for request in [mode, rename, prompt] {
+            assert_eq!(request["params"]["sessionId"], session);
+        }
+    }
+
+    /// Where a commission asks a session to open, beside its root.
+    enum Place {
+        Missing,
+        OutsideTheRoot,
+        /// A directory whose name starts with the root's.
+        BesideTheRoot,
+        /// A link in the root to a directory outside it.
+        LinkedOutOfTheRoot,
+    }
+
+    #[test_case(Place::Missing, FailureKind::NotFound, NO_CWD ; "missing")]
+    #[test_case(Place::OutsideTheRoot, FailureKind::Refused, OUTSIDE_ROOTS ; "outside_the_root")]
+    #[test_case(Place::BesideTheRoot, FailureKind::Refused, OUTSIDE_ROOTS ; "beside_the_root")]
+    #[test_case(Place::LinkedOutOfTheRoot, FailureKind::Refused, OUTSIDE_ROOTS ; "linked_out_of_the_root")]
+    fn a_cwd_outside_every_root_is_refused_before_the_host_is_asked(
+        place: Place,
+        kind: FailureKind,
+        reason: &str,
+    ) {
+        let runtime = Runtime::new().unwrap();
+        let (root, _) = rooted();
+        let outside = TempDir::new().unwrap();
+        let beside = PathBuf::from(format!("{}{SIBLING_SUFFIX}", root.path().display()));
+        let cwd = match place {
+            Place::Missing => root.path().join(MISSING_DIR),
+            Place::OutsideTheRoot => outside.path().to_owned(),
+            Place::BesideTheRoot => {
+                fs::create_dir(&beside).unwrap();
+                beside.clone()
+            }
+            Place::LinkedOutOfTheRoot => {
+                let link = root.path().join(MISSING_DIR);
+                link_dir(outside.path(), &link).unwrap();
+                link
+            }
+        };
+        let fake = fake(&runtime, Script::default());
+
+        let refused = commission(&fake, request(&cwd, root.path(), None)).unwrap_err();
+
+        fs::remove_dir_all(&beside).ok();
+        assert_eq!(refused.failure.kind, kind);
+        assert!(
+            refused.failure.message.starts_with(reason),
+            "{}",
+            refused.failure.message
+        );
+        assert_eq!(refused.session, None);
+        drop(fake.commissioner);
+        assert!(
+            fake.hearing.recv().is_err(),
+            "nothing may connect to the host"
+        );
+    }
+
+    #[test]
+    fn an_unknown_model_is_refused_with_the_hosts_reason() {
+        let runtime = Runtime::new().unwrap();
+        let (root, cwd) = rooted();
+        let fake = fake(&runtime, Script::default());
+
+        let refused =
+            commission(&fake, request(&cwd, root.path(), Some(UNKNOWN_MODEL))).unwrap_err();
+
+        assert_eq!(refused.failure.kind, FailureKind::InvalidArgument);
+        assert!(
+            refused.failure.message.starts_with(NOT_OPENED),
+            "{}",
+            refused.failure.message
+        );
+        assert!(
+            refused.failure.message.contains(REFUSAL),
+            "{}",
+            refused.failure.message
+        );
+        assert_eq!(refused.session, None);
+    }
+
+    #[test_case(Script { refused: Some(SET_CONFIG_OPTION), ..Script::default() }, TIME_LEFT, FailureKind::Refused, NOT_PROMPTED, 4 ; "ask_mode_refused")]
+    #[test_case(Script { refused: Some(SESSION_RENAME), ..Script::default() }, TIME_LEFT, FailureKind::Refused, NOT_PROMPTED, 5 ; "rename_refused")]
+    #[test_case(Script { silent: Some(SET_CONFIG_OPTION), ..Script::default() }, BRIEF, FailureKind::Unavailable, OPEN_TIMED_OUT, 4 ; "ask_mode_unanswered")]
+    fn a_session_that_opened_and_never_took_its_prompt_is_deleted(
+        script: Script,
+        time_left: Duration,
+        kind: FailureKind,
+        reason: &str,
+        heard: usize,
+    ) {
+        let runtime = Runtime::new().unwrap();
+        let (root, cwd) = rooted();
+        let fake = fake(&runtime, script);
+
+        let failed = commission(
+            &fake,
+            CommissionRequest {
+                timeout: time_left,
+                ..request(&cwd, root.path(), None)
+            },
+        )
+        .unwrap_err();
+
+        assert_eq!(failed.failure.kind, kind);
+        assert!(
+            failed.failure.message.starts_with(reason),
+            "{}",
+            failed.failure.message
+        );
+        assert_eq!(failed.session, None, "the session was deleted");
+        let requests = requests(&fake.hearing, heard);
+        let deleted = requests.last().unwrap();
+        assert_eq!(deleted["method"], SESSION_DELETE);
+        assert_eq!(deleted["params"]["sessionId"], fake.session.to_string());
+        assert!(!methods(&requests).contains(&SESSION_PROMPT));
+    }
+
+    /// How a commission is given up on.
+    enum GiveUp {
+        ServerStops,
+        TimeRunsOut,
+    }
+
+    #[test_case(INITIALIZE, GiveUp::ServerStops, FailureKind::Unavailable, STOPPED ; "stopped_before_opening")]
+    #[test_case(SESSION_NEW, GiveUp::ServerStops, FailureKind::UnknownOutcome, UNKNOWN_OPENING ; "stopped_while_opening")]
+    #[test_case(SESSION_NEW, GiveUp::TimeRunsOut, FailureKind::UnknownOutcome, UNKNOWN_OPENING ; "out_of_time_while_opening")]
+    fn a_commission_given_up_on_fails_as_far_as_it_got(
+        unanswered: &'static str,
+        give_up: GiveUp,
+        kind: FailureKind,
+        reason: &str,
+    ) {
+        let runtime = Runtime::new().unwrap();
+        let (root, cwd) = rooted();
+        let fake = fake(
+            &runtime,
+            Script {
+                silent: Some(unanswered),
+                ..Script::default()
+            },
+        );
+        let (stop, cancel) = CancelToken::new();
+        let timeout = match give_up {
+            GiveUp::ServerStops => TIME_LEFT,
+            GiveUp::TimeRunsOut => BRIEF,
+        };
+        let (finished, finishing) = mpsc::channel();
+
+        let failed = thread::scope(|scope| {
+            scope.spawn(|| {
+                let commissioned = fake.commissioner.commission(
+                    APP,
+                    HOURLY,
+                    CommissionRequest {
+                        timeout,
+                        ..request(&cwd, root.path(), None)
+                    },
+                    &cancel,
+                );
+                finished.send(commissioned).unwrap();
+            });
+            let heard = requests(&fake.hearing, 1 + usize::from(unanswered == SESSION_NEW));
+            assert_eq!(heard.last().unwrap()["method"], unanswered);
+            if let GiveUp::ServerStops = give_up {
+                stop.cancel();
+            }
+            finishing.recv_timeout(HEARING_TIMEOUT).expect(UNFINISHED)
+        })
+        .unwrap_err();
+
+        assert_eq!(failed.failure.kind, kind);
+        assert_eq!(failed.failure.message, reason);
+        assert_eq!(failed.session, None);
+    }
+
+    #[test]
+    fn past_the_working_limit_a_commission_is_refused() {
+        let runtime = Runtime::new().unwrap();
+        let (root, cwd) = rooted();
+        let fake = fake(&runtime, Script::default());
+        for _ in 0..MAX_WORKING_COMMISSIONS {
+            commission(&fake, request(&cwd, root.path(), None)).unwrap();
+        }
+
+        let refused = commission(&fake, request(&cwd, root.path(), None)).unwrap_err();
+
+        assert_eq!(refused.failure.kind, FailureKind::Unavailable);
+        assert!(
+            refused.failure.message.starts_with(COMMISSIONS_BUSY),
+            "{}",
+            refused.failure.message
+        );
+    }
+
+    #[test]
+    fn a_working_slot_frees_once_its_holder_lets_go() {
+        let working = Default::default();
+        let mut held: Vec<Working> = (0..MAX_WORKING_COMMISSIONS)
+            .map(|_| Working::take(&working).unwrap())
+            .collect();
+        assert!(Working::take(&working).is_none());
+
+        held.pop();
+
+        assert!(Working::take(&working).is_some());
+    }
+
+    #[test_case(Turn::Ends ; "turn_ends")]
+    #[test_case(Turn::Asks ; "turn_waits_on_an_answer")]
+    fn a_commissioned_session_stops_counting_once_its_first_turn_stops_working(turn: Turn) {
+        let runtime = Runtime::new().unwrap();
+        let (root, cwd) = rooted();
+        let fake = fake(
+            &runtime,
+            Script {
+                turn,
+                ..Script::default()
+            },
+        );
+
+        commission(&fake, request(&cwd, root.path(), None)).unwrap();
+
+        settle_working(&runtime, &fake.commissioner, 0);
+    }
+
+    #[test]
+    fn a_session_whose_connection_was_lost_counts_until_its_turn_stops_working() {
+        let runtime = Runtime::new().unwrap();
+        let (root, cwd) = rooted();
+        let fake = fake(
+            &runtime,
+            Script {
+                turn: Turn::HangsUp,
+                ..Script::default()
+            },
+        );
+        let working = |state| Activity::new(state, Vec::new(), Vec::new());
+        fake.status
+            .hosted(fake.session, working(PaneState::Working));
+
+        commission(&fake, request(&cwd, root.path(), None)).unwrap();
+
+        runtime
+            .block_on(async {
+                time::timeout(HEARING_TIMEOUT, async {
+                    while fake.status.session_watchers() == 0 {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+            })
+            .expect(UNWATCHED);
+        assert_eq!(*fake.commissioner.working.borrow(), 1);
+        fake.status.hosted(fake.session, working(PaneState::Idle));
+        settle_working(&runtime, &fake.commissioner, 0);
+    }
+
+    fn trigger_runs(apps: &Apps, app: &str) -> Vec<RunRecord> {
+        apps.runs(app, None, PAGE)
+            .unwrap()
+            .into_iter()
+            .filter(|run| run.principal == Principal::Trigger)
+            .collect()
+    }
+
+    #[test_case(None, RunStatus::Completed, None ; "allowed")]
+    #[test_case(Some(DENY_TICKER), RunStatus::Refused, None ; "denied")]
+    #[test_case(Some(ASK_TICKER), RunStatus::Refused, Some(TRIGGER_ASKED) ; "asked")]
+    fn a_due_schedule_runs_as_its_trigger_unless_a_rule_refuses_it(
+        rules: Option<&str>,
+        expected: RunStatus,
+        reason: Option<&str>,
+    ) {
+        if env::var_os(OWN_CONFIG_ENV).is_none() {
+            return in_own_config(thread::current().name().unwrap(), &[]);
+        }
+        if let Some(rules) = rules {
+            fs::write(global_config_dir().unwrap().join(PERMISSIONS_FILE), rules).unwrap();
+        }
+        let runtime = Runtime::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let state_dir = StateDir::from_path(state.path().to_path_buf());
+        let apps = shared(&state_dir).unwrap();
+        apps.publish(&bundle(SOURCE), None, &[]).unwrap();
+        let triggers = Triggers::new(
+            state_dir,
+            Commissioner::new(
+                |_, _, _| false,
+                runtime.handle().clone(),
+                StatusFeed::default(),
+            ),
+        );
+
+        let pass = triggers.pass(now_ms() + 2 * HOUR_MS, &CancelToken::none());
+
+        assert!(pass.next.is_some());
+        assert!(!pass.full);
+        let runs = trigger_runs(&apps, APP);
+        let statuses: Vec<RunStatus> = runs.iter().map(|run| run.status).collect();
+        assert_eq!(statuses, [expected], "{RUN_AS_TRIGGER}");
+        if let Some(reason) = reason {
+            let outcome = runs[0].outcome.as_deref().unwrap_or_default();
+            assert!(outcome.contains(reason), "{outcome}");
+        }
+        println!("{OWN_CONFIG_DONE}");
+    }
+
+    #[test]
+    fn stopping_the_server_gives_up_the_session_a_running_handler_waits_on() {
+        let runtime = Runtime::new().unwrap();
+        let (root, _) = rooted();
+        let root_path = root.path().to_string_lossy();
+        let state = TempDir::new().unwrap();
+        let state_dir = StateDir::from_path(state.path().to_path_buf());
+        let apps = shared(&state_dir).unwrap();
+        apps.publish(
+            &bundle(&OPENER_SOURCE.replace(ROOT_MARK, &root_path)),
+            None,
+            &[],
+        )
+        .unwrap();
+        let fake = fake(
+            &runtime,
+            Script {
+                silent: Some(INITIALIZE),
+                ..Script::default()
+            },
+        );
+        let triggers = Triggers::new(state_dir, fake.commissioner);
+        let (stop, cancel) = CancelToken::new();
+        let (passed, passing) = mpsc::channel();
+
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                passed
+                    .send(triggers.pass(now_ms() + 2 * HOUR_MS, &cancel))
+                    .unwrap();
+            });
+            let heard = requests(&fake.hearing, 1);
+            assert_eq!(heard[0]["method"], INITIALIZE);
+            stop.cancel();
+            passing.recv_timeout(HEARING_TIMEOUT).expect(UNPASSED);
+        });
+
+        let statuses: Vec<RunStatus> = trigger_runs(&apps, OPENER)
+            .iter()
+            .map(|run| run.status)
+            .collect();
+        assert_eq!(statuses, [RunStatus::Failed]);
+    }
+
+    fn triggers_without_apps(runtime: &Runtime) -> (TempDir, Triggers) {
+        let state = TempDir::new().unwrap();
+        let triggers = Triggers::new(
+            StateDir::from_path(state.path().to_path_buf()),
+            Commissioner::new(
+                |_, _, _| false,
+                runtime.handle().clone(),
+                StatusFeed::default(),
+            ),
+        );
+        (state, triggers)
+    }
+
+    fn signed_headers() -> Vec<(String, String)> {
+        vec![(HUB_SIGNATURE_HEADER.to_owned(), SOME_SIGNATURE.to_owned())]
+    }
+
+    #[test]
+    fn a_delivery_finding_no_slot_free_is_asked_to_come_back() {
+        let runtime = Runtime::new().unwrap();
+        let (_state, triggers) = triggers_without_apps(&runtime);
+        let now = Instant::now();
+        let mut held: Vec<_> = (0..MAX_DELIVERIES)
+            .map(|_| {
+                triggers
+                    .admit(ROUTE, PUSHED, &signed_headers(), now)
+                    .unwrap()
+            })
+            .collect();
+
+        let refused = triggers
+            .admit(ROUTE, PUSHED, &signed_headers(), now)
+            .unwrap_err()
+            .into_response();
+
+        assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(refused.headers().contains_key(RETRY_AFTER));
+        let body = runtime
+            .block_on(axum::body::to_bytes(refused.into_body(), usize::MAX))
+            .unwrap();
+        assert_eq!(body, HOOKS_BUSY.as_bytes());
+        held.pop();
+        assert!(
+            triggers
+                .admit(ROUTE, PUSHED, &signed_headers(), now)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn a_route_past_its_rate_is_asked_to_come_back_until_its_window_passes() {
+        let runtime = Runtime::new().unwrap();
+        let (_state, triggers) = triggers_without_apps(&runtime);
+        let now = Instant::now();
+        for _ in 0..ROUTE_DELIVERIES {
+            drop(
+                triggers
+                    .admit(ROUTE, PUSHED, &signed_headers(), now)
+                    .unwrap(),
+            );
+        }
+
+        let refused = triggers
+            .admit(ROUTE, PUSHED, &signed_headers(), now)
+            .unwrap_err()
+            .into_response();
+
+        assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(refused.headers().contains_key(RETRY_AFTER));
+        let body = runtime
+            .block_on(axum::body::to_bytes(refused.into_body(), usize::MAX))
+            .unwrap();
+        assert_eq!(body, ROUTE_LIMITED.as_bytes());
+        assert!(
+            triggers
+                .admit(OTHER_ROUTE, PUSHED, &signed_headers(), now)
+                .is_ok()
+        );
+        assert!(
+            triggers
+                .admit(ROUTE, PUSHED, &signed_headers(), now + ROUTE_WINDOW)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn an_unsigned_delivery_is_an_unknown_hook_before_it_counts() {
+        let runtime = Runtime::new().unwrap();
+        let (_state, triggers) = triggers_without_apps(&runtime);
+        let now = Instant::now();
+
+        for _ in 0..=ROUTE_DELIVERIES {
+            let refused = triggers.admit(ROUTE, PUSHED, &[], now).unwrap_err();
+            assert_eq!(refused, Unadmitted::Unsigned);
+            let refused = refused.into_response();
+            assert_eq!(refused.status(), StatusCode::NOT_FOUND);
+        }
+
+        assert!(
+            triggers
+                .admit(ROUTE, PUSHED, &signed_headers(), now)
+                .is_ok()
+        );
+    }
+
+    /// A server with apps on and the ticker published.
+    fn hooked() -> TestServer {
+        let server = TestServer::start_with_access(Access {
+            apps: true,
+            ..Access::default()
+        });
+        shared(&server.state_dir)
+            .unwrap()
+            .publish(&bundle(SOURCE), None, &[])
+            .unwrap();
+        server
+    }
+
+    /// How a test signs a delivery.
+    #[derive(Clone, Copy)]
+    enum Signing {
+        Unsigned,
+        /// With the `caudra` scheme, now, for the path it goes to.
+        Caudra(&'static str),
+        /// With the `caudra` scheme, past the replay window.
+        Stale,
+        /// With the `caudra` scheme, for another hook's path.
+        ForAnotherHook,
+        /// With the `github` scheme.
+        Hub(&'static str),
+    }
+
+    fn deliver(server: &TestServer, path: &str, signing: Signing) -> (StatusCode, String) {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        let stale = now - Duration::from_millis(REPLAY_WINDOW_MS) - PAST_THE_REPLAY_WINDOW;
+        let (now_seconds, stale_seconds) = (now.as_secs(), stale.as_secs());
+        let caudra = |secret: &str, seconds: u64, signed_path: &str| {
+            let timestamp = seconds.to_string();
+            let signature = caudra_signature(
+                secret.as_bytes(),
+                &timestamp,
+                Method::POST.as_str(),
+                signed_path,
+                BODY.as_bytes(),
+            )
+            .unwrap();
+            vec![(TIMESTAMP_HEADER, timestamp), (SIGNATURE_HEADER, signature)]
+        };
+        let headers = match signing {
+            Signing::Unsigned => Vec::new(),
+            Signing::Caudra(secret) => caudra(secret, now_seconds, path),
+            Signing::Stale => caudra(SECRET_VALUE, stale_seconds, path),
+            Signing::ForAnotherHook => caudra(SECRET_VALUE, now_seconds, SIGNED_PATH),
+            Signing::Hub(secret) => vec![(
+                HUB_SIGNATURE_HEADER,
+                hub_signature(secret.as_bytes(), BODY.as_bytes()).unwrap(),
+            )],
+        };
+        let reply = server.send_without_origin(Method::POST, path, |request| {
+            headers
+                .iter()
+                .fold(request.body(BODY), |request, (name, value)| {
+                    request.header(*name, value)
+                })
+        });
+        (reply.status, reply.body)
+    }
+
+    #[test_case(PUSHED, Signing::Caudra(SECRET_VALUE) ; "caudra_scheme")]
+    #[test_case(HUB, Signing::Hub(SECRET_VALUE) ; "github_scheme")]
+    fn a_signed_delivery_is_recorded_once_and_its_replay_is_a_duplicate(
+        trigger: &str,
+        signing: Signing,
+    ) {
+        if env::var_os(OWN_CONFIG_ENV).is_none() {
+            return in_own_config(
+                thread::current().name().unwrap(),
+                &[(SECRET_NAME, SECRET_VALUE)],
+            );
+        }
+        let server = hooked();
+        let path = format!("/apps/hooks/{APP}/{trigger}");
+
+        let (first_status, first) = deliver(&server, &path, signing);
+        let (again_status, again) = deliver(&server, &path, signing);
+
+        assert_eq!(first_status, StatusCode::ACCEPTED, "{first}");
+        assert_eq!(again_status, StatusCode::ACCEPTED, "{again}");
+        let first: Value = serde_json::from_str(&first).unwrap();
+        let again: Value = serde_json::from_str(&again).unwrap();
+        assert_eq!(again["occurrence"], first["occurrence"]);
+        assert_eq!(first.get("duplicate"), None);
+        assert_eq!(again["duplicate"], true);
+        println!("{OWN_CONFIG_DONE}");
+    }
+
+    #[test_case("/apps/hooks/nobody/pushed", Signing::Caudra(SECRET_VALUE) ; "unknown_app")]
+    #[test_case("/apps/hooks/ticker/nothing", Signing::Caudra(SECRET_VALUE) ; "unknown_trigger")]
+    #[test_case("/apps/hooks/ticker/hourly", Signing::Caudra(SECRET_VALUE) ; "schedule")]
+    #[test_case("/apps/hooks/ticker/pushed", Signing::Unsigned ; "unsigned")]
+    #[test_case("/apps/hooks/ticker/pushed", Signing::Caudra(OTHER_SECRET) ; "wrong_secret")]
+    #[test_case("/apps/hooks/ticker/pushed", Signing::Stale ; "stale_timestamp")]
+    #[test_case("/apps/hooks/ticker/pushed", Signing::ForAnotherHook ; "signed_for_another_hook")]
+    #[test_case("/apps/hooks/ticker/pushed", Signing::Hub(SECRET_VALUE) ; "github_signature_on_a_caudra_hook")]
+    #[test_case("/apps/hooks/ticker/hub", Signing::Caudra(SECRET_VALUE) ; "caudra_signature_on_a_github_hook")]
+    #[test_case(UNDECODABLE_PATH, Signing::Caudra(SECRET_VALUE) ; "undecodable_path")]
+    fn every_delivery_turned_away_gets_the_same_404(path: &str, signing: Signing) {
+        if env::var_os(OWN_CONFIG_ENV).is_none() {
+            return in_own_config(
+                thread::current().name().unwrap(),
+                &[(SECRET_NAME, SECRET_VALUE)],
+            );
+        }
+        let server = hooked();
+
+        let (status, body) = deliver(&server, path, signing);
+
+        assert_eq!((status, body.as_str()), (StatusCode::NOT_FOUND, NO_HOOK));
+        println!("{OWN_CONFIG_DONE}");
+    }
+
+    #[test]
+    fn the_apps_list_names_each_trigger_and_when_a_schedule_fires_next() {
+        let server = hooked();
+        let token = server.device_token();
+
+        let reply = server.send(Method::GET, "/api/apps", |request| {
+            request.bearer_auth(token)
+        });
+
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+        let listed: Value = serde_json::from_str(&reply.body).unwrap();
+        let triggers = listed["apps"][0]["triggers"].as_array().unwrap();
+        let named = |name: &str| {
+            triggers
+                .iter()
+                .find(|trigger| trigger["name"] == name)
+                .unwrap()
+                .clone()
+        };
+        let (hourly, pushed) = (named(HOURLY), named(PUSHED));
+        assert_eq!(hourly["kind"], SCHEDULE_KIND);
+        assert!(hourly["next"].as_u64().unwrap() > now_ms());
+        assert_eq!(pushed, json!({ "name": PUSHED, "kind": WEBHOOK_KIND }));
+    }
+}

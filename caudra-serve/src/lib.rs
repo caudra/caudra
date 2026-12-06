@@ -5,6 +5,7 @@ mod access;
 mod acp_socket;
 mod addresses;
 pub mod agents;
+mod app_triggers;
 mod apps;
 #[cfg(feature = "web-ui")]
 mod assets;
@@ -124,7 +125,8 @@ use url::{Host, Url};
 #[cfg(windows)]
 use windows_sys::Win32::Networking::WinSock::{SO_EXCLUSIVEADDRUSE, SOL_SOCKET, setsockopt};
 
-use acp_socket::{SocketLimits, Sockets};
+use acp_socket::{SOCKET_LIMITS, SocketLimits, Sockets};
+use app_triggers::{Commissioner, Triggers};
 use apps::AppFrames;
 #[cfg(feature = "web-ui")]
 use assets::{print_assets, web_ui_build};
@@ -859,7 +861,7 @@ impl Server {
                 .map(|links| Arc::clone(links.hub_credentials())),
         }));
         if let Ok(links) = &links {
-            let sessions = HostedSessions::new(Arc::clone(&acp), status, state_dir.clone());
+            let sessions = HostedSessions::new(Arc::clone(&acp), status.clone(), state_dir.clone());
             links.host_natively(Arc::clone(&own_node), Arc::new(sessions));
             links.wake_agents(Arc::clone(&own_node), runtime.handle().clone());
         }
@@ -874,6 +876,25 @@ impl Server {
         if let Some(mail) = &mail {
             runtime.spawn(Arc::clone(mail).sweep_until(stop.clone()));
         }
+        let triggers = apps.as_ref().map(|_| {
+            let host = Arc::clone(&acp);
+            let commissioner = Commissioner::new(
+                move |input, output, controller| {
+                    host.connect(
+                        input,
+                        output,
+                        SOCKET_LIMITS.max_frame_bytes,
+                        Some(controller),
+                    )
+                    .is_some()
+                },
+                runtime.handle().clone(),
+                status,
+            );
+            let triggers = Arc::new(Triggers::new(state_dir.clone(), commissioner));
+            runtime.spawn(Arc::clone(&triggers).run(stop.clone()));
+            triggers
+        });
         let router = routes::router(AppState {
             host: Arc::clone(&acp),
             mail,
@@ -898,6 +919,7 @@ impl Server {
             device_sessions,
             vault_quota,
             apps,
+            triggers,
         });
         connect.serve(router.clone(), stop.clone(), runtime.handle().clone());
         if let Some(instance) = &serving.claim {

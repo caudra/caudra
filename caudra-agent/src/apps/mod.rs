@@ -26,7 +26,7 @@ use caudra_apps::bindings::Available;
 use caudra_apps::connections::through_hub;
 use caudra_apps::{
     AppLimits, Apps, ConnectionAnswer, ConnectionCall, HostFailure, HttpAnswer, InvokeError,
-    OutboundRequest,
+    OutboundRequest, TriggerPolicy,
 };
 use caudra_config::AppsConfig;
 use caudra_config::shell_env::ShellEnvConfig;
@@ -157,6 +157,12 @@ pub fn limits(config: &AppsConfig) -> AppLimits {
         state_bytes: config.state_bytes(),
         ..AppLimits::default()
     }
+}
+
+/// How `[apps]` bounds the runs of triggers, the rest at their defaults.
+pub fn trigger_policy() -> TriggerPolicy {
+    let config = settings().config;
+    TriggerPolicy::new(config.trigger_catch_up, config.trigger_runs_per_hour)
 }
 
 /// The invocation service of `state`, opened once per process and again when `[apps]` changes

@@ -170,6 +170,8 @@ pub(super) fn field_label(path: &str) -> Option<&'static str> {
         "apps.host_calls" => "Most ctx calls per call",
         "apps.state_mb" => "State per app (MiB)",
         "apps.allow_private_network" => "Apps reach private networks",
+        "apps.trigger_catch_up" => "Missed schedule runs to catch up",
+        "apps.trigger_runs_per_hour" => "Trigger runs per hour",
         _ => return None,
     })
 }

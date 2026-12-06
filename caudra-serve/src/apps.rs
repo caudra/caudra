@@ -45,7 +45,7 @@ use caudra_agent::code::apps::web_call_refusal;
 use caudra_agent::code::names::is_reserved;
 use caudra_apps::store::StoreError;
 use caudra_apps::ui::UI_ENTRY_MODULE;
-use caudra_apps::{AppClock, Apps, Caller, InvokeError, ToolSpec};
+use caudra_apps::{AppClock, Apps, Caller, InvokeError, ToolSpec, TriggerView, trigger_views};
 use caudra_config::load_global_permissions;
 use caudra_storage::StateDir;
 use caudra_storage::apps::{AppBinding, Principal as RunPrincipal};
@@ -62,6 +62,7 @@ use tokio_util::sync::CancellationToken;
 use url::Url;
 
 use crate::Ingress;
+use crate::app_triggers::now_ms;
 #[cfg(feature = "web-ui")]
 use crate::assets::web_ui_file;
 use crate::auth::{Principal, random_token, request_host, unauthorized};
@@ -394,6 +395,8 @@ struct AppView {
     revision: String,
     ui: bool,
     tools: Vec<ToolView>,
+    /// Each schedule with when it next fires; webhooks without.
+    triggers: Vec<TriggerView>,
     /// A builtin module holds the name, so chat reaches the app only through `apps.call`.
     shadowed: bool,
 }
@@ -536,6 +539,7 @@ async fn list(
                         description: app.meta.description.clone(),
                         ui: apps.has_ui(&app.revision)?,
                         tools: app.meta.tools.iter().map(ToolView::from).collect(),
+                        triggers: trigger_views(&app.meta, now_ms()),
                         shadowed: is_reserved(&app.meta.name),
                         revision: app.revision.digest,
                     })

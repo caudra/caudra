@@ -29,7 +29,7 @@ Draft, check, test, publish, then call:
 2. `await apps.validate(dir)` parses the header, type-checks `app.ts` against the `ctx` declarations below, and parses every test. It returns `{ ok, meta, diagnostics }`. Each diagnostic names its file, line and column.
 3. `await apps.test(dir)` runs every `tests/*.json` case offline with scripted HTTP and connection answers and a fixed clock. It returns `{ passed, failed, results }`, where each result lists its failures.
 4. `await apps.try(dir, "notes", {})` runs one read-only tool of the draft for real. It asks the user first, and it records nothing. It reads the installed app's state only when the draft has the installed app's name and could be published under it. Otherwise it starts from an empty state. A try never gets secret values or reaches a connection, so a request that needs either throws a `"refused"` error.
-5. `await apps.publish(dir, { expected: revision })` publishes the draft if `revision` is still the active one. Without `expected`, publish expects the revision active when the call is made. Use `null` for an app that was never published. It refuses a draft that does not validate. The prompt shows the name, the previous and new revisions, a diff of `app.ts`, and what the new revision may reach that the old one could not. A new origin, secret, or tool, a tool that may now write or delete, or a new role, service, or write method under `uses.connections` makes the prompt appear even when the user's permission rules allow the call. A rollback to a revision that may reach more asks the same way. Publishing also binds each role to a connection, as section 4 describes.
+5. `await apps.publish(dir, { expected: revision })` publishes the draft if `revision` is still the active one. Without `expected`, publish expects the revision active when the call is made. Use `null` for an app that was never published. It refuses a draft that does not validate. The prompt shows the name, the previous and new revisions, a diff of `app.ts`, and what the new revision may reach that the old one could not. A new origin, secret, or tool, a tool that may now write or delete, a new role, service, or write method under `uses.connections`, a new or changed trigger, or a new or wider `uses.sessions.cwd` directory makes the prompt appear even when the user's permission rules allow the call. A rollback to a revision that may reach more asks the same way. Publishing also binds each role to a connection, as section 4 describes.
 6. Call the tools: `await standup.notes({})`. Read the run log with `await apps.logs("standup")`.
 
 `apps.list()` shows every installed app with its active revision, tools, capabilities, and whether a builtin module or an MCP server shadows its name. `apps.rollback(name, revision)` makes an earlier revision active again, and `apps.call(name, tool, input)` calls a tool by name, which reaches a shadowed app too.
@@ -68,6 +68,8 @@ export const meta = {
 - `uses.http`: origins such as `"https://api.example.com"`, at most 16. HTTPS, or plain HTTP for `localhost`, names under `.localhost`, and loopback or private IP addresses. A request to any other origin fails.
 - `uses.secrets`: names such as `"GITHUB_TOKEN"` (`[A-Z_][A-Z0-9_]*`), at most 16. A tool can send a declared secret in a header but can never read its value.
 - `uses.connections`: roles, at most 16, each a connection to a service the user connected on the Integrations page of the web UI. The key is the role's name, a lowercase identifier the tools use. The value is the service, one of `"github"`, `"gitlab"`, `"gitea"`, `"forgejo"`, `"codeberg"` or `"jira"`, or `{ service, write }`, where `write` lists the methods besides GET and HEAD the role may send, such as `["POST"]`.
+- `triggers` (optional): what runs a handler without a chat, at most 16, under `caudra serve` only. See Triggers in section 4.
+- `uses.sessions` (optional): `{ cwd: ["/home/alice"] }`, the absolute directories a trigger's handler may open agent sessions in with `ctx.sessions.commission`. The publish prompt shows them, and a new or wider directory asks again. `true` is refused.
 - `state_version` (optional, default `0`): see section 6.
 
 `uses.apps` is reserved for a later release and is refused for now.
@@ -82,6 +84,8 @@ interface AppContext {
   http(request: HttpRequest): Promise<HttpResponse>;
   /** The roles in `meta.uses.connections`. */
   connections: Record<string, Connection>;
+  /** Trigger handlers only. */
+  sessions: AppSessions;
   log(...parts: unknown[]): void;
   /** Unix milliseconds. */
   now(): number;
@@ -171,6 +175,34 @@ Every role may send GET and HEAD. Caudra treats them as reads, so a service whos
 A call through a connection that was removed, or that now signs in as another user than the one the role was bound to, throws a `"refused"` error before anything is sent: ask the user to bind the role again with `apps.bind`, or publish again. `apps.bind` binds for the revision its prompt shows and fails once the app was published again since.
 
 A connection call that runs out of time or is cancelled before it was sent throws a catchable `"timeout"`. A method other than GET or HEAD that may already have reached the service ends the call with the error kind `unknown_outcome`, which no `catch` hides, and its effect records `"outcome": "unknown"`. Never retry it blindly: read the service first.
+
+### Triggers
+
+A trigger runs a handler on a schedule or when a service sends a webhook, only while `caudra serve` runs. Declare it under `meta.triggers` and export its handler as `on_<trigger>(event, ctx)`:
+
+```ts
+triggers: {
+  poll: { schedule: { cron: "*/10 * * * *", tz: "Europe/Berlin" } },
+  run_finished: { webhook: { secret: "CI_WATCH_HOOK", scheme: "github" } },
+},
+```
+
+```ts
+interface ScheduleEvent { kind: "schedule"; trigger: string; scheduled_for: number; fired_at: number }
+interface WebhookEvent { kind: "webhook"; trigger: string; headers: Record<string, string>; body: any; received_at: number }
+
+interface AppSessions {
+  commission(prompt: string, options: { cwd: string; model?: string }): Promise<{ session: string }>;
+}
+```
+
+- A schedule takes a five-field cron expression. `tz` is an IANA zone and defaults to the machine's. While the server is stopped, schedules pause. On restart only the latest missed occurrence runs by default, and one skipped entry stands for all the older ones. A schedule never reaches back before its current cron and zone became active.
+- A webhook arrives as `POST /apps/hooks/<app>/<trigger>`, signed with the value of the secret the trigger names, in the trigger's `scheme`. `"github"` takes `X-Hub-Signature-256`, the HMAC-SHA256 of the body, as GitHub, Gitea and Forgejo send it. `"caudra"`, the default, takes `X-Caudra-Timestamp` and `X-Caudra-Signature-256`, the HMAC-SHA256 of `<timestamp>.POST.<path>.<body>`. The same signed delivery sent again runs once. `event.body` is the parsed JSON, else the text. Treat it as untrusted: check every field before it decides a write or a prompt. No signature covers `event.headers`, so never let a header alone decide what the body means.
+- A handler runs with exactly the grants of the published revision. Nobody answers prompts for it, so a write the publish did not grant fails, and a deny or an ask rule of the user's for the app refuses the run. Write handlers to be safe when an occurrence is skipped: an occurrence never runs twice. Stopping the server ends a running handler's run as `failed`, and a crash leaves it `started`. Neither runs again.
+- `ctx.sessions.commission(prompt, { cwd, model })` works in handlers only. It opens an ordinary session in Ask mode, titled `<app> · <trigger>`, with `prompt` as its first user message, and answers `{ session }` without waiting for the work. `cwd` must be an existing absolute directory that resolves, after links, under a `uses.sessions.cwd` directory. A run opens at most 3 sessions, and at most 4 commissioned sessions may be on their first turn at once. The handler never learns how the session ended, so keep in state what the handler needs to avoid asking twice.
+- A commission that fails throws, and the handler may catch it and go on, such as to the next worktree. If the server gave up after asking for the session, the session may exist, and the run stops with an error no `catch` sees. If the handler throws after a commission, the run's state writes do not apply, but the session stays.
+
+To test a handler, write a case with `"trigger": "<name>"` in place of `tool` and `input`. A schedule's event fires at the test clock. A webhook's carries `"event": { "headers": {…}, "body": {…} }` from the case. `commission` answers `test-session-1`, `test-session-2`, and so on, and its effect is `{ "kind": "commission", "cwd", "session" }`, with `"model"` when one was asked for. A case's `"commissions": [{ "error": "unavailable" }, {}]` fails the first commission with that kind and opens the second, and the failed one's effect has `"error"` in place of `"session"`.
 
 ### Limits
 

@@ -900,6 +900,8 @@ Only the permission question set currently supports a user-global file override:
 | `host_calls` | u32 | `1000` | 1 | 100000 | Most `ctx` calls, such as state reads and HTTP requests, in one tool call |
 | `state_mb` | u32 | `16` | 1 | 1024 | State one app may keep, keys and values together, in MiB. A call that would grow it past this fails and writes nothing |
 | `allow_private_network` | bool | `false` | - | - | Let `ctx.http` in apps reach loopback and private network hosts. Without it, apps reach public hosts only |
+| `trigger_catch_up` | u32 | `1` | 1 | 24 | How many of a schedule's occurrences missed while `caudra serve` was stopped run when it starts, the latest ones. The older ones are logged as skipped |
+| `trigger_runs_per_hour` | u32 | `60` | 1 | 3600 | Most runs of one app trigger in a rolling hour. Further schedule occurrences are logged as limited, and further webhook deliveries get HTTP 429 |
 
 [Apps](/docs/apps/) are experimental and need `apps = true` under [`[experimental]`](#experimental-features). The limits apply to each call of an app's tool. Only the global `caudra.toml` may hold this table. Caudra rejects a project `.caudra/caudra.toml` that contains it, even an empty one, so a repository cannot raise these limits or let apps reach a private network.
 

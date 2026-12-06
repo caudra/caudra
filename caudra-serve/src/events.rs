@@ -177,6 +177,8 @@ struct Feed {
     hosted: Mutex<HashMap<SessionId, Hosted>>,
     transitions: Mutex<VecDeque<Transition>>,
     changed: Changes,
+    /// Marked each time a hosted session changes or ends, for every receiver at once.
+    sessions: watch::Sender<()>,
 }
 
 /// Wakes the event streams, the push notifier and the live notifier each on
@@ -241,6 +243,7 @@ impl StatusFeed {
             .map(|hosted| hosted.activity.state);
         self.transition(session, before, now, background);
         self.0.changed.notify_one();
+        self.0.sessions.send_replace(());
     }
 
     fn transition(
@@ -269,7 +272,18 @@ impl StatusFeed {
     pub fn ended(&self, session: SessionId) {
         if self.hosted_sessions().remove(&session).is_some() {
             self.0.changed.notify_one();
+            self.0.sessions.send_replace(());
         }
+    }
+
+    /// Marked changed each time a session the server hosts changes or ends.
+    pub(crate) fn session_changes(&self) -> watch::Receiver<()> {
+        self.0.sessions.subscribe()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn session_watchers(&self) -> usize {
+        self.0.sessions.receiver_count()
     }
 
     /// What `session`, which the server hosts, last told it does.

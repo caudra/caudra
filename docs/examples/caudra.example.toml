@@ -1424,6 +1424,16 @@ version = 11
 # Type: bool.
 # allow_private_network = false
 
+# How many of a schedule's occurrences missed while `caudra serve` was stopped
+# run when it starts, the latest ones. The older ones are logged as skipped.
+# Type: u32, 1 to 24.
+# trigger_catch_up = 1
+
+# Most runs of one app trigger in a rolling hour. Further schedule occurrences
+# are logged as limited, and further webhook deliveries get HTTP 429.
+# Type: u32, 1 to 3600.
+# trigger_runs_per_hour = 60
+
 [autopilot]
 # Limits for autopilot. Only the global caudra.toml may hold this table.
 
