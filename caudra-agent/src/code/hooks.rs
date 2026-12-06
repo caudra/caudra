@@ -766,6 +766,8 @@ mod tests {
 
     const HOOK_NAME: &str = "reviewed";
     const ARM_SCOPE: &str = "hook:reviewed";
+    const ANY_HOOK: &str = "hook:*";
+    const ANY_SCOPE: &str = "*";
     const CALL_ID: &str = "code-1";
     const PLAN_FILE: &str = "/tmp/caudra-plan.md";
     const PROMPT_TEXT: &str = "Run the tests.";
@@ -801,19 +803,19 @@ mod tests {
     }
 
     impl Armer {
-        /// A gateway for `fixture`'s session in `agent` and `mode`, with `rule` on arming
-        /// [`HOOK_NAME`].
+        /// A gateway for `fixture`'s session in `agent` and `mode`, with `rule` on the `code`
+        /// tool.
         fn new(
             fixture: &HookFixture,
             agent: AgentMode,
             mode: PermissionMode,
-            rule: Option<Effect>,
+            rule: Option<(Effect, &str)>,
         ) -> Self {
             let config = PermissionsConfig {
                 rules: rule
-                    .map(|effect| PermissionRule {
+                    .map(|(effect, scope)| PermissionRule {
                         tool: arm_tool(),
-                        scope: Some(ARM_SCOPE.into()),
+                        scope: Some(scope.into()),
                         effect,
                     })
                     .into_iter()
@@ -911,15 +913,18 @@ mod tests {
 
     #[test_case(PermissionMode::Ask, AgentMode::Build, None, Settled::Prompted(true); "default_mode_prompts_and_arms_once_allowed")]
     #[test_case(PermissionMode::Ask, AgentMode::Build, None, Settled::Prompted(false); "default_mode_prompts_and_a_denial_refuses")]
-    #[test_case(PermissionMode::Ask, AgentMode::Build, Some(Effect::Allow), Settled::Silently; "an_allow_rule_arms_without_a_prompt")]
+    #[test_case(PermissionMode::Ask, AgentMode::Build, Some((Effect::Allow, ARM_SCOPE)), Settled::Silently; "an_allow_rule_arms_without_a_prompt")]
+    #[test_case(PermissionMode::Ask, AgentMode::Build, Some((Effect::Allow, ANY_HOOK)), Settled::Silently; "an_allow_rule_for_every_hook_arms_without_a_prompt")]
+    #[test_case(PermissionMode::Ask, AgentMode::Build, Some((Effect::Allow, ANY_SCOPE)), Settled::Prompted(true); "an_allow_rule_for_every_code_call_prompts")]
+    #[test_case(PermissionMode::Ask, AgentMode::Build, Some((Effect::Deny, ANY_SCOPE)), Settled::Refused; "a_deny_rule_for_every_code_call_refuses")]
     #[test_case(PermissionMode::Yolo, AgentMode::Build, None, Settled::Silently; "yolo_arms_without_a_prompt")]
-    #[test_case(PermissionMode::Yolo, AgentMode::Build, Some(Effect::Deny), Settled::Refused; "a_deny_rule_refuses_even_in_yolo")]
+    #[test_case(PermissionMode::Yolo, AgentMode::Build, Some((Effect::Deny, ARM_SCOPE)), Settled::Refused; "a_deny_rule_refuses_even_in_yolo")]
     #[test_case(PermissionMode::Yolo, plan(), None, Settled::Refused; "plan_mode_refuses")]
     #[test_case(PermissionMode::Yolo, AgentMode::ReadOnly, None, Settled::Refused; "a_read_only_policy_refuses")]
     fn arming_obeys_permissions(
         mode: PermissionMode,
         agent: AgentMode,
-        rule: Option<Effect>,
+        rule: Option<(Effect, &str)>,
         settled: Settled,
     ) {
         smol::block_on(async {

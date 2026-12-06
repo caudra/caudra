@@ -11,13 +11,14 @@ use super::{
     normalize_configured_selector,
 };
 use crate::hooks::authorization::{
-    ArmStanding, HookRules, arm_identity, arm_intent, arm_tool, registrations_of,
+    ArmStanding, HookRules, arm_identity, arm_intent, arm_tool, is_arming, registrations_of,
 };
 use crate::tools::native;
 use caudra_config::{
     DefaultEffect, Effect, FILE_WRITE_TOOLS, PermissionReviewCandidate, PermissionRule,
     PermissionsConfig, ToolKey,
 };
+use caudra_hooks::spec::ARM_SCOPE_PREFIX;
 use caudra_storage::StateDir;
 use caudra_storage::permission_config_trust::{
     is_project_trusted as is_permission_config_trusted,
@@ -687,6 +688,24 @@ pub(super) fn configured_selector(
     }
 }
 
+/// Whether every resource `rule` names is a hook, such as `hook:*`, `hook:<name>`, or the one
+/// registration a remembered approval keeps by digest. Only such an allow arms a hook without
+/// asking: one that allows every `code` call was written for other calls.
+fn names_hooks(rule: &StructuredPermissionRule) -> bool {
+    !rule.resources.is_empty()
+        && rule
+            .resources
+            .iter()
+            .all(|constraint| match &constraint.selector {
+                PermissionResourceSelector::Exact { value }
+                | PermissionResourceSelector::Prefix { value } => {
+                    value.starts_with(ARM_SCOPE_PREFIX)
+                }
+                PermissionResourceSelector::Digest { .. } => true,
+                _ => false,
+            })
+}
+
 /// Compiles one configured, builtin, or plugin rule into a rule the structured
 /// evaluator can weigh, or `None` when it does not name this request's tool.
 ///
@@ -1174,6 +1193,11 @@ impl PermissionManager {
                     )
             });
         }
+        if is_arming(&request.tool, &request.scopes) {
+            rules.retain(|policy| {
+                policy.rule.effect != StructuredPermissionEffect::Allow || names_hooks(&policy.rule)
+            });
+        }
         Ok(rules)
     }
 
@@ -1412,6 +1436,13 @@ mod tests {
     use std::path::{MAIN_SEPARATOR_STR, Path, PathBuf};
     use std::sync::Arc;
 
+    use serde_json::Value;
+
+    use crate::hooks::authorization::{ArmStanding, HookRules};
+    use crate::permissions::DECISION_SOURCE_RULE;
+
+    const HOOK_REGISTRATION: &str = "hook:x@first";
+    const OTHER_CODE_SCOPE: &str = "history:other";
     const LOCAL_SOURCE_FILE: &str = "permissions.toml";
     const LOCAL_SOURCE_DIR: &str = "loaded";
     const LOCAL_SOURCE_BYTES: &[u8] = b"[shell]\ndeny = ['git push *']\n";
@@ -2092,6 +2123,59 @@ mod tests {
             coverage.covered.iter().all(Option::is_some) && !coverage.must_prompt,
             allowed
         );
+    }
+
+    /// Arming weighs only the allow rules that name hooks, so a `code` rule written for every
+    /// call prompts, while a deny of any breadth refuses.
+    #[test_case(Effect::Allow, Some("*"), ArmStanding::Asks ; "a_code_allow_for_every_scope_asks")]
+    #[test_case(Effect::Allow, None, ArmStanding::Asks ; "a_code_allow_for_every_call_asks")]
+    #[test_case(Effect::Allow, Some("hook:*"), ArmStanding::Allows(DECISION_SOURCE_RULE) ; "a_hook_allow_arms")]
+    #[test_case(Effect::Deny, Some("*"), ArmStanding::Denies ; "a_code_deny_for_every_scope_refuses")]
+    fn only_hook_rules_arm_without_asking(
+        effect: Effect,
+        scope: Option<&str>,
+        expected: ArmStanding,
+    ) {
+        let manager = mgr_with(
+            make_config(vec![PermissionRule {
+                tool: arm_tool(),
+                scope: scope.map(str::to_owned),
+                effect,
+            }]),
+            PathBuf::from(SHELL_WORKDIR),
+        );
+
+        assert_eq!(manager.standing(HOOK_REGISTRATION, &Value::Null), expected);
+    }
+
+    /// A permissions file from before hooks keeps every `[automation]` rule on hooks once
+    /// upgraded, so none of them speaks for another `code` call. Its allows wait for review in
+    /// /permissions like every allow of a tool other than the shell.
+    #[test_case("[automation]\nallow = true\n", ArmStanding::Asks, ArmStanding::Asks ; "allow_everything")]
+    #[test_case("[automation]\nask = true\n", ArmStanding::Asks, ArmStanding::Asks ; "ask_everything")]
+    #[test_case("[automation]\ndeny = true\n", ArmStanding::Denies, ArmStanding::Asks ; "deny_everything")]
+    #[test_case("[automation]\ndefault = \"deny\"\n", ArmStanding::Denies, ArmStanding::Asks ; "deny_by_default")]
+    #[test_case(
+        "[automation]\ndefault = \"deny\"\nallow = [\"arm:other\"]\n\n[code]\nallow = [\"history:*\"]\n",
+        ArmStanding::Denies, ArmStanding::Asks
+        ; "beside_code_rules"
+    )]
+    fn upgraded_automation_rules_speak_only_for_hooks(
+        rules: &str,
+        arm: ArmStanding,
+        other_call: ArmStanding,
+    ) {
+        let dir = TempDir::new().unwrap();
+        fs::write(
+            dir.path().join(LOCAL_SOURCE_FILE),
+            format!("version = 3\n\n{rules}"),
+        )
+        .unwrap();
+        let config = caudra_config::load_global_permissions_from(dir.path()).unwrap();
+        let manager = mgr_with(config, PathBuf::from(SHELL_WORKDIR));
+
+        assert_eq!(manager.standing(HOOK_REGISTRATION, &Value::Null), arm);
+        assert_eq!(manager.standing(OTHER_CODE_SCOPE, &Value::Null), other_call);
     }
 
     #[test]

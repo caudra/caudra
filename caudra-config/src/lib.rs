@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map as JsonMap, Value as JsonValue};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
-use toml_edit::{Array as TomlArray, Value as TomlValue};
+use toml_edit::{Array as TomlArray, Item as TomlItem, Value as TomlValue};
 use tracing::warn;
 use url::Url;
 
@@ -69,6 +69,9 @@ const RULE_LISTS: [&str; 3] = ["allow", "ask", "deny"];
 const AUTOMATION_ARM_SCOPE: &str = "arm:";
 const HOOK_ARM_SCOPE: &str = "hook:";
 const ANY_SCOPE: &str = "*";
+const ANY_HOOK_SCOPE: &str = "hook:*";
+const DEFAULT_KEY: &str = "default";
+const DENY: &str = "deny";
 const SHELL_PERMISSION_TOOLS: &[&str] = &["bash", "shell"];
 const UNSET_DEFAULT: &str = "unset";
 const REQUIRED_DEFAULT: &str = "required";
@@ -2436,36 +2439,56 @@ fn upgrade_permissions_from_2(_: &mut Upgrade<'_>) -> Result<(), MigrationError>
     Ok(())
 }
 
-/// Moves the `automation` tool's table to `code`, which arms hooks under `hook:<name>`. Its
-/// other scopes and its `default` and `read_only` keys are dropped, since they would speak for
-/// every `code` call; the note above each changed key names what went.
+/// Moves the `automation` tool's rules to `code`, which arms hooks under `hook:<name>`. Every
+/// rule becomes a hook rule, so none speaks for other `code` calls: `true` covers every hook,
+/// `default = "deny"` denies every hook, and the other scopes, `default` and `read_only` are
+/// dropped. Beside a `[code]` table the hook rules join its lists. The note above each changed
+/// key names what went.
 fn upgrade_permissions_from_3(upgrade: &mut Upgrade<'_>) -> Result<(), MigrationError> {
-    if !upgrade.document().contains_key(AUTOMATION_TOOL) {
+    let Some(automation) = upgrade
+        .document()
+        .get(AUTOMATION_TOOL)
+        .and_then(TomlItem::as_table_like)
+    else {
         return Ok(());
-    }
-    upgrade.rename_key(&[], AUTOMATION_TOOL, CODE_TOOL_NAME)?;
+    };
+    let denies_by_default = automation.get(DEFAULT_KEY).and_then(TomlItem::as_str) == Some(DENY);
     for list in RULE_LISTS {
-        upgrade.map_value(&[CODE_TOOL_NAME], list, hook_scopes);
+        upgrade.map_value(&[AUTOMATION_TOOL], list, hook_scopes);
     }
-    upgrade.retire_key(&[CODE_TOOL_NAME], "default");
-    upgrade.retire_key(&[CODE_TOOL_NAME], READ_ONLY_KEY);
+    if denies_by_default {
+        upgrade.append_to_array(&[AUTOMATION_TOOL], DENY, ANY_HOOK_SCOPE);
+    }
+    upgrade.retire_key(&[AUTOMATION_TOOL], DEFAULT_KEY);
+    upgrade.retire_key(&[AUTOMATION_TOOL], READ_ONLY_KEY);
+    if !upgrade.document().contains_key(CODE_TOOL_NAME) {
+        return upgrade.rename_key(&[], AUTOMATION_TOOL, CODE_TOOL_NAME);
+    }
+    for list in RULE_LISTS {
+        upgrade.merge_array(&[AUTOMATION_TOOL], list, &[CODE_TOOL_NAME]);
+    }
+    upgrade.retire_table(&[], AUTOMATION_TOOL);
     Ok(())
 }
 
-/// The hook scopes of the automation `scopes`: `arm:<name>` becomes `hook:<name>`, `*` every
-/// hook, and the rest is dropped.
+/// The hook scopes of an automation rule list: `true` and `*` cover every hook, `arm:<name>`
+/// becomes `hook:<name>`, and the rest is dropped. `false` stays, as it adds nothing.
 fn hook_scopes(scopes: &TomlValue) -> Option<TomlValue> {
-    let scopes = scopes.as_array()?;
-    let kept: TomlArray = scopes
-        .iter()
-        .filter_map(TomlValue::as_str)
-        .filter_map(|scope| match scope {
-            ANY_SCOPE => Some(format!("{HOOK_ARM_SCOPE}{ANY_SCOPE}")),
-            _ => scope
-                .strip_prefix(AUTOMATION_ARM_SCOPE)
-                .map(|name| format!("{HOOK_ARM_SCOPE}{name}")),
-        })
-        .collect();
+    let hook_scope = |scope: &str| match scope {
+        ANY_SCOPE => Some(ANY_HOOK_SCOPE.to_owned()),
+        _ => scope
+            .strip_prefix(AUTOMATION_ARM_SCOPE)
+            .map(|name| format!("{HOOK_ARM_SCOPE}{name}")),
+    };
+    let kept: TomlArray = match scopes {
+        TomlValue::Boolean(all) if *all.value() => TomlArray::from_iter([ANY_HOOK_SCOPE]),
+        TomlValue::Array(scopes) => scopes
+            .iter()
+            .filter_map(TomlValue::as_str)
+            .filter_map(hook_scope)
+            .collect(),
+        _ => return None,
+    };
     Some(kept.into())
 }
 
@@ -5255,6 +5278,12 @@ pub fn load_global_permissions() -> PermissionsConfig {
     load_permissions_scoped(Path::new("."), global_dir().as_deref(), false)
 }
 
+/// The policy the global permissions file in `dir` sets alone, for other crates' tests.
+#[cfg(debug_assertions)]
+pub fn load_global_permissions_from(dir: &Path) -> Result<PermissionsConfig, String> {
+    try_load_permissions_scoped(Path::new("."), Some(dir), false)
+}
+
 fn load_permissions_inner(cwd: &Path, global_dir: Option<&Path>) -> PermissionsConfig {
     load_permissions_scoped(cwd, global_dir, true)
 }
@@ -7969,19 +7998,59 @@ allow = [\"list_issues\"]
         );
     }
 
-    #[test]
-    fn automation_rules_beside_code_rules_are_a_conflict() {
-        const BOTH: &str =
-            "version = 3\n\n[automation]\nallow = [\"arm:x\"]\n\n[code]\nallow = [\"*\"]\n";
+    fn hook_rules(set: &Option<ScopeSet>) -> Vec<String> {
+        match set {
+            Some(ScopeSet::Scopes(scopes)) => scopes.clone(),
+            Some(ScopeSet::All(all)) => vec![all.to_string()],
+            None => Vec::new(),
+        }
+    }
 
-        assert_eq!(
-            migration::migrate(BOTH, &PERMISSIONS_FORMAT, &migration::test_stamp()),
-            Err(MigrationError::Conflict {
-                file: PERMISSIONS_FILE,
-                old: AUTOMATION_TOOL.to_owned(),
-                new: CODE_TOOL_NAME.to_owned(),
-            })
-        );
+    #[test_case("allow = true", "allow" ; "allow_everything")]
+    #[test_case("ask = true", "ask" ; "ask_everything")]
+    #[test_case("deny = true", "deny" ; "deny_everything")]
+    #[test_case("default = \"deny\"", "deny" ; "deny_by_default")]
+    fn automation_rules_for_everything_cover_every_hook(rule: &str, list: &str) {
+        let legacy = format!("version = 3\n\n[automation]\n{rule}\n");
+
+        let text = migration::migrate(&legacy, &PERMISSIONS_FORMAT, &migration::test_stamp())
+            .unwrap()
+            .text
+            .unwrap();
+        let config: PermissionsFileConfig = toml::from_str(&text).unwrap();
+        let code = &config.tools[CODE_TOOL_NAME];
+
+        for (name, set) in [
+            ("allow", &code.allow),
+            ("ask", &code.ask),
+            ("deny", &code.deny),
+        ] {
+            let expected = match name == list {
+                true => vec![ANY_HOOK_SCOPE.to_owned()],
+                false => Vec::new(),
+            };
+            assert_eq!(hook_rules(set), expected, "{name}: {text}");
+        }
+        assert!(code.default.is_none(), "{text}");
+    }
+
+    #[test]
+    fn automation_rules_join_the_code_rules_beside_them() {
+        const BOTH: &str = "version = 3\n\n# mine\n[automation]\ndefault = \"deny\"\nallow = [\"arm:x\"]\n\n[code]\nallow = [\"history:*\"]\n";
+
+        let text = migration::migrate(BOTH, &PERMISSIONS_FORMAT, &migration::test_stamp())
+            .unwrap()
+            .text
+            .unwrap();
+        let config: PermissionsFileConfig = toml::from_str(&text).unwrap();
+        let code = &config.tools[CODE_TOOL_NAME];
+
+        assert!(!config.tools.contains_key(AUTOMATION_TOOL), "{text}");
+        assert_eq!(hook_rules(&code.allow), ["history:*", "hook:x"], "{text}");
+        assert_eq!(hook_rules(&code.deny), [ANY_HOOK_SCOPE], "{text}");
+        for retired in ["# [automation]", "# default = \"deny\"", "# mine"] {
+            assert!(text.contains(retired), "{retired}: {text}");
+        }
     }
 
     #[test]
