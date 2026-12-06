@@ -2,14 +2,15 @@ import type { ComponentProps, ReactNode } from "react"
 import { cn } from "cn"
 
 import { baseName } from "@/lib/paths"
+import { colorSlots } from "@/usage/colors"
 import { CHART_KEYS, type SeriesKey } from "@/usage/fleet"
 import { formatCost, formatCount } from "@/usage/format"
 import type { ChartSplit, Measure } from "@/usage/query"
 import { MAIN_CHECKOUT, onNode, OTHER, TOKEN_TYPE_LABELS, UNKNOWN_CREDENTIAL } from "@/usage/text"
 
-/** A series or a share's colour by its rank, from the colour-blind safe palette in index.css: one hue per key a chart
- * shows, then Other's neutral. */
-export const seriesColor = (index: number) => `var(--usage-${(index % CHART_KEYS) + 1})`
+/** Each key's colour from the colour-blind safe palette in index.css, one hue per key a chart shows, chosen by the
+ * key's name so it holds across filters and ranges. Other takes the palette's neutral. */
+export const keyColors = (keys: Iterable<string>) => new Map([...colorSlots(keys, CHART_KEYS)].map(([key, slot]) => [key, `var(--usage-${slot + 1})`]))
 export const OTHER_COLOR = `var(--usage-${CHART_KEYS + 1})`
 
 export const formatMeasure = (measure: Measure) => (measure === "cost" ? formatCost : formatCount)

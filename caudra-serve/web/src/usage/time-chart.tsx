@@ -9,7 +9,7 @@ import { Card, CardAction, CardContent, CardHeader, CardTitle } from "#web/compo
 import { ChartContainer, ChartTooltip, ChartTooltipContent, type ChartConfig } from "#web/components/ui/chart"
 import { ToggleGroup, ToggleGroupItem } from "#web/components/ui/toggle-group"
 import { useReducedMotion } from "#web/hooks/use-reduced-motion"
-import { formatMeasure, keyLabel, OTHER_COLOR, seriesColor, StackBody, StackHead, StackRow, StackTable, Swatch, Td, Th } from "#web/usage/parts"
+import { formatMeasure, keyColors, keyLabel, OTHER_COLOR, StackBody, StackHead, StackRow, StackTable, Swatch, Td, Th } from "#web/usage/parts"
 import { emptyChart, foldSeries, partValue, type ChartRow, type EmptyChart, type FleetUsage, type SeriesKey } from "@/usage/fleet"
 import { bucketLabel, formatPart, fraction, longBucketLabel } from "@/usage/format"
 import { SCALES, type Measure, type Payer, type Range, type Scale } from "@/usage/query"
@@ -91,8 +91,9 @@ export function TimeChart({ data, range, measure, payer, scale, onScale, aggrega
   const chart = foldSeries(data.series, partValue(measure, payer))
   const format = formatMeasure(measure)
   const { step, split } = data.series
+  const colors = keyColors(chart.keys.map((key) => key.key))
   const series: Series[] = [
-    ...chart.keys.map((key, index) => ({ id: seriesId(index), key: key.key, label: keyLabel(key, split, aggregate), path: split === "worktree" ? key.label : undefined, color: seriesColor(index), amount: (row: ChartRow) => row.values[key.key] ?? 0, pick: onPick(key) })),
+    ...chart.keys.map((key, index) => ({ id: seriesId(index), key: key.key, label: keyLabel(key, split, aggregate), path: split === "worktree" ? key.label : undefined, color: colors.get(key.key)!, amount: (row: ChartRow) => row.values[key.key] ?? 0, pick: onPick(key) })),
     ...(chart.folded ? [{ id: OTHER_ID, key: OTHER_KEY, label: OTHER, color: OTHER_COLOR, amount: (row: ChartRow) => row.other, pick: null }] : []),
   ]
   const shown = series.filter((entry) => !hidden.has(entry.key))

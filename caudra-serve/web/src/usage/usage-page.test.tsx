@@ -261,6 +261,25 @@ test("the same path on two nodes stays two projects in the chart, each named wit
   expect(legend.map((entry) => entry.textContent)).toEqual([onNode(REPO, "gpu"), onNode(REPO, HUB)])
 })
 
+test("a key keeps its colour when another range ranks the keys the other way", async () => {
+  const byModel = (opus: number, gpt: number) => ({ ...answer(opus + gpt, OPUS), series: { step: "day" as const, split: "model" as const, points: [{ start: today(), parts: { [OPUS]: part(opus), [GPT]: part(gpt) }, other: null }] } })
+  const colours = async (opus: number, gpt: number) => {
+    await mountAt("/usage?split=model", <UsagePage />, [], { [SELF_NODE]: byModel(opus, gpt) })
+    const legend = [...document.querySelectorAll('[data-testid="usage-chart-legend"] button')]
+    const named = Object.fromEntries(legend.map((entry) => [entry.textContent, entry.querySelector("span[aria-hidden]")!.getAttribute("style")]))
+    for (const root of mounted.splice(0)) act(() => root.unmount())
+    document.body.replaceChildren()
+    return named
+  }
+
+  const before = await colours(3, 1)
+  const after = await colours(1, 3)
+  expect(Object.keys(before)).toEqual([OPUS, GPT])
+  expect(Object.keys(after)).toEqual([GPT, OPUS])
+  expect(after).toEqual(before)
+  expect(before[OPUS]).not.toBe(before[GPT])
+})
+
 test("legend entries hide and show their keys one at a time, keeping every entry listed and the address as it was", async () => {
   const { router } = await mountAt("/usage?split=node", <UsagePage />, [NODE], { [SELF_NODE]: answer(2, OPUS), [GPU]: answer(3, GPT) })
   const search = router.state.location.search
