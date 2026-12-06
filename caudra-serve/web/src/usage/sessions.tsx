@@ -11,6 +11,7 @@ import { WarmingCard } from "#web/usage/warming"
 import { formatTime } from "@/devices/text"
 import { useUsageSession } from "@/headless/use-usage"
 import type { NodeId } from "@/lib/node"
+import { baseName } from "@/lib/paths"
 import { useApp } from "@/store"
 import type { SessionSlice } from "@/usage/api"
 import { MS_PER_SECOND } from "@/usage/calendar"
@@ -36,11 +37,12 @@ import {
   SESSION_COVERED,
   SESSION_DETAIL,
   SESSION_TOKENS,
-  SESSIONS_PROJECT_ONLY,
+  SESSION_FILTERS,
   TOKENS,
   TOP_SESSIONS,
   TOP_SESSIONS_DETAIL,
   UNTITLED,
+  WORKTREE,
 } from "@/usage/text"
 
 const shownCost = (cost: number | null) => (cost === null ? NO_PRICE : formatCost(cost))
@@ -52,7 +54,7 @@ export function TopSessions({ sessions, aggregate, narrowed, onOpen }: { session
     <Card size="sm" data-testid="usage-sessions">
       <CardHeader>
         <CardTitle>{TOP_SESSIONS}</CardTitle>
-        <CardDescription>{TOP_SESSIONS_DETAIL}{narrowed && ` ${SESSIONS_PROJECT_ONLY}`}</CardDescription>
+        <CardDescription>{TOP_SESSIONS_DETAIL}{narrowed && ` ${SESSION_FILTERS}`}</CardDescription>
       </CardHeader>
       <CardContent>
         {sessions.length === 0 ? (
@@ -150,7 +152,8 @@ export function SessionSheet({ node, id, nodeLabel, onClose }: { node: NodeId; i
           {detail && (
             <>
               <dl className="grid grid-cols-2 gap-3 text-sm">
-                {detail.cwd && <Fact label={PROJECT}>{detail.cwd}</Fact>}
+                {detail.project && <Fact label={PROJECT}>{detail.project}</Fact>}
+                {detail.worktree && detail.worktree !== detail.project && <Fact label={WORKTREE}><span title={detail.worktree}>{baseName(detail.worktree)}</span></Fact>}
                 {nodeLabel !== null && <Fact label={NODE}>{nodeLabel}</Fact>}
                 {detail.model && <Fact label={MODEL}>{detail.model}</Fact>}
                 <Fact label={LAST_ACTIVE}>{lastActive(detail.updated_at)}</Fact>

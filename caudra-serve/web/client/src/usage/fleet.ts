@@ -4,11 +4,14 @@ import { eachAtMost, managementRefusal, NODES_AT_ONCE, type CredentialsProblem, 
 import { Refused } from "@/lib/api"
 import { errorMessage } from "@/lib/error-message"
 import type { NodeId } from "@/lib/node"
-import { DIMENSIONS, type Dimension, type Part, type SessionRow, type Slice, type Step, type Totals, type UsageClient, type UsageParams, type UsageReport, type Warming } from "@/usage/api"
+import { DIMENSIONS, OlderUsageVersion, type Dimension, type Part, type SessionRow, type Slice, type Step, type Totals, type UsageClient, type UsageParams, type UsageReport, type Warming } from "@/usage/api"
 import { stepStarts } from "@/usage/calendar"
 import type { BreakdownKey, ChartSplit, Measure, Payer } from "@/usage/query"
 
 const NOT_FOUND = 404
+const BAD_REQUEST = 400
+/** A v1 node can reject a drill-down before it sends its version. */
+const UNKNOWN_WORKTREE = /unknown (?:field|variant) `worktree`/
 /** How many sessions the page lists, and asks each node for. */
 export const SESSIONS_LIMIT = 20
 /** How many keys the chart shows before it folds the rest into Other. */
@@ -42,13 +45,7 @@ export interface Coverage {
   problem: CredentialsProblem | null
 }
 
-/** A breakdown row across machines. `node` names the machine a project row belongs to, and a node row's own. */
-export interface UsageRow extends Omit<Slice, "label"> {
-  key: string
-  label: string
-  node: NodeId | null
-  nodeLabel: string | null
-}
+export type UsageRow = SeriesKey & Slice
 
 export interface MergedBreakdown {
   rows: UsageRow[]
@@ -59,6 +56,7 @@ export interface MergedBreakdown {
 export interface SeriesKey {
   key: string
   label: string
+  project?: string
   node: NodeId | null
   nodeLabel: string | null
 }
@@ -103,7 +101,7 @@ export interface FleetUsage {
 export function usageProblem(cause: unknown): CredentialsProblem {
   const refused = managementRefusal(cause, USAGE_OFFLINE)
   if (refused !== null) return refused
-  if (cause instanceof Refused && cause.status === NOT_FOUND) return { text: OLDER_NODE, failed: false }
+  if (cause instanceof OlderUsageVersion || (cause instanceof Refused && (cause.status === NOT_FOUND || (cause.status === BAD_REQUEST && UNKNOWN_WORKTREE.test(cause.message))))) return { text: OLDER_NODE, failed: false }
   if (cause instanceof ZodError || cause instanceof SyntaxError) return { text: USAGE_UNREADABLE, failed: true }
   return { text: usageFailed(errorMessage(cause)), failed: true }
 }
@@ -117,13 +115,13 @@ export function sessionProblem(cause: unknown): string {
 
 /** Reads the ledger and the costliest sessions of every source not skipped, [`NODES_AT_ONCE`] at a time. */
 export async function readUsage(client: UsageClient, sources: readonly CredentialsSource[], params: UsageParams, signal?: AbortSignal): Promise<{ read: NodeUsage[]; coverage: Coverage[] }> {
-  const project = params.filters.project
+  const { project, worktree } = params.filters
   const answers = await eachAtMost(sources, NODES_AT_ONCE, async ({ node, label, skipped }): Promise<NodeUsage | Coverage> => {
     if (skipped !== null) return { node, label, problem: { text: skipped, failed: false } }
     try {
       const [report, listed] = await Promise.all([
         client.report(node, params, signal),
-        client.sessions(node, { from: params.from, to: params.to, project, limit: SESSIONS_LIMIT }, signal),
+        client.sessions(node, { from: params.from, to: params.to, project, worktree, limit: SESSIONS_LIMIT }, signal),
       ])
       if (report.tz.toLowerCase() !== params.tz.toLowerCase()) return { node, label, problem: { text: UNKNOWN_ZONE, failed: false } }
       return { node, label, report, sessions: listed.sessions }
@@ -164,11 +162,12 @@ function mergeBreakdown(read: readonly NodeUsage[], dimension: Dimension): Merge
   let other: Omit<Slice, "label"> | null = null
   for (const { node, label: nodeLabel, report } of read) {
     const breakdown = report.breakdowns[dimension]
-    for (const { label, ...numbers } of breakdown.rows) {
-      const project = dimension === "project"
-      const key = project ? scoped(node, label) : label
-      const row = rows.get(key) ?? { key, label, node: project ? node : null, nodeLabel: project ? nodeLabel : null, ...emptySlice() }
-      rows.set(key, add(row, numbers))
+    const local = dimension === "project" || dimension === "worktree"
+    for (const slice of breakdown.rows) {
+      const key = local ? scoped(node, slice.label) : slice.label
+      const row = rows.get(key)
+      if (row) add(row, slice)
+      else rows.set(key, { ...slice, key, node: local ? node : null, nodeLabel: local ? nodeLabel : null })
     }
     if (breakdown.other !== null) {
       const { label: _, ...numbers } = breakdown.other
@@ -191,7 +190,7 @@ function nodeBreakdown(read: readonly NodeUsage[]): MergedBreakdown {
 /** Every machine's series on one list of buckets: a node split sums each machine's parts into one key, a project
  * split keeps each machine's projects apart, and every step from the range's start, or the oldest bucket for all
  * time, to its end is present, with nothing in it when no machine spent. */
-export function mergeSeries(read: readonly NodeUsage[], split: ChartSplit, step: Step, from: number | null, to: number, since: number | null, tz: string): MergedSeries {
+export function mergeSeries(read: readonly NodeUsage[], split: ChartSplit, step: Step, from: number | null, to: number, since: number | null, tz: string, project?: string): MergedSeries {
   const keys = new Map<string, SeriesKey>()
   const points = new Map<number, SeriesPoint>()
   const pointAt = (start: number) => {
@@ -211,9 +210,9 @@ export function mergeSeries(read: readonly NodeUsage[], split: ChartSplit, step:
         continue
       }
       for (const [label, part] of Object.entries(parts)) {
-        const project = split === "project"
-        const key = project ? scoped(node, label) : label
-        if (!keys.has(key)) keys.set(key, { key, label, node: project ? node : null, nodeLabel: project ? nodeLabel : null })
+        const local = split === "project" || split === "worktree"
+        const key = local ? scoped(node, label) : label
+        if (!keys.has(key)) keys.set(key, { key, label, node: local ? node : null, nodeLabel: local ? nodeLabel : null, ...(split === "worktree" && { project }) })
         addPart(point, key, part)
       }
       if (other !== null) point.other = add(point.other ?? emptyPart(), other)
@@ -253,7 +252,7 @@ function mergeSessions(read: readonly NodeUsage[]): FleetSession[] {
 
 /** Every machine a load counted as one: totals summed, rows of the same label summed, each project kept to its
  * machine, a breakdown by node, and the series on one list of buckets. */
-export function mergeUsage(read: readonly NodeUsage[], coverage: Coverage[], params: Pick<UsageParams, "from" | "to" | "step" | "tz">, split: ChartSplit, unlisted: string | null = null): FleetUsage {
+export function mergeUsage(read: readonly NodeUsage[], coverage: Coverage[], params: UsageParams, split: ChartSplit, unlisted: string | null = null): FleetUsage {
   const totals = read.reduce((sum, { report }) => add(sum, report.totals), emptyTotals())
   const previous = read.length === 0 || read.some(({ report }) => report.previous === null) ? null : read.reduce((sum, { report }) => add(sum, report.previous!), emptyTotals())
   const sinces = read.flatMap(({ report }) => (report.since === null ? [] : [report.since]))
@@ -267,7 +266,7 @@ export function mergeUsage(read: readonly NodeUsage[], coverage: Coverage[], par
     totals,
     previous,
     breakdowns,
-    series: mergeSeries(read, split, params.step, params.from, params.to, since, params.tz),
+    series: mergeSeries(read, split, params.step, params.from, params.to, since, params.tz, params.filters.project),
     warming: mergeWarming(read),
     sessions: mergeSessions(read),
     coverage,
