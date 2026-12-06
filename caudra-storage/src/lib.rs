@@ -94,6 +94,7 @@ pub mod tool_outputs;
 pub mod topics;
 pub mod turn_totals;
 pub mod usage_ledger;
+pub mod usage_place;
 pub mod version;
 pub mod view;
 pub(crate) mod words;

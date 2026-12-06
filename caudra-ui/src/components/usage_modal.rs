@@ -1073,6 +1073,11 @@ fn build_lifetime_lines(
     // all, so that fold alone has to earn its heading with a second row.
     // Purposes have no section: there are few enough to always show whole.
     let mut toggles = Vec::new();
+    let projects: Vec<UsageSlice> = lifetime
+        .by_project
+        .iter()
+        .map(|project| project.usage.clone())
+        .collect();
     for (heading, tip, slices, min_rows, section) in [
         (
             "Per provider",
@@ -1098,7 +1103,7 @@ fn build_lifetime_lines(
         (
             "Per project",
             Some(TIP_PER_PROJECT),
-            &lifetime.by_project,
+            &projects,
             1,
             Some(LifetimeSection::Project),
         ),
@@ -1764,6 +1769,7 @@ mod tests {
     use crate::repaint::expect::{OWED, QUIET};
     use caudra_providers::UsageLimit;
     use caudra_storage::cache_warming::{EpisodeOutcome, WarmingTotals};
+    use caudra_storage::usage_ledger::ProjectUsage;
     use caudra_workbench::scroll::{SCROLLBAR_STEP_FORWARD, SCROLLBAR_THUMB_HORIZONTAL};
     use crossterm::event::KeyModifiers;
     use ratatui::buffer::Buffer;
@@ -2158,7 +2164,7 @@ mod tests {
             cost: RECORDED_COST,
             priced_turns: 1,
             by_model: vec![slice(LIFETIME_MODEL, RECORDED_COST)],
-            by_project: vec![slice(LIFETIME_PROJECT, RECORDED_COST)],
+            by_project: projects(vec![slice(LIFETIME_PROJECT, RECORDED_COST)]),
             ..LifetimeUsage::default()
         }
     }
@@ -2315,6 +2321,16 @@ mod tests {
         assert!(texts.contains("and 2 more"), "{texts}");
     }
 
+    fn projects(slices: Vec<UsageSlice>) -> Vec<ProjectUsage> {
+        slices
+            .into_iter()
+            .map(|usage| ProjectUsage {
+                usage,
+                worktrees: Vec::new(),
+            })
+            .collect()
+    }
+
     fn numbered(prefix: &str, count: usize) -> Vec<UsageSlice> {
         (0..count)
             .map(|index| slice(&format!("{prefix}-{index}"), index as f64))
@@ -2412,7 +2428,7 @@ mod tests {
     #[test]
     fn the_expand_key_opens_and_closes_every_capped_section() {
         let usage = LifetimeUsage {
-            by_project: numbered(LIFETIME_PROJECT, SLICE_LIMIT + HIDDEN_ROWS),
+            by_project: projects(numbered(LIFETIME_PROJECT, SLICE_LIMIT + HIDDEN_ROWS)),
             ..long_lifetime()
         };
         let mut modal = UsageModal::new();

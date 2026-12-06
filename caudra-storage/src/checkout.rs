@@ -77,6 +77,24 @@ impl RepositoryKey {
     pub fn as_path(&self) -> &Path {
         &self.0
     }
+
+    /// A key a record kept, which may name a repository that is gone.
+    pub(crate) fn recorded(common: PathBuf) -> Self {
+        Self(common)
+    }
+
+    /// The main checkout's root, or the repository itself when it is bare.
+    /// A common directory named `.git` is its main checkout's, so this holds
+    /// after the repository is gone too.
+    pub(crate) fn main_root(&self) -> PathBuf {
+        let common = self.as_path();
+        if common.file_name() == Some(OsStr::new(GIT_MARKER))
+            && let Some(root) = common.parent()
+        {
+            return root.to_path_buf();
+        }
+        main_checkout(common, &mut 0).unwrap_or_else(|| common.to_path_buf())
+    }
 }
 
 impl fmt::Display for RepositoryKey {

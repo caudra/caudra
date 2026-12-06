@@ -18,6 +18,7 @@ use rusqlite::{OptionalExtension, params};
 use serde::Serialize;
 
 use crate::sessions::{SessionDatabase, SessionError, cache_hit_rate, from_i64, to_i64};
+use crate::usage_place;
 use crate::{StateClass, StateDir};
 
 /// Within-lifetime pairs a model needs before its hit rate weights a shadow
@@ -284,13 +285,14 @@ impl CacheWarmLedger {
     }
 
     pub fn record_episode(&self, episode: &CacheWarmEpisode) -> Result<(), SessionError> {
+        let place = usage_place::place(&episode.cwd);
         self.database.connection().execute(
             "INSERT INTO cache_warm_episodes (session_id, agent, kind, mode, provider, credential, \
              model, cwd, started_at, ended_at, gap_ms, boundary, prompt_tokens, warms, \
              input_tokens, cache_read, cache_creation, warm_cost, subscription, outcome, \
-             next_cache_read, saved_tokens, saved_cost, stop_reason) \
+             next_cache_read, saved_tokens, saved_cost, stop_reason, project, worktree) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, \
-             ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)",
+             ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26)",
             params![
                 episode.session_id,
                 episode.agent,
@@ -319,6 +321,8 @@ impl CacheWarmLedger {
                 episode.saved_tokens,
                 episode.saved_cost,
                 episode.stop_reason,
+                place.project,
+                place.worktree,
             ],
         )?;
         Ok(())
@@ -355,7 +359,8 @@ impl CacheWarmLedger {
     }
 
     pub fn summary(&self, session_id: Option<&str>) -> Result<WarmingSummary, SessionError> {
-        self.database.warming_summary(session_id, None, None, None)
+        self.database
+            .warming_summary(session_id, None, None, None, None)
     }
 }
 
@@ -389,7 +394,8 @@ impl SessionDatabase {
         session_id: Option<&str>,
         from: Option<i64>,
         to: Option<i64>,
-        cwd: Option<&str>,
+        project: Option<&str>,
+        worktree: Option<&str>,
     ) -> Result<WarmingSummary, SessionError> {
         if from.is_some_and(|seconds| seconds > i64::MAX / MILLIS_PER_SECOND) {
             return Ok(WarmingSummary::new());
@@ -402,10 +408,11 @@ impl SessionDatabase {
             "SELECT kind, mode, outcome, provider, model, boundary, count(*), sum(warms), \
              sum(warm_cost), sum(saved_cost) FROM cache_warm_episodes \
              WHERE (?1 IS NULL OR session_id = ?1) AND (?2 IS NULL OR started_at >= ?2) \
-             AND (?3 IS NULL OR started_at < ?3) AND (?4 IS NULL OR cwd = ?4) \
+             AND (?3 IS NULL OR started_at < ?3) AND (?4 IS NULL OR project = ?4) \
+             AND (?5 IS NULL OR worktree = ?5) \
              GROUP BY kind, mode, outcome, provider, model, boundary",
         )?;
-        let mut rows = statement.query(params![session_id, lower, upper, cwd])?;
+        let mut rows = statement.query(params![session_id, lower, upper, project, worktree])?;
         let mut summary = WarmingSummary::new();
         while let Some(row) = rows.next()? {
             let (Some(kind), Some(outcome)) = (
@@ -475,10 +482,12 @@ mod tests {
     const SESSION_FILTER: &str = "a session summary counts only that session's episodes";
     const BASELINE_ACCUMULATES: &str = "samples add to the baseline instead of replacing it";
 
-    #[test_case(Some(CWD), 2 ; "only_this_project")]
-    #[test_case(None, 3 ; "every_project")]
-    fn summary_in_filters_started_milliseconds_and_cwd(
-        cwd: Option<&str>,
+    #[test_case(Some(CWD), None, 2 ; "only_this_project")]
+    #[test_case(None, Some(CWD), 2 ; "only_this_worktree")]
+    #[test_case(None, None, 3 ; "every_project")]
+    fn summary_in_filters_started_milliseconds_and_place(
+        project: Option<&str>,
+        worktree: Option<&str>,
         expected: u64,
     ) -> Result<(), SessionError> {
         let (_temp, ledger) = ledger();
@@ -498,7 +507,7 @@ mod tests {
             totals(
                 &ledger
                     .database
-                    .warming_summary(None, Some(1), Some(2), cwd)?,
+                    .warming_summary(None, Some(1), Some(2), project, worktree)?,
                 EpisodeKind::Real
             )
             .episodes,

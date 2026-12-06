@@ -21,7 +21,7 @@ use std::array;
 use std::cell::Cell;
 #[cfg(test)]
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::{OsStr, c_int};
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -162,6 +162,23 @@ CREATE TABLE workflow_run_events (
     };
 }
 
+/// Undoes schema 69.
+#[cfg(test)]
+macro_rules! usage_place_downgrade {
+    () => {
+        "DROP INDEX usage_ledger_project;\n\
+         ALTER TABLE usage_ledger DROP COLUMN project;\n\
+         ALTER TABLE usage_ledger DROP COLUMN worktree;\n\
+         ALTER TABLE tool_ledger DROP COLUMN project;\n\
+         ALTER TABLE tool_ledger DROP COLUMN worktree;\n\
+         ALTER TABLE cache_warm_episodes DROP COLUMN project;\n\
+         ALTER TABLE cache_warm_episodes DROP COLUMN worktree;\n"
+    };
+}
+
+#[cfg(test)]
+pub(crate) const USAGE_PLACE_DOWNGRADE: &str = usage_place_downgrade!();
+
 /// Undoes schema 68.
 #[cfg(test)]
 macro_rules! remote_content_downgrade {
@@ -301,9 +318,10 @@ macro_rules! workflows_downgrade {
         )
     };
 }
-/// Undoes schemas 68 to 60.
+/// Undoes schemas 69 to 60.
 #[cfg(test)]
 pub(crate) const WORKFLOWS_DOWNGRADE: &str = concat!(
+    usage_place_downgrade!(),
     remote_content_downgrade!(),
     credential_tables_downgrade!(),
     local_sessions_downgrade!(),
@@ -390,12 +408,13 @@ macro_rules! tool_call_record_downgrade {
     };
 }
 
-/// Undoes schemas 68 to 52, for the tests here and in the modules below that
+/// Undoes schemas 69 to 52, for the tests here and in the modules below that
 /// start from an older schema.
 #[cfg(test)]
 macro_rules! session_arrangement_downgrade {
     () => {
         concat!(
+            usage_place_downgrade!(),
             remote_content_downgrade!(),
             credential_tables_downgrade!(),
             local_sessions_downgrade!(),
@@ -468,6 +487,7 @@ use crate::usage_ledger::{
     LedgerPurpose, SessionAmounts, SessionIdentity, SessionRow, SessionSlice, SessionUsage,
     UsageFilters, UsageQuery,
 };
+use crate::usage_place;
 use crate::workspace_binding::StoredWorkspaceBinding;
 use crate::{
     StateClass, StateDir, StorageError, existing_state_lock, lock_session_artifacts,
@@ -482,7 +502,8 @@ macro_rules! usage_params {
     ($filters:expr $(, $key:literal : $value:expr)*) => {
         named_params! {
             ":provider": $filters.provider,
-            ":cwd": $filters.cwd,
+            ":project": $filters.project,
+            ":worktree": $filters.worktree,
             ":purpose": $filters.purpose,
             ":credential_provider": $filters.credential.as_ref().map(|(provider, _)| provider),
             ":credential": $filters.credential.as_ref().map(|(_, credential)| credential),
@@ -494,14 +515,15 @@ macro_rules! usage_params {
 }
 
 const USAGE_FILTERS: &str =
-    "(:provider IS NULL OR provider = :provider) AND (:cwd IS NULL OR cwd = :cwd)
-    AND (:purpose IS NULL OR purpose = :purpose)
+    "(:provider IS NULL OR provider = :provider) AND (:project IS NULL OR project = :project)
+    AND (:worktree IS NULL OR worktree = :worktree) AND (:purpose IS NULL OR purpose = :purpose)
     AND (:credential IS NULL OR (provider = :credential_provider AND credential = :credential))
     AND (:model IS NULL OR (provider = :model_provider AND model = :model))";
 const BUCKET_COLUMNS: &str = "bucket_start, provider, credential, model, cwd, purpose, ephemeral,
-    subscription, input_tokens, output_tokens, cache_creation, cache_read, cost, priced_turns, unpriced_turns";
+    subscription, input_tokens, output_tokens, cache_creation, cache_read, cost, priced_turns, unpriced_turns,
+    project, worktree";
 
-const SCHEMA_VERSION: i64 = 68;
+const SCHEMA_VERSION: i64 = 69;
 const APPLICATION_ID: i64 = i32::from_be_bytes(*b"CAUD") as i64;
 /// Pages copied per step of the pre-migration backup. The whole file is copied
 /// under the initialization lock, so this only bounds how long the backup holds
@@ -914,6 +936,19 @@ UPDATE sessions SET pin_order = (
 const USAGE_NO_COST_ESTIMATE_COLUMNS: &str = r#"
 ALTER TABLE model_usage ADD COLUMN no_cost_estimate INTEGER NOT NULL DEFAULT 0 CHECK(no_cost_estimate IN (0, 1));
 ALTER TABLE session_purpose_usage ADD COLUMN no_cost_estimate INTEGER NOT NULL DEFAULT 0 CHECK(no_cost_estimate IN (0, 1));
+"#;
+
+/// Schema 69: each ledger row names its project and worktree beside its cwd
+/// (see [`crate::usage_place`]). Both are functions of `cwd`, so no primary
+/// key changes. Rows from before are placed by [`crate::usage_place::backfill`].
+const USAGE_PLACE_COLUMNS: &str = r#"
+ALTER TABLE usage_ledger ADD COLUMN project TEXT NOT NULL DEFAULT '';
+ALTER TABLE usage_ledger ADD COLUMN worktree TEXT NOT NULL DEFAULT '';
+ALTER TABLE tool_ledger ADD COLUMN project TEXT NOT NULL DEFAULT '';
+ALTER TABLE tool_ledger ADD COLUMN worktree TEXT NOT NULL DEFAULT '';
+ALTER TABLE cache_warm_episodes ADD COLUMN project TEXT NOT NULL DEFAULT '';
+ALTER TABLE cache_warm_episodes ADD COLUMN worktree TEXT NOT NULL DEFAULT '';
+CREATE INDEX usage_ledger_project ON usage_ledger(project, bucket_start);
 "#;
 
 /// A per-session usage table, keyed by the column that names its rows, with
@@ -1451,6 +1486,11 @@ const MIGRATIONS: &[Migration] = &[
         to: 68,
         sql: crate::remote_content::TABLE,
     },
+    Migration {
+        from: 68,
+        to: 69,
+        sql: USAGE_PLACE_COLUMNS,
+    },
 ];
 
 /// Schema 67: provider accounts are now credentials. Every table that named one
@@ -1863,7 +1903,7 @@ CREATE TABLE pending_archives (
 /// What a fresh database gets: every migration already folded in.
 fn full_schema() -> String {
     format!(
-        "{SCHEMA}{USAGE_LEDGER_TABLE}{PERMISSION_REVISION_SCHEMA}{TOOL_USAGE_TABLES}{JOB_OWNER_CHECKPOINTS_TABLE}{}{}{}{}{}{}{}{}{AUTOMATION_MESSAGING_SCHEMA}{}{}{}{SESSION_PURPOSE_USAGE_TABLE}{}{}{}{}{}{}{}{}{}{}{}{USAGE_NO_COST_ESTIMATE_COLUMNS}{}{}{}{}{}{SESSION_ARRANGEMENT_COLUMNS}{CALL_AND_TURN_RECORDS}{}{}{SESSIONS_LISTING_INDEX}{}{}{TURN_INVOCATIONS}{}{}{}{}{}{LOCAL_SESSIONS_SCHEMA}{}",
+        "{SCHEMA}{USAGE_LEDGER_TABLE}{PERMISSION_REVISION_SCHEMA}{TOOL_USAGE_TABLES}{JOB_OWNER_CHECKPOINTS_TABLE}{}{}{}{}{}{}{}{}{AUTOMATION_MESSAGING_SCHEMA}{}{}{}{SESSION_PURPOSE_USAGE_TABLE}{}{}{}{}{}{}{}{}{}{}{}{USAGE_NO_COST_ESTIMATE_COLUMNS}{}{}{}{}{}{SESSION_ARRANGEMENT_COLUMNS}{CALL_AND_TURN_RECORDS}{}{}{SESSIONS_LISTING_INDEX}{}{}{TURN_INVOCATIONS}{}{}{}{}{}{LOCAL_SESSIONS_SCHEMA}{}{USAGE_PLACE_COLUMNS}",
         crate::background::TABLES,
         crate::shell_history::TABLES,
         crate::background::ARCHIVE_SCHEMA,
@@ -2046,6 +2086,9 @@ pub struct UsageBucket {
     pub credential: String,
     pub model: String,
     pub cwd: String,
+    /// See [`crate::usage_place::Place`].
+    pub project: String,
+    pub worktree: String,
     pub purpose: String,
     pub ephemeral: bool,
     pub subscription: bool,
@@ -3513,6 +3556,8 @@ impl SessionDatabase {
             cost: row.get(12)?,
             priced_turns: from_i64(row.get(13)?, "usage_ledger.priced_turns")?,
             unpriced_turns: from_i64(row.get(14)?, "usage_ledger.unpriced_turns")?,
+            project: row.get(15)?,
+            worktree: row.get(16)?,
         })
     }
 
@@ -3530,20 +3575,28 @@ impl SessionDatabase {
         &self,
         from: Option<i64>,
         to: i64,
-        cwd: Option<&str>,
+        project: Option<&str>,
+        worktree: Option<&str>,
         limit: u32,
     ) -> Result<Vec<SessionRow>, SessionError> {
+        let from = from.unwrap_or(i64::MIN);
+        let cwds = if project.is_some() || worktree.is_some() {
+            Some(self.placed_cwds(from, to, project, worktree)?)
+        } else {
+            None
+        };
         let mut statement = self.connection.prepare(
             "SELECT s.id, s.title, s.cwd, s.model, s.updated_at, sum(u.input_tokens) AS input,
                     sum(u.output_tokens) AS output, sum(u.cache_creation) AS created, sum(u.cache_read) AS cached,
                     sum(u.cost) AS billed, sum(u.subscription_cost) AS covered
              FROM sessions s JOIN model_usage u ON u.session_id = s.id
-             WHERE s.updated_at >= ?1 AND s.updated_at < ?2 AND (?3 IS NULL OR s.cwd = ?3)
+             WHERE s.updated_at >= ?1 AND s.updated_at < ?2
+                 AND (?3 IS NULL OR s.cwd IN (SELECT value FROM json_each(?3)))
              GROUP BY s.id ORDER BY coalesce(billed,0) + coalesce(covered,0) DESC,
                  input + output + created + cached DESC, s.updated_at DESC, s.id LIMIT ?4"
         )?;
         statement
-            .query_and_then(params![from.unwrap_or(i64::MIN), to, cwd, limit], |row| {
+            .query_and_then(params![from, to, cwds, limit], |row| {
                 Ok(SessionRow {
                     session: usage_identity(row)?,
                     totals: SessionAmounts {
@@ -3557,6 +3610,40 @@ impl SessionDatabase {
                 })
             })?
             .collect()
+    }
+
+    /// The directories of sessions updated in `[from, to)` placed in `project`
+    /// and `worktree`, as a JSON array: each one the ledger placed there, and
+    /// each one that resolves there now.
+    fn placed_cwds(
+        &self,
+        from: i64,
+        to: i64,
+        project: Option<&str>,
+        worktree: Option<&str>,
+    ) -> Result<String, SessionError> {
+        let mut cwds = self
+            .connection
+            .prepare(
+                "SELECT DISTINCT cwd FROM usage_ledger \
+                 WHERE (?1 IS NULL OR project = ?1) AND (?2 IS NULL OR worktree = ?2)",
+            )?
+            .query_map(params![project, worktree], |row| row.get::<_, String>(0))?
+            .collect::<Result<BTreeSet<_>, _>>()?;
+        let mut statement = self.connection.prepare(
+            "SELECT DISTINCT cwd FROM sessions WHERE updated_at >= ?1 AND updated_at < ?2",
+        )?;
+        let mut rows = statement.query(params![from, to])?;
+        while let Some(row) = rows.next()? {
+            let cwd: String = row.get(0)?;
+            let place = usage_place::place(&cwd);
+            if project.is_none_or(|project| project == place.project)
+                && worktree.is_none_or(|worktree| worktree == place.worktree)
+            {
+                cwds.insert(cwd);
+            }
+        }
+        Ok(Value::from(Vec::from_iter(cwds)).to_string())
     }
 
     /// Purpose rows are an alternate breakdown of the same spend, not additional usage.
@@ -3579,7 +3666,7 @@ impl SessionDatabase {
         drop(stmt);
         let models = query_usage(&snapshot, &MODEL_USAGE, id)?;
         let purposes = query_usage(&snapshot, &PURPOSE_USAGE, id)?;
-        let warming = self.warming_summary(Some(&id.to_string()), None, None, None)?;
+        let warming = self.warming_summary(Some(&id.to_string()), None, None, None, None)?;
         snapshot.commit()?;
         let mut totals = StoredTokenUsage::default();
         for usage in models.values() {
@@ -5689,12 +5776,14 @@ fn relocate_project_usage_on(
         params![source, destination],
         |row| row.get(0),
     )?;
+    let place = usage_place::place(destination);
     let buckets_moved = transaction.execute(
         "INSERT INTO usage_ledger (bucket_start, provider, credential, model, cwd, purpose, \
              ephemeral, subscription, input_tokens, output_tokens, cache_creation, cache_read, \
-             cost, priced_turns, unpriced_turns) \
+             cost, priced_turns, unpriced_turns, project, worktree) \
          SELECT bucket_start, provider, credential, model, ?2, purpose, ephemeral, subscription, \
-             input_tokens, output_tokens, cache_creation, cache_read, cost, priced_turns, unpriced_turns \
+             input_tokens, output_tokens, cache_creation, cache_read, cost, priced_turns, \
+             unpriced_turns, ?3, ?4 \
          FROM usage_ledger WHERE cwd = ?1 \
          ON CONFLICT(bucket_start, provider, credential, model, cwd, purpose, ephemeral, \
              subscription) \
@@ -5706,7 +5795,7 @@ fn relocate_project_usage_on(
              cost = cost + excluded.cost, \
              priced_turns = priced_turns + excluded.priced_turns, \
              unpriced_turns = unpriced_turns + excluded.unpriced_turns",
-        params![source, destination],
+        params![source, destination, place.project, place.worktree],
     )?;
     transaction.execute("DELETE FROM usage_ledger WHERE cwd = ?1", params![source])?;
     // Tool history is keyed by the same cwd, so leaving it behind would move a
@@ -6699,11 +6788,12 @@ fn insert_usage(connection: &Connection, entry: &LedgerEntry) -> Result<(), Sess
         Some(cost) => (cost, 1, 0),
         None => (0.0, 0, 1),
     };
+    let place = usage_place::place(entry.cwd);
     connection.execute(
         "INSERT INTO usage_ledger (bucket_start, provider, credential, model, cwd, purpose, \
              ephemeral, subscription, input_tokens, output_tokens, cache_creation, \
-             cache_read, cost, priced_turns, unpriced_turns) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15) \
+             cache_read, cost, priced_turns, unpriced_turns, project, worktree) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17) \
          ON CONFLICT(bucket_start, provider, credential, model, cwd, purpose, ephemeral, \
              subscription) \
          DO UPDATE SET \
@@ -6730,6 +6820,8 @@ fn insert_usage(connection: &Connection, entry: &LedgerEntry) -> Result<(), Sess
             cost,
             priced,
             unpriced,
+            place.project,
+            place.worktree,
         ],
     )?;
     Ok(())
@@ -7234,6 +7326,9 @@ fn migrate_to_current(
         }
         if step.to == 66 {
             local_sessions::retire_remote_workspaces(&transaction)?;
+        }
+        if step.to == 69 {
+            usage_place::backfill(&transaction)?;
         }
         transaction.pragma_update(None, "user_version", step.to)?;
         MIGRATION.report(MigrationEvent::Phase {
@@ -8633,10 +8728,14 @@ fn ranked_session_slices(usage: HashMap<String, StoredTokenUsage>) -> Vec<Sessio
 }
 
 fn usage_identity(row: &Row<'_>) -> Result<SessionIdentity, SessionError> {
+    let cwd: String = row.get(2)?;
+    let place = usage_place::place(&cwd);
     Ok(SessionIdentity {
         id: id_from_row(row, 0)?,
         title: row.get(1)?,
-        cwd: row.get(2)?,
+        project: place.project.clone(),
+        worktree: place.worktree.clone(),
+        cwd,
         model: row.get(3)?,
         updated_at: row.get(4)?,
     })
@@ -8721,10 +8820,11 @@ pub(crate) fn merge_tool_bucket(
         None => Latency::default(),
     };
     latency.merge(entry.latency);
+    let place = usage_place::place(entry.cwd);
     connection.execute(
         "INSERT INTO tool_ledger (bucket_start, tool, source, cwd, outcome, calls, \
-             duration_ms, tokens, latency) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) \
+             duration_ms, tokens, latency, project, worktree) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) \
          ON CONFLICT(bucket_start, tool, source, cwd, outcome) \
          DO UPDATE SET \
              calls = calls + excluded.calls, \
@@ -8741,6 +8841,8 @@ pub(crate) fn merge_tool_bucket(
             to_i64(entry.duration_ms, "tool_ledger.duration_ms")?,
             to_i64(entry.tokens, "tool_ledger.tokens")?,
             latency.encode(),
+            place.project,
+            place.worktree,
         ],
     )?;
     Ok(())
@@ -9084,6 +9186,7 @@ mod tests {
     const CHILD_TASK: &str = "child-task";
     const OTHER_CHILD_TASK: &str = "other-child-task";
     const WORKTREE_ORIGINS_DOWNGRADE: &str = concat!(
+        usage_place_downgrade!(),
         remote_content_downgrade!(),
         credential_tables_downgrade!(),
         local_sessions_downgrade!(),
@@ -9097,6 +9200,7 @@ mod tests {
     );
     const WORKTREE_ORIGINS_PREVIOUS_SCHEMA: i64 = 58;
     const MAIL_REQUESTS_DOWNGRADE: &str = concat!(
+        usage_place_downgrade!(),
         remote_content_downgrade!(),
         credential_tables_downgrade!(),
         local_sessions_downgrade!(),
@@ -9105,6 +9209,7 @@ mod tests {
     );
     const MAIL_REQUESTS_PREVIOUS_SCHEMA: i64 = 63;
     const BROWSER_PROFILES_DOWNGRADE: &str = concat!(
+        usage_place_downgrade!(),
         remote_content_downgrade!(),
         credential_tables_downgrade!(),
         local_sessions_downgrade!(),
@@ -9114,6 +9219,7 @@ mod tests {
     );
     const BROWSER_PROFILES_PREVIOUS_SCHEMA: i64 = 62;
     const CALL_STATE_DOWNGRADE: &str = concat!(
+        usage_place_downgrade!(),
         remote_content_downgrade!(),
         credential_tables_downgrade!(),
         local_sessions_downgrade!(),
@@ -9122,6 +9228,11 @@ mod tests {
     const CALL_STATE_PREVIOUS_SCHEMA: i64 = 64;
     const LOCAL_SESSIONS_PREVIOUS_SCHEMA: i64 = 65;
     const CREDENTIAL_TABLES_PREVIOUS_SCHEMA: i64 = 66;
+    const USAGE_PLACE_PREVIOUS_SCHEMA: i64 = 68;
+    const USAGE_PLACE_TABLES: [&str; 3] = ["usage_ledger", "tool_ledger", "cache_warm_episodes"];
+    const USAGE_PLACE_NESTED: &str = "src";
+    const OLD_ROWS_PLACED: &str =
+        "a row recorded before schema 69 must be placed in its project and worktree";
     const CREDENTIAL_TABLES: [&str; 4] = [
         "credential_health",
         "credential_switches",
@@ -9166,6 +9277,7 @@ mod tests {
     const OLD_CALL_KEPT: &str =
         "a call journaled before schema 65 must load as it was, uncharged and not started";
     const MEMORY_DOWNGRADE: &str = concat!(
+        usage_place_downgrade!(),
         remote_content_downgrade!(),
         credential_tables_downgrade!(),
         local_sessions_downgrade!(),
@@ -9182,6 +9294,7 @@ mod tests {
         "an entry stored before schema 62 must load with its body and no provenance";
     const OLD_RUN_KEPT: &str = "a run stored before schema 62 must load with empty counts";
     const MESSAGING_DOWNGRADE: &str = concat!(
+        usage_place_downgrade!(),
         remote_content_downgrade!(),
         credential_tables_downgrade!(),
         local_sessions_downgrade!(),
@@ -9202,6 +9315,7 @@ mod tests {
     const JOURNAL_CURRENT: &str = "current";
     const JOURNAL_STALE: &str = "stale";
     const BOARD_DOWNGRADE: &str = concat!(
+        usage_place_downgrade!(),
         remote_content_downgrade!(),
         credential_tables_downgrade!(),
         local_sessions_downgrade!(),
@@ -9218,6 +9332,7 @@ mod tests {
     );
     const BOARD_PREVIOUS_SCHEMA: i64 = 54;
     const COMMIT_ORIGINS_DOWNGRADE: &str = concat!(
+        usage_place_downgrade!(),
         remote_content_downgrade!(),
         credential_tables_downgrade!(),
         local_sessions_downgrade!(),
@@ -9235,6 +9350,7 @@ mod tests {
     );
     const COMMIT_ORIGINS_PREVIOUS_SCHEMA: i64 = 53;
     const TOOL_CALL_RECORD_DOWNGRADE: &str = concat!(
+        usage_place_downgrade!(),
         remote_content_downgrade!(),
         credential_tables_downgrade!(),
         local_sessions_downgrade!(),
@@ -12474,6 +12590,8 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         for source in before.iter().filter(|row| row.cwd == CWD) {
             let mut expected = source.clone();
             expected.cwd = RELOCATION_DESTINATION.into();
+            expected.project = RELOCATION_DESTINATION.into();
+            expected.worktree = RELOCATION_DESTINATION.into();
             if let Some(destination) = before.iter().find(|row| {
                 row.cwd == RELOCATION_DESTINATION
                     && row.bucket_start == source.bucket_start
@@ -15516,7 +15634,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         for tool in ["code_context", "code_refs", "code_map"] {
             connection
                 .execute(
-                    "INSERT INTO tool_ledger VALUES (0, ?1, 'builtin', ?2, 'success', 1, 1, 1, x'')",
+                    "INSERT INTO tool_ledger VALUES (0, ?1, 'builtin', ?2, 'success', 1, 1, 1, x'', ?2, ?2)",
                     params![tool, CWD],
                 )
                 .unwrap();
@@ -17116,6 +17234,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         let connection = &database.connection;
         connection
             .execute_batch(concat!(
+                usage_place_downgrade!(),
                 remote_content_downgrade!(),
                 credential_tables_downgrade!(),
                 local_sessions_downgrade!()
@@ -17507,6 +17626,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         database
             .connection
             .execute_batch(concat!(
+                usage_place_downgrade!(),
                 remote_content_downgrade!(),
                 credential_tables_downgrade!(),
                 local_sessions_downgrade!(),
@@ -17866,6 +17986,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         database
             .connection
             .execute_batch(concat!(
+                usage_place_downgrade!(),
                 remote_content_downgrade!(),
                 credential_tables_downgrade!(),
                 local_sessions_downgrade!(),
@@ -18661,6 +18782,7 @@ CREATE TABLE subagent_history_items (
         connection
             .execute_batch(
                 &full_schema()
+                    .replace(USAGE_PLACE_COLUMNS, "")
                     .replace(LOCAL_SESSIONS_SCHEMA, "")
                     .replace(crate::remote_content::TABLE, "")
                     .replace(crate::messages::COMMISSION_ANSWER_SCHEMA, "")
@@ -18799,6 +18921,7 @@ CREATE TABLE subagents (
         connection
             .execute_batch(
                 &full_schema()
+                    .replace(USAGE_PLACE_COLUMNS, "")
                     .replace(LOCAL_SESSIONS_SCHEMA, "")
                     .replace(crate::remote_content::TABLE, "")
                     .replace(crate::messages::COMMISSION_ANSWER_SCHEMA, "")
@@ -19819,15 +19942,16 @@ CREATE TABLE subagents (
                 "INSERT INTO credential_health VALUES ('anthropic', 'work', '[]', 7, 'spent', 1);
                  INSERT INTO usage_ledger (bucket_start, provider, credential, model, cwd, purpose,
                      ephemeral, subscription, input_tokens, output_tokens, cache_creation,
-                     cache_read, cost, priced_turns, unpriced_turns)
+                     cache_read, cost, priced_turns, unpriced_turns, project, worktree)
                      VALUES (0, 'anthropic', 'work', 'model', '/project', 'chat', 0, 1, 1, 2, 3,
-                     4, 0.5, 1, 0);
+                     4, 0.5, 1, 0, '/project', '/project');
                  INSERT INTO cache_warm_episodes (session_id, agent, kind, mode, provider,
                      credential, model, cwd, started_at, ended_at, prompt_tokens, warms,
                      input_tokens, cache_read, cache_creation, warm_cost, subscription, outcome,
-                     saved_tokens, saved_cost, stop_reason)
+                     saved_tokens, saved_cost, stop_reason, project, worktree)
                      VALUES ('s', 'main', 'real', 'auto', 'anthropic', 'work', 'model',
-                     '/project', 1, 2, 3, 1, 4, 5, 6, 0.1, 1, 'hit', 7, 0.2, 'idle');",
+                     '/project', 1, 2, 3, 1, 4, 5, 6, 0.1, 1, 'hit', 7, 0.2, 'idle', '/project',
+                     '/project');",
             )
             .unwrap();
         database
@@ -19842,6 +19966,7 @@ CREATE TABLE subagents (
         database
             .connection
             .execute_batch(concat!(
+                usage_place_downgrade!(),
                 remote_content_downgrade!(),
                 credential_tables_downgrade!()
             ))
@@ -19867,5 +19992,76 @@ CREATE TABLE subagents (
             before,
             "{CREDENTIAL_ROWS_KEPT}"
         );
+    }
+
+    #[test]
+    fn usage_places_migrate_from_sixty_eight_placing_every_ledger_row() {
+        let (_repos, base) = crate::checkout::fixture::canonical_tempdir();
+        let (main, worktree) = crate::checkout::fixture::linked_pair(&base);
+        let nested = worktree.join(USAGE_PLACE_NESTED);
+        fs::create_dir_all(&nested).unwrap();
+        let (_temp, state) = state_dir();
+        let database = SessionDatabase::open_state(&state).unwrap();
+        for cwd in [nested.to_string_lossy().as_ref(), CWD] {
+            database
+                .connection
+                .execute_batch(&format!(
+                    "INSERT INTO usage_ledger (bucket_start, provider, model, cwd, purpose,
+                         ephemeral, subscription, input_tokens, output_tokens, cache_creation,
+                         cache_read, cost, priced_turns, unpriced_turns)
+                         VALUES (0, 'anthropic', 'model', '{cwd}', 'chat', 0, 0, 1, 2, 3, 4, 0.5,
+                         1, 0);
+                     INSERT INTO tool_ledger (bucket_start, tool, source, cwd, outcome, calls,
+                         duration_ms, tokens, latency)
+                         VALUES (0, 'shell', 'native', '{cwd}', 'ok', 1, 1, 1, x'');
+                     INSERT INTO cache_warm_episodes (session_id, agent, kind, mode, provider,
+                         credential, model, cwd, started_at, ended_at, prompt_tokens, warms,
+                         input_tokens, cache_read, cache_creation, warm_cost, subscription,
+                         outcome, saved_tokens, saved_cost, stop_reason)
+                         VALUES ('s', 'main', 'real', 'auto', 'anthropic', '', 'model', '{cwd}',
+                         1, 2, 3, 1, 4, 5, 6, 0.1, 1, 'saved', 7, 0.2, 'idle');"
+                ))
+                .unwrap();
+        }
+        database
+            .connection
+            .execute_batch(USAGE_PLACE_DOWNGRADE)
+            .unwrap();
+        database
+            .connection
+            .pragma_update(None, "user_version", USAGE_PLACE_PREVIOUS_SCHEMA)
+            .unwrap();
+        drop(database);
+
+        let migrated = SessionDatabase::open_state(&state).unwrap();
+        let (_fresh_temp, fresh_state) = state_dir();
+        let fresh = SessionDatabase::open_state(&fresh_state).unwrap();
+
+        assert_eq!(
+            schema_objects(&migrated),
+            schema_objects(&fresh),
+            "{MIGRATED_MATCHES_FRESH}"
+        );
+        let (main, worktree) = (main.to_string_lossy(), worktree.to_string_lossy());
+        for table in USAGE_PLACE_TABLES {
+            let placed: Vec<(String, String)> = migrated
+                .connection
+                .prepare(&format!(
+                    "SELECT project, worktree FROM {table} ORDER BY cwd = '{CWD}'"
+                ))
+                .unwrap()
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            assert_eq!(
+                placed,
+                [
+                    (main.to_string(), worktree.to_string()),
+                    (CWD.to_owned(), CWD.to_owned())
+                ],
+                "{table}: {OLD_ROWS_PLACED}"
+            );
+        }
     }
 }

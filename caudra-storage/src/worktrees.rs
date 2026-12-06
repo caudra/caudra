@@ -19,7 +19,7 @@ use crate::sessions::{
 };
 use crate::state::SCOPE_GLOBAL;
 
-const RECORDED_WORKTREES_KEY: &str = "checkouts.linked";
+pub(crate) const RECORDED_WORKTREES_KEY: &str = "checkouts.linked";
 
 /// Recorded linked worktrees by root.
 type Recorded = BTreeMap<String, RecordedWorktree>;
@@ -1085,11 +1085,11 @@ mod tests {
         reconcile_removed(&state_dir).unwrap();
 
         assert_eq!(cwd_of(&state_dir, moving), main, "{NOT_BACK}");
-        assert_eq!(usage_projects(&ledger), [alias.to_string_lossy()]);
+        assert_eq!(usage_cwds(&ledger), [alias.to_string_lossy()]);
         drop(lease);
         reconcile_removed(&state_dir).unwrap();
         assert_eq!(cwd_of(&state_dir, open), main, "{NOT_BACK}");
-        assert_eq!(usage_projects(&ledger), [main.to_string_lossy()]);
+        assert_eq!(usage_cwds(&ledger), [main.to_string_lossy()]);
     }
 
     /// A removal remembers a session leaving the worktree after a pass read
@@ -1133,14 +1133,15 @@ mod tests {
         ledger
     }
 
-    fn usage_projects(ledger: &UsageLedger) -> Vec<String> {
-        ledger
-            .lifetime()
+    fn usage_cwds(ledger: &UsageLedger) -> Vec<String> {
+        let mut cwds: Vec<String> = ledger
+            .buckets(None)
             .unwrap()
-            .by_project
             .into_iter()
-            .map(|project| project.label)
-            .collect()
+            .map(|bucket| bucket.cwd)
+            .collect();
+        cwds.dedup();
+        cwds
     }
 
     #[test]
@@ -1160,7 +1161,7 @@ mod tests {
         .unwrap();
 
         assert_eq!(cwd_of(&state_dir, id), main);
-        assert_eq!(usage_projects(&ledger), [main.to_string_lossy()]);
+        assert_eq!(usage_cwds(&ledger), [main.to_string_lossy()]);
     }
 
     /// The second session's lease belongs to another state directory, so it
@@ -1194,7 +1195,7 @@ mod tests {
 
         assert!(result.is_err(), "{result:?}");
         assert_eq!(cwd_of(&state_dir, moving), main);
-        assert_eq!(usage_projects(&ledger), [main.to_string_lossy()]);
+        assert_eq!(usage_cwds(&ledger), [main.to_string_lossy()]);
         assert_eq!(cwd_of(&state_dir, stuck), nested, "{NOT_MOVED}");
     }
 
