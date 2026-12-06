@@ -1,8 +1,7 @@
 //! What a resumed session's runtime takes back from storage before it serves. The startup rules
 //! run first: firings the previous process left running end as `interrupted`, and waiting
 //! `armed`, `idle`, `needs_input` and `schedule` events are dropped, because resume fires `armed`
-//! and schedules catch up. Then come the consumed messages finished firings still hand back, the
-//! bindings to arm again, the one-shot events to queue again ahead of `armed` with reason
+//! and schedules catch up. Then come the bindings to arm again, the one-shot events to queue again ahead of `armed` with reason
 //! `resume`, the outbox items to return, and the newest firings for the mirror.
 
 use caudra_hooks::event::Event;
@@ -10,7 +9,6 @@ use caudra_hooks::matcher::first_match;
 use caudra_hooks::meta::Trigger;
 use caudra_hooks::request::HookError;
 use caudra_hooks::snapshot::{FiringSummary, MAX_RECENT_FIRINGS};
-use caudra_storage::hooks::HookRelease;
 use tracing::info;
 
 use super::manager::Topics;
@@ -25,7 +23,6 @@ pub const REQUEST_CUT: &str = "its request was too large to keep, so it cannot b
 pub const UNREADABLE_REQUEST: &str = "its stored request no longer reads as a delivery";
 
 pub(super) struct Restored {
-    pub(super) releases: Vec<HookRelease>,
     pub(super) bindings: Vec<BindingRecord>,
     pub(super) pending: Vec<PendingFiring>,
     pub(super) outbox: Vec<QueuedDelivery>,
@@ -35,16 +32,14 @@ pub(super) struct Restored {
 /// Applies the startup rules, then loads what the runtime takes back.
 pub(super) async fn load(store: &HookStore) -> Result<Restored, HookError> {
     let startup = store.interrupt().await?;
-    if startup.interrupted > 0 || startup.dropped > 0 || !startup.releases.is_empty() {
+    if startup.interrupted > 0 || startup.dropped > 0 {
         info!(
             interrupted = startup.interrupted,
             dropped = startup.dropped,
-            releases = startup.releases.len(),
             "hook firings lost with the previous process"
         );
     }
     Ok(Restored {
-        releases: startup.releases,
         bindings: store.load_bindings().await?,
         pending: store.load_pending().await?,
         outbox: store.load_outbox().await?,
@@ -149,7 +144,6 @@ mod tests {
                 trigger: TriggerKind::GoalFinished,
                 trigger_index: 0,
                 event_key: None,
-                consumed: false,
                 status: FiringStatus::Queued,
                 reason: None,
                 error: None,

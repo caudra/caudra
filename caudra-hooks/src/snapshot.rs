@@ -75,7 +75,6 @@ text_enum! {
         Running = "running",
         Completed = "completed",
         Skipped = "skipped",
-        Released = "released",
         Failed = "failed",
         RateLimited = "rate_limited",
         Cancelled = "cancelled",
@@ -229,8 +228,6 @@ pub struct TriggerView {
     pub next_due: Option<i64>,
     /// When the pending `after` delay of an `idle` or `needs_input` trigger runs out.
     pub after_until: Option<i64>,
-    /// Matching messages go to the hook instead of the model.
-    pub consumes: bool,
 }
 
 /// One hook this session registered: its handler, its arming and what it is doing. The handler's
@@ -280,10 +277,8 @@ pub struct FiringSummary {
     pub trigger_index: u32,
     /// The delivery a message event carries.
     pub event_key: Option<String>,
-    /// The firing owns the message it handles.
-    pub consumed: bool,
     pub status: FiringStatus,
-    /// Why it skipped, released, was dropped or was interrupted.
+    /// Why it skipped, was dropped or was interrupted.
     pub reason: Option<String>,
     pub error: Option<ErrorView>,
     /// How many firings the row stands for, counting the quiet skips it absorbed.
@@ -570,7 +565,6 @@ mod tests {
             trigger: TriggerKind::GoalFinished,
             trigger_index: 1,
             event_key: None,
-            consumed: false,
             status: FiringStatus::Failed,
             reason: None,
             error: Some(ErrorView {
@@ -624,7 +618,6 @@ mod tests {
                 kind: TriggerKind::Schedule,
                 next_due: Some(NOW + HOUR),
                 after_until: None,
-                consumes: false,
             }],
             limits: Some(HookLimits {
                 cooldown: Duration::from_secs(60),

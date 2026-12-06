@@ -203,8 +203,6 @@ pub struct MessageDetail {
     pub thread: Option<MessageThread>,
     pub admission: Admission,
     pub delivery: Delivery,
-    /// Whether this hook took the message instead of the model.
-    pub consumed: bool,
 }
 
 /// The keys of a thread reply's first message and of the message it answers.
@@ -626,7 +624,6 @@ mod tests {
             }),
             admission: Admission::Held,
             delivery: Delivery::CatchUp,
-            consumed: true,
         })
     }
 
@@ -749,7 +746,6 @@ mod tests {
         "thread": {"root": ROOT_MESSAGE_ID, "parent": MESSAGE_ID},
         "admission": "held",
         "delivery": "catch_up",
-        "consumed": true,
     }); "message_received")]
     #[test_case(work_finished_detail() => json!({
         "trigger": "work_finished",
@@ -886,7 +882,6 @@ mod tests {
         }
         assert_eq!(view["trigger"], json!("message_received"));
         assert_eq!(view["at"], json!(AT));
-        assert_eq!(view["consumed"], json!(true));
         assert!(view["session"]["title"].get(UNTRUSTED_TAG).is_some());
         assert!(view["session"]["goal"].is_object());
     }

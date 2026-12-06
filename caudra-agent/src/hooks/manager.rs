@@ -2,9 +2,7 @@
 //! signals to their triggers, keeps each hook's queue, starts firings on their own threads,
 //! answers their host calls, and journals everything as it happens. It publishes the mirror before
 //! each event, owns the pause latch and the delivery counters, and answers outbox claims in order
-//! with the signals sent before them. A reply and the release of a consumed message run off the
-//! actor, which serves on until they end. A firing's row holds the message it consumed until it
-//! keeps it or a release succeeds, so no crash loses one.
+//! with the signals sent before them.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::mem;
@@ -17,9 +15,7 @@ use caudra_hooks::args;
 use caudra_hooks::engine::{
     ErrorKind, FiringEnd, FiringOutcome, Program, StopKind, called_host_functions, warm,
 };
-use caudra_hooks::event::{
-    ArmedReason, Event, EventDetail, IdleDetail, InputKind, MessageDetail, SessionView,
-};
+use caudra_hooks::event::{ArmedReason, Event, EventDetail, IdleDetail, InputKind, SessionView};
 use caudra_hooks::host::{
     ActionReply, ActionRequest, CallSite, DeliveryMode, Failure, FailureKind, GoalSet, HostError,
     HostResult, Interruption, request_hash,
@@ -36,8 +32,8 @@ use caudra_hooks::snapshot::{
 use caudra_hooks::spec::{HookKind, HookSpec};
 use caudra_storage::StateDir;
 use caudra_storage::hooks::{
-    FiringError as StoredFiringError, HookActionEnd, HookEventSeen, HookFiringEnd, HookRelease,
-    NewHookAction, NewHookFiring, StateCommit,
+    FiringError as StoredFiringError, HookActionEnd, HookFiringEnd, NewHookAction, NewHookFiring,
+    StateCommit,
 };
 use caudra_storage::id::{FiringId, SessionId};
 use caudra_storage::sessions::StoredHookControls;
@@ -60,9 +56,7 @@ use super::handle::{Command, HookHandle, Inbox, Requester, Shared};
 #[cfg(test)]
 use super::host::Hold;
 use super::host::{FiringHost, FiringJob, Stop, shut_down, spawn_firing};
-use super::messaging::{
-    Matched, Messaging, Observed, ReleaseError, Watching, commission_event_key,
-};
+use super::messaging::{Matched, Messaging, Observed, Watching, commission_event_key};
 use super::outbox::{Outbox, Pending, Pushed};
 use super::registry;
 use super::reminder::{pause_cause, quoted};
@@ -71,7 +65,6 @@ use super::store::{
     BindingMarks, FiringScope, HookStore, Mirrored, PendingFiring, QueuedDelivery, session_controls,
 };
 use super::work_finished::{self, WorkRoute, WorkWatch};
-use crate::peers::MessageKey;
 
 /// Firings that run at once in one session.
 pub const MAX_RUNNING_FIRINGS: usize = 4;
@@ -258,7 +251,7 @@ impl Refusal {
 }
 
 /// How a firing's end is journaled:
-/// - completed, skipped and released firings commit their state;
+/// - completed and skipped firings commit their state;
 /// - failed and stopped ones are `failed`, with the error's kind;
 /// - a limit defers a one-shot event, which keeps its queue waiting, and records a recurring
 ///   one as `rate_limited`;
@@ -302,12 +295,8 @@ struct Manager {
     order: u64,
     stopping: Option<flume::Sender<()>>,
     messaging: Option<Arc<dyn Messaging>>,
-    /// Counts the attaches, so a release the previous session refused goes to the next one.
+    /// Counts the attaches, so a check through an earlier session is told apart.
     attachment: u64,
-    /// The firings' consumed messages to release once a session is attached.
-    releases: Vec<HookRelease>,
-    /// Releases in flight. Shutdown waits for them, so none is handed back twice.
-    releasing: usize,
     work: WorkWatch,
     #[cfg(test)]
     hold: Option<Hold>,
@@ -422,8 +411,6 @@ impl Manager {
             stopping: None,
             messaging: None,
             attachment: 0,
-            releases: Vec::new(),
-            releasing: 0,
             work: WorkWatch::default(),
             #[cfg(test)]
             hold: None,
@@ -479,7 +466,7 @@ impl Manager {
                 }
                 Some(Err(_)) => break,
             }
-            if self.stopping.is_some() && self.running.is_empty() && self.releasing == 0 {
+            if self.stopping.is_some() && self.running.is_empty() {
                 break;
             }
         }
@@ -567,25 +554,12 @@ impl Manager {
                     self.pump().await;
                 }
             }
-            Command::Observed(observed) if self.stopping.is_some() => {
-                if observed
-                    .matches
-                    .iter()
-                    .any(|matched| matched.taken.is_some())
-                {
-                    self.hand_back(&observed.key);
-                }
-            }
+            Command::Observed(_) if self.stopping.is_some() => {}
             Command::Observed(observed) => {
                 self.observed(*observed).await;
                 self.pump().await;
             }
             Command::Messaging { messaging, booting } => self.attach(messaging, booting),
-            Command::Released {
-                release,
-                attachment,
-                outcome,
-            } => self.released(release, attachment, outcome).await,
             Command::WorkChecked {
                 attachment,
                 checked,
@@ -627,13 +601,11 @@ impl Manager {
     /// fails to resume is disarmed.
     async fn restore(&mut self, restored: Restored) {
         let Restored {
-            releases,
             bindings,
             pending,
             outbox,
             recent,
         } = restored;
-        self.releases.extend(releases);
         for firing in recent.iter().rev() {
             self.last_firings
                 .insert(firing.hook.clone(), firing.clone());
@@ -1593,15 +1565,15 @@ impl Manager {
                 .event_seen(name.clone(), key.clone())
                 .await
             {
-                Ok(HookEventSeen::Unseen) => {}
-                Ok(HookEventSeen::Holding | HookEventSeen::Handed) => continue,
+                Ok(false) => {}
+                Ok(true) => continue,
                 Err(error) => {
                     warn!(session = %self.shared.session_id, hook = name, event_key = key, %error, "hook event not checked");
                     continue;
                 }
             }
             if let Some(queued) = self
-                .record(&name, index, detail.clone(), Some(key.clone()), None)
+                .record(&name, index, detail.clone(), Some(key.clone()))
                 .await
             {
                 self.enqueue(queued).await;
@@ -1611,134 +1583,54 @@ impl Manager {
 
     /// Records an event for trigger `index` of `name` and queues it.
     async fn route(&mut self, name: &str, index: usize, detail: EventDetail) {
-        if let Some(queued) = self.record(name, index, detail, None, None).await {
+        if let Some(queued) = self.record(name, index, detail, None).await {
             self.enqueue(queued).await;
         }
     }
 
     /// Routes a message the session offered to each hook it matched, once per message and
-    /// admission. A message taken again is never left taken: it is settled while a firing of its
-    /// hook holds it, and handed back otherwise.
+    /// admission.
     async fn observed(&mut self, observed: Observed) {
         let Observed {
-            key,
             event_key,
             detail,
             matches,
         } = observed;
-        for Matched {
-            hook: name,
-            index,
-            taken,
-        } in matches
-        {
-            let seen = match self
+        for Matched { hook: name, index } in matches {
+            match self
                 .shared
                 .store
                 .event_seen(name.clone(), event_key.clone())
                 .await
             {
-                Ok(seen) => seen,
-                Err(error) => {
-                    warn!(session = %self.shared.session_id, hook = name, %error, "hook message event not checked");
-                    HookEventSeen::Handed
-                }
-            };
-            match (seen, taken) {
-                (HookEventSeen::Unseen, taken) => {
-                    self.route_message(
-                        &name,
-                        index,
-                        detail.clone(),
-                        &key,
-                        event_key.clone(),
-                        taken,
-                    )
-                    .await;
-                }
-                (HookEventSeen::Holding, Some(_)) => {
-                    if let Some(messaging) = &self.messaging {
-                        messaging.settle(&key, &name);
+                Ok(true) => {}
+                Ok(false) => {
+                    let event = EventDetail::MessageReceived(detail.clone());
+                    if let Some(queued) = self
+                        .record(&name, index, event, Some(event_key.clone()))
+                        .await
+                    {
+                        self.enqueue(queued).await;
                     }
                 }
-                (HookEventSeen::Handed, Some(_)) => self.hand_back(&key),
-                (HookEventSeen::Holding | HookEventSeen::Handed, None) => {}
+                Err(error) => {
+                    warn!(session = %self.shared.session_id, hook = name, %error, "hook message event not checked");
+                }
             }
-        }
-    }
-
-    /// Records and queues a message event. Once the firing's row holds the message its
-    /// hook took, the session lets go of it; when the session queued it for its model
-    /// again instead, or none is attached, the firing gives it up. A taken message nothing
-    /// records goes back at once.
-    async fn route_message(
-        &mut self,
-        name: &str,
-        index: usize,
-        mut detail: MessageDetail,
-        key: &MessageKey,
-        event_key: String,
-        delivery: Option<String>,
-    ) {
-        if delivery.is_some() && self.recheck(name).await.is_some() {
-            self.hand_back(key);
-            return;
-        }
-        let consumed = delivery.is_some();
-        detail.consumed = consumed;
-        let recorded = self
-            .record(
-                name,
-                index,
-                EventDetail::MessageReceived(detail),
-                Some(event_key),
-                delivery,
-            )
-            .await;
-        let Some(mut queued) = recorded else {
-            if consumed {
-                self.hand_back(key);
-            }
-            return;
-        };
-        if queued.summary.consumed
-            && !self
-                .messaging
-                .as_ref()
-                .is_some_and(|messaging| messaging.settle(key, name))
-        {
-            self.give_up(&mut queued).await;
-        }
-        self.enqueue(queued).await;
-    }
-
-    /// The session queued the message for its model again, so the firing no longer holds it.
-    async fn give_up(&mut self, queued: &mut Queued) {
-        if let EventDetail::MessageReceived(message) = &mut queued.event.detail {
-            message.consumed = false;
-        }
-        queued.summary.consumed = false;
-        let fire_id = queued.summary.fire_id.clone();
-        let event = queued.event.to_tagged().to_string();
-        if let Err(error) = self.shared.store.downgrade_firing(fire_id, event).await {
-            warn!(session = %self.shared.session_id, fire_id = queued.summary.fire_id, %error, "hook firing still holds a message it gave up");
         }
     }
 
     /// Records an event for trigger `index` of `name`, with the key a message event is
-    /// deduplicated by and the delivery of a message its hook took. `None` when it could
-    /// not.
+    /// deduplicated by. `None` when it could not.
     async fn record(
         &mut self,
         name: &str,
         index: usize,
         detail: EventDetail,
         event_key: Option<String>,
-        delivery: Option<String>,
     ) -> Option<Queued> {
         let armed = self.armed.get(name)?;
         let trigger = armed.entry.meta.triggers.get(index).map(Trigger::kind)?;
-        let consumed = delivery.is_some();
         let now = self.shared.clock.now_ms();
         let fire_id = FiringId::generate().to_string();
         let event = Event {
@@ -1754,7 +1646,6 @@ impl Manager {
             trigger,
             trigger_index: trigger_index(index),
             event_key: event_key.clone(),
-            consumed,
             status: FiringStatus::Queued,
             reason: None,
             error: None,
@@ -1779,9 +1670,8 @@ impl Manager {
             trigger_index: summary.trigger_index,
             event: event.to_tagged().to_string(),
             event_key,
-            consumed,
         };
-        if let Err(error) = self.shared.store.insert_firing(firing, delivery).await {
+        if let Err(error) = self.shared.store.insert_firing(firing).await {
             warn!(session = %self.shared.session_id, hook = name, %error, "hook event not recorded");
             return None;
         }
@@ -2324,8 +2214,7 @@ impl Manager {
     }
 
     /// Records a firing's final status and shows the row storage kept, which may have absorbed
-    /// the hook's previous quiet skip. An ending that does not keep the firing's consumed
-    /// message hands it back.
+    /// the hook's previous quiet skip.
     async fn finish_row(
         &mut self,
         fire_id: &str,
@@ -2345,12 +2234,6 @@ impl Manager {
                 self.shared
                     .publish_outbox(&outbox, self.shared.clock.now_ms());
             }
-        }
-        if let Some(delivery) = finished.release {
-            self.release(HookRelease {
-                fire_id: fire_id.to_owned(),
-                delivery,
-            });
         }
         match store.load_summary(fire_id.to_owned()).await {
             Ok(Some(summary)) => self.show_firing(summary, finished.absorbed),
@@ -2385,8 +2268,7 @@ impl Manager {
         }
     }
 
-    /// Messages through `messaging` from now on, and releases what waited for a session.
-    /// Attached while `booting`, its observer saw the waiting messages before anything armed,
+    /// Messages through `messaging` from now on. Attached while `booting`, its observer saw the waiting messages before anything armed,
     /// so it sees them again.
     fn attach(&mut self, messaging: Option<Arc<dyn Messaging>>, booting: bool) {
         if booting && let Some(messaging) = &messaging {
@@ -2394,81 +2276,9 @@ impl Manager {
         }
         self.messaging = messaging;
         self.attachment += 1;
-        self.release_waiting();
     }
 
-    fn release_waiting(&mut self) {
-        if self.messaging.is_some() {
-            for release in mem::take(&mut self.releases) {
-                self.release(release);
-            }
-        }
-    }
-
-    /// Undoes the take of a message no firing holds, which its session still has. With no
-    /// session attached there is nothing to undo: detaching returned every message the session
-    /// had not settled.
-    fn hand_back(&self, key: &MessageKey) {
-        if let Some(messaging) = &self.messaging {
-            messaging.give_back(key);
-        }
-    }
-
-    /// Hands a firing's consumed message back to the session off the actor, or keeps it until
-    /// one is attached. While the runtime stops, the firing's row keeps it for the next start.
-    fn release(&mut self, release: HookRelease) {
-        if self.stopping.is_some() {
-            return;
-        }
-        let Some(messaging) = &self.messaging else {
-            self.releases.push(release);
-            return;
-        };
-        let releasing = messaging.release(&release.delivery);
-        let (commands, attachment) = (self.shared.commands.clone(), self.attachment);
-        self.releasing += 1;
-        smol::spawn(async move {
-            let outcome = releasing.await;
-            let _ = commands.send(Command::Released {
-                release,
-                attachment,
-                outcome,
-            });
-        })
-        .detach();
-    }
-
-    /// A release that succeeded, or that no release can ever read, frees the firing's row of
-    /// the delivery. One the session refused waits for the next session, or goes at once to a
-    /// session attached since.
-    async fn released(
-        &mut self,
-        release: HookRelease,
-        attachment: u64,
-        outcome: Result<(), ReleaseError>,
-    ) {
-        self.releasing = self.releasing.saturating_sub(1);
-        if let Err(error) = &outcome {
-            warn!(session = %self.shared.session_id, fire_id = release.fire_id, %error, "consumed message not handed back");
-        }
-        match outcome {
-            Err(ReleaseError::Refused(_)) => {
-                self.releases.push(release);
-                if attachment != self.attachment {
-                    self.release_waiting();
-                }
-            }
-            Ok(()) | Err(ReleaseError::Unreadable(_)) => {
-                let fire_id = release.fire_id;
-                if let Err(error) = self.shared.store.clear_delivery(fire_id.clone()).await {
-                    warn!(session = %self.shared.session_id, fire_id, %error, "released message not forgotten");
-                }
-            }
-        }
-    }
-
-    /// Publishes what the message observers match against, keeping whether a session is
-    /// attached: nothing once the runtime stops.
+    /// Publishes what the message observers match against: nothing once the runtime stops.
     fn watch(&self) {
         let armed: Vec<(String, Arc<HookEntry>)> = self
             .armed
@@ -2484,12 +2294,7 @@ impl Manager {
             })
             .map(|(name, armed)| (name.clone(), Arc::clone(&armed.entry)))
             .collect();
-        let paused = self.latch().is_some();
-        self.shared.watching.rcu(|watching| Watching {
-            attached: watching.attached,
-            paused,
-            armed: armed.clone(),
-        });
+        self.shared.watching.store(Arc::new(Watching { armed }));
     }
 
     /// Fires due `after` delays, decides schedules, checks the published work when it is due,
@@ -2800,7 +2605,6 @@ impl Manager {
                             .find(|timer| timer.trigger_index == index)
                     })
                     .map(|timer| timer.until),
-                consumes: matches!(trigger, Trigger::MessageReceived(filter) if filter.consume),
             })
             .collect()
     }
@@ -2906,8 +2710,8 @@ impl WorkRoute for Manager {
             .event_seen(name.to_owned(), key.clone())
             .await
         {
-            Ok(HookEventSeen::Unseen) => {}
-            Ok(HookEventSeen::Holding | HookEventSeen::Handed) => return true,
+            Ok(false) => {}
+            Ok(true) => return true,
             Err(error) => {
                 warn!(session = %self.shared.session_id, hook = name, %error, "hook work event not checked");
                 return false;
@@ -2916,7 +2720,7 @@ impl WorkRoute for Manager {
         if !self.armed.contains_key(name) || self.queued_events() >= MAX_QUEUED_EVENTS {
             return false;
         }
-        let Some(queued) = self.record(name, index, detail, Some(key), None).await else {
+        let Some(queued) = self.record(name, index, detail, Some(key)).await else {
             return false;
         };
         self.enqueue(queued).await;
@@ -3099,8 +2903,8 @@ mod tests {
     use crate::hooks::reminder::{MAX_REMINDER_BYTES, MAX_ROWS};
     use crate::hooks::store::stored_controls;
     use crate::hooks::testing::save_messages;
-    use crate::hooks::testing::{Answers, FakeMessaging, FakePeer, MessagingCall, delivery};
-    use crate::peers::{FinishedCommission, ObservedMessage, ObservedSender, STATUS_CONSUMED};
+    use crate::hooks::testing::{FakeMessaging, FakePeer};
+    use crate::peers::{FinishedCommission, ObservedMessage, ObservedSender};
     use crate::permissions::{
         DECISION_SOURCE_AUTO, DECISION_SOURCE_YOLO, PermissionArgumentConstraint,
         PermissionLifetime, PermissionManager, PermissionRequest, PermissionRuleRecord,
@@ -3281,19 +3085,10 @@ state.seen = ["late"];"#;
     const ABANDONED_REFUSES: &str = "an abandoned runtime must answer its waiting claims";
 
     const TAKER: &str = "taker";
-    const RIVAL: &str = "understudy";
     const ONLOOKER: &str = "onlooker";
-    const CONSUMING: &str = r#"{ kind: "message_received", consume: true }"#;
-    const ANY_ADMISSION: &str = r#"{ kind: "message_received", admissions: ["held", "queued"] }"#;
-    const FROM_SCRIPTS: &str =
-        r#"{ kind: "message_received", scripts: ["nightly-ci"], consume: true }"#;
-    const SCRIPT_LABEL: &str = "nightly-ci";
-    const OTHER_LABEL: &str = "deploy";
+    const RECEIVED: &str = r#"{ kind: "message_received" }"#;
     const LEAD: &str = "@lead";
     const QUESTION: &str = "status?";
-    const SKIP_BODY: &str = r#"skip("nothing to answer");"#;
-    const STOPPING_BODY: &str = "done(String(event.session.title).slice(0, 2));";
-    const CONSUMED_BODY: &str = "state.consumed = event.consumed;";
     const COUNT_BODY: &str = "state.count = (state.count ?? 0) + 1;";
     const COMMISSION_WATCH: &str = r#"{ kind: "commission_finished" }"#;
     const OUTCOME_BODY: &str =
@@ -3303,24 +3098,10 @@ state.seen = ["late"];"#;
     const BUILDER: &str = "@builder";
     const ONCE_PER_COMMISSION: &str =
         "a commission's ending must fire once, however often its outcome mail is offered";
-    const CONSUMED_KEY: &str = "consumed";
     const COUNT_KEY: &str = "count";
-    const NO_SENDER_KEY: &str = "no_sender";
-    const CALLS_OPEN: &str = "the fake session must outlive the test's wait";
-    const KEPT_OR_HANDED_BACK: &str =
-        "only a completed or skipped firing may keep its message; every other ending hands it back";
-    const NOTHING_TAKEN: &str = "a paused or disarmed hook must take nothing";
-    const FIRST_NAME_TAKES: &str = "the first consuming hook by name must take the message";
-    const ONCE_PER_ADMISSION: &str = "a message must fire a trigger once per admission";
-    const TAKEN_AGAIN: &str = "a message taken again must be settled while a firing holds it, and \
-                               handed back once its firing released it";
-    const GIVEN_UP: &str = "a message the session queued again must leave its firing unconsumed";
-    const WAITS_FOR_SESSION: &str = "a release must reach a session attached after it was refused";
-    const UNRECORDED_GOES_BACK: &str = "a message taken that no firing can record must go back";
-    const STALLED: &str = "a runtime held in a settle must answer nothing yet";
-    const GATE_OPEN: &str = "the stalled session must still wait on its gate";
-    const DEFERRAL_KEEPS: &str = "a deferred event must keep its message";
-    const SCRIPT_SENDER: &str = "a script's message must match by label and name no sender";
+    const NEVER_TAKEN: &str = "a hook must never take a message from the model";
+    const ONCE_PER_MESSAGE: &str =
+        "a queued message must fire a trigger once, however often offered";
 
     struct Fixture {
         temp: TempDir,
@@ -3509,49 +3290,18 @@ state.seen = ["late"];"#;
             self.release.send(()).expect(HOLD_CLOSED);
         }
 
-        /// Attaches a fake session that answers as `answers`, and returns the calls it gets.
-        fn attach(&self, answers: Answers) -> flume::Receiver<MessagingCall> {
-            let (messaging, calls) = FakeMessaging::new(answers);
+        fn attach(&self) {
+            let (messaging, _calls) = FakeMessaging::new();
             self.handle.attach(Some(messaging));
-            calls
         }
 
-        /// Offers `message` as the session does, answering the hook that took it.
-        fn offer(&self, message: &ObservedMessage) -> Option<String> {
-            self.handle.message_observer().observe(message)
-        }
-
-        /// Lets [`TAKER`] take `message` through a session whose settle holds the actor until
-        /// the test sends on the returned gate. Returns once the actor waits there, with the
-        /// calls the session gets after the settle.
-        async fn stall(
-            &self,
-            message: &ObservedMessage,
-        ) -> (flume::Sender<()>, flume::Receiver<MessagingCall>) {
-            let (unstall, gate) = flume::unbounded();
-            let calls = self.attach(Answers {
-                gate: Some(gate),
-                ..Answers::default()
-            });
-            self.offer(message);
+        /// Offers `message` as the session does.
+        fn offer(&self, message: &ObservedMessage) {
             assert_eq!(
-                calls.recv_async().await.expect(CALLS_OPEN),
-                settle_call(message, TAKER)
+                self.handle.message_observer().observe(message),
+                None,
+                "{NEVER_TAKEN}"
             );
-            (unstall, calls)
-        }
-
-        /// Waits until each of `names` shows a firing in `status`, in any order.
-        async fn all_in(&self, names: &[&str], status: FiringStatus) {
-            let mut waiting: HashSet<&str> = names.iter().copied().collect();
-            while !waiting.is_empty() {
-                if let HookEvent::Firing { firing, .. } =
-                    self.events.recv_async().await.expect(EVENTS_CLOSED)
-                    && firing.status == status
-                {
-                    waiting.remove(firing.hook.as_str());
-                }
-            }
         }
 
         fn snapshot(&self, name: &str) -> HookSnapshot {
@@ -3792,10 +3542,6 @@ state.seen = ["late"];"#;
         json!({ SEEN_KEY: entries })
     }
 
-    fn disarm(name: &str) -> HookRequest {
-        HookRequest::Disarm { name: name.into() }
-    }
-
     fn message_body() -> String {
         format!(r#"await message("{MESSAGE}");"#)
     }
@@ -3841,7 +3587,6 @@ state.seen = seen;"#
                 trigger,
                 trigger_index: 0,
                 event_key: None,
-                consumed: false,
                 status: FiringStatus::Queued,
                 reason: None,
                 error: None,
@@ -4572,31 +4317,6 @@ state.seen = seen;"#
     }
 
     #[test]
-    fn plan_mode_leaves_a_consuming_hooks_mail_with_the_session() {
-        smol::block_on(async {
-            let fixture = Fixture::new();
-            fixture.script(TAKER, &[CONSUMING], &[], "");
-            let live = fixture.spawn(&[TAKER]).await;
-            let calls = live.attach(Answers::default());
-            let message = from_lead(&FakePeer::default(), 1);
-
-            live.signal(mode(PLAN_MODE));
-            live.barrier().await;
-            live.offer(&message);
-            live.barrier().await;
-
-            assert!(
-                !calls
-                    .try_iter()
-                    .any(|call| matches!(call, MessagingCall::Settle { .. })),
-                "{PLAN_STOPS_HOOKS}"
-            );
-            assert!(live.firings(TAKER).is_empty(), "{PLAN_STOPS_HOOKS}");
-            live.stop().await;
-        });
-    }
-
-    #[test]
     fn a_refusal_during_a_firing_commits_none_of_its_state() {
         smol::block_on(async {
             let fixture = Fixture::new();
@@ -5199,15 +4919,15 @@ state.seen = seen;"#
     fn done_disarms_only_its_caller_and_keeps_deliveries(before: &str, after: &str) {
         smol::block_on(async {
             let fixture = Fixture::new();
-            fixture.script(COURIER, &[ARMED, GOAL_FINISHED, CONSUMING], &[], &format!(
+            fixture.script(COURIER, &[ARMED, GOAL_FINISHED, RECEIVED], &[], &format!(
                 r#"{RECORD_BODY} await message("{MESSAGE}"); {HOLD_BODY} {before}done("{DONE_REASON}");{after}"#
             ));
             fixture.script(WORKER, &[IDLE], &[], RECORD_BODY);
             let live = fixture.spawn(&[COURIER, WORKER]).await;
             let fire_id = live.held().await;
-            let _calls = live.attach(Answers::default());
+            live.attach();
             let peer = FakePeer::default();
-            assert_eq!(live.offer(&from_lead(&peer, 0)).as_deref(), Some(COURIER));
+            live.offer(&from_lead(&peer, 0));
             live.signal(goal_finished());
             live.barrier().await;
             assert!(live.snapshot(COURIER).armed.is_some());
@@ -5228,7 +4948,6 @@ state.seen = seen;"#
             assert!(reminder.contains(DONE_CHANGE));
             assert!(reminder.contains(DONE_REASON));
             assert!(live.reminder(&mut history, false).is_none());
-            assert!(live.offer(&from_lead(&peer, 1)).is_none());
             assert_eq!(
                 live.detail(&queued.fire_id).await.firing.status,
                 FiringStatus::Dropped
@@ -5418,7 +5137,7 @@ if (event.trigger !== "armed") {{ await message("{MESSAGE}"); }}"#
                 unreachable!()
             };
             let queued = manager
-                .record(COURIER, 0, EventDetail::Idle(*idle), None, None)
+                .record(COURIER, 0, EventDetail::Idle(*idle), None)
                 .await
                 .unwrap();
             let fire_id = queued.summary.fire_id;
@@ -6125,188 +5844,11 @@ if (event.trigger !== "armed") {{ await message("{MESSAGE}"); }}"#
         peer.message(number, sender, QUESTION, false)
     }
 
-    fn settle_call(message: &ObservedMessage, hook: &str) -> MessagingCall {
-        MessagingCall::Settle {
-            key: message.key.clone(),
-            hook: hook.to_owned(),
-        }
-    }
-
-    /// The deliveries released among the calls made so far.
-    fn releases(calls: &flume::Receiver<MessagingCall>) -> Vec<String> {
-        calls
-            .try_iter()
-            .filter_map(|call| match call {
-                MessagingCall::Release(delivery) => Some(delivery),
-                _ => None,
-            })
-            .collect()
-    }
-
-    async fn next_release(calls: &flume::Receiver<MessagingCall>) -> String {
-        loop {
-            if let MessagingCall::Release(delivery) = calls.recv_async().await.expect(CALLS_OPEN) {
-                return delivery;
-            }
-        }
-    }
-
-    #[test_case("", FiringStatus::Completed, false; "completed")]
-    #[test_case(SKIP_BODY, FiringStatus::Skipped, false; "skipped")]
-    #[test_case(&failing_body(), FiringStatus::Failed, true; "failed")]
-    #[test_case(STOPPING_BODY, FiringStatus::Failed, true; "stopped")]
-    fn a_consumed_message_is_kept_or_handed_back_by_how_its_firing_ends(
-        body: &str,
-        status: FiringStatus,
-        hands_back: bool,
-    ) {
-        smol::block_on(async {
-            let fixture = Fixture::new();
-            fixture.script(TAKER, &[CONSUMING], &[], body);
-            let live = fixture.spawn(&[TAKER]).await;
-            let calls = live.attach(Answers::default());
-            let message = from_lead(&FakePeer::default(), 1);
-
-            let taker = live.offer(&message);
-            let ended = live.firing(TAKER, status).await;
-
-            let mut expected = vec![settle_call(&message, TAKER)];
-            expected.extend(hands_back.then(|| MessagingCall::Release(delivery(&message))));
-            assert_eq!((taker.as_deref(), ended.consumed), (Some(TAKER), true));
-            assert_eq!(
-                calls.try_iter().collect::<Vec<_>>(),
-                expected,
-                "{KEPT_OR_HANDED_BACK}"
-            );
-            live.stop().await;
-        });
-    }
-
-    #[test_case(HookRequest::Pause { by: PauseSource::User }, FiringStatus::Paused; "a_pause")]
-    #[test_case(disarm(TAKER), FiringStatus::Dropped; "a_disarm")]
-    fn a_pause_or_a_disarm_hands_back_the_running_and_the_waiting_messages(
-        stop: HookRequest,
-        waiting: FiringStatus,
-    ) {
-        smol::block_on(async {
-            let fixture = Fixture::new();
-            fixture.script(TAKER, &[CONSUMING], &[], HOLD_BODY);
-            let live = fixture.spawn(&[TAKER]).await;
-            let calls = live.attach(Answers::default());
-            let peer = FakePeer::default();
-            let messages = [from_lead(&peer, 1), from_lead(&peer, 2)];
-            live.offer(&messages[0]);
-            live.held().await;
-            live.offer(&messages[1]);
-
-            live.handle.request(stop).await.unwrap();
-            live.firing(TAKER, waiting).await;
-            live.release();
-            live.firing(TAKER, FiringStatus::Cancelled).await;
-
-            let mut released = releases(&calls);
-            released.sort_unstable();
-            let mut expected = messages.map(|message| delivery(&message));
-            expected.sort_unstable();
-            assert_eq!(released, expected, "{KEPT_OR_HANDED_BACK}");
-            assert_eq!(live.offer(&from_lead(&peer, 3)), None, "{NOTHING_TAKEN}");
-            live.stop().await;
-        });
-    }
-
     #[test]
-    fn an_overflowing_queue_hands_back_the_message_it_drops() {
+    fn a_queued_message_fires_once_whatever_offers_it_again() {
         smol::block_on(async {
             let fixture = Fixture::new();
-            fixture.script(TAKER, &[CONSUMING], &[], HOLD_BODY);
-            let live = fixture.spawn(&[TAKER]).await;
-            let calls = live.attach(Answers::default());
-            let peer = FakePeer::default();
-            live.offer(&from_lead(&peer, 0));
-            live.held().await;
-            let waiting: Vec<ObservedMessage> = (1..=MAX_QUEUED_EVENTS + 1)
-                .map(|number| from_lead(&peer, number))
-                .collect();
-
-            for message in &waiting {
-                live.offer(message);
-            }
-            let dropped = live.firing(TAKER, FiringStatus::Dropped).await;
-
-            assert_eq!(dropped.reason.as_deref(), Some(QUEUE_FULL));
-            assert_eq!(
-                releases(&calls),
-                [delivery(&waiting[0])],
-                "{KEPT_OR_HANDED_BACK}"
-            );
-            live.stop().await;
-        });
-    }
-
-    #[test]
-    fn a_deferred_event_keeps_its_message_through_its_retry() {
-        smol::block_on(async {
-            let fixture = Fixture::new();
-            fixture.script(TAKER, &[ARMED, CONSUMING], &[COOLDOWN], STEP_BODY);
-            let live = fixture.spawn(&[TAKER]).await;
-            live.firing(TAKER, FiringStatus::Completed).await;
-            let calls = live.attach(Answers::default());
-            let message = from_lead(&FakePeer::default(), 1);
-
-            live.offer(&message);
-            let deferred = live.firing(TAKER, FiringStatus::Deferred).await;
-            fixture.clock.advance(COOLDOWN_DELAY);
-            let retried = live.firing(TAKER, FiringStatus::Completed).await;
-
-            assert_eq!(retried.fire_id, deferred.fire_id);
-            assert_eq!(
-                calls.try_iter().collect::<Vec<_>>(),
-                [settle_call(&message, TAKER)],
-                "{DEFERRAL_KEEPS}"
-            );
-            live.stop().await;
-        });
-    }
-
-    #[test]
-    fn the_first_consuming_hook_by_name_takes_the_message() {
-        smol::block_on(async {
-            let fixture = Fixture::new();
-            for name in [RIVAL, TAKER] {
-                fixture.script(name, &[CONSUMING], &[], CONSUMED_BODY);
-            }
-            let live = fixture.spawn(&[RIVAL, TAKER]).await;
-            let calls = live.attach(Answers::default());
-            let message = from_lead(&FakePeer::default(), 1);
-
-            let taker = live.offer(&message);
-            live.all_in(&[RIVAL, TAKER], FiringStatus::Completed).await;
-
-            assert_eq!(taker.as_deref(), Some(TAKER), "{FIRST_NAME_TAKES}");
-            assert_eq!(
-                (
-                    live.state_of(TAKER).await.value,
-                    live.state_of(RIVAL).await.value
-                ),
-                (
-                    json!({ CONSUMED_KEY: true }),
-                    json!({ CONSUMED_KEY: false })
-                ),
-                "{FIRST_NAME_TAKES}"
-            );
-            assert_eq!(
-                calls.try_iter().collect::<Vec<_>>(),
-                [settle_call(&message, TAKER)]
-            );
-            live.stop().await;
-        });
-    }
-
-    #[test]
-    fn a_message_fires_once_per_admission_whatever_offers_it_again() {
-        smol::block_on(async {
-            let fixture = Fixture::new();
-            fixture.script(ONLOOKER, &[ANY_ADMISSION], &[], COUNT_BODY);
+            fixture.script(ONLOOKER, &[RECEIVED], &[], COUNT_BODY);
             let live = fixture.spawn(&[ONLOOKER]).await;
             let held = FakePeer::default().message(
                 1,
@@ -6328,16 +5870,14 @@ if (event.trigger !== "armed") {{ await message("{MESSAGE}"); }}"#
             for message in [&held, &held, &queued, &caught_up, &held] {
                 live.offer(message);
             }
-            for _ in 0..2 {
-                live.firing(ONLOOKER, FiringStatus::Completed).await;
-            }
+            live.firing(ONLOOKER, FiringStatus::Completed).await;
             live.barrier().await;
 
-            assert_eq!(live.firings(ONLOOKER).len(), 2, "{ONCE_PER_ADMISSION}");
+            assert_eq!(live.firings(ONLOOKER).len(), 1, "{ONCE_PER_MESSAGE}");
             assert_eq!(
                 live.state_of(ONLOOKER).await.value,
-                json!({ COUNT_KEY: 2 }),
-                "{ONCE_PER_ADMISSION}"
+                json!({ COUNT_KEY: 1 }),
+                "{ONCE_PER_MESSAGE}"
             );
             live.stop().await;
         });
@@ -6408,215 +5948,6 @@ if (event.trigger !== "armed") {{ await message("{MESSAGE}"); }}"#
         });
     }
 
-    #[test_case("", FiringStatus::Completed; "while_its_completed_firing_keeps_it")]
-    #[test_case(&failing_body(), FiringStatus::Failed; "after_its_firing_failed")]
-    fn a_message_taken_again_is_settled_or_handed_back(body: &str, ended: FiringStatus) {
-        smol::block_on(async {
-            let fixture = Fixture::new();
-            fixture.script(TAKER, &[CONSUMING], &[], body);
-            let message = from_lead(&FakePeer::default(), 1);
-            let first = fixture.spawn(&[TAKER]).await;
-            let _first_calls = first.attach(Answers::default());
-            first.offer(&message);
-            first.firing(TAKER, ended).await;
-            first.stop().await;
-
-            let second = fixture.spawn(&[TAKER]).await;
-            let calls = second.attach(Answers::default());
-            let taker = second.offer(&message);
-            second.barrier().await;
-
-            let again = if ended == FiringStatus::Failed {
-                MessagingCall::GiveBack(message.key.clone())
-            } else {
-                settle_call(&message, TAKER)
-            };
-            assert_eq!(
-                (taker.as_deref(), calls.try_iter().collect::<Vec<_>>()),
-                (Some(TAKER), vec![again]),
-                "{TAKEN_AGAIN}"
-            );
-            assert_eq!(second.firings(TAKER).len(), 1, "{TAKEN_AGAIN}");
-            second.stop().await;
-        });
-    }
-
-    #[test]
-    fn a_message_the_session_queued_again_leaves_its_firing_unconsumed() {
-        smol::block_on(async {
-            let fixture = Fixture::new();
-            fixture.script(TAKER, &[CONSUMING], &[], CONSUMED_BODY);
-            let live = fixture.spawn(&[TAKER]).await;
-            let calls = live.attach(Answers {
-                settles: false,
-                ..Answers::default()
-            });
-            let message = from_lead(&FakePeer::default(), 1);
-
-            live.offer(&message);
-            let completed = live.firing(TAKER, FiringStatus::Completed).await;
-
-            assert_eq!(
-                (completed.consumed, live.state_of(TAKER).await.value),
-                (false, json!({ CONSUMED_KEY: false })),
-                "{GIVEN_UP}"
-            );
-            assert_eq!(
-                calls.try_iter().collect::<Vec<_>>(),
-                [settle_call(&message, TAKER)],
-                "{GIVEN_UP}"
-            );
-            live.stop().await;
-        });
-    }
-
-    #[test_case(true; "refused_by_a_closing_session")]
-    #[test_case(false; "due_while_no_session_was_attached")]
-    fn a_release_reaches_the_next_session_attached(refused: bool) {
-        smol::block_on(async {
-            let fixture = Fixture::new();
-            let body = format!("{HOLD_BODY}\n{}", failing_body());
-            fixture.script(TAKER, &[CONSUMING], &[], &body);
-            let live = fixture.spawn(&[TAKER]).await;
-            let first = live.attach(Answers {
-                refuses: refused,
-                ..Answers::default()
-            });
-            let message = from_lead(&FakePeer::default(), 1);
-            live.offer(&message);
-            live.held().await;
-            if !refused {
-                live.handle.attach(None);
-            }
-
-            live.release();
-            live.firing(TAKER, FiringStatus::Failed).await;
-            let second = live.attach(Answers::default());
-
-            assert_eq!(
-                next_release(&second).await,
-                delivery(&message),
-                "{WAITS_FOR_SESSION}"
-            );
-            assert_eq!(releases(&first).len(), usize::from(refused));
-            live.stop().await;
-        });
-    }
-
-    #[test]
-    fn a_message_taken_as_the_runtime_stops_goes_back() {
-        smol::block_on(async {
-            let fixture = Fixture::new();
-            fixture.script(TAKER, &[CONSUMING], &[], "");
-            let live = fixture.spawn(&[TAKER]).await;
-            let peer = FakePeer::default();
-            let (stalling, late) = (from_lead(&peer, 1), from_lead(&peer, 2));
-            let (unstall, calls) = live.stall(&stalling).await;
-            let Live {
-                runtime,
-                handle,
-                release,
-                ..
-            } = live;
-            let mut stopping = pin!(runtime.shutdown());
-            assert!(
-                future::poll_once(&mut stopping).await.is_none(),
-                "{STALLED}"
-            );
-
-            let taker = handle.message_observer().observe(&late);
-            unstall.send(()).expect(GATE_OPEN);
-            drop(release);
-            stopping.await;
-
-            assert_eq!(taker.as_deref(), Some(TAKER));
-            assert_eq!(
-                calls.try_iter().collect::<Vec<_>>(),
-                [MessagingCall::GiveBack(late.key.clone())],
-                "{UNRECORDED_GOES_BACK}"
-            );
-        });
-    }
-
-    #[test]
-    fn a_message_taken_as_its_hook_is_disarmed_goes_back() {
-        smol::block_on(async {
-            let fixture = Fixture::new();
-            fixture.script(TAKER, &[CONSUMING], &[], "");
-            let live = fixture.spawn(&[TAKER]).await;
-            let peer = FakePeer::default();
-            let (stalling, late) = (from_lead(&peer, 1), from_lead(&peer, 2));
-            let (unstall, calls) = live.stall(&stalling).await;
-
-            let taker = {
-                let mut disarming = pin!(live.handle.request(disarm(TAKER)));
-                assert!(
-                    future::poll_once(&mut disarming).await.is_none(),
-                    "{STALLED}"
-                );
-                let taker = live.offer(&late);
-                unstall.send(()).expect(GATE_OPEN);
-                disarming.await.unwrap();
-                taker
-            };
-            live.barrier().await;
-
-            assert_eq!(taker.as_deref(), Some(TAKER));
-            assert!(
-                calls
-                    .try_iter()
-                    .any(|call| call == MessagingCall::GiveBack(late.key.clone())),
-                "{UNRECORDED_GOES_BACK}"
-            );
-            live.stop().await;
-        });
-    }
-
-    #[test]
-    fn a_script_message_matches_by_its_label() {
-        smol::block_on(async {
-            let fixture = Fixture::new();
-            let body = format!(
-                r#"state.{NO_SENDER_KEY} = event.sender === null;
-{SKIP_BODY}"#
-            );
-            fixture.script(TAKER, &[FROM_SCRIPTS], &[], &body);
-            let live = fixture.spawn(&[TAKER]).await;
-            let calls = live.attach(Answers::default());
-            let peer = FakePeer::default();
-            let script = |label: &str, number| {
-                let sender = ObservedSender::Script {
-                    label: label.into(),
-                };
-                peer.message(number, sender, QUESTION, false)
-            };
-            let labelled = script(SCRIPT_LABEL, 2);
-
-            let taken = [
-                live.offer(&from_lead(&peer, 0)),
-                live.offer(&script(OTHER_LABEL, 1)),
-                live.offer(&labelled),
-            ];
-            live.firing(TAKER, FiringStatus::Skipped).await;
-
-            assert_eq!(
-                taken,
-                [None, None, Some(TAKER.to_owned())],
-                "{SCRIPT_SENDER}"
-            );
-            assert_eq!(
-                live.state_of(TAKER).await.value,
-                json!({ NO_SENDER_KEY: true }),
-                "{SCRIPT_SENDER}"
-            );
-            assert_eq!(
-                calls.try_iter().collect::<Vec<_>>(),
-                [settle_call(&labelled, TAKER)]
-            );
-            live.stop().await;
-        });
-    }
-
     #[cfg(unix)]
     mod with_peers {
         use std::fs::Permissions;
@@ -6630,9 +5961,7 @@ if (event.trigger !== "armed") {{ await message("{MESSAGE}"); }}"#
         use super::*;
         use crate::AgentMode;
         use crate::hooks::testing::BootHold;
-        use crate::peers::{
-            MessageChannel, PeerDescriptor, PeerHost, PeerSession, RequestIdentity,
-        };
+        use crate::peers::{PeerDescriptor, PeerHost, PeerSession, RequestIdentity};
 
         const DIRECTORY_MODE: u32 = 0o700;
         const BOOT_WAIT: Duration = Duration::from_secs(30);
@@ -6640,12 +5969,8 @@ if (event.trigger !== "armed") {{ await message("{MESSAGE}"); }}"#
         const ASKER: &str = "asker";
         const ANSWERER: &str = "answerer";
         const QUESTION_REQUEST: &str = "question-1";
-        const HISTORY_PAGE: usize = 8;
         const LISTED: &str = "the host must list the answering session";
-        const ASKED: &str = "the answerer's history must hold the question";
-        const KEPT_FROM_MODEL: &str = "a consumed message must never reach the model";
-        const CONSUMED_BY: &str = "the history must record the hook that consumed it";
-        const BACK_TO_MODEL: &str = "a message released after a restart must reach the model";
+        const REACHES_MODEL: &str = "a message a hook saw must still reach the model";
 
         /// Two sessions of one host: the asker messages the answerer, whose hooks run.
         struct Peers {
@@ -6711,30 +6036,13 @@ if (event.trigger !== "armed") {{ await message("{MESSAGE}"); }}"#
                     .await
                     .unwrap();
             }
-
-            /// What the answerer's history records of the question.
-            async fn recorded(&self) -> (String, Option<String>) {
-                let channel = MessageChannel::Direct(self.asker.session_id().to_string());
-                let page = self
-                    .answerer
-                    .channel_messages(channel, None, HISTORY_PAGE)
-                    .await
-                    .unwrap();
-                let question = page
-                    .messages
-                    .into_iter()
-                    .find(|message| !message.own)
-                    .expect(ASKED);
-                let recipient = &question.recipients[0];
-                (recipient.status.clone(), recipient.reason.clone())
-            }
         }
 
         #[test]
-        fn a_message_received_while_the_runtime_boots_is_consumed_once_it_booted() {
+        fn a_message_received_while_the_runtime_boots_fires_its_hook_and_reaches_the_model() {
             smol::block_on(async {
                 let fixture = Fixture::new();
-                fixture.script(TAKER, &[CONSUMING], &[], "");
+                fixture.script(TAKER, &[RECEIVED], &[], "");
                 fixture.spawn(&[TAKER]).await.stop().await;
                 let peers = Peers::new();
                 let hold = BootHold::of(fixture.session.id);
@@ -6746,41 +6054,9 @@ if (event.trigger !== "armed") {{ await message("{MESSAGE}"); }}"#
                 drop(hold);
                 live.firing(TAKER, FiringStatus::Completed).await;
 
-                assert!(peers.answerer.claim().is_none(), "{KEPT_FROM_MODEL}");
-                assert_eq!(
-                    peers.recorded().await,
-                    (STATUS_CONSUMED.to_owned(), Some(TAKER.to_owned())),
-                    "{CONSUMED_BY}"
-                );
+                let claim = peers.answerer.claim().expect(REACHES_MODEL);
+                assert_eq!(claim.messages().len(), 1, "{REACHES_MODEL}");
                 live.stop().await;
-            });
-        }
-
-        #[test]
-        fn a_message_consumed_before_a_restart_reaches_the_model_after_it() {
-            smol::block_on(async {
-                let fixture = Fixture::new();
-                fixture.script(TAKER, &[CONSUMING], &[], HOLD_BODY);
-                let peers = Peers::new();
-                let first = fixture.spawn(&[TAKER]).await;
-                peers.attach(&first);
-                peers.ask().await;
-                first.held().await;
-                let consumed = peers.recorded().await;
-                first.interrupt().await;
-                peers.answerer.set_observer(None);
-
-                let second = fixture.spawn(&[TAKER]).await;
-                peers.attach(&second);
-                second.stop().await;
-
-                assert_eq!(
-                    consumed,
-                    (STATUS_CONSUMED.to_owned(), Some(TAKER.to_owned())),
-                    "{CONSUMED_BY}"
-                );
-                let claim = peers.answerer.claim().expect(BACK_TO_MODEL);
-                assert_eq!(claim.messages().len(), 1, "{BACK_TO_MODEL}");
             });
         }
     }

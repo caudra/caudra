@@ -9,9 +9,7 @@ use workcell_js_runtime::{HeaderError, ScalarKind, parse_header};
 use caudra_apps::schedule::Cron;
 
 use crate::args::{ArgDecl, parse_decls};
-use crate::event::{
-    Admission, Audience, CommissionOutcome, EventDetail, GoalVerdict, InputKind, WorkState,
-};
+use crate::event::{Audience, CommissionOutcome, EventDetail, GoalVerdict, InputKind, WorkState};
 
 pub const META_VARIABLE: &str = "meta";
 pub const MAX_SOURCE_BYTES: usize = 64 * 1024;
@@ -28,7 +26,6 @@ const MIN_PER_HOUR: u32 = 1;
 /// The most entries a header list holds.
 pub const MAX_ENTRIES: usize = 16;
 const MAX_HANDLE_BYTES: usize = 32;
-const MAX_LABEL_BYTES: usize = 256;
 /// Ends a sender pattern; alone, it matches every sender.
 pub const NAME_WILDCARD: &str = "*";
 const NAME_PREFIX: char = '@';
@@ -53,7 +50,6 @@ const DEFAULT_VERDICTS: [GoalVerdict; 3] = [
     GoalVerdict::Cleared,
 ];
 const DEFAULT_AUDIENCES: [Audience; 3] = [Audience::Direct, Audience::Topic, Audience::Broadcast];
-const DEFAULT_ADMISSIONS: [Admission; 1] = [Admission::Queued];
 const DEFAULT_STATES: [WorkState; 3] = [
     WorkState::Completed,
     WorkState::Failed,
@@ -83,9 +79,6 @@ const FIELD_VERDICTS: &str = "verdicts";
 const FIELD_AUDIENCES: &str = "audiences";
 const FIELD_TOPICS: &str = "topics";
 const FIELD_SENDERS: &str = "senders";
-const FIELD_SCRIPTS: &str = "scripts";
-const FIELD_ADMISSIONS: &str = "admissions";
-const FIELD_CONSUME: &str = "consume";
 const FIELD_GROUPS: &str = "groups";
 const FIELD_STATES: &str = "states";
 const FIELD_ASSIGNEES: &str = "assignees";
@@ -96,13 +89,10 @@ pub const DESCRIPTION_TOO_LONG: &str = "must be at most 512 bytes";
 pub const TRIGGER_COUNT: &str = "must hold 1 to 8 triggers";
 pub const EXPECTED_DURATION: &str = "expected a duration such as \"2m\"";
 pub const WAIT_TOO_LONG: &str = "must be at most 24h";
-pub const CONSUME_NEEDS_QUEUED: &str = "needs admissions: [\"queued\"]";
 pub const EMPTY_LIST: &str = "must not be empty";
 pub const TOO_MANY_ENTRIES: &str = "must hold at most 16 entries";
 pub const DUPLICATE_ENTRY: &str = "repeats an earlier entry";
 pub const INVALID_SENDER: &str = "expected \"@name\", \"@prefix-*\" or \"*\"";
-pub const INVALID_LABEL: &str =
-    "expected a script label of 1 to 256 bytes without control or invisible characters";
 pub const INVALID_GROUP: &str = "expected a consumer group name: 1 to 32 lowercase letters, digits and hyphens, starting with a letter or digit";
 pub const PER_HOUR_RANGE: &str = "must be from 1 to 600";
 pub const EXPIRES_RANGE: &str = "must be more than 0s and at most 30 days";
@@ -156,15 +146,10 @@ pub struct MessageFilter {
     pub audiences: Vec<Audience>,
     /// Topic patterns in the messaging topic grammar; any topic when empty.
     pub topics: Vec<String>,
-    /// `@name`, `@prefix-*` or `*`. With `scripts`, the sender must match one of either.
+    /// `@name`, `@prefix-*` or `*`, which no script matches; anyone when empty.
     pub senders: Vec<String>,
-    /// Script labels.
-    pub scripts: Vec<String>,
-    pub admissions: Vec<Admission>,
     /// Mail another hook sent counts too.
     pub from_hooks: bool,
-    /// Matching messages go to the hook instead of the model.
-    pub consume: bool,
 }
 
 /// A five-field cron expression, read in the hook's time zone by `caudra_apps::schedule`.
@@ -334,12 +319,7 @@ struct RawMessageFilter {
     #[serde(default)]
     senders: Vec<String>,
     #[serde(default)]
-    scripts: Vec<String>,
-    admissions: Option<Vec<Admission>>,
-    #[serde(default)]
     from_hooks: bool,
-    #[serde(default)]
-    consume: bool,
 }
 
 #[derive(Deserialize)]
@@ -462,14 +442,6 @@ fn parse_trigger(path: &str, value: Value) -> Result<Trigger, MetaError> {
 
 fn parse_filter(path: &str, raw: RawMessageFilter) -> Result<MessageFilter, MetaError> {
     let option = |key: &str| field(path, key);
-    let admissions = options(
-        &option(FIELD_ADMISSIONS),
-        raw.admissions,
-        &DEFAULT_ADMISSIONS,
-    )?;
-    if raw.consume && admissions != [Admission::Queued] {
-        return Err(invalid(&option(FIELD_CONSUME), CONSUME_NEEDS_QUEUED));
-    }
     Ok(MessageFilter {
         audiences: options(&option(FIELD_AUDIENCES), raw.audiences, &DEFAULT_AUDIENCES)?,
         topics: entries(&option(FIELD_TOPICS), raw.topics, opaque)?,
@@ -478,14 +450,7 @@ fn parse_filter(path: &str, raw: RawMessageFilter) -> Result<MessageFilter, Meta
             raw.senders,
             checked(is_sender_pattern, INVALID_SENDER),
         )?,
-        scripts: entries(
-            &option(FIELD_SCRIPTS),
-            raw.scripts,
-            checked(is_label, INVALID_LABEL),
-        )?,
-        admissions,
         from_hooks: raw.from_hooks,
-        consume: raw.consume,
     })
 }
 
@@ -657,28 +622,6 @@ fn is_sender_pattern(pattern: &str) -> bool {
             .is_some_and(|name| is_handle(name.strip_suffix(PREFIX_WILDCARD).unwrap_or(name)))
 }
 
-/// A script sender's label, as `caudra message --from` accepts it.
-fn is_label(label: &str) -> bool {
-    !label.is_empty()
-        && label.len() <= MAX_LABEL_BYTES
-        && !label
-            .chars()
-            .any(|character| character.is_control() || deceptive(character))
-}
-
-/// Invisible and bidirectional characters, which messaging refuses in labels.
-fn deceptive(character: char) -> bool {
-    matches!(
-        character,
-        '\u{00ad}'
-            | '\u{061c}'
-            | '\u{200b}'..='\u{200f}'
-            | '\u{2028}'..='\u{202e}'
-            | '\u{2060}'..='\u{206f}'
-            | '\u{feff}'
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use serde_json::{Number, json};
@@ -771,7 +714,7 @@ if event.state == "completed" {
         { kind: "idle", after: "90s" },
         { kind: "needs_input", after: "5m", inputs: ["messages", "plan", "autopilot"] },
         { kind: "goal_finished", verdicts: ["impossible"] },
-        { kind: "message_received", audiences: ["topic"], topics: ["swarm.*"], senders: ["@worker-*", "*"], admissions: ["held"], from_hooks: true },
+        { kind: "message_received", audiences: ["topic"], topics: ["swarm.*"], senders: ["@worker-*", "*"], from_hooks: true },
         { kind: "work_finished", states: ["paused"] },
         { kind: "schedule", cron: "0 * * * *", catch_up: "skip" },
     ],
@@ -899,10 +842,7 @@ if event.state == "completed" {
             audiences: vec![Audience::Direct, Audience::Topic, Audience::Broadcast],
             topics: Vec::new(),
             senders: Vec::new(),
-            scripts: Vec::new(),
-            admissions: vec![Admission::Queued],
             from_hooks: false,
-            consume: false,
         }
     }
 
@@ -1031,10 +971,7 @@ if event.state == "completed" {
                         audiences: vec![Audience::Topic],
                         topics: strings(&["swarm.*"]),
                         senders: strings(&["@worker-*", NAME_WILDCARD]),
-                        scripts: Vec::new(),
-                        admissions: vec![Admission::Held],
                         from_hooks: true,
-                        consume: false,
                     }),
                     Trigger::WorkFinished {
                         groups: Vec::new(),
@@ -1083,13 +1020,9 @@ if event.state == "completed" {
     #[test_case(r#"{ kind: "needs_input", inputs: ["plan", "plan"] }"#, "meta.triggers[1].inputs[1]", DUPLICATE_ENTRY; "a_repeated_input")]
     #[test_case(r#"{ kind: "goal_finished", verdicts: [] }"#, "meta.triggers[1].verdicts", EMPTY_LIST; "no_verdicts")]
     #[test_case(r#"{ kind: "message_received", audiences: [] }"#, "meta.triggers[1].audiences", EMPTY_LIST; "no_audiences")]
-    #[test_case(r#"{ kind: "message_received", consume: true, admissions: ["queued", "held"] }"#, "meta.triggers[1].consume", CONSUME_NEEDS_QUEUED; "consuming_held_messages_too")]
-    #[test_case(r#"{ kind: "message_received", consume: true, admissions: ["held"] }"#, "meta.triggers[1].consume", CONSUME_NEEDS_QUEUED; "consuming_only_held_messages")]
     #[test_case(r#"{ kind: "message_received", senders: ["ci-watcher"] }"#, "meta.triggers[1].senders[0]", INVALID_SENDER; "a_sender_without_at")]
     #[test_case(r#"{ kind: "message_received", senders: ["@worker*"] }"#, "meta.triggers[1].senders[0]", INVALID_SENDER; "a_wildcard_without_its_hyphen")]
     #[test_case(r#"{ kind: "message_received", senders: ["@CI"] }"#, "meta.triggers[1].senders[0]", INVALID_SENDER; "an_uppercase_sender")]
-    #[test_case(r#"{ kind: "message_received", scripts: [""] }"#, "meta.triggers[1].scripts[0]", INVALID_LABEL; "an_empty_label")]
-    #[test_case(r#"{ kind: "message_received", scripts: ["nightly\u200bci"] }"#, "meta.triggers[1].scripts[0]", INVALID_LABEL; "an_invisible_character_in_a_label")]
     #[test_case(r#"{ kind: "message_received", topics: ["ci.failures", "ci.failures"] }"#, "meta.triggers[1].topics[1]", DUPLICATE_ENTRY; "a_repeated_topic")]
     #[test_case(r#"{ kind: "work_finished", groups: ["Swarm"] }"#, "meta.triggers[1].groups[0]", INVALID_GROUP; "an_invalid_group")]
     #[test_case(r#"{ kind: "work_finished", states: [] }"#, "meta.triggers[1].states", EMPTY_LIST; "no_states")]
@@ -1103,6 +1036,9 @@ if event.state == "completed" {
     #[test_case(r#"{ kind: "armed", after: "2m" }"#, "meta.triggers[1]: unknown field `after`"; "an_option_of_another_kind")]
     #[test_case(r#"{ kind: "idle", "for": "2m" }"#, "meta.triggers[1]: unknown field `for`"; "the_keyword_the_plan_renamed")]
     #[test_case(r#"{ kind: "sometimes" }"#, "meta.triggers[1]: unknown variant `sometimes`"; "an_unknown_kind")]
+    #[test_case(r#"{ kind: "message_received", consume: true }"#, "meta.triggers[1]: unknown field `consume`"; "taking_mail_from_the_model")]
+    #[test_case(r#"{ kind: "message_received", scripts: ["nightly-ci"] }"#, "meta.triggers[1]: unknown field `scripts`"; "a_script_filter")]
+    #[test_case(r#"{ kind: "message_received", admissions: ["held"] }"#, "meta.triggers[1]: unknown field `admissions`"; "held_mail")]
     #[test_case(r#"{ after: "2m" }"#, "meta.triggers[1]: missing field `kind`"; "no_kind")]
     #[test_case(r#"{ kind: "needs_input", inputs: ["typing"] }"#, "meta.triggers[1]: unknown variant `typing`"; "an_unknown_input")]
     #[test_case(r#"{ kind: "idle", after: 120 }"#, "meta.triggers[1]: invalid type: integer `120`"; "a_delay_without_a_unit")]

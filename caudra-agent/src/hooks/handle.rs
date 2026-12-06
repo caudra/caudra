@@ -20,7 +20,7 @@ use caudra_hooks::snapshot::{
     ActionStatus, FiringSummary, HookEvent, HookSnapshot, HookState, MAX_RECENT_FIRINGS, OutboxItem,
 };
 use caudra_hooks::spec::HookSpec;
-use caudra_storage::hooks::{HookActionEnd, HookRelease};
+use caudra_storage::hooks::HookActionEnd;
 use caudra_storage::id::SessionId;
 use flume::{RecvError, TrySendError};
 use serde_json::Value;
@@ -28,7 +28,7 @@ use tracing::{debug, warn};
 
 use super::authorization::{ArmApproval, ArmReview};
 use super::clock::Clock;
-use super::messaging::{Messaging, Observed, Observer, ReleaseError, Watching};
+use super::messaging::{Messaging, Observed, Observer, Watching};
 use super::outbox::Outbox;
 use super::registry;
 use super::reminder::Reminder;
@@ -87,12 +87,6 @@ pub(super) enum Command {
     Messaging {
         messaging: Option<Arc<dyn Messaging>>,
         booting: bool,
-    },
-    /// A release that ended off the actor, sent through the session of attach `attachment`.
-    Released {
-        release: HookRelease,
-        attachment: u64,
-        outcome: Result<(), ReleaseError>,
     },
     /// A check of the work the session published that ended off the actor, read through the
     /// session of attach `attachment`.
@@ -456,21 +450,13 @@ impl HookHandle {
         self.0.clock.now_ms()
     }
 
-    /// Messages from now on through `session`, the session's peers, or through none. Attaching
-    /// releases the consumed messages of ended firings that waited for a session.
+    /// Messages from now on through `session`, the session's peers, or through none.
     pub fn attach_messaging(&self, session: Option<PeerSession>) {
         self.attach(session.map(|session| Arc::new(session) as Arc<dyn Messaging>));
     }
 
-    /// [`Self::attach_messaging`] through any [`Messaging`]. The observers know of the session
-    /// before this returns, so one installed next may take what its replay offers.
+    /// [`Self::attach_messaging`] through any [`Messaging`].
     pub fn attach(&self, messaging: Option<Arc<dyn Messaging>>) {
-        let attached = messaging.is_some();
-        self.0.watching.rcu(|watching| Watching {
-            attached,
-            paused: watching.paused,
-            armed: watching.armed.clone(),
-        });
         let _ = self.0.commands.send(Command::Messaging {
             messaging,
             booting: !self.is_booted(),
@@ -478,7 +464,7 @@ impl HookHandle {
     }
 
     /// For [`PeerSession::set_observer`]: turns the messages the session receives into
-    /// `message_received` events, and lets a consuming trigger take one from the model.
+    /// `message_received` events.
     pub fn message_observer(&self) -> Arc<dyn MessageObserver> {
         Arc::new(Observer {
             watching: Arc::clone(&self.0.watching),

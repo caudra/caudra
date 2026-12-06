@@ -1,9 +1,8 @@
 //! Which trigger an event matches, and which messaging targets a script may reach. Topic
 //! patterns stay opaque: the caller injects the messaging grammar.
 
-use crate::event::{EventDetail, MessageDetail, SenderKind};
+use crate::event::{Admission, EventDetail, MessageDetail, SenderKind};
 use crate::meta::{MessageFilter, NAME_WILDCARD, Trigger};
-use crate::untrusted::Untrusted;
 
 pub trait TopicMatcher {
     fn matches(&self, pattern: &str, topic: &str) -> bool;
@@ -71,7 +70,7 @@ fn message_matches(
     topics: &dyn TopicMatcher,
 ) -> bool {
     filter.audiences.contains(&message.audience)
-        && filter.admissions.contains(&message.admission)
+        && message.admission == Admission::Queued
         && (filter.from_hooks || message.sender_kind != SenderKind::Hook)
         && (filter.topics.is_empty()
             || message.topic.as_deref().is_some_and(|topic| {
@@ -83,24 +82,17 @@ fn message_matches(
         && sender_matches(filter, message)
 }
 
-/// With `senders` or `scripts` set, a session or hook must match a sender pattern by its
-/// `@name`, and a script must carry one of the labels.
+/// With `senders` set, a session or hook must match a sender pattern by its `@name`, and a
+/// script never does.
 fn sender_matches(filter: &MessageFilter, message: &MessageDetail) -> bool {
-    if filter.senders.is_empty() && filter.scripts.is_empty() {
-        return true;
-    }
-    match message.sender_kind {
-        SenderKind::Session | SenderKind::Hook => message.sender.as_deref().is_some_and(|sender| {
-            filter
-                .senders
-                .iter()
-                .any(|pattern| name_matches(pattern, sender))
-        }),
-        SenderKind::Script => matches!(
-            &message.sender_label,
-            Some(Untrusted::Text(label)) if filter.scripts.contains(label)
-        ),
-    }
+    filter.senders.is_empty()
+        || message.sender.as_deref().is_some_and(|sender| {
+            message.sender_kind != SenderKind::Script
+                && filter
+                    .senders
+                    .iter()
+                    .any(|pattern| name_matches(pattern, sender))
+        })
 }
 
 #[cfg(test)]
@@ -116,6 +108,7 @@ mod tests {
         WorkFinishedDetail, WorkState,
     };
     use crate::meta::{CatchUp, Schedule};
+    use crate::untrusted::Untrusted;
 
     const TOPIC: &str = "ci.failures";
     const OTHER_TOPIC: &str = "swarm.status";
@@ -124,7 +117,6 @@ mod tests {
     const WORKERS: &str = "@worker-*";
     const STRANGER: &str = "@librarian";
     const LABEL: &str = "nightly-ci";
-    const OTHER_LABEL: &str = "pre-commit";
     const GROUP: &str = "swarm-tasks";
     const OTHER_GROUP: &str = "review-queue";
     const MESSAGE_ID: &str = "message-1";
@@ -145,10 +137,7 @@ mod tests {
             audiences: vec![Audience::Direct, Audience::Topic, Audience::Broadcast],
             topics: Vec::new(),
             senders: Vec::new(),
-            scripts: Vec::new(),
-            admissions: vec![Admission::Queued],
             from_hooks: false,
-            consume: false,
         }
     }
 
@@ -168,7 +157,6 @@ mod tests {
             thread: None,
             admission: Admission::Queued,
             delivery: Delivery::Live,
-            consumed: false,
         }
     }
 
@@ -385,23 +373,16 @@ mod tests {
         )
     }
 
-    #[test_case(&[], &[], message(SenderKind::Session, Some(STRANGER)) => true; "no_sender_filter")]
-    #[test_case(&[WATCHER], &[LABEL], message(SenderKind::Session, Some(WATCHER)) => true; "a_named_session")]
-    #[test_case(&[WORKERS], &[], message(SenderKind::Session, Some(WORKER)) => true; "a_prefix_pattern")]
-    #[test_case(&[WATCHER], &[LABEL], message(SenderKind::Session, Some(STRANGER)) => false; "an_unlisted_session")]
-    #[test_case(&[], &[LABEL], message(SenderKind::Session, Some(WATCHER)) => false; "a_session_when_only_scripts_are_listed")]
-    #[test_case(&[WATCHER], &[LABEL], from_script(LABEL) => true; "a_listed_script")]
-    #[test_case(&[WATCHER], &[LABEL], from_script(OTHER_LABEL) => false; "an_unlisted_script")]
-    #[test_case(&["*"], &[], from_script(LABEL) => false; "a_script_against_sender_patterns")]
-    fn messages_filter_by_sender(
-        senders: &[&str],
-        scripts: &[&str],
-        message: MessageDetail,
-    ) -> bool {
+    #[test_case(&[], message(SenderKind::Session, Some(STRANGER)) => true; "no_sender_filter")]
+    #[test_case(&[], from_script(LABEL) => true; "a_script_without_a_sender_filter")]
+    #[test_case(&[WATCHER], message(SenderKind::Session, Some(WATCHER)) => true; "a_named_session")]
+    #[test_case(&[WORKERS], message(SenderKind::Session, Some(WORKER)) => true; "a_prefix_pattern")]
+    #[test_case(&[WATCHER], message(SenderKind::Session, Some(STRANGER)) => false; "an_unlisted_session")]
+    #[test_case(&["*"], from_script(LABEL) => false; "a_script_against_sender_patterns")]
+    fn messages_filter_by_sender(senders: &[&str], message: MessageDetail) -> bool {
         received(
             MessageFilter {
                 senders: strings(senders),
-                scripts: strings(scripts),
                 ..filter()
             },
             message,

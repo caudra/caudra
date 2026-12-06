@@ -785,6 +785,7 @@ mod tests {
     const FENCE: &str = "```";
     const EXAMPLE: &str = "behind-base";
     const EXAMPLE_FILE: &str = "hooks/behind-base.ts";
+    const UNKNOWN_FIELD: &str = "unknown field";
 
     /// How the session's permissions settle a `hooks.arm` call.
     #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1068,6 +1069,32 @@ mod tests {
             let (reply, _) = armer.arm(spec, None).await;
 
             assert!(reply.is_ok(), "{reply:?}");
+            runtime.shutdown().await;
+        });
+    }
+
+    #[test_case(json!({ KIND: "message_received", "consume": true }), "consume" ; "consume")]
+    #[test_case(json!({ KIND: "message_received", "scripts": ["ci"] }), "scripts" ; "scripts")]
+    #[test_case(json!({ KIND: IDLE, "every": "5m" }), "every" ; "an_unknown_key")]
+    fn an_event_outside_its_declared_shape_is_refused(event: Value, key: &str) {
+        smol::block_on(async {
+            let fixture = HookFixture::default();
+            let runtime = fixture.spawn(&[]).await;
+            let armer = Armer::new(&fixture, AgentMode::Build, PermissionMode::Yolo, None);
+            let spec = json!({
+                NAME_FIELD: HOOK_NAME,
+                "on": [event],
+                "action": { PROMPT_KEY: PROMPT_TEXT },
+            });
+
+            let (reply, _) = armer.arm(spec, None).await;
+
+            let error = reply.unwrap_err();
+            assert!(
+                error.message.contains(&format!("{UNKNOWN_FIELD} `{key}`")),
+                "{error:?}"
+            );
+            assert!(runtime.handle().state().find(HOOK_NAME).is_none());
             runtime.shutdown().await;
         });
     }

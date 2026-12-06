@@ -13062,7 +13062,6 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
                 trigger_index: 0,
                 event: EMPTY_JSON_OBJECT.into(),
                 event_key: None,
-                consumed: false,
             })
             .unwrap();
         if running {

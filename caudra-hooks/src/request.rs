@@ -69,7 +69,7 @@ pub enum HookRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum DropTarget {
-    /// A queued or deferred firing. A consumed message it holds is released.
+    /// A queued or deferred firing.
     Firing {
         fire_id: String,
     },

@@ -21,9 +21,9 @@ use caudra_hooks::spec::HookSpec;
 use caudra_storage::hooks::{
     FiringError, FiringFinished, HOOK_ACTION_FINISHED, HOOK_FIRING_FINISHED,
     HOOK_FIRING_NOT_WAITING, HookActionEnd, HookActionKind, HookActionStatus, HookActionSummary,
-    HookArming, HookBindingRow, HookDelivery, HookEventSeen, HookFiringEnd, HookFiringStatus,
-    HookFiringSummary, HookMarks, HookOrigin, HookStartup, HookStateOutcome, HookTrigger,
-    NewHookAction, NewHookFiring,
+    HookArming, HookBindingRow, HookDelivery, HookFiringEnd, HookFiringStatus, HookFiringSummary,
+    HookMarks, HookOrigin, HookStartup, HookStateOutcome, HookTrigger, NewHookAction,
+    NewHookFiring,
 };
 use caudra_storage::id::SessionId;
 use caudra_storage::sessions::{
@@ -157,7 +157,7 @@ mirrored! {
         CommissionFinished,
     }
     FiringStatus = HookFiringStatus {
-        Queued, Deferred, Running, Completed, Skipped, Released, Failed, RateLimited, Cancelled,
+        Queued, Deferred, Running, Completed, Skipped, Failed, RateLimited, Cancelled,
         Paused, Dropped, Interrupted,
     }
     StateOutcome = HookStateOutcome { Committed, Conflict }
@@ -294,44 +294,13 @@ impl HookStore {
         .await
     }
 
-    /// Records an event waiting for its hook, with the `delivery` of the message it
-    /// consumed, and prunes the hook's oldest finished firings.
-    pub async fn insert_firing(
-        &self,
-        firing: NewHookFiring,
-        delivery: Option<String>,
-    ) -> Result<(), HookError> {
-        self.call(move |worker| {
-            match &delivery {
-                Some(delivery) => worker
-                    .database
-                    .insert_consuming_hook_firing(&firing, delivery),
-                None => worker.database.insert_hook_firing(&firing),
-            }
-            .map_err(|error| worker.owned_write_failed(firing.session_id, error))
-        })
-        .await
-    }
-
-    /// Gives up the message a pending firing consumed, which its session queued for the model
-    /// again; `event` says so.
-    pub async fn downgrade_firing(&self, fire_id: String, event: String) -> Result<(), HookError> {
+    /// Records an event waiting for its hook, and prunes the hook's oldest finished firings.
+    pub async fn insert_firing(&self, firing: NewHookFiring) -> Result<(), HookError> {
         self.call(move |worker| {
             worker
                 .database
-                .downgrade_hook_firing(&fire_id, &event)
-                .map_err(firing_error(&fire_id, None))
-        })
-        .await
-    }
-
-    /// Forgets the delivery a firing held, once its release succeeded or no release can read it.
-    pub async fn clear_delivery(&self, fire_id: String) -> Result<(), HookError> {
-        self.call(move |worker| {
-            worker
-                .database
-                .clear_hook_delivery(&fire_id)
-                .map_err(storage)
+                .insert_hook_firing(&firing)
+                .map_err(|error| worker.owned_write_failed(firing.session_id, error))
         })
         .await
     }
@@ -572,13 +541,8 @@ impl HookStore {
         .await
     }
 
-    /// Whether the hook already has a firing for this message event, and whether that
-    /// firing holds the message.
-    pub async fn event_seen(
-        &self,
-        name: String,
-        event_key: String,
-    ) -> Result<HookEventSeen, HookError> {
+    /// Whether the hook already has a firing for this message event.
+    pub async fn event_seen(&self, name: String, event_key: String) -> Result<bool, HookError> {
         self.call(move |worker| {
             worker
                 .database
@@ -589,8 +553,7 @@ impl HookStore {
     }
 
     /// Applies the startup rules before the session arms anything: running firings become
-    /// `interrupted`, and waiting events that resume fires again are dropped. Answers with the
-    /// consumed messages finished firings still have to release.
+    /// `interrupted`, and waiting events that resume fires again are dropped.
     pub async fn interrupt(&self) -> Result<HookStartup, HookError> {
         self.call(|worker| {
             worker
@@ -796,7 +759,6 @@ fn firing_summary(summary: HookFiringSummary) -> FiringSummary {
         trigger: TriggerKind::from_row(summary.trigger),
         trigger_index: summary.trigger_index,
         event_key: summary.event_key,
-        consumed: summary.consumed,
         status: FiringStatus::from_row(summary.status),
         reason: summary.reason,
         error: summary.error.map(error_view),
@@ -1038,7 +1000,6 @@ mod tests {
             trigger_index: 0,
             event: event().to_string(),
             event_key: None,
-            consumed: false,
             registration: registration(),
         }
     }
@@ -1203,7 +1164,7 @@ mod tests {
             );
             assert_eq!(
                 store
-                    .insert_firing(firing(session_id, FIRE_ID, TriggerKind::Armed), None)
+                    .insert_firing(firing(session_id, FIRE_ID, TriggerKind::Armed))
                     .await,
                 Err(not_saved),
                 "{MISSING_SESSION_IS_CLEAR}"
@@ -1310,7 +1271,7 @@ mod tests {
                 digest: failing.digest(),
                 ..firing(session_id, FIRE_ID, TriggerKind::Idle)
             };
-            store.insert_firing(firing, None).await.unwrap();
+            store.insert_firing(firing).await.unwrap();
             store.start_firing(FIRE_ID.into()).await.unwrap();
             let failed = HookFiringEnd {
                 error: Some(FiringError {
@@ -1351,7 +1312,7 @@ mod tests {
                 event_key: Some(EVENT_KEY.into()),
                 ..firing(session_id, FIRE_ID, TriggerKind::Idle)
             };
-            store.insert_firing(keyed, None).await.unwrap();
+            store.insert_firing(keyed).await.unwrap();
             store.start_firing(FIRE_ID.into()).await.unwrap();
             store
                 .start_action(action(FIRE_ID, ActionKind::Message, ActionStatus::Queued))
@@ -1425,11 +1386,11 @@ mod tests {
             );
             assert_eq!(
                 store.event_seen(NAME.into(), EVENT_KEY.into()).await,
-                Ok(HookEventSeen::Handed)
+                Ok(true)
             );
             assert_eq!(
                 store.event_seen(NAME.into(), OTHER_EVENT_KEY.into()).await,
-                Ok(HookEventSeen::Unseen)
+                Ok(false)
             );
             store.shutdown().await;
         });
@@ -1441,7 +1402,7 @@ mod tests {
             let (_temp, state_dir, session_id) = open();
             let store = HookStore::spawn(state_dir, session_id).unwrap();
             store
-                .insert_firing(firing(session_id, FIRE_ID, TriggerKind::Armed), None)
+                .insert_firing(firing(session_id, FIRE_ID, TriggerKind::Armed))
                 .await
                 .unwrap();
             store.start_firing(FIRE_ID.into()).await.unwrap();
@@ -1505,19 +1466,16 @@ mod tests {
             let (_temp, state_dir, session_id) = open();
             let store = HookStore::spawn(state_dir, session_id).unwrap();
             store
-                .insert_firing(firing(session_id, RUNNING_FIRE_ID, TriggerKind::Idle), None)
+                .insert_firing(firing(session_id, RUNNING_FIRE_ID, TriggerKind::Idle))
                 .await
                 .unwrap();
             store.start_firing(RUNNING_FIRE_ID.into()).await.unwrap();
             store
-                .insert_firing(
-                    firing(session_id, SUPERSEDED_FIRE_ID, TriggerKind::Armed),
-                    None,
-                )
+                .insert_firing(firing(session_id, SUPERSEDED_FIRE_ID, TriggerKind::Armed))
                 .await
                 .unwrap();
             store
-                .insert_firing(firing(session_id, FIRE_ID, TriggerKind::GoalFinished), None)
+                .insert_firing(firing(session_id, FIRE_ID, TriggerKind::GoalFinished))
                 .await
                 .unwrap();
             let attempts = store.defer_firing(FIRE_ID.into(), DEFER_UNTIL).await;
@@ -1536,7 +1494,6 @@ mod tests {
                 HookStartup {
                     interrupted: 1,
                     dropped: 1,
-                    releases: Vec::new(),
                 }
             );
             assert_eq!(
@@ -1574,7 +1531,7 @@ mod tests {
                 .await
                 .unwrap();
             other_store
-                .insert_firing(firing(other.id, FIRE_ID, TriggerKind::Armed), None)
+                .insert_firing(firing(other.id, FIRE_ID, TriggerKind::Armed))
                 .await
                 .unwrap();
             let detail = store

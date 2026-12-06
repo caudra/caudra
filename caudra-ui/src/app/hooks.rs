@@ -1014,7 +1014,6 @@ mod tests {
             trigger: TriggerKind::Armed,
             trigger_index: 0,
             event_key: None,
-            consumed: false,
             status: FiringStatus::Failed,
             reason: None,
             error: Some(ErrorView {

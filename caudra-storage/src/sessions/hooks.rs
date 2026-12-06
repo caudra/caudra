@@ -71,8 +71,6 @@ const DONE_APPLIED_RESULT: &str = r#"{"disarmed":true}"#;
 const NOW_MS: &str = "CAST(unixepoch('subsec') * 1000 AS INTEGER)";
 const PENDING_STATUSES: &str = "('queued', 'deferred', 'running')";
 const WAITING_STATUSES: &str = "('queued', 'deferred')";
-/// The endings that keep a consumed message from the model for good.
-const KEEPING_STATUSES: &str = "('completed', 'skipped')";
 const SUPERSEDED_TRIGGERS: &str = "('armed', 'idle', 'needs_input', 'schedule')";
 /// A `hook_sources` row of `?1` that no binding of the session registers.
 const UNBOUND_SOURCE: &str =
@@ -131,8 +129,7 @@ CREATE TABLE hook_firings (
     trigger_kind      TEXT NOT NULL CHECK(trigger_kind IN ('armed', 'idle', 'needs_input', 'goal_finished', 'message_received', 'work_finished', 'schedule', 'commission_finished')),
     trigger_index     INTEGER NOT NULL CHECK(trigger_index >= 0),
     event_key         TEXT,
-    consumed          INTEGER NOT NULL CHECK(consumed IN (0, 1)),
-    status            TEXT NOT NULL CHECK(status IN ('queued', 'deferred', 'running', 'completed', 'skipped', 'released', 'failed', 'rate_limited', 'cancelled', 'paused', 'dropped', 'interrupted')),
+    status            TEXT NOT NULL CHECK(status IN ('queued', 'deferred', 'running', 'completed', 'skipped', 'failed', 'rate_limited', 'cancelled', 'paused', 'dropped', 'interrupted')),
     reason            TEXT,
     error_kind        TEXT,
     error_message     TEXT,
@@ -155,8 +152,7 @@ CREATE TABLE hook_firings (
         + length(CAST(event AS BLOB)) + coalesce(length(CAST(state_patch AS BLOB)), 0)
     ) STORED,
     event             TEXT NOT NULL CHECK(json_valid(event)),
-    state_patch       TEXT CHECK(state_patch IS NULL OR json_valid(state_patch)),
-    delivery          TEXT CHECK(delivery IS NULL OR json_valid(delivery))
+    state_patch       TEXT CHECK(state_patch IS NULL OR json_valid(state_patch))
 ) STRICT;
 
 CREATE INDEX hook_firings_by_hook ON hook_firings(session_id, hook, queued_ms);
@@ -226,13 +222,13 @@ const BINDING_COLUMNS: &str = "session_id, hook, digest, origin, armed, args, re
      authorization, state, state_revision, state_written_ms, limiter, schedule, work_cursor, \
      created_ms, updated_ms, bytes";
 const FIRING_SUMMARY_COLUMNS: &str = "f.fire_id, f.session_id, f.hook, f.digest, \
-     f.trigger_kind, f.trigger_index, f.event_key, f.consumed, f.status, f.reason, f.error_kind, \
+     f.trigger_kind, f.trigger_index, f.event_key, f.status, f.reason, f.error_kind, \
      f.error_message, f.error_line, f.error_column, f.repeats, f.attempts, f.operations, \
      f.state_outcome, f.event_cut, f.patch_cut, f.queued_ms, f.deferred_until_ms, f.started_ms, \
      f.finished_ms, f.bytes, \
      (SELECT count(*) FROM hook_actions AS a WHERE a.fire_id = f.fire_id), \
      (SELECT kind FROM hook_actions AS a WHERE a.fire_id = f.fire_id ORDER BY seq LIMIT 1)";
-const FIRING_SUMMARY_WIDTH: usize = 27;
+const FIRING_SUMMARY_WIDTH: usize = 26;
 const ACTION_SUMMARY_COLUMNS: &str = "a.fire_id, a.seq, a.kind, a.source_line, a.source_column, \
      a.request_hash, a.request_cut, a.status, a.result_cut, a.error, a.target, a.delivery, \
      a.expires_ms, a.turn_outcome, a.turn_cost, a.started_ms, a.finished_ms, a.delivered_ms, \
@@ -266,7 +262,6 @@ text_enum! {
         Running = "running",
         Completed = "completed",
         Skipped = "skipped",
-        Released = "released",
         Failed = "failed",
         RateLimited = "rate_limited",
         Cancelled = "cancelled",
@@ -321,9 +316,9 @@ impl HookFiringStatus {
         matches!(self, Self::Queued | Self::Deferred | Self::Running)
     }
 
-    /// The endings that commit state: running to the end, `skip` or `release`.
+    /// The endings that commit state: running to the end or `skip`.
     const fn completes(self) -> bool {
-        matches!(self, Self::Completed | Self::Skipped | Self::Released)
+        matches!(self, Self::Completed | Self::Skipped)
     }
 }
 
@@ -411,8 +406,6 @@ pub struct NewHookFiring {
     /// The delivery a message event carries, which a later copy of the same
     /// message is recognized by.
     pub event_key: Option<String>,
-    /// The firing owns the message it handles.
-    pub consumed: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -433,7 +426,6 @@ pub struct HookFiringSummary {
     pub trigger: HookTrigger,
     pub trigger_index: u32,
     pub event_key: Option<String>,
-    pub consumed: bool,
     pub status: HookFiringStatus,
     pub reason: Option<String>,
     pub error: Option<FiringError>,
@@ -462,8 +454,6 @@ pub struct HookFiringRow {
     pub event: String,
     /// The RFC 7396 patch the firing made to its state.
     pub state_patch: Option<String>,
-    /// The consumed message the firing holds, as messaging releases it.
-    pub delivery: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -497,9 +487,6 @@ pub struct FiringFinished {
     /// The earlier quiet skip this firing absorbed. Its row is gone, and this
     /// one counts its repeats.
     pub absorbed: Option<String>,
-    /// The delivery of the consumed message an ending that does not keep it
-    /// hands back. The row holds it until the release succeeds.
-    pub release: Option<String>,
     pub disarmed: Option<String>,
     pub done_reason: Option<String>,
 }
@@ -592,28 +579,6 @@ pub struct HookSessionRow {
 pub struct HookStartup {
     pub interrupted: usize,
     pub dropped: usize,
-    /// Consumed messages that finished firings still hand back to normal
-    /// delivery, oldest first.
-    pub releases: Vec<HookRelease>,
-}
-
-/// A consumed message a finished firing hands back, kept until the release
-/// succeeds.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HookRelease {
-    pub fire_id: String,
-    pub delivery: String,
-}
-
-/// What a hook already recorded of a message event.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HookEventSeen {
-    Unseen,
-    /// A firing holds the message: it waits or runs on it, kept it by
-    /// completing or skipping, or still has to release it.
-    Holding,
-    /// The firings saw the message without holding it, or released it.
-    Handed,
 }
 
 pub(crate) struct HookTotals {
@@ -635,10 +600,8 @@ struct Finishing {
     hook: String,
     registration: String,
     status: HookFiringStatus,
-    consumed: bool,
     stored: u64,
     actions: u64,
-    delivery: Option<String>,
 }
 
 impl SessionDatabase {
@@ -811,26 +774,6 @@ impl SessionDatabase {
     /// [`MAX_EVENT_BYTES`] when larger, and prunes the hook's finished
     /// firings past [`MAX_FINISHED_FIRINGS`].
     pub fn insert_hook_firing(&self, firing: &NewHookFiring) -> Result<(), SessionError> {
-        self.insert_firing(firing, None)
-    }
-
-    /// [`Self::insert_hook_firing`] for a firing that consumed a
-    /// message: it holds the message's `delivery`, whole, until it completes
-    /// or skips, or until a release of it succeeds.
-    pub fn insert_consuming_hook_firing(
-        &self,
-        firing: &NewHookFiring,
-        delivery: &str,
-    ) -> Result<(), SessionError> {
-        SessionDatabase::validate_payload_json("hook delivery", delivery)?;
-        self.insert_firing(firing, Some(delivery))
-    }
-
-    fn insert_firing(
-        &self,
-        firing: &NewHookFiring,
-        delivery: Option<&str>,
-    ) -> Result<(), SessionError> {
         bounded_identifier("hook fire id", &firing.fire_id)?;
         bounded_identifier("hook name", &firing.hook)?;
         bounded_identifier("hook digest", &firing.digest)?;
@@ -842,9 +785,9 @@ impl SessionDatabase {
         transaction.execute(
             &format!(
                 "INSERT INTO hook_firings (fire_id, session_id, hook, digest, \
-                     trigger_kind, trigger_index, event_key, consumed, status, event_cut, \
-                     queued_ms, event, delivery, registration) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, {NOW_MS}, ?11, ?12, ?13)"
+                     trigger_kind, trigger_index, event_key, status, event_cut, \
+                     queued_ms, event, registration) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, {NOW_MS}, ?10, ?11)"
             ),
             params![
                 firing.fire_id,
@@ -854,11 +797,9 @@ impl SessionDatabase {
                 firing.trigger.as_str(),
                 firing.trigger_index,
                 firing.event_key,
-                firing.consumed,
                 HookFiringStatus::Queued.as_str(),
                 event_cut,
                 event.as_ref(),
-                delivery,
                 firing.registration,
             ],
         )?;
@@ -923,47 +864,11 @@ impl SessionDatabase {
         )?)
     }
 
-    /// Gives up the message a pending firing consumed, because the session
-    /// queued it for its model again: the firing neither holds nor releases
-    /// it, and `event` says it was not consumed.
-    pub fn downgrade_hook_firing(&self, fire_id: &str, event: &str) -> Result<(), SessionError> {
-        let (event, event_cut) = stored_body("hook event", event, MAX_EVENT_BYTES)?;
-        let changed = self.connection().execute(
-            &format!(
-                "UPDATE hook_firings SET consumed = 0, delivery = NULL, event = ?2, \
-                     event_cut = ?3 \
-                 WHERE fire_id = ?1 AND status IN {PENDING_STATUSES}"
-            ),
-            params![fire_id, event.as_ref(), event_cut],
-        )?;
-        if changed == 1 {
-            return Ok(());
-        }
-        Err(firing_refusal(
-            self.connection(),
-            fire_id,
-            HOOK_FIRING_FINISHED,
-        )?)
-    }
-
-    /// Forgets the delivery a firing held once its release succeeded, or once
-    /// it turned out unreadable.
-    pub fn clear_hook_delivery(&self, fire_id: &str) -> Result<(), SessionError> {
-        self.connection().execute(
-            "UPDATE hook_firings SET delivery = NULL WHERE fire_id = ?1",
-            params![fire_id],
-        )?;
-        Ok(())
-    }
-
     /// Records a firing's final status. A commit applies in the same
     /// transaction at the revision the firing loaded; a conflict leaves the
     /// state alone and says so in the trace. Actions still running become
-    /// `interrupted`. A completed or skipped firing keeps its consumed message
-    /// for good, so it forgets the delivery; any other ending answers with it
-    /// and holds it until the release succeeds. A quiet ending, without
-    /// actions, state change or a consumed message, absorbs the hook's
-    /// newest row when that row is the same quiet skip.
+    /// `interrupted`. A quiet ending, without actions or state change, absorbs
+    /// the hook's newest row when that row is the same quiet skip.
     pub fn finish_hook_firing(
         &self,
         fire_id: &str,
@@ -1030,8 +935,7 @@ impl SessionDatabase {
                 "UPDATE hook_firings SET status = ?2, reason = ?3, error_kind = ?4, \
                      error_message = ?5, error_line = ?6, error_column = ?7, operations = ?8, \
                      state_patch = ?9, patch_cut = ?10, state_outcome = ?11, \
-                     finished_ms = {NOW_MS}, \
-                     delivery = CASE WHEN ?2 IN {KEEPING_STATUSES} THEN NULL ELSE delivery END \
+                     finished_ms = {NOW_MS} \
                  WHERE fire_id = ?1"
             ),
             params![
@@ -1050,13 +954,10 @@ impl SessionDatabase {
                 outcome.map(HookStateOutcome::as_str),
             ],
         )?;
-        let keeps = matches!(
+        let quiet = matches!(
             end.status,
             HookFiringStatus::Completed | HookFiringStatus::Skipped
-        );
-        let quiet = keeps
-            && !firing.consumed
-            && firing.actions == 0
+        ) && firing.actions == 0
             && end.error.is_none()
             && end.state_patch.is_none()
             && end.commit.is_none();
@@ -1114,7 +1015,6 @@ impl SessionDatabase {
         Ok(FiringFinished {
             state,
             absorbed,
-            release: firing.delivery.filter(|_| !keeps),
             disarmed,
             done_reason,
         })
@@ -1347,7 +1247,7 @@ impl SessionDatabase {
         let firing = transaction
             .query_row(
                 &format!(
-                    "SELECT {FIRING_SUMMARY_COLUMNS}, f.event, f.state_patch, f.delivery \
+                    "SELECT {FIRING_SUMMARY_COLUMNS}, f.event, f.state_patch \
                      FROM hook_firings AS f WHERE f.fire_id = ?1"
                 ),
                 params![fire_id],
@@ -1400,7 +1300,7 @@ impl SessionDatabase {
         session_id: SessionId,
     ) -> Result<Vec<HookFiringRow>, SessionError> {
         let mut statement = self.connection().prepare(&format!(
-            "SELECT {FIRING_SUMMARY_COLUMNS}, f.event, f.state_patch, f.delivery \
+            "SELECT {FIRING_SUMMARY_COLUMNS}, f.event, f.state_patch \
              FROM hook_firings AS f \
              WHERE f.session_id = ?1 AND f.status IN {PENDING_STATUSES} \
              ORDER BY f.queued_ms, f.rowid LIMIT ?2"
@@ -1417,42 +1317,26 @@ impl SessionDatabase {
     }
 
     /// Whether the hook already has a firing for this delivery, so a
-    /// message seen again is not handled twice, and whether its newest such
-    /// firing holds the message.
+    /// message seen again is not handled twice.
     pub fn hook_event_seen(
         &self,
         session_id: SessionId,
         hook: &str,
         event_key: &str,
-    ) -> Result<HookEventSeen, SessionError> {
-        let holding: Option<bool> = self
-            .connection()
-            .query_row(
-                &format!(
-                    "SELECT consumed = 1 AND (delivery IS NOT NULL \
-                         OR status IN {KEEPING_STATUSES}) \
-                     FROM hook_firings \
-                     WHERE session_id = ?1 AND hook = ?2 AND event_key = ?3 \
-                     ORDER BY queued_ms DESC, rowid DESC LIMIT 1"
-                ),
-                params![session_id.as_bytes().as_slice(), hook, event_key],
-                |row| row.get(0),
-            )
-            .optional()?;
-        Ok(match holding {
-            None => HookEventSeen::Unseen,
-            Some(true) => HookEventSeen::Holding,
-            Some(false) => HookEventSeen::Handed,
-        })
+    ) -> Result<bool, SessionError> {
+        Ok(self.connection().query_row(
+            "SELECT EXISTS (SELECT 1 FROM hook_firings \
+                 WHERE session_id = ?1 AND hook = ?2 AND event_key = ?3)",
+            params![session_id.as_bytes().as_slice(), hook, event_key],
+            |row| row.get(0),
+        )?)
     }
 
     /// Applies the startup rules before a session arms anything: running
     /// firings and their running actions become `interrupted`, their script
     /// runs end as failed rather than resume, and waiting
     /// `armed`, `idle`, `needs_input` and `schedule` events are dropped,
-    /// because resume fires `armed` and schedules catch up. Returns the
-    /// consumed messages finished firings still have to release, those just
-    /// interrupted included.
+    /// because resume fires `armed` and schedules catch up.
     pub fn interrupt_hook_firings(
         &self,
         session_id: SessionId,
@@ -1506,28 +1390,10 @@ impl SessionDatabase {
                 SUPERSEDED_ON_RESUME,
             ],
         )?;
-        let releases = {
-            let mut statement = transaction.prepare(&format!(
-                "SELECT fire_id, delivery FROM hook_firings \
-                 WHERE session_id = ?1 AND delivery IS NOT NULL \
-                     AND status NOT IN {PENDING_STATUSES} \
-                 ORDER BY queued_ms, rowid"
-            ))?;
-            let mut rows = statement.query(params![session.as_slice()])?;
-            let mut releases = Vec::new();
-            while let Some(row) = rows.next()? {
-                releases.push(HookRelease {
-                    fire_id: row.get(0)?,
-                    delivery: row.get(1)?,
-                });
-            }
-            releases
-        };
         transaction.commit()?;
         Ok(HookStartup {
             interrupted,
             dropped,
-            releases,
         })
     }
 
@@ -1775,8 +1641,7 @@ fn write_state(
 }
 
 /// Deletes the hook's finished firings past the newest
-/// [`MAX_FINISHED_FIRINGS`]. Pending firings, and finished ones that still
-/// have a consumed message to release, never count and never go.
+/// [`MAX_FINISHED_FIRINGS`]. Pending firings never count and never go.
 fn prune_finished(
     connection: &Connection,
     session_id: SessionId,
@@ -1787,7 +1652,6 @@ fn prune_finished(
             "DELETE FROM hook_firings WHERE fire_id IN ( \
                  SELECT fire_id FROM hook_firings \
                  WHERE session_id = ?1 AND hook = ?2 AND status NOT IN {PENDING_STATUSES} \
-                     AND delivery IS NULL \
                  ORDER BY queued_ms DESC, rowid DESC LIMIT -1 OFFSET ?3)"
         ),
         params![
@@ -1800,7 +1664,7 @@ fn prune_finished(
 
 /// Folds the hook's newest earlier row into the firing that just
 /// finished when both are the same quiet skip: same status, trigger and
-/// reason, with no actions, error, state change or consumed message.
+/// reason, with no actions, error or state change.
 fn absorb_previous(connection: &Connection, fire_id: &str) -> Result<Option<String>, SessionError> {
     let previous = connection
         .query_row(
@@ -1809,7 +1673,7 @@ fn absorb_previous(connection: &Connection, fire_id: &str) -> Result<Option<Stri
                      previous.status = current.status \
                      AND previous.trigger_kind = current.trigger_kind \
                      AND previous.trigger_index = current.trigger_index \
-                     AND previous.reason IS current.reason AND previous.consumed = 0 \
+                     AND previous.reason IS current.reason \
                      AND previous.error_kind IS NULL AND previous.state_outcome IS NULL \
                      AND previous.state_patch IS NULL \
                      AND NOT EXISTS (SELECT 1 FROM hook_actions AS a \
@@ -1848,9 +1712,9 @@ fn absorb_previous(connection: &Connection, fire_id: &str) -> Result<Option<Stri
 
 fn load_finishing(connection: &Connection, fire_id: &str) -> Result<Finishing, SessionError> {
     let mut statement = connection.prepare(
-        "SELECT session_id, hook, registration, status, consumed, bytes \
+        "SELECT session_id, hook, registration, status, bytes \
              + coalesce((SELECT sum(bytes) FROM hook_actions WHERE fire_id = ?1), 0), \
-             (SELECT count(*) FROM hook_actions WHERE fire_id = ?1), delivery \
+             (SELECT count(*) FROM hook_actions WHERE fire_id = ?1) \
          FROM hook_firings WHERE fire_id = ?1",
     )?;
     let mut rows = statement.query(params![fire_id])?;
@@ -1860,10 +1724,8 @@ fn load_finishing(connection: &Connection, fire_id: &str) -> Result<Finishing, S
         hook: row.get(1)?,
         registration: row.get(2)?,
         status: parse_column(row, 3, "hook_firings.status")?,
-        consumed: row.get(4)?,
-        stored: from_i64(row.get(5)?, "hook firing bytes")?,
-        actions: from_i64(row.get(6)?, "hook action count")?,
-        delivery: row.get(7)?,
+        stored: from_i64(row.get(4)?, "hook firing bytes")?,
+        actions: from_i64(row.get(5)?, "hook action count")?,
     })
 }
 
@@ -2029,7 +1891,7 @@ fn read_binding(row: &Row<'_>) -> Result<HookBindingRow, SessionError> {
 }
 
 fn read_summary(row: &Row<'_>) -> Result<HookFiringSummary, SessionError> {
-    let error_kind: Option<String> = row.get(10)?;
+    let error_kind: Option<String> = row.get(9)?;
     Ok(HookFiringSummary {
         fire_id: row.get(0)?,
         session_id: id_from_row(row, 1)?,
@@ -2038,43 +1900,40 @@ fn read_summary(row: &Row<'_>) -> Result<HookFiringSummary, SessionError> {
         trigger: parse_column(row, 4, "hook_firings.trigger_kind")?,
         trigger_index: row.get(5)?,
         event_key: row.get(6)?,
-        consumed: row.get(7)?,
-        status: parse_column(row, 8, "hook_firings.status")?,
-        reason: row.get(9)?,
+        status: parse_column(row, 7, "hook_firings.status")?,
+        reason: row.get(8)?,
         error: error_kind
             .map(|kind| -> Result<FiringError, SessionError> {
                 Ok(FiringError {
                     kind,
-                    message: row.get::<_, Option<String>>(11)?.unwrap_or_default(),
-                    line: row.get(12)?,
-                    column: row.get(13)?,
+                    message: row.get::<_, Option<String>>(10)?.unwrap_or_default(),
+                    line: row.get(11)?,
+                    column: row.get(12)?,
                 })
             })
             .transpose()?,
-        repeats: from_i64(row.get(14)?, "hook_firings.repeats")?,
-        attempts: from_i64(row.get(15)?, "hook_firings.attempts")?,
-        polls: from_i64(row.get(16)?, "hook_firings.operations")?,
-        state_outcome: parse_optional(row, 17, "hook_firings.state_outcome")?,
-        event_cut: row.get(18)?,
-        patch_cut: row.get(19)?,
-        queued_ms: from_i64(row.get(20)?, "hook_firings.queued_ms")?,
-        deferred_until_ms: optional_u64(row, 21, "hook_firings.deferred_until_ms")?,
-        started_ms: optional_u64(row, 22, "hook_firings.started_ms")?,
-        finished_ms: optional_u64(row, 23, "hook_firings.finished_ms")?,
-        bytes: from_i64(row.get(24)?, "hook_firings.bytes")?,
-        action_count: from_i64(row.get(25)?, "hook action count")?,
-        first_action: parse_optional(row, 26, "hook_actions.kind")?,
+        repeats: from_i64(row.get(13)?, "hook_firings.repeats")?,
+        attempts: from_i64(row.get(14)?, "hook_firings.attempts")?,
+        polls: from_i64(row.get(15)?, "hook_firings.operations")?,
+        state_outcome: parse_optional(row, 16, "hook_firings.state_outcome")?,
+        event_cut: row.get(17)?,
+        patch_cut: row.get(18)?,
+        queued_ms: from_i64(row.get(19)?, "hook_firings.queued_ms")?,
+        deferred_until_ms: optional_u64(row, 20, "hook_firings.deferred_until_ms")?,
+        started_ms: optional_u64(row, 21, "hook_firings.started_ms")?,
+        finished_ms: optional_u64(row, 22, "hook_firings.finished_ms")?,
+        bytes: from_i64(row.get(23)?, "hook_firings.bytes")?,
+        action_count: from_i64(row.get(24)?, "hook action count")?,
+        first_action: parse_optional(row, 25, "hook_actions.kind")?,
     })
 }
 
-/// Reads [`FIRING_SUMMARY_COLUMNS`] followed by the event, the state patch and
-/// the delivery.
+/// Reads [`FIRING_SUMMARY_COLUMNS`] followed by the event and the state patch.
 fn read_firing(row: &Row<'_>) -> Result<HookFiringRow, SessionError> {
     Ok(HookFiringRow {
         summary: read_summary(row)?,
         event: row.get(FIRING_SUMMARY_WIDTH)?,
         state_patch: row.get(FIRING_SUMMARY_WIDTH + 1)?,
-        delivery: row.get(FIRING_SUMMARY_WIDTH + 2)?,
     })
 }
 
@@ -2189,15 +2048,6 @@ mod tests {
     const SKIP_REASON: &str = "nothing new";
     const OTHER_REASON: &str = "still running";
     const EVENT_KEY: &str = "delivery-1";
-    const DELIVERY: &str = r#"{"delivery":{"message_id":"message-1"}}"#;
-    const DOWNGRADED_EVENT: &str = r#"{"kind":"message_received","consumed":false}"#;
-    const KEPT_FOR_GOOD: &str = "a completed or skipped firing must forget the delivery it kept";
-    const HELD_UNTIL_RELEASED: &str = "a releasing firing must hold the delivery until released";
-    const RELEASED_AT_START: &str = "startup must return every delivery still to release";
-    const DOWNGRADE_GIVES_UP: &str = "a downgraded firing must neither hold nor own the message";
-    const FINISH_HANDS_BACK: &str = "only an ending that does not keep the message hands it back";
-    const RELEASE_OUTLIVES_RETENTION: &str =
-        "a finished firing must outlive retention until its message is released";
     const TURN_OUTCOME: &str = "done";
     const TURN_COST: f64 = 0.25;
     const HANDLE: &str = "librarian";
@@ -2303,26 +2153,14 @@ mod tests {
             trigger_index: 0,
             event: EVENT.into(),
             event_key: None,
-            consumed: false,
         }
     }
 
-    /// A message event that consumed its message.
-    fn consuming(session_id: SessionId) -> NewHookFiring {
+    fn message_firing(session_id: SessionId) -> NewHookFiring {
         NewHookFiring {
             event_key: Some(EVENT_KEY.into()),
-            consumed: true,
             ..firing(session_id, FIRE_ID, HookTrigger::MessageReceived)
         }
-    }
-
-    fn delivery(database: &SessionDatabase, fire_id: &str) -> Option<String> {
-        database
-            .load_hook_firing(fire_id)
-            .unwrap()
-            .unwrap()
-            .firing
-            .delivery
     }
 
     fn action(fire_id: &str, seq: u64, status: HookActionStatus) -> NewHookAction {
@@ -2359,7 +2197,6 @@ mod tests {
 
     #[test_case(HookFiringStatus::Completed, true, true; "completed")]
     #[test_case(HookFiringStatus::Skipped, true, true; "skipped")]
-    #[test_case(HookFiringStatus::Released, true, true; "released")]
     #[test_case(HookFiringStatus::Failed, true, false; "failed")]
     #[test_case(HookFiringStatus::Cancelled, true, false; "cancelled")]
     #[test_case(HookFiringStatus::Interrupted, true, false; "interrupted")]
@@ -2817,7 +2654,6 @@ mod tests {
 
     #[test_case(HookFiringStatus::Completed, true; "completed")]
     #[test_case(HookFiringStatus::Skipped, true; "skipped")]
-    #[test_case(HookFiringStatus::Released, true; "released")]
     #[test_case(HookFiringStatus::Failed, false; "failed")]
     #[test_case(HookFiringStatus::Cancelled, false; "cancelled")]
     #[test_case(HookFiringStatus::RateLimited, false; "rate_limited")]
@@ -3097,7 +2933,6 @@ mod tests {
             HookStartup {
                 interrupted: 1,
                 dropped: 4,
-                releases: Vec::new(),
             }
         );
         let restored = database.load_pending_hook_firings(session_id).unwrap();
@@ -3318,13 +3153,11 @@ mod tests {
         );
     }
 
-    #[test_case(SKIP_REASON, false, false, true; "identical_quiet_skip")]
-    #[test_case(OTHER_REASON, false, false, false; "different_reason")]
-    #[test_case(SKIP_REASON, true, false, false; "consumed_message")]
-    #[test_case(SKIP_REASON, false, true, false; "logging_firing")]
+    #[test_case(SKIP_REASON, false, true; "identical_quiet_skip")]
+    #[test_case(OTHER_REASON, false, false; "different_reason")]
+    #[test_case(SKIP_REASON, true, false; "logging_firing")]
     fn a_quiet_skip_merges_only_into_an_identical_quiet_row(
         reason: &str,
-        consumed: bool,
         logs: bool,
         merges: bool,
     ) {
@@ -3335,10 +3168,7 @@ mod tests {
             .unwrap();
         running(
             &database,
-            &NewHookFiring {
-                consumed,
-                ..firing(session_id, OTHER_FIRE_ID, HookTrigger::Idle)
-            },
+            &firing(session_id, OTHER_FIRE_ID, HookTrigger::Idle),
         );
         if logs {
             database
@@ -3809,7 +3639,7 @@ mod tests {
     fn a_seen_delivery_and_a_kept_source_are_recognized() {
         let (_temp, _state_dir, database, session_id) = open();
         database
-            .insert_consuming_hook_firing(&consuming(session_id), DELIVERY)
+            .insert_hook_firing(&message_firing(session_id))
             .unwrap();
 
         let first = database
@@ -3819,17 +3649,15 @@ mod tests {
             .insert_hook_source(session_id, DIGEST, SOURCE)
             .unwrap();
 
-        assert_eq!(
+        assert!(
             database
                 .hook_event_seen(session_id, HOOK, EVENT_KEY)
-                .unwrap(),
-            HookEventSeen::Holding
+                .unwrap()
         );
-        assert_eq!(
-            database
+        assert!(
+            !database
                 .hook_event_seen(session_id, OTHER_HOOK, EVENT_KEY)
-                .unwrap(),
-            HookEventSeen::Unseen
+                .unwrap()
         );
         assert!(first && !again);
         assert_eq!(
@@ -3842,161 +3670,6 @@ mod tests {
         assert_eq!(
             database.load_hook_source(session_id, OTHER_DIGEST).unwrap(),
             None
-        );
-    }
-
-    #[test_case(HookFiringStatus::Completed, false; "completed")]
-    #[test_case(HookFiringStatus::Skipped, false; "skipped")]
-    #[test_case(HookFiringStatus::Released, true; "released")]
-    #[test_case(HookFiringStatus::Failed, true; "failed")]
-    #[test_case(HookFiringStatus::Cancelled, true; "cancelled")]
-    #[test_case(HookFiringStatus::Dropped, true; "dropped")]
-    fn a_consumed_message_is_held_until_it_can_no_longer_be_released(
-        status: HookFiringStatus,
-        releases: bool,
-    ) {
-        let (_temp, _state_dir, database, session_id) = open();
-        database
-            .insert_consuming_hook_firing(&consuming(session_id), DELIVERY)
-            .unwrap();
-        database.start_hook_firing(FIRE_ID).unwrap();
-
-        let finished = database.finish_hook_firing(FIRE_ID, &end(status)).unwrap();
-
-        let held = delivery(&database, FIRE_ID);
-        let startup = database.interrupt_hook_firings(session_id).unwrap();
-        assert_eq!(finished.release.is_some(), releases, "{FINISH_HANDS_BACK}");
-        if releases {
-            assert_eq!(held.as_deref(), Some(DELIVERY), "{HELD_UNTIL_RELEASED}");
-            assert_eq!(
-                startup.releases,
-                [HookRelease {
-                    fire_id: FIRE_ID.into(),
-                    delivery: DELIVERY.into(),
-                }],
-                "{RELEASED_AT_START}"
-            );
-        } else {
-            assert_eq!(
-                (held, startup.releases),
-                (None, Vec::new()),
-                "{KEPT_FOR_GOOD}"
-            );
-        }
-        assert_eq!(
-            database
-                .hook_event_seen(session_id, HOOK, EVENT_KEY)
-                .unwrap(),
-            HookEventSeen::Holding
-        );
-        database.clear_hook_delivery(FIRE_ID).unwrap();
-        let seen = if releases {
-            HookEventSeen::Handed
-        } else {
-            HookEventSeen::Holding
-        };
-        assert_eq!(
-            database
-                .hook_event_seen(session_id, HOOK, EVENT_KEY)
-                .unwrap(),
-            seen
-        );
-    }
-
-    #[test]
-    fn startup_releases_the_message_of_an_interrupted_firing() {
-        let (_temp, _state_dir, database, session_id) = open();
-        database
-            .insert_consuming_hook_firing(&consuming(session_id), DELIVERY)
-            .unwrap();
-        database.start_hook_firing(FIRE_ID).unwrap();
-
-        let startup = database.interrupt_hook_firings(session_id).unwrap();
-
-        assert_eq!(
-            startup,
-            HookStartup {
-                interrupted: 1,
-                dropped: 0,
-                releases: vec![HookRelease {
-                    fire_id: FIRE_ID.into(),
-                    delivery: DELIVERY.into(),
-                }],
-            },
-            "{RELEASED_AT_START}"
-        );
-    }
-
-    #[test]
-    fn a_downgraded_firing_gives_its_message_up() {
-        let (_temp, _state_dir, database, session_id) = open();
-        database
-            .insert_consuming_hook_firing(&consuming(session_id), DELIVERY)
-            .unwrap();
-
-        database
-            .downgrade_hook_firing(FIRE_ID, DOWNGRADED_EVENT)
-            .unwrap();
-
-        let firing = database.load_hook_firing(FIRE_ID).unwrap().unwrap().firing;
-        assert_eq!(
-            (
-                firing.summary.consumed,
-                firing.delivery,
-                firing.event.as_str()
-            ),
-            (false, None, DOWNGRADED_EVENT),
-            "{DOWNGRADE_GIVES_UP}"
-        );
-        assert_eq!(
-            database
-                .hook_event_seen(session_id, HOOK, EVENT_KEY)
-                .unwrap(),
-            HookEventSeen::Handed,
-            "{DOWNGRADE_GIVES_UP}"
-        );
-        database
-            .finish_hook_firing(FIRE_ID, &end(HookFiringStatus::Completed))
-            .unwrap();
-        assert_eq!(
-            refusal(database.downgrade_hook_firing(FIRE_ID, DOWNGRADED_EVENT)),
-            HOOK_FIRING_FINISHED
-        );
-    }
-
-    #[test]
-    fn retention_keeps_a_finished_firing_until_its_message_is_released() {
-        let (_temp, _state_dir, database, session_id) = open();
-        let fire_id = |index: usize| format!("{RETAINED_FIRE_ID}-{index}");
-        let kept =
-            |database: &SessionDatabase| database.load_hook_firing(FIRE_ID).unwrap().is_some();
-        database
-            .insert_consuming_hook_firing(&consuming(session_id), DELIVERY)
-            .unwrap();
-        database.start_hook_firing(FIRE_ID).unwrap();
-        database
-            .finish_hook_firing(FIRE_ID, &end(HookFiringStatus::Failed))
-            .unwrap();
-        for index in 0..=MAX_FINISHED_FIRINGS {
-            running(
-                &database,
-                &firing(session_id, &fire_id(index), HookTrigger::Idle),
-            );
-            database
-                .finish_hook_firing(&fire_id(index), &end(HookFiringStatus::Failed))
-                .unwrap();
-        }
-        let releasing = kept(&database);
-
-        database.clear_hook_delivery(FIRE_ID).unwrap();
-        database
-            .insert_hook_firing(&firing(session_id, LAST_FIRE_ID, HookTrigger::Idle))
-            .unwrap();
-
-        assert_eq!(
-            (releasing, kept(&database)),
-            (true, false),
-            "{RELEASE_OUTLIVES_RETENTION}"
         );
     }
 }

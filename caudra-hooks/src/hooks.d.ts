@@ -187,7 +187,6 @@ interface MessageReceivedEvent extends EventBase {
   readonly thread: { readonly root: string; readonly parent: string } | null;
   readonly admission: Admission;
   readonly delivery: "live" | "catch_up";
-  readonly consumed: boolean;
 }
 
 interface WorkFinishedEvent extends EventBase {

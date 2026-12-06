@@ -1,5 +1,5 @@
-//! Hooks in agent messaging. The runtime settles, gives back, releases and reads the work the session published through a [`Messaging`], which [`PeerSession`]
-//! implements, while the session's [`Observer`] turns each message the session receives into
+//! Hooks in agent messaging. The runtime reads the work the session published through a
+//! [`Messaging`], which [`PeerSession`] implements, while the session's [`Observer`] turns each message the session receives into
 //! `message_received` events, and the hub's outcome mail into `commission_finished` ones. The
 //! observer runs under the session's state lock: it reads the snapshot of armed triggers the
 //! actor last published, never blocks, and only `try_send`s to the actor.
@@ -14,17 +14,15 @@ use caudra_hooks::event::{
     MAX_COMMISSION_TEXT_BYTES, MessageDetail, MessageThread, SenderKind, cap_text,
 };
 use caudra_hooks::matcher::first_match;
-use caudra_hooks::meta::Trigger;
 use caudra_hooks::untrusted::Untrusted;
 use caudra_providers::PeerAudience;
-use thiserror::Error;
 
 use super::entry::HookEntry;
 use super::handle::Command;
 use super::manager::{Topics, spelled};
 use crate::peers::{
     FinishedCommission, HistoryVersion, MessageKey, MessageObserver, ObservedMessage,
-    ObservedSender, PeerSession, StoredDelivery, WorkCursor, WorkItem,
+    ObservedSender, PeerSession, WorkCursor, WorkItem,
 };
 
 const EVENT_KEY_SEPARATOR: char = ':';
@@ -35,15 +33,9 @@ pub type MessagingFuture<T> = Pin<Box<dyn Future<Output = T> + Send + 'static>>;
 /// The session's peers as its hooks reach them. Each future owns what it needs, so it
 /// runs off the actor.
 pub trait Messaging: Send + Sync {
-    /// [`PeerSession::settle_consumed`], which is cheap and never blocks.
-    fn settle(&self, key: &MessageKey, hook: &str) -> bool;
-    /// [`PeerSession::return_consumed`], which is cheap and never blocks.
-    fn give_back(&self, key: &MessageKey) -> bool;
     /// [`PeerSession::offer_waiting`], for an observer installed before the runtime armed what
     /// it watches.
     fn offer_again(&self);
-    /// [`PeerSession::release_consumed`] of a delivery as a firing's row stores it.
-    fn release(&self, delivery: &str) -> MessagingFuture<Result<(), ReleaseError>>;
     /// [`PeerSession::history_version`].
     fn history_version(&self) -> MessagingFuture<Result<HistoryVersion, String>>;
     /// [`PeerSession::work_cursor`].
@@ -56,25 +48,10 @@ pub trait Messaging: Send + Sync {
     ) -> MessagingFuture<Result<Vec<(WorkCursor, WorkItem)>, String>>;
 }
 
-#[derive(Debug, Error)]
-pub enum ReleaseError {
-    /// Another build wrote it, or it is damaged: no release can read it.
-    #[error("the stored delivery no longer reads as a message: {0}")]
-    Unreadable(String),
-    /// The session closed, so a later one takes it back.
-    #[error("{0}")]
-    Refused(String),
-}
-
 /// What the observers match against: the armed hooks with a `message_received` or
-/// `commission_finished` trigger in name order and the pause latch, which the actor publishes,
-/// and whether a session is attached, which the handle sets before the actor learns of it, so
-/// the replay of an observer installed right after may take messages. A consuming trigger takes
-/// one only while a session is attached and the latch is clear.
+/// `commission_finished` trigger in name order, which the actor publishes.
 #[derive(Default)]
 pub(super) struct Watching {
-    pub(super) attached: bool,
-    pub(super) paused: bool,
     pub(super) armed: Vec<(String, Arc<HookEntry>)>,
 }
 
@@ -86,47 +63,23 @@ pub(super) struct Observer {
 
 /// A message the session offered, with the hooks whose triggers it matched.
 pub(super) struct Observed {
-    pub(super) key: MessageKey,
     /// The key with the admission, so a message fires each trigger once as it is held and once
     /// as it is queued.
     pub(super) event_key: String,
-    /// As a hook that did not take it sees it.
     pub(super) detail: MessageDetail,
     /// In name order.
     pub(super) matches: Vec<Matched>,
 }
 
-/// A hook a message matched, with the index of the trigger that matched it and, when
-/// the hook took the message from the model, the delivery that releases it.
+/// A hook a message matched, with the index of the trigger that matched it.
 pub(super) struct Matched {
     pub(super) hook: String,
     pub(super) index: usize,
-    pub(super) taken: Option<String>,
 }
 
 impl Messaging for PeerSession {
-    fn settle(&self, key: &MessageKey, hook: &str) -> bool {
-        self.settle_consumed(key, hook)
-    }
-
-    fn give_back(&self, key: &MessageKey) -> bool {
-        self.return_consumed(key)
-    }
-
     fn offer_again(&self) {
         self.offer_waiting();
-    }
-
-    fn release(&self, delivery: &str) -> MessagingFuture<Result<(), ReleaseError>> {
-        let stored = serde_json::from_str::<StoredDelivery>(delivery);
-        let session = self.clone();
-        Box::pin(async move {
-            let stored = stored.map_err(|error| ReleaseError::Unreadable(error.to_string()))?;
-            session
-                .release_consumed(&stored)
-                .await
-                .map_err(ReleaseError::Refused)
-        })
     }
 
     fn history_version(&self) -> MessagingFuture<Result<HistoryVersion, String>> {
@@ -149,9 +102,8 @@ impl Messaging for PeerSession {
     }
 }
 
-/// Every hook whose triggers match a message observes it. The first by name whose
-/// matching trigger consumes takes it, if the message is queued and taking is allowed; the
-/// session hands it over only once the actor has the event.
+/// Every hook whose triggers match a message observes it. A hook never takes the message from
+/// the model.
 impl MessageObserver for Observer {
     fn observe(&self, message: &ObservedMessage) -> Option<String> {
         let watching = self.watching.load();
@@ -162,44 +114,30 @@ impl MessageObserver for Observer {
             self.commission_finished(&watching, finished);
         }
         let event = EventDetail::MessageReceived(message_detail(message));
-        let mut takes = watching.attached && !watching.paused && !message.held;
-        let mut matches = Vec::new();
-        for (name, entry) in &watching.armed {
-            let triggers = &entry.meta.triggers;
-            let Some(index) = first_match(triggers, &event, &Topics) else {
-                continue;
-            };
-            let taken = (takes && triggers.get(index).is_some_and(consumes))
-                .then(|| serde_json::to_string(&message.delivery).ok())
-                .flatten();
-            takes &= taken.is_none();
-            matches.push(Matched {
-                hook: name.clone(),
-                index,
-                taken,
-            });
-        }
+        let matches: Vec<_> = watching
+            .armed
+            .iter()
+            .filter_map(|(name, entry)| {
+                first_match(&entry.meta.triggers, &event, &Topics).map(|index| Matched {
+                    hook: name.clone(),
+                    index,
+                })
+            })
+            .collect();
         let EventDetail::MessageReceived(detail) = event else {
             return None;
         };
-        if matches.is_empty() {
-            return None;
+        if !matches.is_empty() {
+            let observed = Observed {
+                event_key: event_key(&message.key, detail.admission),
+                detail,
+                matches,
+            };
+            let _ = self
+                .commands
+                .try_send(Command::Observed(Box::new(observed)));
         }
-        let taker = matches
-            .iter()
-            .find(|matched| matched.taken.is_some())
-            .map(|matched| matched.hook.clone());
-        let observed = Observed {
-            key: message.key.clone(),
-            event_key: event_key(&message.key, detail.admission),
-            detail,
-            matches,
-        };
-        let sent = self
-            .commands
-            .try_send(Command::Observed(Box::new(observed)))
-            .is_ok();
-        taker.filter(|_| sent)
+        None
     }
 }
 
@@ -252,16 +190,11 @@ fn commission_detail(finished: &FinishedCommission) -> CommissionFinishedDetail 
     }
 }
 
-fn consumes(trigger: &Trigger) -> bool {
-    matches!(trigger, Trigger::MessageReceived(filter) if filter.consume)
-}
-
 fn event_key(key: &MessageKey, admission: Admission) -> String {
     format!("{}{EVENT_KEY_SEPARATOR}{key}", spelled(admission))
 }
 
-/// A message as the event of a hook that did not take it carries it. Its id is the
-/// message key, and its thread names messages by their keys too.
+/// A message as its event carries it. Its id is the message key, and its thread names messages by their keys too.
 fn message_detail(message: &ObservedMessage) -> MessageDetail {
     let (sender_kind, sender, sender_hook, sender_label) = match &message.sender {
         ObservedSender::Session { handle } => {
@@ -307,7 +240,6 @@ fn message_detail(message: &ObservedMessage) -> MessageDetail {
         } else {
             Delivery::Live
         },
-        consumed: false,
     }
 }
 

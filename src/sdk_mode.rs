@@ -6131,7 +6131,6 @@ mod tests {
                 trigger: TriggerKind::MessageReceived,
                 trigger_index: TRIGGER_INDEX,
                 event_key: Some(EVENT_KEY.into()),
-                consumed: true,
                 status,
                 reason: Some(FIRING_REASON.into()),
                 error: Some(ErrorView {
@@ -6160,7 +6159,6 @@ mod tests {
     #[test_case(FiringStatus::Running => false; "running")]
     #[test_case(FiringStatus::Completed => true; "completed")]
     #[test_case(FiringStatus::Skipped => true; "skipped")]
-    #[test_case(FiringStatus::Released => true; "released")]
     #[test_case(FiringStatus::Failed => true; "failed")]
     #[test_case(FiringStatus::RateLimited => true; "rate_limited")]
     #[test_case(FiringStatus::Cancelled => true; "cancelled")]
@@ -6202,7 +6200,6 @@ mod tests {
             "trigger": "message_received",
             "trigger_index": TRIGGER_INDEX,
             "event_key": EVENT_KEY,
-            "consumed": true,
             "status": "failed",
             "reason": FIRING_REASON,
             "error": {

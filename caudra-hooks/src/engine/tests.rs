@@ -17,7 +17,7 @@ use crate::untrusted::{DELIMITER_REPLACEMENT, TEXT_TAG, TOKEN_CLOSE, TOKEN_OPEN}
 
 const HEADER: &str = concat!(
     r#"export const meta = { name: "probe", description: "Exercises the engine", "#,
-    r#"triggers: [{ kind: "armed" }, { kind: "message_received", audiences: ["direct"], consume: true }], "#,
+    r#"triggers: [{ kind: "armed" }, { kind: "message_received", audiences: ["direct"] }], "#,
     r#"args: { goal: { type: "string", default_value: "Ship the release" } }, "#,
     r#"timezone: "Europe/Berlin" };"#,
     "\n",
@@ -244,7 +244,6 @@ fn message(sender: Option<&str>) -> Event {
         thread: None,
         admission: Admission::Queued,
         delivery: Delivery::Live,
-        consumed: false,
     }))
 }
 

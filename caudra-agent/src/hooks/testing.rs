@@ -25,7 +25,7 @@ use super::clock::{Clock, FakeClock};
 use super::entry::Frontend;
 use super::handle::HookHandle;
 use super::manager::{HookRuntime, RuntimeDeps};
-use super::messaging::{Messaging, MessagingFuture, ReleaseError};
+use super::messaging::{Messaging, MessagingFuture};
 use crate::StoredSession;
 use crate::peers::{
     HistoryVersion, MessageKey, ObservedMessage, ObservedSender, PeerSession, StoredDelivery,
@@ -50,7 +50,6 @@ const PEER_TITLE: &str = "Lead";
 const PEER_MODE: &str = "build";
 const PEER_PERMISSION: &str = "ask";
 const DELIVERY_SHAPE: &str = "a fake delivery must read as the peers runtime stores one";
-pub const RELEASE_REFUSED: &str = "the session is closed";
 const NO_PUBLISHER: &str = "the fake session published no work";
 
 static BOOT_GATES: Gates = Gates::new();
@@ -78,71 +77,32 @@ pub(super) async fn held_boot(session_id: SessionId) {
 /// What the runtime asked of its session's peers, in the order it asked.
 #[derive(Debug, Clone, PartialEq)]
 pub enum MessagingCall {
-    Settle { key: MessageKey, hook: String },
-    GiveBack(MessageKey),
-    Release(String),
     HistoryVersion,
     WorkCursor,
     PublishedWorkSince { after: WorkCursor, limit: usize },
 }
 
-/// How a [`FakeMessaging`] answers.
-#[derive(Debug, Clone)]
-pub struct Answers {
-    pub settles: bool,
-    /// Refuses the releases it gets once it closes, as a session that closes with releases in
-    /// flight does.
-    pub refuses: bool,
-    /// Holds each settle, and with it the runtime's actor, until the test sends on the gate.
-    pub gate: Option<flume::Receiver<()>>,
-}
-
-impl Default for Answers {
-    fn default() -> Self {
-        Self {
-            settles: true,
-            refuses: false,
-            gate: None,
-        }
-    }
-}
-
-/// A session's peers that record every call the runtime makes and answer as [`Answers`] say,
-/// and the work queries from the history of the session that published the work. It closes when
-/// the runtime drops it.
+/// A session's peers that record every call the runtime makes, and answer the work queries
+/// from the history of the session that published the work.
 pub struct FakeMessaging {
     calls: flume::Sender<MessagingCall>,
-    answers: Answers,
     publisher: Option<PeerSession>,
-    _open: flume::Sender<()>,
-    closed: flume::Receiver<()>,
 }
 
 impl FakeMessaging {
     /// The fake, and the calls the runtime makes to it, in order. Its work queries fail.
-    pub fn new(answers: Answers) -> (Arc<Self>, flume::Receiver<MessagingCall>) {
-        Self::answering(answers, None)
+    pub fn new() -> (Arc<Self>, flume::Receiver<MessagingCall>) {
+        Self::answering(None)
     }
 
     /// A fake whose work queries `publisher` answers, as the session that published the work.
     pub fn publishing(publisher: PeerSession) -> (Arc<Self>, flume::Receiver<MessagingCall>) {
-        Self::answering(Answers::default(), Some(publisher))
+        Self::answering(Some(publisher))
     }
 
-    fn answering(
-        answers: Answers,
-        publisher: Option<PeerSession>,
-    ) -> (Arc<Self>, flume::Receiver<MessagingCall>) {
+    fn answering(publisher: Option<PeerSession>) -> (Arc<Self>, flume::Receiver<MessagingCall>) {
         let (calls, made) = flume::unbounded();
-        let (_open, closed) = flume::bounded(0);
-        let messaging = Self {
-            calls,
-            answers,
-            publisher,
-            _open,
-            closed,
-        };
-        (Arc::new(messaging), made)
+        (Arc::new(Self { calls, publisher }), made)
     }
 
     fn publisher(&self) -> Result<PeerSession, String> {
@@ -153,35 +113,7 @@ impl FakeMessaging {
 }
 
 impl Messaging for FakeMessaging {
-    fn settle(&self, key: &MessageKey, hook: &str) -> bool {
-        let _ = self.calls.send(MessagingCall::Settle {
-            key: key.clone(),
-            hook: hook.to_owned(),
-        });
-        if let Some(gate) = &self.answers.gate {
-            let _ = gate.recv();
-        }
-        self.answers.settles
-    }
-
-    fn give_back(&self, key: &MessageKey) -> bool {
-        let _ = self.calls.send(MessagingCall::GiveBack(key.clone()));
-        true
-    }
-
     fn offer_again(&self) {}
-
-    fn release(&self, delivery: &str) -> MessagingFuture<Result<(), ReleaseError>> {
-        let _ = self.calls.send(MessagingCall::Release(delivery.to_owned()));
-        let (refuses, closed) = (self.answers.refuses, self.closed.clone());
-        Box::pin(async move {
-            if !refuses {
-                return Ok(());
-            }
-            let _ = closed.recv_async().await;
-            Err(ReleaseError::Refused(RELEASE_REFUSED.to_owned()))
-        })
-    }
 
     fn history_version(&self) -> MessagingFuture<Result<HistoryVersion, String>> {
         let _ = self.calls.send(MessagingCall::HistoryVersion);
@@ -268,11 +200,6 @@ impl FakePeer {
     fn route(&self) -> String {
         format!("p1:{PEER_TOKEN}:{}:{PEER_TOKEN}", self.session)
     }
-}
-
-/// The delivery a release of `message` hands back, as the runtime stores it.
-pub fn delivery(message: &ObservedMessage) -> String {
-    serde_json::to_string(&message.delivery).expect(DELIVERY_SHAPE)
 }
 
 /// Saves `messages` into `session_id`, as the session does once a run took them, which takes
