@@ -47,10 +47,10 @@ use smol::lock::RwLock;
 use super::backlog::{Backlog, LinkLimits};
 use super::peer::PeerReviews;
 use super::rpc::{
-    OperationId, WireAgentCommand, WireAsideKind, WireAutomationSignal, WireAutopilotRequest,
-    WireChunk, WireClientSpend, WireControlError, WireDraft, WireHold, WireImplementOpening,
-    WireMcpCommand, WireOperation, WireOperationStatus, WireOutcome, WirePrompt, WireQuery,
-    WireQueryAnswer, WireQueueRemoval, WireRead, WireReply, WireRequest, WireRestored, WireResult,
+    OperationId, WireAgentCommand, WireAsideKind, WireAutopilotRequest, WireChunk, WireClientSpend,
+    WireControlError, WireDraft, WireHold, WireHookSignal, WireImplementOpening, WireMcpCommand,
+    WireOperation, WireOperationStatus, WireOutcome, WirePrompt, WireQuery, WireQueryAnswer,
+    WireQueueRemoval, WireRead, WireReply, WireRequest, WireRestored, WireResult,
     WireTaskGuideState, WireTransition,
 };
 use crate::errors::OBSERVING;
@@ -66,7 +66,7 @@ pub const UNCOUNTABLE_SPEND: &str =
 /// What a continuation answers when its admission ended without saying how.
 pub const CONTINUATION_ENDED: &str = "the continuation ended before it was admitted";
 /// What runs code on the host, before what it names, each held to the link's policy.
-pub const ARM_AUTOMATION: &str = "Arming automation";
+pub const ARM_HOOK: &str = "Arming hook";
 /// Autopilot answers the session's prompts and continues its runs unasked.
 pub const ENGAGE_AUTOPILOT: &str = "Engaging autopilot";
 /// What an answer that files a permission rule on the host does, held to the link's policy as
@@ -969,7 +969,7 @@ impl HostRpc {
                     done,
                 )
             }
-            WireOperation::AutomationSignal { signal } => self.ask(
+            WireOperation::HookSignal { signal } => self.ask(
                 |reply| SessionCommand::HookSignal {
                     signal: signal.into(),
                     reply,
@@ -1335,15 +1335,15 @@ impl HostRpc {
                 self.admit_code(Some(HOLD_TRANSITION.to_owned()))?;
                 self.hold_transition()
             }
-            WireOperation::Automation { request } => {
-                self.admit_code(automation_code(&request))?;
+            WireOperation::Hook { request } => {
+                self.admit_code(hook_code(&request))?;
                 let controlling = self.answer(|reply| SessionRequest::Hook { request, reply });
                 Box::pin(async move {
                     let result = match controlling.await {
                         Err(ControlError::Hook(refused)) => Err(refused),
                         answered => Ok(answered?),
                     };
-                    Ok(WireOutcome::Automation { result })
+                    Ok(WireOutcome::Hook { result })
                 })
             }
         })
@@ -1564,9 +1564,9 @@ impl HostRpc {
 }
 
 /// What `request` is called when it runs code on the host: an arming.
-fn automation_code(request: &HookRequest) -> Option<String> {
+fn hook_code(request: &HookRequest) -> Option<String> {
     match request {
-        HookRequest::Arm { name, .. } => Some(format!("{ARM_AUTOMATION} {name}")),
+        HookRequest::Arm { name, .. } => Some(format!("{ARM_HOOK} {name}")),
         _ => None,
     }
 }
@@ -1660,7 +1660,7 @@ impl From<WireHold> for ControllerHold {
         match hold {
             WireHold::NextTurn { ready } => Self::NextTurn(ready),
             WireHold::AutomaticRuns { ready, heard } => Self::AutomaticRuns { ready, heard },
-            WireHold::AutomationDelivery { ready } => Self::HookDelivery(ready),
+            WireHold::HookDelivery { ready } => Self::HookDelivery(ready),
             WireHold::Peer { blocked, paused } => Self::Peer { blocked, paused },
             WireHold::Submissions { prompt, goal } => Self::Submissions { prompt, goal },
             WireHold::Dispatch { allowed } => Self::Dispatch(allowed),
@@ -1710,11 +1710,11 @@ impl From<WireMcpCommand> for McpCommand {
     }
 }
 
-impl From<WireAutomationSignal> for SessionSignal {
-    fn from(signal: WireAutomationSignal) -> Self {
+impl From<WireHookSignal> for SessionSignal {
+    fn from(signal: WireHookSignal) -> Self {
         match signal {
-            WireAutomationSignal::HumanInput => Self::HumanInput,
-            WireAutomationSignal::Pause => Self::Pause {
+            WireHookSignal::HumanInput => Self::HumanInput,
+            WireHookSignal::Pause => Self::Pause {
                 by: PauseSource::User,
             },
         }
@@ -1969,8 +1969,8 @@ mod tests {
                     server: TASK.into(),
                 },
             }),
-            Kind::HookSignal => Row::Remote(Op::AutomationSignal {
-                signal: WireAutomationSignal::Pause,
+            Kind::HookSignal => Row::Remote(Op::HookSignal {
+                signal: WireHookSignal::Pause,
             }),
             Kind::Peer => Row::Remote(Op::Peer {
                 command: WirePeerCommand::LeaveGroup { group: TASK.into() },
@@ -3312,16 +3312,14 @@ mod tests {
 
     #[test_case(Ok(HookResponse::Ack) ; "an_answer")]
     #[test_case(Err(HookError::UnknownHook { name: NAME.into() }) ; "a_typed_refusal")]
-    fn an_automation_request_answers_as_the_runtime_answered(
-        answered: Result<HookResponse, HookError>,
-    ) {
+    fn an_hook_request_answers_as_the_runtime_answered(answered: Result<HookResponse, HookError>) {
         let asked = HookRequest::Disarm { name: NAME.into() };
         smol::block_on(async {
             let host = Host::new();
 
             let result = requested(
                 &host,
-                WireOperation::Automation {
+                WireOperation::Hook {
                     request: asked.clone(),
                 },
                 |request| {
@@ -3334,12 +3332,12 @@ mod tests {
             )
             .await;
 
-            assert_eq!(result, Ok(WireOutcome::Automation { result: answered }));
+            assert_eq!(result, Ok(WireOutcome::Hook { result: answered }));
         });
     }
 
-    fn automation(request: HookRequest) -> WireOperation {
-        WireOperation::Automation { request }
+    fn hook(request: HookRequest) -> WireOperation {
+        WireOperation::Hook { request }
     }
 
     fn autopilot(request: WireAutopilotRequest) -> WireOperation {
@@ -3767,7 +3765,7 @@ mod tests {
 
     /// What runs code on the host needs a link whose policy lets it run shell commands, and a
     /// capped link hears the request named.
-    #[test_case(automation(HookRequest::Arm { name: NAME.into(), spec: None, args: None, origin: ArmOrigin::Manual }), named(ARM_AUTOMATION) ; "automation_arm")]
+    #[test_case(hook(HookRequest::Arm { name: NAME.into(), spec: None, args: None, origin: ArmOrigin::Manual }), named(ARM_HOOK) ; "hook_arm")]
     #[test_case(autopilot(WireAutopilotRequest::Engage { goal: None }), ENGAGE_AUTOPILOT.into() ; "autopilot_engage")]
     #[test_case(autopilot(WireAutopilotRequest::EngageOwningGoal), ENGAGE_AUTOPILOT.into() ; "autopilot_engage_owning_goal")]
     fn what_runs_code_needs_a_link_that_may_run_shell_commands(

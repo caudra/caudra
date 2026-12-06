@@ -448,7 +448,7 @@ impl Attaching {
             btw_prompt,
             tools_preview,
             runtimes,
-            automation_events: hook_events,
+            hook_events,
             restored,
             resources,
             shares,

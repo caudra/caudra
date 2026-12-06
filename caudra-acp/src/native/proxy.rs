@@ -29,8 +29,8 @@ use caudra_hooks::snapshot::PauseSource;
 use super::answers::{query_answer, thinking_config, unexpected};
 use super::client::{Asking, Requests, flush_asks};
 use super::rpc::{
-    WireAgentCommand, WireAsideKind, WireAutomationSignal, WireAutopilotRequest, WireClientSpend,
-    WireDocument, WireDraft, WireHold, WireImplementOpening, WireMcpCommand, WireOperation,
+    WireAgentCommand, WireAsideKind, WireAutopilotRequest, WireClientSpend, WireDocument,
+    WireDraft, WireHold, WireHookSignal, WireImplementOpening, WireMcpCommand, WireOperation,
     WireOutcome, WirePrompt, WireQuery, WireTransition,
 };
 
@@ -345,7 +345,7 @@ impl RemoteControl {
                 }
             },
             SessionCommand::HookSignal { signal, reply } => self.ask(
-                wire_signal(signal).map(|signal| Op::AutomationSignal { signal }),
+                wire_signal(signal).map(|signal| Op::HookSignal { signal }),
                 reply,
                 done,
             ),
@@ -804,10 +804,10 @@ impl SessionControl for RemoteControl {
                 self.ask(Ok(WireOperation::ResumeInterrupted), reply, done)
             }
             SessionRequest::Hook { request, reply } => self.ask(
-                Ok(WireOperation::Automation { request }),
+                Ok(WireOperation::Hook { request }),
                 reply,
                 |outcome| match outcome {
-                    WireOutcome::Automation { result } => result.map_err(Into::into),
+                    WireOutcome::Hook { result } => result.map_err(Into::into),
                     outcome => unexpected(outcome),
                 },
             ),
@@ -836,10 +836,10 @@ impl TaskControl for RemoteControl {
 
 impl HookControl for RemoteControl {
     fn hook_control(&self, request: HookRequest) -> HookFuture {
-        let asking = self.submit(WireOperation::Automation { request });
+        let asking = self.submit(WireOperation::Hook { request });
         Box::pin(async move {
             match asking?.outcome().await? {
-                WireOutcome::Automation { result } => result,
+                WireOutcome::Hook { result } => result,
                 outcome => unexpected(outcome).map_err(Into::into),
             }
         })
@@ -847,7 +847,7 @@ impl HookControl for RemoteControl {
 
     fn hook_signal(&self, signal: SessionSignal) {
         if let Ok(signal) = wire_signal(signal) {
-            let _ = self.submit(WireOperation::AutomationSignal { signal });
+            let _ = self.submit(WireOperation::HookSignal { signal });
         }
     }
 }
@@ -937,12 +937,12 @@ fn wire_mcp(command: McpCommand) -> Result<WireMcpCommand, ControlError> {
 
 /// `signal` as a remote controller sends it: what a person did. The rest the session's own
 /// front end derives from what it runs.
-fn wire_signal(signal: SessionSignal) -> Result<WireAutomationSignal, ControlError> {
+fn wire_signal(signal: SessionSignal) -> Result<WireHookSignal, ControlError> {
     match signal {
-        SessionSignal::HumanInput => Ok(WireAutomationSignal::HumanInput),
+        SessionSignal::HumanInput => Ok(WireHookSignal::HumanInput),
         SessionSignal::Pause {
             by: PauseSource::User,
-        } => Ok(WireAutomationSignal::Pause),
+        } => Ok(WireHookSignal::Pause),
         _ => Err(ControlError::Unsupported(UnsupportedControl::Hook)),
     }
 }
@@ -977,7 +977,7 @@ fn wire_hold(hold: ControllerHold) -> WireHold {
     match hold {
         ControllerHold::NextTurn(ready) => WireHold::NextTurn { ready },
         ControllerHold::AutomaticRuns { ready, heard } => WireHold::AutomaticRuns { ready, heard },
-        ControllerHold::HookDelivery(ready) => WireHold::AutomationDelivery { ready },
+        ControllerHold::HookDelivery(ready) => WireHold::HookDelivery { ready },
         ControllerHold::Peer { blocked, paused } => WireHold::Peer { blocked, paused },
         ControllerHold::Submissions { prompt, goal } => WireHold::Submissions { prompt, goal },
         ControllerHold::Dispatch(allowed) => WireHold::Dispatch { allowed },
@@ -1546,8 +1546,8 @@ mod tests {
     )]
     #[test_case(
         SessionRequest::Hook { request: HookRequest::List, reply: ControlReply::ignored() },
-        WireOperation::Automation { request: HookRequest::List } ;
-        "automation"
+        WireOperation::Hook { request: HookRequest::List } ;
+        "hook"
     )]
     #[test_case(
         SessionCommand::SetPrivate { private: true, reply: ControlReply::ignored() }.into(),

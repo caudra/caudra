@@ -1505,7 +1505,7 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
             thinking,
             model_policy: Arc::new(stack.config.provider.model_policy.clone()),
             plugin_rules: stack.plugin_host.plugin_rules(),
-            automations: stack.config.hooks,
+            hooks: stack.config.hooks,
             autopilot: stack.config.autopilot,
             peer_host,
         });

@@ -229,11 +229,11 @@ pub struct NativeReads {
     pub btw_prompt: SharedBtwPrompt,
     pub tools_preview: Arc<ToolsPreviewSource>,
     pub background: Option<BackgroundTasks>,
-    /// The session's automation runtime, which the session alone starts.
+    /// The session's hook runtime, which the session alone starts.
     pub runtimes: SessionRuntimes,
-    /// Every automation event since the runtimes started, which a tab that schedules the
+    /// Every hook event since the runtimes started, which a tab that schedules the
     /// session's runs takes once.
-    pub automation_events: HeldHookEvents,
+    pub hook_events: HeldHookEvents,
     pub mcp: Live<McpHandle>,
     /// The work the session restored cut off and the calls it closed, which the first reader
     /// takes.
@@ -274,7 +274,7 @@ impl NativeReads {
             tools_preview: Arc::clone(handle.tools_preview()),
             background: handle.background.clone(),
             runtimes: handle.runtimes(),
-            automation_events: handle.hook_feed.clone(),
+            hook_events: handle.hook_feed.clone(),
             mcp: handle.mcp.clone(),
             restored: handle.restored.clone(),
             resources: handle.resources.clone(),

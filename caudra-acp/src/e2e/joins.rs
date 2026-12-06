@@ -39,7 +39,7 @@ use futures::io::AsyncReadExt;
 use smol::{Task, Timer, future};
 use test_case::test_case;
 
-use super::automations::{automate, automating_host};
+use super::hooks::{automate, automating_host};
 use super::native::{PROJECT, PROMPT, REPLY, open_tab, queue, said, texts_until_reply};
 use super::{Host, Reply, Script, params};
 use crate::AcpParams;
@@ -102,7 +102,7 @@ const RUNNING_UNSENT: &str =
     "a link's snapshot carries the buffers the session's calls still write";
 const RUNNING_UNCLICKED: &str = "a link clicks a running buffer its snapshot carried";
 const RUNNING_UNSTREAMED: &str = "a link streams a running buffer its snapshot carried";
-const NO_AUTOMATIONS: &str = "the session runs automations";
+const NO_HOOKS: &str = "the session runs hooks";
 const MIRROR_UNSENT: &str = "a link's snapshot carries the mirror the host's runtime published";
 const BOOT_UNSENT: &str = "a link sends the mirror a runtime booting at the join published";
 const MOVED_TO: &str = "moved";
@@ -407,33 +407,33 @@ fn a_join_never_claims_the_session_with_what_it_hands_in() {
     });
 }
 
-/// A link's snapshot carries the mirror the host's automation runtime published, and the link
+/// A link's snapshot carries the mirror the host's hook runtime published, and the link
 /// then sends each event the runtime announces with the mirror as it stands after it.
 #[test]
-fn a_link_sends_the_hosts_automations_and_each_event_its_runtime_announces() {
+fn a_link_sends_the_hosts_hooks_and_each_event_its_runtime_announces() {
     super::isolated(|| {
         let host = automating_host();
         let client = host.connect();
         let (cwd, _script) = client.project(PROJECT);
         let opener = open(&host, Open::New { cwd });
-        let automations = opener.reads.runtimes.hooks().expect(NO_AUTOMATIONS);
-        smol::block_on(automations.handle().booted());
-        let joined_at = automations.handle().state();
+        let hooks = opener.reads.runtimes.hooks().expect(NO_HOOKS);
+        smol::block_on(hooks.handle().booted());
+        let joined_at = hooks.handle().state();
         let (running, mut hub, serving) = joined_across_a_link(&host, &opener, None);
 
         let WireChannelFrame::Snapshot(snapshot) = next_frame(&mut hub) else {
             panic!("{SNAPSHOT_FIRST}");
         };
         let boundary: WireBoundaryFrame = serde_json::from_str(snapshot.get()).unwrap();
-        smol::block_on(automations.handle().request(HookRequest::Pause {
+        smol::block_on(hooks.handle().request(HookRequest::Pause {
             by: PauseSource::User,
         }))
         .unwrap();
-        let paused = automations.handle().state();
+        let paused = hooks.handle().state();
         let mut sent = Vec::new();
         let mut mirror = None;
         while mirror.as_ref() != Some(&*paused) {
-            if let WireChannelFrame::Automations(frame) = next_frame(&mut hub) {
+            if let WireChannelFrame::Hooks(frame) = next_frame(&mut hub) {
                 let frame: WireHooks = serde_json::from_str(frame.get()).unwrap();
                 sent.extend(frame.events);
                 mirror = frame.state;
@@ -456,7 +456,7 @@ fn a_link_sends_the_hosts_automations_and_each_event_its_runtime_announces() {
     });
 }
 
-/// A link joined while the host's automation runtime boots sends no mirror in its snapshot,
+/// A link joined while the host's hook runtime boots sends no mirror in its snapshot,
 /// then the one the runtime published once it booted, which announces nothing to say so.
 #[test]
 fn a_link_sends_the_mirror_a_runtime_booting_at_the_join_published() {
@@ -478,7 +478,7 @@ fn a_link_sends_the_mirror_a_runtime_booting_at_the_join_published() {
             TabParams::default(),
         ))
         .unwrap();
-        let automations = opener.reads.runtimes.hooks().expect(NO_AUTOMATIONS);
+        let hooks = opener.reads.runtimes.hooks().expect(NO_HOOKS);
         let publication = publish(&host, session_of(&opener));
         let (running, mut hub, serving) = joined_across_a_link(&host, &opener, None);
 
@@ -487,11 +487,11 @@ fn a_link_sends_the_mirror_a_runtime_booting_at_the_join_published() {
         };
         let boundary: WireBoundaryFrame = serde_json::from_str(snapshot.get()).unwrap();
         drop(booting);
-        smol::block_on(automations.handle().booted());
-        let booted = automations.handle().state();
+        smol::block_on(hooks.handle().booted());
+        let booted = hooks.handle().state();
         let mut mirror = None;
         while mirror.as_ref() != Some(&*booted) {
-            if let WireChannelFrame::Automations(frame) = next_frame(&mut hub) {
+            if let WireChannelFrame::Hooks(frame) = next_frame(&mut hub) {
                 mirror = serde_json::from_str::<WireHooks>(frame.get())
                     .unwrap()
                     .state;
@@ -515,9 +515,9 @@ fn a_link_sends_the_mirror_a_runtime_restarted_by_a_move_published() {
         let (cwd, _script) = client.project(PROJECT);
         let (moved_to, _moved) = client.project(MOVED_TO);
         let opener = open(&host, Open::New { cwd });
-        let automations = opener.reads.runtimes.hooks().expect(NO_AUTOMATIONS);
-        smol::block_on(automations.handle().booted());
-        let booted = automations.handle().state();
+        let hooks = opener.reads.runtimes.hooks().expect(NO_HOOKS);
+        smol::block_on(hooks.handle().booted());
+        let booted = hooks.handle().state();
         let (running, mut hub, serving) = joined_across_a_link(&host, &opener, None);
         let WireChannelFrame::Snapshot(snapshot) = next_frame(&mut hub) else {
             panic!("{SNAPSHOT_FIRST}");
@@ -541,7 +541,7 @@ fn a_link_sends_the_mirror_a_runtime_restarted_by_a_move_published() {
             .unwrap();
         replied.recv().unwrap().unwrap();
         loop {
-            let WireChannelFrame::Automations(frame) = next_frame(&mut hub) else {
+            let WireChannelFrame::Hooks(frame) = next_frame(&mut hub) else {
                 continue;
             };
             let frame: WireHooks = serde_json::from_str(frame.get()).unwrap();
@@ -550,7 +550,7 @@ fn a_link_sends_the_mirror_a_runtime_restarted_by_a_move_published() {
                 continue;
             };
             if let Some(runtime) = opener.reads.runtimes.hooks()
-                && !Arc::ptr_eq(&runtime, &automations)
+                && !Arc::ptr_eq(&runtime, &hooks)
                 && runtime.handle().is_booted()
                 && mirror == *runtime.handle().state()
             {
@@ -790,13 +790,12 @@ fn a_client_reads_more_replies_than_its_links_budget_holds() {
     });
 }
 
-/// What `hub` reads next past the goal, task and automation frames a write carries along.
+/// What `hub` reads next past the goal, task and hook frames a write carries along.
 fn past_mirrors(hub: &mut Channel) -> WireChannelFrame {
     loop {
         match next_frame(hub) {
-            WireChannelFrame::Goal(_)
-            | WireChannelFrame::Tasks(_)
-            | WireChannelFrame::Automations(_) => {}
+            WireChannelFrame::Goal(_) | WireChannelFrame::Tasks(_) | WireChannelFrame::Hooks(_) => {
+            }
             frame => return frame,
         }
     }

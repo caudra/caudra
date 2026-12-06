@@ -11,11 +11,11 @@ use serde_json::{Value, json};
 use super::{Client, Host, REQUEST_PERMISSION, Reply, is_response, isolated, params};
 use crate::AcpParams;
 use crate::asks::NATIVE_PERMISSION_RESOLVED;
-use crate::controls::{AUTOMATION_CONTROL, AUTOPILOT_CONTROL};
+use crate::controls::{AUTOPILOT_CONTROL, HOOK_CONTROL};
 use crate::methods::META_FEATURES;
 use crate::outbound::CANCEL_REQUEST_METHOD;
 use crate::server::CONNECTION_BUDGET_BYTES;
-use crate::session::{AUTOMATION_FIRED, AUTOMATION_NOTICE};
+use crate::session::{HOOK_FIRED, HOOK_NOTICE};
 use crate::structured::{CAPABILITY, EVENT_METHOD};
 use crate::test_support::{CANCELLED, SELECTED_SPEC};
 use crate::translate::META_NAMESPACE;
@@ -32,22 +32,22 @@ const AUTOPILOT_ALLOW: &str = r#"{"action":"allow","reason":"the user asked for 
 const ALLOW_ONCE: &str = "allow_once";
 const END_TURN: &str = "end_turn";
 const COMPLETED: &str = "completed";
-const AUTOMATION_FEATURE: &str = "automation";
+const HOOK_FEATURE: &str = "hooks";
 const AUTOPILOT_FEATURE: &str = "autopilot";
 const AUTOPILOT_EVENT: &str = "autopilot";
 const ENDED: &str = "ended";
 const STOPPED_BY_INTERRUPT: &str = "interrupt";
 const PAUSED_BY_USER: &str = "user";
-const NO_NOTICE: &str = "the automation's notice must reach the client";
+const NO_NOTICE: &str = "the hook's notice must reach the client";
 const STILL_ASKED: &str = "the client must still be asked while autopilot decides";
 
-/// `params` whose sessions have automations switched on.
+/// `params` whose sessions have hooks switched on.
 fn automating(mut params: AcpParams) -> AcpParams {
     automate(&mut params);
     params
 }
 
-/// Switches automations on for the sessions `params` open.
+/// Switches hooks on for the sessions `params` open.
 pub(super) fn automate(params: &mut AcpParams) {
     let resolve = Arc::clone(&params.runtime_resolver);
     params.runtime_resolver = Arc::new(move |cwd| {
@@ -107,7 +107,7 @@ fn autopilot_ended(frame: &Value) -> Option<&Value> {
 }
 
 #[test]
-fn an_armed_automation_tells_the_client_its_notice_then_its_firing() {
+fn an_armed_hook_tells_the_client_its_notice_then_its_firing() {
     isolated(|| {
         let spec = HookSpec::source(format!(
             "export const meta = {{ name: \"{NOTIFIER}\", description: \"{DESCRIPTION}\", triggers: [{{ kind: \"armed\" }}] }};\nawait notify(\"{NOTICE}\");\n"
@@ -119,7 +119,7 @@ fn an_armed_automation_tells_the_client_its_notice_then_its_firing() {
         let mut client = structured(&host);
         let (cwd, script) = client.project(PROJECT);
         let (sid, opened) = client.open(&cwd);
-        for feature in [AUTOMATION_FEATURE, AUTOPILOT_FEATURE] {
+        for feature in [HOOK_FEATURE, AUTOPILOT_FEATURE] {
             assert!(advertises(&opened, feature), "{feature}: {opened:#}");
         }
         script.reply(Reply::Text(REPLY));
@@ -128,22 +128,20 @@ fn an_armed_automation_tells_the_client_its_notice_then_its_firing() {
 
         let arm = control(
             &mut client,
-            AUTOMATION_CONTROL,
+            HOOK_CONTROL,
             &sid,
             json!({"action": "arm", "name": NOTIFIER, "spec": spec.to_json()}),
         );
-        let frames = until_answered_and(&client, arm, |frame| {
-            event(frame, AUTOMATION_FIRED).is_some()
-        });
+        let frames = until_answered_and(&client, arm, |frame| event(frame, HOOK_FIRED).is_some());
         host.shutdown();
 
         let noticed = frames
             .iter()
-            .position(|frame| event(frame, AUTOMATION_NOTICE).is_some())
+            .position(|frame| event(frame, HOOK_NOTICE).is_some())
             .expect(NO_NOTICE);
         let fired = frames
             .iter()
-            .position(|frame| event(frame, AUTOMATION_FIRED).is_some())
+            .position(|frame| event(frame, HOOK_FIRED).is_some())
             .unwrap();
         assert!(noticed < fired, "{frames:#?}");
         let notice = &frames[noticed]["params"];
@@ -169,7 +167,7 @@ fn an_engaged_autopilot_answers_a_prompt_the_client_answers_otherwise() {
         let (cwd, script) = client.project(PROJECT);
         let (sid, opened) = client.open(&cwd);
         assert!(advertises(&opened, AUTOPILOT_FEATURE), "{opened:#}");
-        assert!(!advertises(&opened, AUTOMATION_FEATURE), "{opened:#}");
+        assert!(!advertises(&opened, HOOK_FEATURE), "{opened:#}");
         script.reply(Reply::Tool { id: TOOL_ID });
         script.reply(Reply::Text(REPLY));
         let id = client.prompt(&sid, PROMPT);
@@ -225,7 +223,7 @@ fn an_engaged_autopilot_answers_a_prompt_the_client_answers_otherwise() {
 }
 
 #[test]
-fn a_cancel_ends_autopilot_and_holds_automations_as_the_users() {
+fn a_cancel_ends_autopilot_and_holds_hooks_as_the_users() {
     isolated(|| {
         let host = automating_host();
         let mut client = structured(&host);
@@ -244,12 +242,7 @@ fn a_cancel_ends_autopilot_and_holds_automations_as_the_users() {
 
         client.cancel(&sid);
         let frames = until_answered_and(&client, id, |frame| autopilot_ended(frame).is_some());
-        let pause = control(
-            &mut client,
-            AUTOMATION_CONTROL,
-            &sid,
-            json!({"action": "pause"}),
-        );
+        let pause = control(&mut client, HOOK_CONTROL, &sid, json!({"action": "pause"}));
         let controls = client.response(pause)["result"]["detail"]["controls"].take();
         host.shutdown();
 

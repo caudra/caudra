@@ -586,7 +586,7 @@ pub(super) async fn spawn_prepared_session(
         })
     });
     #[cfg(test)]
-    let automation_events = events.subscribe_envelopes();
+    let hook_events = events.subscribe_envelopes();
     // Memory summaries resolve the provider when they
     // start work, so a model switched mid-session reaches work that outlives
     // the turn which switched it.
@@ -1257,7 +1257,7 @@ pub(super) async fn spawn_prepared_session(
         hook_feed,
         mcp: live_mcp,
         #[cfg(test)]
-        automation_events,
+        hook_events,
         work,
         autopilot,
         aside: Some(aside),
@@ -3435,7 +3435,7 @@ impl RunLoop {
                         .map(|origin| origin.event_id.clone())
                 })
                 .collect(),
-            automation_events: input
+            hook_events: input
                 .preamble
                 .iter()
                 .filter_map(|message| message.automation_event.clone())
@@ -12984,7 +12984,7 @@ mod tests {
 
             assert!(run.automatic);
             let claimed: Vec<_> = run
-                .automation_events
+                .hook_events
                 .iter()
                 .map(|origin| origin.automation.as_str())
                 .collect();
@@ -13016,7 +13016,7 @@ mod tests {
             let handle = session.spawn(HooksConfig::default()).await;
 
             let first = firing(&handle.event_rx, GREETER, FiringStatus::Completed).await;
-            let second = firing(&handle.automation_events, GREETER, FiringStatus::Completed).await;
+            let second = firing(&handle.hook_events, GREETER, FiringStatus::Completed).await;
             eof(handle).await;
 
             assert_eq!(first.fire_id, second.fire_id, "{FANNED_OUT}");
@@ -13037,7 +13037,7 @@ mod tests {
             session.script(GREETER, &[ARMED_TRIGGER], &[ARM_AT_SPAWN], LOG_BODY);
             let handle = session.spawn(HooksConfig::default()).await;
 
-            let fired = firing(&handle.automation_events, GREETER, FiringStatus::Completed).await;
+            let fired = firing(&handle.hook_events, GREETER, FiringStatus::Completed).await;
             let heard = match handle.hook_feed.take() {
                 Some(feed) => Some(
                     firing(&feed, GREETER, FiringStatus::Completed)
@@ -13063,7 +13063,7 @@ mod tests {
             let session = AutomatedSession::new();
             session.script(GREETER, &[ARMED_TRIGGER], &[ARM_AT_SPAWN], LOG_BODY);
             let handle = session.spawn(HooksConfig::default()).await;
-            firing(&handle.automation_events, GREETER, FiringStatus::Completed).await;
+            firing(&handle.hook_events, GREETER, FiringStatus::Completed).await;
 
             handle.stop_work().unwrap();
             loop_rested(&handle).await;
@@ -13135,8 +13135,7 @@ mod tests {
             let handle = session.spawn(HooksConfig::default()).await;
             let hooks = handle.hooks.current().expect(NO_HOOKS);
             let started_by = if automated {
-                let courier =
-                    firing(&handle.automation_events, COURIER, FiringStatus::Completed).await;
+                let courier = firing(&handle.hook_events, COURIER, FiringStatus::Completed).await;
                 StartedBy::Hook {
                     hook: COURIER.into(),
                     fire_id: courier.fire_id,
@@ -13146,7 +13145,7 @@ mod tests {
                 StartedBy::User
             };
 
-            let idle = firing(&handle.automation_events, WATCHER, FiringStatus::Completed).await;
+            let idle = firing(&handle.hook_events, WATCHER, FiringStatus::Completed).await;
             let EventDetail::Idle(detail) = fired_on(&hooks, &idle.fire_id).await else {
                 panic!("{IDLE_CARRIES_RUN}");
             };
@@ -13232,7 +13231,7 @@ mod tests {
                 .unwrap();
             handle.queue.prompt(prompt(PROMPT)).unwrap();
 
-            let idle = firing(&handle.automation_events, WATCHER, FiringStatus::Completed).await;
+            let idle = firing(&handle.hook_events, WATCHER, FiringStatus::Completed).await;
             let EventDetail::Idle(detail) = fired_on(&hooks, &idle.fire_id).await else {
                 panic!("{IDLE_CARRIES_WORK}");
             };
@@ -13277,7 +13276,7 @@ mod tests {
                 })
                 .await;
             let hooks = handle.hooks.current().expect(NO_HOOKS);
-            let claimed = firing(&handle.automation_events, GOALS, FiringStatus::Completed).await;
+            let claimed = firing(&handle.hook_events, GOALS, FiringStatus::Completed).await;
             barrier(&hooks).await;
             let waits: Vec<_> = hooks.state().outbox.iter().map(|item| item.wait).collect();
             assert!(
@@ -13287,7 +13286,7 @@ mod tests {
 
             handle.goal.set(OTHER_GOAL).unwrap();
             session.clock.advance(TURN_WINDOW);
-            let refused = notice(&handle.automation_events).await;
+            let refused = notice(&handle.hook_events).await;
             eof(handle).await;
 
             assert_eq!(

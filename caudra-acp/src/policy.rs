@@ -179,7 +179,7 @@ mod tests {
     const INSIDE: &str = "root/project";
     const LINK: &str = "root/escape";
     const TRAVERSAL: &str = "root/project/../../elsewhere";
-    const RUNS_AN_AUTOMATION: &str = "Trusting automation review";
+    const RUNS_AN_HOOK: &str = "Trusting hook review";
 
     struct Tree(TempDir);
 
@@ -295,9 +295,9 @@ mod tests {
             ..tree.policy(true)
         };
 
-        let checked = policy.admit_code(RUNS_AN_AUTOMATION);
+        let checked = policy.admit_code(RUNS_AN_HOOK);
 
-        let refused = format!("{RUNS_AN_AUTOMATION} {RUNS_CODE}");
+        let refused = format!("{RUNS_AN_HOOK} {RUNS_CODE}");
         assert_eq!(checked, if admitted { Ok(()) } else { Err(refused) });
     }
 

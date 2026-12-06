@@ -677,7 +677,7 @@ pub(crate) fn queued_run(run_id: u64) -> InteractiveRun {
         started_by: Some(StartedBy::User),
         closes_interruption: false,
         task_event_ids: Vec::new(),
-        automation_events: Vec::new(),
+        hook_events: Vec::new(),
         mode: AgentMode::Build,
     }
 }

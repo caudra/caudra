@@ -197,7 +197,7 @@ pub struct InteractiveHandle {
     /// The session's events from before it started, apart from `event_rx`, so a test reads
     /// what the hook runtime published while `event_rx` waits on runs.
     #[cfg(test)]
-    pub(super) automation_events: NativeSubscription,
+    pub(super) hook_events: NativeSubscription,
     /// The session's autopilot, when `autopilot` asked for one.
     pub autopilot: Option<AutopilotHandle>,
     /// The session's side conversations.
@@ -1202,7 +1202,7 @@ impl InteractiveHandle {
             hook_feed: HeldHookEvents::default(),
             mcp,
             #[cfg(test)]
-            automation_events: NativeSubscription::closed(),
+            hook_events: NativeSubscription::closed(),
             autopilot: None,
             aside: None,
             host_events: flume::unbounded().0.downgrade(),
@@ -5972,7 +5972,7 @@ mod tests {
             *session.session.provider.responses.lock().unwrap() = Some(rx);
             let handle = session.spawn(HooksConfig::default()).await;
             let hooks = handle.hooks.current().expect(NO_HOOKS);
-            firing(&handle.automation_events, GREETER, FiringStatus::Completed).await;
+            firing(&handle.hook_events, GREETER, FiringStatus::Completed).await;
             if mid_run {
                 handle.queue.prompt(prompt(PROMPT)).unwrap();
                 session.session.started.recv_async().await.unwrap();
@@ -5995,8 +5995,7 @@ mod tests {
                 "{PROMPT_UNPAUSES}"
             );
             responses.send(text_answer()).unwrap();
-            let unpaused =
-                firing(&handle.automation_events, GREETER, FiringStatus::Completed).await;
+            let unpaused = firing(&handle.hook_events, GREETER, FiringStatus::Completed).await;
             assert_eq!(
                 fired_on(&hooks, &unpaused.fire_id).await,
                 EventDetail::Armed {
@@ -6019,7 +6018,7 @@ mod tests {
             *session.session.provider.responses.lock().unwrap() = Some(rx);
             let handle = session.spawn(HooksConfig::default()).await;
             let hooks = handle.hooks.current().expect(NO_HOOKS);
-            firing(&handle.automation_events, GREETER, FiringStatus::Completed).await;
+            firing(&handle.hook_events, GREETER, FiringStatus::Completed).await;
             handle.queue.prompt(prompt(PROMPT)).unwrap();
             session.session.started.recv_async().await.unwrap();
 
@@ -6060,7 +6059,7 @@ mod tests {
             let handle = session.spawn(HooksConfig::default()).await;
             let before = handle.hooks.current().expect(NO_HOOKS);
             before.request(session.arming(GREETER)).await.unwrap();
-            firing(&handle.automation_events, GREETER, FiringStatus::Completed).await;
+            firing(&handle.hook_events, GREETER, FiringStatus::Completed).await;
 
             transition(
                 &handle,
@@ -6072,7 +6071,7 @@ mod tests {
             .await
             .unwrap();
             let after = handle.hooks.current().expect(NO_HOOKS);
-            let refired = firing(&handle.automation_events, GREETER, FiringStatus::Completed).await;
+            let refired = firing(&handle.hook_events, GREETER, FiringStatus::Completed).await;
             let refired = fired_on(&after, &refired.fire_id).await;
             let stopped = before.request(HookRequest::List).await;
             let armed = saved_controls(&after).armed;
@@ -6101,7 +6100,7 @@ mod tests {
             handle.queue.prompt(prompt(PROMPT)).unwrap();
             session.session.started.recv_async().await.unwrap();
             hooks.request(session.arming(COURIER)).await.unwrap();
-            firing(&handle.automation_events, COURIER, FiringStatus::Completed).await;
+            firing(&handle.hook_events, COURIER, FiringStatus::Completed).await;
 
             eof(handle).await;
 
@@ -6125,7 +6124,7 @@ mod tests {
             handle.queue.prompt(prompt(PROMPT)).unwrap();
             session.session.started.recv_async().await.unwrap();
             hooks.request(session.arming(GUIDE)).await.unwrap();
-            firing(&handle.automation_events, GUIDE, FiringStatus::Completed).await;
+            firing(&handle.hook_events, GUIDE, FiringStatus::Completed).await;
             barrier(&hooks).await;
             assert_eq!(hooks.state().outbox.len(), 1, "{GUIDE_QUEUED}");
             handle.queue.prompt(prompt(SECOND_PROMPT)).unwrap();
@@ -6162,7 +6161,7 @@ mod tests {
             let hooks = handle.hooks.current().expect(NO_HOOKS);
 
             hooks.request(session.arming(COURIER)).await.unwrap();
-            firing(&handle.automation_events, COURIER, FiringStatus::Completed).await;
+            firing(&handle.hook_events, COURIER, FiringStatus::Completed).await;
             barrier(&hooks).await;
             let held = hooks.state().outbox.len();
             handle.queue.prompt(prompt(PROMPT)).unwrap();
@@ -6180,7 +6179,7 @@ mod tests {
                 "{DELIVERY_HELD}"
             );
             let claimed: Vec<_> = delivered
-                .automation_events
+                .hook_events
                 .iter()
                 .map(|origin| origin.automation.as_str())
                 .collect();
@@ -6244,7 +6243,7 @@ mod tests {
                 }
                 OwedStart::Hook => {
                     hooks.request(session.arming(COURIER)).await.unwrap();
-                    firing(&handle.automation_events, COURIER, FiringStatus::Completed).await;
+                    firing(&handle.hook_events, COURIER, FiringStatus::Completed).await;
                     barrier(&hooks).await;
                 }
                 OwedStart::Checkin => tasks.stop().await.unwrap(),

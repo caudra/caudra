@@ -42,7 +42,7 @@ pub struct WireRunStarted {
     pub started_by: Option<StartedBy>,
     pub closes_interruption: bool,
     pub task_event_ids: Vec<String>,
-    pub automation_events: Vec<AutomationEventOrigin>,
+    pub hook_events: Vec<AutomationEventOrigin>,
     /// The mode the run executes in, which a joined tab's copy takes as the session's.
     #[serde(default)]
     pub mode: Option<WireSelectedMode>,
@@ -59,7 +59,7 @@ impl Project for InteractiveRun {
             started_by,
             closes_interruption,
             task_event_ids,
-            automation_events,
+            hook_events,
             mode,
         } = self;
         WireRunStarted {
@@ -69,7 +69,7 @@ impl Project for InteractiveRun {
             started_by: started_by.clone(),
             closes_interruption: *closes_interruption,
             task_event_ids: task_event_ids.clone(),
-            automation_events: automation_events.clone(),
+            hook_events: hook_events.clone(),
             mode: Some(mode.project()),
         }
     }
@@ -371,7 +371,7 @@ impl FromWire for InteractiveRun {
             started_by,
             closes_interruption,
             task_event_ids,
-            automation_events,
+            hook_events,
             mode,
         } = wire;
         let now = Instant::now();
@@ -382,7 +382,7 @@ impl FromWire for InteractiveRun {
             started_by,
             closes_interruption,
             task_event_ids,
-            automation_events,
+            hook_events,
             mode: mode
                 .map(AgentMode::from_wire)
                 .transpose()?
@@ -649,7 +649,7 @@ mod tests {
             }),
             closes_interruption: false,
             task_event_ids: Vec::new(),
-            automation_events: Vec::new(),
+            hook_events: Vec::new(),
             mode: AgentMode::ReadOnly,
         }
     }

@@ -123,7 +123,7 @@ pub(crate) const FEATURES: [&str; 31] = [
 ];
 
 const SESSION_CONTROLS: [&str; 11] = [
-    "automation",
+    "hooks",
     "goal",
     "autopilot",
     "session/revert",
@@ -199,7 +199,7 @@ fn session_features(
                 "session/retry" => &[UnsupportedControl::Rewind, UnsupportedControl::Queue],
                 "session/rename" => &[UnsupportedControl::Title],
                 "task/guide" => &[UnsupportedControl::TaskGuidance],
-                "automation" => &[UnsupportedControl::Hook],
+                "hooks" => &[UnsupportedControl::Hook],
                 "goal" => &[
                     UnsupportedControl::GoalState,
                     UnsupportedControl::GoalAdmission,
@@ -742,7 +742,7 @@ mod tests {
             BTW_CATCH_UP_FEATURE,
             BTW_SUMMARIZE_FEATURE,
             BTW_SUGGEST_FEATURE,
-            "automation",
+            "hooks",
         ] {
             assert!(!features.contains(&feature), "{feature}");
         }

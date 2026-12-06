@@ -12,7 +12,7 @@
     },
     { "goal": { "goal": { "active": null, "result": null, "continuation_limit": 0 }, "autopilot": null } },
     { "tasks": { "revision": 3, "generation": 2, "active": 1, "work": { "running": true, "settling": false, "unavailable": false }, "cards": [ { "kind": "agent", "owner": { "kind": "main" }, "task_id": "quiet-amber-heron", "invocation_id": "first-invocation", "call_id": "c", "root_call_id": "c", "label": "Review", "state": "completed", "background": true, "mode": "build", "generation": 2, "created_at": 1, "updated_at": 2, "result_truncated": false, "reports_truncated": false } ], "resident": [], "shells": [ { "record": { "execution_id": "exec-1", "owner": { "job": { "kind": "main" } }, "call_id": "exec-1", "command": "cargo build", "workdir": "/work/project", "created_at_ms": 1, "state": "running", "started": true }, "output": "live", "history_error": null }, { "record": { "execution_id": "exec-2", "owner": { "job": { "kind": "main" } }, "call_id": "exec-2", "command": "cargo build", "workdir": "/work/project", "created_at_ms": 1, "state": "running", "started": true }, "output": "stored", "history_error": null } ], "shell_jobs": [ "quiet-amber-heron" ] } },
-    { "automations": {"state": null, "events": [{"kind": "notice", "detail": {"automation": "ci-watch", "text": "checked the build"}}]} },
+    { "hooks": {"state": null, "events": [{"kind": "notice", "detail": {"hook": "ci-watch", "text": "checked the build"}}]} },
     { "queue": {"revision": 7, "delivery": "together_next_turn", "entries": [{"id": 3, "message_id": null, "lane": "steer", "controller": null, "summary": "run the tests", "editing": false}, {"id": 4, "message_id": null, "lane": "held", "controller": null, "summary": "then the docs", "editing": true}, {"id": 5, "message_id": null, "lane": "queue", "controller": null, "summary": "plan the release", "editing": false, "mode": "plan", "attachments": {"images": 1, "documents": 0, "commits": 0, "mentions": 2}}]} },
     { "transcript": { "epoch": 2, "rewrite_generation": 1, "length": 14 } },
     { "buffer": { "buffer_id": 1, "revision": 2, "change": { "Append": { "lines": [ { "spans": [ { "text": "hello", "style": "Default" } ] } ] } } } },
@@ -81,7 +81,7 @@
     { "type": "reload_settings" },
     { "type": "commit_selection", "spec": "anthropic/claude", "thinking": "high", "fast": false },
     { "type": "mcp", "command": { "type": "toggle", "server": "docs", "enabled": true } },
-    { "type": "automation_signal", "signal": "pause" },
+    { "type": "hook_signal", "signal": "pause" },
     {
       "type": "client_spend",
       "spend": {
@@ -136,7 +136,7 @@
     { "type": "task", "target": { "task_id": "task-1", "invocation_id": "i", "generation": 2 }, "operation": "kill" },
     { "type": "shell_stop", "execution_id": "exec-1" },
     { "type": "resume_interrupted" },
-    { "type": "automation", "request": { "kind": "arm", "detail": { "name": "watch", "args": {}, "origin": "manual" } } },
+    { "type": "hook", "request": { "kind": "arm", "detail": { "name": "watch", "args": {}, "origin": "manual" } } },
     { "type": "set_private", "private": true },
     { "type": "vacate", "worktree": "/projects/feature" },
     { "type": "hold_transition", "hold": true }
@@ -152,7 +152,7 @@
   "WireHold": [
     { "type": "next_turn", "ready": true },
     { "type": "automatic_runs", "ready": true, "heard": 4 },
-    { "type": "automation_delivery", "ready": false },
+    { "type": "hook_delivery", "ready": false },
     { "type": "peer", "blocked": true, "paused": false },
     { "type": "submissions", "prompt": "a draft", "goal": null },
     { "type": "dispatch", "allowed": true },
@@ -186,7 +186,7 @@
     { "type": "trust_project", "server": "docs" },
     { "type": "reject", "server": "docs" }
   ],
-  "WireAutomationSignal": ["human_input", "pause"],
+  "WireHookSignal": ["human_input", "pause"],
   "WireOutcome": [
     { "type": "done" },
     { "type": "flag", "value": true },
@@ -217,7 +217,7 @@
     { "type": "query", "revision": 2, "answer": { "type": "pending_request", "request": null } },
     { "type": "chunk", "chunk": null },
     { "type": "task", "card": { "kind": "agent", "owner": { "kind": "main" }, "task_id": "task-1", "invocation_id": "i", "call_id": "c", "root_call_id": "c", "label": "build", "state": "running", "background": true, "mode": "build", "generation": 2, "created_at": 0, "updated_at": 0, "result_truncated": false, "reports_truncated": false } },
-    { "type": "automation", "result": { "Err": { "kind": "unknown_hook", "detail": { "name": "watch" } } } },
+    { "type": "hook", "result": { "Err": { "kind": "unknown_hook", "detail": { "name": "watch" } } } },
     { "type": "peer", "result": { "Ok": {"type": "history_version", "version": 12} } },
     { "type": "peer", "result": { "Ok": {"type": "decided", "result": "queued"} } },
     { "type": "peer", "result": { "Err": "The session has no peer registration" } }

@@ -50,7 +50,7 @@ use caudra_agent::{
 };
 use caudra_config::decisions::DecisionsConfig;
 use caudra_config::{AutopilotConfig, Feature, HooksConfig, ModelPolicy, SnapshotsConfig};
-use caudra_hooks::request::{DropTarget, HookError, HookRequest, HookResponse};
+use caudra_hooks::request::{HookError, HookRequest, HookResponse};
 use caudra_hooks::snapshot::{ArmOrigin, FiringSummary, HookEvent, PauseSource};
 use caudra_hooks::spec::HookSpec;
 use caudra_providers::credentials::{
@@ -129,44 +129,35 @@ const AUTOPILOT_ENGAGED: &str = "engaged";
 const AUTOPILOT_ENDED: &str = "ended";
 const NO_AUTOPILOT: &str = "none";
 const SESSION_CLOSED: &str = "the session is closed";
-const AUTOMATION_FIRED_SUBTYPE: &str = "automation_fired";
-const AUTOMATION_NOTICE_SUBTYPE: &str = "automation_notice";
-/// A firing summary names its hook here, and `automation_fired` under [`AUTOMATION_FIELD`].
-const SUMMARY_HOOK_FIELD: &str = "hook";
-const AUTOMATION_FIELD: &str = "automation";
-const AUTOMATION_LIST: &str = "automation_list";
-const AUTOMATION_ARM: &str = "automation_arm";
-const AUTOMATION_DISARM: &str = "automation_disarm";
-const AUTOMATION_INSPECT: &str = "automation_inspect";
-const AUTOMATION_HISTORY: &str = "automation_history";
-const AUTOMATION_FIRING: &str = "automation_firing";
-const AUTOMATION_DROP: &str = "automation_drop";
-const AUTOMATION_PAUSE: &str = "automation_pause";
-const AUTOMATION_RESUME: &str = "automation_resume";
-/// Every `control_request` subtype the automation runtime answers, as the
+const HOOK_FIRED_SUBTYPE: &str = "hook_fired";
+const HOOK_NOTICE_SUBTYPE: &str = "hook_notice";
+/// A firing summary and a notice name their hook here.
+const HOOK_FIELD: &str = "hook";
+const HOOK_LIST: &str = "hook_list";
+const HOOK_ARM: &str = "hook_arm";
+const HOOK_DISARM: &str = "hook_disarm";
+const HOOK_HISTORY: &str = "hook_history";
+const HOOK_PAUSE: &str = "hook_pause";
+const HOOK_RESUME: &str = "hook_resume";
+/// Every `control_request` subtype the hook runtime answers, as the
 /// init message advertises them.
-const AUTOMATION_CONTROLS: &[&str] = &[
-    AUTOMATION_LIST,
-    AUTOMATION_ARM,
-    AUTOMATION_DISARM,
-    AUTOMATION_INSPECT,
-    AUTOMATION_HISTORY,
-    AUTOMATION_FIRING,
-    AUTOMATION_DROP,
-    AUTOMATION_PAUSE,
-    AUTOMATION_RESUME,
+const HOOK_CONTROLS: &[&str] = &[
+    HOOK_LIST,
+    HOOK_ARM,
+    HOOK_DISARM,
+    HOOK_HISTORY,
+    HOOK_PAUSE,
+    HOOK_RESUME,
 ];
-/// The keys an automation control's reply carries the runtime's answer and
+/// The keys a hook control's reply carries the runtime's answer and
 /// its structured error under.
-const AUTOMATION_REPLY: &str = "automation";
-const AUTOMATION_ERROR_REPLY: &str = "automation_error";
+const HOOK_REPLY: &str = "hook";
+const HOOK_ERROR_REPLY: &str = "hook_error";
 const NAME_FIELD: &str = "name";
 const ARGS_FIELD: &str = "args";
 const SPEC_FIELD: &str = "spec";
-const SESSION_ID_FIELD: &str = "session_id";
 const FIRE_ID_FIELD: &str = "fire_id";
 const LIMIT_FIELD: &str = "limit";
-const SEQ_FIELD: &str = "seq";
 const STRING_KIND: FieldKind<String> = FieldKind {
     name: "a string",
     read: |value| value.as_str().map(str::to_owned),
@@ -385,23 +376,23 @@ pub(crate) struct ModelReroutedPayload<'a> {
     pub(crate) parent_tool_use_id: Option<&'a str>,
 }
 
-/// The `system` / `automation_fired` body: a firing that ended, under the
+/// The `system` / `hook_fired` body: a firing that ended, under the
 /// summary's own names but its hook's, and the earlier quiet skip it absorbed,
 /// whose row a client drops.
 #[derive(Serialize)]
-struct AutomationFiredPayload<'a> {
+struct HookFiredPayload<'a> {
     #[serde(flatten)]
     firing: &'a FiringSummary,
     #[serde(skip_serializing_if = "Option::is_none")]
     absorbed: Option<String>,
 }
 
-/// The `system` / `automation_notice` body: what a script's `notify()` asks
+/// The `system` / `hook_notice` body: what a script's `notify()` asks
 /// the client to show, or why the session refused an arming or a claimed
 /// goal. `fire_id` names the firing it came from, when one did.
 #[derive(Serialize)]
-struct AutomationNoticePayload {
-    automation: String,
+struct HookNoticePayload {
+    hook: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     fire_id: Option<String>,
     text: String,
@@ -1059,9 +1050,9 @@ struct RunInfo {
     run_id: u64,
     automatic: bool,
     task_event_ids: Vec<String>,
-    /// The automation messages the run took: the claims it started with,
+    /// The hook messages the run took: the claims it started with,
     /// then the guide items injected into it, in order.
-    automation_events: Vec<AutomationEventOrigin>,
+    hook_events: Vec<AutomationEventOrigin>,
 }
 
 impl From<&InteractiveRun> for RunInfo {
@@ -1070,7 +1061,7 @@ impl From<&InteractiveRun> for RunInfo {
             run_id: run.run_id,
             automatic: run.automatic,
             task_event_ids: run.task_event_ids.clone(),
-            automation_events: run.automation_events.clone(),
+            hook_events: run.hook_events.clone(),
         }
     }
 }
@@ -1402,28 +1393,23 @@ impl SdkWriter {
     }
 
     /// A firing goes out once it has ended, a notice as its script sent it.
-    fn emit_automation(&self, event: HookEvent) -> Result<()> {
+    fn emit_hook(&self, event: HookEvent) -> Result<()> {
         match event {
             HookEvent::Firing { firing, absorbed } if !firing.status.is_pending() => {
-                let mut payload = serde_json::to_value(AutomationFiredPayload {
+                let payload = serde_json::to_value(HookFiredPayload {
                     firing: &firing,
                     absorbed,
                 })?;
-                if let Some(fields) = payload.as_object_mut()
-                    && let Some(hook) = fields.remove(SUMMARY_HOOK_FIELD)
-                {
-                    fields.insert(AUTOMATION_FIELD.to_owned(), hook);
-                }
-                self.emit_system(AUTOMATION_FIRED_SUBTYPE, payload)
+                self.emit_system(HOOK_FIRED_SUBTYPE, payload)
             }
             HookEvent::Notice {
                 hook,
                 fire_id,
                 text,
             } => self.emit_system(
-                AUTOMATION_NOTICE_SUBTYPE,
-                serde_json::to_value(AutomationNoticePayload {
-                    automation: hook,
+                HOOK_NOTICE_SUBTYPE,
+                serde_json::to_value(HookNoticePayload {
+                    hook,
                     fire_id,
                     text,
                 })?,
@@ -1454,7 +1440,7 @@ pub struct SdkParams {
     pub thinking: ThinkingConfig,
     pub model_policy: Arc<ModelPolicy>,
     pub plugin_rules: Arc<PluginRuleStore>,
-    pub automations: HooksConfig,
+    pub hooks: HooksConfig,
     pub autopilot: AutopilotConfig,
     pub peer_host: Option<Arc<PeerHost>>,
 }
@@ -1536,7 +1522,7 @@ pub fn run(params: SdkParams) -> Result<()> {
         thinking,
         model_policy,
         plugin_rules,
-        automations,
+        hooks,
         autopilot,
         peer_host,
     } = params;
@@ -1641,7 +1627,7 @@ pub fn run(params: SdkParams) -> Result<()> {
         resolved_permission_requests: HashSet::new(),
         mode: AgentMode::Build,
     }));
-    // Automations and autopilot act under whatever mode the client last set,
+    // Hooks and autopilot act under whatever mode the client last set,
     // which may be long after the prompt that started the session.
     let client_mode = Arc::new({
         let shared = Arc::clone(&shared);
@@ -1686,7 +1672,7 @@ pub fn run(params: SdkParams) -> Result<()> {
         hooks: config.features.enabled(Feature::Hooks).then(|| HookParams {
             mode: client_mode.clone(),
             fast,
-            config: automations,
+            config: hooks,
             clock: Arc::new(SystemClock::new()),
             frontend: Frontend::Sdk,
         }),
@@ -2289,8 +2275,8 @@ fn handle_control_request(
         ),
         AUTOPILOT_LOG => answer_autopilot_log(writer, &cr.request_id, &cr.request.extra, handle),
         other => {
-            if let Some(request) = automation_request(other, &cr.request.extra) {
-                return answer_automation_control(
+            if let Some(request) = hook_request(other, &cr.request.extra) {
+                return answer_hook_control(
                     writer,
                     &cr.request_id,
                     request,
@@ -2631,13 +2617,13 @@ fn goal_log(
 }
 
 /// The init message with what the session can do beyond the Claude Code
-/// shape: `automations` says whether that runtime is attached, and
-/// `automation_controls` and `goal_controls` name the `control_request`
+/// shape: `hooks` says whether that runtime is attached, and
+/// `hook_controls` and `goal_controls` name the `control_request`
 /// subtypes the runtime and the session goal answer. With an autopilot attached, `autopilot_controls`
 /// names autopilot's and `autopilot` is its status.
 fn init_payload(
     mut payload: Value,
-    automations: bool,
+    hooks: bool,
     autopilot: Option<&AutopilotHandle>,
     config: &AgentConfig,
     jobs: bool,
@@ -2646,13 +2632,9 @@ fn init_payload(
         payload["autopilot_controls"] = serde_json::json!(AUTOPILOT_CONTROLS);
         payload["autopilot"] = status;
     }
-    let automation_controls: &[&str] = if automations {
-        AUTOMATION_CONTROLS
-    } else {
-        &[]
-    };
-    payload["automations"] = Value::Bool(automations);
-    payload["automation_controls"] = serde_json::json!(automation_controls);
+    let hook_controls: &[&str] = if hooks { HOOK_CONTROLS } else { &[] };
+    payload["hooks"] = Value::Bool(hooks);
+    payload["hook_controls"] = serde_json::json!(hook_controls);
     payload["goal_controls"] = serde_json::json!(GOAL_CONTROLS);
     payload["background_tasks"] = Value::Bool(jobs);
     payload["background_shell"] = Value::Bool(jobs);
@@ -2682,7 +2664,7 @@ fn control_reply(answer: Result<Value, String>) -> (Option<Value>, Option<String
 }
 
 /// Answers off the stdin thread: a log read waits for the session's writes
-/// and an automation control for its runtime, and the client's permission
+/// and a hook control for its runtime, and the client's permission
 /// replies must keep flowing meanwhile.
 fn forward_control<T: 'static>(
     writer: &SdkWriter,
@@ -2737,74 +2719,60 @@ fn field_refusal(subtype: &str, field: &str, kind: &str) -> String {
     format!("{subtype} requires {kind} {field}")
 }
 
-/// `None` when `subtype` is not an automation control; `Some(Err)` names the
-/// field an automation control lacks, or carries as another type.
-fn automation_request(subtype: &str, extra: &Value) -> Option<Result<HookRequest, String>> {
+/// `None` when `subtype` is not a hook control; `Some(Err)` names the
+/// field a hook control lacks, or carries as another type.
+fn hook_request(subtype: &str, extra: &Value) -> Option<Result<HookRequest, String>> {
     let fields = ControlFields { subtype, extra };
     let request = || -> Result<Option<HookRequest>, String> {
         Ok(Some(match subtype {
-            AUTOMATION_LIST => HookRequest::List,
-            AUTOMATION_ARM => HookRequest::Arm {
+            HOOK_LIST => HookRequest::List,
+            HOOK_ARM => HookRequest::Arm {
                 name: fields.required(NAME_FIELD, STRING_KIND)?,
                 spec: fields.optional(SPEC_FIELD, SPEC_KIND)?.map(Box::new),
                 args: fields.optional(ARGS_FIELD, OBJECT_KIND)?,
                 origin: ArmOrigin::Sdk,
             },
-            AUTOMATION_DISARM => HookRequest::Disarm {
+            HOOK_DISARM => HookRequest::Disarm {
                 name: fields.required(NAME_FIELD, STRING_KIND)?,
             },
-            AUTOMATION_INSPECT => HookRequest::Inspect {
-                name: fields.required(NAME_FIELD, STRING_KIND)?,
-                session_id: fields.optional(SESSION_ID_FIELD, STRING_KIND)?,
-            },
-            AUTOMATION_HISTORY => HookRequest::History {
+            HOOK_HISTORY => HookRequest::History {
                 name: fields.optional(NAME_FIELD, STRING_KIND)?,
                 fire_id: fields.optional(FIRE_ID_FIELD, STRING_KIND)?,
                 limit: fields
                     .optional(LIMIT_FIELD, INTEGER_KIND)?
                     .map(|limit| usize::try_from(limit).unwrap_or(usize::MAX)),
             },
-            AUTOMATION_FIRING => HookRequest::Firing {
-                fire_id: fields.required(FIRE_ID_FIELD, STRING_KIND)?,
-            },
-            AUTOMATION_DROP => {
-                let fire_id = fields.required(FIRE_ID_FIELD, STRING_KIND)?;
-                HookRequest::Drop(match fields.optional(SEQ_FIELD, INTEGER_KIND)? {
-                    Some(seq) => DropTarget::OutboxItem { fire_id, seq },
-                    None => DropTarget::Firing { fire_id },
-                })
-            }
-            AUTOMATION_PAUSE => HookRequest::Pause {
+            HOOK_PAUSE => HookRequest::Pause {
                 by: PauseSource::Sdk,
             },
-            AUTOMATION_RESUME => HookRequest::Resume,
+            HOOK_RESUME => HookRequest::Resume,
             _ => return Ok(None),
         }))
     };
     request().transpose()
 }
 
-/// Without a runtime every automation control answers unavailable, whatever
+/// Without a runtime every hook control answers unavailable, whatever
 /// it asked. With one, a control whose fields make no request is refused by
 /// name, and the runtime answers the rest off the stdin thread.
-fn answer_automation_control(
+fn answer_hook_control(
     writer: &SdkWriter,
     request_id: &str,
     request: Result<HookRequest, String>,
-    automations: Option<&HookHandle>,
+    hooks: Option<&HookHandle>,
 ) -> Result<()> {
-    let Some(automations) = automations else {
-        let (response, error) = automation_control_response(Err(HookError::Unavailable));
+    let Some(hooks) = hooks else {
+        let (response, error) = hook_control_response(Err(HookError::Unavailable));
         return writer.emit_control_response(request_id, response, error);
     };
     match request {
         Ok(request) => {
-            let automations = automations.clone();
+            let hooks = hooks.clone();
             forward_control(
                 writer,
                 request_id,
-                async move { automations.request(request).await },
-                automation_control_response,
+                async move { hooks.request(request).await },
+                hook_control_response,
             );
             Ok(())
         }
@@ -2812,19 +2780,16 @@ fn answer_automation_control(
     }
 }
 
-/// A success carries the runtime's answer under `automation`; a failure is an
+/// A success carries the runtime's answer under `hook`; a failure is an
 /// error response whose message is the error's text, with the structured
-/// error under `automation_error`.
-fn automation_control_response(
+/// error under `hook_error`.
+fn hook_control_response(
     answer: Result<HookResponse, HookError>,
 ) -> (Option<Value>, Option<String>) {
     match answer {
-        Ok(response) => (
-            Some(serde_json::json!({ AUTOMATION_REPLY: response })),
-            None,
-        ),
+        Ok(response) => (Some(serde_json::json!({ HOOK_REPLY: response })), None),
         Err(error) => (
-            Some(serde_json::json!({ AUTOMATION_ERROR_REPLY: error })),
+            Some(serde_json::json!({ HOOK_ERROR_REPLY: error })),
             Some(error.to_string()),
         ),
     }
@@ -3111,7 +3076,7 @@ impl EventPump {
 
     fn handle(&mut self, envelope: Envelope) -> Result<()> {
         if let AgentEvent::Hook(event) = &envelope.event {
-            return self.writer.emit_automation((**event).clone());
+            return self.writer.emit_hook((**event).clone());
         }
         if (envelope.task.is_some() || envelope.run_id == BACKGROUND_EVENT_RUN_ID)
             && !self
@@ -3307,9 +3272,9 @@ impl EventPump {
                         .run
                         .as_mut()
                         .filter(|run| run.run_id == envelope.run_id)
-                    && !run.automation_events.contains(origin)
+                    && !run.hook_events.contains(origin)
                 {
-                    run.automation_events.push(origin.clone());
+                    run.hook_events.push(origin.clone());
                 }
             }
             AgentEvent::TaskAdmitted(task) => {
@@ -3861,7 +3826,7 @@ mod tests {
             started_by: None,
             closes_interruption: false,
             task_event_ids: Vec::new(),
-            automation_events: Vec::new(),
+            hook_events: Vec::new(),
             mode: AgentMode::Build,
         });
         pump.result_text = REPAIR_PARENT.into();
@@ -4046,7 +4011,7 @@ mod tests {
             started_by: None,
             closes_interruption: false,
             task_event_ids: vec![EVENT.into()],
-            automation_events: Vec::new(),
+            hook_events: Vec::new(),
             mode: AgentMode::Build,
         })
         .unwrap();
@@ -5425,7 +5390,7 @@ mod tests {
             &writer,
             "req_1",
             async { Err(HookError::Unavailable) },
-            automation_control_response,
+            hook_control_response,
         );
 
         let message: Value =
@@ -5826,14 +5791,13 @@ mod tests {
         assert_eq!(active["evaluations"], 0);
     }
 
-    const AUTOMATION_NAME: &str = "deploy-watch";
-    const GUIDE_AUTOMATION: &str = "ci-guide";
+    const HOOK_NAME: &str = "deploy-watch";
+    const GUIDE_HOOK: &str = "ci-guide";
     const FIRE_ID: &str = "fire-2";
     const ABSORBED_FIRE_ID: &str = "fire-1";
     const GUIDE_FIRE_ID: &str = "fire-3";
     const SCRIPT_DIGEST: &str = "sha256:5f0c2a";
-    const AUTOMATION_SESSION: &str = "session-7";
-    const AUTOMATION_BRANCH: &str = "main";
+    const HOOK_BRANCH: &str = "main";
     const SPEC_SOURCE: &str = "await done();";
     const EVENT_KEY: &str = "message-7";
     const FIRING_REASON: &str = "the deploy is still running";
@@ -5850,12 +5814,11 @@ mod tests {
     const STATE_REVISION: u64 = 3;
     const HISTORY_LIMIT: usize = 5;
     const NEGATIVE_LIMIT: i64 = -1;
-    const OUTBOX_SEQ: u64 = 2;
     const CLAIM_SEQ: u32 = 0;
     const GUIDE_SEQ: u32 = 1;
     const NOTICE_TEXT: &str = "deploy finished";
-    const AUTOMATION_PROMPT: &str = "check CI";
-    const CONTROL_ID: &str = "req_automation";
+    const HOOK_PROMPT: &str = "check CI";
+    const CONTROL_ID: &str = "req_hook";
     const INTERRUPT: &str = "interrupt";
     const SET_PERMISSION_MODE: &str = "set_permission_mode";
     const BYPASS_PERMISSIONS: &str = "bypassPermissions";
@@ -5870,7 +5833,7 @@ mod tests {
     const GOAL_KEPT: &str = "an active goal must refuse a claim that does not replace it";
     const EVENTS_OPEN: &str = "the runtime's events must stay open while the test reads them";
     const NOT_CONTROLS: &str = "a pause and a resume must answer with the session's controls";
-    const LATCHED: &str = "automation_pause must set the latch";
+    const LATCHED: &str = "hook_pause must set the latch";
     const NOT_A_TRACE: &str = "a firing request must answer with its trace";
 
     fn sdk_writer() -> (SdkWriter, Receiver<String>) {
@@ -5894,63 +5857,54 @@ mod tests {
         serde_json::from_str(&out_rx.recv_async().await.expect(PUMP_WRITING)).unwrap()
     }
 
-    fn automation_args() -> Value {
-        serde_json::json!({ "branch": AUTOMATION_BRANCH })
+    fn hook_args() -> Value {
+        serde_json::json!({ "branch": HOOK_BRANCH })
     }
 
     fn source_spec() -> Value {
         HookSpec::source(SPEC_SOURCE).to_json()
     }
 
-    #[test_case(AUTOMATION_LIST, serde_json::json!({}) => HookRequest::List; "list")]
-    #[test_case(AUTOMATION_ARM, serde_json::json!({"name": AUTOMATION_NAME, "args": automation_args()}) => HookRequest::Arm { name: AUTOMATION_NAME.into(), spec: None, args: Some(automation_args()), origin: ArmOrigin::Sdk }; "arm")]
-    #[test_case(AUTOMATION_ARM, serde_json::json!({"name": AUTOMATION_NAME, "args": null}) => HookRequest::Arm { name: AUTOMATION_NAME.into(), spec: None, args: None, origin: ArmOrigin::Sdk }; "arm_with_its_stored_args")]
-    #[test_case(AUTOMATION_ARM, serde_json::json!({"name": AUTOMATION_NAME, "spec": source_spec()}) => HookRequest::Arm { name: AUTOMATION_NAME.into(), spec: Some(Box::new(HookSpec::source(SPEC_SOURCE))), args: None, origin: ArmOrigin::Sdk }; "arm_with_a_spec")]
-    #[test_case(AUTOMATION_DISARM, serde_json::json!({"name": AUTOMATION_NAME}) => HookRequest::Disarm { name: AUTOMATION_NAME.into() }; "disarm")]
-    #[test_case(AUTOMATION_INSPECT, serde_json::json!({"name": AUTOMATION_NAME}) => HookRequest::Inspect { name: AUTOMATION_NAME.into(), session_id: None }; "inspect")]
-    #[test_case(AUTOMATION_INSPECT, serde_json::json!({"name": AUTOMATION_NAME, "session_id": AUTOMATION_SESSION}) => HookRequest::Inspect { name: AUTOMATION_NAME.into(), session_id: Some(AUTOMATION_SESSION.into()) }; "inspect_another_session")]
-    #[test_case(AUTOMATION_HISTORY, serde_json::json!({}) => HookRequest::History { name: None, fire_id: None, limit: None }; "history")]
-    #[test_case(AUTOMATION_HISTORY, serde_json::json!({"name": AUTOMATION_NAME, "fire_id": FIRE_ID, "limit": HISTORY_LIMIT}) => HookRequest::History { name: Some(AUTOMATION_NAME.into()), fire_id: Some(FIRE_ID.into()), limit: Some(HISTORY_LIMIT) }; "history_narrowed")]
-    #[test_case(AUTOMATION_FIRING, serde_json::json!({"fire_id": FIRE_ID}) => HookRequest::Firing { fire_id: FIRE_ID.into() }; "firing")]
-    #[test_case(AUTOMATION_DROP, serde_json::json!({"fire_id": FIRE_ID}) => HookRequest::Drop(DropTarget::Firing { fire_id: FIRE_ID.into() }); "drop_a_firing")]
-    #[test_case(AUTOMATION_DROP, serde_json::json!({"fire_id": FIRE_ID, "seq": OUTBOX_SEQ}) => HookRequest::Drop(DropTarget::OutboxItem { fire_id: FIRE_ID.into(), seq: OUTBOX_SEQ }); "drop_an_outbox_item")]
-    #[test_case(AUTOMATION_PAUSE, serde_json::json!({}) => HookRequest::Pause { by: PauseSource::Sdk }; "pause")]
-    #[test_case(AUTOMATION_RESUME, serde_json::json!({}) => HookRequest::Resume; "resume")]
-    fn automation_controls_map_to_runtime_requests(subtype: &str, extra: Value) -> HookRequest {
-        automation_request(subtype, &extra).unwrap().unwrap()
+    #[test_case(HOOK_LIST, serde_json::json!({}) => HookRequest::List; "list")]
+    #[test_case(HOOK_ARM, serde_json::json!({"name": HOOK_NAME, "args": hook_args()}) => HookRequest::Arm { name: HOOK_NAME.into(), spec: None, args: Some(hook_args()), origin: ArmOrigin::Sdk }; "arm")]
+    #[test_case(HOOK_ARM, serde_json::json!({"name": HOOK_NAME, "args": null}) => HookRequest::Arm { name: HOOK_NAME.into(), spec: None, args: None, origin: ArmOrigin::Sdk }; "arm_with_its_stored_args")]
+    #[test_case(HOOK_ARM, serde_json::json!({"name": HOOK_NAME, "spec": source_spec()}) => HookRequest::Arm { name: HOOK_NAME.into(), spec: Some(Box::new(HookSpec::source(SPEC_SOURCE))), args: None, origin: ArmOrigin::Sdk }; "arm_with_a_spec")]
+    #[test_case(HOOK_DISARM, serde_json::json!({"name": HOOK_NAME}) => HookRequest::Disarm { name: HOOK_NAME.into() }; "disarm")]
+    #[test_case(HOOK_HISTORY, serde_json::json!({}) => HookRequest::History { name: None, fire_id: None, limit: None }; "history")]
+    #[test_case(HOOK_HISTORY, serde_json::json!({"name": HOOK_NAME, "fire_id": FIRE_ID, "limit": HISTORY_LIMIT}) => HookRequest::History { name: Some(HOOK_NAME.into()), fire_id: Some(FIRE_ID.into()), limit: Some(HISTORY_LIMIT) }; "history_narrowed")]
+    #[test_case(HOOK_PAUSE, serde_json::json!({}) => HookRequest::Pause { by: PauseSource::Sdk }; "pause")]
+    #[test_case(HOOK_RESUME, serde_json::json!({}) => HookRequest::Resume; "resume")]
+    fn hook_controls_map_to_runtime_requests(subtype: &str, extra: Value) -> HookRequest {
+        hook_request(subtype, &extra).unwrap().unwrap()
     }
 
-    #[test_case(AUTOMATION_ARM, serde_json::json!({"args": automation_args()}), NAME_FIELD, STRING_KIND.name; "arm_without_name")]
-    #[test_case(AUTOMATION_ARM, serde_json::json!({"name": AUTOMATION_NAME, "args": AUTOMATION_BRANCH}), ARGS_FIELD, OBJECT_KIND.name; "arm_with_args_that_are_not_an_object")]
-    #[test_case(AUTOMATION_DISARM, serde_json::json!({"name": STATE_REVISION}), NAME_FIELD, STRING_KIND.name; "disarm_with_a_numeric_name")]
-    #[test_case(AUTOMATION_INSPECT, serde_json::json!({"name": AUTOMATION_NAME, "session_id": STATE_REVISION}), SESSION_ID_FIELD, STRING_KIND.name; "inspect_with_a_numeric_session_id")]
-    #[test_case(AUTOMATION_HISTORY, serde_json::json!({"fire_id": STATE_REVISION}), FIRE_ID_FIELD, STRING_KIND.name; "history_with_a_numeric_fire_id")]
-    #[test_case(AUTOMATION_HISTORY, serde_json::json!({"limit": NEGATIVE_LIMIT}), LIMIT_FIELD, INTEGER_KIND.name; "history_with_a_negative_limit")]
-    #[test_case(AUTOMATION_FIRING, serde_json::json!({}), FIRE_ID_FIELD, STRING_KIND.name; "firing_without_fire_id")]
-    #[test_case(AUTOMATION_ARM, serde_json::json!({"name": AUTOMATION_NAME, "spec": AUTOMATION_BRANCH}), SPEC_FIELD, SPEC_KIND.name; "arm_with_a_spec_that_is_not_one")]
-    #[test_case(AUTOMATION_DROP, serde_json::json!({"seq": OUTBOX_SEQ}), FIRE_ID_FIELD, STRING_KIND.name; "drop_without_fire_id")]
-    #[test_case(AUTOMATION_DROP, serde_json::json!({"fire_id": FIRE_ID, "seq": FIRE_ID}), SEQ_FIELD, INTEGER_KIND.name; "drop_with_a_text_seq")]
-    fn an_automation_control_with_a_missing_or_mistyped_field_is_refused_by_name(
+    #[test_case(HOOK_ARM, serde_json::json!({"args": hook_args()}), NAME_FIELD, STRING_KIND.name; "arm_without_name")]
+    #[test_case(HOOK_ARM, serde_json::json!({"name": HOOK_NAME, "args": HOOK_BRANCH}), ARGS_FIELD, OBJECT_KIND.name; "arm_with_args_that_are_not_an_object")]
+    #[test_case(HOOK_DISARM, serde_json::json!({"name": STATE_REVISION}), NAME_FIELD, STRING_KIND.name; "disarm_with_a_numeric_name")]
+    #[test_case(HOOK_HISTORY, serde_json::json!({"fire_id": STATE_REVISION}), FIRE_ID_FIELD, STRING_KIND.name; "history_with_a_numeric_fire_id")]
+    #[test_case(HOOK_HISTORY, serde_json::json!({"limit": NEGATIVE_LIMIT}), LIMIT_FIELD, INTEGER_KIND.name; "history_with_a_negative_limit")]
+    #[test_case(HOOK_ARM, serde_json::json!({"name": HOOK_NAME, "spec": HOOK_BRANCH}), SPEC_FIELD, SPEC_KIND.name; "arm_with_a_spec_that_is_not_one")]
+    fn an_hook_control_with_a_missing_or_mistyped_field_is_refused_by_name(
         subtype: &str,
         extra: Value,
         field: &str,
         kind: &str,
     ) {
         assert_eq!(
-            automation_request(subtype, &extra).unwrap().unwrap_err(),
+            hook_request(subtype, &extra).unwrap().unwrap_err(),
             field_refusal(subtype, field, kind)
         );
     }
 
     #[test_case(INTERRUPT; "a_session_control")]
-    fn a_subtype_outside_the_automation_controls_is_not_one(subtype: &str) {
-        assert!(automation_request(subtype, &serde_json::json!({})).is_none());
+    fn a_subtype_outside_the_hook_controls_is_not_one(subtype: &str) {
+        assert!(hook_request(subtype, &serde_json::json!({})).is_none());
     }
 
     #[test]
-    fn an_automation_answer_is_a_success_control_response_under_automation() {
+    fn an_hook_answer_is_a_success_control_response_under_hook() {
         let (writer, out_rx) = sdk_writer();
-        let (response, error) = automation_control_response(Ok(HookResponse::Ack));
+        let (response, error) = hook_control_response(Ok(HookResponse::Ack));
 
         writer
             .emit_control_response(CONTROL_ID, response, error)
@@ -5963,19 +5917,19 @@ mod tests {
                 "response": {
                     "subtype": "success",
                     "request_id": CONTROL_ID,
-                    "response": {"automation": {"kind": "ack"}},
+                    "response": {"hook": {"kind": "ack"}},
                 },
             })
         );
     }
 
     #[test]
-    fn an_automation_error_is_an_error_control_response_with_the_structured_error() {
+    fn an_hook_error_is_an_error_control_response_with_the_structured_error() {
         let (writer, out_rx) = sdk_writer();
         let error = HookError::UnknownHook {
-            name: AUTOMATION_NAME.into(),
+            name: HOOK_NAME.into(),
         };
-        let (response, text) = automation_control_response(Err(error.clone()));
+        let (response, text) = hook_control_response(Err(error.clone()));
 
         writer
             .emit_control_response(CONTROL_ID, response, text)
@@ -5989,20 +5943,20 @@ mod tests {
                     "subtype": "error",
                     "request_id": CONTROL_ID,
                     "error": error.to_string(),
-                    "response": {"automation_error": {
+                    "response": {"hook_error": {
                         "kind": "unknown_hook",
-                        "detail": {"name": AUTOMATION_NAME},
+                        "detail": {"name": HOOK_NAME},
                     }},
                 },
             })
         );
     }
 
-    /// A session handle the stdin loop answers controls from, with `automations` as its runtime.
+    /// A session handle the stdin loop answers controls from, with `hooks` as its runtime.
     fn control_session(
         state_dir: &StateDir,
         session_id: SessionId,
-        automations: Option<HookHandle>,
+        hooks: Option<HookHandle>,
     ) -> InteractiveHandle {
         let lease = Arc::new(SessionLease::acquire(state_dir, session_id).unwrap());
         let mut session = InteractiveHandle::for_test(
@@ -6011,7 +5965,7 @@ mod tests {
             permission_manager(),
             Arc::default(),
         );
-        session.hooks = automations.into();
+        session.hooks = hooks.into();
         session
     }
 
@@ -6035,16 +5989,13 @@ mod tests {
         .unwrap();
     }
 
-    #[test_case(AUTOMATION_LIST; "list")]
-    #[test_case(AUTOMATION_ARM; "arm")]
-    #[test_case(AUTOMATION_DISARM; "disarm")]
-    #[test_case(AUTOMATION_INSPECT; "inspect")]
-    #[test_case(AUTOMATION_HISTORY; "history")]
-    #[test_case(AUTOMATION_FIRING; "firing")]
-    #[test_case(AUTOMATION_DROP; "drop")]
-    #[test_case(AUTOMATION_PAUSE; "pause")]
-    #[test_case(AUTOMATION_RESUME; "resume")]
-    fn without_a_runtime_an_automation_control_answers_unavailable(subtype: &str) {
+    #[test_case(HOOK_LIST; "list")]
+    #[test_case(HOOK_ARM; "arm")]
+    #[test_case(HOOK_DISARM; "disarm")]
+    #[test_case(HOOK_HISTORY; "history")]
+    #[test_case(HOOK_PAUSE; "pause")]
+    #[test_case(HOOK_RESUME; "resume")]
+    fn without_a_runtime_an_hook_control_answers_unavailable(subtype: &str) {
         let state = TempDir::new().unwrap();
         let session = control_session(
             &StateDir::from_path(state.path().to_path_buf()),
@@ -6060,7 +6011,7 @@ mod tests {
         assert_eq!(reply["response"]["error"], UNAVAILABLE);
         assert_eq!(
             reply["response"]["response"],
-            serde_json::json!({"automation_error": {"kind": "unavailable"}})
+            serde_json::json!({"hook_error": {"kind": "unavailable"}})
         );
     }
 
@@ -6097,28 +6048,25 @@ mod tests {
     }
 
     #[test_case(true => (true, serde_json::json!([
-        AUTOMATION_LIST,
-        AUTOMATION_ARM,
-        AUTOMATION_DISARM,
-        AUTOMATION_INSPECT,
-        AUTOMATION_HISTORY,
-        AUTOMATION_FIRING,
-        AUTOMATION_DROP,
-        AUTOMATION_PAUSE,
-        AUTOMATION_RESUME,
+        HOOK_LIST,
+        HOOK_ARM,
+        HOOK_DISARM,
+        HOOK_HISTORY,
+        HOOK_PAUSE,
+        HOOK_RESUME,
     ])); "with_a_runtime")]
     #[test_case(false => (false, serde_json::json!([])); "without_a_runtime")]
-    fn init_advertises_automation_support(automations: bool) -> (bool, Value) {
+    fn init_advertises_hook_support(hooks: bool) -> (bool, Value) {
         let payload = init_payload(
             serde_json::json!({}),
-            automations,
+            hooks,
             None,
             &AgentConfig::default(),
             false,
         );
         (
-            payload["automations"].as_bool().unwrap(),
-            payload["automation_controls"].clone(),
+            payload["hooks"].as_bool().unwrap(),
+            payload["hook_controls"].clone(),
         )
     }
 
@@ -6126,7 +6074,7 @@ mod tests {
         HookEvent::Firing {
             firing: Box::new(FiringSummary {
                 fire_id: FIRE_ID.into(),
-                hook: AUTOMATION_NAME.into(),
+                hook: HOOK_NAME.into(),
                 digest: SCRIPT_DIGEST.into(),
                 trigger: TriggerKind::MessageReceived,
                 trigger_index: TRIGGER_INDEX,
@@ -6168,7 +6116,7 @@ mod tests {
     fn a_firing_reaches_the_wire_once_it_ended(status: FiringStatus) -> bool {
         let (writer, out_rx) = sdk_writer();
 
-        writer.emit_automation(firing_event(status, None)).unwrap();
+        writer.emit_hook(firing_event(status, None)).unwrap();
 
         let reported: Vec<Value> = out_rx
             .try_iter()
@@ -6176,7 +6124,7 @@ mod tests {
             .collect();
         assert!(reported.len() <= 1);
         reported.first().is_some_and(|fired| {
-            fired["subtype"] == AUTOMATION_FIRED_SUBTYPE && fired["status"] == status.as_str()
+            fired["subtype"] == HOOK_FIRED_SUBTYPE && fired["status"] == status.as_str()
         })
     }
 
@@ -6184,18 +6132,18 @@ mod tests {
     /// the firing took a quiet skip's place.
     #[test_case(Some(ABSORBED_FIRE_ID); "absorbing_a_quiet_skip")]
     #[test_case(None; "on_its_own")]
-    fn automation_fired_is_the_firing_summary_under_its_own_names(absorbed: Option<&str>) {
+    fn hook_fired_is_the_firing_summary_under_its_own_names(absorbed: Option<&str>) {
         let (writer, out_rx) = sdk_writer();
 
         writer
-            .emit_automation(firing_event(FiringStatus::Failed, absorbed))
+            .emit_hook(firing_event(FiringStatus::Failed, absorbed))
             .unwrap();
 
         let mut expected = serde_json::json!({
             "type": "system",
-            "subtype": AUTOMATION_FIRED_SUBTYPE,
+            "subtype": HOOK_FIRED_SUBTYPE,
             "fire_id": FIRE_ID,
-            "automation": AUTOMATION_NAME,
+            HOOK_FIELD: HOOK_NAME,
             "digest": SCRIPT_DIGEST,
             "trigger": "message_received",
             "trigger_index": TRIGGER_INDEX,
@@ -6241,12 +6189,12 @@ mod tests {
     #[test_case(NOTICE_TEXT.to_owned(), Some(FIRE_ID); "a_script_notice")]
     #[test_case(claimed_goal_refusal(), Some(FIRE_ID); "a_claimed_goal_refusal")]
     #[test_case(UNAVAILABLE_IN_SDK.to_owned(), None; "an_arming_refusal")]
-    fn a_notice_is_an_automation_notice_message(text: String, fire_id: Option<&str>) {
+    fn a_notice_is_an_hook_notice_message(text: String, fire_id: Option<&str>) {
         let (writer, out_rx) = sdk_writer();
 
         writer
-            .emit_automation(HookEvent::Notice {
-                hook: AUTOMATION_NAME.into(),
+            .emit_hook(HookEvent::Notice {
+                hook: HOOK_NAME.into(),
                 fire_id: fire_id.map(str::to_owned),
                 text: text.clone(),
             })
@@ -6254,8 +6202,8 @@ mod tests {
 
         let mut expected = serde_json::json!({
             "type": "system",
-            "subtype": AUTOMATION_NOTICE_SUBTYPE,
-            "automation": AUTOMATION_NAME,
+            "subtype": HOOK_NOTICE_SUBTYPE,
+            HOOK_FIELD: HOOK_NAME,
             "text": text,
         });
         if let Some(fire_id) = fire_id {
@@ -6264,15 +6212,15 @@ mod tests {
         assert_eq!(without_wire_ids(next_message(&out_rx)), expected);
     }
 
-    fn automation_origin(automation: &str, fire_id: &str, seq: u32) -> AutomationEventOrigin {
+    fn hook_origin(hook: &str, fire_id: &str, seq: u32) -> AutomationEventOrigin {
         AutomationEventOrigin {
-            automation: automation.into(),
+            automation: hook.into(),
             fire_id: fire_id.into(),
             seq,
         }
     }
 
-    /// How a run's automation message reads on the wire.
+    /// How a run's hook message reads on the wire.
     fn origin_entry(origin: &AutomationEventOrigin) -> Value {
         serde_json::json!({
             "automation": origin.automation,
@@ -6288,7 +6236,7 @@ mod tests {
     ) -> Envelope {
         Envelope {
             event: AgentEvent::Injected {
-                text: AUTOMATION_PROMPT.into(),
+                text: HOOK_PROMPT.into(),
                 message_id: None,
                 task_event: None,
                 peer_event: None,
@@ -6308,10 +6256,10 @@ mod tests {
             permission_event_pump(permission_manager(), PermissionMode::Default);
         let (run_tx, run_rx) = flume::unbounded();
         pump.run_rx = run_rx;
-        let claim = automation_origin(AUTOMATION_NAME, FIRE_ID, CLAIM_SEQ);
-        let first_guide = automation_origin(GUIDE_AUTOMATION, GUIDE_FIRE_ID, CLAIM_SEQ);
-        let second_guide = automation_origin(GUIDE_AUTOMATION, GUIDE_FIRE_ID, GUIDE_SEQ);
-        let elsewhere = automation_origin(GUIDE_AUTOMATION, ABSORBED_FIRE_ID, CLAIM_SEQ);
+        let claim = hook_origin(HOOK_NAME, FIRE_ID, CLAIM_SEQ);
+        let first_guide = hook_origin(GUIDE_HOOK, GUIDE_FIRE_ID, CLAIM_SEQ);
+        let second_guide = hook_origin(GUIDE_HOOK, GUIDE_FIRE_ID, GUIDE_SEQ);
+        let elsewhere = hook_origin(GUIDE_HOOK, ABSORBED_FIRE_ID, CLAIM_SEQ);
         run_tx
             .send(InteractiveRun {
                 run_id: RUN,
@@ -6320,7 +6268,7 @@ mod tests {
                 started_by: None,
                 closes_interruption: false,
                 task_event_ids: Vec::new(),
-                automation_events: vec![claim.clone()],
+                hook_events: vec![claim.clone()],
                 mode: AgentMode::Build,
             })
             .unwrap();
@@ -6359,12 +6307,12 @@ mod tests {
         let start = next_message(&out_rx);
         assert_eq!(start["subtype"], "turn_start");
         assert_eq!(
-            start["automation_events"],
+            start["hook_events"],
             serde_json::json!([origin_entry(&claim)])
         );
         let result = next_message(&out_rx);
         assert_eq!(
-            result["run"]["automation_events"],
+            result["run"]["hook_events"],
             serde_json::json!([
                 origin_entry(&claim),
                 origin_entry(&first_guide),
@@ -6384,15 +6332,15 @@ mod tests {
     }
 
     fn notice(text: &str) -> Envelope {
-        automation_envelope(HookEvent::Notice {
-            hook: AUTOMATION_NAME.into(),
+        hook_envelope(HookEvent::Notice {
+            hook: HOOK_NAME.into(),
             fire_id: Some(FIRE_ID.into()),
             text: text.into(),
         })
     }
 
     /// `event` as the session publishes it to every subscriber.
-    fn automation_envelope(event: HookEvent) -> Envelope {
+    fn hook_envelope(event: HookEvent) -> Envelope {
         Envelope {
             event: AgentEvent::Hook(Box::new(event)),
             subagent: None,
@@ -6401,11 +6349,11 @@ mod tests {
         }
     }
 
-    /// One task writes the session's agent and automation events, so each message goes out as
+    /// One task writes the session's agent and hook events, so each message goes out as
     /// it arrives, until the session's events end.
-    #[test_case(true; "with_automations")]
-    #[test_case(false; "without_automations")]
-    fn the_pump_writes_both_streams_until_the_agent_events_end(automations: bool) {
+    #[test_case(true; "with_hooks")]
+    #[test_case(false; "without_hooks")]
+    fn the_pump_writes_both_streams_until_the_agent_events_end(hooks: bool) {
         smol::block_on(async {
             let (pump, out_rx, _) =
                 permission_event_pump(permission_manager(), PermissionMode::Default);
@@ -6416,7 +6364,7 @@ mod tests {
             for _ in 0..PUMP_ROUNDS {
                 event_tx.send(goal_envelope()).unwrap();
                 subtypes.push(next_line(&out_rx).await["subtype"].clone());
-                if automations {
+                if hooks {
                     event_tx.send(notice(NOTICE_TEXT)).unwrap();
                     subtypes.push(next_line(&out_rx).await["subtype"].clone());
                 }
@@ -6424,8 +6372,8 @@ mod tests {
             drop(event_tx);
             pump.await;
 
-            let round: &[&str] = if automations {
-                &[GOAL_SYSTEM_SUBTYPE, AUTOMATION_NOTICE_SUBTYPE]
+            let round: &[&str] = if hooks {
+                &[GOAL_SYSTEM_SUBTYPE, HOOK_NOTICE_SUBTYPE]
             } else {
                 &[GOAL_SYSTEM_SUBTYPE]
             };
@@ -6434,12 +6382,12 @@ mod tests {
     }
 
     #[test]
-    fn the_pump_writes_what_automations_sent_before_the_session_ended() {
+    fn the_pump_writes_what_hooks_sent_before_the_session_ended() {
         smol::block_on(async {
             let (pump, out_rx, _) =
                 permission_event_pump(permission_manager(), PermissionMode::Default);
             let (event_tx, _, event_rx) = SessionEvents::channel(Default::default());
-            for text in [NOTICE_TEXT, AUTOMATION_PROMPT] {
+            for text in [NOTICE_TEXT, HOOK_PROMPT] {
                 event_tx.send(notice(text)).unwrap();
             }
             drop(event_tx);
@@ -6450,7 +6398,7 @@ mod tests {
                 .try_iter()
                 .map(|line| serde_json::from_str::<Value>(&line).unwrap()["text"].clone())
                 .collect();
-            assert_eq!(texts, [NOTICE_TEXT, AUTOMATION_PROMPT]);
+            assert_eq!(texts, [NOTICE_TEXT, HOOK_PROMPT]);
         });
     }
 
@@ -6472,7 +6420,7 @@ mod tests {
     /// The writer is a rendezvous: an answer written on the calling thread would wait there for
     /// a reader that only comes once the call returned.
     #[test]
-    fn an_automation_control_is_answered_off_the_stdin_thread() {
+    fn an_hook_control_is_answered_off_the_stdin_thread() {
         let fixture = HookFixture::default();
         let runtime = smol::block_on(sdk_runtime(&fixture));
         let (out_tx, out_rx) = flume::bounded(0);
@@ -6481,7 +6429,7 @@ mod tests {
             out_tx,
         };
 
-        answer_automation_control(
+        answer_hook_control(
             &writer,
             CONTROL_ID,
             Ok(HookRequest::List),
@@ -6491,28 +6439,28 @@ mod tests {
 
         let reply: Value = serde_json::from_str(&out_rx.recv().unwrap()).unwrap();
         assert_eq!(reply["response"]["subtype"], "success");
-        assert_eq!(reply["response"]["response"]["automation"]["kind"], "hooks");
+        assert_eq!(reply["response"]["response"]["hook"]["kind"], "hooks");
         smol::block_on(runtime.shutdown());
     }
 
     /// The SDK's part of the plan's end-to-end run, on a real runtime without the headless loop:
-    /// a control that names no script is refused by name, `automation_arm` arms as the SDK's,
+    /// a control that names no script is refused by name, `hook_arm` arms as the SDK's,
     /// the firing it starts reaches the wire once, as it ended, beside its `notify()`, and the
-    /// `interrupt` control pauses the session's automations.
+    /// `interrupt` control pauses the session's hooks.
     #[test]
     fn an_sdk_arming_fires_through_the_runtime_onto_the_wire() {
         let fixture = HookFixture::default();
         let spec = fixture.script(
-            AUTOMATION_NAME,
+            HOOK_NAME,
             ARMED_TRIGGER,
-            &format!(r#"await message("{AUTOMATION_PROMPT}"); await notify("{NOTICE_TEXT}");"#),
+            &format!(r#"await message("{HOOK_PROMPT}"); await notify("{NOTICE_TEXT}");"#),
         );
         let runtime = smol::block_on(sdk_runtime(&fixture));
-        let automations = runtime.handle();
+        let hooks = runtime.handle();
         let session = control_session(
             fixture.state_dir(),
             fixture.session_id(),
-            Some(automations.clone()),
+            Some(hooks.clone()),
         );
         let (pump, out_rx, _) =
             permission_event_pump(permission_manager(), PermissionMode::Default);
@@ -6520,30 +6468,30 @@ mod tests {
         let (event_tx, _, event_rx) = SessionEvents::channel(Default::default());
         let pump = pump.spawn(event_rx);
         let relay = smol::spawn({
-            let events = automations.events();
+            let events = hooks.events();
             let session = event_tx.downgrade();
             async move {
                 while let Ok(event) = events.recv_async().await
                     && let Some(session) = session.upgrade()
                 {
-                    let _ = session.send(automation_envelope(event));
+                    let _ = session.send(hook_envelope(event));
                 }
             }
         });
 
-        send_control(&writer, &session, AUTOMATION_ARM, serde_json::json!({}));
+        send_control(&writer, &session, HOOK_ARM, serde_json::json!({}));
         let refusal = next_message(&out_rx);
         send_control(
             &writer,
             &session,
-            AUTOMATION_ARM,
-            serde_json::json!({"name": AUTOMATION_NAME, "spec": spec.to_json()}),
+            HOOK_ARM,
+            serde_json::json!({"name": HOOK_NAME, "spec": spec.to_json()}),
         );
         let completed = |message: &Value| {
-            message["subtype"] == AUTOMATION_FIRED_SUBTYPE
+            message["subtype"] == HOOK_FIRED_SUBTYPE
                 && message["status"] == FiringStatus::Completed.as_str()
         };
-        let noticed = |message: &Value| message["subtype"] == AUTOMATION_NOTICE_SUBTYPE;
+        let noticed = |message: &Value| message["subtype"] == HOOK_NOTICE_SUBTYPE;
         let (mut armed, mut wire) = (None, Vec::new());
         smol::block_on(async {
             while armed.is_none() || !wire.iter().any(completed) || !wire.iter().any(noticed) {
@@ -6556,8 +6504,8 @@ mod tests {
             }
         });
         send_control(&writer, &session, INTERRUPT, serde_json::json!({}));
-        smol::block_on(automations.request(HookRequest::List)).unwrap();
-        let pause = automations.state().session.controls.pause.clone();
+        smol::block_on(hooks.request(HookRequest::List)).unwrap();
+        let pause = hooks.state().session.controls.pause.clone();
         smol::block_on(relay.cancel());
         drop(event_tx);
         smol::block_on(pump);
@@ -6571,26 +6519,23 @@ mod tests {
         assert_eq!(refusal["response"]["subtype"], "error");
         assert_eq!(
             refusal["response"]["error"],
-            field_refusal(AUTOMATION_ARM, NAME_FIELD, STRING_KIND.name)
+            field_refusal(HOOK_ARM, NAME_FIELD, STRING_KIND.name)
         );
         let armed = &armed.unwrap()["response"];
         assert_eq!(armed["subtype"], "success");
-        assert_eq!(armed["response"]["automation"]["kind"], "hook");
+        assert_eq!(armed["response"]["hook"]["kind"], "hook");
         assert_eq!(
-            armed["response"]["automation"]["detail"]["armed"],
+            armed["response"]["hook"]["detail"]["armed"],
             ArmOrigin::Sdk.as_str()
         );
         let mut subtypes: Vec<&Value> = wire.iter().map(|message| &message["subtype"]).collect();
         subtypes.sort_by_key(|subtype| subtype.as_str());
-        assert_eq!(
-            subtypes,
-            [AUTOMATION_FIRED_SUBTYPE, AUTOMATION_NOTICE_SUBTYPE]
-        );
+        assert_eq!(subtypes, [HOOK_FIRED_SUBTYPE, HOOK_NOTICE_SUBTYPE]);
         let fired = wire.iter().find(|message| completed(message)).unwrap();
-        assert_eq!(fired[AUTOMATION_FIELD], AUTOMATION_NAME);
+        assert_eq!(fired[HOOK_FIELD], HOOK_NAME);
         assert_eq!(fired["trigger"], "armed");
         let notice = wire.iter().find(|message| noticed(message)).unwrap();
-        assert_eq!(notice["automation"], AUTOMATION_NAME);
+        assert_eq!(notice[HOOK_FIELD], HOOK_NAME);
         assert_eq!(notice[FIRE_ID_FIELD], fired[FIRE_ID_FIELD]);
         assert_eq!(notice["text"], NOTICE_TEXT);
         assert_eq!(interrupted.len(), 1);
@@ -6645,21 +6590,21 @@ mod tests {
     /// The runtime's answer a control reply carries, or the error it refused the control with.
     fn answered(reply: &Value) -> Result<HookResponse, HookError> {
         let body = &reply["response"]["response"];
-        match body.get(AUTOMATION_REPLY) {
+        match body.get(HOOK_REPLY) {
             Some(answer) => Ok(serde_json::from_value(answer.clone()).unwrap()),
-            None => Err(serde_json::from_value(body[AUTOMATION_ERROR_REPLY].clone()).unwrap()),
+            None => Err(serde_json::from_value(body[HOOK_ERROR_REPLY].clone()).unwrap()),
         }
     }
 
-    /// `automation_pause` sets the latch as the SDK's. `automation_resume` lifts it without a
+    /// `hook_pause` sets the latch as the SDK's. `hook_resume` lifts it without a
     /// prompt, so `armed` fires with reason `unpaused` while the unattended turns and the
     /// delivery backoff that human input resets stay as they were. The replies are checked
     /// before the wait for that firing, so a control that went wrong fails instead of waiting.
     #[test]
-    fn automation_pause_and_resume_set_and_lift_the_latch_without_human_input() {
+    fn hook_pause_and_resume_set_and_lift_the_latch_without_human_input() {
         let fixture = HookFixture::default();
         let spec = fixture.script(
-            AUTOMATION_NAME,
+            HOOK_NAME,
             ARMED_TRIGGER,
             &format!(r#"await notify("{NOTICE_TEXT}");"#),
         );
@@ -6680,16 +6625,16 @@ mod tests {
                 ..sdk_deps(&fixture)
             },
         );
-        let automations = wired.runtime.handle();
-        let events = automations.events();
+        let hooks = wired.runtime.handle();
+        let events = hooks.events();
 
         wired.control(
-            AUTOMATION_ARM,
-            serde_json::json!({"name": AUTOMATION_NAME, "spec": spec.to_json()}),
+            HOOK_ARM,
+            serde_json::json!({"name": HOOK_NAME, "spec": spec.to_json()}),
         );
         smol::block_on(reported(&events, FiringStatus::Completed));
-        let paused = answered(&wired.control(AUTOMATION_PAUSE, serde_json::json!({})));
-        let resumed = answered(&wired.control(AUTOMATION_RESUME, serde_json::json!({})));
+        let paused = answered(&wired.control(HOOK_PAUSE, serde_json::json!({})));
+        let resumed = answered(&wired.control(HOOK_RESUME, serde_json::json!({})));
         let (Ok(HookResponse::Controls(paused)), Ok(HookResponse::Controls(resumed))) =
             (paused, resumed)
         else {
@@ -6709,7 +6654,7 @@ mod tests {
             (UNATTENDED_TURNS, BACKOFF_ERRORS)
         );
         let unpaused = smol::block_on(reported(&events, FiringStatus::Completed));
-        let trace = smol::block_on(automations.request(HookRequest::Firing {
+        let trace = smol::block_on(hooks.request(HookRequest::Firing {
             fire_id: unpaused.fire_id,
         }));
         smol::block_on(wired.runtime.shutdown());

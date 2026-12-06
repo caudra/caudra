@@ -398,7 +398,7 @@ impl Server {
                     SESSION_CANCEL_FENCED,
                     observe::SESSION_OBSERVE,
                     agent_open::AGENT_OPEN,
-                    controls::AUTOMATION_CONTROL,
+                    controls::HOOK_CONTROL,
                     controls::GOAL_CONTROL,
                     controls::AUTOPILOT_CONTROL,
                     controls::SESSION_REVERT,
@@ -445,7 +445,7 @@ impl Server {
             task_output::TASK_OUTPUT => self.task_output(caller, &raw),
             shell_control::SHELL_STOP => self.shell_stop(caller, &raw),
             shell_control::SHELL_BACKGROUND => self.shell_background(caller, &raw),
-            controls::AUTOMATION_CONTROL
+            controls::HOOK_CONTROL
             | controls::GOAL_CONTROL
             | controls::AUTOPILOT_CONTROL
             | controls::SESSION_REVERT
@@ -2011,7 +2011,7 @@ mod tests {
     #[test_case(QUEUE_SEND; "queue_send")]
     #[test_case(QUEUE_ADMISSION; "queue_admission")]
     #[test_case(QUEUE_DELIVERY; "queue_delivery")]
-    #[test_case(controls::AUTOMATION_CONTROL; "automation")]
+    #[test_case(controls::HOOK_CONTROL; "hook")]
     #[test_case(controls::GOAL_CONTROL; "goal")]
     #[test_case(controls::AUTOPILOT_CONTROL; "autopilot")]
     #[test_case(controls::SESSION_REVERT; "revert")]

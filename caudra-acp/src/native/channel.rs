@@ -85,10 +85,10 @@ pub enum WireChannelFrame {
     /// The session's background tasks and shell commands, each time they changed since the link
     /// last sent them, as a [`WireTaskSections`](caudra_agent::native::WireTaskSections) frame.
     Tasks(Box<RawValue>),
-    /// The events the session's automation runtime announced, and its mirror after them, each
+    /// The events the session's hook runtime announced, and its mirror after them, each
     /// time either changed since the link last sent them, as a
     /// [`WireHooks`](caudra_agent::native::WireHooks) frame.
-    Automations(Box<RawValue>),
+    Hooks(Box<RawValue>),
     /// What waits in the session's queue and for each of its running tasks, after the
     /// snapshot and each time a revision moved since the link last sent it, and again after
     /// each queue operation's reply, as a [`WireQueueFrame`] frame.
@@ -257,7 +257,7 @@ impl NativeLink {
             task_guidance,
             ..
         } = reads;
-        let mut automations = HookFeed::subscribe(&runtimes);
+        let mut hooks = HookFeed::subscribe(&runtimes);
         let mut servers = McpFeed::new(mcp);
         let peer_slot = shares.peer.clone();
         let mut peer = PeerFeed::new(peer_slot.clone());
@@ -336,7 +336,7 @@ impl NativeLink {
                     // goes out after it.
                     watch.changed(goals.reads());
                     tasks.watch.forget();
-                    automations.snapshot_taken();
+                    hooks.snapshot_taken();
                     listings.sent = None;
                     transcripts.snapshot_taken();
                     let frame = encoder.snapshot_frame(&snapshot);
@@ -353,8 +353,8 @@ impl NativeLink {
                         }
                     };
                     let announced = async {
-                        automations.woken().await;
-                        Downstream::Automations
+                        hooks.woken().await;
+                        Downstream::Hooks
                     };
                     let printed = async {
                         buffers.changed().await;
@@ -435,7 +435,7 @@ impl NativeLink {
                             }
                             Ok(Vec::new())
                         }
-                        Downstream::Automations
+                        Downstream::Hooks
                         | Downstream::Goals
                         | Downstream::Queue
                         | Downstream::Buffers
@@ -447,7 +447,7 @@ impl NativeLink {
                 let written = match frames.and_then(|mut frames| {
                     frames.extend(goals.frame(&mut watch, &encoder)?);
                     frames.extend(tasks.frame(&encoder)?);
-                    frames.extend(automation_frame(&mut automations, &encoder)?);
+                    frames.extend(hook_frame(&mut hooks, &encoder)?);
                     frames.extend(listings.frame(&encoder)?);
                     frames.extend(transcripts.frame());
                     frames.extend(buffer_frames(buffers.updates(), &encoder)?);
@@ -481,8 +481,8 @@ enum Downstream<E, R> {
     Tasks(bool),
     /// The session's queue may have changed.
     Queue,
-    /// The automation runtime announced an event or booted.
-    Automations,
+    /// The hook runtime announced an event or booted.
+    Hooks,
     /// A live buffer the link follows changed, and a round of updates is due.
     Buffers,
     /// The session's MCP servers published another snapshot.
@@ -506,17 +506,17 @@ fn admitted(policy: Option<&PolicySource>, permissions: &PermissionManager) -> R
     policy.map_or(Ok(()), |policy| policy().admit_native(&permissions.mode()))
 }
 
-/// The automations frame, when the runtime announced an event or published another mirror since
+/// The hooks frame, when the runtime announced an event or published another mirror since
 /// the link last sent one.
-fn automation_frame(
-    automations: &mut HookFeed,
+fn hook_frame(
+    hooks: &mut HookFeed,
     encoder: &NativeEncoder,
 ) -> io::Result<Option<WireChannelFrame>> {
-    automations
+    hooks
         .frame()
         .map(|frame| {
             let json = serde_json::to_vec(&frame)?;
-            raw(encoder.fit(json)?).map(WireChannelFrame::Automations)
+            raw(encoder.fit(json)?).map(WireChannelFrame::Hooks)
         })
         .transpose()
 }

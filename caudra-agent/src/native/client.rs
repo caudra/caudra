@@ -669,7 +669,7 @@ mod tests {
             started_by: Some(StartedBy::User),
             closes_interruption: false,
             task_event_ids: Vec::new(),
-            automation_events: Vec::new(),
+            hook_events: Vec::new(),
             mode: Some(AgentMode::Build.project()),
         };
         if heard {
@@ -937,7 +937,7 @@ mod tests {
                 started_by: None,
                 closes_interruption: false,
                 task_event_ids: Vec::new(),
-                automation_events: Vec::new(),
+                hook_events: Vec::new(),
                 mode: Some(WireSelectedMode::Build),
             }),
         });

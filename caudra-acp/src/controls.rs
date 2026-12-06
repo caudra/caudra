@@ -20,7 +20,7 @@ use crate::outbound::Caller;
 use crate::owner::{OwnerFuture, ask, tell};
 use crate::server::Server;
 
-pub(crate) const AUTOMATION_CONTROL: &str = "_caudra/automation/control";
+pub(crate) const HOOK_CONTROL: &str = "_caudra/hooks/control";
 pub(crate) const GOAL_CONTROL: &str = "_caudra/goal/control";
 pub(crate) const AUTOPILOT_CONTROL: &str = "_caudra/autopilot/control";
 pub(crate) const SESSION_REVERT: &str = "_caudra/session/revert";
@@ -47,7 +47,7 @@ struct Request<T> {
     rename_all_fields = "camelCase",
     deny_unknown_fields
 )]
-enum AutomationAction {
+enum HookAction {
     List,
     Arm {
         name: String,
@@ -55,9 +55,6 @@ enum AutomationAction {
         args: Option<Value>,
     },
     Disarm {
-        name: String,
-    },
-    Inspect {
         name: String,
     },
     History {
@@ -68,30 +65,26 @@ enum AutomationAction {
     Resume,
 }
 
-impl From<AutomationAction> for HookRequest {
-    fn from(action: AutomationAction) -> Self {
+impl From<HookAction> for HookRequest {
+    fn from(action: HookAction) -> Self {
         match action {
-            AutomationAction::List => Self::List,
-            AutomationAction::Arm { name, spec, args } => Self::Arm {
+            HookAction::List => Self::List,
+            HookAction::Arm { name, spec, args } => Self::Arm {
                 name,
                 spec,
                 args,
                 origin: ArmOrigin::Manual,
             },
-            AutomationAction::Disarm { name } => Self::Disarm { name },
-            AutomationAction::Inspect { name } => Self::Inspect {
-                name,
-                session_id: None,
-            },
-            AutomationAction::History { name, limit } => Self::History {
+            HookAction::Disarm { name } => Self::Disarm { name },
+            HookAction::History { name, limit } => Self::History {
                 name,
                 fire_id: None,
                 limit,
             },
-            AutomationAction::Pause => Self::Pause {
+            HookAction::Pause => Self::Pause {
                 by: PauseSource::Sdk,
             },
-            AutomationAction::Resume => Self::Resume,
+            HookAction::Resume => Self::Resume,
         }
     }
 }
@@ -177,10 +170,8 @@ fn operation(
     policy: &ModelPolicy,
 ) -> Result<OwnerFuture<Value>, AcpError> {
     Ok(match method {
-        AUTOMATION_CONTROL => {
-            let request = parse_params::<Request<AutomationAction>>(raw)?
-                .request
-                .into();
+        HOOK_CONTROL => {
+            let request = parse_params::<Request<HookAction>>(raw)?.request.into();
             project(
                 ask(control, |reply| SessionRequest::Hook { request, reply }),
                 |response| json!(response),
@@ -344,7 +335,7 @@ mod tests {
     use test_case::test_case;
 
     use super::{
-        AUTOMATION_CONTROL, AUTOPILOT_CONTROL, EMPTY_SWITCH, GOAL_CONTROL, LIVE_SWITCH, RETRY_NOW,
+        AUTOPILOT_CONTROL, EMPTY_SWITCH, GOAL_CONTROL, HOOK_CONTROL, LIVE_SWITCH, RETRY_NOW,
         SESSION_REVERT, SESSION_UNREVERT, operation,
     };
     use super::{
@@ -409,20 +400,20 @@ mod tests {
     }
 
     #[test_case(json!({"action": "arm", "name": NAME, "args": {"target": TASK}}), HookRequest::Arm {name: NAME.into(), spec: None, args: Some(json!({"target": TASK})), origin: ArmOrigin::Manual}; "arm_as_manual")]
-    #[test_case(json!({"action": "inspect", "name": NAME}), HookRequest::Inspect {name: NAME.into(), session_id: None}; "current_session_only")]
-    fn automation_requests_preserve_owner_authority(action: Value, expected: HookRequest) {
-        let (operation, requests) = operate(AUTOMATION_CONTROL, json!({"request": action}));
+    #[test_case(json!({"action": "history", "name": NAME, "limit": 5}), HookRequest::History {name: Some(NAME.into()), fire_id: None, limit: Some(5)}; "history_of_one_hook")]
+    fn hook_requests_preserve_owner_authority(action: Value, expected: HookRequest) {
+        let (operation, requests) = operate(HOOK_CONTROL, json!({"request": action}));
         let SessionRequest::Hook { request, reply } = control_request(&requests) else {
-            panic!("expected automation request")
+            panic!("expected hook request")
         };
         assert_eq!(request, expected);
         reply.send(Ok(HookResponse::Ack));
         assert_eq!(answered(operation).unwrap(), json!({"kind": "ack"}));
     }
 
-    #[test_case(AUTOMATION_CONTROL, json!({"action": "trust", "name": NAME, "digest": SESSION}); "no_automation_trust")]
-    #[test_case(AUTOMATION_CONTROL, json!({"action": "arm", "name": NAME, "origin": "always"}); "no_spoofed_origin")]
-    #[test_case(AUTOMATION_CONTROL, json!({"action": "inspect", "name": NAME, "sessionId": SESSION}); "no_cross_session_inspection")]
+    #[test_case(HOOK_CONTROL, json!({"action": "trust", "name": NAME, "digest": SESSION}); "no_hook_trust")]
+    #[test_case(HOOK_CONTROL, json!({"action": "arm", "name": NAME, "origin": "always"}); "no_spoofed_origin")]
+    #[test_case(HOOK_CONTROL, json!({"action": "inspect", "name": NAME}); "no_inspector")]
     fn internal_controls_are_not_wire_requests(method: &str, action: Value) {
         let (operation, requests) = operate(method, json!({"request": action}));
         assert!(operation.is_err());
@@ -539,13 +530,13 @@ mod tests {
     }
 
     #[test]
-    fn automation_errors_keep_their_typed_detail() {
+    fn hook_errors_keep_their_typed_detail() {
         let (operation, requests) = operate(
-            AUTOMATION_CONTROL,
+            HOOK_CONTROL,
             json!({"request": {"action": "disarm", "name": NAME}}),
         );
         let SessionRequest::Hook { reply, .. } = control_request(&requests) else {
-            panic!("expected automation request")
+            panic!("expected hook request")
         };
         let error = HookError::Unavailable;
         let expected = json!(error);
@@ -626,7 +617,7 @@ mod tests {
             .unwrap()
             .client = None;
         for method in [
-            AUTOMATION_CONTROL,
+            HOOK_CONTROL,
             GOAL_CONTROL,
             AUTOPILOT_CONTROL,
             SESSION_REVERT,

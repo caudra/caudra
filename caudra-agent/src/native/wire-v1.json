@@ -96,7 +96,7 @@
     {"sequence": 1, "report": {"report": "reconcile", "body": {"notices": ["reverted files were reconciled"], "pending_revert": null, "unrecorded": []}}},
     {"sequence": 1, "report": {"report": "stop_latch", "body": {"failed": true}}},
     {"sequence": 1, "report": {"report": "resume_offer", "body": "resumed"}},
-    {"sequence": 1, "report": {"report": "run_started", "body": {"run_id": 4, "running_for": {"secs": 0, "nanos": 2996}, "automatic": true, "started_by": {"kind": "hook", "hook": "nightly", "fire_id": "fire-1"}, "closes_interruption": false, "task_event_ids": [], "automation_events": [], "mode": {"Plan": {"path": "/projects/main/plan.md"}}}}},
+    {"sequence": 1, "report": {"report": "run_started", "body": {"run_id": 4, "running_for": {"secs": 0, "nanos": 2996}, "automatic": true, "started_by": {"kind": "hook", "hook": "nightly", "fire_id": "fire-1"}, "closes_interruption": false, "task_event_ids": [], "hook_events": [], "mode": {"Plan": {"path": "/projects/main/plan.md"}}}}},
     {"sequence": 1, "report": {"report": "adopted", "body": {"mode": {"Plan": {"path": "/projects/main/plan.md"}}, "model": {"model": "claude-opus", "home": null}}}},
     {"sequence": 1, "report": {"report": "revert_pending", "body": true}}
   ],

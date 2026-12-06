@@ -2140,7 +2140,7 @@ pub struct InteractiveRun {
     pub closes_interruption: bool,
     pub task_event_ids: Vec<String>,
     /// The hook deliveries the run starts with.
-    pub automation_events: Vec<AutomationEventOrigin>,
+    pub hook_events: Vec<AutomationEventOrigin>,
     /// The mode the run executes in.
     pub mode: AgentMode,
 }
