@@ -53,15 +53,13 @@ pub mod sweep;
 mod types;
 
 pub use crate::media::StoredImage;
-#[cfg(test)]
-pub(crate) use database::APPS_DOWNGRADE;
-#[cfg(test)]
-pub(crate) use database::WORKFLOWS_DOWNGRADE;
 pub(crate) use database::{
     AFTER_SEPARATOR, MAX_DECOMPRESSED_PAYLOAD_BYTES, MAX_SQLITE_VALUE_BYTES, WriteTiming,
     compress_payload, decompress_payload, deserialize_json, from_i64, from_i64_usize, id_from_row,
     merge_tool_bucket, payload_decoder, to_i64,
 };
+#[cfg(test)]
+pub(crate) use database::{APPS_DOWNGRADE, USAGE_PLACE_DOWNGRADE, WORKFLOWS_DOWNGRADE};
 pub use database::{
     CheckpointResult, CheckpointStall, HistoryReadLimits, HistoryReadReport, HistoryRecord,
     HistorySessionReadReport, LedgerEntry, MAX_TITLE_BYTES, RuntimeDatabase, RuntimeRetry,

@@ -1126,19 +1126,16 @@ fn a_click_on_the_usage_reload_hint_reloads_as_ctrl_r_does() {
 }
 
 #[test]
-fn a_click_on_the_usage_scope_hint_loads_lifetime_spend() {
+fn a_click_on_the_usage_scope_hint_loads_the_scope_it_moves_to() {
     let mut app = app_without_splash();
     open_usage_modal(&mut app);
-    let _ = rendered(&mut app);
-
-    let hit = app.usage_modal.title_hit(USAGE_SCOPE_HINT);
-    click_at(&mut app, hit);
-
-    assert_eq!(
-        app.usage_modal.scope(),
-        UsageScope::Lifetime,
-        "{TITLE_HINT_IGNORED}"
-    );
+    for scope in [UsageScope::Project, UsageScope::Lifetime] {
+        let _ = rendered(&mut app);
+        let hit = app.usage_modal.title_hit(USAGE_SCOPE_HINT);
+        click_at(&mut app, hit);
+        assert_eq!(app.usage_modal.scope(), scope, "{TITLE_HINT_IGNORED}");
+    }
+    assert!(app.project_usage.is_some(), "{TITLE_HINT_IGNORED}");
     assert!(app.lifetime_usage.is_some(), "{TITLE_HINT_IGNORED}");
 }
 
@@ -1719,25 +1716,45 @@ fn a_session_holding_only_permission_grants_still_restores() {
     ));
 }
 
+fn ledger_turn(cwd: &str) -> TurnUsage {
+    TurnUsage {
+        provider: LEDGER_PROVIDER.into(),
+        credential: String::new(),
+        model: LEDGER_MODEL.into(),
+        cwd: cwd.into(),
+        purpose: LedgerPurpose::Chat,
+        input: 1,
+        output: 1,
+        cache_creation: 0,
+        cache_read: 0,
+        cost: Some(LEDGER_COST),
+        subscription: false,
+    }
+}
+
+#[test]
+fn the_project_view_reads_only_the_sessions_repository() {
+    let (tmp, dir, _writer, mut app) = tempdir_app();
+    let project = tmp.path().to_string_lossy().into_owned();
+    app.state.session_mut().cwd = project.clone();
+    let ledger = UsageLedger::open(&dir).unwrap();
+    for cwd in [project.as_str(), LEDGER_CWD] {
+        ledger.record(&ledger_turn(cwd)).unwrap();
+    }
+
+    app.execute_command(cmd("/usage"), 0);
+    app.handle_key(SCOPE_KEY.to_key_event());
+
+    let spend = app.project_usage.as_ref().expect("ledger should be read");
+    assert_eq!(spend.root, project);
+    assert_eq!(spend.usage.cost, LEDGER_COST);
+}
+
 #[test]
 fn the_lifetime_view_reads_spend_the_current_session_never_produced() {
     let (_tmp, dir, _writer, mut app) = tempdir_app();
     let ledger = UsageLedger::open(&dir).unwrap();
-    ledger
-        .record(&TurnUsage {
-            provider: LEDGER_PROVIDER.into(),
-            credential: String::new(),
-            model: LEDGER_MODEL.into(),
-            cwd: LEDGER_CWD.into(),
-            purpose: LedgerPurpose::Chat,
-            input: 1,
-            output: 1,
-            cache_creation: 0,
-            cache_read: 0,
-            cost: Some(LEDGER_COST),
-            subscription: false,
-        })
-        .unwrap();
+    ledger.record(&ledger_turn(LEDGER_CWD)).unwrap();
 
     app.execute_command(cmd("/usage"), 0);
     assert!(
@@ -1745,6 +1762,7 @@ fn the_lifetime_view_reads_spend_the_current_session_never_produced() {
         "{LIFETIME_IS_NOT_READ_UNTIL_ASKED_FOR}"
     );
 
+    app.handle_key(SCOPE_KEY.to_key_event());
     app.handle_key(SCOPE_KEY.to_key_event());
 
     let lifetime = app.lifetime_usage.as_ref().expect("ledger should be read");

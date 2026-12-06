@@ -39,7 +39,7 @@ const ModelsPage = lazy(() => import("#web/models/models-page").then((module) =>
 const McpServersPage = lazy(() => import("#web/mcp-servers/servers-page").then((module) => ({ default: module.McpServersPage })))
 const SettingsPage = lazy(() => import("#web/settings/settings-page").then((module) => ({ default: module.SettingsPage })))
 const CredentialPools = lazy(() => import("#web/credentials/pools").then((module) => ({ default: module.CredentialPools })))
-const SECTION_HELP: Record<NodeSection, HelpTopic> = { overview: "node", credentials: "node-credentials", models: "node-models", mcp: "node-mcp", settings: "node-settings" }
+const SECTION_HELP: Record<NodeSection, HelpTopic> = { overview: "node", usage: "node-usage", credentials: "node-credentials", models: "node-models", mcp: "node-mcp", settings: "node-settings" }
 
 /** Where `section` of a node's pages lives. */
 function sectionPath(section: NodeSection) {

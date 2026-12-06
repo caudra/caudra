@@ -103,6 +103,11 @@ test("parses a worktree page the node minted", () => {
   expect(pageReplySchema.safeParse({ ...PAGE_REPLY, url: onNode(PAGE_REPLY.url, LINKED).replace("/_/", "/second-instance/") }).success).toBe(true)
 })
 
+test.each(["caudra.config", "caudra.scratch.tree", "caudra.plans.tree"])("parses a page in the Caudra directory %s", (id) => {
+  const reply = { ...PAGE_REPLY, url: PAGE_REPLY.url.replace("/worktrees/tree/", `/worktrees/${id}/`) }
+  expect(pageReplySchema.parse(reply)).toEqual(reply)
+})
+
 test.each([
   ["an absolute address", { url: `https://example.test${PAGE_REPLY.url}` }],
   ["an address under the node's interfaces", { url: PAGE_REPLY.url.replace("/f/", "/api/n/") }],

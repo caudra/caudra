@@ -269,9 +269,9 @@ impl ToolLedger {
     pub fn buckets(
         &self,
         since: Option<i64>,
-        cwd: Option<&str>,
+        project: Option<&str>,
     ) -> Result<Vec<ToolBucket>, SessionError> {
-        self.database.tool_buckets(since, cwd)
+        self.database.tool_buckets(since, project)
     }
 
     pub fn prune_before(&self, bucket_start: i64) -> Result<usize, SessionError> {
@@ -283,9 +283,11 @@ impl ToolLedger {
         Ok(summarize(&self.buckets(None, None)?))
     }
 
-    /// Everything recorded against one exact working directory.
-    pub fn project(&self, cwd: &str) -> Result<ToolStats, SessionError> {
-        Ok(summarize(&self.buckets(None, Some(cwd))?))
+    /// Everything recorded in one project, named by its main checkout's root
+    /// as [`crate::usage_place::Place::project`] is: its worktrees and
+    /// subdirectories included.
+    pub fn project(&self, project: &str) -> Result<ToolStats, SessionError> {
+        Ok(summarize(&self.buckets(None, Some(project))?))
     }
 }
 
@@ -477,6 +479,7 @@ mod tests {
         bucket_floor, bucket_for, bucket_of, summarize,
     };
     use crate::StateDir;
+    use crate::checkout::fixture::{canonical_tempdir, linked_pair};
     use crate::sessions::{StoredToolUsage, ToolBucket};
 
     const HOUR: u64 = 60 * 60;
@@ -670,6 +673,24 @@ mod tests {
 
         assert_eq!(ledger.project(PROJECT).unwrap().calls, 1);
         assert_eq!(ledger.lifetime().unwrap().calls, 2);
+    }
+
+    #[test]
+    fn a_project_counts_the_calls_made_in_its_worktrees() {
+        let (_temp, dir) = dir();
+        let (_checkouts, base) = canonical_tempdir();
+        let (main, linked) = linked_pair(&base);
+        let ledger = ToolLedger::open(&dir).unwrap();
+        for cwd in [&main, &linked] {
+            ledger
+                .record_at(
+                    &call(READ, &cwd.to_string_lossy(), ToolOutcome::Ok, 10, 100),
+                    0,
+                )
+                .unwrap();
+        }
+
+        assert_eq!(ledger.project(&main.to_string_lossy()).unwrap().calls, 2);
     }
 
     #[test]

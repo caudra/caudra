@@ -1,5 +1,5 @@
-//! The automation tables schema 21 created and schema 70 replaced with the hook tables. Their SQL
-//! stays for the migrations that built them and for tests that downgrade past schema 70.
+//! The automation tables schema 21 created and schema 71 replaced with the hook tables. Their SQL
+//! stays for the migrations that built them and for tests that downgrade past schema 71.
 
 #[cfg(test)]
 use std::path::PathBuf;

@@ -18,12 +18,14 @@ use rusqlite::{OptionalExtension, params};
 use serde::Serialize;
 
 use crate::sessions::{SessionDatabase, SessionError, cache_hit_rate, from_i64, to_i64};
+use crate::usage_place;
 use crate::{StateClass, StateDir};
 
 /// Within-lifetime pairs a model needs before its hit rate weights a shadow
 /// estimate. Fewer leave the estimate uncalibrated rather than guessed.
 pub const MIN_BASELINE_PAIRS: u64 = 20;
 const STARTED_AT_FIELD: &str = "cache_warm_episodes.started_at";
+const MILLIS_PER_SECOND: i64 = 1000;
 const ENDED_AT_FIELD: &str = "cache_warm_episodes.ended_at";
 const GAP_FIELD: &str = "cache_warm_episodes.gap_ms";
 const COUNT_FIELD: &str = "cache_warm_episodes.count";
@@ -240,7 +242,7 @@ pub struct HitSamples {
 }
 
 /// One kind and mode's totals.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct WarmingTotals {
     pub episodes: u64,
     pub warms: u64,
@@ -283,13 +285,14 @@ impl CacheWarmLedger {
     }
 
     pub fn record_episode(&self, episode: &CacheWarmEpisode) -> Result<(), SessionError> {
+        let place = usage_place::place(&episode.cwd);
         self.database.connection().execute(
             "INSERT INTO cache_warm_episodes (session_id, agent, kind, mode, provider, credential, \
              model, cwd, started_at, ended_at, gap_ms, boundary, prompt_tokens, warms, \
              input_tokens, cache_read, cache_creation, warm_cost, subscription, outcome, \
-             next_cache_read, saved_tokens, saved_cost, stop_reason) \
+             next_cache_read, saved_tokens, saved_cost, stop_reason, project, worktree) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, \
-             ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)",
+             ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26)",
             params![
                 episode.session_id,
                 episode.agent,
@@ -318,6 +321,8 @@ impl CacheWarmLedger {
                 episode.saved_tokens,
                 episode.saved_cost,
                 episode.stop_reason,
+                place.project,
+                place.worktree,
             ],
         )?;
         Ok(())
@@ -350,8 +355,29 @@ impl CacheWarmLedger {
         model: &str,
         boundary: Boundary,
     ) -> Result<Option<f64>, SessionError> {
+        self.database.warming_hit_rate(provider, model, boundary)
+    }
+
+    pub fn summary(&self, session_id: Option<&str>) -> Result<WarmingSummary, SessionError> {
+        self.database
+            .warming_summary(session_id, None, None, None, None)
+    }
+
+    /// Warming in every worktree of the repository whose main checkout is `project`.
+    pub fn project_summary(&self, project: &str) -> Result<WarmingSummary, SessionError> {
+        self.database
+            .warming_summary(None, None, None, Some(project), None)
+    }
+}
+
+impl SessionDatabase {
+    fn warming_hit_rate(
+        &self,
+        provider: &str,
+        model: &str,
+        boundary: Boundary,
+    ) -> Result<Option<f64>, SessionError> {
         let row: Option<(i64, i64)> = self
-            .database
             .connection()
             .query_row(
                 "SELECT pairs, hits FROM cache_hit_baseline \
@@ -368,15 +394,31 @@ impl CacheWarmLedger {
         Ok((pairs >= MIN_BASELINE_PAIRS).then(|| hits as f64 / pairs as f64))
     }
 
-    /// Totals per kind and mode, for one session or for every episode.
-    pub fn summary(&self, session_id: Option<&str>) -> Result<WarmingSummary, SessionError> {
-        let mut statement = self.database.connection().prepare(
+    /// Bounds are epoch seconds; episodes are stored in milliseconds.
+    pub(crate) fn warming_summary(
+        &self,
+        session_id: Option<&str>,
+        from: Option<i64>,
+        to: Option<i64>,
+        project: Option<&str>,
+        worktree: Option<&str>,
+    ) -> Result<WarmingSummary, SessionError> {
+        if from.is_some_and(|seconds| seconds > i64::MAX / MILLIS_PER_SECOND) {
+            return Ok(WarmingSummary::new());
+        }
+        let lower = from.map(|seconds| seconds.saturating_mul(MILLIS_PER_SECOND));
+        let upper = to
+            .filter(|seconds| *seconds <= i64::MAX / MILLIS_PER_SECOND)
+            .map(|seconds| seconds.saturating_mul(MILLIS_PER_SECOND));
+        let mut statement = self.connection().prepare(
             "SELECT kind, mode, outcome, provider, model, boundary, count(*), sum(warms), \
              sum(warm_cost), sum(saved_cost) FROM cache_warm_episodes \
-             WHERE ?1 IS NULL OR session_id = ?1 \
+             WHERE (?1 IS NULL OR session_id = ?1) AND (?2 IS NULL OR started_at >= ?2) \
+             AND (?3 IS NULL OR started_at < ?3) AND (?4 IS NULL OR project = ?4) \
+             AND (?5 IS NULL OR worktree = ?5) \
              GROUP BY kind, mode, outcome, provider, model, boundary",
         )?;
-        let mut rows = statement.query(params![session_id])?;
+        let mut rows = statement.query(params![session_id, lower, upper, project, worktree])?;
         let mut summary = WarmingSummary::new();
         while let Some(row) = rows.next()? {
             let (Some(kind), Some(outcome)) = (
@@ -403,7 +445,7 @@ impl CacheWarmLedger {
             match (kind, boundary) {
                 (EpisodeKind::Real, _) => totals.saved_cost += saved,
                 (EpisodeKind::Shadow, Some(boundary)) if outcome == EpisodeOutcome::Saved => {
-                    match self.hit_rate(&provider, &model, boundary)? {
+                    match self.warming_hit_rate(&provider, &model, boundary)? {
                         Some(rate) => totals.saved_cost += saved * rate,
                         None => totals.uncalibrated_cost += saved,
                     }
@@ -417,10 +459,18 @@ impl CacheWarmLedger {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use tempfile::TempDir;
     use test_case::test_case;
 
-    use super::*;
+    use super::{
+        Boundary, CacheWarmEpisode, CacheWarmLedger, EpisodeKind, EpisodeOutcome, HitSamples,
+        MIN_BASELINE_PAIRS, WarmingSummary, WarmingTotals,
+    };
+    use crate::StateDir;
+    use crate::checkout::fixture::{canonical_tempdir, linked_pair};
+    use crate::sessions::{SessionDatabase, SessionError};
 
     const SESSION: &str = "session-a";
     const OTHER_SESSION: &str = "session-b";
@@ -429,6 +479,8 @@ mod tests {
     const RUNNING: &str = "running";
     const AGENT: &str = "main";
     const CWD: &str = "/project";
+    const MOVED_CWD: &str = "/moved-project";
+    const WARMING_MOVES: &str = "moving a directory's usage must take its warming along";
     const WARM_COST: f64 = 0.03;
     const SAVED_COST: f64 = 0.72;
     const WITHIN_RUN_PAIRS: u64 = 40;
@@ -440,6 +492,74 @@ mod tests {
         "a shadow saving without enough baseline pairs stays out of the estimate";
     const SESSION_FILTER: &str = "a session summary counts only that session's episodes";
     const BASELINE_ACCUMULATES: &str = "samples add to the baseline instead of replacing it";
+
+    #[test_case(Some(CWD), None, 2 ; "only_this_project")]
+    #[test_case(None, Some(CWD), 2 ; "only_this_worktree")]
+    #[test_case(None, None, 3 ; "every_project")]
+    fn summary_in_filters_started_milliseconds_and_place(
+        project: Option<&str>,
+        worktree: Option<&str>,
+        expected: u64,
+    ) -> Result<(), SessionError> {
+        let (_temp, ledger) = ledger();
+        let mut ep = episode(SESSION, EpisodeKind::Real, EpisodeOutcome::Saved);
+        for (start, project) in [
+            (999, CWD),
+            (1000, CWD),
+            (1999, CWD),
+            (2000, CWD),
+            (1500, OTHER_SESSION),
+        ] {
+            ep.started_at = start;
+            ep.cwd = project.into();
+            ledger.record_episode(&ep)?;
+        }
+        assert_eq!(
+            totals(
+                &ledger
+                    .database
+                    .warming_summary(None, Some(1), Some(2), project, worktree)?,
+                EpisodeKind::Real
+            )
+            .episodes,
+            expected
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_project_summary_counts_the_episodes_of_its_worktrees() -> Result<(), SessionError> {
+        let (_temp, ledger) = ledger();
+        let (_checkouts, base) = canonical_tempdir();
+        let (main, linked) = linked_pair(&base);
+        let mut ep = episode(SESSION, EpisodeKind::Real, EpisodeOutcome::Saved);
+        for cwd in [main.as_path(), linked.as_path(), Path::new(CWD)] {
+            ep.cwd = cwd.to_string_lossy().into_owned();
+            ledger.record_episode(&ep)?;
+        }
+
+        let summary = ledger.project_summary(&main.to_string_lossy())?;
+        assert_eq!(totals(&summary, EpisodeKind::Real).episodes, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn moving_a_directorys_usage_takes_its_warming_along() -> Result<(), SessionError> {
+        let (temp, ledger) = ledger();
+        ledger.record_episode(&episode(SESSION, EpisodeKind::Real, EpisodeOutcome::Saved))?;
+
+        SessionDatabase::open(&StateDir::from_path(temp.path().to_path_buf()))?
+            .relocate_project_usage(CWD, MOVED_CWD)?;
+
+        let moved = ledger.project_summary(MOVED_CWD)?;
+        assert_eq!(
+            totals(&moved, EpisodeKind::Real).episodes,
+            1,
+            "{WARMING_MOVES}"
+        );
+        assert!(ledger.project_summary(CWD)?.is_empty(), "{WARMING_MOVES}");
+        Ok(())
+    }
 
     fn ledger() -> (TempDir, CacheWarmLedger) {
         let temp = TempDir::new().unwrap();

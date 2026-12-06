@@ -195,7 +195,7 @@ CREATE TABLE hook_actions (
 CREATE INDEX hook_actions_queued ON hook_actions(fire_id, seq) WHERE status = 'queued';
 "#;
 
-/// Schema 70: automations became hooks. Nothing armed is carried over: the automation tables go,
+/// Schema 71: automations became hooks. Nothing armed is carried over: the automation tables go,
 /// children first, with the script runs their firings left, the script runs table takes the
 /// `hook` surface, and the hook tables take their place.
 pub(crate) const AUTOMATIONS_TO_HOOKS: &str = concat!(
@@ -208,7 +208,7 @@ DROP TABLE automation_firings;
 DROP TABLE automation_sources;
 DROP TABLE automation_bindings;
 ",
-    crate::script_runs::rebuild_surfaces!(current, "v69")
+    crate::script_runs::rebuild_surfaces!(current, "v70")
 );
 
 /// Per-session hook row bytes, as a scalar over the `sessions` alias.

@@ -4,6 +4,8 @@
   "preview": "serve#media-and-html-previews-experimental",
   "tasks": "serve#background-work-experimental",
   "nodes": "serve#nodes-in-the-web-ui",
+  "usage": "serve#usage",
+  "node-usage": "serve#usage",
   "devices": "serve#devices",
   "notifications": "serve#browser-notifications-experimental",
   "webhooks": "messaging#webhooks-and-machine-senders",

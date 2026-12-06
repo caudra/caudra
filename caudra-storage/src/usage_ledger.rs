@@ -12,19 +12,312 @@
 //! most the last turn's accounting.
 
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ops::AddAssign;
 
-use jiff::Timestamp;
 use jiff::tz::TimeZone;
-use serde::Serialize;
+use jiff::{Span, Timestamp, Zoned};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
 
+use crate::cache_warming::WarmingSummary;
+use crate::id::SessionId;
 use crate::sessions::{
     LedgerEntry, SessionDatabase, SessionError, StoredTokenUsage, UsageBucket, cache_hit_rate,
 };
+use crate::usage_place::Place;
 use crate::{StateClass, StateDir, now_epoch};
 
 pub const BUCKET_SECONDS: u64 = 60 * 60;
 const MONTH_FORMAT: &str = "%Y-%m";
+const MAX_KEYS: usize = 50;
+pub const MAX_SERIES_POINTS: i64 = 1_000;
+
+#[derive(Debug, Default, Clone)]
+pub struct UsageFilters {
+    pub provider: Option<String>,
+    pub credential: Option<(String, String)>,
+    pub model: Option<(String, String)>,
+    /// A project root, as [`crate::usage_place::Place`] names it.
+    pub project: Option<String>,
+    /// A worktree root, as [`crate::usage_place::Place`] names it.
+    pub worktree: Option<String>,
+    pub purpose: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct UsageQuery {
+    pub from: Option<i64>,
+    pub to: i64,
+    pub filters: UsageFilters,
+}
+
+#[derive(Debug, Error)]
+pub enum UsageReportError {
+    #[error(
+        "This range covers more than {MAX_SERIES_POINTS} intervals; shorten the range or choose a larger step"
+    )]
+    TooManyPoints,
+    #[error("Invalid report range: {0}")]
+    InvalidRange(#[from] jiff::Error),
+    #[error(transparent)]
+    Storage(#[from] SessionError),
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Step {
+    Hour,
+    #[default]
+    Day,
+    Week,
+    Month,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Split {
+    Provider,
+    Credential,
+    #[default]
+    Model,
+    Project,
+    Worktree,
+    Purpose,
+    TokenType,
+}
+
+impl Split {
+    fn label(&self, bucket: &UsageBucket) -> Option<String> {
+        Some(match self {
+            Self::Provider => bucket.provider.clone(),
+            Self::Credential if !bucket.credential.is_empty() => {
+                format!("{}/{}", bucket.provider, bucket.credential)
+            }
+            Self::Model => format!("{}/{}", bucket.provider, bucket.model),
+            Self::Project => bucket.project.clone(),
+            Self::Worktree => bucket.worktree.clone(),
+            Self::Purpose => bucket.purpose.clone(),
+            Self::TokenType | Self::Credential => return None,
+        })
+    }
+}
+
+impl Step {
+    fn start(&self, second: i64, tz: &TimeZone) -> Result<Zoned, jiff::Error> {
+        let local = Timestamp::from_second(second)?.to_zoned(tz.clone());
+        let date = local.date();
+        match self {
+            Self::Hour => local.with().minute(0).second(0).build(),
+            Self::Day => local.start_of_day(),
+            Self::Week => date
+                .checked_sub(Span::new().days(date.weekday().to_monday_zero_offset()))?
+                .to_zoned(tz.clone())?
+                .start_of_day(),
+            Self::Month => date.first_of_month().to_zoned(tz.clone())?.start_of_day(),
+        }
+    }
+
+    fn validate_range(
+        &self,
+        from: Option<i64>,
+        to: i64,
+        tz: &TimeZone,
+    ) -> Result<(), UsageReportError> {
+        let Some(from) = from.filter(|start| *start < to) else {
+            return Ok(());
+        };
+        let first = self.start(from, tz)?;
+        let last = self.start(to - 1, tz)?;
+        let steps = match self {
+            Self::Hour => first
+                .timestamp()
+                .duration_until(last.timestamp())
+                .as_hours(),
+            Self::Day => first.date().duration_until(last.date()).as_hours() / 24,
+            Self::Week => first.date().duration_until(last.date()).as_hours() / (7 * 24),
+            Self::Month => {
+                i64::from(last.year() - first.year()) * 12 + i64::from(last.month() - first.month())
+            }
+        };
+        if steps >= MAX_SERIES_POINTS {
+            return Err(UsageReportError::TooManyPoints);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct UsageTotals {
+    pub input: u64,
+    pub output: u64,
+    pub cache_creation: u64,
+    pub cache_read: u64,
+    pub cost: f64,
+    pub subscription_cost: f64,
+    pub ephemeral_cost: f64,
+    pub priced_turns: u64,
+    pub unpriced_turns: u64,
+}
+
+impl UsageTotals {
+    fn of(buckets: &[UsageBucket]) -> Self {
+        let mut totals = Self::default();
+        for bucket in buckets {
+            totals.input += bucket.input;
+            totals.output += bucket.output;
+            totals.cache_creation += bucket.cache_creation;
+            totals.cache_read += bucket.cache_read;
+            bucket.add_cost(&mut totals.cost, &mut totals.subscription_cost);
+            if bucket.ephemeral {
+                totals.ephemeral_cost += bucket.cost;
+            }
+            totals.priced_turns += bucket.priced_turns;
+            totals.unpriced_turns += bucket.unpriced_turns;
+        }
+        totals
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct Breakdown {
+    pub rows: Vec<UsageSlice>,
+    pub other: Option<UsageSlice>,
+}
+
+impl Breakdown {
+    fn capped(mut rows: Vec<UsageSlice>) -> Self {
+        let other = (rows.len() > MAX_KEYS).then(|| {
+            let mut other = UsageSlice::default();
+            for row in rows.drain(MAX_KEYS..) {
+                other += &row;
+            }
+            other
+        });
+        Self { rows, other }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct Breakdowns {
+    pub provider: Breakdown,
+    pub credential: Breakdown,
+    pub model: Breakdown,
+    pub project: Breakdown,
+    /// Each row names its project too.
+    pub worktree: Breakdown,
+    pub purpose: Breakdown,
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct Part {
+    pub cost: f64,
+    pub subscription_cost: f64,
+    pub tokens: u64,
+    pub turns: u64,
+}
+
+impl Breakdowns {
+    fn kept_keys(&self, split: &Split) -> BTreeSet<&str> {
+        let rows = match split {
+            Split::Provider => &self.provider.rows,
+            Split::Credential => &self.credential.rows,
+            Split::Model => &self.model.rows,
+            Split::Project => &self.project.rows,
+            Split::Worktree => &self.worktree.rows,
+            Split::Purpose => &self.purpose.rows,
+            Split::TokenType => return BTreeSet::new(),
+        };
+        rows.iter().map(|row| row.label.as_str()).collect()
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct SeriesPoint {
+    pub start: i64,
+    pub parts: BTreeMap<String, Part>,
+    pub other: Option<Part>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Series {
+    pub step: Step,
+    pub split: Split,
+    pub points: Vec<SeriesPoint>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct UsageReport {
+    pub since: Option<i64>,
+    pub totals: UsageTotals,
+    pub previous: Option<UsageTotals>,
+    pub breakdowns: Breakdowns,
+    pub series: Series,
+    /// Every project and worktree with usage in the range under the other
+    /// filters, so a picker lists a chosen one's siblings and the ones a
+    /// capped breakdown leaves out.
+    pub places: Vec<Place>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SessionIdentity {
+    pub id: SessionId,
+    pub title: String,
+    pub cwd: String,
+    /// Where the ledger placed `cwd`, else where it resolves now, see
+    /// [`crate::usage_place::Place`].
+    pub project: String,
+    pub worktree: String,
+    pub model: String,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, PartialEq, Serialize)]
+pub struct SessionAmounts {
+    pub input: u64,
+    pub output: u64,
+    pub cache_creation: u64,
+    pub cache_read: u64,
+    pub cost: Option<f64>,
+    pub subscription_cost: Option<f64>,
+}
+
+impl From<StoredTokenUsage> for SessionAmounts {
+    fn from(usage: StoredTokenUsage) -> Self {
+        Self {
+            input: usage.input,
+            output: usage.output,
+            cache_creation: usage.cache_creation,
+            cache_read: usage.cache_read,
+            cost: usage.cost,
+            subscription_cost: usage.subscription_cost,
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct SessionRow {
+    #[serde(flatten)]
+    pub session: SessionIdentity,
+    #[serde(flatten)]
+    pub totals: SessionAmounts,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SessionSlice {
+    pub label: String,
+    #[serde(flatten)]
+    pub amounts: SessionAmounts,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SessionUsage {
+    #[serde(flatten)]
+    pub session: SessionIdentity,
+    pub totals: SessionAmounts,
+    pub by_model: Vec<SessionSlice>,
+    pub by_purpose: Vec<SessionSlice>,
+}
 
 /// Why a model was called. Chat is the conversation itself; the rest is what
 /// Caudra spends on the user's behalf without being asked, which is exactly the
@@ -193,18 +486,119 @@ impl UsageLedger {
     pub fn lifetime(&self) -> Result<LifetimeUsage, SessionError> {
         Ok(summarize(&self.buckets(None)?))
     }
+
+    /// [`Self::lifetime`] of one project, whose `by_project` holds that
+    /// project alone, with its worktrees.
+    pub fn project_lifetime(&self, project: &str) -> Result<LifetimeUsage, SessionError> {
+        let query = UsageQuery {
+            from: None,
+            to: i64::MAX,
+            filters: UsageFilters {
+                project: Some(project.to_owned()),
+                ..UsageFilters::default()
+            },
+        };
+        Ok(summarize(&self.database.usage_buckets_in(&query)?))
+    }
 }
 
-/// One line of a lifetime breakdown: a provider, a model, a project, a purpose,
-/// or a month.
-#[derive(Debug, Default, Clone, PartialEq)]
+impl UsageReport {
+    pub fn read(
+        database: Option<&SessionDatabase>,
+        query: &UsageQuery,
+        tz: &TimeZone,
+        step: Step,
+        split: Split,
+    ) -> Result<(Self, WarmingSummary), UsageReportError> {
+        let (since, previous, buckets, warming, places) = if let Some(database) = database {
+            let snapshot = database
+                .connection()
+                .unchecked_transaction()
+                .map_err(SessionError::from)?;
+            let since = database.usage_since(&query.filters)?;
+            step.validate_range(query.from.or(since), query.to, tz)?;
+            let previous = query
+                .from
+                .map(|from| {
+                    let lower = i128::from(from) * 2 - i128::from(query.to);
+                    database
+                        .usage_buckets_in(&UsageQuery {
+                            from: Some(i64::try_from(lower).unwrap_or(i64::MIN)),
+                            to: from,
+                            filters: query.filters.clone(),
+                        })
+                        .map(|buckets| UsageTotals::of(&buckets))
+                })
+                .transpose()?;
+            let buckets = database.usage_buckets_in(query)?;
+            let places = database.usage_places_in(&UsageQuery {
+                from: query.from,
+                to: query.to,
+                filters: UsageFilters {
+                    project: None,
+                    worktree: None,
+                    ..query.filters.clone()
+                },
+            })?;
+            let warming = database.warming_summary(
+                None,
+                query.from,
+                Some(query.to),
+                query.filters.project.as_deref(),
+                query.filters.worktree.as_deref(),
+            )?;
+            snapshot.commit().map_err(SessionError::from)?;
+            (since, previous, buckets, warming, places)
+        } else {
+            step.validate_range(query.from, query.to, tz)?;
+            (
+                None,
+                query.from.map(|_| UsageTotals::default()),
+                Vec::new(),
+                WarmingSummary::new(),
+                Vec::new(),
+            )
+        };
+        let capped = |dim| Breakdown::capped(dimension(&buckets, dim));
+        let breakdowns = Breakdowns {
+            provider: capped(Split::Provider),
+            credential: capped(Split::Credential),
+            model: capped(Split::Model),
+            project: capped(Split::Project),
+            worktree: capped(Split::Worktree),
+            purpose: capped(Split::Purpose),
+        };
+        let kept = breakdowns.kept_keys(&split);
+        let series = series(&buckets, tz, step, split, kept)?;
+        Ok((
+            Self {
+                since,
+                totals: UsageTotals::of(&buckets),
+                previous,
+                breakdowns,
+                series,
+                places,
+            },
+            warming,
+        ))
+    }
+}
+
+/// One line of a lifetime breakdown: a provider, a model, a project, a
+/// worktree, a purpose, or a month.
+#[derive(Debug, Default, Clone, PartialEq, Serialize)]
 pub struct UsageSlice {
     pub label: String,
+    /// The project a worktree row belongs to; `None` on every other row.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
     pub cost: f64,
     pub subscription_cost: f64,
     pub input: u64,
+    pub output: u64,
     pub cache_creation: u64,
     pub cache_read: u64,
+    #[serde(skip)]
     pub tokens: u64,
     pub turns: u64,
 }
@@ -254,9 +648,19 @@ pub struct LifetimeUsage {
     /// `provider/credential`, for the turns that know which credential answered.
     pub by_credential: Vec<UsageSlice>,
     pub by_model: Vec<UsageSlice>,
-    pub by_project: Vec<UsageSlice>,
+    pub by_project: Vec<ProjectUsage>,
     pub by_purpose: Vec<UsageSlice>,
     pub by_month: Vec<UsageSlice>,
+}
+
+/// One project's spend, and how its checkouts split it.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct ProjectUsage {
+    /// Labelled with the project root.
+    pub usage: UsageSlice,
+    /// Labelled with each worktree root, dearest first. The main checkout's
+    /// row has the project root as its label.
+    pub worktrees: Vec<UsageSlice>,
 }
 
 impl LifetimeUsage {
@@ -285,74 +689,164 @@ impl LifetimeUsage {
 }
 
 fn summarize(buckets: &[UsageBucket]) -> LifetimeUsage {
-    let mut summary = LifetimeUsage::default();
-    let mut by_provider: BTreeMap<String, UsageSlice> = BTreeMap::new();
-    let mut by_credential: BTreeMap<String, UsageSlice> = BTreeMap::new();
-    let mut by_model: BTreeMap<String, UsageSlice> = BTreeMap::new();
-    let mut by_project: BTreeMap<String, UsageSlice> = BTreeMap::new();
-    let mut by_purpose: BTreeMap<String, UsageSlice> = BTreeMap::new();
     let mut by_month: BTreeMap<String, UsageSlice> = BTreeMap::new();
     for bucket in buckets {
-        summary.input += bucket.input;
-        summary.output += bucket.output;
-        summary.cache_creation += bucket.cache_creation;
-        summary.cache_read += bucket.cache_read;
-        if bucket.subscription {
-            summary.subscription_cost += bucket.cost;
-        } else {
-            summary.cost += bucket.cost;
-        }
-        summary.priced_turns += bucket.priced_turns;
-        summary.unpriced_turns += bucket.unpriced_turns;
-        if bucket.ephemeral {
-            summary.ephemeral_cost += bucket.cost;
-        }
-        summary.since = Some(
-            summary
-                .since
-                .map_or(bucket.bucket_start, |since| since.min(bucket.bucket_start)),
-        );
-        add_slice(&mut by_provider, bucket.provider.clone(), bucket);
-        if !bucket.credential.is_empty() {
-            add_slice(
-                &mut by_credential,
-                format!("{}/{}", bucket.provider, bucket.credential),
-                bucket,
-            );
-        }
-        add_slice(
-            &mut by_model,
-            format!("{}/{}", bucket.provider, bucket.model),
-            bucket,
-        );
-        add_slice(&mut by_project, bucket.cwd.clone(), bucket);
-        add_slice(&mut by_purpose, bucket.purpose.clone(), bucket);
         add_slice(&mut by_month, month_label(bucket.bucket_start), bucket);
     }
-    summary.by_provider = ranked(by_provider);
-    summary.by_credential = ranked(by_credential);
-    summary.by_model = ranked(by_model);
-    summary.by_project = ranked(by_project);
-    summary.by_purpose = ranked(by_purpose);
-    summary.by_month = by_month.into_values().rev().collect();
-    summary
+    let totals = UsageTotals::of(buckets);
+    LifetimeUsage {
+        input: totals.input,
+        output: totals.output,
+        cache_creation: totals.cache_creation,
+        cache_read: totals.cache_read,
+        cost: totals.cost,
+        subscription_cost: totals.subscription_cost,
+        ephemeral_cost: totals.ephemeral_cost,
+        priced_turns: totals.priced_turns,
+        unpriced_turns: totals.unpriced_turns,
+        since: buckets.iter().map(|bucket| bucket.bucket_start).min(),
+        by_provider: dimension(buckets, Split::Provider),
+        by_credential: dimension(buckets, Split::Credential),
+        by_model: dimension(buckets, Split::Model),
+        by_project: projects(buckets),
+        by_purpose: dimension(buckets, Split::Purpose),
+        by_month: by_month.into_values().rev().collect(),
+    }
+}
+
+/// Worktrees are split within each project's own buckets, so a path two
+/// repositories used in turn counts under each for its own share.
+fn projects(buckets: &[UsageBucket]) -> Vec<ProjectUsage> {
+    let mut by_project: BTreeMap<&str, Vec<&UsageBucket>> = BTreeMap::new();
+    for bucket in buckets {
+        by_project.entry(&bucket.project).or_default().push(bucket);
+    }
+    dimension(buckets, Split::Project)
+        .into_iter()
+        .map(|usage| ProjectUsage {
+            worktrees: by_project
+                .get(usage.label.as_str())
+                .map(|buckets| dimension(buckets.iter().copied(), Split::Worktree))
+                .unwrap_or_default(),
+            usage,
+        })
+        .collect()
+}
+
+fn dimension<'a>(
+    buckets: impl IntoIterator<Item = &'a UsageBucket>,
+    split: Split,
+) -> Vec<UsageSlice> {
+    let mut rows = BTreeMap::new();
+    for bucket in buckets {
+        if let Some(key) = split.label(bucket) {
+            *rows.entry(key).or_insert_with_key(|label| UsageSlice {
+                label: label.clone(),
+                project: matches!(split, Split::Worktree).then(|| bucket.project.clone()),
+                ..UsageSlice::default()
+            }) += bucket;
+        }
+    }
+    ranked(rows)
+}
+
+fn series(
+    buckets: &[UsageBucket],
+    tz: &TimeZone,
+    step: Step,
+    split: Split,
+    kept: BTreeSet<&str>,
+) -> Result<Series, SessionError> {
+    let mut points = BTreeMap::new();
+    for bucket in buckets {
+        let start = step.start(bucket.bucket_start, tz).map_err(|error| {
+            SessionError::CorruptDatabaseValue {
+                field: "usage_ledger.bucket_start",
+                reason: error.to_string(),
+            }
+        })?;
+        let start = start.timestamp().as_second();
+        let point = points.entry(start).or_insert_with(|| SeriesPoint {
+            start,
+            parts: BTreeMap::new(),
+            other: None,
+        });
+        if matches!(split, Split::TokenType) {
+            for (key, tokens) in [
+                ("input", bucket.input),
+                ("output", bucket.output),
+                ("cache_creation", bucket.cache_creation),
+                ("cache_read", bucket.cache_read),
+            ] {
+                point.parts.entry(key.to_owned()).or_default().tokens += tokens;
+            }
+        } else {
+            let part = match split.label(bucket) {
+                Some(key) if kept.contains(key.as_str()) => point.parts.entry(key).or_default(),
+                None => point.parts.entry(String::new()).or_default(),
+                Some(_) => point.other.get_or_insert_default(),
+            };
+            *part += bucket;
+        }
+    }
+    Ok(Series {
+        step,
+        split,
+        points: points.into_values().collect(),
+    })
 }
 
 fn add_slice(slices: &mut BTreeMap<String, UsageSlice>, label: String, bucket: &UsageBucket) {
-    let slice = slices.entry(label.clone()).or_insert(UsageSlice {
+    *slices.entry(label.clone()).or_insert_with(|| UsageSlice {
         label,
         ..UsageSlice::default()
-    });
-    if bucket.subscription {
-        slice.subscription_cost += bucket.cost;
-    } else {
-        slice.cost += bucket.cost;
+    }) += bucket;
+}
+
+impl UsageBucket {
+    fn add_cost(&self, billed: &mut f64, covered: &mut f64) {
+        *(if self.subscription { covered } else { billed }) += self.cost;
     }
-    slice.input += bucket.input;
-    slice.cache_creation += bucket.cache_creation;
-    slice.cache_read += bucket.cache_read;
-    slice.tokens += bucket.input + bucket.output + bucket.cache_creation + bucket.cache_read;
-    slice.turns += bucket.priced_turns + bucket.unpriced_turns;
+
+    fn tokens(&self) -> u64 {
+        self.input + self.output + self.cache_creation + self.cache_read
+    }
+    fn turns(&self) -> u64 {
+        self.priced_turns + self.unpriced_turns
+    }
+}
+
+impl AddAssign<&UsageBucket> for UsageSlice {
+    fn add_assign(&mut self, bucket: &UsageBucket) {
+        bucket.add_cost(&mut self.cost, &mut self.subscription_cost);
+        self.input += bucket.input;
+        self.output += bucket.output;
+        self.cache_creation += bucket.cache_creation;
+        self.cache_read += bucket.cache_read;
+        self.tokens += bucket.tokens();
+        self.turns += bucket.turns();
+    }
+}
+
+impl AddAssign<&UsageBucket> for Part {
+    fn add_assign(&mut self, bucket: &UsageBucket) {
+        bucket.add_cost(&mut self.cost, &mut self.subscription_cost);
+        self.tokens += bucket.tokens();
+        self.turns += bucket.turns();
+    }
+}
+
+impl AddAssign<&UsageSlice> for UsageSlice {
+    fn add_assign(&mut self, row: &UsageSlice) {
+        self.cost += row.cost;
+        self.subscription_cost += row.subscription_cost;
+        self.input += row.input;
+        self.output += row.output;
+        self.cache_creation += row.cache_creation;
+        self.cache_read += row.cache_read;
+        self.tokens += row.tokens;
+        self.turns += row.turns;
+    }
 }
 
 /// Dearest first: a spend breakdown is read to find where the money went. Both
@@ -360,12 +854,13 @@ fn add_slice(slices: &mut BTreeMap<String, UsageSlice>, label: String, bucket: &
 /// alphabetical order with every row tied at zero.
 fn ranked(slices: BTreeMap<String, UsageSlice>) -> Vec<UsageSlice> {
     let mut slices: Vec<UsageSlice> = slices.into_values().collect();
-    slices.sort_by(|a, b| {
-        b.priced()
-            .partial_cmp(&a.priced())
+    slices.sort_by(|left, right| {
+        right
+            .priced()
+            .partial_cmp(&left.priced())
             .unwrap_or(Ordering::Equal)
-            .then_with(|| b.tokens.cmp(&a.tokens))
-            .then_with(|| a.label.cmp(&b.label))
+            .then_with(|| right.tokens.cmp(&left.tokens))
+            .then_with(|| left.label.cmp(&right.label))
     });
     slices
 }
@@ -384,9 +879,19 @@ fn month_label(bucket_start: i64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::sessions::{ProjectUsageRelocation, Session};
+    use super::{
+        BUCKET_SECONDS, LedgerPurpose, MAX_KEYS, SessionAmounts, Split, Step, TurnUsage,
+        UsageFilters, UsageLedger, UsageQuery, UsageReport, UsageReportError, bucket_for,
+    };
+    use crate::StateDir;
+    use crate::checkout::fixture::{canonical_tempdir, linked_pair};
+    use crate::sessions::{ProjectUsageRelocation, Session, SessionDatabase, StoredTokenUsage};
+    use jiff::{Timestamp, tz::TimeZone};
+    use rusqlite::params;
     use serde_json::Value;
+    use std::error::Error;
+    use std::fs;
+    use std::path::{Path, PathBuf};
     use tempfile::TempDir;
     use test_case::test_case;
 
@@ -411,6 +916,322 @@ mod tests {
     const PERSONAL_CREDENTIAL: &str = "personal";
     const WORK_CREDENTIAL: &str = "work";
     const CREDENTIAL_SEPARATES: &str = "two credentials of one provider must keep separate rows";
+    const REPORT_COST: f64 = 0.25;
+    const BERLIN: &str = "Europe/Berlin";
+    const SLASH_MODEL: &str = "vendor/model";
+    const NESTED: &str = "src";
+    const STATE_DIR: &str = "state";
+    const REMOVED_WORKTREE_PLACE: &str =
+        "a session in a removed worktree must be filtered and named where its spend was recorded";
+    const SIBLINGS_LISTED: &str =
+        "a report lists every place with usage, whichever project or worktree it is filtered to";
+    const REUSED_PATH_PROJECT: &str = "/elsewhere/other-repository";
+    const REUSED_PATH_SPLITS: &str =
+        "a path two repositories used in turn must count under each project for its own share";
+    const PLACES_FOLD: &str = "every directory of a checkout must fold into one worktree, and every checkout into its project";
+
+    #[test_case(Step::Day, "2026-03-29T21:00Z", "2026-03-28T23:00Z" ; "dst_sunday")]
+    #[test_case(Step::Day, "2026-03-29T22:00Z", "2026-03-29T22:00Z" ; "dst_monday")]
+    #[test_case(Step::Week, "2026-03-29T21:00Z", "2026-03-22T23:00Z" ; "week_crosses_dst")]
+    #[test_case(Step::Week, "2026-03-29T23:00Z", "2026-03-29T22:00Z" ; "week_starts_monday")]
+    #[test_case(Step::Month, "2026-03-31T23:00Z", "2026-03-31T22:00Z" ; "local_month")]
+    #[test_case(Step::Hour, "2026-10-25T01:00Z", "2026-10-25T01:00Z" ; "repeated_hour")]
+    fn report_bucket_starts(step: Step, when: &str, expected: &str) -> Result<(), jiff::Error> {
+        assert_eq!(
+            step.start(
+                when.parse::<Timestamp>()?.as_second(),
+                &TimeZone::get(BERLIN)?
+            )?
+            .timestamp(),
+            expected.parse::<Timestamp>()?
+        );
+        Ok(())
+    }
+
+    #[test_case(Split::Provider ; "provider")]
+    #[test_case(Split::Credential ; "credential")]
+    #[test_case(Split::Model ; "model")]
+    #[test_case(Split::Project ; "project")]
+    #[test_case(Split::Worktree ; "worktree")]
+    #[test_case(Split::Purpose ; "purpose")]
+    fn report_filters_both_periods_and_since(split: Split) -> Result<(), UsageReportError> {
+        let (_temp, dir) = state_dir();
+        let ledger = ledger(&dir);
+        let kept = TurnUsage {
+            credential: WORK_CREDENTIAL.into(),
+            ..turn(SLASH_MODEL, Some(REPORT_COST))
+        };
+        let mut excluded = kept.clone();
+        let mut filters = UsageFilters::default();
+        match split {
+            Split::Provider => {
+                filters.provider = Some(PROVIDER.into());
+                excluded.provider = OTHER_PROVIDER.into();
+            }
+            Split::Credential => {
+                filters.credential = Some((PROVIDER.into(), WORK_CREDENTIAL.into()));
+                ledger.record_at(
+                    &TurnUsage {
+                        credential: PERSONAL_CREDENTIAL.into(),
+                        ..kept.clone()
+                    },
+                    0,
+                )?;
+                excluded.provider = OTHER_PROVIDER.into();
+            }
+            Split::Model => {
+                filters.model = Some((PROVIDER.into(), SLASH_MODEL.into()));
+                ledger.record_at(
+                    &TurnUsage {
+                        model: OTHER_MODEL.into(),
+                        ..kept.clone()
+                    },
+                    0,
+                )?;
+                excluded.provider = OTHER_PROVIDER.into();
+            }
+            Split::Project => {
+                filters.project = Some(CWD.into());
+                excluded.cwd = RELOCATED_CWD.into();
+            }
+            Split::Worktree => {
+                filters.worktree = Some(CWD.into());
+                excluded.cwd = RELOCATED_CWD.into();
+            }
+            Split::Purpose => {
+                filters.purpose = Some(LedgerPurpose::Chat.storage_name().into());
+                excluded.purpose = LedgerPurpose::Goal;
+            }
+            Split::TokenType => return Ok(()),
+        }
+        for at in [0, HOUR * 2, HOUR * 3] {
+            ledger.record_at(&excluded, at)?;
+        }
+        for at in [HOUR, HOUR * 2, HOUR * 3, HOUR * 4] {
+            ledger.record_at(&kept, at)?;
+        }
+        let (report, _) = UsageReport::read(
+            Some(&ledger.database),
+            &UsageQuery {
+                from: Some((HOUR * 3) as i64),
+                to: (HOUR * 4) as i64,
+                filters,
+            },
+            &TimeZone::UTC,
+            Step::Hour,
+            split,
+        )?;
+        assert_eq!(report.since, Some(HOUR as i64));
+        assert_eq!(report.totals.cost, REPORT_COST);
+        assert_eq!(report.previous.map(|totals| totals.cost), Some(REPORT_COST));
+        assert_eq!(report.series.points[0].start, (HOUR * 3) as i64);
+        assert_eq!(report.breakdowns.model.rows[0].output, kept.output);
+        Ok(())
+    }
+
+    #[test_case(Split::Model ; "global_top_keys")]
+    #[test_case(Split::TokenType ; "token_parts")]
+    fn report_caps_keys_without_losing_usage(split: Split) -> Result<(), UsageReportError> {
+        let (_temp, dir) = state_dir();
+        let ledger = ledger(&dir);
+        for n in 0..=MAX_KEYS {
+            ledger.record_at(&turn(&format!("{n:02}"), Some(REPORT_COST)), 0)?;
+        }
+        let last = format!("{MAX_KEYS:02}");
+        ledger.record_at(&turn(&last, Some(REPORT_COST)), HOUR)?;
+        let (report, _) = UsageReport::read(
+            Some(&ledger.database),
+            &UsageQuery {
+                from: None,
+                to: (HOUR * 2) as i64,
+                filters: UsageFilters::default(),
+            },
+            &TimeZone::UTC,
+            Step::Hour,
+            split,
+        )?;
+        let breakdown = report.breakdowns.model;
+        assert_eq!(breakdown.rows.len(), MAX_KEYS);
+        assert_eq!(breakdown.rows[0].label, format!("{PROVIDER}/{last}"));
+        assert_eq!(
+            breakdown.other.map(|s| (s.cost, s.label)),
+            Some((REPORT_COST, String::new()))
+        );
+        assert!(report.previous.is_none());
+        let points = report.series.points;
+        if matches!(report.series.split, Split::Model) {
+            assert_eq!(points[0].parts.len(), MAX_KEYS);
+            assert_eq!(points[0].other.as_ref().map(|p| p.cost), Some(REPORT_COST));
+            assert!(points[1].other.is_none());
+        } else {
+            let sample = turn(&last, None);
+            for (key, tokens) in [
+                ("input", sample.input),
+                ("output", sample.output),
+                ("cache_creation", sample.cache_creation),
+                ("cache_read", sample.cache_read),
+            ] {
+                let part = &points[1].parts[key];
+                assert_eq!(
+                    (part.tokens, part.turns, part.cost, part.subscription_cost),
+                    (tokens, 0, 0.0, 0.0)
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test_case(Some(REPORT_COST), None ; "billed")]
+    #[test_case(Some(REPORT_COST), Some(REPORT_COST) ; "mixed")]
+    #[test_case(None, Some(REPORT_COST) ; "covered")]
+    #[test_case(None, None ; "legacy_unpriced")]
+    #[test_case(Some(0.0), Some(REPORT_COST) ; "free_and_covered")]
+    fn session_usage_rank_and_detail_use_only_model_rows(
+        cost: Option<f64>,
+        subscription_cost: Option<f64>,
+    ) -> Result<(), Box<dyn Error>> {
+        let (_temp, dir) = state_dir();
+        let db = SessionDatabase::open_state(&dir)?;
+        let usage = StoredTokenUsage {
+            input: 10,
+            output: 20,
+            cache_creation: 30,
+            cache_read: 40,
+            cost,
+            subscription_cost,
+            ..Default::default()
+        };
+        let mut ids = Vec::new();
+        for cwd in [CWD, CWD, RELOCATED_CWD] {
+            let mut s: Session<Value, Value, Value> = Session::new(MODEL, cwd);
+            s.add_model_usage(MODEL, LedgerPurpose::Chat, usage);
+            s.add_model_usage(OTHER_MODEL, LedgerPurpose::Goal, usage);
+            s.save(&dir)?;
+            if cwd == CWD {
+                ids.push(s.id);
+            }
+        }
+        db.connection()
+            .execute("UPDATE sessions SET updated_at = ?1", [HOUR as i64])?;
+        ids.sort();
+        let rows =
+            db.session_usage_ranking(Some(HOUR as i64), (HOUR + 1) as i64, Some(CWD), None, 1)?;
+        let mut total = usage;
+        total += usage;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].session.id, ids[0]);
+        assert_eq!(rows[0].totals, SessionAmounts::from(total));
+        let (detail, _) = db
+            .session_usage(ids[0])?
+            .ok_or("seeded session is missing")?;
+        assert_eq!(detail.totals, rows[0].totals);
+        assert_eq!(detail.by_model.len(), 2);
+        assert_eq!(detail.by_purpose.len(), 2);
+        assert!(
+            detail
+                .by_purpose
+                .iter()
+                .all(|s| s.amounts == SessionAmounts::from(usage))
+        );
+        assert!(
+            db.session_usage_ranking(None, HOUR as i64, None, None, 1)?
+                .is_empty()
+        );
+        Ok(())
+    }
+
+    #[test_case(1 ; "below_cap")]
+    #[test_case(MAX_KEYS + 1 ; "above_cap")]
+    fn unnamed_credentials_keep_a_separate_series_part(
+        named: usize,
+    ) -> Result<(), UsageReportError> {
+        let (_temp, dir) = state_dir();
+        let ledger = ledger(&dir);
+        let unnamed = turn(MODEL, Some(REPORT_COST));
+        ledger.record_at(&unnamed, 0)?;
+        for index in 0..named {
+            ledger.record_at(
+                &TurnUsage {
+                    credential: index.to_string(),
+                    ..unnamed.clone()
+                },
+                0,
+            )?;
+        }
+        let (report, _) = UsageReport::read(
+            Some(&ledger.database),
+            &UsageQuery {
+                from: None,
+                to: HOUR as i64,
+                filters: UsageFilters::default(),
+            },
+            &TimeZone::UTC,
+            Step::Hour,
+            Split::Credential,
+        )?;
+        let point = &report.series.points[0];
+        assert_eq!(point.parts[""].cost, REPORT_COST);
+        assert_eq!(
+            point.other.as_ref().map(|part| part.cost),
+            (named > MAX_KEYS).then_some(REPORT_COST)
+        );
+        let credentials = report.breakdowns.credential;
+        assert!(credentials.rows.iter().all(|row| !row.label.is_empty()));
+        assert_eq!(
+            credentials.other.map(|row| row.cost),
+            (named > MAX_KEYS).then_some(REPORT_COST)
+        );
+        Ok(())
+    }
+
+    #[test_case(true ; "models")]
+    #[test_case(false ; "purposes")]
+    fn session_slices_rank_spend_then_tokens_then_label(
+        models: bool,
+    ) -> Result<(), Box<dyn Error>> {
+        let (_temp, dir) = state_dir();
+        let mut session: Session<Value, Value, Value> = Session::new(MODEL, CWD);
+        for (purpose, input, cost, subscription_cost) in [
+            (LedgerPurpose::Chat, 10, None, None),
+            (LedgerPurpose::Goal, 1, None, Some(REPORT_COST)),
+            (LedgerPurpose::Btw, 2, Some(REPORT_COST), None),
+            (LedgerPurpose::Title, 1, Some(REPORT_COST), None),
+        ] {
+            session.add_model_usage(
+                purpose.storage_name(),
+                purpose,
+                StoredTokenUsage {
+                    input,
+                    cost,
+                    subscription_cost,
+                    ..Default::default()
+                },
+            );
+        }
+        session.save(&dir)?;
+        let (detail, _) = SessionDatabase::open_read_only(&dir)?
+            .session_usage(session.id)?
+            .ok_or("seeded session is missing")?;
+        let slices = if models {
+            detail.by_model
+        } else {
+            detail.by_purpose
+        };
+        assert_eq!(
+            slices
+                .iter()
+                .map(|row| row.label.as_str())
+                .collect::<Vec<_>>(),
+            [
+                LedgerPurpose::Btw,
+                LedgerPurpose::Goal,
+                LedgerPurpose::Title,
+                LedgerPurpose::Chat
+            ]
+            .map(LedgerPurpose::storage_name)
+        );
+        Ok(())
+    }
 
     fn turn(model: &str, cost: Option<f64>) -> TurnUsage {
         subscription_turn(model, cost, false)
@@ -799,7 +1620,7 @@ mod tests {
         assert_eq!(lifetime.cost, 10.0);
         assert_eq!(lifetime.turns(), 2);
         assert_eq!(lifetime.by_model[0].label, format!("{PROVIDER}/{MODEL}"));
-        assert_eq!(lifetime.by_project[0].label, CWD);
+        assert_eq!(lifetime.by_project[0].usage.label, CWD);
         assert_eq!(lifetime.since, Some(0));
     }
 
@@ -940,7 +1761,7 @@ mod tests {
         );
         let mut after = persistent.lifetime().unwrap();
         assert_eq!(after.by_project.len(), 1);
-        let project = &after.by_project[0];
+        let project = &after.by_project[0].usage;
         assert_eq!(project.label, RELOCATED_CWD);
         assert_eq!(project.cost, before.cost);
         assert_eq!(project.subscription_cost, before.subscription_cost);
@@ -957,7 +1778,7 @@ mod tests {
                 .unwrap()
                 .by_project
                 .iter()
-                .any(|project| project.label == CWD)
+                .any(|project| project.usage.label == CWD)
         );
     }
 
@@ -973,5 +1794,248 @@ mod tests {
         let rows = ledger(&dir).buckets(None).unwrap();
         assert_eq!(rows.len(), 1, "{SURVIVES_DELETE}");
         assert_eq!(rows[0].cost, 7.0, "{SURVIVES_DELETE}");
+    }
+
+    /// A [`linked_pair`] with a state directory beside it, returning the main
+    /// checkout and the worktree, each with a [`NESTED`] directory.
+    fn checkouts() -> (TempDir, StateDir, PathBuf, PathBuf) {
+        let (temp, base) = canonical_tempdir();
+        let (main, worktree) = linked_pair(&base);
+        for root in [&main, &worktree] {
+            fs::create_dir_all(root.join(NESTED)).unwrap();
+        }
+        (
+            temp,
+            StateDir::from_path(base.join(STATE_DIR)),
+            main,
+            worktree,
+        )
+    }
+
+    fn turn_in(cwd: &Path, cost: f64) -> TurnUsage {
+        TurnUsage {
+            cwd: text(cwd),
+            ..turn(MODEL, Some(cost))
+        }
+    }
+
+    fn text(path: &Path) -> String {
+        path.to_string_lossy().into_owned()
+    }
+
+    #[test]
+    fn a_lifetime_folds_checkouts_into_their_project() {
+        let (_temp, dir, main, worktree) = checkouts();
+        let ledger = ledger(&dir);
+        for (cwd, cost) in [
+            (main.clone(), 1.0),
+            (main.join(NESTED), 1.0),
+            (worktree.join(NESTED), 4.0),
+        ] {
+            ledger.record_at(&turn_in(&cwd, cost), 0).unwrap();
+        }
+
+        let lifetime = ledger.lifetime().unwrap();
+
+        assert_eq!(lifetime.by_project.len(), 1, "{PLACES_FOLD}");
+        let project = &lifetime.by_project[0];
+        assert_eq!(project.usage.label, text(&main));
+        assert_eq!(project.usage.cost, 6.0);
+        let worktrees: Vec<(&str, Option<&str>, f64)> = project
+            .worktrees
+            .iter()
+            .map(|row| (row.label.as_str(), row.project.as_deref(), row.cost))
+            .collect();
+        let (main, worktree) = (text(&main), text(&worktree));
+        assert_eq!(
+            worktrees,
+            [
+                (worktree.as_str(), Some(main.as_str()), 4.0),
+                (main.as_str(), Some(main.as_str()), 2.0)
+            ],
+            "{PLACES_FOLD}"
+        );
+        assert_eq!(ledger.project_lifetime(&main).unwrap(), lifetime);
+        assert!(ledger.project_lifetime(CWD).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_session_in_a_removed_worktree_keeps_the_place_of_its_spend() -> Result<(), Box<dyn Error>>
+    {
+        let (_temp, dir, main, worktree) = checkouts();
+        ledger(&dir).record_at(&turn_in(&worktree, 1.0), 0)?;
+        let mut session: Session<Value, Value, Value> = Session::new(MODEL, &text(&worktree));
+        let usage = StoredTokenUsage {
+            input: 10,
+            cost: Some(1.0),
+            ..Default::default()
+        };
+        session.add_model_usage(MODEL, LedgerPurpose::Chat, usage);
+        session.save(&dir)?;
+        fs::remove_dir_all(&worktree)?;
+        let db = SessionDatabase::open_state(&dir)?;
+
+        let (main, worktree) = (text(&main), text(&worktree));
+        let rows = db.session_usage_ranking(None, i64::MAX, Some(&main), Some(&worktree), 1)?;
+
+        assert_eq!(rows.len(), 1, "{REMOVED_WORKTREE_PLACE}");
+        let placed = &rows[0].session;
+        assert_eq!(
+            (placed.project.as_str(), placed.worktree.as_str()),
+            (main.as_str(), worktree.as_str()),
+            "{REMOVED_WORKTREE_PLACE}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_worktree_path_two_projects_used_counts_under_each() {
+        let (_temp, dir, main, worktree) = checkouts();
+        let ledger = ledger(&dir);
+        ledger.record_at(&turn_in(&worktree, 4.0), 0).unwrap();
+        ledger.record_at(&turn_in(&worktree, 3.0), HOUR).unwrap();
+        SessionDatabase::open_state(&dir)
+            .unwrap()
+            .connection()
+            .execute(
+                "UPDATE usage_ledger SET project = ?1 WHERE bucket_start = ?2",
+                params![REUSED_PATH_PROJECT, bucket_for(HOUR)],
+            )
+            .unwrap();
+
+        let lifetime = ledger.lifetime().unwrap();
+
+        let split: Vec<(&str, Vec<(&str, f64)>)> = lifetime
+            .by_project
+            .iter()
+            .map(|project| {
+                let worktrees = project.worktrees.iter();
+                let worktrees = worktrees.map(|row| (row.label.as_str(), row.cost));
+                (project.usage.label.as_str(), worktrees.collect())
+            })
+            .collect();
+        let (main, worktree) = (text(&main), text(&worktree));
+        assert_eq!(
+            split,
+            [
+                (main.as_str(), vec![(worktree.as_str(), 4.0)]),
+                (REUSED_PATH_PROJECT, vec![(worktree.as_str(), 3.0)]),
+            ],
+            "{REUSED_PATH_SPLITS}"
+        );
+    }
+
+    #[test_case(Split::Project ; "project")]
+    #[test_case(Split::Worktree ; "worktree")]
+    fn report_groups_places_before_capping_them(split: Split) -> Result<(), UsageReportError> {
+        let (_temp, dir, main, worktree) = checkouts();
+        let ledger = ledger(&dir);
+        for n in 0..=MAX_KEYS {
+            let cwd = worktree.join(NESTED).join(n.to_string());
+            fs::create_dir_all(&cwd).unwrap();
+            ledger.record_at(&turn_in(&cwd, REPORT_COST), 0)?;
+        }
+        let (report, _) = UsageReport::read(
+            Some(&ledger.database),
+            &UsageQuery {
+                from: None,
+                to: HOUR as i64,
+                filters: UsageFilters::default(),
+            },
+            &TimeZone::UTC,
+            Step::Hour,
+            split.clone(),
+        )?;
+        let (breakdown, label) = match split {
+            Split::Project => (report.breakdowns.project, main),
+            _ => (report.breakdowns.worktree, worktree),
+        };
+        assert_eq!(breakdown.rows.len(), 1, "{PLACES_FOLD}");
+        assert_eq!(breakdown.rows[0].label, text(&label));
+        assert!(breakdown.other.is_none(), "{PLACES_FOLD}");
+        let point = &report.series.points[0];
+        assert_eq!(point.parts.keys().collect::<Vec<_>>(), [&text(&label)]);
+        assert!(point.other.is_none(), "{PLACES_FOLD}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_chosen_worktree_still_lists_its_siblings() -> Result<(), UsageReportError> {
+        let (_temp, dir, main, worktree) = checkouts();
+        let ledger = ledger(&dir);
+        for cwd in [&main, &worktree] {
+            ledger.record_at(&turn_in(cwd, REPORT_COST), 0)?;
+        }
+        ledger.record_at(&turn_in(Path::new(CWD), REPORT_COST), 0)?;
+        let (main, worktree) = (text(&main), text(&worktree));
+
+        let (report, _) = UsageReport::read(
+            Some(&ledger.database),
+            &UsageQuery {
+                from: None,
+                to: HOUR as i64,
+                filters: UsageFilters {
+                    project: Some(main.clone()),
+                    worktree: Some(worktree.clone()),
+                    ..UsageFilters::default()
+                },
+            },
+            &TimeZone::UTC,
+            Step::Hour,
+            Split::Worktree,
+        )?;
+
+        let places: Vec<(&str, &str)> = report
+            .places
+            .iter()
+            .map(|place| (place.project.as_str(), place.worktree.as_str()))
+            .collect();
+        let mut expected = [
+            (CWD, CWD),
+            (main.as_str(), main.as_str()),
+            (main.as_str(), worktree.as_str()),
+        ];
+        expected.sort();
+        assert_eq!(places, expected, "{SIBLINGS_LISTED}");
+        Ok(())
+    }
+
+    #[test_case(true, false, 2 ; "project")]
+    #[test_case(false, true, 1 ; "worktree")]
+    #[test_case(false, false, 3 ; "everywhere")]
+    fn session_ranking_filters_by_place(
+        by_project: bool,
+        by_worktree: bool,
+        expected: usize,
+    ) -> Result<(), Box<dyn Error>> {
+        let (_temp, dir, main, worktree) = checkouts();
+        let usage = StoredTokenUsage {
+            input: 10,
+            cost: Some(REPORT_COST),
+            ..Default::default()
+        };
+        for cwd in [main.join(NESTED), worktree.join(NESTED), PathBuf::from(CWD)] {
+            let mut session: Session<Value, Value, Value> = Session::new(MODEL, &text(&cwd));
+            session.add_model_usage(MODEL, LedgerPurpose::Chat, usage);
+            session.save(&dir)?;
+        }
+        let project = by_project.then(|| text(&main));
+        let place = by_worktree.then(|| text(&worktree));
+
+        let rows = SessionDatabase::open_read_only(&dir)?.session_usage_ranking(
+            None,
+            i64::MAX,
+            project.as_deref(),
+            place.as_deref(),
+            u32::MAX,
+        )?;
+
+        assert_eq!(rows.len(), expected);
+        let main = text(&main);
+        assert!(
+            rows.iter()
+                .all(|row| row.session.project == main || row.session.project == CWD)
+        );
+        Ok(())
     }
 }

@@ -101,7 +101,7 @@ A worktree can also be removed outside Caudra, by `git worktree remove`, by Herd
 - when `/sessions` or `/worktree` opens,
 - when `caudra --session <id>` resumes a session from a removed worktree.
 
-A session goes to the checkout git moved the worktree to, if it was moved rather than removed. Otherwise it goes to the same subdirectory of another checkout, or to the main checkout root. A session that another Caudra process has open stays where it is until a later pass finds it free. The usage recorded for a directory moves with its sessions once all of them have moved.
+A session goes to the checkout git moved the worktree to, if it was moved rather than removed. Otherwise it goes to the same subdirectory of another checkout, or to the main checkout root. A session that another Caudra process has open stays where it is until a later pass finds it free. Usage recorded in the worktree stays with it, so [`/usage`](/docs/token-economy/#lifetime-spend) still lists the removed worktree under its project.
 
 ## Sessions in other checkouts
 

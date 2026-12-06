@@ -442,6 +442,10 @@ export function createConnection(server: ServerRecord, { storage, notify, change
           if (origin.protocol === HTTPS && trust.proved(origin.origin) && stored.kind === "paired" && token) {
             push?.bindAnswers(server.id, JSON.stringify({ origin: origin.origin, token, ...stored.pairing }))
           }
+          if (url !== lastWorking) {
+            lastWorking = url
+            changed({ lastWorking })
+          }
           chose(url)
         }
         probeFailure.setState(failure)

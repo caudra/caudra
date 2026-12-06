@@ -46,7 +46,7 @@ macro_rules! surfaces {
     (v59) => {
         "'code', 'workflow', 'automation'"
     };
-    (v69) => {
+    (v70) => {
         "'code', 'automation'"
     };
     (current) => {

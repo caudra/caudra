@@ -6,9 +6,9 @@ import type { LinkedNode } from "@/nodes/api"
 const PERCENT = new Intl.NumberFormat("en", { maximumFractionDigits: 0 })
 
 /** The pages each node has, in the order its tabs show them. */
-export const NODE_SECTIONS = ["overview", "credentials", "models", "mcp", "settings"] as const
+export const NODE_SECTIONS = ["overview", "usage", "credentials", "models", "mcp", "settings"] as const
 export type NodeSection = (typeof NODE_SECTIONS)[number]
-export const NODE_SECTION_LABELS: Record<NodeSection, string> = { overview: "Overview", credentials: "Credentials", models: "Models", mcp: "MCP", settings: "Settings" }
+export const NODE_SECTION_LABELS: Record<NodeSection, string> = { overview: "Overview", usage: "Usage", credentials: "Credentials", models: "Models", mcp: "MCP", settings: "Settings" }
 
 /** What a hub may do on a paired node: change its settings and read its credentials, or only work with its sessions. */
 export type Management = "managed" | "operational" | "opted_out"

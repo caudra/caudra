@@ -124,6 +124,7 @@ test("a node's pages name it and mark the section shown", async () => {
   const tabs = [...document.querySelectorAll<HTMLAnchorElement>('nav[aria-label="Node pages"] a')]
   expect(tabs.map((tab) => [tab.getAttribute("href"), tab.getAttribute("aria-current")])).toEqual([
     [`/nodes/${GPU}/overview`, null],
+    [`/nodes/${GPU}/usage`, null],
     [`/nodes/${GPU}/credentials`, "page"],
     [`/nodes/${GPU}/models`, null],
     [`/nodes/${GPU}/mcp`, null],

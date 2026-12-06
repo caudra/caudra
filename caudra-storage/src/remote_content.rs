@@ -36,7 +36,7 @@ mod tests {
     use super::{forget, remember, remembers};
     use crate::{
         StateDir,
-        sessions::{APPS_DOWNGRADE, SessionDatabase},
+        sessions::{APPS_DOWNGRADE, SessionDatabase, USAGE_PLACE_DOWNGRADE},
     };
 
     const PAGE: &str = "/tree/page.html";
@@ -50,6 +50,9 @@ mod tests {
         let db = SessionDatabase::open_state(&state).unwrap();
         if migrate {
             db.connection().execute_batch(APPS_DOWNGRADE).unwrap();
+            db.connection()
+                .execute_batch(USAGE_PLACE_DOWNGRADE)
+                .unwrap();
             db.connection()
                 .execute("DROP TABLE remote_content_trust", [])
                 .unwrap();
