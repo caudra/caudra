@@ -5566,6 +5566,48 @@ if (event.trigger !== "armed") {{ await message("{MESSAGE}"); }}"#
         });
     }
 
+    /// Esc Esc pauses every hook of the session at once and holds what they queued for the
+    /// session until a person speaks again.
+    #[test]
+    fn a_user_pause_holds_every_hook_and_its_deliveries() {
+        smol::block_on(async {
+            let fixture = Fixture::new();
+            for name in [COURIER, LATCH] {
+                fixture.script(name, &[ARMED], &[], &message_body());
+            }
+            let live = fixture.spawn(&[COURIER, LATCH]).await;
+            for name in [COURIER, LATCH] {
+                live.firing(name, FiringStatus::Completed).await;
+            }
+
+            live.signal(SessionSignal::Pause {
+                by: PauseSource::User,
+            });
+            live.barrier().await;
+
+            let state = live.handle.state();
+            assert!(
+                state
+                    .hooks
+                    .iter()
+                    .all(|hook| hook.status == HookStatus::Paused),
+                "{:?}",
+                state.hooks
+            );
+            assert_eq!(state.outbox.len(), 2);
+            assert!(
+                state
+                    .outbox
+                    .iter()
+                    .all(|item| item.wait == Some(WaitReason::Paused))
+            );
+            assert!(live.claim(fixture.gate()).await.is_none());
+            live.signal(SessionSignal::HumanInput);
+            assert!(live.claim(fixture.gate()).await.is_some());
+            live.stop().await;
+        });
+    }
+
     #[test]
     fn events_during_a_pause_are_paused_and_human_input_rearms_with_unpaused() {
         smol::block_on(async {
