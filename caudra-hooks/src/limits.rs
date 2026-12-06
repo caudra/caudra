@@ -41,7 +41,13 @@ pub struct LimitRefusal {
 
 impl ActingMarks {
     /// When several limits apply, the one that lasts longest, so a single wait clears them all.
-    pub fn check(&self, limits: &HookLimits, now: i64) -> Result<(), LimitRefusal> {
+    /// `max_per_hour` is the session's rate for a hook that sets none.
+    pub fn check(
+        &self,
+        limits: &HookLimits,
+        max_per_hour: u32,
+        now: i64,
+    ) -> Result<(), LimitRefusal> {
         let backoff = self.backoff_until.map(|until| LimitRefusal {
             reason: LimitReason::Backoff,
             until,
@@ -50,11 +56,15 @@ impl ActingMarks {
             reason: LimitReason::Cooldown,
             until: last.saturating_add(millis(limits.cooldown)),
         });
-        let max_per_hour =
-            full_until(&self.acting, limits.max_per_hour, now).map(|until| LimitRefusal {
-                reason: LimitReason::MaxPerHour,
-                until,
-            });
+        let max_per_hour = full_until(
+            &self.acting,
+            limits.max_per_hour.unwrap_or(max_per_hour),
+            now,
+        )
+        .map(|until| LimitRefusal {
+            reason: LimitReason::MaxPerHour,
+            until,
+        });
         [backoff, cooldown, max_per_hour]
             .into_iter()
             .flatten()
@@ -190,6 +200,7 @@ mod tests {
     const LONG_COOLDOWN: Duration = Duration::from_hours(2);
     const LONG_COOLDOWN_MS: i64 = 2 * ROLLING_WINDOW_MS;
     const PER_HOUR: u32 = 3;
+    const SESSION_PER_HOUR: u32 = 12;
     const TURNS_PER_HOUR: u32 = 2;
     const UNATTENDED_CAP: u32 = 2;
     const ROUND_TRIP: &str = "limiter marks must round-trip through JSON";
@@ -197,7 +208,7 @@ mod tests {
     fn limits(cooldown: Duration, max_per_hour: u32) -> HookLimits {
         HookLimits {
             cooldown,
-            max_per_hour,
+            max_per_hour: Some(max_per_hour),
             max_turns_per_hour: None,
         }
     }
@@ -221,15 +232,28 @@ mod tests {
     #[test]
     fn a_fresh_hook_may_act() {
         assert_eq!(
-            ActingMarks::default().check(&HookLimits::default(), NOW),
+            ActingMarks::default().check(&HookLimits::default(), SESSION_PER_HOUR, NOW),
             Ok(())
         );
+    }
+
+    #[test_case(Some(PER_HOUR) => refusal(LimitReason::MaxPerHour, NOW + ROLLING_WINDOW_MS); "its_own_rate")]
+    #[test_case(None => Ok(()); "the_session_s_rate_when_it_sets_none")]
+    fn a_hook_s_rate_is_its_own_or_the_session_s(
+        max_per_hour: Option<u32>,
+    ) -> Result<(), LimitRefusal> {
+        let times: Vec<i64> = (0..i64::from(PER_HOUR)).map(|index| NOW + index).collect();
+        let limits = HookLimits {
+            max_per_hour,
+            ..HookLimits::default()
+        };
+        acted_at(&times).check(&limits, SESSION_PER_HOUR, NOW + MINUTE_MS)
     }
 
     #[test_case(COOLDOWN_MS - 1 => refusal(LimitReason::Cooldown, NOW + COOLDOWN_MS); "inside_the_cooldown")]
     #[test_case(COOLDOWN_MS => Ok(()); "when_it_ends")]
     fn the_cooldown_runs_from_the_last_acting_firing(elapsed: i64) -> Result<(), LimitRefusal> {
-        acted_at(&[NOW]).check(&limits(COOLDOWN, PER_HOUR), NOW + elapsed)
+        acted_at(&[NOW]).check(&limits(COOLDOWN, PER_HOUR), SESSION_PER_HOUR, NOW + elapsed)
     }
 
     #[test]
@@ -238,7 +262,11 @@ mod tests {
         let last = NOW + ROLLING_WINDOW_MS + MINUTE_MS;
         assert_eq!(marks.acting, [last]);
         assert_eq!(
-            marks.check(&limits(LONG_COOLDOWN, PER_HOUR), last + ROLLING_WINDOW_MS),
+            marks.check(
+                &limits(LONG_COOLDOWN, PER_HOUR),
+                SESSION_PER_HOUR,
+                last + ROLLING_WINDOW_MS
+            ),
             refusal(LimitReason::Cooldown, last + LONG_COOLDOWN_MS)
         );
     }
@@ -246,8 +274,11 @@ mod tests {
     #[test_case(10 * MINUTE_MS => refusal(LimitReason::MaxPerHour, NOW + ROLLING_WINDOW_MS); "while_the_window_is_full")]
     #[test_case(ROLLING_WINDOW_MS => Ok(()); "once_the_oldest_leaves")]
     fn max_per_hour_counts_the_rolling_window(elapsed: i64) -> Result<(), LimitRefusal> {
-        acted_at(&[NOW, NOW + MINUTE_MS, NOW + 2 * MINUTE_MS])
-            .check(&limits(Duration::ZERO, PER_HOUR), NOW + elapsed)
+        acted_at(&[NOW, NOW + MINUTE_MS, NOW + 2 * MINUTE_MS]).check(
+            &limits(Duration::ZERO, PER_HOUR),
+            SESSION_PER_HOUR,
+            NOW + elapsed,
+        )
     }
 
     #[test]
@@ -278,12 +309,15 @@ mod tests {
         marks.record_failed(NOW);
         assert_eq!(marks.failure_streak, 2);
         assert_eq!(
-            marks.check(&HookLimits::default(), NOW),
+            marks.check(&HookLimits::default(), SESSION_PER_HOUR, NOW),
             refusal(LimitReason::Backoff, NOW + 2 * BACKOFF_BASE_MS)
         );
         marks.record_completed();
         assert_eq!(marks, ActingMarks::default());
-        assert_eq!(marks.check(&HookLimits::default(), NOW), Ok(()));
+        assert_eq!(
+            marks.check(&HookLimits::default(), SESSION_PER_HOUR, NOW),
+            Ok(())
+        );
     }
 
     #[test]
@@ -291,7 +325,7 @@ mod tests {
         let mut marks = acted_at(&[NOW]);
         marks.record_failed(NOW);
         assert_eq!(
-            marks.check(&limits(COOLDOWN, PER_HOUR), NOW),
+            marks.check(&limits(COOLDOWN, PER_HOUR), SESSION_PER_HOUR, NOW),
             refusal(LimitReason::Cooldown, NOW + COOLDOWN_MS)
         );
     }

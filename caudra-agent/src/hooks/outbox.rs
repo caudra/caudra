@@ -587,6 +587,7 @@ mod tests {
             &HooksConfig {
                 turns_per_hour: TURNS_PER_HOUR,
                 max_unattended_turns: u32::MAX,
+                ..HooksConfig::default()
             },
             NOW,
         )
@@ -753,6 +754,7 @@ mod tests {
             &HooksConfig {
                 turns_per_hour: TURNS_PER_HOUR,
                 max_unattended_turns: UNATTENDED_CAP,
+                ..HooksConfig::default()
             },
             NOW,
         );

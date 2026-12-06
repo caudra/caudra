@@ -109,6 +109,8 @@ pub const NOT_REVIEWED: &str = "the arming changed after its permission review; 
 const PERMISSION_RECHECK: &str = "a permission recheck";
 pub const TURN_LIMIT_ABOVE_CONFIG: &str =
     "limits.max_turns_per_hour may only tighten the session's budget: [hooks] turns_per_hour is ";
+pub const RATE_ABOVE_CONFIG: &str =
+    "limits.max_per_hour may only tighten the session's rate: [hooks] max_per_hour is ";
 
 pub struct RuntimeDeps {
     pub state_dir: StateDir,
@@ -272,6 +274,8 @@ struct Manager {
     frontend: Frontend,
     /// The most turns a hook's own limit may allow, `[hooks] turns_per_hour`.
     turns_per_hour: u32,
+    /// `[hooks] max_per_hour`: the rate of a hook that sets none, and the most one may set.
+    max_per_hour: u32,
     /// Every spec the session registered, armed or not, by name.
     registered: BTreeMap<String, Arc<HookEntry>>,
     /// Bindings whose stored spec no longer loads, with why.
@@ -393,6 +397,7 @@ impl Manager {
             features: deps.features,
             frontend: deps.frontend,
             turns_per_hour: deps.config.turns_per_hour,
+            max_per_hour: deps.config.max_per_hour,
             registered: BTreeMap::new(),
             invalid: BTreeMap::new(),
             functions: HashMap::new(),
@@ -679,7 +684,30 @@ impl Manager {
                     name: name.to_owned(),
                     reason: SPEC_GONE.to_owned(),
                 })?;
-        HookEntry::check(name, spec, self.features, self.frontend).map(Arc::new)
+        let entry = HookEntry::check(name, spec, self.features, self.frontend)?;
+        self.within_config(name, entry)
+    }
+
+    /// `entry` when each of its limits only tightens what `[hooks]` allows.
+    fn within_config(&self, name: &str, entry: HookEntry) -> Result<Arc<HookEntry>, HookError> {
+        let limits = &entry.meta.limits;
+        let loosened = [
+            (limits.max_per_hour, self.max_per_hour, RATE_ABOVE_CONFIG),
+            (
+                limits.max_turns_per_hour,
+                self.turns_per_hour,
+                TURN_LIMIT_ABOVE_CONFIG,
+            ),
+        ]
+        .into_iter()
+        .find(|(given, allowed, _)| given.is_some_and(|given| given > *allowed));
+        match loosened {
+            Some((_, allowed, refusal)) => Err(HookError::Invalid {
+                name: name.to_owned(),
+                reason: format!("{refusal}{allowed}"),
+            }),
+            None => Ok(Arc::new(entry)),
+        }
     }
 
     /// Waiting one-shot events go back to their hooks' queues in their original order;
@@ -860,13 +888,7 @@ impl Manager {
         match spec {
             Some(spec) => {
                 let entry = HookEntry::check(name, spec, self.features, self.frontend)?;
-                match entry.meta.limits.max_turns_per_hour {
-                    Some(turns) if turns > self.turns_per_hour => Err(HookError::Invalid {
-                        name: name.to_owned(),
-                        reason: format!("{TURN_LIMIT_ABOVE_CONFIG}{}", self.turns_per_hour),
-                    }),
-                    _ => Ok(Arc::new(entry)),
-                }
+                self.within_config(name, entry)
             }
             None => self
                 .registered
@@ -1873,7 +1895,9 @@ impl Manager {
         let Some(armed) = self.armed.get_mut(&name) else {
             return Ok(());
         };
-        armed.limiter.check(&armed.entry.meta.limits, now)?;
+        armed
+            .limiter
+            .check(&armed.entry.meta.limits, self.max_per_hour, now)?;
         armed.limiter.record_acting(now);
         let limiter = armed.limiter.clone();
         self.save_marks(

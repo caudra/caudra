@@ -164,6 +164,7 @@ pub(super) fn field_label(path: &str) -> Option<&'static str> {
         "autopilot.error_retries" => "Error retries",
         "hooks.turns_per_hour" => "Turns per hour",
         "hooks.max_unattended_turns" => "Most unattended turns",
+        "hooks.max_per_hour" => "Firings per hour per hook",
         "apps.wall_time_secs" => "Longest call (seconds)",
         "apps.memory_mb" => "Memory per call (MiB)",
         "apps.host_calls" => "Most ctx calls per call",

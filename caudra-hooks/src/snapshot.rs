@@ -621,7 +621,7 @@ mod tests {
             }],
             limits: Some(HookLimits {
                 cooldown: Duration::from_secs(60),
-                max_per_hour: 6,
+                max_per_hour: Some(6),
                 max_turns_per_hour: None,
             }),
             limiter: ActingMarks {

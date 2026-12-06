@@ -1393,6 +1393,11 @@ version = 12
 # Type: u32, 1 to 10000.
 # max_unattended_turns = 3
 
+# Most firings of one hook per rolling hour: the default for a hook that sets
+# no `max_per_hour`, and the most one may set.
+# Type: u32, 1 to 600.
+# max_per_hour = 12
+
 [apps]
 # Limits on one call of an app's tool, which need `apps = true` under
 # [experimental]. Only the global caudra.toml may hold this table.

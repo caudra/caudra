@@ -18,7 +18,6 @@ pub const MAX_DESCRIPTION_BYTES: usize = 512;
 pub const MAX_TRIGGERS: usize = 8;
 /// The longest `after` delay or `cooldown`.
 pub const MAX_WAIT: Duration = Duration::from_hours(24);
-pub const DEFAULT_MAX_PER_HOUR: u32 = 12;
 pub const MAX_PER_HOUR: u32 = 600;
 /// The longest a hook stays armed when its header sets `expires`.
 pub const MAX_EXPIRES: Duration = Duration::from_hours(30 * 24);
@@ -171,7 +170,8 @@ pub enum CatchUp {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HookLimits {
     pub cooldown: Duration,
-    pub max_per_hour: u32,
+    /// Firings per rolling hour; `[hooks] max_per_hour` when unset.
+    pub max_per_hour: Option<u32>,
     /// Turns this hook may start per rolling hour, within the session's `[hooks]` budget.
     pub max_turns_per_hour: Option<u32>,
 }
@@ -262,7 +262,7 @@ impl Default for HookLimits {
     fn default() -> Self {
         Self {
             cooldown: Duration::ZERO,
-            max_per_hour: DEFAULT_MAX_PER_HOUR,
+            max_per_hour: None,
             max_turns_per_hour: None,
         }
     }
@@ -476,9 +476,10 @@ fn parse_limits(path: &str, value: Value) -> Result<HookLimits, MetaError> {
     };
     Ok(HookLimits {
         cooldown: wait(&field(path, FIELD_COOLDOWN), raw.cooldown)?,
-        max_per_hour: raw.max_per_hour.map_or(Ok(DEFAULT_MAX_PER_HOUR), |given| {
-            per_hour(FIELD_MAX_PER_HOUR, given)
-        })?,
+        max_per_hour: raw
+            .max_per_hour
+            .map(|given| per_hour(FIELD_MAX_PER_HOUR, given))
+            .transpose()?,
         max_turns_per_hour: raw
             .max_turns_per_hour
             .map(|given| per_hour(FIELD_MAX_TURNS_PER_HOUR, given))
@@ -635,8 +636,6 @@ mod tests {
     const PROBE: &str = "probe";
     const PROBE_DESCRIPTION: &str = "Probe the header";
     const ARMED: &str = r#"{ kind: "armed" }"#;
-    /// The default `max_per_hour` the plan documents.
-    const PLAN_MAX_PER_HOUR: u32 = 12;
     const KEEP_GOING: &str = r##"export const meta = {
     name: "keep-going",
     description: "Work through a backlog file during work hours",
@@ -773,7 +772,7 @@ if event.state == "completed" {
     fn rate(max_per_hour: u32) -> HookLimits {
         HookLimits {
             cooldown: Duration::ZERO,
-            max_per_hour,
+            max_per_hour: Some(max_per_hour),
             max_turns_per_hour: None,
         }
     }
@@ -784,7 +783,7 @@ if event.state == "completed" {
             description: description.to_owned(),
             triggers: Vec::new(),
             args: Vec::new(),
-            limits: rate(PLAN_MAX_PER_HOUR),
+            limits: HookLimits::default(),
             expires: None,
             timezone: None,
         }
@@ -981,7 +980,7 @@ if event.state == "completed" {
                 ],
                 limits: HookLimits {
                     cooldown: Duration::from_mins(30),
-                    max_per_hour: MAX_PER_HOUR,
+                    max_per_hour: Some(MAX_PER_HOUR),
                     max_turns_per_hour: Some(2),
                 },
                 expires: Some(Duration::from_hours(3 * 24)),

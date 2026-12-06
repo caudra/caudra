@@ -771,7 +771,10 @@ fn value_error(message: impl Into<String>) -> ScriptError {
 mod tests {
     use std::path::PathBuf;
 
-    use caudra_config::{Effect, FeatureFlags, PermissionRule, PermissionsConfig};
+    use caudra_config::{
+        DEFAULT_HOOK_MAX_PER_HOUR, DEFAULT_HOOK_TURNS_PER_HOUR, Effect, FeatureFlags,
+        PermissionRule, PermissionsConfig,
+    };
     use caudra_hooks::HOOKS_SKILL;
     use caudra_storage::sessions::SessionDatabase;
     use futures_lite::future;
@@ -782,6 +785,7 @@ mod tests {
     use crate::code::gateway::Gateway;
     use crate::code::runner::{ScriptHost, ScriptReply};
     use crate::hooks::authorization::ArmAuthorization;
+    use crate::hooks::manager::{RATE_ABOVE_CONFIG, TURN_LIMIT_ABOVE_CONFIG};
     use crate::hooks::testing::HookFixture;
     use crate::permissions::{
         PermissionAnswer, PermissionManager, PermissionMode, PermissionRequest,
@@ -813,6 +817,8 @@ mod tests {
     const EXAMPLE_FILE: &str = "hooks/behind-base.ts";
     const UNKNOWN_FIELD: &str = "unknown field";
     const COUNT_ARG: &str = "count";
+    const MAX_PER_HOUR_LIMIT: &str = "max_per_hour";
+    const MAX_TURNS_LIMIT: &str = "max_turns_per_hour";
     const ARGS_IN_DIGEST: &str = "the digest must change with the args and match the listing";
 
     /// How the session's permissions settle a `hooks.arm` call.
@@ -1120,6 +1126,31 @@ mod tests {
             let (first, second) = (first.unwrap(), second.unwrap());
             assert_ne!(first["digest"], second["digest"], "{ARGS_IN_DIGEST}");
             assert_eq!(listed[0]["digest"], second["digest"], "{ARGS_IN_DIGEST}");
+            runtime.shutdown().await;
+        });
+    }
+
+    #[test_case(MAX_PER_HOUR_LIMIT, DEFAULT_HOOK_MAX_PER_HOUR + 1, Some(RATE_ABOVE_CONFIG) ; "a_rate_above_the_config")]
+    #[test_case(MAX_PER_HOUR_LIMIT, DEFAULT_HOOK_MAX_PER_HOUR, None ; "the_config_s_rate")]
+    #[test_case(MAX_TURNS_LIMIT, DEFAULT_HOOK_TURNS_PER_HOUR + 1, Some(TURN_LIMIT_ABOVE_CONFIG) ; "a_turn_budget_above_the_config")]
+    #[test_case(MAX_TURNS_LIMIT, DEFAULT_HOOK_TURNS_PER_HOUR, None ; "the_config_s_turn_budget")]
+    fn a_limit_may_only_tighten_the_config(limit: &str, value: u32, refusal: Option<&str>) {
+        smol::block_on(async {
+            let fixture = HookFixture::default();
+            let runtime = fixture.spawn(&[]).await;
+            let armer = Armer::new(&fixture, AgentMode::Build, PermissionMode::Yolo, None);
+            let mut spec = prompt_spec(PROMPT_TEXT);
+            spec[LIMITS_FIELD] = json!({ limit: value });
+
+            let (reply, _) = armer.arm(spec, None).await;
+
+            match refusal {
+                Some(refusal) => {
+                    let error = reply.unwrap_err();
+                    assert!(error.message.contains(refusal), "{error:?}");
+                }
+                None => assert!(reply.is_ok(), "{reply:?}"),
+            }
             runtime.shutdown().await;
         });
     }

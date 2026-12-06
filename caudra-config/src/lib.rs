@@ -323,6 +323,10 @@ pub const MAX_INDEX_MAX_FILE_SIZE_MB: usize = 16;
 const HOOKS_SECTION: &str = "hooks";
 const TURNS_PER_HOUR_FIELD: &str = "turns_per_hour";
 const MAX_UNATTENDED_TURNS_FIELD: &str = "max_unattended_turns";
+const MAX_PER_HOUR_FIELD: &str = "max_per_hour";
+pub const DEFAULT_HOOK_MAX_PER_HOUR: u32 = 12;
+pub const MIN_HOOK_MAX_PER_HOUR: u32 = 1;
+pub const MAX_HOOK_MAX_PER_HOUR: u32 = 600;
 pub const DEFAULT_HOOK_TURNS_PER_HOUR: u32 = 6;
 pub const MIN_HOOK_TURNS_PER_HOUR: u32 = 1;
 pub const MAX_HOOK_TURNS_PER_HOUR: u32 = 600;
@@ -4361,11 +4365,18 @@ impl WorktreesConfig {
 pub struct HooksFileConfig {
     pub turns_per_hour: Option<u32>,
     pub max_unattended_turns: Option<u32>,
+    pub max_per_hour: Option<u32>,
 }
 
 impl HooksFileConfig {
     fn merge(&mut self, overlay: Self) {
-        merge_option!(self, overlay, turns_per_hour, max_unattended_turns);
+        merge_option!(
+            self,
+            overlay,
+            turns_per_hour,
+            max_unattended_turns,
+            max_per_hour
+        );
     }
 }
 
@@ -4375,6 +4386,9 @@ impl HooksFileConfig {
 pub struct HooksConfig {
     pub turns_per_hour: u32,
     pub max_unattended_turns: u32,
+    /// How often one hook may fire per rolling hour when its spec sets no `max_per_hour`, and
+    /// the most a spec may set.
+    pub max_per_hour: u32,
 }
 
 impl HooksConfig {
@@ -4401,6 +4415,17 @@ impl HooksConfig {
             description: "Stop hook-started turns after this many in a row since the last human input, which resets the count",
             ..ConfigField::GLOBAL
         },
+        ConfigField {
+            name: MAX_PER_HOUR_FIELD,
+            ty: "u32",
+            default: ConfigValue::U64(DEFAULT_HOOK_MAX_PER_HOUR as u64),
+            min: Some(MIN_HOOK_MAX_PER_HOUR as u64),
+            max: Some(MAX_HOOK_MAX_PER_HOUR as u64),
+            env: None,
+            choices: &[],
+            description: "Most firings of one hook per rolling hour: the default for a hook that sets no `max_per_hour`, and the most one may set",
+            ..ConfigField::GLOBAL
+        },
     ];
 
     pub fn validate(&self) -> Result<(), ConfigError> {
@@ -4417,6 +4442,13 @@ impl HooksConfig {
             self.max_unattended_turns,
             MIN_MAX_UNATTENDED_TURNS,
             MAX_MAX_UNATTENDED_TURNS,
+        )?;
+        check_range(
+            HOOKS_SECTION,
+            MAX_PER_HOUR_FIELD,
+            self.max_per_hour,
+            MIN_HOOK_MAX_PER_HOUR,
+            MAX_HOOK_MAX_PER_HOUR,
         )
     }
 
@@ -4426,6 +4458,7 @@ impl HooksConfig {
             max_unattended_turns: f
                 .max_unattended_turns
                 .unwrap_or(DEFAULT_HOOK_MAX_UNATTENDED_TURNS),
+            max_per_hour: f.max_per_hour.unwrap_or(DEFAULT_HOOK_MAX_PER_HOUR),
         }
     }
 }
@@ -5745,6 +5778,7 @@ mod tests {
             HooksConfig {
                 turns_per_hour: DEFAULT_HOOK_TURNS_PER_HOUR,
                 max_unattended_turns: DEFAULT_HOOK_MAX_UNATTENDED_TURNS,
+                max_per_hour: DEFAULT_HOOK_MAX_PER_HOUR,
             }
         );
     }
@@ -5753,15 +5787,17 @@ mod tests {
     #[test_case(TURNS_PER_HOUR_FIELD, MAX_HOOK_TURNS_PER_HOUR; "turns_per_hour_maximum")]
     #[test_case(MAX_UNATTENDED_TURNS_FIELD, MIN_MAX_UNATTENDED_TURNS; "unattended_minimum")]
     #[test_case(MAX_UNATTENDED_TURNS_FIELD, MAX_MAX_UNATTENDED_TURNS; "unattended_maximum")]
+    #[test_case(MAX_PER_HOUR_FIELD, MIN_HOOK_MAX_PER_HOUR; "max_per_hour_minimum")]
+    #[test_case(MAX_PER_HOUR_FIELD, MAX_HOOK_MAX_PER_HOUR; "max_per_hour_maximum")]
     fn hook_limits_accept_their_bounds(field: &str, value: u32) {
         let config = hooks_layer(&format!("{field} = {value}"))
             .into_config(false)
             .unwrap();
         config.validate().unwrap();
-        let resolved = if field == TURNS_PER_HOUR_FIELD {
-            config.hooks.turns_per_hour
-        } else {
-            config.hooks.max_unattended_turns
+        let resolved = match field {
+            TURNS_PER_HOUR_FIELD => config.hooks.turns_per_hour,
+            MAX_PER_HOUR_FIELD => config.hooks.max_per_hour,
+            _ => config.hooks.max_unattended_turns,
         };
         assert_eq!(resolved, value);
     }
@@ -5770,6 +5806,8 @@ mod tests {
     #[test_case(TURNS_PER_HOUR_FIELD, MAX_HOOK_TURNS_PER_HOUR + 1; "turns_per_hour_above_maximum")]
     #[test_case(MAX_UNATTENDED_TURNS_FIELD, MIN_MAX_UNATTENDED_TURNS - 1; "unattended_below_minimum")]
     #[test_case(MAX_UNATTENDED_TURNS_FIELD, MAX_MAX_UNATTENDED_TURNS + 1; "unattended_above_maximum")]
+    #[test_case(MAX_PER_HOUR_FIELD, MIN_HOOK_MAX_PER_HOUR - 1; "max_per_hour_below_minimum")]
+    #[test_case(MAX_PER_HOUR_FIELD, MAX_HOOK_MAX_PER_HOUR + 1; "max_per_hour_above_maximum")]
     fn hook_limits_out_of_range_are_rejected(field: &str, value: u32) {
         let error = hooks_layer(&format!("{field} = {value}"))
             .into_config(false)
@@ -5850,6 +5888,7 @@ mod tests {
             HooksConfig {
                 turns_per_hour: CUSTOM_TURNS_PER_HOUR,
                 max_unattended_turns: CUSTOM_UNATTENDED_TURNS,
+                max_per_hour: DEFAULT_HOOK_MAX_PER_HOUR,
             }
         );
     }
