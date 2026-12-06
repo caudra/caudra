@@ -142,6 +142,15 @@ test("the chart stacks each key's bar in its own colour, a bar filters by its ke
   expect(Math.round(workBar!.x)).toBe(Math.round(maxBar!.x))
   expect(Math.round(workBar!.bottom)).toBe(Math.round(maxBar!.top))
 
+  await bars.nth(2).hover()
+  const rows = page.getByTestId("usage-tooltip-row")
+  await expect(rows).toHaveCount(2)
+  await expect(rows.filter({ hasText: WORK })).toHaveCSS("opacity", "1")
+  await expect(rows.filter({ hasText: MAX })).not.toHaveCSS("opacity", "1")
+  await bars.nth(1).hover()
+  await expect(rows.filter({ hasText: MAX })).toHaveCSS("opacity", "1")
+  await expect(rows.filter({ hasText: WORK })).not.toHaveCSS("opacity", "1")
+
   await bars.nth(1).click()
   await expect(page.getByRole("main").getByRole("button", { name: removeFilter("Credential", MAX) })).toBeVisible()
   await page.goBack()

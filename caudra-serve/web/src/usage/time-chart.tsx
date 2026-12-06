@@ -42,6 +42,8 @@ const BAR_MIN_PX = 10
 const CHART_HEIGHT = "h-64"
 const Y_AXIS_WIDTH = 64
 const TICK_GAP = 16
+/** How the tooltip shows the keys other than the one under the pointer. */
+const DIMMED = "opacity-45"
 const EMPTY_TEXT: Record<EmptyChart, string> = { nothing: NO_USAGE, unpriced: NO_PRICED_USAGE, unbilled: NO_BILLED_USAGE, uncovered: NO_COVERED_USAGE }
 
 const seriesId = (index: number) => `k${index}`
@@ -74,6 +76,7 @@ export function TimeChart({ data, range, measure, payer, aggregate, filtered, on
   const reduced = useReducedMotion()
   const [table, setTable] = useState(false)
   const [hidden, setHidden] = useState<ReadonlySet<string>>(new Set())
+  const [hovered, setHovered] = useState<string | null>(null)
   const chart = foldSeries(data.series, partValue(measure, payer))
   const format = formatMeasure(measure)
   const { step, split } = data.series
@@ -150,11 +153,11 @@ export function TimeChart({ data, range, measure, payer, aggregate, filtered, on
                         }}
                         formatter={(value, name, item) =>
                           Number(value) === 0 ? null : (
-                            <>
+                            <span className={cn("flex flex-1 items-center gap-2 transition-opacity motion-reduce:transition-none", hovered !== null && hovered !== name && DIMMED)} data-testid="usage-tooltip-row">
                               <Swatch color={item.color ?? OTHER_COLOR} />
                               <span className="flex-1 text-muted-foreground">{config[String(name)]?.label}</span>
                               <span className="font-mono font-medium text-foreground tabular-nums">{format(Number(value))}</span>
-                            </>
+                            </span>
                           )
                         }
                       />
@@ -169,6 +172,8 @@ export function TimeChart({ data, range, measure, payer, aggregate, filtered, on
                       isAnimationActive={!reduced}
                       cursor={entry.pick ? "pointer" : undefined}
                       onClick={entry.pick ?? undefined}
+                      onMouseEnter={() => setHovered(entry.id)}
+                      onMouseLeave={() => setHovered(null)}
                     />
                   ))}
                 </BarChart>
