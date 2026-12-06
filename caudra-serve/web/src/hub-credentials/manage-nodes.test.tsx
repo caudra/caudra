@@ -11,7 +11,8 @@ import { addsTo, ASSIGNED_KEYLESS, LEND_KEY_ON_MODELS, MOVED, movedNodes, NOT_LE
 import { NOT_SAVED_HERE } from "@/headless/use-hub-credentials"
 import { planOf, rowsOf, type NodeRow } from "@/headless/use-hub-assignments"
 import { FLEET_HUB_CREDENTIALS_PATH, FLEET_HUB_MODELS_PATH, HUB_ASSIGNMENTS_PATH, type AssignmentsReply, type FleetHubCredential, type FleetHubEndpoint, type HubResource } from "@/hub-credentials/api"
-import { HUB_CREDENTIAL_WORDS, nodeRefused } from "@/hub-credentials/text"
+import { HUB_CREDENTIAL_WORDS, hubModelWords, nodeRefused, USED_ON_THIS_HUB } from "@/hub-credentials/text"
+import { classPath, modelsPath, type Endpoint, type ModelsReply } from "@/models/api"
 import { nodeIdSchema, SELF_NODE, type NodeId } from "@/lib/node"
 import { NODES_PATH, type LinkedNode } from "@/nodes/api"
 import { appRouter } from "#web/router"
@@ -36,6 +37,12 @@ const MODEL_RESOURCE: HubResource = { kind: "endpoint", ...VECTORS, keyless: fal
 const KEYLESS_HOLDER: AssignmentsReply = { revision: "3", nodes: [{ node: GPU, label: "gpu", managed: true, credentials: [], endpoints: [{ ...VECTORS, keyless: true }] }, holding(NAS, "nas", false)] }
 const STALE_STATUS = 412
 const OWN_REVISION = "r1"
+const OTHER_MODEL = "other"
+const ownEndpoint = (name: string): Endpoint => ({ name, protocol: "openai", base_url: "http://127.0.0.1:11434/v1", model: "nomic", dimensions: null, key: "none", allow_http: true, preset: null, source: "own", problem: null })
+const ownModels = (active: string | null): ModelsReply => {
+  const none = { active: null, applies: "now" as const, protocols: ["openai"], endpoints: [], presets: [] }
+  return { revision: OWN_REVISION, decisions: none, embeddings: { ...none, active, endpoints: [ownEndpoint(VECTORS.name), ownEndpoint(OTHER_MODEL)] } }
+}
 const ownCredentials = (lendOnly: boolean, orderable = true, takesLendOnly = orderable): Credentials => ({
   revision: OWN_REVISION,
   across: [],
@@ -66,12 +73,17 @@ const settled = () => act(async () => { await new Promise((resolve) => setTimeou
 /** The hub's credentials page with `answer` behind the assignments path, and every change sent to it, with the Manage
  * nodes dialog of its first credential open, or of its first model when it has `models`. `own` answers the hub's own
  * credentials list, and changes sent to it are noted with their path and answered by `ownChanged`. */
-async function mount(answer: (sent: Sent) => Response, models: FleetHubEndpoint[] = [], own?: () => Credentials, ownChanged = OWN_CHANGED) {
+async function mount(answer: (sent: Sent) => Response, models: FleetHubEndpoint[] = [], own?: () => Credentials, ownChanged = OWN_CHANGED, ownModels?: () => ModelsReply) {
   const sent: Sent[] = []
   const store = createAppStore({
     fetch: async (requested, init) => {
       const path = String(requested)
       if (path === NODES_PATH) return Response.json(NODES)
+      if (ownModels && path === modelsPath(SELF_NODE)) return Response.json(ownModels())
+      if (ownModels && path === classPath(SELF_NODE, VECTORS.class)) {
+        sent.push({ path, method: init?.method ?? "GET", ifMatch: new Headers(init?.headers).get("If-Match"), body: JSON.parse(String(init?.body)) as unknown })
+        return ownChanged()
+      }
       if (own && path === credentialsPath(SELF_NODE)) return Response.json(own())
       if (own && path === providerCredentialsPath(SELF_NODE, WORK.provider)) {
         sent.push({ path, method: init?.method ?? "GET", ifMatch: new Headers(init?.headers).get("If-Match"), body: JSON.parse(String(init?.body)) as unknown })
@@ -352,6 +364,32 @@ test.each([
 
   expect([hubBox().getAttribute("aria-checked"), hubBox().disabled]).toEqual(["true", true])
   expect(testId("manage-nodes-hub").textContent).toContain(NOT_SAVED_HERE)
+})
+
+test.each([
+  ["switches this hub's embeddings to it from another model", OTHER_MODEL, false, hubModelWords(VECTORS.class, OTHER_MODEL).review.on, { active: VECTORS.name, source: "own" }, "on"],
+  ["turns this hub's embeddings off when it is the model in use", VECTORS.name, true, hubModelWords(VECTORS.class, VECTORS.name).review.off, { active: null }, "off"],
+] as const)("This hub's row of a model %s, at the revision read", async (_, active, checked, review, body, outcome) => {
+  let own = ownModels(active)
+  const sent = await mount(() => Response.json(ASSIGNMENTS), [MODEL], undefined, OWN_CHANGED, () => own)
+
+  expect(hubBox().getAttribute("aria-checked")).toBe(String(checked))
+  await click(hubBox())
+  await click(testId("manage-nodes-review"))
+  expect(testId("manage-nodes-hub-change").textContent).toBe(review)
+  own = ownModels(checked ? null : VECTORS.name)
+  await click(testId("manage-nodes-save"))
+
+  expect(sent).toEqual([{ path: classPath(SELF_NODE, VECTORS.class), method: "PUT", ifMatch: `"${OWN_REVISION}"`, body }])
+  expect(testId("manage-nodes-hub-result").getAttribute("data-outcome")).toBe(outcome)
+  expect(document.querySelector('[data-testid="hub-model-used-here"]')?.textContent).toEqual(checked ? undefined : USED_ON_THIS_HUB)
+})
+
+test("a model the hub keeps to itself still opens Manage nodes for This hub's row", async () => {
+  await mount(() => Response.json(ASSIGNMENTS), [{ ...MODEL, lendable: false, nodes: [], reason: "its key comes from a variable" }], undefined, OWN_CHANGED, () => ownModels(null))
+
+  expect([hubBox().getAttribute("aria-checked"), hubBox().disabled]).toEqual(["false", false])
+  expect(testId("manage-nodes-none").textContent).toBe("its key comes from a variable")
 })
 
 test("lend only is cleared on any entry, so this hub can use one that no longer takes it again", async () => {
