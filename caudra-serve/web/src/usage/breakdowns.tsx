@@ -6,7 +6,7 @@ import { Card, CardContent, CardHeader, CardTitle } from "#web/components/ui/car
 import { ChartContainer, type ChartConfig } from "#web/components/ui/chart"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "#web/components/ui/tabs"
 import { useReducedMotion } from "#web/hooks/use-reduced-motion"
-import { keyLabel, OTHER_COLOR, seriesColor, StackBody, StackHead, StackRow, StackTable, Td, Th } from "#web/usage/parts"
+import { keyColors, keyLabel, OTHER_COLOR, StackBody, StackHead, StackRow, StackTable, Td, Th } from "#web/usage/parts"
 import { CHART_KEYS, rowValue, sliceTokens, type MergedBreakdown, type UsageRow } from "@/usage/fleet"
 import { cacheHitRate, formatCost, formatCount, formatShare, toPercent } from "@/usage/format"
 import { BREAKDOWNS, DEFAULT_TAB, type BreakdownKey, type Measure, type Payer } from "@/usage/query"
@@ -78,7 +78,7 @@ function BreakdownTable({ dimension, breakdown, measure, payer, aggregate, onPic
   const value = rowValue(measure, payer)
   const total = breakdown.rows.reduce((sum, row) => sum + value(row), breakdown.other === null ? 0 : value(breakdown.other))
   const shares = [...breakdown.rows].sort((left, right) => value(right) - value(left))
-  const colours = new Map(shares.slice(0, CHART_KEYS).map((row, index) => [row.key, seriesColor(index)]))
+  const colours = keyColors(shares.slice(0, CHART_KEYS).map((row) => row.key))
   const rest = shares.slice(CHART_KEYS).reduce((sum, row) => sum + value(row), breakdown.other === null ? 0 : value(breakdown.other))
   const donut = [
     ...shares.slice(0, CHART_KEYS).filter((row) => value(row) > 0).map((row) => ({ key: row.key, label: row.label || OTHER, value: value(row), fill: colours.get(row.key)! })),
