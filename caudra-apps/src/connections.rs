@@ -500,6 +500,7 @@ mod tests {
             host,
             limits: &AppLimits::default(),
             bindings,
+            handler: false,
         })
     }
 

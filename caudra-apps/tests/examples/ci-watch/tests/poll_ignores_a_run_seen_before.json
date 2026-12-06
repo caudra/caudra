@@ -1,0 +1,42 @@
+{
+  "trigger": "poll",
+  "state": {
+    "watch": {
+      "repo": "acme/app",
+      "branch": "main",
+      "cwd": "/home/alice/app",
+      "handled": [
+        42
+      ]
+    }
+  },
+  "connections": [
+    {
+      "role": "code",
+      "request": {
+        "method": "GET",
+        "path": "repos/acme/app/actions/runs",
+        "query": {
+          "branch": "main",
+          "per_page": "1"
+        }
+      },
+      "response": {
+        "json": {
+          "workflow_runs": [
+            {
+              "id": 42,
+              "conclusion": "failure",
+              "display_title": "Bump deps",
+              "html_url": "https://github.com/acme/app/actions/runs/42",
+              "head_branch": "main"
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "expect": {
+    "result": "nothing new"
+  }
+}

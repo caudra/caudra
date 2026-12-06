@@ -5,19 +5,24 @@
 use std::collections::HashSet;
 use std::net::IpAddr;
 use std::ops::Range;
+use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use caudra_integrations::registry;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use url::{Host, Url};
 use workcell_js_runtime::{HeaderError, ScalarKind, parse_header};
 use workcell_syntax_runtime::{Grammar, Node, ParseOptions, SyntaxRuntime};
 
 use crate::host::Method;
+use crate::schedule::{Cron, resolve_timezone};
 
 pub const META_VARIABLE: &str = "meta";
+/// A trigger's handler is the exported function of its name after this prefix.
+pub const HANDLER_PREFIX: &str = "on_";
+pub const MAX_TRIGGERS: usize = 16;
 pub const MAX_SOURCE_BYTES: usize = 256 * 1024;
 pub const MAX_NAME_BYTES: usize = 32;
 pub const MAX_TOOL_NAME_BYTES: usize = 64;
@@ -61,6 +66,14 @@ const FIELD_APPS: &str = "apps";
 const FIELD_SERVICE: &str = "service";
 const FIELD_WRITE: &str = "write";
 const FIELD_STATE_VERSION: &str = "state_version";
+const FIELD_TRIGGERS: &str = "triggers";
+const FIELD_SCHEDULE: &str = "schedule";
+const FIELD_WEBHOOK: &str = "webhook";
+const FIELD_CRON: &str = "cron";
+const FIELD_TZ: &str = "tz";
+const FIELD_SECRET: &str = "secret";
+const FIELD_SESSIONS: &str = "sessions";
+const FIELD_CWD: &str = "cwd";
 
 pub const INVALID_NAME: &str =
     "must be a lowercase identifier: a letter, then letters, digits or `_`, at most 32 bytes";
@@ -86,6 +99,16 @@ pub const UNKNOWN_SERVICE: &str = "is not a service Caudra connects to; one of";
 pub const SAFE_WRITE: &str =
     "lists GET or HEAD, which every role may send: list only POST, PUT, PATCH or DELETE";
 pub const STATE_VERSION_RANGE: &str = "must be a non-negative integer that fits 32 bits";
+pub const INVALID_TRIGGER: &str =
+    "must be a lowercase identifier: a letter, then letters, digits or `_`, at most 32 bytes";
+pub const TOO_MANY_TRIGGERS: &str = "holds more than 16 triggers";
+pub const TRIGGER_SHAPE: &str = "must be { schedule: { cron: \"0 9 * * mon-fri\", tz?: \"Europe/Berlin\" } } or { webhook: { secret: \"HOOK_SECRET\", scheme?: \"caudra\" | \"github\" } }";
+pub const SESSIONS_SHAPE: &str =
+    "must be { cwd: [\"/absolute/root\"] }, the directories a commissioned session may work under";
+pub const NO_ROOTS: &str = "must name at least one directory";
+pub const INVALID_ROOT: &str = "must be an absolute path without `.` or `..` components";
+pub const HANDLER_COLLISION: &str =
+    "is also the handler of a trigger: rename the tool or the trigger";
 
 /// JavaScript's reserved words, and the globals no binding may shadow.
 const RESERVED_WORDS: [&str; 48] = [
@@ -150,6 +173,79 @@ pub struct AppMeta {
     pub uses: Uses,
     /// The layout of the app's state, which only moves forward.
     pub state_version: u32,
+    /// In the order the header declares them.
+    pub triggers: Vec<TriggerSpec>,
+}
+
+/// Something that runs a handler without a chat, under `caudra serve`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TriggerSpec {
+    pub name: String,
+    #[serde(flatten)]
+    pub kind: TriggerKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum TriggerKind {
+    /// A five-field cron expression, read in `tz` or the system zone.
+    Schedule { cron: String, tz: Option<String> },
+    /// `POST /apps/hooks/<app>/<trigger>`, signed with the secret named `secret` the way
+    /// `scheme` signs.
+    Webhook {
+        secret: String,
+        scheme: WebhookScheme,
+    },
+}
+
+/// How a webhook's deliveries are signed, pinned per trigger so a delivery signed another way
+/// is turned away.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WebhookScheme {
+    /// `X-Caudra-Signature-256` over the timestamp, method, path and body, with
+    /// `X-Caudra-Timestamp`: fresh and bound to the hook it was sent to.
+    #[default]
+    Caudra,
+    /// `X-Hub-Signature-256` over the body alone, as GitHub, Gitea and Forgejo send.
+    Github,
+}
+
+impl WebhookScheme {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Caudra => "caudra",
+            Self::Github => "github",
+        }
+    }
+}
+
+impl TriggerSpec {
+    /// The exported function the trigger runs.
+    pub fn handler(&self) -> String {
+        format!("{HANDLER_PREFIX}{}", self.name)
+    }
+
+    /// The handler as the engine runs it: a call that may write, with the event as its input.
+    pub(crate) fn tool(&self) -> ToolSpec {
+        ToolSpec {
+            name: self.handler(),
+            description: format!("{} trigger {}", self.kind.as_str(), self.name),
+            input: json!({ "type": "object" }),
+            output: None,
+            read_only: false,
+            destructive: false,
+        }
+    }
+}
+
+impl TriggerKind {
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Schedule { .. } => "schedule",
+            Self::Webhook { .. } => "webhook",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -174,6 +270,16 @@ pub struct Uses {
     pub secrets: Vec<String>,
     /// Connections the tools reach through `ctx.connections`, by role.
     pub connections: Vec<Role>,
+    /// Trigger handlers may open sessions through `ctx.sessions`, working under these roots.
+    pub sessions: Option<Sessions>,
+}
+
+/// What `ctx.sessions` may open.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Sessions {
+    /// Absolute directories, each with no `.` or `..` component; a session works in one of
+    /// them or below.
+    pub cwd: Vec<String>,
 }
 
 /// A connection an app asks for: the name its tools use, the service, and the methods
@@ -218,7 +324,11 @@ pub enum MetaError {
     UnsupportedStatement { line: usize, what: &'static str },
     #[error("meta.tools.{0} has no exported function of that name")]
     MissingExport(String),
-    #[error("line {line}: the exported function {name} is not declared in meta.tools")]
+    #[error("meta.triggers.{trigger} has no exported function {handler}")]
+    MissingHandler { trigger: String, handler: String },
+    #[error(
+        "line {line}: the exported function {name} is neither a tool in meta.tools nor a trigger's handler"
+    )]
     UndeclaredExport { name: String, line: usize },
     #[error("line {line}: {name} is exported twice")]
     DuplicateExport { name: String, line: usize },
@@ -237,6 +347,16 @@ impl AppMeta {
     pub fn tool(&self, name: &str) -> Option<&ToolSpec> {
         self.tools.iter().find(|tool| tool.name == name)
     }
+
+    pub fn trigger(&self, name: &str) -> Option<&TriggerSpec> {
+        self.triggers.iter().find(|trigger| trigger.name == name)
+    }
+
+    fn handles(&self, export: &str) -> bool {
+        self.triggers
+            .iter()
+            .any(|trigger| trigger.handler() == export)
+    }
 }
 
 #[derive(Deserialize)]
@@ -247,6 +367,27 @@ struct RawMeta {
     tools: Map<String, Value>,
     uses: Option<Value>,
     state_version: Option<i64>,
+    triggers: Option<Map<String, Value>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "snake_case")]
+enum RawTrigger {
+    Schedule {
+        cron: String,
+        tz: Option<String>,
+    },
+    Webhook {
+        secret: String,
+        #[serde(default)]
+        scheme: WebhookScheme,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawSessions {
+    cwd: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -280,6 +421,7 @@ struct RawUses {
     connections: Map<String, Value>,
     #[serde(default)]
     apps: Vec<Value>,
+    sessions: Option<Value>,
 }
 
 /// An exported function: its name and the byte range of its `export` keyword.
@@ -305,8 +447,23 @@ pub fn parse_app(source: &str) -> Result<ParsedApp, MetaError> {
             return Err(MetaError::MissingExport(tool.name.clone()));
         }
     }
+    for trigger in &meta.triggers {
+        let handler = trigger.handler();
+        if meta.tool(&handler).is_some() {
+            return Err(invalid(
+                &field(&field(META_VARIABLE, FIELD_TOOLS), &handler),
+                HANDLER_COLLISION,
+            ));
+        }
+        if !exports.iter().any(|export| export.name == handler) {
+            return Err(MetaError::MissingHandler {
+                trigger: trigger.name.clone(),
+                handler,
+            });
+        }
+    }
     for (index, export) in exports.iter().enumerate() {
-        if meta.tool(&export.name).is_none() {
+        if meta.tool(&export.name).is_none() && !meta.handles(&export.name) {
             return Err(MetaError::UndeclaredExport {
                 name: export.name.clone(),
                 line: export.line,
@@ -417,13 +574,57 @@ fn meta_from(header: Value) -> Result<AppMeta, MetaError> {
         })
         .transpose()?
         .unwrap_or_default();
+    let triggers = triggers(&path(FIELD_TRIGGERS), raw.triggers.unwrap_or_default())?;
     Ok(AppMeta {
         name: raw.name,
         description: raw.description,
         tools,
         uses,
         state_version,
+        triggers,
     })
+}
+
+/// Each trigger of `meta.triggers`, its cron expression and zone or its secret's name checked.
+fn triggers(path: &str, given: Map<String, Value>) -> Result<Vec<TriggerSpec>, MetaError> {
+    if given.len() > MAX_TRIGGERS {
+        return Err(invalid(path, TOO_MANY_TRIGGERS));
+    }
+    given
+        .into_iter()
+        .map(|(name, value)| {
+            let path = field(path, &name);
+            if !is_app_name(&name) || is_reserved(&name) {
+                return Err(invalid(&path, INVALID_TRIGGER));
+            }
+            let raw: RawTrigger =
+                serde_json::from_value(value).map_err(|_| invalid(&path, TRIGGER_SHAPE))?;
+            let kind = match raw {
+                RawTrigger::Schedule { cron, tz } => {
+                    let schedule = field(&path, FIELD_SCHEDULE);
+                    cron.parse::<Cron>().map_err(|error| {
+                        invalid(&field(&schedule, FIELD_CRON), error.to_string())
+                    })?;
+                    if let Some(tz) = &tz {
+                        resolve_timezone(Some(tz)).map_err(|error| {
+                            invalid(&field(&schedule, FIELD_TZ), error.to_string())
+                        })?;
+                    }
+                    TriggerKind::Schedule { cron, tz }
+                }
+                RawTrigger::Webhook { secret, scheme } => {
+                    if !is_secret_name(&secret) {
+                        return Err(invalid(
+                            &field(&field(&path, FIELD_WEBHOOK), FIELD_SECRET),
+                            INVALID_SECRET,
+                        ));
+                    }
+                    TriggerKind::Webhook { secret, scheme }
+                }
+            };
+            Ok(TriggerSpec { name, kind })
+        })
+        .collect()
 }
 
 fn parse_tool(path: &str, name: String, value: Value) -> Result<ToolSpec, MetaError> {
@@ -465,7 +666,42 @@ fn parse_uses(path: &str, value: Value) -> Result<Uses, MetaError> {
             }
         })?,
         connections: roles(&field(path, FIELD_CONNECTIONS), raw.connections)?,
+        sessions: raw
+            .sessions
+            .map(|sessions| parse_sessions(&field(path, FIELD_SESSIONS), sessions))
+            .transpose()?,
     })
+}
+
+/// `meta.uses.sessions`: the roots a commissioned session may work under.
+fn parse_sessions(path: &str, value: Value) -> Result<Sessions, MetaError> {
+    let raw: RawSessions =
+        serde_json::from_value(value).map_err(|_| invalid(path, SESSIONS_SHAPE))?;
+    let path = field(path, FIELD_CWD);
+    if raw.cwd.is_empty() {
+        return Err(invalid(&path, NO_ROOTS));
+    }
+    let cwd = entries(&path, raw.cwd, |path, root| {
+        match is_plain_absolute(&root) {
+            true => Ok(root),
+            false => Err(invalid(path, INVALID_ROOT)),
+        }
+    })?;
+    Ok(Sessions { cwd })
+}
+
+/// An absolute path written as its components: no `.` or `..` to resolve, and no repeated or
+/// trailing separator.
+pub fn is_plain_absolute(path: &str) -> bool {
+    let path = Path::new(path);
+    path.is_absolute()
+        && path.components().all(|part| {
+            matches!(
+                part,
+                Component::RootDir | Component::Prefix(_) | Component::Normal(_)
+            )
+        })
+        && path.components().collect::<PathBuf>().as_os_str() == path.as_os_str()
 }
 
 /// Each role of `meta.uses.connections`, as a service name or `{ service, write }`.
@@ -783,6 +1019,89 @@ mod tests {
     #[test_case("import x from \"y\";" => matches MetaError::UnsupportedStatement { .. } ; "import")]
     fn only_tool_functions_are_exported(extra: &str) -> MetaError {
         parse_app(&format!("{}\n{extra}\n", with_tool(""))).unwrap_err()
+    }
+
+    #[test]
+    fn triggers_keep_their_order_and_export_their_handlers() {
+        let source = format!(
+            "{}\nexport async function on_nightly() {{}}\nexport async function on_ci() {{}}\n",
+            with_tool(
+                ", triggers: { nightly: { schedule: { cron: \"@daily\", tz: \"UTC\" } }, ci: { webhook: { secret: \"CI_HOOK\", scheme: \"github\" } } }, uses: { sessions: { cwd: [\"/srv/work\"] } }"
+            )
+        );
+
+        let meta = parse_app(&source).unwrap().meta;
+
+        assert_eq!(
+            meta.triggers,
+            [
+                TriggerSpec {
+                    name: "nightly".to_owned(),
+                    kind: TriggerKind::Schedule {
+                        cron: "@daily".to_owned(),
+                        tz: Some("UTC".to_owned()),
+                    },
+                },
+                TriggerSpec {
+                    name: "ci".to_owned(),
+                    kind: TriggerKind::Webhook {
+                        secret: "CI_HOOK".to_owned(),
+                        scheme: WebhookScheme::Github,
+                    },
+                },
+            ]
+        );
+        assert_eq!(
+            meta.uses.sessions,
+            Some(Sessions {
+                cwd: vec!["/srv/work".to_owned()]
+            })
+        );
+    }
+
+    #[test_case(", triggers: { Nightly: { schedule: { cron: \"@daily\" } } }", "meta.triggers.Nightly", INVALID_TRIGGER ; "upper_case_name")]
+    #[test_case(", triggers: { nightly: { every: \"1h\" } }", "meta.triggers.nightly", TRIGGER_SHAPE ; "unknown_kind")]
+    #[test_case(", triggers: { nightly: { webhook: { secret: \"hook\" } } }", "meta.triggers.nightly.webhook.secret", INVALID_SECRET ; "lower_case_secret")]
+    #[test_case(", triggers: { nightly: { webhook: { secret: \"HOOK\", scheme: \"gitlab\" } } }", "meta.triggers.nightly", TRIGGER_SHAPE ; "unknown_scheme")]
+    #[test_case(", uses: { sessions: true }", "meta.uses.sessions", SESSIONS_SHAPE ; "sessions_as_a_flag")]
+    #[test_case(", uses: { sessions: { cwd: [] } }", "meta.uses.sessions.cwd", NO_ROOTS ; "no_roots")]
+    #[test_case(", uses: { sessions: { cwd: [\"work\"] } }", "meta.uses.sessions.cwd[0]", INVALID_ROOT ; "relative_root")]
+    #[test_case(", uses: { sessions: { cwd: [\"/srv/../etc\"] } }", "meta.uses.sessions.cwd[0]", INVALID_ROOT ; "parent_in_root")]
+    #[test_case(", uses: { sessions: { cwd: [\"/srv/./work\"] } }", "meta.uses.sessions.cwd[0]", INVALID_ROOT ; "dot_in_root")]
+    fn an_invalid_trigger_names_its_path(extra: &str, path: &str, expected: &str) {
+        let (found_path, found_reason) = reason(&with_tool(extra));
+        assert_eq!(found_path, path);
+        assert_eq!(found_reason, expected);
+    }
+
+    #[test_case("{ cron: \"61 * * * *\" }", "meta.triggers.nightly.schedule.cron", "out of its range" ; "bad_cron")]
+    #[test_case("{ cron: \"@daily\", tz: \"Mars/Base\" }", "meta.triggers.nightly.schedule.tz", "Mars/Base" ; "unknown_zone")]
+    fn an_invalid_schedule_says_why(schedule: &str, path: &str, mention: &str) {
+        let (found_path, found_reason) = reason(&with_tool(&format!(
+            ", triggers: {{ nightly: {{ schedule: {schedule} }} }}"
+        )));
+        assert_eq!(found_path, path);
+        assert!(found_reason.contains(mention), "{found_reason}");
+    }
+
+    #[test]
+    fn a_trigger_without_its_handler_is_refused() {
+        let source = with_tool(", triggers: { nightly: { schedule: { cron: \"@daily\" } } }");
+        assert_eq!(
+            parse_app(&source),
+            Err(MetaError::MissingHandler {
+                trigger: "nightly".to_owned(),
+                handler: "on_nightly".to_owned(),
+            })
+        );
+    }
+
+    #[test]
+    fn a_tool_named_like_a_handler_is_refused() {
+        let source = "export const meta = { name: \"notes\", description: \"d\", tools: { on_nightly: { description: \"a\", input: { type: \"object\" } } }, triggers: { nightly: { schedule: { cron: \"@daily\" } } } };\nexport async function on_nightly() {}\n";
+        let (path, reason) = reason(source);
+        assert_eq!(path, "meta.tools.on_nightly");
+        assert_eq!(reason, HANDLER_COLLISION);
     }
 
     #[test]

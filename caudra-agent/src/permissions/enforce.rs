@@ -196,8 +196,8 @@ impl PermissionError {
 pub enum UnaskedStanding {
     /// The rules, the mode or the default let it run.
     Allows,
-    /// A rule, or the request itself, asks about every call.
-    Asks,
+    /// A rule, or the request itself, asks about every call, for this reason.
+    Asks(PromptReason),
     /// Nothing settles it, so enforcing it would ask.
     Unsettled,
     /// The rules or the default refuse it.
@@ -808,7 +808,7 @@ impl PermissionManager {
             )),
             Ok(policy) if policy.automatic => UnaskedStanding::Allows,
             Ok(policy) if policy.coverage.must_prompt || context.force_prompt => {
-                UnaskedStanding::Asks
+                UnaskedStanding::Asks(policy.reason)
             }
             Ok(_) => UnaskedStanding::Unsettled,
         })

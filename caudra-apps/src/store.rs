@@ -5,11 +5,16 @@
 //!
 //! The active file is replaced atomically through [`PrivateFile`], under its exclusive lock,
 //! taken with bounded retries and never waited on. Publishing compares and swaps the active
-//! revision. Unreferenced objects are not collected yet.
+//! revision. Unreferenced objects are not collected yet. The active file also keeps, for each
+//! trigger of the active revision, the fingerprint of its definition and when that definition
+//! became active, so the scheduler never records an occurrence from before it, and a reader
+//! that holds the shared lock sees the active revision no publish can change under it.
 //!
 //! A revision's compiled UI is a tree of its own in the same object store, which
 //! `<name>/ui/<digest>` names with the compiler ABI it was built under.
 
+use std::collections::BTreeMap;
+use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::thread;
@@ -22,8 +27,9 @@ use workcell_snapshot_store::{
 };
 
 use crate::bundle::{Bundle, BundleError, MAX_FILE_BYTES};
-use crate::meta::{MetaError, is_app_name, parse_app};
+use crate::meta::{AppMeta, MetaError, is_app_name, parse_app};
 use crate::tree::write_tree;
+use crate::triggers::definitions;
 use crate::ui::UiModules;
 
 const OBJECTS_DIR: &str = ".objects";
@@ -52,6 +58,35 @@ pub struct Revision {
     pub state_version: u32,
 }
 
+/// When the definition of one trigger became active.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Activation {
+    /// See [`crate::triggers::definition`].
+    pub definition: String,
+    /// Unix milliseconds.
+    pub since: u64,
+}
+
+/// The active revision of an app and when each of its triggers' definitions became active.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Active {
+    pub revision: Revision,
+    /// By trigger name. A file older than these records has none, and a trigger missing here
+    /// counts as active since its revision was published.
+    pub triggers: BTreeMap<String, Activation>,
+}
+
+impl Active {
+    /// When the trigger `name`, defined as `definition` now, became active.
+    pub fn since(&self, name: &str, definition: &str) -> u64 {
+        self.triggers
+            .get(name)
+            .filter(|activation| activation.definition == definition)
+            .map_or(self.revision.published_at, |activation| activation.since)
+    }
+}
+
 /// What publishing or rolling back changed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Published {
@@ -65,6 +100,8 @@ struct ActiveFile {
     active: String,
     /// Oldest first, each digest once.
     history: Vec<Revision>,
+    #[serde(default)]
+    triggers: BTreeMap<String, Activation>,
 }
 
 /// Where a revision's compiled UI is, and the compiler ABI that built it.
@@ -151,6 +188,7 @@ impl RevisionStore {
             .map_err(StoreError::from)?
             .meta;
         let digest = bundle.digest();
+        let defined = definitions(&meta);
         let tree = self.write(bundle)?;
         let revision = Revision {
             digest: digest.clone(),
@@ -170,6 +208,7 @@ impl RevisionStore {
             }
             admit(&revision)?;
             let mut next = active.unwrap_or_default();
+            next.triggers = activate(&next.triggers, &defined, revision.published_at);
             next.history.retain(|kept| kept.digest != digest);
             next.history.push(revision.clone());
             let excess = next.history.len().saturating_sub(MAX_HISTORY);
@@ -194,6 +233,7 @@ impl RevisionStore {
         expected: &str,
         admit: impl Fn(&Revision) -> Result<(), E>,
     ) -> Result<Published, E> {
+        let defined = self.definitions(&self.revision(name, Some(digest))?)?;
         self.update(name, |active| {
             let mut active = active.ok_or_else(|| StoreError::NotPublished(name.to_owned()))?;
             if active.active != expected {
@@ -213,6 +253,7 @@ impl RevisionStore {
                     digest: digest.to_owned(),
                 })?;
             admit(target)?;
+            active.triggers = activate(&active.triggers, &defined, now_ms());
             let previous = std::mem::replace(&mut active.active, digest.to_owned());
             Ok((
                 active,
@@ -225,15 +266,56 @@ impl RevisionStore {
     }
 
     pub fn active(&self, name: &str) -> Result<Option<Revision>, StoreError> {
+        Ok(self.activations(name)?.map(|active| active.revision))
+    }
+
+    /// The active revision and when its triggers' definitions became active.
+    pub fn activations(&self, name: &str) -> Result<Option<Active>, StoreError> {
         let Some(active) = self.load(name)? else {
             return Ok(None);
         };
-        active
+        let revision = active
             .history
             .into_iter()
             .find(|revision| revision.digest == active.active)
-            .map(Some)
-            .ok_or_else(|| StoreError::Corrupt(name.to_owned()))
+            .ok_or_else(|| StoreError::Corrupt(name.to_owned()))?;
+        Ok(Some(Active {
+            revision,
+            triggers: active.triggers,
+        }))
+    }
+
+    /// Runs `read` on the app's active revision while holding the shared lock of its active
+    /// file, so no publish or rollback changes the revision until `read` returns. The lock is
+    /// taken with bounded retries, as a publish takes it.
+    pub fn while_active<T, E: From<StoreError>>(
+        &self,
+        name: &str,
+        read: impl FnOnce(Option<Active>) -> Result<T, E>,
+    ) -> Result<T, E> {
+        let _shared = self.shared_lock(name)?;
+        read(self.activations(name)?)
+    }
+
+    fn shared_lock(&self, name: &str) -> Result<File, StoreError> {
+        let file = self.active_file(name)?;
+        let mut attempts = 0;
+        loop {
+            match file.try_lease(false) {
+                Err(PrivateFileError::Busy) if attempts < LOCK_ATTEMPTS => {
+                    attempts += 1;
+                    thread::sleep(LOCK_BACKOFF);
+                }
+                leased => return Ok(leased?),
+            }
+        }
+    }
+
+    /// The definitions of `revision`'s triggers.
+    fn definitions(&self, revision: &Revision) -> Result<BTreeMap<String, String>, StoreError> {
+        let bundle = self.bundle(revision)?;
+        let meta: AppMeta = parse_app(bundle.source()?)?.meta;
+        Ok(definitions(&meta))
     }
 
     /// The app's revisions, newest first.
@@ -477,6 +559,31 @@ impl RevisionStore {
             }
         }
     }
+}
+
+/// The activations of `defined`, the triggers of a revision becoming active at `now`: each
+/// keeps when it became active while its definition is the one `before` holds.
+fn activate(
+    before: &BTreeMap<String, Activation>,
+    defined: &BTreeMap<String, String>,
+    now: u64,
+) -> BTreeMap<String, Activation> {
+    defined
+        .iter()
+        .map(|(name, definition)| {
+            let since = before
+                .get(name)
+                .filter(|kept| &kept.definition == definition)
+                .map_or(now, |kept| kept.since);
+            (
+                name.clone(),
+                Activation {
+                    definition: definition.clone(),
+                    since,
+                },
+            )
+        })
+        .collect()
 }
 
 fn decode(name: &str, data: Option<&[u8]>) -> Result<Option<ActiveFile>, StoreError> {

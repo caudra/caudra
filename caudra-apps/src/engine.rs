@@ -22,9 +22,10 @@ use workcell_js_runtime::{
 };
 
 use crate::connections;
-use crate::host::{AppHost, FailureKind, Method, Redactor};
+use crate::host::{AppHost, CommissionRequest, FailureKind, Method, Redactor};
 use crate::http::{self, Refusal as HttpRefusal};
 use crate::meta::{AppMeta, MetaError, ToolSpec, Uses, compile_schema, parse_app};
+use crate::sessions;
 use crate::state::{Committed, DEFAULT_LIST_LIMIT, Op, Overlay, STATE_TOO_LARGE, StateError};
 
 /// The `ctx` API every app is checked against.
@@ -56,6 +57,7 @@ const SYNC_BATCH: &str = "state_batch";
 const SYNC_HTTP: &str = "http";
 const SYNC_ROLES: &str = "roles";
 const SYNC_CONNECTION: &str = "connection";
+const SYNC_COMMISSION: &str = "commission";
 
 pub const POLLS_EXCEEDED: &str = "the call used up its compute budget";
 pub const WALL_TIME_EXCEEDED: &str = "the call ran past its wall-time limit";
@@ -119,6 +121,20 @@ pub enum Effect {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<FailureKind>,
         /// `unknown` when a write may have reached the service before the call gave up on it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        outcome: Option<Outcome>,
+    },
+    /// A session a trigger's handler opened. Never holds the prompt.
+    Commission {
+        cwd: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<FailureKind>,
+        /// `unknown` when the session may have opened, or taken its prompt, before the call
+        /// gave up on it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         outcome: Option<Outcome>,
     },
@@ -197,6 +213,8 @@ pub(crate) struct Call<'a> {
     pub(crate) limits: &'a AppLimits,
     /// The installation's roles bound to connections, with their grants.
     pub(crate) bindings: &'a [AppBinding],
+    /// A trigger's handler runs, rather than a tool.
+    pub(crate) handler: bool,
 }
 
 /// What a call came to. `writes` is empty unless it returned a result.
@@ -211,6 +229,7 @@ pub(crate) struct Execution {
 enum Outbound {
     Http(http::Pending),
     Connection(connections::Pending),
+    Commission(CommissionRequest),
 }
 
 /// What a `ctx` call came to: its reply, a failure the tool may catch, or the end of the call.
@@ -226,6 +245,8 @@ struct Shared {
     uses: Uses,
     bindings: Vec<AppBinding>,
     read_only: bool,
+    handler: bool,
+    commissions: u32,
     limits: AppLimits,
     calls: u32,
     logs: Vec<String>,
@@ -449,6 +470,7 @@ pub(crate) fn execute(call: Call<'_>) -> Execution {
         host,
         limits,
         bindings,
+        handler,
     } = call;
     let shared = Arc::new(Mutex::new(Shared {
         input,
@@ -459,6 +481,8 @@ pub(crate) fn execute(call: Call<'_>) -> Execution {
         uses: program.meta.uses.clone(),
         bindings: bindings.to_vec(),
         read_only: tool.read_only,
+        handler,
+        commissions: 0,
         limits: limits.clone(),
         calls: 0,
         logs: Vec::new(),
@@ -543,6 +567,19 @@ pub(crate) fn execute(call: Call<'_>) -> Execution {
                     error,
                     outcome,
                 },
+                Effect::Commission {
+                    cwd,
+                    model,
+                    session,
+                    error,
+                    outcome,
+                } => Effect::Commission {
+                    cwd: redactor.text(&cwd),
+                    model,
+                    session,
+                    error,
+                    outcome,
+                },
             })
             .collect(),
         logs: shared.logs.iter().map(|line| redactor.text(line)).collect(),
@@ -597,6 +634,7 @@ fn drive(
             Outbound::Connection(pending) => {
                 connections::perform(pending, host, time_left, redactor)
             }
+            Outbound::Commission(request) => sessions::perform(request, host, time_left, redactor),
         };
         effects.push(performed.effect);
         if let Some(halt) = performed.halt {
@@ -758,6 +796,13 @@ impl Shared {
                 )
                 .map_err(refused)?;
                 self.pending.push_back(Outbound::Connection(pending));
+                Ok(Value::Null)
+            }
+            SYNC_COMMISSION => {
+                let request = sessions::check(take(0), &self.uses, self.handler, self.commissions)
+                    .map_err(refused)?;
+                self.commissions += 1;
+                self.pending.push_back(Outbound::Commission(request));
                 Ok(Value::Null)
             }
             other => Err(Refusal::Stop(
@@ -939,6 +984,7 @@ mod tests {
             host,
             limits: &limits,
             bindings: &[],
+            handler: false,
         })
     }
 

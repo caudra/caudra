@@ -9,7 +9,9 @@ use std::fmt;
 use std::str::FromStr;
 
 use rusqlite::types::Value as SqlValue;
-use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
+use rusqlite::{
+    Connection, OptionalExtension, Params, Row, Transaction, TransactionBehavior, params,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -33,6 +35,12 @@ const STATUS_FIELD: &str = "app_runs.status";
 const STARTED_AT_FIELD: &str = "app_runs.started_at";
 const FINISHED_AT_FIELD: &str = "app_runs.finished_at";
 const GRANTED_AT_FIELD: &str = "app_bindings.granted_at";
+const SCHEDULED_FOR_FIELD: &str = "app_occurrences.scheduled_for";
+const OCCURRENCE_STATUS_FIELD: &str = "app_occurrences.status";
+const OCCURRENCE_KIND_FIELD: &str = "app_occurrences.kind";
+/// Why an occurrence whose leases kept expiring before its run started failed.
+pub const LEASES_EXHAUSTED: &str =
+    "the scheduler leased it its maximum number of times without starting its run";
 const CONFLICT_ERROR: &str = "state_conflict";
 const LIMIT_ERROR: &str = "state_limit";
 const STATE_VERSION_ERROR: &str = "state_version";
@@ -88,6 +96,31 @@ CREATE TABLE app_ui_approvals (
     approved_at  INTEGER NOT NULL,
     PRIMARY KEY (installation, tool)
 ) STRICT, WITHOUT ROWID;
+CREATE TABLE app_occurrences (
+    id            INTEGER PRIMARY KEY,
+    installation  BLOB NOT NULL REFERENCES app_installations(id) ON DELETE CASCADE,
+    trigger_name  TEXT NOT NULL,
+    kind          TEXT NOT NULL CHECK(kind IN ('schedule', 'webhook')),
+    definition    TEXT NOT NULL,
+    occurrence    TEXT NOT NULL,
+    scheduled_for INTEGER NOT NULL,
+    status        TEXT NOT NULL CHECK(status IN ('pending', 'leased', 'started', 'completed', 'failed', 'refused', 'skipped', 'limited')),
+    lease_holder  TEXT,
+    lease_expires INTEGER,
+    attempts      INTEGER NOT NULL DEFAULT 0,
+    run           BLOB REFERENCES app_runs(id) ON DELETE SET NULL,
+    event         TEXT CHECK(json_valid(event)),
+    detail        TEXT,
+    started_at    INTEGER,
+    created_at    INTEGER NOT NULL,
+    updated_at    INTEGER NOT NULL,
+    UNIQUE (installation, trigger_name, occurrence)
+) STRICT;
+CREATE INDEX app_occurrences_status ON app_occurrences(status, scheduled_for, id);
+CREATE INDEX app_occurrences_trigger ON app_occurrences(installation, trigger_name, scheduled_for);
+CREATE INDEX app_occurrences_started ON app_occurrences(installation, trigger_name, started_at)
+    WHERE started_at IS NOT NULL;
+CREATE INDEX app_occurrences_run ON app_occurrences(run);
 "#;
 
 const INSTALL: &str = "INSERT INTO app_installations (id, name, created_at, updated_at) \
@@ -128,11 +161,66 @@ const BEGIN_RUN: &str = "INSERT INTO app_runs (id, installation, revision, tool,
 const RUN_STATE: &str = "SELECT installation, status FROM app_runs WHERE id = ?1";
 const FINISH_RUN: &str =
     "UPDATE app_runs SET status = ?2, effects = ?3, outcome = ?4, finished_at = ?5 WHERE id = ?1";
-const SELECT_RUNS: &str = "SELECT id, installation, revision, tool, principal, principal_id, \
-     status, input_digest, effects, outcome, started_at, finished_at FROM app_runs \
-     WHERE installation = ?1 AND (?2 IS NULL \
-     OR (started_at, id) < (SELECT started_at, id FROM app_runs WHERE id = ?2)) \
-     ORDER BY started_at DESC, id DESC LIMIT ?3";
+const SELECT_RUNS: &str = "SELECT r.id, r.installation, r.revision, r.tool, r.principal, \
+     r.principal_id, r.status, r.input_digest, r.effects, r.outcome, r.started_at, r.finished_at, \
+     o.occurrence FROM app_runs r LEFT JOIN app_occurrences o ON o.run = r.id \
+     WHERE r.installation = ?1 AND (?2 IS NULL \
+     OR (r.started_at, r.id) < (SELECT started_at, id FROM app_runs WHERE id = ?2)) \
+     ORDER BY r.started_at DESC, r.id DESC LIMIT ?3";
+const RECEIPT: &str = "UPDATE app_occurrences SET status = ?2, event = NULL, lease_holder = NULL, \
+     lease_expires = NULL, updated_at = ?3 WHERE run = ?1";
+
+const RECORD_OCCURRENCE: &str = "INSERT INTO app_occurrences (installation, trigger_name, kind, \
+     definition, occurrence, scheduled_for, status, event, detail, created_at, updated_at) \
+     SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10 \
+     WHERE EXISTS (SELECT 1 FROM app_installations WHERE id = ?1) \
+     ON CONFLICT (installation, trigger_name, occurrence) DO NOTHING";
+const OCCURRENCE_EXISTS: &str = "SELECT EXISTS (SELECT 1 FROM app_occurrences \
+     WHERE installation = ?1 AND trigger_name = ?2 AND occurrence = ?3)";
+const OCCURRENCE_CURSOR: &str = "SELECT max(scheduled_for) FROM app_occurrences \
+     WHERE installation = ?1 AND trigger_name = ?2";
+macro_rules! claimable {
+    () => {
+        "(o.status = 'pending' OR (o.status = 'leased' AND o.lease_expires <= ?1))"
+    };
+}
+const ANY_CLAIMABLE: &str = concat!(
+    "SELECT EXISTS (SELECT 1 FROM app_occurrences o WHERE ",
+    claimable!(),
+    ")"
+);
+const CLAIMABLE: &str = concat!(
+    "SELECT o.id, o.installation, i.name, o.trigger_name, o.kind, o.definition, o.occurrence, \
+     o.scheduled_for, o.event, o.attempts FROM app_occurrences o \
+     JOIN app_installations i ON i.id = o.installation WHERE ",
+    claimable!(),
+    " ORDER BY o.scheduled_for, o.id LIMIT ?2"
+);
+const LEASE: &str = "UPDATE app_occurrences SET status = 'leased', lease_holder = ?2, \
+     lease_expires = ?3, attempts = attempts + 1, updated_at = ?4 WHERE id = ?1";
+const SETTLE_EXHAUSTED: &str = "UPDATE app_occurrences SET status = ?2, detail = ?3, \
+     event = NULL, lease_holder = NULL, lease_expires = NULL, updated_at = ?4 \
+     WHERE id = ?1 AND status IN ('pending', 'leased')";
+const SETTLE_LEASED: &str = "UPDATE app_occurrences SET status = ?3, detail = ?4, \
+     event = NULL, lease_holder = NULL, lease_expires = NULL, updated_at = ?5 \
+     WHERE id = ?1 AND status = 'leased' AND lease_holder = ?2";
+const HELD_LEASE: &str =
+    "SELECT status, lease_holder, trigger_name FROM app_occurrences WHERE id = ?1";
+const START_OCCURRENCE: &str = "UPDATE app_occurrences SET status = 'started', run = ?2, \
+     started_at = ?3, updated_at = ?4 WHERE id = ?1";
+const COUNT_STARTED: &str = "SELECT count(*) FROM app_occurrences WHERE installation = ?1 \
+     AND trigger_name = ?2 AND started_at > ?3 AND started_at <= ?4";
+const COUNT_WAITING: &str = "SELECT count(*) FROM app_occurrences WHERE installation = ?1 \
+     AND trigger_name = ?2 AND status IN ('pending', 'leased')";
+const PRUNE_SCHEDULED: &str = "DELETE FROM app_occurrences WHERE kind = 'schedule' \
+     AND status IN ('completed', 'failed', 'refused', 'skipped', 'limited') \
+     AND scheduled_for < ?1 AND (started_at IS NULL OR started_at < ?1) \
+     AND scheduled_for < (SELECT max(c.scheduled_for) FROM app_occurrences c \
+     WHERE c.installation = app_occurrences.installation \
+     AND c.trigger_name = app_occurrences.trigger_name)";
+const SELECT_OCCURRENCES: &str = "SELECT trigger_name, occurrence, scheduled_for, status, detail, \
+     run, created_at, updated_at FROM app_occurrences WHERE installation = ?1 \
+     ORDER BY scheduled_for DESC, id DESC LIMIT ?2";
 
 const UNBIND_ALL: &str = "DELETE FROM app_bindings WHERE installation = ?1";
 const BIND: &str = "INSERT INTO app_bindings (installation, role, service, connection, label, \
@@ -163,6 +251,22 @@ text_enum!(RunStatus as "app run status" {
     Completed = "completed",
     Failed = "failed",
     Refused = "refused",
+});
+
+text_enum!(OccurrenceStatus as "app occurrence status" {
+    Pending = "pending",
+    Leased = "leased",
+    Started = "started",
+    Completed = "completed",
+    Failed = "failed",
+    Refused = "refused",
+    Skipped = "skipped",
+    Limited = "limited",
+});
+
+text_enum!(OccurrenceKind as "app occurrence kind" {
+    Schedule = "schedule",
+    Webhook = "webhook",
 });
 
 /// How a run ended, as its caller reports it.
@@ -337,6 +441,115 @@ pub struct RunRecord {
     pub started_at: u64,
     /// Unix milliseconds, `None` while the run is started.
     pub finished_at: Option<u64>,
+    /// The key of the trigger occurrence the run is for.
+    pub occurrence: Option<String>,
+}
+
+/// A trigger occurrence to record: one scheduled instant or one webhook delivery.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewOccurrence<'a> {
+    pub installation: AppId,
+    pub trigger: &'a str,
+    pub kind: OccurrenceKind,
+    /// The fingerprint of the trigger definition that admitted it; a run starts only while
+    /// that definition is still active.
+    pub definition: &'a str,
+    /// Unique per installation and trigger, so an occurrence is recorded once.
+    pub key: &'a str,
+    /// Unix milliseconds.
+    pub scheduled_for: u64,
+    /// `Pending` to run it, `Skipped` to note it without running it.
+    pub status: OccurrenceStatus,
+    /// JSON text the handler receives, kept until the run starts.
+    pub event: Option<&'a str>,
+    pub detail: Option<&'a str>,
+}
+
+/// An occurrence this holder leased to run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClaimedOccurrence {
+    pub id: i64,
+    pub installation: AppId,
+    pub app: String,
+    pub trigger: String,
+    pub kind: OccurrenceKind,
+    pub definition: String,
+    pub key: String,
+    /// Unix milliseconds.
+    pub scheduled_for: u64,
+    /// JSON text.
+    pub event: Option<String>,
+}
+
+/// What one claim leased.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Claim {
+    pub occurrences: Vec<ClaimedOccurrence>,
+    /// The claim read as many rows as it was allowed, failed ones included, so more may wait.
+    pub full: bool,
+}
+
+/// How many runs of one trigger may start in a rolling window that ends at `now`: the
+/// half-open interval `(now - window_ms, now]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Budget {
+    /// Unix milliseconds.
+    pub now: u64,
+    pub window_ms: u64,
+    pub runs: u32,
+}
+
+/// What became of a webhook delivery offered to the ledger.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Admission {
+    Accepted,
+    /// An occurrence of the trigger has the key already.
+    Duplicate,
+    /// The runs started in the window and the occurrences waiting to run fill the budget.
+    Limited,
+}
+
+/// A leased occurrence about to start its run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TriggerStart<'a> {
+    pub occurrence: i64,
+    pub holder: &'a str,
+    pub budget: Budget,
+    /// Why the occurrence settles as limited when the budget is spent.
+    pub limited: &'a str,
+}
+
+/// What starting a leased occurrence came to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Started {
+    Run(AppRunId),
+    /// The trigger started its budget of runs in the window; the occurrence settled as limited.
+    Limited,
+}
+
+/// An occurrence as the ledger lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OccurrenceRecord {
+    pub trigger: String,
+    pub key: String,
+    /// Unix milliseconds.
+    pub scheduled_for: u64,
+    pub status: OccurrenceStatus,
+    pub detail: Option<String>,
+    pub run: Option<AppRunId>,
+    /// Unix milliseconds.
+    pub created_at: u64,
+    pub updated_at: u64,
+}
+
+/// How long a lease holds and how often an occurrence may be leased before it fails.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeaseTerms<'a> {
+    pub holder: &'a str,
+    /// Unix milliseconds.
+    pub now: u64,
+    pub lease_ms: u64,
+    pub max_attempts: u32,
 }
 
 /// One of an app's roles bound to one of the user's connections, and what
@@ -379,6 +592,8 @@ pub enum AppError {
         "the app's roles are bound for revision {bound}, not {expected}: read apps.list() and bind again"
     )]
     BoundElsewhere { expected: String, bound: String },
+    #[error("trigger occurrence {0} is no longer leased to this scheduler")]
+    LeaseLost(i64),
 }
 
 impl From<rusqlite::Error> for AppError {
@@ -488,24 +703,7 @@ impl SessionDatabase {
 
     /// Records a call as started, before it does anything.
     pub fn begin_app_run(&self, start: RunStart<'_>) -> Result<AppRunId, AppError> {
-        let id = AppRunId::generate();
-        let inserted = self
-            .connection()
-            .prepare_cached(BEGIN_RUN)?
-            .execute(params![
-                id.as_bytes().as_slice(),
-                start.installation.as_bytes().as_slice(),
-                start.revision,
-                start.tool,
-                start.principal.as_str(),
-                start.principal_id,
-                start.input_digest,
-                now()?
-            ])?;
-        if inserted == 0 {
-            return Err(AppError::NotInstalled(start.installation));
-        }
-        Ok(id)
+        begin_run(self.connection(), &start, now()?)
     }
 
     /// Applies the run's state writes and finishes it in one transaction. A
@@ -550,6 +748,11 @@ impl SessionDatabase {
             status.as_str(),
             finish.effects,
             outcome,
+            now
+        ])?;
+        transaction.prepare_cached(RECEIPT)?.execute(params![
+            run.as_bytes().as_slice(),
+            status.as_str(),
             now
         ])?;
         transaction.commit()?;
@@ -650,6 +853,245 @@ impl SessionDatabase {
             .optional()?)
     }
 
+    /// Records an occurrence unless one of its trigger has the same key. Whether it was new.
+    pub fn record_app_occurrence(&self, occurrence: NewOccurrence<'_>) -> Result<bool, AppError> {
+        record_occurrence(self.connection(), &occurrence, now()?)
+    }
+
+    /// Records a webhook delivery to run unless its trigger has an occurrence with the same key,
+    /// which makes it a duplicate whatever the budget, or the trigger's runs started in the
+    /// budget's window and its occurrences still waiting fill the budget. One transaction.
+    pub fn admit_app_delivery(
+        &self,
+        occurrence: NewOccurrence<'_>,
+        budget: &Budget,
+    ) -> Result<Admission, AppError> {
+        let now = now()?;
+        let transaction =
+            Transaction::new_unchecked(self.connection(), TransactionBehavior::Immediate)?;
+        let app = occurrence.installation.as_bytes();
+        let exists: bool = transaction.prepare_cached(OCCURRENCE_EXISTS)?.query_row(
+            params![app.as_slice(), occurrence.trigger, occurrence.key],
+            |row| row.get(0),
+        )?;
+        if exists {
+            return Ok(Admission::Duplicate);
+        }
+        let waiting = count(
+            &transaction,
+            COUNT_WAITING,
+            params![app.as_slice(), occurrence.trigger],
+        )?;
+        let spent = started_in(
+            &transaction,
+            occurrence.installation,
+            occurrence.trigger,
+            budget,
+        )?;
+        if spent.saturating_add(waiting) >= u64::from(budget.runs) {
+            return Ok(Admission::Limited);
+        }
+        let admitted = match record_occurrence(&transaction, &occurrence, now)? {
+            true => Admission::Accepted,
+            false => Admission::Duplicate,
+        };
+        transaction.commit()?;
+        Ok(admitted)
+    }
+
+    /// The latest instant an occurrence of the trigger was recorded for, in unix milliseconds.
+    pub fn app_occurrence_cursor(
+        &self,
+        app: AppId,
+        trigger: &str,
+    ) -> Result<Option<u64>, AppError> {
+        let latest: Option<i64> = self
+            .connection()
+            .prepare_cached(OCCURRENCE_CURSOR)?
+            .query_row(params![app.as_bytes().as_slice(), trigger], |row| {
+                row.get(0)
+            })?;
+        Ok(latest
+            .map(|latest| from_i64(latest, SCHEDULED_FOR_FIELD))
+            .transpose()?)
+    }
+
+    /// Leases up to `limit` occurrences waiting to run, the earliest first, to `terms.holder`:
+    /// pending ones and those whose lease expired before their run started. One leased
+    /// `max_attempts` times already fails instead. A started run is never leased again. Only a
+    /// read runs while nothing waits, so an idle claim never takes the write lock.
+    pub fn claim_app_occurrences(
+        &self,
+        terms: &LeaseTerms<'_>,
+        limit: usize,
+    ) -> Result<Claim, AppError> {
+        let now = to_i64(terms.now, CLOCK_FIELD)?;
+        let waiting: bool = self
+            .connection()
+            .prepare_cached(ANY_CLAIMABLE)?
+            .query_row([now], |row| row.get(0))?;
+        if !waiting {
+            return Ok(Claim::default());
+        }
+        let expires = to_i64(terms.now.saturating_add(terms.lease_ms), CLOCK_FIELD)?;
+        let transaction =
+            Transaction::new_unchecked(self.connection(), TransactionBehavior::Immediate)?;
+        let mut claimed = Vec::new();
+        let mut exhausted = Vec::new();
+        {
+            let mut statement = transaction.prepare_cached(CLAIMABLE)?;
+            let mut rows = statement.query(params![now, to_i64(limit, LIMIT_FIELD)?])?;
+            while let Some(row) = rows.next()? {
+                let id: i64 = row.get(0)?;
+                let attempts: i64 = row.get(9)?;
+                if attempts >= i64::from(terms.max_attempts) {
+                    exhausted.push(id);
+                    continue;
+                }
+                claimed.push(ClaimedOccurrence {
+                    id,
+                    installation: id_from_row(row, 1)?,
+                    app: row.get(2)?,
+                    trigger: row.get(3)?,
+                    kind: parse_column(row, 4, OCCURRENCE_KIND_FIELD)?,
+                    definition: row.get(5)?,
+                    key: row.get(6)?,
+                    scheduled_for: from_i64(row.get(7)?, SCHEDULED_FOR_FIELD)?,
+                    event: row.get(8)?,
+                });
+            }
+        }
+        let full = claimed.len() + exhausted.len() >= limit;
+        for id in exhausted {
+            transaction
+                .prepare_cached(SETTLE_EXHAUSTED)?
+                .execute(params![
+                    id,
+                    OccurrenceStatus::Failed.as_str(),
+                    LEASES_EXHAUSTED,
+                    now
+                ])?;
+        }
+        for occurrence in &claimed {
+            transaction.prepare_cached(LEASE)?.execute(params![
+                occurrence.id,
+                terms.holder,
+                expires,
+                now
+            ])?;
+        }
+        transaction.commit()?;
+        Ok(Claim {
+            occurrences: claimed,
+            full,
+        })
+    }
+
+    /// Records a call of a trigger's handler as started, and its leased occurrence as started
+    /// by it at `start.budget.now`, in one transaction: a crash after this leaves both started,
+    /// and neither is ever run again. When the trigger started its budget of runs in the
+    /// window already, the occurrence settles as limited instead and no run starts.
+    pub fn begin_app_trigger_run(
+        &self,
+        run: RunStart<'_>,
+        start: &TriggerStart<'_>,
+    ) -> Result<Started, AppError> {
+        let now = now()?;
+        let transaction =
+            Transaction::new_unchecked(self.connection(), TransactionBehavior::Immediate)?;
+        let held: Option<(String, Option<String>, String)> = transaction
+            .prepare_cached(HELD_LEASE)?
+            .query_row([start.occurrence], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
+            .optional()?;
+        let leased = OccurrenceStatus::Leased.as_str();
+        let Some((_, _, trigger)) =
+            held.filter(|(status, by, _)| status == leased && by.as_deref() == Some(start.holder))
+        else {
+            return Err(AppError::LeaseLost(start.occurrence));
+        };
+        let budget = &start.budget;
+        if started_in(&transaction, run.installation, &trigger, budget)? >= u64::from(budget.runs) {
+            transaction.prepare_cached(SETTLE_LEASED)?.execute(params![
+                start.occurrence,
+                start.holder,
+                OccurrenceStatus::Limited.as_str(),
+                start.limited,
+                now
+            ])?;
+            transaction.commit()?;
+            return Ok(Started::Limited);
+        }
+        let id = begin_run(&transaction, &run, now)?;
+        transaction
+            .prepare_cached(START_OCCURRENCE)?
+            .execute(params![
+                start.occurrence,
+                id.as_bytes().as_slice(),
+                to_i64(budget.now, CLOCK_FIELD)?,
+                now
+            ])?;
+        transaction.commit()?;
+        Ok(Started::Run(id))
+    }
+
+    /// Ends an occurrence `holder` leased and started no run for, as skipped or failed, saying
+    /// why. Whether `holder` still held it.
+    pub fn settle_app_occurrence(
+        &self,
+        occurrence: i64,
+        holder: &str,
+        status: OccurrenceStatus,
+        detail: &str,
+    ) -> Result<bool, AppError> {
+        let settled = self
+            .connection()
+            .prepare_cached(SETTLE_LEASED)?
+            .execute(params![occurrence, holder, status.as_str(), detail, now()?])?;
+        Ok(settled == 1)
+    }
+
+    /// Deletes the settled occurrences of schedules scheduled and started before `before`, in
+    /// unix milliseconds, but the latest of each trigger, which the catch-up reads. Webhook
+    /// occurrences stay: their keys keep a replayed delivery from running again. How many went.
+    pub fn prune_app_occurrences(&self, before: u64) -> Result<usize, AppError> {
+        Ok(self
+            .connection()
+            .prepare_cached(PRUNE_SCHEDULED)?
+            .execute([to_i64(before, CLOCK_FIELD)?])?)
+    }
+
+    /// Up to `limit` of the app's occurrences, the latest first.
+    pub fn app_occurrences(
+        &self,
+        app: AppId,
+        limit: usize,
+    ) -> Result<Vec<OccurrenceRecord>, AppError> {
+        let mut statement = self.connection().prepare_cached(SELECT_OCCURRENCES)?;
+        let mut rows = statement.query(params![
+            app.as_bytes().as_slice(),
+            to_i64(limit, LIMIT_FIELD)?
+        ])?;
+        let mut occurrences = Vec::new();
+        while let Some(row) = rows.next()? {
+            occurrences.push(OccurrenceRecord {
+                trigger: row.get(0)?,
+                key: row.get(1)?,
+                scheduled_for: from_i64(row.get(2)?, SCHEDULED_FOR_FIELD)?,
+                status: parse_column(row, 3, OCCURRENCE_STATUS_FIELD)?,
+                detail: row.get(4)?,
+                run: row
+                    .get::<_, Option<Vec<u8>>>(5)?
+                    .map(|_| id_from_row(row, 5))
+                    .transpose()?,
+                created_at: from_i64(row.get(6)?, CLOCK_FIELD)?,
+                updated_at: from_i64(row.get(7)?, CLOCK_FIELD)?,
+            });
+        }
+        Ok(occurrences)
+    }
+
     /// Up to `limit` of the app's runs, newest first, before the run `before`
     /// when one is given.
     pub fn app_runs(
@@ -682,10 +1124,81 @@ impl SessionDatabase {
                     .get::<_, Option<i64>>(11)?
                     .map(|at| from_i64(at, FINISHED_AT_FIELD))
                     .transpose()?,
+                occurrence: row.get(12)?,
             });
         }
         Ok(runs)
     }
+}
+
+fn begin_run(
+    connection: &Connection,
+    start: &RunStart<'_>,
+    now: i64,
+) -> Result<AppRunId, AppError> {
+    let id = AppRunId::generate();
+    let inserted = connection.prepare_cached(BEGIN_RUN)?.execute(params![
+        id.as_bytes().as_slice(),
+        start.installation.as_bytes().as_slice(),
+        start.revision,
+        start.tool,
+        start.principal.as_str(),
+        start.principal_id,
+        start.input_digest,
+        now
+    ])?;
+    if inserted == 0 {
+        return Err(AppError::NotInstalled(start.installation));
+    }
+    Ok(id)
+}
+
+fn record_occurrence(
+    connection: &Connection,
+    occurrence: &NewOccurrence<'_>,
+    now: i64,
+) -> Result<bool, AppError> {
+    let inserted = connection
+        .prepare_cached(RECORD_OCCURRENCE)?
+        .execute(params![
+            occurrence.installation.as_bytes().as_slice(),
+            occurrence.trigger,
+            occurrence.kind.as_str(),
+            occurrence.definition,
+            occurrence.key,
+            to_i64(occurrence.scheduled_for, SCHEDULED_FOR_FIELD)?,
+            occurrence.status.as_str(),
+            occurrence.event,
+            occurrence.detail,
+            now
+        ])?;
+    Ok(inserted == 1)
+}
+
+/// The runs of the trigger started inside the budget's window.
+fn started_in(
+    connection: &Connection,
+    app: AppId,
+    trigger: &str,
+    budget: &Budget,
+) -> Result<u64, AppError> {
+    count(
+        connection,
+        COUNT_STARTED,
+        params![
+            app.as_bytes().as_slice(),
+            trigger,
+            to_i64(budget.now.saturating_sub(budget.window_ms), CLOCK_FIELD)?,
+            to_i64(budget.now, CLOCK_FIELD)?
+        ],
+    )
+}
+
+fn count(connection: &Connection, query: &str, params: impl Params) -> Result<u64, AppError> {
+    let count: i64 = connection
+        .prepare_cached(query)?
+        .query_row(params, |row| row.get(0))?;
+    Ok(from_i64(count, LIMIT_FIELD)?)
 }
 
 fn bind(
@@ -876,6 +1389,34 @@ mod tests {
     const NEVER_LOWERED: &str = "the state version must rise to a higher one and never fall";
     const STALE_VERSION: &str =
         "a run that started before the state version moved must apply nothing and fail";
+    const EVENT: &str = r#"{"scheduled_for":"2026-01-01T00:00:00Z"}"#;
+    const OCCURRENCE_KEY: &str = "2026-01-01T00:00:00Z";
+    const OTHER_OCCURRENCE_KEY: &str = "2026-01-01T01:00:00Z";
+    const HOLDER: &str = "serve-1";
+    const OTHER_HOLDER: &str = "serve-2";
+    const LEASE_MS: u64 = 60_000;
+    const MAX_ATTEMPTS: u32 = 2;
+    const AT: u64 = 1_000_000;
+    const RECORDED_ONCE: &str = "an occurrence must be recorded once per trigger and key";
+    const LEASE_STATE: &str = "a lease must hold until it expires, then free the occurrence";
+    const NEVER_RETRIED: &str = "an occurrence whose run started must never be claimed again";
+    const RECEIPT_ATOMIC: &str = "the occurrence must settle with the run that applied its writes";
+    const DEFINITION: &str = "sha256:definition";
+    const OTHER_TRIGGER: &str = "nightly";
+    const HOOK: &str = "pushed";
+    const PENDING_KEY: &str = "2026-01-01T02:00:00Z";
+    const WINDOW_MS: u64 = 3_600_000;
+    const LIMITED_DETAIL: &str = "the trigger started its runs for the hour";
+    const SKIPPED_DETAIL: &str = "the trigger changed";
+    const LEASE_HELD_BY_OTHER: &str =
+        "a holder whose lease ran out must neither start nor settle the occurrence";
+    const EXHAUSTED_FILL: &str = "a claim whose rows all failed still read a full batch";
+    const HALF_APPLIED: &str =
+        "a finish that failed must leave the run and its occurrence started and no state written";
+    const HALF_OPEN: &str = "a run a whole window ago no longer counts against the budget";
+    const PRUNED: &str = "pruning must delete only settled schedule occurrences before the latest";
+    const FAIL_RECEIPT: &str = "CREATE TEMP TRIGGER fail_receipt BEFORE UPDATE OF status ON main.app_occurrences \
+         WHEN NEW.status = 'completed' BEGIN SELECT RAISE(ABORT, 'injected'); END;";
 
     fn open(temp: &TempDir) -> SessionDatabase {
         SessionDatabase::open(&StateDir::from_path(temp.path().to_path_buf())).unwrap()
@@ -1465,5 +2006,381 @@ mod tests {
 
         assert_eq!(newest, [runs[2], runs[1]], "{NEWEST_FIRST}");
         assert_eq!(older, [runs[0]], "{NEWEST_FIRST}");
+    }
+
+    fn occurrence(app: AppId, key: &str, scheduled_for: u64) -> NewOccurrence<'_> {
+        NewOccurrence {
+            installation: app,
+            trigger: TRIGGER,
+            kind: OccurrenceKind::Schedule,
+            definition: DEFINITION,
+            key,
+            scheduled_for,
+            status: OccurrenceStatus::Pending,
+            event: Some(EVENT),
+            detail: None,
+        }
+    }
+
+    fn terms(holder: &str, now: u64) -> LeaseTerms<'_> {
+        LeaseTerms {
+            holder,
+            now,
+            lease_ms: LEASE_MS,
+            max_attempts: MAX_ATTEMPTS,
+        }
+    }
+
+    fn start(app: AppId) -> RunStart<'static> {
+        RunStart {
+            installation: app,
+            revision: REVISION,
+            tool: TRIGGER,
+            principal: Principal::Trigger,
+            principal_id: Some(TRIGGER),
+            input_digest: None,
+        }
+    }
+
+    fn budget(now: u64, runs: u32) -> Budget {
+        Budget {
+            now,
+            window_ms: WINDOW_MS,
+            runs,
+        }
+    }
+
+    fn trigger_start(occurrence: i64, holder: &str, now: u64, runs: u32) -> TriggerStart<'_> {
+        TriggerStart {
+            occurrence,
+            holder,
+            budget: budget(now, runs),
+            limited: LIMITED_DETAIL,
+        }
+    }
+
+    fn claim(database: &SessionDatabase, holder: &str, now: u64) -> Vec<ClaimedOccurrence> {
+        database
+            .claim_app_occurrences(&terms(holder, now), PAGE)
+            .unwrap()
+            .occurrences
+    }
+
+    /// Records the occurrence `key` and starts its run at `now`.
+    fn started(database: &SessionDatabase, app: AppId, key: &str, now: u64) -> Started {
+        database
+            .record_app_occurrence(occurrence(app, key, now))
+            .unwrap();
+        let claimed = claim(database, HOLDER, now);
+        database
+            .begin_app_trigger_run(start(app), &trigger_start(claimed[0].id, HOLDER, now, 1))
+            .unwrap()
+    }
+
+    fn status_of(database: &SessionDatabase, app: AppId, key: &str) -> OccurrenceStatus {
+        database
+            .app_occurrences(app, PAGE)
+            .unwrap()
+            .into_iter()
+            .find(|record| record.key == key)
+            .unwrap()
+            .status
+    }
+
+    #[test]
+    fn an_occurrence_is_recorded_once_per_key() {
+        let (_temp, database, app) = installed();
+
+        let first = database
+            .record_app_occurrence(occurrence(app, OCCURRENCE_KEY, AT))
+            .unwrap();
+        let again = database
+            .record_app_occurrence(occurrence(app, OCCURRENCE_KEY, AT))
+            .unwrap();
+
+        assert_eq!((first, again), (true, false), "{RECORDED_ONCE}");
+        assert_eq!(database.app_occurrences(app, PAGE).unwrap().len(), 1);
+        assert_eq!(
+            database.app_occurrence_cursor(app, TRIGGER).unwrap(),
+            Some(AT)
+        );
+    }
+
+    #[test_case(LEASE_MS - 1, 0 ; "held")]
+    #[test_case(LEASE_MS, 1 ; "expired")]
+    fn a_lease_holds_until_it_expires(elapsed: u64, reclaimed: usize) {
+        let (_temp, database, app) = installed();
+        database
+            .record_app_occurrence(occurrence(app, OCCURRENCE_KEY, AT))
+            .unwrap();
+        let claimed = claim(&database, HOLDER, AT);
+        assert_eq!(claimed.len(), 1);
+        assert_eq!(claimed[0].event.as_deref(), Some(EVENT));
+        assert_eq!(claimed[0].definition, DEFINITION);
+
+        let again = claim(&database, OTHER_HOLDER, AT + elapsed);
+
+        assert_eq!(again.len(), reclaimed, "{LEASE_STATE}");
+    }
+
+    #[test]
+    fn a_lease_lost_to_another_holder_starts_no_run_and_settles_nothing() {
+        let (_temp, database, app) = installed();
+        database
+            .record_app_occurrence(occurrence(app, OCCURRENCE_KEY, AT))
+            .unwrap();
+        let claimed = claim(&database, HOLDER, AT);
+        claim(&database, OTHER_HOLDER, AT + LEASE_MS);
+
+        let error = database
+            .begin_app_trigger_run(start(app), &trigger_start(claimed[0].id, HOLDER, AT, 1))
+            .unwrap_err();
+        let settled = database
+            .settle_app_occurrence(
+                claimed[0].id,
+                HOLDER,
+                OccurrenceStatus::Skipped,
+                SKIPPED_DETAIL,
+            )
+            .unwrap();
+
+        assert!(
+            matches!(error, AppError::LeaseLost(id) if id == claimed[0].id),
+            "{error}"
+        );
+        assert!(!settled, "{LEASE_HELD_BY_OTHER}");
+        assert_eq!(
+            status_of(&database, app, OCCURRENCE_KEY),
+            OccurrenceStatus::Leased,
+            "{LEASE_HELD_BY_OTHER}"
+        );
+        assert!(database.app_runs(app, None, PAGE).unwrap().is_empty());
+    }
+
+    #[test]
+    fn an_occurrence_leased_too_often_fails() {
+        let (_temp, database, app) = installed();
+        database
+            .record_app_occurrence(occurrence(app, OCCURRENCE_KEY, AT))
+            .unwrap();
+        for attempt in 0..u64::from(MAX_ATTEMPTS) {
+            assert_eq!(claim(&database, HOLDER, AT + attempt * LEASE_MS).len(), 1);
+        }
+
+        let claimed = database
+            .claim_app_occurrences(&terms(HOLDER, AT + u64::from(MAX_ATTEMPTS) * LEASE_MS), 1)
+            .unwrap();
+
+        assert!(claimed.occurrences.is_empty());
+        assert!(claimed.full, "{EXHAUSTED_FILL}");
+        let record = database.app_occurrences(app, PAGE).unwrap().remove(0);
+        assert_eq!(record.status, OccurrenceStatus::Failed);
+        assert_eq!(record.detail.as_deref(), Some(LEASES_EXHAUSTED));
+    }
+
+    #[test]
+    fn an_occurrence_whose_run_started_is_never_claimed_again() {
+        let (temp, database, app) = installed();
+        let Started::Run(run) = started(&database, app, OCCURRENCE_KEY, AT) else {
+            panic!("the first run must start");
+        };
+        drop(database);
+
+        let reopened = open(&temp);
+        let again = claim(&reopened, OTHER_HOLDER, AT + 10 * LEASE_MS);
+
+        assert!(again.is_empty(), "{NEVER_RETRIED}");
+        assert_eq!(
+            status_of(&reopened, app, OCCURRENCE_KEY),
+            OccurrenceStatus::Started
+        );
+        let newest = reopened.app_runs(app, None, 1).unwrap().remove(0);
+        assert_eq!(
+            (newest.id, newest.status, newest.occurrence.as_deref()),
+            (run, RunStatus::Started, Some(OCCURRENCE_KEY)),
+            "{NEVER_RETRIED}"
+        );
+    }
+
+    #[test_case(Vec::new(), OccurrenceStatus::Completed, Some(entry(VALUE, 1)) ; "applied")]
+    #[test_case(vec![put(OTHER_KEY, OTHER_VALUE, Expect::Revision(9))], OccurrenceStatus::Failed, None ; "refused")]
+    fn the_receipt_commits_with_the_runs_state(
+        extra: Vec<StateWrite>,
+        receipt: OccurrenceStatus,
+        stored: Option<StateEntry>,
+    ) {
+        let (_temp, database, app) = installed();
+        let Started::Run(run) = started(&database, app, OCCURRENCE_KEY, AT) else {
+            panic!("the run must start");
+        };
+        let mut writes = vec![put(KEY, VALUE, Expect::Any)];
+        writes.extend(extra);
+
+        database
+            .finish_app_run(run, completed(writes), LIMIT)
+            .unwrap();
+
+        assert_eq!(
+            status_of(&database, app, OCCURRENCE_KEY),
+            receipt,
+            "{RECEIPT_ATOMIC}"
+        );
+        assert_eq!(
+            database.app_state_get(app, KEY).unwrap(),
+            stored,
+            "{RECEIPT_ATOMIC}"
+        );
+    }
+
+    #[test]
+    fn a_finish_that_fails_before_its_commit_leaves_neither_writes_nor_receipt() {
+        let (temp, database, app) = installed();
+        let Started::Run(run) = started(&database, app, OCCURRENCE_KEY, AT) else {
+            panic!("the run must start");
+        };
+        database.connection().execute_batch(FAIL_RECEIPT).unwrap();
+
+        let finished =
+            database.finish_app_run(run, completed(vec![put(KEY, VALUE, Expect::Any)]), LIMIT);
+        drop(database);
+
+        assert!(finished.is_err());
+        let reopened = open(&temp);
+        assert_eq!(
+            reopened.app_state_get(app, KEY).unwrap(),
+            None,
+            "{HALF_APPLIED}"
+        );
+        assert_eq!(
+            status_of(&reopened, app, OCCURRENCE_KEY),
+            OccurrenceStatus::Started,
+            "{HALF_APPLIED}"
+        );
+        let newest = reopened.app_runs(app, None, 1).unwrap().remove(0);
+        assert_eq!(newest.status, RunStatus::Started, "{HALF_APPLIED}");
+    }
+
+    #[test_case(0 ; "at_once")]
+    #[test_case(WINDOW_MS - 1 ; "just_inside_the_window")]
+    fn a_start_past_the_budget_settles_as_limited(elapsed: u64) {
+        let (_temp, database, app) = installed();
+        started(&database, app, OCCURRENCE_KEY, AT);
+        database
+            .record_app_occurrence(occurrence(app, OTHER_OCCURRENCE_KEY, AT + elapsed))
+            .unwrap();
+        let claimed = claim(&database, HOLDER, AT + elapsed);
+
+        let second = database
+            .begin_app_trigger_run(
+                start(app),
+                &trigger_start(claimed[0].id, HOLDER, AT + elapsed, 1),
+            )
+            .unwrap();
+
+        assert_eq!(second, Started::Limited);
+        assert_eq!(
+            status_of(&database, app, OTHER_OCCURRENCE_KEY),
+            OccurrenceStatus::Limited
+        );
+        let record = database
+            .app_occurrences(app, PAGE)
+            .unwrap()
+            .into_iter()
+            .find(|record| record.key == OTHER_OCCURRENCE_KEY)
+            .unwrap();
+        assert_eq!(record.detail.as_deref(), Some(LIMITED_DETAIL));
+    }
+
+    #[test]
+    fn a_start_a_whole_window_later_runs() {
+        let (_temp, database, app) = installed();
+        started(&database, app, OCCURRENCE_KEY, AT);
+
+        let second = started(&database, app, OTHER_OCCURRENCE_KEY, AT + WINDOW_MS);
+
+        assert!(matches!(second, Started::Run(_)), "{HALF_OPEN}");
+    }
+
+    fn delivery(app: AppId, key: &str) -> NewOccurrence<'_> {
+        NewOccurrence {
+            kind: OccurrenceKind::Webhook,
+            ..occurrence(app, key, AT)
+        }
+    }
+
+    #[test]
+    fn a_duplicate_delivery_is_a_duplicate_even_past_the_budget() {
+        let (_temp, database, app) = installed();
+        let first = database
+            .admit_app_delivery(delivery(app, OCCURRENCE_KEY), &budget(AT, 1))
+            .unwrap();
+
+        let again = database
+            .admit_app_delivery(delivery(app, OCCURRENCE_KEY), &budget(AT, 1))
+            .unwrap();
+        let other = database
+            .admit_app_delivery(delivery(app, OTHER_OCCURRENCE_KEY), &budget(AT, 1))
+            .unwrap();
+
+        assert_eq!(
+            (first, again, other),
+            (
+                Admission::Accepted,
+                Admission::Duplicate,
+                Admission::Limited
+            )
+        );
+        assert_eq!(database.app_occurrences(app, PAGE).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn pruning_keeps_the_latest_schedule_occurrence_and_every_delivery() {
+        let (_temp, database, app) = installed();
+        for (key, at, status) in [
+            (OCCURRENCE_KEY, AT, OccurrenceStatus::Skipped),
+            (OTHER_OCCURRENCE_KEY, AT + 1, OccurrenceStatus::Skipped),
+            (PENDING_KEY, AT + 2, OccurrenceStatus::Pending),
+        ] {
+            database
+                .record_app_occurrence(NewOccurrence {
+                    status,
+                    trigger: OTHER_TRIGGER,
+                    ..occurrence(app, key, at)
+                })
+                .unwrap();
+        }
+        database
+            .record_app_occurrence(NewOccurrence {
+                status: OccurrenceStatus::Skipped,
+                ..occurrence(app, OCCURRENCE_KEY, AT)
+            })
+            .unwrap();
+        database
+            .record_app_occurrence(NewOccurrence {
+                trigger: HOOK,
+                status: OccurrenceStatus::Skipped,
+                ..delivery(app, OCCURRENCE_KEY)
+            })
+            .unwrap();
+
+        let pruned = database.prune_app_occurrences(AT + WINDOW_MS).unwrap();
+
+        assert_eq!(pruned, 2, "{PRUNED}");
+        let mut kept: Vec<(String, String)> = database
+            .app_occurrences(app, PAGE)
+            .unwrap()
+            .into_iter()
+            .map(|record| (record.trigger, record.key))
+            .collect();
+        kept.sort();
+        assert_eq!(
+            kept,
+            [
+                (TRIGGER.to_owned(), OCCURRENCE_KEY.to_owned()),
+                (OTHER_TRIGGER.to_owned(), PENDING_KEY.to_owned()),
+                (HOOK.to_owned(), OCCURRENCE_KEY.to_owned()),
+            ],
+            "{PRUNED}"
+        );
     }
 }

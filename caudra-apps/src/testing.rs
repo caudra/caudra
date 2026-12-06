@@ -15,12 +15,18 @@
 //! }
 //! ```
 //!
+//! A test names a `trigger` in place of a `tool` to run the trigger's handler with a synthetic
+//! event: a schedule's fires at the test clock, and a webhook's carries the test's
+//! `event.headers` and `event.body`. A handler's `ctx.sessions.commission` answers
+//! `test-session-<n>`, counting from 1, and opens nothing.
+//!
 //! `expect.error` matches a substring of the call's error; `expect.state` checks the listed
 //! keys, `null` meaning absent. A secret resolves to `test-secret-<NAME>`. Each role is bound to
 //! a connection named after it, with every write method it declares granted. A typed call is
 //! scripted as `{ "issue": "KEY-1" }` or `{ "search": "query" }`, its `json` the data it returns.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 use serde::{Deserialize, Deserializer, Serialize};
@@ -33,14 +39,22 @@ use crate::engine::{
     AppLimits, Call, EngineError, ErrorKind, Execution, Program, ToolError, execute,
 };
 use crate::host::{
-    AppHost, ConnectionAnswer, ConnectionCall, ConnectionReply, FailureKind, HostFailure,
-    HttpAnswer, Method, Operation, OutboundRequest, Secret,
+    AppHost, CommissionFailure, CommissionRequest, ConnectionAnswer, ConnectionCall,
+    ConnectionReply, FailureKind, HostFailure, HttpAnswer, Method, Operation, OutboundRequest,
+    Secret,
 };
+use crate::meta::{AppMeta, ToolSpec, TriggerKind};
 use crate::state::Memory;
+use crate::triggers::schedule_event;
+use crate::webhook::webhook_event;
 
 /// The clock every test runs at: 2026-01-01T00:00:00Z.
 pub const TEST_NOW_MS: u64 = 1_767_225_600_000;
 pub const TEST_SECRET_PREFIX: &str = "test-secret-";
+pub const TEST_SESSION_PREFIX: &str = "test-session-";
+pub const SCRIPTED_FAILURE: &str = "the test fails this commission";
+const EVENT_HEADERS: &str = "headers";
+const EVENT_BODY: &str = "body";
 const DEFAULT_STATUS: u16 = 200;
 const MAX_SCHEMA_ERRORS: usize = 8;
 
@@ -54,13 +68,20 @@ pub const UNEXPECTED_RESULT: &str = "the call returned instead of failing:";
 pub const MISSING_ERROR: &str = "the call's error does not mention";
 pub const INVALID_INPUT: &str = "the input does not match the tool's input schema:";
 pub const UNKNOWN_TOOL: &str = "meta.tools has no tool";
+pub const UNKNOWN_TRIGGER: &str = "meta.triggers has no trigger";
+pub const NO_TARGET: &str = "a test names exactly one of tool and trigger";
 pub const UNREADABLE_TEST: &str = "the test does not parse:";
 
 /// One fixture test.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TestCase {
-    pub tool: String,
+    pub tool: Option<String>,
+    /// Runs the trigger's handler in place of a tool.
+    pub trigger: Option<String>,
+    /// A webhook's `headers` and `body`.
+    #[serde(default = "empty_object")]
+    pub event: Value,
     #[serde(default = "empty_object")]
     pub input: Value,
     /// The committed state before the call.
@@ -72,8 +93,18 @@ pub struct TestCase {
     /// The connection calls the call makes, in order, with their answers.
     #[serde(default)]
     pub connections: Vec<ConnectionExchange>,
+    /// How the host answers the handler's commissions, in order; one past the list opens.
+    #[serde(default)]
+    pub commissions: Vec<ScriptedCommission>,
     #[serde(default)]
     pub expect: Expectation,
+}
+
+/// One commission's answer: a session, or a failure of `error`'s kind.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScriptedCommission {
+    pub error: Option<FailureKind>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -159,6 +190,44 @@ struct ScriptedHost {
     exchanges: Mutex<VecDeque<Exchange>>,
     connections: Mutex<VecDeque<ConnectionExchange>>,
     problems: Mutex<Vec<String>>,
+    commissions: Mutex<VecDeque<ScriptedCommission>>,
+    opened: AtomicU32,
+}
+
+impl TestCase {
+    /// What the test runs in the app `meta` describes, with the handler's event when it runs a
+    /// trigger, or why it names nothing it can.
+    pub(crate) fn target(&self, meta: &AppMeta) -> Result<(ToolSpec, Option<Value>), String> {
+        match (&self.tool, &self.trigger) {
+            (Some(tool), None) => meta
+                .tool(tool)
+                .map(|tool| (tool.clone(), None))
+                .ok_or_else(|| format!("{UNKNOWN_TOOL} {tool}")),
+            (None, Some(name)) => {
+                let trigger = meta
+                    .trigger(name)
+                    .ok_or_else(|| format!("{UNKNOWN_TRIGGER} {name}"))?;
+                let event = match &trigger.kind {
+                    TriggerKind::Schedule { .. } => {
+                        let mut event = schedule_event(name, TEST_NOW_MS);
+                        event["fired_at"] = TEST_NOW_MS.into();
+                        event
+                    }
+                    TriggerKind::Webhook { .. } => webhook_event(
+                        name,
+                        self.event[EVENT_HEADERS]
+                            .as_object()
+                            .cloned()
+                            .unwrap_or_default(),
+                        self.event.get(EVENT_BODY).cloned().unwrap_or(Value::Null),
+                        TEST_NOW_MS,
+                    ),
+                };
+                Ok((trigger.tool(), Some(event)))
+            }
+            _ => Err(NO_TARGET.to_owned()),
+        }
+    }
 }
 
 impl TestResult {
@@ -204,26 +273,35 @@ pub fn run_tests(bundle: &Bundle) -> Result<Vec<TestResult>, TestError> {
 }
 
 fn run_case(program: &Program, case: TestCase, limits: &AppLimits) -> Vec<String> {
-    let Some(tool) = program.meta().tool(&case.tool) else {
-        return vec![format!("{UNKNOWN_TOOL} {}", case.tool)];
+    let (tool, event) = match case.target(program.meta()) {
+        Ok(target) => target,
+        Err(problem) => return vec![problem],
     };
+    let handler = event.is_some();
+    let input = event.unwrap_or(case.input);
     let host = ScriptedHost {
         exchanges: Mutex::new(case.http.into()),
         connections: Mutex::new(case.connections.into()),
         problems: Mutex::default(),
+        commissions: Mutex::new(case.commissions.into()),
+        opened: AtomicU32::default(),
     };
     let bindings = stand_ins(&program.meta().uses.connections);
     let mut state = Memory::new(case.state);
-    let schema_errors = program.input_errors(&tool.name, &case.input, MAX_SCHEMA_ERRORS);
+    let schema_errors = match handler {
+        true => Vec::new(),
+        false => program.input_errors(&tool.name, &input, MAX_SCHEMA_ERRORS),
+    };
     let execution = if schema_errors.is_empty() {
         execute(Call {
             program,
-            tool,
-            input: case.input,
+            tool: &tool,
+            input,
             committed: Box::new(state.clone()),
             host: &host,
             limits,
             bindings: &bindings,
+            handler,
         })
     } else {
         Execution {
@@ -435,5 +513,18 @@ impl AppHost for ScriptedHost {
             reply: Ok(reply),
             hidden: Vec::new(),
         }
+    }
+
+    fn commission(&self, _request: CommissionRequest) -> Result<String, CommissionFailure> {
+        let scripted = self
+            .commissions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pop_front();
+        if let Some(kind) = scripted.and_then(|answer| answer.error) {
+            return Err(HostFailure::new(kind, SCRIPTED_FAILURE).into());
+        }
+        let opened = self.opened.fetch_add(1, Ordering::Relaxed) + 1;
+        Ok(format!("{TEST_SESSION_PREFIX}{opened}"))
     }
 }

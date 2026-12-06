@@ -1,0 +1,35 @@
+{
+  "trigger": "run_finished",
+  "event": {
+    "headers": {
+      "x-github-event": "workflow_run"
+    },
+    "body": {
+      "action": "completed",
+      "repository": {
+        "full_name": "acme/app"
+      },
+      "workflow_run": {
+        "id": 44,
+        "conclusion": "failure",
+        "display_title": "WIP",
+        "html_url": "https://github.com/acme/app/actions/runs/44",
+        "head_branch": "feature"
+      }
+    }
+  },
+  "state": {
+    "watch": {
+      "repo": "acme/app",
+      "branch": "main",
+      "cwd": "/home/alice/app",
+      "handled": [
+        42
+      ]
+    }
+  },
+  "expect": {
+    "result": "another repository or branch",
+    "effects": []
+  }
+}

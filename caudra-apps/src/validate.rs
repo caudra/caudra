@@ -114,11 +114,11 @@ pub fn validate(bundle: &Bundle) -> Result<Report, EngineError> {
     for (name, content) in bundle.tests() {
         let file = format!("{TESTS_DIR}/{name}{TEST_EXTENSION}");
         match parse_test(content) {
-            Ok(test) if meta.tool(&test.tool).is_none() => diagnostics.push(Diagnostic::new(
-                &file,
-                format!("meta.tools has no tool {}", test.tool),
-            )),
-            Ok(_) => {}
+            Ok(test) => {
+                if let Err(problem) = test.target(&meta) {
+                    diagnostics.push(Diagnostic::new(&file, problem));
+                }
+            }
             Err(error) => diagnostics.push(Diagnostic::new(&file, error)),
         }
     }

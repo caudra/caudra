@@ -10,26 +10,37 @@ pub mod host;
 mod http;
 pub mod invoke;
 pub mod meta;
+pub mod schedule;
+mod sessions;
 mod state;
 pub mod store;
 pub mod testing;
 mod tree;
+pub mod triggers;
 pub mod ui;
 pub mod validate;
+pub mod webhook;
 
 pub use bundle::{Bundle, BundleError};
 pub use engine::{AppLimits, DECLARATIONS, Effect, EngineError, ErrorKind, Program, ToolError};
 pub use host::{
-    AppHost, ConnectionAnswer, ConnectionCall, ConnectionReply, FailureKind, HostFailure,
-    HttpAnswer, Method, Operation, OutboundRequest, Secret, TRIAL_CONNECTION, TRIAL_SECRET,
+    AppHost, CommissionFailure, CommissionRequest, ConnectionAnswer, ConnectionCall,
+    ConnectionReply, FailureKind, HostFailure, HttpAnswer, Method, Operation, OutboundRequest,
+    Secret, TRIAL_CONNECTION, TRIAL_SECRET,
 };
 pub use invoke::{
     AppClock, Apps, Caller, Installed, Invocation, InvokeError, MAX_RUNS_PAGE, Trial, TrialState,
     UiAuthority,
 };
-pub use meta::{AppMeta, MetaError, ToolSpec, Uses, parse_app};
-pub use store::{Published, Revision, RevisionStore, StoreError};
+pub use meta::{
+    AppMeta, MetaError, Sessions, ToolSpec, TriggerKind, TriggerSpec, Uses, WebhookScheme,
+    parse_app,
+};
+pub use store::{Activation, Active, Published, Revision, RevisionStore, StoreError};
 pub use testing::{TestResult, run_tests};
+pub use triggers::{
+    Due, Fired, Received, TriggerFailure, TriggerPolicy, TriggerView, Unreceived, trigger_views,
+};
 pub use validate::{Diagnostic, Report, validate, validate_dir};
 
 /// The `caudra-app-dev` builtin skill: the authoring guide, named and described by its

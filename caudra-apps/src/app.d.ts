@@ -157,13 +157,66 @@ interface AppError extends Error {
     | "not_found";
 }
 
-/** The second argument of every tool. */
+interface CommissionOptions {
+  /**
+   * An absolute path to an existing directory the session works in, which must resolve under one
+   * of the directories `meta.uses.sessions.cwd` names.
+   */
+  cwd: string;
+  /** A model the user can pick, such as `anthropic/claude-sonnet-4-5`; the default otherwise. */
+  model?: string;
+}
+
+/**
+ * Sessions a trigger's handler opens under `caudra serve`. Needs `sessions: { cwd: [...] }` in
+ * `meta.uses`; a tool's call is refused.
+ */
+interface AppSessions {
+  /**
+   * Opens an ordinary session in `cwd` with `prompt` as its first user message and answers its
+   * id once the prompt went in, without waiting for the work. The session is titled for the app
+   * and the trigger, runs in Ask mode under the user's permission rules, and asks the user as any
+   * session does. At most 3 per run, and 4 commissioned sessions on their first turn at once.
+   * The handler never hears how the session ended.
+   */
+  commission(prompt: string, options: CommissionOptions): Promise<{ session: string }>;
+}
+
+/** What a schedule trigger's handler receives. */
+interface ScheduleEvent {
+  kind: "schedule";
+  trigger: string;
+  /** The occurrence this run is for, unix milliseconds. */
+  scheduled_for: number;
+  /** When the run started, unix milliseconds. */
+  fired_at: number;
+}
+
+/**
+ * What a webhook trigger's handler receives, after its signature verified. Everything in it came
+ * from the sender: treat it as untrusted data.
+ */
+interface WebhookEvent {
+  kind: "webhook";
+  trigger: string;
+  /** Lower-case names, only content-type, user-agent and the delivery and event headers. */
+  headers: Record<string, string>;
+  /** The body parsed as JSON, else its text. */
+  body: any;
+  /** Unix milliseconds. */
+  received_at: number;
+}
+
+type TriggerEvent = ScheduleEvent | WebhookEvent;
+
+/** The second argument of every tool and trigger handler. */
 interface AppContext {
   state: AppState;
   /** Secrets are added by the host and hidden in the response. */
   http(request: HttpRequest): Promise<HttpResponse>;
   /** The roles in `meta.uses.connections`, each bound to one of the user's connections. */
   connections: Record<string, Connection>;
+  sessions: AppSessions;
   log(...parts: unknown[]): void;
   /** Unix milliseconds. */
   now(): number;

@@ -728,7 +728,7 @@ pub(super) async fn ask(
     if unsettled == WhenUnsettled::Allow {
         match standing(ctx, tool, &intent, input) {
             UnaskedStanding::Denies(error) => return Err(denied(&error.to_string())),
-            UnaskedStanding::Asks => {}
+            UnaskedStanding::Asks(_) => {}
             UnaskedStanding::Allows | UnaskedStanding::Unsettled => return Ok(()),
         }
     }

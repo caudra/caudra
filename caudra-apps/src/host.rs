@@ -12,7 +12,7 @@ use caudra_integrations::api::ApiRequest;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use url::Url;
-use workcell_js_runtime::StopHandle;
+pub use workcell_js_runtime::StopHandle;
 
 /// The longest a request may take, and the default.
 pub const MAX_HTTP_TIMEOUT: Duration = Duration::from_secs(30);
@@ -42,9 +42,53 @@ pub trait AppHost: Send + Sync {
         ConnectionAnswer::failed(HostFailure::new(FailureKind::Unavailable, NO_CONNECTIONS))
     }
 
+    /// Opens a session that works on `request`, and answers its id without waiting for it.
+    /// Only `caudra serve` opens one, for a trigger's handler. Nothing is asked of the host
+    /// once the request's timeout passes or the call is cancelled; one that gave up after the
+    /// session may have opened fails as [`FailureKind::UnknownOutcome`].
+    fn commission(&self, _request: CommissionRequest) -> Result<String, CommissionFailure> {
+        Err(HostFailure::new(FailureKind::Unavailable, NO_SESSIONS).into())
+    }
+
     /// Receives the running call's stop handle; stopping it ends the call as cancelled.
     fn watch(&self, _stop: StopHandle) {}
 }
+
+/// A session a trigger's handler asks for: its first message, the directory it works in, and
+/// the model when not the default. The prompt is the app's text and goes in as the user's
+/// message only.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommissionRequest {
+    pub prompt: String,
+    /// Absolute, and under one of `roots` as written.
+    pub cwd: String,
+    pub model: Option<String>,
+    /// The directories `meta.uses.sessions.cwd` approved. The host holds `cwd` to them again
+    /// once it resolved its links.
+    pub roots: Vec<String>,
+    /// What the call's wall time has left.
+    pub timeout: Duration,
+}
+
+/// A commission that opened no session the handler may use.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommissionFailure {
+    pub failure: HostFailure,
+    /// The session the host opened before it failed, when it knows one.
+    pub session: Option<String>,
+}
+
+impl From<HostFailure> for CommissionFailure {
+    fn from(failure: HostFailure) -> Self {
+        Self {
+            failure,
+            session: None,
+        }
+    }
+}
+
+/// What a host that opens no sessions answers a commission.
+pub const NO_SESSIONS: &str = "only caudra serve opens sessions, for trigger handlers";
 
 /// A checked call through the connection a role is bound to.
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -11,6 +11,8 @@ rust-version.workspace = true
 [dependencies]
 caudra-integrations = { workspace = true }
 caudra-storage = { workspace = true }
+hmac = { workspace = true }
+jiff = { workspace = true, features = ["tzdb-bundle-platform", "tzdb-zoneinfo"] }
 jsonschema = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -27,6 +29,7 @@ workspace-hack.workspace = true
 rustix = { workspace = true, features = ["fs", "std"] }
 
 [dev-dependencies]
+jiff = { workspace = true, features = ["tzdb-bundle-always"] }
 tempfile = { workspace = true }
 test-case = { workspace = true }
 

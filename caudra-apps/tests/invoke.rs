@@ -12,7 +12,7 @@ use caudra_apps::ui::{self, UI_ENTRY_MODULE, UiModules};
 use caudra_apps::{
     AppHost, AppLimits, Apps, Bundle, Caller, ConnectionAnswer, ConnectionCall, ConnectionReply,
     ErrorKind, HostFailure, HttpAnswer, InvokeError, OutboundRequest, Secret, StoreError,
-    TRIAL_CONNECTION, TRIAL_SECRET, TrialState, run_tests, validate,
+    TRIAL_CONNECTION, TRIAL_SECRET, TrialState, TriggerPolicy, run_tests, validate,
 };
 use caudra_storage::StateDir;
 use caudra_storage::apps::{
@@ -38,6 +38,8 @@ const AUTHORIZATION: &str = "authorization";
 const ECHO_HEADER: &str = "x-echo";
 const EXAMPLE: &str = "tests/examples/standup";
 const CONNECTED_EXAMPLE: &str = "tests/examples/triage";
+const CI_WATCH_EXAMPLE: &str = "tests/examples/ci-watch";
+const SYNC_MAIN_EXAMPLE: &str = "tests/examples/sync-main";
 const TRIAGE: &str = "triage";
 const TRACKER: &str = "tracker";
 const JIRA: &str = "jira";
@@ -65,6 +67,15 @@ const OTHER_CONNECTION_ID: &str = "jira-2";
 const MINE: &str = "mine";
 const SKILL_FILE: &str = "skills/usage.md";
 const SKILL: &str = "Call `add` to add to the total.\n";
+const TIMER: &str = "morning";
+const TIMER_HOLDER: &str = "serve-test";
+const CATCH_UP: u32 = 1;
+const RUNS_PER_HOUR: u32 = 60;
+const DAY_MS: u64 = 86_400_000;
+const TRIAGE_USES: &str = "uses: { connections:";
+const TIMER_TRIGGER: &str =
+    "triggers: { morning: { schedule: { cron: \"0 9 * * *\", tz: \"UTC\" } } },";
+const TIMER_HANDLER: &str = "\nexport async function on_morning(_event: ScheduleEvent, ctx: AppContext) {\n  return await nudge({ key: \"OPS-1\", text: \"Any news?\" }, ctx);\n}\n";
 
 const SOURCE: &str = r#"export const meta = {
   name: "ledger",
@@ -766,6 +777,8 @@ fn a_rollback_to_an_older_state_version_is_refused() {
 
 #[test_case(EXAMPLE ; "standup")]
 #[test_case(CONNECTED_EXAMPLE ; "triage")]
+#[test_case(CI_WATCH_EXAMPLE ; "ci_watch")]
+#[test_case(SYNC_MAIN_EXAMPLE ; "sync_main")]
 fn the_example_app_validates_and_passes_its_own_tests(example: &str) {
     let example = Bundle::read(&Path::new(env!("CARGO_MANIFEST_DIR")).join(example)).unwrap();
     let report = validate(&example).unwrap();
@@ -941,33 +954,60 @@ fn a_bind_prepared_for_another_revision_is_refused() {
     );
 }
 
+/// The triage example with a timer whose handler sends the same nudge as the tool.
+fn triage_with_a_timer() -> Bundle {
+    let source = fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join(CONNECTED_EXAMPLE)
+            .join(APP_SOURCE),
+    )
+    .unwrap()
+    .replace(TRIAGE_USES, &format!("{TIMER_TRIGGER}\n  {TRIAGE_USES}"))
+        + TIMER_HANDLER;
+    Bundle::new(vec![(APP_SOURCE.to_owned(), source.into_bytes())]).unwrap()
+}
+
 #[test_case(Principal::Session, Some(SESSION) ; "chat")]
 #[test_case(Principal::Device, Some(DEVICE) ; "web_ui")]
+#[test_case(Principal::Trigger, Some(TIMER) ; "timer")]
 fn a_write_no_grant_allows_is_refused_whoever_calls(principal: Principal, id: Option<&str>) {
     let (_root, _database, apps, _) = published_triage();
-    let example =
-        Bundle::read(&Path::new(env!("CARGO_MANIFEST_DIR")).join(CONNECTED_EXAMPLE)).unwrap();
     let active = apps.store().active(TRIAGE).unwrap().unwrap().digest;
     let read_only = AppBinding {
         methods: Vec::new(),
         ..tracker_binding()
     };
     let revision = apps
-        .publish(&example, Some(&active), &[read_only])
+        .publish(&triage_with_a_timer(), Some(&active), &[read_only])
         .unwrap()
         .digest;
     let host = Host::default();
 
-    let error = apps
-        .invoke(
-            TRIAGE,
-            "nudge",
-            json!({ "key": "OPS-1", "text": "Any news?" }),
-            &revision,
-            Caller { principal, id },
-            &host,
-        )
-        .unwrap_err();
+    let error = match principal {
+        Principal::Trigger => {
+            let published_at = apps.active(TRIAGE).unwrap().unwrap().revision.published_at;
+            let now = published_at + DAY_MS;
+            let policy = TriggerPolicy::new(CATCH_UP, RUNS_PER_HOUR);
+            apps.record_due(now, now, &policy).unwrap();
+            let claimed = apps
+                .claim(TIMER_HOLDER, now, &policy, RUN_PAGE)
+                .unwrap()
+                .occurrences;
+            assert_eq!(claimed.len(), 1);
+            apps.fire(&claimed[0], TIMER_HOLDER, &policy, &host, &|_, _| None)
+                .unwrap_err()
+        }
+        _ => apps
+            .invoke(
+                TRIAGE,
+                "nudge",
+                json!({ "key": "OPS-1", "text": "Any news?" }),
+                &revision,
+                Caller { principal, id },
+                &host,
+            )
+            .unwrap_err(),
+    };
 
     assert!(
         matches!(&error, InvokeError::Failed { error, .. } if error.kind == ErrorKind::Capability),
@@ -975,8 +1015,12 @@ fn a_write_no_grant_allows_is_refused_whoever_calls(principal: Principal, id: Op
     );
     let runs = apps.runs(TRIAGE, None, RUN_PAGE).unwrap();
     assert_eq!(
-        (runs[0].principal, runs[0].status),
-        (principal, RunStatus::Refused)
+        (
+            runs[0].principal,
+            runs[0].principal_id.as_deref(),
+            runs[0].status
+        ),
+        (principal, id, RunStatus::Refused)
     );
 }
 

@@ -32,6 +32,7 @@ use crate::host::{AppHost, WithoutSecrets};
 use crate::meta::{AppMeta, ToolSpec, parse_app};
 use crate::state::{Committed, Memory, Stored};
 use crate::store::{Published, Revision, RevisionStore, StoreError};
+use crate::triggers::{Scheduled, scheduled};
 use crate::ui::{self, UI_ENTRY, UiLimits, UiModules};
 use crate::validate::{Diagnostic, validate};
 
@@ -177,6 +178,7 @@ pub struct Apps {
     programs: Mutex<HashMap<String, Arc<Program>>>,
     metas: Mutex<HashMap<String, Arc<AppMeta>>>,
     uis: Mutex<HashMap<String, Arc<UiModules>>>,
+    schedules: Mutex<HashMap<String, Arc<[Scheduled]>>>,
 }
 
 impl Apps {
@@ -194,6 +196,7 @@ impl Apps {
             programs: Mutex::default(),
             metas: Mutex::default(),
             uis: Mutex::default(),
+            schedules: Mutex::default(),
         })
     }
 
@@ -244,6 +247,20 @@ impl Apps {
         }
         metas.insert(revision.digest.clone(), Arc::clone(&meta));
         Ok(meta)
+    }
+
+    /// The schedule triggers of a published revision, parsed once per process.
+    pub(crate) fn schedules(&self, revision: &Revision) -> Result<Arc<[Scheduled]>, InvokeError> {
+        if let Some(schedules) = lock(&self.schedules).get(&revision.digest) {
+            return Ok(Arc::clone(schedules));
+        }
+        let schedules: Arc<[Scheduled]> = scheduled(self.meta(revision)?.as_ref()).into();
+        let mut cached = lock(&self.schedules);
+        if cached.len() >= MAX_METAS {
+            cached.clear();
+        }
+        cached.insert(revision.digest.clone(), Arc::clone(&schedules));
+        Ok(schedules)
     }
 
     /// Validates `bundle`, installs the app on its first publish, and makes the bundle its
@@ -539,6 +556,7 @@ impl Apps {
             host,
             limits: &self.limits,
             bindings,
+            handler: false,
         });
         self.finish(run, revision.digest, state_version, execution)
     }
@@ -563,7 +581,7 @@ impl Apps {
     /// publish interrupted between writing the bindings and switching the revision leaves, counts
     /// only for a role `meta` declares with the binding's service and exactly the writes it
     /// grants; any other role counts as unbound, so its calls are refused.
-    fn bindings_for(
+    pub(crate) fn bindings_for(
         &self,
         revision: &Revision,
         meta: &AppMeta,
@@ -617,6 +635,7 @@ impl Apps {
             host: &WithoutSecrets(host),
             limits: &self.limits,
             bindings: &stand_ins(&program.meta().uses.connections),
+            handler: false,
         });
         Ok(Trial {
             result: execution.end,
@@ -642,7 +661,7 @@ impl Apps {
     /// The state version a call on `revision` runs against. The database decides: a revision
     /// ahead of the installed state raises it, as a publish interrupted before it could would
     /// have, and a revision behind it is refused.
-    fn settle_state_version(
+    pub(crate) fn settle_state_version(
         &self,
         installation: &Installation,
         revision: &Revision,
@@ -677,7 +696,7 @@ impl Apps {
         Ok(())
     }
 
-    fn finish(
+    pub(crate) fn finish(
         &self,
         run: AppRunId,
         revision: String,
@@ -752,7 +771,7 @@ impl Apps {
     }
 
     /// The compiled revision, read and checked against its digest, compiled once per process.
-    fn program(&self, revision: &Revision) -> Result<Arc<Program>, InvokeError> {
+    pub(crate) fn program(&self, revision: &Revision) -> Result<Arc<Program>, InvokeError> {
         if let Some(program) = lock(&self.programs).get(&revision.digest) {
             return Ok(Arc::clone(program));
         }
@@ -780,20 +799,20 @@ impl Apps {
             .ok_or_else(|| InvokeError::NotInstalled(name.to_owned()))
     }
 
-    fn installation(&self, name: &str) -> Result<Installation, InvokeError> {
+    pub(crate) fn installation(&self, name: &str) -> Result<Installation, InvokeError> {
         self.database()
             .app_installation(name)?
             .ok_or_else(|| InvokeError::NotInstalled(name.to_owned()))
     }
 
-    fn stored(&self, app: AppId) -> Box<dyn Committed> {
+    pub(crate) fn stored(&self, app: AppId) -> Box<dyn Committed> {
         Box::new(Stored {
             database: Arc::clone(&self.database),
             app,
         })
     }
 
-    fn database(&self) -> MutexGuard<'_, SessionDatabase> {
+    pub(crate) fn database(&self) -> MutexGuard<'_, SessionDatabase> {
         lock(&self.database)
     }
 }
@@ -813,6 +832,6 @@ fn render(diagnostics: &[Diagnostic]) -> String {
         .join("\n")
 }
 
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }

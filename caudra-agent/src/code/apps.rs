@@ -15,7 +15,7 @@ use std::sync::Arc;
 use caudra_apps::bindings::{self, Plan};
 use caudra_apps::{
     AppMeta, Apps, Bundle, Caller, Installed, InvokeError, MAX_RUNS_PAGE, Revision, ToolSpec,
-    TrialState, parse_app, run_tests, validate_dir,
+    TrialState, TriggerKind, TriggerSpec, parse_app, run_tests, validate_dir,
 };
 use caudra_config::{Feature, PermissionsConfig, ToolKey};
 use caudra_storage::StateDir;
@@ -45,7 +45,7 @@ use crate::mcp::code::view::ToolView;
 use crate::mcp::output::{McpBlock, McpOutput};
 use crate::permissions::{
     PermissionExecutorKind, PermissionManager, PermissionResource, PermissionResourceAccess,
-    PermissionResourceKind, PermissionRisk, PermissionSubject,
+    PermissionResourceKind, PermissionRisk, PermissionSubject, PromptReason, UnaskedStanding,
 };
 use crate::scratch;
 use crate::tools::registry::{PermissionIntent, PermissionScopes};
@@ -78,6 +78,11 @@ const TARGET_SOURCE: &str = "target/app.ts";
 const MCP: &str = "mcp";
 /// How a prompt line that changes what an app may reach starts.
 const CHANGE_MARKS: [char; 3] = ['+', '-', '~'];
+/// Why a trigger's handler did not run where a rule would ask: no one is there to answer.
+pub const TRIGGER_ASKED: &str = "a trigger cannot wait for an answer, and a rule asks before";
+/// What a prompt calls a directory trigger handlers may open sessions under.
+const SESSION_ROOT: &str = "sessions under";
+const SYSTEM_ZONE: &str = "the system time zone";
 
 const LIST: &str = "list";
 const CHECKOUT: &str = "checkout";
@@ -171,7 +176,7 @@ An app whose name a builtin module or an MCP server holds is shadowed: `list()` 
             returns: Type::Dict,
             replay_safe: true,
             read_first: false,
-            page: "Runs the draft's `tests/*.json` offline, with scripted HTTP answers and a fixed clock. Returns `{passed, failed, results}`, each result with its name and failures.",
+            page: "Runs the draft's `tests/*.json` offline, with scripted HTTP answers and a fixed clock. A test that names a `trigger` runs its handler on a made-up event. Returns `{passed, failed, results}`, each result with its name and failures.",
         },
         MemberDoc {
             name: TRY,
@@ -205,7 +210,7 @@ An app whose name a builtin module or an MCP server holds is shadowed: `list()` 
             returns: Type::Dict,
             replay_safe: false,
             read_first: false,
-            page: "Validates the draft and makes it the app's active revision. Each role in `meta.uses.connections` keeps its connection while its service stays the same. A new role gets the only connection of its service, or the one `connections` names when there are several. With no connection of a service, the publish is refused until the user connects one on the web UI's Integrations page. The prompt shows the previous and new revisions, the capability changes, the connection each role uses and the methods it may send, and a diff of `app.ts`. It always appears when the new revision may reach more, a new role, service or write method included. Refused in plan mode, and for a name a builtin module or an MCP server holds. Returns `{name, revision, previous, connections}`.",
+            page: "Validates the draft and makes it the app's active revision. Each role in `meta.uses.connections` keeps its connection while its service stays the same. A new role gets the only connection of its service, or the one `connections` names when there are several. With no connection of a service, the publish is refused until the user connects one on the web UI's Integrations page. The prompt shows the previous and new revisions, the capability changes, the connection each role uses and the methods it may send, and a diff of `app.ts`. It always appears when the new revision may reach more, including a new role, service, write method, trigger, or changed trigger, or newly turned-on `sessions`. Refused in plan mode, and for a name a builtin module or an MCP server holds. Returns `{name, revision, previous, connections}`.",
         },
         MemberDoc {
             name: ROLLBACK,
@@ -262,7 +267,7 @@ An app whose name a builtin module or an MCP server holds is shadowed: `list()` 
             returns: Type::List(&Type::Dict),
             replay_safe: true,
             read_first: false,
-            page: "The app's runs, newest first, as `{run, tool, revision, principal, status, outcome, effects, started_at, finished_at}`. A run still `started` is either still running or stopped before it finished. Its state writes did not apply, but HTTP requests it sent may already have changed something upstream. Check upstream before calling the tool again.",
+            page: "The app's runs, newest first, as `{run, tool, revision, principal, principal_id, occurrence, status, outcome, effects, started_at, finished_at}`. A trigger's run has principal `trigger`, its name as `principal_id`, and its occurrence key. A run still `started` is either still running or stopped before it finished. Its state writes did not apply, but HTTP requests it sent may already have changed something upstream. Check upstream before calling the tool again.",
         },
         MemberDoc {
             name: CALL,
@@ -1057,17 +1062,32 @@ fn change(
     })
 }
 
-/// Whether `next` may reach what `before` could not: an origin, a secret or a tool it did not
-/// have, or a tool that writes or destroys where it did not.
+/// Whether `next` may reach what `before` could not: an origin, a secret, a tool or a trigger it
+/// did not have, a tool that writes or destroys where it did not, a trigger that fires
+/// differently, or sessions it could not open.
 fn widens(before: &AppMeta, next: &AppMeta) -> bool {
     let gains = |old: &[String], new: &[String]| new.iter().any(|item| !old.contains(item));
     gains(&before.uses.http, &next.uses.http)
         || gains(&before.uses.secrets, &next.uses.secrets)
+        || gains(&session_roots(before), &session_roots(next))
         || next.tools.iter().any(|tool| {
             before
                 .tool(&tool.name)
                 .is_none_or(|old| tool_widens(old, tool))
         })
+        || next
+            .triggers
+            .iter()
+            .any(|trigger| before.trigger(&trigger.name) != Some(trigger))
+}
+
+/// The directories `meta`'s trigger handlers may open sessions under.
+fn session_roots(meta: &AppMeta) -> Vec<String> {
+    meta.uses
+        .sessions
+        .as_ref()
+        .map(|sessions| sessions.cwd.clone())
+        .unwrap_or_default()
 }
 
 fn tool_widens(before: &ToolSpec, next: &ToolSpec) -> bool {
@@ -1136,6 +1156,24 @@ fn reach(lines: &mut Vec<String>, before: Option<&AppMeta>, next: &AppMeta) {
         &set(before.map(|meta| &meta.uses.secrets)),
         &set(Some(&next.uses.secrets)),
     );
+    diff(
+        lines,
+        SESSION_ROOT,
+        &set(before.map(session_roots).as_ref()),
+        &set(Some(&session_roots(next))),
+    );
+    for trigger in &next.triggers {
+        match before.and_then(|meta| meta.trigger(&trigger.name)) {
+            None => lines.push(format!("+ trigger {} ({})", trigger.name, firing(trigger))),
+            Some(old) if old != trigger => lines.push(format!(
+                "~ trigger {} was {}, now {}",
+                trigger.name,
+                firing(old),
+                firing(trigger)
+            )),
+            Some(_) => {}
+        }
+    }
     for tool in &next.tools {
         match before.and_then(|meta| meta.tool(&tool.name)) {
             None => lines.push(format!("+ tool {} ({})", tool.name, tool_flags(tool))),
@@ -1158,6 +1196,26 @@ fn reach(lines: &mut Vec<String>, before: Option<&AppMeta>, next: &AppMeta) {
             .filter(|tool| next.tool(&tool.name).is_none())
             .map(|tool| format!("- tool {}", tool.name)),
     );
+    lines.extend(
+        before
+            .triggers
+            .iter()
+            .filter(|trigger| next.trigger(&trigger.name).is_none())
+            .map(|trigger| format!("- trigger {}", trigger.name)),
+    );
+}
+
+/// When a trigger fires, as a prompt shows it.
+fn firing(trigger: &TriggerSpec) -> String {
+    match &trigger.kind {
+        TriggerKind::Schedule { cron, tz } => format!(
+            "schedule `{cron}` in {}",
+            tz.as_deref().unwrap_or(SYSTEM_ZONE)
+        ),
+        TriggerKind::Webhook { secret, scheme } => {
+            format!("webhook signed with {secret}, {} scheme", scheme.as_str())
+        }
+    }
 }
 
 fn tool_flags(tool: &ToolSpec) -> &'static str {
@@ -1471,6 +1529,37 @@ pub fn web_call_refusal(
         .map(|refusal| refusal.to_string())
 }
 
+/// Why `rules`, the user's global permissions, refuse a trigger running `spec`, the handler of
+/// the app `name`, with `input`, or `None` when they do not. No one is there to answer a trigger,
+/// so a rule that asks refuses it as a deny does; a call no rule settles runs.
+pub fn trigger_refusal(
+    rules: PermissionsConfig,
+    name: &str,
+    spec: &ToolSpec,
+    input: &Value,
+) -> Option<String> {
+    let permissions = PermissionManager::new_nonpersistent(rules, PathBuf::new(), Arc::default());
+    let intent = tool_intent(name, spec);
+    match permissions.standing_unasked(
+        &ToolKey::native(CODE_TOOL_NAME),
+        &intent,
+        input,
+        Some(code_identity()),
+        false,
+    ) {
+        UnaskedStanding::Denies(error) => Some(error.to_string()),
+        UnaskedStanding::Asks(PromptReason::AskRule { origin, pattern }) => Some(format!(
+            "{TRIGGER_ASKED} {}: the {} rule `{pattern}` asks first",
+            tool_scope(name, &spec.name),
+            origin.label()
+        )),
+        UnaskedStanding::Asks(_) => {
+            Some(format!("{TRIGGER_ASKED} {}", tool_scope(name, &spec.name)))
+        }
+        UnaskedStanding::Allows | UnaskedStanding::Unsettled => None,
+    }
+}
+
 fn code_identity() -> (PermissionSubject, PermissionExecutorKind) {
     (
         PermissionSubject::Native {
@@ -1561,6 +1650,8 @@ fn run_value(record: &RunRecord) -> Value {
         "tool": record.tool,
         "revision": record.revision,
         "principal": record.principal,
+        "principal_id": record.principal_id,
+        "occurrence": record.occurrence,
         "status": record.status,
         "outcome": record.outcome,
         "effects": effects,
@@ -1791,6 +1882,7 @@ impl HostModule for AppsModule {
 
 #[cfg(test)]
 mod tests {
+    use caudra_apps::Sessions;
     use caudra_config::{Effect, PermissionRule};
     use serde_json::json;
     use test_case::test_case;
@@ -1803,6 +1895,12 @@ mod tests {
     const TOOL: &str = "add_note";
     const READ_TOOL: &str = "notes";
     const NEW_TOOL: &str = "remove_note";
+    const TRIGGER: &str = "nightly";
+    const NEW_TRIGGER: &str = "hourly";
+    const DAILY: &str = "@daily";
+    const HOURLY: &str = "@hourly";
+    const ROOT: &str = "/srv/work";
+    const OTHER_ROOT: &str = "/srv/other";
     const DIGEST: &str = "0123456789abcdef0123456789abcdef";
     const NEXT_DIGEST: &str = "fedcba9876543210fedcba9876543210";
     const ORIGIN: &str = "https://status.example.com";
@@ -1855,6 +1953,42 @@ mod tests {
         assert_eq!(refusal.is_some(), refused, "{refusal:?}");
     }
 
+    #[test_case(Effect::Deny, true ; "a_deny_refuses_it")]
+    #[test_case(Effect::Ask, true ; "an_ask_refuses_it")]
+    #[test_case(Effect::Allow, false ; "an_allow_runs_it")]
+    fn a_rule_naming_the_app_refuses_a_trigger_unless_it_allows(effect: Effect, refused: bool) {
+        let rules = PermissionsConfig {
+            rules: vec![PermissionRule {
+                tool: ToolKey::native(CODE_TOOL_NAME),
+                scope: Some(APP.to_owned()),
+                effect,
+            }],
+            ..PermissionsConfig::default()
+        };
+
+        let refusal = trigger_refusal(rules, APP, &spec(TOOL, false), &json!({}));
+
+        assert_eq!(refusal.is_some(), refused, "{refusal:?}");
+        if effect == Effect::Ask {
+            let refusal = refusal.unwrap();
+            assert!(refusal.starts_with(TRIGGER_ASKED), "{refusal}");
+            assert!(refusal.contains(&tool_scope(APP, TOOL)), "{refusal}");
+            assert!(refusal.contains("rule `"), "{refusal}");
+        }
+    }
+
+    #[test]
+    fn a_trigger_no_rule_settles_runs() {
+        let refusal = trigger_refusal(
+            PermissionsConfig::default(),
+            APP,
+            &spec(TOOL, false),
+            &json!({}),
+        );
+
+        assert_eq!(refusal, None);
+    }
+
     fn meta(name: &str, http: &[&str], secrets: &[&str], tools: Vec<ToolSpec>) -> AppMeta {
         AppMeta {
             name: name.to_owned(),
@@ -1864,9 +1998,71 @@ mod tests {
                 http: http.iter().map(|origin| (*origin).to_owned()).collect(),
                 secrets: secrets.iter().map(|secret| (*secret).to_owned()).collect(),
                 connections: Vec::new(),
+                sessions: None,
             },
             state_version: 0,
+            triggers: Vec::new(),
         }
+    }
+
+    fn schedule(name: &str, cron: &str) -> TriggerSpec {
+        TriggerSpec {
+            name: name.to_owned(),
+            kind: TriggerKind::Schedule {
+                cron: cron.to_owned(),
+                tz: None,
+            },
+        }
+    }
+
+    fn with_reach(triggers: Vec<TriggerSpec>, roots: &[&str]) -> AppMeta {
+        let mut meta = meta(APP, &[], &[], vec![spec(TOOL, false)]);
+        meta.triggers = triggers;
+        meta.uses.sessions = (!roots.is_empty()).then(|| Sessions {
+            cwd: roots.iter().map(|root| (*root).to_owned()).collect(),
+        });
+        meta
+    }
+
+    #[test_case(vec![schedule(TRIGGER, DAILY)], &[ROOT], false ; "the_same_trigger")]
+    #[test_case(vec![schedule(TRIGGER, HOURLY)], &[ROOT], true ; "a_trigger_that_fires_otherwise")]
+    #[test_case(vec![schedule(TRIGGER, DAILY), schedule(NEW_TRIGGER, DAILY)], &[ROOT], true ; "a_new_trigger")]
+    #[test_case(Vec::new(), &[ROOT], false ; "a_dropped_trigger")]
+    #[test_case(vec![schedule(TRIGGER, DAILY)], &[ROOT, OTHER_ROOT], true ; "another_session_root")]
+    #[test_case(vec![schedule(TRIGGER, DAILY)], &[OTHER_ROOT], true ; "a_changed_session_root")]
+    #[test_case(vec![schedule(TRIGGER, DAILY)], &[], false ; "no_sessions")]
+    fn triggers_and_sessions_widen_a_revision(
+        triggers: Vec<TriggerSpec>,
+        roots: &[&str],
+        expected: bool,
+    ) {
+        let before = with_reach(vec![schedule(TRIGGER, DAILY)], &[ROOT]);
+        assert_eq!(widens(&before, &with_reach(triggers, roots)), expected);
+    }
+
+    #[test]
+    fn a_new_revision_shows_its_triggers_and_session_roots() {
+        let previous = with_reach(vec![schedule(TRIGGER, DAILY)], &[ROOT]);
+        let next = with_reach(vec![schedule(NEW_TRIGGER, HOURLY)], &[OTHER_ROOT]);
+        let context = publish_context(&next, NEXT_DIGEST, Some((DIGEST, &previous)), &[]);
+        assert!(
+            context.contains(&format!("+ {SESSION_ROOT} {OTHER_ROOT}")),
+            "{context}"
+        );
+        assert!(
+            context.contains(&format!("- {SESSION_ROOT} {ROOT}")),
+            "{context}"
+        );
+        assert!(
+            context.contains(&format!(
+                "+ trigger {NEW_TRIGGER} (schedule `{HOURLY}` in {SYSTEM_ZONE})"
+            )),
+            "{context}"
+        );
+        assert!(
+            context.contains(&format!("- trigger {TRIGGER}")),
+            "{context}"
+        );
     }
 
     fn installed(name: &str, digest: &str) -> Installed {

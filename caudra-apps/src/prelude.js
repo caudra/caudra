@@ -95,6 +95,11 @@
         }),
     });
 
+  const sessions = freeze({
+    commission: (prompt, options) =>
+      outbound("commission", { prompt, cwd: options?.cwd ?? null, model: options?.model ?? null }),
+  });
+
   const shown = (part) => (part !== null && typeof part === "object" ? stringify(part) : String(part));
   const log = (...parts) => {
     host("log", parts.map(shown).join(" "));
@@ -104,7 +109,7 @@
   Object.defineProperty(g, "__app_run", {
     value: async (tool) => {
       const connections = freeze(Object.fromEntries(host("roles").map((role) => [role, connection(role)])));
-      const ctx = freeze({ state, http, connections, log, now });
+      const ctx = freeze({ state, http, connections, sessions, log, now });
       const result = await tool(host("input"), ctx);
       return result === undefined ? null : result;
     },
