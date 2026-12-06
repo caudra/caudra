@@ -13049,6 +13049,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
                 args: EMPTY_JSON_OBJECT.into(),
                 registration: RELOCATION_DIGEST.into(),
                 authorization: EMPTY_JSON_OBJECT.into(),
+                expires_ms: None,
             })
             .unwrap();
         database

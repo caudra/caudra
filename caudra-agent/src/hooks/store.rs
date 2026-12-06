@@ -216,6 +216,7 @@ impl HookStore {
                 args: binding.args.to_string(),
                 registration: binding.registration,
                 authorization,
+                expires_ms: binding.expires_at.map(stored_millis),
             };
             worker
                 .database
@@ -265,11 +266,12 @@ impl HookStore {
         .await
     }
 
-    pub async fn disarm(&self, name: String) -> Result<(), HookError> {
+    /// Disarms `name`, keeping its expiry when that is what disarmed it.
+    pub async fn disarm(&self, name: String, expired: bool) -> Result<(), HookError> {
         self.call(move |worker| {
             worker
                 .database
-                .disarm_hook(worker.session_id, &name)
+                .disarm_hook(worker.session_id, &name, expired)
                 .map_err(storage)
         })
         .await
@@ -732,6 +734,7 @@ fn binding_view(row: HookBindingRow) -> Result<BindingView, HookError> {
         origin: ArmOrigin::from_row(row.origin),
         armed: row.armed,
         registration: row.registration,
+        expires_at: row.expires_ms.map(millis),
     })
 }
 
@@ -960,6 +963,7 @@ mod tests {
             armed: true,
             args: args(),
             registration: registration(),
+            expires_at: None,
         }
     }
 
@@ -1201,7 +1205,7 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            store.disarm(NAME.into()).await.unwrap();
+            store.disarm(NAME.into(), false).await.unwrap();
             let edited = store.load_binding(NAME.into()).await.unwrap().unwrap();
 
             assert_eq!(fresh.binding, binding());

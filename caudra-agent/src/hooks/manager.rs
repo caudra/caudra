@@ -80,6 +80,7 @@ const DETAIL_FIRINGS: usize = 20;
 pub const REPLACED: &str = "a newer event of the same kind replaced it";
 pub const QUEUE_FULL: &str = "the session's hook queue was full";
 pub const DISARMED: &str = "its hook was disarmed";
+pub const EXPIRED: &str = "its hook's expires lifetime ran out";
 pub const DROPPED_BY_HUMAN: &str = "dropped by the user";
 pub const OUTBOX_FULL: &str = "the outbox was full";
 pub const GOAL_ACTIVE: &str =
@@ -291,6 +292,9 @@ struct Manager {
     args: HashMap<String, Value>,
     /// How every binding of the session was last authorized, armed or not.
     authorizations: HashMap<String, ArmAuthorization>,
+    /// When each armed hook with an `expires` lifetime runs out, and when each one its expiry
+    /// disarmed did.
+    expiries: HashMap<String, i64>,
     last_firings: HashMap<String, FiringSummary>,
     running: HashMap<String, Running>,
     parked: Vec<Parked>,
@@ -407,6 +411,7 @@ impl Manager {
             armed: BTreeMap::new(),
             args: HashMap::new(),
             authorizations: HashMap::new(),
+            expiries: HashMap::new(),
             last_firings: HashMap::new(),
             running: HashMap::new(),
             parked: Vec::new(),
@@ -518,6 +523,7 @@ impl Manager {
                 let claimed = if self.stopping.is_some() {
                     Err(HookError::Unavailable)
                 } else {
+                    self.expire_due().await;
                     let mut unapproved = Vec::new();
                     let claimed = self
                         .shared
@@ -624,6 +630,9 @@ impl Manager {
             if let Some(authorization) = record.authorization.clone() {
                 self.authorizations.insert(name.clone(), authorization);
             }
+            if let Some(at) = binding.expires_at {
+                self.expiries.insert(name.clone(), at);
+            }
             let entry = match self.stored_entry(&name, record.digest).await {
                 Ok(entry) => entry,
                 Err(error) => {
@@ -646,7 +655,8 @@ impl Manager {
                 Ok(()) => armings.push(name),
                 Err(error) => {
                     self.refused(&name, &error);
-                    if let Err(error) = self.shared.store.disarm(name.clone()).await {
+                    self.expiries.remove(&name);
+                    if let Err(error) = self.shared.store.disarm(name.clone(), false).await {
                         warn!(
                             session = %self.shared.session_id,
                             hook = name,
@@ -663,10 +673,13 @@ impl Manager {
                 }
             }
         }
+        self.expire_due().await;
         self.return_outbox(outbox).await;
         self.requeue(pending).await;
         for name in armings {
-            self.fire_armed(&name, ArmedReason::Resume).await;
+            if self.armed.contains_key(&name) {
+                self.fire_armed(&name, ArmedReason::Resume).await;
+            }
         }
         self.tick().await;
         self.publish_all();
@@ -744,9 +757,16 @@ impl Manager {
 
     async fn return_outbox(&mut self, deliveries: Vec<QueuedDelivery>) {
         for delivery in deliveries {
-            if !delivery.current {
+            let dropped = if !delivery.current {
+                Some(SPEC_REPLACED)
+            } else if self.expired(&delivery.item.hook) {
+                Some(EXPIRED)
+            } else {
+                None
+            };
+            if let Some(reason) = dropped {
                 self.shared
-                    .end_deliveries(&[delivery.item], ActionStatus::Dropped, Some(SPEC_REPLACED))
+                    .end_deliveries(&[delivery.item], ActionStatus::Dropped, Some(reason))
                     .await;
                 continue;
             }
@@ -1002,12 +1022,20 @@ impl Manager {
         let name = entry.meta.name.clone();
         let program = self.program(&entry).await?;
         let store = self.shared.store.clone();
+        let expires_at = match reason {
+            ArmedReason::Resume => self.expiries.get(&name).copied(),
+            _ => entry.meta.expires.map(|lifetime| {
+                let lifetime = i64::try_from(lifetime.as_millis()).unwrap_or(i64::MAX);
+                self.shared.clock.now_ms().saturating_add(lifetime)
+            }),
+        };
         let binding = BindingView {
             name: name.clone(),
             origin,
             armed: true,
             args: given.clone(),
             registration: authorization.registration.clone(),
+            expires_at,
         };
         match store.bind(binding, &entry.spec, &authorization).await {
             Err(HookError::SessionNotSaved { .. }) => {
@@ -1027,6 +1055,10 @@ impl Manager {
         }
         let record = store.load_binding(name.clone()).await?;
         self.args.insert(name.clone(), given);
+        match expires_at {
+            Some(at) => self.expiries.insert(name.clone(), at),
+            None => self.expiries.remove(&name),
+        };
         self.authorizations
             .insert(name.clone(), authorization.clone());
         self.invalid.remove(&name);
@@ -1222,32 +1254,7 @@ impl Manager {
     }
 
     async fn disarm(&mut self, name: &str, cause: &str) -> Result<HookSnapshot, HookError> {
-        let previous = self.snapshot(name);
-        let was_armed = previous
-            .as_ref()
-            .is_some_and(|snapshot| snapshot.armed.is_some());
-        self.parked.retain(|parked| parked.entry.meta.name != name);
-        if let Some(armed) = self.armed.remove(name) {
-            self.work.disarm(name);
-            self.watch();
-            for running in self
-                .running
-                .values()
-                .filter(|running| running.queued.summary.hook == name)
-            {
-                running.stop.set(Interruption::Disarmed);
-            }
-            for queued in armed.queue {
-                self.end_waiting(
-                    queued.summary,
-                    FiringStatus::Dropped,
-                    Some(DISARMED.to_owned()),
-                )
-                .await;
-            }
-            self.shared.store.disarm(name.to_owned()).await?;
-        }
-        self.drop_deliveries(name).await;
+        let was_armed = self.take_down(name, false).await?;
         let result = self.publish(name);
         if was_armed && result.is_some() {
             self.shared
@@ -1259,15 +1266,79 @@ impl Manager {
         })
     }
 
+    /// Disarms each armed hook whose `expires` lifetime ran out. It keeps its expiry, so it
+    /// lists as expired, also after a restart.
+    async fn expire_due(&mut self) {
+        let now = self.shared.clock.now_ms();
+        let due: Vec<String> = self
+            .armed
+            .keys()
+            .filter(|name| self.expiries.get(*name).is_some_and(|at| *at <= now))
+            .cloned()
+            .collect();
+        for name in due {
+            if let Err(error) = self.take_down(&name, true).await {
+                warn!(session = %self.shared.session_id, hook = name, %error, "expired hook not disarmed");
+                continue;
+            }
+            self.publish(&name);
+            self.shared.reminder().note(format!(
+                "{} disarmed because its expires lifetime ran out.",
+                quoted(&name)
+            ));
+        }
+    }
+
+    /// Whether `name`'s `expires` lifetime ran out and nothing armed it since.
+    fn expired(&self, name: &str) -> bool {
+        !self.armed.contains_key(name) && self.expiries.contains_key(name)
+    }
+
+    /// Stops `name`'s firings and drops what it still has waiting, then disarms its binding,
+    /// keeping the expiry when `expired`. Answers whether it was armed.
+    async fn take_down(&mut self, name: &str, expired: bool) -> Result<bool, HookError> {
+        let reason = if expired { EXPIRED } else { DISARMED };
+        self.parked.retain(|parked| parked.entry.meta.name != name);
+        let was_armed = match self.armed.remove(name) {
+            Some(armed) => {
+                self.work.disarm(name);
+                self.watch();
+                for running in self
+                    .running
+                    .values()
+                    .filter(|running| running.queued.summary.hook == name)
+                {
+                    running.stop.set(Interruption::Disarmed);
+                }
+                for queued in armed.queue {
+                    self.end_waiting(
+                        queued.summary,
+                        FiringStatus::Dropped,
+                        Some(reason.to_owned()),
+                    )
+                    .await;
+                }
+                if !expired {
+                    self.expiries.remove(name);
+                }
+                self.shared.store.disarm(name.to_owned(), expired).await?;
+                true
+            }
+            None => false,
+        };
+        self.drop_deliveries(name, reason).await;
+        Ok(was_armed)
+    }
+
     /// Drops every delivery `name` still has waiting, including those a `done()` kept, and its
     /// own turn budget.
-    async fn drop_deliveries(&self, name: &str) {
+    async fn drop_deliveries(&self, name: &str, reason: &str) {
         let now = self.shared.clock.now_ms();
         let mut outbox = self.shared.outbox.lock().await;
         let items = outbox.take_hook(name);
         outbox.forget(name, now);
         self.shared
-            .end_deliveries(&items, ActionStatus::Dropped, Some(DISARMED))
+            .end_deliveries(&items, ActionStatus::Dropped, Some(reason))
             .await;
         self.shared.publish_outbox(&outbox, now);
     }
@@ -1764,7 +1835,11 @@ impl Manager {
     }
 
     async fn pump(&mut self) {
-        if self.stopping.is_some() || self.latch().is_some() {
+        if self.stopping.is_some() {
+            return;
+        }
+        self.expire_due().await;
+        if self.latch().is_some() {
             return;
         }
         let now = self.shared.clock.now_ms();
@@ -2149,6 +2224,7 @@ impl Manager {
         let Some(armed) = self.armed.remove(name) else {
             return;
         };
+        self.expiries.remove(name);
         self.work.disarm(name);
         self.watch();
         for queued in armed.queue {
@@ -2342,6 +2418,7 @@ impl Manager {
         if self.stopping.is_some() {
             return;
         }
+        self.expire_due().await;
         let mono = self.shared.clock.monotonic();
         let mut due = Vec::new();
         for (name, armed) in &mut self.armed {
@@ -2465,7 +2542,8 @@ impl Manager {
             .map(at)
             .into_iter()
             .collect();
-        for armed in self.armed.values() {
+        for (name, armed) in &self.armed {
+            wakes.extend(self.expiries.get(name).map(|expiry| at(*expiry)));
             wakes.extend(armed.timers.iter().map(|timer| timer.deadline));
             wakes.extend(
                 armed
@@ -2546,6 +2624,8 @@ impl Manager {
             digest: entry.digest.clone(),
             availability: if armed.is_some() {
                 Availability::Armed
+            } else if self.expired(name) {
+                Availability::Expired
             } else {
                 Availability::Available
             },
@@ -2562,6 +2642,7 @@ impl Manager {
                 .get(&entry.digest)
                 .cloned()
                 .unwrap_or_default(),
+            expires_at: self.expiries.get(name).copied(),
         })
     }
 
@@ -2584,6 +2665,7 @@ impl Manager {
             limits: None,
             limiter: ActingMarks::default(),
             host_functions: Vec::new(),
+            expires_at: None,
         }
     }
 
@@ -3027,6 +3109,10 @@ mod tests {
     const RETRIED_AFTER_S: i64 = START_MS / 1000 + 5 * 60;
     const EXPIRES: &str = "1h";
     const EXPIRY: Duration = Duration::from_secs(60 * 60);
+    const LIFETIME: &str = r#"expires: "1h""#;
+    const EXPIRY_DISARMS: &str =
+        "past its expires lifetime a hook must disarm before it fires or delivers again";
+    const STAYS_EXPIRED: &str = "an expired hook must list as expired, also after a restart";
     const BACKOFF: Duration = Duration::from_millis(BACKOFF_BASE_MS.unsigned_abs());
     const UNATTENDED_CAP: u32 = 1;
     const TURN_WINDOW: Duration = Duration::from_millis(ROLLING_WINDOW_MS.unsigned_abs());
@@ -4969,6 +5055,60 @@ state.seen = seen;"#
             assert!(
                 restored.claim(fixture.gate()).await.is_none(),
                 "{DISARM_DRAINS}"
+            );
+            restored.stop().await;
+        });
+    }
+
+    /// The deadline is stored when the hook arms. Whether it runs out while the session is
+    /// open or closed, the hook neither fires nor delivers past it, and lists as expired.
+    #[test_case(false; "while_open")]
+    #[test_case(true; "while_closed")]
+    fn an_expired_hook_disarms_before_it_fires_or_delivers(while_closed: bool) {
+        smol::block_on(async {
+            let fixture = Fixture::new();
+            fixture.script(
+                COURIER,
+                &[ARMED, GOAL_FINISHED],
+                &[LIFETIME],
+                &format!(r#"await message("{MESSAGE}");"#),
+            );
+            let live = fixture.spawn(&[COURIER]).await;
+            live.firing(COURIER, FiringStatus::Completed).await;
+            live.barrier().await;
+            let deadline = START_MS + i64::try_from(EXPIRY.as_millis()).unwrap();
+            assert_eq!(live.snapshot(COURIER).expires_at, Some(deadline));
+            assert_eq!(live.handle.state().outbox.len(), 1);
+
+            let live = if while_closed {
+                live.stop().await;
+                fixture.clock.advance(EXPIRY);
+                fixture.spawn(&[]).await
+            } else {
+                fixture.clock.advance(EXPIRY);
+                live
+            };
+            assert!(
+                live.claim(fixture.gate()).await.is_none(),
+                "{EXPIRY_DISARMS}"
+            );
+            live.signal(goal_finished());
+            live.barrier().await;
+
+            let expired = live.snapshot(COURIER);
+            assert_eq!(
+                (expired.availability, expired.armed, expired.expires_at),
+                (Availability::Expired, None, Some(deadline)),
+                "{STAYS_EXPIRED}"
+            );
+            assert_eq!(live.firings(COURIER).len(), 1, "{EXPIRY_DISARMS}");
+            assert!(live.handle.state().outbox.is_empty(), "{EXPIRY_DISARMS}");
+            live.stop().await;
+            let restored = fixture.spawn(&[]).await;
+            assert_eq!(
+                restored.snapshot(COURIER).availability,
+                Availability::Expired,
+                "{STAYS_EXPIRED}"
             );
             restored.stop().await;
         });

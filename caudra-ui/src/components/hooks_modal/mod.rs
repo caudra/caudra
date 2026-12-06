@@ -53,6 +53,7 @@ const NEXT_PREFIX: &str = "next ";
 const LAST_PREFIX: &str = "last ";
 const NEVER_FIRED: &str = "never fired";
 const CANNOT_LOAD: &str = "cannot load: ";
+const EXPIRED: &str = "expired";
 const AGO_SUFFIX: &str = " ago";
 const IN_PREFIX: &str = "in ";
 const HISTORY_HEADING: &str = "History of ";
@@ -458,6 +459,10 @@ fn hook_line(hook: &HookSnapshot, now: i64, selected: bool, theme: &Theme) -> Li
     match &hook.availability {
         Availability::Invalid { reason } => {
             detail.push(format!("{CANNOT_LOAD}{}", escape_terminal_controls(reason)));
+        }
+        Availability::Expired => {
+            detail.push(EXPIRED.into());
+            detail.push(last_outcome(hook.last_firing.as_ref(), now));
         }
         Availability::Armed | Availability::Available => {
             detail.extend(next_firing(hook, now).map(|next| format!("{NEXT_PREFIX}{next}")));

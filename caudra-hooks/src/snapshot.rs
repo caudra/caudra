@@ -191,6 +191,8 @@ pub struct SessionControlsView {
 pub enum Availability {
     Armed,
     Available,
+    /// Its `expires` lifetime ran out, which disarmed it.
+    Expired,
     /// A stored handler this build cannot load, and why.
     Invalid {
         reason: String,
@@ -254,6 +256,8 @@ pub struct HookSnapshot {
     pub limiter: ActingMarks,
     /// The host functions the handler calls.
     pub host_functions: Vec<String>,
+    /// When the armed hook expires, or when an expired one did.
+    pub expires_at: Option<i64>,
 }
 
 /// How a firing failed or was stopped, at the script position the runtime reported.
@@ -405,6 +409,8 @@ pub struct BindingView {
     pub args: Value,
     /// The version of the registration: its spec digest with these args.
     pub registration: String,
+    /// When an armed binding expires, or when an unarmed one did.
+    pub expires_at: Option<i64>,
 }
 
 /// A hook's committed state.
@@ -630,6 +636,7 @@ mod tests {
                 backoff_until: Some(NOW + HOUR),
             },
             host_functions: vec!["message".into(), "notify".into()],
+            expires_at: Some(NOW + HOUR),
         }
     }
 

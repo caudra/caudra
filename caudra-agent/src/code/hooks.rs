@@ -62,6 +62,7 @@ const ARG_FLOAT: &str = "float";
 const ARG_BOOL: &str = "bool";
 const ARG_LIST: &str = "list";
 const DISARMED: &str = "disarmed";
+const EXPIRED: &str = "expired";
 const ACTION_SHAPE: &str = "spec.action must be { prompt: string, delivery?: \"settled\" | \"guide\" } or { source: string | { file: string } }";
 const ARG_SHAPE: &str = "an arg must be a string, a number, true or false, or a list of strings";
 const FILE_OUTSIDE: &str = "must name a file inside the session's working directory";
@@ -271,6 +272,12 @@ static HOOK_TYPE: NamedType = NamedType {
         Param::optional("reason", Type::Str, Fallback::Null, ""),
         Param::optional("next", Type::Int, Fallback::Null, ""),
         Param::optional("last", Type::Dict, Fallback::Null, ""),
+        Param::optional(
+            EXPIRES_FIELD,
+            Type::Int,
+            Fallback::Null,
+            "When `expires` disarms it, or did.",
+        ),
     ]),
 };
 
@@ -314,7 +321,7 @@ pub static DOC: ModuleDoc = ModuleDoc {
             returns: Type::List(&Type::Named(&HOOK_TYPE)),
             replay_safe: true,
             read_first: false,
-            page: "Every hook this session registered: its events, digest, whether it is armed or paused and why (\"needs approval\" once current permissions would no longer arm it silently), its next firing and its last outcome.",
+            page: "Every hook this session registered: its events, digest, whether it is armed or paused and why (\"needs approval\" once current permissions would no longer arm it silently, \"expired\" once its `expires` lifetime ran out), its next firing, its last outcome and when it expires.",
         },
         MemberDoc {
             name: DISARM,
@@ -639,6 +646,7 @@ fn listed(hook: &HookSnapshot, pause: Option<&PauseLatch>) -> Value {
         (Availability::Invalid { reason }, _) => Some(reason.clone()),
         (Availability::Armed, HookStatus::Paused) => pause.map(|latch| latch.reason.clone()),
         (Availability::Armed, _) => None,
+        (Availability::Expired, _) => Some(EXPIRED.to_owned()),
         (Availability::Available, _) => Some(
             hook.last_firing
                 .as_ref()
@@ -670,6 +678,7 @@ fn listed(hook: &HookSnapshot, pause: Option<&PauseLatch>) -> Value {
         "reason": reason,
         "next": next_firing(hook),
         "last": last,
+        EXPIRES_FIELD: hook.expires_at,
     })
 }
 
