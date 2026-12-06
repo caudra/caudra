@@ -25,9 +25,9 @@ use caudra_agent::session::changes::ReconcileReport;
 use caudra_agent::session::changes::RevertPending;
 pub(crate) use caudra_agent::session::control::AgentCommand;
 use caudra_agent::session::control::{
-    AutomationControl, AutomationFuture, ControlError, ControlReply, Controller, ControllerHold,
-    HoldChange, HostForking, HostImplementing, PlanImplementation, QueueControl, QueueRequest,
-    RunControl, SessionCommand, SessionControl, SessionModel, Transition, TransitionReceipt,
+    ControlError, ControlReply, Controller, ControllerHold, HoldChange, HookControl, HookFuture,
+    HostForking, HostImplementing, PlanImplementation, QueueControl, QueueRequest, RunControl,
+    SessionCommand, SessionControl, SessionModel, Transition, TransitionReceipt,
     UnsupportedControl,
 };
 use caudra_agent::session::peer_steward::{PeerHold, PeerSlot};
@@ -35,18 +35,18 @@ use caudra_agent::session::scheduler::DeliveryReport;
 use caudra_agent::session::session_queue::SessionQueue;
 use caudra_agent::session::transition::{BoundarySwap, Swap, TransitionHold};
 use caudra_agent::session::{
-    BacklogLimits, ClientAutomations, EnvelopeSender, NativeSubscription, RunCancels,
-    SessionAutomations, SessionEvents, SessionResourceSlot, SessionRuntimes, SessionSelection,
-    SessionSnapshot, TAB_BACKLOG,
+    BacklogLimits, ClientHooks, EnvelopeSender, NativeSubscription, RunCancels, RunningHooks,
+    SessionEvents, SessionResourceSlot, SessionRuntimes, SessionSelection, SessionSnapshot,
+    TAB_BACKLOG,
 };
 use caudra_agent::task_guidance::{GuidanceEnd, TaskGuidance, TaskGuidanceChange};
 use caudra_agent::{
     AgentMode, AnswerBroker, CancelMap, Envelope, EventSender, History, McpConfigErrors, McpHandle,
     McpSnapshotReader, SessionMailbox, SharedHistory,
 };
-use caudra_automation::request::{AutomationError, AutomationRequest, SessionSignal};
-use caudra_automation::snapshot::AutomationEvent;
 use caudra_config::ResumeInterrupted;
+use caudra_hooks::request::{HookError, HookRequest, SessionSignal};
+use caudra_hooks::snapshot::HookEvent;
 #[cfg(test)]
 use caudra_providers::Message;
 use caudra_providers::{HistoryItem, Model, ThinkingConfig};
@@ -56,7 +56,7 @@ use futures_lite::future;
 use tracing::{info, warn};
 
 use crate::TabOpener;
-use crate::app::automation::{AutomationLink, RemoteAutomations};
+use crate::app::hooks::{AutomationLink, RemoteAutomations};
 use crate::app::session_tasks::TaskRuntime;
 use crate::app::{App, ClientStateSink, ImplementHandoff};
 
@@ -233,13 +233,13 @@ pub(crate) struct AgentHandles {
     submission_refusal: Arc<Mutex<Option<SubmissionRefusal>>>,
     subagent_cancels: Arc<CancelMap<String>>,
     /// The automation events the session held for the tab since its runtimes started.
-    automation_events: Option<flume::Receiver<AutomationEvent>>,
+    automation_events: Option<flume::Receiver<HookEvent>>,
     /// What the previous process left cut off, for the app to take once it has drawn the
     /// transcript.
     pub(crate) restored: RestoredInterruption,
     pub(crate) task_host: Option<Arc<TaskHostContext>>,
     /// Whether a `next` delivery may take its turn, as the app last said.
-    client_automations: Arc<ClientAutomations>,
+    client_hooks: Arc<ClientHooks>,
     session_id: SessionId,
     /// What the tab's copy keeps current of the host's runtimes, `None` when the session's
     /// runtime runs in the tab's process, where the tab reads what the runtime shares in place
@@ -309,17 +309,17 @@ impl AgentHandles {
     }
 }
 
-impl AutomationControl for AgentHandles {
-    fn automation_control(&self, request: AutomationRequest) -> AutomationFuture {
+impl HookControl for AgentHandles {
+    fn hook_control(&self, request: HookRequest) -> HookFuture {
         let Some(automations) = self.automations() else {
-            return Box::pin(async { Err(AutomationError::Unavailable) });
+            return Box::pin(async { Err(HookError::Unavailable) });
         };
-        automations.handle().automation_control(request)
+        automations.handle().hook_control(request)
     }
 
-    fn automation_signal(&self, signal: SessionSignal) {
+    fn hook_signal(&self, signal: SessionSignal) {
         if let Some(automations) = self.automations() {
-            automations.handle().automation_signal(signal);
+            automations.handle().hook_signal(signal);
         }
     }
 }
@@ -371,7 +371,7 @@ struct Attaching {
     mcp_handle: Option<McpHandle>,
     mcp_config_errors: McpConfigErrors,
     turn_gate: ControllerId,
-    client_automations: Arc<ClientAutomations>,
+    client_hooks: Arc<ClientHooks>,
     submission_refusal: Arc<Mutex<Option<SubmissionRefusal>>>,
     run_starts: flume::Receiver<InteractiveRun>,
     run_publisher: RunStarts,
@@ -385,8 +385,8 @@ impl Attaching {
         let mcp_handle = tab.mcp.as_ref().and_then(|mcp| mcp.opened.handle.clone());
         let turn_gate = ControllerId::generate();
         tab.runtime.controller = Some(turn_gate);
-        let client_automations = Arc::<ClientAutomations>::default();
-        tab.runtime.client_automations = Some(Arc::clone(&client_automations));
+        let client_hooks = Arc::<ClientHooks>::default();
+        tab.runtime.client_hooks = Some(Arc::clone(&client_hooks));
         let submission_refusal = Arc::<Mutex<Option<SubmissionRefusal>>>::default();
         tab.runtime.submission_refusal = Some({
             let current = Arc::clone(&submission_refusal);
@@ -406,7 +406,7 @@ impl Attaching {
             mcp_handle,
             mcp_config_errors,
             turn_gate,
-            client_automations,
+            client_hooks,
             submission_refusal,
             run_starts,
             run_publisher,
@@ -422,7 +422,7 @@ impl Attaching {
             mcp_handle,
             mcp_config_errors,
             turn_gate,
-            client_automations,
+            client_hooks,
             submission_refusal,
             run_starts,
             run_publisher,
@@ -494,11 +494,11 @@ impl Attaching {
             subagent_cancels,
             automation_events: automation_events
                 .take()
-                .or_else(|| Some(copied.as_ref()?.automations.events.clone())),
+                .or_else(|| Some(copied.as_ref()?.hooks.events.clone())),
             restored,
             task_host: shares.task_host.clone(),
             shares,
-            client_automations,
+            client_hooks,
             session_id,
             copied,
             background_wake,
@@ -537,8 +537,8 @@ impl AgentHandles {
         self.agent_rx.bound(limits);
     }
 
-    pub(crate) fn automations(&self) -> Option<Arc<SessionAutomations>> {
-        self.runtimes.automations()
+    pub(crate) fn automations(&self) -> Option<Arc<RunningHooks>> {
+        self.runtimes.hooks()
     }
 
     /// The session's background tasks, as the runtime last started them.
@@ -700,9 +700,9 @@ impl AgentHandles {
             Some(_) => self.tell_host(
                 |holds| &mut holds.automation_delivery,
                 ready,
-                ControllerHold::AutomationDelivery,
+                ControllerHold::HookDelivery,
             ),
-            None => self.client_automations.set_ready(ready),
+            None => self.client_hooks.set_ready(ready),
         }
     }
 
@@ -716,7 +716,7 @@ impl AgentHandles {
                     .automation_delivery
                     == Some(true)
             }
-            None => self.client_automations.ready(),
+            None => self.client_hooks.ready(),
         }
     }
 
@@ -858,7 +858,7 @@ impl AgentHandles {
     /// Stops the session's automations ahead of the save that retires it,
     /// keeping the session attached: a boundary starts them again should it stay.
     pub(crate) fn quiesce(&self) {
-        smol::block_on(self.runtimes.stop_automations());
+        smol::block_on(self.runtimes.stop_hooks());
     }
 
     /// Stops the session, in the order headless closes one, and waits until it has.
@@ -907,7 +907,7 @@ impl AgentHandles {
         self.background_wake.as_ref().map(|wake| &wake.rx)
     }
 
-    pub(crate) fn automation_events(&self) -> Option<&flume::Receiver<AutomationEvent>> {
+    pub(crate) fn automation_events(&self) -> Option<&flume::Receiver<HookEvent>> {
         self.automation_events.as_ref()
     }
 
@@ -1016,8 +1016,8 @@ impl AgentHandles {
             Some(copied) => {
                 let remote = RemoteAutomations {
                     session_id: self.session_id,
-                    state: Arc::clone(&copied.automations.state),
-                    control: Arc::clone(&self.control) as Arc<dyn AutomationControl>,
+                    state: Arc::clone(&copied.hooks.state),
+                    control: Arc::clone(&self.control) as Arc<dyn HookControl>,
                 };
                 if !app.automation.serves_remote(&remote) {
                     app.automation = AutomationLink::remote(remote);
@@ -1403,9 +1403,9 @@ mod tests {
     use std::time::Instant;
 
     use caudra_acp::still_stopping_notice;
-    use caudra_agent::automation::manager::GOAL_ACTIVE;
-    use caudra_agent::automation::testing::{AutomationFixture, BootHold};
     use caudra_agent::headless::Refuse;
+    use caudra_agent::hooks::manager::GOAL_ACTIVE;
+    use caudra_agent::hooks::testing::{BootHold, HookFixture};
     use caudra_agent::prompt::profile::{PROFILE_DIR, PROFILE_EXTENSION, PromptProfileCatalog};
     use caudra_agent::prompt::{
         CONFIGURATION_CHANGED_MARKER, CONFIGURATION_RESTORED_PROMPT, ENVIRONMENT_MARKER,
@@ -1424,10 +1424,10 @@ mod tests {
         AgentConfig, AgentEvent, AgentInput, HistorySnapshot, McpPromptRef, PromptAdmission,
         QueueDelivery, QueueItemId,
     };
-    use caudra_automation::event::StartedBy;
-    use caudra_automation::request::{AutomationRequest, AutomationResponse, ProfileArming};
-    use caudra_automation::snapshot::{ActionRow, ActionStatus, AutomationEvent, AutomationState};
     use caudra_config::{Feature, FeatureFlags};
+    use caudra_hooks::event::StartedBy;
+    use caudra_hooks::request::{HookRequest, HookResponse};
+    use caudra_hooks::snapshot::{ActionRow, ActionStatus, HookEvent, HookState};
     use caudra_providers::Model;
     use caudra_providers::provider::{BoxFuture, Provider};
     use caudra_providers::{
@@ -3031,41 +3031,49 @@ mod tests {
         handles.cancel();
     }
 
-    fn automated_session() -> (App, Tab, AutomationFixture) {
+    /// Hooks act only outside plan mode, the stub app's default.
+    fn building(app: &mut App) {
+        app.state.mode = Mode::Build;
+        app.state.applied_mode = Mode::Build;
+    }
+
+    fn automated_session() -> (App, Tab, HookFixture) {
         let (mut app, tab) = stub_tab();
         app.features = FeatureFlags::all();
+        building(&mut app);
         Arc::make_mut(&mut app.state.session)
             .save(&app.storage)
             .unwrap();
         tab.permissions.set_session_mode(Some(PermissionMode::Yolo));
-        (app, tab, AutomationFixture::default())
+        (app, tab, HookFixture::default())
+    }
+
+    fn open_automated(app: &mut App, tab: &Tab) -> AgentHandles {
+        let features = FeatureFlags::NONE.with(Feature::Hooks);
+        tab.open_app(app, opening_config(features))
+    }
+
+    fn arm(handles: &AgentHandles, fixture: &HookFixture, script: &str) {
+        let hooks = runtime_automations(handles).expect(AUTOMATIONS_STARTED);
+        smol::block_on(fixture.arm(hooks.handle(), script));
     }
 
     fn start_automations_with(
         app: &mut App,
-        tab: &mut Tab,
-        fixture: &AutomationFixture,
+        tab: &Tab,
+        fixture: &HookFixture,
         script: &str,
     ) -> AgentHandles {
-        tab.automations.armings = vec![ProfileArming {
-            name: script.to_owned(),
-            args: None,
-        }];
-        tab.automations.user_config_dir = Some(fixture.config_dir());
-        let features = FeatureFlags::NONE.with(Feature::Automations);
-        let handles = tab.open_app(app, opening_config(features));
-        assert!(
-            runtime_automations(&handles).is_some(),
-            "{AUTOMATIONS_STARTED}"
-        );
+        let handles = open_automated(app, tab);
+        arm(&handles, fixture, script);
         handles
     }
 
     /// Reads the session's own event feed, which a second receiver would split.
     fn automations_until(
         handles: &AgentHandles,
-        ready: impl Fn(&AutomationState) -> bool,
-    ) -> Arc<AutomationState> {
+        ready: impl Fn(&HookState) -> bool,
+    ) -> Arc<HookState> {
         let automations = runtime_automations(handles).expect(AUTOMATIONS_STARTED);
         let events = handles.automation_events().expect(AUTOMATIONS_STARTED);
         loop {
@@ -3084,14 +3092,14 @@ mod tests {
             state
                 .recent
                 .iter()
-                .any(|firing| firing.automation == script && !firing.status.is_pending())
+                .any(|firing| firing.hook == script && !firing.status.is_pending())
         });
         let fire_id = state.recent[0].fire_id.clone();
         let automations = runtime_automations(handles).expect(AUTOMATIONS_STARTED);
-        let Ok(AutomationResponse::Firing(detail)) = smol::block_on(
+        let Ok(HookResponse::Firing(detail)) = smol::block_on(
             automations
                 .handle()
-                .request(AutomationRequest::Firing { fire_id }),
+                .request(HookRequest::Firing { fire_id }),
         ) else {
             panic!("{ONE_ACTION}");
         };
@@ -3102,13 +3110,13 @@ mod tests {
     /// for the row, and the session's runtime stores it before the arming fires.
     #[test]
     fn an_empty_tabs_arming_fires_once_its_runtime_stored_the_session() {
-        let (mut app, mut tab) = stub_tab();
+        let (mut app, tab) = stub_tab();
         app.features = FeatureFlags::all();
         tab.permissions.set_session_mode(Some(PermissionMode::Yolo));
-        let fixture = AutomationFixture::default();
-        fixture.script(&fixture.user_scripts(), STARTER, STARTER_FIELDS, START_BODY);
+        let fixture = HookFixture::default();
+        fixture.script(STARTER, STARTER_FIELDS, START_BODY);
 
-        let mut handles = start_automations_with(&mut app, &mut tab, &fixture, STARTER);
+        let mut handles = start_automations_with(&mut app, &tab, &fixture, STARTER);
         only_action(&handles, STARTER);
 
         assert!(
@@ -3120,8 +3128,8 @@ mod tests {
 
     #[test]
     fn a_tab_attaches_while_its_automations_boot() {
-        let (mut app, mut tab, fixture) = automated_session();
-        fixture.script(&fixture.user_scripts(), STARTER, STARTER_FIELDS, START_BODY);
+        let (mut app, tab, fixture) = automated_session();
+        fixture.script(STARTER, STARTER_FIELDS, START_BODY);
         let hold = BootHold::of(app.state.session.id);
         let (attached_tx, attached) = flume::bounded(1);
         let watchdog = thread::spawn(move || {
@@ -3131,10 +3139,11 @@ mod tests {
             entered && attached_while_held
         });
 
-        let mut handles = start_automations_with(&mut app, &mut tab, &fixture, STARTER);
+        let mut handles = open_automated(&mut app, &tab);
         let _ = attached_tx.send(());
 
         assert!(watchdog.join().unwrap(), "{ATTACH_WAITED_ON_BOOT}");
+        arm(&handles, &fixture, STARTER);
         let action = only_action(&handles, STARTER);
         assert_eq!(action.status, ActionStatus::Done, "{:?}", action.error);
         handles.close();
@@ -3182,16 +3191,17 @@ mod tests {
         script: &str,
         body: &str,
         provider: Arc<dyn Provider>,
-    ) -> (Tab, AgentHandles, AutomationFixture) {
-        let (mut app, mut tab) = tab_on(provider);
+    ) -> (Tab, AgentHandles, HookFixture) {
+        let (mut app, tab) = tab_on(provider);
         app.features = FeatureFlags::all();
+        building(&mut app);
         Arc::make_mut(&mut app.state.session)
             .save(&app.storage)
             .unwrap();
         tab.permissions.set_session_mode(Some(PermissionMode::Yolo));
-        let fixture = AutomationFixture::default();
-        fixture.script(&fixture.user_scripts(), script, ARMED_FIELDS, body);
-        let handles = start_automations_with(&mut app, &mut tab, &fixture, script);
+        let fixture = HookFixture::default();
+        fixture.script(script, ARMED_FIELDS, body);
+        let handles = start_automations_with(&mut app, &tab, &fixture, script);
         handles.attach_app(&mut app);
         automations_until(&handles, |state| !state.outbox.is_empty());
         app.observe_automations(false, None, Vec::new());
@@ -3222,7 +3232,7 @@ mod tests {
         assert!(
             matches!(
                 &started[..],
-                [Some(StartedBy::Automation { automation, .. })] if automation == COURIER
+                [Some(StartedBy::Hook { hook, .. })] if hook == COURIER
             ),
             "{DELIVERED_AS_AUTOMATION}: {started:?}"
         );
@@ -3246,9 +3256,7 @@ mod tests {
                 .recv_timeout(LONG_TIMEOUT)
                 .expect(REFUSAL_REACHED_TAB)
             {
-                AutomationEvent::Notice {
-                    automation, text, ..
-                } => break (automation, text),
+                HookEvent::Notice { hook, text, .. } => break (hook, text),
                 _ => continue,
             }
         };

@@ -10,10 +10,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use caudra_automation::event::WorkOutcome;
-use caudra_automation::snapshot::AutomationEvent;
 use caudra_config::InboundPolicy;
 use caudra_config::decisions::FeatureMode;
+use caudra_hooks::event::WorkOutcome;
+use caudra_hooks::snapshot::HookEvent;
 use caudra_providers::credentials::{
     CredentialExhaustion, CredentialSwitch, Reroute, RoutedCredential,
 };
@@ -194,7 +194,7 @@ carried!(
     Unobserved,
     McpHelper,
     McpInteraction,
-    AutomationEvent,
+    HookEvent,
     RoutedCredential,
     CredentialSwitch,
     CredentialExhaustion,

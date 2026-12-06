@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use caudra_agent::learning::{LearnerActivity, LearnerStep};
 use caudra_agent::native::WireDirectory;
-use caudra_automation::snapshot::AutomationState;
 use caudra_config::ToolKey;
+use caudra_hooks::snapshot::HookState;
 use caudra_providers::Message;
 use caudra_storage::id::ItemId;
 use caudra_storage::prompt_stash::StashEntry;
@@ -486,13 +486,9 @@ const SURFACES: &[Surface] = &[
         shown: |app| app.peer_manager.is_open(),
     },
     Surface {
-        name: "automation_inspector",
-        open: |app, _| {
-            let _ = app
-                .automation_inspector
-                .open(Arc::new(AutomationState::default()), None);
-        },
-        shown: |app| app.automation_inspector.is_open(),
+        name: "hooks_modal",
+        open: |app, _| app.hooks_modal.open(Arc::new(HookState::default()), None),
+        shown: |app| app.hooks_modal.is_open(),
     },
     Surface {
         name: "session_picker",

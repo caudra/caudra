@@ -1,11 +1,11 @@
-//! Automations and autopilot in sessions the server spawned itself.
+//! Hooks and autopilot in sessions the server spawned itself.
 
-use std::fs;
 use std::sync::Arc;
 
 use caudra_agent::types::Answerer;
 use caudra_config::{Feature, FeatureFlags};
-use caudra_storage::paths::config_dir;
+use caudra_hooks::spec::HookSpec;
+use caudra_storage::sessions::PermissionMode;
 use serde_json::{Value, json};
 
 use super::{Client, Host, REQUEST_PERMISSION, Reply, is_response, isolated, params};
@@ -21,8 +21,6 @@ use crate::test_support::{CANCELLED, SELECTED_SPEC};
 use crate::translate::META_NAMESPACE;
 
 const PROJECT: &str = "project";
-const AUTOMATIONS_SUBDIR: &str = "automations";
-const SCRIPT_EXTENSION: &str = "ts";
 const DESCRIPTION: &str = "A test script";
 const NOTIFIER: &str = "notifier";
 const NOTICE: &str = "Deploy finished";
@@ -54,7 +52,7 @@ pub(super) fn automate(params: &mut AcpParams) {
     let resolve = Arc::clone(&params.runtime_resolver);
     params.runtime_resolver = Arc::new(move |cwd| {
         let mut runtime = resolve(cwd)?;
-        runtime.config.features = FeatureFlags::NONE.with(Feature::Automations);
+        runtime.config.features = FeatureFlags::NONE.with(Feature::Hooks);
         Ok(runtime)
     });
 }
@@ -68,13 +66,6 @@ pub(super) fn automating_host() -> Host {
 /// A connection that reads `_caudra/event`s.
 fn structured(host: &Host) -> Client {
     host.connect_as(&json!({"_meta": {CAPABILITY: 1}}))
-}
-
-/// Writes `source` as the user script `name`, which runs without being trusted first.
-fn user_script(subdir: &str, name: &str, source: &str) {
-    let dir = config_dir().unwrap().join(subdir);
-    fs::create_dir_all(&dir).unwrap();
-    fs::write(dir.join(format!("{name}.{SCRIPT_EXTENSION}")), source).unwrap();
 }
 
 fn advertises(opened: &Value, feature: &str) -> bool {
@@ -118,14 +109,13 @@ fn autopilot_ended(frame: &Value) -> Option<&Value> {
 #[test]
 fn an_armed_automation_tells_the_client_its_notice_then_its_firing() {
     isolated(|| {
-        user_script(
-            AUTOMATIONS_SUBDIR,
-            NOTIFIER,
-            &format!(
-                "export const meta = {{ name: \"{NOTIFIER}\", description: \"{DESCRIPTION}\", triggers: [{{ kind: \"armed\" }}] }};\nawait notify(\"{NOTICE}\");\n"
-            ),
-        );
-        let host = automating_host();
+        let spec = HookSpec::source(format!(
+            "export const meta = {{ name: \"{NOTIFIER}\", description: \"{DESCRIPTION}\", triggers: [{{ kind: \"armed\" }}] }};\nawait notify(\"{NOTICE}\");\n"
+        ));
+        let host = Host::start_with(CONNECTION_BUDGET_BYTES, |models| AcpParams {
+            permission_mode: Some(PermissionMode::Yolo),
+            ..automating(params(SELECTED_SPEC, models))
+        });
         let mut client = structured(&host);
         let (cwd, script) = client.project(PROJECT);
         let (sid, opened) = client.open(&cwd);
@@ -140,7 +130,7 @@ fn an_armed_automation_tells_the_client_its_notice_then_its_firing() {
             &mut client,
             AUTOMATION_CONTROL,
             &sid,
-            json!({"action": "arm", "name": NOTIFIER}),
+            json!({"action": "arm", "name": NOTIFIER, "spec": spec.to_json()}),
         );
         let frames = until_answered_and(&client, arm, |frame| {
             event(frame, AUTOMATION_FIRED).is_some()
@@ -163,9 +153,9 @@ fn an_armed_automation_tells_the_client_its_notice_then_its_firing() {
             assert_eq!(params["runId"], Value::Null);
         }
         let (notice, firing) = (&notice["event"], &firing["event"]);
-        assert_eq!(firing["automation"], NOTIFIER);
+        assert_eq!(firing["hook"], NOTIFIER);
         assert_eq!(firing["status"], COMPLETED, "{firing:#}");
-        assert_eq!(notice["automation"], NOTIFIER);
+        assert_eq!(notice["hook"], NOTIFIER);
         assert_eq!(notice["text"], NOTICE);
         assert_eq!(notice["fire_id"], firing["fire_id"]);
     });

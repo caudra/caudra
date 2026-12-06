@@ -128,7 +128,7 @@ pub(crate) fn task_notices(history: &History, from: usize, ids: bool) -> Vec<Pag
             let (task_event, peer_event, automation_event) = match row.origin {
                 InjectedOrigin::Task(origin) => (Some(origin), None, None),
                 InjectedOrigin::Peer(origin) => (None, Some(origin), None),
-                InjectedOrigin::Automation(origin) => (None, None, Some(origin)),
+                InjectedOrigin::Hook(origin) => (None, None, Some(origin)),
                 InjectedOrigin::Autopilot | InjectedOrigin::Reminder => (None, None, None),
             };
             let event = structured::event(&AgentEvent::Injected {

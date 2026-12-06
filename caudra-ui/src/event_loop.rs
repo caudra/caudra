@@ -64,11 +64,11 @@ use arc_swap::{ArcSwap, ArcSwapOption};
 use caudra_acp::native::HostPlanHandoff;
 use caudra_acp::{
     AcpRuntime, AcpRuntimeResolver, NativeAttachment, Open, STOP_WITHIN, SharedMcp, SharedMcpStart,
-    TabAutomations, TabMcp, TabParams,
+    TabMcp, TabParams,
 };
 use caudra_agent::agent::change_recording::RecorderSlot;
-use caudra_agent::automation::catalog::Frontend;
 use caudra_agent::headless::{AdoptionPolicy, TabRuntime};
+use caudra_agent::hooks::entry::Frontend;
 use caudra_agent::peers::{PeerHost, PeerPresence, ReleaseRequest};
 use caudra_agent::session::anchor::HistoryAnchor;
 use caudra_agent::session::changes::{ChangeStores, SessionChanges};
@@ -113,16 +113,15 @@ use caudra_agent::{
     AgentConfig, AgentEvent, AgentMode, CancelToken, DoneReason, Envelope, McpCommand, McpHandle,
     McpSnapshotReader, SettingsChange,
 };
-use caudra_automation::request::ProfileArming;
-use caudra_automation::snapshot::{AutomationEvent, SettleBlocker};
 use caudra_config::decision_features_file::set_decision_feature_mode;
 use caudra_config::models::ModelsConfig;
 use caudra_config::providers::ProvidersConfig;
 use caudra_config::{
-    AutomationsConfig, AutopilotConfig, Feature, FeatureMode, ModelPolicy, PermissionsConfig,
+    AutopilotConfig, Feature, FeatureMode, HooksConfig, ModelPolicy, PermissionsConfig,
     SnapshotsConfig, UiConfig, fail_closed_permissions, try_load_permissions,
 };
 use caudra_docs::{DocsLibrary, ReleaseNotesSource};
+use caudra_hooks::snapshot::{HookEvent, SettleBlocker};
 use caudra_lua::{
     EventHandle, HintReader, KeymapReader, LuaCommandReader, ModelRequest, SessionRequest,
     TaskRequest, UiAction, UiReply, UntrustedInit,
@@ -147,7 +146,7 @@ use caudra_storage::sessions::{
 };
 use caudra_storage::state::WorkspaceTabs;
 use caudra_storage::worktrees;
-use caudra_workcell::{WebsearchControl, automation_http_client};
+use caudra_workcell::WebsearchControl;
 use crossterm::event::KeyEventKind;
 use crossterm::event::{
     Event, KeyModifiers, MouseButton, MouseEvent as CtMouseEvent, MouseEventKind,
@@ -417,14 +416,12 @@ pub struct EventLoopParams {
     /// The launch joined the focused session to consumer groups, so it warns
     /// once registered if its inbound policy skips some of their work.
     pub joined_groups: bool,
-    /// `--automation` entries, armed in the session focused at launch only.
-    pub launch_automations: Vec<ProfileArming>,
     /// `--autopilot`, engaged in the session focused at launch only.
     pub launch_autopilot: bool,
     pub storage: StateDir,
     pub config: AgentConfig,
     pub settings_reloader: SettingsReloader,
-    pub automations: AutomationsConfig,
+    pub automations: HooksConfig,
     pub autopilot: AutopilotConfig,
     pub ui_config: UiConfig,
     pub snapshots: SnapshotsConfig,
@@ -572,14 +569,14 @@ impl RunNotificationState {
 
     /// Only a firing's `notify()` reaches the terminal. An arming refusal carries error details,
     /// which notifications leave out.
-    fn on_automation_event(&mut self, event: &AutomationEvent) {
-        if let AutomationEvent::Notice {
-            automation,
+    fn on_automation_event(&mut self, event: &HookEvent) {
+        if let HookEvent::Notice {
+            hook,
             fire_id: Some(_),
             text,
         } = event
         {
-            self.pending_notice = Some(Notification::automation_notice(automation, text));
+            self.pending_notice = Some(Notification::automation_notice(hook, text));
         }
     }
 
@@ -648,25 +645,6 @@ fn prepend_preamble(preamble: &mut Vec<Message>, mut leading: Vec<Message>) {
 
 fn is_current_top_level(current_run_id: u64, envelope: &Envelope) -> bool {
     envelope.run_id == current_run_id && envelope.subagent.is_none()
-}
-
-/// The `--automation` entries each launch tab arms: all of them in the tab that takes focus,
-/// clamped the way the loop clamps it, and none elsewhere.
-fn launch_armings(
-    tabs: usize,
-    focused: usize,
-    mut automations: Vec<ProfileArming>,
-) -> Vec<Vec<ProfileArming>> {
-    let focused = focused.min(tabs.saturating_sub(1));
-    (0..tabs)
-        .map(|index| {
-            if index == focused {
-                std::mem::take(&mut automations)
-            } else {
-                Vec::new()
-            }
-        })
-        .collect()
 }
 
 fn select_notification(
@@ -1080,7 +1058,7 @@ impl SessionRuntime {
         let name = self.messaging_name();
         self.app.observe_automations(held_messages, name, blockers);
         self.handles.allow_automation_delivery(
-            self.admits(AutomaticInput::Automation) && self.app.automation_delivery_due(),
+            self.admits(AutomaticInput::Hook) && self.app.automation_delivery_due(),
         );
     }
 
@@ -1446,7 +1424,7 @@ struct SpawnCtx {
     storage: StateDir,
     background_enabled: bool,
     config: AgentConfig,
-    automations: AutomationsConfig,
+    automations: HooksConfig,
     autopilot: AutopilotConfig,
     ui_config: UiConfig,
     snapshots: SnapshotsConfig,
@@ -1577,11 +1555,7 @@ impl SpawnCtx {
         current: &AppSession,
         mode: Option<StoredMode>,
     ) -> Result<SessionRuntime, String> {
-        self.spawn_runtime(
-            self.fresh_tab(current, mode)?,
-            Vec::new(),
-            LoadProgress::SILENT,
-        )
+        self.spawn_runtime(self.fresh_tab(current, mode)?, LoadProgress::SILENT)
     }
 
     /// The session that implements a plan starts in Build, so it never makes
@@ -1593,8 +1567,7 @@ impl SpawnCtx {
 
     #[cfg(test)]
     fn spawn_plan_runtime(&self, source: &App) -> Result<SessionRuntime, String> {
-        let runtime =
-            self.spawn_runtime(self.plan_tab(source)?, Vec::new(), LoadProgress::SILENT)?;
+        let runtime = self.spawn_runtime(self.plan_tab(source)?, LoadProgress::SILENT)?;
         admit_plan_runtime(Some(source), runtime)
     }
 
@@ -1701,7 +1674,6 @@ impl SpawnCtx {
         mcp: &Arc<RootMcp>,
         model: &Arc<ArcSwap<ModelSlot>>,
         path_locks: Arc<PathLocks>,
-        armings: Vec<ProfileArming>,
     ) -> TabParams {
         let (restore_guard, vacate_hook) = self.loop_asks().tab_hooks(app.state.session.id);
         TabParams {
@@ -1741,11 +1713,7 @@ impl SpawnCtx {
                 },
                 start: self.mcp_start(),
             }),
-            automation_launch: TabAutomations {
-                frontend: Frontend::Tui,
-                armings,
-                user_config_dir: None,
-            },
+            hook_frontend: Some(Frontend::Tui),
             resolver: Some(self.resolver(
                 app.state.system_prompt_profile.as_ref(),
                 Arc::clone(app.command_palette.custom_commands()),
@@ -1788,23 +1756,20 @@ impl SpawnCtx {
                 change_stores: change_stores.clone(),
                 prompt_profiles: Arc::clone(&prompt_profiles),
                 registry: Arc::clone(ToolRegistry::global_arc()),
-                automations: automations.clone(),
+                hooks: automations.clone(),
                 autopilot: autopilot.clone(),
-                automation_http: automation_http_client(),
                 custom_commands: Arc::clone(&custom_commands),
                 ..AcpRuntime::default()
             })
         })
     }
 
-    /// `automations` are `--automation` entries, which only the session focused at launch takes.
     fn spawn_runtime(
         &self,
         tab: SessionTab,
-        automations: Vec<ProfileArming>,
         progress: LoadProgress<'_>,
     ) -> Result<SessionRuntime, String> {
-        self.spawn_runtime_on(tab, self.model_slot.load_full(), automations, progress)
+        self.spawn_runtime_on(tab, self.model_slot.load_full(), progress)
     }
 
     /// [`Self::spawn_runtime`] on `model` instead of the new-tab default.
@@ -1812,11 +1777,10 @@ impl SpawnCtx {
         &self,
         tab: SessionTab,
         model: Arc<ModelSlot>,
-        automations: Vec<ProfileArming>,
         progress: LoadProgress<'_>,
     ) -> Result<SessionRuntime, String> {
         let admitted = self.admit_tab(tab)?;
-        self.finish_runtime(admitted, model, automations, progress)
+        self.finish_runtime(admitted, model, progress)
     }
 
     /// Checks `tab`'s lease, the part of an open that never leaves this machine.
@@ -1852,7 +1816,6 @@ impl SpawnCtx {
         &self,
         tab: AdmittedTab,
         model: Arc<ModelSlot>,
-        automations: Vec<ProfileArming>,
         progress: LoadProgress<'_>,
     ) -> Result<SessionRuntime, String> {
         let AdmittedTab {
@@ -1964,7 +1927,7 @@ impl SpawnCtx {
         let handles = AgentHandles::attach(
             &self.opener,
             self.attach_open(&app, &lease),
-            self.tab_params(&app, &mcp, &model_slot, Arc::default(), automations),
+            self.tab_params(&app, &mcp, &model_slot, Arc::default()),
             mcp.errors(),
         )?;
         handles.attach_app(&mut app);
@@ -2338,7 +2301,7 @@ enum Wake {
     TaskGuidance(usize, Box<TaskGuidanceChange>),
     QueueNotice(usize, QueueNotice),
     Boundary(usize, Box<SessionSnapshot>),
-    Automation(usize, Box<AutomationEvent>),
+    Automation(usize, Box<HookEvent>),
     Background,
     RunFinished,
     DeliveryReport(usize, Box<DeliveryReport>),
@@ -2559,7 +2522,6 @@ impl<'t> EventLoop<'t> {
             mut startup_warnings,
             untrusted_init_lua,
             joined_groups,
-            launch_automations,
             launch_autopilot,
             storage,
             config,
@@ -2716,15 +2678,13 @@ impl<'t> EventLoop<'t> {
 
         let serving = ctx.config.features.enabled(Feature::Serve);
         let count = sessions.len();
-        let armings = launch_armings(count, focused, launch_automations);
         let progress = loading.progress();
         let mut runtimes: Vec<SessionRuntime> = sessions
             .into_iter()
-            .zip(armings)
             .enumerate()
-            .map(|(index, (tab, cli))| {
+            .map(|(index, tab)| {
                 progress.session(index, count, &tab.session.title);
-                ctx.spawn_runtime(tab, cli, progress)
+                ctx.spawn_runtime(tab, progress)
             })
             .collect::<Result<_, _>>()
             .map_err(|error| eyre!(error))?;
@@ -3961,7 +3921,6 @@ impl<'t> EventLoop<'t> {
                         cursor: None,
                         stopping: None,
                     },
-                    Vec::new(),
                     LoadProgress::SILENT,
                 ) {
                     Ok(runtime) => runtime,
@@ -4525,9 +4484,7 @@ impl<'t> EventLoop<'t> {
         loading: LoadingScreen,
     ) {
         let model = self.ctx.model_slot.load_full();
-        let runtime = self
-            .ctx
-            .spawn_runtime_on(tab, model, Vec::new(), loading.progress());
+        let runtime = self.ctx.spawn_runtime_on(tab, model, loading.progress());
         self.opened(runtime, then, joined, loading);
     }
 
@@ -6443,7 +6400,7 @@ fn remove_tab(
 mod tests {
     use super::*;
     use crate::app::queue::REMOTE_PROMPT;
-    use crate::app::tests::automation_runtime::LinkedAutomations;
+    use crate::app::tests::hook_runtime::LinkedAutomations;
     use crate::app::tests::{plan_app, private_tempdir, queued_run, test_app};
     use crate::app::{Mode, PlanState, RESTORE_RUN_ID};
     use crate::components::changelog_modal::fixture as changelog_fixture;
@@ -6460,9 +6417,9 @@ mod tests {
     use caudra_agent::{
         AgentMode, McpSnapshotReader, PromptAdmission, QueueItemId, SubagentInfo, ToolDoneEvent,
     };
-    use caudra_automation::event::InputKind;
     use caudra_config::providers::{Protocol, ProviderDef};
     use caudra_config::{FeatureFlags, PermissionsConfig, ToolKey};
+    use caudra_hooks::event::InputKind;
     use caudra_providers::copilot_auth::CopilotIdentity;
     use caudra_providers::provider::BoxFuture;
     use caudra_providers::tokens::estimate_tokens;
@@ -6695,7 +6652,7 @@ mod tests {
                 summarize_memory: false,
                 ..Default::default()
             },
-            automations: AutomationsConfig::default(),
+            automations: HooksConfig::default(),
             autopilot: AutopilotConfig::default(),
             ui_config: UiConfig::default(),
             snapshots: SnapshotsConfig::default(),
@@ -7006,7 +6963,6 @@ mod tests {
     const RELOCATION_INPUT_HISTORY: usize = 100;
     const WRITER_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
     const BLOCKED_WORKSPACE_PARENT: &str = "a-file-not-a-directory";
-    const LAUNCH_AUTOMATION: &str = "nightly";
     const PERMISSION_ID: &str = "permission";
     const PERMISSION_TOOL: &str = "bash";
     const DELIVERY_LET_GO: &str =
@@ -7689,9 +7645,9 @@ mod tests {
         }
     }
 
-    fn notice_event(fire_id: Option<&str>) -> AutomationEvent {
-        AutomationEvent::Notice {
-            automation: NOTICE_AUTOMATION.into(),
+    fn notice_event(fire_id: Option<&str>) -> HookEvent {
+        HookEvent::Notice {
+            hook: NOTICE_AUTOMATION.into(),
             fire_id: fire_id.map(str::to_owned),
             text: NOTICE_TEXT.into(),
         }
@@ -7699,9 +7655,9 @@ mod tests {
 
     #[test_case(notice_event(Some(NOTICE_FIRE_ID)), Some(automation_notice()) ; "a_firings_notify")]
     #[test_case(notice_event(None), None ; "an_arming_refusal")]
-    #[test_case(AutomationEvent::SaveSession, None ; "another_event")]
+    #[test_case(HookEvent::SaveSession, None ; "another_event")]
     fn only_a_firings_notify_reaches_the_terminal(
-        event: AutomationEvent,
+        event: HookEvent,
         expected: Option<Notification>,
     ) {
         let mut state = RunNotificationState::default();
@@ -7940,26 +7896,6 @@ mod tests {
         );
     }
 
-    #[test_case(3, 1, &[0, 1, 0] ; "the_focused_tab")]
-    #[test_case(2, 5, &[0, 1] ; "a_focus_past_the_last_tab")]
-    fn command_line_automations_arm_only_the_tab_that_takes_focus(
-        tabs: usize,
-        focused: usize,
-        expected: &[usize],
-    ) {
-        let launch = vec![ProfileArming {
-            name: LAUNCH_AUTOMATION.into(),
-            args: None,
-        }];
-
-        let armed: Vec<usize> = launch_armings(tabs, focused, launch)
-            .iter()
-            .map(Vec::len)
-            .collect();
-
-        assert_eq!(armed, expected);
-    }
-
     /// A fresh session whose agent loop waits for its first prompt, after the context it was
     /// spawned in, which holds the host the session runs in a slot of. The context comes first,
     /// so it drops after the runtime, as the TUI's host stops only after its tabs.
@@ -8054,9 +7990,7 @@ mod tests {
             cursor: None,
             stopping: None,
         };
-        let runtime = ctx
-            .spawn_runtime(tab, Vec::new(), LoadProgress::SILENT)
-            .unwrap();
+        let runtime = ctx.spawn_runtime(tab, LoadProgress::SILENT).unwrap();
         (runtime, ctx)
     }
 

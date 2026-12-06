@@ -1,6 +1,5 @@
 pub(crate) mod attach_picker;
 pub(crate) mod audit_log;
-pub(crate) mod automation_inspector;
 pub(crate) mod autopilot_panel;
 pub(crate) mod card_decisions;
 pub(crate) mod changelog_modal;
@@ -27,6 +26,7 @@ pub(crate) mod form;
 pub(crate) mod gauge;
 pub(crate) mod goal_panel;
 pub(crate) mod help_modal;
+pub(crate) mod hooks_modal;
 pub(crate) mod image_viewer;
 pub mod input;
 pub(crate) mod json_text;
@@ -1560,7 +1560,7 @@ impl DisplayMessage {
     pub(crate) fn injected_row(row: InjectedRow) -> Self {
         match row.origin {
             InjectedOrigin::Peer(origin) => Self::peer(&row.text, origin),
-            InjectedOrigin::Automation(origin) => Self::automation(row.text, origin),
+            InjectedOrigin::Hook(origin) => Self::automation(row.text, origin),
             InjectedOrigin::Autopilot => Self::autopilot(row.text),
             InjectedOrigin::Task(origin) => Self::injected(row.text, Some(origin)),
             InjectedOrigin::Reminder => Self::injected(row.text, None),

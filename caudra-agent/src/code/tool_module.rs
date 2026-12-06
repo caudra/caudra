@@ -1,5 +1,5 @@
 //! Modules backed by a registered tool: `image`, `render`, `sheet`, `drawing`, `graph`, `typst`,
-//! `pdf`, `docs`, `host`, `automation` and `browser`.
+//! `pdf`, `docs`, `host`, `hook` and `browser`.
 //! A member call becomes that tool's input, and the gateway runs it through tool dispatch, so the
 //! tool keeps its own permission rules, mode checks, change records, ledger name and card.
 
@@ -9,18 +9,16 @@ use serde_json::{Map, Value, json};
 use super::args::bind;
 use super::module::{HostModule, MemberDoc, ModuleDoc, Prepared, ToolCallPlan};
 use super::names::{
-    AUTOMATION_MODULE, BROWSER_MODULE, DOCS_MODULE, DRAWING_MODULE, GRAPH_MODULE, HOST_MODULE,
+    BROWSER_MODULE, DOCS_MODULE, DRAWING_MODULE, GRAPH_MODULE, HOOK_MODULE, HOST_MODULE,
     IMAGE_MODULE, PDF_MODULE, RENDER_MODULE, SHEET_MODULE, TYPST_MODULE,
 };
 use super::output::CodeCall;
 use super::runner::{ScriptCall, ScriptError, ScriptErrorKind};
 use super::types::{Fallback, NamedType, Param, Side, Type};
-use crate::automation::handle::AutomationHandle;
-use crate::tools::native::{
-    automation, browser, docs, drawing, graph, html_render, pdf, sheet, typst,
-};
+use crate::hooks::handle::HookHandle;
+use crate::tools::native::{browser, docs, drawing, graph, hook, html_render, pdf, sheet, typst};
 use crate::tools::{
-    AUTOMATION_TOOL_NAME, EXECUTION_ENVIRONMENT_TOOL_NAME, IMAGE_GENERATE_TOOL_NAME, ToolContext,
+    EXECUTION_ENVIRONMENT_TOOL_NAME, HOOK_TOOL_NAME, IMAGE_GENERATE_TOOL_NAME, ToolContext,
 };
 use crate::types::ToolOutput;
 
@@ -36,6 +34,8 @@ const NAME_PARAM: &str = "name";
 const ARGS_PARAM: &str = "args";
 const LIMIT_PARAM: &str = "limit";
 const FIRE_ID_PARAM: &str = "fire_id";
+const SOURCE_PARAM: &str = "source";
+const META_PARAM: &str = "meta";
 const HTML_PARAM: &str = "html";
 const TITLE_PARAM: &str = "title";
 const URL_PARAM: &str = "url";
@@ -128,7 +128,7 @@ const SLIDE_THEME: Param = Param::optional(
 const NAME: Param = Param::required(
     NAME_PARAM,
     Type::Str,
-    "The script's name, as `list` reports it.",
+    "The hook's name, as its header names it.",
 );
 const URL: Param = Param::required(URL_PARAM, Type::Str, "The address to load.");
 const WAIT_FOR: Param = Param::optional(
@@ -143,11 +143,29 @@ const TAB: Param = Param::optional(
     Fallback::Null,
     "A tab id from `status` or `open`, or the active tab when left out.",
 );
-const AUTOMATION_ARGS: Param = Param::optional(
+const HOOK_ARGS: Param = Param::optional(
     ARGS_PARAM,
     Type::Dict,
     Fallback::Null,
-    "The script's args, or the stored args or defaults when left out.",
+    "The hook's args, or the stored args or defaults when left out.",
+);
+const HOOK_SOURCE: Param = Param::optional(
+    SOURCE_PARAM,
+    Type::Str,
+    Fallback::Null,
+    "A TypeScript handler that starts with its `export const meta` header.",
+);
+const HOOK_PROMPT: Param = Param::optional(
+    PROMPT_PARAM,
+    Type::Str,
+    Fallback::Null,
+    "Fixed text the session receives when the hook fires.",
+);
+const HOOK_META: Param = Param::optional(
+    META_PARAM,
+    Type::Dict,
+    Fallback::Null,
+    "The header of a prompt hook: name, description and triggers.",
 );
 const GOAL_PARAM: &str = "goal";
 const INPUTS_PARAM: &str = "inputs";
@@ -250,7 +268,8 @@ const MODEL_FIELD: &str = "model";
 const COST_FIELD: &str = "cost";
 const IMAGE_UNAVAILABLE: &str = "image is unavailable: no image backend is signed in (see the Images page of `/model`), or the profile or `disabled_tools` turns off the `images` tool group";
 const HOST_UNAVAILABLE: &str = "host is unavailable: the profile or `disabled_tools` turns off the `execution` tool group, or this session's Workcell does not offer it";
-const AUTOMATION_DISABLED: &str = "automation is unavailable: the profile or `disabled_tools` turns off the `delegation` tool group";
+const HOOK_DISABLED: &str =
+    "hook is unavailable: the profile or `disabled_tools` turns off the `delegation` tool group";
 pub(crate) const READ_ONLY_UNAVAILABLE: &str =
     "is unavailable in read-only mode, because each of its calls changes something";
 
@@ -1995,16 +2014,14 @@ static HOST: ToolBacking = ToolBacking {
     }],
 };
 
-static AUTOMATION: ToolBacking = ToolBacking {
-    doc: &AUTOMATION_DOC,
-    tool: AUTOMATION_TOOL_NAME,
+static HOOK: ToolBacking = ToolBacking {
+    doc: &HOOK_DOC,
+    tool: HOOK_TOOL_NAME,
     methods: &[
         action("list"),
-        action("validate"),
         action("history"),
         action("arm"),
         action("disarm"),
-        action("delete"),
     ],
 };
 
@@ -2421,7 +2438,7 @@ Example: `const env = await host.environment()`, then `env.commands.filter((c) =
     }],
 };
 
-pub static AUTOMATION_DOC: ModuleDoc = ModuleDoc {
+pub static HOOK_DOC: ModuleDoc = ModuleDoc {
     cues: &[
         "automate",
         "schedule",
@@ -2432,9 +2449,9 @@ pub static AUTOMATION_DOC: ModuleDoc = ModuleDoc {
         "every morning",
         "every hour",
     ],
-    namespace: AUTOMATION_MODULE,
-    summary: "`automation`: scripts that run on a schedule or a session event; reminders, recurring jobs, idle triggers, arming, disarming",
-    page: "automation: this session's automations, short TypeScript scripts that react to events such as the session going idle, a goal finishing or a schedule coming due. Load the `caudra-automation-dev` skill before writing or debugging one. For an ad-hoc reminder or follow-up, write to the `session_dir` that `list` reports, validate, then arm. Session scripts need no digest trust and disappear when the session is deleted. A one-shot calls `done(reason)` after acting. Reads never prompt. Arm requires permission unless a rule, YOLO or autopilot approves. Disarm and delete do too, except in session scope, where they need no prompt by default. User deny or ask rules still win. All changes are unavailable in Plan mode. Approval to arm also trusts an untrusted project script's exact reviewed digest. Tell the user what you armed.\n\
+    namespace: HOOK_MODULE,
+    summary: "`hooks`: prompts or handlers this session runs on a schedule or a session event; reminders, idle triggers, arming, disarming",
+    page: "hooks: this session's hooks, a fixed prompt or a short TypeScript handler that reacts to events such as the session going idle, a goal finishing or a schedule coming due. A hook belongs to this session and acts only while it is open; an app runs with no session open. Reads never prompt. Arming asks for permission unless YOLO, an allow rule or autopilot settles it, and Plan mode refuses it. A deny rule added later stops an armed hook from acting. Disarming needs no prompt. Tell the user what you armed.\n\
 Answers are the runtime's own records as objects.",
     members: &[
         MemberDoc {
@@ -2443,15 +2460,7 @@ Answers are the runtime's own records as objects.",
             returns: Type::Dict,
             replay_safe: true,
             read_first: false,
-            page: "Returns `{ automations, session_dir, project_dir, user_dir }`. Each automation has its scope (`session`, `project`, `user`, or `bundled`), availability, status, triggers, args and warnings. Files that cannot load include the reason. The directories are the resolved locations for scripts. Bundled scripts ship with Caudra through an enabled provider such as pstack.",
-        },
-        MemberDoc {
-            name: "validate",
-            params: &[NAME],
-            returns: Type::Dict,
-            replay_safe: true,
-            read_first: false,
-            page: "Reads the `meta` header of `name`, type-checks the script, and runs the body once per trigger against a canned event, performing nothing. Returns `{ name, ok, report }`. A type error in `report` gives its line and column, and an armed script must pass the same check.",
+            page: "Returns `{ hooks }`: each hook this session registered, with its kind, digest, availability, status, triggers and args.",
         },
         MemberDoc {
             name: "history",
@@ -2460,7 +2469,7 @@ Answers are the runtime's own records as objects.",
                     NAME_PARAM,
                     Type::Str,
                     Fallback::Null,
-                    "Keeps only this automation's firings.",
+                    "Keeps only this hook's firings.",
                 ),
                 Param::optional(
                     FIRE_ID_PARAM,
@@ -2482,11 +2491,11 @@ Answers are the runtime's own records as objects.",
         },
         MemberDoc {
             name: "arm",
-            params: &[NAME, AUTOMATION_ARGS],
+            params: &[NAME, HOOK_SOURCE, HOOK_PROMPT, HOOK_META, HOOK_ARGS],
             returns: Type::Dict,
             replay_safe: false,
             read_first: false,
-            page: "Arms or re-arms a validated script in this session. Omit args to reuse stored args or defaults. The permission prompt shows its scope, path, digest, triggers, args and capabilities. Approval also trusts an untrusted project script's reviewed digest. A changed script is refused. Returns its automation snapshot.",
+            page: "Registers and arms `name`: pass `source`, or `prompt` with `meta`. Without either, arms the registered hook again. A changed source, prompt or header makes a new digest that needs its own approval. Returns its hook snapshot.",
         },
         MemberDoc {
             name: "disarm",
@@ -2494,15 +2503,7 @@ Answers are the runtime's own records as objects.",
             returns: Type::Dict,
             replay_safe: false,
             read_first: false,
-            page: "Disarms the automation in this session and drops queued firings and deliveries. Session scope needs no prompt by default, subject to user deny or ask rules. Other scopes require permission approval. Returns its automation snapshot.",
-        },
-        MemberDoc {
-            name: "delete",
-            params: &[NAME],
-            returns: Type::Any,
-            replay_safe: false,
-            read_first: false,
-            page: "Disarms the automation in this session, removes its session, project or user script file, and rescans. Session scope needs no prompt by default, subject to user deny or ask rules. Other scopes require permission approval. Refuses bundled scripts and symlinks. Other open sessions keep their bindings.",
+            page: "Disarms the hook and drops its queued firings and deliveries. Needs no prompt, though a user deny or ask rule still applies. Returns its hook snapshot.",
         },
     ],
 };
@@ -2561,14 +2562,14 @@ impl ToolModule {
         Self::of(ctx, &HOST, HOST_UNAVAILABLE, true)
     }
 
-    pub fn automation(ctx: &ToolContext) -> Self {
+    pub fn hook(ctx: &ToolContext) -> Self {
         let runtime = ctx
             .session_id
             .as_ref()
-            .is_some_and(|session| AutomationHandle::lookup(session.id()).is_some());
+            .is_some_and(|session| HookHandle::lookup(session.id()).is_some());
         match runtime {
-            true => Self::of(ctx, &AUTOMATION, AUTOMATION_DISABLED, true),
-            false => Self::of(ctx, &AUTOMATION, automation::UNAVAILABLE, false),
+            true => Self::of(ctx, &HOOK, HOOK_DISABLED, true),
+            false => Self::of(ctx, &HOOK, hook::UNAVAILABLE, false),
         }
     }
 
@@ -2735,7 +2736,7 @@ mod tests {
     #[test_case(&PDF ; "pdf")]
     #[test_case(&DOCS ; "docs")]
     #[test_case(&HOST ; "host")]
-    #[test_case(&AUTOMATION ; "automation")]
+    #[test_case(&HOOK ; "hook")]
     #[test_case(&BROWSER ; "browser")]
     fn every_documented_member_is_a_tool_call(backing: &ToolBacking) {
         let documented: Vec<&str> = backing.doc.member_names().collect();
@@ -2761,11 +2762,11 @@ mod tests {
     #[test]
     fn a_call_becomes_the_tools_input_with_its_action() {
         let module = ToolModule {
-            backing: &AUTOMATION,
+            backing: &HOOK,
             unavailable: None,
         };
         let call = ScriptCall {
-            namespace: Some(AUTOMATION_MODULE.to_owned()),
+            namespace: Some(HOOK_MODULE.to_owned()),
             name: "arm".to_owned(),
             args: vec![json!("review")],
             kwargs: [("args".to_owned(), json!({"count": 3}))]
@@ -2776,14 +2777,14 @@ mod tests {
         };
         let ctx = stub_ctx(&AgentMode::Build);
         let Prepared::Tool(plan) = module.prepare(&ctx, call) else {
-            panic!("an automation call runs the automation tool");
+            panic!("a hook call runs the hook tool");
         };
-        assert_eq!(plan.tool, AUTOMATION_TOOL_NAME);
+        assert_eq!(plan.tool, HOOK_TOOL_NAME);
         assert_eq!(
             plan.input,
             json!({"action": "arm", "name": "review", "args": {"count": 3}})
         );
-        assert_eq!(plan.row.called_as, "automation.arm");
+        assert_eq!(plan.row.called_as, "hooks.arm");
         assert_eq!(
             plan.row.input,
             json!({"name": "review", "args": {"count": 3}})

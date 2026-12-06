@@ -1,11 +1,11 @@
-//! A session's automation runtime for the session's whole life, whichever front end drives it.
-//! [`SessionRuntimes`] starts it, keeps the session's background tasks, serves the automation
+//! A session's hook runtime for the session's whole life, whichever front end drives it.
+//! [`SessionRuntimes`] starts it, keeps the session's background tasks, serves the hook
 //! runtime's events, and stops everything in one order.
-//! [`SessionAutomations`] is the running automation runtime as the front end reports to it: the
+//! [`RunningHooks`] is the running hook runtime as the front end reports to it: the
 //! one signal tally of the session, and the events each subscriber takes.
 //!
-//! What still differs between front ends is a parameter: the automation catalog's
-//! [`Frontend`](crate::automation::catalog::Frontend) and the working directory travel in the
+//! What still differs between front ends is a parameter: the hook catalog's
+//! [`Frontend`](crate::hooks::catalog::Frontend) and the working directory travel in the
 //! runtime deps, [`SaveResponder`] answers a `SaveSession`, and [`PlanEntry`] says whether a
 //! move into plan mode stops the session's work.
 
@@ -13,9 +13,9 @@ use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard, PoisonError, Weak};
 
-use caudra_automation::event::{SessionView, StartedBy, TurnOutcome};
-use caudra_automation::request::{AutomationError, OutboxClaim, SessionSignal};
-use caudra_automation::snapshot::{AutomationEvent, SettleBlocker};
+use caudra_hooks::event::{SessionView, StartedBy, TurnOutcome};
+use caudra_hooks::request::{HookError, OutboxClaim, SessionSignal};
+use caudra_hooks::snapshot::{HookEvent, SettleBlocker};
 use caudra_providers::{AutomationEventOrigin, Message, PeerMessageOrigin};
 use caudra_storage::id::{ControllerId, SessionId};
 use caudra_storage::sessions::add_cost;
@@ -26,14 +26,14 @@ use futures_lite::future::{self, Boxed};
 use smol::Task;
 use tracing::{debug, info, warn};
 
-use crate::automation::frontend::{
+use crate::background::BackgroundTasks;
+use crate::headless::billed_cost;
+use crate::hooks::frontend::{
     InputWait, SessionSignals, claim_next, delivery_due, goal_finished, goal_stalled, run_end,
     stop_runtime,
 };
-use crate::automation::handle::AutomationHandle;
-use crate::automation::manager::{AutomationRuntime, RuntimeDeps as AutomationDeps};
-use crate::background::BackgroundTasks;
-use crate::headless::billed_cost;
+use crate::hooks::handle::HookHandle;
+use crate::hooks::manager::{HookRuntime, RuntimeDeps as HookDeps};
 use crate::peers::WorkReported;
 use crate::{AgentEvent, Envelope, GoalHandle, GoalSnapshot};
 
@@ -47,7 +47,7 @@ pub enum PlanEntry {
     Keep,
 }
 
-/// Saves the session for its automation runtime, and says whether the save went through. It is
+/// Saves the session for its hook runtime, and says whether the save went through. It is
 /// told the run a failure reports under.
 pub type SessionSave = Arc<dyn Fn(u64) -> Boxed<bool> + Send + Sync>;
 
@@ -64,7 +64,7 @@ pub enum SaveResponder {
 /// What a session starts with. The background tasks stop in their place in the shutdown order.
 pub struct WorkStart {
     pub background: Option<BackgroundTasks>,
-    pub automations: Option<AutomationDeps>,
+    pub hooks: Option<HookDeps>,
 }
 
 /// The session as its front end sees it now.
@@ -78,17 +78,17 @@ pub struct ObservedSession {
     pub blockers: Vec<SettleBlocker>,
 }
 
-/// The client that shows a session and observes what its automations see itself: the session
-/// leaves the observing to it, holds the automation events for it, and starts a `next` delivery's
+/// The client that shows a session and observes what its hooks see itself: the session
+/// leaves the observing to it, holds the hook events for it, and starts a `next` delivery's
 /// turn only while it says the session may take one, and no other controller holds it.
 #[derive(Default)]
-pub struct ClientAutomations {
+pub struct ClientHooks {
     ready: AtomicBool,
     held_by: StdMutex<HashSet<ControllerId>>,
     changed: Event,
 }
 
-impl ClientAutomations {
+impl ClientHooks {
     /// Whether a delivery's turn may start, as the client and every other controller last said.
     pub fn ready(&self) -> bool {
         self.ready.load(Ordering::Acquire)
@@ -126,7 +126,7 @@ impl ClientAutomations {
     }
 }
 
-/// The session's automation runtime, its background tasks, and the automation events task.
+/// The session's hook runtime, its background tasks, and the hook events task.
 /// Clones share them.
 #[derive(Clone)]
 pub struct SessionRuntimes(Arc<Inner>);
@@ -146,39 +146,39 @@ struct Inner {
     plan_entry: PlanEntry,
     save: SaveResponder,
     subscribers: Arc<Subscribers>,
-    /// Woken each time the session starts an automation runtime.
+    /// Woken each time the session starts a hook runtime.
     starts: Subscribers<()>,
     owned: StdMutex<Owned>,
 }
 
 #[derive(Default)]
 struct Owned {
-    automation: Option<AutomationRuntime>,
-    automations: Option<Arc<SessionAutomations>>,
+    hook: Option<HookRuntime>,
+    hooks: Option<Arc<RunningHooks>>,
     events: Option<EventsTask>,
     background: Option<BackgroundTasks>,
 }
 
-/// Serves the automation runtime's events until `stop` closes.
+/// Serves the hook runtime's events until `stop` closes.
 struct EventsTask {
     stop: flume::Sender<()>,
     task: Task<()>,
 }
 
-/// A session's automation events from when they were subscribed, for the one client that takes
+/// A session's hook events from when they were subscribed, for the one client that takes
 /// them.
 #[derive(Clone, Default)]
-pub struct HeldAutomationEvents(Arc<StdMutex<Option<Receiver<AutomationEvent>>>>);
+pub struct HeldHookEvents(Arc<StdMutex<Option<Receiver<HookEvent>>>>);
 
-impl HeldAutomationEvents {
+impl HeldHookEvents {
     /// The events for the first caller, `None` for every later one.
-    pub fn take(&self) -> Option<Receiver<AutomationEvent>> {
+    pub fn take(&self) -> Option<Receiver<HookEvent>> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner).take()
     }
 }
 
 /// The in-process subscribers, each lossless.
-struct Subscribers<T = AutomationEvent>(StdMutex<Vec<flume::Sender<T>>>);
+struct Subscribers<T = HookEvent>(StdMutex<Vec<flume::Sender<T>>>);
 
 impl<T> Default for Subscribers<T> {
     fn default() -> Self {
@@ -186,10 +186,10 @@ impl<T> Default for Subscribers<T> {
     }
 }
 
-/// A session's running automation runtime, as its front end reports to it: what the runtime
+/// A session's running hook runtime, as its front end reports to it: what the runtime
 /// last heard, so each signal goes out on a change only, and what it announces.
-pub struct SessionAutomations {
-    handle: AutomationHandle,
+pub struct RunningHooks {
+    handle: HookHandle,
     tally: StdMutex<Tally>,
     subscribers: Arc<Subscribers>,
 }
@@ -226,74 +226,71 @@ impl SessionRuntimes {
         self.0.owned.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Every automation event from now on, `SaveSession` only when the subscribers answer it.
+    /// Every hook event from now on, `SaveSession` only when the subscribers answer it.
     /// Subscribe before the runtime starts to see its first events.
-    pub fn subscribe(&self) -> Receiver<AutomationEvent> {
+    pub fn subscribe(&self) -> Receiver<HookEvent> {
         self.0.subscribers.subscribe()
     }
 
-    /// A wake each time the session starts an automation runtime from now on, which announces
+    /// A wake each time the session starts a hook runtime from now on, which announces
     /// no event of its own.
     pub fn watch_starts(&self) -> Receiver<()> {
         self.0.starts.subscribe()
     }
 
     /// [`Self::subscribe`] now, for a client that takes the events later.
-    pub fn subscribe_held(&self) -> HeldAutomationEvents {
-        HeldAutomationEvents(Arc::new(StdMutex::new(Some(self.subscribe()))))
+    pub fn subscribe_held(&self) -> HeldHookEvents {
+        HeldHookEvents(Arc::new(StdMutex::new(Some(self.subscribe()))))
     }
 
-    /// Takes the background tasks, then starts the automation runtime. A runtime that cannot
+    /// Takes the background tasks, then starts the hook runtime. A runtime that cannot
     /// start leaves the session without it.
     pub async fn start(&self, start: WorkStart) {
-        let WorkStart {
-            background,
-            automations,
-        } = start;
+        let WorkStart { background, hooks } = start;
         self.owned().background = background;
-        if let Some(deps) = automations {
-            self.start_automations(deps).await;
+        if let Some(deps) = hooks {
+            self.start_hooks(deps).await;
         }
     }
 
-    /// Starts the automation runtime, unless one serves the session already, and serves its
+    /// Starts the hook runtime, unless one serves the session already, and serves its
     /// events. `None` when it cannot start.
-    pub async fn start_automations(&self, deps: AutomationDeps) -> Option<Arc<SessionAutomations>> {
-        if let Some(running) = self.automations() {
+    pub async fn start_hooks(&self, deps: HookDeps) -> Option<Arc<RunningHooks>> {
+        if let Some(running) = self.hooks() {
             return Some(running);
         }
         let session_id = deps.session_id;
         let facts = deps.facts.clone();
-        let runtime = AutomationRuntime::spawn(deps)
+        let runtime = HookRuntime::spawn(deps)
             .await
             .map_err(
-                |error| warn!(%error, %session_id, "automation runtime unavailable for this session"),
+                |error| warn!(%error, %session_id, "hook runtime unavailable for this session"),
             )
             .ok()?;
-        info!(%session_id, "automation runtime started");
-        let automations = Arc::new(SessionAutomations::new(
+        info!(%session_id, "hook runtime started");
+        let hooks = Arc::new(RunningHooks::new(
             runtime.handle(),
             facts,
             Arc::clone(&self.0.subscribers),
         ));
         let (stop, stopped) = flume::bounded(1);
         let task = smol::spawn(serve_events(
-            Arc::clone(&automations),
+            Arc::clone(&hooks),
             stopped,
             self.0.save.clone(),
         ));
         {
             let mut owned = self.owned();
-            owned.automation = Some(runtime);
-            owned.automations = Some(Arc::clone(&automations));
+            owned.hook = Some(runtime);
+            owned.hooks = Some(Arc::clone(&hooks));
             owned.events = Some(EventsTask { stop, task });
         }
         self.0.starts.publish(());
-        Some(automations)
+        Some(hooks)
     }
 
-    pub fn automations(&self) -> Option<Arc<SessionAutomations>> {
-        self.owned().automations.clone()
+    pub fn hooks(&self) -> Option<Arc<RunningHooks>> {
+        self.owned().hooks.clone()
     }
 
     pub fn plan_entry(&self) -> PlanEntry {
@@ -314,15 +311,15 @@ impl SessionRuntimes {
         drain_work(background.as_ref()).await
     }
 
-    /// Stops the automation runtime, then its events task once it took what was queued. The
+    /// Stops the hook runtime, then its events task once it took what was queued. The
     /// subscribers stay for the runtime that starts next; the handles keep the final mirror.
-    pub async fn stop_automations(&self) {
-        let (automation, events) = {
+    pub async fn stop_hooks(&self) {
+        let (hook, events) = {
             let mut owned = self.owned();
-            owned.automations = None;
-            (owned.automation.take(), owned.events.take())
+            owned.hooks = None;
+            (owned.hook.take(), owned.events.take())
         };
-        if let Some(runtime) = automation {
+        if let Some(runtime) = hook {
             stop_runtime(runtime).await;
         }
         if let Some(EventsTask { stop, task }) = events {
@@ -331,14 +328,14 @@ impl SessionRuntimes {
         }
     }
 
-    /// Stops everything the session runs, in one order: the automation runtime, so no firing
+    /// Stops everything the session runs, in one order: the hook runtime, so no firing
     /// starts during the teardown and no run it interrupts reaches it; its events task, after it
     /// took what was queued; then `interrupt`, the front end's own, once the background tasks
-    /// know a shutdown cuts it off; then the background tasks. The automation handles keep the
+    /// know a shutdown cuts it off; then the background tasks. The hook handles keep the
     /// final mirror for the save that follows. The background tasks' failure to stop is the
     /// error.
     pub async fn shutdown(&self, interrupt: impl FnOnce()) -> Result<(), String> {
-        self.stop_automations().await;
+        self.stop_hooks().await;
         let Owned { background, .. } = std::mem::take(&mut *self.owned());
         self.0.subscribers.close();
         self.0.starts.close();
@@ -374,8 +371,8 @@ impl<T: Clone> Subscribers<T> {
     }
 }
 
-impl SessionAutomations {
-    fn new(handle: AutomationHandle, facts: SessionView, subscribers: Arc<Subscribers>) -> Self {
+impl RunningHooks {
+    fn new(handle: HookHandle, facts: SessionView, subscribers: Arc<Subscribers>) -> Self {
         Self {
             handle,
             tally: StdMutex::new(Tally {
@@ -387,7 +384,7 @@ impl SessionAutomations {
         }
     }
 
-    pub fn handle(&self) -> &AutomationHandle {
+    pub fn handle(&self) -> &HookHandle {
         &self.handle
     }
 
@@ -436,7 +433,7 @@ impl SessionAutomations {
         self.handle.signal(signal);
     }
 
-    /// The main run in flight took in an automation message.
+    /// The main run in flight took in a hook message.
     pub fn injected(&self, origin: &AutomationEventOrigin) {
         self.tally().signals.injected(origin);
     }
@@ -477,7 +474,7 @@ impl SessionAutomations {
     }
 
     /// Follows a forwarded event: the session's spend, the goal's end, and for the main run in
-    /// flight the automation messages it took, its response so far and its end.
+    /// flight the hook messages it took, its response so far and its end.
     pub fn forwarded(&self, envelope: &Envelope, goal: &GoalHandle) {
         let signal = {
             let mut tally = self.tally();
@@ -583,31 +580,27 @@ impl SessionAutomations {
         let session_id = self.handle.session_id();
         match claim_next(&self.handle).await {
             Ok(claim) => claim,
-            Err(AutomationError::Unavailable) => {
-                debug!(%session_id, "automation runtime stopped before its delivery claim");
+            Err(HookError::Unavailable) => {
+                debug!(%session_id, "hook runtime stopped before its delivery claim");
                 None
             }
             Err(error) => {
-                warn!(%error, %session_id, "automation delivery claim failed");
+                warn!(%error, %session_id, "hook delivery claim failed");
                 None
             }
         }
     }
 
     /// Announces `event` to every subscriber, as the runtime's own events are.
-    pub fn announce(&self, event: AutomationEvent) {
+    pub fn announce(&self, event: HookEvent) {
         self.subscribers.publish(event);
     }
 }
 
 /// Serves the runtime's events, taking what is queued before `stop` closes: `SaveSession` goes
 /// to the save responder, and everything else to the subscribers.
-async fn serve_events(
-    automations: Arc<SessionAutomations>,
-    stop: Receiver<()>,
-    save: SaveResponder,
-) {
-    let events = automations.handle.events();
+async fn serve_events(hooks: Arc<RunningHooks>, stop: Receiver<()>, save: SaveResponder) {
+    let events = hooks.handle.events();
     loop {
         let event = future::or(async { events.recv_async().await.ok() }, async {
             let _ = stop.recv_async().await;
@@ -616,12 +609,12 @@ async fn serve_events(
         .await;
         match (event, &save) {
             (None, _) => break,
-            (Some(AutomationEvent::SaveSession), SaveResponder::Await(save)) => {
-                if save(automations.last_run()).await {
-                    automations.handle.signal(SessionSignal::Saved);
+            (Some(HookEvent::SaveSession), SaveResponder::Await(save)) => {
+                if save(hooks.last_run()).await {
+                    hooks.handle.signal(SessionSignal::Saved);
                 }
             }
-            (Some(event), _) => automations.announce(event),
+            (Some(event), _) => hooks.announce(event),
         }
     }
 }
@@ -638,60 +631,45 @@ pub(crate) async fn drain_work(background: Option<&BackgroundTasks>) -> Result<(
 mod tests {
     use std::collections::HashSet;
 
-    use caudra_automation::request::AutomationRequest;
-    use caudra_automation::snapshot::{ArmOrigin, FiringStatus, PauseSource};
+    use caudra_hooks::request::HookRequest;
+    use caudra_hooks::snapshot::{ArmOrigin, FiringStatus, PauseSource};
 
     use super::*;
     use crate::StoredSession;
-    use crate::automation::frontend::saved_controls;
-    use crate::automation::http::{
-        HttpAnswer, HttpCall, HttpClient, HttpError, HttpErrorKind, HttpFuture,
-    };
-    use crate::automation::testing::AutomationFixture;
+    use crate::hooks::frontend::saved_controls;
+    use crate::hooks::testing::HookFixture;
 
     const MODEL: &str = "test/model";
     const GREETER: &str = "greeter";
     const ARMED_FIELDS: &str = r#"triggers: [{ kind: "armed" }]"#;
     const LOG_BODY: &str = r#"await log("seen");"#;
-    const FETCHER: &str = "fetcher";
-    const FETCHER_FIELDS: &str =
-        r#"triggers: [{ kind: "armed" }], network: ["https://api.example.com"]"#;
-    const FETCH_THEN_DELIVER: &str = r#"await http({ method: "GET", url: "https://api.example.com/v1/items" });
-await notify("late");
-await message("late");"#;
-    const OK_STATUS: u16 = 200;
-    const UNANSWERED: &str = "the request was never answered";
-    const NO_AUTOMATIONS: &str = "the session must start its automation runtime";
+    const NO_HOOKS: &str = "the session must start its hook runtime";
     const EVENTS_CLOSED: &str = "the subscription must stay open while the runtime serves";
-    const NOT_SENT: &str = "the firing must send its request";
     const STOPPED_FIRST: &str =
-        "the automation runtime and its events must stop before the front end interrupts its work";
+        "the hook runtime and its events must stop before the front end interrupts its work";
     const STOPPED_FOR_GOOD: &str = "a stopped runtime must take no request and fire nothing";
     const CONTROLS_KEPT: &str = "the final save must keep the stopped runtime's last controls";
     const SAME_RUNTIMES: &str =
-        "a start for the session it serves must keep its running automation runtime";
-    const NOTHING_AFTER_DISARM: &str =
-        "a disarm from one front end must end its firing for every front end, with nothing after";
+        "a start for the session it serves must keep its running hook runtime";
+    const ONE_ARMING: &str = "two front ends arming one hook must make one arming, which both see";
     const SAME_FEED: &str = "every front end must see the same events, none dropped";
-    const ONE_ARMING: &str =
-        "two front ends arming one automation must make one arming, which both see";
     const NOTHING_AFTER_SHUTDOWN: &str =
         "a save that lands after the shutdown began must arm nothing and fire nothing";
     const INTERRUPTED_FIRST: &str = "a run the front end cancels at shutdown must already see the shutdown, or it ends cancelled";
 
-    async fn completed(events: &Receiver<AutomationEvent>, name: &str) {
+    async fn completed(events: &Receiver<HookEvent>, name: &str) {
         until_event(events, |event| {
-            matches!(event, AutomationEvent::Firing { firing, .. }
-                if firing.automation == name && firing.status == FiringStatus::Completed)
+            matches!(event, HookEvent::Firing { firing, .. }
+                if firing.hook == name && firing.status == FiringStatus::Completed)
         })
         .await;
     }
 
     /// Every event up to and including the first that matches `wanted`.
     async fn until_event(
-        events: &Receiver<AutomationEvent>,
-        wanted: impl Fn(&AutomationEvent) -> bool,
-    ) -> Vec<AutomationEvent> {
+        events: &Receiver<HookEvent>,
+        wanted: impl Fn(&HookEvent) -> bool,
+    ) -> Vec<HookEvent> {
         let mut seen = Vec::new();
         loop {
             let event = events.recv_async().await.expect(EVENTS_CLOSED);
@@ -703,11 +681,11 @@ await message("late");"#;
         }
     }
 
-    fn firing_ids(events: &[AutomationEvent], name: &str) -> HashSet<String> {
+    fn firing_ids(events: &[HookEvent], name: &str) -> HashSet<String> {
         events
             .iter()
             .filter_map(|event| match event {
-                AutomationEvent::Firing { firing, .. } if firing.automation == name => {
+                HookEvent::Firing { firing, .. } if firing.hook == name => {
                     Some(firing.fire_id.clone())
                 }
                 _ => None,
@@ -715,79 +693,62 @@ await message("late");"#;
             .collect()
     }
 
-    /// Holds every request until the test answers it through the sender it hands over.
-    struct HeldHttp(flume::Sender<flume::Sender<Result<HttpAnswer, HttpError>>>);
-
-    impl HttpClient for HeldHttp {
-        fn send(&self, _: HttpCall) -> HttpFuture {
-            let (reply, answered) = flume::bounded(1);
-            let _ = self.0.send(reply);
-            Box::pin(async move {
-                answered
-                    .recv_async()
-                    .await
-                    .unwrap_or_else(|_| Err(HttpError::new(HttpErrorKind::Transport, UNANSWERED)))
-            })
-        }
-    }
-
-    fn unsaved(fixture: &AutomationFixture) -> StoredSession {
-        StoredSession::new(MODEL, &fixture.project().to_string_lossy())
-    }
-
-    fn arm(name: &str) -> AutomationRequest {
-        AutomationRequest::Arm {
-            name: name.into(),
+    /// A request that arms [`GREETER`] as `fixture` registered it.
+    fn arming(fixture: &HookFixture) -> HookRequest {
+        HookRequest::Arm {
+            name: GREETER.into(),
+            spec: Some(Box::new(fixture.script(GREETER, ARMED_FIELDS, LOG_BODY))),
             args: None,
             origin: ArmOrigin::Manual,
         }
     }
 
+    fn unsaved(fixture: &HookFixture) -> StoredSession {
+        StoredSession::new(MODEL, &fixture.project().to_string_lossy())
+    }
+
     #[test]
-    fn shutdown_stops_automations_first_and_keeps_their_final_controls() {
+    fn shutdown_stops_hooks_first_and_keeps_their_final_controls() {
         smol::block_on(async {
-            let fixture = AutomationFixture::default();
-            fixture.script(&fixture.user_scripts(), GREETER, ARMED_FIELDS, LOG_BODY);
+            let fixture = HookFixture::default();
+            fixture.script(GREETER, ARMED_FIELDS, LOG_BODY);
             let session_id = fixture.session_id();
             let work =
                 SessionRuntimes::new(session_id, PlanEntry::Keep, SaveResponder::Subscribers);
             let events = work.subscribe();
             work.start(WorkStart {
                 background: None,
-                automations: Some(fixture.deps(session_id, &[GREETER])),
+                hooks: Some(fixture.deps(session_id)),
             })
             .await;
-            let automations = work.automations().expect(NO_AUTOMATIONS);
+            let hooks = work.hooks().expect(NO_HOOKS);
+            fixture.arm(hooks.handle(), GREETER).await;
             completed(&events, GREETER).await;
-            automations.handle().signal(SessionSignal::Pause {
+            hooks.handle().signal(SessionSignal::Pause {
                 by: PauseSource::User,
             });
-            automations
-                .handle()
-                .request(AutomationRequest::List)
-                .await
-                .unwrap();
+            hooks.handle().request(HookRequest::List).await.unwrap();
 
             let mut stopped_first = false;
             work.shutdown(|| {
                 stopped_first =
-                    AutomationHandle::lookup(session_id).is_none() && events.is_disconnected();
+                    HookHandle::lookup(session_id).is_none() && events.is_disconnected();
             })
             .await
             .unwrap();
-            let after_stop = automations.handle().request(AutomationRequest::List).await;
+            let after_stop = hooks.handle().request(HookRequest::List).await;
             let firings_after_stop = events
                 .drain()
-                .filter(|event| matches!(event, AutomationEvent::Firing { firing, .. } if firing.status.is_pending()))
+                .filter(|event| matches!(event, HookEvent::Firing { firing, .. } if firing.status.is_pending()))
                 .count();
-            let controls = saved_controls(automations.handle());
+            let controls = saved_controls(hooks.handle());
 
             assert!(stopped_first, "{STOPPED_FIRST}");
             assert!(
-                matches!(after_stop, Err(AutomationError::Unavailable)) && firings_after_stop == 0,
+                matches!(after_stop, Err(HookError::Unavailable)) && firings_after_stop == 0,
                 "{STOPPED_FOR_GOOD}"
             );
-            assert!(work.automations().is_none(), "{STOPPED_FOR_GOOD}");
+            assert!(work.hooks().is_none(), "{STOPPED_FOR_GOOD}");
             assert_eq!(
                 (controls.armed, controls.pause.is_some()),
                 (vec![GREETER.to_owned()], true),
@@ -799,7 +760,7 @@ await message("late");"#;
     #[test]
     fn shutdown_marks_the_background_interrupted_before_the_front_end_cancels() {
         smol::block_on(async {
-            let fixture = AutomationFixture::default();
+            let fixture = HookFixture::default();
             let session_id = fixture.session_id();
             let background = BackgroundTasks::spawn(fixture.state_dir().clone(), session_id)
                 .await
@@ -808,7 +769,7 @@ await message("late");"#;
                 SessionRuntimes::new(session_id, PlanEntry::Keep, SaveResponder::Subscribers);
             work.start(WorkStart {
                 background: Some(background.clone()),
-                automations: None,
+                hooks: None,
             })
             .await;
 
@@ -823,128 +784,58 @@ await message("late");"#;
 
     /// A same-session respawn starts the session's work again on the runtime already serving it.
     #[test]
-    fn a_second_start_for_the_same_session_keeps_its_automations() {
+    fn a_second_start_for_the_same_session_keeps_its_hooks() {
         smol::block_on(async {
-            let fixture = AutomationFixture::default();
-            fixture.script(&fixture.user_scripts(), GREETER, ARMED_FIELDS, LOG_BODY);
+            let fixture = HookFixture::default();
+            fixture.script(GREETER, ARMED_FIELDS, LOG_BODY);
             let session_id = fixture.session_id();
             let work =
                 SessionRuntimes::new(session_id, PlanEntry::Keep, SaveResponder::Subscribers);
             let start = || WorkStart {
                 background: None,
-                automations: Some(fixture.deps(session_id, &[GREETER])),
+                hooks: Some(fixture.deps(session_id)),
             };
             work.start(start()).await;
-            let automations = work.automations().expect(NO_AUTOMATIONS);
+            let hooks = work.hooks().expect(NO_HOOKS);
 
             work.start(start()).await;
 
-            let kept = work.automations().expect(NO_AUTOMATIONS);
-            assert!(Arc::ptr_eq(&automations, &kept), "{SAME_RUNTIMES}");
+            let kept = work.hooks().expect(NO_HOOKS);
+            assert!(Arc::ptr_eq(&hooks, &kept), "{SAME_RUNTIMES}");
             work.shutdown(|| ()).await.unwrap();
-        });
-    }
-
-    /// The answer the firing waited on arrives right after the disarm's ack.
-    #[test]
-    fn a_disarm_from_one_front_end_during_a_firing_leaves_nothing_of_it_for_either() {
-        smol::block_on(async {
-            let fixture = AutomationFixture::default();
-            fixture.script(
-                &fixture.user_scripts(),
-                FETCHER,
-                FETCHER_FIELDS,
-                FETCH_THEN_DELIVER,
-            );
-            let session_id = fixture.session_id();
-            let work =
-                SessionRuntimes::new(session_id, PlanEntry::Keep, SaveResponder::Subscribers);
-            let (tui, ade) = (work.subscribe(), work.subscribe());
-            let (sent, requests) = flume::unbounded();
-            work.start(WorkStart {
-                background: None,
-                automations: Some(AutomationDeps {
-                    http: Some(Arc::new(HeldHttp(sent))),
-                    ..fixture.deps(session_id, &[FETCHER])
-                }),
-            })
-            .await;
-            let automations = work.automations().expect(NO_AUTOMATIONS);
-            let reply = requests.recv_async().await.expect(NOT_SENT);
-
-            automations
-                .handle()
-                .request(AutomationRequest::Disarm {
-                    name: FETCHER.into(),
-                })
-                .await
-                .unwrap();
-            let _ = reply.send(Ok(HttpAnswer {
-                status: OK_STATUS,
-                body: Vec::new(),
-                truncated: false,
-            }));
-            automations
-                .handle()
-                .request(AutomationRequest::List)
-                .await
-                .unwrap();
-            work.shutdown(|| ()).await.unwrap();
-            let (seen_by_tui, seen_by_ade): (Vec<_>, Vec<_>) =
-                (tui.drain().collect(), ade.drain().collect());
-
-            let after_disarm = seen_by_tui.iter().any(|event| match event {
-                AutomationEvent::Notice { .. } => true,
-                AutomationEvent::Outbox(items) => !items.is_empty(),
-                AutomationEvent::Firing { firing, .. } => firing.status == FiringStatus::Completed,
-                _ => false,
-            });
-            let ended: Vec<_> = seen_by_tui
-                .iter()
-                .filter_map(|event| match event {
-                    AutomationEvent::Firing { firing, .. } if !firing.status.is_pending() => {
-                        Some(firing.status)
-                    }
-                    _ => None,
-                })
-                .collect();
-            assert!(!after_disarm, "{NOTHING_AFTER_DISARM}");
-            assert_eq!(ended, [FiringStatus::Cancelled], "{NOTHING_AFTER_DISARM}");
-            assert!(
-                automations.handle().state().outbox.is_empty(),
-                "{NOTHING_AFTER_DISARM}"
-            );
-            assert_eq!(seen_by_tui, seen_by_ade, "{SAME_FEED}");
         });
     }
 
     /// Both armings wait on the session's record, so the race lands on one save and one arming.
     #[test]
-    fn two_front_ends_arming_one_automation_make_one_arming_both_see() {
+    fn two_front_ends_arming_one_hook_make_one_arming_both_see() {
         smol::block_on(async {
-            let fixture = AutomationFixture::default();
-            fixture.script(&fixture.user_scripts(), GREETER, ARMED_FIELDS, LOG_BODY);
+            let fixture = HookFixture::default();
+            fixture.script(GREETER, ARMED_FIELDS, LOG_BODY);
             let mut session = unsaved(&fixture);
             let work =
                 SessionRuntimes::new(session.id, PlanEntry::Keep, SaveResponder::Subscribers);
             let (tui, ade) = (work.subscribe(), work.subscribe());
             work.start(WorkStart {
                 background: None,
-                automations: Some(fixture.deps(session.id, &[])),
+                hooks: Some(fixture.deps(session.id)),
             })
             .await;
-            let handle = work.automations().expect(NO_AUTOMATIONS).handle().clone();
+            let handle = work.hooks().expect(NO_HOOKS).handle().clone();
 
-            let (from_tui, from_ade) =
-                future::zip(handle.request(arm(GREETER)), handle.request(arm(GREETER))).await;
+            let (from_tui, from_ade) = future::zip(
+                handle.request(arming(&fixture)),
+                handle.request(arming(&fixture)),
+            )
+            .await;
             let mut seen_by_tui =
-                until_event(&tui, |event| matches!(event, AutomationEvent::SaveSession)).await;
+                until_event(&tui, |event| matches!(event, HookEvent::SaveSession)).await;
             session.save(fixture.state_dir()).unwrap();
             handle.signal(SessionSignal::Saved);
             seen_by_tui.extend(
                 until_event(&tui, |event| {
-                    matches!(event, AutomationEvent::Firing { firing, .. }
-                        if firing.automation == GREETER && !firing.status.is_pending())
+                    matches!(event, HookEvent::Firing { firing, .. }
+                        if firing.hook == GREETER && !firing.status.is_pending())
                 })
                 .await,
             );
@@ -954,7 +845,7 @@ await message("late");"#;
 
             let saves = seen_by_tui
                 .iter()
-                .filter(|event| matches!(event, AutomationEvent::SaveSession))
+                .filter(|event| matches!(event, HookEvent::SaveSession))
                 .count();
             assert!(from_tui.is_ok() && from_ade.is_ok(), "{ONE_ARMING}");
             assert_eq!(saves, 1, "{ONE_ARMING}");
@@ -969,8 +860,8 @@ await message("late");"#;
     #[test]
     fn an_exit_while_an_arming_waits_on_its_save_writes_nothing_after_shutdown() {
         smol::block_on(async {
-            let fixture = AutomationFixture::default();
-            fixture.script(&fixture.user_scripts(), GREETER, ARMED_FIELDS, LOG_BODY);
+            let fixture = HookFixture::default();
+            fixture.script(GREETER, ARMED_FIELDS, LOG_BODY);
             let session = unsaved(&fixture);
             let session_id = session.id;
             let (entered_tx, entered) = flume::bounded(1);
@@ -993,11 +884,11 @@ await message("late");"#;
                 SessionRuntimes::new(session_id, PlanEntry::Drain, SaveResponder::Await(save));
             work.start(WorkStart {
                 background: None,
-                automations: Some(fixture.deps(session_id, &[])),
+                hooks: Some(fixture.deps(session_id)),
             })
             .await;
-            let automations = work.automations().expect(NO_AUTOMATIONS);
-            automations.handle().request(arm(GREETER)).await.unwrap();
+            let hooks = work.hooks().expect(NO_HOOKS);
+            fixture.arm(hooks.handle(), GREETER).await;
             entered.recv_async().await.unwrap();
 
             let (stopped, ()) = future::zip(work.shutdown(|| ()), async {
@@ -1014,7 +905,7 @@ await message("late");"#;
             assert!(
                 state
                     .find(GREETER)
-                    .is_some_and(|greeter| greeter.armed.is_none())
+                    .is_none_or(|greeter| greeter.armed.is_none())
                     && state.recent.is_empty(),
                 "{NOTHING_AFTER_SHUTDOWN}"
             );

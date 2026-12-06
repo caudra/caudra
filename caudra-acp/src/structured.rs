@@ -811,7 +811,7 @@ pub(crate) fn event(event: &AgentEvent) -> Option<Value> {
         | AgentEvent::AsideStep(_)
         | AgentEvent::SessionState(_)
         | AgentEvent::CommissionSpan(_)
-        | AgentEvent::Automation(_) => None,
+        | AgentEvent::Hook(_) => None,
     }
 }
 

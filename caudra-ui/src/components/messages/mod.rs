@@ -20,7 +20,7 @@ use super::tool_display::{
 };
 use super::{
     DisplayMessage, DisplayRole, DisplaySource, GoalTone, ToolProgress, ToolRole, ToolStatus,
-    apply_scroll_rows, automation_inspector,
+    apply_scroll_rows,
     card_decisions::{self, CardDecision, DecisionSubject},
     code_card,
     code_view::{
@@ -28,7 +28,7 @@ use super::{
         CardPolicy, Disclosure, InnerTarget, RenderLimits, RowTarget, ScrollSpan, ScrollWindow,
         SubagentModel, SubagentModels,
     },
-    command_text, memory_card, peer_card, review, task_card,
+    command_text, hooks_modal, memory_card, peer_card, review, task_card,
 };
 use crate::animation::{live_elapsed, spinner_str};
 use crate::chat::batch_child_id;
@@ -5338,7 +5338,7 @@ impl MessagesPanel {
                     false,
                 ),
                 SegmentKind::AutomationDelivery => (
-                    "Automation delivery".to_owned(),
+                    "Hook delivery".to_owned(),
                     None,
                     fragment.text.as_str(),
                     false,
@@ -6891,7 +6891,7 @@ fn build_message_lines(
         };
     }
     if let DisplayRole::AutomationDelivery(origin) = &msg.role {
-        let (lines, links) = automation_inspector::transcript::row(origin, &msg.text, width);
+        let (lines, links) = hooks_modal::transcript::row(origin, &msg.text, width);
         return BuiltMessage {
             links,
             ..BuiltMessage::bare(lines, msg.text.clone())

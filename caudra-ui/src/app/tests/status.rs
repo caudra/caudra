@@ -738,14 +738,14 @@ fn session_has_content_covers_each_branch() {
     session.meta.system_prompt_profile = Some("builtin".into());
     assert!(!session_has_content(&session, StoredMode::Plan));
 
-    session.meta.automations = Some(StoredAutomationControls::default());
+    session.meta.hooks = Some(StoredHookControls::default());
     assert!(!session_has_content(&session, StoredMode::Plan));
-    session.meta.automations = Some(StoredAutomationControls {
+    session.meta.hooks = Some(StoredHookControls {
         armed: vec!["nightly".into()],
-        ..StoredAutomationControls::default()
+        ..StoredHookControls::default()
     });
     assert!(session_has_content(&session, StoredMode::Plan));
-    session.meta.automations = None;
+    session.meta.hooks = None;
 
     crate::push_history_message(&mut session, Message::user("hello".into()));
     assert!(session_has_content(&session, StoredMode::Plan));

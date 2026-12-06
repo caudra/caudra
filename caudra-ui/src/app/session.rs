@@ -710,7 +710,7 @@ impl App {
             peer_controls: peer
                 .map(|peer| peer.controls())
                 .or_else(|| state.session.meta.peer_controls.clone()),
-            automations: state.session.meta.automations.clone(),
+            hooks: state.session.meta.hooks.clone(),
             unrecorded: state.session.meta.unrecorded.clone(),
             record_coverage: state.session.meta.record_coverage.clone(),
             open_run: state.session.meta.open_run.clone(),

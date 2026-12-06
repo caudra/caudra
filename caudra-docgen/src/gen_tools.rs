@@ -54,7 +54,7 @@ const SECTIONS: &[(&str, &[&str])] = &[
         &[
             "task",
             "task_control",
-            "automation",
+            "hooks",
             "list_sessions",
             "send_message",
             "publish_message",

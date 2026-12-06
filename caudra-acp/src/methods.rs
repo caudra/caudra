@@ -199,7 +199,7 @@ fn session_features(
                 "session/retry" => &[UnsupportedControl::Rewind, UnsupportedControl::Queue],
                 "session/rename" => &[UnsupportedControl::Title],
                 "task/guide" => &[UnsupportedControl::TaskGuidance],
-                "automation" => &[UnsupportedControl::Automation],
+                "automation" => &[UnsupportedControl::Hook],
                 "goal" => &[
                     UnsupportedControl::GoalState,
                     UnsupportedControl::GoalAdmission,

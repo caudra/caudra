@@ -15,11 +15,11 @@ use caudra_agent::session::SessionSelection;
 #[cfg(test)]
 use caudra_agent::session::control::VacateRequest;
 use caudra_agent::session::control::{
-    AgentCommand, AutomationControl, AutopilotReceipt, AutopilotRequest, CancelOutcome,
-    CancelTarget, ControlError, ControlReply, Controller, GoalAdmission, GoalRequest, LiveCommand,
-    ModeModel, ModeSelected, QueueAdmission, QueueControl, QueueDraft, QueueItem, QueueListing,
-    QueueOutcome, QueuePrompt, QueueReceipt, QueueRefusal, QueueRequest, QueueWithdrawal,
-    RestoreOutcome, Restored, RunControl, SessionCommand, SessionModel, TaskSwitched, Transition,
+    AgentCommand, AutopilotReceipt, AutopilotRequest, CancelOutcome, CancelTarget, ControlError,
+    ControlReply, Controller, GoalAdmission, GoalRequest, HookControl, LiveCommand, ModeModel,
+    ModeSelected, QueueAdmission, QueueControl, QueueDraft, QueueItem, QueueListing, QueueOutcome,
+    QueuePrompt, QueueReceipt, QueueRefusal, QueueRequest, QueueWithdrawal, RestoreOutcome,
+    Restored, RunControl, SessionCommand, SessionModel, TaskSwitched, Transition,
     TransitionReceipt, UnsupportedControl, WorkspaceRebindTarget,
 };
 use caudra_agent::session::goal::autopilot_owns;
@@ -709,8 +709,8 @@ impl SessionRuntime {
                 self.app.retry_chat(task_id);
                 reply.send(Ok(()));
             }
-            SessionCommand::AutomationSignal { signal, reply } => {
-                self.handles.automation_signal(signal);
+            SessionCommand::HookSignal { signal, reply } => {
+                self.handles.hook_signal(signal);
                 reply.send(Ok(()));
             }
             SessionCommand::SwitchConversation {
@@ -1498,7 +1498,6 @@ impl SessionRuntime {
                     },
                 )?;
                 self.app.flash(format!("System prompt: {name}"));
-                self.app.sync_automation_profile();
                 Ok(receipt)
             }
         }
@@ -1701,13 +1700,7 @@ impl SessionRuntime {
         self.reset_run_notifications();
         let open = ctx.attach_open(&self.app, &self.lease);
         let path_locks = Arc::clone(self.handles.path_locks());
-        let tab = ctx.tab_params(
-            &self.app,
-            &self.mcp,
-            &self.handles.model_slot,
-            path_locks,
-            Vec::new(),
-        );
+        let tab = ctx.tab_params(&self.app, &self.mcp, &self.handles.model_slot, path_locks);
         self.handles
             .begin_open_session(&ctx.opener, open, tab, &mut self.app)
     }
@@ -1768,15 +1761,14 @@ mod tests {
     use caudra_agent::session::anchor::HistoryAnchor;
     use caudra_agent::session::changes::{ChangeStores, REPEAT_TO_CONFIRM, REVERT_ADOPTED};
     use caudra_agent::session::control::{
-        AgentCommand, AutomationControl, AutomationFuture, AutopilotReceipt, AutopilotRequest,
-        BEING_REMOVED, CancelOutcome, CancelTarget, ControlCapabilities, ControlError,
-        ControlReply, Controller, ForkInto, ForkPlace, GoalAdmission, GoalRequest, Leave,
-        LiveCommand, ModeModel, ModeSelected, PENDING_MESSAGE_ERR, PlanChoice, QueueAdmission,
-        QueueControl, QueueItem, QueueLane, QueueOutcome, QueuePrompt, QueueReceipt, QueueRefusal,
-        QueueRequest, QueuedMessage, RestoreMode, RestoreOutcome, Restored, RunControl,
-        STORED_MESSAGE_ERR, SessionCommand, SessionControl, SessionRequest, TaskControl,
-        TaskFuture, TaskGuideReceipt, TaskGuideState, TaskOperation, TaskTarget, Transition,
-        WorkspaceRebindTarget,
+        AgentCommand, AutopilotReceipt, AutopilotRequest, BEING_REMOVED, CancelOutcome,
+        CancelTarget, ControlCapabilities, ControlError, ControlReply, Controller, ForkInto,
+        ForkPlace, GoalAdmission, GoalRequest, HookControl, HookFuture, Leave, LiveCommand,
+        ModeModel, ModeSelected, PENDING_MESSAGE_ERR, PlanChoice, QueueAdmission, QueueControl,
+        QueueItem, QueueLane, QueueOutcome, QueuePrompt, QueueReceipt, QueueRefusal, QueueRequest,
+        QueuedMessage, RestoreMode, RestoreOutcome, Restored, RunControl, STORED_MESSAGE_ERR,
+        SessionCommand, SessionControl, SessionRequest, TaskControl, TaskFuture, TaskGuideReceipt,
+        TaskGuideState, TaskOperation, TaskTarget, Transition, WorkspaceRebindTarget,
     };
     #[cfg(unix)]
     use caudra_agent::session::control::{Departed, LeaveOrder};
@@ -1795,9 +1787,9 @@ mod tests {
         PromptAdmission, QueueChangeRefusal, QueueDelivery, QueueItemId, SettingsChange,
         SubagentInfo, steering_queue,
     };
-    use caudra_automation::request::{AutomationRequest, SessionSignal};
     use caudra_config::mcp::DEFAULT_TIMEOUT_MS;
     use caudra_config::{ModelPolicy, PermissionsConfig};
+    use caudra_hooks::request::{HookRequest, SessionSignal};
     use caudra_providers::provider::{BoxFuture, Provider};
     use caudra_providers::{
         AgentError, CacheKey, ContentBlock, DocumentSource, HistoryItem, Message, Model, ModelInfo,
@@ -3134,7 +3126,6 @@ mod tests {
                         cursor: None,
                         stopping: None,
                     },
-                    Vec::new(),
                     LoadProgress::SILENT,
                 )
                 .unwrap();
@@ -3340,13 +3331,13 @@ mod tests {
         }
     }
 
-    impl AutomationControl for Gated {
-        fn automation_control(&self, request: AutomationRequest) -> AutomationFuture {
-            self.runtime.automation_control(request)
+    impl HookControl for Gated {
+        fn hook_control(&self, request: HookRequest) -> HookFuture {
+            self.runtime.hook_control(request)
         }
 
-        fn automation_signal(&self, signal: SessionSignal) {
-            self.runtime.automation_signal(signal);
+        fn hook_signal(&self, signal: SessionSignal) {
+            self.runtime.hook_signal(signal);
         }
     }
 
@@ -7569,7 +7560,6 @@ mod tests {
                                 cursor: None,
                                 stopping: None,
                             },
-                            Vec::new(),
                             LoadProgress::SILENT,
                         )
                         .unwrap()

@@ -33,8 +33,8 @@ use caudra_agent::{
     AgentInput, AgentMode, InputDraft, McpCommand, PromptAdmission, QueueChangeRefusal,
     QueueDelivery, SettingsChange,
 };
-use caudra_automation::request::{AutomationRequest, SessionSignal};
-use caudra_automation::snapshot::PauseSource;
+use caudra_hooks::request::{HookRequest, SessionSignal};
+use caudra_hooks::snapshot::PauseSource;
 use caudra_providers::provider::BoxFuture;
 use caudra_providers::{AutopilotMessageKind, AutopilotOrigin, Message};
 use caudra_storage::background::BackgroundCursor;
@@ -67,7 +67,6 @@ pub const UNCOUNTABLE_SPEND: &str =
 pub const CONTINUATION_ENDED: &str = "the continuation ended before it was admitted";
 /// What runs code on the host, before what it names, each held to the link's policy.
 pub const ARM_AUTOMATION: &str = "Arming automation";
-pub const TRUST_AUTOMATION: &str = "Trusting automation";
 /// Autopilot answers the session's prompts and continues its runs unasked.
 pub const ENGAGE_AUTOPILOT: &str = "Engaging autopilot";
 /// What an answer that files a permission rule on the host does, held to the link's policy as
@@ -971,7 +970,7 @@ impl HostRpc {
                 )
             }
             WireOperation::AutomationSignal { signal } => self.ask(
-                |reply| SessionCommand::AutomationSignal {
+                |reply| SessionCommand::HookSignal {
                     signal: signal.into(),
                     reply,
                 },
@@ -1338,11 +1337,10 @@ impl HostRpc {
             }
             WireOperation::Automation { request } => {
                 self.admit_code(automation_code(&request))?;
-                let controlling =
-                    self.answer(|reply| SessionRequest::Automation { request, reply });
+                let controlling = self.answer(|reply| SessionRequest::Hook { request, reply });
                 Box::pin(async move {
                     let result = match controlling.await {
-                        Err(ControlError::Automation(refused)) => Err(refused),
+                        Err(ControlError::Hook(refused)) => Err(refused),
                         answered => Ok(answered?),
                     };
                     Ok(WireOutcome::Automation { result })
@@ -1565,14 +1563,10 @@ impl HostRpc {
     }
 }
 
-/// What `request` is called when it runs code on the host: an arming, new args arming again,
-/// or a trust.
-fn automation_code(request: &AutomationRequest) -> Option<String> {
+/// What `request` is called when it runs code on the host: an arming.
+fn automation_code(request: &HookRequest) -> Option<String> {
     match request {
-        AutomationRequest::Arm { name, .. } | AutomationRequest::SetArgs { name, .. } => {
-            Some(format!("{ARM_AUTOMATION} {name}"))
-        }
-        AutomationRequest::Trust { name, .. } => Some(format!("{TRUST_AUTOMATION} {name}")),
+        HookRequest::Arm { name, .. } => Some(format!("{ARM_AUTOMATION} {name}")),
         _ => None,
     }
 }
@@ -1666,7 +1660,7 @@ impl From<WireHold> for ControllerHold {
         match hold {
             WireHold::NextTurn { ready } => Self::NextTurn(ready),
             WireHold::AutomaticRuns { ready, heard } => Self::AutomaticRuns { ready, heard },
-            WireHold::AutomationDelivery { ready } => Self::AutomationDelivery(ready),
+            WireHold::AutomationDelivery { ready } => Self::HookDelivery(ready),
             WireHold::Peer { blocked, paused } => Self::Peer { blocked, paused },
             WireHold::Submissions { prompt, goal } => Self::Submissions { prompt, goal },
             WireHold::Dispatch { allowed } => Self::Dispatch(allowed),
@@ -1747,8 +1741,8 @@ mod tests {
         TransitionReceipt,
     };
     use caudra_agent::session::query::{BoundPrefix, QueryAnswer, Revisioned};
-    use caudra_automation::request::{AutomationError, AutomationResponse};
-    use caudra_automation::snapshot::ArmOrigin;
+    use caudra_hooks::request::{HookError, HookResponse};
+    use caudra_hooks::snapshot::ArmOrigin;
 
     use caudra_agent::StoredSession;
     use caudra_agent::tools::ToolAudience;
@@ -1822,7 +1816,6 @@ mod tests {
     const HOLDS_KEPT: &str = "a dropped link must let go of its attachment's holds";
     const INVOCATION: &str = "invocation-1";
     const NAME: &str = "review";
-    const DIGEST: &str = "sha256:ab12";
     const FORM: &str = "Which branch? [main] [release]";
     const CODE_RAN: &str = "what runs code reached the session from a capped link";
     const OTHER_REQUEST: &str = "the operation reached the session as another request";
@@ -1976,7 +1969,7 @@ mod tests {
                     server: TASK.into(),
                 },
             }),
-            Kind::AutomationSignal => Row::Remote(Op::AutomationSignal {
+            Kind::HookSignal => Row::Remote(Op::AutomationSignal {
                 signal: WireAutomationSignal::Pause,
             }),
             Kind::Peer => Row::Remote(Op::Peer {
@@ -2391,7 +2384,7 @@ mod tests {
                 | SessionCommand::CommitSelection { reply, .. }
                 | SessionCommand::AdoptSelection { reply }
                 | SessionCommand::Mcp { reply, .. }
-                | SessionCommand::AutomationSignal { reply, .. } => reply.send(Ok(())),
+                | SessionCommand::HookSignal { reply, .. } => reply.send(Ok(())),
                 SessionCommand::ClientSpend(spend) => {
                     assert_eq!(spend.purpose, LedgerPurpose::Extract);
                 }
@@ -3317,15 +3310,12 @@ mod tests {
         });
     }
 
-    #[test_case(Ok(AutomationResponse::State { revision: QUERY_REVISION }) ; "an_answer")]
-    #[test_case(Err(AutomationError::UnknownAutomation { name: NAME.into() }) ; "a_typed_refusal")]
+    #[test_case(Ok(HookResponse::Ack) ; "an_answer")]
+    #[test_case(Err(HookError::UnknownHook { name: NAME.into() }) ; "a_typed_refusal")]
     fn an_automation_request_answers_as_the_runtime_answered(
-        answered: Result<AutomationResponse, AutomationError>,
+        answered: Result<HookResponse, HookError>,
     ) {
-        let asked = AutomationRequest::ClearState {
-            name: NAME.into(),
-            expected_revision: QUERY_REVISION,
-        };
+        let asked = HookRequest::Disarm { name: NAME.into() };
         smol::block_on(async {
             let host = Host::new();
 
@@ -3335,11 +3325,11 @@ mod tests {
                     request: asked.clone(),
                 },
                 |request| {
-                    let SessionRequest::Automation { request, reply } = request else {
+                    let SessionRequest::Hook { request, reply } = request else {
                         panic!("{OTHER_REQUEST}");
                     };
                     assert_eq!(request, asked);
-                    reply.send(answered.clone().map_err(ControlError::Automation));
+                    reply.send(answered.clone().map_err(ControlError::Hook));
                 },
             )
             .await;
@@ -3348,7 +3338,7 @@ mod tests {
         });
     }
 
-    fn automation(request: AutomationRequest) -> WireOperation {
+    fn automation(request: HookRequest) -> WireOperation {
         WireOperation::Automation { request }
     }
 
@@ -3777,9 +3767,7 @@ mod tests {
 
     /// What runs code on the host needs a link whose policy lets it run shell commands, and a
     /// capped link hears the request named.
-    #[test_case(automation(AutomationRequest::Arm { name: NAME.into(), args: None, origin: ArmOrigin::Manual }), named(ARM_AUTOMATION) ; "automation_arm")]
-    #[test_case(automation(AutomationRequest::SetArgs { name: NAME.into(), args: Value::Null }), named(ARM_AUTOMATION) ; "automation_args_arm_again")]
-    #[test_case(automation(AutomationRequest::Trust { name: NAME.into(), digest: DIGEST.into() }), named(TRUST_AUTOMATION) ; "automation_trust")]
+    #[test_case(automation(HookRequest::Arm { name: NAME.into(), spec: None, args: None, origin: ArmOrigin::Manual }), named(ARM_AUTOMATION) ; "automation_arm")]
     #[test_case(autopilot(WireAutopilotRequest::Engage { goal: None }), ENGAGE_AUTOPILOT.into() ; "autopilot_engage")]
     #[test_case(autopilot(WireAutopilotRequest::EngageOwningGoal), ENGAGE_AUTOPILOT.into() ; "autopilot_engage_owning_goal")]
     fn what_runs_code_needs_a_link_that_may_run_shell_commands(
@@ -3792,7 +3780,7 @@ mod tests {
             requested(&Host::new(), operation, |request| {
                 reached = matches!(
                     request,
-                    SessionRequest::Automation { .. }
+                    SessionRequest::Hook { .. }
                         | SessionRequest::Command(SessionCommand::Autopilot { .. })
                 );
             })

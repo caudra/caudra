@@ -66,7 +66,6 @@ const DROPPED: &[&str] = &[
     "topics",
     "groups",
     "receive_broadcasts",
-    "automations",
     "autopilot",
     "session_id",
     "fork_session",

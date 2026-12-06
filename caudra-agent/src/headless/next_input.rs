@@ -38,7 +38,7 @@ pub(super) enum NextInput {
     GoalKickoff,
     GoalCheckin,
     Implement,
-    Automation,
+    Hook,
     /// A settled session's selection, put in force without a turn.
     Adopt(Box<AgentInput>),
     /// The work a move into plan waited on finished.
@@ -56,7 +56,7 @@ impl NextInput {
                 | Self::Resume
                 | Self::GoalCheckin
                 | Self::Implement
-                | Self::Automation
+                | Self::Hook
         )
     }
 
@@ -350,7 +350,7 @@ mod tests {
     #[test_case(NextInput::Resume, true, true ; "a_resume_keeps_the_route")]
     #[test_case(NextInput::RetrySave, false, false ; "a_save_retry_is_not_a_continuation")]
     #[test_case(NextInput::GoalCheckin, true, true ; "a_goal_checkin_keeps_the_route")]
-    #[test_case(NextInput::Automation, true, true ; "an_automation_keeps_the_route")]
+    #[test_case(NextInput::Hook, true, true ; "an_hook_keeps_the_route")]
     #[test_case(NextInput::Implement, true, false ; "implementing_a_plan_picks_a_fresh_route")]
     #[test_case(NextInput::Prompt(QueuedPrompts::default()), false, false ; "a_prompt_picks_a_fresh_route")]
     #[test_case(NextInput::Compact { id: QueueItemId::new(), message_id: None, queued_run: 0 }, false, false ; "a_compaction_is_not_a_continuation")]

@@ -94,9 +94,9 @@ id_kinds! {
     Generation / GenerationId => "gen",
     /// One shell command execution.
     Execution / ExecutionId => "exec",
-    /// One run of a script: `code` snippets, automations' runs.
+    /// One run of a script: `code` snippets, hooks' runs.
     ScriptRun / ScriptRunId => "run",
-    /// One firing of an automation.
+    /// One firing of a hook.
     Firing / FiringId => "fire",
     /// A question or permission request waiting for an answer.
     Request / RequestId => "req",

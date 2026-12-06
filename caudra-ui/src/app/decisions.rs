@@ -5,11 +5,11 @@
 
 use std::sync::{Arc, LazyLock};
 
-use caudra_agent::automation::clock::{Clock, SystemClock};
 use caudra_agent::decisions::{
     DecisionFeature, DecisionNote, Decisions, DecisionsError, endpoint_api_key,
     resolve_decision_endpoint, stats_thresholds,
 };
+use caudra_agent::hooks::clock::{Clock, SystemClock};
 use caudra_agent::named_endpoints::{DecisionEndpoints, hub_selection, lent_names};
 use caudra_config::decisions::{DecisionEndpoint, DecisionThresholds, DecisionsConfig};
 use caudra_config::providers::ProvidersConfig;

@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 use agent_client_protocol_schema::v1::{
     AgentResponse, Error as AcpError, ForkSessionRequest, NewSessionRequest, RequestId, SessionId,
 };
-use caudra_agent::automation::catalog::Frontend;
 use caudra_agent::headless::TabRuntime;
+use caudra_agent::hooks::entry::Frontend;
 use caudra_agent::mcp::transport::BoxFuture;
 use caudra_agent::mcp::{McpHandle, McpServerSet};
 use caudra_agent::peers::PeerHost;
@@ -27,8 +27,7 @@ use caudra_agent::session::restore_guard::SiblingHold;
 use caudra_agent::session::turn::PromptSlotSource;
 use caudra_agent::tools::native::plan::PlanTarget;
 use caudra_agent::{AgentMode, StoredSession};
-use caudra_automation::request::ProfileArming;
-use caudra_config::{AutomationsConfig, AutopilotConfig, ModelPolicy};
+use caudra_config::{AutopilotConfig, HooksConfig, ModelPolicy};
 use caudra_providers::model::Model;
 use caudra_providers::provider::fetch_all_models;
 use caudra_storage::StateDir;
@@ -463,35 +462,15 @@ pub struct TabParams {
     pub host_lua: Option<Arc<dyn HostLua>>,
     pub mcp: Option<TabMcp>,
     pub change_stores: Option<ChangeStores>,
-    pub automations: Option<AutomationsConfig>,
-    pub automation_launch: TabAutomations,
+    pub hooks: Option<HooksConfig>,
+    /// Where the tab runs, which decides the triggers and capabilities its hooks may use.
+    /// `None` runs them as an SDK session's.
+    pub hook_frontend: Option<Frontend>,
     pub autopilot: Option<AutopilotConfig>,
     pub peer_host: Option<Arc<PeerHost>>,
     /// Resolves the directories the tab's sessions open in, in place of the host's resolver,
     /// which may serve the host's own clients differently or not at all.
     pub resolver: Option<AcpRuntimeResolver>,
-}
-
-/// How a tab's automations start. The default starts them as an ACP client's: as an SDK
-/// session's, armed only by the session's profile, from the real config directory.
-#[derive(Clone)]
-pub struct TabAutomations {
-    /// Where the tab runs, which decides the triggers and capabilities its scripts may use.
-    pub frontend: Frontend,
-    /// What the tab's command line arms at launch, beside what the session's profile arms.
-    pub armings: Vec<ProfileArming>,
-    /// Holds the user's `automations/`; `None` reads the real config directory.
-    pub user_config_dir: Option<PathBuf>,
-}
-
-impl Default for TabAutomations {
-    fn default() -> Self {
-        Self {
-            frontend: Frontend::Sdk,
-            armings: Vec::new(),
-            user_config_dir: None,
-        }
-    }
 }
 
 /// MCP servers a front end shares among the tabs open in one root. The session runs with

@@ -958,8 +958,8 @@ mod tests {
     const HEARING_TIMEOUT: Duration = Duration::from_secs(10);
     const ROOT_MARK: &str = "ROOT";
     const PERMISSIONS_FILE: &str = "permissions.toml";
-    const DENY_TICKER: &str = "version = 3\n\n[code]\ndeny = [\"ticker\"]\n";
-    const ASK_TICKER: &str = "version = 3\n\n[code]\nask = [\"ticker\"]\n";
+    const DENY_TICKER: &str = "version = 4\n\n[code]\ndeny = [\"ticker\"]\n";
+    const ASK_TICKER: &str = "version = 4\n\n[code]\nask = [\"ticker\"]\n";
     const RUN_AS_TRIGGER: &str = "the due occurrence must run once, as its trigger";
     const UNHEARD: &str = "the host heard less than the test waits for";
     const UNSETTLED: &str = "the working commissions did not come to the count the test waits for";

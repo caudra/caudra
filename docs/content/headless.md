@@ -417,7 +417,7 @@ A queued `user` message runs before any automation message. A message a script s
 
 Each entry names the automation, the firing, and the message's `seq` among that firing's actions, the `seq` that `automation_drop` takes. `turn_start` lists the messages the run started with. The `result` adds the `guide` messages that joined it, in order and without duplicates.
 
-Automation runs are billed like any other run. The [`[automations]`](/docs/configuration/#automations) limits and each script's own limits apply as in the TUI.
+Automation runs are billed like any other run. The [`[hooks]`](/docs/configuration/#hooks) limits and each script's own limits apply as in the TUI.
 
 #### Pause and resume
 

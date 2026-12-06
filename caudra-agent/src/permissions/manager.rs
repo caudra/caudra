@@ -30,7 +30,7 @@ use caudra_storage::{StateClass, StateDir, now_epoch};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::MutexGuard;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -252,6 +252,9 @@ pub struct PermissionManager {
     /// The session's autopilot, which every agent sharing this manager asks.
     /// A fork starts without it, so no other session inherits an engagement.
     autopilot: RwLock<Option<AutopilotHandle>>,
+    /// What let each hook arming through, by request id, until its tool reads it: the arming
+    /// keeps whether a person approved it.
+    arm_settlements: Mutex<HashMap<String, &'static str>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -440,6 +443,7 @@ impl PermissionManager {
             patterns: Arc::default(),
             pattern_dismissals: Arc::new(Mutex::new(pattern_dismissals)),
             autopilot: RwLock::new(None),
+            arm_settlements: Mutex::default(),
         }
     }
 
@@ -554,6 +558,7 @@ impl PermissionManager {
             patterns: Arc::clone(&self.patterns),
             pattern_dismissals: Arc::clone(&self.pattern_dismissals),
             autopilot: RwLock::new(None),
+            arm_settlements: Mutex::default(),
         }
     }
 
@@ -657,6 +662,22 @@ impl PermissionManager {
             .read()
             .unwrap_or_else(|error| error.into_inner())
             .clone()
+    }
+
+    pub(super) fn record_arm_settlement(&self, request_id: &str, source: &'static str) {
+        self.arm_settlements
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(request_id.to_owned(), source);
+    }
+
+    /// What let the hook arming `request_id` through, once: the decision source of its rule,
+    /// mode or answer.
+    pub(crate) fn take_arm_settlement(&self, request_id: &str) -> Option<&'static str> {
+        self.arm_settlements
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(request_id)
     }
 
     /// Set on each root manager a session builds, and never on a fork.

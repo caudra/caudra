@@ -15,7 +15,7 @@ use crate::{AgentEvent, COMPACTION_ANCHOR, EMPTY_RESPONSE_RULE};
 
 const INJECTED_FALLBACK_TITLE: &str = "injected message";
 const PEER_TITLE: &str = "From";
-const AUTOMATION_TITLE: &str = "Automation";
+const HOOK_TITLE: &str = "Hook";
 const STALL_SLOT: &str = "stall";
 const TAG_OPEN: char = '<';
 const HEADING_MARK: char = '#';
@@ -24,7 +24,7 @@ const HEADING_MARK: char = '#';
 #[derive(Debug, Clone, PartialEq)]
 pub enum InjectedOrigin {
     Peer(PeerMessageOrigin),
-    Automation(AutomationEventOrigin),
+    Hook(AutomationEventOrigin),
     Autopilot,
     Task(TaskEventOrigin),
     /// A reminder, nudge or check-in the harness wrote itself.
@@ -56,9 +56,9 @@ impl InjectedRow {
                 NoticeTone::Info,
                 format!("{PEER_TITLE} {}\n{}", origin.sender_name, self.text),
             ),
-            InjectedOrigin::Automation(origin) => (
+            InjectedOrigin::Hook(origin) => (
                 NoticeTone::Info,
-                format!("{AUTOMATION_TITLE} {}\n{}", origin.automation, self.text),
+                format!("{HOOK_TITLE} {}\n{}", origin.automation, self.text),
             ),
             InjectedOrigin::Task(_) | InjectedOrigin::Reminder => (
                 NoticeTone::Info,
@@ -186,7 +186,7 @@ impl InjectedRows {
         };
         let origin = match (peer_event, automation_event, autopilot_event, task_event) {
             (Some(origin), ..) => InjectedOrigin::Peer(origin.clone()),
-            (None, Some(origin), ..) => InjectedOrigin::Automation(origin.clone()),
+            (None, Some(origin), ..) => InjectedOrigin::Hook(origin.clone()),
             (None, None, Some(origin), _) => {
                 return Some(InjectedRow {
                     origin: InjectedOrigin::Autopilot,
@@ -236,7 +236,7 @@ impl InjectedRows {
         let shown = || display_text.clone().unwrap_or_else(|| text.clone());
         let (origin, text) = match (peer_event, automation_event, autopilot_event) {
             (Some(origin), ..) => (InjectedOrigin::Peer((**origin).clone()), shown()),
-            (None, Some(origin), _) => (InjectedOrigin::Automation(origin.clone()), shown()),
+            (None, Some(origin), _) => (InjectedOrigin::Hook(origin.clone()), shown()),
             (None, None, Some(_)) => (InjectedOrigin::Autopilot, shown()),
             (None, None, None) if harness_written(origin, text, self.conversation) => {
                 if !(task_event.is_some()
@@ -286,7 +286,7 @@ mod tests {
     const REMINDER: &str = "<system-reminder>\n# Environment\n2026-09-10\n</system-reminder>";
     const REMINDER_TITLE: &str = "Environment";
     const STALL_PROMPT: &str = "Your last response was empty. Continue.";
-    const AUTOMATION: &str = "nightly";
+    const HOOK: &str = "nightly";
     const IMPLEMENT_HEADER: &str = "Implement the plan";
     const PLAN: &str = "1. write it";
     const PASTED_QUESTION: &str = "why did the build stop?";
@@ -402,9 +402,9 @@ mod tests {
             text: REMINDER.into(),
             slot: None,
         };
-        let automation = InjectedRow {
-            origin: InjectedOrigin::Automation(AutomationEventOrigin {
-                automation: AUTOMATION.into(),
+        let hook = InjectedRow {
+            origin: InjectedOrigin::Hook(AutomationEventOrigin {
+                automation: HOOK.into(),
                 fire_id: String::new(),
                 seq: 0,
             }),
@@ -413,10 +413,7 @@ mod tests {
         };
 
         assert_eq!(reminder.notice().text.lines().next(), Some(REMINDER_TITLE));
-        assert_eq!(
-            automation.notice().text,
-            format!("{AUTOMATION_TITLE} {AUTOMATION}\n{PLAN}")
-        );
+        assert_eq!(hook.notice().text, format!("{HOOK_TITLE} {HOOK}\n{PLAN}"));
     }
 
     fn stall_item() -> Message {

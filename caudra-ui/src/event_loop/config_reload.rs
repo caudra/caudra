@@ -594,7 +594,6 @@ impl EventLoop<'_> {
                 skill::refresh(ToolRegistry::global());
                 report.reloaded.push(SKILLS_LABEL);
             }
-            ConfigSource::Automations => {}
             ConfigSource::InitLua => report.note(INIT_LUA_CHANGED),
             ConfigSource::GlobalEnv => {
                 report.note(GLOBAL_ENV_CHANGED);

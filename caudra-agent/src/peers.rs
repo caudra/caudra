@@ -16,9 +16,9 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use arc_swap::ArcSwapOption;
-use caudra_automation::meta::is_valid_name;
 use caudra_config::decisions::FeatureMode;
 use caudra_config::{Feature, FeatureFlags, InboundPolicy, MessagingConfig};
+use caudra_hooks::meta::is_valid_name;
 use caudra_providers::{
     HistoryItem, HistoryItemKind, Message, PeerAssignment, PeerAudience, PeerMessageOrigin,
     PeerScreening, PeerThread, UserOrigin,
@@ -142,8 +142,8 @@ const HANDLE_PREFIX: char = '@';
 const ROUTE_SCHEME: &str = "p1";
 /// Sets a retry key's entry in the retry tables apart from a call's.
 const KEY_ENTRY_PREFIX: &str = "key:";
-/// Sets an automation's retry keys apart from its session's.
-const AUTOMATION_ENTRY_PREFIX: &str = "automation:";
+/// Sets a hook's retry keys apart from its session's.
+const HOOK_ENTRY_PREFIX: &str = "hook:";
 /// Separates a messaging name from the agent a reclaimed name needs named.
 const AGENT_SEPARATOR: char = '#';
 const HANDLE_DOMAIN: &str = "caudra.messaging-name.v1";
@@ -844,7 +844,7 @@ struct InboxItem {
     /// Caught up from the history rather than sent to this session. It
     /// rides along with the next turn but never starts one.
     passive: bool,
-    /// Handed back by an automation, so no observer sees it again.
+    /// Handed back by a hook, so no observer sees it again.
     released: bool,
     /// The hub's queue entry, which it keeps until this session settles it.
     settlement: Option<MailSettlement>,
@@ -896,13 +896,13 @@ impl InboxItem {
         ObservedMessage {
             key: MessageKey::of(&self.delivery),
             audience: self.delivery.audience.clone(),
-            sender: match (self.delivery.unanswerable(), &sender.automation) {
+            sender: match (self.delivery.unanswerable(), &sender.hook) {
                 (true, _) => ObservedSender::Script {
                     label: sender.name.clone(),
                 },
-                (false, Some(automation)) => ObservedSender::Automation {
+                (false, Some(hook)) => ObservedSender::Hook {
                     handle,
-                    automation: automation.clone(),
+                    hook: hook.clone(),
                 },
                 (false, None) => ObservedSender::Session { handle },
             },
@@ -1107,7 +1107,7 @@ impl Naming {
             }),
             external: delivery.unanswerable(),
             ingress: delivery.sender.ingress_token.is_some(),
-            automation: delivery.sender.automation.clone(),
+            automation: delivery.sender.hook.clone(),
             assignment: assignment.map(Box::new),
             sender_machine,
             delivery: None,
@@ -1141,7 +1141,7 @@ enum ItemState {
     Pending,
     Held(String),
 
-    /// Taken by an automation instead of the model, until the automation
+    /// Taken by a hook instead of the model, until the hook
     /// settles or releases it.
     Consumed,
     Claimed(u64),
@@ -1220,7 +1220,7 @@ pub enum RequestIdentity {
 
 impl RequestIdentity {
     /// The request's entry in the session's retry tables, a retry key's
-    /// apart for each automation, as the hub keeps it.
+    /// apart for each hook, as the hub keeps it.
     fn entry(&self, origin: &SendOrigin) -> Result<String, SendFailure> {
         match self {
             Self::Call(id) if id.is_empty() || id.len() > MAX_CORRELATION_BYTES => {
@@ -1229,9 +1229,9 @@ impl RequestIdentity {
             Self::Call(id) => Ok(id.clone()),
             Self::Key(key) => {
                 check_request_key(key).map_err(SendFailure::invalid)?;
-                Ok(match origin.automation() {
+                Ok(match origin.hook() {
                     Some(name) => {
-                        format!("{AUTOMATION_ENTRY_PREFIX}{name}:{KEY_ENTRY_PREFIX}{key}")
+                        format!("{HOOK_ENTRY_PREFIX}{name}:{KEY_ENTRY_PREFIX}{key}")
                     }
                     None => format!("{KEY_ENTRY_PREFIX}{key}"),
                 })
@@ -1426,10 +1426,10 @@ struct Sender {
     /// reply can follow; older peers refuse the unknown field.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     external: bool,
-    /// The automation that sent the message on its session's behalf. Older
+    /// The hook that sent the message on its session's behalf. Older
     /// peers refuse the unknown field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    automation: Option<String>,
+    hook: Option<String>,
     /// The machine the hub attests it sent from; none for a sender on this
     /// machine that reached it without the hub.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1540,7 +1540,7 @@ impl Sender {
             mode: self.mode.as_str().into(),
             permission: permission_name(&self.permission_mode).into(),
             external: self.external,
-            automation: self.automation.clone(),
+            hook: self.hook.clone(),
             node: self.node.as_ref().map(|node| node.id.clone()),
             token: self.ingress_token.clone(),
             node_label: self.node.as_ref().map(|node| node.label.clone()),
@@ -1557,7 +1557,7 @@ impl Sender {
             mode: WireMode::parse(&sender.mode)?,
             permission_mode: parse_permission(&sender.permission)?,
             external: sender.external,
-            automation: sender.automation.clone(),
+            hook: sender.hook.clone(),
             // A message recorded before labels were kept still names its
             // machine, so it never reads as one from this machine.
             node: sender.node.clone().map(|id| SenderNode {
@@ -1694,7 +1694,7 @@ impl Delivery {
                 || (self.reply_to.is_none()
                     && self.reply_sender.is_none()
                     && self.sender.handle.is_none()
-                    && self.sender.automation.is_none()))
+                    && self.sender.hook.is_none()))
             && (self.sender.external
                 || (self.sender.ingress_token.is_none() && !self.sender.external_hold))
             && self
@@ -1702,7 +1702,7 @@ impl Delivery {
                 .ingress_token
                 .as_deref()
                 .is_none_or(|token| token.len() <= MAX_LABEL_BYTES)
-            && self.sender.automation.as_deref().is_none_or(is_valid_name)
+            && self.sender.hook.as_deref().is_none_or(is_valid_name)
             && self.cause.as_ref().is_none_or(|cause| {
                 Route::parse(&cause.sender_route).is_ok()
                     && cause.message_id.len() <= MAX_CORRELATION_BYTES
@@ -3181,7 +3181,7 @@ impl PeerSession {
             text,
             reply_to,
             reply_sender,
-            origin.automation(),
+            origin.hook(),
         ))
         .map_err(SendFailure::invalid)?;
         let (delivery, epoch) = {
@@ -3334,8 +3334,8 @@ impl PeerSession {
         if let Some(parent) = &parent {
             Route::parse(&parent.sender_route).map_err(SendFailure::invalid)?;
         }
-        let fingerprint = digest(&(&audience, text, origin.automation(), &parent))
-            .map_err(SendFailure::invalid)?;
+        let fingerprint =
+            digest(&(&audience, text, origin.hook(), &parent)).map_err(SendFailure::invalid)?;
         let prepared = self.prepare_publication(
             origin,
             (audience, parent),
@@ -3358,7 +3358,7 @@ impl PeerSession {
         if let Some(pushed) = pushed {
             push_roster(&Arc::downgrade(&self.0.host), link.as_ref(), &pushed).await;
         }
-        self.still_sendable(epoch, delivery.sender.automation.is_some())
+        self.still_sendable(epoch, delivery.sender.hook.is_some())
             .map_err(SendFailure::unavailable)?;
         let message_id = delivery.message_id.clone();
         let key = request.key();
@@ -3753,7 +3753,7 @@ impl PeerSession {
         if let Some(pushed) = pushed {
             push_roster(&Arc::downgrade(&self.0.host), link.as_ref(), &pushed).await;
         }
-        if let Err(reason) = self.still_sendable(epoch, delivery.sender.automation.is_some()) {
+        if let Err(reason) = self.still_sendable(epoch, delivery.sender.hook.is_some()) {
             return refused(STATUS_UNAVAILABLE, &reason);
         }
         let keyed = key.is_some();
@@ -3766,11 +3766,11 @@ impl PeerSession {
 
     /// Whether a send issued at `epoch` may still go: the last moment a
     /// sender can withdraw it.
-    fn still_sendable(&self, epoch: u64, automation: bool) -> Result<(), String> {
+    fn still_sendable(&self, epoch: u64, hook: bool) -> Result<(), String> {
         let state = lock(&self.0.state);
         state.ensure_open()?;
         if state.epoch != epoch
-            || (state.descriptor.blocked && !automation)
+            || (state.descriptor.blocked && !hook)
             || state.descriptor.mode.is_read_only()
         {
             return Err(SEND_INVALIDATED.into());
@@ -4207,12 +4207,12 @@ impl PeerSession {
         self.0.host.changed.notify(usize::MAX);
     }
 
-    /// Takes the message `key` names out of the inbox once `automation`,
+    /// Takes the message `key` names out of the inbox once `hook`,
     /// which consumed it, keeps it. The history records it as consumed, and
     /// catch-up never offers it again. False when the message is no longer
     /// consumed, because a replaced observer queued it again or the session
     /// closed.
-    pub fn settle_consumed(&self, key: &MessageKey, automation: &str) -> bool {
+    pub fn settle_consumed(&self, key: &MessageKey, hook: &str) -> bool {
         let mut state = lock(&self.0.state);
         let consumed = state
             .inbox
@@ -4226,7 +4226,7 @@ impl PeerSession {
         };
         state.bytes -= item.bytes;
         self.0.host.bytes.fetch_sub(item.bytes, Ordering::AcqRel);
-        state.report(&item.delivery, STATUS_CONSUMED, Some(automation));
+        state.report(&item.delivery, STATUS_CONSUMED, Some(hook));
         state.report_seen(&item);
         if let Some(settlement) = item.settlement {
             self.0
@@ -4574,14 +4574,14 @@ impl SessionState {
         Ok(name)
     }
 
-    /// An automation sends while its session is blocked or its wakes are
-    /// suppressed, since errors never pause automations.
+    /// A hook sends while its session is blocked or its wakes are
+    /// suppressed, since errors never pause hooks.
     fn ensure_can_send(&self, origin: &SendOrigin) -> Result<(), SendFailure> {
         self.ensure_open().map_err(SendFailure::unavailable)?;
         if self.descriptor.mode.is_read_only() {
             return Err(SendFailure::new(SendFailureKind::ReadOnly, SEND_BLOCKED));
         }
-        if origin.automation().is_none() && (self.wakes_suppressed || self.descriptor.blocked) {
+        if origin.hook().is_none() && (self.wakes_suppressed || self.descriptor.blocked) {
             return Err(SendFailure::new(SendFailureKind::Refused, SEND_BLOCKED));
         }
         Ok(())
@@ -4596,7 +4596,7 @@ impl SessionState {
             mode: WireMode::from(&self.descriptor.mode),
             permission_mode: self.descriptor.permission_mode.clone(),
             external: false,
-            automation: origin.automation().map(str::to_owned),
+            hook: origin.hook().map(str::to_owned),
             node: None,
             ingress_token: None,
             external_hold: false,
@@ -4917,7 +4917,7 @@ impl SessionInner {
     }
 
     /// Queues `delivery`, held when policy says so, and shows it to the
-    /// observer unless an automation `released` it. `None` when it would
+    /// observer unless a hook `released` it. `None` when it would
     /// exceed the session or process byte limit.
     fn enqueue(
         &self,
@@ -4991,14 +4991,14 @@ impl SessionInner {
     }
 
     /// Drops the progress reports `delivery` replaces that no turn or
-    /// automation took yet, settling each with the hub.
+    /// hook took yet, settling each with the hub.
     fn supersede(&self, state: &mut SessionState, delivery: &Delivery) {
         if let Some(newer) = &delivery.commission {
             self.drop_unread(state, |older| older.superseded_by(newer), SUPERSEDED);
         }
     }
 
-    /// Drops the guidance on commission `id` that no turn or automation took
+    /// Drops the guidance on commission `id` that no turn or hook took
     /// yet, once this session no longer works on it, settling each with the
     /// hub, which told the requester it went unread.
     fn drop_guidance(&self, state: &mut SessionState, id: CommissionId) {
@@ -5009,7 +5009,7 @@ impl SessionInner {
         );
     }
 
-    /// Drops the commission mail `dropped` picks that no turn or automation
+    /// Drops the commission mail `dropped` picks that no turn or hook
     /// took yet, settling each with the hub and reporting it dropped.
     fn drop_unread(
         &self,
@@ -5672,11 +5672,11 @@ mod tests {
     use std::thread;
     use std::time::Instant;
 
-    use caudra_automation::meta::INVALID_NAME;
     use caudra_config::{
         DEFAULT_INBOUND_PER_MINUTE, DEFAULT_SENDER_PER_MINUTE, Feature, FeatureFlags,
         InboundPolicy, MessagingConfig,
     };
+    use caudra_hooks::meta::INVALID_NAME;
     use caudra_providers::{Message, PeerAudience, PeerMessageOrigin, expand_message};
     use caudra_storage::agents::DEFAULT_MAX_HOPS;
     use caudra_storage::id::{CommissionId, SessionId};
@@ -5769,9 +5769,9 @@ mod tests {
     /// Delivers more than the removed sixteen-message budget while staying
     /// under the default recipient rate.
     const UNBUDGETED_ROUNDS: usize = 8;
-    const AUTOMATION: &str = "nightly-digest";
-    const OTHER_AUTOMATION: &str = "release-notes";
-    const MALFORMED_AUTOMATION: &str = "Nightly Digest";
+    const HOOK: &str = "nightly-digest";
+    const OTHER_HOOK: &str = "release-notes";
+    const MALFORMED_HOOK: &str = "Nightly Digest";
     const MALFORMED_ROUTE: &str = "not-a-route";
     const SCRIPT_LABEL: &str = "nightly-ci";
     const SINGLE_RATE: usize = 1;
@@ -5855,7 +5855,7 @@ mod tests {
                 mode: WireMode::Build,
                 permission_mode: PermissionMode::Ask,
                 external: false,
-                automation: None,
+                hook: None,
                 node: None,
                 ingress_token: None,
                 external_hold: false,
@@ -9677,9 +9677,9 @@ mod tests {
     }
 
     impl Recorder {
-        pub(super) fn taking(automation: &str) -> Self {
+        pub(super) fn taking(hook: &str) -> Self {
             Self {
-                taker: Some(automation.into()),
+                taker: Some(hook.into()),
                 ..Self::default()
             }
         }
@@ -9805,7 +9805,7 @@ mod tests {
                 .await
                 .unwrap();
             let late = subscriber(&host, directory.path(), &[TOPIC_PATTERN], false);
-            let recorder = observe(&late, Recorder::taking(AUTOMATION));
+            let recorder = observe(&late, Recorder::taking(HOOK));
             late.catch_up().await.unwrap();
             let caught_up = recorder.seen().remove(0);
             assert!(caught_up.catch_up && !caught_up.held);
@@ -9823,7 +9823,7 @@ mod tests {
                 .unwrap();
             assert_eq!(receipt.status, STATUS_QUEUED);
             assert!(!late.has_pending());
-            late.settle_consumed(&caught_up.key, AUTOMATION);
+            late.settle_consumed(&caught_up.key, HOOK);
             late.catch_up().await.unwrap();
             assert_eq!(recorder.seen().len(), 1);
             assert!(late.claim().is_none());
@@ -9851,14 +9851,14 @@ mod tests {
             (MessageKey::of(&queued), false),
             (MessageKey::of(&held), true),
         ];
-        let taker = observe(&session, Recorder::taking(AUTOMATION));
+        let taker = observe(&session, Recorder::taking(HOOK));
         assert_eq!(taker.keys(), waiting);
         assert!(!session.has_pending());
         session.set_observer(None);
         assert!(session.has_pending());
-        assert!(!session.settle_consumed(&waiting[0].0, AUTOMATION));
+        assert!(!session.settle_consumed(&waiting[0].0, HOOK));
         assert!(session.has_pending());
-        let replacement = observe(&session, Recorder::taking(OTHER_AUTOMATION));
+        let replacement = observe(&session, Recorder::taking(OTHER_HOOK));
         assert_eq!(replacement.keys(), waiting);
         assert!(!session.has_pending());
         let watcher = observe(&session, Recorder::default());
@@ -9867,13 +9867,13 @@ mod tests {
         assert_eq!(taker.keys(), waiting);
     }
 
-    #[test_case(|session: &PeerSession, key: &MessageKey| assert!(session.settle_consumed(key, AUTOMATION)); "settled")]
+    #[test_case(|session: &PeerSession, key: &MessageKey| assert!(session.settle_consumed(key, HOOK)); "settled")]
     #[test_case(|session: &PeerSession, _: &MessageKey| session.close(); "closed")]
     fn consumed_messages_wake_nothing_and_count_until_they_leave(
         leave: fn(&PeerSession, &MessageKey),
     ) {
         let (_directory, host, session) = fixture(InboundPolicy::Accept);
-        observe(&session, Recorder::taking(AUTOMATION));
+        observe(&session, Recorder::taking(HOOK));
         let delivery = delivery(&session);
         let receipt = session
             .0
@@ -9890,10 +9890,10 @@ mod tests {
     }
 
     #[test]
-    fn settling_records_the_automation_that_consumed_the_message() {
+    fn settling_records_the_hook_that_consumed_the_message() {
         smol::block_on(async {
             let (_directory, _host, sender, receiver) = conversation(InboundPolicy::Accept);
-            let recorder = observe(&receiver, Recorder::taking(AUTOMATION));
+            let recorder = observe(&receiver, Recorder::taking(HOOK));
             sender
                 .send(
                     &receiver.0.route.target(),
@@ -9903,10 +9903,10 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            receiver.settle_consumed(&recorder.seen()[0].key, AUTOMATION);
+            receiver.settle_consumed(&recorder.seen()[0].key, HOOK);
             assert_eq!(
                 recorded(&receiver, &sender).await,
-                (STATUS_CONSUMED.to_owned(), Some(AUTOMATION.to_owned()))
+                (STATUS_CONSUMED.to_owned(), Some(HOOK.to_owned()))
             );
         });
     }
@@ -9917,7 +9917,7 @@ mod tests {
         smol::block_on(async {
             let (directory, _host, sender, mut receiver) = conversation(InboundPolicy::Accept);
             let restarted = host(directory.path());
-            let mut recorder = observe(&receiver, Recorder::taking(AUTOMATION));
+            let mut recorder = observe(&receiver, Recorder::taking(HOOK));
             sender
                 .send(
                     &receiver.0.route.target(),
@@ -9930,13 +9930,13 @@ mod tests {
             let consumed = recorder.seen().remove(0);
             let mut stored = consumed.delivery;
             if restart {
-                receiver.settle_consumed(&consumed.key, AUTOMATION);
+                receiver.settle_consumed(&consumed.key, HOOK);
                 assert_eq!(recorded(&receiver, &sender).await.0, STATUS_CONSUMED);
                 let saved = serde_json::to_string(&stored).unwrap();
                 let descriptor = receiver.descriptor();
                 receiver.close();
                 receiver = restarted.register(descriptor).unwrap();
-                recorder = observe(&receiver, Recorder::taking(AUTOMATION));
+                recorder = observe(&receiver, Recorder::taking(HOOK));
                 stored = serde_json::from_str::<StoredDelivery>(&saved).unwrap();
             }
             receiver.release_consumed(&stored).await.unwrap();
@@ -9955,7 +9955,7 @@ mod tests {
     fn released_messages_are_never_offered_again() {
         smol::block_on(async {
             let (_directory, _host, session) = fixture(InboundPolicy::Accept);
-            let first = observe(&session, Recorder::taking(AUTOMATION));
+            let first = observe(&session, Recorder::taking(HOOK));
             session
                 .0
                 .receive(delivery(&session), None, None, Instant::now(), wall_ms())
@@ -9964,13 +9964,13 @@ mod tests {
                 .release_consumed(&first.seen()[0].delivery)
                 .await
                 .unwrap();
-            let second = observe(&session, Recorder::taking(OTHER_AUTOMATION));
+            let second = observe(&session, Recorder::taking(OTHER_HOOK));
             session
                 .0
                 .receive(delivery(&session), None, None, Instant::now(), wall_ms())
                 .unwrap();
             let taken = second.seen().remove(0);
-            session.settle_consumed(&taken.key, OTHER_AUTOMATION);
+            session.settle_consumed(&taken.key, OTHER_HOOK);
             session.release_consumed(&taken.delivery).await.unwrap();
             assert_eq!(session.claim().unwrap().messages().len(), 2);
             assert_eq!((first.seen().len(), second.seen().len()), (1, 1));
@@ -9980,7 +9980,7 @@ mod tests {
     #[test]
     fn messages_given_back_reach_the_model_once_and_are_never_offered_again() {
         let (_directory, host, session) = fixture(InboundPolicy::Accept);
-        let taker = observe(&session, Recorder::taking(AUTOMATION));
+        let taker = observe(&session, Recorder::taking(HOOK));
         let received = delivery(&session);
         session
             .0
@@ -9993,7 +9993,7 @@ mod tests {
         assert!(session.return_consumed(&key));
         assert!(smol::block_on(poll_once(notified)).is_some());
         assert!(!session.return_consumed(&key));
-        let watcher = observe(&session, Recorder::taking(OTHER_AUTOMATION));
+        let watcher = observe(&session, Recorder::taking(OTHER_HOOK));
         let claim = session.claim().unwrap();
         assert_eq!(claim.messages().len(), 1);
         claim.commit();
@@ -10006,7 +10006,7 @@ mod tests {
     fn released_messages_are_admitted_under_the_current_policy() {
         smol::block_on(async {
             let (_directory, _host, sender, receiver) = conversation(InboundPolicy::Accept);
-            let recorder = observe(&receiver, Recorder::taking(AUTOMATION));
+            let recorder = observe(&receiver, Recorder::taking(HOOK));
             sender
                 .send(
                     &receiver.0.route.target(),
@@ -10017,7 +10017,7 @@ mod tests {
                 .await
                 .unwrap();
             let consumed = recorder.seen().remove(0);
-            receiver.settle_consumed(&consumed.key, AUTOMATION);
+            receiver.settle_consumed(&consumed.key, HOOK);
             receiver.set_inbound(InboundPolicy::Hold).unwrap();
             receiver.release_consumed(&consumed.delivery).await.unwrap();
             assert!(!receiver.has_pending());
@@ -10034,7 +10034,7 @@ mod tests {
     fn releases_the_inbox_has_no_room_for_are_dropped() {
         smol::block_on(async {
             let (_directory, host, sender, receiver) = conversation(InboundPolicy::Accept);
-            let recorder = observe(&receiver, Recorder::taking(AUTOMATION));
+            let recorder = observe(&receiver, Recorder::taking(HOOK));
             sender
                 .send(
                     &receiver.0.route.target(),
@@ -10045,7 +10045,7 @@ mod tests {
                 .await
                 .unwrap();
             let consumed = recorder.seen().remove(0);
-            receiver.settle_consumed(&consumed.key, AUTOMATION);
+            receiver.settle_consumed(&consumed.key, HOOK);
             host.0.bytes.store(MAX_PROCESS_BYTES, Ordering::Release);
             receiver.release_consumed(&consumed.delivery).await.unwrap();
             host.0.bytes.store(0, Ordering::Release);
@@ -10058,10 +10058,10 @@ mod tests {
     }
 
     #[test]
-    fn marked_messages_name_their_automation_to_the_model_and_the_history() {
+    fn marked_messages_name_their_hook_to_the_model_and_the_history() {
         smol::block_on(async {
             let (_directory, _host, sender, receiver) = conversation(InboundPolicy::Auto);
-            let origin = SendOrigin::Automation(AUTOMATION.into());
+            let origin = SendOrigin::Hook(HOOK.into());
             let target = word_target(&sender, &receiver.0.route);
             sender
                 .send_from(
@@ -10076,9 +10076,9 @@ mod tests {
             let claim = receiver.claim().unwrap();
             let message = &claim.messages()[0];
             let event = message.peer_event.as_ref().unwrap();
-            assert_eq!(event.automation.as_deref(), Some(AUTOMATION));
+            assert_eq!(event.automation.as_deref(), Some(HOOK));
             let framed = message.first_text_content().unwrap();
-            assert!(framed.contains(AUTOMATION), "{framed}");
+            assert!(framed.contains(HOOK), "{framed}");
             let channel = HistoryChannel::Direct {
                 session: receiver.session_id().to_string(),
                 peer: sender.session_id().to_string(),
@@ -10090,18 +10090,15 @@ mod tests {
                 .query(move |log| log.history(&channel, None, 1))
                 .await
                 .unwrap();
-            assert_eq!(
-                stored[0].message.sender.automation.as_deref(),
-                Some(AUTOMATION)
-            );
+            assert_eq!(stored[0].message.sender.hook.as_deref(), Some(HOOK));
         });
     }
 
     #[test]
-    fn automations_answer_the_messages_they_consume() {
+    fn hooks_answer_the_messages_they_consume() {
         smol::block_on(async {
             let (_directory, _host, sender, receiver) = conversation(InboundPolicy::Auto);
-            let recorder = observe(&receiver, Recorder::taking(AUTOMATION));
+            let recorder = observe(&receiver, Recorder::taking(HOOK));
             let sent = sender
                 .send(
                     &receiver.0.route.target(),
@@ -10115,7 +10112,7 @@ mod tests {
             let ObservedSender::Session { handle } = &consumed.sender else {
                 panic!("expected a session sender, got {:?}", consumed.sender);
             };
-            let origin = SendOrigin::Automation(AUTOMATION.into());
+            let origin = SendOrigin::Hook(HOOK.into());
             let reply = receiver
                 .send_from(
                     &origin,
@@ -10130,7 +10127,7 @@ mod tests {
             let claim = sender.claim().unwrap();
             let replied = claim.messages()[0].peer_event.clone().unwrap();
             assert_eq!(replied.reply_to.as_deref(), Some(sent.message_id.as_str()));
-            assert_eq!(replied.automation.as_deref(), Some(AUTOMATION));
+            assert_eq!(replied.automation.as_deref(), Some(HOOK));
         });
     }
 
@@ -10146,7 +10143,7 @@ mod tests {
     ) {
         let (_directory, _host, session) = fixture(inbound);
         let mut delivery = delivery(&session);
-        delivery.sender.automation = Some(AUTOMATION.into());
+        delivery.sender.hook = Some(HOOK.into());
         if !same_cwd {
             delivery.sender.canonical_cwd = None;
         }
@@ -10160,19 +10157,19 @@ mod tests {
         );
     }
 
-    #[test_case(false, Some(AUTOMATION), true; "marked_session")]
-    #[test_case(true, Some(AUTOMATION), false; "marked_script")]
-    #[test_case(false, Some(MALFORMED_AUTOMATION), false; "malformed_marker")]
+    #[test_case(false, Some(HOOK), true; "marked_session")]
+    #[test_case(true, Some(HOOK), false; "marked_script")]
+    #[test_case(false, Some(MALFORMED_HOOK), false; "malformed_marker")]
     #[test_case(true, None, true; "script")]
-    fn only_sessions_carry_a_well_formed_automation_marker(
+    fn only_sessions_carry_a_well_formed_hook_marker(
         external: bool,
-        automation: Option<&str>,
+        hook: Option<&str>,
         valid: bool,
     ) {
         let (_directory, _host, session) = fixture(InboundPolicy::Accept);
         let mut delivery = delivery(&session);
         delivery.sender.external = external;
-        delivery.sender.automation = automation.map(str::to_owned);
+        delivery.sender.hook = hook.map(str::to_owned);
         assert_eq!(delivery.has_valid_metadata(), valid);
     }
 
@@ -10202,10 +10199,10 @@ mod tests {
     }
 
     #[test_case(block, SendOrigin::Session, Err(SendFailureKind::Refused); "blocked_session")]
-    #[test_case(block, SendOrigin::Automation(AUTOMATION.into()), Ok(STATUS_QUEUED); "blocked_automation")]
+    #[test_case(block, SendOrigin::Hook(HOOK.into()), Ok(STATUS_QUEUED); "blocked_hook")]
     #[test_case(PeerSession::suppress_wakes, SendOrigin::Session, Err(SendFailureKind::Refused); "suppressed_session")]
-    #[test_case(PeerSession::suppress_wakes, SendOrigin::Automation(AUTOMATION.into()), Ok(STATUS_QUEUED); "suppressed_automation")]
-    fn only_automations_send_while_their_session_is_stopped(
+    #[test_case(PeerSession::suppress_wakes, SendOrigin::Hook(HOOK.into()), Ok(STATUS_QUEUED); "suppressed_hook")]
+    fn only_hooks_send_while_their_session_is_stopped(
         stop: fn(&PeerSession),
         origin: SendOrigin,
         expected: Result<&str, SendFailureKind>,
@@ -10250,11 +10247,11 @@ mod tests {
     }
 
     #[test]
-    fn automation_retries_return_the_first_receipt_and_keep_their_origin() {
+    fn hook_retries_return_the_first_receipt_and_keep_their_origin() {
         smol::block_on(async {
             let (_directory, _host, sender, receiver) = conversation(InboundPolicy::Accept);
             let target = word_target(&sender, &receiver.0.route);
-            let origin = SendOrigin::Automation(AUTOMATION.into());
+            let origin = SendOrigin::Hook(HOOK.into());
             let first = sender
                 .send_from(
                     &origin,
@@ -10276,10 +10273,7 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(retried, first);
-            for origin in [
-                SendOrigin::Session,
-                SendOrigin::Automation(OTHER_AUTOMATION.into()),
-            ] {
+            for origin in [SendOrigin::Session, SendOrigin::Hook(OTHER_HOOK.into())] {
                 let reused = sender
                     .send_from(
                         &origin,
@@ -10488,17 +10482,17 @@ mod tests {
     }
 
     #[test]
-    fn one_key_from_two_automations_of_a_session_sends_twice() {
+    fn one_key_from_two_hooks_of_a_session_sends_twice() {
         smol::block_on(async {
             let (_directory, _host, sender, receiver) = conversation(InboundPolicy::Accept);
             let target = word_target(&sender, &receiver.0.route);
             let mut message_ids = Vec::new();
-            for automation in [AUTOMATION, OTHER_AUTOMATION] {
+            for hook in [HOOK, OTHER_HOOK] {
                 let receipt = sender
                     .send_from(
-                        &SendOrigin::Automation(automation.into()),
+                        &SendOrigin::Hook(hook.into()),
                         &target,
-                        &format!("{TEXT} {automation}"),
+                        &format!("{TEXT} {hook}"),
                         None,
                         keyed(),
                     )
@@ -10512,7 +10506,7 @@ mod tests {
         });
     }
 
-    /// What stops an automation's message.
+    /// What stops a hook's message.
     enum Cause {
         RecipientRefuses,
         RecipientRate,
@@ -10587,13 +10581,13 @@ mod tests {
             Cause::Unrecorded => register(&unrecorded, InboundPolicy::Auto),
             _ => register(&host, InboundPolicy::Auto),
         };
-        let automation = SendOrigin::Automation(AUTOMATION.into());
+        let hook = SendOrigin::Hook(HOOK.into());
         let target = word_target(&sender, &receiver.0.route);
         let (origin, target, text, reply_to) = match cause {
             Cause::PublishRate => {
                 sender
                     .publish_from(
-                        &automation,
+                        &hook,
                         topic_audience(),
                         OTHER_TEXT,
                         None,
@@ -10603,7 +10597,7 @@ mod tests {
                     .unwrap();
                 return sender
                     .publish_from(
-                        &automation,
+                        &hook,
                         topic_audience(),
                         TEXT,
                         None,
@@ -10618,7 +10612,7 @@ mod tests {
                 };
                 return sender
                     .publish_from(
-                        &automation,
+                        &hook,
                         wildcard,
                         TEXT,
                         None,
@@ -10630,7 +10624,7 @@ mod tests {
             Cause::RecipientRate => {
                 sender
                     .send_from(
-                        &automation,
+                        &hook,
                         &target,
                         OTHER_TEXT,
                         None,
@@ -10638,11 +10632,11 @@ mod tests {
                     )
                     .await
                     .unwrap();
-                (automation, target, TEXT, None)
+                (hook, target, TEXT, None)
             }
             Cause::SenderClosed => {
                 sender.close();
-                (automation, target, TEXT, None)
+                (hook, target, TEXT, None)
             }
             Cause::SenderReadOnly => {
                 let read_only = PeerDescriptor {
@@ -10650,7 +10644,7 @@ mod tests {
                     ..sender.descriptor()
                 };
                 sender.update(read_only).unwrap();
-                (automation, target, TEXT, None)
+                (hook, target, TEXT, None)
             }
             Cause::RecipientGone => {
                 let gone = Route {
@@ -10658,30 +10652,20 @@ mod tests {
                     session: SessionId::generate(),
                     generation: token().unwrap(),
                 };
-                (automation, word_target(&sender, &gone), TEXT, None)
+                (hook, word_target(&sender, &gone), TEXT, None)
             }
-            Cause::UnknownName => (
-                automation,
-                format!("{HANDLE_PREFIX}{MISSING_HANDLE}"),
-                TEXT,
-                None,
-            ),
-            Cause::UnknownWords => (automation, PEER_NAME.to_owned(), TEXT, None),
-            Cause::EmptyText => (automation, target, "", None),
-            Cause::MalformedMarker => (
-                SendOrigin::Automation(MALFORMED_AUTOMATION.into()),
-                target,
-                TEXT,
-                None,
-            ),
+            Cause::UnknownName => (hook, format!("{HANDLE_PREFIX}{MISSING_HANDLE}"), TEXT, None),
+            Cause::UnknownWords => (hook, PEER_NAME.to_owned(), TEXT, None),
+            Cause::EmptyText => (hook, target, "", None),
+            Cause::MalformedMarker => (SendOrigin::Hook(MALFORMED_HOOK.into()), target, TEXT, None),
             Cause::MalformedReply => {
                 let reply_to = MessageKey {
                     sender_route: MALFORMED_ROUTE.into(),
                     message_id: MESSAGE_NAME.into(),
                 };
-                (automation, target, TEXT, Some(reply_to))
+                (hook, target, TEXT, Some(reply_to))
             }
-            Cause::RecipientRefuses | Cause::Unrecorded => (automation, target, TEXT, None),
+            Cause::RecipientRefuses | Cause::Unrecorded => (hook, target, TEXT, None),
         };
         sender
             .send_from(
@@ -10708,7 +10692,7 @@ mod tests {
     #[test_case(Cause::WildcardTopic, SendFailureKind::Invalid, Some(INVALID_TOPIC); "wildcard_topic")]
     #[test_case(Cause::MalformedMarker, SendFailureKind::Invalid, Some(INVALID_NAME); "malformed_marker")]
     #[test_case(Cause::MalformedReply, SendFailureKind::Invalid, Some(INVALID_TARGET); "malformed_reply")]
-    fn automation_sends_fail_with_the_kind_of_their_cause(
+    fn hook_sends_fail_with_the_kind_of_their_cause(
         cause: Cause,
         kind: SendFailureKind,
         reason: Option<&str>,
@@ -10850,13 +10834,13 @@ mod tests {
     #[test_case(HubAnswer::Status(STATUS_REFUSED), Err(SendFailureKind::Refused); "refused")]
     #[test_case(HubAnswer::Status(STATUS_RATE_LIMITED), Err(SendFailureKind::RateLimited); "rate_limited")]
     #[test_case(HubAnswer::Status(STATUS_UNAVAILABLE), Err(SendFailureKind::Unavailable); "unavailable")]
-    fn automation_sends_report_what_the_hub_answered(
+    fn hook_sends_report_what_the_hub_answered(
         answer: HubAnswer,
         expected: Result<&str, SendFailureKind>,
     ) {
         let (_directory, _hub, session, target) = scripted([answer]);
         let sent = smol::block_on(session.send_from(
-            &SendOrigin::Automation(AUTOMATION.into()),
+            &SendOrigin::Hook(HOOK.into()),
             &target,
             TEXT,
             None,

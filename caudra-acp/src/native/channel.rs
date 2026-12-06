@@ -15,7 +15,7 @@ use caudra_agent::autopilot::AutopilotHandle;
 use caudra_agent::background::BackgroundTasks;
 use caudra_agent::headless::SessionShares;
 use caudra_agent::native::{
-    AutomationFeed, BoundarySections, GoalReads, GoalWatch, HostReads, LinkBuffers, McpFeed,
+    BoundarySections, GoalReads, GoalWatch, HookFeed, HostReads, LinkBuffers, McpFeed,
     NATIVE_CHANNEL_FRAME_BYTES, NATIVE_FRAME_BYTES, NativeEncoder, PeerFeed, SentBuffers,
     TabReports, TabSections, TaskWatch, WireBufferUpdate, WireHostSections, WireQueueFrame,
     WireTabReportFrame, WireTabSections, WireTranscriptRef, WireValueRef, frame_chunks, read_frame,
@@ -87,7 +87,7 @@ pub enum WireChannelFrame {
     Tasks(Box<RawValue>),
     /// The events the session's automation runtime announced, and its mirror after them, each
     /// time either changed since the link last sent them, as a
-    /// [`WireAutomations`](caudra_agent::native::WireAutomations) frame.
+    /// [`WireHooks`](caudra_agent::native::WireHooks) frame.
     Automations(Box<RawValue>),
     /// What waits in the session's queue and for each of its running tasks, after the
     /// snapshot and each time a revision moved since the link last sent it, and again after
@@ -257,7 +257,7 @@ impl NativeLink {
             task_guidance,
             ..
         } = reads;
-        let mut automations = AutomationFeed::subscribe(&runtimes);
+        let mut automations = HookFeed::subscribe(&runtimes);
         let mut servers = McpFeed::new(mcp);
         let peer_slot = shares.peer.clone();
         let mut peer = PeerFeed::new(peer_slot.clone());
@@ -509,7 +509,7 @@ fn admitted(policy: Option<&PolicySource>, permissions: &PermissionManager) -> R
 /// The automations frame, when the runtime announced an event or published another mirror since
 /// the link last sent one.
 fn automation_frame(
-    automations: &mut AutomationFeed,
+    automations: &mut HookFeed,
     encoder: &NativeEncoder,
 ) -> io::Result<Option<WireChannelFrame>> {
     automations

@@ -472,7 +472,7 @@ mod tests {
     const ASK: &str = "use nextest, never cargo test";
     const ANSWER: &str = "Running cargo test now";
     const OTHER_ANSWER: &str = "The release notes are updated";
-    const AUTOMATION: &str = "automation says hello";
+    const HOOK: &str = "hook says hello";
     const SECRET: &str = "export OPENAI_API_KEY=sk-live-0123456789abcdefghijklmnop";
     const SECRET_VALUE: &str = "sk-live-0123456789abcdefghijklmnop";
     const SUMMARY: &str = "Compacted: the parser now streams its input";
@@ -746,11 +746,11 @@ mod tests {
 
     #[test]
     fn messages_no_person_typed_are_left_out() {
-        let mut automation = item(HistoryKind::User, 1, AUTOMATION);
-        automation.authored = false;
-        let digest = Digest::build(&[automation.clone()], UNTIL_MS);
+        let mut hook = item(HistoryKind::User, 1, HOOK);
+        hook.authored = false;
+        let digest = Digest::build(&[hook.clone()], UNTIL_MS);
         assert_eq!(digest.items, 0);
-        assert_eq!(authored_messages(&[automation]), 0);
+        assert_eq!(authored_messages(&[hook]), 0);
     }
 
     #[test]

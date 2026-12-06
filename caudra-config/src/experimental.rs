@@ -7,7 +7,7 @@ use thiserror::Error;
 const FEATURE_KEYS: [&str; 8] = [
     "lua_plugins",
     "agent_messaging",
-    "automations",
+    "hooks",
     "serve",
     "connect",
     "push",
@@ -21,7 +21,7 @@ const FEATURE_KEYS: [&str; 8] = [
 pub enum Feature {
     LuaPlugins,
     AgentMessaging,
-    Automations,
+    Hooks,
     Serve,
     Connect,
     Push,
@@ -33,7 +33,7 @@ impl Feature {
     pub const ALL: [Self; 8] = [
         Self::LuaPlugins,
         Self::AgentMessaging,
-        Self::Automations,
+        Self::Hooks,
         Self::Serve,
         Self::Connect,
         Self::Push,
@@ -54,7 +54,7 @@ impl Feature {
         match self {
             Self::LuaPlugins => "Lua plugins and init.lua",
             Self::AgentMessaging => "agent messages",
-            Self::Automations => "automations",
+            Self::Hooks => "hooks",
             Self::Serve => "`caudra serve` and its web UI",
             Self::Connect => "`caudra connect` and its relay tunnel",
             Self::Push => "push notifications from `caudra serve` to the mobile apps",
@@ -181,7 +181,7 @@ mod tests {
     }
 
     #[test_case(Feature::AgentMessaging, "experimental.agent_messaging"; "agent_messaging")]
-    #[test_case(Feature::Automations, "experimental.automations"; "automations")]
+    #[test_case(Feature::Hooks, "experimental.hooks"; "hooks")]
     #[test_case(Feature::Serve, "experimental.serve"; "serve")]
     #[test_case(Feature::Connect, "experimental.connect"; "connect")]
     #[test_case(Feature::Push, "experimental.push"; "push")]

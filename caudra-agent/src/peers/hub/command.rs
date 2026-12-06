@@ -493,7 +493,7 @@ fn external_delivery(
             mode: WireMode::Build,
             permission_mode: PermissionMode::Ask,
             external: true,
-            automation: None,
+            hook: None,
             node: Some(sender.node.clone()),
             ingress_token: sender.token.map(|token| token.to_string()),
             external_hold: sender.hold,

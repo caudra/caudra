@@ -5,7 +5,7 @@
 
 use std::sync::{Arc, Weak};
 
-use caudra_automation::event::CommissionOutcome;
+use caudra_hooks::event::CommissionOutcome;
 use caudra_providers::PeerCommission;
 use caudra_storage::commission_spans::SpanKind;
 use caudra_storage::id::{AgentId, CommissionId};

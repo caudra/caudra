@@ -9,10 +9,10 @@ use std::time::Instant;
 
 use arc_swap::{ArcSwap, ArcSwapOption};
 use async_lock::Mutex;
-use caudra_automation::event::StartedBy;
-use caudra_automation::request::{OutboxClaim, SessionSignal};
-use caudra_automation::snapshot::SettleBlocker;
 use caudra_config::{Feature, ModelPolicy, SnapshotsConfig};
+use caudra_hooks::event::StartedBy;
+use caudra_hooks::request::{OutboxClaim, SessionSignal};
+use caudra_hooks::snapshot::SettleBlocker;
 use caudra_providers::model::Model;
 use caudra_providers::provider::{self, Provider};
 use caudra_providers::{CacheKey, Message, RequestOptions, Timeouts, TokenUsage};
@@ -27,13 +27,12 @@ use tracing::{error, info, warn};
 use super::handle::InteractiveHandle;
 use super::next_input::{NextInput, QueuedPrompts, QueuedRun, next_claim};
 use super::{
-    Adoption, AdoptionPolicy, AutomationLaunch, AutopilotCheck, AutopilotParams,
-    BackgroundDelivery, Broadcast, CloseAnswers, ForwarderFlush, GoalDeferral,
-    InteractiveModeRoute, InteractiveRun, InteractiveStartError, LOCAL_CD_BUSY,
-    LOCAL_CD_REVERT_PENDING, Live, LiveMeta, LiveModel, McpStart, OwedRuntimes, PERSIST_FAILED,
-    PendingAutomations, PlanHandoff, PreparedInteractive, RECOVERED_WAKES, RESTORE_FAILED,
-    RestartSelection, RevertAction, RewindError, RunEndHold, RunStarts,
-    SESSION_DATABASE_UNAVAILABLE, SavedRun, Saving, SdkAutomations, Selected, SelectionNews,
+    Adoption, AdoptionPolicy, AutopilotCheck, AutopilotParams, BackgroundDelivery, Broadcast,
+    CloseAnswers, ForwarderFlush, GoalDeferral, HookLaunch, InteractiveModeRoute, InteractiveRun,
+    InteractiveStartError, LOCAL_CD_BUSY, LOCAL_CD_REVERT_PENDING, Live, LiveMeta, LiveModel,
+    McpStart, OwedRuntimes, PERSIST_FAILED, PendingHooks, PlanHandoff, PreparedInteractive,
+    RECOVERED_WAKES, RESTORE_FAILED, RestartSelection, RevertAction, RewindError, RunEndHold,
+    RunStarts, SESSION_DATABASE_UNAVAILABLE, SavedRun, Saving, SdkHooks, Selected, SelectionNews,
     SessionChoices, SessionShares, SessionStore, SessionSwaps, SwapLedger, SwapsEnded,
     TaskConversations, TaskRestarter, TransitionRequest, WorkStop, WorkTest, announce_goal,
     announce_host, automatic_input, cancel_on_stop, cancel_session_run,
@@ -54,8 +53,6 @@ use crate::agent::aside::{AsideSource, SessionAsides};
 use crate::agent::change_recording::RecorderSlot;
 use crate::agent::task_runner::{HostExtras, ModeResolver, ModelResolver, TaskHostContext};
 use crate::agent::{self, History, SessionCallIds};
-use crate::automation::frontend::{run_end as run_outcome, wake_origin};
-use crate::automation::outbox::claim_message;
 use crate::autopilot::AutopilotHandle;
 use crate::background::{BackgroundTasks, DeliveryHold, SessionWork};
 use crate::cancel::CancelMap;
@@ -63,6 +60,9 @@ use crate::code::CodeSession;
 use crate::code::render::RenderHost;
 use crate::code::resume as interrupted_code;
 use crate::context::{ContextKey, ContextStore};
+use crate::hooks::authorization::HookRules;
+use crate::hooks::frontend::{run_end as run_outcome, wake_origin};
+use crate::hooks::outbox::claim_message;
 use crate::memory::compactor::Ledger;
 use crate::native::TabReportChannels;
 use crate::peers::{PeerDescriptor, PeerSession, WORK_POLL};
@@ -89,10 +89,10 @@ use crate::session::turn::{
     ModelSlot, RunKind, SlotContext, TurnAssembler, TurnSession, TurnWiring, is_automatic_input,
     run_inputs, spawn_mcp_oauth,
 };
-use crate::session::{ArmedRun, ClientAutomations, EnvelopeSender, PlanEntry, PreparedTurn};
+use crate::session::{ArmedRun, ClientHooks, EnvelopeSender, PlanEntry, PreparedTurn};
 use crate::session::{
-    Compaction, HeldAutomationEvents, LiveSettings, PrefixPublisher, RunCancels, RunningBuffers,
-    SaveResponder, Selection, SessionAutomations, SessionEvents, SessionGoal, SessionReadResources,
+    Compaction, HeldHookEvents, LiveSettings, PrefixPublisher, RunCancels, RunningBuffers,
+    RunningHooks, SaveResponder, Selection, SessionEvents, SessionGoal, SessionReadResources,
     SessionResourceSlot, SessionRuntimes, SessionSelection, SessionSidecars, SessionSnapshot,
     SessionState, SessionStateChange, SidecarDeps, WorkStart, compact_between_runs,
 };
@@ -463,7 +463,7 @@ pub(super) async fn spawn_prepared_session(
     })
     .holding(
         params.tab.peer_hold.clone().unwrap_or_default(),
-        params.tab.client_automations.clone(),
+        params.tab.client_hooks.clone(),
     );
     if let Some(controller) = params.tab.controller {
         session_queue.decides_implement(controller, true);
@@ -505,24 +505,31 @@ pub(super) async fn spawn_prepared_session(
     // prompt set the session's mode since it was resumed.
     let wait_fallback = autopilot_fallback.clone().or_else(|| {
         params
-            .automations
+            .hooks
             .as_ref()
-            .filter(|_| params.config.features.enabled(Feature::Automations))
-            .map(|automations| {
+            .filter(|_| params.config.features.enabled(Feature::Hooks))
+            .map(|hooks| {
                 (
-                    routed_mode(&mode_route, Arc::clone(&automations.mode)),
-                    automations.fast,
+                    routed_mode(&mode_route, Arc::clone(&hooks.mode)),
+                    hooks.fast,
                 )
             })
     });
-    let mut automation_launch = params
-        .automations
+    let permissions = session_permissions(&mut params, &mut store, autopilot.as_ref())?;
+    let hook_launch = params
+        .hooks
         .take()
-        .filter(|_| params.config.features.enabled(Feature::Automations))
-        .map(|automation| AutomationLaunch::new(automation, &params));
-    let pending_automations = automation_launch.as_mut().map(|launch| {
-        PendingAutomations::new(
-            launch.take_first(),
+        .filter(|_| params.config.features.enabled(Feature::Hooks))
+        .map(|hook| {
+            HookLaunch::new(
+                hook,
+                &params,
+                Arc::clone(&permissions) as Arc<dyn HookRules>,
+            )
+        });
+    let pending_hooks = hook_launch.as_ref().map(|launch| {
+        PendingHooks::new(
+            launch.clone(),
             params.initial_wd.clone(),
             &store,
             &mode_route,
@@ -530,7 +537,6 @@ pub(super) async fn spawn_prepared_session(
             autopilot.as_ref(),
         )
     });
-    let permissions = session_permissions(&mut params, &mut store, autopilot.as_ref())?;
     // A resumed engagement owes an active goal one check-in, which is autopilot's.
     let resumed_checkin =
         autopilot.as_ref().is_some_and(AutopilotHandle::is_engaged) && goal.snapshot().is_some();
@@ -561,7 +567,7 @@ pub(super) async fn spawn_prepared_session(
         ..SessionSnapshot::default()
     });
     events.list_queue(session_queue.clone());
-    let hooks = params.session_hooks.take().map(|hooks| {
+    let plugin_hooks = params.session_hooks.take().map(|hooks| {
         let permissions = Arc::clone(&permissions);
         Arc::new(HookRelay::new(hooks, store.session.id, move || {
             Some(permissions.project_cwd())
@@ -570,11 +576,11 @@ pub(super) async fn spawn_prepared_session(
     events.observe_with({
         let task_conversations = Arc::clone(&task_conversations);
         let task_guidance = task_guidance.clone();
-        let hooks = hooks.clone();
+        let plugin_hooks = plugin_hooks.clone();
         Arc::new(move |envelope| {
             task_conversations.observe(envelope);
             task_guidance.observe(envelope);
-            if let Some(hooks) = &hooks {
+            if let Some(hooks) = &plugin_hooks {
                 hooks.observe(envelope);
             }
         })
@@ -712,29 +718,25 @@ pub(super) async fn spawn_prepared_session(
     let save = SaveResponder::Await(session_save(&store, raw_tx.clone()));
     let work = SessionRuntimes::new(session_id, params.tab.plan_entry, save);
     let host_feed = work.subscribe();
-    let automation_feed = if params.tab.client_automations.is_some() {
+    let hook_feed = if params.tab.client_hooks.is_some() {
         work.subscribe_held()
     } else {
-        HeldAutomationEvents::default()
+        HeldHookEvents::default()
     };
     work.start(WorkStart {
         background: background.clone(),
-        automations: None,
+        hooks: None,
     })
     .await;
-    let automations = match (pending_automations, store.lock().await.as_mut()) {
+    let hooks = match (pending_hooks, store.lock().await.as_mut()) {
         (Some(pending), Some(session_store)) => pending
             .start(&work, session_store, autopilot.clone())
             .await
             .map(Arc::new),
         _ => None,
     };
-    let host_events_feed = automations.as_ref().map(|_| host_feed);
-    let live_automations = Live::from(
-        automations
-            .as_ref()
-            .map(|automations| automations.handle().clone()),
-    );
+    let host_events_feed = hooks.as_ref().map(|_| host_feed);
+    let live_hooks = Live::from(hooks.as_ref().map(|hooks| hooks.handle().clone()));
     let messaging = messaging_eligible(&params);
     let peer = match (params.peer_host.take(), store.lock().await.as_ref()) {
         (Some(host), Some(stored)) if messaging => {
@@ -746,7 +748,7 @@ pub(super) async fn spawn_prepared_session(
                     hold: Some(session_queue.peer_hold().clone()),
                     mode: assembler.shared_mode(),
                     permissions: Arc::clone(&permissions),
-                    automations: live_automations.clone(),
+                    hooks: live_hooks.clone(),
                     agent: params.peer_agent,
                     spans: {
                         let events = events.clone();
@@ -791,8 +793,8 @@ pub(super) async fn spawn_prepared_session(
         });
     }
     let live_mcp = Live::from(params.mcp_handle.clone());
-    let (automation_wake_tx, automation_wake_rx) = flume::bounded::<()>(1);
-    let automation_rewake = automation_wake_tx.clone();
+    let (hook_wake_tx, hook_wake_rx) = flume::bounded::<()>(1);
+    let hook_rewake = hook_wake_tx.clone();
     if !code_reports.is_empty() {
         smol::spawn(interrupted_code::redeliver(
             state_dir.clone(),
@@ -925,11 +927,11 @@ pub(super) async fn spawn_prepared_session(
         session_id,
         work: work.clone(),
         resources: resources.clone(),
-        automation_launch,
+        hook_launch,
         store: Arc::clone(&store),
         mode_route: Arc::clone(&mode_route),
         autopilot: autopilot.clone(),
-        live_automations: live_automations.clone(),
+        live_hooks: live_hooks.clone(),
         task_guidance: task_guidance.clone(),
     };
     let render_host = params
@@ -979,7 +981,7 @@ pub(super) async fn spawn_prepared_session(
         let background = background.clone();
         let live_model = Arc::clone(&live_model);
         let goal = goal.clone();
-        let automations = automations.clone();
+        let hooks = hooks.clone();
         let live_mcp = live_mcp.clone();
         let autopilot = autopilot.clone();
         let host_events = host_events.clone();
@@ -1001,12 +1003,8 @@ pub(super) async fn spawn_prepared_session(
                 let goal_deferral = Arc::clone(&goal_deferral);
                 let run_end = Arc::clone(&run_end);
                 let work = work.clone();
-                // A client that observes the automations takes the work reports to them itself.
-                let reporting_peer = params
-                    .tab
-                    .client_automations
-                    .is_none()
-                    .then(|| peer.clone());
+                // A client that observes the hooks takes the work reports to them itself.
+                let reporting_peer = params.tab.client_hooks.is_none().then(|| peer.clone());
                 let autopilot = autopilot.clone();
                 let host_events = host_events.clone();
                 let plan_handoff = Arc::clone(&plan_handoff);
@@ -1033,7 +1031,7 @@ pub(super) async fn spawn_prepared_session(
                             announce_host(&host_events, SessionStateChange::Plan { plan });
                         }
                         // Before the deferral wakes the settle watch, so it sees the run's end.
-                        if let Some(automations) = work.automations() {
+                        if let Some(hooks) = work.hooks() {
                             // What became of the run's group work lands in its busy period.
                             if let Some(peer) = reporting_peer.as_ref().and_then(PeerSlot::current)
                                 && envelope.subagent.is_none()
@@ -1041,10 +1039,10 @@ pub(super) async fn spawn_prepared_session(
                                 && run_outcome(&envelope.event).is_some()
                             {
                                 for report in peer.take_work_reports() {
-                                    automations.work_reported(report);
+                                    hooks.work_reported(report);
                                 }
                             }
-                            automations.forwarded(&envelope, &goal);
+                            hooks.forwarded(&envelope, &goal);
                         }
                         goal_deferral.observe(&envelope);
                         let persistence_error = if let Some(store) = &mut *store.lock().await {
@@ -1108,11 +1106,7 @@ pub(super) async fn spawn_prepared_session(
                 }
             });
             let host_relay = host_events_feed.map(|events| {
-                smol::spawn(serve_host_events(
-                    events,
-                    host_events.clone(),
-                    automation_wake_tx,
-                ))
+                smol::spawn(serve_host_events(events, host_events.clone(), hook_wake_tx))
             });
             RunLoop {
                 queue_rx,
@@ -1120,13 +1114,13 @@ pub(super) async fn spawn_prepared_session(
                 _swaps_ended,
                 _answers,
                 goal_gate: params.tab.controller,
-                client_automations: params.tab.client_automations,
+                client_hooks: params.tab.client_hooks,
                 answer_rx,
                 agent_tx,
                 assembler,
-                automation_rewake,
-                automation_wake_rx,
-                automations,
+                hook_rewake,
+                hook_wake_rx,
+                hooks,
                 autopilot,
                 autopilot_fallback,
                 background,
@@ -1146,7 +1140,7 @@ pub(super) async fn spawn_prepared_session(
                 held_resume,
                 held_wakes,
                 history,
-                hooks,
+                plugin_hooks,
                 host_events,
                 #[cfg(test)]
                 idle_watch,
@@ -1259,8 +1253,8 @@ pub(super) async fn spawn_prepared_session(
         permissions,
         saved_run,
         goal,
-        automations: live_automations,
-        automation_feed,
+        hooks: live_hooks,
+        hook_feed,
         mcp: live_mcp,
         #[cfg(test)]
         automation_events,
@@ -1385,7 +1379,7 @@ impl Picked {
         let resumes = matches!(next, NextInput::Resume);
         // The run claims the peer messages itself, so it starts with nothing in hand.
         let peer_woken = matches!(next, NextInput::Peer);
-        let delivering = matches!(next, NextInput::Automation);
+        let delivering = matches!(next, NextInput::Hook);
         let run_kind = match next {
             NextInput::Prompt(prompts) if prompts.interrupting => RunKind::Initial,
             NextInput::Peer => RunKind::PeerWake,
@@ -1405,7 +1399,7 @@ impl Picked {
     }
 }
 
-/// What a run takes up beside its input: background task messages and the automation item it
+/// What a run takes up beside its input: background task messages and the hook item it
 /// claimed.
 struct Deliveries {
     delivery: Option<BackgroundDelivery>,
@@ -1423,13 +1417,13 @@ struct RunLoop {
     _answers: CloseAnswers,
     /// The front end that holds the goal's runs until it first spoke.
     goal_gate: Option<ControllerId>,
-    client_automations: Option<Arc<ClientAutomations>>,
+    client_hooks: Option<Arc<ClientHooks>>,
     answer_rx: Arc<AnswerBroker>,
     agent_tx: Sender<Envelope>,
     assembler: TurnAssembler,
-    automation_rewake: Sender<()>,
-    automation_wake_rx: Receiver<()>,
-    automations: Option<Arc<SdkAutomations>>,
+    hook_rewake: Sender<()>,
+    hook_wake_rx: Receiver<()>,
+    hooks: Option<Arc<SdkHooks>>,
     autopilot: Option<AutopilotHandle>,
     autopilot_fallback: Option<(ModeResolver, bool)>,
     background: Option<BackgroundTasks>,
@@ -1450,7 +1444,7 @@ struct RunLoop {
     held_resume: RestoredInterruption,
     held_wakes: WakeSuppression,
     history: History,
-    hooks: Option<Arc<HookRelay>>,
+    plugin_hooks: Option<Arc<HookRelay>>,
     host_events: WeakSender<Envelope>,
     #[cfg(test)]
     idle_watch: Arc<IdleWatch>,
@@ -1617,7 +1611,7 @@ impl RunLoop {
             NextInput::Peer => automatic_input(&self.continued().await, Vec::new()),
             NextInput::GoalCheckin => self.check_in(picked.autopilots_run)?,
             NextInput::Implement => self.implement().await?,
-            NextInput::Automation => self.automation_input()?,
+            NextInput::Hook => self.hook_input()?,
             NextInput::Transition(request) => {
                 return ControlFlow::Break(self.transition(request).await);
             }
@@ -1857,13 +1851,13 @@ impl RunLoop {
         let Self {
             queue_rx,
             goal_gate,
-            client_automations,
+            client_hooks,
             answer_rx,
             agent_tx,
             assembler,
-            automation_rewake,
-            automation_wake_rx,
-            automations,
+            hook_rewake,
+            hook_wake_rx,
+            hooks,
             autopilot,
             background,
             background_enabled,
@@ -1997,14 +1991,14 @@ impl RunLoop {
                 .is_some_and(|steward| steward.peer().has_pending() && steward.takes_turns())
                 && admitted(AutomaticInput::Peer)
         };
-        // What keeps the session from settling, as its automations see it.
-        let settle_blockers = |automations: &SessionAutomations| {
+        // What keeps the session from settling, as its hooks see it.
+        let settle_blockers = |hooks: &RunningHooks| {
             let work = SessionWork::capture(background.as_ref(), subagent_cancels.active_count());
             let completions = background
                 .as_ref()
                 .is_some_and(BackgroundTasks::has_pending);
             let wakes_deliver = *background_enabled && !held_wakes.suppressed();
-            automations.blockers(
+            hooks.blockers(
                 work_unsettles(&work, completions, wakes_deliver),
                 [
                     (!queue_rx.is_empty()).then_some(SettleBlocker::PromptQueued),
@@ -2025,13 +2019,13 @@ impl RunLoop {
             )
         };
         // A removal's hold keeps owed starts from counting as blockers, so the
-        // automations hear nothing new until the session stays.
-        if let Some(automations) = &automations
-            && client_automations.is_none()
+        // hooks hear nothing new until the session stays.
+        if let Some(hooks) = &hooks
+            && client_hooks.is_none()
             && !session_queue.vacating()
         {
             let title = session_title(store).await;
-            automations.observe(&title, goal, settle_blockers(&automations.shared));
+            hooks.observe(&title, goal, settle_blockers(&hooks.shared));
         }
         // Each resolves once the scheduler admits its input, earlier ones first.
         // A prompt ends the backoff, so a save still owed after it retries at once.
@@ -2200,11 +2194,11 @@ impl RunLoop {
                 NextInput::GoalCheckin
             }
         };
-        let automation = async {
-            let Some(automations) = automations.as_ref() else {
+        let hook = async {
+            let Some(hooks) = hooks.as_ref() else {
                 return futures_lite::future::pending().await;
             };
-            if let Some(client) = &client_automations {
+            if let Some(client) = &client_hooks {
                 // The client observes the session, so its word and runtime news say
                 // when an item may take its turn.
                 loop {
@@ -2212,12 +2206,12 @@ impl RunLoop {
                     if client.ready()
                         && !session_queue.vacating()
                         && queue_rx.is_empty()
-                        && automations.shared.due()
+                        && hooks.shared.due()
                     {
-                        return NextInput::Automation;
+                        return NextInput::Hook;
                     }
                     futures_lite::future::or(changed, async {
-                        if automation_wake_rx.recv_async().await.is_err() {
+                        if hook_wake_rx.recv_async().await.is_err() {
                             futures_lite::future::pending::<()>().await;
                         }
                     })
@@ -2228,20 +2222,18 @@ impl RunLoop {
             // the session, the news waits for the run after it stays.
             futures_lite::future::or(
                 async {
-                    if automation_wake_rx.recv_async().await.is_err() {
+                    if hook_wake_rx.recv_async().await.is_err() {
                         futures_lite::future::pending::<()>().await;
                     }
                     if session_queue.vacating() {
-                        let _ = automation_rewake.try_send(());
+                        let _ = hook_rewake.try_send(());
                         futures_lite::future::pending::<()>().await;
                     }
                 },
                 until_due(
                     || {
                         !session_queue.vacating()
-                            && automations
-                                .shared
-                                .changes(&settle_blockers(&automations.shared))
+                            && hooks.shared.changes(&settle_blockers(&hooks.shared))
                     },
                     goal_deferral,
                     goal,
@@ -2250,7 +2242,7 @@ impl RunLoop {
                 ),
             )
             .await;
-            NextInput::Automation
+            NextInput::Hook
         };
         // A front end that selects its own mode does so before any run it did not prompt starts,
         // so none starts in a mode it is about to replace.
@@ -2261,7 +2253,7 @@ impl RunLoop {
                     background_wake,
                     futures_lite::future::or(mailbox_wake, peer_wake),
                 ),
-                futures_lite::future::or(resume, futures_lite::future::or(goal_turn, automation)),
+                futures_lite::future::or(resume, futures_lite::future::or(goal_turn, hook)),
             )
             .await
         };
@@ -2358,9 +2350,9 @@ impl RunLoop {
             },
             futures_lite::future::or(async { (plan_settled.await, None) }, async {
                 // What follows a run reaches the runtime after the run's end does.
-                if let Some(automations) = &automations {
+                if let Some(hooks) = &hooks {
                     until_due(
-                        || !automations.shared.running(),
+                        || !hooks.shared.running(),
                         goal_deferral,
                         goal,
                         background.as_ref(),
@@ -2421,8 +2413,8 @@ impl RunLoop {
             return ControlFlow::Break(Cut::NextTurn);
         };
         batched.extend(inputs);
-        if let Some(automations) = &self.automations {
-            automations.handle().signal(SessionSignal::HumanInput);
+        if let Some(hooks) = &self.hooks {
+            hooks.handle().signal(SessionSignal::HumanInput);
         }
         if let Some(background) = &self.background
             && !iter::once(&input)
@@ -2896,30 +2888,28 @@ impl RunLoop {
         ControlFlow::Continue(input)
     }
 
-    /// The input of the run that takes the session's due automation item.
-    fn automation_input(&self) -> ControlFlow<Cut, AgentInput> {
+    /// The input of the run that takes the session's due hook item.
+    fn hook_input(&self) -> ControlFlow<Cut, AgentInput> {
         let Self {
             queue_rx,
-            client_automations,
-            automations,
+            client_hooks,
+            hooks,
             params,
             continuation,
             ..
         } = self;
-        let Some(automations) = &automations else {
+        let Some(hooks) = &hooks else {
             return ControlFlow::Break(Cut::NextTurn);
         };
         if !queue_rx.is_empty()
-            || !automations.shared.due()
-            || client_automations
-                .as_ref()
-                .is_some_and(|client| !client.ready())
+            || !hooks.shared.due()
+            || client_hooks.as_ref().is_some_and(|client| !client.ready())
         {
             return ControlFlow::Break(Cut::NextTurn);
         }
         ControlFlow::Continue(match &continuation {
             Some(continuation) => automatic_input(continuation, Vec::new()),
-            None => automatic_input(&automations.fallback(&params.thinking), Vec::new()),
+            None => automatic_input(&hooks.fallback(&params.thinking), Vec::new()),
         })
     }
 
@@ -2929,7 +2919,7 @@ impl RunLoop {
             queue_rx,
             agent_tx,
             assembler,
-            automations,
+            hooks,
             background,
             cancels,
             changes,
@@ -3005,8 +2995,8 @@ impl RunLoop {
         };
         if let Some(relocated) = owed_at {
             owed.start(assembler, background).await;
-            owed.restart_automations(
-                automations,
+            owed.restart_hooks(
+                hooks,
                 peer.current().as_ref(),
                 params.initial_wd.clone(),
                 relocated,
@@ -3210,7 +3200,7 @@ impl RunLoop {
                         }
                     }
                     owed.start(live.assembler, background).await;
-                    owed.restart_automations(automations, peer.current().as_ref(), cwd, true)
+                    owed.restart_hooks(hooks, peer.current().as_ref(), cwd, true)
                         .await;
                     Ok(receipt)
                 })
@@ -3291,7 +3281,7 @@ impl RunLoop {
         let Self {
             queue_rx,
             agent_tx,
-            automations,
+            hooks,
             background,
             goal,
             host_events,
@@ -3324,15 +3314,13 @@ impl RunLoop {
         };
         // The runtime records an item delivered as it hands it over, so the claim comes
         // after everything that could still call this turn off.
-        let claim = match &automations {
-            Some(automations) if delivering && queue_rx.is_empty() => {
-                automations.shared.claim().await
-            }
+        let claim = match &hooks {
+            Some(hooks) if delivering && queue_rx.is_empty() => hooks.shared.claim().await,
             _ => None,
         };
-        if let (Some(automations), Some(claim)) = (&automations, &claim) {
+        if let (Some(hooks), Some(claim)) = (&hooks, &claim) {
             let before = goal.snapshot().as_ref().map(SessionGoal::from);
-            automations.set_goal(goal, claim);
+            hooks.set_goal(goal, claim);
             let after = goal.snapshot();
             if after.as_ref().map(SessionGoal::from) != before {
                 announce_goal(host_events, after.as_ref());
@@ -3354,8 +3342,8 @@ impl RunLoop {
         deliveries: &mut Deliveries,
     ) {
         let Self {
-            client_automations,
-            automations,
+            client_hooks,
+            hooks,
             autopilot,
             background_enabled,
             cancels,
@@ -3363,7 +3351,7 @@ impl RunLoop {
             goal,
             held_resume,
             held_wakes,
-            hooks,
+            plugin_hooks,
             host_events,
             peer,
             permissions,
@@ -3428,14 +3416,7 @@ impl RunLoop {
             }
         }
         let started_by = match claim.take() {
-            Some(OutboxClaim {
-                automation,
-                fire_id,
-                ..
-            }) => StartedBy::Automation {
-                automation,
-                fire_id,
-            },
+            Some(OutboxClaim { hook, fire_id, .. }) => StartedBy::Hook { hook, fire_id },
             None => origin.unwrap_or_else(|| wake_origin(woken, background_messages)),
         };
         let started_run = InteractiveRun {
@@ -3463,7 +3444,7 @@ impl RunLoop {
         };
         session_queue.hold_automatic_runs(*run_id);
         run_starts.publish(&started_run);
-        if let Some(hooks) = hooks {
+        if let Some(hooks) = plugin_hooks {
             hooks.turn_started();
         }
         if let Some(steward) = peer.steward() {
@@ -3472,15 +3453,15 @@ impl RunLoop {
         if *background_enabled {
             let _ = run_tx.send(started_run);
         }
-        match (&automations, &client_automations) {
-            (Some(automations), Some(_)) => {
-                automations
+        match (&hooks, &client_hooks) {
+            (Some(hooks), Some(_)) => {
+                hooks
                     .shared
-                    .run_started(*run_id, started_by, automations.shared.cost());
+                    .run_started(*run_id, started_by, hooks.shared.cost());
             }
-            (Some(automations), None) => {
+            (Some(hooks), None) => {
                 let title = session_title(store).await;
-                automations.run_started(*run_id, started_by, &title, goal);
+                hooks.run_started(*run_id, started_by, &title, goal);
             }
             (None, _) => {}
         }
@@ -3735,7 +3716,7 @@ impl RunLoop {
 
     /// Stops the session's work, drains its agents and saves the session for the last time.
     async fn shut_down(mut self, event_forwarder: Task<()>, host_relay: Option<Task<()>>) {
-        // Automations stop first, so no firing outlives the work it may have started, and
+        // Hooks stop first, so no firing outlives the work it may have started, and
         // the final save keeps the stopped runtime's last controls. Active runs are
         // interrupted and their agents drained before the session is saved, so nothing
         // writes to it afterwards.
@@ -3816,18 +3797,18 @@ mod tests {
     use std::{fs, io, iter, mem, thread};
 
     use async_lock::MutexGuardArc;
-    use caudra_automation::event::EventDetail;
-    use caudra_automation::limits::ROLLING_WINDOW_MS;
-    use caudra_automation::snapshot::{FiringStatus, WaitReason};
-    use caudra_automation::untrusted::Untrusted;
     use caudra_browser::agent::AgentReply;
     use caudra_browser::hold::{HandBack, HandBackState};
     #[cfg(unix)]
     use caudra_config::CODE_TOOL_NAME;
     use caudra_config::ToolKey;
     use caudra_config::{
-        AutomationsConfig, Effect, FeatureFlags, MessagingConfig, PermissionRule, ResumeInterrupted,
+        Effect, FeatureFlags, HooksConfig, MessagingConfig, PermissionRule, ResumeInterrupted,
     };
+    use caudra_hooks::event::EventDetail;
+    use caudra_hooks::limits::ROLLING_WINDOW_MS;
+    use caudra_hooks::snapshot::{FiringStatus, WaitReason};
+    use caudra_hooks::untrusted::Untrusted;
 
     #[cfg(unix)]
     use caudra_providers::PeerAudience;
@@ -3877,13 +3858,11 @@ mod tests {
     use crate::agent::change_recording::fixture::FakeChanges;
     use crate::agent::subagent::TaskIdentity;
     use crate::agent::task_runner::TaskRequest;
-    use crate::automation::handle::AutomationHandle;
-    use crate::automation::manager::GOAL_ACTIVE;
     use crate::background::{TaskDelivery, UNDELIVERED_GUIDANCE_FIELD};
     use crate::cancel::CancelToken;
     use crate::code::drawing::Scene;
     #[cfg(unix)]
-    use crate::code::names::AUTOMATION_MODULE;
+    use crate::code::names::HOOK_MODULE;
     use crate::code::names::{DRAWING_MODULE, SHEET_MODULE};
     use crate::code::output::CANCELLED;
     use crate::code::resume::begin_test_run;
@@ -3899,14 +3878,14 @@ mod tests {
     use crate::headless::Refuse;
     use crate::headless::params::TabRuntime;
     use crate::headless::test_support::{
-        ANSWER, ARM_ALWAYS, ARMED_TRIGGER, ASIDE_QUESTION, AUTOMATION_MESSAGE, AutomatedSession,
-        CHANGE_PROMPT, CHILD_TASK, CONTROL_ANSWER, CONTROL_LABEL, CONTROL_RUN_ID, CONTROL_TASK_ID,
+        ANSWER, ARM_AT_SPAWN, ARMED_TRIGGER, ASIDE_QUESTION, AutomatedSession, CHANGE_PROMPT,
+        CHILD_TASK, CONTROL_ANSWER, CONTROL_LABEL, CONTROL_RUN_ID, CONTROL_TASK_ID,
         CONTROLLER_LABEL, COURIER, CWD, ControllerPick, EVENT_WRITE_FAILED, EVENTS_CLOSED,
         FIRST_GOAL, FIRST_RUN, GOAL, GOAL_LIMIT, GOAL_SET_LOGGED, GOALS, GREETER, GROUP_WORK_TAKEN,
-        IDLE_CARRIES_RUN, IDLE_TRIGGER, LATER_PICKED_MODEL_SPEC, LOG_BODY, MAILED,
-        MODE_MODEL_NOT_TAKEN, MODEL_SPEC, NO_AUTOMATIONS, NO_AUTOPILOT, NO_CONTROL_REPLY,
-        NO_CONTROLS, NO_MCP, NO_RUNTIME, OTHER_CONTROL_TASK_ID, OTHER_GOAL, PEER_DIRECTORY_MODE,
-        PEER_REQUEST, PERMISSION_COMMAND, PERMISSION_REQUEST_ID, PERMISSION_TOOL, PICK_NOT_STORED,
+        HOOK_MESSAGE, IDLE_CARRIES_RUN, IDLE_TRIGGER, LATER_PICKED_MODEL_SPEC, LOG_BODY, MAILED,
+        MODE_MODEL_NOT_TAKEN, MODEL_SPEC, NO_AUTOPILOT, NO_CONTROL_REPLY, NO_CONTROLS, NO_HOOKS,
+        NO_MCP, NO_RUNTIME, OTHER_CONTROL_TASK_ID, OTHER_GOAL, PEER_DIRECTORY_MODE, PEER_REQUEST,
+        PERMISSION_COMMAND, PERMISSION_REQUEST_ID, PERMISSION_TOOL, PICK_NOT_STORED,
         PICKED_MODEL_SPEC, PICKED_SPEC, PLAN_FILE_NAME, PLANNING_PROMPT, PRIVATE_DIRECTORY_MODE,
         PROMPT, QUEUE_UNANSWERED, REFUSAL_NOTICED, RETRIED_PROMPT, RETRY_UNREPORTED, SECOND_PROMPT,
         SELECTED_MODEL_ID, SESSION_NEVER_STOPPED, STARTED_NAMES_ITS_RUN, STOP_FAILURE_UNREPORTED,
@@ -3926,6 +3905,8 @@ mod tests {
         wait_for_turn, within,
     };
     use crate::headless::{GuideError, SessionStore, SubmissionRefusal, Submitting, stored_mode};
+    use crate::hooks::handle::HookHandle;
+    use crate::hooks::manager::GOAL_ACTIVE;
     use crate::mcp::start_with_config;
     use crate::peers::PeerHost;
     #[cfg(unix)]
@@ -3958,13 +3939,11 @@ mod tests {
     use crate::session::session_queue::drafted_input;
     use crate::session::transition::{BoundarySwap, SwapRuntimes};
     use crate::session::turn::PromptSlotSource;
-    use crate::session::{
-        ClientAutomations, NativeSubscription, PlanEntry, SelectedMode, SessionEvent,
-    };
+    use crate::session::{ClientHooks, NativeSubscription, PlanEntry, SelectedMode, SessionEvent};
     use crate::session_fork::{BeforePrompt, last_prompt};
     use crate::task_guidance::GuidanceEnd;
     #[cfg(unix)]
-    use crate::tools::AUTOMATION_TOOL_NAME;
+    use crate::tools::HOOK_TOOL_NAME;
     #[cfg(unix)]
     use crate::{
         template::Vars,
@@ -9513,18 +9492,18 @@ mod tests {
         });
     }
 
-    /// Runs every snippet as one `automation.list()`, asking again when the first call raises
+    /// Runs every snippet as one `hooks.list()`, asking again when the first call raises
     /// with the module's reference, and hands the test what the call answered.
     #[cfg(unix)]
-    struct AutomationListRunner(flume::Sender<Result<Value, String>>);
+    struct HookListRunner(flume::Sender<Result<Value, String>>);
 
     #[cfg(unix)]
-    impl AutomationListRunner {
+    impl HookListRunner {
         const ACTION: &str = "list";
 
         async fn list(run: &ScriptRun) -> ScriptReply {
             let call = run.host.call(ScriptCall {
-                namespace: Some(AUTOMATION_MODULE.to_owned()),
+                namespace: Some(HOOK_MODULE.to_owned()),
                 name: Self::ACTION.to_owned(),
                 args: Vec::new(),
                 kwargs: Map::new(),
@@ -9536,7 +9515,7 @@ mod tests {
     }
 
     #[cfg(unix)]
-    impl ScriptRunner for AutomationListRunner {
+    impl ScriptRunner for HookListRunner {
         fn run(&self, run: ScriptRun) -> RunFuture {
             let replies = self.0.clone();
             Box::pin(async move {
@@ -9554,22 +9533,17 @@ mod tests {
     #[test]
     fn a_code_hosted_tool_stays_callable_without_a_declaration() {
         const CODE_CALL: &str = "code-call";
-        const SNIPPET: &str = "await automation.list()";
+        const SNIPPET: &str = "await hooks.list()";
         const HOSTED_REFUSED: &str = "the turn's filter refused the hosted tool";
         smol::block_on(async {
             let (replies, listed) = flume::unbounded();
-            install(Arc::new(AutomationListRunner(replies)));
+            install(Arc::new(HookListRunner(replies)));
             let automated = AutomatedSession::new();
             let session = &automated.session;
             crate::tools::native::register(&session.registry, FeatureFlags::all()).unwrap();
-            let handle = automated.spawn(AutomationsConfig::default()).await;
+            let handle = automated.spawn(HooksConfig::default()).await;
             assert!(handle.tool_names.iter().any(|name| name == CODE_TOOL_NAME));
-            assert!(
-                !handle
-                    .tool_names
-                    .iter()
-                    .any(|name| name == AUTOMATION_TOOL_NAME)
-            );
+            assert!(!handle.tool_names.iter().any(|name| name == HOOK_TOOL_NAME));
             let (responses, rx) = flume::unbounded();
             *session.provider.responses.lock().unwrap() = Some(rx);
             responses
@@ -12058,7 +12032,7 @@ mod tests {
             session.script(COURIER, &[ARMED_TRIGGER], &[], &message_body());
             let (responses, rx) = flume::unbounded();
             *session.session.provider.responses.lock().unwrap() = Some(rx);
-            let handle = session.spawn(AutomationsConfig::default()).await;
+            let handle = session.spawn(HooksConfig::default()).await;
             let tasks = handle.background.as_ref().expect(NO_RUNTIME);
             let _child =
                 defer_goal_check_past_an_empty_pick(&session, &handle, &responses, CHILD).await;
@@ -12136,7 +12110,7 @@ mod tests {
             session.script(COURIER, &[ARMED_TRIGGER], &[], &message_body());
             let (responses, rx) = flume::unbounded();
             *session.session.provider.responses.lock().unwrap() = Some(rx);
-            let handle = session.spawn(AutomationsConfig::default()).await;
+            let handle = session.spawn(HooksConfig::default()).await;
             let select = |mode| {
                 let selecting = command(&handle, move |reply| SessionCommand::SetMode {
                     mode,
@@ -12987,7 +12961,7 @@ mod tests {
 
     const REGISTERED: &str = "the runtime must be registered exactly while it serves the session";
 
-    const STOP_NEVER_PAUSES: &str = "neither a stop nor EOF may pause the session's automations";
+    const STOP_NEVER_PAUSES: &str = "neither a stop nor EOF may pause the session's hooks";
 
     const IDLE_ONCE: &str = "idle must fire once per busy period";
 
@@ -13003,12 +12977,9 @@ mod tests {
     fn an_armed_message_starts_the_first_run_under_the_fallback_mode() {
         smol::block_on(async {
             let session = AutomatedSession::new();
-            session.script(COURIER, &[ARMED_TRIGGER], &[ARM_ALWAYS], &message_body());
-            let handle = session.spawn(AutomationsConfig::default()).await;
-            assert!(
-                AutomationHandle::lookup(session_id()).is_some(),
-                "{REGISTERED}"
-            );
+            session.script(COURIER, &[ARMED_TRIGGER], &[ARM_AT_SPAWN], &message_body());
+            let handle = session.spawn(HooksConfig::default()).await;
+            assert!(HookHandle::lookup(session_id()).is_some(), "{REGISTERED}");
 
             let run = handle.run_rx.recv_async().await.unwrap();
             wait_for_turn(&handle.event_rx).await;
@@ -13028,27 +12999,24 @@ mod tests {
                     .any(|message| message.automation_event.is_some()
                         && message
                             .first_text_content()
-                            .is_some_and(|text| text.contains(AUTOMATION_MESSAGE))),
+                            .is_some_and(|text| text.contains(HOOK_MESSAGE))),
                 "{CLAIM_CARRIED}"
             );
             let meta = StoredSession::load(session_id(), &session.session.state_dir)
                 .unwrap()
                 .meta;
-            assert_eq!(meta.mode, Some(StoredMode::Plan), "{FALLBACK_RUN}");
-            assert!(
-                AutomationHandle::lookup(session_id()).is_none(),
-                "{REGISTERED}"
-            );
+            assert_eq!(meta.mode, Some(StoredMode::Build), "{FALLBACK_RUN}");
+            assert!(HookHandle::lookup(session_id()).is_none(), "{REGISTERED}");
         });
     }
 
     #[test]
-    fn every_subscriber_gets_each_automation_firing() {
+    fn every_subscriber_gets_each_hook_firing() {
         const FANNED_OUT: &str = "every subscriber must get the firing, not one of them";
         smol::block_on(async {
             let session = AutomatedSession::new();
-            session.script(GREETER, &[ARMED_TRIGGER], &[ARM_ALWAYS], LOG_BODY);
-            let handle = session.spawn(AutomationsConfig::default()).await;
+            session.script(GREETER, &[ARMED_TRIGGER], &[ARM_AT_SPAWN], LOG_BODY);
+            let handle = session.spawn(HooksConfig::default()).await;
 
             let first = firing(&handle.event_rx, GREETER, FiringStatus::Completed).await;
             let second = firing(&handle.automation_events, GREETER, FiringStatus::Completed).await;
@@ -13058,23 +13026,22 @@ mod tests {
         });
     }
 
-    /// A client that observes the automations reads the ones the session started itself, and
+    /// A client that observes the hooks reads the ones the session started itself, and
     /// takes once every event they announced since, also one announced before it looked.
     /// Nothing is held for any other client.
     #[test_case(true; "a_client_that_observes_them")]
     #[test_case(false; "no_client_observes_them")]
-    fn an_observing_client_reads_the_automations_the_session_started(observing: bool) {
+    fn an_observing_client_reads_the_hooks_the_session_started(observing: bool) {
         const FED_SINCE_START: &str =
-            "an observing client must take every automation event since the start, once";
+            "an observing client must take every hook event since the start, once";
         smol::block_on(async {
             let mut session = AutomatedSession::new();
-            session.session.tab.client_automations =
-                observing.then(|| Arc::new(ClientAutomations::default()));
-            session.script(GREETER, &[ARMED_TRIGGER], &[ARM_ALWAYS], LOG_BODY);
-            let handle = session.spawn(AutomationsConfig::default()).await;
+            session.session.tab.client_hooks = observing.then(|| Arc::new(ClientHooks::default()));
+            session.script(GREETER, &[ARMED_TRIGGER], &[ARM_AT_SPAWN], LOG_BODY);
+            let handle = session.spawn(HooksConfig::default()).await;
 
             let fired = firing(&handle.automation_events, GREETER, FiringStatus::Completed).await;
-            let heard = match handle.automation_feed.take() {
+            let heard = match handle.hook_feed.take() {
                 Some(feed) => Some(
                     firing(&feed, GREETER, FiringStatus::Completed)
                         .await
@@ -13082,23 +13049,23 @@ mod tests {
                 ),
                 None => None,
             };
-            let taken_again = handle.automation_feed.take().is_some();
-            let served = handle.runtimes().automations().is_some();
+            let taken_again = handle.hook_feed.take().is_some();
+            let served = handle.runtimes().hooks().is_some();
             eof(handle).await;
 
             let fed = observing.then_some(fired.fire_id);
             assert_eq!(heard, fed, "{FED_SINCE_START}");
             assert!(!taken_again, "{FED_SINCE_START}");
-            assert!(served, "{NO_AUTOMATIONS}");
+            assert!(served, "{NO_HOOKS}");
         });
     }
 
     #[test]
-    fn neither_a_stop_nor_eof_pauses_automations() {
+    fn neither_a_stop_nor_eof_pauses_hooks() {
         smol::block_on(async {
             let session = AutomatedSession::new();
-            session.script(GREETER, &[ARMED_TRIGGER], &[ARM_ALWAYS], LOG_BODY);
-            let handle = session.spawn(AutomationsConfig::default()).await;
+            session.script(GREETER, &[ARMED_TRIGGER], &[ARM_AT_SPAWN], LOG_BODY);
+            let handle = session.spawn(HooksConfig::default()).await;
             firing(&handle.automation_events, GREETER, FiringStatus::Completed).await;
 
             handle.stop_work().unwrap();
@@ -13108,7 +13075,7 @@ mod tests {
             let controls = StoredSession::load(session_id(), &session.session.state_dir)
                 .unwrap()
                 .meta
-                .automations
+                .hooks
                 .expect(NO_CONTROLS);
             assert_eq!(controls.pause, None, "{STOP_NEVER_PAUSES}");
             assert_eq!(controls.armed, [GREETER], "{NO_CONTROLS}");
@@ -13127,7 +13094,7 @@ mod tests {
             session.script(COURIER, &[ARMED_TRIGGER], &[], &message_body());
             let (responses, rx) = flume::unbounded();
             *session.session.provider.responses.lock().unwrap() = Some(rx);
-            let handle = session.spawn(AutomationsConfig::default()).await;
+            let handle = session.spawn(HooksConfig::default()).await;
             let tasks = handle.background.as_ref().expect(NO_RUNTIME);
             let _child =
                 defer_goal_check_past_an_empty_pick(&session, &handle, &responses, CHILD).await;
@@ -13160,21 +13127,21 @@ mod tests {
     }
 
     #[test_case(false; "a_prompt")]
-    #[test_case(true; "an_automation")]
+    #[test_case(true; "an_hook")]
     fn idle_names_who_started_the_busy_period(automated: bool) {
         smol::block_on(async {
             let session = AutomatedSession::new();
-            session.script(WATCHER, &[IDLE_TRIGGER], &[ARM_ALWAYS], LOG_BODY);
+            session.script(WATCHER, &[IDLE_TRIGGER], &[ARM_AT_SPAWN], LOG_BODY);
             if automated {
-                session.script(COURIER, &[ARMED_TRIGGER], &[ARM_ALWAYS], &message_body());
+                session.script(COURIER, &[ARMED_TRIGGER], &[ARM_AT_SPAWN], &message_body());
             }
-            let handle = session.spawn(AutomationsConfig::default()).await;
-            let automations = handle.automations.current().expect(NO_AUTOMATIONS);
+            let handle = session.spawn(HooksConfig::default()).await;
+            let hooks = handle.hooks.current().expect(NO_HOOKS);
             let started_by = if automated {
                 let courier =
                     firing(&handle.automation_events, COURIER, FiringStatus::Completed).await;
-                StartedBy::Automation {
-                    automation: COURIER.into(),
+                StartedBy::Hook {
+                    hook: COURIER.into(),
                     fire_id: courier.fire_id,
                 }
             } else {
@@ -13183,7 +13150,7 @@ mod tests {
             };
 
             let idle = firing(&handle.automation_events, WATCHER, FiringStatus::Completed).await;
-            let EventDetail::Idle(detail) = fired_on(&automations, &idle.fire_id).await else {
+            let EventDetail::Idle(detail) = fired_on(&hooks, &idle.fire_id).await else {
                 panic!("{IDLE_CARRIES_RUN}");
             };
             eof(handle).await;
@@ -13193,11 +13160,11 @@ mod tests {
                 (started_by, 1, Untrusted::text(ANSWER)),
                 "{IDLE_CARRIES_RUN}"
             );
-            let idles = automations
+            let idles = hooks
                 .state()
                 .recent
                 .iter()
-                .filter(|firing| firing.automation == WATCHER)
+                .filter(|firing| firing.hook == WATCHER)
                 .count();
             assert_eq!(idles, 1, "{IDLE_ONCE}");
         });
@@ -13223,7 +13190,7 @@ mod tests {
     const IDLE_CARRIES_WORK: &str = "a session no client observes must take its group work reports into the idle that ends the busy period";
 
     /// Group work the session paused reaches the idle that ends its busy period, the runtime
-    /// taking the session's work reports since no client observes its automations.
+    /// taking the session's work reports since no client observes its hooks.
     #[cfg(unix)]
     #[test]
     fn idle_carries_the_work_reported_in_its_busy_period() {
@@ -13252,16 +13219,13 @@ mod tests {
                 .await
                 .unwrap();
             let work = receipt.queued[0].work.clone();
-            let session = AutomatedSession {
-                session: TestSession {
-                    peer_host: Some(Arc::clone(&host)),
-                    ..TestSession::new(false)
-                },
-                ..AutomatedSession::new()
-            };
-            session.script(WATCHER, &[IDLE_TRIGGER], &[ARM_ALWAYS], LOG_BODY);
-            let handle = session.spawn(AutomationsConfig::default()).await;
-            let automations = handle.automations.current().expect(NO_AUTOMATIONS);
+            let session = AutomatedSession::serving(TestSession {
+                peer_host: Some(Arc::clone(&host)),
+                ..TestSession::new(false)
+            });
+            session.script(WATCHER, &[IDLE_TRIGGER], &[ARM_AT_SPAWN], LOG_BODY);
+            let handle = session.spawn(HooksConfig::default()).await;
+            let hooks = handle.hooks.current().expect(NO_HOOKS);
             handle
                 .peer()
                 .current()
@@ -13272,7 +13236,7 @@ mod tests {
             handle.queue.prompt(prompt(PROMPT)).unwrap();
 
             let idle = firing(&handle.automation_events, WATCHER, FiringStatus::Completed).await;
-            let EventDetail::Idle(detail) = fired_on(&automations, &idle.fire_id).await else {
+            let EventDetail::Idle(detail) = fired_on(&hooks, &idle.fire_id).await else {
                 panic!("{IDLE_CARRIES_WORK}");
             };
             eof(handle).await;
@@ -13290,10 +13254,10 @@ mod tests {
     fn a_claimed_goal_is_set_before_its_turn() {
         smol::block_on(async {
             let session = AutomatedSession::new();
-            session.script(GOALS, &[ARMED_TRIGGER], &[ARM_ALWAYS], &goal_body());
+            session.script(GOALS, &[ARMED_TRIGGER], &[ARM_AT_SPAWN], &goal_body());
             let (_responses, rx) = flume::unbounded();
             *session.session.provider.responses.lock().unwrap() = Some(rx);
-            let handle = session.spawn(AutomationsConfig::default()).await;
+            let handle = session.spawn(HooksConfig::default()).await;
 
             session.session.started.recv_async().await.unwrap();
             let active = handle.goal.active_condition();
@@ -13307,23 +13271,18 @@ mod tests {
     fn a_goal_the_turn_rate_holds_waits_for_the_clock_and_a_refusal_reaches_the_host() {
         smol::block_on(async {
             let session = AutomatedSession::new();
-            session.script(COURIER, &[ARMED_TRIGGER], &[ARM_ALWAYS], &message_body());
-            session.script(GOALS, &[IDLE_TRIGGER], &[ARM_ALWAYS], &goal_body());
+            session.script(COURIER, &[ARMED_TRIGGER], &[ARM_AT_SPAWN], &message_body());
+            session.script(GOALS, &[IDLE_TRIGGER], &[ARM_AT_SPAWN], &goal_body());
             let handle = session
-                .spawn(AutomationsConfig {
+                .spawn(HooksConfig {
                     turns_per_hour: 1,
-                    ..AutomationsConfig::default()
+                    ..HooksConfig::default()
                 })
                 .await;
-            let automations = handle.automations.current().expect(NO_AUTOMATIONS);
+            let hooks = handle.hooks.current().expect(NO_HOOKS);
             let claimed = firing(&handle.automation_events, GOALS, FiringStatus::Completed).await;
-            barrier(&automations).await;
-            let waits: Vec<_> = automations
-                .state()
-                .outbox
-                .iter()
-                .map(|item| item.wait)
-                .collect();
+            barrier(&hooks).await;
+            let waits: Vec<_> = hooks.state().outbox.iter().map(|item| item.wait).collect();
             assert!(
                 matches!(waits[..], [Some(WaitReason::TurnRateFull { .. })]),
                 "{HELD_UNTIL_CLOCK}"

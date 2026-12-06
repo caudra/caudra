@@ -1,0 +1,118 @@
+//! How an arming is authorized: the exact registration it arms, the permission input every
+//! check weighs, and whether a person approved it or the rules settled it without asking.
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use super::entry::HookEntry;
+use crate::tools::native::hook::ARM_SCOPE_PREFIX;
+
+const ARM_ACTION: &str = "arm";
+const REGISTRATION_SEPARATOR: char = '@';
+/// What settles an arming in a session without permission rules to weigh, such as a test's.
+pub const UNCHECKED: &str = "no permission rules";
+
+/// How the session's mode and rules stand on an arming, weighed without asking anyone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArmStanding {
+    /// The mode or a rule lets it run, named by what did.
+    Allows(&'static str),
+    /// Only an answer to a prompt settles it.
+    Asks,
+    Denies,
+}
+
+/// The session's permission rules as every arming, firing and delivery weighs them.
+pub trait HookRules: Send + Sync {
+    /// How the rules stand on an arming with permission `scope` and `input`. Fails closed.
+    fn standing(&self, scope: &str, input: &Value) -> ArmStanding;
+
+    /// Whether `by`, which settled an arming without a person and which no rule stands for,
+    /// such as Auto mode's screening or autopilot, is still what the session runs under.
+    fn still_settles(&self, by: &str) -> bool;
+}
+
+/// One registration as the gateway reviews it, before anyone approved it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ArmReview {
+    pub name: String,
+    pub registration: String,
+    /// The permission input every check of this registration weighs: the effective spec,
+    /// its header with events and limits, and the args.
+    pub input: Value,
+}
+
+/// What the tool's gateway settled for the registration it reviewed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArmApproval {
+    pub registration: String,
+    /// What settled it without a person, `None` when a person answered the prompt.
+    pub silent: Option<String>,
+}
+
+/// An authorized arming, kept with its binding so every firing and delivery weighs the same
+/// input again.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArmAuthorization {
+    pub registration: String,
+    pub input: Value,
+    /// What settled it without a person, such as YOLO or an allow rule; `None` when a person
+    /// approved it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub silent: Option<String>,
+}
+
+impl ArmReview {
+    /// The registration of `entry` armed with `args` as given.
+    pub fn new(entry: &HookEntry, args: &Value) -> Self {
+        let name = entry.meta.name.clone();
+        let registration = entry.spec.registration(args);
+        let action = &entry.spec.action;
+        let input = json!({
+            "action": ARM_ACTION,
+            "name": name,
+            "registration": registration,
+            "kind": action.kind().as_str(),
+            action.kind().as_str(): action.text(),
+            "meta": entry.meta,
+            "args": args,
+        });
+        Self {
+            name,
+            registration,
+            input,
+        }
+    }
+
+    pub fn scope(&self) -> String {
+        arm_scope(&self.name, &self.registration)
+    }
+
+    pub fn authorized(self, silent: Option<String>) -> ArmAuthorization {
+        ArmAuthorization {
+            registration: self.registration,
+            input: self.input,
+            silent,
+        }
+    }
+}
+
+impl ArmAuthorization {
+    pub fn scope(&self, name: &str) -> String {
+        arm_scope(name, &self.registration)
+    }
+}
+
+/// The permission scope of one registration, `hook:<name>@<registration>`. A remembered
+/// approval keeps it whole, so it covers that registration only, while a configured
+/// `hook:<name>` rule covers every registration of the name.
+pub fn arm_scope(name: &str, registration: &str) -> String {
+    format!("{ARM_SCOPE_PREFIX}{name}{REGISTRATION_SEPARATOR}{registration}")
+}
+
+/// The configured scope `hook:<name>` widened to every registration of the name.
+pub fn registrations_of(scope: &str) -> Option<String> {
+    let name = scope.strip_prefix(ARM_SCOPE_PREFIX)?;
+    (!name.is_empty() && !name.contains(['*', REGISTRATION_SEPARATOR]))
+        .then(|| format!("{scope}{REGISTRATION_SEPARATOR}"))
+}

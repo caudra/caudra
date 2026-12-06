@@ -11,21 +11,20 @@ use caudra_agent::context::ContextKey;
 use caudra_agent::native::{CopiedQueue, Project, QueueAsk, TaskAsk, WirePeerCommand};
 use caudra_agent::session::anchor::HistoryAnchor;
 use caudra_agent::session::control::{
-    AgentCommand, AsideAsk, AsidePrompt, AsideRequest, AutomationControl, AutomationFuture,
-    AutopilotReceipt, AutopilotRequest, CancelTarget, ControlCapabilities, ControlError,
-    ControlReply, ControllerHold, ForkDraft, GoalRequest, HoldChange, HostFork, HostForking,
-    HostImplemented, HostImplementing, LiveCommand, ModeModel, ModeSelected, PlanImplementation,
-    QueueAdmission, QueueListing, QueueOutcome, QueuePrompt, QueueRequest, QueueWithdrawal,
-    QueuedMessage, Restored, RunControl, SessionCommand, SessionControl, SessionModel,
-    SessionRequest, TaskControl, TaskFuture, TaskGuideReceipt, TaskOperation, TaskTarget,
-    Transition, TransitionReceipt, UnsupportedControl, VacateHook, VacateRequest,
-    WorkspaceRebindTarget,
+    AgentCommand, AsideAsk, AsidePrompt, AsideRequest, AutopilotReceipt, AutopilotRequest,
+    CancelTarget, ControlCapabilities, ControlError, ControlReply, ControllerHold, ForkDraft,
+    GoalRequest, HoldChange, HookControl, HookFuture, HostFork, HostForking, HostImplemented,
+    HostImplementing, LiveCommand, ModeModel, ModeSelected, PlanImplementation, QueueAdmission,
+    QueueListing, QueueOutcome, QueuePrompt, QueueRequest, QueueWithdrawal, QueuedMessage,
+    Restored, RunControl, SessionCommand, SessionControl, SessionModel, SessionRequest,
+    TaskControl, TaskFuture, TaskGuideReceipt, TaskOperation, TaskTarget, Transition,
+    TransitionReceipt, UnsupportedControl, VacateHook, VacateRequest, WorkspaceRebindTarget,
 };
 use caudra_agent::session::query::SessionQuery;
 use caudra_agent::session::{ModelSlot, SessionEvents};
 use caudra_agent::{AgentInput, McpCommand, PromptAdmission, QueueDelivery, TaskCard};
-use caudra_automation::request::{AutomationRequest, SessionSignal};
-use caudra_automation::snapshot::PauseSource;
+use caudra_hooks::request::{HookRequest, SessionSignal};
+use caudra_hooks::snapshot::PauseSource;
 
 use super::answers::{query_answer, thinking_config, unexpected};
 use super::client::{Asking, Requests, flush_asks};
@@ -345,7 +344,7 @@ impl RemoteControl {
                     Ok(())
                 }
             },
-            SessionCommand::AutomationSignal { signal, reply } => self.ask(
+            SessionCommand::HookSignal { signal, reply } => self.ask(
                 wire_signal(signal).map(|signal| Op::AutomationSignal { signal }),
                 reply,
                 done,
@@ -804,7 +803,7 @@ impl SessionControl for RemoteControl {
             SessionRequest::ResumeInterrupted { reply } => {
                 self.ask(Ok(WireOperation::ResumeInterrupted), reply, done)
             }
-            SessionRequest::Automation { request, reply } => self.ask(
+            SessionRequest::Hook { request, reply } => self.ask(
                 Ok(WireOperation::Automation { request }),
                 reply,
                 |outcome| match outcome {
@@ -835,8 +834,8 @@ impl TaskControl for RemoteControl {
     }
 }
 
-impl AutomationControl for RemoteControl {
-    fn automation_control(&self, request: AutomationRequest) -> AutomationFuture {
+impl HookControl for RemoteControl {
+    fn hook_control(&self, request: HookRequest) -> HookFuture {
         let asking = self.submit(WireOperation::Automation { request });
         Box::pin(async move {
             match asking?.outcome().await? {
@@ -846,7 +845,7 @@ impl AutomationControl for RemoteControl {
         })
     }
 
-    fn automation_signal(&self, signal: SessionSignal) {
+    fn hook_signal(&self, signal: SessionSignal) {
         if let Ok(signal) = wire_signal(signal) {
             let _ = self.submit(WireOperation::AutomationSignal { signal });
         }
@@ -944,7 +943,7 @@ fn wire_signal(signal: SessionSignal) -> Result<WireAutomationSignal, ControlErr
         SessionSignal::Pause {
             by: PauseSource::User,
         } => Ok(WireAutomationSignal::Pause),
-        _ => Err(ControlError::Unsupported(UnsupportedControl::Automation)),
+        _ => Err(ControlError::Unsupported(UnsupportedControl::Hook)),
     }
 }
 
@@ -978,7 +977,7 @@ fn wire_hold(hold: ControllerHold) -> WireHold {
     match hold {
         ControllerHold::NextTurn(ready) => WireHold::NextTurn { ready },
         ControllerHold::AutomaticRuns { ready, heard } => WireHold::AutomaticRuns { ready, heard },
-        ControllerHold::AutomationDelivery(ready) => WireHold::AutomationDelivery { ready },
+        ControllerHold::HookDelivery(ready) => WireHold::AutomationDelivery { ready },
         ControllerHold::Peer { blocked, paused } => WireHold::Peer { blocked, paused },
         ControllerHold::Submissions { prompt, goal } => WireHold::Submissions { prompt, goal },
         ControllerHold::Dispatch(allowed) => WireHold::Dispatch { allowed },
@@ -1362,8 +1361,8 @@ mod tests {
         "mcp_shutdown"
     )]
     #[test_case(
-        || refusal(|reply| SessionCommand::AutomationSignal { signal: SessionSignal::Saved, reply }),
-        UnsupportedControl::Automation ;
+        || refusal(|reply| SessionCommand::HookSignal { signal: SessionSignal::Saved, reply }),
+        UnsupportedControl::Hook ;
         "derived_signal"
     )]
     fn a_remote_tab_refuses_what_its_host_keeps_by_name(
@@ -1546,8 +1545,8 @@ mod tests {
         "task"
     )]
     #[test_case(
-        SessionRequest::Automation { request: AutomationRequest::List, reply: ControlReply::ignored() },
-        WireOperation::Automation { request: AutomationRequest::List } ;
+        SessionRequest::Hook { request: HookRequest::List, reply: ControlReply::ignored() },
+        WireOperation::Automation { request: HookRequest::List } ;
         "automation"
     )]
     #[test_case(

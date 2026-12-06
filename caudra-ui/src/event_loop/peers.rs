@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::future::Future;
 use std::mem;
 use std::path::{Path, PathBuf};
@@ -41,7 +41,6 @@ use crate::AppSession;
 use crate::agent::{Answer, FollowedPeer};
 use crate::app::step::{RESERVATION_ABANDONED, Step};
 use crate::app::{App, ResetReservation};
-use crate::components::automation_inspector::REREAD_EVERY;
 use crate::components::command::SourceValue;
 use crate::components::command::grammar::Source;
 use crate::components::command::words::{
@@ -123,7 +122,6 @@ pub(super) struct PeerRegistration {
     setup: Option<Load<u64, Vec<SetupLine>>>,
     history: HistoryLoads,
     work_facts: WorkFacts,
-    online: OnlineSessions,
     catch_up: Option<Task<()>>,
     group_command: Option<Load<(), String>>,
     /// The descriptor as the tab last saw it, so a change of its controls voids the reviews.
@@ -217,14 +215,6 @@ impl WorkFacts {
     }
 }
 
-/// The sessions the live directory lists, by id, read for the automation inspector's online
-/// marks while it is open.
-#[derive(Default)]
-struct OnlineSessions {
-    load: Option<Load<(), HashSet<String>>>,
-    polled: Option<Instant>,
-}
-
 impl PeerRegistration {
     fn new(session: FollowedPeer) -> Self {
         let mut registration = Self {
@@ -237,7 +227,6 @@ impl PeerRegistration {
             setup: None,
             history: HistoryLoads::default(),
             work_facts: WorkFacts::default(),
-            online: OnlineSessions::default(),
             catch_up: None,
             group_command: None,
         };
@@ -384,40 +373,6 @@ impl PeerRegistration {
         );
         dirty
     }
-
-    /// Hands an open automation inspector the sessions the live directory lists, read again
-    /// every `REREAD_EVERY` while it stays open, and at once when it opens again.
-    fn sync_online(&mut self, app: &mut App) {
-        let online = &mut self.online;
-        if !app.automation_inspector_open() {
-            *online = OnlineSessions::default();
-            return;
-        }
-        match poll_load(&mut online.load, Some(&())) {
-            Some((_, Ok(sessions))) => app.set_automation_online(sessions),
-            Some((_, Err(error))) => {
-                debug!(session = %self.session.session_id(), %error, "live peer directory not read");
-            }
-            None => {}
-        }
-        let now = Instant::now();
-        if online.load.is_some()
-            || online
-                .polled
-                .is_some_and(|at| now.saturating_duration_since(at) < REREAD_EVERY)
-        {
-            return;
-        }
-        online.polled = Some(now);
-        let listing = self.session.list();
-        online.load = Some(Load::start((), async move {
-            let peers = listing.await?;
-            Ok(peers
-                .into_iter()
-                .map(|peer| peer.session_id.to_string())
-                .collect())
-        }));
-    }
 }
 
 /// The answer to `wanted`, once it has come. A load that asked anything else
@@ -541,9 +496,8 @@ impl SessionRuntime {
             .map(|handle| handle_address(&handle))
     }
 
-    /// Hands the automations the consumer groups the registration has now, the paused work
-    /// once the history changed, and the sessions the live directory lists to an open
-    /// inspector; none of these while messaging is off. Version polls go out every
+    /// Hands the hooks the consumer groups the registration has now and the paused work once
+    /// the history changed; neither while messaging is off. Version polls go out every
     /// `HISTORY_POLL`, off the loop.
     pub(super) fn sync_peer_facts(&mut self) {
         let Some(peer) = &mut self.peer else {
@@ -551,7 +505,6 @@ impl SessionRuntime {
             return;
         };
         self.app.set_automation_groups(peer.session.groups());
-        peer.sync_online(&mut self.app);
         let facts = &mut peer.work_facts;
         match poll_load(&mut facts.load, Some(&())) {
             Some((_, Ok(Some((version, work))))) => {

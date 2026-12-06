@@ -1,4 +1,4 @@
-use super::automation_runtime::LinkedAutomations;
+use super::hook_runtime::LinkedAutomations;
 use super::remote_tasks::Following;
 use super::{AUTH_REQUEST, pending_answer};
 use std::cell::RefCell;
@@ -17,11 +17,11 @@ use caudra_agent::native::{QueueAsk, RemoteTasks, WireTaskSections};
 use caudra_agent::prompt::profile::BUILTIN_PROFILE_NAME;
 use caudra_agent::restart::NUDGE_OPEN;
 use caudra_agent::session::control::{
-    AgentCommand, AutomationControl, AutomationFuture, AutopilotRequest, ContinuationOutcome,
-    ControlCapabilities, ControlError, ControlReply, GoalAdmission, GoalRequest, ModeModel,
-    QueueControl, QueueLane, QueueOutcome, QueuePrompt, QueueRefusal, QueueRequest, RunControl,
-    SessionCommand, SessionControl, SessionRequest, TaskControl, TaskFuture, TaskGuideReceipt,
-    TaskGuideState, TaskOperation, TaskTarget, Transition, TransitionReceipt,
+    AgentCommand, AutopilotRequest, ContinuationOutcome, ControlCapabilities, ControlError,
+    ControlReply, GoalAdmission, GoalRequest, HookControl, HookFuture, ModeModel, QueueControl,
+    QueueLane, QueueOutcome, QueuePrompt, QueueRefusal, QueueRequest, RunControl, SessionCommand,
+    SessionControl, SessionRequest, TaskControl, TaskFuture, TaskGuideReceipt, TaskGuideState,
+    TaskOperation, TaskTarget, Transition, TransitionReceipt,
 };
 use caudra_agent::session::query::{QueryAnswer, Revisioned, SessionQuery};
 use caudra_agent::session::scheduler::DeliveryReport;
@@ -38,10 +38,10 @@ use caudra_agent::{
     TaskProvenance,
 };
 use caudra_agent::{BatchToolStatus, SubagentActivity, ToolDoneEvent, ToolOutput};
-use caudra_automation::event::StartedBy;
-use caudra_automation::request::{AutomationRequest, SessionSignal};
-use caudra_automation::snapshot::PauseSource;
 use caudra_config::{AutopilotConfig, FeatureFlags, ResumeInterrupted};
+use caudra_hooks::event::StartedBy;
+use caudra_hooks::request::{HookRequest, SessionSignal};
+use caudra_hooks::snapshot::PauseSource;
 use caudra_lua::EventHandle;
 use caudra_providers::provider::{BoxFuture, Provider};
 use caudra_providers::{
@@ -4549,13 +4549,13 @@ impl TaskControl for CommandHook {
     }
 }
 
-impl AutomationControl for CommandHook {
-    fn automation_control(&self, request: AutomationRequest) -> AutomationFuture {
-        self.runtime.automation_control(request)
+impl HookControl for CommandHook {
+    fn hook_control(&self, request: HookRequest) -> HookFuture {
+        self.runtime.hook_control(request)
     }
 
-    fn automation_signal(&self, signal: SessionSignal) {
-        self.runtime.automation_signal(signal);
+    fn hook_signal(&self, signal: SessionSignal) {
+        self.runtime.hook_signal(signal);
     }
 }
 

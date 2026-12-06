@@ -2,7 +2,6 @@
 
 mod annotations;
 mod app_http;
-mod automation_http;
 mod changes;
 mod code_intel_tool;
 mod documents;
@@ -17,7 +16,6 @@ mod shell_record_scope;
 mod websearch;
 
 pub use app_http::app_transport;
-pub use automation_http::{AutomationHttpClient, automation_http_client};
 pub use changes::{ChangeInventory, LocalChangeStore, LocalChangeStores, PreparedStoreCleanup};
 use code_intel_tool::{CODE_INTEL_CONTRACT, CodeIntelTool};
 use documents::EngineDocumentExtractor;
@@ -763,7 +761,7 @@ impl<T: Tool> Tool for PresentedLocalTool<T> {
     }
 }
 
-/// The outbound proxy for the web tools and automations' `http()`, read from the
+/// The outbound proxy for the web tools and apps' `ctx.http`, read from the
 /// process environment or the global `.env`, never from a project's `.env`.
 ///
 /// Workcell already forwards these variables to every `shell` child, so without

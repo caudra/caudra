@@ -9,7 +9,6 @@
 //! renders directly, instead of a `BufferSnapshot` that has to be repainted by
 //! the Lua thread on every load, click, and theme change.
 
-pub mod automation;
 pub mod batch;
 pub mod browser;
 pub mod code;
@@ -17,6 +16,7 @@ pub mod docs;
 pub mod drawing;
 mod drawing_export;
 pub mod graph;
+pub mod hook;
 pub mod html_render;
 pub mod image_generate;
 pub(crate) mod media_diff_call;
@@ -173,11 +173,11 @@ fn entries(
             graph::DESCRIPTION,
         ));
     }
-    if features.enabled(Feature::Automations) {
+    if features.enabled(Feature::Hooks) {
         entries.push(entry(
-            automation::AutomationTool,
+            hook::HookTool,
             ToolEffect::Mutating,
-            automation::DESCRIPTION,
+            hook::DESCRIPTION,
         ));
     }
     if features.enabled(Feature::AgentMessaging) {
@@ -413,7 +413,7 @@ pub(crate) mod tests {
         }
     }
 
-    #[test_case(Feature::Automations, crate::tools::AUTOMATION_TOOL_NAME; "automation")]
+    #[test_case(Feature::Hooks, crate::tools::HOOK_TOOL_NAME; "hook")]
     #[test_case(Feature::Graphs, crate::tools::native::graph::NAME; "graph")]
     fn experimental_tool_registers_only_when_its_experiment_is_on(feature: Feature, name: &str) {
         let registers = |features| {
@@ -426,7 +426,7 @@ pub(crate) mod tests {
     }
 
     #[test_case(FeatureFlags::NONE, false; "disabled")]
-    #[test_case(FeatureFlags::NONE.with(Feature::Automations), false; "independent_of_automations")]
+    #[test_case(FeatureFlags::NONE.with(Feature::Hooks), false; "independent_of_hooks")]
     #[test_case(FeatureFlags::NONE.with(Feature::AgentMessaging), true; "enabled")]
     fn messaging_registers_only_when_its_experiment_is_on(features: FeatureFlags, enabled: bool) {
         let entries = entries(skill::SkillTool::global(), features);

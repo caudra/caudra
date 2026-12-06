@@ -2,7 +2,7 @@
 //! [`AgentEvent`] variant, built by an exhaustive match, so a new event fails
 //! to compile until the wire carries it.
 
-use caudra_automation::snapshot::AutomationEvent;
+use caudra_hooks::snapshot::HookEvent;
 use caudra_providers::credentials::{
     CredentialExhaustion, CredentialSwitch, Reroute, RoutedCredential,
 };
@@ -285,7 +285,7 @@ pub enum WireEvent {
         thinking: Option<String>,
     },
     SessionState(Box<WireSessionStateChange>),
-    Automation(Box<AutomationEvent>),
+    Hook(Box<HookEvent>),
     ModelRerouted(Box<Reroute>),
     Error {
         message: String,
@@ -933,7 +933,7 @@ impl Project for AgentEvent {
                 thinking: thinking.clone(),
             },
             Self::SessionState(change) => WireEvent::SessionState(change.project()),
-            Self::Automation(event) => WireEvent::Automation(event.clone()),
+            Self::Hook(event) => WireEvent::Hook(event.clone()),
             Self::ModelRerouted(reroute) => WireEvent::ModelRerouted(reroute.clone()),
             Self::Error { message } => WireEvent::Error {
                 message: message.clone(),
@@ -1384,7 +1384,7 @@ impl FromWire for AgentEvent {
                 Self::SettingsChanged { model, thinking }
             }
             WireEvent::SessionState(change) => Self::SessionState(FromWire::from_wire(change)?),
-            WireEvent::Automation(event) => Self::Automation(FromWire::from_wire(event)?),
+            WireEvent::Hook(event) => Self::Hook(FromWire::from_wire(event)?),
             WireEvent::ModelRerouted(reroute) => Self::ModelRerouted(FromWire::from_wire(reroute)?),
             WireEvent::Error { message } => Self::Error { message },
             WireEvent::PermissionRequest(request) => {
@@ -2102,7 +2102,7 @@ pub(crate) mod tests {
             AgentEvent::SessionState(Box::new(SessionStateChange::Title {
                 title: TEXT.to_owned(),
             })),
-            AgentEvent::Automation(Box::new(AutomationEvent::SaveSession)),
+            AgentEvent::Hook(Box::new(HookEvent::SaveSession)),
             AgentEvent::ModelRerouted(Box::new(
                 serde_json::from_value(json!({
                     "from": MODEL, "to": MODEL, "reason": { "reason": "home" }, "cached_tokens": 3,

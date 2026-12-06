@@ -58,7 +58,7 @@ pub enum Source {
     ThinkingLevels,
     Tasks,
     TasksOrShells,
-    Automations,
+    Hooks,
     Directories,
     Files,
     DocsAddresses,

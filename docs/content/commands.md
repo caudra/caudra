@@ -55,7 +55,7 @@ A command with an Experiment entry exists only while that switch is on under `[e
 | `/messages` | `[help\|approve\|reject\|inbound]` | Review held peer messages and manage this session's inbound policy | Main only | `agent_messaging` |
 | `/topics` | `[help\|subscribe\|unsubscribe\|broadcast]` | Browse peer topic messages, or change this session's topic subscriptions | Main only | `agent_messaging` |
 | `/groups` | `[help\|join\|leave\|retry\|pause\|cancel]` | List consumer groups and this session's work, join or leave a group, or retry, pause, or cancel a work item | Main only | `agent_messaging` |
-| `/automations` | `[arm\|disarm]` | Inspect, trust, and pause automations, or arm and disarm one | Main only | `automations` |
+| `/hooks` | `[arm\|disarm]` | List this session's hooks, pause them, or arm and disarm one | Main only | `hooks` |
 | `/sessions` | `[move\|migrate]` | Browse and switch sessions, or move them to another directory |  |  |
 | `/rename` | `<title>` | Rename the current session |  |  |
 | `/fork` |  | Fork the session into a new one at its latest message | Main only |  |

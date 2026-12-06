@@ -9,8 +9,8 @@ use caudra_agent::peers::setup::HubReach;
 use caudra_agent::peers::{
     AssignedWork, ChannelPage, ChannelSummary, HeldReview, HistoryVersion, ManagedWork,
     MessageChannel, PeerAnswer, PeerCommand, PeerDecision, PeerDecisionResult, PeerDescriptor,
-    PeerInboxSnapshot, PeerInfo, PeerReviewToken, PeerSession, PeerSummary, SkippedWork,
-    WorkAction, WorkGroup, WorkNotice, WorkReported,
+    PeerInboxSnapshot, PeerReviewToken, PeerSession, PeerSummary, SkippedWork, WorkAction,
+    WorkGroup, WorkNotice, WorkReported,
 };
 use caudra_agent::session::control::{ControlError, ControlReply, SessionCommand, SessionControl};
 use caudra_config::InboundPolicy;
@@ -227,18 +227,6 @@ impl FollowedPeer {
         };
         let live = live.clone();
         Some(async move { live.hub_reach().await })
-    }
-
-    pub(crate) fn list(
-        &self,
-    ) -> impl Future<Output = Result<Vec<PeerInfo>, String>> + Send + 'static {
-        let peer = self.clone();
-        async move {
-            match peer {
-                Self::Live(live) => live.list().await,
-                Self::Copied(copy) => copy.peer.list().await,
-            }
-        }
     }
 
     pub(crate) fn owned_work(

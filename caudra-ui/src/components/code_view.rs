@@ -4791,9 +4791,9 @@ mod tests {
     use caudra_agent::tools::native::peers::{LIST_NAME, READ_NAME};
     use caudra_agent::tools::profile_policy::PLAN_TOOL_NAME;
     use caudra_agent::tools::{
-        AUTOMATION_TOOL_NAME, BATCH_TOOL_NAME, CODE_TOOL_NAME, EXECUTION_ENVIRONMENT_TOOL_NAME,
-        FILE_GREP_TOOL_NAME, FILE_READ_TOOL_NAME, MEMORY_TOOL_NAME, SKILL_TOOL_NAME,
-        TASK_TOOL_NAME, TOOL_OUTPUT_TOOL_NAME, ToolEffect, VIEW_IMAGE_TOOL_NAME,
+        BATCH_TOOL_NAME, CODE_TOOL_NAME, EXECUTION_ENVIRONMENT_TOOL_NAME, FILE_GREP_TOOL_NAME,
+        FILE_READ_TOOL_NAME, HOOK_TOOL_NAME, MEMORY_TOOL_NAME, SKILL_TOOL_NAME, TASK_TOOL_NAME,
+        TOOL_OUTPUT_TOOL_NAME, ToolEffect, VIEW_IMAGE_TOOL_NAME,
     };
     use caudra_agent::types::{Answer, Answerer, QuestionOption};
     use caudra_agent::{
@@ -9614,7 +9614,7 @@ mod tests {
     #[test_case(EXECUTION_ENVIRONMENT_TOOL_NAME, ToolEffect::ReadOnly => true; "environment")]
     #[test_case(LIST_NAME, ToolEffect::ReadOnly => true; "session_list")]
     #[test_case(READ_NAME, ToolEffect::ReadOnly => true; "topic")]
-    #[test_case(AUTOMATION_TOOL_NAME, ToolEffect::ReadOnly => true; "automation")]
+    #[test_case(HOOK_TOOL_NAME, ToolEffect::ReadOnly => true; "automation")]
     #[test_case(MEMORY_TOOL_NAME, ToolEffect::ReadOnly => true; "memory_read")]
     #[test_case(MEMORY_TOOL_NAME, ToolEffect::Mutating => false; "memory_write")]
     #[test_case(PLAN_TOOL_NAME, ToolEffect::ReadOnly => true; "plan_read")]

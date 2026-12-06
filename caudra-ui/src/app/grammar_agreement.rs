@@ -4,8 +4,8 @@ use caudra_providers::ThinkingConfig;
 use caudra_storage::thinking::EFFORT_LEVELS;
 use test_case::test_case;
 
-use super::automation::parse_automations_command;
 use super::autopilot::{AutopilotCommand, parse_autopilot_command};
+use super::hooks::parse_hooks_command;
 use super::tasks::parse_task_command;
 use super::{is_goal_clear, search_tab};
 use crate::components::command::grammar::{ArgKind, Subcommand};
@@ -90,12 +90,9 @@ fn every_goal_subcommand_is_one_goal_reads() {
 }
 
 #[test]
-fn every_automations_subcommand_parses() {
-    for (_, line) in lines("/automations") {
-        assert!(
-            matches!(parse_automations_command(&line), Ok(Some(_))),
-            "{line}"
-        );
+fn every_hooks_subcommand_parses() {
+    for (_, line) in lines("/hooks") {
+        assert!(matches!(parse_hooks_command(&line), Ok(Some(_))), "{line}");
     }
 }
 

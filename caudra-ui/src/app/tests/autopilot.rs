@@ -12,9 +12,9 @@ use caudra_agent::permissions::{AutopilotNote, PermissionRequest};
 use caudra_agent::session::control::{ClientImplement, RunController};
 use caudra_agent::types::{Answerer, AutopilotEvent};
 use caudra_agent::{AgentEvent, DoneReason, GoalVerdict};
-use caudra_automation::event::{AutopilotView, InputKind, SessionStatus, StartedBy};
-use caudra_automation::snapshot::PauseSource;
 use caudra_config::{AutopilotConfig, ToolKey};
+use caudra_hooks::event::{AutopilotView, InputKind, SessionStatus, StartedBy};
+use caudra_hooks::snapshot::PauseSource;
 use caudra_providers::{AutopilotMessageKind, AutopilotOrigin, Message, TokenUsage};
 use caudra_storage::autopilot::{
     AutopilotEnd, AutopilotStopper, StoredAutopilotDecision, StoredAutopilotEngagement,
@@ -24,11 +24,11 @@ use caudra_storage::sessions::SessionDatabase;
 use crossterm::event::{KeyCode, KeyEvent};
 use test_case::test_case;
 
-use super::automation_runtime::{
+use super::goal_log::{EVALUATION as GOAL_EVALUATION, check as goal_check};
+use super::hook_runtime::{
     LinkedAutomations, cancel_the_question, press_ctrl_c_during_a_run,
     press_esc_twice_during_a_run, start_a_run,
 };
-use super::goal_log::{EVALUATION as GOAL_EVALUATION, check as goal_check};
 use super::{
     App, BlockKind, HANDOFF_PLAN_CONTENT, Msg, Notification, PaneState, PaneStatus, PlanState,
     Status, agent_msg, btw_ready_app, btw_ready_like, build_app, cancel_app, click_status,
@@ -37,10 +37,10 @@ use super::{
 };
 use crate::AppSession;
 use crate::app::Mode;
-use crate::app::automation::InputWait;
 use crate::app::autopilot::{
     ENDED_ROW, ENGAGED_ROW, NOT_ENGAGED_MSG, PLAN_LEFT_TO_YOU, decision_body, ended_row,
 };
+use crate::app::hooks::InputWait;
 use crate::components::audit_log::{PanelTab, ROW_NOT_LOADED};
 use crate::components::autopilot_panel::{
     ANSWERED_TAG, CANCELLED_TAG, DENIED_UNATTENDED_TAG, ENGAGED_STATE, ENGAGEMENT_HEADER,

@@ -10,7 +10,7 @@
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use caudra_automation::event::StartedBy;
+use caudra_hooks::event::StartedBy;
 use caudra_providers::AutomationEventOrigin;
 use caudra_storage::id::ControllerId;
 use caudra_storage::sessions::{PendingConversationRevert, UnrecordedCall};
@@ -611,7 +611,7 @@ mod tests {
     use super::*;
     use crate::session::scheduler::STOP_FAILED_REFUSAL;
 
-    const AUTOMATION: &str = "nightly";
+    const HOOK: &str = "nightly";
     const FIRE_ID: &str = "fire-1";
     const FIRST_RUN: u64 = 4;
     const LATER_RUN: u64 = 6;
@@ -643,8 +643,8 @@ mod tests {
             run_id,
             started: Instant::now(),
             automatic: true,
-            started_by: Some(StartedBy::Automation {
-                automation: AUTOMATION.to_owned(),
+            started_by: Some(StartedBy::Hook {
+                hook: HOOK.to_owned(),
                 fire_id: FIRE_ID.to_owned(),
             }),
             closes_interruption: false,
@@ -734,7 +734,7 @@ mod tests {
         let wire = json(&WireTabReport::RunStarted(run(FIRST_RUN).project()));
         assert_eq!(
             wire["body"]["started_by"],
-            json!({ "kind": "automation", "automation": AUTOMATION, "fire_id": FIRE_ID }),
+            json!({ "kind": "hook", "hook": HOOK, "fire_id": FIRE_ID }),
             "{STARTER_LOST}"
         );
     }
@@ -780,7 +780,7 @@ mod tests {
     fn a_prompt_of_the_attachments_own_controller_reports_as_its_own() {
         let runtime = TabReportChannels::default();
         let own = controller(ASKER);
-        let other = controller(AUTOMATION);
+        let other = controller(HOOK);
         let reports = TabReports::new(&runtime, Some(own.id));
         runtime.person_prompts.publish(&Some(own));
         runtime.person_prompts.publish(&Some(other.clone()));

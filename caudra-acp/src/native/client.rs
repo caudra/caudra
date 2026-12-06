@@ -525,9 +525,7 @@ async fn follow(
                 .map_err(Into::into),
             Downstream::Goal(frame) => copy.goals(&frame, &reader).await.map_err(Into::into),
             Downstream::Tasks(frame) => copy.tasks(&frame, &reader).await.map_err(Into::into),
-            Downstream::Automations(frame) => {
-                copy.automations(&frame, &reader).await.map_err(Into::into)
-            }
+            Downstream::Automations(frame) => copy.hooks(&frame, &reader).await.map_err(Into::into),
             Downstream::Queue(number, frame) => copy
                 .queue(number, &frame, &reader)
                 .await

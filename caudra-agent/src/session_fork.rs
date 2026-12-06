@@ -256,7 +256,7 @@ pub fn before_prompt(items: &[HistoryItem], message: MessageId) -> Option<Before
 }
 
 /// The message the user prompted last among `items`: the newest typed turn,
-/// never a delivery from a task, automation, autopilot or peer.
+/// never a delivery from a task, hook, autopilot or peer.
 pub fn last_prompt(items: &[HistoryItem]) -> Option<MessageId> {
     items.iter().rev().find_map(|item| match &item.kind {
         HistoryItemKind::User {

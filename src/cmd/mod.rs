@@ -481,9 +481,6 @@ fn configure_native_tools(config: &Config) {
     if agent.builtin_skills.plugin_dev && agent.features.enabled(Feature::LuaPlugins) {
         install_builtin_skill(caudra_lua::docs_render::plugin_dev_skill());
     }
-    if agent.builtin_skills.automation_dev && agent.features.enabled(Feature::Automations) {
-        install_builtin_skill(caudra_agent::automation::skill::automation_dev_skill());
-    }
     switch_builtin_skill(
         agent.features.enabled(Feature::Apps),
         caudra_agent::apps::skill::app_dev_skill(),
@@ -574,9 +571,6 @@ fn require_requested_features(cli: &Cli) -> Result<(), FeatureDisabled> {
     let features = cli.startup.features;
     if cli.requests_messaging() {
         features.require(Feature::AgentMessaging)?;
-    }
-    if !cli.automations.is_empty() {
-        features.require(Feature::Automations)?;
     }
     match &cli.command {
         Some(Command::Message {
@@ -902,7 +896,6 @@ mod tests {
     const MESSAGING_NAME: &str = "ci-watcher";
     const MESSAGING_TOPIC: &str = "ci.**";
     const MESSAGING_GROUP: &str = "reviewers";
-    const AUTOMATION_ARMING: &str = r#"goal-chain={"goals":["The login tests pass"]}"#;
     const GLOBAL_TOML: &str = "config/caudra.toml";
     const GLOBAL_LUA: &str = "config/init.lua";
     const PROJECT_TOML: &str = "project/.caudra/caudra.toml";
@@ -1089,7 +1082,7 @@ mod tests {
         assert!(notices[0].contains(PROJECT_LUA), "{notices:?}");
     }
 
-    #[test_case("[experimental]\nautomations = true\n"; "experimental_table")]
+    #[test_case("[experimental]\nhooks = true\n"; "experimental_table")]
     #[test_case("[experimental]\n"; "empty_experimental_table")]
     fn a_project_cannot_opt_in(project: &str) {
         let fixture = Fixture::new(FeatureFlags::NONE, &[(PROJECT_TOML, project)]);
@@ -1178,19 +1171,6 @@ mod tests {
                 .err()
                 .map(|FeatureDisabled(feature)| feature),
             (!allowed).then_some(Feature::AgentMessaging)
-        );
-    }
-
-    #[test_case(FeatureFlags::NONE, false; "experiment_off")]
-    #[test_case(FeatureFlags::NONE.with(Feature::Automations), true; "experiment_on")]
-    fn automation_flag_requires_the_experiment(features: FeatureFlags, allowed: bool) {
-        let mut cli = Cli::parse_from(["caudra", "--automation", AUTOMATION_ARMING]);
-        cli.startup.features = features;
-        assert_eq!(
-            require_requested_features(&cli)
-                .err()
-                .map(|FeatureDisabled(feature)| feature),
-            (!allowed).then_some(Feature::Automations)
         );
     }
 

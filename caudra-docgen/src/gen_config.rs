@@ -20,12 +20,12 @@ use caudra_config::shell_env::ShellEnvConfig;
 use caudra_config::steering::{SteeringRule, SteeringRulesConfig};
 use caudra_config::websearch::{WebsearchBackendName, WebsearchConfig};
 use caudra_config::{
-    AgentConfig, AppsConfig, AutomationsConfig, AutopilotConfig, CodeIntelConfig, ConfigField, ConfigValue,
+    AgentConfig, AppsConfig, AutopilotConfig, CodeIntelConfig, ConfigField, ConfigValue,
     ConnectConfig, DEFAULT_MAX_LOG_FILES, DEFAULT_MAX_OUTPUT_LINES, DEFAULT_MOUSE_SCROLL_LINES,
-    DecisionsConfig, Feature, FeatureFlags, LinkConfig, MIN_TOOL_OUTPUT_LINES, MemoryConfig,
-    MessagingConfig, NATIVE_PLUGIN_OPTIONS, PERMISSIONS_FORMAT, ProviderConfig, PushConfig,
-    RetentionConfig, ServeConfig, SnapshotsConfig, SteeringConfig, StorageConfig, TOP_LEVEL_FIELDS,
-    TelemetryConfig, ToolOutputLines, UiConfig, WebConfig, WorktreesConfig,
+    DecisionsConfig, Feature, FeatureFlags, HooksConfig, LinkConfig, MIN_TOOL_OUTPUT_LINES,
+    MemoryConfig, MessagingConfig, NATIVE_PLUGIN_OPTIONS, PERMISSIONS_FORMAT, ProviderConfig,
+    PushConfig, RetentionConfig, ServeConfig, SnapshotsConfig, SteeringConfig, StorageConfig,
+    TOP_LEVEL_FIELDS, TelemetryConfig, ToolOutputLines, UiConfig, WebConfig, WorktreesConfig,
 };
 use caudra_lua::MANIFEST_FORMAT;
 use jiff::civil::{Date, date};
@@ -174,11 +174,10 @@ fn experiment_scope(feature: Feature) -> &'static str {
         Feature::AgentMessaging => {
             "[Agent messaging](/docs/messaging/): the [`code`](/docs/code/) tool's `messaging` module and the `list_sessions`, `send_message`, `publish_message`, `read_topic`, `work_assignment`, and `commission` tools behind it, `/peers`, `/messages`, `/topics`, `/groups`, `caudra message`, session inboxes, persistent agents, webhooks, consumer groups, and the message history. It needs `serve` too, and every participating process must opt in."
         }
-        Feature::Automations => {
-            "[Automations](/docs/automations/): scripts that act on session events when their \
-             conditions hold, within the limits in [`[automations]`](#automations), and the \
-             `caudra-automation-dev` skill. Messaging triggers and actions also need \
-             `agent_messaging`."
+        Feature::Hooks => {
+            "[Hooks](/docs/automations/): scripts the agent arms to act on session events, \
+             within the limits in [`[hooks]`](#hooks), and the [`code`](/docs/code/) tool's \
+             `hooks` module. Messaging triggers and actions also need `agent_messaging`."
         }
         Feature::Serve => {
             "The [web server](/docs/serve/): `caudra serve`, `caudra serve pair`, and the web UI. \
@@ -215,7 +214,7 @@ fn write_experimental_section(out: &mut String) {
          ```toml\n\
          [experimental]\n\
          serve = true\n\
-         automations = true\n\
+         hooks = true\n\
          ```\n\n\
          | Key | Default | Turns on |\n\
          |-----|---------|----------|\n",
@@ -587,15 +586,14 @@ fn write_websearch_section(out: &mut String) {
     }
 }
 
-fn write_automations_section(out: &mut String) {
-    write_section(out, "[automations]", AutomationsConfig::FIELDS);
+fn write_hooks_section(out: &mut String) {
+    write_section(out, "[hooks]", HooksConfig::FIELDS);
     writeln!(
         out,
-        "[Automations](/docs/automations/) are experimental and need `automations = true` under \
+        "[Hooks](/docs/automations/) are experimental and need `hooks = true` under \
          [`[experimental]`](#experimental-features). Only the global `caudra.toml` may hold this \
          table. Caudra rejects a project `.caudra/caudra.toml` that contains it, even an empty \
-         one, so a repository cannot raise these limits or let automations reach a private \
-         network.\n"
+         one, so a repository cannot raise these limits.\n"
     )
     .unwrap();
 }
@@ -1546,7 +1544,7 @@ For every setting in one file, with its type, default, and description, see [Ref
     write_images_section(&mut out);
     write_websearch_section(&mut out);
     write_decisions_section(&mut out);
-    write_automations_section(&mut out);
+    write_hooks_section(&mut out);
     write_apps_section(&mut out);
     write_autopilot_section(&mut out);
     write_web_section(&mut out);

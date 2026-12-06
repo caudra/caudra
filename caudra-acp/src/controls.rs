@@ -4,9 +4,10 @@ use caudra_agent::session::control::{
     RestoreMode, RestoreOutcome, RestoreRefusal, Restored, SessionCommand, SessionControl,
     SessionRequest,
 };
-use caudra_automation::request::AutomationRequest;
-use caudra_automation::snapshot::{ArmOrigin, PauseSource};
 use caudra_config::ModelPolicy;
+use caudra_hooks::request::HookRequest;
+use caudra_hooks::snapshot::{ArmOrigin, PauseSource};
+use caudra_hooks::spec::HookSpec;
 use caudra_storage::autopilot::AutopilotStopper;
 use caudra_storage::id::ItemId;
 use serde::Deserialize;
@@ -48,11 +49,9 @@ struct Request<T> {
 )]
 enum AutomationAction {
     List,
-    Validate {
-        name: String,
-    },
     Arm {
         name: String,
+        spec: Option<Box<HookSpec>>,
         args: Option<Value>,
     },
     Disarm {
@@ -60,19 +59,6 @@ enum AutomationAction {
     },
     Inspect {
         name: String,
-    },
-    SetArgs {
-        name: String,
-        args: Value,
-    },
-    SetState {
-        name: String,
-        state: Value,
-        expected_revision: u64,
-    },
-    ClearState {
-        name: String,
-        expected_revision: u64,
     },
     History {
         name: Option<String>,
@@ -82,13 +68,13 @@ enum AutomationAction {
     Resume,
 }
 
-impl From<AutomationAction> for AutomationRequest {
+impl From<AutomationAction> for HookRequest {
     fn from(action: AutomationAction) -> Self {
         match action {
             AutomationAction::List => Self::List,
-            AutomationAction::Validate { name } => Self::Validate { name },
-            AutomationAction::Arm { name, args } => Self::Arm {
+            AutomationAction::Arm { name, spec, args } => Self::Arm {
                 name,
+                spec,
                 args,
                 origin: ArmOrigin::Manual,
             },
@@ -96,23 +82,6 @@ impl From<AutomationAction> for AutomationRequest {
             AutomationAction::Inspect { name } => Self::Inspect {
                 name,
                 session_id: None,
-            },
-            AutomationAction::SetArgs { name, args } => Self::SetArgs { name, args },
-            AutomationAction::SetState {
-                name,
-                state,
-                expected_revision,
-            } => Self::SetState {
-                name,
-                state,
-                expected_revision,
-            },
-            AutomationAction::ClearState {
-                name,
-                expected_revision,
-            } => Self::ClearState {
-                name,
-                expected_revision,
             },
             AutomationAction::History { name, limit } => Self::History {
                 name,
@@ -213,10 +182,7 @@ fn operation(
                 .request
                 .into();
             project(
-                ask(control, |reply| SessionRequest::Automation {
-                    request,
-                    reply,
-                }),
+                ask(control, |reply| SessionRequest::Hook { request, reply }),
                 |response| json!(response),
             )
         }
@@ -319,7 +285,7 @@ fn project<T: Send + 'static>(
 ) -> OwnerFuture<Value> {
     Box::pin(async move {
         operation.await.map(value).map_err(|error| match error {
-            ControlError::Automation(error) => internal(&error).data(json!({"error": error})),
+            ControlError::Hook(error) => internal(&error).data(json!({"error": error})),
             error => control_error(error),
         })
     })
@@ -371,8 +337,8 @@ mod tests {
     use caudra_agent::session::control::{
         AutopilotReceipt, ControlCapabilities, SessionController,
     };
-    use caudra_automation::request::{AutomationError, AutomationResponse};
     use caudra_config::ModelPolicy;
+    use caudra_hooks::request::{HookError, HookResponse};
     use caudra_storage::id::ItemId;
     use flume::Receiver;
     use test_case::test_case;
@@ -382,7 +348,7 @@ mod tests {
         SESSION_REVERT, SESSION_UNREVERT, operation,
     };
     use super::{
-        ArmOrigin, AutomationRequest, AutopilotRequest, ControlError, GoalAdmission, GoalRequest,
+        ArmOrigin, AutopilotRequest, ControlError, GoalAdmission, GoalRequest, HookRequest,
         LiveCommand, QueueRefusal, RestoreMode, RestoreOutcome, RestoreRefusal, Restored,
         SessionCommand, SessionRequest, Value, json,
     };
@@ -398,7 +364,6 @@ mod tests {
     const CONDITION: &str = "the checks pass";
     const BLOCKED: &str = "finish choosing a plan first";
     const EDITED: &str = "a reverted file changed since";
-    const REVISION: u64 = 7;
     const ITEM_ID: &str = "itm_01k8zpx2scfn79y451pb1x9sfp";
     const MESSAGE_ID: &str = "msg_01k8zpx2scfn79y451pb1x9sfp";
     const CALL_ID: &str = "toolu_01";
@@ -443,16 +408,15 @@ mod tests {
         json!(error)["data"].clone()
     }
 
-    #[test_case(json!({"action": "arm", "name": NAME, "args": {"target": TASK}}), AutomationRequest::Arm {name: NAME.into(), args: Some(json!({"target": TASK})), origin: ArmOrigin::Manual}; "arm_as_manual")]
-    #[test_case(json!({"action": "setState", "name": NAME, "state": {}, "expectedRevision": REVISION}), AutomationRequest::SetState {name: NAME.into(), state: json!({}), expected_revision: REVISION}; "revision_fenced_state")]
-    #[test_case(json!({"action": "inspect", "name": NAME}), AutomationRequest::Inspect {name: NAME.into(), session_id: None}; "current_session_only")]
-    fn automation_requests_preserve_owner_authority(action: Value, expected: AutomationRequest) {
+    #[test_case(json!({"action": "arm", "name": NAME, "args": {"target": TASK}}), HookRequest::Arm {name: NAME.into(), spec: None, args: Some(json!({"target": TASK})), origin: ArmOrigin::Manual}; "arm_as_manual")]
+    #[test_case(json!({"action": "inspect", "name": NAME}), HookRequest::Inspect {name: NAME.into(), session_id: None}; "current_session_only")]
+    fn automation_requests_preserve_owner_authority(action: Value, expected: HookRequest) {
         let (operation, requests) = operate(AUTOMATION_CONTROL, json!({"request": action}));
-        let SessionRequest::Automation { request, reply } = control_request(&requests) else {
+        let SessionRequest::Hook { request, reply } = control_request(&requests) else {
             panic!("expected automation request")
         };
         assert_eq!(request, expected);
-        reply.send(Ok(AutomationResponse::Ack));
+        reply.send(Ok(HookResponse::Ack));
         assert_eq!(answered(operation).unwrap(), json!({"kind": "ack"}));
     }
 
@@ -580,12 +544,12 @@ mod tests {
             AUTOMATION_CONTROL,
             json!({"request": {"action": "disarm", "name": NAME}}),
         );
-        let SessionRequest::Automation { reply, .. } = control_request(&requests) else {
+        let SessionRequest::Hook { reply, .. } = control_request(&requests) else {
             panic!("expected automation request")
         };
-        let error = AutomationError::Unavailable;
+        let error = HookError::Unavailable;
         let expected = json!(error);
-        reply.send(Err(ControlError::Automation(error)));
+        reply.send(Err(ControlError::Hook(error)));
         assert_eq!(refusal(answered(operation).unwrap_err())["error"], expected);
     }
 

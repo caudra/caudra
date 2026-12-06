@@ -1022,7 +1022,7 @@ mod tests {
     const REMEMBER: &str = "remember";
     const TICKET: &str = "ticket";
     const PERMISSIONS_FILE: &str = "permissions.toml";
-    const RULES_VERSION: &str = "version = 3\n\n";
+    const RULES_VERSION: &str = "version = 4\n\n";
     const OTHER_HOLDER: &str = "another hub";
     const OTHER_HOLDERS_CAP: &str = "theirs";
     const UNKNOWN_APP: &str = "nobody";

@@ -25,7 +25,7 @@ use caudra_agent::types::{AgentEvent, Answerer, HOST_EVENT_RUN_ID};
 use caudra_agent::{
     AgentInput, AgentMode, HistorySnapshot, McpCommand, PromptAdmission, StoredSession,
 };
-use caudra_automation::request::{AutomationRequest, SessionSignal};
+use caudra_hooks::request::{HookRequest, SessionSignal};
 use caudra_providers::model::Model;
 use caudra_providers::{Message, ThinkingConfig};
 use caudra_storage::StateDir;
@@ -600,9 +600,9 @@ fn a_remote_tab_whose_channel_dropped_closes_asks_nothing_more_and_is_never_serv
 #[test_case(|control, _| answer(control, |reply| SessionCommand::PermissionAnswer { request_id: NOT_A_SERVER.into(), answer: PermissionAnswer::AllowOnce, by: Answerer::User, reply }) ; "permission_answer")]
 #[test_case(|control, _| answer(control, |reply| SessionCommand::Mcp { command: McpCommand::Reconnect { server: NOT_A_SERVER.into() }, reply }) ; "mcp")]
 #[test_case(|control, _| answer(control, |reply| SessionCommand::Peer { command: PeerCommand::LeaveGroup(NOT_A_SERVER.into()), reply }) ; "peer")]
-#[test_case(|control, _| answer(control, |reply| SessionCommand::AutomationSignal { signal: SessionSignal::HumanInput, reply }) ; "automation_signal")]
+#[test_case(|control, _| answer(control, |reply| SessionCommand::HookSignal { signal: SessionSignal::HumanInput, reply }) ; "automation_signal")]
 #[test_case(|control, _| asked(control, |reply| SessionRequest::Task { target: no_task(), operation: TaskOperation::Kill, reply }) ; "task")]
-#[test_case(|control, _| asked(control, |reply| SessionRequest::Automation { request: AutomationRequest::List, reply }) ; "automation")]
+#[test_case(|control, _| asked(control, |reply| SessionRequest::Hook { request: HookRequest::List, reply }) ; "automation")]
 #[test_case(|control, _| read(control, SessionQuery::Context(ContextKey::Main)) ; "query_context")]
 #[test_case(|control, _| read(control, SessionQuery::Context(ContextKey::task(NOT_A_TASK))) ; "query_task_context")]
 #[test_case(|control, _| read(control, SessionQuery::SubagentHistory) ; "query_subagent_history")]

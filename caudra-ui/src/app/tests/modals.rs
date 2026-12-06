@@ -370,7 +370,7 @@ fn main_only_commands_still_run_from_the_main_composer() {
 #[test_case("/messages", Feature::AgentMessaging; "messages")]
 #[test_case("/topics", Feature::AgentMessaging; "topics")]
 #[test_case("/groups", Feature::AgentMessaging; "groups")]
-#[test_case("/automations", Feature::Automations; "automations")]
+#[test_case("/hooks", Feature::Hooks; "hooks")]
 fn a_command_whose_experiment_is_off_names_the_switch(command: &str, feature: Feature) {
     let mut app = test_app();
     app.features = FeatureFlags::all().without(feature);

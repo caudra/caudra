@@ -10,8 +10,8 @@ use caudra_storage::sessions::{SessionMeta, StoredMode};
 use caudra_storage::tool_ledger::ToolCall;
 use caudra_storage::usage_ledger::{LedgerPurpose, TurnUsage};
 
-use crate::automation::frontend::saved_controls;
-use crate::automation::handle::AutomationHandle;
+use crate::hooks::frontend::saved_controls;
+use crate::hooks::handle::HookHandle;
 use crate::prompt::profile::BUILTIN_PROFILE_NAME;
 use crate::{AgentEvent, GoalHandle, HistorySnapshot, StoredSession, ToolDoneEvent, ToolOutput};
 
@@ -59,20 +59,16 @@ impl<'a> SessionRecord<'a> {
     }
 
     /// Writes into `meta` what the session's runtime keeps there: its goal,
-    /// and its automation controls while a booted runtime serves it. Without
+    /// and its hook controls while a booted runtime serves it. Without
     /// one, the stored controls stay as they are.
-    pub fn keep_runtime(
-        meta: &mut SessionMeta,
-        goal: &GoalHandle,
-        automations: Option<&AutomationHandle>,
-    ) {
+    pub fn keep_runtime(meta: &mut SessionMeta, goal: &GoalHandle, hooks: Option<&HookHandle>) {
         let goal = goal.stored();
         meta.active_goal = goal.active;
         meta.goal_result = goal.result;
         meta.goal_continuation_limit = goal.continuation_limit;
         meta.goal_log = goal.log;
-        if let Some(automations) = automations.filter(|automations| automations.is_booted()) {
-            meta.automations = Some(saved_controls(automations));
+        if let Some(hooks) = hooks.filter(|hooks| hooks.is_booted()) {
+            meta.hooks = Some(saved_controls(hooks));
         }
     }
 }
@@ -110,7 +106,7 @@ pub fn session_has_content(session: &StoredSession, default_mode: StoredMode) ->
         })
         // An armed schedule fires in a session nobody has typed in yet.
         || meta
-            .automations
+            .hooks
             .as_ref()
             .is_some_and(|controls| !controls.armed.is_empty())
         // Engaging autopilot is a choice, and its log needs the session's row.

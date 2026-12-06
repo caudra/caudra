@@ -423,12 +423,12 @@ impl App {
             ) {
                 return actions;
             }
-        } else if self.automation_inspector.is_open() {
+        } else if self.hooks_modal.is_open() {
             if let Some(actions) = self.route_overlay_mouse(
                 event,
-                |app, event| app.automation_inspector.handle_mouse(event),
+                |app, event| app.hooks_modal.handle_mouse(event),
                 |app, action| {
-                    app.handle_automation_action(action);
+                    app.handle_hooks_action(action);
                     Vec::new()
                 },
             ) {
@@ -942,7 +942,7 @@ impl App {
                                 && let Some(origin) =
                                     self.chats[0].automation_hit_at(event.row, area)
                             {
-                                self.open_automation_inspector(Some(&origin.fire_id));
+                                self.open_hooks_modal(Some(&origin.automation));
                                 return Vec::new();
                             }
                             if self.active_chat == 0
@@ -1406,9 +1406,9 @@ impl App {
                 self.clear_control_hovers();
                 self.toggle_usage_modal()
             }
-            StatusBarHitTarget::Automations => {
+            StatusBarHitTarget::Hooks => {
                 self.clear_control_hovers();
-                self.open_automation_inspector(None);
+                self.open_hooks_modal(None);
                 Vec::new()
             }
             StatusBarHitTarget::Link => {
@@ -1628,7 +1628,7 @@ impl App {
         dismiss!(self.permissions_picker);
         dismiss!(self.stash_picker);
         dismiss!(self.memory_inspector);
-        dismiss!(self.automation_inspector);
+        dismiss!(self.hooks_modal);
         dismiss!(self.task_picker, {
             let action = self.task_picker.cancel();
             self.handle_task_picker_action(action)

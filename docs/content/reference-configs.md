@@ -18,8 +18,8 @@ description: "Every TOML config file in full, with each key commented out and de
 # brackets, such as <string>, marks a setting that has no default. The global
 # file is ~/.config/caudra/caudra.toml, or %APPDATA%\caudra\caudra.toml on
 # Windows. A project .caudra/caudra.toml takes the same settings, except
-# [experimental], [automations], [agent.shell_env], [images], [web],
-# [websearch], [browser], [link], [memory], and the ones marked global-only.
+# [experimental], [hooks], [agent.shell_env], [images], [web], [websearch],
+# [browser], [link], [memory], and the ones marked global-only.
 #
 # caudra.toml holds the settings only you write. Other files hold what Caudra
 # writes itself, or what needs rules of its own: permissions.toml (permission
@@ -32,7 +32,7 @@ description: "Every TOML config file in full, with each key commented out and de
 #
 # Full reference: https://caudra.ai/docs/configuration/
 
-version = 11
+version = 12
 
 # Start every session with YOLO mode, which skips permission prompts while deny
 # rules still apply. Global config only.
@@ -68,9 +68,9 @@ version = 11
 # Type: bool.
 # agent_messaging = false
 
-# Turn on automations.
+# Turn on hooks.
 # Type: bool.
-# automations = false
+# hooks = false
 
 # Turn on `caudra serve` and its web UI.
 # Type: bool.
@@ -187,7 +187,7 @@ version = 11
 # something open. The bare tool name covers all of its calls. Set to `[]` to
 # opt out.
 # Type: string[].
-# always_collapsed = ["file_read", "file_glob", "file_grep", "file_index", "webfetch", "source_code_context", "source_code_refs", "history.search", "history.read", "history.sessions", "tool_output", "skill", "execution_environment", "list_sessions", "read_topic", "automation", "memory_read", "plan_read", "task_control_read"]
+# always_collapsed = ["file_read", "file_glob", "file_grep", "file_index", "webfetch", "source_code_context", "source_code_refs", "history.search", "history.read", "history.sessions", "tool_output", "skill", "execution_environment", "list_sessions", "read_topic", "hooks", "memory_read", "plan_read", "task_control_read"]
 
 # Maximum visible input lines.
 # Type: u32, at least 1.
@@ -304,10 +304,10 @@ version = 11
 # Type: usize, at least 1.
 # web = 3
 
-# Rows for `automation`, `batch`, `browser`, `commission`,
-# `execution_environment`, `html_render`, `list_sessions`, `publish_message`,
-# `question`, `read_topic`, `request_secret`, `send_message`, `skill`,
-# `todo_write`, `tool_output`, `view_image`, `work_assignment`.
+# Rows for `hooks`, `batch`, `browser`, `commission`, `execution_environment`,
+# `html_render`, `list_sessions`, `publish_message`, `question`, `read_topic`,
+# `request_secret`, `send_message`, `skill`, `todo_write`, `tool_output`,
+# `view_image`, `work_assignment`.
 # Type: usize, at least 1.
 # other = 3
 
@@ -1391,24 +1391,19 @@ version = 11
 # Type: float, 0 to 1.
 # index_confidence = 0.5
 
-[automations]
-# Limits for automations, which need `automations = true` under [experimental].
-# Only the global caudra.toml may hold this table.
+[hooks]
+# Limits for hooks, which need `hooks = true` under [experimental]. Only the
+# global caudra.toml may hold this table.
 
-# Most turns automations may start in one session per rolling hour, shared by
-# all of its automations.
+# Most turns hooks may start in one session per rolling hour, shared by all of
+# its hooks.
 # Type: u32, 1 to 600.
-# turns_per_hour = 20
+# turns_per_hour = 6
 
-# Stop automation-started turns after this many since the last human input.
-# Human input resets the count, and unset means no cap.
-# Type: u32, 1 to 10000. Default: unset.
-# max_unattended_turns = <u32>
-
-# Let `http()` in automations reach loopback and private network hosts. Without
-# it, automations reach public hosts only.
-# Type: bool.
-# allow_private_network = false
+# Stop hook-started turns after this many in a row since the last human input,
+# which resets the count.
+# Type: u32, 1 to 10000.
+# max_unattended_turns = 3
 
 [apps]
 # Limits on one call of an app's tool, which need `apps = true` under
@@ -1781,11 +1776,6 @@ version = 11
 # Type: boolean.
 # plugin_dev = false
 
-# Offer the builtin caudra-automation-dev skill for writing automations. Needs
-# `experimental.automations`.
-# Type: boolean.
-# automation_dev = true
-
 # Offer the builtin caudra-docs skill: this build's user documentation, loaded
 # one page or section at a time.
 # Type: boolean.
@@ -1858,7 +1848,7 @@ version = 11
 #
 # Full reference: https://caudra.ai/docs/permissions/#toml-policy
 
-version = 3
+version = 4
 
 # What a call that no rule matches does: `allow`, `deny`, or `prompt`. `allow`
 # acts as `prompt` and waits in /permissions for review, and a project cannot

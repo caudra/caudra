@@ -19,7 +19,6 @@ path = "src/bin/models_parity.rs"
 
 [dependencies]
 caudra-agent = { workspace = true }
-caudra-automation = { workspace = true }
 caudra-config = { workspace = true }
 caudra-lua = { workspace = true }
 caudra-providers = { workspace = true }

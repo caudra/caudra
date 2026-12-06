@@ -21,7 +21,7 @@ use caudra_agent::{
     PromptAdmission, QueueChangeRefusal, QueueDelivery, QueueItemId, SteeringQueueEntry,
     is_run_failure_marker,
 };
-use caudra_automation::event::StartedBy;
+use caudra_hooks::event::StartedBy;
 use caudra_providers::{HistoryItemKind, ImageSource};
 use caudra_storage::id::{ControllerId, SessionId};
 

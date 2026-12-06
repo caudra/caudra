@@ -5,11 +5,11 @@
 //! `AgentHandles::respawn`. Everything else only reads it.
 
 mod answers;
-pub(crate) mod automation;
 pub(crate) mod autopilot;
 pub(crate) mod background_delivery;
 mod btw;
 mod credentials;
+pub(crate) mod hooks;
 #[cfg(test)]
 pub(crate) use btw::ASKED_FROM_PREFIX;
 mod command_sources;
@@ -102,7 +102,6 @@ use crate::chat::{CANCELLED_TEXT, ChatEventResult, DONE_TEXT, ERROR_TEXT, format
 use crate::clipboard::{ClipboardState, CopyResult};
 use crate::components::attach_picker::{AttachPicker, AttachPickerAction};
 use crate::components::audit_log::PanelTab;
-use crate::components::automation_inspector::{AutomationAction, AutomationInspector};
 use crate::components::autopilot_panel::AutopilotPanel;
 use crate::components::changelog_modal::{
     self, ChangelogAction, ChangelogModal, View as ChangelogView,
@@ -130,6 +129,7 @@ use crate::components::env_modal::EnvModal;
 use crate::components::file_picker::{FilePickerModal, FilePickerModalAction};
 use crate::components::goal_panel::{GoalPanel, NO_GOAL};
 use crate::components::help_modal::HelpModal;
+use crate::components::hooks_modal::HooksModal;
 use crate::components::image_viewer::{ImageViewer, ImageViewerAction};
 use crate::components::input::{
     AdmissionHit, ChordHint, ChordHintHit, InputAction, InputBox, InputState, Submission,
@@ -234,7 +234,6 @@ use caudra_agent::{
     SharedHistory, SubagentHistorySnapshot, SubagentHistoryStore, SubagentInfo, ToolOutput,
     project_for_inspection, record_tool_call,
 };
-use caudra_automation::event::{StartedBy, TurnOutcome};
 use caudra_config::models::ModelsConfig;
 use caudra_config::providers::ProvidersConfig;
 use caudra_config::{
@@ -242,6 +241,7 @@ use caudra_config::{
     SkillPacks, SnapshotsConfig, UiConfig,
 };
 use caudra_docs::{DocsLibrary, ReleaseNotesSource};
+use caudra_hooks::event::{StartedBy, TurnOutcome};
 use caudra_lua::{
     BuiltinAction, EventHandle, HintReader, HintSnapshot, KeymapReader, LuaCommandReader,
     UntrustedInit, WinView,
@@ -357,7 +357,7 @@ const QUESTION_BLOCKER: &str = "Question requested";
 const SECRET_BLOCKER: &str = "Secret requested";
 const AUTOPILOT_BLOCKER: &str = "Autopilot needs you";
 const AUTOPILOT_ENDED_NOTICE: &str = "Autopilot ended";
-const AUTOMATION_NOTICE_PREFIX: &str = "automation";
+const AUTOMATION_NOTICE_PREFIX: &str = "hook";
 const LOGIN_BLOCKER: &str = "Provider login required";
 const MCP_TRUST_BLOCKER: &str = "MCP trust required";
 const PROJECT_PERMISSION_CONFIG_TRUST_BLOCKER: &str = "Project permission config trust required";
@@ -673,8 +673,8 @@ pub struct App {
     pub(crate) peer_manager: PeerManager,
     /// What the tab tells the session's runtime of whether its peer may take messages and work.
     pub(crate) peer_hold: PeerHold,
-    pub(crate) automation: automation::AutomationLink,
-    pub(super) automation_inspector: AutomationInspector,
+    pub(crate) automation: hooks::AutomationLink,
+    pub(super) hooks_modal: HooksModal,
     /// The docked question form, whichever kind of ask it is.
     pub(super) question_form: QuestionForm,
     /// Deferred questions off the dock, and an ask held behind one.
@@ -1153,8 +1153,8 @@ impl App {
             shell_modal: ShellModal::new(),
             peer_manager: PeerManager::new(),
             peer_hold: PeerHold::default(),
-            automation: automation::AutomationLink::default(),
-            automation_inspector: AutomationInspector::new(),
+            automation: hooks::AutomationLink::default(),
+            hooks_modal: HooksModal::new(),
             question_form: QuestionForm::new(),
             questions: questions::QuestionQueue::default(),
             session_picker: SessionPicker::new(),
@@ -2578,8 +2578,8 @@ impl App {
         }
         // Not `try_picker!`: the wheel scrolls the list or the section,
         // whichever pane it is over.
-        if self.automation_inspector.is_open() {
-            self.automation_inspector.scroll_at(pos, delta);
+        if self.hooks_modal.is_open() {
+            self.hooks_modal.scroll(delta);
             return None;
         }
         // Not `try_picker!`: scrolling the task list previews the task behind
@@ -3319,24 +3319,9 @@ impl App {
             let action = self.memory_inspector.handle_key(key);
             return Some(self.handle_memory_action(action));
         }
-        if self.automation_inspector.is_open() {
-            if self.automation_inspector.text_input_active()
-                && let Some(text) = generated
-            {
-                if !text.is_empty()
-                    && let Some(action) = self.automation_inspector.handle_text(text, false)
-                {
-                    self.handle_automation_action(action);
-                }
-                return Some(vec![]);
-            }
-            guard_repeat!(self.automation_inspector.text_input_active());
-            // The editor hands back only the chord it must not swallow, so
-            // `Ctrl+C` with nothing selected still reaches the app.
-            match self.automation_inspector.handle_key(key) {
-                AutomationAction::Passthrough => return None,
-                action => self.handle_automation_action(action),
-            }
+        if self.hooks_modal.is_open() {
+            let action = self.hooks_modal.handle_key(key);
+            self.handle_hooks_action(action);
             return Some(vec![]);
         }
 
@@ -5791,7 +5776,7 @@ impl App {
             self.mirror_main_cancel();
         }
         let automation_run_end = (run_ended && envelope.task.is_none() && self.has_automations())
-            .then(|| automation::run_end(&envelope.event))
+            .then(|| hooks::run_end(&envelope.event))
             .flatten();
         if envelope.subagent.is_none()
             && let AgentEvent::Injected {
@@ -6678,7 +6663,7 @@ impl App {
             "/messages" => vec![Action::PeerMessages(cmd.args)],
             "/topics" => vec![Action::PeerTopics(cmd.args)],
             "/groups" => vec![Action::PeerGroups(cmd.args)],
-            "/automations" => self.execute_automations(&cmd.args),
+            "/hooks" => self.execute_hooks(&cmd.args),
             "/sessions" => match subcommand(&cmd.args) {
                 (word, _) if word.is_empty() => self.sessions_browse(),
                 (word, destination) if word == MOVE_ARG || word == MIGRATE_ARG => {
@@ -7200,7 +7185,7 @@ impl App {
             &self.task_picker,
             &self.shell_modal,
             &self.peer_manager,
-            &self.automation_inspector,
+            &self.hooks_modal,
             &self.question_form,
             &self.session_picker,
             &self.session_relocation_picker,
@@ -7259,7 +7244,7 @@ impl App {
             &mut self.task_picker,
             &mut self.shell_modal,
             &mut self.peer_manager,
-            &mut self.automation_inspector,
+            &mut self.hooks_modal,
             &mut self.question_form,
             &mut self.session_picker,
             &mut self.session_relocation_picker,
@@ -8134,10 +8119,6 @@ impl App {
         }
         try_picker!(self.task_picker);
         try_picker!(self.shell_modal);
-        if let Some(action) = self.automation_inspector.handle_paste(text) {
-            self.handle_automation_action(action);
-            return;
-        }
         try_picker!(self.session_picker);
         try_picker!(self.session_relocation_picker);
         try_picker!(self.worktree_picker);

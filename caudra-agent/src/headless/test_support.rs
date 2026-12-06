@@ -11,16 +11,17 @@ use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
 use async_lock::{Mutex, MutexGuard as AsyncMutexGuard};
-use caudra_automation::event::{Event as FiredEvent, EventDetail};
-use caudra_automation::request::{AutomationRequest, AutomationResponse, ProfileArming};
-use caudra_automation::snapshot::{ArmOrigin, AutomationEvent, FiringStatus, FiringSummary};
 use caudra_config::ToolKey;
 use caudra_config::decisions::DecisionsConfig;
 use caudra_config::mcp::DEFAULT_TIMEOUT_MS;
 use caudra_config::{
-    AutomationsConfig, AutopilotConfig, FeatureFlags, MessagingConfig, ModelPolicy, PermissionRule,
+    AutopilotConfig, FeatureFlags, HooksConfig, MessagingConfig, ModelPolicy, PermissionRule,
     ResumeInterrupted, SnapshotsConfig,
 };
+use caudra_hooks::event::{Event as FiredEvent, EventDetail};
+use caudra_hooks::request::{HookRequest, HookResponse};
+use caudra_hooks::snapshot::{ArmOrigin, FiringStatus, FiringSummary, HookEvent};
+use caudra_hooks::spec::HookSpec;
 use caudra_providers::model::{Billing, Model};
 use caudra_providers::provider::Provider;
 use caudra_providers::{
@@ -46,26 +47,25 @@ use super::handle::InteractiveHandle;
 use super::params::TabRuntime;
 use super::run_loop::spawn_prepared_session;
 use super::{
-    AutomationParams, AutopilotParams, HandedSession, InteractiveParams, InteractiveStartError,
-    McpStart, PendingAutomations, PreparedInteractive, SdkAutomations, SessionStore,
-    prepare_interactive, session_save,
+    AutopilotParams, HandedSession, HookParams, InteractiveParams, InteractiveStartError, McpStart,
+    PendingHooks, PreparedInteractive, SdkHooks, SessionStore, prepare_interactive, session_save,
 };
 use crate::agent;
 use crate::agent::subagent::TaskIdentity;
 use crate::agent::task_runner::{ModeResolver, TaskRequest};
-use crate::automation::catalog::Frontend;
-use crate::automation::clock::{Clock, FakeClock};
-use crate::automation::handle::AutomationHandle;
-use crate::automation::manager::RuntimeDeps as AutomationDeps;
-use crate::automation::testing::AutomationFixture;
 use crate::autopilot::AutopilotHandle;
 use crate::background::{BackgroundTasks, TaskDelivery};
 use crate::cancel::CancelToken;
+use crate::hooks::clock::{Clock, FakeClock};
+use crate::hooks::entry::Frontend;
+use crate::hooks::handle::HookHandle;
+use crate::hooks::manager::RuntimeDeps as HookDeps;
+use crate::hooks::testing::HookFixture;
 use crate::mcp::config::{McpConfig, RawServerConfig, RawStdioFields, RawTransport};
 use crate::peers::{PeerDescriptor, PeerHost, PeerSession};
 use crate::permissions::{PermissionError, PermissionManager};
 use crate::prompt::ResolvedSlots;
-use crate::prompt::profile::{PROFILE_DIR, PromptProfileCatalog, SystemPromptProfile};
+use crate::prompt::profile::{PromptProfileCatalog, SystemPromptProfile};
 use crate::session::anchor::HistoryAnchor;
 use crate::session::changes::{ChangeStores, SessionChanges};
 use crate::session::control::{
@@ -355,8 +355,6 @@ pub(super) fn stored(tmp: &TempDir) -> bool {
     StoredSession::load(session_id(), &StateDir::from_path(tmp.path().to_path_buf())).is_ok()
 }
 
-const AUTOMATION_EXTENSION: &str = "ts";
-
 pub(super) const ANSWER: &str = "the worker's findings";
 
 pub(super) const PROMPT: &str = "what did the worker find?";
@@ -599,10 +597,10 @@ impl TestSession {
     pub(super) async fn spawn_with(
         &self,
         background: bool,
-        automations: Option<AutomationParams>,
+        hooks: Option<HookParams>,
         autopilot: Option<AutopilotParams>,
     ) -> InteractiveHandle {
-        self.try_spawn_with(background, automations, autopilot)
+        self.try_spawn_with(background, hooks, autopilot)
             .await
             .unwrap()
     }
@@ -610,7 +608,7 @@ impl TestSession {
     pub(super) async fn try_spawn_with(
         &self,
         background: bool,
-        automations: Option<AutomationParams>,
+        hooks: Option<HookParams>,
         autopilot: Option<AutopilotParams>,
     ) -> Result<InteractiveHandle, InteractiveStartError> {
         let cwd = self.project.clone();
@@ -670,7 +668,7 @@ impl TestSession {
             plugin_rules: Arc::default(),
             local_tools: LocalTools::default(),
             mcp_elicitors: None,
-            automations,
+            hooks,
             autopilot,
             peer_host: self.peer_host.clone(),
             peer_agent: None,
@@ -1229,9 +1227,7 @@ pub(super) fn last_request_texts(session: &TestSession) -> Vec<String> {
         .collect()
 }
 
-const AUTOMATION_DESCRIPTION: &str = "Drives a headless session";
-
-const AUTOMATIONS_DIR: &str = "automations";
+const HOOK_DESCRIPTION: &str = "Drives a headless session";
 
 pub(super) const COURIER: &str = "courier";
 
@@ -1241,7 +1237,7 @@ pub(super) const WATCHER: &str = "watcher";
 
 pub(super) const GOALS: &str = "goals";
 
-pub(super) const AUTOMATION_MESSAGE: &str = "check CI";
+pub(super) const HOOK_MESSAGE: &str = "check CI";
 
 /// A tool no session offers, so a call to it fails and the run asks the model again.
 const UNOFFERED_TOOL: &str = "unoffered_tool";
@@ -1254,19 +1250,16 @@ pub(super) const IDLE_TRIGGER: &str = r#"{ kind: "idle" }"#;
 
 pub(super) const GOAL_FINISHED_TRIGGER: &str = r#"{ kind: "goal_finished" }"#;
 
-pub(super) const ARM_ALWAYS: &str = r#"arm: "always""#;
+/// A field [`AutomatedSession::script`] takes to arm the handler at every spawn.
+pub(super) const ARM_AT_SPAWN: &str = "arm at spawn";
+
+const UNREGISTERED: &str = "the test must register a handler under the name it arms";
 
 pub(super) const LOG_BODY: &str = r#"await log("seen");"#;
 
-const LAUNCH_PROFILE: &str = "launcher";
+const HOOK_START_MS: i64 = 1_790_000_000_000;
 
-const LAUNCH_PROFILE_BODY: &str = "Work the queue.";
-
-const FALLBACK_PLAN: &str = "fallback-plan.md";
-
-const AUTOMATION_START_MS: i64 = 1_790_000_000_000;
-
-pub(super) const NO_AUTOMATIONS: &str = "the session must start its automation runtime";
+pub(super) const NO_HOOKS: &str = "the session must start its hook runtime";
 
 pub(super) const NO_MCP: &str = "a cd must leave the session on the servers of where it moved to";
 
@@ -1280,89 +1273,111 @@ pub(super) const IDLE_CARRIES_RUN: &str = "idle must carry who started the perio
 
 pub(super) const REFUSAL_NOTICED: &str = "a refused claimed goal must reach the host as a notice";
 
-/// A [`TestSession`] with background tasks, as an SDK session has them, that serves
-/// automations from its own user scripts on a fake clock, and falls back to plan mode for a
-/// run no prompt came before.
+/// A [`TestSession`] with background tasks, as an SDK session has them, that serves the
+/// hooks it registered on a fake clock, and falls back to build mode for a run no prompt came
+/// before, where its hooks may act.
 pub(super) struct AutomatedSession {
     pub(super) session: TestSession,
-    pub(super) config_dir: TempDir,
     pub(super) clock: Arc<FakeClock>,
+    specs: StdMutex<Vec<(String, HookSpec, bool)>>,
 }
 
 impl AutomatedSession {
     pub(super) fn new() -> Self {
+        Self::serving(TestSession::new(false))
+    }
+
+    pub(super) fn serving(session: TestSession) -> Self {
         Self {
-            session: TestSession::new(false),
-            config_dir: TempDir::new().unwrap(),
-            clock: FakeClock::new(AUTOMATION_START_MS),
+            session,
+            clock: FakeClock::new(HOOK_START_MS),
+            specs: StdMutex::default(),
         }
     }
 
+    /// Registers a handler for `name`. With [`ARM_AT_SPAWN`] among `fields`, every
+    /// [`Self::spawn`] arms it, in the order the handlers were registered.
     pub(super) fn script(&self, name: &str, triggers: &[&str], fields: &[&str], body: &str) {
-        write_script(
-            &self.config_dir.path().join(AUTOMATIONS_DIR),
-            name,
-            triggers,
-            fields,
-            body,
-        );
-    }
-
-    /// A profile from the session's config directory whose frontmatter arms `armed`.
-    pub(super) fn profile(&self, armed: &str) -> Arc<SystemPromptProfile> {
-        let profiles = self.config_dir.path().join(PROFILE_DIR);
-        std::fs::create_dir_all(&profiles).unwrap();
-        std::fs::write(
-            profiles.join(format!("{LAUNCH_PROFILE}.md")),
-            format!("---\nautomations: [{armed}]\n---\n{LAUNCH_PROFILE_BODY}"),
-        )
-        .unwrap();
-        PromptProfileCatalog::discover_with(Some(self.config_dir.path()), false)
-            .get(LAUNCH_PROFILE)
+        let at_spawn = fields.contains(&ARM_AT_SPAWN);
+        let fields: Vec<&str> = fields
+            .iter()
+            .copied()
+            .filter(|field| *field != ARM_AT_SPAWN)
+            .collect();
+        let spec = HookSpec::source(hook_source(name, triggers, &fields, body));
+        self.specs
+            .lock()
             .unwrap()
+            .push((name.to_owned(), spec, at_spawn));
     }
 
-    pub(super) async fn spawn(&self, config: AutomationsConfig) -> InteractiveHandle {
-        self.spawn_arming(config, Vec::new()).await
+    /// A request that arms the handler registered as `name`.
+    pub(super) fn arming(&self, name: &str) -> HookRequest {
+        let spec = self
+            .specs
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(registered, ..)| registered == name)
+            .map(|(_, spec, _)| spec.clone())
+            .expect(UNREGISTERED);
+        HookRequest::Arm {
+            name: name.to_owned(),
+            spec: Some(Box::new(spec)),
+            args: None,
+            origin: ArmOrigin::Manual,
+        }
     }
 
-    /// Starts the session with `armings` on the host's command line.
-    pub(super) async fn spawn_arming(
-        &self,
-        config: AutomationsConfig,
-        armings: Vec<ProfileArming>,
-    ) -> InteractiveHandle {
-        let fallback = AgentMode::Plan(self.session.project.join(FALLBACK_PLAN));
-        let automations = AutomationParams {
-            mode: Arc::new(move || fallback.clone()),
+    pub(super) async fn spawn(&self, config: HooksConfig) -> InteractiveHandle {
+        let hooks = HookParams {
+            mode: Arc::new(|| AgentMode::Build),
             fast: false,
             config,
             clock: Arc::clone(&self.clock) as Arc<dyn Clock>,
-            http: None,
-            user_config_dir: Some(self.config_dir.path().to_path_buf()),
             frontend: Frontend::Sdk,
-            armings,
         };
-        self.session.spawn_with(true, Some(automations), None).await
+        let handle = self.session.spawn_with(true, Some(hooks), None).await;
+        let at_spawn: Vec<String> = self
+            .specs
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(.., at_spawn)| *at_spawn)
+            .map(|(name, ..)| name.clone())
+            .collect();
+        if !at_spawn.is_empty() {
+            let hooks = handle.hooks.current().expect(NO_HOOKS);
+            for name in at_spawn {
+                hooks
+                    .request(self.arming(&name))
+                    .await
+                    .expect(RUNTIME_CLOSED);
+            }
+        }
+        handle
     }
 }
 
-/// `<name>.ts` in `dir`, a user script, which needs no trust.
-pub(super) fn write_script(dir: &Path, name: &str, triggers: &[&str], fields: &[&str], body: &str) {
+/// A handler's source: a header naming `name`, its `triggers` and `fields`, then `body`.
+pub(super) fn hook_source(name: &str, triggers: &[&str], fields: &[&str], body: &str) -> String {
     let fields: String = fields.iter().map(|field| format!(", {field}")).collect();
-    std::fs::create_dir_all(dir).unwrap();
-    std::fs::write(
-        dir.join(format!("{name}.{AUTOMATION_EXTENSION}")),
-        format!(
-            "export const meta = {{ name: \"{name}\", description: \"{AUTOMATION_DESCRIPTION}\", triggers: [{}]{fields} }};\n{body}",
-            triggers.join(", ")
-        ),
+    format!(
+        "export const meta = {{ name: \"{name}\", description: \"{HOOK_DESCRIPTION}\", triggers: [{}]{fields} }};\n{body}",
+        triggers.join(", ")
     )
-    .unwrap();
+}
+
+/// Registers in `fixture` a handler for `name`, as [`hook_source`] writes it.
+pub(super) fn register(fixture: &HookFixture, name: &str, triggers: &[&str], body: &str) {
+    fixture.register(
+        name,
+        HookSpec::source(hook_source(name, triggers, &[], body)),
+    );
 }
 
 pub(super) fn message_body() -> String {
-    format!(r#"await message("{AUTOMATION_MESSAGE}");"#)
+    format!(r#"await message("{HOOK_MESSAGE}");"#)
 }
 
 pub(super) fn unoffered_call() -> StreamResponse {
@@ -1395,30 +1410,28 @@ pub(super) async fn eof(handle: InteractiveHandle) {
 }
 
 /// Returns once the runtime has handled everything signalled before.
-pub(super) async fn barrier(handle: &AutomationHandle) {
+pub(super) async fn barrier(handle: &HookHandle) {
     handle
-        .request(AutomationRequest::List)
+        .request(HookRequest::List)
         .await
         .expect(RUNTIME_CLOSED);
 }
 
-/// Where a test reads automation events: a runtime's own feed, or the session's events.
-pub(super) trait AutomationFeed {
-    async fn next_automation(&self) -> AutomationEvent;
+/// Where a test reads hook events: a runtime's own feed, or the session's events.
+pub(super) trait HookFeed {
+    async fn next_hook(&self) -> HookEvent;
 }
 
-impl AutomationFeed for Receiver<AutomationEvent> {
-    async fn next_automation(&self) -> AutomationEvent {
+impl HookFeed for Receiver<HookEvent> {
+    async fn next_hook(&self) -> HookEvent {
         self.recv_async().await.expect(EVENTS_CLOSED)
     }
 }
 
-impl AutomationFeed for NativeSubscription {
-    async fn next_automation(&self) -> AutomationEvent {
+impl HookFeed for NativeSubscription {
+    async fn next_hook(&self) -> HookEvent {
         loop {
-            if let AgentEvent::Automation(event) =
-                self.recv_async().await.expect(EVENTS_CLOSED).event
-            {
+            if let AgentEvent::Hook(event) = self.recv_async().await.expect(EVENTS_CLOSED).event {
                 return *event;
             }
         }
@@ -1427,13 +1440,13 @@ impl AutomationFeed for NativeSubscription {
 
 /// The next firing of `name` that ended as `status`.
 pub(super) async fn firing(
-    events: &impl AutomationFeed,
+    events: &impl HookFeed,
     name: &str,
     status: FiringStatus,
 ) -> FiringSummary {
     loop {
-        if let AutomationEvent::Firing { firing, .. } = events.next_automation().await
-            && firing.automation == name
+        if let HookEvent::Firing { firing, .. } = events.next_hook().await
+            && firing.hook == name
             && firing.status == status
         {
             return *firing;
@@ -1441,27 +1454,27 @@ pub(super) async fn firing(
     }
 }
 
-/// The next notice handed to the host: the automation it names, the firing it came from,
+/// The next notice handed to the host: the hook it names, the firing it came from,
 /// and its text.
-pub(super) async fn notice(events: &impl AutomationFeed) -> (String, Option<String>, String) {
+pub(super) async fn notice(events: &impl HookFeed) -> (String, Option<String>, String) {
     loop {
-        if let AutomationEvent::Notice {
-            automation,
+        if let HookEvent::Notice {
+            hook,
             fire_id,
             text,
-        } = events.next_automation().await
+        } = events.next_hook().await
         {
-            return (automation, fire_id, text);
+            return (hook, fire_id, text);
         }
     }
 }
 
-pub(super) async fn fired_on(handle: &AutomationHandle, fire_id: &str) -> EventDetail {
-    let trace = AutomationRequest::Firing {
+pub(super) async fn fired_on(handle: &HookHandle, fire_id: &str) -> EventDetail {
+    let trace = HookRequest::Firing {
         fire_id: fire_id.to_owned(),
     };
     match handle.request(trace).await {
-        Ok(AutomationResponse::Firing(detail)) => {
+        Ok(HookResponse::Firing(detail)) => {
             serde_json::from_value::<FiredEvent>(detail.event)
                 .unwrap()
                 .detail
@@ -1470,15 +1483,15 @@ pub(super) async fn fired_on(handle: &AutomationHandle, fire_id: &str) -> EventD
     }
 }
 
-/// `store`'s runtimes as the SDK serves them, its automations, the events they announce, and
+/// `store`'s runtimes as the SDK serves them, its hooks, the events they announce, and
 /// the store that keeps their controls.
 pub(super) async fn served(
-    fixture: &AutomationFixture,
+    fixture: &HookFixture,
     store: SessionStore,
 ) -> (
     SessionRuntimes,
-    Arc<SdkAutomations>,
-    Receiver<AutomationEvent>,
+    Arc<SdkHooks>,
+    Receiver<HookEvent>,
     Arc<Mutex<Option<SessionStore>>>,
 ) {
     served_beside(fixture, store, None).await
@@ -1486,13 +1499,13 @@ pub(super) async fn served(
 
 /// As [`served`], in a session with `autopilot`.
 pub(super) async fn served_beside(
-    fixture: &AutomationFixture,
+    fixture: &HookFixture,
     store: SessionStore,
     autopilot: Option<AutopilotHandle>,
 ) -> (
     SessionRuntimes,
-    Arc<SdkAutomations>,
-    Receiver<AutomationEvent>,
+    Arc<SdkHooks>,
+    Receiver<HookEvent>,
     Arc<Mutex<Option<SessionStore>>>,
 ) {
     let session_id = store.session.id;
@@ -1503,19 +1516,19 @@ pub(super) async fn served_beside(
         SaveResponder::Await(session_save(&store, flume::unbounded().0.into())),
     );
     let events = work.subscribe();
-    let pending = PendingAutomations {
-        deps: AutomationDeps {
+    let pending = PendingHooks {
+        deps: HookDeps {
             frontend: Frontend::Sdk,
-            ..fixture.deps(session_id, &[])
+            ..fixture.deps(session_id)
         },
         mode: Arc::new(|| AgentMode::Build),
         fast: false,
     };
-    let automations = pending
+    let hooks = pending
         .start(&work, store.lock().await.as_mut().unwrap(), autopilot)
         .await
-        .expect(NO_AUTOMATIONS);
-    (work, Arc::new(automations), events, store)
+        .expect(NO_HOOKS);
+    (work, Arc::new(hooks), events, store)
 }
 
 pub(super) fn answered(cost: f64) -> AgentEvent {
@@ -1542,16 +1555,8 @@ pub(super) fn ended() -> AgentEvent {
     }
 }
 
-pub(super) fn arm(name: &str) -> AutomationRequest {
-    AutomationRequest::Arm {
-        name: name.to_owned(),
-        args: None,
-        origin: ArmOrigin::Manual,
-    }
-}
-
 /// Runs a prompt under a goal while a background child defers its check, and lets the run's
-/// end reach the automations through a pick that runs nothing but hands out an id, which a
+/// end reach the hooks through a pick that runs nothing but hands out an id, which a
 /// boundary opened later moves past. Returns the child, which keeps the check deferred.
 pub(super) async fn defer_goal_check_past_an_empty_pick(
     session: &AutomatedSession,
@@ -1571,7 +1576,7 @@ pub(super) async fn defer_goal_check_past_an_empty_pick_after(
     while_running: impl Future<Output = ()>,
 ) -> (flume::Sender<StreamResponse>, Receiver<()>, String) {
     const NEWS_NEVER_PICKED: &str =
-        "the run's end never reached the automations through a pick that runs nothing";
+        "the run's end never reached the hooks through a pick that runs nothing";
     let tasks = handle.background.as_ref().expect(NO_RUNTIME);
     handle.goal.set(GOAL).unwrap();
     handle.queue.prompt(prompt(PROMPT)).unwrap();

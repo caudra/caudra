@@ -1,14 +1,18 @@
+use super::enforce::UnaskedStanding;
 use super::pattern_matching::CompiledPattern;
 use super::{
-    NORMALIZED_COMMAND_ATTRIBUTE, PermissionArgumentConstraint, PermissionBroker,
-    PermissionExecutorKind, PermissionLifetime, PermissionManager, PermissionRequest,
-    PermissionResourceAccess, PermissionResourceConstraint, PermissionResourceKind,
-    PermissionResourceSelector, PermissionRuleRecord, PermissionSubject, PolicyRule, ReadRoots,
-    RuleOrigin, SESSION_HISTORY_RESOURCE, SUBTREE_SCOPE_SUFFIX, StructuredPermissionEffect,
-    StructuredPermissionRule, ToolGuard, command_pattern, hex_encode,
+    DECISION_SOURCE_AUTO, DECISION_SOURCE_AUTOPILOT_ONCE, DECISION_SOURCE_RULE,
+    DECISION_SOURCE_YOLO, NORMALIZED_COMMAND_ATTRIBUTE, PermissionArgumentConstraint,
+    PermissionBroker, PermissionExecutorKind, PermissionLifetime, PermissionManager,
+    PermissionMode, PermissionRequest, PermissionResourceAccess, PermissionResourceConstraint,
+    PermissionResourceKind, PermissionResourceSelector, PermissionRuleRecord, PermissionSubject,
+    PolicyRule, ReadRoots, RuleOrigin, SESSION_HISTORY_RESOURCE, SUBTREE_SCOPE_SUFFIX,
+    StructuredPermissionEffect, StructuredPermissionRule, ToolGuard, command_pattern, hex_encode,
     normalize_configured_selector,
 };
-use crate::tools::native;
+use crate::hooks::authorization::{ArmStanding, HookRules, registrations_of};
+use crate::tools::native::{self, hook};
+use crate::tools::{HOOK_TOOL_NAME, PermissionScopes};
 use caudra_config::{
     DefaultEffect, Effect, FILE_WRITE_TOOLS, PermissionReviewCandidate, PermissionRule,
     PermissionsConfig, ToolKey,
@@ -23,6 +27,7 @@ use caudra_storage::permission_state::PermissionState;
 use caudra_storage::permission_state::mutation::PermissionOwner;
 use caudra_storage::permission_state::validate_command_templates;
 use caudra_storage::sessions::SESSIONS_DB_FILE;
+use serde_json::Value;
 use sha2::Digest;
 use sha2::Sha256;
 use std::collections::{BTreeMap, HashMap};
@@ -157,9 +162,11 @@ pub(super) fn builtin_rules(read_roots: &ReadRoots) -> Vec<PermissionRule> {
         rules.extend(PROJECT_READ_TOOLS.iter().map(|tool| allow(tool, &root)));
     }
     rules.extend(TRUSTED_UNSCOPED_TOOLS.iter().map(|tool| allow(tool, "*")));
-    rules.push(allow("automation", "read"));
-    rules.push(allow("automation", "delete-session:*"));
-    rules.push(allow("automation", "disarm-session:*"));
+    rules.push(allow(HOOK_TOOL_NAME, hook::READ_SCOPE));
+    rules.push(allow(
+        HOOK_TOOL_NAME,
+        &format!("{}*", hook::DISARM_SCOPE_PREFIX),
+    ));
     rules
 }
 
@@ -814,6 +821,7 @@ pub(super) fn configured_constraints(
     if scope.is_none() && protected.is_none() {
         return Ok(Vec::new());
     }
+    let hook_tool = ToolKey::native(HOOK_TOOL_NAME);
     let mut kinds: Vec<PermissionResourceKind> = Vec::new();
     for resource in &request.resources {
         if !kinds.contains(&resource.kind) {
@@ -823,9 +831,14 @@ pub(super) fn configured_constraints(
     kinds
         .into_iter()
         .map(|kind| {
-            let mut selector = scope.map_or(PermissionResourceSelector::Any, |scope| {
-                configured_selector(scope, &kind)
-            });
+            let mut selector =
+                scope.map_or(
+                    PermissionResourceSelector::Any,
+                    |scope| match registrations_of(scope).filter(|_| request.tool == hook_tool) {
+                        Some(value) => PermissionResourceSelector::Prefix { value },
+                        None => configured_selector(scope, &kind),
+                    },
+                );
             normalize_configured_selector(
                 &mut selector,
                 &kind,
@@ -863,6 +876,31 @@ pub(super) fn configured_constraints(
         })
         .collect::<Result<Vec<_>, PermissionPolicyError>>()
         .map(|constraints| constraints.into_iter().flatten().flatten().collect())
+}
+
+impl HookRules for PermissionManager {
+    /// Weighs the arming as the tool's gateway would before it prompts. Rules that cannot be
+    /// read deny.
+    fn standing(&self, scope: &str, input: &Value) -> ArmStanding {
+        let scopes = PermissionScopes::single(scope.to_owned());
+        let tool = ToolKey::native(HOOK_TOOL_NAME);
+        match self.weigh_unasked(&tool, &scopes, None, input, None, false, None) {
+            Some(UnaskedStanding::Allows) if self.is_yolo() => {
+                ArmStanding::Allows(DECISION_SOURCE_YOLO)
+            }
+            Some(UnaskedStanding::Allows) => ArmStanding::Allows(DECISION_SOURCE_RULE),
+            Some(UnaskedStanding::Asks(_) | UnaskedStanding::Unsettled) => ArmStanding::Asks,
+            Some(UnaskedStanding::Denies(_)) | None => ArmStanding::Denies,
+        }
+    }
+
+    fn still_settles(&self, by: &str) -> bool {
+        match by {
+            DECISION_SOURCE_AUTO => self.mode() == PermissionMode::Auto,
+            DECISION_SOURCE_AUTOPILOT_ONCE => self.autopilot().is_some(),
+            _ => false,
+        }
+    }
 }
 
 impl PermissionManager {
@@ -1361,6 +1399,7 @@ mod tests {
         PermissionArgumentConstraint, PermissionResourceConstraint, PermissionResourceSelector,
         PolicyRule, StructuredPermissionRule, filesystem_permission_resource,
     };
+    use crate::tools::HOOK_TOOL_NAME;
     use crate::tools::registry::{PermissionIntent, PermissionScopes};
     use caudra_config::{DefaultEffect, Effect, PermissionRule, PermissionsConfig, ToolKey};
     use caudra_storage::StateDir;
@@ -2018,49 +2057,50 @@ mod tests {
     }
 
     #[test_case("read", true; "reads_are_allowed")]
-    #[test_case("delete-session:x", true; "session_delete_is_allowed")]
-    #[test_case("disarm-session:x", true; "session_disarm_is_allowed")]
-    #[test_case("arm-session:x", false; "session_arm_is_not_allowed")]
-    #[test_case("arm:x", false; "arm_asks")]
-    #[test_case("disarm:x", false; "disarm_asks")]
-    #[test_case("delete:x", false; "delete_asks")]
-    fn automation_builtin_allows_reads_and_session_cleanup(scope: &str, allowed: bool) {
+    #[test_case("disarm:x", true; "disarm_is_allowed")]
+    #[test_case("hook:x", false; "arm_asks")]
+    fn hook_builtin_allows_reads_and_disarming(scope: &str, allowed: bool) {
         let manager = mgr_with(PermissionsConfig::default(), PathBuf::from(SHELL_WORKDIR));
-        let request = legacy_request(&manager, ToolKey::native("automation"), &[scope]);
+        let request = legacy_request(&manager, ToolKey::native(HOOK_TOOL_NAME), &[scope]);
         assert_eq!(allows_without_prompt(&manager, &request), allowed);
         assert!(!denied_by_rule(&manager, &request));
         assert_eq!(manager.default_effect(&request.tool), DefaultEffect::Prompt);
     }
 
-    #[test_case("arm:x", true; "matching_arm")]
-    #[test_case("disarm:x", false; "other_action")]
-    fn automation_scopes_support_action_rules(scope: &str, allowed: bool) {
+    /// A configured `hook:<name>` or `hook:*` covers every registration of a name, while the
+    /// scope a remembered approval keeps, `hook:<name>@<registration>`, covers that one only.
+    #[test_case("hook:x", "hook:x@first", true; "a_name_rule_covers_a_registration")]
+    #[test_case("hook:x", "hook:x@second", true; "a_name_rule_covers_another_registration")]
+    #[test_case("hook:x", "hook:xy@first", false; "a_name_rule_stops_at_the_name")]
+    #[test_case("hook:x", "hook:other@first", false; "other_hook")]
+    #[test_case("hook:*", "hook:other@first", true; "every_hook")]
+    #[test_case("hook:x@first", "hook:x@first", true; "a_remembered_registration")]
+    #[test_case("hook:x@first", "hook:x@second", false; "a_remembered_registration_covers_no_other")]
+    fn hook_scopes_support_name_rules(rule: &str, scope: &str, allowed: bool) {
         let manager = mgr_with(
             make_config(vec![PermissionRule {
-                tool: ToolKey::native("automation"),
-                scope: Some("arm:*".into()),
+                tool: ToolKey::native(HOOK_TOOL_NAME),
+                scope: Some(rule.into()),
                 effect: Effect::Allow,
             }]),
             PathBuf::from(SHELL_WORKDIR),
         );
-        let request = legacy_request(&manager, ToolKey::native("automation"), &[scope]);
+        let request = legacy_request(&manager, ToolKey::native(HOOK_TOOL_NAME), &[scope]);
         assert_eq!(allows_without_prompt(&manager, &request), allowed);
     }
 
-    #[test_case("delete-session:x", Effect::Deny; "delete_deny")]
-    #[test_case("delete-session:x", Effect::Ask; "delete_ask")]
-    #[test_case("disarm-session:x", Effect::Deny; "disarm_deny")]
-    #[test_case("disarm-session:x", Effect::Ask; "disarm_ask")]
-    fn configured_rules_override_session_automation_cleanup(scope: &str, effect: Effect) {
+    #[test_case("disarm:x", Effect::Deny; "disarm_deny")]
+    #[test_case("disarm:x", Effect::Ask; "disarm_ask")]
+    fn configured_rules_override_hook_disarming(scope: &str, effect: Effect) {
         let manager = mgr_with(
             make_config(vec![PermissionRule {
-                tool: ToolKey::native("automation"),
+                tool: ToolKey::native(HOOK_TOOL_NAME),
                 scope: Some(scope.into()),
                 effect,
             }]),
             PathBuf::from(SHELL_WORKDIR),
         );
-        let request = legacy_request(&manager, ToolKey::native("automation"), &[scope]);
+        let request = legacy_request(&manager, ToolKey::native(HOOK_TOOL_NAME), &[scope]);
         assert!(!allows_without_prompt(&manager, &request));
         assert_eq!(denied_by_rule(&manager, &request), effect == Effect::Deny);
     }

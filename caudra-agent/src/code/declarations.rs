@@ -126,9 +126,9 @@ const verdict = await decisions.decide({ body: "b" }, [{ type: "predicate", name
 const ranked = await decisions.rerank("crash at startup", ["a", { title: "b" }], { top_k: 1, threshold: 0.5 });
 const saved = await image.generate("a fox", "fox.png", { quality: "high", images: ["ref.png"] });
 const env = await host.environment();
-const firings = await automation.history({ name: "nightly", limit: 5 });
-await automation.arm("nightly", { args: { hour: 3 } });
-await automation.delete("nightly");
+const firings = await hooks.history({ name: "nightly", limit: 5 });
+await hooks.arm("nightly", { args: { hour: 3 } });
+await hooks.disarm("nightly");
 const deps = await graph.create("private:deps.cgraph", { preset: "software", title: "Deps" });
 const ops: graph.PatchOp[] = [{ op: "upsert", id: "o_app", fields: { label: "app" } }, { op: "upsert", kind: "link", fields: { from: "o_app", to: "o_lib" } }, { op: "remove", id: "o_old" }];
 const patched = await graph.patch(deps, ops, { base: deps.sha256 });
@@ -260,7 +260,7 @@ return issues.total_count;
             Arc::new(DecisionsModule::new(None)),
             Arc::new(ToolModule::image(&ctx)),
             Arc::new(ToolModule::host(&ctx)),
-            Arc::new(ToolModule::automation(&ctx)),
+            Arc::new(ToolModule::hook(&ctx)),
             Arc::new(ToolModule::graph(&ctx)),
             Arc::new(PstackModule),
         ]

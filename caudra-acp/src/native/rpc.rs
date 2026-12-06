@@ -35,8 +35,8 @@ use caudra_agent::session::snapshot::SelectedMode;
 use caudra_agent::session_fork::BeforePrompt;
 use caudra_agent::tools::native::plan::PlanTarget;
 use caudra_agent::{CommitRef, McpPromptRef, Mention, PromptAdmission, QueueItemId, TaskCard};
-use caudra_automation::request::{AutomationError, AutomationRequest, AutomationResponse};
 use caudra_config::CacheWarmingMode;
+use caudra_hooks::request::{HookError, HookRequest, HookResponse};
 use caudra_providers::{Billing, DocumentSource, ImageSource, TokenUsage};
 use caudra_storage::autopilot::{AutopilotStopper, DecisionOutcome};
 use caudra_storage::background::BackgroundCursor;
@@ -565,7 +565,7 @@ pub enum WireOperation {
     ResumeInterrupted,
     /// What the automation runtime's public request carries, as an SDK sends it.
     Automation {
-        request: AutomationRequest,
+        request: HookRequest,
     },
     /// Hides the session from the host's other clients while `private`, or shows it again, as
     /// the tab that opened it does with its own publication.
@@ -854,7 +854,7 @@ pub enum WireOutcome {
     },
     /// The automation runtime's answer, its refusal included, as its public contract says.
     Automation {
-        result: Result<AutomationResponse, AutomationError>,
+        result: Result<HookResponse, HookError>,
     },
     /// What the session's peer registration answered, its refusal included.
     Peer {
@@ -1496,7 +1496,7 @@ impl From<ControlError> for WireControlError {
             | ControlError::Guide(_)
             | ControlError::Rewind(_)
             | ControlError::QueueRefused(_)
-            | ControlError::Automation(_)) => Self::Failed {
+            | ControlError::Hook(_)) => Self::Failed {
                 message: error.to_string(),
             },
         }

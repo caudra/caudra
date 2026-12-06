@@ -142,8 +142,8 @@ pub enum AutomaticInput {
     GoalCheckin,
     /// The plan autopilot chose to implement.
     Implement,
-    /// The turn an automation's `next` delivery asks for.
-    Automation,
+    /// The turn a hook's `next` delivery asks for.
+    Hook,
 }
 
 impl AutomaticInput {
@@ -154,7 +154,7 @@ impl AutomaticInput {
         Self::Resume,
         Self::GoalCheckin,
         Self::Implement,
-        Self::Automation,
+        Self::Hook,
     ];
 
     /// Whether the session may start this input now, or what goes first.
@@ -170,7 +170,7 @@ impl AutomaticInput {
                 facts.quiescent && delivers && !facts.admission_blocked && !facts.tasks_running
             }
             Self::Implement => !facts.running,
-            Self::Automation => !facts.running && admitted,
+            Self::Hook => !facts.running && admitted,
         };
         if !ready || facts.paused {
             Verdict::NotNow
@@ -462,7 +462,7 @@ mod tests {
     }
 
     #[test]
-    fn suppression_holds_wakes_but_not_automations() {
+    fn suppression_holds_wakes_but_not_hooks() {
         let facts = SessionFacts {
             suppressed: true,
             ..quiet()
@@ -472,8 +472,8 @@ mod tests {
             Some(AutomaticInput::Resume)
         );
         assert_eq!(
-            AutomaticInput::next(&facts, |input| input == AutomaticInput::Automation),
-            Some(AutomaticInput::Automation)
+            AutomaticInput::next(&facts, |input| input == AutomaticInput::Hook),
+            Some(AutomaticInput::Hook)
         );
     }
 

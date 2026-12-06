@@ -32,7 +32,7 @@ pub const REQUEST_UNREADABLE: &str =
 const REQUEST_UNDIGESTED: &str = "The messaging hub could not digest this request";
 pub(super) const AGENT_PRINCIPAL: &str = "agent:";
 pub(super) const SESSION_PRINCIPAL: &str = "session:";
-const AUTOMATION_PRINCIPAL: &str = "/automation:";
+const HOOK_PRINCIPAL: &str = "/hook:";
 const SCRIPT_PRINCIPAL: &str = "script:";
 const REQUEST_FIELD: &str = "mail_requests record";
 const RETRY_WINDOW_MS: u64 = RETRY_WINDOW.as_millis() as u64;
@@ -67,7 +67,7 @@ struct Fingerprint<'a> {
     reply_to: Option<&'a str>,
     reply_sender: Option<&'a str>,
     thread: bool,
-    automation: Option<&'a str>,
+    hook: Option<&'a str>,
     /// The label a sender outside every session sends under.
     label: Option<&'a str>,
 }
@@ -96,16 +96,16 @@ impl KeyedRequest {
             reply_to: delivery.reply_to.as_deref(),
             reply_sender: delivery.reply_sender.as_deref(),
             thread: !delivery.audience.is_direct() && delivery.reply_to.is_some(),
-            automation: delivery.sender.automation.as_deref(),
+            hook: delivery.sender.hook.as_deref(),
             label: delivery
                 .sender
                 .external
                 .then_some(delivery.sender.name.as_str()),
         })
         .map_err(|_| KeyRefusal::Undigested)?;
-        // An automation names no key of its own: the session derives it
+        // A hook names no key of its own: the session derives it
         // from the firing.
-        let namespace = match delivery.sender.automation {
+        let namespace = match delivery.sender.hook {
             Some(_) => RequestNamespace::Automatic,
             None => RequestNamespace::Caller,
         };
@@ -426,12 +426,12 @@ impl<S: MailStore> RouterState<S> {
     /// Whom the keys of `sender`, a session `endpoint` lists, belong to: the
     /// persistent agent it runs as, so its keys outlive the session, else
     /// the session on the machine the transport attested, either one apart
-    /// for each automation the sender names, which scopes its own keys only.
+    /// for each hook the sender names, which scopes its own keys only.
     pub(super) fn key_principal(
         &mut self,
         endpoint: u64,
         sender: &PeerInfo,
-        automation: Option<&str>,
+        hook: Option<&str>,
     ) -> Result<String, String> {
         let alias = self
             .owners
@@ -455,9 +455,9 @@ impl<S: MailStore> RouterState<S> {
                 self.endpoints[&endpoint].node.id, sender.session_id
             ),
         };
-        if let Some(automation) = automation {
-            principal.push_str(AUTOMATION_PRINCIPAL);
-            principal.push_str(automation);
+        if let Some(hook) = hook {
+            principal.push_str(HOOK_PRINCIPAL);
+            principal.push_str(hook);
         }
         Ok(principal)
     }

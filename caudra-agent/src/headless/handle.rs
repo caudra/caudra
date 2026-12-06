@@ -11,8 +11,8 @@ use std::sync::{Arc, Weak};
 use arc_swap::ArcSwap;
 use arc_swap::ArcSwapOption;
 use async_lock::Mutex;
-use caudra_automation::request::{AutomationError, AutomationRequest, SessionSignal};
-use caudra_automation::snapshot::PauseSource;
+use caudra_hooks::request::{HookError, HookRequest, SessionSignal};
+use caudra_hooks::snapshot::PauseSource;
 use caudra_providers::model::Model;
 use caudra_providers::{ModelPurpose, RequestOptions, model_registry};
 use caudra_storage::StateDir;
@@ -48,13 +48,13 @@ use crate::agent::aside::SessionAsides;
 use crate::agent::cache_warming::{WarmStop, WarmerRef};
 use crate::agent::task_runner::TaskHostContext;
 use crate::agent::{GoalStatus, holds_message};
-use crate::automation::handle::AutomationHandle;
 use crate::autopilot::AutopilotHandle;
 use crate::background::{
     BackgroundTasks, CANCELLED_STATE, GuidanceAttachments, SessionWork, guidance_queued,
 };
 use crate::cancel::{CancelMap, CancelToken};
 use crate::context::ContextStore;
+use crate::hooks::handle::HookHandle;
 use crate::learning::LearnerHandle;
 use crate::native::TabReportChannels;
 use crate::peers::{NO_PEER, PeerAnswer, PeerCommand};
@@ -69,16 +69,16 @@ use crate::session::changes::{RestoreReport, RevertPending};
 use crate::session::choice::ModelChoice;
 use crate::session::choice::{PlanPlace, Reasoning};
 use crate::session::control::{
-    AgentCommand, AutomationControl, AutomationFuture, AutopilotReceipt, AutopilotRequest,
-    CancelOutcome, CancelTarget, ClientState, ContinuationOutcome, ControlCapabilities,
-    ControlError, ControlReply, Departed, EMPTY_PROMPT_ERR, FORK_WHILE_CANCELLING, ForkInto,
-    ForkedSession, GoalAdmission, GoalRequest, LearnerControl, Leave, LiveCommand, LiveControl,
-    ModeModel, ModeSelected, PLAN_TARGET_ERR, PlanChoice, QUESTION_WAITING, QueueAdmission,
-    QueueControl, QueueItem, QueueOutcome, QueuePrompt, QueueReceipt, QueueRefusal, QueueRequest,
-    QueuedMessage, RestoreOutcome, RunControl, SessionCommand, SessionControl, SessionModel,
-    SessionRequest, TASK_UNAVAILABLE, TaskControl, TaskFuture, TaskGuideReceipt, TaskGuideState,
-    TaskOperation, TaskSwitched, TaskTarget, Transition, TransitionReceipt, UnsupportedControl,
-    VacateHook, VacateRequest,
+    AgentCommand, AutopilotReceipt, AutopilotRequest, CancelOutcome, CancelTarget, ClientState,
+    ContinuationOutcome, ControlCapabilities, ControlError, ControlReply, Departed,
+    EMPTY_PROMPT_ERR, FORK_WHILE_CANCELLING, ForkInto, ForkedSession, GoalAdmission, GoalRequest,
+    HookControl, HookFuture, LearnerControl, Leave, LiveCommand, LiveControl, ModeModel,
+    ModeSelected, PLAN_TARGET_ERR, PlanChoice, QUESTION_WAITING, QueueAdmission, QueueControl,
+    QueueItem, QueueOutcome, QueuePrompt, QueueReceipt, QueueRefusal, QueueRequest, QueuedMessage,
+    RestoreOutcome, RunControl, SessionCommand, SessionControl, SessionModel, SessionRequest,
+    TASK_UNAVAILABLE, TaskControl, TaskFuture, TaskGuideReceipt, TaskGuideState, TaskOperation,
+    TaskSwitched, TaskTarget, Transition, TransitionReceipt, UnsupportedControl, VacateHook,
+    VacateRequest,
 };
 use crate::session::goal::{self as goal_admission, GOAL_SUBMISSION_ERR};
 use crate::session::peer_steward::PeerSlot;
@@ -91,7 +91,7 @@ use crate::session::session_queue::{SessionQueue, drafted_input};
 #[cfg(debug_assertions)]
 use crate::session::turn::ModelSlot;
 use crate::session::{
-    HeldAutomationEvents, NativeSubscription, RunCancels, SessionEvents, SessionResourceSlot,
+    HeldHookEvents, NativeSubscription, RunCancels, SessionEvents, SessionResourceSlot,
     SessionRuntimes, SessionStateChange, SharedBtwPrompt, ToolsPreviewSource,
 };
 #[cfg(debug_assertions)]
@@ -183,19 +183,19 @@ pub struct InteractiveHandle {
     /// The last run storage holds, for a host that streams a run to some
     /// clients and replays it from storage to others.
     pub saved_run: SavedRun,
-    /// What runs the session's automations for its whole life.
+    /// What runs the session's hooks for its whole life.
     pub(super) work: SessionRuntimes,
     /// The session's goal, the one every run of it pursues.
     pub goal: GoalHandle,
-    /// The session's automation runtime, when `automations` asked for one and it started.
-    pub automations: Live<AutomationHandle>,
-    /// Every automation event since the session's runtimes started, for the client that
-    /// observes them through [`TabRuntime::client_automations`]. Without one it holds none.
-    pub automation_feed: HeldAutomationEvents,
+    /// The session's hook runtime, when `hooks` asked for one and it started.
+    pub hooks: Live<HookHandle>,
+    /// Every hook event since the session's runtimes started, for the client that
+    /// observes them through [`TabRuntime::client_hooks`]. Without one it holds none.
+    pub hook_feed: HeldHookEvents,
     /// The session's MCP servers.
     pub mcp: Live<McpHandle>,
     /// The session's events from before it started, apart from `event_rx`, so a test reads
-    /// what the automation runtime published while `event_rx` waits on runs.
+    /// what the hook runtime published while `event_rx` waits on runs.
     #[cfg(test)]
     pub(super) automation_events: NativeSubscription,
     /// The session's autopilot, when `autopilot` asked for one.
@@ -313,17 +313,17 @@ impl InteractiveHandle {
     }
 }
 
-impl AutomationControl for InteractiveHandle {
-    fn automation_control(&self, request: AutomationRequest) -> AutomationFuture {
-        let Some(handle) = self.automations.current() else {
-            return Box::pin(async { Err(AutomationError::Unavailable) });
+impl HookControl for InteractiveHandle {
+    fn hook_control(&self, request: HookRequest) -> HookFuture {
+        let Some(handle) = self.hooks.current() else {
+            return Box::pin(async { Err(HookError::Unavailable) });
         };
-        handle.automation_control(request)
+        handle.hook_control(request)
     }
 
-    fn automation_signal(&self, signal: SessionSignal) {
-        if let Some(handle) = self.automations.current() {
-            handle.automation_signal(signal);
+    fn hook_signal(&self, signal: SessionSignal) {
+        if let Some(handle) = self.hooks.current() {
+            handle.hook_signal(signal);
         }
     }
 }
@@ -371,8 +371,8 @@ impl SessionControl for InteractiveHandle {
                 })
                 .detach();
             }
-            SessionRequest::Automation { request, reply } => {
-                let future = self.automation_control(request);
+            SessionRequest::Hook { request, reply } => {
+                let future = self.hook_control(request);
                 smol::spawn(async move {
                     reply.send(future.await.map_err(Into::into));
                 })
@@ -510,8 +510,8 @@ impl InteractiveHandle {
                 })
                 .detach(),
             },
-            SessionCommand::AutomationSignal { signal, reply } => {
-                self.automation_signal(signal);
+            SessionCommand::HookSignal { signal, reply } => {
+                self.hook_signal(signal);
                 reply.send(Ok(()));
             }
             SessionCommand::SendInput { input, reply } => {
@@ -792,7 +792,7 @@ impl InteractiveHandle {
         &self.tab_reports
     }
 
-    /// The session's automation runtime and the binding of its background tasks,
+    /// The session's hook runtime and the binding of its background tasks,
     /// which the session alone starts.
     pub fn runtimes(&self) -> SessionRuntimes {
         self.work.clone()
@@ -802,7 +802,7 @@ impl InteractiveHandle {
         let supported = match capability {
             UnsupportedControl::AsideThreads => self.aside.is_some(),
             UnsupportedControl::Autopilot => self.autopilot.is_some(),
-            UnsupportedControl::Automation => self.automations.current().is_some(),
+            UnsupportedControl::Hook => self.hooks.current().is_some(),
             UnsupportedControl::LocalWorkspace
             | UnsupportedControl::Queue
             | UnsupportedControl::QueuedPrompts
@@ -1198,8 +1198,8 @@ impl InteractiveHandle {
             saved_run: SavedRun::default(),
             work,
             goal: GoalHandle::default(),
-            automations: Live::default(),
-            automation_feed: HeldAutomationEvents::default(),
+            hooks: Live::default(),
+            hook_feed: HeldHookEvents::default(),
             mcp,
             #[cfg(test)]
             automation_events: NativeSubscription::closed(),
@@ -1627,14 +1627,14 @@ impl InteractiveHandle {
         }
     }
 
-    /// The host's only explicit stop: it holds every automation of the session until the next
+    /// The host's only explicit stop: it holds every hook of the session until the next
     /// prompt, idle or not, before it stops the session's work. A background runtime that had
     /// already failed does not fail the stop, so the stop lifts the latch an earlier failed stop
     /// left, and the answer is still that failure. A move into plan that waited is weighed again,
     /// and a prompt in plan that waited for the work runs.
     pub async fn interrupt(&self) -> Result<(), String> {
-        if let Some(automations) = self.automations.current() {
-            automations.signal(SessionSignal::Pause {
+        if let Some(hooks) = self.hooks.current() {
+            hooks.signal(SessionSignal::Pause {
                 by: PauseSource::Sdk,
             });
         }
@@ -2431,10 +2431,10 @@ mod tests {
     use std::fs;
     use std::time::{Duration, Instant};
 
-    use caudra_automation::event::{ArmedReason, EventDetail, StartedBy};
-    use caudra_automation::request::{AutomationRequest, AutomationResponse, ProfileArming};
-    use caudra_automation::snapshot::{ArmOrigin, FiringStatus};
-    use caudra_config::{AutomationsConfig, CacheWarmingMode, FeatureFlags, MessagingConfig};
+    use caudra_config::{CacheWarmingMode, FeatureFlags, HooksConfig, MessagingConfig};
+    use caudra_hooks::event::{ArmedReason, EventDetail, StartedBy};
+    use caudra_hooks::request::{HookRequest, HookResponse};
+    use caudra_hooks::snapshot::FiringStatus;
     use caudra_providers::model::ThinkingSupport;
     use caudra_providers::{
         AgentError, AutopilotMessageKind, AutopilotOrigin, HistoryItemKind, ImageMediaType,
@@ -2455,34 +2455,34 @@ mod tests {
 
     use crate::agent::History;
     use crate::agent::cache_warming::{CacheWarmer, WarmerContext};
-    use crate::automation::frontend::saved_controls;
-    use crate::automation::manager::PAUSED_BY_SDK;
     use crate::headless::AdoptionPolicy;
     use crate::headless::params::TabRuntime;
     use crate::headless::test_support::{
-        ANSWER, ARM_ALWAYS, ARMED_TRIGGER, ASIDE_QUESTION, AutomatedSession, CANCEL_PAUSES,
+        ANSWER, ARM_AT_SPAWN, ARMED_TRIGGER, ASIDE_QUESTION, AutomatedSession, CANCEL_PAUSES,
         CHANGE_PROMPT, CHILD_TASK, COMPACTION_SUMMARY, CONTROL_ANSWER, CONTROL_DEADLINE,
         CONTROL_LABEL, CONTROL_RUN_ID, CONTROL_TASK_ID, CONTROLLER_LABEL, COURIER, ControllerPick,
         ENGAGEMENT_LOGGED, EVENTS_CLOSED, FIRST_ENGAGEMENT, FIRST_GOAL, FIRST_RUN, GOAL,
-        GOAL_FINISHED_TRIGGER, GOAL_LIMIT, GOAL_REASON, GOAL_SET_LOGGED, GREETER, GROUP_WORK_TAKEN,
-        LATER_PICKED_MODEL_SPEC, LOG_BODY, MAILED, MODE_MODEL_NOT_TAKEN, MODEL_SPEC,
-        NO_AUTOMATIONS, NO_AUTOPILOT, NO_CONTROL_REPLY, NO_CONTROLS, NO_MCP, NO_RUNTIME,
-        OTHER_CONTROL_TASK_ID, OTHER_GOAL, PAUSING, PEER_DIRECTORY_MODE, PICK_NOT_STORED,
-        PICKED_MODEL_SPEC, PICKED_SPEC, PLAN_ANNOUNCED, PLAN_FILE, PLAN_FILE_NAME, PLAN_TEXT,
-        PLAN_WRITE_CALL, PLANNING_PROMPT, PRIVATE_DIRECTORY_MODE, PROMPT, RETRIED_PROMPT,
-        SECOND_PROMPT, SESSION_NEVER_STOPPED, STARTED_NAMES_ITS_RUN, STOP_LATCH_IGNORED,
-        SWAPPED_ROOT, SettingsPath, TITLE_NEVER_ARRIVED, TURN_NEVER_ENDED, TestSession,
-        VACATED_ROOT, admitted, arm, assistant, autopilot_params, await_control, background_child,
-        background_child_in, barrier, child, claimed_texts, command, commit_pick, control_handle,
-        controller_pick, defer_goal_check_past_an_empty_pick, enable, ended_events, eof, fired_on,
-        firing, fork_now, goal_met, group_member, hand_settings, hold_requests, kicks_off,
-        last_request_texts, logged_goals, loop_rested, mentions, message_body, next_selection,
-        permission_manager, picked_selection, plan_ready, prompt, queue_request, run_ended,
-        run_turn, select_plan, server_config, server_name, session_id, set_goal,
-        shutdown_interactive, state_changes, status_after_shutdown, stored_as, stored_selection,
-        submit_interrupt, submit_plan_choice, submit_plan_stop, tab_session, text_answer, told,
-        transition, turn_events, turn_run_id, unoffered_call, vacate_async, wait_for_turn, within,
+        GOAL_LIMIT, GOAL_REASON, GOAL_SET_LOGGED, GREETER, GROUP_WORK_TAKEN,
+        LATER_PICKED_MODEL_SPEC, LOG_BODY, MAILED, MODE_MODEL_NOT_TAKEN, MODEL_SPEC, NO_AUTOPILOT,
+        NO_CONTROL_REPLY, NO_CONTROLS, NO_HOOKS, NO_MCP, NO_RUNTIME, OTHER_CONTROL_TASK_ID,
+        OTHER_GOAL, PAUSING, PEER_DIRECTORY_MODE, PICK_NOT_STORED, PICKED_MODEL_SPEC, PICKED_SPEC,
+        PLAN_ANNOUNCED, PLAN_FILE, PLAN_FILE_NAME, PLAN_TEXT, PLAN_WRITE_CALL, PLANNING_PROMPT,
+        PRIVATE_DIRECTORY_MODE, PROMPT, RETRIED_PROMPT, SECOND_PROMPT, SESSION_NEVER_STOPPED,
+        STARTED_NAMES_ITS_RUN, STOP_LATCH_IGNORED, SWAPPED_ROOT, SettingsPath, TITLE_NEVER_ARRIVED,
+        TURN_NEVER_ENDED, TestSession, VACATED_ROOT, admitted, assistant, autopilot_params,
+        await_control, background_child, background_child_in, barrier, child, claimed_texts,
+        command, commit_pick, control_handle, controller_pick, defer_goal_check_past_an_empty_pick,
+        enable, ended_events, eof, fired_on, firing, fork_now, goal_met, group_member,
+        hand_settings, hold_requests, kicks_off, last_request_texts, logged_goals, loop_rested,
+        mentions, message_body, next_selection, permission_manager, picked_selection, plan_ready,
+        prompt, queue_request, run_ended, run_turn, select_plan, server_config, server_name,
+        session_id, set_goal, shutdown_interactive, state_changes, status_after_shutdown,
+        stored_as, stored_selection, submit_interrupt, submit_plan_choice, submit_plan_stop,
+        tab_session, text_answer, told, transition, turn_events, turn_run_id, unoffered_call,
+        vacate_async, wait_for_turn, within,
     };
+    use crate::hooks::frontend::saved_controls;
+    use crate::hooks::manager::PAUSED_BY_SDK;
     use crate::learning::LearnerStep;
     use crate::mcp::start_with_config;
     use crate::peers::PeerHost;
@@ -2495,7 +2495,7 @@ mod tests {
         SESSION_STOP, STOP_FAILED_REFUSAL, WAKES_SUPPRESSED_STOP_REQUESTED, WakeSuppression,
     };
     use crate::session::transition::{BoundarySwap, Swap};
-    use crate::session::{ClientAutomations, SelectedMode};
+    use crate::session::{ClientHooks, SelectedMode};
     use crate::session_fork::last_prompt;
     use crate::tools::ToolAudience;
     use crate::tools::native::plan::{self, PlanTarget};
@@ -2549,7 +2549,7 @@ mod tests {
             capabilities.supports(&UnsupportedControl::Autopilot),
             autopilot
         );
-        assert!(!capabilities.supports(&UnsupportedControl::Automation));
+        assert!(!capabilities.supports(&UnsupportedControl::Hook));
         for capability in [
             UnsupportedControl::CancelAll,
             UnsupportedControl::Title,
@@ -5885,20 +5885,17 @@ mod tests {
 
     const GUIDANCE: &str = "check the parser first";
 
-    const PAUSED_BY_INTERRUPT: &str = "an interrupt must pause the session's automations";
+    const PAUSED_BY_INTERRUPT: &str = "an interrupt must pause the session's hooks";
 
     const PROMPT_UNPAUSES: &str =
         "a prompt must clear the latch, and armed must fire with reason unpaused";
 
     const PAUSED_BY_SDK_REQUEST: &str =
-        "an SDK pause request must hold the session's automations as the SDK's";
+        "an SDK pause request must hold the session's hooks as the SDK's";
 
     const RUN_GOES_ON: &str = "an SDK pause request must let the run in progress reach its answer";
 
-    const NOTHING_AFTER_EOF: &str = "no automation run may start after EOF";
-
-    const CLI_ARMS_FIRST_START: &str =
-        "only the first start may arm the command line's automations; a cd re-arms the profile's";
+    const NOTHING_AFTER_EOF: &str = "no hook run may start after EOF";
 
     const GUIDE_QUEUED: &str = "the guide item must wait in the outbox";
 
@@ -5919,23 +5916,20 @@ mod tests {
     }
 
     #[test]
-    fn session_control_automation_signals_and_requests_reach_the_live_runtime() {
+    fn session_control_hook_signals_and_requests_reach_the_live_runtime() {
         let session = AutomatedSession::new();
         // The process's first session start pays the cold model-data load, so it stays outside
         // the deadline, which bounds the control round trips alone.
-        let handle = smol::block_on(session.spawn(AutomationsConfig::default()));
+        let handle = smol::block_on(session.spawn(HooksConfig::default()));
         smol::block_on(future::race(
             async move {
                 let control: &dyn SessionControl = &handle;
-                let runtime = &handle.automations.current().expect(NO_AUTOMATIONS);
+                let runtime = &handle.hooks.current().expect(NO_HOOKS);
 
-                control.automation_signal(SessionSignal::Pause {
+                control.hook_signal(SessionSignal::Pause {
                     by: PauseSource::User,
                 });
-                control
-                    .automation_control(AutomationRequest::List)
-                    .await
-                    .unwrap();
+                control.hook_control(HookRequest::List).await.unwrap();
                 assert_eq!(
                     runtime
                         .state()
@@ -5949,14 +5943,14 @@ mod tests {
 
                 let (reply, response) = ControlReply::channel();
                 control
-                    .request(SessionRequest::Automation {
-                        request: AutomationRequest::Resume,
+                    .request(SessionRequest::Hook {
+                        request: HookRequest::Resume,
                         reply,
                     })
                     .unwrap();
                 assert!(matches!(
                     response.recv_async().await.unwrap(),
-                    Ok(AutomationResponse::Controls(_))
+                    Ok(HookResponse::Controls(_))
                 ));
                 assert!(runtime.state().session.controls.pause.is_none());
                 eof(handle).await;
@@ -5970,14 +5964,14 @@ mod tests {
 
     #[test_case(false; "idle")]
     #[test_case(true; "mid_run")]
-    fn an_interrupt_pauses_automations_until_the_next_prompt(mid_run: bool) {
+    fn an_interrupt_pauses_hooks_until_the_next_prompt(mid_run: bool) {
         smol::block_on(async {
             let session = AutomatedSession::new();
-            session.script(GREETER, &[ARMED_TRIGGER], &[ARM_ALWAYS], LOG_BODY);
+            session.script(GREETER, &[ARMED_TRIGGER], &[ARM_AT_SPAWN], LOG_BODY);
             let (responses, rx) = flume::unbounded();
             *session.session.provider.responses.lock().unwrap() = Some(rx);
-            let handle = session.spawn(AutomationsConfig::default()).await;
-            let automations = handle.automations.current().expect(NO_AUTOMATIONS);
+            let handle = session.spawn(HooksConfig::default()).await;
+            let hooks = handle.hooks.current().expect(NO_HOOKS);
             firing(&handle.automation_events, GREETER, FiringStatus::Completed).await;
             if mid_run {
                 handle.queue.prompt(prompt(PROMPT)).unwrap();
@@ -5985,8 +5979,8 @@ mod tests {
             }
 
             handle.interrupt().await.unwrap();
-            barrier(&automations).await;
-            let latch = automations.state().session.controls.pause.clone();
+            barrier(&hooks).await;
+            let latch = hooks.state().session.controls.pause.clone();
             assert_eq!(
                 latch.map(|latch| latch.reason).as_deref(),
                 Some(PAUSED_BY_SDK),
@@ -5995,16 +5989,16 @@ mod tests {
 
             handle.queue.prompt(prompt(SECOND_PROMPT)).unwrap();
             session.session.started.recv_async().await.unwrap();
-            barrier(&automations).await;
+            barrier(&hooks).await;
             assert!(
-                automations.state().session.controls.pause.is_none(),
+                hooks.state().session.controls.pause.is_none(),
                 "{PROMPT_UNPAUSES}"
             );
             responses.send(text_answer()).unwrap();
             let unpaused =
                 firing(&handle.automation_events, GREETER, FiringStatus::Completed).await;
             assert_eq!(
-                fired_on(&automations, &unpaused.fire_id).await,
+                fired_on(&hooks, &unpaused.fire_id).await,
                 EventDetail::Armed {
                     reason: ArmedReason::Unpaused
                 },
@@ -6014,23 +6008,23 @@ mod tests {
         });
     }
 
-    /// What `automation_pause` asks of the runtime: unlike an interrupt, it holds the
-    /// automations and leaves the run in progress alone.
+    /// What `hook_pause` asks of the runtime: unlike an interrupt, it holds the
+    /// hooks and leaves the run in progress alone.
     #[test]
-    fn an_sdk_pause_request_holds_automations_while_the_run_goes_on() {
+    fn an_sdk_pause_request_holds_hooks_while_the_run_goes_on() {
         smol::block_on(async {
             let session = AutomatedSession::new();
-            session.script(GREETER, &[ARMED_TRIGGER], &[ARM_ALWAYS], LOG_BODY);
+            session.script(GREETER, &[ARMED_TRIGGER], &[ARM_AT_SPAWN], LOG_BODY);
             let (responses, rx) = flume::unbounded();
             *session.session.provider.responses.lock().unwrap() = Some(rx);
-            let handle = session.spawn(AutomationsConfig::default()).await;
-            let automations = handle.automations.current().expect(NO_AUTOMATIONS);
+            let handle = session.spawn(HooksConfig::default()).await;
+            let hooks = handle.hooks.current().expect(NO_HOOKS);
             firing(&handle.automation_events, GREETER, FiringStatus::Completed).await;
             handle.queue.prompt(prompt(PROMPT)).unwrap();
             session.session.started.recv_async().await.unwrap();
 
-            let paused = automations
-                .request(AutomationRequest::Pause {
+            let paused = hooks
+                .request(HookRequest::Pause {
                     by: PauseSource::Sdk,
                 })
                 .await;
@@ -6038,7 +6032,7 @@ mod tests {
             let run = turn_events(&handle.event_rx).await;
             eof(handle).await;
 
-            let Ok(AutomationResponse::Controls(view)) = paused else {
+            let Ok(HookResponse::Controls(view)) = paused else {
                 panic!("{PAUSED_BY_SDK_REQUEST}: {paused:?}");
             };
             assert_eq!(
@@ -6057,15 +6051,15 @@ mod tests {
     /// The runtime that served the old directory stops, and one where the session moved to
     /// takes its controls and fires to the same host.
     #[test]
-    fn a_local_cd_restarts_the_sessions_automations_in_the_new_directory() {
+    fn a_local_cd_restarts_the_sessions_hooks_in_the_new_directory() {
         smol::block_on(async {
             let session = AutomatedSession::new();
             session.script(GREETER, &[ARMED_TRIGGER], &[], LOG_BODY);
             let other = session.session.project.with_file_name("other");
             std::fs::create_dir_all(&other).unwrap();
-            let handle = session.spawn(AutomationsConfig::default()).await;
-            let before = handle.automations.current().expect(NO_AUTOMATIONS);
-            before.request(arm(GREETER)).await.unwrap();
+            let handle = session.spawn(HooksConfig::default()).await;
+            let before = handle.hooks.current().expect(NO_HOOKS);
+            before.request(session.arming(GREETER)).await.unwrap();
             firing(&handle.automation_events, GREETER, FiringStatus::Completed).await;
 
             transition(
@@ -6077,14 +6071,14 @@ mod tests {
             )
             .await
             .unwrap();
-            let after = handle.automations.current().expect(NO_AUTOMATIONS);
+            let after = handle.hooks.current().expect(NO_HOOKS);
             let refired = firing(&handle.automation_events, GREETER, FiringStatus::Completed).await;
             let refired = fired_on(&after, &refired.fire_id).await;
-            let stopped = before.request(AutomationRequest::List).await;
+            let stopped = before.request(HookRequest::List).await;
             let armed = saved_controls(&after).armed;
             eof(handle).await;
 
-            assert_eq!(stopped.err(), Some(AutomationError::Unavailable));
+            assert_eq!(stopped.err(), Some(HookError::Unavailable));
             assert_eq!(armed, [GREETER], "{NO_CONTROLS}");
             assert_eq!(
                 refired,
@@ -6095,74 +6089,18 @@ mod tests {
         });
     }
 
-    /// The command line arms its automations on the session's first start alone, so one the
-    /// session disarmed stays disarmed after a cd, while the profile's stays armed.
     #[test]
-    fn a_local_cd_leaves_a_disarmed_command_line_arming_disarmed() {
-        smol::block_on(async {
-            let mut session = AutomatedSession::new();
-            for name in [GREETER, COURIER] {
-                session.script(name, &[GOAL_FINISHED_TRIGGER], &[], LOG_BODY);
-            }
-            session.session.profile = Some(session.profile(GREETER));
-            let other = session.session.project.with_file_name("other");
-            std::fs::create_dir_all(&other).unwrap();
-            let cli = ProfileArming {
-                name: COURIER.to_owned(),
-                args: None,
-            };
-            let handle = session
-                .spawn_arming(AutomationsConfig::default(), vec![cli])
-                .await;
-            let before = handle.automations.current().expect(NO_AUTOMATIONS);
-            before.booted().await;
-            let launched = saved_controls(&before).armed;
-            before
-                .request(AutomationRequest::Disarm {
-                    name: COURIER.to_owned(),
-                })
-                .await
-                .unwrap();
-
-            transition(
-                &handle,
-                Transition::Rebind(Box::new(WorkspaceRebindTarget::Local {
-                    cwd: other,
-                    permissions: PermissionsConfig::default(),
-                })),
-            )
-            .await
-            .unwrap();
-            let after = handle.automations.current().expect(NO_AUTOMATIONS);
-            after.booted().await;
-            let armed = saved_controls(&after).armed;
-            let origin = after
-                .state()
-                .find(GREETER)
-                .and_then(|greeter| greeter.armed);
-            eof(handle).await;
-
-            assert_eq!(launched, [COURIER, GREETER], "{NO_CONTROLS}");
-            assert_eq!(
-                (armed, origin),
-                (vec![GREETER.to_owned()], Some(ArmOrigin::Profile)),
-                "{CLI_ARMS_FIRST_START}"
-            );
-        });
-    }
-
-    #[test]
-    fn no_automation_run_starts_after_eof() {
+    fn no_hook_run_starts_after_eof() {
         smol::block_on(async {
             let session = AutomatedSession::new();
             session.script(COURIER, &[ARMED_TRIGGER], &[], &message_body());
             let (_responses, rx) = flume::unbounded();
             *session.session.provider.responses.lock().unwrap() = Some(rx);
-            let handle = session.spawn(AutomationsConfig::default()).await;
-            let automations = handle.automations.current().expect(NO_AUTOMATIONS);
+            let handle = session.spawn(HooksConfig::default()).await;
+            let hooks = handle.hooks.current().expect(NO_HOOKS);
             handle.queue.prompt(prompt(PROMPT)).unwrap();
             session.session.started.recv_async().await.unwrap();
-            automations.request(arm(COURIER)).await.unwrap();
+            hooks.request(session.arming(COURIER)).await.unwrap();
             firing(&handle.automation_events, COURIER, FiringStatus::Completed).await;
 
             eof(handle).await;
@@ -6182,14 +6120,14 @@ mod tests {
             session.script(GUIDE, &[ARMED_TRIGGER], &[], &guide_body());
             let (responses, rx) = flume::unbounded();
             *session.session.provider.responses.lock().unwrap() = Some(rx);
-            let handle = session.spawn(AutomationsConfig::default()).await;
-            let automations = handle.automations.current().expect(NO_AUTOMATIONS);
+            let handle = session.spawn(HooksConfig::default()).await;
+            let hooks = handle.hooks.current().expect(NO_HOOKS);
             handle.queue.prompt(prompt(PROMPT)).unwrap();
             session.session.started.recv_async().await.unwrap();
-            automations.request(arm(GUIDE)).await.unwrap();
+            hooks.request(session.arming(GUIDE)).await.unwrap();
             firing(&handle.automation_events, GUIDE, FiringStatus::Completed).await;
-            barrier(&automations).await;
-            assert_eq!(automations.state().outbox.len(), 1, "{GUIDE_QUEUED}");
+            barrier(&hooks).await;
+            assert_eq!(hooks.state().outbox.len(), 1, "{GUIDE_QUEUED}");
             handle.queue.prompt(prompt(SECOND_PROMPT)).unwrap();
 
             responses.send(unoffered_call()).unwrap();
@@ -6209,24 +6147,24 @@ mod tests {
         });
     }
 
-    /// A client that observes the session's automations itself says when a `next` delivery may
+    /// A client that observes the session's hooks itself says when a `next` delivery may
     /// take its turn: until it does, the item waits, and a prompt runs ahead of it.
     #[test]
-    fn a_delivery_waits_for_the_client_that_observes_the_automations() {
+    fn a_delivery_waits_for_the_client_that_observes_the_hooks() {
         const DELIVERY_HELD: &str =
-            "a delivery must wait for the client that observes the automations to let it go";
+            "a delivery must wait for the client that observes the hooks to let it go";
         smol::block_on(async {
             let mut session = AutomatedSession::new();
-            let client = Arc::new(ClientAutomations::default());
-            session.session.tab.client_automations = Some(Arc::clone(&client));
+            let client = Arc::new(ClientHooks::default());
+            session.session.tab.client_hooks = Some(Arc::clone(&client));
             session.script(COURIER, &[ARMED_TRIGGER], &[], &message_body());
-            let handle = session.spawn(AutomationsConfig::default()).await;
-            let automations = handle.automations.current().expect(NO_AUTOMATIONS);
+            let handle = session.spawn(HooksConfig::default()).await;
+            let hooks = handle.hooks.current().expect(NO_HOOKS);
 
-            automations.request(arm(COURIER)).await.unwrap();
+            hooks.request(session.arming(COURIER)).await.unwrap();
             firing(&handle.automation_events, COURIER, FiringStatus::Completed).await;
-            barrier(&automations).await;
-            let held = automations.state().outbox.len();
+            barrier(&hooks).await;
+            let held = hooks.state().outbox.len();
             handle.queue.prompt(prompt(PROMPT)).unwrap();
             let prompted = handle.run_rx.recv_async().await.unwrap();
             wait_for_turn(&handle.event_rx).await;
@@ -6254,7 +6192,7 @@ mod tests {
     #[derive(Clone, Copy, Debug)]
     enum OwedStart {
         Wake,
-        Automation,
+        Hook,
         Checkin,
         Kickoff,
     }
@@ -6263,9 +6201,9 @@ mod tests {
         fn started(self, run: &InteractiveRun) -> bool {
             match self {
                 Self::Wake => run.started_by == Some(StartedBy::Mailbox),
-                Self::Automation => matches!(
+                Self::Hook => matches!(
                     &run.started_by,
-                    Some(StartedBy::Automation { automation, .. }) if automation == COURIER
+                    Some(StartedBy::Hook { hook, .. }) if hook == COURIER
                 ),
                 Self::Checkin => run.started_by == Some(StartedBy::Goal),
                 Self::Kickoff => run.started_by == Some(StartedBy::User),
@@ -6276,7 +6214,7 @@ mod tests {
     /// A removal deciding whether the session leaves holds what the session starts on its own
     /// account, and refuses none of it: once the session stays, each start it owes runs once.
     #[test_case(OwedStart::Wake ; "a_mailbox_wake")]
-    #[test_case(OwedStart::Automation ; "an_automation_delivery")]
+    #[test_case(OwedStart::Hook ; "an_hook_delivery")]
     #[test_case(OwedStart::Checkin ; "a_goal_checkin")]
     #[test_case(OwedStart::Kickoff ; "a_goal_kickoff")]
     fn a_start_owed_while_the_session_vacates_runs_once_it_stays(owed: OwedStart) {
@@ -6287,8 +6225,8 @@ mod tests {
             session.script(COURIER, &[ARMED_TRIGGER], &[], &message_body());
             let (responses, rx) = flume::unbounded();
             *session.session.provider.responses.lock().unwrap() = Some(rx);
-            let handle = session.spawn(AutomationsConfig::default()).await;
-            let automations = handle.automations.current().expect(NO_AUTOMATIONS);
+            let handle = session.spawn(HooksConfig::default()).await;
+            let hooks = handle.hooks.current().expect(NO_HOOKS);
             let tasks = handle.background.as_ref().expect(NO_RUNTIME);
             let _child = if let OwedStart::Checkin = owed {
                 Some(
@@ -6304,10 +6242,10 @@ mod tests {
                 OwedStart::Wake => {
                     SessionMailbox::notify(session_id(), MAILED.into(), true).unwrap()
                 }
-                OwedStart::Automation => {
-                    automations.request(arm(COURIER)).await.unwrap();
+                OwedStart::Hook => {
+                    hooks.request(session.arming(COURIER)).await.unwrap();
                     firing(&handle.automation_events, COURIER, FiringStatus::Completed).await;
-                    barrier(&automations).await;
+                    barrier(&hooks).await;
                 }
                 OwedStart::Checkin => tasks.stop().await.unwrap(),
                 OwedStart::Kickoff => {
@@ -6806,7 +6744,7 @@ mod tests {
             session.script(COURIER, &[ARMED_TRIGGER], &[], &message_body());
             let (responses, rx) = flume::unbounded();
             *session.session.provider.responses.lock().unwrap() = Some(rx);
-            let handle = session.spawn(AutomationsConfig::default()).await;
+            let handle = session.spawn(HooksConfig::default()).await;
             let tasks = handle.background.as_ref().expect(NO_RUNTIME);
             let _child =
                 defer_goal_check_past_an_empty_pick(&session, &handle, &responses, CHILD).await;

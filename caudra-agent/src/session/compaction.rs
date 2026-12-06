@@ -5,8 +5,8 @@ use caudra_providers::{AgentError, Billing, RequestOptions, TokenUsage};
 use super::turn::{TurnAssembler, TurnRoute};
 use crate::agent::cache_warming::{CacheWarmer, WarmStop};
 use crate::agent::{self, ActiveContext, StandingState};
-use crate::automation::handle::AutomationHandle;
 use crate::cancel::CancelToken;
+use crate::hooks::handle::HookHandle;
 use crate::nudge::Nudge;
 use crate::permissions::PermissionManager;
 use crate::tools::native::plan::PlanTarget;
@@ -190,10 +190,10 @@ async fn compact(
     }
     .collect_with_favorites(prepared.history.as_slice(), listed);
     prepared.refresh_reminders(reminders);
-    let automation = base
+    let hook = base
         .session_id
         .as_ref()
-        .and_then(|session| AutomationHandle::lookup(session.id()));
+        .and_then(|session| HookHandle::lookup(session.id()));
     prepared.finish(
         history,
         event_tx,
@@ -201,7 +201,7 @@ async fn compact(
         BackgroundReminderContext {
             background: base.background.as_ref(),
             jobs: None,
-            automation: automation.as_ref(),
+            hook: hook.as_ref(),
         },
     )?;
     agent::append_post_compaction_instructions(history, event_tx, &base.config)?;

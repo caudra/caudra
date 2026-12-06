@@ -1,4 +1,4 @@
-//! Hides known secret values in text the host shows or stores, such as an automation's HTTP
+//! Hides known secret values in text the host shows or stores, such as a hook's HTTP
 //! response or a shell command's output. It only catches the literal value: a command that
 //! encodes or splits a secret still prints it.
 

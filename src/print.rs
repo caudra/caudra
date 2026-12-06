@@ -504,7 +504,7 @@ pub fn run(
             | AgentEvent::ToolAbandoned { .. }
             | AgentEvent::SettingsChanged { .. }
             | AgentEvent::SessionState(_)
-            | AgentEvent::Automation(_)
+            | AgentEvent::Hook(_)
             | AgentEvent::AuthRequired { .. }
             | AgentEvent::AuthRestored
             | AgentEvent::Aside(_)

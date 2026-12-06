@@ -261,23 +261,18 @@ const GROUPS_SUBS: &[Subcommand] = &[
     ),
 ];
 
-const AUTOMATION_NAME: &[Arg] =
-    &[Arg::value("name", "An automation", Some(Source::Automations)).required()];
-const ARMED_AUTOMATION: &[Arg] = &[
-    Arg::value("name", "An automation", Some(Source::Automations)).required(),
+const HOOK_NAME: &[Arg] = &[Arg::value("name", "A hook", Some(Source::Hooks)).required()];
+const ARMED_HOOK: &[Arg] = &[
+    Arg::value("name", "A hook", Some(Source::Hooks)).required(),
     Arg::text("args", "Its args as a JSON object", None),
 ];
-const AUTOMATIONS_SUBS: &[Subcommand] = &[
+const HOOKS_SUBS: &[Subcommand] = &[
     Subcommand::new(
         words::ARM_ARG,
-        "Arm an automation",
-        Node::args(ARMED_AUTOMATION),
+        "Arm a hook this session registered again",
+        Node::args(ARMED_HOOK),
     ),
-    Subcommand::new(
-        words::DISARM_ARG,
-        "Disarm an automation",
-        Node::args(AUTOMATION_NAME),
-    ),
+    Subcommand::new(words::DISARM_ARG, "Disarm a hook", Node::args(HOOK_NAME)),
 ];
 
 const INIT_LUA_SUBS: &[Subcommand] = &[
@@ -560,12 +555,12 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
     .main_only()
     .requires(&[Feature::AgentMessaging]),
     BuiltinCommand::new(
-        "/automations",
-        "Inspect, trust, and pause automations, or arm and disarm one",
-        Node::with(AUTOMATIONS_SUBS, &[]),
+        "/hooks",
+        "List this session's hooks, pause them, or arm and disarm one",
+        Node::with(HOOKS_SUBS, &[]),
     )
     .main_only()
-    .requires(&[Feature::Automations]),
+    .requires(&[Feature::Hooks]),
     BuiltinCommand::new(
         "/sessions",
         "Browse and switch sessions, or move them to another directory",

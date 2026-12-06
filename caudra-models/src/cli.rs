@@ -15,7 +15,6 @@ use serde::Serialize;
 
 use crate::{
     CatalogProvider, Provider, Snapshot, TRUSTED_KEYS, audit, import_models_dev, parse_bounded,
-    replay,
     repo::{self, DecisionFile, ImageFile},
     routing, sign, to_pretty_bytes, validate, validate_successor,
 };
@@ -47,8 +46,6 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Replay fixed automation events and check their outcomes without performing actions.
-    Replay { script: PathBuf, cases: PathBuf },
     /// Compare curated models with a local models.dev catalog. Never downloads data.
     Audit {
         data_dir: PathBuf,
@@ -142,13 +139,6 @@ pub fn run() -> Result<()> {
 
 fn execute(command: Command, clock: Timestamp) -> Result<()> {
     match command {
-        Command::Replay { script, cases } => {
-            let source = String::from_utf8(read(&script)?).wrap_err("script must be UTF-8")?;
-            let cases = repo::read_json(&cases)?;
-            let count = replay::check(&source, cases)?;
-            println!("{count} replay cases passed");
-            Ok(())
-        }
         Command::Audit {
             data_dir,
             models_dev,

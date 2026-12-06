@@ -24,7 +24,7 @@ use caudra_agent::permissions::PermissionManager;
 use caudra_agent::session::changes::RevertPending;
 use caudra_agent::session::choice::Reasoning;
 use caudra_agent::session::control::{
-    AutomationControl, CancelOutcome, CancelTarget, PlanChoice, SessionModel, UnsupportedControl,
+    CancelOutcome, CancelTarget, HookControl, PlanChoice, SessionModel, UnsupportedControl,
 };
 use caudra_agent::session::restore_guard::TurnHold;
 use caudra_agent::session::scheduler::{
@@ -46,9 +46,9 @@ use caudra_agent::types::{
 use caudra_agent::{
     AgentInput, AgentMode, Envelope, History, ImageMediaType, ImageSource, McpPromptRef, Message,
 };
-use caudra_automation::request::SessionSignal;
-use caudra_automation::snapshot::{AutomationEvent, PauseSource};
 use caudra_config::ModelPolicy;
+use caudra_hooks::request::SessionSignal;
+use caudra_hooks::snapshot::{HookEvent, PauseSource};
 use caudra_providers::model::Model;
 use caudra_providers::pdf::{MAX_PROMPT_PDF_BASE64, pdf_pages_over_budget, pdfs_too_large};
 use caudra_providers::{
@@ -572,7 +572,7 @@ impl SessionState {
         handle.queue.move_past_running();
         stop(handle);
         handle.end_autopilot(AutopilotStopper::Interrupt);
-        handle.automation_signal(SessionSignal::Pause {
+        handle.hook_signal(SessionSignal::Pause {
             by: PauseSource::User,
         });
     }
@@ -805,9 +805,9 @@ fn reply_cancel(outbound: &Outbound, caller: Option<Caller>, outcome: CancelOutc
 
 /// The `_caudra/event` that tells the session's clients a firing once it has ended, or a notice
 /// as its script sent it.
-fn automation_notice(event: &AutomationEvent) -> Option<Value> {
+fn automation_notice(event: &HookEvent) -> Option<Value> {
     match event {
-        AutomationEvent::Firing { firing, absorbed } if !firing.status.is_pending() => {
+        HookEvent::Firing { firing, absorbed } if !firing.status.is_pending() => {
             let mut event = json!(firing);
             event[EVENT_TYPE] = json!(AUTOMATION_FIRED);
             if let Some(absorbed) = absorbed {
@@ -815,21 +815,21 @@ fn automation_notice(event: &AutomationEvent) -> Option<Value> {
             }
             Some(event)
         }
-        AutomationEvent::Notice {
-            automation,
+        HookEvent::Notice {
+            hook,
             fire_id,
             text,
         } => Some(json!({
             EVENT_TYPE: AUTOMATION_NOTICE,
-            "automation": automation,
+            "hook": hook,
             "fire_id": fire_id,
             "text": text,
         })),
-        AutomationEvent::Firing { .. }
-        | AutomationEvent::Session(_)
-        | AutomationEvent::Automation(_)
-        | AutomationEvent::Outbox(_)
-        | AutomationEvent::SaveSession => None,
+        HookEvent::Firing { .. }
+        | HookEvent::Session(_)
+        | HookEvent::Hook(_)
+        | HookEvent::Outbox(_)
+        | HookEvent::SaveSession => None,
     }
 }
 
@@ -1290,7 +1290,7 @@ impl EventPump {
                 }
                 event => event,
             };
-            if let AgentEvent::Automation(automation) = &event {
+            if let AgentEvent::Hook(automation) = &event {
                 if let Some(event) = automation_notice(automation) {
                     outbound.notify_ext(
                         structured::EVENT_METHOD,
@@ -2409,9 +2409,9 @@ mod tests {
         DoneReason, EventSender, History, HistorySnapshot, OpenTurn, StoredSession, SubagentEnd,
         SubagentHistoryStore, SubagentInfo, ToolAccounting, record_tool_call,
     };
-    use caudra_automation::meta::TriggerKind;
-    use caudra_automation::snapshot::{FiringStatus, FiringSummary};
     use caudra_config::FeatureFlags;
+    use caudra_hooks::meta::TriggerKind;
+    use caudra_hooks::snapshot::{FiringStatus, FiringSummary};
     use caudra_link::todos::TodoSummary;
     use caudra_providers::pdf::{AttachedPdfError, PDF_PAGES_OVER_BUDGET, PDFS_TOO_LARGE};
     use caudra_providers::{
@@ -3297,11 +3297,11 @@ mod tests {
         });
     }
 
-    fn completed_firing() -> AutomationEvent {
-        AutomationEvent::Firing {
+    fn completed_firing() -> HookEvent {
+        HookEvent::Firing {
             firing: Box::new(FiringSummary {
                 fire_id: FIRE_ID.into(),
-                automation: AUTOMATION.into(),
+                hook: AUTOMATION.into(),
                 digest: String::new(),
                 trigger: TriggerKind::Armed,
                 trigger_index: 0,
@@ -3329,7 +3329,7 @@ mod tests {
     fn mirrored(event: &AgentEvent) -> Value {
         match event {
             AgentEvent::SessionState(change) => json!(change),
-            AgentEvent::Automation(event) => json!(event),
+            AgentEvent::Hook(event) => json!(event),
             other => panic!("only state and automation events are published here: {other:?}"),
         }
     }
@@ -3342,8 +3342,8 @@ mod tests {
             let (outbound, frames) = Outbound::channel();
             outbound.structured(true);
             let pump = test_pump(events, outbound);
-            let notice = AutomationEvent::Notice {
-                automation: AUTOMATION.into(),
+            let notice = HookEvent::Notice {
+                hook: AUTOMATION.into(),
                 fire_id: Some(FIRE_ID.into()),
                 text: NOTICE.into(),
             };
@@ -3356,12 +3356,12 @@ mod tests {
                     in_force: None,
                 })
                 .into(),
-                AgentEvent::Automation(Box::new(notice.clone())),
+                AgentEvent::Hook(Box::new(notice.clone())),
                 SessionStateChange::PermissionMode {
                     mode: PermissionMode::Yolo,
                 }
                 .into(),
-                AgentEvent::Automation(Box::new(completed_firing())),
+                AgentEvent::Hook(Box::new(completed_firing())),
                 SessionStateChange::Goal {
                     goal: Some(SessionGoal {
                         number: 1,
