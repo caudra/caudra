@@ -323,7 +323,7 @@ pub static DOC: ModuleDoc = ModuleDoc {
             ]),
             replay_safe: false,
             read_first: false,
-            page: "Registers the hook and arms it, replacing an earlier one of the same name. `action.source` is a handler body: `event`, `args` and `state` are in scope, with `message`, `set_goal`, `notify`, `log`, `now`, `git_compare`, `skip` and `done`. `{ file }` reads the handler once, now, from a `.ts`, `.js`, `.mts` or `.mjs` file at a path relative to the session's working directory, under the `file_read` rules and never through a symbolic link. Each arg's type comes from its value. The prompt shows the whole registration; another source, prompt, event, limit or arg makes a new digest that needs its own approval. Returns the id, the digest and the next scheduled firing.",
+            page: "Registers the hook and arms it, replacing an earlier one of the same name. `action.source` is a handler body: `event`, `args` and `state` are in scope, with `message`, `set_goal`, `notify`, `log`, `now`, `git_compare`, `skip` and `done`. `{ file }` reads the handler once, now, from a `.ts`, `.js`, `.mts` or `.mjs` file at a path relative to the session's working directory, under the `file_read` rules and never through a symbolic link. Each arg's type comes from its value. The prompt shows the whole registration; a change to any field or arg makes a new digest that needs its own approval. Returns the id, the digest and the next scheduled firing.",
         },
         MemberDoc {
             name: LIST,
