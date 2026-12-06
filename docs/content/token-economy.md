@@ -110,7 +110,7 @@ Cached prompt tokens cost a fraction of fresh ones, so the share of your prompt 
 
 A rate of `—` means the provider reported no prompt tokens for that row, which is different from a hit rate of zero. Some providers report no cache counters at all, and their rows read as pure misses.
 
-Both scopes of `/usage` score each model and, once two providers served the work, each provider. `caudra storage usage` prints the same column, and `--json` carries it as `cache_hit_rate`.
+Every scope of `/usage` scores each model and, once two providers served the work, each provider. `caudra storage usage` prints the same column, and `--json` carries it as `cache_hit_rate`.
 
 A hit needs the request to begin with the same bytes as an earlier one, so Caudra keeps the tool definitions and the system prompt fixed while a conversation runs. It rebuilds them only at the moments listed in [When Caudra rebuilds](/docs/configuration/#when-caudra-rebuilds). Config edits, edits to [instruction files](/docs/context/#instruction-files), and notes other sessions add to [memory](/docs/memory/#when-the-view-changes) reach the model as reminder messages in between.
 
@@ -156,7 +156,7 @@ Caudra warms only when it is likely to pay off:
 
 Warms appear in `/usage` under the `cache_warm` purpose and count toward session, goal, and autopilot budgets like any other request. They add nothing to the transcript.
 
-The `Cache warming` block in `/usage` shows, for the session and for all time, how many warms were sent, what they cost, what they saved, and how often the request after a warm read the cache. A warm counts as a saving only when the next request came more than 30 seconds after the entry would have expired and read it.
+The `Cache warming` block in `/usage` shows, for the session, its project, and all time, how many warms were sent, what they cost, what they saved, and how often the request after a warm read the cache. A warm counts as a saving only when the next request came more than 30 seconds after the entry would have expired and read it.
 
 While warming is off, Caudra still works out what it would have done and shows those rows as `estimated if enabled`, so you can compare before you turn it on. An estimate sends nothing. It is weighted by how often requests that arrived in time actually read the cache on the same model, and a model with too few such requests is left out of the estimate until it has more.
 
@@ -164,7 +164,7 @@ While warming is off, Caudra still works out what it would have done and shows t
 
 A Claude, ChatGPT, or Copilot login pays a flat monthly fee, so its turns never reach an invoice. Caudra still prices them at the provider's published API rates and files the figure separately, marked `≈`. That is what the same work would have cost through the API. [Claude subscription sign-in](/docs/providers/#anthropic) is experimental, and Anthropic's terms limit Pro and Max subscriptions to official clients.
 
-The status bar shows billed spend first and the subscription figure beside it: `$0.01 ≈$9.05`. A session on a subscription often has both, because [decision engine](/docs/permissions/#decision-engine-advice) calls bill to an API key. When the bar runs short of room, it keeps the larger figure, then drops spend. Hovering the figure shows both payers for the chat and the whole session. Clicking it opens `/usage`. When both figures are present, its session and lifetime totals place subscription spend below billed spend, aligned at the decimal point, with the legend on the same row. A single figure stays on the headline. The two amounts are never added together.
+The status bar shows billed spend first and the subscription figure beside it: `$0.01 ≈$9.05`. A session on a subscription often has both, because [decision engine](/docs/permissions/#decision-engine-advice) calls bill to an API key. When the bar runs short of room, it keeps the larger figure, then drops spend. Hovering the figure shows both payers for the chat and the whole session. Clicking it opens `/usage`. When both figures are present, its session, project, and lifetime totals place subscription spend below billed spend, aligned at the decimal point, with the legend on the same row. A single figure stays on the headline. The two amounts are never added together.
 
 Turns recorded before Caudra tracked the two apart are filed as billed spend, so an older ledger can overstate what you paid.
 
@@ -172,11 +172,11 @@ Turns recorded before Caudra tracked the two apart are filed as billed spend, so
 
 Deleting a session deletes its transcript. Costs are recorded in a separate ledger, so trimming and forgetting sessions leave your spending history intact.
 
-Project totals use the exact directory recorded for each turn. [Bulk session migration](/docs/sessions/#moving-sessions-to-another-directory) includes historical project usage by default, with an option to leave it unchanged. Moving one session preserves its own counters without reattributing the shared ledger.
+Each turn records the directory its session ran in, the checkout holding that directory, and the repository's main checkout. A project is the repository. Its main checkout, every linked [worktree](/docs/worktrees/), and every subdirectory count toward one total. A directory outside git is a project of its own. For turns recorded before Caudra kept projects, Caudra finds the project from git, the worktrees it recorded, and the worktrees git still lists. A worktree deleted before any of those knew it stays a project of its own. [Bulk session migration](/docs/sessions/#moving-sessions-to-another-directory) includes historical project usage by default, with an option to leave it unchanged. Moving one session preserves its own counters without reattributing the shared ledger.
 
-Press `g` in `/usage` to switch from this session to everything ever recorded: totals, the providers, credentials, models, projects, and purposes that cost the most, and a month by month breakdown. Turns recorded before Caudra tracked [credentials](/docs/credentials/) have none and stay out of the credential list. Press `g` again to go back. The keys `/usage` takes are listed on its top border, where a click on `Ctrl+R reload`, `g`, or `e` does what the key does. Rest the pointer on a column, a figure, a heading, or a note to see what it means.
+Press `g` in `/usage` to switch from this session to its project, then to everything ever recorded. Both show totals, the providers, credentials, models, and purposes that cost the most, and a month by month breakdown. The project view adds spend per worktree, with the main checkout named `main checkout`, when the repository has more than one. The lifetime view lists projects, each with its costliest worktrees indented below it. Turns recorded before Caudra tracked [credentials](/docs/credentials/) have none and stay out of the credential list. Press `g` once more to go back to the session. The keys `/usage` takes are listed on its top border, where a click on `Ctrl+R reload`, `g`, or `e` does what the key does. Rest the pointer on a column, a figure, a heading, or a note to see what it means.
 
-A long list of providers, models, projects, or months shows the 8 that cost the most and ends in `... and N more`. Click that line to show the rest, and `show less` to fold it again, or press `e` to open or close every list at once. Purposes always show in full.
+A long list of providers, models, projects, worktrees, or months shows the 8 that cost the most and ends in `... and N more`. Click that line to show the rest, and `show less` to fold it again, or press `e` to open or close every list at once. Purposes always show in full.
 
 In the web UI, the [Usage](/docs/serve/#usage) page shows the same ledger over time, with charts and filters, for the server and every node it manages.
 
@@ -225,7 +225,7 @@ Spending records show which models you paid for. `/tools` shows how much context
 | Scope | What it counts |
 | --- | --- |
 | Session | Calls made in the open transcript |
-| Project | Calls made from this directory, across every session |
+| Project | Calls made anywhere in this repository, its worktrees included, across every session |
 | Global | Every call Caudra has recorded |
 
 Each view starts with a totals line and then one row per tool, ordered by call count.
