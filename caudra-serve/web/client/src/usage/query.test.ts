@@ -7,6 +7,8 @@ import { loadKey, pickFilter, rangeStart, shownMeasure, shownPayer, usageParams,
 const GPU = nodeIdSchema.parse("g".repeat(43))
 const BERLIN = "Europe/Berlin"
 const HOUR = 3600
+const REPO = "/home/me/repo"
+const LINKED = "/worktrees/feature"
 /** Wednesday 2026-03-25 15:30 UTC, the week Berlin moves its clocks forward. */
 const NOW = Date.UTC(2026, 2, 25, 15, 30) / 1000
 
@@ -25,6 +27,7 @@ test("what the page only shows differently does not read again", () => {
   expect(loadKey({ measure: "tokens", payer: "covered", session: "ses_1" })).toBe(loadKey({}))
   expect(loadKey({ split: "node" })).not.toBe(loadKey({ split: "provider" }))
   expect(loadKey({ project: "/a" })).not.toBe(loadKey({}))
+  expect(loadKey({ project: REPO, worktree: LINKED })).not.toBe(loadKey({ project: REPO }))
 })
 
 test.each([
@@ -72,11 +75,19 @@ test("a split by token type charts tokens", () => {
   expect(shownMeasure({ split: "model" })).toBe("cost")
 })
 
-const REPO = "/home/me/repo"
+test("worktree drill-downs in an address require a project", () => {
+  const search = { worktree: LINKED, split: "worktree", tab: "worktree" } as const
+  expect(validateUsageSearch(search)).toEqual({})
+  const scoped = validateUsageSearch({ ...search, project: REPO })
+  expect(scoped).toEqual({ ...search, project: REPO })
+  expect(usageParams(scoped, NOW, BERLIN)).toMatchObject({ split: "worktree", filters: { project: REPO, worktree: LINKED } })
+})
 
 test.each<[string, Parameters<typeof pickFilter>, Partial<UsageSearch> | null]>([
-  ["a project on the server page filters by its node too", ["project", { label: REPO, node: GPU }, true], { project: REPO, node: [GPU] }],
-  ["a project on a node's page filters by the path alone", ["project", { label: REPO, node: GPU }, false], { project: REPO }],
+  ["a project on the server page filters by its node too", ["project", { label: REPO, node: GPU }, true], { project: REPO, worktree: undefined, node: [GPU] }],
+  ["a project on a node's page filters by the path alone", ["project", { label: REPO, node: GPU }, false], { project: REPO, worktree: undefined }],
+  ["a worktree pick sets its project and node", ["worktree", { label: LINKED, project: REPO, node: GPU }, true], { project: REPO, worktree: LINKED, node: [GPU] }],
+  ["a worktree on a node page needs no node filter", ["worktree", { label: LINKED, project: REPO, node: GPU }, false], { project: REPO, worktree: LINKED }],
   ["a model filters by its label", ["model", { label: "opus", node: null }, true], { model: "opus" }],
   ["a node filters by itself", ["node", { label: "gpu", node: GPU }, true], { node: [GPU] }],
   ["a node on a node's page filters by nothing", ["node", { label: "gpu", node: GPU }, false], null],

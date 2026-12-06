@@ -53,8 +53,6 @@ pub mod sweep;
 mod types;
 
 pub use crate::media::StoredImage;
-#[cfg(test)]
-pub(crate) use database::WORKFLOWS_DOWNGRADE;
 pub(crate) use database::{
     AFTER_SEPARATOR, MAX_DECOMPRESSED_PAYLOAD_BYTES, MAX_SQLITE_VALUE_BYTES, WriteTiming,
     compress_payload, decompress_payload, deserialize_json, from_i64, from_i64_usize, id_from_row,
@@ -70,6 +68,8 @@ pub use database::{
     eager_load_limit, persistent_session_titles, set_eager_load_limit, take_checkpoint_stall,
     take_sync_time,
 };
+#[cfg(test)]
+pub(crate) use database::{USAGE_PLACE_DOWNGRADE, WORKFLOWS_DOWNGRADE};
 #[cfg(debug_assertions)]
 pub use lease::hold_lease_catalog;
 pub use lease::{

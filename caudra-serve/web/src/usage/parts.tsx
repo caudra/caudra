@@ -1,10 +1,11 @@
 import type { ComponentProps, ReactNode } from "react"
 import { cn } from "cn"
 
+import { baseName } from "@/lib/paths"
 import { CHART_KEYS, type SeriesKey } from "@/usage/fleet"
 import { formatCost, formatCount } from "@/usage/format"
 import type { ChartSplit, Measure } from "@/usage/query"
-import { onNode, OTHER, TOKEN_TYPE_LABELS, UNKNOWN_CREDENTIAL } from "@/usage/text"
+import { MAIN_CHECKOUT, onNode, OTHER, TOKEN_TYPE_LABELS, UNKNOWN_CREDENTIAL } from "@/usage/text"
 
 /** A series or a share's colour by its rank, from the colour-blind safe palette in index.css: one hue per key a chart
  * shows, then Other's neutral. */
@@ -15,10 +16,11 @@ export const formatMeasure = (measure: Measure) => (measure === "cost" ? formatC
 
 /** A series key as a legend or a table names it: a token type in words, usage with no recorded credential as such,
  * and on the server page a project with its machine, as two machines may share a path. */
-export function keyLabel(key: Pick<SeriesKey, "label" | "nodeLabel">, split: ChartSplit, aggregate: boolean): string {
+export function keyLabel(key: Pick<SeriesKey, "label" | "nodeLabel" | "project">, split: ChartSplit, aggregate: boolean): string {
   if (split === "token_type") return TOKEN_TYPE_LABELS[key.label] ?? key.label
   if (key.label === "") return split === "credential" ? UNKNOWN_CREDENTIAL : OTHER
-  return aggregate && split === "project" && key.nodeLabel !== null ? onNode(key.label, key.nodeLabel) : key.label
+  const name = split !== "worktree" ? key.label : key.label === key.project ? MAIN_CHECKOUT : baseName(key.label)
+  return aggregate && (split === "project" || split === "worktree") && key.nodeLabel !== null ? onNode(name, key.nodeLabel) : name
 }
 
 /** A table that turns into stacked rows on a phone, each cell named by its `data-label`. */

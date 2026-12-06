@@ -863,7 +863,7 @@ fn usage_key(bucket: &UsageBucket, group_by: UsageGrouping) -> String {
     match group_by {
         UsageGrouping::Model => format!("{}/{}", bucket.provider, bucket.model),
         UsageGrouping::Provider => bucket.provider.clone(),
-        UsageGrouping::Project => bucket.cwd.clone(),
+        UsageGrouping::Project => bucket.project.clone(),
         UsageGrouping::Purpose => bucket.purpose.clone(),
         UsageGrouping::Day => bucket_time(bucket, DAY_FORMAT),
         UsageGrouping::Month => bucket_time(bucket, MONTH_FORMAT),
@@ -1200,6 +1200,8 @@ mod tests {
             credential: String::new(),
             model: model.into(),
             cwd: cwd.into(),
+            project: cwd.into(),
+            worktree: cwd.into(),
             purpose: purpose.storage_name().into(),
             ephemeral: false,
             subscription: false,

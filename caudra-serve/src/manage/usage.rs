@@ -27,7 +27,7 @@ pub(super) const SESSIONS_PATH: &str = "/manage/usage/sessions";
 pub(super) const SESSION_PATH: &str = "/manage/usage/sessions/{id}";
 /// The shape of every answer under `manage/usage`. Raised when a field
 /// changes meaning or goes; a new field is only added.
-const USAGE_VERSION: u32 = 1;
+const USAGE_VERSION: u32 = 2;
 const UTC: &str = "UTC";
 const DEFAULT_LIMIT: u32 = 20;
 const MAX_LIMIT: u32 = 100;
@@ -77,6 +77,7 @@ struct ReportParams {
     #[serde(default)]
     split: Split,
     project: Option<String>,
+    worktree: Option<String>,
     provider: Option<String>,
     model: Option<String>,
     credential: Option<String>,
@@ -89,6 +90,7 @@ struct SessionParams {
     from: Option<i64>,
     to: Option<i64>,
     project: Option<String>,
+    worktree: Option<String>,
     limit: Option<u32>,
 }
 
@@ -194,7 +196,8 @@ async fn report(
         to,
         filters: UsageFilters {
             provider: params.provider,
-            cwd: params.project,
+            project: params.project,
+            worktree: params.worktree,
             purpose: params.purpose,
             model: qualified(params.model.as_deref(), "model")?,
             credential: qualified(params.credential.as_deref(), "credential")?,
@@ -245,6 +248,7 @@ async fn sessions(
                     params.from,
                     to,
                     params.project.as_deref(),
+                    params.worktree.as_deref(),
                     limit,
                 )?,
                 None => Vec::new(),
@@ -287,6 +291,9 @@ mod tests {
     use http::{Method, StatusCode};
     use serde_json::{Value, json};
     use std::error::Error;
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use tempfile::TempDir;
     use test_case::test_case;
 
     use super::{
@@ -302,6 +309,11 @@ mod tests {
     const OUTPUT: u64 = 3;
     const BERLIN: &str = "Europe/Berlin";
     const MODE: &str = "running";
+    const MAIN_DIR: &str = "repo";
+    const WORKTREE_DIR: &str = "feature";
+    const NESTED: &str = "src";
+    const GIT_MARKER: &str = ".git";
+    const HEAD: &str = "ref: refs/heads/main\n";
 
     #[test_case(EpisodeKind::Real ; "real")]
     #[test_case(EpisodeKind::Shadow ; "shadow")]
@@ -502,6 +514,136 @@ mod tests {
         assert_eq!(response.status, StatusCode::NOT_FOUND, "{}", response.body);
         let body: Value = serde_json::from_str(&response.body)?;
         assert_eq!(body["kind"], UNKNOWN_SESSION);
+        Ok(())
+    }
+
+    /// A main checkout and a linked worktree, laid out as git writes them,
+    /// each with a [`NESTED`] directory. Returns both roots.
+    fn checkouts(base: &Path) -> (PathBuf, PathBuf) {
+        let main = base.join(MAIN_DIR);
+        let worktree = base.join(WORKTREE_DIR);
+        let common = main.join(GIT_MARKER);
+        let admin = common.join("worktrees").join(WORKTREE_DIR);
+        for dir in [&admin, &main.join(NESTED), &worktree.join(NESTED)] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        for (file, text) in [
+            (common.join("HEAD"), HEAD.to_owned()),
+            (admin.join("HEAD"), HEAD.to_owned()),
+            (admin.join("commondir"), format!("{}\n", common.display())),
+            (
+                admin.join("gitdir"),
+                format!("{}\n", worktree.join(GIT_MARKER).display()),
+            ),
+            (
+                worktree.join(GIT_MARKER),
+                format!("gitdir: {}\n", admin.display()),
+            ),
+        ] {
+            fs::write(file, text).unwrap();
+        }
+        (main, worktree)
+    }
+
+    fn text(path: &Path) -> String {
+        path.to_string_lossy().into_owned()
+    }
+
+    #[test_case(None, None, 3 ; "unfiltered")]
+    #[test_case(Some(MAIN_DIR), None, 2 ; "project")]
+    #[test_case(None, Some(WORKTREE_DIR), 1 ; "worktree")]
+    fn usage_report_groups_worktrees_into_their_project(
+        project: Option<&str>,
+        worktree: Option<&str>,
+        turns: u64,
+    ) -> Result<(), Box<dyn Error>> {
+        let temp = TempDir::new()?;
+        let base = temp.path().canonicalize()?;
+        let (main, linked) = checkouts(&base);
+        let server = TestServer::start();
+        let ledger = UsageLedger::open(&server.state_dir)?;
+        for cwd in [main.join(NESTED), linked.join(NESTED)] {
+            ledger.record_at(
+                &TurnUsage {
+                    cwd: text(&cwd),
+                    ..covered_turn()
+                },
+                0,
+            )?;
+        }
+        ledger.record_at(&covered_turn(), 0)?;
+        let mut query = format!("{USAGE_PATH}?split=worktree&to=1");
+        for (key, dir) in [("project", project), ("worktree", worktree)] {
+            if let Some(dir) = dir {
+                query.push_str(&format!("&{key}={}", text(&base.join(dir))));
+            }
+        }
+
+        let response = get(&server, &query);
+
+        assert_eq!(response.status, StatusCode::OK, "{}", response.body);
+        let body: Value = serde_json::from_str(&response.body)?;
+        assert_eq!(body["version"], USAGE_VERSION);
+        assert_eq!(body["totals"]["priced_turns"], turns);
+        let (main, linked) = (text(&main), text(&linked));
+        let projects = &body["breakdowns"]["project"]["rows"];
+        assert_eq!(projects[0]["label"], main);
+        assert_eq!(projects[0].get("project"), None);
+        let worktree_row = |label: &str| json!({"label":label,"project":main,"input":INPUT,"output":OUTPUT,"cache_creation":0,"cache_read":0,"cost":0.0,"subscription_cost":COVERED,"turns":1});
+        let rows = &body["breakdowns"]["worktree"]["rows"];
+        if worktree.is_some() {
+            assert_eq!(rows, &json!([worktree_row(&linked)]));
+        } else {
+            assert!(
+                rows.as_array()
+                    .is_some_and(|rows| rows.contains(&worktree_row(&main))
+                        && rows.contains(&worktree_row(&linked)))
+            );
+        }
+        assert!(body["series"]["points"][0]["parts"].get(&linked).is_some());
+        Ok(())
+    }
+
+    #[test_case(None, 3 ; "everywhere")]
+    #[test_case(Some(("project", MAIN_DIR)), 2 ; "project")]
+    #[test_case(Some(("worktree", WORKTREE_DIR)), 1 ; "worktree")]
+    fn session_ranking_filters_by_place(
+        filter: Option<(&str, &str)>,
+        expected: usize,
+    ) -> Result<(), Box<dyn Error>> {
+        let temp = TempDir::new()?;
+        let base = temp.path().canonicalize()?;
+        let (main, linked) = checkouts(&base);
+        let server = TestServer::start();
+        for cwd in [text(&main.join(NESTED)), text(&linked), PROJECT.to_owned()] {
+            let mut session = StoredSession::new(MODEL, &cwd);
+            session.add_model_usage(
+                MODEL,
+                LedgerPurpose::Chat,
+                StoredTokenUsage {
+                    input: INPUT,
+                    ..Default::default()
+                },
+            );
+            session.save(&server.state_dir)?;
+        }
+        let mut path = format!("{SESSIONS_PATH}?to={}", i64::MAX);
+        if let Some((key, dir)) = filter {
+            path.push_str(&format!("&{key}={}", text(&base.join(dir))));
+        }
+
+        let response = get(&server, &path);
+
+        assert_eq!(response.status, StatusCode::OK, "{}", response.body);
+        let body: Value = serde_json::from_str(&response.body)?;
+        let sessions = body["sessions"].as_array().ok_or("no sessions")?;
+        assert_eq!(sessions.len(), expected);
+        let linked_row = sessions
+            .iter()
+            .find(|row| row["cwd"] == text(&linked))
+            .ok_or("no session in the worktree")?;
+        assert_eq!(linked_row["project"], text(&main));
+        assert_eq!(linked_row["worktree"], text(&linked));
         Ok(())
     }
 }

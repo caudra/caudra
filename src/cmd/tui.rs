@@ -3093,6 +3093,8 @@ mod tests {
                 .unwrap();
             for bucket in &mut expected {
                 bucket.cwd = destination.to_string_lossy().into_owned();
+                bucket.project.clone_from(&destination_bucket.project);
+                bucket.worktree.clone_from(&destination_bucket.worktree);
                 if bucket.bucket_start == destination_bucket.bucket_start {
                     bucket.input += destination_bucket.input;
                     bucket.output += destination_bucket.output;

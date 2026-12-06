@@ -31,11 +31,12 @@ import {
   DEFAULT_RANGE,
   DEFAULT_SPLIT,
   DEFAULT_TAB,
-  filterable,
+  available,
   MEASURES,
   PAYERS,
   pickFilter,
   RANGES,
+  scopedSearch,
   shownMeasure,
   shownPayer,
   validateUsageSearch,
@@ -46,6 +47,7 @@ import {
 import {
   ALL_NODES,
   ALL_PROJECTS,
+  ALL_WORKTREES,
   BILLED,
   BREAKDOWN_LABELS,
   cacheHit,
@@ -67,7 +69,6 @@ import {
   PAYER_DETAILS,
   PAYER_LABELS,
   PREVIOUS_PERIOD,
-  PROJECT,
   QUOTA,
   quotaOf,
   RANGE,
@@ -85,8 +86,8 @@ import {
 } from "@/usage/text"
 
 const ALL = "*"
-/** The project picker's value for a project the address names that no row holds. */
-const NAMED_PROJECT = "\n"
+/** A selected path that isn't in the current breakdown. */
+const UNLISTED_PATH = "\n"
 /** How much of a node's id names it where no listing does. */
 const SHORT_NODE = 8
 const TOGGLE_ITEM = "px-2.5 pointer-coarse:min-h-11"
@@ -98,7 +99,7 @@ type Change = (changes: Partial<UsageSearch>, replace?: boolean) => void
 function useUsageAddress(): { search: UsageSearch; change: Change } {
   const router = useRouter()
   const raw = useRouterState({ select: (state) => state.location.search })
-  const change: Change = (changes, replace = false) => void router.navigate({ to: ".", search: (previous: Record<string, unknown>) => ({ ...previous, ...changes }), replace })
+  const change: Change = (changes, replace = false) => void router.navigate({ to: ".", search: (previous: Record<string, unknown>) => scopedSearch({ ...scopedSearch(previous), ...changes }), replace })
   return { search: validateUsageSearch(raw), change }
 }
 
@@ -119,7 +120,8 @@ export function UsageView({ only }: { only?: NodeId }) {
   const measure = shownMeasure({ measure: search.measure, split: shownSplit })
   const payer = shownPayer(search, data?.totals ?? null)
   const filtered = DIMENSIONS.some((dimension) => search[dimension] !== undefined) || (aggregate && search.node !== undefined)
-  const pickOf = (dimension: ChartSplit, key: { label: string; node: NodeId | null }) => {
+  const pickOf = (dimension: ChartSplit, key: Pick<UsageRow, "label" | "node" | "project">) => {
+    if (!available(dimension, aggregate, search.project)) return null
     const changes = pickFilter(dimension, key, aggregate)
     return changes === null ? null : () => change(changes)
   }
@@ -144,13 +146,13 @@ export function UsageView({ only }: { only?: NodeId }) {
                 aggregate={aggregate}
                 tab={search.tab ?? DEFAULT_TAB}
                 onTab={(tab) => change({ tab: tab === DEFAULT_TAB ? undefined : tab }, true)}
-                pickable={(dimension) => filterable(dimension, aggregate)}
+                pickable={(dimension) => available(dimension, aggregate, search.project)}
                 onPick={(dimension, row) => pickOf(dimension, row)?.()}
               />
               <TopSessions
                 sessions={data.sessions}
                 aggregate={aggregate}
-                narrowed={DIMENSIONS.some((dimension) => dimension !== "project" && search[dimension] !== undefined)}
+                narrowed={DIMENSIONS.some((dimension) => dimension !== "project" && dimension !== "worktree" && search[dimension] !== undefined)}
                 onOpen={(session) => change({ session: session.id, sessionNode: aggregate && session.node !== SELF_NODE ? session.node : undefined })}
               />
               <div className="grid gap-4 md:grid-cols-[2fr_1fr]">
@@ -187,18 +189,41 @@ interface ToolbarProps {
   nodeLabel: (node: NodeId) => string
 }
 
+/** Lists every place the report offers rather than its breakdown rows, which the chosen place and the breakdown's cap narrow. */
+function PathPicker({ dimension, search, data, aggregate, change }: Pick<ToolbarProps, "search" | "data" | "aggregate" | "change"> & { dimension: "project" | "worktree" }) {
+  const options = new Map<string, { key: string; label: string; project: string; node: NodeId; nodeLabel: string }>()
+  for (const place of data?.places ?? []) {
+    const label = place[dimension]
+    if (!label || (dimension === "worktree" && place.project !== search.project) || (aggregate && search.node && !search.node.includes(place.node))) continue
+    const key = JSON.stringify([place.node, label])
+    options.set(key, { key, label, project: place.project, node: place.node, nodeLabel: place.nodeLabel })
+  }
+  const rows = [...options.values()].sort((left, right) => left.label.localeCompare(right.label) || left.nodeLabel.localeCompare(right.nodeLabel))
+  const path = search[dimension]
+  const value = path === undefined ? ALL : rows.find((row) => row.label === path)?.key ?? UNLISTED_PATH
+  const pick = (next: string) => {
+    if (next === ALL) return change({ [dimension]: undefined })
+    const row = rows.find((row) => row.key === next)
+    if (row) change(pickFilter(dimension, row, aggregate) ?? {})
+  }
+  return (
+    <Select value={value} onValueChange={pick}>
+      <SelectTrigger aria-label={BREAKDOWN_LABELS[dimension]} title={path} size="sm" className="max-w-64 pointer-coarse:min-h-11" data-testid={`usage-${dimension}`}>
+        <SelectValue />
+      </SelectTrigger>
+      <SelectContent>
+        <SelectItem value={ALL}>{dimension === "project" ? ALL_PROJECTS : ALL_WORKTREES}</SelectItem>
+        {value === UNLISTED_PATH && path && <SelectItem value={UNLISTED_PATH}>{keyLabel({ label: path, project: search.project, nodeLabel: null }, dimension, aggregate)}</SelectItem>}
+        {rows.map((row) => <SelectItem key={row.key} value={row.key} title={row.label}>{keyLabel(row, dimension, aggregate)}</SelectItem>)}
+      </SelectContent>
+    </Select>
+  )
+}
+
 /** What the page shows and filters by, which sticks above it as it scrolls, and the filters set as removable chips. */
 function Toolbar({ search, change, aggregate, data, busy, stale, refresh, sources, nodeLabel }: ToolbarProps) {
   const measure = shownMeasure(search)
   const split = search.split ?? DEFAULT_SPLIT
-  const projects = (data?.breakdowns.project.rows.filter((row) => row.label !== "") ?? []).toSorted((left, right) => left.label.localeCompare(right.label) || (left.nodeLabel ?? "").localeCompare(right.nodeLabel ?? ""))
-  const projectValue = search.project === undefined ? ALL : (projects.find((row) => row.label === search.project && (search.node === undefined || row.node === null || search.node.includes(row.node)))?.key ?? NAMED_PROJECT)
-  const pickProject = (value: string) => {
-    const row = projects.find((shown) => shown.key === value)
-    if (value === ALL) change({ project: undefined })
-    else if (row !== undefined) change(pickFilter("project", row, aggregate) ?? {})
-  }
-  const projectName = (row: UsageRow) => keyLabel(row, "project", aggregate)
   const chosen = search.node ?? sources.map((source) => source.node)
   const chooseNode = (node: NodeId, on: boolean) => {
     const next = sources.map((source) => source.node).filter((shown) => (shown === node ? on : chosen.includes(shown)))
@@ -240,21 +265,13 @@ function Toolbar({ search, change, aggregate, data, busy, stale, refresh, source
             <SelectValue />
           </SelectTrigger>
           <SelectContent>
-            {CHART_SPLITS.filter((shown) => aggregate || shown !== "node").map((shown) => (
+            {CHART_SPLITS.filter((shown) => available(shown, aggregate, search.project)).map((shown) => (
               <SelectItem key={shown} value={shown}>{SPLIT_LABELS[shown]}</SelectItem>
             ))}
           </SelectContent>
         </Select>
-        <Select value={projectValue} onValueChange={pickProject}>
-          <SelectTrigger aria-label={PROJECT} size="sm" className="max-w-64 pointer-coarse:min-h-11" data-testid="usage-project">
-            <SelectValue />
-          </SelectTrigger>
-          <SelectContent>
-            <SelectItem value={ALL}>{ALL_PROJECTS}</SelectItem>
-            {projectValue === NAMED_PROJECT && <SelectItem value={NAMED_PROJECT}>{search.project}</SelectItem>}
-            {projects.map((row) => <SelectItem key={row.key} value={row.key}>{projectName(row)}</SelectItem>)}
-          </SelectContent>
-        </Select>
+        <PathPicker dimension="project" search={search} data={data} aggregate={aggregate} change={change} />
+        {search.project && <PathPicker dimension="worktree" search={search} data={data} aggregate={aggregate} change={change} />}
         {aggregate && sources.length > 1 && (
           <DropdownMenu>
             <DropdownMenuTrigger asChild>

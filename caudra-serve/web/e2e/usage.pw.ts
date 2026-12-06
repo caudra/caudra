@@ -3,7 +3,7 @@ import { execFile } from "node:child_process"
 import { readFile } from "node:fs/promises"
 import { promisify } from "node:util"
 
-import { removeFilter, UNKNOWN_CREDENTIAL } from "../client/src/usage/text"
+import { ALL_WORKTREES, MAIN_CHECKOUT, removeFilter, UNKNOWN_CREDENTIAL } from "../client/src/usage/text"
 import { USAGE_OFFLINE } from "../client/src/usage/fleet"
 import { startSession } from "./actions"
 
@@ -16,6 +16,7 @@ const OPUS = "anthropic/opus"
 const MAX = "anthropic/max"
 const WORK = "anthropic/work"
 const GPT = "openai/gpt"
+const FEATURE = "linked-feature"
 const FIXTURE_TITLE = "Usage fixture"
 /** Bun, which runs this file only when Playwright's runner is Bun itself. */
 const BUN = process.versions.bun === undefined ? "bun" : process.execPath
@@ -46,10 +47,11 @@ async function seedUsage(runtime: Runtime) {
     const file = [...new Bun.Glob("**/caudra.db").scanSync({ cwd: root, absolute: true })][0]
     const db = new Database(file, { create: false })
     db.exec("PRAGMA busy_timeout = 5000")
-    const ledger = db.prepare("INSERT OR REPLACE INTO usage_ledger (bucket_start, provider, credential, model, cwd, purpose, ephemeral, subscription, input_tokens, output_tokens, cache_creation, cache_read, cost, priced_turns, unpriced_turns) VALUES (?, ?, ?, ?, ?, 'chat', 0, ?, 1000, 200, 0, 3000, ?, 2, 0)")
-    ledger.run(Number(hour), "anthropic", "work", "opus", project, 0, 2.5)
-    ledger.run(Number(twoDaysAgo), "openai", "", "gpt", project, 0, 1)
-    ledger.run(Number(hour), "anthropic", "max", "opus", project, 1, 4)
+    const linked = project + "/worktrees/${FEATURE}"
+    const ledger = db.prepare("INSERT OR REPLACE INTO usage_ledger (bucket_start, provider, credential, model, cwd, project, worktree, purpose, ephemeral, subscription, input_tokens, output_tokens, cache_creation, cache_read, cost, priced_turns, unpriced_turns) VALUES (?, ?, ?, ?, ?, ?, ?, 'chat', 0, ?, 1000, 200, 0, 3000, ?, 2, 0)")
+    ledger.run(Number(hour), "anthropic", "work", "opus", project, project, project, 0, 2.5)
+    ledger.run(Number(twoDaysAgo), "openai", "", "gpt", linked, project, linked, 0, 1)
+    ledger.run(Number(hour), "anthropic", "max", "opus", project, project, project, 1, 4)
     const id = db.query("SELECT randomblob(16) AS id").get().id
     db.prepare("INSERT INTO sessions (id, format_version, title, cwd, model, created_at, updated_at, token_usage, metadata, workspace_binding) SELECT ?, format_version, ?, cwd, model, created_at, ?, token_usage, metadata, workspace_binding FROM sessions ORDER BY updated_at DESC LIMIT 1").run(id, title, Number(now))
     db.prepare("INSERT INTO model_usage (session_id, model, input_tokens, output_tokens, cache_creation, cache_read, cost, subscription_cost) VALUES (?, 'opus', 1000, 200, 0, 3000, 2.5, NULL)").run(id)
@@ -126,6 +128,25 @@ test("the node tab shows the same machine's usage, and a session opens its sheet
   expect(path(page)).toBe("/nodes/self/usage")
 })
 
+test("project totals include every checkout until a worktree is chosen", async ({ page }) => {
+  const { project } = await signIn(page)
+  await page.goto("/nodes/self/usage")
+  const main = page.getByRole("main")
+  const worktree = main.getByTestId("usage-worktree")
+  await expect(worktree).toHaveCount(0)
+  await expect(main.getByTestId("usage-kpi-billed-value")).toHaveText("$3.50")
+  await main.getByTestId("usage-project").click()
+  await page.getByRole("option", { name: project, exact: true }).click()
+  await expect(worktree).toHaveText(ALL_WORKTREES)
+  await expect(main.getByTestId("usage-data")).toHaveAttribute("aria-busy", "false")
+  await expect(main.getByTestId("usage-kpi-billed-value")).toHaveText("$3.50")
+  await worktree.click()
+  await expect(page.getByRole("option", { name: MAIN_CHECKOUT })).toBeVisible()
+  await page.getByRole("option", { name: FEATURE, exact: true }).click()
+  await expect(main.getByTestId("usage-kpi-billed-value")).toHaveText("$1.00")
+  await expect(main.getByTestId("usage-kpi-covered-value")).toHaveText("$0.00")
+})
+
 test("the chart stacks each key's bar in its own colour, a bar filters by its key, and a legend entry hides it", async ({ page }) => {
   await signIn(page)
   await page.goto(`/usage?range=${encodeURIComponent('"7d"')}&measure=${encodeURIComponent('"tokens"')}&split=${encodeURIComponent('"credential"')}`)
@@ -139,8 +160,8 @@ test("the chart stacks each key's bar in its own colour, a bar filters by its ke
   await expect.poll(async () => new Set(await fills()).size).toBe(3)
   expect(await fills()).not.toContain(BLACK)
   const [, maxBar, workBar] = await bars.evaluateAll((paths) => paths.map((path) => path.getBoundingClientRect().toJSON() as DOMRect))
-  expect(Math.round(workBar!.x)).toBe(Math.round(maxBar!.x))
-  expect(Math.round(workBar!.bottom)).toBe(Math.round(maxBar!.top))
+  expect(Math.abs(workBar!.x - maxBar!.x)).toBeLessThan(1)
+  expect(Math.abs(workBar!.bottom - maxBar!.top)).toBeLessThan(1)
 
   await bars.nth(2).hover()
   const rows = page.getByTestId("usage-tooltip-row")

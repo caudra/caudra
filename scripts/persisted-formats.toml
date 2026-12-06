@@ -127,6 +127,9 @@ path = "caudra-serve/src/manage/usage.rs"
 const = "USAGE_VERSION"
 # v1 is the shape of the `manage/usage` answers a managing hub's browser reads:
 # ledger totals, breakdowns and series, and the sessions that spent most.
+# v2 groups `project` by the repository's main checkout rather than the
+# session's directory, adds the `worktree` filter, split and breakdown (each
+# row naming its `project`), and names each session's project and worktree.
 kind = "protocol"
 
 [[tracked]]

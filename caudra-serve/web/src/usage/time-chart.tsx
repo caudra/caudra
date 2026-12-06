@@ -53,6 +53,7 @@ interface Series {
   id: string
   key: string
   label: string
+  path?: string
   color: string
   amount: (row: ChartRow) => number
   pick: (() => void) | null
@@ -81,7 +82,7 @@ export function TimeChart({ data, range, measure, payer, aggregate, filtered, on
   const format = formatMeasure(measure)
   const { step, split } = data.series
   const series: Series[] = [
-    ...chart.keys.map((key, index) => ({ id: seriesId(index), key: key.key, label: keyLabel(key, split, aggregate), color: seriesColor(index), amount: (row: ChartRow) => row.values[key.key] ?? 0, pick: onPick(key) })),
+    ...chart.keys.map((key, index) => ({ id: seriesId(index), key: key.key, label: keyLabel(key, split, aggregate), path: split === "worktree" ? key.label : undefined, color: seriesColor(index), amount: (row: ChartRow) => row.values[key.key] ?? 0, pick: onPick(key) })),
     ...(chart.folded ? [{ id: OTHER_ID, key: OTHER_KEY, label: OTHER, color: OTHER_COLOR, amount: (row: ChartRow) => row.other, pick: null }] : []),
   ]
   const shown = series.filter((entry) => !hidden.has(entry.key))
@@ -120,7 +121,7 @@ export function TimeChart({ data, range, measure, payer, aggregate, filtered, on
             <StackTable data-testid="usage-chart-table">
               <StackHead>
                 <Th numeric={false}>{PERIOD}</Th>
-                {shown.map((entry) => <Th key={entry.id}>{entry.label}</Th>)}
+                {shown.map((entry) => <Th key={entry.id} title={entry.path}>{entry.label}</Th>)}
                 <Th>{TOTAL}</Th>
               </StackHead>
               <StackBody>

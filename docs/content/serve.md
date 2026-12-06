@@ -265,7 +265,8 @@ The toolbar picks:
 - **Measure:** cost, tokens, or turns.
 - **Paid by:** for cost, **Billed** spend or spend **Covered** by subscriptions, priced at API rates. The two are never added together. A range with covered spend and no billed spend opens on **Covered**.
 - **Split by:** the colours of the chart, by model, provider, credential, project, purpose, token type, or, on `/usage`, node.
-- **Project** and, on `/usage`, **Nodes**.
+- **Project** and, on `/usage`, **Nodes**. A project is a repository, and its worktrees and subdirectories count toward it, as in [`/usage`](/docs/token-economy/#lifetime-spend).
+- **Worktree**, which appears once you choose a project and narrows it to one checkout. The chart can then split by worktree, and **Breakdown** gains a **Worktree** tab. Clearing the project clears the worktree.
 
 The chart stacks each key in its own colour. A click on a legend entry hides that key or shows it again, one key at a time, and **Show all** brings every key back. A click on a part of the chart or a row of a breakdown adds that filter. Each filter shows as a chip that removes it. The address holds the range, the choices above, the filters, the breakdown tab, and an open session, so a reload, Back, or a shared link opens the same view.
 

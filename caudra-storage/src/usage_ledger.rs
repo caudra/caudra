@@ -25,6 +25,7 @@ use crate::id::SessionId;
 use crate::sessions::{
     LedgerEntry, SessionDatabase, SessionError, StoredTokenUsage, UsageBucket, cache_hit_rate,
 };
+use crate::usage_place::Place;
 use crate::{StateClass, StateDir, now_epoch};
 
 pub const BUCKET_SECONDS: u64 = 60 * 60;
@@ -37,7 +38,10 @@ pub struct UsageFilters {
     pub provider: Option<String>,
     pub credential: Option<(String, String)>,
     pub model: Option<(String, String)>,
-    pub cwd: Option<String>,
+    /// A project root, as [`crate::usage_place::Place`] names it.
+    pub project: Option<String>,
+    /// A worktree root, as [`crate::usage_place::Place`] names it.
+    pub worktree: Option<String>,
     pub purpose: Option<String>,
 }
 
@@ -78,6 +82,7 @@ pub enum Split {
     #[default]
     Model,
     Project,
+    Worktree,
     Purpose,
     TokenType,
 }
@@ -90,7 +95,8 @@ impl Split {
                 format!("{}/{}", bucket.provider, bucket.credential)
             }
             Self::Model => format!("{}/{}", bucket.provider, bucket.model),
-            Self::Project => bucket.cwd.clone(),
+            Self::Project => bucket.project.clone(),
+            Self::Worktree => bucket.worktree.clone(),
             Self::Purpose => bucket.purpose.clone(),
             Self::TokenType | Self::Credential => return None,
         })
@@ -198,6 +204,8 @@ pub struct Breakdowns {
     pub credential: Breakdown,
     pub model: Breakdown,
     pub project: Breakdown,
+    /// Each row names its project too.
+    pub worktree: Breakdown,
     pub purpose: Breakdown,
 }
 
@@ -216,6 +224,7 @@ impl Breakdowns {
             Split::Credential => &self.credential.rows,
             Split::Model => &self.model.rows,
             Split::Project => &self.project.rows,
+            Split::Worktree => &self.worktree.rows,
             Split::Purpose => &self.purpose.rows,
             Split::TokenType => return BTreeSet::new(),
         };
@@ -244,6 +253,10 @@ pub struct UsageReport {
     pub previous: Option<UsageTotals>,
     pub breakdowns: Breakdowns,
     pub series: Series,
+    /// Every project and worktree with usage in the range under the other
+    /// filters, so a picker lists a chosen one's siblings and the ones a
+    /// capped breakdown leaves out.
+    pub places: Vec<Place>,
 }
 
 #[derive(Debug, Serialize)]
@@ -251,6 +264,10 @@ pub struct SessionIdentity {
     pub id: SessionId,
     pub title: String,
     pub cwd: String,
+    /// Where the ledger placed `cwd`, else where it resolves now, see
+    /// [`crate::usage_place::Place`].
+    pub project: String,
+    pub worktree: String,
     pub model: String,
     pub updated_at: i64,
 }
@@ -469,6 +486,20 @@ impl UsageLedger {
     pub fn lifetime(&self) -> Result<LifetimeUsage, SessionError> {
         Ok(summarize(&self.buckets(None)?))
     }
+
+    /// [`Self::lifetime`] of one project, whose `by_project` holds that
+    /// project alone, with its worktrees.
+    pub fn project_lifetime(&self, project: &str) -> Result<LifetimeUsage, SessionError> {
+        let query = UsageQuery {
+            from: None,
+            to: i64::MAX,
+            filters: UsageFilters {
+                project: Some(project.to_owned()),
+                ..UsageFilters::default()
+            },
+        };
+        Ok(summarize(&self.database.usage_buckets_in(&query)?))
+    }
 }
 
 impl UsageReport {
@@ -479,7 +510,7 @@ impl UsageReport {
         step: Step,
         split: Split,
     ) -> Result<(Self, WarmingSummary), UsageReportError> {
-        let (since, previous, buckets, warming) = if let Some(database) = database {
+        let (since, previous, buckets, warming, places) = if let Some(database) = database {
             let snapshot = database
                 .connection()
                 .unchecked_transaction()
@@ -500,14 +531,24 @@ impl UsageReport {
                 })
                 .transpose()?;
             let buckets = database.usage_buckets_in(query)?;
+            let places = database.usage_places_in(&UsageQuery {
+                from: query.from,
+                to: query.to,
+                filters: UsageFilters {
+                    project: None,
+                    worktree: None,
+                    ..query.filters.clone()
+                },
+            })?;
             let warming = database.warming_summary(
                 None,
                 query.from,
                 Some(query.to),
-                query.filters.cwd.as_deref(),
+                query.filters.project.as_deref(),
+                query.filters.worktree.as_deref(),
             )?;
             snapshot.commit().map_err(SessionError::from)?;
-            (since, previous, buckets, warming)
+            (since, previous, buckets, warming, places)
         } else {
             step.validate_range(query.from, query.to, tz)?;
             (
@@ -515,6 +556,7 @@ impl UsageReport {
                 query.from.map(|_| UsageTotals::default()),
                 Vec::new(),
                 WarmingSummary::new(),
+                Vec::new(),
             )
         };
         let capped = |dim| Breakdown::capped(dimension(&buckets, dim));
@@ -523,6 +565,7 @@ impl UsageReport {
             credential: capped(Split::Credential),
             model: capped(Split::Model),
             project: capped(Split::Project),
+            worktree: capped(Split::Worktree),
             purpose: capped(Split::Purpose),
         };
         let kept = breakdowns.kept_keys(&split);
@@ -534,17 +577,21 @@ impl UsageReport {
                 previous,
                 breakdowns,
                 series,
+                places,
             },
             warming,
         ))
     }
 }
 
-/// One line of a lifetime breakdown: a provider, a model, a project, a purpose,
-/// or a month.
+/// One line of a lifetime breakdown: a provider, a model, a project, a
+/// worktree, a purpose, or a month.
 #[derive(Debug, Default, Clone, PartialEq, Serialize)]
 pub struct UsageSlice {
     pub label: String,
+    /// The project a worktree row belongs to; `None` on every other row.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
     pub cost: f64,
     pub subscription_cost: f64,
     pub input: u64,
@@ -601,9 +648,19 @@ pub struct LifetimeUsage {
     /// `provider/credential`, for the turns that know which credential answered.
     pub by_credential: Vec<UsageSlice>,
     pub by_model: Vec<UsageSlice>,
-    pub by_project: Vec<UsageSlice>,
+    pub by_project: Vec<ProjectUsage>,
     pub by_purpose: Vec<UsageSlice>,
     pub by_month: Vec<UsageSlice>,
+}
+
+/// One project's spend, and how its checkouts split it.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct ProjectUsage {
+    /// Labelled with the project root.
+    pub usage: UsageSlice,
+    /// Labelled with each worktree root, dearest first. The main checkout's
+    /// row has the project root as its label.
+    pub worktrees: Vec<UsageSlice>,
 }
 
 impl LifetimeUsage {
@@ -651,17 +708,43 @@ fn summarize(buckets: &[UsageBucket]) -> LifetimeUsage {
         by_provider: dimension(buckets, Split::Provider),
         by_credential: dimension(buckets, Split::Credential),
         by_model: dimension(buckets, Split::Model),
-        by_project: dimension(buckets, Split::Project),
+        by_project: projects(buckets),
         by_purpose: dimension(buckets, Split::Purpose),
         by_month: by_month.into_values().rev().collect(),
     }
 }
 
-fn dimension(buckets: &[UsageBucket], split: Split) -> Vec<UsageSlice> {
+/// Worktrees are split within each project's own buckets, so a path two
+/// repositories used in turn counts under each for its own share.
+fn projects(buckets: &[UsageBucket]) -> Vec<ProjectUsage> {
+    let mut by_project: BTreeMap<&str, Vec<&UsageBucket>> = BTreeMap::new();
+    for bucket in buckets {
+        by_project.entry(&bucket.project).or_default().push(bucket);
+    }
+    dimension(buckets, Split::Project)
+        .into_iter()
+        .map(|usage| ProjectUsage {
+            worktrees: by_project
+                .get(usage.label.as_str())
+                .map(|buckets| dimension(buckets.iter().copied(), Split::Worktree))
+                .unwrap_or_default(),
+            usage,
+        })
+        .collect()
+}
+
+fn dimension<'a>(
+    buckets: impl IntoIterator<Item = &'a UsageBucket>,
+    split: Split,
+) -> Vec<UsageSlice> {
     let mut rows = BTreeMap::new();
     for bucket in buckets {
         if let Some(key) = split.label(bucket) {
-            add_slice(&mut rows, key, bucket);
+            *rows.entry(key).or_insert_with_key(|label| UsageSlice {
+                label: label.clone(),
+                project: matches!(split, Split::Worktree).then(|| bucket.project.clone()),
+                ..UsageSlice::default()
+            }) += bucket;
         }
     }
     ranked(rows)
@@ -801,10 +884,14 @@ mod tests {
         UsageFilters, UsageLedger, UsageQuery, UsageReport, UsageReportError, bucket_for,
     };
     use crate::StateDir;
+    use crate::checkout::fixture::{canonical_tempdir, linked_pair};
     use crate::sessions::{ProjectUsageRelocation, Session, SessionDatabase, StoredTokenUsage};
     use jiff::{Timestamp, tz::TimeZone};
+    use rusqlite::params;
     use serde_json::Value;
     use std::error::Error;
+    use std::fs;
+    use std::path::{Path, PathBuf};
     use tempfile::TempDir;
     use test_case::test_case;
 
@@ -832,6 +919,16 @@ mod tests {
     const REPORT_COST: f64 = 0.25;
     const BERLIN: &str = "Europe/Berlin";
     const SLASH_MODEL: &str = "vendor/model";
+    const NESTED: &str = "src";
+    const STATE_DIR: &str = "state";
+    const REMOVED_WORKTREE_PLACE: &str =
+        "a session in a removed worktree must be filtered and named where its spend was recorded";
+    const SIBLINGS_LISTED: &str =
+        "a report lists every place with usage, whichever project or worktree it is filtered to";
+    const REUSED_PATH_PROJECT: &str = "/elsewhere/other-repository";
+    const REUSED_PATH_SPLITS: &str =
+        "a path two repositories used in turn must count under each project for its own share";
+    const PLACES_FOLD: &str = "every directory of a checkout must fold into one worktree, and every checkout into its project";
 
     #[test_case(Step::Day, "2026-03-29T21:00Z", "2026-03-28T23:00Z" ; "dst_sunday")]
     #[test_case(Step::Day, "2026-03-29T22:00Z", "2026-03-29T22:00Z" ; "dst_monday")]
@@ -855,6 +952,7 @@ mod tests {
     #[test_case(Split::Credential ; "credential")]
     #[test_case(Split::Model ; "model")]
     #[test_case(Split::Project ; "project")]
+    #[test_case(Split::Worktree ; "worktree")]
     #[test_case(Split::Purpose ; "purpose")]
     fn report_filters_both_periods_and_since(split: Split) -> Result<(), UsageReportError> {
         let (_temp, dir) = state_dir();
@@ -893,7 +991,11 @@ mod tests {
                 excluded.provider = OTHER_PROVIDER.into();
             }
             Split::Project => {
-                filters.cwd = Some(CWD.into());
+                filters.project = Some(CWD.into());
+                excluded.cwd = RELOCATED_CWD.into();
+            }
+            Split::Worktree => {
+                filters.worktree = Some(CWD.into());
                 excluded.cwd = RELOCATED_CWD.into();
             }
             Split::Purpose => {
@@ -1012,7 +1114,8 @@ mod tests {
         db.connection()
             .execute("UPDATE sessions SET updated_at = ?1", [HOUR as i64])?;
         ids.sort();
-        let rows = db.session_usage_ranking(Some(HOUR as i64), (HOUR + 1) as i64, Some(CWD), 1)?;
+        let rows =
+            db.session_usage_ranking(Some(HOUR as i64), (HOUR + 1) as i64, Some(CWD), None, 1)?;
         let mut total = usage;
         total += usage;
         assert_eq!(rows.len(), 1);
@@ -1031,7 +1134,7 @@ mod tests {
                 .all(|s| s.amounts == SessionAmounts::from(usage))
         );
         assert!(
-            db.session_usage_ranking(None, HOUR as i64, None, 1)?
+            db.session_usage_ranking(None, HOUR as i64, None, None, 1)?
                 .is_empty()
         );
         Ok(())
@@ -1517,7 +1620,7 @@ mod tests {
         assert_eq!(lifetime.cost, 10.0);
         assert_eq!(lifetime.turns(), 2);
         assert_eq!(lifetime.by_model[0].label, format!("{PROVIDER}/{MODEL}"));
-        assert_eq!(lifetime.by_project[0].label, CWD);
+        assert_eq!(lifetime.by_project[0].usage.label, CWD);
         assert_eq!(lifetime.since, Some(0));
     }
 
@@ -1658,7 +1761,7 @@ mod tests {
         );
         let mut after = persistent.lifetime().unwrap();
         assert_eq!(after.by_project.len(), 1);
-        let project = &after.by_project[0];
+        let project = &after.by_project[0].usage;
         assert_eq!(project.label, RELOCATED_CWD);
         assert_eq!(project.cost, before.cost);
         assert_eq!(project.subscription_cost, before.subscription_cost);
@@ -1675,7 +1778,7 @@ mod tests {
                 .unwrap()
                 .by_project
                 .iter()
-                .any(|project| project.label == CWD)
+                .any(|project| project.usage.label == CWD)
         );
     }
 
@@ -1691,5 +1794,248 @@ mod tests {
         let rows = ledger(&dir).buckets(None).unwrap();
         assert_eq!(rows.len(), 1, "{SURVIVES_DELETE}");
         assert_eq!(rows[0].cost, 7.0, "{SURVIVES_DELETE}");
+    }
+
+    /// A [`linked_pair`] with a state directory beside it, returning the main
+    /// checkout and the worktree, each with a [`NESTED`] directory.
+    fn checkouts() -> (TempDir, StateDir, PathBuf, PathBuf) {
+        let (temp, base) = canonical_tempdir();
+        let (main, worktree) = linked_pair(&base);
+        for root in [&main, &worktree] {
+            fs::create_dir_all(root.join(NESTED)).unwrap();
+        }
+        (
+            temp,
+            StateDir::from_path(base.join(STATE_DIR)),
+            main,
+            worktree,
+        )
+    }
+
+    fn turn_in(cwd: &Path, cost: f64) -> TurnUsage {
+        TurnUsage {
+            cwd: text(cwd),
+            ..turn(MODEL, Some(cost))
+        }
+    }
+
+    fn text(path: &Path) -> String {
+        path.to_string_lossy().into_owned()
+    }
+
+    #[test]
+    fn a_lifetime_folds_checkouts_into_their_project() {
+        let (_temp, dir, main, worktree) = checkouts();
+        let ledger = ledger(&dir);
+        for (cwd, cost) in [
+            (main.clone(), 1.0),
+            (main.join(NESTED), 1.0),
+            (worktree.join(NESTED), 4.0),
+        ] {
+            ledger.record_at(&turn_in(&cwd, cost), 0).unwrap();
+        }
+
+        let lifetime = ledger.lifetime().unwrap();
+
+        assert_eq!(lifetime.by_project.len(), 1, "{PLACES_FOLD}");
+        let project = &lifetime.by_project[0];
+        assert_eq!(project.usage.label, text(&main));
+        assert_eq!(project.usage.cost, 6.0);
+        let worktrees: Vec<(&str, Option<&str>, f64)> = project
+            .worktrees
+            .iter()
+            .map(|row| (row.label.as_str(), row.project.as_deref(), row.cost))
+            .collect();
+        let (main, worktree) = (text(&main), text(&worktree));
+        assert_eq!(
+            worktrees,
+            [
+                (worktree.as_str(), Some(main.as_str()), 4.0),
+                (main.as_str(), Some(main.as_str()), 2.0)
+            ],
+            "{PLACES_FOLD}"
+        );
+        assert_eq!(ledger.project_lifetime(&main).unwrap(), lifetime);
+        assert!(ledger.project_lifetime(CWD).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_session_in_a_removed_worktree_keeps_the_place_of_its_spend() -> Result<(), Box<dyn Error>>
+    {
+        let (_temp, dir, main, worktree) = checkouts();
+        ledger(&dir).record_at(&turn_in(&worktree, 1.0), 0)?;
+        let mut session: Session<Value, Value, Value> = Session::new(MODEL, &text(&worktree));
+        let usage = StoredTokenUsage {
+            input: 10,
+            cost: Some(1.0),
+            ..Default::default()
+        };
+        session.add_model_usage(MODEL, LedgerPurpose::Chat, usage);
+        session.save(&dir)?;
+        fs::remove_dir_all(&worktree)?;
+        let db = SessionDatabase::open_state(&dir)?;
+
+        let (main, worktree) = (text(&main), text(&worktree));
+        let rows = db.session_usage_ranking(None, i64::MAX, Some(&main), Some(&worktree), 1)?;
+
+        assert_eq!(rows.len(), 1, "{REMOVED_WORKTREE_PLACE}");
+        let placed = &rows[0].session;
+        assert_eq!(
+            (placed.project.as_str(), placed.worktree.as_str()),
+            (main.as_str(), worktree.as_str()),
+            "{REMOVED_WORKTREE_PLACE}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_worktree_path_two_projects_used_counts_under_each() {
+        let (_temp, dir, main, worktree) = checkouts();
+        let ledger = ledger(&dir);
+        ledger.record_at(&turn_in(&worktree, 4.0), 0).unwrap();
+        ledger.record_at(&turn_in(&worktree, 3.0), HOUR).unwrap();
+        SessionDatabase::open_state(&dir)
+            .unwrap()
+            .connection()
+            .execute(
+                "UPDATE usage_ledger SET project = ?1 WHERE bucket_start = ?2",
+                params![REUSED_PATH_PROJECT, bucket_for(HOUR)],
+            )
+            .unwrap();
+
+        let lifetime = ledger.lifetime().unwrap();
+
+        let split: Vec<(&str, Vec<(&str, f64)>)> = lifetime
+            .by_project
+            .iter()
+            .map(|project| {
+                let worktrees = project.worktrees.iter();
+                let worktrees = worktrees.map(|row| (row.label.as_str(), row.cost));
+                (project.usage.label.as_str(), worktrees.collect())
+            })
+            .collect();
+        let (main, worktree) = (text(&main), text(&worktree));
+        assert_eq!(
+            split,
+            [
+                (main.as_str(), vec![(worktree.as_str(), 4.0)]),
+                (REUSED_PATH_PROJECT, vec![(worktree.as_str(), 3.0)]),
+            ],
+            "{REUSED_PATH_SPLITS}"
+        );
+    }
+
+    #[test_case(Split::Project ; "project")]
+    #[test_case(Split::Worktree ; "worktree")]
+    fn report_groups_places_before_capping_them(split: Split) -> Result<(), UsageReportError> {
+        let (_temp, dir, main, worktree) = checkouts();
+        let ledger = ledger(&dir);
+        for n in 0..=MAX_KEYS {
+            let cwd = worktree.join(NESTED).join(n.to_string());
+            fs::create_dir_all(&cwd).unwrap();
+            ledger.record_at(&turn_in(&cwd, REPORT_COST), 0)?;
+        }
+        let (report, _) = UsageReport::read(
+            Some(&ledger.database),
+            &UsageQuery {
+                from: None,
+                to: HOUR as i64,
+                filters: UsageFilters::default(),
+            },
+            &TimeZone::UTC,
+            Step::Hour,
+            split.clone(),
+        )?;
+        let (breakdown, label) = match split {
+            Split::Project => (report.breakdowns.project, main),
+            _ => (report.breakdowns.worktree, worktree),
+        };
+        assert_eq!(breakdown.rows.len(), 1, "{PLACES_FOLD}");
+        assert_eq!(breakdown.rows[0].label, text(&label));
+        assert!(breakdown.other.is_none(), "{PLACES_FOLD}");
+        let point = &report.series.points[0];
+        assert_eq!(point.parts.keys().collect::<Vec<_>>(), [&text(&label)]);
+        assert!(point.other.is_none(), "{PLACES_FOLD}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_chosen_worktree_still_lists_its_siblings() -> Result<(), UsageReportError> {
+        let (_temp, dir, main, worktree) = checkouts();
+        let ledger = ledger(&dir);
+        for cwd in [&main, &worktree] {
+            ledger.record_at(&turn_in(cwd, REPORT_COST), 0)?;
+        }
+        ledger.record_at(&turn_in(Path::new(CWD), REPORT_COST), 0)?;
+        let (main, worktree) = (text(&main), text(&worktree));
+
+        let (report, _) = UsageReport::read(
+            Some(&ledger.database),
+            &UsageQuery {
+                from: None,
+                to: HOUR as i64,
+                filters: UsageFilters {
+                    project: Some(main.clone()),
+                    worktree: Some(worktree.clone()),
+                    ..UsageFilters::default()
+                },
+            },
+            &TimeZone::UTC,
+            Step::Hour,
+            Split::Worktree,
+        )?;
+
+        let places: Vec<(&str, &str)> = report
+            .places
+            .iter()
+            .map(|place| (place.project.as_str(), place.worktree.as_str()))
+            .collect();
+        let mut expected = [
+            (CWD, CWD),
+            (main.as_str(), main.as_str()),
+            (main.as_str(), worktree.as_str()),
+        ];
+        expected.sort();
+        assert_eq!(places, expected, "{SIBLINGS_LISTED}");
+        Ok(())
+    }
+
+    #[test_case(true, false, 2 ; "project")]
+    #[test_case(false, true, 1 ; "worktree")]
+    #[test_case(false, false, 3 ; "everywhere")]
+    fn session_ranking_filters_by_place(
+        by_project: bool,
+        by_worktree: bool,
+        expected: usize,
+    ) -> Result<(), Box<dyn Error>> {
+        let (_temp, dir, main, worktree) = checkouts();
+        let usage = StoredTokenUsage {
+            input: 10,
+            cost: Some(REPORT_COST),
+            ..Default::default()
+        };
+        for cwd in [main.join(NESTED), worktree.join(NESTED), PathBuf::from(CWD)] {
+            let mut session: Session<Value, Value, Value> = Session::new(MODEL, &text(&cwd));
+            session.add_model_usage(MODEL, LedgerPurpose::Chat, usage);
+            session.save(&dir)?;
+        }
+        let project = by_project.then(|| text(&main));
+        let place = by_worktree.then(|| text(&worktree));
+
+        let rows = SessionDatabase::open_read_only(&dir)?.session_usage_ranking(
+            None,
+            i64::MAX,
+            project.as_deref(),
+            place.as_deref(),
+            u32::MAX,
+        )?;
+
+        assert_eq!(rows.len(), expected);
+        let main = text(&main);
+        assert!(
+            rows.iter()
+                .all(|row| row.session.project == main || row.session.project == CWD)
+        );
+        Ok(())
     }
 }

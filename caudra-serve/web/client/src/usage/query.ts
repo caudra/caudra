@@ -49,6 +49,7 @@ export const usageSearchSchema = z.object({
   credential: optional(text),
   model: optional(text),
   project: optional(text),
+  worktree: optional(text),
   purpose: optional(text),
   /** The nodes the server page reads, every node when left out. */
   node: optional(z.array(nodeIdSchema).min(1)),
@@ -58,9 +59,15 @@ export const usageSearchSchema = z.object({
 })
 export type UsageSearch = z.infer<typeof usageSearchSchema>
 
+export function scopedSearch(search: Record<string, unknown>) {
+  if (search.project) return search
+  const { worktree, tab, split, ...rest } = search
+  return { ...rest, ...(tab !== "worktree" && { tab }), ...(split !== "worktree" && { split }) }
+}
+
 /** The address's search, as a route validates it. */
 export function validateUsageSearch(search: Record<string, unknown>): UsageSearch {
-  const parsed = usageSearchSchema.parse(search)
+  const parsed = scopedSearch(usageSearchSchema.parse(search))
   return Object.fromEntries(Object.entries(parsed).filter(([, value]) => value !== undefined)) as UsageSearch
 }
 
@@ -112,19 +119,21 @@ export function browserZone(): string {
   return new Intl.DateTimeFormat().resolvedOptions().timeZone
 }
 
-/** Whether anything filters by `dimension`: never by a token type, and by a node only on the server page. */
-export function filterable(dimension: ChartSplit, aggregate: boolean): boolean {
-  return dimension !== "token_type" && (aggregate || dimension !== "node")
+export function available(dimension: ChartSplit, aggregate: boolean, project?: string): boolean {
+  return (aggregate || dimension !== "node") && (project !== undefined || dimension !== "worktree")
 }
 
 /** The change of the address that filters by a breakdown row or a series key of `dimension`: its label, and on the
  * server page a project's own node too. Null where nothing filters by it, as a key with no label, which usage with
  * no recorded credential has. */
-export function pickFilter(dimension: ChartSplit, key: { label: string; node: NodeId | null }, aggregate: boolean): Partial<UsageSearch> | null {
-  if (!filterable(dimension, aggregate)) return null
+export function pickFilter(dimension: ChartSplit, key: { label: string; node: NodeId | null; project?: string }, aggregate: boolean): Partial<UsageSearch> | null {
+  if (dimension === "token_type" || !available(dimension, aggregate, key.project)) return null
   if (dimension === "node") return key.node === null ? null : { node: [key.node] }
   if (key.label === "") return null
-  return { [dimension]: key.label, ...(dimension === "project" && aggregate && key.node !== null && { node: [key.node] }) }
+  const node = aggregate && key.node !== null ? { node: [key.node] } : {}
+  if (dimension === "project") return { project: key.label, worktree: undefined, ...node }
+  if (dimension === "worktree") return key.project ? { project: key.project, worktree: key.label, ...node } : null
+  return { [dimension]: key.label }
 }
 
 /** The payer Cost shows: the address's, else billed unless only subscriptions spent in the range. */

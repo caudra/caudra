@@ -4,8 +4,8 @@ import { ZodError } from "zod"
 import { MANAGEMENT_OFF, NO_LONGER_MANAGED, type CredentialsSource } from "@/credentials/fleet"
 import { Refused } from "@/lib/api"
 import { nodeIdSchema, SELF_NODE, type NodeId } from "@/lib/node"
-import type { UsageClient, UsageParams, UsageReport } from "@/usage/api"
-import { part, report, slice, TOTALS } from "@/usage/fixture"
+import { USAGE_VERSION, type UsageClient, type UsageParams, type UsageReport } from "@/usage/api"
+import { part, report, slice, TOTALS, worktreeSlice } from "@/usage/fixture"
 import {
   emptyChart,
   foldSeries,
@@ -45,7 +45,7 @@ function client(answers: Record<string, () => Promise<UsageReport>>) {
       asked.push(node)
       return answers[node]!()
     },
-    sessions: async () => ({ version: 1, sessions: [] }),
+    sessions: async () => ({ version: USAGE_VERSION, sessions: [] }),
     session: async () => { throw new Error("unused") },
   }
   return { usageClient, asked }
@@ -75,6 +75,17 @@ test("nodes with different keys merge: totals add up, rows of a label add up, an
   expect(merged.breakdowns.model.other?.cost).toBe(0.5)
   expect(merged.breakdowns.project.rows.map((row) => [row.label, row.nodeLabel, row.cost])).toEqual([[REPO, "gpu", 5], [REPO, HUB, 2]])
   expect(merged.breakdowns.node.rows.map((row) => [row.key, row.cost, row.subscription_cost])).toEqual([[GPU, 5, 3], [SELF_NODE, 2, 0]])
+})
+
+test("the same worktree path on two nodes stays apart in breakdowns and chart series", () => {
+  const path = "/worktrees/feature"
+  const answer = (cost: number) => report({
+    breakdowns: { ...report().breakdowns, worktree: { rows: [worktreeSlice(REPO, path, cost)], other: null } },
+    series: { step: "day", split: "worktree", points: [{ start: MONDAY, parts: { [path]: part(cost) }, other: null }] },
+  })
+  const data = mergeUsage([usage(GPU, "gpu", answer(5)), usage(SELF_NODE, HUB, answer(2))], [], { ...PARAMS, filters: { project: REPO } }, "worktree")
+  expect(data.breakdowns.worktree.rows.map(({ nodeLabel, label, project, cost }) => [nodeLabel, label, project, cost])).toEqual([["gpu", path, REPO, 5], [HUB, path, REPO, 2]])
+  expect(data.series.keys.map(({ key, node, project }) => [node, project, data.series.points[0]?.parts[key]?.cost])).toEqual([[GPU, REPO, 5], [SELF_NODE, REPO, 2]])
 })
 
 test("a node that read all time leaves no previous period to compare with", () => {
@@ -153,6 +164,8 @@ test("skipped and failing nodes stay out of the totals, and coverage says why fo
 test.each([
   ["a refusal of management", new Refused("not managing", FORBIDDEN, { error: "x", kind: "not_managing" }), NO_LONGER_MANAGED],
   ["unreadable data", new ZodError([]), USAGE_UNREADABLE],
+  ["a v1 node refusing the worktree filter", new Refused("unknown field `worktree`", 400), OLDER_NODE],
+  ["a v1 node refusing the worktree split", new Refused("unknown variant `worktree`", 400), OLDER_NODE],
 ])("%s is told as such", async (_, cause, text) => {
   const { usageClient } = client({ [GPU]: async () => { throw cause } })
 

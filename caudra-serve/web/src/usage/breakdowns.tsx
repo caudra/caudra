@@ -6,8 +6,7 @@ import { Card, CardContent, CardHeader, CardTitle } from "#web/components/ui/car
 import { ChartContainer, type ChartConfig } from "#web/components/ui/chart"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "#web/components/ui/tabs"
 import { useReducedMotion } from "#web/hooks/use-reduced-motion"
-import { OTHER_COLOR, seriesColor, StackBody, StackHead, StackRow, StackTable, Td, Th } from "#web/usage/parts"
-import { DIMENSIONS } from "@/usage/api"
+import { keyLabel, OTHER_COLOR, seriesColor, StackBody, StackHead, StackRow, StackTable, Td, Th } from "#web/usage/parts"
 import { CHART_KEYS, rowValue, sliceTokens, type MergedBreakdown, type UsageRow } from "@/usage/fleet"
 import { cacheHitRate, formatCost, formatCount, formatShare, toPercent } from "@/usage/format"
 import { BREAKDOWNS, DEFAULT_TAB, type BreakdownKey, type Measure, type Payer } from "@/usage/query"
@@ -35,7 +34,7 @@ interface BreakdownsProps {
 /** A tab for each breakdown: the share of the measure each row holds, its billed and covered spend side by side, its
  * tokens, cache hits and turns, and a donut of the largest shares. Clicking a row filters by it. */
 export function Breakdowns({ breakdowns, measure, payer, aggregate, tab, onTab, onPick, pickable }: BreakdownsProps) {
-  const tabs: readonly BreakdownKey[] = aggregate ? BREAKDOWNS : DIMENSIONS
+  const tabs = BREAKDOWNS.filter(pickable)
   return (
     <Card size="sm" data-testid="usage-breakdowns">
       <CardHeader>
@@ -64,10 +63,10 @@ export function Breakdowns({ breakdowns, measure, payer, aggregate, tab, onTab, 
 }
 
 /** A row's name: a project's path with its machine's name on the server page. */
-function RowName({ row, aggregate }: { row: Pick<UsageRow, "label" | "nodeLabel" | "node" | "key">; aggregate: boolean }) {
+function RowName({ row, aggregate, dimension }: { row: UsageRow; aggregate: boolean; dimension: BreakdownKey }) {
   return (
     <span className="flex min-w-0 flex-col">
-      <span className="truncate" title={row.label}>{row.label || OTHER}</span>
+      <span className="truncate" title={row.label}>{keyLabel(row, dimension, false)}</span>
       {aggregate && row.nodeLabel !== null && row.key !== row.node && <span className="truncate text-xs text-muted-foreground">{row.nodeLabel}</span>}
     </span>
   )
@@ -143,10 +142,10 @@ function BreakdownTable({ dimension, breakdown, measure, payer, aggregate, onPic
                 <Td lead label={NAME} className="max-w-80">
                   {onPick ? (
                     <button type="button" className="block max-w-full text-left focus-visible:outline-2 focus-visible:outline-ring" onClick={(event) => { event.stopPropagation(); onPick(row) }}>
-                      <RowName row={row} aggregate={aggregate} />
+                      <RowName row={row} aggregate={aggregate} dimension={dimension} />
                     </button>
                   ) : (
-                    <RowName row={row} aggregate={aggregate} />
+                    <RowName row={row} aggregate={aggregate} dimension={dimension} />
                   )}
                 </Td>
                 {cells(row, colours.get(row.key) ?? OTHER_COLOR)}

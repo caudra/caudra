@@ -8,6 +8,9 @@ export const PAYER = "Paid by"
 export const SPLIT_BY = "Split by"
 export const PROJECT = "Project"
 export const ALL_PROJECTS = "All projects"
+export const WORKTREE = "Worktree"
+export const ALL_WORKTREES = "All worktrees"
+export const MAIN_CHECKOUT = "Main checkout"
 export const NODES = "Nodes"
 export const ALL_NODES = "All nodes"
 export const REFRESH = "Refresh"
@@ -38,8 +41,8 @@ export const PAYER_DETAILS: Record<Payer, string> = {
   billed: "Spend billed at API prices",
   covered: "Spend subscriptions covered, at API prices. Nothing was billed. Caudra never adds it to billed spend.",
 }
-export const SPLIT_LABELS: Record<ChartSplit, string> = { provider: "Provider", credential: "Credential", model: "Model", project: "Project", purpose: "Purpose", token_type: "Token type", node: "Node" }
-export const BREAKDOWN_LABELS: Record<BreakdownKey, string> = { model: "Model", provider: "Provider", credential: "Credential", purpose: "Purpose", project: "Project", node: "Node" }
+export const BREAKDOWN_LABELS: Record<BreakdownKey, string> = { model: "Model", provider: "Provider", credential: "Credential", purpose: "Purpose", project: PROJECT, worktree: WORKTREE, node: "Node" }
+export const SPLIT_LABELS: Record<ChartSplit, string> = { ...BREAKDOWN_LABELS, token_type: "Token type" }
 export const TOKEN_TYPE_LABELS: Record<string, string> = { input: "Input", output: "Output", cache_read: "Cache read", cache_creation: "Cache write" }
 
 export const BILLED = "Billed"
@@ -74,7 +77,7 @@ export const LEGEND_FILTER_HINT = "Click a legend entry to hide or show it, or a
 
 export const TOP_SESSIONS = "Top sessions"
 export const TOP_SESSIONS_DETAIL = "Sessions whose last activity falls in the range, costliest first. Each row shows the session's whole total, not only what it spent in the range."
-export const SESSIONS_PROJECT_ONLY = "Of the filters, only Project narrows this list."
+export const SESSION_FILTERS = "Only the project and worktree filters narrow this list on each node."
 export const NO_SESSIONS = "No session with recorded usage was active in this range."
 export const SESSION = "Session"
 export const UNTITLED = "Untitled session"

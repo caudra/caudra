@@ -10,11 +10,11 @@ import { NodeUsagePage, UsagePage } from "#web/usage/usage-page"
 import { nodeIdSchema, SELF_NODE, type NodeId } from "@/lib/node"
 import { NODES_PATH, type LinkedNode } from "@/nodes/api"
 import { createAppStore, StoreContext } from "@/store"
-import { usagePath, usageSessionPath, usageSessionsPath, type SessionDetail, type UsageReport } from "@/usage/api"
-import { part, report, slice, TOTALS } from "@/usage/fixture"
+import { USAGE_VERSION, usagePath, usageSessionPath, usageSessionsPath, type SessionDetail, type UsageReport } from "@/usage/api"
+import { part, report, slice, TOTALS, worktreeSlice } from "@/usage/fixture"
 import { OLDER_NODE, USAGE_OFFLINE } from "@/usage/fleet"
 import { browserZone } from "@/usage/query"
-import { CAPPED, CHART_CAPPED, coverageSummary, LOADING_SESSION, LOADING_USAGE, NO_BILLED_USAGE, NO_PRICED_USAGE, onNode, PERIOD, removeFilter, TOTAL } from "@/usage/text"
+import { ALL_WORKTREES, CAPPED, CHART_CAPPED, coverageSummary, LOADING_SESSION, LOADING_USAGE, MAIN_CHECKOUT, NO_BILLED_USAGE, NO_PRICED_USAGE, onNode, PERIOD, PROJECT, removeFilter, TOTAL, WORKTREE } from "@/usage/text"
 
 const HUB = "home"
 const GPU = nodeIdSchema.parse("g".repeat(43))
@@ -30,6 +30,7 @@ const DAY = 86_400
 const OPUS = "anthropic/opus"
 const GPT = "openai/gpt"
 const REPO = "/home/me/repo"
+const LINKED = "/worktrees/feature"
 const SESSION_ID = "ses_01"
 const SESSION_TITLE = "Fix the parser"
 
@@ -45,10 +46,11 @@ const answer = (cost: number, model: string, subscription = 0): UsageReport => r
     project: { rows: [slice(REPO, cost)], other: null },
   },
   series: { step: "day", split: "model", points: [{ start: today(), parts: { [model]: part(cost, { subscription_cost: subscription }) }, other: null }] },
+  places: [{ project: REPO, worktree: REPO }],
 })
 
 const DETAIL: SessionDetail = {
-  version: 1, id: SESSION_ID, title: SESSION_TITLE, cwd: REPO, model: "opus", updated_at: 1_700_000_000,
+  version: USAGE_VERSION, id: SESSION_ID, title: SESSION_TITLE, cwd: LINKED, project: REPO, worktree: LINKED, model: "opus", updated_at: 1_700_000_000,
   totals: { input: 10, output: 5, cache_creation: 0, cache_read: 30, cost: 1.5, subscription_cost: null },
   by_model: [{ label: "claude-opus", cost: 1.5, subscription_cost: null, input: 10, output: 5, cache_creation: 0, cache_read: 30 }],
   by_purpose: [{ label: "chat", cost: 1.5, subscription_cost: null, input: 10, output: 5, cache_creation: 0, cache_read: 30 }],
@@ -68,20 +70,22 @@ const settled = () => act(async () => { await new Promise((resolve) => setTimeou
 
 /** Renders `page` at `path` against a hub that lists `nodes`, or answers that status, answering each node's usage
  * from `reports`, a status for a node that refuses, once `held` settles, and noting each usage read. */
-async function mountAt(path: string, page: ReactNode, nodes: LinkedNode[] | number, reports: Partial<Record<NodeId, UsageReport | number>>, held?: Promise<unknown>) {
+async function mountAt(path: string, page: ReactNode, nodes: LinkedNode[] | number, reports: Partial<Record<NodeId, UsageReport | { version: 1 } | number>>, held?: Promise<unknown>) {
   const asked: string[] = []
+  const sessionsAsked: string[] = []
   const store = createAppStore({
     fetch: async (requested) => {
       const url = String(requested)
       if (url === NODES_PATH) return typeof nodes === "number" ? new Response("failed", { status: nodes }) : Response.json(nodes)
-      for (const [node, answered] of Object.entries(reports) as [NodeId, UsageReport | number][]) {
+      for (const [node, answered] of Object.entries(reports) as [NodeId, (typeof reports)[NodeId]][]) {
         if (url.startsWith(`${usagePath(node)}?`)) {
           asked.push(url)
           await held
           return typeof answered === "number" ? new Response("Not Found", { status: answered }) : Response.json(answered)
         }
         if (url.startsWith(`${usageSessionsPath(node)}?`)) {
-          return Response.json({ version: 1, sessions: node === SELF_NODE ? [{ id: SESSION_ID, title: SESSION_TITLE, cwd: REPO, model: "opus", updated_at: 1_700_000_000, cost: 1.5, subscription_cost: null, input: 10, output: 5, cache_creation: 0, cache_read: 30 }] : [] })
+          sessionsAsked.push(url)
+          return Response.json({ version: USAGE_VERSION, sessions: node === SELF_NODE ? [{ ...DETAIL, ...DETAIL.totals }] : [] })
         }
         if (url === usageSessionPath(node, SESSION_ID)) return Response.json(DETAIL)
       }
@@ -108,7 +112,7 @@ async function mountAt(path: string, page: ReactNode, nodes: LinkedNode[] | numb
   ))
   await settled()
   await settled()
-  return { asked, router }
+  return { asked, sessionsAsked, router }
 }
 
 const text = (testId: string) => document.querySelector(`[data-testid="${testId}"]`)?.textContent ?? ""
@@ -162,8 +166,8 @@ test("Cost shows covered spend when the range holds no billed spend, unless the 
   expect(checked()).toBe("Billed")
 })
 
-test("a node too old to report usage says to update it", async () => {
-  await mountAt(`/nodes/${GPU}/usage`, <NodePage><NodeUsagePage /></NodePage>, [NODE], { [GPU]: NOT_FOUND })
+test.each([NOT_FOUND, { version: 1 }] as const)("a node with a missing or outdated report says to update it (%j)", async (old) => {
+  await mountAt(`/nodes/${GPU}/usage`, <NodePage><NodeUsagePage /></NodePage>, [NODE], { [GPU]: old })
 
   expect(text("usage-coverage")).toBe(OLDER_NODE)
 })
@@ -175,6 +179,8 @@ test("a session in the address opens its sheet with its usage by model and by pu
   const sheet = text("usage-session-sheet")
   expect(sheet).not.toContain(LOADING_SESSION)
   expect(sheet).toContain(SESSION_TITLE)
+  expect(sheet).toContain(REPO)
+  expect(sheet).toContain("feature")
   expect(sheet).toContain("claude-opus")
   expect(sheet).toContain("chat")
   expect(document.querySelector('[data-testid="usage-open-session"]')).toBeNull()
@@ -288,18 +294,58 @@ test.each([
   expect(text("usage-chart-empty")).toBe(said)
 })
 
-test("the project picker names each node's copy of a path and picks it as a project row does", async () => {
-  const { router } = await mountAt("/usage", <UsagePage />, [NODE], { [SELF_NODE]: answer(2, OPUS), [GPU]: answer(3, GPT) })
+async function openOptions(testId: string) {
+  await act(async () => document.querySelector(`[data-testid="${testId}"]`)!.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0, pointerType: "mouse" })))
+  return [...document.querySelectorAll<HTMLElement>('[role="option"]')]
+}
 
-  await act(async () => document.querySelector('[data-testid="usage-project"]')!.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0, pointerType: "mouse" })))
-  const options = [...document.querySelectorAll('[role="option"]')]
-  expect(options.map((option) => option.textContent)).toContain(onNode(REPO, "gpu"))
-  const gpu = options.find((option) => option.textContent === onNode(REPO, "gpu"))!
+async function chooseOption(options: HTMLElement[], name: string) {
+  const option = options.find((shown) => shown.textContent === name)!
   await act(async () => {
-    gpu.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, button: 0, pointerType: "mouse" }))
-    ;(gpu as HTMLElement).click()
+    option.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, button: 0, pointerType: "mouse" }))
+    option.click()
   })
   await settled()
+}
 
+test("the project picker names each node's copy of a path and picks it as a project row does", async () => {
+  const { router } = await mountAt("/usage", <UsagePage />, [NODE], { [SELF_NODE]: answer(2, OPUS), [GPU]: answer(3, GPT) })
+  await chooseOption(await openOptions("usage-project"), onNode(REPO, "gpu"))
   expect(router.state.location.search).toMatchObject({ project: REPO, node: [GPU] })
+})
+
+test("without a project, worktree URL fields neither filter the report nor expose a drill-down", async () => {
+  const { asked } = await mountAt(`/usage?split=worktree&tab=worktree&worktree=${LINKED}`, <UsagePage />, [], { [SELF_NODE]: answer(2, OPUS) })
+  expect(shown("usage-worktree")).toBe(false)
+  expect(shown("usage-breakdown-tab-worktree")).toBe(false)
+  expect(shown("usage-breakdown-model")).toBe(true)
+  expect(asked[0]).toContain("split=model")
+  expect(asked[0]).not.toContain("worktree")
+  expect((await openOptions("usage-split")).map((option) => option.textContent)).not.toContain(WORKTREE)
+})
+
+test("the worktree picker drills into its project on the selected node, still offering the other worktrees; removing Project resets the drill-down", async () => {
+  const gpu = answer(3, GPT)
+  gpu.breakdowns.worktree.rows = [worktreeSlice(REPO, LINKED, 1)]
+  gpu.places = [{ project: REPO, worktree: REPO }, { project: REPO, worktree: LINKED }, { project: "/other", worktree: "/other/checkout" }]
+  const { router, asked, sessionsAsked } = await mountAt(`/usage?project=${REPO}&tab=worktree`, <UsagePage />, [NODE], { [GPU]: gpu, [SELF_NODE]: answer(2, OPUS) })
+  expect(document.querySelector(`[data-testid="usage-breakdown-worktree"] [title="${LINKED}"]`)?.textContent).toBe("feature")
+  const options = await openOptions("usage-worktree")
+  expect(options.map((option) => option.textContent)).toEqual([ALL_WORKTREES, onNode(MAIN_CHECKOUT, "gpu"), onNode(MAIN_CHECKOUT, "home"), onNode("feature", "gpu")])
+  await chooseOption(options, onNode("feature", "gpu"))
+  expect(router.state.location.search).toMatchObject({ worktree: LINKED, project: REPO, node: [GPU] })
+  const siblings = await openOptions("usage-worktree")
+  expect(siblings.map((option) => option.textContent)).toEqual([ALL_WORKTREES, onNode(MAIN_CHECKOUT, "gpu"), onNode("feature", "gpu")])
+  await chooseOption(siblings, onNode(MAIN_CHECKOUT, "gpu"))
+  expect(router.state.location.search).toMatchObject({ worktree: REPO, project: REPO, node: [GPU] })
+  await chooseOption(await openOptions("usage-worktree"), onNode("feature", "gpu"))
+  for (const urls of [asked, sessionsAsked]) {
+    const query = new URLSearchParams(urls.at(-1)!.split("?")[1])
+    expect([query.get("project"), query.get("worktree")]).toEqual([REPO, LINKED])
+  }
+  await chooseOption(await openOptions("usage-split"), WORKTREE)
+  await act(async () => document.querySelector<HTMLButtonElement>(`[aria-label="${removeFilter(PROJECT, REPO)}"]`)!.click())
+  await settled()
+  expect(router.state.location.search).toEqual({ node: [GPU] })
+  expect(shown("usage-worktree")).toBe(false)
 })

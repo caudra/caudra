@@ -6,11 +6,13 @@ import type { Fetch, TokenStorage } from "@/store/shell"
 
 const USAGE_PATH = "/manage/usage"
 const SESSIONS_SEGMENT = "/sessions"
+export const USAGE_VERSION = 2
+export class OlderUsageVersion extends Error {}
 export const STEPS = ["hour", "day", "week", "month"] as const
 /** What the ledger splits spend by, as `split` names it. `token_type` splits tokens alone. */
-export const SPLITS = ["provider", "credential", "model", "project", "purpose", "token_type"] as const
+export const SPLITS = ["provider", "credential", "model", "project", "worktree", "purpose", "token_type"] as const
 /** The ledger's breakdowns, each a filter of the same name. */
-export const DIMENSIONS = ["provider", "credential", "model", "project", "purpose"] as const
+export const DIMENSIONS = ["provider", "credential", "model", "project", "worktree", "purpose"] as const
 export type Step = (typeof STEPS)[number]
 export type Split = (typeof SPLITS)[number]
 export type Dimension = (typeof DIMENSIONS)[number]
@@ -51,6 +53,8 @@ const sliceSchema = z.object({
 })
 
 const breakdownSchema = z.object({ rows: z.array(sliceSchema), other: sliceSchema.nullable() })
+const worktreeBreakdownSchema = breakdownSchema.extend({ rows: z.array(sliceSchema.extend({ project: z.string() })) })
+const version = z.literal(USAGE_VERSION)
 
 const partSchema = z.object({ cost, subscription_cost: cost, tokens: count, turns: count })
 
@@ -70,7 +74,7 @@ const warmingSchema = z.object({
 })
 
 export const usageReportSchema = z.object({
-  version: z.number(),
+  version,
   /** The zone the node used, UTC when it did not know the one asked for. */
   tz: z.string(),
   from: z.number().nullable(),
@@ -80,19 +84,23 @@ export const usageReportSchema = z.object({
   totals: totalsSchema,
   /** The equally long period before `from`, null for all time. */
   previous: totalsSchema.nullable(),
-  breakdowns: z.object({ provider: breakdownSchema, credential: breakdownSchema, model: breakdownSchema, project: breakdownSchema, purpose: breakdownSchema }),
+  breakdowns: z.object({ provider: breakdownSchema, credential: breakdownSchema, model: breakdownSchema, project: breakdownSchema, worktree: worktreeBreakdownSchema, purpose: breakdownSchema }),
   series: z.object({
     step: z.enum(STEPS),
     split: z.enum(SPLITS),
     points: z.array(z.object({ start: z.number(), parts: z.record(z.string(), partSchema), other: partSchema.nullable() })),
   }),
   warming: z.array(warmingSchema),
+  /** Every project and worktree with usage in the range under the other filters. */
+  places: z.array(z.object({ project: z.string(), worktree: z.string() })),
 })
 
 const sessionRowSchema = z.object({
   id: z.string(),
   title: z.string().nullable(),
   cwd: z.string().nullable(),
+  project: z.string(),
+  worktree: z.string(),
   model: z.string().nullable(),
   updated_at: z.number(),
   /** Null when no row of the session was priced. */
@@ -104,7 +112,7 @@ const sessionRowSchema = z.object({
   cache_read: count,
 })
 
-export const sessionsReplySchema = z.object({ version: z.number(), sessions: z.array(sessionRowSchema) })
+export const sessionsReplySchema = z.object({ version, sessions: z.array(sessionRowSchema) })
 
 const sessionSliceSchema = z.object({
   label: z.string(),
@@ -117,10 +125,12 @@ const sessionSliceSchema = z.object({
 })
 
 export const sessionDetailSchema = z.object({
-  version: z.number(),
+  version,
   id: z.string(),
   title: z.string().nullable(),
   cwd: z.string().nullable(),
+  project: z.string(),
+  worktree: z.string(),
   model: z.string().nullable(),
   updated_at: z.number(),
   totals: z.object({ input: count, output: count, cache_creation: count, cache_read: count, cost: cost.nullable(), subscription_cost: cost.nullable() }),
@@ -156,6 +166,7 @@ export interface SessionsParams {
   from: number | null
   to: number
   project?: string
+  worktree?: string
   limit: number
 }
 
@@ -172,11 +183,15 @@ function query(entries: Record<string, string | number | null | undefined>): str
 }
 
 export const reportQuery = ({ from, to, tz, step, split, filters }: UsageParams) => query({ from, to, tz, step, split, ...filters })
-export const sessionsQuery = ({ from, to, project, limit }: SessionsParams) => query({ from, to, project, limit })
+export const sessionsQuery = (params: SessionsParams) => query({ ...params })
 
 export function usageClient(fetch: Fetch, storage: TokenStorage): UsageClient {
   const send = signedIn(fetch, storage)
-  const read = async <T>(path: string, schema: z.ZodType<T>, signal?: AbortSignal) => schema.parse(await (await send(path, { signal })).json())
+  const read = async <T>(path: string, schema: z.ZodType<T>, signal?: AbortSignal) => {
+    const body = await (await send(path, { signal })).json()
+    if (typeof body?.version === "number" && body.version < USAGE_VERSION) throw new OlderUsageVersion()
+    return schema.parse(body)
+  }
   return {
     report: (node, params, signal) => read(`${usagePath(node)}?${reportQuery(params)}`, usageReportSchema, signal),
     sessions: (node, params, signal) => read(`${usageSessionsPath(node)}?${sessionsQuery(params)}`, sessionsReplySchema, signal),
