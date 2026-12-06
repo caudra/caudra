@@ -109,6 +109,13 @@ impl TurnWindow {
     pub fn record(&mut self, now: i64) {
         record(&mut self.turns, now);
     }
+
+    /// Whether every turn it holds left the rolling hour, so it no longer limits anything.
+    pub fn aged_out(&self, now: i64) -> bool {
+        self.turns
+            .last()
+            .is_none_or(|last| *last <= now.saturating_sub(ROLLING_WINDOW_MS))
+    }
 }
 
 /// Hook-started turns since the last human input.

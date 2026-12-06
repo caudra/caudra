@@ -196,10 +196,13 @@ impl Outbox {
         };
     }
 
-    /// Forgets `hook`'s budget and the turns it started.
-    pub(super) fn forget(&mut self, hook: &str) {
+    /// Forgets `hook`'s budget. The turns each hook started stay until they leave the rolling
+    /// hour, so arming a hook again never refills its budget.
+    pub(super) fn forget(&mut self, hook: &str, now: i64) {
         self.budgets.remove(hook);
-        self.controls.hook_turns.remove(hook);
+        self.controls
+            .hook_turns
+            .retain(|_, window| !window.aged_out(now));
     }
 
     pub(super) fn remove(&mut self, fire_id: &str, seq: u64) -> Option<OutboxItem> {
@@ -556,6 +559,8 @@ mod tests {
     const NOBODY_AHEAD: &str = "a claim that starts a turn must wait for everyone ahead of it";
     const GUIDE_ONLY: &str = "a running turn must take only guide items";
     const FENCED: &str = "an attachment must not be able to close its block";
+    const BUDGET_KEPT: &str = "arming a hook again must not refill its turn budget";
+    const AGED_OUT: &str = "a hook's turns must be forgotten once they leave the rolling hour";
 
     fn message(text: &str, delivery: DeliveryMode, expires: bool) -> Value {
         ActionRequest::Message(MessageRequest {
@@ -892,5 +897,28 @@ mod tests {
         let attach = claim.attach.unwrap();
         assert!(attach.starts_with(ATTACHMENT_HEADER));
         assert_eq!(attach.matches(ATTACHMENT_FOOTER).count(), 1, "{FENCED}");
+    }
+
+    #[test]
+    fn arming_again_keeps_the_turns_a_hook_started_until_they_age_out() {
+        let mut outbox = Outbox::new(SessionControls::default(), &HooksConfig::default(), NOW);
+        outbox.set_budget(NAME, Some(1));
+        outbox
+            .controls
+            .hook_turns
+            .entry(NAME.to_owned())
+            .or_default()
+            .record(NOW);
+
+        outbox.forget(NAME, NOW + 1);
+        outbox.set_budget(NAME, Some(1));
+
+        assert_eq!(
+            outbox.budget_until(NAME, NOW + 1),
+            Some(NOW + ROLLING_WINDOW_MS),
+            "{BUDGET_KEPT}"
+        );
+        outbox.forget(NAME, NOW + ROLLING_WINDOW_MS);
+        assert!(outbox.controls.hook_turns.is_empty(), "{AGED_OUT}");
     }
 }

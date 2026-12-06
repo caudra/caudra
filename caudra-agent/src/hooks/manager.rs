@@ -1245,17 +1245,9 @@ impl Manager {
                 )
                 .await;
             }
-            let now = self.shared.clock.now_ms();
-            let mut outbox = self.shared.outbox.lock().await;
-            let items = outbox.take_hook(name);
-            outbox.forget(name);
-            self.shared
-                .end_deliveries(&items, ActionStatus::Dropped, Some(DISARMED))
-                .await;
-            self.shared.publish_outbox(&outbox, now);
-            drop(outbox);
             self.shared.store.disarm(name.to_owned()).await?;
         }
+        self.drop_deliveries(name).await;
         let result = self.publish(name);
         if was_armed && result.is_some() {
             self.shared
@@ -1265,6 +1257,19 @@ impl Manager {
         result.ok_or_else(|| HookError::UnknownHook {
             name: name.to_owned(),
         })
+    }
+
+    /// Drops every delivery `name` still has waiting, including those a `done()` kept, and its
+    /// own turn budget.
+    async fn drop_deliveries(&self, name: &str) {
+        let now = self.shared.clock.now_ms();
+        let mut outbox = self.shared.outbox.lock().await;
+        let items = outbox.take_hook(name);
+        outbox.forget(name, now);
+        self.shared
+            .end_deliveries(&items, ActionStatus::Dropped, Some(DISARMED))
+            .await;
+        self.shared.publish_outbox(&outbox, now);
     }
 
     /// One firing's trace, its queued deliveries saying why they wait. Out of `scope`, a firing
@@ -1723,16 +1728,20 @@ impl Manager {
             .or_else(|| self.oust_oldest().map(|oldest| (oldest, QUEUE_FULL)));
         self.show_firing(summary, None);
         if let Some((ousted, reason)) = ousted {
-            let hook = ousted.summary.hook.clone();
-            self.end_waiting(
-                ousted.summary,
-                FiringStatus::Dropped,
-                Some(reason.to_owned()),
-            )
-            .await;
-            self.publish(&hook);
+            self.drop_ousted(ousted, reason).await;
         }
         self.publish(&name);
+    }
+
+    async fn drop_ousted(&mut self, ousted: Queued, reason: &str) {
+        let hook = ousted.summary.hook.clone();
+        self.end_waiting(
+            ousted.summary,
+            FiringStatus::Dropped,
+            Some(reason.to_owned()),
+        )
+        .await;
+        self.publish(&hook);
     }
 
     /// Starts the oldest waiting events of idle hooks while the session has room.
@@ -2158,7 +2167,8 @@ impl Manager {
         ));
     }
 
-    /// Puts a one-shot event a limit refused back at the head of its queue until `until`.
+    /// Puts a one-shot event a limit refused back at the head of its queue until `until`. Past
+    /// [`MAX_QUEUED_EVENTS`], the session's oldest waiting event goes, as when one is queued.
     async fn defer(&mut self, mut queued: Queued, journaled: u64, until: i64) {
         match self
             .shared
@@ -2177,7 +2187,12 @@ impl Manager {
         queued.next_seq = journaled;
         self.show_firing(queued.summary.clone(), None);
         match self.armed.get_mut(&queued.summary.hook) {
-            Some(armed) => armed.queue.push_front(queued),
+            Some(armed) => {
+                armed.queue.push_front(queued);
+                if let Some(ousted) = self.oust_oldest() {
+                    self.drop_ousted(ousted, QUEUE_FULL).await;
+                }
+            }
             None => {
                 self.end_waiting(
                     queued.summary,
@@ -2958,6 +2973,9 @@ mod tests {
     const MESSAGE: &str = "check CI";
     const PAUSE_REASON: &str = "enough";
     const DONE_REASON: &str = "sent";
+    const DEFERRAL_CAPPED: &str =
+        "a deferred firing must not take the session past its queued event cap";
+    const DISARM_DRAINS: &str = "disarming must drop every delivery its hook still has waiting";
     const NO_ARMED: &str = "No hooks are armed.";
     const DONE_NOTICE: &str = "This hook disarmed itself after this firing.";
     const DONE_CHANGE: &str = "disarmed itself with done(";
@@ -3679,6 +3697,56 @@ state.seen = seen;"#
         );
         assert_eq!(fire_ids(&queue), [THIRD, SECOND]);
         assert_eq!(queue[0].order, 1, "{KEEPS_ITS_PLACE}");
+    }
+
+    /// A firing a limit defers goes back to wait, and the cap still holds: the session's oldest
+    /// waiting event goes.
+    #[test]
+    fn a_deferred_firing_keeps_the_session_within_the_cap() {
+        smol::block_on(async {
+            let fixture = Fixture::new();
+            let body = format!(
+                r#"if (event.trigger !== "armed") {{ await log("hold"); }}
+{}"#,
+                message_body()
+            );
+            fixture.script(PACED, &[ARMED, GOAL_FINISHED], &[COOLDOWN], &body);
+            let live = fixture.spawn(&[PACED]).await;
+            live.firing(PACED, FiringStatus::Completed).await;
+            live.signal(goal_finished());
+            live.held().await;
+            for _ in 0..MAX_QUEUED_EVENTS {
+                live.signal(goal_finished());
+            }
+            live.barrier().await;
+
+            live.release();
+            live.firing(PACED, FiringStatus::Deferred).await;
+            live.barrier().await;
+
+            let history = HookRequest::History {
+                name: Some(PACED.to_owned()),
+                fire_id: None,
+                limit: Some(MAX_HISTORY_FIRINGS),
+            };
+            let Ok(HookResponse::Firings(firings)) = live.handle.request(history).await else {
+                panic!("{PACED} must have a history");
+            };
+            let waiting = firings
+                .iter()
+                .filter(|firing| {
+                    matches!(firing.status, FiringStatus::Queued | FiringStatus::Deferred)
+                })
+                .count();
+            let ousted: Vec<_> = firings
+                .iter()
+                .filter(|firing| firing.status == FiringStatus::Dropped)
+                .map(|firing| firing.reason.as_deref())
+                .collect();
+            assert!(waiting <= MAX_QUEUED_EVENTS, "{DEFERRAL_CAPPED}");
+            assert_eq!(ousted, [Some(QUEUE_FULL)], "{DEFERRAL_CAPPED}");
+            live.stop().await;
+        });
     }
 
     /// The cap holds across the session's hooks: past it, the session's oldest waiting event
@@ -4863,6 +4931,46 @@ state.seen = seen;"#
             assert!(!restated.contains(USER_CONTROL));
             assert!(live.reminder(&mut compacted, false).is_none());
             live.stop().await;
+        });
+    }
+
+    /// A `done()` keeps the hook's deliveries, but disarming it afterwards drops them, now and
+    /// after a restart.
+    #[test]
+    fn disarming_drops_what_a_done_hook_still_delivers() {
+        smol::block_on(async {
+            let fixture = Fixture::new();
+            fixture.script(
+                COURIER,
+                &[ARMED],
+                &[],
+                &format!(r#"await message("{MESSAGE}"); done("{DONE_REASON}");"#),
+            );
+            let live = fixture.spawn(&[COURIER]).await;
+            live.firing(COURIER, FiringStatus::Completed).await;
+            live.barrier().await;
+            assert!(live.snapshot(COURIER).armed.is_none());
+            assert_eq!(live.handle.state().outbox.len(), 1);
+
+            live.handle
+                .request(HookRequest::Disarm {
+                    name: COURIER.into(),
+                })
+                .await
+                .unwrap();
+
+            assert!(live.handle.state().outbox.is_empty(), "{DISARM_DRAINS}");
+            assert!(
+                live.claim(fixture.gate()).await.is_none(),
+                "{DISARM_DRAINS}"
+            );
+            live.stop().await;
+            let restored = fixture.spawn(&[]).await;
+            assert!(
+                restored.claim(fixture.gate()).await.is_none(),
+                "{DISARM_DRAINS}"
+            );
+            restored.stop().await;
         });
     }
 
