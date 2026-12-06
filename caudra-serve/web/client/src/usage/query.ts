@@ -10,6 +10,8 @@ export const RANGES = ["24h", "7d", "30d", "90d", "12m", "all"] as const
 export const MEASURES = ["cost", "tokens", "turns"] as const
 /** Who paid the spend Cost shows. Caudra never adds the two together. */
 export const PAYERS = ["billed", "covered"] as const
+/** How the time chart's bars stack: each period's amounts, or each key's share of its period, to 100%. */
+export const SCALES = ["amount", "share"] as const
 /** What the time chart splits by: the ledger's splits, and on the server page each node. */
 export const CHART_SPLITS = [...SPLITS, "node"] as const
 /** The breakdowns the page shows: the ledger's, and across nodes one by node. */
@@ -18,11 +20,13 @@ export type BreakdownKey = (typeof BREAKDOWNS)[number]
 export type Range = (typeof RANGES)[number]
 export type Measure = (typeof MEASURES)[number]
 export type Payer = (typeof PAYERS)[number]
+export type Scale = (typeof SCALES)[number]
 export type ChartSplit = (typeof CHART_SPLITS)[number]
 
 export const DEFAULT_RANGE: Range = "30d"
 export const DEFAULT_MEASURE: Measure = "cost"
 export const DEFAULT_SPLIT: ChartSplit = "model"
+export const DEFAULT_SCALE: Scale = "amount"
 export const DEFAULT_TAB: BreakdownKey = "model"
 
 /** How each range steps, and how many steps back from the current one it starts. */
@@ -43,6 +47,7 @@ export const usageSearchSchema = z.object({
   measure: optional(z.enum(MEASURES)),
   payer: optional(z.enum(PAYERS)),
   split: optional(z.enum(CHART_SPLITS)),
+  scale: optional(z.enum(SCALES)),
   /** The breakdown shown. */
   tab: optional(z.enum(BREAKDOWNS)),
   provider: optional(text),

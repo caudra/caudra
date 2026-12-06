@@ -1,4 +1,4 @@
-import type { BreakdownKey, ChartSplit, Measure, Payer, Range } from "@/usage/query"
+import type { BreakdownKey, ChartSplit, Measure, Payer, Range, Scale } from "@/usage/query"
 
 export const USAGE = "Usage"
 export const USAGE_DETAIL = "Spend, tokens and turns of this server and the nodes it manages, read live from each machine."
@@ -74,6 +74,10 @@ export const chartLegend = (title: string) => `${title} legend`
 export const SHOW_EVERY_SERIES = "Show all"
 export const LEGEND_HINT = "Click a legend entry to hide or show it."
 export const LEGEND_FILTER_HINT = "Click a legend entry to hide or show it, or a bar to filter by it."
+export const SCALE = "Scale"
+export const SCALE_LABELS: Record<Scale, string> = { amount: "Absolute", share: "100%" }
+export const SCALE_DETAILS: Record<Scale, string> = { amount: "Each period's amounts", share: "Each visible key's share of its period" }
+export const SHARES_SUMMARY = "Bars show each visible key's share of its period, adding up to 100%."
 
 export const TOP_SESSIONS = "Top sessions"
 export const TOP_SESSIONS_DETAIL = "Sessions whose last activity falls in the range, costliest first. Each row shows the session's whole total, not only what it spent in the range."

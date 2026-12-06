@@ -7,11 +7,12 @@ import { EmptyState } from "#web/components/surfaces/empty-state"
 import { Button } from "#web/components/ui/button"
 import { Card, CardAction, CardContent, CardHeader, CardTitle } from "#web/components/ui/card"
 import { ChartContainer, ChartTooltip, ChartTooltipContent, type ChartConfig } from "#web/components/ui/chart"
+import { ToggleGroup, ToggleGroupItem } from "#web/components/ui/toggle-group"
 import { useReducedMotion } from "#web/hooks/use-reduced-motion"
 import { formatMeasure, keyLabel, OTHER_COLOR, seriesColor, StackBody, StackHead, StackRow, StackTable, Swatch, Td, Th } from "#web/usage/parts"
 import { emptyChart, foldSeries, partValue, type ChartRow, type EmptyChart, type FleetUsage, type SeriesKey } from "@/usage/fleet"
-import { bucketLabel, longBucketLabel } from "@/usage/format"
-import type { Measure, Payer, Range } from "@/usage/query"
+import { bucketLabel, formatPart, fraction, longBucketLabel } from "@/usage/format"
+import { SCALES, type Measure, type Payer, type Range, type Scale } from "@/usage/query"
 import {
   CHART_CAPPED,
   chartLegend,
@@ -27,6 +28,10 @@ import {
   OTHER,
   PERIOD,
   RANGE_NAMES,
+  SCALE,
+  SCALE_DETAILS,
+  SCALE_LABELS,
+  SHARES_SUMMARY,
   SHOW_EVERY_SERIES,
   TOTAL,
   VIEW_AS_CHART,
@@ -42,6 +47,8 @@ const BAR_MIN_PX = 10
 const CHART_HEIGHT = "h-64"
 const Y_AXIS_WIDTH = 64
 const TICK_GAP = 16
+/** The share scale's axis, held to 0 to 100% even where rounding sums a bar past it. */
+const SHARE_AXIS = { domain: [0, 1], ticks: [0, 0.25, 0.5, 0.75, 1], allowDataOverflow: true }
 /** How the tooltip shows the keys other than the one under the pointer. */
 const DIMMED = "opacity-45"
 const EMPTY_TEXT: Record<EmptyChart, string> = { nothing: NO_USAGE, unpriced: NO_PRICED_USAGE, unbilled: NO_BILLED_USAGE, uncovered: NO_COVERED_USAGE }
@@ -64,6 +71,8 @@ interface TimeChartProps {
   range: Range
   measure: Measure
   payer: Payer
+  scale: Scale
+  onScale: (scale: Scale) => void
   aggregate: boolean
   filtered: boolean
   /** What clicking `key` does: filter by it, null where nothing filters by it. */
@@ -71,9 +80,10 @@ interface TimeChartProps {
 }
 
 /** The measure over time as stacked bars, one colour per key of the split the data was read by and the rest as Other,
- * with a table of the same numbers in its place on request. A legend entry hides or shows its key, and clicking a bar
+ * with a table of the same numbers in its place on request. At the share `scale` each period's visible keys stack to
+ * 100%, and a period with nothing visible draws no bar. A legend entry hides or shows its key, and clicking a bar
  * filters by its key. */
-export function TimeChart({ data, range, measure, payer, aggregate, filtered, onPick }: TimeChartProps) {
+export function TimeChart({ data, range, measure, payer, scale, onScale, aggregate, filtered, onPick }: TimeChartProps) {
   const reduced = useReducedMotion()
   const [table, setTable] = useState(false)
   const [hidden, setHidden] = useState<ReadonlySet<string>>(new Set())
@@ -89,12 +99,19 @@ export function TimeChart({ data, range, measure, payer, aggregate, filtered, on
   const capped = data.series.points.some((point) => point.other !== null)
   const empty = emptyChart(data.totals, measure, payer)
   const config: ChartConfig = Object.fromEntries(series.map((entry) => [entry.id, { label: entry.label, color: entry.color }]))
-  const rows = chart.rows.map((row) => ({ start: row.start, total: shown.reduce((sum, entry) => sum + entry.amount(row), 0), ...Object.fromEntries(series.map((entry) => [entry.id, entry.amount(row)])) }))
+  const shares = scale === "share"
+  const rows = chart.rows.map((row) => {
+    const total = shown.reduce((sum, entry) => sum + entry.amount(row), 0)
+    const amounts = Object.fromEntries(series.map((entry) => [entry.id, entry.amount(row)]))
+    const bars = shares ? Object.fromEntries(series.map((entry) => [entry.id, fraction(entry.amount(row), total) ?? 0])) : amounts
+    return { start: row.start, total, amounts, ...bars }
+  })
   const whole = chart.rows.reduce((sum, row) => sum + row.total, 0)
   const total = rows.reduce((sum, row) => sum + row.total, 0)
   const peak = rows.reduce<(typeof rows)[number] | null>((most, row) => (row.total > (most?.total ?? 0) ? row : most), null)
   const title = chartTitle(measure, payer, split)
-  const summary = chartSummary(title, RANGE_NAMES[range], format(total), peak === null ? null : `${longBucketLabel(peak.start, step, data.tz)} with ${format(peak.total)}`)
+  const totals = chartSummary(title, RANGE_NAMES[range], format(total), peak === null ? null : `${longBucketLabel(peak.start, step, data.tz)} with ${format(peak.total)}`)
+  const summary = shares ? `${totals} ${SHARES_SUMMARY}` : totals
   const toggle = (key: string) =>
     setHidden((previous) => {
       const next = new Set(previous)
@@ -106,7 +123,14 @@ export function TimeChart({ data, range, measure, payer, aggregate, filtered, on
       <CardHeader>
         <CardTitle>{title}</CardTitle>
         {whole > 0 && (
-          <CardAction>
+          <CardAction className="flex flex-wrap items-center justify-end gap-2">
+            <ToggleGroup type="single" role="radiogroup" aria-label={SCALE} variant="outline" size="sm" spacing={0} value={scale} onValueChange={(value) => { if (value) onScale(value as Scale) }} data-testid="usage-chart-scale">
+              {SCALES.map((option) => (
+                <ToggleGroupItem key={option} value={option} className="px-2.5 pointer-coarse:min-h-11" title={SCALE_DETAILS[option]}>
+                  {SCALE_LABELS[option]}
+                </ToggleGroupItem>
+              ))}
+            </ToggleGroup>
             <Button size="sm" variant="ghost" className="pointer-coarse:min-h-11" onClick={() => setTable(!table)} data-testid="usage-chart-table-toggle">
               {table ? VIEW_AS_CHART : VIEW_AS_TABLE}
             </Button>
@@ -128,7 +152,7 @@ export function TimeChart({ data, range, measure, payer, aggregate, filtered, on
                 {chart.rows.map((row, index) => (
                   <StackRow key={row.start}>
                     <Td lead label={PERIOD}>{longBucketLabel(row.start, step, data.tz)}</Td>
-                    {shown.map((entry) => <Td key={entry.id} label={entry.label}>{format(entry.amount(row))}</Td>)}
+                    {shown.map((entry) => <Td key={entry.id} label={entry.label}>{shares ? formatPart(fraction(entry.amount(row), rows[index]!.total)) : format(entry.amount(row))}</Td>)}
                     <Td label={TOTAL} className="font-medium">{format(rows[index]!.total)}</Td>
                   </StackRow>
                 ))}
@@ -142,7 +166,7 @@ export function TimeChart({ data, range, measure, payer, aggregate, filtered, on
                 <BarChart data={rows} accessibilityLayer={false}>
                   <CartesianGrid vertical={false} />
                   <XAxis dataKey="start" tickLine={false} axisLine={false} minTickGap={TICK_GAP} tickFormatter={(start: number) => bucketLabel(start, step, data.tz)} />
-                  <YAxis width={Y_AXIS_WIDTH} tickLine={false} axisLine={false} tickFormatter={(value: number) => format(value)} />
+                  <YAxis width={Y_AXIS_WIDTH} tickLine={false} axisLine={false} {...(shares && SHARE_AXIS)} tickFormatter={(value: number) => (shares ? formatPart(value) : format(value))} />
                   <ChartTooltip
                     cursor={false}
                     isAnimationActive={!reduced}
@@ -157,7 +181,8 @@ export function TimeChart({ data, range, measure, payer, aggregate, filtered, on
                             <span className={cn("flex flex-1 items-center gap-2 transition-opacity motion-reduce:transition-none", hovered !== null && hovered !== name && DIMMED)} data-testid="usage-tooltip-row">
                               <Swatch color={item.color ?? OTHER_COLOR} />
                               <span className="flex-1 text-muted-foreground">{config[String(name)]?.label}</span>
-                              <span className="font-mono font-medium text-foreground tabular-nums">{format(Number(value))}</span>
+                              {shares && <span className="font-mono text-muted-foreground tabular-nums">{format((item.payload as (typeof rows)[number]).amounts[String(name)] ?? 0)}</span>}
+                              <span className="font-mono font-medium text-foreground tabular-nums">{shares ? formatPart(Number(value)) : format(Number(value))}</span>
                             </span>
                           )
                         }
