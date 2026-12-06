@@ -21,6 +21,7 @@ pub mod outbox;
 mod registry;
 mod reminder;
 pub mod restore;
+pub mod skill;
 pub mod store;
 #[cfg(debug_assertions)]
 pub mod testing;

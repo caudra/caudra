@@ -263,6 +263,9 @@ pub const MIN_STREAM_TIMEOUT_SECS: u64 = 10;
 /// Off by default: writing Caudra plugins is a niche task, and the skill's
 /// entry costs description tokens in every session that never writes one.
 pub const DEFAULT_SKILL_PLUGIN_DEV: bool = false;
+/// On by default: the skill is how the model learns to write a hook, and it
+/// stays out of the catalog until `experimental.hooks` is on.
+pub const DEFAULT_SKILL_HOOKS: bool = true;
 /// On by default: questions about Caudra itself are common, the catalog entry
 /// is one line, and the pages load a section at a time only when asked for.
 pub const DEFAULT_SKILL_DOCS: bool = true;
@@ -286,6 +289,7 @@ pub const DEFAULT_SKILL_EMIL: bool = false;
 /// suggestions name a single skill only when a request matches it.
 pub const DEFAULT_SKILL_KNOWLEDGE_WORK: bool = true;
 const SKILL_PLUGIN_DEV_FIELD: &str = "plugin_dev";
+const SKILL_HOOKS_FIELD: &str = "hooks";
 const SKILL_DOCS_FIELD: &str = "docs";
 const SKILL_TYPST_FIELD: &str = "typst";
 const SKILL_SLIDE_DECKS_FIELD: &str = "slide_decks";
@@ -293,8 +297,9 @@ const SKILL_PSTACK_FIELD: &str = "pstack";
 const SKILL_MATTPOCOCK_FIELD: &str = "mattpocock";
 const SKILL_EMIL_FIELD: &str = "emil";
 const SKILL_KNOWLEDGE_WORK_FIELD: &str = "knowledge_work";
-const SKILL_FIELDS: [&str; 8] = [
+const SKILL_FIELDS: [&str; 9] = [
     SKILL_PLUGIN_DEV_FIELD,
+    SKILL_HOOKS_FIELD,
     SKILL_DOCS_FIELD,
     SKILL_TYPST_FIELD,
     SKILL_SLIDE_DECKS_FIELD,
@@ -387,6 +392,17 @@ pub const SKILL_OPTIONS: &[ConfigField] = &[
         env: None,
         choices: &[],
         description: "Offer the builtin caudra-plugin-dev skill for writing caudra plugins. Needs `experimental.lua_plugins`.",
+        ..ConfigField::SHARED
+    },
+    ConfigField {
+        name: SKILL_HOOKS_FIELD,
+        ty: "boolean",
+        default: ConfigValue::Bool(DEFAULT_SKILL_HOOKS),
+        min: None,
+        max: None,
+        env: None,
+        choices: &[],
+        description: "Offer the builtin caudra-hooks skill for writing hooks. Needs `experimental.hooks`.",
         ..ConfigField::SHARED
     },
     ConfigField {
@@ -1511,6 +1527,7 @@ impl RawConfig {
     fn builtin_skills(&self) -> Result<BuiltinSkills, ConfigError> {
         Ok(BuiltinSkills {
             plugin_dev: self.skill_flag(SKILL_PLUGIN_DEV_FIELD, DEFAULT_SKILL_PLUGIN_DEV)?,
+            hooks: self.skill_flag(SKILL_HOOKS_FIELD, DEFAULT_SKILL_HOOKS)?,
             docs: self.skill_flag(SKILL_DOCS_FIELD, DEFAULT_SKILL_DOCS)?,
             typst: self.skill_flag(SKILL_TYPST_FIELD, DEFAULT_SKILL_TYPST)?,
             slide_decks: self.skill_flag(SKILL_SLIDE_DECKS_FIELD, DEFAULT_SKILL_SLIDE_DECKS)?,
@@ -3663,6 +3680,7 @@ impl AgentConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct BuiltinSkills {
     pub plugin_dev: bool,
+    pub hooks: bool,
     pub docs: bool,
     pub typst: bool,
     pub slide_decks: bool,
@@ -3676,6 +3694,7 @@ impl Default for BuiltinSkills {
     fn default() -> Self {
         Self {
             plugin_dev: DEFAULT_SKILL_PLUGIN_DEV,
+            hooks: DEFAULT_SKILL_HOOKS,
             docs: DEFAULT_SKILL_DOCS,
             typst: DEFAULT_SKILL_TYPST,
             slide_decks: DEFAULT_SKILL_SLIDE_DECKS,
@@ -8932,6 +8951,7 @@ allow = [\"list_issues\"]
 
     #[test_case("", BuiltinSkills::default() ; "defaults")]
     #[test_case("plugin_dev = true", BuiltinSkills { plugin_dev: true, ..BuiltinSkills::default() } ; "plugin_dev_alone")]
+    #[test_case("hooks = false", BuiltinSkills { hooks: false, ..BuiltinSkills::default() } ; "hooks_alone")]
     #[test_case("docs = false", BuiltinSkills { docs: false, ..BuiltinSkills::default() } ; "docs_alone")]
     #[test_case("typst = false", BuiltinSkills { typst: false, ..BuiltinSkills::default() } ; "typst_alone")]
     #[test_case("slide_decks = false", BuiltinSkills { slide_decks: false, ..BuiltinSkills::default() } ; "slide_decks_alone")]
@@ -8940,8 +8960,8 @@ allow = [\"list_issues\"]
     #[test_case("emil = true", BuiltinSkills { emil: true, ..BuiltinSkills::default() } ; "emil_alone")]
     #[test_case("knowledge_work = false", BuiltinSkills { knowledge_work: false, ..BuiltinSkills::default() } ; "knowledge_work_alone")]
     #[test_case(
-        "plugin_dev = true\ndocs = false\ntypst = false\nslide_decks = false\npstack = true\nmattpocock = true\nemil = true\nknowledge_work = false",
-        BuiltinSkills { plugin_dev: true, docs: false, typst: false, slide_decks: false, pstack: true, mattpocock: true, emil: true, knowledge_work: false } ;
+        "plugin_dev = true\nhooks = false\ndocs = false\ntypst = false\nslide_decks = false\npstack = true\nmattpocock = true\nemil = true\nknowledge_work = false",
+        BuiltinSkills { plugin_dev: true, hooks: false, docs: false, typst: false, slide_decks: false, pstack: true, mattpocock: true, emil: true, knowledge_work: false } ;
         "all"
     )]
     fn skill_flags_are_read_independently(options: &str, expected: BuiltinSkills) {

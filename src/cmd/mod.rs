@@ -482,6 +482,10 @@ fn configure_native_tools(config: &Config) {
         install_builtin_skill(caudra_lua::docs_render::plugin_dev_skill());
     }
     switch_builtin_skill(
+        agent.builtin_skills.hooks && agent.features.enabled(Feature::Hooks),
+        caudra_agent::hooks::skill::hooks_skill(),
+    );
+    switch_builtin_skill(
         agent.features.enabled(Feature::Apps),
         caudra_agent::apps::skill::app_dev_skill(),
     );
@@ -875,7 +879,8 @@ mod tests {
     use std::sync::Arc;
 
     use caudra_agent::code::drawing::skill::slide_decks_skill;
-    use caudra_agent::tools::native::skill;
+    use caudra_agent::hooks::skill::hooks_skill;
+    use caudra_agent::tools::native::skill::{self, BuiltinSkill};
     use caudra_agent::tools::{ToolFilter, ToolRegistry};
     use caudra_config::{Config, Feature, FeatureDisabled, FeatureFlags, RawConfig};
     use caudra_lua::ProjectInit;
@@ -1204,19 +1209,26 @@ mod tests {
         assert_eq!(permission_mode_seed(&config), expected);
     }
 
-    fn slide_decks_config(on: bool) -> Config {
-        let mut config = RawConfig::default().into_config(false).unwrap();
+    fn switch_slide_decks(config: &mut Config, on: bool) {
         config.agent.builtin_skills.slide_decks = on;
-        config
+    }
+
+    fn switch_hooks(config: &mut Config, on: bool) {
+        config.agent.features = FeatureFlags::NONE.with(Feature::Hooks);
+        config.agent.builtin_skills.hooks = on;
     }
 
     /// A reload that turns the switch off removes the skill an earlier load installed, and one
     /// that turns it back on installs it again.
-    #[test]
-    fn the_slide_decks_switch_installs_and_removes_its_skill() {
+    #[test_case(switch_slide_decks, slide_decks_skill ; "slide_decks")]
+    #[test_case(switch_hooks, hooks_skill ; "hooks")]
+    fn a_skill_switch_installs_and_removes_its_skill(
+        switch: fn(&mut Config, bool),
+        builtin: fn() -> BuiltinSkill,
+    ) {
         let registry = ToolRegistry::new();
         caudra_agent::tools::native::register(&registry, FeatureFlags::all()).unwrap();
-        let name = slide_decks_skill().name;
+        let name = builtin().name;
         let listed = || {
             skill::refresh(&registry);
             skill::inventory(&registry)
@@ -1224,7 +1236,9 @@ mod tests {
                 .any(|entry| entry.name == name)
         };
         let listed_after = [true, false, true].map(|on| {
-            configure_native_tools(&slide_decks_config(on));
+            let mut config = RawConfig::default().into_config(false).unwrap();
+            switch(&mut config, on);
+            configure_native_tools(&config);
             listed()
         });
         assert_eq!(listed_after, [true, false, true]);

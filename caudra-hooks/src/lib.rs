@@ -18,3 +18,6 @@ pub mod snapshot;
 pub mod spec;
 pub mod state;
 pub mod untrusted;
+
+/// The `caudra-hooks` builtin skill: the authoring guide, named and described by its frontmatter.
+pub const HOOKS_SKILL: &str = include_str!("../skill/SKILL.md");

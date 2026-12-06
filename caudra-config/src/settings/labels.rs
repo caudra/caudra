@@ -89,6 +89,7 @@ pub(super) fn field_label(path: &str) -> Option<&'static str> {
         "agent.messaging.history_days" => "History kept (days)",
         "agent.messaging.history_max_messages" => "Most messages in history",
         "plugins.skill.plugin_dev" => "Plugin development skill",
+        "plugins.skill.hooks" => "Hooks skill",
         "plugins.skill.docs" => "Docs skill",
         "plugins.skill.pstack" => "pstack",
         "plugins.skill.mattpocock" => "Matt Pocock's skills",

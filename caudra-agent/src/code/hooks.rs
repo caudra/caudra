@@ -746,6 +746,7 @@ mod tests {
     use std::path::PathBuf;
 
     use caudra_config::{Effect, FeatureFlags, PermissionRule, PermissionsConfig};
+    use caudra_hooks::HOOKS_SKILL;
     use caudra_storage::sessions::SessionDatabase;
     use futures_lite::future;
     use tempfile::TempDir;
@@ -778,6 +779,10 @@ mod tests {
     const NO_PROMPT_EXPECTED: &str = "the arming must settle without a prompt";
     const ARMED_BY_WHOM: &str =
         "an arming must keep whether a person approved it or the rules settled it";
+    const TS_FENCE: &str = "```ts\n";
+    const FENCE: &str = "```";
+    const EXAMPLE: &str = "behind-base";
+    const EXAMPLE_FILE: &str = "hooks/behind-base.ts";
 
     /// How the session's permissions settle a `hooks.arm` call.
     #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1027,6 +1032,37 @@ mod tests {
             let input = request.unwrap().input;
             assert_eq!(input[SOURCE_KEY], HANDLER);
             assert_eq!(input[ARGS_FIELD], json!({ "count": 3 }));
+            runtime.shutdown().await;
+        });
+    }
+
+    /// The skill's handler example compiles against the declarations and arms with the spec the
+    /// skill arms it with.
+    #[test]
+    fn the_skill_s_handler_example_arms() {
+        let handler = HOOKS_SKILL
+            .split_once(TS_FENCE)
+            .and_then(|(_, rest)| rest.split_once(FENCE))
+            .map(|(block, _)| block)
+            .unwrap();
+        smol::block_on(async {
+            let fixture = HookFixture::default();
+            let path = fixture.project().join(EXAMPLE_FILE);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, handler).unwrap();
+            let runtime = fixture.spawn(&[]).await;
+            let armer = Armer::new(&fixture, AgentMode::Build, PermissionMode::Yolo, None);
+            let spec = json!({
+                NAME_FIELD: EXAMPLE,
+                "on": [{ KIND: IDLE }],
+                "action": { SOURCE_KEY: { FILE_KEY: EXAMPLE_FILE } },
+                ARGS_FIELD: { "base": "main" },
+                LIMITS_FIELD: { "max_turns_per_hour": 2 },
+            });
+
+            let (reply, _) = armer.arm(spec, None).await;
+
+            assert!(reply.is_ok(), "{reply:?}");
             runtime.shutdown().await;
         });
     }

@@ -180,14 +180,14 @@ version = 12
 # Tools whose card never opens on its own: the call stays a single row in every
 # view mode until you click it. A server-qualified name still matches, so
 # `file_read` also covers `mcp_File_read`. A `code` snippet's history calls are
-# named `history.search`, `history.read`, and `history.sessions`, and its
-# `host.environment` call is `execution_environment`. `memory_read`,
-# `plan_read`, and `task_control_read` cover only the calls of `memory`,
-# `plan`, and `task_control` that read, and leave the calls that change
-# something open. The bare tool name covers all of its calls. Set to `[]` to
-# opt out.
+# named `history.search`, `history.read`, and `history.sessions`, its hook
+# reads `hooks.list` and `hooks.history`, and its `host.environment` call is
+# `execution_environment`. `memory_read`, `plan_read`, and `task_control_read`
+# cover only the calls of `memory`, `plan`, and `task_control` that read, and
+# leave the calls that change something open. The bare tool name covers all of
+# its calls. Set to `[]` to opt out.
 # Type: string[].
-# always_collapsed = ["file_read", "file_glob", "file_grep", "file_index", "webfetch", "source_code_context", "source_code_refs", "history.search", "history.read", "history.sessions", "tool_output", "skill", "execution_environment", "list_sessions", "read_topic", "hooks", "memory_read", "plan_read", "task_control_read"]
+# always_collapsed = ["file_read", "file_glob", "file_grep", "file_index", "webfetch", "source_code_context", "source_code_refs", "history.search", "history.read", "history.sessions", "tool_output", "skill", "execution_environment", "list_sessions", "read_topic", "hooks.list", "hooks.history", "memory_read", "plan_read", "task_control_read"]
 
 # Maximum visible input lines.
 # Type: u32, at least 1.
@@ -304,7 +304,7 @@ version = 12
 # Type: usize, at least 1.
 # web = 3
 
-# Rows for `hooks`, `batch`, `browser`, `commission`, `execution_environment`,
+# Rows for `batch`, `browser`, `commission`, `execution_environment`,
 # `html_render`, `list_sessions`, `publish_message`, `question`, `read_topic`,
 # `request_secret`, `send_message`, `skill`, `todo_write`, `tool_output`,
 # `view_image`, `work_assignment`.
@@ -1775,6 +1775,11 @@ version = 12
 # `experimental.lua_plugins`.
 # Type: boolean.
 # plugin_dev = false
+
+# Offer the builtin caudra-hooks skill for writing hooks. Needs
+# `experimental.hooks`.
+# Type: boolean.
+# hooks = true
 
 # Offer the builtin caudra-docs skill: this build's user documentation, loaded
 # one page or section at a time.

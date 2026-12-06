@@ -22,7 +22,7 @@ Project skills work the same way at each level of the walk from the session's di
 
 The `.claude`, `.opencode` and `.agents` directories are there so skills you already wrote for other agents keep working. Once you make a `.caudra/skills/` next to them, they stop being read. An empty `~/.config/caudra/skills/` counts as existing, so it switches the compatibility directories off. Delete it if you want them back.
 
-A skill at the repository root and a skill in a subdirectory both load. When two skills share a name, the one found last takes precedence. Project skills override personal ones, and the repository root overrides a nested directory. The builtins `caudra-docs`, `typst`, `slide-decks`, `caudra-automation-dev` and `caudra-plugin-dev` have the lowest precedence, so any file of the same name replaces one.
+A skill at the repository root and a skill in a subdirectory both load. When two skills share a name, the one found last takes precedence. Project skills override personal ones, and the repository root overrides a nested directory. The builtins `caudra-docs`, `typst`, `slide-decks`, `caudra-hooks` and `caudra-plugin-dev` have the lowest precedence, so any file of the same name replaces one.
 
 Run `caudra skills --dirs` or `/skills` to see every candidate directory and which one won.
 
@@ -77,7 +77,7 @@ caudra skills --dirs          # candidate directories: selected, superseded, or 
 
 ## The builtins
 
-Each builtin skill has an entry in the `skill` tool's list, and a `SKILL.md` of the same name in any of your directories replaces it. `caudra-automation-dev` and `caudra-plugin-dev` also need their [experimental feature](/docs/configuration/#experimental-features). Your own Markdown skills need no experimental switch.
+Each builtin skill has an entry in the `skill` tool's list, and a `SKILL.md` of the same name in any of your directories replaces it. `caudra-hooks` and `caudra-plugin-dev` also need their [experimental feature](/docs/configuration/#experimental-features). Your own Markdown skills need no experimental switch.
 
 ### caudra-docs
 
@@ -123,11 +123,13 @@ It is on by default. It teaches the agent to build slide decks as Excalidraw dra
 
 Caudra's test suite runs every complete example in the skill through the `drawing` calls and fails when `drawing.slides` reports an issue or an arrow is left unbound. The `typst` skill keeps its own slide template, `typst/slides`, for when you ask for Typst.
 
-### caudra-automation-dev
+### caudra-hooks
 
-It needs `experimental.automations`. With automations on, it is on by default. It is the complete authoring guide for [automations](/docs/automations/#write-one): where a script goes and which scope to choose, the header and its triggers, every event field and host function, how untrusted text and state behave, the limits and how to end a loop, the parts of TypeScript that trip people up, complete worked scripts, and a table of common mistakes with their fixes. The worked scripts are the examples Caudra's own test suite replays against scripted events, so they cannot drift from the engine.
+It needs `experimental.hooks`. With hooks on, it is on by default. It is the authoring guide for hooks: prompts or short TypeScript handlers that a session runs on a schedule or when it goes idle, needs input, finishes a goal, or receives a message. It covers the spec that `hooks.arm()` takes, every event, the functions a handler calls, the limits, and how arming follows your permissions. Its page `caudra-hooks/hooks.d.ts` holds the declarations a handler compiles against. Caudra's test suite arms the guide's handler example, so the example cannot drift from the handler functions.
 
-The agent validates the script with [`automation.validate()`](/docs/code/#tools-reached-from-code) and can arm it with `automation.arm(name, { args })`. Caudra asks for permission unless a rule, YOLO or autopilot approves. Approval also trusts an untrusted project script's exact reviewed digest. The agent tells you what it armed and with which args. See [Write one](/docs/automations/#write-one) for disarming, deleting and permission scopes.
+A hook belongs to one session and acts only while that session is open. An app runs with no session open, or has a UI or webhook.
+
+The agent arms a hook with the `hooks` calls in [`code`](/docs/code/#tools-reached-from-code). Caudra asks for permission unless a rule, YOLO or autopilot approves, and the prompt shows the whole registration. The agent tells you what it armed and when it next fires.
 
 ### caudra-plugin-dev
 
@@ -276,9 +278,9 @@ Each builtin has a switch under `plugins.skill`:
 ```toml
 # ~/.config/caudra/caudra.toml
 [plugins.skill]
-automation_dev = true
 docs = false
 emil = true
+hooks = true
 knowledge_work = false
 mattpocock = true
 plugin_dev = true
@@ -287,4 +289,4 @@ slide_decks = true
 typst = false
 ```
 
-`automation_dev` and `plugin_dev` have no effect while their experimental feature is off. `docs = false` removes the skill only, and `/docs` keeps working. `typst = false` removes the skill, and the `typst` calls in `code` keep working. `slide_decks = false` removes the `slide-decks` skill, and the `drawing` calls keep working. `pstack = false` removes the skill, its commands, its profiles and its `code` calls, and `mattpocock = false`, `emil = false` or `knowledge_work = false` removes that pack's skill and commands. While the terminal UI runs, switching `docs`, `typst`, `slide_decks`, `pstack`, `mattpocock`, `emil` or `knowledge_work` applies as soon as you save the file.
+`hooks` and `plugin_dev` have no effect while their experimental feature is off. `docs = false` removes the skill only, and `/docs` keeps working. `typst = false` removes the skill, and the `typst` calls in `code` keep working. `slide_decks = false` removes the `slide-decks` skill, and the `drawing` calls keep working. `pstack = false` removes the skill, its commands, its profiles and its `code` calls, and `mattpocock = false`, `emil = false` or `knowledge_work = false` removes that pack's skill and commands. While the terminal UI runs, switching `docs`, `hooks`, `typst`, `slide_decks`, `pstack`, `mattpocock`, `emil` or `knowledge_work` applies as soon as you save the file.

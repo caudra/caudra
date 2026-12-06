@@ -19,6 +19,10 @@ A tool takes one input object, checked against its JSON Schema before the tool r
 
 Write an app when a rule should apply the same way every time: a checklist with limits, a tracker that refuses duplicates, or an API wrapper that always sends the right headers. Code enforces the rule, so the model cannot skip it. For a one-off computation, a `code` snippet is enough.
 
+A hook belongs to one session and acts only while that session is open. An app runs with no session open, or has a UI or webhook.
+
+For a reminder or check that only this session needs while it is open, write a hook instead (the `caudra-hooks` skill).
+
 Apps need `[experimental] apps = true` in the global `caudra.toml`. While it is off, the `apps` namespace throws and says so.
 
 ## 2. The workflow

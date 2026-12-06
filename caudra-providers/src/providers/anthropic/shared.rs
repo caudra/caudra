@@ -1313,7 +1313,7 @@ mod tests {
     #[test_case("nothing to do", "nothing to do" ; "untouched_prose")]
     #[test_case("", "" ; "empty")]
     #[test_case("café file_read", "café mcp_File_read" ; "multibyte_neighbour")]
-    #[test_case("an automation from `caudra-automation-dev`", "an automation from `caudra-automation-dev`" ; "skill_name_is_not_a_mention")]
+    #[test_case("a hook from `caudra-hooks`", "a hook from `caudra-hooks`" ; "skill_name_is_not_a_mention")]
     fn tool_mentions_rewrite_by_fencing(text: &str, expected: &str) {
         let renames = HashMap::from([
             ("file_read".to_string(), "mcp_File_read".to_string()),

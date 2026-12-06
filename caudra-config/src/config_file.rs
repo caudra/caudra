@@ -393,7 +393,7 @@ fn upgrade_from_10(upgrade: &mut Upgrade<'_>) -> Result<(), MigrationError> {
 /// limits keep their meaning under `[hooks]`.
 fn upgrade_from_11(upgrade: &mut Upgrade<'_>) -> Result<(), MigrationError> {
     upgrade.retire_key(&[EXPERIMENTAL_KEY], AUTOMATIONS_KEY);
-    upgrade.retire_key(&["plugins", "skill"], "automation_dev");
+    upgrade.rename_key(&["plugins", "skill"], "automation_dev", "hooks")?;
     upgrade.map_value(&["ui"], "always_collapsed", hook_reads);
     upgrade.rename_in_array(&["agent"], "disabled_tools", &AUTOMATION_TOOL_RETIRED);
     upgrade.rename_key(&[], AUTOMATIONS_KEY, HOOKS_KEY)?;
@@ -641,8 +641,8 @@ always_collapsed = [\"hooks.list\", \"hooks.history\"]
 disabled_tools = []
 
 [plugins.skill]
-# Upgraded by Caudra 9.9.9 on 2026-10-20: retired `plugins.skill.automation_dev`, because automations are now hooks, which a session registers for itself.
-# automation_dev = false
+# Upgraded by Caudra 9.9.9 on 2026-10-20: renamed `plugins.skill.automation_dev` to `hooks`, because automations are now hooks, which a session registers for itself.
+hooks = false
 
 # Upgraded by Caudra 9.9.9 on 2026-10-20: renamed `automations` to `hooks`, because automations are now hooks, which a session registers for itself.
 [hooks]
