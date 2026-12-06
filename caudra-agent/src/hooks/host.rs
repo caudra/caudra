@@ -221,10 +221,10 @@ fn unplaced(kind: ErrorKind, message: String) -> FiringError {
 
 impl Stop {
     pub(super) fn set(&self, reason: Interruption) {
-        if self.reason.set(reason).is_ok() {
-            if let Some(script) = self.script.get() {
-                script.stop();
-            }
+        if self.reason.set(reason).is_ok()
+            && let Some(script) = self.script.get()
+        {
+            script.stop();
         }
     }
 
