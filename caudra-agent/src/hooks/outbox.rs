@@ -3,7 +3,7 @@
 //! it, claims included, so a claim sees every signal sent before it. A claimed item becomes an
 //! hook observation.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::mem;
 
 use caudra_config::HooksConfig;
@@ -67,6 +67,8 @@ pub(super) struct Outbox {
     pub(super) blockers: Vec<SettleBlocker>,
     turns_per_hour: u32,
     max_unattended_turns: u32,
+    /// The turns each hook that limits its own may start per rolling hour.
+    budgets: HashMap<String, u32>,
     items: VecDeque<Pending>,
     /// What the session's signals and the last claimant that would start a turn showed, so a
     /// waiting item can say why it waits.
@@ -106,7 +108,7 @@ impl Pending {
                     goal_kickoff_message(&goal.condition),
                     None,
                     Some(goal),
-                    DeliveryMode::Next,
+                    DeliveryMode::Settled,
                 )
             }
             _ => return None,
@@ -151,6 +153,7 @@ impl Outbox {
             blockers: Vec::new(),
             turns_per_hour: config.turns_per_hour,
             max_unattended_turns: config.max_unattended_turns,
+            budgets: HashMap::new(),
             items: VecDeque::new(),
             gate: settled_gate(now),
             period: Vec::new(),
@@ -183,6 +186,20 @@ impl Outbox {
 
     pub(super) fn take_hook(&mut self, name: &str) -> Vec<OutboxItem> {
         self.take_where(|item| item.hook == name)
+    }
+
+    /// Sets the turns `hook` may start per rolling hour, or lifts its own limit.
+    pub(super) fn set_budget(&mut self, hook: &str, turns_per_hour: Option<u32>) {
+        match turns_per_hour {
+            Some(turns) => self.budgets.insert(hook.to_owned(), turns),
+            None => self.budgets.remove(hook),
+        };
+    }
+
+    /// Forgets `hook`'s budget and the turns it started.
+    pub(super) fn forget(&mut self, hook: &str) {
+        self.budgets.remove(hook);
+        self.controls.hook_turns.remove(hook);
     }
 
     pub(super) fn remove(&mut self, fire_id: &str, seq: u64) -> Option<OutboxItem> {
@@ -223,7 +240,11 @@ impl Outbox {
             .iter()
             .find(|pending| {
                 matches!(pending.completion, Completion::Finished(_))
-                    && (starts_turn || pending.item.delivery == DeliveryMode::Guide)
+                    && if starts_turn {
+                        self.budget_wait(&pending.item.hook, gate.now).is_none()
+                    } else {
+                        pending.item.delivery == DeliveryMode::Guide
+                    }
             })
             .map(|pending| (pending.item.fire_id.clone(), pending.item.seq))
     }
@@ -245,6 +266,13 @@ impl Outbox {
             return None;
         };
         if starts_turn(gate.mode, gate.settled) {
+            if self.budgets.contains_key(&pending.item.hook) {
+                self.controls
+                    .hook_turns
+                    .entry(pending.item.hook.clone())
+                    .or_default()
+                    .record(gate.now);
+            }
             self.controls.turn_window.record(gate.now);
             self.controls.unattended.record();
             self.started_turn = true;
@@ -348,10 +376,15 @@ impl Outbox {
                 .err(),
             self.controls.delivery_backoff.check(ticked_at).err(),
         ];
+        let budgets = self
+            .items
+            .iter()
+            .filter_map(|pending| self.budget_until(&pending.item.hook, ticked_at));
         self.items
             .iter()
             .filter_map(|pending| pending.item.expires_at)
             .chain(limits.into_iter().flatten())
+            .chain(budgets)
             .min()
     }
 
@@ -367,7 +400,9 @@ impl Outbox {
             return Some(reason);
         }
         if starts_turn(item.delivery, gate.settled)
-            && let Some(reason) = self.limit_wait(now)
+            && let Some(reason) = self
+                .limit_wait(now)
+                .or_else(|| self.budget_wait(&item.hook, now))
         {
             return Some(reason);
         }
@@ -389,6 +424,17 @@ impl Outbox {
             .check(now)
             .err()
             .map(|until| WaitReason::Backoff { until })
+    }
+
+    /// The hook's own turn limit, within the session's.
+    fn budget_wait(&self, hook: &str, now: i64) -> Option<WaitReason> {
+        self.budget_until(hook, now)
+            .map(|until| WaitReason::TurnRateFull { until })
+    }
+
+    fn budget_until(&self, hook: &str, now: i64) -> Option<i64> {
+        let budget = *self.budgets.get(hook)?;
+        self.controls.hook_turns.get(hook)?.check(budget, now).err()
     }
 
     fn position(&self, fire_id: &str, seq: u64) -> Option<usize> {
@@ -444,12 +490,12 @@ pub(super) fn target(item: &OutboxItem) -> String {
 /// `guide` items join a running turn; anything else, or anything claimed while the session is
 /// settled, starts one.
 fn starts_turn(mode: DeliveryMode, settled: bool) -> bool {
-    mode == DeliveryMode::Next || settled
+    mode == DeliveryMode::Settled || settled
 }
 
 fn settled_gate(now: i64) -> DeliveryGate {
     DeliveryGate {
-        mode: DeliveryMode::Next,
+        mode: DeliveryMode::Settled,
         settled: true,
         prompt_queued: false,
         modal_open: false,
@@ -562,13 +608,13 @@ mod tests {
     #[test]
     fn an_identical_waiting_item_absorbs_a_new_one() {
         let mut outbox = outbox();
-        let journal = message(TEXT, DeliveryMode::Next, false);
+        let journal = message(TEXT, DeliveryMode::Settled, false);
 
         assert!(matches!(
             outbox.push(pending(NAME, 0, &journal, false)),
             Pushed::Added { dropped: None }
         ));
-        let expiring = message(TEXT, DeliveryMode::Next, true);
+        let expiring = message(TEXT, DeliveryMode::Settled, true);
         let Pushed::Deduplicated { into } = outbox.push(pending(NAME, 1, &expiring, true)) else {
             panic!("{SAME_DELIVERY}");
         };
@@ -585,11 +631,11 @@ mod tests {
     fn overflow_drops_the_oldest_item() {
         let mut outbox = outbox();
         for seq in 0..MAX_OUTBOX_ITEMS as u64 {
-            let journal = message(&format!("{TEXT} {seq}"), DeliveryMode::Next, false);
+            let journal = message(&format!("{TEXT} {seq}"), DeliveryMode::Settled, false);
             outbox.push(pending(NAME, seq, &journal, false));
         }
 
-        let journal = message(OTHER_TEXT, DeliveryMode::Next, false);
+        let journal = message(OTHER_TEXT, DeliveryMode::Settled, false);
         let Pushed::Added {
             dropped: Some(dropped),
         } = outbox.push(pending(NAME, MAX_OUTBOX_ITEMS as u64, &journal, false))
@@ -601,16 +647,16 @@ mod tests {
         assert_eq!(outbox.items(NOW).len(), MAX_OUTBOX_ITEMS);
     }
 
-    #[test_case(DeliveryGate { prompt_queued: true, ..gate(DeliveryMode::Next) }, WaitReason::HumanPromptQueued; "human_prompt_first")]
-    #[test_case(DeliveryGate { modal_open: true, ..gate(DeliveryMode::Next) }, WaitReason::ModalOpen; "open_modal")]
-    #[test_case(DeliveryGate { settled: false, ..gate(DeliveryMode::Next) }, WaitReason::Busy; "busy")]
-    #[test_case(DeliveryGate { peers_first: true, ..gate(DeliveryMode::Next) }, WaitReason::PeersFirst; "peers_first")]
+    #[test_case(DeliveryGate { prompt_queued: true, ..gate(DeliveryMode::Settled) }, WaitReason::HumanPromptQueued; "human_prompt_first")]
+    #[test_case(DeliveryGate { modal_open: true, ..gate(DeliveryMode::Settled) }, WaitReason::ModalOpen; "open_modal")]
+    #[test_case(DeliveryGate { settled: false, ..gate(DeliveryMode::Settled) }, WaitReason::Busy; "busy")]
+    #[test_case(DeliveryGate { peers_first: true, ..gate(DeliveryMode::Settled) }, WaitReason::PeersFirst; "peers_first")]
     fn a_next_item_waits_for_everyone_ahead_of_it(blocked: DeliveryGate, reason: WaitReason) {
         let mut outbox = outbox();
         outbox.push(pending(
             NAME,
             0,
-            &message(TEXT, DeliveryMode::Next, false),
+            &message(TEXT, DeliveryMode::Settled, false),
             false,
         ));
 
@@ -619,7 +665,7 @@ mod tests {
 
         assert_eq!(outbox.items(NOW)[0].wait, Some(reason));
         assert_eq!(
-            take(&mut outbox, &gate(DeliveryMode::Next)).map(|claim| claim.text),
+            take(&mut outbox, &gate(DeliveryMode::Settled)).map(|claim| claim.text),
             Some(TEXT.to_owned())
         );
     }
@@ -636,7 +682,7 @@ mod tests {
         outbox.push(pending(
             NAME,
             0,
-            &message(TEXT, DeliveryMode::Next, false),
+            &message(TEXT, DeliveryMode::Settled, false),
             false,
         ));
         outbox.busy(vec![SettleBlocker::Busy]);
@@ -652,7 +698,7 @@ mod tests {
         outbox.push(pending(
             NAME,
             0,
-            &message(TEXT, DeliveryMode::Next, false),
+            &message(TEXT, DeliveryMode::Settled, false),
             false,
         ));
         outbox.push(pending(
@@ -679,15 +725,15 @@ mod tests {
     fn the_turn_rate_holds_turns_until_the_window_frees_a_slot() {
         let mut outbox = outbox();
         for seq in 0..=u64::from(TURNS_PER_HOUR) {
-            let journal = message(&format!("{TEXT} {seq}"), DeliveryMode::Next, false);
+            let journal = message(&format!("{TEXT} {seq}"), DeliveryMode::Settled, false);
             outbox.push(pending(NAME, seq, &journal, false));
         }
         for _ in 0..TURNS_PER_HOUR {
-            assert!(take(&mut outbox, &gate(DeliveryMode::Next)).is_some());
+            assert!(take(&mut outbox, &gate(DeliveryMode::Settled)).is_some());
         }
 
         let full = NOW + ROLLING_WINDOW_MS;
-        assert!(take(&mut outbox, &gate(DeliveryMode::Next)).is_none());
+        assert!(take(&mut outbox, &gate(DeliveryMode::Settled)).is_none());
         assert_eq!(
             outbox.items(NOW)[0].wait,
             Some(WaitReason::TurnRateFull { until: full })
@@ -695,7 +741,7 @@ mod tests {
         assert_eq!(outbox.next_change(NOW), Some(full));
         let later = DeliveryGate {
             now: full,
-            ..gate(DeliveryMode::Next)
+            ..gate(DeliveryMode::Settled)
         };
         assert!(take(&mut outbox, &later).is_some());
     }
@@ -711,12 +757,12 @@ mod tests {
             NOW,
         );
         for seq in 0..2 {
-            let journal = message(&format!("{TEXT} {seq}"), DeliveryMode::Next, false);
+            let journal = message(&format!("{TEXT} {seq}"), DeliveryMode::Settled, false);
             outbox.push(pending(NAME, seq, &journal, false));
         }
-        assert!(take(&mut outbox, &gate(DeliveryMode::Next)).is_some());
+        assert!(take(&mut outbox, &gate(DeliveryMode::Settled)).is_some());
 
-        assert!(take(&mut outbox, &gate(DeliveryMode::Next)).is_none());
+        assert!(take(&mut outbox, &gate(DeliveryMode::Settled)).is_none());
         assert_eq!(
             outbox.items(NOW)[0].wait,
             Some(WaitReason::UnattendedCap {
@@ -724,30 +770,30 @@ mod tests {
             })
         );
         outbox.human_input();
-        assert!(take(&mut outbox, &gate(DeliveryMode::Next)).is_some());
+        assert!(take(&mut outbox, &gate(DeliveryMode::Settled)).is_some());
     }
 
     #[test]
     fn an_erroring_claimed_turn_backs_deliveries_off_until_a_clean_run() {
         let mut outbox = outbox();
         for seq in 0..2 {
-            let journal = message(&format!("{TEXT} {seq}"), DeliveryMode::Next, false);
+            let journal = message(&format!("{TEXT} {seq}"), DeliveryMode::Settled, false);
             outbox.push(pending(NAME, seq, &journal, false));
         }
         outbox.run_ended(TurnOutcome::Error, NOW);
         assert_eq!(outbox.controls.delivery_backoff.errors, 0);
-        assert!(take(&mut outbox, &gate(DeliveryMode::Next)).is_some());
+        assert!(take(&mut outbox, &gate(DeliveryMode::Settled)).is_some());
 
         outbox.run_ended(TurnOutcome::Error, NOW);
 
         let until = NOW + BACKOFF_BASE_MS;
-        assert!(take(&mut outbox, &gate(DeliveryMode::Next)).is_none());
+        assert!(take(&mut outbox, &gate(DeliveryMode::Settled)).is_none());
         assert_eq!(
             outbox.items(NOW)[0].wait,
             Some(WaitReason::Backoff { until })
         );
         outbox.run_ended(TurnOutcome::Completed, NOW);
-        assert!(take(&mut outbox, &gate(DeliveryMode::Next)).is_some());
+        assert!(take(&mut outbox, &gate(DeliveryMode::Settled)).is_some());
     }
 
     #[test]
@@ -777,13 +823,13 @@ mod tests {
         outbox.push(pending(
             NAME,
             0,
-            &message(TEXT, DeliveryMode::Next, true),
+            &message(TEXT, DeliveryMode::Settled, true),
             true,
         ));
         outbox.push(pending(
             NAME,
             1,
-            &message(OTHER_TEXT, DeliveryMode::Next, false),
+            &message(OTHER_TEXT, DeliveryMode::Settled, false),
             false,
         ));
         let at = NOW + EXPIRES_MS;
@@ -812,7 +858,7 @@ mod tests {
         outbox.push(pending(NAME, 0, &journal, false));
         assert!(outbox.goal_pending());
 
-        let claim = take(&mut outbox, &gate(DeliveryMode::Next)).unwrap();
+        let claim = take(&mut outbox, &gate(DeliveryMode::Settled)).unwrap();
 
         let goal = claim.goal.unwrap();
         assert_eq!(goal.condition, GOAL.trim());
@@ -826,13 +872,13 @@ mod tests {
         let journal = ActionRequest::Message(MessageRequest {
             text: TEXT.into(),
             attach: Some(json!({ "note": INJECTION })),
-            delivery: DeliveryMode::Next,
+            delivery: DeliveryMode::Settled,
             expires: None,
         })
         .to_journal();
         let mut outbox = outbox();
         outbox.push(pending(NAME, 3, &journal, false));
-        let claim = take(&mut outbox, &gate(DeliveryMode::Next)).unwrap();
+        let claim = take(&mut outbox, &gate(DeliveryMode::Settled)).unwrap();
 
         let message = claim_message(&claim);
 

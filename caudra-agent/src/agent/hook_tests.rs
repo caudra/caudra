@@ -321,8 +321,8 @@ mod hook_tests {
             assert_eq!(
                 waiting,
                 [
-                    (ActionKind::Message, DeliveryMode::Next),
-                    (ActionKind::SetGoal, DeliveryMode::Next),
+                    (ActionKind::Message, DeliveryMode::Settled),
+                    (ActionKind::SetGoal, DeliveryMode::Settled),
                 ],
                 "{NEXT_WAITS}"
             );

@@ -26,15 +26,15 @@ use workcell_js_runtime::{
 };
 
 use crate::args::type_declaration;
-use crate::event::{Event, EventDetail};
+use crate::event::Event;
 use crate::host::{
     ActionKind, ActionReply, ActionRequest, CallSite, DeliveryMode, Failure, FailureKind,
     GitCompare, GoalRequest, HookHost, HostError, Interruption, MAX_EXPIRES, MessageRequest,
-    SendReceipt,
 };
 use crate::limits::LimitRefusal;
 use crate::meta::{HookMeta, MetaError, TriggerKind, parse_script};
 use crate::schedule::resolve_timezone;
+use crate::spec::HookSpec;
 use crate::state::{StateError, apply_merge_patch, check_state, merge_patch};
 use crate::untrusted::{
     BROKEN_TOKEN, BrokenToken, DERIVED_EXCEEDED, HANDLE_TAG, Handles, MethodError, Resolved,
@@ -66,23 +66,17 @@ const SUFFIX: &str = "\n})().then(() => state);";
 const FN_MESSAGE: &str = "message";
 const FN_SET_GOAL: &str = "set_goal";
 const FN_SKIP: &str = "skip";
-const FN_RELEASE: &str = "release";
 const FN_NOTIFY: &str = "notify";
-const FN_REPLY: &str = "reply";
-const FN_PAUSE: &str = "pause_hooks";
 const FN_DONE: &str = "done";
 const FN_NOW: &str = "now";
 const FN_GIT_COMPARE: &str = "git_compare";
 const FN_LOG: &str = "log";
 /// Every host function a script can call.
-pub const HOST_FUNCTIONS: [&str; 11] = [
+pub const HOST_FUNCTIONS: [&str; 8] = [
     FN_MESSAGE,
     FN_SET_GOAL,
     FN_SKIP,
-    FN_RELEASE,
     FN_NOTIFY,
-    FN_REPLY,
-    FN_PAUSE,
     FN_DONE,
     FN_NOW,
     FN_GIT_COMPARE,
@@ -109,10 +103,6 @@ const GOAL_OPTIONS: [&str; 3] = [OPT_CONTINUATION_LIMIT, OPT_REPLACE, OPT_EXPIRE
 pub const UNTRUSTED_INSTRUCTIONS: &str = "message() and set_goal() take trusted text only: text \
     built from an untrusted value cannot become this session's instructions; show it to the \
     model with the `attach` option instead";
-pub const NO_CONSUMED_MESSAGE: &str =
-    "reply() and release() need a consumed message: a message_received trigger with consume: true";
-pub const NO_REPLY_TARGET: &str = "the consumed message came from a script, which takes no reply";
-pub const NO_REPLY_CAPABILITY: &str = "reply() needs messaging.reply: true in the header";
 pub const POLLS_EXCEEDED: &str = "the firing used up its compute budget";
 pub const WALL_TIME_EXCEEDED: &str = "the firing ran past its wall-time limit";
 pub const ACTIONS_EXCEEDED: &str = "the firing exceeded its limit of actions";
@@ -178,10 +168,6 @@ pub enum FiringEnd {
     Skipped {
         reason: String,
     },
-    /// Handed the consumed message back to normal delivery.
-    Released {
-        reason: String,
-    },
     /// An uncaught failure or script error.
     Failed(FiringError),
     /// A policy refusal or a per-firing limit, which no `catch` intercepts.
@@ -218,14 +204,10 @@ pub enum ErrorKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StopKind {
-    /// An origin, secret, target or topic the header does not declare.
-    Capability,
     /// Untrusted text given to `message()` or `set_goal()`.
     Untrusted,
     /// A broken untrusted token, at any host function.
     Placeholder,
-    /// `reply()` or `release()` without a consumed message.
-    NoConsumedMessage,
     /// Compute, wall time, memory, actions, log lines or deliveries.
     FiringLimit,
     /// Policy the host enforces.
@@ -242,6 +224,8 @@ pub enum EngineError {
     Check(String),
     #[error("the JavaScript runtime is unavailable: {0}")]
     Unavailable(String),
+    #[error("a prompt hook has no handler to run")]
+    NoHandler,
 }
 
 /// A hook script ready to fire: its header, its body as JavaScript, and the image and
@@ -269,25 +253,12 @@ enum Halt {
         reason: String,
         state: Value,
     },
-    Release {
-        reason: String,
-        state: Value,
-    },
     Done {
         site: CallSite,
         reason: String,
         state: Value,
     },
     Stop(FiringError),
-}
-
-/// What `reply()` and `release()` may act on.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Consumed {
-    Nothing,
-    /// A script sent it, so there is no one to reply to.
-    FromScript,
-    FromSession,
 }
 
 /// A checked request waiting for the host call that carries it.
@@ -297,19 +268,16 @@ enum Pending {
     GitCompare(String),
 }
 
-/// Why a check refused: a catchable failure, or an end of the firing.
+/// Why a check refused: an invalid argument the script may catch, or an end of the firing.
 enum Refusal {
     Invalid(String),
-    Failure(FailureKind, String),
     Stop(StopKind, String),
 }
 
 /// What the synchronous calls and the driver share during one firing.
 struct Shared {
     handles: Handles,
-    meta: HookMeta,
     limits: FiringLimits,
-    consumed: Consumed,
     timezone: TimeZone,
     event: Value,
     args: Value,
@@ -381,12 +349,9 @@ impl FiringLimits {
 }
 
 impl FiringEnd {
-    /// Completed, skipped and released firings commit their state; the rest discard it.
+    /// Completed and skipped firings commit their state; the rest discard it.
     pub const fn commits(&self) -> bool {
-        matches!(
-            self,
-            Self::Completed | Self::Skipped { .. } | Self::Released { .. }
-        )
+        matches!(self, Self::Completed | Self::Skipped { .. })
     }
 }
 
@@ -455,10 +420,8 @@ impl ErrorKind {
 impl StopKind {
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::Capability => "capability",
             Self::Untrusted => "untrusted",
             Self::Placeholder => "placeholder",
-            Self::NoConsumedMessage => "no_consumed_message",
             Self::FiringLimit => "firing_limit",
             Self::Refused => "refused",
             Self::Internal => "internal",
@@ -544,6 +507,20 @@ impl Program {
 
     pub async fn check_with(source: &str, limits: FiringLimits) -> Result<Self, EngineError> {
         let (meta, body) = parse_script(source)?;
+        Self::compile(meta, body, limits).await
+    }
+
+    /// Checks the handler of a source hook, whose header is its own or registered beside it.
+    pub async fn check_spec(spec: &HookSpec) -> Result<Self, EngineError> {
+        let (meta, body) = spec.handler().ok_or(EngineError::NoHandler)??;
+        Self::compile(meta, body, FiringLimits::default()).await
+    }
+
+    async fn compile(
+        meta: HookMeta,
+        body: String,
+        limits: FiringLimits,
+    ) -> Result<Self, EngineError> {
         let prefix = inputs_prefix(&meta);
         let snippet = format!("{prefix}{body}{SUFFIX}");
         let image = image(limits.clone()).await?;
@@ -690,9 +667,7 @@ pub fn run_firing<S: JournalSink + 'static>(
     }
     let shared = Arc::new(Mutex::new(Shared {
         handles: Handles::new(journal.start().seed),
-        meta: program.meta.clone(),
         limits: program.limits.clone(),
-        consumed: consumed(event),
         timezone: resolve_timezone(program.meta.timezone.as_deref())
             .unwrap_or_else(|_| TimeZone::system()),
         event: event.to_tagged(),
@@ -760,16 +735,6 @@ pub fn run_firing<S: JournalSink + 'static>(
     };
     let end = driver.drain(end, queue);
     driver.outcome(end, written, polls)
-}
-
-fn consumed(event: &Event) -> Consumed {
-    match &event.detail {
-        EventDetail::MessageReceived(message) if message.consumed => match message.sender {
-            Some(_) => Consumed::FromSession,
-            None => Consumed::FromScript,
-        },
-        _ => Consumed::Nothing,
-    }
 }
 
 fn unix_micros(unix_ms: i64) -> u64 {
@@ -860,9 +825,6 @@ impl Driver<'_> {
             ),
             State::Terminated(Termination::Host(reason)) => match lock(&self.shared).halt.take() {
                 Some(Halt::Skip { reason, state }) => (FiringEnd::Skipped { reason }, Some(state)),
-                Some(Halt::Release { reason, state }) => {
-                    (FiringEnd::Released { reason }, Some(state))
-                }
                 Some(Halt::Done {
                     site,
                     reason,
@@ -996,24 +958,11 @@ fn reply_json(kind: ActionKind, reply: ActionReply) -> Result<Value, FiringEnd> 
     let unexpected = || internal(UNEXPECTED_REPLY.to_owned());
     Ok(match (kind, reply) {
         (
-            ActionKind::Message
-            | ActionKind::Notify
-            | ActionKind::Pause
-            | ActionKind::Done
-            | ActionKind::Log,
+            ActionKind::Message | ActionKind::Notify | ActionKind::Done | ActionKind::Log,
             ActionReply::Done,
         ) => Value::Null,
         (ActionKind::SetGoal, ActionReply::GoalSet(goal)) => json!({ "condition": goal.condition }),
-        (ActionKind::Reply, ActionReply::Sent(receipt)) => sent_reply(receipt),
         _ => return Err(unexpected()),
-    })
-}
-
-fn sent_reply(receipt: SendReceipt) -> Value {
-    json!({
-        "status": receipt.status,
-        "message_id": receipt.message_id,
-        "reason": receipt.reason,
     })
 }
 
@@ -1100,7 +1049,6 @@ impl Session {
                 FailureKind::InvalidArgument,
                 &message,
             )),
-            Err(Refusal::Failure(kind, message)) => Ok(caught(&mut shared.handles, kind, &message)),
             Err(Refusal::Stop(kind, message)) => {
                 if shared.halt.is_none() {
                     let error = FiringError::stop(kind, message.clone()).at(shared.site.as_ref());
@@ -1197,7 +1145,6 @@ impl Shared {
             }
             _ => {
                 let request = self.request(function, arg(0), arg(1))?;
-                self.authorize(&request)?;
                 let kind = request.kind();
                 self.within_limits(kind)?;
                 let site = self.count(kind);
@@ -1219,12 +1166,6 @@ impl Shared {
             FN_NOTIFY => ActionRequest::Notify {
                 text: self.text(first, FN_NOTIFY)?.text,
             },
-            FN_REPLY => ActionRequest::Reply {
-                text: self.text(first, FN_REPLY)?.text,
-            },
-            FN_PAUSE => ActionRequest::Pause {
-                reason: self.text(first, FN_PAUSE)?.text,
-            },
             FN_LOG => ActionRequest::Log {
                 text: self.text(first, FN_LOG)?.text,
             },
@@ -1237,7 +1178,7 @@ impl Shared {
         })
     }
 
-    /// The end of the firing `skip()`, `release()` or `done()` asks for, with the state the
+    /// The end of the firing `skip()` or `done()` asks for, with the state the
     /// script left.
     fn end(&mut self, args: &[Value]) -> Checked<Value> {
         let kind = args.first().and_then(Value::as_str).unwrap_or_default();
@@ -1245,13 +1186,6 @@ impl Shared {
         let state = args.get(2).cloned().unwrap_or(Value::Null);
         let halt = match kind {
             FN_SKIP => Halt::Skip { reason, state },
-            FN_RELEASE if self.consumed == Consumed::Nothing => {
-                return Err(Refusal::Stop(
-                    StopKind::NoConsumedMessage,
-                    NO_CONSUMED_MESSAGE.to_owned(),
-                ));
-            }
-            FN_RELEASE => Halt::Release { reason, state },
             FN_DONE => {
                 self.within_limits(ActionKind::Done)?;
                 let site = self.count(ActionKind::Done);
@@ -1329,7 +1263,7 @@ impl Shared {
                 let name = self.text(&value, OPT_DELIVERY)?.text;
                 named::<DeliveryMode>(&name).ok_or_else(|| {
                     Refusal::Invalid(format!(
-                        "{OPT_DELIVERY} must be \"next\" or \"guide\", got {name:?}"
+                        "{OPT_DELIVERY} must be \"settled\" or \"guide\", got {name:?}"
                     ))
                 })
             })
@@ -1373,39 +1307,6 @@ impl Shared {
             replace,
             expires,
         }))
-    }
-
-    /// The header's capabilities, and the consumed message `reply()` answers.
-    fn authorize(&self, request: &ActionRequest) -> Checked<()> {
-        match request {
-            ActionRequest::Reply { .. } => self.reply_target(),
-            ActionRequest::Message(_)
-            | ActionRequest::SetGoal(_)
-            | ActionRequest::Notify { .. }
-            | ActionRequest::Pause { .. }
-            | ActionRequest::Done { .. }
-            | ActionRequest::Log { .. } => Ok(()),
-        }
-    }
-
-    fn reply_target(&self) -> Checked<()> {
-        if !self.meta.messaging.reply {
-            return Err(Refusal::Stop(
-                StopKind::Capability,
-                NO_REPLY_CAPABILITY.to_owned(),
-            ));
-        }
-        match self.consumed {
-            Consumed::Nothing => Err(Refusal::Stop(
-                StopKind::NoConsumedMessage,
-                NO_CONSUMED_MESSAGE.to_owned(),
-            )),
-            Consumed::FromScript => Err(Refusal::Failure(
-                FailureKind::NoReplyTarget,
-                NO_REPLY_TARGET.to_owned(),
-            )),
-            Consumed::FromSession => Ok(()),
-        }
     }
 
     fn within_limits(&self, kind: ActionKind) -> Checked<()> {

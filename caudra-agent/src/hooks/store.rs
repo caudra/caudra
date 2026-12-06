@@ -162,13 +162,13 @@ mirrored! {
     }
     StateOutcome = HookStateOutcome { Committed, Conflict }
     ActionKind = HookActionKind {
-        Message, SetGoal, Notify, Reply, Pause, Done, Log,
+        Message, SetGoal, Notify, Done, Log,
     }
     ActionStatus = HookActionStatus {
         Running, Done, Failed, Refused, Queued, Delivered, Deduplicated, Dropped, Expired,
         Interrupted,
     }
-    DeliveryMode = HookDelivery { Next, Guide }
+    DeliveryMode = HookDelivery { Settled, Guide }
 }
 
 impl HookStore {
@@ -688,13 +688,20 @@ pub fn stored_controls(controls: &SessionControls, mut armed: Vec<String>) -> St
             source: match &latch.source {
                 PauseSource::User => StoredPauseSource::User,
                 PauseSource::Sdk => StoredPauseSource::Sdk,
-                PauseSource::Script { hook } => StoredPauseSource::Script { hook: hook.clone() },
             },
             at: latch.at,
         }),
         turn_window: StoredTurnWindow {
             turns: controls.turn_window.turns.clone(),
         },
+        hook_turns: controls
+            .hook_turns
+            .iter()
+            .map(|(name, window)| {
+                let turns = window.turns.clone();
+                (name.clone(), StoredTurnWindow { turns })
+            })
+            .collect(),
         unattended: StoredUnattendedTurns {
             count: controls.unattended.count,
         },
@@ -714,13 +721,24 @@ pub fn session_controls(stored: StoredHookControls) -> (SessionControls, Vec<Str
             source: match latch.source {
                 StoredPauseSource::User => PauseSource::User,
                 StoredPauseSource::Sdk => PauseSource::Sdk,
-                StoredPauseSource::Script { hook } => PauseSource::Script { hook },
             },
             at: latch.at,
         }),
         turn_window: TurnWindow {
             turns: stored.turn_window.turns,
         },
+        hook_turns: stored
+            .hook_turns
+            .into_iter()
+            .map(|(name, window)| {
+                (
+                    name,
+                    TurnWindow {
+                        turns: window.turns,
+                    },
+                )
+            })
+            .collect(),
         unattended: UnattendedTurns {
             count: stored.unattended.count,
         },
@@ -891,6 +909,8 @@ mod tests {
     use std::fmt::Debug;
 
     use serde::Serialize;
+    use std::collections::BTreeMap;
+
     use serde_json::json;
     use tempfile::TempDir;
     use test_case::test_case;
@@ -905,7 +925,6 @@ mod tests {
     const MODEL: &str = "test/model";
     const NAME: &str = "ci-watch";
     const OTHER_NAME: &str = "keep-going";
-    const PAUSING_NAME: &str = "goal-chain";
     const FIRE_ID: &str = "fire-1";
     const RUNNING_FIRE_ID: &str = "fire-running";
     const SUPERSEDED_FIRE_ID: &str = "fire-superseded";
@@ -1034,7 +1053,7 @@ mod tests {
             request_hash: REQUEST_HASH.into(),
             request: request().to_string(),
             status: status.to_row(),
-            delivery: (status == ActionStatus::Queued).then_some(DeliveryMode::Next.to_row()),
+            delivery: (status == ActionStatus::Queued).then_some(DeliveryMode::Settled.to_row()),
             expires_ms: None,
         }
     }
@@ -1108,7 +1127,6 @@ mod tests {
 
     #[test_case(PauseSource::User; "user")]
     #[test_case(PauseSource::Sdk; "sdk")]
-    #[test_case(PauseSource::Script { hook: PAUSING_NAME.into() }; "script")]
     fn session_controls_survive_the_session_meta(source: PauseSource) {
         let controls = SessionControls {
             pause: Some(PauseLatch {
@@ -1119,6 +1137,12 @@ mod tests {
             turn_window: TurnWindow {
                 turns: vec![ACTED_AT, PAUSED_AT],
             },
+            hook_turns: BTreeMap::from([(
+                NAME.to_owned(),
+                TurnWindow {
+                    turns: vec![ACTED_AT],
+                },
+            )]),
             unattended: UnattendedTurns { count: UNATTENDED },
             delivery_backoff: DeliveryBackoff {
                 errors: BACKOFF_ERRORS,
@@ -1359,7 +1383,7 @@ mod tests {
             assert_eq!(outbox[0].item.summary, MESSAGE_TEXT, "{OUTBOX_SUMMARIZES}");
             assert_eq!(
                 (outbox[0].item.kind, outbox[0].item.delivery),
-                (ActionKind::Message, DeliveryMode::Next)
+                (ActionKind::Message, DeliveryMode::Settled)
             );
             assert_eq!(
                 (&outbox[0].request, outbox[0].request_cut),

@@ -77,15 +77,6 @@ pub(super) enum Command {
         fire_id: String,
         outcome: FiringOutcome,
     },
-    /// A reply that ended off the actor: the actor journals `end`, then
-    /// sends `answer` on `reply`, which the firing waits on.
-    ActionDone {
-        fire_id: String,
-        seq: u64,
-        end: HookActionEnd,
-        answer: HostResult<ActionReply>,
-        reply: flume::Sender<HostResult<ActionReply>>,
-    },
     /// A message the session offered the observer, which matched it.
     Observed(Box<Observed>),
     /// A commission the session's agent requested finished, as its outcome mail told the

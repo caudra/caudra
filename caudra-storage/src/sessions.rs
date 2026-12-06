@@ -487,10 +487,6 @@ pub enum StoredPauseSource {
     /// Esc Esc, Ctrl-C while streaming, or the question form's Cancel.
     User,
     Sdk,
-    /// `pause_hooks()` in a firing of `hook`.
-    Script {
-        hook: String,
-    },
 }
 
 /// Holds every hook of the session until human input clears it.
@@ -530,6 +526,9 @@ pub struct StoredHookControls {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pause: Option<StoredPauseLatch>,
     pub turn_window: StoredTurnWindow,
+    /// Each hook's own turns in the rolling hour, for a hook with a turn budget of its own.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub hook_turns: BTreeMap<String, StoredTurnWindow>,
     pub unattended: StoredUnattendedTurns,
     pub delivery_backoff: StoredDeliveryBackoff,
     /// The armed hooks by name, sorted. Their bindings live in the database, but this is
@@ -2318,6 +2317,7 @@ mod tests {
     use crate::id::{ItemId, MessageId, SessionId};
     use crate::tool_outputs::{ToolOutputError, ToolOutputStore};
     use serde_json::Value;
+    use std::collections::BTreeMap;
     use std::fs;
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
@@ -2596,14 +2596,18 @@ mod tests {
         let controls = StoredHookControls {
             pause: Some(StoredPauseLatch {
                 reason: PAUSE_REASON.into(),
-                source: StoredPauseSource::Script {
-                    hook: HOOK_NAME.into(),
-                },
+                source: StoredPauseSource::Sdk,
                 at: PAUSED_AT,
             }),
             turn_window: StoredTurnWindow {
                 turns: vec![PAUSED_AT - 1, PAUSED_AT],
             },
+            hook_turns: BTreeMap::from([(
+                HOOK_NAME.into(),
+                StoredTurnWindow {
+                    turns: vec![PAUSED_AT],
+                },
+            )]),
             unattended: StoredUnattendedTurns { count: 3 },
             delivery_backoff: StoredDeliveryBackoff {
                 errors: 2,
@@ -2616,7 +2620,7 @@ mod tests {
         let serialized = serde_json::to_value(&session.meta).unwrap();
         assert_eq!(
             serialized[HOOKS_FIELD]["pause"]["source"],
-            serde_json::json!({"kind": "script", "hook": HOOK_NAME})
+            serde_json::json!({"kind": "sdk"})
         );
         assert_eq!(serialized[HOOKS_FIELD]["armed"][0], HOOK_NAME);
         session.save(&dir).unwrap();

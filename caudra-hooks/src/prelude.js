@@ -159,15 +159,12 @@
   define("message", (text, options) => action("message", [text, options ?? null]));
   define("set_goal", (condition, options) => action("set_goal", [condition, options ?? null]));
   define("notify", (text) => action("notify", [text]));
-  define("reply", (text) => action("reply", [text]));
-  define("pause_hooks", (reason) => action("pause_hooks", [reason]));
   const shown = (part) =>
     part !== null && typeof part === "object" && !(part instanceof Untrusted) ? stringify(part) : String(part);
   define("log", (...parts) => action("log", [parts.map(shown).join(" ")]));
   define("git_compare", (base) => action("git_compare", [base]));
   define("now", () => syncJson("now", []));
   define("skip", ending("skip"));
-  define("release", ending("release"));
   define("done", ending("done"));
 
   return (json) => syncJson("adopt", [json]);

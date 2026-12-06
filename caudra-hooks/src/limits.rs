@@ -198,6 +198,7 @@ mod tests {
         HookLimits {
             cooldown,
             max_per_hour,
+            max_turns_per_hour: None,
         }
     }
 

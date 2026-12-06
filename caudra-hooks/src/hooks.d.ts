@@ -183,7 +183,7 @@ interface MessageReceivedEvent extends EventBase {
   readonly sender_cwd: Untrusted | null;
   readonly text: Untrusted;
   readonly reply_to: string | null;
-  /** The topic thread a reply belongs to: the keys of its first message and of the message it answers, which `publish` takes as `reply_to`. */
+  /** The topic thread a reply belongs to: the keys of its first message and of the message it answers. */
   readonly thread: { readonly root: string; readonly parent: string } | null;
   readonly admission: Admission;
   readonly delivery: "live" | "catch_up";
@@ -238,8 +238,8 @@ type HookEvent =
 declare const __inputs: unknown;
 
 /**
- * What the hook remembers between firings: a JSON object. Mutate it; a completed, skipped
- * or released firing commits it, any other end discards the changes. Setting a key to `null`
+ * What the hook remembers between firings: a JSON object. Mutate it; a completed or
+ * skipped firing commits it, any other end discards the changes. Setting a key to `null`
  * removes it. Untrusted values keep their taint across firings.
  */
 declare const state: Record<string, any>;
@@ -253,15 +253,10 @@ type Duration = string;
 interface HookError extends Error {
   readonly name: "HookError";
   readonly kind:
-    | "timeout"
-    | "transport"
     | "refused"
     | "rate_limited"
     | "unavailable"
-    | "unknown_recipient"
-    | "group_full"
     | "read_only"
-    | "no_reply_target"
     | "goal_active"
     | "goal_owned_by_autopilot"
     | "invalid_argument";
@@ -272,8 +267,8 @@ type Text = string | Untrusted;
 interface MessageOptions {
   /** Shown to the model inside a framed, untrusted block. */
   attach?: unknown;
-  /** `"next"` (default) starts a turn once the session settles; `"guide"` joins a running one. */
-  delivery?: "next" | "guide";
+  /** `"settled"` (default) starts a turn once the session settles; `"guide"` joins a running one. */
+  delivery?: "settled" | "guide";
   /** At most `"7d"`. */
   expires?: Duration;
 }
@@ -293,20 +288,6 @@ declare function set_goal(condition: string, options?: GoalOptions): Promise<{ c
 
 /** A desktop or terminal notification. */
 declare function notify(text: Text): Promise<void>;
-
-type SendStatus = "queued" | "held" | "unknown";
-
-interface SendReceipt {
-  status: SendStatus;
-  message_id: string;
-  reason: string | null;
-}
-
-/** Answers the sender of the consumed message this firing handles. Needs `messaging.reply`. */
-declare function reply(text: Text): Promise<SendReceipt>;
-
-/** Pauses this session's hooks. This firing runs on to its end. */
-declare function pause_hooks(reason: Text): Promise<void>;
 
 /** A line in the hook's log. Free of charge. */
 declare function log(...parts: unknown[]): Promise<void>;
@@ -336,9 +317,6 @@ declare function now(): {
 
 /** Ends the firing at once; `state` commits. No `catch` or `finally` runs. */
 declare function skip(reason: Text): never;
-
-/** Hands the consumed message back to normal delivery and ends the firing; `state` commits. */
-declare function release(reason: Text): never;
 
 /** Marks the hook done (a one-shot disarms) and ends the firing; `state` commits. */
 declare function done(reason: Text): never;

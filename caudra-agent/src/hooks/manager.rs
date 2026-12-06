@@ -26,7 +26,7 @@ use caudra_hooks::host::{
 };
 use caudra_hooks::limits::{ActingMarks, LimitRefusal};
 use caudra_hooks::matcher::{TopicMatcher, first_match};
-use caudra_hooks::meta::{MessagingCaps, Trigger, TriggerKind};
+use caudra_hooks::meta::{Trigger, TriggerKind};
 use caudra_hooks::request::{DropTarget, HookError, HookRequest, HookResponse, SessionSignal};
 use caudra_hooks::schedule::{Decision, decide, resolve_timezone};
 use caudra_hooks::snapshot::{
@@ -61,8 +61,7 @@ use super::handle::{Command, HookHandle, Inbox, Requester, Shared};
 use super::host::Hold;
 use super::host::{FiringHost, FiringJob, Stop, shut_down, spawn_firing};
 use super::messaging::{
-    Matched, Messaging, NO_MESSAGING, Observed, Outgoing, ReleaseError, Watching,
-    commission_event_key,
+    Matched, Messaging, Observed, ReleaseError, Watching, commission_event_key,
 };
 use super::outbox::{Outbox, Pending, Pushed};
 use super::registry;
@@ -96,7 +95,6 @@ pub const GOAL_OWNED_BY_AUTOPILOT: &str =
     "autopilot owns the active goal, which a hook cannot replace";
 pub const PAUSED_BY_USER: &str = "paused by the user";
 pub const PAUSED_BY_SDK: &str = "paused by the SDK client";
-pub const PAUSED_BY_SCRIPT: &str = "paused by hook";
 const UNJOURNALED: &str = "the request could not be journaled";
 const NO_THREAD: &str = "the firing's thread could not start";
 const NOT_A_SESSION: &str = "is not a session id";
@@ -114,6 +112,8 @@ pub const NEEDS_APPROVAL: &str = "needs approval, which only the model's hooks t
 pub const ARMED_UNDER: &str = "needs approval: armed under ";
 pub const NOT_REVIEWED: &str = "the arming changed after its permission review; arm it again";
 const PERMISSION_RECHECK: &str = "a permission recheck";
+pub const TURN_LIMIT_ABOVE_CONFIG: &str =
+    "limits.max_turns_per_hour may only tighten the session's budget: [hooks] turns_per_hour is ";
 
 pub struct RuntimeDeps {
     pub state_dir: StateDir,
@@ -187,18 +187,9 @@ struct Running {
     /// The state revision the firing loaded, which its commit must still find.
     revision: u64,
     stop: Arc<Stop>,
-    /// The reply the firing waits on. Dropping it cancels the send.
-    flight: Option<Task<()>>,
     /// One past the highest sequence number the firing journaled.
     journaled: u64,
     done_action: Option<u64>,
-}
-
-/// How an action left the actor: answered, or handed to the session's peers with the sequence
-/// number it journals its end under.
-enum Acted {
-    Replied(ActionReply),
-    Messaging { seq: u64, outgoing: Box<Outgoing> },
 }
 
 /// The pending `after` delay of an `idle` or `needs_input` trigger. It runs on the monotonic
@@ -284,6 +275,8 @@ struct Manager {
     cwd: PathBuf,
     features: FeatureFlags,
     frontend: Frontend,
+    /// The most turns a hook's own limit may allow, `[hooks] turns_per_hour`.
+    turns_per_hour: u32,
     /// Every spec the session registered, armed or not, by name.
     registered: BTreeMap<String, Arc<HookEntry>>,
     /// Bindings whose stored spec no longer loads, with why.
@@ -408,6 +401,7 @@ impl Manager {
             cwd: deps.cwd,
             features: deps.features,
             frontend: deps.frontend,
+            turns_per_hour: deps.config.turns_per_hour,
             registered: BTreeMap::new(),
             invalid: BTreeMap::new(),
             functions: HashMap::new(),
@@ -556,29 +550,8 @@ impl Manager {
                 site,
                 request,
                 reply,
-            } => match self.act(&fire_id, site, request).await {
-                Ok(Acted::Replied(answer)) => {
-                    let _ = reply.send(Ok(answer));
-                }
-                Ok(Acted::Messaging { seq, outgoing }) => {
-                    self.send_message(fire_id, seq, *outgoing, reply);
-                }
-                Err(error) => {
-                    let _ = reply.send(Err(error));
-                }
-            },
-            Command::ActionDone {
-                fire_id,
-                seq,
-                end,
-                answer,
-                reply,
             } => {
-                if let Some(running) = self.running.get_mut(&fire_id) {
-                    running.flight = None;
-                }
-                self.end_action(&fire_id, seq, end).await;
-                let _ = reply.send(answer);
+                let _ = reply.send(self.act(&fire_id, site, request).await);
             }
             Command::Finished { fire_id, outcome } => {
                 self.finished(&fire_id, outcome).await;
@@ -911,7 +884,16 @@ impl Manager {
     /// `spec` checked as `name`, or the one registered under it.
     fn entry_for(&self, name: &str, spec: Option<HookSpec>) -> Result<Arc<HookEntry>, HookError> {
         match spec {
-            Some(spec) => HookEntry::check(name, spec, self.features, self.frontend).map(Arc::new),
+            Some(spec) => {
+                let entry = HookEntry::check(name, spec, self.features, self.frontend)?;
+                match entry.meta.limits.max_turns_per_hour {
+                    Some(turns) if turns > self.turns_per_hour => Err(HookError::Invalid {
+                        name: name.to_owned(),
+                        reason: format!("{TURN_LIMIT_ABOVE_CONFIG}{}", self.turns_per_hour),
+                    }),
+                    _ => Ok(Arc::new(entry)),
+                }
+            }
             None => self
                 .registered
                 .get(name)
@@ -1109,6 +1091,11 @@ impl Manager {
         let timezone =
             resolve_timezone(entry.meta.timezone.as_deref()).unwrap_or_else(|_| TimeZone::system());
         self.work.arm(&name, &entry, work_cursor);
+        self.shared
+            .outbox
+            .lock()
+            .await
+            .set_budget(&name, entry.meta.limits.max_turns_per_hour);
         self.armed.insert(
             name.clone(),
             Armed {
@@ -1265,6 +1252,7 @@ impl Manager {
             let now = self.shared.clock.now_ms();
             let mut outbox = self.shared.outbox.lock().await;
             let items = outbox.take_hook(name);
+            outbox.forget(name);
             self.shared
                 .end_deliveries(&items, ActionStatus::Dropped, Some(DISARMED))
                 .await;
@@ -1972,7 +1960,6 @@ impl Manager {
                 queued,
                 revision,
                 stop,
-                flight: None,
                 journaled,
                 done_action: None,
             },
@@ -2016,7 +2003,7 @@ impl Manager {
         fire_id: &str,
         site: CallSite,
         request: ActionRequest,
-    ) -> HostResult<Acted> {
+    ) -> HostResult<ActionReply> {
         let Some(running) = self.running.get_mut(fire_id) else {
             return Err(shut_down());
         };
@@ -2062,8 +2049,7 @@ impl Manager {
             ActionRequest::Message(_) | ActionRequest::SetGoal(_) => {
                 return self
                     .queue_delivery(&name, fire_id, seq, &request, &journal, expires_at)
-                    .await
-                    .map(Acted::Replied);
+                    .await;
             }
             ActionRequest::Notify { text } => {
                 self.shared.emit(HookEvent::Notice {
@@ -2073,15 +2059,6 @@ impl Manager {
                 });
                 Ok(ActionReply::Done)
             }
-            ActionRequest::Pause { reason } => {
-                self.pause(
-                    PauseSource::Script { hook: name },
-                    reason.clone(),
-                    Some(fire_id),
-                )
-                .await;
-                Ok(ActionReply::Done)
-            }
             ActionRequest::Done { .. } => {
                 if let Some(running) = self.running.get_mut(fire_id) {
                     running.done_action.get_or_insert(seq);
@@ -2089,82 +2066,13 @@ impl Manager {
                 Ok(ActionReply::Done)
             }
             ActionRequest::Log { .. } => Ok(ActionReply::Done),
-            ActionRequest::Reply { text } => match self.check_reply(fire_id, seq, text) {
-                Ok(outgoing) => {
-                    return Ok(Acted::Messaging {
-                        seq,
-                        outgoing: Box::new(outgoing),
-                    });
-                }
-                Err(error) => Err(error),
-            },
         };
         let end = match &performed {
             Ok(_) => action_end(ActionStatus::Done, None),
             Err(error) => error_end(error),
         };
         self.end_action(fire_id, seq, end).await;
-        performed.map(Acted::Replied)
-    }
-
-    /// Admits a `reply`, whose header the engine already checked: the pause latch stops the
-    /// firing, and without a session to send through it fails `unavailable`.
-    fn check_reply(&self, fire_id: &str, seq: u64, text: &str) -> HostResult<Outgoing> {
-        if self.latch().is_some() {
-            return Err(HostError::Interrupted(Interruption::Paused));
-        }
-        if self.messaging.is_none() {
-            return Err(Failure::new(FailureKind::Unavailable, NO_MESSAGING).into());
-        }
-        let running = self.running.get(fire_id).ok_or_else(shut_down)?;
-        Outgoing::reply(
-            text,
-            &running.queued.event,
-            &running.queued.summary.hook,
-            fire_id,
-            seq,
-        )
-    }
-
-    /// Sends an admitted reply off the actor: its end comes back as [`Command::ActionDone`], and a
-    /// pause, a disarm or a shutdown stops the firing's wait at once. Should the runtime be gone
-    /// by then, dropping `reply` tells the firing it shut down.
-    fn send_message(
-        &mut self,
-        fire_id: String,
-        seq: u64,
-        outgoing: Outgoing,
-        reply: flume::Sender<HostResult<ActionReply>>,
-    ) {
-        let (Some(messaging), Some(running)) = (&self.messaging, self.running.get_mut(&fire_id))
-        else {
-            return;
-        };
-        let target = outgoing.target();
-        let sending = outgoing.send(messaging.as_ref());
-        let stop = Arc::clone(&running.stop);
-        let commands = self.shared.commands.clone();
-        running.flight = Some(smol::spawn(async move {
-            let answer = future::or(
-                async { Err(HostError::Interrupted(stop.raised().await)) },
-                sending,
-            )
-            .await;
-            let end = match &answer {
-                Ok(receipt) => HookActionEnd {
-                    result: serde_json::to_string(receipt).ok(),
-                    ..action_end(ActionStatus::Done, None)
-                },
-                Err(error) => error_end(error),
-            };
-            let _ = commands.send(Command::ActionDone {
-                fire_id,
-                seq,
-                end: HookActionEnd { target, ..end },
-                answer,
-                reply,
-            });
-        }));
+        performed
     }
 
     /// Queues a `message` or `set_goal` item. `set_goal` fails with `goal_owned_by_autopilot`
@@ -2803,7 +2711,6 @@ impl Manager {
             triggers: self.trigger_views(entry, armed),
             limits: Some(meta.limits.clone()),
             limiter: armed.map(|armed| armed.limiter.clone()).unwrap_or_default(),
-            messaging: meta.messaging.clone(),
             host_functions: self
                 .functions
                 .get(&entry.digest)
@@ -2830,7 +2737,6 @@ impl Manager {
             triggers: Vec::new(),
             limits: None,
             limiter: ActingMarks::default(),
-            messaging: MessagingCaps::default(),
             host_functions: Vec::new(),
         }
     }
@@ -3035,7 +2941,6 @@ pub(super) fn disposition(end: &FiringEnd, trigger: TriggerKind) -> Disposition 
     Disposition::Finish(match end {
         FiringEnd::Completed => FiringStatus::Completed,
         FiringEnd::Skipped { .. } => FiringStatus::Skipped,
-        FiringEnd::Released { .. } => FiringStatus::Released,
         FiringEnd::Failed(_) | FiringEnd::Stopped(_) => FiringStatus::Failed,
         FiringEnd::Limited(refusal) if trigger.is_one_shot() => {
             return Disposition::Defer(refusal.until);
@@ -3050,7 +2955,7 @@ pub(super) fn disposition(end: &FiringEnd, trigger: TriggerKind) -> Disposition 
 
 pub(super) fn end_reason(end: &FiringEnd) -> Option<String> {
     match end {
-        FiringEnd::Skipped { reason } | FiringEnd::Released { reason } => Some(reason.clone()),
+        FiringEnd::Skipped { reason } => Some(reason.clone()),
         FiringEnd::Limited(refusal) => Some(limit_reason(refusal)),
         FiringEnd::Interrupted(interruption) => Some(interruption.to_string()),
         FiringEnd::Completed | FiringEnd::Failed(_) | FiringEnd::Stopped(_) => None,
@@ -3108,7 +3013,6 @@ fn pause_reason(source: &PauseSource) -> String {
     match source {
         PauseSource::User => PAUSED_BY_USER.to_owned(),
         PauseSource::Sdk => PAUSED_BY_SDK.to_owned(),
-        PauseSource::Script { hook } => format!("{PAUSED_BY_SCRIPT} {hook}"),
     }
 }
 
@@ -3148,7 +3052,7 @@ pub(super) fn delivery_terms(
 ) -> (Option<DeliveryMode>, Option<i64>) {
     let (delivery, expires) = match request {
         ActionRequest::Message(message) => (Some(message.delivery), message.expires),
-        ActionRequest::SetGoal(goal) => (Some(DeliveryMode::Next), goal.expires),
+        ActionRequest::SetGoal(goal) => (Some(DeliveryMode::Settled), goal.expires),
         _ => (None, None),
     };
     (
@@ -3188,15 +3092,12 @@ mod tests {
     use crate::hooks::entry::UNAVAILABLE_IN_SDK;
     use crate::hooks::frontend::delivery_due;
     use crate::hooks::host::{HOST_PANICKED, THREAD_NAME as FIRING_THREAD};
-    use crate::hooks::messaging::request_id;
     use crate::hooks::outbox::claim_message;
     use crate::hooks::reminder::{MAX_REMINDER_BYTES, MAX_ROWS};
     use crate::hooks::store::stored_controls;
     use crate::hooks::testing::save_messages;
     use crate::hooks::testing::{Answers, FakeMessaging, FakePeer, MessagingCall, delivery};
-    use crate::peers::{
-        FinishedCommission, ObservedMessage, ObservedSender, STATUS_CONSUMED, SendOrigin,
-    };
+    use crate::peers::{FinishedCommission, ObservedMessage, ObservedSender, STATUS_CONSUMED};
     use crate::permissions::{
         DECISION_SOURCE_AUTO, DECISION_SOURCE_YOLO, PermissionArgumentConstraint,
         PermissionLifetime, PermissionManager, PermissionRequest, PermissionRuleRecord,
@@ -3247,7 +3148,6 @@ mod tests {
     const HELD: &str = "held";
     const COURIER: &str = "courier";
     const WORKER: &str = "worker";
-    const GUARD: &str = "guard";
     const LATCH: &str = "latch";
     const CHAIN: &str = "chain";
     const FLAKY: &str = "flaky";
@@ -3378,27 +3278,19 @@ state.seen = ["late"];"#;
     const CLAIM_WAITS: &str = "a claim must wait for the actor to answer it";
     const ABANDONED_REFUSES: &str = "an abandoned runtime must answer its waiting claims";
 
-    const KIND_KEY: &str = "kind";
-
     const TAKER: &str = "taker";
     const RIVAL: &str = "understudy";
     const ONLOOKER: &str = "onlooker";
     const CONSUMING: &str = r#"{ kind: "message_received", consume: true }"#;
-    const OBSERVING: &str = r#"{ kind: "message_received" }"#;
     const ANY_ADMISSION: &str = r#"{ kind: "message_received", admissions: ["held", "queued"] }"#;
     const FROM_SCRIPTS: &str =
         r#"{ kind: "message_received", scripts: ["nightly-ci"], consume: true }"#;
-    const MESSAGING: &str = "messaging: { reply: true }";
     const SCRIPT_LABEL: &str = "nightly-ci";
     const OTHER_LABEL: &str = "deploy";
     const LEAD: &str = "@lead";
     const QUESTION: &str = "status?";
-    const ANSWER: &str = "all green";
     const SKIP_BODY: &str = r#"skip("nothing to answer");"#;
-    const RELEASE_BODY: &str = r#"release("not mine");"#;
     const STOPPING_BODY: &str = "done(String(event.session.title).slice(0, 2));";
-    const BARE_REPLY: &str = r#"await reply("hi");"#;
-    const PAUSED_REPLY: &str = r#"await pause_hooks("enough"); await reply("hi");"#;
     const CONSUMED_BODY: &str = "state.consumed = event.consumed;";
     const COUNT_BODY: &str = "state.count = (state.count ?? 0) + 1;";
     const COMMISSION_WATCH: &str = r#"{ kind: "commission_finished" }"#;
@@ -3426,7 +3318,6 @@ state.seen = ["late"];"#;
     const STALLED: &str = "a runtime held in a settle must answer nothing yet";
     const GATE_OPEN: &str = "the stalled session must still wait on its gate";
     const DEFERRAL_KEEPS: &str = "a deferred event must keep its message";
-    const NO_SEND: &str = "a stopped call must never reach the session";
     const SCRIPT_SENDER: &str = "a script's message must match by label and name no sender";
 
     struct Fixture {
@@ -3545,7 +3436,7 @@ state.seen = ["late"];"#;
 
         fn gate(&self) -> DeliveryGate {
             DeliveryGate {
-                mode: DeliveryMode::Next,
+                mode: DeliveryMode::Settled,
                 settled: true,
                 prompt_queued: false,
                 modal_open: false,
@@ -3930,13 +3821,6 @@ if (event.trigger === "idle" && event.outcome === "{error}") {{ throw "{FAILURE}
     }
 
     /// Records, and pauses every hook on `idle`.
-    fn pausing_body() -> String {
-        format!(
-            r#"{RECORD_BODY}
-if (event.trigger === "idle") {{ await pause_hooks("{PAUSE_REASON}"); }}"#
-        )
-    }
-
     /// Records the condition `set_goal` answers, or the kind of failure it raises.
     fn goal_body(replace: bool) -> String {
         format!(
@@ -4072,7 +3956,6 @@ state.seen = seen;"#
 
     #[test_case(FiringEnd::Completed, TriggerKind::Idle => Disposition::Finish(FiringStatus::Completed); "completed")]
     #[test_case(FiringEnd::Skipped { reason: FAILURE.into() }, TriggerKind::Idle => Disposition::Finish(FiringStatus::Skipped); "skipped")]
-    #[test_case(FiringEnd::Released { reason: FAILURE.into() }, TriggerKind::MessageReceived => Disposition::Finish(FiringStatus::Released); "released")]
     #[test_case(FiringEnd::Failed(failure()), TriggerKind::Idle => Disposition::Finish(FiringStatus::Failed); "failed")]
     #[test_case(FiringEnd::Stopped(failure()), TriggerKind::Idle => Disposition::Finish(FiringStatus::Failed); "stopped")]
     #[test_case(FiringEnd::Limited(refusal()), TriggerKind::GoalFinished => Disposition::Defer(START_MS); "limited_one_shot")]
@@ -4303,6 +4186,98 @@ state.seen = seen;"#
             live.barrier().await;
 
             assert!(live.claim(fixture.gate()).await.is_some());
+            live.stop().await;
+        });
+    }
+
+    #[test]
+    fn an_idle_loop_stops_at_the_unattended_cap() {
+        const LOOP_CAP: u32 = 3;
+        smol::block_on(async {
+            let fixture = Fixture::new();
+            fixture.script(COURIER, &[ARMED, IDLE], &[], STEP_BODY);
+            let mut deps = fixture.deps();
+            deps.config.max_unattended_turns = LOOP_CAP;
+            let live = fixture.spawn_with(deps, &[COURIER]).await;
+            let mut turns = 0;
+            loop {
+                live.firing(COURIER, FiringStatus::Completed).await;
+                if live.claim(fixture.gate()).await.is_none() {
+                    break;
+                }
+                turns += 1;
+                live.signal(settled());
+            }
+
+            assert_eq!(turns, LOOP_CAP);
+            assert_eq!(
+                live.handle.state().outbox[0].wait,
+                Some(WaitReason::UnattendedCap { cap: LOOP_CAP })
+            );
+            live.stop().await;
+        });
+    }
+
+    #[test]
+    fn a_hook_s_own_turn_budget_holds_only_its_deliveries() {
+        smol::block_on(async {
+            let fixture = Fixture::new();
+            fixture.script(
+                COURIER,
+                &[ARMED, IDLE],
+                &["limits: { max_turns_per_hour: 1 }"],
+                STEP_BODY,
+            );
+            fixture.script(WORKER, &[IDLE], &[], STEP_BODY);
+            let live = fixture.spawn(&[COURIER, WORKER]).await;
+            live.firing(COURIER, FiringStatus::Completed).await;
+            assert_eq!(live.claim(fixture.gate()).await.unwrap().hook, COURIER);
+            live.signal(settled());
+            let mut completed = HashSet::new();
+            while completed.len() < 2 {
+                if let HookEvent::Firing { firing, .. } =
+                    live.events.recv_async().await.expect(EVENTS_CLOSED)
+                    && firing.status == FiringStatus::Completed
+                {
+                    completed.insert(firing.hook);
+                }
+            }
+
+            assert_eq!(live.claim(fixture.gate()).await.unwrap().hook, WORKER);
+            assert!(live.claim(fixture.gate()).await.is_none());
+            assert_eq!(
+                live.handle.state().outbox[0].wait,
+                Some(WaitReason::TurnRateFull {
+                    until: START_MS + ROLLING_WINDOW_MS
+                })
+            );
+            live.stop().await;
+        });
+    }
+
+    #[test]
+    fn a_turn_budget_above_the_config_is_refused() {
+        smol::block_on(async {
+            let fixture = Fixture::new();
+            fixture.script(
+                COURIER,
+                &[ARMED],
+                &[&format!(
+                    "limits: {{ max_turns_per_hour: {} }}",
+                    TURNS_PER_HOUR + 1
+                )],
+                STEP_BODY,
+            );
+            let mut deps = fixture.deps();
+            deps.config.turns_per_hour = TURNS_PER_HOUR;
+            let live = boot(deps).await;
+
+            let refused = live.handle.request(fixture.arming(COURIER, None)).await;
+
+            assert!(
+                matches!(&refused, Err(HookError::Invalid { reason, .. }) if reason.starts_with(TURN_LIMIT_ABOVE_CONFIG)),
+                "{refused:?}"
+            );
             live.stop().await;
         });
     }
@@ -4596,7 +4571,7 @@ state.seen = seen;"#
     fn plan_mode_leaves_a_consuming_hooks_mail_with_the_session() {
         smol::block_on(async {
             let fixture = Fixture::new();
-            fixture.script(TAKER, &[CONSUMING], &[MESSAGING], "");
+            fixture.script(TAKER, &[CONSUMING], &[], "");
             let live = fixture.spawn(&[TAKER]).await;
             let calls = live.attach(Answers::default());
             let message = from_lead(&FakePeer::default(), 1);
@@ -5449,7 +5424,7 @@ if (event.trigger !== "armed") {{ await message("{MESSAGE}"); }}"#
                 ActionRequest::Message(MessageRequest {
                     text: MESSAGE.into(),
                     attach: None,
-                    delivery: DeliveryMode::Next,
+                    delivery: DeliveryMode::Settled,
                     expires: None,
                 }),
                 ActionRequest::Done {
@@ -5474,7 +5449,7 @@ if (event.trigger !== "armed") {{ await message("{MESSAGE}"); }}"#
                             ActionStatus::Running
                         }
                         .to_row(),
-                        delivery: kind.delivers().then_some(DeliveryMode::Next.to_row()),
+                        delivery: kind.delivers().then_some(DeliveryMode::Settled.to_row()),
                         expires_ms: None,
                     })
                     .await
@@ -5555,7 +5530,7 @@ if (event.trigger !== "armed") {{ await message("{MESSAGE}"); }}"#
     }
 
     #[test]
-    fn a_pause_cancels_running_firings_but_lets_the_pausing_one_finish() {
+    fn a_pause_cancels_running_firings() {
         smol::block_on(async {
             let fixture = Fixture::new();
             fixture.script(
@@ -5564,12 +5539,12 @@ if (event.trigger !== "armed") {{ await message("{MESSAGE}"); }}"#
                 &[],
                 &format!("{RECORD_BODY}\n{HOLD_BODY}"),
             );
-            fixture.script(GUARD, &[IDLE], &[], &pausing_body());
-            let live = fixture.spawn(&[WORKER, GUARD]).await;
+            let live = fixture.spawn(&[WORKER]).await;
             live.held().await;
 
-            live.signal(settled());
-            live.firing(GUARD, FiringStatus::Completed).await;
+            live.signal(SessionSignal::Pause {
+                by: PauseSource::User,
+            });
             live.release();
             live.firing(WORKER, FiringStatus::Cancelled).await;
 
@@ -5578,17 +5553,10 @@ if (event.trigger !== "armed") {{ await message("{MESSAGE}"); }}"#
                 json!({}),
                 "{STATE_DISCARDED}"
             );
-            assert_eq!(
-                live.state_of(GUARD).await.value,
-                seen(&[spelled(TriggerKind::Idle)])
-            );
             let latch = live.handle.state().session.controls.pause.clone();
             assert_eq!(
                 latch.map(|latch| (latch.source, latch.reason)),
-                Some((
-                    PauseSource::Script { hook: GUARD.into() },
-                    PAUSE_REASON.to_owned()
-                ))
+                Some((PauseSource::User, PAUSED_BY_USER.to_owned()))
             );
             live.stop().await;
         });
@@ -5598,25 +5566,22 @@ if (event.trigger !== "armed") {{ await message("{MESSAGE}"); }}"#
     fn events_during_a_pause_are_paused_and_human_input_rearms_with_unpaused() {
         smol::block_on(async {
             let fixture = Fixture::new();
-            fixture.script(LATCH, &[ARMED, IDLE], &[], &pausing_body());
+            fixture.script(LATCH, &[ARMED, IDLE], &[], RECORD_BODY);
             let live = fixture.spawn(&[LATCH]).await;
             live.firing(LATCH, FiringStatus::Completed).await;
-            live.signal(settled());
-            live.firing(LATCH, FiringStatus::Completed).await;
+            live.signal(SessionSignal::Pause {
+                by: PauseSource::User,
+            });
 
             live.signal(settled());
             let paused = live.firing(LATCH, FiringStatus::Paused).await;
             live.barrier().await;
-            assert_eq!(paused.reason.as_deref(), Some(PAUSE_REASON));
+            assert_eq!(paused.reason.as_deref(), Some(PAUSED_BY_USER));
             assert_eq!(live.snapshot(LATCH).status, HookStatus::Paused);
             live.signal(SessionSignal::HumanInput);
             live.firing(LATCH, FiringStatus::Completed).await;
 
-            let recorded = seen(&[
-                spelled(ArmedReason::Manual),
-                spelled(TriggerKind::Idle),
-                spelled(ArmedReason::Unpaused),
-            ]);
+            let recorded = seen(&[spelled(ArmedReason::Manual), spelled(ArmedReason::Unpaused)]);
             assert_eq!(live.state_of(LATCH).await.value, recorded);
             assert!(
                 live.handle.state().session.controls.pause.is_none(),
@@ -6085,7 +6050,7 @@ if (event.trigger !== "armed") {{ await message("{MESSAGE}"); }}"#
             let journal = ActionRequest::Message(MessageRequest {
                 text: MESSAGE.into(),
                 attach: None,
-                delivery: DeliveryMode::Next,
+                delivery: DeliveryMode::Settled,
                 expires,
             })
             .to_journal();
@@ -6142,10 +6107,8 @@ if (event.trigger !== "armed") {{ await message("{MESSAGE}"); }}"#
 
     #[test_case("", FiringStatus::Completed, false; "completed")]
     #[test_case(SKIP_BODY, FiringStatus::Skipped, false; "skipped")]
-    #[test_case(RELEASE_BODY, FiringStatus::Released, true; "released")]
     #[test_case(&failing_body(), FiringStatus::Failed, true; "failed")]
     #[test_case(STOPPING_BODY, FiringStatus::Failed, true; "stopped")]
-    #[test_case(PAUSED_REPLY, FiringStatus::Cancelled, true; "paused_before_its_reply")]
     fn a_consumed_message_is_kept_or_handed_back_by_how_its_firing_ends(
         body: &str,
         status: FiringStatus,
@@ -6153,7 +6116,7 @@ if (event.trigger !== "armed") {{ await message("{MESSAGE}"); }}"#
     ) {
         smol::block_on(async {
             let fixture = Fixture::new();
-            fixture.script(TAKER, &[CONSUMING], &[MESSAGING], body);
+            fixture.script(TAKER, &[CONSUMING], &[], body);
             let live = fixture.spawn(&[TAKER]).await;
             let calls = live.attach(Answers::default());
             let message = from_lead(&FakePeer::default(), 1);
@@ -6400,7 +6363,7 @@ if (event.trigger !== "armed") {{ await message("{MESSAGE}"); }}"#
     }
 
     #[test_case("", FiringStatus::Completed; "while_its_completed_firing_keeps_it")]
-    #[test_case(RELEASE_BODY, FiringStatus::Released; "after_its_firing_released_it")]
+    #[test_case(&failing_body(), FiringStatus::Failed; "after_its_firing_failed")]
     fn a_message_taken_again_is_settled_or_handed_back(body: &str, ended: FiringStatus) {
         smol::block_on(async {
             let fixture = Fixture::new();
@@ -6417,7 +6380,7 @@ if (event.trigger !== "armed") {{ await message("{MESSAGE}"); }}"#
             let taker = second.offer(&message);
             second.barrier().await;
 
-            let again = if ended == FiringStatus::Released {
+            let again = if ended == FiringStatus::Failed {
                 MessagingCall::GiveBack(message.key.clone())
             } else {
                 settle_call(&message, TAKER)
@@ -6563,40 +6526,15 @@ if (event.trigger !== "armed") {{ await message("{MESSAGE}"); }}"#
         });
     }
 
-    #[test_case(BARE_REPLY, StopKind::NoConsumedMessage; "a_reply_without_a_consumed_message")]
-    #[test_case(RELEASE_BODY, StopKind::NoConsumedMessage; "a_release_without_a_consumed_message")]
-    fn a_reply_or_release_without_a_consumed_message_stops_before_the_session(
-        body: &str,
-        stop: StopKind,
-    ) {
-        smol::block_on(async {
-            let fixture = Fixture::new();
-            fixture.script(TAKER, &[OBSERVING], &[MESSAGING], body);
-            let live = fixture.spawn(&[TAKER]).await;
-            let calls = live.attach(Answers::default());
-
-            live.offer(&from_lead(&FakePeer::default(), 1));
-            let failed = live.firing(TAKER, FiringStatus::Failed).await;
-
-            assert_eq!(
-                failed.error.expect(NO_ERROR).kind,
-                ErrorKind::Stop(stop).as_str()
-            );
-            assert!(calls.is_empty(), "{NO_SEND}");
-            live.stop().await;
-        });
-    }
-
     #[test]
-    fn a_script_message_matches_by_its_label_and_has_no_reply_target() {
+    fn a_script_message_matches_by_its_label() {
         smol::block_on(async {
             let fixture = Fixture::new();
             let body = format!(
                 r#"state.{NO_SENDER_KEY} = event.sender === null;
-try {{ await reply("{ANSWER}"); }} catch (err) {{ state.{KIND_KEY} = (err as HookError).kind; }}
-{RELEASE_BODY}"#
+{SKIP_BODY}"#
             );
-            fixture.script(TAKER, &[FROM_SCRIPTS], &[MESSAGING], &body);
+            fixture.script(TAKER, &[FROM_SCRIPTS], &[], &body);
             let live = fixture.spawn(&[TAKER]).await;
             let calls = live.attach(Answers::default());
             let peer = FakePeer::default();
@@ -6613,7 +6551,7 @@ try {{ await reply("{ANSWER}"); }} catch (err) {{ state.{KIND_KEY} = (err as Hoo
                 live.offer(&script(OTHER_LABEL, 1)),
                 live.offer(&labelled),
             ];
-            live.firing(TAKER, FiringStatus::Released).await;
+            live.firing(TAKER, FiringStatus::Skipped).await;
 
             assert_eq!(
                 taken,
@@ -6622,15 +6560,12 @@ try {{ await reply("{ANSWER}"); }} catch (err) {{ state.{KIND_KEY} = (err as Hoo
             );
             assert_eq!(
                 live.state_of(TAKER).await.value,
-                json!({ NO_SENDER_KEY: true, KIND_KEY: FailureKind::NoReplyTarget.as_str() }),
+                json!({ NO_SENDER_KEY: true }),
                 "{SCRIPT_SENDER}"
             );
             assert_eq!(
                 calls.try_iter().collect::<Vec<_>>(),
-                [
-                    settle_call(&labelled, TAKER),
-                    MessagingCall::Release(delivery(&labelled))
-                ]
+                [settle_call(&labelled, TAKER)]
             );
             live.stop().await;
         });
@@ -6650,7 +6585,7 @@ try {{ await reply("{ANSWER}"); }} catch (err) {{ state.{KIND_KEY} = (err as Hoo
         use crate::AgentMode;
         use crate::hooks::testing::BootHold;
         use crate::peers::{
-            MessageChannel, PeerDescriptor, PeerHost, PeerSession, RequestIdentity, handle_address,
+            MessageChannel, PeerDescriptor, PeerHost, PeerSession, RequestIdentity,
         };
 
         const DIRECTORY_MODE: u32 = 0o700;
@@ -6659,11 +6594,9 @@ try {{ await reply("{ANSWER}"); }} catch (err) {{ state.{KIND_KEY} = (err as Hoo
         const ASKER: &str = "asker";
         const ANSWERER: &str = "answerer";
         const QUESTION_REQUEST: &str = "question-1";
-        const FIRE_ID: &str = "fire-1";
         const HISTORY_PAGE: usize = 8;
         const LISTED: &str = "the host must list the answering session";
         const ASKED: &str = "the answerer's history must hold the question";
-        const ANSWERED: &str = "the reply must reach the asking session as its hook's";
         const KEPT_FROM_MODEL: &str = "a consumed message must never reach the model";
         const CONSUMED_BY: &str = "the history must record the hook that consumed it";
         const BACK_TO_MODEL: &str = "a message released after a restart must reach the model";
@@ -6672,8 +6605,8 @@ try {{ await reply("{ANSWER}"); }} catch (err) {{ state.{KIND_KEY} = (err as Hoo
         struct Peers {
             asker: PeerSession,
             answerer: PeerSession,
-            host: PeerHost,
-            directory: TempDir,
+            _host: PeerHost,
+            _directory: TempDir,
         }
 
         impl Peers {
@@ -6700,8 +6633,8 @@ try {{ await reply("{ANSWER}"); }} catch (err) {{ state.{KIND_KEY} = (err as Hoo
                 Self {
                     asker: register(ASKER),
                     answerer: register(ANSWERER),
-                    host,
-                    directory,
+                    _host: host,
+                    _directory: directory,
                 }
             }
 
@@ -6752,69 +6685,10 @@ try {{ await reply("{ANSWER}"); }} catch (err) {{ state.{KIND_KEY} = (err as Hoo
         }
 
         #[test]
-        fn an_hook_firing_replayed_after_restart_sends_once() {
-            smol::block_on(async {
-                let peers = Peers::new();
-                let cwd = peers.directory.path().canonicalize().unwrap();
-                let receiver = peers.host.named(&cwd, ANSWERER).await;
-                let send = |session: &PeerSession| {
-                    Messaging::send(
-                        session,
-                        SendOrigin::Hook(TAKER.into()),
-                        handle_address(ANSWERER),
-                        QUESTION.into(),
-                        None,
-                        request_id(FIRE_ID, 0),
-                    )
-                };
-                let first = send(&peers.asker).await.unwrap();
-                let descriptor = peers.asker.descriptor();
-                peers.asker.close();
-                let restarted = peers.host.register(descriptor).unwrap();
-
-                let replayed = send(&restarted).await.unwrap();
-
-                assert_eq!(replayed, first);
-                assert_eq!(receiver.claim().unwrap().messages().len(), 1);
-            });
-        }
-
-        #[test]
-        fn a_consumed_message_is_answered_as_the_hook_and_kept_from_the_model() {
-            smol::block_on(async {
-                let fixture = Fixture::new();
-                let body = format!(r#"reply("{ANSWER}");"#);
-                fixture.script(TAKER, &[CONSUMING], &[MESSAGING], &body);
-                let peers = Peers::new();
-                let live = fixture.spawn(&[TAKER]).await;
-                peers.attach(&live);
-
-                peers.ask().await;
-                live.firing(TAKER, FiringStatus::Completed).await;
-
-                assert!(peers.answerer.claim().is_none(), "{KEPT_FROM_MODEL}");
-                assert_eq!(
-                    peers.recorded().await,
-                    (STATUS_CONSUMED.to_owned(), Some(TAKER.to_owned())),
-                    "{CONSUMED_BY}"
-                );
-                let claim = peers.asker.claim().expect(ANSWERED);
-                let answer = claim.messages()[0].peer_event.clone().expect(ANSWERED);
-                assert_eq!(
-                    (answer.automation.as_deref(), answer.reply_to.is_some()),
-                    (Some(TAKER), true),
-                    "{ANSWERED}"
-                );
-                live.stop().await;
-            });
-        }
-
-        #[test]
         fn a_message_received_while_the_runtime_boots_is_consumed_once_it_booted() {
             smol::block_on(async {
                 let fixture = Fixture::new();
-                let body = format!(r#"reply("{ANSWER}");"#);
-                fixture.script(TAKER, &[CONSUMING], &[MESSAGING], &body);
+                fixture.script(TAKER, &[CONSUMING], &[], "");
                 fixture.spawn(&[TAKER]).await.stop().await;
                 let peers = Peers::new();
                 let hold = BootHold::of(fixture.session.id);

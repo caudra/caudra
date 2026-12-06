@@ -3,6 +3,7 @@
 //! Every type serializes both ways, so an SDK can carry them unchanged. Times are unix
 //! milliseconds, as the runtime's clock reads them.
 
+use std::collections::BTreeMap;
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
@@ -12,7 +13,7 @@ use crate::args::ArgDecl;
 use crate::event::{InputKind, TurnOutcome};
 use crate::host::{ActionKind, DeliveryMode};
 use crate::limits::{ActingMarks, DeliveryBackoff, ROLLING_WINDOW_MS, TurnWindow, UnattendedTurns};
-use crate::meta::{HookLimits, MessagingCaps, TriggerKind};
+use crate::meta::{HookLimits, TriggerKind};
 use crate::spec::HookKind;
 
 /// Firings the mirror keeps across every hook of the session, newest first.
@@ -122,8 +123,6 @@ pub enum PauseSource {
     User,
     /// An SDK client's `interrupt` or `hook_pause`.
     Sdk,
-    /// `pause_hooks()` in a firing of `hook`.
-    Script { hook: String },
 }
 
 /// Holds every hook of the session until human input clears it.
@@ -142,6 +141,10 @@ pub struct SessionControls {
     /// Hook-started turns in the rolling hour.
     #[serde(default)]
     pub turn_window: TurnWindow,
+    /// Each hook's own turns in the rolling hour, for a hook whose `limits.max_turns_per_hour`
+    /// is set.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub hook_turns: BTreeMap<String, TurnWindow>,
     /// Hook-started turns since the last human input.
     #[serde(default)]
     pub unattended: UnattendedTurns,
@@ -252,7 +255,6 @@ pub struct HookSnapshot {
     pub limits: Option<HookLimits>,
     /// How much of the limits the rolling hour used, and the failure backoff.
     pub limiter: ActingMarks,
-    pub messaging: MessagingCaps,
     /// The host functions the handler calls.
     pub host_functions: Vec<String>,
 }
@@ -627,14 +629,14 @@ mod tests {
             limits: Some(HookLimits {
                 cooldown: Duration::from_secs(60),
                 max_per_hour: 6,
+                max_turns_per_hour: None,
             }),
             limiter: ActingMarks {
                 acting: vec![NOW - 1],
                 failure_streak: 1,
                 backoff_until: Some(NOW + HOUR),
             },
-            messaging: MessagingCaps { reply: true },
-            host_functions: vec!["message".into(), "reply".into()],
+            host_functions: vec!["message".into(), "notify".into()],
         }
     }
 
@@ -706,7 +708,7 @@ mod tests {
         let mut session = controls(vec![NOW - 1], 20);
         session.controls.pause = Some(PauseLatch {
             reason: REASON.into(),
-            source: PauseSource::Script { hook: OTHER.into() },
+            source: PauseSource::Sdk,
             at: NOW,
         });
         session.controls.delivery_backoff = DeliveryBackoff {
@@ -727,7 +729,7 @@ mod tests {
                 seq: 0,
                 kind: ActionKind::SetGoal,
                 summary: "ship it".into(),
-                delivery: DeliveryMode::Next,
+                delivery: DeliveryMode::Settled,
                 queued_at: NOW,
                 expires_at: Some(NOW + HOUR),
                 wait: Some(WaitReason::TurnRateFull { until: NOW + 5 }),

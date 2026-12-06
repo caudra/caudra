@@ -367,11 +367,11 @@ mod tests {
         );
     }
 
-    #[test_case(clear_gate(DeliveryMode::Next) => None; "settled_and_clear")]
-    #[test_case(DeliveryGate { prompt_queued: true, ..clear_gate(DeliveryMode::Next) } => Some(WaitReason::HumanPromptQueued); "human_prompt_first")]
-    #[test_case(DeliveryGate { modal_open: true, ..clear_gate(DeliveryMode::Next) } => Some(WaitReason::ModalOpen); "modal_open")]
-    #[test_case(DeliveryGate { settled: false, ..clear_gate(DeliveryMode::Next) } => Some(WaitReason::Busy); "busy")]
-    #[test_case(DeliveryGate { peers_first: true, ..clear_gate(DeliveryMode::Next) } => Some(WaitReason::PeersFirst); "peers_first")]
+    #[test_case(clear_gate(DeliveryMode::Settled) => None; "settled_and_clear")]
+    #[test_case(DeliveryGate { prompt_queued: true, ..clear_gate(DeliveryMode::Settled) } => Some(WaitReason::HumanPromptQueued); "human_prompt_first")]
+    #[test_case(DeliveryGate { modal_open: true, ..clear_gate(DeliveryMode::Settled) } => Some(WaitReason::ModalOpen); "modal_open")]
+    #[test_case(DeliveryGate { settled: false, ..clear_gate(DeliveryMode::Settled) } => Some(WaitReason::Busy); "busy")]
+    #[test_case(DeliveryGate { peers_first: true, ..clear_gate(DeliveryMode::Settled) } => Some(WaitReason::PeersFirst); "peers_first")]
     #[test_case(DeliveryGate { settled: false, prompt_queued: true, ..clear_gate(DeliveryMode::Guide) } => None; "running_turn_takes_guide")]
     #[test_case(DeliveryGate { modal_open: true, ..clear_gate(DeliveryMode::Guide) } => Some(WaitReason::ModalOpen); "idle_guide_starts_a_turn")]
     fn delivery_gates(gate: DeliveryGate) -> Option<WaitReason> {

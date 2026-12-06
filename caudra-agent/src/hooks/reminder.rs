@@ -112,9 +112,6 @@ pub(super) fn pause_cause(source: &PauseSource, reason: &str) -> String {
     let source = match source {
         PauseSource::User => "The user paused them".to_owned(),
         PauseSource::Sdk => "The SDK client paused them".to_owned(),
-        PauseSource::Script { hook } => {
-            format!("{} called pause_hooks()", quoted(hook))
-        }
     };
     format!("{source} with reason {}.", quoted(reason))
 }

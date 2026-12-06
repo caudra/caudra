@@ -166,7 +166,7 @@ CREATE INDEX hook_firings_pending ON hook_firings(session_id, queued_ms)
 CREATE TABLE hook_actions (
     fire_id       TEXT NOT NULL REFERENCES hook_firings(fire_id) ON DELETE CASCADE,
     seq           INTEGER NOT NULL CHECK(seq >= 0),
-    kind          TEXT NOT NULL CHECK(kind IN ('message', 'set_goal', 'notify', 'reply', 'pause', 'log', 'done')),
+    kind          TEXT NOT NULL CHECK(kind IN ('message', 'set_goal', 'notify', 'log', 'done')),
     source_line   INTEGER,
     source_column INTEGER,
     request_hash  TEXT NOT NULL,
@@ -175,7 +175,7 @@ CREATE TABLE hook_actions (
     result_cut    INTEGER NOT NULL DEFAULT 0 CHECK(result_cut IN (0, 1)),
     error         TEXT,
     target        TEXT,
-    delivery      TEXT CHECK(delivery IN ('next', 'guide')),
+    delivery      TEXT CHECK(delivery IN ('settled', 'guide')),
     expires_ms    INTEGER,
     turn_outcome  TEXT,
     turn_cost     REAL,
@@ -288,8 +288,6 @@ text_enum! {
         Message = "message",
         SetGoal = "set_goal",
         Notify = "notify",
-        Reply = "reply",
-        Pause = "pause",
         Done = "done",
         Log = "log",
     }
@@ -312,7 +310,7 @@ text_enum! {
 
 text_enum! {
     HookDelivery as "hook delivery" {
-        Next = "next",
+        Settled = "settled",
         Guide = "guide",
     }
 }
@@ -2337,7 +2335,7 @@ mod tests {
             request_hash: REQUEST_HASH.into(),
             request: REQUEST.into(),
             status,
-            delivery: Some(HookDelivery::Next),
+            delivery: Some(HookDelivery::Settled),
             expires_ms: None,
         }
     }

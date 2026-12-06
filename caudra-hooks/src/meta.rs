@@ -22,6 +22,8 @@ pub const MAX_TRIGGERS: usize = 8;
 pub const MAX_WAIT: Duration = Duration::from_hours(24);
 pub const DEFAULT_MAX_PER_HOUR: u32 = 12;
 pub const MAX_PER_HOUR: u32 = 600;
+/// The longest a hook stays armed when its header sets `expires`.
+pub const MAX_EXPIRES: Duration = Duration::from_hours(30 * 24);
 const MIN_PER_HOUR: u32 = 1;
 /// The most entries a header list holds.
 pub const MAX_ENTRIES: usize = 16;
@@ -72,7 +74,8 @@ const FIELD_ARGS: &str = "args";
 const FIELD_LIMITS: &str = "limits";
 const FIELD_COOLDOWN: &str = "cooldown";
 const FIELD_MAX_PER_HOUR: &str = "max_per_hour";
-const FIELD_MESSAGING: &str = "messaging";
+const FIELD_MAX_TURNS_PER_HOUR: &str = "max_turns_per_hour";
+const FIELD_EXPIRES: &str = "expires";
 const FIELD_TIMEZONE: &str = "timezone";
 const FIELD_AFTER: &str = "after";
 const FIELD_INPUTS: &str = "inputs";
@@ -102,6 +105,7 @@ pub const INVALID_LABEL: &str =
     "expected a script label of 1 to 256 bytes without control or invisible characters";
 pub const INVALID_GROUP: &str = "expected a consumer group name: 1 to 32 lowercase letters, digits and hyphens, starting with a letter or digit";
 pub const PER_HOUR_RANGE: &str = "must be from 1 to 600";
+pub const EXPIRES_RANGE: &str = "must be more than 0s and at most 30 days";
 pub const UNKNOWN_TIMEZONE: &str = "expected an IANA time zone such as \"Europe/Berlin\"";
 
 /// The validated `export const meta = {…}` header of a hook handler, read without running it,
@@ -113,7 +117,8 @@ pub struct HookMeta {
     pub triggers: Vec<Trigger>,
     pub args: Vec<ArgDecl>,
     pub limits: HookLimits,
-    pub messaging: MessagingCaps,
+    /// How long the hook stays armed; armed until disarmed when unset.
+    pub expires: Option<Duration>,
     /// IANA zone for `now()` and schedules; the system zone when unset.
     pub timezone: Option<String>,
 }
@@ -182,12 +187,8 @@ pub enum CatchUp {
 pub struct HookLimits {
     pub cooldown: Duration,
     pub max_per_hour: u32,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MessagingCaps {
-    /// Lets the handler answer the sender of a message it consumed.
-    pub reply: bool,
+    /// Turns this hook may start per rolling hour, within the session's `[hooks]` budget.
+    pub max_turns_per_hour: Option<u32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -277,6 +278,7 @@ impl Default for HookLimits {
         Self {
             cooldown: Duration::ZERO,
             max_per_hour: DEFAULT_MAX_PER_HOUR,
+            max_turns_per_hour: None,
         }
     }
 }
@@ -291,7 +293,7 @@ struct RawMeta {
     #[serde(default)]
     args: Map<String, Value>,
     limits: Option<Value>,
-    messaging: Option<Value>,
+    expires: Option<String>,
     timezone: Option<String>,
 }
 
@@ -352,13 +354,7 @@ struct RawSchedule {
 struct RawLimits {
     cooldown: Option<String>,
     max_per_hour: Option<i64>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawMessaging {
-    #[serde(default)]
-    reply: bool,
+    max_turns_per_hour: Option<i64>,
 }
 
 /// Reads and validates the header without running the script. An invalid value is reported
@@ -405,11 +401,10 @@ pub fn meta_from(header: Value) -> Result<HookMeta, MetaError> {
         .map(|limits| parse_limits(&path(FIELD_LIMITS), limits))
         .transpose()?
         .unwrap_or_default();
-    let messaging = raw
-        .messaging
-        .map(|messaging| parse_messaging(&path(FIELD_MESSAGING), messaging))
-        .transpose()?
-        .unwrap_or_default();
+    let expires = raw
+        .expires
+        .map(|expires| lifetime(&path(FIELD_EXPIRES), &expires))
+        .transpose()?;
     if raw
         .timezone
         .as_deref()
@@ -423,7 +418,7 @@ pub fn meta_from(header: Value) -> Result<HookMeta, MetaError> {
         triggers,
         args,
         limits,
-        messaging,
+        expires,
         timezone: raw.timezone,
     })
 }
@@ -508,25 +503,32 @@ fn parse_schedule(path: &str, raw: RawSchedule) -> Result<Schedule, MetaError> {
 
 fn parse_limits(path: &str, value: Value) -> Result<HookLimits, MetaError> {
     let raw: RawLimits = section(path, value)?;
-    let max_per_hour = match raw.max_per_hour {
-        None => DEFAULT_MAX_PER_HOUR,
-        Some(given) => u32::try_from(given)
+    let per_hour = |key: &str, given: i64| {
+        u32::try_from(given)
             .ok()
             .filter(|rate| (MIN_PER_HOUR..=MAX_PER_HOUR).contains(rate))
-            .ok_or_else(|| invalid(&field(path, FIELD_MAX_PER_HOUR), PER_HOUR_RANGE))?,
+            .ok_or_else(|| invalid(&field(path, key), PER_HOUR_RANGE))
     };
     Ok(HookLimits {
         cooldown: wait(&field(path, FIELD_COOLDOWN), raw.cooldown)?,
-        max_per_hour,
+        max_per_hour: raw.max_per_hour.map_or(Ok(DEFAULT_MAX_PER_HOUR), |given| {
+            per_hour(FIELD_MAX_PER_HOUR, given)
+        })?,
+        max_turns_per_hour: raw
+            .max_turns_per_hour
+            .map(|given| per_hour(FIELD_MAX_TURNS_PER_HOUR, given))
+            .transpose()?,
     })
 }
 
-fn parse_messaging(path: &str, value: Value) -> Result<MessagingCaps, MetaError> {
-    let raw: RawMessaging = section(path, value)?;
-    Ok(MessagingCaps { reply: raw.reply })
+fn lifetime(path: &str, value: &str) -> Result<Duration, MetaError> {
+    match duration(path, value)? {
+        expires if expires.is_zero() || expires > MAX_EXPIRES => Err(invalid(path, EXPIRES_RANGE)),
+        expires => Ok(expires),
+    }
 }
 
-fn within_size(source: &str) -> Result<(), MetaError> {
+pub(crate) fn within_size(source: &str) -> Result<(), MetaError> {
     if source.len() > MAX_SOURCE_BYTES {
         return Err(MetaError::SourceTooLarge {
             bytes: source.len(),
@@ -773,8 +775,8 @@ if event.state == "completed" {
         { kind: "work_finished", states: ["paused"] },
         { kind: "schedule", cron: "0 * * * *", catch_up: "skip" },
     ],
-    limits: { cooldown: "30m", max_per_hour: 600 },
-    messaging: { reply: true },
+    limits: { cooldown: "30m", max_per_hour: 600, max_turns_per_hour: 2 },
+    expires: "3d",
 };"##;
 
     /// The body calls a function nothing defines, so a header that parses was never run.
@@ -829,6 +831,7 @@ if event.state == "completed" {
         HookLimits {
             cooldown: Duration::ZERO,
             max_per_hour,
+            max_turns_per_hour: None,
         }
     }
 
@@ -839,7 +842,7 @@ if event.state == "completed" {
             triggers: Vec::new(),
             args: Vec::new(),
             limits: rate(PLAN_MAX_PER_HOUR),
-            messaging: MessagingCaps::default(),
+            expires: None,
             timezone: None,
         }
     }
@@ -1042,8 +1045,9 @@ if event.state == "completed" {
                 limits: HookLimits {
                     cooldown: Duration::from_mins(30),
                     max_per_hour: MAX_PER_HOUR,
+                    max_turns_per_hour: Some(2),
                 },
-                messaging: MessagingCaps { reply: true },
+                expires: Some(Duration::from_hours(3 * 24)),
                 ..header(PROBE, PROBE_DESCRIPTION)
             })
         );
@@ -1121,6 +1125,8 @@ if event.state == "completed" {
     #[test_case(&with("limits: { max_per_hour: 0 }"), "meta.limits.max_per_hour", PER_HOUR_RANGE; "a_zero_rate")]
     #[test_case(&with("limits: { max_per_hour: 601 }"), "meta.limits.max_per_hour", PER_HOUR_RANGE; "a_rate_past_the_cap")]
     #[test_case(&with("limits: { max_per_hour: -1 }"), "meta.limits.max_per_hour", PER_HOUR_RANGE; "a_negative_rate")]
+    #[test_case(&with("limits: { max_turns_per_hour: 0 }"), "meta.limits.max_turns_per_hour", PER_HOUR_RANGE; "a_zero_turn_budget")]
+    #[test_case(&with(r#"expires: "31d""#), "meta.expires", EXPIRES_RANGE; "an_expiry_past_30_days")]
     #[test_case(&with(r#"timezone: "Mars/Olympus_Mons""#), "meta.timezone", UNKNOWN_TIMEZONE; "an_unknown_zone")]
     fn header_fields_are_validated(source: &str, path: &str, reason: &str) {
         assert_eq!(rejection(source), at_path(path, reason));
@@ -1129,9 +1135,8 @@ if event.state == "completed" {
     #[test_case(&with("cron: true"), "meta: unknown field `cron`"; "an_unknown_key")]
     #[test_case(&script(&format!(r#"name: "probe", triggers: [{ARMED}]"#)), "meta: missing field `description`"; "no_description")]
     #[test_case(&with(r#"network: []"#), "meta: unknown field `network`"; "the_retired_network_key")]
-    #[test_case(&with(r#"messaging: { send: [] }"#), "meta.messaging: unknown field `send`"; "the_retired_send_key")]
+    #[test_case(&with(r#"messaging: { reply: true }"#), "meta: unknown field `messaging`"; "the_retired_messaging_key")]
     #[test_case(&with("limits: { burst: 3 }"), "meta.limits: unknown field `burst`"; "an_unknown_limit")]
-    #[test_case(&with(r#"messaging: { reply: "yes" }"#), "meta.messaging: invalid type: string \"yes\""; "a_reply_that_is_not_a_bool")]
     #[test_case(&with(r#"args: { goals: { type: "list", "default": [] } }"#), "meta.args.goals: unknown field `default`"; "the_arg_keyword_the_plan_renamed")]
     fn header_shapes_are_checked(source: &str, prefix: &str) {
         let rejection = rejection(source);

@@ -24,7 +24,6 @@ use caudra_hooks::limits::LimitRefusal;
 use caudra_storage::StateDir;
 use caudra_storage::id::SessionId;
 use caudra_storage::sessions::SessionDatabase;
-use event_listener::Event as Notify;
 use serde_json::{Map, Value};
 use tracing::warn;
 use workcell_js_runtime::{Journal, StartRecord, StopHandle};
@@ -41,12 +40,10 @@ pub const HOST_PANICKED: &str = "the hook host panicked";
 const UNKNOWN_PANIC: &str = "unknown panic";
 
 /// Why a running firing must stop. The first reason set wins. The firing reads it before each
-/// request, a script that computes stops at its next interrupt poll, and a request in flight off
-/// the actor awaits it.
+/// request, and a script that computes stops at its next interrupt poll.
 #[derive(Default)]
 pub(super) struct Stop {
     reason: OnceLock<Interruption>,
-    raised: Notify,
     script: OnceLock<StopHandle>,
 }
 
@@ -184,7 +181,7 @@ fn run_prompt(entry: &HookEntry, host: &FiringHost) -> FiringOutcome {
             ActionRequest::Message(MessageRequest {
                 text: entry.spec.action.text().to_owned(),
                 attach: None,
-                delivery: DeliveryMode::Next,
+                delivery: DeliveryMode::Settled,
                 expires: None,
             }),
         )),
@@ -225,7 +222,6 @@ fn unplaced(kind: ErrorKind, message: String) -> FiringError {
 impl Stop {
     pub(super) fn set(&self, reason: Interruption) {
         if self.reason.set(reason).is_ok() {
-            self.raised.notify(usize::MAX);
             if let Some(script) = self.script.get() {
                 script.stop();
             }
@@ -242,21 +238,6 @@ impl Stop {
 
     pub(super) fn get(&self) -> Option<Interruption> {
         self.reason.get().copied()
-    }
-
-    /// Completes with the reason once one is set. The second read closes the gap between the
-    /// first and the listener.
-    pub(super) async fn raised(&self) -> Interruption {
-        loop {
-            if let Some(reason) = self.get() {
-                return reason;
-            }
-            let listener = self.raised.listen();
-            if let Some(reason) = self.get() {
-                return reason;
-            }
-            listener.await;
-        }
     }
 }
 

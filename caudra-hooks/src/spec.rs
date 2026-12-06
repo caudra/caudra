@@ -1,13 +1,13 @@
-//! What a session registers as a hook: a fixed prompt with the header it fires on, or a
-//! TypeScript handler stored inline whose own `meta` header declares its events. Either is named
-//! by a digest over its exact data, so changing the text, the events or the limits makes another
-//! hook that needs its own approval.
+//! What a session registers as a hook: a fixed prompt or a TypeScript handler stored inline, with
+//! the header that declares its events and limits beside it. A handler may instead open with its
+//! own `export const meta` header. Either is named by a digest over its exact data, so changing
+//! the text, the events or the limits makes another hook that needs its own approval.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use workcell_js_runtime::{canonical_json, sha256_hex};
 
-use crate::meta::{HookMeta, MetaError, invalid, meta_from, parse_meta};
+use crate::meta::{HookMeta, MetaError, invalid, meta_from, parse_meta, parse_script, within_size};
 
 /// Part of every digest, so a hook approved for one ABI is not taken for another.
 pub const HOOK_ABI_VERSION: u32 = 1;
@@ -16,8 +16,6 @@ const REGISTRATION_PREAMBLE: &str = "caudra-hook-registration/v1\n";
 const SPEC_JSON: &str = "a hook spec is plain JSON data";
 const SPEC_PATH: &str = "hook";
 pub const PROMPT_NEEDS_META: &str = "a prompt hook needs meta: its name, description and triggers";
-pub const SOURCE_HAS_META: &str =
-    "a source hook declares its meta in the source's `export const meta` header";
 pub const BLANK_PROMPT: &str = "a prompt hook needs a prompt that is not blank";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -33,7 +31,8 @@ pub enum HookKind {
 pub enum HookAction {
     /// Fixed text the session receives as a message, with no isolate.
     Prompt(String),
-    /// A TypeScript handler whose `meta` header declares its events, args and limits.
+    /// A TypeScript handler: the body alone when the spec carries its header, or the body after
+    /// its own `export const meta` header.
     Source(String),
 }
 
@@ -41,7 +40,8 @@ pub enum HookAction {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HookSpec {
     pub action: HookAction,
-    /// A prompt hook's header, in the shape of a handler's `meta`; `None` for a source hook.
+    /// The header, in the shape of a handler's `meta`; `None` for a handler that opens with its
+    /// own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub meta: Option<Value>,
 }
@@ -102,17 +102,30 @@ impl HookSpec {
         ])
     }
 
-    /// The validated header: a source's own, or the one a prompt registers beside its text.
+    /// The validated header: the one registered beside the text, or a handler's own.
     pub fn parse(&self) -> Result<HookMeta, MetaError> {
         match (&self.action, &self.meta) {
-            (HookAction::Source(source), None) => parse_meta(source),
-            (HookAction::Source(_), Some(_)) => Err(invalid(SPEC_PATH, SOURCE_HAS_META)),
             (HookAction::Prompt(text), _) if text.trim().is_empty() => {
                 Err(invalid(SPEC_PATH, BLANK_PROMPT))
             }
-            (HookAction::Prompt(_), Some(meta)) => meta_from(meta.clone()),
+            (HookAction::Source(source), None) => parse_meta(source),
+            (_, Some(meta)) => meta_from(meta.clone()),
             (HookAction::Prompt(_), None) => Err(invalid(SPEC_PATH, PROMPT_NEEDS_META)),
         }
+    }
+
+    /// A source hook's header and the body that runs, with every line where the author wrote
+    /// it; `None` for a prompt hook.
+    pub fn handler(&self) -> Option<Result<(HookMeta, String), MetaError>> {
+        let HookAction::Source(source) = &self.action else {
+            return None;
+        };
+        Some(match &self.meta {
+            Some(meta) => within_size(source)
+                .and_then(|()| meta_from(meta.clone()))
+                .map(|meta| (meta, source.clone())),
+            None => parse_script(source),
+        })
     }
 }
 
@@ -188,12 +201,11 @@ mod tests {
     }
 
     #[test]
-    fn a_source_hook_keeps_its_header_in_the_source() {
+    fn a_source_hook_registers_its_header_beside_the_body() {
         let mut spec = HookSpec::source(TEXT);
-        spec.meta = Some(json!({}));
-        assert_eq!(
-            spec.parse().unwrap_err(),
-            invalid(SPEC_PATH, SOURCE_HAS_META)
-        );
+        spec.meta = prompt(TEXT).meta;
+        let (meta, body) = spec.handler().unwrap().unwrap();
+        assert_eq!(meta.name, NAME);
+        assert_eq!(body, TEXT);
     }
 }

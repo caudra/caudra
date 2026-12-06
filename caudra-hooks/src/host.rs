@@ -76,8 +76,6 @@ pub enum ActionKind {
     Message,
     SetGoal,
     Notify,
-    Reply,
-    Pause,
     Done,
     Log,
 }
@@ -89,24 +87,9 @@ pub enum ActionKind {
 pub enum ActionRequest {
     Message(MessageRequest),
     SetGoal(GoalRequest),
-    Notify {
-        text: String,
-    },
-    /// Answers the sender of the consumed message the firing handles.
-    Reply {
-        text: String,
-    },
-    /// Sets the session's pause latch. Other firings stop, but the calling firing runs on to its
-    /// end, so it can still notify about the pause.
-    Pause {
-        reason: String,
-    },
-    Done {
-        reason: String,
-    },
-    Log {
-        text: String,
-    },
+    Notify { text: String },
+    Done { reason: String },
+    Log { text: String },
 }
 
 /// Queues text for this session's model.
@@ -131,12 +114,12 @@ pub struct MessageRequest {
 pub enum DeliveryMode {
     /// Starts a turn once the session settles.
     #[default]
-    Next,
+    Settled,
     /// Joins a running turn before its next model request, or starts one when idle.
     Guide,
 }
 
-/// Sets the session goal and queues its kickoff turn like a `next` message.
+/// Sets the session goal and queues its kickoff turn like a `settled` message.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct GoalRequest {
     /// Trusted: it becomes this session's goal.
@@ -159,30 +142,12 @@ pub struct GoalRequest {
 pub enum ActionReply {
     Done,
     GoalSet(GoalSet),
-    Sent(SendReceipt),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GoalSet {
     /// The condition as the goal stored it.
     pub condition: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SendReceipt {
-    pub status: SendStatus,
-    pub message_id: String,
-    pub reason: Option<String>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SendStatus {
-    Queued,
-    Held,
-    /// The delivery may have been accepted before the connection failed: sending again could
-    /// deliver it twice.
-    Unknown,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -229,8 +194,6 @@ pub enum FailureKind {
     RateLimited,
     Unavailable,
     ReadOnly,
-    /// `reply()` to a message a script sent.
-    NoReplyTarget,
     /// `set_goal` without `replace: true` while another goal is active.
     GoalActive,
     /// `set_goal` while the active goal is the one autopilot set, even with `replace: true`.
@@ -260,17 +223,15 @@ impl ActionKind {
             Self::Message => "message",
             Self::SetGoal => "set_goal",
             Self::Notify => "notify",
-            Self::Reply => "reply",
-            Self::Pause => "pause",
             Self::Done => "done",
             Self::Log => "log",
         }
     }
 
     /// The first such action asks [`HookHost::admit`]. A log line costs nothing, and
-    /// pausing or finishing must work while a limit holds.
+    /// finishing must work while a limit holds.
     pub const fn charges(self) -> bool {
-        !matches!(self, Self::Log | Self::Pause | Self::Done)
+        !matches!(self, Self::Log | Self::Done)
     }
 
     /// Queues an outbox item for this session's model.
@@ -291,8 +252,6 @@ impl ActionRequest {
             Self::Message(_) => ActionKind::Message,
             Self::SetGoal(_) => ActionKind::SetGoal,
             Self::Notify { .. } => ActionKind::Notify,
-            Self::Reply { .. } => ActionKind::Reply,
-            Self::Pause { .. } => ActionKind::Pause,
             Self::Done { .. } => ActionKind::Done,
             Self::Log { .. } => ActionKind::Log,
         }
@@ -306,7 +265,6 @@ impl FailureKind {
             Self::RateLimited => "rate_limited",
             Self::Unavailable => "unavailable",
             Self::ReadOnly => "read_only",
-            Self::NoReplyTarget => "no_reply_target",
             Self::GoalActive => "goal_active",
             Self::GoalOwnedByAutopilot => "goal_owned_by_autopilot",
             Self::InvalidArgument => "invalid_argument",
@@ -361,9 +319,9 @@ mod tests {
         "guided_message"
     )]
     #[test_case(
-        ActionRequest::Pause { reason: NUDGE.into() },
-        json!({ "kind": "pause", "reason": NUDGE });
-        "pause"
+        ActionRequest::Done { reason: NUDGE.into() },
+        json!({ "kind": "done", "reason": NUDGE });
+        "done"
     )]
     fn requests_journal_as_tagged_json(request: ActionRequest, expected: Value) {
         assert_eq!(request.to_journal(), expected, "{JOURNAL_SHAPE}");
@@ -376,15 +334,13 @@ mod tests {
 
     #[test_case(ActionKind::Message => (true, true); "message")]
     #[test_case(ActionKind::SetGoal => (true, true); "set_goal")]
-    #[test_case(ActionKind::Reply => (true, false); "reply")]
-    #[test_case(ActionKind::Pause => (false, false); "pause")]
+    #[test_case(ActionKind::Notify => (true, false); "notify")]
     #[test_case(ActionKind::Done => (false, false); "done")]
     #[test_case(ActionKind::Log => (false, false); "log")]
     fn action_kinds_charge_and_deliver(kind: ActionKind) -> (bool, bool) {
         (kind.charges(), kind.delivers())
     }
 
-    #[test_case(FailureKind::NoReplyTarget; "no_reply_target")]
     #[test_case(FailureKind::GoalActive; "goal_active")]
     #[test_case(FailureKind::GoalOwnedByAutopilot; "goal_owned_by_autopilot")]
     fn failure_kinds_serialize_as_their_script_names(kind: FailureKind) {
@@ -395,7 +351,6 @@ mod tests {
     #[test_case(FailureKind::RateLimited; "rate_limited")]
     #[test_case(FailureKind::Unavailable; "unavailable")]
     #[test_case(FailureKind::ReadOnly; "read_only")]
-    #[test_case(FailureKind::NoReplyTarget; "no_reply_target")]
     #[test_case(FailureKind::GoalActive; "goal_active")]
     #[test_case(FailureKind::GoalOwnedByAutopilot; "goal_owned_by_autopilot")]
     #[test_case(FailureKind::InvalidArgument; "invalid_argument")]

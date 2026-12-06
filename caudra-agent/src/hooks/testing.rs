@@ -28,8 +28,8 @@ use super::manager::{HookRuntime, RuntimeDeps};
 use super::messaging::{Messaging, MessagingFuture, ReleaseError};
 use crate::StoredSession;
 use crate::peers::{
-    HistoryVersion, MessageKey, ObservedMessage, ObservedSender, PeerSession, STATUS_QUEUED,
-    SendFailure, SendFailureKind, SendOrigin, SendReceipt, StoredDelivery, WorkCursor, WorkItem,
+    HistoryVersion, MessageKey, ObservedMessage, ObservedSender, PeerSession, StoredDelivery,
+    WorkCursor, WorkItem,
 };
 use crate::test_gate::{Gates, Held};
 
@@ -78,34 +78,17 @@ pub(super) async fn held_boot(session_id: SessionId) {
 /// What the runtime asked of its session's peers, in the order it asked.
 #[derive(Debug, Clone, PartialEq)]
 pub enum MessagingCall {
-    Send {
-        origin: SendOrigin,
-        target: String,
-        text: String,
-        reply_to: Option<MessageKey>,
-        request_id: String,
-    },
-    Settle {
-        key: MessageKey,
-        hook: String,
-    },
+    Settle { key: MessageKey, hook: String },
     GiveBack(MessageKey),
     Release(String),
     HistoryVersion,
     WorkCursor,
-    PublishedWorkSince {
-        after: WorkCursor,
-        limit: usize,
-    },
+    PublishedWorkSince { after: WorkCursor, limit: usize },
 }
 
-/// How a [`FakeMessaging`] answers. A receipt's message id is the request id it answers.
+/// How a [`FakeMessaging`] answers.
 #[derive(Debug, Clone)]
 pub struct Answers {
-    /// The status of every send's receipt.
-    pub status: &'static str,
-    /// Fails every send instead.
-    pub failure: Option<(SendFailureKind, &'static str)>,
     pub settles: bool,
     /// Refuses the releases it gets once it closes, as a session that closes with releases in
     /// flight does.
@@ -117,8 +100,6 @@ pub struct Answers {
 impl Default for Answers {
     fn default() -> Self {
         Self {
-            status: STATUS_QUEUED,
-            failure: None,
             settles: true,
             refuses: false,
             gate: None,
@@ -169,40 +150,9 @@ impl FakeMessaging {
             .clone()
             .ok_or_else(|| NO_PUBLISHER.to_owned())
     }
-
-    fn answer<T: Send + 'static>(&self, receipt: T) -> MessagingFuture<Result<T, SendFailure>> {
-        let answer = match &self.answers.failure {
-            Some((kind, reason)) => Err(SendFailure::new(kind.clone(), *reason)),
-            None => Ok(receipt),
-        };
-        Box::pin(async move { answer })
-    }
 }
 
 impl Messaging for FakeMessaging {
-    fn send(
-        &self,
-        origin: SendOrigin,
-        target: String,
-        text: String,
-        reply_to: Option<MessageKey>,
-        request_id: String,
-    ) -> MessagingFuture<Result<SendReceipt, SendFailure>> {
-        let receipt = SendReceipt {
-            status: self.answers.status.to_owned(),
-            message_id: request_id.clone(),
-            reason: None,
-        };
-        let _ = self.calls.send(MessagingCall::Send {
-            origin,
-            target,
-            text,
-            reply_to,
-            request_id,
-        });
-        self.answer(receipt)
-    }
-
     fn settle(&self, key: &MessageKey, hook: &str) -> bool {
         let _ = self.calls.send(MessagingCall::Settle {
             key: key.clone(),

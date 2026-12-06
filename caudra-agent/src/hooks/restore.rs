@@ -201,7 +201,7 @@ mod tests {
         let request = ActionRequest::Message(MessageRequest {
             text: TEXT.into(),
             attach: None,
-            delivery: DeliveryMode::Next,
+            delivery: DeliveryMode::Settled,
             expires: None,
         })
         .to_journal();
@@ -212,7 +212,7 @@ mod tests {
                 seq: 0,
                 kind: ActionKind::Message,
                 summary: TEXT.into(),
-                delivery: DeliveryMode::Next,
+                delivery: DeliveryMode::Settled,
                 queued_at: AT,
                 expires_at: None,
                 wait: None,

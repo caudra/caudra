@@ -2,14 +2,13 @@
 //! refused when this frontend cannot observe one of its triggers or a feature it needs is off.
 
 use caudra_config::{Feature, FeatureFlags};
-use caudra_hooks::meta::{HookMeta, META_VARIABLE, MessagingCaps, Trigger, TriggerKind};
+use caudra_hooks::meta::{HookMeta, META_VARIABLE, Trigger, TriggerKind};
 use caudra_hooks::request::HookError;
 use caudra_hooks::spec::{HookAction, HookKind, HookSpec};
 
 pub const UNAVAILABLE_IN_SDK: &str = "is unavailable in SDK sessions";
 pub const NAME_MISMATCH: &str = "the hook is armed under another name than its meta.name";
 const NEEDS_FEATURE: &str = "needs";
-const MESSAGING_FIELD: &str = "messaging";
 /// The triggers an SDK session cannot serve: it shows no prompt for `needs_input` to wait on,
 /// and its hooks take no peer messages or group work.
 const SDK_REFUSED_TRIGGERS: [(TriggerKind, &str); 4] = [
@@ -76,15 +75,14 @@ impl HookEntry {
 }
 
 pub fn needed_features(meta: &HookMeta) -> Vec<Feature> {
-    let messaging = meta.messaging != MessagingCaps::default()
-        || meta.triggers.iter().any(|trigger| {
-            matches!(
-                trigger,
-                Trigger::MessageReceived(_)
-                    | Trigger::WorkFinished { .. }
-                    | Trigger::CommissionFinished { .. }
-            )
-        });
+    let messaging = meta.triggers.iter().any(|trigger| {
+        matches!(
+            trigger,
+            Trigger::MessageReceived(_)
+                | Trigger::WorkFinished { .. }
+                | Trigger::CommissionFinished { .. }
+        )
+    });
     messaging
         .then_some(Feature::AgentMessaging)
         .into_iter()
@@ -113,11 +111,6 @@ fn check_frontend(meta: &HookMeta, frontend: Frontend) -> Result<(), String> {
                 "{META_VARIABLE}.triggers[{index}]: {kind} {UNAVAILABLE_IN_SDK}"
             ));
         }
-    }
-    if meta.messaging != MessagingCaps::default() {
-        return Err(format!(
-            "{META_VARIABLE}.{MESSAGING_FIELD} {UNAVAILABLE_IN_SDK}"
-        ));
     }
     Ok(())
 }

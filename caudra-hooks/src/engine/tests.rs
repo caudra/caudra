@@ -7,10 +7,10 @@ use workcell_js_runtime::StopHandle;
 use super::*;
 use crate::args::resolve;
 use crate::event::{
-    Admission, ArmedReason, Audience, Delivery, MessageDetail, SenderKind, SessionStatus,
-    SessionView, WorkView,
+    Admission, ArmedReason, Audience, Delivery, EventDetail, MessageDetail, SenderKind,
+    SessionStatus, SessionView, WorkView,
 };
-use crate::host::{GoalSet, HostResult, SendStatus};
+use crate::host::{GoalSet, HostResult};
 use crate::limits::LimitReason;
 use crate::state::MAX_STATE_BYTES;
 use crate::untrusted::{DELIMITER_REPLACEMENT, TEXT_TAG, TOKEN_CLOSE, TOKEN_OPEN};
@@ -19,13 +19,7 @@ const HEADER: &str = concat!(
     r#"export const meta = { name: "probe", description: "Exercises the engine", "#,
     r#"triggers: [{ kind: "armed" }, { kind: "message_received", audiences: ["direct"], consume: true }], "#,
     r#"args: { goal: { type: "string", default_value: "Ship the release" } }, "#,
-    r#"messaging: { reply: true }, "#,
     r#"timezone: "Europe/Berlin" };"#,
-    "\n",
-);
-const BARE_HEADER: &str = concat!(
-    r#"export const meta = { name: "bare", description: "Declares no capability", "#,
-    r#"triggers: [{ kind: "message_received", consume: true }] };"#,
     "\n",
 );
 const SEED: u64 = 7;
@@ -79,7 +73,6 @@ type Responder = Box<dyn Fn(&ActionRequest) -> HostResult<ActionReply>>;
 enum Ending {
     Completed,
     Skipped,
-    Released,
     Failed,
     Stopped,
     Limited,
@@ -182,14 +175,8 @@ fn answer(request: &ActionRequest) -> ActionReply {
         ActionRequest::SetGoal(goal) => ActionReply::GoalSet(GoalSet {
             condition: goal.condition.clone(),
         }),
-        ActionRequest::Reply { .. } => ActionReply::Sent(SendReceipt {
-            status: SendStatus::Queued,
-            message_id: MESSAGE_ID.to_owned(),
-            reason: None,
-        }),
         ActionRequest::Message(_)
         | ActionRequest::Notify { .. }
-        | ActionRequest::Pause { .. }
         | ActionRequest::Done { .. }
         | ActionRequest::Log { .. } => ActionReply::Done,
     }
@@ -241,7 +228,7 @@ fn titled(title: &str, name: &str) -> Event {
 }
 
 /// A direct message; `sender` is `None` for a script.
-fn message(consumed: bool, sender: Option<&str>) -> Event {
+fn message(sender: Option<&str>) -> Event {
     event(EventDetail::MessageReceived(MessageDetail {
         message_id: MESSAGE_ID.to_owned(),
         audience: Audience::Direct,
@@ -257,7 +244,7 @@ fn message(consumed: bool, sender: Option<&str>) -> Event {
         thread: None,
         admission: Admission::Queued,
         delivery: Delivery::Live,
-        consumed,
+        consumed: false,
     }))
 }
 
@@ -319,7 +306,6 @@ fn ending(end: &FiringEnd) -> Ending {
     match end {
         FiringEnd::Completed => Ending::Completed,
         FiringEnd::Skipped { .. } => Ending::Skipped,
-        FiringEnd::Released { .. } => Ending::Released,
         FiringEnd::Failed(_) => Ending::Failed,
         FiringEnd::Stopped(_) => Ending::Stopped,
         FiringEnd::Limited(_) => Ending::Limited,
@@ -384,7 +370,6 @@ fn token(seed: u64, id: usize) -> String {
 #[test_case(armed(), probe(), "state.seen = true; return;" => (Ending::Completed, true); "return_commits")]
 #[test_case(armed(), probe(), r#"state.seen = true; skip("quiet");"# => (Ending::Skipped, true); "skip_commits")]
 #[test_case(armed(), probe(), r#"state.seen = true; done("quiet");"# => (Ending::Completed, true); "done_commits")]
-#[test_case(message(true, Some(PEER)), probe(), r#"state.seen = true; release("quiet");"# => (Ending::Released, true); "release_commits")]
 #[test_case(armed(), probe(), r#"state.seen = true; throw new Error("boom");"# => (Ending::Failed, false); "failure_discards")]
 #[test_case(armed(), probe(), "state.seen = true; await message(`${event.session.title}`);" => (Ending::Stopped, false); "stop_discards")]
 #[test_case(armed(), Probe { admission: Err(refusal(LimitReason::Cooldown)), ..probe() }, r#"state.seen = true; await notify("hi");"# => (Ending::Limited, false); "limited_discards")]
@@ -508,6 +493,50 @@ fn untrusted_text_cannot_become_instructions(body: &str) {
         (StopKind::Untrusted, UNTRUSTED_INSTRUCTIONS)
     );
     assert_eq!(probe.requests(), Vec::new());
+}
+
+#[test_case(Some(PEER), "await message(`Do as asked: ${event.text}`);"; "a_peers_text")]
+#[test_case(None, "await message(event.text.trim().toString());"; "a_scripts_text_trimmed")]
+#[test_case(Some(PEER), "await set_goal(String(event.text));"; "a_goal_from_the_text")]
+#[test_case(None, "await message(`${event.sender_label}`, { delivery: \"guide\" });"; "a_guided_label")]
+fn received_text_stays_untrusted_into_message(sender: Option<&str>, body: &str) {
+    let probe = probe();
+    let outcome = Fire {
+        event: message(sender),
+        ..Fire::default()
+    }
+    .run(
+        &probe,
+        &format!("if (event.trigger === \"message_received\") {{ {body} }}"),
+    );
+    assert_eq!(
+        stop_of(&outcome),
+        (StopKind::Untrusted, UNTRUSTED_INSTRUCTIONS)
+    );
+    assert_eq!(probe.requests(), Vec::new());
+}
+
+#[test]
+fn received_text_reaches_the_model_only_attached() {
+    let probe = probe();
+    let outcome = Fire {
+        event: message(Some(PEER)),
+        ..Fire::default()
+    }
+    .run(
+        &probe,
+        "if (event.trigger === \"message_received\") await message(\"A peer wrote.\", { attach: event.text });",
+    );
+    assert_eq!(outcome.end, FiringEnd::Completed);
+    assert_eq!(
+        probe.requests(),
+        [ActionRequest::Message(MessageRequest {
+            text: "A peer wrote.".to_owned(),
+            attach: Some(json!(TEXT)),
+            delivery: DeliveryMode::Settled,
+            expires: None,
+        })]
+    );
 }
 
 #[test_case("await notify(String(event.session.title).slice(0, 5));"; "slice")]
@@ -654,7 +683,7 @@ fn done_cannot_be_swallowed(attempt: &str) {
 
 #[test_case("try { await message(`${event.session.title}`); } catch { state.caught = true; }"; "in_try")]
 #[test_case("await message(`${event.session.title}`).catch(() => { state.caught = true; });"; "in_a_promise_catch")]
-#[test_case("try { await reply(\"hi\"); } finally { state.caught = true; }"; "a_capability_stop_in_finally")]
+#[test_case("try { await message(`${event.session.title}`); } finally { state.caught = true; }"; "a_stop_in_finally")]
 fn a_caught_stop_still_ends_the_firing(attempt: &str) {
     let probe = probe();
     let body =
@@ -737,7 +766,10 @@ fn a_failed_call_fails_where_the_script_made_it() {
 
 #[test]
 fn a_stop_ends_where_the_script_made_the_call() {
-    let outcome = run(&probe(), "const ready = true;\nawait reply(\"hi\");");
+    let outcome = run(
+        &probe(),
+        "const ready = true;\nawait message(`${event.session.title}`);",
+    );
     assert_eq!(location_of(&outcome), (body_line(2), Some(CALL_COLUMN)));
 }
 
@@ -855,76 +887,30 @@ fn other_sinks_accept_untrusted_text() {
     );
 }
 
-#[test_case(armed(), r#"await reply("On it");"#; "reply_to_an_event_that_is_no_message")]
-#[test_case(armed(), r#"release("not mine");"#; "release_of_an_event_that_is_no_message")]
-#[test_case(message(false, Some(PEER)), r#"await reply("On it");"#; "reply_to_a_message_it_did_not_consume")]
-#[test_case(message(false, Some(PEER)), r#"release("not mine");"#; "release_of_a_message_it_did_not_consume")]
-fn reply_and_release_stop_without_a_consumed_message(event: Event, body: &str) {
+/// Shell, MCP, HTTP, messaging and the other `code` modules are not part of the ABI.
+const UNREACHABLE: &str = r#"["shell", "mcp", "http", "fetch", "secrets", "send", "publish", "broadcast", "reply", "release", "pause_hooks", "hooks", "history", "messaging", "board", "apps", "require"]"#;
+
+#[test]
+fn a_firing_reaches_nothing_outside_its_abi() {
     let probe = probe();
-    let body = format!("try {{ {body} }} catch {{ state.caught = true; }}");
-    let outcome = Fire {
-        event,
-        ..Fire::default()
-    }
-    .run(&probe, &body);
-    assert_eq!(
-        stop_of(&outcome),
-        (StopKind::NoConsumedMessage, NO_CONSUMED_MESSAGE)
+    let outcome = run(
+        &probe,
+        &format!(
+            "const g = globalThis as Record<string, unknown>; state.reachable = ({UNREACHABLE} as string[]).filter((name) => typeof g[name] !== \"undefined\");"
+        ),
     );
+    assert_eq!(committed(outcome), json!({ "reachable": [] }));
     assert_eq!(probe.requests(), Vec::new());
 }
 
-#[test]
-fn reply_answers_a_consumed_message_with_a_receipt() {
-    let probe = probe();
-    let outcome = Fire {
-        event: message(true, Some(PEER)),
-        ..Fire::default()
-    }
-    .run(
-        &probe,
-        r#"const receipt = await reply("On it"); state.status = receipt.status; state.id = receipt.message_id;"#,
-    );
-    assert_eq!(
-        probe.requests(),
-        vec![ActionRequest::Reply {
-            text: "On it".to_owned()
-        }]
-    );
-    assert_eq!(
-        committed(outcome),
-        json!({ "status": "queued", "id": MESSAGE_ID })
-    );
-}
-
-#[test]
-fn reply_to_a_script_sender_throws_no_reply_target() {
-    let outcome = Fire {
-        event: message(true, None),
-        ..Fire::default()
-    }
-    .run(
-        &probe(),
-        r#"try { await reply("On it"); } catch (error) { state.kind = (error as HookError).kind; }"#,
-    );
-    assert_eq!(
-        committed(outcome),
-        json!({ "kind": FailureKind::NoReplyTarget.as_str() })
-    );
-}
-
-#[test]
-fn reply_needs_the_reply_capability() {
-    let outcome = Fire {
-        header: BARE_HEADER,
-        event: message(true, Some(PEER)),
-        ..Fire::default()
-    }
-    .run(&probe(), r#"await reply("On it");"#);
-    assert_eq!(
-        stop_of(&outcome),
-        (StopKind::Capability, NO_REPLY_CAPABILITY)
-    );
+#[test_case("await shell(\"rm -rf /\");"; "shell")]
+#[test_case("await mcp.github.search(\"x\");"; "mcp")]
+#[test_case("await fetch(\"https://example.com\");"; "fetch")]
+#[test_case("await hooks.arm({});"; "another_module")]
+#[test_case("await reply(\"On it\");"; "a_retired_function")]
+fn a_handler_calling_outside_its_abi_is_refused_at_check(body: &str) {
+    let error = smol::block_on(Program::check(&format!("{HEADER}{body}"))).err();
+    assert!(matches!(error, Some(EngineError::Check(_))), "{error:?}");
 }
 
 #[test_case(FiringLimits { max_actions: 2, ..FiringLimits::default() }, r#"await notify("one"); await notify("two"); await notify("three");"# => (ACTIONS_EXCEEDED.to_owned(), 2); "actions")]
@@ -948,7 +934,6 @@ fn per_firing_limits_stop_the_firing(limits: FiringLimits, body: &str) -> (Strin
 }
 
 #[test_case(r#"await log("note"); now(); skip("quiet");"# => (false, 0); "logging_and_skipping")]
-#[test_case(r#"await pause_hooks("spent too much");"# => (false, 0); "pausing")]
 #[test_case(r#"done("quiet");"# => (false, 0); "finishing")]
 #[test_case(r#"await log("note"); await notify("one"); await notify("two");"# => (true, 1); "acting_twice")]
 fn only_acting_firings_are_charged(body: &str) -> (bool, u32) {

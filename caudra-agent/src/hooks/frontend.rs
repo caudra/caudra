@@ -394,7 +394,7 @@ pub fn delivery_due(handle: &HookHandle) -> bool {
 pub async fn claim_next(handle: &HookHandle) -> Result<Option<OutboxClaim>, HookError> {
     handle
         .claim(DeliveryGate {
-            mode: DeliveryMode::Next,
+            mode: DeliveryMode::Settled,
             settled: true,
             prompt_queued: false,
             modal_open: false,
@@ -551,7 +551,7 @@ mod tests {
             seq: 0,
             kind: ActionKind::Message,
             summary: String::new(),
-            delivery: DeliveryMode::Next,
+            delivery: DeliveryMode::Settled,
             queued_at: NOW,
             expires_at: None,
             wait,
