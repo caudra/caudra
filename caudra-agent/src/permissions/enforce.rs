@@ -26,8 +26,9 @@ use crate::autopilot::{
     DelegateAction, DelegateOutcome, DelegateOutput, WireError, mode_label,
 };
 use crate::decisions::{DecisionFeature, NoteAnchor, NoteSink};
+use crate::hooks::authorization::is_arming;
 use crate::tools::native::plan::{self, PlanAccess, PlanTarget};
-use crate::tools::{HOOK_TOOL_NAME, PermissionIntent, PermissionScopes, ToolContext};
+use crate::tools::{PermissionIntent, PermissionScopes, ToolContext};
 use crate::types::Answerer;
 use crate::{AgentEvent, EventSender};
 use caudra_config::{DefaultEffect, FILE_WRITE_TOOLS, ToolKey};
@@ -908,7 +909,7 @@ impl PermissionManager {
         let deny = |source, guidance| deny_by(source, guidance, Answerer::User);
         let allowed = |observed: ObservedPatterns<'_>, source: &'static str| {
             observed.keep();
-            if *tool == ToolKey::native(HOOK_TOOL_NAME) {
+            if is_arming(tool, &scopes.scopes) {
                 self.record_arm_settlement(request_id, source);
             }
             caudra_otel::emit::tool_decision(
@@ -1833,7 +1834,7 @@ pub(super) mod tests {
 
     use std::collections::BTreeMap;
 
-    use crate::tools::HOOK_TOOL_NAME;
+    use crate::hooks::authorization::{arm_identity, arm_intent, arm_tool};
     use crate::tools::native;
     use crate::tools::native::plan::{self, PlanAccess, PlanTool};
     use crate::tools::registry::Tool;
@@ -4493,32 +4494,22 @@ pub(super) mod tests {
         let (event_tx, events) = flume::unbounded();
         let event_tx = EventSender::new(event_tx, 0);
         let answers = crate::AnswerBroker::default();
-        smol::block_on(manager.enforce_with_identity(
-            &ToolKey::native(HOOK_TOOL_NAME),
-            &PermissionScopes::single("hook:reviewed-script".to_owned()),
+        smol::block_on(manager.enforce_with_intent(
+            &arm_tool(),
+            &arm_intent("hook:reviewed-script".to_owned()),
             &json!({"action": "arm", "source": HOOK_SOURCE, "args": {"text": "x".repeat(MAX_ITEM_INPUT_BYTES)}}),
             &event_tx,
             Some(&answers),
             CONTROLLED_REQUEST,
             &CancelToken::none(),
             None,
-            Some((
-                PermissionSubject::Native {
-                    owner: crate::tools::native::OWNER.into(),
-                    contract: HOOK_TOOL_NAME.into(),
-                },
-                PermissionExecutorKind::Native,
-            )),
-            true,
-            None,
+            Some(arm_identity()),
+            false,
         ))
         .unwrap();
         let [prompt] = provider.prompts().try_into().unwrap();
         assert!(
-            prompt.contains(&format!(
-                "{ITEM_TOOL_LABEL} {}",
-                ToolKey::native(HOOK_TOOL_NAME)
-            )),
+            prompt.contains(&format!("{ITEM_TOOL_LABEL} {}", arm_tool())),
             "{prompt}"
         );
         assert!(

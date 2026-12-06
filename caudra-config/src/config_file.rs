@@ -7,6 +7,7 @@ use serde::Deserialize;
 use serde::de::IntoDeserializer;
 use thiserror::Error;
 use toml::de::{DeTable, Deserializer as TomlDeserializer, Error as TomlError};
+use toml_edit::{Array as TomlArray, Value as TomlValue};
 
 use crate::config_version::{CONFIG_VERSION_KEY, ConfigVersion};
 use crate::experimental::{Feature, FeatureFlags};
@@ -109,9 +110,11 @@ const HOOKS_WHY: &str = "automations are now hooks, which a session registers fo
 const HOOK_LIMITS_WHY: &str = "hooks have no `http()`";
 const HOOKS_KEY: &str = "hooks";
 const AUTOMATIONS_KEY: &str = "automations";
-/// The tool entries automations went by, now the `hooks` tool.
-const AUTOMATION_TOOL_RENAME: [(&str, ArrayRename); 1] =
-    [("automation", ArrayRename::To(HOOKS_KEY))];
+const AUTOMATION_TOOL: &str = "automation";
+/// The reading calls of the `hooks` module, which fold where the `automation` tool's card did.
+pub(crate) const HOOK_READ_ENTRIES: [&str; 2] = ["hooks.list", "hooks.history"];
+/// Hooks are a `code` module, which no tool list can disable.
+const AUTOMATION_TOOL_RETIRED: [(&str, ArrayRename); 1] = [(AUTOMATION_TOOL, ArrayRename::Retire)];
 const LINK_LIMITS_WHY: &str = "it moved to this machine's link limits, which `caudra link limits` shows and the hub that manages the machine sets";
 /// The tools and read entries that went with them.
 const WORKFLOW_TOOL_ENTRIES: [&str; 2] = ["workflow", "workflow_read"];
@@ -391,8 +394,8 @@ fn upgrade_from_10(upgrade: &mut Upgrade<'_>) -> Result<(), MigrationError> {
 fn upgrade_from_11(upgrade: &mut Upgrade<'_>) -> Result<(), MigrationError> {
     upgrade.retire_key(&[EXPERIMENTAL_KEY], AUTOMATIONS_KEY);
     upgrade.retire_key(&["plugins", "skill"], "automation_dev");
-    upgrade.rename_in_array(&["ui"], "always_collapsed", &AUTOMATION_TOOL_RENAME);
-    upgrade.rename_in_array(&["agent"], "disabled_tools", &AUTOMATION_TOOL_RENAME);
+    upgrade.map_value(&["ui"], "always_collapsed", hook_reads);
+    upgrade.rename_in_array(&["agent"], "disabled_tools", &AUTOMATION_TOOL_RETIRED);
     upgrade.rename_key(&[], AUTOMATIONS_KEY, HOOKS_KEY)?;
     upgrade
         .because(HOOK_LIMITS_WHY)
@@ -400,13 +403,35 @@ fn upgrade_from_11(upgrade: &mut Upgrade<'_>) -> Result<(), MigrationError> {
     Ok(())
 }
 
+/// `entries` with the `automation` tool replaced by the `hooks` module's reading calls.
+fn hook_reads(entries: &TomlValue) -> Option<TomlValue> {
+    let entries = entries.as_array()?;
+    if !entries
+        .iter()
+        .any(|entry| entry.as_str() == Some(AUTOMATION_TOOL))
+    {
+        return None;
+    }
+    let mut kept: Vec<&str> = entries
+        .iter()
+        .filter_map(TomlValue::as_str)
+        .filter(|entry| *entry != AUTOMATION_TOOL)
+        .collect();
+    for read in HOOK_READ_ENTRIES {
+        if !kept.contains(&read) {
+            kept.push(read);
+        }
+    }
+    Some(TomlValue::Array(kept.into_iter().collect::<TomlArray>()))
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
 
     use super::{
-        CONFIG_FILE, CONFIG_FORMAT, ConfigFileError, load_global_config, load_project_config,
-        project_config_path, validate_global, validate_project,
+        CONFIG_FILE, CONFIG_FORMAT, ConfigFileError, HOOK_READ_ENTRIES, load_global_config,
+        load_project_config, project_config_path, validate_global, validate_project,
     };
     use crate::decisions::FeatureMode;
     use crate::experimental::{Feature, FeatureFlags};
@@ -602,14 +627,18 @@ version = 12
 # remote_workcell = true
 serve = true
 ";
-    const AUTOMATIONS_V11: &str = "version = 11\n\n[ui]\nalways_collapsed = [\"automation\"]\n\n[plugins.skill]\nautomation_dev = false\n\n[automations]\nturns_per_hour = 4\nallow_private_network = true\n\n[experimental]\nautomations = true\nserve = true\n";
+    const AUTOMATIONS_V11: &str = "version = 11\n\n[ui]\nalways_collapsed = [\"automation\"]\n\n[agent]\ndisabled_tools = [\"automation\"]\n\n[plugins.skill]\nautomation_dev = false\n\n[automations]\nturns_per_hour = 4\nallow_private_network = true\n\n[experimental]\nautomations = true\nserve = true\n";
     const AUTOMATIONS_V11_UPGRADED: &str = "\
 # Upgraded by Caudra 9.9.9 on 2026-10-20: version 11 → 12.
 version = 12
 
 [ui]
-# Upgraded by Caudra 9.9.9 on 2026-10-20: renamed `automation` to `hooks` in `ui.always_collapsed`, because automations are now hooks, which a session registers for itself.
-always_collapsed = [\"hooks\"]
+# Upgraded by Caudra 9.9.9 on 2026-10-20: changed `ui.always_collapsed` from [\"automation\"] to [\"hooks.list\", \"hooks.history\"], because automations are now hooks, which a session registers for itself.
+always_collapsed = [\"hooks.list\", \"hooks.history\"]
+
+[agent]
+# Upgraded by Caudra 9.9.9 on 2026-10-20: removed `automation` in `agent.disabled_tools`, because automations are now hooks, which a session registers for itself.
+disabled_tools = []
 
 [plugins.skill]
 # Upgraded by Caudra 9.9.9 on 2026-10-20: retired `plugins.skill.automation_dev`, because automations are now hooks, which a session registers for itself.
@@ -1007,7 +1036,7 @@ serve = true
         assert_eq!(text, AUTOMATIONS_V11_UPGRADED);
         assert_eq!(validate_global(&path, &text), Ok(()));
         assert_eq!(loaded.features, FeatureFlags::NONE.with(Feature::Serve));
-        assert_eq!(config.ui.always_collapsed, ["hooks"]);
+        assert_eq!(config.ui.always_collapsed, HOOK_READ_ENTRIES);
         assert_eq!(config.hooks.turns_per_hour, KEPT_TURNS_PER_HOUR);
     }
 

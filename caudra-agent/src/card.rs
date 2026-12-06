@@ -15,9 +15,8 @@ use crate::tools::native::peers::{
 };
 use crate::tools::native::plan;
 use crate::tools::{
-    CODE_TOOL_NAME, HOOK_TOOL_NAME, IMAGE_GENERATE_TOOL_NAME, MEMORY_TOOL_NAME,
-    PYTHON_EXECUTION_TOOL_NAME, SHELL_TOOL_NAME, TASK_TOOL_NAME, TOOL_OUTPUT_TOOL_NAME, ToolEffect,
-    VIEW_IMAGE_TOOL_NAME,
+    CODE_TOOL_NAME, IMAGE_GENERATE_TOOL_NAME, MEMORY_TOOL_NAME, PYTHON_EXECUTION_TOOL_NAME,
+    SHELL_TOOL_NAME, TASK_TOOL_NAME, TOOL_OUTPUT_TOOL_NAME, ToolEffect, VIEW_IMAGE_TOOL_NAME,
 };
 
 const REPORT_TOOL_NAME: &str = "report_to_parent";
@@ -164,12 +163,9 @@ const MEMORY: Inflection = ("Memory", "Memory", "Memory");
 const SESSIONS: Inflection = ("Sessions", "Sessions", "Sessions");
 const PEERS: Inflection = ("Peers", "Peers", "Peers");
 const JOBS: Inflection = ("Jobs", "Jobs", "Jobs");
-const HOOK: Inflection = ("Hook", "Hook", "Hook");
 
 const LIST_ACTION: Inflection = ("list", "listing", "listed");
-const VALIDATE_ACTION: Inflection = ("validate", "validating", "validated");
 const CHECK_ACTION: Inflection = ("check", "checking", "checked");
-const HISTORY_ACTION: Inflection = ("read history", "reading history", "read history");
 
 /// The verbs the header of a tool reached by sub-command opens with. It is the
 /// one case where the label cannot carry the tense, because the verb is an
@@ -197,14 +193,6 @@ pub const SUBCOMMANDS: &[(&str, &[(&str, Inflection)])] = &[
                 "background",
                 ("background", "backgrounding", "backgrounded"),
             ),
-        ],
-    ),
-    (
-        HOOK_TOOL_NAME,
-        &[
-            ("list", LIST_ACTION),
-            ("validate", VALIDATE_ACTION),
-            ("history", HISTORY_ACTION),
         ],
     ),
 ];
@@ -244,7 +232,6 @@ pub const COMPACT_TOOLS: &[(&str, CompactTool)] = &[
     tool_row("task", '❖', DELEGATE, &["prompt", "description", "model"]),
     // `action` is folded by name for the reason `memory` folds `command`.
     tool_row(TASK_CONTROL_TOOL_NAME, '◷', JOBS, &["action", "task_id"]),
-    tool_row(HOOK_TOOL_NAME, '↻', HOOK, &["action", "name", "fire_id"]),
     tool_row("batch", '⇶', BATCH, &["invocations"]),
     tool_row("todo_write", '✓', UPDATE, &["todos"]),
     tool_row("skill", '→', LOAD_SKILL, &["name"]),

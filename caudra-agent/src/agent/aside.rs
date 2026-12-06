@@ -23,7 +23,7 @@ use crate::mentions::Mention;
 use crate::tools::profile_policy::PLAN_TOOL_NAME;
 use crate::tools::{
     BATCH_TOOL_NAME, FILE_GLOB_TOOL_NAME, FILE_GREP_TOOL_NAME, FILE_INDEX_TOOL_NAME,
-    FILE_READ_TOOL_NAME, HOOK_TOOL_NAME, MEMORY_TOOL_NAME, SHELL_TOOL_NAME, SKILL_TOOL_NAME,
+    FILE_READ_TOOL_NAME, MEMORY_TOOL_NAME, SHELL_TOOL_NAME, SKILL_TOOL_NAME,
     SOURCE_CODE_CONTEXT_TOOL_NAME, SOURCE_CODE_REFS_TOOL_NAME, TASK_CONTROL_TOOL_NAME,
     TOOL_OUTPUT_TOOL_NAME, ToolContext, ToolFilter, VIEW_IMAGE_TOOL_NAME, WEBFETCH_TOOL_NAME,
     WEBSEARCH_TOOL_NAME,
@@ -75,7 +75,6 @@ pub const ASIDE_TOOLS: &[&str] = &[
     TASK_CONTROL_TOOL_NAME,
     MEMORY_TOOL_NAME,
     PLAN_TOOL_NAME,
-    HOOK_TOOL_NAME,
 ];
 /// Tool calls one side question may make, each call a `code` snippet makes on
 /// the host among them. Past them, its calls are refused with

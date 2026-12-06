@@ -42,10 +42,7 @@ pub const TOOL_POLICY_GROUPS: &[(ToolPolicyGroup, &[&str])] = &[
         ToolPolicyGroup::Execution,
         &["shell", "execution_environment"],
     ),
-    (
-        ToolPolicyGroup::Delegation,
-        &["task", "task_control", "hooks"],
-    ),
+    (ToolPolicyGroup::Delegation, &["task", "task_control"]),
     (
         ToolPolicyGroup::Support,
         &["batch", "question", "request_secret", "todo_write", "plan"],

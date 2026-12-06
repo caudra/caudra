@@ -307,7 +307,7 @@ pub(crate) fn builtin_modules(ctx: &ToolContext) -> Vec<Arc<dyn HostModule>> {
         Arc::new(ToolModule::pdf(ctx)),
         Arc::new(ToolModule::docs(ctx)),
         Arc::new(ToolModule::host(ctx)),
-        Arc::new(ToolModule::hook(ctx)),
+        super::hooks::module(ctx),
         Arc::new(ToolModule::browser(ctx)),
     ];
     if ctx.config.builtin_skills.pstack {
@@ -1822,7 +1822,6 @@ fn excerpt(output: &mut McpOutput) {
 #[cfg(test)]
 mod tests {
     use caudra_config::decisions::{DecisionEndpoint, DecisionProtocol};
-    use caudra_hooks::snapshot::ArmOrigin;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -1835,7 +1834,6 @@ mod tests {
     };
     use caudra_providers::{ContentBlock, Message, Role};
     use caudra_storage::StateDir;
-    use caudra_storage::sessions::SessionDatabase;
     use caudra_workspace::RecordScope;
     use serde_json::{Map, json};
     use tempfile::TempDir;
@@ -1856,8 +1854,6 @@ mod tests {
     use crate::code::runner::{ReplState, ScriptRunner, install};
     use crate::code::types::TS_MEMBER_INDENT;
     use crate::decisions::Decisions;
-    use crate::hooks::authorization::ArmAuthorization;
-    use crate::hooks::testing::HookFixture;
     use crate::mcp::code::signature::SERVER_INTERFACE;
     use crate::mcp::output::{DecisionHelper, McpHelper};
     use crate::mcp::{
@@ -1865,14 +1861,14 @@ mod tests {
     };
     use crate::permissions::testing::RecordingGuard;
     use crate::permissions::{
-        PERMISSION_DENIED_PREFIX, PermissionAnswer, PermissionManager, PermissionMode,
-        PermissionResource, PermissionResourceAccess, PermissionResourceKind, PermissionRisk,
+        PERMISSION_DENIED_PREFIX, PermissionManager, PermissionMode, PermissionResource,
+        PermissionResourceAccess, PermissionResourceKind, PermissionRisk,
     };
     use std::borrow::Cow;
 
-    use crate::code::names::{HOOK_MODULE, HOST_MODULE, IMAGE_MODULE};
+    use crate::EventSender;
+    use crate::code::names::{HOST_MODULE, IMAGE_MODULE};
     use crate::code::tool_module::READ_ONLY_UNAVAILABLE;
-    use crate::tools::native::hook::HookTool;
     use crate::tools::native::image_generate::ImageGenerate;
     use crate::tools::registry::{
         ExecFuture, HeaderFuture, HeaderResult, ParseError, PermissionScopes, Tool, ToolExecResult,
@@ -1881,9 +1877,8 @@ mod tests {
     use crate::tools::test_support::{
         guarded_permissions, stub_ctx, stub_ctx_with, stub_ctx_with_permissions,
     };
-    use crate::tools::{CODE_TOOL_NAME, DescriptionContext, HOOK_TOOL_NAME, ToolSource};
+    use crate::tools::{CODE_TOOL_NAME, DescriptionContext, ToolSource};
     use crate::types::ToolOutput;
-    use crate::{Envelope, EventSender};
 
     const NAMESPACE: &str = "stub";
     const LOOKUP: &str = "lookup";
@@ -1900,13 +1895,6 @@ mod tests {
     const RECORD_ROOT: &str = "/workspace";
     const EXECUTOR: &str = "executor";
     const RESUME: &str = "resume";
-    const HOOK_NAME: &str = "reviewed-script";
-    const HOOK_ARM_SCOPE: &str = "hook:reviewed-script";
-    const ARMED_BY_WHOM: &str =
-        "an arming must keep whether a person approved it or the rules settled it";
-    const HOOK_FIELDS: &str =
-        r#"triggers: [{ kind: "idle" }], args: { count: { type: "int", default_value: 3 } }"#;
-    const HOOK_PROMPT: &str = "the hook must wait for permission";
 
     #[derive(Debug, PartialEq)]
     enum Verdict {
@@ -3148,10 +3136,6 @@ mod tests {
     const HOSTED_OWNER: &str = "test";
     const ENVIRONMENT_METHOD: &str = "environment";
     const ENVIRONMENT_CALL: &str = "host.environment()";
-    const LIST: &str = "list";
-    const HISTORY: &str = "history";
-    const ARM: &str = "arm";
-    const DISARM: &str = "disarm";
 
     /// Stands in for the Workcell tool `host.environment()` runs.
     #[derive(Default)]
@@ -3350,195 +3334,6 @@ mod tests {
         guard_name(module, &row)
     }
 
-    /// How the session's permissions settle a `hooks.arm` call.
-    #[derive(Debug, Clone, Copy, PartialEq)]
-    enum Settled {
-        /// It prompts, and the person answers allow or deny.
-        Prompted(bool),
-        /// It runs without a prompt.
-        Silently,
-        /// It is refused without a prompt.
-        Refused,
-    }
-
-    /// A gateway for `fixture`'s session in `mode`, optionally in plan, with `rule` on arming
-    /// [`HOOK_NAME`], and the events it publishes. The directory holds the permissions.
-    fn hook_gateway(
-        fixture: &HookFixture,
-        mode: PermissionMode,
-        plan: bool,
-        rule: Option<Effect>,
-    ) -> (
-        TempDir,
-        Gateway,
-        Arc<PermissionManager>,
-        flume::Receiver<Envelope>,
-    ) {
-        let config = PermissionsConfig {
-            rules: rule
-                .map(|effect| PermissionRule {
-                    tool: ToolKey::native(HOOK_TOOL_NAME),
-                    scope: Some(HOOK_ARM_SCOPE.into()),
-                    effect,
-                })
-                .into_iter()
-                .collect(),
-            ..PermissionsConfig::default()
-        };
-        let (dir, permissions) = permissions(config, mode);
-        let (tx, events) = flume::unbounded();
-        let agent_mode = if plan {
-            AgentMode::Plan(PathBuf::from(PLAN_FILE))
-        } else {
-            AgentMode::Build
-        };
-        let mut ctx = stub_ctx_with_permissions(&agent_mode, Arc::clone(&permissions));
-        ctx.config.features = FeatureFlags::all();
-        ctx.session_id = Some(fixture.session_id().into());
-        ctx.event_tx = EventSender::new(tx, 0);
-        ctx.answers = Some(Arc::default());
-        ctx.registry = native_registry(Arc::new(HookTool), ToolEffect::Mutating);
-        let gateway = Gateway::new(ctx.clone(), vec![Arc::new(ToolModule::hook(&ctx))]);
-        (dir, gateway, permissions, events)
-    }
-
-    fn arm_call(source: &str) -> ScriptCall {
-        let mut kwargs = Map::new();
-        kwargs.insert("source".into(), json!(source));
-        ScriptCall {
-            namespace: Some(HOOK_MODULE.to_owned()),
-            name: ARM.into(),
-            args: vec![json!(HOOK_NAME)],
-            kwargs,
-            timeout: None,
-            key: None,
-        }
-    }
-
-    /// Whether the arming the session keeps for [`HOOK_NAME`] was settled without a person.
-    fn armed_silently(fixture: &HookFixture) -> bool {
-        let row = SessionDatabase::open(fixture.state_dir())
-            .unwrap()
-            .load_hook_binding(fixture.session_id(), HOOK_NAME)
-            .unwrap()
-            .unwrap();
-        serde_json::from_str::<ArmAuthorization>(&row.authorization)
-            .unwrap()
-            .silent
-            .is_some()
-    }
-
-    #[test_case(PermissionMode::Ask, false, None, Settled::Prompted(true); "default_mode_prompts_and_arms_once_allowed")]
-    #[test_case(PermissionMode::Ask, false, None, Settled::Prompted(false); "default_mode_prompts_and_a_denial_refuses")]
-    #[test_case(PermissionMode::Ask, false, Some(Effect::Allow), Settled::Silently; "an_allow_rule_arms_without_a_prompt")]
-    #[test_case(PermissionMode::Yolo, false, None, Settled::Silently; "yolo_arms_without_a_prompt")]
-    #[test_case(PermissionMode::Yolo, false, Some(Effect::Deny), Settled::Refused; "a_deny_rule_refuses_even_in_yolo")]
-    #[test_case(PermissionMode::Yolo, true, None, Settled::Refused; "plan_mode_refuses")]
-    fn hosted_hook_arm_obeys_permissions(
-        mode: PermissionMode,
-        plan: bool,
-        rule: Option<Effect>,
-        settled: Settled,
-    ) {
-        smol::block_on(async {
-            let fixture = HookFixture::default();
-            let source = fixture
-                .script(HOOK_NAME, HOOK_FIELDS, "")
-                .action
-                .text()
-                .to_owned();
-            let runtime = fixture.spawn(&[]).await;
-            let handle = runtime.handle();
-            let (_dir, gateway, permissions, events) = hook_gateway(&fixture, mode, plan, rule);
-            let source_text = source.clone();
-            let mut call = smol::spawn(async move { invoke(&gateway, arm_call(&source)).await });
-            if let Settled::Prompted(allowed) = settled {
-                let request = loop {
-                    let event =
-                        future::race(async { events.recv_async().await.unwrap().event }, async {
-                            panic!("{HOOK_PROMPT}: {:?}", (&mut call).await)
-                        })
-                        .await;
-                    if let AgentEvent::PermissionRequest(request) = event {
-                        break request;
-                    }
-                };
-                let registration = request.input["registration"].as_str().unwrap();
-                assert_eq!(request.scopes, [format!("{HOOK_ARM_SCOPE}@{registration}")]);
-                assert_eq!(request.input["action"], ARM);
-                assert_eq!(request.input["name"], HOOK_NAME);
-                assert_eq!(request.input["source"], source_text);
-                assert!(request.input["meta"]["triggers"].is_array());
-                assert!(handle.state().find(HOOK_NAME).is_none());
-                assert!(permissions.answer(
-                    &request.id,
-                    if allowed {
-                        PermissionAnswer::AllowOnce
-                    } else {
-                        PermissionAnswer::Deny
-                    }
-                ));
-            }
-            let armed = matches!(settled, Settled::Prompted(true) | Settled::Silently);
-            let result = call.await;
-            assert_eq!(result.is_ok(), armed, "{result:?}");
-            let state = handle.state();
-            assert_eq!(
-                state.find(HOOK_NAME).and_then(|hook| hook.armed),
-                armed.then_some(ArmOrigin::Manual)
-            );
-            if armed {
-                assert_eq!(
-                    armed_silently(&fixture),
-                    settled == Settled::Silently,
-                    "{ARMED_BY_WHOM}"
-                );
-            }
-            assert!(
-                !events
-                    .try_iter()
-                    .any(|event| matches!(event.event, AgentEvent::PermissionRequest(_)))
-            );
-            runtime.shutdown().await;
-        });
-    }
-
-    /// Disarming one's own hook needs no prompt, in the default mode and in Plan mode alike.
-    #[test_case(false ; "default_mode")]
-    #[test_case(true ; "plan_mode")]
-    fn a_hook_disarms_without_a_prompt(plan: bool) {
-        smol::block_on(async {
-            let fixture = HookFixture::default();
-            fixture.script(HOOK_NAME, HOOK_FIELDS, "");
-            let runtime = fixture.spawn(&[HOOK_NAME]).await;
-            let (_dir, gateway, _permissions, events) =
-                hook_gateway(&fixture, PermissionMode::Ask, plan, None);
-
-            let reply = invoke(
-                &gateway,
-                ScriptCall {
-                    namespace: Some(HOOK_MODULE.to_owned()),
-                    name: DISARM.into(),
-                    args: vec![json!(HOOK_NAME)],
-                    kwargs: Map::new(),
-                    timeout: None,
-                    key: None,
-                },
-            )
-            .await;
-
-            assert!(reply.is_ok(), "{reply:?}");
-            let state = runtime.handle().state();
-            assert!(state.find(HOOK_NAME).unwrap().armed.is_none());
-            assert!(
-                !events
-                    .try_iter()
-                    .any(|event| matches!(event.event, AgentEvent::PermissionRequest(_)))
-            );
-            runtime.shutdown().await;
-        });
-    }
-
     /// The reported bug: a slow tool's row read as a bare module call until the tool answered.
     /// Its row is the tool's own card from the start, and takes the header and effect the tool
     /// introduced itself with before it answers.
@@ -3638,57 +3433,6 @@ mod tests {
             )
             .unwrap();
         registry
-    }
-
-    /// A read-only policy reads hooks and disarms the session's own, but refuses to arm one,
-    /// even in Yolo, leaving the hook as it was.
-    #[test_case(LIST, None, true ; "list_runs")]
-    #[test_case(HISTORY, None, true ; "history_runs")]
-    #[test_case(ARM, Some(HOOK_NAME), false ; "arm_is_refused")]
-    #[test_case(DISARM, Some(HOOK_NAME), true ; "disarm_runs")]
-    fn a_read_only_policy_reaches_only_hook_reads(
-        method: &str,
-        argument: Option<&str>,
-        runs: bool,
-    ) {
-        smol::block_on(async {
-            let fixture = HookFixture::default();
-            fixture.script(HOOK_NAME, HOOK_FIELDS, "");
-            let runtime = fixture.spawn(&[HOOK_NAME]).await;
-            let (_dir, permissions) =
-                permissions(PermissionsConfig::default(), PermissionMode::Yolo);
-            let mut ctx = stub_ctx_with_permissions(&AgentMode::ReadOnly, permissions);
-            ctx.config.features = FeatureFlags::all();
-            ctx.session_id = Some(fixture.session_id().into());
-            ctx.registry = native_registry(Arc::new(HookTool), ToolEffect::Mutating);
-            let gateway = Gateway::new(ctx.clone(), vec![Arc::new(ToolModule::hook(&ctx))]);
-            let reply = invoke(
-                &gateway,
-                ScriptCall {
-                    namespace: Some(HOOK_MODULE.to_owned()),
-                    name: method.to_owned(),
-                    args: argument.into_iter().map(Value::from).collect(),
-                    kwargs: Map::new(),
-                    timeout: None,
-                    key: None,
-                },
-            )
-            .await;
-            assert_eq!(reply.is_ok(), runs, "{reply:?}");
-            if let Err(error) = reply {
-                assert_eq!(error.kind, ScriptErrorKind::Permission);
-                assert!(
-                    error.message.starts_with(READ_ONLY_TOOL_RESTRICTED),
-                    "{error:?}"
-                );
-            }
-            let state = runtime.handle().state();
-            assert_eq!(
-                state.find(HOOK_NAME).unwrap().armed.is_some(),
-                method != DISARM
-            );
-            runtime.shutdown().await;
-        });
     }
 
     /// Calling a hosted tool directly, at the top level or inside `batch`, names the module call.

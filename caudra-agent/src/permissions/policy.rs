@@ -10,9 +10,10 @@ use super::{
     StructuredPermissionEffect, StructuredPermissionRule, ToolGuard, command_pattern, hex_encode,
     normalize_configured_selector,
 };
-use crate::hooks::authorization::{ArmStanding, HookRules, registrations_of};
-use crate::tools::native::{self, hook};
-use crate::tools::{HOOK_TOOL_NAME, PermissionScopes};
+use crate::hooks::authorization::{
+    ArmStanding, HookRules, arm_identity, arm_intent, arm_tool, registrations_of,
+};
+use crate::tools::native;
 use caudra_config::{
     DefaultEffect, Effect, FILE_WRITE_TOOLS, PermissionReviewCandidate, PermissionRule,
     PermissionsConfig, ToolKey,
@@ -162,11 +163,6 @@ pub(super) fn builtin_rules(read_roots: &ReadRoots) -> Vec<PermissionRule> {
         rules.extend(PROJECT_READ_TOOLS.iter().map(|tool| allow(tool, &root)));
     }
     rules.extend(TRUSTED_UNSCOPED_TOOLS.iter().map(|tool| allow(tool, "*")));
-    rules.push(allow(HOOK_TOOL_NAME, hook::READ_SCOPE));
-    rules.push(allow(
-        HOOK_TOOL_NAME,
-        &format!("{}*", hook::DISARM_SCOPE_PREFIX),
-    ));
     rules
 }
 
@@ -821,7 +817,7 @@ pub(super) fn configured_constraints(
     if scope.is_none() && protected.is_none() {
         return Ok(Vec::new());
     }
-    let hook_tool = ToolKey::native(HOOK_TOOL_NAME);
+    let hook_tool = arm_tool();
     let mut kinds: Vec<PermissionResourceKind> = Vec::new();
     for resource in &request.resources {
         if !kinds.contains(&resource.kind) {
@@ -882,9 +878,16 @@ impl HookRules for PermissionManager {
     /// Weighs the arming as the tool's gateway would before it prompts. Rules that cannot be
     /// read deny.
     fn standing(&self, scope: &str, input: &Value) -> ArmStanding {
-        let scopes = PermissionScopes::single(scope.to_owned());
-        let tool = ToolKey::native(HOOK_TOOL_NAME);
-        match self.weigh_unasked(&tool, &scopes, None, input, None, false, None) {
+        let intent = arm_intent(scope.to_owned());
+        match self.weigh_unasked(
+            &arm_tool(),
+            &intent.scopes,
+            Some(&intent),
+            input,
+            Some(arm_identity()),
+            false,
+            None,
+        ) {
             Some(UnaskedStanding::Allows) if self.is_yolo() => {
                 ArmStanding::Allows(DECISION_SOURCE_YOLO)
             }
@@ -1379,6 +1382,7 @@ mod tests {
     };
 
     use crate::AgentEvent;
+    use crate::hooks::authorization::{arm_identity, arm_intent, arm_tool};
     use crate::permissions::tests::{
         CARGO_TEST_COMMAND, COVERAGE_COMMAND, PERMISSION_RULES_STATE_KEY, PLUGIN_EDIT_PATH,
         SHELL_WORKDIR, allow_rule, allowed_by_default, allows_without_prompt, answer_enforcement,
@@ -1399,7 +1403,6 @@ mod tests {
         PermissionArgumentConstraint, PermissionResourceConstraint, PermissionResourceSelector,
         PolicyRule, StructuredPermissionRule, filesystem_permission_resource,
     };
-    use crate::tools::HOOK_TOOL_NAME;
     use crate::tools::registry::{PermissionIntent, PermissionScopes};
     use caudra_config::{DefaultEffect, Effect, PermissionRule, PermissionsConfig, ToolKey};
     use caudra_storage::StateDir;
@@ -2056,17 +2059,6 @@ mod tests {
         ));
     }
 
-    #[test_case("read", true; "reads_are_allowed")]
-    #[test_case("disarm:x", true; "disarm_is_allowed")]
-    #[test_case("hook:x", false; "arm_asks")]
-    fn hook_builtin_allows_reads_and_disarming(scope: &str, allowed: bool) {
-        let manager = mgr_with(PermissionsConfig::default(), PathBuf::from(SHELL_WORKDIR));
-        let request = legacy_request(&manager, ToolKey::native(HOOK_TOOL_NAME), &[scope]);
-        assert_eq!(allows_without_prompt(&manager, &request), allowed);
-        assert!(!denied_by_rule(&manager, &request));
-        assert_eq!(manager.default_effect(&request.tool), DefaultEffect::Prompt);
-    }
-
     /// A configured `hook:<name>` or `hook:*` covers every registration of a name, while the
     /// scope a remembered approval keeps, `hook:<name>@<registration>`, covers that one only.
     #[test_case("hook:x", "hook:x@first", true; "a_name_rule_covers_a_registration")]
@@ -2079,30 +2071,27 @@ mod tests {
     fn hook_scopes_support_name_rules(rule: &str, scope: &str, allowed: bool) {
         let manager = mgr_with(
             make_config(vec![PermissionRule {
-                tool: ToolKey::native(HOOK_TOOL_NAME),
+                tool: arm_tool(),
                 scope: Some(rule.into()),
                 effect: Effect::Allow,
             }]),
             PathBuf::from(SHELL_WORKDIR),
         );
-        let request = legacy_request(&manager, ToolKey::native(HOOK_TOOL_NAME), &[scope]);
-        assert_eq!(allows_without_prompt(&manager, &request), allowed);
-    }
-
-    #[test_case("disarm:x", Effect::Deny; "disarm_deny")]
-    #[test_case("disarm:x", Effect::Ask; "disarm_ask")]
-    fn configured_rules_override_hook_disarming(scope: &str, effect: Effect) {
-        let manager = mgr_with(
-            make_config(vec![PermissionRule {
-                tool: ToolKey::native(HOOK_TOOL_NAME),
-                scope: Some(scope.into()),
-                effect,
-            }]),
-            PathBuf::from(SHELL_WORKDIR),
+        let (subject, executor) = arm_identity();
+        let request = PermissionRequest::from_intent_with_identity(
+            String::new(),
+            arm_tool(),
+            &arm_intent(scope.to_owned()),
+            serde_json::Value::Null,
+            &manager.project_cwd(),
+            subject,
+            executor,
         );
-        let request = legacy_request(&manager, ToolKey::native(HOOK_TOOL_NAME), &[scope]);
-        assert!(!allows_without_prompt(&manager, &request));
-        assert_eq!(denied_by_rule(&manager, &request), effect == Effect::Deny);
+        let coverage = coverage_with(&manager, &request, false, &[]);
+        assert_eq!(
+            coverage.covered.iter().all(Option::is_some) && !coverage.must_prompt,
+            allowed
+        );
     }
 
     #[test]

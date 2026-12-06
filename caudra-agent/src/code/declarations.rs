@@ -70,6 +70,7 @@ mod tests {
     use crate::code::decide::DecisionsModule;
     use crate::code::gateway::Gateway;
     use crate::code::history::HistoryModule;
+    use crate::code::hooks;
     use crate::code::messaging::MessagingModule;
     use crate::code::module::HostModule;
     use crate::code::pstack::PstackModule;
@@ -126,9 +127,13 @@ const verdict = await decisions.decide({ body: "b" }, [{ type: "predicate", name
 const ranked = await decisions.rerank("crash at startup", ["a", { title: "b" }], { top_k: 1, threshold: 0.5 });
 const saved = await image.generate("a fox", "fox.png", { quality: "high", images: ["ref.png"] });
 const env = await host.environment();
-const firings = await hooks.history({ name: "nightly", limit: 5 });
-await hooks.arm("nightly", { args: { hour: 3 } });
-await hooks.disarm("nightly");
+const armed = await hooks.arm({ name: "nightly", on: [{ kind: "schedule", cron: "0 3 * * *" }, { kind: "idle", after: "10m" }], action: { source: { file: "hooks/nightly.ts" } }, args: { hour: 3 }, limits: { max_per_hour: 2 } });
+await hooks.arm({ name: "standup", on: [{ kind: "armed" }], action: { prompt: "Post the standup" } });
+await hooks.arm(armed.id);
+const listed = await hooks.list();
+const firings = await hooks.history(armed.id, { limit: 5 });
+await hooks.disarm(listed[0].id);
+console.log(firings, armed.next, listed[0].paused, listed[0].reason);
 const deps = await graph.create("private:deps.cgraph", { preset: "software", title: "Deps" });
 const ops: graph.PatchOp[] = [{ op: "upsert", id: "o_app", fields: { label: "app" } }, { op: "upsert", kind: "link", fields: { from: "o_app", to: "o_lib" } }, { op: "remove", id: "o_old" }];
 const patched = await graph.patch(deps, ops, { base: deps.sha256 });
@@ -260,7 +265,7 @@ return issues.total_count;
             Arc::new(DecisionsModule::new(None)),
             Arc::new(ToolModule::image(&ctx)),
             Arc::new(ToolModule::host(&ctx)),
-            Arc::new(ToolModule::hook(&ctx)),
+            hooks::module(&ctx),
             Arc::new(ToolModule::graph(&ctx)),
             Arc::new(PstackModule),
         ]

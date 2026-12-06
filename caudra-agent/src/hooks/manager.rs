@@ -106,7 +106,9 @@ const USER_CONTROL: &str = "the user through /hooks or the SDK client";
 const NON_ARMING_MODES: [&str; 2] = [PLAN_MODE, READ_ONLY_MODE];
 pub const MODE_REFUSES: &str = "the session's mode may not arm hooks";
 pub const RULE_REFUSES: &str = "a permission rule denies arming this hook";
-pub const NEEDS_APPROVAL: &str = "needs approval, which only the model's hooks tool asks for; allow it with a permission rule or arm it through the tool";
+/// Begins every reason a hook waits for an approval, which `hooks.list()` reports.
+pub const NEEDS_APPROVAL_PREFIX: &str = "needs approval";
+pub const NEEDS_APPROVAL: &str = "needs approval, which only a `hooks.arm` call in the `code` tool asks for; allow it with a permission rule or arm it with that call";
 /// Begins the reason a hook armed without a person stops once nothing settles it silently,
 /// followed by what had settled it.
 pub const ARMED_UNDER: &str = "needs approval: armed under ";
@@ -1154,14 +1156,14 @@ impl Manager {
     /// The type-checked handler of `entry`, checked once per version, or `None` for a prompt
     /// hook. A type error refuses the arming.
     async fn program(&mut self, entry: &HookEntry) -> Result<Option<Arc<Program>>, HookError> {
-        let Some(source) = entry.source() else {
+        if entry.source().is_none() {
             return Ok(None);
-        };
+        }
         if let Some(program) = self.programs.get(&entry.digest) {
             return Ok(Some(Arc::clone(program)));
         }
         warm();
-        let program = Program::check(source)
+        let program = Program::check_spec(&entry.spec)
             .await
             .map(Arc::new)
             .map_err(|error| HookError::Invalid {
@@ -3088,6 +3090,7 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
+    use crate::hooks::authorization::{arm_identity, arm_intent, arm_tool};
     use crate::hooks::clock::{FakeClock, Wake};
     use crate::hooks::entry::UNAVAILABLE_IN_SDK;
     use crate::hooks::frontend::delivery_due;
@@ -3103,10 +3106,9 @@ mod tests {
         PermissionLifetime, PermissionManager, PermissionRequest, PermissionRuleRecord,
         canonical_json_sha256, selected_input_digest,
     };
-    use crate::tools::HOOK_TOOL_NAME;
-    use crate::tools::native::hook::ARM_SCOPE_PREFIX;
     use crate::{EventSender, History, StoredSession};
-    use caudra_config::{Effect, PermissionRule, PermissionsConfig, ToolKey};
+    use caudra_config::{Effect, PermissionRule, PermissionsConfig};
+    use caudra_hooks::spec::ARM_SCOPE_PREFIX;
     use caudra_storage::id::CommissionId;
 
     const START_MS: i64 = 1_790_000_000_000;
@@ -4459,13 +4461,15 @@ state.seen = seen;"#
         weighed: &Value,
         pointer: Option<&str>,
     ) -> PermissionRuleRecord {
-        let request = PermissionRequest::from_legacy(
+        let (subject, executor) = arm_identity();
+        let request = PermissionRequest::from_intent_with_identity(
             String::new(),
-            ToolKey::native(HOOK_TOOL_NAME),
-            vec![scope],
+            arm_tool(),
+            &arm_intent(scope),
             weighed.clone(),
             &manager.project_cwd(),
-            false,
+            subject,
+            executor,
         );
         let mut rule = request
             .option_rule(DENY_EXACT_OPTION, PermissionLifetime::Project)
@@ -4497,7 +4501,7 @@ state.seen = seen;"#
             let manager = Arc::new(PermissionManager::new_nonpersistent(
                 PermissionsConfig {
                     rules: vec![PermissionRule {
-                        tool: ToolKey::native(HOOK_TOOL_NAME),
+                        tool: arm_tool(),
                         scope: Some(format!("{ARM_SCOPE_PREFIX}{COURIER}")),
                         effect: Effect::Allow,
                     }],

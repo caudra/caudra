@@ -62,20 +62,13 @@ pub const PERMISSIONS_FORMAT: ConfigFormat = ConfigFormat {
 };
 const PYTHON_EXECUTION_RENAMED: &str = "the `python_execution` tool is now `code`";
 const BASH_RENAMED: &str = "the `bash` tool is now `shell`";
-const HOOKS_RENAMED: &str = "automations are now hooks: the `automation` tool is `hooks`, and \
-     arming `<name>` is scope `hook:<name>`";
+const HOOKS_RENAMED: &str = "automations are now hooks, which the `code` tool arms: arming \
+     `<name>` is its scope `hook:<name>`, and listing or disarming one asks nothing";
 const AUTOMATION_TOOL: &str = "automation";
-const HOOKS_TOOL: &str = "hooks";
 const RULE_LISTS: [&str; 3] = ["allow", "ask", "deny"];
-/// The automation scope prefixes and what each became. `None` retires the scope: hooks are
-/// deleted with their session, so nothing deletes one on its own.
-const AUTOMATION_SCOPES: [(&str, Option<&str>); 5] = [
-    ("arm:", Some("hook:")),
-    ("disarm:", Some("disarm:")),
-    ("disarm-session:", Some("disarm:")),
-    ("delete:", None),
-    ("delete-session:", None),
-];
+const AUTOMATION_ARM_SCOPE: &str = "arm:";
+const HOOK_ARM_SCOPE: &str = "hook:";
+const ANY_SCOPE: &str = "*";
 const SHELL_PERMISSION_TOOLS: &[&str] = &["bash", "shell"];
 const UNSET_DEFAULT: &str = "unset";
 const REQUIRED_DEFAULT: &str = "required";
@@ -108,7 +101,8 @@ const DEFAULT_ALWAYS_COLLAPSED: &[&str] = &[
     "execution_environment",
     "list_sessions",
     "read_topic",
-    "hooks",
+    "hooks.list",
+    "hooks.history",
     MEMORY_READ_ENTRY,
     PLAN_READ_ENTRY,
     TASK_CONTROL_READ_ENTRY,
@@ -511,7 +505,6 @@ pub const NATIVE_PLUGIN_OPTIONS: &[(&str, &[ConfigField])] = &[
 /// Caudra's own native tools: session-shaped work, orchestration, and the
 /// interactive surfaces. Workcell owns everything protocol-neutral.
 pub const CAUDRA_NATIVE_TOOL_NAMES: &[&str] = &[
-    "hooks",
     "batch",
     "browser",
     "code",
@@ -583,7 +576,6 @@ pub const CODE_HOSTED_TOOLS: &[&str] = &[
     "pdf",
     "docs",
     "execution_environment",
-    "hooks",
     "list_sessions",
     "send_message",
     "publish_message",
@@ -2427,36 +2419,37 @@ fn upgrade_permissions_from_2(_: &mut Upgrade<'_>) -> Result<(), MigrationError>
     Ok(())
 }
 
-/// Renames the `automation` tool's table to `hooks` and its scopes to the hook ones. A scope
-/// with no hook equivalent is dropped, and the note above the list names it.
+/// Moves the `automation` tool's table to `code`, which arms hooks under `hook:<name>`. Its
+/// other scopes and its `default` and `read_only` keys are dropped, since they would speak for
+/// every `code` call; the note above each changed key names what went.
 fn upgrade_permissions_from_3(upgrade: &mut Upgrade<'_>) -> Result<(), MigrationError> {
-    upgrade.rename_key(&[], AUTOMATION_TOOL, HOOKS_TOOL)?;
-    for list in RULE_LISTS {
-        upgrade.map_value(&[HOOKS_TOOL], list, hook_scopes);
+    if !upgrade.document().contains_key(AUTOMATION_TOOL) {
+        return Ok(());
     }
+    upgrade.rename_key(&[], AUTOMATION_TOOL, CODE_TOOL_NAME)?;
+    for list in RULE_LISTS {
+        upgrade.map_value(&[CODE_TOOL_NAME], list, hook_scopes);
+    }
+    upgrade.retire_key(&[CODE_TOOL_NAME], "default");
+    upgrade.retire_key(&[CODE_TOOL_NAME], READ_ONLY_KEY);
     Ok(())
 }
 
-/// `scopes` with every automation scope renamed to its hook scope, or dropped when it has none.
+/// The hook scopes of the automation `scopes`: `arm:<name>` becomes `hook:<name>`, `*` every
+/// hook, and the rest is dropped.
 fn hook_scopes(scopes: &TomlValue) -> Option<TomlValue> {
     let scopes = scopes.as_array()?;
-    let renamed: TomlArray = scopes
+    let kept: TomlArray = scopes
         .iter()
-        .filter_map(|scope| {
-            let Some(text) = scope.as_str() else {
-                return Some(scope.clone());
-            };
-            match AUTOMATION_SCOPES
-                .iter()
-                .find_map(|(old, new)| Some((new, text.strip_prefix(old)?)))
-            {
-                Some((Some(new), name)) => Some(format!("{new}{name}").into()),
-                Some((None, _)) => None,
-                None => Some(scope.clone()),
-            }
+        .filter_map(TomlValue::as_str)
+        .filter_map(|scope| match scope {
+            ANY_SCOPE => Some(format!("{HOOK_ARM_SCOPE}{ANY_SCOPE}")),
+            _ => scope
+                .strip_prefix(AUTOMATION_ARM_SCOPE)
+                .map(|name| format!("{HOOK_ARM_SCOPE}{name}")),
         })
         .collect();
-    Some(renamed.into())
+    Some(kept.into())
 }
 
 impl<'de> Deserialize<'de> for PermissionsFileConfig {
@@ -2909,8 +2902,8 @@ pub struct UiConfig {
     #[config(
         ty = "string[]",
         default = "DEFAULT_ALWAYS_COLLAPSED.iter().map(|t| (*t).to_owned()).collect()",
-        default_doc = "[\"file_read\", \"file_glob\", \"file_grep\", \"file_index\", \"webfetch\", \"source_code_context\", \"source_code_refs\", \"history.search\", \"history.read\", \"history.sessions\", \"tool_output\", \"skill\", \"execution_environment\", \"list_sessions\", \"read_topic\", \"hooks\", \"memory_read\", \"plan_read\", \"task_control_read\"]",
-        desc = "Tools whose card never opens on its own: the call stays a single row in every view mode until you click it. A server-qualified name still matches, so `file_read` also covers `mcp_File_read`. A `code` snippet's history calls are named `history.search`, `history.read`, and `history.sessions`, and its `host.environment` call is `execution_environment`. `memory_read`, `plan_read`, and `task_control_read` cover only the calls of `memory`, `plan`, and `task_control` that read, and leave the calls that change something open. The bare tool name covers all of its calls. Set to `[]` to opt out"
+        default_doc = "[\"file_read\", \"file_glob\", \"file_grep\", \"file_index\", \"webfetch\", \"source_code_context\", \"source_code_refs\", \"history.search\", \"history.read\", \"history.sessions\", \"tool_output\", \"skill\", \"execution_environment\", \"list_sessions\", \"read_topic\", \"hooks.list\", \"hooks.history\", \"memory_read\", \"plan_read\", \"task_control_read\"]",
+        desc = "Tools whose card never opens on its own: the call stays a single row in every view mode until you click it. A server-qualified name still matches, so `file_read` also covers `mcp_File_read`. A `code` snippet's history calls are named `history.search`, `history.read`, and `history.sessions`, its hook reads `hooks.list` and `hooks.history`, and its `host.environment` call is `execution_environment`. `memory_read`, `plan_read`, and `task_control_read` cover only the calls of `memory`, `plan`, and `task_control` that read, and leave the calls that change something open. The bare tool name covers all of its calls. Set to `[]` to opt out"
     )]
     pub always_collapsed: Vec<String>,
 
@@ -3121,7 +3114,6 @@ impl ToolOutputLines {
         (
             "other",
             &[
-                "hooks",
                 "batch",
                 "browser",
                 "commission",
@@ -7935,25 +7927,41 @@ allow = [\"list_issues\"]
 
     #[test]
     fn automation_rules_become_hook_rules() {
-        const LEGACY: &str = "version = 3\n\n[automation]\nallow = [\"arm:ci-watch\", \"read\", \"delete:old\"]\ndeny = [\"arm:*\", \"disarm-session:loop\"]\n";
+        const LEGACY: &str = "version = 3\n\n[automation]\ndefault = \"allow\"\nallow = [\"arm:ci-watch\", \"read\", \"delete:old\"]\ndeny = [\"*\", \"disarm-session:loop\"]\n";
 
         let text = migration::migrate(LEGACY, &PERMISSIONS_FORMAT, &migration::test_stamp())
             .unwrap()
             .text
             .unwrap();
         let config: PermissionsFileConfig = toml::from_str(&text).unwrap();
-        let hooks = &config.tools[HOOKS_TOOL];
+        let code = &config.tools[CODE_TOOL_NAME];
         let scopes = |set: &Option<ScopeSet>| match set {
             Some(ScopeSet::Scopes(scopes)) => scopes.clone(),
             _ => Vec::new(),
         };
 
         assert!(!config.tools.contains_key(AUTOMATION_TOOL), "{text}");
-        assert_eq!(scopes(&hooks.allow), ["hook:ci-watch", "read"]);
-        assert_eq!(scopes(&hooks.deny), ["hook:*", "disarm:loop"]);
+        assert_eq!(scopes(&code.allow), ["hook:ci-watch"]);
+        assert_eq!(scopes(&code.deny), ["hook:*"]);
+        assert!(text.contains("# default = \"allow\""), "{text}");
         assert!(
             text.contains("delete:old"),
             "the note must name the retired scope: {text}"
+        );
+    }
+
+    #[test]
+    fn automation_rules_beside_code_rules_are_a_conflict() {
+        const BOTH: &str =
+            "version = 3\n\n[automation]\nallow = [\"arm:x\"]\n\n[code]\nallow = [\"*\"]\n";
+
+        assert_eq!(
+            migration::migrate(BOTH, &PERMISSIONS_FORMAT, &migration::test_stamp()),
+            Err(MigrationError::Conflict {
+                file: PERMISSIONS_FILE,
+                old: AUTOMATION_TOOL.to_owned(),
+                new: CODE_TOOL_NAME.to_owned(),
+            })
         );
     }
 

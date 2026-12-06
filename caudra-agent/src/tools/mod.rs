@@ -385,7 +385,6 @@ fn exclusions_without(images_available: bool) -> &'static [&'static str] {
     }
 }
 
-pub const HOOK_TOOL_NAME: &str = "hooks";
 pub const BATCH_TOOL_NAME: &str = "batch";
 /// No longer registered: `code` runs plain computation. Kept so a restored session's earlier
 /// calls still draw as scripts.
@@ -416,7 +415,6 @@ pub const WEBSEARCH_TOOL_NAME: &str = "websearch";
 /// The tools each experiment registers.
 const EXPERIMENTAL_TOOLS: &[(Feature, &[&str])] = &[
     (Feature::AgentMessaging, native::peers::TOOL_NAMES),
-    (Feature::Hooks, &[HOOK_TOOL_NAME]),
     (Feature::Graphs, &[native::graph::NAME]),
 ];
 
@@ -1348,8 +1346,8 @@ mod tests {
     }
 
     #[test_case(Vec::new(), FeatureFlags::NONE, false ; "off_by_default")]
-    #[test_case(vec![HOOK_TOOL_NAME.into()], FeatureFlags::NONE, false ; "allowlist_cannot_turn_it_on")]
-    #[test_case(Vec::new(), FeatureFlags::NONE.with(Feature::Hooks), true ; "experiment_on")]
+    #[test_case(vec![native::graph::NAME.into()], FeatureFlags::NONE, false ; "allowlist_cannot_turn_it_on")]
+    #[test_case(Vec::new(), FeatureFlags::NONE.with(Feature::Graphs), true ; "experiment_on")]
     fn an_experimental_tool_follows_its_experiment(
         allowed_tools: Vec<String>,
         features: FeatureFlags,
@@ -1362,7 +1360,7 @@ mod tests {
             ..Default::default()
         };
         let filter = ToolFilter::from_config(&config, &model, &[]);
-        assert_eq!(filter.matches(HOOK_TOOL_NAME), offered);
+        assert_eq!(filter.matches(native::graph::NAME), offered);
     }
 
     #[test_case(false ; "off_by_default")]

@@ -1,5 +1,5 @@
 //! Modules backed by a registered tool: `image`, `render`, `sheet`, `drawing`, `graph`, `typst`,
-//! `pdf`, `docs`, `host`, `hook` and `browser`.
+//! `pdf`, `docs`, `host` and `browser`.
 //! A member call becomes that tool's input, and the gateway runs it through tool dispatch, so the
 //! tool keeps its own permission rules, mode checks, change records, ledger name and card.
 
@@ -9,17 +9,14 @@ use serde_json::{Map, Value, json};
 use super::args::bind;
 use super::module::{HostModule, MemberDoc, ModuleDoc, Prepared, ToolCallPlan};
 use super::names::{
-    BROWSER_MODULE, DOCS_MODULE, DRAWING_MODULE, GRAPH_MODULE, HOOK_MODULE, HOST_MODULE,
-    IMAGE_MODULE, PDF_MODULE, RENDER_MODULE, SHEET_MODULE, TYPST_MODULE,
+    BROWSER_MODULE, DOCS_MODULE, DRAWING_MODULE, GRAPH_MODULE, HOST_MODULE, IMAGE_MODULE,
+    PDF_MODULE, RENDER_MODULE, SHEET_MODULE, TYPST_MODULE,
 };
 use super::output::CodeCall;
 use super::runner::{ScriptCall, ScriptError, ScriptErrorKind};
 use super::types::{Fallback, NamedType, Param, Side, Type};
-use crate::hooks::handle::HookHandle;
-use crate::tools::native::{browser, docs, drawing, graph, hook, html_render, pdf, sheet, typst};
-use crate::tools::{
-    EXECUTION_ENVIRONMENT_TOOL_NAME, HOOK_TOOL_NAME, IMAGE_GENERATE_TOOL_NAME, ToolContext,
-};
+use crate::tools::native::{browser, docs, drawing, graph, html_render, pdf, sheet, typst};
+use crate::tools::{EXECUTION_ENVIRONMENT_TOOL_NAME, IMAGE_GENERATE_TOOL_NAME, ToolContext};
 use crate::types::ToolOutput;
 
 const ACTION_FIELD: &str = "action";
@@ -31,11 +28,7 @@ const IMAGES_PARAM: &str = "images";
 const ASPECT_RATIO_PARAM: &str = "aspect_ratio";
 const SEED_PARAM: &str = "seed";
 const NAME_PARAM: &str = "name";
-const ARGS_PARAM: &str = "args";
 const LIMIT_PARAM: &str = "limit";
-const FIRE_ID_PARAM: &str = "fire_id";
-const SOURCE_PARAM: &str = "source";
-const META_PARAM: &str = "meta";
 const HTML_PARAM: &str = "html";
 const TITLE_PARAM: &str = "title";
 const URL_PARAM: &str = "url";
@@ -125,11 +118,6 @@ const SLIDE_THEME: Param = Param::optional(
     Fallback::Null,
     "`light` when left out.",
 );
-const NAME: Param = Param::required(
-    NAME_PARAM,
-    Type::Str,
-    "The hook's name, as its header names it.",
-);
 const URL: Param = Param::required(URL_PARAM, Type::Str, "The address to load.");
 const WAIT_FOR: Param = Param::optional(
     WAIT_FOR_PARAM,
@@ -142,30 +130,6 @@ const TAB: Param = Param::optional(
     Type::Str,
     Fallback::Null,
     "A tab id from `status` or `open`, or the active tab when left out.",
-);
-const HOOK_ARGS: Param = Param::optional(
-    ARGS_PARAM,
-    Type::Dict,
-    Fallback::Null,
-    "The hook's args, or the stored args or defaults when left out.",
-);
-const HOOK_SOURCE: Param = Param::optional(
-    SOURCE_PARAM,
-    Type::Str,
-    Fallback::Null,
-    "A TypeScript handler that starts with its `export const meta` header.",
-);
-const HOOK_PROMPT: Param = Param::optional(
-    PROMPT_PARAM,
-    Type::Str,
-    Fallback::Null,
-    "Fixed text the session receives when the hook fires.",
-);
-const HOOK_META: Param = Param::optional(
-    META_PARAM,
-    Type::Dict,
-    Fallback::Null,
-    "The header of a prompt hook: name, description and triggers.",
 );
 const GOAL_PARAM: &str = "goal";
 const INPUTS_PARAM: &str = "inputs";
@@ -268,8 +232,6 @@ const MODEL_FIELD: &str = "model";
 const COST_FIELD: &str = "cost";
 const IMAGE_UNAVAILABLE: &str = "image is unavailable: no image backend is signed in (see the Images page of `/model`), or the profile or `disabled_tools` turns off the `images` tool group";
 const HOST_UNAVAILABLE: &str = "host is unavailable: the profile or `disabled_tools` turns off the `execution` tool group, or this session's Workcell does not offer it";
-const HOOK_DISABLED: &str =
-    "hook is unavailable: the profile or `disabled_tools` turns off the `delegation` tool group";
 pub(crate) const READ_ONLY_UNAVAILABLE: &str =
     "is unavailable in read-only mode, because each of its calls changes something";
 
@@ -2014,17 +1976,6 @@ static HOST: ToolBacking = ToolBacking {
     }],
 };
 
-static HOOK: ToolBacking = ToolBacking {
-    doc: &HOOK_DOC,
-    tool: HOOK_TOOL_NAME,
-    methods: &[
-        action("list"),
-        action("history"),
-        action("arm"),
-        action("disarm"),
-    ],
-};
-
 static BROWSER: ToolBacking = ToolBacking {
     doc: &BROWSER_DOC,
     tool: browser::NAME,
@@ -2438,76 +2389,6 @@ Example: `const env = await host.environment()`, then `env.commands.filter((c) =
     }],
 };
 
-pub static HOOK_DOC: ModuleDoc = ModuleDoc {
-    cues: &[
-        "automate",
-        "schedule",
-        "trigger",
-        "remind",
-        "recurring",
-        "idle",
-        "every morning",
-        "every hour",
-    ],
-    namespace: HOOK_MODULE,
-    summary: "`hooks`: prompts or handlers this session runs on a schedule or a session event; reminders, idle triggers, arming, disarming",
-    page: "hooks: this session's hooks, a fixed prompt or a short TypeScript handler that reacts to events such as the session going idle, a goal finishing or a schedule coming due. A hook belongs to this session and acts only while it is open; an app runs with no session open. Reads never prompt. Arming asks for permission unless YOLO, an allow rule or autopilot settles it, and Plan mode refuses it. A deny rule added later stops an armed hook from acting. Disarming needs no prompt. Tell the user what you armed.\n\
-Answers are the runtime's own records as objects.",
-    members: &[
-        MemberDoc {
-            name: "list",
-            params: &[],
-            returns: Type::Dict,
-            replay_safe: true,
-            read_first: false,
-            page: "Returns `{ hooks }`: each hook this session registered, with its kind, digest, availability, status, triggers and args.",
-        },
-        MemberDoc {
-            name: "history",
-            params: &[
-                Param::optional(
-                    NAME_PARAM,
-                    Type::Str,
-                    Fallback::Null,
-                    "Keeps only this hook's firings.",
-                ),
-                Param::optional(
-                    FIRE_ID_PARAM,
-                    Type::Str,
-                    Fallback::Null,
-                    "One firing to show in full.",
-                ),
-                Param::optional(
-                    LIMIT_PARAM,
-                    Type::Int,
-                    Fallback::Null,
-                    "Firings to list: 20 when left out, at most 50.",
-                ),
-            ],
-            returns: Type::Any,
-            replay_safe: true,
-            read_first: false,
-            page: "This session's newest firings with their status, only `name`'s when given, at most `limit` (20 by default, at most 50). With `fire_id`, one firing's event and actions, log lines included, with its error and state patch.",
-        },
-        MemberDoc {
-            name: "arm",
-            params: &[NAME, HOOK_SOURCE, HOOK_PROMPT, HOOK_META, HOOK_ARGS],
-            returns: Type::Dict,
-            replay_safe: false,
-            read_first: false,
-            page: "Registers and arms `name`: pass `source`, or `prompt` with `meta`. Without either, arms the registered hook again. A changed source, prompt or header makes a new digest that needs its own approval. Returns its hook snapshot.",
-        },
-        MemberDoc {
-            name: "disarm",
-            params: &[NAME],
-            returns: Type::Dict,
-            replay_safe: false,
-            read_first: false,
-            page: "Disarms the hook and drops its queued firings and deliveries. Needs no prompt, though a user deny or ask rule still applies. Returns its hook snapshot.",
-        },
-    ],
-};
-
 /// A tool-backed module as one run sees it: the tool's availability is taken when the run starts.
 pub struct ToolModule {
     backing: &'static ToolBacking,
@@ -2560,17 +2441,6 @@ impl ToolModule {
 
     pub fn host(ctx: &ToolContext) -> Self {
         Self::of(ctx, &HOST, HOST_UNAVAILABLE, true)
-    }
-
-    pub fn hook(ctx: &ToolContext) -> Self {
-        let runtime = ctx
-            .session_id
-            .as_ref()
-            .is_some_and(|session| HookHandle::lookup(session.id()).is_some());
-        match runtime {
-            true => Self::of(ctx, &HOOK, HOOK_DISABLED, true),
-            false => Self::of(ctx, &HOOK, hook::UNAVAILABLE, false),
-        }
     }
 
     pub fn browser(ctx: &ToolContext) -> Self {
@@ -2736,7 +2606,6 @@ mod tests {
     #[test_case(&PDF ; "pdf")]
     #[test_case(&DOCS ; "docs")]
     #[test_case(&HOST ; "host")]
-    #[test_case(&HOOK ; "hook")]
     #[test_case(&BROWSER ; "browser")]
     fn every_documented_member_is_a_tool_call(backing: &ToolBacking) {
         let documented: Vec<&str> = backing.doc.member_names().collect();
@@ -2762,14 +2631,14 @@ mod tests {
     #[test]
     fn a_call_becomes_the_tools_input_with_its_action() {
         let module = ToolModule {
-            backing: &HOOK,
+            backing: &BROWSER,
             unavailable: None,
         };
         let call = ScriptCall {
-            namespace: Some(HOOK_MODULE.to_owned()),
-            name: "arm".to_owned(),
-            args: vec![json!("review")],
-            kwargs: [("args".to_owned(), json!({"count": 3}))]
+            namespace: Some(BROWSER_MODULE.to_owned()),
+            name: "navigate".to_owned(),
+            args: vec![json!("https://example.com")],
+            kwargs: [("tab".to_owned(), json!("tab_docs"))]
                 .into_iter()
                 .collect(),
             timeout: None,
@@ -2777,17 +2646,17 @@ mod tests {
         };
         let ctx = stub_ctx(&AgentMode::Build);
         let Prepared::Tool(plan) = module.prepare(&ctx, call) else {
-            panic!("a hook call runs the hook tool");
+            panic!("a browser call runs the browser tool");
         };
-        assert_eq!(plan.tool, HOOK_TOOL_NAME);
+        assert_eq!(plan.tool, browser::NAME);
         assert_eq!(
             plan.input,
-            json!({"action": "arm", "name": "review", "args": {"count": 3}})
+            json!({"action": "navigate", "url": "https://example.com", "tab": "tab_docs"})
         );
-        assert_eq!(plan.row.called_as, "hooks.arm");
+        assert_eq!(plan.row.called_as, "browser.navigate");
         assert_eq!(
             plan.row.input,
-            json!({"name": "review", "args": {"count": 3}})
+            json!({"url": "https://example.com", "tab": "tab_docs"})
         );
     }
 

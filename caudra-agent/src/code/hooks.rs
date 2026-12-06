@@ -1,0 +1,1143 @@
+//! The `hooks` module: arms, lists, disarms and reads the history of this session's hooks.
+//! Arming is a write the gateway authorizes under `hook:<name>` with the whole registration as
+//! the permission input; the other calls touch only this session's own hooks and ask nothing.
+
+use std::fs;
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use caudra_config::Feature;
+use caudra_hooks::meta::MAX_SOURCE_BYTES;
+use caudra_hooks::request::{HookError, HookRequest, HookResponse};
+use caudra_hooks::snapshot::{ArmOrigin, Availability, HookSnapshot, HookStatus, PauseLatch};
+use caudra_hooks::spec::{HookAction, HookSpec};
+use serde::Deserialize;
+use serde_json::{Map, Value, json};
+
+use super::args::{bind, count, required_text};
+use super::gateway::Permission;
+use super::module::{
+    AbsentModule, CallFailure, CallRun, HostCallPlan, HostModule, MemberDoc, ModuleDoc, Prepared,
+};
+use super::names::HOOK_MODULE;
+use super::output::CodeCall;
+use super::runner::{ScriptCall, ScriptError, ScriptErrorKind};
+use super::types::{Fallback, NamedType, Param, Side, Type};
+use crate::hooks::authorization::{ArmApproval, ArmReview, arm_identity, arm_intent, arm_tool};
+use crate::hooks::handle::HookHandle;
+use crate::hooks::manager::NEEDS_APPROVAL_PREFIX;
+use crate::mcp::output::{McpBlock, McpOutput};
+use crate::permissions::{
+    DECISION_SOURCE_USER_ALWAYS, DECISION_SOURCE_USER_ONCE, DECISION_SOURCE_USER_SESSION,
+};
+use crate::tools::{ToolAudience, ToolContext, ToolFailure};
+
+pub const EXPERIMENT_OFF: &str =
+    "hooks are off: set `[experimental] hooks = true` in the global caudra.toml to use them";
+pub const NO_RUNTIME: &str = "hooks are unavailable: this session has no hook runtime, which only a saved session's main agent has";
+const ARM: &str = "arm";
+const LIST: &str = "list";
+const DISARM: &str = "disarm";
+const HISTORY: &str = "history";
+const SPEC: &str = "spec";
+const ID: &str = "id";
+const LIMIT: &str = "limit";
+const NAME_FIELD: &str = "name";
+const DESCRIPTION_FIELD: &str = "description";
+const TRIGGERS_FIELD: &str = "triggers";
+const ARGS_FIELD: &str = "args";
+const LIMITS_FIELD: &str = "limits";
+const EXPIRES_FIELD: &str = "expires";
+const TIMEZONE_FIELD: &str = "timezone";
+const TYPE_FIELD: &str = "type";
+const PROMPT_KEY: &str = "prompt";
+const SOURCE_KEY: &str = "source";
+const FILE_KEY: &str = "file";
+const ARG_STRING: &str = "string";
+const ARG_INT: &str = "int";
+const ARG_FLOAT: &str = "float";
+const ARG_BOOL: &str = "bool";
+const ARG_LIST: &str = "list";
+const DISARMED: &str = "disarmed";
+const ACTION_SHAPE: &str =
+    "spec.action must be { prompt: string } or { source: string | { file: string } }";
+const ARG_SHAPE: &str = "an arg must be a string, a number, true or false, or a list of strings";
+const FILE_OUTSIDE: &str = "must name a file inside the session's working directory";
+const FILE_TOO_LARGE: &str = "is larger than a hook's source may be";
+const UNEXPECTED_RESPONSE: &str =
+    "the hook runtime answered with something this call does not read";
+/// The decision sources of a person's answer to the arming's prompt. Any other source settled it
+/// without one.
+const PERSON_SOURCES: [&str; 3] = [
+    DECISION_SOURCE_USER_ONCE,
+    DECISION_SOURCE_USER_SESSION,
+    DECISION_SOURCE_USER_ALWAYS,
+];
+
+const KIND: &str = "kind";
+const STRINGS: Type = Type::List(&Type::Str);
+const AFTER: Param = Param::optional(
+    "after",
+    Type::Str,
+    Fallback::Null,
+    "How long the state must last first, such as \"10m\".",
+);
+
+static ON: NamedType = NamedType {
+    name: "On",
+    side: Side::Input,
+    ty: Type::Union(&[
+        Type::Object(&[
+            Param::required(KIND, Type::OneOf(&["schedule"]), ""),
+            Param::required(
+                "cron",
+                Type::Str,
+                "Five-field cron, such as \"0 9 * * 1-5\".",
+            ),
+            Param::optional(
+                "catch_up",
+                Type::OneOf(&["once", "skip"]),
+                Fallback::Null,
+                "",
+            ),
+        ]),
+        Type::Object(&[Param::required(KIND, Type::OneOf(&["idle"]), ""), AFTER]),
+        Type::Object(&[
+            Param::required(KIND, Type::OneOf(&["needs_input"]), ""),
+            AFTER,
+            Param::optional(
+                "inputs",
+                Type::List(&Type::OneOf(&[
+                    "permission",
+                    "question",
+                    "plan",
+                    "auth",
+                    "plugin",
+                    "messages",
+                    "autopilot",
+                ])),
+                Fallback::Null,
+                "",
+            ),
+        ]),
+        Type::Object(&[
+            Param::required(KIND, Type::OneOf(&["goal_finished"]), ""),
+            Param::optional(
+                "verdicts",
+                Type::List(&Type::OneOf(&["met", "impossible", "cleared", "stalled"])),
+                Fallback::Null,
+                "",
+            ),
+        ]),
+        Type::Object(&[
+            Param::required(KIND, Type::OneOf(&["message_received"]), ""),
+            Param::optional("senders", STRINGS, Fallback::Null, ""),
+            Param::optional("topics", STRINGS, Fallback::Null, ""),
+            Param::optional(
+                "audiences",
+                Type::List(&Type::OneOf(&["direct", "topic", "broadcast"])),
+                Fallback::Null,
+                "",
+            ),
+            Param::optional(
+                "from_hooks",
+                Type::Bool,
+                Fallback::Null,
+                "Also fire on mail other hooks sent.",
+            ),
+        ]),
+        Type::Object(&[
+            Param::required(KIND, Type::OneOf(&["work_finished"]), ""),
+            Param::optional("groups", STRINGS, Fallback::Null, ""),
+            Param::optional(
+                "states",
+                Type::List(&Type::OneOf(&[
+                    "completed",
+                    "failed",
+                    "cancelled",
+                    "paused",
+                ])),
+                Fallback::Null,
+                "",
+            ),
+        ]),
+        Type::Object(&[
+            Param::required(KIND, Type::OneOf(&["commission_finished"]), ""),
+            Param::optional("assignees", STRINGS, Fallback::Null, ""),
+            Param::optional(
+                "states",
+                Type::List(&Type::OneOf(&[
+                    "completed",
+                    "failed",
+                    "deadline_exceeded",
+                    "declined",
+                    "cancelled",
+                ])),
+                Fallback::Null,
+                "",
+            ),
+        ]),
+        Type::Object(&[Param::required(KIND, Type::OneOf(&["armed"]), "")]),
+    ]),
+};
+
+static SPEC_TYPE: NamedType = NamedType {
+    name: "Spec",
+    side: Side::Input,
+    ty: Type::Object(&[
+        Param::required(
+            NAME_FIELD,
+            Type::Str,
+            "Lowercase letters, digits and dashes.",
+        ),
+        Param::optional(
+            DESCRIPTION_FIELD,
+            Type::Str,
+            Fallback::Null,
+            "One line for the reminder and /hooks; the name when left out.",
+        ),
+        Param::required(
+            "on",
+            Type::List(&Type::Named(&ON)),
+            "The events that fire it.",
+        ),
+        Param::required(
+            "action",
+            Type::Union(&[
+                Type::Object(&[Param::required(PROMPT_KEY, Type::Str, "")]),
+                Type::Object(&[Param::required(
+                    SOURCE_KEY,
+                    Type::Union(&[
+                        Type::Str,
+                        Type::Object(&[Param::required(FILE_KEY, Type::Str, "")]),
+                    ]),
+                    "",
+                )]),
+            ]),
+            "Fixed text the session receives, or a TypeScript handler body.",
+        ),
+        Param::optional(
+            ARGS_FIELD,
+            Type::Dict,
+            Fallback::Null,
+            "Values the handler reads as `args`.",
+        ),
+        Param::optional(
+            LIMITS_FIELD,
+            Type::Object(&[
+                Param::optional("max_per_hour", Type::Int, Fallback::Null, ""),
+                Param::optional("max_turns_per_hour", Type::Int, Fallback::Null, ""),
+                Param::optional("cooldown", Type::Str, Fallback::Null, ""),
+            ]),
+            Fallback::Null,
+            "",
+        ),
+        Param::optional(
+            EXPIRES_FIELD,
+            Type::Str,
+            Fallback::Null,
+            "Disarms after this long, at most \"30d\".",
+        ),
+        Param::optional(
+            TIMEZONE_FIELD,
+            Type::Str,
+            Fallback::Null,
+            "IANA zone for schedules and now().",
+        ),
+    ]),
+};
+
+static HOOK_TYPE: NamedType = NamedType {
+    name: "Hook",
+    side: Side::Output,
+    ty: Type::Object(&[
+        Param::required(ID, Type::Str, ""),
+        Param::required(NAME_FIELD, Type::Str, ""),
+        Param::required(KIND, Type::OneOf(&[PROMPT_KEY, SOURCE_KEY]), ""),
+        Param::required("events", STRINGS, ""),
+        Param::required("digest", Type::Str, ""),
+        Param::required("armed", Type::Bool, ""),
+        Param::required("paused", Type::Bool, ""),
+        Param::optional("reason", Type::Str, Fallback::Null, ""),
+        Param::optional("next", Type::Int, Fallback::Null, ""),
+        Param::optional("last", Type::Dict, Fallback::Null, ""),
+    ]),
+};
+
+const ID_PARAM: Param = Param::required(ID, Type::Str, "The hook's id, its name.");
+
+pub static DOC: ModuleDoc = ModuleDoc {
+    cues: &[
+        "hook",
+        "automate",
+        "schedule",
+        "trigger",
+        "remind",
+        "recurring",
+        "idle",
+        "every morning",
+        "every hour",
+    ],
+    namespace: HOOK_MODULE,
+    summary: "`hooks`: prompts or handlers this session runs on a schedule or a session event; reminders, idle triggers, arming, disarming",
+    page: "This session's hooks: a fixed prompt or a short TypeScript handler that runs when one of its events fires, such as the session going idle, a goal finishing or a schedule coming due. A hook belongs to one session and acts only while that session is open. An app runs with no session open, or has a UI or webhook. Arming asks for permission unless YOLO, an allow rule or autopilot settles it; plan and read-only modes refuse it. Listing, history and disarming ask nothing. Times are Unix milliseconds. Tell the user what you armed. The `caudra-hooks` skill has the handler's functions and examples.",
+    members: &[
+        MemberDoc {
+            name: ARM,
+            params: &[Param::required(
+                SPEC,
+                Type::Union(&[Type::Named(&SPEC_TYPE), Type::Str]),
+                "The hook to arm, or the id of one this session registered, to arm it again.",
+            )],
+            returns: Type::Object(&[
+                Param::required(ID, Type::Str, ""),
+                Param::required("digest", Type::Str, ""),
+                Param::optional("next", Type::Int, Fallback::Null, ""),
+            ]),
+            replay_safe: false,
+            read_first: false,
+            page: "Registers the hook and arms it, replacing an earlier one of the same name. `action.source` is a handler body: `event`, `args` and `state` are in scope, with `message`, `set_goal`, `notify`, `log`, `now`, `git_compare`, `skip` and `done`. `{ file }` reads the handler once, now, from a path relative to the session's working directory. Each arg's type comes from its value. The prompt shows the whole registration; another source, prompt, event, limit or arg makes a new digest that needs its own approval. Returns the id, the digest and the next scheduled firing.",
+        },
+        MemberDoc {
+            name: LIST,
+            params: &[],
+            returns: Type::List(&Type::Named(&HOOK_TYPE)),
+            replay_safe: true,
+            read_first: false,
+            page: "Every hook this session registered: its events, digest, whether it is armed or paused and why (\"needs approval\" once current permissions would no longer arm it silently), its next firing and its last outcome.",
+        },
+        MemberDoc {
+            name: DISARM,
+            params: &[ID_PARAM],
+            returns: Type::Any,
+            replay_safe: false,
+            read_first: false,
+            page: "Disarms the hook and drops its queued firings and deliveries. Works in every mode.",
+        },
+        MemberDoc {
+            name: HISTORY,
+            params: &[
+                ID_PARAM,
+                Param::optional(
+                    LIMIT,
+                    Type::Int,
+                    Fallback::Int(20),
+                    "Firings to list, at most 50.",
+                ),
+            ],
+            returns: Type::List(&Type::Dict),
+            replay_safe: true,
+            read_first: false,
+            page: "The hook's newest firings first, each with its event kind, status, reason, error with its line, and times.",
+        },
+    ],
+};
+
+/// This session's hooks when its runtime runs, or why a call cannot reach them.
+pub fn module(ctx: &ToolContext) -> Arc<dyn HostModule> {
+    if !ctx.config.features.enabled(Feature::Hooks) {
+        return Arc::new(AbsentModule::new(&DOC, EXPERIMENT_OFF));
+    }
+    let handle = ctx
+        .session_id
+        .as_ref()
+        .filter(|_| ctx.audience == ToolAudience::MAIN)
+        .and_then(|session| HookHandle::lookup(session.id()));
+    match handle {
+        Some(handle) => Arc::new(HooksModule { handle }),
+        None => Arc::new(AbsentModule::new(&DOC, NO_RUNTIME)),
+    }
+}
+
+pub struct HooksModule {
+    handle: HookHandle,
+}
+
+impl HostModule for HooksModule {
+    fn doc(&self) -> &'static ModuleDoc {
+        &DOC
+    }
+
+    fn prepare(&self, ctx: &ToolContext, call: ScriptCall) -> Prepared {
+        let handle = self.handle.clone();
+        let planned = match call.name.as_str() {
+            ARM => return arm(ctx, &call, handle),
+            LIST => bind(LIST, &[], &call).map(|arguments| {
+                local_plan(LIST, arguments, move |_| async move {
+                    let pause = handle.state().session.controls.pause.clone();
+                    match handle.request_from_tool(HookRequest::List, None).await {
+                        Ok(HookResponse::Hooks(hooks)) => Ok(Value::Array(
+                            hooks
+                                .iter()
+                                .map(|hook| listed(hook, pause.as_ref()))
+                                .collect(),
+                        )),
+                        answer => Err(unexpected(answer)),
+                    }
+                })
+            }),
+            DISARM => bind(DISARM, &[ID], &call).and_then(|arguments| {
+                let name = required_text(&arguments, DISARM, ID)?;
+                Ok(local_plan(DISARM, arguments, move |_| async move {
+                    match handle
+                        .request_from_tool(HookRequest::Disarm { name }, None)
+                        .await
+                    {
+                        Ok(HookResponse::Hook(_)) => Ok(Value::Null),
+                        answer => Err(unexpected(answer)),
+                    }
+                }))
+            }),
+            HISTORY => bind(HISTORY, &[ID, LIMIT], &call).and_then(|arguments| {
+                let request = HookRequest::History {
+                    name: Some(required_text(&arguments, HISTORY, ID)?),
+                    fire_id: None,
+                    limit: count(&arguments, HISTORY, LIMIT)?,
+                };
+                Ok(local_plan(HISTORY, arguments, move |_| async move {
+                    match handle.request_from_tool(request, None).await {
+                        Ok(HookResponse::Firings(firings)) => Ok(json!(firings)),
+                        answer => Err(unexpected(answer)),
+                    }
+                }))
+            }),
+            other => Err(ScriptError::new(
+                ScriptErrorKind::Attribute,
+                DOC.no_member(other),
+            )),
+        };
+        Prepared::Plan(planned.map(Box::new))
+    }
+}
+
+/// What an arming registers: a spec read from the call, or none to arm the registered one again.
+enum Arming {
+    Again(String),
+    New(Box<NewHook>),
+}
+
+struct NewHook {
+    name: String,
+    meta: Value,
+    action: Action,
+    args: Map<String, Value>,
+}
+
+enum Action {
+    Prompt(String),
+    Source(String),
+    File(String),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SpecInput {
+    name: String,
+    description: Option<String>,
+    on: Vec<Value>,
+    action: Value,
+    #[serde(default)]
+    args: Map<String, Value>,
+    limits: Option<Value>,
+    expires: Option<String>,
+    timezone: Option<String>,
+}
+
+/// Reviews the arming once its source is read, then plans it as a write under `hook:<name>`
+/// whose permission input is the whole registration.
+fn arm(ctx: &ToolContext, call: &ScriptCall, handle: HookHandle) -> Prepared {
+    let arming = match bind(ARM, &[SPEC], call).and_then(|arguments| parse_arming(&arguments)) {
+        Ok(arming) => arming,
+        Err(error) => return Prepared::Plan(Err(error)),
+    };
+    let cwd = ctx.permissions.project_cwd();
+    Prepared::Later(Box::pin(async move {
+        let (name, spec, args) = match arming {
+            Arming::Again(name) => (name, None, None),
+            Arming::New(hook) => {
+                let NewHook {
+                    name,
+                    meta,
+                    action,
+                    args,
+                } = *hook;
+                let action = match action {
+                    Action::Prompt(text) => HookAction::Prompt(text),
+                    Action::Source(text) => HookAction::Source(text),
+                    Action::File(path) => {
+                        HookAction::Source(smol::unblock(move || read_source(&cwd, &path)).await?)
+                    }
+                };
+                let spec = HookSpec {
+                    action,
+                    meta: Some(meta),
+                };
+                (name, Some(Box::new(spec)), Some(Value::Object(args)))
+            }
+        };
+        let review = handle
+            .review(name.clone(), spec.clone(), args.clone())
+            .await
+            .map_err(thrown)?;
+        let permission =
+            Permission::ask(arm_tool(), arm_intent(review.scope()), Some(arm_identity()))
+                .with_context(format!("Arms the hook `{name}` in this session"));
+        let row = row(ARM, review.input.clone());
+        let request = HookRequest::Arm {
+            name: name.clone(),
+            spec,
+            args,
+            origin: ArmOrigin::Manual,
+        };
+        Ok(Box::new(HostCallPlan {
+            row,
+            permission,
+            read_only: false,
+            run: Box::new(move |ctx| {
+                Box::pin(async move {
+                    let approval = approval(&ctx, review);
+                    let value = match handle.request_from_tool(request, approval).await {
+                        Ok(HookResponse::Hook(hook)) => {
+                            json!({ ID: name, "digest": &hook.digest, "next": next_firing(&hook) })
+                        }
+                        answer => return Err(unexpected(answer)),
+                    };
+                    Ok(answered(value))
+                })
+            }),
+        }))
+    }))
+}
+
+/// What the gateway settled the reviewed arming with, taken once: `None` when nothing let it
+/// through, which the runtime refuses.
+fn approval(ctx: &ToolContext, review: ArmReview) -> Option<ArmApproval> {
+    let by = ctx
+        .tool_use_id
+        .as_deref()
+        .and_then(|id| ctx.permissions.take_arm_settlement(id))?;
+    Some(ArmApproval {
+        registration: review.registration,
+        silent: (!PERSON_SOURCES.contains(&by)).then(|| by.to_owned()),
+    })
+}
+
+fn parse_arming(arguments: &Map<String, Value>) -> Result<Arming, ScriptError> {
+    let spec = arguments.get(SPEC).cloned().unwrap_or(Value::Null);
+    if let Value::String(name) = spec {
+        return Ok(Arming::Again(name));
+    }
+    let input: SpecInput = serde_json::from_value(spec)
+        .map_err(|error| value_error(format!("{ARM}() {SPEC}: {error}")))?;
+    let action = parse_action(input.action)?;
+    let mut meta = Map::new();
+    meta.insert(NAME_FIELD.into(), json!(input.name));
+    meta.insert(
+        DESCRIPTION_FIELD.into(),
+        json!(input.description.unwrap_or_else(|| input.name.clone())),
+    );
+    meta.insert(TRIGGERS_FIELD.into(), Value::Array(input.on));
+    meta.insert(ARGS_FIELD.into(), Value::Object(declared(&input.args)?));
+    for (field, value) in [
+        (LIMITS_FIELD, input.limits),
+        (EXPIRES_FIELD, input.expires.map(Value::String)),
+        (TIMEZONE_FIELD, input.timezone.map(Value::String)),
+    ] {
+        if let Some(value) = value {
+            meta.insert(field.into(), value);
+        }
+    }
+    Ok(Arming::New(Box::new(NewHook {
+        name: input.name,
+        meta: Value::Object(meta),
+        action,
+        args: input.args,
+    })))
+}
+
+fn parse_action(action: Value) -> Result<Action, ScriptError> {
+    let shape = || value_error(ACTION_SHAPE);
+    let Value::Object(mut fields) = action else {
+        return Err(shape());
+    };
+    if fields.len() != 1 {
+        return Err(shape());
+    }
+    match (fields.remove(PROMPT_KEY), fields.remove(SOURCE_KEY)) {
+        (Some(Value::String(text)), None) => Ok(Action::Prompt(text)),
+        (None, Some(Value::String(text))) => Ok(Action::Source(text)),
+        (None, Some(Value::Object(mut source))) if source.len() == 1 => {
+            match source.remove(FILE_KEY) {
+                Some(Value::String(path)) => Ok(Action::File(path)),
+                _ => Err(shape()),
+            }
+        }
+        _ => Err(shape()),
+    }
+}
+
+/// The declaration of each arg, typed by its value. Every arg is required, since the call
+/// gives them all.
+fn declared(args: &Map<String, Value>) -> Result<Map<String, Value>, ScriptError> {
+    args.iter()
+        .map(|(name, value)| {
+            let kind = match value {
+                Value::String(_) => ARG_STRING,
+                Value::Bool(_) => ARG_BOOL,
+                Value::Number(number) if number.is_f64() => ARG_FLOAT,
+                Value::Number(_) => ARG_INT,
+                Value::Array(items) if items.iter().all(Value::is_string) => ARG_LIST,
+                _ => return Err(value_error(format!("{ARGS_FIELD}.{name}: {ARG_SHAPE}"))),
+            };
+            Ok((name.clone(), json!({ TYPE_FIELD: kind })))
+        })
+        .collect()
+}
+
+/// The handler at `path` relative to `cwd`, read once and bounded, and only from inside `cwd`.
+fn read_source(cwd: &Path, path: &str) -> Result<String, ScriptError> {
+    let refused = |reason: &str| value_error(format!("{SOURCE_KEY}.{FILE_KEY} {path:?} {reason}"));
+    let failed = |error: io::Error| refused(&error.to_string());
+    let root = cwd.canonicalize().map_err(failed)?;
+    let resolved: PathBuf = root.join(path).canonicalize().map_err(failed)?;
+    if !resolved.starts_with(&root) {
+        return Err(refused(FILE_OUTSIDE));
+    }
+    let limit = u64::try_from(MAX_SOURCE_BYTES).unwrap_or(u64::MAX);
+    let mut text = String::new();
+    fs::File::open(&resolved)
+        .and_then(|file| file.take(limit + 1).read_to_string(&mut text))
+        .map_err(failed)?;
+    if text.len() > MAX_SOURCE_BYTES {
+        return Err(refused(FILE_TOO_LARGE));
+    }
+    Ok(text)
+}
+
+/// One hook as `list()` answers it.
+fn listed(hook: &HookSnapshot, pause: Option<&PauseLatch>) -> Value {
+    let armed = matches!(hook.availability, Availability::Armed);
+    let reason = match (&hook.availability, hook.status) {
+        (Availability::Invalid { reason }, _) => Some(reason.clone()),
+        (Availability::Armed, HookStatus::Paused) => pause.map(|latch| latch.reason.clone()),
+        (Availability::Armed, _) => None,
+        (Availability::Available, _) => Some(
+            hook.last_firing
+                .as_ref()
+                .and_then(|firing| firing.reason.clone())
+                .filter(|reason| reason.starts_with(NEEDS_APPROVAL_PREFIX))
+                .unwrap_or_else(|| DISARMED.to_owned()),
+        ),
+    };
+    let last = hook.last_firing.as_ref().map(|firing| {
+        json!({
+            "at": firing.finished_at.or(firing.started_at).unwrap_or(firing.queued_at),
+            "outcome": firing.status.to_string(),
+            "reason": firing.reason,
+        })
+    });
+    let events: Vec<Value> = hook
+        .triggers
+        .iter()
+        .map(|trigger| json!(trigger.kind))
+        .collect();
+    json!({
+        ID: hook.name,
+        NAME_FIELD: hook.name,
+        KIND: hook.kind.as_str(),
+        "events": events,
+        "digest": hook.digest,
+        "armed": armed,
+        "paused": !armed || hook.status == HookStatus::Paused,
+        "reason": reason,
+        "next": next_firing(hook),
+        "last": last,
+    })
+}
+
+fn next_firing(hook: &HookSnapshot) -> Option<i64> {
+    hook.triggers
+        .iter()
+        .filter_map(|trigger| trigger.next_due.or(trigger.after_until))
+        .min()
+}
+
+/// A call that touches only this session's own hooks, so every mode may make it and it asks
+/// nothing.
+fn local_plan<F>(
+    member: &str,
+    arguments: Map<String, Value>,
+    run: impl FnOnce(ToolContext) -> F + Send + 'static,
+) -> HostCallPlan
+where
+    F: Future<Output = Result<Value, CallFailure>> + Send + 'static,
+{
+    let run: CallRun = Box::new(move |ctx| {
+        let answer = run(ctx);
+        Box::pin(async move { answer.await.map(answered) })
+    });
+    HostCallPlan {
+        row: row(member, Value::Object(arguments)),
+        permission: Permission::none(),
+        read_only: true,
+        run,
+    }
+}
+
+fn row(member: &str, input: Value) -> CodeCall {
+    CodeCall {
+        server: HOOK_MODULE.to_owned(),
+        tool: member.to_owned(),
+        called_as: format!("{HOOK_MODULE}.{member}"),
+        input,
+        ..CodeCall::default()
+    }
+}
+
+fn answered(value: Value) -> (McpOutput, Value) {
+    let text = serde_json::to_string_pretty(&value).unwrap_or_default();
+    let output = McpOutput {
+        blocks: vec![McpBlock::Text { text }],
+        structured: Some(value.clone()),
+        ..McpOutput::default()
+    };
+    (output, value)
+}
+
+fn unexpected(answer: Result<HookResponse, HookError>) -> CallFailure {
+    match answer {
+        Ok(_) => CallFailure::new(ToolFailure::Other, UNEXPECTED_RESPONSE.to_owned()),
+        Err(error) => CallFailure::new(failure_of(&error), error.to_string()),
+    }
+}
+
+fn failure_of(error: &HookError) -> ToolFailure {
+    match error {
+        HookError::UnknownHook { .. } | HookError::UnknownFiring { .. } => ToolFailure::NotFound,
+        HookError::Invalid { .. } | HookError::Args { .. } => ToolFailure::InvalidInput,
+        HookError::Refused { .. } => ToolFailure::Denied,
+        HookError::Unavailable
+        | HookError::NotWaiting { .. }
+        | HookError::SessionNotSaved { .. }
+        | HookError::Storage(_)
+        | HookError::Internal(_) => ToolFailure::Other,
+    }
+}
+
+/// What a review that refused the arming throws before the call has a row.
+fn thrown(error: HookError) -> ScriptError {
+    let kind = match error {
+        HookError::UnknownHook { .. } | HookError::Invalid { .. } | HookError::Args { .. } => {
+            ScriptErrorKind::Value
+        }
+        HookError::Refused { .. } => ScriptErrorKind::Permission,
+        _ => ScriptErrorKind::Runtime,
+    };
+    ScriptError::new(kind, error.to_string())
+}
+
+fn value_error(message: impl Into<String>) -> ScriptError {
+    ScriptError::new(ScriptErrorKind::Value, message)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use caudra_config::{Effect, FeatureFlags, PermissionRule, PermissionsConfig};
+    use caudra_storage::sessions::SessionDatabase;
+    use futures_lite::future;
+    use tempfile::TempDir;
+    use test_case::test_case;
+
+    use super::*;
+    use crate::code::gateway::Gateway;
+    use crate::code::runner::{ScriptHost, ScriptReply};
+    use crate::hooks::authorization::ArmAuthorization;
+    use crate::hooks::testing::HookFixture;
+    use crate::permissions::{
+        PermissionAnswer, PermissionManager, PermissionMode, PermissionRequest,
+    };
+    use crate::tools::READ_ONLY_TOOL_RESTRICTED;
+    use crate::tools::test_support::stub_ctx_with_permissions;
+    use crate::{AgentEvent, AgentMode, Envelope, EventSender};
+
+    const HOOK_NAME: &str = "reviewed";
+    const ARM_SCOPE: &str = "hook:reviewed";
+    const CALL_ID: &str = "code-1";
+    const PLAN_FILE: &str = "/tmp/caudra-plan.md";
+    const PROMPT_TEXT: &str = "Run the tests.";
+    const OTHER_PROMPT: &str = "Run the linter.";
+    const IDLE: &str = "idle";
+    const HANDLER: &str = "await log(\"checked\");\n";
+    const HANDLER_FILE: &str = "hooks/check.ts";
+    const IDLE_FIELDS: &str = r#"triggers: [{ kind: "idle" }]"#;
+    const REGISTRATION: &str = "registration";
+    const PROMPT_EXPECTED: &str = "the arming must wait for permission";
+    const NO_PROMPT_EXPECTED: &str = "the arming must settle without a prompt";
+    const ARMED_BY_WHOM: &str =
+        "an arming must keep whether a person approved it or the rules settled it";
+
+    /// How the session's permissions settle a `hooks.arm` call.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Settled {
+        /// It prompts, and the person answers allow or deny.
+        Prompted(bool),
+        Silently,
+        /// It is refused without a prompt.
+        Refused,
+    }
+
+    struct Armer {
+        gateway: Gateway,
+        permissions: Arc<PermissionManager>,
+        events: flume::Receiver<Envelope>,
+    }
+
+    impl Armer {
+        /// A gateway for `fixture`'s session in `agent` and `mode`, with `rule` on arming
+        /// [`HOOK_NAME`].
+        fn new(
+            fixture: &HookFixture,
+            agent: AgentMode,
+            mode: PermissionMode,
+            rule: Option<Effect>,
+        ) -> Self {
+            let config = PermissionsConfig {
+                rules: rule
+                    .map(|effect| PermissionRule {
+                        tool: arm_tool(),
+                        scope: Some(ARM_SCOPE.into()),
+                        effect,
+                    })
+                    .into_iter()
+                    .collect(),
+                ..PermissionsConfig::default()
+            };
+            let permissions = Arc::new(PermissionManager::new_nonpersistent(
+                config,
+                fixture.project(),
+                Arc::default(),
+            ));
+            permissions.set_session_mode(Some(mode));
+            let (tx, events) = flume::unbounded();
+            let mut ctx = stub_ctx_with_permissions(&agent, Arc::clone(&permissions));
+            ctx.config.features = FeatureFlags::all();
+            ctx.session_id = Some(fixture.session_id().into());
+            ctx.event_tx = EventSender::new(tx, 0);
+            ctx.answers = Some(Arc::default());
+            ctx.tool_use_id = Some(CALL_ID.into());
+            let gateway = Gateway::new(ctx.clone(), vec![module(&ctx)]);
+            Self {
+                gateway,
+                permissions,
+                events,
+            }
+        }
+
+        async fn call(&self, member: &str, args: Vec<Value>) -> ScriptReply {
+            self.gateway
+                .call(ScriptCall {
+                    namespace: Some(HOOK_MODULE.to_owned()),
+                    name: member.to_owned(),
+                    args,
+                    kwargs: Map::new(),
+                    timeout: None,
+                    key: None,
+                })
+                .reply()
+                .await
+        }
+
+        /// Arms `spec`, answering its prompt with `answer`, and hands back the prompt it showed.
+        async fn arm(
+            &self,
+            spec: Value,
+            answer: Option<PermissionAnswer>,
+        ) -> (ScriptReply, Option<PermissionRequest>) {
+            let mut call = std::pin::pin!(self.call(ARM, vec![spec]));
+            let Some(answer) = answer else {
+                let reply = call.await;
+                assert!(!self.prompted(), "{NO_PROMPT_EXPECTED}");
+                return (reply, None);
+            };
+            let request = loop {
+                let event = future::race(
+                    async { self.events.recv_async().await.unwrap().event },
+                    async { panic!("{PROMPT_EXPECTED}: {:?}", (&mut call).await) },
+                )
+                .await;
+                if let AgentEvent::PermissionRequest(request) = event {
+                    break request;
+                }
+            };
+            assert!(self.permissions.answer(&request.id, answer));
+            (call.await, Some(*request))
+        }
+
+        fn prompted(&self) -> bool {
+            self.events
+                .try_iter()
+                .any(|event| matches!(event.event, AgentEvent::PermissionRequest(_)))
+        }
+    }
+
+    fn prompt_spec(text: &str) -> Value {
+        json!({ NAME_FIELD: HOOK_NAME, "on": [{ KIND: IDLE }], "action": { PROMPT_KEY: text } })
+    }
+
+    /// Whether the arming the session keeps for [`HOOK_NAME`] was settled without a person.
+    fn armed_silently(fixture: &HookFixture) -> bool {
+        let row = SessionDatabase::open(fixture.state_dir())
+            .unwrap()
+            .load_hook_binding(fixture.session_id(), HOOK_NAME)
+            .unwrap()
+            .unwrap();
+        serde_json::from_str::<ArmAuthorization>(&row.authorization)
+            .unwrap()
+            .silent
+            .is_some()
+    }
+
+    fn plan() -> AgentMode {
+        AgentMode::Plan(PathBuf::from(PLAN_FILE))
+    }
+
+    #[test_case(PermissionMode::Ask, AgentMode::Build, None, Settled::Prompted(true); "default_mode_prompts_and_arms_once_allowed")]
+    #[test_case(PermissionMode::Ask, AgentMode::Build, None, Settled::Prompted(false); "default_mode_prompts_and_a_denial_refuses")]
+    #[test_case(PermissionMode::Ask, AgentMode::Build, Some(Effect::Allow), Settled::Silently; "an_allow_rule_arms_without_a_prompt")]
+    #[test_case(PermissionMode::Yolo, AgentMode::Build, None, Settled::Silently; "yolo_arms_without_a_prompt")]
+    #[test_case(PermissionMode::Yolo, AgentMode::Build, Some(Effect::Deny), Settled::Refused; "a_deny_rule_refuses_even_in_yolo")]
+    #[test_case(PermissionMode::Yolo, plan(), None, Settled::Refused; "plan_mode_refuses")]
+    #[test_case(PermissionMode::Yolo, AgentMode::ReadOnly, None, Settled::Refused; "a_read_only_policy_refuses")]
+    fn arming_obeys_permissions(
+        mode: PermissionMode,
+        agent: AgentMode,
+        rule: Option<Effect>,
+        settled: Settled,
+    ) {
+        smol::block_on(async {
+            let fixture = HookFixture::default();
+            let runtime = fixture.spawn(&[]).await;
+            let handle = runtime.handle();
+            let armer = Armer::new(&fixture, agent, mode, rule);
+            let answer = match settled {
+                Settled::Prompted(true) => Some(PermissionAnswer::AllowOnce),
+                Settled::Prompted(false) => Some(PermissionAnswer::Deny),
+                Settled::Silently | Settled::Refused => None,
+            };
+
+            let (reply, request) = armer.arm(prompt_spec(PROMPT_TEXT), answer).await;
+
+            if let Some(request) = request {
+                let registration = request.input[REGISTRATION].as_str().unwrap();
+                assert_eq!(request.scopes, [format!("{ARM_SCOPE}@{registration}")]);
+                assert_eq!(request.input[PROMPT_KEY], PROMPT_TEXT);
+                assert_eq!(request.input["meta"][TRIGGERS_FIELD][0][KIND], IDLE);
+            }
+            let armed = matches!(settled, Settled::Prompted(true) | Settled::Silently);
+            assert_eq!(reply.is_ok(), armed, "{reply:?}");
+            assert_eq!(
+                handle.state().find(HOOK_NAME).and_then(|hook| hook.armed),
+                armed.then_some(ArmOrigin::Manual)
+            );
+            if let Ok(answer) = reply {
+                assert_eq!(answer[ID], HOOK_NAME);
+                assert!(answer["digest"].is_string(), "{answer}");
+                assert_eq!(
+                    armed_silently(&fixture),
+                    settled == Settled::Silently,
+                    "{ARMED_BY_WHOM}"
+                );
+            }
+            runtime.shutdown().await;
+        });
+    }
+
+    /// An approval remembered for the session covers that registration only: another prompt
+    /// is another digest, and asks again.
+    #[test]
+    fn a_changed_registration_asks_again_after_a_remembered_approval() {
+        smol::block_on(async {
+            let fixture = HookFixture::default();
+            let runtime = fixture.spawn(&[]).await;
+            let armer = Armer::new(&fixture, AgentMode::Build, PermissionMode::Ask, None);
+
+            let (first, _) = armer
+                .arm(
+                    prompt_spec(PROMPT_TEXT),
+                    Some(PermissionAnswer::AllowSession),
+                )
+                .await;
+            let (again, _) = armer.arm(prompt_spec(PROMPT_TEXT), None).await;
+            let (changed, request) = armer
+                .arm(prompt_spec(OTHER_PROMPT), Some(PermissionAnswer::Deny))
+                .await;
+
+            assert!(first.is_ok(), "{first:?}");
+            assert!(again.is_ok(), "{again:?}");
+            assert!(changed.is_err(), "{changed:?}");
+            assert_eq!(request.unwrap().input[PROMPT_KEY], OTHER_PROMPT);
+            runtime.shutdown().await;
+        });
+    }
+
+    /// Arming by id alone shows the prompt the whole registration it arms again.
+    #[test]
+    fn a_bare_rearm_shows_the_whole_registration() {
+        smol::block_on(async {
+            let fixture = HookFixture::default();
+            let runtime = fixture.spawn(&[]).await;
+            let armer = Armer::new(&fixture, AgentMode::Build, PermissionMode::Ask, None);
+
+            let (_, full) = armer
+                .arm(prompt_spec(PROMPT_TEXT), Some(PermissionAnswer::AllowOnce))
+                .await;
+            let (reply, bare) = armer
+                .arm(json!(HOOK_NAME), Some(PermissionAnswer::AllowOnce))
+                .await;
+
+            assert!(reply.is_ok(), "{reply:?}");
+            assert_eq!(bare.unwrap().input, full.unwrap().input);
+            runtime.shutdown().await;
+        });
+    }
+
+    /// `{ file }` is read when the call is made, and the prompt shows the text it read.
+    #[test]
+    fn a_handler_file_is_read_into_the_registration() {
+        smol::block_on(async {
+            let fixture = HookFixture::default();
+            let path = fixture.project().join(HANDLER_FILE);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, HANDLER).unwrap();
+            let runtime = fixture.spawn(&[]).await;
+            let armer = Armer::new(&fixture, AgentMode::Build, PermissionMode::Ask, None);
+            let spec = json!({
+                NAME_FIELD: HOOK_NAME,
+                "on": [{ KIND: IDLE }],
+                "action": { SOURCE_KEY: { FILE_KEY: HANDLER_FILE } },
+                ARGS_FIELD: { "count": 3 },
+            });
+
+            let (reply, request) = armer.arm(spec, Some(PermissionAnswer::AllowOnce)).await;
+
+            assert!(reply.is_ok(), "{reply:?}");
+            let input = request.unwrap().input;
+            assert_eq!(input[SOURCE_KEY], HANDLER);
+            assert_eq!(input[ARGS_FIELD], json!({ "count": 3 }));
+            runtime.shutdown().await;
+        });
+    }
+
+    /// Listing, history and disarming ask nothing and run in every mode; arming does not.
+    #[test_case(AgentMode::ReadOnly, LIST, true ; "read_only_lists")]
+    #[test_case(AgentMode::ReadOnly, HISTORY, true ; "read_only_reads_history")]
+    #[test_case(AgentMode::ReadOnly, DISARM, true ; "read_only_disarms")]
+    #[test_case(AgentMode::ReadOnly, ARM, false ; "read_only_refuses_arm")]
+    #[test_case(plan(), DISARM, true ; "plan_disarms")]
+    #[test_case(plan(), ARM, false ; "plan_refuses_arm")]
+    #[test_case(AgentMode::Build, DISARM, true ; "build_disarms_without_asking")]
+    fn only_arming_follows_the_mode(agent: AgentMode, member: &str, runs: bool) {
+        smol::block_on(async {
+            let fixture = HookFixture::default();
+            fixture.script(HOOK_NAME, IDLE_FIELDS, "");
+            let runtime = fixture.spawn(&[HOOK_NAME]).await;
+            let read_only = matches!(agent, AgentMode::ReadOnly);
+            let armer = Armer::new(&fixture, agent, PermissionMode::Ask, None);
+            let args = match member {
+                LIST => Vec::new(),
+                _ => vec![json!(HOOK_NAME)],
+            };
+
+            let reply = armer.call(member, args).await;
+
+            assert_eq!(reply.is_ok(), runs, "{reply:?}");
+            assert!(!armer.prompted());
+            if let Err(error) = reply {
+                assert_eq!(error.kind, ScriptErrorKind::Permission);
+                if read_only {
+                    assert!(
+                        error.message.starts_with(READ_ONLY_TOOL_RESTRICTED),
+                        "{error:?}"
+                    );
+                }
+            }
+            let state = runtime.handle().state();
+            assert_eq!(
+                state.find(HOOK_NAME).unwrap().armed.is_some(),
+                member != DISARM
+            );
+            runtime.shutdown().await;
+        });
+    }
+
+    #[test]
+    fn list_reports_events_digest_and_next_firing() {
+        smol::block_on(async {
+            let fixture = HookFixture::default();
+            let spec = fixture.script(HOOK_NAME, IDLE_FIELDS, "");
+            let runtime = fixture.spawn(&[HOOK_NAME]).await;
+            let armer = Armer::new(&fixture, AgentMode::Build, PermissionMode::Ask, None);
+
+            let listed = armer.call(LIST, Vec::new()).await.unwrap();
+
+            let hook = &listed[0];
+            assert_eq!(hook[ID], HOOK_NAME);
+            assert_eq!(hook["events"], json!([IDLE]));
+            assert_eq!(hook["digest"], spec.digest());
+            assert_eq!(
+                (&hook["armed"], &hook["paused"]),
+                (&json!(true), &json!(false))
+            );
+            runtime.shutdown().await;
+        });
+    }
+
+    #[test]
+    fn hooks_are_absent_while_the_experiment_is_off() {
+        let ctx = crate::tools::test_support::stub_ctx(&AgentMode::Build);
+        assert_eq!(module(&ctx).unavailable().as_deref(), Some(EXPERIMENT_OFF));
+    }
+
+    #[test_case(json!("text"), ARG_STRING ; "a_string")]
+    #[test_case(json!(3), ARG_INT ; "an_int")]
+    #[test_case(json!(0.5), ARG_FLOAT ; "a_float")]
+    #[test_case(json!(true), ARG_BOOL ; "a_bool")]
+    #[test_case(json!(["a", "b"]), ARG_LIST ; "a_list_of_strings")]
+    fn an_arg_is_typed_by_its_value(value: Value, kind: &str) {
+        let args = Map::from_iter([(ID.to_owned(), value)]);
+        assert_eq!(declared(&args).unwrap()[ID], json!({ TYPE_FIELD: kind }));
+    }
+
+    #[test_case(json!({ "a": 1 }) ; "an_object")]
+    #[test_case(json!([1]) ; "a_list_of_numbers")]
+    #[test_case(Value::Null ; "null")]
+    fn an_arg_of_another_shape_is_refused(value: Value) {
+        let args = Map::from_iter([(ID.to_owned(), value)]);
+        let error = declared(&args).unwrap_err();
+        assert!(error.message.ends_with(ARG_SHAPE), "{error:?}");
+    }
+
+    #[test_case(json!({ PROMPT_KEY: PROMPT_TEXT, SOURCE_KEY: HANDLER }) ; "both")]
+    #[test_case(json!({}) ; "neither")]
+    #[test_case(json!({ PROMPT_KEY: 1 }) ; "a_prompt_that_is_no_text")]
+    #[test_case(json!({ SOURCE_KEY: { "path": HANDLER_FILE } }) ; "a_source_object_without_file")]
+    fn an_action_of_another_shape_is_refused(action: Value) {
+        let error = parse_action(action).err().unwrap();
+        assert_eq!(error.message, ACTION_SHAPE);
+    }
+
+    #[test_case("../outside.ts", FILE_OUTSIDE ; "a_file_outside_the_working_directory")]
+    #[test_case("big.ts", FILE_TOO_LARGE ; "a_file_over_the_limit")]
+    fn a_handler_file_is_refused(path: &str, reason: &str) {
+        let root = TempDir::new().unwrap();
+        let cwd = root.path().join("project");
+        fs::create_dir(&cwd).unwrap();
+        fs::write(root.path().join("outside.ts"), HANDLER).unwrap();
+        fs::write(cwd.join("big.ts"), "x".repeat(MAX_SOURCE_BYTES + 1)).unwrap();
+        let error = read_source(&cwd, path).unwrap_err();
+        assert!(error.message.ends_with(reason), "{error:?}");
+    }
+}

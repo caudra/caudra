@@ -1,11 +1,20 @@
 //! How an arming is authorized: the exact registration it arms, the permission input every
 //! check weighs, and whether a person approved it or the rules settled it without asking.
 
+use std::collections::BTreeMap;
+
+use caudra_config::{CODE_TOOL_NAME, ToolKey};
+use caudra_hooks::spec::ARM_SCOPE_PREFIX;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::entry::HookEntry;
-use crate::tools::native::hook::ARM_SCOPE_PREFIX;
+use crate::permissions::{
+    PermissionExecutorKind, PermissionResource, PermissionResourceAccess, PermissionResourceKind,
+    PermissionRisk, PermissionSubject,
+};
+use crate::tools::native;
+use crate::tools::registry::{PermissionIntent, PermissionScopes};
 
 const ARM_ACTION: &str = "arm";
 const REGISTRATION_SEPARATOR: char = '@';
@@ -108,6 +117,49 @@ impl ArmAuthorization {
 /// `hook:<name>` rule covers every registration of the name.
 pub fn arm_scope(name: &str, registration: &str) -> String {
     format!("{ARM_SCOPE_PREFIX}{name}{REGISTRATION_SEPARATOR}{registration}")
+}
+
+/// The tool an arming asks as: the `code` tool, whose `hooks.arm` call arms.
+pub fn arm_tool() -> ToolKey {
+    ToolKey::native(CODE_TOOL_NAME)
+}
+
+/// Whether a decision on `tool` under `scopes` settled an arming.
+pub fn is_arming(tool: &ToolKey, scopes: &[String]) -> bool {
+    *tool == arm_tool()
+        && !scopes.is_empty()
+        && scopes
+            .iter()
+            .all(|scope| scope.starts_with(ARM_SCOPE_PREFIX))
+}
+
+/// What an arming under `scope` asks, the same at the prompt and at every recheck.
+pub fn arm_intent(scope: String) -> PermissionIntent {
+    PermissionIntent::new(
+        PermissionScopes::single(scope.clone()),
+        vec![PermissionResource {
+            kind: PermissionResourceKind::Custom {
+                name: CODE_TOOL_NAME.to_owned(),
+            },
+            value: scope,
+            access: Some(PermissionResourceAccess::Write),
+            protected: false,
+            requires_prompt: false,
+            attributes: BTreeMap::new(),
+        }],
+        PermissionRisk::Medium,
+    )
+}
+
+/// The identity an arming asks under: the `code` tool's.
+pub fn arm_identity() -> (PermissionSubject, PermissionExecutorKind) {
+    (
+        PermissionSubject::Native {
+            owner: native::OWNER.into(),
+            contract: native::code::permission_contract().into(),
+        },
+        PermissionExecutorKind::Native,
+    )
 }
 
 /// The configured scope `hook:<name>` widened to every registration of the name.

@@ -3943,8 +3943,6 @@ mod tests {
     use crate::session_fork::{BeforePrompt, last_prompt};
     use crate::task_guidance::GuidanceEnd;
     #[cfg(unix)]
-    use crate::tools::HOOK_TOOL_NAME;
-    #[cfg(unix)]
     use crate::{
         template::Vars,
         tools::{DescriptionContext, native::peers::TOOL_NAMES as PEER_TOOL_NAMES},
@@ -9531,10 +9529,10 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn a_code_hosted_tool_stays_callable_without_a_declaration() {
+    fn the_hooks_module_lists_the_session_s_hooks_through_code() {
         const CODE_CALL: &str = "code-call";
         const SNIPPET: &str = "await hooks.list()";
-        const HOSTED_REFUSED: &str = "the turn's filter refused the hosted tool";
+        const LIST_FAILED: &str = "hooks.list() failed in a session with a hook runtime";
         smol::block_on(async {
             let (replies, listed) = flume::unbounded();
             install(Arc::new(HookListRunner(replies)));
@@ -9543,7 +9541,6 @@ mod tests {
             crate::tools::native::register(&session.registry, FeatureFlags::all()).unwrap();
             let handle = automated.spawn(HooksConfig::default()).await;
             assert!(handle.tool_names.iter().any(|name| name == CODE_TOOL_NAME));
-            assert!(!handle.tool_names.iter().any(|name| name == HOOK_TOOL_NAME));
             let (responses, rx) = flume::unbounded();
             *session.provider.responses.lock().unwrap() = Some(rx);
             responses
@@ -9568,7 +9565,7 @@ mod tests {
             wait_for_turn(&handle.event_rx).await;
             shutdown_interactive(handle).await;
             let reply = listed.recv_async().await.unwrap();
-            assert!(reply.is_ok(), "{HOSTED_REFUSED}: {reply:?}");
+            assert!(reply.is_ok(), "{LIST_FAILED}: {reply:?}");
         });
     }
 

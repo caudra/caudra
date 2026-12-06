@@ -11,6 +11,9 @@ use crate::meta::{HookMeta, MetaError, invalid, meta_from, parse_meta, parse_scr
 
 /// Part of every digest, so a hook approved for one ABI is not taken for another.
 pub const HOOK_ABI_VERSION: u32 = 1;
+/// Arming the hook `name` asks under the scope `hook:<name>`, which permission rules of the
+/// `code` tool match.
+pub const ARM_SCOPE_PREFIX: &str = "hook:";
 const PREAMBLE: &str = "caudra-hook/v1\n";
 const REGISTRATION_PREAMBLE: &str = "caudra-hook-registration/v1\n";
 const SPEC_JSON: &str = "a hook spec is plain JSON data";
