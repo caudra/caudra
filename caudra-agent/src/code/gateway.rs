@@ -72,7 +72,7 @@ pub const DECISIONS_ROW: &str = "decisions";
 
 const EXCERPT_MARKER: &str = "\n[cut: the rest of this result was not kept]";
 const CAUTION_FIELD: &str = "caution";
-const BLOCKED_IN_PLAN: &str = "plan mode allows only calls that change nothing, such as the MCP tools a recognised server marks read-only. To vouch for this server or tool, mark it `read_only` in your global permissions.toml and approve it in /permissions";
+pub(super) const BLOCKED_IN_PLAN: &str = "plan mode allows only calls that change nothing, such as the MCP tools a recognised server marks read-only. To vouch for this server or tool, mark it `read_only` in your global permissions.toml and approve it in /permissions";
 const UNFINISHED: &str = "did not finish: the run stopped first";
 const UNKNOWN_NAME: &str = "Cannot find name '";
 const NO_PROPERTY: &str = "Property '";
@@ -1721,6 +1721,18 @@ fn guard_name(module: &str, row: &CodeCall) -> String {
     format!("{module}{GUARD_NAME_SEPARATOR}{call}")
 }
 
+/// Why the session's mode refuses `name`, a call that changes something: plan mode and a
+/// read-only policy do.
+pub(super) fn mode_refusal(ctx: &ToolContext, name: &str) -> Option<ScriptError> {
+    let refuse = |message: String| ScriptError::new(ScriptErrorKind::Permission, message);
+    if ctx.mode.is_planning() {
+        return Some(refuse(BLOCKED_IN_PLAN.to_owned()));
+    }
+    ctx.policy()
+        .is_read_only()
+        .then(|| refuse(format!("{READ_ONLY_TOOL_RESTRICTED}: {name}")))
+}
+
 /// Holds a call to the session's mode and the plugins' tool guards, then asks as its plan says.
 async fn authorize(
     ctx: &ToolContext,
@@ -1732,11 +1744,8 @@ async fn authorize(
 ) -> Result<(), ScriptError> {
     let refuse = |message: String| ScriptError::new(ScriptErrorKind::Permission, message);
     let admitted = read_only || permission.vouched_read_only(&ctx.permissions);
-    if ctx.mode.is_planning() && !admitted {
-        return Err(refuse(BLOCKED_IN_PLAN.to_owned()));
-    }
-    if ctx.policy().is_read_only() && !admitted {
-        return Err(refuse(format!("{READ_ONLY_TOOL_RESTRICTED}: {name}")));
+    if !admitted && let Some(refusal) = mode_refusal(ctx, name) {
+        return Err(refusal);
     }
     guard_tool_call(ctx, || guarded, input)
         .await

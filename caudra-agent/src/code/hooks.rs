@@ -2,12 +2,13 @@
 //! Arming is a write the gateway authorizes under `hook:<name>` with the whole registration as
 //! the permission input; the other calls touch only this session's own hooks and ask nothing.
 
-use std::fs;
+use std::ffi::OsStr;
 use std::io::{self, Read};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 use caudra_config::Feature;
+use caudra_files::fs::confined;
 use caudra_hooks::host::DeliveryMode;
 use caudra_hooks::meta::MAX_SOURCE_BYTES;
 use caudra_hooks::request::{HookError, HookRequest, HookResponse};
@@ -17,7 +18,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use super::args::{bind, count, required_text};
-use super::gateway::Permission;
+use super::gateway::{Permission, mode_refusal};
 use super::module::{
     AbsentModule, CallFailure, CallRun, HostCallPlan, HostModule, MemberDoc, ModuleDoc, Prepared,
 };
@@ -31,7 +32,9 @@ use crate::hooks::manager::NEEDS_APPROVAL_PREFIX;
 use crate::mcp::output::{McpBlock, McpOutput};
 use crate::permissions::{
     DECISION_SOURCE_USER_ALWAYS, DECISION_SOURCE_USER_ONCE, DECISION_SOURCE_USER_SESSION,
+    PermissionResourceAccess, PermissionResourceKind,
 };
+use crate::tools::native::typst::{WhenUnsettled, ask, filesystem_intent};
 use crate::tools::{ToolAudience, ToolContext, ToolFailure};
 
 pub const EXPERIMENT_OFF: &str =
@@ -65,8 +68,15 @@ const DISARMED: &str = "disarmed";
 const EXPIRED: &str = "expired";
 const ACTION_SHAPE: &str = "spec.action must be { prompt: string, delivery?: \"settled\" | \"guide\" } or { source: string | { file: string } }";
 const ARG_SHAPE: &str = "an arg must be a string, a number, true or false, or a list of strings";
-const FILE_OUTSIDE: &str = "must name a file inside the session's working directory";
+const FILE_OUTSIDE: &str = "must be a relative path inside the session's working directory";
 const FILE_TOO_LARGE: &str = "is larger than a hook's source may be";
+const FILE_EXTENSION: &str = "must name a .ts, .js, .mts or .mjs file";
+const NOT_A_REGULAR_FILE: &str = "must name a regular file, reached without a symbolic link";
+const FILE_NOT_UTF8: &str = "is not UTF-8 text";
+const SOURCE_EXTENSIONS: [&str; 4] = ["ts", "js", "mts", "mjs"];
+const FILE_READ_TOOL: &str = "file_read";
+const FILE_PATH_FIELD: &str = "filePath";
+const FILE_READ_REFUSED: &str = "reading the hook's handler file was refused";
 const UNEXPECTED_RESPONSE: &str =
     "the hook runtime answered with something this call does not read";
 /// The decision sources of a person's answer to the arming's prompt. Any other source settled it
@@ -313,7 +323,7 @@ pub static DOC: ModuleDoc = ModuleDoc {
             ]),
             replay_safe: false,
             read_first: false,
-            page: "Registers the hook and arms it, replacing an earlier one of the same name. `action.source` is a handler body: `event`, `args` and `state` are in scope, with `message`, `set_goal`, `notify`, `log`, `now`, `git_compare`, `skip` and `done`. `{ file }` reads the handler once, now, from a path relative to the session's working directory. Each arg's type comes from its value. The prompt shows the whole registration; another source, prompt, event, limit or arg makes a new digest that needs its own approval. Returns the id, the digest and the next scheduled firing.",
+            page: "Registers the hook and arms it, replacing an earlier one of the same name. `action.source` is a handler body: `event`, `args` and `state` are in scope, with `message`, `set_goal`, `notify`, `log`, `now`, `git_compare`, `skip` and `done`. `{ file }` reads the handler once, now, from a `.ts`, `.js`, `.mts` or `.mjs` file at a path relative to the session's working directory, under the `file_read` rules and never through a symbolic link. Each arg's type comes from its value. The prompt shows the whole registration; another source, prompt, event, limit or arg makes a new digest that needs its own approval. Returns the id, the digest and the next scheduled firing.",
         },
         MemberDoc {
             name: LIST,
@@ -463,11 +473,14 @@ struct SpecInput {
 /// Reviews the arming once its source is read, then plans it as a write under `hook:<name>`
 /// whose permission input is the whole registration.
 fn arm(ctx: &ToolContext, call: &ScriptCall, handle: HookHandle) -> Prepared {
+    if let Some(refusal) = mode_refusal(ctx, &format!("{HOOK_MODULE}.{ARM}")) {
+        return Prepared::Plan(Err(refusal));
+    }
     let arming = match bind(ARM, &[SPEC], call).and_then(|arguments| parse_arming(&arguments)) {
         Ok(arming) => arming,
         Err(error) => return Prepared::Plan(Err(error)),
     };
-    let cwd = ctx.permissions.project_cwd();
+    let ctx = ctx.clone();
     Prepared::Later(Box::pin(async move {
         let (name, spec, args) = match arming {
             Arming::Again(name) => (name, None, None),
@@ -482,8 +495,7 @@ fn arm(ctx: &ToolContext, call: &ScriptCall, handle: HookHandle) -> Prepared {
                     Action::Prompt(text, delivery) => (HookAction::Prompt(text), delivery),
                     Action::Source(text) => (HookAction::Source(text), None),
                     Action::File(path) => {
-                        let text = smol::unblock(move || read_source(&cwd, &path)).await?;
-                        (HookAction::Source(text), None)
+                        (HookAction::Source(read_source(&ctx, &path).await?), None)
                     }
                 };
                 let spec = HookSpec {
@@ -619,24 +631,63 @@ fn declared(args: &Map<String, Value>) -> Result<Map<String, Value>, ScriptError
         .collect()
 }
 
-/// The handler at `path` relative to `cwd`, read once and bounded, and only from inside `cwd`.
-fn read_source(cwd: &Path, path: &str) -> Result<String, ScriptError> {
+/// The handler at `path`, relative to the session's working directory, read once: held to the
+/// `file_read` rules, which refuse it or ask about it, then opened without following a link in
+/// any component or waiting on a FIFO, and read whole up to a hook's source bound. Nothing else
+/// asks, since the arming's own prompt shows the text read, which is the text stored.
+async fn read_source(ctx: &ToolContext, path: &str) -> Result<String, ScriptError> {
     let refused = |reason: &str| value_error(format!("{SOURCE_KEY}.{FILE_KEY} {path:?} {reason}"));
-    let failed = |error: io::Error| refused(&error.to_string());
-    let root = cwd.canonicalize().map_err(failed)?;
-    let resolved: PathBuf = root.join(path).canonicalize().map_err(failed)?;
-    if !resolved.starts_with(&root) {
-        return Err(refused(FILE_OUTSIDE));
+    confined::validate(path).map_err(|_| refused(FILE_OUTSIDE))?;
+    let extension = Path::new(path).extension().and_then(OsStr::to_str);
+    if !extension.is_some_and(|extension| SOURCE_EXTENSIONS.contains(&extension)) {
+        return Err(refused(FILE_EXTENSION));
     }
+    let cwd = ctx.permissions.project_cwd();
+    let target = cwd
+        .canonicalize()
+        .map_err(|error| refused(&error.to_string()))?
+        .join(path);
+    let intent = filesystem_intent(
+        PermissionResourceKind::File,
+        &[(&target, PermissionResourceAccess::Read)],
+        &cwd,
+    );
+    let input = json!({ FILE_PATH_FIELD: target });
+    ask(
+        ctx,
+        FILE_READ_TOOL,
+        intent,
+        &input,
+        FILE_READ_REFUSED,
+        WhenUnsettled::Allow,
+    )
+    .await
+    .map_err(|error| ScriptError::new(ScriptErrorKind::Permission, error.message))?;
+    smol::unblock(move || read_confined(&target))
+        .await
+        .map_err(|reason| refused(&reason))
+}
+
+/// The regular file at the canonical `target`, up to [`MAX_SOURCE_BYTES`] of UTF-8.
+fn read_confined(target: &Path) -> Result<String, String> {
+    let file = confined::open_no_follow(target).map_err(|error| match error {
+        confined::Error::Io(error) if !through_a_link(&error) => error.to_string(),
+        _ => NOT_A_REGULAR_FILE.to_owned(),
+    })?;
     let limit = u64::try_from(MAX_SOURCE_BYTES).unwrap_or(u64::MAX);
-    let mut text = String::new();
-    fs::File::open(&resolved)
-        .and_then(|file| file.take(limit + 1).read_to_string(&mut text))
-        .map_err(failed)?;
-    if text.len() > MAX_SOURCE_BYTES {
-        return Err(refused(FILE_TOO_LARGE));
+    let mut bytes = Vec::new();
+    file.take(limit + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| error.to_string())?;
+    if bytes.len() > MAX_SOURCE_BYTES {
+        return Err(FILE_TOO_LARGE.to_owned());
     }
-    Ok(text)
+    String::from_utf8(bytes).map_err(|_| FILE_NOT_UTF8.to_owned())
+}
+
+/// Whether an open refused a symbolic link on its way: the file's own, or a directory's.
+fn through_a_link(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::NotADirectory || error.raw_os_error() == Some(libc::ELOOP)
 }
 
 /// One hook as `list()` answers it.
@@ -778,20 +829,24 @@ fn value_error(message: impl Into<String>) -> ScriptError {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+    #[cfg(unix)]
+    use std::os::unix::fs::symlink;
     use std::path::PathBuf;
+    #[cfg(unix)]
+    use std::process::Command;
 
     use caudra_config::{
         DEFAULT_HOOK_MAX_PER_HOUR, DEFAULT_HOOK_TURNS_PER_HOUR, Effect, FeatureFlags,
-        PermissionRule, PermissionsConfig,
+        PermissionRule, PermissionsConfig, ToolKey,
     };
     use caudra_hooks::HOOKS_SKILL;
     use caudra_storage::sessions::SessionDatabase;
     use futures_lite::future;
-    use tempfile::TempDir;
     use test_case::test_case;
 
     use super::*;
-    use crate::code::gateway::Gateway;
+    use crate::code::gateway::{BLOCKED_IN_PLAN, Gateway};
     use crate::code::runner::{ScriptHost, ScriptReply};
     use crate::hooks::authorization::ArmAuthorization;
     use crate::hooks::manager::{RATE_ABOVE_CONFIG, TURN_LIMIT_ABOVE_CONFIG};
@@ -829,6 +884,18 @@ mod tests {
     const MAX_PER_HOUR_LIMIT: &str = "max_per_hour";
     const MAX_TURNS_LIMIT: &str = "max_turns_per_hour";
     const ARGS_IN_DIGEST: &str = "the digest must change with the args and match the listing";
+    const OUTSIDE_NAME: &str = "outside.ts";
+    const OUTSIDE_FILE: &str = "../outside.ts";
+    const ABSOLUTE_FILE: &str = "/tmp/outside.ts";
+    const TEXT_FILE: &str = "notes.txt";
+    const BIG_FILE: &str = "big.ts";
+    const LINKED_FILE: &str = "linked.ts";
+    const LINKED_FOLDER: &str = "linked";
+    const LINKED_HANDLER: &str = "linked/check.ts";
+    const FIFO_FILE: &str = "fifo.ts";
+    const MISSING_FILE: &str = "missing.ts";
+    const MKFIFO: &str = "mkfifo";
+    const HOOKS_FOLDER: &str = "hooks/**";
 
     /// How the session's permissions settle a `hooks.arm` call.
     #[derive(Debug, Clone, Copy, PartialEq)]
@@ -855,15 +922,26 @@ mod tests {
             mode: PermissionMode,
             rule: Option<(Effect, &str)>,
         ) -> Self {
+            let rules = rule
+                .map(|(effect, scope)| PermissionRule {
+                    tool: arm_tool(),
+                    scope: Some(scope.into()),
+                    effect,
+                })
+                .into_iter()
+                .collect();
+            Self::with_rules(fixture, agent, mode, rules)
+        }
+
+        /// A gateway for `fixture`'s session in `agent` and `mode`, under `rules`.
+        fn with_rules(
+            fixture: &HookFixture,
+            agent: AgentMode,
+            mode: PermissionMode,
+            rules: Vec<PermissionRule>,
+        ) -> Self {
             let config = PermissionsConfig {
-                rules: rule
-                    .map(|(effect, scope)| PermissionRule {
-                        tool: arm_tool(),
-                        scope: Some(scope.into()),
-                        effect,
-                    })
-                    .into_iter()
-                    .collect(),
+                rules,
                 ..PermissionsConfig::default()
             };
             let permissions = Arc::new(PermissionManager::new_nonpersistent(
@@ -1299,15 +1377,104 @@ mod tests {
         assert_eq!(error.message, ACTION_SHAPE);
     }
 
-    #[test_case("../outside.ts", FILE_OUTSIDE ; "a_file_outside_the_working_directory")]
-    #[test_case("big.ts", FILE_TOO_LARGE ; "a_file_over_the_limit")]
+    fn file_spec(path: &str) -> Value {
+        json!({
+            NAME_FIELD: HOOK_NAME,
+            "on": [{ KIND: IDLE }],
+            "action": { SOURCE_KEY: { FILE_KEY: path } },
+        })
+    }
+
+    /// The project holds a handler, a link to it and a linked folder, a FIFO, a file over the
+    /// bound, and a text file, with a handler beside the project.
+    #[cfg(unix)]
+    fn handler_files(fixture: &HookFixture) {
+        let project = fixture.project();
+        let handler = project.join(HANDLER_FILE);
+        fs::create_dir_all(handler.parent().unwrap()).unwrap();
+        fs::write(&handler, HANDLER).unwrap();
+        fs::write(project.parent().unwrap().join(OUTSIDE_NAME), HANDLER).unwrap();
+        fs::write(project.join(TEXT_FILE), HANDLER).unwrap();
+        fs::write(project.join(BIG_FILE), "x".repeat(MAX_SOURCE_BYTES + 1)).unwrap();
+        symlink(&handler, project.join(LINKED_FILE)).unwrap();
+        symlink(handler.parent().unwrap(), project.join(LINKED_FOLDER)).unwrap();
+        let made = Command::new(MKFIFO)
+            .arg(project.join(FIFO_FILE))
+            .status()
+            .unwrap();
+        assert!(made.success());
+    }
+
+    #[cfg(unix)]
+    #[test_case(OUTSIDE_FILE, FILE_OUTSIDE ; "a_parent_path")]
+    #[test_case(ABSOLUTE_FILE, FILE_OUTSIDE ; "an_absolute_path")]
+    #[test_case(TEXT_FILE, FILE_EXTENSION ; "another_extension")]
+    #[test_case(LINKED_FILE, NOT_A_REGULAR_FILE ; "a_link_to_a_handler")]
+    #[test_case(LINKED_HANDLER, NOT_A_REGULAR_FILE ; "a_handler_in_a_linked_folder")]
+    #[test_case(FIFO_FILE, NOT_A_REGULAR_FILE ; "a_fifo")]
+    #[test_case(BIG_FILE, FILE_TOO_LARGE ; "a_file_over_the_bound")]
     fn a_handler_file_is_refused(path: &str, reason: &str) {
-        let root = TempDir::new().unwrap();
-        let cwd = root.path().join("project");
-        fs::create_dir(&cwd).unwrap();
-        fs::write(root.path().join("outside.ts"), HANDLER).unwrap();
-        fs::write(cwd.join("big.ts"), "x".repeat(MAX_SOURCE_BYTES + 1)).unwrap();
-        let error = read_source(&cwd, path).unwrap_err();
-        assert!(error.message.ends_with(reason), "{error:?}");
+        smol::block_on(async {
+            let fixture = HookFixture::default();
+            handler_files(&fixture);
+            let runtime = fixture.spawn(&[]).await;
+            let armer = Armer::new(&fixture, AgentMode::Build, PermissionMode::Yolo, None);
+
+            let (reply, _) = armer.arm(file_spec(path), None).await;
+
+            let error = reply.unwrap_err();
+            assert!(error.message.ends_with(reason), "{error:?}");
+            assert!(runtime.handle().state().find(HOOK_NAME).is_none());
+            runtime.shutdown().await;
+        });
+    }
+
+    /// A rule that denies reading the handler refuses the arming, even in YOLO.
+    #[test]
+    #[cfg(unix)]
+    fn a_denied_handler_file_is_never_read() {
+        smol::block_on(async {
+            let fixture = HookFixture::default();
+            handler_files(&fixture);
+            let runtime = fixture.spawn(&[]).await;
+            let deny_reads = PermissionRule {
+                tool: ToolKey::native(FILE_READ_TOOL),
+                scope: Some(HOOKS_FOLDER.into()),
+                effect: Effect::Deny,
+            };
+            let armer = Armer::with_rules(
+                &fixture,
+                AgentMode::Build,
+                PermissionMode::Yolo,
+                vec![deny_reads],
+            );
+
+            let (reply, _) = armer.arm(file_spec(HANDLER_FILE), None).await;
+
+            let error = reply.unwrap_err();
+            assert_eq!(error.kind, ScriptErrorKind::Permission);
+            assert!(error.message.starts_with(FILE_READ_REFUSED), "{error:?}");
+            assert!(runtime.handle().state().find(HOOK_NAME).is_none());
+            runtime.shutdown().await;
+        });
+    }
+
+    /// Plan and read-only modes refuse a file arming before the file is read: one that does not
+    /// exist fails as the mode says, not as a missing file.
+    #[test_case(plan(), BLOCKED_IN_PLAN ; "plan")]
+    #[test_case(AgentMode::ReadOnly, READ_ONLY_TOOL_RESTRICTED ; "read_only")]
+    fn a_mode_that_may_not_arm_refuses_before_reading(agent: AgentMode, refusal: &str) {
+        smol::block_on(async {
+            let fixture = HookFixture::default();
+            let runtime = fixture.spawn(&[]).await;
+            let armer = Armer::new(&fixture, agent, PermissionMode::Yolo, None);
+
+            let (reply, _) = armer.arm(file_spec(MISSING_FILE), None).await;
+
+            let error = reply.unwrap_err();
+            assert_eq!(error.kind, ScriptErrorKind::Permission);
+            assert!(error.message.starts_with(refusal), "{error:?}");
+            runtime.shutdown().await;
+        });
     }
 }
