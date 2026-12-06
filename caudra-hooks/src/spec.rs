@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use workcell_js_runtime::{canonical_json, sha256_hex};
 
+use crate::host::DeliveryMode;
 use crate::meta::{HookMeta, MetaError, invalid, meta_from, parse_meta, parse_script, within_size};
 
 /// Part of every digest, so a hook approved for one ABI is not taken for another.
@@ -20,6 +21,8 @@ const SPEC_JSON: &str = "a hook spec is plain JSON data";
 const SPEC_PATH: &str = "hook";
 pub const PROMPT_NEEDS_META: &str = "a prompt hook needs meta: its name, description and triggers";
 pub const BLANK_PROMPT: &str = "a prompt hook needs a prompt that is not blank";
+pub const DELIVERY_NEEDS_PROMPT: &str =
+    "only a prompt hook takes a delivery; a handler passes one to message()";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -43,6 +46,9 @@ pub enum HookAction {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HookSpec {
     pub action: HookAction,
+    /// How a prompt hook's message reaches the session; `settled` when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery: Option<DeliveryMode>,
     /// The header, in the shape of a handler's `meta`; `None` for a handler that opens with its
     /// own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -77,6 +83,7 @@ impl HookSpec {
     pub fn source(source: impl Into<String>) -> Self {
         Self {
             action: HookAction::Source(source.into()),
+            delivery: None,
             meta: None,
         }
     }
@@ -97,12 +104,7 @@ impl HookSpec {
     /// args' canonical JSON. Changing either makes another registration, which needs its own
     /// approval and leaves the firings of the old one without effect.
     pub fn registration(&self, args: &Value) -> String {
-        sha256_hex(&[
-            REGISTRATION_PREAMBLE.as_bytes(),
-            self.digest().as_bytes(),
-            b"\n",
-            canonical_json(args).as_bytes(),
-        ])
+        registration_of(&self.digest(), args)
     }
 
     /// The validated header: the one registered beside the text, or a handler's own.
@@ -110,6 +112,9 @@ impl HookSpec {
         match (&self.action, &self.meta) {
             (HookAction::Prompt(text), _) if text.trim().is_empty() => {
                 Err(invalid(SPEC_PATH, BLANK_PROMPT))
+            }
+            (HookAction::Source(_), _) if self.delivery.is_some() => {
+                Err(invalid(SPEC_PATH, DELIVERY_NEEDS_PROMPT))
             }
             (HookAction::Source(source), None) => parse_meta(source),
             (_, Some(meta)) => meta_from(meta.clone()),
@@ -132,6 +137,16 @@ impl HookSpec {
     }
 }
 
+/// [`HookSpec::registration`] of the spec whose digest is `digest`.
+pub fn registration_of(digest: &str, args: &Value) -> String {
+    sha256_hex(&[
+        REGISTRATION_PREAMBLE.as_bytes(),
+        digest.as_bytes(),
+        b"\n",
+        canonical_json(args).as_bytes(),
+    ])
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -144,6 +159,7 @@ mod tests {
     fn prompt(text: &str) -> HookSpec {
         HookSpec {
             action: HookAction::Prompt(text.to_owned()),
+            delivery: None,
             meta: Some(json!({
                 "name": NAME,
                 "description": "Run the tests when idle",
@@ -179,6 +195,28 @@ mod tests {
     }
 
     #[test]
+    fn the_digest_covers_the_delivery() {
+        let guided = HookSpec {
+            delivery: Some(DeliveryMode::Guide),
+            ..prompt(TEXT)
+        };
+        assert_ne!(guided.digest(), prompt(TEXT).digest());
+    }
+
+    #[test]
+    fn a_handler_with_a_delivery_is_refused() {
+        let spec = HookSpec {
+            delivery: Some(DeliveryMode::Guide),
+            meta: prompt(TEXT).meta,
+            ..HookSpec::source(TEXT)
+        };
+        assert_eq!(
+            spec.parse().unwrap_err(),
+            invalid(SPEC_PATH, DELIVERY_NEEDS_PROMPT)
+        );
+    }
+
+    #[test]
     fn a_prompt_hook_reads_its_registered_header() {
         assert_eq!(prompt(TEXT).parse().unwrap().name, NAME);
     }
@@ -187,6 +225,7 @@ mod tests {
     fn a_prompt_hook_without_a_header_is_refused() {
         let spec = HookSpec {
             action: HookAction::Prompt(TEXT.to_owned()),
+            delivery: None,
             meta: None,
         };
         assert_eq!(

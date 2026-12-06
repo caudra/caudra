@@ -17,8 +17,8 @@ use caudra_hooks::engine::{
 };
 use caudra_hooks::event::Event;
 use caudra_hooks::host::{
-    ActionReply, ActionRequest, CallSite, DeliveryMode, Failure, GitCompare, HookHost, HostError,
-    HostResult, Interruption, MessageRequest,
+    ActionReply, ActionRequest, CallSite, Failure, GitCompare, HookHost, HostError, HostResult,
+    Interruption, MessageRequest,
 };
 use caudra_hooks::limits::LimitRefusal;
 use caudra_storage::StateDir;
@@ -181,7 +181,7 @@ fn run_prompt(entry: &HookEntry, host: &FiringHost) -> FiringOutcome {
             ActionRequest::Message(MessageRequest {
                 text: entry.spec.action.text().to_owned(),
                 attach: None,
-                delivery: DeliveryMode::Settled,
+                delivery: entry.spec.delivery.unwrap_or_default(),
                 expires: None,
             }),
         )),

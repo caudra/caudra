@@ -3044,6 +3044,7 @@ state.seen = seen;"#;
     const NOTHING_COMMITTED: &str = "a firing refused before it ended must commit no state";
     const REPLACED_HAS_NO_EFFECT: &str = "a firing of a replaced registration must deliver nothing";
     const PROMPT_KEPT_WHOLE: &str = "a queued prompt must survive a restart whole";
+    const DELIVERY_FOLLOWS_SPEC: &str = "a prompt hook must deliver as its spec's delivery says";
     const NEEDS_ITS_APPROVAL: &str =
         "a hook armed without a person must stop once nothing settles it that way";
     const KEEPS_ACTING: &str = "a hook whose approval still stands must keep acting";
@@ -4383,6 +4384,7 @@ state.seen = seen;"#
                 GREETER.to_owned(),
                 HookSpec {
                     action: HookAction::Prompt(prompt.clone()),
+                    delivery: None,
                     meta: Some(json!({
                         "name": GREETER,
                         "description": GREETER,
@@ -4399,6 +4401,42 @@ state.seen = seen;"#
 
             assert!(claim.text.contains(&prompt), "{PROMPT_KEPT_WHOLE}");
             second.stop().await;
+        });
+    }
+
+    #[test_case(Some(DeliveryMode::Guide), true; "guide_joins_a_running_turn")]
+    #[test_case(None, false; "settled_waits_for_the_turn_to_end")]
+    fn a_prompt_hook_delivers_as_its_spec_says(delivery: Option<DeliveryMode>, joins: bool) {
+        smol::block_on(async {
+            let fixture = Fixture::new();
+            fixture.specs.lock().unwrap().insert(
+                GREETER.to_owned(),
+                HookSpec {
+                    action: HookAction::Prompt(MESSAGE.to_owned()),
+                    delivery,
+                    meta: Some(json!({
+                        "name": GREETER,
+                        "description": GREETER,
+                        "triggers": [{ "kind": "armed" }],
+                    })),
+                },
+            );
+            let live = fixture.spawn(&[GREETER]).await;
+            live.firing(GREETER, FiringStatus::Completed).await;
+
+            let running_turn = DeliveryGate {
+                mode: DeliveryMode::Guide,
+                settled: false,
+                ..fixture.gate()
+            };
+            let claim = live.claim(running_turn).await;
+
+            assert_eq!(
+                claim.is_some_and(|claim| claim.text.contains(MESSAGE)),
+                joins,
+                "{DELIVERY_FOLLOWS_SPEC}"
+            );
+            live.stop().await;
         });
     }
 

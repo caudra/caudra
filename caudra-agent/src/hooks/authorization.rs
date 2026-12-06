@@ -18,6 +18,7 @@ use crate::tools::registry::{PermissionIntent, PermissionScopes};
 
 const ARM_ACTION: &str = "arm";
 const REGISTRATION_SEPARATOR: char = '@';
+const DELIVERY: &str = "delivery";
 /// What settles an arming in a session without permission rules to weigh, such as a test's.
 pub const UNCHECKED: &str = "no permission rules";
 
@@ -77,7 +78,7 @@ impl ArmReview {
         let name = entry.meta.name.clone();
         let registration = entry.spec.registration(args);
         let action = &entry.spec.action;
-        let input = json!({
+        let mut input = json!({
             "action": ARM_ACTION,
             "name": name,
             "registration": registration,
@@ -86,6 +87,9 @@ impl ArmReview {
             "meta": entry.meta,
             "args": args,
         });
+        if let Some(delivery) = entry.spec.delivery {
+            input[DELIVERY] = json!(delivery);
+        }
         Self {
             name,
             registration,

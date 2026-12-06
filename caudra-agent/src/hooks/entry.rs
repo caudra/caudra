@@ -127,6 +127,7 @@ mod tests {
     fn prompt(trigger: &str) -> HookSpec {
         HookSpec {
             action: HookAction::Prompt("Keep going.".to_owned()),
+            delivery: None,
             meta: Some(json!({
                 "name": NAME,
                 "description": "Nudges the session",

@@ -8,10 +8,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use caudra_config::Feature;
+use caudra_hooks::host::DeliveryMode;
 use caudra_hooks::meta::MAX_SOURCE_BYTES;
 use caudra_hooks::request::{HookError, HookRequest, HookResponse};
 use caudra_hooks::snapshot::{ArmOrigin, Availability, HookSnapshot, HookStatus, PauseLatch};
-use caudra_hooks::spec::{HookAction, HookSpec};
+use caudra_hooks::spec::{HookAction, HookSpec, registration_of};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
@@ -54,14 +55,14 @@ const TYPE_FIELD: &str = "type";
 const PROMPT_KEY: &str = "prompt";
 const SOURCE_KEY: &str = "source";
 const FILE_KEY: &str = "file";
+const DELIVERY_KEY: &str = "delivery";
 const ARG_STRING: &str = "string";
 const ARG_INT: &str = "int";
 const ARG_FLOAT: &str = "float";
 const ARG_BOOL: &str = "bool";
 const ARG_LIST: &str = "list";
 const DISARMED: &str = "disarmed";
-const ACTION_SHAPE: &str =
-    "spec.action must be { prompt: string } or { source: string | { file: string } }";
+const ACTION_SHAPE: &str = "spec.action must be { prompt: string, delivery?: \"settled\" | \"guide\" } or { source: string | { file: string } }";
 const ARG_SHAPE: &str = "an arg must be a string, a number, true or false, or a list of strings";
 const FILE_OUTSIDE: &str = "must name a file inside the session's working directory";
 const FILE_TOO_LARGE: &str = "is larger than a hook's source may be";
@@ -205,7 +206,15 @@ static SPEC_TYPE: NamedType = NamedType {
         Param::required(
             "action",
             Type::Union(&[
-                Type::Object(&[Param::required(PROMPT_KEY, Type::Str, "")]),
+                Type::Object(&[
+                    Param::required(PROMPT_KEY, Type::Str, ""),
+                    Param::optional(
+                        DELIVERY_KEY,
+                        Type::OneOf(&["settled", "guide"]),
+                        Fallback::Null,
+                        "\"settled\" starts a turn once the session settles; \"guide\" joins a running turn.",
+                    ),
+                ]),
                 Type::Object(&[Param::required(
                     SOURCE_KEY,
                     Type::Union(&[
@@ -425,7 +434,7 @@ struct NewHook {
 }
 
 enum Action {
-    Prompt(String),
+    Prompt(String, Option<DeliveryMode>),
     Source(String),
     File(String),
 }
@@ -462,15 +471,17 @@ fn arm(ctx: &ToolContext, call: &ScriptCall, handle: HookHandle) -> Prepared {
                     action,
                     args,
                 } = *hook;
-                let action = match action {
-                    Action::Prompt(text) => HookAction::Prompt(text),
-                    Action::Source(text) => HookAction::Source(text),
+                let (action, delivery) = match action {
+                    Action::Prompt(text, delivery) => (HookAction::Prompt(text), delivery),
+                    Action::Source(text) => (HookAction::Source(text), None),
                     Action::File(path) => {
-                        HookAction::Source(smol::unblock(move || read_source(&cwd, &path)).await?)
+                        let text = smol::unblock(move || read_source(&cwd, &path)).await?;
+                        (HookAction::Source(text), None)
                     }
                 };
                 let spec = HookSpec {
                     action,
+                    delivery,
                     meta: Some(meta),
                 };
                 (name, Some(Box::new(spec)), Some(Value::Object(args)))
@@ -499,7 +510,7 @@ fn arm(ctx: &ToolContext, call: &ScriptCall, handle: HookHandle) -> Prepared {
                     let approval = approval(&ctx, review);
                     let value = match handle.request_from_tool(request, approval).await {
                         Ok(HookResponse::Hook(hook)) => {
-                            json!({ ID: name, "digest": &hook.digest, "next": next_firing(&hook) })
+                            json!({ ID: name, "digest": registration(&hook), "next": next_firing(&hook) })
                         }
                         answer => return Err(unexpected(answer)),
                     };
@@ -561,11 +572,17 @@ fn parse_action(action: Value) -> Result<Action, ScriptError> {
     let Value::Object(mut fields) = action else {
         return Err(shape());
     };
+    let delivery = fields
+        .remove(DELIVERY_KEY)
+        .map(serde_json::from_value::<DeliveryMode>)
+        .transpose()
+        .map_err(|_| shape())?;
     if fields.len() != 1 {
         return Err(shape());
     }
     match (fields.remove(PROMPT_KEY), fields.remove(SOURCE_KEY)) {
-        (Some(Value::String(text)), None) => Ok(Action::Prompt(text)),
+        (Some(Value::String(text)), None) => Ok(Action::Prompt(text, delivery)),
+        _ if delivery.is_some() => Err(shape()),
         (None, Some(Value::String(text))) => Ok(Action::Source(text)),
         (None, Some(Value::Object(mut source))) if source.len() == 1 => {
             match source.remove(FILE_KEY) {
@@ -647,13 +664,22 @@ fn listed(hook: &HookSnapshot, pause: Option<&PauseLatch>) -> Value {
         NAME_FIELD: hook.name,
         KIND: hook.kind.as_str(),
         "events": events,
-        "digest": hook.digest,
+        "digest": registration(hook),
         "armed": armed,
         "paused": !armed || hook.status == HookStatus::Paused,
         "reason": reason,
         "next": next_firing(hook),
         "last": last,
     })
+}
+
+/// The digest of the hook's spec together with its args, which changes when either does.
+fn registration(hook: &HookSnapshot) -> String {
+    let args = hook
+        .args
+        .clone()
+        .unwrap_or_else(|| Value::Object(Map::new()));
+    registration_of(&hook.digest, &args)
 }
 
 fn next_firing(hook: &HookSnapshot) -> Option<i64> {
@@ -786,6 +812,8 @@ mod tests {
     const EXAMPLE: &str = "behind-base";
     const EXAMPLE_FILE: &str = "hooks/behind-base.ts";
     const UNKNOWN_FIELD: &str = "unknown field";
+    const COUNT_ARG: &str = "count";
+    const ARGS_IN_DIGEST: &str = "the digest must change with the args and match the listing";
 
     /// How the session's permissions settle a `hooks.arm` call.
     #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1073,6 +1101,29 @@ mod tests {
         });
     }
 
+    #[test]
+    fn the_digest_covers_the_args() {
+        smol::block_on(async {
+            let fixture = HookFixture::default();
+            let runtime = fixture.spawn(&[]).await;
+            let armer = Armer::new(&fixture, AgentMode::Build, PermissionMode::Yolo, None);
+            let with_args = |count: u32| {
+                let mut spec = prompt_spec(PROMPT_TEXT);
+                spec[ARGS_FIELD] = json!({ COUNT_ARG: count });
+                spec
+            };
+
+            let (first, _) = armer.arm(with_args(1), None).await;
+            let (second, _) = armer.arm(with_args(2), None).await;
+            let listed = armer.call(LIST, Vec::new()).await.unwrap();
+
+            let (first, second) = (first.unwrap(), second.unwrap());
+            assert_ne!(first["digest"], second["digest"], "{ARGS_IN_DIGEST}");
+            assert_eq!(listed[0]["digest"], second["digest"], "{ARGS_IN_DIGEST}");
+            runtime.shutdown().await;
+        });
+    }
+
     #[test_case(json!({ KIND: "message_received", "consume": true }), "consume" ; "consume")]
     #[test_case(json!({ KIND: "message_received", "scripts": ["ci"] }), "scripts" ; "scripts")]
     #[test_case(json!({ KIND: IDLE, "every": "5m" }), "every" ; "an_unknown_key")]
@@ -1154,7 +1205,7 @@ mod tests {
             let hook = &listed[0];
             assert_eq!(hook[ID], HOOK_NAME);
             assert_eq!(hook["events"], json!([IDLE]));
-            assert_eq!(hook["digest"], spec.digest());
+            assert_eq!(hook["digest"], spec.registration(&json!({})));
             assert_eq!(
                 (&hook["armed"], &hook["paused"]),
                 (&json!(true), &json!(false))
@@ -1188,10 +1239,21 @@ mod tests {
         assert!(error.message.ends_with(ARG_SHAPE), "{error:?}");
     }
 
+    #[test_case(json!({ PROMPT_KEY: PROMPT_TEXT }), None ; "settled_by_default")]
+    #[test_case(json!({ PROMPT_KEY: PROMPT_TEXT, DELIVERY_KEY: "guide" }), Some(DeliveryMode::Guide) ; "guide")]
+    fn a_prompt_action_keeps_its_delivery(action: Value, expected: Option<DeliveryMode>) {
+        let Ok(Action::Prompt(_, delivery)) = parse_action(action) else {
+            panic!("expected a prompt action");
+        };
+        assert_eq!(delivery, expected);
+    }
+
     #[test_case(json!({ PROMPT_KEY: PROMPT_TEXT, SOURCE_KEY: HANDLER }) ; "both")]
     #[test_case(json!({}) ; "neither")]
     #[test_case(json!({ PROMPT_KEY: 1 }) ; "a_prompt_that_is_no_text")]
     #[test_case(json!({ SOURCE_KEY: { "path": HANDLER_FILE } }) ; "a_source_object_without_file")]
+    #[test_case(json!({ SOURCE_KEY: HANDLER, DELIVERY_KEY: "guide" }) ; "a_source_with_a_delivery")]
+    #[test_case(json!({ PROMPT_KEY: PROMPT_TEXT, DELIVERY_KEY: "later" }) ; "an_unknown_delivery")]
     fn an_action_of_another_shape_is_refused(action: Value) {
         let error = parse_action(action).err().unwrap();
         assert_eq!(error.message, ACTION_SHAPE);
