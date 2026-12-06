@@ -1,6 +1,7 @@
 import { useState } from "react"
 import { Bar, BarChart, CartesianGrid, XAxis, YAxis } from "recharts"
 import { ChartColumnIcon } from "lucide-react"
+import { cn } from "cn"
 
 import { EmptyState } from "#web/components/surfaces/empty-state"
 import { Button } from "#web/components/ui/button"
@@ -8,7 +9,7 @@ import { Card, CardAction, CardContent, CardHeader, CardTitle } from "#web/compo
 import { ChartContainer, ChartTooltip, ChartTooltipContent, type ChartConfig } from "#web/components/ui/chart"
 import { useReducedMotion } from "#web/hooks/use-reduced-motion"
 import { formatMeasure, keyLabel, OTHER_COLOR, seriesColor, StackBody, StackHead, StackRow, StackTable, Swatch, Td, Th } from "#web/usage/parts"
-import { emptyChart, foldSeries, partValue, type EmptyChart, type FleetUsage, type SeriesKey } from "@/usage/fleet"
+import { emptyChart, foldSeries, partValue, type ChartRow, type EmptyChart, type FleetUsage, type SeriesKey } from "@/usage/fleet"
 import { bucketLabel, longBucketLabel } from "@/usage/format"
 import type { Measure, Payer, Range } from "@/usage/query"
 import {
@@ -16,6 +17,8 @@ import {
   chartLegend,
   chartSummary,
   chartTitle,
+  LEGEND_FILTER_HINT,
+  LEGEND_HINT,
   NO_BILLED_USAGE,
   NO_COVERED_USAGE,
   NO_MATCHING_USAGE,
@@ -24,12 +27,15 @@ import {
   OTHER,
   PERIOD,
   RANGE_NAMES,
+  SHOW_EVERY_SERIES,
   TOTAL,
   VIEW_AS_CHART,
   VIEW_AS_TABLE,
 } from "@/usage/text"
 
 const OTHER_ID = "other"
+/** Other's key among the hidden ones. Series keys are labels, or a node and a label joined by a newline, never a bare newline. */
+const OTHER_KEY = "\n"
 const STACK = "usage"
 /** The narrowest a bar may get before the chart scrolls sideways, as on a phone. */
 const BAR_MIN_PX = 10
@@ -39,6 +45,16 @@ const TICK_GAP = 16
 const EMPTY_TEXT: Record<EmptyChart, string> = { nothing: NO_USAGE, unpriced: NO_PRICED_USAGE, unbilled: NO_BILLED_USAGE, uncovered: NO_COVERED_USAGE }
 
 const seriesId = (index: number) => `k${index}`
+
+/** One stack of the chart: a key of the split, or Other. */
+interface Series {
+  id: string
+  key: string
+  label: string
+  color: string
+  amount: (row: ChartRow) => number
+  pick: (() => void) | null
+}
 
 interface TimeChartProps {
   data: FleetUsage
@@ -52,31 +68,40 @@ interface TimeChartProps {
 }
 
 /** The measure over time as stacked bars, one colour per key of the split the data was read by and the rest as Other,
- * with a table of the same numbers in its place on request. Clicking a bar or a legend entry filters by its key. */
+ * with a table of the same numbers in its place on request. A legend entry hides or shows its key, and clicking a bar
+ * filters by its key. */
 export function TimeChart({ data, range, measure, payer, aggregate, filtered, onPick }: TimeChartProps) {
   const reduced = useReducedMotion()
   const [table, setTable] = useState(false)
+  const [hidden, setHidden] = useState<ReadonlySet<string>>(new Set())
   const chart = foldSeries(data.series, partValue(measure, payer))
   const format = formatMeasure(measure)
   const { step, split } = data.series
-  const labels = chart.keys.map((key) => keyLabel(key, split, aggregate))
-  const picks = chart.keys.map(onPick)
+  const series: Series[] = [
+    ...chart.keys.map((key, index) => ({ id: seriesId(index), key: key.key, label: keyLabel(key, split, aggregate), color: seriesColor(index), amount: (row: ChartRow) => row.values[key.key] ?? 0, pick: onPick(key) })),
+    ...(chart.folded ? [{ id: OTHER_ID, key: OTHER_KEY, label: OTHER, color: OTHER_COLOR, amount: (row: ChartRow) => row.other, pick: null }] : []),
+  ]
+  const shown = series.filter((entry) => !hidden.has(entry.key))
   const capped = data.series.points.some((point) => point.other !== null)
   const empty = emptyChart(data.totals, measure, payer)
-  const config: ChartConfig = Object.fromEntries([
-    ...chart.keys.map((_, index) => [seriesId(index), { label: labels[index], color: seriesColor(index) }]),
-    [OTHER_ID, { label: OTHER, color: OTHER_COLOR }],
-  ])
-  const rows = chart.rows.map((row) => ({ start: row.start, [OTHER_ID]: row.other, ...Object.fromEntries(chart.keys.map((key, index) => [seriesId(index), row.values[key.key] ?? 0])) }))
-  const total = chart.rows.reduce((sum, row) => sum + row.total, 0)
-  const peak = chart.rows.reduce<(typeof chart.rows)[number] | null>((most, row) => (row.total > (most?.total ?? 0) ? row : most), null)
+  const config: ChartConfig = Object.fromEntries(series.map((entry) => [entry.id, { label: entry.label, color: entry.color }]))
+  const rows = chart.rows.map((row) => ({ start: row.start, total: shown.reduce((sum, entry) => sum + entry.amount(row), 0), ...Object.fromEntries(series.map((entry) => [entry.id, entry.amount(row)])) }))
+  const whole = chart.rows.reduce((sum, row) => sum + row.total, 0)
+  const total = rows.reduce((sum, row) => sum + row.total, 0)
+  const peak = rows.reduce<(typeof rows)[number] | null>((most, row) => (row.total > (most?.total ?? 0) ? row : most), null)
   const title = chartTitle(measure, payer, split)
   const summary = chartSummary(title, RANGE_NAMES[range], format(total), peak === null ? null : `${longBucketLabel(peak.start, step, data.tz)} with ${format(peak.total)}`)
+  const toggle = (key: string) =>
+    setHidden((previous) => {
+      const next = new Set(previous)
+      if (!next.delete(key)) next.add(key)
+      return next
+    })
   return (
     <Card size="sm" data-testid="usage-time-chart">
       <CardHeader>
         <CardTitle>{title}</CardTitle>
-        {total > 0 && (
+        {whole > 0 && (
           <CardAction>
             <Button size="sm" variant="ghost" className="pointer-coarse:min-h-11" onClick={() => setTable(!table)} data-testid="usage-chart-table-toggle">
               {table ? VIEW_AS_CHART : VIEW_AS_TABLE}
@@ -85,24 +110,22 @@ export function TimeChart({ data, range, measure, payer, aggregate, filtered, on
         )}
       </CardHeader>
       <CardContent className="flex flex-col gap-3">
-        {total === 0 ? (
+        {whole === 0 ? (
           <EmptyState icon={ChartColumnIcon} data-testid="usage-chart-empty">{empty === "nothing" && filtered ? NO_MATCHING_USAGE : EMPTY_TEXT[empty]}</EmptyState>
         ) : table ? (
           <div className="max-h-96 overflow-y-auto">
             <StackTable data-testid="usage-chart-table">
               <StackHead>
                 <Th numeric={false}>{PERIOD}</Th>
-                {chart.keys.map((key, index) => <Th key={key.key}>{labels[index]}</Th>)}
-                {chart.folded && <Th>{OTHER}</Th>}
+                {shown.map((entry) => <Th key={entry.id}>{entry.label}</Th>)}
                 <Th>{TOTAL}</Th>
               </StackHead>
               <StackBody>
-                {chart.rows.map((row) => (
+                {chart.rows.map((row, index) => (
                   <StackRow key={row.start}>
                     <Td lead label={PERIOD}>{longBucketLabel(row.start, step, data.tz)}</Td>
-                    {chart.keys.map((key, index) => <Td key={key.key} label={labels[index]!}>{format(row.values[key.key] ?? 0)}</Td>)}
-                    {chart.folded && <Td label={OTHER}>{format(row.other)}</Td>}
-                    <Td label={TOTAL} className="font-medium">{format(row.total)}</Td>
+                    {shown.map((entry) => <Td key={entry.id} label={entry.label}>{format(entry.amount(row))}</Td>)}
+                    <Td label={TOTAL} className="font-medium">{format(rows[index]!.total)}</Td>
                   </StackRow>
                 ))}
               </StackBody>
@@ -137,41 +160,55 @@ export function TimeChart({ data, range, measure, payer, aggregate, filtered, on
                       />
                     }
                   />
-                  {chart.keys.map((key, index) => (
+                  {shown.map((entry) => (
                     <Bar
-                      key={key.key}
-                      dataKey={seriesId(index)}
+                      key={entry.id}
+                      dataKey={entry.id}
                       stackId={STACK}
-                      fill={`var(--color-${seriesId(index)})`}
+                      fill={`var(--color-${entry.id})`}
                       isAnimationActive={!reduced}
-                      cursor={picks[index] ? "pointer" : undefined}
-                      onClick={picks[index] ?? undefined}
+                      cursor={entry.pick ? "pointer" : undefined}
+                      onClick={entry.pick ?? undefined}
                     />
                   ))}
-                  {chart.folded && <Bar dataKey={OTHER_ID} stackId={STACK} fill={`var(--color-${OTHER_ID})`} isAnimationActive={!reduced} />}
                 </BarChart>
               </ChartContainer>
             </div>
           </div>
         )}
-        {total > 0 && (
-          <ul aria-label={chartLegend(title)} className="flex flex-wrap gap-x-3 gap-y-1 text-xs" data-testid="usage-chart-legend">
-            {chart.keys.map((key, index) => (
-              <li key={key.key}>
-                {picks[index] ? (
-                  <button type="button" className="flex min-h-6 items-center gap-1.5 rounded-sm hover:underline focus-visible:outline-2 focus-visible:outline-ring pointer-coarse:min-h-11" onClick={picks[index]}>
-                    <Swatch color={seriesColor(index)} />
-                    {labels[index]}
-                  </button>
-                ) : (
-                  <span className="flex min-h-6 items-center gap-1.5"><Swatch color={seriesColor(index)} />{labels[index]}</span>
-                )}
-              </li>
-            ))}
-            {chart.folded && <li className="flex min-h-6 items-center gap-1.5 text-muted-foreground"><Swatch color={OTHER_COLOR} />{OTHER}</li>}
-          </ul>
+        {whole > 0 && (
+          <div className="flex flex-col gap-1">
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs">
+              <ul aria-label={chartLegend(title)} className="contents" data-testid="usage-chart-legend">
+                {series.map((entry) => {
+                  const on = !hidden.has(entry.key)
+                  return (
+                    <li key={entry.id}>
+                      <button
+                        type="button"
+                        aria-pressed={on}
+                        className={cn("flex min-h-6 items-center gap-1.5 rounded-sm hover:underline focus-visible:outline-2 focus-visible:outline-ring pointer-coarse:min-h-11", !on && "text-muted-foreground line-through")}
+                        onClick={() => toggle(entry.key)}
+                      >
+                        <span className={cn("flex", !on && "opacity-30")}>
+                          <Swatch color={entry.color} />
+                        </span>
+                        {entry.label}
+                      </button>
+                    </li>
+                  )
+                })}
+              </ul>
+              {shown.length < series.length && (
+                <Button size="xs" variant="ghost" className="pointer-coarse:min-h-11" onClick={() => setHidden(new Set())} data-testid="usage-chart-show-all">
+                  {SHOW_EVERY_SERIES}
+                </Button>
+              )}
+            </div>
+            <p className="text-xs text-muted-foreground" data-testid="usage-chart-hint">{!table && series.some((entry) => entry.pick !== null) ? LEGEND_FILTER_HINT : LEGEND_HINT}</p>
+          </div>
         )}
-        {total > 0 && capped && <p className="text-xs text-muted-foreground" data-testid="usage-chart-capped">{CHART_CAPPED}</p>}
+        {whole > 0 && capped && <p className="text-xs text-muted-foreground" data-testid="usage-chart-capped">{CHART_CAPPED}</p>}
       </CardContent>
     </Card>
   )

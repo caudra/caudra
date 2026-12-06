@@ -3,7 +3,7 @@ import { execFile } from "node:child_process"
 import { readFile } from "node:fs/promises"
 import { promisify } from "node:util"
 
-import { removeFilter } from "../client/src/usage/text"
+import { removeFilter, UNKNOWN_CREDENTIAL } from "../client/src/usage/text"
 import { USAGE_OFFLINE } from "../client/src/usage/fleet"
 import { startSession } from "./actions"
 
@@ -13,10 +13,14 @@ const NAS = "n".repeat(43)
 const HOUR = 3600
 const DAY = 24 * HOUR
 const OPUS = "anthropic/opus"
+const MAX = "anthropic/max"
+const WORK = "anthropic/work"
 const GPT = "openai/gpt"
 const FIXTURE_TITLE = "Usage fixture"
 /** Bun, which runs this file only when Playwright's runner is Bun itself. */
 const BUN = process.versions.bun === undefined ? "bun" : process.execPath
+/** The fill an SVG shape falls back to when its colour does not resolve. */
+const BLACK = "rgb(0, 0, 0)"
 const COVERAGE_SUMMARY = /\d+ of \d+ nodes included/
 const path = (page: Page) => new URL(page.url()).pathname
 /** One per project, as every project seeds the one server. */
@@ -120,6 +124,37 @@ test("the node tab shows the same machine's usage, and a session opens its sheet
   await page.goto(address)
   await expect(page.getByTestId("usage-session-sheet")).toContainText(fixtureTitle())
   expect(path(page)).toBe("/nodes/self/usage")
+})
+
+test("the chart stacks each key's bar in its own colour, a bar filters by its key, and a legend entry hides it", async ({ page }) => {
+  await signIn(page)
+  await page.goto(`/usage?range=${encodeURIComponent('"7d"')}&measure=${encodeURIComponent('"tokens"')}&split=${encodeURIComponent('"credential"')}`)
+  const chart = page.getByRole("main").getByTestId("usage-time-chart")
+  const legend = chart.getByTestId("usage-chart-legend").getByRole("button")
+  const bars = chart.locator(".recharts-bar-rectangle path")
+  await expect(legend).toHaveText([UNKNOWN_CREDENTIAL, MAX, WORK])
+  await expect(bars).toHaveCount(3)
+
+  const fills = () => bars.evaluateAll((paths) => paths.map((path) => getComputedStyle(path).fill))
+  await expect.poll(async () => new Set(await fills()).size).toBe(3)
+  expect(await fills()).not.toContain(BLACK)
+  const [, maxBar, workBar] = await bars.evaluateAll((paths) => paths.map((path) => path.getBoundingClientRect().toJSON() as DOMRect))
+  expect(Math.round(workBar!.x)).toBe(Math.round(maxBar!.x))
+  expect(Math.round(workBar!.bottom)).toBe(Math.round(maxBar!.top))
+
+  await bars.nth(1).click()
+  await expect(page.getByRole("main").getByRole("button", { name: removeFilter("Credential", MAX) })).toBeVisible()
+  await page.goBack()
+  await expect(bars).toHaveCount(3)
+
+  await legend.filter({ hasText: WORK }).click()
+  await expect(legend.filter({ hasText: WORK })).toHaveAttribute("aria-pressed", "false")
+  await expect(legend).toHaveCount(3)
+  await expect(bars).toHaveCount(2)
+  await legend.filter({ hasText: UNKNOWN_CREDENTIAL }).click()
+  await expect(bars).toHaveCount(1)
+  await chart.getByTestId("usage-chart-show-all").click()
+  await expect(bars).toHaveCount(3)
 })
 
 test("a deep link with a range and a filter opens on that view", async ({ page }) => {

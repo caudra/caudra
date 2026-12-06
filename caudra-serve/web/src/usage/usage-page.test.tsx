@@ -14,7 +14,7 @@ import { usagePath, usageSessionPath, usageSessionsPath, type SessionDetail, typ
 import { part, report, slice, TOTALS } from "@/usage/fixture"
 import { OLDER_NODE, USAGE_OFFLINE } from "@/usage/fleet"
 import { browserZone } from "@/usage/query"
-import { CAPPED, CHART_CAPPED, coverageSummary, LOADING_SESSION, LOADING_USAGE, NO_BILLED_USAGE, NO_PRICED_USAGE, onNode, removeFilter } from "@/usage/text"
+import { CAPPED, CHART_CAPPED, coverageSummary, LOADING_SESSION, LOADING_USAGE, NO_BILLED_USAGE, NO_PRICED_USAGE, onNode, PERIOD, removeFilter, TOTAL } from "@/usage/text"
 
 const HUB = "home"
 const GPU = nodeIdSchema.parse("g".repeat(43))
@@ -247,16 +247,36 @@ test("rows a node folded past its top 50 are said to count under Other", async (
   expect(text("usage-chart-capped")).toBe(CHART_CAPPED)
 })
 
-test("the same path on two nodes stays two projects in the chart, each named with its node and filtering by both", async () => {
+test("the same path on two nodes stays two projects in the chart, each named with its node", async () => {
   const byProject = (cost: number) => ({ ...answer(cost, OPUS), series: { step: "day" as const, split: "project" as const, points: [{ start: today(), parts: { [REPO]: part(cost) }, other: null }] } })
-  const { router } = await mountAt("/usage?split=project", <UsagePage />, [NODE], { [SELF_NODE]: byProject(2), [GPU]: byProject(3) })
+  await mountAt("/usage?split=project", <UsagePage />, [NODE], { [SELF_NODE]: byProject(2), [GPU]: byProject(3) })
 
   const legend = [...document.querySelectorAll('[data-testid="usage-chart-legend"] button')]
   expect(legend.map((entry) => entry.textContent)).toEqual([onNode(REPO, "gpu"), onNode(REPO, HUB)])
-  await act(async () => (legend[0] as HTMLButtonElement).click())
-  await settled()
+})
 
-  expect(router.state.location.search).toMatchObject({ project: REPO, node: [GPU] })
+test("legend entries hide and show their keys one at a time, keeping every entry listed and the address as it was", async () => {
+  const { router } = await mountAt("/usage?split=node", <UsagePage />, [NODE], { [SELF_NODE]: answer(2, OPUS), [GPU]: answer(3, GPT) })
+  const search = router.state.location.search
+  const legend = () => [...document.querySelectorAll<HTMLButtonElement>('[data-testid="usage-chart-legend"] button')]
+  const pressed = () => legend().map((entry) => entry.getAttribute("aria-pressed"))
+  const columns = () => [...document.querySelectorAll('[data-testid="usage-chart-table"] th')].map((cell) => cell.textContent)
+  await act(async () => document.querySelector<HTMLButtonElement>('[data-testid="usage-chart-table-toggle"]')!.click())
+  expect(columns()).toEqual([PERIOD, "gpu", HUB, TOTAL])
+
+  await act(async () => legend()[0]!.click())
+  expect(pressed()).toEqual(["false", "true"])
+  expect(columns()).toEqual([PERIOD, HUB, TOTAL])
+  await act(async () => legend()[1]!.click())
+  expect(pressed()).toEqual(["false", "false"])
+  await act(async () => legend()[0]!.click())
+  expect(pressed()).toEqual(["true", "false"])
+  expect(columns()).toEqual([PERIOD, "gpu", TOTAL])
+  expect(router.state.location.search).toEqual(search)
+
+  await act(async () => document.querySelector<HTMLButtonElement>('[data-testid="usage-chart-show-all"]')!.click())
+  expect(pressed()).toEqual(["true", "true"])
+  expect(shown("usage-chart-show-all")).toBe(false)
 })
 
 test.each([

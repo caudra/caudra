@@ -136,7 +136,7 @@ export function UsageView({ only }: { only?: NodeId }) {
           {included.length > 0 && (
             <>
               <Kpis data={data} />
-              <TimeChart data={data} range={range} measure={measure} payer={payer} aggregate={aggregate} filtered={filtered} onPick={(key) => pickOf(data.series.split, key)} />
+              <TimeChart key={data.series.split} data={data} range={range} measure={measure} payer={payer} aggregate={aggregate} filtered={filtered} onPick={(key) => pickOf(data.series.split, key)} />
               <Breakdowns
                 breakdowns={data.breakdowns}
                 measure={measure}
