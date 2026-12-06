@@ -939,8 +939,7 @@ impl App {
                                 return Vec::new();
                             }
                             if self.active_chat == 0
-                                && let Some(origin) =
-                                    self.chats[0].automation_hit_at(event.row, area)
+                                && let Some(origin) = self.chats[0].hook_hit_at(event.row, area)
                             {
                                 self.open_hooks_modal(Some(&origin.automation));
                                 return Vec::new();

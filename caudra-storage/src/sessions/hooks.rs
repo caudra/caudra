@@ -93,6 +93,7 @@ CREATE TABLE hook_bindings (
     state_revision   INTEGER NOT NULL DEFAULT 0 CHECK(state_revision >= 0),
     state_written_ms INTEGER,
     expires_ms       INTEGER,
+    stopped          TEXT,
     created_ms       INTEGER NOT NULL,
     updated_ms       INTEGER NOT NULL,
     bytes            INTEGER NOT NULL GENERATED ALWAYS AS (
@@ -221,7 +222,7 @@ pub(crate) const SESSION_HOOK_BYTES: &str = "coalesce((SELECT sum(bytes) \
         WHERE firings.session_id = sessions.id), 0)";
 const BINDING_COLUMNS: &str = "session_id, hook, digest, origin, armed, args, registration, \
      authorization, state, state_revision, state_written_ms, limiter, schedule, work_cursor, \
-     expires_ms, created_ms, updated_ms, bytes";
+     expires_ms, created_ms, updated_ms, bytes, stopped";
 const FIRING_SUMMARY_COLUMNS: &str = "f.fire_id, f.session_id, f.hook, f.digest, \
      f.trigger_kind, f.trigger_index, f.event_key, f.status, f.reason, f.error_kind, \
      f.error_message, f.error_line, f.error_column, f.repeats, f.attempts, f.operations, \
@@ -359,6 +360,18 @@ pub struct HookBindingRow {
     pub created_ms: u64,
     pub updated_ms: u64,
     pub bytes: u64,
+    /// Why a binding armed without a person was disarmed once nothing settled it that way.
+    pub stopped: Option<String>,
+}
+
+/// What disarmed a binding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HookDisarm<'a> {
+    Request,
+    /// Its `expires` lifetime ran out.
+    Expiry,
+    /// It was armed without a person and nothing settles that arming anymore, for this reason.
+    Unapproved(&'a str),
 }
 
 /// How a session arms a hook. Arming again replaces these and keeps
@@ -632,7 +645,7 @@ impl SessionDatabase {
                      origin = excluded.origin, armed = excluded.armed, args = excluded.args, \
                      registration = excluded.registration, \
                      authorization = excluded.authorization, expires_ms = excluded.expires_ms, \
-                     updated_ms = excluded.updated_ms"
+                     stopped = NULL, updated_ms = excluded.updated_ms"
             ),
             params![
                 arming.session_id.as_bytes().as_slice(),
@@ -693,20 +706,27 @@ impl SessionDatabase {
     }
 
     /// Disarms a binding. One its expiry disarmed keeps that expiry, so it still reads as
-    /// expired after a restart; any other disarm clears it.
+    /// expired after a restart; any other disarm clears it. One that lost its approval keeps
+    /// why, so it still reads as needing approval.
     pub fn disarm_hook(
         &self,
         session_id: SessionId,
         hook: &str,
-        expired: bool,
+        cause: HookDisarm<'_>,
     ) -> Result<(), SessionError> {
+        let (expired, stopped) = match cause {
+            HookDisarm::Request => (false, None),
+            HookDisarm::Expiry => (true, None),
+            HookDisarm::Unapproved(reason) => (false, Some(reason)),
+        };
         let changed = self.connection().execute(
             &format!(
                 "UPDATE hook_bindings SET armed = 0, \
-                     expires_ms = CASE WHEN ?3 THEN expires_ms END, updated_ms = {NOW_MS} \
+                     expires_ms = CASE WHEN ?3 THEN expires_ms END, stopped = ?4, \
+                     updated_ms = {NOW_MS} \
                  WHERE session_id = ?1 AND hook = ?2"
             ),
-            params![session_id.as_bytes().as_slice(), hook, expired],
+            params![session_id.as_bytes().as_slice(), hook, expired, stopped],
         )?;
         binding_changed(changed, session_id, hook)
     }
@@ -1907,6 +1927,7 @@ fn read_binding(row: &Row<'_>) -> Result<HookBindingRow, SessionError> {
         created_ms: from_i64(row.get(15)?, "hook_bindings.created_ms")?,
         updated_ms: from_i64(row.get(16)?, "hook_bindings.updated_ms")?,
         bytes: from_i64(row.get(17)?, "hook_bindings.bytes")?,
+        stopped: row.get(18)?,
     })
 }
 
@@ -2124,6 +2145,8 @@ mod tests {
     const EXPIRES_MS: u64 = 1_700_000_000_000;
     const EXPIRY_KEPT: &str =
         "only a disarm by its expiry may keep the deadline, so the binding reads as expired";
+    const STOPPED: &str = "needs approval: armed under yolo";
+    const REARM_CLEARS_STOP: &str = "arming again clears why the binding stopped";
     const DONE_REQUEST: &str = r#"{"kind":"done","reason":"sent"}"#;
     const DONE_REASON: &str = "sent";
     const FUTURE_DONE_RESULT: &str = r#"{"disarmed":true,"future_field":"ignored"}"#;
@@ -2234,7 +2257,9 @@ mod tests {
             .upsert_hook_binding(&arming(session_id, OTHER_HOOK))
             .unwrap();
         if !armed {
-            database.disarm_hook(session_id, HOOK, false).unwrap();
+            database
+                .disarm_hook(session_id, HOOK, HookDisarm::Request)
+                .unwrap();
         }
         running(&database, &firing(session_id, FIRE_ID, HookTrigger::Idle));
         let action = NewHookAction {
@@ -2542,7 +2567,9 @@ mod tests {
                 ..arming(session_id, HOOK)
             })
             .unwrap();
-        database.disarm_hook(session_id, HOOK, false).unwrap();
+        database
+            .disarm_hook(session_id, HOOK, HookDisarm::Request)
+            .unwrap();
 
         let rearmed = binding(&database, session_id);
         assert_eq!(
@@ -2569,28 +2596,39 @@ mod tests {
         assert_eq!(rearmed.limiter, LIMITER, "{ARMING_KEEPS_STATE}");
         assert_eq!(rearmed.schedule, EMPTY_OBJECT);
         assert!(
-            is_missing(database.disarm_hook(session_id, OTHER_HOOK, false)),
+            is_missing(database.disarm_hook(session_id, OTHER_HOOK, HookDisarm::Request)),
             "{NOT_MISSING}"
         );
     }
 
-    #[test_case(true, Some(EXPIRES_MS); "by_its_expiry")]
-    #[test_case(false, None; "by_hand")]
-    fn only_an_expiry_keeps_the_deadline_it_disarmed_at(expired: bool, kept: Option<u64>) {
+    #[test_case(HookDisarm::Expiry, Some(EXPIRES_MS), None; "by_its_expiry")]
+    #[test_case(HookDisarm::Request, None, None; "by_hand")]
+    #[test_case(HookDisarm::Unapproved(STOPPED), None, Some(STOPPED); "for_lost_approval")]
+    fn a_disarm_keeps_only_what_its_cause_reads_back_as(
+        cause: HookDisarm<'_>,
+        kept: Option<u64>,
+        stopped: Option<&str>,
+    ) {
         let (_temp, _state_dir, database, session_id) = open();
-        database
-            .upsert_hook_binding(&HookArming {
-                expires_ms: Some(EXPIRES_MS),
-                ..arming(session_id, HOOK)
-            })
-            .unwrap();
+        let arming = HookArming {
+            expires_ms: Some(EXPIRES_MS),
+            ..arming(session_id, HOOK)
+        };
+        database.upsert_hook_binding(&arming).unwrap();
         assert_eq!(binding(&database, session_id).expires_ms, Some(EXPIRES_MS));
 
-        database.disarm_hook(session_id, HOOK, expired).unwrap();
+        database.disarm_hook(session_id, HOOK, cause).unwrap();
 
         let disarmed = binding(&database, session_id);
         assert!(!disarmed.armed);
         assert_eq!(disarmed.expires_ms, kept, "{EXPIRY_KEPT}");
+        assert_eq!(disarmed.stopped.as_deref(), stopped);
+        database.upsert_hook_binding(&arming).unwrap();
+        assert_eq!(
+            binding(&database, session_id).stopped,
+            None,
+            "{REARM_CLEARS_STOP}"
+        );
     }
 
     #[test_case(false; "stale_revision")]

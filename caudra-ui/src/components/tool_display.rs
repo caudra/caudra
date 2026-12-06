@@ -4539,7 +4539,7 @@ mod tests {
 
     const JOB_ID: &str = "shell-66";
 
-    /// A job or automation call is reached by its `action` the way
+    /// A job or hook call is reached by its `action` the way
     /// a note is by its command, so its header conjugates that verb.
     #[test_case(TASK_CONTROL_TOOL_NAME, "status shell-66", Tense::Present, "checking shell-66" ; "a_job_being_checked")]
     #[test_case(TASK_CONTROL_TOOL_NAME, "status shell-66", Tense::Past, "checked shell-66" ; "a_checked_job")]

@@ -62,7 +62,8 @@ use super::registry;
 use super::reminder::{pause_cause, quoted};
 use super::restore::{self, Restored};
 use super::store::{
-    BindingMarks, FiringScope, HookStore, Mirrored, PendingFiring, QueuedDelivery, session_controls,
+    BindingMarks, Disarm, FiringScope, HookStore, Mirrored, PendingFiring, QueuedDelivery,
+    session_controls,
 };
 use super::work_finished::{self, WorkRoute, WorkWatch};
 
@@ -101,7 +102,6 @@ const NON_ARMING_MODES: [&str; 2] = [PLAN_MODE, READ_ONLY_MODE];
 pub const MODE_REFUSES: &str = "the session's mode may not arm hooks";
 pub const RULE_REFUSES: &str = "a permission rule denies arming this hook";
 /// Begins every reason a hook waits for an approval, which `hooks.list()` reports.
-pub const NEEDS_APPROVAL_PREFIX: &str = "needs approval";
 pub const NEEDS_APPROVAL: &str = "needs approval, which only a `hooks.arm` call in the `code` tool asks for; allow it with a permission rule or arm it with that call";
 /// Begins the reason a hook armed without a person stops once nothing settles it silently,
 /// followed by what had settled it.
@@ -295,6 +295,9 @@ struct Manager {
     /// When each armed hook with an `expires` lifetime runs out, and when each one its expiry
     /// disarmed did.
     expiries: HashMap<String, i64>,
+    /// Why each hook armed without a person stopped once nothing settled it that way, until it
+    /// is armed or disarmed again.
+    unapproved: HashMap<String, String>,
     last_firings: HashMap<String, FiringSummary>,
     running: HashMap<String, Running>,
     parked: Vec<Parked>,
@@ -412,6 +415,7 @@ impl Manager {
             args: HashMap::new(),
             authorizations: HashMap::new(),
             expiries: HashMap::new(),
+            unapproved: HashMap::new(),
             last_firings: HashMap::new(),
             running: HashMap::new(),
             parked: Vec::new(),
@@ -633,6 +637,9 @@ impl Manager {
             if let Some(at) = binding.expires_at {
                 self.expiries.insert(name.clone(), at);
             }
+            if let Some(reason) = record.stopped.filter(|_| !binding.armed) {
+                self.unapproved.insert(name.clone(), reason);
+            }
             let entry = match self.stored_entry(&name, record.digest).await {
                 Ok(entry) => entry,
                 Err(error) => {
@@ -656,7 +663,14 @@ impl Manager {
                 Err(error) => {
                     self.refused(&name, &error);
                     self.expiries.remove(&name);
-                    if let Err(error) = self.shared.store.disarm(name.clone(), false).await {
+                    let cause = match &error {
+                        HookError::Refused { reason, .. } if reason.starts_with(ARMED_UNDER) => {
+                            self.unapproved.insert(name.clone(), reason.clone());
+                            Disarm::Unapproved(reason.clone())
+                        }
+                        _ => Disarm::Request,
+                    };
+                    if let Err(error) = self.shared.store.disarm(name.clone(), cause).await {
                         warn!(
                             session = %self.shared.session_id,
                             hook = name,
@@ -1065,6 +1079,7 @@ impl Manager {
         self.authorizations
             .insert(name.clone(), authorization.clone());
         self.invalid.remove(&name);
+        self.unapproved.remove(&name);
         self.registered.insert(name.clone(), Arc::clone(&entry));
         if let Some(source) = entry.source() {
             self.functions
@@ -1257,7 +1272,8 @@ impl Manager {
     }
 
     async fn disarm(&mut self, name: &str, cause: &str) -> Result<HookSnapshot, HookError> {
-        let was_armed = self.take_down(name, false).await?;
+        self.unapproved.remove(name);
+        let was_armed = self.take_down(name, Disarm::Request).await?;
         let result = self.publish(name);
         if was_armed && result.is_some() {
             self.shared
@@ -1280,7 +1296,7 @@ impl Manager {
             .cloned()
             .collect();
         for name in due {
-            if let Err(error) = self.take_down(&name, true).await {
+            if let Err(error) = self.take_down(&name, Disarm::Expiry).await {
                 warn!(session = %self.shared.session_id, hook = name, %error, "expired hook not disarmed");
                 continue;
             }
@@ -1298,8 +1314,9 @@ impl Manager {
     }
 
     /// Stops `name`'s firings and drops what it still has waiting, then disarms its binding,
-    /// keeping the expiry when `expired`. Answers whether it was armed.
-    async fn take_down(&mut self, name: &str, expired: bool) -> Result<bool, HookError> {
+    /// keeping the expiry when its `cause` is one. Answers whether it was armed.
+    async fn take_down(&mut self, name: &str, cause: Disarm) -> Result<bool, HookError> {
+        let expired = cause == Disarm::Expiry;
         let reason = if expired { EXPIRED } else { DISARMED };
         self.parked.retain(|parked| parked.entry.meta.name != name);
         let was_armed = match self.armed.remove(name) {
@@ -1324,7 +1341,7 @@ impl Manager {
                 if !expired {
                     self.expiries.remove(name);
                 }
-                self.shared.store.disarm(name.to_owned(), expired).await?;
+                self.shared.store.disarm(name.to_owned(), cause).await?;
                 true
             }
             None => false,
@@ -2626,6 +2643,10 @@ impl Manager {
                 Availability::Armed
             } else if self.expired(name) {
                 Availability::Expired
+            } else if let Some(reason) = self.unapproved.get(name) {
+                Availability::NeedsApproval {
+                    reason: reason.clone(),
+                }
             } else {
                 Availability::Available
             },
@@ -2778,9 +2799,21 @@ impl Manager {
         if !self.armed.contains_key(name) {
             return;
         }
-        let cause = format!("{PERMISSION_RECHECK}: {reason}");
-        if let Err(error) = self.disarm(name, &cause).await {
-            warn!(session = %self.shared.session_id, hook = name, %error, "unapproved hook not disarmed");
+        match self
+            .take_down(name, Disarm::Unapproved(reason.to_owned()))
+            .await
+        {
+            Ok(_) => {
+                self.unapproved.insert(name.to_owned(), reason.to_owned());
+                self.publish(name);
+                self.shared.reminder().note(format!(
+                    "{} disarmed by {PERMISSION_RECHECK}: {reason}.",
+                    quoted(name)
+                ));
+            }
+            Err(error) => {
+                warn!(session = %self.shared.session_id, hook = name, %error, "unapproved hook not disarmed");
+            }
         }
         self.shared.emit(HookEvent::Notice {
             hook: name.to_owned(),
@@ -3176,6 +3209,8 @@ state.seen = seen;"#;
     const NEEDS_ITS_APPROVAL: &str =
         "a hook armed without a person must stop once nothing settles it that way";
     const KEEPS_ACTING: &str = "a hook whose approval still stands must keep acting";
+    const STAYS_LISTED: &str =
+        "a hook stopped for approval must stay listed as needing it, also after a restart";
     const CHANGE_NEEDS_APPROVAL: &str = "another spec must need its own approval";
     const MARKS_KEPT: &str = "a restart must keep the schedule marks and the failure backoff";
     const RESTORE_FAILED_CHANGE: &str = "disarmed because restoring it failed";
@@ -4644,12 +4679,29 @@ state.seen = seen;"#
                 let stopped = live.firing(COURIER, FiringStatus::Cancelled).await;
                 let reason = format!("{ARMED_UNDER}{}", silent.unwrap());
                 assert_eq!(stopped.reason.as_deref(), Some(reason.as_str()));
-                assert_eq!(live.snapshot(COURIER).armed, None, "{NEEDS_ITS_APPROVAL}");
+                let needs_approval = Availability::NeedsApproval {
+                    reason: reason.clone(),
+                };
+                let snapshot = live.snapshot(COURIER);
+                assert_eq!(snapshot.armed, None, "{NEEDS_ITS_APPROVAL}");
+                assert_eq!(snapshot.availability, needs_approval, "{STAYS_LISTED}");
+                let mut history = History::default();
+                let text = live.reminder(&mut history, true).unwrap();
+                assert!(text.contains(&reason), "{STAYS_LISTED}: {text}");
+                live.stop().await;
+
+                let restored = under(&fixture, &rules).await;
+                assert_eq!(
+                    restored.snapshot(COURIER).availability,
+                    needs_approval,
+                    "{STAYS_LISTED}"
+                );
+                restored.stop().await;
             } else {
                 live.firing(COURIER, FiringStatus::Completed).await;
                 assert!(live.claim(fixture.gate()).await.is_some(), "{KEEPS_ACTING}");
+                live.stop().await;
             }
-            live.stop().await;
         });
     }
 

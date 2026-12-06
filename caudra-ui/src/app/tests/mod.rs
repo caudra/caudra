@@ -272,7 +272,7 @@ mod deferred_questions;
 mod engine_decisions;
 mod general;
 mod goal_log;
-/// The session's side of its automation runtime, against a real runtime of the session.
+/// The session's side of its hook runtime, against a real runtime of the session.
 pub(crate) mod hook_runtime;
 mod logs_text_selection;
 mod modals;
@@ -3276,7 +3276,7 @@ const SOFT_DELAY_HELD: Duration = Duration::from_secs(3600);
 
 const TYPED_DRAFT: &str = "hi";
 
-const NOTICE_AUTOMATION: &str = "watchdog";
+const NOTICE_HOOK: &str = "watchdog";
 
 fn tool_use_msg(id: &str) -> Message {
     Message {

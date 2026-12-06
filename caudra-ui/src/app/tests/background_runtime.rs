@@ -1,4 +1,4 @@
-use super::hook_runtime::LinkedAutomations;
+use super::hook_runtime::LinkedHooks;
 use super::remote_tasks::Following;
 use super::{AUTH_REQUEST, pending_answer};
 use std::cell::RefCell;
@@ -3481,16 +3481,16 @@ fn a_reopened_engagement_checks_in_once_as_autopilot() {
                 app.checkpoint_with(Duration::ZERO);
             },
         );
-        let automations = LinkedAutomations::idle(&mut app);
-        app.pause_automations();
+        let hooks = LinkedHooks::idle(&mut app);
+        app.pause_hooks();
 
         handles.allow_automatic_runs(&app);
         let request = requests.recv_async().await.unwrap();
         let checkin = caudra_agent::goal_checkin_message(GOAL_CONDITION);
         let read = mentions(&request, &checkin);
         answer(&mut app, &handles, request, WOKEN).await;
-        let pause = automations.state().session.controls.pause.clone();
-        automations.stop();
+        let pause = hooks.state().session.controls.pause.clone();
+        hooks.stop();
 
         assert!(read, "{AUTOPILOT_CHECKIN_MISCOUNTED}");
         assert_eq!(
@@ -3634,7 +3634,7 @@ fn a_run_the_session_starts_on_its_own_reaches_the_tab() {
 fn a_run_the_session_starts_on_its_own_begins_in_the_tab() {
     smol::block_on(bounded(async {
         let (mut app, handles, _history, requests, _tab) = live_app_with(false, |_| {}, |_| {});
-        let automations = LinkedAutomations::idle(&mut app);
+        let hooks = LinkedHooks::idle(&mut app);
         app.goal_deferred = true;
         app.autopilot_checkin_due = true;
 
@@ -3647,11 +3647,11 @@ fn a_run_the_session_starts_on_its_own_begins_in_the_tab() {
             app.goal_deferred || app.autopilot_checkin_due,
         );
         let started_by = app
-            .session_automations()
+            .session_hooks()
             .and_then(|linked| linked.signals(|signals| signals.busy.settle(SETTLED_AT)))
             .map(|idle| idle.started_by);
         finish(&mut app, &handles, woken).await;
-        automations.stop();
+        hooks.stop();
 
         assert_eq!(
             begun,

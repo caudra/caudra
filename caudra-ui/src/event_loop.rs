@@ -421,7 +421,7 @@ pub struct EventLoopParams {
     pub storage: StateDir,
     pub config: AgentConfig,
     pub settings_reloader: SettingsReloader,
-    pub automations: HooksConfig,
+    pub hooks: HooksConfig,
     pub autopilot: AutopilotConfig,
     pub ui_config: UiConfig,
     pub snapshots: SnapshotsConfig,
@@ -569,14 +569,14 @@ impl RunNotificationState {
 
     /// Only a firing's `notify()` reaches the terminal. An arming refusal carries error details,
     /// which notifications leave out.
-    fn on_automation_event(&mut self, event: &HookEvent) {
+    fn on_hook_event(&mut self, event: &HookEvent) {
         if let HookEvent::Notice {
             hook,
             fire_id: Some(_),
             text,
         } = event
         {
-            self.pending_notice = Some(Notification::automation_notice(hook, text));
+            self.pending_notice = Some(Notification::hook_notice(hook, text));
         }
     }
 
@@ -845,7 +845,7 @@ impl SessionRuntime {
 
     /// Puts another session in this tab, in the order a session retires:
     /// `prepare` does everything that could refuse the next one, so a
-    /// refusal leaves this session running, then its automations
+    /// refusal leaves this session running, then its hooks
     /// stop, then `commit` saves it through the shared writer and
     /// installs the next, whose own runtime the result opens. A session that
     /// stays after all starts them again at a boundary of its own.
@@ -1017,7 +1017,7 @@ impl SessionRuntime {
             && self.app.shell.active_ids().is_empty()
     }
 
-    /// What keeps the session from settling, as its automations see it; empty once it has.
+    /// What keeps the session from settling, as its hooks see it; empty once it has.
     fn settle_blockers(&self) -> Vec<SettleBlocker> {
         let status = SessionStatus::of(&self.app);
         let input = (status == SessionStatus::NeedsInput)
@@ -1044,22 +1044,21 @@ impl SessionRuntime {
         .collect()
     }
 
-    /// Tells the session's automations what this tick saw, then lets the session start the turn
+    /// Tells the session's hooks what this tick saw, then lets the session start the turn
     /// its next `next` delivery asks for while it could take one in. Suppressed automatic wakes
     /// do not hold a delivery: the runtime's own latch and limits do.
-    fn sync_automations(&mut self) {
-        if !self.app.has_automations() || self.stepping() {
-            self.handles.allow_automation_delivery(false);
+    fn sync_hooks(&mut self) {
+        if !self.app.has_hooks() || self.stepping() {
+            self.handles.allow_hook_delivery(false);
             return;
         }
         self.sync_peer_facts();
         let blockers = self.settle_blockers();
         let held_messages = self.holds_peer_messages();
         let name = self.messaging_name();
-        self.app.observe_automations(held_messages, name, blockers);
-        self.handles.allow_automation_delivery(
-            self.admits(AutomaticInput::Hook) && self.app.automation_delivery_due(),
-        );
+        self.app.observe_hooks(held_messages, name, blockers);
+        self.handles
+            .allow_hook_delivery(self.admits(AutomaticInput::Hook) && self.app.hook_delivery_due());
     }
 
     fn pane_status(&self) -> PaneStatus {
@@ -1424,7 +1423,7 @@ struct SpawnCtx {
     storage: StateDir,
     background_enabled: bool,
     config: AgentConfig,
-    automations: HooksConfig,
+    hooks: HooksConfig,
     autopilot: AutopilotConfig,
     ui_config: UiConfig,
     snapshots: SnapshotsConfig,
@@ -1747,7 +1746,7 @@ impl SpawnCtx {
         let snapshots = self.snapshots;
         let change_stores = self.change_stores.clone();
         let prompt_profiles = Arc::clone(&self.prompt_profiles).keeping(profile);
-        let automations = self.automations.clone();
+        let hooks = self.hooks.clone();
         let autopilot = self.autopilot.clone();
         Arc::new(move |_| {
             Ok(AcpRuntime {
@@ -1756,7 +1755,7 @@ impl SpawnCtx {
                 change_stores: change_stores.clone(),
                 prompt_profiles: Arc::clone(&prompt_profiles),
                 registry: Arc::clone(ToolRegistry::global_arc()),
-                hooks: automations.clone(),
+                hooks: hooks.clone(),
                 autopilot: autopilot.clone(),
                 custom_commands: Arc::clone(&custom_commands),
                 ..AcpRuntime::default()
@@ -2301,7 +2300,7 @@ enum Wake {
     TaskGuidance(usize, Box<TaskGuidanceChange>),
     QueueNotice(usize, QueueNotice),
     Boundary(usize, Box<SessionSnapshot>),
-    Automation(usize, Box<HookEvent>),
+    Hook(usize, Box<HookEvent>),
     Background,
     RunFinished,
     DeliveryReport(usize, Box<DeliveryReport>),
@@ -2526,7 +2525,7 @@ impl<'t> EventLoop<'t> {
             storage,
             config,
             settings_reloader,
-            automations,
+            hooks,
             autopilot,
             ui_config,
             snapshots,
@@ -2629,7 +2628,7 @@ impl<'t> EventLoop<'t> {
             storage,
             background_enabled: !exit_on_done,
             config,
-            automations,
+            hooks,
             autopilot,
             ui_config,
             snapshots,
@@ -3150,9 +3149,9 @@ impl<'t> EventLoop<'t> {
                     })
                 });
             }
-            if let Some(events) = rt.handles.automation_events() {
+            if let Some(events) = rt.handles.hook_events() {
                 sel = sel.recv(events, move |res| {
-                    res.ok().map(|event| Wake::Automation(i, Box::new(event)))
+                    res.ok().map(|event| Wake::Hook(i, Box::new(event)))
                 });
             }
             sel = sel.recv(&rt.shell_rx, move |res| {
@@ -3179,10 +3178,10 @@ impl<'t> EventLoop<'t> {
                     self.dispatch(i, actions);
                 }
             }
-            Wake::Automation(i, event) => {
+            Wake::Hook(i, event) => {
                 let session = &mut self.sessions[i];
-                session.notifications.on_automation_event(&event);
-                let _ = session.app.handle_automation_event(*event);
+                session.notifications.on_hook_event(&event);
+                let _ = session.app.handle_hook_event(*event);
             }
             Wake::Background | Wake::RunFinished => {}
             Wake::DeliveryReport(index, report) => {
@@ -3541,7 +3540,7 @@ impl<'t> EventLoop<'t> {
         }
         dirty |= self.restore_interruptions();
         self.reattach_dropped();
-        self.sync_automations();
+        self.sync_hooks();
         self.sync_config_watches();
         self.emit_status_changes();
         self.publish_live_sessions();
@@ -3758,7 +3757,7 @@ impl<'t> EventLoop<'t> {
             return;
         };
         let message = notification.message();
-        if matches!(notification, Notification::AutomationNotice { .. }) {
+        if matches!(notification, Notification::HookNotice { .. }) {
             self.pane_signals.alert_notice(&message);
         } else {
             self.pane_signals.alert_turn(&message);
@@ -3808,11 +3807,11 @@ impl<'t> EventLoop<'t> {
             .fire_autocmd("SessionFocusChanged", data);
     }
 
-    /// Lets each session's automations see this tick, and a settled session start the turn its
+    /// Lets each session's hooks see this tick, and a settled session start the turn its
     /// next `next` delivery asks for.
-    fn sync_automations(&mut self) {
+    fn sync_hooks(&mut self) {
         for runtime in &mut self.sessions {
-            runtime.sync_automations();
+            runtime.sync_hooks();
         }
     }
 
@@ -3994,7 +3993,7 @@ impl<'t> EventLoop<'t> {
     }
 
     /// Clears the way for deleting the focused session: a fresh session takes
-    /// its place first, so the retiring one's automations stop
+    /// its place first, so the retiring one's hooks stop
     /// before its rows go. The returned lease keeps it claimed meanwhile.
     fn replace_focused_for_delete(&mut self) -> Result<Arc<SessionLease>, String> {
         let focused = &self.sessions[self.focused];
@@ -6400,7 +6399,7 @@ fn remove_tab(
 mod tests {
     use super::*;
     use crate::app::queue::REMOTE_PROMPT;
-    use crate::app::tests::hook_runtime::LinkedAutomations;
+    use crate::app::tests::hook_runtime::LinkedHooks;
     use crate::app::tests::{plan_app, private_tempdir, queued_run, test_app};
     use crate::app::{Mode, PlanState, RESTORE_RUN_ID};
     use crate::components::changelog_modal::fixture as changelog_fixture;
@@ -6652,7 +6651,7 @@ mod tests {
                 summarize_memory: false,
                 ..Default::default()
             },
-            automations: HooksConfig::default(),
+            hooks: HooksConfig::default(),
             autopilot: AutopilotConfig::default(),
             ui_config: UiConfig::default(),
             snapshots: SnapshotsConfig::default(),
@@ -6967,7 +6966,7 @@ mod tests {
     const PERMISSION_TOOL: &str = "bash";
     const DELIVERY_LET_GO: &str =
         "a tab must let a delivery take its turn exactly while its session could take one in";
-    const NOTICE_AUTOMATION: &str = "watchdog";
+    const NOTICE_HOOK: &str = "watchdog";
     const NOTICE_TEXT: &str = "still working";
     const NOTICE_FIRE_ID: &str = "notice-firing";
 
@@ -7457,12 +7456,12 @@ mod tests {
 
     #[test_case(false; "unfocused")]
     #[test_case(true; "focused")]
-    fn program_status_suppresses_legacy_completion_but_preserves_automation_notices(focused: bool) {
+    fn program_status_suppresses_legacy_completion_but_preserves_hook_notices(focused: bool) {
         let mut state = due_completion();
-        state.on_automation_event(&notice_event(Some(NOTICE_FIRE_ID)));
+        state.on_hook_event(&notice_event(Some(NOTICE_FIRE_ID)));
         assert_eq!(
             state.reconcile_notices(focused),
-            (!focused).then(automation_notice)
+            (!focused).then(hook_notice)
         );
         assert_eq!(state.reconcile_notices(false), None);
         assert_eq!(
@@ -7638,22 +7637,22 @@ mod tests {
         );
     }
 
-    fn automation_notice() -> Notification {
-        Notification::AutomationNotice {
-            automation: NOTICE_AUTOMATION.into(),
+    fn hook_notice() -> Notification {
+        Notification::HookNotice {
+            hook: NOTICE_HOOK.into(),
             text: NOTICE_TEXT.into(),
         }
     }
 
     fn notice_event(fire_id: Option<&str>) -> HookEvent {
         HookEvent::Notice {
-            hook: NOTICE_AUTOMATION.into(),
+            hook: NOTICE_HOOK.into(),
             fire_id: fire_id.map(str::to_owned),
             text: NOTICE_TEXT.into(),
         }
     }
 
-    #[test_case(notice_event(Some(NOTICE_FIRE_ID)), Some(automation_notice()) ; "a_firings_notify")]
+    #[test_case(notice_event(Some(NOTICE_FIRE_ID)), Some(hook_notice()) ; "a_firings_notify")]
     #[test_case(notice_event(None), None ; "an_arming_refusal")]
     #[test_case(HookEvent::SaveSession, None ; "another_event")]
     fn only_a_firings_notify_reaches_the_terminal(
@@ -7661,7 +7660,7 @@ mod tests {
         expected: Option<Notification>,
     ) {
         let mut state = RunNotificationState::default();
-        state.on_automation_event(&event);
+        state.on_hook_event(&event);
 
         assert_eq!(
             state.reconcile(None, SessionStatus::Working, true, false),
@@ -7671,12 +7670,12 @@ mod tests {
 
     #[test_case(false, true ; "fires_when_unfocused")]
     #[test_case(true, false ; "focused_terminal_swallows")]
-    fn automation_notice_is_decided_on_first_reconcile(terminal_focused: bool, fires: bool) {
+    fn hook_notice_is_decided_on_first_reconcile(terminal_focused: bool, fires: bool) {
         let mut state = RunNotificationState::default();
-        state.on_automation_event(&notice_event(Some(NOTICE_FIRE_ID)));
+        state.on_hook_event(&notice_event(Some(NOTICE_FIRE_ID)));
 
         let first = state.reconcile(None, SessionStatus::Working, true, terminal_focused);
-        assert_eq!(first, fires.then(automation_notice));
+        assert_eq!(first, fires.then(hook_notice));
         assert_eq!(
             state.reconcile(None, SessionStatus::Working, true, false),
             None
@@ -7684,13 +7683,13 @@ mod tests {
     }
 
     #[test_case(Some(Notification::QuestionRequested), Notification::QuestionRequested ; "prompt_outranks_notice")]
-    #[test_case(None, automation_notice() ; "notice_outranks_completion")]
-    fn automation_notice_ranks_between_prompts_and_completions(
+    #[test_case(None, hook_notice() ; "notice_outranks_completion")]
+    fn hook_notice_ranks_between_prompts_and_completions(
         attention: Option<Notification>,
         expected: Notification,
     ) {
         let mut state = due_completion();
-        state.on_automation_event(&notice_event(Some(NOTICE_FIRE_ID)));
+        state.on_hook_event(&notice_event(Some(NOTICE_FIRE_ID)));
 
         assert_eq!(
             state.reconcile(attention, SessionStatus::Idle, true, false),
@@ -8237,13 +8236,13 @@ mod tests {
         delivers: bool,
     ) {
         let (_ctx, mut runtime) = idle_runtime();
-        let linked = LinkedAutomations::courier(&mut runtime.app);
+        let linked = LinkedHooks::courier(&mut runtime.app);
         hold(&mut runtime);
 
-        runtime.sync_automations();
+        runtime.sync_hooks();
 
         assert_eq!(
-            runtime.handles.automation_delivery_allowed(),
+            runtime.handles.hook_delivery_allowed(),
             delivers,
             "{DELIVERY_LET_GO}"
         );

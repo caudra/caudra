@@ -1398,16 +1398,16 @@ fn permission_prompt_takes_bottom_precedence_over_below_split() {
 const NOTICE_FILLER: &str = "x";
 
 #[test]
-fn automation_notice_text_is_cut_like_a_response_preview() {
-    let notice = Notification::automation_notice(
-        NOTICE_AUTOMATION,
+fn hook_notice_text_is_cut_like_a_response_preview() {
+    let notice = Notification::hook_notice(
+        NOTICE_HOOK,
         &NOTICE_FILLER.repeat(NOTIFICATION_PREVIEW_CHARS * 2),
     );
 
     assert_eq!(
         notice,
-        Notification::AutomationNotice {
-            automation: NOTICE_AUTOMATION.into(),
+        Notification::HookNotice {
+            hook: NOTICE_HOOK.into(),
             text: NOTICE_FILLER.repeat(NOTIFICATION_PREVIEW_CHARS),
         }
     );

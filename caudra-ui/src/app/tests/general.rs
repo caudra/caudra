@@ -1191,7 +1191,7 @@ fn turn_response_normalizes_text_and_truncates_unicode() {
 #[test_case(Notification::QuestionRequested, "Question requested", true ; "question")]
 #[test_case(Notification::PlanReady, "Plan ready", true ; "plan")]
 #[test_case(Notification::error_completion(), "Agent stopped with an error", false ; "error_completion")]
-#[test_case(Notification::automation_notice(NOTICE_AUTOMATION, NOTICE_TEXT), &format!("{AUTOMATION_NOTICE_PREFIX} {NOTICE_AUTOMATION}: {NOTICE_TEXT}"), false ; "automation_notice")]
+#[test_case(Notification::hook_notice(NOTICE_HOOK, NOTICE_TEXT), &format!("{HOOK_NOTICE_PREFIX} {NOTICE_HOOK}: {NOTICE_TEXT}"), false ; "hook_notice")]
 fn notification_message_and_urgency(
     notification: Notification,
     expected_message: &str,

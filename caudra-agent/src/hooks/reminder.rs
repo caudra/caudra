@@ -1,13 +1,14 @@
 use std::collections::VecDeque;
 use std::mem;
 
-use caudra_hooks::snapshot::{HookState, PauseSource};
+use caudra_hooks::snapshot::{Availability, HookState, PauseSource};
 use caudra_providers::Message;
 
 use super::handle::HookHandle;
 use super::manager::spelled;
 use crate::agent::last_announced;
 use crate::background_reminder::quote;
+use crate::code::hooks::REARM_HINT;
 use crate::prompt::HOOKS_MARKER;
 use crate::{AgentEvent, EventSender, History};
 
@@ -82,6 +83,26 @@ impl Reminder {
                 text.push_str(&format!(
                     "{} armed hooks omitted.\n",
                     armed.len() - MAX_ROWS
+                ));
+            }
+        }
+        let stopped: Vec<_> = state
+            .hooks
+            .iter()
+            .filter_map(|hook| match &hook.availability {
+                Availability::NeedsApproval { reason } => Some((&hook.name, reason)),
+                _ => None,
+            })
+            .collect();
+        if !stopped.is_empty() {
+            text.push_str("Hooks stopped until someone arms them again\n");
+            for (name, reason) in stopped.iter().take(MAX_ROWS) {
+                text.push_str(&format!("- {}: {reason}{REARM_HINT}.\n", quoted(name)));
+            }
+            if stopped.len() > MAX_ROWS {
+                text.push_str(&format!(
+                    "{} stopped hooks omitted.\n",
+                    stopped.len() - MAX_ROWS
                 ));
             }
         }

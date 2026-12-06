@@ -28,7 +28,6 @@ use super::runner::{ScriptCall, ScriptError, ScriptErrorKind};
 use super::types::{Fallback, NamedType, Param, Side, Type};
 use crate::hooks::authorization::{ArmApproval, ArmReview, arm_identity, arm_intent, arm_tool};
 use crate::hooks::handle::HookHandle;
-use crate::hooks::manager::NEEDS_APPROVAL_PREFIX;
 use crate::mcp::output::{McpBlock, McpOutput};
 use crate::permissions::{
     DECISION_SOURCE_USER_ALWAYS, DECISION_SOURCE_USER_ONCE, DECISION_SOURCE_USER_SESSION,
@@ -66,6 +65,7 @@ const ARG_BOOL: &str = "bool";
 const ARG_LIST: &str = "list";
 const DISARMED: &str = "disarmed";
 const EXPIRED: &str = "expired";
+pub(crate) const REARM_HINT: &str = "; arm it again with hooks.arm to ask for approval";
 const ACTION_SHAPE: &str = "spec.action must be { prompt: string, delivery?: \"settled\" | \"guide\" } or { source: string | { file: string } }";
 const ARG_SHAPE: &str = "an arg must be a string, a number, true or false, or a list of strings";
 const FILE_OUTSIDE: &str = "must be a relative path inside the session's working directory";
@@ -698,13 +698,8 @@ fn listed(hook: &HookSnapshot, pause: Option<&PauseLatch>) -> Value {
         (Availability::Armed, HookStatus::Paused) => pause.map(|latch| latch.reason.clone()),
         (Availability::Armed, _) => None,
         (Availability::Expired, _) => Some(EXPIRED.to_owned()),
-        (Availability::Available, _) => Some(
-            hook.last_firing
-                .as_ref()
-                .and_then(|firing| firing.reason.clone())
-                .filter(|reason| reason.starts_with(NEEDS_APPROVAL_PREFIX))
-                .unwrap_or_else(|| DISARMED.to_owned()),
-        ),
+        (Availability::NeedsApproval { reason }, _) => Some(format!("{reason}{REARM_HINT}")),
+        (Availability::Available, _) => Some(DISARMED.to_owned()),
     };
     let last = hook.last_firing.as_ref().map(|firing| {
         json!({

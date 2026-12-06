@@ -28,13 +28,12 @@ use super::{
 };
 use crate::AppSession;
 use crate::app::hooks::{
-    ARMED_PREFIX, ARMS_ONCE_SAVED, AutomationLink, DISARMED_PREFIX, FAILED_AT_LINE, HOOKS_HINT,
-    InputWait,
+    ARMED_PREFIX, ARMS_ONCE_SAVED, DISARMED_PREFIX, FAILED_AT_LINE, HOOKS_HINT, HookLink, InputWait,
 };
-use crate::app::{AUTOMATION_NOTICE_PREFIX, Mode, PlanState};
+use crate::app::{HOOK_NOTICE_PREFIX, Mode, PlanState};
 use crate::components::command::words::{ARM_ARG, DISARM_ARG};
 use crate::components::hooks_modal::{EMPTY, LOADING};
-use crate::components::status_bar::{AutomationChip, StatusBarHitTarget};
+use crate::components::status_bar::{HooksChip, StatusBarHitTarget};
 
 pub(crate) const COURIER_MESSAGE: &str = "check CI";
 const COURIER: &str = "courier";
@@ -70,7 +69,7 @@ const BOOTED_LISTED: &str = "/hooks must list the hooks once the runtime booted"
 
 /// A runtime of an app's session in the app's state directory, with a fixture's specs and
 /// clock, linked the way `AgentHandles::start_hooks` links it.
-pub(crate) struct LinkedAutomations {
+pub(crate) struct LinkedHooks {
     handle: HookHandle,
     work: SessionRuntimes,
     /// Every event from the start, beside the app's own: the handle's feed is the one the
@@ -79,7 +78,7 @@ pub(crate) struct LinkedAutomations {
     fixture: HookFixture,
 }
 
-impl LinkedAutomations {
+impl LinkedHooks {
     /// The session's record goes first: arming waits on it. A joined tab keeps no record of its
     /// host's session, so one its host has not stored yet is stored as the host's opener would.
     fn new(app: &mut App, fixture: HookFixture, launch: &[&str]) -> Self {
@@ -107,14 +106,14 @@ impl LinkedAutomations {
             SaveResponder::Subscribers,
         );
         let events = work.subscribe();
-        let automations = smol::block_on(work.start_hooks(RuntimeDeps {
+        let hooks = smol::block_on(work.start_hooks(RuntimeDeps {
             state_dir: app.storage.clone(),
-            facts: app.automation_facts(false, None, STATUS_SINCE),
+            facts: app.hook_facts(false, None, STATUS_SINCE),
             ..fixture.deps(app.state.session.id)
         }))
         .unwrap();
-        let handle = automations.handle().clone();
-        app.automation = AutomationLink::new(automations);
+        let handle = hooks.handle().clone();
+        app.hook_link = HookLink::new(hooks);
         let linked = Self {
             handle,
             work,
@@ -199,7 +198,7 @@ fn hooks_command(app: &mut App, args: &str) {
 }
 
 /// The courier's firing, as a script error at `line` would have ended it.
-fn failure(linked: &LinkedAutomations, line: Option<u32>) -> HookEvent {
+fn failure(linked: &LinkedHooks, line: Option<u32>) -> HookEvent {
     let firing = linked.state().recent[0].clone();
     HookEvent::Firing {
         firing: Box::new(FiringSummary {
@@ -216,10 +215,11 @@ fn failure(linked: &LinkedAutomations, line: Option<u32>) -> HookEvent {
     }
 }
 
-fn armed_courier(unseen_failures: usize) -> AutomationChip {
-    AutomationChip {
+fn armed_courier(unseen_failures: usize) -> HooksChip {
+    HooksChip {
         armed: 1,
         unseen_failures,
+        ..HooksChip::default()
     }
 }
 
@@ -275,12 +275,12 @@ fn ready_plan_during_a_run(app: &mut App) {
 #[test_case(press_ctrl_c_during_a_run, Some(PauseSource::User) ; "ctrl_c_during_a_run")]
 #[test_case(cancel_the_question, Some(PauseSource::User) ; "question_cancel")]
 #[test_case(cancel_app, None ; "esc_esc_while_idle")]
-fn stopping_the_run_pauses_every_automation_of_the_session(
+fn stopping_the_run_pauses_every_hook_of_the_session(
     stop: fn(&mut App),
     expected: Option<PauseSource>,
 ) {
     let mut app = test_app();
-    let linked = LinkedAutomations::idle(&mut app);
+    let linked = LinkedHooks::idle(&mut app);
 
     stop(&mut app);
 
@@ -292,8 +292,8 @@ fn stopping_the_run_pauses_every_automation_of_the_session(
 #[test]
 fn a_prompt_from_the_user_lifts_the_pause() {
     let mut app = test_app();
-    let linked = LinkedAutomations::idle(&mut app);
-    app.pause_automations();
+    let linked = LinkedHooks::idle(&mut app);
+    app.pause_hooks();
     assert!(linked.state().session.controls.pause.is_some());
 
     type_and_submit(&mut app, PROMPT);
@@ -348,8 +348,7 @@ fn facts_show_the_status_peers_see(
     let mut app = test_app();
     setup(&mut app);
     assert_eq!(
-        app.automation_facts(held_messages, None, STATUS_SINCE)
-            .status,
+        app.hook_facts(held_messages, None, STATUS_SINCE).status,
         expected
     );
 }
@@ -357,26 +356,26 @@ fn facts_show_the_status_peers_see(
 #[test_case(start_a_run ; "a_run_goes_on")]
 #[test_case(|app| { press_chord(app, chord::HELP); } ; "a_modal_is_open")]
 #[test_case(|app| app.cancelling_run = Some(RUN_ID) ; "a_cancel_is_in_flight")]
-#[test_case(|app| app.observe_automations(false, None, vec![SettleBlocker::PromptQueued]) ; "unsettled")]
-#[test_case(|app| app.pause_automations() ; "paused")]
+#[test_case(|app| app.observe_hooks(false, None, vec![SettleBlocker::PromptQueued]) ; "unsettled")]
+#[test_case(|app| app.pause_hooks() ; "paused")]
 fn a_delivery_waits_while_the_session_cannot_take_its_turn(hold: fn(&mut App)) {
     let mut app = test_app();
-    let linked = LinkedAutomations::courier(&mut app);
-    assert!(app.automation_delivery_due());
+    let linked = LinkedHooks::courier(&mut app);
+    assert!(app.hook_delivery_due());
 
     hold(&mut app);
     linked.sync();
 
-    assert!(!app.automation_delivery_due());
+    assert!(!app.hook_delivery_due());
     linked.stop();
 }
 
 /// A goal delivery the runtime refused reaches the tab as a notice, which flashes.
 #[test]
-fn a_notice_flashes_with_the_automation_that_sent_it() {
+fn a_notice_flashes_with_the_hook_that_sent_it() {
     let mut app = test_app();
 
-    let _ = app.handle_automation_event(HookEvent::Notice {
+    let _ = app.handle_hook_event(HookEvent::Notice {
         hook: COURIER.into(),
         fire_id: None,
         text: NOTICE.into(),
@@ -384,15 +383,15 @@ fn a_notice_flashes_with_the_automation_that_sent_it() {
 
     assert_eq!(
         app.status_bar.flash_text(),
-        Some(format!("{AUTOMATION_NOTICE_PREFIX} {COURIER}: {NOTICE}").as_str())
+        Some(format!("{HOOK_NOTICE_PREFIX} {COURIER}: {NOTICE}").as_str())
     );
 }
 
 #[test]
 fn a_save_keeps_what_the_runtime_holds_for_the_session() {
     let mut app = test_app();
-    let linked = LinkedAutomations::courier(&mut app);
-    app.pause_automations();
+    let linked = LinkedHooks::courier(&mut app);
+    app.pause_hooks();
     linked.sync();
 
     app.checkpoint();
@@ -410,7 +409,7 @@ fn a_save_keeps_what_the_runtime_holds_for_the_session() {
 #[test_case(true ; "the_runtime_of_another_session")]
 fn without_its_runtime_a_save_keeps_the_stored_controls(stale_runtime: bool) {
     let mut app = test_app();
-    let linked = stale_runtime.then(|| LinkedAutomations::courier(&mut app));
+    let linked = stale_runtime.then(|| LinkedHooks::courier(&mut app));
     let stored = StoredHookControls {
         armed: vec![STORED_ARMED.into()],
         ..StoredHookControls::default()
@@ -436,10 +435,10 @@ fn without_its_runtime_a_save_keeps_the_stored_controls(stale_runtime: bool) {
 )]
 fn an_arming_from_the_command_line_flashes_what_the_runtime_answered(args: &str, expected: &str) {
     let mut app = test_app();
-    let linked = LinkedAutomations::courier(&mut app);
+    let linked = LinkedHooks::courier(&mut app);
 
     hooks_command(&mut app, args);
-    app.await_automation_reply();
+    app.await_hook_reply();
 
     assert_eq!(app.status_bar.flash_text(), Some(expected));
     linked.stop();
@@ -448,10 +447,10 @@ fn an_arming_from_the_command_line_flashes_what_the_runtime_answered(args: &str,
 #[test]
 fn an_arming_in_an_unsaved_session_says_it_arms_once_saved() {
     let mut app = test_app();
-    let linked = LinkedAutomations::unsaved(&mut app);
+    let linked = LinkedHooks::unsaved(&mut app);
 
     hooks_command(&mut app, &format!("{ARM_ARG} {COURIER}"));
-    app.await_automation_reply();
+    app.await_hook_reply();
 
     assert_eq!(
         app.status_bar.flash_text(),
@@ -463,11 +462,11 @@ fn an_arming_in_an_unsaved_session_says_it_arms_once_saved() {
 #[test]
 fn an_answer_for_a_session_the_tab_has_left_is_dropped() {
     let mut app = test_app();
-    let linked = LinkedAutomations::courier(&mut app);
+    let linked = LinkedHooks::courier(&mut app);
     hooks_command(&mut app, &format!("{DISARM_ARG} {COURIER}"));
     app.state.session_mut().id = SessionId::generate();
 
-    app.await_automation_reply();
+    app.await_hook_reply();
 
     assert_eq!(app.status_bar.flash_text(), None, "{ANSWER_DROPPED}");
     linked.stop();
@@ -476,12 +475,12 @@ fn an_answer_for_a_session_the_tab_has_left_is_dropped() {
 #[test]
 fn the_history_key_lists_the_selected_hooks_firings() {
     let mut app = test_app();
-    let linked = LinkedAutomations::courier(&mut app);
+    let linked = LinkedHooks::courier(&mut app);
     let fire_id = linked.state().recent[0].fire_id.clone();
     hooks_command(&mut app, "");
 
     app.update(Msg::Key(KeyEvent::from(KeyCode::Enter)));
-    app.await_automation_reply();
+    app.await_hook_reply();
 
     assert!(
         rendered_wide(&mut app, MODAL_WIDTH).contains(ARMED_FIRING),
@@ -493,7 +492,7 @@ fn the_history_key_lists_the_selected_hooks_firings() {
 #[test]
 fn an_event_while_the_modal_is_open_shows_what_moved() {
     let mut app = test_app();
-    let linked = LinkedAutomations::courier(&mut app);
+    let linked = LinkedHooks::courier(&mut app);
     hooks_command(&mut app, "");
     smol::block_on(linked.handle.request(HookRequest::Disarm {
         name: COURIER.into(),
@@ -501,21 +500,21 @@ fn an_event_while_the_modal_is_open_shows_what_moved() {
     .unwrap();
     let disarmed = linked.state().find(COURIER).cloned().unwrap();
 
-    let _ = app.handle_automation_event(HookEvent::Hook(Box::new(disarmed)));
+    let _ = app.handle_hook_event(HookEvent::Hook(Box::new(disarmed)));
 
-    assert_eq!(app.status_bar.automations(), &AutomationChip::default());
+    assert_eq!(app.status_bar.hooks(), &HooksChip::default());
     linked.stop();
 }
 
 #[test]
 fn failures_count_on_the_chip_and_flash_once_until_the_modal_shows_them() {
     let mut app = test_app();
-    let linked = LinkedAutomations::courier(&mut app);
+    let linked = LinkedHooks::courier(&mut app);
 
-    let _ = app.handle_automation_event(failure(&linked, Some(LINE)));
-    let _ = app.handle_automation_event(failure(&linked, Some(OTHER_LINE)));
+    let _ = app.handle_hook_event(failure(&linked, Some(LINE)));
+    let _ = app.handle_hook_event(failure(&linked, Some(OTHER_LINE)));
 
-    assert_eq!(app.status_bar.automations(), &armed_courier(2));
+    assert_eq!(app.status_bar.hooks(), &armed_courier(2));
     assert_eq!(
         app.status_bar.flash_text(),
         Some(format!("{COURIER}{FAILED_AT_LINE}{LINE}{HOOKS_HINT}").as_str()),
@@ -523,10 +522,10 @@ fn failures_count_on_the_chip_and_flash_once_until_the_modal_shows_them() {
     );
 
     hooks_command(&mut app, "");
-    let _ = app.handle_automation_event(failure(&linked, None));
+    let _ = app.handle_hook_event(failure(&linked, None));
 
     assert!(app.hooks_modal.is_open());
-    assert_eq!(app.status_bar.automations(), &armed_courier(0));
+    assert_eq!(app.status_bar.hooks(), &armed_courier(0));
     linked.stop();
 }
 
@@ -535,14 +534,14 @@ fn a_modal_opened_during_the_boot_lists_the_hooks_once_booted() {
     let mut app = test_app();
     building(&mut app);
     let hold = BootHold::of(app.state.session.id);
-    let linked = LinkedAutomations::new(&mut app, courier_fixture(), &[]);
+    let linked = LinkedHooks::new(&mut app, courier_fixture(), &[]);
     assert!(hold.entered(EVENT_WAIT), "{BOOT_HELD}");
 
     hooks_command(&mut app, "");
     let booting = rendered_wide(&mut app, MODAL_WIDTH);
     drop(hold);
     linked.arm(COURIER);
-    let _ = app.poll_automations();
+    let _ = app.poll_hooks();
     let booted = rendered_wide(&mut app, MODAL_WIDTH);
 
     assert!(
@@ -556,9 +555,9 @@ fn a_modal_opened_during_the_boot_lists_the_hooks_once_booted() {
 #[test]
 fn the_chip_counts_what_is_armed_and_a_click_on_it_opens_the_modal() {
     let mut app = test_app();
-    let linked = LinkedAutomations::courier(&mut app);
-    let _ = app.poll_automations();
-    assert_eq!(app.status_bar.automations(), &armed_courier(0));
+    let linked = LinkedHooks::courier(&mut app);
+    let _ = app.poll_hooks();
+    assert_eq!(app.status_bar.hooks(), &armed_courier(0));
 
     assert!(click_status(&mut app, StatusBarHitTarget::Hooks).is_empty());
 
@@ -569,7 +568,7 @@ fn the_chip_counts_what_is_armed_and_a_click_on_it_opens_the_modal() {
 #[test]
 fn a_click_on_a_delivery_opens_the_modal_on_its_hook() {
     let mut app = test_app();
-    let linked = LinkedAutomations::courier(&mut app);
+    let linked = LinkedHooks::courier(&mut app);
     let fire_id = linked.state().recent[0].fire_id.clone();
     let _ = app.chats[0].handle_event(
         AgentEvent::Injected {

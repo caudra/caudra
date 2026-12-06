@@ -1,8 +1,8 @@
-//! The session's side of its automation runtime: what the runtime hears from this session,
+//! The session's side of its hook runtime: what the runtime hears from this session,
 //! whether it could take in the turn a `next` delivery asks for, which its runtime starts, and
 //! the controls its saves keep. The session's
 //! `SessionRuntimes` owns the runtime and its signal tally; the link holds the running
-//! automations, whose handle still reads the final mirror once the runtime has stopped, so the
+//! hooks, whose handle still reads the final mirror once the runtime has stopped, so the
 //! last save keeps its counters.
 //!
 //! It also hosts `/hooks`: the modal, the chip, and the failure flash. Every request goes out
@@ -33,7 +33,8 @@ use caudra_hooks::event::{
 };
 use caudra_hooks::request::{HookError, HookRequest, HookResponse, SessionSignal};
 use caudra_hooks::snapshot::{
-    ArmOrigin, FiringStatus, FiringSummary, HookEvent, HookState, PauseSource, SettleBlocker,
+    ArmOrigin, Availability, FiringStatus, FiringSummary, HookEvent, HookState, PauseSource,
+    SettleBlocker,
 };
 #[cfg(test)]
 use caudra_hooks::spec::HookSpec;
@@ -43,10 +44,10 @@ use caudra_storage::id::SessionId;
 use serde_json::Value;
 use tracing::{debug, warn};
 
-use super::{AUTOMATION_NOTICE_PREFIX, App, PendingInput};
+use super::{App, HOOK_NOTICE_PREFIX, PendingInput};
 use crate::components::command::words::{ARM_ARG, DISARM_ARG};
 use crate::components::hooks_modal::HooksAction;
-use crate::components::status_bar::AutomationChip;
+use crate::components::status_bar::HooksChip;
 use crate::components::{Action, Overlay, Status, escape_terminal_controls};
 use crate::repaint::{Cadence, Dirty};
 
@@ -59,17 +60,17 @@ pub(super) const ARMS_ONCE_SAVED: &str = " arms once this session is saved";
 pub(super) const FAILED_AT_LINE: &str = " failed at line ";
 const FAILED: &str = " failed";
 pub(super) const HOOKS_HINT: &str = " (/hooks)";
-/// How often one automation's failures may flash.
+/// How often one hook's failures may flash.
 const FAILURE_FLASH_INTERVAL: Duration = Duration::from_secs(60);
 #[cfg(test)]
 const REPLY_WAIT: Duration = Duration::from_secs(30);
 #[cfg(test)]
-const REPLY_MISSING: &str = "the automation runtime must answer a request in flight";
+const REPLY_MISSING: &str = "the hook runtime must answer a request in flight";
 
-/// The session's running automations, and what only the TUI keeps of them.
+/// The session's running hooks, and what only the TUI keeps of them.
 #[derive(Default)]
-pub(crate) struct AutomationLink {
-    automations: Option<Served>,
+pub(crate) struct HookLink {
+    hooks: Option<Served>,
     /// The consumer groups the session takes work from, as its peer registration last had them.
     groups: Vec<String>,
     /// The item a run took in, and the paused items the history last answered with, both moved
@@ -78,35 +79,35 @@ pub(crate) struct AutomationLink {
     replies: Replies,
     /// Failed firings since `/hooks` was last opened, for the chip.
     unseen_failures: usize,
-    /// When each automation's failure last flashed.
+    /// When each hook's failure last flashed.
     failure_flashes: HashMap<String, Instant>,
 }
 
-/// A host's automations as a remote tab reads them: the mirror its copy keeps, and the control
+/// A host's hooks as a remote tab reads them: the mirror its copy keeps, and the control
 /// its requests and signals go out through.
-pub(crate) struct RemoteAutomations {
+pub(crate) struct RemoteHooks {
     pub(crate) session_id: SessionId,
     pub(crate) state: Arc<ArcSwapOption<HookState>>,
     pub(crate) control: Arc<dyn HookControl>,
 }
 
-/// The automations a link serves.
+/// The hooks a link serves.
 enum Served {
     /// The runtime runs in the tab's process, and the tab observes the session for it.
     Local(Arc<RunningHooks>),
     /// A host runs it, and the host's own client observes the session for it.
-    Remote(RemoteAutomations),
+    Remote(RemoteHooks),
 }
 
 impl Served {
     fn session_id(&self) -> SessionId {
         match self {
-            Self::Local(automations) => automations.handle().session_id(),
+            Self::Local(hooks) => hooks.handle().session_id(),
             Self::Remote(remote) => remote.session_id,
         }
     }
 
-    /// Whether the session runs automations: a host's copy holds a mirror only while it does.
+    /// Whether the session runs hooks: a host's copy holds a mirror only while it does.
     fn running(&self) -> bool {
         match self {
             Self::Local(_) => true,
@@ -116,7 +117,7 @@ impl Served {
 
     fn state(&self) -> Option<Arc<HookState>> {
         match self {
-            Self::Local(automations) => Some(automations.handle().state()),
+            Self::Local(hooks) => Some(hooks.handle().state()),
             Self::Remote(remote) => remote.state.load_full(),
         }
     }
@@ -124,8 +125,8 @@ impl Served {
     /// The mirror once the runtime booted, `None` while it boots. A host sends one only then.
     fn booted(&self) -> Option<Arc<HookState>> {
         match self {
-            Self::Local(automations) => {
-                let handle = automations.handle();
+            Self::Local(hooks) => {
+                let handle = hooks.handle();
                 handle.is_booted().then(|| handle.state())
             }
             Self::Remote(remote) => remote.state.load_full(),
@@ -134,14 +135,14 @@ impl Served {
 
     fn ask(&self, request: HookRequest) -> HookFuture {
         match self {
-            Self::Local(automations) => automations.handle().hook_control(request),
+            Self::Local(hooks) => hooks.handle().hook_control(request),
             Self::Remote(remote) => remote.control.hook_control(request),
         }
     }
 
     fn signal(&self, signal: SessionSignal) {
         match self {
-            Self::Local(automations) => automations.handle().hook_signal(signal),
+            Self::Local(hooks) => hooks.handle().hook_signal(signal),
             Self::Remote(remote) => remote.control.hook_signal(signal),
         }
     }
@@ -154,7 +155,7 @@ enum ReplyTo {
 }
 
 /// The runtime's answer to `request`, from the session whose runtime gave it.
-struct AutomationReply {
+struct HookReply {
     session_id: SessionId,
     to: ReplyTo,
     request: HookRequest,
@@ -163,8 +164,8 @@ struct AutomationReply {
 
 /// The channel answers come back through, drained each tick.
 struct Replies {
-    tx: flume::Sender<AutomationReply>,
-    rx: flume::Receiver<AutomationReply>,
+    tx: flume::Sender<HookReply>,
+    rx: flume::Receiver<HookReply>,
 }
 
 impl Default for Replies {
@@ -181,92 +182,91 @@ impl Replies {
     }
 }
 
-impl AutomationLink {
-    pub(crate) fn new(automations: Arc<RunningHooks>) -> Self {
+impl HookLink {
+    pub(crate) fn new(hooks: Arc<RunningHooks>) -> Self {
         Self {
-            automations: Some(Served::Local(automations)),
+            hooks: Some(Served::Local(hooks)),
             ..Self::default()
         }
     }
 
-    pub(crate) fn remote(automations: RemoteAutomations) -> Self {
+    pub(crate) fn remote(hooks: RemoteHooks) -> Self {
         Self {
-            automations: Some(Served::Remote(automations)),
+            hooks: Some(Served::Remote(hooks)),
             ..Self::default()
         }
     }
 
-    /// Whether the link serves `current`, the automations the session runs now.
+    /// Whether the link serves `current`, the hooks the session runs now.
     pub(crate) fn serves(&self, current: Option<&Arc<RunningHooks>>) -> bool {
-        match (&self.automations, current) {
+        match (&self.hooks, current) {
             (Some(Served::Local(served)), Some(current)) => Arc::ptr_eq(served, current),
             (served, current) => served.is_none() && current.is_none(),
         }
     }
 
-    /// Whether the link serves the automations of the copy `remote` reads.
-    pub(crate) fn serves_remote(&self, remote: &RemoteAutomations) -> bool {
-        matches!(&self.automations, Some(Served::Remote(served))
+    /// Whether the link serves the hooks of the copy `remote` reads.
+    pub(crate) fn serves_remote(&self, remote: &RemoteHooks) -> bool {
+        matches!(&self.hooks, Some(Served::Remote(served))
             if served.session_id == remote.session_id && Arc::ptr_eq(&served.state, &remote.state))
     }
 
-    /// Whether `automation`'s failure may flash at `now`: once a minute at most, each.
-    fn failure_flash_due(&mut self, automation: &str, now: Instant) -> bool {
+    /// Whether `hook`'s failure may flash at `now`: once a minute at most, each.
+    fn failure_flash_due(&mut self, hook: &str, now: Instant) -> bool {
         if self
             .failure_flashes
-            .get(automation)
+            .get(hook)
             .is_some_and(|last| now.duration_since(*last) < FAILURE_FLASH_INTERVAL)
         {
             return false;
         }
-        self.failure_flashes.insert(automation.to_owned(), now);
+        self.failure_flashes.insert(hook.to_owned(), now);
         true
     }
 }
 
 impl App {
-    /// The automations serving this session while it runs any, never ones a session change
+    /// The hooks serving this session while it runs any, never ones a session change
     /// left behind.
-    fn served_automations(&self) -> Option<&Served> {
-        self.automation
-            .automations
+    fn served_hooks(&self) -> Option<&Served> {
+        self.hook_link
+            .hooks
             .as_ref()
             .filter(|served| served.session_id() == self.state.session.id && served.running())
     }
 
-    /// The automations running in this process for this session, which the tab observes it for.
-    pub(super) fn session_automations(&self) -> Option<&Arc<RunningHooks>> {
-        match self.served_automations()? {
-            Served::Local(automations) => Some(automations),
+    /// The hooks running in this process for this session, which the tab observes it for.
+    pub(super) fn session_hooks(&self) -> Option<&Arc<RunningHooks>> {
+        match self.served_hooks()? {
+            Served::Local(hooks) => Some(hooks),
             Served::Remote(_) => None,
         }
     }
 
     /// The runtime running in this process for this session.
-    pub(super) fn automation_handle(&self) -> Option<&HookHandle> {
-        self.session_automations()
-            .map(|automations| automations.handle())
+    pub(super) fn hook_handle(&self) -> Option<&HookHandle> {
+        self.session_hooks().map(|hooks| hooks.handle())
     }
 
-    pub(crate) fn has_automations(&self) -> bool {
-        self.served_automations().is_some()
+    pub(crate) fn has_hooks(&self) -> bool {
+        self.served_hooks().is_some()
     }
 
     /// The mirror the session's runtime published.
-    pub(super) fn automation_state(&self) -> Option<Arc<HookState>> {
-        self.served_automations().and_then(Served::state)
+    pub(super) fn hook_state(&self) -> Option<Arc<HookState>> {
+        self.served_hooks().and_then(Served::state)
     }
 
-    fn signal_automations(&self, signal: SessionSignal) {
-        if let Some(served) = self.served_automations() {
+    fn signal_hooks(&self, signal: SessionSignal) {
+        if let Some(served) = self.served_hooks() {
             served.signal(signal);
         }
     }
 
-    /// The session as automation events show it. `held_messages` and `name` come from the peer
+    /// The session as hook events show it. `held_messages` and `name` come from the peer
     /// registration, as do the groups and paused work it last handed over; `since` is when the
     /// status began, in unix seconds.
-    pub(crate) fn automation_facts(
+    pub(crate) fn hook_facts(
         &self,
         held_messages: bool,
         name: Option<String>,
@@ -277,7 +277,7 @@ impl App {
             title: Untrusted::text(self.state.session.title.clone()),
             name,
             mode: mode_name(&self.execution_agent_mode()).into(),
-            status: self.automation_status(held_messages),
+            status: self.hook_status(held_messages),
             status_since: since,
             goal: self.state.goal.snapshot().map(|goal| GoalView {
                 condition: goal.condition.to_string(),
@@ -285,31 +285,31 @@ impl App {
             }),
             autopilot: autopilot_view(Some(&self.state.autopilot), self.autopilot_wait().is_some()),
             cost: self.state.cost,
-            groups: self.automation.groups.clone(),
-            work: self.automation.work.clone(),
+            groups: self.hook_link.groups.clone(),
+            work: self.hook_link.work.clone(),
         }
     }
 
     /// The consumer groups `session.groups` shows, as the peer registration has them now.
-    pub(crate) fn set_automation_groups(&mut self, groups: Vec<String>) {
-        self.automation.groups = groups;
+    pub(crate) fn set_hook_groups(&mut self, groups: Vec<String>) {
+        self.hook_link.groups = groups;
     }
 
     /// Messaging is off: the session takes work from no group and holds or paused none it could
     /// still report on.
-    pub(crate) fn clear_automation_peer_facts(&mut self) {
-        self.automation.groups.clear();
-        self.automation.work = WorkView::default();
+    pub(crate) fn clear_hook_peer_facts(&mut self) {
+        self.hook_link.groups.clear();
+        self.hook_link.work = WorkView::default();
     }
 
     /// The paused items `session.work` shows, of the work the history answered this session
     /// holds or paused. The item a run holds comes from the run instead.
-    pub(crate) fn set_automation_paused_work(&mut self, items: &[AssignedWork]) {
-        self.automation.work.paused = items.iter().filter_map(paused_work).collect();
+    pub(crate) fn set_hook_paused_work(&mut self, items: &[AssignedWork]) {
+        self.hook_link.work.paused = items.iter().filter_map(paused_work).collect();
     }
 
     /// The status peers see: held messages count as needing input, a ready plan does not.
-    fn automation_status(&self, held_messages: bool) -> SessionStatus {
+    fn hook_status(&self, held_messages: bool) -> SessionStatus {
         if held_messages || self.needs_input() {
             SessionStatus::NeedsInput
         } else if self.status == Status::Streaming || self.waiting_for_background() {
@@ -352,18 +352,18 @@ impl App {
 
     /// The mirror already holds what an event announces: an open modal re-reads it, and the
     /// chip follows it.
-    pub(crate) fn handle_automation_event(&mut self, event: HookEvent) -> Dirty {
+    pub(crate) fn handle_hook_event(&mut self, event: HookEvent) -> Dirty {
         match event {
             // The session's runtime answers it, having saved the record itself.
             HookEvent::SaveSession => {}
             HookEvent::Notice { hook, text, .. } => self.flash(format!(
-                "{AUTOMATION_NOTICE_PREFIX} {}: {}",
+                "{HOOK_NOTICE_PREFIX} {}: {}",
                 escape_terminal_controls(&hook),
                 escape_terminal_controls(&text)
             )),
             HookEvent::Firing { firing, .. } => {
                 if firing.status == FiringStatus::Failed {
-                    self.automation_failed(&firing);
+                    self.hook_failed(&firing);
                 }
                 self.sync_hooks_modal();
             }
@@ -371,7 +371,7 @@ impl App {
                 self.sync_hooks_modal()
             }
         }
-        let _ = self.refresh_automation_chip();
+        let _ = self.refresh_hook_chip();
         Dirty::YES
     }
 
@@ -379,49 +379,54 @@ impl App {
         if !self.hooks_modal.is_open() || self.hooks_modal.awaits_boot() {
             return;
         }
-        if let Some(state) = self.automation_state() {
+        if let Some(state) = self.hook_state() {
             self.hooks_modal.sync(state);
         }
     }
 
     /// A failure counts on the chip until `/hooks` shows it, and flashes at most once a minute
     /// per hook.
-    fn automation_failed(&mut self, firing: &FiringSummary) {
+    fn hook_failed(&mut self, firing: &FiringSummary) {
         if !self.hooks_modal.is_open() {
-            self.automation.unseen_failures += 1;
+            self.hook_link.unseen_failures += 1;
         }
         if self
-            .automation
+            .hook_link
             .failure_flash_due(&firing.hook, Instant::now())
         {
             self.flash(failure_flash(firing));
         }
     }
 
-    /// `[hooks · N]` counts what the mirror holds armed, and the failures nobody has looked at.
-    fn refresh_automation_chip(&mut self) -> Dirty {
-        let armed = self.automation_state().map_or(0, |state| {
-            state
-                .hooks
-                .iter()
-                .filter(|hook| hook.armed.is_some())
-                .count()
-        });
-        self.status_bar.set_automations(AutomationChip {
-            armed,
-            unseen_failures: self.automation.unseen_failures,
-        })
+    /// `[hooks · N]` counts what the mirror holds armed or awaiting approval, whether the
+    /// session paused them, and the failures nobody has looked at.
+    fn refresh_hook_chip(&mut self) -> Dirty {
+        let mut chip = HooksChip {
+            unseen_failures: self.hook_link.unseen_failures,
+            ..HooksChip::default()
+        };
+        if let Some(state) = self.hook_state() {
+            chip.paused = state.session.controls.pause.is_some();
+            for hook in &state.hooks {
+                match hook.availability {
+                    Availability::Armed => chip.armed += 1,
+                    Availability::NeedsApproval { .. } => chip.needs_approval += 1,
+                    _ => {}
+                }
+            }
+        }
+        self.status_bar.set_hooks(chip)
     }
 
     /// Lands the runtime's answers and keeps the chip on the mirror: a session change replaces
     /// the runtime without an event to say so.
-    pub(super) fn poll_automations(&mut self) -> Dirty {
+    pub(super) fn poll_hooks(&mut self) -> Dirty {
         let mut dirty = self.open_booted_hooks_modal();
-        while let Ok(reply) = self.automation.replies.rx.try_recv() {
-            self.land_automation_reply(reply);
+        while let Ok(reply) = self.hook_link.replies.rx.try_recv() {
+            self.land_hook_reply(reply);
             dirty = Dirty::YES;
         }
-        dirty | self.refresh_automation_chip()
+        dirty | self.refresh_hook_chip()
     }
 
     /// Fills the modal that waited for the runtime's boot, once the runtime booted.
@@ -429,7 +434,7 @@ impl App {
         if !self.hooks_modal.awaits_boot() {
             return Dirty::NO;
         }
-        let Some(state) = self.served_automations().and_then(Served::booted) else {
+        let Some(state) = self.served_hooks().and_then(Served::booted) else {
             return Dirty::NO;
         };
         self.hooks_modal.booted(state);
@@ -438,9 +443,9 @@ impl App {
 
     /// A request in flight is looked at on the pending frame, so its answer lands promptly
     /// rather than on the modal's one-second clock.
-    pub(super) fn automation_cadence(&self) -> Cadence {
+    pub(super) fn hook_cadence(&self) -> Cadence {
         Cadence::when(
-            self.automation.replies.awaited() || self.hooks_modal.awaits_boot(),
+            self.hook_link.replies.awaited() || self.hooks_modal.awaits_boot(),
             Cadence::PENDING,
         )
     }
@@ -448,22 +453,22 @@ impl App {
     /// Blocks until the runtime answers a request in flight, lands the answer, and hands back
     /// the request it answered.
     #[cfg(test)]
-    pub(crate) fn await_automation_reply(&mut self) -> HookRequest {
+    pub(crate) fn await_hook_reply(&mut self) -> HookRequest {
         let reply = self
-            .automation
+            .hook_link
             .replies
             .rx
             .recv_timeout(REPLY_WAIT)
             .expect(REPLY_MISSING);
         let request = reply.request.clone();
-        self.land_automation_reply(reply);
+        self.land_hook_reply(reply);
         request
     }
 
     /// Arms `spec` under `name` as the hooks tool does; the answer flashes as `/hooks arm`'s.
     #[cfg(test)]
     pub(crate) fn arm_hook(&mut self, name: &str, spec: HookSpec) {
-        self.request_automations(
+        self.request_hooks(
             ReplyTo::Command,
             HookRequest::Arm {
                 name: name.to_owned(),
@@ -475,16 +480,16 @@ impl App {
     }
 
     /// Sends `request` from a task of its own; the answer comes back through the replies.
-    fn request_automations(&mut self, to: ReplyTo, request: HookRequest) {
-        let Some(served) = self.served_automations() else {
+    fn request_hooks(&mut self, to: ReplyTo, request: HookRequest) {
+        let Some(served) = self.served_hooks() else {
             self.flash(UNAVAILABLE_MSG.into());
             return;
         };
         let (session_id, asking) = (served.session_id(), served.ask(request.clone()));
-        let replies = self.automation.replies.tx.clone();
+        let replies = self.hook_link.replies.tx.clone();
         smol::spawn(async move {
             let result = asking.await;
-            let _ = replies.send(AutomationReply {
+            let _ = replies.send(HookReply {
                 session_id,
                 to,
                 request,
@@ -494,12 +499,12 @@ impl App {
         .detach();
     }
 
-    fn land_automation_reply(&mut self, reply: AutomationReply) {
+    fn land_hook_reply(&mut self, reply: HookReply) {
         if reply.session_id != self.state.session.id {
             debug!(
                 reply_session = %reply.session_id,
                 session_id = %self.state.session.id,
-                "automation answer for a session this tab has left dropped"
+                "hook answer for a session this tab has left dropped"
             );
             return;
         }
@@ -510,12 +515,12 @@ impl App {
                     .apply_response(&reply.request, reply.result);
                 self.handle_hooks_action(action);
             }
-            ReplyTo::Command => self.report_automation_command(&reply.request, reply.result),
+            ReplyTo::Command => self.report_hook_command(&reply.request, reply.result),
         }
     }
 
     /// What `/hooks arm` or `disarm` came to, in one short flash.
-    fn report_automation_command(
+    fn report_hook_command(
         &mut self,
         request: &HookRequest,
         result: Result<HookResponse, HookError>,
@@ -523,7 +528,7 @@ impl App {
         let snapshot = match result {
             Ok(HookResponse::Hook(snapshot)) => snapshot,
             Ok(response) => {
-                warn!(?request, ?response, "unexpected automation reply");
+                warn!(?request, ?response, "unexpected hook reply");
                 return;
             }
             Err(error) => {
@@ -543,7 +548,7 @@ impl App {
     pub(super) fn execute_hooks(&mut self, args: &str) -> Vec<Action> {
         match parse_hooks_command(args) {
             Ok(None) => self.open_hooks_modal(None),
-            Ok(Some(request)) => self.request_automations(ReplyTo::Command, request),
+            Ok(Some(request)) => self.request_hooks(ReplyTo::Command, request),
             Err(message) => self.flash(message),
         }
         Vec::new()
@@ -555,23 +560,23 @@ impl App {
         if self.refuse_disabled(Feature::Hooks) {
             return;
         }
-        let Some(booted) = self.served_automations().map(Served::booted) else {
+        let Some(booted) = self.served_hooks().map(Served::booted) else {
             self.flash(UNAVAILABLE_MSG.into());
             return;
         };
-        self.automation.unseen_failures = 0;
+        self.hook_link.unseen_failures = 0;
         match booted {
             Some(state) => self.hooks_modal.open(state, focus),
             None => self.hooks_modal.open_booting(focus),
         }
-        let _ = self.refresh_automation_chip();
+        let _ = self.refresh_hook_chip();
     }
 
     pub(super) fn handle_hooks_action(&mut self, action: HooksAction) {
         match action {
             HooksAction::None => {}
             HooksAction::Close => self.hooks_modal.close(),
-            HooksAction::Request(request) => self.request_automations(ReplyTo::Modal, request),
+            HooksAction::Request(request) => self.request_hooks(ReplyTo::Modal, request),
             HooksAction::Flash(message) => self.flash(escape_terminal_controls(&message)),
         }
     }
@@ -579,17 +584,17 @@ impl App {
     /// Brings the runtime up to date with what the event loop sees each tick: the facts its
     /// events carry, what the session waits on, and whether it settled. `blockers` is empty
     /// once the session has settled.
-    pub(crate) fn observe_automations(
+    pub(crate) fn observe_hooks(
         &mut self,
         held_messages: bool,
         name: Option<String>,
         blockers: Vec<SettleBlocker>,
     ) {
-        let Some(automations) = self.session_automations() else {
+        let Some(hooks) = self.session_hooks() else {
             return;
         };
-        automations.observe(ObservedSession {
-            facts: self.automation_facts(held_messages, name, 0),
+        hooks.observe(ObservedSession {
+            facts: self.hook_facts(held_messages, name, 0),
             goal: self.state.goal.snapshot(),
             wait: self.input_wait(held_messages),
             blockers,
@@ -607,7 +612,7 @@ impl App {
     /// The wait the runtime last heard of, when it is the open question form's own.
     pub(super) fn question_wait(&self) -> Option<InputWait> {
         let asked = self.question_card_wait()?;
-        self.session_automations()?
+        self.session_hooks()?
             .input()
             .filter(|wait| wait.input == asked && wait.tool.is_none())
     }
@@ -616,13 +621,13 @@ impl App {
     /// start over.
     pub(super) fn renew_question_wait(&self) {
         if let Some(wait) = self.question_wait() {
-            self.signal_automations(needs_input(&wait));
+            self.signal_hooks(needs_input(&wait));
         }
     }
 
-    /// The user stopped the main run: every automation of the session holds until they type.
-    pub(super) fn pause_automations(&self) {
-        self.signal_automations(SessionSignal::Pause {
+    /// The user stopped the main run: every hook of the session holds until they type.
+    pub(super) fn pause_hooks(&self) {
+        self.signal_hooks(SessionSignal::Pause {
             by: PauseSource::User,
         });
     }
@@ -630,31 +635,31 @@ impl App {
     /// A person sent a prompt: the runtime resets its unattended count and backoff and clears
     /// the pause latch.
     pub(super) fn human_input(&self) {
-        self.signal_automations(SessionSignal::HumanInput);
+        self.signal_hooks(SessionSignal::HumanInput);
     }
 
-    pub(super) fn automation_run_started(&mut self, started_by: StartedBy) {
-        if let Some(automations) = self.session_automations() {
-            automations.run_started(self.run_id, started_by, self.state.cost);
+    pub(super) fn hook_run_started(&mut self, started_by: StartedBy) {
+        if let Some(hooks) = self.session_hooks() {
+            hooks.run_started(self.run_id, started_by, self.state.cost);
         }
     }
 
-    pub(super) fn automation_injected(&mut self, origin: &AutomationEventOrigin) {
-        if let Some(automations) = self.session_automations() {
-            automations.injected(origin);
+    pub(super) fn hook_injected(&mut self, origin: &AutomationEventOrigin) {
+        if let Some(hooks) = self.session_hooks() {
+            hooks.injected(origin);
         }
     }
 
     /// A run took in a peer message, which may name who started the busy period. The work it
     /// assigns is the item the session holds: taking it in changes nothing the history's version
     /// would show.
-    pub(super) fn automation_peer_injected(&mut self, origin: &PeerMessageOrigin) {
-        let Some(automations) = self.session_automations() else {
+    pub(super) fn hook_peer_injected(&mut self, origin: &PeerMessageOrigin) {
+        let Some(hooks) = self.session_hooks() else {
             return;
         };
-        automations.peer_injected(origin);
+        hooks.peer_injected(origin);
         if let Some(assignment) = &origin.assignment {
-            self.automation.work.held = Some(HeldWork {
+            self.hook_link.work.held = Some(HeldWork {
                 group: assignment.group.clone(),
                 work: assignment.work.clone(),
                 attempt: assignment.attempt,
@@ -666,51 +671,46 @@ impl App {
     /// What became of the session's group work. The busy period records it, and `session.work`
     /// follows at once rather than once the history answers again, so the `idle` the period
     /// settles into already shows it.
-    pub(crate) fn automation_work_reported(&mut self, reports: Vec<WorkReported>) {
-        let Some(automations) = self.session_automations().cloned() else {
+    pub(crate) fn hook_work_reported(&mut self, reports: Vec<WorkReported>) {
+        let Some(hooks) = self.session_hooks().cloned() else {
             return;
         };
         for report in reports {
-            follow_report(&mut self.automation.work, &report);
-            automations.work_reported(report);
+            follow_report(&mut self.hook_link.work, &report);
+            hooks.work_reported(report);
         }
     }
 
-    pub(super) fn automation_turn_complete(&mut self, message: &Message) {
-        if let Some(automations) = self.session_automations() {
-            automations.turn_complete(message);
+    pub(super) fn hook_turn_complete(&mut self, message: &Message) {
+        if let Some(hooks) = self.session_hooks() {
+            hooks.turn_complete(message);
         }
     }
 
     /// The agent pauses work a run took in and reported nothing for before the run ends, so the
     /// session holds none once it has.
-    pub(super) fn automation_run_ended(&mut self, outcome: TurnOutcome, error: Option<String>) {
-        let Some(automations) = self.session_automations().cloned() else {
+    pub(super) fn hook_run_ended(&mut self, outcome: TurnOutcome, error: Option<String>) {
+        let Some(hooks) = self.session_hooks().cloned() else {
             return;
         };
-        self.automation.work.held = None;
-        automations.run_ended(outcome, error, self.state.cost);
+        self.hook_link.work.held = None;
+        hooks.run_ended(outcome, error, self.state.cost);
     }
 
-    pub(super) fn automation_goal_finished(&self, result: &GoalResult, autopilot_owned: bool) {
-        self.signal_automations(goal_finished(result, autopilot_owned));
+    pub(super) fn hook_goal_finished(&self, result: &GoalResult, autopilot_owned: bool) {
+        self.signal_hooks(goal_finished(result, autopilot_owned));
     }
 
     /// A run that stopped on its goal, which stays active.
-    pub(super) fn automation_goal_stalled(&self, autopilot_owned: bool) {
+    pub(super) fn hook_goal_stalled(&self, autopilot_owned: bool) {
         if let Some(goal) = self.state.goal.snapshot() {
-            self.signal_automations(goal_stalled(&goal, autopilot_owned));
+            self.signal_hooks(goal_stalled(&goal, autopilot_owned));
         }
     }
 
-    pub(super) fn automation_goal_cleared(
-        &self,
-        condition: &str,
-        message: &str,
-        autopilot_owned: bool,
-    ) {
-        if let Some(automations) = self.session_automations() {
-            automations.goal_cleared(condition, message, autopilot_owned);
+    pub(super) fn hook_goal_cleared(&self, condition: &str, message: &str, autopilot_owned: bool) {
+        if let Some(hooks) = self.session_hooks() {
+            hooks.goal_cleared(condition, message, autopilot_owned);
         }
     }
 
@@ -719,15 +719,15 @@ impl App {
     /// joins the period that settle closes, and an item waits on nothing that still holds.
     /// Suppressed automatic wakes do not hold it: the runtime's own latch and limits do. A host's
     /// own client hears its session settle, so a remote tab leaves that to it.
-    pub(crate) fn automation_delivery_due(&self) -> bool {
-        let Some(served) = self.served_automations() else {
+    pub(crate) fn hook_delivery_due(&self) -> bool {
+        let Some(served) = self.served_hooks() else {
             return false;
         };
         self.status == Status::Idle
             && !self.has_modal_overlay()
             && self.check_run_admission().is_ok()
             && match served {
-                Served::Local(automations) => automations.due(),
+                Served::Local(hooks) => hooks.due(),
                 Served::Remote(_) => true,
             }
     }
@@ -844,15 +844,15 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
-    use crate::app::tests::hook_runtime::LinkedAutomations;
+    use crate::app::tests::hook_runtime::LinkedHooks;
     use crate::app::tests::{agent_msg, test_app};
     use crate::components::command::ParsedCommand;
 
     const MILLIS_PER_SECOND: i64 = 1_000;
     const NOW: i64 = 1_790_000_000_000;
     const LATER: i64 = NOW + MILLIS_PER_SECOND;
-    const AUTOMATION: &str = "courier";
-    const OTHER_AUTOMATION: &str = "watchdog";
+    const HOOK: &str = "courier";
+    const OTHER_HOOK: &str = "watchdog";
     const FIRE_ID: &str = "fire-1";
     const LINE: u32 = 12;
     const ERROR_KIND: &str = "runtime";
@@ -882,9 +882,9 @@ mod tests {
     const PEER_TEXT: &str = "the linker step is flaky again";
     const UNKNOWN_REASON: &str = "paused by a later build";
 
-    /// The busy period the automations' tally closes at `LATER`.
+    /// The busy period the hooks' tally closes at `LATER`.
     fn settled(app: &App) -> Option<IdleDetail> {
-        app.session_automations()?
+        app.session_hooks()?
             .signals(|signals| signals.busy.settle(LATER))
     }
 
@@ -999,7 +999,7 @@ mod tests {
 
     fn arm(args: Option<Value>) -> HookRequest {
         HookRequest::Arm {
-            name: AUTOMATION.into(),
+            name: HOOK.into(),
             spec: None,
             args,
             origin: ArmOrigin::Manual,
@@ -1009,7 +1009,7 @@ mod tests {
     fn failed_firing(line: Option<u32>) -> FiringSummary {
         FiringSummary {
             fire_id: FIRE_ID.into(),
-            hook: AUTOMATION.into(),
+            hook: HOOK.into(),
             digest: String::new(),
             trigger: TriggerKind::Armed,
             trigger_index: 0,
@@ -1036,26 +1036,26 @@ mod tests {
     }
 
     #[test_case("", None ; "bare")]
-    #[test_case(&format!("{ARM_ARG} {AUTOMATION}"), Some(arm(None)) ; "arm_without_args")]
-    #[test_case(&format!("{ARM_ARG} {AUTOMATION} {ARGS}"), Some(arm(Some(json!({ "every": 5 })))) ; "arm_with_json")]
+    #[test_case(&format!("{ARM_ARG} {HOOK}"), Some(arm(None)) ; "arm_without_args")]
+    #[test_case(&format!("{ARM_ARG} {HOOK} {ARGS}"), Some(arm(Some(json!({ "every": 5 })))) ; "arm_with_json")]
     #[test_case(
-        &format!(" {ARM_ARG}  {AUTOMATION}  {ARGS_WITH_SPACES} "),
+        &format!(" {ARM_ARG}  {HOOK}  {ARGS_WITH_SPACES} "),
         Some(arm(Some(json!({ "repo": "my project", "every": 5 }))));
         "json_with_spaces"
     )]
     #[test_case(
-        &format!("{DISARM_ARG} {AUTOMATION}"),
-        Some(HookRequest::Disarm { name: AUTOMATION.into() });
+        &format!("{DISARM_ARG} {HOOK}"),
+        Some(HookRequest::Disarm { name: HOOK.into() });
         "disarm"
     )]
     fn the_command_reads_as_the_request_it_sends(line: &str, expected: Option<HookRequest>) {
         assert_eq!(parse_hooks_command(line), Ok(expected));
     }
 
-    #[test_case(&format!("{ARM_ARG} {AUTOMATION} {BAD_JSON}"), ARGS_NOT_JSON ; "bad_json")]
-    #[test_case(&format!("{UNKNOWN_SUBCOMMAND} {AUTOMATION}"), HOOKS_USAGE ; "unknown_subcommand")]
+    #[test_case(&format!("{ARM_ARG} {HOOK} {BAD_JSON}"), ARGS_NOT_JSON ; "bad_json")]
+    #[test_case(&format!("{UNKNOWN_SUBCOMMAND} {HOOK}"), HOOKS_USAGE ; "unknown_subcommand")]
     #[test_case(ARM_ARG, HOOKS_USAGE ; "arm_without_a_name")]
-    #[test_case(&format!("{DISARM_ARG} {AUTOMATION} {ARGS}"), HOOKS_USAGE ; "disarm_with_args")]
+    #[test_case(&format!("{DISARM_ARG} {HOOK} {ARGS}"), HOOKS_USAGE ; "disarm_with_args")]
     fn a_malformed_command_sends_nothing_and_says_why(line: &str, message: &str) {
         let error = parse_hooks_command(line).expect_err(SENDS_NOTHING);
         assert!(error.starts_with(message), "{error}");
@@ -1064,8 +1064,8 @@ mod tests {
     /// Without a runtime a well-formed command says so, so a parse error flashing instead
     /// shows nothing was sent.
     #[test_case("", UNAVAILABLE_MSG ; "bare")]
-    #[test_case(&format!("{DISARM_ARG} {AUTOMATION}"), UNAVAILABLE_MSG ; "disarm")]
-    #[test_case(&format!("{ARM_ARG} {AUTOMATION} {BAD_JSON}"), ARGS_NOT_JSON ; "bad_json")]
+    #[test_case(&format!("{DISARM_ARG} {HOOK}"), UNAVAILABLE_MSG ; "disarm")]
+    #[test_case(&format!("{ARM_ARG} {HOOK} {BAD_JSON}"), ARGS_NOT_JSON ; "bad_json")]
     fn without_a_runtime_the_command_says_why_it_did_nothing(args: &str, message: &str) {
         let mut app = test_app();
 
@@ -1084,20 +1084,20 @@ mod tests {
     }
 
     #[test]
-    fn a_failure_flashes_at_most_once_a_minute_per_automation() {
-        let mut link = AutomationLink::default();
+    fn a_failure_flashes_at_most_once_a_minute_per_hook() {
+        let mut link = HookLink::default();
         let first = Instant::now();
         let within = first + FAILURE_FLASH_INTERVAL / 2;
 
-        assert!(link.failure_flash_due(AUTOMATION, first));
-        assert!(!link.failure_flash_due(AUTOMATION, within));
-        assert!(link.failure_flash_due(OTHER_AUTOMATION, within));
-        assert!(link.failure_flash_due(AUTOMATION, first + FAILURE_FLASH_INTERVAL));
+        assert!(link.failure_flash_due(HOOK, first));
+        assert!(!link.failure_flash_due(HOOK, within));
+        assert!(link.failure_flash_due(OTHER_HOOK, within));
+        assert!(link.failure_flash_due(HOOK, first + FAILURE_FLASH_INTERVAL));
     }
 
-    #[test_case(Some(LINE), &format!("{AUTOMATION}{FAILED_AT_LINE}{LINE}{HOOKS_HINT}") ; "at_its_line")]
-    #[test_case(None, &format!("{AUTOMATION}{FAILED}{HOOKS_HINT}") ; "without_a_line")]
-    fn a_failure_flash_names_the_automation_and_where_it_failed(line: Option<u32>, expected: &str) {
+    #[test_case(Some(LINE), &format!("{HOOK}{FAILED_AT_LINE}{LINE}{HOOKS_HINT}") ; "at_its_line")]
+    #[test_case(None, &format!("{HOOK}{FAILED}{HOOKS_HINT}") ; "without_a_line")]
+    fn a_failure_flash_names_the_hook_and_where_it_failed(line: Option<u32>, expected: &str) {
         assert_eq!(failure_flash(&failed_firing(line)), expected);
     }
 
@@ -1105,28 +1105,28 @@ mod tests {
     #[test]
     fn a_request_in_flight_keeps_the_loop_looking_for_its_answer() {
         let app = test_app();
-        assert_eq!(app.automation_cadence(), Cadence::IDLE);
+        assert_eq!(app.hook_cadence(), Cadence::IDLE);
 
-        let in_flight = app.automation.replies.tx.clone();
-        assert_eq!(app.automation_cadence(), Cadence::PENDING);
+        let in_flight = app.hook_link.replies.tx.clone();
+        assert_eq!(app.hook_cadence(), Cadence::PENDING);
 
         drop(in_flight);
-        assert_eq!(app.automation_cadence(), Cadence::IDLE);
+        assert_eq!(app.hook_cadence(), Cadence::IDLE);
     }
 
     #[test]
     fn the_facts_show_the_groups_and_the_work_the_session_holds_and_paused() {
         let mut app = test_app();
-        app.automation.work.held = Some(held_item(WORK));
+        app.hook_link.work.held = Some(held_item(WORK));
 
-        app.set_automation_groups(vec![GROUP.into(), OTHER_GROUP.into()]);
-        app.set_automation_paused_work(&[
+        app.set_hook_groups(vec![GROUP.into(), OTHER_GROUP.into()]);
+        app.set_hook_paused_work(&[
             assigned_item(WORK, WorkState::Leased, None),
             assigned_item(PAUSED, WorkState::Paused, Some(PAUSED_BY_CANCEL)),
             assigned_item(QUEUED, WorkState::Paused, Some(PAUSED_BY_USER)),
         ]);
 
-        let facts = app.automation_facts(false, None, SINCE);
+        let facts = app.hook_facts(false, None, SINCE);
         assert_eq!(facts.groups, [GROUP, OTHER_GROUP]);
         assert_eq!(
             facts.work,
@@ -1201,10 +1201,10 @@ mod tests {
         held: Option<&str>,
     ) {
         let mut app = test_app();
-        let linked = LinkedAutomations::courier(&mut app);
+        let linked = LinkedHooks::courier(&mut app);
         app.status = Status::Streaming;
         app.run_id = RUN_ID;
-        app.automation_run_started(StartedBy::Mailbox);
+        app.hook_run_started(StartedBy::Mailbox);
 
         app.update(agent_msg(AgentEvent::Injected {
             text: PEER_TEXT.into(),
@@ -1216,7 +1216,7 @@ mod tests {
         }));
 
         assert_eq!(
-            app.automation_facts(false, None, SINCE).work.held,
+            app.hook_facts(false, None, SINCE).work.held,
             held.map(held_item)
         );
         let Some(idle) = settled(&app) else {
@@ -1229,15 +1229,15 @@ mod tests {
     #[test]
     fn a_reported_outcome_reaches_the_period_and_the_facts_at_once() {
         let mut app = test_app();
-        let linked = LinkedAutomations::courier(&mut app);
-        app.automation_run_started(StartedBy::Mailbox);
-        app.automation_peer_injected(&assignment());
+        let linked = LinkedHooks::courier(&mut app);
+        app.hook_run_started(StartedBy::Mailbox);
+        app.hook_peer_injected(&assignment());
         let paused = outcome(WORK, WorkOutcome::Paused, Some(WorkPause::TurnLimit));
 
-        app.automation_work_reported(vec![paused.clone(), paused]);
+        app.hook_work_reported(vec![paused.clone(), paused]);
 
         assert_eq!(
-            app.automation_facts(false, None, SINCE).work,
+            app.hook_facts(false, None, SINCE).work,
             WorkView {
                 held: None,
                 paused: vec![paused_item(WORK, PauseReason::TurnLimit)],

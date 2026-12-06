@@ -21,9 +21,9 @@ use caudra_hooks::spec::HookSpec;
 use caudra_storage::hooks::{
     FiringError, FiringFinished, HOOK_ACTION_FINISHED, HOOK_FIRING_FINISHED,
     HOOK_FIRING_NOT_WAITING, HookActionEnd, HookActionKind, HookActionStatus, HookActionSummary,
-    HookArming, HookBindingRow, HookDelivery, HookFiringEnd, HookFiringStatus, HookFiringSummary,
-    HookMarks, HookOrigin, HookStartup, HookStateOutcome, HookTrigger, NewHookAction,
-    NewHookFiring,
+    HookArming, HookBindingRow, HookDelivery, HookDisarm, HookFiringEnd, HookFiringStatus,
+    HookFiringSummary, HookMarks, HookOrigin, HookStartup, HookStateOutcome, HookTrigger,
+    NewHookAction, NewHookFiring,
 };
 use caudra_storage::id::SessionId;
 use caudra_storage::sessions::{
@@ -77,6 +77,17 @@ pub struct BindingRecord {
     pub work_cursor: Value,
     /// How the arming was authorized, `None` when the stored record no longer reads as one.
     pub authorization: Option<ArmAuthorization>,
+    /// Why a binding armed without a person was disarmed once nothing settled it that way.
+    pub stopped: Option<String>,
+}
+
+/// What disarms a binding, as [`HookStore::disarm`] stores it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Disarm {
+    Request,
+    Expiry,
+    /// Armed without a person, nothing settles it that way anymore, for this reason.
+    Unapproved(String),
 }
 
 /// Marks to save; `None` keeps the stored one.
@@ -266,12 +277,18 @@ impl HookStore {
         .await
     }
 
-    /// Disarms `name`, keeping its expiry when that is what disarmed it.
-    pub async fn disarm(&self, name: String, expired: bool) -> Result<(), HookError> {
+    /// Disarms `name`, keeping its expiry when that is what disarmed it, and why when it lost
+    /// its approval.
+    pub async fn disarm(&self, name: String, cause: Disarm) -> Result<(), HookError> {
         self.call(move |worker| {
+            let cause = match &cause {
+                Disarm::Request => HookDisarm::Request,
+                Disarm::Expiry => HookDisarm::Expiry,
+                Disarm::Unapproved(reason) => HookDisarm::Unapproved(reason),
+            };
             worker
                 .database
-                .disarm_hook(worker.session_id, &name, expired)
+                .disarm_hook(worker.session_id, &name, cause)
                 .map_err(storage)
         })
         .await
@@ -723,6 +740,7 @@ fn binding_record(row: HookBindingRow) -> Result<BindingRecord, HookError> {
         work_cursor: parse_json(&row.work_cursor)?,
         digest: row.digest.clone(),
         authorization: serde_json::from_str(&row.authorization).ok(),
+        stopped: row.stopped.clone(),
         binding: binding_view(row)?,
     })
 }
@@ -1205,7 +1223,7 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            store.disarm(NAME.into(), false).await.unwrap();
+            store.disarm(NAME.into(), Disarm::Request).await.unwrap();
             let edited = store.load_binding(NAME.into()).await.unwrap().unwrap();
 
             assert_eq!(fresh.binding, binding());

@@ -22,10 +22,10 @@ use test_case::test_case;
 use super::remote_tab::{Linked, within};
 use super::{App, rendered_wide, test_app};
 use crate::agent::AgentHandles;
-use crate::app::AUTOMATION_NOTICE_PREFIX;
+use crate::app::HOOK_NOTICE_PREFIX;
 use crate::app::hooks::{ARMED_PREFIX, UNAVAILABLE_MSG};
 use crate::components::command::grammar::Source;
-use crate::components::status_bar::AutomationChip;
+use crate::components::status_bar::HooksChip;
 
 const COURIER: &str = "courier";
 const NOTIFIER: &str = "notifier";
@@ -121,25 +121,22 @@ fn linked(
         |_| {},
         policy,
     );
-    let local = linked.local.automations().expect(NEVER_BOOTED);
+    let local = linked.local.hooks().expect(NEVER_BOOTED);
     smol::block_on(async {
         local.handle().booted().await;
         for name in armed {
             fixture.arm(local.handle(), name).await;
         }
     });
-    assert!(
-        within(|| linked.remote_app.has_automations()),
-        "{NEVER_BOOTED}"
-    );
+    assert!(within(|| linked.remote_app.has_hooks()), "{NEVER_BOOTED}");
     linked
 }
 
 /// What `app` shows of its session's hooks: the chip, what the palette offers for a hook, then
 /// `/hooks` opened on `focus`, at `now`.
-fn automations_shown(app: &mut App, focus: &str, now: i64) -> String {
-    let _ = app.poll_automations();
-    let chip = app.status_bar.automations().clone();
+fn hooks_shown(app: &mut App, focus: &str, now: i64) -> String {
+    let _ = app.poll_hooks();
+    let chip = app.status_bar.hooks().clone();
     let offered = app.command_source_values(Source::Hooks);
     app.open_hooks_modal(Some(focus));
     app.hooks_modal.fixed_now = Some(now);
@@ -153,29 +150,29 @@ fn automations_shown(app: &mut App, focus: &str, now: i64) -> String {
 
 /// Whether `remote` holds the mirror its host's tab reads.
 fn mirrored(remote: &App, host: &App) -> bool {
-    remote.automation_state().is_some() && remote.automation_state() == host.automation_state()
+    remote.hook_state().is_some() && remote.hook_state() == host.hook_state()
 }
 
 #[test]
-fn a_remote_tab_shows_its_hosts_automations_as_the_hosts_tab_does() {
+fn a_remote_tab_shows_its_hosts_hooks_as_the_hosts_tab_does() {
     let mut app = test_app();
     let fixture = scripts();
     let mut linked = linked(&mut app, &fixture, &[COURIER], None);
     let queued = within(|| {
-        app.automation_state()
+        app.hook_state()
             .is_some_and(|state| state.outbox.len() == 1)
     });
     let converged = within(|| mirrored(&linked.remote_app, &app));
     let outbox = linked
         .remote_app
-        .automation_state()
+        .hook_state()
         .map(|state| state.outbox.len());
 
-    let state = app.automation_state().unwrap();
+    let state = app.hook_state().unwrap();
     let firing = &state.recent[0];
     let now = firing.finished_at.unwrap_or(firing.queued_at) + ELAPSED_MS;
-    let locally = automations_shown(&mut app, COURIER, now);
-    let remotely = automations_shown(&mut linked.remote_app, COURIER, now);
+    let locally = hooks_shown(&mut app, COURIER, now);
+    let remotely = hooks_shown(&mut linked.remote_app, COURIER, now);
     linked.close();
 
     assert!(queued && converged, "{MIRROR_DIVERGED}");
@@ -185,26 +182,26 @@ fn a_remote_tab_shows_its_hosts_automations_as_the_hosts_tab_does() {
 
 /// The flashes `app` showed for what its session's runtime announced through `handles`, until
 /// the chip counted a failure, and the chip then.
-fn heard(app: &mut App, handles: &AgentHandles) -> (Vec<String>, AutomationChip) {
-    let events = handles.automation_events().expect(UNHEARD).clone();
+fn heard(app: &mut App, handles: &AgentHandles) -> (Vec<String>, HooksChip) {
+    let events = handles.hook_events().expect(UNHEARD).clone();
     let mut flashes: Vec<String> = Vec::new();
-    while app.status_bar.automations().unseen_failures == 0 {
+    while app.status_bar.hooks().unseen_failures == 0 {
         let event = events.recv_timeout(EVENT_WAIT).expect(UNHEARD);
-        let _ = app.handle_automation_event(event);
+        let _ = app.handle_hook_event(event);
         if let Some(flash) = app.status_bar.flash_text()
             && flashes.last().is_none_or(|last| last != flash)
         {
             flashes.push(flash.to_owned());
         }
     }
-    (flashes, app.status_bar.automations().clone())
+    (flashes, app.status_bar.hooks().clone())
 }
 
 /// The chip `app` shows once `handles` took a later boundary of its session.
-fn chip_after_boundary(app: &mut App, handles: &AgentHandles) -> AutomationChip {
+fn chip_after_boundary(app: &mut App, handles: &AgentHandles) -> HooksChip {
     handles.apply_to_app(app);
-    let _ = app.poll_automations();
-    app.status_bar.automations().clone()
+    let _ = app.poll_hooks();
+    app.status_bar.hooks().clone()
 }
 
 #[test_case(Side::Host ; "armed_on_the_hosts_tab")]
@@ -225,7 +222,7 @@ fn a_remote_tab_hears_what_its_hosts_runtime_announces_as_the_hosts_tab_does(arm
         Side::Host => &mut app,
         Side::Remote => &mut linked.remote_app,
     };
-    arming_app.await_automation_reply();
+    arming_app.await_hook_reply();
     let armed = arming_app.status_bar.flash_text().map(str::to_owned);
     let chips = (
         chip_after_boundary(&mut app, &linked.local),
@@ -240,7 +237,7 @@ fn a_remote_tab_hears_what_its_hosts_runtime_announces_as_the_hosts_tab_does(arm
     );
     assert_eq!(
         locally.0.first(),
-        Some(&format!("{AUTOMATION_NOTICE_PREFIX} {NOTIFIER}: {NOTICE}")),
+        Some(&format!("{HOOK_NOTICE_PREFIX} {NOTIFIER}: {NOTICE}")),
         "{UNHEARD}"
     );
     assert_eq!(remotely, locally, "{HEARD_DIVERGED}");
@@ -258,10 +255,10 @@ fn a_remote_tab_reports_an_arming_its_link_is_capped_below() {
 
     let notifier = notifier(&fixture);
     linked.remote_app.arm_hook(NOTIFIER, notifier);
-    linked.remote_app.await_automation_reply();
+    linked.remote_app.await_hook_reply();
     let refusal = linked.remote_app.status_bar.flash_text().map(str::to_owned);
     let armed = app
-        .automation_state()
+        .hook_state()
         .and_then(|state| state.find(NOTIFIER).map(|script| script.armed));
     linked.close();
 
@@ -272,11 +269,11 @@ fn a_remote_tab_reports_an_arming_its_link_is_capped_below() {
     assert_eq!(armed, None, "{CAP_IGNORED}");
 }
 
-/// Who paused the host's automations once `side` paused them, and whether they still were once
+/// Who paused the host's hooks once `side` paused them, and whether they still were once
 /// a person then sent input there.
 fn pausing(side: Side, app: &mut App, remote: &mut App) -> (Option<PauseSource>, bool) {
     let paused_by = |app: &App| {
-        app.automation_state()
+        app.hook_state()
             .and_then(|state: Arc<HookState>| state.session.controls.pause.clone())
             .map(|pause| pause.source)
     };
@@ -284,7 +281,7 @@ fn pausing(side: Side, app: &mut App, remote: &mut App) -> (Option<PauseSource>,
         Side::Host => &mut *app,
         Side::Remote => &mut *remote,
     };
-    acting.pause_automations();
+    acting.pause_hooks();
     let paused = within(|| paused_by(app).is_some());
     let source = paused.then(|| paused_by(app)).flatten();
     let acting = match side {
@@ -296,7 +293,7 @@ fn pausing(side: Side, app: &mut App, remote: &mut App) -> (Option<PauseSource>,
 }
 
 #[test]
-fn a_remote_tab_pauses_and_resumes_its_hosts_automations_as_the_hosts_tab_does() {
+fn a_remote_tab_pauses_and_resumes_its_hosts_hooks_as_the_hosts_tab_does() {
     let mut app = test_app();
     let fixture = scripts();
     let mut linked = linked(&mut app, &fixture, &[], None);
@@ -321,9 +318,9 @@ fn a_remote_tab_holds_its_hosts_deliveries_while_a_modal_is_up() {
     let fixture = scripts();
     let mut linked = linked(&mut app, &fixture, &[], None);
 
-    let idle = linked.remote_app.automation_delivery_due();
+    let idle = linked.remote_app.hook_delivery_due();
     linked.remote_app.open_hooks_modal(None);
-    let inspecting = linked.remote_app.automation_delivery_due();
+    let inspecting = linked.remote_app.hook_delivery_due();
     linked.close();
 
     assert_eq!((idle, inspecting), (true, false), "{DUE_DIVERGED}");
@@ -350,7 +347,7 @@ fn a_remote_tab_finds_no_hooks_where_its_host_runs_none() {
     let shown = [&mut app, &mut linked.remote_app].map(|app| {
         app.execute_hooks("");
         (
-            app.has_automations(),
+            app.has_hooks(),
             app.status_bar.flash_text().map(str::to_owned),
         )
     });
@@ -393,9 +390,9 @@ fn a_remote_tab_shows_the_runtime_a_move_restarted_as_the_hosts_tab_does() {
     let fixture = HookFixture::default();
     fixture.script(KEPT, ARMED_TRIGGER, "");
     let mut linked = linked(&mut app, &fixture, &[KEPT], None);
-    let first = linked.local.automations().expect(NEVER_BOOTED);
+    let first = linked.local.hooks().expect(NEVER_BOOTED);
     let listed = |app: &App| {
-        app.automation_state()
+        app.hook_state()
             .is_some_and(|state| state.find(KEPT).is_some())
     };
     let joined_listing = within(|| listed(&linked.remote_app));
@@ -403,15 +400,16 @@ fn a_remote_tab_shows_the_runtime_a_move_restarted_as_the_hosts_tab_does() {
 
     move_to(&app, moved_to.path());
     let restarted = within(|| {
-        linked.local.automations().is_some_and(|automations| {
-            !Arc::ptr_eq(&automations, &first) && automations.handle().is_booted()
-        })
+        linked
+            .local
+            .hooks()
+            .is_some_and(|hooks| !Arc::ptr_eq(&hooks, &first) && hooks.handle().is_booted())
     });
     linked.local.apply_to_app(&mut app);
     let followed = within(|| mirrored(&linked.remote_app, &app));
     let now = Timestamp::now().as_millisecond();
-    let locally = automations_shown(&mut app, KEPT, now);
-    let remotely = automations_shown(&mut linked.remote_app, KEPT, now);
+    let locally = hooks_shown(&mut app, KEPT, now);
+    let remotely = hooks_shown(&mut linked.remote_app, KEPT, now);
     linked.close();
 
     assert!(joined_listing, "{MIRROR_DIVERGED}");

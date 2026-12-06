@@ -199,7 +199,7 @@ struct HistoryLoads {
 /// version has not moved since the last answer.
 type WorkPoll = Option<(HistoryVersion, Vec<AssignedWork>)>;
 
-/// The work the history says this session holds or paused, for its automations.
+/// The work the history says this session holds or paused, for its hooks.
 #[derive(Default)]
 struct WorkFacts {
     load: Option<Load<(), WorkPoll>>,
@@ -501,15 +501,15 @@ impl SessionRuntime {
     /// `HISTORY_POLL`, off the loop.
     pub(super) fn sync_peer_facts(&mut self) {
         let Some(peer) = &mut self.peer else {
-            self.app.clear_automation_peer_facts();
+            self.app.clear_hook_peer_facts();
             return;
         };
-        self.app.set_automation_groups(peer.session.groups());
+        self.app.set_hook_groups(peer.session.groups());
         let facts = &mut peer.work_facts;
         match poll_load(&mut facts.load, Some(&())) {
             Some((_, Ok(Some((version, work))))) => {
                 facts.version = Some(version);
-                self.app.set_automation_paused_work(&work);
+                self.app.set_hook_paused_work(&work);
             }
             Some((_, Err(error))) => {
                 debug!(session = %peer.session.session_id(), %error, "group work facts not loaded");
@@ -843,7 +843,7 @@ impl EventLoop<'_> {
     }
 
     /// Shows what became of each session's consumer-group work and its `/groups` commands.
-    /// The outcomes reach its automations before the tick's settle, so a run's outcomes land
+    /// The outcomes reach its hooks before the tick's settle, so a run's outcomes land
     /// in the `idle` of its own busy period.
     pub(super) fn sync_peer_work(&mut self) -> Dirty {
         let mut dirty = Dirty::NO;
@@ -855,7 +855,7 @@ impl EventLoop<'_> {
             let (notices, reports) = peer.session.take_work();
             if !reports.is_empty() {
                 peer.work_facts.restart();
-                runtime.app.automation_work_reported(reports);
+                runtime.app.hook_work_reported(reports);
             }
             if let Some((_, result)) = answer {
                 match result {

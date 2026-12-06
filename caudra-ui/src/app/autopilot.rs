@@ -543,9 +543,9 @@ impl App {
     }
 
     /// Esc Esc, Ctrl-C while streaming and the question form's Cancel: the
-    /// user stopped the run, so automations hold and autopilot disengages.
+    /// user stopped the run, so hooks hold and autopilot disengages.
     pub(super) fn user_stopped(&mut self, by: AutopilotStopper) {
-        self.pause_automations();
+        self.pause_hooks();
         self.stop_autopilot(by);
     }
 

@@ -1775,7 +1775,7 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
                     ConfigFlags::of(&cli),
                     stack.lua_layers.clone(),
                 ),
-                automations: stack.config.hooks.clone(),
+                hooks: stack.config.hooks.clone(),
                 autopilot: stack.config.autopilot.clone(),
                 ui_config: stack.config.ui.clone(),
                 snapshots: stack.config.storage.snapshots,

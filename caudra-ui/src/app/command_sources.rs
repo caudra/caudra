@@ -1,5 +1,5 @@
 //! The values the slash palette offers for a slot whose source only the app
-//! can read: the session's tasks, runs, automations, and the model's
+//! can read: the session's tasks, runs, hooks, and the model's
 //! thinking levels.
 
 use caudra_docs::Library;
@@ -104,7 +104,7 @@ impl App {
     }
 
     fn hook_values(&self) -> Vec<SourceValue> {
-        let Some(state) = self.automation_state() else {
+        let Some(state) = self.hook_state() else {
             return Vec::new();
         };
         state

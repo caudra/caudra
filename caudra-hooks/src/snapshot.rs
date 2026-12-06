@@ -193,6 +193,11 @@ pub enum Availability {
     Available,
     /// Its `expires` lifetime ran out, which disarmed it.
     Expired,
+    /// It was armed without a person, and nothing settles that arming anymore, which disarmed
+    /// it until someone arms it again.
+    NeedsApproval {
+        reason: String,
+    },
     /// A stored handler this build cannot load, and why.
     Invalid {
         reason: String,

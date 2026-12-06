@@ -784,10 +784,10 @@ pub(crate) fn runtime_tasks(handles: &AgentHandles) -> Option<BackgroundTasks> {
     })
 }
 
-/// The automations whoever runs the session `handles` reads runs.
-pub(crate) fn runtime_automations(handles: &AgentHandles) -> Option<Arc<RunningHooks>> {
+/// The hooks whoever runs the session `handles` reads runs.
+pub(crate) fn runtime_hooks(handles: &AgentHandles) -> Option<Arc<RunningHooks>> {
     handles
-        .automations()
+        .hooks()
         .or_else(|| HostedReads::of(handles.session_id())?.runtimes.hooks())
 }
 

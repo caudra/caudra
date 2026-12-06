@@ -2662,7 +2662,7 @@ impl MessagesPanel {
 
     /// The firing whose delivery a click at `row` landed on. The whole row
     /// answers, heading and body alike.
-    pub(crate) fn automation_hit_at(&self, row: u16, area: Rect) -> Option<AutomationEventOrigin> {
+    pub(crate) fn hook_hit_at(&self, row: u16, area: Rect) -> Option<AutomationEventOrigin> {
         if area.height == 0 {
             return None;
         }
@@ -2674,7 +2674,7 @@ impl MessagesPanel {
             return None;
         }
         match &self.messages.get(segment.msg_index?)?.role {
-            DisplayRole::AutomationDelivery(origin) => Some(origin.as_ref().clone()),
+            DisplayRole::HookDelivery(origin) => Some(origin.as_ref().clone()),
             _ => None,
         }
     }
@@ -5337,7 +5337,7 @@ impl MessagesPanel {
                     fragment.text.as_str(),
                     false,
                 ),
-                SegmentKind::AutomationDelivery => (
+                SegmentKind::HookDelivery => (
                     "Hook delivery".to_owned(),
                     None,
                     fragment.text.as_str(),
@@ -6591,7 +6591,7 @@ fn display_key(message: &DisplayMessage) -> Option<DisplayKey<'_>> {
     match &message.role {
         DisplayRole::Tool(tool) => Some(DisplayKey::Tool(&tool.id)),
         DisplayRole::TaskDelivery(_)
-        | DisplayRole::AutomationDelivery(_)
+        | DisplayRole::HookDelivery(_)
         | DisplayRole::PeerMessage(_) => Some(DisplayKey::Delivery),
         DisplayRole::User
         | DisplayRole::Assistant
@@ -6718,9 +6718,7 @@ fn same_display_item(left: &DisplayMessage, right: &DisplayMessage) -> bool {
     match (&left.role, &right.role) {
         (DisplayRole::Tool(left), DisplayRole::Tool(right)) => left.id == right.id,
         (DisplayRole::TaskDelivery(left), DisplayRole::TaskDelivery(right)) => left == right,
-        (DisplayRole::AutomationDelivery(left), DisplayRole::AutomationDelivery(right)) => {
-            left == right
-        }
+        (DisplayRole::HookDelivery(left), DisplayRole::HookDelivery(right)) => left == right,
         (DisplayRole::PeerMessage(left), DisplayRole::PeerMessage(right)) => left == right,
         (DisplayRole::User, DisplayRole::User)
         | (DisplayRole::Assistant, DisplayRole::Assistant)
@@ -6828,7 +6826,7 @@ fn segment_kind(role: &DisplayRole) -> SegmentKind {
         | DisplayRole::AutopilotDecision(_)
         | DisplayRole::Decision(..) => SegmentKind::Assistant,
         DisplayRole::TaskDelivery(_) => SegmentKind::TaskDelivery,
-        DisplayRole::AutomationDelivery(_) => SegmentKind::AutomationDelivery,
+        DisplayRole::HookDelivery(_) => SegmentKind::HookDelivery,
         DisplayRole::PeerMessage(_) => SegmentKind::PeerMessage,
         DisplayRole::Tool(_) => SegmentKind::ToolBlock,
     }
@@ -6853,7 +6851,7 @@ fn segment_styles(
         SegmentKind::ToolBlock
         | SegmentKind::Instruction
         | SegmentKind::TaskDelivery
-        | SegmentKind::AutomationDelivery
+        | SegmentKind::HookDelivery
         | SegmentKind::PeerMessage => {
             (Some(theme.panel_style()), Some(theme.subtle_border_style()))
         }
@@ -6890,7 +6888,7 @@ fn build_message_lines(
             ..BuiltMessage::bare(lines, msg.text.clone())
         };
     }
-    if let DisplayRole::AutomationDelivery(origin) = &msg.role {
+    if let DisplayRole::HookDelivery(origin) = &msg.role {
         let (lines, links) = hooks_modal::transcript::row(origin, &msg.text, width);
         return BuiltMessage {
             links,
@@ -6919,7 +6917,7 @@ fn build_message_lines(
         DisplayRole::Autopilot => autopilot_style(),
         DisplayRole::Tool(_)
         | DisplayRole::TaskDelivery(_)
-        | DisplayRole::AutomationDelivery(_)
+        | DisplayRole::HookDelivery(_)
         | DisplayRole::PeerMessage(_)
         | DisplayRole::Decision(..)
         | DisplayRole::AutopilotDecision(_) => {

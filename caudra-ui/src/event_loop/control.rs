@@ -5873,9 +5873,9 @@ mod tests {
         const CONTROLLER_PREFIX: &str = "ACP ";
         const BOUNDARY: &str = "_caudra/session/boundary";
         const AUTOPILOT_CONTROL: &str = "_caudra/autopilot/control";
-        const AUTOMATION_FEATURE: &str = "automation";
+        const HOOK_FEATURE: &str = "hook";
         const RUNTIME_FEATURES: &str =
-            "a tab advertises what its runtime runs, and this one runs no automations";
+            "a tab advertises what its runtime runs, and this one runs no hooks";
         const RETRY_NOW: &str = "_caudra/session/retryNow";
         const STRUCTURED_EVENT: &str = "_caudra/event";
         const STRUCTURED_OUTPUT: &str = "caudra/structuredOutput";
@@ -7366,7 +7366,7 @@ mod tests {
                 assert!(features.contains(&json!("session/fork")));
                 assert!(features.contains(&json!("promptRetry")));
                 assert!(
-                    !features.contains(&json!(AUTOMATION_FEATURE)),
+                    !features.contains(&json!(HOOK_FEATURE)),
                     "{RUNTIME_FEATURES}"
                 );
                 let unsupported: Vec<_> = ControlCapabilities::all()

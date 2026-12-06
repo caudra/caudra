@@ -56,7 +56,7 @@ use futures_lite::future;
 use tracing::{info, warn};
 
 use crate::TabOpener;
-use crate::app::hooks::{AutomationLink, RemoteAutomations};
+use crate::app::hooks::{HookLink, RemoteHooks};
 use crate::app::session_tasks::TaskRuntime;
 use crate::app::{App, ClientStateSink, ImplementHandoff};
 
@@ -96,7 +96,7 @@ struct HostHolds {
     automatic_runs: Option<(bool, Option<u64>)>,
     peer: Option<(bool, bool)>,
     submissions: Option<(Option<&'static str>, Option<&'static str>)>,
-    automation_delivery: Option<bool>,
+    hook_delivery: Option<bool>,
 }
 
 /// The session's tasks as a tab reads them: its runtime in process, or a copy's of its host's.
@@ -232,8 +232,8 @@ pub(crate) struct AgentHandles {
     /// refuses a prompt or a goal with.
     submission_refusal: Arc<Mutex<Option<SubmissionRefusal>>>,
     subagent_cancels: Arc<CancelMap<String>>,
-    /// The automation events the session held for the tab since its runtimes started.
-    automation_events: Option<flume::Receiver<HookEvent>>,
+    /// The hook events the session held for the tab since its runtimes started.
+    hook_events: Option<flume::Receiver<HookEvent>>,
     /// What the previous process left cut off, for the app to take once it has drawn the
     /// transcript.
     pub(crate) restored: RestoredInterruption,
@@ -311,15 +311,15 @@ impl AgentHandles {
 
 impl HookControl for AgentHandles {
     fn hook_control(&self, request: HookRequest) -> HookFuture {
-        let Some(automations) = self.automations() else {
+        let Some(hooks) = self.hooks() else {
             return Box::pin(async { Err(HookError::Unavailable) });
         };
-        automations.handle().hook_control(request)
+        hooks.handle().hook_control(request)
     }
 
     fn hook_signal(&self, signal: SessionSignal) {
-        if let Some(automations) = self.automations() {
-            automations.handle().hook_signal(signal);
+        if let Some(hooks) = self.hooks() {
+            hooks.handle().hook_signal(signal);
         }
     }
 }
@@ -448,7 +448,7 @@ impl Attaching {
             btw_prompt,
             tools_preview,
             runtimes,
-            automation_events,
+            automation_events: hook_events,
             restored,
             resources,
             shares,
@@ -492,7 +492,7 @@ impl Attaching {
             autopilot,
             submission_refusal,
             subagent_cancels,
-            automation_events: automation_events
+            hook_events: hook_events
                 .take()
                 .or_else(|| Some(copied.as_ref()?.hooks.events.clone())),
             restored,
@@ -537,7 +537,7 @@ impl AgentHandles {
         self.agent_rx.bound(limits);
     }
 
-    pub(crate) fn automations(&self) -> Option<Arc<RunningHooks>> {
+    pub(crate) fn hooks(&self) -> Option<Arc<RunningHooks>> {
         self.runtimes.hooks()
     }
 
@@ -695,10 +695,10 @@ impl AgentHandles {
 
     /// Lets the session start the turn its next `next` delivery asks for once `ready`, or holds
     /// it.
-    pub(crate) fn allow_automation_delivery(&self, ready: bool) {
+    pub(crate) fn allow_hook_delivery(&self, ready: bool) {
         match self.copied {
             Some(_) => self.tell_host(
-                |holds| &mut holds.automation_delivery,
+                |holds| &mut holds.hook_delivery,
                 ready,
                 ControllerHold::HookDelivery,
             ),
@@ -707,13 +707,13 @@ impl AgentHandles {
     }
 
     #[cfg(test)]
-    pub(crate) fn automation_delivery_allowed(&self) -> bool {
+    pub(crate) fn hook_delivery_allowed(&self) -> bool {
         match self.copied {
             Some(_) => {
                 self.host_holds
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
-                    .automation_delivery
+                    .hook_delivery
                     == Some(true)
             }
             None => self.client_hooks.ready(),
@@ -855,7 +855,7 @@ impl AgentHandles {
         Some(picked)
     }
 
-    /// Stops the session's automations ahead of the save that retires it,
+    /// Stops the session's hooks ahead of the save that retires it,
     /// keeping the session attached: a boundary starts them again should it stay.
     pub(crate) fn quiesce(&self) {
         smol::block_on(self.runtimes.stop_hooks());
@@ -864,7 +864,7 @@ impl AgentHandles {
     /// Stops the session, in the order headless closes one, and waits until it has.
     #[cfg(test)]
     pub(crate) fn close(&mut self) {
-        self.automation_events = None;
+        self.hook_events = None;
         if let Some(session) = self.take_session() {
             smol::block_on(session.close());
         }
@@ -872,7 +872,7 @@ impl AgentHandles {
 
     /// Starts stopping the session, which [`Self::into_task_and_events`] hands exit to join.
     pub(crate) fn begin_close(&mut self) {
-        self.automation_events = None;
+        self.hook_events = None;
         if let Some(session) = self.take_session() {
             let fence = session.fence();
             self.closing = Some((smol::spawn(session.close()), fence));
@@ -907,8 +907,8 @@ impl AgentHandles {
         self.background_wake.as_ref().map(|wake| &wake.rx)
     }
 
-    pub(crate) fn automation_events(&self) -> Option<&flume::Receiver<HookEvent>> {
-        self.automation_events.as_ref()
+    pub(crate) fn hook_events(&self) -> Option<&flume::Receiver<HookEvent>> {
+        self.hook_events.as_ref()
     }
 
     pub(crate) fn mailbox_wake_pending(&self) -> bool {
@@ -1014,20 +1014,19 @@ impl AgentHandles {
             .unwrap_or_else(PoisonError::into_inner) = Some(app.submission_refusal());
         match &self.copied {
             Some(copied) => {
-                let remote = RemoteAutomations {
+                let remote = RemoteHooks {
                     session_id: self.session_id,
                     state: Arc::clone(&copied.hooks.state),
                     control: Arc::clone(&self.control) as Arc<dyn HookControl>,
                 };
-                if !app.automation.serves_remote(&remote) {
-                    app.automation = AutomationLink::remote(remote);
+                if !app.hook_link.serves_remote(&remote) {
+                    app.hook_link = HookLink::remote(remote);
                 }
             }
             None => {
-                let current = self.automations();
-                if !app.automation.serves(current.as_ref()) {
-                    app.automation =
-                        current.map_or_else(AutomationLink::default, AutomationLink::new);
+                let current = self.hooks();
+                if !app.hook_link.serves(current.as_ref()) {
+                    app.hook_link = current.map_or_else(HookLink::default, HookLink::new);
                 }
             }
         }
@@ -1256,9 +1255,9 @@ impl AgentHandles {
         mut tab: TabParams,
         app: &mut App,
     ) -> Reopening {
-        self.automation_events = None;
+        self.hook_events = None;
         let retiring = self.take_session();
-        app.automation = AutomationLink::default();
+        app.hook_link = HookLink::default();
         self.cancels.issue(app.run_id);
         let boundary_run_id = self.cancels.open_boundary();
         tab.runtime.first_run_id = boundary_run_id;
@@ -1448,7 +1447,7 @@ mod tests {
     use crate::app::{Mode, PlanState};
     use crate::components::Action;
     use crate::test_host::{
-        Tab, app_session, attaching, lease, runtime_automations, runtime_context, runtime_queue,
+        Tab, app_session, attaching, lease, runtime_context, runtime_hooks, runtime_queue,
         runtime_session_goal, stop_barrier,
     };
     #[cfg(unix)]
@@ -1480,13 +1479,13 @@ mod tests {
     const ROUTE_REQUEST_MISSING: &str = "runtime did not request the expected model route";
     const CONTINUE_STARTED_NO_RUN: &str = "/continue started no run";
     const STARTER: &str = "starter";
-    const ATTACH_WAITED_ON_BOOT: &str = "the tab must attach while its automations still boot";
+    const ATTACH_WAITED_ON_BOOT: &str = "the tab must attach while its hooks still boot";
     const ATTACH_WAITED_ON_CONTEXT: &str = "the tab must attach while its context is still counted";
     const CONTEXT_NEVER_LANDED: &str = "the counted context must land once the count goes on";
     const STARTER_FIELDS: &str = r#"triggers: [{ kind: "armed" }]"#;
     const START_BODY: &str = r#"await notify("armed");"#;
-    const AUTOMATIONS_STARTED: &str = "the automation runtime started";
-    const AUTOMATION_EVENTS_STOPPED: &str = "the automation runtime stopped publishing";
+    const HOOKS_STARTED: &str = "the hook runtime started";
+    const HOOK_EVENTS_STOPPED: &str = "the hook runtime stopped publishing";
     const ONE_ACTION: &str = "the firing made one call";
     const EMPTY_TAB_STORED: &str = "an arming must store the empty session it binds to";
     const ANSWER_TEXT: &str = "answered";
@@ -1519,7 +1518,7 @@ mod tests {
     const GOAL: &str = "the tests pass";
     const OTHER_GOAL: &str = "the build is green";
     const ARMED_FIELDS: &str = r#"triggers: [{ kind: "armed" }]"#;
-    const DELIVERED_AS_AUTOMATION: &str =
+    const DELIVERED_AS_HOOK: &str =
         "the tab's runtime must start a delivery's turn with its message once the tab lets it";
     const REFUSAL_REACHED_TAB: &str =
         "a goal delivery the active goal refuses must reach the tab as the runtime's notice";
@@ -3054,11 +3053,11 @@ mod tests {
     }
 
     fn arm(handles: &AgentHandles, fixture: &HookFixture, script: &str) {
-        let hooks = runtime_automations(handles).expect(AUTOMATIONS_STARTED);
+        let hooks = runtime_hooks(handles).expect(HOOKS_STARTED);
         smol::block_on(fixture.arm(hooks.handle(), script));
     }
 
-    fn start_automations_with(
+    fn start_hooks_with(
         app: &mut App,
         tab: &Tab,
         fixture: &HookFixture,
@@ -3070,37 +3069,32 @@ mod tests {
     }
 
     /// Reads the session's own event feed, which a second receiver would split.
-    fn automations_until(
-        handles: &AgentHandles,
-        ready: impl Fn(&HookState) -> bool,
-    ) -> Arc<HookState> {
-        let automations = runtime_automations(handles).expect(AUTOMATIONS_STARTED);
-        let events = handles.automation_events().expect(AUTOMATIONS_STARTED);
+    fn hooks_until(handles: &AgentHandles, ready: impl Fn(&HookState) -> bool) -> Arc<HookState> {
+        let hooks = runtime_hooks(handles).expect(HOOKS_STARTED);
+        let events = handles.hook_events().expect(HOOKS_STARTED);
         loop {
-            let state = automations.handle().state();
+            let state = hooks.handle().state();
             if ready(&state) {
                 return state;
             }
             events
                 .recv_timeout(LONG_TIMEOUT)
-                .expect(AUTOMATION_EVENTS_STOPPED);
+                .expect(HOOK_EVENTS_STOPPED);
         }
     }
 
     fn only_action(handles: &AgentHandles, script: &str) -> ActionRow {
-        let state = automations_until(handles, |state| {
+        let state = hooks_until(handles, |state| {
             state
                 .recent
                 .iter()
                 .any(|firing| firing.hook == script && !firing.status.is_pending())
         });
         let fire_id = state.recent[0].fire_id.clone();
-        let automations = runtime_automations(handles).expect(AUTOMATIONS_STARTED);
-        let Ok(HookResponse::Firing(detail)) = smol::block_on(
-            automations
-                .handle()
-                .request(HookRequest::Firing { fire_id }),
-        ) else {
+        let hooks = runtime_hooks(handles).expect(HOOKS_STARTED);
+        let Ok(HookResponse::Firing(detail)) =
+            smol::block_on(hooks.handle().request(HookRequest::Firing { fire_id }))
+        else {
             panic!("{ONE_ACTION}");
         };
         detail.actions.into_iter().next().expect(ONE_ACTION)
@@ -3116,7 +3110,7 @@ mod tests {
         let fixture = HookFixture::default();
         fixture.script(STARTER, STARTER_FIELDS, START_BODY);
 
-        let mut handles = start_automations_with(&mut app, &tab, &fixture, STARTER);
+        let mut handles = start_hooks_with(&mut app, &tab, &fixture, STARTER);
         only_action(&handles, STARTER);
 
         assert!(
@@ -3127,7 +3121,7 @@ mod tests {
     }
 
     #[test]
-    fn a_tab_attaches_while_its_automations_boot() {
+    fn a_tab_attaches_while_its_hooks_boot() {
         let (mut app, tab, fixture) = automated_session();
         fixture.script(STARTER, STARTER_FIELDS, START_BODY);
         let hold = BootHold::of(app.state.session.id);
@@ -3201,10 +3195,10 @@ mod tests {
         tab.permissions.set_session_mode(Some(PermissionMode::Yolo));
         let fixture = HookFixture::default();
         fixture.script(script, ARMED_FIELDS, body);
-        let handles = start_automations_with(&mut app, &tab, &fixture, script);
+        let handles = start_hooks_with(&mut app, &tab, &fixture, script);
         handles.attach_app(&mut app);
-        automations_until(&handles, |state| !state.outbox.is_empty());
-        app.observe_automations(false, None, Vec::new());
+        hooks_until(&handles, |state| !state.outbox.is_empty());
+        app.observe_hooks(false, None, Vec::new());
         (tab, handles, fixture)
     }
 
@@ -3217,7 +3211,7 @@ mod tests {
             Arc::new(PrefixRecorder(sent)),
         );
 
-        handles.allow_automation_delivery(true);
+        handles.allow_hook_delivery(true);
         let request = requests.recv_timeout(LONG_TIMEOUT).expect(NO_REQUEST);
         let started: Vec<_> = handles
             .run_starts
@@ -3227,14 +3221,14 @@ mod tests {
 
         assert!(
             request.conversation.contains(COURIER_MESSAGE),
-            "{DELIVERED_AS_AUTOMATION}"
+            "{DELIVERED_AS_HOOK}"
         );
         assert!(
             matches!(
                 &started[..],
                 [Some(StartedBy::Hook { hook, .. })] if hook == COURIER
             ),
-            "{DELIVERED_AS_AUTOMATION}: {started:?}"
+            "{DELIVERED_AS_HOOK}: {started:?}"
         );
         handles.close();
     }
@@ -3249,8 +3243,8 @@ mod tests {
         let goal = runtime_session_goal(&handles);
         goal.set(OTHER_GOAL).unwrap();
 
-        handles.allow_automation_delivery(true);
-        let events = handles.automation_events().expect(AUTOMATIONS_STARTED);
+        handles.allow_hook_delivery(true);
+        let events = handles.hook_events().expect(HOOKS_STARTED);
         let refusal = loop {
             match events
                 .recv_timeout(LONG_TIMEOUT)

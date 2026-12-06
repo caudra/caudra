@@ -35,7 +35,8 @@ const H_PAD: u16 = 2;
 const HISTORY_LIMIT: usize = 20;
 const MILLIS_PER_SECOND: i64 = 1_000;
 pub(crate) const LOADING: &str = "The hooks runtime is starting.";
-pub(crate) const EMPTY: &str = "No hooks yet. The model registers one with the hooks tool.";
+pub(crate) const EMPTY: &str = "No hooks yet. Ask the model to arm one.";
+pub(crate) const RULE: &str = "A hook belongs to one session and acts only while that session is open. An app runs with no session open, or has a UI or webhook.";
 pub(crate) const PAUSE_LABEL: &str = "p";
 pub(crate) const DISARM_LABEL: &str = "d";
 pub(crate) const HISTORY_LABEL: &str = "Enter";
@@ -54,6 +55,8 @@ const LAST_PREFIX: &str = "last ";
 const NEVER_FIRED: &str = "never fired";
 const CANNOT_LOAD: &str = "cannot load: ";
 const EXPIRED: &str = "expired";
+const NEEDS_APPROVAL_HINT: &str = ", ask the model to arm it again";
+const EVENT_SEPARATOR: &str = ", ";
 const AGO_SUFFIX: &str = " ago";
 const IN_PREFIX: &str = "in ";
 const HISTORY_HEADING: &str = "History of ";
@@ -333,6 +336,7 @@ impl HooksModal {
         let mut lines = vec![session_line(&self.state, now, theme), Line::default()];
         if self.state.hooks.is_empty() {
             lines.push(dim(EMPTY, theme));
+            lines.push(dim(RULE, theme));
         }
         let mut selected_row = None;
         for (index, hook) in self.state.hooks.iter().enumerate() {
@@ -372,7 +376,7 @@ impl Default for HooksModal {
 
 impl Overlay for HooksModal {
     fn docs_topic(&self) -> Option<DocsTopic> {
-        Some(DocsTopic::Automations)
+        Some(DocsTopic::Hooks)
     }
 
     fn is_open(&self) -> bool {
@@ -448,6 +452,7 @@ fn hook_line(hook: &HookSnapshot, now: i64, selected: bool, theme: &Theme) -> Li
         (Availability::Invalid { .. }, ..) | (_, HookStatus::Failed, _) => {
             (FAILED_GLYPH, theme.tool_error)
         }
+        (Availability::NeedsApproval { .. }, ..) => (DISARMED_GLYPH, theme.tool_warning),
         (_, _, Some(_)) => (ARMED_GLYPH, theme.tool_success),
         (_, _, None) => (DISARMED_GLYPH, theme.tool_dim),
     };
@@ -455,13 +460,20 @@ fn hook_line(hook: &HookSnapshot, now: i64, selected: bool, theme: &Theme) -> Li
         true => theme.item_selected,
         false => theme.accent,
     };
-    let mut detail = vec![status_text(hook.status, now)];
+    let mut detail = vec![events_text(hook), status_text(hook.status, now)];
     match &hook.availability {
         Availability::Invalid { reason } => {
             detail.push(format!("{CANNOT_LOAD}{}", escape_terminal_controls(reason)));
         }
         Availability::Expired => {
             detail.push(EXPIRED.into());
+            detail.push(last_outcome(hook.last_firing.as_ref(), now));
+        }
+        Availability::NeedsApproval { reason } => {
+            detail.push(format!(
+                "{}{NEEDS_APPROVAL_HINT}",
+                escape_terminal_controls(reason)
+            ));
             detail.push(last_outcome(hook.last_firing.as_ref(), now));
         }
         Availability::Armed | Availability::Available => {
@@ -477,6 +489,21 @@ fn hook_line(hook: &HookSnapshot, now: i64, selected: bool, theme: &Theme) -> Li
             theme.status_dim,
         ),
     ])
+}
+
+/// The events the hook fires on, each once.
+fn events_text(hook: &HookSnapshot) -> String {
+    let mut kinds = Vec::new();
+    for kind in hook
+        .triggers
+        .iter()
+        .map(|trigger| trigger_text(trigger.kind))
+    {
+        if !kinds.contains(&kind) {
+            kinds.push(kind);
+        }
+    }
+    kinds.join(EVENT_SEPARATOR)
 }
 
 fn status_text(status: HookStatus, now: i64) -> String {
@@ -563,5 +590,79 @@ fn trigger_text(kind: TriggerKind) -> &'static str {
         TriggerKind::WorkFinished => "work_finished",
         TriggerKind::CommissionFinished => "commission_finished",
         TriggerKind::Schedule => "schedule",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use caudra_hooks::limits::ActingMarks;
+    use caudra_hooks::snapshot::TriggerView;
+    use caudra_hooks::spec::HookKind;
+    use test_case::test_case;
+
+    use super::*;
+
+    const NOW: i64 = 1_700_000_000_000;
+    const NAME: &str = "standup";
+    const STOPPED: &str = "needs approval: armed under yolo";
+
+    fn hook(availability: Availability) -> HookSnapshot {
+        let trigger = |kind| TriggerView {
+            index: 0,
+            kind,
+            next_due: None,
+            after_until: None,
+        };
+        HookSnapshot {
+            name: NAME.into(),
+            description: String::new(),
+            kind: HookKind::Prompt,
+            digest: String::new(),
+            availability,
+            armed: None,
+            args: None,
+            declared_args: Vec::new(),
+            status: HookStatus::Idle,
+            last_firing: None,
+            triggers: vec![
+                trigger(TriggerKind::Idle),
+                trigger(TriggerKind::Schedule),
+                trigger(TriggerKind::Idle),
+            ],
+            limits: None,
+            limiter: ActingMarks::default(),
+            host_functions: Vec::new(),
+            expires_at: None,
+        }
+    }
+
+    fn text(hooks: Vec<HookSnapshot>) -> String {
+        let mut modal = HooksModal::new();
+        modal.open(
+            Arc::new(HookState {
+                hooks,
+                ..HookState::default()
+            }),
+            None,
+        );
+        let (lines, _) = modal.lines(NOW, &theme::current());
+        lines
+            .iter()
+            .map(|line| line.to_string())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test_case(Vec::new(), &[EMPTY, RULE]; "an_empty_list_states_the_rule")]
+    #[test_case(
+        vec![hook(Availability::NeedsApproval { reason: STOPPED.into() })],
+        &["idle, schedule", STOPPED, NEEDS_APPROVAL_HINT];
+        "a_stopped_hook_shows_its_events_and_why_it_needs_approval"
+    )]
+    fn the_modal_lists(hooks: Vec<HookSnapshot>, expected: &[&str]) {
+        let text = text(hooks);
+        for needle in expected {
+            assert!(text.contains(needle), "{needle:?} missing from {text}");
+        }
     }
 }

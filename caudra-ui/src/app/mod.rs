@@ -358,7 +358,7 @@ const QUESTION_BLOCKER: &str = "Question requested";
 const SECRET_BLOCKER: &str = "Secret requested";
 const AUTOPILOT_BLOCKER: &str = "Autopilot needs you";
 const AUTOPILOT_ENDED_NOTICE: &str = "Autopilot ended";
-const AUTOMATION_NOTICE_PREFIX: &str = "hook";
+const HOOK_NOTICE_PREFIX: &str = "hook";
 const LOGIN_BLOCKER: &str = "Provider login required";
 const MCP_TRUST_BLOCKER: &str = "MCP trust required";
 const PROJECT_PERMISSION_CONFIG_TRUST_BLOCKER: &str = "Project permission config trust required";
@@ -392,9 +392,9 @@ pub(crate) enum Notification {
     AuthenticationRequired,
     QuestionRequested,
     PlanReady,
-    /// What an automation's `notify()` asked to show.
-    AutomationNotice {
-        automation: String,
+    /// What a hook's `notify()` asked to show.
+    HookNotice {
+        hook: String,
         text: String,
     },
     /// A card autopilot left to the user. Its reason is the delegate's own
@@ -412,7 +412,7 @@ impl Notification {
     pub(crate) fn is_urgent(&self) -> bool {
         !matches!(
             self,
-            Self::TurnComplete { .. } | Self::AutomationNotice { .. } | Self::AutopilotEnded { .. }
+            Self::TurnComplete { .. } | Self::HookNotice { .. } | Self::AutopilotEnded { .. }
         )
     }
 
@@ -428,8 +428,8 @@ impl Notification {
             Self::AuthenticationRequired => AUTH_BLOCKER.into(),
             Self::QuestionRequested => QUESTION_BLOCKER.into(),
             Self::PlanReady => PLAN_BLOCKER.into(),
-            Self::AutomationNotice { automation, text } => {
-                format!("{AUTOMATION_NOTICE_PREFIX} {automation}: {text}")
+            Self::HookNotice { hook, text } => {
+                format!("{HOOK_NOTICE_PREFIX} {hook}: {text}")
             }
             Self::AutopilotNeedsYou { wait } => format!("{AUTOPILOT_BLOCKER}: {}", wait.name()),
             Self::AutopilotEnded { reason } => format!("{AUTOPILOT_ENDED_NOTICE}: {reason}"),
@@ -443,9 +443,9 @@ impl Notification {
     }
 
     /// Cut like a response preview, since both can land in the system's notification history.
-    pub(crate) fn automation_notice(automation: &str, text: &str) -> Self {
-        Self::AutomationNotice {
-            automation: automation.to_owned(),
+    pub(crate) fn hook_notice(hook: &str, text: &str) -> Self {
+        Self::HookNotice {
+            hook: hook.to_owned(),
             text: normalize_preview(text).unwrap_or_default(),
         }
     }
@@ -677,7 +677,7 @@ pub struct App {
     pub(crate) peer_manager: PeerManager,
     /// What the tab tells the session's runtime of whether its peer may take messages and work.
     pub(crate) peer_hold: PeerHold,
-    pub(crate) automation: hooks::AutomationLink,
+    pub(crate) hook_link: hooks::HookLink,
     pub(super) hooks_modal: HooksModal,
     /// The docked question form, whichever kind of ask it is.
     pub(super) question_form: QuestionForm,
@@ -1158,7 +1158,7 @@ impl App {
             shell_modal: ShellModal::new(),
             peer_manager: PeerManager::new(),
             peer_hold: PeerHold::default(),
-            automation: hooks::AutomationLink::default(),
+            hook_link: hooks::HookLink::default(),
             hooks_modal: HooksModal::new(),
             question_form: QuestionForm::new(),
             questions: questions::QuestionQueue::default(),
@@ -5734,7 +5734,7 @@ impl App {
                 if mem::take(&mut self.goal_replaces_run) {
                     self.rearm_background();
                 }
-                self.automation_run_ended(TurnOutcome::Cancelled, None);
+                self.hook_run_ended(TurnOutcome::Cancelled, None);
             }
             // A snapshot dropped here degrades the tool body to llm_output.
             if let AgentEvent::ToolSnapshot { id, .. }
@@ -5781,7 +5781,7 @@ impl App {
         {
             self.mirror_main_cancel();
         }
-        let automation_run_end = (run_ended && envelope.task.is_none() && self.has_automations())
+        let hook_run_end = (run_ended && envelope.task.is_none() && self.has_hooks())
             .then(|| hooks::run_end(&envelope.event))
             .flatten();
         if envelope.subagent.is_none()
@@ -5792,10 +5792,10 @@ impl App {
             } = &envelope.event
         {
             if let Some(origin) = automation_event {
-                self.automation_injected(origin);
+                self.hook_injected(origin);
             }
             if let Some(origin) = peer_event {
-                self.automation_peer_injected(origin);
+                self.hook_peer_injected(origin);
             }
         }
 
@@ -5926,7 +5926,7 @@ impl App {
             self.add_session_spend(tc.cost, tc.billing);
             add_chat_spend(&mut self.chats[chat_idx], tc.cost, tc.billing);
             if main_agent && matches!(tc.purpose, LedgerPurpose::Chat) {
-                self.automation_turn_complete(&tc.message);
+                self.hook_turn_complete(&tc.message);
             }
             self.record_model_usage(Spend {
                 provider: &tc.provider,
@@ -6059,7 +6059,7 @@ impl App {
                 ref result,
                 autopilot_owned,
             } => {
-                self.automation_goal_finished(result, autopilot_owned);
+                self.hook_goal_finished(result, autopilot_owned);
                 let seq = self.goal_verdict_seq.take();
                 self.push_goal_notice(&envelope.event, seq);
                 self.flush_goal_log();
@@ -6076,7 +6076,7 @@ impl App {
             | AgentEvent::GoalStalled {
                 autopilot_owned, ..
             } => {
-                self.automation_goal_stalled(autopilot_owned);
+                self.hook_goal_stalled(autopilot_owned);
                 self.push_goal_notice(&envelope.event, None);
                 return vec![];
             }
@@ -6104,7 +6104,7 @@ impl App {
                 ref message,
                 autopilot_owned,
             } => {
-                self.automation_goal_cleared(condition, message, autopilot_owned);
+                self.hook_goal_cleared(condition, message, autopilot_owned);
                 self.push_goal_notice(&envelope.event, None);
                 self.flush_goal_log();
                 return vec![];
@@ -6305,8 +6305,8 @@ impl App {
             self.refresh_record_index();
             self.autopilot_run_ended();
         }
-        if let Some((outcome, error)) = automation_run_end {
-            self.automation_run_ended(outcome, error);
+        if let Some((outcome, error)) = hook_run_end {
+            self.hook_run_ended(outcome, error);
         }
         if run_ended
             && let Some((chosen_by, seq)) = self.autopilot_implement.take()
@@ -7340,7 +7340,7 @@ impl App {
                 Notification::PermissionRequested { .. }
                 | Notification::AutopilotNeedsYou { .. }
                 | Notification::TurnComplete { .. }
-                | Notification::AutomationNotice { .. }
+                | Notification::HookNotice { .. }
                 | Notification::AutopilotEnded { .. } => return None,
             };
             Some((Some(kind), Cow::Owned(attention.message())))
@@ -7581,7 +7581,7 @@ impl App {
             | self.command_palette.poll_completion()
             | self.commit_popup.tick()
             | self.refresh_session_picker()
-            | self.poll_automations()
+            | self.poll_hooks()
             | self.poll_memory()
             | self.poll_learning()
             | self.learn_transcripts.tick()
@@ -8018,7 +8018,7 @@ impl App {
             Cadence::any(self.chats.iter().map(Chat::cadence)),
             self.which_key.cadence(),
             self.tooltip.cadence(Instant::now()),
-            self.automation_cadence(),
+            self.hook_cadence(),
             self.memory_cadence(),
             self.learning_cadence(),
             Cadence::when(self.shell_env.reply.is_some(), Cadence::PENDING),

@@ -808,8 +808,8 @@ impl EventLoop<'_> {
         }
     }
 
-    /// A skill pack turned on or off: the skills and pstack's bundled automations the reloader
-    /// installed or removed, which each automation runtime lists at its next scan, the
+    /// A skill pack turned on or off: the skills and pstack's bundled hooks the reloader
+    /// installed or removed, which each hook runtime lists at its next scan, the
     /// `pstack-*` profiles, and the `/<pack>:` commands of every tab.
     fn apply_skill_packs(&mut self, cwd: &Path, report: &mut Report) {
         skill::refresh(ToolRegistry::global());

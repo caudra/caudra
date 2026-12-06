@@ -26,8 +26,8 @@ use test_case::test_case;
 
 use super::goal_log::{EVALUATION as GOAL_EVALUATION, check as goal_check};
 use super::hook_runtime::{
-    LinkedAutomations, cancel_the_question, press_ctrl_c_during_a_run,
-    press_esc_twice_during_a_run, start_a_run,
+    LinkedHooks, cancel_the_question, press_ctrl_c_during_a_run, press_esc_twice_during_a_run,
+    start_a_run,
 };
 use super::{
     App, BlockKind, HANDOFF_PLAN_CONTENT, Msg, Notification, PaneState, PaneStatus, PlanState,
@@ -96,7 +96,7 @@ const PERMISSION_DIR: &str = "/tmp";
 const PLAN_FILE: &str = "plan.md";
 const STATUS_SINCE: i64 = 0;
 const NOT_HUMAN_INPUT: &str =
-    "what autopilot does in the user's place must leave the automation pause latch alone";
+    "what autopilot does in the user's place must leave the hook pause latch alone";
 const TURN_STARTED: &str = "autopilot's turn must start";
 const IMPLEMENT_UNDECIDED: &str =
     "the app must hand the session what it made of the plan the run chose, once the run ends";
@@ -1378,7 +1378,7 @@ fn scripts_see_autopilot_only_while_it_is_engaged(
     setup(&mut app);
 
     assert_eq!(
-        app.automation_facts(false, None, STATUS_SINCE).autopilot,
+        app.hook_facts(false, None, STATUS_SINCE).autopilot,
         expected
     );
 }
@@ -1387,7 +1387,7 @@ fn scripts_see_autopilot_only_while_it_is_engaged(
 #[test_case(escalated_permission, Some(PERMISSION_TOOL), SessionStatus::NeedsInput ; "permission_once_escalated")]
 #[test_case(deciding_question, None, SessionStatus::Working ; "question_while_deciding")]
 #[test_case(escalated_question, None, SessionStatus::NeedsInput ; "question_once_escalated")]
-fn automations_see_a_card_wait_only_once_autopilot_left_it(
+fn hooks_see_a_card_wait_only_once_autopilot_left_it(
     card: fn(&mut App),
     tool: Option<&str>,
     status: SessionStatus,
@@ -1403,7 +1403,7 @@ fn automations_see_a_card_wait_only_once_autopilot_left_it(
     });
     assert_eq!(app.input_wait(false), expected);
     assert_eq!(app.awaiting_input(), escalated);
-    let facts = app.automation_facts(false, None, STATUS_SINCE);
+    let facts = app.hook_facts(false, None, STATUS_SINCE);
     assert_eq!(facts.status, status);
     assert_eq!(facts.autopilot, view(false, escalated));
 }
@@ -1420,7 +1420,7 @@ fn a_plan_card_waits_once_the_run_ends(card: fn(&mut App), input: InputKind) {
 
     assert_eq!(app.input_wait(false), Some(InputWait { input, tool: None }));
     assert_eq!(
-        app.automation_facts(false, None, STATUS_SINCE).status,
+        app.hook_facts(false, None, STATUS_SINCE).status,
         SessionStatus::Idle
     );
 }
@@ -1439,10 +1439,10 @@ fn working_through_a_question_renews_only_its_own_wait(
     renewed: Option<InputKind>,
 ) {
     let mut app = running_app();
-    let linked = LinkedAutomations::idle(&mut app);
+    let linked = LinkedHooks::idle(&mut app);
     card(&mut app);
 
-    app.observe_automations(false, None, Vec::new());
+    app.observe_hooks(false, None, Vec::new());
 
     assert_eq!(app.question_wait().map(|wait| wait.input), renewed);
     linked.stop();
@@ -1481,8 +1481,8 @@ fn what_autopilot_does_for_the_user_is_no_human_input(act: fn(&mut App)) {
     let mut app = plan_app();
     enable(&mut app);
     app.engage_autopilot(false);
-    let linked = LinkedAutomations::idle(&mut app);
-    app.pause_automations();
+    let linked = LinkedHooks::idle(&mut app);
+    app.pause_hooks();
 
     act(&mut app);
 
