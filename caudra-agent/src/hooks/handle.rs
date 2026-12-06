@@ -472,10 +472,9 @@ impl HookHandle {
         })
     }
 
-    /// Takes the next `guide` item for a running turn's next model request, never a `settled`
-    /// one.
-    /// The gate cannot see a queued human prompt here, so the caller holds the claim back while
-    /// one waits.
+    /// Takes the next `guide` item, never a `settled` one, for a running turn's next model
+    /// request. The gate cannot see a queued human prompt here, so the caller holds the claim
+    /// back while one waits.
     pub async fn claim_guidance(&self) -> Result<Option<OutboxClaim>, HookError> {
         self.claim(DeliveryGate {
             mode: DeliveryMode::Guide,

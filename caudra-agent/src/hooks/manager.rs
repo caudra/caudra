@@ -2383,8 +2383,8 @@ impl Manager {
         }
     }
 
-    /// Messages through `messaging` from now on. Attached while `booting`, its observer saw the waiting messages before anything armed,
-    /// so it sees them again.
+    /// Messages through `messaging` from now on. Attached while `booting`, its observer saw the
+    /// waiting messages before anything armed, so it sees them again.
     fn attach(&mut self, messaging: Option<Arc<dyn Messaging>>, booting: bool) {
         if booting && let Some(messaging) = &messaging {
             messaging.offer_again();

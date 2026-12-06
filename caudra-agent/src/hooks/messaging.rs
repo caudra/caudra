@@ -194,7 +194,8 @@ fn event_key(key: &MessageKey, admission: Admission) -> String {
     format!("{}{EVENT_KEY_SEPARATOR}{key}", spelled(admission))
 }
 
-/// A message as its event carries it. Its id is the message key, and its thread names messages by their keys too.
+/// A message as its event carries it. Its id is the message key, and its thread names messages
+/// by their keys too.
 fn message_detail(message: &ObservedMessage) -> MessageDetail {
     let (sender_kind, sender, sender_hook, sender_label) = match &message.sender {
         ObservedSender::Session { handle } => {
