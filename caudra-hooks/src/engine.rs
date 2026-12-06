@@ -285,6 +285,8 @@ struct Shared {
     now_ms: i64,
     /// Checked requests in check order, which is the order their host calls are issued in.
     pending: VecDeque<Pending>,
+    /// How many requests were checked, which numbers the receipt each hands the script.
+    checked: u64,
     actions: u32,
     logs: u32,
     deliveries: u32,
@@ -675,6 +677,7 @@ pub fn run_firing<S: JournalSink + 'static>(
         loaded: state.clone(),
         now_ms: host.now_ms(),
         pending: VecDeque::new(),
+        checked: 0,
         actions: 0,
         logs: 0,
         deliveries: 0,
@@ -1128,7 +1131,8 @@ impl Shared {
     }
 
     /// Checks one host function's arguments and the firing's capabilities and limits, and
-    /// holds the request for the host call that follows.
+    /// holds the request for the host call that follows. The script gets back only a receipt:
+    /// the request holds the resolved text of its untrusted values, which stays on this side.
     fn check(&mut self, args: &[Value]) -> Checked<Value> {
         let function = args.first().and_then(Value::as_str).unwrap_or_default();
         let arg = |index: usize| args.get(index + 1).unwrap_or(&Value::Null);
@@ -1151,12 +1155,9 @@ impl Shared {
                 Pending::Action(site, Box::new(request))
             }
         };
-        let journaled = match &pending {
-            Pending::Action(_, request) => request.to_journal(),
-            Pending::GitCompare(base) => json!({ "kind": FN_GIT_COMPARE, "base": base }),
-        };
         self.pending.push_back(pending);
-        Ok(journaled)
+        self.checked += 1;
+        Ok(json!(self.checked))
     }
 
     fn request(&self, function: &str, first: &Value, second: &Value) -> Checked<ActionRequest> {

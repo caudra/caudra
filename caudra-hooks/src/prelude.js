@@ -6,6 +6,8 @@
   const stringify = JSON.stringify;
   const parse = JSON.parse;
   const freeze = Object.freeze;
+  const keys = Object.keys;
+  const hasOwn = Object.hasOwn;
   const NativeError = Error;
   const OPEN = "\uE000";
   const OPEN_JSON = "\uE002";
@@ -20,7 +22,7 @@
   let wrap;
   const isHandle = (value) =>
     value !== null && typeof value === "object" && !Array.isArray(value) &&
-    typeof value[HANDLE] === "string" && Object.keys(value).length === 1;
+    hasOwn(value, HANDLE) && typeof value[HANDLE] === "string" && keys(value).length === 1;
   const revive = (text) => parse(text, (_, value) => (isHandle(value) ? wrap(value[HANDLE]) : value));
 
   const failure = (err) => {
@@ -148,8 +150,8 @@
   const action = (name, args) =>
     deferred(() => {
       const stack = callerStack();
-      const request = syncJson("check", [name, stack, ...args]);
-      return host(name, [request], stack);
+      const receipt = syncJson("check", [name, stack, ...args]);
+      return host(name, [receipt], stack);
     });
   const ending = (kind) => (reason) => {
     syncJson("end", [kind, callerStack(), reason ?? null, g.state]);

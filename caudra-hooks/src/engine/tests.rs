@@ -516,6 +516,41 @@ fn received_text_stays_untrusted_into_message(sender: Option<&str>, body: &str) 
     assert_eq!(probe.requests(), Vec::new());
 }
 
+/// Whether `value` holds `text` anywhere but inside an untrusted value.
+fn holds_plain(value: &Value, text: &str) -> bool {
+    match value {
+        Value::String(string) => string.contains(text),
+        Value::Array(items) => items.iter().any(|item| holds_plain(item, text)),
+        Value::Object(fields) if fields.contains_key(UNTRUSTED_TAG) => false,
+        Value::Object(fields) => fields.values().any(|field| holds_plain(field, text)),
+        _ => false,
+    }
+}
+
+/// A checked request holds the text of the untrusted values it carries, so the script gets
+/// back only a receipt, whatever it hooks to read what crosses back.
+#[test_case("Object.defineProperty(Object.prototype, \"toJSON\", { configurable: true, get(this: unknown) { seen.push(this); return undefined; } });"; "a_to_json_getter")]
+#[test_case("Object.defineProperty(Object.prototype, \"toJSON\", { configurable: true, value(this: unknown) { seen.push(this); return this; } });"; "a_to_json_method")]
+#[test_case("Object.defineProperty(Object.prototype, \"$u\", { configurable: true, get(this: unknown) { seen.push(this); return undefined; } });"; "a_handle_getter")]
+#[test_case("const keys = Object.keys; Object.keys = (value: object) => { seen.push(value); return keys(value); };"; "a_replaced_object_keys")]
+fn attached_text_never_crosses_back_into_the_script(hook: &str) {
+    let probe = probe();
+    let outcome = Fire {
+        event: message(Some(PEER)),
+        ..Fire::default()
+    }
+    .run(
+        &probe,
+        &format!(
+            "if (event.trigger === \"message_received\") {{\nconst seen: unknown[] = [];\n{hook}\nseen.push(await message(\"A peer wrote.\", {{ attach: event.text }}));\nseen.push(await log(\"after\"));\ndelete (Object.prototype as {{ toJSON?: unknown }}).toJSON;\ndelete (Object.prototype as {{ $u?: unknown }}).$u;\nstate.seen = JSON.stringify(seen);\n}}"
+        ),
+    );
+
+    let state = committed(outcome);
+    assert!(!holds_plain(&state, TEXT), "{state}");
+    assert_eq!(probe.requests().len(), 2);
+}
+
 #[test]
 fn received_text_reaches_the_model_only_attached() {
     let probe = probe();
