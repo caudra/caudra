@@ -7831,28 +7831,29 @@ impl App {
         };
     }
 
-    /// `CacheWarmLedger` offers no summary of one project, so that view shows
-    /// none rather than every project's.
     fn load_warming_summary(&mut self) {
         let scope = self.usage_modal.scope();
-        if scope == UsageScope::Project
-            || self
-                .warming_summary
-                .as_ref()
-                .is_some_and(|(loaded, _)| *loaded == scope)
+        if self
+            .warming_summary
+            .as_ref()
+            .is_some_and(|(loaded, _)| *loaded == scope)
         {
             return;
         }
-        let session = (scope == UsageScope::Session).then(|| self.state.session.id.to_string());
-        self.warming_summary = match CacheWarmLedger::open(&self.storage)
-            .and_then(|ledger| ledger.summary(session.as_deref()))
-        {
-            Ok(summary) => Some((scope, summary)),
-            Err(error) => {
-                tracing::warn!(%error, "cache warming summary unavailable");
-                None
-            }
-        };
+        let session = self.state.session.id.to_string();
+        let project = &usage_place::place(&self.state.session.cwd).project;
+        self.warming_summary =
+            match CacheWarmLedger::open(&self.storage).and_then(|ledger| match scope {
+                UsageScope::Session => ledger.summary(Some(&session)),
+                UsageScope::Project => ledger.project_summary(project),
+                UsageScope::Lifetime => ledger.summary(None),
+            }) {
+                Ok(summary) => Some((scope, summary)),
+                Err(error) => {
+                    tracing::warn!(%error, "cache warming summary unavailable");
+                    None
+                }
+            };
     }
 
     /// Rereads what `/usage` shows, as `Ctrl+R` or a click on its hint asks.

@@ -362,6 +362,12 @@ impl CacheWarmLedger {
         self.database
             .warming_summary(session_id, None, None, None, None)
     }
+
+    /// Warming in every worktree of the repository whose main checkout is `project`.
+    pub fn project_summary(&self, project: &str) -> Result<WarmingSummary, SessionError> {
+        self.database
+            .warming_summary(None, None, None, Some(project), None)
+    }
 }
 
 impl SessionDatabase {
@@ -453,6 +459,8 @@ impl SessionDatabase {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use tempfile::TempDir;
     use test_case::test_case;
 
@@ -461,6 +469,7 @@ mod tests {
         MIN_BASELINE_PAIRS, WarmingSummary, WarmingTotals,
     };
     use crate::StateDir;
+    use crate::checkout::fixture::{canonical_tempdir, linked_pair};
     use crate::sessions::SessionError;
 
     const SESSION: &str = "session-a";
@@ -513,6 +522,22 @@ mod tests {
             .episodes,
             expected
         );
+        Ok(())
+    }
+
+    #[test]
+    fn a_project_summary_counts_the_episodes_of_its_worktrees() -> Result<(), SessionError> {
+        let (_temp, ledger) = ledger();
+        let (_checkouts, base) = canonical_tempdir();
+        let (main, linked) = linked_pair(&base);
+        let mut ep = episode(SESSION, EpisodeKind::Real, EpisodeOutcome::Saved);
+        for cwd in [main.as_path(), linked.as_path(), Path::new(CWD)] {
+            ep.cwd = cwd.to_string_lossy().into_owned();
+            ledger.record_episode(&ep)?;
+        }
+
+        let summary = ledger.project_summary(&main.to_string_lossy())?;
+        assert_eq!(totals(&summary, EpisodeKind::Real).episodes, 2);
         Ok(())
     }
 
