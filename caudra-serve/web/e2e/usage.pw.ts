@@ -160,8 +160,8 @@ test("the chart stacks each key's bar in its own colour, a bar filters by its ke
   await expect.poll(async () => new Set(await fills()).size).toBe(3)
   expect(await fills()).not.toContain(BLACK)
   const [, maxBar, workBar] = await bars.evaluateAll((paths) => paths.map((path) => path.getBoundingClientRect().toJSON() as DOMRect))
-  expect(Math.round(workBar!.x)).toBe(Math.round(maxBar!.x))
-  expect(Math.round(workBar!.bottom)).toBe(Math.round(maxBar!.top))
+  expect(Math.abs(workBar!.x - maxBar!.x)).toBeLessThan(1)
+  expect(Math.abs(workBar!.bottom - maxBar!.top)).toBeLessThan(1)
 
   await bars.nth(2).hover()
   const rows = page.getByTestId("usage-tooltip-row")

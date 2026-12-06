@@ -75,6 +75,14 @@ export interface MergedSeries {
   points: SeriesPoint[]
 }
 
+/** A project and worktree a machine spent in, which the pickers offer whatever the filters chose. */
+export interface FleetPlace {
+  node: NodeId
+  nodeLabel: string
+  project: string
+  worktree: string
+}
+
 export interface FleetSession extends SessionRow {
   node: NodeId
   nodeLabel: string
@@ -92,6 +100,7 @@ export interface FleetUsage {
   series: MergedSeries
   warming: Warming[]
   sessions: FleetSession[]
+  places: FleetPlace[]
   coverage: Coverage[]
   /** Why the server could not list its nodes, which may leave some out of `coverage`. */
   unlisted: string | null
@@ -269,6 +278,7 @@ export function mergeUsage(read: readonly NodeUsage[], coverage: Coverage[], par
     series: mergeSeries(read, split, params.step, params.from, params.to, since, params.tz, params.filters.project),
     warming: mergeWarming(read),
     sessions: mergeSessions(read),
+    places: read.flatMap(({ node, label, report }) => report.places.map((place) => ({ ...place, node, nodeLabel: label }))),
     coverage,
     unlisted,
   }

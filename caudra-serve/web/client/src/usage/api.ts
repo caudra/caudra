@@ -91,6 +91,8 @@ export const usageReportSchema = z.object({
     points: z.array(z.object({ start: z.number(), parts: z.record(z.string(), partSchema), other: partSchema.nullable() })),
   }),
   warming: z.array(warmingSchema),
+  /** Every project and worktree with usage in the range under the other filters. */
+  places: z.array(z.object({ project: z.string(), worktree: z.string() })),
 })
 
 const sessionRowSchema = z.object({

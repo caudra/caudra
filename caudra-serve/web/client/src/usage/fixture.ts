@@ -12,6 +12,7 @@ export function report(changes: Partial<UsageReport> = {}): UsageReport {
   return {
     version: USAGE_VERSION, tz: "UTC", from: null, to: 0, since: null, totals: TOTALS, previous: null,
     breakdowns: { provider: EMPTY, credential: EMPTY, model: EMPTY, project: EMPTY, worktree: { rows: [], other: null }, purpose: EMPTY },
+    places: [],
     series: { step: "day", split: "model", points: [] },
     warming: [],
     ...changes,

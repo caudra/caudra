@@ -189,10 +189,16 @@ interface ToolbarProps {
   nodeLabel: (node: NodeId) => string
 }
 
+/** Lists every place the report offers rather than its breakdown rows, which the chosen place and the breakdown's cap narrow. */
 function PathPicker({ dimension, search, data, aggregate, change }: Pick<ToolbarProps, "search" | "data" | "aggregate" | "change"> & { dimension: "project" | "worktree" }) {
-  const rows = (data?.breakdowns[dimension].rows ?? []).filter((row) => row.label && (dimension === "project" || row.project === search.project) &&
-    (!aggregate || !search.node || (row.node !== null && search.node.includes(row.node))))
-    .sort((left, right) => left.label.localeCompare(right.label) || (left.nodeLabel ?? "").localeCompare(right.nodeLabel ?? ""))
+  const options = new Map<string, { key: string; label: string; project: string; node: NodeId; nodeLabel: string }>()
+  for (const place of data?.places ?? []) {
+    const label = place[dimension]
+    if (!label || (dimension === "worktree" && place.project !== search.project) || (aggregate && search.node && !search.node.includes(place.node))) continue
+    const key = JSON.stringify([place.node, label])
+    options.set(key, { key, label, project: place.project, node: place.node, nodeLabel: place.nodeLabel })
+  }
+  const rows = [...options.values()].sort((left, right) => left.label.localeCompare(right.label) || left.nodeLabel.localeCompare(right.nodeLabel))
   const path = search[dimension]
   const value = path === undefined ? ALL : rows.find((row) => row.label === path)?.key ?? UNLISTED_PATH
   const pick = (next: string) => {

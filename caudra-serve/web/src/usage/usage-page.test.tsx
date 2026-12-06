@@ -46,6 +46,7 @@ const answer = (cost: number, model: string, subscription = 0): UsageReport => r
     project: { rows: [slice(REPO, cost)], other: null },
   },
   series: { step: "day", split: "model", points: [{ start: today(), parts: { [model]: part(cost, { subscription_cost: subscription }) }, other: null }] },
+  places: [{ project: REPO, worktree: REPO }],
 })
 
 const DETAIL: SessionDetail = {
@@ -323,15 +324,21 @@ test("without a project, worktree URL fields neither filter the report nor expos
   expect((await openOptions("usage-split")).map((option) => option.textContent)).not.toContain(WORKTREE)
 })
 
-test("the worktree picker drills into its project on the selected node; removing Project resets the drill-down", async () => {
+test("the worktree picker drills into its project on the selected node, still offering the other worktrees; removing Project resets the drill-down", async () => {
   const gpu = answer(3, GPT)
-  gpu.breakdowns.worktree.rows = [worktreeSlice(REPO, REPO, 2), worktreeSlice(REPO, LINKED, 1), worktreeSlice("/other", "/other/checkout", 1)]
+  gpu.breakdowns.worktree.rows = [worktreeSlice(REPO, LINKED, 1)]
+  gpu.places = [{ project: REPO, worktree: REPO }, { project: REPO, worktree: LINKED }, { project: "/other", worktree: "/other/checkout" }]
   const { router, asked, sessionsAsked } = await mountAt(`/usage?project=${REPO}&tab=worktree`, <UsagePage />, [NODE], { [GPU]: gpu, [SELF_NODE]: answer(2, OPUS) })
   expect(document.querySelector(`[data-testid="usage-breakdown-worktree"] [title="${LINKED}"]`)?.textContent).toBe("feature")
   const options = await openOptions("usage-worktree")
-  expect(options.map((option) => option.textContent)).toEqual([ALL_WORKTREES, onNode(MAIN_CHECKOUT, "gpu"), onNode("feature", "gpu")])
+  expect(options.map((option) => option.textContent)).toEqual([ALL_WORKTREES, onNode(MAIN_CHECKOUT, "gpu"), onNode(MAIN_CHECKOUT, "home"), onNode("feature", "gpu")])
   await chooseOption(options, onNode("feature", "gpu"))
   expect(router.state.location.search).toMatchObject({ worktree: LINKED, project: REPO, node: [GPU] })
+  const siblings = await openOptions("usage-worktree")
+  expect(siblings.map((option) => option.textContent)).toEqual([ALL_WORKTREES, onNode(MAIN_CHECKOUT, "gpu"), onNode("feature", "gpu")])
+  await chooseOption(siblings, onNode(MAIN_CHECKOUT, "gpu"))
+  expect(router.state.location.search).toMatchObject({ worktree: REPO, project: REPO, node: [GPU] })
+  await chooseOption(await openOptions("usage-worktree"), onNode("feature", "gpu"))
   for (const urls of [asked, sessionsAsked]) {
     const query = new URLSearchParams(urls.at(-1)!.split("?")[1])
     expect([query.get("project"), query.get("worktree")]).toEqual([REPO, LINKED])
