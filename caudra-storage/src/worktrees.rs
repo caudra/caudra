@@ -205,16 +205,13 @@ pub fn move_leased(state_dir: &StateDir, moves: &[LeasedMove]) -> Result<(), Ses
         let Some(location) = locations.remove(&id) else {
             continue;
         };
-        let cwd = location.cwd.clone();
-        let destination = planned.destination.to_string_lossy().into_owned();
         database.relocate_sessions(&SessionRelocation {
             sessions: vec![location],
             source_cwd: None,
-            destination: destination.clone(),
+            destination: planned.destination.to_string_lossy().into_owned(),
             include_project_usage: false,
             keep_plan: true,
         })?;
-        database.relocate_project_usage(&cwd, &destination)?;
     }
     Ok(())
 }
@@ -532,11 +529,9 @@ fn move_back(
         }
     }
     for (cwd, sessions) in by_cwd {
-        let mut moved_to = None;
-        let mut stranded = 0;
         for (session, chosen) in &sessions {
             if !admitted(session.id) {
-                stranded += 1;
+                report.stranded += 1;
                 continue;
             }
             let destination = chosen
@@ -547,16 +542,9 @@ fn move_back(
             match destination {
                 Some(destination) if relocate(database, state_dir, session, &destination) => {
                     report.moved += 1;
-                    moved_to = Some(destination);
                 }
-                _ => stranded += 1,
+                _ => report.stranded += 1,
             }
-        }
-        report.stranded += stranded;
-        if stranded == 0
-            && let Some(destination) = moved_to
-        {
-            database.relocate_project_usage(&cwd, &destination.to_string_lossy())?;
         }
     }
     Ok(report)
@@ -715,6 +703,8 @@ mod tests {
     const WORKTREES_DIR: &str = "worktrees";
     const NOT_MOVED: &str = "a session must stay where it is until its worktree is gone";
     const NOT_BACK: &str = "a session left in a removed worktree must move back";
+    const USAGE_STAYS: &str =
+        "a removed worktree's usage must keep its place, so it still counts as that worktree";
     const BARE_DIR: &str = "app.git";
     const STATE_DIR: &str = "state";
     const OTHER_STATE_DIR: &str = "other-state";
@@ -1065,7 +1055,7 @@ mod tests {
     /// other moves at first.
     #[cfg(unix)]
     #[test]
-    fn a_remembered_directorys_usage_moves_once_every_session_in_it_has() {
+    fn a_remembered_directorys_sessions_move_once_free_and_its_usage_stays() {
         let (_temp, state_dir, main, worktree) = linked_pair_with_state();
         let alias = main.with_file_name(ALIAS);
         symlink(&worktree, &alias).unwrap();
@@ -1085,11 +1075,14 @@ mod tests {
         reconcile_removed(&state_dir).unwrap();
 
         assert_eq!(cwd_of(&state_dir, moving), main, "{NOT_BACK}");
-        assert_eq!(usage_cwds(&ledger), [alias.to_string_lossy()]);
         drop(lease);
         reconcile_removed(&state_dir).unwrap();
         assert_eq!(cwd_of(&state_dir, open), main, "{NOT_BACK}");
-        assert_eq!(usage_cwds(&ledger), [main.to_string_lossy()]);
+        assert_eq!(
+            usage_cwds(&ledger),
+            [alias.to_string_lossy()],
+            "{USAGE_STAYS}"
+        );
     }
 
     /// A removal remembers a session leaving the worktree after a pass read
@@ -1133,6 +1126,17 @@ mod tests {
         ledger
     }
 
+    fn usage_places(ledger: &UsageLedger) -> Vec<(String, String)> {
+        let mut places: Vec<(String, String)> = ledger
+            .buckets(None)
+            .unwrap()
+            .into_iter()
+            .map(|bucket| (bucket.project, bucket.worktree))
+            .collect();
+        places.dedup();
+        places
+    }
+
     fn usage_cwds(ledger: &UsageLedger) -> Vec<String> {
         let mut cwds: Vec<String> = ledger
             .buckets(None)
@@ -1161,13 +1165,25 @@ mod tests {
         .unwrap();
 
         assert_eq!(cwd_of(&state_dir, id), main);
-        assert_eq!(usage_cwds(&ledger), [main.to_string_lossy()]);
+        assert_eq!(
+            usage_cwds(&ledger),
+            [worktree.to_string_lossy()],
+            "{USAGE_STAYS}"
+        );
+        assert_eq!(
+            usage_places(&ledger),
+            [(
+                main.to_string_lossy().into_owned(),
+                worktree.to_string_lossy().into_owned()
+            )],
+            "{USAGE_STAYS}"
+        );
     }
 
     /// The second session's lease belongs to another state directory, so it
     /// will not move.
     #[test]
-    fn a_session_moved_before_one_that_will_not_takes_its_usage_along() {
+    fn a_session_moves_before_one_that_will_not() {
         let (_temp, base) = canonical_tempdir();
         let (main, worktree) = linked_pair(&base);
         let nested = worktree.join(NESTED);
@@ -1195,7 +1211,11 @@ mod tests {
 
         assert!(result.is_err(), "{result:?}");
         assert_eq!(cwd_of(&state_dir, moving), main);
-        assert_eq!(usage_cwds(&ledger), [main.to_string_lossy()]);
+        assert_eq!(
+            usage_cwds(&ledger),
+            [worktree.to_string_lossy()],
+            "{USAGE_STAYS}"
+        );
         assert_eq!(cwd_of(&state_dir, stuck), nested, "{NOT_MOVED}");
     }
 

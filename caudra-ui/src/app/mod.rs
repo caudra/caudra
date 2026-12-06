@@ -4743,6 +4743,7 @@ impl App {
     fn toggle_usage_modal(&mut self) -> Vec<Action> {
         self.usage_modal.toggle();
         if self.usage_modal.is_open() {
+            self.project_usage = None;
             self.warming_summary = None;
             self.load_lifetime_usage();
             self.reload_usage_credentials();
@@ -7793,7 +7794,6 @@ impl App {
     /// for. A failure leaves `None`, which the modal renders as unavailable
     /// rather than as zero spend.
     fn load_lifetime_usage(&mut self) {
-        self.load_warming_summary();
         match self.usage_modal.scope() {
             UsageScope::Project => self.load_project_usage(),
             UsageScope::Lifetime if self.lifetime_usage.is_none() => {
@@ -7804,10 +7804,12 @@ impl App {
             }
             UsageScope::Session | UsageScope::Lifetime => {}
         }
+        self.load_warming_summary();
     }
 
     /// The repository holding the session's directory, so a session in a
-    /// worktree reads the spend of every checkout of it.
+    /// worktree reads the spend of every checkout of it. A session that moved
+    /// to another repository drops the old one's warming with its spend.
     fn load_project_usage(&mut self) {
         let root = &usage_place::place(&self.state.session.cwd).project;
         if self
@@ -7817,6 +7819,7 @@ impl App {
         {
             return;
         }
+        self.warming_summary = None;
         self.project_usage = match UsageLedger::open(&self.storage)
             .and_then(|ledger| ledger.project_lifetime(root))
         {

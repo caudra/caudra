@@ -21,7 +21,7 @@ use std::array;
 use std::cell::Cell;
 #[cfg(test)]
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{OsStr, c_int};
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -166,8 +166,7 @@ CREATE TABLE workflow_run_events (
 #[cfg(test)]
 macro_rules! usage_place_downgrade {
     () => {
-        "DROP INDEX usage_ledger_project;\n\
-         ALTER TABLE usage_ledger DROP COLUMN project;\n\
+        "ALTER TABLE usage_ledger DROP COLUMN project;\n\
          ALTER TABLE usage_ledger DROP COLUMN worktree;\n\
          ALTER TABLE tool_ledger DROP COLUMN project;\n\
          ALTER TABLE tool_ledger DROP COLUMN worktree;\n\
@@ -487,7 +486,7 @@ use crate::usage_ledger::{
     LedgerPurpose, SessionAmounts, SessionIdentity, SessionRow, SessionSlice, SessionUsage,
     UsageFilters, UsageQuery,
 };
-use crate::usage_place;
+use crate::usage_place::{self, Place};
 use crate::workspace_binding::StoredWorkspaceBinding;
 use crate::{
     StateClass, StateDir, StorageError, existing_state_lock, lock_session_artifacts,
@@ -948,7 +947,6 @@ ALTER TABLE tool_ledger ADD COLUMN project TEXT NOT NULL DEFAULT '';
 ALTER TABLE tool_ledger ADD COLUMN worktree TEXT NOT NULL DEFAULT '';
 ALTER TABLE cache_warm_episodes ADD COLUMN project TEXT NOT NULL DEFAULT '';
 ALTER TABLE cache_warm_episodes ADD COLUMN worktree TEXT NOT NULL DEFAULT '';
-CREATE INDEX usage_ledger_project ON usage_ledger(project, bucket_start);
 "#;
 
 /// A per-session usage table, keyed by the column that names its rows, with
@@ -3531,6 +3529,25 @@ impl SessionDatabase {
             .collect()
     }
 
+    pub(crate) fn usage_places_in(&self, query: &UsageQuery) -> Result<Vec<Place>, SessionError> {
+        let mut statement = self.connection.prepare(&format!(
+            "SELECT DISTINCT project, worktree FROM usage_ledger \
+             WHERE bucket_start >= :from AND bucket_start < :to AND {USAGE_FILTERS} \
+             ORDER BY project, worktree"
+        ))?;
+        statement
+            .query_and_then(
+                usage_params!(query.filters, ":from": query.from.unwrap_or(i64::MIN), ":to": query.to),
+                |row| {
+                    Ok(Place {
+                        project: row.get(0)?,
+                        worktree: row.get(1)?,
+                    })
+                },
+            )?
+            .collect()
+    }
+
     pub(crate) fn usage_since(&self, filters: &UsageFilters) -> Result<Option<i64>, SessionError> {
         Ok(self.connection.query_row(
             &format!("SELECT min(bucket_start) FROM usage_ledger WHERE {USAGE_FILTERS}"),
@@ -3580,8 +3597,9 @@ impl SessionDatabase {
         limit: u32,
     ) -> Result<Vec<SessionRow>, SessionError> {
         let from = from.unwrap_or(i64::MIN);
+        let places = SessionPlaces::read(&self.connection)?;
         let cwds = if project.is_some() || worktree.is_some() {
-            Some(self.placed_cwds(from, to, project, worktree)?)
+            Some(self.placed_cwds(&places, from, to, project, worktree)?)
         } else {
             None
         };
@@ -3598,7 +3616,7 @@ impl SessionDatabase {
         statement
             .query_and_then(params![from, to, cwds, limit], |row| {
                 Ok(SessionRow {
-                    session: usage_identity(row)?,
+                    session: usage_identity(row, &places)?,
                     totals: SessionAmounts {
                         input: from_i64(row.get(5)?, MODEL_USAGE.fields[0])?,
                         output: from_i64(row.get(6)?, MODEL_USAGE.fields[1])?,
@@ -3612,38 +3630,31 @@ impl SessionDatabase {
             .collect()
     }
 
-    /// The directories of sessions updated in `[from, to)` placed in `project`
-    /// and `worktree`, as a JSON array: each one the ledger placed there, and
-    /// each one that resolves there now.
+    /// The directories of sessions updated in `[from, to)` that `places` puts
+    /// in `project` and `worktree`, as a JSON array.
     fn placed_cwds(
         &self,
+        places: &SessionPlaces,
         from: i64,
         to: i64,
         project: Option<&str>,
         worktree: Option<&str>,
     ) -> Result<String, SessionError> {
-        let mut cwds = self
-            .connection
-            .prepare(
-                "SELECT DISTINCT cwd FROM usage_ledger \
-                 WHERE (?1 IS NULL OR project = ?1) AND (?2 IS NULL OR worktree = ?2)",
-            )?
-            .query_map(params![project, worktree], |row| row.get::<_, String>(0))?
-            .collect::<Result<BTreeSet<_>, _>>()?;
+        let mut cwds = Vec::new();
         let mut statement = self.connection.prepare(
             "SELECT DISTINCT cwd FROM sessions WHERE updated_at >= ?1 AND updated_at < ?2",
         )?;
         let mut rows = statement.query(params![from, to])?;
         while let Some(row) = rows.next()? {
             let cwd: String = row.get(0)?;
-            let place = usage_place::place(&cwd);
+            let place = places.of(&cwd);
             if project.is_none_or(|project| project == place.project)
                 && worktree.is_none_or(|worktree| worktree == place.worktree)
             {
-                cwds.insert(cwd);
+                cwds.push(cwd);
             }
         }
-        Ok(Value::from(Vec::from_iter(cwds)).to_string())
+        Ok(Value::from(cwds).to_string())
     }
 
     /// Purpose rows are an alternate breakdown of the same spend, not additional usage.
@@ -3656,8 +3667,11 @@ impl SessionDatabase {
         let snapshot = self.connection.unchecked_transaction()?;
         let mut stmt = snapshot
             .prepare("SELECT id, title, cwd, model, updated_at FROM sessions WHERE id = ?1")?;
+        let places = SessionPlaces::read(&snapshot)?;
         let Some(session) = stmt
-            .query_and_then([id.as_bytes().as_slice()], usage_identity)?
+            .query_and_then([id.as_bytes().as_slice()], |row| {
+                usage_identity(row, &places)
+            })?
             .next()
             .transpose()?
         else {
@@ -5839,6 +5853,10 @@ fn relocate_project_usage_on(
             },
         )?;
     }
+    transaction.execute(
+        "UPDATE cache_warm_episodes SET cwd = ?2, project = ?3, worktree = ?4 WHERE cwd = ?1",
+        params![source, destination, place.project, place.worktree],
+    )?;
     let tool_buckets_moved = moving.len();
     Ok(ProjectUsageRelocation {
         buckets_moved,
@@ -8727,14 +8745,46 @@ fn ranked_session_slices(usage: HashMap<String, StoredTokenUsage>) -> Vec<Sessio
         .collect()
 }
 
-fn usage_identity(row: &Row<'_>) -> Result<SessionIdentity, SessionError> {
+/// Where each session's spend counts: where the ledger last placed its
+/// directory, so a session agrees with the rows that hold its spend, else
+/// where the directory resolves now.
+struct SessionPlaces(HashMap<String, Place>);
+
+impl SessionPlaces {
+    fn read(connection: &Connection) -> Result<Self, SessionError> {
+        let mut statement = connection.prepare(
+            "SELECT cwd, project, worktree, max(bucket_start) FROM usage_ledger GROUP BY cwd",
+        )?;
+        let places = statement
+            .query_map([], |row| {
+                Ok((
+                    row.get(0)?,
+                    Place {
+                        project: row.get(1)?,
+                        worktree: row.get(2)?,
+                    },
+                ))
+            })?
+            .collect::<Result<_, _>>()?;
+        Ok(Self(places))
+    }
+
+    fn of(&self, cwd: &str) -> Place {
+        self.0
+            .get(cwd)
+            .cloned()
+            .unwrap_or_else(|| usage_place::resolve(cwd))
+    }
+}
+
+fn usage_identity(row: &Row<'_>, places: &SessionPlaces) -> Result<SessionIdentity, SessionError> {
     let cwd: String = row.get(2)?;
-    let place = usage_place::place(&cwd);
+    let place = places.of(&cwd);
     Ok(SessionIdentity {
         id: id_from_row(row, 0)?,
         title: row.get(1)?,
-        project: place.project.clone(),
-        worktree: place.worktree.clone(),
+        project: place.project,
+        worktree: place.worktree,
         cwd,
         model: row.get(3)?,
         updated_at: row.get(4)?,

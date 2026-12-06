@@ -470,7 +470,7 @@ mod tests {
     };
     use crate::StateDir;
     use crate::checkout::fixture::{canonical_tempdir, linked_pair};
-    use crate::sessions::SessionError;
+    use crate::sessions::{SessionDatabase, SessionError};
 
     const SESSION: &str = "session-a";
     const OTHER_SESSION: &str = "session-b";
@@ -479,6 +479,8 @@ mod tests {
     const RUNNING: &str = "running";
     const AGENT: &str = "main";
     const CWD: &str = "/project";
+    const MOVED_CWD: &str = "/moved-project";
+    const WARMING_MOVES: &str = "moving a directory's usage must take its warming along";
     const WARM_COST: f64 = 0.03;
     const SAVED_COST: f64 = 0.72;
     const WITHIN_RUN_PAIRS: u64 = 40;
@@ -538,6 +540,24 @@ mod tests {
 
         let summary = ledger.project_summary(&main.to_string_lossy())?;
         assert_eq!(totals(&summary, EpisodeKind::Real).episodes, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn moving_a_directorys_usage_takes_its_warming_along() -> Result<(), SessionError> {
+        let (temp, ledger) = ledger();
+        ledger.record_episode(&episode(SESSION, EpisodeKind::Real, EpisodeOutcome::Saved))?;
+
+        SessionDatabase::open(&StateDir::from_path(temp.path().to_path_buf()))?
+            .relocate_project_usage(CWD, MOVED_CWD)?;
+
+        let moved = ledger.project_summary(MOVED_CWD)?;
+        assert_eq!(
+            totals(&moved, EpisodeKind::Real).episodes,
+            1,
+            "{WARMING_MOVES}"
+        );
+        assert!(ledger.project_summary(CWD)?.is_empty(), "{WARMING_MOVES}");
         Ok(())
     }
 

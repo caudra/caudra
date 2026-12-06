@@ -4,15 +4,19 @@
 //! so usage is not split by where in a repository a session started.
 //!
 //! Writers resolve a place per row, so a resolved directory is remembered for
-//! the life of the process. A directory that does not exist is never
-//! remembered: it may be created, as a worktree, the moment after.
+//! [`REMEMBER_FOR`], after which a path git reassigned (a worktree removed and
+//! added again for another repository) resolves anew. A directory that does
+//! not exist is never remembered: it may be created, as a worktree, the moment
+//! after.
 
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use rusqlite::{Connection, params};
+use serde::Serialize;
 
 use crate::checkout::{self, RepositoryKey};
 use crate::sessions::SessionError;
@@ -22,6 +26,7 @@ use crate::worktrees::RECORDED_WORKTREES_KEY;
 /// Distinct directories a process resolves before it starts over. A session
 /// runs in one, so this only bounds a long-lived server's memory.
 const MAX_REMEMBERED: usize = 256;
+const REMEMBER_FOR: Duration = Duration::from_secs(60);
 const LEDGER_CWDS: &str = "SELECT cwd FROM usage_ledger UNION SELECT cwd FROM tool_ledger \
      UNION SELECT cwd FROM cache_warm_episodes";
 const ORIGIN_ROOTS: &str = "SELECT repository, root FROM worktree_origins";
@@ -40,11 +45,12 @@ const FILL_PLACES: [&str; 3] = [
 ];
 const DROP_PLACES: &str = "DROP TABLE temp.usage_places";
 
-static REMEMBERED: LazyLock<Mutex<HashMap<String, Arc<Place>>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+type Remembered = HashMap<String, (Instant, Arc<Place>)>;
+
+static REMEMBERED: LazyLock<Mutex<Remembered>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// Outside any checkout, both are the directory itself.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Place {
     /// The main checkout's root, or the repository directory when it is bare.
     pub project: String,
@@ -70,37 +76,50 @@ impl Place {
 }
 
 /// The place of `cwd`, read from git's files on first sight and remembered
-/// after, so a writer pays for no I/O past its first row.
+/// for a while after, so a writer pays for no I/O on most rows.
 pub fn place(cwd: &str) -> Arc<Place> {
-    if let Some(known) = remembered().get(cwd) {
+    place_at(cwd, Instant::now())
+}
+
+fn place_at(cwd: &str, now: Instant) -> Arc<Place> {
+    if let Some((at, known)) = remembered().get(cwd)
+        && now.saturating_duration_since(*at) < REMEMBER_FOR
+    {
         return Arc::clone(known);
     }
-    let path = Path::new(cwd);
-    if !path.is_dir() {
+    if !Path::new(cwd).is_dir() {
         return Arc::new(Place::unresolved(cwd));
     }
-    let found = Arc::new(checkout::discover(path).map_or_else(
-        || Place::unresolved(cwd),
-        |checkout| Place::of(&checkout.main_root, &checkout.root),
-    ));
+    let found = Arc::new(resolve(cwd));
     let mut places = remembered();
     if places.len() >= MAX_REMEMBERED {
         places.clear();
     }
-    places.insert(cwd.to_owned(), Arc::clone(&found));
+    places.insert(cwd.to_owned(), (now, Arc::clone(&found)));
     found
 }
 
-fn remembered() -> MutexGuard<'static, HashMap<String, Arc<Place>>> {
+/// [`place`] without remembering, for a read that places many directories
+/// once and would otherwise push out the ones writers keep using.
+pub fn resolve(cwd: &str) -> Place {
+    checkout::discover(Path::new(cwd)).map_or_else(
+        || Place::unresolved(cwd),
+        |checkout| Place::of(&checkout.main_root, &checkout.root),
+    )
+}
+
+fn remembered() -> MutexGuard<'static, Remembered> {
     REMEMBERED.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Places every directory the ledgers recorded before they kept places. A
 /// directory still inside a checkout is placed from git's files. Any other
-/// goes under the deepest known root it sits in: a worktree a session added,
-/// one Caudra recorded, one the admin entries of those repositories still
-/// list (git keeps a removed worktree's until it is pruned), or a
-/// repository's main checkout. Anything else is its own project.
+/// goes under the deepest known root it sits in, after resolving the symbolic
+/// links of the part that still exists: a worktree a session added, one Caudra
+/// recorded, one the admin entries of those repositories still list (git keeps
+/// a removed worktree's until it is pruned), or a repository's main checkout.
+/// Anything else, and a directory whose deepest root two repositories claim,
+/// is its own project.
 pub(crate) fn backfill(connection: &Connection) -> Result<(), SessionError> {
     let cwds = connection
         .prepare(LEDGER_CWDS)?
@@ -129,19 +148,17 @@ pub(crate) fn backfill(connection: &Connection) -> Result<(), SessionError> {
         );
         roots.push((project.clone(), project));
     }
-    roots.sort_by_key(|(root, _)| Reverse(root.components().count()));
+    let roots = claimed(roots);
     connection.execute(PLACES_TABLE, [])?;
     {
         let mut insert = connection.prepare(INSERT_PLACE)?;
         for cwd in &cwds {
             let place = places.remove(cwd).unwrap_or_else(|| {
-                roots
-                    .iter()
-                    .find(|(root, _)| Path::new(cwd).starts_with(root))
-                    .map_or_else(
-                        || Place::unresolved(cwd),
-                        |(root, project)| Place::of(project, root),
-                    )
+                let path = existing_resolved(Path::new(cwd));
+                match roots.iter().find(|(root, _)| path.starts_with(root)) {
+                    Some((root, Some(project))) => Place::of(project, root),
+                    _ => Place::unresolved(cwd),
+                }
             });
             insert.execute(params![cwd, place.project, place.worktree])?;
         }
@@ -151,6 +168,36 @@ pub(crate) fn backfill(connection: &Connection) -> Result<(), SessionError> {
     }
     connection.execute(DROP_PLACES, [])?;
     Ok(())
+}
+
+/// Each root with the project that claims it, deepest first. A root that two
+/// projects claim has none: no source proves which one it belonged to.
+fn claimed(roots: Vec<(PathBuf, PathBuf)>) -> Vec<(PathBuf, Option<PathBuf>)> {
+    let mut claims: HashMap<PathBuf, Option<PathBuf>> = HashMap::new();
+    for (root, project) in roots {
+        claims
+            .entry(root)
+            .and_modify(|claim| {
+                if claim.as_ref() != Some(&project) {
+                    *claim = None;
+                }
+            })
+            .or_insert(Some(project));
+    }
+    let mut claims = Vec::from_iter(claims);
+    claims.sort_by_key(|(root, _)| Reverse(root.components().count()));
+    claims
+}
+
+/// `path` with its deepest existing ancestor canonicalized, so a removed
+/// directory reached through a symbolic link is matched where it really was.
+fn existing_resolved(path: &Path) -> PathBuf {
+    path.ancestors()
+        .find_map(|ancestor| {
+            let canonical = ancestor.canonicalize().ok()?;
+            Some(canonical.join(path.strip_prefix(ancestor).ok()?))
+        })
+        .unwrap_or_else(|| path.to_path_buf())
 }
 
 /// `(repository, root)` of every linked worktree a session added or Caudra
@@ -181,15 +228,16 @@ pub(crate) fn is_remembered(cwd: &str) -> bool {
 mod tests {
     use std::fs;
     use std::path::{Path, PathBuf};
+    use std::time::Instant;
 
     use rusqlite::params;
     use serde_json::{Value, json};
     use test_case::test_case;
 
-    use super::{Place, backfill, is_remembered, place};
+    use super::{Place, REMEMBER_FOR, backfill, is_remembered, place, place_at};
     use crate::StateDir;
     use crate::checkout::fixture::{
-        BRANCH, Links, canonical_tempdir, linked_pair, linked_worktree,
+        BRANCH, Links, canonical_tempdir, linked_pair, linked_worktree, main_checkout,
     };
     use crate::projects::GIT_MARKER;
     use crate::sessions::{Session, SessionDatabase};
@@ -206,6 +254,9 @@ mod tests {
     const PRUNABLE_ADMIN: &str = "pruned";
     const UNRESOLVED_CWD: &str = "/nowhere/caudra-usage-place";
     const STATE_DIR: &str = "state";
+    const OTHER_REPO: &str = "other-repo";
+    const LINK_DIR: &str = "link";
+    const LATER_REPO: &str = "later";
     const MISSING_NOT_REMEMBERED: &str =
         "a directory that does not exist yet must be resolved again once it does";
 
@@ -243,6 +294,22 @@ mod tests {
     }
 
     #[test]
+    fn a_remembered_place_is_resolved_again_once_it_expires() {
+        let (_temp, base) = canonical_tempdir();
+        let root = base.join(LATER_REPO);
+        let cwd = root.join(NESTED);
+        fs::create_dir_all(&cwd).unwrap();
+        let cwd = text(&cwd);
+        let now = Instant::now();
+        assert_eq!(*place_at(&cwd, now), Place::unresolved(&cwd));
+
+        main_checkout(&root);
+
+        assert_eq!(*place_at(&cwd, now), Place::unresolved(&cwd));
+        assert_eq!(*place_at(&cwd, now + REMEMBER_FOR), Place::of(&root, &root));
+    }
+
+    #[test]
     fn a_missing_directory_is_its_own_place_and_not_remembered() {
         let (_temp, base) = canonical_tempdir();
         let cwd = text(&base.join(MISSING_DIR));
@@ -259,6 +326,8 @@ mod tests {
         RecordedByCaudra,
         AdminEntry,
         GoneMainCheckout,
+        ThroughLink,
+        ContestedRoot,
         Nothing,
     }
 
@@ -267,6 +336,8 @@ mod tests {
     #[test_case(Known::RecordedByCaudra ; "recorded_worktree")]
     #[test_case(Known::AdminEntry ; "prunable_admin_entry")]
     #[test_case(Known::GoneMainCheckout ; "gone_main_checkout")]
+    #[test_case(Known::ThroughLink ; "removed_directory_behind_a_symlink")]
+    #[test_case(Known::ContestedRoot ; "root_two_repositories_claim")]
     #[test_case(Known::Nothing ; "unresolved")]
     fn backfill_places_a_directory_from_what_still_knows_it(known: Known) {
         let (_temp, base) = canonical_tempdir();
@@ -289,6 +360,19 @@ mod tests {
             Known::RecordedByCaudra => (recorded.clone(), gone_repo.clone(), recorded.clone()),
             Known::AdminEntry => (pruned.join(NESTED), main.clone(), pruned.clone()),
             Known::GoneMainCheckout => (gone_repo.join(NESTED), gone_repo.clone(), gone_repo),
+            Known::ThroughLink => {
+                let link = base.join(LINK_DIR);
+                link_directory(&base, &link);
+                (
+                    link.join(PRUNABLE_ADMIN).join(NESTED),
+                    main.clone(),
+                    pruned.clone(),
+                )
+            }
+            Known::ContestedRoot => {
+                let cwd = added.join(NESTED);
+                (cwd.clone(), cwd.clone(), cwd)
+            }
             Known::Nothing => {
                 let cwd = PathBuf::from(UNRESOLVED_CWD);
                 (cwd.clone(), cwd.clone(), cwd)
@@ -310,6 +394,19 @@ mod tests {
                 params![gone_common, text(&added), session.id.as_bytes().as_slice()],
             )
             .unwrap();
+        if matches!(known, Known::ContestedRoot) {
+            connection
+                .execute(
+                    "INSERT INTO worktree_origins (repository, root, session_id, created_at) \
+                     VALUES (?1, ?2, ?3, 0)",
+                    params![
+                        text(&base.join(OTHER_REPO).join(GIT_MARKER)),
+                        text(&added),
+                        session.id.as_bytes().as_slice()
+                    ],
+                )
+                .unwrap();
+        }
         connection
             .execute(
                 "INSERT INTO state (scope, key, value, updated_at) VALUES (?1, ?2, ?3, 0)",
@@ -343,6 +440,13 @@ mod tests {
             .collect::<Result<_, _>>()
             .unwrap();
         assert_eq!(placed, [(text(&project), text(&worktree))]);
+    }
+
+    fn link_directory(target: &Path, link: &Path) {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, link).unwrap();
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_dir(target, link).unwrap();
     }
 
     fn text(path: &Path) -> String {
