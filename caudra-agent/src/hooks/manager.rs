@@ -832,7 +832,7 @@ impl Manager {
             }
             HookRequest::Pause { by } => {
                 let reason = pause_reason(&by);
-                self.pause(by, reason, None).await;
+                self.pause(by, reason).await;
                 Ok(self.controls())
             }
             HookRequest::Resume => {
@@ -872,7 +872,7 @@ impl Manager {
             SessionSignal::HumanInput => self.human_input().await,
             SessionSignal::Pause { by } => {
                 let reason = pause_reason(&by);
-                self.pause(by, reason, None).await;
+                self.pause(by, reason).await;
             }
             SessionSignal::RunEnded(outcome) => {
                 let now = self.shared.clock.now_ms();
@@ -1401,9 +1401,9 @@ impl Manager {
         Ok(HookResponse::Ack)
     }
 
-    /// Sets the latch unless it holds already, cancels every running firing but `keep`, the
-    /// one that called `pause_hooks()`, and records the waiting events as `paused`.
-    async fn pause(&mut self, source: PauseSource, reason: String, keep: Option<&str>) {
+    /// Sets the latch unless it holds already, cancels every running firing, and records the
+    /// waiting events as `paused`.
+    async fn pause(&mut self, source: PauseSource, reason: String) {
         let now = self.shared.clock.now_ms();
         let reason = {
             let mut outbox = self.shared.outbox.lock().await;
@@ -1425,10 +1425,8 @@ impl Manager {
             reason
         };
         self.watch();
-        for (fire_id, running) in &self.running {
-            if keep != Some(fire_id.as_str()) {
-                running.stop.set(Interruption::Paused);
-            }
+        for running in self.running.values() {
+            running.stop.set(Interruption::Paused);
         }
         let waiting: Vec<Queued> = self
             .armed
@@ -1996,8 +1994,7 @@ impl Manager {
     }
 
     /// Journals a request as it starts, performs it, and journals how it ended; deliveries stay
-    /// `queued` until they are claimed, deduplicated, dropped or expire, and an admitted reply
-    /// leaves to be sent off the actor.
+    /// `queued` until they are claimed, deduplicated, dropped or expire.
     async fn act(
         &mut self,
         fire_id: &str,

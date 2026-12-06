@@ -835,20 +835,32 @@ mod tests {
     use std::path::PathBuf;
     #[cfg(unix)]
     use std::process::Command;
+    use std::sync::Arc;
 
     use caudra_config::{
         DEFAULT_HOOK_MAX_PER_HOUR, DEFAULT_HOOK_TURNS_PER_HOUR, Effect, FeatureFlags,
         PermissionRule, PermissionsConfig, ToolKey,
     };
     use caudra_hooks::HOOKS_SKILL;
+    use caudra_hooks::host::DeliveryMode;
+    use caudra_hooks::meta::MAX_SOURCE_BYTES;
+    use caudra_hooks::snapshot::ArmOrigin;
     use caudra_storage::sessions::SessionDatabase;
     use futures_lite::future;
+    use serde_json::{Map, Value, json};
     use test_case::test_case;
 
-    use super::*;
+    use super::{
+        ACTION_SHAPE, ARG_BOOL, ARG_FLOAT, ARG_INT, ARG_LIST, ARG_SHAPE, ARG_STRING, ARGS_FIELD,
+        ARM, Action, DELIVERY_KEY, DISARM, EXPERIMENT_OFF, FILE_EXTENSION, FILE_KEY, FILE_OUTSIDE,
+        FILE_READ_REFUSED, FILE_READ_TOOL, FILE_TOO_LARGE, HISTORY, ID, KIND, LIMITS_FIELD, LIST,
+        NAME_FIELD, NOT_A_REGULAR_FILE, PROMPT_KEY, SOURCE_KEY, TRIGGERS_FIELD, TYPE_FIELD,
+        declared, module, parse_action,
+    };
     use crate::code::gateway::{BLOCKED_IN_PLAN, Gateway};
-    use crate::code::runner::{ScriptHost, ScriptReply};
-    use crate::hooks::authorization::ArmAuthorization;
+    use crate::code::names::HOOK_MODULE;
+    use crate::code::runner::{ScriptCall, ScriptErrorKind, ScriptHost, ScriptReply};
+    use crate::hooks::authorization::{ArmAuthorization, arm_tool};
     use crate::hooks::manager::{RATE_ABOVE_CONFIG, TURN_LIMIT_ABOVE_CONFIG};
     use crate::hooks::testing::HookFixture;
     use crate::permissions::{

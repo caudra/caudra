@@ -23,7 +23,7 @@ mod tests {
     use caudra_apps::APP_SKILL;
     use test_case::test_case;
 
-    use super::*;
+    use super::{DECLARATIONS, DECLARATIONS_PAGE, FALLBACK_NAME, HOOKS_SKILL, hooks_skill};
     use crate::tools::native::skill::{PAGE_PREFIX, SkillServe};
 
     const HEADING: &str = "# Writing Caudra hooks";

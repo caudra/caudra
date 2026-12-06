@@ -1,6 +1,6 @@
 /**
- * A value from outside the script: peer text, model output, goal reasons, HTTP bodies,
- * or session titles. Its string form is an opaque token, so `+`, template literals, `join`
+ * A value from outside the script: peer text, model output, goal reasons or session
+ * titles. Its string form is an opaque token, so `+`, template literals, `join`
  * and `String()` keep it untrusted, and `message()` and `set_goal()` refuse text built from it.
  * Test it with its methods, never with `===`: compare with `equals()`.
  */
@@ -317,5 +317,5 @@ declare function now(): {
 /** Ends the firing at once; `state` commits. No `catch` or `finally` runs. */
 declare function skip(reason: Text): never;
 
-/** Marks the hook done (a one-shot disarms) and ends the firing; `state` commits. */
+/** Disarms the hook and ends the firing; `state` commits, and its queued messages still go. */
 declare function done(reason: Text): never;

@@ -472,7 +472,8 @@ impl HookHandle {
         })
     }
 
-    /// Takes the next `guide` item for a running turn's next model request, never a `next` one.
+    /// Takes the next `guide` item for a running turn's next model request, never a `settled`
+    /// one.
     /// The gate cannot see a queued human prompt here, so the caller holds the claim back while
     /// one waits.
     pub async fn claim_guidance(&self) -> Result<Option<OutboxClaim>, HookError> {
@@ -490,8 +491,9 @@ impl HookHandle {
     /// Takes the next delivery `gate` allows, after the latch, the turn rate, the unattended cap
     /// and the backoff. It stays queued until the session saves the message it becomes, which
     /// takes it out in the same transaction, so a crash before that delivers it again and one
-    /// after never does. Expired items leave on the way. The runtime takes it after every signal sent before
-    /// it; one that is stopping or stopped answers `Unavailable` and keeps its items.
+    /// after never does. Expired items, and those of a hook whose own expiry passed, leave on
+    /// the way. The runtime takes it after every signal sent before it; one that is stopping or
+    /// stopped answers `Unavailable` and keeps its items.
     pub async fn claim(&self, gate: DeliveryGate) -> Result<Option<OutboxClaim>, HookError> {
         self.ask(|reply| Command::Claim { gate, reply }).await
     }
