@@ -32,7 +32,7 @@ While apps are on, Caudra installs the builtin `caudra-app-dev` skill. It teache
 
 You describe what you want, and the agent does the rest in a `code` snippet:
 
-1. It writes a draft: a directory with `app.ts` and, optionally, test cases in `tests/*.json`. To change a published app, `apps.checkout(name)` copies the active version into a scratch directory and returns the directory and the revision it copied.
+1. It writes a draft: a directory with `app.ts` and, optionally, test cases in `tests/*.json` and a [web UI](#app-uis) under `ui/`. To change a published app, `apps.checkout(name)` copies the active version into a scratch directory and returns the directory and the revision it copied.
 2. `apps.validate(dir)` type-checks the draft and reports each problem with its file, line, and column.
 3. `apps.test(dir)` runs the test cases offline, with a fixed clock and scripted answers for HTTP requests and connection calls.
 4. `apps.try(dir, tool, input)` runs one read-only tool of the draft for real and records nothing. It reads the installed app's state only when the draft has the installed app's name and could be published under it. Otherwise it starts from an empty state. It never gets secret values or reaches a connection, so a request that needs either fails.
@@ -60,8 +60,29 @@ The management namespace `apps` has these calls:
 | `apps.bind(name, role, connection)` | Moves a role to another connection of its service |
 | `apps.logs(name, { limit?, before? })` | The app's runs, newest first |
 | `apps.call(name, tool, input?)` | Calls a tool by name |
+| `apps.open(name)` | Opens the app's UI in the web pages connected to the session |
 
 An app cannot take a name that a builtin module or a connected [MCP server](/docs/mcp/) already uses. Publishing refuses such a name. If an MCP server with that name connects later, the server keeps the name, `apps.list()` marks the app as shadowed, and `apps.call` still reaches it.
+
+## App UIs
+
+An app may have a web UI that `caudra serve` shows in a tab of the [web UI](/docs/serve/). The agent writes it as a React component in `ui/index.tsx`, with other `.ts` and `.tsx` modules beside it under `ui/`. The UI imports only `react`, `react/jsx-runtime`, `@caudra/app-ui` (the components Caudra provides, drawn in the page's theme), and its own modules as `./name.js` or `../name.js`. Publishing compiles each file and refuses a UI that imports anything else.
+
+Open a UI from the **Apps** list in the sidebar, which lists the apps that have one. The agent can open it too. `apps.open(name)` opens a tab in every web page connected to the session, and brings it to the front only in a page that is showing that session. A second `apps.open` of the same app within 5 seconds opens nothing. A session of a [linked node](/docs/serve/#linked-processes-experimental) cannot open tabs. `apps.open` returns the address of the app's own page, `/app/<name>`, while `caudra serve` runs. The tab's buttons reload the UI, show it full screen, and open that page in a new browser tab. When the app is published again, an open tab loads the new revision.
+
+The UI runs in a sandboxed frame with an origin of its own. It cannot fetch from the network or read the page's storage, your credentials, or your session, and it reaches the app only by calling the app's tools. It can still navigate its own frame to another address. The tab then stops answering it and offers to reload the UI. Each frame address works once, so a copied address shows nothing.
+
+A tool that is not `read_only` asks you before it runs, in a dialog the page draws above the frame. The dialog shows the tool, its input, and the connections it uses:
+
+- **Allow once** runs this call.
+- **Always allow for this app** runs it and every later call of the tool, until the tool's declaration, the app's `uses`, the code in `app.ts`, or the connections bound to its roles change. Publishing a revision that changes only the UI keeps the approval.
+- **Decline** refuses the call, and the UI gets a `denied` error.
+
+Your answer covers only what the dialog showed. If a role is bound to another connection or the app changes while the dialog is open, the page asks again.
+
+The rules in your global [permissions](/docs/permissions/) file apply to calls from a UI as they do to a session's calls, under the same `code` scope. A rule that denies the call refuses it, and the UI gets a `denied` error. A rule that allows it does not skip the dialog.
+
+Calls from the UI share the app's state and limits with calls from sessions, and the run log records them. While `experimental.apps` is off, the server answers the apps routes with 404 and the sidebar shows no apps.
 
 ## Permissions
 
@@ -75,7 +96,7 @@ A snippet calls each app at the revision it saw when it started, and the prompt 
 
 An app reaches only the origins its header lists under `uses.http`. An origin must use HTTPS. Plain HTTP is allowed only for `localhost`, names under `.localhost`, and loopback or private IP addresses. Requests to loopback and private addresses, `localhost` included, fail unless you set `allow_private_network = true` under `[apps]`. A URL with a user name or password in it always fails.
 
-An app can send a secret it declares under `uses.secrets` in a request header, but it can never read the value. Caudra looks for the value in the session's [secrets](/docs/secrets/) first, then in `[agent.shell_env] set`, then in the environment Caudra started in. `apps.try` never sends secrets.
+An app can send a secret it declares under `uses.secrets` in a request header, but it can never read the value. Caudra looks for the value in the session's [secrets](/docs/secrets/) first, then in `[agent.shell_env] set`, then in the environment Caudra started in. A call from an app's UI has no session, so Caudra looks in `[agent.shell_env] set` of your global config, then in the environment `caudra serve` started in. `apps.try` never sends secrets.
 
 Caudra replaces each secret value a call sent with `[secret:NAME]` in that call's result, error, logs, and run log entry, and in the response headers and bodies the app reads. It also catches the value written as a JSON string. It matches the exact value only, so an app that encodes or transforms a secret can still reveal it.
 

@@ -30,10 +30,13 @@ import {
   type ComposeRequest,
 } from "@/acp/meta"
 import type { AcpSocket } from "@/acp/socket"
+import { APP_NAME } from "@/apps/name"
 import { rewoundSchema, rewindSchema, serverFeatures } from "@/acp/composer"
 import {
   CHILD_WORK_METHODS,
   CLIENT_CAPABILITIES,
+  APPS_OPEN,
+  CLIENT_APPS_OPEN,
   EDITOR_SAVE,
   INTERRUPTION_ENDED,
   MODELS_LIST,
@@ -116,6 +119,7 @@ const forkedSchema = z.object({ sessionId: z.string(), _meta: z.unknown().option
 export const refusedRequestSchema = z.object({ sessionId: z.string(), requestId: z.union([z.string(), z.number(), z.null()]), kind: z.enum(["paused", "policy_denied"]), message: z.string() })
 const deliveryNoticeSchema = z.object({ sessionId: z.string(), kind: z.enum(["retrying", "recovered", STOP_FAILED_KIND]), message: z.string() })
 const editorSaveSchema = z.object({ paths: z.array(z.string()), named: z.string().optional(), file: z.string().optional() })
+const appsOpenSchema = z.object({ sessionId: z.string(), name: z.string().regex(APP_NAME) })
 const runSeenSchema = z.looseObject({ sessionId: z.string(), runId: z.number().int().nonnegative().nullish() })
 const CLIENT_VERSION = "0"
 
@@ -167,6 +171,9 @@ export interface AcpEvents {
   /** Saves what the page's editors of the files `paths` names hold, settling once each save ends,
    * however it ends. `link` tells where the path the call names leads. */
   saveEditors?: (paths: readonly string[], link?: Link) => Promise<void>
+  /** Opens app `app`'s UI, which session `sessionId`'s agent asked for. The page announces that
+   * it opens apps only when it has this. */
+  openApp?: (app: string, sessionId: string) => void
 }
 
 export type AskAnswer = RequestPermissionResponse | CreateElicitationResponse | NativeAnswer
@@ -374,6 +381,10 @@ export function connectAcp(socket: AcpSocket, events: AcpEvents): AcpChannel {
       await events.saveEditors?.(paths, named === undefined || file === undefined ? undefined : { named, file })
       return {}
     })
+    .onNotification(APPS_OPEN, identity, ({ params }) => {
+      const parsed = appsOpenSchema.safeParse(params)
+      if (parsed.success) events.openApp?.(parsed.data.name, parsed.data.sessionId)
+    })
     .onNotification(QUESTION_RESOLVED, identity, ({ params }) => {
       const parsed = questionResolvedSchema.safeParse(params)
       if (parsed.success) events.questionResolved?.(parsed.data)
@@ -508,7 +519,7 @@ export function connectAcp(socket: AcpSocket, events: AcpEvents): AcpChannel {
     initialize: async () => {
       const initialized: InitializeResponse = await agent.request("initialize", {
         protocolVersion: PROTOCOL_VERSION,
-        clientCapabilities: CLIENT_CAPABILITIES,
+        clientCapabilities: events.openApp ? { ...CLIENT_CAPABILITIES, _meta: { ...CLIENT_CAPABILITIES._meta, [CLIENT_APPS_OPEN]: true } } : CLIENT_CAPABILITIES,
         clientInfo: { name: CLIENT_NAME, title: CLIENT_TITLE, version: CLIENT_VERSION },
       })
       const catalog = readCatalog(initialized._meta?.caudra)

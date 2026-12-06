@@ -35,3 +35,6 @@ pub use validate::{Diagnostic, Report, validate, validate_dir};
 /// The `caudra-app-dev` builtin skill: the authoring guide, named and described by its
 /// frontmatter. It lives beside the engine so its example is tested against it.
 pub const APP_SKILL: &str = include_str!("../skill/SKILL.md");
+/// The declarations an app's UI compiles against, which the skill hands out as a page and the web
+/// UI checks its kit and an author's fixture against.
+pub const APP_UI_TYPES: &str = include_str!("../skill/app-ui.d.ts");

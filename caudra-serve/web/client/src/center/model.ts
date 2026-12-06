@@ -1,5 +1,6 @@
 import { z } from "zod"
 
+import { APP_NAME } from "@/apps/name"
 import { nodeIdSchema, type NodeId } from "@/lib/node"
 import type { SessionGroup } from "@/projects/api"
 
@@ -60,6 +61,8 @@ export type CenterTab =
   | { kind: "chat-new"; nonce: string; node?: NodeId; instance?: string; cwd?: string; prompt?: string }
   | { kind: "change-request"; host: string; repo: string; number: number }
   | { kind: "pull-requests"; host?: string; repo?: string }
+  /** An app's UI, at the revision the server runs. */
+  | { kind: "app"; app: string }
   | { kind: "terminal"; id: number; node: NodeId }
   | { kind: "browser"; node: NodeId; project: string; page: string; target?: string }
   | { kind: "browser-new"; node: NodeId; project: string; nonce: string; target?: string; incognito?: true }
@@ -255,6 +258,8 @@ export function tabId(tab: CenterTab): TabId {
       return `change-request:${encodeURIComponent(tab.host)}/${encodeURIComponent(tab.repo)}/${tab.number}`
     case "pull-requests":
       return `pull-requests:${encodeURIComponent(tab.host?.toLowerCase() ?? "")}/${encodeURIComponent(tab.repo ?? "")}`
+    case "app":
+      return `app:${tab.app}`
     case "terminal":
       return `terminal:${tab.node}/${tab.id}`
     case "browser":
@@ -746,6 +751,7 @@ const tabSchema = z.discriminatedUnion("kind", [
   z.strictObject({ kind: z.literal("chat-new"), nonce: z.string().min(1), node: nodeIdSchema.optional(), instance: z.string().min(1).optional(), cwd: z.string().min(1).optional(), prompt: z.string().optional() }),
   z.strictObject({ kind: z.literal("change-request"), host: z.string().min(1), repo: z.string().min(1), number: z.number().int().positive() }),
   z.strictObject({ kind: z.literal("pull-requests"), host: z.string().min(1).optional(), repo: z.string().min(1).optional() }).refine(tab => !tab.repo || !!tab.host),
+  z.strictObject({ kind: z.literal("app"), app: z.string().regex(APP_NAME) }),
   z.strictObject({ kind: z.literal("terminal"), id: z.number().int().nonnegative(), node: nodeIdSchema }),
   z.strictObject({ kind: z.literal("browser"), node: nodeIdSchema, project: z.string().min(1), page: z.string().min(1), target: z.string().min(1).optional() }),
   z.strictObject({ kind: z.literal("browser-new"), node: nodeIdSchema, project: z.string().min(1), nonce: z.string().min(1), target: z.string().min(1).optional(), incognito: z.literal(true).optional() }),

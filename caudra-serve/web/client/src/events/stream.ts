@@ -32,6 +32,10 @@ export const BROWSER_EVENT = "browser"
 export const BOARD_EVENT = "board"
 /** The browsers signed in to the server changed: their clock moved. */
 export const DEVICES_EVENT = "devices"
+/** An app's state changed, it was published or rolled back to `revision`, or it was removed. */
+export const APPS_EVENT = "apps_changed"
+/** Where every app stands, once as a stream opens while the server runs apps. */
+export const APPS_SNAPSHOT_EVENT = "apps"
 const EVENT_FIELD = "event:"
 const DATA_FIELD = "data:"
 const EVENT_END = /\r?\n\r?\n/
@@ -138,6 +142,10 @@ const nodePresenceSchema = z.object({
 /** Whether a node is linked, whether it was revoked, each instance's policy, and whether it lets the server manage it. */
 export type NodePresence = z.infer<typeof nodePresenceSchema>
 
+/** `state_clock` moves with every committed change to the app's state. A removed app has neither. */
+const appChangeSchema = z.object({ app: z.string(), revision: z.string().nullable(), state_clock: z.number().nullable() })
+export type AppChange = z.infer<typeof appChangeSchema>
+
 export interface BrowserNews {
   node: NodeId
   project: string
@@ -159,6 +167,8 @@ export type StreamEvent =
   | { kind: typeof BROWSER_EVENT; browser: BrowserNews }
   | { kind: typeof BOARD_EVENT; node: NodeId; repository: string; clock: number }
   | { kind: typeof DEVICES_EVENT; clock: number }
+  | { kind: typeof APPS_EVENT; change: AppChange }
+  | { kind: typeof APPS_SNAPSHOT_EVENT; apps: AppChange[] }
   | { kind: typeof RENEW_EVENT }
 
 /** The presences among `values` that have a node event's shape, as one
@@ -219,6 +229,12 @@ export function parseEvents(text: string): { events: StreamEvent[]; rest: string
       events.push({ kind: BOARD_EVENT, node, repository, clock })
     } else if (name === DEVICES_EVENT) {
       events.push({ kind: DEVICES_EVENT, clock: (value as { clock: number }).clock })
+    } else if (name === APPS_EVENT) {
+      const change = appChangeSchema.safeParse(value)
+      if (change.success) events.push({ kind: APPS_EVENT, change: change.data })
+    } else if (name === APPS_SNAPSHOT_EVENT) {
+      const apps = z.array(appChangeSchema).safeParse(value)
+      if (apps.success) events.push({ kind: APPS_SNAPSHOT_EVENT, apps: apps.data })
     } else if (name === RENEW_EVENT) {
       events.push({ kind: RENEW_EVENT })
     }

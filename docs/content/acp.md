@@ -191,6 +191,10 @@ When `mayMissEdits` is true, new servers always include `unreportedBy`. An empty
 
 A client that shows files in editors sets `clientCapabilities._meta["caudra/editorSaves"]: true` in `initialize`. Before a `drawing` or `sheet` call reads or writes a file, Caudra sends `_caudra/editor/save` with `{sessionId, paths, named, file}` to every connection that set the flag, whether or not it follows the calling session. A hub's connection is asked only while remote control is on and not paused, and only when its roots hold every path. `named` is the path the call names, with no link resolved, and `file` is where it leads. `paths` holds both, and the copy a `sheet` call writes when it writes one. Answer with `{}` once each editor of one of those paths has saved its edits, whether the save succeeded or not. The call waits up to 2 seconds for every connection asked, then goes on. A write still refuses to replace a version of the file that the call did not read.
 
+### App tabs (experimental)
+
+A client that can show an [app's UI](/docs/apps/#app-uis) sets `clientCapabilities._meta["caudra/appsOpen"]: true` in `initialize`. When a `code` snippet calls `apps.open(name)`, Caudra sends the notification `_caudra/apps/open` with `{name}` to each connection attached to the calling session that set the flag. `apps.open` answers how many connections it reached. Caudra sends it only while `experimental.apps` is on, and only for an installed app that has a UI.
+
 ### MCP resources (experimental)
 
 | Method | What it does |

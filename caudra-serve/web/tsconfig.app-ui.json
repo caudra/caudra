@@ -1,0 +1,13 @@
+{
+  // An app's UI as its author writes it, checked against the declarations the app authoring skill hands out.
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "types": [],
+    "lib": ["ES2023", "DOM"],
+    "paths": {
+      "react": ["./node_modules/@types/react/index.d.ts"],
+      "react/jsx-runtime": ["./node_modules/@types/react/jsx-runtime.d.ts"]
+    }
+  },
+  "include": ["../../caudra-apps/skill/app-ui.d.ts", "app-ui-fixture"]
+}

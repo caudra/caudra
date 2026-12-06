@@ -9,7 +9,7 @@ This guide covers everything needed to write an app. You do not need the user do
 
 ## 1. What an app is
 
-An app is a directory with one `app.ts` and, optionally, `tests/*.json`. `app.ts` exports a `meta` header that names the app and its tools, then one async function per tool. Once published, each tool is a method of the app's namespace in the `code` tool:
+An app is a directory with one `app.ts` and, optionally, `tests/*.json` and a web UI under `ui/` (section 7). `app.ts` exports a `meta` header that names the app and its tools, then one async function per tool. Once published, each tool is a method of the app's namespace in the `code` tool:
 
 ```js
 const { count } = await standup.add_note({ text: "ship the release" });
@@ -216,7 +216,100 @@ Check out the active revision, edit, validate, test, then publish. The new revis
 
 The revision digest covers every file in the directory, so publishing the active revision again changes nothing.
 
-## 7. Example
+## 7. A UI
+
+An app may also have a web UI that `caudra serve` shows in a tab of its web page. The UI is a React component that reaches the app only through the app's own tools.
+
+### Files
+
+`ui/index.tsx` default-exports the component. Other `.ts` and `.tsx` modules may sit beside it under `ui/`. A UI module imports only `react`, `react/jsx-runtime`, `@caudra/app-ui`, and its own modules by relative paths ending in `.js`: `import { NoteList } from "./note-list.js"` loads `ui/note-list.tsx`. Do not import `react-dom`: the frame mounts the component.
+
+Publishing compiles each file to JavaScript, and `apps.validate` reports the problems with their line and column. Compiling checks syntax and imports, not types. The skill page `caudra-app-dev/app-ui.d.ts` holds the TypeScript declarations of `@caudra/app-ui` and `window.caudra`. Load it when you need a component's exact props. A UI may hold 64 files of up to 128 KiB each, and 512 KiB together.
+
+```tsx
+// ui/index.tsx
+import { Button, Stack, Text, useTool } from "@caudra/app-ui";
+import { NoteList, type Note } from "./note-list.js";
+
+export default function Standup() {
+  const { data, error, reload } = useTool<Note[]>("notes", {});
+  return (
+    <Stack gap={4} className="p-4">
+      <Text variant="heading">Today's standup</Text>
+      {error ? <Text variant="muted">{error.message}</Text> : <NoteList notes={data ?? null} />}
+      <Button variant="outline" onClick={reload}>Refresh</Button>
+    </Stack>
+  );
+}
+```
+
+### Calling tools
+
+- `window.caudra.call(tool, input)` runs one of the app's tools on the published revision and resolves to its value. It rejects with a `ToolError` whose `kind` is the tool's error kind from section 9, `input` for input against the schema, `state` for a state refusal, `denied` when the user declined, `busy` with more than 16 calls in flight, or `unavailable` when the app changed or the server could not be reached. Input may be up to 256 KiB of JSON.
+- `useTool(tool, input)` calls a tool when the component mounts, again whenever the app's state changes, from any session or page, and on `reload()`. It returns `{ data, error, loading, reload }`. Use it for read-only tools.
+- `window.caudra.subscribe(listener)` hears `"state"` when the app's state changed and `"theme"` when the page switched between light and dark. It returns the function that stops listening. `window.caudra.theme` and `useTheme()` give the current theme.
+
+A tool that is not `read_only` asks the user first, in a dialog that the page draws over the frame: **Allow once**, **Always allow for this app**, or **Decline**. A remembered approval ends when the tool's declaration, the app's `uses`, the code in `app.ts`, or the connections bound to its roles change. A revision that changes only `ui/` keeps it. The user's `code` permission rules apply too. A rule that denies the call refuses it with `denied`. A rule that allows it still shows the dialog. Write the UI so that a declined call leaves it usable.
+
+The UI runs in a sandboxed frame with an origin of its own. It cannot fetch from the network, use cookies or `localStorage`, read Caudra's storage or credentials, or reach the page around it, so keep data in `ctx.state` and read it through a tool. It can navigate its own frame, but the page then stops answering it until the user reloads the UI, so never navigate away. Uncaught errors appear in an error panel in the app's tab, where the user can reload the UI.
+
+A call from the UI has no session, so a secret it sends comes from `[agent.shell_env] set` in the user's global config, else from the environment `caudra serve` started in.
+
+### Components
+
+`@caudra/app-ui` exports components drawn in the page's theme. Each takes the props of the element it renders and adds the classes in `className`:
+
+- Layout: `Stack` (a column, `gap` 0 to 8), `Row` (`gap`, `align`, `justify`, `wrap`), `Separator`.
+- Text: `Text` (`variant` `body`, `muted`, `small`, `title`, `heading`, or `code`, and `as` for the element), `Badge` (`variant`), `Label`.
+- Actions and forms: `Button` (`variant` `default`, `secondary`, `outline`, `ghost`, `destructive`, or `link`, and `size`), `Input`, `Textarea`, `Select`, `Checkbox`.
+- Containers: `Card`, `CardHeader`, `CardTitle`, `CardDescription`, `CardContent`, `CardFooter`, `Alert` (`variant`, `title`).
+- Tables: `Table`, `TableHeader`, `TableBody`, `TableRow`, `TableHead`, `TableCell`.
+- Feedback: `Spinner` (`label`), `ErrorBoundary` (`fallback`, `onError`).
+- Helpers: `cx` joins class names, skipping empty ones: `cx("p-2", done && "line-through")`. `useTool`, `useTheme`, and `ToolError` are described above.
+
+### Classes
+
+The frame's stylesheet holds the classes below and no others, so any other class has no effect. Colours follow the page's light or dark theme.
+
+```text
+# Display
+block inline-block inline flex inline-flex grid hidden contents
+
+# Flex and grid
+flex-row flex-col flex-wrap flex-1 flex-none shrink-0 grow items-start items-center items-end items-stretch items-baseline justify-start justify-center justify-end justify-between self-start self-center self-end grid-cols-1 grid-cols-2 grid-cols-3 grid-cols-4 grid-cols-5 grid-cols-6 grid-cols-[auto_1fr] col-span-2 col-span-3 col-span-full gap-0 gap-0.5 gap-1 gap-1.5 gap-2 gap-3 gap-4 gap-5 gap-6 gap-8 gap-10 gap-12 gap-16 gap-x-2 gap-x-4 gap-y-2 gap-y-4
+
+# Spacing
+p-0 p-0.5 p-1 p-1.5 p-2 p-3 p-4 p-5 p-6 p-8 p-10 p-12 p-16 px-0 px-0.5 px-1 px-1.5 px-2 px-3 px-4 px-5 px-6 px-8 px-10 px-12 px-16 py-0 py-0.5 py-1 py-1.5 py-2 py-3 py-4 py-5 py-6 py-8 py-10 py-12 py-16 pt-0 pt-0.5 pt-1 pt-1.5 pt-2 pt-3 pt-4 pt-5 pt-6 pt-8 pt-10 pt-12 pt-16 pb-0 pb-0.5 pb-1 pb-1.5 pb-2 pb-3 pb-4 pb-5 pb-6 pb-8 pb-10 pb-12 pb-16 m-0 m-1 m-2 m-4 m-6 m-8 mx-0 mx-1 mx-2 mx-4 mx-6 mx-8 my-0 my-1 my-2 my-4 my-6 my-8 mt-0 mt-1 mt-2 mt-4 mt-6 mt-8 mb-0 mb-1 mb-2 mb-4 mb-6 mb-8 mx-auto ml-auto space-y-1 space-y-2 space-y-4
+
+# Size
+w-full w-fit w-auto h-full h-fit min-h-0 min-w-0 min-h-dvh max-w-sm max-w-md max-w-lg max-w-xl max-w-2xl max-w-3xl max-w-4xl max-w-full size-3 size-4 size-5 size-6 size-8 w-8 w-12 w-16 w-24 w-32 w-48 w-64 h-8 h-12 h-16 h-24 h-32 h-48 h-64 max-h-64 max-h-96
+
+# Text
+text-xs text-sm text-base text-lg text-xl text-2xl text-3xl font-normal font-medium font-semibold font-bold font-mono italic underline line-through uppercase capitalize tabular-nums text-left text-center text-right truncate break-words break-all whitespace-nowrap whitespace-pre-wrap leading-none leading-tight leading-snug leading-relaxed tracking-tight tracking-wide line-clamp-1 line-clamp-2 line-clamp-3
+
+# Colour
+text-background text-foreground text-card text-card-foreground text-muted text-muted-foreground text-primary text-primary-foreground text-secondary text-secondary-foreground text-accent text-accent-foreground text-destructive bg-background bg-foreground bg-card bg-muted bg-primary bg-secondary bg-accent bg-destructive bg-muted/50 bg-primary/10 bg-destructive/10 bg-accent/50 bg-transparent text-chart-1 text-chart-2 text-chart-3 text-chart-4 text-chart-5 bg-chart-1 bg-chart-2 bg-chart-3 bg-chart-4 bg-chart-5
+
+# Borders and effects
+border border-0 border-t border-b border-l border-r border-2 border-dashed border-border border-input border-primary border-destructive rounded rounded-sm rounded-md rounded-lg rounded-xl rounded-full divide-y divide-border shadow-sm shadow-md opacity-50 opacity-70 ring-1 ring-border
+
+# Overflow and position
+overflow-auto overflow-hidden overflow-x-auto overflow-y-auto relative absolute sticky top-0 bottom-0 inset-0 z-10 isolate
+
+# Interaction
+cursor-pointer select-none pointer-events-none hover:bg-muted hover:bg-accent hover:text-foreground hover:underline transition-colors animate-spin animate-pulse
+
+# Responsive
+sm:block sm:hidden sm:flex sm:grid sm:flex-row sm:flex-col sm:grid-cols-2 sm:grid-cols-3 sm:grid-cols-4 sm:col-span-2 sm:w-auto sm:w-1/2 sm:w-1/3 sm:p-6 sm:px-6 sm:gap-6 sm:text-base sm:text-lg md:block md:hidden md:flex md:grid md:flex-row md:flex-col md:grid-cols-2 md:grid-cols-3 md:grid-cols-4 md:col-span-2 md:w-auto md:w-1/2 md:w-1/3 md:p-6 md:px-6 md:gap-6 md:text-base md:text-lg lg:block lg:hidden lg:flex lg:grid lg:flex-row lg:flex-col lg:grid-cols-2 lg:grid-cols-3 lg:grid-cols-4 lg:col-span-2 lg:w-auto lg:w-1/2 lg:w-1/3 lg:p-6 lg:px-6 lg:gap-6 lg:text-base lg:text-lg
+```
+
+`sm:`, `md:`, and `lg:` apply from 640, 768, and 1024 pixels wide.
+
+### Showing the UI
+
+`await apps.open(name)` opens the app's UI in a tab of every web page connected to this session, in front only where the page shows this session, and returns `{ opened, url }`: how many pages it asked, and the address of the app's own page on the running `caudra serve`. `url` is absent while no server runs. Give the user the `url` when `opened` is `0`. The user can also open the UI from the **Apps** list in the web page's sidebar. A new revision replaces an open UI with the new one.
+
+## 8. Example
 
 The `standup` app keeps today's notes, refuses a note already taken today, and reads a status page:
 
@@ -299,7 +392,7 @@ export async function status(_input: {}, ctx: AppContext) {
 
 The test in section 5 is its `tests/add_note.json`.
 
-## 8. Debugging
+## 9. Debugging
 
 - `apps.validate` reports header and type errors with their line and column. Fix those first.
 - A failed call throws an `Error` whose message gives the error's kind and its line in `app.ts` when known. The kinds are `script` (the tool threw), `output` (the result is too large or against its schema), `capability` (an origin or secret the header does not declare), `read_only` (a read-only tool wrote state or sent a non-GET request), `limit`, `cancelled`, `unknown_outcome` (a write through a connection may have reached the service before its timeout or cancellation) and `internal`.

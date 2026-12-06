@@ -1,0 +1,184 @@
+import { expect, test, type FrameLocator, type Locator, type Page } from "@playwright/test"
+import { execFile } from "node:child_process"
+import { mkdir, readFile, writeFile } from "node:fs/promises"
+import { join } from "node:path"
+import { promisify } from "node:util"
+
+import { startSession } from "./actions"
+import { appAction } from "./menus"
+import { APPS_DRAFT, APPS_PROMPT, APPS_REPUBLISH_PROMPT, APPS_REPUBLISH_REPLY } from "./model"
+
+const exec = promisify(execFile)
+const TEST_TIMEOUT_MS = 120_000
+const REPLY_TIMEOUT_MS = 60_000
+/** Long enough for the server's once-a-second state poll to reach the frame. */
+const CHANGE_TIMEOUT_MS = 10_000
+const BUMP = "Bump"
+const ALLOW_ONCE = "Allow once"
+const ALWAYS_ALLOW = "Always allow for this app"
+const DECLINE = "Decline"
+const OPEN_PAGE = "Open app in new browser tab"
+const DENIED = "denied"
+const UNKNOWN_TOOL = "unknown_tool"
+const LEFT_PAGE = "The app's UI left its page. Reload it to try again."
+const REVISED = "Revised"
+/** The frame's window, as an app's UI sees it. */
+type AppWindow = { caudra: { call: (tool: string) => Promise<unknown> } }
+const UI_SOURCE = `import { Button, Stack, Text, ToolError, useTool } from "@caudra/app-ui";
+import { useState } from "react";
+
+export default function Tally() {
+  const { data } = useTool<number>("count");
+  const [failure, setFailure] = useState("");
+  const bump = () => {
+    setFailure("");
+    window.caudra.call("bump").catch((error: unknown) => setFailure(error instanceof ToolError ? error.kind : String(error)));
+  };
+  return (
+    <Stack gap={2} className="p-4">
+      <Text data-testid="count">Count: {data ?? "…"}</Text>
+      <Button onClick={bump}>${BUMP}</Button>
+      <Text data-testid="failure">{failure}</Text>
+    </Stack>
+  );
+}
+`
+
+function appSource(name: string): string {
+  return `export const meta = {
+  name: ${JSON.stringify(name)},
+  description: "Counts the presses of one button.",
+  tools: {
+    count: { description: "Reads the count.", input: { type: "object", additionalProperties: false }, read_only: true },
+    bump: { description: "Adds one to the count.", input: { type: "object", additionalProperties: false }, destructive: true },
+  },
+};
+
+export async function count(_input: {}, ctx: AppContext) {
+  return (await ctx.state.get<number>("count")) ?? 0;
+}
+
+export async function bump(_input: {}, ctx: AppContext) {
+  const next = ((await ctx.state.get<number>("count")) ?? 0) + 1;
+  await ctx.state.put("count", next);
+  return next;
+}
+`
+}
+
+async function writeDraft(root: string, name: string, ui = UI_SOURCE) {
+  const draft = join(root, APPS_DRAFT)
+  await mkdir(join(draft, "ui"), { recursive: true })
+  await writeFile(join(draft, "app.ts"), appSource(name))
+  await writeFile(join(draft, "ui", "index.tsx"), ui)
+}
+
+function appView(scope: Page | Locator, name: string) {
+  return scope.locator(`[data-testid="app-view"][data-app="${name}"]`)
+}
+
+function appFrame(scope: Page | Locator, name: string): FrameLocator {
+  return appView(scope, name).locator("iframe").contentFrame()
+}
+
+async function bump(page: Page, frame: FrameLocator, name: string, answer: string | null) {
+  const called = page.waitForResponse((response) => response.url().endsWith(`/api/apps/${name}/call`) && response.request().method() === "POST")
+  await frame.getByRole("button", { name: BUMP }).click()
+  const dialog = page.getByTestId("app-confirm")
+  if (answer === null) {
+    expect((await called).status(), "the server ran the call without holding it for the user").toBe(200)
+    await expect(dialog).toHaveCount(0)
+    return
+  }
+  await dialog.getByRole("button", { name: answer, exact: true }).click()
+  await expect(dialog).toHaveCount(0)
+}
+
+/** What the frame's document reaches of the page around it and of the network. */
+function reach(frame: FrameLocator, name: string) {
+  return frame.locator("body").evaluate(async (_, name) => {
+    const attempt = async (run: () => unknown) => {
+      try {
+        await run()
+        return "reached"
+      } catch (error) {
+        return error instanceof Error ? error.name : String(error)
+      }
+    }
+    return {
+      storage: await attempt(() => localStorage.length),
+      pageStorage: await attempt(() => window.parent.localStorage.length),
+      fetch: await attempt(() => fetch(`/api/apps/${name}/call`, { method: "POST" })),
+    }
+  }, name)
+}
+
+test("an app the agent publishes opens in a tab whose UI calls its tools, asking before each write until always allowed", async ({ page }, info) => {
+  test.setTimeout(TEST_TIMEOUT_MS)
+  const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
+  const name = `tally_${info.project.name}`
+  const root = join(runtime.project, `apps-${info.project.name}`)
+  await mkdir(root)
+  await writeDraft(root, name)
+  const { stdout } = await exec(runtime.binary, ["serve"], { env: runtime.env, cwd: runtime.project })
+  await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
+  await startSession(page, root)
+  await page.getByTestId("prompt").fill(APPS_PROMPT)
+  await page.getByTestId("send").click()
+  const frame = appFrame(page, name)
+  const count = frame.getByTestId("count")
+  await expect(count, "apps.open opens the app's tab in front of the chat").toHaveText("Count: 0", { timeout: REPLY_TIMEOUT_MS })
+
+  await bump(page, frame, name, ALLOW_ONCE)
+  await expect(count, "the state change reaches the frame, which reads the count again").toHaveText("Count: 1", { timeout: CHANGE_TIMEOUT_MS })
+
+  await bump(page, frame, name, DECLINE)
+  await expect(frame.getByTestId("failure")).toHaveText(DENIED)
+  await expect(count).toHaveText("Count: 1")
+
+  await bump(page, frame, name, ALWAYS_ALLOW)
+  await expect(count).toHaveText("Count: 2", { timeout: CHANGE_TIMEOUT_MS })
+  await bump(page, frame, name, null)
+  await expect(count, "a remembered approval asks no more").toHaveText("Count: 3", { timeout: CHANGE_TIMEOUT_MS })
+
+  if (info.project.name !== "phone") {
+    await expect(page.getByTestId("apps-list-item").filter({ hasText: name })).toBeVisible()
+  }
+
+  expect(await reach(frame, name), "the frame reads no storage of its own or of the page, and fetches nothing").toEqual({
+    storage: "SecurityError",
+    pageStorage: "SecurityError",
+    fetch: "TypeError",
+  })
+  const forged = await frame.locator("body").evaluate(() =>
+    (window as unknown as AppWindow).caudra.call("drop_everything").then(
+      () => "ran",
+      (error: { kind?: string }) => error.kind
+    )
+  )
+  expect(forged, "a tool the app lacks never reaches the server").toBe(UNKNOWN_TOOL)
+
+  const opened = page.context().waitForEvent("page")
+  await appView(page, name).getByRole("button", { name: OPEN_PAGE }).click()
+  // The app's own page keeps the workspace hidden behind it, with its tabs.
+  const own = (await opened).getByTestId("app-page")
+  await expect(appFrame(own, name).getByTestId("count"), "the app's own page shows the same state").toHaveText("Count: 3", { timeout: CHANGE_TIMEOUT_MS })
+  const ticket = await appView(own, name).locator("iframe").getAttribute("src")
+
+  await writeDraft(root, name, UI_SOURCE.replace(`<Button onClick={bump}>`, `<Text data-testid="revised">${REVISED}</Text>\n      <Button onClick={bump}>`))
+  const other = await page.context().newPage()
+  await other.goto("/")
+  await appAction(other, "New session")
+  await startSession(other, root, APPS_REPUBLISH_PROMPT)
+  await expect(other.getByText(APPS_REPUBLISH_REPLY, { exact: true }).filter({ visible: true }).first()).toBeVisible({ timeout: REPLY_TIMEOUT_MS })
+  await expect(appFrame(own, name).getByTestId("revised"), "a new revision mounts a new frame").toHaveText(REVISED, { timeout: CHANGE_TIMEOUT_MS })
+  expect(await appView(own, name).locator("iframe").getAttribute("src"), "the new frame has a ticket of its own").not.toBe(ticket)
+  await other.close()
+
+  await appFrame(own, name)
+    .locator("body")
+    .evaluate(() => window.parent.postMessage({ type: "caudra-app", v: 1, kind: "call", id: 99, tool: "bump", input: {} }, "*"))
+  await expect(appView(own, name).getByRole("status").filter({ hasText: LEFT_PAGE }), "a frame that speaks outside its port is let go").toBeVisible()
+  await expect(appView(own, name).locator("iframe")).toHaveCount(0)
+  await own.page().close()
+})

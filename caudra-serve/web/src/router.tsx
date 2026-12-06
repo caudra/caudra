@@ -1,4 +1,4 @@
-import { createRootRoute, createRoute, createRouter, redirect, useRouter, useRouterState, type ParsedLocation, type RouterHistory } from "@tanstack/react-router"
+import { createRootRoute, createRoute, createRouter, lazyRouteComponent, redirect, useRouter, useRouterState, type ParsedLocation, type RouterHistory } from "@tanstack/react-router"
 
 import { App } from "#web/App"
 import { AppError } from "#web/components/app-error"
@@ -45,7 +45,10 @@ const devicesRoute = createRoute({ getParentRoute: () => fleetRoute, path: "/hub
 const integrationsRoute = createRoute({ getParentRoute: () => fleetRoute, path: "/hub/integrations", component: IntegrationsPage })
 const connectRoute = createRoute({ getParentRoute: () => fleetRoute, path: "/hub/connect", component: ConnectPage })
 const pushRoute = createRoute({ getParentRoute: () => fleetRoute, path: "/hub/push", component: PushPage })
+/** An app's UI on a page of its own, which the workspace stays behind as it does for a fleet page. */
+const appPageRoute = createRoute({ getParentRoute: () => rootRoute, path: "/app/$name", component: lazyRouteComponent(() => import("#web/apps/app-page"), "AppPage") })
 const routeTree = rootRoute.addChildren([
+  appPageRoute,
   workspaceRoute.addChildren([homeRoute, sessionRoute, newSessionRoute]),
   fleetRoute.addChildren([
     nodesRoute,
@@ -76,9 +79,9 @@ declare module "@tanstack/react-router" {
   interface Register { router: AppRouter }
 }
 
-/** Whether `pathname` is a page of the nodes or the hub, which the workspace stays behind. */
+/** Whether `pathname` is a page of the nodes or the hub, or an app's, which the workspace stays behind. */
 export function onFleetPage(router: AppRouter, pathname: string): boolean {
-  return router.matchRoutes(pathname).some((match) => match.routeId === fleetRoute.id)
+  return router.matchRoutes(pathname).some((match) => match.routeId === fleetRoute.id || match.routeId === appPageRoute.id)
 }
 
 /** What a fleet page's address keeps of the panel search: the Docs panel beside the page and the place it reads,

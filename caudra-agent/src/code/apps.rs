@@ -20,10 +20,11 @@ use caudra_apps::{
 use caudra_config::{Feature, PermissionsConfig, ToolKey};
 use caudra_storage::StateDir;
 use caudra_storage::apps::{AppBinding, Principal, RunRecord};
-use caudra_storage::id::AppRunId;
+use caudra_storage::id::{AppRunId, SessionRef};
 use serde_json::{Map, Value, json};
 use similar::TextDiff;
 
+use super::app_tabs::{self, page_url};
 use super::args::{bind, count, required_text, text};
 use super::gateway::Permission;
 use super::js::GONE;
@@ -53,6 +54,8 @@ use crate::tools::{CODE_TOOL_NAME, ToolContext, ToolFailure, native};
 pub const EXPERIMENT_OFF: &str =
     "apps are off: set `[experimental] apps = true` in the global caudra.toml to use them";
 const NO_STATE: &str = "apps are unavailable: Caudra has no state directory";
+const NO_UI: &str = "has no UI: add ui/index.tsx and publish it again.";
+const URL_FIELD: &str = "url";
 const NO_SCRATCH: &str = "apps.checkout() needs a scratch directory, and this session has none";
 /// The interface an app's namespace is typed as, inside the namespace's own declarations.
 const APP_INTERFACE: &str = "App";
@@ -86,6 +89,7 @@ const ROLLBACK: &str = "rollback";
 const BIND: &str = "bind";
 const LOGS: &str = "logs";
 const CALL: &str = "call";
+const OPEN: &str = "open";
 
 const NAME_PARAM: &str = "name";
 const DIR_PARAM: &str = "dir";
@@ -106,6 +110,7 @@ const BIND_PARAMS: &[&str] = &[NAME_PARAM, ROLE_PARAM, CONNECTION_PARAM];
 const ROLLBACK_PARAMS: &[&str] = &[NAME_PARAM, REVISION_PARAM];
 const LOGS_PARAMS: &[&str] = &[NAME_PARAM, LIMIT_PARAM, BEFORE_PARAM];
 const CALL_PARAMS: &[&str] = &[NAME_PARAM, TOOL_PARAM, INPUT_PARAM];
+const OPEN_PARAMS: &[&str] = &[NAME_PARAM];
 
 const NAME: Param = Param::required(NAME_PARAM, Type::Str, "The app's name.");
 const DIR: Param = Param::required(
@@ -270,6 +275,14 @@ An app whose name a builtin module or an MCP server holds is shadowed: `list()` 
             replay_safe: false,
             read_first: false,
             page: "Calls a tool by name, as `<app>.<tool>(input)` does. It also reaches a shadowed app.",
+        },
+        MemberDoc {
+            name: OPEN,
+            params: &[NAME],
+            returns: Type::Dict,
+            replay_safe: false,
+            read_first: false,
+            page: "Opens the app's UI in a tab of each web page that shows this session. Returns `{opened, url}`: how many pages it asked, and the address of the app's page on the running `caudra serve`, absent while none runs. Refused for an app without `ui/index.tsx`.",
         },
     ],
 };
@@ -845,6 +858,45 @@ impl AppsModule {
                 run,
             }))
         }))
+    }
+
+    fn open_ui(&self, ctx: &ToolContext, call: &ScriptCall) -> Result<HostCallPlan, ScriptError> {
+        let helper = qualified(OPEN);
+        let arguments = bind(&helper, OPEN_PARAMS, call)?;
+        let name = required_text(&arguments, &helper, NAME_PARAM)?;
+        let apps = self.service()?;
+        let session = ctx.session_id.as_ref().map(SessionRef::id);
+        let run: CallRun = Box::new(move |_| {
+            Box::pin(async move {
+                let (has_ui, url) = smol::unblock({
+                    let name = name.clone();
+                    move || {
+                        let has_ui = apps.active(&name).and_then(|installed| {
+                            installed.map_or(Ok(None), |installed| {
+                                apps.has_ui(&installed.revision).map(Some)
+                            })
+                        });
+                        let url = StateDir::resolve()
+                            .ok()
+                            .and_then(|state| page_url(&state, &name));
+                        (has_ui, url)
+                    }
+                })
+                .await;
+                match has_ui.map_err(failure)? {
+                    None => return Err(other(no_app(&name).message)),
+                    Some(false) => return Err(other(format!("{name} {NO_UI}"))),
+                    Some(true) => {}
+                }
+                let opened = session.map_or(0, |session| app_tabs::open(session, &name));
+                let mut value = json!({ "opened": opened });
+                if let Some(url) = url {
+                    value[URL_FIELD] = Value::String(url);
+                }
+                Ok(answer(value, &[]))
+            })
+        });
+        Ok(local_plan(OPEN, arguments, true, run))
     }
 
     fn logs(&self, call: &ScriptCall) -> Result<HostCallPlan, ScriptError> {
@@ -1718,6 +1770,7 @@ impl HostModule for AppsModule {
             ROLLBACK => return self.rollback(&call),
             BIND => return self.bind(&call),
             LOGS => self.logs(&call),
+            OPEN => self.open_ui(ctx, &call),
             CALL => {
                 let helper = qualified(CALL);
                 bind(&helper, CALL_PARAMS, &call).and_then(|arguments| {
@@ -2057,6 +2110,7 @@ mod tests {
         use caudra_apps::{AppLimits, ConnectionAnswer, ConnectionCall, ConnectionReply};
         use caudra_config::{Effect, PermissionRule, PermissionsConfig};
         use caudra_integrations::cutoff::Cutoff;
+        use caudra_storage::id::SessionId;
         use caudra_storage::sessions::SessionDatabase;
         use flume::Receiver;
         use futures_lite::future;
@@ -2067,6 +2121,7 @@ mod tests {
         use super::super::*;
         use super::{APP, TOOL};
         use crate::cancel::CancelToken;
+        use crate::code::app_tabs::AppTabHost;
         use crate::code::gateway::Gateway;
         use crate::code::js::JsRunner;
         use crate::code::runner::{
@@ -2081,6 +2136,10 @@ mod tests {
             "/../caudra-apps/tests/examples/standup"
         );
         const APP_FILE: &str = "app.ts";
+        const UI_DIRECTORY: &str = "ui";
+        const MISSING_APP: &str = "missing";
+        const NOT_INSTALLED: &str = "No app `missing` is installed";
+        const OPENED_PAGES: usize = 2;
         const STATE_DIRECTORY: &str = "state";
         const DRAFT_DIRECTORY: &str = "draft";
         const DIRECTORY_MODE: u32 = 0o700;
@@ -2321,6 +2380,45 @@ mod tests {
                 assert_eq!(logs.len(), 1, "{called:?}");
                 assert_eq!(logs[0][TOOL_PARAM], TOOL);
                 assert_eq!(logs[0][REVISION_PARAM], revision);
+            });
+        }
+
+        #[test]
+        fn an_app_published_in_the_same_snippet_opens_in_the_session_front_ends() {
+            smol::block_on(async {
+                let mut fixture = Fixture::yolo();
+                let ui = fixture.draft().join(UI_DIRECTORY);
+                fs::create_dir(&ui).unwrap();
+                for entry in fs::read_dir(Path::new(STANDUP_DRAFT).join(UI_DIRECTORY)).unwrap() {
+                    let entry = entry.unwrap();
+                    fs::copy(entry.path(), ui.join(entry.file_name())).unwrap();
+                }
+                let session = SessionId::generate();
+                fixture.ctx.session_id = Some(SessionRef::from_id(session));
+                let _front_end = AppTabHost::new(session, |_| OPENED_PAGES);
+                let opened = fixture
+                    .run(&format!(
+                        "const {{ name }} = await apps.publish({:?}); return await apps.open(name);",
+                        fixture.draft().display()
+                    ))
+                    .await;
+                assert_eq!(opened.result["opened"], OPENED_PAGES, "{opened:?}");
+            });
+        }
+
+        #[test_case(APP, NO_UI ; "an_app_without_a_ui")]
+        #[test_case(MISSING_APP, NOT_INSTALLED ; "an_app_not_installed")]
+        fn open_refuses(name: &str, refusal: &str) {
+            smol::block_on(async {
+                let fixture = Fixture::yolo();
+                fixture.run(&fixture.publish()).await;
+                let refused = fixture
+                    .run(&format!(
+                        "try {{ return await apps.open({name:?}); }} catch (error) {{ return String(error); }}"
+                    ))
+                    .await;
+                let message = refused.result.as_str().unwrap_or_default();
+                assert!(message.contains(refusal), "{refused:?}");
             });
         }
 

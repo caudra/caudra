@@ -38,6 +38,7 @@ const MergePreviewTab = lazy(() => import("#web/merge/merge-tab").then((module) 
 const CompareTab = lazy(() => import("#web/workbench/source-control/compare-tab"))
 const ChangeRequestTab = lazy(() => import("#web/integrations/change-requests/tab"))
 const PullRequestsTab = lazy(() => import("#web/integrations/change-requests/search-tab"))
+const AppView = lazy(() => import("#web/apps/app-view").then((module) => ({ default: module.AppView })))
 const HOST_CLASS = "flex min-h-0 min-w-0 flex-1 flex-col"
 const MIN_PANE = "160px"
 const LOADING = "p-6 text-sm text-muted-foreground"
@@ -113,6 +114,19 @@ function ChatContent({ tab, shown }: { tab: ChatTab; shown: boolean }) {
   )
 }
 
+/** An app's UI from the first time its tab shows. Hidden again, it keeps its frame, so switching
+ * tabs neither reloads the app nor mints another frame. */
+function AppContent({ app, shown }: { app: string; shown: boolean }) {
+  const [seen, setSeen] = useState(shown)
+  if (shown && !seen) setSeen(true)
+  if (!seen) return null
+  return (
+    <Suspense fallback={<p className={LOADING}>Loading app…</p>}>
+      <AppView app={app} shown={shown} />
+    </Suspense>
+  )
+}
+
 function BrowserContent({ id, tab }: { id: TabId; tab: BrowserTab }) {
   const signedIn = useApp(isSignedIn)
   if (!signedIn) return <p className={LOADING}>Sign in to open the browser.</p>
@@ -156,6 +170,8 @@ function TabContent({ id }: { id: TabId }) {
       return <Suspense fallback={<p className={LOADING}>Loading change request…</p>}><ChangeRequestTab id={id} tab={tab} shown={shown} /></Suspense>
     case "pull-requests":
       return <Suspense fallback={<p className={LOADING}>Loading change requests…</p>}><PullRequestsTab tab={tab} shown={shown} /></Suspense>
+    case "app":
+      return <AppContent app={tab.app} shown={shown} />
     case "terminal":
       return <TerminalContent tab={tab} focused={focused} />
     case "browser":

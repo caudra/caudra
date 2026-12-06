@@ -1,6 +1,8 @@
 import type { StateCreator } from "zustand/vanilla"
 
 import {
+  APPS_EVENT,
+  APPS_SNAPSHOT_EVENT,
   BOARD_EVENT,
   BROWSER_EVENT,
   DEVICES_EVENT,
@@ -245,6 +247,10 @@ export function createStatusSlice(deps: StatusDeps): StateCreator<AppState, [], 
         if (devicesClock === event.clock) return
         devicesClock = event.clock
         if (get().devices !== null) void get().refreshDevices()
+      } else if (event.kind === APPS_EVENT) {
+        get().hearAppChange(event.change)
+      } else if (event.kind === APPS_SNAPSHOT_EVENT) {
+        get().hearApps(event.apps)
       } else if (event.kind === RENEW_EVENT) {
         renewed = true
       }

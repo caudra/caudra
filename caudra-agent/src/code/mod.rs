@@ -4,6 +4,7 @@
 //! The gateway answers the snippet's calls and the runner executes the snippet. A [`module::HostModule`] describes
 //! the calls it offers; only the gateway authorizes, records and runs them.
 
+pub mod app_tabs;
 pub mod apps;
 pub mod args;
 pub mod board;
