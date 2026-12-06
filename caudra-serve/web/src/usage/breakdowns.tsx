@@ -78,7 +78,7 @@ function BreakdownTable({ dimension, breakdown, measure, payer, aggregate, onPic
   const value = rowValue(measure, payer)
   const total = breakdown.rows.reduce((sum, row) => sum + value(row), breakdown.other === null ? 0 : value(breakdown.other))
   const shares = [...breakdown.rows].sort((left, right) => value(right) - value(left))
-  const colours = keyColors(shares.slice(0, CHART_KEYS).map((row) => row.key))
+  const colours = keyColors(dimension, shares.slice(0, CHART_KEYS).map((row) => row.key))
   const rest = shares.slice(CHART_KEYS).reduce((sum, row) => sum + value(row), breakdown.other === null ? 0 : value(breakdown.other))
   const donut = [
     ...shares.slice(0, CHART_KEYS).filter((row) => value(row) > 0).map((row) => ({ key: row.key, label: row.label || OTHER, value: value(row), fill: colours.get(row.key)! })),
