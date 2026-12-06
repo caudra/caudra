@@ -4,6 +4,7 @@ import type { Credentials } from "@/credentials/api"
 import type { HubSide } from "@/headless/use-hub-assignments"
 import { Refused } from "@/lib/api"
 import { SELF_NODE, type NodeId } from "@/lib/node"
+import type { ModelClass, ModelsReply } from "@/models/api"
 import { noticeOf, type Assignment, type EndpointAssignment, type FleetHubEndpoint, type FleetReply, type HubCredentialsClient, type HubCredentialsReply, type HubModelsReply, type ListedHubCredential, type ListedHubEndpoint, type Login, type LoginAnswer, type LoginChoice, type LoginMethod, type NewProvider } from "@/hub-credentials/api"
 import { useApp } from "@/store"
 
@@ -129,6 +130,58 @@ export function useHubOwnCredentials(onChanged: () => void) {
     }
   }
   return { hubSide, failure, reload }
+}
+
+/** Whether the hub's own sessions use each decision and embedding model it defines, as its own Models tab says: a
+ * class uses at most one model at a time. `hubSide` turns one on, which replaces the class's model, or off, which
+ * leaves the class off, against the revision the models were read at, and `onChanged` hears each change. It answers
+ * nothing for a model the hub does not define itself, or before its models are read. */
+export function useHubOwnModels(onChanged: () => void) {
+  const client = useApp((state) => state.modelsClient)
+  const [own, setOwn] = useState<ModelsReply | null>(null)
+  const [failure, setFailure] = useState<string | null>(null)
+  const load = useCallback(async (signal?: AbortSignal) => {
+    try {
+      const read = await client.read(SELF_NODE, signal)
+      if (signal?.aborted) return
+      setOwn(read)
+      setFailure(null)
+    } catch (error) {
+      if (!signal?.aborted) setFailure(messageOf(error))
+    }
+  }, [client])
+  useEffect(() => {
+    const cancel = new AbortController()
+    void load(cancel.signal)
+    return () => cancel.abort()
+  }, [load])
+  const reread = async () => {
+    await load()
+    onChanged()
+  }
+  const hubSide = (kind: ModelClass, name: string): (HubSide & { current: string | null }) | undefined => {
+    const models = own?.[kind]
+    if (own === null || models === undefined || !models.endpoints.some((endpoint) => endpoint.name === name && endpoint.source === "own")) return undefined
+    const current = models.active !== null && (models.active_source ?? "own") === "own" ? models.active : null
+    const { revision } = own
+    return {
+      on: current === name,
+      current,
+      changeable: true,
+      set: async (on) => {
+        try {
+          await client.activate(SELF_NODE, revision, kind, on ? { name, source: "own" } : null)
+          return { outcome: "done" }
+        } catch (error) {
+          return error instanceof Refused && error.status === STALE_STATUS ? { outcome: "stale" } : { outcome: "refused", reason: messageOf(error) }
+        } finally {
+          void reread()
+        }
+      },
+      reread,
+    }
+  }
+  return { hubSide, failure }
 }
 
 /** Every decision and embedding endpoint the hub defines, whether it may leave the hub, and the nodes it is lent to.
