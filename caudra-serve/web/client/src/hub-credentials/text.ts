@@ -80,6 +80,14 @@ const ENDPOINT_REFUSALS: Record<string, string> = {
   too_many_providers: `it takes at most ${MAX_HUB_ENDPOINTS} endpoints from this server`,
 }
 export const ENDPOINT_CLASS_LABELS: Record<ModelClass, string> = { decisions: "Decisions", embeddings: "Embeddings" }
+export const USED_ON_THIS_HUB = "Used on this hub"
+/** What This hub's row in Manage nodes says of one of its `kind` models. The hub uses one model of each class at a
+ * time, so using this one replaces `current`, and turning it off leaves the class off. */
+export const hubModelWords = (kind: ModelClass, current: string | null) => ({
+  review: { on: current === null ? `Use for this hub's ${kind}` : `Use for this hub's ${kind} instead of ${current}`, off: `Turn off ${kind} on this hub` },
+  result: { on: USED_ON_THIS_HUB, off: `${ENDPOINT_CLASS_LABELS[kind]} off on this hub` },
+})
+export const hubOwnModelsFailed = (reason: string) => `Could not read which models this hub uses, so Manage nodes shows no This hub row: ${reason}`
 export const REFUSED = "Refused"
 export const LENT_TO_NONE = "Not lent to any node"
 export const lentTo = (nodes: readonly string[]) => (nodes.length === 0 ? LENT_TO_NONE : `Lent to ${nodes.join(", ")}`)

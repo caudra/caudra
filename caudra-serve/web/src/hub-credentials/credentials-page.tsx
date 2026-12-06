@@ -14,10 +14,10 @@ import { HubLoginDialog } from "#web/hub-credentials/login-dialog"
 import type { ManagedResource } from "#web/hub-credentials/manage-nodes"
 import { AddProviderDialog } from "#web/hub-credentials/provider-dialog"
 import { LEND_ONLY, LEND_ONLY_DETAIL, type Thresholds } from "@/credentials/usage"
-import { useFleetHubCredentials, useFleetHubModels, useHubOwnCredentials } from "@/headless/use-hub-credentials"
+import { useFleetHubCredentials, useFleetHubModels, useHubOwnCredentials, useHubOwnModels } from "@/headless/use-hub-credentials"
 import type { HubSide } from "@/headless/use-hub-assignments"
 import type { FleetHubCredential, FleetHubEndpoint, HubReading, QuotaReading } from "@/hub-credentials/api"
-import { COPILOT_REVOKE_NOTE, ENDPOINT_CLASS_LABELS, HUB_CREDENTIAL_WORDS, HUB_CREDENTIALS, HUB_READER, HUB_READING_STATES, hubOwnCredentialsFailed, isCopilot, KIND_LABELS, lentTo, NEVER_LENT, NO_READING, providerName, READING_NOW, readingAgeOf, resetsAt, sendsTo, STALE, STALE_DETAIL, unlendableDetail } from "@/hub-credentials/text"
+import { COPILOT_REVOKE_NOTE, ENDPOINT_CLASS_LABELS, HUB_CREDENTIAL_WORDS, HUB_CREDENTIALS, HUB_READER, HUB_READING_STATES, hubModelWords, hubOwnCredentialsFailed, hubOwnModelsFailed, isCopilot, KIND_LABELS, lentTo, NEVER_LENT, NO_READING, providerName, READING_NOW, readingAgeOf, resetsAt, sendsTo, STALE, STALE_DETAIL, unlendableDetail, USED_ON_THIS_HUB } from "@/hub-credentials/text"
 import { SELF_NODE } from "@/lib/node"
 import type { ModelClass } from "@/models/api"
 import { KEY_LABELS } from "@/models/form"
@@ -154,10 +154,11 @@ function FleetCredentialCard({ credential, label, hubSide, onChanged }: { creden
   )
 }
 
-function FleetEndpointCard({ endpoint, label, onChanged }: { endpoint: FleetHubEndpoint; label: (node: string) => string; onChanged: () => void }) {
+function FleetEndpointCard({ endpoint, label, hubSide, onChanged }: { endpoint: FleetHubEndpoint; label: (node: string) => string; hubSide?: HubSide & { current: string | null }; onChanged: () => void }) {
   const pills = (
     <>
       <StatusPill size="sm" label={ENDPOINT_CLASS_LABELS[endpoint.class]} />
+      {hubSide?.on && <StatusPill size="sm" tone="ok" label={USED_ON_THIS_HUB} data-testid="hub-model-used-here" />}
       {endpoint.lendable && !endpoint.keyed && <StatusPill size="sm" label={KEY_LABELS.none} />}
       {!endpoint.lendable && <StatusPill size="sm" tone="warn" label={NEVER_LENT} />}
     </>
@@ -170,8 +171,16 @@ function FleetEndpointCard({ endpoint, label, onChanged }: { endpoint: FleetHubE
     </>
   )
   const [managed, setManaged] = useState(false)
-  const manage = (endpoint.lendable || endpoint.nodes.length > 0 || managed) && (
-    <ManageNodes resource={{ kind: "endpoint", class: endpoint.class, name: endpoint.name, keyless: !endpoint.keyed }} name={endpoint.name} lendable={endpoint.lendable} onChanged={onChanged} onOpened={() => setManaged(true)} />
+  const manage = (endpoint.lendable || endpoint.nodes.length > 0 || managed || hubSide !== undefined) && (
+    <ManageNodes
+      resource={{ kind: "endpoint", class: endpoint.class, name: endpoint.name, keyless: !endpoint.keyed }}
+      name={endpoint.name}
+      lendable={endpoint.lendable}
+      unlendable={endpoint.lendable ? undefined : (endpoint.reason ?? undefined)}
+      hub={hubSide && { ...hubSide, ...hubModelWords(endpoint.class, hubSide.current) }}
+      onChanged={onChanged}
+      onOpened={() => setManaged(true)}
+    />
   )
   return <ListCard icon={ENDPOINT_ICONS[endpoint.class]} title={endpoint.name} pills={pills} meta={meta} aside={manage} data-testid="hub-model" data-endpoint={`${endpoint.class}/${endpoint.name}`} />
 }
@@ -179,6 +188,7 @@ function FleetEndpointCard({ endpoint, label, onChanged }: { endpoint: FleetHubE
 /** The decision and embedding models this server defines, which nodes it lends each to, and why it keeps any to itself. */
 function FleetModels({ label }: { label: (node: string) => string }) {
   const { endpoints, failure, reload } = useFleetHubModels()
+  const own = useHubOwnModels(reload)
   return (
     <section aria-label={HUB_MODELS} className="flex flex-col gap-2" data-testid="hub-models">
       <h2 className="font-medium">{HUB_MODELS}</h2>
@@ -188,11 +198,12 @@ function FleetModels({ label }: { label: (node: string) => string }) {
         .
       </p>
       {failure && <Notice tone="danger" role="alert" data-testid="hub-models-failed">{failure}</Notice>}
+      {own.failure && <Notice tone="danger" role="alert" data-testid="hub-own-models-failed">{hubOwnModelsFailed(own.failure)}</Notice>}
       {endpoints === null && !failure && <p role="status" className="text-sm text-muted-foreground">{LOADING_HUB_MODELS}</p>}
       {endpoints?.length === 0 && <EmptyState icon={ScaleIcon}>{NO_HUB_MODELS}</EmptyState>}
       {endpoints && endpoints.length > 0 && (
         <ul className="flex flex-col gap-2">
-          {endpoints.map((endpoint) => <FleetEndpointCard key={`${endpoint.class}/${endpoint.name}`} endpoint={endpoint} label={label} onChanged={reload} />)}
+          {endpoints.map((endpoint) => <FleetEndpointCard key={`${endpoint.class}/${endpoint.name}`} endpoint={endpoint} label={label} hubSide={own.hubSide(endpoint.class, endpoint.name)} onChanged={reload} />)}
         </ul>
       )}
     </section>

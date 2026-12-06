@@ -6,7 +6,7 @@ import type { AddressInfo } from "node:net"
 import { promisify } from "node:util"
 
 import { MODELS_ASSIGNMENT_SAVED } from "../client/src/headless/use-hub-credentials"
-import { endpointRefusedBecause, NEVER_LENT } from "../client/src/hub-credentials/text"
+import { endpointRefusedBecause, hubModelWords, NEVER_LENT, USED_ON_THIS_HUB } from "../client/src/hub-credentials/text"
 import { changedNotice, CHOSEN_BUT_OFF, CLASS_EMPTY, FROM_HUB, KEY_LABELS, LAPSED_NOTICES, NOW_IN_USE, OFF, TURNED_OFF } from "../client/src/models/form"
 
 const exec = promisify(execFile)
@@ -138,6 +138,46 @@ test("the Models tab adds, tests, picks, and removes a node's decision and embed
 
     const bodies = await Promise.all(answers)
     expect(bodies.some((body) => body.includes(API_KEY))).toBe(false)
+  } finally {
+    server.close()
+  }
+})
+
+test("This hub's row of Manage nodes switches the hub's own decisions to a model and turns them off", async ({ page }, info) => {
+  const { origin, server } = await fakeModels()
+  const first = `first-${info.project.name}`
+  const second = `second-${info.project.name}`
+  const card = (name: string) => page.locator(`[data-testid="hub-model"][data-endpoint="decisions/${name}"]`)
+  const dialog = page.getByTestId("manage-nodes-dialog")
+  const hubRow = dialog.getByTestId("manage-nodes-hub").getByRole("checkbox")
+  const manage = async (name: string, on: boolean, review: string, outcome: "on" | "off") => {
+    await card(name).getByTestId("manage-nodes").click()
+    await expect(hubRow).toBeChecked({ checked: !on })
+    await hubRow.setChecked(on)
+    await dialog.getByTestId("manage-nodes-review").click()
+    await expect(dialog.getByTestId("manage-nodes-hub-change")).toHaveText(review)
+    await dialog.getByTestId("manage-nodes-save").click()
+    await expect(dialog.getByTestId("manage-nodes-hub-result")).toHaveAttribute("data-outcome", outcome)
+    await dialog.getByTestId("manage-nodes-done").click()
+  }
+  try {
+    await signIn(page)
+    await page.goto(MODELS_PAGE)
+    for (const name of [first, second]) await addCustom(page, "decisions", { name, baseUrl: origin, model: DECISION_MODEL })
+    await chooseActive(page, "decisions", first)
+    await expect(page.getByTestId("models-notice")).toContainText(NOW_IN_USE)
+
+    await page.goto("/hub/credentials")
+    await expect(card(first).getByTestId("hub-model-used-here")).toHaveText(USED_ON_THIS_HUB)
+    await manage(second, true, hubModelWords("decisions", first).review.on, "on")
+    await expect(card(second).getByTestId("hub-model-used-here")).toHaveText(USED_ON_THIS_HUB)
+    await expect(card(first).getByTestId("hub-model-used-here")).toHaveCount(0)
+    await manage(second, false, hubModelWords("decisions", second).review.off, "off")
+    await expect(page.getByTestId("hub-model-used-here")).toHaveCount(0)
+
+    await page.goto(MODELS_PAGE)
+    await expect(page.getByTestId("model-in-use")).toHaveCount(0)
+    for (const name of [first, second]) await remove(page, page.locator(`[data-endpoint="${name}"]`))
   } finally {
     server.close()
   }
