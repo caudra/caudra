@@ -845,15 +845,18 @@ impl Manager {
                 limit,
             } => match fire_id {
                 Some(fire_id) => self.firing(fire_id, FiringScope::Session).await,
-                None => store
-                    .load_firings(
-                        name,
-                        limit
-                            .unwrap_or(DEFAULT_HISTORY_FIRINGS)
-                            .min(MAX_HISTORY_FIRINGS),
-                    )
-                    .await
-                    .map(HookResponse::Firings),
+                None => {
+                    let limit = limit
+                        .unwrap_or(DEFAULT_HISTORY_FIRINGS)
+                        .min(MAX_HISTORY_FIRINGS);
+                    let firings = store.load_firings(name.clone(), limit).await?;
+                    match name {
+                        Some(name) if firings.is_empty() && self.snapshot(&name).is_none() => {
+                            Err(HookError::UnknownHook { name })
+                        }
+                        _ => Ok(HookResponse::Firings(firings)),
+                    }
+                }
             },
         }
     }

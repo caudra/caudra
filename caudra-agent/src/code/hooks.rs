@@ -844,7 +844,7 @@ mod tests {
     use caudra_hooks::HOOKS_SKILL;
     use caudra_hooks::host::DeliveryMode;
     use caudra_hooks::meta::MAX_SOURCE_BYTES;
-    use caudra_hooks::snapshot::ArmOrigin;
+    use caudra_hooks::snapshot::{ArmOrigin, FiringStatus, HookState};
     use caudra_storage::sessions::SessionDatabase;
     use futures_lite::future;
     use serde_json::{Map, Value, json};
@@ -859,10 +859,10 @@ mod tests {
     };
     use crate::code::gateway::{BLOCKED_IN_PLAN, Gateway};
     use crate::code::names::HOOK_MODULE;
-    use crate::code::runner::{ScriptCall, ScriptErrorKind, ScriptHost, ScriptReply};
+    use crate::code::runner::{ErrorCode, ScriptCall, ScriptErrorKind, ScriptHost, ScriptReply};
     use crate::hooks::authorization::{ArmAuthorization, arm_tool};
     use crate::hooks::manager::{RATE_ABOVE_CONFIG, TURN_LIMIT_ABOVE_CONFIG};
-    use crate::hooks::testing::HookFixture;
+    use crate::hooks::testing::{HookFixture, until};
     use crate::permissions::{
         PermissionAnswer, PermissionManager, PermissionMode, PermissionRequest,
     };
@@ -908,6 +908,9 @@ mod tests {
     const MISSING_FILE: &str = "missing.ts";
     const MKFIFO: &str = "mkfifo";
     const HOOKS_FOLDER: &str = "hooks/**";
+    const UNKNOWN_HOOK: &str = "never-registered";
+    const ARMED_FIELDS: &str = r#"triggers: [{ kind: "armed" }]"#;
+    const FIRINGS: usize = 2;
 
     /// How the session's permissions settle a `hooks.arm` call.
     #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1342,6 +1345,61 @@ mod tests {
             );
             runtime.shutdown().await;
         });
+    }
+
+    #[test_case(DISARM ; "disarm")]
+    #[test_case(HISTORY ; "history")]
+    fn an_unknown_id_is_not_found(member: &str) {
+        smol::block_on(async {
+            let fixture = HookFixture::default();
+            let runtime = fixture.spawn(&[]).await;
+            let armer = Armer::new(&fixture, AgentMode::Build, PermissionMode::Ask, None);
+
+            let error = armer
+                .call(member, vec![json!(UNKNOWN_HOOK)])
+                .await
+                .unwrap_err();
+
+            assert_eq!(error.code, Some(ErrorCode::NotFound), "{error:?}");
+            assert!(error.message.contains(UNKNOWN_HOOK), "{error:?}");
+            runtime.shutdown().await;
+        });
+    }
+
+    /// Each arming fires an `armed` hook once, and its log keeps each firing a row of its own;
+    /// `limit` keeps the newest.
+    #[test_case(None, FIRINGS ; "every_firing_by_default")]
+    #[test_case(Some(1), 1 ; "the_newest_within_the_limit")]
+    fn history_lists_the_newest_firings_within_the_limit(limit: Option<usize>, listed: usize) {
+        smol::block_on(async {
+            let fixture = HookFixture::default();
+            fixture.script(HOOK_NAME, ARMED_FIELDS, HANDLER);
+            let runtime = fixture.spawn(&[]).await;
+            let handle = runtime.handle();
+            for fired in 1..=FIRINGS {
+                fixture.arm(&handle, HOOK_NAME).await;
+                until(&handle, |state| completed(state) == fired).await;
+            }
+            let armer = Armer::new(&fixture, AgentMode::Build, PermissionMode::Ask, None);
+            let mut args = vec![json!(HOOK_NAME)];
+            args.extend(limit.map(|limit| json!(limit)));
+
+            let history = armer.call(HISTORY, args).await.unwrap();
+
+            let newest = &handle.state().recent[0].fire_id;
+            let firings = history.as_array().unwrap();
+            assert_eq!(firings.len(), listed, "{history}");
+            assert_eq!(&firings[0]["fire_id"], newest, "{history}");
+            runtime.shutdown().await;
+        });
+    }
+
+    fn completed(state: &HookState) -> usize {
+        state
+            .recent
+            .iter()
+            .filter(|firing| firing.status == FiringStatus::Completed)
+            .count()
     }
 
     #[test]
