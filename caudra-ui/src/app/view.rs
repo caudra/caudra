@@ -753,6 +753,7 @@ impl App {
                 fast: self.state.fast,
                 clock_format: self.ui_config.clock_format,
                 lifetime: self.lifetime_usage.as_ref(),
+                project: self.project_usage.as_ref(),
                 credentials: &self.usage_credentials,
                 warming: self
                     .warming_summary

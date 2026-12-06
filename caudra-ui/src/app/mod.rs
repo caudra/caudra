@@ -182,7 +182,7 @@ use crate::components::todo_panel::TodoPanel;
 use crate::components::tools_modal::{ToolsModal, ToolsScope};
 use crate::components::tooltip::{TipArea, Tooltip};
 use crate::components::update_prompt::{UpdateChoice, UpdatePrompt, UpdatePromptAction};
-use crate::components::usage_modal::{UsageFetchState, UsageModal, UsageScope};
+use crate::components::usage_modal::{ProjectSpend, UsageFetchState, UsageModal, UsageScope};
 use crate::components::which_key::WhichKey;
 use crate::components::workbench::{
     MediaChanges, paint_image, paint_markdown, styles as workbench_styles,
@@ -265,6 +265,7 @@ use caudra_storage::input_history::InputHistory;
 use caudra_storage::media::MediaStore;
 use caudra_storage::tool_ledger::{ToolLedger, ToolStats};
 use caudra_storage::usage_ledger::{LedgerPurpose, LifetimeUsage, UsageLedger};
+use caudra_storage::usage_place;
 use caudra_storage::view::ViewMode;
 use caudra_terminal_host::status::{BlockKind, PaneMetadata, PaneState, PaneStatus};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent, MouseEventKind};
@@ -626,6 +627,9 @@ pub struct App {
     /// Read from the ledger when the modal asks for it, not on every frame:
     /// the table outlives sessions and only grows.
     pub(super) lifetime_usage: Option<LifetimeUsage>,
+    /// The session's repository, read the same way, and again once the
+    /// session runs in another.
+    pub(super) project_usage: Option<ProjectSpend>,
     /// Cache-warming totals for the scope they were read for, re-read when
     /// the modal opens, switches scope or reloads.
     pub(super) warming_summary: Option<(UsageScope, WarmingSummary)>,
@@ -1119,6 +1123,7 @@ impl App {
             tools_preview_cache: ToolsPreviewCache::default(),
             tools_preview_source: None,
             lifetime_usage: None,
+            project_usage: None,
             warming_summary: None,
             tool_stats: None,
             goal_panel: GoalPanel::default(),
@@ -7784,26 +7789,57 @@ impl App {
         dirty
     }
 
-    /// Reads the ledger the first time the lifetime view is asked for. A
-    /// failure leaves `None`, which the modal renders as unavailable rather
-    /// than as zero spend.
+    /// Reads the ledger the first time the project or lifetime view is asked
+    /// for. A failure leaves `None`, which the modal renders as unavailable
+    /// rather than as zero spend.
     fn load_lifetime_usage(&mut self) {
         self.load_warming_summary();
-        if self.usage_modal.scope() != UsageScope::Lifetime || self.lifetime_usage.is_some() {
-            return;
-        }
-        match UsageLedger::open(&self.storage).and_then(|ledger| ledger.lifetime()) {
-            Ok(lifetime) => self.lifetime_usage = Some(lifetime),
-            Err(error) => tracing::warn!(%error, "lifetime usage unavailable"),
+        match self.usage_modal.scope() {
+            UsageScope::Project => self.load_project_usage(),
+            UsageScope::Lifetime if self.lifetime_usage.is_none() => {
+                match UsageLedger::open(&self.storage).and_then(|ledger| ledger.lifetime()) {
+                    Ok(lifetime) => self.lifetime_usage = Some(lifetime),
+                    Err(error) => tracing::warn!(%error, "lifetime usage unavailable"),
+                }
+            }
+            UsageScope::Session | UsageScope::Lifetime => {}
         }
     }
 
+    /// The repository holding the session's directory, so a session in a
+    /// worktree reads the spend of every checkout of it.
+    fn load_project_usage(&mut self) {
+        let root = &usage_place::place(&self.state.session.cwd).project;
+        if self
+            .project_usage
+            .as_ref()
+            .is_some_and(|loaded| loaded.root == *root)
+        {
+            return;
+        }
+        self.project_usage = match UsageLedger::open(&self.storage)
+            .and_then(|ledger| ledger.project_lifetime(root))
+        {
+            Ok(usage) => Some(ProjectSpend {
+                root: root.clone(),
+                usage,
+            }),
+            Err(error) => {
+                tracing::warn!(%error, project = %root, "project usage unavailable");
+                None
+            }
+        };
+    }
+
+    /// `CacheWarmLedger` offers no summary of one project, so that view shows
+    /// none rather than every project's.
     fn load_warming_summary(&mut self) {
         let scope = self.usage_modal.scope();
-        if self
-            .warming_summary
-            .as_ref()
-            .is_some_and(|(loaded, _)| *loaded == scope)
+        if scope == UsageScope::Project
+            || self
+                .warming_summary
+                .as_ref()
+                .is_some_and(|(loaded, _)| *loaded == scope)
         {
             return;
         }
@@ -7822,6 +7858,7 @@ impl App {
     /// Rereads what `/usage` shows, as `Ctrl+R` or a click on its hint asks.
     pub(super) fn reload_usage(&mut self) -> Vec<Action> {
         self.lifetime_usage = None;
+        self.project_usage = None;
         self.warming_summary = None;
         self.load_lifetime_usage();
         vec![Action::RefreshUsage]
@@ -7846,13 +7883,13 @@ impl App {
     /// than as no activity.
     fn load_tool_stats(&mut self) {
         self.tool_stats = None;
-        let cwd = match self.tools_modal.scope() {
-            ToolsScope::Project => Some(self.state.session.cwd.clone()),
+        let project = match self.tools_modal.scope() {
+            ToolsScope::Project => Some(usage_place::place(&self.state.session.cwd)),
             ToolsScope::Global => None,
             ToolsScope::Inventory | ToolsScope::Session => return,
         };
-        let stats = ToolLedger::open(&self.storage).and_then(|ledger| match &cwd {
-            Some(cwd) => ledger.project(cwd),
+        let stats = ToolLedger::open(&self.storage).and_then(|ledger| match &project {
+            Some(place) => ledger.project(&place.project),
             None => ledger.lifetime(),
         });
         match stats {

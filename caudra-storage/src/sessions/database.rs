@@ -3698,14 +3698,14 @@ impl SessionDatabase {
     pub fn tool_buckets(
         &self,
         since: Option<i64>,
-        cwd: Option<&str>,
+        project: Option<&str>,
     ) -> Result<Vec<ToolBucket>, SessionError> {
         let mut statement = self.connection.prepare(&format!(
             "SELECT {TOOL_BUCKET_COLUMNS} FROM tool_ledger \
-             WHERE (?1 IS NULL OR bucket_start >= ?1) AND (?2 IS NULL OR cwd = ?2) \
+             WHERE (?1 IS NULL OR bucket_start >= ?1) AND (?2 IS NULL OR project = ?2) \
              ORDER BY bucket_start DESC, tool ASC, source ASC, cwd ASC, outcome ASC"
         ))?;
-        let mut rows = statement.query(params![since, cwd])?;
+        let mut rows = statement.query(params![since, project])?;
         let mut buckets = Vec::new();
         while let Some(row) = rows.next()? {
             buckets.push(tool_bucket_from_row(row)?);

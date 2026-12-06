@@ -2,6 +2,8 @@ use std::array;
 use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsStr;
+use std::path::Path;
 
 use arc_swap::ArcSwapOption;
 
@@ -14,7 +16,7 @@ use caudra_providers::{
 };
 use caudra_storage::cache_warming::{EpisodeKind, EpisodeOutcome, WarmingSummary};
 use caudra_storage::sessions::StoredTokenUsage;
-use caudra_storage::usage_ledger::{LifetimeUsage, UsageSlice};
+use caudra_storage::usage_ledger::{LifetimeUsage, ProjectUsage, UsageSlice};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
@@ -37,9 +39,16 @@ use crate::theme::{self, Theme};
 
 const TITLE: &str = " Token usage ";
 const CREDENTIALS_TITLE: &str = "Credentials";
+const PROJECT_TITLE: &str = " Token usage - project ";
 const LIFETIME_TITLE: &str = " Token usage - lifetime ";
 const SLICE_LIMIT: usize = 8;
+/// Worktrees listed under a project in the lifetime view, dearest first.
+const WORKTREE_LIMIT: usize = 3;
+const WORKTREE_INDENT: &str = "  ";
+const MAIN_CHECKOUT: &str = "main checkout";
 const TIP_RELOAD: &str = "Rereads recorded spend and the provider's usage limits";
+const TIP_PROJECT: &str =
+    "Shows spend across every session in this repository, its worktrees included";
 const TIP_LIFETIME: &str = "Shows spend across every session and project ever recorded";
 const TIP_SESSION: &str = "Shows the spend of this session alone";
 const TIP_MORE: &str = "Shows every row of the lists cut at ";
@@ -59,7 +68,9 @@ pub(crate) const EXPAND_KEY: Bind = Bind {
 };
 const NO_LEDGER: &str = "no spend recorded yet";
 const LEDGER_UNAVAILABLE: &str = "lifetime spend unavailable";
-/// Switches the modal between this session and everything ever recorded.
+const PROJECT_UNAVAILABLE: &str = "project spend unavailable";
+/// Cycles the modal through this session, its project, and everything ever
+/// recorded.
 pub(crate) const SCOPE_KEY: Bind = key::SCOPE;
 const PREFIX: &str = "  ";
 const MODEL_COL_MIN: usize = 16;
@@ -118,7 +129,13 @@ const TIP_CREDENTIALS: &str = "Where each of this provider's credentials stands 
 const TIP_PURPOSE: &str = "Why Caudra called the model: chat is the conversation, the rest is work Caudra did on your behalf";
 const TIP_PER_CREDENTIAL: &str =
     "Turns recorded before Caudra tracked credentials have none and stay out of this list";
-const TIP_PER_PROJECT: &str = "Spend by the directory each session ran in";
+const TIP_PER_PROJECT: &str = "Spend by repository. Worktrees and subdirectories count toward their repository, and the costliest worktrees are listed under it";
+const TIP_PER_WORKTREE: &str =
+    "Spend by checkout of this repository: its main checkout and each linked worktree";
+const TIP_PROJECT_NAME: &str =
+    "Every session in this repository: its main checkout, its worktrees, and their subdirectories";
+const TIP_MORE_WORKTREES: &str =
+    "Worktrees with less spend, already counted in the repository's row";
 const TIP_SHOW_ALL: &str = "Shows every row of this list";
 const TIP_FOLD: &str = "Folds this list back to its costliest ";
 const TIP_TOGGLE_CLICK: &str = "Click, or press ";
@@ -219,13 +236,56 @@ impl UsageFetchState {
     }
 }
 
-/// Which of the two answers the modal is showing: what this session spent, or
-/// what every session ever spent.
+/// Which answer the modal is showing: what this session spent, what every
+/// session in its repository spent, or what every session ever spent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum UsageScope {
     #[default]
     Session,
+    Project,
     Lifetime,
+}
+
+impl UsageScope {
+    fn next(self) -> Self {
+        match self {
+            Self::Session => Self::Project,
+            Self::Project => Self::Lifetime,
+            Self::Lifetime => Self::Session,
+        }
+    }
+
+    fn title(self) -> &'static str {
+        match self {
+            Self::Session => TITLE,
+            Self::Project => PROJECT_TITLE,
+            Self::Lifetime => LIFETIME_TITLE,
+        }
+    }
+
+    /// The gloss beside the scope key, naming the view it moves to.
+    fn hint(self) -> &'static str {
+        match self {
+            Self::Session => " project ",
+            Self::Project => " lifetime ",
+            Self::Lifetime => " session ",
+        }
+    }
+
+    /// What the view the hint moves to counts.
+    fn tip(self) -> &'static str {
+        match self {
+            Self::Session => TIP_PROJECT,
+            Self::Project => TIP_LIFETIME,
+            Self::Lifetime => TIP_SESSION,
+        }
+    }
+}
+
+/// One repository's recorded spend, and the main checkout it was read for.
+pub struct ProjectSpend {
+    pub root: String,
+    pub usage: LifetimeUsage,
 }
 
 pub struct UsageModalContext<'a> {
@@ -246,6 +306,8 @@ pub struct UsageModalContext<'a> {
     /// `None` when the ledger could not be read, which is different from an
     /// empty ledger and says so.
     pub lifetime: Option<&'a LifetimeUsage>,
+    /// The session's repository, `None` when the ledger could not be read.
+    pub project: Option<&'a ProjectSpend>,
     /// Every credential of the model's provider, the one requests go to first.
     /// Listed only once there are two.
     pub credentials: &'a [CredentialStatus],
@@ -299,6 +361,7 @@ enum LifetimeSection {
     Credential,
     Model,
     Project,
+    Worktree,
     Month,
 }
 
@@ -501,10 +564,7 @@ impl UsageModal {
     }
 
     fn toggle_scope(&mut self) {
-        self.scope = match self.scope {
-            UsageScope::Session => UsageScope::Lifetime,
-            UsageScope::Lifetime => UsageScope::Session,
-        };
+        self.scope = self.scope.next();
         self.scroll.reset();
     }
 
@@ -586,15 +646,16 @@ impl UsageModal {
             self.toggle_scope();
             return;
         }
-        if self.scope == UsageScope::Lifetime && EXPAND_KEY.matches(key_event) {
+        if self.scope != UsageScope::Session && EXPAND_KEY.matches(key_event) {
             self.flip_all_sections();
             return;
         }
         self.scroll.handle_key(key_event);
     }
 
-    /// `Ctrl+R reload`, the scope to switch to, and in lifetime scope with a
-    /// capped breakdown, `e more` or `e less`. Records what each control does.
+    /// `Ctrl+R reload`, the scope to switch to, and in project or lifetime
+    /// scope with a capped breakdown, `e more` or `e less`. Records what each
+    /// control does.
     fn title_line(&mut self, theme: &Theme) -> FooterLine {
         let mut line = FooterLine::default();
         let mut actions = Vec::new();
@@ -605,11 +666,7 @@ impl UsageModal {
         };
         line.text(" ", theme.tool_dim);
         control(&mut line, key::REFRESH, " reload ", TitleAction::Reload);
-        let scope = match self.scope {
-            UsageScope::Session => " lifetime ",
-            UsageScope::Lifetime => " session ",
-        };
-        control(&mut line, SCOPE_KEY, scope, TitleAction::Scope);
+        control(&mut line, SCOPE_KEY, self.scope.hint(), TitleAction::Scope);
         if !self.toggle_sections.is_empty() {
             let expand = match self.expanded.is_empty() {
                 true => " more ",
@@ -626,10 +683,7 @@ impl UsageModal {
         self.title.tip(TipKey::TitleHint, |index| {
             let (meaning, bind) = match self.title_actions.get(index)? {
                 TitleAction::Reload => (TIP_RELOAD.into(), key::REFRESH),
-                TitleAction::Scope => match self.scope {
-                    UsageScope::Session => (TIP_LIFETIME.into(), SCOPE_KEY),
-                    UsageScope::Lifetime => (TIP_SESSION.into(), SCOPE_KEY),
-                },
+                TitleAction::Scope => (self.scope.tip().into(), SCOPE_KEY),
                 TitleAction::Expand => match self.expanded.is_empty() {
                     true => (format!("{TIP_MORE}{SLICE_LIMIT}"), EXPAND_KEY),
                     false => (format!("{TIP_LESS}{SLICE_LIMIT}"), EXPAND_KEY),
@@ -651,6 +705,10 @@ impl UsageModal {
                 let (content, refresh_row) = build_lines(ctx, self.quota.get(), &theme);
                 (content, refresh_row, Vec::new())
             }
+            UsageScope::Project => {
+                let (content, toggles) = build_project_lines(ctx.project, &self.expanded, &theme);
+                (content, None, toggles)
+            }
             UsageScope::Lifetime => {
                 let (content, toggles) = build_lifetime_lines(ctx.lifetime, &self.expanded, &theme);
                 (content, None, toggles)
@@ -661,10 +719,7 @@ impl UsageModal {
 
         let total = lines.len() as u16;
         let modal = Modal {
-            title: match self.scope {
-                UsageScope::Session => TITLE,
-                UsageScope::Lifetime => LIFETIME_TITLE,
-            },
+            title: self.scope.title(),
             width_percent: 70,
             max_height_percent: 70,
         };
@@ -985,157 +1040,350 @@ fn breakdown_table(
     lines
 }
 
+/// A breakdown of recorded spend, before its cap.
+struct SliceSection<'a> {
+    heading: &'static str,
+    tip: Option<&'static str>,
+    rows: Vec<SliceRow<'a>>,
+    /// Entries it takes to earn its heading.
+    min_entries: usize,
+    /// `None` for a list short enough to always show whole.
+    section: Option<LifetimeSection>,
+}
+
+/// One row of a breakdown: an entry, or a worktree nested under the project
+/// entry above it.
+struct SliceRow<'a> {
+    label: &'a str,
+    slice: &'a UsageSlice,
+    nested: bool,
+    /// Nested rows left out after this one, counted on a line of their own.
+    more: usize,
+}
+
+impl<'a> SliceRow<'a> {
+    fn entry(slice: &'a UsageSlice) -> Self {
+        Self {
+            label: &slice.label,
+            slice,
+            nested: false,
+            more: 0,
+        }
+    }
+
+    fn label_width(&self) -> usize {
+        let indent = if self.nested {
+            WORKTREE_INDENT.len()
+        } else {
+            0
+        };
+        indent + self.label.chars().count()
+    }
+}
+
+fn entries(slices: &[UsageSlice]) -> Vec<SliceRow<'_>> {
+    slices.iter().map(SliceRow::entry).collect()
+}
+
+/// Whether a project's spend reaches past its main checkout.
+fn has_linked_worktrees(project: &ProjectUsage) -> bool {
+    project
+        .worktrees
+        .iter()
+        .any(|worktree| worktree.label != project.usage.label)
+}
+
+/// A checkout's directory name, or what a main checkout is called.
+fn worktree_label<'a>(worktree: &'a UsageSlice, project: &str) -> &'a str {
+    if worktree.label == project {
+        MAIN_CHECKOUT
+    } else {
+        directory_name(&worktree.label)
+    }
+}
+
+fn directory_name(path: &str) -> &str {
+    Path::new(path)
+        .file_name()
+        .and_then(OsStr::to_str)
+        .unwrap_or(path)
+}
+
+/// Each project, and under one that ran in linked worktrees its costliest
+/// few. A cap hides worktrees only when it hides at least two.
+fn project_rows(projects: &[ProjectUsage]) -> Vec<SliceRow<'_>> {
+    let mut rows = Vec::new();
+    for project in projects {
+        rows.push(SliceRow::entry(&project.usage));
+        if !has_linked_worktrees(project) {
+            continue;
+        }
+        let worktrees = &project.worktrees;
+        let shown = match worktrees.len() > WORKTREE_LIMIT + 1 {
+            true => WORKTREE_LIMIT,
+            false => worktrees.len(),
+        };
+        rows.extend(
+            worktrees[..shown]
+                .iter()
+                .enumerate()
+                .map(|(index, worktree)| SliceRow {
+                    label: worktree_label(worktree, &project.usage.label),
+                    slice: worktree,
+                    nested: true,
+                    more: if index + 1 == shown {
+                        worktrees.len() - shown
+                    } else {
+                        0
+                    },
+                }),
+        );
+    }
+    rows
+}
+
+fn worktree_rows(project: &ProjectUsage) -> Vec<SliceRow<'_>> {
+    project
+        .worktrees
+        .iter()
+        .map(|worktree| SliceRow {
+            label: worktree_label(worktree, &project.usage.label),
+            ..SliceRow::entry(worktree)
+        })
+        .collect()
+}
+
+/// The breakdowns both ledger views share, with `places` after the models:
+/// projects in the lifetime view, worktrees in a project's.
+fn ledger_sections<'a>(
+    usage: &'a LifetimeUsage,
+    places: SliceSection<'a>,
+) -> [SliceSection<'a>; 6] {
+    // A lone provider row only restates the totals line above it, rate and
+    // all, so that fold alone has to earn its heading with a second row.
+    // Purposes have no section: there are few enough to always show whole.
+    [
+        SliceSection {
+            heading: "Per provider",
+            tip: None,
+            rows: entries(&usage.by_provider),
+            min_entries: 2,
+            section: Some(LifetimeSection::Provider),
+        },
+        SliceSection {
+            heading: "Per credential",
+            tip: Some(TIP_PER_CREDENTIAL),
+            rows: entries(&usage.by_credential),
+            min_entries: 2,
+            section: Some(LifetimeSection::Credential),
+        },
+        SliceSection {
+            heading: "Per model",
+            tip: None,
+            rows: entries(&usage.by_model),
+            min_entries: 1,
+            section: Some(LifetimeSection::Model),
+        },
+        places,
+        SliceSection {
+            heading: "Per purpose",
+            tip: Some(TIP_PURPOSE),
+            rows: entries(&usage.by_purpose),
+            min_entries: 1,
+            section: None,
+        },
+        SliceSection {
+            heading: "Per month",
+            tip: None,
+            rows: entries(&usage.by_month),
+            min_entries: 1,
+            section: Some(LifetimeSection::Month),
+        },
+    ]
+}
+
+fn dim_note(text: &str, theme: &Theme) -> Line<'static> {
+    Line::from(Span::styled(format!("{PREFIX}{text}"), theme.status_dim))
+}
+
 /// The lines, and the rows that expand or collapse a capped section.
 fn build_lifetime_lines(
     lifetime: Option<&LifetimeUsage>,
     expanded: &HashSet<LifetimeSection>,
-    theme: &crate::theme::Theme,
+    theme: &Theme,
+) -> (Content, Vec<(usize, LifetimeSection)>) {
+    let Some(lifetime) = lifetime else {
+        let mut lines = Content::default();
+        lines.push(dim_note(LEDGER_UNAVAILABLE, theme));
+        return (lines, Vec::new());
+    };
+    let title = Line::from(Span::styled(
+        format!("{PREFIX}All time"),
+        theme.keybind_section,
+    ));
+    let projects = SliceSection {
+        heading: "Per project",
+        tip: Some(TIP_PER_PROJECT),
+        rows: project_rows(&lifetime.by_project),
+        min_entries: 1,
+        section: Some(LifetimeSection::Project),
+    };
+    ledger_lines(
+        title.into(),
+        lifetime,
+        ledger_sections(lifetime, projects),
+        expanded,
+        theme,
+    )
+}
+
+/// [`build_lifetime_lines`] for the session's repository, named by its
+/// directory, with its worktrees in place of the projects.
+fn build_project_lines(
+    project: Option<&ProjectSpend>,
+    expanded: &HashSet<LifetimeSection>,
+    theme: &Theme,
+) -> (Content, Vec<(usize, LifetimeSection)>) {
+    let Some(project) = project else {
+        let mut lines = Content::default();
+        lines.push(dim_note(PROJECT_UNAVAILABLE, theme));
+        return (lines, Vec::new());
+    };
+    let usage = &project.usage;
+    let name = directory_name(&project.root);
+    let mut title = TippedLine::default();
+    title
+        .push(Span::styled(PREFIX, theme.keybind_section))
+        .tipped(
+            Span::styled(name.to_owned(), theme.keybind_section),
+            TIP_PROJECT_NAME,
+        );
+    if name != project.root {
+        title.push(Span::styled(
+            format!("{}{}", " ".repeat(COL_GAP), project.root),
+            theme.status_dim,
+        ));
+    }
+    let worktrees = SliceSection {
+        heading: "Per worktree",
+        tip: Some(TIP_PER_WORKTREE),
+        rows: usage
+            .by_project
+            .first()
+            .filter(|project| has_linked_worktrees(project))
+            .map(worktree_rows)
+            .unwrap_or_default(),
+        min_entries: 1,
+        section: Some(LifetimeSection::Worktree),
+    };
+    ledger_lines(
+        title,
+        usage,
+        ledger_sections(usage, worktrees),
+        expanded,
+        theme,
+    )
+}
+
+/// Totals under `title`, then each section that earns its heading, capped
+/// unless `expanded` holds it.
+fn ledger_lines<'a>(
+    title: TippedLine,
+    usage: &'a LifetimeUsage,
+    sections: impl IntoIterator<Item = SliceSection<'a>>,
+    expanded: &HashSet<LifetimeSection>,
+    theme: &Theme,
 ) -> (Content, Vec<(usize, LifetimeSection)>) {
     let fg = Style::new().fg(theme.foreground);
     let mut lines = Content::default();
-    let Some(lifetime) = lifetime else {
-        lines.push(Line::from(Span::styled(
-            format!("{PREFIX}{LEDGER_UNAVAILABLE}"),
-            theme.status_dim,
-        )));
-        return (lines, Vec::new());
-    };
-    if lifetime.is_empty() {
-        lines.push(Line::from(Span::styled(
-            format!("{PREFIX}{NO_LEDGER}"),
-            theme.status_dim,
-        )));
+    lines.push_tipped(title);
+    if usage.is_empty() {
+        lines.push(dim_note(NO_LEDGER, theme));
         return (lines, Vec::new());
     }
 
-    let covered = covered_spend(Some(lifetime.subscription_cost));
+    let covered = covered_spend(Some(usage.subscription_cost));
     let totals = headline(
         [
-            (
-                "base in",
-                format_tokens(lifetime.input),
-                NUM_COL,
-                TIP_BASE_IN,
-            ),
-            ("out", format_tokens(lifetime.output), NUM_COL, TIP_OUT),
+            ("base in", format_tokens(usage.input), NUM_COL, TIP_BASE_IN),
+            ("out", format_tokens(usage.output), NUM_COL, TIP_OUT),
             (
                 "cache",
-                format_tokens(lifetime.cache_read + lifetime.cache_creation),
+                format_tokens(usage.cache_read + usage.cache_creation),
                 NUM_COL,
                 TIP_CACHE,
             ),
             (
                 "total",
-                format_tokens(lifetime.total_tokens()),
+                format_tokens(usage.total_tokens()),
                 NUM_COL,
                 TIP_TOTAL,
             ),
             (
                 "hit",
-                format_hit_rate(lifetime.cache_hit_rate()),
+                format_hit_rate(usage.cache_hit_rate()),
                 RATE_COL,
                 TIP_HIT,
             ),
-            ("turns", lifetime.turns().to_string(), NUM_COL, TIP_TURNS),
+            ("turns", usage.turns().to_string(), NUM_COL, TIP_TURNS),
         ],
         theme,
     );
-    lines.push(Line::from(Span::styled(
-        format!("{PREFIX}All time"),
-        theme.keybind_section,
-    )));
     lines.extend(spend_lines(
         totals,
-        Some(lifetime.cost),
+        Some(usage.cost),
         covered,
         LIFETIME_DECIMALS,
         theme,
     ));
-    if lifetime.ephemeral_cost > 0.0 {
+    if usage.ephemeral_cost > 0.0 {
         lines.push_tipped(tipped_note(
-            format!("of which ephemeral runs: ${:.2}", lifetime.ephemeral_cost),
+            format!("of which ephemeral runs: ${:.2}", usage.ephemeral_cost),
             TIP_EPHEMERAL,
             theme.status_dim,
         ));
     }
-    if lifetime.unpriced_turns > 0 {
+    if usage.unpriced_turns > 0 {
         lines.push_tipped(tipped_note(
             format!(
                 "{} turns had no price, so the total is a floor",
-                lifetime.unpriced_turns
+                usage.unpriced_turns
             ),
             TIP_UNPRICED,
             theme.status_dim,
         ));
     }
 
-    // A lone provider row only restates the all-time line above it, rate and
-    // all, so that fold alone has to earn its heading with a second row.
-    // Purposes have no section: there are few enough to always show whole.
     let mut toggles = Vec::new();
-    let projects: Vec<UsageSlice> = lifetime
-        .by_project
-        .iter()
-        .map(|project| project.usage.clone())
-        .collect();
-    for (heading, tip, slices, min_rows, section) in [
-        (
-            "Per provider",
-            None,
-            &lifetime.by_provider,
-            2,
-            Some(LifetimeSection::Provider),
-        ),
-        (
-            "Per credential",
-            Some(TIP_PER_CREDENTIAL),
-            &lifetime.by_credential,
-            2,
-            Some(LifetimeSection::Credential),
-        ),
-        (
-            "Per model",
-            None,
-            &lifetime.by_model,
-            1,
-            Some(LifetimeSection::Model),
-        ),
-        (
-            "Per project",
-            Some(TIP_PER_PROJECT),
-            &projects,
-            1,
-            Some(LifetimeSection::Project),
-        ),
-        (
-            "Per purpose",
-            Some(TIP_PURPOSE),
-            &lifetime.by_purpose,
-            1,
-            None,
-        ),
-        (
-            "Per month",
-            None,
-            &lifetime.by_month,
-            1,
-            Some(LifetimeSection::Month),
-        ),
-    ] {
-        if slices.len() < min_rows {
+    for SliceSection {
+        heading,
+        tip,
+        rows,
+        min_entries,
+        section,
+    } in sections
+    {
+        let entries = rows.iter().filter(|row| !row.nested).count();
+        if entries < min_entries {
             continue;
         }
         lines.push(Line::default());
         lines.push_tipped(section_heading(heading, tip, theme));
-        let section = section.filter(|_| slices.len() > COLLAPSE_ABOVE);
+        let section = section.filter(|_| entries > COLLAPSE_ABOVE);
         let shown = match section {
             Some(section) if !expanded.contains(&section) => SLICE_LIMIT,
-            _ => slices.len(),
+            _ => entries,
         };
-        lines.extend(slice_rows(&slices[..shown], fg, theme.status_dim));
+        let end = rows
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| !row.nested)
+            .nth(shown)
+            .map_or(rows.len(), |(index, _)| index);
+        lines.extend(slice_rows(&rows[..end], fg, theme.status_dim));
         if let Some(section) = section {
             toggles.push((lines.len(), section));
-            let (label, meaning) = match slices.len() - shown {
+            let (label, meaning) = match entries - shown {
                 0 => (SHOW_LESS.to_owned(), format!("{TIP_FOLD}{SLICE_LIMIT}")),
                 hidden => (format!("... and {hidden} more"), TIP_SHOW_ALL.to_owned()),
             };
@@ -1154,16 +1402,16 @@ fn build_lifetime_lines(
 }
 
 /// Lifetime rows have no header, so each figure explains its own column.
-fn slice_rows(slices: &[UsageSlice], fg: Style, dim: Style) -> Content {
-    let label_w = slices
+fn slice_rows(rows: &[SliceRow], fg: Style, dim: Style) -> Content {
+    let label_w = rows
         .iter()
-        .map(|slice| slice.label.chars().count())
+        .map(SliceRow::label_width)
         .max()
         .unwrap_or(0)
         .max(MODEL_COL_MIN);
-    let cells: Vec<_> = slices
+    let cells: Vec<_> = rows
         .iter()
-        .map(|slice| {
+        .map(|SliceRow { slice, .. }| {
             [
                 table_tokens(slice.tokens),
                 slice.turns.to_string(),
@@ -1177,10 +1425,19 @@ fn slice_rows(slices: &[UsageSlice], fg: Style, dim: Style) -> Content {
     let [token_w, turns_w, cost_w] = column_widths(&cells, [NUM_COL, TURNS_COL, LIFETIME_COST_COL]);
     let gap = || Span::raw(" ".repeat(COL_GAP));
     let mut lines = Content::default();
-    for (slice, [tokens, turns, cost]) in slices.iter().zip(&cells) {
+    for (row, [tokens, turns, cost]) in rows.iter().zip(&cells) {
+        let slice = row.slice;
+        let (indent, label_style) = match row.nested {
+            true => (WORKTREE_INDENT, dim),
+            false => ("", fg),
+        };
+        let width = label_w - indent.len();
         let mut line = TippedLine::default();
         line.push(Span::raw(PREFIX))
-            .push(Span::styled(format!("{:<label_w$}", slice.label), fg))
+            .push(Span::styled(
+                format!("{indent}{:<width$}", row.label),
+                label_style,
+            ))
             .push(gap())
             .tipped(Span::styled(format!("{tokens:>token_w$}"), fg), TIP_TOKENS)
             .push(gap())
@@ -1208,6 +1465,13 @@ fn slice_rows(slices: &[UsageSlice], fg: Style, dim: Style) -> Content {
                 TIP_COST,
             );
         lines.push_tipped(line);
+        if row.more > 0 {
+            lines.push_tipped(tipped_note(
+                format!("{WORKTREE_INDENT}+{} more", row.more),
+                TIP_MORE_WORKTREES,
+                dim,
+            ));
+        }
     }
     lines
 }
@@ -1769,7 +2033,6 @@ mod tests {
     use crate::repaint::expect::{OWED, QUIET};
     use caudra_providers::UsageLimit;
     use caudra_storage::cache_warming::{EpisodeOutcome, WarmingTotals};
-    use caudra_storage::usage_ledger::ProjectUsage;
     use caudra_workbench::scroll::{SCROLLBAR_STEP_FORWARD, SCROLLBAR_THUMB_HORIZONTAL};
     use crossterm::event::KeyModifiers;
     use ratatui::buffer::Buffer;
@@ -1826,6 +2089,14 @@ mod tests {
     const BASE_INPUT_LABEL: &str = "base in";
     const LIFETIME_MODEL: &str = "anthropic/claude-opus-5";
     const LIFETIME_PROJECT: &str = "/home/dev/caudra";
+    const PROJECT_NAME: &str = "caudra";
+    const WORKTREES_DIR: &str = "/home/dev/worktrees/caudra";
+    const WORKTREE_NAME: &str = "feature";
+    const WORKTREE_HEADING: &str = "Per worktree";
+    const WORKTREES_LISTED: &str =
+        "a project lists its checkouts by name, dearest first, the main checkout as such";
+    const MAIN_ONLY_UNLISTED: &str =
+        "a project with nothing but its main checkout has no worktrees to list";
     const SCOPE_SURVIVES_CLOSE: &str =
         "reopening should not silently change what is being measured";
     const FLOOR_IS_STATED: &str =
@@ -2072,7 +2343,7 @@ mod tests {
             ..UsageSlice::default()
         })
         .collect();
-        let lines = slice_rows(&slices, fg, theme.status_dim).lines;
+        let lines = slice_rows(&entries(&slices), fg, theme.status_dim).lines;
         let expected_costs = if subscription {
             [" \u{2248}120.646", "   \u{2248}0.002", "\u{2248}1000.000"]
         } else {
@@ -2104,8 +2375,12 @@ mod tests {
         if mixed {
             slices[0].subscription_cost = SUBSCRIPTION_COST;
         }
-        let visible =
-            slice_rows(&slices, Style::new().fg(theme.foreground), theme.status_dim).lines;
+        let visible = slice_rows(
+            &entries(&slices),
+            Style::new().fg(theme.foreground),
+            theme.status_dim,
+        )
+        .lines;
         let wide = UsageSlice {
             label: LONG_MODEL.to_owned(),
             tokens: u64::MAX,
@@ -2177,6 +2452,39 @@ mod tests {
         )
     }
 
+    fn project_spend(usage: LifetimeUsage) -> ProjectSpend {
+        ProjectSpend {
+            root: LIFETIME_PROJECT.to_owned(),
+            usage,
+        }
+    }
+
+    fn project_texts(project: Option<&ProjectSpend>) -> Vec<String> {
+        line_texts(
+            &build_project_lines(project, &HashSet::new(), &crate::theme::current())
+                .0
+                .lines,
+        )
+    }
+
+    /// One project whose checkouts are its main checkout and `linked`
+    /// worktrees, dearest first, each costing less than the one before.
+    fn checkouts(linked: usize) -> ProjectUsage {
+        let mut worktrees: Vec<UsageSlice> = (0..linked)
+            .map(|index| {
+                slice(
+                    &format!("{WORKTREES_DIR}/{WORKTREE_NAME}-{index}"),
+                    (linked + 1 - index) as f64,
+                )
+            })
+            .collect();
+        worktrees.push(slice(LIFETIME_PROJECT, RECORDED_COST));
+        ProjectUsage {
+            usage: slice(LIFETIME_PROJECT, RECORDED_COST),
+            worktrees,
+        }
+    }
+
     fn line_texts(lines: &[Line<'static>]) -> Vec<String> {
         lines
             .iter()
@@ -2184,18 +2492,31 @@ mod tests {
             .collect()
     }
 
+    /// An open modal on `scope`, reached with the scope key as a reader does.
+    fn opened_at(scope: UsageScope) -> UsageModal {
+        let mut modal = UsageModal::new();
+        modal.toggle();
+        while modal.scope() != scope {
+            modal.handle_key(SCOPE_KEY.to_key_event());
+        }
+        modal
+    }
+
     #[test]
-    fn the_scope_key_swaps_between_this_session_and_every_session() {
+    fn the_scope_key_cycles_session_project_and_lifetime() {
         let mut modal = UsageModal::new();
         modal.toggle();
         assert_eq!(modal.scope(), UsageScope::Session);
 
-        modal.handle_key(SCOPE_KEY.to_key_event());
-        assert_eq!(modal.scope(), UsageScope::Lifetime);
-        assert!(modal.is_open(), "the scope key is not a close key");
-
-        modal.handle_key(SCOPE_KEY.to_key_event());
-        assert_eq!(modal.scope(), UsageScope::Session);
+        for expected in [
+            UsageScope::Project,
+            UsageScope::Lifetime,
+            UsageScope::Session,
+        ] {
+            modal.handle_key(SCOPE_KEY.to_key_event());
+            assert_eq!(modal.scope(), expected);
+            assert!(modal.is_open(), "the scope key is not a close key");
+        }
     }
 
     #[test]
@@ -2208,16 +2529,10 @@ mod tests {
 
     #[test]
     fn the_chosen_scope_outlives_closing_the_modal() {
-        let mut modal = UsageModal::new();
-        modal.toggle();
-        modal.handle_key(SCOPE_KEY.to_key_event());
+        let mut modal = opened_at(UsageScope::Project);
         modal.close();
         modal.toggle();
-        assert_eq!(
-            modal.scope(),
-            UsageScope::Lifetime,
-            "{SCOPE_SURVIVES_CLOSE}"
-        );
+        assert_eq!(modal.scope(), UsageScope::Project, "{SCOPE_SURVIVES_CLOSE}");
     }
 
     #[test]
@@ -2226,6 +2541,99 @@ mod tests {
         assert!(texts.contains(LIFETIME_MODEL), "{texts}");
         assert!(texts.contains(LIFETIME_PROJECT), "{texts}");
         assert!(texts.contains(RECORDED_TEXT), "{texts}");
+    }
+
+    #[test]
+    fn a_project_view_names_its_repository_and_lists_its_worktrees_by_spend() {
+        let usage = LifetimeUsage {
+            by_project: vec![checkouts(2)],
+            ..lifetime()
+        };
+
+        let texts = project_texts(Some(&project_spend(usage)));
+
+        assert_eq!(
+            texts[0],
+            format!(
+                "{PREFIX}{PROJECT_NAME}{}{LIFETIME_PROJECT}",
+                " ".repeat(COL_GAP)
+            )
+        );
+        let heading = texts
+            .iter()
+            .position(|text| text.ends_with(WORKTREE_HEADING))
+            .unwrap_or_else(|| panic!("{WORKTREES_LISTED}: {texts:?}"));
+        let listed: Vec<bool> = texts[heading + 1..heading + 4]
+            .iter()
+            .zip([
+                format!("{PREFIX}{WORKTREE_NAME}-0 "),
+                format!("{PREFIX}{WORKTREE_NAME}-1 "),
+                format!("{PREFIX}{MAIN_CHECKOUT} "),
+            ])
+            .map(|(text, label)| text.starts_with(&label))
+            .collect();
+        assert_eq!(listed, [true; 3], "{WORKTREES_LISTED}: {texts:?}");
+    }
+
+    #[test]
+    fn a_project_with_only_its_main_checkout_lists_no_worktrees() {
+        let usage = LifetimeUsage {
+            by_project: vec![checkouts(0)],
+            ..lifetime()
+        };
+
+        let texts = project_texts(Some(&project_spend(usage))).join("\n");
+
+        assert!(
+            !texts.contains(WORKTREE_HEADING),
+            "{MAIN_ONLY_UNLISTED}: {texts}"
+        );
+        assert!(texts.contains(LIFETIME_MODEL), "{texts}");
+    }
+
+    #[test_case(None, PROJECT_UNAVAILABLE ; "an_unreadable_ledger_says_so")]
+    #[test_case(Some(LifetimeUsage::default()), NO_LEDGER ; "an_empty_project_says_so")]
+    fn a_project_view_without_numbers_explains_why(usage: Option<LifetimeUsage>, expected: &str) {
+        let spend = usage.map(project_spend);
+        let texts = project_texts(spend.as_ref()).join("\n");
+        assert!(texts.contains(expected), "{texts}");
+    }
+
+    #[test_case(0, 0, None ; "main_checkout_only")]
+    #[test_case(2, 3, None ; "every_checkout_fits")]
+    #[test_case(WORKTREE_LIMIT, WORKTREE_LIMIT + 1, None ; "a_cap_never_hides_one")]
+    #[test_case(WORKTREE_LIMIT + HIDDEN_ROWS, WORKTREE_LIMIT, Some(HIDDEN_ROWS + 1) ; "the_rest_are_counted")]
+    fn lifetime_projects_list_their_costliest_worktrees(
+        linked: usize,
+        nested: usize,
+        more: Option<usize>,
+    ) {
+        let usage = LifetimeUsage {
+            by_project: vec![checkouts(linked)],
+            ..lifetime()
+        };
+
+        let texts = lifetime_texts(Some(&usage));
+
+        let project = texts
+            .iter()
+            .position(|text| text.contains(LIFETIME_PROJECT))
+            .unwrap_or_else(|| panic!("{texts:?}"));
+        let indent = format!("{PREFIX}{WORKTREE_INDENT}");
+        let rows: Vec<&String> = texts[project + 1..]
+            .iter()
+            .take_while(|text| text.starts_with(&indent))
+            .collect();
+        let more_line = format!("{indent}+");
+        let (counted, listed): (Vec<&String>, Vec<&String>) = rows
+            .into_iter()
+            .partition(|text| text.starts_with(&more_line));
+        assert_eq!(listed.len(), nested, "{texts:?}");
+        assert_eq!(
+            counted.first().map(|text| text.trim().to_owned()),
+            more.map(|hidden| format!("+{hidden} more")),
+            "{texts:?}"
+        );
     }
 
     #[test]
@@ -2388,6 +2796,7 @@ mod tests {
             WIDE_TERMINAL,
             &HashMap::new(),
             Some(usage),
+            None,
         ));
         let shown = (0..SLICE_LIMIT + HIDDEN_ROWS)
             .filter(|index| rendered.contains(&format!("{LIFETIME_MODEL}-{index} ")))
@@ -2398,9 +2807,7 @@ mod tests {
     #[test]
     fn a_click_on_the_more_line_expands_and_collapses_its_section() {
         let usage = long_lifetime();
-        let mut modal = UsageModal::new();
-        modal.toggle();
-        modal.handle_key(SCOPE_KEY.to_key_event());
+        let mut modal = opened_at(UsageScope::Lifetime);
         let (rendered, shown) = shown_models(&mut modal, &usage);
         assert_eq!(shown, SLICE_LIMIT, "{rendered}");
         let hit = modal.toggles.hit(0);
@@ -2431,9 +2838,7 @@ mod tests {
             by_project: projects(numbered(LIFETIME_PROJECT, SLICE_LIMIT + HIDDEN_ROWS)),
             ..long_lifetime()
         };
-        let mut modal = UsageModal::new();
-        modal.toggle();
-        modal.handle_key(SCOPE_KEY.to_key_event());
+        let mut modal = opened_at(UsageScope::Lifetime);
         let theme = crate::theme::current();
         shown_models(&mut modal, &usage);
 
@@ -2478,6 +2883,10 @@ mod tests {
             click_title(&mut modal, TitleAction::Scope),
             UsageMouse::Consumed
         );
+        assert_eq!(modal.scope(), UsageScope::Project, "{TITLE_CLICK_IGNORED}");
+
+        shown_models(&mut modal, &usage);
+        click_title(&mut modal, TitleAction::Scope);
         assert_eq!(modal.scope(), UsageScope::Lifetime, "{TITLE_CLICK_IGNORED}");
 
         shown_models(&mut modal, &usage);
@@ -2488,26 +2897,22 @@ mod tests {
         assert!(!modal.expanded.is_empty(), "{TITLE_CLICK_IGNORED}");
     }
 
-    #[test_case(TitleAction::Reload, false, false, TIP_RELOAD.into(), key::REFRESH ; "reload")]
-    #[test_case(TitleAction::Scope, false, false, TIP_LIFETIME.into(), SCOPE_KEY ; "scope_from_session")]
-    #[test_case(TitleAction::Scope, true, false, TIP_SESSION.into(), SCOPE_KEY ; "scope_from_lifetime")]
-    #[test_case(TitleAction::Expand, true, false, format!("{TIP_MORE}{SLICE_LIMIT}"), EXPAND_KEY ; "expand_when_collapsed")]
-    #[test_case(TitleAction::Expand, true, true, format!("{TIP_LESS}{SLICE_LIMIT}"), EXPAND_KEY ; "collapse_when_expanded")]
+    #[test_case(TitleAction::Reload, UsageScope::Session, false, TIP_RELOAD.into(), key::REFRESH ; "reload")]
+    #[test_case(TitleAction::Scope, UsageScope::Session, false, TIP_PROJECT.into(), SCOPE_KEY ; "scope_from_session")]
+    #[test_case(TitleAction::Scope, UsageScope::Project, false, TIP_LIFETIME.into(), SCOPE_KEY ; "scope_from_project")]
+    #[test_case(TitleAction::Scope, UsageScope::Lifetime, false, TIP_SESSION.into(), SCOPE_KEY ; "scope_from_lifetime")]
+    #[test_case(TitleAction::Expand, UsageScope::Lifetime, false, format!("{TIP_MORE}{SLICE_LIMIT}"), EXPAND_KEY ; "expand_when_collapsed")]
+    #[test_case(TitleAction::Expand, UsageScope::Lifetime, true, format!("{TIP_LESS}{SLICE_LIMIT}"), EXPAND_KEY ; "collapse_when_expanded")]
     fn a_title_hint_tip_explains_what_its_gloss_says(
         action: TitleAction,
-        lifetime: bool,
+        scope: UsageScope,
         expanded: bool,
         meaning: String,
         bind: Bind,
     ) {
         let usage = long_lifetime();
-        let mut modal = UsageModal::new();
-        modal.toggle();
+        let mut modal = opened_at(scope);
         shown_models(&mut modal, &usage);
-        if lifetime {
-            modal.toggle_scope();
-            shown_models(&mut modal, &usage);
-        }
         if expanded {
             modal.flip_all_sections();
             shown_models(&mut modal, &usage);
@@ -2577,6 +2982,7 @@ mod tests {
             fast: false,
             clock_format: ClockFormat::Hour24,
             lifetime: None,
+            project: None,
             credentials: &[],
             warming: None,
         };
@@ -2642,6 +3048,7 @@ mod tests {
             fast: false,
             clock_format: ClockFormat::Hour24,
             lifetime: None,
+            project: None,
             credentials: &[],
             warming: None,
         };
@@ -3040,6 +3447,7 @@ mod tests {
             fast: false,
             clock_format: ClockFormat::Hour24,
             lifetime: None,
+            project: None,
             credentials: &[],
             warming: None,
         };
@@ -3094,19 +3502,22 @@ mod tests {
     }
 
     #[test_case(UsageScope::Session; "session")]
+    #[test_case(UsageScope::Project; "project")]
     #[test_case(UsageScope::Lifetime; "lifetime")]
     fn totals_name_base_input(scope: UsageScope) {
         let theme = crate::theme::current();
         let total = TokenUsage::from(ALL_BUCKETS);
+        let usage = LifetimeUsage {
+            input: total.input,
+            output: total.output,
+            cache_read: total.cache_read,
+            cache_creation: total.cache_creation,
+            ..lifetime()
+        };
         let rows = match scope {
             UsageScope::Session => line_texts(&[Line::from(totals_row(&total, &theme).spans)]),
-            UsageScope::Lifetime => lifetime_texts(Some(&LifetimeUsage {
-                input: total.input,
-                output: total.output,
-                cache_read: total.cache_read,
-                cache_creation: total.cache_creation,
-                ..lifetime()
-            })),
+            UsageScope::Project => project_texts(Some(&project_spend(usage))),
+            UsageScope::Lifetime => lifetime_texts(Some(&usage)),
         };
         assert!(
             rows.iter().any(|row| row.starts_with(BASE_INPUT_PREFIX)),
@@ -3329,6 +3740,8 @@ mod tests {
 
     #[test_case(UsageScope::Session, 0.013, 15.352 ; "session_subscription_wider")]
     #[test_case(UsageScope::Lifetime, 0.013, 15.352 ; "lifetime_subscription_wider")]
+    #[test_case(UsageScope::Project, 0.013, 15.352 ; "project_subscription_wider")]
+    #[test_case(UsageScope::Project, 153.013, 1.352 ; "project_bill_wider")]
     #[test_case(UsageScope::Session, 153.013, 1.352 ; "session_bill_wider")]
     #[test_case(UsageScope::Lifetime, 153.013, 1.352 ; "lifetime_bill_wider")]
     #[test_case(UsageScope::Session, 0.0, 9.9996 ; "session_rounding_carry")]
@@ -3344,6 +3757,14 @@ mod tests {
                     &test_model(),
                 ),
                 SESSION_DECIMALS,
+            ),
+            UsageScope::Project => (
+                project_texts(Some(&project_spend(LifetimeUsage {
+                    cost: billed,
+                    subscription_cost: covered,
+                    ..lifetime()
+                }))),
+                LIFETIME_DECIMALS,
             ),
             UsageScope::Lifetime => (
                 lifetime_texts(Some(&LifetimeUsage {
@@ -3432,7 +3853,7 @@ mod tests {
         width: u16,
         by_model: &HashMap<String, StoredTokenUsage>,
     ) -> Buffer {
-        draw_with(modal, width, by_model, None)
+        draw_with(modal, width, by_model, None, None)
     }
 
     fn draw_with(
@@ -3440,6 +3861,7 @@ mod tests {
         width: u16,
         by_model: &HashMap<String, StoredTokenUsage>,
         lifetime: Option<&LifetimeUsage>,
+        project: Option<&ProjectSpend>,
     ) -> Buffer {
         let backend = ratatui::backend::TestBackend::new(width, TERMINAL_HEIGHT);
         let mut terminal = ratatui::Terminal::new(backend).unwrap();
@@ -3454,6 +3876,7 @@ mod tests {
             fast: false,
             clock_format: ClockFormat::Hour24,
             lifetime,
+            project,
             credentials: &[],
             warming: None,
         };
@@ -3860,9 +4283,7 @@ mod tests {
     #[test]
     fn a_more_line_says_what_its_click_shows() {
         let usage = long_lifetime();
-        let mut modal = UsageModal::new();
-        modal.toggle();
-        modal.handle_key(SCOPE_KEY.to_key_event());
+        let mut modal = opened_at(UsageScope::Lifetime);
         shown_models(&mut modal, &usage);
         let more = modal.toggles.hit(0);
 
