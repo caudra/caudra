@@ -1,0 +1,5 @@
+{
+  "tool": "watch",
+  "input": { "repo": "acme/app", "number": 42, "session": "@calm-proud-otter" },
+  "expect": { "error": "@calm-proud-otter is not in meta.uses.sessions.message", "state": { "pr/acme/app/42": null } }
+}

@@ -1,0 +1,24 @@
+{
+  "tool": "configure",
+  "input": {
+    "channel": "C0123456789",
+    "triage_user": "U0123456789",
+    "cwd": "/path/to/repository/app/",
+    "triage_model": "anthropic/claude-sonnet-4-5"
+  },
+  "expect": {
+    "result": {
+      "channel": "C0123456789",
+      "triage_user": "U0123456789",
+      "cwd": "/path/to/repository/app",
+      "config_path": ".caudra/benny/configuration.yaml",
+      "lookback_hours": 24,
+      "since": 1767225600,
+      "triage_model": "anthropic/claude-sonnet-4-5"
+    },
+    "state": {
+      "triage/cursor": "1767225600.000000",
+      "reproduce/threads": null
+    }
+  }
+}

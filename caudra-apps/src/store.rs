@@ -28,7 +28,6 @@ use workcell_snapshot_store::{
 
 use crate::bundle::{Bundle, BundleError, MAX_FILE_BYTES};
 use crate::meta::{AppMeta, MetaError, is_app_name, parse_app};
-use crate::tree::write_tree;
 use crate::triggers::definitions;
 use crate::ui::UiModules;
 
@@ -387,7 +386,7 @@ impl RevisionStore {
     ) -> Result<String, StoreError> {
         let revision = self.revision(name, digest)?;
         let bundle = self.bundle(&revision)?;
-        write_tree(dest, bundle.files()).map_err(|source| match source.kind() {
+        bundle.write(dest).map_err(|source| match source.kind() {
             io::ErrorKind::AlreadyExists => StoreError::DestinationExists(dest.to_path_buf()),
             _ => StoreError::Io {
                 path: dest.to_path_buf(),

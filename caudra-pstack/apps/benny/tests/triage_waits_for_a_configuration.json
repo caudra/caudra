@@ -1,0 +1,4 @@
+{
+  "trigger": "triage",
+  "expect": { "result": "not configured: call benny.configure first", "effects": [] }
+}

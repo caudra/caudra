@@ -1,0 +1,6 @@
+{
+  "tool": "unwatch",
+  "input": { "repo": "acme/app", "number": 42 },
+  "state": { "pr/acme/app/42": { "repo": "acme/app", "number": 42, "session": "@pr-watch" } },
+  "expect": { "result": { "removed": true }, "state": { "pr/acme/app/42": null } }
+}

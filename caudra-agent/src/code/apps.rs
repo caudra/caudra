@@ -62,6 +62,10 @@ const APP_INTERFACE: &str = "App";
 const APP_RESOURCE: &str = "app";
 const APP_SCOPE_PREFIX: &str = "app:";
 const CHECKOUTS_DIR: &str = "apps";
+/// Separates a bundled pack from its app in a checkout's name, as in `pstack/benny`.
+const BUNDLED_SEPARATOR: char = '/';
+const BUNDLED_REVISION: &str = "is a bundled app, which has no revisions: check it out without one";
+const NO_BUNDLED_APP: &str = "names no bundled app. The bundled apps are";
 const SHORT_DIGEST: usize = 12;
 const MAX_CHECKOUTS: usize = 100;
 const DEFAULT_LOGS: usize = 20;
@@ -152,7 +156,11 @@ An app whose name a builtin module or an MCP server holds is shadowed: `list()` 
         MemberDoc {
             name: CHECKOUT,
             params: &[
-                NAME,
+                Param::required(
+                    NAME_PARAM,
+                    Type::Str,
+                    "The app's name, or a bundled app such as `pstack/benny`.",
+                ),
                 Param::positional(
                     REVISION_PARAM,
                     Type::Str,
@@ -163,7 +171,7 @@ An app whose name a builtin module or an MCP server holds is shadowed: `list()` 
             returns: Type::Dict,
             replay_safe: false,
             read_first: false,
-            page: "Writes a revision into a new directory under the scratch directory to edit as a draft, and returns `{dir, revision}`.",
+            page: "Writes a revision into a new directory under the scratch directory to edit as a draft, and returns `{dir, revision}`. A bundled app, `pstack/benny` or `pstack/watch_pr`, is written as pstack ships it, and `revision` is the active revision of the installed app of that name, or null. Its pstack page says what to fill in before you publish it.",
         },
         MemberDoc {
             name: VALIDATE,
@@ -523,6 +531,13 @@ impl AppsModule {
         let run: CallRun = Box::new(move |_| {
             Box::pin(async move {
                 let value = smol::unblock(move || {
+                    fs::create_dir_all(&root).map_err(|error| error.to_string())?;
+                    if name.contains(BUNDLED_SEPARATOR) {
+                        if prefix.is_some() {
+                            return Err(format!("{name} {BUNDLED_REVISION}"));
+                        }
+                        return check_out_bundled(&apps, &name, &root);
+                    }
                     let revision = resolve_revision(&apps, &name, prefix.as_deref())?;
                     let dir = free_dir(&root, &format!("{name}-{}", short(&revision.digest)))?;
                     let digest = apps
@@ -1395,6 +1410,32 @@ fn resolve_revision(apps: &Apps, name: &str, prefix: Option<&str>) -> Result<Rev
             "app `{name}` has no revision {prefix} in its history"
         )),
     }
+}
+
+/// Writes the app a bundled pack ships as `source`, such as `pstack/benny`, into a new directory
+/// under `root`. Answers the `dir`, and as `revision` the active revision of the installed app of
+/// that name, null when none is installed.
+fn check_out_bundled(apps: &Apps, source: &str, root: &Path) -> Result<Value, String> {
+    let (app, files) = source
+        .strip_prefix(caudra_pstack::NAME)
+        .and_then(|rest| rest.strip_prefix(BUNDLED_SEPARATOR))
+        .and_then(|app| Some((app, caudra_pstack::app_files(app)?)))
+        .ok_or_else(|| {
+            let shipped: Vec<String> = caudra_pstack::app_names()
+                .iter()
+                .map(|app| format!("{}{BUNDLED_SEPARATOR}{app}", caudra_pstack::NAME))
+                .collect();
+            format!("{source} {NO_BUNDLED_APP} {}", shipped.join(", "))
+        })?;
+    let bundle = Bundle::new(files).map_err(|error| error.to_string())?;
+    let dir = free_dir(root, &source.replace(BUNDLED_SEPARATOR, "-"))?;
+    bundle.write(&dir).map_err(|error| error.to_string())?;
+    let revision = apps
+        .store()
+        .active(app)
+        .map_err(|error| error.to_string())?
+        .map(|revision| revision.digest);
+    Ok(json!({ "dir": dir, "revision": revision }))
 }
 
 /// `root/<base>`, or the first `root/<base>-<n>` that does not exist yet.
@@ -2423,6 +2464,8 @@ mod tests {
         const UI_DIRECTORY: &str = "ui";
         const MISSING_APP: &str = "missing";
         const NOT_INSTALLED: &str = "No app `missing` is installed";
+        const BUNDLED_APP: &str = "pstack/benny";
+        const BUNDLED_NAME: &str = "benny";
         const OPENED_PAGES: usize = 2;
         const STATE_DIRECTORY: &str = "state";
         const DRAFT_DIRECTORY: &str = "draft";
@@ -2704,6 +2747,38 @@ mod tests {
                 let message = refused.result.as_str().unwrap_or_default();
                 assert!(message.contains(refusal), "{refused:?}");
             });
+        }
+
+        #[test]
+        fn a_bundled_app_checks_out_as_a_draft_and_names_the_installed_revision() {
+            smol::block_on(async {
+                let fixture = Fixture::yolo();
+                let root = fixture.directory.path().join(CHECKOUTS_DIR);
+                fs::create_dir(&root).unwrap();
+                let first = check_out_bundled(&fixture.apps, BUNDLED_APP, &root).unwrap();
+                assert_eq!(first[REVISION_PARAM], Value::Null);
+                let dir = first[DIR_PARAM].as_str().unwrap().to_owned();
+                let published = fixture
+                    .run(&format!(
+                        "return await apps.publish({dir:?}, {{ expected: null }});"
+                    ))
+                    .await;
+                assert_eq!(published.result[NAME_PARAM], BUNDLED_NAME, "{published:?}");
+
+                let second = check_out_bundled(&fixture.apps, BUNDLED_APP, &root).unwrap();
+                assert_eq!(second[REVISION_PARAM], published.result[REVISION_PARAM]);
+                assert_ne!(second[DIR_PARAM], first[DIR_PARAM]);
+            });
+        }
+
+        #[test_case("pstack/nope" ; "an_app_pstack_does_not_ship")]
+        #[test_case("mattpocock/benny" ; "a_pack_with_no_apps")]
+        fn a_bundled_checkout_of_nothing_names_the_bundled_apps(source: &str) {
+            let fixture = Fixture::yolo();
+            let error =
+                check_out_bundled(&fixture.apps, source, fixture.directory.path()).unwrap_err();
+            assert!(error.contains(NO_BUNDLED_APP), "{error}");
+            assert!(error.contains(BUNDLED_APP), "{error}");
         }
 
         #[test]

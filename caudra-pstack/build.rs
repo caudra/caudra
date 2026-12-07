@@ -1,7 +1,7 @@
 //! `include_dir!` embeds the files it finds when it expands, so a file added to one of these
 //! trees would otherwise be missed until something else rebuilt the crate.
 
-const EMBEDDED_TREES: [&str; 2] = ["upstream", "translated"];
+const EMBEDDED_TREES: [&str; 3] = ["upstream", "translated", "apps"];
 
 fn main() {
     for tree in EMBEDDED_TREES {

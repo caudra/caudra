@@ -56,15 +56,15 @@ start from [`configuration.example.yaml`](./templates/configuration.example.yaml
 
 the human enters setup by pointing caudra at this page, `pstack/automations/benny/FOR_AGENTS.md`. do not look for or invoke a benny slash skill.
 
-1. ask which repository will run the automations. setup and the sessions the automations message work in that repository.
+1. ask which repository benny works in. setup and the sessions benny opens work in that repository.
 2. treat the pages under `pstack/automations/benny/` as the source pack. never copy them into the target repository.
 3. never overwrite user-owned configuration, feature maps, or routing maps in the target's `.caudra/benny/`. if ownership of an existing file is ambiguous, stop and ask before replacing it.
 4. load `pstack/automations/benny/skills/setup-benny/SKILL.md` with the `skill` tool and follow it.
 
-caudra does not ship either automation yet: `benny-triage` and `benny-reproduce` are coming as a bundled pstack app. never write a hook or an app that stands in for one.
+both automations are the `triage` and `reproduce` triggers of pstack's `benny` app, which setup checks out with `apps.checkout("pstack/benny")`, tests, and publishes. they run while `caudra serve` runs with apps on. never write a hook or another app that stands in for either.
 
-when setup is done, tell me to set `BENNY_SLACK_BOT_TOKEN` in my environment or the global `.env` (`~/.config/caudra/.env`) with `channels:history` on the source channel, and to forward it to shell commands with `pass = ["BENNY_SLACK_BOT_TOKEN"]` under `[agent.shell_env]` in my global `caudra.toml` or with `/env` when slack goes through `curl`. tell me that nothing polls slack until the pstack app ships.
+before setup tests anything, tell me to set `BENNY_SLACK_BOT_TOKEN` in my environment or the global `.env` (`~/.config/caudra/.env`) with `channels:history` on the source channel, and to add `set = { BENNY_SLACK_BOT_TOKEN = "{env:BENNY_SLACK_BOT_TOKEN}" }` under `[agent.shell_env]` in my global `caudra.toml`, which gives it to the app's triggers and to shell commands.
 
-each automation's message tells its session to load its operational file: `benny-triage` loads `pstack/automations/benny/skills/triage-issue-reports/SKILL.md` and `benny-reproduce` loads `pstack/automations/benny/skills/reproduce-and-fix-issues/SKILL.md`, with the configuration at `.caudra/benny/configuration.yaml` unless i name another path.
+each automation opens a session whose prompt tells it to load its operational file: `triage` loads `pstack/automations/benny/skills/triage-issue-reports/SKILL.md` and `reproduce` loads `pstack/automations/benny/skills/reproduce-and-fix-issues/SKILL.md`, with the configuration at `.caudra/benny/configuration.yaml` unless i name another path.
 
 for an existing setup, validate the configuration. do not create duplicates.

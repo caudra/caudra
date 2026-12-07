@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
-use crate::tree::read_tree;
+use crate::tree::{read_tree, write_tree};
 
 pub const APP_SOURCE: &str = "app.ts";
 pub const TESTS_DIR: &str = "tests";
@@ -78,6 +78,11 @@ impl Bundle {
 
     pub fn files(&self) -> &[(String, Vec<u8>)] {
         &self.files
+    }
+
+    /// Writes the files into `dest`, which this call creates and which must not exist yet.
+    pub fn write(&self, dest: &Path) -> io::Result<()> {
+        write_tree(dest, &self.files)
     }
 
     pub fn file(&self, path: &str) -> Option<&[u8]> {

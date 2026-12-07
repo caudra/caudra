@@ -1930,6 +1930,7 @@ dependencies = [
 name = "caudra-pstack"
 version = "0.2.0-preview.17"
 dependencies = [
+ "caudra-apps",
  "caudra-skillpack",
  "include_dir",
  "jiff 0.2.38",

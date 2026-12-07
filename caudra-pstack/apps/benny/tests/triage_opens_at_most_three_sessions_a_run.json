@@ -1,0 +1,43 @@
+{
+  "trigger": "triage",
+  "state": {
+    "config": {
+      "channel": "C0123456789",
+      "triage_user": "U0123456789",
+      "cwd": "/path/to/repository",
+      "config_path": ".caudra/benny/configuration.yaml",
+      "lookback_hours": 24,
+      "since": 1767000000
+    },
+    "triage/cursor": "1767220000.000100"
+  },
+  "http": [
+    {
+      "request": {
+        "method": "GET",
+        "url": "https://slack.com/api/conversations.history?channel=C0123456789&limit=100&oldest=1767220000.000100"
+      },
+      "response": {
+        "json": {
+          "ok": true,
+          "has_more": true,
+          "messages": [
+            { "ts": "1767224000.000400", "user": "UREPORTER04", "text": "four" },
+            { "ts": "1767223000.000300", "user": "UREPORTER03", "text": "three" },
+            { "ts": "1767222000.000200", "user": "UREPORTER02", "text": "two" },
+            { "ts": "1767221000.000100", "user": "UREPORTER01", "text": "one" }
+          ]
+        }
+      }
+    }
+  ],
+  "expect": {
+    "result": "3 new report(s) sent to triage",
+    "state": {
+      "triage/cursor": "1767223000.000300",
+      "sessions/test-session-1": { "channel": "C0123456789", "ts": "1767221000.000100" },
+      "sessions/test-session-2": { "channel": "C0123456789", "ts": "1767222000.000200" },
+      "sessions/test-session-3": { "channel": "C0123456789", "ts": "1767223000.000300" }
+    }
+  }
+}

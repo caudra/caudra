@@ -7,11 +7,13 @@
 
 #![forbid(unsafe_code)]
 
+pub mod apps;
 pub mod host;
 pub mod library;
 pub mod roles;
 pub mod scripts;
 
+pub use apps::{app_files, app_names};
 pub use caudra_skillpack::Skill;
 pub use host::{Cancelled, Host, Output};
 pub use library::{Agent, Library, NAME, SKILL_DESCRIPTION, is_principle, library};

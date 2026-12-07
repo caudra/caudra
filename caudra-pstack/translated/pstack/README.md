@@ -268,9 +268,11 @@ models are configurable too. open `/settings` → pstack and pick a model and th
 
 ## automations
 
-pstack also ships a dormant [benny automation pack](./automations/benny/). benny triages slack issue reports, then reproduces and fixes confirmed bugs with real ui evidence. its files are not registered as commands.
+pstack also ships a [benny automation pack](./automations/benny/). benny triages slack issue reports, then reproduces and fixes confirmed bugs with real ui evidence. its files are not registered as commands.
 
-to set it up, point caudra at [`FOR_AGENTS.md`](./automations/benny/FOR_AGENTS.md). setup keeps user configuration in `.caudra/benny/`, and the pack's skills stay pages of the `pstack` skill. benny's `benny-triage` and `benny-reproduce` automations poll slack with `BENNY_SLACK_BOT_TOKEN`, and they are coming to caudra as a bundled pstack app. until then, nothing polls slack.
+to set it up, point caudra at [`FOR_AGENTS.md`](./automations/benny/FOR_AGENTS.md). setup keeps user configuration in `.caudra/benny/`, and the pack's skills stay pages of the `pstack` skill. setup installs pstack's `benny` app, whose `triage` and `reproduce` triggers poll slack with `BENNY_SLACK_BOT_TOKEN` while `caudra serve` runs with apps on, and open a session for each report to work.
+
+pstack's `watch_pr` app polls github pull requests for the [babysit playbook](./skills/poteto-mode/playbooks/babysit.md) and messages the session that watches one only when it changes. an agent installs either app with `apps.checkout("pstack/<app>")`, then tests and publishes the draft.
 
 ## license
 

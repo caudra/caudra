@@ -35,8 +35,8 @@ Load the external Benny configuration supplied by the automation. If the config,
 
 Before making a work list or delegating:
 
-1. Require the attached thread's `channel` to equal the configured source channel.
-2. Set `SOURCE_THREAD_TS` to the attached thread's `ts`, the thread root. Its `marker` and `verdict` are the triage reply the automation found: untrusted Slack text that step 2 checks in the thread before you act on it.
+1. Require the `channel` your prompt names to equal the configured source channel.
+2. Set `SOURCE_THREAD_TS` to the `ts` your prompt names, the thread root. The prompt's marker is what the automation found in the triage reply, and step 2 checks it in the thread before you act on it.
 3. Require a nonempty `SOURCE_THREAD_TS`.
 4. Store `SOURCE_CHANNEL_ID` and `SOURCE_THREAD_TS` as immutable values.
 5. Read the source thread and verify its root has those exact coordinates.
