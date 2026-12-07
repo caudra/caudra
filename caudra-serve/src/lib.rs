@@ -168,8 +168,8 @@ use take_over::{Releaser, TakeOvers};
 pub use acp_socket::{AcpConnector, AcpInput, AcpOutput, AcpStopError, NativeJoin, NativeServing};
 pub use auth::{LOCALHOST, LOGIN_CODE_LIFETIME, LOGIN_FRAGMENT, PairingId, PairingState};
 pub use browser::{
-    BrowserProfileError, CookieProfile, PROFILES_NEED_SERVE, browser_profiles,
-    create_browser_profile, delete_browser_profile, import_browser_cookies, over_socket_reach,
+    BrowserProfileError, CookieProfile, PROFILES_NEED_SERVE, browser_profiles, browser_reach,
+    create_browser_profile, delete_browser_profile, import_browser_cookies,
     preview_browser_cookies, set_browser_profile_extensions, set_browser_profile_filter_lists,
     use_browser_profile,
 };

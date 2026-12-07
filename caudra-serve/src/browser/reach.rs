@@ -4,7 +4,7 @@
 //! browser, and a node does while no server runs.
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::Duration;
 
@@ -15,6 +15,7 @@ use caudra_browser::discover::{self, Places};
 use caudra_storage::StateDir;
 use tokio::runtime::Handle;
 use tokio::sync::oneshot;
+use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
 
 use super::{Browsers, answer};
@@ -29,7 +30,7 @@ use crate::node_instance::read_node_record;
 pub(super) const AGENT_CALL_TIMEOUT: Duration = Duration::from_secs(120);
 const _: () = assert!(AGENT_CALL_TIMEOUT.as_secs() > EXPORT_DEADLINE.as_secs());
 const STOPPING: &str = "The server is stopping";
-pub(super) const NOT_SERVING: &str = "browser is unavailable: no `caudra serve` is running for this state directory. Start it with `caudra serve`, which runs the browser.";
+pub(crate) const NOT_SERVING: &str = "browser is unavailable: no `caudra serve` is running for this state directory. Start it with `caudra serve`, which runs the browser.";
 pub(super) const UNREACHABLE: &str = "could not reach `caudra serve`";
 #[cfg(unix)]
 pub(crate) const NODE_UNREACHABLE: &str = "could not reach `caudra node`";
@@ -43,6 +44,9 @@ const NODE_UNREACHED: Unreached = Unreached {
     absent: NODE_UNREACHABLE,
     unreachable: NODE_UNREACHABLE,
 };
+
+/// The reach the linked process this process runs installed, and what stops that process.
+static LINKED: Mutex<Option<(CancellationToken, Arc<dyn BrowserReach>)>> = Mutex::new(None);
 
 /// The sessions this server hosts reach its browsers in process, on the server's runtime.
 #[derive(Clone)]
@@ -236,16 +240,31 @@ fn ask(
         .map_err(|error| format!("{}: {error}", unreached.unreachable))
 }
 
-/// How this process's sessions reach a browser while the server or the node of `state_dir`
-/// runs: the executable `[browser] executable` names, else the one discovery finds, with
-/// downloads under `cache`.
-pub fn over_socket_reach(
+/// Keeps `reach`, the one a linked process installed, as the one [`browser_reach`] answers until
+/// `stop`.
+pub(super) fn keep_linked(reach: Arc<dyn BrowserReach>, stop: CancellationToken) {
+    *LINKED.lock().unwrap_or_else(PoisonError::into_inner) = Some((stop, reach));
+}
+
+/// How this process's sessions reach a browser: as the linked process it runs decides until that
+/// process stops, else over the socket of the server or the node of `state_dir`, with the
+/// executable `[browser] executable` names, else the one discovery finds, and downloads under
+/// `cache`.
+pub fn browser_reach(
     state_dir: StateDir,
     executable: Option<PathBuf>,
     cache: PathBuf,
 ) -> Arc<dyn BrowserReach> {
-    Arc::new(OverSocket {
-        state_dir,
-        places: Browsers::places(executable, &cache),
+    let linked = LINKED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .as_ref()
+        .filter(|(stop, _)| !stop.is_cancelled())
+        .map(|(_, reach)| Arc::clone(reach));
+    linked.unwrap_or_else(|| {
+        Arc::new(OverSocket {
+            state_dir,
+            places: Browsers::places(executable, &cache),
+        })
     })
 }

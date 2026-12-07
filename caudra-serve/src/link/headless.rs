@@ -642,6 +642,7 @@ impl LinkedProcess {
             runtime.handle().clone(),
             state_dir.clone(),
             kind == ProcessKind::Headless,
+            stop.clone(),
         );
         let limits = limits
             .map(|defaults| {

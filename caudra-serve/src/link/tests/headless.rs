@@ -44,7 +44,9 @@ use super::{
 };
 use crate::acp_socket::TICKET_PROTOCOL_PREFIX;
 #[cfg(unix)]
-use crate::browser::{NODE_UNREACHABLE, NOT_A_PROJECT, PORTS_PATH, RUN_BY_NODE};
+use crate::browser::{
+    NODE_UNREACHABLE, NOT_A_PROJECT, NOT_SERVING, PORTS_PATH, RUN_BY_NODE, browser_reach,
+};
 #[cfg(unix)]
 use crate::client::Client;
 #[cfg(unix)]
@@ -105,6 +107,8 @@ const NEVER_LISTED_INSTANCES: &str = "the hub did not list both TUI instances";
 #[cfg(unix)]
 const NEVER_LISTED_TUI_AND_NODE: &str = "the hub did not list both the TUI and the node";
 const STILL_LISTED_INSTANCE: &str = "the disconnected TUI instance stayed listed";
+#[cfg(unix)]
+const CACHE_DIRECTORY: &str = "cache";
 const STOPPED_TUI: &str = "disconnecting or revoking a TUI stopped its host";
 const RUNNING_HEADLESS: &str = "stopping a headless node left its host running";
 const SECOND_ROOT: &str = "second-root";
@@ -1171,6 +1175,39 @@ fn a_tui_reaches_the_browsers_of_the_node_beside_it_until_the_node_stops() {
     let refusal: Value = serde_json::from_str(&refused.body).unwrap();
     assert_eq!(refusal[ERROR_FIELD], RUN_BY_NODE);
     assert_eq!(here, AgentReply::Error(NOT_A_PROJECT.to_owned()));
+}
+
+/// A settings reload asks for the reach again, and keeps the one a TUI's
+/// links installed until they stop.
+#[cfg(unix)]
+#[test]
+fn a_settings_reload_keeps_the_reach_of_a_linked_tui_until_it_stops() {
+    let state = private_dir();
+    let storage = state_dir(&state);
+    let tui = LinkedProcess::tui(
+        LinkStore::open(state.path()).unwrap(),
+        parts(&storage, state.path(), LinkService::ALL.into(), false),
+    )
+    .unwrap();
+    let ask = || {
+        futures_lite::future::block_on(
+            browser_reach(storage.clone(), None, state.path().join(CACHE_DIRECTORY)).call(
+                AgentCall {
+                    version: AGENT_PROTOCOL_VERSION,
+                    directory: state.path().join(NO_PROJECT),
+                    session: None,
+                    request: AgentRequest::Status,
+                },
+            ),
+        )
+    };
+
+    let linked = ask();
+    tui.disconnect().unwrap();
+    let unlinked = ask();
+
+    assert_eq!(linked, AgentReply::Error(NOT_A_PROJECT.to_owned()));
+    assert_eq!(unlinked, AgentReply::Error(NOT_SERVING.to_owned()));
 }
 
 #[test_case(false; "paired_hub")]

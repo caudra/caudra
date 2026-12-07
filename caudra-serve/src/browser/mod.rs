@@ -43,6 +43,7 @@ use http::{HeaderMap, HeaderValue, StatusCode, Uri};
 use serde::{Deserialize, Serialize};
 use tokio::runtime::Handle;
 use tokio::task;
+use tokio_util::sync::CancellationToken;
 
 use crate::auth::{Principal, request_host};
 use crate::instance::{BrowserHost, browser_host, serves_here};
@@ -60,15 +61,15 @@ pub use command::{
     preview_browser_cookies, set_browser_profile_extensions, set_browser_profile_filter_lists,
     use_browser_profile,
 };
-pub use reach::over_socket_reach;
+pub use reach::browser_reach;
 #[cfg(all(test, not(feature = "web-ui")))]
 pub(crate) use service::NO_PRINT_PAGE;
 use service::ServingError;
 pub(crate) use service::{BrowserState, Browsers, ExportError, project_downloads};
 
+use reach::{AGENT_CALL_TIMEOUT, InProcess, Linked, OverSocket, keep_linked};
 #[cfg(all(test, unix))]
-pub(crate) use reach::NODE_UNREACHABLE;
-use reach::{AGENT_CALL_TIMEOUT, InProcess, Linked, OverSocket};
+pub(crate) use reach::{NODE_UNREACHABLE, NOT_SERVING};
 
 const INSTALL_PATH: &str = "/browser/install";
 pub(crate) const PORTS_PATH: &str = "/browser/ports";
@@ -537,14 +538,18 @@ pub(crate) fn serve_sessions(browsers: Arc<Browsers>, runtime: Handle) {
 
 /// Makes the browsers of the `caudra serve` of `state_dir` the ones the sessions a linked
 /// process hosts reach while one runs, else those of its `caudra node` unless `node_here` says
-/// this process is that node, and `browsers` while neither runs.
+/// this process is that node, and `browsers` while neither runs. A settings reload keeps it
+/// until `stop`, through [`browser_reach`].
 pub(crate) fn serve_linked_sessions(
     browsers: Arc<Browsers>,
     runtime: Handle,
     state_dir: StateDir,
     node_here: bool,
+    stop: CancellationToken,
 ) {
-    browser::install(linked_reach(browsers, runtime, state_dir, node_here));
+    let reach = linked_reach(browsers, runtime, state_dir, node_here);
+    keep_linked(Arc::clone(&reach), stop);
+    browser::install(reach);
 }
 
 /// The reach [`serve_linked_sessions`] installs.
