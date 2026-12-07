@@ -29,7 +29,8 @@ bitflags = { version = "2", default-features = false, features = ["serde", "std"
 bstr = { version = "1", features = ["serde"] }
 bumpalo = { version = "3", features = ["allocator-api2", "boxed", "collections"] }
 bytemuck = { version = "1", default-features = false, features = ["aarch64_simd", "derive", "extern_crate_alloc", "min_const_generics", "must_cast"] }
-chrono = { version = "0.4" }
+chacha20 = { version = "0.10", default-features = false, features = ["rng", "xchacha"] }
+cipher = { version = "0.5", default-features = false, features = ["block-padding", "stream-wrapper"] }
 clap = { version = "4", features = ["derive", "env"] }
 clap_builder = { version = "4", default-features = false, features = ["color", "env", "help", "std", "suggestions", "usage"] }
 cranelift-bitset = { version = "0.137", default-features = false, features = ["enable-serde"] }
@@ -39,7 +40,7 @@ crossterm = { path = "../vendor/crossterm", features = ["osc52"] }
 crypto-common = { version = "0.1", default-features = false, features = ["std"] }
 deranged = { version = "0.5", features = ["serde"] }
 derive_more = { version = "2", features = ["add", "add_assign", "display", "from", "is_variant"] }
-digest-93f6ce9d446188ac = { package = "digest", version = "0.10", features = ["mac", "std"] }
+digest-93f6ce9d446188ac = { package = "digest", version = "0.10", features = ["std"] }
 digest-a6292c17cd707f01 = { package = "digest", version = "0.11", features = ["alloc", "mac", "oid"] }
 either = { version = "1", features = ["use_std"] }
 event-listener = { version = "5" }
@@ -70,6 +71,7 @@ icu_provider = { version = "2", default-features = false, features = ["alloc", "
 idna = { version = "1" }
 image = { version = "0.25", default-features = false, features = ["gif", "ico", "jpeg", "webp"] }
 indexmap = { version = "2", features = ["rayon", "serde"] }
+inout = { version = "0.2", default-features = false, features = ["block-padding"] }
 itertools = { version = "0.14" }
 jiff = { version = "0.2", default-features = false, features = ["serde", "tz-system", "tzdb-bundle-always", "tzdb-bundle-platform", "tzdb-zoneinfo"] }
 libc = { version = "0.2", features = ["extra_traits"] }
@@ -104,15 +106,14 @@ semver = { version = "1", features = ["serde"] }
 serde = { version = "1", features = ["alloc", "derive", "rc"] }
 serde_core = { version = "1", features = ["alloc", "rc"] }
 serde_json = { version = "1", features = ["float_roundtrip", "preserve_order", "raw_value"] }
-sha2-93f6ce9d446188ac = { package = "sha2", version = "0.10", default-features = false, features = ["std"] }
-sha2-a6292c17cd707f01 = { package = "sha2", version = "0.11" }
+sha2 = { version = "0.11" }
 simd-adler32 = { version = "0.3" }
 slab = { version = "0.4" }
 smallvec = { version = "1", default-features = false, features = ["const_new", "serde", "union", "write"] }
 socket2 = { version = "0.6", default-features = false, features = ["all"] }
 stable_deref_trait = { version = "1" }
 strum = { version = "0.28", features = ["derive"] }
-subtle = { version = "2" }
+subtle = { version = "2", features = ["const-generics"] }
 syntect = { version = "5", default-features = false, features = ["default-fancy"] }
 thiserror = { version = "2" }
 time = { version = "0.3", features = ["formatting", "local-offset", "macros", "parsing", "serde"] }
@@ -155,7 +156,8 @@ bstr = { version = "1", features = ["serde"] }
 bumpalo = { version = "3", features = ["allocator-api2", "boxed", "collections"] }
 bytemuck = { version = "1", default-features = false, features = ["aarch64_simd", "derive", "extern_crate_alloc", "min_const_generics", "must_cast"] }
 cc = { version = "1", default-features = false, features = ["parallel"] }
-chrono = { version = "0.4" }
+chacha20 = { version = "0.10", default-features = false, features = ["rng", "xchacha"] }
+cipher = { version = "0.5", default-features = false, features = ["block-padding", "stream-wrapper"] }
 clap = { version = "4", features = ["derive", "env"] }
 clap_builder = { version = "4", default-features = false, features = ["color", "env", "help", "std", "suggestions", "usage"] }
 cranelift-bitset = { version = "0.137", default-features = false, features = ["enable-serde"] }
@@ -166,7 +168,7 @@ crypto-common = { version = "0.1", default-features = false, features = ["std"] 
 deranged = { version = "0.5", features = ["serde"] }
 derive_more = { version = "2", features = ["add", "add_assign", "display", "from", "is_variant"] }
 derive_more-impl = { version = "2", features = ["add", "add_assign", "display", "from", "is_variant"] }
-digest-93f6ce9d446188ac = { package = "digest", version = "0.10", features = ["mac", "std"] }
+digest-93f6ce9d446188ac = { package = "digest", version = "0.10", features = ["std"] }
 digest-a6292c17cd707f01 = { package = "digest", version = "0.11", features = ["alloc", "mac", "oid"] }
 displaydoc = { version = "0.2" }
 either = { version = "1", features = ["use_std"] }
@@ -198,6 +200,7 @@ icu_provider = { version = "2", default-features = false, features = ["alloc", "
 idna = { version = "1" }
 image = { version = "0.25", default-features = false, features = ["gif", "ico", "jpeg", "webp"] }
 indexmap = { version = "2", features = ["rayon", "serde"] }
+inout = { version = "0.2", default-features = false, features = ["block-padding"] }
 itertools = { version = "0.14" }
 jiff = { version = "0.2", default-features = false, features = ["serde", "tz-system", "tzdb-bundle-always", "tzdb-bundle-platform", "tzdb-zoneinfo"] }
 libc = { version = "0.2", features = ["extra_traits"] }
@@ -234,15 +237,14 @@ semver = { version = "1", features = ["serde"] }
 serde = { version = "1", features = ["alloc", "derive", "rc"] }
 serde_core = { version = "1", features = ["alloc", "rc"] }
 serde_json = { version = "1", features = ["float_roundtrip", "preserve_order", "raw_value"] }
-sha2-93f6ce9d446188ac = { package = "sha2", version = "0.10", default-features = false, features = ["std"] }
-sha2-a6292c17cd707f01 = { package = "sha2", version = "0.11" }
+sha2 = { version = "0.11" }
 simd-adler32 = { version = "0.3" }
 slab = { version = "0.4" }
 smallvec = { version = "1", default-features = false, features = ["const_new", "serde", "union", "write"] }
 socket2 = { version = "0.6", default-features = false, features = ["all"] }
 stable_deref_trait = { version = "1" }
 strum = { version = "0.28", features = ["derive"] }
-subtle = { version = "2" }
+subtle = { version = "2", features = ["const-generics"] }
 syn-7b89eefb6aaa9bf3 = { package = "syn", version = "3", features = ["extra-traits", "fold", "full", "visit", "visit-mut"] }
 syn-f595c2ba2a3f28df = { package = "syn", version = "2", features = ["extra-traits", "full", "visit", "visit-mut"] }
 syntect = { version = "5", default-features = false, features = ["default-fancy"] }
@@ -277,6 +279,7 @@ zlib-rs = { version = "0.6" }
 zune-jpeg = { version = "0.5" }
 
 [target.x86_64-unknown-linux-gnu.dependencies]
+cipher = { version = "0.5", default-features = false, features = ["alloc"] }
 event-listener-strategy = { version = "0.5" }
 hyper-rustls = { version = "0.27", default-features = false, features = ["aws-lc-rs", "http1", "http2", "native-tokio", "ring", "rustls-platform-verifier", "tls12"] }
 linux-raw-sys = { version = "0.12", default-features = false, features = ["auxvec", "elf", "errno", "general", "if_ether", "ioctl", "net", "netlink", "no_std", "prctl", "system", "xdp"] }
@@ -297,6 +300,7 @@ uuid = { version = "1", features = ["serde"] }
 zbus = { version = "5" }
 
 [target.x86_64-unknown-linux-gnu.build-dependencies]
+cipher = { version = "0.5", default-features = false, features = ["alloc"] }
 event-listener-strategy = { version = "0.5" }
 hyper-rustls = { version = "0.27", default-features = false, features = ["aws-lc-rs", "http1", "http2", "native-tokio", "ring", "rustls-platform-verifier", "tls12"] }
 linux-raw-sys = { version = "0.12", default-features = false, features = ["auxvec", "elf", "errno", "general", "if_ether", "ioctl", "net", "netlink", "no_std", "prctl", "system", "xdp"] }
@@ -314,6 +318,7 @@ uuid = { version = "1", features = ["serde"] }
 zbus = { version = "5" }
 
 [target.x86_64-unknown-linux-musl.dependencies]
+cipher = { version = "0.5", default-features = false, features = ["alloc"] }
 event-listener-strategy = { version = "0.5" }
 hyper-rustls = { version = "0.27", default-features = false, features = ["aws-lc-rs", "http1", "http2", "native-tokio", "ring", "rustls-platform-verifier", "tls12"] }
 linux-raw-sys = { version = "0.12", default-features = false, features = ["auxvec", "elf", "errno", "general", "if_ether", "ioctl", "net", "netlink", "no_std", "prctl", "system", "xdp"] }
@@ -334,6 +339,7 @@ uuid = { version = "1", features = ["serde"] }
 zbus = { version = "5" }
 
 [target.x86_64-unknown-linux-musl.build-dependencies]
+cipher = { version = "0.5", default-features = false, features = ["alloc"] }
 event-listener-strategy = { version = "0.5" }
 hyper-rustls = { version = "0.27", default-features = false, features = ["aws-lc-rs", "http1", "http2", "native-tokio", "ring", "rustls-platform-verifier", "tls12"] }
 linux-raw-sys = { version = "0.12", default-features = false, features = ["auxvec", "elf", "errno", "general", "if_ether", "ioctl", "net", "netlink", "no_std", "prctl", "system", "xdp"] }
@@ -351,6 +357,7 @@ uuid = { version = "1", features = ["serde"] }
 zbus = { version = "5" }
 
 [target.aarch64-unknown-linux-musl.dependencies]
+cipher = { version = "0.5", default-features = false, features = ["alloc"] }
 event-listener-strategy = { version = "0.5" }
 hyper-rustls = { version = "0.27", default-features = false, features = ["aws-lc-rs", "http1", "http2", "native-tokio", "ring", "rustls-platform-verifier", "tls12"] }
 linux-raw-sys = { version = "0.12", default-features = false, features = ["auxvec", "elf", "errno", "general", "if_ether", "ioctl", "net", "netlink", "no_std", "prctl", "system", "xdp"] }
@@ -371,6 +378,7 @@ uuid = { version = "1", features = ["serde"] }
 zbus = { version = "5" }
 
 [target.aarch64-unknown-linux-musl.build-dependencies]
+cipher = { version = "0.5", default-features = false, features = ["alloc"] }
 event-listener-strategy = { version = "0.5" }
 hyper-rustls = { version = "0.27", default-features = false, features = ["aws-lc-rs", "http1", "http2", "native-tokio", "ring", "rustls-platform-verifier", "tls12"] }
 linux-raw-sys = { version = "0.12", default-features = false, features = ["auxvec", "elf", "errno", "general", "if_ether", "ioctl", "net", "netlink", "no_std", "prctl", "system", "xdp"] }

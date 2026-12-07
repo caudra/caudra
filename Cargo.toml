@@ -279,7 +279,7 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["s
 clap = { version = "4", features = ["derive"] }
 sha2 = { version = "0.11", default-features = false }
 adblock = { version = "0.13.6", default-features = false, features = ["embedded-domain-resolver", "full-regex-handling"] }
-wasmtime = { version = "=50.0.1", default-features = false, features = ["std", "runtime", "cranelift", "anyhow", "reexport-wasmparser", "parallel-compilation"] }
+wasmtime = { version = "=50.0.4", default-features = false, features = ["std", "runtime", "cranelift", "anyhow", "reexport-wasmparser", "parallel-compilation"] }
 ring = "0.17.14"
 snow = { version = "0.10.0", default-features = false, features = ["ring-accelerated", "use-curve25519", "use-chacha20poly1305", "use-sha2"] }
 yamux = "0.14.1"
@@ -335,7 +335,6 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 flume = { version = "0.12", default-features = false, features = ["async", "select"] }
 pin-project-lite = "0.2"
 rustix = { version = "1", default-features = false, features = ["process"] }
-humantime = "2"
 toml = "1"
 toml_edit = "0.25"
 smol = "2"
@@ -393,7 +392,6 @@ wait-timeout = "0.2"
 inventory = "0.3"
 axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "matched-path", "query", "tokio"] }
 bytes = "1.12.1"
-chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }
 dom_query = { version = "=0.29.0", features = ["markdown", "mini_selector"] }
 dom_smoothie = "=0.18.2"
 dunce = "1.0.5"

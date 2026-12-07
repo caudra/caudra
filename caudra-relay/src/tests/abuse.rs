@@ -16,6 +16,7 @@ use caudra_connect::{
     label::{Label, LabelHash, REDACTED_LABEL},
     wire::RefuseCode,
 };
+use jiff::Timestamp;
 use reqwest::{
     Method, StatusCode,
     header::{CONTENT_TYPE, LOCATION},
@@ -1142,11 +1143,7 @@ async fn the_apex_serves_security_txt_and_redirects_everything_else() {
         .lines()
         .find_map(|line| line.strip_prefix(EXPIRES_FIELD))
         .unwrap();
-    let expires = humantime::parse_rfc3339(expires)
-        .unwrap()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_secs();
+    let expires = u64::try_from(expires.parse::<Timestamp>().unwrap().as_second()).unwrap();
     let validity = SECURITY_TXT_VALIDITY.as_secs();
     assert!((before + validity..=unix_now() + validity).contains(&expires));
     let posted = client.post(&url).send().await.unwrap();

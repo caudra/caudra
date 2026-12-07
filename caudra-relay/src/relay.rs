@@ -8,7 +8,7 @@ use std::{
     pin::{Pin, pin},
     sync::{Arc, Mutex, PoisonError, atomic::Ordering},
     task::{Context, Poll},
-    time::{Duration, SystemTime},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use axum::{
@@ -54,6 +54,7 @@ use crate::{
     metrics::{Metrics, Outcome, Transport, write_metric},
     network_cap::{ACCESS_DENIED_ALERT, NetworkCap},
     registry::{MirrorChanges, Pruned, Registry, RegistryError, RelayCertificate},
+    rfc3339_seconds,
     secret::{Secret, SecretError},
     sni::read_client_hello,
     splice::{Traffic, splice},
@@ -514,7 +515,10 @@ async fn sweep_buckets(shared: Arc<Shared>) {
 
 /// The apex host's RFC 9116 `security.txt`, valid for a year from `now`.
 pub(crate) fn security_txt(contact: &str, now: SystemTime) -> String {
-    let expires = humantime::format_rfc3339_seconds(now + SECURITY_TXT_VALIDITY);
+    let expires = (now + SECURITY_TXT_VALIDITY)
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs());
+    let expires = rfc3339_seconds(expires);
     format!(
         "Contact: mailto:{contact}\nPolicy: {ABUSE_POLICY}\nPreferred-Languages: en\nExpires: {expires}\n"
     )

@@ -10,7 +10,6 @@ rust-version.workspace = true
 
 [dependencies]
 caudra-apps = { workspace = true }
-humantime = { workspace = true }
 jiff = { workspace = true, features = ["tzdb-bundle-platform", "tzdb-zoneinfo"] }
 regex = { workspace = true, features = ["unicode-case"] }
 serde = { workspace = true }
