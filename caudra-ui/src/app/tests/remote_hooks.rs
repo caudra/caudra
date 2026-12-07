@@ -15,7 +15,8 @@ use caudra_agent::session::control::{
 use caudra_config::{Feature, FeatureFlags, PermissionsConfig};
 use caudra_hooks::snapshot::{Availability, HookState, PauseSource};
 use caudra_hooks::spec::HookSpec;
-use caudra_storage::sessions::PermissionMode;
+use caudra_storage::hooks::MAX_FIRINGS_PER_LOAD;
+use caudra_storage::sessions::{PermissionMode, SessionDatabase};
 use jiff::Timestamp;
 use tempfile::TempDir;
 use test_case::test_case;
@@ -58,6 +59,8 @@ const NOT_MOVED: &str = "the host's session moved";
 const NOT_RESTARTED: &str = "a move restarts the host's hooks runtime where it moved";
 const NOT_STOPPED: &str = "leaving YOLO must stop a hook YOLO armed";
 const NOT_ASKED: &str = "arming a hook that needs approval must show its permission prompt";
+const FIRED_ONCE: &str =
+    "one event must make one firing row however many tabs attach to the session";
 const NOT_ARMED_ONCE_APPROVED: &str = "the hook must be armed only once its prompt is approved";
 const RESTART_UNSHOWN: &str =
     "a remote tab must show the runtime a move restarted, as the host's tab does at the boundary";
@@ -235,6 +238,10 @@ fn a_remote_tab_hears_what_its_hosts_runtime_announces_as_the_hosts_tab_does(arm
         chip_after_boundary(&mut linked.remote_app, &linked.remote),
     );
     linked.close();
+    let firing_rows = SessionDatabase::open(&app.storage)
+        .unwrap()
+        .load_hook_firings(app.state.session.id, Some(NOTIFIER), MAX_FIRINGS_PER_LOAD)
+        .unwrap();
 
     assert_eq!(
         armed,
@@ -249,6 +256,7 @@ fn a_remote_tab_hears_what_its_hosts_runtime_announces_as_the_hosts_tab_does(arm
     assert_eq!(remotely, locally, "{HEARD_DIVERGED}");
     assert_eq!(chips.1, chips.0, "{HEARD_DIVERGED}");
     assert_eq!(chips.0.unseen_failures, 1, "{HEARD_DIVERGED}");
+    assert_eq!(firing_rows.len(), 1, "{FIRED_ONCE}");
 }
 
 /// A link held below `auto` refuses an arming, which the remote tab reports, and the host's

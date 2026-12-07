@@ -3079,11 +3079,12 @@ mod tests {
         PermissionArgumentConstraint, PermissionLifetime, PermissionManager, PermissionRequest,
         PermissionRuleRecord, canonical_json_sha256, selected_input_digest,
     };
-    use crate::{EventSender, History, StoredSession};
+    use crate::session_fork::{ForkStart, ForkTarget, fork_stored_session};
+    use crate::{EventSender, History, StoredSession, open_stored_session};
     use caudra_config::{Effect, PermissionRule, PermissionsConfig};
     use caudra_hooks::spec::ARM_SCOPE_PREFIX;
     use caudra_storage::autopilot::{AutopilotEnd, AutopilotStopper};
-    use caudra_storage::id::CommissionId;
+    use caudra_storage::id::{CommissionId, SessionRef};
 
     const START_MS: i64 = 1_790_000_000_000;
     const ARMS: &str = "the runtime must arm a registered spec";
@@ -3282,6 +3283,7 @@ state.seen = ["late"];"#;
     const ONCE_PER_COMMISSION: &str =
         "a commission's ending must fire once, however often its outcome mail is offered";
     const COUNT_KEY: &str = "count";
+    const FORK_STARTS_EMPTY: &str = "a fork must start with no hooks and never fire one";
     const ONCE_PER_MESSAGE: &str =
         "a queued message must fire a trigger once, however often offered";
 
@@ -4713,6 +4715,46 @@ state.seen = seen;"#
 
             assert!(claim.text.contains(&prompt), "{PROMPT_KEPT_WHOLE}");
             second.stop().await;
+        });
+    }
+
+    /// A fork made through the session fork path starts with no hooks and never fires, while the
+    /// parent's hook still does.
+    #[test]
+    fn a_fork_inherits_no_hooks_and_never_fires() {
+        smol::block_on(async {
+            let fixture = Fixture::new();
+            fixture.script(COURIER, &[IDLE], &[], &message_body());
+            let parent = fixture.spawn(&[COURIER]).await;
+            let source = open_stored_session(fixture.session.id, &fixture.state_dir).unwrap();
+            let fork_id = SessionRef::generate();
+            let cwd = fixture.temp.path().join(PROJECT_DIR);
+            fork_stored_session(
+                &fixture.state_dir,
+                &source,
+                ForkTarget {
+                    id: &fork_id,
+                    cwd: &cwd.to_string_lossy(),
+                    permission_mode: None,
+                    start: ForkStart::default(),
+                },
+            )
+            .unwrap();
+            let fork = boot(RuntimeDeps {
+                session_id: fork_id.id(),
+                ..fixture.deps()
+            })
+            .await;
+
+            fork.signal(settled());
+            parent.signal(settled());
+            parent.firing(COURIER, FiringStatus::Completed).await;
+            fork.barrier().await;
+
+            assert!(fork.handle.state().hooks.is_empty(), "{FORK_STARTS_EMPTY}");
+            assert!(fork.firings(COURIER).is_empty(), "{FORK_STARTS_EMPTY}");
+            parent.stop().await;
+            fork.stop().await;
         });
     }
 
