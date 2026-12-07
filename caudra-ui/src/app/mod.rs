@@ -210,11 +210,14 @@ use caudra_agent::background::{BackgroundTasks, ShellSnapshot, ask_kind};
 use caudra_agent::commits::repo;
 use caudra_agent::context::{ContextKey, ContextSnapshot, ContextStore};
 use caudra_agent::headless::InteractiveRun;
+use caudra_agent::hooks::authorization::is_arming;
 use caudra_agent::learning::LearnerHandle;
 use caudra_agent::mentions;
 use caudra_agent::native::{RemoteTasks, WireDirectory};
 use caudra_agent::notice::session_notice;
-use caudra_agent::permissions::{AutopilotNote, PermissionManager, PermissionPolicyError};
+use caudra_agent::permissions::{
+    AutopilotNote, PermissionManager, PermissionPolicyError, PermissionRequest,
+};
 use caudra_agent::prompt::profile::PromptProfileCatalog;
 use caudra_agent::restart::{ReopenedView, RestoredInterruption};
 use caudra_agent::session::RunCancels;
@@ -5682,7 +5685,7 @@ impl App {
         }
         if !session_owned
             && envelope.run_id != self.run_id
-            && !host_permission(&envelope)
+            && !arming_prompt(&envelope, &self.permission_prompt)
             && !matches!(
                 envelope.event,
                 AgentEvent::ModelUsage { .. }
@@ -8412,16 +8415,20 @@ fn is_shift_tab(key: KeyEvent) -> bool {
         || (key.code == KeyCode::Tab && key.modifiers == KeyModifiers::SHIFT)
 }
 
-/// A permission prompt the session's host raised outside any run, such as a front end's arming
-/// of a hook, which the main chat shows whatever run is current.
-fn host_permission(envelope: &Envelope) -> bool {
+/// The prompt of a front end's arming of a hook, which the host raises outside any run and the
+/// main chat shows whatever run is current. A side question's prompts share the run id and reach
+/// the `/btw` window on their own.
+fn arming_prompt(envelope: &Envelope, prompt: &PermissionPrompt) -> bool {
+    let arming = |request: &PermissionRequest| is_arming(&request.tool, &request.scopes);
     envelope.run_id == HOST_EVENT_RUN_ID
         && envelope.subagent.is_none()
         && envelope.task.is_none()
-        && matches!(
-            envelope.event,
-            AgentEvent::PermissionRequest(_)
-                | AgentEvent::PermissionRequestUpdated(_)
-                | AgentEvent::PermissionRequestResolved { .. }
-        )
+        && match &envelope.event {
+            AgentEvent::PermissionRequest(request)
+            | AgentEvent::PermissionRequestUpdated(request) => arming(request),
+            AgentEvent::PermissionRequestResolved { request_id, .. } => {
+                prompt.held(request_id).is_some_and(arming)
+            }
+            _ => false,
+        }
 }

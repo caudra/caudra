@@ -209,6 +209,13 @@ impl PermissionPrompt {
         self.request_ids.contains(request_id)
     }
 
+    pub(crate) fn held(&self, request_id: &str) -> Option<&PermissionRequest> {
+        self.requests
+            .iter()
+            .find(|queued| queued.request.id == request_id)
+            .map(|queued| queued.request.as_ref())
+    }
+
     pub fn enqueue(&mut self, request: Box<PermissionRequest>, requester: Option<String>) -> bool {
         if !self.request_ids.insert(request.id.clone()) {
             return false;
