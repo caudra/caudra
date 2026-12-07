@@ -4,8 +4,8 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
-use chrono::{DateTime, SecondsFormat, Utc};
 use http::{HeaderMap, HeaderValue, Method};
+use jiff::Timestamp;
 use serde_json::{Map, Value, json};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -27,6 +27,7 @@ use crate::user_agent::WebToolUserAgent;
 use crate::{WebToolDependencies, WebsearchBackend};
 
 const ENDPOINT: &str = "https://api.exa.ai/search";
+const RFC3339_MILLIS: &str = "%Y-%m-%dT%H:%M:%S%.3fZ";
 
 pub(crate) struct ExaProvider {
     api_key: Secret,
@@ -218,10 +219,10 @@ fn lower_body(
             .now()
             .checked_sub(Duration::from_secs(days * 24 * 60 * 60))
             .unwrap_or(SystemTime::UNIX_EPOCH);
-        let timestamp: DateTime<Utc> = time.into();
+        let timestamp = Timestamp::try_from(time).unwrap_or(Timestamp::UNIX_EPOCH);
         request.insert(
             "startPublishedDate".to_owned(),
-            Value::String(timestamp.to_rfc3339_opts(SecondsFormat::Millis, true)),
+            Value::String(timestamp.strftime(RFC3339_MILLIS).to_string()),
         );
     }
     if let Some(safesearch) = input.safesearch {

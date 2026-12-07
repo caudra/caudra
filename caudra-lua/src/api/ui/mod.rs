@@ -3,8 +3,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use caudra_agent::tools::humanize_duration;
 use caudra_lua_macro::{lua_fn, lua_table};
-use humantime::format_duration;
 use mlua::{Lua, Result as LuaResult, Table};
 use strum::VariantNames;
 
@@ -178,9 +178,7 @@ async fn markdown(lua: Lua, text: String, width: u16) -> LuaResult<Table> {
 /// caudra.ui.humantime(3661) -- "1h1m1s"
 #[lua_fn]
 fn humantime(_lua: &Lua, secs: u64) -> LuaResult<String> {
-    Ok(format_duration(Duration::from_secs(secs))
-        .to_string()
-        .replace(' ', ""))
+    Ok(humanize_duration(Duration::from_secs(secs)))
 }
 
 /// Returns the current terminal size. Handy for sizing floating windows

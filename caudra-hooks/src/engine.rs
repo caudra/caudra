@@ -26,6 +26,7 @@ use workcell_js_runtime::{
 };
 
 use crate::args::type_declaration;
+use crate::duration;
 use crate::event::Event;
 use crate::host::{
     ActionKind, ActionReply, ActionRequest, CallSite, DeliveryMode, Failure, FailureKind,
@@ -1237,7 +1238,7 @@ impl Shared {
 
     fn duration(&self, value: &Value, option: &str, max: Duration) -> Checked<Duration> {
         let text = self.text(value, option)?.text;
-        let duration = humantime::parse_duration(&text).map_err(|_| {
+        let duration = duration::parse(&text).ok_or_else(|| {
             Refusal::Invalid(format!(
                 "{option} must be a duration such as \"10m\", got {text:?}"
             ))
@@ -1245,7 +1246,7 @@ impl Shared {
         if duration.is_zero() || duration > max {
             return Err(Refusal::Invalid(format!(
                 "{option} must be more than 0s and at most {}",
-                humantime::format_duration(max)
+                duration::format(max)
             )));
         }
         Ok(duration)

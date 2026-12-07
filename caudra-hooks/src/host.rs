@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize, Serializer};
 use serde_json::Value;
 use workcell_js_runtime::{StopHandle, canonical_json, sha256_hex};
 
+use crate::duration;
 use crate::limits::LimitRefusal;
 use crate::untrusted::Untrusted;
 
@@ -292,7 +293,7 @@ fn optional_duration<S: Serializer>(
     serializer: S,
 ) -> Result<S::Ok, S::Error> {
     match duration {
-        Some(duration) => serializer.collect_str(&humantime::format_duration(*duration)),
+        Some(duration) => serializer.serialize_str(&duration::format(*duration)),
         None => serializer.serialize_none(),
     }
 }

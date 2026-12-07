@@ -2,9 +2,9 @@
 //! from the Atom feed every page offers, and from the JSON API when the feed is
 //! refused. Both renderers turn the response into the same Markdown or text.
 
-use chrono::{DateTime, Utc};
 use dom_query::Document;
 use http::StatusCode;
+use jiff::Timestamp;
 use roxmltree::Node;
 use serde::Deserialize;
 use serde_json::Value;
@@ -356,9 +356,9 @@ fn feed(text: &str) -> Result<Feed, SiteRenderError> {
 }
 
 fn feed_date(value: &str) -> String {
-    DateTime::parse_from_rfc3339(value).map_or_else(
+    value.parse::<Timestamp>().map_or_else(
         |_| value.to_owned(),
-        |date| date.with_timezone(&Utc).format(DATE_FORMAT).to_string(),
+        |date| date.strftime(DATE_FORMAT).to_string(),
     )
 }
 
@@ -541,7 +541,9 @@ impl Comment {
 
 fn timestamp(seconds: Option<f64>) -> Option<String> {
     let seconds = seconds.filter(|seconds| seconds.is_finite() && *seconds > 0.0)?;
-    DateTime::from_timestamp(seconds as i64, 0).map(|date| date.format(DATE_FORMAT).to_string())
+    Timestamp::from_second(seconds as i64)
+        .ok()
+        .map(|date| date.strftime(DATE_FORMAT).to_string())
 }
 
 fn points(score: Option<i64>) -> Option<String> {

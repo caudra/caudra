@@ -9,6 +9,7 @@ use workcell_js_runtime::{HeaderError, ScalarKind, parse_header};
 use caudra_apps::schedule::Cron;
 
 use crate::args::{ArgDecl, parse_decls};
+use crate::duration;
 use crate::event::{Audience, CommissionOutcome, EventDetail, GoalVerdict, InputKind, WorkState};
 
 pub const META_VARIABLE: &str = "meta";
@@ -576,7 +577,7 @@ fn opaque(_path: &str, topic: String) -> Result<String, MetaError> {
 }
 
 fn duration(path: &str, value: &str) -> Result<Duration, MetaError> {
-    humantime::parse_duration(value).map_err(|_| invalid(path, EXPECTED_DURATION))
+    duration::parse(value).ok_or_else(|| invalid(path, EXPECTED_DURATION))
 }
 
 /// An optional delay of at most [`MAX_WAIT`], zero when absent.

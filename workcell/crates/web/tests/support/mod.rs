@@ -8,8 +8,8 @@ use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use chrono::{DateTime, Utc};
 use http::{HeaderMap, HeaderValue, StatusCode};
+use jiff::Timestamp;
 use url::Url;
 use workcell_source_icons::{
     ResolvedSourceIcon, SourceIconCacheInfo, SourceIconError, SourceIconSource,
@@ -169,9 +169,7 @@ pub(crate) fn dependencies(
     icons: Arc<FakeIcons>,
     pdf: Arc<dyn PdfExtractor>,
 ) -> WebToolDependencies {
-    let now = DateTime::parse_from_rfc3339("2026-07-02T00:00:00.000Z")
-        .expect("date")
-        .with_timezone(&Utc);
+    let now: Timestamp = "2026-07-02T00:00:00.000Z".parse().expect("date");
     WebToolDependencies::new(http, icons, Arc::new(FixedClock(now.into())), pdf)
         .with_fixture_hostnames()
         .with_user_agent(SharedWebToolUserAgent::new(

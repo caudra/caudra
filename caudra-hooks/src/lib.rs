@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 pub mod args;
+pub mod duration;
 pub mod engine;
 pub mod event;
 pub mod host;

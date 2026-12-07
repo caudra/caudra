@@ -41,7 +41,6 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant, SystemTime};
 
-use humantime::format_duration;
 use ignore::WalkBuilder;
 use serde_json::Value;
 
@@ -498,8 +497,7 @@ impl Deadline {
 /// A duration for somewhere too narrow to spare the spaces, so `1m 30s` reads
 /// `1m30s`. Shared so a timeout says the same thing wherever it is shown.
 pub fn humanize_duration(duration: Duration) -> String {
-    format_duration(duration)
-        .to_string()
+    caudra_hooks::duration::format(duration)
         .chars()
         .filter(|c| !c.is_whitespace())
         .collect()

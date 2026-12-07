@@ -10,7 +10,8 @@ pub(crate) mod provider;
 mod searxng;
 mod serpapi;
 
-use chrono::{DateTime, Datelike, Utc};
+use jiff::Timestamp;
+use jiff::tz::Offset;
 use tokio_util::sync::CancellationToken;
 
 use crate::config::ConfigurationState;
@@ -76,7 +77,8 @@ pub(crate) async fn execute(
         backend: None,
         ..input
     };
-    let current_year = DateTime::<Utc>::from(dependencies.clock.now()).year();
+    let now = Timestamp::try_from(dependencies.clock.now()).unwrap_or(Timestamp::UNIX_EPOCH);
+    let current_year = i32::from(Offset::UTC.to_datetime(now).year());
     let agent = dependencies.user_agent.current();
 
     let mut failures = Vec::new();
