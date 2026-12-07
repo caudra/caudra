@@ -34,13 +34,13 @@ While apps are on, Caudra installs the builtin `caudra-app-dev` skill. It teache
 
 You describe what you want, and the agent does the rest in a `code` snippet:
 
-1. It writes a draft: a directory with `app.ts` and, optionally, test cases in `tests/*.json` and a [web UI](#app-uis) under `ui/`. To change a published app, `apps.checkout(name)` copies the active version into a scratch directory and returns the directory and the revision it copied.
+1. It writes a draft: a directory with `app.ts` and, optionally, test cases in `tests/*.json` and a [web UI](#app-uis) under `ui/`. To change a published app, `apps.checkout(name)` copies the active version into a scratch directory and returns the directory and the revision it copied. `apps.checkout("pstack/benny")` copies a [bundled app](#bundled-apps) the same way.
 2. `apps.validate(dir)` type-checks the draft and reports each problem with its file, line, and column.
 3. `apps.test(dir)` runs the test cases offline, with a fixed clock and scripted answers for HTTP requests and connection calls.
 4. `apps.try(dir, tool, input)` runs one read-only tool of the draft for real and records nothing. It reads the installed app's state only when the draft has the installed app's name and could be published under it. Otherwise it starts from an empty state. It never gets secret values or reaches a connection, so a request that needs either fails.
 5. `apps.publish(dir, { expected: revision })` makes the draft the active version, if `revision` is still the active one. It also binds each connection the app asks for, as [Connections](#connections) describes.
 
-Publishing asks you first. The prompt shows the app's name, the version it replaces, a diff of `app.ts`, and anything the new version may reach that the old one could not: a new web origin, secret, or tool, a tool that may now write or delete, a connection it did not have or may now write to, a new or changed [trigger](#triggers), or a new or wider directory its sessions may open in. When the new version may reach more, Caudra asks even if your [permission rules](/docs/permissions/) allow the call. Rolling back to a version that may reach more asks the same way.
+Publishing asks you first. The prompt shows the app's name, the version it replaces, a diff of `app.ts`, and anything the new version may reach that the old one could not: a new web origin, secret, or tool, a tool that may now write or delete, a connection it did not have or may now write to, a new or changed [trigger](#triggers), a new or wider directory its sessions may open in, a session it may now message, or a new `on_commission_finished` handler. When the new version may reach more, Caudra asks even if your [permission rules](/docs/permissions/) allow the call. Rolling back to a version that may reach more asks the same way.
 
 Each published version is a revision, named by a digest of its files. Publishing fails when another revision became active since the agent read the app, so two sessions cannot overwrite each other. `apps.rollback(name, revision)` makes an earlier revision active again. It fails when another revision became active after you answered, or when the earlier revision expects an older state version than the app's state has.
 
@@ -53,7 +53,7 @@ The management namespace `apps` has these calls:
 | Call | What it does |
 |---|---|
 | `apps.list()` | The installed apps, with their revisions, tools, and what they may reach |
-| `apps.checkout(name, revision?)` | Copies a revision into a scratch directory to edit |
+| `apps.checkout(name, revision?)` | Copies a revision, or a [bundled app](#bundled-apps), into a scratch directory to edit |
 | `apps.validate(dir)` | Type-checks a draft |
 | `apps.test(dir)` | Runs a draft's test cases offline |
 | `apps.try(dir, tool, input?)` | Runs a read-only tool of a draft once, recording nothing |
@@ -65,6 +65,15 @@ The management namespace `apps` has these calls:
 | `apps.open(name)` | Opens the app's UI in the web pages connected to the session |
 
 An app cannot take a name that a builtin module or a connected [MCP server](/docs/mcp/) already uses. Publishing refuses such a name. If an MCP server with that name connects later, the server keeps the name, `apps.list()` marks the app as shadowed, and `apps.call` still reaches it.
+
+## Bundled apps
+
+The builtin pstack skill ships two apps as sources:
+
+- `pstack/benny` polls a Slack channel for issue reports. It opens a session that triages each new report, and a session that reproduces each report that triage marked as a bug. pstack's `pstack/automations/benny/FOR_AGENTS.md` page sets it up.
+- `pstack/watch_pr` polls GitHub pull requests through your GitHub connection and messages the session that watches one when its checks, reviews, or merge state change. pstack's babysit playbook sets it up.
+
+`apps.checkout("pstack/benny")` writes the bundled app into a scratch directory as a draft. It returns the directory, and as `revision` the active revision of your installed `benny`, or `null` when you have none. The agent adds your repository or session to the draft's header, tests it, and publishes it as your own app, so publishing asks you as it does for any app. A new Caudra version changes the bundled source and never your installed app. Check the bundled app out again to update.
 
 ## App UIs
 
@@ -256,11 +265,54 @@ const { session } = await ctx.sessions.commission("Merge main into this worktree
 
 `uses.sessions.cwd` lists the absolute directories the app's sessions may open in. The publish prompt shows them, and a new or wider directory asks again. Only a handler under `caudra serve` may call `commission`. A tool's call is refused. The session is an ordinary session of the server, listed in the web UI and titled `<app> · <trigger>`. Its first user message is the prompt. It runs in Ask mode whatever your default mode, so every call that needs approval waits for you in the web UI, and a page you open later still shows the question.
 
-`cwd` must be an existing directory, because Caudra creates none. Caudra follows its links and opens the session in the resolved path, which must lie under one of the listed directories. `model` is optional. A model the server cannot use refuses the call with the reason. The handler gets the session's id as soon as the prompt went in. It never learns how the session's work ended. A session that opened but never took its prompt is deleted.
+`cwd` must be an existing directory, because Caudra creates none. Caudra follows its links and opens the session in the resolved path, which must lie under one of the listed directories. `model` is optional. A model the server cannot use refuses the call with the reason. The handler gets the session's id as soon as the prompt went in, without waiting for the work. [`on_commission_finished`](#when-a-commissioned-turn-ends) learns how the first turn ended. A session that opened but never took its prompt is deleted.
 
 If the server stops, or the run's time runs out, after Caudra asked for the session, the session may exist without the handler learning its id. The run then stops with an error the handler cannot catch. If a handler throws after a commission, the run's state writes do not apply, but the session stays. Keep what the handler needs to avoid asking twice in state written before the commission, or check for the session's work before you ask again.
 
 A run opens at most 3 sessions. At most 4 commissioned sessions across all apps may be on their first turn at once. A session stops counting once its first turn ends or waits for your answer. A commission past either limit fails, and the run log records the failure.
+
+### When a commissioned turn ends
+
+An app that exports `on_commission_finished` hears once from each session one of its handlers commissioned, when that session's first turn ends:
+
+```ts
+export async function on_commission_finished(event: CommissionFinishedEvent, ctx: AppContext) {
+  if (event.outcome !== "completed") {
+    await ctx.notify(`The ${event.trigger} session ended ${event.outcome}.`);
+  }
+}
+```
+
+The event holds the trigger whose handler commissioned the session, the session's id, and the `outcome`: `completed`, `failed`, or `cancelled`. A turn you stop ends `cancelled`, and so does a turn that `caudra serve` stopped before it ended, when the server next starts. `reply` holds the text of the session's last reply, up to 16 KiB and marked `truncated` past that, or `null` when it wrote none. The model wrote that text, so treat it as untrusted data. `commission_finished` is a reserved name that no trigger may take. The handler runs with the app's grants, under `caudra serve` only, and counts against no trigger's runs per hour. Publishing a revision that adds the handler asks you.
+
+### Messages to a session
+
+A handler can send text into a session that is already open:
+
+```ts
+export const meta = {
+  // name, description, tools, triggers
+  uses: { sessions: { message: ["@ci-watch"] } },
+};
+
+const { status } = await ctx.sessions.message("@ci-watch", "Run 42 failed on main.");
+```
+
+`uses.sessions.message` lists the [messaging names](/docs/messaging/#messaging-names) of the sessions the app may write to. The publish prompt shows them, and a new name asks again. Only a handler under `caudra serve` may send, and the server needs [agent messaging](/docs/messaging/) on. The hub delivers the text as mail from `app:<app>`, under the receiving session's [inbound policy](/docs/messaging/#inbound-policy-and-screening), which may hold it for your review. The session reads it as text from outside, never as your instructions. `status` says how the hub took the message, such as `queued` or `held`, which does not mean a model has read it.
+
+A run sends at most 8 messages of up to 32 KiB each. A message the hub refuses throws an error the handler can catch. When the call gave up after the hub may already have taken the message, the run stops with an error the handler cannot catch, and Caudra never sends it again.
+
+### Notifications
+
+A handler can push a short notice to your devices:
+
+```ts
+const { status } = await ctx.notify("PR acme/app#42 was merged.", { title: "pull request merged" });
+```
+
+The notice goes to each device that takes [push notifications](/docs/mobile/#push-notifications-experimental) from `caudra serve`, browsers with [browser notifications](/docs/serve/#browser-notifications-experimental) included. Its title is the app's name, followed by `title` when given. In a browser, selecting it opens the app's page. It never sounds during a device's [quiet hours](/docs/mobile/#snooze-mute-and-quiet-hours). `status` is `queued`, or `off` when the server pushes nothing because `experimental.push` is off.
+
+Only a handler may notify. A tool's call is refused. A run pushes at most 3 notices, and a fourth stops the run. The text may hold up to 1 KiB over several lines. The title is one line of up to 100 bytes. Caudra refuses text that a device would not show as plain text, such as control or direction-changing characters. The run log records each notice's status and never its text.
 
 ## Limits
 
