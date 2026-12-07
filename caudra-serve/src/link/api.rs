@@ -23,8 +23,6 @@ use serde::{Deserialize, Serialize};
 use url::{Url, form_urlencoded};
 
 use super::registry::Grant;
-#[cfg(test)]
-use super::registry::node_id;
 use super::{
     LinkHub, NodeKind, Removal, hub_assignments, hub_credentials, hub_endpoints, hub_env, hub_mcp,
     memory_api,
@@ -474,7 +472,7 @@ async fn serve_session(
 ) {
     #[cfg(test)]
     if let Ok(session) = &session {
-        accepted::note(node_id(session.peer_identity()));
+        accepted::note(session.peer_identity().node_id().to_string());
     }
     match session {
         Ok(session) => links.serve(session, route, seen).await,

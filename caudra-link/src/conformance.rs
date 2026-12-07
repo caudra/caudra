@@ -630,7 +630,7 @@ async fn conformance(transport: TransportCase) {
     drop(running);
 
     let (node_frames, hub_frames) = transport.pair().await.unwrap();
-    let pin = fixture.acceptor.identity().fingerprint().to_string();
+    let pin = fixture.acceptor.identity().node_id().to_string();
     let (node, hub) = futures::try_join!(
         Session::reconnect(node_frames, &fixture.node, &fixture.trust, &pin, NOW_MS),
         fixture.acceptor.accept(hub_frames)
@@ -661,7 +661,7 @@ async fn a_hub_drops_a_key_it_never_paired_without_a_word(transport: TransportCa
         let fixture = Fixture::new();
         fixture.pair(&transport).await.unwrap();
         let stranger = NodeIdentity::generate().unwrap();
-        let pin = fixture.acceptor.identity().fingerprint().to_string();
+        let pin = fixture.acceptor.identity().node_id().to_string();
         let (node_frames, hub_frames) = transport.pair().await.unwrap();
 
         let (node, hub) = futures::join!(
@@ -693,7 +693,7 @@ async fn a_hub_tells_a_node_it_removed_and_a_new_invitation_pairs_it_again(
         fixture.pair(&transport).await.unwrap();
         fixture.authority.removed.store(true, Ordering::Release);
         let hub_key = fixture.acceptor.identity().clone();
-        let pin = hub_key.fingerprint().to_string();
+        let pin = hub_key.node_id().to_string();
         let (node_frames, hub_frames) = transport.pair().await.unwrap();
 
         let (node, hub) = futures::join!(
@@ -2025,12 +2025,7 @@ async fn a_node_pairs_again_with_a_hub_it_removed_after_revoking() {
             .insert(&again, Instant::now())
             .unwrap();
 
-        assert!(
-            fixture
-                .trust
-                .remove(&hub.fingerprint().to_string())
-                .unwrap()
-        );
+        assert!(fixture.trust.remove(&hub.node_id().to_string()).unwrap());
         let frames = memory_pair();
         futures::try_join!(
             Session::pair(frames.0, &fixture.node, &again, &fixture.trust, NOW_MS),

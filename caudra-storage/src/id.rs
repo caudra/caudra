@@ -4,6 +4,8 @@ use std::hash::{Hash, Hasher};
 use std::marker::PhantomData;
 use std::str::FromStr;
 
+use base64::Engine;
+use base64::prelude::BASE64_URL_SAFE_NO_PAD;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use thiserror::Error;
 use uuid::Uuid;
@@ -27,6 +29,8 @@ const TYPEID_CHAR_MASK: u128 = 0b1_1111;
 /// 26 characters carry 130 bits, so the first may only hold the top 3 of 128.
 const TYPEID_MAX_FIRST_CHAR: u8 = b'7';
 const LEGACY_BASE58_MAX_LEN: usize = 22;
+/// A SHA-256 digest in unpadded base64url, the form node ids had.
+const LEGACY_NODE_LEN: usize = 43;
 pub const PREFIX_SEPARATOR: char = '_';
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -55,10 +59,19 @@ pub enum IdParseError {
 /// What a kind of id is about, spelled as the prefix its ids print with.
 pub trait IdKind: 'static {
     const PREFIX: &'static str;
+    /// Whether ids of this kind were once bare, so parsing takes a body
+    /// without the prefix and the base58 form such ids once had.
+    const BARE: bool = true;
+
+    /// The bytes of `s` when it is a spelling ids of this kind had before
+    /// they were TypeIDs, other than the bare forms [`Self::BARE`] covers.
+    fn legacy_bytes(_s: &str) -> Option<[u8; ID_BYTES]> {
+        None
+    }
 }
 
 macro_rules! id_kinds {
-    ($($(#[$doc:meta])* $kind:ident / $alias:ident => $prefix:literal,)+) => {
+    ($($(#[$doc:meta])* $kind:ident / $alias:ident => $prefix:literal $({ $($legacy:tt)* })?,)+) => {
         $(
             $(#[$doc])*
             #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -66,6 +79,7 @@ macro_rules! id_kinds {
 
             impl IdKind for $kind {
                 const PREFIX: &'static str = $prefix;
+                $($($legacy)*)?
             }
 
             pub type $alias = Id<$kind>;
@@ -137,6 +151,19 @@ id_kinds! {
     App / AppId => "app",
     /// One call of an app's tool.
     AppRun / AppRunId => "aprun",
+    /// A link node or hub, named by the first bytes of the SHA-256 of its
+    /// Ed25519 key. Before, its id was that whole digest in base64url.
+    Node / NodeId => "node" {
+        const BARE: bool = false;
+
+        fn legacy_bytes(s: &str) -> Option<[u8; ID_BYTES]> {
+            if s.len() != LEGACY_NODE_LEN {
+                return None;
+            }
+            let digest = BASE64_URL_SAFE_NO_PAD.decode(s).ok()?;
+            digest.get(..ID_BYTES)?.try_into().ok()
+        }
+    },
 }
 
 /// A unique id: time-ordered UUIDv7 bytes that print as `<prefix>_<TypeID>`,
@@ -250,7 +277,20 @@ impl<K: IdKind> FromStr for Id<K> {
     type Err = IdParseError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        parse_bytes(K::PREFIX, s).map(Self::from_bytes)
+        if let Some(bytes) = K::legacy_bytes(s) {
+            return Ok(Self::from_bytes(bytes));
+        }
+        if K::BARE {
+            return parse_bytes(K::PREFIX, s).map(Self::from_bytes);
+        }
+        let body = strip_kind_prefix(K::PREFIX, s)?;
+        if body.len() == s.len() {
+            return Err(IdParseError::WrongKind {
+                expected: K::PREFIX,
+                found: s.to_owned(),
+            });
+        }
+        decode_typeid(body).map(Self::from_bytes)
     }
 }
 
@@ -299,6 +339,14 @@ pub fn canonical(prefix: &'static str, s: &str) -> Result<String, IdParseError> 
         "{prefix}{PREFIX_SEPARATOR}{}",
         encode_typeid(&bytes)
     ))
+}
+
+/// `s` spelled as the id of kind `K` it names, for one a client, a command
+/// line or an old record may give in a legacy form. Anything else comes back
+/// verbatim, so a lookup by it finds nothing.
+pub fn canonical_id<K: IdKind>(s: &str) -> String {
+    s.parse::<Id<K>>()
+        .map_or_else(|_| s.to_owned(), |id| id.to_string())
 }
 
 /// What a kind of readable id is about, and the bodies its ids may have.
@@ -778,6 +826,36 @@ mod tests {
     fn cast_keeps_the_bytes() {
         let message = MessageId::generate();
         assert_eq!(message.cast::<Item>().as_bytes(), message.as_bytes());
+    }
+
+    const LEGACY_NODE: &str = "aLRxlCJBsQD_nG7nv3s6O5meCw9QWEyLt6OaKRAMFo0";
+    const NODE: &str = "node_38phrs88j1p40fz73ewyzqpehv";
+
+    #[test_case(LEGACY_NODE ; "legacy_fingerprint")]
+    #[test_case(NODE ; "prefixed")]
+    fn a_node_id_reads_its_legacy_fingerprint_as_its_first_bytes(raw: &str) {
+        let id: NodeId = raw.parse().unwrap();
+        assert_eq!(id.to_string(), NODE);
+        assert_eq!(serde_json::from_value::<NodeId>(raw.into()).unwrap(), id);
+        assert_eq!(serde_json::to_value(id).unwrap(), NODE);
+    }
+
+    #[test_case("ses_38phrs88j1p40fz73ewyzqpehv" ; "foreign_prefix")]
+    #[test_case("38phrs88j1p40fz73ewyzqpehv" ; "bare_typeid")]
+    #[test_case("aLRxlCJBsQD_nG7nv3s6O5meCw9QWEyLt6OaKRAMFo!" ; "legacy_bad_character")]
+    #[test_case("aLRxlCJBsQD_nG7nv3s6O5meCw9QWEyLt6OaKRAMFo1" ; "legacy_trailing_bits")]
+    #[test_case("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" ; "legacy_repeated_trailing_bits")]
+    #[test_case("aLRxlCJBsQD_nG7nv3s6O5meCw9QWEyLt6OaKRAMFo" ; "legacy_short")]
+    #[test_case("laptop" ; "label")]
+    #[test_case("node_" ; "empty_body")]
+    fn a_node_id_refuses(raw: &str) {
+        assert!(raw.parse::<NodeId>().is_err());
+    }
+
+    #[test_case(LEGACY_NODE, NODE ; "legacy")]
+    #[test_case("self", "self" ; "unparseable")]
+    fn canonical_id_spells_what_it_can(raw: &str, expected: &str) {
+        assert_eq!(canonical_id::<Node>(raw), expected);
     }
 
     const TASK_SLUG: &str = "find-the-callers";

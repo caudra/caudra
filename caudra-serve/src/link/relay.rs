@@ -19,7 +19,6 @@ use futures_lite::io::{AsyncWriteExt, copy, split};
 use tokio::task::JoinSet;
 
 use super::channels::{NativeHost, SessionSource, native_target, serve_native};
-use super::registry::node_id;
 use super::{HubLink, LinkHub, NodeKind, blocking};
 use crate::access::{Action, Refusal, Requester, Resource, Scope, Target, authorize};
 use crate::node::Node;
@@ -45,7 +44,7 @@ impl LinkHub {
         let host = NativeHost {
             node,
             sessions,
-            node_key: node_id(self.acceptor.identity()),
+            node_key: self.acceptor.identity().node_id().to_string(),
         };
         if self.own.set(host).is_err() {
             tracing::warn!("the server's own host was handed to its link hub twice");

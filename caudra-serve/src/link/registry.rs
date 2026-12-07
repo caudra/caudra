@@ -195,7 +195,7 @@ impl NodeRegistry {
     ) -> Result<NodeRecord, LinkError> {
         identity.verify()?;
         self.save_revocations(now_ms)?;
-        let id = node_id(identity);
+        let id = identity.node_id().to_string();
         self.update(|registry| {
             if let Some(removed) = registry.removed.iter().find(|removed| removed.id == id) {
                 if removed.revoked_at.is_some() {
@@ -244,7 +244,7 @@ impl NodeRegistry {
         now_ms: u64,
     ) -> Result<NodeRecord, LinkError> {
         self.save_revocations(now_ms)?;
-        let id = node_id(identity);
+        let id = identity.node_id().to_string();
         let registry = self.read()?;
         if let Some(removed) = registry.removed.iter().find(|removed| removed.id == id) {
             return Err(LinkError::Closed(match removed.revoked_at {
@@ -472,11 +472,6 @@ impl NodeRegistry {
     }
 }
 
-/// The id a node's key gives it, in the hub's URLs and its registry.
-pub(crate) fn node_id(identity: &PublicIdentity) -> String {
-    identity.fingerprint().to_string()
-}
-
 fn decode(data: Option<&[u8]>) -> Result<Registry, LinkError> {
     let Some(data) = data else {
         return Ok(Registry {
@@ -612,7 +607,7 @@ mod tests {
         let record = registry.trust(&node, PAIRED_AT, &Grant::default()).unwrap();
         let reopened = NodeRegistry::open(&directory.path().canonicalize().unwrap()).unwrap();
 
-        assert_eq!(record.id, node_id(&node));
+        assert_eq!(record.id, node.node_id().to_string());
         assert_eq!(record.credential_sha256, node.credential_sha256());
         assert_eq!(reopened.authorize(&node, LATER).unwrap(), record);
     }
@@ -834,7 +829,7 @@ mod tests {
             registry.revoke(&record.id, LATER).unwrap();
             record.id
         } else {
-            node_id(&identity())
+            identity().node_id().to_string()
         };
 
         let removal = registry.remove(&id, LATER).unwrap();
@@ -852,7 +847,7 @@ mod tests {
     #[test]
     fn unknown_node_is_neither_revoked_nor_relabelled() {
         let (_directory, registry) = registry();
-        let unknown = node_id(&identity());
+        let unknown = identity().node_id().to_string();
 
         assert!(!registry.revoke(&unknown, LATER).unwrap());
         assert_eq!(registry.change(&unknown, Some(LABEL), None).unwrap(), None);

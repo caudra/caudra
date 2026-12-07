@@ -1,4 +1,5 @@
 use base64::{Engine, prelude::BASE64_URL_SAFE_NO_PAD};
+pub use caudra_storage::id::NodeId;
 use caudra_storage::private_file::{FileRevision, PrivateFile, PrivateFileError};
 use ring::{
     digest,
@@ -94,6 +95,13 @@ impl PublicIdentity {
         )
     }
 
+    /// The id this key names its node or hub by: the first bytes of
+    /// [`Self::fingerprint`]. Only ever a name, never what a peer is
+    /// authenticated by.
+    pub fn node_id(&self) -> NodeId {
+        fingerprint_node_id(&self.fingerprint())
+    }
+
     pub fn credential_sha256(&self) -> PublicKey {
         let keys = [&self.ed25519_public.0[..], &self.x25519_public.0].concat();
         Encoded(
@@ -133,6 +141,12 @@ impl PublicIdentity {
         identity.verify()?;
         Ok(identity)
     }
+}
+
+/// The id of the node whose key has the fingerprint `fingerprint`, such as
+/// the hub an invitation pins.
+pub(crate) fn fingerprint_node_id(fingerprint: &PublicKey) -> NodeId {
+    NodeId::from_bytes(*fingerprint.0.first_chunk().expect("SHA256 size"))
 }
 
 pub struct NodeIdentity {
@@ -372,16 +386,32 @@ mod tests {
     use caudra_storage::private_file::PrivateFileError;
     use tempfile::{Builder, TempDir};
 
-    use super::NodeIdentity;
+    use super::{NodeId, NodeIdentity};
     use crate::LinkError;
 
     const PRIVATE_MODE: u32 = 0o700;
+    const NODE_PREFIX: &str = "node_";
+    const TYPEID_LEN: usize = 26;
+    const NODE_ID_LEN: usize = NODE_PREFIX.len() + TYPEID_LEN;
 
     fn private_directory() -> TempDir {
         Builder::new()
             .permissions(Permissions::from_mode(PRIVATE_MODE))
             .tempdir()
             .unwrap()
+    }
+
+    /// A node's id before node ids were TypeIDs names the same node now.
+    #[test]
+    fn the_legacy_fingerprint_names_the_same_node() {
+        let identity = NodeIdentity::generate().unwrap();
+        let public = identity.public();
+
+        let id = public.node_id();
+
+        assert_eq!(public.fingerprint().to_string().parse::<NodeId>(), Ok(id));
+        assert!(id.to_string().starts_with(NODE_PREFIX));
+        assert_eq!(id.to_string().len(), NODE_ID_LEN);
     }
 
     #[test]

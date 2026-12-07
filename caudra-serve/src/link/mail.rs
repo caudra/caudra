@@ -29,7 +29,6 @@ use tokio::task::JoinHandle;
 
 use super::dial::Hub;
 use super::headless::host_label;
-use super::registry::node_id;
 use super::{LOCAL_LABEL, LinkHub, NodeKind, blocking};
 use crate::access::{Action, Requester, Resource, Target, authorize};
 
@@ -186,7 +185,7 @@ impl LinkHub {
 
     pub(crate) fn own_mail_node(&self) -> SenderNode {
         SenderNode {
-            id: node_id(self.acceptor.identity()),
+            id: self.acceptor.identity().node_id().to_string(),
             label: host_label()
                 .map_or_else(|| LOCAL_LABEL.to_owned(), |label| label.as_str().to_owned()),
         }

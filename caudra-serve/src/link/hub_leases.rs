@@ -1600,7 +1600,7 @@ mod tests {
                 state,
                 trust,
                 leases,
-                hub: managing.identity.fingerprint().to_string(),
+                hub: managing.identity.node_id().to_string(),
             }
         }
 

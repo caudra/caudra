@@ -158,11 +158,10 @@ impl Registry {
             .find(|pin| pin.management == Management::Managing && pin.authorize(now_ms).is_ok())
     }
 
-    /// Whether the hub whose key has the fingerprint `hub` manages this node
-    /// at `now_ms`.
+    /// Whether the hub with the id `hub` manages this node at `now_ms`.
     fn managing(&self, hub: &str, now_ms: u64) -> bool {
         self.managing_pin(now_ms)
-            .is_some_and(|pin| pin.identity.fingerprint().to_string() == hub)
+            .is_some_and(|pin| pin.identity.node_id().to_string() == hub)
     }
 
     fn managing_id(&self) -> Option<&str> {
@@ -336,8 +335,8 @@ impl HubTrust {
         })
     }
 
-    /// The enrollment under which the hub whose key has the fingerprint
-    /// `hub` manages this node at `now_ms`, `None` when it does not.
+    /// The enrollment under which the hub with the id `hub` manages this
+    /// node at `now_ms`, `None` when it does not.
     pub fn enrollment(&self, hub: &str, now_ms: u64) -> Result<Option<Enrollment>> {
         Ok(self
             .managing_hub(now_ms)?
@@ -345,13 +344,13 @@ impl HubTrust {
             .map(|(_, enrollment)| enrollment))
     }
 
-    /// The fingerprint of the key of the hub that manages this node at
-    /// `now_ms`, with its enrollment, `None` when no hub does.
+    /// The id of the hub that manages this node at `now_ms`, with its
+    /// enrollment, `None` when no hub does.
     pub fn managing_hub(&self, now_ms: u64) -> Result<Option<(String, Enrollment)>> {
         let registry = Self::decode(self.file.load()?.data.as_deref())?;
         Ok(registry.managing_pin(now_ms).and_then(|pin| {
             Some((
-                pin.identity.fingerprint().to_string(),
+                pin.identity.node_id().to_string(),
                 registry.enrollment(pin)?,
             ))
         }))
@@ -549,10 +548,10 @@ mod tests {
         (directory, trust)
     }
 
-    fn fingerprint(trust: &HubTrust, id: &str) -> String {
+    fn hub_id(trust: &HubTrust, id: &str) -> String {
         let pins = trust.list().unwrap();
         let pin = pins.iter().find(|pin| pin.id == id).unwrap();
-        pin.identity.fingerprint().to_string()
+        pin.identity.node_id().to_string()
     }
 
     fn managements(trust: &HubTrust) -> Vec<Management> {
@@ -634,9 +633,7 @@ mod tests {
         assert_eq!(revoked.revoked_at, Some(NOW_MS));
         assert_eq!(revoked.management, Management::Operational);
         assert_eq!(
-            trust
-                .enrollment(&fingerprint(&trust, FIRST), NOW_MS)
-                .unwrap(),
+            trust.enrollment(&hub_id(&trust, FIRST), NOW_MS).unwrap(),
             None
         );
     }
@@ -776,7 +773,7 @@ mod tests {
     fn a_change_commits_while_its_hub_still_manages() {
         let (_directory, trust) = trusting(&[FIRST]);
         trust.set_management(FIRST, Management::Managing).unwrap();
-        let hub = fingerprint(&trust, FIRST);
+        let hub = hub_id(&trust, FIRST);
         let enrollment = trust.enrollment(&hub, NOW_MS).unwrap().unwrap();
 
         let committed = trust
@@ -798,7 +795,7 @@ mod tests {
         assert_eq!(
             managing,
             managed.then(|| {
-                let hub = fingerprint(&trust, FIRST);
+                let hub = hub_id(&trust, FIRST);
                 let enrollment = trust.enrollment(&hub, NOW_MS).unwrap().unwrap();
                 (hub, enrollment)
             })
@@ -810,7 +807,7 @@ mod tests {
     fn a_change_commits_when_another_hub_comes_or_goes(pairing: bool) {
         let (_directory, trust) = trusting(&[FIRST, SECOND]);
         trust.set_management(FIRST, Management::Managing).unwrap();
-        let hub = fingerprint(&trust, FIRST);
+        let hub = hub_id(&trust, FIRST);
         let enrollment = trust.enrollment(&hub, NOW_MS).unwrap().unwrap();
         if pairing {
             trust.save(&pin(UNKNOWN, Management::Operational)).unwrap();
@@ -830,7 +827,7 @@ mod tests {
     fn a_change_never_commits_once_management_moved(last: Management) {
         let (_directory, trust) = trusting(&[FIRST, SECOND]);
         trust.set_management(FIRST, Management::Managing).unwrap();
-        let hub = fingerprint(&trust, FIRST);
+        let hub = hub_id(&trust, FIRST);
         let enrollment = trust.enrollment(&hub, NOW_MS).unwrap().unwrap();
         trust.set_management(SECOND, Management::Managing).unwrap();
         if last == Management::Managing {
@@ -854,7 +851,7 @@ mod tests {
                 ..pin(FIRST, Management::Managing)
             })
             .unwrap();
-        let hub = fingerprint(&trust, FIRST);
+        let hub = hub_id(&trust, FIRST);
         let before = NOW_MS - 1;
         let enrollment = trust.enrollment(&hub, before).unwrap().unwrap();
 

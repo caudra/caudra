@@ -516,7 +516,7 @@ pub(crate) async fn enroll(
     let pairing = |frames| Session::pair(frames, &store.identity, invitation, &enrolling, now_ms());
     let races = quic::races(invitation.dial_address(), invitation.kind());
     let linked = in_turn(races, |cycle| linked(store, &address, cycle, &pairing)).await?;
-    let id = linked.session.peer_identity().fingerprint().to_string();
+    let id = linked.session.peer_identity().node_id().to_string();
     linked.session.close().await;
     if let Some(endpoint) = linked.endpoint {
         quic::wind_down(endpoint.endpoint).await;
@@ -591,7 +591,7 @@ impl Standing {
     /// the hub that manages it now with its enrollment, does.
     fn toward(pin: &HubPin, managing: Option<(String, Enrollment)>) -> Self {
         match managing {
-            Some((hub, enrollment)) if hub == pin.identity.fingerprint().to_string() => Self {
+            Some((hub, enrollment)) if hub == pin.identity.node_id().to_string() => Self {
                 management: Management::Managing,
                 tenure: Some(enrollment.tenure().clone()),
             },

@@ -45,7 +45,7 @@ use super::mail::NodeMail;
 use super::memory::NodeMemory;
 use super::moves::{Moves, Releases};
 use super::policy::LiveNodePolicy;
-use super::registry::{NodeRegistry, node_id};
+use super::registry::NodeRegistry;
 use super::{hello, now_ms};
 use crate::acp_socket::{SOCKET_LIMITS, Sockets};
 use crate::auth::{Auth, Secret};
@@ -199,7 +199,7 @@ pub(super) fn pair_pin(
     manage: bool,
 ) -> Result<HubPin, NodeError> {
     let invitation = Invitation::parse(url)?;
-    if let Some(pin) = store.pin(&invitation.hub.to_string())?
+    if let Some(pin) = store.pin(&invitation.hub_id().to_string())?
         && pin.revoked_at.is_some()
     {
         return Err(NodeError::RevokedHub(pin.label));
@@ -228,7 +228,7 @@ pub(super) fn pair_pin(
 pub fn pair_unless_paired(store: &LinkStore, url: &str) -> Result<Option<String>, NodeError> {
     let invitation = Invitation::parse(url)?;
     if store
-        .pin(&invitation.hub.to_string())?
+        .pin(&invitation.hub_id().to_string())?
         .is_some_and(|pin| pin.authorize(now_ms()).is_ok())
     {
         return Ok(None);
@@ -240,8 +240,8 @@ pub fn pair_unless_paired(store: &LinkStore, url: &str) -> Result<Option<String>
     Ok(Some(format!("Paired with hub {} ({}).", pin.label, pin.id)))
 }
 
-/// This machine's node id, as its hubs list it: the fingerprint of its
-/// link key. Makes no key.
+/// This machine's node id, as its hubs list it, which its link key names.
+/// Makes no key.
 pub fn own_node_id(state_dir: &StateDir) -> Result<String, NodeError> {
     let root = match state_dir.persistent_path().canonicalize() {
         Ok(root) => root,
@@ -249,7 +249,7 @@ pub fn own_node_id(state_dir: &StateDir) -> Result<String, NodeError> {
         Err(error) => return Err(error.into()),
     };
     let identity = NodeIdentity::existing(&root)?.ok_or(NodeError::NoKey)?;
-    Ok(node_id(&identity))
+    Ok(identity.node_id().to_string())
 }
 
 /// Hands management of this machine to hub `name`, or with `None` stops
@@ -421,7 +421,7 @@ fn served_nodes_line(
         match old {
             Some(old) => format!(
                 "{told} On each, run caudra link remove {}, then pair it again with caudra serve pair --node.",
-                old.fingerprint()
+                old.node_id()
             ),
             None => told,
         }
@@ -625,7 +625,7 @@ impl LinkedProcess {
             state_dir: state_dir.clone(),
             take_overs: TakeOvers::new(None),
             projects: Arc::clone(&projects),
-            frame_prefix: format!("{FRAMES_PREFIX}{}", node_id(&identity)),
+            frame_prefix: format!("{FRAMES_PREFIX}{}", identity.node_id().to_string()),
             policy: Some(policy.clone()),
             diffs: Arc::default(),
             pages: Default::default(),
@@ -675,7 +675,7 @@ impl LinkedProcess {
                 sessions: Arc::clone(&sessions) as _,
                 holder: holder.clone(),
                 projects: Arc::clone(&projects),
-                node_key: node_id(&identity),
+                node_key: identity.node_id().to_string(),
                 moves: moves.clone(),
             }),
             mail: peer_host
@@ -968,7 +968,7 @@ mod tests {
     fn pin(label: &str) -> HubPin {
         let identity = NodeIdentity::generate().unwrap();
         HubPin {
-            id: identity.public().fingerprint().to_string(),
+            id: identity.public().node_id().to_string(),
             identity: identity.public().clone(),
             label: label.to_owned(),
             url: HUB_URL.to_owned(),

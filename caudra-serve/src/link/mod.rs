@@ -150,7 +150,7 @@ pub(crate) use policy::{ChannelPolicy, PolicyAdmission, spawn, spawn_blocking};
 pub use policy::{LiveNodePolicy, PolicySnapshot};
 pub use quic::LinkTransport;
 pub(crate) use registry::Removal;
-use registry::{Grant, NodeRecord, NodeRegistry, node_id};
+use registry::{Grant, NodeRecord, NodeRegistry};
 pub(crate) use routing::{RoutingRefusal, Selection, WORKTREES_SEGMENT};
 #[cfg(test)]
 pub(crate) use vault_quota::NodeDeadlines;
@@ -687,7 +687,7 @@ impl LinkHub {
         seen: Option<SocketAddr>,
     ) {
         let peer = session.peer_identity().clone();
-        let id = node_id(&peer);
+        let id = peer.node_id().to_string();
         let kind = if peer == *self.acceptor.identity() {
             NodeKind::Local
         } else {
@@ -1322,7 +1322,7 @@ impl LinkHub {
     /// What the session `session` does on node `node`, the hub's own or a
     /// linked one's, while a live process holds it. Blocks.
     pub(crate) fn session_state(&self, node: &str, session: SessionId) -> Option<PaneState> {
-        if node == node_id(self.acceptor.identity()) {
+        if node == self.acceptor.identity().node_id().to_string() {
             return self
                 .own
                 .get()?

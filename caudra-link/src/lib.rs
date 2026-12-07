@@ -19,7 +19,7 @@ pub use handshake::{
     Acceptor, CLOSE_DEADLINE, HANDSHAKE_DEADLINE, HubAuthenticator, MAX_HANDSHAKES, MAX_LINKS,
     Mode, Session,
 };
-pub use identity::{NodeIdentity, PublicIdentity, PublicKey};
+pub use identity::{NodeId, NodeIdentity, PublicIdentity, PublicKey};
 pub use invitation::Invitation;
 pub use link::{
     Acting, ChannelKind, ChannelPolicy, Driver, Link, LinkOptions, MAX_DATA_STREAMS, MAX_STREAMS,

@@ -44,7 +44,6 @@ use super::linked::{SAME_ORIGIN, SAME_ORIGIN_HEADER};
 use super::moves::{Asked, Moves};
 use super::policy::{LiveNodePolicy, PolicySnapshot};
 use super::probe::{DirectOffer, DirectOffers, PunchOffer};
-use super::registry::node_id;
 use super::{
     BLOCKED, BLOCKED_ON_AUTH, BLOCKED_ON_PERMISSION, BLOCKED_ON_PLAN, BLOCKED_ON_QUESTION,
     BLOCKED_ON_SECRET, DONE, ERROR, IDLE, WORKING,
@@ -181,7 +180,7 @@ pub(crate) async fn serve_link(
     pins: Option<Arc<LinkStore>>,
 ) -> CloseCode {
     let served = Arc::new(served);
-    let hub = node_id(hub);
+    let hub = hub.node_id().to_string();
     let mut channels = JoinSet::new();
     let accepting = async {
         loop {
@@ -1261,7 +1260,7 @@ mod tests {
             hub.accept(hub_frames),
         )
         .unwrap();
-        let hub_id = node_session.peer_identity().fingerprint().to_string();
+        let hub_id = node_session.peer_identity().node_id().to_string();
         changes.borrow_and_update();
         let (link, driver) = Link::start(
             node_session,

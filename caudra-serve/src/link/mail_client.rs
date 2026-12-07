@@ -616,7 +616,7 @@ mod tests {
     fn pin(label: &str) -> HubPin {
         let identity = NodeIdentity::generate().unwrap();
         HubPin {
-            id: identity.public().fingerprint().to_string(),
+            id: identity.public().node_id().to_string(),
             identity: identity.public().clone(),
             label: label.to_owned(),
             url: HUB_URL.to_owned(),

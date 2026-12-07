@@ -20,7 +20,6 @@ use super::{HUB_LABEL, INSTANCES_FIELD, KIND_FIELD, POLICY_FIELD, Rig, eventuall
 use crate::link::dial::LinkStore;
 use crate::link::headless::{LinkedProcess, NodeParts, NodePolicy, pair_hub};
 use crate::link::limits::{LimitDefaults, LimitsChange, change_limits};
-use crate::link::registry::node_id;
 use crate::link::routing::CONTROL_PAUSED;
 use crate::manage::limits::LIMITS_PATH;
 use crate::node::{NODES_PREFIX, NOT_SERVED};
@@ -68,7 +67,7 @@ impl LimitedNode {
             pair_hub(&store, &rig.invite(), Some(HUB_LABEL), *manage).unwrap();
         }
         store.limits().unwrap().set_own(None, own_limits()).unwrap();
-        let id = node_id(store.identity().public());
+        let id = store.identity().public().node_id().to_string();
         let defaults = LimitDefaults {
             allow_new_sessions: true,
             roots: vec![root.clone()],

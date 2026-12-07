@@ -21,7 +21,6 @@ use caudra_terminal_host::status::PaneState;
 use futures_lite::io::AsyncWriteExt;
 use serde::Deserialize;
 
-use super::registry::node_id;
 use super::{LinkHub, blocking};
 use crate::access::{Action, Requester, Resource, Target, authorize};
 
@@ -109,7 +108,7 @@ impl LinkHub {
             .iter()
             .map(|record| (record.id.as_str(), record.label()))
             .collect();
-        let hub = node_id(self.acceptor.identity());
+        let hub = self.acceptor.identity().node_id().to_string();
         let stored_title = |session: &SessionId| stored.get(session).cloned();
         let mut reachable: BTreeMap<String, Reachable> = BTreeMap::new();
         let own_reachable = reachable.entry(hub.clone()).or_default();

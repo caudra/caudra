@@ -66,7 +66,7 @@ use super::headless::NodePolicy;
 use super::linked::{SAME_ORIGIN, SAME_ORIGIN_HEADER};
 use super::lists::Watched;
 use super::moves::{Moves, Releases};
-use super::registry::{Grant, node_id};
+use super::registry::Grant;
 use super::{
     Announced, LINK_PATH, LinkHub, Linked as LinkedNode, NodeKind, hello, now_ms, parse_state,
     punchable, round_targets,
@@ -549,7 +549,7 @@ impl TestNode {
         let state = private_dir();
         let root = state.path().canonicalize().unwrap();
         let identity = identity.unwrap_or_else(|| NodeIdentity::load_or_create(&root).unwrap());
-        let prefix = format!("{FRAMES_PREFIX}{}", node_id(identity.public()));
+        let prefix = format!("{FRAMES_PREFIX}{}", identity.public().node_id().to_string());
         let (node, sessions, projects) = serves(&StateDir::from_path(root.clone()), prefix);
         Self {
             identity,
@@ -569,7 +569,7 @@ impl TestNode {
     }
 
     fn id(&self) -> String {
-        node_id(self.identity.public())
+        self.identity.public().node_id().to_string()
     }
 
     fn root(&self) -> &Path {
@@ -677,7 +677,7 @@ impl TestNode {
                 kind: ProcessKind::Headless,
             },
             projects: Arc::clone(&self.projects),
-            node_key: node_id(self.identity.public()),
+            node_key: self.identity.public().node_id().to_string(),
             moves: Moves {
                 instance: self.instance.clone(),
                 tenures: Arc::default(),
@@ -2536,7 +2536,7 @@ fn dialer_holding(
 ) -> Arc<Dialer> {
     let instance = random_id().unwrap();
     let projects = Arc::new(projects_of(&StateDir::from_path(state.to_owned())));
-    let node_key = node_id(store.identity().public());
+    let node_key = store.identity().public().node_id().to_string();
     let moves = Moves {
         instance: instance.clone(),
         tenures: Arc::default(),

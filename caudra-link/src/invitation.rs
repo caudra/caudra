@@ -11,7 +11,7 @@ use url::Url;
 
 use crate::{
     AddressKind, LinkError, Result,
-    identity::{Locator, PublicKey, random_id},
+    identity::{Locator, NodeId, PublicKey, fingerprint_node_id, random_id},
 };
 
 pub const INVITATION_TTL: Duration = Duration::from_secs(5 * 60);
@@ -120,6 +120,11 @@ impl Invitation {
                 ""
             }
         )
+    }
+
+    /// The id of the hub whose key [`Self::hub`] pins.
+    pub fn hub_id(&self) -> NodeId {
+        fingerprint_node_id(&self.hub)
     }
 
     pub fn dial_address(&self) -> &Url {

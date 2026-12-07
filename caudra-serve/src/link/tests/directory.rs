@@ -26,7 +26,7 @@ use crate::access::Scope;
 use crate::link::LinkHub;
 use crate::link::channels::{NodeSession, SessionSource};
 use crate::link::directory::read_directory;
-use crate::link::registry::{DEFAULT_LABEL, node_id};
+use crate::link::registry::DEFAULT_LABEL;
 use crate::test_server::private_dir;
 
 const CONTROLLER: &str = "controller";
@@ -104,7 +104,7 @@ async fn listed(process: &Process) -> Result<WireDirectory, LinkError> {
 
 fn own_node(hub: &LinkHub, shown: SessionId) -> WireDirectoryNode {
     WireDirectoryNode {
-        node: node_id(hub.acceptor.identity()),
+        node: hub.acceptor.identity().node_id().to_string(),
         label: None,
         sessions: vec![WireDirectorySession {
             session: shown,

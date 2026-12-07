@@ -56,7 +56,6 @@ use crate::link::headless::NodePolicy;
 use crate::link::moves::Moves;
 use crate::link::quic::testing::{resolve_udp, resolve_udp_to};
 use crate::link::quic::{self, LinkEndpoint, LinkTransport};
-use crate::link::registry::node_id;
 use crate::link::{LINK_PATH, hello};
 use crate::roots::Roots;
 use crate::route::{DirectVia, RoutePath, RouteTransport};
@@ -181,7 +180,7 @@ fn a_node_pairs_through_the_relay_before_the_hub_is_certified() {
 
     let (pin, dialer, linking) = pair_and_link(&node, state.path(), &invitation, &stop);
 
-    let id = node_id(dialer.store.identity().public());
+    let id = dialer.store.identity().public().node_id().to_string();
     rig.until_online(&id, true);
     stop.cancel();
     assert_eq!(node.block_on(linking).unwrap().unwrap(), HubEnd::Stopped);
@@ -206,7 +205,7 @@ fn a_node_falls_back_to_the_relay_once_the_direct_address_is_dead() {
     let direct = Invitation::parse(&rig.invite()).unwrap();
     let (node, state, stop) = (node_runtime(), private_dir(), CancellationToken::new());
     let (pin, dialer, linking) = pair_and_link(&node, state.path(), &direct, &stop);
-    let id = node_id(dialer.store.identity().public());
+    let id = dialer.store.identity().public().node_id().to_string();
     let kept = || dialer.store.pin(&pin.id).unwrap().unwrap();
     rig.until_online(&id, true);
     eventually(NO_CONNECT_ADDRESS, || has_connect(&kept()));
@@ -245,7 +244,7 @@ fn a_node_paired_through_the_relay_follows_a_rotated_address() {
     let invitation = connect_invitation(&rig);
     let (node, state, stop) = (node_runtime(), private_dir(), CancellationToken::new());
     let (pin, dialer, linking) = pair_and_link(&node, state.path(), &invitation, &stop);
-    let id = node_id(dialer.store.identity().public());
+    let id = dialer.store.identity().public().node_id().to_string();
     let kept = || dialer.store.pin(&pin.id).unwrap().unwrap();
     rig.until_online(&id, true);
 
