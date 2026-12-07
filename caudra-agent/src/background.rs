@@ -4374,6 +4374,7 @@ fn close_checkpoint_calls(
                 caudra_documents: Vec::new(),
                 caudra_tool_documents: BTreeMap::new(),
                 caudra_compaction_summary: false,
+                caudra_reasoning: Vec::new(),
             });
         }
         let text = serde_json::to_string(&saved).map_err(|error| error.to_string())?;

@@ -256,6 +256,12 @@ fn reasoning_requires_lowering(
                     ..
                 }
             ))
+            || (transport == ReasoningTransport::AnthropicMessages
+                && matches!(
+                    block,
+                    ContentBlock::Thinking { signature, .. }
+                        if signature.as_deref().is_none_or(str::is_empty)
+                ))
     }) || !message
         .reasoning_source
         .as_ref()
@@ -375,6 +381,8 @@ pub(crate) mod tests {
 
     const FOREIGN_MODEL: &str = "openai/gpt-5.5";
     const FOREIGN_REASONING: &str = "reasoning another model produced";
+    const UNSIGNED_REASONING: &str = "reasoning cut off before its signature";
+    const SIGNATURE: &str = "signature";
     const IMAGE_DATA: &str = "aGVsbG8=";
     const PRUNED_CALL: &str = "pruned";
     const UNANSWERED_CALL: &str = "unanswered";
@@ -800,6 +808,38 @@ pub(crate) mod tests {
             &projected[0].content[..],
             [ContentBlock::Text { text }] if text == "partial"
         ));
+    }
+
+    #[test_case(ReasoningTransport::AnthropicMessages, None, true ; "anthropic_unsigned")]
+    #[test_case(ReasoningTransport::AnthropicMessages, Some(""), true ; "anthropic_empty_signature")]
+    #[test_case(ReasoningTransport::AnthropicMessages, Some(SIGNATURE), false ; "anthropic_signed")]
+    #[test_case(ReasoningTransport::OpenAiChatCompletions, None, false ; "chat_completions_unsigned")]
+    fn unsigned_reasoning_is_lowered_for_anthropic_messages(
+        transport: ReasoningTransport,
+        signature: Option<&str>,
+        lowered: bool,
+    ) {
+        let model = anthropic_model();
+        let mut message = Message {
+            role: Role::Assistant,
+            content: vec![ContentBlock::thinking(
+                UNSIGNED_REASONING.into(),
+                signature.map(Into::into),
+            )],
+            ..Default::default()
+        };
+        message.reasoning_source = Some(caudra_providers::ReasoningSource::new(&model, transport));
+
+        let messages = [message];
+        let projected = project_for_target(&messages, &tools(false), &model, transport);
+
+        assert_eq!(
+            matches!(
+                &projected[0].content[..],
+                [ContentBlock::Text { text }] if text == UNSIGNED_REASONING
+            ),
+            lowered
+        );
     }
 
     #[test]
