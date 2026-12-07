@@ -225,12 +225,19 @@ pub(super) struct Machine {
     id: String,
     host: PeerHost,
     linked: Option<LinkedProcess>,
+    auto_local: bool,
     state: TempDir,
     peers: TempDir,
 }
 
 impl Machine {
     pub(super) fn linked(rig: &Rig) -> Self {
+        Self::linked_with(rig, false)
+    }
+
+    /// A machine whose TUI links to the server of its own state too when
+    /// `auto_local` says so, though none runs there.
+    fn linked_with(rig: &Rig, auto_local: bool) -> Self {
         let state = private_dir();
         let store = LinkStore::open(state.path()).unwrap();
         pair_hub(&store, &rig.invite(), Some(HUB_LABEL), true).unwrap();
@@ -241,6 +248,7 @@ impl Machine {
             id: node_id(store.identity().public()),
             host,
             linked: None,
+            auto_local,
             state,
             peers,
         };
@@ -253,7 +261,7 @@ impl Machine {
             &state_dir(&self.state),
             self.state.path(),
             LinkService::ALL.into(),
-            false,
+            self.auto_local,
         );
         let store = LinkStore::open(self.state.path()).unwrap();
         let process = LinkedProcess::tui(
@@ -371,11 +379,12 @@ fn claimed_machine(session: &PeerSession) -> Option<String> {
     machine
 }
 
-#[test]
-fn sessions_on_linked_machines_message_each_other_through_their_hub() {
+#[test_case(false; "linked_to_the_hub_alone")]
+#[test_case(true; "looking_for_a_server_of_their_own_that_does_not_run")]
+fn sessions_on_linked_machines_message_each_other_through_their_hub(auto_local: bool) {
     let rig = routing_mail(None);
-    let sender = Machine::linked(&rig);
-    let recipient = Machine::linked(&rig);
+    let sender = Machine::linked_with(&rig, auto_local);
+    let recipient = Machine::linked_with(&rig, auto_local);
     let from = sender.register(None);
     let to = recipient.register(None);
     let target = listed(&from, to.session_id()).target;

@@ -695,11 +695,11 @@ impl AppsModule {
         let connections = self.connections.clone();
         let peer = peers::session(ctx).ok();
         Prepared::Later(Box::pin(async move {
-            let holders = holders(peer).await.map_err(runtime)?;
+            let holders = holders(peer).await;
             let staged = smol::unblock(move || {
                 let bindable = Bindable {
                     connections: connections.as_deref(),
-                    holders: &holders,
+                    holders: holders.as_deref().map_err(String::as_str),
                     chosen: &chosen,
                 };
                 stage(apps, &bindable, &dir, &taken, expected)
@@ -778,7 +778,7 @@ impl AppsModule {
                 let meta = apps.meta(&target).map_err(|error| error.to_string())?;
                 let bindable = Bindable {
                     connections: connections.as_deref(),
-                    holders: &[],
+                    holders: Ok(&[]),
                     chosen: &BTreeMap::new(),
                 };
                 let change = change(
@@ -992,8 +992,9 @@ struct Change {
 /// What a publish or rollback may bind a revision's roles and messaging names to.
 struct Bindable<'a> {
     connections: Option<&'a dyn Connections>,
-    /// The sessions that hold a messaging name now.
-    holders: &'a [Holder],
+    /// The sessions that hold a messaging name now, or why they did not read, which matters only
+    /// to a revision that messages sessions by name.
+    holders: Result<&'a [Holder], &'a str>,
     /// The connection the call names for a role, by id or label.
     chosen: &'a BTreeMap<String, String>,
 }
@@ -1074,9 +1075,13 @@ fn change(
         widens: binds_connections,
     } = bindings::plan(roles, &current, &available, bindable.chosen, &digest)
         .map_err(|error| error.to_string())?;
-    let sessions =
-        bindings::plan_sessions(&session_targets(meta), &current, bindable.holders, &digest)
-            .map_err(|error| error.to_string())?;
+    let targets = session_targets(meta);
+    let holders = match targets.is_empty() {
+        true => &[],
+        false => bindable.holders.map_err(str::to_owned)?,
+    };
+    let sessions = bindings::plan_sessions(&targets, &current, holders, &digest)
+        .map_err(|error| error.to_string())?;
     bindings.extend(sessions.bindings);
     lines.extend(sessions.lines);
     let binds_more = binds_connections || sessions.widens;
@@ -2588,6 +2593,7 @@ mod tests {
         use crate::code::runner::{
             ReplLease, ReplSlot, ScriptHost, ScriptOutput, ScriptRun, ScriptRunner,
         };
+        use crate::peers::NO_HUB;
         use crate::permissions::{PermissionAnswer, PermissionManager, PermissionMode};
         use crate::tools::test_support::stub_ctx_asking;
         use crate::{AgentEvent, AgentMode, Envelope, EventSender};
@@ -3240,7 +3246,7 @@ export async function on_pushed(_event: WebhookEvent, ctx: AppContext) {
         }
 
         /// Stages the draft as a publish of it would, with `holders` holding messaging names.
-        fn staged(fixture: &Fixture, holders: &[Holder]) -> Result<Staged, String> {
+        fn staged(fixture: &Fixture, holders: Result<&[Holder], &str>) -> Result<Staged, String> {
             let bindable = Bindable {
                 connections: Some(&*fixture.connections),
                 holders,
@@ -3281,7 +3287,7 @@ export async function on_pushed(_event: WebhookEvent, ctx: AppContext) {
         fn a_messaging_name_no_session_holds_is_refused_at_publish() {
             let fixture = watcher();
 
-            let refused = staged(&fixture, &[]).err();
+            let refused = staged(&fixture, Ok(&[])).err();
 
             assert_eq!(
                 refused,
@@ -3289,12 +3295,24 @@ export async function on_pushed(_event: WebhookEvent, ctx: AppContext) {
             );
         }
 
+        #[test_case(false; "a_draft_messaging_no_session")]
+        #[test_case(true; "a_draft_messaging_a_session_by_name")]
+        fn messaging_names_that_did_not_read_refuse_only_a_draft_that_messages_by_name(
+            messages: bool,
+        ) {
+            let fixture = if messages { watcher() } else { Fixture::yolo() };
+
+            let refused = staged(&fixture, Err(NO_HUB)).err();
+
+            assert_eq!(refused.as_deref(), messages.then_some(NO_HUB));
+        }
+
         #[test]
         fn a_messaging_name_binds_to_the_session_holding_it_and_moves_only_by_asking() {
             let fixture = watcher();
             let (first, second) = (holder(FIRST_TITLE), holder(SECOND_TITLE));
 
-            let opened = staged(&fixture, std::slice::from_ref(&first)).unwrap();
+            let opened = staged(&fixture, Ok(std::slice::from_ref(&first))).unwrap();
             assert!(opened.change.widens);
             assert!(
                 opened.change.context.contains(&format!(
@@ -3308,13 +3326,13 @@ export async function on_pushed(_event: WebhookEvent, ctx: AppContext) {
             assert_eq!(bound_session(&fixture), first.session);
 
             fixture.edit(PUSHED, PUSHED_AGAIN);
-            let kept = staged(&fixture, &[]).unwrap();
+            let kept = staged(&fixture, Ok(&[])).unwrap();
             assert!(!kept.change.widens, "{}", kept.change.context);
             publish_staged(&fixture, kept);
             assert_eq!(bound_session(&fixture), first.session);
 
             fixture.edit(PUSHED_AGAIN, PUSHED_ONCE_MORE);
-            let moved = staged(&fixture, std::slice::from_ref(&second)).unwrap();
+            let moved = staged(&fixture, Ok(std::slice::from_ref(&second))).unwrap();
             assert!(moved.change.widens, "{}", moved.change.context);
             publish_staged(&fixture, moved);
             assert_eq!(bound_session(&fixture), second.session);
@@ -3326,7 +3344,7 @@ export async function on_pushed(_event: WebhookEvent, ctx: AppContext) {
             let (first, second) = (holder(FIRST_TITLE), holder(SECOND_TITLE));
             publish_staged(
                 &fixture,
-                staged(&fixture, std::slice::from_ref(&first)).unwrap(),
+                staged(&fixture, Ok(std::slice::from_ref(&first))).unwrap(),
             );
             let holders = std::slice::from_ref(&second);
 

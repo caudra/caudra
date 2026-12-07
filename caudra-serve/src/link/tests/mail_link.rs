@@ -138,7 +138,44 @@ fn a_process_and_a_tui_message_each_other_through_their_local_server() {
 }
 
 #[test]
-fn a_process_messages_through_its_paired_hub_without_showing_as_a_node() {
+fn a_tui_sends_through_its_paired_hub_until_a_server_of_its_own_state_runs() {
+    let rig = routing_mail(None);
+    let elsewhere = Machine::linked(&rig);
+    let in_elsewhere = elsewhere.register(None);
+    let (state, workspace, root) = (private_dir(), private_dir(), private_dir());
+    let store = LinkStore::open(state.path()).unwrap();
+    pair_hub(&store, &rig.invite(), Some(HUB_LABEL), true).unwrap();
+    let tui = Messenger::new(workspace.path());
+    let _tui_link = LinkedProcess::tui(
+        store,
+        NodeParts {
+            peer_host: Some(tui.host.clone()),
+            ..parts(
+                &state_dir(&state),
+                root.path(),
+                LinkService::ALL.into(),
+                true,
+            )
+        },
+    )
+    .unwrap();
+    listed(&tui.session, in_elsewhere.session_id());
+    let server = Messenger::new(workspace.path());
+
+    let _own = Rig::around(TestServer::start_claimed_in(
+        state,
+        messaging(Some(server.host.clone())),
+    ));
+
+    assert_eq!(
+        tui.exchange(&server.session),
+        [STATUS_QUEUED, STATUS_QUEUED]
+    );
+}
+
+#[test_case(paired_only(); "linking_to_paired_hubs_only")]
+#[test_case(LinkConfig::default(); "while_no_server_of_its_own_runs")]
+fn a_process_messages_through_its_paired_hub_without_showing_as_a_node(link: LinkConfig) {
     let rig = routing_mail(None);
     let machine = Machine::linked(&rig);
     let in_tui = machine.register(None);
@@ -147,7 +184,7 @@ fn a_process_messages_through_its_paired_hub_without_showing_as_a_node() {
     pair_hub(&store, &rig.invite(), Some(HUB_LABEL), true).unwrap();
     let workspace = private_dir();
     let process = Messenger::new(workspace.path());
-    let _link = process.link(&state_dir(&state), &paired_only());
+    let _link = process.link(&state_dir(&state), &link);
 
     let statuses = process.exchange(&in_tui);
 
