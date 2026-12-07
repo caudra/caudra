@@ -355,7 +355,8 @@ fn tls_builder() -> Result<ConfigBuilder<ClientConfig, WantsVerifier>> {
 }
 
 /// The TLS a connect address is dialed with, over TCP or QUIC: it takes any
-/// certificate, since the Noise handshake inside authenticates the hub.
+/// certificate, since the Noise handshake inside authenticates the hub, and
+/// its ML-KEM exchange keys the link whatever key exchange this TLS agreed.
 pub fn connect_tls() -> Result<ClientConfig> {
     Ok(tls_builder()?
         .dangerous()

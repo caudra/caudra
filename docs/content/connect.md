@@ -185,7 +185,7 @@ The relay sees:
 
 Over QUIC, a client's first packets carry its TLS handshake under keys that anyone can derive from the packet, so the relay reads the server name there as it does over TCP. Over TCP and QUIC alike, the client and your server encrypt everything after the first messages of the handshake with keys that only they hold.
 
-A link between a node and its hub stays private even from a relay operator who turns malicious. The Noise keys both sides pinned when they paired authenticate the link, and the link does not rely on TLS.
+A link between a node and its hub stays private even from a relay operator who turns malicious. The Noise keys both sides pinned when they paired authenticate the link, and the link does not rely on TLS. Its handshake adds ML-KEM-768 to X25519 on its own, so link traffic a relay records stays private from a future quantum computer, whatever key exchange the TLS around it used. See [Linked processes](/docs/serve/#linked-processes-experimental).
 
 Browsers rely on TLS and the public certificate authorities. The default relay keeps the account that orders certificates and the DNS token for the device names on a separate issuer host, which the internet cannot reach. That issuer binds each name to the key of the server that registered it, checks every request signature itself, and never moves a name to another key. Someone who takes over the relay host can therefore see traffic metadata and turn servers away, but cannot get a certificate for your server's name. Whoever runs the issuer can get one, as the [trust model](#trust-model) explains.
 
