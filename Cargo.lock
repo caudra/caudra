@@ -12592,7 +12592,6 @@ name = "workcell-git"
 version = "0.2.0-preview.17"
 dependencies = [
  "gix",
- "rustix",
  "tempfile",
  "test-case",
  "thiserror 2.0.21",

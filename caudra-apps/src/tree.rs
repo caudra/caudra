@@ -86,7 +86,7 @@ mod imp {
         .union(OFlags::EXCL)
         .union(OFlags::NOFOLLOW)
         .union(OFlags::CLOEXEC);
-    const FILE_MODE: u32 = 0o600;
+    const FILE_MODE: Mode = Mode::RUSR.union(Mode::WUSR);
     const CURRENT: &[u8] = b".";
     const PARENT: &[u8] = b"..";
 
@@ -201,9 +201,7 @@ mod imp {
             for part in parts {
                 folder = child(&folder, part)?;
             }
-            let mut file = File::from(
-                openat(&folder, name, CREATE, Mode::from_raw_mode(FILE_MODE)).map_err(opened)?,
-            );
+            let mut file = File::from(openat(&folder, name, CREATE, FILE_MODE).map_err(opened)?);
             file.write_all(content)?;
         }
         Ok(())

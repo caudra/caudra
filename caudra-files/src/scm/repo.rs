@@ -3305,8 +3305,6 @@ mod tests {
     use gix::bstr::BString;
     use gix::zlib::Compression;
     use gix::zlib::stream::deflate;
-    #[cfg(unix)]
-    use rustix::fs::{CWD, Mode, mkfifoat};
     use std::collections::HashMap;
     use std::fs;
     use std::io::Write;
@@ -3597,7 +3595,7 @@ mod tests {
         gix::init(tmp.path()).unwrap();
         let alternates = tmp.path().join(".git/objects/info/alternates");
         fs::create_dir_all(alternates.parent().unwrap()).unwrap();
-        mkfifoat(CWD, &alternates, Mode::RUSR | Mode::WUSR).unwrap();
+        fifo(&alternates);
         let expected = workcell_git::OpenError::NotRegularFile(alternates).to_string();
 
         let error = Repo::discover(tmp.path()).err();
@@ -5823,10 +5821,13 @@ mod tests {
 
     /// A loose ref far past any a branch holds, which reading would take whole.
     const OVERSIZED_REF_BYTES: u64 = 256 * 1024 * 1024;
+    #[cfg(unix)]
+    const MKFIFO: &str = "mkfifo";
 
     #[cfg(unix)]
     fn fifo(path: &Path) {
-        mkfifoat(CWD, path, Mode::RUSR | Mode::WUSR).unwrap();
+        let made = Command::new(MKFIFO).arg(path).status().unwrap();
+        assert!(made.success(), "{made}");
     }
 
     fn oversized(path: &Path) {

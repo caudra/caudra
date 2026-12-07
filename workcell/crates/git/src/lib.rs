@@ -786,9 +786,9 @@ mod guard_tests {
     use std::os::unix::ffi::{OsStrExt, OsStringExt};
     use std::os::unix::fs::symlink;
     use std::path::{Path, PathBuf};
+    use std::process::Command;
 
     use gix::config::file::Metadata;
-    use rustix::fs::{CWD, Mode, mkfifoat};
     use tempfile::TempDir;
     use test_case::test_case;
 
@@ -798,6 +798,7 @@ mod guard_tests {
     const WORKTREE_GIT_DIR: &str = "r/.git/worktrees/wt";
     const SUBMODULE_GIT_DIR: &str = "r/.git/modules/m";
     const FIFO: &str = "fifo";
+    const MKFIFO: &str = "mkfifo";
     const OTHER: &str = "o";
     const COMMON_DIR_FILE_OF_REPOSITORY: &str = "r/.git/commondir";
 
@@ -862,7 +863,8 @@ mod guard_tests {
         let path = root.join(relative);
         let _ = fs::remove_file(&path);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
-        mkfifoat(CWD, &path, Mode::RUSR | Mode::WUSR).unwrap();
+        let made = Command::new(MKFIFO).arg(&path).status().unwrap();
+        assert!(made.success(), "{made}");
         path
     }
 
