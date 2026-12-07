@@ -18,7 +18,7 @@ use caudra_providers::credentials::{
     CredentialExhaustion, CredentialSwitch, Reroute, RoutedCredential,
 };
 use caudra_providers::{
-    AutomationEventOrigin, AutopilotOrigin, Billing, DocumentSource, HistoryItem, ImageSource,
+    AutopilotOrigin, Billing, DocumentSource, HistoryItem, HookEventOrigin, ImageSource,
     MessageKind, PeerAudience, PeerMessageOrigin, PeerScreening, ReasoningSource,
     ResponsesReasoning, Role, StandingReminderKind, SteeringOrigin, TaskEventOrigin, TokenUsage,
 };
@@ -212,7 +212,7 @@ carried!(
     TaskProvenance,
     TaskEventOrigin,
     PeerMessageOrigin,
-    AutomationEventOrigin,
+    HookEventOrigin,
     AutopilotOrigin,
     SteeringOrigin,
     StandingReminderKind,

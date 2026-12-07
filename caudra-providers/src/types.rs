@@ -731,11 +731,12 @@ pub struct TaskEventOrigin {
 }
 
 /// The hook firing that queued a message, and the message's place among those
-/// the firing queued. Transcripts persist it, so the type and its field names
-/// keep the automation wording of earlier releases.
+/// the firing queued. Transcripts persist it, so its keys keep the automation
+/// wording of earlier releases.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct AutomationEventOrigin {
-    pub automation: String,
+pub struct HookEventOrigin {
+    #[serde(rename = "automation")]
+    pub hook: String,
     pub fire_id: String,
     pub seq: u32,
 }
@@ -987,8 +988,13 @@ pub struct Message {
     pub steering: Option<SteeringOrigin>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_event: Option<TaskEventOrigin>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub automation_event: Option<AutomationEventOrigin>,
+    /// Persisted under the name hooks had before.
+    #[serde(
+        default,
+        rename = "automation_event",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub hook_event: Option<HookEventOrigin>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub autopilot_event: Option<AutopilotOrigin>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1081,9 +1087,9 @@ impl Message {
         }
     }
 
-    pub fn automation_observation(text: String, origin: AutomationEventOrigin) -> Self {
+    pub fn hook_observation(text: String, origin: HookEventOrigin) -> Self {
         Self {
-            automation_event: Some(origin),
+            hook_event: Some(origin),
             ..Self::observation(text)
         }
     }
@@ -1099,12 +1105,7 @@ impl Message {
         let automation = origin
             .automation
             .as_ref()
-            .map(|automation| {
-                format!(
-                    "sender_hook: {}\n",
-                    tag_safe_literal(&json!(automation))
-                )
-            })
+            .map(|automation| format!("sender_hook: {}\n", tag_safe_literal(&json!(automation))))
             .unwrap_or_default();
         let machine = origin
             .sender_machine

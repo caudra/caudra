@@ -5075,7 +5075,7 @@ fn idle_compact_samples_finished_background_work_before_done(show_reminders: boo
                         text,
                         task_event: None,
                         peer_event: None,
-                        automation_event: None,
+                        hook_event: None,
                         autopilot_event: None,
                         ..
                     } if text.contains(caudra_agent::prompt::ENVIRONMENT_MARKER) => {
@@ -5087,7 +5087,7 @@ fn idle_compact_samples_finished_background_work_before_done(show_reminders: boo
                         text,
                         task_event: None,
                         peer_event: None,
-                        automation_event: None,
+                        hook_event: None,
                         autopilot_event: None,
                         ..
                     } => {

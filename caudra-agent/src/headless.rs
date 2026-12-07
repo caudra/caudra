@@ -24,8 +24,8 @@ use caudra_providers::model::{Billing, Model};
 use caudra_providers::pricing::settle_session;
 use caudra_providers::provider::{self, Provider};
 use caudra_providers::{
-    AutomationEventOrigin, AutopilotMessageKind, AutopilotOrigin, CacheKey, HistoryItem,
-    HistoryItemKind, HistoryProjectionError, Message, RequestOptions, Timeouts, UserOrigin,
+    AutopilotMessageKind, AutopilotOrigin, CacheKey, HistoryItem, HistoryItemKind,
+    HistoryProjectionError, HookEventOrigin, Message, RequestOptions, Timeouts, UserOrigin,
     active_history_items, resolve_history_head, transcript_history_items,
 };
 #[cfg(debug_assertions)]
@@ -2140,7 +2140,7 @@ pub struct InteractiveRun {
     pub closes_interruption: bool,
     pub task_event_ids: Vec<String>,
     /// The hook deliveries the run starts with.
-    pub hook_events: Vec<AutomationEventOrigin>,
+    pub hook_events: Vec<HookEventOrigin>,
     /// The mode the run executes in.
     pub mode: AgentMode,
 }

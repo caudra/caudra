@@ -57,7 +57,7 @@ use caudra_agent::types::{PatchedFile, TodoItem};
 use caudra_config::{ToolOutputLines, UiConfig};
 use caudra_grab::grab_leaf;
 use caudra_markdown::render::SpanSource;
-use caudra_providers::{AutomationEventOrigin, TokenScale};
+use caudra_providers::{HookEventOrigin, TokenScale};
 use caudra_storage::id::ItemId;
 
 use std::borrow::Cow;
@@ -2662,7 +2662,7 @@ impl MessagesPanel {
 
     /// The firing whose delivery a click at `row` landed on. The whole row
     /// answers, heading and body alike.
-    pub(crate) fn hook_hit_at(&self, row: u16, area: Rect) -> Option<AutomationEventOrigin> {
+    pub(crate) fn hook_hit_at(&self, row: u16, area: Rect) -> Option<HookEventOrigin> {
         if area.height == 0 {
             return None;
         }

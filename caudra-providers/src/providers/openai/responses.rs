@@ -946,8 +946,8 @@ mod tests {
     use crate::invalid_tool_input;
     use crate::providers::test_support::{
         DOCUMENT_DATA, DOCUMENT_NAME, DOCUMENT_QUESTION, DOCUMENT_RESULT, PEER_ATTACK, PEER_TEXT,
-        assert_peer_framing, attached_document, automation_event_origin, document, fetch_exchange,
-        fetched_document, pasted_image, peer_message_origin, restored, task_event_origin,
+        assert_peer_framing, attached_document, document, fetch_exchange, fetched_document,
+        hook_event_origin, pasted_image, peer_message_origin, restored, task_event_origin,
         task_observation_with_output_refs, unavailable_note,
     };
     use crate::{PDF_DATA_URL_PREFIX, StandingReminderKind, SteeringKind};
@@ -1093,7 +1093,7 @@ mod tests {
     #[test_case(Message::steering(STEERING_TEXT.into(), STEERING_RULE, SteeringKind::Advisory) ; "advisory")]
     #[test_case(Message::task_observation(STEERING_TEXT.into(), task_event_origin()) ; "task_event")]
     #[test_case(task_observation_with_output_refs(STEERING_TEXT); "retained_task_outputs")]
-    #[test_case(Message::automation_observation(STEERING_TEXT.into(), automation_event_origin()) ; "automation_event")]
+    #[test_case(Message::hook_observation(STEERING_TEXT.into(), hook_event_origin()) ; "hook_event")]
     #[test_case(Message::standing_reminder(STEERING_TEXT.into(), StandingReminderKind::BackgroundWork) ; "background_reminder")]
     fn observation_metadata_is_not_on_wire(message: Message) {
         let wire = convert_input(&[message]);

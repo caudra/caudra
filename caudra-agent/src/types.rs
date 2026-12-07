@@ -13,7 +13,7 @@ use caudra_providers::credentials::{
 };
 use caudra_providers::images::ImageCost;
 use caudra_providers::{
-    AgentError, AutomationEventOrigin, AutopilotOrigin, Billing, ContentBlock, DocumentSource,
+    AgentError, AutopilotOrigin, Billing, ContentBlock, DocumentSource, HookEventOrigin,
     ImageSource, Message, PEER_SCRIPT_SENDER, PEER_SESSION_SENDER, PeerMessageOrigin, Role,
     StopReason, TaskEventOrigin, TokenScale, TokenUsage, token_label,
 };
@@ -3882,8 +3882,8 @@ pub enum AgentEvent {
         task_event: Option<TaskEventOrigin>,
         #[serde(skip_serializing_if = "Option::is_none")]
         peer_event: Option<PeerMessageOrigin>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        automation_event: Option<AutomationEventOrigin>,
+        #[serde(rename = "automation_event", skip_serializing_if = "Option::is_none")]
+        hook_event: Option<HookEventOrigin>,
         #[serde(skip_serializing_if = "Option::is_none")]
         autopilot_event: Option<AutopilotOrigin>,
     },

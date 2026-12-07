@@ -43,8 +43,8 @@ use caudra_config::{ToolOutputLines, UiConfig};
 use caudra_lua::WinView;
 use caudra_providers::calibration;
 use caudra_providers::{
-    AutomationEventOrigin, HistoryItem, HistoryItemKind, ItemId, MessageId, ReasoningSource,
-    TokenScale, UserOrigin,
+    HistoryItem, HistoryItemKind, HookEventOrigin, ItemId, MessageId, ReasoningSource, TokenScale,
+    UserOrigin,
 };
 use caudra_storage::engine_decisions::{StoredDecisionAnchor, StoredEngineDecision};
 use caudra_storage::usage_ledger::LedgerPurpose;
@@ -1073,7 +1073,7 @@ impl Chat {
     }
 
     /// The firing whose delivery a click at `row` landed on.
-    pub(crate) fn hook_hit_at(&self, row: u16, area: Rect) -> Option<AutomationEventOrigin> {
+    pub(crate) fn hook_hit_at(&self, row: u16, area: Rect) -> Option<HookEventOrigin> {
         self.messages_panel.hook_hit_at(row, area)
     }
 
@@ -3471,7 +3471,7 @@ pub(crate) mod tests {
                     message_id: None,
                     task_event: None,
                     peer_event: None,
-                    automation_event: None,
+                    hook_event: None,
                     autopilot_event: None,
                 },
                 None,
@@ -3507,7 +3507,7 @@ pub(crate) mod tests {
                 message_id: None,
                 task_event: None,
                 peer_event: None,
-                automation_event: None,
+                hook_event: None,
                 autopilot_event: None,
             },
             None,
@@ -3585,7 +3585,7 @@ pub(crate) mod tests {
                 message_id: None,
                 task_event: None,
                 peer_event: Some(origin.clone()),
-                automation_event: None,
+                hook_event: None,
                 autopilot_event: None,
             },
             None,
@@ -3656,7 +3656,7 @@ pub(crate) mod tests {
                 message_id: None,
                 task_event: Some(origin.clone()),
                 peer_event: None,
-                automation_event: None,
+                hook_event: None,
                 autopilot_event: None,
             },
             None,
@@ -3755,7 +3755,7 @@ pub(crate) mod tests {
                 message_id: None,
                 task_event: origin,
                 peer_event: None,
-                automation_event: None,
+                hook_event: None,
                 autopilot_event: None,
             },
             None,
@@ -3782,8 +3782,8 @@ pub(crate) mod tests {
     #[test_case(40 ; "narrow")]
     #[test_case(127 ; "wide")]
     fn hook_delivery_live_and_reloaded_rows_agree_and_name_the_firing(width: u16) {
-        let origin = AutomationEventOrigin {
-            automation: HOOK_NAME.into(),
+        let origin = HookEventOrigin {
+            hook: HOOK_NAME.into(),
             fire_id: HOOK_FIRE_ID.into(),
             seq: HOOK_SEQ,
         };
@@ -3795,7 +3795,7 @@ pub(crate) mod tests {
                 message_id: None,
                 task_event: None,
                 peer_event: None,
-                automation_event: Some(origin.clone()),
+                hook_event: Some(origin.clone()),
                 autopilot_event: None,
             },
             None,
@@ -3833,7 +3833,7 @@ pub(crate) mod tests {
 
         let message = Message {
             display_text: Some(HOOK_TEXT.into()),
-            ..Message::automation_observation(HOOK_FRAMED.into(), origin.clone())
+            ..Message::hook_observation(HOOK_FRAMED.into(), origin.clone())
         };
         let encoded = serde_json::to_value(message).unwrap();
         let restored: Message = serde_json::from_value(encoded).unwrap();
@@ -4381,7 +4381,7 @@ pub(crate) mod tests {
                 message_id: None,
                 task_event: None,
                 peer_event: None,
-                automation_event: None,
+                hook_event: None,
                 autopilot_event: None,
             },
             None,
@@ -4586,7 +4586,7 @@ pub(crate) mod tests {
                 message_id: None,
                 task_event: None,
                 peer_event: None,
-                automation_event: None,
+                hook_event: None,
                 autopilot_event: Some(autopilot_origin()),
             },
             None,

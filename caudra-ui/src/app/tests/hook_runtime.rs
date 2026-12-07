@@ -15,7 +15,7 @@ use caudra_hooks::request::{HookError, HookRequest};
 use caudra_hooks::snapshot::{
     ErrorView, FiringStatus, FiringSummary, HookEvent, HookState, PauseSource, SettleBlocker,
 };
-use caudra_providers::AutomationEventOrigin;
+use caudra_providers::HookEventOrigin;
 use caudra_storage::id::SessionId;
 use caudra_storage::sessions::{StoredHookControls, StoredPauseSource};
 use crossterm::event::{KeyCode, KeyEvent};
@@ -69,7 +69,8 @@ const BOOTED_LISTED: &str = "/hooks must list the hooks once the runtime booted"
 const HOURLY: &str = "hourly";
 const HOURLY_TRIGGER: &str = r#"triggers: [{ kind: "schedule", cron: "0 * * * *" }]"#;
 const HOUR: Duration = Duration::from_secs(3600);
-const IDLE_ESC_ESC_PAUSES: &str = "Esc Esc in an idle session must keep its scheduled hook from acting";
+const IDLE_ESC_ESC_PAUSES: &str =
+    "Esc Esc in an idle session must keep its scheduled hook from acting";
 
 /// A runtime of an app's session in the app's state directory, with a fixture's specs and
 /// clock, linked the way `AgentHandles::start_hooks` links it.
@@ -610,8 +611,8 @@ fn a_click_on_a_delivery_opens_the_modal_on_its_hook() {
             message_id: None,
             task_event: None,
             peer_event: None,
-            automation_event: Some(AutomationEventOrigin {
-                automation: COURIER.into(),
+            hook_event: Some(HookEventOrigin {
+                hook: COURIER.into(),
                 fire_id: fire_id.clone(),
                 seq: 0,
             }),

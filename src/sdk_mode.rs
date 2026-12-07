@@ -58,8 +58,8 @@ use caudra_providers::credentials::{
 };
 use caudra_providers::model::Model;
 use caudra_providers::{
-    AutomationEventOrigin, AutopilotMessageKind, Billing, HistoryItem, ImageSource, Message,
-    StopReason, ThinkingConfig, Timeouts, TokenUsage, add_cost, with_inline_images,
+    AutopilotMessageKind, Billing, HistoryItem, HookEventOrigin, ImageSource, Message, StopReason,
+    ThinkingConfig, Timeouts, TokenUsage, add_cost, with_inline_images,
 };
 use caudra_storage::StateDir;
 use caudra_storage::autopilot::{
@@ -1050,7 +1050,7 @@ struct RunInfo {
     task_event_ids: Vec<String>,
     /// The hook messages the run took: the claims it started with,
     /// then the guide items injected into it, in order.
-    hook_events: Vec<AutomationEventOrigin>,
+    hook_events: Vec<HookEventOrigin>,
 }
 
 impl From<&InteractiveRun> for RunInfo {
@@ -3252,7 +3252,7 @@ impl EventPump {
             // The claims a run starts with are on record already and come back
             // here as its preamble lands; a guide item joins the run mid-way.
             AgentEvent::Injected {
-                automation_event,
+                hook_event,
                 autopilot_event,
                 ..
             } => {
@@ -3265,7 +3265,7 @@ impl EventPump {
                     self.shared.lock().unwrap().leave_plan();
                 }
                 if parent_event
-                    && let Some(origin) = automation_event
+                    && let Some(origin) = hook_event
                     && let Some(run) = self
                         .run
                         .as_mut()
@@ -6211,35 +6211,31 @@ mod tests {
         assert_eq!(without_wire_ids(next_message(&out_rx)), expected);
     }
 
-    fn hook_origin(hook: &str, fire_id: &str, seq: u32) -> AutomationEventOrigin {
-        AutomationEventOrigin {
-            automation: hook.into(),
+    fn hook_origin(hook: &str, fire_id: &str, seq: u32) -> HookEventOrigin {
+        HookEventOrigin {
+            hook: hook.into(),
             fire_id: fire_id.into(),
             seq,
         }
     }
 
     /// How a run's hook message reads on the wire.
-    fn origin_entry(origin: &AutomationEventOrigin) -> Value {
+    fn origin_entry(origin: &HookEventOrigin) -> Value {
         serde_json::json!({
-            "automation": origin.automation,
+            "automation": origin.hook,
             "fire_id": origin.fire_id,
             "seq": origin.seq,
         })
     }
 
-    fn injected(
-        run_id: u64,
-        subagent: Option<SubagentInfo>,
-        origin: &AutomationEventOrigin,
-    ) -> Envelope {
+    fn injected(run_id: u64, subagent: Option<SubagentInfo>, origin: &HookEventOrigin) -> Envelope {
         Envelope {
             event: AgentEvent::Injected {
                 text: HOOK_PROMPT.into(),
                 message_id: None,
                 task_event: None,
                 peer_event: None,
-                automation_event: Some(origin.clone()),
+                hook_event: Some(origin.clone()),
                 autopilot_event: None,
             },
             subagent,
@@ -7525,7 +7521,7 @@ mod tests {
             message_id: None,
             task_event: None,
             peer_event: None,
-            automation_event: None,
+            hook_event: None,
             autopilot_event: Some(AutopilotOrigin {
                 seq: AUTOPILOT_SEQ,
                 kind: AutopilotMessageKind::Implement,

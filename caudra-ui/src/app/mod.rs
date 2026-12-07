@@ -5791,12 +5791,12 @@ impl App {
             .flatten();
         if envelope.subagent.is_none()
             && let AgentEvent::Injected {
-                automation_event,
+                hook_event,
                 peer_event,
                 ..
             } = &envelope.event
         {
-            if let Some(origin) = automation_event {
+            if let Some(origin) = hook_event {
                 self.hook_injected(origin);
             }
             if let Some(origin) = peer_event {

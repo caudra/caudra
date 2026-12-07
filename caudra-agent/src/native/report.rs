@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use caudra_hooks::event::StartedBy;
-use caudra_providers::AutomationEventOrigin;
+use caudra_providers::HookEventOrigin;
 use caudra_storage::id::ControllerId;
 use caudra_storage::sessions::{PendingConversationRevert, UnrecordedCall};
 use flume::Receiver;
@@ -42,7 +42,7 @@ pub struct WireRunStarted {
     pub started_by: Option<StartedBy>,
     pub closes_interruption: bool,
     pub task_event_ids: Vec<String>,
-    pub hook_events: Vec<AutomationEventOrigin>,
+    pub hook_events: Vec<HookEventOrigin>,
     /// The mode the run executes in, which a joined tab's copy takes as the session's.
     #[serde(default)]
     pub mode: Option<WireSelectedMode>,

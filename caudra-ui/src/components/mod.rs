@@ -126,7 +126,7 @@ use caudra_providers::copilot_auth::CopilotIdentity;
 use caudra_providers::credentials::Reroute;
 use caudra_providers::model_registry::Binding;
 use caudra_providers::{
-    AutomationEventOrigin, COUNT_SUFFIXES, HistoryItem, ItemId, ModelPurpose, PeerMessageOrigin,
+    COUNT_SUFFIXES, HistoryItem, HookEventOrigin, ItemId, ModelPurpose, PeerMessageOrigin,
     TaskEventOrigin, compact_count,
 };
 use caudra_storage::active_endpoint::EndpointSelection;
@@ -1522,7 +1522,7 @@ impl DisplayMessage {
         Self::new(role, text)
     }
 
-    pub(crate) fn hook(text: String, origin: AutomationEventOrigin) -> Self {
+    pub(crate) fn hook(text: String, origin: HookEventOrigin) -> Self {
         Self::new(DisplayRole::HookDelivery(Box::new(origin)), text)
     }
 
@@ -1699,7 +1699,7 @@ pub enum DisplayRole {
     TaskDelivery(Box<TaskEventOrigin>),
     /// What a hook's firing gave the model. The heading names the
     /// hook, and a click anywhere on the row opens the firing.
-    HookDelivery(Box<AutomationEventOrigin>),
+    HookDelivery(Box<HookEventOrigin>),
     PeerMessage(Box<PeerMessageOrigin>),
     /// A message the harness wrote into the conversation. Unlike a notice it
     /// has a body worth reading, so it collapses to its heading and opens on a

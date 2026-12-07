@@ -7,8 +7,8 @@ use caudra_providers::credentials::{
     CredentialExhaustion, CredentialSwitch, Reroute, RoutedCredential,
 };
 use caudra_providers::{
-    AutomationEventOrigin, AutopilotOrigin, Billing, DocumentSource, ImageSource,
-    PeerMessageOrigin, TaskEventOrigin, TokenUsage,
+    AutopilotOrigin, Billing, DocumentSource, HookEventOrigin, ImageSource, PeerMessageOrigin,
+    TaskEventOrigin, TokenUsage,
 };
 use caudra_storage::commission_spans::CommissionSpan;
 use caudra_storage::goal_log::GoalEvaluationOutcome;
@@ -317,7 +317,8 @@ pub enum WireEvent {
         message_id: Option<MessageId>,
         task_event: Option<TaskEventOrigin>,
         peer_event: Option<PeerMessageOrigin>,
-        automation_event: Option<AutomationEventOrigin>,
+        #[serde(rename = "automation_event")]
+        hook_event: Option<HookEventOrigin>,
         autopilot_event: Option<AutopilotOrigin>,
     },
     Unrecorded {
@@ -967,14 +968,14 @@ impl Project for AgentEvent {
                 message_id,
                 task_event,
                 peer_event,
-                automation_event,
+                hook_event,
                 autopilot_event,
             } => WireEvent::Injected {
                 text: text.clone(),
                 message_id: *message_id,
                 task_event: task_event.clone(),
                 peer_event: peer_event.clone(),
-                automation_event: automation_event.clone(),
+                hook_event: hook_event.clone(),
                 autopilot_event: autopilot_event.clone(),
             },
             Self::Unrecorded { gap, notice } => WireEvent::Unrecorded {
@@ -1413,14 +1414,14 @@ impl FromWire for AgentEvent {
                 message_id,
                 task_event,
                 peer_event,
-                automation_event,
+                hook_event,
                 autopilot_event,
             } => Self::Injected {
                 text,
                 message_id,
                 task_event,
                 peer_event,
-                automation_event,
+                hook_event,
                 autopilot_event,
             },
             WireEvent::Unrecorded { gap, notice } => Self::Unrecorded { gap, notice },
@@ -2156,7 +2157,7 @@ pub(crate) mod tests {
                 message_id: Some(MessageId::generate()),
                 task_event: None,
                 peer_event: None,
-                automation_event: None,
+                hook_event: None,
                 autopilot_event: None,
             },
             AgentEvent::Unrecorded {

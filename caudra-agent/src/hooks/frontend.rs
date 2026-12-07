@@ -14,7 +14,7 @@ use caudra_hooks::host::DeliveryMode;
 use caudra_hooks::request::{DeliveryGate, GoalClaim, HookError, OutboxClaim, SessionSignal};
 use caudra_hooks::snapshot::{OutboxItem, SettleBlocker, WaitReason};
 use caudra_hooks::untrusted::Untrusted;
-use caudra_providers::{AutomationEventOrigin, ContentBlock, Message};
+use caudra_providers::{ContentBlock, HookEventOrigin, Message};
 use caudra_storage::sessions::StoredHookControls;
 use futures_lite::future;
 use smol::Timer;
@@ -174,7 +174,7 @@ impl SessionSignals {
     }
 
     /// A run of the period took a message a hook queued.
-    pub fn injected(&mut self, origin: &AutomationEventOrigin) {
+    pub fn injected(&mut self, origin: &HookEventOrigin) {
         self.busy.injected(origin);
     }
 

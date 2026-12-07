@@ -6313,7 +6313,7 @@ mod tests {
             let claimed: Vec<_> = delivered
                 .hook_events
                 .iter()
-                .map(|origin| origin.automation.as_str())
+                .map(|origin| origin.hook.as_str())
                 .collect();
             assert_eq!(claimed, [COURIER], "{DELIVERY_HELD}");
         });

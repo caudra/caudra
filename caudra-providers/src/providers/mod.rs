@@ -229,8 +229,8 @@ pub(crate) mod test_support {
         PeerScreeningKind,
     };
     use crate::{
-        AutomationEventOrigin, ContentBlock, DocumentSource, ImageMediaType, ImageSource, Message,
-        Role, TaskEventOrigin,
+        ContentBlock, DocumentSource, HookEventOrigin, ImageMediaType, ImageSource, Message, Role,
+        TaskEventOrigin,
     };
     use caudra_storage::StateDir;
     use caudra_storage::media::MediaStore;
@@ -573,9 +573,9 @@ pub(crate) mod test_support {
         message
     }
 
-    pub(crate) fn automation_event_origin() -> AutomationEventOrigin {
-        AutomationEventOrigin {
-            automation: AUTOMATION.into(),
+    pub(crate) fn hook_event_origin() -> HookEventOrigin {
+        HookEventOrigin {
+            hook: AUTOMATION.into(),
             fire_id: FIRE_ID.into(),
             seq: SEQ,
         }

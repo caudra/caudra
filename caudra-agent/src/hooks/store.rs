@@ -14,8 +14,8 @@ use caudra_hooks::meta::TriggerKind;
 use caudra_hooks::request::HookError;
 use caudra_hooks::snapshot::{
     ActionRow, ActionStatus, ArmOrigin, BindingView, ErrorView, FiringDetail, FiringStatus,
-    FiringSummary, OutboxItem, PauseLatch, PauseSource, SessionControls, StateOutcome,
-    StateView, request_summary,
+    FiringSummary, OutboxItem, PauseLatch, PauseSource, SessionControls, StateOutcome, StateView,
+    request_summary,
 };
 use caudra_hooks::spec::HookSpec;
 use caudra_storage::hooks::{
@@ -855,7 +855,7 @@ mod tests {
     use tempfile::TempDir;
     use test_case::test_case;
 
-    use caudra_providers::{AutomationEventOrigin, Message};
+    use caudra_providers::{HookEventOrigin, Message};
 
     use super::*;
     use crate::StoredSession;
@@ -953,8 +953,8 @@ mod tests {
     /// Saves the message a delivery became, which takes it out of the outbox.
     fn deliver(state_dir: &StateDir, session_id: SessionId, fire_id: &str, seq: u32) {
         let mut message = Message::user(MESSAGE_TEXT.into());
-        message.automation_event = Some(AutomationEventOrigin {
-            automation: NAME.into(),
+        message.hook_event = Some(HookEventOrigin {
+            hook: NAME.into(),
             fire_id: fire_id.into(),
             seq,
         });
@@ -1183,7 +1183,10 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            store.disarm(NAME.into(), HookDisarm::Request).await.unwrap();
+            store
+                .disarm(NAME.into(), HookDisarm::Request)
+                .await
+                .unwrap();
             let edited = store.load_binding(NAME.into()).await.unwrap().unwrap();
 
             assert_eq!(fresh.binding, binding());
@@ -1266,11 +1269,7 @@ mod tests {
             };
             store.finish_firing(FIRE_ID.into(), failed).await.unwrap();
 
-            let detail = store
-                .load_firing(FIRE_ID.into())
-                .await
-                .unwrap()
-                .unwrap();
+            let detail = store.load_firing(FIRE_ID.into()).await.unwrap().unwrap();
 
             assert_eq!(
                 detail.error_source.as_deref(),
@@ -1316,11 +1315,7 @@ mod tests {
                 .finish_firing(FIRE_ID.into(), ending(FiringStatus::Completed))
                 .await
                 .unwrap();
-            let detail = store
-                .load_firing(FIRE_ID.into())
-                .await
-                .unwrap()
-                .unwrap();
+            let detail = store.load_firing(FIRE_ID.into()).await.unwrap().unwrap();
 
             assert_eq!(outbox.len(), 1);
             assert_eq!(outbox[0].item.summary, MESSAGE_TEXT, "{OUTBOX_SUMMARIZES}");

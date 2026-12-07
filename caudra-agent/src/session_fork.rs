@@ -262,7 +262,7 @@ pub fn last_prompt(items: &[HistoryItem]) -> Option<MessageId> {
         HistoryItemKind::User {
             origin: UserOrigin::Turn,
             task_event: None,
-            automation_event: None,
+            hook_event: None,
             autopilot_event: None,
             peer_event: None,
             standing_reminder: None,

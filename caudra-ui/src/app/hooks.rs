@@ -39,7 +39,7 @@ use caudra_hooks::snapshot::{
 #[cfg(test)]
 use caudra_hooks::spec::HookSpec;
 use caudra_hooks::untrusted::Untrusted;
-use caudra_providers::{AutomationEventOrigin, Message, PeerMessageOrigin};
+use caudra_providers::{HookEventOrigin, Message, PeerMessageOrigin};
 use caudra_storage::id::SessionId;
 use serde_json::Value;
 use tracing::{debug, warn};
@@ -650,7 +650,7 @@ impl App {
         }
     }
 
-    pub(super) fn hook_injected(&mut self, origin: &AutomationEventOrigin) {
+    pub(super) fn hook_injected(&mut self, origin: &HookEventOrigin) {
         if let Some(hooks) = self.session_hooks() {
             hooks.injected(origin);
         }
@@ -1217,7 +1217,7 @@ mod tests {
             message_id: None,
             task_event: None,
             peer_event: Some(origin),
-            automation_event: None,
+            hook_event: None,
             autopilot_event: None,
         }));
 

@@ -168,7 +168,7 @@ impl HookHandle {
                 message_id: history.message_ids().next_back(),
                 task_event: None,
                 peer_event: None,
-                automation_event: None,
+                hook_event: None,
                 autopilot_event: None,
             });
         }

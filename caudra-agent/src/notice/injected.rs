@@ -4,8 +4,8 @@
 use std::mem;
 
 use caudra_providers::{
-    AutomationEventOrigin, HistoryItem, HistoryItemKind, PeerMessageOrigin, SteeringKind,
-    SteeringOrigin, TaskEventOrigin, UserOrigin,
+    HistoryItem, HistoryItemKind, HookEventOrigin, PeerMessageOrigin, SteeringKind, SteeringOrigin,
+    TaskEventOrigin, UserOrigin,
 };
 
 use super::autopilot::{autopilot_row, live_autopilot_text};
@@ -24,7 +24,7 @@ const HEADING_MARK: char = '#';
 #[derive(Debug, Clone, PartialEq)]
 pub enum InjectedOrigin {
     Peer(PeerMessageOrigin),
-    Hook(AutomationEventOrigin),
+    Hook(HookEventOrigin),
     Autopilot,
     Task(TaskEventOrigin),
     /// A reminder, nudge or check-in the harness wrote itself.
@@ -58,7 +58,7 @@ impl InjectedRow {
             ),
             InjectedOrigin::Hook(origin) => (
                 NoticeTone::Info,
-                format!("{HOOK_TITLE} {}\n{}", origin.automation, self.text),
+                format!("{HOOK_TITLE} {}\n{}", origin.hook, self.text),
             ),
             InjectedOrigin::Task(_) | InjectedOrigin::Reminder => (
                 NoticeTone::Info,
@@ -104,7 +104,7 @@ pub fn is_injected_item(item: &HistoryItem, conversation: Conversation) -> bool 
             ..
         }
         | HistoryItemKind::User {
-            automation_event: Some(_),
+            hook_event: Some(_),
             ..
         }
         | HistoryItemKind::User {
@@ -171,7 +171,7 @@ impl InjectedRows {
             text,
             task_event,
             peer_event,
-            automation_event,
+            hook_event,
             autopilot_event,
             ..
         } = event
@@ -184,7 +184,7 @@ impl InjectedRows {
             }
             return None;
         };
-        let origin = match (peer_event, automation_event, autopilot_event, task_event) {
+        let origin = match (peer_event, hook_event, autopilot_event, task_event) {
             (Some(origin), ..) => InjectedOrigin::Peer(origin.clone()),
             (None, Some(origin), ..) => InjectedOrigin::Hook(origin.clone()),
             (None, None, Some(origin), _) => {
@@ -226,7 +226,7 @@ impl InjectedRows {
             steering,
             task_event,
             peer_event,
-            automation_event,
+            hook_event,
             autopilot_event,
             ..
         } = &item.kind
@@ -234,7 +234,7 @@ impl InjectedRows {
             return None;
         };
         let shown = || display_text.clone().unwrap_or_else(|| text.clone());
-        let (origin, text) = match (peer_event, automation_event, autopilot_event) {
+        let (origin, text) = match (peer_event, hook_event, autopilot_event) {
             (Some(origin), ..) => (InjectedOrigin::Peer((**origin).clone()), shown()),
             (None, Some(origin), _) => (InjectedOrigin::Hook(origin.clone()), shown()),
             (None, None, Some(_)) => (InjectedOrigin::Autopilot, shown()),
@@ -302,7 +302,7 @@ mod tests {
             message_id: None,
             task_event: None,
             peer_event: None,
-            automation_event: None,
+            hook_event: None,
             autopilot_event: None,
         }
     }
@@ -380,7 +380,7 @@ mod tests {
             message_id: None,
             task_event: None,
             peer_event: None,
-            automation_event: None,
+            hook_event: None,
             autopilot_event: Some(AutopilotOrigin {
                 seq: 1,
                 kind: AutopilotMessageKind::Implement,
@@ -403,8 +403,8 @@ mod tests {
             slot: None,
         };
         let hook = InjectedRow {
-            origin: InjectedOrigin::Hook(AutomationEventOrigin {
-                automation: HOOK.into(),
+            origin: InjectedOrigin::Hook(HookEventOrigin {
+                hook: HOOK.into(),
                 fire_id: String::new(),
                 seq: 0,
             }),

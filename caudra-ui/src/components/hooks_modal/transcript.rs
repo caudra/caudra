@@ -1,7 +1,7 @@
 //! The transcript row a hook's delivery draws: one header naming the hook, then
 //! the text it gave the model. A click anywhere on the row opens `/hooks` on it.
 
-use caudra_providers::AutomationEventOrigin;
+use caudra_providers::HookEventOrigin;
 use ratatui::text::{Line, Span};
 
 use crate::components::code_view::WrappedRows;
@@ -14,14 +14,14 @@ pub(crate) const HOOK_LABEL: &str = "Hook ";
 pub(crate) const OPEN_HOOKS: &str = " \u{b7} open /hooks";
 
 pub(crate) fn row(
-    origin: &AutomationEventOrigin,
+    origin: &HookEventOrigin,
     text: &str,
     width: u16,
 ) -> (Vec<Line<'static>>, LinkMap) {
     let t = theme::current();
     let heading = Line::from(vec![
         Span::styled(HOOK_LABEL, t.tool_dim),
-        Span::styled(escape_terminal_controls(&origin.automation), t.tool_prefix),
+        Span::styled(escape_terminal_controls(&origin.hook), t.tool_prefix),
         Span::styled(OPEN_HOOKS, t.accent),
     ]);
     let mut lines = WrappedRows::new(vec![heading], 0, width).lines();

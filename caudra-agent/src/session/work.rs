@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex as StdMutex, MutexGuard, PoisonError, Weak};
 use caudra_hooks::event::{SessionView, StartedBy, TurnOutcome};
 use caudra_hooks::request::{HookError, OutboxClaim, SessionSignal};
 use caudra_hooks::snapshot::{HookEvent, SettleBlocker};
-use caudra_providers::{AutomationEventOrigin, Message, PeerMessageOrigin};
+use caudra_providers::{HookEventOrigin, Message, PeerMessageOrigin};
 use caudra_storage::id::{ControllerId, SessionId};
 use caudra_storage::sessions::add_cost;
 use caudra_storage::usage_ledger::LedgerPurpose;
@@ -434,7 +434,7 @@ impl RunningHooks {
     }
 
     /// The main run in flight took in a hook message.
-    pub fn injected(&self, origin: &AutomationEventOrigin) {
+    pub fn injected(&self, origin: &HookEventOrigin) {
         self.tally().signals.injected(origin);
     }
 
@@ -510,7 +510,7 @@ impl RunningHooks {
                     .snapshot()
                     .map(|goal| goal_stalled(&goal, *autopilot_owned)),
                 AgentEvent::Injected {
-                    automation_event: Some(origin),
+                    hook_event: Some(origin),
                     ..
                 } if main_run => {
                     tally.signals.injected(origin);

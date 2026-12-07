@@ -1399,7 +1399,7 @@ impl<'h> Agent<'h> {
                         message_id: history.message_ids().next_back(),
                         task_event: None,
                         peer_event: None,
-                        automation_event: None,
+                        hook_event: None,
                         autopilot_event: None,
                     });
                 }
@@ -1434,7 +1434,7 @@ impl<'h> Agent<'h> {
                         message_id: self.history.message_ids().next_back(),
                         task_event: None,
                         peer_event: None,
-                        automation_event: None,
+                        hook_event: None,
                         autopilot_event: None,
                     });
                 }
@@ -6328,7 +6328,7 @@ pub(super) fn push_injected(history: &mut History, event_tx: &EventSender, messa
             message_id: Some(group_id),
             task_event: message.task_event.clone(),
             peer_event: message.peer_event.clone(),
-            automation_event: message.automation_event.clone(),
+            hook_event: message.hook_event.clone(),
             autopilot_event: message.autopilot_event.clone(),
         });
     }
@@ -6344,7 +6344,7 @@ pub fn last_announced<'a>(history: &'a [Message], markers: &[&str]) -> Option<&'
             message.is_observation()
                 && message.task_event.is_none()
                 && message.peer_event.is_none()
-                && message.automation_event.is_none()
+                && message.hook_event.is_none()
                 && message.autopilot_event.is_none()
                 && message.standing_reminder.is_none()
         })
@@ -6647,7 +6647,7 @@ mod tests {
     };
     use caudra_providers::provider::{BoxFuture, Provider};
     use caudra_providers::{
-        AutomationEventOrigin, AutopilotMessageKind, AutopilotOrigin, ContentBlock, ImageMediaType,
+        AutopilotMessageKind, AutopilotOrigin, ContentBlock, HookEventOrigin, ImageMediaType,
         ImageSource, InvalidToolInput, Message, Model, ModelInfo, ProviderEvent, RequestOptions,
         Role, StandingReminderKind, SteeringKind, StopReason, StreamResponse, TaskEventOrigin,
         TokenUsage, invalid_tool_input, project_messages,
@@ -11703,9 +11703,9 @@ mod tests {
         });
     }
 
-    fn hook_origin() -> AutomationEventOrigin {
-        AutomationEventOrigin {
-            automation: HOOK.into(),
+    fn hook_origin() -> HookEventOrigin {
+        HookEventOrigin {
+            hook: HOOK.into(),
             fire_id: HOOK_FIRE_ID.into(),
             seq: HOOK_SEQ,
         }
@@ -11726,8 +11726,8 @@ mod tests {
                 invocation_id: INVOCATION.into(),
                 event_id: EVENT.into(),
             });
-            message.automation_event = (attributed == Some(HOOK_EVENT_KEY)).then(hook_origin);
-            let expected = (message.task_event.clone(), message.automation_event.clone());
+            message.hook_event = (attributed == Some(HOOK_EVENT_KEY)).then(hook_origin);
+            let expected = (message.task_event.clone(), message.hook_event.clone());
             let original = serde_json::to_value(&message).unwrap();
             let mut history = History::new(Vec::new());
             let (mut agent, event_rx) = make_agent(
@@ -11750,14 +11750,14 @@ mod tests {
             let AgentEvent::Injected {
                 text,
                 task_event,
-                automation_event,
+                hook_event,
                 ..
             } = event
             else {
                 unreachable!()
             };
             assert_eq!(text, TEXT);
-            assert_eq!((task_event, automation_event), expected);
+            assert_eq!((task_event, hook_event), expected);
             for key in [TASK_EVENT_KEY, HOOK_EVENT_KEY] {
                 assert_eq!(wire.get(key).is_some(), attributed == Some(key));
             }
@@ -12117,7 +12117,7 @@ mod tests {
                     event_id: "event".into(),
                 },
             ),
-            Message::automation_observation(
+            Message::hook_observation(
                 format!(
                     "{}\n{}",
                     crate::prompt::BUILD_MODE_MARKER,

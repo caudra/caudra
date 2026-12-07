@@ -9,8 +9,7 @@ use caudra_hooks::event::{
 };
 use caudra_hooks::untrusted::Untrusted;
 use caudra_providers::{
-    AutomationEventOrigin, PEER_HOOK_SENDER, PEER_SCRIPT_SENDER, PeerAudience,
-    PeerMessageOrigin,
+    HookEventOrigin, PEER_HOOK_SENDER, PEER_SCRIPT_SENDER, PeerAudience, PeerMessageOrigin,
 };
 use tracing::debug;
 
@@ -64,11 +63,11 @@ impl BusyTracker {
     }
 
     /// A run of the period took a message a hook queued.
-    pub fn injected(&mut self, origin: &AutomationEventOrigin) {
+    pub fn injected(&mut self, origin: &HookEventOrigin) {
         if let Some(period) = &mut self.period
-            && !period.hooks.contains(&origin.automation)
+            && !period.hooks.contains(&origin.hook)
         {
-            period.hooks.push(origin.automation.clone());
+            period.hooks.push(origin.hook.clone());
         }
     }
 
@@ -233,9 +232,9 @@ mod tests {
     const RESPONSE_IS_TEXT: &str = "the last response must stay untrusted text";
     const NOTHING_CARRIED: &str = "nothing that came outside a period may reach the next one";
 
-    fn origin(hook: &str) -> AutomationEventOrigin {
-        AutomationEventOrigin {
-            automation: hook.into(),
+    fn origin(hook: &str) -> HookEventOrigin {
+        HookEventOrigin {
+            hook: hook.into(),
             fire_id: FIRE_ID.into(),
             seq: 0,
         }

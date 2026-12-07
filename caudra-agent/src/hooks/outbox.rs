@@ -14,7 +14,7 @@ use caudra_hooks::snapshot::{
     OutboxItem, PauseLatch, SessionControls, SessionControlsView, SettleBlocker, WaitReason,
     request_summary,
 };
-use caudra_providers::{AutomationEventOrigin, Message};
+use caudra_providers::{HookEventOrigin, Message};
 use serde_json::Value;
 
 use crate::goal_kickoff_message;
@@ -491,14 +491,14 @@ pub fn claim_message(claim: &OutboxClaim) -> Message {
         framed.push('\n');
         framed.push_str(attach);
     }
-    let origin = AutomationEventOrigin {
-        automation: claim.hook.clone(),
+    let origin = HookEventOrigin {
+        hook: claim.hook.clone(),
         fire_id: claim.fire_id.clone(),
         seq: u32::try_from(claim.seq).unwrap_or(u32::MAX),
     };
     Message {
         display_text: Some(claim.text.clone()),
-        ..Message::automation_observation(framed, origin)
+        ..Message::hook_observation(framed, origin)
     }
 }
 
@@ -1021,8 +1021,8 @@ mod tests {
 
         let message = claim_message(&claim);
 
-        let origin = message.automation_event.clone().unwrap();
-        assert_eq!(origin.automation, NAME);
+        let origin = message.hook_event.clone().unwrap();
+        assert_eq!(origin.hook, NAME);
         assert_eq!(origin.fire_id, FIRE_ID);
         assert_eq!(origin.seq, 3);
         assert_eq!(message.display_text.as_deref(), Some(TEXT));

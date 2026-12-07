@@ -3438,7 +3438,7 @@ impl RunLoop {
             hook_events: input
                 .preamble
                 .iter()
-                .filter_map(|message| message.automation_event.clone())
+                .filter_map(|message| message.hook_event.clone())
                 .collect(),
             mode: input.mode.clone(),
         };
@@ -12986,17 +12986,15 @@ mod tests {
             let claimed: Vec<_> = run
                 .hook_events
                 .iter()
-                .map(|origin| origin.automation.as_str())
+                .map(|origin| origin.hook.as_str())
                 .collect();
             assert_eq!(claimed, [COURIER], "{CLAIM_CARRIED}");
             let request = session.session.provider.requests.lock().unwrap()[0].clone();
             assert!(
-                request
-                    .iter()
-                    .any(|message| message.automation_event.is_some()
-                        && message
-                            .first_text_content()
-                            .is_some_and(|text| text.contains(HOOK_MESSAGE))),
+                request.iter().any(|message| message.hook_event.is_some()
+                    && message
+                        .first_text_content()
+                        .is_some_and(|text| text.contains(HOOK_MESSAGE))),
                 "{CLAIM_CARRIED}"
             );
             let meta = StoredSession::load(session_id(), &session.session.state_dir)
