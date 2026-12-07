@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::ptr;
@@ -18,25 +18,58 @@ const REVISION_EXHAUSTED: &str = "linked policy revision is exhausted";
 pub(crate) const PAUSED: &str = "Remote control is paused in this process";
 pub(crate) const POLICY_CHANGED: &str = "policy changed";
 const DIRECTORY_REMOVED: &str = "directory is outside the shared roots";
+pub(crate) const SERVED_BY_NODE: &str = "Served by caudra node on this machine";
+/// What the `caudra node` of a state directory serves for the whole machine
+/// in place of the TUIs beside it.
+const MACHINE_SERVICES: [LinkService; 2] = [LinkService::Terminal, LinkService::Browser];
 
 #[derive(Clone, Debug)]
 pub struct PolicySnapshot {
     pub policy: NodePolicy,
     pub paused: bool,
     pub enabled: bool,
+    /// The PID of the `caudra node` beside this TUI that serves the
+    /// machine's terminals and browsers in its place. Never stored.
+    pub node_serves: Option<u32>,
+    /// The folders each TUI connected to this node lends it, by connection.
+    /// Never stored.
+    lent_roots: BTreeMap<u64, Vec<PathBuf>>,
     pub revision: Counter,
     disabled_at: Counter,
 }
 
 impl PolicySnapshot {
+    /// Whether hubs may use `service` here: the policy offers it, and no
+    /// node serves it in this process's place.
+    pub fn offers(&self, service: LinkService) -> bool {
+        self.policy.services.contains(&service) && !self.yields(service)
+    }
+
+    fn yields(&self, service: LinkService) -> bool {
+        self.node_serves.is_some() && MACHINE_SERVICES.contains(&service)
+    }
+
+    /// The folders hubs reach: the policy's roots, then those lent to it.
+    pub(crate) fn roots(&self) -> Vec<PathBuf> {
+        let mut roots = self.policy.roots.paths().into_owned();
+        for root in self.lent_roots.values().flatten() {
+            if !roots.contains(root) {
+                roots.push(root.clone());
+            }
+        }
+        roots
+    }
+
+    pub(crate) fn reaches(&self, path: &Path) -> bool {
+        Roots::resolved(self.roots()).holds(path)
+    }
+
     pub(crate) fn wire(&self) -> Policy {
         Policy {
             revision: self.revision,
             allow_new_sessions: self.policy.allow_new_sessions,
             roots: self
-                .policy
-                .roots
-                .paths()
+                .roots()
                 .iter()
                 .map(|root| root.display().to_string())
                 .collect(),
@@ -48,10 +81,22 @@ impl PolicySnapshot {
                 .policy
                 .services
                 .iter()
+                .filter(|service| self.offers(**service))
                 .map(|service| service.name().to_owned())
                 .collect(),
             scopes: BTreeSet::new(),
             paused: self.paused || !self.enabled,
+        }
+    }
+
+    /// Why a hub may not use `service` here, `None` when it may.
+    pub(crate) fn service_refusal(&self, service: LinkService) -> Option<String> {
+        if self.yields(service) {
+            Some(SERVED_BY_NODE.to_owned())
+        } else if !self.policy.services.contains(&service) {
+            Some(format!("{} {}", crate::node::NOT_SERVED, service.name()))
+        } else {
+            None
         }
     }
 
@@ -60,9 +105,9 @@ impl PolicySnapshot {
             Some(CloseCode::LinkDisabled.websocket_reason().to_owned())
         } else if self.paused {
             Some(PAUSED.to_owned())
-        } else if !self.policy.services.contains(&service) {
-            Some(format!("{} {}", crate::node::NOT_SERVED, service.name()))
-        } else if !self.policy.roots.holds(cwd) {
+        } else if let Some(refusal) = self.service_refusal(service) {
+            Some(refusal)
+        } else if !self.reaches(cwd) {
             Some(DIRECTORY_REMOVED.to_owned())
         } else {
             None
@@ -168,6 +213,8 @@ impl LiveNodePolicy {
                 policy,
                 paused: false,
                 enabled: true,
+                node_serves: None,
+                lent_roots: BTreeMap::new(),
                 revision: FIRST_REVISION,
                 disabled_at: Counter(0),
             }))
@@ -240,7 +287,56 @@ impl LiveNodePolicy {
         })
     }
 
+    /// Notes that the `caudra node` with PID `node` serves the machine's
+    /// terminals and browsers in this process's place, or with `None` that
+    /// none does. Starting to closes the ones hubs opened here.
+    pub(crate) fn set_node_serves(&self, node: Option<u32>) -> io::Result<()> {
+        if self.snapshot().node_serves == node {
+            return Ok(());
+        }
+        self.change(|current| PolicySnapshot {
+            node_serves: node,
+            ..current.clone()
+        })
+    }
+
+    /// Lets hubs reach `roots` too, in place of what `lender` lent before.
+    pub(crate) fn lend_roots(&self, lender: u64, roots: Vec<PathBuf>) -> io::Result<()> {
+        self.relend(|lent| {
+            lent.insert(lender, roots);
+        })
+    }
+
+    /// Takes back what `lender` lent. Channels hubs opened under it stay
+    /// open: its folders were never the user's narrowing.
+    pub(crate) fn withdraw_roots(&self, lender: u64) -> io::Result<()> {
+        self.relend(|lent| {
+            lent.remove(&lender);
+        })
+    }
+
+    fn relend(&self, edit: impl FnOnce(&mut BTreeMap<u64, Vec<PathBuf>>)) -> io::Result<()> {
+        self.publish(
+            |current| {
+                let mut edited = current.clone();
+                edit(&mut edited.lent_roots);
+                edited
+            },
+            false,
+        )
+    }
+
     fn change(&self, edit: impl FnOnce(&PolicySnapshot) -> PolicySnapshot) -> io::Result<()> {
+        self.publish(edit, true)
+    }
+
+    /// Raises the revision with `edit` applied, and with `recheck` closes
+    /// each open channel the edited policy refuses.
+    fn publish(
+        &self,
+        edit: impl FnOnce(&PolicySnapshot) -> PolicySnapshot,
+        recheck: bool,
+    ) -> io::Result<()> {
         let mut result = Ok(());
         let mut channels = self
             .0
@@ -263,6 +359,9 @@ impl LiveNodePolicy {
                 disabled_at,
                 ..edited
             });
+            if !recheck {
+                return true;
+            }
             channels.retain(|scope| {
                 let Some(refusal) = scope.refusal.upgrade() else {
                     return false;
@@ -367,6 +466,7 @@ mod tests {
 
     use super::{
         ChannelPolicy, DIRECTORY_REMOVED, LiveNodePolicy, PAUSED, POLICY_CHANGED, PolicyAdmission,
+        SERVED_BY_NODE,
     };
     use crate::link::NodePolicy;
     use crate::node::NOT_SERVED;
@@ -374,6 +474,8 @@ mod tests {
 
     const INSIDE: &str = "inside";
     const OUTSIDE: &str = "outside";
+    const NODE_PID: u32 = 4242;
+    const LENDER: u64 = 7;
 
     fn open_channel(source: &LiveNodePolicy, service: LinkService, cwd: &Path) -> ChannelPolicy {
         source.channel(service, cwd, PolicyAdmission(source.snapshot().revision))
@@ -556,5 +658,75 @@ mod tests {
                 Some(format!("{POLICY_CHANGED}: {reason}"))
             );
         }
+    }
+
+    fn wired_services(source: &LiveNodePolicy) -> Vec<String> {
+        source.snapshot().wire().services.into_iter().collect()
+    }
+
+    #[test_case(LinkService::Terminal; "terminal")]
+    #[test_case(LinkService::Browser; "browser")]
+    fn a_node_beside_the_tui_takes_its_machine_service_until_it_goes(service: LinkService) {
+        let root = TempDir::new().unwrap();
+        let source = LiveNodePolicy::from(NodePolicy {
+            services: [service, LinkService::Workbench].into(),
+            ..policy(root.path())
+        });
+        let channel = open_channel(&source, service, root.path());
+
+        source.set_node_serves(Some(NODE_PID)).unwrap();
+        let yielded = source.snapshot();
+        let wired = wired_services(&source);
+        source.set_node_serves(None).unwrap();
+
+        assert_eq!(wired, [LinkService::Workbench.name()]);
+        assert_eq!(
+            yielded.refusal(service, root.path()),
+            Some(SERVED_BY_NODE.to_owned())
+        );
+        assert_eq!(yielded.refusal(LinkService::Workbench, root.path()), None);
+        assert_eq!(
+            channel.revoked().now_or_never(),
+            Some(format!("{POLICY_CHANGED}: {SERVED_BY_NODE}"))
+        );
+        assert_eq!(
+            source.snapshot().refusal(service, root.path()),
+            None,
+            "the TUI offers it again once the node goes"
+        );
+        assert_eq!(wired_services(&source).len(), 2);
+    }
+
+    #[test]
+    fn lent_roots_reach_hubs_until_withdrawn_and_leave_open_channels_open() {
+        let root = TempDir::new().unwrap();
+        let own = root.path().join(INSIDE);
+        let lent = root.path().join(OUTSIDE);
+        fs::create_dir(&own).unwrap();
+        fs::create_dir(&lent).unwrap();
+        let lent = lent.canonicalize().unwrap();
+        let source = LiveNodePolicy::from(policy(&own));
+
+        source.lend_roots(LENDER, vec![lent.clone()]).unwrap();
+        let widened = source.snapshot();
+        let channel = open_channel(&source, LinkService::Terminal, &lent);
+        source.withdraw_roots(LENDER).unwrap();
+        let withdrawn = source.snapshot();
+
+        assert!(widened.wire().roots.contains(&lent.display().to_string()));
+        assert_eq!(widened.refusal(LinkService::Terminal, &lent), None);
+        assert!(
+            withdrawn
+                .wire()
+                .roots
+                .iter()
+                .all(|root| *root != lent.display().to_string())
+        );
+        assert_eq!(
+            withdrawn.refusal(LinkService::Terminal, &lent),
+            Some(DIRECTORY_REMOVED.to_owned())
+        );
+        assert!(withdrawn.revision.0 > widened.revision.0);
+        assert!(channel.revoked().now_or_never().is_none());
     }
 }

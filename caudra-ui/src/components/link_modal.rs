@@ -40,7 +40,9 @@ const ROOTS: &str = "Roots";
 const SERVICES: &str = "Services";
 const PERMISSION_CAP: &str = "Permission cap";
 const NEW_SESSIONS: &str = "New sessions";
-const POLICY_LABELS: [&str; 4] = [ROOTS, SERVICES, PERMISSION_CAP, NEW_SESSIONS];
+const NODE: &str = "caudra node";
+const NODE_SERVES: &str = "serves terminal and browser";
+const POLICY_LABELS: [&str; 5] = [ROOTS, SERVICES, NODE, PERMISSION_CAP, NEW_SESSIONS];
 const NONE: &str = "none";
 const ALLOWED: &str = "allowed";
 const NOT_ALLOWED: &str = "not allowed";
@@ -110,6 +112,9 @@ pub struct LinkStatus {
     pub hubs: Vec<LinkedHub>,
     pub roots: Vec<PathBuf>,
     pub services: Vec<String>,
+    /// The PID of the `caudra node` that serves this machine's terminals and
+    /// browsers in this process's place.
+    pub node_pid: Option<u32>,
     pub permission_cap: String,
     pub allow_new_sessions: bool,
     /// Set per tab: the process's links do not know which tab is looking.
@@ -450,6 +455,14 @@ fn policy_lines(status: &LinkStatus, theme: &Theme) -> Vec<Line<'static>> {
         escape_terminal_controls(&status.services.join(LIST_SEPARATOR))
     };
     lines.push(policy_line(SERVICES, services, width, theme));
+    if let Some(pid) = status.node_pid {
+        lines.push(policy_line(
+            NODE,
+            format!("{NODE_SERVES} (PID {pid})"),
+            width,
+            theme,
+        ));
+    }
     lines.push(policy_line(
         PERMISSION_CAP,
         escape_terminal_controls(&status.permission_cap),
@@ -501,8 +514,8 @@ pub(crate) mod tests {
 
     use super::{
         ALLOWED, ClientsSeen, HubPhase, LinkCondition, LinkModal, LinkStatus, LinkedHub,
-        NEW_SESSIONS, NO_HUBS, NONE, NOT_ALLOWED, PERMISSION_CAP, PRIVATE_TAB, ROOTS, SERVICES,
-        client_count,
+        NEW_SESSIONS, NO_HUBS, NODE, NODE_SERVES, NONE, NOT_ALLOWED, PERMISSION_CAP, PRIVATE_TAB,
+        ROOTS, SERVICES, client_count,
     };
 
     const WIDTH: u16 = 140;
@@ -518,6 +531,7 @@ pub(crate) mod tests {
     const TRANSPORT: &str = "QUIC";
     const SERVICE_LIST: &str = "workbench, terminal";
     const CAP: &str = "auto";
+    const NODE_PID: u32 = 4242;
 
     pub(crate) fn status() -> LinkStatus {
         LinkStatus {
@@ -540,6 +554,7 @@ pub(crate) mod tests {
             ],
             roots: vec![PathBuf::from(ROOT), PathBuf::from(OTHER_ROOT)],
             services: SERVICE_LIST.split(", ").map(str::to_owned).collect(),
+            node_pid: None,
             permission_cap: CAP.to_owned(),
             allow_new_sessions: false,
             private: false,
@@ -686,6 +701,25 @@ pub(crate) mod tests {
         let new_sessions = row_with(&rows, NEW_SESSIONS);
         assert!(new_sessions.ends_with(ALLOWED), "{new_sessions}");
         assert!(!new_sessions.contains(NOT_ALLOWED), "{new_sessions}");
+    }
+
+    #[test_case(Some(NODE_PID), true ; "a_node_serves")]
+    #[test_case(None, false ; "no_node")]
+    fn the_modal_names_the_node_that_serves_terminal_and_browser(
+        node_pid: Option<u32>,
+        shown: bool,
+    ) {
+        let rows = rows(&LinkStatus {
+            node_pid,
+            ..status()
+        });
+        let line = format!("{NODE_SERVES} (PID {NODE_PID})");
+        assert_eq!(
+            rows.iter()
+                .any(|row| row.contains(NODE) && row.ends_with(&line)),
+            shown,
+            "{rows:#?}"
+        );
     }
 
     #[test]

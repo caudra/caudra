@@ -67,6 +67,7 @@ mod local {
         PrivateSocket, RECORD_MODE, SOCKET_FILE, ensure_state_dir_private, read_private_record,
         remove_if_present, remove_own_record,
     };
+    use crate::link::tui_routes;
     use crate::node::{NodeState, SELF_PREFIX};
     use crate::{ServeError, VERSION, control_pool};
 
@@ -192,11 +193,15 @@ mod local {
     }
 
     /// The agent browser route under [`SELF_PREFIX`], where `caudra serve`
-    /// answers it too, for a caller with the node's secret.
+    /// answers it too, and the route TUIs connect to, for a caller with the
+    /// node's secret.
     fn command_line_router(state: Arc<NodeState>) -> Router {
         let auth = Arc::clone(&state.auth);
         Router::new()
-            .nest(SELF_PREFIX, browser::command_line_routes())
+            .nest(
+                SELF_PREFIX,
+                browser::command_line_routes().merge(tui_routes()),
+            )
             .with_state(state)
             .route_layer(middleware::from_fn_with_state(auth, secret_only))
     }

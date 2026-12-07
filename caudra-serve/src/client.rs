@@ -15,9 +15,15 @@ use axum::body::{self, Body, Bytes};
 use caudra_agent::peers::mail::{CommandAnswer, MailCommand};
 use caudra_browser::agent::{AGENT_PATH, AgentCall, AgentReply};
 use caudra_storage::id::{MailTokenId, SessionId, SessionRef};
+#[cfg(unix)]
+use http::StatusCode;
 use http::header::{AUTHORIZATION, CONTENT_TYPE, HOST};
+#[cfg(unix)]
+use http::header::{CONNECTION, UPGRADE};
 use http::{Method, Request};
 use hyper::client::conn::http1;
+#[cfg(unix)]
+use hyper::upgrade::Upgraded;
 use hyper_util::rt::TokioIo;
 #[cfg(unix)]
 use rustix::process::geteuid;
@@ -46,6 +52,8 @@ use crate::pairing::{PAIRING_WAIT, pairing_path};
 use crate::restart::RESTART_PATH;
 use crate::routes::{INFO_PATH, LOGIN_CODE_PATH, LoginCodeReply, SHUTDOWN_PATH};
 use crate::take_over::{TAKE_OVER_PATH, TakeOverRequest};
+#[cfg(unix)]
+use crate::websocket::CONNECTION_UPGRADE;
 use crate::{ServeError, ServeRecord};
 
 const MAX_REPLY_BYTES: usize = 4096;
@@ -520,6 +528,40 @@ async fn exchange(
         });
     }
     reply.map_err(failed(record))
+}
+
+/// Upgrades a request to `path` of the process `record` names, sent with its
+/// secret, to `protocol`, and answers the upgraded connection.
+#[cfg(unix)]
+pub(crate) async fn upgrade(
+    record: &impl Endpoint,
+    path: &str,
+    protocol: &'static str,
+) -> Result<Upgraded, ServeError> {
+    let request = Request::builder()
+        .uri(path)
+        .header(HOST, LOCALHOST)
+        .header(AUTHORIZATION, record.secret().bearer())
+        .header(UPGRADE, protocol)
+        .header(CONNECTION, CONNECTION_UPGRADE)
+        .body(Body::empty())
+        .map_err(failed(record))?;
+    let (mut sender, connection) = http1::handshake(TokioIo::new(connect(record).await?))
+        .await
+        .map_err(failed(record))?;
+    tokio::spawn(connection.with_upgrades());
+    let mut response = sender.send_request(request).await.map_err(failed(record))?;
+    let status = response.status();
+    if status != StatusCode::SWITCHING_PROTOCOLS {
+        return Err(ServeError::Refused {
+            pid: record.pid(),
+            status,
+            said: String::new(),
+        });
+    }
+    hyper::upgrade::on(&mut response)
+        .await
+        .map_err(failed(record))
 }
 
 /// Sends nothing to a socket another user serves, whatever its path's owner.

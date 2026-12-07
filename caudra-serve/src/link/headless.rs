@@ -47,6 +47,8 @@ use super::mail::NodeMail;
 use super::memory::NodeMemory;
 use super::moves::{Moves, Releases};
 use super::policy::LiveNodePolicy;
+#[cfg(unix)]
+use super::presence::follow_node;
 use super::registry::{NodeRegistry, node_id};
 use super::{hello, now_ms};
 use crate::acp_socket::{SOCKET_LIMITS, Sockets};
@@ -635,6 +637,10 @@ impl LinkedProcess {
                 cause.clone(),
                 None,
             ));
+        }
+        #[cfg(unix)]
+        if kind == ProcessKind::Tui {
+            runtime.spawn(follow_node(state_dir.clone(), policy.clone(), stop.clone()));
         }
         runtime.spawn(Arc::clone(&browsers).stop_when_idle(stop.clone()));
         browser::serve_linked_sessions(

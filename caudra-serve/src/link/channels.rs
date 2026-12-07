@@ -522,7 +522,7 @@ fn admit_native(
         .ok_or(CloseCode::PolicyDenied)?;
     match policy {
         Some(policy) if !policy.enabled => Err(CloseCode::LinkDisabled),
-        Some(policy) if policy.paused || !policy.policy.roots.holds(Path::new(&held.project)) => {
+        Some(policy) if policy.paused || !policy.reaches(Path::new(&held.project)) => {
             Err(CloseCode::PolicyDenied)
         }
         _ => Ok(session),
