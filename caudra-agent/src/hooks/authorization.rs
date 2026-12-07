@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 
 use super::entry::HookEntry;
 use crate::permissions::{
+    DECISION_SOURCE_USER_ALWAYS, DECISION_SOURCE_USER_ONCE, DECISION_SOURCE_USER_SESSION,
     PermissionExecutorKind, PermissionResource, PermissionResourceAccess, PermissionResourceKind,
     PermissionRisk, PermissionSubject,
 };
@@ -22,6 +23,13 @@ const REGISTRATION_SEPARATOR: char = '@';
 const DELIVERY: &str = "delivery";
 /// What settles an arming in a session without permission rules to weigh, such as a test's.
 pub const UNCHECKED: &str = "no permission rules";
+/// The decision sources of a person's answer to an arming's prompt. Any other source settled it
+/// without one.
+const PERSON_SOURCES: [&str; 3] = [
+    DECISION_SOURCE_USER_ONCE,
+    DECISION_SOURCE_USER_SESSION,
+    DECISION_SOURCE_USER_ALWAYS,
+];
 
 /// How the session's mode and rules stand on an arming, weighed without asking anyone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -114,6 +122,16 @@ impl ArmReview {
     }
 }
 
+impl ArmApproval {
+    /// What `by`, the decision source that let `review`'s arming through, settled.
+    pub fn settled_by(review: ArmReview, by: &str) -> Self {
+        Self {
+            registration: review.registration,
+            silent: (!PERSON_SOURCES.contains(&by)).then(|| by.to_owned()),
+        }
+    }
+}
+
 impl ArmAuthorization {
     pub fn scope(&self, name: &str) -> String {
         arm_scope(name, &self.registration)
@@ -157,6 +175,11 @@ pub fn arm_intent(scope: String) -> PermissionIntent {
         }],
         PermissionRisk::Medium,
     )
+}
+
+/// What an arming's prompt says it does.
+pub fn arm_action(name: &str) -> String {
+    format!("Arms the hook `{name}` in this session")
 }
 
 /// The identity an arming asks under: the `code` tool's.

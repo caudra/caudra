@@ -7,6 +7,7 @@ use caudra_config::{Feature, FeatureFlags};
 use caudra_hooks::spec::HookSpec;
 use caudra_storage::sessions::PermissionMode;
 use serde_json::{Value, json};
+use test_case::test_case;
 
 use super::{Client, Host, REQUEST_PERMISSION, Reply, is_response, isolated, params};
 use crate::AcpParams;
@@ -30,6 +31,7 @@ const TOOL_ID: &str = "toolu_guarded";
 const AUTOPILOT_TOOL_ID: &str = "toolu_autopiloted";
 const AUTOPILOT_ALLOW: &str = r#"{"action":"allow","reason":"the user asked for the rename"}"#;
 const ALLOW_ONCE: &str = "allow_once";
+const REJECT_ONCE: &str = "reject_once";
 const END_TURN: &str = "end_turn";
 const COMPLETED: &str = "completed";
 const HOOK_FEATURE: &str = "hooks";
@@ -40,6 +42,7 @@ const STOPPED_BY_INTERRUPT: &str = "interrupt";
 const PAUSED_BY_USER: &str = "user";
 const NO_NOTICE: &str = "the hook's notice must reach the client";
 const STILL_ASKED: &str = "the client must still be asked while autopilot decides";
+const NOT_ASKED: &str = "an arming that waits on a person must ask the client";
 
 /// `params` whose sessions have hooks switched on.
 fn automating(mut params: AcpParams) -> AcpParams {
@@ -156,6 +159,44 @@ fn an_armed_hook_tells_the_client_its_notice_then_its_firing() {
         assert_eq!(notice["hook"], NOTIFIER);
         assert_eq!(notice["text"], NOTICE);
         assert_eq!(notice["fire_id"], firing["fire_id"]);
+    });
+}
+
+/// A client's arming the session's mode leaves to a person asks the client with the whole
+/// registration, and arms only once it is allowed.
+#[test_case(ALLOW_ONCE, true; "approved")]
+#[test_case(REJECT_ONCE, false; "rejected")]
+fn a_clients_arming_that_waits_on_a_person_asks_it(answer: &str, approved: bool) {
+    isolated(|| {
+        let spec = HookSpec::source(format!(
+            "export const meta = {{ name: \"{NOTIFIER}\", description: \"{DESCRIPTION}\", triggers: [{{ kind: \"armed\" }}] }};\nawait notify(\"{NOTICE}\");\n"
+        ));
+        let host = Host::start_with(CONNECTION_BUDGET_BYTES, |models| AcpParams {
+            permission_mode: Some(PermissionMode::Ask),
+            ..automating(params(SELECTED_SPEC, models))
+        });
+        let mut client = structured(&host);
+        let (cwd, _script) = client.project(PROJECT);
+        let (sid, _) = client.open(&cwd);
+
+        let arm = control(
+            &mut client,
+            HOOK_CONTROL,
+            &sid,
+            json!({"action": "arm", "name": NOTIFIER, "spec": spec.to_json()}),
+        );
+        let frames = client.turn(arm, answer);
+        host.shutdown();
+
+        let asked = frames
+            .iter()
+            .find(|frame| frame["method"] == REQUEST_PERMISSION)
+            .unwrap_or_else(|| panic!("{NOT_ASKED}: {frames:#?}"));
+        let shown = &asked["params"]["toolCall"]["rawInput"];
+        assert_eq!(shown["name"], NOTIFIER, "{asked:#}");
+        assert!(shown["registration"].is_string(), "{asked:#}");
+        let answered = response(&frames, arm);
+        assert_eq!(answered["error"].is_null(), approved, "{answered:#}");
     });
 }
 

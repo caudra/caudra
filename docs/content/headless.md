@@ -288,7 +288,7 @@ When `experimental.hooks` is off or the runtime failed to start, `hooks` is `fal
 
 Hooks are saved with the session. `--resume <ID>` arms them again, and those with an `armed` event fire it with reason `resume`.
 
-An arming from the client follows the session's [permissions](/docs/hooks/#permissions) as one from `/hooks` does: YOLO, Auto, or an allow rule for `hook:<name>` settles it, and so does an approval the same registration already holds. Anything else answers `refused` with a reason that says what is missing. Plan mode and deny rules refuse it too.
+An arming from the client follows the session's [permissions](/docs/hooks/#permissions): YOLO, Auto, or an allow rule for `hook:<name>` settles it, and so does an approval the same registration already holds. Where `/hooks` would show a permission prompt, the client gets none, so anything else answers `refused` with a reason that says what is missing. Plan mode and deny rules refuse it too.
 
 An SDK session reports only the `working` and `idle` statuses and takes no [peer messages](#cross-session-messaging), so a hook with a `needs_input`, `message_received`, `work_finished`, or `commission_finished` event is invalid here. `hook_arm` answers with the `invalid` error and a reason such as `meta.triggers[0]: needs_input is unavailable in SDK sessions`.
 

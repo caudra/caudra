@@ -24,7 +24,7 @@ use caudra_agent::hooks::frontend::{
 use caudra_agent::hooks::handle::HookHandle;
 use caudra_agent::peers::{AssignedWork, WorkPause, WorkReported, WorkState};
 use caudra_agent::permissions::AutopilotNote;
-use caudra_agent::session::control::{HookControl, HookFuture};
+use caudra_agent::session::control::{HookControl, HookFuture, SessionControl};
 use caudra_agent::session::{ObservedSession, RunningHooks};
 use caudra_config::{Feature, ToolKey};
 use caudra_hooks::event::{
@@ -133,10 +133,15 @@ impl Served {
         }
     }
 
-    fn ask(&self, request: HookRequest) -> HookFuture {
-        match self {
-            Self::Local(hooks) => hooks.handle().hook_control(request),
-            Self::Remote(remote) => remote.control.hook_control(request),
+    /// Sends `request` to the runtime. A local arming goes through `session`, the session's
+    /// control, so one that waits on a person raises its prompt as a host's does.
+    fn ask(&self, request: HookRequest, session: Option<&Arc<dyn SessionControl>>) -> HookFuture {
+        match (self, session) {
+            (Self::Local(_), Some(session)) if matches!(request, HookRequest::Arm { .. }) => {
+                session.hook_control(request)
+            }
+            (Self::Local(hooks), _) => hooks.handle().hook_control(request),
+            (Self::Remote(remote), _) => remote.control.hook_control(request),
         }
     }
 
@@ -485,7 +490,8 @@ impl App {
             self.flash(UNAVAILABLE_MSG.into());
             return;
         };
-        let (session_id, asking) = (served.session_id(), served.ask(request.clone()));
+        let asking = served.ask(request.clone(), self.session_runtime.as_ref());
+        let session_id = served.session_id();
         let replies = self.hook_link.replies.tx.clone();
         smol::spawn(async move {
             let result = asking.await;

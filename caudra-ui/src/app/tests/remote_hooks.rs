@@ -8,11 +8,12 @@ use std::time::Duration;
 use caudra_acp::{ConnectionPolicy, RemotePolicy};
 use caudra_agent::AgentConfig;
 use caudra_agent::hooks::testing::HookFixture;
+use caudra_agent::permissions::PermissionAnswer;
 use caudra_agent::session::control::{
     ControlReply, SessionCommand, Transition, WorkspaceRebindTarget,
 };
 use caudra_config::{Feature, FeatureFlags, PermissionsConfig};
-use caudra_hooks::snapshot::{HookState, PauseSource};
+use caudra_hooks::snapshot::{Availability, HookState, PauseSource};
 use caudra_hooks::spec::HookSpec;
 use caudra_storage::sessions::PermissionMode;
 use jiff::Timestamp;
@@ -20,11 +21,13 @@ use tempfile::TempDir;
 use test_case::test_case;
 
 use super::remote_tab::{Linked, within};
-use super::{App, rendered_wide, test_app};
+use super::{App, Msg, rendered_wide, test_app};
 use crate::agent::AgentHandles;
 use crate::app::HOOK_NOTICE_PREFIX;
 use crate::app::hooks::{ARMED_PREFIX, UNAVAILABLE_MSG};
+use crate::components::Overlay;
 use crate::components::command::grammar::Source;
+use crate::components::permission_prompt::PermissionDecision;
 use crate::components::status_bar::HooksChip;
 
 const COURIER: &str = "courier";
@@ -53,6 +56,9 @@ const DUE_DIVERGED: &str = "a remote tab must hold a delivery while it could not
 const KEPT: &str = "kept";
 const NOT_MOVED: &str = "the host's session moved";
 const NOT_RESTARTED: &str = "a move restarts the host's hooks runtime where it moved";
+const NOT_STOPPED: &str = "leaving YOLO must stop a hook YOLO armed";
+const NOT_ASKED: &str = "arming a hook that needs approval must show its permission prompt";
+const NOT_ARMED_ONCE_APPROVED: &str = "the hook must be armed only once its prompt is approved";
 const RESTART_UNSHOWN: &str =
     "a remote tab must show the runtime a move restarted, as the host's tab does at the boundary";
 
@@ -358,6 +364,58 @@ fn a_remote_tab_finds_no_hooks_where_its_host_runs_none() {
         shown[0],
         (false, Some(UNAVAILABLE_MSG.to_owned())),
         "{SHOWN_DIVERGED}"
+    );
+}
+
+/// Whether `app` shows a permission prompt once it heard what its session published through
+/// `handles`.
+fn prompted(app: &mut App, handles: &AgentHandles) -> bool {
+    within(|| {
+        while let Ok(envelope) = handles.agent_rx.try_recv() {
+            app.update(Msg::Agent(Box::new(envelope)));
+        }
+        app.permission_prompt.is_open()
+    })
+}
+
+/// Arming again a hook that stopped once YOLO no longer settled it shows the arming's permission
+/// prompt, and arms the hook only once the person approves it.
+#[test_case(PermissionAnswer::AllowOnce, true ; "approved")]
+#[test_case(PermissionAnswer::Deny, false ; "rejected")]
+fn arming_again_a_hook_that_needs_approval_asks_on_the_tab(
+    answer: PermissionAnswer,
+    approved: bool,
+) {
+    let mut app = test_app();
+    let fixture = HookFixture::default();
+    fixture.script(KEPT, ARMED_TRIGGER, "");
+    let linked = linked(&mut app, &fixture, &[KEPT], None);
+    let availability = |app: &App| {
+        app.hook_state()
+            .and_then(|state| state.find(KEPT).map(|hook| hook.availability.clone()))
+    };
+
+    app.permissions.set_session_mode(Some(PermissionMode::Ask));
+    let stopped = within(|| matches!(availability(&app), Some(Availability::NeedsApproval { .. })));
+    app.execute_hooks(&format!("arm {KEPT}"));
+    let asked = prompted(&mut app, &linked.local);
+    let request_id = app.permission_prompt.request_id().map(str::to_owned);
+    if let Some(request_id) = request_id {
+        app.apply_permission_decision(PermissionDecision { request_id, answer });
+        app.finish_permission_jobs();
+    }
+    app.await_hook_reply();
+    let flashed = app.status_bar.flash_text().map(str::to_owned);
+    let armed = within(|| (availability(&app) == Some(Availability::Armed)) == approved);
+    linked.close();
+
+    assert!(stopped, "{NOT_STOPPED}");
+    assert!(asked, "{NOT_ASKED}");
+    assert!(armed, "{NOT_ARMED_ONCE_APPROVED}");
+    assert_eq!(
+        flashed.is_some_and(|flash| flash == format!("{ARMED_PREFIX}{KEPT}")),
+        approved,
+        "{NOT_ARMED_ONCE_APPROVED}"
     );
 }
 

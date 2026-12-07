@@ -56,7 +56,7 @@ const LAST_PREFIX: &str = "last ";
 const NEVER_FIRED: &str = "never fired";
 const CANNOT_LOAD: &str = "cannot load: ";
 const EXPIRED: &str = "expired";
-const NEEDS_APPROVAL_HINT: &str = ", ask the model to arm it again";
+const NEEDS_APPROVAL_HINT: &str = ", d arms it again once you approve";
 const EVENT_SEPARATOR: &str = ", ";
 const AGO_SUFFIX: &str = " ago";
 const IN_PREFIX: &str = "in ";
@@ -364,7 +364,11 @@ impl HooksModal {
             }
         }
         lines.push(Line::default());
-        lines.extend(word_wrapped(RULE, width).iter().map(|line| dim(line, theme)));
+        lines.extend(
+            word_wrapped(RULE, width)
+                .iter()
+                .map(|line| dim(line, theme)),
+        );
         lines.push(dim(FOOTER, theme));
         (lines, selected_row)
     }

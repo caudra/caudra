@@ -77,7 +77,7 @@ allow = ["hook:standup"]
 
 Caudra checks the mode, deny rules, and the pause again before a firing acts and before its message reaches the model. Plan mode or a deny rule added later stops a hook armed earlier from acting.
 
-A hook that permissions armed without asking you, such as under YOLO, needs that approval to keep holding. When the session leaves YOLO, or the rule that allowed it goes away, Caudra disarms the hook at once and tells the model why. Returning to YOLO does not arm it again. It stays listed as **needs approval** in `/hooks`, the status chip, the `# Hooks` reminder, and `hooks.list()`, until the agent arms it again and you approve. A hook you approved yourself keeps acting in the default mode.
+A hook that permissions armed without asking you, such as under YOLO, needs that approval to keep holding. When the session leaves YOLO, or the rule that allowed it goes away, Caudra disarms the hook at once and tells the model why. Returning to YOLO does not arm it again. It stays listed as **needs approval** in `/hooks`, the status chip, the `# Hooks` reminder, and `hooks.list()`, until you approve arming it again. Arming it from `/hooks`, the web UI, the mobile app, or the agent's `hooks.arm()` shows a permission prompt with the whole registration. A hook you approved yourself keeps acting in the default mode.
 
 Because a hook can be armed without a prompt, Caudra always shows what is armed. Before the next model request, a `# Hooks` reminder lists the armed hooks with their events, the hooks that need approval, and what changed since the last reminder, such as a pause, an expiry, or a hook that disarmed itself.
 
@@ -181,7 +181,7 @@ Esc Esc, Ctrl+C while a reply streams, cancelling a question form, and an SDK or
 |-----|--------|
 | `↑` `↓` | Select a hook |
 | Enter | Show its newest firings |
-| `d` | Disarm the hook, or arm it again |
+| `d` | Disarm the hook, or arm it again. Arming one that needs approval shows a permission prompt first |
 | `p` | Pause or resume every hook of the session |
 | Esc | Close |
 
@@ -206,7 +206,7 @@ Hooks can see [autopilot](/docs/autopilot/), but they cannot engage it.
 
 ## Other frontends
 
-[SDK sessions](/docs/headless/#hooks) and sessions that [`caudra acp`](/docs/acp/#native-session-controls-experimental) starts run hooks too, and their clients list, arm, disarm, pause, and resume them through controls. The web UI and the [mobile app](/docs/mobile/) show the same controls. These sessions show no prompt to wait on and take no agent messages, so they refuse a hook with a `needs_input`, `message_received`, `work_finished`, or `commission_finished` event. One-shot `--print` runs no hooks.
+[SDK sessions](/docs/headless/#hooks) and sessions that [`caudra acp`](/docs/acp/#native-session-controls-experimental) starts run hooks too, and their clients list, arm, disarm, pause, and resume them through controls. The web UI and the [mobile app](/docs/mobile/) show the same controls. These sessions show no prompt to wait on and take no agent messages, so they refuse a hook with a `needs_input`, `message_received`, `work_finished`, or `commission_finished` event. An ACP client that arms a hook needing approval gets a `session/request_permission` for it. Caudra refuses an SDK client's arming of such a hook, because SDK sessions show no permission prompt for it. Ask the agent to arm it with `hooks.arm()` instead. One-shot `--print` runs no hooks.
 
 ## Coming from automations
 

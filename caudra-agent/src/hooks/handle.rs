@@ -21,13 +21,16 @@ use caudra_hooks::snapshot::{
 };
 use caudra_hooks::spec::HookSpec;
 use caudra_storage::hooks::HookActionEnd;
-use caudra_storage::id::SessionId;
-use flume::{RecvError, TrySendError};
+use caudra_storage::id::{RequestId, SessionId};
+use flume::{RecvError, TrySendError, WeakSender};
 use serde_json::Value;
 use tracing::{debug, warn};
 
-use super::authorization::{ArmApproval, ArmReview};
+use super::authorization::{
+    ArmApproval, ArmReview, arm_action, arm_identity, arm_intent, arm_tool,
+};
 use super::clock::Clock;
+use super::manager::{NOT_REVIEWED, awaits_a_person};
 use super::messaging::{Messaging, Observed, Observer, Watching};
 use super::outbox::Outbox;
 use super::registry;
@@ -35,6 +38,9 @@ use super::reminder::Reminder;
 use super::store::{HookStore, Mirrored};
 use super::work_finished::WorkChecked;
 use crate::peers::{MessageObserver, PeerSession};
+use crate::permissions::PermissionManager;
+use crate::types::HOST_EVENT_RUN_ID;
+use crate::{AnswerBroker, CancelToken, Envelope, EventSender};
 
 /// Events a frontend has not taken yet; past this the oldest news is dropped, and the mirror
 /// still holds it.
@@ -105,6 +111,50 @@ pub(super) enum Requester {
     /// The model's `hooks` tool, which answers it, so the reminder leaves the change out. Its
     /// arming carries what the gateway settled for the registration it reviewed.
     Tool(Option<ArmApproval>),
+    /// A front end's arming whose permission prompt settled the registration it reviewed.
+    Prompted(ArmApproval),
+}
+
+/// Where a front end's arming raises its permission prompt: the session's permissions, the
+/// session's events every front end shows the prompt from, and the answers it waits on.
+pub struct ArmPrompt {
+    pub permissions: Arc<PermissionManager>,
+    /// Weak, so a prompt never keeps the session's events open past its agents.
+    pub events: WeakSender<Envelope>,
+    pub answers: Arc<AnswerBroker>,
+}
+
+impl ArmPrompt {
+    /// Asks about `review`'s arming as the `hooks` tool's gateway does, with the whole
+    /// registration on the prompt, and answers what settled it.
+    async fn settle(&self, review: ArmReview) -> Result<ArmApproval, HookError> {
+        let refused = |reason: String| HookError::Refused {
+            name: review.name.clone(),
+            reason,
+        };
+        let events = self.events.upgrade().ok_or(HookError::Unavailable)?;
+        let request_id = RequestId::generate().to_string();
+        self.permissions
+            .enforce_with_intent(
+                &arm_tool(),
+                &arm_intent(review.scope()).with_action(arm_action(&review.name)),
+                &review.input,
+                &EventSender::new(events, HOST_EVENT_RUN_ID),
+                Some(&self.answers),
+                &request_id,
+                &CancelToken::none(),
+                None,
+                Some(arm_identity()),
+                false,
+            )
+            .await
+            .map_err(|error| refused(error.to_string()))?;
+        let by = self
+            .permissions
+            .take_arm_settlement(&request_id)
+            .ok_or_else(|| refused(NOT_REVIEWED.to_owned()))?;
+        Ok(ArmApproval::settled_by(review, by))
+    }
 }
 
 /// What the actor, the handles and the registry share.
@@ -394,6 +444,45 @@ impl HookHandle {
         self.ask(|reply| Command::Request {
             request,
             requester: Requester::Client,
+            reply,
+        })
+        .await
+    }
+
+    /// [`Self::request`] from a front end a person answers permission prompts at. An arming
+    /// the mode and rules leave to a person raises `prompt` with the whole registration, and
+    /// arms only once it is approved. One they refuse is refused without asking.
+    pub async fn request_asking(
+        &self,
+        request: HookRequest,
+        prompt: &ArmPrompt,
+    ) -> Result<HookResponse, HookError> {
+        let HookRequest::Arm {
+            name,
+            spec,
+            args,
+            origin,
+        } = request
+        else {
+            return self.request(request).await;
+        };
+        let arming = |spec| HookRequest::Arm {
+            name: name.clone(),
+            spec,
+            args: args.clone(),
+            origin,
+        };
+        match self.request(arming(spec.clone())).await {
+            Err(HookError::Refused { reason, .. }) if awaits_a_person(&reason) => {}
+            answered => return answered,
+        }
+        let review = self
+            .review(name.clone(), spec.clone(), args.clone())
+            .await?;
+        let approval = prompt.settle(review).await?;
+        self.ask(|reply| Command::Request {
+            request: arming(spec),
+            requester: Requester::Prompted(approval),
             reply,
         })
         .await

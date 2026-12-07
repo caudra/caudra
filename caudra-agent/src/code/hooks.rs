@@ -26,13 +26,12 @@ use super::names::HOOK_MODULE;
 use super::output::CodeCall;
 use super::runner::{ScriptCall, ScriptError, ScriptErrorKind};
 use super::types::{Fallback, NamedType, Param, Side, Type};
-use crate::hooks::authorization::{ArmApproval, ArmReview, arm_identity, arm_intent, arm_tool};
+use crate::hooks::authorization::{
+    ArmApproval, ArmReview, arm_action, arm_identity, arm_intent, arm_tool,
+};
 use crate::hooks::handle::HookHandle;
 use crate::mcp::output::{McpBlock, McpOutput};
-use crate::permissions::{
-    DECISION_SOURCE_USER_ALWAYS, DECISION_SOURCE_USER_ONCE, DECISION_SOURCE_USER_SESSION,
-    PermissionResourceAccess, PermissionResourceKind,
-};
+use crate::permissions::{PermissionResourceAccess, PermissionResourceKind};
 use crate::tools::native::typst::{WhenUnsettled, ask, filesystem_intent};
 use crate::tools::{ToolAudience, ToolContext, ToolFailure};
 
@@ -79,13 +78,6 @@ const FILE_PATH_FIELD: &str = "filePath";
 const FILE_READ_REFUSED: &str = "reading the hook's handler file was refused";
 const UNEXPECTED_RESPONSE: &str =
     "the hook runtime answered with something this call does not read";
-/// The decision sources of a person's answer to the arming's prompt. Any other source settled it
-/// without one.
-const PERSON_SOURCES: [&str; 3] = [
-    DECISION_SOURCE_USER_ONCE,
-    DECISION_SOURCE_USER_SESSION,
-    DECISION_SOURCE_USER_ALWAYS,
-];
 
 const KIND: &str = "kind";
 const STRINGS: Type = Type::List(&Type::Str);
@@ -512,7 +504,7 @@ fn arm(ctx: &ToolContext, call: &ScriptCall, handle: HookHandle) -> Prepared {
             .map_err(thrown)?;
         let permission =
             Permission::ask(arm_tool(), arm_intent(review.scope()), Some(arm_identity()))
-                .with_context(format!("Arms the hook `{name}` in this session"));
+                .with_context(arm_action(&name));
         let row = row(ARM, review.input.clone());
         let request = HookRequest::Arm {
             name: name.clone(),
@@ -547,10 +539,7 @@ fn approval(ctx: &ToolContext, review: ArmReview) -> Option<ArmApproval> {
         .tool_use_id
         .as_deref()
         .and_then(|id| ctx.permissions.take_arm_settlement(id))?;
-    Some(ArmApproval {
-        registration: review.registration,
-        silent: (!PERSON_SOURCES.contains(&by)).then(|| by.to_owned()),
-    })
+    Some(ArmApproval::settled_by(review, by))
 }
 
 fn parse_arming(arguments: &Map<String, Value>) -> Result<Arming, ScriptError> {

@@ -62,8 +62,7 @@ use super::registry;
 use super::reminder::{pause_cause, quoted};
 use super::restore::{self, Restored};
 use super::store::{
-    BindingMarks, HookStore, Mirrored, PendingFiring, QueuedDelivery,
-    session_controls,
+    BindingMarks, HookStore, Mirrored, PendingFiring, QueuedDelivery, session_controls,
 };
 use super::work_finished::{self, WorkRoute, WorkWatch};
 
@@ -167,14 +166,15 @@ struct Armed {
     timers: Vec<AfterTimer>,
 }
 
-/// A recorded event waiting for its hook.
 /// What woke the serving loop.
 enum Wake {
-    Command(Result<Command, flume::RecvError>),
+    Command(Box<Command>),
+    Closed,
     Tick,
     Rules,
 }
 
+/// A recorded event waiting for its hook.
 struct Queued {
     summary: FiringSummary,
     event: Event,
@@ -481,7 +481,12 @@ impl Manager {
                 }
                 Wake::Rules
             };
-            let command = async { Wake::Command(inbox.recv().await) };
+            let command = async {
+                match inbox.recv().await {
+                    Ok(command) => Wake::Command(Box::new(command)),
+                    Err(_) => Wake::Closed,
+                }
+            };
             let received = future::or(rules_wake, future::or(command, wake)).await;
             ticked_at = self.shared.clock.now_ms();
             match received {
@@ -493,11 +498,11 @@ impl Manager {
                         self.recheck_silent().await;
                     }
                 }
-                Wake::Command(Ok(command)) => {
+                Wake::Command(command) => {
                     self.tick().await;
-                    self.handle(command).await;
+                    self.handle(*command).await;
                 }
-                Wake::Command(Err(_)) => break,
+                Wake::Closed => break,
             }
             if self.stopping.is_some() && self.running.is_empty() {
                 break;
@@ -831,6 +836,7 @@ impl Manager {
                 let grant = match requester {
                     Requester::Client => Grant::Client,
                     Requester::Tool(approval) => Grant::Reviewed(approval),
+                    Requester::Prompted(approval) => Grant::Reviewed(Some(approval)),
                 };
                 self.arm(
                     &name,
@@ -2987,6 +2993,12 @@ fn error_end(error: &HostError) -> HookActionEnd {
 
 fn hook_response(snapshot: HookSnapshot) -> HookResponse {
     HookResponse::Hook(Box::new(snapshot))
+}
+
+/// Whether an arming was refused with `reason` only because no person approved it, which a
+/// prompt may settle, as neither the mode nor a deny rule refused it.
+pub(super) fn awaits_a_person(reason: &str) -> bool {
+    reason == NEEDS_APPROVAL || reason.starts_with(ARMED_UNDER)
 }
 
 pub(super) fn trigger_index(index: usize) -> u32 {

@@ -54,7 +54,7 @@ use crate::background::{
 };
 use crate::cancel::{CancelMap, CancelToken};
 use crate::context::ContextStore;
-use crate::hooks::handle::HookHandle;
+use crate::hooks::handle::{ArmPrompt, HookHandle};
 use crate::learning::LearnerHandle;
 use crate::native::TabReportChannels;
 use crate::peers::{NO_PEER, PeerAnswer, PeerCommand};
@@ -313,12 +313,19 @@ impl InteractiveHandle {
     }
 }
 
+/// A front end's request reaches the session here, so an arming that waits on a person raises
+/// its permission prompt for every front end of the session to answer.
 impl HookControl for InteractiveHandle {
     fn hook_control(&self, request: HookRequest) -> HookFuture {
         let Some(handle) = self.hooks.current() else {
             return Box::pin(async { Err(HookError::Unavailable) });
         };
-        handle.hook_control(request)
+        let prompt = ArmPrompt {
+            permissions: Arc::clone(&self.permissions),
+            events: self.host_events.clone(),
+            answers: Arc::clone(&self.answers),
+        };
+        Box::pin(async move { handle.request_asking(request, &prompt).await })
     }
 
     fn hook_signal(&self, signal: SessionSignal) {
@@ -2431,10 +2438,14 @@ mod tests {
     use std::fs;
     use std::time::{Duration, Instant};
 
-    use caudra_config::{CacheWarmingMode, FeatureFlags, HooksConfig, MessagingConfig};
+    use caudra_config::{
+        CODE_TOOL_NAME, CacheWarmingMode, Effect, FeatureFlags, HooksConfig, MessagingConfig,
+        PermissionRule, ToolKey,
+    };
     use caudra_hooks::event::{ArmedReason, EventDetail, StartedBy};
     use caudra_hooks::request::{HookRequest, HookResponse};
-    use caudra_hooks::snapshot::FiringStatus;
+    use caudra_hooks::snapshot::{ArmOrigin, FiringStatus};
+    use caudra_hooks::spec::ARM_SCOPE_PREFIX;
     use caudra_providers::model::ThinkingSupport;
     use caudra_providers::{
         AgentError, AutopilotMessageKind, AutopilotOrigin, HistoryItemKind, ImageMediaType,
@@ -2482,10 +2493,11 @@ mod tests {
         vacate_async, wait_for_turn, within,
     };
     use crate::hooks::frontend::saved_controls;
-    use crate::hooks::manager::PAUSED_BY_SDK;
+    use crate::hooks::manager::{MODE_REFUSES, PAUSED_BY_SDK, RULE_REFUSES};
     use crate::learning::LearnerStep;
     use crate::mcp::start_with_config;
     use crate::peers::PeerHost;
+    use crate::permissions::PermissionRequest;
     use crate::session::control::{
         AsidePrompt, AsideRequest, CancelTarget, ClientImplement, ControlReply, Controller,
         ControllerHold, HoldChange, LiveCommand, QueueRequest, QueuedMessage, RestoreMode,
@@ -2538,6 +2550,14 @@ mod tests {
         "a plan prompt that chose to stop the work stops what runs outside plan first";
 
     const CONTROL_GOAL_LIMIT: u32 = 3;
+
+    const PROMPT_SHOWS_REGISTRATION: &str =
+        "an arming's prompt must show the hook's whole registration";
+
+    const ARMS_ONCE_APPROVED: &str = "a front end's arming must arm only once a person allowed it";
+
+    const APPROVAL_STANDS: &str =
+        "a person's approval must arm the same registration again without asking";
 
     #[test_case(false; "without_autopilot")]
     #[test_case(true; "with_autopilot")]
@@ -5954,6 +5974,118 @@ mod tests {
                 ));
                 assert!(runtime.state().session.controls.pause.is_none());
                 eof(handle).await;
+            },
+            async {
+                Timer::after(CONTROL_DEADLINE).await;
+                panic!("{NO_CONTROL_REPLY}");
+            },
+        ));
+    }
+
+    /// The next permission prompt the session raised.
+    async fn next_prompt(events: &NativeSubscription) -> Box<PermissionRequest> {
+        loop {
+            if let AgentEvent::PermissionRequest(request) =
+                events.recv_async().await.expect(EVENTS_CLOSED).event
+            {
+                return request;
+            }
+        }
+    }
+
+    /// A front end's arming the mode and rules leave to a person raises the arming's prompt
+    /// with its whole registration, and arms only once they allow it. Their approval stands for
+    /// the registration, so arming it again asks nobody.
+    #[test_case(PermissionAnswer::AllowOnce, true; "approved")]
+    #[test_case(PermissionAnswer::Deny, false; "rejected")]
+    fn a_front_ends_arming_that_waits_on_a_person_asks_them(
+        answer: PermissionAnswer,
+        approved: bool,
+    ) {
+        let session = AutomatedSession::new();
+        session.script(GREETER, &[ARMED_TRIGGER], &[], LOG_BODY);
+        let handle = smol::block_on(session.spawn(HooksConfig::default()));
+        smol::block_on(future::race(
+            async move {
+                handle
+                    .set_mode(AgentMode::Build, PermissionMode::Ask)
+                    .await
+                    .unwrap();
+                let arming = smol::spawn(handle.hook_control(session.arming(GREETER)));
+                let asked = next_prompt(&handle.event_rx).await;
+                assert_eq!(asked.input["name"], GREETER, "{PROMPT_SHOWS_REGISTRATION}");
+                assert!(
+                    asked.input["registration"].is_string(),
+                    "{PROMPT_SHOWS_REGISTRATION}"
+                );
+                assert!(handle.permissions.answer(&asked.id, answer));
+                let armed = arming.await;
+                let again = handle
+                    .hook_control(HookRequest::Arm {
+                        name: GREETER.into(),
+                        spec: None,
+                        args: None,
+                        origin: ArmOrigin::Manual,
+                    })
+                    .await;
+                eof(handle).await;
+
+                match armed {
+                    Ok(HookResponse::Hook(hook)) => {
+                        assert!(approved && hook.armed.is_some(), "{ARMS_ONCE_APPROVED}")
+                    }
+                    Err(HookError::Refused { name, .. }) => {
+                        assert!(!approved && name == GREETER, "{ARMS_ONCE_APPROVED}")
+                    }
+                    other => panic!("{ARMS_ONCE_APPROVED}: {other:?}"),
+                }
+                assert_eq!(again.is_ok(), approved, "{APPROVAL_STANDS}");
+            },
+            async {
+                Timer::after(CONTROL_DEADLINE).await;
+                panic!("{NO_CONTROL_REPLY}");
+            },
+        ));
+    }
+
+    #[derive(Debug)]
+    enum Refuses {
+        Plan,
+        DenyRule,
+    }
+
+    /// The mode and a deny rule refuse a front end's arming before anyone is asked.
+    #[test_case(Refuses::Plan, MODE_REFUSES; "plan_mode")]
+    #[test_case(Refuses::DenyRule, RULE_REFUSES; "a_deny_rule")]
+    fn a_refused_arming_asks_nobody(refuses: Refuses, expected: &str) {
+        let mut test = TestSession::new(false);
+        if let Refuses::DenyRule = refuses {
+            test.permission_rules = vec![PermissionRule {
+                tool: ToolKey::native(CODE_TOOL_NAME),
+                scope: Some(format!("{ARM_SCOPE_PREFIX}{GREETER}")),
+                effect: Effect::Deny,
+            }];
+        }
+        let session = AutomatedSession::serving(test);
+        session.script(GREETER, &[ARMED_TRIGGER], &[], LOG_BODY);
+        let handle = smol::block_on(session.spawn(HooksConfig::default()));
+        smol::block_on(future::race(
+            async move {
+                let mode = match refuses {
+                    Refuses::Plan => AgentMode::Plan(session.session.project.join(PLAN_FILE_NAME)),
+                    Refuses::DenyRule => AgentMode::Build,
+                };
+                handle.set_mode(mode, PermissionMode::Ask).await.unwrap();
+                let armed = handle.hook_control(session.arming(GREETER)).await;
+                eof(handle).await;
+
+                assert_eq!(
+                    armed.err(),
+                    Some(HookError::Refused {
+                        name: GREETER.into(),
+                        reason: expected.into(),
+                    })
+                );
             },
             async {
                 Timer::after(CONTROL_DEADLINE).await;

@@ -5682,6 +5682,7 @@ impl App {
         }
         if !session_owned
             && envelope.run_id != self.run_id
+            && !host_permission(&envelope)
             && !matches!(
                 envelope.event,
                 AgentEvent::ModelUsage { .. }
@@ -8409,4 +8410,18 @@ fn is_streaming_stop_key(key: KeyEvent) -> bool {
 fn is_shift_tab(key: KeyEvent) -> bool {
     key.code == KeyCode::BackTab
         || (key.code == KeyCode::Tab && key.modifiers == KeyModifiers::SHIFT)
+}
+
+/// A permission prompt the session's host raised outside any run, such as a front end's arming
+/// of a hook, which the main chat shows whatever run is current.
+fn host_permission(envelope: &Envelope) -> bool {
+    envelope.run_id == HOST_EVENT_RUN_ID
+        && envelope.subagent.is_none()
+        && envelope.task.is_none()
+        && matches!(
+            envelope.event,
+            AgentEvent::PermissionRequest(_)
+                | AgentEvent::PermissionRequestUpdated(_)
+                | AgentEvent::PermissionRequestResolved { .. }
+        )
 }
