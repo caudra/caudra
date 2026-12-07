@@ -43,5 +43,8 @@
   "node-mcp": "serve#node-mcp-servers",
   "hub-mcp": "serve#hub-mcp-servers",
   "mcp-sign-in": "mcp#sign-in-from-the-web",
-  "mcp-project-trust": "mcp#project-server-trust"
+  "mcp-project-trust": "mcp#project-server-trust",
+  "apps": "apps#how-an-app-is-made",
+  "app-triggers": "apps#triggers",
+  "app-runs": "apps#run-log"
 }

@@ -1,0 +1,161 @@
+import { afterEach, expect, test } from "bun:test"
+import { createMemoryHistory, RouterContextProvider } from "@tanstack/react-router"
+import { act, type ReactNode } from "react"
+import { createRoot, type Root } from "react-dom/client"
+
+import { APPS_PATH, appPath } from "@/apps/api"
+import { ACTIVE_REVISION, APP, DAILY, detail, OLDER_REVISION, run, RUN_ID, summary } from "@/apps/fixture"
+import { HEALTH, UNKNOWN_OUTCOME_ADVICE } from "@/apps/text"
+import { createAppStore, StoreContext } from "@/store"
+import { TooltipProvider } from "#web/components/ui/tooltip"
+import { appRouter } from "#web/router"
+import { AppDetailPage } from "./app-detail"
+import { AppsPage, APPS_OFF, NO_APPS } from "./apps-page"
+import { triggerSwitchLabel } from "./triggers"
+import { RunTrace, UNKNOWN_OUTCOME } from "./runs"
+
+const APPS_OFF_TEXT = "Apps are experimental and off on the running server."
+const NOT_FOUND = 404
+const CONFLICT = 409
+const CONTEXT = "+ http https://wider.example.com"
+const APPROVAL = "approval-1"
+
+interface Sent {
+  path: string
+  method: string
+  body: unknown
+}
+
+type Answer = (path: string, method: string) => Response | undefined
+
+globalThis.IS_REACT_ACT_ENVIRONMENT = true
+const mounted: Root[] = []
+
+afterEach(() => {
+  for (const root of mounted.splice(0)) act(() => root.unmount())
+  document.body.replaceChildren()
+})
+
+const settled = () => act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)) })
+const testId = (id: string, within: ParentNode = document) => within.querySelector<HTMLElement>(`[data-testid="${id}"]`)
+
+/** Mounts `page` at `address` on a server whose answers `answer` gives, never answering what it leaves out. */
+async function mount(page: ReactNode, address: string, answer: Answer) {
+  const sent: Sent[] = []
+  const store = createAppStore({
+    fetch: async (requested, init) => {
+      const path = String(requested)
+      const method = init?.method ?? "GET"
+      if (method !== "GET") sent.push({ path, method, body: init?.body ? (JSON.parse(String(init.body)) as unknown) : null })
+      return answer(path, method) ?? new Promise<Response>(() => undefined)
+    },
+    storage: { getItem: () => "device-token", setItem: () => {}, removeItem: () => {} },
+    openSocket: () => new Promise(() => {}),
+    route: { read: () => null, write: () => {} },
+    schedule: (flush) => queueMicrotask(flush),
+    newPromptId: () => crypto.randomUUID(),
+    setTimeout: () => () => {},
+  })
+  const router = appRouter(createMemoryHistory({ initialEntries: [address] }))
+  await router.load()
+  const root = createRoot(document.body.appendChild(document.createElement("div")))
+  mounted.push(root)
+  await act(async () => root.render(
+    <RouterContextProvider router={router}>
+      <StoreContext.Provider value={store}>
+        <TooltipProvider>{page}</TooltipProvider>
+      </StoreContext.Provider>
+    </RouterContextProvider>,
+  ))
+  await settled()
+  return sent
+}
+
+const listing = (apps: unknown[]): Answer => (path) => (path === APPS_PATH ? Response.json({ apps }) : undefined)
+
+/** The detail page's server: the app, its runs, and `more` for anything else. */
+const detailServer = (more: Answer = () => undefined): Answer => (path, method) => {
+  if (path === APPS_PATH) return Response.json({ apps: [summary()] })
+  if (path === appPath(APP) && method === "GET") return Response.json(detail())
+  if (path === `${appPath(APP)}/runs`) return Response.json({ runs: [run()], next: null })
+  return more(path, method)
+}
+
+async function openTab(name: string) {
+  const tab = [...document.querySelectorAll<HTMLElement>('[role="tab"]')].find((element) => element.textContent === name)!
+  await act(async () => {
+    tab.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, button: 0 }))
+  })
+  await settled()
+}
+
+test("says apps are off while the server runs none", async () => {
+  await mount(<AppsPage />, "/hub/apps", (path) => (path === APPS_PATH ? new Response(APPS_OFF_TEXT, { status: NOT_FOUND }) : undefined))
+  expect(testId("apps-off")?.textContent).toBe(APPS_OFF)
+})
+
+test("with no apps, says how to get one", async () => {
+  await mount(<AppsPage />, "/hub/apps", listing([]))
+  expect(testId("apps-empty")?.textContent).toContain(NO_APPS)
+})
+
+test("lists each app with its health, its last run and its paused triggers", async () => {
+  const failing = summary({
+    health: "failing",
+    reasons: [{ kind: "run_failed", run: RUN_ID, tool: "post", status: "failed", error: "script", finished_at: 1 }],
+    last_run: { run: RUN_ID, tool: "post", status: "failed", principal: "trigger", started_at: 1, finished_at: 2 },
+    paused_triggers: 2,
+  })
+  await mount(<AppsPage />, "/hub/apps", listing([failing, summary({ name: "triage", ui: true })]))
+  const rows = document.querySelectorAll<HTMLElement>('[data-testid="app-row"]')
+  expect([...rows].map((row) => row.dataset.app)).toEqual([APP, "triage"])
+  expect(testId("app-health", rows[0])?.textContent).toBe(HEALTH.failing.label)
+  expect(testId("app-last-run", rows[0])?.textContent).toContain("post · Failed")
+  expect(testId("app-paused", rows[0])?.textContent).toBe("2 triggers paused")
+  expect(testId("app-open", rows[0])).toBeNull()
+  expect(testId("app-open", rows[1])).not.toBeNull()
+})
+
+test("a trigger's switch pauses it", async () => {
+  const sent = await mount(<AppDetailPage name={APP} />, `/hub/apps/${APP}`, detailServer((path) => (path.endsWith("/pause") ? Response.json({ paused: 1 }) : undefined)))
+  await openTab("Triggers")
+  const daily = document.querySelector<HTMLElement>(`[data-testid="trigger"][data-trigger="${DAILY}"]`)!
+  expect(daily.textContent).toContain("Weekdays at 09:00, UTC")
+  const toggle = daily.querySelector<HTMLButtonElement>(`[aria-label="${triggerSwitchLabel(DAILY)}"]`)!
+  await act(async () => toggle.click())
+  await settled()
+  expect(sent).toEqual([{ path: `${appPath(APP)}/triggers/${DAILY}/pause`, method: "POST", body: null }])
+})
+
+test("a rollback that reaches more shows what it grants and runs once approved", async () => {
+  const sent = await mount(
+    <AppDetailPage name={APP} />,
+    `/hub/apps/${APP}`,
+    detailServer((path) => {
+      if (path !== `${appPath(APP)}/rollback`) return undefined
+      return sent.at(-1)?.body && (sent.at(-1)!.body as { approval?: string }).approval === APPROVAL
+        ? Response.json({ revision: OLDER_REVISION, previous: ACTIVE_REVISION })
+        : Response.json({ reason: "confirm", revision: OLDER_REVISION, active: ACTIVE_REVISION, context: CONTEXT, connections: [], approval: APPROVAL }, { status: CONFLICT })
+    })
+  )
+  await openTab("Revisions")
+  const older = document.querySelector<HTMLElement>(`[data-testid="revision"][data-revision="${OLDER_REVISION}"]`)!
+  await act(async () => testId("rollback", older)!.click())
+  await act(async () => testId("rollback-confirm")!.click())
+  await settled()
+  expect(testId("rollback-context")?.textContent).toBe(CONTEXT)
+  await act(async () => testId("rollback-approve")!.click())
+  await settled()
+  expect(sent.map((request) => request.body)).toEqual([
+    { revision: OLDER_REVISION, expected: ACTIVE_REVISION },
+    { revision: OLDER_REVISION, expected: ACTIVE_REVISION, approval: APPROVAL },
+  ])
+  expect(testId("rollback-widens")).toBeNull()
+})
+
+test("a run whose outcome is unknown says so and warns it is never retried", async () => {
+  await mount(<RunTrace run={run({ status: "failed", outcome: { error: { kind: "unknown_outcome", message: "timed out" }, logs: [] } })} />, "/hub/apps", () => undefined)
+  const notice = testId("run-unknown-outcome")!
+  expect(notice.textContent).toContain(UNKNOWN_OUTCOME)
+  expect(notice.textContent).toContain(UNKNOWN_OUTCOME_ADVICE)
+})

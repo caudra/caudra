@@ -1,0 +1,170 @@
+import type { AppHealth, HealthReason, OccurrenceStatus, RunPrincipal, RunStatus } from "@/apps/api"
+import type { PillTone } from "@/lib/state-tone"
+
+/** The service a message target's binding names: a session, never a saved connection. */
+export const SESSION_SERVICE = "session"
+const SECOND_MS = 1000
+const MINUTE_MS = 60 * SECOND_MS
+const HOUR_MS = 60 * MINUTE_MS
+const DAY_MS = 24 * HOUR_MS
+const RELATIVE_UNITS: [Intl.RelativeTimeFormatUnit, number][] = [
+  ["day", DAY_MS],
+  ["hour", HOUR_MS],
+  ["minute", MINUTE_MS],
+]
+const relative = new Intl.RelativeTimeFormat("en", { numeric: "auto" })
+const WEEKDAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
+const WEEKDAYS_RANGE = "1-5"
+const EVERY = "*"
+const STEP = /^\*\/(\d+)$/
+const NUMBER = /^\d+$/
+const DAY_LIST = /^[0-7](,[0-7])*$/
+const CRON_FIELDS = 5
+
+export const HEALTH: Record<AppHealth, { label: string; tone: PillTone }> = {
+  failing: { label: "Failing", tone: "error" },
+  unknown: { label: "Outcome unknown", tone: "warn" },
+  needs_connection: { label: "Needs a connection", tone: "warn" },
+  limited: { label: "Limited", tone: "warn" },
+  paused: { label: "Paused", tone: "muted" },
+  ok: { label: "OK", tone: "ok" },
+}
+
+export const RUN_STATUS: Record<RunStatus, { label: string; tone: PillTone }> = {
+  started: { label: "Started", tone: "busy" },
+  completed: { label: "Completed", tone: "ok" },
+  failed: { label: "Failed", tone: "error" },
+  refused: { label: "Refused", tone: "error" },
+}
+
+export const OCCURRENCE_STATUS: Record<OccurrenceStatus, { label: string; tone: PillTone }> = {
+  pending: { label: "Waiting", tone: "busy" },
+  leased: { label: "Starting", tone: "busy" },
+  started: { label: "Running", tone: "busy" },
+  completed: { label: "Completed", tone: "ok" },
+  failed: { label: "Failed", tone: "error" },
+  refused: { label: "Refused", tone: "error" },
+  skipped: { label: "Skipped", tone: "muted" },
+  limited: { label: "Limited", tone: "warn" },
+}
+
+export const PRINCIPAL: Record<RunPrincipal, string> = {
+  session: "Chat session",
+  device: "Web UI",
+  command_line: "Command line",
+  trigger: "Trigger",
+}
+
+/** What failed in a run, by the error kind it recorded. */
+const ERROR_KINDS: Record<string, string> = {
+  script: "the tool threw an error",
+  output: "its result did not match what the tool declares",
+  capability: "it reached for something the app does not declare",
+  read_only: "a read-only tool tried to write",
+  limit: "it hit a limit",
+  cancelled: "it was cancelled",
+  unknown_outcome: "a write may or may not have reached the service",
+  internal: "Caudra could not run it",
+}
+
+export const UNKNOWN_OUTCOME_ADVICE =
+  "A write may have reached the service before the call gave up. Caudra never sends it again. Check the service before you run the tool again."
+export const STALLED_ADVICE =
+  "The server may have stopped while it ran. Its state writes did not apply, but its requests may already have reached a service. Check the service before you run it again."
+
+export function errorKindText(kind: string): string {
+  return ERROR_KINDS[kind] ?? kind
+}
+
+/** One reason behind an app's health in plain words, and what to do about it. */
+export function reasonText(reason: HealthReason): { title: string; advice: string } {
+  switch (reason.kind) {
+    case "run_failed":
+      return {
+        title: `${reason.tool} ${reason.status === "refused" ? "was refused" : "failed"}${reason.error ? `: ${errorKindText(reason.error)}` : ""}`,
+        advice: "Open the run to read the error, then ask the agent to fix the app.",
+      }
+    case "trigger_failed":
+      return {
+        title: `Trigger ${reason.trigger} ${reason.status === "refused" ? "was refused" : "failed"}${reason.detail ? `: ${reason.detail}` : ""}`,
+        advice: "Open the trigger's history to see what happened.",
+      }
+    case "outcome_unknown":
+      return { title: `${reason.tool} may or may not have taken effect`, advice: UNKNOWN_OUTCOME_ADVICE }
+    case "run_stalled":
+      return { title: `${reason.tool} started ${relativeTime(reason.started_at)} and never finished`, advice: STALLED_ADVICE }
+    case "unbound":
+      return reason.service === SESSION_SERVICE
+        ? { title: `${reason.role} has no session to send messages to`, advice: `Ask the agent to bind ${reason.role} with apps.bind.` }
+        : {
+            title: `Role ${reason.role} has no ${reason.service} connection`,
+            advice: `Connect ${reason.service} on the Integrations page, then ask the agent to bind ${reason.role} with apps.bind.`,
+          }
+    case "connection_gone":
+      return {
+        title: `Role ${reason.role} uses ${reason.label || reason.connection}, which was removed`,
+        advice: `Connect ${reason.service} again on the Integrations page, then ask the agent to bind ${reason.role} with apps.bind.`,
+      }
+    case "trigger_limited":
+      return {
+        title: `Trigger ${reason.trigger} used up its runs for the hour`,
+        advice: "Caudra records further occurrences as limited without running them until the hour passes. trigger_runs_per_hour under [apps] sets the limit.",
+      }
+    case "trigger_paused":
+      return { title: `Trigger ${reason.trigger} is paused`, advice: "It runs nothing until you resume it." }
+  }
+}
+
+/** Whether fixing `reason` starts on the Integrations page. */
+export function needsIntegrations(reason: HealthReason): boolean {
+  return reason.kind === "connection_gone" || (reason.kind === "unbound" && reason.service !== SESSION_SERVICE)
+}
+
+/** How far `at` is from `now`, such as "3 hours ago" or "in 5 minutes". */
+export function relativeTime(at: number, now = Date.now()): string {
+  const elapsed = at - now
+  const [unit, size] = RELATIVE_UNITS.find(([, size]) => Math.abs(elapsed) >= size) ?? ["second", SECOND_MS]
+  return relative.format(Math.trunc(elapsed / size), unit)
+}
+
+/** How long a run took, such as "340 ms", "4.2 s" or "3 min 5 s". */
+export function durationText(ms: number): string {
+  if (ms < SECOND_MS) return `${Math.round(ms)} ms`
+  if (ms < MINUTE_MS) return `${(ms / SECOND_MS).toFixed(1)} s`
+  if (ms < HOUR_MS) return `${Math.floor(ms / MINUTE_MS)} min ${Math.round((ms % MINUTE_MS) / SECOND_MS)} s`
+  return `${Math.floor(ms / HOUR_MS)} h ${Math.round((ms % HOUR_MS) / MINUTE_MS)} min`
+}
+
+function clock(hour: string, minute: string): string {
+  return `${hour.padStart(2, "0")}:${minute.padStart(2, "0")}`
+}
+
+function days(field: string): string {
+  const names = [...new Set(field.split(",").map((day) => WEEKDAYS[Number(day) % WEEKDAYS.length]!))]
+  return names.length === 1 ? `Every ${names[0]}` : `${names.slice(0, -1).join(", ")} and ${names.at(-1)}`
+}
+
+/** When a five-field cron expression fires, in words for the shapes schedules mostly take, else the expression. */
+export function scheduleText(cron: string, timezone: string | null): string {
+  const fields = cron.trim().split(/\s+/)
+  const zone = timezone ? `, ${timezone}` : ""
+  if (fields.length !== CRON_FIELDS) return `Cron ${cron}${zone}`
+  const [minute, hour, day, month, weekday] = fields as [string, string, string, string, string]
+  const daily = day === EVERY && month === EVERY
+  const minuteStep = STEP.exec(minute)?.[1]
+  const hourStep = STEP.exec(hour)?.[1]
+  if (daily && weekday === EVERY && hour === EVERY) {
+    if (minute === EVERY) return `Every minute${zone}`
+    if (minuteStep) return `Every ${minuteStep} minutes${zone}`
+    if (NUMBER.test(minute)) return `Every hour at :${minute.padStart(2, "0")}${zone}`
+  }
+  if (NUMBER.test(minute) && daily && weekday === EVERY && hourStep) return `Every ${hourStep} hours at :${minute.padStart(2, "0")}${zone}`
+  if (NUMBER.test(minute) && NUMBER.test(hour)) {
+    const at = clock(hour, minute)
+    if (daily && weekday === EVERY) return `Every day at ${at}${zone}`
+    if (daily && weekday === WEEKDAYS_RANGE) return `Weekdays at ${at}${zone}`
+    if (daily && DAY_LIST.test(weekday)) return `${days(weekday)} at ${at}${zone}`
+    if (NUMBER.test(day) && month === EVERY && weekday === EVERY) return `Day ${day} of every month at ${at}${zone}`
+  }
+  return `Cron ${cron}${zone}`
+}

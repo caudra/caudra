@@ -60,6 +60,8 @@ const devicesRoute = createRoute({ getParentRoute: () => fleetRoute, path: "/hub
 const integrationsRoute = createRoute({ getParentRoute: () => fleetRoute, path: "/hub/integrations", component: IntegrationsPage })
 const connectRoute = createRoute({ getParentRoute: () => fleetRoute, path: "/hub/connect", component: ConnectPage })
 const pushRoute = createRoute({ getParentRoute: () => fleetRoute, path: "/hub/push", component: PushPage })
+const appsRoute = createRoute({ getParentRoute: () => fleetRoute, path: "/hub/apps", component: lazyRouteComponent(() => import("#web/apps/manage/apps-page"), "AppsPage") })
+const appRoute = createRoute({ getParentRoute: () => fleetRoute, path: "/hub/apps/$name", component: lazyRouteComponent(() => import("#web/apps/manage/app-detail"), "AppDetailRoute") })
 /** An app's UI on a page of its own, which the workspace stays behind as it does for a fleet page. */
 const appPageRoute = createRoute({ getParentRoute: () => rootRoute, path: "/app/$name", component: lazyRouteComponent(() => import("#web/apps/app-page"), "AppPage") })
 const routeTree = rootRoute.addChildren([
@@ -75,6 +77,8 @@ const routeTree = rootRoute.addChildren([
     integrationsRoute,
     connectRoute,
     pushRoute,
+    appsRoute,
+    appRoute,
   ]),
 ])
 /** The workspace address each router showed last, which a fleet page leaves the workspace at. */
@@ -185,6 +189,11 @@ export function useFleetShown(): boolean {
 /** The node a node page's address names, as written there. */
 export function useNodeParam(): string | undefined {
   return useRouterState({ select: (state) => (state.matches.find((match) => match.routeId === nodeRoute.id)?.params as { node?: string } | undefined)?.node })
+}
+
+/** The app an app's page names, as written there. */
+export function useAppParam(): string | undefined {
+  return useRouterState({ select: (state) => (state.matches.find((match) => match.routeId === appRoute.id)?.params as { name?: string } | undefined)?.name })
 }
 
 /** The section of a node's pages the address shows, overview when none. */
