@@ -858,7 +858,7 @@ fn tool_spec<'a>(meta: &'a AppMeta, tool: &str) -> Result<&'a ToolSpec, InvokeEr
 }
 
 /// Whether `binding` counts for a call on `revision`, as [`Apps::bindings_for`] keeps it.
-pub(crate) fn holds(binding: &AppBinding, revision: &Revision, meta: &AppMeta) -> bool {
+pub fn holds(binding: &AppBinding, revision: &Revision, meta: &AppMeta) -> bool {
     binding.revision == revision.digest
         || (binding.service == SESSION_SERVICE
             && meta.uses.message_targets().contains(&binding.role))

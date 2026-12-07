@@ -74,6 +74,8 @@ pub struct Active {
     /// By trigger name. A file older than these records has none, and a trigger missing here
     /// counts as active since its revision was published.
     pub triggers: BTreeMap<String, Activation>,
+    /// When the revision became active, unix milliseconds.
+    pub activated_at: u64,
 }
 
 impl Active {
@@ -101,6 +103,10 @@ struct ActiveFile {
     history: Vec<Revision>,
     #[serde(default)]
     triggers: BTreeMap<String, Activation>,
+    /// When the active revision became active, unix milliseconds. A file older than this record
+    /// has none, and its revision counts as active since it was published.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    activated_at: Option<u64>,
 }
 
 /// Where a revision's compiled UI is, and the compiler ABI that built it.
@@ -213,6 +219,7 @@ impl RevisionStore {
             let excess = next.history.len().saturating_sub(MAX_HISTORY);
             next.history.drain(..excess);
             next.active.clone_from(&digest);
+            next.activated_at = Some(revision.published_at);
             Ok((
                 Some(next),
                 Published {
@@ -252,7 +259,9 @@ impl RevisionStore {
                     digest: digest.to_owned(),
                 })?;
             admit(target)?;
-            active.triggers = activate(&active.triggers, &defined, now_ms());
+            let now = now_ms();
+            active.triggers = activate(&active.triggers, &defined, now);
+            active.activated_at = Some(now);
             let previous = std::mem::replace(&mut active.active, digest.to_owned());
             Ok((
                 Some(active),
@@ -304,6 +313,7 @@ impl RevisionStore {
             .find(|revision| revision.digest == active.active)
             .ok_or_else(|| StoreError::Corrupt(name.to_owned()))?;
         Ok(Some(Active {
+            activated_at: active.activated_at.unwrap_or(revision.published_at),
             revision,
             triggers: active.triggers,
         }))

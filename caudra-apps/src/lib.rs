@@ -6,6 +6,7 @@ pub mod bindings;
 pub mod bundle;
 pub mod connections;
 pub mod engine;
+pub mod health;
 pub mod host;
 mod http;
 pub mod invoke;

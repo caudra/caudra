@@ -576,6 +576,10 @@ fn a_secret_reaches_the_request_and_nothing_else() {
         format!("{failed:?}"),
         format!("{:?}", fixture.apps.runs(APP, None, RUN_PAGE).unwrap()),
         fixture.state("answer").unwrap(),
+        format!(
+            "{:?}",
+            fixture.apps.run_record(APP, invocation.run).unwrap()
+        ),
     ];
     for text in &seen {
         assert!(
