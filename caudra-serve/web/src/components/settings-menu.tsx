@@ -1,5 +1,5 @@
 import { useRef, useState } from "react"
-import { BellIcon, ChevronLeftIcon, ChevronRightIcon, GaugeIcon, InboxIcon, KeyboardIcon, MonitorSmartphoneIcon, NetworkIcon, PaletteIcon, PlugIcon, RadioTowerIcon, RotateCwIcon, ScrollTextIcon, SettingsIcon, SlidersHorizontalIcon, WebhookIcon } from "lucide-react"
+import { BellIcon, BlocksIcon, ChevronLeftIcon, ChevronRightIcon, GaugeIcon, InboxIcon, KeyboardIcon, MonitorSmartphoneIcon, NetworkIcon, PaletteIcon, PlugIcon, RadioTowerIcon, RotateCwIcon, ScrollTextIcon, SettingsIcon, SlidersHorizontalIcon, WebhookIcon } from "lucide-react"
 import { toast } from "sonner"
 
 import { EFFECTS, setEffects, useEffects, type Effects } from "#web/components/effects"
@@ -86,6 +86,7 @@ export function settingsActions(shell: Shell, online: boolean, webhooks: boolean
           { id: "nodes", label: "Open Nodes", run: shell.openNodes },
           { id: "server-settings", label: `Open ${SERVER_SETTINGS}`, run: shell.openSettings },
           { id: "integrations", label: "Open Integrations", run: shell.openIntegrations },
+          { id: "apps", label: "Open Apps", run: shell.openApps },
           { id: "connect", label: `Open ${CONNECT_INTERFACE}`, run: shell.openConnect },
           { id: "push", label: `Open ${NOTIFICATIONS}`, run: shell.openPush },
           { id: "inbox", label: "Open Inbox", run: shell.openInbox },
@@ -101,7 +102,7 @@ export function settingsActions(shell: Shell, online: boolean, webhooks: boolean
 /** The page's settings and the server's administration, behind one button. `iconOnly` is the
  * button of the collapsed sidebar. */
 export function SettingsMenu({ iconOnly = false }: { iconOnly?: boolean }) {
-  const { openHelp, openDevices, openCredentials, openNodes, openSettings, openIntegrations, openConnect, openPush, openWebhooks, openInbox, askRestart } = useShell()
+  const { openHelp, openDevices, openCredentials, openNodes, openSettings, openIntegrations, openApps, openConnect, openPush, openWebhooks, openInbox, askRestart } = useShell()
   const online = useApp((state) => state.connection === "online")
   const webhooks = useApp(webhooksOn)
   const version = useApp(serverVersion)
@@ -186,6 +187,10 @@ export function SettingsMenu({ iconOnly = false }: { iconOnly?: boolean }) {
             <DropdownMenuItem disabled={!online} onSelect={opens(openIntegrations)} data-testid="open-integrations">
               <PlugIcon />
               Integrations
+            </DropdownMenuItem>
+            <DropdownMenuItem disabled={!online} onSelect={opens(openApps)} data-testid="open-apps">
+              <BlocksIcon />
+              Apps
             </DropdownMenuItem>
             <DropdownMenuItem disabled={!online} onSelect={opens(openConnect)} data-testid="open-connect">
               <RadioTowerIcon />
