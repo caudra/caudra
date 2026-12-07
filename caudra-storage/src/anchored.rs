@@ -143,7 +143,12 @@ mod imp {
         .union(OFlags::NOFOLLOW)
         .union(OFlags::CLOEXEC);
     const FOLDER_MODE: Mode = Mode::RWXU;
-    const FILE_MODE: u32 = 0o666;
+    const FILE_MODE: Mode = Mode::RUSR
+        .union(Mode::WUSR)
+        .union(Mode::RGRP)
+        .union(Mode::WGRP)
+        .union(Mode::ROTH)
+        .union(Mode::WOTH);
     pub(super) const STAGE_PREFIX: &str = ".caudra-sync-";
     /// How long after its last write a staged file counts as left behind:
     /// far longer than a replace takes.
@@ -216,12 +221,7 @@ mod imp {
     pub(super) fn replace(dir: &AnchoredDir, parts: &[&str], contents: &[u8]) -> io::Result<()> {
         let (parent, name) = parent(dir, parts, true)?;
         let stage = format!("{STAGE_PREFIX}{}", OwnerId::generate());
-        let mut file = File::from(openat(
-            &parent,
-            stage.as_str(),
-            STAGE,
-            Mode::from_raw_mode(FILE_MODE),
-        )?);
+        let mut file = File::from(openat(&parent, stage.as_str(), STAGE, FILE_MODE)?);
         let written = file
             .lock()
             .and_then(|()| file.write_all(contents))
