@@ -300,6 +300,7 @@ fn a_hub_lends_its_model_endpoints_by_name_and_never_a_secret() {
         providers: lending.providers,
         endpoints: lending.endpoints,
         mcp: lending.mcp,
+        variables: lending.variables,
     }
     .encode()
     .unwrap();
@@ -441,6 +442,7 @@ fn an_endpoint_key_from_a_hub_variable_is_lent_as_the_hub_reads_it() {
         providers: lending.providers,
         endpoints: lending.endpoints,
         mcp: lending.mcp,
+        variables: lending.variables,
     }
     .encode()
     .unwrap();

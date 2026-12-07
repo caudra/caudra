@@ -2639,6 +2639,7 @@ mod headless;
 mod hub_assignments;
 mod hub_credentials;
 mod hub_endpoints;
+mod hub_env;
 mod hub_mcp;
 mod limits;
 #[cfg(unix)]

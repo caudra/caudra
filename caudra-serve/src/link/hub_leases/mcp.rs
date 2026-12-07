@@ -289,6 +289,7 @@ impl HubLeases {
                     .map(|lent| lent.refused.clone())
                     .unwrap_or_default(),
                 mcp: leasing.refused_mcp(&hub),
+                variables: leasing.refused_variables(&hub),
             };
             let control = leasing.links.get(&hub).map(|(_, control)| control.clone());
             (hub, control, message)

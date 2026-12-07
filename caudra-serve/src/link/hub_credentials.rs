@@ -25,9 +25,9 @@ use caudra_config::providers::{ProvidersConfig, ProvidersFileError};
 use caudra_link::LinkError;
 use caudra_link::control::{
     HubCredential, HubCredentialKind as WireKind, HubEndpoint, HubMcpServer, HubProvider,
-    LeaseGrant, LeaseOutcome, LeasedSecret, MAX_CONTROL_MESSAGE, MAX_HUB_ENDPOINTS,
-    MAX_HUB_MCP_SERVERS, MAX_HUB_PROVIDERS, Message, ModelClass, QuotaWindowReading,
-    RefusedEndpoint, RefusedMcpServer, RefusedProvider,
+    HubVariable, LeaseGrant, LeaseOutcome, LeasedSecret, MAX_CONTROL_MESSAGE, MAX_HUB_ENDPOINTS,
+    MAX_HUB_MCP_SERVERS, MAX_HUB_PROVIDERS, MAX_HUB_VARIABLES, Message, ModelClass,
+    QuotaWindowReading, RefusedEndpoint, RefusedMcpServer, RefusedProvider, RefusedVariable,
 };
 use caudra_link::identity::{Encoded, Locator};
 use caudra_providers::copilot_auth::CopilotIdentity;
@@ -50,6 +50,7 @@ use super::hub_leases::LEASE_TERM;
 use super::hub_mcp::{McpExports, McpHeld};
 use super::hub_providers::{self, Exports, HUB_PROVIDERS_PATH};
 use super::lease_work::Lent;
+use super::lent_env::LentEnvError;
 use super::vault_quota::HubReading;
 use super::{LinkHub, blocking};
 use crate::auth::Principal;
@@ -61,8 +62,10 @@ use crate::routes::{AppState, post_to_node};
 pub(crate) const HUB_CREDENTIALS_PATH: &str = "/api/nodes/{id}/hub-credentials";
 pub(crate) const FLEET_CREDENTIALS_PATH: &str = "/api/hub-credentials";
 pub(crate) const FLEET_REFRESH_PATH: &str = "/api/hub-credentials/refresh";
-/// The first version of the file.
-pub(crate) const HUB_CREDENTIALS_VERSION: u32 = 1;
+/// The version of the file: 2 adds each node's lent shell variables, which
+/// a file of version 1 holds none of.
+pub(crate) const HUB_CREDENTIALS_VERSION: u32 = 2;
+const PRE_VARIABLES_HUB_CREDENTIALS_VERSION: u32 = 1;
 const HUB_CREDENTIALS_FILE: &str = "hub-credentials.json";
 const HUB_CREDENTIALS_FILE_NAME: &str = "serve/hub-credentials.json";
 /// What builds before the credentials rename called [`HUB_CREDENTIALS_FILE`].
@@ -155,6 +158,9 @@ struct Given {
     endpoints: Vec<EndpointAssignment>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     mcp: Vec<McpHeld>,
+    /// The ids of the hub's lent shell variables, at most one per name.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    variables: Vec<String>,
 }
 
 impl Given {
@@ -164,11 +170,15 @@ impl Given {
             assigned: Vec::new(),
             endpoints: Vec::new(),
             mcp: Vec::new(),
+            variables: Vec::new(),
         }
     }
 
     fn is_empty(&self) -> bool {
-        self.assigned.is_empty() && self.endpoints.is_empty() && self.mcp.is_empty()
+        self.assigned.is_empty()
+            && self.endpoints.is_empty()
+            && self.mcp.is_empty()
+            && self.variables.is_empty()
     }
 }
 
@@ -197,6 +207,8 @@ pub(crate) struct Held {
     pub credentials: Vec<Assignment>,
     pub endpoints: Vec<EndpointAssignment>,
     pub mcp: Vec<McpHeld>,
+    /// The ids of the hub's shell variables it holds.
+    pub variables: Vec<String>,
 }
 
 impl Held {
@@ -207,6 +219,8 @@ impl Held {
         self.endpoints.dedup();
         self.mcp.sort_by(|held, other| held.name.cmp(&other.name));
         self.mcp.dedup_by(|held, other| held.name == other.name);
+        self.variables.sort();
+        self.variables.dedup();
         self
     }
 }
@@ -225,6 +239,7 @@ fn held_in(stored: &Stored, tenures: &Tenures) -> BTreeMap<String, Held> {
                     credentials: given.assigned.clone(),
                     endpoints: given.endpoints.clone(),
                     mcp: given.mcp.clone(),
+                    variables: given.variables.clone(),
                 })
                 .unwrap_or_default();
             (id.clone(), held.sorted())
@@ -232,18 +247,22 @@ fn held_in(stored: &Stored, tenures: &Tenures) -> BTreeMap<String, Held> {
         .collect()
 }
 
-/// The hub's custom providers, model endpoints, and MCP servers a node
-/// last refused.
+/// The hub's custom providers, model endpoints, MCP servers, and shell
+/// variables a node last refused.
 #[derive(Debug, Clone, Default)]
 pub(super) struct Refusals {
     pub providers: Vec<RefusedProvider>,
     pub endpoints: Vec<RefusedEndpoint>,
     pub mcp: Vec<RefusedMcpServer>,
+    pub variables: Vec<RefusedVariable>,
 }
 
 impl Refusals {
     fn is_empty(&self) -> bool {
-        self.providers.is_empty() && self.endpoints.is_empty() && self.mcp.is_empty()
+        self.providers.is_empty()
+            && self.endpoints.is_empty()
+            && self.mcp.is_empty()
+            && self.variables.is_empty()
     }
 }
 
@@ -304,12 +323,14 @@ struct Awaited {
     until: Option<Instant>,
 }
 
-/// What a lease the hub granted lends: one of its credentials, or what its MCP
-/// server by that name signs in with.
+/// What a lease the hub granted lends: one of its credentials, what its MCP
+/// server by that name signs in with, or the value of its shell variable by
+/// that entry id.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Granted {
     Credential(Assignment),
     McpServer(String),
+    Variable(String),
 }
 
 /// A lease the hub granted a node, held while the tenure it was granted in
@@ -483,6 +504,7 @@ impl HubCredentialsStore {
         refused.providers.truncate(MAX_HUB_PROVIDERS);
         refused.endpoints.truncate(MAX_HUB_ENDPOINTS);
         refused.mcp.truncate(MAX_HUB_MCP_SERVERS);
+        refused.variables.truncate(MAX_HUB_VARIABLES);
         let mut refusals = self.refusals.lock().unwrap_or_else(PoisonError::into_inner);
         if refused.is_empty() {
             refusals.remove(id);
@@ -521,6 +543,12 @@ impl HubCredentialsStore {
             self.mcp_generation.fetch_add(1, Ordering::SeqCst);
         }
         self.changed.send_modify(|_| {});
+    }
+
+    /// Moves every node on after the hub's lent shell variables changed,
+    /// as a change to its MCP servers does.
+    pub(crate) fn lent_env_changed(&self) {
+        self.mcp_servers_changed();
     }
 
     fn moved_on(&self, id: &str) {
@@ -565,6 +593,24 @@ impl HubCredentialsStore {
     pub(crate) fn allows_mcp(&self, id: &str, tenure: &Locator, name: &str) -> bool {
         self.mcp(id, Some(tenure))
             .is_ok_and(|held| held.iter().any(|held| !held.keyless && held.name == name))
+    }
+
+    /// Whether node `id` may be lent the value of the shell variable `entry`
+    /// names in `tenure`.
+    pub(crate) fn allows_variable(&self, id: &str, tenure: &Locator, entry: &str) -> bool {
+        self.given(id, Some(tenure)).is_ok_and(|(_, given)| {
+            given.is_some_and(|given| given.variables.iter().any(|held| held == entry))
+        })
+    }
+
+    /// The shell variables node `id` was given in `tenure`, none without one.
+    pub(super) fn variables(
+        &self,
+        id: &str,
+        tenure: Option<&Locator>,
+    ) -> Result<Vec<String>, StoreError> {
+        let (_, given) = self.given(id, tenure)?;
+        Ok(given.map(|given| given.variables).unwrap_or_default())
     }
 
     /// Whether node `id` may be lent `provider`'s `credential` in `tenure`,
@@ -747,6 +793,7 @@ impl HubCredentialsStore {
         assigned.sort();
         assigned.dedup();
         let mut mcp = Vec::new();
+        let mut variables = Vec::new();
         let writing = self.writing();
         let saved = self.save(&writing, |stored| {
             if stored.revision != expected {
@@ -755,20 +802,21 @@ impl HubCredentialsStore {
             give(stored, id, tenure, |given| {
                 given.assigned = assigned.clone();
                 mcp.clone_from(&given.mcp);
+                variables.clone_from(&given.variables);
             });
             Some(())
         })?;
         if saved.is_some() {
-            self.settle(id, &assigned, &mcp);
+            self.settle(id, &assigned, &mcp, &variables);
         }
         self.announce(saved);
         Ok(saved)
     }
 
-    /// Moves node `id` on after its credentials became `assigned` and its MCP
-    /// servers `mcp`, dropping the readings and leases of those it lost.
-    /// Runs under `writing`.
-    fn settle(&self, id: &str, assigned: &[Assignment], mcp: &[McpHeld]) {
+    /// Moves node `id` on after its credentials became `assigned`, its MCP
+    /// servers `mcp`, and its shell variables `variables`, dropping the
+    /// readings and leases of those it lost. Runs under `writing`.
+    fn settle(&self, id: &str, assigned: &[Assignment], mcp: &[McpHeld], variables: &[String]) {
         self.moved_on(id);
         self.readings
             .lock()
@@ -781,6 +829,7 @@ impl HubCredentialsStore {
                     Granted::McpServer(name) => {
                         mcp.iter().any(|held| !held.keyless && held.name == *name)
                     }
+                    Granted::Variable(entry) => variables.contains(entry),
                 }
         });
     }
@@ -824,6 +873,7 @@ impl HubCredentialsStore {
                         given.assigned = held.credentials.clone();
                         given.endpoints = held.endpoints.clone();
                         given.mcp = held.mcp.clone();
+                        given.variables = held.variables.clone();
                     });
                     moved.insert(id, held);
                 }
@@ -834,7 +884,7 @@ impl HubCredentialsStore {
             return Ok(None);
         }
         for (id, held) in &moved {
-            self.settle(id, &held.credentials, &held.mcp);
+            self.settle(id, &held.credentials, &held.mcp, &held.variables);
         }
         self.announce(saved);
         Ok(Some(saved.unwrap_or(expected)))
@@ -955,11 +1005,15 @@ fn decode(data: Option<&[u8]>) -> Result<Stored, StoreError> {
             ..Stored::default()
         });
     };
-    let stored: Stored = serde_json::from_slice(data).map_err(|_| StoreError::Corrupt)?;
-    if stored.version != HUB_CREDENTIALS_VERSION {
-        return Err(StoreError::Version(stored.version));
+    let mut stored: Stored = serde_json::from_slice(data).map_err(|_| StoreError::Corrupt)?;
+    match stored.version {
+        HUB_CREDENTIALS_VERSION => Ok(stored),
+        PRE_VARIABLES_HUB_CREDENTIALS_VERSION => {
+            stored.version = HUB_CREDENTIALS_VERSION;
+            Ok(stored)
+        }
+        version => Err(StoreError::Version(version)),
     }
-    Ok(stored)
 }
 
 /// Moves the file a build before the credentials rename kept at `retired` to
@@ -994,6 +1048,8 @@ pub(super) struct Lending {
     pub endpoints: Vec<HubEndpoint>,
     /// The hub's remote MCP servers the node may use.
     pub mcp: Vec<HubMcpServer>,
+    /// The hub's shell variables the node may use, without their values.
+    pub variables: Vec<HubVariable>,
 }
 
 /// What node `id` may use now, as its links tell it: nothing while this
@@ -1003,12 +1059,13 @@ pub(super) fn lent_to(links: &LinkHub, id: &str) -> Result<Lending, Failure> {
         return Ok(Lending::default());
     };
     let (_, given) = links.hub_credentials.given(id, Some(&tenure))?;
-    let (assigned, endpoints, mcp) = given.map_or_else(Default::default, |given| {
-        (given.assigned, given.endpoints, given.mcp)
+    let (assigned, endpoints, mcp, variables) = given.map_or_else(Default::default, |given| {
+        (given.assigned, given.endpoints, given.mcp, given.variables)
     });
     let mut lending = Lending {
         tenure: Some(tenure),
         mcp: lendable_mcp(links, id, &mcp),
+        variables: lendable_variables(links, id, &variables),
         ..Lending::default()
     };
     let stored = vault(&links.store)?;
@@ -1072,6 +1129,31 @@ fn lendable_mcp(links: &LinkHub, id: &str, held: &[McpHeld]) -> Vec<HubMcpServer
             Vec::new()
         }
     }
+}
+
+/// What node `id` is told of `held`, the shell variables it was given that
+/// the hub still keeps, none while its lent environment does not load.
+fn lendable_variables(links: &LinkHub, id: &str, held: &[String]) -> Vec<HubVariable> {
+    if held.is_empty() {
+        return Vec::new();
+    }
+    match links.lent_env.read() {
+        Ok(env) => env.wire(&links.auth, held),
+        Err(error) => {
+            tracing::warn!(node = %id, %error, "lent no shell variable: the hub's lent environment did not load");
+            Vec::new()
+        }
+    }
+}
+
+/// What node `id` is told of the shell variables it was given in `tenure`.
+pub(super) fn lent_variables(
+    links: &LinkHub,
+    id: &str,
+    tenure: Option<&Locator>,
+) -> Result<Vec<HubVariable>, Failure> {
+    let held = links.hub_credentials.variables(id, tenure)?;
+    Ok(lendable_variables(links, id, &held))
 }
 
 /// The definitions of the MCP servers node `id` was given in `tenure`
@@ -1138,14 +1220,15 @@ pub(super) fn managed_in(links: &LinkHub, id: &str) -> Result<Option<Locator>, L
     Ok(tenures(links)?.remove(id))
 }
 
-/// Whether node `id`'s list of `assigned`, `endpoints`, and `mcp` fits in
-/// one control message, with each credential told as the kind that takes the
-/// most room, so a change of kind never pushes it over.
+/// Whether node `id`'s list of `assigned`, `endpoints`, `mcp`, and
+/// `variables` fits in one control message, with each credential told as the
+/// kind that takes the most room, so a change of kind never pushes it over.
 pub(super) fn fits(
     assigned: &[Assignment],
     exports: &Exports,
     endpoints: Vec<HubEndpoint>,
     mcp: Vec<HubMcpServer>,
+    variables: Vec<HubVariable>,
 ) -> bool {
     let credentials: Vec<HubCredential> = assigned
         .iter()
@@ -1159,12 +1242,14 @@ pub(super) fn fits(
     providers.len() <= MAX_HUB_PROVIDERS
         && endpoints.len() <= MAX_HUB_ENDPOINTS
         && mcp.len() <= MAX_HUB_MCP_SERVERS
+        && variables.len() <= MAX_HUB_VARIABLES
         && Message::HubLending {
             tenure: Some(MEASURED_TENURE),
             credentials,
             providers,
             endpoints,
             mcp,
+            variables,
         }
         .encode()
         .is_ok()
@@ -1661,6 +1746,12 @@ impl From<StoreError> for Failure {
     }
 }
 
+impl From<LentEnvError> for Failure {
+    fn from(error: LentEnvError) -> Self {
+        Self::Unreadable(error.to_string())
+    }
+}
+
 impl From<ProvidersFileError> for Failure {
     fn from(error: ProvidersFileError) -> Self {
         Self::Unreadable(error.redacted())
@@ -1742,7 +1833,8 @@ async fn replace(
             let (_, endpoints) = links.hub_credentials.endpoints(&id, tenure.as_ref())?;
             let endpoints = EndpointExports::read(&links.store)?.lendable_all(&endpoints);
             let mcp = lent_mcp(&links, &id, tenure.as_ref())?;
-            if !fits(&assigned, &exports, endpoints, mcp) {
+            let variables = lent_variables(&links, &id, tenure.as_ref())?;
+            if !fits(&assigned, &exports, endpoints, mcp, variables) {
                 return Err(Failure::TooMany);
             }
             let count = assigned.len();

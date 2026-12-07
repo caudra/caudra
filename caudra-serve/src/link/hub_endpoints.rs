@@ -30,7 +30,7 @@ use serde::{Deserialize, Serialize};
 
 use super::hub_credentials::{
     Failure, LEASE_FAILED, LEASE_NOT_ASSIGNED, LEASE_NOT_LEASABLE, LEASE_NOT_MANAGING, fits,
-    known_node, lent_mcp, managed_in, tenures, unreadable,
+    known_node, lent_mcp, lent_variables, managed_in, tenures, unreadable,
 };
 use super::hub_providers::{Exports, REFERENCE_KIND};
 use super::{LinkHub, blocking};
@@ -542,11 +542,13 @@ async fn replace(
             }
             let (_, credentials) = links.hub_credentials.assigned(&id, tenure.as_ref())?;
             let mcp = lent_mcp(&links, &id, tenure.as_ref())?;
+            let variables = lent_variables(&links, &id, tenure.as_ref())?;
             if !fits(
                 &credentials,
                 &Exports::read()?,
                 exports.lendable_all(&assigned),
                 mcp,
+                variables,
             ) {
                 return Err(Failure::TooMany);
             }

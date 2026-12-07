@@ -923,9 +923,18 @@ async fn hear(
                 providers,
                 endpoints,
                 mcp,
+                variables,
             }) => {
                 if let Some(leases) = leases {
-                    leases.told(hub, tenure, credentials, providers, endpoints, mcp);
+                    leases.told(
+                        hub,
+                        tenure,
+                        credentials,
+                        providers,
+                        endpoints,
+                        mcp,
+                        variables,
+                    );
                 }
             }
             Ok(Message::Lease { request, outcome }) => {

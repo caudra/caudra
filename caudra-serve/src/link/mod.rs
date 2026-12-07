@@ -14,10 +14,12 @@ mod headless;
 mod hub_assignments;
 mod hub_credentials;
 mod hub_endpoints;
+mod hub_env;
 mod hub_leases;
 mod hub_mcp;
 mod hub_providers;
 mod lease_work;
+mod lent_env;
 mod limits;
 mod linked;
 mod lists;
@@ -124,6 +126,7 @@ use hub_credentials::Pause;
 use hub_credentials::{Assignment, Lending, NodeReading, Refusals};
 use hub_mcp::McpSignIns;
 use lease_work::{InFlight, LeaseWork, LinkWork};
+pub(crate) use lent_env::{LentEnvStore, install_hub_side};
 pub use limits::{LimitDefaults, LimitsChange, change_limits, limit_lines, services_in_force};
 pub(crate) use limits::{NodeLimits, limits_in_force};
 pub(crate) use linked::{HUB_HEADER_PREFIX, PROTOCOL_HEADER};
@@ -451,6 +454,9 @@ pub(crate) struct LinkHub {
     store: StateDir,
     /// Which of the hub's credentials each node may use.
     hub_credentials: Arc<HubCredentialsStore>,
+    /// The shell variables the hub lends, and which its own shell commands
+    /// use.
+    lent_env: Arc<LentEnvStore>,
     /// The lease requests and quota readings the hub works on for its
     /// nodes, and the lends they share.
     lease_work: LeaseWork,
@@ -476,6 +482,10 @@ impl LinkHub {
         let identity = NodeIdentity::load_or_create(&root)?;
         let public = identity.public().clone();
         let hub_credentials = Arc::new(HubCredentialsStore::open(&root.join(SERVE_DIRECTORY))?);
+        let lent_env = Arc::new(LentEnvStore::open(
+            &root.join(SERVE_DIRECTORY),
+            StateDir::from_path(root.clone()),
+        )?);
         let pairing = Arc::new(Pairing {
             registry: NodeRegistry::open(&root.join(SERVE_DIRECTORY))?,
             invitations: AsyncMutex::default(),
@@ -504,6 +514,7 @@ impl LinkHub {
             moves: Mutex::default(),
             store: StateDir::from_path(root),
             hub_credentials,
+            lent_env,
             lease_work: LeaseWork::default(),
             mcp_sign_ins: McpSignIns::default(),
             #[cfg(test)]
@@ -834,6 +845,12 @@ impl LinkHub {
         &self.hub_credentials
     }
 
+    /// The shell variables the hub lends, whose choices its own shell
+    /// commands take.
+    pub(crate) fn lent_env(&self) -> &Arc<LentEnvStore> {
+        &self.lent_env
+    }
+
     async fn tell_hub_credentials(self: &Arc<Self>, id: &str, link: &HubLink) {
         let mut changes = self.hub_credentials.changes();
         let mut rereads = time::interval(VAULT_REREAD_EVERY);
@@ -857,6 +874,7 @@ impl LinkHub {
                 if lending.providers.is_empty()
                     && lending.endpoints.is_empty()
                     && lending.mcp.is_empty()
+                    && lending.variables.is_empty()
                 {
                     self.hub_credentials.note_refused(id, Refusals::default());
                 }
@@ -1611,24 +1629,25 @@ impl LinkHub {
                         (Arc::clone(self), id.to_owned(), link.link.control());
                     tokio::spawn(async move {
                         let _in_flight = in_flight;
-                        let outcome = blocking(move || {
-                            if resource == LeaseResource::McpServer {
-                                return hub_mcp::lend(
-                                    &links,
-                                    &node,
-                                    &credential,
-                                    rejected.as_ref(),
-                                    definition.as_deref(),
-                                );
+                        let outcome = blocking(move || match resource {
+                            LeaseResource::McpServer => hub_mcp::lend(
+                                &links,
+                                &node,
+                                &credential,
+                                rejected.as_ref(),
+                                definition.as_deref(),
+                            ),
+                            LeaseResource::ShellVariable => {
+                                hub_env::lend(&links, &node, &credential, definition.as_deref())
                             }
-                            hub_credentials::lend(
+                            LeaseResource::Credential => hub_credentials::lend(
                                 &links,
                                 &node,
                                 &provider,
                                 &credential,
                                 rejected.as_ref(),
                                 definition.as_deref(),
-                            )
+                            ),
                         })
                         .await
                         .unwrap_or_else(|_| LeaseOutcome::Refused {
@@ -1644,6 +1663,7 @@ impl LinkHub {
                     refused,
                     endpoints,
                     mcp,
+                    variables,
                 }) => {
                     self.hub_credentials.note_refused(
                         id,
@@ -1651,6 +1671,7 @@ impl LinkHub {
                             providers: refused,
                             endpoints,
                             mcp,
+                            variables,
                         },
                     );
                     Ok(())
@@ -2178,13 +2199,15 @@ fn lending_changes(before: &Lending, after: &Lending) -> Vec<Message> {
                 || before.tenure != after.tenure
                 || before.providers != after.providers
                 || before.endpoints != after.endpoints
-                || before.mcp != after.mcp)
+                || before.mcp != after.mcp
+                || before.variables != after.variables)
                 .then(|| Message::HubLending {
                     tenure: after.tenure.clone(),
                     credentials: after.credentials.clone(),
                     providers: after.providers.clone(),
                     endpoints: after.endpoints.clone(),
                     mcp: after.mcp.clone(),
+                    variables: after.variables.clone(),
                 }),
         )
         .collect()

@@ -39,6 +39,7 @@ use super::channels::{HostedSessions, Served};
 use super::command::timestamp;
 use super::controls::{DialTasks, LinkActivity, LinkedControl};
 use super::dial::{self, Dialer, Hub, HubEnd, LinkStore};
+use super::lent_env::install_node_side;
 use super::limits::{LimitDefaults, NodeLimits};
 use super::mail::NodeMail;
 use super::memory::NodeMemory;
@@ -654,6 +655,7 @@ impl LinkedProcess {
                 .map(|host| Arc::new(host) as Arc<dyn Releases>),
         };
         install_hub_leases(Arc::clone(store.hub_leases()) as Arc<dyn HubLeases>);
+        install_node_side(Arc::clone(store.hub_leases()));
         runtime.spawn(reread_lent_mcp(
             store.hub_leases().mcp_changes(),
             Arc::clone(&acp),

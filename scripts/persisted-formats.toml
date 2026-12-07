@@ -37,6 +37,18 @@ name = "serve-hub-credentials"
 path = "caudra-serve/src/link/hub_credentials.rs"
 const = "HUB_CREDENTIALS_VERSION"
 # v1 lists which of the hub's credentials each node may lease, with no secrets.
+# v2 adds the ids of the hub's shell variable entries each node holds. Loading
+# a v1 file gives every node none. An older build refuses a v2 file.
+kind = "record"
+
+[[tracked]]
+name = "serve-lent-env"
+path = "caudra-serve/src/link/lent_env.rs"
+const = "LENT_ENV_VERSION"
+# v1 lists the hub's lendable shell variables and secrets by id, label and
+# name, with each literal or reference as written and no secret value, which
+# owner-only files beside it hold, and the entry the hub's own shells use per
+# name.
 kind = "record"
 
 [[tracked]]
@@ -76,7 +88,9 @@ const = "WIRE_VERSION"
 # opens each channel for (`on_behalf_of`), which a node that predates it
 # refuses as an unknown field, and the hub's `signed_in` list of devices. v8
 # adds the hello's `management` and the `management` message, by which a node
-# tells each hub whether it manages the node.
+# tells each hub whether it manages the node. v9 adds the shell variables a
+# hub lends (`hub_lending`'s `variables`, the `shell_variable` lease and its
+# `value` grant), which a node that predates it refuses as unknown.
 kind = "protocol"
 
 [[tracked]]
@@ -375,6 +389,11 @@ const = "PRE_REMOVAL_NODES_VERSION"
 reason = "The nodes.json version before removed nodes, which loading upgrades, fixed history and never written"
 
 [[exempt]]
+path = "caudra-serve/src/link/hub_credentials.rs"
+const = "PRE_VARIABLES_HUB_CREDENTIALS_VERSION"
+reason = "The hub-credentials.json version before lent shell variables, which loading upgrades, fixed history and never written"
+
+[[exempt]]
 path = "caudra-link/src/trust.rs"
 const = "PRE_ENROLLMENT_HUBS_VERSION"
 reason = "The hubs.json version before the management revision, which loading upgrades, fixed history and never written"
@@ -382,6 +401,11 @@ reason = "The hubs.json version before the management revision, which loading up
 [[exempt]]
 path = "caudra-link/src/conformance.rs"
 const = "PRE_MANAGEMENT_WIRE_VERSION"
+reason = "Old protocol fixture for the version rejection test, compiled only under cfg(test)"
+
+[[exempt]]
+path = "caudra-link/src/conformance.rs"
+const = "PRE_LENT_VARIABLES_WIRE_VERSION"
 reason = "Old protocol fixture for the version rejection test, compiled only under cfg(test)"
 
 [[exempt]]

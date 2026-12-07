@@ -140,7 +140,7 @@ use interfaces::{PairInterface, is_tailscale, pair_interfaces};
 use lifetime::Lifetime;
 #[cfg(test)]
 use link::NodeDeadlines;
-use link::{HostedSessions, LinkHub, VaultQuota, node_deadlines};
+use link::{HostedSessions, LinkHub, VaultQuota, install_hub_side, node_deadlines};
 #[cfg(test)]
 use manage::credentials::PoolSource;
 use manage::credentials::{self, Credentials};
@@ -689,6 +689,7 @@ impl Server {
         let links = LinkHub::open(state_dir.persistent_path(), Arc::clone(&auth), stop.clone())
             .and_then(|hub| {
                 hub.set_addresses(&link_addresses)?;
+                install_hub_side(Arc::clone(hub.lent_env()));
                 Ok(Arc::new(hub))
             })
             .inspect_err(|unavailable| {

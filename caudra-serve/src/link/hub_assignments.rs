@@ -13,8 +13,10 @@ use axum::extract::State;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Extension, Json, Router};
+use caudra_agent::secrets::check_name;
 use caudra_link::control::{
-    MAX_HUB_MCP_SERVERS, RefusedEndpoint, RefusedMcpServer, RefusedProvider,
+    MAX_HUB_MCP_SERVERS, MAX_HUB_VARIABLE_ID_CHARS, RefusedEndpoint, RefusedMcpServer,
+    RefusedProvider, RefusedVariable,
 };
 use caudra_link::{Acting, LinkError};
 use caudra_providers::credentials::hub::vault;
@@ -29,10 +31,12 @@ use super::hub_credentials::{
     unreadable,
 };
 use super::hub_endpoints::{EndpointAssignment, EndpointExports};
+use super::hub_env::{CONFLICT_KIND, INVALID_NAME_KIND, UNKNOWN_VARIABLE_KIND};
 use super::hub_mcp::{McpAssignment, McpExports, McpHeld, UNKNOWN_MCP_KIND};
 use super::hub_providers::Exports;
+use super::lent_env::LentEnv;
 use super::{LinkHub, blocking};
-use crate::auth::Principal;
+use crate::auth::{Auth, Principal};
 use crate::precondition::{if_match_counter, refused, with_etag};
 use crate::routes::AppState;
 
@@ -65,6 +69,23 @@ pub(crate) enum Resource {
     Credential(Assignment),
     Endpoint(EndpointAssignment),
     Mcp(McpAssignment),
+    Variable(VariableAssignment),
+}
+
+/// One of the hub's lent shell variables, by entry id.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct VariableAssignment {
+    pub id: String,
+}
+
+/// The entry a node holds under the name of one it was not given, which
+/// it holds at most one of.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(test, derive(Deserialize))]
+pub(crate) struct HeldVariable {
+    pub id: String,
+    pub label: String,
 }
 
 impl Resource {
@@ -86,6 +107,7 @@ impl Resource {
                 .iter()
                 .find(|given| given.name == server.name)
                 .map(|given| given.keyless),
+            Self::Variable(variable) => held.variables.contains(&variable.id).then_some(false),
         }
     }
 
@@ -96,6 +118,7 @@ impl Resource {
             (Self::Credential(credential), Self::Credential(other)) => credential == other,
             (Self::Endpoint(endpoint), Self::Endpoint(other)) => same_endpoint(endpoint, other),
             (Self::Mcp(server), Self::Mcp(other)) => server.name == other.name,
+            (Self::Variable(variable), Self::Variable(other)) => variable == other,
             _ => false,
         }
     }
@@ -105,6 +128,7 @@ impl Resource {
             Self::Credential(credential) => credential.provider.len() > MAX_NAME_BYTES,
             Self::Endpoint(endpoint) => endpoint.name.len() > MAX_NAME_BYTES,
             Self::Mcp(server) => server.name.len() > MAX_NAME_BYTES,
+            Self::Variable(variable) => variable.id.len() > MAX_HUB_VARIABLE_ID_CHARS,
         }
     }
 
@@ -118,6 +142,7 @@ impl Resource {
                 keyless: server.keyless,
                 by: by.cloned(),
             }),
+            Self::Variable(variable) => held.variables.push(variable.id.clone()),
         }
     }
 
@@ -131,6 +156,7 @@ impl Resource {
                 .endpoints
                 .retain(|given| !same_endpoint(given, endpoint)),
             Self::Mcp(server) => held.mcp.retain(|given| given.name != server.name),
+            Self::Variable(variable) => held.variables.retain(|given| *given != variable.id),
         }
         Some(keyless)
     }
@@ -152,6 +178,11 @@ impl Resource {
                 .mcp
                 .iter()
                 .find(|refusal| refusal.name == server.name)
+                .map(|refusal| refusal.code.as_str()),
+            Self::Variable(variable) => refusals
+                .variables
+                .iter()
+                .find(|refusal| refusal.id == variable.id)
                 .map(|refusal| refusal.code.as_str()),
         }
     }
@@ -235,6 +266,9 @@ pub(crate) enum Outcome {
     Removed,
     NotAssigned,
     Refused,
+    /// The node holds another entry of the variable's name, which the same
+    /// change does not take off it.
+    Conflict,
 }
 
 /// What a change did for one node.
@@ -257,17 +291,32 @@ pub(crate) struct NodeOutcome {
     /// node's own code for a resource it refused.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// The entry a [`Outcome::Conflict`] found the node holding.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub held: Option<HeldVariable>,
 }
 
 #[derive(Debug, Clone)]
 struct Refusal {
     code: &'static str,
     reason: Option<String>,
+    held: Option<HeldVariable>,
 }
 
 impl Refusal {
     fn of(code: &'static str) -> Self {
-        Self { code, reason: None }
+        Self {
+            code,
+            reason: None,
+            held: None,
+        }
+    }
+
+    fn because(code: &'static str, reason: &str) -> Self {
+        Self {
+            reason: Some(reason.to_owned()),
+            ..Self::of(code)
+        }
     }
 }
 
@@ -292,6 +341,10 @@ pub(crate) struct NodeHolding {
     pub refused_endpoints: Vec<RefusedEndpoint>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub refused_mcp: Vec<RefusedMcpServer>,
+    /// The ids of the hub's shell variables it holds.
+    pub variables: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub refused_variables: Vec<RefusedVariable>,
 }
 
 #[derive(Debug, Serialize)]
@@ -313,6 +366,11 @@ struct Known<'a> {
     exports: &'a Exports,
     endpoints: &'a EndpointExports,
     mcp: &'a McpExports,
+    /// The hub's lent shell variables, read for a change that adds.
+    env: Option<&'a LentEnv>,
+    auth: &'a Auth,
+    /// Each variable a change takes off a node, by node and entry id.
+    removing: BTreeSet<(String, String)>,
     /// Who asked for the change.
     by: Option<Acting>,
 }
@@ -358,39 +416,85 @@ async fn change(
     };
     answer(
         blocking(move || {
-            let _turn = links.granting();
-            let tenures = tenures(&links)?;
-            let (exports, endpoints, mcp) = if request.adds() {
-                (
-                    Exports::read()?,
-                    EndpointExports::read(&links.store)?,
-                    McpExports::read(&links)?,
-                )
-            } else {
-                Default::default()
-            };
-            let known = known(
-                &links,
-                &request,
-                &exports,
-                &endpoints,
-                &mcp,
-                principal.acting(),
-            )?;
-            #[cfg(test)]
-            links.hub_credentials.paused(Pause::Checked);
-            let mut results = Vec::new();
-            links
-                .hub_credentials
-                .change_held(expected, &tenures, |held| {
-                    results = apply(&request.changes, held, &known);
-                })?
-                .ok_or(Failure::Stale)?;
-            audit(&principal, &results);
+            let results = applied(&links, &principal, Some(expected), &request)?;
             listing(&links, results)
         })
         .await,
     )
+}
+
+/// Applies `request` in one save at `expected`, or at the revision it reads
+/// when `None`, and audits and answers what it did for each node.
+fn applied(
+    links: &LinkHub,
+    principal: &Principal,
+    expected: Option<u64>,
+    request: &ChangeRequest,
+) -> Result<Vec<NodeOutcome>, Failure> {
+    let _turn = links.granting();
+    let tenures = tenures(links)?;
+    let (exports, endpoints, mcp, env) = if request.adds() {
+        (
+            Exports::read()?,
+            EndpointExports::read(&links.store)?,
+            McpExports::read(links)?,
+            Some(links.lent_env.read()?),
+        )
+    } else {
+        Default::default()
+    };
+    let known = known(
+        links,
+        request,
+        &exports,
+        &endpoints,
+        &mcp,
+        env.as_ref(),
+        principal.acting(),
+    )?;
+    #[cfg(test)]
+    links.hub_credentials.paused(Pause::Checked);
+    let mut results = Vec::new();
+    loop {
+        let at = match expected {
+            Some(expected) => expected,
+            None => links.hub_credentials.held(&tenures)?.0,
+        };
+        let saved = links.hub_credentials.change_held(at, &tenures, |held| {
+            results = apply(&request.changes, held, &known);
+        })?;
+        match saved {
+            Some(_) => break,
+            None if expected.is_none() => continue,
+            None => return Err(Failure::Stale),
+        }
+    }
+    audit(principal, &results);
+    Ok(results)
+}
+
+/// Gives the hub's shell variable `id` to the nodes `add` names and takes
+/// it off those `remove` names, at whatever revision the hub's assignments
+/// are at, as `principal` asked.
+pub(super) fn change_variable(
+    links: &LinkHub,
+    principal: &Principal,
+    id: &str,
+    add: &[String],
+    remove: &[String],
+) -> Result<Vec<NodeOutcome>, Failure> {
+    if add.is_empty() && remove.is_empty() {
+        return Ok(Vec::new());
+    }
+    let target = |node: &String| Target::Node(node.clone());
+    let request = ChangeRequest {
+        changes: vec![Change {
+            resource: Resource::Variable(VariableAssignment { id: id.to_owned() }),
+            add: add.iter().map(target).collect(),
+            remove: remove.iter().map(target).collect(),
+        }],
+    };
+    applied(links, principal, None, &request)
 }
 
 fn answer(answered: Result<Result<AssignmentsReply, Failure>, LinkError>) -> Response {
@@ -415,6 +519,7 @@ fn listing(links: &LinkHub, results: Vec<NodeOutcome>) -> Result<AssignmentsRepl
                 credentials,
                 endpoints,
                 mcp,
+                variables,
             } = held.remove(&node.id).unwrap_or_default();
             let refusals = links.hub_credentials.refused(&node.id);
             NodeHolding {
@@ -426,6 +531,8 @@ fn listing(links: &LinkHub, results: Vec<NodeOutcome>) -> Result<AssignmentsRepl
                 refused: refusals.providers,
                 refused_endpoints: refusals.endpoints,
                 refused_mcp: refusals.mcp,
+                variables,
+                refused_variables: refusals.variables,
                 node: node.id,
             }
         })
@@ -441,11 +548,12 @@ fn listing(links: &LinkHub, results: Vec<NodeOutcome>) -> Result<AssignmentsRepl
 /// keeps any resource added, and what each node named refused. The hub
 /// reads what it offers only for a request that adds.
 fn known<'a>(
-    links: &LinkHub,
+    links: &'a LinkHub,
     request: &ChangeRequest,
     exports: &'a Exports,
     endpoints: &'a EndpointExports,
     mcp: &'a McpExports,
+    env: Option<&'a LentEnv>,
     by: Option<Acting>,
 ) -> Result<Known<'a>, Failure> {
     let changes = &request.changes;
@@ -465,18 +573,13 @@ fn known<'a>(
                         .find(|credential| Assignment::of(credential) == *wanted)
                     {
                         None => Some(Refusal::of(UNKNOWN_CREDENTIAL_KIND)),
-                        Some(credential) => unlendable(credential, exports).map(|reason| Refusal {
-                            code: NOT_LEASABLE_KIND,
-                            reason: Some(reason.to_owned()),
-                        }),
+                        Some(credential) => unlendable(credential, exports)
+                            .map(|reason| Refusal::because(NOT_LEASABLE_KIND, reason)),
                     }
                 }
                 Resource::Endpoint(wanted) => match endpoints.offered(wanted.class, &wanted.name) {
                     None => Some(Refusal::of(UNKNOWN_ENDPOINT_KIND)),
-                    Some(Err(reason)) => Some(Refusal {
-                        code: NOT_LEASABLE_KIND,
-                        reason: Some(reason.to_owned()),
-                    }),
+                    Some(Err(reason)) => Some(Refusal::because(NOT_LEASABLE_KIND, reason)),
                     Some(Ok(keyed)) if keyed == wanted.keyless => {
                         Some(Refusal::of(UNKNOWN_ENDPOINT_KIND))
                     }
@@ -484,14 +587,18 @@ fn known<'a>(
                 },
                 Resource::Mcp(wanted) => match mcp.offered(&wanted.name) {
                     None => Some(Refusal::of(UNKNOWN_MCP_KIND)),
-                    Some(Err(reason)) => Some(Refusal {
-                        code: NOT_LEASABLE_KIND,
-                        reason: Some(reason.to_owned()),
-                    }),
+                    Some(Err(reason)) => Some(Refusal::because(NOT_LEASABLE_KIND, reason)),
                     Some(Ok(keyless)) if keyless != wanted.keyless => {
                         Some(Refusal::of(UNKNOWN_MCP_KIND))
                     }
                     Some(Ok(_)) => None,
+                },
+                Resource::Variable(wanted) => match env.and_then(|env| env.entry(&wanted.id)) {
+                    None => Some(Refusal::of(UNKNOWN_VARIABLE_KIND)),
+                    Some(entry) if check_name(&entry.name).is_err() => {
+                        Some(Refusal::of(INVALID_NAME_KIND))
+                    }
+                    Some(_) => None,
                 },
             };
             refusal.map(|refusal| (change.resource.clone(), refusal))
@@ -519,6 +626,21 @@ fn known<'a>(
         exports,
         endpoints,
         mcp,
+        env,
+        auth: &links.auth,
+        removing: changes
+            .iter()
+            .filter_map(|change| match &change.resource {
+                Resource::Variable(variable) => Some((change, &variable.id)),
+                _ => None,
+            })
+            .flat_map(|(change, id)| {
+                change
+                    .remove
+                    .iter()
+                    .map(|Target::Node(node)| (node.clone(), id.clone()))
+            })
+            .collect(),
         by,
     })
 }
@@ -537,16 +659,22 @@ fn apply(changes: &[Change], held: &mut BTreeMap<String, Held>, known: &Known) -
             };
             let (outcome, keyless, refusal) = match done {
                 Ok((outcome, keyless)) => (outcome, keyless, None),
+                Err(refusal) if refusal.held.is_some() => (Outcome::Conflict, None, Some(refusal)),
                 Err(refusal) => (Outcome::Refused, None, Some(refusal)),
             };
             let Target::Node(node) = target;
+            let (code, reason, held) = match refusal {
+                Some(Refusal { code, reason, held }) => (Some(code.to_owned()), reason, held),
+                None => (None, None, None),
+            };
             results.push(NodeOutcome {
                 resource: change.resource.clone(),
                 node: node.clone(),
                 outcome,
                 keyless,
-                code: refusal.as_ref().map(|refusal| refusal.code.to_owned()),
-                reason: refusal.and_then(|refusal| refusal.reason),
+                code,
+                reason,
+                held,
             });
         }
     }
@@ -578,24 +706,56 @@ fn add(
         .get(node)
         .and_then(|refusals| resource.refused_in(refusals))
     {
+        return Err(Refusal::because(NODE_REFUSED_KIND, code));
+    }
+    if let Resource::Variable(variable) = resource
+        && let Some(held) = conflicting(&variable.id, node, holding, known)
+    {
         return Err(Refusal {
-            code: NODE_REFUSED_KIND,
-            reason: Some(code.to_owned()),
+            held: Some(held),
+            ..Refusal::of(CONFLICT_KIND)
         });
     }
     resource.give(holding, known.by.as_ref());
+    let variables = known
+        .env
+        .map(|env| env.wire(known.auth, &holding.variables))
+        .unwrap_or_default();
     if holding.mcp.len() > MAX_HUB_MCP_SERVERS
         || !fits(
             &holding.credentials,
             known.exports,
             known.endpoints.lendable_all(&holding.endpoints),
             known.mcp.lendable_all(&holding.mcp),
+            variables,
         )
     {
         resource.take(holding);
         return Err(Refusal::of(TOO_MANY_KIND));
     }
     Ok((Outcome::Assigned, resource.held_by(holding)))
+}
+
+/// The entry of `id`'s name that `holding` holds already, unless the same
+/// change takes it off `node`.
+fn conflicting(id: &str, node: &str, holding: &Held, known: &Known) -> Option<HeldVariable> {
+    let env = known.env?;
+    let name = &env.entry(id)?.name;
+    holding
+        .variables
+        .iter()
+        .filter(|other| {
+            *other != id
+                && !known
+                    .removing
+                    .contains(&(node.to_owned(), (*other).clone()))
+        })
+        .filter_map(|other| env.entry(other))
+        .find(|other| other.name == *name)
+        .map(|other| HeldVariable {
+            id: other.id.clone(),
+            label: other.label.clone(),
+        })
 }
 
 fn remove(
@@ -624,7 +784,10 @@ fn audit(principal: &Principal, results: &[NodeOutcome]) {
         let change = match result.outcome {
             Outcome::Assigned => "assigned",
             Outcome::Removed => "removed",
-            Outcome::AlreadyAssigned | Outcome::NotAssigned | Outcome::Refused => continue,
+            Outcome::AlreadyAssigned
+            | Outcome::NotAssigned
+            | Outcome::Refused
+            | Outcome::Conflict => continue,
         };
         match &result.resource {
             Resource::Credential(credential) => tracing::info!(
@@ -652,6 +815,13 @@ fn audit(principal: &Principal, results: &[NodeOutcome]) {
                 keyless = result.keyless,
                 change,
                 "changed which hub MCP servers a node may use"
+            ),
+            Resource::Variable(variable) => tracing::info!(
+                ?acting,
+                node = %result.node,
+                variable = %variable.id,
+                change,
+                "changed which hub shell variables a node may use"
             ),
         }
     }

@@ -870,7 +870,15 @@ fn a_nodes_list_is_bounded_by_one_control_message() {
     };
     let exports = Exports::read().unwrap();
     let most = (1..)
-        .find(|count| !fits(&assignments(*count), &exports, Vec::new(), Vec::new()))
+        .find(|count| {
+            !fits(
+                &assignments(*count),
+                &exports,
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            )
+        })
         .unwrap()
         - 1;
     for index in 0..=most {
@@ -922,6 +930,7 @@ fn a_nodes_list_is_bounded_by_one_control_message() {
         providers: Vec::new(),
         endpoints: Vec::new(),
         mcp: Vec::new(),
+        variables: Vec::new(),
     };
     assert!(encoded.encode().is_ok());
 }
@@ -1672,6 +1681,7 @@ fn a_custom_provider_whose_definition_holds_a_secret_never_leaves_the_hub() {
         providers: lending.providers,
         endpoints: lending.endpoints,
         mcp: lending.mcp,
+        variables: lending.variables,
     }
     .encode()
     .unwrap();

@@ -137,6 +137,16 @@ const MEASURED_LOCATOR: Locator = Encoded([0; 16]);
 /// [`REFUSED_VERSION`], [`REFUSED_BASE_URL`], [`REFUSED_DEFINITION`],
 /// [`REFUSED_NAME_TAKEN`] and [`REFUSED_TOO_MANY`].
 pub const REFUSED_MCP_NAME: &str = "invalid_server_name";
+/// The most shell variables one [`Message::HubLending`] lends.
+pub const MAX_HUB_VARIABLES: usize = 64;
+pub const MAX_HUB_VARIABLE_ID_CHARS: usize = 256;
+pub const MAX_HUB_VARIABLE_NAME_CHARS: usize = 128;
+/// The length of [`HubVariable::digest`]: a SHA-256 MAC in unpadded URL-safe base64.
+pub const HUB_VARIABLE_DIGEST_CHARS: usize = 43;
+/// The codes a node refuses a [`HubVariable`] with, beside [`REFUSED_DEFINITION`] and
+/// [`REFUSED_TOO_MANY`]: a name no shell command may receive, and a name the hub lends twice.
+pub const REFUSED_VARIABLE_NAME: &str = "reserved_variable_name";
+pub const REFUSED_DUPLICATE_NAME: &str = "duplicate_variable_name";
 /// The comma between two entries of a JSON list.
 const SEPARATOR_BYTES: usize = 1;
 
@@ -719,14 +729,17 @@ pub struct RefusedEndpoint {
 }
 
 /// What a lease is for: one of the hub's credentials or the key of one of its
-/// model endpoints, which `provider` and `credential` name, or what one of its
-/// MCP servers signs in with, which `credential` names.
+/// model endpoints, which `provider` and `credential` name, what one of its
+/// MCP servers signs in with, which `credential` names, or the value of one of
+/// the shell variables it lends, whose entry id `credential` names and whose
+/// [`HubVariable::digest`] `definition` names.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LeaseResource {
     #[default]
     Credential,
     McpServer,
+    ShellVariable,
 }
 
 impl LeaseResource {
@@ -905,6 +918,55 @@ pub struct RefusedMcpServer {
     pub code: String,
 }
 
+/// How a lent shell variable shows in a node's shell output: a literal the
+/// hub may reveal stays readable, and a secret, or a value a reference read on
+/// the hub, is hidden.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HubVariableKind {
+    Variable,
+    Secret,
+}
+
+/// One of the hub's lendable shell variables a node may use, which it keeps in
+/// memory only and leases the value of by `id`. Several entries may share a
+/// `name`, and a node holds at most one of them. `digest` is the hub's MAC of
+/// the name, kind and value as it stands, which moves with each change and
+/// reveals nothing of the value: a lease goes only for the digest the node
+/// holds.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HubVariable {
+    pub id: String,
+    pub name: String,
+    pub label: String,
+    pub kind: HubVariableKind,
+    pub digest: String,
+}
+
+impl HubVariable {
+    /// Whether a node reads it on its face: its id, name and digest within
+    /// bounds and its label one a node takes. The node checks the name
+    /// against the variables a shell command may receive itself.
+    pub fn takes(&self) -> bool {
+        (1..=MAX_HUB_VARIABLE_ID_CHARS).contains(&self.id.len())
+            && (1..=MAX_HUB_VARIABLE_NAME_CHARS).contains(&self.name.len())
+            && self.label.parse::<NodeLabel>().is_ok()
+            && self.digest.len() == HUB_VARIABLE_DIGEST_CHARS
+            && self
+                .digest
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    }
+}
+
+/// A hub shell variable a node refused, by entry id, and the code that says
+/// why.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RefusedVariable {
+    pub id: String,
+    pub code: String,
+}
+
 /// Whether a lent MCP server may sign in with header `name`: an HTTP token
 /// within bounds that neither frames the request nor is the transport's.
 pub fn lendable_header(name: &str) -> bool {
@@ -960,6 +1022,8 @@ pub enum LeaseGrant {
     Headers {
         headers: BTreeMap<String, LeasedSecret>,
     },
+    /// The value of a lent shell variable.
+    Value { value: LeasedSecret },
 }
 
 impl LeaseGrant {
@@ -1136,7 +1200,8 @@ pub enum Message {
     /// it, and a node in another tenure takes the list as empty. `providers`
     /// defines the custom providers the credentials belong to, `endpoints` the
     /// hub's decision and embedding endpoints the node may use, and `mcp`
-    /// the hub's MCP servers, which hold only as long as the list does.
+    /// the hub's MCP servers, and `variables` the shell variables it lends,
+    /// which hold only as long as the list does.
     HubLending {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tenure: Option<Locator>,
@@ -1147,16 +1212,20 @@ pub enum Message {
         endpoints: Vec<HubEndpoint>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         mcp: Vec<HubMcpServer>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        variables: Vec<HubVariable>,
     },
-    /// The hub-defined providers, endpoints, and MCP servers of the last
-    /// [`Message::HubLending`] that the node refused, none once it took
-    /// them all.
+    /// The hub-defined providers, endpoints, MCP servers, and shell
+    /// variables of the last [`Message::HubLending`] that the node refused,
+    /// none once it took them all.
     HubProvidersRefused {
         refused: Vec<RefusedProvider>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         endpoints: Vec<RefusedEndpoint>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         mcp: Vec<RefusedMcpServer>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        variables: Vec<RefusedVariable>,
     },
     /// Asks the hub to lend what `resource` names: one of its credentials, or
     /// the key of one of its model endpoints when `provider` names a

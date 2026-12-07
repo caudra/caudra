@@ -40,17 +40,18 @@ use crate::{
     control::{
         Counter, HUB_ENDPOINT_VERSION, HUB_MCP_URL_MARK_CHARS, HUB_MCP_VERSION,
         HUB_PROVIDER_VERSION, Heartbeat, Hello, Holder, HubCredential, HubCredentialKind,
-        HubEndpoint, HubMcpAuth, HubMcpServer, HubProvider, Inventory, InventorySession,
-        LIVENESS_TIMEOUT, LOCAL_CONTROL_SERVICE, LeaseGrant, LeaseOutcome, LeaseResource,
-        LeasedSecret, MAX_CONTROL_MESSAGE, MAX_HUB_MCP_HEADERS, MAX_HUB_MCP_SIGN_IN_CHARS,
-        MAX_HUB_MCP_TIMEOUT_MS, MAX_HUB_MODEL_ID_CHARS, MAX_HUB_PROVIDER_MODELS,
-        MAX_HUB_PROVIDER_SLUG_CHARS, MAX_HUB_PROVIDER_URL_CHARS, MAX_INVENTORY_ENTRIES,
-        MAX_LABEL_CHARS, Message, MessageQueue, ModelClass, MoveOutcome, MoveWhen, NodeLabel,
-        PING_INTERVAL, Policy, ProcessKind, QuotaWindowReading, REFUSED_BASE_URL,
-        REFUSED_DEFINITION, REFUSED_ENDPOINT_NAME, REFUSED_MCP_NAME, REFUSED_MODELS,
-        REFUSED_NAME_TAKEN, REFUSED_PROTOCOL, REFUSED_SLUG, REFUSED_TAKEN, REFUSED_VERSION,
-        RefusedEndpoint, RefusedMcpServer, RefusedProvider, StatusActivity, StatusShell,
-        StatusSubagent, header_value_takes, read_json, write_json,
+        HubEndpoint, HubMcpAuth, HubMcpServer, HubProvider, HubVariable, HubVariableKind,
+        Inventory, InventorySession, LIVENESS_TIMEOUT, LOCAL_CONTROL_SERVICE, LeaseGrant,
+        LeaseOutcome, LeaseResource, LeasedSecret, MAX_CONTROL_MESSAGE, MAX_HUB_MCP_HEADERS,
+        MAX_HUB_MCP_SIGN_IN_CHARS, MAX_HUB_MCP_TIMEOUT_MS, MAX_HUB_MODEL_ID_CHARS,
+        MAX_HUB_PROVIDER_MODELS, MAX_HUB_PROVIDER_SLUG_CHARS, MAX_HUB_PROVIDER_URL_CHARS,
+        MAX_INVENTORY_ENTRIES, MAX_LABEL_CHARS, Message, MessageQueue, ModelClass, MoveOutcome,
+        MoveWhen, NodeLabel, PING_INTERVAL, Policy, ProcessKind, QuotaWindowReading,
+        REFUSED_BASE_URL, REFUSED_DEFINITION, REFUSED_DUPLICATE_NAME, REFUSED_ENDPOINT_NAME,
+        REFUSED_MCP_NAME, REFUSED_MODELS, REFUSED_NAME_TAKEN, REFUSED_PROTOCOL, REFUSED_SLUG,
+        REFUSED_TAKEN, REFUSED_VERSION, RefusedEndpoint, RefusedMcpServer, RefusedProvider,
+        RefusedVariable, StatusActivity, StatusShell, StatusSubagent, header_value_takes,
+        read_json, write_json,
     },
     handshake::{CLOSE_DEADLINE, HANDSHAKE_DEADLINE},
     identity::{Encoded, Locator, random_id},
@@ -88,6 +89,7 @@ const NORMAL_GO_AWAY: &[u8] = &[0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
 const PRE_MAIL_WIRE_VERSION: u16 = 4;
 const PRE_LOCAL_CONTROL_WIRE_VERSION: u16 = 5;
 const PRE_MANAGEMENT_WIRE_VERSION: u16 = 7;
+const PRE_LENT_VARIABLES_WIRE_VERSION: u16 = 8;
 const MANAGEMENT_FIELD: &str = "management";
 const UNKNOWN_CHANNEL_KIND: &str = "unknown-kind";
 const REFUSED_RESPONSE: &str = "refused";
@@ -128,6 +130,9 @@ const LENT_MCP_TIMEOUT_MS: u64 = 30_000;
 const UNKNOWN_MCP_FIELD: &str = "scopes";
 const LEASED_HEADER: &str = "X-Api-Key";
 const LENT_SIGN_IN: &str = "sgn_01jcz6vq8hf3t9xw2y5kbn4m7a";
+const LENT_VARIABLE_ID: &str = "env_01jcz6vq8hf3t9xw2y5kbn4m7a";
+const LENT_VARIABLE_NAME: &str = "DEPLOY_TOKEN";
+const LENT_VARIABLE_LABEL: &str = "staging";
 const LENT_PROTOCOL: &str = "openai";
 /// Well inside the close deadline, which the manual clock never reaches.
 const BEFORE_THE_CLOSE_DEADLINE: Duration = HANDSHAKE_DEADLINE.checked_div(2).unwrap();
@@ -1379,6 +1384,7 @@ fn hub_lending_messages() -> Vec<(Message, &'static str)> {
                 providers: Vec::new(),
                 endpoints: Vec::new(),
                 mcp: Vec::new(),
+                variables: Vec::new(),
             },
             "hub_lending",
         ),
@@ -1393,6 +1399,7 @@ fn hub_lending_messages() -> Vec<(Message, &'static str)> {
                 providers: vec![defined_provider()],
                 endpoints: vec![lent_endpoint()],
                 mcp: vec![lent_mcp()],
+                variables: vec![lent_variable()],
             },
             "hub_lending",
         ),
@@ -1410,6 +1417,10 @@ fn hub_lending_messages() -> Vec<(Message, &'static str)> {
                 mcp: vec![RefusedMcpServer {
                     name: LENT_MCP.into(),
                     code: REFUSED_NAME_TAKEN.into(),
+                }],
+                variables: vec![RefusedVariable {
+                    id: LENT_VARIABLE_ID.into(),
+                    code: REFUSED_DUPLICATE_NAME.into(),
                 }],
             },
             "hub_providers_refused",
@@ -1476,10 +1487,33 @@ fn hub_lending_messages() -> Vec<(Message, &'static str)> {
         ),
         (
             Message::Lease {
-                request,
+                request: request.clone(),
                 outcome: LeaseOutcome::Granted {
                     grant: LeaseGrant::Headers {
                         headers: [(LEASED_HEADER.to_owned(), LeasedSecret::new(LEASED_KEY))].into(),
+                    },
+                    tenure: tenure.clone(),
+                },
+            },
+            "lease",
+        ),
+        (
+            Message::LeaseRequest {
+                request: request.clone(),
+                resource: LeaseResource::ShellVariable,
+                provider: String::new(),
+                credential: LENT_VARIABLE_ID.into(),
+                rejected: None,
+                definition: Some(lent_variable().digest),
+            },
+            "lease_request",
+        ),
+        (
+            Message::Lease {
+                request,
+                outcome: LeaseOutcome::Granted {
+                    grant: LeaseGrant::Value {
+                        value: LeasedSecret::new(LEASED_KEY),
                     },
                     tenure,
                 },
@@ -1632,6 +1666,16 @@ fn lent_mcp() -> HubMcpServer {
         url_hidden: false,
         url_mark: None,
         unknown: BTreeMap::new(),
+    }
+}
+
+fn lent_variable() -> HubVariable {
+    HubVariable {
+        id: LENT_VARIABLE_ID.into(),
+        name: LENT_VARIABLE_NAME.into(),
+        label: LENT_VARIABLE_LABEL.into(),
+        kind: HubVariableKind::Secret,
+        digest: LENT_URL_MARK.into(),
     }
 }
 
@@ -2232,7 +2276,7 @@ async fn heartbeat_closes_the_real_driver_without_sleeping(transport: TransportC
 #[tokio::test]
 async fn mismatched_hello_never_admits_data(transport: TransportCase) {
     timeout(DEADLINE, async {
-        let mismatches: [fn(&mut Hello); 6] = [
+        let mismatches: [fn(&mut Hello); 7] = [
             |hello| {
                 hello.required_features.insert(MISSING_FEATURE.into());
             },
@@ -2241,6 +2285,7 @@ async fn mismatched_hello_never_admits_data(transport: TransportCase) {
             |hello| hello.link_versions = BTreeSet::from([PRE_MAIL_WIRE_VERSION]),
             |hello| hello.link_versions = BTreeSet::from([PRE_LOCAL_CONTROL_WIRE_VERSION]),
             |hello| hello.link_versions = BTreeSet::from([PRE_MANAGEMENT_WIRE_VERSION]),
+            |hello| hello.link_versions = BTreeSet::from([PRE_LENT_VARIABLES_WIRE_VERSION]),
         ];
         for mismatch in mismatches {
             let fixture = Fixture::new();

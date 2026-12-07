@@ -22,9 +22,10 @@ use caudra_config::providers::{PROVIDERS_FILE, Protocol, ProvidersFile};
 use caudra_link::LinkError;
 use caudra_link::control::{
     Control, HubCredential, HubCredentialKind as WireKind, HubEndpoint, HubMcpServer, HubProvider,
-    LeaseGrant, LeaseOutcome, LeaseResource, LeasedSecret, MAX_HUB_ENDPOINTS, MAX_HUB_PROVIDERS,
-    Message, ModelClass, QuotaWindowReading, REFUSED_DEFINITION, REFUSED_NAME_TAKEN,
-    REFUSED_PROTOCOL, REFUSED_TAKEN, REFUSED_TOO_MANY, RefusedEndpoint, RefusedProvider,
+    HubVariable, LeaseGrant, LeaseOutcome, LeaseResource, LeasedSecret, MAX_HUB_ENDPOINTS,
+    MAX_HUB_PROVIDERS, Message, ModelClass, QuotaWindowReading, REFUSED_DEFINITION,
+    REFUSED_NAME_TAKEN, REFUSED_PROTOCOL, REFUSED_TAKEN, REFUSED_TOO_MANY, RefusedEndpoint,
+    RefusedProvider,
 };
 use caudra_link::identity::{Locator, random_id};
 use caudra_providers::AgentError;
@@ -43,10 +44,12 @@ use serde_json::Value;
 use tokio::sync::watch;
 
 use self::mcp::{McpFrom, McpScreen};
+use self::variables::VariablesFrom;
 use super::hub_credentials::{LEASE_BUSY, LEASE_NOT_LEASABLE, adopt_retired};
 use crate::manage::Managers;
 
 mod mcp;
+mod variables;
 
 /// The first version of the file.
 pub(crate) const HUB_LEASES_VERSION: u32 = 1;
@@ -155,6 +158,7 @@ struct Leasing {
     defined: Option<(String, HashSet<String>)>,
     lent: Option<LentFrom>,
     mcp: Option<McpFrom>,
+    variables: Option<VariablesFrom>,
     /// The providers the hub that told last defined and the node refused.
     refused_providers: Vec<RefusedProvider>,
 }
@@ -305,6 +309,9 @@ impl Leasing {
             .is_some_and(|told| told.tenure == *tenure)
             || self.lent_by(hub).is_some_and(|lent| lent.tenure == *tenure)
             || self.mcp_by(hub).is_some_and(|mcp| mcp.tenure == *tenure)
+            || self
+                .variables_by(hub)
+                .is_some_and(|variables| variables.tenure == *tenure)
     }
 }
 
@@ -342,7 +349,9 @@ impl LinkedHub<'_> {
     pub(super) fn renew(&self) {
         self.leases.rescreen();
         self.leases.rescreen_mcp();
-        self.leases.renew(&self.hub, now_millis());
+        let now_ms = now_millis();
+        self.leases.renew(&self.hub, now_ms);
+        self.leases.renew_variables(&self.hub, now_ms);
     }
 }
 
@@ -437,6 +446,7 @@ impl HubLeases {
                 tracing::info!(%hub, "dropped the hub's MCP servers as its link ended");
                 self.note_mcp(&before, &leasing);
             }
+            leasing.drop_variable_values(hub);
             leasing.withdraw(hub, |_, _| true)
         };
         refresh_pools(providers);
@@ -445,12 +455,13 @@ impl HubLeases {
     /// Keeps the credentials `hub` lets the node use while it manages the
     /// node in `told_in`, the tenure it told them for, the definitions of
     /// the hub's providers those credentials belong to, the decision and
-    /// embedding endpoints, and the MCP servers it lends, and drops what it
-    /// lent for any other,
-    /// then asks for a lease of each credential and endpoint key it does not
-    /// hold. A hub that does not manage the node in that tenure, as far as
-    /// the node can confirm under the same lock that publishes the list, is
-    /// heard as listing none.
+    /// embedding endpoints, the MCP servers, and the shell variables it
+    /// lends, and drops what it lent for any other, then asks for a lease of
+    /// each credential, endpoint key, and variable it does not hold. A hub
+    /// that does not manage the node in that tenure, as far as the node can
+    /// confirm under the same lock that publishes the list, is heard as
+    /// listing none.
+    #[expect(clippy::too_many_arguments)]
     pub(super) fn told(
         &self,
         hub: &str,
@@ -459,8 +470,12 @@ impl HubLeases {
         defined: Vec<HubProvider>,
         endpoints: Vec<HubEndpoint>,
         mcp: Vec<HubMcpServer>,
+        variables: Vec<HubVariable>,
     ) {
-        let told_definitions = !defined.is_empty() || !endpoints.is_empty() || !mcp.is_empty();
+        let told_definitions = !defined.is_empty()
+            || !endpoints.is_empty()
+            || !mcp.is_empty()
+            || !variables.is_empty();
         let stamp = providers_stamp();
         let all = endpoints.clone();
         let (taken, refused) = screen(defined);
@@ -557,14 +572,15 @@ impl HubLeases {
             );
             leasing.keep_mcp(hub, tenure.as_ref(), mcp);
             self.note_mcp(&mcp_before, &leasing);
+            leasing.keep_variables(hub, tenure.as_ref(), variables);
             leasing.refused_providers = refused.clone();
-            let answer = (tenure.is_some() && told_definitions).then(|| {
-                (
-                    refused.clone(),
-                    refused_endpoints.clone(),
-                    leasing.refused_mcp(hub),
-                )
-            });
+            let answer =
+                (tenure.is_some() && told_definitions).then(|| Message::HubProvidersRefused {
+                    refused: refused.clone(),
+                    endpoints: refused_endpoints.clone(),
+                    mcp: leasing.refused_mcp(hub),
+                    variables: leasing.refused_variables(hub),
+                });
             let asking: Vec<(String, String)> = credentials
                 .iter()
                 .filter(|credential| credential.kind != WireKind::Keyless)
@@ -620,15 +636,12 @@ impl HubLeases {
         let Some(control) = control else {
             return;
         };
-        if let Some((refused, endpoints, mcp)) = answer
-            && let Err(error) = control.send(Message::HubProvidersRefused {
-                refused,
-                endpoints,
-                mcp,
-            })
+        if let Some(answer) = answer
+            && let Err(error) = control.send(answer)
         {
             tracing::debug!(%hub, %error, "could not tell a hub which providers this node refused");
         }
+        self.renew_variables(hub, now_millis());
         for (provider, credential) in asking {
             if let Err(error) = self.ask(hub, &control, &provider, &credential, None, None) {
                 tracing::debug!(%hub, %error, "could not ask a hub for a lease");
@@ -649,10 +662,15 @@ impl HubLeases {
         let (taken, refused) = screen_endpoints(all.clone());
         let (hub, control, message, asking) = {
             let mut leasing = self.leasing();
-            let refused_mcp = leasing
+            let (refused_mcp, refused_variables) = leasing
                 .lent
                 .as_ref()
-                .map(|lent| leasing.refused_mcp(&lent.hub))
+                .map(|lent| {
+                    (
+                        leasing.refused_mcp(&lent.hub),
+                        leasing.refused_variables(&lent.hub),
+                    )
+                })
                 .unwrap_or_default();
             let Some(lent) = leasing.lent.as_mut().filter(|lent| lent.all == all) else {
                 return;
@@ -667,6 +685,7 @@ impl HubLeases {
                 refused: lent.refused_providers.clone(),
                 endpoints: refused.clone(),
                 mcp: refused_mcp,
+                variables: refused_variables,
             };
             *lent = LentFrom {
                 all,
@@ -732,10 +751,11 @@ impl HubLeases {
             let providers = match managing(&self.managers) {
                 Ok(current) => self.drop_ended(&mut leasing, current.as_ref()),
                 Err(error) => {
-                    tracing::warn!(%error, "withdrew hub leases, providers, model endpoints, and MCP servers as this node could not read which hub manages it");
+                    tracing::warn!(%error, "withdrew hub leases, providers, model endpoints, MCP servers, and shell variables as this node could not read which hub manages it");
                     let mut providers = leasing.withdraw_all();
                     leasing.lent = None;
                     leasing.mcp = None;
+                    leasing.variables = None;
                     if let Some((hub, slugs)) = leasing.defined.take() {
                         if let Some(told) = leasing.assigned.get_mut(&hub) {
                             told.credentials
@@ -766,6 +786,7 @@ impl HubLeases {
             .chain(leasing.defined.as_ref().map(|(hub, _)| hub))
             .chain(leasing.lent.as_ref().map(|lent| &lent.hub))
             .chain(leasing.mcp.as_ref().map(|mcp| &mcp.hub))
+            .chain(leasing.variables.as_ref().map(|variables| &variables.hub))
             .filter(|hub| {
                 current.is_none_or(|(managing, tenure)| {
                     *hub != managing || !leasing.told_in(hub, tenure)
@@ -786,6 +807,9 @@ impl HubLeases {
             if leasing.mcp_by(&hub).is_some() {
                 leasing.mcp = None;
             }
+            if leasing.variables_by(&hub).is_some() {
+                leasing.variables = None;
+            }
             if let Some(told) = leasing.assigned.remove(&hub) {
                 providers.extend(
                     told.credentials
@@ -801,11 +825,14 @@ impl HubLeases {
         providers
     }
 
-    /// Whether the node keeps any hub's credentials, endpoints, or MCP
-    /// servers.
+    /// Whether the node keeps any hub's credentials, endpoints, MCP servers,
+    /// or shell variables.
     pub(super) fn keeps_any(&self) -> bool {
         let leasing = self.leasing();
-        !leasing.assigned.is_empty() || leasing.lent.is_some() || leasing.mcp.is_some()
+        !leasing.assigned.is_empty()
+            || leasing.lent.is_some()
+            || leasing.mcp.is_some()
+            || leasing.variables.is_some()
     }
 
     /// Writes what each hub told, but for the credentials of a provider a hub
@@ -843,7 +870,10 @@ impl HubLeases {
     /// the credential in. A refusal drops what the node held of the credential,
     /// unless the hub was only busy.
     fn answered(&self, hub: &str, link: u64, request: &str, outcome: LeaseOutcome, now_ms: u64) {
-        let Some(outcome) = self.mcp_answered(hub, link, request, outcome, now_ms) else {
+        let Some(outcome) = self
+            .mcp_answered(hub, link, request, outcome, now_ms)
+            .and_then(|outcome| self.variables_answered(hub, link, request, outcome, now_ms))
+        else {
             return;
         };
         let tenure = match &outcome {
@@ -1331,7 +1361,7 @@ fn lease(grant: LeaseGrant) -> Option<Lease> {
             key: key.expose().to_owned(),
             host,
         }),
-        LeaseGrant::Headers { .. } => None,
+        LeaseGrant::Headers { .. } | LeaseGrant::Value { .. } => None,
     }
 }
 
@@ -1601,6 +1631,7 @@ mod tests {
                 Vec::new(),
                 Vec::new(),
                 Vec::new(),
+                Vec::new(),
             );
         }
 
@@ -1610,6 +1641,7 @@ mod tests {
                 Some(self.tenure()),
                 credentials,
                 providers,
+                Vec::new(),
                 Vec::new(),
                 Vec::new(),
             );
@@ -1622,6 +1654,7 @@ mod tests {
                 Vec::new(),
                 Vec::new(),
                 endpoints,
+                Vec::new(),
                 Vec::new(),
             );
         }
@@ -1786,6 +1819,7 @@ mod tests {
             Vec::new(),
             Vec::new(),
             Vec::new(),
+            Vec::new(),
         );
 
         assert!(node.leases.assigned().is_empty());
@@ -1801,6 +1835,7 @@ mod tests {
             &node.hub,
             Some(random_id().unwrap()),
             vec![credential(WORK)],
+            Vec::new(),
             Vec::new(),
             Vec::new(),
             Vec::new(),
@@ -2055,6 +2090,7 @@ mod tests {
             Vec::new(),
             Vec::new(),
             vec![lent(ModelClass::Decisions, LENT, false)],
+            Vec::new(),
             Vec::new(),
         );
 

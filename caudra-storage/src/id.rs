@@ -131,6 +131,8 @@ id_kinds! {
     Subscription / SubscriptionId => "sub",
     /// An interactive OAuth sign-in to an MCP server.
     SignIn / SignInId => "sgn",
+    /// A shell variable or secret the hub keeps to lend its nodes.
+    LentVariable / LentVariableId => "env",
 }
 
 /// A unique id: time-ordered UUIDv7 bytes that print as `<prefix>_<TypeID>`,
