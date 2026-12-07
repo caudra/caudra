@@ -217,7 +217,8 @@ interface WebhookEvent {
 /**
  * What `export async function on_commission_finished(event, ctx)` receives once a session a
  * trigger's handler commissioned ends its first turn. It runs once per session, under `caudra
- * serve`, with the app's grants, and counts against no trigger's budget.
+ * serve`, with the app's grants, and counts against the runs per hour of the trigger that
+ * commissioned the session. It cannot call `ctx.sessions.commission`.
  */
 interface CommissionFinishedEvent {
   kind: "commission_finished";

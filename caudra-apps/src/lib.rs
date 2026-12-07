@@ -12,7 +12,7 @@ pub mod invoke;
 pub mod meta;
 pub mod notify;
 pub mod schedule;
-mod sessions;
+pub mod sessions;
 mod state;
 pub mod store;
 pub mod testing;

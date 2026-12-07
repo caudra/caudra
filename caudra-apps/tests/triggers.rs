@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use caudra_apps::host::{NO_MESSAGES, NO_NOTIFICATIONS};
 use caudra_apps::notify::MAX_NOTIFICATIONS;
+use caudra_apps::sessions::COMMISSION_WHILE_FINISHING;
 use caudra_apps::testing::TEST_NOW_MS;
 use caudra_apps::triggers::{
     BEHIND, LIMITED, NO_FINISHED_HANDLER, REDEFINED, SKIPPED, TRIGGER_GONE, definition,
@@ -1158,7 +1159,7 @@ fn a_commissioned_sessions_end_runs_its_handler_once_across_a_restart() {
     );
 
     fixture.restart();
-    let fired = fixture.fire_with(now, &Host::at(now), &policy(CATCH_UP, 0));
+    let fired = fixture.fire_all(now, &Host::at(now));
 
     assert!(ran(&fired), "{fired:?}");
     assert_eq!(
@@ -1176,7 +1177,7 @@ fn a_commissioned_sessions_end_runs_its_handler_once_across_a_restart() {
         .iter()
         .find(|run| run.principal == Principal::Trigger)
         .unwrap();
-    assert_eq!(run.principal_id.as_deref(), Some(COMMISSION_FINISHED));
+    assert_eq!(run.principal_id.as_deref(), Some(PUSHED));
     assert_eq!(run.tool, format!("on_{COMMISSION_FINISHED}"));
     assert_eq!(run.occurrence.as_deref(), Some(SESSION));
     assert!(
@@ -1207,6 +1208,61 @@ fn a_commission_a_stopped_server_left_open_ends_as_cancelled() {
     assert_eq!(fixture.finished()["outcome"], "cancelled");
     assert_eq!(fixture.finished()["reply"], Value::Null);
     assert_eq!(fixture.apps.abandon_commissions(now).unwrap(), 0, "{ONCE}");
+}
+
+#[test_case(HOURLY, OccurrenceStatus::Limited ; "the_trigger_that_spent_its_budget")]
+#[test_case(PUSHED, OccurrenceStatus::Completed ; "another_trigger")]
+fn a_commissions_end_runs_within_the_budget_of_the_trigger_that_commissioned_it(
+    commissioner: &str,
+    expected: OccurrenceStatus,
+) {
+    let fixture = Fixture::new();
+    let budget = policy(CATCH_UP, 1);
+    let now = fixture.hour_after_publish(1);
+    fixture.record_due(now, &budget);
+    assert!(ran(&fixture.fire_with(now, &Host::at(now), &budget)));
+    fixture
+        .apps
+        .commissioned(APP, commissioner, SESSION)
+        .unwrap();
+    fixture
+        .apps
+        .commission_finished(SESSION, CommissionOutcome::Completed, None, now)
+        .unwrap();
+
+    fixture.fire_with(now, &Host::at(now), &budget);
+
+    let occurrences = fixture.occurrences();
+    let (trigger, status, _) = &occurrences[0];
+    assert_eq!((trigger.as_str(), *status), (commissioner, expected));
+}
+
+#[test]
+fn a_commissions_end_may_not_open_another_session() {
+    let fixture = Fixture::new();
+    let now = fixture.hour_after_publish(1);
+    let source = SOURCE.replace(
+        r#"await ctx.state.put("finished", event);"#,
+        r#"await ctx.sessions.commission("Again.", { cwd: "/srv/work" });"#,
+    );
+    fixture
+        .apps
+        .publish(&bundle(&source), Some(&fixture.active()), &[])
+        .unwrap();
+    fixture.apps.commissioned(APP, PUSHED, SESSION).unwrap();
+    fixture
+        .apps
+        .commission_finished(SESSION, CommissionOutcome::Completed, None, now)
+        .unwrap();
+    let host = Host::at(now);
+
+    let fired = fixture.fire_all(now, &host);
+
+    assert!(
+        matches!(&fired[..], [Err(InvokeError::Failed { error, .. })] if error.kind == ErrorKind::Capability && error.message == COMMISSION_WHILE_FINISHING),
+        "{fired:?}"
+    );
+    assert!(lock(&host.commissions).is_empty());
 }
 
 #[test]

@@ -20,9 +20,11 @@
 //!
 //! A session a handler commissioned is recorded with the trigger whose handler did. When its
 //! first turn ends, the commission is taken and an occurrence keyed by the session recorded in
-//! one transaction, so `on_commission_finished` runs once for it, under the trigger name
-//! [`COMMISSION_FINISHED`] and outside every budget. A commission a stopped server left open is
-//! recorded as cancelled when the next one starts.
+//! one transaction, so `on_commission_finished` runs once for it, under the name of the trigger
+//! that commissioned it: its run counts against that trigger's `runs_per_hour`, and settles as
+//! limited past it. `on_commission_finished` opens no session, so no chain of commissions
+//! outlasts a trigger's budget. A commission a stopped server left open is recorded as cancelled
+//! when the next one starts.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -561,8 +563,8 @@ impl Apps {
 
     /// Records, once, the occurrence that runs `on_commission_finished` for `session`'s first
     /// turn ending at `now_ms` with `outcome` and `reply`. Whether `session` was a commission
-    /// whose end was not recorded yet. Its run counts against no budget: the run that
-    /// commissioned the session did. Blocks.
+    /// whose end was not recorded yet. Its run counts against the budget of the trigger that
+    /// commissioned the session. Blocks.
     pub fn commission_finished(
         &self,
         session: &str,
@@ -572,7 +574,6 @@ impl Apps {
     ) -> Result<bool, InvokeError> {
         let end = CommissionEnd {
             session,
-            trigger: COMMISSION_FINISHED,
             definition: &commission_definition(),
             at: now_ms,
         };
@@ -683,9 +684,9 @@ impl Apps {
             return skip(NOT_PUBLISHED);
         };
         let program = self.program(&active.revision)?;
-        let (tool, schedule, runs) = match occurrence.kind {
+        let (tool, schedule) = match occurrence.kind {
             OccurrenceKind::Commission if program.meta().commission_finished => {
-                (commission_tool(), false, u32::MAX)
+                (commission_tool(), false)
             }
             OccurrenceKind::Commission => return skip(NO_FINISHED_HANDLER),
             OccurrenceKind::Schedule | OccurrenceKind::Webhook => {
@@ -696,7 +697,7 @@ impl Apps {
                     return skip(REDEFINED);
                 }
                 let schedule = matches!(trigger.kind, TriggerKind::Schedule { .. });
-                (trigger.tool(), schedule, policy.runs_per_hour)
+                (trigger.tool(), schedule)
             }
         };
         let installation = self.installation(&occurrence.app)?;
@@ -735,10 +736,7 @@ impl Apps {
             &TriggerStart {
                 occurrence: occurrence.id,
                 holder,
-                budget: Budget {
-                    runs,
-                    ..policy.budget(now)
-                },
+                budget: policy.budget(now),
                 limited: LIMITED,
             },
         );

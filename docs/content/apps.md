@@ -283,7 +283,7 @@ export async function on_commission_finished(event: CommissionFinishedEvent, ctx
 }
 ```
 
-The event holds the trigger whose handler commissioned the session, the session's id, and the `outcome`: `completed`, `failed`, or `cancelled`. A turn you stop ends `cancelled`, and so does a turn that `caudra serve` stopped before it ended, when the server next starts. `reply` holds the text of the session's last reply, up to 16 KiB and marked `truncated` past that, or `null` when it wrote none. The model wrote that text, so treat it as untrusted data. `commission_finished` is a reserved name that no trigger may take. The handler runs with the app's grants, under `caudra serve` only, and counts against no trigger's runs per hour. Publishing a revision that adds the handler asks you.
+The event holds the trigger whose handler commissioned the session, the session's id, and the `outcome`: `completed`, `failed`, or `cancelled`. A turn you stop ends `cancelled`, and so does a turn that `caudra serve` stopped before it ended, when the server next starts. `reply` holds the text of the session's last reply, up to 16 KiB and marked `truncated` past that, or `null` when it wrote none. The model wrote that text, so treat it as untrusted data. `commission_finished` is a reserved name that no trigger may take. The handler runs with the app's grants, under `caudra serve` only. Each run counts against the runs per hour of the trigger that commissioned the session, and past that limit the event is dropped as `limited`. The handler cannot commission another session: open sessions from a schedule or webhook trigger. Publishing a revision that adds the handler asks you.
 
 ### Messages to a session
 

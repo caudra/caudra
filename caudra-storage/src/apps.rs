@@ -185,7 +185,7 @@ const RECORD_OCCURRENCE: &str = "INSERT INTO app_occurrences (installation, trig
 const OCCURRENCE_EXISTS: &str = "SELECT EXISTS (SELECT 1 FROM app_occurrences \
      WHERE installation = ?1 AND trigger_name = ?2 AND occurrence = ?3)";
 const OCCURRENCE_CURSOR: &str = "SELECT max(scheduled_for) FROM app_occurrences \
-     WHERE installation = ?1 AND trigger_name = ?2";
+     WHERE installation = ?1 AND trigger_name = ?2 AND kind = 'schedule'";
 macro_rules! claimable {
     () => {
         "(o.status = 'pending' OR (o.status = 'leased' AND o.lease_expires <= ?1))"
@@ -222,9 +222,9 @@ const COUNT_WAITING: &str = "SELECT count(*) FROM app_occurrences WHERE installa
 const PRUNE_SETTLED: &str = "DELETE FROM app_occurrences WHERE kind IN ('schedule', 'commission') \
      AND status IN ('completed', 'failed', 'refused', 'skipped', 'limited') \
      AND scheduled_for < ?1 AND (started_at IS NULL OR started_at < ?1) \
-     AND scheduled_for < (SELECT max(c.scheduled_for) FROM app_occurrences c \
-     WHERE c.installation = app_occurrences.installation \
-     AND c.trigger_name = app_occurrences.trigger_name)";
+     AND (kind = 'commission' OR scheduled_for < (SELECT max(c.scheduled_for) \
+     FROM app_occurrences c WHERE c.installation = app_occurrences.installation \
+     AND c.trigger_name = app_occurrences.trigger_name AND c.kind = 'schedule'))";
 const SELECT_OCCURRENCES: &str = "SELECT trigger_name, occurrence, scheduled_for, status, detail, \
      run, created_at, updated_at FROM app_occurrences WHERE installation = ?1 \
      ORDER BY scheduled_for DESC, id DESC LIMIT ?2";
@@ -569,11 +569,11 @@ pub struct LeaseTerms<'a> {
 }
 
 /// The occurrence that reports how a commissioned session's first turn ended, keyed by the
-/// session, under the trigger name `trigger` and its `definition`, recorded for `at`.
+/// session, under the name of the trigger that commissioned it, so its run counts against that
+/// trigger's budget, with `definition`, recorded for `at`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommissionEnd<'a> {
     pub session: &'a str,
-    pub trigger: &'a str,
     pub definition: &'a str,
     pub at: u64,
 }
@@ -925,7 +925,8 @@ impl SessionDatabase {
         Ok(admitted)
     }
 
-    /// The latest instant an occurrence of the trigger was recorded for, in unix milliseconds.
+    /// The latest instant a schedule occurrence of the trigger was recorded for, in unix
+    /// milliseconds.
     pub fn app_occurrence_cursor(
         &self,
         app: AppId,
@@ -1079,7 +1080,8 @@ impl SessionDatabase {
     }
 
     /// Deletes the settled occurrences of schedules and commissions recorded and started before
-    /// `before`, in unix milliseconds, but the latest of each trigger, which the catch-up reads.
+    /// `before`, in unix milliseconds, but the latest schedule occurrence of each trigger, which
+    /// the catch-up reads.
     /// Webhook occurrences stay: their keys keep a replayed delivery from running again. How
     /// many went.
     pub fn prune_app_occurrences(&self, before: u64) -> Result<usize, AppError> {
@@ -1104,8 +1106,8 @@ impl SessionDatabase {
     }
 
     /// Takes the commission of `end.session` and records the occurrence that reports how its
-    /// turn ended, with the event `event` writes for the trigger that commissioned it, in one
-    /// transaction. Whether the session was a commission still open.
+    /// turn ended, under the trigger that commissioned it and with the event `event` writes for
+    /// that trigger, in one transaction. Whether the session was a commission still open.
     pub fn finish_app_commission(
         &self,
         end: &CommissionEnd<'_>,
@@ -1130,7 +1132,7 @@ impl SessionDatabase {
             &transaction,
             &NewOccurrence {
                 installation,
-                trigger: end.trigger,
+                trigger: &trigger,
                 kind: OccurrenceKind::Commission,
                 definition: end.definition,
                 key: end.session,
@@ -1506,7 +1508,8 @@ mod tests {
     const HALF_OPEN: &str = "a run a whole window ago no longer counts against the budget";
     const PRUNED: &str = "pruning must delete only settled schedule occurrences before the latest";
     const SESSION: &str = "01j2jxsb4pex5vsjsg42ctg1bz";
-    const FINISHED: &str = "commission_finished";
+    const UNDER_ITS_TRIGGER: &str =
+        "a commission's end must run under the trigger that commissioned it, outside its schedule";
     const REPORTED_ONCE: &str = "a commission's end must be reported once";
     const FAIL_RECEIPT: &str = "CREATE TEMP TRIGGER fail_receipt BEFORE UPDATE OF status ON main.app_occurrences \
          WHEN NEW.status = 'completed' BEGIN SELECT RAISE(ABORT, 'injected'); END;";
@@ -2488,7 +2491,6 @@ mod tests {
         assert_eq!(database.open_app_commissions().unwrap(), [SESSION]);
         let end = CommissionEnd {
             session: SESSION,
-            trigger: FINISHED,
             definition: DEFINITION,
             at: AT,
         };
@@ -2506,12 +2508,43 @@ mod tests {
         let claimed = claim(&database, HOLDER, AT);
         assert_eq!(claimed.len(), 1, "{REPORTED_ONCE}");
         assert_eq!(claimed[0].kind, OccurrenceKind::Commission);
-        assert_eq!(claimed[0].trigger, FINISHED);
+        assert_eq!(claimed[0].trigger, TRIGGER, "{UNDER_ITS_TRIGGER}");
         assert_eq!(claimed[0].key, SESSION);
         assert_eq!(
             claimed[0].event.as_deref(),
             Some(format!("{{\"trigger\":\"{TRIGGER}\"}}").as_str())
         );
+    }
+
+    #[test]
+    fn a_commissions_end_counts_against_its_trigger_and_leaves_its_schedule_alone() {
+        let (_temp, database, app) = installed();
+        database
+            .record_app_occurrence(occurrence(app, OCCURRENCE_KEY, AT))
+            .unwrap();
+        database
+            .record_app_commission(app, TRIGGER, SESSION)
+            .unwrap();
+        let end = CommissionEnd {
+            session: SESSION,
+            definition: DEFINITION,
+            at: AT + WINDOW_MS,
+        };
+        database
+            .finish_app_commission(&end, |trigger| format!("{{\"trigger\":\"{trigger}\"}}"))
+            .unwrap();
+
+        assert_eq!(
+            database.app_occurrence_cursor(app, TRIGGER).unwrap(),
+            Some(AT),
+            "{UNDER_ITS_TRIGGER}"
+        );
+        let claimed = claim(&database, HOLDER, AT + WINDOW_MS);
+        let finished = claimed
+            .iter()
+            .find(|occurrence| occurrence.kind == OccurrenceKind::Commission)
+            .expect(UNDER_ITS_TRIGGER);
+        assert_eq!(finished.trigger, TRIGGER, "{UNDER_ITS_TRIGGER}");
     }
 
     #[test]

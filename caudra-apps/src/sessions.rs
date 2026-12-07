@@ -29,6 +29,8 @@ pub const OUTSIDE_ROOTS: &str = "cwd is under none of the directories meta.uses.
 pub const COMMISSION_UNKNOWN: &str =
     "the session may have opened before the commission gave up; the run stops here";
 pub const BLANK_MODEL: &str = "model must not be blank";
+pub const COMMISSION_WHILE_FINISHING: &str =
+    "on_commission_finished cannot open a session: commission from a schedule or webhook trigger";
 /// The most messages one run may send.
 pub const MAX_MESSAGES: u32 = 8;
 pub const MAX_MESSAGE_BYTES: usize = 32 * 1024;

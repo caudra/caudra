@@ -26,7 +26,9 @@ use crate::host::{
     AppHost, CommissionRequest, FailureKind, MessageRequest, Method, NotifyRequest, Redactor,
 };
 use crate::http::{self, Refusal as HttpRefusal};
-use crate::meta::{AppMeta, MetaError, ToolSpec, Uses, compile_schema, parse_app};
+use crate::meta::{
+    AppMeta, MetaError, ToolSpec, Uses, commission_handler, compile_schema, parse_app,
+};
 use crate::state::{Committed, DEFAULT_LIST_LIMIT, Op, Overlay, STATE_TOO_LARGE, StateError};
 use crate::{notify, sessions};
 
@@ -272,6 +274,8 @@ struct Shared {
     bindings: Vec<AppBinding>,
     read_only: bool,
     handler: bool,
+    /// `on_commission_finished` runs, which may open no session.
+    finishing: bool,
     commissions: u32,
     messages: u32,
     notifications: u32,
@@ -510,6 +514,7 @@ pub(crate) fn execute(call: Call<'_>) -> Execution {
         bindings: bindings.to_vec(),
         read_only: tool.read_only,
         handler,
+        finishing: handler && tool.name == commission_handler(),
         commissions: 0,
         messages: 0,
         notifications: 0,
@@ -832,6 +837,12 @@ impl Shared {
                 Ok(Value::Null)
             }
             SYNC_COMMISSION => {
+                if self.finishing {
+                    return Err(Refusal::Stop(
+                        ErrorKind::Capability,
+                        sessions::COMMISSION_WHILE_FINISHING.to_owned(),
+                    ));
+                }
                 let request = sessions::check(take(0), &self.uses, self.handler, self.commissions)
                     .map_err(refused)?;
                 self.commissions += 1;
