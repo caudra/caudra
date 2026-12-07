@@ -3,7 +3,7 @@ import type { StateCreator } from "zustand/vanilla"
 
 import { chatTabId } from "@/center/model"
 import type { SessionStatus } from "@/events/stream"
-import { nodeIdSchema, nodeOf, SELF_NODE, type NodeId } from "@/lib/node"
+import { canonicalNodePath, nodeIdSchema, nodeOf, SELF_NODE, type NodeId } from "@/lib/node"
 import type { InstanceTarget } from "@/nodes/routing"
 import { offerUndo, type Notifier } from "@/lib/notifier"
 import { within } from "@/lib/paths"
@@ -27,7 +27,7 @@ export const GROUP_KEY = "caudra-picked-project"
 const groupSchema = z
   .object({
     root: z.string(),
-    sessions: z.string(),
+    sessions: z.string().transform(canonicalNodePath),
     node: nodeIdSchema.optional(),
     instance: z.string().optional(),
   })

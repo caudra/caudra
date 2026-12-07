@@ -51,7 +51,7 @@ import {
   type Edge,
   type TabId,
 } from "@/center/model"
-import { SELF_NODE } from "@/lib/node"
+import { nodeIdSchema, nodePrefix, SELF_NODE } from "@/lib/node"
 import { testNodeId } from "@/test/ids"
 
 const terminal = (id: number): CenterTab => ({ kind: "terminal", id, node: SELF_NODE })
@@ -712,6 +712,23 @@ test("saved layouts come back as kept, each repaired, and storage that holds som
   expect(parseLayouts(JSON.stringify(stored))).toEqual({ ...layouts, [scopeKey(null)]: { scope: null, layout: DEFAULT_LAYOUT, used: 1 } })
   expect(parseLayouts("{\"version\":2,\"sets\":{}}")).toEqual({})
   expect(parseLayouts("not json")).toEqual({})
+})
+
+const FINGERPRINT = "aLRxlCJBsQD_nG7nv3s6O5meCw9QWEyLt6OaKRAMFo0"
+const REMOTE = nodeIdSchema.parse(FINGERPRINT)
+
+test("layouts saved before node ids took their node_ form keep their remote tabs pinned, active, recent and previewed", () => {
+  const remote = (path: string): CenterTab => ({ kind: "file", node: REMOTE, worktree: "main", path })
+  const pinned = openTab(DEFAULT_LAYOUT, { kind: "terminal", id: 1, node: REMOTE }, { focus: true })
+  const layout = openTab(openTab(pinTab(pinned, pinned.groups.main!.active), remote("a.ts"), { focus: true }), remote("b.ts"), PREVIEW)
+  const row = { root: "/work/app", sessions: `${nodePrefix(REMOTE)}/worktrees/main/sessions`, node: REMOTE }
+  const layouts = keepLayout({}, row, layout, 1)
+  const legacy = (saved: string) => saved.replaceAll(REMOTE, FINGERPRINT)
+
+  expect(layout.groups.main).toMatchObject({ pinned: 2, active: tabId(remote("b.ts")), preview: tabId(remote("b.ts")) })
+  expect(legacy(JSON.stringify(layout))).not.toContain(REMOTE)
+  expect(parseLayout(legacy(JSON.stringify(layout)))).toEqual(layout)
+  expect(parseLayouts(legacy(storedLayouts(layouts)))).toEqual(layouts)
 })
 
 test("past the limit the layout shown longest ago goes, never the one kept now", () => {

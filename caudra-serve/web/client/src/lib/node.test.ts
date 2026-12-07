@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test"
 
-import { framePath, nodeIdSchema, nodeOf, nodePrefix, SELF_NODE, shortNodeId } from "@/lib/node"
-import { legacyNodeId, parseNodeId } from "@/lib/node-id"
+import { canonicalNodePath, framePath, nodeIdSchema, nodeOf, nodePrefix, SELF_NODE, shortNodeId } from "@/lib/node"
+import { canonicalNodeKey, legacyNodeId, parseNodeId } from "@/lib/node-id"
 import { testNodeId } from "@/test/ids"
 
 const FINGERPRINT = "aLRxlCJBsQD_nG7nv3s6O5meCw9QWEyLt6OaKRAMFo0"
@@ -19,6 +19,23 @@ test("a node's frame content sits under its id beside its routes", () => {
   expect(framePath(`${nodePrefix()}/media/hash/frame`)).toBe("/f/self/media/hash/frame")
   expect(framePath(`${nodePrefix(LINKED)}/worktrees/w/play`)).toBe(`/f/${LINKED}/worktrees/w/play`)
   expect(framePath("/api/nodes")).toBe("/api/nodes")
+})
+
+test.each([
+  ["a key saved under a fingerprint", `${FINGERPRINT}/web%2Fapp`, `${NODE_ID}/web%2Fapp`],
+  ["a key saved under a node id", `${NODE_ID}/web%2Fapp`, `${NODE_ID}/web%2Fapp`],
+  ["a key of the server's own", "self/web%2Fapp", "self/web%2Fapp"],
+  ["a key that names no node", FINGERPRINT, FINGERPRINT],
+])("%s names its node by its node id", (_, key, kept) => {
+  expect(canonicalNodeKey(key)).toBe(kept)
+})
+
+test.each([
+  ["a node's path saved under a fingerprint", `/api/n/${FINGERPRINT}/projects/p/sessions`, `${nodePrefix(nodeIdSchema.parse(NODE_ID))}/projects/p/sessions`],
+  ["the server's own path", `${nodePrefix()}/projects/p/sessions`, `${nodePrefix()}/projects/p/sessions`],
+  ["a path under no node", `/api/nodes/${FINGERPRINT}/x`, `/api/nodes/${FINGERPRINT}/x`],
+])("%s names its node by its node id", (_, path, kept) => {
+  expect(canonicalNodePath(path)).toBe(kept)
 })
 
 test("a key fingerprint stands for the node id of its first 16 bytes", () => {

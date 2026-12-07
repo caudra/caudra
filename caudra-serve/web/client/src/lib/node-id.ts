@@ -9,6 +9,7 @@ const LEGACY_SOURCE = "[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]"
 const LEGACY = new RegExp(`^${LEGACY_SOURCE}$`)
 const ID_BYTES = 16
 const SHORT_BODY = 8
+const KEY_SEPARATOR = "/"
 
 /** `self`, a node id, or a node id in the fingerprint form it once had. */
 export const NODE_ID_SOURCE = `(?:self|${CANONICAL_SOURCE}|${LEGACY_SOURCE})`
@@ -23,6 +24,12 @@ export function legacyNodeId(fingerprint: string): string {
 /** `value` in the one form the page keeps node ids in: a fingerprint as its node id, anything else unchanged. */
 export function canonicalNodeId(value: string): string {
   return LEGACY.test(value) ? legacyNodeId(value) : value
+}
+
+/** `key`, a saved key that starts with a node id and a slash, with that node id in its canonical form. */
+export function canonicalNodeKey(key: string): string {
+  const end = key.indexOf(KEY_SEPARATOR)
+  return end < 0 ? key : `${canonicalNodeId(key.slice(0, end))}${key.slice(end)}`
 }
 
 /** `value` as a node id in its canonical form, or null when it names no node. */

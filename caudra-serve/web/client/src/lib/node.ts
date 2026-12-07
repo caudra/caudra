@@ -1,5 +1,5 @@
 import { z } from "zod"
-import { canonicalNodeId, NODE_ID } from "./node-id"
+import { canonicalNodeId, canonicalNodeKey, NODE_ID } from "./node-id"
 export { NODE_ID_SOURCE, shortNodeId } from "./node-id"
 
 /** A node's id as a URL holds it: `self`, the server's own, or a linked
@@ -18,6 +18,12 @@ const FRAMES_PREFIX = "/f/"
  * media and browser. */
 export function nodePrefix(node: NodeId = SELF_NODE): string {
   return `${NODES_PREFIX}${node}`
+}
+
+/** `path` with the node id after the node prefix in its canonical form, so a
+ * path saved before node ids took their `node_` form names the same node. */
+export function canonicalNodePath(path: string): string {
+  return path.startsWith(NODES_PREFIX) ? `${NODES_PREFIX}${canonicalNodeKey(path.slice(NODES_PREFIX.length))}` : path
 }
 
 /** Where the server serves the frame content at `path`, a path under a

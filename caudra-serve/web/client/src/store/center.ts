@@ -54,6 +54,7 @@ import {
   type WorktreeRef,
 } from "@/center/model"
 import { nodeIdSchema, nodeOf, type NodeId } from "@/lib/node"
+import { canonicalNodeKey } from "@/lib/node-id"
 import { randomId } from "@/lib/random-id"
 import type { SessionGroup, Worktree } from "@/projects/api"
 import type { AppState } from "@/store"
@@ -243,13 +244,13 @@ export interface CenterState {
 function parseLoose(text: string | null): Record<string, Worktree> {
   if (text === null) return {}
   const parsed = looseSchema.parse(JSON.parse(text))
-  return Object.fromEntries(Object.entries(parsed).map(([key, tree]) => [key, { ...tree, main: false, sessions: [] }]))
+  return Object.fromEntries(Object.entries(parsed).map(([key, tree]) => [canonicalNodeKey(key), { ...tree, main: false, sessions: [] }]))
 }
 
 function parseMounts(text: string | null): Record<string, CaudraWorktree> {
   if (text === null) return {}
   const parsed = mountsSchema.parse(JSON.parse(text))
-  return Object.fromEntries(Object.entries(parsed).map(([key, tree]) => [key, { ...tree, branch: null, main: false, sessions: [] }]))
+  return Object.fromEntries(Object.entries(parsed).map(([key, tree]) => [canonicalNodeKey(key), { ...tree, branch: null, main: false, sessions: [] }]))
 }
 
 function storedMount(tree: CaudraWorktree): z.input<typeof mountsSchema>[string] {
