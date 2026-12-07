@@ -399,7 +399,7 @@ impl Manager {
             booted,
         ));
         if !restored.bindings.is_empty() {
-            shared.reminder().armed();
+            shared.reminder().restored();
         }
         let manager = Manager {
             shared,
@@ -1183,9 +1183,9 @@ impl Manager {
             (_, ArmOrigin::Sdk) => "by the SDK client",
             (_, ArmOrigin::Manual) => "by a hooks request",
         };
-        let mut reminder = self.shared.reminder();
-        reminder.armed();
-        reminder.note(format!("{} armed {cause}.", quoted(&name)));
+        self.shared
+            .reminder()
+            .armed(format!("{} armed {cause}.", quoted(&name)));
         Ok(())
     }
 
@@ -5426,9 +5426,13 @@ state.seen = seen;"#
         });
     }
 
-    #[test_case(false; "user_arm")]
-    #[test_case(true; "tool_arm")]
-    fn hook_reminder_is_quiet_until_an_external_change(tool: bool) {
+    /// Nothing is said before a hook is armed, and the next request after any arming lists it:
+    /// one a person made, one the model's tool call made after a prompt, and one it made
+    /// silently.
+    #[test_case(None; "user_arm")]
+    #[test_case(Some(None); "prompted_tool_arm")]
+    #[test_case(Some(Some(DECISION_SOURCE_YOLO)); "silent_tool_arm")]
+    fn hook_reminder_lists_a_hook_on_the_next_request_after_any_arming(tool: Option<Option<&str>>) {
         smol::block_on(async {
             let fixture = Fixture::new();
             fixture.script(COURIER, &[IDLE], &[], "");
@@ -5437,12 +5441,19 @@ state.seen = seen;"#
             assert!(live.reminder(&mut history, false).is_none());
             assert!(live.reminder(&mut history, true).is_none());
             let request = fixture.arming(COURIER, None);
-            if tool {
-                tool_arm(&live.handle, request, None).await.unwrap();
-            } else {
-                live.handle.request(request).await.unwrap();
+            match tool {
+                Some(silent) => {
+                    tool_arm(&live.handle, request, silent).await.unwrap();
+                }
+                None => {
+                    live.handle.request(request).await.unwrap();
+                }
             }
-            assert_eq!(live.reminder(&mut history, false).is_none(), tool);
+            let next = live.reminder(&mut history, false).unwrap();
+            assert!(next.contains(COURIER), "{next}");
+            assert!(!next.contains(NO_ARMED), "{next}");
+            assert!(live.snapshot(COURIER).armed.is_some(), "/hooks lists it");
+            assert!(live.reminder(&mut history, false).is_none());
             let restated = live.reminder(&mut History::default(), true).unwrap();
             assert!(restated.contains(COURIER));
             assert!(!restated.contains(NO_ARMED));

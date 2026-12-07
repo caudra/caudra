@@ -27,14 +27,25 @@ pub(super) struct Reminder {
 }
 
 impl Reminder {
-    pub(super) fn armed(&mut self) {
+    /// The session restored armed hooks, so a forced reminder restates them.
+    pub(super) fn restored(&mut self) {
         self.had_context = true;
     }
 
-    pub(super) fn note(&mut self, mut text: String) {
-        if self.tool_request {
-            return;
+    /// Notes an arming even when the model's own tool call made it, so the next request lists
+    /// the hook whether or not anyone was asked.
+    pub(super) fn armed(&mut self, text: String) {
+        self.push(text);
+    }
+
+    /// Notes a change the model did not make through its own tool call.
+    pub(super) fn note(&mut self, text: String) {
+        if !self.tool_request {
+            self.push(text);
         }
+    }
+
+    fn push(&mut self, mut text: String) {
         self.had_context = true;
         if self.changes.len() == MAX_ROWS {
             self.changes.pop_front();
