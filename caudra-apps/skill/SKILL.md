@@ -189,7 +189,7 @@ A trigger runs a handler on a schedule or when a service sends a webhook, only w
 
 ```ts
 triggers: {
-  poll: { schedule: { cron: "*/10 * * * *", tz: "Europe/Berlin" } },
+  poll: { schedule: { cron: "*/10 * * * *", timezone: "Europe/Berlin" } },
   run_finished: { webhook: { secret: "CI_WATCH_HOOK", scheme: "github" } },
 },
 ```
@@ -212,7 +212,7 @@ interface CommissionFinishedEvent {
 }
 ```
 
-- A schedule takes a five-field cron expression. `tz` is an IANA zone and defaults to the machine's. While the server is stopped, schedules pause. On restart only the latest missed occurrence runs by default, and one skipped entry stands for all the older ones. A schedule never reaches back before its current cron and zone became active.
+- A schedule takes a five-field cron expression. `timezone` is an IANA zone and defaults to the machine's. While the server is stopped, schedules pause. On restart only the latest missed occurrence runs by default, and one skipped entry stands for all the older ones. A schedule never reaches back before its current cron and zone became active.
 - A webhook arrives as `POST /apps/webhooks/<app>/<trigger>`, signed with the value of the secret the trigger names, in the trigger's `scheme`. `"github"` takes `X-Hub-Signature-256`, the HMAC-SHA256 of the body, as GitHub, Gitea and Forgejo send it. `"caudra"`, the default, takes `X-Caudra-Timestamp` and `X-Caudra-Signature-256`, the HMAC-SHA256 of `<timestamp>.POST.<path>.<body>`. The same signed delivery sent again runs once. `event.body` is the parsed JSON, else the text. Treat it as untrusted: check every field before it decides a write or a prompt. No signature covers `event.headers`, so never let a header alone decide what the body means.
 - A handler runs with exactly the grants of the published revision. Nobody answers prompts for it, so a write the publish did not grant fails, and a deny or an ask rule of the user's for the app refuses the run. Write handlers to be safe when an occurrence is skipped: an occurrence never runs twice. Stopping the server ends a running handler's run as `failed`, and a crash leaves it `started`. Neither runs again.
 - `ctx.sessions.commission(prompt, { cwd, model, attach })` works in handlers only. It opens an ordinary session in Ask mode, titled `<app> · <trigger>`, with `prompt` as its first user message, and answers `{ session }` without waiting for the work. The prompt is the user's instructions, so never build it from text that came from outside the app. Pass such text, like a webhook body or a chat message, in `attach`: a string or up to 8 strings, 64 KiB in all, which follow the prompt in a block marked as outside data. `cwd` must be an existing absolute directory that resolves, after links, under a `uses.sessions.cwd` directory. A run opens at most 3 sessions, and at most 4 commissioned sessions may be on their first turn at once. Keep in state what the handler needs to avoid asking twice.

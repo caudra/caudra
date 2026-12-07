@@ -1217,7 +1217,7 @@ export async function on_pushed(event: WebhookEvent, ctx: AppContext) {
   tools: {
     noop: { description: "Does nothing.", input: { type: "object" }, read_only: true },
   },
-  triggers: { hourly: { schedule: { cron: "0 * * * *", tz: "UTC" } } },
+  triggers: { hourly: { schedule: { cron: "0 * * * *", timezone: "UTC" } } },
   uses: { notify: true },
 };
 
@@ -1235,7 +1235,7 @@ export async function on_hourly(_event: ScheduleEvent, ctx: AppContext) {
     count: { description: "Reads the count.", input: { type: "object" }, read_only: true },
   },
   triggers: {
-    hourly: { schedule: { cron: "0 * * * *", tz: "UTC" } },
+    hourly: { schedule: { cron: "0 * * * *", timezone: "UTC" } },
     pushed: { webhook: { secret: "CAUDRA_TEST_TICKER_HOOK" } },
     hub: { webhook: { secret: "CAUDRA_TEST_TICKER_HOOK", scheme: "github" } },
   },
@@ -1273,7 +1273,7 @@ export async function count() {}
   tools: {
     noop: { description: "Does nothing.", input: { type: "object" }, read_only: true },
   },
-  triggers: { hourly: { schedule: { cron: "0 * * * *", tz: "UTC" } } },
+  triggers: { hourly: { schedule: { cron: "0 * * * *", timezone: "UTC" } } },
   uses: { sessions: { cwd: ["ROOT"] } },
 };
 
@@ -1290,7 +1290,7 @@ export async function on_hourly(_event: ScheduleEvent, ctx: AppContext) {
   tools: {
     noop: { description: "Does nothing.", input: { type: "object" }, read_only: true },
   },
-  triggers: { hourly: { schedule: { cron: "0 * * * *", tz: "UTC" } } },
+  triggers: { hourly: { schedule: { cron: "0 * * * *", timezone: "UTC" } } },
   uses: { sessions: { cwd: ["ROOT"] } },
 };
 

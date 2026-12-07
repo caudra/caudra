@@ -1308,9 +1308,9 @@ fn reach(lines: &mut Vec<String>, before: Option<&AppMeta>, next: &AppMeta) {
 /// When a trigger fires, as a prompt shows it.
 fn firing(trigger: &TriggerSpec) -> String {
     match &trigger.kind {
-        TriggerKind::Schedule { cron, tz } => format!(
+        TriggerKind::Schedule { cron, timezone } => format!(
             "schedule `{cron}` in {}",
-            tz.as_deref().unwrap_or(SYSTEM_ZONE)
+            timezone.as_deref().unwrap_or(SYSTEM_ZONE)
         ),
         TriggerKind::Webhook { secret, scheme } => {
             format!("webhook signed with {secret}, {} scheme", scheme.as_str())
@@ -2196,7 +2196,7 @@ mod tests {
             name: name.to_owned(),
             kind: TriggerKind::Schedule {
                 cron: cron.to_owned(),
-                tz: None,
+                timezone: None,
             },
         }
     }

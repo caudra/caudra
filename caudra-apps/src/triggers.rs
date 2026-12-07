@@ -284,8 +284,8 @@ fn commission_definition() -> String {
 /// zone, for a webhook its secret's name and scheme. A handler's code is no part of it.
 pub fn definition(trigger: &TriggerSpec) -> String {
     let defined = match &trigger.kind {
-        TriggerKind::Schedule { cron, tz } => {
-            json!({ EVENT_KIND: SCHEDULE, "cron": cron, "tz": tz })
+        TriggerKind::Schedule { cron, timezone } => {
+            json!({ EVENT_KIND: SCHEDULE, "cron": cron, "timezone": timezone })
         }
         TriggerKind::Webhook { secret, scheme } => {
             json!({ EVENT_KIND: trigger.kind.as_str(), "secret": secret, "scheme": scheme.as_str() })
@@ -768,14 +768,15 @@ impl Apps {
 
 /// The schedule of `trigger`, parsed, or why it does not parse; `None` for a webhook.
 fn parse_schedule(trigger: &TriggerSpec) -> Option<Result<(Cron, TimeZone), String>> {
-    let TriggerKind::Schedule { cron, tz } = &trigger.kind else {
+    let TriggerKind::Schedule { cron, timezone } = &trigger.kind else {
         return None;
     };
     Some(
         cron.parse::<Cron>()
             .map_err(|error| error.to_string())
             .and_then(|cron| {
-                let tz = resolve_timezone(tz.as_deref()).map_err(|error| error.to_string())?;
+                let tz =
+                    resolve_timezone(timezone.as_deref()).map_err(|error| error.to_string())?;
                 Ok((cron, tz))
             }),
     )

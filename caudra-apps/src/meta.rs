@@ -73,7 +73,7 @@ const FIELD_TRIGGERS: &str = "triggers";
 const FIELD_SCHEDULE: &str = "schedule";
 const FIELD_WEBHOOK: &str = "webhook";
 const FIELD_CRON: &str = "cron";
-const FIELD_TZ: &str = "tz";
+const FIELD_TIMEZONE: &str = "timezone";
 const FIELD_SECRET: &str = "secret";
 const FIELD_SESSIONS: &str = "sessions";
 const FIELD_CWD: &str = "cwd";
@@ -109,7 +109,7 @@ pub const STATE_VERSION_RANGE: &str = "must be a non-negative integer that fits 
 pub const INVALID_TRIGGER: &str =
     "must be a lowercase identifier: a letter, then letters, digits or `_`, at most 32 bytes";
 pub const TOO_MANY_TRIGGERS: &str = "holds more than 16 triggers";
-pub const TRIGGER_SHAPE: &str = "must be { schedule: { cron: \"0 9 * * mon-fri\", tz?: \"Europe/Berlin\" } } or { webhook: { secret: \"HOOK_SECRET\", scheme?: \"caudra\" | \"github\" } }";
+pub const TRIGGER_SHAPE: &str = "must be { schedule: { cron: \"0 9 * * mon-fri\", timezone?: \"Europe/Berlin\" } } or { webhook: { secret: \"HOOK_SECRET\", scheme?: \"caudra\" | \"github\" } }";
 pub const SESSIONS_SHAPE: &str = "must be { cwd?: [\"/absolute/root\"], message?: [\"@name\"] } with at least one of them: the directories a commissioned session may work under, and the sessions ctx.sessions.message may write to";
 pub const NO_ROOTS: &str = "must name at least one directory";
 pub const NO_TARGETS: &str = "must name at least one session";
@@ -201,8 +201,11 @@ pub struct TriggerSpec {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum TriggerKind {
-    /// A five-field cron expression, read in `tz` or the system zone.
-    Schedule { cron: String, tz: Option<String> },
+    /// A five-field cron expression, read in `timezone` or the system zone.
+    Schedule {
+        cron: String,
+        timezone: Option<String>,
+    },
     /// `POST /apps/webhooks/<app>/<trigger>`, signed with the secret named `secret` the way
     /// `scheme` signs.
     Webhook {
@@ -422,7 +425,7 @@ struct RawMeta {
 enum RawTrigger {
     Schedule {
         cron: String,
-        tz: Option<String>,
+        timezone: Option<String>,
     },
     Webhook {
         secret: String,
@@ -662,17 +665,17 @@ fn triggers(path: &str, given: Map<String, Value>) -> Result<Vec<TriggerSpec>, M
             let raw: RawTrigger =
                 serde_json::from_value(value).map_err(|_| invalid(&path, TRIGGER_SHAPE))?;
             let kind = match raw {
-                RawTrigger::Schedule { cron, tz } => {
+                RawTrigger::Schedule { cron, timezone } => {
                     let schedule = field(&path, FIELD_SCHEDULE);
                     cron.parse::<Cron>().map_err(|error| {
                         invalid(&field(&schedule, FIELD_CRON), error.to_string())
                     })?;
-                    if let Some(tz) = &tz {
-                        resolve_timezone(Some(tz)).map_err(|error| {
-                            invalid(&field(&schedule, FIELD_TZ), error.to_string())
+                    if let Some(zone) = &timezone {
+                        resolve_timezone(Some(zone)).map_err(|error| {
+                            invalid(&field(&schedule, FIELD_TIMEZONE), error.to_string())
                         })?;
                     }
-                    TriggerKind::Schedule { cron, tz }
+                    TriggerKind::Schedule { cron, timezone }
                 }
                 RawTrigger::Webhook { secret, scheme } => {
                     if !is_secret_name(&secret) {
@@ -1121,7 +1124,7 @@ mod tests {
         let source = format!(
             "{}\nexport async function on_nightly() {{}}\nexport async function on_ci() {{}}\n",
             with_tool(
-                ", triggers: { nightly: { schedule: { cron: \"@daily\", tz: \"UTC\" } }, ci: { webhook: { secret: \"CI_HOOK\", scheme: \"github\" } } }, uses: { sessions: { cwd: [\"/srv/work\"] } }"
+                ", triggers: { nightly: { schedule: { cron: \"@daily\", timezone: \"UTC\" } }, ci: { webhook: { secret: \"CI_HOOK\", scheme: \"github\" } } }, uses: { sessions: { cwd: [\"/srv/work\"] } }"
             )
         );
 
@@ -1134,7 +1137,7 @@ mod tests {
                     name: "nightly".to_owned(),
                     kind: TriggerKind::Schedule {
                         cron: "@daily".to_owned(),
-                        tz: Some("UTC".to_owned()),
+                        timezone: Some("UTC".to_owned()),
                     },
                 },
                 TriggerSpec {
@@ -1176,7 +1179,7 @@ mod tests {
     }
 
     #[test_case("{ cron: \"61 * * * *\" }", "meta.triggers.nightly.schedule.cron", "out of its range" ; "bad_cron")]
-    #[test_case("{ cron: \"@daily\", tz: \"Mars/Base\" }", "meta.triggers.nightly.schedule.tz", "Mars/Base" ; "unknown_zone")]
+    #[test_case("{ cron: \"@daily\", timezone: \"Mars/Base\" }", "meta.triggers.nightly.schedule.timezone", "Mars/Base" ; "unknown_zone")]
     fn an_invalid_schedule_says_why(schedule: &str, path: &str, mention: &str) {
         let (found_path, found_reason) = reason(&with_tool(&format!(
             ", triggers: {{ nightly: {{ schedule: {schedule} }} }}"

@@ -96,7 +96,7 @@ Each entry of `on` has a `kind`:
 | `work_finished` | group work this session published completes, fails, is cancelled, or pauses | `groups`, `states` |
 | `commission_finished` | a commission this session requested ends | `assignees`, `states` |
 
-`after` is at most 24 hours. Missed schedule occurrences, such as those while the session was closed, collapse into the latest one. `catch_up: "once"`, the default, fires it late, and `catch_up: "skip"` drops it.
+`after` is at most 24 hours. Missed schedule occurrences, such as those while the session was closed, collapse into the latest one. `catch_up: "once"`, the default, fires it late, and `catch_up: "skip"` drops it. An [app's schedule](/docs/apps/#schedules) has no `catch_up` key: `trigger_catch_up` under `[apps]` sets how many missed occurrences every app runs.
 
 `message_received` only reads the message, so the model still receives it. It ignores messages that other sessions' hooks sent, so two hooks cannot keep each other going. `from_hooks: true` lifts that.
 

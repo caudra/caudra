@@ -181,7 +181,7 @@ The header declares each trigger, and `app.ts` exports its handler as `on_<trigg
 export const meta = {
   // name, description, tools, uses
   triggers: {
-    poll: { schedule: { cron: "*/10 * * * *", tz: "Europe/Berlin" } },
+    poll: { schedule: { cron: "*/10 * * * *", timezone: "Europe/Berlin" } },
     run_finished: { webhook: { secret: "CI_WATCH_HOOK", scheme: "github" } },
   },
 };
@@ -190,13 +190,13 @@ export async function on_poll(event: ScheduleEvent, ctx: AppContext) {}
 export async function on_run_finished(event: WebhookEvent, ctx: AppContext) {}
 ```
 
-A schedule takes a five-field cron expression. `tz` is an IANA time zone and defaults to the machine's. `apps.validate` refuses a trigger without its handler, and a handler without its trigger. A test case names a `trigger` in place of a `tool` to run the handler offline: a schedule's event fires at the test clock, and a webhook's carries the case's `event.headers` and `event.body`.
+A schedule takes a five-field cron expression. `timezone` is an IANA time zone and defaults to the machine's. `apps.validate` refuses a trigger without its handler, and a handler without its trigger. A test case names a `trigger` in place of a `tool` to run the handler offline: a schedule's event fires at the test clock, and a webhook's carries the case's `event.headers` and `event.body`.
 
 A handler runs as the trigger, with the connections and write methods that you approved when the app was published. Nobody is there to answer a prompt, so a write the publish did not grant is refused. A deny or an ask rule for the app in your global [permissions](/docs/permissions/) file refuses the whole run, timer and webhook runs alike, because no one can answer the ask. The run log records each refusal and the rule that caused it.
 
 ### Schedules
 
-Caudra records each occurrence of a schedule once. While `caudra serve` is stopped, schedules pause. When it starts again, the latest missed occurrence runs. Caudra records the one before it as skipped, and that one entry stands for every older missed occurrence. `trigger_catch_up` under `[apps]` sets how many of the latest missed occurrences run, from 1 to 24. When runs took so long that occurrences fell behind while the server ran, the skipped entry says so.
+Caudra records each occurrence of a schedule once. While `caudra serve` is stopped, schedules pause. When it starts again, the latest missed occurrence runs. Caudra records the one before it as skipped, and that one entry stands for every older missed occurrence. `trigger_catch_up` under `[apps]` sets how many of the latest missed occurrences run, from 1 to 24. The server-wide count applies to every app. A [hook](/docs/hooks/#events) sets `catch_up` on each schedule instead, to fire the latest missed time or skip it. When runs took so long that occurrences fell behind while the server ran, the skipped entry says so.
 
 A schedule never reaches back before its current definition became active. Publishing a changed cron expression or time zone, or rolling back to a revision with another, starts counting from then.
 

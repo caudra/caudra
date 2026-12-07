@@ -88,7 +88,7 @@ const SOURCE: &str = r#"export const meta = {
     finished: { description: "Reads the last finished event.", input: { type: "object" }, read_only: true },
   },
   triggers: {
-    hourly: { schedule: { cron: "0 * * * *", tz: "UTC" } },
+    hourly: { schedule: { cron: "0 * * * *", timezone: "UTC" } },
     pushed: { webhook: { secret: "HOOK_SECRET", scheme: "github" } },
     signed: { webhook: { secret: "HOOK_SECRET" } },
   },

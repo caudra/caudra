@@ -74,7 +74,7 @@ const RUNS_PER_HOUR: u32 = 60;
 const DAY_MS: u64 = 86_400_000;
 const TRIAGE_USES: &str = "uses: { connections:";
 const TIMER_TRIGGER: &str =
-    "triggers: { morning: { schedule: { cron: \"0 9 * * *\", tz: \"UTC\" } } },";
+    "triggers: { morning: { schedule: { cron: \"0 9 * * *\", timezone: \"UTC\" } } },";
 const TIMER_HANDLER: &str = "\nexport async function on_morning(_event: ScheduleEvent, ctx: AppContext) {\n  return await nudge({ key: \"OPS-1\", text: \"Any news?\" }, ctx);\n}\n";
 
 const SOURCE: &str = r#"export const meta = {
