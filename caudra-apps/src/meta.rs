@@ -74,6 +74,10 @@ const FIELD_TZ: &str = "tz";
 const FIELD_SECRET: &str = "secret";
 const FIELD_SESSIONS: &str = "sessions";
 const FIELD_CWD: &str = "cwd";
+const FIELD_MESSAGE: &str = "message";
+const MESSAGING_PREFIX: char = '@';
+/// The longest messaging name, without its `@`.
+const MAX_MESSAGING_NAME_BYTES: usize = 32;
 
 pub const INVALID_NAME: &str =
     "must be a lowercase identifier: a letter, then letters, digits or `_`, at most 32 bytes";
@@ -103,9 +107,10 @@ pub const INVALID_TRIGGER: &str =
     "must be a lowercase identifier: a letter, then letters, digits or `_`, at most 32 bytes";
 pub const TOO_MANY_TRIGGERS: &str = "holds more than 16 triggers";
 pub const TRIGGER_SHAPE: &str = "must be { schedule: { cron: \"0 9 * * mon-fri\", tz?: \"Europe/Berlin\" } } or { webhook: { secret: \"HOOK_SECRET\", scheme?: \"caudra\" | \"github\" } }";
-pub const SESSIONS_SHAPE: &str =
-    "must be { cwd: [\"/absolute/root\"] }, the directories a commissioned session may work under";
+pub const SESSIONS_SHAPE: &str = "must be { cwd?: [\"/absolute/root\"], message?: [\"@name\"] } with at least one of them: the directories a commissioned session may work under, and the sessions ctx.sessions.message may write to";
 pub const NO_ROOTS: &str = "must name at least one directory";
+pub const NO_TARGETS: &str = "must name at least one session";
+pub const INVALID_TARGET: &str = "must be a session's messaging name such as @ci-watch: lowercase letters, digits and `-`, at most 32 after the `@`";
 pub const INVALID_ROOT: &str = "must be an absolute path without `.` or `..` components";
 pub const HANDLER_COLLISION: &str =
     "is also the handler of a trigger: rename the tool or the trigger";
@@ -274,12 +279,15 @@ pub struct Uses {
     pub sessions: Option<Sessions>,
 }
 
-/// What `ctx.sessions` may open.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+/// What `ctx.sessions` may reach.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct Sessions {
-    /// Absolute directories, each with no `.` or `..` component; a session works in one of
-    /// them or below.
+    /// Absolute directories, each with no `.` or `..` component; a commissioned session works in
+    /// one of them or below. Empty when the app commissions none.
     pub cwd: Vec<String>,
+    /// The messaging names, each with its `@`, of the sessions `ctx.sessions.message` may write
+    /// to. Empty when the app messages none.
+    pub message: Vec<String>,
 }
 
 /// A connection an app asks for: the name its tools use, the service, and the methods
@@ -387,7 +395,8 @@ enum RawTrigger {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawSessions {
-    cwd: Vec<String>,
+    cwd: Option<Vec<String>>,
+    message: Option<Vec<String>>,
 }
 
 #[derive(Deserialize)]
@@ -673,21 +682,53 @@ fn parse_uses(path: &str, value: Value) -> Result<Uses, MetaError> {
     })
 }
 
-/// `meta.uses.sessions`: the roots a commissioned session may work under.
+/// `meta.uses.sessions`: the roots a commissioned session may work under, and the sessions a
+/// handler may message.
 fn parse_sessions(path: &str, value: Value) -> Result<Sessions, MetaError> {
     let raw: RawSessions =
         serde_json::from_value(value).map_err(|_| invalid(path, SESSIONS_SHAPE))?;
-    let path = field(path, FIELD_CWD);
-    if raw.cwd.is_empty() {
-        return Err(invalid(&path, NO_ROOTS));
+    if raw.cwd.is_none() && raw.message.is_none() {
+        return Err(invalid(path, SESSIONS_SHAPE));
     }
-    let cwd = entries(&path, raw.cwd, |path, root| {
+    let listed = |key: &str, given: Option<Vec<String>>, empty: &str| {
+        let path = field(path, key);
+        match given {
+            Some(given) if given.is_empty() => Err(invalid(&path, empty)),
+            given => Ok((path, given.unwrap_or_default())),
+        }
+    };
+    let (cwd_path, cwd) = listed(FIELD_CWD, raw.cwd, NO_ROOTS)?;
+    let cwd = entries(&cwd_path, cwd, |path, root| {
         match is_plain_absolute(&root) {
             true => Ok(root),
             false => Err(invalid(path, INVALID_ROOT)),
         }
     })?;
-    Ok(Sessions { cwd })
+    let (message_path, message) = listed(FIELD_MESSAGE, raw.message, NO_TARGETS)?;
+    let message = entries(
+        &message_path,
+        message,
+        |path, target| match is_messaging_name(&target) {
+            true => Ok(target),
+            false => Err(invalid(path, INVALID_TARGET)),
+        },
+    )?;
+    Ok(Sessions { cwd, message })
+}
+
+/// `@` and a session's messaging name: lowercase letters, digits and `-`, starting with a letter
+/// or digit, at most [`MAX_MESSAGING_NAME_BYTES`].
+pub fn is_messaging_name(target: &str) -> bool {
+    target.strip_prefix(MESSAGING_PREFIX).is_some_and(|name| {
+        name.len() <= MAX_MESSAGING_NAME_BYTES
+            && name
+                .bytes()
+                .next()
+                .is_some_and(|first| first.is_ascii_lowercase() || first.is_ascii_digit())
+            && name
+                .bytes()
+                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+    })
 }
 
 /// An absolute path written as its components: no `.` or `..` to resolve, and no repeated or
@@ -1054,7 +1095,8 @@ mod tests {
         assert_eq!(
             meta.uses.sessions,
             Some(Sessions {
-                cwd: vec!["/srv/work".to_owned()]
+                cwd: vec!["/srv/work".to_owned()],
+                message: Vec::new(),
             })
         );
     }
@@ -1068,6 +1110,11 @@ mod tests {
     #[test_case(", uses: { sessions: { cwd: [\"work\"] } }", "meta.uses.sessions.cwd[0]", INVALID_ROOT ; "relative_root")]
     #[test_case(", uses: { sessions: { cwd: [\"/srv/../etc\"] } }", "meta.uses.sessions.cwd[0]", INVALID_ROOT ; "parent_in_root")]
     #[test_case(", uses: { sessions: { cwd: [\"/srv/./work\"] } }", "meta.uses.sessions.cwd[0]", INVALID_ROOT ; "dot_in_root")]
+    #[test_case(", uses: { sessions: {} }", "meta.uses.sessions", SESSIONS_SHAPE ; "neither_cwd_nor_message")]
+    #[test_case(", uses: { sessions: { message: [] } }", "meta.uses.sessions.message", NO_TARGETS ; "no_targets")]
+    #[test_case(", uses: { sessions: { message: [\"ci-watch\"] } }", "meta.uses.sessions.message[0]", INVALID_TARGET ; "target_without_its_at")]
+    #[test_case(", uses: { sessions: { message: [\"@CI\"] } }", "meta.uses.sessions.message[0]", INVALID_TARGET ; "upper_case_target")]
+    #[test_case(", uses: { sessions: { message: [\"@ci\", \"@ci\"] } }", "meta.uses.sessions.message[1]", DUPLICATE_ENTRY ; "duplicate_target")]
     fn an_invalid_trigger_names_its_path(extra: &str, path: &str, expected: &str) {
         let (found_path, found_reason) = reason(&with_tool(extra));
         assert_eq!(found_path, path);

@@ -26,6 +26,9 @@
 //! [`MAX_WORKING_COMMISSIONS`] commissioned sessions work at once: one counts while its first
 //! turn runs, and stops counting once that turn ends or waits on an answer. One whose connection
 //! was lost counts until the server sees its turn stop.
+//!
+//! A handler's message goes to the hub as mail from the app, which the receiving session's
+//! inbound policy holds or lets in, as it does mail from a script.
 
 use std::collections::HashMap;
 use std::fs;
@@ -48,8 +51,8 @@ use caudra_apps::host::StopHandle;
 use caudra_apps::webhook::{Delivery, MAX_BODY_BYTES, has_envelope};
 use caudra_apps::{
     AppHost, Apps, CommissionFailure, CommissionRequest, ConnectionAnswer, ConnectionCall,
-    FailureKind, Fired, HostFailure, HttpAnswer, OutboundRequest, Received, Secret, ToolSpec,
-    TriggerPolicy, Unreceived,
+    FailureKind, Fired, HostFailure, HttpAnswer, MessageRequest, OutboundRequest, Received, Secret,
+    ToolSpec, TriggerPolicy, Unreceived,
 };
 use caudra_config::load_global_permissions;
 use caudra_storage::StateDir;
@@ -66,6 +69,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::acp_socket::{AcpInput, AcpOutput, SOCKET_LIMITS};
 use crate::events::StatusFeed;
+use crate::mail_ingress::MailIngress;
 use crate::routes::AppState;
 
 pub(crate) const HOOK_PATH: &str = "/apps/hooks/{app}/{trigger}";
@@ -127,6 +131,11 @@ pub(crate) const OPEN_TIMED_OUT: &str = "the session host did not answer in time
 pub(crate) const STOPPED: &str = "the server is stopping";
 pub(crate) const UNKNOWN_OPENING: &str =
     "the session may have opened, or taken its prompt, before the commission gave up";
+pub(crate) const NO_MAIL: &str =
+    "agent messaging is off on this server, so it delivers no messages";
+pub(crate) const MESSAGE_REFUSED: &str = "the hub did not take the message";
+pub(crate) const UNKNOWN_DELIVERY: &str =
+    "the message may have reached the hub before the call gave up";
 const FAILED: &str = "the delivery verified and was not recorded";
 
 /// The commissioned sessions on their first turn, which a [`Working`] counts.
@@ -493,10 +502,11 @@ fn refusal(error: &Value) -> String {
     }
 }
 
-/// A trigger handler's host: the web UI's, which opens sessions besides.
+/// A trigger handler's host: the web UI's, which opens and messages sessions besides.
 struct TriggerHost<'a> {
     host: AgentAppHost,
     commissioner: &'a Commissioner,
+    mail: Option<&'a MailIngress>,
     cancel: CancelToken,
     app: &'a str,
     trigger: &'a str,
@@ -522,6 +532,40 @@ impl AppHost for TriggerHost<'_> {
     fn commission(&self, request: CommissionRequest) -> Result<String, CommissionFailure> {
         self.commissioner
             .commission(self.app, self.trigger, request, &self.cancel)
+    }
+
+    fn message(&self, request: MessageRequest) -> Result<String, HostFailure> {
+        let mail = self
+            .mail
+            .ok_or_else(|| HostFailure::new(FailureKind::Unavailable, NO_MAIL))?;
+        if self.cancel.is_cancelled() {
+            return Err(HostFailure::new(FailureKind::Unavailable, STOPPED));
+        }
+        let admitting = mail.admit_from_app(self.app, &request.target, &request.text);
+        let admitted = self.commissioner.runtime.block_on(async {
+            tokio::select! {
+                admitted = tokio::time::timeout(request.timeout, admitting) => admitted.ok(),
+                () = self.cancel.cancelled() => None,
+            }
+        });
+        let (app, trigger, target) = (self.app, self.trigger, &request.target);
+        match admitted {
+            Some(Ok(status)) => {
+                tracing::info!(%app, %trigger, %target, %status, "an app's handler messaged a session");
+                Ok(status)
+            }
+            Some(Err(reason)) => {
+                tracing::info!(%app, %trigger, %target, %reason, "the hub refused an app's message");
+                Err(HostFailure::new(
+                    FailureKind::Refused,
+                    format!("{MESSAGE_REFUSED}: {reason}"),
+                ))
+            }
+            None => Err(HostFailure::new(
+                FailureKind::UnknownOutcome,
+                UNKNOWN_DELIVERY,
+            )),
+        }
     }
 
     fn watch(&self, stop: StopHandle) {
@@ -568,6 +612,7 @@ struct RouteWindow {
 pub(crate) struct Triggers {
     state_dir: StateDir,
     commissioner: Commissioner,
+    mail: Option<Arc<MailIngress>>,
     holder: String,
     /// When this server started, unix milliseconds: a schedule missed before it was missed
     /// while no server ran.
@@ -578,10 +623,15 @@ pub(crate) struct Triggers {
 }
 
 impl Triggers {
-    pub(crate) fn new(state_dir: StateDir, commissioner: Commissioner) -> Self {
+    pub(crate) fn new(
+        state_dir: StateDir,
+        commissioner: Commissioner,
+        mail: Option<Arc<MailIngress>>,
+    ) -> Self {
         Self {
             state_dir,
             commissioner,
+            mail,
             holder: format!("{HOLDER_PREFIX}{}", process::id()),
             started_at: now_ms(),
             received: Notify::new(),
@@ -659,6 +709,7 @@ impl Triggers {
                     cancel.clone(),
                 ),
                 commissioner: &self.commissioner,
+                mail: self.mail.as_deref(),
                 cancel: cancel.clone(),
                 app: &occurrence.app,
                 trigger: &occurrence.trigger,
@@ -887,23 +938,28 @@ mod tests {
     #[cfg(windows)]
     use std::os::windows::fs::symlink_dir as link_dir;
     use std::path::{Path, PathBuf};
+    use std::sync::Arc;
     use std::sync::mpsc::{self, Receiver, Sender};
     use std::thread;
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
     use axum::response::IntoResponse;
+    use caudra_agent::AgentMode;
     use caudra_agent::apps::shared;
     use caudra_agent::cancel::CancelToken;
     use caudra_agent::code::apps::TRIGGER_ASKED;
+    use caudra_agent::peers::{PeerDescriptor, PeerHost, STATUS_HELD, STATUS_QUEUED};
     use caudra_apps::webhook::{
         HUB_SIGNATURE_HEADER, REPLAY_WINDOW_MS, SIGNATURE_HEADER, TIMESTAMP_HEADER,
         caudra_signature, hub_signature,
     };
     use caudra_apps::{Apps, Bundle, CommissionFailure, CommissionRequest, FailureKind};
+    use caudra_config::InboundPolicy;
     use caudra_config::global_config_dir;
     use caudra_storage::StateDir;
     use caudra_storage::apps::{Principal, RunRecord, RunStatus};
     use caudra_storage::id::SessionId;
+    use caudra_storage::sessions::{PermissionMode, StoredInboundPolicy, StoredPeerControls};
     use caudra_terminal_host::status::PaneState;
     use futures_lite::future;
     use futures_lite::io::{AsyncBufReadExt, AsyncWriteExt};
@@ -922,9 +978,11 @@ mod tests {
         SESSION_DELETE, SESSION_NEW, SESSION_PROMPT, SESSION_RENAME, SET_CONFIG_OPTION, STOPPED,
         Triggers, UNKNOWN_OPENING, Unadmitted, Working, now_ms,
     };
-    use crate::Access;
     use crate::events::{Activity, StatusFeed};
-    use crate::test_server::{OWN_CONFIG_DONE, OWN_CONFIG_ENV, TestServer, in_own_config};
+    use crate::test_server::{
+        OWN_CONFIG_DONE, OWN_CONFIG_ENV, TestServer, in_own_config, private_dir,
+    };
+    use crate::{Access, Messaging};
 
     const APP: &str = "ticker";
     const OPENER: &str = "opener";
@@ -971,6 +1029,27 @@ mod tests {
     const ROUTE: &str = "ticker";
     const OTHER_ROUTE: &str = "other";
     const SOME_SIGNATURE: &str = "sha256=00";
+    const TELLER: &str = "teller";
+    const RECIPIENT: &str = "builder";
+    const UNFINISHED_RUN: &str = "the handler's run did not finish";
+    const RUN_POLL: Duration = Duration::from_millis(20);
+
+    const TELLER_SOURCE: &str = r#"export const meta = {
+  name: "teller",
+  description: "Tells a session where main moved.",
+  tools: {
+    noop: { description: "Does nothing.", input: { type: "object" }, read_only: true },
+  },
+  triggers: { pushed: { webhook: { secret: "CAUDRA_TEST_TICKER_HOOK" } } },
+  uses: { sessions: { message: ["@builder"] } },
+};
+
+export async function noop(_input: {}, _ctx: AppContext) {}
+
+export async function on_pushed(event: WebhookEvent, ctx: AppContext) {
+  return await ctx.sessions.message("@builder", `main moved to ${event.body.ref}`);
+}
+"#;
 
     const SOURCE: &str = r#"export const meta = {
   name: "ticker",
@@ -1519,6 +1598,7 @@ export async function on_hourly(_event: ScheduleEvent, ctx: AppContext) {
                 runtime.handle().clone(),
                 StatusFeed::default(),
             ),
+            None,
         );
 
         let pass = triggers.pass(now_ms() + 2 * HOUR_MS, &CancelToken::none());
@@ -1556,7 +1636,7 @@ export async function on_hourly(_event: ScheduleEvent, ctx: AppContext) {
                 ..Script::default()
             },
         );
-        let triggers = Triggers::new(state_dir, fake.commissioner);
+        let triggers = Triggers::new(state_dir, fake.commissioner, None);
         let (stop, cancel) = CancelToken::new();
         let (passed, passing) = mpsc::channel();
 
@@ -1588,6 +1668,7 @@ export async function on_hourly(_event: ScheduleEvent, ctx: AppContext) {
                 runtime.handle().clone(),
                 StatusFeed::default(),
             ),
+            None,
         );
         (state, triggers)
     }
@@ -1823,5 +1904,83 @@ export async function on_hourly(_event: ScheduleEvent, ctx: AppContext) {
         assert_eq!(hourly["kind"], SCHEDULE_KIND);
         assert!(hourly["next"].as_u64().unwrap() > now_ms());
         assert_eq!(pushed, json!({ "name": PUSHED, "kind": WEBHOOK_KIND }));
+    }
+
+    /// The first run of `app` once it finished, waiting for it at most [`HEARING_TIMEOUT`].
+    fn finished_run(apps: &Apps, app: &str) -> RunRecord {
+        let deadline = Instant::now() + HEARING_TIMEOUT;
+        loop {
+            if let Some(run) = trigger_runs(apps, app)
+                .into_iter()
+                .find(|run| run.status != RunStatus::Started)
+            {
+                return run;
+            }
+            assert!(Instant::now() < deadline, "{UNFINISHED_RUN}");
+            thread::sleep(RUN_POLL);
+        }
+    }
+
+    #[test_case(InboundPolicy::Accept, StoredInboundPolicy::Accept, STATUS_QUEUED, 0 ; "accept_lets_it_in")]
+    #[test_case(InboundPolicy::Hold, StoredInboundPolicy::Hold, STATUS_HELD, 1 ; "hold_keeps_it_for_the_user")]
+    fn a_handler_messages_a_session_under_its_inbound_policy(
+        inbound: InboundPolicy,
+        stored: StoredInboundPolicy,
+        status: &str,
+        held: usize,
+    ) {
+        if env::var_os(OWN_CONFIG_ENV).is_none() {
+            return in_own_config(
+                thread::current().name().unwrap(),
+                &[(SECRET_NAME, SECRET_VALUE)],
+            );
+        }
+        let peers = private_dir();
+        let host = PeerHost::unlinked_in(peers.path().to_owned(), Arc::default()).unwrap();
+        let server = TestServer::start_with_access(Access {
+            apps: true,
+            messaging: Some(Messaging {
+                host: Some(host.clone()),
+                config: Default::default(),
+            }),
+            ..Access::default()
+        });
+        let recipient = host
+            .register_with_controls(
+                PeerDescriptor {
+                    session_id: SessionId::generate(),
+                    name: RECIPIENT.into(),
+                    cwd: peers.path().to_owned(),
+                    mode: AgentMode::Build,
+                    permission_mode: PermissionMode::Ask,
+                    inbound,
+                    blocked: false,
+                    busy: false,
+                },
+                &Default::default(),
+                Some(StoredPeerControls {
+                    handle: Some(RECIPIENT.into()),
+                    inbound: Some(stored),
+                    ..Default::default()
+                }),
+            )
+            .unwrap();
+        recipient.claim_handle().unwrap();
+        let apps = shared(&server.state_dir).unwrap();
+        apps.publish(&bundle(TELLER_SOURCE), None, &[]).unwrap();
+
+        let path = format!("/apps/hooks/{TELLER}/{PUSHED}");
+        let (delivered, body) = deliver(&server, &path, Signing::Caudra(SECRET_VALUE));
+
+        assert_eq!(delivered, StatusCode::ACCEPTED, "{body}");
+        let run = finished_run(&apps, TELLER);
+        assert_eq!(run.status, RunStatus::Completed, "{:?}", run.outcome);
+        let effects: Value = serde_json::from_str(run.effects.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            effects,
+            json!([{ "kind": "message", "target": format!("@{RECIPIENT}"), "status": status }])
+        );
+        assert_eq!(recipient.held().len(), held);
+        println!("{OWN_CONFIG_DONE}");
     }
 }

@@ -168,18 +168,25 @@ interface CommissionOptions {
 }
 
 /**
- * Sessions a trigger's handler opens under `caudra serve`. Needs `sessions: { cwd: [...] }` in
- * `meta.uses`; a tool's call is refused.
+ * Sessions a trigger's handler reaches under `caudra serve`. A tool's call is refused.
  */
 interface AppSessions {
   /**
    * Opens an ordinary session in `cwd` with `prompt` as its first user message and answers its
-   * id once the prompt went in, without waiting for the work. The session is titled for the app
-   * and the trigger, runs in Ask mode under the user's permission rules, and asks the user as any
-   * session does. At most 3 per run, and 4 commissioned sessions on their first turn at once.
-   * The handler never hears how the session ended.
+   * id once the prompt went in, without waiting for the work. Needs `sessions: { cwd: [...] }` in
+   * `meta.uses`. The session is titled for the app and the trigger, runs in Ask mode under the
+   * user's permission rules, and asks the user as any session does. At most 3 per run, and 4
+   * commissioned sessions on their first turn at once.
    */
   commission(prompt: string, options: CommissionOptions): Promise<{ session: string }>;
+  /**
+   * Sends `text` into the session whose messaging name `session` is, such as `@ci-watch`, as mail
+   * from the app. Only the names `meta.uses.sessions.message` lists. The session's inbound policy
+   * holds the mail for the user or lets it in, and the session reads it as text from outside, not
+   * as the user's instructions. Answers how the hub took it, such as `queued` or `held`. At most 8
+   * per run, each at most 32 KiB.
+   */
+  message(session: string, text: string): Promise<{ status: string }>;
 }
 
 /** What a schedule trigger's handler receives. */

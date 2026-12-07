@@ -18,7 +18,8 @@
 //! A test names a `trigger` in place of a `tool` to run the trigger's handler with a synthetic
 //! event: a schedule's fires at the test clock, and a webhook's carries the test's
 //! `event.headers` and `event.body`. A handler's `ctx.sessions.commission` answers
-//! `test-session-<n>`, counting from 1, and opens nothing.
+//! `test-session-<n>`, counting from 1, and opens nothing. Its `ctx.sessions.message` answers
+//! `queued`, or what the test's `messages` script, and sends nothing.
 //!
 //! `expect.error` matches a substring of the call's error; `expect.state` checks the listed
 //! keys, `null` meaning absent. A secret resolves to `test-secret-<NAME>`. Each role is bound to
@@ -40,8 +41,8 @@ use crate::engine::{
 };
 use crate::host::{
     AppHost, CommissionFailure, CommissionRequest, ConnectionAnswer, ConnectionCall,
-    ConnectionReply, FailureKind, HostFailure, HttpAnswer, Method, Operation, OutboundRequest,
-    Secret,
+    ConnectionReply, FailureKind, HostFailure, HttpAnswer, MessageRequest, Method, Operation,
+    OutboundRequest, Secret,
 };
 use crate::meta::{AppMeta, ToolSpec, TriggerKind};
 use crate::state::Memory;
@@ -53,6 +54,9 @@ pub const TEST_NOW_MS: u64 = 1_767_225_600_000;
 pub const TEST_SECRET_PREFIX: &str = "test-secret-";
 pub const TEST_SESSION_PREFIX: &str = "test-session-";
 pub const SCRIPTED_FAILURE: &str = "the test fails this commission";
+pub const SCRIPTED_MESSAGE_FAILURE: &str = "the test fails this message";
+/// How a message the test does not script is taken.
+pub const TEST_MESSAGE_STATUS: &str = "queued";
 const EVENT_HEADERS: &str = "headers";
 const EVENT_BODY: &str = "body";
 const DEFAULT_STATUS: u16 = 200;
@@ -96,6 +100,9 @@ pub struct TestCase {
     /// How the host answers the handler's commissions, in order; one past the list opens.
     #[serde(default)]
     pub commissions: Vec<ScriptedCommission>,
+    /// How the host takes the handler's messages, in order; one past the list is queued.
+    #[serde(default)]
+    pub messages: Vec<ScriptedMessage>,
     #[serde(default)]
     pub expect: Expectation,
 }
@@ -104,6 +111,14 @@ pub struct TestCase {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ScriptedCommission {
+    pub error: Option<FailureKind>,
+}
+
+/// One message's answer: how the hub took it, or a failure of `error`'s kind.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScriptedMessage {
+    pub status: Option<String>,
     pub error: Option<FailureKind>,
 }
 
@@ -191,6 +206,7 @@ struct ScriptedHost {
     connections: Mutex<VecDeque<ConnectionExchange>>,
     problems: Mutex<Vec<String>>,
     commissions: Mutex<VecDeque<ScriptedCommission>>,
+    messages: Mutex<VecDeque<ScriptedMessage>>,
     opened: AtomicU32,
 }
 
@@ -284,6 +300,7 @@ fn run_case(program: &Program, case: TestCase, limits: &AppLimits) -> Vec<String
         connections: Mutex::new(case.connections.into()),
         problems: Mutex::default(),
         commissions: Mutex::new(case.commissions.into()),
+        messages: Mutex::new(case.messages.into()),
         opened: AtomicU32::default(),
     };
     let bindings = stand_ins(&program.meta().uses.connections);
@@ -526,5 +543,18 @@ impl AppHost for ScriptedHost {
         }
         let opened = self.opened.fetch_add(1, Ordering::Relaxed) + 1;
         Ok(format!("{TEST_SESSION_PREFIX}{opened}"))
+    }
+
+    fn message(&self, _request: MessageRequest) -> Result<String, HostFailure> {
+        let scripted = self
+            .messages
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pop_front()
+            .unwrap_or_default();
+        match (scripted.error, scripted.status) {
+            (Some(kind), _) => Err(HostFailure::new(kind, SCRIPTED_MESSAGE_FAILURE)),
+            (None, status) => Ok(status.unwrap_or_else(|| TEST_MESSAGE_STATUS.to_owned())),
+        }
     }
 }

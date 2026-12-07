@@ -50,6 +50,14 @@ pub trait AppHost: Send + Sync {
         Err(HostFailure::new(FailureKind::Unavailable, NO_SESSIONS).into())
     }
 
+    /// Delivers `request.text` into the session `request.target` names, as mail from the app that
+    /// the session's inbound policy holds or admits, and answers how the hub took it, such as
+    /// `queued` or `held`. Only `caudra serve` delivers one, for a trigger's handler. One that
+    /// gave up after the mail may have gone out fails as [`FailureKind::UnknownOutcome`].
+    fn message(&self, _request: MessageRequest) -> Result<String, HostFailure> {
+        Err(HostFailure::new(FailureKind::Unavailable, NO_MESSAGES))
+    }
+
     /// Receives the running call's stop handle; stopping it ends the call as cancelled.
     fn watch(&self, _stop: StopHandle) {}
 }
@@ -66,6 +74,17 @@ pub struct CommissionRequest {
     /// The directories `meta.uses.sessions.cwd` approved. The host holds `cwd` to them again
     /// once it resolved its links.
     pub roots: Vec<String>,
+    /// What the call's wall time has left.
+    pub timeout: Duration,
+}
+
+/// A message a trigger's handler sends into a session the app's header names. The text is the
+/// app's, which the session reads as mail from outside it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MessageRequest {
+    /// A messaging name with its `@`, which `meta.uses.sessions.message` names.
+    pub target: String,
+    pub text: String,
     /// What the call's wall time has left.
     pub timeout: Duration,
 }
@@ -89,6 +108,9 @@ impl From<HostFailure> for CommissionFailure {
 
 /// What a host that opens no sessions answers a commission.
 pub const NO_SESSIONS: &str = "only caudra serve opens sessions, for trigger handlers";
+
+/// What a host that delivers no messages answers a message.
+pub const NO_MESSAGES: &str = "only caudra serve delivers messages, for trigger handlers";
 
 /// A checked call through the connection a role is bound to.
 #[derive(Debug, Clone, PartialEq, Eq)]

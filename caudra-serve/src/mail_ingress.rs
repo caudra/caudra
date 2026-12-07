@@ -10,9 +10,9 @@ use caudra_agent::peers::hub::{
     ExternalSender, MailRouter, REQUEST_CONFLICT, REQUEST_IN_FLIGHT, SqliteMailStore,
 };
 use caudra_agent::peers::mail::SenderNode;
-use caudra_agent::peers::parse_handle_address;
 use caudra_agent::peers::script::parse_label;
 use caudra_agent::peers::topics::{parse_topic, pattern_matches};
+use caudra_agent::peers::{STATUS_UNKNOWN, parse_handle_address};
 use caudra_storage::StateDir;
 use caudra_storage::id::MailTokenId;
 use caudra_storage::mail_ingress::{
@@ -59,6 +59,8 @@ const DAILY_MESSAGES: &str = "daily_messages";
 const DAILY_BYTES: &str = "daily_bytes";
 pub(crate) const UNAVAILABLE: &str = "mail_unavailable";
 const NOT_FOUND: &str = "token_not_found";
+/// What mail from an app's handler is signed as, before the app's name.
+const APP_LABEL_PREFIX: &str = "app:";
 
 pub(crate) struct MailIngress {
     pub(crate) state: StateDir,
@@ -213,6 +215,34 @@ impl MailIngress {
                 .await?;
         }
         outcome
+    }
+}
+
+impl MailIngress {
+    /// Sends `text` from the app `app` to the session holding the messaging name `target`, as the
+    /// hub admits ingress mail: never held for the sender, so the recipient's inbound policy holds
+    /// it or lets it in, and read as mail from outside the session. Answers how the hub took it,
+    /// such as `queued` or `held`, or why it refused it.
+    pub(crate) async fn admit_from_app(
+        &self,
+        app: &str,
+        target: &str,
+        text: &str,
+    ) -> Result<String, String> {
+        let sender = ExternalSender {
+            label: format!("{APP_LABEL_PREFIX}{app}"),
+            token: None,
+            node: self.node.clone(),
+            hold: false,
+        };
+        let receipt = self
+            .router
+            .admit_external(&sender, target, text, None)
+            .await?;
+        Ok(receipt.answer.recipients.first().map_or_else(
+            || STATUS_UNKNOWN.to_owned(),
+            |recipient| recipient.status.clone(),
+        ))
     }
 }
 

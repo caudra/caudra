@@ -891,7 +891,7 @@ impl Server {
                 runtime.handle().clone(),
                 status,
             );
-            let triggers = Arc::new(Triggers::new(state_dir.clone(), commissioner));
+            let triggers = Arc::new(Triggers::new(state_dir.clone(), commissioner, mail.clone()));
             runtime.spawn(Arc::clone(&triggers).run(stop.clone()));
             triggers
         });

@@ -82,6 +82,7 @@ const CHANGE_MARKS: [char; 3] = ['+', '-', '~'];
 pub const TRIGGER_ASKED: &str = "a trigger cannot wait for an answer, and a rule asks before";
 /// What a prompt calls a directory trigger handlers may open sessions under.
 const SESSION_ROOT: &str = "sessions under";
+const SESSION_TARGET: &str = "messages to session";
 const SYSTEM_ZONE: &str = "the system time zone";
 
 const LIST: &str = "list";
@@ -1064,12 +1065,13 @@ fn change(
 
 /// Whether `next` may reach what `before` could not: an origin, a secret, a tool or a trigger it
 /// did not have, a tool that writes or destroys where it did not, a trigger that fires
-/// differently, or sessions it could not open.
+/// differently, or sessions it could not open or message.
 fn widens(before: &AppMeta, next: &AppMeta) -> bool {
     let gains = |old: &[String], new: &[String]| new.iter().any(|item| !old.contains(item));
     gains(&before.uses.http, &next.uses.http)
         || gains(&before.uses.secrets, &next.uses.secrets)
         || gains(&session_roots(before), &session_roots(next))
+        || gains(&session_targets(before), &session_targets(next))
         || next.tools.iter().any(|tool| {
             before
                 .tool(&tool.name)
@@ -1087,6 +1089,15 @@ fn session_roots(meta: &AppMeta) -> Vec<String> {
         .sessions
         .as_ref()
         .map(|sessions| sessions.cwd.clone())
+        .unwrap_or_default()
+}
+
+/// The sessions `meta`'s trigger handlers may message.
+fn session_targets(meta: &AppMeta) -> Vec<String> {
+    meta.uses
+        .sessions
+        .as_ref()
+        .map(|sessions| sessions.message.clone())
         .unwrap_or_default()
 }
 
@@ -1161,6 +1172,12 @@ fn reach(lines: &mut Vec<String>, before: Option<&AppMeta>, next: &AppMeta) {
         SESSION_ROOT,
         &set(before.map(session_roots).as_ref()),
         &set(Some(&session_roots(next))),
+    );
+    diff(
+        lines,
+        SESSION_TARGET,
+        &set(before.map(session_targets).as_ref()),
+        &set(Some(&session_targets(next))),
     );
     for trigger in &next.triggers {
         match before.and_then(|meta| meta.trigger(&trigger.name)) {
@@ -1901,6 +1918,8 @@ mod tests {
     const HOURLY: &str = "@hourly";
     const ROOT: &str = "/srv/work";
     const OTHER_ROOT: &str = "/srv/other";
+    const TARGET: &str = "@ci-watch";
+    const OTHER_TARGET: &str = "@deploys";
     const DIGEST: &str = "0123456789abcdef0123456789abcdef";
     const NEXT_DIGEST: &str = "fedcba9876543210fedcba9876543210";
     const ORIGIN: &str = "https://status.example.com";
@@ -2020,8 +2039,37 @@ mod tests {
         meta.triggers = triggers;
         meta.uses.sessions = (!roots.is_empty()).then(|| Sessions {
             cwd: roots.iter().map(|root| (*root).to_owned()).collect(),
+            message: Vec::new(),
         });
         meta
+    }
+
+    fn messaging(targets: &[&str]) -> AppMeta {
+        let mut meta = meta(APP, &[], &[], vec![spec(TOOL, false)]);
+        meta.uses.sessions = Some(Sessions {
+            cwd: Vec::new(),
+            message: targets.iter().map(|target| (*target).to_owned()).collect(),
+        });
+        meta
+    }
+
+    #[test_case(&[TARGET], false ; "the_same_session")]
+    #[test_case(&[TARGET, OTHER_TARGET], true ; "another_session")]
+    #[test_case(&[OTHER_TARGET], true ; "a_changed_session")]
+    #[test_case(&[], false ; "no_session")]
+    fn a_session_to_message_widens_a_revision(targets: &[&str], expected: bool) {
+        let before = messaging(&[TARGET]);
+        let next = messaging(targets);
+
+        let context = publish_context(&next, NEXT_DIGEST, Some((DIGEST, &before)), &[]);
+
+        assert_eq!(widens(&before, &next), expected);
+        for target in targets.iter().filter(|target| **target != TARGET) {
+            assert!(
+                context.contains(&format!("+ {SESSION_TARGET} {target}")),
+                "{context}"
+            );
+        }
     }
 
     #[test_case(vec![schedule(TRIGGER, DAILY)], &[ROOT], false ; "the_same_trigger")]

@@ -22,7 +22,7 @@ use workcell_js_runtime::{
 };
 
 use crate::connections;
-use crate::host::{AppHost, CommissionRequest, FailureKind, Method, Redactor};
+use crate::host::{AppHost, CommissionRequest, FailureKind, MessageRequest, Method, Redactor};
 use crate::http::{self, Refusal as HttpRefusal};
 use crate::meta::{AppMeta, MetaError, ToolSpec, Uses, compile_schema, parse_app};
 use crate::sessions;
@@ -58,6 +58,7 @@ const SYNC_HTTP: &str = "http";
 const SYNC_ROLES: &str = "roles";
 const SYNC_CONNECTION: &str = "connection";
 const SYNC_COMMISSION: &str = "commission";
+const SYNC_MESSAGE: &str = "message";
 
 pub const POLLS_EXCEEDED: &str = "the call used up its compute budget";
 pub const WALL_TIME_EXCEEDED: &str = "the call ran past its wall-time limit";
@@ -135,6 +136,18 @@ pub enum Effect {
         error: Option<FailureKind>,
         /// `unknown` when the session may have opened, or taken its prompt, before the call
         /// gave up on it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        outcome: Option<Outcome>,
+    },
+    /// A message a trigger's handler sent into a session. Never holds the text.
+    Message {
+        target: String,
+        /// How the hub took it, such as `queued` or `held`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        status: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<FailureKind>,
+        /// `unknown` when the message may have gone out before the call gave up on it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         outcome: Option<Outcome>,
     },
@@ -230,6 +243,7 @@ enum Outbound {
     Http(http::Pending),
     Connection(connections::Pending),
     Commission(CommissionRequest),
+    Message(MessageRequest),
 }
 
 /// What a `ctx` call came to: its reply, a failure the tool may catch, or the end of the call.
@@ -247,6 +261,7 @@ struct Shared {
     read_only: bool,
     handler: bool,
     commissions: u32,
+    messages: u32,
     limits: AppLimits,
     calls: u32,
     logs: Vec<String>,
@@ -483,6 +498,7 @@ pub(crate) fn execute(call: Call<'_>) -> Execution {
         read_only: tool.read_only,
         handler,
         commissions: 0,
+        messages: 0,
         limits: limits.clone(),
         calls: 0,
         logs: Vec::new(),
@@ -580,6 +596,7 @@ pub(crate) fn execute(call: Call<'_>) -> Execution {
                     error,
                     outcome,
                 },
+                message @ Effect::Message { .. } => message,
             })
             .collect(),
         logs: shared.logs.iter().map(|line| redactor.text(line)).collect(),
@@ -635,6 +652,7 @@ fn drive(
                 connections::perform(pending, host, time_left, redactor)
             }
             Outbound::Commission(request) => sessions::perform(request, host, time_left, redactor),
+            Outbound::Message(request) => sessions::deliver(request, host, time_left, redactor),
         };
         effects.push(performed.effect);
         if let Some(halt) = performed.halt {
@@ -803,6 +821,14 @@ impl Shared {
                     .map_err(refused)?;
                 self.commissions += 1;
                 self.pending.push_back(Outbound::Commission(request));
+                Ok(Value::Null)
+            }
+            SYNC_MESSAGE => {
+                let request =
+                    sessions::check_message(take(0), &self.uses, self.handler, self.messages)
+                        .map_err(refused)?;
+                self.messages += 1;
+                self.pending.push_back(Outbound::Message(request));
                 Ok(Value::Null)
             }
             other => Err(Refusal::Stop(

@@ -98,6 +98,7 @@
   const sessions = freeze({
     commission: (prompt, options) =>
       outbound("commission", { prompt, cwd: options?.cwd ?? null, model: options?.model ?? null }),
+    message: (session, text) => outbound("message", { session, text }),
   });
 
   const shown = (part) => (part !== null && typeof part === "object" ? stringify(part) : String(part));

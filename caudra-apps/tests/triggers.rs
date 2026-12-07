@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use caudra_apps::host::NO_MESSAGES;
 use caudra_apps::testing::TEST_NOW_MS;
 use caudra_apps::triggers::{BEHIND, LIMITED, REDEFINED, SKIPPED, TRIGGER_GONE, definition};
 use caudra_apps::webhook::{
@@ -14,8 +15,8 @@ use caudra_apps::webhook::{
 };
 use caudra_apps::{
     AppHost, AppLimits, Apps, Bundle, Caller, CommissionFailure, CommissionRequest, ErrorKind,
-    FailureKind, Fired, HostFailure, HttpAnswer, InvokeError, OutboundRequest, Received, Secret,
-    StoreError, ToolSpec, TriggerPolicy, Unreceived,
+    FailureKind, Fired, HostFailure, HttpAnswer, InvokeError, MessageRequest, OutboundRequest,
+    Received, Secret, StoreError, ToolSpec, TriggerPolicy, Unreceived,
 };
 use caudra_storage::StateDir;
 use caudra_storage::apps::{NewOccurrence, OccurrenceKind, OccurrenceStatus, Principal, RunStatus};
@@ -46,6 +47,9 @@ const PAGE: usize = 100;
 const CWD: &str = "/srv/work";
 const ROOT: &str = "/srv";
 const SESSION_PREFIX: &str = "session-";
+const TARGET: &str = "@ci-watch";
+const MESSAGE_TEXT: &str = "main is green again";
+const QUEUED: &str = "queued";
 const BODY: &[u8] = br#"{"ref":"refs/heads/main"}"#;
 const RECORDED_ONCE: &str = "a pass over the same instant must record nothing new";
 const RECEIPT: &str = "the occurrence must settle with the run's own status and state";
@@ -65,13 +69,14 @@ const SOURCE: &str = r#"export const meta = {
   tools: {
     count: { description: "Reads the count.", input: { type: "object" }, read_only: true },
     ask: { description: "Tries to open a session from a tool.", input: { type: "object" } },
+    tell: { description: "Tries to message a session from a tool.", input: { type: "object" } },
   },
   triggers: {
     hourly: { schedule: { cron: "0 * * * *", tz: "UTC" } },
     pushed: { webhook: { secret: "HOOK_SECRET", scheme: "github" } },
     signed: { webhook: { secret: "HOOK_SECRET" } },
   },
-  uses: { sessions: { cwd: ["/srv"] } },
+  uses: { sessions: { cwd: ["/srv"], message: ["@ci-watch"] } },
 };
 
 export async function count(_input: {}, ctx: AppContext) {
@@ -80,6 +85,10 @@ export async function count(_input: {}, ctx: AppContext) {
 
 export async function ask(_input: {}, ctx: AppContext) {
   return await ctx.sessions.commission("Look at this.", { cwd: "/srv/work" });
+}
+
+export async function tell(_input: {}, ctx: AppContext) {
+  return await ctx.sessions.message("@ci-watch", "Look at this.");
 }
 
 export async function on_hourly(event: ScheduleEvent, ctx: AppContext) {
@@ -92,6 +101,11 @@ export async function on_signed(event: WebhookEvent, ctx: AppContext) {
 }
 
 export async function on_pushed(event: WebhookEvent, ctx: AppContext) {
+  if (event.body.to) {
+    const told = await ctx.sessions.message(event.body.to, event.body.text);
+    await ctx.state.put("told", told.status);
+    return told;
+  }
   await ctx.state.put("pushed", event.body);
   const sessions: { session: string }[] = [];
   for (let opened = 0; opened < (event.body.sessions ?? 0); opened++) {
@@ -116,6 +130,7 @@ export async function count(_input: {}, ctx: AppContext) {
 
 struct Host {
     commissions: Mutex<Vec<CommissionRequest>>,
+    messages: Mutex<Vec<MessageRequest>>,
     without_secret: bool,
     now: AtomicU64,
 }
@@ -130,6 +145,7 @@ impl Host {
     fn at(now: u64) -> Self {
         Self {
             commissions: Mutex::default(),
+            messages: Mutex::default(),
             without_secret: false,
             now: AtomicU64::new(now),
         }
@@ -156,6 +172,28 @@ impl AppHost for Host {
         let mut commissions = lock(&self.commissions);
         commissions.push(request);
         Ok(format!("{SESSION_PREFIX}{}", commissions.len()))
+    }
+
+    fn message(&self, request: MessageRequest) -> Result<String, HostFailure> {
+        lock(&self.messages).push(request);
+        Ok(QUEUED.to_owned())
+    }
+}
+
+/// A host outside `caudra serve`, which delivers no messages.
+struct Elsewhere;
+
+impl AppHost for Elsewhere {
+    fn now_ms(&self) -> u64 {
+        TEST_NOW_MS
+    }
+
+    fn secret(&self, _name: &str) -> Result<Secret, HostFailure> {
+        Ok(Secret::new(String::from_utf8_lossy(SECRET_VALUE)))
+    }
+
+    fn send(&self, _request: OutboundRequest) -> Result<HttpAnswer, HostFailure> {
+        unreachable!("the ticker sends no requests")
     }
 }
 
@@ -858,4 +896,115 @@ fn a_denied_handler_is_refused_in_the_ledger_and_runs_nothing() {
     let run = fixture.apps.runs(APP, None, PAGE).unwrap().remove(1);
     assert_eq!(run.status, RunStatus::Refused, "{REFUSED_RUN}");
     assert!(run.outcome.unwrap().contains(DENIED), "{REFUSED_RUN}");
+}
+
+fn deliver_message(
+    fixture: &Fixture,
+    to: &str,
+    host: &dyn AppHost,
+) -> Vec<Result<Fired, InvokeError>> {
+    let body = json!({ "to": to, "text": MESSAGE_TEXT }).to_string();
+    let receiving = Host::default();
+    deliver(
+        fixture,
+        APP,
+        PUSHED,
+        &signed(body.as_bytes()),
+        body.as_bytes(),
+        &receiving,
+    )
+    .unwrap();
+    let terms = policy(CATCH_UP, RUNS_PER_HOUR);
+    fixture
+        .apps
+        .claim(HOLDER, TEST_NOW_MS, &terms, PAGE)
+        .unwrap()
+        .occurrences
+        .iter()
+        .map(|occurrence| {
+            fixture
+                .apps
+                .fire(occurrence, HOLDER, &terms, host, &allowed)
+        })
+        .collect()
+}
+
+#[test_case(TARGET ; "by_its_name")]
+#[test_case("ci-watch" ; "without_its_at")]
+fn a_handler_messages_a_session_its_header_names(to: &str) {
+    let fixture = Fixture::new();
+    let host = Host::default();
+
+    let fired = deliver_message(&fixture, to, &host);
+
+    let [Ok(Fired::Ran(invocation))] = &fired[..] else {
+        panic!("the handler must run, got {fired:?}");
+    };
+    assert_eq!(invocation.result, json!({ "status": QUEUED }));
+    let messages = lock(&host.messages);
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0].target, TARGET);
+    assert_eq!(messages[0].text, MESSAGE_TEXT);
+    assert!(messages[0].timeout > Duration::ZERO);
+    let run = fixture.apps.runs(APP, None, PAGE).unwrap().remove(0);
+    let effects: Value = serde_json::from_str(run.effects.as_deref().unwrap()).unwrap();
+    assert_eq!(
+        effects,
+        json!([{ "kind": "message", "target": TARGET, "status": QUEUED }])
+    );
+    assert!(!run.effects.unwrap().contains(MESSAGE_TEXT));
+}
+
+#[test_case("@other" ; "another_session")]
+#[test_case("@CI-WATCH" ; "not_a_messaging_name")]
+fn a_handler_may_not_message_a_session_its_header_does_not_name(to: &str) {
+    let fixture = Fixture::new();
+    let host = Host::default();
+
+    let fired = deliver_message(&fixture, to, &host);
+
+    assert!(
+        matches!(&fired[..], [Err(InvokeError::Failed { error, .. })] if error.kind == ErrorKind::Capability),
+        "{fired:?}"
+    );
+    assert!(lock(&host.messages).is_empty());
+}
+
+#[test]
+fn a_tool_may_not_message_a_session() {
+    let fixture = Fixture::new();
+    let host = Host::default();
+
+    let error = fixture
+        .apps
+        .invoke(
+            APP,
+            "tell",
+            json!({}),
+            &fixture.active(),
+            Caller {
+                principal: Principal::Session,
+                id: None,
+            },
+            &host,
+        )
+        .unwrap_err();
+
+    assert!(
+        matches!(&error, InvokeError::Failed { error, .. } if error.kind == ErrorKind::Capability),
+        "{error:?}"
+    );
+    assert!(lock(&host.messages).is_empty());
+}
+
+#[test]
+fn a_message_outside_serve_is_refused() {
+    let fixture = Fixture::new();
+
+    let fired = deliver_message(&fixture, TARGET, &Elsewhere);
+
+    assert!(
+        matches!(&fired[..], [Err(InvokeError::Failed { error, .. })] if error.message.contains(NO_MESSAGES)),
+        "{fired:?}"
+    );
 }
