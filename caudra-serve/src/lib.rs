@@ -175,7 +175,7 @@ pub use connect::{
     connect_enable, connect_forget, connect_location_change, connect_rotate,
     connect_rotation_preview, connect_status,
 };
-pub use console::{ReadyScreen, erase, print_line};
+pub use console::{PLAIN_HTTP, ReadyScreen, erase, print_line};
 pub use events::{Activity, MAX_LISTED_SUBAGENTS, StatusFeed};
 pub use instance::{Claim, HTTP_SCHEME, Instance, RECORD_FILE, Running, ServeRecord};
 #[cfg(unix)]
@@ -230,8 +230,8 @@ pub const PAIR_LINE: &str = "Open one of these links on the other device. A link
 pub const PAIR_SCREEN_LINE: &str = "Scan this code with the other device, or open the link there. The link signs in one device, once, within 5 minutes:";
 pub const PAIR_PROMPT: &str =
     "Type a number to show another interface's code, or press Enter to quit: ";
-/// What a started server prints under the QR code of its likeliest link.
-pub const PAIR_HINT: &str = "Run caudra serve pair to show another interface's code.";
+/// What a started server prints under the links for other devices.
+pub const PAIR_HINT: &str = "Run caudra serve pair for another interface's QR code, or for a new link once a device used one of these.";
 const SHOWN_MARKER: char = '*';
 const NO_INTERFACE: &str = "No interface has the name or address ";
 const CHOOSE_INTERFACE: &str = "Choose one of: ";
@@ -2633,8 +2633,10 @@ mod tests {
 
         let mut lines = ready.lines();
         assert_eq!(lines.next(), Some(READY_LINE));
-        let own = lines.next().expect(NO_OWN_LINK);
-        let (own_url, own_code) = own.split_once(LOGIN_FRAGMENT).expect(NO_OWN_LINK);
+        let own = lines.next().and_then(|line| line.split_whitespace().last());
+        let (own_url, own_code) = own
+            .and_then(|own| own.split_once(LOGIN_FRAGMENT))
+            .expect(NO_OWN_LINK);
         assert_eq!(own_url, url.to_string());
         let pair: Vec<&str> = lines.collect();
         let others: Vec<PairInterface> =
@@ -2642,8 +2644,8 @@ mod tests {
                 .into_iter()
                 .filter(|interface| !interface.address.ip().is_loopback())
                 .collect();
-        let expected = if others.is_empty() {
-            String::new()
+        if others.is_empty() {
+            assert!(pair.is_empty(), "{ready}");
         } else {
             let (_, pair_code) = pair
                 .get(1)
@@ -2652,9 +2654,15 @@ mod tests {
             assert_ne!(pair_code, own_code, "{SHARED_CODE}");
             assert_eq!(server.redeem(pair_code).status, StatusCode::OK);
             let code = LoginCode::try_from(pair_code.to_owned()).unwrap();
-            pair_lines(&code.pair_choices(&others, None))
-        };
-        assert_eq!(pair.join("\n"), expected);
+            for choice in code.pair_choices(&others, None) {
+                assert!(
+                    pair.iter()
+                        .any(|line| line.trim_start().starts_with(&choice.interface)
+                            && line.ends_with(&choice.url)),
+                    "{ready}"
+                );
+            }
+        }
         assert_eq!(server.redeem(own_code).status, StatusCode::OK);
     }
 
