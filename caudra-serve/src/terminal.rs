@@ -146,6 +146,9 @@ const START_SIZE: PtySize = PtySize {
     pixel_height: 0,
 };
 const MAX_DIMENSION: u16 = 1_000;
+/// How long after its first byte the page that comes first answers the
+/// queries in output no page received: as long as fish waits for them.
+const UNSEEN_ANSWER_WINDOW: Duration = Duration::from_secs(10);
 const TERM_VARIABLE: &str = "TERM";
 const TERM_VALUE: &str = "xterm-256color";
 const COLORTERM_VARIABLE: &str = "COLORTERM";
@@ -379,6 +382,103 @@ struct Output {
     /// Reads the requests to open a file, in a terminal a page started.
     scanner: Option<Scanner>,
     exited: bool,
+    /// Raw and sync sockets that read the output.
+    pages: usize,
+    /// The output no page received, while no socket reads it.
+    unseen: Option<Unseen>,
+}
+
+/// Output from `from` on, first written at `since`, if yet.
+#[derive(Debug, PartialEq)]
+struct Unseen {
+    from: u64,
+    since: Option<Instant>,
+}
+
+impl Unseen {
+    /// Where the page that took this answers the queries of a replay up to
+    /// `until`, when it is not too late to.
+    fn answerable(&self, until: u64, now: Instant) -> Option<u64> {
+        let since = self.since?;
+        (self.from < until && now.saturating_duration_since(since) <= UNSEEN_ANSWER_WINDOW)
+            .then_some(self.from)
+    }
+}
+
+impl Output {
+    /// Counts a page that reads output up to `until` from now on, and
+    /// takes the unseen output for it. Answers what the page leaves
+    /// unseen should it receive nothing more: what it took, or else the
+    /// output after `until`, or after where unseen output was to start,
+    /// which comes after `now`.
+    fn attend(&mut self, until: u64, now: Instant) -> Unseen {
+        self.pages += 1;
+        match self.unseen.take() {
+            Some(unseen) if unseen.since.is_some() => unseen,
+            unseen => Unseen {
+                from: unseen.map_or(until, |unseen| unseen.from.max(until)),
+                since: Some(now),
+            },
+        }
+    }
+
+    /// Stops counting a page that received the output up to `seen_until`.
+    /// After the last, what came after it is unseen, no earlier than the
+    /// page's `left` says.
+    fn release(&mut self, seen_until: u64, left: &Unseen) {
+        self.pages = self.pages.saturating_sub(1);
+        if self.pages > 0 {
+            return;
+        }
+        let end = self.ring.end_offset();
+        let from = seen_until.max(left.from);
+        self.unseen = Some(Unseen {
+            from,
+            since: left.since.filter(|_| end > from),
+        });
+    }
+
+    /// Counts only output from `from` on as unseen, as pages of an earlier
+    /// server received what came before.
+    #[cfg(unix)]
+    fn unseen_from(&mut self, from: u64) {
+        self.unseen = Some(Unseen { from, since: None });
+    }
+
+    /// Starts the unseen output's window at its first byte.
+    fn wrote(&mut self) {
+        let end = self.ring.end_offset();
+        if let Some(unseen) = &mut self.unseen
+            && unseen.since.is_none()
+            && end > unseen.from
+        {
+            unseen.since = Some(Instant::now());
+        }
+    }
+}
+
+/// A page's socket on a terminal's output, counted until it drops.
+struct Attended {
+    shared: Arc<Shared>,
+    /// The output the page received.
+    seen_until: u64,
+    left: Unseen,
+}
+
+impl Attended {
+    fn new(shared: &Arc<Shared>, left: Unseen) -> Self {
+        Self {
+            shared: Arc::clone(shared),
+            seen_until: left.from,
+            left,
+        }
+    }
+}
+
+impl Drop for Attended {
+    fn drop(&mut self) {
+        self.shared.output().release(self.seen_until, &self.left);
+    }
 }
 
 /// The screen the output drew, and the offset of the output it drew up to.
@@ -428,12 +528,30 @@ pub(crate) struct Resume {
     /// The program shows the alternate screen, which the replay may lack
     /// most of, so it is asked to draw it again.
     pub redraw: bool,
+    /// The bytes at the end of the replay that no page received, whose
+    /// queries the page answers.
+    pub unanswered: u64,
+}
+
+impl Resume {
+    /// A replay of the ring from `from` up to `until`.
+    fn within(from: u64, until: u64) -> Self {
+        Self {
+            from,
+            until,
+            truncated: false,
+            restore: Vec::new(),
+            redraw: false,
+            unanswered: 0,
+        }
+    }
 }
 
 #[derive(Serialize)]
 struct Resumed {
     cursor: u64,
     truncated: bool,
+    unanswered: u64,
 }
 
 /// The output the reader thread writes and the sockets read, the screen it
@@ -464,6 +582,11 @@ impl Shared {
                 boundaries: Boundaries::default(),
                 scanner: None,
                 exited: false,
+                pages: 0,
+                unseen: Some(Unseen {
+                    from: 0,
+                    since: None,
+                }),
             }),
             screen: Mutex::new(Drawing {
                 drawn: None,
@@ -506,6 +629,7 @@ impl Shared {
             }
             let start = held.ring.start_offset();
             held.boundaries.forget_before(start);
+            held.wrote();
             held.ring.end_offset()
         };
         self.changes.send_replace(());
@@ -534,37 +658,60 @@ impl Shared {
     }
 
     /// Keeps the screen drawn until the watch drops, starting it when no
-    /// other sync socket shows it, and says whether the program should draw
-    /// it again.
-    fn watch_screen(self: &Arc<Self>) -> (ScreenWatch, bool) {
+    /// other sync socket shows it. Says whether the program should draw it
+    /// again, and the number of the first pass-through item of the unseen
+    /// output whose queries the socket's page answers.
+    fn watch_screen(self: &Arc<Self>) -> (ScreenWatch, bool, Option<u64>) {
+        let now = Instant::now();
         let mut drawing = self.screen();
         drawing.watchers += 1;
-        let redraw = drawing.drawn.is_none() && self.start_screen(&mut drawing);
-        (ScreenWatch(Arc::clone(self)), redraw)
+        let (left, redraw, unseen_queries) = if drawing.drawn.is_none() {
+            self.start_screen(&mut drawing, now)
+        } else {
+            let mut output = self.output();
+            let end = output.ring.end_offset();
+            (output.attend(end, now), false, None)
+        };
+        (
+            ScreenWatch(Attended::new(self, left)),
+            redraw,
+            unseen_queries,
+        )
     }
 
     /// Draws a copy of what the ring holds from its first place outside any
     /// sequence, with the modes there, taken under a brief hold of the
-    /// ring, with only the screen's lock held while it draws. Says whether
-    /// the ring lacks output of the alternate screen the program shows.
-    fn start_screen(&self, drawing: &mut Drawing) -> bool {
-        let (held, at, redraw) = {
-            let output = self.output();
+    /// ring, with only the screen's lock held while it draws, for a page
+    /// that attends from now on. Answers what the page leaves unseen,
+    /// whether the ring lacks output of the alternate screen the program
+    /// shows, and where the pass-through of the unseen output it took
+    /// starts.
+    fn start_screen(&self, drawing: &mut Drawing, now: Instant) -> (Unseen, bool, Option<u64>) {
+        let (left, held, split, at, redraw) = {
+            let mut output = self.output();
+            let end = output.ring.end_offset();
+            let left = output.attend(end, now);
             let ring = &output.ring;
             let start = output.boundaries.start(ring.start_offset());
             let mut held = start.restore;
-            let len = usize::try_from(ring.end_offset() - start.at).unwrap_or(RING_BYTES);
+            let restored = held.len();
+            let len = usize::try_from(end - start.at).unwrap_or(RING_BYTES);
             ring.copy(start.at, len, &mut held);
-            (
-                held,
-                ring.end_offset(),
-                start.alternate && ring.start_offset() > 0,
-            )
+            let split = left.answerable(end, now).map(|from| {
+                usize::try_from(from.saturating_sub(start.at))
+                    .map_or(held.len(), |unseen_at| restored + unseen_at)
+                    .min(held.len())
+            });
+            let redraw = start.alternate && ring.start_offset() > 0;
+            (left, held, split, end, redraw)
         };
         let mut screen = Screen::new(drawing.size.rows, drawing.size.cols, drawing.pixels.clone());
-        screen.feed(&held);
+        let (seen, unseen) = held.split_at(split.unwrap_or(held.len()));
+        screen.feed(seen);
+        let unseen_queries = split.map(|_| screen.pending_end());
+        screen.feed(unseen);
         drawing.drawn = Some(Drawn { screen, at });
-        redraw
+        (left, redraw, unseen_queries)
     }
 
     fn finish(&self) {
@@ -584,30 +731,32 @@ impl Shared {
 
     /// A cursor of `None` asks for output from now on. One outside the ring
     /// replays what it holds from its first place outside any sequence.
-    fn resume(&self, cursor: Option<u64>) -> Resume {
-        let output = self.output();
+    /// Counts the page as one that attends from now on, and answers what it
+    /// leaves unseen too.
+    fn resume(&self, cursor: Option<u64>) -> (Resume, Unseen) {
+        let now = Instant::now();
+        let mut output = self.output();
         let (start, end) = (output.ring.start_offset(), output.ring.end_offset());
-        let (from, truncated) = match cursor {
-            None => (end, false),
-            Some(cursor) if (start..=end).contains(&cursor) => (cursor, false),
+        let left = output.attend(end, now);
+        let mut resume = match cursor {
+            None => Resume::within(end, end),
+            Some(cursor) if (start..=end).contains(&cursor) => Resume::within(cursor, end),
             Some(_) => {
                 let start = output.boundaries.start(start);
-                return Resume {
+                Resume {
                     from: start.at,
                     until: end,
                     truncated: true,
                     restore: start.restore,
                     redraw: start.alternate,
-                };
+                    unanswered: 0,
+                }
             }
         };
-        Resume {
-            from,
-            until: end,
-            truncated,
-            restore: Vec::new(),
-            redraw: false,
-        }
+        resume.unanswered = left
+            .answerable(end, now)
+            .map_or(0, |from| end.saturating_sub(from.max(resume.from)));
+        (resume, left)
     }
 
     /// Asks the program to draw its screen again, as a program on the
@@ -718,12 +867,14 @@ impl Shared {
     }
 }
 
-/// A sync socket's hold on its terminal's screen.
-struct ScreenWatch(Arc<Shared>);
+/// A sync socket's hold on its terminal's screen, which lets go of the
+/// screen before the socket stops counting as a page, so a page that comes
+/// once none is left starts the screen afresh.
+struct ScreenWatch(Attended);
 
 impl Drop for ScreenWatch {
     fn drop(&mut self) {
-        let mut drawing = self.0.screen();
+        let mut drawing = self.0.shared.screen();
         drawing.watchers -= 1;
         if drawing.watchers == 0 {
             drawing.drawn = None;
@@ -2771,7 +2922,8 @@ async fn pump<S: SocketRead + SocketWrite + Unpin>(
     link: &mut PageLink,
 ) -> Option<CloseCode> {
     let mut changes = shared.changes.subscribe();
-    let resume = shared.resume(cursor);
+    let (resume, left) = shared.resume(cursor);
+    let mut attended = Attended::new(shared, left);
     if resume.redraw {
         task::spawn(Arc::clone(shared).redraw());
     }
@@ -2812,6 +2964,7 @@ async fn pump<S: SocketRead + SocketWrite + Unpin>(
                 control_frame(&Resumed {
                     cursor,
                     truncated: resume.truncated,
+                    unanswered: resume.unanswered,
                 })
             }
             Reading::Idle { exited: true } => return Some(CloseCode::from(EXITED_CLOSE)),
@@ -2831,6 +2984,9 @@ async fn pump<S: SocketRead + SocketWrite + Unpin>(
         if !deliver(sink, message, limits, ended).await {
             return None;
         }
+        if !replaying {
+            attended.seen_until = cursor;
+        }
     }
 }
 
@@ -2847,14 +3003,16 @@ async fn sync_pump<S: SocketRead + SocketWrite + Unpin>(
     acks: &mut watch::Receiver<(u32, Instant)>,
 ) -> Option<CloseCode> {
     let watching = Arc::clone(shared);
-    let Ok((_watch, redraw)) = task::spawn_blocking(move || watching.watch_screen()).await else {
+    let Ok((mut watch, redraw, unseen_queries)) =
+        task::spawn_blocking(move || watching.watch_screen()).await
+    else {
         return Some(CloseCode::Error);
     };
     if redraw {
         task::spawn(Arc::clone(shared).redraw());
     }
     let mut changes = shared.screen_changes.subscribe();
-    let mut syncing = Syncing::default();
+    let mut syncing = Syncing::answering(unseen_queries);
     let mut next_ping = time::Instant::now() + limits.ping_interval;
     loop {
         if time::Instant::now() >= next_ping {
@@ -2881,6 +3039,7 @@ async fn sync_pump<S: SocketRead + SocketWrite + Unpin>(
                         return None;
                     }
                 }
+                watch.0.seen_until = frame.at;
                 (true, None, false)
             }
             Poll::Wait(deadline) => (false, deadline, true),
@@ -3663,6 +3822,9 @@ mod tests {
     const REPLAY_CHUNKS: usize = 4;
     const LIVE_OUTPUT: &[u8] = b"live";
     const PASTE_ON: &[u8] = b"\x1b[?2004h";
+    const DEVICE_ATTRIBUTES: &[u8] = b"\x1b[c";
+    const SECONDARY_ATTRIBUTES: &[u8] = b"\x1b[>c";
+    const UNANSWERED_FIELD: &str = "unanswered";
     const TOUCHES: &str = "touch";
     const START_FAILED: &str = "no pseudo terminal";
     /// Leaves the terminal's session holding the terminal in raw mode, so it
@@ -4279,7 +4441,7 @@ mod tests {
 
         let (from, truncated) = expected;
         assert_eq!(
-            shared.resume(cursor),
+            shared.resume(cursor).0,
             Resume {
                 from,
                 until: end,
@@ -4290,6 +4452,7 @@ mod tests {
                     Vec::new()
                 },
                 redraw: false,
+                unanswered: end - from,
             }
         );
     }
@@ -4411,7 +4574,7 @@ mod tests {
             };
             let reader_waited = !reader.is_finished();
             let sync_woken_early = sync.has_changed().unwrap();
-            shared.start_screen(&mut drawing);
+            shared.start_screen(&mut drawing, Instant::now());
             drop(drawing);
             reader.join().unwrap();
             (read, reader_waited, sync_woken_early)
@@ -4434,6 +4597,142 @@ mod tests {
         shared.push(&stream(RING_BYTES + ODD_WRITE));
 
         assert!(matches!(shared.read(0, u64::MAX), Reading::Behind));
+    }
+
+    #[test]
+    fn only_the_first_page_answers_the_output_no_page_received() {
+        let shared = Arc::new(Shared::new());
+        shared.push(DEVICE_ATTRIBUTES);
+
+        let (first, left) = shared.resume(Some(0));
+        let _attended = Attended::new(&shared, left);
+        let (second, _) = shared.resume(Some(0));
+
+        assert_eq!(first.unanswered, DEVICE_ATTRIBUTES.len() as u64);
+        assert_eq!(second.unanswered, 0);
+    }
+
+    #[test]
+    fn a_page_that_asked_for_output_from_now_on_answers_nothing() {
+        let shared = Shared::new();
+        shared.push(DEVICE_ATTRIBUTES);
+
+        assert_eq!(shared.resume(None).0.unanswered, 0);
+    }
+
+    #[test]
+    fn a_page_that_leaves_before_any_output_leaves_all_of_it_unseen() {
+        let shared = Arc::new(Shared::new());
+        let (resume, left) = shared.resume(Some(0));
+        drop(Attended::new(&shared, left));
+
+        assert_eq!(resume.unanswered, 0);
+        assert_eq!(
+            shared.output().unseen,
+            Some(Unseen {
+                from: 0,
+                since: None
+            })
+        );
+    }
+
+    #[test_case(UNSEEN_ANSWER_WINDOW, Some(0) ; "within_the_window")]
+    #[test_case(UNSEEN_ANSWER_WINDOW + Duration::from_millis(1), None ; "past_the_window")]
+    fn a_page_answers_unseen_output_only_within_the_window_of_its_first_byte(
+        after: Duration,
+        answers: Option<u64>,
+    ) {
+        let shared = Shared::new();
+        shared.push(DEVICE_ATTRIBUTES);
+        let mut output = shared.output();
+        let since = output.unseen.as_ref().unwrap().since.unwrap();
+        let end = output.ring.end_offset();
+
+        let left = output.attend(end, since + after);
+
+        assert_eq!(left.answerable(end, since + after), answers);
+    }
+
+    #[test]
+    fn once_the_last_page_leaves_the_output_after_what_it_received_is_unseen() {
+        let shared = Arc::new(Shared::new());
+        shared.push(LIVE_OUTPUT);
+        let (_, left) = shared.resume(Some(0));
+        let mut attended = Attended::new(&shared, left);
+        attended.seen_until = LIVE_OUTPUT.len() as u64;
+        let (_, other) = shared.resume(None);
+        let mut staying = Attended::new(&shared, other);
+
+        drop(attended);
+        shared.push(DEVICE_ATTRIBUTES);
+        let unseen_while_one_stayed = shared.output().unseen.is_some();
+        staying.seen_until = shared.end_offset();
+        drop(staying);
+        shared.push(DEVICE_ATTRIBUTES);
+        let (resume, _) = shared.resume(Some(0));
+
+        assert!(!unseen_while_one_stayed);
+        assert_eq!(resume.unanswered, DEVICE_ATTRIBUTES.len() as u64);
+    }
+
+    #[test]
+    fn a_page_that_left_inside_its_replay_leaves_what_it_took_unseen() {
+        let shared = Arc::new(Shared::new());
+        shared.push(DEVICE_ATTRIBUTES);
+        let (_, left) = shared.resume(Some(0));
+
+        drop(Attended::new(&shared, left));
+        let (resume, _) = shared.resume(Some(0));
+
+        assert_eq!(resume.unanswered, DEVICE_ATTRIBUTES.len() as u64);
+    }
+
+    #[test]
+    fn a_truncated_replay_answers_the_ring_but_not_the_modes_restored_before_it() {
+        let shared = Shared::new();
+        let text = vec![b'x'; RING_BYTES + ODD_WRITE - PASTE_ON.len()];
+        shared.push(&[PASTE_ON, &text].concat());
+
+        let (resume, _) = shared.resume(Some(0));
+
+        assert!(resume.truncated);
+        assert_eq!(resume.restore, PASTE_ON);
+        assert_eq!(resume.unanswered, resume.until - resume.from);
+    }
+
+    #[test]
+    fn a_sync_page_that_starts_the_screen_answers_only_the_queries_no_page_received() {
+        let shared = Arc::new(Shared::new());
+        shared.push(DEVICE_ATTRIBUTES);
+        let (_, left) = shared.resume(Some(0));
+        let mut raw = Attended::new(&shared, left);
+        raw.seen_until = DEVICE_ATTRIBUTES.len() as u64;
+        drop(raw);
+        shared.push(SECONDARY_ATTRIBUTES);
+
+        let (_watch, _, unseen_queries) = shared.watch_screen();
+        let drawing = shared.screen();
+        let drawn = drawing.drawn.as_ref().unwrap();
+        let Poll::Frame(frame) =
+            Syncing::answering(unseen_queries).poll(&drawn.screen, drawn.at, Instant::now(), false)
+        else {
+            panic!("a new sync page got no frame");
+        };
+
+        assert_eq!(times_in(&frame.body, SECONDARY_ATTRIBUTES), 1);
+        assert_eq!(times_in(&frame.body, DEVICE_ATTRIBUTES), 0);
+    }
+
+    #[test]
+    fn a_sync_page_that_joins_a_shown_screen_answers_nothing_before_it() {
+        let shared = Arc::new(Shared::new());
+        let _first = shared.watch_screen();
+        shared.push(DEVICE_ATTRIBUTES);
+
+        let (_second, _, unseen_queries) = shared.watch_screen();
+
+        assert_eq!(unseen_queries, None);
+        assert_eq!(times_in(&first_frame(&shared), DEVICE_ATTRIBUTES), 0);
     }
 
     impl From<Bytes> for Input {
@@ -4827,9 +5126,12 @@ mod tests {
         rig.read_until(&mut second, &mut resumed, |page| page.resumed.is_some());
 
         let (control, _) = resumed.resumed.as_ref().unwrap();
+        let (first_control, first_replayed) = seen.resumed.as_ref().unwrap();
         assert_eq!(resumed.replayed(), &seen.output[after_first_word..]);
         assert_eq!(control["cursor"], seen.output.len() as u64);
         assert_eq!(control["truncated"], false);
+        assert_eq!(first_control[UNANSWERED_FIELD], *first_replayed as u64);
+        assert_eq!(control[UNANSWERED_FIELD], 0);
     }
 
     #[test]
@@ -5980,7 +6282,7 @@ mod tests {
         let terminal = start_in(dir.path(), program(Some(&draws)));
         output_until(&terminal, |held| contains(held, PICTURE_DRAWN));
 
-        let resume = terminal.shared.resume(Some(0));
+        let (resume, _) = terminal.shared.resume(Some(0));
         let mut replay = Vec::new();
         let mut cursor = resume.from;
         while let Reading::Output(frame) = terminal.shared.read(cursor, resume.until) {

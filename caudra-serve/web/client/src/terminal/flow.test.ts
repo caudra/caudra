@@ -38,7 +38,7 @@ function run(flow: Flow, events: FlowEvent[]): [Flow, FlowEffect[]] {
 function pastHigh(): Flow {
   const [flow] = run(startFlow(), [
     { kind: "opened" },
-    { kind: "control", cursor: 0, truncated: false },
+    { kind: "control", cursor: 0, truncated: false, unanswered: 0 },
     ...Array.from({ length: FRAMES_PAST_HIGH }, () => output(0)),
   ])
   return flow
@@ -93,13 +93,36 @@ test("a dropped socket the screen drew for still waits out its backoff", () => {
 test("replayed output counts as undrawn as it arrives, and leaves the count with a socket that goes before it shows", () => {
   const replaying = run(startFlow(), [{ kind: "opened" }, ...Array.from({ length: REPLAY_FRAMES }, () => output(0))])[0]
   const [gone] = run(replaying, [{ kind: "closed", why: "behind" }])
-  const [shown, effects] = run(replaying, [{ kind: "control", cursor: LIVE_CURSOR, truncated: true }])
+  const [shown, effects] = run(replaying, [{ kind: "control", cursor: LIVE_CURSOR, truncated: true, unanswered: 0 }])
 
   expect(replaying.undrawn).toBe(REPLAY_FRAMES * FRAME_BYTES)
   expect(gone.undrawn).toBe(0)
   expect(kinds(effects)).toEqual(["reset", ...Array<FlowEffect["kind"]>(REPLAY_FRAMES).fill("show")])
   expect(shown.undrawn).toBe(REPLAY_FRAMES * FRAME_BYTES)
   expect(shown.cursor).toBe(LIVE_CURSOR)
+})
+
+/** Each effect's kind, or a show's length. */
+const lengths = (effects: FlowEffect[]) => effects.map((effect) => (effect.kind === "show" ? effect.output.length : effect.kind))
+
+test.each([
+  ["within a frame", FRAME_BYTES + 3, [FRAME_BYTES - 3, "answering", 3, FRAME_BYTES]],
+  ["at a frame's start", FRAME_BYTES, [FRAME_BYTES, "answering", FRAME_BYTES]],
+  ["across the whole replay", 2 * FRAME_BYTES, ["answering", FRAME_BYTES, FRAME_BYTES]],
+  ["nowhere", 0, [FRAME_BYTES, FRAME_BYTES]],
+] as const)("the replay's unanswered bytes follow an answering mark: %s", (_, unanswered, expected) => {
+  const replayed = run(startFlow(), [{ kind: "opened" }, output(0), output(1)])[0]
+  const [live, effects] = run(replayed, [{ kind: "control", cursor: LIVE_CURSOR, truncated: false, unanswered }])
+
+  expect(lengths(effects)).toEqual([...expected])
+  expect(live.undrawn).toBe(2 * FRAME_BYTES)
+})
+
+test("more unanswered bytes than the replay holds closes the socket", () => {
+  const replayed = run(startFlow(), [{ kind: "opened" }, output(0)])[0]
+  const [, effects] = run(replayed, [{ kind: "control", cursor: LIVE_CURSOR, truncated: false, unanswered: FRAME_BYTES + 1 }])
+
+  expect(kinds(effects)).toEqual(["close", "backoff"])
 })
 
 test("an exit keeps the held frame for the screen and never connects", () => {
@@ -120,7 +143,7 @@ const FRAMES_IN_THE_LONGEST_REPLAY = SERVER_RING_BYTES / FRAME_BYTES + 1
 test("a socket that falls behind before its control frame backs off, and one after it drains", () => {
   const [, before] = run(replaying(), [{ kind: "closed", why: "behind" }])
   const [, after] = run(replaying(), [
-    { kind: "control", cursor: 0, truncated: false },
+    { kind: "control", cursor: 0, truncated: false, unanswered: 0 },
     { kind: "closed", why: "behind" },
   ])
 
@@ -184,7 +207,7 @@ test("a sync socket replays nothing, and each frame draws, acks, and moves the c
 
 test.each([
   ["output on a sync socket", syncing, output(0)],
-  ["a replay's control frame on a sync socket", syncing, { kind: "control", cursor: 0, truncated: false }],
+  ["a replay's control frame on a sync socket", syncing, { kind: "control", cursor: 0, truncated: false, unanswered: 0 }],
   ["a frame on a raw socket", replaying, screenFrame()],
   ["a frame's part on a raw socket", replaying, screenFrame(FRAME_NUMBER, false)],
 ] as const)("%s closes it, which backs off", (_, flow, event) => {

@@ -204,6 +204,11 @@ impl Screen {
         }
     }
 
+    /// The number the next pass-through item gets.
+    pub(super) fn pending_end(&self) -> u64 {
+        self.pending.end()
+    }
+
     /// Resizes the emulator, which reflows the primary screen's history
     /// even while the alternate screen shows, so its rows count afresh.
     pub(super) fn resize(&mut self, rows: u16, columns: u16, pixels: Pixels) {
@@ -412,9 +417,20 @@ pub(super) struct Syncing {
     srtt: Option<Duration>,
     /// When the last frame went.
     sent: Option<Instant>,
+    /// The number of the first pass-through item of output no page
+    /// received, whose queries the first frame carries for the page to
+    /// answer.
+    unseen_queries: Option<u64>,
 }
 
 impl Syncing {
+    pub(super) fn answering(unseen_queries: Option<u64>) -> Self {
+        Self {
+            unseen_queries,
+            ..Self::default()
+        }
+    }
+
     /// The output offset the last frame showed up to.
     pub(super) fn at(&self) -> u64 {
         self.at
@@ -530,6 +546,15 @@ impl Syncing {
         render::rows(current.term.grid(), shown.grid(), &mut diff);
         if let Some(from) = placed_from {
             placed(screen, from, &mut diff);
+        }
+        if let Some(from) = self.unseen_queries.take() {
+            diff.extend(
+                screen
+                    .pending
+                    .since(from)
+                    .filter(|item| item.kind == Kind::Query)
+                    .flat_map(|item| item.bytes.iter().copied()),
+            );
         }
         render::cursor(current.term.grid(), &mut diff);
         render::modes(
@@ -936,6 +961,29 @@ mod tests {
         assert_eq!(count(&frame.body, DEVICE_ATTRIBUTES), 0);
         assert_eq!(count(&frame.body, PROMPT_START), 0);
         assert!(page.shown.alternate());
+    }
+
+    #[test]
+    fn a_page_that_took_unseen_output_gets_its_queries_after_the_rows_once() {
+        let mut screen = screen_of(&[DEVICE_ATTRIBUTES, b"seen "].concat());
+        let unseen_from = screen.pending_end();
+        screen.feed(&[b"unseen".as_slice(), SCHEME_QUERY, PROMPT_START].concat());
+        let mut page = Page {
+            syncing: Syncing::answering(Some(unseen_from)),
+            ..Page::new()
+        };
+        let now = Instant::now();
+
+        let first = page.poll(&screen, 0, now).unwrap().body.clone();
+        page.syncing.acked(1, now);
+        screen.feed(b"!");
+        let next = page.poll(&screen, 1, now + PACE_MAX).unwrap();
+
+        assert_eq!(count(&first, DEVICE_ATTRIBUTES), 0);
+        assert_eq!(count(&first, SCHEME_QUERY), 1);
+        assert_eq!(count(&first, PROMPT_START), 0);
+        assert!(position(&first, b"unseen") < position(&first, SCHEME_QUERY));
+        assert_eq!(count(&next.body, SCHEME_QUERY), 0);
     }
 
     #[test_case(SCHEME_REPORTS_ON, SCHEME_REPORTS_ON ; "enabled")]
