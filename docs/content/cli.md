@@ -277,7 +277,6 @@ caudra commissions guide com_01m74j70wseejvse8rx38arjz7 "Deploy to staging first
 | `-c` / `--continue`, `-s` / `--session` | yes | no (always new session) | yes |
 | `--exit-on-done` | yes | n/a (always exits) | n/a |
 | `--name`, `--topic`, `--receive-broadcasts`, `--group` | yes | no | no |
-| `--automation` | yes | no | no |
 | `--attach` | yes | no | no |
 | `--autopilot` | yes | yes | yes |
 | `--image` | no (use Ctrl+V paste) | yes | via wire protocol |
@@ -307,14 +306,13 @@ caudra commissions guide com_01m74j70wseejvse8rx38arjz7 "Deploy to staging first
 | `--no-plugins` | Turn Lua off for this process, even when `experimental.lua_plugins` is on. No Lua runtime starts, so no `init.lua` or Lua plugin runs. `caudra.toml`, `permissions.toml`, custom commands, and env files load as usual. Use it to recover from a broken `init.lua` or keymap override |
 | `--yolo` | Skip permission prompts on gated tools (alias: `--dangerously-skip-permissions`). Deny rules still apply |
 | `--auto` | Start in [Auto mode](/docs/permissions/#auto-mode). Cannot be combined with `--yolo` |
-| `--exit-on-done` | Exit when the agent finishes (TUI automation wrappers) |
+| `--exit-on-done` | Exit when the agent finishes (TUI wrapper scripts) |
 | `--link <HUB>` | Link this TUI only to the paired hubs named by ID or label (repeatable). Overrides `[link] hubs`, leaving `auto_local` unchanged. Needs `experimental.serve`. See [Link a TUI](/docs/serve/#link-a-tui) |
 | `--attach <NODE/SESSION>` | Open the session another node runs in a remote tab (repeatable). Needs `experimental.serve` and a server running on this machine with this state directory. Not available on Windows. An update restart reopens your local tabs only, so attach remote sessions again with `/attach`. See [Attach a TUI to a session](/docs/serve/#attach-a-tui-to-a-session) |
 | `--name <NAME>` | Give the initial TUI session this [messaging name](/docs/messaging/#messaging-names) instead of a generated one. Needs `experimental.agent_messaging` |
 | `--topic <PATTERN>` | Subscribe the initial TUI session to a [topic pattern](/docs/messaging/#topics-and-broadcasts), in addition to its saved ones (repeatable). Needs `experimental.agent_messaging` |
 | `--receive-broadcasts` | Opt the initial TUI session in to [broadcasts](/docs/messaging/#topics-and-broadcasts). Needs `experimental.agent_messaging` |
 | `--group <GROUP>` | Let the initial TUI session take work from an existing [consumer group](/docs/messaging/#consumer-groups), in addition to its saved memberships (repeatable). Startup fails when the group does not exist. Needs `experimental.agent_messaging` |
-| `--automation <NAME[=JSON\|@FILE]>` | Arm an [automation](/docs/automations/#arm-one) in the initial TUI session (repeatable, once per name). `NAME=JSON` gives its args as a JSON object, and `NAME=@FILE` reads the object from a file. Without args, the stored args or the defaults apply. SDK hosts arm with the [`automation_arm` control](/docs/headless/#arming) instead. Needs `experimental.automations` |
 | `--autopilot` | Engage [autopilot](/docs/autopilot/) in the session Caudra starts with. With `-p`, a `/goal <condition>` prompt becomes the goal autopilot owns. `/reload` and `/cd` keep the engagement and its budget. Refused by `caudra acp` |
 | `--allowed-tools <LIST>` | Comma-separated allow list (PascalCase or snake_case) |
 | `--disallowed-tools <LIST>` | Comma-separated deny list |
@@ -394,7 +392,7 @@ Docker contexts already work without this: `docker context use` stores the choic
 
 ### Network proxies
 
-Caudra sends its own requests through the proxy that `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`, and `NO_PROXY` name. This covers model providers and their sign-in, [MCP servers](/docs/mcp/), [decision endpoints](/docs/providers/#decision-endpoints), telemetry, update checks and downloads, [model list](/docs/providers/#model-list) checks, the web tools, [integrations](/docs/integrations/), automations' `http()`, and Lua's `caudra.net`.
+Caudra sends its own requests through the proxy that `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`, and `NO_PROXY` name. This covers model providers and their sign-in, [MCP servers](/docs/mcp/), [decision endpoints](/docs/providers/#decision-endpoints), telemetry, update checks and downloads, [model list](/docs/providers/#model-list) checks, the web tools, [integrations](/docs/integrations/), and Lua's `caudra.net`.
 
 - An `https://` endpoint uses `HTTPS_PROXY`, and an `http://` endpoint uses `HTTP_PROXY`. Either falls back to `ALL_PROXY`. The uppercase name wins over the lowercase one, and an empty value counts as unset.
 - `NO_PROXY` lists hosts, domains, and address ranges, separated by commas, that Caudra reaches directly.
@@ -735,7 +733,7 @@ caudra --system-prompt-profile researcher tools --schemas
 
 Resolves config the way a real run does, so the output reflects `agent.disabled_tools`, the plugin table, `--allowed-tools`, `--disallowed-tools`, the selected [system prompt profile](/docs/system-prompts/#choose-tool-availability), and the model you select with `-m`. Built-in tools come first, then MCP tools grouped by server, by their `server.tool` names. MCP servers connect on every run, so a slow or failed server shows its status instead of its tools.
 
-An MCP tool that is on has the note `via code`, because the model calls it from the [`code` tool](/docs/mcp/#code-mode). `image_generate`, `execution_environment`, and `automation` are on with the note ``reached through a `code` module``, because the model calls them as [`code` modules](/docs/code/#tools-reached-from-code) and their schemas are never in the request.
+An MCP tool that is on has the note `via code`, because the model calls it from the [`code` tool](/docs/mcp/#code-mode). `image_generate` and `execution_environment` are on with the note ``reached through a `code` module``, because the model calls them as [`code` modules](/docs/code/#tools-reached-from-code) and their schemas are never in the request.
 
 A tool that is off carries the rule that turned it off: `--disallowed-tools`, `disabled by config`, `not in --allowed-tools`, `model has no vision support`, `model uses the other editing tool`, or `no ChatGPT subscription`. A `deny` or `allow` default from [Permissions](/docs/permissions/) appears next to the tool it applies to. See [Disabling tools](/docs/tools/#disabling-tools).
 

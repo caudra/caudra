@@ -218,7 +218,7 @@ Caudra bundles four skill packs: pstack in `caudra-pstack/`, from [cursor/plugin
 
 The `pstack-sync` automation in `.caudra/automations/` runs that routine once a day: it merges `main` into its own branch, pulls your cursor/plugins clone, syncs, retranslates with the skill, validates, and fast-forwards your local `main`. To set it up:
 
-1. In your global `caudra.toml`, set `[experimental] automations = true` and `[autopilot] max_continuations = 0`.
+1. In your global `caudra.toml`, set `[experimental] hooks = true` and `[autopilot] max_continuations = 0`.
 2. Create its worktree: `git worktree add ../caudra-pstack-sync -b pstack-sync main`.
 3. In that worktree, start `caudra --autopilot` in Build mode and trust the project's automations in `/automations`.
 4. Arm it with the path of your main checkout and of your cursor/plugins clone: `/automations arm pstack-sync {"main_worktree": "/path/to/caudra", "plugins_checkout": "/path/to/cursor-plugins"}`.
@@ -229,7 +229,7 @@ Each run writes its report to `target/pstack-sync/<date>.md` in the worktree and
 
 The experimental `sync-main` automation in `.caudra/automations/` checks local `main` every 15 minutes, when armed, and when the session becomes idle. It spends no model turn while the worktree is current. When `main` moves, it asks an idle session to sync or sends a working session one request to add `Sync with main` after its current todo. The sync policy reads what arrived, adopts work that `main` already implements, merges at a safe point, and runs `make check`. It never pushes or changes the main checkout.
 
-1. Enable `[experimental] automations = true` in your global `caudra.toml` and restart Caudra.
+1. Enable `[experimental] hooks = true` in your global `caudra.toml` and restart Caudra.
 2. If this worktree branched before the script landed, run one manual `git merge main` to get it.
 3. Trust `sync-main` once in `/automations`. That grant carries to sibling worktrees with the same script.
 4. In each worktree session, run `/automations arm sync-main`.

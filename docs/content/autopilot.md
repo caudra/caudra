@@ -7,7 +7,7 @@ Autopilot answers what would otherwise wait for you, so a session keeps working 
 
 Each answer comes from a separate model call, the *delegate*, much as the [goal evaluator](/docs/commands/#completion-goals) judges a goal. The delegate sees your own words, the goal, a bounded tail of the conversation, and the item it decides. It never runs tools. When it cannot decide safely, it leaves the item to you and tells you.
 
-Use autopilot with a [completion goal](/docs/commands/#completion-goals) when a task should run to the end without you. [Automations](/docs/automations/) decide *when* a session acts. Autopilot keeps the session from stopping once it does.
+Use autopilot with a [completion goal](/docs/commands/#completion-goals) when a task should run to the end without you. [Hooks](/docs/hooks/) decide *when* a session acts. Autopilot keeps the session from stopping once it does.
 
 ## Engage it
 
@@ -41,7 +41,7 @@ Caudra checks the delegate's model and its credentials without calling the model
 
 Autopilot owns a goal only when engaging set it: `/autopilot <goal>`, `autopilot_start` with a goal, or `-p --autopilot` with a `/goal <condition>` prompt. Without an owned goal, it keeps whatever goal is active moving. With no goal at all, it only keeps the session from stalling.
 
-A goal you set by hand while autopilot is engaged is not owned, and neither is a goal an automation sets. Replacing or clearing an owned goal by hand drops the ownership, and autopilot stays engaged.
+A goal you set by hand while autopilot is engaged is not owned, and neither is a goal a hook sets. Replacing or clearing an owned goal by hand drops the ownership, and autopilot stays engaged.
 
 ### When it ends
 
@@ -137,7 +137,7 @@ Spend covers the session's own turns, its subagents, the goal evaluator, and the
 
 When a budget runs out, autopilot ends and the goal stays active.
 
-With `max_continuations = 0`, an engagement can run for days, for example in a session that an [automation](/docs/automations/) gives a goal every morning. The footer chip then counts continuations without a limit. `max_cost`, `max_minutes`, and `error_retries` still end it. Each goal's own continuation limit still stops its loop, and autopilot reviews that stall as usual. Only your input breaks the [review streak](#stalls), so over a long engagement the fourth review in a row that would continue is left to you.
+With `max_continuations = 0`, an engagement can run for days, for example in a session that a [hook](/docs/hooks/) gives a goal every morning. The footer chip then counts continuations without a limit. `max_cost`, `max_minutes`, and `error_retries` still end it. Each goal's own continuation limit still stops its loop, and autopilot reviews that stall as usual. Only your input breaks the [review streak](#stalls), so over a long engagement the fourth review in a row that would continue is left to you.
 
 The limits are live in the terminal UI. An edit applies from the next turn, to engagements that are already running too. Lowering a limit below what an engagement has used ends it at its next check. Headless runs and `-p` read the limits once, at startup.
 
@@ -187,7 +187,7 @@ These stop autopilot:
 - Cancel on a question form,
 - `interrupt` or `autopilot_stop` from an SDK client.
 
-Esc Esc, Ctrl-C, Cancel, and `interrupt` also pause [automations](/docs/automations/), as they do without autopilot. `/reload`, `/cd`, and a profile switch keep autopilot engaged.
+Esc Esc, Ctrl-C, Cancel, and `interrupt` also pause [hooks](/docs/hooks/#pause), as they do without autopilot. `/reload`, `/cd`, and a profile switch keep autopilot engaged.
 
 ## Resume
 
@@ -215,17 +215,17 @@ With no one present, an item the delegate leaves to you becomes a denial. The re
 
 SDK clients engage with `autopilot_start`, stop with `autopilot_stop`, and read the state with `autopilot_status`. Autopilot events arrive as system messages. See [Headless Mode](/docs/headless/#autopilot) for the controls, the events, and the `autopilot` object in a `-p` result. ACP refuses `--autopilot`. An ACP client engages and stops autopilot with [`_caudra/autopilot/control`](/docs/acp/#native-session-controls-experimental), and still gets each permission prompt while autopilot decides it.
 
-## Automations
+## Hooks
 
-[Automations](/docs/automations/) see autopilot, but they cannot engage it.
+[Hooks](/docs/hooks/) see autopilot, but they cannot engage it.
 
-- `session.autopilot` is `null` while autopilot is off or not engaged, and otherwise an object with `owns_goal` and `waiting`.
+- `event.session.autopilot` is `null` while autopilot is off or not engaged, and otherwise an object with `owns_goal` and `waiting`.
 - `goal_finished` events carry `autopilot`, which is true when the goal was autopilot's.
 - `needs_input` fires with kind `autopilot` when the delegate leaves an item to you. It is in the default inputs. While the delegate decides, nothing fires.
 - `set_goal()` fails with `goal_owned_by_autopilot` while autopilot owns the goal, even with `replace: true`.
-- Delegate answers and autopilot turns never count as your input, so they neither clear the automation pause nor reset the count for `max_unattended_turns`.
+- Delegate answers and autopilot turns never count as your input, so they neither lift the hook pause nor reset the count for `max_unattended_turns`.
 
-See [Automations](/docs/automations/#autopilot) for the details.
+See [Hooks](/docs/hooks/#autopilot) for the details.
 
 ## The model and its cost
 

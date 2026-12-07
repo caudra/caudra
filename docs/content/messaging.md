@@ -7,7 +7,7 @@ Experimental agent messaging lets agents exchange text through a [hub](#the-hub)
 
 Messaging works in the TUI, the sessions that `caudra serve` and `caudra node` run, and the [headless](/docs/headless/#cross-session-messaging) sessions of a `--print` run, an SDK stream, and a standalone `caudra acp`. Subagents cannot take part.
 
-An [automation](/docs/automations/#messaging) can take part too. Its `message_received` trigger reacts to the messages its session receives, and with `consume` it takes them from the model. It sends with `reply`, `send`, `publish`, and `broadcast`.
+A [hook](/docs/hooks/#events) can react to messages too. Its `message_received` event fires when a message reaches its session, and the model still receives the message. A hook sends nothing itself. It asks its session for a turn, and the model sends.
 
 Messaging is off by default. It needs the `serve` switch too. Enable both in the **global** `caudra.toml` of each machine and restart each participating Caudra process:
 
@@ -217,11 +217,11 @@ Every topic message can start a thread. A session replies in it with `messaging.
 
 A thread reply goes to every live session and persistent agent that subscribes to the topic when the reply is sent. It also goes to the author of the thread's first message, even one that no longer subscribes. A persistent agent gets it in its queue, and any other session gets it while that session is live. The session that wrote the reply never receives it. The recipient sees a `thread` line in the message provenance that names the message that started the thread. A thread holds at most 100 replies. The hub refuses a reply past that, and the agent publishes a new message on the topic instead.
 
-A thread reply reaches the sessions on the topic but queues no work in the topic's [consumer groups](#consumer-groups). It is one hop further along its [chain](#chains-and-budgets), like any other message an agent sends. Sessions and their [automations](/docs/automations/#messaging) reply in threads. Scripts and webhooks cannot, but [`caudra message log --json`](/docs/cli/#caudra-message) and the [event stream](#stream-events-to-a-program) show the thread of every reply.
+A thread reply reaches the sessions on the topic but queues no work in the topic's [consumer groups](#consumer-groups). It is one hop further along its [chain](#chains-and-budgets), like any other message an agent sends. Sessions reply in threads. Scripts and webhooks cannot, but [`caudra message log --json`](/docs/cli/#caudra-message) and the [event stream](#stream-events-to-a-program) show the thread of every reply.
 
 ## Message history
 
-Every message a session or script sends is recorded in the hub's message history, which every session linked to the hub shares. This covers direct messages, topic messages, and broadcasts. An entry keeps the sender, the audience, the text, and each recipient's outcome as it moves from queued or held to delivered, rejected, or dropped. A queued message that one of the recipient's [automations](/docs/automations/#messaging) consumes and keeps moves to consumed instead, and the [Messages view](#browse-the-message-history) names the automation beside that outcome. A message the automation hands back returns to normal delivery. The history uses tables in the canonical SQLite file `caudra.db` in the hub's [state directory](/docs/configuration/#directory-layout), and only the user who runs the hub can read it. The hub records each message before it sends it. When the history cannot record a message, the send fails and no recipient gets it.
+Every message a session or script sends is recorded in the hub's message history, which every session linked to the hub shares. This covers direct messages, topic messages, and broadcasts. An entry keeps the sender, the audience, the text, and each recipient's outcome as it moves from queued or held to delivered, rejected, or dropped. The history uses tables in the canonical SQLite file `caudra.db` in the hub's [state directory](/docs/configuration/#directory-layout), and only the user who runs the hub can read it. The hub records each message before it sends it. When the history cannot record a message, the send fails and no recipient gets it.
 
 The history is a record rather than an inbox, so a message still needs a live recipient when it is sent. Sessions use the history in two ways.
 
@@ -578,7 +578,6 @@ A retry key makes a send or a publication safe to repeat. Give the same key and 
 |---|---|
 | An agent | `key` on `messaging.send` or `messaging.publish`. Without one, Caudra recognizes only a repeat of the same tool call within 5 minutes |
 | A script | `caudra message send`, `publish`, or `broadcast` with `--key <key>` |
-| An automation | Set for you from the firing and the order of its `send()`, `reply()`, `publish()`, and `broadcast()` calls, so a firing replayed after a restart sends once |
 | A webhook | `request_id` |
 
 A key is 1 to 128 bytes of text with no control characters, and not only whitespace. The hub keeps each sender's keys for 24 hours, across restarts. It refuses a key used again for different text, recipient, or topic, and sends nothing. Use a new key for each new message, such as the build number or the event ID the script acts on.

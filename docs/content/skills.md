@@ -143,7 +143,7 @@ It is off by default. [pstack](https://github.com/cursor/plugins/tree/main/pstac
 - A `/pstack:<name>` command for each skill you run directly. `/pstack:poteto-mode fix the flaky test` tells the agent to load `pstack/poteto-mode` and follow it for that request. The `principle-*` skills are read from within other skills and have no command.
 - The task profiles `pstack-poteto-agent` and `pstack-comment-sicko`, described in [Built-in task profiles](/docs/system-prompts/#built-in-task-profiles).
 - pstack's scripts as [`pstack` calls in `code`](/docs/code/#pstack-scripts).
-- The [automations](/docs/automations/#where-scripts-live) `pstack-watch-pr`, `benny-triage` and `benny-reproduce`, listed in `/automations` as `bundled` while `experimental.automations` is on.
+- The sources of the `pstack-watch-pr`, `benny-triage` and `benny-reproduce` automations, as pages under `caudra/automations`. [Hooks](/docs/hooks/) replaced automations, so Caudra does not run them.
 
 The skill uses addresses the way `caudra-docs` does:
 
@@ -154,7 +154,7 @@ The skill uses addresses the way `caudra-docs` does:
 | `pstack/poteto-mode/playbooks/bug-fix.md` | a file inside a skill |
 | `pstack?flaky test` | the 8 best pages that contain every word, ranked like a `caudra-docs` search, each with its address and a snippet |
 
-Upstream wrote the skills for Cursor. Caudra translates the pages to use its tools, paths, models and commands, so the agent follows them as written. Pages that need an automation say how to arm it and which arguments to use. For example, `pstack-watch-pr` watches a pull request and messages the session when its checks or reviews change. Arm the bundled script in `/automations` without writing a script or granting trust. A user or project script of the same name replaces it.
+Upstream wrote the skills for Cursor. Caudra translates the pages to use its tools, paths, models and commands, so the agent follows them as written. Pages that still mention automations predate [hooks](/docs/hooks/). To get the same effect, such as `pstack-watch-pr` telling the session when a pull request's checks or reviews change, ask the agent to arm a hook that does it.
 
 #### Model roles
 
@@ -270,7 +270,7 @@ Caudra translates the skills and adapts them to how it works:
 - A skill names a kind of tool, such as the CRM, the calendar or the data warehouse, rather than a product. It uses the [MCP server](/docs/mcp/) of that kind you connected, works from files you give it when none is connected, and says which kinds of tool it used.
 - Your [permission rules](/docs/permissions/) decide which calls run. When one is refused, the skill turns the change into a checklist or text you can apply yourself, and never retries it through another tool.
 - Briefs, dashboards and other pages a skill shows beside the chat go to the web UI's Artifacts panel through `render.html`, or into an `.html` file without it. Workbooks are `.xlsx` files built with `sheet`, with live formulas.
-- A skill that offers to run on a schedule, such as a Monday brief, writes an [automation](/docs/automations/) that sends its command. That needs `experimental.automations`, and the automation runs only while Caudra has the session open.
+- A skill that offers to run on a schedule, such as a Monday brief, arms a [hook](/docs/hooks/) that sends its command. That needs `experimental.hooks`, and the hook runs only while Caudra has the session open.
 - A skill's Python scripts, such as those of `bio-research/scvi-tools`, are written to the scratch directory and run there. A missing package is installed only after you agree, into a virtual environment in the scratch directory.
 
 Each builtin has a switch under `plugins.skill`:

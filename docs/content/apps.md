@@ -13,6 +13,8 @@ Each tool takes one input object and returns JSON. An app keeps its own state, w
 
 Use an app when a rule must hold every time: a checklist with limits, a tracker that refuses duplicates, or a wrapper around an API that always sends the right headers. The code enforces the rule, so the model cannot skip it. For a one-off calculation, a plain `code` snippet is enough.
 
+An app runs with no session open, or has a UI or webhook. A [hook](/docs/hooks/) belongs to one session and acts only while that session is open.
+
 Apps are experimental and off by default.
 
 ## Turn them on

@@ -125,7 +125,6 @@ A tab that works in another directory, such as one a linked hub opened, has its 
 | Skills | At once. |
 | System prompt profiles | From the next turn. |
 | Custom commands | At once. |
-| Automations | Caudra reads them again each time it lists or arms one. |
 | `init.lua` | After `/reload`, which runs it again. A changed script never runs by itself. A changed project script runs only after you [trust it](/docs/plugins/#project-trust) again. |
 | Global `.env` | `{env:NAME}` references follow it at once. `[websearch]` takes up both its references and the backend variables it leaves to the environment, such as `SEARXNG_URL`. Shell commands and other keys read from the environment keep their startup values until a restart. |
 | Files that `{file:PATH}` reads | When the config file that names them reloads. Caudra does not watch them. |
@@ -273,7 +272,7 @@ hooks = true
 |-----|---------|----------|
 | `lua_plugins` | `false` | Every use of Lua: [plugins](/docs/plugins/), the [Lua API](/docs/lua-api/), global and project `init.lua`, and the `caudra-plugin-dev` skill. `--no-plugins` still turns Lua off for one run. |
 | `agent_messaging` | `false` | [Agent messaging](/docs/messaging/): the [`code`](/docs/code/) tool's `messaging` module and the `list_sessions`, `send_message`, `publish_message`, `read_topic`, `work_assignment`, and `commission` tools behind it, `/peers`, `/messages`, `/topics`, `/groups`, `caudra message`, session inboxes, persistent agents, webhooks, consumer groups, and the message history. It needs `serve` too, and every participating process must opt in. |
-| `hooks` | `false` | [Hooks](/docs/automations/): scripts the agent arms to act on session events, within the limits in [`[hooks]`](#hooks), and the [`code`](/docs/code/) tool's `hooks` module. Messaging triggers and actions also need `agent_messaging`. |
+| `hooks` | `false` | [Hooks](/docs/hooks/): prompts and handlers a session arms to act on its own events and schedules, within the limits in [`[hooks]`](#hooks), and the [`code`](/docs/code/) tool's `hooks` module. The messaging events also need `agent_messaging`. |
 | `serve` | `false` | The [web server](/docs/serve/): `caudra serve`, `caudra serve pair`, and the web UI. A TUI shares live controls and session status with linked hubs, and hands sessions over only while this is on. |
 | `connect` | `false` | `caudra connect`: reach the web server from anywhere through a relay, set up in [`[connect]`](#connect). Needs `serve` too. |
 | `push` | `false` | Push notifications from the web server to the mobile apps, set up in [`[push]`](#push): a session that asks for permission or an answer, finishes a turn, or fails reaches each phone whose app is not connected. Needs `serve` too. |
@@ -889,7 +888,7 @@ Only the permission question set currently supports a user-global file override:
 | `max_unattended_turns` | u32 | `3` | 1 | 10000 | Stop hook-started turns after this many in a row since the last human input, which resets the count |
 | `max_per_hour` | u32 | `12` | 1 | 600 | Most firings of one hook per rolling hour: the default for a hook that sets no `max_per_hour`, and the most one may set |
 
-[Hooks](/docs/automations/) are experimental and need `hooks = true` under [`[experimental]`](#experimental-features). Only the global `caudra.toml` may hold this table. Caudra rejects a project `.caudra/caudra.toml` that contains it, even an empty one, so a repository cannot raise these limits.
+[Hooks](/docs/hooks/) are experimental and need `hooks = true` under [`[experimental]`](#experimental-features). Only the global `caudra.toml` may hold this table. Caudra rejects a project `.caudra/caudra.toml` that contains it, even an empty one, so a repository cannot raise these limits.
 
 ### `[apps]`
 

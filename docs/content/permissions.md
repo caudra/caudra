@@ -73,14 +73,14 @@ Delivery exposes the message to the recipient's model provider as conversation c
 
 ### Screening received messages
 
-With a [decision endpoint](/docs/providers/#decision-endpoints) active and `content_screening` on, the receiving machine screens every message before its session sees it. That covers direct, topic, and caught-up messages, commission requests and outcomes, and messages from scripts and webhooks. While screening runs, the message starts no turn and no automation sees it. Its sender's receipt reads `queued`, with the reason `Content screening checks the message before the recipient sees it`.
+With a [decision endpoint](/docs/providers/#decision-endpoints) active and `content_screening` on, the receiving machine screens every message before its session sees it. That covers direct, topic, and caught-up messages, commission requests and outcomes, and messages from scripts and webhooks. While screening runs, the message starts no turn and no hook sees it. Its sender's receipt reads `queued`, with the reason `Content screening checks the message before the recipient sees it`.
 
 | `content_screening` | A received message |
 |---|---|
 | `off`, or no endpoint | Arrives, labelled `not screened` |
 | `shadow` | Arrives. One screening would flag is labelled `screening would flag` |
 | `advise` | Arrives. A flagged message is labelled `flagged by screening`, and one screening could not check in full is labelled `screening incomplete`. The model reads a caution after either, and the session tightens as it does for a flagged tool result |
-| `enforce` | A flagged message, or one screening could not check in full, waits for your review. It never starts a turn, interrupts one, or reaches an automation |
+| `enforce` | A flagged message, or one screening could not check in full, waits for your review. It never starts a turn, interrupts one, or reaches a hook |
 
 An approved commission, the `accept` policy, and a policy change never release a message that enforced screening holds. Only approving it in its review does. It keeps its caution, and the session tightens once the model reads it. Its sender learns only that it was `Held for the recipient's owner to review`.
 

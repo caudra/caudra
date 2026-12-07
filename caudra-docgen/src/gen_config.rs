@@ -175,9 +175,10 @@ fn experiment_scope(feature: Feature) -> &'static str {
             "[Agent messaging](/docs/messaging/): the [`code`](/docs/code/) tool's `messaging` module and the `list_sessions`, `send_message`, `publish_message`, `read_topic`, `work_assignment`, and `commission` tools behind it, `/peers`, `/messages`, `/topics`, `/groups`, `caudra message`, session inboxes, persistent agents, webhooks, consumer groups, and the message history. It needs `serve` too, and every participating process must opt in."
         }
         Feature::Hooks => {
-            "[Hooks](/docs/automations/): scripts the agent arms to act on session events, \
-             within the limits in [`[hooks]`](#hooks), and the [`code`](/docs/code/) tool's \
-             `hooks` module. Messaging triggers and actions also need `agent_messaging`."
+            "[Hooks](/docs/hooks/): prompts and handlers a session arms to act on its own events \
+             and schedules, within the limits in [`[hooks]`](#hooks), and the \
+             [`code`](/docs/code/) tool's `hooks` module. The messaging events also need \
+             `agent_messaging`."
         }
         Feature::Serve => {
             "The [web server](/docs/serve/): `caudra serve`, `caudra serve pair`, and the web UI. \
@@ -590,7 +591,7 @@ fn write_hooks_section(out: &mut String) {
     write_section(out, "[hooks]", HooksConfig::FIELDS);
     writeln!(
         out,
-        "[Hooks](/docs/automations/) are experimental and need `hooks = true` under \
+        "[Hooks](/docs/hooks/) are experimental and need `hooks = true` under \
          [`[experimental]`](#experimental-features). Only the global `caudra.toml` may hold this \
          table. Caudra rejects a project `.caudra/caudra.toml` that contains it, even an empty \
          one, so a repository cannot raise these limits.\n"
@@ -1164,7 +1165,6 @@ A tab that works in another directory, such as one a linked hub opened, has its 
 | Skills | At once. |
 | System prompt profiles | From the next turn. |
 | Custom commands | At once. |
-| Automations | Caudra reads them again each time it lists or arms one. |
 | `init.lua` | After `/reload`, which runs it again. A changed script never runs by itself. A changed project script runs only after you [trust it](/docs/plugins/#project-trust) again. |
 | Global `.env` | `{env:NAME}` references follow it at once. `[websearch]` takes up both its references and the backend variables it leaves to the environment, such as `SEARXNG_URL`. Shell commands and other keys read from the environment keep their startup values until a restart. |
 | Files that `{file:PATH}` reads | When the config file that names them reloads. Caudra does not watch them. |
