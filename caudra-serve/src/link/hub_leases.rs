@@ -89,6 +89,12 @@ struct Stored {
     hubs: BTreeMap<String, Told>,
 }
 
+/// The version a file of any version names.
+#[derive(Deserialize)]
+struct Versioned {
+    version: u32,
+}
+
 /// What a hub told while it managed this node in the tenure `tenure`.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -357,6 +363,18 @@ impl LinkedHub<'_> {
     }
 }
 
+/// Refuses `data` of a version newer than this build knows, which it must
+/// neither read as empty nor write over.
+fn known(data: &[u8]) -> Result<(), LinkError> {
+    match serde_json::from_slice::<Versioned>(data) {
+        Ok(Versioned { version }) if version > HUB_LEASES_VERSION => Err(LinkError::StoreVersion {
+            file: HUB_LEASES_FILE,
+            version,
+        }),
+        _ => Ok(()),
+    }
+}
+
 /// What each hub told, as `data` keeps it, `None` when it is unreadable or
 /// of a version this build does not know.
 fn decode(data: &[u8]) -> Option<BTreeMap<String, Told>> {
@@ -377,7 +395,8 @@ fn decode(data: &[u8]) -> Option<BTreeMap<String, Told>> {
 impl HubLeases {
     /// Opens the list the node keeps under the state's persistent root, an
     /// empty one when it cannot be read, keeping only what the hub that
-    /// manages the node now told in its current tenure.
+    /// manages the node now told in its current tenure. A list a newer build
+    /// wrote is refused.
     pub(crate) fn open(root: &Path, managers: Managers) -> Result<Self, LinkError> {
         adopt_retired(
             &root.join(RETIRED_HUB_LEASES_FILE),
@@ -385,11 +404,13 @@ impl HubLeases {
         );
         let file = PrivateFile::new(root.join(HUB_LEASES_FILE), HUB_LEASES_LIMIT)?;
         let mut assigned = match file.load() {
-            Ok(snapshot) => snapshot
-                .data
-                .as_deref()
-                .and_then(decode)
-                .unwrap_or_default(),
+            Ok(snapshot) => match snapshot.data.as_deref() {
+                Some(data) => {
+                    known(data)?;
+                    decode(data).unwrap_or_default()
+                }
+                None => BTreeMap::new(),
+            },
             Err(error) => {
                 tracing::warn!(%error, "could not read which hub credentials this node may use");
                 BTreeMap::new()
@@ -875,6 +896,7 @@ impl HubLeases {
     fn save(&self, stored: &Stored) -> Result<(), LinkError> {
         let bytes = serde_json::to_vec(stored)?;
         let snapshot = self.file.load()?;
+        snapshot.data.as_deref().map(known).transpose()?;
         self.file
             .compare_exchange(&snapshot.revision, Some(&bytes))?;
         Ok(())
@@ -1553,16 +1575,18 @@ mod tests {
         REFUSED_STALE_DEFINITION, REFUSED_TAKEN, REFUSED_TOO_MANY,
     };
     use caudra_link::identity::{Locator, random_id};
-    use caudra_link::{AddressKind, HubPin, HubTrust, Management, NodeIdentity, TrustState};
+    use caudra_link::{
+        AddressKind, HubPin, HubTrust, LinkError, Management, NodeIdentity, TrustState,
+    };
     use caudra_providers::credentials::hub::HubLeases as _;
     use caudra_storage::credentials::CredentialName;
     use caudra_storage::paths::config_dir_path;
     use tempfile::TempDir;
 
     use super::{
-        Asked, BUSY_RETRY_FIRST, BUSY_RETRY_MAX, HubLeases, LEASE_BUSY, LEASE_TERM,
-        LEASE_WITHDRAWN, PRE_NODE_ID_HUB_LEASES_VERSION, Stored, Told, decode, millis, screen,
-        screen_endpoints, withdrawn,
+        Asked, BUSY_RETRY_FIRST, BUSY_RETRY_MAX, HUB_LEASES_FILE, HUB_LEASES_VERSION, HubLeases,
+        LEASE_BUSY, LEASE_TERM, LEASE_WITHDRAWN, PRE_NODE_ID_HUB_LEASES_VERSION, Stored, Told,
+        decode, millis, screen, screen_endpoints, withdrawn,
     };
     use crate::manage::Managers;
     use crate::test_server::private_dir;
@@ -1613,6 +1637,27 @@ mod tests {
         let hubs = decode(&serde_json::to_vec(&old).unwrap()).unwrap();
 
         assert_eq!(hubs.keys().collect::<Vec<_>>(), [HUB_ID]);
+    }
+
+    /// A list a newer build wrote is neither read as empty nor written over.
+    #[test]
+    fn a_newer_file_is_refused_and_kept() {
+        let node = Node::managed();
+        let root = node.state.path().canonicalize().unwrap();
+        let newer = format!(r#"{{"version":{},"hubs":{{}}}}"#, HUB_LEASES_VERSION + 1);
+        let file = &node.leases.file;
+        file.compare_exchange(&file.load().unwrap().revision, Some(newer.as_bytes()))
+            .unwrap();
+
+        let opened = HubLeases::open(&root, Arc::clone(&node.trust) as Managers);
+        let saved = node.leases.save(&Stored::default());
+
+        assert!(matches!(opened, Err(LinkError::StoreVersion { .. })));
+        assert!(matches!(saved, Err(LinkError::StoreVersion { .. })));
+        assert_eq!(
+            fs::read_to_string(root.join(HUB_LEASES_FILE)).unwrap(),
+            newer
+        );
     }
 
     /// A node whose pins name a managing hub and another, and its leases.
