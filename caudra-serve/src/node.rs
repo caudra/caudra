@@ -457,11 +457,11 @@ pub(crate) struct LocalNode {
 }
 
 impl LocalNode {
-    pub(crate) fn new(state: NodeState) -> Self {
+    pub(crate) fn new(state: Arc<NodeState>) -> Self {
         Self {
             host: Arc::clone(&state.host),
             auth: Arc::clone(&state.auth),
-            services: services(Arc::new(state)),
+            services: services(state),
         }
     }
 }

@@ -32,11 +32,12 @@ use rustix::fs::{AtFlags, FileType, statat, unlinkat};
 use rustix::io::Errno;
 #[cfg(unix)]
 use rustix::process::geteuid;
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::acp_socket::SOCKET_LIMITS;
 use crate::auth::{PairingId, Secret};
-use crate::client::Client;
+use crate::client::{Client, Endpoint};
 use crate::interfaces::PairChoice;
 use crate::{
     Access, AcpConnector, Projects, SERVE_LIMITS, ServeError, Server, StatusFeed, VERSION,
@@ -138,6 +139,26 @@ pub struct ServeRecord {
     pub(crate) secret: Secret,
 }
 
+impl Endpoint for ServeRecord {
+    fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    fn secret(&self) -> &Secret {
+        &self.secret
+    }
+
+    #[cfg(unix)]
+    fn socket(&self) -> &Path {
+        &self.socket
+    }
+
+    #[cfg(windows)]
+    fn url(&self) -> &ServerUrl {
+        &self.url
+    }
+}
+
 /// A server that answered as the process its record names, and the sign-in
 /// link it minted while answering, on this machine and on each address
 /// another device may reach it at.
@@ -175,9 +196,9 @@ pub struct Instance {
     record_path: PathBuf,
     #[cfg(unix)]
     socket_directory: PathBuf,
-    /// Where this instance bound its socket, the only socket it removes.
+    /// The only socket this instance removes.
     #[cfg(unix)]
-    bound_in: Option<File>,
+    bound: Option<PrivateSocket>,
 }
 
 impl Instance {
@@ -322,33 +343,20 @@ impl Instance {
             #[cfg(unix)]
             socket_directory: socket_directory(state_dir),
             #[cfg(unix)]
-            bound_in: None,
+            bound: None,
         };
         CLAIMS.fetch_add(1, Ordering::Relaxed);
         remove_if_present(&instance.record_path)?;
         Ok(Some(instance))
     }
 
-    /// Binds the socket the command line reaches this server over, in a
-    /// directory only this user may enter. The umask sets the socket's own
-    /// mode, so that directory is what keeps other users from connecting,
-    /// from the moment the socket exists. Nothing names it until
+    /// Binds the socket the command line reaches this server over, as
+    /// [`PrivateSocket::bind`] does. Nothing names it until
     /// [`Self::publish`].
     #[cfg(unix)]
     pub(crate) fn listen(&mut self) -> Result<UnixListener, ServeError> {
-        let path = self.socket_path();
-        if path.as_os_str().len() > MAX_SOCKET_PATH {
-            return Err(ServeError::SocketPathTooLong {
-                path,
-                max: MAX_SOCKET_PATH,
-            });
-        }
-        let directory = open_private_directory(&self.socket_directory)?;
-        remove_own_socket(&directory, &path)?;
-        let listener =
-            UnixListener::bind(&path).map_err(|source| ServeError::BindSocket { path, source })?;
-        self.bound_in = Some(directory);
-        listener.set_nonblocking(true)?;
+        let (socket, listener) = PrivateSocket::bind(&self.socket_directory)?;
+        self.bound = Some(socket);
         Ok(listener)
     }
 
@@ -382,15 +390,53 @@ impl Instance {
     }
 
     pub(crate) fn withdraw(&self) {
-        if let Err(error) = remove_own_record(&self.record_path) {
+        if let Err(error) = remove_own_record::<ServeRecord>(&self.record_path) {
             tracing::warn!(path = %self.record_path.display(), %error, "serve record left in place");
         }
         #[cfg(unix)]
-        if let Some(directory) = &self.bound_in {
-            let socket = self.socket_path();
-            if let Err(error) = remove_own_socket(directory, &socket) {
-                tracing::warn!(path = %socket.display(), %error, "serve socket left in place");
-            }
+        if let Some(socket) = &self.bound {
+            socket.remove();
+        }
+    }
+}
+
+/// A socket bound in a directory only this user may enter, by the process
+/// that removes it.
+#[cfg(unix)]
+#[derive(Debug)]
+pub(crate) struct PrivateSocket {
+    directory: File,
+    path: PathBuf,
+}
+
+#[cfg(unix)]
+impl PrivateSocket {
+    /// Binds [`SOCKET_FILE`] in `directory`, which it creates or checks as
+    /// [`open_private_directory`] does, in place of a socket of this user's
+    /// that a process that died left there. The umask sets the socket's own
+    /// mode, so that directory is what keeps other users from connecting,
+    /// from the moment the socket exists.
+    pub(crate) fn bind(directory: &Path) -> Result<(Self, UnixListener), ServeError> {
+        let path = directory.join(SOCKET_FILE);
+        if path.as_os_str().len() > MAX_SOCKET_PATH {
+            return Err(ServeError::SocketPathTooLong {
+                path,
+                max: MAX_SOCKET_PATH,
+            });
+        }
+        let directory = open_private_directory(directory)?;
+        remove_own_socket(&directory, &path)?;
+        let listener = UnixListener::bind(&path).map_err(|source| ServeError::BindSocket {
+            path: path.clone(),
+            source,
+        })?;
+        listener.set_nonblocking(true)?;
+        Ok((Self { directory, path }, listener))
+    }
+
+    pub(crate) fn remove(&self) {
+        if let Err(error) = remove_own_socket(&self.directory, &self.path) {
+            tracing::warn!(path = %self.path.display(), %error, "socket left in place");
         }
     }
 }
@@ -414,7 +460,7 @@ fn socket_directory(state_dir: &StateDir) -> PathBuf {
 /// Whoever may write to the state directory may replace what the server
 /// keeps there, so it must be this user's and closed to other writers.
 #[cfg(unix)]
-fn ensure_state_dir_private(path: &Path) -> Result<(), ServeError> {
+pub(crate) fn ensure_state_dir_private(path: &Path) -> Result<(), ServeError> {
     let metadata = fs::metadata(path)?;
     let uid = metadata.uid();
     if uid != geteuid().as_raw() {
@@ -522,8 +568,14 @@ fn confirm(
     })
 }
 
-/// The record at `path`, read as [`read_serve_record`] does.
 pub(crate) fn read_record(path: &Path) -> Result<Option<ServeRecord>, ServeError> {
+    read_private_record(path)
+}
+
+/// The record at `path`, read as [`read_serve_record`] does.
+pub(crate) fn read_private_record<R: DeserializeOwned>(
+    path: &Path,
+) -> Result<Option<R>, ServeError> {
     read_serve_record(path).map_err(|error| match error {
         ServeRecordError::Json { path, source } => ServeError::Record { path, source },
         ServeRecordError::NotYours { path, uid } => ServeError::RecordNotYours { path, uid },
@@ -550,14 +602,17 @@ pub(crate) fn serves_here() -> bool {
     CLAIMS.load(Ordering::Relaxed) > 0
 }
 
-fn remove_own_record(path: &Path) -> Result<(), ServeError> {
-    if read_record(path)?.is_some_and(|record| record.pid == process::id()) {
+/// Removes the record at `path` while it names this process.
+pub(crate) fn remove_own_record<R: Endpoint + DeserializeOwned>(
+    path: &Path,
+) -> Result<(), ServeError> {
+    if read_private_record::<R>(path)?.is_some_and(|record| record.pid() == process::id()) {
         fs::remove_file(path)?;
     }
     Ok(())
 }
 
-fn remove_if_present(path: &Path) -> Result<(), ServeError> {
+pub(crate) fn remove_if_present(path: &Path) -> Result<(), ServeError> {
     match fs::remove_file(path) {
         Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error.into()),
         _ => Ok(()),

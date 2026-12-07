@@ -19,6 +19,7 @@ use caudra_agent::peers::{
     STATUS_HELD, handle_address, history_retention,
 };
 use caudra_config::{InboundPolicy, LinkService, MessagingConfig};
+use caudra_storage::StateDir;
 use caudra_storage::agents::{AgentDefinition, AgentRegistry, WakeLimits};
 use caudra_storage::id::{AgentId, CommissionId, SessionRef};
 use caudra_storage::messages::{
@@ -34,7 +35,7 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 use test_case::test_case;
 
-use super::headless::{StopOnDrop, parts, run, state_dir};
+use super::headless::{StopOnDrop, parts, run_claimed, state_dir};
 use super::mail::{Machine, REQUEST, TEXT, listing, messaging, routing_mail};
 use super::{
     HUB_LABEL, INSTANCES_FIELD, PAUSED_FIELD, POLICY_FIELD, Rig, StatusStream, eventually,
@@ -62,6 +63,7 @@ use crate::mail_ingress::UNAVAILABLE;
 use crate::mail_tokens::{
     MailPause, PAUSE_PATH as MAIL_PAUSE_PATH, RESUME_PATH as MAIL_RESUME_PATH,
 };
+use crate::node_instance::NodeClaim;
 use crate::test_server::{Reply, TestServer, private_dir};
 use crate::{AcpConnector, AcpInput, AcpOutput, AcpStopError, HostClaim, HostSessions, IdleClose};
 
@@ -278,6 +280,17 @@ impl AgentMachine {
 
     /// [`Self::start`], with the process's live policy.
     fn started(&self, host: &Arc<AgentHost>) -> (StopOnDrop, LiveNodePolicy) {
+        self.started_claiming(host, &state_dir(&self.state))
+    }
+
+    /// [`Self::started`] with the node's claim on `claimed`, so a second
+    /// process of this machine's key runs beside the first, as one on a copy
+    /// of its state directory would.
+    fn started_claiming(
+        &self,
+        host: &Arc<AgentHost>,
+        claimed: &StateDir,
+    ) -> (StopOnDrop, LiveNodePolicy) {
         let parts = parts(
             &state_dir(&self.state),
             &self.cwd(),
@@ -285,13 +298,14 @@ impl AgentMachine {
             false,
         );
         let policy = parts.policy.clone();
-        let (stop, _, _) = run(
+        let (stop, _, _) = run_claimed(
             LinkStore::open(self.state.path()).unwrap(),
             NodeParts {
                 acp: Arc::clone(host) as Arc<dyn AcpConnector>,
                 peer_host: Some(self.peers.clone()),
                 ..parts
             },
+            NodeClaim::take(claimed).unwrap(),
         );
         (stop, policy)
     }
@@ -542,6 +556,7 @@ fn mail_for_an_agent_whose_node_cannot_open_it_stays_queued(
     let machine = AgentMachine::paired(&rig);
     let host = AgentHost::new(machine.peers.clone());
     let agent = machine.agent(&rig, Some(ALIAS));
+    let elsewhere = private_dir();
     let _nodes: Vec<StopOnDrop> = match unavailable {
         Unavailable::Stopped => Vec::new(),
         Unavailable::Revoked => {
@@ -549,7 +564,8 @@ fn mail_for_an_agent_whose_node_cannot_open_it_stays_queued(
             Vec::new()
         }
         Unavailable::Ambiguous => {
-            let nodes = vec![machine.start(&host), machine.start(&host)];
+            let beside = machine.started_claiming(&host, &state_dir(&elsewhere)).0;
+            let nodes = vec![machine.start(&host), beside];
             eventually(NEVER_WOKEN, || {
                 rig.node(&machine.id).is_some_and(|node| {
                     node[INSTANCES_FIELD]

@@ -1,11 +1,14 @@
 //! Calls the command line makes on the server a [`ServeRecord`] names: one
 //! HTTP/1 request over the server's socket on Unix, or over its port on
-//! Windows. No proxy applies and no redirect is followed.
+//! Windows. No proxy applies and no redirect is followed. Agent browser
+//! calls also reach the `caudra node` a `NodeRecord` names.
 
 use std::error::Error;
 use std::io;
 #[cfg(any(windows, test))]
 use std::net::IpAddr;
+#[cfg(unix)]
+use std::path::Path;
 use std::time::Duration;
 
 use axum::body::{self, Body, Bytes};
@@ -27,9 +30,11 @@ use tokio::net::UnixStream;
 use tokio::runtime::{Builder, Runtime};
 use tokio::time;
 
-use crate::auth::{LOCALHOST, PairingId, PairingState};
+use crate::auth::{LOCALHOST, PairingId, PairingState, Secret};
 use crate::connect::ConnectStatus;
 use crate::connect::api::{CONNECT_PATH, ConnectChange};
+#[cfg(windows)]
+use crate::instance::ServerUrl;
 use crate::link::{
     INVITATIONS_PATH, NODES_PATH, NodeChange, NodeInvitation, NodeView, node_path, node_remove_path,
 };
@@ -56,6 +61,17 @@ const PAIRING_SLACK: Duration = Duration::from_secs(5);
 
 pub struct Client {
     runtime: Runtime,
+}
+
+/// A Caudra process of this machine and this user that a record names, and
+/// how a client reaches it with the record's secret.
+pub(crate) trait Endpoint {
+    fn pid(&self) -> u32;
+    fn secret(&self) -> &Secret;
+    #[cfg(unix)]
+    fn socket(&self) -> &Path;
+    #[cfg(windows)]
+    fn url(&self) -> &ServerUrl;
 }
 
 #[derive(Deserialize)]
@@ -277,11 +293,11 @@ impl Client {
         .map(drop)
     }
 
-    /// Runs one agent call on the server's browser of the call's project, dropping the request
-    /// once `cancelled` resolves, which ends the server's work on it.
+    /// Runs one agent call on the browser of the call's project in the process `record` names,
+    /// dropping the request once `cancelled` resolves, which ends that process's work on it.
     pub(crate) fn browser(
         &self,
-        record: &ServeRecord,
+        record: &impl Endpoint,
         call: &AgentCall,
         timeout: Duration,
         cancelled: impl Future<Output = ()>,
@@ -465,15 +481,15 @@ impl Client {
     }
 }
 
-fn parse<T: DeserializeOwned>(record: &ServeRecord, reply: &[u8]) -> Result<T, ServeError> {
+fn parse<T: DeserializeOwned>(record: &impl Endpoint, reply: &[u8]) -> Result<T, ServeError> {
     serde_json::from_slice(reply).map_err(|source| ServeError::Reply {
-        pid: record.pid,
+        pid: record.pid(),
         source,
     })
 }
 
 async fn exchange(
-    record: &ServeRecord,
+    record: &impl Endpoint,
     method: Method,
     path: &str,
     body: Body,
@@ -483,7 +499,7 @@ async fn exchange(
         .method(method)
         .uri(path)
         .header(HOST, LOCALHOST)
-        .header(AUTHORIZATION, record.secret.bearer())
+        .header(AUTHORIZATION, record.secret().bearer())
         .header(CONTENT_TYPE, APPLICATION_JSON)
         .body(body)
         .map_err(failed(record))?;
@@ -496,7 +512,7 @@ async fn exchange(
     let reply = body::to_bytes(Body::new(response.into_body()), max_reply).await;
     if !status.is_success() {
         return Err(ServeError::Refused {
-            pid: record.pid,
+            pid: record.pid(),
             status,
             said: reply
                 .map(|said| String::from_utf8_lossy(&said).trim_end().to_owned())
@@ -508,8 +524,8 @@ async fn exchange(
 
 /// Sends nothing to a socket another user serves, whatever its path's owner.
 #[cfg(unix)]
-async fn connect(record: &ServeRecord) -> Result<UnixStream, ServeError> {
-    let stream = UnixStream::connect(&record.socket)
+async fn connect(record: &impl Endpoint) -> Result<UnixStream, ServeError> {
+    let stream = UnixStream::connect(record.socket())
         .await
         .map_err(|source| unreachable(record, source))?;
     let uid = stream
@@ -518,7 +534,7 @@ async fn connect(record: &ServeRecord) -> Result<UnixStream, ServeError> {
         .uid();
     if uid != geteuid().as_raw() {
         return Err(ServeError::NotYours {
-            path: record.socket.clone(),
+            path: record.socket().to_owned(),
             uid,
         });
     }
@@ -528,8 +544,8 @@ async fn connect(record: &ServeRecord) -> Result<UnixStream, ServeError> {
 /// Sends the secret only to an address of this machine as it is now: one
 /// it had when the server started may since belong to another machine.
 #[cfg(windows)]
-async fn connect(record: &ServeRecord) -> Result<TcpStream, ServeError> {
-    let addr = record.url.addr();
+async fn connect(record: &impl Endpoint) -> Result<TcpStream, ServeError> {
+    let addr = record.url().addr();
     let interfaces = || {
         Ok(if_addrs::get_if_addrs()?
             .into_iter()
@@ -537,7 +553,7 @@ async fn connect(record: &ServeRecord) -> Result<TcpStream, ServeError> {
     };
     if !is_this_machine(addr.ip(), interfaces).map_err(|source| unreachable(record, source))? {
         return Err(ServeError::NotThisMachine {
-            pid: record.pid,
+            pid: record.pid(),
             addr,
         });
     }
@@ -560,15 +576,15 @@ fn is_this_machine<I: IntoIterator<Item = IpAddr>>(
     Ok(interfaces()?.into_iter().any(|interface| interface == ip))
 }
 
-fn unreachable(record: &ServeRecord, source: io::Error) -> ServeError {
+fn unreachable(record: &impl Endpoint, source: io::Error) -> ServeError {
     ServeError::Unreachable {
-        pid: record.pid,
+        pid: record.pid(),
         source,
     }
 }
 
 fn failed<E: Into<Box<dyn Error + Send + Sync>>>(
-    record: &ServeRecord,
+    record: &impl Endpoint,
 ) -> impl Fn(E) -> ServeError + '_ {
     move |error| unreachable(record, io::Error::other(error))
 }

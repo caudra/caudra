@@ -73,10 +73,10 @@ pub use database::{
 #[cfg(debug_assertions)]
 pub use lease::hold_lease_catalog;
 pub use lease::{
-    HeldSession, INSTANCES_LOCK_FILE, InstanceHold, InstanceLock, OpenSession, ServeLock,
-    SessionLease, hold_instance, leased_here, open_instances, own_sessions, private_sessions,
-    private_sessions_within, serve_lock_held, session_holder, session_holders, try_instance_lock,
-    try_serve_lock,
+    HeldSession, INSTANCES_LOCK_FILE, InstanceHold, InstanceLock, NodeLock, OpenSession, ServeLock,
+    SessionLease, hold_instance, leased_here, node_lock_held, node_lock_pid, open_instances,
+    own_sessions, private_sessions, private_sessions_within, serve_lock_held, session_holder,
+    session_holders, try_instance_lock, try_node_lock, try_serve_lock,
 };
 pub use prompts::{SessionName, SessionPreview};
 pub use types::PermissionMode;

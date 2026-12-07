@@ -6,16 +6,19 @@
 use std::collections::BTreeSet;
 use std::fs;
 #[cfg(unix)]
+use std::future;
+#[cfg(unix)]
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
-#[cfg(unix)]
 use std::process;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
-use std::thread;
+use std::thread::{self, JoinHandle};
 
 use caudra_agent::worktree::Backend;
+#[cfg(unix)]
+use caudra_browser::agent::{AGENT_PROTOCOL_VERSION, AgentCall, AgentReply, AgentRequest};
 use caudra_config::LinkService;
 use caudra_link::{AddressKind, HubAddress, HubTrust, NodeIdentity};
 use caudra_storage::StateDir;
@@ -40,16 +43,25 @@ use super::{
     TICKET_FIELD, TYPED, WAIT, WEBSOCKET_SCHEME, WORKTREES_FIELD, eventually, git, told_status,
 };
 use crate::acp_socket::TICKET_PROTOCOL_PREFIX;
+#[cfg(unix)]
+use crate::browser::NOT_A_PROJECT;
+#[cfg(unix)]
+use crate::client::Client;
+#[cfg(unix)]
+use crate::instance::{read_record, record_path};
 use crate::link::LinkPhase;
 use crate::link::dial::LinkStore;
 use crate::link::headless::{
     ALREADY_PAIRED_LINE, HeadlessNode, LinkedProcess, NO_PAIRED_HUB_LINE, NODE_READY_LINE,
-    NodeError, NodeParts, NodePolicy, host_label, hub_lines, hub_status, own_node_id, pair_hub,
-    pair_unless_paired, remove_hub, reset_key, reset_key_preview,
+    NODE_RUNNING, NodeError, NodeParts, NodePolicy, host_label, hub_lines, hub_status, own_node_id,
+    pair_hub, pair_unless_paired, remove_hub, reset_key, reset_key_preview,
 };
 use crate::link::registry::node_id;
 use crate::link::{LINK_PATH, LiveNodePolicy, NodeLabel, POLICY_CHANGED, RoutingRefusal};
 use crate::node::{NODES_PREFIX, NOT_SERVED};
+use crate::node_instance::NodeClaim;
+#[cfg(unix)]
+use crate::node_instance::{NODE_RECORD_FILE, read_node_record};
 use crate::projects::{PROJECTS_PATH, ProjectError, Projects};
 use crate::removals::HostClaim;
 use crate::roots::Roots;
@@ -112,6 +124,11 @@ const POLICY_CLOSE_CODE: u16 = 1008;
 const CAUDRA_CONFIG: &str = "caudra.config";
 const MOUNTS_FIELD: &str = "mounts";
 const SERVED_WITHOUT_TERMINALS: [&str; 4] = ["plans", "memories", "scratch", "downloads"];
+#[cfg(unix)]
+const NO_PROJECT: &str = "no-project";
+/// What a node that died before it stopped left in its record.
+#[cfg(unix)]
+const STALE_RECORD: &str = r#"{"pid":1}"#;
 
 #[test]
 fn a_live_policy_reaches_http_nodes_and_status_without_reconnecting() {
@@ -354,12 +371,17 @@ fn a_live_terminal_keeps_widened_authority_and_closes_with_a_narrowing_reason(pa
     process.disconnect().unwrap();
 }
 
-/// Stops a node when the test that started it ends.
-pub(super) struct StopOnDrop(CancellationToken);
+/// Stops a node when the test that started it ends, and waits until it let
+/// go of its claim, so a node started next on its state directory may take
+/// it.
+pub(super) struct StopOnDrop(CancellationToken, Option<JoinHandle<()>>);
 
 impl Drop for StopOnDrop {
     fn drop(&mut self) {
         self.0.cancel();
+        if let Some(waiting) = self.1.take() {
+            let _ = waiting.join();
+        }
     }
 }
 
@@ -499,11 +521,24 @@ pub(super) fn run(
     store: LinkStore,
     parts: NodeParts,
 ) -> (StopOnDrop, String, Receiver<Result<(), NodeError>>) {
-    let node = HeadlessNode::start(store, parts).unwrap();
-    let (stop, ready) = (StopOnDrop(node.stopper()), node.ready_lines());
+    let claim = NodeClaim::take(&parts.state_dir).unwrap();
+    run_claimed(store, parts, claim)
+}
+
+/// [`run`] with `claim`, which may be on another state directory than the
+/// node's.
+pub(super) fn run_claimed(
+    store: LinkStore,
+    parts: NodeParts,
+    claim: NodeClaim,
+) -> (StopOnDrop, String, Receiver<Result<(), NodeError>>) {
+    let node = HeadlessNode::start(store, parts, claim).unwrap();
+    let (stopper, ready) = (node.stopper(), node.ready_lines());
     let (ended, heard) = mpsc::channel();
-    thread::spawn(move || ended.send(node.wait()));
-    (stop, ready, heard)
+    let waiting = thread::spawn(move || {
+        let _ = ended.send(node.wait());
+    });
+    (StopOnDrop(stopper, Some(waiting)), ready, heard)
 }
 
 /// Whether a terminal node `id` opened in `cwd` echoed what was typed.
@@ -976,14 +1011,16 @@ fn a_hub_removed_with_link_remove_goes_offline_and_is_never_dialed_again() {
     assert!(listed.contains(HUB_LABEL), "{listed}");
     assert!(removed.contains(HUB_LABEL), "{removed}");
     assert_eq!(hub_lines(&node.store()).unwrap(), NO_PAIRED_HUB_LINE);
+    let state_dir = state_dir(&node.state);
     let again = HeadlessNode::start(
         node.store(),
         parts(
-            &state_dir(&node.state),
+            &state_dir,
             &node.at(ROOT_DIRECTORY),
             LinkService::ALL.into(),
             false,
         ),
+        NodeClaim::take(&state_dir).unwrap(),
     );
     assert!(matches!(again, Err(NodeError::NoHubs)), "{STILL_LINKS}");
 }
@@ -1007,6 +1044,68 @@ fn a_node_of_the_servers_state_links_to_it_over_its_socket() {
 
     rig.until_online(&id, true);
     assert_eq!(answer(&rig, &id, root.path()), json!(REPLY));
+    let published = (
+        read_record(&record_path(&rig.hub.state_dir))
+            .unwrap()
+            .map(|record| record.pid),
+        read_node_record(&rig.hub.state_dir)
+            .unwrap()
+            .map(|record| record.pid),
+    );
+    assert_eq!(published, (Some(process::id()), Some(process::id())));
+}
+
+#[test]
+fn a_second_node_on_a_state_directory_is_refused_naming_the_first() {
+    let node = RunningNode::start(LinkService::ALL.into());
+
+    let refused = NodeClaim::take(&state_dir(&node.state)).unwrap_err();
+
+    assert_eq!(
+        refused.to_string(),
+        format!("{NODE_RUNNING} (PID {})", process::id())
+    );
+}
+
+/// A node replaces the record a node that died left, answers an agent
+/// browser call sent as one to `caudra serve` over the socket it names, and
+/// withdraws both once it stops.
+#[cfg(unix)]
+#[test]
+fn a_node_answers_agent_browser_calls_on_the_socket_its_record_names() {
+    let rig = Rig::start();
+    let state = private_dir();
+    let storage = state_dir(&state);
+    let store = LinkStore::open(state.path()).unwrap();
+    pair_hub(&store, &rig.invite(), Some(HUB_LABEL), true).unwrap();
+    fs::write(
+        storage.persistent_path().join(NODE_RECORD_FILE),
+        STALE_RECORD,
+    )
+    .unwrap();
+    let (stop, _, ended) = run(
+        store,
+        parts(&storage, state.path(), LinkService::ALL.into(), false),
+    );
+    let call = AgentCall {
+        version: AGENT_PROTOCOL_VERSION,
+        directory: state.path().join(NO_PROJECT),
+        session: None,
+        request: AgentRequest::Status,
+    };
+
+    let record = read_node_record(&storage).unwrap().unwrap();
+    let reply = Client::new()
+        .unwrap()
+        .browser(&record, &call, WAIT, future::pending())
+        .unwrap();
+    stop.0.cancel();
+    ended.recv_timeout(WAIT).expect(NEVER_STOPPED).unwrap();
+
+    assert_eq!(record.pid, process::id());
+    assert_eq!(reply, AgentReply::Error(NOT_A_PROJECT.to_owned()));
+    assert!(read_node_record(&storage).unwrap().is_none());
+    assert!(!record.socket.exists());
 }
 
 #[test_case(false; "paired_hub")]
@@ -1524,15 +1623,15 @@ fn revoking_a_hub_disconnects_tuis_without_stopping_their_hosts(count: usize) {
 fn empty_hub_selection_depends_on_session_ownership(headless: bool) {
     let state = private_dir();
     let store = LinkStore::open(state.path()).unwrap();
-    let parts = parts(
-        &state_dir(&state),
-        state.path(),
-        LinkService::ALL.into(),
-        false,
-    );
+    let state_dir = state_dir(&state);
+    let parts = parts(&state_dir, state.path(), LinkService::ALL.into(), false);
     if headless {
+        let claim = NodeClaim::take(&state_dir).unwrap();
         assert!(
-            matches!(HeadlessNode::start(store, parts), Err(NodeError::NoHubs)),
+            matches!(
+                HeadlessNode::start(store, parts, claim),
+                Err(NodeError::NoHubs)
+            ),
             "{STILL_LINKS}"
         );
     } else {

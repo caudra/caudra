@@ -489,7 +489,7 @@ impl TestNode {
             )
             .and_then(|devices| Ok(Auth::new(Secret::generate()?, devices)))
             .unwrap();
-            let node = LocalNode::new(NodeState {
+            let node = LocalNode::new(Arc::new(NodeState {
                 auth: Arc::new(auth),
                 stop: CancellationToken::new(),
                 sockets: Arc::new(Sockets::new(SOCKET_LIMITS)),
@@ -510,7 +510,7 @@ impl TestNode {
                 model_tests: Arc::default(),
                 mcp_sign_ins: McpSignIns::default(),
                 hub_lending: None,
-            });
+            }));
             let sessions = HostedSessions::new(agent, feed, state_dir.clone());
             (
                 Arc::new(node) as Arc<dyn Node>,

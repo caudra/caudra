@@ -23,6 +23,7 @@ use super::{SESSIONS_DB_LOCK_FILE, SessionError};
 
 pub const INSTANCES_LOCK_FILE: &str = "caudra.instances.lock";
 const SERVE_LOCK_FILE: &str = "caudra.serve.lock";
+const NODE_LOCK_FILE: &str = "caudra.node.lock";
 const ACTIVE_LEASE_PREFIX: &str = "caudra.db.active-";
 const ACTIVE_LEASE_SUFFIX: &str = ".lock";
 const ACTIVE_LEASE_CATALOG: &str = "caudra.db.active.lock";
@@ -277,18 +278,54 @@ pub struct ServeLock {
 /// Takes the [`ServeLock`] in the persistent root of `state_dir`, and returns
 /// `None` without waiting while another server holds it.
 pub fn try_serve_lock(state_dir: &StateDir) -> Result<Option<ServeLock>, StorageError> {
-    let path = state_dir.persistent_path().join(SERVE_LOCK_FILE);
-    let Some(file) = try_exclusive_state_lock(&path, OWNER_FILE_MODE)? else {
+    Ok(
+        try_owned_lock(&state_dir.persistent_path().join(SERVE_LOCK_FILE))?
+            .map(|file| ServeLock { _file: file }),
+    )
+}
+
+/// Proof that this process is the one `caudra node` of its state directory,
+/// held for the life of the node. It is not the [`ServeLock`], so a server
+/// and a node run on one state directory together.
+#[derive(Debug)]
+pub struct NodeLock {
+    _file: File,
+}
+
+/// Takes the [`NodeLock`] in the persistent root of `state_dir`, and returns
+/// `None` without waiting while another node holds it.
+pub fn try_node_lock(state_dir: &StateDir) -> Result<Option<NodeLock>, StorageError> {
+    Ok(try_owned_lock(&node_lock_path(state_dir))?.map(|file| NodeLock { _file: file }))
+}
+
+/// Whether a `caudra node` holds the [`NodeLock`] of `state_dir` now, probed
+/// as [`serve_lock_held`] probes.
+pub fn node_lock_held(state_dir: &StateDir) -> Result<bool, StorageError> {
+    lock_held(&node_lock_path(state_dir))
+}
+
+/// The process ID the holder of the [`NodeLock`] of `state_dir` wrote, if any.
+pub fn node_lock_pid(state_dir: &StateDir) -> Option<u32> {
+    read_owner_pid(&node_lock_path(state_dir))
+}
+
+fn node_lock_path(state_dir: &StateDir) -> PathBuf {
+    state_dir.persistent_path().join(NODE_LOCK_FILE)
+}
+
+/// Takes the lock at `path` and writes this process's ID into it.
+fn try_owned_lock(path: &Path) -> Result<Option<File>, StorageError> {
+    let Some(file) = try_exclusive_state_lock(path, OWNER_FILE_MODE)? else {
         return Ok(None);
     };
     if let Err(error) = record_owner(&file) {
         tracing::warn!(
             path = %path.display(),
             %error,
-            "could not record the process ID in the serve lock"
+            "could not record the process ID in the lock"
         );
     }
-    Ok(Some(ServeLock { _file: file }))
+    Ok(Some(file))
 }
 
 /// A running `caudra serve`, and its process when the lock file says so.
@@ -308,8 +345,11 @@ pub(crate) fn held_server(state_dir: &StateDir) -> Option<HeldServer> {
 /// Whether a `caudra serve` holds the [`ServeLock`] of `state_dir` now. The probe takes the
 /// lock shared, so probes never contend with each other, and it never creates the lock file.
 pub fn serve_lock_held(state_dir: &StateDir) -> Result<bool, StorageError> {
-    let path = state_dir.persistent_path().join(SERVE_LOCK_FILE);
-    match try_shared_existing_state_lock(&path) {
+    lock_held(&state_dir.persistent_path().join(SERVE_LOCK_FILE))
+}
+
+fn lock_held(path: &Path) -> Result<bool, StorageError> {
+    match try_shared_existing_state_lock(path) {
         Ok(probe) => Ok(probe.is_none()),
         Err(StorageError::Io(error)) if error.kind() == ErrorKind::NotFound => Ok(false),
         Err(error) => Err(error),
@@ -532,7 +572,7 @@ fn read_lease_owner(lock_path: &Path) -> Result<Option<LeaseOwner>, StorageError
     Ok(Some(owner))
 }
 
-/// The process ID in the serve lock.
+/// The process ID in the serve or node lock.
 fn read_owner_pid(path: &Path) -> Option<u32> {
     let mut options = OpenOptions::new();
     options.read(true);
@@ -725,6 +765,27 @@ mod tests {
         let after = serve_lock_held(&state_dir).unwrap();
 
         assert_eq!((before, created, while_held, after), (false, false, true, false));
+    }
+
+    #[test]
+    fn one_node_lock_names_its_holder_beside_the_serve_lock() {
+        let (_temp, state_dir) = state_dir();
+        let before = node_lock_held(&state_dir).unwrap();
+        let _server = try_serve_lock(&state_dir).unwrap().unwrap();
+
+        let node = try_node_lock(&state_dir).unwrap().unwrap();
+        let second = try_node_lock(&state_dir).unwrap();
+        let (while_held, holder) = (
+            node_lock_held(&state_dir).unwrap(),
+            node_lock_pid(&state_dir),
+        );
+        drop(node);
+        let after = node_lock_held(&state_dir).unwrap();
+
+        assert_eq!(
+            (before, second.is_none(), while_held, holder, after),
+            (false, true, true, Some(process::id()), false)
+        );
     }
 
     #[test]

@@ -101,7 +101,7 @@ const NO_SUCH_TAB: &str = "No such tab in this project's browser";
 pub(crate) const DEVTOOLS_OUTSIDE_ROOTS: &str = "DevTools can open any file on this machine, so it does not open for a hub held to the roots of the link limits";
 const NO_SUCH_DOWNLOAD: &str = "No finished download by that id";
 const NO_TICKET: &str = "This download link has expired or was never issued";
-const NOT_A_PROJECT: &str = "the session's directory is in no project";
+pub(crate) const NOT_A_PROJECT: &str = "the session's directory is in no project";
 pub(crate) const SERVED_ELSEWHERE: &str =
     "This machine's browser runs in `caudra serve`. Link that server to the hub to use it.";
 /// The largest agent call is `render.screenshot` of a page at the `render.html` limit, where JSON

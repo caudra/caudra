@@ -111,8 +111,9 @@ pub use words::{
 };
 
 pub use sessions::{
-    INSTANCES_LOCK_FILE, InstanceHold, InstanceLock, ServeLock, hold_instance, open_instances,
-    serve_lock_held, try_instance_lock, try_serve_lock,
+    INSTANCES_LOCK_FILE, InstanceHold, InstanceLock, NodeLock, ServeLock, hold_instance,
+    node_lock_held, node_lock_pid, open_instances, serve_lock_held, try_instance_lock,
+    try_node_lock, try_serve_lock,
 };
 
 #[cfg(unix)]

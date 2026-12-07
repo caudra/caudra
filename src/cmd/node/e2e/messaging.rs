@@ -14,8 +14,8 @@ use caudra_agent::peers::{
 use caudra_config::config_file::CONFIG_VERSION;
 use caudra_config::{InboundPolicy, LinkConfig, global_config_path};
 use caudra_serve::{
-    Access, HeadlessNode, LinkStore, Messaging, NOT_A_SUBSCRIBE_TOKEN, NOT_THE_HUB, NodeLabel,
-    pair_hub,
+    Access, HeadlessNode, LinkStore, Messaging, NOT_A_SUBSCRIBE_TOKEN, NOT_THE_HUB, NodeClaim,
+    NodeLabel, pair_hub,
 };
 use caudra_storage::StateDir;
 use caudra_storage::id::SessionId;
@@ -382,7 +382,8 @@ fn a_node_with_messaging_on_mails_the_hubs_sessions_attested_as_its_machine() {
         )
         .unwrap()
         .unwrap();
-        let node = HeadlessNode::start(store, parts).unwrap();
+        let claim = NodeClaim::take(&parts.state_dir).unwrap();
+        let node = HeadlessNode::start(store, parts, claim).unwrap();
         let id = hub.until_linked();
         let on_hub = register(&hub_host, &cwd);
         let on_node = register(&node_host, &cwd);

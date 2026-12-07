@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use caudra_config::config_file::CONFIG_VERSION;
 use caudra_config::providers::PROVIDERS_FORMAT;
-use caudra_serve::{HeadlessNode, LinkStore, NodeLabel, pair_hub};
+use caudra_serve::{HeadlessNode, LinkStore, NodeClaim, NodeLabel, pair_hub};
 use caudra_storage::StateDir;
 use caudra_storage::auth::ProviderCredentials;
 use caudra_storage::credentials::{
@@ -271,7 +271,8 @@ fn a_lent_key_signs_the_nodes_request_and_never_reaches_its_disk_or_logs() {
         )
         .unwrap()
         .unwrap();
-        let node = HeadlessNode::start(store, parts).unwrap();
+        let claim = NodeClaim::take(&parts.state_dir).unwrap();
+        let node = HeadlessNode::start(store, parts, claim).unwrap();
         let id = hub.until_linked();
         assign(&hub, &id);
         eventually(NEVER_LENT, || lent(&hub, &id).then_some(()));

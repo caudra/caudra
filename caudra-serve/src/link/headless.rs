@@ -58,6 +58,7 @@ use crate::instance::{SOCKET_DIRECTORY, SOCKET_FILE};
 use crate::manage::credentials::{self, Credentials};
 use crate::manage::mcp::McpSignIns;
 use crate::node::{FRAMES_PREFIX, LocalNode, Node, NodeState};
+use crate::node_instance::NodeClaim;
 use crate::projects::Changing;
 use crate::roots::Roots;
 use crate::take_over::TakeOvers;
@@ -104,6 +105,7 @@ const NOT_MANAGING_LINE: &str =
 const NO_MANAGE_LINE: &str = "It may not manage this machine.";
 const NO_MANAGING_HUB_LINE: &str = "No hub manages this machine.";
 pub(crate) const ALREADY_PAIRED_LINE: &str = "This machine is already paired with hub";
+pub(crate) const NODE_RUNNING: &str = "caudra node already runs for this state directory";
 const SPENT_LINE: &str =
     "The hub refused this invitation because it expired or another node used it.";
 #[cfg(not(unix))]
@@ -151,6 +153,8 @@ pub enum NodeError {
         "hub {0} manages this machine and sets its link limits. Change them on the hub, or run caudra link manage --none first"
     )]
     ManagedLimits(String),
+    #[error("{NODE_RUNNING}{}", holder(.0))]
+    NodeRunning(Option<u32>),
     #[error(transparent)]
     Limits(#[from] LimitsError),
     #[error(transparent)]
@@ -175,6 +179,11 @@ impl NodeError {
     pub fn sessions_may_run(&self) -> bool {
         matches!(self, Self::Serve(_))
     }
+}
+
+/// How [`NodeError::NodeRunning`] names the node, when its lock says.
+fn holder(pid: &Option<u32>) -> String {
+    pid.map(|pid| format!(" (PID {pid})")).unwrap_or_default()
 }
 
 /// Pairs this machine with the hub the invitation `url` names, labelled
@@ -570,10 +579,15 @@ impl LinkedProcess {
     /// Serves a TUI's adopted host without taking ownership of its sessions
     /// or process signals. Having no selected hubs is allowed.
     pub fn tui(store: LinkStore, parts: NodeParts) -> Result<Self, NodeError> {
-        Self::start(store, parts, ProcessKind::Tui)
+        Self::start(store, parts, ProcessKind::Tui).map(|(process, _)| process)
     }
 
-    fn start(store: LinkStore, parts: NodeParts, kind: ProcessKind) -> Result<Self, NodeError> {
+    /// Starts serving, and answers what the process's node services share.
+    fn start(
+        store: LinkStore,
+        parts: NodeParts,
+        kind: ProcessKind,
+    ) -> Result<(Self, Arc<NodeState>), NodeError> {
         let NodeParts {
             state_dir,
             acp,
@@ -648,7 +662,7 @@ impl LinkedProcess {
             Timestamp::now(),
         )?;
         let identity = store.identity().public().clone();
-        let node: Arc<dyn Node> = Arc::new(LocalNode::new(NodeState {
+        let node_state = Arc::new(NodeState {
             auth: Arc::new(Auth::new(Secret::generate()?, devices)),
             stop: stop.clone(),
             sockets: Arc::new(Sockets::new(SOCKET_LIMITS)),
@@ -669,7 +683,8 @@ impl LinkedProcess {
             model_tests: Arc::default(),
             mcp_sign_ins: McpSignIns::default(),
             hub_lending: None,
-        }));
+        });
+        let node: Arc<dyn Node> = Arc::new(LocalNode::new(Arc::clone(&node_state)));
         let sessions = Arc::new(HostedSessions::new(
             Arc::clone(&acp),
             status,
@@ -727,7 +742,7 @@ impl LinkedProcess {
             state_dir,
         };
         control.start(hubs);
-        Ok(Self {
+        let process = Self {
             runtime,
             stop,
             cause,
@@ -738,7 +753,8 @@ impl LinkedProcess {
             changing,
             browsers,
             policy,
-        })
+        };
+        Ok((process, node_state))
     }
 
     pub fn policy(&self) -> LiveNodePolicy {
@@ -790,14 +806,36 @@ impl LinkedProcess {
     }
 }
 
-/// A headless process that owns its sessions and stops them when its links end.
-pub struct HeadlessNode(LinkedProcess);
+/// A headless process that owns its sessions and stops them when its links
+/// end, and the claim it holds on its state directory meanwhile.
+pub struct HeadlessNode(LinkedProcess, NodeClaim);
 
 impl HeadlessNode {
-    /// Dials the selected hubs and serves them within `parts.policy`. Fails
-    /// before dialing if a named hub is unknown or revoked, or none is selected.
-    pub fn start(store: LinkStore, parts: NodeParts) -> Result<Self, NodeError> {
-        LinkedProcess::start(store, parts, ProcessKind::Headless).map(Self)
+    /// Dials the selected hubs and serves them within `parts.policy`, and on
+    /// Unix serves this user's agent browser calls on the socket of `claim`.
+    /// Fails before dialing if a named hub is unknown or revoked, or none is
+    /// selected.
+    pub fn start(store: LinkStore, parts: NodeParts, claim: NodeClaim) -> Result<Self, NodeError> {
+        #[cfg(unix)]
+        let mut claim = claim;
+        #[cfg(unix)]
+        let listener = claim.local.listen()?;
+        let (process, node_state) = LinkedProcess::start(store, parts, ProcessKind::Headless)?;
+        #[cfg(unix)]
+        if let Err(error) = claim.local.serve(
+            listener,
+            node_state,
+            process.runtime.handle(),
+            process.stop.clone(),
+        ) {
+            if let Err(unclean) = process.disconnect() {
+                tracing::error!(%unclean, "a node that could not publish its record stopped unclean");
+            }
+            return Err(error.into());
+        }
+        #[cfg(not(unix))]
+        drop(node_state);
+        Ok(Self(process, claim))
     }
 
     /// What a started node prints: [`NODE_READY_LINE`], then the hubs it
@@ -829,7 +867,15 @@ impl HeadlessNode {
     /// it or was removed, or its link storage refused, then stops its
     /// sessions, terminals, and browsers.
     pub fn wait(self) -> Result<(), NodeError> {
-        let process = self.0;
+        let Self(process, claim) = self;
+        let outcome = Self::stopped(process);
+        if outcome.as_ref().is_err_and(NodeError::sessions_may_run) {
+            claim.hold_until_exit();
+        }
+        outcome
+    }
+
+    fn stopped(process: LinkedProcess) -> Result<(), NodeError> {
         let links = process.control.take_tasks();
         let refused = process.runtime.block_on(ended(links, process.stop.clone()));
         process.runtime.block_on(process.browsers.stop_all());
