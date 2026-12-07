@@ -5,7 +5,8 @@ import type { Window as TestWindow } from "happy-dom"
 
 import { APPS_PATH, type AppSummary } from "@/apps/api"
 import { createAppStore, StoreContext } from "@/store"
-import { AppView } from "./app-view"
+import { TAB_RELOADED } from "#web/center/place-tab"
+import { AppView, LEFT_PAGE } from "./app-view"
 import { OPAQUE_ORIGIN, ready, type ParentMessage } from "./protocol"
 
 const APP = "todo"
@@ -32,7 +33,7 @@ afterEach(() => {
   document.body.replaceChildren()
 })
 
-async function mount() {
+async function mount(frameTicket = async () => ({ url: FRAME_URL, frame: "f1" })) {
   const store = createAppStore({
     fetch: async (requested) => {
       if (requested === APPS_PATH) return Response.json({ apps: [summary] })
@@ -45,7 +46,7 @@ async function mount() {
     newPromptId: () => crypto.randomUUID(),
     setTimeout: () => () => {},
   })
-  store.setState({ appsApi: { ...store.getState().appsApi, frameTicket: async () => ({ url: FRAME_URL, frame: "f1" }) } })
+  store.setState({ appsApi: { ...store.getState().appsApi, frameTicket, releaseFrame: async () => {} } })
   const root = createRoot(document.body.appendChild(document.createElement("div")))
   mounted.push(root)
   await act(async () =>
@@ -88,4 +89,23 @@ test("the frame hears of a state change once, however often the app's runs move"
   await hear(STATE_CLOCK + 1, 3)
 
   expect(sent.flatMap((message) => (message.kind === "changed" ? [message.clock] : []))).toEqual([STATE_CLOCK, STATE_CLOCK + 1])
+})
+
+test("a frame that a tab move reloaded starts over on a ticket of its own", async () => {
+  const tickets: string[] = []
+  await mount(async () => {
+    const frame = `f${tickets.length + 1}`
+    tickets.push(frame)
+    return { url: FRAME_URL, frame }
+  })
+  const tab = document.querySelector("iframe")!.closest("div")!
+
+  await act(async () => {
+    tab.dispatchEvent(new Event(TAB_RELOADED, { bubbles: true }))
+    await new Promise((resolve) => setTimeout(resolve, 0))
+  })
+
+  expect(tickets).toEqual(["f1", "f2"])
+  expect(document.querySelector("iframe")).not.toBeNull()
+  expect(document.body.textContent).not.toContain(LEFT_PAGE)
 })

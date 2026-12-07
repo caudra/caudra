@@ -141,6 +141,7 @@ test("an app the agent publishes opens in a tab whose UI calls its tools, asking
   await expect(count).toHaveText("Count: 2", { timeout: CHANGE_TIMEOUT_MS })
   await bump(page, frame, name, null)
   await expect(count, "a remembered approval asks no more").toHaveText("Count: 3", { timeout: CHANGE_TIMEOUT_MS })
+  let bumps = 3
 
   if (info.project.name !== "phone") {
     await expect(page.getByTestId("apps-list-item").filter({ hasText: name })).toBeVisible()
@@ -173,11 +174,20 @@ test("an app the agent publishes opens in a tab whose UI calls its tools, asking
   )
   expect(forged, "a tool the app lacks never reaches the server").toBe(UNKNOWN_TOOL)
 
+  if (info.project.name !== "phone") {
+    await page.getByTestId("main-tabs").getByRole("tab").filter({ hasText: name }).click({ button: "right" })
+    await page.getByRole("menuitem", { name: "Split right", exact: true }).click()
+    await expect(page.getByTestId("center-pane")).toHaveCount(2)
+    await bump(page, frame, name, null)
+    await expect(count, "the app's UI goes on in its new pane").toHaveText(`Count: ${++bumps}`, { timeout: CHANGE_TIMEOUT_MS })
+    await expect(appView(page, name).getByRole("status").filter({ hasText: LEFT_PAGE })).toHaveCount(0)
+  }
+
   const opened = page.context().waitForEvent("page")
   await appView(page, name).getByRole("button", { name: OPEN_PAGE }).click()
   // The app's own page keeps the workspace hidden behind it, with its tabs.
   const own = (await opened).getByTestId("app-page")
-  await expect(appFrame(own, name).getByTestId("count"), "the app's own page shows the same state").toHaveText("Count: 3", { timeout: CHANGE_TIMEOUT_MS })
+  await expect(appFrame(own, name).getByTestId("count"), "the app's own page shows the same state").toHaveText(`Count: ${bumps}`, { timeout: CHANGE_TIMEOUT_MS })
   const ticket = await appView(own, name).locator("iframe").getAttribute("src")
 
   await writeDraft(root, name, UI_SOURCE.replace(`<Button onClick={bump}>`, `<Text data-testid="revised">${REVISED}</Text>\n      <Button onClick={bump}>`))

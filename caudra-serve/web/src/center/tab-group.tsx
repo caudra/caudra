@@ -28,6 +28,7 @@ import { attachmentsWaiting } from "#web/browser/target"
 import { useCloseTabs } from "#web/center/close-tabs"
 import { useCenter } from "#web/center/context"
 import { PanelToggle } from "#web/center/panel-toggle"
+import { placeTab } from "#web/center/place-tab"
 import { HOME_LABEL, NEW_CHAT, TabActionItems, usePreview } from "#web/center/tab-menu"
 import { useMachineNotes, useNewTabItems, type NewTabItem } from "#web/center/new-tab-items"
 import { draggedItem, dropZone, endDrag, insertionIndex, startTabDrag, useDragged, type DropZone } from "#web/center/dnd"
@@ -661,7 +662,7 @@ export function TabGroupView({ group }: { group: GroupId | null }) {
     if (element === null) return
     for (const id of tabs) {
       const content = host(id)
-      if (content.parentElement !== element) element.appendChild(content)
+      if (content.parentElement !== element) placeTab(element, content)
       content.hidden = id !== shown
     }
   }, [tabs, shown, host])
