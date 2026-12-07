@@ -5689,6 +5689,8 @@ mod tests {
     use std::thread;
     use std::time::Instant;
 
+    use caudra_apps::meta::is_messaging_name;
+    use caudra_apps::sessions::MAX_MESSAGE_BYTES;
     use caudra_config::{
         DEFAULT_INBOUND_PER_MINUTE, DEFAULT_SENDER_PER_MINUTE, Feature, FeatureFlags,
         InboundPolicy, MessagingConfig,
@@ -5722,17 +5724,17 @@ mod tests {
         AMBIGUOUS_REPLY, ANSWERS_TO, CLAIM_BATCH, CLOCK_SKEW, CLOSED, DIRECT_PUBLICATION,
         DUPLICATE, DedupEntry, Delivery, EXPIRED_DELIVERY, FULL, HANDLE_PREFIX, HELD_BLOCKED,
         HELD_EXTERNAL, HELD_INGRESS, HELD_POLICY, HISTORY_HELD, HandleClaim, INVALID_HANDLE,
-        INVALID_TARGET, INVALID_TEXT, Issued, MAX_BODY_BYTES, MAX_DEDUP, MAX_HELD,
-        MAX_HISTORY_PAGE, MAX_MESSAGE_NAMES, MAX_NAME_ATTEMPTS, MAX_PEER_NAMES, MAX_PROCESS_BYTES,
-        MAX_SESSION_BYTES, MESSAGE_WORDS, MESSAGING_OFF, MessageChannel, MessageIdentity,
-        MessageKey, MessageObserver, NAME_COLLISION, NEEDS_SERVE, NO_HUB, NOT_HELD, NOT_RECORDED,
-        NOT_SUBSCRIBED, NameTable, ObservedMessage, ObservedSender, ObservedThread, Outgoing,
-        PEER_WORDS, POLICY_FLOOR, PUBLISH_RATE_EXCEEDED, PeerCommand, PeerDecision,
-        PeerDecisionResult, PeerDescriptor, PeerHistoryPage, PeerHost, PeerInfo, PeerSession,
-        PeerStatus, PeerSummary, PublishReceipt, QueuedSummary, RATE_EXCEEDED, RATE_WINDOW,
-        REFUSED_POLICY, REJECTED, REQUEST_CONFLICT, RETRY_EXPIRED, RETRY_FULL, RETRY_WINDOW,
-        REUSED_REQUEST, RecipientStatus, RequestIdentity, Route, SEND_BLOCKED, STALE_REVIEW,
-        STALE_TARGET, STATUS_CONSUMED, STATUS_DELIVERED, STATUS_DROPPED, STATUS_HELD,
+        INVALID_TARGET, INVALID_TEXT, Issued, MAX_BODY_BYTES, MAX_DEDUP, MAX_HANDLE_BYTES,
+        MAX_HELD, MAX_HISTORY_PAGE, MAX_MESSAGE_NAMES, MAX_NAME_ATTEMPTS, MAX_PEER_NAMES,
+        MAX_PROCESS_BYTES, MAX_SESSION_BYTES, MESSAGE_WORDS, MESSAGING_OFF, MessageChannel,
+        MessageIdentity, MessageKey, MessageObserver, NAME_COLLISION, NEEDS_SERVE, NO_HUB,
+        NOT_HELD, NOT_RECORDED, NOT_SUBSCRIBED, NameTable, ObservedMessage, ObservedSender,
+        ObservedThread, Outgoing, PEER_WORDS, POLICY_FLOOR, PUBLISH_RATE_EXCEEDED, PeerCommand,
+        PeerDecision, PeerDecisionResult, PeerDescriptor, PeerHistoryPage, PeerHost, PeerInfo,
+        PeerSession, PeerStatus, PeerSummary, PublishReceipt, QueuedSummary, RATE_EXCEEDED,
+        RATE_WINDOW, REFUSED_POLICY, REJECTED, REQUEST_CONFLICT, RETRY_EXPIRED, RETRY_FULL,
+        RETRY_WINDOW, REUSED_REQUEST, RecipientStatus, RequestIdentity, Route, SEND_BLOCKED,
+        STALE_REVIEW, STALE_TARGET, STATUS_CONSUMED, STATUS_DELIVERED, STATUS_DROPPED, STATUS_HELD,
         STATUS_QUEUED, STATUS_RATE_LIMITED, STATUS_REFUSED, STATUS_UNAVAILABLE, STATUS_UNKNOWN,
         SendFailure, SendFailureKind, SendOrigin, SendReceipt, Sender, SenderNode, StoredDelivery,
         ThreadStamp, UNKNOWN_HANDLE, UNKNOWN_REPLY, UNKNOWN_TARGET, UNTIL_RESUMED, WireMode,
@@ -8090,6 +8092,23 @@ mod tests {
                 .all(|name| valid_handle(name) && valid_name(name, MESSAGE_WORDS))
         );
         assert_eq!(names.iter().collect::<HashSet<_>>().len(), names.len());
+    }
+
+    #[test_case("ci-watch" ; "a_name")]
+    #[test_case("0ops" ; "a_leading_digit")]
+    #[test_case("-ci" ; "a_leading_hyphen")]
+    #[test_case("CI" ; "upper_case")]
+    #[test_case("ci_watch" ; "an_underscore")]
+    #[test_case("" ; "empty")]
+    #[test_case(&"a".repeat(MAX_HANDLE_BYTES) ; "the_longest")]
+    #[test_case(&"a".repeat(MAX_HANDLE_BYTES + 1) ; "past_the_longest")]
+    fn an_app_header_takes_the_messaging_names_a_session_may_hold(name: &str) {
+        assert_eq!(is_messaging_name(&handle_address(name)), valid_handle(name));
+    }
+
+    #[test]
+    fn an_app_message_fits_the_body_of_one() {
+        assert_eq!(MAX_MESSAGE_BYTES, MAX_BODY_BYTES);
     }
 
     #[test]

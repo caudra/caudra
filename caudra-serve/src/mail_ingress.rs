@@ -10,7 +10,7 @@ use caudra_agent::peers::hub::{
     ExternalSender, MailRouter, REQUEST_CONFLICT, REQUEST_IN_FLIGHT, SqliteMailStore,
 };
 use caudra_agent::peers::mail::SenderNode;
-use caudra_agent::peers::script::parse_label;
+use caudra_agent::peers::script::{APP_LABEL_PREFIX, parse_label};
 use caudra_agent::peers::topics::{parse_topic, pattern_matches};
 use caudra_agent::peers::{STATUS_UNKNOWN, parse_handle_address};
 use caudra_storage::StateDir;
@@ -59,8 +59,6 @@ const DAILY_MESSAGES: &str = "daily_messages";
 const DAILY_BYTES: &str = "daily_bytes";
 pub(crate) const UNAVAILABLE: &str = "mail_unavailable";
 const NOT_FOUND: &str = "token_not_found";
-/// What mail from an app's handler is signed as, before the app's name.
-const APP_LABEL_PREFIX: &str = "app:";
 
 pub(crate) struct MailIngress {
     pub(crate) state: StateDir,
@@ -171,6 +169,7 @@ impl MailIngress {
             token: Some(token.id),
             node: self.node.clone(),
             hold: token.policy != TokenPolicy::Accept,
+            app: false,
         };
         let reservation = IngressRequest {
             token: token.id,
@@ -236,6 +235,7 @@ impl MailIngress {
             token: None,
             node: self.node.clone(),
             hold: false,
+            app: true,
         };
         let receipt = self
             .router

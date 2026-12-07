@@ -75,7 +75,7 @@ Every subcommand runs on the [hub](/docs/messaging/#the-hub) that holds this mac
 
 | Flag | Description |
 |------|-------------|
-| `--from <LABEL>` | The sender name recipients see, `script` by default. Rate limits and duplicate checks count each label as one sender |
+| `--from <LABEL>` | The sender name recipients see, `script` by default. Rate limits and duplicate checks count each label as one sender. A label may not start with `app:`, which marks mail from an app |
 | `--key <KEY>` | A [retry key](/docs/messaging/#retry-keys). Running the command again with the same key and message prints the first receipt instead of sending a second copy |
 | `--json` | Print the receipt as one JSON object |
 

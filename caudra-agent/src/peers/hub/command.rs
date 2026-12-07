@@ -16,7 +16,7 @@ use caudra_storage::sessions::PermissionMode;
 
 use super::super::history::{HistoryWriter, MessageHistory};
 use super::super::mail::{Answered, CommandAnswer, LogChannel, LogEntry, MailCommand, SenderNode};
-use super::super::script::{parse_label, script_session};
+use super::super::script::{check_label, parse_label, script_session};
 use super::super::topics::pattern_matches;
 use super::super::{
     Delivery, HANDLE_PREFIX, NOT_RECORDED, PeerInfo, PublishReceipt, Route, Sender, WireMode,
@@ -73,6 +73,9 @@ pub struct ExternalSender {
     pub node: SenderNode,
     /// Held for review even under the recipient's inbound policy `accept`.
     pub hold: bool,
+    /// An app's handler, the only sender whose label may start with
+    /// [`APP_LABEL_PREFIX`](super::super::script::APP_LABEL_PREFIX).
+    pub app: bool,
 }
 
 impl<S: MailStore> MailRouter<S> {
@@ -292,6 +295,7 @@ impl<S: MailStore> MailRouter<S> {
             token: None,
             node: node.clone(),
             hold: false,
+            app: false,
         };
         let now = (self.0.options.clock)();
         Ok(match command {
@@ -490,7 +494,10 @@ fn external_delivery(
     audience: PeerAudience,
     text: &str,
 ) -> Result<Delivery, String> {
-    let label = parse_label(&sender.label)?;
+    let label = match sender.app {
+        true => check_label(&sender.label)?,
+        false => parse_label(&sender.label)?,
+    };
     Ok(Delivery {
         message_id: message_name()?,
         issued_ms: wall_ms(),
