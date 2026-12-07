@@ -43,9 +43,9 @@ use crate::acp_socket::TICKET_PROTOCOL_PREFIX;
 use crate::link::LinkPhase;
 use crate::link::dial::LinkStore;
 use crate::link::headless::{
-    HeadlessNode, LinkedProcess, NO_PAIRED_HUB_LINE, NODE_READY_LINE, NodeError, NodeParts,
-    NodePolicy, host_label, hub_lines, hub_status, own_node_id, pair_hub, pair_unless_paired,
-    remove_hub, reset_key, reset_key_preview,
+    ALREADY_PAIRED_LINE, HeadlessNode, LinkedProcess, NO_PAIRED_HUB_LINE, NODE_READY_LINE,
+    NodeError, NodeParts, NodePolicy, host_label, hub_lines, hub_status, own_node_id, pair_hub,
+    pair_unless_paired, remove_hub, reset_key, reset_key_preview,
 };
 use crate::link::registry::node_id;
 use crate::link::{LINK_PATH, LiveNodePolicy, NodeLabel, POLICY_CHANGED, RoutingRefusal};
@@ -861,10 +861,24 @@ fn a_spent_invitation_fails_a_machine_not_paired() {
     let refused = pair_unless_paired(&unpaired, &url);
 
     assert!(
-        matches!(refused, Err(NodeError::NotPaired(..))),
+        matches!(refused, Err(NodeError::InvitationRefused(..))),
         "{refused:?}"
     );
     assert_eq!(hub_lines(&unpaired).unwrap(), NO_PAIRED_HUB_LINE);
+}
+
+#[test]
+fn a_spent_invitation_leaves_a_paired_machine_paired() {
+    let rig = Rig::start();
+    let url = rig.invite();
+    let state = private_dir();
+    let store = LinkStore::open(state.path()).unwrap();
+    pair_hub(&store, &url, None, true).unwrap();
+
+    let again = pair_hub(&store, &url, None, true).unwrap();
+
+    assert!(again.starts_with(ALREADY_PAIRED_LINE), "{again}");
+    assert_eq!(store.pins().unwrap().len(), 1);
 }
 
 #[test]
