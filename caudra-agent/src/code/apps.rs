@@ -9,6 +9,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -65,6 +66,7 @@ const APP_INTERFACE: &str = "App";
 const APP_RESOURCE: &str = "app";
 const APP_SCOPE_PREFIX: &str = "app:";
 const CHECKOUTS_DIR: &str = "apps";
+const NOT_A_CHECKOUT_DIR: &str = "is not a directory of its own, such as a link elsewhere, so apps.checkout() writes nothing there";
 /// Separates a bundled pack from its app in a checkout's name, as in `pstack/benny`.
 const BUNDLED_SEPARATOR: char = '/';
 const BUNDLED_REVISION: &str = "is a bundled app, which has no revisions: check it out without one";
@@ -529,13 +531,12 @@ impl AppsModule {
         let name = required_text(&arguments, &helper, NAME_PARAM)?;
         let prefix = text(&arguments, &helper, REVISION_PARAM)?;
         let apps = self.service()?;
-        let root = scratch::local_dir()
-            .ok_or_else(|| ScriptError::new(ScriptErrorKind::Runtime, NO_SCRATCH))?
-            .join(CHECKOUTS_DIR);
+        let scratch = scratch::local_dir()
+            .ok_or_else(|| ScriptError::new(ScriptErrorKind::Runtime, NO_SCRATCH))?;
         let run: CallRun = Box::new(move |_| {
             Box::pin(async move {
                 let value = smol::unblock(move || {
-                    fs::create_dir_all(&root).map_err(|error| error.to_string())?;
+                    let root = checkouts_root(&scratch)?;
                     if name.contains(BUNDLED_SEPARATOR) {
                         if prefix.is_some() {
                             return Err(format!("{name} {BUNDLED_REVISION}"));
@@ -1534,6 +1535,23 @@ fn check_out_bundled(apps: &Apps, source: &str, root: &Path) -> Result<Value, St
         .map_err(|error| error.to_string())?
         .map(|revision| revision.digest);
     Ok(json!({ "dir": dir, "revision": revision }))
+}
+
+/// The directory checkouts go in under `scratch`, made when missing, and refused when it is
+/// anything but a directory of its own, such as a link out of scratch.
+fn checkouts_root(scratch: &Path) -> Result<PathBuf, String> {
+    let root = scratch.join(CHECKOUTS_DIR);
+    fs::create_dir_all(scratch).map_err(|error| error.to_string())?;
+    if let Err(error) = fs::create_dir(&root)
+        && error.kind() != io::ErrorKind::AlreadyExists
+    {
+        return Err(error.to_string());
+    }
+    let metadata = fs::symlink_metadata(&root).map_err(|error| error.to_string())?;
+    if !metadata.is_dir() {
+        return Err(format!("{} {NOT_A_CHECKOUT_DIR}", root.display()));
+    }
+    Ok(root)
 }
 
 /// `root/<base>`, or the first `root/<base>-<n>` that does not exist yet.
@@ -2547,7 +2565,7 @@ mod tests {
     #[cfg(unix)]
     mod published {
         use std::fs::Permissions;
-        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::{PermissionsExt, symlink};
         use std::path::PathBuf;
         use std::sync::Mutex;
 
@@ -2589,6 +2607,8 @@ mod tests {
         const OPENED_PAGES: usize = 2;
         const STATE_DIRECTORY: &str = "state";
         const DRAFT_DIRECTORY: &str = "draft";
+        const FRESH_SCRATCH: &str = "fresh-scratch";
+        const LINKED_SCRATCH: &str = "linked-scratch";
         const DIRECTORY_MODE: u32 = 0o700;
         const NOTE: &str = "ship the release";
         const ANY_SCOPE: &str = "*";
@@ -2888,6 +2908,29 @@ export async function on_pushed(_event: WebhookEvent, ctx: AppContext) {
                 let message = refused.result.as_str().unwrap_or_default();
                 assert!(message.contains(refusal), "{refused:?}");
             });
+        }
+
+        #[test]
+        fn checkouts_go_only_in_a_directory_of_their_own_under_scratch() {
+            let fixture = Fixture::yolo();
+            let (fresh, linked) = (
+                fixture.directory.path().join(FRESH_SCRATCH),
+                fixture.directory.path().join(LINKED_SCRATCH),
+            );
+            fs::create_dir(&linked).unwrap();
+            symlink(fixture.draft(), linked.join(CHECKOUTS_DIR)).unwrap();
+
+            let made = checkouts_root(&fresh);
+            let refused = checkouts_root(&linked);
+
+            assert_eq!(made, Ok(fresh.join(CHECKOUTS_DIR)));
+            assert!(fresh.join(CHECKOUTS_DIR).is_dir());
+            assert!(
+                refused
+                    .as_ref()
+                    .is_err_and(|error| error.ends_with(NOT_A_CHECKOUT_DIR)),
+                "{refused:?}"
+            );
         }
 
         #[test]
