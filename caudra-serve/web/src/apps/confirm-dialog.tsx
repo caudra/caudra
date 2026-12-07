@@ -46,7 +46,7 @@ export function ConfirmDialog({ app, request, answer }: { app: string; request: 
         <div className="flex min-h-0 flex-col gap-1 text-sm">
           <p className="font-medium">{INPUT}</p>
           <div className="max-h-64 overflow-auto rounded-md border" data-testid="app-confirm-input">
-            <JsonTree value={request.input} />
+            <JsonTree value={request.input} opened />
           </div>
         </div>
         <AlertDialogFooter>

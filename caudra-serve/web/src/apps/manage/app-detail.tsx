@@ -33,7 +33,8 @@ export const OPEN_UI = "Open UI"
 export const OPEN_IN_BROWSER_TAB = "Open in new browser tab"
 export const EDIT_IN_SESSION = "Edit in a session"
 export const UNINSTALL = "Uninstall"
-export const UNINSTALL_DETAIL = "This deletes every revision of the app, its state, its run log, its trigger history and its connections. It cannot be undone."
+export const UNINSTALL_DETAIL =
+  "This deletes every revision of the app, its state, run log, trigger history, and paused triggers. It also deletes the bindings of its roles to your connections, and every Always allow answer for its tools. Your connections and the sessions the app commissioned stay. You cannot undo this."
 export const NOTHING_NEEDS_ATTENTION = "Nothing needs attention."
 export const NO_CONNECTIONS = "This app uses no connections."
 export const LOADING_APP = "Loading app…"
@@ -41,6 +42,7 @@ export const UNINSTALL_MOVED = "The app changed since this page read it. Check i
 const BINDING_STATUS: Record<AppBinding["status"], { label: string; tone: PillTone }> = {
   connected: { label: "Connected", tone: "ok" },
   missing: { label: "Removed", tone: "error" },
+  other_user: { label: "Signed in as someone else", tone: "error" },
   outdated: { label: "Bound for another revision", tone: "warn" },
   unknown: { label: "Unknown", tone: "muted" },
 }
@@ -88,12 +90,12 @@ function Connections({ bindings }: { bindings: AppBinding[] }) {
   )
 }
 
-function Overview({ detail, runs }: { detail: AppDetail; runs: RunsFeed }) {
+function Overview({ detail, runs, dismiss }: { detail: AppDetail; runs: RunsFeed; dismiss: (run: string) => void }) {
   const share = detail.state.limit > 0 ? (detail.state.bytes / detail.state.limit) * 100 : 0
   return (
     <div className="flex flex-col gap-5" data-testid="app-overview">
       <DetailSection title="Health">
-        {detail.reasons.length === 0 ? <p className="text-sm text-muted-foreground">{NOTHING_NEEDS_ATTENTION}</p> : <ReasonList reasons={detail.reasons} />}
+        {detail.reasons.length === 0 ? <p className="text-sm text-muted-foreground">{NOTHING_NEEDS_ATTENTION}</p> : <ReasonList reasons={detail.reasons} dismiss={dismiss} />}
       </DetailSection>
       <DetailSection title="Connections">
         <Connections bindings={detail.bindings} />
@@ -123,8 +125,9 @@ function Overview({ detail, runs }: { detail: AppDetail; runs: RunsFeed }) {
   )
 }
 
-function Actions({ detail, uninstall }: { detail: AppDetail; uninstall: () => void }) {
+function Actions({ detail, uninstall }: { detail: AppDetail; uninstall: (revision: string) => void }) {
   const openTab = useOpenAppTab()
+  const [asked, setAsked] = useState<string | null>(null)
   const open = useApp((state) => state.openCenterTab)
   const leave = useLeaveFleet()
   const edit = () => {
@@ -150,7 +153,15 @@ function Actions({ detail, uninstall }: { detail: AppDetail; uninstall: () => vo
         <MessageSquarePlusIcon aria-hidden />
         {EDIT_IN_SESSION}
       </Button>
-      <ConfirmAction title={uninstallTitle(detail.name)} detail={UNINSTALL_DETAIL} confirm={UNINSTALL} onConfirm={uninstall} testId="app-uninstall-confirm">
+      <ConfirmAction
+        title={uninstallTitle(detail.name)}
+        detail={UNINSTALL_DETAIL}
+        confirm={UNINSTALL}
+        open={asked !== null}
+        onOpenChange={(open) => setAsked(open ? detail.revision : null)}
+        onConfirm={() => asked !== null && uninstall(asked)}
+        testId="app-uninstall-confirm"
+      >
         <Button size="sm" variant="ghost" className="text-destructive pointer-coarse:min-h-11" data-testid="app-uninstall">
           <Trash2Icon aria-hidden />
           {UNINSTALL}
@@ -165,8 +176,8 @@ function Detail({ detail, runs, reload, setPaused }: { detail: AppDetail; runs: 
   const refreshApps = useApp((state) => state.refreshApps)
   const navigate = useNavigate()
   const [run, setRun] = useState<string | null>(null)
-  const uninstall = () =>
-    void api.uninstall(detail.name, detail.revision).then(
+  const uninstall = (revision: string) =>
+    void api.uninstall(detail.name, revision).then(
       () => {
         void refreshApps()
         void navigate({ to: "/hub/apps" })
@@ -176,9 +187,14 @@ function Detail({ detail, runs, reload, setPaused }: { detail: AppDetail; runs: 
         reload()
       }
     )
+  const dismiss = (run: string) =>
+    void api.dismissRun(detail.name, run).then(reload, (error: unknown) => {
+      toast.error(errorMessage(error))
+      reload()
+    })
   return (
     <>
-      <PageHeader title={detail.name} description={detail.description} />
+      <PageHeader title={detail.name} topic="apps-page" description={detail.description} />
       <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
         <HealthPill health={detail.health} reasons={detail.reasons} />
         <span>
@@ -195,7 +211,7 @@ function Detail({ detail, runs, reload, setPaused }: { detail: AppDetail; runs: 
           <TabsTrigger value="revisions">Revisions</TabsTrigger>
         </TabsList>
         <TabsContent value="overview" className="pt-2">
-          <Overview detail={detail} runs={runs} />
+          <Overview detail={detail} runs={runs} dismiss={dismiss} />
         </TabsContent>
         <TabsContent value="triggers" className="pt-2">
           <TriggersSection app={detail.name} triggers={detail.triggers} setPaused={setPaused} openRun={setRun} />

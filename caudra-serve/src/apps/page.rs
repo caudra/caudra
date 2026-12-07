@@ -62,7 +62,7 @@ pub(crate) const ALREADY_ACTIVE: &str = "This revision is the active one already
 pub(crate) const NO_CURSOR: &str = "The page cursor names no place in the trigger's history.\n";
 pub(crate) const RUN_FINISHED: &str = "The run finished already.\n";
 pub(crate) const RUN_NOT_STALLED: &str =
-    "The run may still be running: it has not passed its wall-time limit.\n";
+    "The run may still be running. It has not passed its wall-time limit.\n";
 
 /// The routes behind `/api`'s credential, which refuse a hub before they read the request.
 pub(super) fn routes() -> Router<Arc<AppState>> {

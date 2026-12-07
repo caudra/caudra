@@ -71,7 +71,7 @@ const ERROR_KINDS: Record<string, string> = {
 export const UNKNOWN_OUTCOME_ADVICE =
   "A write may have reached the service before the call gave up. Caudra never sends it again. Check the service before you run the tool again."
 export const STALLED_ADVICE =
-  "The server may have stopped while it ran. Its state writes did not apply, but its requests may already have reached a service. Check the service before you run it again."
+  "The server may have stopped while it ran. Its state writes did not apply, but its requests may already have reached a service. Check the service, then dismiss the run so it no longer counts toward the app's health."
 
 export function errorKindText(kind: string): string {
   return ERROR_KINDS[kind] ?? kind

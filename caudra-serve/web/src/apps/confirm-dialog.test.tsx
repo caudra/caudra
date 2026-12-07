@@ -3,6 +3,7 @@ import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
 import type { Confirmation, ConfirmRequest } from "@/apps/api"
+import { LARGE_NODES } from "@/chat/json-tree-rows"
 import { ALLOW_ONCE, ALWAYS_ALLOW, ConfirmDialog, DECLINE } from "./confirm-dialog"
 
 const APP = "tracker"
@@ -48,6 +49,13 @@ test("shows the tool, its connections and its input as a JSON tree", async () =>
   expect(connections).toContain("Work GitHub (github) as ada")
   expect(connections).toContain("Connection c1")
   expect(dialog.querySelector('[data-testid=app-confirm-input] [role="tree"] [data-path="/id"]')?.textContent).toContain("7")
+})
+
+test("opens a large input, so the user sees what the tool gets", async () => {
+  const notes = Array.from({ length: LARGE_NODES }, (_, index) => `note ${index}`)
+  await show({ ...REQUEST, input: { notes } })
+  const input = document.querySelector("[data-testid=app-confirm-input] [role=tree]")!
+  expect(input.querySelector('[data-path="/notes/0"]')?.textContent).toContain(notes[0])
 })
 
 test.each<[string, Confirmation | null]>([

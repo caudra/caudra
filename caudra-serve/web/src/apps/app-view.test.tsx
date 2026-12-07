@@ -6,14 +6,16 @@ import type { Window as TestWindow } from "happy-dom"
 import { APPS_PATH, type AppSummary } from "@/apps/api"
 import { createAppStore, StoreContext } from "@/store"
 import { AppView } from "./app-view"
+import { OPAQUE_ORIGIN, ready, type ParentMessage } from "./protocol"
 
 const APP = "todo"
 const REVISION = "r1"
+const STATE_CLOCK = 7
 const FRAME_URL = "about:blank"
 /** Scripts run, and a form's submit event fires; the frame's policy still refuses to send one anywhere. */
 const SANDBOX = "allow-scripts allow-forms"
 
-const summary: AppSummary = { name: APP, description: "", revision: REVISION, ui: true, tools: [], shadowed: false, health: "ok", reasons: [], last_run: null, running: null, next_fire: null, paused_triggers: 0 }
+const summary: AppSummary = { name: APP, description: "", revision: REVISION, ui: true, tools: [], shadowed: false, health: "ok", reasons: [], last_run: null, running: null, changes_at: null, next_fire: null, paused_triggers: 0 }
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
 const mounted: Root[] = []
@@ -30,7 +32,7 @@ afterEach(() => {
   document.body.replaceChildren()
 })
 
-test("the app's frame runs scripts and fires form submits, and nothing more", async () => {
+async function mount() {
   const store = createAppStore({
     fetch: async (requested) => {
       if (requested === APPS_PATH) return Response.json({ apps: [summary] })
@@ -56,8 +58,34 @@ test("the app's frame runs scripts and fires form submits, and nothing more", as
   await act(async () => {
     await new Promise((resolve) => setTimeout(resolve, 0))
   })
+  return store
+}
+
+test("the app's frame runs scripts and fires form submits, and nothing more", async () => {
+  await mount()
 
   const frame = document.querySelector("iframe")
   expect(frame?.getAttribute("src")).toBe(FRAME_URL)
   expect(frame?.getAttribute("sandbox")).toBe(SANDBOX)
+})
+
+test("the frame hears of a state change once, however often the app's runs move", async () => {
+  const store = await mount()
+  const sent: ParentMessage[] = []
+  const port = { postMessage: (message: ParentMessage) => sent.push(message), close: () => {}, onmessage: null }
+  const handshake = Object.assign(new Event("message"), {
+    data: ready(),
+    origin: OPAQUE_ORIGIN,
+    source: document.querySelector("iframe")!.contentWindow,
+    ports: [port],
+  })
+  await act(async () => void window.dispatchEvent(handshake))
+  const hear = (state_clock: number, activity_clock: number) =>
+    act(() => store.getState().hearAppChange({ app: APP, revision: REVISION, state_clock, activity_clock }))
+
+  await hear(STATE_CLOCK, 1)
+  await hear(STATE_CLOCK, 2)
+  await hear(STATE_CLOCK + 1, 3)
+
+  expect(sent.flatMap((message) => (message.kind === "changed" ? [message.clock] : []))).toEqual([STATE_CLOCK, STATE_CLOCK + 1])
 })

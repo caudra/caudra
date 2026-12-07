@@ -10,15 +10,18 @@ import { createAppStore, StoreContext } from "@/store"
 import { TooltipProvider } from "#web/components/ui/tooltip"
 import { appRouter } from "#web/router"
 import { AppDetailPage } from "./app-detail"
+import { DISMISS } from "./parts"
 import { AppsPage, APPS_OFF, NO_APPS } from "./apps-page"
 import { triggerSwitchLabel } from "./triggers"
-import { RunTrace, UNKNOWN_OUTCOME } from "./runs"
+import { EFFECTS_UNRECORDED, RunTrace, UNKNOWN_OUTCOME } from "./runs"
 
 const APPS_OFF_TEXT = "Apps are experimental and off on the running server."
 const NOT_FOUND = 404
 const CONFLICT = 409
 const CONTEXT = "+ http https://wider.example.com"
 const APPROVAL = "approval-1"
+const NEWER_REVISION = "9a8b7c6d5e4f3a2b1c0d"
+const NO_CONTENT = 204
 
 interface Sent {
   path: string
@@ -68,7 +71,7 @@ async function mount(page: ReactNode, address: string, answer: Answer) {
     </RouterContextProvider>,
   ))
   await settled()
-  return sent
+  return { sent, store }
 }
 
 const listing = (apps: unknown[]): Answer => (path) => (path === APPS_PATH ? Response.json({ apps }) : undefined)
@@ -117,7 +120,7 @@ test("lists each app with its health, its last run and its paused triggers", asy
 })
 
 test("a trigger's switch pauses it", async () => {
-  const sent = await mount(<AppDetailPage name={APP} />, `/hub/apps/${APP}`, detailServer((path) => (path.endsWith("/pause") ? Response.json({ paused: 1 }) : undefined)))
+  const { sent } = await mount(<AppDetailPage name={APP} />, `/hub/apps/${APP}`, detailServer((path) => (path.endsWith("/pause") ? Response.json({ paused: 1 }) : undefined)))
   await openTab("Triggers")
   const daily = document.querySelector<HTMLElement>(`[data-testid="trigger"][data-trigger="${DAILY}"]`)!
   expect(daily.textContent).toContain("Weekdays at 09:00, UTC")
@@ -128,7 +131,7 @@ test("a trigger's switch pauses it", async () => {
 })
 
 test("a rollback that reaches more shows what it grants and runs once approved", async () => {
-  const sent = await mount(
+  const { sent } = await mount(
     <AppDetailPage name={APP} />,
     `/hub/apps/${APP}`,
     detailServer((path) => {
@@ -158,4 +161,39 @@ test("a run whose outcome is unknown says so and warns it is never retried", asy
   const notice = testId("run-unknown-outcome")!
   expect(notice.textContent).toContain(UNKNOWN_OUTCOME)
   expect(notice.textContent).toContain(UNKNOWN_OUTCOME_ADVICE)
+})
+
+test("a run that never finished can be dismissed from the overview", async () => {
+  const stalled = detail({ health: "unknown", reasons: [{ kind: "run_stalled", run: RUN_ID, tool: "post", started_at: 1 }] })
+  const { sent } = await mount(<AppDetailPage name={APP} />, `/hub/apps/${APP}`, (path, method) => {
+    if (path === appPath(APP) && method === "GET") return Response.json(stalled)
+    if (path.endsWith("/dismiss")) return new Response(null, { status: NO_CONTENT })
+    return detailServer()(path, method)
+  })
+  expect(testId("app-dismiss")?.textContent).toBe(DISMISS)
+  await act(async () => testId("app-dismiss")!.click())
+  await act(async () => testId("app-dismiss-confirm")!.click())
+  await settled()
+  expect(sent).toEqual([{ path: `${appPath(APP)}/runs/${RUN_ID}/dismiss`, method: "POST", body: null }])
+})
+
+test("uninstall removes the revision the dialog opened on, even after the app moved", async () => {
+  let revision = ACTIVE_REVISION
+  const { sent, store } = await mount(<AppDetailPage name={APP} />, `/hub/apps/${APP}`, (path, method) => {
+    if (path === appPath(APP) && method === "GET") return Response.json(detail({ revision }))
+    if (method === "DELETE") return new Response(null, { status: NO_CONTENT })
+    return detailServer()(path, method)
+  })
+  await act(async () => testId("app-uninstall")!.click())
+  revision = NEWER_REVISION
+  await act(async () => store.getState().hearAppChange({ app: APP, revision, state_clock: 1, activity_clock: 1 }))
+  await settled()
+  await act(async () => testId("app-uninstall-confirm")!.click())
+  await settled()
+  expect(sent).toEqual([{ path: `${appPath(APP)}?revision=${ACTIVE_REVISION}`, method: "DELETE", body: null }])
+})
+
+test("a run that never finished says what it sent is not known", async () => {
+  await mount(<RunTrace run={run({ status: "started", finished_at: null, outcome: null, effects: null })} />, "/hub/apps", () => undefined)
+  expect(testId("run-no-effects")?.textContent).toBe(EFFECTS_UNRECORDED)
 })

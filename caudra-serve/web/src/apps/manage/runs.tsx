@@ -24,6 +24,7 @@ export const STILL_STARTED = "This run has not finished"
 export const STILL_STARTED_DETAIL =
   "It is still running, or the server stopped before it finished. If it stopped, its state writes did not apply, but its requests may already have reached a service. Check the service before you run it again."
 export const NO_EFFECTS = "It sent no requests and opened no sessions."
+export const EFFECTS_UNRECORDED = "Caudra records what a run sent only when the run finishes, so it does not know what this run sent."
 const STATUS_FILTERS: RunStatus[] = ["completed", "failed", "refused", "started"]
 const SHORT_DIGEST = 12
 
@@ -134,7 +135,13 @@ export function RunTrace({ run }: { run: AppRun }) {
         </DetailSection>
       )}
       <DetailSection title="Effects">
-        {effects.length === 0 ? <p className="text-xs text-muted-foreground">{NO_EFFECTS}</p> : <JsonTree value={effects} />}
+        {effects.length > 0 ? (
+          <JsonTree value={effects} />
+        ) : (
+          <p className="text-xs text-muted-foreground" data-testid="run-no-effects">
+            {run.effects === null ? EFFECTS_UNRECORDED : NO_EFFECTS}
+          </p>
+        )}
       </DetailSection>
       {outcome && outcome.logs.length > 0 && (
         <DetailSection title="Logs">

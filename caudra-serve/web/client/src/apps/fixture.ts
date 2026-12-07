@@ -21,6 +21,7 @@ export function summary(extra: Partial<AppSummary> = {}): AppSummary {
     reasons: [],
     last_run: null,
     running: null,
+    changes_at: null,
     next_fire: null,
     paused_triggers: 0,
     ...extra,
@@ -39,6 +40,7 @@ export function detail(extra: Partial<AppDetail> = {}): AppDetail {
     reasons: [],
     last_run: { run: RUN_ID, tool: "post", status: "completed", principal: "trigger", started_at: AT, finished_at: AT + 1200 },
     running: null,
+    changes_at: null,
     tools: [
       { name: "notes", description: "Reads the notes.", read_only: true, destructive: false },
       { name: "post", description: "Posts the summary.", read_only: false, destructive: false },

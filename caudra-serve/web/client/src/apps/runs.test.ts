@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test"
 
 import { run } from "@/apps/fixture"
-import { outcomeUnknown, runOutcome, withNewest } from "@/apps/runs"
+import { outcomeUnknown, runOutcome, withNewest, withOlder } from "@/apps/runs"
 
 const key = (item: string) => item
 
@@ -25,6 +25,16 @@ test("reads the error a failed run recorded", () => {
 test("a newer head goes in front and keeps the cursor the older pages reached", () => {
   const loaded = { items: ["r5", "r4", "r3", "r2"], next: "r2" }
   expect(withNewest(loaded, { items: ["r6", "r5", "r4"], next: "r4" }, key)).toEqual({ items: ["r6", "r5", "r4", "r3", "r2"], next: "r2" })
+})
+
+test("an older page goes at the tail, past what the list holds already", () => {
+  const loaded = { items: ["r5", "r4"], next: "r4" }
+  expect(withOlder(loaded, "r4", { items: ["r4", "r3", "r2"], next: "r2" }, key)).toEqual({ items: ["r5", "r4", "r3", "r2"], next: "r2" })
+})
+
+test("an older page read before the list started over is dropped", () => {
+  const restarted = { items: ["r9", "r8"], next: "r8" }
+  expect(withOlder(restarted, "r4", { items: ["r3", "r2"], next: "r2" }, key)).toBeNull()
 })
 
 test("a head that shares nothing with what was loaded starts the list over", () => {

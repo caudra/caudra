@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react"
 
 import { NoApp, RevisionChanged, RollbackConfirmNeeded, type AppDetail, type AppRun, type Occurrence, type Paged, type RollbackConfirmRequest } from "@/apps/api"
-import { withNewest } from "@/apps/runs"
+import { withNewest, withOlder } from "@/apps/runs"
 import type { AppChange } from "@/events/stream"
 import { errorMessage } from "@/lib/error-message"
 import { useApp } from "@/store"
@@ -13,23 +13,41 @@ function activityKey(change: AppChange | undefined): string {
   return change === undefined ? "" : `${change.revision} ${change.activity_clock ?? ""}`
 }
 
-/** The apps the server runs, listed as the page opens and again as any app's revision or activity moves, while
- * `shown`. */
+/** Calls `refresh` once at `at`, unix milliseconds, while `at` is set. */
+function useRefreshAt(at: number | null, refresh: () => void) {
+  const latest = useRef(refresh)
+  latest.current = refresh
+  useEffect(() => {
+    if (at === null) return
+    const timer = setTimeout(() => latest.current(), Math.max(0, at - Date.now()))
+    return () => clearTimeout(timer)
+  }, [at])
+}
+
+/** The apps the server runs, listed as the page opens, again as any app's revision or activity moves, and again
+ * when an app's health changes with time, while `shown`. */
 export function useAppsListing(shown = true) {
   const listing = useApp((state) => state.appsListing)
   const error = useApp((state) => state.appsError)
   const refresh = useApp((state) => state.refreshApps)
   const moved = useApp((state) => Object.entries(state.appChanges).map(([app, change]) => `${app} ${activityKey(change)}`).sort().join("\n"))
+  const changesAt = listing?.kind === "listed" ? soonest(listing.apps.map((app) => app.changes_at)) : null
   useEffect(() => {
     if (shown) void refresh()
   }, [refresh, moved, shown])
+  useRefreshAt(shown ? changesAt : null, () => void refresh())
   return { listing, error }
+}
+
+function soonest(times: (number | null)[]): number | null {
+  const set = times.filter((at) => at !== null)
+  return set.length === 0 ? null : Math.min(...set)
 }
 
 export type AppDetailView = { state: "loading" } | { state: "ready"; detail: AppDetail } | { state: "missing" } | { state: "off" } | { state: "failed"; message: string }
 
-/** App `name` as the server reads it, read again as its revision, activity or state moves. The page shows what
- * it read last while the next read runs. */
+/** App `name` as the server reads it, read again as its revision, activity or state moves, and as its health
+ * changes with time. The page shows what it read last while the next read runs. */
 export function useAppDetail(name: string) {
   const api = useApp((state) => state.appsApi)
   const off = useApp((state) => state.appsListing?.kind === "off")
@@ -56,6 +74,7 @@ export function useAppDetail(name: string) {
   }, [api, name, moved, generation])
 
   const reload = () => setGeneration((current) => current + 1)
+  useRefreshAt(view.state === "ready" ? view.detail.changes_at : null, reload)
   return {
     view: off ? ({ state: "off" } as const) : view,
     reload,
@@ -105,10 +124,10 @@ function useFeed<T, C>(load: (before: C | undefined, signal?: AbortSignal) => Pr
       loader.current(next).then(
         (older) =>
           setFeed((shown) => {
-            const held = new Set(shown.page?.items.map(key))
-            return { page: { items: [...(shown.page?.items ?? []), ...older.items.filter((item) => !held.has(key(item)))], next: older.next }, busy: false, error: null }
+            const page = shown.page && withOlder(shown.page, next, older, key)
+            return page ? { page, busy: false, error: null } : shown
           }),
-        (error: unknown) => setFeed((shown) => ({ ...shown, busy: false, error: errorMessage(error) }))
+        (error: unknown) => setFeed((shown) => (shown.page?.next === next ? { ...shown, busy: false, error: errorMessage(error) } : shown))
       )
     },
   }
@@ -128,7 +147,7 @@ export function useAppRuns(app: string) {
 export function useOccurrences(app: string, trigger: string) {
   const api = useApp((state) => state.appsApi)
   const moved = useApp((state) => activityKey(state.appChanges[app]))
-  return useFeed<Occurrence, number>((before, signal) => api.occurrences(app, trigger, before, signal), occurrenceKey, moved)
+  return useFeed<Occurrence, string>((before, signal) => api.occurrences(app, trigger, before, signal), occurrenceKey, moved)
 }
 
 export type RunView = { state: "loading" } | { state: "ready"; run: AppRun } | { state: "failed"; message: string }

@@ -23,7 +23,8 @@ pub const LIMITED_WINDOW: Duration = BUDGET_WINDOW;
 /// unknown: the server running it stopped, or its record was never written.
 pub const STALL_GRACE: Duration = Duration::from_secs(60);
 /// Why a run the user dismissed failed, and the occurrence it ran for with it.
-pub const DISMISSED: &str = "Dismissed: whether this run finished is unknown.";
+pub const DISMISSED: &str =
+    "Dismissed on the Apps page. Caudra does not know whether the run finished.";
 const DISMISSED_AT: &str = "dismissed_at";
 const OUTCOME_ERROR: &str = "error";
 const ERROR_KIND: &str = "kind";

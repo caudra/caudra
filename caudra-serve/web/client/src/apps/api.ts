@@ -44,8 +44,11 @@ const assessment = {
   reasons: z.array(reasonSchema),
   /** The newest run that finished. */
   last_run: runSummarySchema.nullable(),
-  /** The newest run still started. */
+  /** The newest run still started, while within its wall-time limit. */
   running: runSummarySchema.nullable(),
+  /** When the health changes with nothing else happening: a run passes its wall-time limit, or a
+   * trigger's limited window ends. */
+  changes_at: z.number().nullable(),
 }
 const appSchema = z.object({
   name: z.string().regex(APP_NAME),
@@ -115,9 +118,10 @@ const conflictSchema = z.discriminatedUnion("reason", [
 ])
 const bindingSchema = connectionSchema.extend({
   granted_at: z.number(),
-  /** `missing`: the connection is no longer saved. `outdated`: granted for a revision whose roles differ.
+  /** `missing`: the connection is no longer saved. `other_user`: it signs in as another user than the
+   * one the role was granted for. `outdated`: granted for a revision whose roles differ.
    * `unknown`: the server could not read the saved connections. */
-  status: z.enum(["connected", "missing", "outdated", "unknown"]),
+  status: z.enum(["connected", "missing", "other_user", "outdated", "unknown"]),
 })
 const revisionSchema = z.object({ revision: z.string(), published_at: z.number(), state_version: z.number(), active: z.boolean() })
 const detailSchema = z.object({
@@ -154,7 +158,7 @@ const runSchema = z.object({
   finished_at: z.number().nullable(),
 })
 const runsSchema = z.object({ runs: z.array(runSchema), next: z.string().nullable() })
-const occurrencesSchema = z.object({ occurrences: z.array(occurrenceSchema), next: z.number().nullable() })
+const occurrencesSchema = z.object({ occurrences: z.array(occurrenceSchema), next: z.string().nullable() })
 const rollbackRefusalSchema = z.discriminatedUnion("reason", [
   z.object({ reason: z.literal(REVISION_CHANGED), revision: z.string() }),
   z.object({
@@ -253,7 +257,10 @@ export interface AppsApi {
   detail: (app: string, signal?: AbortSignal) => Promise<AppDetail>
   runs: (app: string, before?: string, signal?: AbortSignal) => Promise<Paged<AppRun, string>>
   run: (app: string, run: string, signal?: AbortSignal) => Promise<AppRun>
-  occurrences: (app: string, trigger: string, before?: number, signal?: AbortSignal) => Promise<Paged<Occurrence, number>>
+  occurrences: (app: string, trigger: string, before?: string, signal?: AbortSignal) => Promise<Paged<Occurrence, string>>
+  /** Settles a run left started past its wall-time limit as failed, its outcome unknown, so it no
+   * longer holds the app's health. */
+  dismissRun: (app: string, run: string) => Promise<void>
   /** Pauses or resumes `trigger`, or every trigger of the active revision without one. */
   setPaused: (app: string, paused: boolean, trigger?: string) => Promise<void>
   /** Makes `revision` active again while `expected` still is. Throws `RevisionChanged`, `RollbackConfirmNeeded`,
@@ -353,6 +360,9 @@ export function appsApi(fetch: Fetch, storage: TokenStorage): AppsApi {
     occurrences: async (app, trigger, before, signal) => {
       const page = occurrencesSchema.parse(await send(`${triggersPath(app)}/${encodeURIComponent(trigger)}/occurrences${query({ before })}`, { signal }))
       return { items: page.occurrences, next: page.next }
+    },
+    dismissRun: async (app, run) => {
+      await signed(`${appPath(app)}/runs/${encodeURIComponent(run)}/dismiss`, { method: POST })
     },
     setPaused: async (app, paused, trigger) => {
       const at = trigger === undefined ? triggersPath(app) : `${triggersPath(app)}/${encodeURIComponent(trigger)}`

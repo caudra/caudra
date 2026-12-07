@@ -45,6 +45,7 @@
   "mcp-sign-in": "mcp#sign-in-from-the-web",
   "mcp-project-trust": "mcp#project-server-trust",
   "apps": "apps#how-an-app-is-made",
+  "apps-page": "apps#the-apps-page",
   "app-triggers": "apps#triggers",
   "app-runs": "apps#run-log"
 }

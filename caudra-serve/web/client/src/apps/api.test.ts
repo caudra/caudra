@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test"
 
 import { appPath, appsApi, NoApp, RevisionChanged, RollbackConfirmNeeded } from "@/apps/api"
-import { ACTIVE_REVISION, APP, DAILY, detail, OLDER_REVISION, run } from "@/apps/fixture"
+import { ACTIVE_REVISION, APP, DAILY, detail, OLDER_REVISION, run, RUN_ID } from "@/apps/fixture"
 import { Refused } from "@/lib/api"
 import type { TokenStorage } from "@/store"
 
@@ -13,6 +13,7 @@ const NO_CONTENT = 204
 const DENIED = "A rule of yours denies apps.rollback for standup."
 const NO_APP = "No installed app has this name.\n"
 const CONTEXT = "+ http https://wider.example.com"
+const OCCURRENCE_CURSOR = "1700000000000.7"
 
 interface Sent {
   path: string
@@ -44,8 +45,14 @@ test("an app the server lacks is NoApp", async () => {
 test("pages runs and occurrences from the cursor it is given", async () => {
   const { client, sent } = api((path) => (path.includes("/runs") ? Response.json({ runs: [run()], next: "aprun_x" }) : Response.json({ occurrences: [], next: null })))
   expect(await client.runs(APP, "aprun_y")).toEqual({ items: [run()], next: "aprun_x" })
-  expect(await client.occurrences(APP, DAILY, 7)).toEqual({ items: [], next: null })
-  expect(sent.map((request) => request.path)).toEqual([`${appPath(APP)}/runs?before=aprun_y`, `${appPath(APP)}/triggers/${DAILY}/occurrences?before=7`])
+  expect(await client.occurrences(APP, DAILY, OCCURRENCE_CURSOR)).toEqual({ items: [], next: null })
+  expect(sent.map((request) => request.path)).toEqual([`${appPath(APP)}/runs?before=aprun_y`, `${appPath(APP)}/triggers/${DAILY}/occurrences?before=${OCCURRENCE_CURSOR}`])
+})
+
+test("dismissing a run posts to the run's dismiss route", async () => {
+  const { client, sent } = api(() => new Response(null, { status: NO_CONTENT }))
+  await client.dismissRun(APP, RUN_ID)
+  expect(sent).toEqual([{ path: `${appPath(APP)}/runs/${RUN_ID}/dismiss`, method: "POST", body: null }])
 })
 
 test.each([

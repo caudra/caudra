@@ -50,3 +50,11 @@ export function withNewest<T, C>(loaded: Paged<T, C>, fresh: Paged<T, C>, key: (
   if (kept.length === loaded.items.length) return fresh
   return { items: [...fresh.items, ...kept], next: loaded.next }
 }
+
+/** `loaded` with `older`, the page read from the cursor `from`, at its tail, or null when `loaded` no longer ends at
+ * `from`: the list started over while the page was read, and adding it would leave a gap. */
+export function withOlder<T, C>(loaded: Paged<T, C>, from: C, older: Paged<T, C>, key: (item: T) => string): Paged<T, C> | null {
+  if (loaded.next !== from) return null
+  const held = new Set(loaded.items.map(key))
+  return { items: [...loaded.items, ...older.items.filter((item) => !held.has(key(item)))], next: older.next }
+}

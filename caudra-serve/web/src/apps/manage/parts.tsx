@@ -3,10 +3,16 @@ import { Link } from "@tanstack/react-router"
 import type { AppHealth, HealthReason, OccurrenceStatus, RunStatus } from "@/apps/api"
 import { HEALTH, needsIntegrations, OCCURRENCE_STATUS, reasonText, relativeTime, RUN_STATUS } from "@/apps/text"
 import { formatTime } from "@/devices/text"
+import { ConfirmAction } from "#web/components/surfaces/confirm-action"
 import { StatusPill } from "#web/components/surfaces/status-pill"
+import { Button } from "#web/components/ui/button"
 import { Tooltip, TooltipContent, TooltipTrigger } from "#web/components/ui/tooltip"
 
 export const OPEN_INTEGRATIONS = "Open Integrations"
+export const DISMISS = "Dismiss run"
+export const DISMISS_TITLE = "Dismiss this run?"
+export const DISMISS_DETAIL =
+  "Caudra records the run as failed with an unknown outcome, and the run no longer counts toward the app's health. Check the service first, because the run's requests may have reached it."
 
 /** A time as how long ago or from now it is, with the date and time on hover. */
 export function When({ at }: { at: number }) {
@@ -46,8 +52,9 @@ export function HealthPill({ health, reasons }: { health: AppHealth; reasons: He
   )
 }
 
-/** Each reason behind an app's health in plain words, with what to do about it. */
-export function ReasonList({ reasons }: { reasons: HealthReason[] }) {
+/** Each reason behind an app's health in plain words, with what to do about it. A run that never finished offers to
+ * `dismiss` it. */
+export function ReasonList({ reasons, dismiss }: { reasons: HealthReason[]; dismiss: (run: string) => void }) {
   return (
     <ul className="flex flex-col gap-2" data-testid="app-reasons">
       {reasons.map((reason, index) => {
@@ -60,6 +67,13 @@ export function ReasonList({ reasons }: { reasons: HealthReason[] }) {
               <Link to="/hub/integrations" className="self-start text-xs underline underline-offset-2 hover:no-underline pointer-coarse:py-2">
                 {OPEN_INTEGRATIONS}
               </Link>
+            )}
+            {reason.kind === "run_stalled" && (
+              <ConfirmAction title={DISMISS_TITLE} detail={DISMISS_DETAIL} confirm={DISMISS} destructive={false} onConfirm={() => dismiss(reason.run)} testId="app-dismiss-confirm">
+                <Button size="sm" variant="outline" className="mt-1 self-start pointer-coarse:min-h-11" data-testid="app-dismiss">
+                  {DISMISS}
+                </Button>
+              </ConfirmAction>
             )}
           </li>
         )

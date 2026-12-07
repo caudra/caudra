@@ -103,7 +103,7 @@ export function AppsPage() {
   const { listing, error } = useAppsListing()
   return (
     <>
-      <PageHeader title={APPS_TITLE} topic="apps" description={APPS_DETAIL} />
+      <PageHeader title={APPS_TITLE} topic="apps-page" description={APPS_DETAIL} />
       {error && <Notice tone="danger" role="alert">{error}</Notice>}
       {listing === null && !error && <p role="status" className="text-sm text-muted-foreground">{LOADING_APPS}</p>}
       {listing?.kind === "off" && <EmptyState icon={PowerOffIcon} data-testid="apps-off">{APPS_OFF}</EmptyState>}
