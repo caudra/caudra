@@ -1473,6 +1473,7 @@ mod tests {
     use crate::permissions::DECISION_SOURCE_RULE;
 
     const HOOK_REGISTRATION: &str = "hook:x@first";
+    const ANY_SCOPE: &str = "*";
     const OTHER_CODE_SCOPE: &str = "history:other";
     const LOCAL_SOURCE_FILE: &str = "permissions.toml";
     const LOCAL_SOURCE_DIR: &str = "loaded";
@@ -2191,6 +2192,8 @@ mod tests {
         ArmStanding::Denies, ArmStanding::Asks
         ; "beside_code_rules"
     )]
+    #[test_case("[automation]\ndefault = \"deny\"\ndeny = false\n", ArmStanding::Denies, ArmStanding::Asks ; "deny_by_default_beside_no_denies")]
+    #[test_case("[automation]\ndeny = [\"arm:x\"]\n\n[code]\nallow = true\n", ArmStanding::Denies, ArmStanding::Asks ; "a_deny_beside_a_code_allow_for_every_call")]
     fn upgraded_automation_rules_speak_only_for_hooks(
         rules: &str,
         arm: ArmStanding,
@@ -2207,6 +2210,32 @@ mod tests {
 
         assert_eq!(manager.standing(HOOK_REGISTRATION, &Value::Null), arm);
         assert_eq!(manager.standing(OTHER_CODE_SCOPE, &Value::Null), other_call);
+    }
+
+    /// An upgraded `[automation]` allow joins a `[code]` allow of every call instead of being
+    /// dropped as covered, since that allow never arms a hook.
+    #[test_case("allow = true", "hook:*" ; "allow_everything")]
+    #[test_case("allow = [\"arm:x\"]", "hook:x" ; "allow_one")]
+    fn an_upgraded_hook_allow_survives_a_code_allow_for_every_call(rule: &str, hook_scope: &str) {
+        let dir = TempDir::new().unwrap();
+        fs::write(
+            dir.path().join(LOCAL_SOURCE_FILE),
+            format!("version = 3\n\n[automation]\n{rule}\n\n[code]\nallow = true\n"),
+        )
+        .unwrap();
+        let config = caudra_config::load_global_permissions_from(dir.path()).unwrap();
+        let manager = mgr_with(config, PathBuf::from(SHELL_WORKDIR));
+
+        let reviewed: Vec<Option<String>> = manager
+            .review_candidates()
+            .into_iter()
+            .filter(|candidate| candidate.tool == Some(arm_tool()))
+            .map(|candidate| candidate.scope)
+            .collect();
+        assert_eq!(
+            reviewed,
+            [Some(ANY_SCOPE.to_owned()), Some(hook_scope.to_owned())]
+        );
     }
 
     #[test]

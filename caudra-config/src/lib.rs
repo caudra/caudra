@@ -65,7 +65,8 @@ const BASH_RENAMED: &str = "the `bash` tool is now `shell`";
 const HOOKS_RENAMED: &str = "automations are now hooks, which the `code` tool arms: arming \
      `<name>` is its scope `hook:<name>`, and listing or disarming one asks nothing";
 const AUTOMATION_TOOL: &str = "automation";
-const RULE_LISTS: [&str; 3] = ["allow", "ask", "deny"];
+const ALLOW: &str = "allow";
+const RULE_LISTS: [&str; 3] = [ALLOW, "ask", DENY];
 const AUTOMATION_ARM_SCOPE: &str = "arm:";
 const HOOK_ARM_SCOPE: &str = "hook:";
 const ANY_SCOPE: &str = "*";
@@ -2468,6 +2469,15 @@ fn upgrade_permissions_from_3(upgrade: &mut Upgrade<'_>) -> Result<(), Migration
     if !upgrade.document().contains_key(CODE_TOOL_NAME) {
         return upgrade.rename_key(&[], AUTOMATION_TOOL, CODE_TOOL_NAME);
     }
+    let allows_hooks = upgrade
+        .document()
+        .get(AUTOMATION_TOOL)
+        .and_then(|automation| automation.get(ALLOW))
+        .and_then(TomlItem::as_array)
+        .is_some_and(|scopes| !scopes.is_empty());
+    if allows_hooks {
+        upgrade.map_value(&[CODE_TOOL_NAME], ALLOW, every_scope_as_list);
+    }
     for list in RULE_LISTS {
         upgrade.merge_array(&[AUTOMATION_TOOL], list, &[CODE_TOOL_NAME]);
     }
@@ -2475,8 +2485,17 @@ fn upgrade_permissions_from_3(upgrade: &mut Upgrade<'_>) -> Result<(), Migration
     Ok(())
 }
 
+/// `allow = true` as the list it stands for, `["*"]`, so hook scopes can join it: an allow of
+/// every `code` call never arms a hook, so `true` does not cover them.
+fn every_scope_as_list(scopes: &TomlValue) -> Option<TomlValue> {
+    match scopes {
+        TomlValue::Boolean(all) if *all.value() => Some(TomlArray::from_iter([ANY_SCOPE]).into()),
+        _ => None,
+    }
+}
+
 /// The hook scopes of an automation rule list: `true` and `*` cover every hook, `arm:<name>`
-/// becomes `hook:<name>`, and the rest is dropped. `false` stays, as it adds nothing.
+/// becomes `hook:<name>`, the rest is dropped, and `false` lists nothing.
 fn hook_scopes(scopes: &TomlValue) -> Option<TomlValue> {
     let hook_scope = |scope: &str| match scope {
         ANY_SCOPE => Some(ANY_HOOK_SCOPE.to_owned()),
@@ -2486,6 +2505,7 @@ fn hook_scopes(scopes: &TomlValue) -> Option<TomlValue> {
     };
     let kept: TomlArray = match scopes {
         TomlValue::Boolean(all) if *all.value() => TomlArray::from_iter([ANY_HOOK_SCOPE]),
+        TomlValue::Boolean(_) => TomlArray::new(),
         TomlValue::Array(scopes) => scopes
             .iter()
             .filter_map(TomlValue::as_str)
@@ -8049,6 +8069,7 @@ allow = [\"list_issues\"]
     #[test_case("ask = true", "ask" ; "ask_everything")]
     #[test_case("deny = true", "deny" ; "deny_everything")]
     #[test_case("default = \"deny\"", "deny" ; "deny_by_default")]
+    #[test_case("default = \"deny\"\ndeny = false", "deny" ; "deny_by_default_beside_no_denies")]
     fn automation_rules_for_everything_cover_every_hook(rule: &str, list: &str) {
         let legacy = format!("version = 3\n\n[automation]\n{rule}\n");
 
