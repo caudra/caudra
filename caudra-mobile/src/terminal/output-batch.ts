@@ -11,7 +11,7 @@ function isCount(value: unknown): value is number {
 
 function isMark(value: unknown): value is ScreenMark {
   if (typeof value !== "object" || value === null || !("kind" in value)) return false
-  if (value.kind === "live") return true
+  if (value.kind === "live" || value.kind === "answering") return true
   return value.kind === "echoed" && "seq" in value && isCount(value.seq)
 }
 
