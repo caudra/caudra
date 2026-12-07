@@ -281,6 +281,7 @@ sha2 = { version = "0.11", default-features = false }
 adblock = { version = "0.13.6", default-features = false, features = ["embedded-domain-resolver", "full-regex-handling"] }
 wasmtime = { version = "=50.0.4", default-features = false, features = ["std", "runtime", "cranelift", "anyhow", "reexport-wasmparser", "parallel-compilation"] }
 ring = "0.17.14"
+aws-lc-rs = { version = "1.18.2", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
 snow = { version = "0.10.0", default-features = false, features = ["ring-accelerated", "use-curve25519", "use-chacha20poly1305", "use-sha2"] }
 yamux = "0.14.1"
 hmac = { version = "0.13", default-features = false }

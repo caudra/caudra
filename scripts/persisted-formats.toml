@@ -99,7 +99,12 @@ path = "caudra-link/src/handshake.rs"
 const = "HANDSHAKE_VERSION"
 # The version a link's preamble and handshake confirmations carry, 8 from
 # when it split from WIRE_VERSION. It stays put as WIRE_VERSION rises, so a hub
-# authenticates a node of another wire version before refusing it.
+# authenticates a node of another wire version before refusing it. v9 runs an
+# ephemeral ML-KEM-768 exchange in both handshakes (`IKpsk2`, `XXpsk2+psk3`):
+# the initiator's first message carries the encapsulation key, the
+# responder's next record starts with the ciphertext, and the derived secret
+# fills PSK slot 2. A peer of another version is dropped at the preamble,
+# untold.
 kind = "protocol"
 
 [[tracked]]

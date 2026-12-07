@@ -20,7 +20,8 @@ const IDENTITY_LIMIT: usize = 4096;
 const IDENTITY_FILE: &str = "link/node-key.json";
 const REPLACEMENT_FILE: &str = "link/node-key.replacing";
 const BINDING_DOMAIN: &[u8] = b"caudra-link-v1/noise-static";
-pub(crate) const PAIR_PATTERN: &str = "Noise_XXpsk3_25519_ChaChaPoly_SHA256";
+pub(crate) const PAIR_PATTERN: &str = "Noise_XXpsk2+psk3_25519_ChaChaPoly_SHA256";
+pub(crate) const IDENTITY_PAYLOAD_LEN: usize = 32 + 64;
 
 #[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Encoded<const N: usize>(pub [u8; N]);
@@ -109,7 +110,7 @@ impl PublicIdentity {
     }
 
     pub(crate) fn from_payload(payload: &[u8], noise_key: Option<&[u8]>) -> Result<Self> {
-        if payload.len() != 32 + 64 {
+        if payload.len() != IDENTITY_PAYLOAD_LEN {
             return Err(LinkError::Authentication);
         }
         let identity = Self {
@@ -141,6 +142,10 @@ pub struct NodeIdentity {
     /// A shared lease on the key's file while this process uses the key it
     /// loaded, which [`Self::replace`] waits for no process to hold.
     _in_use: Option<File>,
+    /// The X25519 ephemeral key every handshake of this identity uses, so a
+    /// test can play an attacker who learned it.
+    #[cfg(test)]
+    pub(crate) fixed_ephemeral: Option<[u8; 32]>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -297,6 +302,8 @@ impl NodeIdentity {
             stored,
             public,
             _in_use: None,
+            #[cfg(test)]
+            fixed_ephemeral: None,
         })
     }
 

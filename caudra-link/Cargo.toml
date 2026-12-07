@@ -13,6 +13,7 @@ workspace = true
 
 [dependencies]
 async-io = { workspace = true }
+aws-lc-rs = { workspace = true }
 base64 = { workspace = true }
 bytes = { workspace = true }
 caudra-proxy = { workspace = true }
@@ -31,6 +32,7 @@ tokio-util = { workspace = true, features = ["codec", "compat"] }
 tokio-tungstenite = { workspace = true, features = ["connect", "rustls-tls-native-roots"] }
 url = { workspace = true }
 yamux = { workspace = true }
+zeroize = { workspace = true }
 workspace-hack.workspace = true
 
 [dev-dependencies]

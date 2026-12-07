@@ -1656,6 +1656,7 @@ name = "caudra-link"
 version = "0.2.0-preview.17"
 dependencies = [
  "async-io",
+ "aws-lc-rs",
  "base64 0.23.1",
  "bytes",
  "caudra-proxy",
@@ -1679,6 +1680,7 @@ dependencies = [
  "url",
  "workspace-hack",
  "yamux",
+ "zeroize",
 ]
 
 [[package]]

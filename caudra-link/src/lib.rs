@@ -3,6 +3,7 @@ mod clock;
 pub mod control;
 mod error;
 mod handshake;
+mod hybrid;
 pub mod identity;
 pub mod invitation;
 mod link;
