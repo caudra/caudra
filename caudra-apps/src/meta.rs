@@ -78,7 +78,7 @@ const FIELD_SECRET: &str = "secret";
 const FIELD_SESSIONS: &str = "sessions";
 const FIELD_CWD: &str = "cwd";
 const FIELD_MESSAGE: &str = "message";
-const MESSAGING_PREFIX: char = '@';
+pub(crate) const MESSAGING_PREFIX: char = '@';
 /// The longest messaging name, without its `@`.
 const MAX_MESSAGING_NAME_BYTES: usize = 32;
 
@@ -305,6 +305,8 @@ pub struct Uses {
     pub connections: Vec<Role>,
     /// Trigger handlers may open sessions through `ctx.sessions`, working under these roots.
     pub sessions: Option<Sessions>,
+    /// Trigger handlers may push notifications to the user's devices through `ctx.notify`.
+    pub notify: bool,
 }
 
 /// What `ctx.sessions` may reach.
@@ -332,6 +334,13 @@ pub struct Role {
 impl Uses {
     pub fn role(&self, name: &str) -> Option<&Role> {
         self.connections.iter().find(|role| role.name == name)
+    }
+
+    /// The messaging names `ctx.sessions.message` may write to.
+    pub fn message_targets(&self) -> &[String] {
+        self.sessions
+            .as_ref()
+            .map_or(&[], |sessions| &sessions.message)
     }
 }
 
@@ -461,6 +470,8 @@ struct RawUses {
     #[serde(default)]
     apps: Vec<Value>,
     sessions: Option<Value>,
+    #[serde(default)]
+    notify: bool,
 }
 
 /// An exported function: its name and the byte range of its `export` keyword.
@@ -721,6 +732,7 @@ fn parse_uses(path: &str, value: Value) -> Result<Uses, MetaError> {
             .sessions
             .map(|sessions| parse_sessions(&field(path, FIELD_SESSIONS), sessions))
             .transpose()?,
+        notify: raw.notify,
     })
 }
 

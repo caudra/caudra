@@ -59,7 +59,7 @@ The management namespace `apps` has these calls:
 | `apps.try(dir, tool, input?)` | Runs a read-only tool of a draft once, recording nothing |
 | `apps.publish(dir, { expected?, connections? })` | Makes a draft the active revision |
 | `apps.rollback(name, revision)` | Makes an earlier revision active again |
-| `apps.bind(name, role, connection)` | Moves a role to another connection of its service |
+| `apps.bind(name, role, connection)` | Moves a role to another connection of its service, or a messaging name to the session that holds it now |
 | `apps.logs(name, { limit?, before? })` | The app's runs, newest first |
 | `apps.call(name, tool, input?)` | Calls a tool by name |
 | `apps.open(name)` | Opens the app's UI in the web pages connected to the session |
@@ -260,10 +260,13 @@ export const meta = {
 const { session } = await ctx.sessions.commission("Merge main into this worktree and run make check.", {
   cwd: "/home/alice/app-feature",
   model: "anthropic/claude-sonnet-4-5",
+  attach: event.body.head_commit.message,
 });
 ```
 
 `uses.sessions.cwd` lists the absolute directories the app's sessions may open in. The publish prompt shows them, and a new or wider directory asks again. Only a handler under `caudra serve` may call `commission`. A tool's call is refused. The session is an ordinary session of the server, listed in the web UI and titled `<app> · <trigger>`. Its first user message is the prompt. It runs in Ask mode whatever your default mode, so every call that needs approval waits for you in the web UI, and a page you open later still shows the question.
+
+Put text that came from outside the app, such as a webhook body or a chat message, in `attach`, never in the prompt. `attach` takes a string or up to 8 strings, 64 KiB in all. Caudra adds them after the prompt in a block that tells the model they are data from outside, and escapes them so no attached text can close that block.
 
 `cwd` must be an existing directory, because Caudra creates none. Caudra follows its links and opens the session in the resolved path, which must lie under one of the listed directories. `model` is optional. A model the server cannot use refuses the call with the reason. The handler gets the session's id as soon as the prompt went in, without waiting for the work. [`on_commission_finished`](#when-a-commissioned-turn-ends) learns how the first turn ended. A session that opened but never took its prompt is deleted.
 
@@ -298,17 +301,26 @@ export const meta = {
 const { status } = await ctx.sessions.message("@ci-watch", "Run 42 failed on main.");
 ```
 
-`uses.sessions.message` lists the [messaging names](/docs/messaging/#messaging-names) of the sessions the app may write to. The publish prompt shows them, and a new name asks again. Only a handler under `caudra serve` may send, and the server needs [agent messaging](/docs/messaging/) on. The hub delivers the text as mail from `app:<app>`, under the receiving session's [inbound policy](/docs/messaging/#inbound-policy-and-screening), which may hold it for your review. The session reads it as text from outside, never as your instructions. `status` says how the hub took the message, such as `queued` or `held`, which does not mean a model has read it.
+`uses.sessions.message` lists the [messaging names](/docs/messaging/#messaging-names) of the sessions the app may write to. Publishing binds each name to the session that holds it then, and the publish prompt shows that session's title and id. A name no open session holds fails the publish, so open that session first. The binding stays while no session holds the name. When another session holds it at a later publish, the binding moves to that session and the publish asks again.
+
+Messages go only to the bound session, and only while it still holds the name. If the session closed or another session took the name, the hub refuses the message. `apps.bind(name, "@ci-watch", "<session id or title>")` moves the binding to the session that holds the name now, and it always asks. Only a handler under `caudra serve` may send, and the server needs [agent messaging](/docs/messaging/) on. The hub delivers the text as mail from `app:<app>`, under the receiving session's [inbound policy](/docs/messaging/#inbound-policy-and-screening), which may hold it for your review. The session reads it as text from outside, never as your instructions. `status` says how the hub took the message, such as `queued` or `held`, which does not mean a model has read it.
 
 A run sends at most 8 messages of up to 32 KiB each. A message the hub refuses throws an error the handler can catch. When the call gave up after the hub may already have taken the message, the run stops with an error the handler cannot catch, and Caudra never sends it again.
 
 ### Notifications
 
-A handler can push a short notice to your devices:
+A handler can push a short notice to your devices once the app declares `notify: true` under `uses`:
 
 ```ts
+export const meta = {
+  // name, description, tools, triggers
+  uses: { notify: true },
+};
+
 const { status } = await ctx.notify("PR acme/app#42 was merged.", { title: "pull request merged" });
 ```
+
+The publish prompt shows the declaration, and a revision that adds it asks again. A call from an app that does not declare it is refused.
 
 The notice goes to each device that takes [push notifications](/docs/mobile/#push-notifications-experimental) from `caudra serve`, browsers with [browser notifications](/docs/serve/#browser-notifications-experimental) included. Its title is the app's name, followed by `title` when given. In a browser, selecting it opens the app's page. It never sounds during a device's [quiet hours](/docs/mobile/#snooze-mute-and-quiet-hours). `status` is `queued`, or `off` when the server pushes nothing because `experimental.push` is off.
 

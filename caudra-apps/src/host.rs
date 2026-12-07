@@ -74,7 +74,10 @@ pub trait AppHost: Send + Sync {
 /// message only.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommissionRequest {
+    /// The user's instructions to the session.
     pub prompt: String,
+    /// Text from outside the app, which the session gets after the prompt marked as data.
+    pub attach: Vec<String>,
     /// Absolute, and under one of `roots` as written.
     pub cwd: String,
     pub model: Option<String>,
@@ -91,6 +94,9 @@ pub struct CommissionRequest {
 pub struct MessageRequest {
     /// A messaging name with its `@`, which `meta.uses.sessions.message` names.
     pub target: String,
+    /// The id of the session a publish or `apps.bind` bound `target` to, the only session the
+    /// host may deliver to.
+    pub session: String,
     pub text: String,
     /// What the call's wall time has left.
     pub timeout: Duration,

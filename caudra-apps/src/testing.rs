@@ -17,13 +17,16 @@
 //!
 //! A test names a `trigger` in place of a `tool` to run the trigger's handler with a synthetic
 //! event: a schedule's fires at the test clock, and a webhook's carries the test's
-//! `event.headers` and `event.body`. A handler's `ctx.sessions.commission` answers
-//! `test-session-<n>`, counting from 1, and opens nothing. Its `ctx.sessions.message` answers
-//! `queued`, or what the test's `messages` script, and sends nothing. Its `ctx.notify` answers
-//! `queued` and pushes nothing; `expect.notifications` lists each as `{ text, title? }`. A test
-//! names the trigger
-//! `commission_finished` to run `on_commission_finished` with the test's `event.trigger`,
-//! `event.session`, `event.outcome` and `event.reply` text.
+//! `event.headers` and `event.body`. A test names the trigger `commission_finished` to run
+//! `on_commission_finished` with the test's `event.trigger`, `event.session`, `event.outcome`
+//! and `event.reply` text.
+//!
+//! A handler's `ctx.sessions.commission` answers `test-session-<n>`, counting from 1, and opens
+//! nothing; `expect.commissions` lists each as `{ prompt, cwd, model?, attach? }`. Its
+//! `ctx.sessions.message` answers `queued`, or what the test's `messages` script, and sends
+//! nothing; `expect.messages` lists each as `{ session, text }`. Its `ctx.notify` answers
+//! `queued` and pushes nothing; `expect.notifications` lists each as `{ text, title? }`. Each
+//! messaging name is bound to a session of that name.
 //!
 //! `expect.error` matches a substring of the call's error; `expect.state` checks the listed
 //! keys, `null` meaning absent. A secret resolves to `test-secret-<NAME>`. Each role is bound to
@@ -32,7 +35,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value, json};
@@ -49,6 +52,7 @@ use crate::host::{
     Operation, OutboundRequest, Secret,
 };
 use crate::meta::{AppMeta, COMMISSION_FINISHED, ToolSpec, TriggerKind, commission_tool};
+use crate::notify;
 use crate::state::Memory;
 use crate::triggers::{CommissionOutcome, Reply, commission_event, schedule_event};
 use crate::webhook::webhook_event;
@@ -62,7 +66,7 @@ pub const SCRIPTED_MESSAGE_FAILURE: &str = "the test fails this message";
 /// How a message the test does not script is taken.
 pub const TEST_MESSAGE_STATUS: &str = "queued";
 /// How the test host takes every notification.
-pub const TEST_NOTIFY_STATUS: &str = "queued";
+pub const TEST_NOTIFY_STATUS: &str = notify::QUEUED;
 const NOTIFICATION_TEXT: &str = "text";
 const NOTIFICATION_TITLE: &str = "title";
 const EVENT_HEADERS: &str = "headers";
@@ -71,6 +75,12 @@ const EVENT_TRIGGER: &str = "trigger";
 const EVENT_SESSION: &str = "session";
 const EVENT_OUTCOME: &str = "outcome";
 const EVENT_REPLY: &str = "reply";
+const COMMISSION_PROMPT: &str = "prompt";
+const COMMISSION_CWD: &str = "cwd";
+const COMMISSION_MODEL: &str = "model";
+const COMMISSION_ATTACH: &str = "attach";
+const MESSAGE_SESSION: &str = "session";
+const MESSAGE_TEXT: &str = "text";
 const DEFAULT_STATUS: u16 = 200;
 const MAX_SCHEMA_ERRORS: usize = 8;
 
@@ -86,6 +96,8 @@ pub const INVALID_INPUT: &str = "the input does not match the tool's input schem
 pub const UNKNOWN_TOOL: &str = "meta.tools has no tool";
 pub const UNKNOWN_TRIGGER: &str = "meta.triggers has no trigger";
 pub const NO_TARGET: &str = "a test names exactly one of tool and trigger";
+pub const UNKNOWN_OUTCOME: &str =
+    "event.outcome must be \"completed\", \"failed\" or \"cancelled\", not";
 pub const UNREADABLE_TEST: &str = "the test does not parse:";
 
 /// One fixture test.
@@ -196,6 +208,10 @@ pub struct Expectation {
     pub state: Option<Map<String, Value>>,
     /// Every notification the call pushed, in order, as `{ text, title? }`.
     pub notifications: Option<Vec<Value>>,
+    /// Every commission the call asked for, in order, as `{ prompt, cwd, model?, attach? }`.
+    pub commissions: Option<Vec<Value>>,
+    /// Every message the call sent, in order, as `{ session, text }`.
+    pub messages: Option<Vec<Value>>,
 }
 
 /// How one test went. It passed when `failures` is empty.
@@ -222,6 +238,8 @@ struct ScriptedHost {
     commissions: Mutex<VecDeque<ScriptedCommission>>,
     messages: Mutex<VecDeque<ScriptedMessage>>,
     notifications: Mutex<Vec<Value>>,
+    commissioned: Mutex<Vec<Value>>,
+    sent: Mutex<Vec<Value>>,
     opened: AtomicU32,
 }
 
@@ -235,7 +253,7 @@ impl TestCase {
                 .map(|tool| (tool.clone(), None))
                 .ok_or_else(|| format!("{UNKNOWN_TOOL} {tool}")),
             (None, Some(name)) if name == COMMISSION_FINISHED && meta.commission_finished => {
-                Ok((commission_tool(), Some(self.commission_event())))
+                Ok((commission_tool(), Some(self.commission_event()?)))
             }
             (None, Some(name)) => {
                 let trigger = meta
@@ -264,20 +282,32 @@ impl TestCase {
     }
 
     /// The `on_commission_finished` event of the test's `event.trigger`, `event.session`,
-    /// `event.outcome` and `event.reply`.
-    fn commission_event(&self) -> Value {
+    /// `event.outcome`, `completed` when absent, and `event.reply`.
+    fn commission_event(&self) -> Result<Value, String> {
         let field = |name| self.event[name].as_str().unwrap_or_default();
         let session = match field(EVENT_SESSION) {
             "" => format!("{TEST_SESSION_PREFIX}1"),
             session => session.to_owned(),
         };
-        let outcome = [CommissionOutcome::Failed, CommissionOutcome::Cancelled]
+        let outcome = match self.event.get(EVENT_OUTCOME) {
+            None => CommissionOutcome::Completed,
+            Some(given) => [
+                CommissionOutcome::Completed,
+                CommissionOutcome::Failed,
+                CommissionOutcome::Cancelled,
+            ]
             .into_iter()
-            .find(|outcome| outcome.as_str() == field(EVENT_OUTCOME))
-            .unwrap_or(CommissionOutcome::Completed);
+            .find(|outcome| given.as_str() == Some(outcome.as_str()))
+            .ok_or_else(|| format!("{UNKNOWN_OUTCOME} {given}"))?,
+        };
         let mut reply = Reply::default();
         reply.push(field(EVENT_REPLY));
-        commission_event(field(EVENT_TRIGGER), &session, outcome, Some(&reply))
+        Ok(commission_event(
+            field(EVENT_TRIGGER),
+            &session,
+            outcome,
+            Some(&reply),
+        ))
     }
 }
 
@@ -337,9 +367,11 @@ fn run_case(program: &Program, case: TestCase, limits: &AppLimits) -> Vec<String
         commissions: Mutex::new(case.commissions.into()),
         messages: Mutex::new(case.messages.into()),
         notifications: Mutex::default(),
+        commissioned: Mutex::default(),
+        sent: Mutex::default(),
         opened: AtomicU32::default(),
     };
-    let bindings = stand_ins(&program.meta().uses.connections);
+    let bindings = stand_ins(&program.meta().uses);
     let mut state = Memory::new(case.state);
     let schema_errors = match handler {
         true => Vec::new(),
@@ -425,17 +457,16 @@ fn run_case(program: &Program, case: TestCase, limits: &AppLimits) -> Vec<String
             ));
         }
     }
-    if let Some(wanted) = expect.notifications {
-        let found = host
-            .notifications
-            .into_inner()
-            .unwrap_or_else(PoisonError::into_inner);
-        if wanted != found {
-            failures.push(mismatch(
-                "notifications",
-                &Value::Array(wanted),
-                &Value::Array(found),
-            ));
+    for (what, wanted, found) in [
+        ("notifications", expect.notifications, host.notifications),
+        ("commissions", expect.commissions, host.commissioned),
+        ("messages", expect.messages, host.sent),
+    ] {
+        let found = found.into_inner().unwrap_or_else(PoisonError::into_inner);
+        if let Some(wanted) = wanted
+            && wanted != found
+        {
+            failures.push(mismatch(what, &Value::Array(wanted), &Value::Array(found)));
         }
     }
     if let Some(wanted) = &expect.state {
@@ -512,6 +543,10 @@ fn scripted_answer(response: ScriptedResponse) -> HttpAnswer {
     }
 }
 
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 fn mismatch(what: &str, expected: &Value, found: &Value) -> String {
     format!("{what} differs\n  expected: {expected}\n  found:    {found}")
 }
@@ -581,7 +616,18 @@ impl AppHost for ScriptedHost {
         }
     }
 
-    fn commission(&self, _request: CommissionRequest) -> Result<String, CommissionFailure> {
+    fn commission(&self, request: CommissionRequest) -> Result<String, CommissionFailure> {
+        let mut commissioned = json!({
+            COMMISSION_PROMPT: request.prompt,
+            COMMISSION_CWD: request.cwd,
+        });
+        if let Some(model) = request.model {
+            commissioned[COMMISSION_MODEL] = model.into();
+        }
+        if !request.attach.is_empty() {
+            commissioned[COMMISSION_ATTACH] = request.attach.into();
+        }
+        lock(&self.commissioned).push(commissioned);
         let scripted = self
             .commissions
             .lock()
@@ -594,7 +640,11 @@ impl AppHost for ScriptedHost {
         Ok(format!("{TEST_SESSION_PREFIX}{opened}"))
     }
 
-    fn message(&self, _request: MessageRequest) -> Result<String, HostFailure> {
+    fn message(&self, request: MessageRequest) -> Result<String, HostFailure> {
+        lock(&self.sent).push(json!({
+            MESSAGE_SESSION: request.session,
+            MESSAGE_TEXT: request.text,
+        }));
         let scripted = self
             .messages
             .lock()

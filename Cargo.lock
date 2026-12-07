@@ -1253,6 +1253,7 @@ dependencies = [
  "hmac",
  "jiff 0.2.38",
  "jsonschema",
+ "regex",
  "rustix",
  "serde",
  "serde_json",

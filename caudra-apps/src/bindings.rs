@@ -1,15 +1,21 @@
 //! Which of the user's connections each role of a revision is bound to, and what the binding
 //! grants. A publish keeps a role's connection while its service is unchanged, binds a new role
 //! to the one connection of its service, and asks the caller to choose when there are several.
+//!
+//! Each messaging name `meta.uses.sessions.message` lists is bound the same way, as a role named
+//! for it, to the id of the session that held the name when the user approved it. A handler's
+//! message goes to that session only, so a session that takes the name later gets nothing.
 
 use std::collections::BTreeMap;
 
 use caudra_storage::apps::AppBinding;
 
-use crate::meta::Role;
+use crate::meta::{Role, Uses};
 
 /// The Integrations page of the user docs, where a connection is made.
 pub const INTEGRATIONS_DOCS: &str = "https://caudra.ai/docs/integrations/";
+/// The service of a binding that names the session a messaging name is bound to.
+pub const SESSION_SERVICE: &str = "session";
 
 /// One of the user's connections, as the integrations hub lists it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -21,6 +27,15 @@ pub struct Available {
     pub label: String,
     /// The user it signs in as, empty when the service named none.
     pub identity: String,
+}
+
+/// A session that holds a messaging name now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Holder {
+    /// The messaging name with its `@`.
+    pub name: String,
+    pub session: String,
+    pub title: String,
 }
 
 /// The bindings a revision gets, and what they grant that the earlier ones did not: another
@@ -56,6 +71,10 @@ pub enum BindingError {
         service: String,
         given: String,
     },
+    #[error(
+        "no open session holds {0}: open the session with that messaging name, then publish or bind again"
+    )]
+    NoSession(String),
 }
 
 /// Binds every role of `roles` for the revision `revision`. A role `chosen` names gets the
@@ -120,16 +139,98 @@ pub fn plan(
     plan.lines.extend(
         current
             .iter()
-            .filter(|binding| !plan.bindings.iter().any(|kept| kept.role == binding.role))
+            .filter(|binding| {
+                binding.service != SESSION_SERVICE
+                    && !plan.bindings.iter().any(|kept| kept.role == binding.role)
+            })
             .map(|binding| format!("- connection {}", binding.role)),
     );
     Ok(plan)
 }
 
-/// Every role bound to a connection named after it, its declared writes granted: for fixture
-/// tests, whose host scripts each role, and trials, whose host refuses every connection call.
-pub(crate) fn stand_ins(roles: &[Role]) -> Vec<AppBinding> {
-    roles
+/// Binds every messaging name of `targets` for the revision `revision` to the session that holds
+/// it now, or keeps its binding while no session holds it. A name no session holds and nothing
+/// bound is refused: the user approves a session, never a name.
+pub fn plan_sessions(
+    targets: &[String],
+    current: &[AppBinding],
+    holders: &[Holder],
+    revision: &str,
+) -> Result<Plan, BindingError> {
+    let mut plan = Plan {
+        bindings: Vec::with_capacity(targets.len()),
+        lines: Vec::new(),
+        widens: false,
+    };
+    for target in targets {
+        let before = current
+            .iter()
+            .find(|binding| binding.service == SESSION_SERVICE && binding.role == *target);
+        let binding = match (holders.iter().find(|holder| holder.name == *target), before) {
+            (Some(holder), _) => session_binding(holder, revision),
+            (None, Some(before)) => AppBinding {
+                revision: revision.to_owned(),
+                ..before.clone()
+            },
+            (None, None) => return Err(BindingError::NoSession(target.clone())),
+        };
+        let gains = before.is_none_or(|before| before.connection != binding.connection);
+        plan.widens |= gains;
+        plan.lines.push(format!(
+            "{} {}",
+            if gains { "+" } else { "=" },
+            describe_session(&binding)
+        ));
+        plan.bindings.push(binding);
+    }
+    plan.lines.extend(
+        current
+            .iter()
+            .filter(|binding| {
+                binding.service == SESSION_SERVICE && !targets.contains(&binding.role)
+            })
+            .map(|binding| format!("- session {}", binding.role)),
+    );
+    Ok(plan)
+}
+
+/// The binding of `holder`'s messaging name to its session.
+pub fn session_binding(holder: &Holder, revision: &str) -> AppBinding {
+    AppBinding {
+        role: holder.name.clone(),
+        service: SESSION_SERVICE.to_owned(),
+        connection: holder.session.clone(),
+        label: holder.title.clone(),
+        identity: String::new(),
+        methods: Vec::new(),
+        revision: revision.to_owned(),
+        granted_at: 0,
+    }
+}
+
+/// A session binding for a prompt: the name, and the session's title and id.
+pub fn describe_session(binding: &AppBinding) -> String {
+    format!(
+        "session {} -> {:?} ({})",
+        binding.role, binding.label, binding.connection
+    )
+}
+
+/// Every role bound to a connection named after it, its declared writes granted, and every
+/// messaging name to a session named after it: for fixture tests, whose host scripts each role
+/// and delivers no message, and trials, whose host refuses every connection call.
+pub(crate) fn stand_ins(uses: &Uses) -> Vec<AppBinding> {
+    let sessions = uses.message_targets().iter().map(|target| {
+        session_binding(
+            &Holder {
+                name: target.clone(),
+                session: target.clone(),
+                title: target.clone(),
+            },
+            "",
+        )
+    });
+    uses.connections
         .iter()
         .map(|role| AppBinding {
             role: role.name.clone(),
@@ -145,6 +246,7 @@ pub(crate) fn stand_ins(roles: &[Role]) -> Vec<AppBinding> {
             revision: String::new(),
             granted_at: 0,
         })
+        .chain(sessions)
         .collect()
 }
 

@@ -97,7 +97,12 @@
 
   const sessions = freeze({
     commission: (prompt, options) =>
-      outbound("commission", { prompt, cwd: options?.cwd ?? null, model: options?.model ?? null }),
+      outbound("commission", {
+        prompt,
+        cwd: options?.cwd ?? null,
+        model: options?.model ?? null,
+        attach: options?.attach ?? null,
+      }),
     message: (session, text) => outbound("message", { session, text }),
   });
 

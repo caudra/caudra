@@ -6,9 +6,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use caudra_apps::bindings::{Holder, session_binding};
 use caudra_apps::host::{NO_MESSAGES, NO_NOTIFICATIONS};
 use caudra_apps::notify::MAX_NOTIFICATIONS;
-use caudra_apps::sessions::COMMISSION_WHILE_FINISHING;
+use caudra_apps::sessions::{
+    COMMISSION_WHILE_FINISHING, MAX_MESSAGES, MESSAGE_UNKNOWN, TOO_MANY_MESSAGES, UNBOUND_TARGET,
+};
 use caudra_apps::testing::TEST_NOW_MS;
 use caudra_apps::triggers::{
     BEHIND, LIMITED, NO_FINISHED_HANDLER, REDEFINED, SKIPPED, TRIGGER_GONE, definition,
@@ -24,7 +27,9 @@ use caudra_apps::{
     Secret, StoreError, ToolSpec, TriggerPolicy, Unreceived,
 };
 use caudra_storage::StateDir;
-use caudra_storage::apps::{NewOccurrence, OccurrenceKind, OccurrenceStatus, Principal, RunStatus};
+use caudra_storage::apps::{
+    AppBinding, NewOccurrence, OccurrenceKind, OccurrenceStatus, Principal, RunStatus,
+};
 use caudra_storage::private_file::PrivateFileError;
 use caudra_storage::sessions::SessionDatabase;
 use serde_json::{Value, json};
@@ -53,6 +58,8 @@ const CWD: &str = "/srv/work";
 const ROOT: &str = "/srv";
 const SESSION_PREFIX: &str = "session-";
 const TARGET: &str = "@ci-watch";
+const BOUND_SESSION: &str = "01j2jxsb4pex5vsjsg42ctg1c0";
+const BOUND_TITLE: &str = "Watch CI";
 const MESSAGE_TEXT: &str = "main is green again";
 const QUEUED: &str = "queued";
 const BODY: &[u8] = br#"{"ref":"refs/heads/main"}"#;
@@ -85,7 +92,7 @@ const SOURCE: &str = r#"export const meta = {
     pushed: { webhook: { secret: "HOOK_SECRET", scheme: "github" } },
     signed: { webhook: { secret: "HOOK_SECRET" } },
   },
-  uses: { sessions: { cwd: ["/srv"], message: ["@ci-watch"] } },
+  uses: { sessions: { cwd: ["/srv"], message: ["@ci-watch"] }, notify: true },
 };
 
 export async function count(_input: {}, ctx: AppContext) {
@@ -119,7 +126,10 @@ export async function on_signed(event: WebhookEvent, ctx: AppContext) {
 
 export async function on_pushed(event: WebhookEvent, ctx: AppContext) {
   if (event.body.to) {
-    const told = await ctx.sessions.message(event.body.to, event.body.text);
+    let told = { status: "unsent" };
+    for (let sent = 0; sent < (event.body.times ?? 1); sent++) {
+      told = await ctx.sessions.message(event.body.to, event.body.text);
+    }
     await ctx.state.put("told", told.status);
     return told;
   }
@@ -133,7 +143,9 @@ export async function on_pushed(event: WebhookEvent, ctx: AppContext) {
   await ctx.state.put("pushed", event.body);
   const sessions: { session: string }[] = [];
   for (let opened = 0; opened < (event.body.sessions ?? 0); opened++) {
-    sessions.push(await ctx.sessions.commission(`Check ${event.body.ref}`, { cwd: "/srv/work" }));
+    sessions.push(
+      await ctx.sessions.commission("Check the pushed ref.", { cwd: "/srv/work", attach: event.body.ref }),
+    );
   }
   return sessions;
 }
@@ -157,6 +169,8 @@ struct Host {
     messages: Mutex<Vec<MessageRequest>>,
     notifications: Mutex<Vec<NotifyRequest>>,
     without_secret: bool,
+    /// Every message's outcome is unknown, as a hub that never answered leaves it.
+    unanswered: bool,
     now: AtomicU64,
 }
 
@@ -173,6 +187,7 @@ impl Host {
             messages: Mutex::default(),
             notifications: Mutex::default(),
             without_secret: false,
+            unanswered: false,
             now: AtomicU64::new(now),
         }
     }
@@ -202,7 +217,10 @@ impl AppHost for Host {
 
     fn message(&self, request: MessageRequest) -> Result<String, HostFailure> {
         lock(&self.messages).push(request);
-        Ok(QUEUED.to_owned())
+        match self.unanswered {
+            true => Err(HostFailure::new(FailureKind::UnknownOutcome, MESSAGE_TEXT)),
+            false => Ok(QUEUED.to_owned()),
+        }
     }
 
     fn notify(&self, request: NotifyRequest) -> Result<String, HostFailure> {
@@ -244,7 +262,8 @@ impl Fixture {
         let state_dir = StateDir::from_path(root.path().to_path_buf());
         let database = Arc::new(Mutex::new(SessionDatabase::open(&state_dir).unwrap()));
         let apps = Apps::new(&state_dir, Arc::clone(&database), AppLimits::default()).unwrap();
-        apps.publish(&bundle(SOURCE), None, &[]).unwrap();
+        apps.publish(&bundle(SOURCE), None, &[bound_session()])
+            .unwrap();
         let published_at = apps.active(APP).unwrap().unwrap().revision.published_at;
         Self {
             root,
@@ -339,6 +358,18 @@ impl Fixture {
             .unwrap()
             .result
     }
+}
+
+/// `@ci-watch` bound to the session that held it when the app was published.
+fn bound_session() -> AppBinding {
+    session_binding(
+        &Holder {
+            name: TARGET.to_owned(),
+            session: BOUND_SESSION.to_owned(),
+            title: BOUND_TITLE.to_owned(),
+        },
+        "",
+    )
 }
 
 fn bundle(source: &str) -> Bundle {
@@ -858,7 +889,8 @@ fn a_handler_opens_sessions_up_to_the_run_limit() {
     assert_eq!(commissions[0].cwd, CWD);
     assert_eq!(commissions[0].roots, [ROOT]);
     assert!(commissions[0].timeout > Duration::ZERO);
-    assert_eq!(commissions[0].prompt, "Check main");
+    assert_eq!(commissions[0].prompt, "Check the pushed ref.");
+    assert_eq!(commissions[0].attach, ["main"]);
 }
 
 #[test_case("/srv/work", true ; "under_a_root")]
@@ -870,8 +902,8 @@ fn a_handler_opens_sessions_only_under_its_roots(cwd: &str, opened: bool) {
     let host = Host::default();
     let body = json!({ "ref": "main", "sessions": 1, "cwd": cwd }).to_string();
     let source = SOURCE.replace(
-        r#"{ cwd: "/srv/work" }));"#,
-        r#"{ cwd: event.body.cwd }));"#,
+        r#"{ cwd: "/srv/work", attach: event.body.ref }"#,
+        r#"{ cwd: event.body.cwd, attach: event.body.ref }"#,
     );
     fixture
         .apps
@@ -1008,6 +1040,7 @@ fn a_handler_messages_a_session_its_header_names(to: &str) {
     let messages = lock(&host.messages);
     assert_eq!(messages.len(), 1);
     assert_eq!(messages[0].target, TARGET);
+    assert_eq!(messages[0].session, BOUND_SESSION);
     assert_eq!(messages[0].text, MESSAGE_TEXT);
     assert!(messages[0].timeout > Duration::ZERO);
     let run = fixture.apps.runs(APP, None, PAGE).unwrap().remove(0);
@@ -1032,6 +1065,72 @@ fn a_handler_may_not_message_a_session_its_header_does_not_name(to: &str) {
         "{fired:?}"
     );
     assert!(lock(&host.messages).is_empty());
+}
+
+#[test]
+fn a_message_to_a_name_no_publish_bound_is_refused() {
+    let fixture = Fixture::new();
+    fixture
+        .apps
+        .publish(&bundle(SOURCE), Some(&fixture.active()), &[])
+        .unwrap();
+    let host = Host::default();
+
+    let fired = deliver_message(&fixture, TARGET, &host);
+
+    assert!(
+        matches!(&fired[..], [Err(InvokeError::Failed { error, .. })] if error.kind == ErrorKind::Capability && error.message.contains(UNBOUND_TARGET)),
+        "{fired:?}"
+    );
+    assert!(lock(&host.messages).is_empty());
+}
+
+#[test]
+fn a_message_past_the_runs_limit_stops_it() {
+    let fixture = Fixture::new();
+    let host = Host::default();
+
+    let fired = fire_pushed(
+        &fixture,
+        json!({ "to": TARGET, "text": MESSAGE_TEXT, "times": MAX_MESSAGES + 1 }),
+        &host,
+    );
+
+    assert!(
+        matches!(&fired[..], [Err(InvokeError::Failed { error, .. })] if error.kind == ErrorKind::Limit && error.message.contains(TOO_MANY_MESSAGES)),
+        "{fired:?}"
+    );
+    assert_eq!(
+        lock(&host.messages).len(),
+        usize::try_from(MAX_MESSAGES).unwrap()
+    );
+}
+
+#[test]
+fn a_message_whose_outcome_is_unknown_stops_the_run() {
+    let fixture = Fixture::new();
+    let host = Host {
+        unanswered: true,
+        ..Host::default()
+    };
+
+    let fired = fire_pushed(
+        &fixture,
+        json!({ "to": TARGET, "text": MESSAGE_TEXT, "times": 2 }),
+        &host,
+    );
+
+    assert!(
+        matches!(&fired[..], [Err(InvokeError::Failed { error, .. })] if error.kind == ErrorKind::UnknownOutcome && error.message == MESSAGE_UNKNOWN),
+        "{fired:?}"
+    );
+    assert_eq!(lock(&host.messages).len(), 1);
+    let run = fixture.apps.runs(APP, None, PAGE).unwrap().remove(0);
+    let effects: Value = serde_json::from_str(run.effects.as_deref().unwrap()).unwrap();
+    assert_eq!(
+        effects,
+        json!([{ "kind": "message", "target": TARGET, "error": "unknown_outcome", "outcome": "unknown" }])
+    );
 }
 
 #[test]

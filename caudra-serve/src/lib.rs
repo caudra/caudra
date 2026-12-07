@@ -559,6 +559,8 @@ pub struct Server {
     thread: Option<JoinHandle<Result<(), ServeError>>>,
     #[cfg(test)]
     links: Option<Arc<LinkHub>>,
+    #[cfg(test)]
+    triggers: Option<Arc<Triggers>>,
 }
 
 /// Whom a server answers besides loopback and the addresses it listens on:
@@ -902,6 +904,8 @@ impl Server {
             runtime.spawn(Arc::clone(&triggers).run(stop.clone()));
             triggers
         });
+        #[cfg(test)]
+        let triggers_held = triggers.clone();
         let router = routes::router(AppState {
             host: Arc::clone(&acp),
             mail,
@@ -974,7 +978,15 @@ impl Server {
             thread: Some(thread),
             #[cfg(test)]
             links: links_held,
+            #[cfg(test)]
+            triggers: triggers_held,
         })
+    }
+
+    /// The apps' scheduler, unless apps are off.
+    #[cfg(test)]
+    pub(crate) fn triggers(&self) -> Option<&Arc<Triggers>> {
+        self.triggers.as_ref()
     }
 
     /// The hub that links nodes, unless linking did not start.

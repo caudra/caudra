@@ -41,6 +41,7 @@ export const meta = {
   uses: {
     connections: { github: "github" },
     sessions: { message: ["@pr-watch"] },
+    notify: true,
   },
 };
 

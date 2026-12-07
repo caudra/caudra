@@ -4031,7 +4031,7 @@ mod tests {
         let router = hub.router.clone();
         let admitted = smol::spawn(async move {
             router
-                .admit_external(&sender, &handle_address(ALIAS), TEXT, None)
+                .admit_external(&sender, &handle_address(ALIAS), None, TEXT, None)
                 .await
         });
         let (id, received) = recipient.delivered();
@@ -5494,7 +5494,7 @@ mod tests {
         let receipt =
             smol::block_on(
                 hub.router
-                    .admit_external(&sender, &handle_address(ALIAS), TEXT, None),
+                    .admit_external(&sender, &handle_address(ALIAS), None, TEXT, None),
             )
             .unwrap()
             .answer;

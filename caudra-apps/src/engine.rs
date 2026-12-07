@@ -851,15 +851,22 @@ impl Shared {
             }
             SYNC_MESSAGE => {
                 let request =
-                    sessions::check_message(take(0), &self.uses, self.handler, self.messages)
-                        .map_err(refused)?;
+                    sessions::check_message(
+                        take(0),
+                        &self.uses,
+                        &self.bindings,
+                        self.handler,
+                        self.messages,
+                    )
+                    .map_err(refused)?;
                 self.messages += 1;
                 self.pending.push_back(Outbound::Message(request));
                 Ok(Value::Null)
             }
             SYNC_NOTIFY => {
                 let request =
-                    notify::check(take(0), self.handler, self.notifications).map_err(refused)?;
+                    notify::check(take(0), self.uses.notify, self.handler, self.notifications)
+                        .map_err(refused)?;
                 self.notifications += 1;
                 self.pending.push_back(Outbound::Notify(request));
                 Ok(Value::Null)

@@ -35,6 +35,7 @@ export const meta = {
     http: ["https://slack.com"],
     secrets: ["BENNY_SLACK_BOT_TOKEN"],
     sessions: { cwd: ["/path/to/repository"] },
+    notify: true,
   },
 };
 

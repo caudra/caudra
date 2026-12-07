@@ -2937,6 +2937,23 @@ impl PeerSession {
         self.directory().await.map(|directory| directory.peers)
     }
 
+    /// Each messaging name one live session holds, this one's among them, as `(name, session,
+    /// title)`. A name several sessions show addresses no one of them and is left out.
+    pub async fn name_holders(&self) -> Result<Vec<(String, SessionId, String)>, String> {
+        let mut peers = self.list().await?;
+        let own = self.handle();
+        peers.retain(|peer| peer.handle.is_none() || peer.handle != own);
+        forget_shared_handles(&mut peers);
+        let mut holders: Vec<_> = peers
+            .into_iter()
+            .filter_map(|peer| Some((peer.handle?, peer.session_id, peer.name)))
+            .collect();
+        if let Some(own) = own {
+            holders.push((own, self.session_id(), self.descriptor().name));
+        }
+        Ok(holders)
+    }
+
     /// Where this session's mail goes, as the setup check reads it.
     pub async fn hub_reach(&self) -> HubReach {
         self.0.host.hub_reach().await

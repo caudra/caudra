@@ -23,7 +23,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use workcell_js_runtime::{canonical_json, sha256_hex};
 
-use crate::bindings::stand_ins;
+use crate::bindings::{SESSION_SERVICE, stand_ins};
 use crate::bundle::{Bundle, BundleError};
 use crate::engine::{
     AppLimits, Call, Effect, EngineError, ErrorKind, Execution, Program, ToolError, execute,
@@ -580,7 +580,8 @@ impl Apps {
     /// The bindings a call on `revision` may use. A binding made for another revision, as a
     /// publish interrupted between writing the bindings and switching the revision leaves, counts
     /// only for a role `meta` declares with the binding's service and exactly the writes it
-    /// grants; any other role counts as unbound, so its calls are refused.
+    /// grants, or a messaging name `meta` still lists; any other role counts as unbound, so its
+    /// calls are refused.
     pub(crate) fn bindings_for(
         &self,
         revision: &Revision,
@@ -590,6 +591,8 @@ impl Apps {
         let mut bindings = self.database().app_bindings(app)?;
         bindings.retain(|binding| {
             binding.revision == revision.digest
+                || (binding.service == SESSION_SERVICE
+                    && meta.uses.message_targets().contains(&binding.role))
                 || meta.uses.role(&binding.role).is_some_and(|declared| {
                     declared.service == binding.service
                         && declared
@@ -634,7 +637,7 @@ impl Apps {
             committed,
             host: &WithoutSecrets(host),
             limits: &self.limits,
-            bindings: &stand_ins(&program.meta().uses.connections),
+            bindings: &stand_ins(&program.meta().uses),
             handler: false,
         });
         Ok(Trial {

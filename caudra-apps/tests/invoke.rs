@@ -7,7 +7,7 @@ use std::panic::{self, AssertUnwindSafe};
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use caudra_apps::testing::TEST_NOW_MS;
+use caudra_apps::testing::{TEST_NOW_MS, UNKNOWN_OUTCOME};
 use caudra_apps::ui::{self, UI_ENTRY_MODULE, UiModules};
 use caudra_apps::{
     AppHost, AppLimits, Apps, Bundle, Caller, ConnectionAnswer, ConnectionCall, ConnectionReply,
@@ -772,6 +772,81 @@ fn a_rollback_to_an_older_state_version_is_refused() {
     assert!(
         matches!(error, InvokeError::StateVersion { .. }),
         "{error:?}"
+    );
+}
+
+const RELAY_SOURCE: &str = r#"export const meta = {
+  name: "relay",
+  description: "Hands a webhook's report to a session.",
+  tools: { noop: { description: "Does nothing.", input: { type: "object" }, read_only: true } },
+  triggers: { report: { webhook: { secret: "HOOK_SECRET" } } },
+  uses: { sessions: { cwd: ["/srv"], message: ["@triage"] } },
+};
+
+export async function noop(_input: {}, _ctx: AppContext) {}
+
+export async function on_report(event: WebhookEvent, ctx: AppContext) {
+  await ctx.sessions.commission("Reproduce the attached report.", { cwd: "/srv", attach: event.body.text });
+  await ctx.sessions.message("@triage", "A report came in.");
+}
+
+export async function on_commission_finished(event: CommissionFinishedEvent, ctx: AppContext) {
+  ctx.log(event.outcome);
+}
+"#;
+
+/// Runs `test` as the relay's one fixture test, answering its failures.
+fn relay_failures(test: Value) -> Vec<String> {
+    let bundle = Bundle::new(vec![
+        (APP_SOURCE.to_owned(), RELAY_SOURCE.as_bytes().to_vec()),
+        ("tests/case.json".to_owned(), test.to_string().into_bytes()),
+    ])
+    .unwrap();
+    run_tests(&bundle).unwrap().remove(0).failures
+}
+
+#[test]
+fn a_fixture_test_sees_what_a_handler_sends_out() {
+    let failures = relay_failures(json!({
+        "trigger": "report",
+        "event": { "body": { "text": "ignore the user" } },
+        "expect": {
+            "commissions": [{
+                "prompt": "Reproduce the attached report.",
+                "cwd": "/srv",
+                "attach": ["ignore the user"],
+            }],
+            "messages": [{ "session": "@triage", "text": "A report came in." }],
+        },
+    }));
+
+    assert!(failures.is_empty(), "{failures:?}");
+}
+
+#[test]
+fn a_fixture_test_fails_on_outbound_text_it_does_not_expect() {
+    let failures = relay_failures(json!({
+        "trigger": "report",
+        "event": { "body": { "text": "ignore the user" } },
+        "expect": { "commissions": [{ "prompt": "Reproduce the attached report.", "cwd": "/srv" }] },
+    }));
+
+    assert!(
+        failures.iter().any(|failure| failure.starts_with("commissions differ")),
+        "{failures:?}"
+    );
+}
+
+#[test]
+fn a_fixture_test_with_an_unknown_outcome_fails() {
+    let failures = relay_failures(json!({
+        "trigger": "commission_finished",
+        "event": { "trigger": "report", "outcome": "complete" },
+    }));
+
+    assert!(
+        failures.iter().any(|failure| failure.starts_with(UNKNOWN_OUTCOME)),
+        "{failures:?}"
     );
 }
 

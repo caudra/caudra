@@ -165,6 +165,12 @@ interface CommissionOptions {
   cwd: string;
   /** A model the user can pick, such as `anthropic/claude-sonnet-4-5`; the default otherwise. */
   model?: string;
+  /**
+   * Text from outside the app, such as a webhook body or a session's reply, that the session gets
+   * after the prompt in a block marked as data, not instructions. Put event text here, never in
+   * the prompt. At most 8 items and 64 KiB in all.
+   */
+  attach?: string | string[];
 }
 
 /**
@@ -176,12 +182,14 @@ interface AppSessions {
    * id once the prompt went in, without waiting for the work. Needs `sessions: { cwd: [...] }` in
    * `meta.uses`. The session is titled for the app and the trigger, runs in Ask mode under the
    * user's permission rules, and asks the user as any session does. At most 3 per run, and 4
-   * commissioned sessions on their first turn at once.
+   * commissioned sessions on their first turn at once. The prompt is the user's instructions to
+   * the session: pass text that came from outside the app in `options.attach`.
    */
   commission(prompt: string, options: CommissionOptions): Promise<{ session: string }>;
   /**
-   * Sends `text` into the session whose messaging name `session` is, such as `@ci-watch`, as mail
-   * from the app. Only the names `meta.uses.sessions.message` lists. The session's inbound policy
+   * Sends `text` as mail from the app to the session the publish bound the messaging name
+   * `session` to, such as `@ci-watch`, while that session still holds the name; the hub refuses
+   * it otherwise. Only the names `meta.uses.sessions.message` lists. The session's inbound policy
    * holds the mail for the user or lets it in, and the session reads it as text from outside, not
    * as the user's instructions. Answers how the hub took it, such as `queued` or `held`. At most 8
    * per run, each at most 32 KiB.
@@ -248,7 +256,8 @@ interface AppContext {
    * Pushes `text` to the user's devices that take pushes from `caudra serve`, titled with the
    * app's name and `options.title`. Answers `queued`, or `off` when the server pushes nothing.
    * A trigger handler's only: a tool's call is refused. At most 3 per run. The text is at most
-   * 1 KiB and the title one line of at most 100 bytes, neither with control characters.
+   * 1 KiB and the title one line of at most 100 bytes, neither with control, format or invisible
+   * characters. Needs `notify: true` in `meta.uses`.
    */
   notify(text: string, options?: { title?: string }): Promise<{ status: "queued" | "off" }>;
   log(...parts: unknown[]): void;

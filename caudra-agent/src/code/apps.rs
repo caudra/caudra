@@ -12,7 +12,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use caudra_apps::bindings::{self, Plan};
+use caudra_apps::bindings::{self, BindingError, Holder, Plan, SESSION_SERVICE};
+use caudra_apps::meta::is_messaging_name;
 use caudra_apps::{
     AppMeta, Apps, Bundle, Caller, Installed, InvokeError, MAX_RUNS_PAGE, Revision, ToolSpec,
     TrialState, TriggerKind, TriggerSpec, parse_app, run_tests, validate_dir,
@@ -43,11 +44,13 @@ use crate::apps::{Connections, connections, shared};
 use crate::mcp::code::signature::{namespace_declaration, signature};
 use crate::mcp::code::view::ToolView;
 use crate::mcp::output::{McpBlock, McpOutput};
+use crate::peers::{PeerSession, handle_address};
 use crate::permissions::{
     PermissionExecutorKind, PermissionManager, PermissionResource, PermissionResourceAccess,
     PermissionResourceKind, PermissionRisk, PermissionSubject, PromptReason, UnaskedStanding,
 };
 use crate::scratch;
+use crate::tools::native::peers;
 use crate::tools::registry::{PermissionIntent, PermissionScopes};
 use crate::tools::{CODE_TOOL_NAME, ToolContext, ToolFailure, native};
 
@@ -89,6 +92,7 @@ const SESSION_ROOT: &str = "sessions under";
 const SESSION_TARGET: &str = "messages to session";
 const FINISHED_HANDLER: &str =
     "handler on_commission_finished (runs when a commissioned session ends its first turn)";
+const NOTIFY: &str = "notifications to your devices";
 const SYSTEM_ZONE: &str = "the system time zone";
 
 const LIST: &str = "list";
@@ -245,18 +249,18 @@ An app whose name a builtin module or an MCP server holds is shadowed: `list()` 
                 Param::required(
                     ROLE_PARAM,
                     Type::Str,
-                    "A role in the app's `meta.uses.connections`.",
+                    "A role in the app's `meta.uses.connections`, or a messaging name such as `@triage` in its `meta.uses.sessions.message`.",
                 ),
                 Param::required(
                     CONNECTION_PARAM,
                     Type::Str,
-                    "The id or label of a connection of the role's service.",
+                    "The id or label of a connection of the role's service; for a messaging name, the id or title of the session that holds it now.",
                 ),
             ],
             returns: Type::Dict,
             replay_safe: false,
             read_first: false,
-            page: "Binds a role of the installed app to another connection of its service, granting the write methods the active revision declares. Always asks. Returns `{name, role, connection, label, methods}`.",
+            page: "Binds a role of the installed app to another connection of its service, granting the write methods the active revision declares, or binds a messaging name to the session that holds it now, so the app's messages go to that session. Always asks. Returns `{name, role, connection, label, methods}`.",
         },
         MemberDoc {
             name: LOGS,
@@ -689,16 +693,16 @@ impl AppsModule {
         };
         let taken = self.taken.clone();
         let connections = self.connections.clone();
+        let peer = peers::session(ctx).ok();
         Prepared::Later(Box::pin(async move {
+            let holders = holders(peer).await.map_err(runtime)?;
             let staged = smol::unblock(move || {
-                stage(
-                    apps,
-                    connections.as_deref(),
-                    &dir,
-                    &taken,
-                    expected,
-                    &chosen,
-                )
+                let bindable = Bindable {
+                    connections: connections.as_deref(),
+                    holders: &holders,
+                    chosen: &chosen,
+                };
+                stage(apps, &bindable, &dir, &taken, expected)
             })
             .await
             .map_err(runtime)?;
@@ -773,14 +777,18 @@ impl AppsModule {
                     .bundle(&target)
                     .map_err(|error| error.to_string())?;
                 let meta = apps.meta(&target).map_err(|error| error.to_string())?;
+                let bindable = Bindable {
+                    connections: connections.as_deref(),
+                    holders: &[],
+                    chosen: &BTreeMap::new(),
+                };
                 let change = change(
                     &apps,
-                    connections.as_deref(),
+                    &bindable,
                     &bundle,
                     &meta,
                     Some(&active),
                     TARGET_SOURCE,
-                    &BTreeMap::new(),
                 )?;
                 Ok::<_, String>(((name, target.digest), active.revision.digest, change, apps))
             })
@@ -822,7 +830,7 @@ impl AppsModule {
         }))
     }
 
-    fn bind(&self, call: &ScriptCall) -> Prepared {
+    fn bind(&self, ctx: &ToolContext, call: &ScriptCall) -> Prepared {
         let helper = qualified(BIND);
         let planned = (|| {
             let arguments = bind(&helper, BIND_PARAMS, call)?;
@@ -836,13 +844,29 @@ impl AppsModule {
             Err(error) => return Prepared::Plan(Err(error)),
         };
         let connections = self.connections.clone();
+        let peer = is_messaging_name(&role)
+            .then(|| peers::session(ctx).ok())
+            .flatten();
         Prepared::Later(Box::pin(async move {
+            let holders = holders(peer).await.map_err(runtime)?;
             let (apps, name, binding) = smol::unblock(move || {
-                let binding = rebind(&apps, connections.as_deref(), &name, &role, &given)?;
+                let binding = match is_messaging_name(&role) {
+                    true => rebind_session(&apps, &holders, &name, &role, &given)?,
+                    false => rebind(&apps, connections.as_deref(), &name, &role, &given)?,
+                };
                 Ok::<_, String>((apps, name, binding))
             })
             .await
             .map_err(runtime)?;
+            let bound = match binding.service == SESSION_SERVICE {
+                true => format!("the {}", bindings::describe_session(&binding)),
+                false => format!(
+                    "the {} connection {} ({})",
+                    binding.service,
+                    binding.label,
+                    bindings::grant(&binding.methods)
+                ),
+            };
             let permission = code_permission(
                 format!("{APPS_MODULE}.{BIND}:{name}"),
                 &name,
@@ -850,12 +874,9 @@ impl AppsModule {
                 PermissionRisk::Medium,
                 true,
                 format!(
-                    "Binds the role `{}` of the app `{name}` at revision {} to the {} connection {} ({})",
+                    "Binds the role `{}` of the app `{name}` at revision {} to {bound}",
                     binding.role,
                     short(&binding.revision),
-                    binding.service,
-                    binding.label,
-                    bindings::grant(&binding.methods)
                 ),
             );
             let run: CallRun = Box::new(move |_| {
@@ -971,15 +992,23 @@ struct Change {
     bindings: Vec<AppBinding>,
 }
 
+/// What a publish or rollback may bind a revision's roles and messaging names to.
+struct Bindable<'a> {
+    connections: Option<&'a dyn Connections>,
+    /// The sessions that hold a messaging name now.
+    holders: &'a [Holder],
+    /// The connection the call names for a role, by id or label.
+    chosen: &'a BTreeMap<String, String>,
+}
+
 /// Reads the draft once, refuses a name the session already uses, and finds the revision it
 /// would replace, which must be the expected one.
 fn stage(
     apps: Arc<Apps>,
-    connections: Option<&dyn Connections>,
+    bindable: &Bindable,
     dir: &Path,
     taken: &BTreeSet<String>,
     expected: Expected,
-    chosen: &BTreeMap<String, String>,
 ) -> Result<Staged, String> {
     let (bundle, meta) = draft(dir)?;
     if let Some(shadow) = shadow(&meta.name, taken) {
@@ -1006,12 +1035,11 @@ fn stage(
     }
     let change = change(
         &apps,
-        connections,
+        bindable,
         &bundle,
         &meta,
         active.as_ref(),
         DRAFT_SOURCE,
-        chosen,
     )?;
     Ok(Staged {
         apps,
@@ -1023,20 +1051,20 @@ fn stage(
 }
 
 /// What making `bundle` the active revision in place of `active` changes, its source shown as
-/// `label` in the diff against the active one, and its roles bound as `chosen` says or as
-/// [`bindings::plan`] proposes.
+/// `label` in the diff against the active one, its roles bound as `bindable` chooses or as
+/// [`bindings::plan`] proposes, and its messaging names bound to the sessions that hold them, as
+/// [`bindings::plan_sessions`] proposes.
 fn change(
     apps: &Apps,
-    connections: Option<&dyn Connections>,
+    bindable: &Bindable,
     bundle: &Bundle,
     meta: &AppMeta,
     active: Option<&Installed>,
     label: &str,
-    chosen: &BTreeMap<String, String>,
 ) -> Result<Change, String> {
     let digest = bundle.digest();
     let roles = &meta.uses.connections;
-    let available = match connections {
+    let available = match bindable.connections {
         Some(connections) if !roles.is_empty() => connections.available()?,
         _ => Vec::new(),
     };
@@ -1044,11 +1072,17 @@ fn change(
         .bindings(&meta.name)
         .map_err(|error| error.to_string())?;
     let Plan {
-        bindings,
-        lines,
-        widens: binds_more,
-    } = bindings::plan(roles, &current, &available, chosen, &digest)
+        mut bindings,
+        mut lines,
+        widens: binds_connections,
+    } = bindings::plan(roles, &current, &available, bindable.chosen, &digest)
         .map_err(|error| error.to_string())?;
+    let sessions =
+        bindings::plan_sessions(&session_targets(meta), &current, bindable.holders, &digest)
+            .map_err(|error| error.to_string())?;
+    bindings.extend(sessions.bindings);
+    lines.extend(sessions.lines);
+    let binds_more = binds_connections || sessions.widens;
     let Some(active) = active else {
         return Ok(Change {
             context: publish_context(meta, &digest, None, &lines),
@@ -1080,10 +1114,28 @@ fn change(
     })
 }
 
+/// The sessions that hold a messaging name now, which a publish or bind may bind the name to.
+/// None when this call cannot reach agent messaging.
+async fn holders(peer: Option<PeerSession>) -> Result<Vec<Holder>, String> {
+    let Some(peer) = peer else {
+        return Ok(Vec::new());
+    };
+    Ok(peer
+        .name_holders()
+        .await?
+        .into_iter()
+        .map(|(name, session, title)| Holder {
+            name: handle_address(&name),
+            session: session.to_string(),
+            title,
+        })
+        .collect())
+}
+
 /// Whether `next` may reach what `before` could not: an origin, a secret, a tool or a trigger it
 /// did not have, a tool that writes or destroys where it did not, a trigger that fires
-/// differently, sessions it could not open or message, or a handler for the end of a
-/// commissioned session's first turn.
+/// differently, sessions it could not open or message, a handler for the end of a
+/// commissioned session's first turn, or notifications to the user's devices.
 fn widens(before: &AppMeta, next: &AppMeta) -> bool {
     let gains = |old: &[String], new: &[String]| new.iter().any(|item| !old.contains(item));
     gains(&before.uses.http, &next.uses.http)
@@ -1100,6 +1152,7 @@ fn widens(before: &AppMeta, next: &AppMeta) -> bool {
             .iter()
             .any(|trigger| before.trigger(&trigger.name) != Some(trigger))
         || (next.commission_finished && !before.commission_finished)
+        || (next.uses.notify && !before.uses.notify)
 }
 
 /// The directories `meta`'s trigger handlers may open sessions under.
@@ -1214,6 +1267,14 @@ fn reach(lines: &mut Vec<String>, before: Option<&AppMeta>, next: &AppMeta) {
     match (finished_before, next.commission_finished) {
         (false, true) => lines.push(format!("+ {FINISHED_HANDLER}")),
         (true, false) => lines.push(format!("- {FINISHED_HANDLER}")),
+        _ => {}
+    }
+    match (
+        before.is_some_and(|meta| meta.uses.notify),
+        next.uses.notify,
+    ) {
+        (false, true) => lines.push(format!("+ {NOTIFY}")),
+        (true, false) => lines.push(format!("- {NOTIFY}")),
         _ => {}
     }
     for tool in &next.tools {
@@ -1340,6 +1401,43 @@ fn rebind(
         revision: active.revision.digest,
         granted_at: 0,
     })
+}
+
+/// The binding of the messaging name `role` of the active revision of `name` to the session of
+/// `holders` that holds it now, which `given` names by its id or title.
+fn rebind_session(
+    apps: &Apps,
+    holders: &[Holder],
+    name: &str,
+    role: &str,
+    given: &str,
+) -> Result<AppBinding, String> {
+    let active = apps
+        .active(name)
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| format!("app `{name}` has no active revision"))?;
+    if !active
+        .meta
+        .uses
+        .message_targets()
+        .iter()
+        .any(|target| target == role)
+    {
+        return Err(format!(
+            "app `{name}` declares no messaging name `{role}` in meta.uses.sessions.message"
+        ));
+    }
+    let holder = holders
+        .iter()
+        .find(|holder| holder.name == role)
+        .ok_or_else(|| BindingError::NoSession(role.to_owned()).to_string())?;
+    if holder.session != given && holder.title != given {
+        return Err(format!(
+            "{role} is held by the session {:?} ({}), not {given:?}: name that session to bind it",
+            holder.title, holder.session
+        ));
+    }
+    Ok(bindings::session_binding(holder, &active.revision.digest))
 }
 
 /// `connections: { role: "<id or label>" }` of a publish.
@@ -1927,7 +2025,7 @@ impl HostModule for AppsModule {
             TRY => return self.try_draft(ctx, &call),
             PUBLISH => return self.publish(ctx, &call),
             ROLLBACK => return self.rollback(&call),
-            BIND => return self.bind(&call),
+            BIND => return self.bind(ctx, &call),
             LOGS => self.logs(&call),
             OPEN => self.open_ui(ctx, &call),
             CALL => {
@@ -2069,6 +2167,7 @@ mod tests {
                 secrets: secrets.iter().map(|secret| (*secret).to_owned()).collect(),
                 connections: Vec::new(),
                 sessions: None,
+                notify: false,
             },
             state_version: 0,
             triggers: Vec::new(),
@@ -2150,6 +2249,27 @@ mod tests {
                 context.contains(&format!("{mark} {FINISHED_HANDLER}")),
                 "{context}"
             );
+        }
+    }
+
+    #[test_case(false, true, Some('+') ; "notifying_now")]
+    #[test_case(true, true, None ; "notifying_still")]
+    #[test_case(true, false, Some('-') ; "notifying_no_more")]
+    fn notifications_widen_a_revision(
+        before_notifies: bool,
+        next_notifies: bool,
+        shown: Option<char>,
+    ) {
+        let mut before = with_reach(vec![schedule(TRIGGER, DAILY)], &[ROOT]);
+        before.uses.notify = before_notifies;
+        let mut next = before.clone();
+        next.uses.notify = next_notifies;
+
+        let context = publish_context(&next, NEXT_DIGEST, Some((DIGEST, &before)), &[]);
+
+        assert_eq!(widens(&before, &next), shown == Some('+'));
+        if let Some(mark) = shown {
+            assert!(context.contains(&format!("{mark} {NOTIFY}")), "{context}");
         }
     }
 
@@ -2495,6 +2615,27 @@ mod tests {
         const NO_CHANGES: &str = "No capability changes";
         const ALICE: &str = "alice";
         const BOB: &str = "bob";
+        const WATCHER: &str = "watcher";
+        const BUILDER: &str = "@builder";
+        const WATCHER_SOURCE: &str = r#"export const meta = {
+  name: "watcher",
+  description: "Tells the builder when a hook fires.",
+  tools: { noop: { description: "Does nothing.", input: { type: "object" }, read_only: true } },
+  triggers: { pushed: { webhook: { secret: "HOOK_SECRET" } } },
+  uses: { sessions: { message: ["@builder"] } },
+};
+
+export async function noop() {}
+
+export async function on_pushed(_event: WebhookEvent, ctx: AppContext) {
+  await ctx.sessions.message("@builder", "Pushed.");
+}
+"#;
+        const FIRST_TITLE: &str = "first";
+        const SECOND_TITLE: &str = "second";
+        const PUSHED: &str = "Pushed.";
+        const PUSHED_AGAIN: &str = "Pushed again.";
+        const PUSHED_ONCE_MORE: &str = "Pushed once more.";
 
         /// Lists the connections it was given and answers every call with an empty page.
         #[derive(Default)]
@@ -2986,6 +3127,124 @@ mod tests {
                 assert_eq!(asked.len(), 1, "{asked:?}");
                 assert_eq!(fixture.apps.bindings(TRIAGE).unwrap()[0].identity, BOB);
             });
+        }
+
+        fn holder(title: &str) -> Holder {
+            Holder {
+                name: BUILDER.to_owned(),
+                session: SessionId::generate().to_string(),
+                title: title.to_owned(),
+            }
+        }
+
+        /// A fixture whose draft is the watcher, which messages `@builder`.
+        fn watcher() -> Fixture {
+            let fixture = Fixture::yolo();
+            fs::write(fixture.draft().join(APP_FILE), WATCHER_SOURCE).unwrap();
+            fixture
+        }
+
+        /// Stages the draft as a publish of it would, with `holders` holding messaging names.
+        fn staged(fixture: &Fixture, holders: &[Holder]) -> Result<Staged, String> {
+            let bindable = Bindable {
+                connections: Some(&*fixture.connections),
+                holders,
+                chosen: &BTreeMap::new(),
+            };
+            stage(
+                Arc::clone(&fixture.apps),
+                &bindable,
+                &fixture.draft(),
+                &BTreeSet::new(),
+                Expected::Active,
+            )
+        }
+
+        fn publish_staged(fixture: &Fixture, staged: Staged) {
+            fixture
+                .apps
+                .publish(
+                    &staged.bundle,
+                    staged.previous.as_deref(),
+                    &staged.change.bindings,
+                )
+                .unwrap();
+        }
+
+        fn bound_session(fixture: &Fixture) -> String {
+            fixture
+                .apps
+                .bindings(WATCHER)
+                .unwrap()
+                .into_iter()
+                .find(|binding| binding.role == BUILDER)
+                .unwrap()
+                .connection
+        }
+
+        #[test]
+        fn a_messaging_name_no_session_holds_is_refused_at_publish() {
+            let fixture = watcher();
+
+            let refused = staged(&fixture, &[]).err();
+
+            assert_eq!(
+                refused,
+                Some(BindingError::NoSession(BUILDER.to_owned()).to_string())
+            );
+        }
+
+        #[test]
+        fn a_messaging_name_binds_to_the_session_holding_it_and_moves_only_by_asking() {
+            let fixture = watcher();
+            let (first, second) = (holder(FIRST_TITLE), holder(SECOND_TITLE));
+
+            let opened = staged(&fixture, std::slice::from_ref(&first)).unwrap();
+            assert!(opened.change.widens);
+            assert!(
+                opened.change.context.contains(&format!(
+                    "+ session {BUILDER} -> {FIRST_TITLE:?} ({})",
+                    first.session
+                )),
+                "{}",
+                opened.change.context
+            );
+            publish_staged(&fixture, opened);
+            assert_eq!(bound_session(&fixture), first.session);
+
+            fixture.edit(PUSHED, PUSHED_AGAIN);
+            let kept = staged(&fixture, &[]).unwrap();
+            assert!(!kept.change.widens, "{}", kept.change.context);
+            publish_staged(&fixture, kept);
+            assert_eq!(bound_session(&fixture), first.session);
+
+            fixture.edit(PUSHED_AGAIN, PUSHED_ONCE_MORE);
+            let moved = staged(&fixture, std::slice::from_ref(&second)).unwrap();
+            assert!(moved.change.widens, "{}", moved.change.context);
+            publish_staged(&fixture, moved);
+            assert_eq!(bound_session(&fixture), second.session);
+        }
+
+        #[test]
+        fn binding_a_messaging_name_names_the_session_that_holds_it() {
+            let fixture = watcher();
+            let (first, second) = (holder(FIRST_TITLE), holder(SECOND_TITLE));
+            publish_staged(
+                &fixture,
+                staged(&fixture, std::slice::from_ref(&first)).unwrap(),
+            );
+            let holders = std::slice::from_ref(&second);
+
+            let stale = rebind_session(&fixture.apps, holders, WATCHER, BUILDER, &first.session);
+            let by_title = rebind_session(&fixture.apps, holders, WATCHER, BUILDER, &second.title);
+            let unheld = rebind_session(&fixture.apps, &[], WATCHER, BUILDER, &second.session);
+
+            assert!(stale.is_err(), "{stale:?}");
+            assert_eq!(by_title.unwrap().connection, second.session);
+            assert_eq!(
+                unheld.err(),
+                Some(BindingError::NoSession(BUILDER.to_owned()).to_string())
+            );
         }
     }
 }

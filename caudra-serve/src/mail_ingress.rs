@@ -194,7 +194,7 @@ impl MailIngress {
                 .await
         } else {
             self.router
-                .admit_external(&sender, destination, &request.text, key)
+                .admit_external(&sender, destination, None, &request.text, key)
                 .await
         };
         let (id, request_id) = (token.id, request.request_id);
@@ -219,14 +219,16 @@ impl MailIngress {
 }
 
 impl MailIngress {
-    /// Sends `text` from the app `app` to the session holding the messaging name `target`, as the
-    /// hub admits ingress mail: never held for the sender, so the recipient's inbound policy holds
-    /// it or lets it in, and read as mail from outside the session. Answers how the hub took it,
-    /// such as `queued` or `held`, or why it refused it.
+    /// Sends `text` from the app `app` to the session `session`, which the app's binding names,
+    /// while it holds the messaging name `target`, as the hub admits ingress mail: never held for
+    /// the sender, so the recipient's inbound policy holds it or lets it in, and read as mail from
+    /// outside the session. Answers how the hub took it, such as `delivered` or `held`, or why it
+    /// refused it, as when another session holds `target` now.
     pub(crate) async fn admit_from_app(
         &self,
         app: &str,
         target: &str,
+        session: &str,
         text: &str,
     ) -> Result<String, String> {
         let sender = ExternalSender {
@@ -237,7 +239,7 @@ impl MailIngress {
         };
         let receipt = self
             .router
-            .admit_external(&sender, target, text, None)
+            .admit_external(&sender, target, Some(session), text, None)
             .await?;
         Ok(receipt.answer.recipients.first().map_or_else(
             || STATUS_UNKNOWN.to_owned(),
