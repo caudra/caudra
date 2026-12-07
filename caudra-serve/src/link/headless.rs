@@ -626,7 +626,7 @@ impl LinkedProcess {
             state_dir: state_dir.clone(),
             take_overs: TakeOvers::new(None),
             projects: Arc::clone(&projects),
-            frame_prefix: format!("{FRAMES_PREFIX}{}", identity.node_id().to_string()),
+            frame_prefix: format!("{FRAMES_PREFIX}{}", identity.node_id()),
             policy: Some(policy.clone()),
             diffs: Arc::default(),
             pages: Default::default(),

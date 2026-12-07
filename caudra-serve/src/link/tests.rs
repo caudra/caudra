@@ -549,7 +549,7 @@ impl TestNode {
         let state = private_dir();
         let root = state.path().canonicalize().unwrap();
         let identity = identity.unwrap_or_else(|| NodeIdentity::load_or_create(&root).unwrap());
-        let prefix = format!("{FRAMES_PREFIX}{}", identity.public().node_id().to_string());
+        let prefix = format!("{FRAMES_PREFIX}{}", identity.public().node_id());
         let (node, sessions, projects) = serves(&StateDir::from_path(root.clone()), prefix);
         Self {
             identity,
