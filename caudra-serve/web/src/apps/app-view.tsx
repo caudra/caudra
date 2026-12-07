@@ -3,6 +3,7 @@ import { ExternalLinkIcon, MaximizeIcon, MinimizeIcon, RefreshCwIcon, XIcon } fr
 
 import { RevisionChanged, type AppSummary, type Confirmation, type ConfirmRequest } from "@/apps/api"
 import { listedApp, useApp } from "@/store"
+import { TAB_RELOADED } from "#web/center/place-tab"
 import { useResolvedTheme } from "#web/components/theme"
 import { frameBridge, runTool, type FrameBridge } from "./bridge"
 import { ConfirmDialog } from "./confirm-dialog"
@@ -190,6 +191,15 @@ function AppFrame({ app, summary, shown, reload }: { app: string; summary: AppSu
     }, LOAD_TIMEOUT_MS)
     return () => clearTimeout(timeout)
   }, [url, mounted])
+  useEffect(() => {
+    const frame = element.current
+    if (frame === null) return
+    const reloaded = (event: Event) => {
+      if (event.target instanceof Node && event.target.contains(frame)) reload()
+    }
+    document.addEventListener(TAB_RELOADED, reloaded)
+    return () => document.removeEventListener(TAB_RELOADED, reloaded)
+  }, [url, reload])
   useEffect(() => {
     if (ready) bridge.current?.send(themeMessage(resolvedTheme))
   }, [ready, resolvedTheme])
