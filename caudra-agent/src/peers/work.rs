@@ -2084,7 +2084,7 @@ pub(crate) mod unix_tests {
         smol::block_on(async {
             let (directory, host, publisher) = grouped().await;
             let worker = member(&host, directory.path(), InboundPolicy::Auto);
-            let recorder = observe(&worker, Recorder::taking(HOOK));
+            let recorder = observe(&worker, Recorder::default());
             publish(&publisher).await;
             assert!(worker.acquire_work().await.unwrap());
             assert!(worker.claim_wake().is_some());

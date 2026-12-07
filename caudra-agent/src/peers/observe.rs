@@ -165,9 +165,8 @@ pub struct FinishedCommission {
 /// work. It runs under the session state lock, so it never blocks and never
 /// calls back into the session.
 pub trait MessageObserver: Send + Sync {
-    /// The hook that takes `message` instead of the model. Only a
-    /// message that is not held can be taken.
-    fn observe(&self, message: &ObservedMessage) -> Option<String>;
+    /// Sees `message`, which still reaches the model.
+    fn observe(&self, message: &ObservedMessage);
 }
 
 #[derive(Debug, Error)]

@@ -3282,7 +3282,6 @@ state.seen = ["late"];"#;
     const ONCE_PER_COMMISSION: &str =
         "a commission's ending must fire once, however often its outcome mail is offered";
     const COUNT_KEY: &str = "count";
-    const NEVER_TAKEN: &str = "a hook must never take a message from the model";
     const ONCE_PER_MESSAGE: &str =
         "a queued message must fire a trigger once, however often offered";
 
@@ -3480,11 +3479,7 @@ state.seen = ["late"];"#;
 
         /// Offers `message` as the session does.
         fn offer(&self, message: &ObservedMessage) {
-            assert_eq!(
-                self.handle.message_observer().observe(message),
-                None,
-                "{NEVER_TAKEN}"
-            );
+            self.handle.message_observer().observe(message);
         }
 
         fn snapshot(&self, name: &str) -> HookSnapshot {

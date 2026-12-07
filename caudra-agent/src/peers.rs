@@ -196,7 +196,6 @@ const SEND_INVALIDATED: &str = "Peer send invalidated by a session policy or wor
 const FOREIGN_RECEIPT: &str = "The hub answered for another message";
 const RETRY_EXPIRED: &str = "Peer retry identity expired; do not retry as a new message";
 const FULL: &str = "Live inbox capacity reached; no older message was removed";
-const UNNAMEABLE: &str = "The receiver could not name the message in its conversation";
 const EXPIRED_DELIVERY: &str = "Peer message expired before it arrived, or the clocks differ";
 const RETRY_FULL: &str = "Live retry identity capacity reached; try again once older messages pass the five-minute retry window";
 const POLICY_FLOOR: &str = "Cannot weaken the project's configured inbound policy";
@@ -831,7 +830,6 @@ struct HandleClaim {
 #[derive(Default)]
 struct Entry {
     passive: bool,
-    released: bool,
     settlement: Option<MailSettlement>,
 }
 
@@ -844,8 +842,6 @@ struct InboxItem {
     /// Caught up from the history rather than sent to this session. It
     /// rides along with the next turn but never starts one.
     passive: bool,
-    /// Handed back by a hook, so no observer sees it again.
-    released: bool,
     /// The hub's queue entry, which it keeps until this session settles it.
     settlement: Option<MailSettlement>,
     /// Why content screening holds it for the owner, until the owner
@@ -883,10 +879,9 @@ impl InboxItem {
             ItemState::Screening => {
                 SendReceipt::new(STATUS_QUEUED, &self.delivery.message_id, Some(SCREENING))
             }
-            ItemState::Pending
-            | ItemState::Consumed
-            | ItemState::Claimed(_)
-            | ItemState::Staged => SendReceipt::new(STATUS_QUEUED, &self.delivery.message_id, None),
+            ItemState::Pending | ItemState::Claimed(_) | ItemState::Staged => {
+                SendReceipt::new(STATUS_QUEUED, &self.delivery.message_id, None)
+            }
         }
     }
 
@@ -1140,10 +1135,6 @@ enum ItemState {
     Screening,
     Pending,
     Held(String),
-
-    /// Taken by a hook instead of the model, until the hook
-    /// settles or releases it.
-    Consumed,
     Claimed(u64),
     Staged,
 }
@@ -4196,17 +4187,11 @@ impl PeerSession {
     }
 
     /// Installs `observer`, which first sees every message already waiting
-    /// for review or a turn. Replacing or removing an observer queues the
-    /// messages it consumed and has not settled again.
+    /// for review or a turn.
     pub fn set_observer(&self, observer: Option<Arc<dyn MessageObserver>>) {
         let mut state = lock(&self.0.state);
         if !state.open {
             return;
-        }
-        for item in &mut state.inbox {
-            if matches!(item.state, ItemState::Consumed) {
-                item.state = ItemState::Pending;
-            }
         }
         state.observer = observer;
         state.offer_waiting();
@@ -4222,120 +4207,6 @@ impl PeerSession {
         }
         state.offer_waiting();
         self.0.host.changed.notify(usize::MAX);
-    }
-
-    /// Takes the message `key` names out of the inbox once `hook`,
-    /// which consumed it, keeps it. The history records it as consumed, and
-    /// catch-up never offers it again. False when the message is no longer
-    /// consumed, because a replaced observer queued it again or the session
-    /// closed.
-    pub fn settle_consumed(&self, key: &MessageKey, hook: &str) -> bool {
-        let mut state = lock(&self.0.state);
-        let consumed = state
-            .inbox
-            .iter()
-            .position(|item| {
-                matches!(item.state, ItemState::Consumed) && MessageKey::of(&item.delivery) == *key
-            })
-            .and_then(|index| state.inbox.remove(index));
-        let Some(item) = consumed else {
-            return false;
-        };
-        state.bytes -= item.bytes;
-        self.0.host.bytes.fetch_sub(item.bytes, Ordering::AcqRel);
-        state.report(&item.delivery, STATUS_CONSUMED, Some(hook));
-        state.report_seen(&item);
-        if let Some(settlement) = item.settlement {
-            self.0
-                .host
-                .settlements
-                .journal_then_owe(&settlement, SettlementOutcome::Settled);
-        }
-        true
-    }
-
-    /// Undoes the take of the message `key` names while it is still
-    /// consumed: it waits for a turn again, where no observer sees it again.
-    /// False, changing nothing, when no consumed message has that key, as
-    /// when a replaced observer queued it again or the session closed.
-    pub fn return_consumed(&self, key: &MessageKey) -> bool {
-        let mut state = lock(&self.0.state);
-        let Some(item) = state.inbox.iter_mut().find(|item| {
-            matches!(item.state, ItemState::Consumed) && MessageKey::of(&item.delivery) == *key
-        }) else {
-            return false;
-        };
-        item.state = ItemState::Pending;
-        item.released = true;
-        self.0.host.changed.notify(usize::MAX);
-        true
-    }
-
-    /// Returns a consumed message to normal delivery, where no observer sees
-    /// it again. One still in the inbox waits for a turn again; one that left
-    /// it is admitted again under the current inbound policy, or dropped
-    /// when the inbox has no room for it or cannot name it. Fails only when
-    /// the session is closed.
-    pub async fn release_consumed(&self, stored: &StoredDelivery) -> Result<(), String> {
-        let delivery = Delivery {
-            target: self.0.route.target(),
-            ..stored.delivery.clone()
-        };
-        let encoded = serde_json::to_vec(&delivery)
-            .map_err(|error| error.to_string())?
-            .len();
-        let mut state = lock(&self.0.state);
-        state.ensure_open()?;
-        if let Some(item) = state
-            .inbox
-            .iter_mut()
-            .find(|item| item.delivery.same_message(&delivery))
-        {
-            item.released = true;
-            if matches!(item.state, ItemState::Consumed) {
-                item.state = ItemState::Pending;
-                self.0.host.changed.notify(usize::MAX);
-            }
-            return Ok(());
-        }
-        let reply_to = delivery.reply_to.as_deref().and_then(|message_id| {
-            state
-                .reply_name(
-                    &delivery.sender,
-                    message_id,
-                    delivery.reply_sender.as_deref(),
-                )
-                .ok()
-        });
-        let admitted = if state.inbox.len() < MAX_PENDING.min(MAX_HELD) {
-            self.0.enqueue(
-                &mut state,
-                delivery.clone(),
-                encoded,
-                reply_to,
-                Entry {
-                    passive: stored.catch_up,
-                    released: true,
-                    settlement: None,
-                },
-            )
-        } else {
-            Ok(None)
-        };
-        let (reason, error) = match admitted {
-            Ok(Some(_)) => return Ok(()),
-            Ok(None) => (FULL, None),
-            Err(error) => (UNNAMEABLE, Some(error)),
-        };
-        warn!(
-            session = %self.session_id(),
-            key = %delivery.dedup_key(),
-            reason,
-            error,
-            "dropped a released peer message"
-        );
-        state.report(&delivery, STATUS_DROPPED, Some(reason));
-        Ok(())
     }
 }
 
@@ -4755,10 +4626,7 @@ impl SessionState {
             let item = &self.inbox[index];
             if matches!(
                 item.state,
-                ItemState::Screening
-                    | ItemState::Consumed
-                    | ItemState::Claimed(_)
-                    | ItemState::Staged
+                ItemState::Screening | ItemState::Claimed(_) | ItemState::Staged
             ) {
                 continue;
             }
@@ -4792,19 +4660,15 @@ impl SessionState {
     }
 
     /// Shows the observer the message at `index` as it becomes held or
-    /// queued. A queued message the observer takes becomes consumed.
-    fn offer(&mut self, index: usize) {
+    /// queued.
+    fn offer(&self, index: usize) {
         let item = &self.inbox[index];
-        let Some(observer) = self.observer.as_ref().filter(|_| {
-            !item.released
-                && item.screen_hold.is_none()
-                && !matches!(item.state, ItemState::Screening)
-        }) else {
-            return;
-        };
-        let message = item.observed();
-        if observer.observe(&message).is_some() && !message.held {
-            self.inbox[index].state = ItemState::Consumed;
+        if let Some(observer) = self
+            .observer
+            .as_ref()
+            .filter(|_| item.screen_hold.is_none() && !matches!(item.state, ItemState::Screening))
+        {
+            observer.observe(&item.observed());
         }
     }
 
@@ -4845,10 +4709,9 @@ impl SessionState {
                 self.report(&item.delivery, STATUS_HELD, Some(outward(reason)));
             }
             ItemState::Screening => self.report(&item.delivery, STATUS_QUEUED, Some(SCREENING)),
-            ItemState::Pending
-            | ItemState::Consumed
-            | ItemState::Claimed(_)
-            | ItemState::Staged => self.report(&item.delivery, STATUS_QUEUED, None),
+            ItemState::Pending | ItemState::Claimed(_) | ItemState::Staged => {
+                self.report(&item.delivery, STATUS_QUEUED, None)
+            }
         }
     }
 
@@ -4903,10 +4766,7 @@ impl SessionInner {
             match item.state {
                 ItemState::Claimed(_) => state.inbox.push_back(item),
                 ItemState::Staged => released += item.bytes,
-                ItemState::Screening
-                | ItemState::Pending
-                | ItemState::Consumed
-                | ItemState::Held(_) => {
+                ItemState::Screening | ItemState::Pending | ItemState::Held(_) => {
                     released += item.bytes;
                     state.report(&item.delivery, STATUS_DROPPED, Some(CLOSED));
                 }
@@ -4934,7 +4794,7 @@ impl SessionInner {
     }
 
     /// Queues `delivery`, held when policy says so, and shows it to the
-    /// observer unless a hook `released` it. `None` when it would
+    /// observer. `None` when it would
     /// exceed the session or process byte limit.
     fn enqueue(
         &self,
@@ -4983,7 +4843,6 @@ impl SessionInner {
             state: ItemState::Screening,
             approved_epoch: None,
             passive: entry.passive,
-            released: entry.released,
             settlement: entry.settlement,
             screen_hold: None,
         };
@@ -5734,12 +5593,11 @@ mod tests {
         PeerSession, PeerStatus, PeerSummary, PublishReceipt, QueuedSummary, RATE_EXCEEDED,
         RATE_WINDOW, REFUSED_POLICY, REJECTED, REQUEST_CONFLICT, RETRY_EXPIRED, RETRY_FULL,
         RETRY_WINDOW, REUSED_REQUEST, RecipientStatus, RequestIdentity, Route, SEND_BLOCKED,
-        STALE_REVIEW, STALE_TARGET, STATUS_CONSUMED, STATUS_DELIVERED, STATUS_DROPPED, STATUS_HELD,
-        STATUS_QUEUED, STATUS_RATE_LIMITED, STATUS_REFUSED, STATUS_UNAVAILABLE, STATUS_UNKNOWN,
-        SendFailure, SendFailureKind, SendOrigin, SendReceipt, Sender, SenderNode, StoredDelivery,
-        ThreadStamp, UNKNOWN_HANDLE, UNKNOWN_REPLY, UNKNOWN_TARGET, UNTIL_RESUMED, WireMode,
-        automatically_readable, generated_handles, handle_address, handle_in_use, literal, lock,
-        message_name, token,
+        STALE_REVIEW, STALE_TARGET, STATUS_DROPPED, STATUS_HELD, STATUS_QUEUED,
+        STATUS_RATE_LIMITED, STATUS_REFUSED, STATUS_UNAVAILABLE, STATUS_UNKNOWN, SendFailure,
+        SendFailureKind, SendOrigin, SendReceipt, Sender, SenderNode, ThreadStamp, UNKNOWN_HANDLE,
+        UNKNOWN_REPLY, UNKNOWN_TARGET, UNTIL_RESUMED, WireMode, automatically_readable,
+        generated_handles, handle_address, handle_in_use, literal, lock, message_name, token,
         topics::{INVALID_PATTERN, INVALID_TOPIC},
         valid_handle, valid_name, wall_ms,
     };
@@ -9705,21 +9563,13 @@ mod tests {
         );
     }
 
-    /// Sees every message, and takes the queued ones for `taker`.
+    /// Sees every message.
     #[derive(Default)]
     pub(super) struct Recorder {
-        taker: Option<String>,
         seen: Mutex<Vec<ObservedMessage>>,
     }
 
     impl Recorder {
-        pub(super) fn taking(hook: &str) -> Self {
-            Self {
-                taker: Some(hook.into()),
-                ..Self::default()
-            }
-        }
-
         pub(super) fn seen(&self) -> Vec<ObservedMessage> {
             lock(&self.seen).clone()
         }
@@ -9733,9 +9583,8 @@ mod tests {
     }
 
     impl MessageObserver for Recorder {
-        fn observe(&self, message: &ObservedMessage) -> Option<String> {
+        fn observe(&self, message: &ObservedMessage) {
             lock(&self.seen).push(message.clone());
-            self.taker.clone()
         }
     }
 
@@ -9760,15 +9609,6 @@ mod tests {
 
     fn word_target(sender: &PeerSession, route: &Route) -> String {
         lock(&sender.0.state).peer_name(&route.target()).unwrap()
-    }
-
-    /// What the history records of `receiver`'s copy of the newest message
-    /// `sender` sent it.
-    async fn recorded(receiver: &PeerSession, sender: &PeerSession) -> (String, Option<String>) {
-        let channel = MessageChannel::Direct(sender.session_id().to_string());
-        let page = receiver.channel_messages(channel, None, 1).await.unwrap();
-        let recipient = &page.messages[0].recipients[0];
-        (recipient.status.clone(), recipient.reason.clone())
     }
 
     fn block(session: &PeerSession) {
@@ -9833,7 +9673,7 @@ mod tests {
     }
 
     #[test]
-    fn caught_up_messages_carry_their_live_key_and_settled_ones_are_never_offered_again() {
+    fn caught_up_messages_carry_their_live_key() {
         smol::block_on(async {
             let (directory, host, publisher) = publisher_fixture(MessagingConfig::default());
             let published = publisher
@@ -9841,7 +9681,7 @@ mod tests {
                 .await
                 .unwrap();
             let late = subscriber(&host, directory.path(), &[TOPIC_PATTERN], false);
-            let recorder = observe(&late, Recorder::taking(HOOK));
+            let recorder = observe(&late, Recorder::default());
             late.catch_up().await.unwrap();
             let caught_up = recorder.seen().remove(0);
             assert!(caught_up.catch_up && !caught_up.held);
@@ -9852,22 +9692,11 @@ mod tests {
                     message_id: published.message_id,
                 }
             );
-            let live = caught_up.delivery.delivery.clone();
-            let receipt = late
-                .0
-                .receive(live, None, None, Instant::now(), wall_ms())
-                .unwrap();
-            assert_eq!(receipt.status, STATUS_QUEUED);
-            assert!(!late.has_pending());
-            late.settle_consumed(&caught_up.key, HOOK);
-            late.catch_up().await.unwrap();
-            assert_eq!(recorder.seen().len(), 1);
-            assert!(late.claim().is_none());
         });
     }
 
     #[test]
-    fn new_observers_see_what_waits_and_removed_ones_return_what_they_took() {
+    fn new_observers_see_what_waits_and_take_nothing() {
         let (_directory, _host, session) = fixture(InboundPolicy::Auto);
         let receive = |delivery: &Delivery| {
             session
@@ -9887,210 +9716,13 @@ mod tests {
             (MessageKey::of(&queued), false),
             (MessageKey::of(&held), true),
         ];
-        let taker = observe(&session, Recorder::taking(HOOK));
-        assert_eq!(taker.keys(), waiting);
-        assert!(!session.has_pending());
-        session.set_observer(None);
+        let first = observe(&session, Recorder::default());
+        assert_eq!(first.keys(), waiting);
         assert!(session.has_pending());
-        assert!(!session.settle_consumed(&waiting[0].0, HOOK));
-        assert!(session.has_pending());
-        let replacement = observe(&session, Recorder::taking(OTHER_HOOK));
+        let replacement = observe(&session, Recorder::default());
         assert_eq!(replacement.keys(), waiting);
-        assert!(!session.has_pending());
-        let watcher = observe(&session, Recorder::default());
-        assert_eq!(watcher.keys(), waiting);
         assert!(session.has_pending());
-        assert_eq!(taker.keys(), waiting);
-    }
-
-    #[test_case(|session: &PeerSession, key: &MessageKey| assert!(session.settle_consumed(key, HOOK)); "settled")]
-    #[test_case(|session: &PeerSession, _: &MessageKey| session.close(); "closed")]
-    fn consumed_messages_wake_nothing_and_count_until_they_leave(
-        leave: fn(&PeerSession, &MessageKey),
-    ) {
-        let (_directory, host, session) = fixture(InboundPolicy::Accept);
-        observe(&session, Recorder::taking(HOOK));
-        let delivery = delivery(&session);
-        let receipt = session
-            .0
-            .receive(delivery.clone(), None, None, Instant::now(), wall_ms())
-            .unwrap();
-        assert_eq!(receipt.status, STATUS_QUEUED);
-        assert!(!session.has_pending());
-        assert!(session.claim_wake().is_none());
-        assert!(session.claim().is_none());
-        assert_ne!(host.0.bytes.load(Ordering::Acquire), 0);
-        leave(&session, &MessageKey::of(&delivery));
-        assert_eq!(host.0.bytes.load(Ordering::Acquire), 0);
-        assert!(lock(&session.0.state).inbox.is_empty());
-    }
-
-    #[test]
-    fn settling_records_the_hook_that_consumed_the_message() {
-        smol::block_on(async {
-            let (_directory, _host, sender, receiver) = conversation(InboundPolicy::Accept);
-            let recorder = observe(&receiver, Recorder::taking(HOOK));
-            sender
-                .send(
-                    &receiver.0.route.target(),
-                    TEXT,
-                    None,
-                    RequestIdentity::call(REQUEST_ID),
-                )
-                .await
-                .unwrap();
-            receiver.settle_consumed(&recorder.seen()[0].key, HOOK);
-            assert_eq!(
-                recorded(&receiver, &sender).await,
-                (STATUS_CONSUMED.to_owned(), Some(HOOK.to_owned()))
-            );
-        });
-    }
-
-    #[test_case(false; "from_the_inbox")]
-    #[test_case(true; "after_a_restart")]
-    fn released_messages_reach_the_model_and_end_delivered(restart: bool) {
-        smol::block_on(async {
-            let (directory, _host, sender, mut receiver) = conversation(InboundPolicy::Accept);
-            let restarted = host(directory.path());
-            let mut recorder = observe(&receiver, Recorder::taking(HOOK));
-            sender
-                .send(
-                    &receiver.0.route.target(),
-                    TEXT,
-                    None,
-                    RequestIdentity::call(REQUEST_ID),
-                )
-                .await
-                .unwrap();
-            let consumed = recorder.seen().remove(0);
-            let mut stored = consumed.delivery;
-            if restart {
-                receiver.settle_consumed(&consumed.key, HOOK);
-                assert_eq!(recorded(&receiver, &sender).await.0, STATUS_CONSUMED);
-                let saved = serde_json::to_string(&stored).unwrap();
-                let descriptor = receiver.descriptor();
-                receiver.close();
-                receiver = restarted.register(descriptor).unwrap();
-                recorder = observe(&receiver, Recorder::taking(HOOK));
-                stored = serde_json::from_str::<StoredDelivery>(&saved).unwrap();
-            }
-            receiver.release_consumed(&stored).await.unwrap();
-            let claim = receiver.claim().unwrap();
-            assert_eq!(claim.messages().len(), 1);
-            claim.commit();
-            assert_eq!(
-                recorded(&receiver, &sender).await,
-                (STATUS_DELIVERED.to_owned(), None)
-            );
-            assert_eq!(recorder.seen().len(), usize::from(!restart));
-        });
-    }
-
-    #[test]
-    fn released_messages_are_never_offered_again() {
-        smol::block_on(async {
-            let (_directory, _host, session) = fixture(InboundPolicy::Accept);
-            let first = observe(&session, Recorder::taking(HOOK));
-            session
-                .0
-                .receive(delivery(&session), None, None, Instant::now(), wall_ms())
-                .unwrap();
-            session
-                .release_consumed(&first.seen()[0].delivery)
-                .await
-                .unwrap();
-            let second = observe(&session, Recorder::taking(OTHER_HOOK));
-            session
-                .0
-                .receive(delivery(&session), None, None, Instant::now(), wall_ms())
-                .unwrap();
-            let taken = second.seen().remove(0);
-            session.settle_consumed(&taken.key, OTHER_HOOK);
-            session.release_consumed(&taken.delivery).await.unwrap();
-            assert_eq!(session.claim().unwrap().messages().len(), 2);
-            assert_eq!((first.seen().len(), second.seen().len()), (1, 1));
-        });
-    }
-
-    #[test]
-    fn messages_given_back_reach_the_model_once_and_are_never_offered_again() {
-        let (_directory, host, session) = fixture(InboundPolicy::Accept);
-        let taker = observe(&session, Recorder::taking(HOOK));
-        let received = delivery(&session);
-        session
-            .0
-            .receive(received.clone(), None, None, Instant::now(), wall_ms())
-            .unwrap();
-        let key = MessageKey::of(&received);
-        assert!(!session.return_consumed(&MessageKey::of(&delivery(&session))));
-        assert!(!session.has_pending());
-        let notified = host.notified();
-        assert!(session.return_consumed(&key));
-        assert!(smol::block_on(poll_once(notified)).is_some());
-        assert!(!session.return_consumed(&key));
-        let watcher = observe(&session, Recorder::taking(OTHER_HOOK));
-        let claim = session.claim().unwrap();
-        assert_eq!(claim.messages().len(), 1);
-        claim.commit();
-        assert!(session.claim().is_none());
-        assert!(!session.return_consumed(&key));
-        assert_eq!((taker.seen().len(), watcher.seen().len()), (1, 0));
-    }
-
-    #[test]
-    fn released_messages_are_admitted_under_the_current_policy() {
-        smol::block_on(async {
-            let (_directory, _host, sender, receiver) = conversation(InboundPolicy::Accept);
-            let recorder = observe(&receiver, Recorder::taking(HOOK));
-            sender
-                .send(
-                    &receiver.0.route.target(),
-                    TEXT,
-                    None,
-                    RequestIdentity::call(REQUEST_ID),
-                )
-                .await
-                .unwrap();
-            let consumed = recorder.seen().remove(0);
-            receiver.settle_consumed(&consumed.key, HOOK);
-            receiver.set_inbound(InboundPolicy::Hold).unwrap();
-            receiver.release_consumed(&consumed.delivery).await.unwrap();
-            assert!(!receiver.has_pending());
-            assert_eq!(receiver.held()[0].reason, HELD_POLICY);
-            assert_eq!(
-                recorded(&receiver, &sender).await,
-                (STATUS_HELD.to_owned(), Some(HELD_POLICY.to_owned()))
-            );
-            assert_eq!(recorder.seen().len(), 1);
-        });
-    }
-
-    #[test]
-    fn releases_the_inbox_has_no_room_for_are_dropped() {
-        smol::block_on(async {
-            let (_directory, host, sender, receiver) = conversation(InboundPolicy::Accept);
-            let recorder = observe(&receiver, Recorder::taking(HOOK));
-            sender
-                .send(
-                    &receiver.0.route.target(),
-                    TEXT,
-                    None,
-                    RequestIdentity::call(REQUEST_ID),
-                )
-                .await
-                .unwrap();
-            let consumed = recorder.seen().remove(0);
-            receiver.settle_consumed(&consumed.key, HOOK);
-            host.0.bytes.store(MAX_PROCESS_BYTES, Ordering::Release);
-            receiver.release_consumed(&consumed.delivery).await.unwrap();
-            host.0.bytes.store(0, Ordering::Release);
-            assert!(lock(&receiver.0.state).inbox.is_empty());
-            assert_eq!(
-                recorded(&receiver, &sender).await,
-                (STATUS_DROPPED.to_owned(), Some(FULL.to_owned()))
-            );
-        });
+        assert_eq!(first.keys(), waiting);
     }
 
     #[test]
@@ -10131,10 +9763,10 @@ mod tests {
     }
 
     #[test]
-    fn hooks_answer_the_messages_they_consume() {
+    fn hooks_answer_the_messages_they_observe() {
         smol::block_on(async {
             let (_directory, _host, sender, receiver) = conversation(InboundPolicy::Auto);
-            let recorder = observe(&receiver, Recorder::taking(HOOK));
+            let recorder = observe(&receiver, Recorder::default());
             let sent = sender
                 .send(
                     &receiver.0.route.target(),
@@ -10144,9 +9776,9 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            let consumed = recorder.seen().remove(0);
-            let ObservedSender::Session { handle } = &consumed.sender else {
-                panic!("expected a session sender, got {:?}", consumed.sender);
+            let observed = recorder.seen().remove(0);
+            let ObservedSender::Session { handle } = &observed.sender else {
+                panic!("expected a session sender, got {:?}", observed.sender);
             };
             let origin = SendOrigin::Hook(HOOK.into());
             let reply = receiver
@@ -10154,7 +9786,7 @@ mod tests {
                     &origin,
                     handle,
                     REPLY_TEXT,
-                    Some(&consumed.key),
+                    Some(&observed.key),
                     RequestIdentity::call(REPLY_REQUEST_ID),
                 )
                 .await

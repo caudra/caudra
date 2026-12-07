@@ -105,10 +105,10 @@ impl Messaging for PeerSession {
 /// Every hook whose triggers match a message observes it. A hook never takes the message from
 /// the model.
 impl MessageObserver for Observer {
-    fn observe(&self, message: &ObservedMessage) -> Option<String> {
+    fn observe(&self, message: &ObservedMessage) {
         let watching = self.watching.load();
         if watching.armed.is_empty() {
-            return None;
+            return;
         }
         if let Some(finished) = &message.commission {
             self.commission_finished(&watching, finished);
@@ -125,7 +125,7 @@ impl MessageObserver for Observer {
             })
             .collect();
         let EventDetail::MessageReceived(detail) = event else {
-            return None;
+            return;
         };
         if !matches.is_empty() {
             let observed = Observed {
@@ -137,7 +137,6 @@ impl MessageObserver for Observer {
                 .commands
                 .try_send(Command::Observed(Box::new(observed)));
         }
-        None
     }
 }
 
