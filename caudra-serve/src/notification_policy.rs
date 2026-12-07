@@ -27,7 +27,7 @@ use axum::extract::{Path as RoutePath, State};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, put};
 use axum::{Extension, Json, Router};
-use caudra_storage::id::SessionId;
+use caudra_storage::id::{Node, SessionId, canonical_id};
 use http::StatusCode;
 use jiff::Timestamp;
 use jiff::civil::Date;
@@ -39,7 +39,6 @@ use crate::auth::Principal;
 use crate::device_sessions::{MAX_NODE_BYTES, MarksRefusal, NOT_A_NODE, NOT_A_SESSION, SIGNED_OUT};
 use crate::devices::{DeviceId, off_workers};
 use crate::lifetime::Lifetime;
-use crate::node::canonical_node;
 use crate::routes::AppState;
 
 pub(crate) const NOTIFICATIONS_PATH: &str = "/api/devices/self/notifications";
@@ -280,7 +279,7 @@ async fn set_session(
     RoutePath((node, session)): RoutePath<(String, String)>,
     setting: Result<Json<SessionSetting>, JsonRejection>,
 ) -> Response {
-    let node = canonical_node(&node);
+    let node = canonical_id::<Node>(&node);
     let id = match device(principal) {
         Ok(id) => id,
         Err(refusal) => return refusal.into_response(),

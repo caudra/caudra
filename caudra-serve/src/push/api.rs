@@ -46,7 +46,7 @@ use axum::extract::{Path, Query, State};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Extension, Json, Router};
-use caudra_storage::id::SessionId;
+use caudra_storage::id::{Node, SessionId, canonical_id};
 use http::StatusCode;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
@@ -59,7 +59,6 @@ use super::{Delivery, Message, Registration, Urgency, WebPush};
 use crate::auth::Principal;
 use crate::devices::{DeviceId, off_workers};
 use crate::lifetime::Lifetime;
-use crate::node::canonical_node;
 use crate::routes::AppState;
 
 pub(crate) const VAPID_PATH: &str = "/api/push/vapid";
@@ -549,7 +548,7 @@ async fn follow(
     Extension(principal): Extension<Principal>,
     Path((node, session)): Path<(String, String)>,
 ) -> Response {
-    let node = canonical_node(&node);
+    let node = canonical_id::<Node>(&node);
     let device = match follower(&state, principal) {
         Ok(device) => device,
         Err(refusal) => return refusal.into_response(),
@@ -587,7 +586,7 @@ async fn unfollow(
     Path((node, session)): Path<(String, String)>,
     Query(query): Query<UnfollowQuery>,
 ) -> Response {
-    let node = canonical_node(&node);
+    let node = canonical_id::<Node>(&node);
     let device = match follower(&state, principal) {
         Ok(device) => device,
         Err(refusal) => return refusal.into_response(),

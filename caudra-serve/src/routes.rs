@@ -12,6 +12,7 @@ use axum::{Extension, Json, Router};
 use caudra_docs::DocsLibrary;
 use caudra_integrations::Hub;
 use caudra_link::Acting;
+use caudra_storage::id::{Node as NodeKind, canonical_id};
 use http::header::InvalidHeaderValue;
 use http::header::{
     ACCEPT_RANGES, ALLOW, AUTHORIZATION, CACHE_CONTROL, CONNECTION, CONTENT_DISPOSITION,
@@ -67,7 +68,6 @@ use crate::mail_tokens;
 use crate::manage::{self, settings};
 use crate::node::{
     Caller, FRAME_ROUTES, FRAMES_PREFIX, NODES_PREFIX, Node, NodeLookup, Nodes, SELF_NODE,
-    canonical_node,
 };
 use crate::notification_policy;
 use crate::pairing::{self, DEVICE_INVITATION_PATH, DEVICE_INVITATIONS_PATH};
@@ -761,7 +761,7 @@ pub(crate) async fn reach(
         tracing::debug!(service = ?selection.service, "{NO_CREDENTIAL_REFUSED}");
         return Err(Box::new(auth::unauthorized()));
     };
-    let id = canonical_node(id);
+    let id = canonical_id::<NodeKind>(id);
     let refusal = match (nodes.lookup(&id, selection).await, requester.credentialed()) {
         (NodeLookup::Found(node, scopes), _) => {
             let target = Target {
@@ -1130,13 +1130,6 @@ mod tests {
         let info: serde_json::Value = serde_json::from_str(&reply.body).unwrap();
         let own = link::own_node_id(&server.state_dir).unwrap();
         assert_eq!(info[NODE_ID_FIELD].as_str(), Some(own.as_str()));
-    }
-
-    #[test]
-    fn info_without_a_link_key_names_no_node_id() {
-        let info = serde_json::to_value(ServerInfo::default()).unwrap();
-
-        assert!(info.get(NODE_ID_FIELD).is_none(), "{info}");
     }
 
     #[test]

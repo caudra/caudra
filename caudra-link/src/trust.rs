@@ -782,14 +782,14 @@ mod tests {
         )
         .unwrap();
 
-        trust.set_management(UNKNOWN, Management::Managing).unwrap();
+        let id = hub.identity.node_id().to_string();
+
+        trust.set_management(&id, Management::Managing).unwrap();
 
         let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         assert_eq!(saved[VERSION_FIELD], HUBS_VERSION);
-        assert_eq!(
-            saved[HUBS_FIELD][0][ID_FIELD],
-            hub.identity.node_id().to_string()
-        );
+        assert_eq!(saved[HUBS_FIELD][0][ID_FIELD], id);
+        assert_eq!(trust.list().unwrap()[0].management, Management::Managing);
     }
 
     #[test]

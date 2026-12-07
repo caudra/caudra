@@ -31,7 +31,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, put};
 use axum::{Extension, Json, Router};
 use caudra_storage::atomic_write_permissions;
-use caudra_storage::id::{Node, SessionId, deserialize_canonical};
+use caudra_storage::id::{Node, SessionId, canonical_id, deserialize_canonical};
 use http::StatusCode;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
@@ -41,7 +41,6 @@ use crate::ServeError;
 use crate::auth::Principal;
 use crate::devices::{DeviceId, off_workers};
 use crate::lifetime::Lifetime;
-use crate::node::canonical_node;
 use crate::notification_policy::{DevicePolicy, SessionPolicy};
 use crate::routes::AppState;
 
@@ -473,7 +472,7 @@ async fn look(
     Extension(lifetime): Extension<Lifetime>,
     RoutePath((node, session)): RoutePath<(String, String)>,
 ) -> Response {
-    let node = canonical_node(&node);
+    let node = canonical_id::<Node>(&node);
     let id = match device(principal) {
         Ok(id) => id,
         Err(refusal) => return refusal.into_response(),

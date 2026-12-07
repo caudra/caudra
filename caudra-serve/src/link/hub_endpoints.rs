@@ -25,6 +25,7 @@ use caudra_link::control::{
 use caudra_link::identity::Locator;
 use caudra_providers::credentials::hub::key_digest;
 use caudra_storage::StateDir;
+use caudra_storage::id::{Node, canonical_id};
 use http::{HeaderMap, StatusCode};
 use serde::{Deserialize, Serialize};
 
@@ -35,7 +36,6 @@ use super::hub_credentials::{
 use super::hub_providers::{Exports, REFERENCE_KIND};
 use super::{LinkHub, blocking};
 use crate::auth::Principal;
-use crate::node::canonical_node;
 use crate::precondition::{if_match_counter, refused, with_etag};
 use crate::routes::AppState;
 
@@ -489,7 +489,7 @@ async fn fleet(State(state): State<Arc<AppState>>) -> Response {
 
 /// `GET /api/nodes/{id}/hub-models`.
 async fn read(State(state): State<Arc<AppState>>, UrlPath(id): UrlPath<String>) -> Response {
-    let id = canonical_node(&id);
+    let id = canonical_id::<Node>(&id);
     let links = match super::api::links(&state) {
         Ok(links) => Arc::clone(links),
         Err(refusal) => return *refusal,
@@ -508,7 +508,7 @@ async fn replace(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let id = canonical_node(&id);
+    let id = canonical_id::<Node>(&id);
     let links = match super::api::links(&state) {
         Ok(links) => Arc::clone(links),
         Err(refusal) => return *refusal,

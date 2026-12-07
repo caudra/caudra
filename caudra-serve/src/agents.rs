@@ -17,7 +17,7 @@ use caudra_storage::agents::{
     Agent, AgentDefinition, AgentError, AgentRegistry, AliasBinding, ConversationBinding,
     Lifecycle, NewAgent, Resolution, Revision,
 };
-use caudra_storage::id::AgentId;
+use caudra_storage::id::{AgentId, Node, canonical_id};
 use caudra_storage::sessions::{PermissionMode, StoredInboundPolicy, StoredMode};
 use http::{Method, StatusCode};
 use serde::de::DeserializeOwned;
@@ -27,7 +27,6 @@ use serde_json::Value;
 use crate::client::Client;
 use crate::link::{MAIL_OFF, local_hub, now_ms};
 use crate::mail_ingress::{MailError, MailIngress, service};
-use crate::node::canonical_node;
 use crate::routes::AppState;
 use crate::{ServeError, ServeRecord};
 
@@ -195,7 +194,7 @@ async fn create(
     let hub = mail.node.id.clone();
     let node = request
         .node
-        .map_or_else(|| hub.clone(), |node| canonical_node(&node));
+        .map_or_else(|| hub.clone(), |node| canonical_id::<Node>(&node));
     let pinnable = match state.nodes.links() {
         Ok(links) => links.pins_agents_to(&node).await,
         Err(_) => node == hub,

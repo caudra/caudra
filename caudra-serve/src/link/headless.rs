@@ -25,6 +25,7 @@ use caudra_link::{
 use caudra_providers::credentials::hub::{HubLeases, install_hub_leases};
 use caudra_storage::StateDir;
 use caudra_storage::backups::back_up_link;
+use caudra_storage::id::{Node as NodeKind, canonical_id};
 use caudra_storage::private_file::PrivateFileError;
 use caudra_storage::sessions::PermissionMode;
 use futures_util::StreamExt;
@@ -56,7 +57,7 @@ use crate::instance::SERVE_DIRECTORY;
 use crate::instance::{SOCKET_DIRECTORY, SOCKET_FILE};
 use crate::manage::credentials::{self, Credentials};
 use crate::manage::mcp::McpSignIns;
-use crate::node::{FRAMES_PREFIX, LocalNode, Node, NodeState, canonical_node};
+use crate::node::{FRAMES_PREFIX, LocalNode, Node, NodeState};
 use crate::projects::Changing;
 use crate::roots::Roots;
 use crate::take_over::TakeOvers;
@@ -437,7 +438,7 @@ fn lines(pins: Vec<HubPin>, line: impl Fn(&HubPin) -> String) -> Result<String, 
 
 /// The pin `name` names, by id or else by its one label.
 pub(super) fn named<'a>(pins: &'a [HubPin], name: &str) -> Result<&'a HubPin, NodeError> {
-    let id = canonical_node(name);
+    let id = canonical_id::<NodeKind>(name);
     if let Some(pin) = pins.iter().find(|pin| pin.id == id) {
         return Ok(pin);
     }

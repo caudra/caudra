@@ -19,6 +19,7 @@ use caudra_link::control::{Control, Message, Policy};
 use caudra_link::identity::{Locator, random_id};
 use caudra_link::{Channel, ChannelKind, CloseCode, Link, OpenHeader, Responder};
 use caudra_storage::StateDir;
+use caudra_storage::id::{Node, canonical_id};
 use futures_lite::future;
 use futures_lite::io::{AsyncRead, AsyncWrite, split};
 use futures_util::FutureExt;
@@ -31,7 +32,6 @@ use super::dial::Hub;
 use super::headless::host_label;
 use super::{LOCAL_LABEL, LinkHub, NodeKind, blocking};
 use crate::access::{Action, Requester, Resource, Target, authorize};
-use crate::node::canonical_node;
 
 /// Frames of one channel whose work runs at once, past which the hub reads
 /// no more of its frames until some of that work ends.
@@ -373,7 +373,7 @@ pub(super) fn mail_hub<'a>(
     local_runs: bool,
 ) -> Result<Option<&'a Hub>, &'static str> {
     if let Some(name) = named {
-        let named_id = canonical_node(name);
+        let named_id = canonical_id::<Node>(name);
         return hubs
             .iter()
             .find(

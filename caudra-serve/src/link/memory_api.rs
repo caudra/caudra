@@ -10,6 +10,7 @@ use axum::routing::{get, put};
 use axum::{Json, Router};
 use caudra_agent::memory::store::MemoryError;
 use caudra_agent::memory::sync::{HubSync, SyncError};
+use caudra_storage::id::{Node, canonical_id};
 use caudra_storage::memory_collections::Collection;
 use http::StatusCode;
 use serde::{Deserialize, Serialize};
@@ -18,7 +19,6 @@ use tokio::task;
 use super::LinkHub;
 #[cfg(test)]
 use super::hub_credentials::Pause;
-use crate::node::canonical_node;
 use crate::routes::AppState;
 
 pub(crate) const COLLECTIONS_PATH: &str = "/api/memory/collections";
@@ -175,7 +175,7 @@ async fn share(
     State(state): State<Arc<AppState>>,
     Path((collection, node)): Path<(String, String)>,
 ) -> Result<StatusCode, Refusal> {
-    change(&state, &collection, canonical_node(&node), true).await
+    change(&state, &collection, canonical_id::<Node>(&node), true).await
 }
 
 /// `DELETE /api/memory/collections/{collection}/members/{node}`: stops
@@ -184,7 +184,7 @@ async fn unshare(
     State(state): State<Arc<AppState>>,
     Path((collection, node)): Path<(String, String)>,
 ) -> Result<StatusCode, Refusal> {
-    change(&state, &collection, canonical_node(&node), false).await
+    change(&state, &collection, canonical_id::<Node>(&node), false).await
 }
 
 async fn change(

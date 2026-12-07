@@ -12,7 +12,7 @@ use snow::{
     params::DHChoice,
     resolvers::{CryptoResolver, DefaultResolver},
 };
-use std::{fmt, fs::File, path::Path};
+use std::{array, fmt, fs::File, path::Path};
 
 use crate::{LinkError, Result};
 
@@ -146,7 +146,7 @@ impl PublicIdentity {
 /// The id of the node whose key has the fingerprint `fingerprint`, such as
 /// the hub an invitation pins.
 pub(crate) fn fingerprint_node_id(fingerprint: &PublicKey) -> NodeId {
-    NodeId::from_bytes(*fingerprint.0.first_chunk().expect("SHA256 size"))
+    NodeId::from_bytes(array::from_fn(|index| fingerprint.0[index]))
 }
 
 pub struct NodeIdentity {

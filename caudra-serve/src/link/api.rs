@@ -18,6 +18,7 @@ use caudra_link::control::{NodeLabel, Policy, ProcessKind};
 use caudra_link::invitation::INVITATION_TTL;
 use caudra_link::transport::WebSocketTransport;
 use caudra_link::{LinkError, Session};
+use caudra_storage::id::{Node, canonical_id};
 use http::StatusCode;
 use serde::{Deserialize, Serialize};
 use url::{Url, form_urlencoded};
@@ -33,7 +34,6 @@ use crate::auth::Principal;
 use crate::instance::HTTP_SCHEME;
 use crate::interfaces::PairInterface;
 use crate::lifetime::Lifetime;
-use crate::node::canonical_node;
 use crate::qr::{self, QrView};
 use crate::route::{Route, RoutePath, RouteTransport};
 use crate::routes::{AppState, MANAGED_A_NODE};
@@ -327,7 +327,7 @@ async fn change(
     Path(id): Path<String>,
     Json(change): Json<NodeChange>,
 ) -> Response {
-    let id = canonical_node(&id);
+    let id = canonical_id::<Node>(&id);
     let links = match links(&state) {
         Ok(links) => links,
         Err(refusal) => return *refusal,
@@ -352,7 +352,7 @@ async fn revoke(
     Extension(principal): Extension<Principal>,
     Path(id): Path<String>,
 ) -> Response {
-    let id = canonical_node(&id);
+    let id = canonical_id::<Node>(&id);
     let links = match links(&state) {
         Ok(links) => links,
         Err(refusal) => return *refusal,
@@ -377,7 +377,7 @@ async fn remove(
     Extension(principal): Extension<Principal>,
     Path(id): Path<String>,
 ) -> Response {
-    let id = canonical_node(&id);
+    let id = canonical_id::<Node>(&id);
     let links = match links(&state) {
         Ok(links) => links,
         Err(refusal) => return *refusal,

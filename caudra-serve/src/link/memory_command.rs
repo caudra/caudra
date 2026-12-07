@@ -8,6 +8,7 @@ use std::fmt::Write as _;
 
 use caudra_agent::memory::sync::{self, HubSync, SyncError, tell_changed};
 use caudra_storage::StateDir;
+use caudra_storage::id::{Node, canonical_id};
 use caudra_storage::memory_collections::{Collection, CollectionError};
 use caudra_storage::memory_journal::{MemoryJournal, MemoryJournalError};
 use caudra_storage::memory_sync::Membership;
@@ -17,7 +18,6 @@ use super::LinkStore;
 use super::headless::{NodeError, named};
 use super::registry::NodeRegistry;
 use crate::instance::SERVE_DIRECTORY;
-use crate::node::canonical_node;
 
 const NOTHING_LINE: &str = "No memory collection is shared from this machine or offered to it.";
 const SHARED_HEADING: &str = "Shared with nodes:";
@@ -119,7 +119,7 @@ pub fn share_collection(
     node: &str,
     member: bool,
 ) -> Result<String, CollectionsError> {
-    let node = &canonical_node(node);
+    let node = &canonical_id::<Node>(node);
     let collection = Collection::new(collection)?;
     let sync = HubSync::open(state.clone())?;
     if !member {
