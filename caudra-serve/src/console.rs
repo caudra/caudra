@@ -25,6 +25,8 @@ const PAIR_EXPIRED: &str =
     "The links for other devices expired. Run caudra serve pair for fresh ones.";
 const PAIR_CANCELLED: &str = "Signing out every device spent the links for other devices. Run caudra serve pair for fresh ones.";
 const PAIR_ANOTHER: &str = "Run caudra serve pair to sign in another device.";
+pub(crate) const INDENT: &str = "  ";
+const COLUMN_GAP: &str = "  ";
 
 static CONSOLE: Mutex<Console> = Mutex::new(Console {
     ready: None,
@@ -264,6 +266,24 @@ pub(crate) fn unpin() {
     console().pinned = None;
 }
 
+/// `rows` as indented lines, each label padded to the widest, and each value
+/// after a label's first on a line of its own, under the first.
+pub(crate) fn aligned(rows: &[(&str, Vec<String>)]) -> Vec<String> {
+    let width = rows
+        .iter()
+        .map(|(label, _)| label.chars().count())
+        .max()
+        .unwrap_or_default();
+    rows.iter()
+        .flat_map(|(label, values)| {
+            values.iter().enumerate().map(move |(index, value)| {
+                let label = if index == 0 { label } else { "" };
+                format!("{INDENT}{label:<width$}{COLUMN_GAP}{value}")
+            })
+        })
+        .collect()
+}
+
 fn write_line(stdout: &mut Stdout, line: impl Display) {
     if let Err(error) = writeln!(stdout, "{line}") {
         tracing::debug!(%error, "terminal output lost");
@@ -331,6 +351,23 @@ mod tests {
     #[test_case("\x1b[30;107mabcd\x1b[0m", 4, 1 ; "colour_escapes_take_no_columns")]
     fn screen_takes_a_row_per_line_and_per_wrap(text: &str, columns: u16, rows: u16) {
         assert_eq!(screen_rows(text, columns), rows);
+    }
+
+    #[test]
+    fn aligned_rows_put_each_further_value_under_the_first() {
+        let rows = [
+            ("Hubs", vec!["box:443".to_owned(), "laptop:443".to_owned()]),
+            ("Reaches", vec!["/work".to_owned()]),
+        ];
+
+        assert_eq!(
+            aligned(&rows),
+            [
+                "  Hubs     box:443",
+                "           laptop:443",
+                "  Reaches  /work"
+            ]
+        );
     }
 
     fn pairing(name: &str) -> PairingId {

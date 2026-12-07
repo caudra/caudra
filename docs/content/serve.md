@@ -1300,7 +1300,17 @@ caudra node --root ~/projects
 
 An invitation pairs one node, once. When the hub refuses one because it expired or another node used it, `caudra link` says so and exits with code 1. On a machine already paired with that hub, it says that the machine needs no invitation and serves the hub all the same.
 
-`caudra node` links to every paired hub that has not revoked it, or to each hub a `--hub` names by id or label. `--name` gives the name a hub lists this machine under, and the machine's host name is the default. A hub takes the name on the node's first link, and a **Rename** on the hub wins over it. It prints `Caudra node ready`, a `Linking to` line for each hub, and the directories its hubs may reach, then runs until you stop it. Both commands are experimental and need `serve = true` under [`[experimental]`](/docs/configuration/#experimental-features).
+`caudra node` links to every paired hub that has not revoked it, or to each hub a `--hub` names by id or label. `--name` gives the name a hub lists this machine under, and the machine's host name is the default. A hub takes the name on the node's first link, and a **Rename** on the hub wins over it. It prints `Caudra node ready`, then the hubs it links to and the directories they may reach, and a `Linked to` line each time a link opens. It runs until you stop it:
+
+```text
+Caudra node ready
+  Hubs     box
+           the Caudra server of this machine
+  Reaches  /home/me/projects
+Linked to hub box
+```
+
+Both commands are experimental and need `serve = true` under [`[experimental]`](/docs/configuration/#experimental-features).
 
 The node serves each hub its sessions, projects, files, search, terminals, and browser. A hub starts sessions, adds projects, opens terminals, and opens `file:` URLs only under the node's roots. These are the roots of its [link limits](#link-limits). Each `--root` replaces the machine's own roots for that process, and when no roots are set, the directory `caudra node` starts in is the root. The node resolves each path, symlinks included, before it checks it, so neither `..` nor a symlink leads out. DevTools does not open for a hub, since it can read any file. A session that a hub starts or changes runs in at most the limits' `max_permission_mode`, which is `auto` by default. A hub that asks for more gets an error with the reason, and `caudra serve --yolo` on the hub never raises it. With `allow_new_sessions` off, a hub reaches only the sessions the node already runs. A service that the limits leave out answers `403` with `{"error": "This machine does not serve it to hubs: its link limits leave out terminal"}`, naming the service.
 

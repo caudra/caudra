@@ -50,6 +50,7 @@ use super::{hello, now_ms};
 use crate::acp_socket::{SOCKET_LIMITS, Sockets};
 use crate::auth::{Auth, Secret};
 use crate::browser::{self, Browsers};
+use crate::console::aligned;
 use crate::devices::Devices;
 use crate::instance::SERVE_DIRECTORY;
 #[cfg(unix)]
@@ -73,8 +74,8 @@ pub const NODE_READY_LINE: &str = "Caudra node ready";
 pub const NO_PAIRED_HUB_LINE: &str = "No hub is paired with this machine. On the hub, run caudra serve pair --node, then run the caudra link command it prints here.";
 const THREAD_NAME: &str = "caudra-node";
 const WORKER_THREADS: usize = 2;
-const LINKING_LINE: &str = "Linking to";
-const ROOTS_LINE: &str = "Hubs reach sessions, files, and terminals under";
+const HUBS_LABEL: &str = "Hubs";
+const REACHES_LABEL: &str = "Reaches";
 const REVOKED_LINE: &str = "revoked this machine, so caudra node no longer dials it";
 const REMOVED_LINE: &str = "removed this machine, so caudra node no longer dials it. A new invitation from it pairs it again";
 const FORGOTTEN_LINE: &str = "was removed with caudra link remove, so its link closed";
@@ -799,26 +800,29 @@ impl HeadlessNode {
         LinkedProcess::start(store, parts, ProcessKind::Headless).map(Self)
     }
 
-    /// What a started node prints: [`NODE_READY_LINE`], each hub it links
-    /// to, and where those hubs may reach.
+    /// What a started node prints: [`NODE_READY_LINE`], then the hubs it
+    /// links to and the directories those hubs reach, aligned.
     pub fn ready_lines(&self) -> String {
-        let mut lines = vec![NODE_READY_LINE.to_owned()];
-        lines.extend(
-            self.0
-                .control
-                .hubs()
-                .iter()
-                .map(|hub| format!("{LINKING_LINE} {hub}")),
-        );
-        let roots: Vec<String> = self
+        let hubs = self
+            .0
+            .control
+            .hubs()
+            .iter()
+            .map(|hub| hub.name().to_owned())
+            .collect();
+        let roots = self
             .0
             .roots
             .paths()
             .iter()
             .map(|root| root.display().to_string())
             .collect();
-        lines.push(format!("{ROOTS_LINE} {}", roots.join(", ")));
-        lines.join("\n")
+        let rows = aligned(&[(HUBS_LABEL, hubs), (REACHES_LABEL, roots)]);
+        [NODE_READY_LINE.to_owned()]
+            .into_iter()
+            .chain(rows)
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 
     /// Blocks until a stop is requested, every hub it paired with revoked
