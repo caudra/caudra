@@ -144,7 +144,7 @@ pub struct SessionControls {
     /// is set.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub hook_turns: BTreeMap<String, TurnWindow>,
-    /// Hook-started turns since the last human input.
+    /// Turns hook messages started since the last human input or met hook goal.
     #[serde(default)]
     pub unattended: UnattendedTurns,
     #[serde(default)]

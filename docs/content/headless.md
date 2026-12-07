@@ -414,7 +414,7 @@ Both controls answer with `controls`. Its `controls.pause` holds the pause with 
    "turns_per_hour":6,"max_unattended_turns":3,"blockers":[]}}}}}
 ```
 
-`unattended.count` is the turn count that `max_unattended_turns` caps. `delivery_backoff.errors` counts the hook runs that ended in error since the last successful run or human input. `delivery_backoff.until` is when the next delivery may start. `turn_window.turns` holds the start times of the hook turns in the rolling hour that `turns_per_hour` caps, and `blockers` lists what keeps the session from settling.
+`unattended.count` is the turn count that `max_unattended_turns` caps. `unattended.hook_goal` holds the condition of the last goal a hook set, until that goal ends. When it ends met, the count goes back to 0. `delivery_backoff.errors` counts the hook runs that ended in error since the last successful run or human input. `delivery_backoff.until` is when the next delivery may start. `turn_window.turns` holds the start times of the hook turns in the rolling hour that `turns_per_hour` caps, and `blockers` lists what keeps the session from settling.
 
 Closing stdin never pauses hooks. Once it closes, no hook run starts. Hooks stop before the rest of the session's work, and firings still running end as `interrupted`. The session is then saved with any pause and its limit counters, and `--resume <ID>` restores both, so a session closed while paused stays paused until the next human input or `hook_resume`.
 

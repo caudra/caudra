@@ -223,7 +223,7 @@ SDK clients engage with `autopilot_start`, stop with `autopilot_stop`, and read 
 - `goal_finished` events carry `autopilot`, which is true when the goal was autopilot's.
 - `needs_input` fires with kind `autopilot` when the delegate leaves an item to you. It is in the default inputs. While the delegate decides, nothing fires.
 - `set_goal()` fails with `goal_owned_by_autopilot` while autopilot owns the goal, even with `replace: true`.
-- Delegate answers and autopilot turns never count as your input, so they neither lift the hook pause nor reset the count for `max_unattended_turns`.
+- Delegate answers and autopilot turns never count as your input, so they neither lift the hook pause nor reset the count for `max_unattended_turns`. A goal a hook set resets that count when it ends met.
 
 See [Hooks](/docs/hooks/#autopilot) for the details.
 

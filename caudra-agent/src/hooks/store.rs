@@ -641,6 +641,7 @@ pub fn stored_controls(controls: &SessionControls, mut armed: Vec<String>) -> St
             .collect(),
         unattended: StoredUnattendedTurns {
             count: controls.unattended.count,
+            hook_goal: controls.unattended.hook_goal.clone(),
         },
         delivery_backoff: StoredDeliveryBackoff {
             errors: controls.delivery_backoff.errors,
@@ -678,6 +679,7 @@ pub fn session_controls(stored: StoredHookControls) -> (SessionControls, Vec<Str
             .collect(),
         unattended: UnattendedTurns {
             count: stored.unattended.count,
+            hook_goal: stored.unattended.hook_goal,
         },
         delivery_backoff: DeliveryBackoff {
             errors: stored.delivery_backoff.errors,
@@ -890,6 +892,7 @@ mod tests {
     const BACKOFF_UNTIL: i64 = 1_700_000_200_000;
     const DEFER_UNTIL: i64 = 4_102_444_800_000;
     const UNATTENDED: u32 = 3;
+    const HOOK_GOAL: &str = "the tests pass";
     const BACKOFF_ERRORS: u32 = 2;
     const MAPPING_ROUND_TRIPS: &str = "every variant must map to storage and back to itself";
     const SPELLINGS_AGREE: &str = "the read model must spell a variant as storage's CHECK does";
@@ -1080,7 +1083,10 @@ mod tests {
                     turns: vec![ACTED_AT],
                 },
             )]),
-            unattended: UnattendedTurns { count: UNATTENDED },
+            unattended: UnattendedTurns {
+                count: UNATTENDED,
+                hook_goal: Some(HOOK_GOAL.into()),
+            },
             delivery_backoff: DeliveryBackoff {
                 errors: BACKOFF_ERRORS,
                 until: Some(BACKOFF_UNTIL),

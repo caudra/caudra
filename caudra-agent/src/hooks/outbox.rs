@@ -7,7 +7,7 @@ use std::collections::{HashMap, VecDeque};
 use std::mem;
 
 use caudra_config::HooksConfig;
-use caudra_hooks::event::TurnOutcome;
+use caudra_hooks::event::{GoalVerdict, TurnOutcome};
 use caudra_hooks::host::{ActionKind, DeliveryMode};
 use caudra_hooks::request::{DeliveryGate, GoalClaim, OutboxClaim};
 use caudra_hooks::snapshot::{
@@ -236,15 +236,12 @@ impl Outbox {
             return None;
         }
         let starts_turn = starts_turn(gate.mode, gate.settled);
-        if starts_turn && self.limit_wait(gate.now).is_some() {
-            return None;
-        }
         self.items
             .iter()
             .find(|pending| {
                 matches!(pending.completion, Completion::Finished(_))
                     && if starts_turn {
-                        self.budget_wait(&pending.item.hook, gate.now).is_none()
+                        self.turn_wait(&pending.item, gate.now).is_none()
                     } else {
                         pending.item.delivery == DeliveryMode::Guide
                     }
@@ -252,8 +249,8 @@ impl Outbox {
             .map(|pending| (pending.item.fire_id.clone(), pending.item.seq))
     }
 
-    /// Hands the item over: a claim that starts a turn counts against the turn rate and the
-    /// unattended cap.
+    /// Hands the item over: a claim that starts a turn counts against the turn rate, and a
+    /// message that starts one also against the unattended cap. A goal claim notes the goal.
     pub(super) fn claim(
         &mut self,
         fire_id: &str,
@@ -277,8 +274,13 @@ impl Outbox {
                     .record(gate.now);
             }
             self.controls.turn_window.record(gate.now);
-            self.controls.unattended.record();
+            if counts_unattended(&pending.item) {
+                self.controls.unattended.record();
+            }
             self.started_turn = true;
+        }
+        if let Some(goal) = &pending.goal {
+            self.controls.unattended.goal_set(&goal.condition);
         }
         self.period.push((fire_id.to_owned(), seq));
         Some(OutboxClaim {
@@ -342,6 +344,17 @@ impl Outbox {
         self.controls.pause.take()
     }
 
+    /// The goal a hook set ending met resets the unattended count as human input would. The
+    /// latch stays for a person to lift, and the clean run that met the goal reset the backoff.
+    /// A stalled goal stays active.
+    pub(super) fn goal_finished(&mut self, condition: &str, verdict: GoalVerdict) {
+        if verdict != GoalVerdict::Stalled {
+            self.controls
+                .unattended
+                .goal_ended(condition, verdict == GoalVerdict::Met);
+        }
+    }
+
     pub(super) fn view(&self) -> SessionControlsView {
         SessionControlsView {
             controls: self.controls.clone(),
@@ -403,23 +416,27 @@ impl Outbox {
             return Some(reason);
         }
         if starts_turn(item.delivery, gate.settled)
-            && let Some(reason) = self
-                .limit_wait(now)
-                .or_else(|| self.budget_wait(&item.hook, now))
+            && let Some(reason) = self.turn_wait(item, now)
         {
             return Some(reason);
         }
         item.expires_at.map(|at| WaitReason::ExpiresAt { at })
     }
 
+    /// The limit that holds back the turn `item` would start: the session's, then its hook's.
+    fn turn_wait(&self, item: &OutboxItem, now: i64) -> Option<WaitReason> {
+        self.limit_wait(item, now)
+            .or_else(|| self.budget_wait(&item.hook, now))
+    }
+
     /// The session-wide limits on turns that hooks start.
-    fn limit_wait(&self, now: i64) -> Option<WaitReason> {
+    fn limit_wait(&self, item: &OutboxItem, now: i64) -> Option<WaitReason> {
         let controls = &self.controls;
         if let Err(until) = controls.turn_window.check(self.turns_per_hour, now) {
             return Some(WaitReason::TurnRateFull { until });
         }
         let cap = self.max_unattended_turns;
-        if !controls.unattended.check(cap) {
+        if counts_unattended(item) && !controls.unattended.check(cap) {
             return Some(WaitReason::UnattendedCap { cap });
         }
         controls
@@ -496,6 +513,12 @@ fn starts_turn(mode: DeliveryMode, settled: bool) -> bool {
     mode == DeliveryMode::Settled || settled
 }
 
+/// A goal a hook sets runs under the goal's and autopilot's own limits, so neither it nor its
+/// continuations count toward the unattended cap. Only a message's turn does.
+fn counts_unattended(item: &OutboxItem) -> bool {
+    item.kind != ActionKind::SetGoal
+}
+
 fn settled_gate(now: i64) -> DeliveryGate {
     DeliveryGate {
         mode: DeliveryMode::Settled,
@@ -561,6 +584,8 @@ mod tests {
     const FENCED: &str = "an attachment must not be able to close its block";
     const BUDGET_KEPT: &str = "arming a hook again must not refill its turn budget";
     const AGED_OUT: &str = "a hook's turns must be forgotten once they leave the rolling hour";
+    const GOAL_PASSES_CAP: &str = "the unattended cap must not hold a hook's goal";
+    const LATCH_KEPT: &str = "a goal ending must leave the latch for a person to lift";
 
     fn message(text: &str, delivery: DeliveryMode, expires: bool) -> Value {
         ActionRequest::Message(MessageRequest {
@@ -596,6 +621,27 @@ mod tests {
             },
             NOW,
         )
+    }
+
+    fn capped() -> Outbox {
+        Outbox::new(
+            SessionControls::default(),
+            &HooksConfig {
+                max_unattended_turns: UNATTENDED_CAP,
+                ..HooksConfig::default()
+            },
+            NOW,
+        )
+    }
+
+    fn goal(condition: &str) -> Value {
+        ActionRequest::SetGoal(GoalRequest {
+            condition: condition.into(),
+            continuation_limit: None,
+            replace: false,
+            expires: None,
+        })
+        .to_journal()
     }
 
     fn gate(mode: DeliveryMode) -> DeliveryGate {
@@ -754,15 +800,7 @@ mod tests {
 
     #[test]
     fn the_unattended_cap_holds_turns_until_human_input() {
-        let mut outbox = Outbox::new(
-            SessionControls::default(),
-            &HooksConfig {
-                turns_per_hour: TURNS_PER_HOUR,
-                max_unattended_turns: UNATTENDED_CAP,
-                ..HooksConfig::default()
-            },
-            NOW,
-        );
+        let mut outbox = capped();
         for seq in 0..2 {
             let journal = message(&format!("{TEXT} {seq}"), DeliveryMode::Settled, false);
             outbox.push(pending(NAME, seq, &journal, false));
@@ -778,6 +816,100 @@ mod tests {
         );
         outbox.human_input();
         assert!(take(&mut outbox, &gate(DeliveryMode::Settled)).is_some());
+    }
+
+    #[test]
+    fn a_hook_goal_passes_the_unattended_cap_and_leaves_its_count() {
+        let mut outbox = capped();
+        outbox.push(pending(
+            NAME,
+            0,
+            &message(TEXT, DeliveryMode::Settled, false),
+            false,
+        ));
+        outbox.push(pending(NAME, 1, &goal(GOAL), false));
+        outbox.push(pending(
+            NAME,
+            2,
+            &message(OTHER_TEXT, DeliveryMode::Settled, false),
+            false,
+        ));
+        assert_eq!(
+            take(&mut outbox, &gate(DeliveryMode::Settled)).map(|claim| claim.text),
+            Some(TEXT.to_owned())
+        );
+
+        let claim = take(&mut outbox, &gate(DeliveryMode::Settled)).unwrap();
+
+        assert!(claim.goal.is_some(), "{GOAL_PASSES_CAP}");
+        assert_eq!(outbox.controls.unattended.count, UNATTENDED_CAP);
+        assert_eq!(
+            outbox.controls.unattended.hook_goal.as_deref(),
+            Some(GOAL.trim())
+        );
+        assert!(take(&mut outbox, &gate(DeliveryMode::Settled)).is_none());
+        assert_eq!(
+            outbox.items(NOW)[0].wait,
+            Some(WaitReason::UnattendedCap {
+                cap: UNATTENDED_CAP
+            })
+        );
+    }
+
+    #[test]
+    fn hook_goals_count_toward_the_turn_rate_and_their_hook_s_budget() {
+        let mut outbox = outbox();
+        outbox.set_budget(NAME, Some(TURNS_PER_HOUR));
+        for seq in 0..=u64::from(TURNS_PER_HOUR) {
+            outbox.push(pending(NAME, seq, &goal(&format!("{GOAL} {seq}")), false));
+        }
+        for _ in 0..TURNS_PER_HOUR {
+            assert!(take(&mut outbox, &gate(DeliveryMode::Settled)).is_some());
+        }
+
+        assert!(take(&mut outbox, &gate(DeliveryMode::Settled)).is_none());
+        assert_eq!(
+            outbox.items(NOW)[0].wait,
+            Some(WaitReason::TurnRateFull {
+                until: NOW + ROLLING_WINDOW_MS
+            })
+        );
+        assert_eq!(
+            outbox.budget_until(NAME, NOW),
+            Some(NOW + ROLLING_WINDOW_MS)
+        );
+        assert_eq!(outbox.controls.unattended.count, 0);
+    }
+
+    #[test_case(GOAL, GoalVerdict::Met => (0, None); "its_goal_met_resets_the_count")]
+    #[test_case(GOAL, GoalVerdict::Impossible => (1, None); "its_goal_impossible_keeps_the_count")]
+    #[test_case(GOAL, GoalVerdict::Cleared => (1, None); "its_goal_cleared_keeps_the_count")]
+    #[test_case(GOAL, GoalVerdict::Stalled => (1, Some(GOAL.trim().to_owned())); "its_goal_stalled_stays_open")]
+    #[test_case(OTHER_TEXT, GoalVerdict::Met => (1, Some(GOAL.trim().to_owned())); "a_user_goal_met_keeps_the_count")]
+    fn only_a_met_hook_goal_resets_the_unattended_count(
+        finished: &str,
+        verdict: GoalVerdict,
+    ) -> (u32, Option<String>) {
+        let mut outbox = outbox();
+        outbox.push(pending(
+            NAME,
+            0,
+            &message(TEXT, DeliveryMode::Settled, false),
+            false,
+        ));
+        outbox.push(pending(NAME, 1, &goal(GOAL), false));
+        while take(&mut outbox, &gate(DeliveryMode::Settled)).is_some() {}
+        outbox.controls.pause = Some(PauseLatch {
+            reason: PAUSE_REASON.into(),
+            source: PauseSource::User,
+            at: NOW,
+        });
+
+        outbox.goal_finished(finished.trim(), verdict);
+
+        assert!(outbox.controls.pause.is_some(), "{LATCH_KEPT}");
+        let unattended = &outbox.controls.unattended;
+        (unattended.count, unattended.hook_goal.clone())
     }
 
     #[test]

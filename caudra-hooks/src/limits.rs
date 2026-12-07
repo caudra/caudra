@@ -118,10 +118,13 @@ impl TurnWindow {
     }
 }
 
-/// Hook-started turns since the last human input.
+/// Turns hook messages started since the last human input or met hook goal.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnattendedTurns {
     pub count: u32,
+    /// The condition of the last goal a hook set, until that goal ends.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hook_goal: Option<String>,
 }
 
 impl UnattendedTurns {
@@ -136,6 +139,22 @@ impl UnattendedTurns {
 
     pub fn reset(&mut self) {
         self.count = 0;
+    }
+
+    pub fn goal_set(&mut self, condition: &str) {
+        self.hook_goal = Some(condition.to_owned());
+    }
+
+    /// The goal `condition` ended. When a hook set it, it is forgotten, and ending `met` resets
+    /// the count.
+    pub fn goal_ended(&mut self, condition: &str, met: bool) {
+        if self.hook_goal.as_deref() != Some(condition) {
+            return;
+        }
+        self.hook_goal = None;
+        if met {
+            self.reset();
+        }
     }
 }
 
@@ -210,6 +229,8 @@ mod tests {
     const SESSION_PER_HOUR: u32 = 12;
     const TURNS_PER_HOUR: u32 = 2;
     const UNATTENDED_CAP: u32 = 2;
+    const HOOK_GOAL: &str = "the hook's goal";
+    const OTHER_GOAL: &str = "the user's goal";
     const ROUND_TRIP: &str = "limiter marks must round-trip through JSON";
 
     fn limits(cooldown: Duration, max_per_hour: u32) -> HookLimits {
@@ -371,6 +392,24 @@ mod tests {
         assert!(turns.check(UNATTENDED_CAP));
     }
 
+    #[test_case(HOOK_GOAL, true => (0, None); "its_hook_goal_met_resets_the_count")]
+    #[test_case(HOOK_GOAL, false => (UNATTENDED_CAP, None); "its_hook_goal_unmet_keeps_the_count")]
+    #[test_case(OTHER_GOAL, true => (UNATTENDED_CAP, Some(HOOK_GOAL.to_owned())); "another_goal_met_keeps_the_count")]
+    fn a_goal_ending_resets_the_count_only_when_a_hook_set_it_and_it_was_met(
+        ended: &str,
+        met: bool,
+    ) -> (u32, Option<String>) {
+        let mut turns = UnattendedTurns::default();
+        for _ in 0..UNATTENDED_CAP {
+            turns.record();
+        }
+        turns.goal_set(HOOK_GOAL);
+
+        turns.goal_ended(ended, met);
+
+        (turns.count, turns.hook_goal)
+    }
+
     #[test]
     fn the_delivery_backoff_doubles_and_resets() {
         let mut backoff = DeliveryBackoff::default();
@@ -395,6 +434,7 @@ mod tests {
         window.record(NOW);
         let mut turns = UnattendedTurns::default();
         turns.record();
+        turns.goal_set(HOOK_GOAL);
         let mut backoff = DeliveryBackoff::default();
         backoff.record_error(NOW);
         let refusal = LimitRefusal {

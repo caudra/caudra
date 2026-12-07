@@ -218,7 +218,7 @@ Caudra bundles four skill packs: pstack in `caudra-pstack/`, from [cursor/plugin
 
 The `pstack-sync` hook in `.caudra/hooks/` runs that routine once a day: it merges `main` into its own branch, pulls your cursor/plugins clone, syncs, retranslates with the skill, validates, and fast-forwards your local `main`. A hook belongs to the session that armed it and acts only while Caudra has that session open. To set it up:
 
-1. In your global `caudra.toml`, set `hooks = true` under `[experimental]`, `max_continuations = 0` under `[autopilot]`, and `max_unattended_turns = 12` under `[hooks]`. A run starts five hook turns in a row with no message from you, one goal per step and the landing request, and each retry of a landing that waits on a busy main checkout starts one more.
+1. In your global `caudra.toml`, set `hooks = true` under `[experimental]` and `max_continuations = 0` under `[autopilot]`, so one autopilot engagement lasts across days. The step goals do not count toward `[hooks] max_unattended_turns`, and each one that ends met resets that count, so only the landing request counts. When the main checkout stays busy, the third retry of the landing request waits until you send a message in the session.
 2. Create its worktree: `git worktree add ../caudra-pstack-sync -b pstack-sync main`.
 3. In that worktree, start `caudra --autopilot` in Build mode.
 4. Ask the agent to arm the `pstack-sync` hook from `.caudra/hooks/pstack-sync.ts` with the path of your main checkout and of your cursor/plugins clone. The file's first lines hold the exact `hooks.arm` call, which the agent runs in the `code` tool. Autopilot arms it without asking, and so do YOLO, Auto, and an allow rule that names `hook:pstack-sync` or `hook:*`. Otherwise a permission prompt shows the whole registration first.
@@ -248,6 +248,8 @@ await hooks.arm({
   limits: { max_turns_per_hour: 1 },
 });
 ```
+
+Each tick counts toward `[hooks] max_unattended_turns`, 3 by default, so with no message from you the fourth tick waits until you send one. For a run you leave alone longer, raise `max_unattended_turns` under `[hooks]` in your global `caudra.toml`, or send the session a message now and then.
 
 pstack's `poteto-mode` playbooks arm the same kind of tick for their audits.
 

@@ -165,7 +165,7 @@ Hooks start turns while nobody watches, so limits apply to each firing, each hoo
 
 **Each hook** fires at most `max_per_hour` times in a rolling hour, 12 by default, and never more than `[hooks] max_per_hour`. `cooldown`, such as `"5m"`, sets the least time between two firings. `max_turns_per_hour` caps the turns its messages and goals start. After a failed firing, the next one waits 1 minute, doubling up to 30 minutes. A handler holds at most 64 KiB, `state` at most 64 KiB, and `args` at most 16 values.
 
-**Each session** has limits that only the global [`[hooks]`](/docs/configuration/#hooks) table can set. Its hooks start at most `turns_per_hour` turns in a rolling hour, 6 by default, and stop starting turns after `max_unattended_turns` in a row, 3 by default, until you send a message.
+**Each session** has limits that only the global [`[hooks]`](/docs/configuration/#hooks) table can set. Its hooks start at most `turns_per_hour` turns in a rolling hour, 6 by default, counting the turn each `set_goal` starts. `max_unattended_turns`, 3 by default, caps the turns that hook messages start in a row. Past it, the next message waits until you send one. A prompt hook sends a message, so each of its turns counts. A goal a hook sets does not count, and neither do the turns that continue it. The goal's continuation limit stops those, and so do [autopilot's budgets](/docs/autopilot/#budgets) while autopilot is engaged. When that goal ends met, the count goes back to 0, as it does when you send a message, but a pause stays.
 
 A session runs at most 4 firings at once and queues at most 16 events. Turns a hook starts run in the session's current mode and permission mode.
 
@@ -202,7 +202,7 @@ Hooks can see [autopilot](/docs/autopilot/), but they cannot engage it.
 - `event.session.autopilot` is `null` while autopilot is off. While it is engaged, `owns_goal` says whether the active goal is the one autopilot set, and `waiting` whether an item autopilot left to you waits.
 - `needs_input` fires with the kind `autopilot` when autopilot leaves a permission prompt, a question, or a plan to you.
 - `set_goal()` fails with `goal_owned_by_autopilot` while autopilot owns the goal.
-- Autopilot's answers and turns are not your input. They do not lift the pause or reset `max_unattended_turns`.
+- Autopilot's answers and turns are not your input. They do not lift the pause or reset the `max_unattended_turns` count. Only a goal a hook set that ends met resets it.
 
 ## Other frontends
 

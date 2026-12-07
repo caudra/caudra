@@ -4412,7 +4412,7 @@ impl HooksConfig {
             max: Some(MAX_MAX_UNATTENDED_TURNS as u64),
             env: None,
             choices: &[],
-            description: "Stop hook-started turns after this many in a row since the last human input, which resets the count",
+            description: "Most turns hook messages may start in a row. Your input resets the count, and so does a goal a hook set when it ends met. Goals hooks set and their continuations do not count",
             ..ConfigField::GLOBAL
         },
         ConfigField {

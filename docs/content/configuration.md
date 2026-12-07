@@ -885,7 +885,7 @@ Only the permission question set currently supports a user-global file override:
 | Field | Type | Default | Min | Max | Description |
 |-------|------|---------|-----|-----|-------------|
 | `turns_per_hour` | u32 | `6` | 1 | 600 | Most turns hooks may start in one session per rolling hour, shared by all of its hooks |
-| `max_unattended_turns` | u32 | `3` | 1 | 10000 | Stop hook-started turns after this many in a row since the last human input, which resets the count |
+| `max_unattended_turns` | u32 | `3` | 1 | 10000 | Most turns hook messages may start in a row. Your input resets the count, and so does a goal a hook set when it ends met. Goals hooks set and their continuations do not count |
 | `max_per_hour` | u32 | `12` | 1 | 600 | Most firings of one hook per rolling hour: the default for a hook that sets no `max_per_hour`, and the most one may set |
 
 [Hooks](/docs/hooks/) are experimental and need `hooks = true` under [`[experimental]`](#experimental-features). Only the global `caudra.toml` may hold this table. Caudra rejects a project `.caudra/caudra.toml` that contains it, even an empty one, so a repository cannot raise these limits.

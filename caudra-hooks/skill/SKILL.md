@@ -131,7 +131,8 @@ await hooks.arm({
 ## 5. Limits
 
 - A hook fires at most `max_per_hour` times in a rolling hour. Without it, the hook takes `[hooks] max_per_hour` from `caudra.toml`, 12 by default, and a hook may not set more than that. `cooldown`, such as `"5m"`, sets the least time between two firings.
-- `max_turns_per_hour` caps the turns the hook's messages and goals start. It may not exceed `[hooks] turns_per_hour`, which caps the turns every hook of the session starts together, 6 by default. `[hooks] max_unattended_turns`, 3 by default, caps the hook turns that run in a row with no message from the user.
+- `max_turns_per_hour` caps the turns the hook's messages and goals start. It may not exceed `[hooks] turns_per_hour`, which caps the turns every hook of the session starts together, 6 by default. Both count the turn a `set_goal` starts.
+- `[hooks] max_unattended_turns`, 3 by default, caps the turns hook messages start in a row with no message from the user. Past it, the next `message` waits. A prompt hook's turns count, because it sends a message. A goal a hook sets does not count, and neither do the turns that continue it. Its `continuation_limit` and autopilot's budgets stop those. When that goal ends `met`, the count goes back to 0, so a hook that works through goals and sends one message after them keeps running.
 - A firing runs for at most 2 minutes and 64 MiB of memory. It makes at most 32 actions, 4 of them `message` or `set_goal` calls, 64 log lines, and 4 `git_compare` calls.
 - A handler holds at most 64 KiB, `state` at most 64 KiB, and `args` at most 16 values.
 - A failing hook backs off, from one minute doubling up to 30 minutes.

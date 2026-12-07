@@ -1400,8 +1400,9 @@ version = 12
 # Type: u32, 1 to 600.
 # turns_per_hour = 6
 
-# Stop hook-started turns after this many in a row since the last human input,
-# which resets the count.
+# Most turns hook messages may start in a row. Your input resets the count, and
+# so does a goal a hook set when it ends met. Goals hooks set and their
+# continuations do not count.
 # Type: u32, 1 to 10000.
 # max_unattended_turns = 3
 

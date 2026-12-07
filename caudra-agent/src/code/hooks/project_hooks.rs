@@ -18,7 +18,9 @@ use caudra_hooks::host::{
 };
 use caudra_hooks::limits::LimitRefusal;
 use caudra_hooks::matcher::{TopicMatcher, first_match};
-use caudra_hooks::meta::{CatchUp, Trigger};
+use caudra_hooks::meta::{CatchUp, Trigger, TriggerKind};
+use caudra_hooks::request::{DeliveryGate, OutboxClaim, SessionSignal};
+use caudra_hooks::snapshot::{FiringStatus, SettleBlocker, WaitReason};
 use caudra_hooks::spec::{HookAction, HookSpec};
 use caudra_hooks::untrusted::Untrusted;
 use serde_json::{Map, Value, json};
@@ -26,6 +28,9 @@ use test_case::test_case;
 use workcell_js_runtime::Journal;
 
 use super::{Action, Arming, NewHook, SPEC, TIMEZONE_FIELD, parse_arming};
+use crate::hooks::clock::Clock;
+use crate::hooks::handle::HookHandle;
+use crate::hooks::testing::{HookFixture, until};
 
 const REPOSITORY: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/..");
 const HOOKS_DIR: &str = ".caudra/hooks";
@@ -109,6 +114,11 @@ const LAND_SAFEGUARDS: [&str; 2] = [
     "Never commit, stash, reset, or resolve anything in /home/me/caudra",
 ];
 const LAND_LEAD: &str = "Land the pstack-sync run 2026-10-05 on local main.";
+const LAND_REQUEST: &str = "Land the pstack-sync run ";
+const ONE_DAY: Duration = Duration::from_hours(24);
+const CLAIM_ANSWERED: &str = "the runtime answers a claim";
+const STEP_HELD: &str = "a limit held the step's goal";
+const LANDING_HELD: &str = "a limit held the landing request";
 const LANDED: &str = "Fast-forwarded main.\nPSTACK-SYNC LAND: DONE";
 const LANDED_NOTICE: &str = "pstack-sync landed the 2026-10-05 pstack update on main. Report: target/pstack-sync/2026-10-05.md in the pstack-sync worktree.";
 const LAND_WAIT: &str = "The main checkout has changes.\nPSTACK-SYNC LAND: WAIT";
@@ -277,24 +287,7 @@ impl ProjectHook {
 
     /// Arms `name` with its documented call, changed by `edit`, in UTC so the clock is fixed.
     fn armed(name: &str, edit: impl FnOnce(&mut Value)) -> Result<Self, String> {
-        let mut spec = documented_spec(&read_hook(name));
-        spec[TIMEZONE_FIELD] = json!(UTC);
-        edit(&mut spec);
-        let Ok(Arming::New(hook)) = parse_arming(&Map::from_iter([(SPEC.to_owned(), spec)])) else {
-            panic!("{MUST_ARM}: {name}");
-        };
-        let NewHook {
-            meta, action, args, ..
-        } = *hook;
-        let Action::File(path) = action else {
-            panic!("{MUST_ARM}: {name} reads its handler from its own file");
-        };
-        assert_eq!(PathBuf::from(&path), hook_path(name), "{MUST_ARM}: {name}");
-        let spec = HookSpec {
-            action: HookAction::Source(read_hook(name)),
-            delivery: None,
-            meta: Some(meta),
-        };
+        let (spec, args) = documented_arming(name, edit);
         let program =
             smol::block_on(Program::check_spec(&spec)).map_err(|error| error.to_string())?;
         Ok(Self {
@@ -346,6 +339,30 @@ impl ProjectHook {
             requests: host.requests.into_inner(),
         }
     }
+}
+
+/// The spec and args of `name`'s documented call, changed by `edit`, in UTC so the clock is
+/// fixed.
+fn documented_arming(name: &str, edit: impl FnOnce(&mut Value)) -> (HookSpec, Map<String, Value>) {
+    let mut spec = documented_spec(&read_hook(name));
+    spec[TIMEZONE_FIELD] = json!(UTC);
+    edit(&mut spec);
+    let Ok(Arming::New(hook)) = parse_arming(&Map::from_iter([(SPEC.to_owned(), spec)])) else {
+        panic!("{MUST_ARM}: {name}");
+    };
+    let NewHook {
+        meta, action, args, ..
+    } = *hook;
+    let Action::File(path) = action else {
+        panic!("{MUST_ARM}: {name} reads its handler from its own file");
+    };
+    assert_eq!(PathBuf::from(&path), hook_path(name), "{MUST_ARM}: {name}");
+    let spec = HookSpec {
+        action: HookAction::Source(read_hook(name)),
+        delivery: None,
+        meta: Some(meta),
+    };
+    (spec, args)
 }
 
 fn hook_path(name: &str) -> PathBuf {
@@ -433,7 +450,16 @@ fn turn_ended(
     error_kind: Option<ErrorKind>,
     reply: &str,
 ) -> EventDetail {
-    EventDetail::Idle(IdleDetail {
+    EventDetail::Idle(idle_detail(started_by, outcome, error_kind, reply))
+}
+
+fn idle_detail(
+    started_by: StartedBy,
+    outcome: TurnOutcome,
+    error_kind: Option<ErrorKind>,
+    reply: &str,
+) -> IdleDetail {
+    IdleDetail {
         outcome,
         error_kind,
         error: None,
@@ -444,7 +470,7 @@ fn turn_ended(
         cost: None,
         work: Vec::new(),
         last_response: Untrusted::text(reply),
-    })
+    }
 }
 
 fn started_by(hook: &str, fire_id: &str) -> StartedBy {
@@ -475,7 +501,11 @@ fn dropped(hook: &str, fire_id: &str) -> EventDetail {
 }
 
 fn goal_finished(condition: &str, verdict: GoalVerdict) -> EventDetail {
-    EventDetail::GoalFinished(GoalFinishedDetail {
+    EventDetail::GoalFinished(goal_detail(condition, verdict))
+}
+
+fn goal_detail(condition: &str, verdict: GoalVerdict) -> GoalFinishedDetail {
+    GoalFinishedDetail {
         verdict,
         condition: condition.to_owned(),
         reason: Untrusted::text(""),
@@ -483,7 +513,7 @@ fn goal_finished(condition: &str, verdict: GoalVerdict) -> EventDetail {
         duration_s: 600,
         cost: None,
         autopilot: true,
-    })
+    }
 }
 
 fn goal_met(condition: &str) -> EventDetail {
@@ -1347,4 +1377,98 @@ fn pstack_sync_reads_no_landing_reply_from_a_turn_it_did_not_ask_for(starter: St
     assert_eq!(fired.end, skipped(NOT_LANDING));
     assert!(fired.quiet(), "{:?}", fired.requests);
     assert_eq!(sync.state["step"], json!("land"));
+}
+
+/// The delivery the session takes once the runtime queued one, or `None` when a limit holds it.
+async fn next_claim(fixture: &HookFixture, handle: &HookHandle) -> Option<OutboxClaim> {
+    until(handle, |state| {
+        state
+            .outbox
+            .iter()
+            .any(|item| item.wait != Some(WaitReason::FiringUnfinished))
+    })
+    .await;
+    let gate = DeliveryGate {
+        mode: DeliveryMode::Settled,
+        settled: true,
+        prompt_queued: false,
+        modal_open: false,
+        peers_first: false,
+        now: fixture.clock().now_ms(),
+    };
+    handle.claim(gate).await.expect(CLAIM_ANSWERED)
+}
+
+/// A turn of the session ended, as its frontend reports it.
+fn ran(handle: &HookHandle, started_by: StartedBy, reply: &str) {
+    handle.signal(SessionSignal::Busy {
+        blockers: vec![SettleBlocker::Busy],
+    });
+    handle.signal(SessionSignal::Settled(Box::new(idle_detail(
+        started_by,
+        TurnOutcome::Completed,
+        None,
+        reply,
+    ))));
+}
+
+#[test]
+fn pstack_sync_runs_day_after_day_under_the_default_unattended_cap() {
+    const DAYS: u32 = 5;
+    const TURNS_PER_GOAL: usize = 5;
+    smol::block_on(async {
+        let fixture = HookFixture::default();
+        let (spec, args) = documented_arming(PSTACK_SYNC, |_| {});
+        fixture.register(PSTACK_SYNC, spec);
+        let runtime = fixture.spawn(&[]).await;
+        let handle = runtime.handle();
+        handle.signal(SessionSignal::Facts(Box::new(session(
+            SessionStatus::Idle,
+            true,
+        ))));
+        fixture
+            .arm_with(&handle, PSTACK_SYNC, Some(Value::Object(args)))
+            .await;
+
+        for day in 1..=DAYS {
+            if day > 1 {
+                fixture.clock().advance(ONE_DAY);
+            }
+            for step in [STEP_SYNC, STEP_PULL, STEP_TRANSLATE, STEP_VALIDATE] {
+                let claim = next_claim(&fixture, &handle).await;
+                let goal = claim.and_then(|claim| claim.goal).unwrap_or_else(|| {
+                    panic!(
+                        "{STEP_HELD} on day {day}, {step}: {:?}",
+                        handle.state().outbox
+                    )
+                });
+                assert!(goal.condition.contains(step), "{}", goal.condition);
+                for _ in 0..TURNS_PER_GOAL {
+                    ran(&handle, StartedBy::Goal, "");
+                }
+                handle.signal(SessionSignal::GoalFinished(Box::new(goal_detail(
+                    &goal.condition,
+                    GoalVerdict::Met,
+                ))));
+            }
+            let landing = next_claim(&fixture, &handle).await.unwrap_or_else(|| {
+                panic!("{LANDING_HELD} on day {day}: {:?}", handle.state().outbox)
+            });
+            assert!(landing.text.starts_with(LAND_REQUEST), "{}", landing.text);
+            ran(&handle, started_by(PSTACK_SYNC, &landing.fire_id), LANDED);
+            until(&handle, |state| {
+                state
+                    .find(PSTACK_SYNC)
+                    .and_then(|hook| hook.last_firing.as_ref())
+                    .is_some_and(|firing| {
+                        firing.trigger == TriggerKind::Idle
+                            && firing.status == FiringStatus::Completed
+                    })
+            })
+            .await;
+        }
+
+        assert!(handle.state().session.controls.unattended.count <= 1);
+        runtime.shutdown().await;
+    });
 }

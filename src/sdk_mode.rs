@@ -6610,6 +6610,7 @@ mod tests {
         let counted = StoredHookControls {
             unattended: StoredUnattendedTurns {
                 count: UNATTENDED_TURNS,
+                hook_goal: None,
             },
             delivery_backoff: StoredDeliveryBackoff {
                 errors: BACKOFF_ERRORS,

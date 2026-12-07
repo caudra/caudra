@@ -18,7 +18,7 @@ use caudra_providers::history::expand_message;
 use caudra_providers::{Message, PeerAudience};
 use caudra_storage::StateDir;
 use caudra_storage::id::SessionId;
-use serde_json::json;
+use serde_json::{Value, json};
 use tempfile::TempDir;
 
 use super::clock::{Clock, FakeClock};
@@ -340,6 +340,16 @@ impl HookFixture {
 
     /// Arms the spec registered as `name` through `handle`, as a hooks request does.
     pub async fn arm(&self, handle: &HookHandle, name: &str) -> HookSnapshot {
+        self.arm_with(handle, name, None).await
+    }
+
+    /// [`Self::arm`] with `args`.
+    pub async fn arm_with(
+        &self,
+        handle: &HookHandle,
+        name: &str,
+        args: Option<Value>,
+    ) -> HookSnapshot {
         let spec = self
             .specs
             .lock()
@@ -350,7 +360,7 @@ impl HookFixture {
         let request = HookRequest::Arm {
             name: name.to_owned(),
             spec: Some(Box::new(spec)),
-            args: None,
+            args,
             origin: ArmOrigin::Manual,
         };
         match handle.request(request).await.expect(ARMS) {

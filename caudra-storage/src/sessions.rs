@@ -502,10 +502,13 @@ pub struct StoredTurnWindow {
     pub turns: Vec<i64>,
 }
 
-/// Hook-started turns since the last human input.
+/// Turns hook messages started since the last human input or met hook goal, and the condition
+/// of the last goal a hook set, until that goal ends.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoredUnattendedTurns {
     pub count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hook_goal: Option<String>,
 }
 
 /// Erroring hook-started runs since the last clean one or human input, and how long the
@@ -2464,6 +2467,7 @@ mod tests {
     const HOOK_NAME: &str = "nightly-report";
     const PAUSE_REASON: &str = "stopped by the user";
     const PAUSED_AT: i64 = 1_700_000_000_000;
+    const HOOK_GOAL: &str = "the report is sent";
 
     #[test_case("{}", false; "legacy_default")]
     #[test_case(r#"{"automatic_wakes_suppressed":false}"#, false; "explicit_false")]
@@ -2606,7 +2610,10 @@ mod tests {
                     turns: vec![PAUSED_AT],
                 },
             )]),
-            unattended: StoredUnattendedTurns { count: 3 },
+            unattended: StoredUnattendedTurns {
+                count: 3,
+                hook_goal: Some(HOOK_GOAL.into()),
+            },
             delivery_backoff: StoredDeliveryBackoff {
                 errors: 2,
                 until: Some(PAUSED_AT + 1),

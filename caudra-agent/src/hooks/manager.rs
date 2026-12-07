@@ -895,6 +895,12 @@ impl Manager {
             SessionSignal::NeedsInput { input, tool } => self.needs_input(input, tool).await,
             SessionSignal::InputResolved => self.input_resolved(),
             SessionSignal::GoalFinished(detail) => {
+                let now = self.shared.clock.now_ms();
+                {
+                    let mut outbox = self.shared.outbox.lock().await;
+                    outbox.goal_finished(&detail.condition, detail.verdict);
+                    self.shared.publish_outbox(&outbox, now);
+                }
                 self.broadcast(EventDetail::GoalFinished(*detail)).await;
             }
             SessionSignal::HumanInput => self.human_input().await,
@@ -3088,6 +3094,7 @@ mod tests {
     const MODE: &str = "build";
     const RESPONSE: &str = "Done.";
     const GOAL: &str = "the tests pass";
+    const OTHER_GOAL: &str = "the docs build";
     const MESSAGE: &str = "check CI";
     const PAUSE_REASON: &str = "enough";
     const DONE_REASON: &str = "sent";
@@ -3688,9 +3695,13 @@ state.seen = ["late"];"#;
     }
 
     fn goal_finished() -> SessionSignal {
+        goal_ended(GOAL, GoalVerdict::Met)
+    }
+
+    fn goal_ended(condition: &str, verdict: GoalVerdict) -> SessionSignal {
         SessionSignal::GoalFinished(Box::new(GoalFinishedDetail {
-            verdict: GoalVerdict::Met,
-            condition: GOAL.into(),
+            verdict,
+            condition: condition.into(),
             reason: Untrusted::text(GOAL),
             evaluations: 1,
             duration_s: 1,
@@ -3734,6 +3745,19 @@ state.seen = ["late"];"#;
 if (event.trigger === "idle" && event.outcome === "{error}") {{ throw "{FAILURE}"; }}"#,
             goal_finished = spelled(TriggerKind::GoalFinished),
             error = spelled(TurnOutcome::Error),
+        )
+    }
+
+    /// Sets [`GOAL`] when armed, after [`MESSAGE`] when `message_first`, and sends the verdict
+    /// when any goal ends.
+    fn goal_chain_body(message_first: bool) -> String {
+        format!(
+            r#"if (event.trigger === "armed") {{
+    if ({message_first}) {{ await message("{MESSAGE}"); }}
+    await set_goal("{GOAL}");
+}} else if (event.trigger === "goal_finished") {{
+    await message(event.verdict);
+}}"#
         )
     }
 
@@ -4172,6 +4196,75 @@ state.seen = seen;"#
                 live.handle.state().outbox[0].wait,
                 Some(WaitReason::UnattendedCap { cap: LOOP_CAP })
             );
+            live.stop().await;
+        });
+    }
+
+    #[test]
+    fn a_hook_goal_and_its_continuations_leave_the_unattended_cap() {
+        const CONTINUATIONS: usize = 5;
+        smol::block_on(async {
+            let fixture = Fixture::new();
+            fixture.script(GOALS, &[ARMED, GOAL_FINISHED], &[], &goal_chain_body(false));
+            let mut deps = fixture.deps();
+            deps.config.max_unattended_turns = UNATTENDED_CAP;
+            let live = fixture.spawn_with(deps, &[GOALS]).await;
+            live.firing(GOALS, FiringStatus::Completed).await;
+            assert!(live.claim(fixture.gate()).await.unwrap().goal.is_some());
+            for _ in 0..CONTINUATIONS {
+                live.signal(SessionSignal::Busy {
+                    blockers: vec![SettleBlocker::Busy],
+                });
+                live.signal(settled());
+            }
+
+            live.signal(goal_ended(GOAL, GoalVerdict::Impossible));
+            live.firing(GOALS, FiringStatus::Completed).await;
+
+            let claim = live.claim(fixture.gate()).await;
+            assert_eq!(
+                claim.map(|claim| claim.text),
+                Some(spelled(GoalVerdict::Impossible))
+            );
+            assert_eq!(live.handle.state().session.controls.unattended.count, 1);
+            live.stop().await;
+        });
+    }
+
+    #[test_case(GOAL, GoalVerdict::Met, true; "its_goal_met_resets_it")]
+    #[test_case(GOAL, GoalVerdict::Impossible, false; "its_goal_impossible_keeps_it")]
+    #[test_case(OTHER_GOAL, GoalVerdict::Met, false; "a_user_goal_met_keeps_it")]
+    fn only_a_met_hook_goal_resets_the_unattended_count(
+        condition: &str,
+        verdict: GoalVerdict,
+        reset: bool,
+    ) {
+        smol::block_on(async {
+            let fixture = Fixture::new();
+            fixture.script(GOALS, &[ARMED, GOAL_FINISHED], &[], &goal_chain_body(true));
+            let mut deps = fixture.deps();
+            deps.config.max_unattended_turns = UNATTENDED_CAP;
+            let live = fixture.spawn_with(deps, &[GOALS]).await;
+            live.firing(GOALS, FiringStatus::Completed).await;
+            assert_eq!(
+                live.claim(fixture.gate()).await.map(|claim| claim.text),
+                Some(MESSAGE.to_owned())
+            );
+            assert!(live.claim(fixture.gate()).await.unwrap().goal.is_some());
+            live.signal(settled());
+
+            live.signal(goal_ended(condition, verdict));
+            live.firing(GOALS, FiringStatus::Completed).await;
+
+            assert_eq!(live.claim(fixture.gate()).await.is_some(), reset);
+            if !reset {
+                assert_eq!(
+                    live.handle.state().outbox[0].wait,
+                    Some(WaitReason::UnattendedCap {
+                        cap: UNATTENDED_CAP
+                    })
+                );
+            }
             live.stop().await;
         });
     }
