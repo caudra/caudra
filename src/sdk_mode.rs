@@ -131,8 +131,6 @@ const NO_AUTOPILOT: &str = "none";
 const SESSION_CLOSED: &str = "the session is closed";
 const HOOK_FIRED_SUBTYPE: &str = "hook_fired";
 const HOOK_NOTICE_SUBTYPE: &str = "hook_notice";
-/// A firing summary and a notice name their hook here.
-const HOOK_FIELD: &str = "hook";
 const HOOK_LIST: &str = "hook_list";
 const HOOK_ARM: &str = "hook_arm";
 const HOOK_DISARM: &str = "hook_disarm";
@@ -5792,6 +5790,7 @@ mod tests {
     }
 
     const HOOK_NAME: &str = "deploy-watch";
+    const HOOK_FIELD: &str = "hook";
     const GUIDE_HOOK: &str = "ci-guide";
     const FIRE_ID: &str = "fire-2";
     const ABSORBED_FIRE_ID: &str = "fire-1";
@@ -5884,7 +5883,7 @@ mod tests {
     #[test_case(HOOK_HISTORY, serde_json::json!({"fire_id": STATE_REVISION}), FIRE_ID_FIELD, STRING_KIND.name; "history_with_a_numeric_fire_id")]
     #[test_case(HOOK_HISTORY, serde_json::json!({"limit": NEGATIVE_LIMIT}), LIMIT_FIELD, INTEGER_KIND.name; "history_with_a_negative_limit")]
     #[test_case(HOOK_ARM, serde_json::json!({"name": HOOK_NAME, "spec": HOOK_BRANCH}), SPEC_FIELD, SPEC_KIND.name; "arm_with_a_spec_that_is_not_one")]
-    fn an_hook_control_with_a_missing_or_mistyped_field_is_refused_by_name(
+    fn a_hook_control_with_a_missing_or_mistyped_field_is_refused_by_name(
         subtype: &str,
         extra: Value,
         field: &str,
@@ -5902,7 +5901,7 @@ mod tests {
     }
 
     #[test]
-    fn an_hook_answer_is_a_success_control_response_under_hook() {
+    fn a_hook_answer_is_a_success_control_response_under_hook() {
         let (writer, out_rx) = sdk_writer();
         let (response, error) = hook_control_response(Ok(HookResponse::Ack));
 
@@ -5924,7 +5923,7 @@ mod tests {
     }
 
     #[test]
-    fn an_hook_error_is_an_error_control_response_with_the_structured_error() {
+    fn a_hook_error_is_an_error_control_response_with_the_structured_error() {
         let (writer, out_rx) = sdk_writer();
         let error = HookError::UnknownHook {
             name: HOOK_NAME.into(),
@@ -5995,7 +5994,7 @@ mod tests {
     #[test_case(HOOK_HISTORY; "history")]
     #[test_case(HOOK_PAUSE; "pause")]
     #[test_case(HOOK_RESUME; "resume")]
-    fn without_a_runtime_an_hook_control_answers_unavailable(subtype: &str) {
+    fn without_a_runtime_a_hook_control_answers_unavailable(subtype: &str) {
         let state = TempDir::new().unwrap();
         let session = control_session(
             &StateDir::from_path(state.path().to_path_buf()),
@@ -6189,7 +6188,7 @@ mod tests {
     #[test_case(NOTICE_TEXT.to_owned(), Some(FIRE_ID); "a_script_notice")]
     #[test_case(claimed_goal_refusal(), Some(FIRE_ID); "a_claimed_goal_refusal")]
     #[test_case(UNAVAILABLE_IN_SDK.to_owned(), None; "an_arming_refusal")]
-    fn a_notice_is_an_hook_notice_message(text: String, fire_id: Option<&str>) {
+    fn a_notice_is_a_hook_notice_message(text: String, fire_id: Option<&str>) {
         let (writer, out_rx) = sdk_writer();
 
         writer
@@ -6420,7 +6419,7 @@ mod tests {
     /// The writer is a rendezvous: an answer written on the calling thread would wait there for
     /// a reader that only comes once the call returned.
     #[test]
-    fn an_hook_control_is_answered_off_the_stdin_thread() {
+    fn a_hook_control_is_answered_off_the_stdin_thread() {
         let fixture = HookFixture::default();
         let runtime = smol::block_on(sdk_runtime(&fixture));
         let (out_tx, out_rx) = flume::bounded(0);

@@ -3,7 +3,7 @@ title: "Code"
 description: "Run JavaScript and TypeScript snippets to compute and access past conversations, MCP servers, images, and the decision engine through modules."
 ---
 
-The model has one tool for running JavaScript and TypeScript, `code`. A snippet computes, reshapes data, and reaches what the session connects it to through [modules](#modules): the [stored history](#search-past-conversations) of your conversations, your [MCP servers](/docs/mcp/#code-mode), [image generation, the host description, and automations](#tools-reached-from-code), and the [decision engine](#decisions-and-reranking). It filters and summarises before anything reaches the model, so a search over hundreds of results can come back as three lines.
+The model has one tool for running JavaScript and TypeScript, `code`. A snippet computes, reshapes data, and reaches what the session connects it to through [modules](#modules): the [stored history](#search-past-conversations) of your conversations, your [MCP servers](/docs/mcp/#code-mode), [image generation and the host description](#tools-reached-from-code), the session's [hooks](/docs/hooks/), and the [decision engine](#decisions-and-reranking). It filters and summarises before anything reaches the model, so a search over hundreds of results can come back as three lines.
 
 ```ts
 const { hits } = await history.search("flaky retry test", { since: "2026-09-01" });
@@ -360,7 +360,7 @@ These built-in tools are not offered to the model on their own. The model calls 
 | `await messaging.work()`, `messaging.<action>_work(work, ...)` | `work_assignment` |
 | `await messaging.commission(target, text, { key, deadline, wait })`, `messaging.<action>_commission(commission, ...)` | `commission` |
 
-A module call runs its tool exactly as a direct call did. The tool keeps its permission rules, its [tool group](/docs/system-prompts/#tool-groups), plan mode and read-only checks, change records, [usage](/docs/context/#inspect-the-active-window) under its own name, and its card. `host.environment()` describes the machine the session's commands run on. The snippet receives an object: the saved `path` of an image, the host's facts and commands, the automation runtime's records, or the peer tools' answers.
+A module call runs its tool exactly as a direct call did. The tool keeps its permission rules, its [tool group](/docs/system-prompts/#tool-groups), plan mode and read-only checks, change records, [usage](/docs/context/#inspect-the-active-window) under its own name, and its card. `host.environment()` describes the machine the session's commands run on. The snippet receives an object: the saved `path` of an image, the host's facts and commands, or the peer tools' answers.
 
 A direct call of one of these tools, on its own or inside `batch`, fails with the module call to use instead.
 

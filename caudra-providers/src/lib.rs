@@ -57,7 +57,7 @@ pub use types::{
     DOCUMENT_UNREADABLE_PREFIX, DocumentSource, EFFORT_LEVELS, EMPTY_RESPONSE_MARKER,
     IMAGE_OMITTED_NOTE, INVALID_TOOL_JSON_KEY, ImageMediaType, ImageSource, InvalidToolInput,
     MAX_TOOL_INPUT_BYTES, MIN_THINKING_BUDGET, Message, MessageKind, PDF_DATA_URL_PREFIX,
-    PDF_MEDIA_TYPE, PEER_AUTOMATION_SENDER, PEER_SCRIPT_SENDER, PEER_SESSION_SENDER,
+    PDF_MEDIA_TYPE, PEER_HOOK_SENDER, PEER_SCRIPT_SENDER, PEER_SESSION_SENDER,
     PEER_WEBHOOK_SENDER, PeerAssignment, PeerAudience, PeerCommission, PeerDeliveryIdentity,
     PeerMessageOrigin, PeerScreening, PeerScreeningKind, PeerThread, ProviderEvent, ProviderUsage,
     ReasoningOption, ReasoningOptions, ReasoningSource, ReasoningTransport, RequestOptions,

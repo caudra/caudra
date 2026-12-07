@@ -572,7 +572,7 @@ impl Program {
     /// What a firing's journal starts from.
     pub fn start_record(&self, seed: u64, start_unix_ms: u64) -> StartRecord {
         StartRecord {
-            surface: Surface::Automation,
+            surface: Surface::Hook,
             seed,
             start_unix_ms,
             deadline_unix_ms: None,

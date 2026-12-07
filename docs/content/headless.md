@@ -394,7 +394,7 @@ A queued `user` message runs before any hook message. A message with `delivery: 
  "hook_events":[{"automation":"deploy-watch","fire_id":"3vQBu5nX2kYmR8tL7eHcWd","seq":0}],...}
 ```
 
-Each entry names the hook under `automation`, the firing, and the message's `seq` among that firing's actions. `turn_start` lists the messages the run started with. The `result` adds the `guide` messages that joined it, in order and without duplicates.
+Each entry names the hook under `automation`, the firing, and the message's `seq` among that firing's actions. The key keeps the name `automation` from before hooks replaced automations, because saved transcripts hold it. `turn_start` lists the messages the run started with. The `result` adds the `guide` messages that joined it, in order and without duplicates.
 
 Hook runs are billed like any other run. The [`[hooks]`](/docs/configuration/#hooks) limits and each hook's own limits apply as in the TUI.
 

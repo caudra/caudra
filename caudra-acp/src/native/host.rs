@@ -3312,7 +3312,7 @@ mod tests {
 
     #[test_case(Ok(HookResponse::Ack) ; "an_answer")]
     #[test_case(Err(HookError::UnknownHook { name: NAME.into() }) ; "a_typed_refusal")]
-    fn an_hook_request_answers_as_the_runtime_answered(answered: Result<HookResponse, HookError>) {
+    fn a_hook_request_answers_as_the_runtime_answered(answered: Result<HookResponse, HookError>) {
         let asked = HookRequest::Disarm { name: NAME.into() };
         smol::block_on(async {
             let host = Host::new();

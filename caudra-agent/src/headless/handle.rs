@@ -6213,7 +6213,7 @@ mod tests {
     /// A removal deciding whether the session leaves holds what the session starts on its own
     /// account, and refuses none of it: once the session stays, each start it owes runs once.
     #[test_case(OwedStart::Wake ; "a_mailbox_wake")]
-    #[test_case(OwedStart::Hook ; "an_hook_delivery")]
+    #[test_case(OwedStart::Hook ; "a_hook_delivery")]
     #[test_case(OwedStart::Checkin ; "a_goal_checkin")]
     #[test_case(OwedStart::Kickoff ; "a_goal_kickoff")]
     fn a_start_owed_while_the_session_vacates_runs_once_it_stays(owed: OwedStart) {

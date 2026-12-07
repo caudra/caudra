@@ -9,7 +9,7 @@ use caudra_hooks::event::{
 };
 use caudra_hooks::untrusted::Untrusted;
 use caudra_providers::{
-    AutomationEventOrigin, PEER_AUTOMATION_SENDER, PEER_SCRIPT_SENDER, PeerAudience,
+    AutomationEventOrigin, PEER_HOOK_SENDER, PEER_SCRIPT_SENDER, PeerAudience,
     PeerMessageOrigin,
 };
 use tracing::debug;
@@ -188,7 +188,7 @@ fn peer_start(origin: &PeerMessageOrigin) -> StartedBy {
 fn sender_kind(origin: &PeerMessageOrigin) -> SenderKind {
     match origin.sender_kind() {
         PEER_SCRIPT_SENDER => SenderKind::Script,
-        PEER_AUTOMATION_SENDER => SenderKind::Hook,
+        PEER_HOOK_SENDER => SenderKind::Hook,
         _ => SenderKind::Session,
     }
 }
@@ -431,7 +431,7 @@ mod tests {
             ..message()
         },
         started_by_peer(Some(REPLY_TARGET), SenderKind::Hook, Audience::Broadcast, None);
-        "broadcast_from_an_hook"
+        "broadcast_from_a_hook"
     )]
     #[test_case(assignment(), started_by_work(); "work_assignment")]
     fn the_first_peer_message_of_a_mailbox_run_names_who_started_the_period(

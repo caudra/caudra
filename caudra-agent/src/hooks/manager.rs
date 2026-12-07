@@ -5913,7 +5913,7 @@ if (event.trigger !== "armed") {{ await message("{MESSAGE}"); }}"#
     }
 
     #[test]
-    fn failures_back_an_hook_off_with_a_doubling_delay() {
+    fn failures_back_a_hook_off_with_a_doubling_delay() {
         smol::block_on(async {
             let fixture = Fixture::new();
             fixture.script(FLAKY, &[IDLE], &[], &failing_body());

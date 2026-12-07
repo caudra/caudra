@@ -186,7 +186,7 @@ pub fn start_record(row: &ScriptRunRow) -> Result<StartRecord, ScriptJournalErro
 fn stored_surface(surface: Surface) -> ScriptSurface {
     match surface {
         Surface::Code => ScriptSurface::Code,
-        Surface::Automation => ScriptSurface::Hook,
+        Surface::Hook => ScriptSurface::Hook,
     }
 }
 

@@ -59,7 +59,7 @@ A prompt hook's `delivery` is `"settled"` by default, which starts a turn once t
 
 Caudra stores the hook in the session, with a digest over the spec and its args. `hooks.list()` shows every hook the session registered, `hooks.history(id)` its newest firings, and `hooks.disarm(id)` disarms it and drops its queued firings and messages. `hooks.arm("standup")` arms a registered hook again as it was.
 
-A hook survives closing the session. Resuming the session arms each hook again and fires `armed`. A [fork](/docs/sessions/#fork-boundaries) starts with no hooks, and deleting the session deletes them.
+A hook survives closing the session. Resuming the session arms again each hook that was armed when it closed, as long as its approval still holds, and fires `armed`. A [fork](/docs/sessions/#fork-boundaries) starts with no hooks, and deleting the session deletes them.
 
 ### Permissions
 

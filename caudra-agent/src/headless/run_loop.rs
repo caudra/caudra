@@ -13124,7 +13124,7 @@ mod tests {
     }
 
     #[test_case(false; "a_prompt")]
-    #[test_case(true; "an_hook")]
+    #[test_case(true; "a_hook")]
     fn idle_names_who_started_the_busy_period(automated: bool) {
         smol::block_on(async {
             let session = AutomatedSession::new();
