@@ -1,19 +1,19 @@
 import { describe, expect, test } from "bun:test"
 import { createStore } from "zustand/vanilla"
 
-import { AUTOMATION_FIRED, NO_AUTOMATION_WATCH, heardFiring, type ControlResult } from "@/acp/controls"
+import { HOOK_FIRED, NO_HOOK_WATCH, heardFiring, type ControlResult } from "@/acp/controls"
 import { emptySession } from "@/chat/reducer"
 import type { RunningTurn } from "@/chat/types"
 import type { TaskList } from "@/orchestration/model"
 import type { AppState } from "@/store"
-import { automationsKey, createActivitySlice } from "@/store/activity"
+import { hooksKey, createActivitySlice } from "@/store/activity"
 import { NO_CONTROLS } from "@/store/controls"
 
 const SESSION = "parent"
 const LIST_FAILED = "listing failed"
 const FIRST: TaskList = { tasks: [] }
 const SECOND: TaskList = { tasks: [] }
-const LISTED: ControlResult = { kind: "automations", text: "", detail: [] }
+const LISTED: ControlResult = { kind: "hooks", text: "", detail: [] }
 const RUNNING_TURN = { promptId: null } as unknown as RunningTurn
 
 function deferred<T>() {
@@ -22,7 +22,7 @@ function deferred<T>() {
 
 function activityStore() {
   const reads: ReturnType<typeof deferred<TaskList>>[] = []
-  const automationRequests: string[] = []
+  const hookRequests: string[] = []
   const store = createStore<AppState>()((...slice) => ({
     ...({
       orchestrationRevision: {},
@@ -33,15 +33,15 @@ function activityStore() {
         reads.push(read)
         return read.promise
       },
-      automationControl: async (sessionId: string) => {
-        automationRequests.push(sessionId)
+      hookControl: async (sessionId: string) => {
+        hookRequests.push(sessionId)
         return LISTED
       },
     } as unknown as AppState),
     ...createActivitySlice()(...slice),
   }))
   const revise = (revision: number) => store.setState({ orchestrationRevision: { [SESSION]: revision } })
-  return { store, reads, automationRequests, revise }
+  return { store, reads, hookRequests, revise }
 }
 
 describe("task list", () => {
@@ -115,23 +115,23 @@ describe("task list", () => {
   })
 })
 
-describe("automations", () => {
+describe("hooks", () => {
   test("are listed once each turn settles and again after a failed firing", async () => {
-    const { store, automationRequests } = activityStore()
-    await store.getState().readAutomations(SESSION)
-    await store.getState().readAutomations(SESSION)
-    expect(automationRequests).toEqual([SESSION])
-    const automations = heardFiring(NO_AUTOMATION_WATCH, { type: AUTOMATION_FIRED, fire_id: "fire-1", status: "failed" })
-    store.setState({ sessionControls: { [SESSION]: { ...NO_CONTROLS, automations } } })
-    await store.getState().readAutomations(SESSION)
-    expect(automationRequests).toEqual([SESSION, SESSION])
+    const { store, hookRequests } = activityStore()
+    await store.getState().readHooks(SESSION)
+    await store.getState().readHooks(SESSION)
+    expect(hookRequests).toEqual([SESSION])
+    const hooks = heardFiring(NO_HOOK_WATCH, { type: HOOK_FIRED, fire_id: "fire-1", status: "failed" })
+    store.setState({ sessionControls: { [SESSION]: { ...NO_CONTROLS, hooks } } })
+    await store.getState().readHooks(SESSION)
+    expect(hookRequests).toEqual([SESSION, SESSION])
   })
 
   test("wait while a turn runs", async () => {
-    const { store, automationRequests } = activityStore()
+    const { store, hookRequests } = activityStore()
     store.setState({ sessions: { [SESSION]: { ...emptySession(SESSION, null), turn: RUNNING_TURN } } })
-    expect(automationsKey(store.getState(), SESSION)).toBeNull()
-    await store.getState().readAutomations(SESSION)
-    expect(automationRequests).toEqual([])
+    expect(hooksKey(store.getState(), SESSION)).toBeNull()
+    await store.getState().readHooks(SESSION)
+    expect(hookRequests).toEqual([])
   })
 })

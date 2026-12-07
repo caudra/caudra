@@ -4,8 +4,8 @@ import type { CallSite } from "@/chat/reveal"
 import type { ShellTarget } from "@/chat/side-view"
 import type { Task } from "@/orchestration/model"
 
-/** Where the background sheet opens: at one task, or at the automations. */
-export type BackgroundAt = { kind: "task"; taskId: string } | { kind: "automations" }
+/** Where the background sheet opens: at one task, or at the hooks. */
+export type BackgroundAt = { kind: "task"; taskId: string } | { kind: "hooks" }
 
 /** A sheet over the chat: its controls, its notifications, what runs and
  * waits beside it, its background work, its todo list, one child's

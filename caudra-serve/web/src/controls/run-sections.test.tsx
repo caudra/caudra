@@ -2,14 +2,13 @@ import { afterEach, expect, mock, test } from "bun:test"
 import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
-import { AUTOMATION_CONTROL, AUTOMATION_FEATURE } from "@/acp/controls"
-import { ARM_LABEL, AUTOMATIONS_LABEL, DISARM_LABEL, PAUSE_ALL_LABEL, RESUME_ALL_LABEL } from "@/controls/model"
+import { HOOK_CONTROL, HOOK_FEATURE } from "@/acp/controls"
+import { ARM_LABEL, DISARM_LABEL, HOOK_RULE, HOOK_STATES, HOOKS_LABEL, NO_HOOKS, PAUSE_ALL_LABEL, RESUME_ALL_LABEL } from "@/controls/model"
 import { StoreContext } from "@/store"
-import { AUTOMATION_STATES, NO_AUTOMATIONS } from "#web/controls/model"
 import ControlsPanel from "#web/controls/panel"
 import { listing, opened, SESSION } from "#web/test/owner-agent"
 
-const AUTOMATION = { name: "report", description: "Report on idle", status: null }
+const HOOK = { name: "report", description: "Report on idle", status: null }
 let root: Root
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
 
@@ -44,31 +43,41 @@ async function menu(scope: ParentNode) {
   return document.querySelector('[role="menu"]')!
 }
 
-test("Arm and Disarm live in the automation menu, while Pause all and Resume all use the section menu", async () => {
+test("Arm and Disarm live in the hook menu, while Pause all and Resume all use the section menu", async () => {
   let armed = false
-  const { agent, close } = await mount(AUTOMATION_FEATURE, AUTOMATION_CONTROL, ({ request }: { request: { action: string } }) => {
+  const { agent, close } = await mount(HOOK_FEATURE, HOOK_CONTROL, ({ request }: { request: { action: string } }) => {
     if (request.action === "arm") armed = true
     if (request.action === "disarm") armed = false
-    return { kind: "automations", detail: [{ ...AUTOMATION, armed: armed ? {} : null }] }
+    return { kind: "hooks", detail: [{ ...HOOK, armed: armed ? {} : null }] }
   })
-  const [row] = rows("automation")
-  const header = document.querySelector(`section[aria-label="${AUTOMATIONS_LABEL}"] h3`)!.parentElement!
-  for (const [label, action, status] of [[ARM_LABEL, "arm", AUTOMATION_STATES.off], [DISARM_LABEL, "disarm", AUTOMATION_STATES.armed]] as const) {
+  const [row] = rows("hook")
+  const header = document.querySelector(`section[aria-label="${HOOKS_LABEL}"] h3`)!.parentElement!
+  for (const [label, action, status] of [[ARM_LABEL, "arm", HOOK_STATES.off.label], [DISARM_LABEL, "disarm", HOOK_STATES.armed.label]] as const) {
     expect(row!.textContent).toContain(status)
     expect(named(row!, "button", label)).toBeUndefined()
     await press(named(await menu(row!), '[role="menuitem"]', label)!)
-    expect(agent.requests(AUTOMATION_CONTROL)).toContainEqual(request(action, { name: AUTOMATION.name }))
+    expect(agent.requests(HOOK_CONTROL)).toContainEqual(request(action, { name: HOOK.name }))
   }
   for (const [label, action] of [[PAUSE_ALL_LABEL, "pause"], [RESUME_ALL_LABEL, "resume"]] as const) {
     await press(named(await menu(header), '[role="menuitem"]', label)!)
-    expect(agent.requests(AUTOMATION_CONTROL)).toContainEqual(request(action))
+    expect(agent.requests(HOOK_CONTROL)).toContainEqual(request(action))
   }
   expect(close).not.toHaveBeenCalled()
 })
 
-test("an empty automation list says so without a field or menu", async () => {
-  await mount(AUTOMATION_FEATURE, AUTOMATION_CONTROL, { kind: "automations", detail: [] })
-  const section = document.querySelector(`section[aria-label="${AUTOMATIONS_LABEL}"]`)!
-  expect(section.textContent).toContain(NO_AUTOMATIONS)
+test("an empty hook list says so without a field or menu", async () => {
+  await mount(HOOK_FEATURE, HOOK_CONTROL, { kind: "hooks", detail: [] })
+  const section = document.querySelector(`section[aria-label="${HOOKS_LABEL}"]`)!
+  expect(section.textContent).toContain(NO_HOOKS)
+  expect(section.textContent).toContain(HOOK_RULE)
   expect(section.querySelector('select, [aria-haspopup="menu"]')).toBeNull()
+})
+
+const STOPPED = "needs approval: armed under yolo"
+
+test("a hook stopped for approval shows that state and why", async () => {
+  await mount(HOOK_FEATURE, HOOK_CONTROL, { kind: "hooks", detail: [{ ...HOOK, armed: null, availability: { kind: "needs_approval", reason: STOPPED } }] })
+  const [row] = rows("hook")
+  expect(row!.textContent).toContain(HOOK_STATES.needsApproval.label)
+  expect(row!.textContent).toContain(STOPPED)
 })

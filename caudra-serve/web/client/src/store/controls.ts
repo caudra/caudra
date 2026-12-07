@@ -1,12 +1,12 @@
 import type { StateCreator } from "zustand/vanilla"
 
 import {
-  AUTOMATION_CONTROL,
-  AUTOMATIONS_LISTED,
+  HOOK_CONTROL,
+  HOOKS_LISTED,
   AUTOPILOT_CONTROL,
   GOAL_CONTROL,
   LIVE_SWITCH,
-  NO_AUTOMATION_WATCH,
+  NO_HOOK_WATCH,
   NO_RUNTIME,
   QUEUE_CONTENT_FEATURE,
   QUEUE_PLACE_FEATURE,
@@ -19,9 +19,9 @@ import {
   TASK_QUEUE_REFUSAL_TEXTS,
   TASK_QUEUE_STALE_TEXT,
   applyRuntimeEvent,
-  automationList,
+  hookList,
   heardFiring,
-  listedAutomations,
+  listedHooks,
   sawFailures,
   autopilotReceiptSchema,
   controlResultSchema,
@@ -41,7 +41,7 @@ import {
   type RevertAnchor,
   type RestoreStatus,
   taskQueueOutcomeText,
-  type AutomationWatch,
+  type HookWatch,
   type ControlResult,
   type GoalState,
   type OwnerQueue,
@@ -111,7 +111,7 @@ export interface SessionControls {
    * are answers that crossed that word on the way. */
   endedTasks: Record<string, true>
   runtime: RuntimeState
-  automations: AutomationWatch
+  hooks: HookWatch
   /** The goal and autopilot as the owner last reported them, for a session with `goal/state`. */
   goalState: GoalState | null
   showDecisions: boolean
@@ -145,7 +145,7 @@ export const NO_CONTROLS: SessionControls = {
   taskNotice: null,
   endedTasks: {},
   runtime: NO_RUNTIME,
-  automations: NO_AUTOMATION_WATCH,
+  hooks: NO_HOOK_WATCH,
   goalState: null,
   showDecisions: true,
   forkWarning: null,
@@ -153,9 +153,9 @@ export const NO_CONTROLS: SessionControls = {
 
 export type ControlsChange = Partial<SessionControls> | ((controls: SessionControls) => Partial<SessionControls>)
 
-export type AutomationRequest =
+export type HookRequest =
   | { action: "list" | "pause" | "resume" }
-  | { action: "validate" | "disarm" | "inspect"; name: string }
+  | { action: "disarm"; name: string }
   | { action: "arm"; name: string; args?: unknown }
   | { action: "history"; name?: string; limit?: number }
 
@@ -211,10 +211,10 @@ export interface ControlsState {
    * closes and changed text goes back to the person. */
   saveTaskEdit: (sessionId: string) => Promise<boolean>
   cancelTaskEdit: (sessionId: string) => void
-  /** Sends `request`; a listing it answers with also counts the armed automations. */
-  automationControl: (sessionId: string, request: AutomationRequest) => Promise<ControlResult>
-  /** The automations controls showed the failed firings heard so far. */
-  sawAutomationFailures: (sessionId: string) => void
+  /** Sends `request`; a listing it answers with also counts the armed hooks. */
+  hookControl: (sessionId: string, request: HookRequest) => Promise<ControlResult>
+  /** The hooks controls showed the failed firings heard so far. */
+  sawHookFailures: (sessionId: string) => void
   setGoal: (sessionId: string, condition: string) => Promise<string>
   clearGoal: (sessionId: string) => Promise<string>
   engageAutopilot: (sessionId: string, goal?: string) => Promise<string>
@@ -504,7 +504,7 @@ export function createControlsSlice(): StateCreator<AppState, [], [], ControlsSt
       receiveGoalState: (sessionId, state) => patch(sessionId, ({ goalState }) => ({ goalState: laterGoalState(goalState, state) })),
       receiveOwnerQueue: (sessionId, queue) => patch(sessionId, (controls) => newer(controls, queue)),
       receiveRuntime: (sessionId, event) =>
-        patch(sessionId, (controls) => ({ runtime: applyRuntimeEvent(controls.runtime, event), automations: heardFiring(controls.automations, event) })),
+        patch(sessionId, (controls) => ({ runtime: applyRuntimeEvent(controls.runtime, event), hooks: heardFiring(controls.hooks, event) })),
       attribute: (sessionId, messageId, label) => {
         const attributions = get().attributions
         if (attributions[sessionId]?.[messageId] === label) return
@@ -631,12 +631,12 @@ export function createControlsSlice(): StateCreator<AppState, [], [], ControlsSt
         return applied
       },
       cancelTaskEdit: (sessionId) => patch(sessionId, { taskEdit: null }),
-      automationControl: async (sessionId, request) => {
-        const result = controlResultSchema.parse(await control(sessionId, AUTOMATION_CONTROL, { request }))
-        if (result.kind === AUTOMATIONS_LISTED) patch(sessionId, (controls) => ({ automations: listedAutomations(controls.automations, automationList(result)) }))
+      hookControl: async (sessionId, request) => {
+        const result = controlResultSchema.parse(await control(sessionId, HOOK_CONTROL, { request }))
+        if (result.kind === HOOKS_LISTED) patch(sessionId, (controls) => ({ hooks: listedHooks(controls.hooks, hookList(result)) }))
         return result
       },
-      sawAutomationFailures: (sessionId) => patch(sessionId, (controls) => ({ automations: sawFailures(controls.automations) })),
+      sawHookFailures: (sessionId) => patch(sessionId, (controls) => ({ hooks: sawFailures(controls.hooks) })),
       setGoal: async (sessionId, condition) =>
         goalText(goalSetSchema.parse(await control(sessionId, GOAL_CONTROL, { request: { action: "set", condition } }))),
       clearGoal: async (sessionId) => {

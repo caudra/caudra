@@ -6,12 +6,12 @@ import { listedChild } from "@/chat/children/session"
 import { toolKey } from "@/chat/draft"
 import { emptySession } from "@/chat/reducer"
 import type { Ask, ChatSession, ToolItem } from "@/chat/types"
-import { AUTOMATIONS_LABEL } from "@/controls/model"
+import { HOOKS_LABEL } from "@/controls/model"
 import type { SessionStatus } from "@/events/stream"
 import type { Task } from "@/orchestration/model"
 import { NO_CONTROLS, StoreContext, type AppStore } from "@/store"
 import { ownerText } from "@/chat/shell-view"
-import { ActivityRow, ACTIVITY_TITLE, failedText, moreText, OpenAutomations, runningText, WAITING_LABEL } from "#web/status/activity-chips"
+import { ActivityRow, ACTIVITY_TITLE, failedText, moreText, OpenHooks, runningText, WAITING_LABEL } from "#web/status/activity-chips"
 import { quietStore } from "#web/test/seat"
 import { runAt } from "@/test/transcript"
 
@@ -60,16 +60,16 @@ function seeded(session: Partial<ChatSession>, told: SessionStatus = status()): 
   return store
 }
 
-function render(store: AppStore, openAutomations: () => void = () => undefined): HTMLElement {
+function render(store: AppStore, openHooks: () => void = () => undefined): HTMLElement {
   host = document.createElement("div")
   document.body.append(host)
   root = createRoot(host)
   act(() =>
     root!.render(
       <StoreContext value={store}>
-        <OpenAutomations value={openAutomations}>
+        <OpenHooks value={openHooks}>
           <ActivityRow sessionId={SESSION} />
-        </OpenAutomations>
+        </OpenHooks>
       </StoreContext>
     )
   )
@@ -139,16 +139,16 @@ describe("the activity row", () => {
     expect(document.querySelectorAll('[data-testid="activity-waiting-child"]')).toHaveLength(listed)
   })
 
-  test("names the armed automations and failed firings not yet seen, and opens them in the controls", () => {
+  test("names the armed hooks and failed firings not yet seen, and opens them in the controls", () => {
     const store = seeded({})
-    store.setState({ sessionControls: { [SESSION]: { ...NO_CONTROLS, automations: { armed: 2, failed: ["fire-1"], seen: 0 } } } })
-    const openAutomations = mock()
-    render(store, openAutomations)
-    const chip = byTestId("activity-chip-automations")
-    expect(chip.textContent).toBe(`${AUTOMATIONS_LABEL}2${failedText(1)}`)
+    store.setState({ sessionControls: { [SESSION]: { ...NO_CONTROLS, hooks: { armed: 2, failed: ["fire-1"], seen: 0 } } } })
+    const openHooks = mock()
+    render(store, openHooks)
+    const chip = byTestId("activity-chip-hooks")
+    expect(chip.textContent).toBe(`${HOOKS_LABEL}2${failedText(1)}`)
     expect(byTestId("activity-summary").textContent).toContain(failedText(1))
 
     act(() => chip.click())
-    expect(openAutomations).toHaveBeenCalledTimes(1)
+    expect(openHooks).toHaveBeenCalledTimes(1)
   })
 })

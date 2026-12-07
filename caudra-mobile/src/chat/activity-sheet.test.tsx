@@ -5,7 +5,7 @@ import type { ReactElement } from "react"
 import { NEEDS_ANSWER } from "@/chat/children/words"
 import { ownerText, SHELL_COMMAND } from "@/chat/shell-view"
 import type { Ask, Subagent } from "@/chat/types"
-import { AUTOMATIONS_LABEL } from "@/controls/model"
+import { HOOKS_LABEL } from "@/controls/model"
 import type { SessionStatus } from "@/events/stream"
 import { BACKGROUND, FOREGROUND_TIP, LIST_FEATURE, type Task, type TaskList } from "@/orchestration/model"
 import { StoreContext, type AppState, type AppStore } from "@/store"
@@ -34,7 +34,7 @@ jest.mock("react-native-safe-area-context", () => ({ useSafeAreaInsets: () => ({
 function busyStore(): AppStore {
   const store = openStore(sessionWith([], { subagents: [WORKER, ASKER], asks: [ASK] }), [LIST_FEATURE])
   store.setState({ listTasks: jest.fn<AppState["listTasks"]>(async () => LIST), statuses: { [SESSION]: TOLD } })
-  store.getState().patchControls(SESSION, { automations: { armed: 2, failed: ["fire-1"], seen: 0 } })
+  store.getState().patchControls(SESSION, { hooks: { armed: 2, failed: ["fire-1"], seen: 0 } })
   return store
 }
 
@@ -87,9 +87,9 @@ test("the sheet lists each group with how each runs and opens each row where it 
   await fireEvent.press(waiting.getByRole("button", { name: new RegExp(ASKER.label) }))
   expect(open).toHaveBeenLastCalledWith({ kind: "child", subagentId: ASKER.id })
 
-  const automations = within(screen.getByTestId("activity-automations"))
-  expect(automations.getByText(armedText(2))).toBeOnTheScreen()
-  expect(automations.getByText(failedText(1))).toBeOnTheScreen()
-  await fireEvent.press(screen.getByRole("button", { name: new RegExp(AUTOMATIONS_LABEL) }))
-  expect(open).toHaveBeenLastCalledWith({ kind: "background", at: { kind: "automations" } })
+  const hooks = within(screen.getByTestId("activity-hooks"))
+  expect(hooks.getByText(armedText(2))).toBeOnTheScreen()
+  expect(hooks.getByText(failedText(1))).toBeOnTheScreen()
+  await fireEvent.press(screen.getByRole("button", { name: new RegExp(HOOKS_LABEL) }))
+  expect(open).toHaveBeenLastCalledWith({ kind: "background", at: { kind: "hooks" } })
 })

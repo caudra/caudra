@@ -2,7 +2,7 @@ import { Pressable, Text, View } from "react-native"
 
 import { NEEDS_ANSWER } from "@/chat/children/words"
 import { ownerText, shellTitle } from "@/chat/shell-view"
-import { AUTOMATIONS_LABEL } from "@/controls/model"
+import { HOOKS_LABEL } from "@/controls/model"
 import { type Activity, type RunningAgent, type RunningShell } from "@/orchestration/activity"
 import type { TaskList } from "@/orchestration/model"
 import { useActivity } from "@/orchestration/use-activity"
@@ -61,13 +61,13 @@ function running(activity: Activity): number {
 
 /** One chip beside the activity line, where anything runs or waits beside the
  * conversation: how many run, else Activity, with what waits for an answer
- * and the failed automation firings not yet seen. It opens the activity sheet. */
+ * and the failed hook firings not yet seen. It opens the activity sheet. */
 export function ActivityChip({ sessionId, open }: { sessionId: string; open: (sheet: ChatSheet) => void }) {
   const { activity } = useSessionActivity(sessionId)
   const count = running(activity)
   const waiting = activity.waiting.length
-  const failed = activity.automations.unseenFailures
-  if (count === 0 && waiting === 0 && failed === 0 && !activity.automations.armed) return null
+  const failed = activity.hooks.unseenFailures
+  if (count === 0 && waiting === 0 && failed === 0 && !activity.hooks.armed) return null
   const label = count > 0 ? runningText(count) : ACTIVITY
   const badges = [...(waiting > 0 ? [waitingText(waiting)] : []), ...(failed > 0 ? [failedText(failed)] : [])]
   return (
@@ -133,13 +133,13 @@ function ShellRow({ shell, open }: { shell: RunningShell; open: (sheet: ChatShee
 /** What runs and waits beside the conversation of `sessionId`, a group each:
  * running agents, which open their conversation; shells, which open what they print;
  * the subagents waiting for an answer, which open the one asking; and the
- * automations, which open where Tasks lists them. */
+ * hooks, which open where Tasks lists them. */
 export function ActivitySheet({ sessionId, open, onClose }: { sessionId: string; open: (sheet: ChatSheet) => void; onClose: () => void }) {
   const { activity, list } = useSessionActivity(sessionId)
-  const { agents, shells, waiting, automations } = activity
-  const armed = automations.armed ?? 0
-  const showsAutomations = armed > 0 || automations.unseenFailures > 0
-  const empty = agents.count === 0 && shells.count === 0 && waiting.length === 0 && !showsAutomations
+  const { agents, shells, waiting, hooks } = activity
+  const armed = hooks.armed ?? 0
+  const showsHooks = armed > 0 || hooks.unseenFailures > 0
+  const empty = agents.count === 0 && shells.count === 0 && waiting.length === 0 && !showsHooks
   return (
     <BottomSheet testID="activity-sheet" visible onClose={onClose} header={<SheetTitle icon={icons.background}>{ACTIVITY}</SheetTitle>}>
       {empty && <Text className="text-sm text-muted-foreground">{NOTHING_RUNS}</Text>}
@@ -167,16 +167,16 @@ export function ActivitySheet({ sessionId, open, onClose }: { sessionId: string;
           ))}
         </Section>
       )}
-      {showsAutomations && (
+      {showsHooks && (
         <View className="border-t border-border pt-3">
           <ListRow
-            testID="activity-automations"
-            icon={icons.automation}
-            title={AUTOMATIONS_LABEL}
+            testID="activity-hooks"
+            icon={icons.hooks}
+            title={HOOKS_LABEL}
             meta={armed > 0 ? armedText(armed) : undefined}
-            pills={automations.unseenFailures > 0 && <StatusPill label={failedText(automations.unseenFailures)} tone="error" />}
+            pills={hooks.unseenFailures > 0 && <StatusPill label={failedText(hooks.unseenFailures)} tone="error" />}
             chevron
-            onPress={() => open({ kind: "background", at: { kind: "automations" } })}
+            onPress={() => open({ kind: "background", at: { kind: "hooks" } })}
           />
         </View>
       )}

@@ -9,7 +9,7 @@ import { Sheet, SheetBody, SheetContent, SheetHeader, SheetTitle, SheetTrigger }
 import { usePhoneLayout } from "#web/hooks/use-mobile"
 import { ModeMark } from "#web/orchestration/mode-mark"
 import { OPENS_SHELL, ownerText, SHELL_COMMAND } from "@/chat/shell-view"
-import { AUTOMATIONS_LABEL } from "@/controls/model"
+import { HOOKS_LABEL } from "@/controls/model"
 import type { Activity, Counted, RunningAgent, RunningShell, WaitingChild } from "@/orchestration/activity"
 import { stateText } from "@/orchestration/model"
 import { useActivity } from "@/orchestration/use-activity"
@@ -51,16 +51,16 @@ const ROW =
 const GROUP_TITLE = "px-2 pb-1 text-xs font-medium text-muted-foreground"
 const META = "shrink-0 text-xs text-muted-foreground tabular-nums"
 
-/** Opens the session's controls at its automations, where the chat offers them. */
-export const OpenAutomations = createContext<(() => void) | null>(null)
+/** Opens the session's controls at its hooks, where the chat offers them. */
+export const OpenHooks = createContext<(() => void) | null>(null)
 
-function showsAutomations({ armed, unseenFailures }: Activity["automations"]): boolean {
+function showsHooks({ armed, unseenFailures }: Activity["hooks"]): boolean {
   return (armed ?? 0) > 0 || unseenFailures > 0
 }
 
 /** Whether `activity` has anything to show. */
-export function showsActivity({ agents, shells, waiting, automations }: Activity): boolean {
-  return agents.count > 0 || shells.count > 0 || waiting.length > 0 || showsAutomations(automations)
+export function showsActivity({ agents, shells, waiting, hooks }: Activity): boolean {
+  return agents.count > 0 || shells.count > 0 || waiting.length > 0 || showsHooks(hooks)
 }
 
 function useOpeners(sessionId: string) {
@@ -180,10 +180,10 @@ function PopoverChip({ testId, label, children }: { testId: string; label: React
   )
 }
 
-function AutomationsChip({ armed, failed, open }: { armed: number | null; failed: number; open: () => void }) {
+function HooksChip({ armed, failed, open }: { armed: number | null; failed: number; open: () => void }) {
   return (
-    <button type="button" className={CHIP} onClick={open} data-testid="activity-chip-automations">
-      <ChipLabel icon={ZapIcon} label={AUTOMATIONS_LABEL} count={armed || null} />
+    <button type="button" className={CHIP} onClick={open} data-testid="activity-chip-hooks">
+      <ChipLabel icon={ZapIcon} label={HOOKS_LABEL} count={armed || null} />
       {failed > 0 && <Badge className={FAILED_BADGE}>{failedText(failed)}</Badge>}
     </button>
   )
@@ -191,9 +191,9 @@ function AutomationsChip({ armed, failed, open }: { armed: number | null; failed
 
 /** The session's activity, each kind a chip of its own. */
 function Chips({ sessionId, activity }: { sessionId: string; activity: Activity }) {
-  const { agents, shells, waiting, automations } = activity
+  const { agents, shells, waiting, hooks } = activity
   const opens = useOpeners(sessionId)
-  const openAutomations = useContext(OpenAutomations)
+  const openHooks = useContext(OpenHooks)
   return (
     <>
       {agents.count > 0 && (
@@ -217,8 +217,8 @@ function Chips({ sessionId, activity }: { sessionId: string; activity: Activity 
           </PopoverChip>
         )
       )}
-      {openAutomations !== null && showsAutomations(automations) && (
-        <AutomationsChip armed={automations.armed} failed={automations.unseenFailures} open={openAutomations} />
+      {openHooks !== null && showsHooks(hooks) && (
+        <HooksChip armed={hooks.armed} failed={hooks.unseenFailures} open={openHooks} />
       )}
     </>
   )
@@ -235,8 +235,8 @@ function Group({ title, children }: { title: string; children: ReactNode }) {
 
 /** Every kind of the session's activity, grouped, for the one chip that stands for them all. */
 function Groups({ sessionId, activity, done }: { sessionId: string; activity: Activity; done: () => void }) {
-  const { agents, shells, waiting, automations } = activity
-  const openAutomations = useContext(OpenAutomations)
+  const { agents, shells, waiting, hooks } = activity
+  const openHooks = useContext(OpenHooks)
   return (
     <div className="flex flex-col gap-3" data-testid="activity-groups">
       {waiting.length > 0 && (
@@ -254,13 +254,13 @@ function Groups({ sessionId, activity, done }: { sessionId: string; activity: Ac
           <ShellRows sessionId={sessionId} shells={shells} done={done} />
         </Group>
       )}
-      {openAutomations !== null && showsAutomations(automations) && (
-        <Group title={AUTOMATIONS_LABEL}>
-          <button type="button" className={ROW} onClick={() => { done(); openAutomations() }} data-testid="activity-automations-row">
+      {openHooks !== null && showsHooks(hooks) && (
+        <Group title={HOOKS_LABEL}>
+          <button type="button" className={ROW} onClick={() => { done(); openHooks() }} data-testid="activity-hooks-row">
             <span className="flex min-w-0 items-center gap-2">
               <ZapIcon aria-hidden className="size-3.5 shrink-0 text-muted-foreground" />
-              <span className="min-w-0 flex-1 truncate">{armedText(automations.armed ?? 0)}</span>
-              {automations.unseenFailures > 0 && <Badge className={FAILED_BADGE}>{failedText(automations.unseenFailures)}</Badge>}
+              <span className="min-w-0 flex-1 truncate">{armedText(hooks.armed ?? 0)}</span>
+              {hooks.unseenFailures > 0 && <Badge className={FAILED_BADGE}>{failedText(hooks.unseenFailures)}</Badge>}
             </span>
           </button>
         </Group>
@@ -282,7 +282,7 @@ function Summary({ sessionId, activity }: { sessionId: string; activity: Activit
       {running > 0 ? <LiveDot /> : <BotIcon aria-hidden />}
       <span>{running > 0 ? runningText(running) : ACTIVITY_TITLE}</span>
       {activity.waiting.length > 0 && <Badge className={WAITING_BADGE}>{activity.waiting.length}</Badge>}
-      {activity.automations.unseenFailures > 0 && <Badge className={FAILED_BADGE}>{failedText(activity.automations.unseenFailures)}</Badge>}
+      {activity.hooks.unseenFailures > 0 && <Badge className={FAILED_BADGE}>{failedText(activity.hooks.unseenFailures)}</Badge>}
     </>
   )
   const groups = <Groups sessionId={sessionId} activity={activity} done={done} />

@@ -7,9 +7,9 @@ import { promisify } from "node:util"
 import { startSession } from "./actions"
 import { CHILD_A_LABEL, CHILD_A_WAIT, CHILD_B_LABEL, CHILD_B_WAIT, CHILDREN_PROMPT, CHILDREN_REPLY, SHELL_REVEAL_BACKGROUND, SHELL_REVEAL_PROMPT, SHELL_REVEAL_RELEASE, SHELL_REVEAL_REPLY } from "./model"
 import { closeConversation, closeShellView, shoot, stopFromCard } from "./timeline"
-import { AUTOMATION_CONTROL, AUTOMATION_FEATURE, AUTOMATION_FIRED } from "../client/src/acp/controls"
+import { HOOK_CONTROL, HOOK_FEATURE, HOOK_FIRED } from "../client/src/acp/controls"
 import { STOP_TASK } from "../client/src/chat/children/words"
-import { AUTOMATIONS_LABEL } from "../client/src/controls/model"
+import { HOOKS_LABEL } from "../client/src/controls/model"
 import { ACTIVITY_TITLE, failedText, RUNNING_LABEL, runningText, SHELLS_LABEL, WAITING_LABEL } from "../src/status/activity-chips"
 
 const ACP_SOCKET = /\/api\/acp\?/
@@ -31,9 +31,9 @@ interface ActivityWindow extends Window {
   activitySocket: WebSocket
 }
 
-/** The ACP socket with automations offered and answered here, and answers to asks this spec sends kept from the
+/** The ACP socket with hooks offered and answered here, and answers to asks this spec sends kept from the
  * server. */
-async function fakeAutomations(page: Page) {
+async function fakeHooks(page: Page) {
   await page.addInitScript(() => {
     const NativeSocket = WebSocket
     window.WebSocket = class extends NativeSocket {
@@ -48,8 +48,8 @@ async function fakeAutomations(page: Page) {
     socket.onMessage((message) => {
       const frame = JSON.parse(String(message))
       if (frame.id === ASK_ID) return
-      if (frame.method === AUTOMATION_CONTROL) {
-        socket.send(JSON.stringify({ jsonrpc: "2.0", id: frame.id, result: { kind: "automations", detail: ARMED } }))
+      if (frame.method === HOOK_CONTROL) {
+        socket.send(JSON.stringify({ jsonrpc: "2.0", id: frame.id, result: { kind: "hooks", detail: ARMED } }))
         return
       }
       server.send(String(message))
@@ -57,7 +57,7 @@ async function fakeAutomations(page: Page) {
     server.onMessage((message) => {
       const frame = JSON.parse(String(message))
       const features = frame.result?._meta?.caudra?.features
-      if (frame.result?.sessionId && Array.isArray(features)) features.push(AUTOMATION_FEATURE)
+      if (frame.result?.sessionId && Array.isArray(features)) features.push(HOOK_FEATURE)
       socket.send(JSON.stringify(frame))
     })
   })
@@ -92,12 +92,12 @@ async function openActivity(page: Page, phone: boolean, chip: string): Promise<P
   return sheet
 }
 
-test("running and asking subagents and the automations show as chips that open what they count", async ({ page, request }, info) => {
+test("running and asking subagents and the hooks show as chips that open what they count", async ({ page, request }, info) => {
   test.setTimeout(150_000)
   const phone = info.project.use.isMobile === true
   const errors: string[] = []
   page.on("pageerror", (error) => errors.push(error.message))
-  await fakeAutomations(page)
+  await fakeHooks(page)
   const runtime: Runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
   const modelLog = join(process.env.E2E_ARTIFACTS!, "model.jsonl")
   const modelStart = (await readFile(modelLog, "utf8").catch(() => "")).length
@@ -108,7 +108,7 @@ test("running and asking subagents and the automations show as chips that open w
   try {
     const sessionId = await signIn(page, runtime)
     if (phone) await expect(summary).toHaveText(ACTIVITY_TITLE)
-    else await expect(page.getByTestId("activity-chip-automations")).toHaveText(`${AUTOMATIONS_LABEL}1`)
+    else await expect(page.getByTestId("activity-chip-hooks")).toHaveText(`${HOOKS_LABEL}1`)
 
     await page.getByTestId("prompt").fill(CHILDREN_PROMPT)
     await page.getByTestId("send").click()
@@ -159,14 +159,14 @@ test("running and asking subagents and the automations show as chips that open w
       await page.setViewportSize(info.project.use.viewport!)
     }
 
-    await told(page, { jsonrpc: "2.0", method: "_caudra/event", params: { sessionId, runId: null, eventId: FIRE_ID, event: { type: AUTOMATION_FIRED, fire_id: FIRE_ID, status: "failed" } } })
-    const failed = phone ? summary : page.getByTestId("activity-chip-automations")
+    await told(page, { jsonrpc: "2.0", method: "_caudra/event", params: { sessionId, runId: null, eventId: FIRE_ID, event: { type: HOOK_FIRED, fire_id: FIRE_ID, status: "failed" } } })
+    const failed = phone ? summary : page.getByTestId("activity-chip-hooks")
     await expect(failed).toContainText(failedText(1))
-    await shoot(page, info, SHOTS, "06-automation-failed", row)
-    const automations = await openActivity(page, phone, "activity-chip-automations")
-    if (phone) await automations.getByTestId("activity-automations-row").click()
+    await shoot(page, info, SHOTS, "06-hook-failed", row)
+    const hooks = await openActivity(page, phone, "activity-chip-hooks")
+    if (phone) await hooks.getByTestId("activity-hooks-row").click()
     const controls = page.getByTestId("controls-panel")
-    await expect(controls.getByRole("region", { name: AUTOMATIONS_LABEL })).toBeInViewport()
+    await expect(controls.getByRole("region", { name: HOOKS_LABEL })).toBeInViewport()
     await expect(failed).not.toContainText(failedText(1))
     await page.getByRole("button", { name: "Close session controls" }).click()
 

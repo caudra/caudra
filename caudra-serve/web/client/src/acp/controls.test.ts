@@ -1,13 +1,13 @@
 import { expect, test } from "bun:test"
 
 import {
-  AUTOMATION_FIRED,
+  HOOK_FIRED,
   CANCEL_IDLE_TEXT,
   CANCEL_NOT_ISSUED_TEXT,
   CANCEL_STALE_TEXT,
   DEFERRED_ANSWER,
   MAX_FAILED_FIRINGS,
-  NO_AUTOMATION_WATCH,
+  NO_HOOK_WATCH,
   NO_RUNTIME,
   QUESTION_DECLINED_REPLY,
   QUESTION_DEFERRED_REPLY,
@@ -20,7 +20,8 @@ import {
   TASK_QUEUE_STALE_TEXT,
   answeredText,
   applyRuntimeEvent,
-  automationList,
+  hookList,
+  hookState,
   cancelOutcome,
   cancelText,
   controllerLabel,
@@ -28,7 +29,7 @@ import {
   forkOffer,
   goalText,
   heardFiring,
-  listedAutomations,
+  listedHooks,
   nativeQuestionSchema,
   ownerQueueChangedSchema,
   queueMutationSchema,
@@ -298,18 +299,28 @@ test.each([
   expect(applyRuntimeEvent(NO_RUNTIME, event)).toBe(NO_RUNTIME)
 })
 
-test("an automation answer lists one or many", () => {
-  const automation = { name: "nightly", description: "Runs at night", armed: null, status: "idle" }
+test("a hook answer lists one or many", () => {
+  const hook = { name: "nightly", description: "Runs at night", armed: null, status: "idle" }
 
-  expect(automationList({ kind: "automations", detail: [automation] })).toHaveLength(1)
-  expect(automationList({ kind: "automation", detail: automation })).toHaveLength(1)
-  expect(automationList({ kind: "history", detail: [] })).toEqual([])
+  expect(hookList({ kind: "hooks", detail: [hook] })).toHaveLength(1)
+  expect(hookList({ kind: "hook", detail: hook })).toHaveLength(1)
+  expect(hookList({ kind: "history", detail: [] })).toEqual([])
 })
 
-const firing = (fireId: string, status = "failed") => ({ type: AUTOMATION_FIRED, automation: "nightly", fire_id: fireId, status })
+test("a listed hook's state reads its arming, pause and availability", () => {
+  const hook = { name: "nightly", description: "Runs at night", armed: null, status: { kind: "idle" } }
+  const stopped = "needs approval: armed under yolo"
+  expect(hookState({ ...hook, armed: "manual" })).toEqual({ kind: "armed", reason: null })
+  expect(hookState({ ...hook, armed: "manual", status: { kind: "paused" } })).toEqual({ kind: "paused", reason: null })
+  expect(hookState(hook)).toEqual({ kind: "off", reason: null })
+  expect(hookState({ ...hook, availability: { kind: "needs_approval", reason: stopped } })).toEqual({ kind: "needsApproval", reason: stopped })
+  expect(hookState({ ...hook, availability: { kind: "invalid", reason: "bad" } })).toEqual({ kind: "invalid", reason: "bad" })
+})
+
+const firing = (fireId: string, status = "failed") => ({ type: HOOK_FIRED, hook: "nightly", fire_id: fireId, status })
 
 test("a failed firing counts once, and showing them leaves none unseen until the next", () => {
-  let watch = heardFiring(NO_AUTOMATION_WATCH, firing("fire-1"))
+  let watch = heardFiring(NO_HOOK_WATCH, firing("fire-1"))
   watch = heardFiring(watch, firing("fire-1"))
   watch = heardFiring(watch, firing("fire-2", "succeeded"))
   expect(unseenFailures(watch)).toBe(1)
@@ -322,7 +333,7 @@ test("a failed firing counts once, and showing them leaves none unseen until the
 })
 
 test("failed firings past the cap drop the oldest, seen ones first", () => {
-  let watch = NO_AUTOMATION_WATCH
+  let watch = NO_HOOK_WATCH
   for (let fire = 0; fire < MAX_FAILED_FIRINGS; fire++) watch = heardFiring(watch, firing(`fire-${fire}`))
   watch = heardFiring(sawFailures(watch), firing("newest"))
 
@@ -330,10 +341,10 @@ test("failed firings past the cap drop the oldest, seen ones first", () => {
   expect(unseenFailures(watch)).toBe(1)
 })
 
-test("a listing counts the armed automations, and failures count with none armed", () => {
+test("a listing counts the armed hooks, and failures count with none armed", () => {
   const nightly = { name: "nightly", description: "Runs at night", status: "idle" }
-  const watch = listedAutomations(NO_AUTOMATION_WATCH, [{ ...nightly, armed: { at: "02:00" } }, { ...nightly, name: "weekly", armed: null }])
+  const watch = listedHooks(NO_HOOK_WATCH, [{ ...nightly, armed: { at: "02:00" } }, { ...nightly, name: "weekly", armed: null }])
 
   expect(watch.armed).toBe(1)
-  expect(unseenFailures(heardFiring(listedAutomations(watch, []), firing("fire-1")))).toBe(1)
+  expect(unseenFailures(heardFiring(listedHooks(watch, []), firing("fire-1")))).toBe(1)
 })
