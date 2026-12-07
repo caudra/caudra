@@ -48,7 +48,7 @@ i want two caudra automations that work together in one slack issue channel.
 - models: `<triage, reproduce, code, media review>`
 - status emoji strings: `<seen, reproducing, reproduced, blocked, fixing, failed, pull request opened>`
 - budgets: `<polling, verdict wait, follow-up, repro, rejection, fix>`
-- slack bot token: `BENNY_SLACK_BOT_TOKEN`, with `channels:history` on the source channel
+- slack bot token: `BENNY_SLACK_BOT_TOKEN`, with `channels:history` on the source channel, or `groups:history` when it is private
 
 start from [`configuration.example.yaml`](./templates/configuration.example.yaml) and [`feature-map.example.md`](./skills/reproduce-and-fix-issues/references/feature-map.example.md). copy and fill them under `.caudra/benny/` in the target repository. keep secret values in your environment or the global `.env`.
 
@@ -63,7 +63,7 @@ the human enters setup by pointing caudra at this page, `pstack/automations/benn
 
 both automations are the `triage` and `reproduce` triggers of pstack's `benny` app, which setup checks out with `apps.checkout("pstack/benny")`, tests, and publishes. they run while `caudra serve` runs with apps on. never write a hook or another app that stands in for either.
 
-before setup tests anything, tell me to set `BENNY_SLACK_BOT_TOKEN` in my environment or the global `.env` (`~/.config/caudra/.env`) with `channels:history` on the source channel, and to add `set = { BENNY_SLACK_BOT_TOKEN = "{env:BENNY_SLACK_BOT_TOKEN}" }` under `[agent.shell_env]` in my global `caudra.toml`, which gives it to the app's triggers and to shell commands.
+before setup tests anything, tell me to set `BENNY_SLACK_BOT_TOKEN` in my environment or the global `.env` (`~/.config/caudra/.env`) with `channels:history` on the source channel, or `groups:history` when it is private, and to add `set = { BENNY_SLACK_BOT_TOKEN = "{env:BENNY_SLACK_BOT_TOKEN}" }` under `[agent.shell_env]` in my global `caudra.toml`, which gives it to the app's triggers and to shell commands.
 
 each automation opens a session whose prompt tells it to load its operational file: `triage` loads `pstack/automations/benny/skills/triage-issue-reports/SKILL.md` and `reproduce` loads `pstack/automations/benny/skills/reproduce-and-fix-issues/SKILL.md`, with the configuration at `.caudra/benny/configuration.yaml` unless i name another path.
 

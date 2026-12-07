@@ -94,7 +94,7 @@ The repro automation needs:
 - A pull request action that can open a draft pull request, such as `gh pr create --draft`
 - The configured control-adapter skill
 
-Both triggers poll Slack with `BENNY_SLACK_BOT_TOKEN`, so its bot needs `channels:history` on the source channel and must be a member of it. A trigger looks the token up in `[agent.shell_env] set` of the global `caudra.toml`, then in the environment `caudra serve` started in. Have the user add `set = { BENNY_SLACK_BOT_TOKEN = "{env:BENNY_SLACK_BOT_TOKEN}" }` under `[agent.shell_env]` in the global `caudra.toml`, with the value in their environment or the global `.env`, `~/.config/caudra/.env`. That also gives the token to shell commands. A project `.env` cannot set it. Never store the value in YAML.
+Both triggers poll Slack with `BENNY_SLACK_BOT_TOKEN`, so its bot needs `channels:history` on a public source channel, or `groups:history` on a private one, and must be a member of it. A trigger looks the token up in `[agent.shell_env] set` of the global `caudra.toml`, then in the environment `caudra serve` started in. Have the user add `set = { BENNY_SLACK_BOT_TOKEN = "{env:BENNY_SLACK_BOT_TOKEN}" }` under `[agent.shell_env]` in the global `caudra.toml`, with the value in their environment or the global `.env`, `~/.config/caudra/.env`. That also gives the token to shell commands. A project `.env` cannot set it. Never store the value in YAML.
 
 Slack reads, posts, reactions, and file downloads use a Slack MCP server's tools when one is enabled, else the Slack Web API with `curl` and the same token, which the `set` entry above gives to shell commands. With `curl`, the bot also needs the scopes for what the session does, such as `chat:write`, `reactions:write`, and `files:read`.
 
@@ -132,7 +132,7 @@ If any capability is missing, do not configure Benny for the source channel unti
 Benny's two automations are the triggers of pstack's `benny` app. They run only while the user runs `caudra serve` with `experimental.apps` on. Load `caudra-app-dev` with the `skill` tool before you work on the app, and read `../../FOR_AGENTS.md` as the primary user-intent source.
 
 1. If `apps.list()` in `code` shows `benny` installed, run `const { dir, revision } = await apps.checkout("benny")` to keep the user's earlier edits. Otherwise run `const { dir, revision } = await apps.checkout("pstack/benny")`.
-2. In the draft's header, add the target repository's absolute path to `uses.sessions.cwd` beside `/path/to/repository`, which the app's tests use. Change nothing else in the app.
+2. If the draft still holds the placeholder `/path/to/repository`, replace it with the target repository's absolute path in the header's `uses.sessions.cwd` and in every test under `tests/`. Change nothing else in the app.
 3. Run `apps.validate(dir)` and `apps.test(dir)`. If either fails, stop and tell the user. Do not edit the app to make it pass.
 4. Publish with `await apps.publish(dir, { expected: revision })`. The prompt shows the user what the app may reach: Slack with `BENNY_SLACK_BOT_TOKEN`, sessions in the repository, and both triggers.
 
@@ -155,7 +155,7 @@ await benny.configure({
 
 `reproduce` polls the channel's recent threads every two minutes. For each thread where the triage identity's reply carries `[benny:bug]` or `[benny:performance]`, it opens a session whose prompt tells it to load `pstack/automations/benny/skills/reproduce-and-fix-issues/SKILL.md` for that thread.
 
-Neither prompt carries Slack text. Each session reads the report from Slack itself. The templates `../../templates/triage-automation-prompt.md` and `../../templates/reproduce-automation-prompt.md` say what each prompt asks. Each session runs under the user's permission rules and asks the user as any session does. When one ends failed or cancelled, Benny pushes a notification to the user's devices. `benny.status()` shows the configuration and the sessions still at work, and `apps.logs("benny")` shows every run.
+Neither prompt carries Slack text. Each session reads the report from Slack itself. The templates `../../templates/triage-automation-prompt.md` and `../../templates/reproduce-automation-prompt.md` say what each prompt asks. Each session asks before every call the user's permission rules do not allow, whatever the user's default mode, and the call waits in the web UI until the user answers. Benny runs unattended only once those rules cover what its sessions do: `[shell] allow` patterns in the global `~/.config/caudra/permissions.toml` for the Slack `curl` commands, the `git` commands, and `gh pr create --draft *`, or an allow for the Slack MCP server's tools when Slack goes through one, which waits in `/permissions` for review. For file edits in the repository, the user answers the first prompt of a step 8 test session with an answer kept for the project. Tell the user this before step 8. Until the rules are in place, Benny's sessions get work done only while someone answers their prompts. When one ends failed or cancelled, Benny pushes a notification to the user's devices. `benny.status()` shows the configuration and the sessions still at work, and `apps.logs("benny")` shows every run.
 
 For an existing setup, finish configuration, routing, control-adapter, and feature-map validation, and never install a second copy under another name.
 

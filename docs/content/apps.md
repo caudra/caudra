@@ -73,7 +73,7 @@ The builtin pstack skill ships two apps as sources:
 - `pstack/benny` polls a Slack channel for issue reports. It opens a session that triages each new report, and a session that reproduces each report that triage marked as a bug. pstack's `pstack/automations/benny/FOR_AGENTS.md` page sets it up.
 - `pstack/watch_pr` polls GitHub pull requests through your GitHub connection and messages the session that watches one when its checks, reviews, or merge state change. pstack's babysit playbook sets it up.
 
-`apps.checkout("pstack/benny")` writes the bundled app into a scratch directory as a draft. It returns the directory, and as `revision` the active revision of your installed `benny`, or `null` when you have none. The agent adds your repository or session to the draft's header, tests it, and publishes it as your own app, so publishing asks you as it does for any app. A new Caudra version changes the bundled source and never your installed app. Check the bundled app out again to update.
+`apps.checkout("pstack/benny")` writes the bundled app into a scratch directory as a draft. It returns the directory, and as `revision` the active revision of your installed `benny`, or `null` when you have none. The agent puts your repository or session in place of the draft's placeholder, in its header and its tests, runs the tests, and publishes it as your own app, so publishing asks you as it does for any app. A new Caudra version changes the bundled source and never your installed app. Check the bundled app out again to update.
 
 ## App UIs
 
