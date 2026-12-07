@@ -40,10 +40,11 @@ const PROGRAM_H3: [&str; 5] = [
     "Verdict and merge",
     "Boot recipe",
 ];
-const PROGRAM_MARKERS: [&str; 3] = [
-    "git show origin/main:",
-    "`schedule` event every hour",
-    "status message",
+/// Each marker with the older spellings a plan written before it may still use.
+const PROGRAM_MARKERS: [&[&str]; 3] = [
+    &["git show origin/main:"],
+    &["`schedule` event every hour", "`schedule` trigger every hour"],
+    &["status message"],
 ];
 const HOW_TO_READ_MARKERS: [&str; 5] = [
     "One box is one unit of work",
@@ -365,8 +366,9 @@ fn check_program(problems: &mut Problems, program: &Section) {
             ),
         }
     }
-    for marker in PROGRAM_MARKERS {
-        if !body_has(program, marker) {
+    for spellings in PROGRAM_MARKERS {
+        if !spellings.iter().any(|marker| body_has(program, marker)) {
+            let marker = spellings[0];
             problems.fail(program.n, format!("{PROGRAM_CHECKLIST} lacks \"{marker}\""));
         }
     }
@@ -610,6 +612,8 @@ mod tests {
     const PLAN: &str = "plan.md";
     const NOT_AN_APPENDIX: &str = "\"## Example only\" after Close the program is not an appendix";
     const MID_SENTENCE_COLON: &str = "mid-sentence colon";
+    const SCHEDULE_EVENT: &str = "`schedule` event every hour";
+    const SCHEDULE_TRIGGER: &str = "`schedule` trigger every hour";
     const VALID_REPORT: &str = "PR 1  boxes=19  files=1 build=1 you-see=1 verify-unit=1 verify-live=10 verify-perf=4 review-gate=0 merge=1\n1 PR sections, 0 problems\n";
 
     fn valid_plan() -> String {
@@ -681,6 +685,13 @@ Recorded.
             (output.stdout.as_str(), output.stderr.as_str()),
             (VALID_REPORT, "")
         );
+    }
+
+    #[test_case(SCHEDULE_TRIGGER, 0; "the_older_trigger_wording_passes")]
+    #[test_case("`schedule` every hour", 1; "neither_wording_fails")]
+    fn the_hourly_schedule_marker_takes_either_wording(wording: &str, expected_exit: i32) {
+        let output = check(&valid_plan().replace(SCHEDULE_EVENT, wording));
+        assert_eq!(output.code, expected_exit, "{}", output.stderr);
     }
 
     #[test_case(&[]; "no argument")]
