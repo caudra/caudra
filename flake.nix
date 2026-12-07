@@ -78,10 +78,10 @@
             || (builtins.match ".*/caudra-highlight/syntaxes/.*" path != null)
             || (builtins.match ".*/words/.*" path != null)
             || (builtins.match ".*/decisions/questions/.*" path != null)
-            || (builtins.match ".*/caudra-automation/(skill|tests/examples)/.*" path != null)
+            || (builtins.match ".*/caudra-(hooks|apps)/(skill|tests/examples)/.*" path != null)
             || (builtins.match ".*/caudra-typst/(skill|templates)/.*" path != null)
             || (
-              builtins.match ".*/caudra-(emil|knowledge-work|mattpocock|pstack)/(upstream|translated|caudra|automations)/.*" path
+              builtins.match ".*/caudra-(emil|knowledge-work|mattpocock|pstack)/(upstream|translated|caudra|apps)/.*" path
               != null
             )
             || (builtins.match ".*/docs/(content|examples)/.*" path != null)
