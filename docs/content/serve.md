@@ -233,7 +233,7 @@ The page may load only the server's own scripts, styles, images, and fonts, and 
 
 ### Server pages
 
-**Devices**, **Nodes**, **Server settings**, **Integrations**, **caudra connect**, and **Notifications** in the **Settings** menu, or in the command palette, open the server's pages in place of the workspace. The workspace keeps its tabs, terminals, and drafts behind them. A list of the pages runs down the left side, or across the top on a phone. That list also opens **Apps**, and so does **All apps** on [Home](#home). **Workspace** at the top returns to the session you left, and so does a keyboard shortcut that acts on the workspace. Opening a page moves keyboard focus to its title, and the browser tab names the page and, on a node's pages, the machine. Each page has its own address, so Back, a reload, and a link reopen it:
+**Devices**, **Nodes**, **Server settings**, **Integrations**, **Apps**, **caudra connect**, and **Notifications** in the **Settings** menu, or in the command palette, open the server's pages in place of the workspace. The workspace keeps its tabs, terminals, and drafts behind them. A list of the pages runs down the left side, or across the top on a phone. **All apps** on [Home](#home) opens **Apps** too. **Workspace** at the top returns to the session you left, and so does a keyboard shortcut that acts on the workspace. Opening a page moves keyboard focus to its title, and the browser tab names the page and, on a node's pages, the machine. Each page has its own address, so Back, a reload, and a link reopen it:
 
 | Address | Page |
 |---|---|

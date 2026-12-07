@@ -243,7 +243,7 @@ curl -X POST http://localhost:4000/apps/webhooks/ci_watch/run_finished \
   --data "$body"
 ```
 
-The server answers `202 Accepted` with `{"occurrence": "<key>"}` once it recorded the delivery. The key is the SHA-256 of what the sender signed, so the same delivery sent again runs once, and its answer adds `"duplicate": true`, even when the trigger has used up its runs for the hour. A delivery to a [paused](#pause-triggers) trigger gets `202 Accepted` with `"paused": true` and never runs. With the `github` scheme, two deliveries with byte-identical bodies count as one. A body over 256 KiB gets `413 Payload Too Large`. One webhook takes at most 120 deliveries a minute, and the server checks at most 8 at once. Past either limit, a delivery gets `429 Too Many Requests` or `503 Service Unavailable` with `Retry-After`. A delivery that verified but that Caudra could not record gets `503 Service Unavailable`. Every other delivery the server turns away gets the same `404 Not Found`: an unknown app or trigger, a schedule trigger, apps turned off, an unset secret, a missing or wrong signature, a stale timestamp, or the other scheme's headers.
+The server answers `202 Accepted` with `{"occurrence": "<key>"}` once it recorded the delivery. The key is the SHA-256 of what the sender signed, so the same delivery sent again runs once, and its answer adds `"duplicate": true`, even when the trigger has used up its runs for the hour. A delivery to a [paused](#pause-triggers) trigger gets `202 Accepted` with `"paused": true` and never runs. Those deliveries count against the runs for the hour too, so past the limit a paused trigger answers `429 Too Many Requests` as well. With the `github` scheme, two deliveries with byte-identical bodies count as one. A body over 256 KiB gets `413 Payload Too Large`. One webhook takes at most 120 deliveries a minute, and the server checks at most 8 at once. Past either limit, a delivery gets `429 Too Many Requests` or `503 Service Unavailable` with `Retry-After`. A delivery that verified but that Caudra could not record gets `503 Service Unavailable`. Every other delivery the server turns away gets the same `404 Not Found`: an unknown app or trigger, a schedule trigger, apps turned off, an unset secret, a missing or wrong signature, a stale timestamp, or the other scheme's headers.
 
 The handler's event holds the body, parsed as JSON when it is JSON, the time the server received it, and only these headers: `content-type`, `user-agent`, and the event and delivery headers of GitHub, Gitea, Forgejo, GitLab, and Caudra. No signature covers these headers, so check the body before you act on a header such as `X-GitHub-Event`. Treat the body as untrusted input too. Anyone who holds the secret can send any body, and the handler decides what it may cause.
 
@@ -342,7 +342,7 @@ A call that passes a limit fails with an error that names the limit, and none of
 
 ## Run log
 
-Caudra records every tool call in the app's run log: the tool, the revision, who called it, the outcome, and the HTTP requests and connection calls it made. Ask the agent to read it with `apps.logs(name)`. A run still marked `started` is either still running or stopped before it finished. Its state writes did not apply, but the HTTP requests it sent may already have changed something upstream. Check the upstream service before you call the tool again.
+Caudra records every tool call in the app's run log: the tool, the revision, who called it, the outcome, and the HTTP requests and connection calls it made. Ask the agent to read it with `apps.logs(name)`. A run still marked `started` is either still running or stopped before it finished. Its state writes did not apply, but the HTTP requests it sent may already have changed something upstream. Check the upstream service before you call the tool again. Once you have, **Dismiss run** on the [Apps page](#health) records such a run as failed.
 
 A trigger's run has `principal: "trigger"`, the trigger's name as `principal_id`, and the key of the occurrence it ran for as `occurrence`. A schedule's key is the time it fell due, and a webhook's is the SHA-256 of what the sender signed.
 
@@ -350,7 +350,7 @@ The **Runs** tab of the [Apps page](#the-apps-page) shows the same log.
 
 ## The Apps page
 
-**Apps** in the list of [server pages](/docs/serve/#server-pages) of the web UI opens `/hub/apps`, which lists every app on the server, with or without a UI. **All apps** on [Home](/docs/serve/#home) opens it too. Each app shows its [health](#health), its description, its current or last run, when its next trigger fires, and how many of its triggers are paused. **Open** shows the app's UI in a workspace tab. Click an app to open its own page at `/hub/apps/<name>`. While `experimental.apps` is off, the page says how to turn it on.
+**Apps** in the **Settings** menu, the command palette, or the list of [server pages](/docs/serve/#server-pages) of the web UI opens `/hub/apps`, which lists every app on the server, with or without a UI. **All apps** on [Home](/docs/serve/#home) opens it too. Each app shows its [health](#health), its description, its current or last run, when its next trigger fires, and how many of its triggers are paused. **Open** shows the app's UI in a workspace tab. Click an app to open its own page at `/hub/apps/<name>`. While `experimental.apps` is off, the page says how to turn it on.
 
 An app's page starts with its health, its active revision, and when that revision became active. The buttons below them act on the app:
 
@@ -358,7 +358,7 @@ An app's page starts with its health, its active revision, and when that revisio
 - **Edit in a session** opens a **New session** tab. Its message box starts a request to check the app out and change it. Finish the sentence and send it.
 - **Uninstall** removes the app, as [Uninstall an app](#uninstall-an-app) describes.
 
-The page updates as runs, triggers, and bindings change. Its tabs:
+The page updates as runs, triggers, and bindings change, and when a run passes its wall-time limit or a limited trigger's hour ends. Its tabs:
 
 | Tab | What it shows |
 |---|---|
@@ -377,13 +377,13 @@ An app's health is the first state in this list that any of its reasons gives it
 | Health | What it means | What to do |
 |---|---|---|
 | **Failing** | The app's newest finished run failed or was refused, or the newest occurrence of a trigger failed or was refused | Open the run to read the error, then ask the agent to fix the app. A failed run stops counting once a later run finishes without failing, and a failed occurrence once the trigger's next occurrence does |
-| **Outcome unknown** | The newest finished run sent a write that may or may not have reached the service. Or a run is still `started` more than a minute past the wall-time limit, because the process that ran it stopped before it recorded the end | Check the service before you run the tool again. Caudra never sends such a write again |
-| **Needs a connection** | A role or a messaging name has no binding for the active revision, or its connection was removed from the [Integrations](/docs/integrations/) page | Connect the service on the Integrations page, then ask the agent to bind the role with `apps.bind` |
+| **Outcome unknown** | The newest finished run sent a write that may or may not have reached the service. Or a run is still `started` more than a minute past the wall-time limit, because the process that ran it stopped before it recorded the end | Check the service before you run the tool again. Caudra never sends such a write again. For a run that never finished, **Dismiss run** on **Overview** records it as failed with an unknown outcome, and it stops counting |
+| **Needs a connection** | A role or a messaging name has no binding for the active revision, its connection was removed from the [Integrations](/docs/integrations/) page, or the connection now signs in as another user than the one the role was bound for | Connect the service on the Integrations page, then ask the agent to bind the role with `apps.bind` |
 | **Limited** | Within the last hour, Caudra recorded an occurrence of a trigger as limited, because the trigger had used up its [runs for the hour](#schedules) | Wait for the hour to pass, or raise `trigger_runs_per_hour` under `[apps]` |
-| **Paused** | At least one trigger is [paused](#pause-triggers) | Resume it on the **Triggers** tab when you want it to run |
+| **Paused** | Every trigger the app declares is [paused](#pause-triggers). While some of its triggers still run, the app keeps its other health, and **Overview** lists each paused trigger | Resume them on the **Triggers** tab when you want them to run |
 | **OK** | None of the above | Nothing |
 
-On **Overview**, each role shows its connection as **Connected**, **Removed** when you deleted the connection, or **Bound for another revision** when the active revision declares the role differently. It shows **Unknown** while the server cannot read your saved connections.
+On **Overview**, each role shows its connection as **Connected**, **Removed** when you deleted the connection, **Signed in as someone else** when the connection now signs in as another user than the one the role was bound for, or **Bound for another revision** when the active revision declares the role differently. It shows **Unknown** while the server cannot read your saved connections.
 
 ### Pause triggers
 
