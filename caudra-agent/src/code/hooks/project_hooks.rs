@@ -46,6 +46,7 @@ const MUST_READ: &str = "the project hook is readable";
 const MUST_DOCUMENT: &str = "the header documents its hooks.arm call as JSON";
 const MUST_ARM: &str = "the documented call arms";
 const MUST_CHECK: &str = "the hook type-checks";
+const AFTER_EPOCH: &str = "the scripted clock is after 1970";
 
 const SYNC_MAIN: &str = "sync-main";
 const SYNC_CURRENT: &str = "current with main";
@@ -225,7 +226,7 @@ impl ProjectHook {
             session,
             detail,
         };
-        let start = u64::try_from(host.now_ms).expect(MUST_CHECK);
+        let start = u64::try_from(host.now_ms).expect(AFTER_EPOCH);
         let outcome = run_firing(
             Firing {
                 program: &self.program,
