@@ -499,6 +499,7 @@ impl TestNode {
                 projects: Arc::clone(&projects),
                 take_overs: TakeOvers::new(None),
                 frame_prefix: prefix,
+                kind: ProcessKind::Tui,
                 policy: None,
                 diffs: Arc::default(),
                 pages: Default::default(),

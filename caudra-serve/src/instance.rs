@@ -20,11 +20,13 @@ use std::time::{Duration, Instant};
 
 use caudra_docs::DocsLibrary;
 use caudra_integrations::default_transport;
+#[cfg(unix)]
+use caudra_storage::node_lock_held;
 use caudra_storage::serve_record::{
     SERVE_RECORD_FILE, ServeRecordError, read_serve_record, serve_record_path,
 };
 use caudra_storage::{
-    ServeLock, StateDir, atomic_write_permissions, serve_lock_held, try_serve_lock,
+    ServeLock, StateDir, StorageError, atomic_write_permissions, serve_lock_held, try_serve_lock,
 };
 #[cfg(unix)]
 use rustix::fs::{AtFlags, FileType, statat, unlinkat};
@@ -72,6 +74,9 @@ const LEAST_ATTEMPT: Duration = Duration::from_millis(50);
 pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 pub const HTTP_SCHEME: &str = "http://";
 const NOT_SERVER_URL: &str = "is not an http:// URL of an IP address and port";
+const SERVE_PROCESS: &str = "caudra serve";
+#[cfg(unix)]
+const NODE_PROCESS: &str = "caudra node";
 
 /// How many serve claims this process holds: a process that holds one is `caudra serve`.
 static CLAIMS: AtomicUsize = AtomicUsize::new(0);
@@ -585,14 +590,38 @@ pub(crate) fn read_private_record<R: DeserializeOwned>(
     })
 }
 
-/// Whether a `caudra serve` other than this process serves `state_dir` now. A process that holds
-/// a serve claim is that server, and answers without touching the disk.
-pub(crate) fn served_elsewhere(state_dir: &StateDir) -> bool {
+/// The process that runs the browsers of a state directory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BrowserHost {
+    Here,
+    Serve,
+    #[cfg(unix)]
+    Node,
+}
+
+/// Which process runs the browsers of `state_dir` now: its `caudra serve`, else its `caudra
+/// node` unless this process is that node (`node_here`), else this process. A process that
+/// holds a serve claim is that server, and answers without touching the disk.
+pub(crate) fn browser_host(
+    state_dir: &StateDir,
+    #[cfg_attr(not(unix), expect(unused_variables))] node_here: bool,
+) -> BrowserHost {
     if serves_here() {
-        return false;
+        return BrowserHost::Here;
     }
-    serve_lock_held(state_dir).unwrap_or_else(|error| {
-        tracing::debug!(%error, "could not tell whether `caudra serve` runs");
+    if held(serve_lock_held(state_dir), SERVE_PROCESS) {
+        return BrowserHost::Serve;
+    }
+    #[cfg(unix)]
+    if !node_here && held(node_lock_held(state_dir), NODE_PROCESS) {
+        return BrowserHost::Node;
+    }
+    BrowserHost::Here
+}
+
+fn held(probed: Result<bool, StorageError>, process: &str) -> bool {
+    probed.unwrap_or_else(|error| {
+        tracing::debug!(%error, process, "could not tell whether the process runs");
         false
     })
 }
@@ -655,6 +684,7 @@ mod tests {
     use caudra_agent::peers::ReleaseWhen;
     use caudra_storage::id::SessionId;
     use caudra_storage::sessions::OpenSession;
+    use caudra_storage::try_node_lock;
     #[cfg(unix)]
     use caudra_terminal_host::bounded_process::{ProcessError, ProcessGroups, run_apart};
     use http::StatusCode;
@@ -688,6 +718,11 @@ mod tests {
     const STOP_REFUSED: &str = "a session would not stop";
     #[cfg(unix)]
     const GIT_LEFT_RUNNING: &str = "a claimant won while worktree git the kill left ran on";
+    /// Only on Unix does a node publish the socket its browsers answer on.
+    #[cfg(unix)]
+    const BESIDE_A_NODE: BrowserHost = BrowserHost::Node;
+    #[cfg(not(unix))]
+    const BESIDE_A_NODE: BrowserHost = BrowserHost::Here;
     #[cfg(unix)]
     const NOTHING_LEFT: &str = "the timed-out command was no longer tracked";
     #[cfg(unix)]
@@ -836,11 +871,14 @@ mod tests {
         AnotherProcess,
     }
 
-    #[test_case(Serving::Nobody => false; "no_server")]
-    #[test_case(Serving::DeadServer => false; "a_record_a_dead_server_left")]
-    #[test_case(Serving::ThisProcess => false; "this_process")]
-    #[test_case(Serving::AnotherProcess => true; "another_process")]
-    fn only_another_live_server_serves_elsewhere(serving: Serving) -> bool {
+    enum NodeRuns {
+        Nowhere,
+        InAnotherProcess,
+        InThisProcess,
+    }
+
+    /// The browser host of a state directory as `serving` and `node` describe it.
+    fn host_beside(serving: Serving, node: NodeRuns) -> BrowserHost {
         let (_temp, state_dir) = state_dir();
         if matches!(serving, Serving::DeadServer) {
             write_record(&state_dir, &closed().record(process::id().wrapping_add(1)));
@@ -848,8 +886,31 @@ mod tests {
         let _claim = matches!(serving, Serving::ThisProcess).then(|| won(&state_dir));
         let _other = matches!(serving, Serving::AnotherProcess)
             .then(|| try_serve_lock(&state_dir).unwrap().unwrap());
+        let _node = (!matches!(node, NodeRuns::Nowhere))
+            .then(|| try_node_lock(&state_dir).unwrap().unwrap());
 
-        served_elsewhere(&state_dir)
+        browser_host(&state_dir, matches!(node, NodeRuns::InThisProcess))
+    }
+
+    #[test_case(Serving::Nobody => BrowserHost::Here; "no_server")]
+    #[test_case(Serving::DeadServer => BrowserHost::Here; "a_record_a_dead_server_left")]
+    #[test_case(Serving::ThisProcess => BrowserHost::Here; "this_process")]
+    #[test_case(Serving::AnotherProcess => BrowserHost::Serve; "another_process")]
+    fn only_another_live_server_runs_the_browsers_elsewhere(serving: Serving) -> BrowserHost {
+        host_beside(serving, NodeRuns::Nowhere)
+    }
+
+    #[test_case(Serving::Nobody, NodeRuns::InAnotherProcess => BESIDE_A_NODE; "a_node_beside")]
+    #[test_case(Serving::Nobody, NodeRuns::InThisProcess => BrowserHost::Here; "the_node_itself")]
+    #[test_case(Serving::AnotherProcess, NodeRuns::InAnotherProcess => BrowserHost::Serve; "a_server_and_a_node_beside")]
+    #[test_case(Serving::AnotherProcess, NodeRuns::InThisProcess => BrowserHost::Serve; "the_node_beside_a_server")]
+    #[test_case(Serving::ThisProcess, NodeRuns::InAnotherProcess => BrowserHost::Here; "the_server_beside_a_node")]
+    #[test_case(Serving::DeadServer, NodeRuns::Nowhere => BrowserHost::Here; "no_node")]
+    fn a_node_runs_the_browsers_only_where_no_server_runs(
+        serving: Serving,
+        node: NodeRuns,
+    ) -> BrowserHost {
+        host_beside(serving, node)
     }
 
     #[test_case(false; "absent")]

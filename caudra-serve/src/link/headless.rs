@@ -15,6 +15,8 @@ use std::sync::{Arc, Mutex};
 use caudra_agent::mcp::McpCommand;
 use caudra_agent::peers::PeerHost;
 use caudra_agent::session::persist::SessionWriter;
+#[cfg(test)]
+use caudra_agent::tools::native::browser::BrowserReach;
 use caudra_config::LinkService;
 use caudra_config::link_limits::LimitsError;
 use caudra_link::control::{Hello, Holder, NodeLabel, ProcessKind};
@@ -639,6 +641,7 @@ impl LinkedProcess {
             Arc::clone(&browsers),
             runtime.handle().clone(),
             state_dir.clone(),
+            kind == ProcessKind::Headless,
         );
         let limits = limits
             .map(|defaults| {
@@ -673,6 +676,7 @@ impl LinkedProcess {
             projects: Arc::clone(&projects),
             frame_prefix: format!("{FRAMES_PREFIX}{}", node_id(&identity)),
             policy: Some(policy.clone()),
+            kind: kind.clone(),
             diffs: Arc::default(),
             pages: Default::default(),
             merges: Arc::default(),
@@ -759,6 +763,18 @@ impl LinkedProcess {
 
     pub fn policy(&self) -> LiveNodePolicy {
         self.policy.clone()
+    }
+
+    /// The reach a TUI's sessions have to a browser, as [`browser::serve_linked_sessions`]
+    /// installs it.
+    #[cfg(test)]
+    pub(crate) fn tui_browser_reach(&self) -> Arc<dyn BrowserReach> {
+        browser::linked_reach(
+            Arc::clone(&self.browsers),
+            self.runtime.handle().clone(),
+            self.control.state_dir.clone(),
+            false,
+        )
     }
 
     pub fn control(&self) -> LinkedControl {

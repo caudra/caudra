@@ -17,6 +17,7 @@ use axum::{Json, Router};
 use caudra_config::LinkService;
 #[cfg(test)]
 use caudra_link::LinkError;
+use caudra_link::control::ProcessKind;
 use caudra_link::{Acting, CloseCode};
 use caudra_storage::StateDir;
 use caudra_storage::id::SessionId;
@@ -435,6 +436,8 @@ pub(crate) struct NodeState {
     /// What the hub lends its nodes, told each time its own global
     /// `mcp.toml` changes here. `None` on a node that lends nothing.
     pub hub_lending: Option<Arc<HubCredentialsStore>>,
+    /// The headless kind is its state directory's `caudra node`.
+    pub kind: ProcessKind,
 }
 
 impl NodeState {

@@ -101,6 +101,7 @@ use caudra_docs::DocsLibrary;
 use caudra_integrations::Hub;
 use caudra_integrations::connection::Http;
 use caudra_integrations::transport::Transport;
+use caudra_link::control::ProcessKind;
 use caudra_storage::private_file::PrivateFileError;
 use caudra_storage::{StateDir, StorageError};
 pub use client::Client as ServeClient;
@@ -855,6 +856,7 @@ impl Server {
             projects,
             take_overs,
             frame_prefix: SELF_FRAME_PREFIX.to_owned(),
+            kind: ProcessKind::Server,
             policy: None,
             diffs: Arc::default(),
             pages: Default::default(),

@@ -44,7 +44,7 @@ use super::{
 };
 use crate::acp_socket::TICKET_PROTOCOL_PREFIX;
 #[cfg(unix)]
-use crate::browser::NOT_A_PROJECT;
+use crate::browser::{NODE_UNREACHABLE, NOT_A_PROJECT, PORTS_PATH, RUN_BY_NODE};
 #[cfg(unix)]
 use crate::client::Client;
 #[cfg(unix)]
@@ -102,6 +102,8 @@ const HELD_BY_FIELD: &str = "held_by";
 const SESSION_FIELD: &str = "session";
 const KIND_FIELD: &str = "kind";
 const NEVER_LISTED_INSTANCES: &str = "the hub did not list both TUI instances";
+#[cfg(unix)]
+const NEVER_LISTED_TUI_AND_NODE: &str = "the hub did not list both the TUI and the node";
 const STILL_LISTED_INSTANCE: &str = "the disconnected TUI instance stayed listed";
 const STOPPED_TUI: &str = "disconnecting or revoking a TUI stopped its host";
 const RUNNING_HEADLESS: &str = "stopping a headless node left its host running";
@@ -1106,6 +1108,69 @@ fn a_node_answers_agent_browser_calls_on_the_socket_its_record_names() {
     assert_eq!(reply, AgentReply::Error(NOT_A_PROJECT.to_owned()));
     assert!(read_node_record(&storage).unwrap().is_none());
     assert!(!record.socket.exists());
+}
+
+/// A TUI's sessions reach the browsers of the node of their state directory
+/// while it holds its claim, and the TUI's own once it stops. Meanwhile the
+/// TUI refuses the hub its browser.
+#[cfg(unix)]
+#[test]
+fn a_tui_reaches_the_browsers_of_the_node_beside_it_until_the_node_stops() {
+    let rig = Rig::start();
+    let state = private_dir();
+    let storage = state_dir(&state);
+    let store = LinkStore::open(state.path()).unwrap();
+    pair_hub(&store, &rig.invite(), Some(HUB_LABEL), true).unwrap();
+    let id = node_id(store.identity().public());
+    let node_parts = || parts(&storage, state.path(), LinkService::ALL.into(), false);
+    let tui = LinkedProcess::tui(LinkStore::open(state.path()).unwrap(), node_parts()).unwrap();
+    let reach = tui.tui_browser_reach();
+    let ask = || {
+        futures_lite::future::block_on(reach.call(AgentCall {
+            version: AGENT_PROTOCOL_VERSION,
+            directory: state.path().join(NO_PROJECT),
+            session: None,
+            request: AgentRequest::Status,
+        }))
+    };
+
+    let claim = NodeClaim::take(&storage).unwrap();
+    let unpublished = ask();
+    let (stop, _, ended) = run_claimed(store, node_parts(), claim);
+    let by_node = ask();
+    eventually(NEVER_LISTED_TUI_AND_NODE, || {
+        rig.node(&id).is_some_and(|node| {
+            node[INSTANCES_FIELD]
+                .as_array()
+                .is_some_and(|instances| instances.len() == 2)
+        })
+    });
+    let listed = rig.node(&id).unwrap();
+    let tui_instance = listed[INSTANCES_FIELD]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|instance| instance[PROCESS_KIND_FIELD] == TUI_KIND)
+        .unwrap()[INSTANCE_FIELD]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let refused = rig.send(
+        Method::GET,
+        &format!("{NODES_PREFIX}{id}{PORTS_PATH}?instance={tui_instance}"),
+        None,
+    );
+    stop.0.cancel();
+    ended.recv_timeout(WAIT).expect(NEVER_STOPPED).unwrap();
+    let here = ask();
+    tui.disconnect().unwrap();
+
+    assert_eq!(unpublished, AgentReply::Error(NODE_UNREACHABLE.to_owned()));
+    assert_eq!(by_node, AgentReply::Error(NOT_A_PROJECT.to_owned()));
+    assert_eq!(refused.status, StatusCode::CONFLICT, "{}", refused.body);
+    let refusal: Value = serde_json::from_str(&refused.body).unwrap();
+    assert_eq!(refusal[ERROR_FIELD], RUN_BY_NODE);
+    assert_eq!(here, AgentReply::Error(NOT_A_PROJECT.to_owned()));
 }
 
 #[test_case(false; "paired_hub")]
