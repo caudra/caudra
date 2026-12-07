@@ -197,11 +197,12 @@ function Raw({ value, source }: { value: unknown; source?: string }) {
 
 /** A JSON value as punctuated rows that open and close, with a row budget
  * shared by all its open branches, a search that opens the way to each hit,
- * and its text on request. `source` is the text the value arrived as. */
-export default function JsonViewer({ value, source }: { value: unknown; source?: string }) {
+ * and its text on request. `source` is the text the value arrived as. An
+ * `opened` tree starts with every branch open, however large the value. */
+export default function JsonViewer({ value, source, opened = false }: { value: unknown; source?: string; opened?: boolean }) {
   const tree = useRef<HTMLDivElement>(null)
   const [raw, setRaw] = useState(false)
-  const [browse, setBrowse] = useState(() => folds(isLarge(value) ? 0 : OPEN_LEVELS))
+  const [browse, setBrowse] = useState(() => folds(opened ? Infinity : isLarge(value) ? 0 : OPEN_LEVELS))
   const [searchFolds, setSearchFolds] = useState<SearchFolds>()
   const [pages, setPages] = useState<ReadonlyMap<string, number>>(() => new Map())
   const [pageSize, setPageSize] = useState(PAGE_ENTRIES)

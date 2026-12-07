@@ -25,6 +25,7 @@ use caudra_storage::apps::{AppBinding, Principal, RunRecord};
 use caudra_storage::id::{AppRunId, SessionRef};
 use serde_json::{Map, Value, json};
 use similar::TextDiff;
+use workcell_js_runtime::{canonical_json, sha256_hex};
 
 use super::app_tabs::{self, page_url};
 use super::args::{bind, count, required_text, text};
@@ -765,43 +766,27 @@ impl AppsModule {
             Err(error) => return Prepared::Plan(Err(error)),
         };
         Prepared::Later(Box::pin(async move {
-            let (target, active, change, apps) = smol::unblock(move || {
-                let target = resolve_revision(&apps, &name, Some(&prefix))?;
-                let active = apps
-                    .active(&name)
-                    .map_err(|error| error.to_string())?
-                    .ok_or_else(|| format!("app `{name}` has no active revision"))?;
-                let bundle = apps
-                    .store()
-                    .bundle(&target)
-                    .map_err(|error| error.to_string())?;
-                let meta = apps.meta(&target).map_err(|error| error.to_string())?;
-                let bindable = Bindable {
-                    connections: connections.as_deref(),
-                    holders: Ok(&[]),
-                    chosen: &BTreeMap::new(),
-                };
-                let change = change(
-                    &apps,
-                    &bindable,
-                    &bundle,
-                    &meta,
-                    Some(&active),
-                    TARGET_SOURCE,
-                )?;
-                Ok::<_, String>(((name, target.digest), active.revision.digest, change, apps))
+            let (name, plan, apps) = smol::unblock(move || {
+                let plan = plan_rollback(&apps, connections.as_deref(), &name, &prefix)?;
+                Ok::<_, String>((name, plan, apps))
             })
             .await
             .map_err(runtime)?;
-            let (name, digest) = target;
+            let RollbackPlan {
+                target,
+                active,
+                context,
+                widens,
+                bindings: bound,
+            } = plan;
             let permission = code_permission(
-                format!("{APPS_MODULE}.{ROLLBACK}:{name}"),
+                rollback_scope(&name),
                 &name,
                 PermissionResourceAccess::Write,
-                change_risk(change.widens),
-                change.context,
+                change_risk(widens),
+                context,
             );
-            let bound = change.bindings;
+            let digest = target.digest;
             let run: CallRun = Box::new(move |_| {
                 Box::pin(async move {
                     let published = smol::unblock(move || {
@@ -1046,6 +1031,80 @@ fn stage(
         previous: found,
         change,
     })
+}
+
+/// What rolling an app back to a revision of its history changes, read once, so what a prompt
+/// or a page shows is what runs.
+pub struct RollbackPlan {
+    pub target: Revision,
+    /// The digest of the revision active when the plan was read.
+    pub active: String,
+    /// What a prompt shows: what the target may reach that the active revision could not, or
+    /// no longer reach, its roles' connections, and the source diff.
+    pub context: String,
+    /// Whether the target reaches anything the active revision could not.
+    pub widens: bool,
+    pub bindings: Vec<AppBinding>,
+}
+
+impl RollbackPlan {
+    /// What a page's confirmation names back: it holds only while the app, both revisions, what
+    /// the prompt showed and the bindings stay the same.
+    pub fn approval(&self, name: &str) -> String {
+        let approval = json!({
+            "app": name,
+            "active": self.active,
+            "target": self.target.digest,
+            "context": sha256_hex(&[self.context.as_bytes()]),
+            "bindings": bound_value(&self.bindings),
+        });
+        sha256_hex(&[canonical_json(&approval).as_bytes()])
+    }
+}
+
+/// What rolling the app `name` back to `revision`, its digest or a unique prefix of it, changes
+/// against the revision active now, its roles bound as [`bindings::plan`] proposes. Blocks.
+pub fn plan_rollback(
+    apps: &Apps,
+    connections: Option<&dyn Connections>,
+    name: &str,
+    revision: &str,
+) -> Result<RollbackPlan, String> {
+    let target = resolve_revision(apps, name, Some(revision))?;
+    let active = apps
+        .active(name)
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| format!("app `{name}` has no active revision"))?;
+    let bundle = apps
+        .store()
+        .bundle(&target)
+        .map_err(|error| error.to_string())?;
+    let meta = apps.meta(&target).map_err(|error| error.to_string())?;
+    let bindable = Bindable {
+        connections,
+        holders: Ok(&[]),
+        chosen: &BTreeMap::new(),
+    };
+    let change = change(
+        apps,
+        &bindable,
+        &bundle,
+        &meta,
+        Some(&active),
+        TARGET_SOURCE,
+    )?;
+    Ok(RollbackPlan {
+        target,
+        active: active.revision.digest,
+        context: change.context,
+        widens: change.widens,
+        bindings: change.bindings,
+    })
+}
+
+/// The scope a rollback of the app `name` asks under, as a rule names it.
+fn rollback_scope(name: &str) -> String {
+    format!("{APPS_MODULE}.{ROLLBACK}:{name}")
 }
 
 /// What making `bundle` the active revision in place of `active` changes, its source shown as
@@ -1473,6 +1532,7 @@ fn bound_value(bound: &[AppBinding]) -> Value {
                     "service": binding.service,
                     "connection": binding.connection,
                     "label": binding.label,
+                    "identity": binding.identity,
                     "methods": binding.methods,
                 }),
             )
@@ -1714,6 +1774,34 @@ pub fn web_call_refusal(
             &intent.scopes,
             Some(&intent),
             input,
+            Some(code_identity()),
+            false,
+            None,
+        )
+        .map(|refusal| refusal.to_string())
+}
+
+/// Why `rules`, the user's global permissions, refuse the web UI rolling the app `name` back as
+/// `plan` reads, or `None` when they do not. Nobody is asked: the page confirms a rollback that
+/// widens what the app reaches itself.
+pub fn web_rollback_refusal(
+    rules: PermissionsConfig,
+    name: &str,
+    plan: &RollbackPlan,
+) -> Option<String> {
+    let permissions = PermissionManager::new_nonpersistent(rules, PathBuf::new(), Arc::default());
+    let intent = app_intent(
+        rollback_scope(name),
+        name,
+        PermissionResourceAccess::Write,
+        change_risk(plan.widens),
+    );
+    permissions
+        .refusal_unasked(
+            &ToolKey::native(CODE_TOOL_NAME),
+            &intent.scopes,
+            Some(&intent),
+            &Value::Null,
             Some(code_identity()),
             false,
             None,
@@ -2098,6 +2186,32 @@ mod tests {
     const MCP_SERVER: &str = "github";
     const SHADOWED_APP: &str = "github";
     const BUILTIN_APP: &str = "history";
+
+    #[test]
+    fn a_rollback_approval_names_who_each_connection_signed_in_as() {
+        let plan = |identity: &str| RollbackPlan {
+            target: Revision {
+                digest: DIGEST.to_owned(),
+                tree: DIGEST.to_owned(),
+                published_at: 0,
+                state_version: 0,
+            },
+            active: NEXT_DIGEST.to_owned(),
+            context: String::new(),
+            widens: true,
+            bindings: vec![AppBinding {
+                role: TOOL.to_owned(),
+                service: MCP_SERVER.to_owned(),
+                connection: TARGET.to_owned(),
+                label: ORIGIN.to_owned(),
+                identity: identity.to_owned(),
+                methods: Vec::new(),
+                revision: DIGEST.to_owned(),
+                granted_at: 0,
+            }],
+        };
+        assert_ne!(plan(TARGET).approval(APP), plan(OTHER_TARGET).approval(APP));
+    }
 
     fn spec(name: &str, read_only: bool) -> ToolSpec {
         ToolSpec {

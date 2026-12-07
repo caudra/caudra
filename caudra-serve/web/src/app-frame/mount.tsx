@@ -2,6 +2,7 @@ import { useEffect, type ReactNode } from "react"
 import { createRoot } from "react-dom/client"
 
 import { call, failed, mounted, parentMessage, ready, type ParentMessage, type Theme } from "#web/apps/protocol"
+import { dialogBlocked, violation } from "./blocked"
 import { isComponent } from "./component"
 import { Alert, ErrorBoundary, ToolError, type Caudra, type Change } from "./kit"
 import "./styles.css"
@@ -81,6 +82,16 @@ const caudra: Caudra = {
 
 window.addEventListener("error", (event) => report(event.error ?? event.message))
 window.addEventListener("unhandledrejection", (event) => report(event.reason))
+document.addEventListener("securitypolicyviolation", (event) => report(violation(event)))
+window.alert = () => report(dialogBlocked("alert"))
+window.confirm = () => {
+  report(dialogBlocked("confirm"))
+  return false
+}
+window.prompt = () => {
+  report(dialogBlocked("prompt"))
+  return null
+}
 port.onmessage = (event) => {
   const message = parentMessage(event.data)
   if (message) hear(message)

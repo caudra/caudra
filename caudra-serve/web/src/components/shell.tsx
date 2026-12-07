@@ -28,6 +28,7 @@ export interface Shell {
   /** The server's own settings page, as `/settings` edits them in its terminal UI. */
   openSettings: () => void
   openIntegrations: () => void
+  openApps: () => void
   openConnect: () => void
   openPush: () => void
   openWebhooks: () => void

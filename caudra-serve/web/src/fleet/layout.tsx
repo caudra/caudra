@@ -1,7 +1,7 @@
 import { lazy, Suspense, useEffect, useRef, type ReactNode } from "react"
 import { Link, Outlet, useRouterState } from "@tanstack/react-router"
 import { cn } from "cn"
-import { ArrowLeftIcon, BellIcon, ChartColumnIcon, KeyRoundIcon, MonitorSmartphoneIcon, NetworkIcon, PlugIcon, RadioTowerIcon, ServerCogIcon, VariableIcon, XIcon, type LucideIcon } from "lucide-react"
+import { ArrowLeftIcon, BellIcon, BlocksIcon, ChartColumnIcon, KeyRoundIcon, MonitorSmartphoneIcon, NetworkIcon, PlugIcon, RadioTowerIcon, ServerCogIcon, VariableIcon, XIcon, type LucideIcon } from "lucide-react"
 
 import { NOTIFICATIONS } from "#web/components/settings-menu"
 import { Button } from "#web/components/ui/button"
@@ -20,7 +20,7 @@ export const WORKSPACE = "Workspace"
 export const SERVER_PAGES = "Server"
 export const DOCS = "Docs"
 export const CLOSE_DOCS = "Close docs"
-export type FleetAddress = "/nodes" | "/usage" | "/hub/credentials" | "/hub/mcp" | "/hub/env" | "/hub/devices" | "/hub/integrations" | "/hub/connect" | "/hub/push"
+export type FleetAddress = "/nodes" | "/usage" | "/hub/credentials" | "/hub/mcp" | "/hub/env" | "/hub/devices" | "/hub/integrations" | "/hub/apps" | "/hub/connect" | "/hub/push"
 export const FLEET_PAGES: { id: string; to: FleetAddress; label: string; icon: LucideIcon }[] = [
   { id: "nodes", to: "/nodes", label: "Nodes", icon: NetworkIcon },
   { id: "usage", to: "/usage", label: "Usage", icon: ChartColumnIcon },
@@ -29,6 +29,7 @@ export const FLEET_PAGES: { id: string; to: FleetAddress; label: string; icon: L
   { id: "env", to: "/hub/env", label: ENV_TITLE, icon: VariableIcon },
   { id: "devices", to: "/hub/devices", label: "Devices", icon: MonitorSmartphoneIcon },
   { id: "integrations", to: "/hub/integrations", label: "Integrations", icon: PlugIcon },
+  { id: "apps", to: "/hub/apps", label: "Apps", icon: BlocksIcon },
   { id: "connect", to: "/hub/connect", label: CONNECT_INTERFACE, icon: RadioTowerIcon },
   { id: "push", to: "/hub/push", label: NOTIFICATIONS, icon: BellIcon },
 ]

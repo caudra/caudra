@@ -1,0 +1,122 @@
+import { useNavigate } from "@tanstack/react-router"
+import { AppWindowIcon, BlocksIcon, PowerOffIcon } from "lucide-react"
+
+import type { AppSummary } from "@/apps/api"
+import { RUN_STATUS } from "@/apps/text"
+import { useAppsListing } from "@/headless/use-apps"
+import { useApp } from "@/store"
+import { EmptyState } from "#web/components/surfaces/empty-state"
+import { ListCard } from "#web/components/surfaces/list-card"
+import { Notice } from "#web/components/surfaces/notice"
+import { StatusPill } from "#web/components/surfaces/status-pill"
+import { Button } from "#web/components/ui/button"
+import { useDocsNavigation } from "#web/docs/navigation"
+import topics from "#web/docs/topics.json"
+import { docsAddress } from "@/docs/address"
+import { PageHeader } from "#web/fleet/layout"
+import { useLeaveFleet } from "#web/router"
+import { HealthPill, When } from "./parts"
+
+export const APPS_TITLE = "Apps"
+export const APPS_DETAIL = "Apps the agent published on this server, with how each is doing, its last run and its next trigger."
+export const APPS_OFF = "Apps are off on this server. Set apps = true under [experimental] in the global caudra.toml, then restart caudra serve."
+export const NO_APPS = "No apps yet. Ask the agent in a session to make one, for example an app that posts a summary of yesterday's commits every morning. Apps it publishes show here."
+export const HOW_APPS_WORK = "How apps are made"
+export const OPEN_APP = "Open"
+export const HAS_UI = "UI"
+export const LOADING_APPS = "Loading apps…"
+
+export function pausedText(count: number): string {
+  return count === 1 ? "1 trigger paused" : `${count} triggers paused`
+}
+
+/** Opens app `app`'s UI in a workspace tab and shows the workspace. */
+export function useOpenAppTab(): (app: string) => void {
+  const open = useApp((state) => state.openCenterTab)
+  const leave = useLeaveFleet()
+  return (app) => {
+    open({ kind: "app", app }, { focus: true })
+    leave()
+  }
+}
+
+function HowAppsWork() {
+  const { open } = useDocsNavigation()
+  return (
+    <Button variant="link" size="sm" className="pointer-coarse:min-h-11" onClick={() => open(docsAddress(topics.apps) ?? undefined)}>
+      {HOW_APPS_WORK}
+    </Button>
+  )
+}
+
+function AppMeta({ app }: { app: AppSummary }) {
+  const last = app.running ?? app.last_run
+  return (
+    <div className="flex flex-wrap gap-x-3 gap-y-0.5 text-xs text-muted-foreground" data-testid="app-activity">
+      {last && (
+        <span data-testid="app-last-run">
+          {last.tool} · {RUN_STATUS[last.status].label} <When at={last.finished_at ?? last.started_at} />
+        </span>
+      )}
+      {app.next_fire !== null && (
+        <span data-testid="app-next-fire">
+          Next trigger <When at={app.next_fire} />
+        </span>
+      )}
+      {app.paused_triggers > 0 && <span data-testid="app-paused">{pausedText(app.paused_triggers)}</span>}
+    </div>
+  )
+}
+
+function AppCard({ app }: { app: AppSummary }) {
+  const navigate = useNavigate()
+  const openTab = useOpenAppTab()
+  return (
+    <ListCard
+      icon={app.ui ? AppWindowIcon : BlocksIcon}
+      title={app.name}
+      onOpen={() => void navigate({ to: "/hub/apps/$name", params: { name: app.name } })}
+      pills={
+        <>
+          <HealthPill health={app.health} reasons={app.reasons} />
+          {app.ui && <StatusPill size="sm" label={HAS_UI} />}
+        </>
+      }
+      meta={app.description && <span className="break-words">{app.description}</span>}
+      aside={
+        app.ui && (
+          <Button size="sm" variant="outline" className="pointer-coarse:min-h-11" onClick={() => openTab(app.name)} data-testid="app-open">
+            {OPEN_APP}
+          </Button>
+        )
+      }
+      data-testid="app-row"
+      data-app={app.name}
+    >
+      <AppMeta app={app} />
+    </ListCard>
+  )
+}
+
+/** Every app the server runs, with or without a UI: how it is doing, its last run and its next trigger. */
+export function AppsPage() {
+  const { listing, error } = useAppsListing()
+  return (
+    <>
+      <PageHeader title={APPS_TITLE} topic="apps-page" description={APPS_DETAIL} />
+      {error && <Notice tone="danger" role="alert">{error}</Notice>}
+      {listing === null && !error && <p role="status" className="text-sm text-muted-foreground">{LOADING_APPS}</p>}
+      {listing?.kind === "off" && <EmptyState icon={PowerOffIcon} data-testid="apps-off">{APPS_OFF}</EmptyState>}
+      {listing?.kind === "listed" && listing.apps.length === 0 && (
+        <EmptyState icon={BlocksIcon} action={<HowAppsWork />} data-testid="apps-empty">
+          {NO_APPS}
+        </EmptyState>
+      )}
+      {listing?.kind === "listed" && listing.apps.length > 0 && (
+        <ul className="flex flex-col gap-2" data-testid="apps">
+          {listing.apps.map((app) => <AppCard key={app.name} app={app} />)}
+        </ul>
+      )}
+    </>
+  )
+}

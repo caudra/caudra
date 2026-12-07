@@ -84,6 +84,8 @@ test.each([
   [`/nodes/${"g".repeat(43)}/credentials`, true],
   ["/hub/devices", true],
   ["/hub/integrations", true],
+  ["/hub/apps", true],
+  ["/hub/apps/standup", true],
   ["/hub/connect", true],
   ["/hub/push", true],
   ["/", false],

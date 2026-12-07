@@ -971,7 +971,8 @@ pub(crate) fn webhook_routes() -> Router<Arc<AppState>> {
     Router::new().route(WEBHOOK_PATH, post(webhook))
 }
 
-/// `POST /apps/webhooks/{app}/{trigger}`: 202 once the delivery is recorded to run, or was before;
+/// `POST /apps/webhooks/{app}/{trigger}`: 202 once the delivery is recorded to run, or was before,
+/// or recorded as skipped while the trigger is paused;
 /// 429 past the route's rate or the trigger's runs; 503 when no slot is free, or a delivery that
 /// verified could not be recorded; 413 past [`MAX_BODY_BYTES`]; 404 for anything else.
 async fn webhook(
@@ -1021,6 +1022,14 @@ async fn webhook(
             Json(json!({ "occurrence": key, "duplicate": true })),
         )
             .into_response(),
+        Ok(Some(Ok(Received::Paused(key)))) => {
+            tracing::info!(%app, %trigger, occurrence = %key, "an app's paused trigger skipped a webhook");
+            (
+                StatusCode::ACCEPTED,
+                Json(json!({ "occurrence": key, "paused": true })),
+            )
+                .into_response()
+        }
         Ok(Some(Ok(Received::Limited))) => {
             tracing::info!(%app, %trigger, "an app's webhook was past its trigger's runs this hour");
             come_back(StatusCode::TOO_MANY_REQUESTS, HOOK_LIMITED)

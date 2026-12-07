@@ -4,6 +4,7 @@ import { mkdir, readFile, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import { promisify } from "node:util"
 
+import { FORM_BLOCKED } from "../src/app-frame/blocked"
 import { startSession } from "./actions"
 import { appAction } from "./menus"
 import { APPS_DRAFT, APPS_PROMPT, APPS_REPUBLISH_PROMPT, APPS_REPUBLISH_REPLY } from "./model"
@@ -150,6 +151,20 @@ test("an app the agent publishes opens in a tab whose UI calls its tools, asking
     pageStorage: "SecurityError",
     fetch: "TypeError",
   })
+  const submitted = await frame.locator("body").evaluate(() => {
+    const form = document.body.appendChild(document.createElement("form"))
+    let heard = false
+    form.addEventListener("submit", (event) => {
+      event.preventDefault()
+      heard = true
+    })
+    form.requestSubmit()
+    form.remove()
+    return heard
+  })
+  expect(submitted, "a form's submit event reaches the UI").toBe(true)
+  await frame.locator("body").evaluate(() => document.body.appendChild(document.createElement("form")).requestSubmit())
+  await expect(appView(page, name).getByTestId("app-error"), "a form that submits to an address is refused, and the panel says why").toContainText(FORM_BLOCKED)
   const forged = await frame.locator("body").evaluate(() =>
     (window as unknown as AppWindow).caudra.call("drop_everything").then(
       () => "ran",

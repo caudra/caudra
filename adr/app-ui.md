@@ -27,7 +27,7 @@ Linux x86-64, Threadripper 1950X, Bun 1.4.5, React/DOM 19.3.1, Tailwind 4.3.3. S
 Use the tested pair of enforced CSPs (`P` = absolute, trailing-slash asset capability prefix, no redirects):
 
 ```
-sandbox allow-scripts; default-src 'none'; script-src 'nonce-N' P; style-src P; connect-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'
+sandbox allow-scripts allow-forms; default-src 'none'; script-src 'nonce-N' P; style-src P; connect-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'
 script-src 'sha256-H' P
 ```
 

@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 
-import { APPS_PATH } from "@/apps/api"
+import { APPS_PATH, type AppSummary } from "@/apps/api"
 import type { CenterTab, OpenOptions } from "@/center/model"
 import { TEST_PAGE } from "@/test/page"
 import { createAppStore, type TokenStorage } from "@/store"
@@ -15,8 +15,8 @@ const NEXT_REVISION = "r2"
 
 const storage: TokenStorage = { getItem: () => null, setItem: () => {}, removeItem: () => {} }
 
-function summary(name: string, revision: string) {
-  return { name, description: "", revision, ui: true, tools: [], shadowed: false }
+function summary(name: string, revision: string): AppSummary {
+  return { name, description: "", revision, ui: true, tools: [], shadowed: false, health: "ok", reasons: [], last_run: null, running: null, changes_at: null, next_fire: null, paused_triggers: 0 }
 }
 
 /** A store whose app listings wait until the test answers them, each with `apps`. */

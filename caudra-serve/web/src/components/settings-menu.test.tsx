@@ -20,6 +20,7 @@ const DEVICES = "Devices"
 const CREDENTIALS = "Credentials"
 const NODES = "Nodes"
 const INTEGRATIONS = "Integrations"
+const APPS = "Apps"
 const WEBHOOKS = "Webhooks"
 const INBOX = "Inbox"
 const NO_TOKENS: WebhookListing = { kind: "listed", tokens: [] }
@@ -195,6 +196,7 @@ test.each([
   [DEVICES, "/hub/devices"],
   [NODES, "/nodes"],
   [INTEGRATIONS, "/hub/integrations"],
+  [APPS, "/hub/apps"],
 ])("%s opens its page at %s", async (title, path) => {
   const router = await mount("online", null, NO_TOKENS)
   await openMenu()
@@ -239,7 +241,7 @@ test("the menu leads with where to go, then Appearance, which names the current 
   await openMenu()
 
   const items = [...document.querySelectorAll<HTMLElement>('[role="menu"] > [role="menuitem"]')].map((item) => item.textContent)
-  expect(items.slice(0, 10)).toEqual([DEVICES, `${INBOX}…`, NODES, SERVER_SETTINGS, INTEGRATIONS, CONNECT_INTERFACE, NOTIFICATIONS, `${CREDENTIALS}…`, `${WEBHOOKS}…`, `${APPEARANCE}System`])
+  expect(items.slice(0, 11)).toEqual([DEVICES, `${INBOX}…`, NODES, SERVER_SETTINGS, INTEGRATIONS, APPS, CONNECT_INTERFACE, NOTIFICATIONS, `${CREDENTIALS}…`, `${WEBHOOKS}…`, `${APPEARANCE}System`])
   expect(document.querySelector('[role="menuitemradio"]')).toBeNull()
 })
 
@@ -247,18 +249,18 @@ test("a server out of reach greys out Devices, Nodes and Restart server, in the 
   await mount("unreachable")
   await openMenu()
 
-  expect([DEVICES, NODES, SERVER_SETTINGS, INTEGRATIONS, CONNECT_INTERFACE, NOTIFICATIONS, INBOX, RESTART_SERVER].map((name) => menuItem(name).hasAttribute("data-disabled"))).toEqual([true, true, true, true, true, true, true, true])
+  expect([DEVICES, NODES, SERVER_SETTINGS, INTEGRATIONS, APPS, CONNECT_INTERFACE, NOTIFICATIONS, INBOX, RESTART_SERVER].map((name) => menuItem(name).hasAttribute("data-disabled"))).toEqual([true, true, true, true, true, true, true, true, true])
   expect(menuItem("Keyboard shortcuts").hasAttribute("data-disabled")).toBe(false)
 })
 
 test("the palette opens Devices, Nodes and Restart server only while the server answers, and sets the theme and effects", () => {
-  const shell: Shell = { openPalette: mock(), newSession: mock(), openHelp: mock(), openDevices: mock(), openCredentials: mock(), openNodes: mock(), openSettings: mock(), openIntegrations: mock(), openConnect: mock(), openPush: mock(), openWebhooks: mock(), openInbox: mock(), openIssues: mock(), askRestart: mock() }
+  const shell: Shell = { openPalette: mock(), newSession: mock(), openHelp: mock(), openDevices: mock(), openCredentials: mock(), openNodes: mock(), openSettings: mock(), openIntegrations: mock(), openApps: mock(), openConnect: mock(), openPush: mock(), openWebhooks: mock(), openInbox: mock(), openIssues: mock(), askRestart: mock() }
   const labels = (online: boolean, webhooks = false) => settingsActions(shell, online, webhooks).map((action) => action.label)
   const page = ["Theme: Light", "Theme: Dark", "Theme: System", "Effects: Auto", "Effects: Full", "Effects: Reduced"]
   const run = (label: string) => settingsActions(shell, false, false).find((action) => action.label === label)!.run()
 
-  expect(labels(true)).toEqual(["Open Devices", "Open Credentials", "Open Nodes", `Open ${SERVER_SETTINGS}`, "Open Integrations", `Open ${CONNECT_INTERFACE}`, `Open ${NOTIFICATIONS}`, "Open Inbox", RESTART_SERVER, ...page])
-  expect(labels(true, true)).toEqual(["Open Devices", "Open Credentials", "Open Nodes", `Open ${SERVER_SETTINGS}`, "Open Integrations", `Open ${CONNECT_INTERFACE}`, `Open ${NOTIFICATIONS}`, "Open Inbox", "Open Webhooks", RESTART_SERVER, ...page])
+  expect(labels(true)).toEqual(["Open Devices", "Open Credentials", "Open Nodes", `Open ${SERVER_SETTINGS}`, "Open Integrations", "Open Apps", `Open ${CONNECT_INTERFACE}`, `Open ${NOTIFICATIONS}`, "Open Inbox", RESTART_SERVER, ...page])
+  expect(labels(true, true)).toEqual(["Open Devices", "Open Credentials", "Open Nodes", `Open ${SERVER_SETTINGS}`, "Open Integrations", "Open Apps", `Open ${CONNECT_INTERFACE}`, `Open ${NOTIFICATIONS}`, "Open Inbox", "Open Webhooks", RESTART_SERVER, ...page])
   expect(labels(false, true)).toEqual(page)
   settingsActions(shell, true, false).find((action) => action.label === "Open Nodes")!.run()
   settingsActions(shell, true, false).find((action) => action.label === `Open ${SERVER_SETTINGS}`)!.run()

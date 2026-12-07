@@ -251,6 +251,7 @@ export function Shortcuts({ children }: { children: ReactNode }) {
         void router.navigate({ to: "/nodes/$node/settings", params: { node: SELF_NODE } })
       },
       openIntegrations: () => show("/hub/integrations"),
+      openApps: () => show("/hub/apps"),
       openConnect: () => show("/hub/connect"),
       openPush: () => show("/hub/push"),
       openWebhooks: () => setSheet("webhooks"),

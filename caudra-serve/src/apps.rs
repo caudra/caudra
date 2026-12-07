@@ -17,9 +17,12 @@
 //! releases its frame, and are bounded in number, each browser's oldest giving way to its
 //! newest. A capability lives an hour past its last use, and twelve hours at most.
 //!
-//! Every stream of `/api/events` opens with `apps`, each app's active revision and state clock,
-//! then hears `apps_changed` as an app is published, rolled back, removed, or its state changes,
-//! in this process or another: the hub reads the clocks with every poll while a stream is open.
+//! Every stream of `/api/events` opens with `apps`, each app's active revision, state clock and
+//! activity clock, then hears `apps_changed` as an app is published, rolled back, removed, its
+//! state changes, or its runs, trigger occurrences, connections or pauses change, in this process
+//! or another: the hub reads the clocks with every poll while a stream is open.
+//!
+//! The apps page's own routes are in [`page`].
 
 use std::collections::{BTreeMap, HashMap};
 #[cfg(test)]
@@ -71,6 +74,8 @@ use crate::instance::HTTP_SCHEME;
 #[cfg(not(feature = "web-ui"))]
 use crate::placeholder::web_ui_file;
 use crate::routes::{AppState, INTERFACE_SANDBOX, NO_REFERRER, NO_SNIFF, NO_STORE};
+
+mod page;
 
 pub(crate) const APPS_PATH: &str = "/api/apps";
 const FRAME_TICKET_PATH: &str = "/api/apps/{name}/versions/{revision}/frame-ticket";
@@ -347,6 +352,12 @@ impl AppFrames {
         Some(grant.clone())
     }
 
+    /// Ends every frame of `app`, which no longer exists.
+    fn forget(&self, app: &str) {
+        lock(&self.tickets).retain(|_, grant| grant.app != app);
+        lock(&self.caps).retain(|_, grant| grant.app != app);
+    }
+
     fn release(&self, app: &str, frame: &str, holder: &Principal) {
         let released =
             |grant: &Grant| grant.app == app && grant.frame == frame && grant.holder == *holder;
@@ -373,6 +384,7 @@ pub(crate) fn api_routes() -> Router<Arc<AppState>> {
         .route(FRAME_TICKET_PATH, post(frame_ticket))
         .route(CALL_PATH, post(call))
         .route(FRAME_RELEASE_PATH, delete(release))
+        .merge(page::routes())
 }
 
 /// The routes a ticket or a capability alone opens.
@@ -399,6 +411,8 @@ struct AppView {
     triggers: Vec<TriggerView>,
     /// A builtin module holds the name, so chat reaches the app only through `apps.call`.
     shadowed: bool,
+    #[serde(flatten)]
+    summary: page::Summary,
 }
 
 #[derive(Serialize)]
@@ -517,7 +531,7 @@ async fn blocking(work: impl FnOnce() -> Response + Send + 'static) -> Response 
     })
 }
 
-/// `GET /api/apps`: every installed app with an active revision, and its tools.
+/// `GET /api/apps`: every installed app with an active revision, its tools, and how it is doing.
 async fn list(
     State(state): State<Arc<AppState>>,
     Extension(principal): Extension<Principal>,
@@ -525,21 +539,30 @@ async fn list(
     if matches!(principal, Principal::Hub(_)) {
         return (StatusCode::FORBIDDEN, NOT_A_BROWSER).into_response();
     }
-    let apps = match frames(&state).and_then(|frames| frames.apps()) {
+    let frames = match frames(&state) {
+        Ok(frames) => Arc::clone(frames),
+        Err(refusal) => return *refusal,
+    };
+    let apps = match frames.apps() {
         Ok(apps) => apps,
         Err(refusal) => return *refusal,
     };
     blocking(move || {
+        let now = now_ms();
+        let available = page::saved_connections(&frames);
         let views = apps.installed().and_then(|installed| {
+            let mut activities = apps.activities(now)?;
             installed
                 .into_iter()
                 .map(|app| {
+                    let activity = activities.remove(&app.meta.name).unwrap_or_default();
                     Ok(AppView {
+                        summary: page::summary(&app, &activity, available.as_deref(), &apps, now),
                         name: app.meta.name.clone(),
                         description: app.meta.description.clone(),
                         ui: apps.has_ui(&app.revision)?,
                         tools: app.meta.tools.iter().map(ToolView::from).collect(),
-                        triggers: trigger_views(&app.meta, now_ms()),
+                        triggers: trigger_views(&app.meta, now),
                         shadowed: is_reserved(&app.meta.name),
                         revision: app.revision.digest,
                     })
@@ -725,7 +748,7 @@ fn framed(manifest: &Manifest, files: &str, nonce: &str) -> Response {
     let hash = STANDARD.encode(Sha256::digest(import_map.as_bytes()));
     let policies = [
         format!(
-            "sandbox allow-scripts; default-src 'none'; script-src 'nonce-{nonce}' {files}; style-src {files}; connect-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'"
+            "sandbox allow-scripts allow-forms; default-src 'none'; script-src 'nonce-{nonce}' {files}; style-src {files}; connect-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'"
         ),
         format!("script-src 'sha256-{hash}' {files}"),
     ];
@@ -1045,7 +1068,8 @@ mod tests {
     const SCRIPT_END: &str = "</script>";
     const HASH_SOURCE: &str = "'sha256-";
     const NONCE_SOURCE: &str = "'nonce-";
-    const FRAME_SANDBOX: &str = "sandbox allow-scripts;";
+    const FRAME_SANDBOX: &str = "sandbox allow-scripts allow-forms;";
+    const NO_FORM_ACTION: &str = "form-action 'none'";
     const CONFIRM_REASON: &str = "confirm";
     const REVISION_CHANGED_REASON: &str = "revision_changed";
     const INPUT_KIND_TOLD: &str = "input";
@@ -1327,6 +1351,7 @@ mod tests {
         assert!(confining.starts_with(FRAME_SANDBOX), "{confining}");
         assert!(confining.contains(NONCE_SOURCE), "{confining}");
         assert!(confining.contains("connect-src 'none'"), "{confining}");
+        assert!(confining.contains(NO_FORM_ACTION), "{confining}");
         assert!(confining.contains("frame-ancestors 'self'"), "{confining}");
         let map = import_map(&frame.body);
         let hash = STANDARD.encode(Sha256::digest(map.as_bytes()));

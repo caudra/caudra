@@ -4,6 +4,7 @@ import { useContext, useEffect, useMemo, type ReactNode } from "react"
 import { useNavigate } from "@tanstack/react-router"
 import { useShallow } from "zustand/react/shallow"
 
+import { needsAttention } from "@/apps/attention"
 import { groupOf, type CenterTab, type TabId, type WorktreeRef } from "@/center/model"
 import { NEW_FILE, useCreateCommands, useMachineNotes, type NewTabItem } from "#web/center/new-tab-items"
 import { FileTypeIcon } from "#web/components/file-icon"
@@ -13,6 +14,7 @@ import { Notice } from "#web/components/surfaces/notice"
 import { Button } from "#web/components/ui/button"
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "#web/components/ui/dropdown-menu"
 import type { OverviewCard } from "@/home/api"
+import { AppAttentionItem, AppsSection, useHomeApps } from "#web/home/apps"
 import { GraphPreview, useGraphPreview } from "#web/home/graph-preview"
 import { homeFiles, homePlaces, homeSessions, projectName, scopeName, soleCheckout, type HomeFile, type HomePlace, type HomeState } from "#web/home/model"
 import { useOverview } from "#web/home/use-overview"
@@ -318,12 +320,14 @@ export default function Home({ id, shown }: { id: TabId; shown: boolean }) {
     if (shown && unknown !== "") void learnSessions(unknown.split("\n"))
   }, [shown, unknown, learnSessions])
   const { overview, error } = useOverview(shown, OVERVIEW_LIMIT)
+  const apps = useHomeApps(shown)
   const [workingOpen, setWorkingOpen] = useSectionOpen("working")
   const [resume, ...older] = sessions.recent
   const terminalRoot = inputs.group?.root ?? checkout?.place.group.root ?? null
   const actions = scopeNode === null || terminalRoot === null ? [] : placeActions("home-scope", checkout?.ref ?? null, reachable, (tab) => openCenterTab(tab, { group, focus: true }), () => void openTerminal(terminalRoot, undefined, scopeNode, group))
   const sessionRows = (rows: ListedSession[]) => rows.map((session) => <SessionItem key={session.id} session={session} />)
   const cards = overview?.cards ?? null
+  const needs = [...sessionRows(sessions.needs), ...apps.filter(needsAttention).map((app) => <AppAttentionItem key={app.name} app={app} />)]
   return (
     <div className="min-h-0 flex-1 overflow-auto" data-testid="home-page">
       <div className="mx-auto grid w-full max-w-6xl gap-6 p-4 md:p-6">
@@ -331,9 +335,9 @@ export default function Home({ id, shown }: { id: TabId; shown: boolean }) {
         <SessionStarter placement="tab" />
         {group !== undefined && <CreateStrip group={group} worktree={checkout?.ref} phone={phone} />}
         {error !== null && <Notice tone="danger" role="alert">{error}</Notice>}
-        {(sessions.needs.length > 0 || sessions.working.length > 0) && (
+        {(needs.length > 0 || sessions.working.length > 0) && (
           <div className="grid min-w-0 gap-3" data-testid="home-attention">
-            <Section title={NEEDS_YOU} testId="home-needs" rows={sessionRows(sessions.needs)} limit={NEEDS_ROWS} />
+            <Section title={NEEDS_YOU} testId="home-needs" rows={needs} limit={NEEDS_ROWS} />
             {sessions.working.length > 0 && (
               <Disclosure title={`${WORKING}${PLACE_SEPARATOR}${sessions.working.length}`} summary={null} testId="home-working" open={workingOpen} setOpen={setWorkingOpen}>
                 <Rows rows={sessionRows(sessions.working)} limit={LIST_ROWS} />
@@ -352,6 +356,7 @@ export default function Home({ id, shown }: { id: TabId; shown: boolean }) {
           {older.length > 0 && <Folded id="sessions" title={RECENT_SESSIONS} summary={recentSummary(older, now)} testId="home-recent" rows={sessionRows(older)} />}
           {checkout !== null && <GraphSection checkout={checkout} group={group} />}
           {cards !== null && cards.length > 0 && <Folded id="cards" title={BOARD_CARDS} summary={count(cards.length, "card")} testId="home-cards" rows={cards.map((card) => <CardItem key={`${card.node}/${card.instance ?? ""}/${card.repository}/${card.card}`} card={card} />)} />}
+          {apps.length > 0 && <AppsSection apps={apps} summary={count(apps.length, "app")} limit={LIST_ROWS} group={group} now={now} />}
           {machines.length > 0 && <Folded id="machines" title={MACHINES} summary={`${online} online`} testId="home-machines" rows={machines.map((machine) => <MachineItem key={machine.id} machine={machine} />)} />}
         </div>
       </div>

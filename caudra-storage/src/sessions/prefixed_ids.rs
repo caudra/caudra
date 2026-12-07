@@ -1268,6 +1268,7 @@ mod tests {
         connection.execute_batch(&full_schema()).unwrap();
         connection
             .execute_batch(concat!(
+                app_activity_downgrade!(),
                 hooks_downgrade!(),
                 apps_downgrade!(),
                 usage_place_downgrade!(),

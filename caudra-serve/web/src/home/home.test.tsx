@@ -3,9 +3,13 @@ import { createMemoryHistory, RouterContextProvider } from "@tanstack/react-rout
 import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
+import { APPS_PATH, type AppSummary } from "@/apps/api"
+import { APP as APP_NAME, RUN_ID, summary } from "@/apps/fixture"
+import { HEALTH, lastRunText, reasonText } from "@/apps/text"
 import { HOME_TAB, tabId, type CenterTab, type WorktreeRef } from "@/center/model"
 import { TooltipProvider } from "#web/components/ui/tooltip"
 import type { OpenTarget } from "@/chat/machine/messages"
+import { ALL_APPS, APPS } from "#web/home/apps"
 import Home, { MACHINES } from "#web/home/home"
 import { nodeIdSchema, SELF_NODE } from "@/lib/node"
 import type { LinkedNode } from "@/nodes/api"
@@ -44,8 +48,16 @@ const GRAPH: GitGraph = {
 const PLAN: RecentFile = { node: SELF_NODE, worktree: "main", path: "docs/plan.md", at: 2 }
 const ELSEWHERE: RecentFile = { node: SELF_NODE, worktree: "gone", path: "notes.md", at: 1 }
 
+const NOT_FOUND = 404
+const APPS_OFF = "Apps are experimental and off on the running server."
+const FAILED_RUN = { run: RUN_ID, tool: "post", status: "failed", principal: "trigger", started_at: SEEN - 7_200_000, finished_at: SEEN - 7_200_000 } as const
+const FAILING = summary({ name: "failing", health: "failing", reasons: [{ kind: "run_failed", run: RUN_ID, tool: "post", status: "failed", error: "script", finished_at: SEEN }], last_run: FAILED_RUN })
+const PAUSED = summary({ name: "paused", health: "paused", reasons: [{ kind: "trigger_paused", trigger: "daily", since: SEEN }], paused_triggers: 1 })
+const WITH_UI = summary({ name: "triage", ui: true })
+
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
 const mounted: Root[] = []
+let router: ReturnType<typeof appRouter>
 
 afterEach(() => {
   for (const root of mounted.splice(0)) act(() => root.unmount())
@@ -54,11 +66,13 @@ afterEach(() => {
   localStorage.clear()
 })
 
-async function mountHome(nodes: LinkedNode[] = [], projects: Project[] = [APP], overview = { commits: [COMMIT], cards: [CARD] }, recentFiles: RecentFile[] = []): Promise<AppStore> {
+/** Mounts Home on a server that runs `apps`, or none while apps are off. */
+async function mountHome(nodes: LinkedNode[] = [], projects: Project[] = [APP], overview = { commits: [COMMIT], cards: [CARD] }, recentFiles: RecentFile[] = [], apps: AppSummary[] | null = []): Promise<AppStore> {
   spyOn(globalThis, "fetch").mockImplementation((async (path: RequestInfo | URL) =>
     String(path).includes("/overview") ? Response.json(overview) : String(path).includes("/git/graph") ? Response.json(GRAPH) : Response.json([])) as unknown as typeof globalThis.fetch)
   const store = createAppStore({
-    fetch: (async () => Response.json([])) as unknown as typeof globalThis.fetch,
+    fetch: (async (path: RequestInfo | URL) =>
+      String(path) !== APPS_PATH ? Response.json([]) : apps === null ? new Response(APPS_OFF, { status: NOT_FOUND }) : Response.json({ apps })) as unknown as typeof globalThis.fetch,
     storage: { getItem: () => null, setItem: () => undefined, removeItem: () => undefined },
     openSocket: () => new Promise(() => undefined),
     route: { read: () => null, write: () => undefined },
@@ -67,7 +81,7 @@ async function mountHome(nodes: LinkedNode[] = [], projects: Project[] = [APP], 
     setTimeout: () => () => undefined,
   })
   store.setState({ nodeListing: { kind: "listed", nodes }, projectTree: projects, refreshProjects: async () => undefined, recentFiles })
-  const router = appRouter(createMemoryHistory({ initialEntries: ["/"] }))
+  router = appRouter(createMemoryHistory({ initialEntries: ["/"] }))
   await router.load()
   const container = document.createElement("div")
   document.body.append(container)
@@ -84,6 +98,7 @@ async function mountHome(nodes: LinkedNode[] = [], projects: Project[] = [APP], 
       </RouterContextProvider>
     )
   )
+  await act(() => store.getState().refreshApps())
   return store
 }
 
@@ -211,6 +226,58 @@ test("machines show only once another machine is paired", async () => {
   const section = await unfold("home-machines")
   expect(section.getAttribute("aria-label")).toBe(MACHINES)
   expect(section.querySelector('[data-testid="home-machine"]')!.textContent).toContain(REMOTE.label)
+})
+
+test("an unhealthy app needs the user and opens its page, while one the user paused does not", async () => {
+  await mountHome([], [APP], undefined, [], [summary(), PAUSED, FAILING])
+
+  const needs = [...document.querySelectorAll<HTMLElement>('[data-testid="home-needs"] [data-testid="home-app-attention"]')]
+  expect(needs.map((row) => row.dataset.app)).toEqual([FAILING.name])
+  expect(needs[0]!.textContent).toContain(HEALTH.failing.label)
+  expect(needs[0]!.textContent).toContain(reasonText(FAILING.reasons[0]!).title)
+  click('[data-testid="home-app-attention"]')
+
+  expect(router.latestLocation.pathname).toBe(`/hub/apps/${FAILING.name}`)
+})
+
+test("apps fold to their count, list the least healthy first, and open the app's UI beside Home or else its page", async () => {
+  const store = await mountHome([], [APP], undefined, [], [summary(), WITH_UI, FAILING])
+  expect(document.querySelector('[data-testid="home-apps"] [data-testid="home-summary"]')!.textContent).toBe("3 apps")
+  expect(document.querySelector('[data-testid="home-app"]')).toBeNull()
+
+  const section = await unfold("home-apps")
+  const rows = [...section.querySelectorAll<HTMLElement>('[data-testid="home-app"]')]
+  expect(section.getAttribute("aria-label")).toBe(APPS)
+  expect(rows.map((row) => [row.dataset.app, row.querySelector<HTMLElement>('[data-testid="home-app-health"]')!.dataset.health])).toEqual([
+    [FAILING.name, "failing"],
+    [APP_NAME, "ok"],
+    [WITH_UI.name, "ok"],
+  ])
+  expect(rows[0]!.textContent).toContain(lastRunText(FAILING))
+  click(`[data-testid="home-app"][data-app="${WITH_UI.name}"]`)
+  const { groups, activeGroup } = store.getState().center
+  expect(groups[activeGroup]!.tabs).toEqual([HOME_TAB, tabId({ kind: "app", app: WITH_UI.name })])
+
+  click(`[data-testid="home-app"][data-app="${APP_NAME}"]`)
+  expect(router.latestLocation.pathname).toBe(`/hub/apps/${APP_NAME}`)
+})
+
+test("the apps section links to every app", async () => {
+  await mountHome([], [APP], undefined, [], [summary()])
+  const section = await unfold("home-apps")
+
+  act(() => [...section.querySelectorAll<HTMLButtonElement>("button")].find((button) => button.textContent === ALL_APPS)!.click())
+
+  expect(router.latestLocation.pathname).toBe("/hub/apps")
+})
+
+test("Home shows no apps while the server runs none or has apps off", async () => {
+  for (const apps of [[], null]) {
+    await mountHome([], [APP], undefined, [], apps)
+    expect(document.querySelector('[data-testid="home-apps"], [data-testid="home-app-attention"]')).toBeNull()
+    act(() => mounted.splice(0).forEach((root) => root.unmount()))
+    mock.restore()
+  }
 })
 
 test("a worktree a session added indents under the checkout the session works in, and its chip opens the session", async () => {

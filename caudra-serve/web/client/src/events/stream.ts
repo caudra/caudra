@@ -142,8 +142,17 @@ const nodePresenceSchema = z.object({
 /** Whether a node is linked, whether it was revoked, each instance's policy, and whether it lets the server manage it. */
 export type NodePresence = z.infer<typeof nodePresenceSchema>
 
-/** `state_clock` moves with every committed change to the app's state. A removed app has neither. */
-const appChangeSchema = z.object({ app: z.string(), revision: z.string().nullable(), state_clock: z.number().nullable() })
+/**
+ * `state_clock` moves with every committed change to the app's state, `activity_clock` as its runs,
+ * trigger occurrences, connections or pauses change. A removed app has neither, and a server older
+ * than the activity clock sends no `activity_clock`.
+ */
+const appChangeSchema = z.object({
+  app: z.string(),
+  revision: z.string().nullable(),
+  state_clock: z.number().nullable(),
+  activity_clock: z.number().nullish(),
+})
 export type AppChange = z.infer<typeof appChangeSchema>
 
 export interface BrowserNews {

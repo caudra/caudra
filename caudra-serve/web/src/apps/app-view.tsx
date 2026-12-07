@@ -104,7 +104,10 @@ export function AppView({ app, page = false, shown = true }: { app: string; page
 
 /** One frame of one revision of the app, from its ticket until the page lets it go. */
 function AppFrame({ app, summary, shown, reload }: { app: string; summary: AppSummary; shown: boolean; reload: () => void }) {
-  const change = useApp((state) => state.appChanges[app])
+  const stateClock = useApp((state) => {
+    const change = state.appChanges[app]
+    return change?.revision === summary.revision ? change.state_clock : null
+  })
   const api = useApp((state) => state.appsApi)
   const refreshApps = useApp((state) => state.refreshApps)
   const resolvedTheme = useResolvedTheme()
@@ -191,8 +194,8 @@ function AppFrame({ app, summary, shown, reload }: { app: string; summary: AppSu
     if (ready) bridge.current?.send(themeMessage(resolvedTheme))
   }, [ready, resolvedTheme])
   useEffect(() => {
-    if (ready && change?.revision === revision && change.state_clock !== null) bridge.current?.send(changed(change.state_clock))
-  }, [change, ready, revision])
+    if (ready && stateClock !== null) bridge.current?.send(changed(stateClock))
+  }, [ready, stateClock])
 
   const loaded = () => {
     loads.current += 1
@@ -222,7 +225,7 @@ function AppFrame({ app, summary, shown, reload }: { app: string; summary: AppSu
             ref={element}
             src={url}
             title={app}
-            sandbox="allow-scripts"
+            sandbox="allow-scripts allow-forms"
             referrerPolicy="no-referrer"
             className="min-h-0 w-full flex-1 border-0"
             data-testid="app-frame"
