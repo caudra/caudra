@@ -1,25 +1,39 @@
 //! What a command Caudra starts on this machine receives: Workcell's fixed allowlist, the
-//! terminal host's pane names, the user's `[agent.shell_env]`, then the session's secrets, so the
-//! `shell` tool and every other local command see one environment.
+//! terminal host's pane names, what the managing hub lends, the user's `[agent.shell_env]`, then
+//! the session's secrets, so the `shell` tool and every other local command see one environment.
 
+use std::collections::HashSet;
 use std::ffi::OsString;
 
-use caudra_config::shell_env::{ShellEnvConfig, shell_env_overlay};
+use caudra_config::shell_env::{ShellEnvConfig, forwarded_variables};
+use caudra_config::shell_visible_environment;
 use caudra_terminal_host::PANE_ENVIRONMENT;
 use workcell_tool_contract::shell_env::command_environment;
 
+use crate::lent_env::{HubLayer, LentRow, OwnValues};
 use crate::secrets::SessionSecrets;
+use crate::secrets::redact::Redactor;
 
-/// The terminal host's pane names first, then the user's configuration, then the session's
-/// secrets, so a configured value wins over a pane name and a session secret over both.
+/// The layers in the order they apply, so a later one wins: the terminal host's pane names, what
+/// the hub lends, `pass`, `set` with the hub's own choices, then the session's secrets.
 pub fn local_shell_overlay(
     config: &ShellEnvConfig,
     secrets: Option<&SessionSecrets>,
 ) -> Vec<(String, OsString)> {
+    shell_overlay(config, secrets, &HubLayer::current())
+}
+
+fn shell_overlay(
+    config: &ShellEnvConfig,
+    secrets: Option<&SessionSecrets>,
+    hub: &HubLayer,
+) -> Vec<(String, OsString)> {
     PANE_ENVIRONMENT
         .iter()
         .filter_map(|&name| std::env::var_os(name).map(|value| (name.to_owned(), value)))
-        .chain(shell_env_overlay(config))
+        .chain(hub.lent_overlay())
+        .chain(forwarded_variables(config))
+        .chain(hub.set_overlay(&config.set))
         .chain(secrets.into_iter().flat_map(SessionSecrets::overlay))
         .collect()
 }
@@ -34,35 +48,301 @@ pub fn local_command_environment(
     })
 }
 
+/// Hides what a local shell command must not show: the session's secrets, the remembered ones,
+/// and every value the hub lends or chooses, each as `${NAME}`.
+pub fn local_shell_redactor(config: &ShellEnvConfig, secrets: Option<&SessionSecrets>) -> Redactor {
+    let mut redactor = secrets
+        .map(|secrets| secrets.redactor(config))
+        .unwrap_or_default();
+    HubLayer::current().hide(&mut redactor);
+    redactor
+}
+
+/// Every entry `hub` lends, and whether this machine's shell commands receive it.
+pub fn lent_rows(
+    config: &ShellEnvConfig,
+    secrets: Option<&SessionSecrets>,
+    hub: &HubLayer,
+) -> Vec<LentRow> {
+    if hub.lent.held.is_empty() && hub.lent.withheld.is_empty() {
+        return Vec::new();
+    }
+    let visible: HashSet<String> = shell_visible_environment()
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect();
+    hub.rows(&OwnValues {
+        patterns: &config.pass,
+        set: &config.set,
+        visible: &|name| visible.contains(name),
+        state_dir: secrets.map(SessionSecrets::state_dir),
+        secrets,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+    use std::env;
 
     use caudra_storage::StateDir;
     use caudra_storage::id::SessionId;
+    use caudra_storage::secrets::save_remembered_secret;
     use tempfile::TempDir;
+    use test_case::test_case;
+    use workcell_tool_contract::shell_env::EnvPattern;
 
     use super::*;
+    use crate::lent_env::tests::{entry, held};
+    use crate::lent_env::{HubChoice, LentKind, LentStatus, LentVariables, OwnSource};
+    use crate::secrets::redact::shown_variable;
     use crate::secrets::{SecretValue, SecretVaults};
 
     const NAME: &str = "CLOUDFLARE_API_TOKEN";
+    const PANE_VALUE: &str = "pane-canary";
+    const LENT: &str = "lent-canary";
+    const FORWARDED: &str = "forwarded-canary";
     const CONFIGURED: &str = "configured-canary";
     const SESSION: &str = "session-canary";
+    const REMEMBERED: &str = "remembered-canary";
+    const CHOSEN: &str = "chosen-canary";
+    const CHOSEN_ID: &str = "env_chosen";
+    const CHOSEN_LABEL: &str = "chosen";
+    const HUB: &str = "hub";
+
+    #[derive(Debug, Clone, Copy)]
+    enum Layer {
+        Pane,
+        Lent,
+        Forwarded,
+        Set,
+        Session,
+        JustRemembered,
+    }
+
+    struct Fixture {
+        _temp: TempDir,
+        name: &'static str,
+        config: ShellEnvConfig,
+        secrets: SessionSecrets,
+        hub: HubLayer,
+    }
+
+    impl Fixture {
+        fn new(name: &'static str) -> Self {
+            let temp = TempDir::new().unwrap();
+            let state = StateDir::from_path(temp.path().to_path_buf());
+            unsafe { env::remove_var(name) };
+            Self {
+                secrets: SecretVaults::for_session(&state, SessionId::generate()),
+                _temp: temp,
+                name,
+                config: ShellEnvConfig::default(),
+                hub: HubLayer::default(),
+            }
+        }
+
+        fn with(mut self, layer: Layer) -> Self {
+            let name = self.name;
+            match layer {
+                Layer::Pane => unsafe { env::set_var(name, PANE_VALUE) },
+                Layer::Lent => {
+                    self.hub = HubLayer::new(lent(name, LENT), BTreeMap::new());
+                }
+                Layer::Forwarded => {
+                    unsafe { env::set_var(name, FORWARDED) };
+                    self.config.pass.push(EnvPattern::Exact(name.to_owned()));
+                }
+                Layer::Set => {
+                    self.config
+                        .set
+                        .insert(name.to_owned(), CONFIGURED.to_owned());
+                }
+                Layer::Session => self
+                    .secrets
+                    .set(name, SecretValue::new(SESSION.to_owned()))
+                    .unwrap(),
+                Layer::JustRemembered => {
+                    save_remembered_secret(self.secrets.state_dir(), name, REMEMBERED).unwrap();
+                    self.secrets.note_remembered(name);
+                }
+            }
+            self
+        }
+
+        /// What a command receives under the fixture's name, the last value winning.
+        fn received(&self) -> Option<String> {
+            let overlay = shell_overlay(&self.config, Some(&self.secrets), &self.hub);
+            command_environment(&overlay, |name| env::var_os(name))
+                .into_iter()
+                .rev()
+                .find(|(name, _)| name == self.name)
+                .map(|(_, value)| value.into_string().unwrap())
+        }
+
+        fn status(&self) -> LentStatus {
+            let visible = |name: &str| env::var_os(name).is_some();
+            let [row] = self
+                .hub
+                .rows(&OwnValues {
+                    patterns: &self.config.pass,
+                    set: &self.config.set,
+                    visible: &visible,
+                    state_dir: Some(self.secrets.state_dir()),
+                    secrets: Some(&self.secrets),
+                })
+                .try_into()
+                .unwrap();
+            row.status
+        }
+    }
+
+    fn lent(name: &str, value: &str) -> LentVariables {
+        LentVariables {
+            hub: HUB.to_owned(),
+            held: vec![held(name, value)],
+            withheld: Vec::new(),
+        }
+    }
+
+    fn chosen(name: &str) -> BTreeMap<String, HubChoice> {
+        BTreeMap::from([(
+            name.to_owned(),
+            HubChoice::Use {
+                entry: entry(name, CHOSEN_ID, CHOSEN_LABEL),
+                value: SecretValue::new(CHOSEN.to_owned()),
+            },
+        )])
+    }
+
+    #[test_case(PANE_ENVIRONMENT[0], Layer::Pane, Layer::Lent, LENT; "lent_over_pane")]
+    #[test_case("CAUDRA_TEST_PRECEDENCE_A", Layer::Lent, Layer::Forwarded, FORWARDED; "pass_over_lent")]
+    #[test_case("CAUDRA_TEST_PRECEDENCE_B", Layer::Lent, Layer::Set, CONFIGURED; "set_over_lent")]
+    #[test_case("CAUDRA_TEST_PRECEDENCE_C", Layer::Lent, Layer::Session, SESSION; "session_over_lent")]
+    #[test_case("CAUDRA_TEST_PRECEDENCE_D", Layer::Lent, Layer::JustRemembered, REMEMBERED; "remembered_over_lent")]
+    #[test_case("CAUDRA_TEST_PRECEDENCE_E", Layer::Forwarded, Layer::Set, CONFIGURED; "set_over_pass")]
+    #[test_case("CAUDRA_TEST_PRECEDENCE_F", Layer::Set, Layer::Session, SESSION; "session_over_set")]
+    #[test_case("CAUDRA_TEST_PRECEDENCE_G", Layer::Session, Layer::JustRemembered, REMEMBERED; "remembered_over_session")]
+    fn the_later_layer_wins(name: &'static str, lower: Layer, higher: Layer, expected: &str) {
+        let fixture = Fixture::new(name).with(lower).with(higher);
+
+        assert_eq!(fixture.received().as_deref(), Some(expected));
+    }
+
+    #[test]
+    fn a_lent_variable_alone_reaches_the_command() {
+        let fixture = Fixture::new(NAME).with(Layer::Lent);
+
+        assert_eq!(fixture.received().as_deref(), Some(LENT));
+        assert_eq!(fixture.status(), LentStatus::Active);
+    }
+
+    #[test_case("CAUDRA_TEST_OVERRIDE_A", Layer::Forwarded, OwnSource::Forwarded; "forwarded")]
+    #[test_case("CAUDRA_TEST_OVERRIDE_B", Layer::Set, OwnSource::Set; "set")]
+    #[test_case("CAUDRA_TEST_OVERRIDE_C", Layer::Session, OwnSource::Secret; "session_secret")]
+    #[test_case("CAUDRA_TEST_OVERRIDE_D", Layer::JustRemembered, OwnSource::Secret; "just_remembered")]
+    fn a_lent_row_names_what_overrides_it(name: &'static str, own: Layer, source: OwnSource) {
+        let fixture = Fixture::new(name).with(Layer::Lent).with(own);
+
+        assert_eq!(fixture.status(), LentStatus::Overridden(source));
+    }
+
+    #[test]
+    fn a_remembered_secret_in_set_overrides_as_a_secret() {
+        let fixture = Fixture::new(NAME).with(Layer::Lent).with(Layer::Set);
+
+        save_remembered_secret(fixture.secrets.state_dir(), NAME, REMEMBERED).unwrap();
+
+        assert_eq!(fixture.status(), LentStatus::Overridden(OwnSource::Secret));
+    }
+
+    #[test]
+    fn the_hubs_choice_replaces_its_set_value() {
+        let mut fixture = Fixture::new(NAME).with(Layer::Set);
+        fixture.hub = HubLayer::new(LentVariables::default(), chosen(NAME));
+
+        assert_eq!(fixture.received().as_deref(), Some(CHOSEN));
+    }
+
+    #[test]
+    fn the_hubs_choice_sets_a_name_its_config_lacks() {
+        let mut fixture = Fixture::new(NAME);
+        fixture.hub = HubLayer::new(LentVariables::default(), chosen(NAME));
+
+        assert_eq!(fixture.received().as_deref(), Some(CHOSEN));
+    }
+
+    #[test_case("CAUDRA_TEST_SKIP_A", None; "nothing_below")]
+    #[test_case("CAUDRA_TEST_SKIP_B", Some(Layer::Forwarded); "forwarded_below")]
+    fn a_skipped_name_drops_only_the_set_value(name: &'static str, below: Option<Layer>) {
+        let mut fixture = Fixture::new(name);
+        if let Some(layer) = below {
+            fixture = fixture.with(layer);
+        }
+        fixture = fixture.with(Layer::Set);
+        fixture.hub = HubLayer::new(
+            LentVariables::default(),
+            BTreeMap::from([(name.to_owned(), HubChoice::Skip)]),
+        );
+
+        let expected = below.map(|_| FORWARDED);
+        assert_eq!(fixture.received().as_deref(), expected);
+    }
+
+    #[test]
+    fn lent_and_chosen_secrets_are_redacted_as_their_names() {
+        const OTHER: &str = "CAUDRA_TEST_CHOSEN";
+        let hub = HubLayer::new(
+            as_secrets(lent(NAME, LENT)),
+            as_secret_choices(chosen(OTHER)),
+        );
+        let mut redactor = Redactor::default();
+
+        hub.hide(&mut redactor);
+
+        assert_eq!(
+            redactor.text(&format!("{LENT} {CHOSEN} {CONFIGURED}")),
+            format!(
+                "{} {} {CONFIGURED}",
+                shown_variable(NAME),
+                shown_variable(OTHER)
+            )
+        );
+    }
+
+    #[test]
+    fn lent_and_chosen_variables_stay_readable() {
+        const OTHER: &str = "CAUDRA_TEST_CHOSEN";
+        let hub = HubLayer::new(lent(NAME, LENT), chosen(OTHER));
+        let mut redactor = Redactor::default();
+
+        hub.hide(&mut redactor);
+
+        let text = format!("{LENT} {CHOSEN}");
+        assert_eq!(redactor.text(&text), text);
+    }
+
+    fn as_secrets(mut variables: LentVariables) -> LentVariables {
+        for variable in &mut variables.held {
+            variable.entry.kind = LentKind::Secret;
+        }
+        variables
+    }
+
+    fn as_secret_choices(mut choices: BTreeMap<String, HubChoice>) -> BTreeMap<String, HubChoice> {
+        for choice in choices.values_mut() {
+            if let HubChoice::Use { entry, .. } = choice {
+                entry.kind = LentKind::Secret;
+            }
+        }
+        choices
+    }
 
     #[test]
     fn a_session_secret_wins_over_a_configured_value() {
-        let temp = TempDir::new().unwrap();
-        let state = StateDir::from_path(temp.path().to_path_buf());
-        let secrets = SecretVaults::for_session(&state, SessionId::generate());
-        secrets
-            .set(NAME, SecretValue::new(SESSION.to_owned()))
-            .unwrap();
-        let config = ShellEnvConfig {
-            set: BTreeMap::from([(NAME.to_owned(), CONFIGURED.to_owned())]),
-            ..ShellEnvConfig::default()
-        };
+        let fixture = Fixture::new(NAME).with(Layer::Set).with(Layer::Session);
 
-        let environment = local_command_environment(&config, Some(&secrets));
+        let environment = local_command_environment(&fixture.config, Some(&fixture.secrets));
 
         let values: Vec<_> = environment
             .iter()

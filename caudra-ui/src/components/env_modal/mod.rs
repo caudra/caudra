@@ -977,6 +977,7 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::time::{Duration, SystemTime};
 
+    use caudra_agent::env_report::HostVariable;
     use caudra_config::EnvSource;
     use caudra_config::interpolation::FILE_OPEN;
     use crossterm::event::KeyCode;
@@ -985,7 +986,7 @@ mod tests {
     use tempfile::TempDir;
     use test_case::test_case;
 
-    use super::local::{HostVariable, NOT_FORWARDABLE_SECTION, PROJECT_NOTE};
+    use super::local::{NOT_FORWARDABLE_SECTION, PROJECT_NOTE};
     use super::rows::{BUILT_IN_STATE, MASK};
     use super::secrets::{ALL_SESSIONS_STATE, EXPIRED_STATE, REMEMBERED_BADGE, SESSION_BADGE};
     use super::*;

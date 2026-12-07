@@ -9,19 +9,19 @@ pub mod scope;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::OsString;
-use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{
     Arc, LazyLock, Mutex, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak,
 };
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::{fmt, fs, mem};
 
 use caudra_config::shell_env::{ShellEnvConfig, ShellEnvFileError};
 use caudra_storage::auth::now_millis;
 use caudra_storage::id::SessionId;
 use caudra_storage::secrets::{
     StoredSecret, delete_session_secret, is_remembered_secret, load_remembered_secret,
-    load_session_secrets, save_session_secret,
+    load_session_secrets, save_session_secret, session_secrets_dir,
 };
 use caudra_storage::{StateDir, StorageError};
 use thiserror::Error;
@@ -36,10 +36,14 @@ use redact::Redactor;
 
 /// How long a session secret lives after it was last saved.
 pub const SESSION_SECRET_TTL: Duration = Duration::from_secs(24 * 60 * 60);
-const SESSION_SECRET_TTL_MS: u64 = SESSION_SECRET_TTL.as_millis() as u64;
+pub(crate) const SESSION_SECRET_TTL_MS: u64 = SESSION_SECRET_TTL.as_millis() as u64;
 const NUL: char = '\0';
+/// FAT's two seconds, the coarsest modification time a state directory may keep.
+const TIMESTAMP_GRANULARITY: Duration = Duration::from_secs(2);
 
 type VaultKey = (PathBuf, SessionId);
+/// A directory's modification time, `None` while it does not exist.
+type Modified = Option<SystemTime>;
 
 static VAULTS: LazyLock<Mutex<HashMap<VaultKey, Weak<Vault>>>> = LazyLock::new(Mutex::default);
 
@@ -179,6 +183,10 @@ struct Vault {
     state_dir: StateDir,
     session_id: SessionId,
     entries: RwLock<BTreeMap<String, Entry>>,
+    /// The secrets directory's modification time when `entries` were last read from it, once
+    /// that time is old enough that a later write in another process must change it. `None`
+    /// reads the directory again.
+    settled: Mutex<Option<Modified>>,
     /// Names this session moved to every session or replaced there. The running config holds
     /// their values only from its next reload, which waits for the turn to end, so until then
     /// they are read from their files.
@@ -204,27 +212,66 @@ impl Entry {
 
 impl Vault {
     fn load(state_dir: StateDir, session_id: SessionId) -> Self {
-        let entries = load_session_secrets(&state_dir, session_id, SESSION_SECRET_TTL)
-            .unwrap_or_else(|error| {
-                warn!(session = %session_id, %error, "session secrets did not load");
-                BTreeMap::new()
-            })
-            .into_iter()
-            .map(|(name, stored)| {
-                let entry = Entry {
-                    value: SecretValue(stored.value),
-                    saved_at: stored.saved_at,
-                };
-                (name, entry)
-            })
-            .collect();
-        Self {
+        let vault = Self {
             state_dir,
             session_id,
-            entries: RwLock::new(entries),
+            entries: RwLock::default(),
+            settled: Mutex::default(),
             remembered: Mutex::default(),
-        }
+        };
+        vault.refresh();
+        vault
     }
+
+    /// Reads the directory again once it changed, which another process's write does: one
+    /// stat while nothing did. An expired secret stays listed, though loading deletes its file.
+    fn refresh(&self) {
+        let directory = session_secrets_dir(&self.state_dir, self.session_id);
+        let mut settled = self.settled.lock().unwrap_or_else(PoisonError::into_inner);
+        if *settled == Some(modified(&directory)) {
+            return;
+        }
+        let mut entries = self.entries.write().unwrap_or_else(PoisonError::into_inner);
+        let modified = modified(&directory);
+        let mut loaded: BTreeMap<String, Entry> =
+            load_session_secrets(&self.state_dir, self.session_id, SESSION_SECRET_TTL)
+                .unwrap_or_else(|error| {
+                    warn!(session = %self.session_id, %error, "session secrets did not load");
+                    BTreeMap::new()
+                })
+                .into_iter()
+                .map(|(name, stored)| {
+                    let entry = Entry {
+                        value: SecretValue(stored.value),
+                        saved_at: stored.saved_at,
+                    };
+                    (name, entry)
+                })
+                .collect();
+        let now = now_millis();
+        for (name, entry) in mem::take(&mut *entries) {
+            if entry.expired(now) {
+                loaded.entry(name).or_insert(entry);
+            }
+        }
+        *entries = loaded;
+        *settled = is_settled(modified).then_some(modified);
+    }
+}
+
+fn modified(directory: &Path) -> Modified {
+    fs::metadata(directory)
+        .and_then(|metadata| metadata.modified())
+        .ok()
+}
+
+/// Whether any later write must change `modified`, however coarse the file system's clock.
+fn is_settled(modified: Modified) -> bool {
+    modified.is_none_or(|modified| {
+        SystemTime::now()
+            .duration_since(modified)
+            .is_ok_and(|age| age >= TIMESTAMP_GRANULARITY)
+    })
 }
 
 impl SessionSecrets {
@@ -334,6 +381,19 @@ impl SessionSecrets {
         redactor
     }
 
+    /// Whether this session's shell commands receive `name` from the vault: a live session
+    /// secret, or one this session just moved to every session.
+    pub fn provides(&self, name: &str) -> bool {
+        self.contains(name)
+            || self
+                .0
+                .remembered
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .contains(name)
+                && is_remembered_secret(&self.0.state_dir, name)
+    }
+
     pub(crate) fn note_remembered(&self, name: &str) {
         self.0
             .remembered
@@ -373,6 +433,7 @@ impl SessionSecrets {
     }
 
     fn read(&self) -> RwLockReadGuard<'_, BTreeMap<String, Entry>> {
+        self.0.refresh();
         self.0
             .entries
             .read()
@@ -380,6 +441,7 @@ impl SessionSecrets {
     }
 
     fn write(&self) -> RwLockWriteGuard<'_, BTreeMap<String, Entry>> {
+        self.0.refresh();
         self.0
             .entries
             .write()
@@ -412,6 +474,21 @@ mod tests {
 
     fn secret(value: &str) -> SecretValue {
         SecretValue::new(value.to_owned())
+    }
+
+    fn stored(value: &str) -> StoredSecret {
+        StoredSecret {
+            value: value.to_owned(),
+            saved_at: now_millis(),
+        }
+    }
+
+    /// Moves the start of `name`'s lifetime back by one lifetime, in its file as in the vault.
+    fn expire(secrets: &SessionSecrets, name: &str) {
+        let mut entries = secrets.write();
+        let entry = entries.get_mut(name).unwrap();
+        entry.saved_at -= SESSION_SECRET_TTL_MS;
+        secrets.save(name, &entry.value, entry.saved_at).unwrap();
     }
 
     fn overlay_values(secrets: &SessionSecrets) -> Vec<(String, String)> {
@@ -478,7 +555,7 @@ mod tests {
         let (_temp, state) = state();
         let secrets = SecretVaults::for_session(&state, SessionId::generate());
         secrets.set(NAME, secret(VALUE)).unwrap();
-        secrets.write().get_mut(NAME).unwrap().saved_at -= SESSION_SECRET_TTL_MS;
+        expire(&secrets, NAME);
 
         assert!(secrets.overlay().is_empty());
         assert!(!secrets.contains(NAME));
@@ -517,7 +594,7 @@ mod tests {
         let (_temp, state) = state();
         let secrets = SecretVaults::for_session(&state, SessionId::generate());
         secrets.set(NAME, secret(VALUE)).unwrap();
-        secrets.write().get_mut(NAME).unwrap().saved_at -= SESSION_SECRET_TTL_MS;
+        expire(&secrets, NAME);
         let [before] = secrets.listing().try_into().unwrap();
 
         let refused = secrets.extend(NAME).unwrap_err();
@@ -576,6 +653,88 @@ mod tests {
                 redact::shown_variable(NAME),
                 redact::shown_variable(REMEMBERED_NAME)
             )
+        );
+    }
+
+    #[test]
+    fn a_secret_another_process_saves_reaches_the_open_vault() {
+        let (_temp, state) = state();
+        let session = SessionId::generate();
+        let secrets = SecretVaults::for_session(&state, session);
+        assert!(secrets.overlay().is_empty());
+
+        save_session_secret(&state, session, NAME, &stored(VALUE)).unwrap();
+
+        assert_eq!(
+            overlay_values(&secrets),
+            [(NAME.to_owned(), VALUE.to_owned())]
+        );
+    }
+
+    #[test]
+    fn a_secret_another_process_deletes_leaves_the_open_vault() {
+        let (_temp, state) = state();
+        let session = SessionId::generate();
+        let secrets = SecretVaults::for_session(&state, session);
+        secrets.set(NAME, secret(VALUE)).unwrap();
+
+        delete_session_secret(&state, session, NAME).unwrap();
+
+        assert!(!secrets.contains(NAME));
+        assert!(secrets.listing().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_settled_directory_is_read_again_only_once_its_time_changes() {
+        let (_temp, state) = state();
+        let session = SessionId::generate();
+        let secrets = SecretVaults::for_session(&state, session);
+        secrets.set(NAME, secret(VALUE)).unwrap();
+        let directory = session_secrets_dir(&state, session);
+        let settled = UNIX_EPOCH + SESSION_SECRET_TTL;
+        let touch = |modified| {
+            fs::File::open(&directory)
+                .unwrap()
+                .set_modified(modified)
+                .unwrap()
+        };
+        touch(settled);
+        let before = [(NAME.to_owned(), VALUE.to_owned())];
+        assert_eq!(overlay_values(&secrets), before);
+
+        save_session_secret(&state, session, OTHER_NAME, &stored(REPLACED)).unwrap();
+        touch(settled);
+        assert_eq!(overlay_values(&secrets), before);
+
+        touch(settled + TIMESTAMP_GRANULARITY);
+        assert_eq!(
+            overlay_values(&secrets),
+            [
+                (NAME.to_owned(), VALUE.to_owned()),
+                (OTHER_NAME.to_owned(), REPLACED.to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_expired_secret_stays_listed_after_the_directory_is_read_again() {
+        let (_temp, state) = state();
+        let session = SessionId::generate();
+        let secrets = SecretVaults::for_session(&state, session);
+        secrets.set(NAME, secret(VALUE)).unwrap();
+        expire(&secrets, NAME);
+
+        save_session_secret(&state, session, OTHER_NAME, &stored(REPLACED)).unwrap();
+
+        let listed: Vec<_> = secrets
+            .listing()
+            .into_iter()
+            .map(|listing| (listing.name.clone(), listing.expired()))
+            .collect();
+        assert_eq!(
+            listed,
+            [(NAME.to_owned(), true), (OTHER_NAME.to_owned(), false)]
         );
     }
 }

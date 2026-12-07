@@ -5111,7 +5111,8 @@ pub fn https_proxy_route() -> ProxyRoute {
 }
 
 /// Where Caudra's own value of a variable came from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum EnvSource {
     Process,
     GlobalEnvFile,

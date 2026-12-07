@@ -98,6 +98,61 @@ pub fn load_session_secrets(
     Ok(secrets)
 }
 
+/// A session secret by name, never by value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListedSessionSecret {
+    pub session_id: SessionId,
+    pub name: String,
+    pub saved_at: u64,
+}
+
+/// Every session's secrets under `state_dir`, expired ones included and none deleted, for a
+/// caller outside the sessions. A file that cannot be read is skipped with a warning.
+pub fn list_session_secrets(
+    state_dir: &StateDir,
+) -> Result<Vec<ListedSessionSecret>, StorageError> {
+    let sessions = match fs::read_dir(state_dir.path().join(SESSIONS_DIR)) {
+        Ok(sessions) => sessions,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error.into()),
+    };
+    let mut listed = Vec::new();
+    for session in sessions {
+        let session = session?;
+        let Some(session_id) = session
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<SessionId>().ok())
+        else {
+            continue;
+        };
+        let Ok(entries) = fs::read_dir(session.path().join(SESSION_SECRETS_DIR)) else {
+            continue;
+        };
+        for entry in entries {
+            let path = entry?.path();
+            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            if checked(name).is_err() {
+                continue;
+            }
+            match read_secret(&path) {
+                Ok(Some(stored)) => listed.push(ListedSessionSecret {
+                    session_id,
+                    name: name.to_owned(),
+                    saved_at: stored.saved_at,
+                }),
+                Ok(None) => {}
+                Err(error) => {
+                    warn!(session = %session_id, %name, %error, "skipped an unreadable session secret");
+                }
+            }
+        }
+    }
+    Ok(listed)
+}
+
 pub fn save_session_secret(
     state_dir: &StateDir,
     session_id: SessionId,
@@ -327,6 +382,28 @@ mod tests {
         assert!(is_remembered_secret(&state, NAME));
         assert!(delete_remembered_secret(&state, NAME).unwrap());
         assert!(!is_remembered_secret(&state, NAME));
+    }
+
+    #[test]
+    fn listing_names_every_sessions_secrets_and_deletes_none() {
+        let (_temp, state, first) = state();
+        let second = SessionId::generate();
+        let expired = now_millis() - EXPIRED_AGE_MS;
+        save_session_secret(&state, first, NAME, &stored(VALUE, expired)).unwrap();
+        save_session_secret(&state, second, NAME, &stored(REPLACED, expired)).unwrap();
+        let partial = session_secrets_dir(&state, second).join(format!("{NAME}{PARTIAL_SUFFIX}"));
+        fs::write(&partial, VALUE).unwrap();
+
+        let mut listed = list_session_secrets(&state).unwrap();
+
+        listed.sort_by_key(|secret| secret.session_id);
+        let expected = [first, second].map(|session_id| ListedSessionSecret {
+            session_id,
+            name: NAME.to_owned(),
+            saved_at: expired,
+        });
+        assert_eq!(listed, expected);
+        assert!(session_secrets_dir(&state, first).join(NAME).exists());
     }
 
     #[test_case("../escape"; "traversal")]

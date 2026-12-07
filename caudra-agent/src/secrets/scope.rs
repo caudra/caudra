@@ -64,7 +64,24 @@ pub fn remember(
     let value = secrets
         .value(name)
         .ok_or_else(|| SecretError::NotFound(name.to_owned()))?;
-    let state_dir = secrets.state_dir();
+    save_remembered(secrets.state_dir(), config, name, &value, foreign)?;
+    secrets.note_remembered(name);
+    secrets.remove(name)?;
+    Ok(())
+}
+
+/// Saves `value` as the remembered secret `name` of every session: the file, then the `set`
+/// reference to it, with [`remember`]'s rule for a `set` entry it does not own. A caller outside
+/// any session, such as the web, saves a new secret this way.
+pub fn save_remembered(
+    state_dir: &StateDir,
+    config: &Path,
+    name: &str,
+    value: &SecretValue,
+    foreign: ForeignEntry,
+) -> Result<(), SecretError> {
+    check_name(name)?;
+    value.check()?;
     let reference = remembered_reference(state_dir, name)?;
     let file = GlobalShellEnvFile::load(config)?;
     let current = file.set().get(name);
@@ -82,8 +99,6 @@ pub fn remember(
         delete_remembered_secret(state_dir, name)?;
         return Err(error.into());
     }
-    secrets.note_remembered(name);
-    secrets.remove(name)?;
     Ok(())
 }
 
@@ -119,17 +134,26 @@ pub fn replace(
     match scope {
         SecretScope::Session => secrets.set(name, value),
         SecretScope::Remembered => {
-            check_name(name)?;
-            value.check()?;
-            let state_dir = secrets.state_dir();
-            if !is_remembered(state_dir, GlobalShellEnvFile::load(config)?.set(), name) {
-                return Err(SecretError::NotFound(name.to_owned()));
-            }
-            save_remembered_secret(state_dir, name, value.expose())?;
+            replace_remembered(secrets.state_dir(), config, name, &value)?;
             secrets.note_remembered(name);
             Ok(())
         }
     }
+}
+
+/// Gives the remembered secret `name` a new value in its file, from outside any session.
+pub fn replace_remembered(
+    state_dir: &StateDir,
+    config: &Path,
+    name: &str,
+    value: &SecretValue,
+) -> Result<(), SecretError> {
+    check_name(name)?;
+    value.check()?;
+    if !is_remembered(state_dir, GlobalShellEnvFile::load(config)?.set(), name) {
+        return Err(SecretError::NotFound(name.to_owned()));
+    }
+    Ok(save_remembered_secret(state_dir, name, value.expose())?)
 }
 
 /// Deletes `name` from `scope`. A remembered secret loses its `set` entry before its file.
@@ -139,22 +163,28 @@ pub fn delete(
     name: &str,
     scope: SecretScope,
 ) -> Result<(), SecretError> {
-    let found = match scope {
-        SecretScope::Session => secrets.remove(name)?,
-        SecretScope::Remembered => {
-            let state_dir = secrets.state_dir();
-            let file = GlobalShellEnvFile::load(config)?;
-            let referenced = is_remembered(state_dir, file.set(), name);
-            if referenced {
-                file.apply(ShellEnvEdit::RemoveValue(name.to_owned()))?;
-            }
-            delete_remembered_secret(state_dir, name)? || referenced
-        }
-    };
-    if found {
-        Ok(())
-    } else {
-        Err(SecretError::NotFound(name.to_owned()))
+    match scope {
+        SecretScope::Session if secrets.remove(name)? => Ok(()),
+        SecretScope::Session => Err(SecretError::NotFound(name.to_owned())),
+        SecretScope::Remembered => delete_remembered(secrets.state_dir(), config, name),
+    }
+}
+
+/// Deletes the remembered secret `name` from outside any session: its `set` entry, then its
+/// file.
+pub fn delete_remembered(
+    state_dir: &StateDir,
+    config: &Path,
+    name: &str,
+) -> Result<(), SecretError> {
+    let file = GlobalShellEnvFile::load(config)?;
+    let referenced = is_remembered(state_dir, file.set(), name);
+    if referenced {
+        file.apply(ShellEnvEdit::RemoveValue(name.to_owned()))?;
+    }
+    match delete_remembered_secret(state_dir, name)? || referenced {
+        true => Ok(()),
+        false => Err(SecretError::NotFound(name.to_owned())),
     }
 }
 
@@ -452,6 +482,56 @@ mod tests {
         );
 
         assert!(matches!(replaced, Err(SecretError::NotFound(name)) if name == NAME));
+        assert!(!is_remembered_secret(fixture.state_dir(), NAME));
+    }
+
+    #[test]
+    fn a_secret_saved_outside_any_session_is_remembered_replaced_and_deleted() {
+        let fixture = Fixture::new(None);
+        let state_dir = fixture.state_dir();
+
+        save_remembered(
+            state_dir,
+            &fixture.config,
+            NAME,
+            &SecretValue::new(VALUE.to_owned()),
+            ForeignEntry::Refuse,
+        )
+        .unwrap();
+        assert_eq!(fixture.loaded().as_deref(), Some(VALUE));
+
+        replace_remembered(
+            state_dir,
+            &fixture.config,
+            NAME,
+            &SecretValue::new(REPLACED.to_owned()),
+        )
+        .unwrap();
+        assert_eq!(fixture.loaded().as_deref(), Some(REPLACED));
+
+        delete_remembered(state_dir, &fixture.config, NAME).unwrap();
+        assert_eq!(fixture.set_entry(), None);
+        assert!(!is_remembered_secret(state_dir, NAME));
+        assert!(matches!(
+            delete_remembered(state_dir, &fixture.config, NAME),
+            Err(SecretError::NotFound(name)) if name == NAME
+        ));
+    }
+
+    #[test]
+    fn saving_a_remembered_secret_over_a_foreign_set_entry_is_refused() {
+        let fixture = Fixture::new(Some(FOREIGN));
+
+        let saved = save_remembered(
+            fixture.state_dir(),
+            &fixture.config,
+            NAME,
+            &SecretValue::new(VALUE.to_owned()),
+            ForeignEntry::Refuse,
+        );
+
+        assert!(matches!(saved, Err(SecretError::ForeignEntry(name)) if name == NAME));
+        assert_eq!(fixture.set_entry().as_deref(), Some(FOREIGN));
         assert!(!is_remembered_secret(fixture.state_dir(), NAME));
     }
 }

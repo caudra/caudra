@@ -3,16 +3,17 @@
 
 use std::collections::{BTreeMap, HashSet};
 
+use caudra_agent::env_report::{
+    Forwarding, HostVariable, PassMatches, Unforwardable, forwarding, host_environment,
+    is_forwardable, pass_matches,
+};
 use caudra_agent::secrets::scope::remembered_names;
 use caudra_agent::secrets::{SecretListing, SecretScope, SessionSecrets};
+use caudra_config::EnvSource;
 use caudra_config::interpolation::holds_reference;
 use caudra_config::shell_env::GlobalShellEnvFile;
-use caudra_config::{EnvSource, env_source, shell_visible_environment};
 use caudra_providers::catalog_providers;
-use caudra_terminal_host::PANE_ENVIRONMENT;
-use workcell_tool_contract::shell_env::{
-    BASE_ALLOWLIST, EnvPattern, is_shell_startup_variable, is_valid_variable_name, looks_secret,
-};
+use workcell_tool_contract::shell_env::{EnvPattern, looks_secret};
 
 use crate::components::escape_terminal_controls;
 
@@ -41,11 +42,6 @@ const INVALID_NAME_NOTE: &str = "Not a name a shell variable can have.";
 const HOST_PANE_NOTE: &str =
     "Herdr and Orca pane variables reach every command run in their panes.";
 
-pub(crate) struct HostVariable {
-    pub(crate) value: String,
-    pub(crate) source: EnvSource,
-}
-
 /// The global config as written, every variable this process sees, with the provider
 /// credential names a forward should ask about first, and the session's secrets by name.
 pub(crate) struct LocalEnvironment {
@@ -70,25 +66,7 @@ impl LocalEnvironment {
                     expires_at: None,
                 }),
         );
-        let mut variables: BTreeMap<String, HostVariable> = std::env::vars_os()
-            .filter_map(|(name, value)| {
-                Some((
-                    name.into_string().ok()?,
-                    HostVariable {
-                        value: value.to_string_lossy().into_owned(),
-                        source: EnvSource::ProjectEnvFile,
-                    },
-                ))
-            })
-            .collect();
-        for (name, value) in shell_visible_environment() {
-            let source = match env_source(&name) {
-                EnvSource::GlobalEnvFile => EnvSource::GlobalEnvFile,
-                EnvSource::Process | EnvSource::ProjectEnvFile => EnvSource::Process,
-            };
-            let value = value.to_string_lossy().into_owned();
-            variables.insert(name, HostVariable { value, source });
-        }
+        let variables = host_environment();
         let credentials = catalog_providers()
             .into_iter()
             .flat_map(|provider| provider.env_keys)
@@ -114,11 +92,10 @@ impl LocalEnvironment {
 
     /// Whether `name` would reach a shell command if a pattern matched it.
     pub(super) fn is_forwardable(&self, name: &str) -> bool {
-        !is_shell_startup_variable(name)
-            && self
-                .variables
-                .get(name)
-                .is_some_and(|variable| variable.source != EnvSource::ProjectEnvFile)
+        is_forwardable(
+            name,
+            self.variables.get(name).map(|variable| variable.source),
+        )
     }
 
     /// The first sensitive name `pattern` would forward, the name itself for an exact entry.
@@ -162,49 +139,42 @@ pub(super) fn local_rows(environment: &LocalEnvironment) -> Vec<EnvRow> {
             EnvSource::ProjectEnvFile => PROJECT_ENV_BADGE,
         };
         let row = |section| EnvRow::variable(section, name, &variable.value).badge(badge);
-        let refused = if !is_valid_variable_name(name) {
-            Some((INVALID_STATE, INVALID_NAME_NOTE))
-        } else if variable.source == EnvSource::ProjectEnvFile {
-            Some((PROJECT_STATE, PROJECT_NOTE))
-        } else if is_shell_startup_variable(name) {
-            Some((STARTUP_STATE, STARTUP_NOTE))
-        } else {
-            None
-        };
-        if let Some((state, note)) = refused {
-            withheld.push(row(NOT_FORWARDABLE_SECTION).state(state).note(note).inert());
-            continue;
-        }
-        let fixed = if BASE_ALLOWLIST.contains(&name.as_str()) {
-            Some((BUILT_IN_STATE, BUILT_IN_NOTE))
-        } else if PANE_ENVIRONMENT.contains(&name.as_str()) {
-            Some((HOST_PANE_STATE, HOST_PANE_NOTE))
-        } else {
-            None
-        };
-        if let Some((state, note)) = fixed {
-            forwarded.push(row(FORWARDED_SECTION).state(state).note(note).checked());
-            continue;
-        }
-        let prefix = patterns
-            .iter()
-            .find(|pattern| pattern.exact().is_none() && pattern.matches(name));
-        if let Some(prefix) = prefix {
-            forwarded.push(
+        match forwarding(name, variable.source, &patterns) {
+            Forwarding::Unforwardable(reason) => {
+                let (state, note) = match reason {
+                    Unforwardable::InvalidName => (INVALID_STATE, INVALID_NAME_NOTE),
+                    Unforwardable::ProjectEnvFile => (PROJECT_STATE, PROJECT_NOTE),
+                    Unforwardable::BashStartup => (STARTUP_STATE, STARTUP_NOTE),
+                };
+                withheld.push(row(NOT_FORWARDABLE_SECTION).state(state).note(note).inert());
+            }
+            Forwarding::BuiltIn => forwarded.push(
                 row(FORWARDED_SECTION)
-                    .state(via(prefix))
-                    .note(via_note(prefix))
+                    .state(BUILT_IN_STATE)
+                    .note(BUILT_IN_NOTE)
                     .checked(),
-            );
-        } else if patterns.iter().any(|pattern| pattern.exact() == Some(name)) {
-            forwarded.push(
+            ),
+            Forwarding::HostPane => forwarded.push(
+                row(FORWARDED_SECTION)
+                    .state(HOST_PANE_STATE)
+                    .note(HOST_PANE_NOTE)
+                    .checked(),
+            ),
+            Forwarding::Prefix(prefix) => forwarded.push(
+                row(FORWARDED_SECTION)
+                    .state(via(&prefix))
+                    .note(via_note(&prefix))
+                    .checked(),
+            ),
+            Forwarding::Listed => forwarded.push(
                 row(FORWARDED_SECTION)
                     .state(PASS_STATE)
                     .action(RowAction::Unforward)
                     .checked(),
-            );
-        } else {
-            not_forwarded.push(row(NOT_FORWARDED_SECTION).action(RowAction::Forward));
+            ),
+            Forwarding::NotForwarded => {
+                not_forwarded.push(row(NOT_FORWARDED_SECTION).action(RowAction::Forward));
+            }
         }
     }
     rows.extend(forwarded);
@@ -226,19 +196,11 @@ fn set_row(name: &str, value: &str) -> EnvRow {
 }
 
 fn pattern_row(environment: &LocalEnvironment, raw: &str) -> EnvRow {
-    let state = match EnvPattern::parse(raw) {
-        Ok(EnvPattern::Exact(name)) => match environment.is_forwardable(&name) {
-            true => SET_STATE.to_owned(),
-            false => UNSET_STATE.to_owned(),
-        },
-        Ok(pattern) => names_state(
-            environment
-                .variables
-                .keys()
-                .filter(|name| pattern.matches(name) && environment.is_forwardable(name))
-                .count(),
-        ),
-        Err(_) => INVALID_STATE.to_owned(),
+    let state = match pass_matches(raw, &environment.variables) {
+        PassMatches::Present => SET_STATE.to_owned(),
+        PassMatches::Absent => UNSET_STATE.to_owned(),
+        PassMatches::Names(count) => names_state(count),
+        PassMatches::Invalid => INVALID_STATE.to_owned(),
     };
     EnvRow::entry(PATTERN_SECTION, raw, String::new())
         .badge(CONFIG_BADGE)

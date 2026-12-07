@@ -54,6 +54,7 @@ use caudra_agent::permissions::{
     filesystem_permission_resource, prepared_command_binding, shell_permission_scope,
 };
 use caudra_agent::secrets::redact::Redactor;
+use caudra_agent::shell_environment::local_shell_redactor;
 use caudra_agent::tools::native::browser;
 use caudra_agent::tools::{
     BoxFuture, DEADLINE_EXCEEDED, DescriptionContext, ExecFuture, HeaderFuture, HeaderResult,
@@ -3031,12 +3032,10 @@ fn take_document(output: &mut WebfetchOutput) -> Option<DocumentSource> {
     })
 }
 
-/// Hides the session's secrets, and the remembered ones, in what a local shell prints.
+/// Hides the session's secrets, the remembered ones, and what the hub lends, in what a local
+/// shell prints.
 fn shell_redactor(ctx: &ToolContext) -> Redactor {
-    ctx.secrets
-        .as_ref()
-        .map(|secrets| secrets.redactor(&ctx.config.shell_env))
-        .unwrap_or_default()
+    local_shell_redactor(&ctx.config.shell_env, ctx.secrets.as_ref())
 }
 
 fn shell_result(execution: ShellExecution, redactor: &Redactor) -> ToolExecResult {

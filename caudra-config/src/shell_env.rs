@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::Path;
 
+use caudra_storage::private_file::FileRevision;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use toml_edit::{Array, DocumentMut, InlineTable, Item, Table, TableLike, Value};
@@ -13,6 +14,7 @@ use workcell_tool_contract::shell_env::{
 };
 
 use crate::global_file::{GlobalDocument, GlobalFileError};
+use crate::interpolation::holds_reference;
 use crate::toml_document::set_value;
 use crate::{ConfigError, ConfigField, ConfigValue, shell_visible_environment};
 
@@ -131,27 +133,20 @@ fn check_set_name(name: &str) -> Result<(), ShellEnvError> {
     Ok(())
 }
 
-/// The variables a local shell command receives on top of its allowlist, in the order to apply
-/// them: forwarded host variables, then `set`, so a set value wins.
-pub fn shell_env_overlay(config: &ShellEnvConfig) -> Vec<(String, OsString)> {
-    let mut overlay: Vec<(String, OsString)> = if config.pass.is_empty() {
-        Vec::new()
-    } else {
-        shell_visible_environment()
-            .into_iter()
-            .filter(|(name, _)| {
-                !is_shell_startup_variable(name)
-                    && config.pass.iter().any(|pattern| pattern.matches(name))
-            })
-            .collect()
-    };
-    overlay.extend(
-        config
-            .set
-            .iter()
-            .map(|(name, value)| (name.clone(), OsString::from(value))),
-    );
-    overlay
+/// The host variables `pass` forwards to a local shell command. `set` goes on top of them.
+pub fn forwarded_variables(config: &ShellEnvConfig) -> Vec<(String, OsString)> {
+    if config.pass.is_empty() {
+        return Vec::new();
+    }
+    shell_visible_environment()
+        .into_iter()
+        .filter(|(name, _)| is_forwarded(&config.pass, name))
+        .collect()
+}
+
+/// Whether `patterns` forward the host variable `name`, if Caudra sees one.
+pub fn is_forwarded(patterns: &[EnvPattern], name: &str) -> bool {
+    !is_shell_startup_variable(name) && patterns.iter().any(|pattern| pattern.matches(name))
 }
 
 pub type ShellEnvFileError = GlobalFileError;
@@ -189,6 +184,20 @@ impl GlobalShellEnvFile {
 
     pub fn set(&self) -> &BTreeMap<String, String> {
         &self.set
+    }
+
+    /// What the file held when it was read, which every edit commits against.
+    pub fn revision(&self) -> &FileRevision {
+        &self.file.revision
+    }
+
+    /// The `set` value of `name` when it is written as a literal, never a `{env:…}` or
+    /// `{file:…}` reference, which would name where a secret lives rather than hold it.
+    pub fn literal(&self, name: &str) -> Option<&str> {
+        self.set
+            .get(name)
+            .map(String::as_str)
+            .filter(|value| !holds_reference(value))
     }
 
     /// Commits `edit` only while the file still holds what [`Self::load`] read, and only when
@@ -432,6 +441,27 @@ mod tests {
         assert_eq!(config(&path), ShellEnvConfig::default());
     }
 
+    #[test_case(PROFILE_NAME, Some(PROFILE_VALUE); "literal")]
+    #[test_case(TOKEN_NAME, None; "reference")]
+    #[test_case(DOCKER_HOST, None; "absent")]
+    fn only_a_literal_set_value_is_readable(name: &str, expected: Option<&str>) {
+        let (_dir, path) = written(ORIGINAL);
+        let file = GlobalShellEnvFile::load(&path)
+            .unwrap()
+            .apply(ShellEnvEdit::SetValue {
+                name: PROFILE_NAME.into(),
+                value: PROFILE_VALUE.into(),
+            })
+            .unwrap()
+            .apply(ShellEnvEdit::SetValue {
+                name: TOKEN_NAME.into(),
+                value: TOKEN_REFERENCE.into(),
+            })
+            .unwrap();
+
+        assert_eq!(file.literal(name), expected);
+    }
+
     #[test]
     fn adds_and_removes_pass_and_set_entries() {
         let (_dir, path) = written(ORIGINAL);
@@ -609,7 +639,7 @@ mod tests {
     }
 
     #[test]
-    fn overlay_forwards_matches_then_set_values() {
+    fn forwards_the_names_patterns_match() {
         const PREFIX: &str = "CAUDRA_TEST_OVERLAY_F*";
         const FIRST: &str = "CAUDRA_TEST_OVERLAY_FIRST";
         const EXACT: &str = "CAUDRA_TEST_OVERLAY_EXACT_ONLY";
@@ -619,7 +649,7 @@ mod tests {
             std::env::set_var(EXACT, "exact");
             std::env::remove_var(ABSENT);
         }
-        let overlay = shell_env_overlay(&ShellEnvConfig {
+        let overlay = forwarded_variables(&ShellEnvConfig {
             pass: vec![pattern(PREFIX), pattern(EXACT), pattern(ABSENT)],
             set: BTreeMap::from([(FIRST.into(), "set".into())]),
         });
@@ -628,7 +658,6 @@ mod tests {
             [
                 (EXACT.into(), "exact".into()),
                 (FIRST.into(), "first".into()),
-                (FIRST.into(), "set".into()),
             ]
         );
         unsafe {
@@ -674,7 +703,7 @@ mod tests {
             crate::EnvSource::GlobalEnvFile
         );
 
-        let overlay = shell_env_overlay(&ShellEnvConfig {
+        let overlay = forwarded_variables(&ShellEnvConfig {
             pass: vec![pattern(PREFIX)],
             set: BTreeMap::new(),
         });
