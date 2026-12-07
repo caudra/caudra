@@ -66,6 +66,7 @@ type Table<T> = fn(&Calls) -> &Mutex<HashMap<u64, flume::Sender<T>>>;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SenderNode {
+    #[serde(deserialize_with = "deserialize_canonical::<Node, _>")]
     pub id: String,
     pub label: String,
 }
@@ -1368,8 +1369,8 @@ mod tests {
 
     use super::{
         Calls, CommandAnswer, HUB_LOST, LogChannel, MAIL_VERSION, MAX_MAIL_FRAME, MailCommand,
-        MailError, MailFrame, SettlementOutcome, SettlementToken, TurnSpend, answered, decode,
-        encode, lock, read_frame,
+        MailError, MailFrame, SenderNode, SettlementOutcome, SettlementToken, TurnSpend, answered,
+        decode, encode, lock, read_frame,
     };
     use crate::native::{WirePeerDecision, WirePeerDecisionResult};
     use crate::peers::commission::{
@@ -1703,6 +1704,19 @@ mod tests {
         assert!(
             matches!(decode(conflict.as_bytes()), Ok(MailFrame::Conflict { holder, .. }) if holder == read)
         );
+    }
+
+    /// Mail a node held or the hub queued before the upgrade names its
+    /// sender's machine as mail sent after it does.
+    #[test_case(LEGACY_NODE, NODE; "legacy_id")]
+    #[test_case(NODE, NODE; "node_id")]
+    fn a_stored_sender_names_its_node_by_its_node_id(stored: &str, read: &str) {
+        let sender: SenderNode = serde_json::from_value(serde_json::json!({
+            "id": stored,
+            "label": SENDER_NAME,
+        }))
+        .unwrap();
+        assert_eq!(sender.id, read);
     }
 
     #[test]
