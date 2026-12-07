@@ -1,0 +1,9 @@
+{
+  "tool": "add_note",
+  "input": { "text": "review the plan" },
+  "state": { "notes/2026-01-01": [{ "text": "review the plan", "at": 1767225000000 }] },
+  "expect": {
+    "error": "today already has the note",
+    "state": { "notes/2026-01-01": [{ "text": "review the plan", "at": 1767225000000 }] }
+  }
+}

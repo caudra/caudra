@@ -273,9 +273,9 @@ pub(crate) fn control_error(error: ControlError) -> AcpError {
         | ControlError::QueueEditing { .. }
         | ControlError::QueueRefused(_)
         | ControlError::StaleQueue { .. } => invalid_request(&error.to_string()),
-        ControlError::OutcomeUnknown { .. }
-        | ControlError::Failed(_)
-        | ControlError::Automation(_) => internal(&error),
+        ControlError::OutcomeUnknown { .. } | ControlError::Failed(_) | ControlError::Hook(_) => {
+            internal(&error)
+        }
     }
 }
 

@@ -1,0 +1,118 @@
+import { expect, test } from "bun:test"
+
+import { APPS_PATH } from "@/apps/api"
+import type { CenterTab, OpenOptions } from "@/center/model"
+import { TEST_PAGE } from "@/test/page"
+import { createAppStore, type TokenStorage } from "@/store"
+import { APP_OPEN_QUIET_MS, appOpener } from "@/store/apps"
+
+const APP = "tracker"
+const OTHER_APP = "standup"
+const SESSION = "s-shown"
+const OTHER_SESSION = "s-elsewhere"
+const REVISION = "r1"
+const NEXT_REVISION = "r2"
+
+const storage: TokenStorage = { getItem: () => null, setItem: () => {}, removeItem: () => {} }
+
+function summary(name: string, revision: string) {
+  return { name, description: "", revision, ui: true, tools: [], shadowed: false }
+}
+
+/** A store whose app listings wait until the test answers them, each with `apps`. */
+function store() {
+  const listings: ((apps: ReturnType<typeof summary>[]) => void)[] = []
+  const app = createAppStore({
+    page: TEST_PAGE,
+    fetch: (input) => {
+      if (String(input) !== APPS_PATH) return new Promise(() => undefined)
+      return new Promise((resolve) => listings.push((apps) => resolve(Response.json({ apps }))))
+    },
+    storage,
+    openSocket: () => new Promise(() => undefined),
+    route: { read: () => null, write: () => undefined },
+    schedule: (flush) => queueMicrotask(flush),
+    newPromptId: () => crypto.randomUUID(),
+    setTimeout: () => () => undefined,
+  })
+  return { app, listings }
+}
+
+const settle = () => new Promise((resolve) => setTimeout(resolve, 0))
+
+test("changes heard while the list is unknown list it once, after the listing in flight", async () => {
+  const { app, listings } = store()
+  void app.getState().refreshApps()
+  void app.getState().refreshApps()
+  for (const name of [APP, OTHER_APP]) app.getState().hearAppChange({ app: name, revision: REVISION, state_clock: 0 })
+  await settle()
+  expect(listings).toHaveLength(1)
+  listings[0]!([summary(APP, REVISION)])
+  await settle()
+  expect(listings).toHaveLength(2)
+  listings[1]!([summary(APP, REVISION), summary(OTHER_APP, REVISION)])
+  await settle()
+  expect(listings).toHaveLength(2)
+  expect(app.getState().appsListing).toEqual({ kind: "listed", apps: [summary(APP, REVISION), summary(OTHER_APP, REVISION)] })
+})
+
+test("a removed app leaves the list without listing it again", async () => {
+  const { app, listings } = store()
+  void app.getState().refreshApps()
+  await settle()
+  listings[0]!([summary(APP, REVISION), summary(OTHER_APP, REVISION)])
+  await settle()
+  app.getState().hearAppChange({ app: APP, revision: REVISION, state_clock: 1 })
+  app.getState().hearAppChange({ app: APP, revision: null, state_clock: null })
+  await settle()
+  expect(listings).toHaveLength(1)
+  expect(app.getState().appsListing).toEqual({ kind: "listed", apps: [summary(OTHER_APP, REVISION)] })
+  expect(app.getState().appChanges).toEqual({})
+})
+
+test("a stream's snapshot drops the apps it lacks and lists once when one moved", async () => {
+  const { app, listings } = store()
+  void app.getState().refreshApps()
+  await settle()
+  listings[0]!([summary(APP, REVISION), summary(OTHER_APP, REVISION)])
+  await settle()
+  const moved = { app: APP, revision: NEXT_REVISION, state_clock: 3 }
+  app.getState().hearApps([moved])
+  await settle()
+  expect(app.getState().appsListing).toEqual({ kind: "listed", apps: [summary(APP, REVISION)] })
+  expect(app.getState().appChanges).toEqual({ [APP]: moved })
+  expect(listings).toHaveLength(2)
+})
+
+function opener(activeSessionId: string | null) {
+  const opened: [CenterTab, OpenOptions | undefined][] = []
+  let now = 0
+  const open = appOpener(
+    () => ({ activeSessionId, openCenterTab: (tab, options) => void opened.push([tab, options]) }),
+    () => now
+  )
+  return { open, opened, advance: (ms: number) => void (now += ms) }
+}
+
+test.each([
+  ["the session the page shows brings the app to the front", SESSION, true],
+  ["another session opens it beside the others", OTHER_SESSION, false],
+])("apps.open from %s", (_, session, focus) => {
+  const { open, opened } = opener(SESSION)
+  open(APP, session)
+  expect(opened).toEqual([[{ kind: "app", app: APP }, { focus }]])
+})
+
+test("an app opened just now is not opened again until a while later", () => {
+  const { open, opened, advance } = opener(SESSION)
+  open(APP, SESSION)
+  open(APP, SESSION)
+  open(OTHER_APP, SESSION)
+  advance(APP_OPEN_QUIET_MS)
+  open(APP, SESSION)
+  expect(opened.map(([tab]) => tab)).toEqual([
+    { kind: "app", app: APP },
+    { kind: "app", app: OTHER_APP },
+    { kind: "app", app: APP },
+  ])
+})

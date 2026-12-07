@@ -18,7 +18,7 @@ use tracing::warn;
 
 use crate::agent::{SharedHistory, holds_message};
 use crate::headless::Submitting;
-use crate::session::ClientAutomations;
+use crate::session::ClientHooks;
 use crate::session::control::{
     ClientImplement, ControlError, ControlReply, Controller, ControllerHold, HoldChange,
     PENDING_MESSAGE_ERR, PendingPrompt, QueueAttachments, QueueControl, QueueDraft,
@@ -113,7 +113,7 @@ pub struct SessionQueue {
     automatic_gates: Arc<Mutex<AutomaticGates>>,
     controllers: Arc<Controllers>,
     peer: PeerHold,
-    automations: Option<Arc<ClientAutomations>>,
+    hooks: Option<Arc<ClientHooks>>,
 }
 
 #[derive(Default)]
@@ -245,16 +245,16 @@ impl SessionQueue {
             automatic_gates: Arc::default(),
             controllers: Arc::default(),
             peer: PeerHold::default(),
-            automations: None,
+            hooks: None,
         }
     }
 
-    /// Applies the peer and automation delivery holds of controllers to `peer` and
-    /// `automations`, the session's own.
-    pub fn holding(self, peer: PeerHold, automations: Option<Arc<ClientAutomations>>) -> Self {
+    /// Applies the peer and hook delivery holds of controllers to `peer` and
+    /// `hooks`, the session's own.
+    pub fn holding(self, peer: PeerHold, hooks: Option<Arc<ClientHooks>>) -> Self {
         Self {
             peer,
-            automations,
+            hooks,
             ..self
         }
     }
@@ -504,7 +504,7 @@ impl SessionQueue {
         self.removing.store(false, Ordering::Release);
     }
 
-    /// Holds every run the session would start on its own account (wakes, automation
+    /// Holds every run the session would start on its own account (wakes, hook
     /// deliveries, goal check-ins and kickoffs) while a removal decides whether the session
     /// leaves, until [`Self::end_vacate`]. Answers `reply` whether the session already had a
     /// run current or picked, which came before the hold and still runs. It never waits on the
@@ -796,8 +796,8 @@ impl SessionQueue {
         lock(&self.automatic_gates).ready.remove(&controller);
         lock(&self.controllers.refusals).remove(&controller);
         self.peer.hold(controller, false, false);
-        if let Some(automations) = &self.automations {
-            automations.hold(controller, true);
+        if let Some(hooks) = &self.hooks {
+            hooks.hold(controller, true);
         }
         self.sender.hold_dispatch(controller, false);
         self.decides_implement(controller, false);
@@ -914,9 +914,9 @@ impl SessionQueue {
             ControllerHold::AutomaticRuns { ready, heard } => {
                 self.allow_automatic_runs(controller, ready, heard);
             }
-            ControllerHold::AutomationDelivery(ready) => {
-                if let Some(automations) = &self.automations {
-                    automations.hold(controller, ready);
+            ControllerHold::HookDelivery(ready) => {
+                if let Some(hooks) = &self.hooks {
+                    hooks.hold(controller, ready);
                 }
             }
             ControllerHold::Peer { blocked, paused } => self.peer.hold(controller, blocked, paused),
@@ -1450,7 +1450,7 @@ mod tests {
     enum Kind {
         NextTurn,
         AutomaticRuns,
-        AutomationDelivery,
+        HookDelivery,
         Peer,
         Submissions,
         Dispatch,
@@ -1463,7 +1463,7 @@ mod tests {
                 ready: !held,
                 heard: None,
             },
-            Kind::AutomationDelivery => ControllerHold::AutomationDelivery(!held),
+            Kind::HookDelivery => ControllerHold::HookDelivery(!held),
             Kind::Peer => ControllerHold::Peer {
                 blocked: held,
                 paused: held,
@@ -1476,50 +1476,50 @@ mod tests {
         })
     }
 
-    fn holds(queue: &SessionQueue, automations: &ClientAutomations, kind: Kind) -> bool {
+    fn holds(queue: &SessionQueue, hooks: &ClientHooks, kind: Kind) -> bool {
         match kind {
             Kind::NextTurn => queue.turn_held(),
             Kind::AutomaticRuns => queue.automatic_held(),
-            Kind::AutomationDelivery => !automations.ready(),
+            Kind::HookDelivery => !hooks.ready(),
             Kind::Peer => queue.peer_hold().blocked() && queue.peer_hold().paused(),
             Kind::Submissions => queue.controller_refusal(Submitting::Prompt).is_some(),
             Kind::Dispatch => !queue.sender().dispatch_guard_allows(),
         }
     }
 
-    fn held_queue() -> (SessionQueue, Arc<ClientAutomations>) {
+    fn held_queue() -> (SessionQueue, Arc<ClientHooks>) {
         let (sender, _) = queue();
-        let automations = Arc::new(ClientAutomations::default());
-        automations.set_ready(true);
+        let hooks = Arc::new(ClientHooks::default());
+        hooks.set_ready(true);
         let queue = SessionQueue::new(sender, Arc::default(), Arc::new(|| None))
-            .holding(PeerHold::default(), Some(Arc::clone(&automations)));
-        (queue, automations)
+            .holding(PeerHold::default(), Some(Arc::clone(&hooks)));
+        (queue, hooks)
     }
 
     #[test_case(Kind::NextTurn; "next_turn")]
     #[test_case(Kind::AutomaticRuns; "automatic_runs")]
-    #[test_case(Kind::AutomationDelivery; "automation_delivery")]
+    #[test_case(Kind::HookDelivery; "hook_delivery")]
     #[test_case(Kind::Peer; "peer")]
     #[test_case(Kind::Submissions; "submissions")]
     #[test_case(Kind::Dispatch; "dispatch")]
     fn a_controller_letting_go_lifts_its_own_hold_only(kind: Kind) {
-        let (queue, automations) = held_queue();
+        let (queue, hooks) = held_queue();
         let (leaving, staying) = (ControllerId::generate(), ControllerId::generate());
         for controller in [leaving, staying] {
             queue.change_holds(controller, FIRST_ATTACHMENT, holding(kind, true));
         }
 
         queue.change_holds(leaving, FIRST_ATTACHMENT, HoldChange::Release);
-        let held_by_the_other = holds(&queue, &automations, kind);
+        let held_by_the_other = holds(&queue, &hooks, kind);
         queue.change_holds(staying, FIRST_ATTACHMENT, holding(kind, false));
 
         assert!(held_by_the_other, "{OTHER_RELEASED}");
-        assert!(!holds(&queue, &automations, kind), "{DROPPED_KEPT}");
+        assert!(!holds(&queue, &hooks, kind), "{DROPPED_KEPT}");
     }
 
     #[test]
     fn a_change_from_a_stale_attachment_is_ignored() {
-        let (queue, automations) = held_queue();
+        let (queue, hooks) = held_queue();
         let controller = ControllerId::generate();
         queue.change_holds(controller, LATER_ATTACHMENT, holding(Kind::NextTurn, true));
 
@@ -1527,7 +1527,7 @@ mod tests {
             queue.change_holds(controller, FIRST_ATTACHMENT, HoldChange::Release),
             queue.change_holds(controller, FIRST_ATTACHMENT, holding(Kind::NextTurn, false)),
         ];
-        let held_after_stale = holds(&queue, &automations, Kind::NextTurn);
+        let held_after_stale = holds(&queue, &hooks, Kind::NextTurn);
         queue.change_holds(controller, LATER_ATTACHMENT, HoldChange::Release);
         let after_release =
             queue.change_holds(controller, LATER_ATTACHMENT, holding(Kind::NextTurn, true));
@@ -1535,10 +1535,7 @@ mod tests {
         assert_eq!(stale, [false, false], "{STALE_APPLIED}");
         assert!(held_after_stale, "{STALE_APPLIED}");
         assert!(!after_release, "{STALE_APPLIED}");
-        assert!(
-            !holds(&queue, &automations, Kind::NextTurn),
-            "{STALE_APPLIED}"
-        );
+        assert!(!holds(&queue, &hooks, Kind::NextTurn), "{STALE_APPLIED}");
     }
 
     #[test]

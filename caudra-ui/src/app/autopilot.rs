@@ -5,11 +5,11 @@ use std::mem;
 use std::sync::Arc;
 use std::time::Instant;
 
-use caudra_agent::automation::clock::SystemClock;
 use caudra_agent::autopilot::{
     ActionName, AutopilotDecision, AutopilotHandle, DecisionKind, EngagementSpend,
     running_engagement,
 };
+use caudra_agent::hooks::clock::SystemClock;
 use caudra_agent::notice::SessionNotice;
 use caudra_agent::notice::autopilot::autopilot_notice;
 pub(super) use caudra_agent::notice::autopilot::decision_body;
@@ -543,9 +543,9 @@ impl App {
     }
 
     /// Esc Esc, Ctrl-C while streaming and the question form's Cancel: the
-    /// user stopped the run, so automations hold and autopilot disengages.
+    /// user stopped the run, so hooks hold and autopilot disengages.
     pub(super) fn user_stopped(&mut self, by: AutopilotStopper) {
-        self.pause_automations();
+        self.pause_hooks();
         self.stop_autopilot(by);
     }
 

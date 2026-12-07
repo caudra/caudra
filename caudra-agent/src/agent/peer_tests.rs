@@ -36,8 +36,8 @@ mod peer_tests {
     use crate::code::names::MESSAGING_MODULE;
     use crate::code::output::{CodeCallStatus, CodeOutput};
     use crate::code::runner::{
-        RunFuture, ScriptCall, ScriptOutcome, ScriptOutput, ScriptRun,
-        ScriptRunner, ScriptStatus, install,
+        RunFuture, ScriptCall, ScriptOutcome, ScriptOutput, ScriptRun, ScriptRunner, ScriptStatus,
+        install,
     };
     use crate::peers::RequestIdentity;
     use crate::peers::screening_testing::{FLAGGED, screening, source};
@@ -695,13 +695,13 @@ mod peer_tests {
                         text: shown,
                         peer_event: Some(saved),
                         task_event,
-                        automation_event,
+                        hook_event,
                         autopilot_event,
                         ..
                     } => {
                         assert_eq!(saved, &origin);
                         assert!(task_event.is_none());
-                        assert!(automation_event.is_none());
+                        assert!(hook_event.is_none());
                         assert!(autopilot_event.is_none());
                         assert_eq!(shown, text);
                         Some(index)

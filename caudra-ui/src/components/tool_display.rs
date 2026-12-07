@@ -61,9 +61,9 @@ use caudra_agent::{
     SpanStyle, SubagentActivity, SubagentProgress, TaskCard, ToolInput, ToolOutput,
     format_live_duration, format_settled_duration, mcp_tool_parts, pretty_json,
     tools::{
-        AUTOMATION_TOOL_NAME, CODE_TOOL_NAME, FILE_READ_TOOL_NAME, FILE_WRITE_TOOL_NAME,
-        IMAGE_GENERATE_TOOL_NAME, MEMORY_TOOL_NAME, SHELL_TOOL_NAME, TASK_TOOL_NAME,
-        TOOL_OUTPUT_TOOL_NAME, humanize_duration, timeout_annotation,
+        CODE_TOOL_NAME, FILE_READ_TOOL_NAME, FILE_WRITE_TOOL_NAME, IMAGE_GENERATE_TOOL_NAME,
+        MEMORY_TOOL_NAME, SHELL_TOOL_NAME, TASK_TOOL_NAME, TOOL_OUTPUT_TOOL_NAME,
+        humanize_duration, timeout_annotation,
     },
 };
 use caudra_workcell::{CURRENT_WORKDIR, effective_timeout, requested_workdir};
@@ -380,7 +380,6 @@ const LITERAL_KEYS: &[(&str, &[&str])] = &[
     (MEMORY_TOOL_NAME, &["query", "path"]),
     ("view_image", &["path"]),
     (IMAGE_GENERATE_TOOL_NAME, &["out"]),
-    (AUTOMATION_TOOL_NAME, &["name", "fire_id"]),
     (TASK_CONTROL_TOOL_NAME, &["task_id"]),
 ];
 const SHELL_COMMAND_KEY: &str = "command";
@@ -4540,7 +4539,7 @@ mod tests {
 
     const JOB_ID: &str = "shell-66";
 
-    /// A job or automation call is reached by its `action` the way
+    /// A job or hook call is reached by its `action` the way
     /// a note is by its command, so its header conjugates that verb.
     #[test_case(TASK_CONTROL_TOOL_NAME, "status shell-66", Tense::Present, "checking shell-66" ; "a_job_being_checked")]
     #[test_case(TASK_CONTROL_TOOL_NAME, "status shell-66", Tense::Past, "checked shell-66" ; "a_checked_job")]
@@ -4549,8 +4548,6 @@ mod tests {
     #[test_case(TASK_CONTROL_TOOL_NAME, "cancel t-1", Tense::Past, "cancelled t-1" ; "a_cancelled_job")]
     #[test_case(TASK_CONTROL_TOOL_NAME, "background t-1", Tense::Present, "backgrounding t-1" ; "a_job_being_promoted")]
     #[test_case("mcp_Task_control", "status shell-66", Tense::Past, "checked shell-66" ; "a_qualified_job_check")]
-    #[test_case(AUTOMATION_TOOL_NAME, "history greeter", Tense::Past, "read history greeter" ; "an_automation_history")]
-    #[test_case(AUTOMATION_TOOL_NAME, "validate greeter", Tense::Present, "validating greeter" ; "an_automation_being_validated")]
     #[test_case(TASK_CONTROL_TOOL_NAME, "rewind t-1", Tense::Past, "rewind t-1" ; "an_unknown_action_stays_verbatim")]
     fn a_subcommand_header_conjugates_its_action(
         tool: &str,
@@ -4562,7 +4559,6 @@ mod tests {
     }
 
     #[test_case(TASK_CONTROL_TOOL_NAME, '◷', "Jobs" ; "jobs")]
-    #[test_case(AUTOMATION_TOOL_NAME, '↻', "Automation" ; "automation")]
     fn a_subcommand_tool_has_its_own_title(tool: &str, sigil: char, label: &str) {
         assert_eq!(compact_sigil_label(tool, Tense::Past), (sigil, label));
     }
@@ -8700,7 +8696,6 @@ mod tests {
     #[test_case("skill", SKILL_NAME, serde_json::json!({ "name": SKILL_NAME }), &[(true, SKILL_NAME)] ; "a_skill_marks_its_name")]
     #[test_case(MEMORY_TOOL_NAME, "wrote notes/arch.md", serde_json::json!({ "command": "write", "path": "notes/arch.md" }), &[(false, "wrote "), (true, "notes/arch.md")] ; "a_memory_write_marks_its_note")]
     #[test_case(MEMORY_TOOL_NAME, "searched cache bump", serde_json::json!({ "command": "search", "query": "cache bump" }), &[(false, "searched "), (true, "cache bump")] ; "a_memory_search_marks_its_query")]
-    #[test_case(AUTOMATION_TOOL_NAME, "read history greeter", serde_json::json!({ "action": "history", "name": "greeter" }), &[(false, "read history "), (true, "greeter")] ; "an_automation_marks_its_name")]
     #[test_case(TASK_CONTROL_TOOL_NAME, "checked t-1", serde_json::json!({ "action": "status", "task_id": "t-1" }), &[(false, "checked "), (true, "t-1")] ; "a_task_control_marks_its_task")]
     fn a_header_marks_what_the_call_names(
         tool: &str,

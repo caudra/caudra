@@ -1,4 +1,4 @@
-//! What an automation runtime sees of its session's peer traffic and how it
+//! What a hook runtime sees of its session's peer traffic and how it
 //! acts on it: the messages it observes and may consume, the origin it sends
 //! with, and the outcomes of group work.
 
@@ -7,8 +7,8 @@ use std::ops::Not;
 use std::path::PathBuf;
 use std::str::FromStr;
 
-use caudra_automation::event::{CommissionOutcome, WorkOutcome};
-use caudra_automation::meta::{INVALID_NAME, is_valid_name};
+use caudra_hooks::event::{CommissionOutcome, WorkOutcome};
+use caudra_hooks::meta::{INVALID_NAME, is_valid_name};
 use caudra_providers::PeerAudience;
 use caudra_storage::id::CommissionId;
 use caudra_storage::messages::{PAUSED_BY_USER, WorkItem, WorkState};
@@ -22,28 +22,28 @@ const KEY_SEPARATOR: char = ':';
 const INVALID_KEY: &str =
     "Invalid message key; it joins the sender's route and the message ID with a colon";
 
-/// Who a message goes out as. An automation sends as its session, marked with
+/// Who a message goes out as. A hook sends as its session, marked with
 /// its own name.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SendOrigin {
     Session,
-    Automation(String),
+    Hook(String),
 }
 
 impl SendOrigin {
-    pub(super) fn automation(&self) -> Option<&str> {
+    pub(super) fn hook(&self) -> Option<&str> {
         match self {
             Self::Session => None,
-            Self::Automation(name) => Some(name),
+            Self::Hook(name) => Some(name),
         }
     }
 
     /// The marker check, which runs before any other.
     pub(super) fn check(&self) -> Result<(), SendFailure> {
-        match self.automation() {
+        match self.hook() {
             Some(name) if !is_valid_name(name) => Err(SendFailure::new(
                 SendFailureKind::Invalid,
-                format!("Automation name {name:?} {INVALID_NAME}"),
+                format!("Hook name {name:?} {INVALID_NAME}"),
             )),
             _ => Ok(()),
         }
@@ -110,9 +110,9 @@ pub enum ObservedSender {
     Session {
         handle: String,
     },
-    Automation {
+    Hook {
         handle: String,
-        automation: String,
+        hook: String,
     },
     Script {
         label: String,
@@ -165,9 +165,8 @@ pub struct FinishedCommission {
 /// work. It runs under the session state lock, so it never blocks and never
 /// calls back into the session.
 pub trait MessageObserver: Send + Sync {
-    /// The automation that takes `message` instead of the model. Only a
-    /// message that is not held can be taken.
-    fn observe(&self, message: &ObservedMessage) -> Option<String>;
+    /// Sees `message`, which still reaches the model.
+    fn observe(&self, message: &ObservedMessage);
 }
 
 #[derive(Debug, Error)]

@@ -692,7 +692,7 @@ fn paused_work(rig: &Rig) {
             mode: BUILD_MODE.to_owned(),
             permission: ASK_CEILING.to_owned(),
             external: true,
-            automation: None,
+            hook: None,
             node: None,
             token: None,
             node_label: None,

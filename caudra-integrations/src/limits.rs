@@ -10,10 +10,13 @@ use jiff::fmt::rfc2822;
 use jiff::{SignedDuration, Timestamp};
 
 use crate::IntegrationError;
+use crate::cutoff::{CUT_OFF, Cutoff};
 use crate::transport::Response;
 
 pub const MAX_IN_FLIGHT: usize = 8;
 pub const SLOT_WAIT: Duration = Duration::from_secs(30);
+/// How often a wait for a slot looks whether its cutoff was cut, which wakes no waiter.
+const CUTOFF_POLL: Duration = Duration::from_millis(50);
 /// How long to pause when the service refuses for its rate limit without
 /// saying until when.
 const DEFAULT_PAUSE: SignedDuration = SignedDuration::from_secs(60);
@@ -84,15 +87,21 @@ impl Limits {
         }
     }
 
-    /// Waits up to the slot wait for one of `max_in_flight` slots.
+    /// Waits up to the slot wait for one of `max_in_flight` slots, and no longer than until
+    /// `cutoff` passes.
     pub fn admit(
         &self,
         connection: &str,
         max_in_flight: usize,
+        cutoff: Option<&Cutoff>,
     ) -> Result<Permit<'_>, IntegrationError> {
-        let deadline = Instant::now() + self.slot_wait;
+        let slot_deadline = Instant::now() + self.slot_wait;
+        let deadline = cutoff.map_or(slot_deadline, |cutoff| cutoff.deadline().min(slot_deadline));
         let mut gates = self.gates();
         loop {
+            if cutoff.is_some_and(Cutoff::passed) {
+                return Err(IntegrationError::Unreachable(CUT_OFF.to_owned()));
+            }
             let gate = gates.entry(connection.to_owned()).or_default();
             if let Some(until) = gate.paused_until {
                 if until > Timestamp::now() {
@@ -109,11 +118,20 @@ impl Limits {
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                return Err(IntegrationError::Unreachable(BUSY.to_owned()));
+                let reason = if slot_deadline <= deadline {
+                    BUSY
+                } else {
+                    CUT_OFF
+                };
+                return Err(IntegrationError::Unreachable(reason.to_owned()));
             }
+            let wait = match cutoff {
+                Some(_) => remaining.min(CUTOFF_POLL),
+                None => remaining,
+            };
             gates = self
                 .freed
-                .wait_timeout(gates, remaining)
+                .wait_timeout(gates, wait)
                 .unwrap_or_else(PoisonError::into_inner)
                 .0;
         }
@@ -270,10 +288,10 @@ mod tests {
         };
         assert!(retry_at > Timestamp::now());
         assert_eq!(
-            limits.admit(CONNECTION, MAX_IN_FLIGHT).err(),
+            limits.admit(CONNECTION, MAX_IN_FLIGHT, None).err(),
             Some(IntegrationError::RateLimited { retry_at })
         );
-        assert!(limits.admit(OTHER_CONNECTION, MAX_IN_FLIGHT).is_ok());
+        assert!(limits.admit(OTHER_CONNECTION, MAX_IN_FLIGHT, None).is_ok());
     }
 
     #[test_case(&[(GITLAB_REMAINING, SPARE), (GITLAB_RESET, FAR_RESET)]; "remaining_header")]
@@ -284,7 +302,7 @@ mod tests {
         let answer = response(OK, headers);
 
         assert!(limits.observe(CONNECTION, &answer).is_ok());
-        assert!(limits.admit(CONNECTION, MAX_IN_FLIGHT).is_ok());
+        assert!(limits.admit(CONNECTION, MAX_IN_FLIGHT, None).is_ok());
     }
 
     #[test]
@@ -296,7 +314,7 @@ mod tests {
                 .observe(CONNECTION, &response(FORBIDDEN, &[]))
                 .is_ok()
         );
-        assert!(limits.admit(CONNECTION, MAX_IN_FLIGHT).is_ok());
+        assert!(limits.admit(CONNECTION, MAX_IN_FLIGHT, None).is_ok());
     }
 
     #[test]
@@ -309,7 +327,7 @@ mod tests {
         );
 
         assert!(matches!(refused, Err(IntegrationError::RateLimited { .. })));
-        assert!(limits.admit(CONNECTION, MAX_IN_FLIGHT).is_ok());
+        assert!(limits.admit(CONNECTION, MAX_IN_FLIGHT, None).is_ok());
     }
 
     #[test_case(RATE_LIMIT_REMAINING[0], RATE_LIMIT_RESET[0]; "x_prefixed")]
@@ -320,7 +338,7 @@ mod tests {
 
         assert!(limits.observe(CONNECTION, &spent).is_ok());
         assert!(matches!(
-            limits.admit(CONNECTION, MAX_IN_FLIGHT),
+            limits.admit(CONNECTION, MAX_IN_FLIGHT, None),
             Err(IntegrationError::RateLimited { .. })
         ));
     }
@@ -337,7 +355,7 @@ mod tests {
         );
 
         let Err(IntegrationError::RateLimited { retry_at }) =
-            limits.admit(CONNECTION, MAX_IN_FLIGHT)
+            limits.admit(CONNECTION, MAX_IN_FLIGHT, None)
         else {
             panic!("not paused");
         };
@@ -362,13 +380,29 @@ mod tests {
     #[test]
     fn requests_past_the_cap_are_refused_once_the_wait_is_over() {
         let limits = Limits::new(Duration::ZERO);
-        let held = limits.admit(CONNECTION, ONE_SLOT).unwrap();
+        let held = limits.admit(CONNECTION, ONE_SLOT, None).unwrap();
 
         assert!(matches!(
-            limits.admit(CONNECTION, ONE_SLOT),
+            limits.admit(CONNECTION, ONE_SLOT, None),
             Err(IntegrationError::Unreachable(_))
         ));
         drop(held);
-        assert!(limits.admit(CONNECTION, ONE_SLOT).is_ok());
+        assert!(limits.admit(CONNECTION, ONE_SLOT, None).is_ok());
+    }
+
+    #[test_case(Instant::now(), false; "deadline_passed")]
+    #[test_case(Instant::now() + SLOT_WAIT, true; "cut")]
+    fn a_wait_for_a_slot_ends_once_its_cutoff_passes(deadline: Instant, cut: bool) {
+        let limits = Limits::default();
+        let _held = limits.admit(CONNECTION, ONE_SLOT, None).unwrap();
+        let cutoff = Cutoff::new(deadline);
+        if cut {
+            cutoff.cut();
+        }
+
+        assert_eq!(
+            limits.admit(CONNECTION, ONE_SLOT, Some(&cutoff)).err(),
+            Some(IntegrationError::Unreachable(CUT_OFF.to_owned()))
+        );
     }
 }

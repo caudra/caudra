@@ -15,9 +15,9 @@ mod autopilot_tests {
 
     use super::*;
     use crate::agent::is_run_failure_marker;
-    use crate::automation::clock::{Clock, FakeClock};
     use crate::autopilot::review::STREAK_REASON;
     use crate::autopilot::{ActionName, DecisionKind, MAX_CONTEXT_BYTES, MAX_REVIEW_STREAK};
+    use crate::hooks::clock::{Clock, FakeClock};
     #[cfg(unix)]
     use crate::peers::held_work;
     use crate::permissions::PermissionAnswer;

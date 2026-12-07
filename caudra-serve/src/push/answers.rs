@@ -127,7 +127,12 @@ impl MobileSession {
                 }
                 Some(json!({"finished": finished}))
             }
-            Alert::Plan | Alert::Secret | Alert::Failed | Alert::Review | Alert::Browser => None,
+            Alert::Plan
+            | Alert::Secret
+            | Alert::Failed
+            | Alert::Review
+            | Alert::Browser
+            | Alert::App => None,
         }
     }
 

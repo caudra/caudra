@@ -7,13 +7,13 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use caudra_automation::snapshot::AutomationEvent;
+use caudra_hooks::snapshot::HookEvent;
 use caudra_providers::credentials::{
     CredentialExhaustion, CredentialSwitch, Reroute, RoutedCredential,
 };
 use caudra_providers::images::ImageCost;
 use caudra_providers::{
-    AgentError, AutomationEventOrigin, AutopilotOrigin, Billing, ContentBlock, DocumentSource,
+    AgentError, AutopilotOrigin, Billing, ContentBlock, DocumentSource, HookEventOrigin,
     ImageSource, Message, PEER_SCRIPT_SENDER, PEER_SESSION_SENDER, PeerMessageOrigin, Role,
     StopReason, TaskEventOrigin, TokenScale, TokenUsage, token_label,
 };
@@ -3832,9 +3832,9 @@ pub enum AgentEvent {
     /// A controller changed what every controller of the session shows, sent
     /// under [`HOST_EVENT_RUN_ID`] once the change is applied.
     SessionState(Box<SessionStateChange>),
-    /// What the session's automation runtime fired, or asked its frontends to
+    /// What the session's hook runtime fired, or asked its frontends to
     /// show, sent under [`HOST_EVENT_RUN_ID`] so every subscriber gets it.
-    Automation(Box<AutomationEvent>),
+    Hook(Box<HookEvent>),
     /// The conversation moved to another provider's model, because its own
     /// provider's subscriptions ran low or because it came back. Every later
     /// request of the run goes to `to`.
@@ -3882,8 +3882,8 @@ pub enum AgentEvent {
         task_event: Option<TaskEventOrigin>,
         #[serde(skip_serializing_if = "Option::is_none")]
         peer_event: Option<PeerMessageOrigin>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        automation_event: Option<AutomationEventOrigin>,
+        #[serde(rename = "automation_event", skip_serializing_if = "Option::is_none")]
+        hook_event: Option<HookEventOrigin>,
         #[serde(skip_serializing_if = "Option::is_none")]
         autopilot_event: Option<AutopilotOrigin>,
     },

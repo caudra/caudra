@@ -28,7 +28,7 @@ use crate::session::peer_steward::PeerHold;
 use crate::session::restore_guard::RestoreGuard;
 use crate::session::scheduler::DeliveryReport;
 use crate::session::turn::ModelSlot;
-use crate::session::{ClientAutomations, PlanEntry, SessionResourceSlot};
+use crate::session::{ClientHooks, PlanEntry, SessionResourceSlot};
 use crate::task_guidance::GuidanceEnd;
 use crate::tools::PathLocks;
 use crate::{AgentConfig, GoalHandle, ImageSource, McpHandle, PermissionsConfig, ToolOutputLines};
@@ -126,7 +126,7 @@ pub struct TabRuntime {
     /// Keeps the session's record only while it holds more than a session opening in this mode
     /// does, as a tab keeps it: a new session writes nothing until it has content, and a record
     /// the session wrote is deleted once it holds none while nothing runs or waits, unless its
-    /// permissions were published against the row or its automations asked for it. `None`
+    /// permissions were published against the row or its hooks asked for it. `None`
     /// keeps every record, as headless and ACP sessions do.
     pub drops_empty: Option<StoredMode>,
     /// Where a runtime that writes the tab's record reports what reconciling it at start
@@ -137,9 +137,9 @@ pub struct TabRuntime {
     pub delivery_reports: Broadcast<DeliveryReport>,
     /// Where the session reports the selection it put in force between runs.
     pub adoptions: Broadcast<Adoption>,
-    /// The client that observes what the session's automations see itself, and says when a
+    /// The client that observes what the session's hooks see itself, and says when a
     /// `next` delivery may take a turn.
-    pub client_automations: Option<Arc<ClientAutomations>>,
+    pub client_hooks: Option<Arc<ClientHooks>>,
     /// Why the front end refuses what a person submits now, such as a goal while a choice
     /// waits on a person.
     pub submission_refusal: Option<SubmissionRefusal>,

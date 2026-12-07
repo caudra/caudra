@@ -18,34 +18,34 @@ use caudra_acp::NativeReads;
 #[cfg(unix)]
 use caudra_acp::native::{LinkControllers, NativeLink, OperationIds, attach};
 use caudra_acp::{
-    AcpCredentials, AcpHost, AcpParams, AcpRuntime, AcpRuntimeGuard, Open, SharedMcp,
-    TabAutomations, TabChannel, TabMcp, TabParams,
+    AcpCredentials, AcpHost, AcpParams, AcpRuntime, AcpRuntimeGuard, Open, SharedMcp, TabChannel,
+    TabMcp, TabParams,
 };
 #[cfg(unix)]
 use caudra_acp::{ConnectionPolicy, PolicySource, RemotePolicy};
 use caudra_agent::AgentMode;
 use caudra_agent::agent::aside::{AsideThread, SessionAsides};
 use caudra_agent::agent::task_runner::TaskHostContext;
-use caudra_agent::automation::catalog::Frontend;
 #[cfg(unix)]
 use caudra_agent::autopilot::AutopilotHandle;
 use caudra_agent::background::BackgroundTasks;
 use caudra_agent::context::{ContextStore, RequestPrefix};
 use caudra_agent::headless::{AdoptionPolicy, PickHold, TabRuntime};
+use caudra_agent::hooks::entry::Frontend;
 use caudra_agent::learning::LearnerHandle;
 use caudra_agent::memory::compactor::Ledger;
 use caudra_agent::peers::PeerHost;
 use caudra_agent::permissions::PermissionManager;
 use caudra_agent::prompt::profile::PromptProfileCatalog;
 use caudra_agent::session::control::{
-    AgentCommand, AutomationControl, AutomationFuture, ControlCapabilities, ControlError,
-    ControlReply, RunControl, SessionCommand, SessionControl, SessionController, SessionRequest,
-    TaskControl, TaskFuture, TaskOperation, TaskTarget, UnsupportedControl,
+    AgentCommand, ControlCapabilities, ControlError, ControlReply, HookControl, HookFuture,
+    RunControl, SessionCommand, SessionControl, SessionController, SessionRequest, TaskControl,
+    TaskFuture, TaskOperation, TaskTarget, UnsupportedControl,
 };
 use caudra_agent::session::session_queue::SessionQueue;
 use caudra_agent::session::turn::ModelSlot;
 use caudra_agent::session::{
-    PlanEntry, RunCancels, SessionAutomations, SessionEvents, SessionResourceSlot, SessionRuntimes,
+    PlanEntry, RunCancels, RunningHooks, SessionEvents, SessionResourceSlot, SessionRuntimes,
 };
 use caudra_agent::task_guidance::GuidanceEnd;
 use caudra_agent::tools::{PathLocks, ToolRegistry};
@@ -53,7 +53,7 @@ use caudra_agent::{
     AgentConfig, AgentEvent, AnswerBroker, CancelMap, Envelope, GoalHandle, McpConfigErrors,
     McpHandle, SharedHistory, SubagentHistoryStore,
 };
-use caudra_automation::request::{AutomationRequest, SessionSignal};
+use caudra_hooks::request::{HookRequest, SessionSignal};
 use caudra_providers::provider::Provider;
 use caudra_providers::{CacheKey, Model, ThinkingConfig, Timeouts};
 use caudra_storage::StateDir;
@@ -526,8 +526,8 @@ fn hosted(tab: TabParams) -> (TabParams, TabParams) {
         host_lua,
         mcp,
         change_stores,
-        automations,
-        automation_launch,
+        hooks,
+        hook_frontend,
         autopilot,
         peer_host,
         resolver,
@@ -549,7 +549,7 @@ fn hosted(tab: TabParams) -> (TabParams, TabParams) {
         delivery_reports: Default::default(),
         adoptions: Default::default(),
         person_prompts: Default::default(),
-        client_automations: None,
+        client_hooks: None,
         submission_refusal: None,
         controller: None,
         peer_hold: None,
@@ -567,8 +567,8 @@ fn hosted(tab: TabParams) -> (TabParams, TabParams) {
             host_lua,
             mcp,
             change_stores,
-            automations,
-            automation_launch,
+            hooks,
+            hook_frontend,
             autopilot,
             peer_host,
             resolver,
@@ -703,7 +703,6 @@ pub(crate) struct Tab {
     pub(crate) prompt_profiles: Arc<PromptProfileCatalog>,
     pub(crate) registry: Arc<ToolRegistry>,
     pub(crate) without_background: bool,
-    pub(crate) automations: TabAutomations,
     /// The hold a test arms to act between the tab's session picking its next run and arming it.
     pub(crate) pick_hold: Option<Arc<PickHold>>,
     /// What the tab's sessions stop their runtime through, none unless a test says so.
@@ -785,13 +784,11 @@ pub(crate) fn runtime_tasks(handles: &AgentHandles) -> Option<BackgroundTasks> {
     })
 }
 
-/// The automations whoever runs the session `handles` reads runs.
-pub(crate) fn runtime_automations(handles: &AgentHandles) -> Option<Arc<SessionAutomations>> {
-    handles.automations().or_else(|| {
-        HostedReads::of(handles.session_id())?
-            .runtimes
-            .automations()
-    })
+/// The hooks whoever runs the session `handles` reads runs.
+pub(crate) fn runtime_hooks(handles: &AgentHandles) -> Option<Arc<RunningHooks>> {
+    handles
+        .hooks()
+        .or_else(|| HostedReads::of(handles.session_id())?.runtimes.hooks())
 }
 
 /// The goal whoever runs the session `handles` reads pursues.
@@ -901,11 +898,6 @@ impl Tab {
             prompt_profiles: Arc::default(),
             registry: Arc::clone(ToolRegistry::global_arc()),
             without_background: true,
-            automations: TabAutomations {
-                frontend: Frontend::Tui,
-                armings: Vec::new(),
-                user_config_dir: None,
-            },
             pick_hold: None,
             stop_guards: None,
             loop_asks: LoopAsks::unheard(),
@@ -989,7 +981,7 @@ impl Tab {
                 opened: shared(self.servers.clone()),
                 start: Arc::new(|_| Box::pin(async { shared(None) })),
             }),
-            automation_launch: self.automations.clone(),
+            hook_frontend: Some(Frontend::Tui),
             resolver: Some(Arc::new(move |_| {
                 Ok(AcpRuntime {
                     config: config.clone(),
@@ -1134,13 +1126,13 @@ impl TaskControl for AsideControl {
     }
 }
 
-impl AutomationControl for AsideControl {
-    fn automation_control(&self, request: AutomationRequest) -> AutomationFuture {
-        self.rest.automation_control(request)
+impl HookControl for AsideControl {
+    fn hook_control(&self, request: HookRequest) -> HookFuture {
+        self.rest.hook_control(request)
     }
 
-    fn automation_signal(&self, signal: SessionSignal) {
-        self.rest.automation_signal(signal);
+    fn hook_signal(&self, signal: SessionSignal) {
+        self.rest.hook_signal(signal);
     }
 }
 

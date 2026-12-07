@@ -1,0 +1,12 @@
+{
+  "trigger": "reproduce",
+  "state": {
+    "config": { "channel": "C0123456789", "triage_user": "U0123456789", "cwd": "/path/to/repository", "config_path": ".caudra/benny/configuration.yaml", "lookback_hours": 24, "since": 1767000000 },
+    "slack/retry_at": 1767225630000
+  },
+  "expect": {
+    "result": "waiting for Slack's rate limit until 2026-01-01T00:00:30.000Z",
+    "effects": [],
+    "state": { "slack/retry_at": 1767225630000 }
+  }
+}

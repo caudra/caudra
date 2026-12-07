@@ -137,7 +137,7 @@ pub(super) struct Look<'a> {
     pub(super) width: usize,
 }
 
-/// `▸ 368+8  ████ ● automation-catalog: discovery order…`, cut to the width.
+/// `▸ 368+8  ████ ● hook-catalog: discovery order…`, cut to the width.
 pub(super) fn row_line(
     row: &Row,
     look: &Look<'_>,

@@ -60,8 +60,6 @@ use super::todo_nudge::{self, Gates};
 use super::tool_dispatch::{self, RecentCalls, ResponseObservations};
 use super::work_nudge;
 use crate::agent::change_recording::ChangeRecorder;
-use crate::automation::handle::AutomationHandle;
-use crate::automation::outbox::claim_message;
 use crate::autopilot::review::{self, Stall, TurnEnd, Verdict};
 use crate::autopilot::{self, AutopilotHandle, AutopilotSnapshot, ChatSession, DelegateAction};
 use crate::background::{BackgroundTasks, JobScope, JobView, SessionWork};
@@ -82,6 +80,8 @@ use crate::decisions::{
     memory_nudge as memory_nudge_decision, push_fitting, question_tool_nudge, redact_decision_text,
     redacted_excerpt, todo_nudge as todo_nudge_decision,
 };
+use crate::hooks::handle::HookHandle;
+use crate::hooks::outbox::claim_message;
 use crate::mcp::McpSession;
 use crate::memory::global::GlobalStore;
 use crate::memory::relevance::{Judge, Recall, RecallFocus, RecallQuery, Recalled};
@@ -90,7 +90,7 @@ use crate::memory::store::{MemoryStore, now_ms};
 use crate::nudge::Nudge;
 use crate::peers::{PeerClaim, PeerSession};
 use crate::permissions::PermissionManager;
-use crate::prompt::AUTOMATIONS_MARKER;
+use crate::prompt::HOOKS_MARKER;
 use crate::restart::is_resume_nudge;
 use crate::secrets::SessionSecrets;
 use crate::session::persist::turn_usage;
@@ -114,10 +114,10 @@ use crate::{
     CommitRef, DoneReason, EventSender, ExtractedCommand, InterruptSource, Mention,
     QueueConsumedItem, SessionMailbox, SubagentHistoryStore, TurnCompleteEvent,
 };
-use caudra_automation::request::AutomationError;
 use caudra_config::decisions::{DecisionThresholds, FeatureMode};
 use caudra_config::{Feature, ModelPolicy, ProfileToolPolicy, ToolOutputLines};
 use caudra_decision::{Answer, ChoiceAnswer, Question, QuestionSet, QuestionType};
+use caudra_hooks::request::HookError;
 use caudra_storage::autopilot::AutopilotEnd;
 use caudra_storage::background::JobOwner;
 use caudra_storage::cache_warming::Boundary;
@@ -741,8 +741,8 @@ pub struct Agent<'h> {
     peers: Option<PeerSession>,
     close_peers_on_done: bool,
     checkpoint_peer_delivery: bool,
-    /// The session's automation runtime, held by its main run only.
-    automation: Option<AutomationHandle>,
+    /// The session's hook runtime, held by its main run only.
+    hook: Option<HookHandle>,
     context_publisher: Option<ContextPublisher>,
     timeouts: caudra_providers::Timeouts,
     file_tracker: Arc<FileReadTracker>,
@@ -832,7 +832,7 @@ impl<'h> Agent<'h> {
                 .tool_filter
                 .excluding(crate::tools::native::peers::TOOL_NAMES);
         }
-        let automation = main_run_automation(&params);
+        let hook = main_run_hook(&params);
         let jobs = params.job_scope();
         let shared_route = Arc::ptr_eq(&params.provider, &params.chat_provider)
             && params.model.provider == params.chat_model.provider
@@ -919,7 +919,7 @@ impl<'h> Agent<'h> {
             peers,
             close_peers_on_done: false,
             checkpoint_peer_delivery: false,
-            automation,
+            hook,
             context_publisher: params.context_publisher,
             file_tracker: params.file_tracker,
             path_locks: params.path_locks,
@@ -1261,8 +1261,8 @@ impl<'h> Agent<'h> {
                 .any(|message| message.first_text_content().is_some_and(is_resume_nudge));
             self.prepare_resume(prompted, reminded);
         }
-        if let Some(automation) = &self.automation {
-            automation.booted().await;
+        if let Some(hook) = &self.hook {
+            hook.booted().await;
         }
         self.rollback_len = self.history.len();
         let message = self.push_user_inputs(inputs, queued).await;
@@ -1399,7 +1399,7 @@ impl<'h> Agent<'h> {
                         message_id: history.message_ids().next_back(),
                         task_event: None,
                         peer_event: None,
-                        automation_event: None,
+                        hook_event: None,
                         autopilot_event: None,
                     });
                 }
@@ -1434,7 +1434,7 @@ impl<'h> Agent<'h> {
                         message_id: self.history.message_ids().next_back(),
                         task_event: None,
                         peer_event: None,
-                        automation_event: None,
+                        hook_event: None,
                         autopilot_event: None,
                     });
                 }
@@ -1867,11 +1867,11 @@ impl<'h> Agent<'h> {
         }
     }
 
-    /// Hands the automation outbox's `guide` items, in queue order, to a request that happens
+    /// Hands the hook outbox's `guide` items, in queue order, to a request that happens
     /// anyway. The end of a turn never claims them, so guidance never extends a run; what is
     /// left starts the next one.
-    async fn inject_automation_guidance(&mut self) {
-        let Some(automation) = &self.automation else {
+    async fn inject_hook_guidance(&mut self) {
+        let Some(hook) = &self.hook else {
             return;
         };
         if self.deliveries_held() {
@@ -1879,26 +1879,26 @@ impl<'h> Agent<'h> {
         }
         let mut claimed = false;
         loop {
-            match automation.claim_guidance().await {
+            match hook.claim_guidance().await {
                 Ok(Some(claim)) => {
                     push_injected(self.history, &self.event_tx, claim_message(&claim));
                     claimed = true;
                 }
                 Ok(None) => break,
-                Err(AutomationError::Unavailable) => {
+                Err(HookError::Unavailable) => {
                     debug!(
-                        session = %automation.session_id(),
+                        session = %hook.session_id(),
                         turn = self.turn_id,
-                        "automation runtime stopped before its guidance claim"
+                        "hook runtime stopped before its guidance claim"
                     );
                     break;
                 }
                 Err(error) => {
                     warn!(
-                        session = %automation.session_id(),
+                        session = %hook.session_id(),
                         turn = self.turn_id,
                         %error,
-                        "automation guidance not claimed"
+                        "hook guidance not claimed"
                     );
                     break;
                 }
@@ -2027,7 +2027,7 @@ impl<'h> Agent<'h> {
             if !initial || !peer_wake {
                 self.inject_peer_messages();
             }
-            self.inject_automation_guidance().await;
+            self.inject_hook_guidance().await;
             if initial {
                 self.inject_advisory();
                 initial = false;
@@ -2364,14 +2364,14 @@ impl<'h> Agent<'h> {
     }
 
     /// Takes in what arrived while a handoff step decided to reopen the turn:
-    /// automation guidance, a queued command, background arrivals and peer
+    /// hook guidance, a queued command, background arrivals and peer
     /// messages. `Some` when one of them settles the turn instead, ending it
     /// for a terminal report or pending input and continuing it for anything
     /// taken in. `None` when nothing arrived and the step may reopen the turn
     /// itself.
     async fn take_arrivals(&mut self) -> Result<Option<TurnOutcome>, AgentError> {
         let head = self.history.item_head();
-        self.inject_automation_guidance().await;
+        self.inject_hook_guidance().await;
         let queued = self.handle_queued_command().await?;
         if self.cancel.is_cancelled() {
             return Err(AgentError::Cancelled);
@@ -2872,7 +2872,7 @@ impl<'h> Agent<'h> {
             BackgroundReminderContext {
                 background: self.background.as_ref().filter(|_| main_session),
                 jobs: self.jobs.as_ref(),
-                automation: self.automation.as_ref().filter(|_| main_session),
+                hook: self.hook.as_ref().filter(|_| main_session),
             }
             .refresh(
                 self.history,
@@ -2884,7 +2884,7 @@ impl<'h> Agent<'h> {
                 message.standing_reminder == Some(StandingReminderKind::BackgroundWork)
                     || message
                         .user_text()
-                        .is_some_and(|text| text.contains(AUTOMATIONS_MARKER))
+                        .is_some_and(|text| text.contains(HOOKS_MARKER))
             }) && self.preflight_context().await?
         } else {
             false
@@ -5336,7 +5336,7 @@ impl<'h> Agent<'h> {
             BackgroundReminderContext {
                 background: self.background.as_ref().filter(|_| main_session),
                 jobs: self.jobs.as_ref(),
-                automation: self.automation.as_ref().filter(|_| main_session),
+                hook: self.hook.as_ref().filter(|_| main_session),
             },
         )?;
         self.measured = None;
@@ -6285,16 +6285,16 @@ impl AnnouncedMode {
     }
 }
 
-/// The session's automation runtime, for its main run alone: a subagent or a task never takes
-/// an automation's deliveries.
-fn main_run_automation(params: &AgentParams) -> Option<AutomationHandle> {
-    if !params.config.features.enabled(Feature::Automations)
+/// The session's hook runtime, for its main run alone: a subagent or a task never takes
+/// a hook's deliveries.
+fn main_run_hook(params: &AgentParams) -> Option<HookHandle> {
+    if !params.config.features.enabled(Feature::Hooks)
         || params.audience != ToolAudience::MAIN
         || params.root_tool_use_id.is_some()
     {
         return None;
     }
-    AutomationHandle::lookup(params.session_id.as_ref()?.id())
+    HookHandle::lookup(params.session_id.as_ref()?.id())
 }
 
 /// Every harness-authored user message goes through here, so the transcript
@@ -6328,7 +6328,7 @@ pub(super) fn push_injected(history: &mut History, event_tx: &EventSender, messa
             message_id: Some(group_id),
             task_event: message.task_event.clone(),
             peer_event: message.peer_event.clone(),
-            automation_event: message.automation_event.clone(),
+            hook_event: message.hook_event.clone(),
             autopilot_event: message.autopilot_event.clone(),
         });
     }
@@ -6344,7 +6344,7 @@ pub fn last_announced<'a>(history: &'a [Message], markers: &[&str]) -> Option<&'
             message.is_observation()
                 && message.task_event.is_none()
                 && message.peer_event.is_none()
-                && message.automation_event.is_none()
+                && message.hook_event.is_none()
                 && message.autopilot_event.is_none()
                 && message.standing_reminder.is_none()
         })
@@ -6619,7 +6619,7 @@ fn add_opaque_blob_tokens(total: &mut u32, blob: &str) {
 #[cfg(test)]
 mod tests {
     use caudra_config::decisions::{DecisionEndpoint, DecisionProtocol};
-    include!("automation_tests.rs");
+    include!("hook_tests.rs");
     include!("autopilot_tests.rs");
     include!("owned_jobs_tests.rs");
     include!("peer_tests.rs");
@@ -6647,7 +6647,7 @@ mod tests {
     };
     use caudra_providers::provider::{BoxFuture, Provider};
     use caudra_providers::{
-        AutomationEventOrigin, AutopilotMessageKind, AutopilotOrigin, ContentBlock, ImageMediaType,
+        AutopilotMessageKind, AutopilotOrigin, ContentBlock, HookEventOrigin, ImageMediaType,
         ImageSource, InvalidToolInput, Message, Model, ModelInfo, ProviderEvent, RequestOptions,
         Role, StandingReminderKind, SteeringKind, StopReason, StreamResponse, TaskEventOrigin,
         TokenUsage, invalid_tool_input, project_messages,
@@ -6768,10 +6768,10 @@ mod tests {
     /// The argument a partial stream's call names its request by.
     const ATTEMPT_KEY: &str = "attempt";
     const TASK_EVENT_KEY: &str = "task_event";
-    const AUTOMATION_EVENT_KEY: &str = "automation_event";
-    const AUTOMATION: &str = "nightly-review";
-    const AUTOMATION_FIRE_ID: &str = "opaque-firing";
-    const AUTOMATION_SEQ: u32 = 1;
+    const HOOK_EVENT_KEY: &str = "automation_event";
+    const HOOK: &str = "nightly-review";
+    const HOOK_FIRE_ID: &str = "opaque-firing";
+    const HOOK_SEQ: u32 = 1;
     const AUTOPILOT_SEQ: u32 = 1;
     const RECALL_REQUEST: &str = "Sign the release tags before publishing";
     const RECALL_NOTE: &str = "release.md";
@@ -8108,7 +8108,7 @@ mod tests {
     #[test_case("list the files in the repo", Err(Skip::Unmatched); "ordinary_list")]
     #[test_case("why does the build fail", Err(Skip::Unmatched); "ordinary_build")]
     #[test_case("show the open tickets", Ok("board"); "plural_cue")]
-    #[test_case("which automations are armed", Ok("automation"); "plural_namespace")]
+    #[test_case("which hooks are armed", Ok("hooks"); "plural_namespace")]
     #[test_case("list my commissions", Ok("messaging"); "plural_member_word")]
     #[test_case("search old conversations", Ok("history"); "plural_of_a_singular_cue")]
     #[test_case("map our dependencies in a knowledge graph", Ok("graph"); "graph_cue")]
@@ -11703,17 +11703,17 @@ mod tests {
         });
     }
 
-    fn automation_origin() -> AutomationEventOrigin {
-        AutomationEventOrigin {
-            automation: AUTOMATION.into(),
-            fire_id: AUTOMATION_FIRE_ID.into(),
-            seq: AUTOMATION_SEQ,
+    fn hook_origin() -> HookEventOrigin {
+        HookEventOrigin {
+            hook: HOOK.into(),
+            fire_id: HOOK_FIRE_ID.into(),
+            seq: HOOK_SEQ,
         }
     }
 
     #[test_case(None; "task_like_text_has_no_origin")]
     #[test_case(Some(TASK_EVENT_KEY); "typed_task_origin_is_preserved")]
-    #[test_case(Some(AUTOMATION_EVENT_KEY); "typed_automation_origin_is_preserved")]
+    #[test_case(Some(HOOK_EVENT_KEY); "typed_hook_origin_is_preserved")]
     fn injected_preamble_origin_is_copied_from_message(attributed: Option<&str>) {
         const TASK: &str = "friendly-task-name";
         const INVOCATION: &str = "opaque-invocation";
@@ -11726,9 +11726,8 @@ mod tests {
                 invocation_id: INVOCATION.into(),
                 event_id: EVENT.into(),
             });
-            message.automation_event =
-                (attributed == Some(AUTOMATION_EVENT_KEY)).then(automation_origin);
-            let expected = (message.task_event.clone(), message.automation_event.clone());
+            message.hook_event = (attributed == Some(HOOK_EVENT_KEY)).then(hook_origin);
+            let expected = (message.task_event.clone(), message.hook_event.clone());
             let original = serde_json::to_value(&message).unwrap();
             let mut history = History::new(Vec::new());
             let (mut agent, event_rx) = make_agent(
@@ -11751,15 +11750,15 @@ mod tests {
             let AgentEvent::Injected {
                 text,
                 task_event,
-                automation_event,
+                hook_event,
                 ..
             } = event
             else {
                 unreachable!()
             };
             assert_eq!(text, TEXT);
-            assert_eq!((task_event, automation_event), expected);
-            for key in [TASK_EVENT_KEY, AUTOMATION_EVENT_KEY] {
+            assert_eq!((task_event, hook_event), expected);
+            for key in [TASK_EVENT_KEY, HOOK_EVENT_KEY] {
                 assert_eq!(wire.get(key).is_some(), attributed == Some(key));
             }
             assert_eq!(
@@ -12118,13 +12117,13 @@ mod tests {
                     event_id: "event".into(),
                 },
             ),
-            Message::automation_observation(
+            Message::hook_observation(
                 format!(
                     "{}\n{}",
                     crate::prompt::BUILD_MODE_MARKER,
                     crate::prompt::ENVIRONMENT_MARKER
                 ),
-                automation_origin(),
+                hook_origin(),
             ),
         ];
         assert!(matches!(last_announced_mode(&history), AnnouncedMode::Plan));

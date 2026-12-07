@@ -1,0 +1,26 @@
+{
+  "tool": "nudge",
+  "input": { "key": "PROJ-7", "text": "Any update on this?" },
+  "connections": [
+    {
+      "role": "tracker",
+      "request": { "issue": "PROJ-7" },
+      "response": {
+        "json": { "key": "PROJ-7", "title": "Write docs", "url": "https://acme.atlassian.net/browse/PROJ-7", "state": "To Do", "done": false, "kind": "Task", "assignee": null, "updated_at": "2025-12-01T10:00:00Z", "labels": [], "body": "", "reporter": null, "created_at": "2025-11-20T10:00:00Z", "comments_list": [] }
+      }
+    },
+    {
+      "role": "tracker",
+      "request": { "method": "POST", "path": "issue/PROJ-7/comment" },
+      "response": { "status": 201, "json": { "id": "10001" } }
+    }
+  ],
+  "expect": {
+    "result": { "comment": "10001" },
+    "effects": [
+      { "kind": "connection", "role": "tracker", "connection": "tracker", "method": "GET", "operation": "issue" },
+      { "kind": "connection", "role": "tracker", "connection": "tracker", "method": "POST", "path": "issue/PROJ-7/comment", "status": 201 }
+    ],
+    "state": { "nudged/PROJ-7": 1767225600000 }
+  }
+}

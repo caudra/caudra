@@ -209,8 +209,8 @@ use caudra_storage::prompt_stash::{PromptStash, StashEntry};
 
 use caudra_storage::sessions::{
     PermissionMode, SESSIONS_DB_FILE, SessionActivity, SessionArrangement, SessionDatabase,
-    SessionLocation, SessionMeta, StoredActiveGoal, StoredAutomationControls, StoredGoalVerdict,
-    StoredGoalWait, StoredImage, StoredInboundPolicy, StoredMode, StoredPasteRange,
+    SessionLocation, SessionMeta, StoredActiveGoal, StoredGoalVerdict, StoredGoalWait,
+    StoredHookControls, StoredImage, StoredInboundPolicy, StoredMode, StoredPasteRange,
     StoredPeerControls, StoredPromptAdmission, StoredQueuedDraft, StoredQueuedPrompt,
     StoredSubagent, StoredSubagentOutcome, StoredTokenUsage, UnrecordedCall,
 };
@@ -262,8 +262,6 @@ use tempfile::{Builder, TempDir};
 use unicode_width::UnicodeWidthStr;
 
 mod asides;
-/// The session's side of its automation runtime, against a real runtime of the session.
-pub(crate) mod automation_runtime;
 /// The App's side of autopilot.
 mod autopilot;
 mod background_runtime;
@@ -274,6 +272,8 @@ mod deferred_questions;
 mod engine_decisions;
 mod general;
 mod goal_log;
+/// The session's side of its hook runtime, against a real runtime of the session.
+pub(crate) mod hook_runtime;
 mod logs_text_selection;
 mod modals;
 mod modes;
@@ -282,9 +282,9 @@ mod permissions;
 mod question_forms;
 mod queueing;
 #[cfg(unix)]
-mod remote_automations;
-#[cfg(unix)]
 mod remote_guidance;
+#[cfg(unix)]
+mod remote_hooks;
 #[cfg(unix)]
 mod remote_queue;
 #[cfg(unix)]
@@ -677,7 +677,7 @@ pub(crate) fn queued_run(run_id: u64) -> InteractiveRun {
         started_by: Some(StartedBy::User),
         closes_interruption: false,
         task_event_ids: Vec::new(),
-        automation_events: Vec::new(),
+        hook_events: Vec::new(),
         mode: AgentMode::Build,
     }
 }
@@ -3276,7 +3276,7 @@ const SOFT_DELAY_HELD: Duration = Duration::from_secs(3600);
 
 const TYPED_DRAFT: &str = "hi";
 
-const NOTICE_AUTOMATION: &str = "watchdog";
+const NOTICE_HOOK: &str = "watchdog";
 
 fn tool_use_msg(id: &str) -> Message {
     Message {

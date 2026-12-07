@@ -10,8 +10,8 @@ use caudra_storage::StateDir;
 use caudra_storage::id::SessionId;
 use caudra_storage::media::MediaHash;
 
-use crate::automation::frontend::run_end;
 use crate::code::output::CodeCall;
+use crate::hooks::frontend::run_end;
 use crate::session::shown_media::ShownMedia;
 use crate::tools::native::batch::child_parent;
 use crate::types::{AgentEvent, Envelope};

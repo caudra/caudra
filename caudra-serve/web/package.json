@@ -6,7 +6,7 @@
   "scripts": {
     "dev": "vite",
     "build": "vite build && bun scripts/check-bundle.ts",
-    "typecheck": "tsc --noEmit && bun scripts/check-core.ts",
+    "typecheck": "tsc --noEmit && tsc --noEmit -p tsconfig.app-ui.json && bun scripts/check-core.ts",
     "test": "bun scripts/test-web.ts"
   },
   "dependencies": {

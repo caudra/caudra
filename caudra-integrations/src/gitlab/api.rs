@@ -11,6 +11,7 @@ use super::wire::{GraphQlReply, User};
 use super::{OAUTH_FIELD, TOKEN_FIELD};
 use crate::IntegrationError;
 use crate::connection::{Connection, Secret};
+use crate::integration::ApiAccess;
 use crate::media::MediaCredential;
 use crate::transport::{AUTHORIZATION_HEADER, ApiBase, Method, Request, Response};
 
@@ -80,6 +81,16 @@ impl<'a> Api<'a> {
             credential,
             credential_header,
         })
+    }
+
+    pub(super) fn access(self) -> ApiAccess {
+        ApiAccess {
+            root: self.rest,
+            accept: JSON_ACCEPT,
+            headers: &[],
+            credential_header: self.credential_header,
+            credential: self.credential,
+        }
     }
 
     pub(super) fn connection(&self) -> &Connection {

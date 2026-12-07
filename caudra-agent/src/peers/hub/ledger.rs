@@ -1000,7 +1000,7 @@ impl<S: MailStore> RouterState<S> {
     ) -> Result<KeyedRequest, (&'static str, &'static str)> {
         let sender = self.identify(endpoint, delivery)?;
         let principal = self
-            .key_principal(endpoint, &sender, delivery.sender.automation.as_deref())
+            .key_principal(endpoint, &sender, delivery.sender.hook.as_deref())
             .map_err(|error| {
                 tracing::warn!(%error, "retry key owner not read");
                 (STATUS_UNAVAILABLE, HUB_STORE)

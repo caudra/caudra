@@ -7,16 +7,16 @@ use std::path::Path;
 use std::sync::Arc;
 
 use caudra_agent::CancelToken;
-use caudra_agent::automation::clock::{Clock, SystemClock};
 use caudra_agent::code::resume::{self, CodeResume};
+use caudra_agent::hooks::clock::{Clock, SystemClock};
 use caudra_agent::native::TakenReopened;
 use caudra_agent::restart::{
     DanglingCall, InterruptedJob, Interruption, MainState, Reopened, ReopenedView,
     RestoredInterruption, RestoredWork, ResumeOffer, Resumer,
 };
 use caudra_agent::session::control::SessionRequest;
-use caudra_automation::event::StartedBy;
 use caudra_config::ResumeInterrupted;
+use caudra_hooks::event::StartedBy;
 use caudra_providers::{Message, RequestOptions};
 use caudra_storage::now_epoch;
 use caudra_storage::sessions::{StoredOpenRun, StoredSubagent, StoredSubagentOutcome};

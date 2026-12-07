@@ -58,6 +58,8 @@ pub(crate) use database::{
     compress_payload, decompress_payload, deserialize_json, from_i64, from_i64_usize, id_from_row,
     merge_tool_bucket, payload_decoder, to_i64,
 };
+#[cfg(test)]
+pub(crate) use database::{APPS_DOWNGRADE, USAGE_PLACE_DOWNGRADE, WORKFLOWS_DOWNGRADE};
 pub use database::{
     CheckpointResult, CheckpointStall, HistoryReadLimits, HistoryReadReport, HistoryRecord,
     HistorySessionReadReport, LedgerEntry, MAX_TITLE_BYTES, RuntimeDatabase, RuntimeRetry,
@@ -68,8 +70,6 @@ pub use database::{
     eager_load_limit, persistent_session_titles, set_eager_load_limit, take_checkpoint_stall,
     take_sync_time,
 };
-#[cfg(test)]
-pub(crate) use database::{USAGE_PLACE_DOWNGRADE, WORKFLOWS_DOWNGRADE};
 #[cfg(debug_assertions)]
 pub use lease::hold_lease_catalog;
 pub use lease::{
@@ -478,21 +478,16 @@ pub struct StoredPeerControls {
     pub groups: Vec<String>,
 }
 
-/// Who set a session's automation pause latch.
+/// Who set a session's hook pause latch.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum StoredPauseSource {
     /// Esc Esc, Ctrl-C while streaming, or the question form's Cancel.
     User,
     Sdk,
-    /// `pause_automations()` in a firing of `automation`.
-    Script {
-        automation: String,
-    },
-    Inspector,
 }
 
-/// Holds every automation of the session until human input clears it.
+/// Holds every hook of the session until human input clears it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoredPauseLatch {
     pub reason: String,
@@ -501,19 +496,22 @@ pub struct StoredPauseLatch {
     pub at: i64,
 }
 
-/// When each automation-started turn of the rolling hour started, ascending unix milliseconds.
+/// When each hook-started turn of the rolling hour started, ascending unix milliseconds.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoredTurnWindow {
     pub turns: Vec<i64>,
 }
 
-/// Automation-started turns since the last human input.
+/// Turns hook messages started since the last human input or met hook goal, and the condition
+/// of the last goal a hook set, until that goal ends.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoredUnattendedTurns {
     pub count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hook_goal: Option<String>,
 }
 
-/// Erroring automation-started runs since the last clean one or human input, and how long the
+/// Erroring hook-started runs since the last clean one or human input, and how long the
 /// next delivery waits for it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoredDeliveryBackoff {
@@ -521,18 +519,20 @@ pub struct StoredDeliveryBackoff {
     pub until: Option<i64>,
 }
 
-/// The session-wide automation counters, as the automation runtime last published them. Each
-/// part has the serialized shape of its `caudra_automation` counterpart, so converting either
-/// way loses nothing.
+/// The session-wide hook counters, as the hook runtime last published them. Each part has the
+/// serialized shape of its `caudra_hooks` counterpart, so converting either way loses nothing.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
-pub struct StoredAutomationControls {
+pub struct StoredHookControls {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pause: Option<StoredPauseLatch>,
     pub turn_window: StoredTurnWindow,
+    /// Each hook's own turns in the rolling hour, for a hook with a turn budget of its own.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub hook_turns: BTreeMap<String, StoredTurnWindow>,
     pub unattended: StoredUnattendedTurns,
     pub delivery_backoff: StoredDeliveryBackoff,
-    /// The armed automations by name, sorted. Their bindings live in the database, but this is
+    /// The armed hooks by name, sorted. Their bindings live in the database, but this is
     /// what keeps a session armed only with a schedule worth saving.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub armed: Vec<String>,
@@ -665,7 +665,7 @@ pub struct SessionMeta {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peer_controls: Option<StoredPeerControls>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub automations: Option<StoredAutomationControls>,
+    pub hooks: Option<StoredHookControls>,
     /// Calls that ran without a change record, whose changes a file revert
     /// leaves in place. Oldest first, and only the newest
     /// [`MAX_UNRECORDED_CALLS`].
@@ -2302,8 +2302,8 @@ mod tests {
     use super::StoredThinking;
     use super::{
         ARCHIVE_DIR, ARCHIVE_KEEP, ARCHIVE_MAX_BYTES, DEFAULT_TITLE, LOG_FORMAT_VERSION,
-        MAX_TITLE_LEN, SESSION_VERSION, SESSIONS_DIR, StoredActiveGoal, StoredAutomationControls,
-        StoredDeliveryBackoff, StoredImage, StoredInboundPolicy, StoredMode, StoredOpenRun,
+        MAX_TITLE_LEN, SESSION_VERSION, SESSIONS_DIR, StoredActiveGoal, StoredDeliveryBackoff,
+        StoredHookControls, StoredImage, StoredInboundPolicy, StoredMode, StoredOpenRun,
         StoredPasteRange, StoredPauseLatch, StoredPauseSource, StoredPeerControls,
         StoredPromptAdmission, StoredQueuedDraft, StoredQueuedPrompt, StoredSubagent,
         StoredSubagentOutcome, StoredSubagentTaskSpec, StoredTokenUsage, StoredTurnWindow,
@@ -2318,6 +2318,7 @@ mod tests {
     use crate::id::{ItemId, MessageId, SessionId};
     use crate::tool_outputs::{ToolOutputError, ToolOutputStore};
     use serde_json::Value;
+    use std::collections::BTreeMap;
     use std::fs;
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
@@ -2462,10 +2463,11 @@ mod tests {
     const PEER_HANDLE: &str = "ci-watcher";
     const PEER_TOPIC: &str = "ci.*";
     const PEER_GROUP: &str = "reviewers";
-    const AUTOMATIONS_FIELD: &str = "automations";
-    const AUTOMATION_NAME: &str = "nightly-report";
+    const HOOKS_FIELD: &str = "hooks";
+    const HOOK_NAME: &str = "nightly-report";
     const PAUSE_REASON: &str = "stopped by the user";
     const PAUSED_AT: i64 = 1_700_000_000_000;
+    const HOOK_GOAL: &str = "the report is sent";
 
     #[test_case("{}", false; "legacy_default")]
     #[test_case(r#"{"automatic_wakes_suppressed":false}"#, false; "explicit_false")]
@@ -2562,67 +2564,75 @@ mod tests {
         assert_eq!(cloned.meta.peer_controls, Some(controls));
     }
 
-    #[test_case("{}"; "missing_automations")]
-    #[test_case(r#"{"automations":null}"#; "null_automations")]
-    fn automation_controls_missing_from_old_metadata_are_omitted(source: &str) {
+    #[test_case("{}"; "missing_hooks")]
+    #[test_case(r#"{"hooks":null}"#; "null_hooks")]
+    #[test_case(r#"{"automations":{"armed":["nightly-report"]}}"#; "retired_automations")]
+    fn hook_controls_missing_from_old_metadata_are_omitted(source: &str) {
         let meta: SessionMeta = serde_json::from_str(source).unwrap();
-        assert_eq!(meta.automations, None);
+        assert_eq!(meta.hooks, None);
         assert!(
             serde_json::to_value(meta)
                 .unwrap()
-                .get(AUTOMATIONS_FIELD)
+                .get(HOOKS_FIELD)
                 .is_none()
         );
     }
 
     #[test]
-    fn automation_controls_missing_parts_use_defaults() {
-        let controls: StoredAutomationControls =
-            serde_json::from_value(serde_json::json!({"armed": [AUTOMATION_NAME]})).unwrap();
+    fn hook_controls_missing_parts_use_defaults() {
+        let controls: StoredHookControls =
+            serde_json::from_value(serde_json::json!({"armed": [HOOK_NAME]})).unwrap();
 
         assert_eq!(
             controls,
-            StoredAutomationControls {
-                armed: vec![AUTOMATION_NAME.into()],
-                ..StoredAutomationControls::default()
+            StoredHookControls {
+                armed: vec![HOOK_NAME.into()],
+                ..StoredHookControls::default()
             }
         );
     }
 
     #[test]
-    fn automation_controls_survive_storage() {
+    fn hook_controls_survive_storage() {
         let (_temp, dir) = state_dir();
-        let controls = StoredAutomationControls {
+        let controls = StoredHookControls {
             pause: Some(StoredPauseLatch {
                 reason: PAUSE_REASON.into(),
-                source: StoredPauseSource::Script {
-                    automation: AUTOMATION_NAME.into(),
-                },
+                source: StoredPauseSource::Sdk,
                 at: PAUSED_AT,
             }),
             turn_window: StoredTurnWindow {
                 turns: vec![PAUSED_AT - 1, PAUSED_AT],
             },
-            unattended: StoredUnattendedTurns { count: 3 },
+            hook_turns: BTreeMap::from([(
+                HOOK_NAME.into(),
+                StoredTurnWindow {
+                    turns: vec![PAUSED_AT],
+                },
+            )]),
+            unattended: StoredUnattendedTurns {
+                count: 3,
+                hook_goal: Some(HOOK_GOAL.into()),
+            },
             delivery_backoff: StoredDeliveryBackoff {
                 errors: 2,
                 until: Some(PAUSED_AT + 1),
             },
-            armed: vec![AUTOMATION_NAME.into()],
+            armed: vec![HOOK_NAME.into()],
         };
         let mut session = TestSession::new("model", "/project");
-        session.meta.automations = Some(controls.clone());
+        session.meta.hooks = Some(controls.clone());
         let serialized = serde_json::to_value(&session.meta).unwrap();
         assert_eq!(
-            serialized[AUTOMATIONS_FIELD]["pause"]["source"],
-            serde_json::json!({"kind": "script", "automation": AUTOMATION_NAME})
+            serialized[HOOKS_FIELD]["pause"]["source"],
+            serde_json::json!({"kind": "sdk"})
         );
-        assert_eq!(serialized[AUTOMATIONS_FIELD]["armed"][0], AUTOMATION_NAME);
+        assert_eq!(serialized[HOOKS_FIELD]["armed"][0], HOOK_NAME);
         session.save(&dir).unwrap();
 
         let restored = TestSession::load(session.id, &dir).unwrap();
 
-        assert_eq!(restored.meta.automations, Some(controls));
+        assert_eq!(restored.meta.hooks, Some(controls));
     }
 
     #[test_case(None; "legacy_default")]

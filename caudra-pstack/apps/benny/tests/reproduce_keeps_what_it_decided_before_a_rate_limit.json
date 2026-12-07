@@ -1,0 +1,57 @@
+{
+  "trigger": "reproduce",
+  "state": {
+    "config": { "channel": "C0123456789", "triage_user": "U0123456789", "cwd": "/path/to/repository", "config_path": ".caudra/benny/configuration.yaml", "lookback_hours": 24, "since": 1767000000 },
+    "slack/retry_at": 1767225600000
+  },
+  "http": [
+    {
+      "request": { "method": "GET", "url": "https://slack.com/api/conversations.history?channel=C0123456789&limit=100&oldest=1767139200.000000" },
+      "response": {
+        "json": {
+          "ok": true,
+          "has_more": false,
+          "messages": [
+            { "ts": "1767220000.000200", "user": "UREPORTER02", "text": "Search hangs", "reply_count": 1 },
+            { "ts": "1767210000.000100", "user": "UREPORTER01", "text": "Export fails", "reply_count": 1 }
+          ]
+        }
+      }
+    },
+    {
+      "request": { "method": "GET", "url": "https://slack.com/api/conversations.replies?channel=C0123456789&limit=100&ts=1767220000.000200" },
+      "response": {
+        "json": {
+          "ok": true,
+          "has_more": false,
+          "messages": [
+            { "ts": "1767220000.000200", "user": "UREPORTER02", "text": "Search hangs" },
+            {
+              "ts": "1767221000.000100",
+              "user": "U0123456789",
+              "text": "[benny:bug]"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "request": { "method": "GET", "url": "https://slack.com/api/conversations.replies?channel=C0123456789&limit=100&ts=1767210000.000100" },
+      "response": {
+        "status": 429,
+        "headers": { "retry-after": "45" },
+        "json": { "ok": false, "error": "ratelimited" }
+      }
+    }
+  ],
+  "expect": {
+    "result": "Slack rate limited the app until 2026-01-01T00:00:45.000Z",
+    "state": {
+      "slack/retry_at": 1767225645000,
+      "reproduce/threads": [
+        { "ts": "1767220000.000200", "at": 1767220000, "checked": 1767225600, "decided": "bug" }
+      ],
+      "sessions/test-session-1": { "channel": "C0123456789", "ts": "1767220000.000200", "verdict": "bug" }
+    }
+  }
+}

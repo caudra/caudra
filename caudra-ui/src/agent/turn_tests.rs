@@ -3,12 +3,13 @@ use std::path::PathBuf;
 use caudra_agent::context::{ContextBuiltinState, ContextMcpStatus};
 use caudra_agent::mcp::stub_session;
 use caudra_agent::template::Vars;
+use caudra_agent::tools::CODE_TOOL_NAME;
+use caudra_agent::tools::native::graph::NAME as GRAPH_TOOL_NAME;
 use caudra_agent::tools::native::{self, plan};
 use caudra_agent::tools::profile_policy::{
     MODE_DISABLED, PLAN_REQUIRED, PROFILE_DISABLED, PROFILE_LOADING,
 };
 use caudra_agent::tools::report::REASON_CONFIG;
-use caudra_agent::tools::{AUTOMATION_TOOL_NAME, CODE_TOOL_NAME};
 use caudra_agent::tools::{ToolEffect, ToolSource};
 use caudra_agent::{AgentMode, McpPromptRef};
 use caudra_config::ProfileToolExposure;
@@ -219,7 +220,7 @@ fn input_mode_selects_model_purpose(mode: AgentMode, purpose: ModelPurpose) {
 #[test]
 fn a_code_hosted_tool_stays_callable_without_a_declaration() {
     let registry = ToolRegistry::new();
-    native::register(&registry, FeatureFlags::NONE.with(Feature::Automations)).unwrap();
+    native::register(&registry, FeatureFlags::NONE.with(Feature::Graphs)).unwrap();
     let definitions = registry.definitions_split(
         &Vars::new(),
         &DescriptionContext {
@@ -241,8 +242,8 @@ fn a_code_hosted_tool_stays_callable_without_a_declaration() {
             .as_array()
             .unwrap()
             .iter()
-            .any(|tool| tool["name"] == AUTOMATION_TOOL_NAME)
+            .any(|tool| tool["name"] == GRAPH_TOOL_NAME)
     );
     assert!(filter.matches(CODE_TOOL_NAME));
-    assert!(filter.matches(AUTOMATION_TOOL_NAME));
+    assert!(filter.matches(GRAPH_TOOL_NAME));
 }

@@ -8,8 +8,8 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use arc_swap::ArcSwapOption;
-use caudra_automation::event::WorkOutcome;
 use caudra_config::InboundPolicy;
+use caudra_hooks::event::WorkOutcome;
 use caudra_providers::{PeerAudience, PeerScreening};
 use caudra_storage::id::{AgentId, SessionId};
 use caudra_storage::messages::{GroupPolicy, WorkCounts};

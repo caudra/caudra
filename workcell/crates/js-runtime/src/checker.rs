@@ -14,8 +14,8 @@ use std::thread;
 use std::time::Duration;
 
 use async_lock::OnceCell;
-use serde::Deserialize;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 
 use crate::digest::{hex, sha256_hex};
 use crate::engine::{GUEST_WASM, Origin, initialized};
@@ -119,6 +119,35 @@ pub struct SourceMap {
     /// Calls of a name or a method in the snippet, outer calls before the calls in their
     /// arguments.
     calls: Vec<Call>,
+}
+
+/// One TypeScript or TSX file as an ES module: its diagnostics, and when none of them is an
+/// error, its JavaScript with what that loads and whether it exports a default value. Locations
+/// are in the file as the caller passed it.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct ModuleEmit {
+    pub diagnostics: Vec<Diagnostic>,
+    pub javascript: Option<String>,
+    pub imports: Vec<ModuleImport>,
+    /// Whether the JavaScript has a default export.
+    #[serde(rename = "defaultExport")]
+    pub default_export: bool,
+}
+
+/// A module the emitted JavaScript may load: a static import or re-export, or a dynamic import.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct ModuleImport {
+    /// `None` for a dynamic import of a computed specifier.
+    pub specifier: Option<String>,
+    /// Where the source names it, or the `@jsxImportSource` pragma that made the compiler add
+    /// it. `None` for the JSX runtime the compiler adds without one.
+    pub location: Option<Location>,
+}
+
+#[derive(Serialize)]
+struct ModuleSource<'a> {
+    path: &'a str,
+    source: &'a str,
 }
 
 /// A call of a name or a method: `[name, line, column, end line, end column]` in the snippet.
@@ -256,6 +285,39 @@ impl Checker {
         })
     }
 
+    /// Compiles `source`, the TypeScript or TSX module at `path` (its extension picks the syntax),
+    /// to an ES2022 module with JSX through `react/jsx-runtime`. Only syntax errors stop it: it
+    /// checks no types and evaluates nothing. The compiler runs for at most `wall_time`, and
+    /// never longer than its own limit, then stops with [`Termination::WallTime`].
+    pub fn transpile_tsx(
+        &self,
+        path: &str,
+        source: &str,
+        wall_time: Duration,
+        progress: &Arc<dyn PhaseSink>,
+    ) -> Result<ModuleEmit, Error> {
+        let argument = serde_json::to_string(&ModuleSource { path, source })
+            .map_err(|error| Error::Checker(error.to_string()))?;
+        on_checker_thread(|| {
+            let image = self.typescript(Some(progress))?;
+            progress.publish(Phase::StrippingTypes);
+            self.start(
+                &image,
+                "transpileModule",
+                &argument,
+                wall_time.min(LIMITS.wall_time),
+                progress,
+            )
+            .map(|(value, _)| value)
+        })
+    }
+
+    /// Identifies the compiler: the engine, the guest, TypeScript, the checker, its lib and its
+    /// limits. Output compiled by another compiler may differ.
+    pub fn compiler_digest(&self) -> &str {
+        &self.digest
+    }
+
     /// [`Self::check`] then, only when no diagnostic is an error, [`Self::strip`], in one guest
     /// instance.
     pub fn check_and_strip(
@@ -313,7 +375,7 @@ impl Checker {
         progress.publish(Phase::LoadingChecker);
         let typescript = self.typescript(None)?;
         let (errors, run): (Vec<Diagnostic>, Run) =
-            self.start(&typescript, "prepare", declarations, progress)?;
+            self.start(&typescript, "prepare", declarations, LIMITS.wall_time, progress)?;
         if !errors.is_empty() {
             return Err(Error::Declarations(errors));
         }
@@ -329,7 +391,7 @@ impl Checker {
         argument: &str,
         progress: &Arc<dyn PhaseSink>,
     ) -> Result<T, Error> {
-        self.start(image, method, argument, progress)
+        self.start(image, method, argument, LIMITS.wall_time, progress)
             .map(|(value, _)| value)
     }
 
@@ -338,6 +400,7 @@ impl Checker {
         image: &Image,
         method: &str,
         argument: &str,
+        wall_time: Duration,
         progress: &Arc<dyn PhaseSink>,
     ) -> Result<(T, Run), Error> {
         let sink = Arc::clone(progress);
@@ -350,6 +413,7 @@ impl Checker {
             sink.publish(Phase::StrippingTypes);
             Ok(String::new())
         })?;
+        run.reset_budget(LIMITS.polls, wall_time);
         let argument =
             serde_json::to_string(argument).map_err(|error| Error::Checker(error.to_string()))?;
         let state = run

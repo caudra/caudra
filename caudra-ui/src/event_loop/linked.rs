@@ -578,7 +578,7 @@ impl SpawnCtx {
     #[cfg(test)]
     fn spawn_linked_fork(&self, session: ForkedSession) -> Result<SessionRuntime, String> {
         let (tab, warning) = linked_fork_tab(session);
-        let mut runtime = self.spawn_runtime(tab, Vec::new(), LoadProgress::SILENT)?;
+        let mut runtime = self.spawn_runtime(tab, LoadProgress::SILENT)?;
         if let Some(warning) = warning {
             runtime.app.flash(warning);
         }
@@ -622,7 +622,6 @@ impl SpawnCtx {
                 stopping: None,
             },
             model,
-            Vec::new(),
             LoadProgress::SILENT,
         )
         .map_err(NewSessionError::Failed)
@@ -1227,7 +1226,6 @@ pub(super) mod tests {
                     cursor: None,
                     stopping: None,
                 },
-                Vec::new(),
                 LoadProgress::SILENT,
             );
             drop(catalog);
@@ -1562,7 +1560,6 @@ pub(super) mod tests {
                             cursor: None,
                             stopping: None,
                         },
-                        Vec::new(),
                         LoadProgress::SILENT,
                     )
                     .unwrap();

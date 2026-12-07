@@ -11,6 +11,7 @@ use url::Url;
 
 use crate::IntegrationError;
 use crate::cache::{Cache, CacheKey};
+use crate::cutoff::Cutoff;
 use crate::limits::{Limits, MAX_IN_FLIGHT, Permit};
 use crate::transport::{ApiBase, Method, Request, Response, StreamResponse, Transport};
 
@@ -33,6 +34,7 @@ const TOO_MANY_REDIRECTS: &str = "The service redirected too many times";
 const HTTPS: &str = "https";
 const INSECURE: &str = "Media must come over HTTPS from a URL without a user name";
 const CREDENTIAL_ELSEWHERE: &str = "A credential goes only to the connection's own host";
+pub const LEFT_THE_API: &str = "The service redirected outside the connection's API";
 const FRESH_FOR: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -196,6 +198,8 @@ pub struct Connection {
     credential: Credential,
     http: Http,
     policy: RequestPolicy,
+    /// Set for an app's call, which sends nothing past it and never uses kept answers.
+    cutoff: Option<Arc<Cutoff>>,
 }
 
 impl Connection {
@@ -212,6 +216,16 @@ impl Connection {
             credential,
             http,
             policy,
+            cutoff: None,
+        }
+    }
+
+    /// This connection for an app's call: it sends nothing once `cutoff` passes, and never
+    /// answers from, or keeps, an answer another call got.
+    pub(crate) fn for_app(self, cutoff: Arc<Cutoff>) -> Self {
+        Self {
+            cutoff: Some(cutoff),
+            ..self
         }
     }
 
@@ -237,8 +251,29 @@ impl Connection {
     /// fresh, revalidating it by ETag once stale, and following a redirect
     /// only on the same origin. Any status comes back as an answer except a
     /// rate limit, which pauses the connection.
-    pub fn send(&self, mut request: Request) -> Result<Response, IntegrationError> {
+    pub fn send(&self, request: Request) -> Result<Response, IntegrationError> {
+        self.send_within(request, None)
+    }
+
+    /// Sends `request` as [`Connection::send`] does, refusing every hop, the first included,
+    /// whose URL leaves `api`.
+    pub(crate) fn send_under(
+        &self,
+        request: Request,
+        api: &ApiBase,
+    ) -> Result<Response, IntegrationError> {
+        self.send_within(request, Some(api))
+    }
+
+    fn send_within(
+        &self,
+        mut request: Request,
+        api: Option<&ApiBase>,
+    ) -> Result<Response, IntegrationError> {
         for _ in 0..=MAX_REDIRECTS {
+            if api.is_some_and(|api| !api.admits(&request.url)) {
+                return Err(IntegrationError::Failed(LEFT_THE_API.to_owned()));
+            }
             let response = self.exchange(&mut request)?;
             let Some(location) = redirect(&request, &response)? else {
                 return Ok(response);
@@ -281,6 +316,7 @@ impl Connection {
             }
             let response = {
                 let _permit = self.admit()?;
+                self.claim()?;
                 self.http.transport.stream(&request)?
             };
             if !REDIRECTS.contains(&response.status) {
@@ -296,7 +332,14 @@ impl Connection {
     }
 
     fn admit(&self) -> Result<Permit<'_>, IntegrationError> {
-        self.http.limits.admit(&self.id, self.policy.max_in_flight)
+        self.http
+            .limits
+            .admit(&self.id, self.policy.max_in_flight, self.cutoff.as_deref())
+    }
+
+    /// Refuses once the cutoff of an app's call passed.
+    fn claim(&self) -> Result<(), IntegrationError> {
+        self.cutoff.as_ref().map_or(Ok(()), |cutoff| cutoff.claim())
     }
 
     /// Whether `url` names this connection's host and port.
@@ -312,7 +355,8 @@ impl Connection {
     }
 
     fn exchange(&self, request: &mut Request) -> Result<Response, IntegrationError> {
-        let key = request.cacheable.then(|| CacheKey::new(&self.id, request));
+        let key =
+            (request.cacheable && self.cutoff.is_none()).then(|| CacheKey::new(&self.id, request));
         let kept = key
             .as_ref()
             .and_then(|key| self.http.cache.get(key, self.policy.fresh_for));
@@ -324,6 +368,7 @@ impl Connection {
         request.if_none_match = kept.as_ref().and_then(|kept| kept.etag.clone());
         let response = {
             let _permit = self.admit()?;
+            self.claim()?;
             self.http.transport.send(request)?
         };
         self.http.limits.observe(&self.id, &response)?;
@@ -360,10 +405,14 @@ mod tests {
     use std::sync::Mutex;
     use std::sync::mpsc::{self, Receiver, Sender};
     use std::thread;
+    use std::time::Instant;
 
+    use serde_json::json;
     use test_case::test_case;
 
     use super::*;
+    use crate::cutoff::CUT_OFF;
+    use crate::testing::Fake;
     use crate::transport::TransportError;
 
     const TOKEN: &str = "ghp_canary4711";
@@ -372,6 +421,7 @@ mod tests {
     const HOST: &str = "code.example";
     const USER_URL: &str = "https://code.example/user";
     const JSON: &str = "application/json";
+    const LATER: Duration = Duration::from_secs(60);
 
     /// Holds every request until the test releases it, saying when one
     /// arrived.
@@ -437,6 +487,51 @@ mod tests {
             past_the_cap,
             Err(IntegrationError::Unreachable(_))
         ));
+    }
+
+    fn app_connection(fake: &Arc<Fake>, cutoff: Cutoff) -> Connection {
+        Connection::new(
+            CONNECTION_ID.to_owned(),
+            Host::parse(HOST).unwrap(),
+            Credential::default(),
+            Http::standard(Arc::clone(fake) as Arc<dyn Transport>),
+            RequestPolicy {
+                max_in_flight: 1,
+                ..RequestPolicy::DEFAULT
+            },
+        )
+        .for_app(Arc::new(cutoff))
+    }
+
+    #[test]
+    fn an_app_call_whose_deadline_passes_while_it_waits_for_a_slot_sends_nothing() {
+        let fake = Arc::new(Fake::default());
+        let connection = app_connection(&fake, Cutoff::new(Instant::now()));
+        let _held = connection
+            .http
+            .limits
+            .admit(CONNECTION_ID, 1, None)
+            .unwrap();
+
+        let refused = connection.send(user());
+
+        assert_eq!(
+            refused.err(),
+            Some(IntegrationError::Unreachable(CUT_OFF.to_owned()))
+        );
+        assert!(fake.sent().is_empty());
+    }
+
+    #[test]
+    fn an_app_call_never_answers_from_kept_reads() {
+        let fake = Arc::new(Fake::default());
+        fake.json(USER_URL, &json!({}));
+        let connection = app_connection(&fake, Cutoff::new(Instant::now() + LATER));
+
+        connection.send(user()).unwrap();
+        connection.send(user()).unwrap();
+
+        assert_eq!(fake.sent().len(), 2);
     }
 
     #[test_case("github.com", Some("github.com"); "plain")]

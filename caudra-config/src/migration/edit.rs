@@ -206,6 +206,166 @@ impl Upgrade<'_> {
         }
     }
 
+    /// Adds `item` to the array at `key`, creating the key when the table
+    /// lacks it. A value that is no array is left as it is.
+    pub fn append_to_array(&mut self, path: &[&str], key: &str, item: &str) {
+        for at in self.locate(path) {
+            let Some(mut parent) = self.parent_mut(&at) else {
+                continue;
+            };
+            if !parent.contains(key) {
+                parent.put(Key::new(key), Item::Value(spaced(Array::new())));
+            }
+            let Some(array) = self
+                .parent_mut(&at)
+                .and_then(|parent| parent.value_mut(key))
+                .and_then(Value::as_array_mut)
+            else {
+                continue;
+            };
+            if array.iter().any(|value| value.as_str() == Some(item)) {
+                continue;
+            }
+            array.push(item);
+            let note = self.record(format!("added `{item}` to `{}`", dotted(path, key)));
+            self.annotate(&at, key, &note, None);
+        }
+    }
+
+    /// Adds the strings of the array at `key` in the table at `from` to the
+    /// one at `key` in the table at `to`, then comments out the line at
+    /// `from`. A `true` at `to` already covers them; a `false` there becomes
+    /// an array.
+    pub fn merge_array(&mut self, from: &[&str], key: &str, to: &[&str]) {
+        let items: Vec<String> = self
+            .locate(from)
+            .first()
+            .and_then(|at| self.parent_mut(at))
+            .and_then(|parent| parent.value_mut(key))
+            .and_then(|value| value.as_array())
+            .map(|array| {
+                array
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let moved = format!("moved `{}` into `{}`", dotted(from, key), dotted(to, key));
+        for at in self.locate(from) {
+            self.retire_line(&at, key, moved.clone());
+        }
+        if items.is_empty() {
+            return;
+        }
+        let Some(at) = self.locate(to).into_iter().next() else {
+            return;
+        };
+        let current = self.parent_mut(&at).and_then(|parent| {
+            parent
+                .as_table_like()
+                .get(key)
+                .and_then(Item::as_value)
+                .cloned()
+        });
+        let mut array = match &current {
+            Some(Value::Boolean(on)) if *on.value() => return,
+            Some(Value::Array(array)) => array.clone(),
+            _ => Array::new(),
+        };
+        for item in &items {
+            if !array.iter().any(|value| value.as_str() == Some(item)) {
+                array.push(item.as_str());
+            }
+        }
+        match self
+            .parent_mut(&at)
+            .and_then(|parent| parent.value_mut(key))
+        {
+            Some(value) => {
+                let decor = value.decor().clone();
+                *value = Value::Array(array);
+                *value.decor_mut() = decor;
+            }
+            None => {
+                if let Some(mut parent) = self.parent_mut(&at) {
+                    parent.put(Key::new(key), Item::Value(spaced(array)));
+                }
+            }
+        }
+        let listed: Vec<String> = items.iter().map(|item| format!("`{item}`")).collect();
+        let note = self.record(format!(
+            "added {} from `{}`",
+            listed.join(", "),
+            dotted(from, key)
+        ));
+        self.annotate(&at, key, &note, None);
+    }
+
+    /// Removes the standard table `key` at `path` once it holds nothing,
+    /// leaving its header and the lines retired from it commented out where
+    /// it stood.
+    pub fn retire_table(&mut self, path: &[&str], key: &str) {
+        let Some(at) = self.locate(path).into_iter().next() else {
+            return;
+        };
+        let Some(Parent::Table(parent)) = self.parent_mut(&at) else {
+            return;
+        };
+        let Some(Item::Table(table)) = parent.get(key) else {
+            return;
+        };
+        if !table.is_empty() || table.is_implicit() {
+            return;
+        }
+        let position = table.position();
+        let dotted_table = table.is_dotted();
+        let prefix = decor_text(table.decor().prefix(), TABLE_PREFIX);
+        let suffix = decor_text(table.decor().suffix(), "");
+        parent.remove(key);
+        if dotted_table {
+            return;
+        }
+        let (header_end, held) = suffix.split_once(NEWLINE).unwrap_or((&suffix, ""));
+        let line = format!("[{}]{header_end}", dotted(path, key));
+        let note = self.record(format!("retired `{}`", dotted(path, key)));
+        let mut retired = note::retired(&prefix, &note, &line, &mut self.inserted);
+        if !held.is_empty() {
+            retired.push_str(held);
+            retired.push(NEWLINE);
+        }
+        let mut next: Option<(isize, Vec<Segment>)> = None;
+        visit_tables(
+            self.document.as_table(),
+            &mut Vec::new(),
+            &mut |table, path| {
+                let visible =
+                    !table.is_dotted() && !(table.is_implicit() && table.get_values().is_empty());
+                let Some(at) = table.position().filter(|at| Some(*at) > position) else {
+                    return;
+                };
+                if visible && next.as_ref().is_none_or(|(first, _)| at < *first) {
+                    next = Some((at, path.to_vec()));
+                }
+            },
+        );
+        if let Some((_, path)) = next
+            && let Some(Parent::Table(table)) = parent_mut(self.document.as_table_mut(), &path)
+        {
+            edit_prefix(table.decor_mut(), TABLE_PREFIX, |prefix| {
+                format!("{retired}{prefix}")
+            });
+            return;
+        }
+        let trailing = self
+            .document
+            .trailing()
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        self.document.set_trailing(format!("{retired}{trailing}"));
+    }
+
     /// Comments out the value at `key` below a note. A table under `key` is
     /// left as it is.
     pub fn retire_key(&mut self, path: &[&str], key: &str) {
@@ -781,6 +941,19 @@ fn remove_element(array: &mut Array, index: usize) {
     {
         next.decor_mut().set_prefix(prefix.clone());
     }
+}
+
+/// `array` as a value set apart from the `=` before it.
+fn spaced(array: Array) -> Value {
+    let mut value = Value::Array(array);
+    value.decor_mut().set_prefix(KEY_SUFFIX);
+    value
+}
+
+fn decor_text(raw: Option<&RawString>, default: &str) -> String {
+    raw.and_then(RawString::as_str)
+        .unwrap_or(default)
+        .to_owned()
 }
 
 /// `value` as it reads without the spacing and comments around it.

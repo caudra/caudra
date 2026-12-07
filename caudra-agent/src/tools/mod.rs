@@ -41,7 +41,6 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant, SystemTime};
 
-use humantime::format_duration;
 use ignore::WalkBuilder;
 use serde_json::Value;
 
@@ -385,7 +384,6 @@ fn exclusions_without(images_available: bool) -> &'static [&'static str] {
     }
 }
 
-pub const AUTOMATION_TOOL_NAME: &str = "automation";
 pub const BATCH_TOOL_NAME: &str = "batch";
 /// No longer registered: `code` runs plain computation. Kept so a restored session's earlier
 /// calls still draw as scripts.
@@ -416,7 +414,6 @@ pub const WEBSEARCH_TOOL_NAME: &str = "websearch";
 /// The tools each experiment registers.
 const EXPERIMENTAL_TOOLS: &[(Feature, &[&str])] = &[
     (Feature::AgentMessaging, native::peers::TOOL_NAMES),
-    (Feature::Automations, &[AUTOMATION_TOOL_NAME]),
     (Feature::Graphs, &[native::graph::NAME]),
 ];
 
@@ -500,8 +497,7 @@ impl Deadline {
 /// A duration for somewhere too narrow to spare the spaces, so `1m 30s` reads
 /// `1m30s`. Shared so a timeout says the same thing wherever it is shown.
 pub fn humanize_duration(duration: Duration) -> String {
-    format_duration(duration)
-        .to_string()
+    caudra_hooks::duration::format(duration)
         .chars()
         .filter(|c| !c.is_whitespace())
         .collect()
@@ -1348,8 +1344,8 @@ mod tests {
     }
 
     #[test_case(Vec::new(), FeatureFlags::NONE, false ; "off_by_default")]
-    #[test_case(vec![AUTOMATION_TOOL_NAME.into()], FeatureFlags::NONE, false ; "allowlist_cannot_turn_it_on")]
-    #[test_case(Vec::new(), FeatureFlags::NONE.with(Feature::Automations), true ; "experiment_on")]
+    #[test_case(vec![native::graph::NAME.into()], FeatureFlags::NONE, false ; "allowlist_cannot_turn_it_on")]
+    #[test_case(Vec::new(), FeatureFlags::NONE.with(Feature::Graphs), true ; "experiment_on")]
     fn an_experimental_tool_follows_its_experiment(
         allowed_tools: Vec<String>,
         features: FeatureFlags,
@@ -1362,7 +1358,7 @@ mod tests {
             ..Default::default()
         };
         let filter = ToolFilter::from_config(&config, &model, &[]);
-        assert_eq!(filter.matches(AUTOMATION_TOOL_NAME), offered);
+        assert_eq!(filter.matches(native::graph::NAME), offered);
     }
 
     #[test_case(false ; "off_by_default")]

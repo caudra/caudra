@@ -1,6 +1,6 @@
 import type { BreakdownKey, ChartSplit } from "@/usage/query"
 
-/** How many colours the usage palette in index.css holds, besides Other's neutral. */
+/** How many colours the usage palette in theme.css holds, besides Other's neutral. */
 export const PALETTE_SIZE = 20
 
 const FNV_OFFSET = 0x811c9dc5

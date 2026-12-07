@@ -19,6 +19,10 @@ export const INTERRUPTION_ENDED = "_caudra/interruption/ended"
 /** Asks the page to save what its editors of the files it names hold, before an agent call works on
  * them, and waits for the answer. */
 export const EDITOR_SAVE = "_caudra/editor/save"
+/** Asks the page to open an app's UI, from the agent's `apps.open`. */
+export const APPS_OPEN = "_caudra/apps/open"
+/** The client `_meta` flag of a page that opens apps' UIs when asked. */
+export const CLIENT_APPS_OPEN = "caudra/appsOpen"
 export const SUBAGENT_SPAWNED = "_caudra/subagent/spawned"
 export const SUBAGENT_PROGRESS = "_caudra/subagent/progress"
 export const SUBAGENT_FINISHED = "_caudra/subagent/finished"

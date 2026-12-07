@@ -42,7 +42,7 @@ const FORK_DRAFT = "try the release again"
 const FORK_WARNING = "The child shares the working tree with its parent."
 const FORK_ADOPTED_OFFER = { draft: [{ type: "text", text: FORK_DRAFT }], warning: FORK_WARNING, loadRequired: true }
 const TUI_ONLY_SECTIONS = ["Goal", "Model and effort", "Undo the last revert"]
-const ADOPTED_SECTIONS = [...TUI_ONLY_SECTIONS, GOAL_CONDITION_LABEL, ENGAGE_AUTOPILOT, "Automations"]
+const ADOPTED_SECTIONS = [...TUI_ONLY_SECTIONS, GOAL_CONDITION_LABEL, ENGAGE_AUTOPILOT, "Hooks"]
 
 function adopted() {
   return opened(listing(ADOPTION_DOES_NOT_ADVERTISE_A_FORK_WITHOUT_OWNER_HANDOFF))

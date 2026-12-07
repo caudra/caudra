@@ -12,7 +12,7 @@ The rules shared by every pack are below. Each pack's own mapping is a reference
 - [pstack](references/pstack.md): Cursor's tools, subagent fields, model roles, pstack's ported scripts, and benny.
 - [mattpocock](references/mattpocock.md): Claude Code's tools, the issue tracker, grilling through `question`, and the methodology changes we made.
 - [emil](references/emil.md): who starts each skill, sibling skills by their `emil/` address, the shared visual check, and the changes of method for motion work.
-- [knowledge-work](references/knowledge-work.md): areas as skill groups, connectors as MCP servers reached from `code`, pages and workbooks, schedules as automations, and memory through the `memory` tool.
+- [knowledge-work](references/knowledge-work.md): areas as skill groups, connectors as MCP servers reached from `code`, pages and workbooks, schedules as hooks or apps, and memory through the `memory` tool.
 
 ## Layout
 

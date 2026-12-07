@@ -673,9 +673,9 @@ impl App {
         render_if_open!(self.memory_inspector);
         render_if_open!(self.task_picker);
         render_if_open!(self.shell_modal);
-        if self.automation_inspector.is_open() {
-            overlay_rect = pointer::overlay(|| self.automation_inspector.view(frame, full));
-            topic = self.automation_inspector.docs_topic();
+        if self.hooks_modal.is_open() {
+            overlay_rect = pointer::overlay(|| self.hooks_modal.view(frame, full));
+            topic = self.hooks_modal.docs_topic();
         }
         render_if_open!(self.session_picker);
         render_if_open!(self.session_relocation_picker);

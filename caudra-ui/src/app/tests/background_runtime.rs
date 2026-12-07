@@ -1,4 +1,4 @@
-use super::automation_runtime::LinkedAutomations;
+use super::hook_runtime::LinkedHooks;
 use super::remote_tasks::Following;
 use super::{AUTH_REQUEST, pending_answer};
 use std::cell::RefCell;
@@ -17,11 +17,11 @@ use caudra_agent::native::{QueueAsk, RemoteTasks, WireTaskSections};
 use caudra_agent::prompt::profile::BUILTIN_PROFILE_NAME;
 use caudra_agent::restart::NUDGE_OPEN;
 use caudra_agent::session::control::{
-    AgentCommand, AutomationControl, AutomationFuture, AutopilotRequest, ContinuationOutcome,
-    ControlCapabilities, ControlError, ControlReply, GoalAdmission, GoalRequest, ModeModel,
-    QueueControl, QueueLane, QueueOutcome, QueuePrompt, QueueRefusal, QueueRequest, RunControl,
-    SessionCommand, SessionControl, SessionRequest, TaskControl, TaskFuture, TaskGuideReceipt,
-    TaskGuideState, TaskOperation, TaskTarget, Transition, TransitionReceipt,
+    AgentCommand, AutopilotRequest, ContinuationOutcome, ControlCapabilities, ControlError,
+    ControlReply, GoalAdmission, GoalRequest, HookControl, HookFuture, ModeModel, QueueControl,
+    QueueLane, QueueOutcome, QueuePrompt, QueueRefusal, QueueRequest, RunControl, SessionCommand,
+    SessionControl, SessionRequest, TaskControl, TaskFuture, TaskGuideReceipt, TaskGuideState,
+    TaskOperation, TaskTarget, Transition, TransitionReceipt,
 };
 use caudra_agent::session::query::{QueryAnswer, Revisioned, SessionQuery};
 use caudra_agent::session::scheduler::DeliveryReport;
@@ -38,10 +38,10 @@ use caudra_agent::{
     TaskProvenance,
 };
 use caudra_agent::{BatchToolStatus, SubagentActivity, ToolDoneEvent, ToolOutput};
-use caudra_automation::event::StartedBy;
-use caudra_automation::request::{AutomationRequest, SessionSignal};
-use caudra_automation::snapshot::PauseSource;
 use caudra_config::{AutopilotConfig, FeatureFlags, ResumeInterrupted};
+use caudra_hooks::event::StartedBy;
+use caudra_hooks::request::{HookRequest, SessionSignal};
+use caudra_hooks::snapshot::PauseSource;
 use caudra_lua::EventHandle;
 use caudra_providers::provider::{BoxFuture, Provider};
 use caudra_providers::{
@@ -3481,16 +3481,16 @@ fn a_reopened_engagement_checks_in_once_as_autopilot() {
                 app.checkpoint_with(Duration::ZERO);
             },
         );
-        let automations = LinkedAutomations::idle(&mut app);
-        app.pause_automations();
+        let hooks = LinkedHooks::idle(&mut app);
+        app.pause_hooks();
 
         handles.allow_automatic_runs(&app);
         let request = requests.recv_async().await.unwrap();
         let checkin = caudra_agent::goal_checkin_message(GOAL_CONDITION);
         let read = mentions(&request, &checkin);
         answer(&mut app, &handles, request, WOKEN).await;
-        let pause = automations.state().session.controls.pause.clone();
-        automations.stop();
+        let pause = hooks.state().session.controls.pause.clone();
+        hooks.stop();
 
         assert!(read, "{AUTOPILOT_CHECKIN_MISCOUNTED}");
         assert_eq!(
@@ -3634,7 +3634,7 @@ fn a_run_the_session_starts_on_its_own_reaches_the_tab() {
 fn a_run_the_session_starts_on_its_own_begins_in_the_tab() {
     smol::block_on(bounded(async {
         let (mut app, handles, _history, requests, _tab) = live_app_with(false, |_| {}, |_| {});
-        let automations = LinkedAutomations::idle(&mut app);
+        let hooks = LinkedHooks::idle(&mut app);
         app.goal_deferred = true;
         app.autopilot_checkin_due = true;
 
@@ -3647,11 +3647,11 @@ fn a_run_the_session_starts_on_its_own_begins_in_the_tab() {
             app.goal_deferred || app.autopilot_checkin_due,
         );
         let started_by = app
-            .session_automations()
+            .session_hooks()
             .and_then(|linked| linked.signals(|signals| signals.busy.settle(SETTLED_AT)))
             .map(|idle| idle.started_by);
         finish(&mut app, &handles, woken).await;
-        automations.stop();
+        hooks.stop();
 
         assert_eq!(
             begun,
@@ -4549,13 +4549,13 @@ impl TaskControl for CommandHook {
     }
 }
 
-impl AutomationControl for CommandHook {
-    fn automation_control(&self, request: AutomationRequest) -> AutomationFuture {
-        self.runtime.automation_control(request)
+impl HookControl for CommandHook {
+    fn hook_control(&self, request: HookRequest) -> HookFuture {
+        self.runtime.hook_control(request)
     }
 
-    fn automation_signal(&self, signal: SessionSignal) {
-        self.runtime.automation_signal(signal);
+    fn hook_signal(&self, signal: SessionSignal) {
+        self.runtime.hook_signal(signal);
     }
 }
 
@@ -5075,7 +5075,7 @@ fn idle_compact_samples_finished_background_work_before_done(show_reminders: boo
                         text,
                         task_event: None,
                         peer_event: None,
-                        automation_event: None,
+                        hook_event: None,
                         autopilot_event: None,
                         ..
                     } if text.contains(caudra_agent::prompt::ENVIRONMENT_MARKER) => {
@@ -5087,7 +5087,7 @@ fn idle_compact_samples_finished_background_work_before_done(show_reminders: boo
                         text,
                         task_event: None,
                         peer_event: None,
-                        automation_event: None,
+                        hook_event: None,
                         autopilot_event: None,
                         ..
                     } => {

@@ -1,0 +1,27 @@
+[package]
+name = "caudra-hooks"
+description = "Hooks: TypeScript handlers or fixed prompts a session registers to react to its own events, acting through a small host ABI."
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+caudra-apps = { workspace = true }
+jiff = { workspace = true, features = ["tzdb-bundle-platform", "tzdb-zoneinfo"] }
+regex = { workspace = true, features = ["unicode-case"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+smol = { workspace = true }
+thiserror = { workspace = true }
+workcell-js-runtime = { workspace = true }
+workspace-hack.workspace = true
+
+[dev-dependencies]
+jiff = { workspace = true, features = ["tzdb-bundle-always"] }
+test-case = { workspace = true }
+
+[lints]
+workspace = true

@@ -1,0 +1,28 @@
+{
+  "trigger": "run_finished",
+  "event": {
+    "headers": {
+      "x-github-event": "workflow_run"
+    },
+    "body": {
+      "action": "completed",
+      "repository": {
+        "full_name": "acme/app"
+      }
+    }
+  },
+  "state": {
+    "watch": {
+      "repo": "acme/app",
+      "branch": "main",
+      "cwd": "/home/alice/app",
+      "handled": [
+        42
+      ]
+    }
+  },
+  "expect": {
+    "result": "not a finished workflow run",
+    "effects": []
+  }
+}

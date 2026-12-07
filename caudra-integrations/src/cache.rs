@@ -33,6 +33,12 @@ impl CacheKey {
             key.extend_from_slice(part);
             key.push(KEY_SEPARATOR);
         }
+        for (name, value) in &request.extra {
+            key.extend_from_slice(name.as_bytes());
+            key.push(KEY_SEPARATOR);
+            key.extend_from_slice(value.as_bytes());
+            key.push(KEY_SEPARATOR);
+        }
         Self {
             connection: connection.to_owned(),
             request: key,

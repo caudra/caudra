@@ -1,0 +1,18 @@
+{
+  "tool": "status",
+  "http": [
+    {
+      "request": { "method": "GET", "url": "https://status.example.com/api/summary?format=json" },
+      "response": {
+        "status": 200,
+        "json": { "services": [{ "name": "web", "up": true }, { "name": "api", "up": false }] }
+      }
+    }
+  ],
+  "expect": {
+    "result": { "up": false, "down": ["api"] },
+    "effects": [
+      { "kind": "http", "method": "GET", "origin": "https://status.example.com", "path": "/api/summary", "status": 200 }
+    ]
+  }
+}

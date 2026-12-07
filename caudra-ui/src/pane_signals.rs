@@ -24,7 +24,7 @@ pub(crate) struct PaneSignals {
     _osc7501: Option<Reporter>,
     /// Turn completions and prompts waiting for the user.
     turn_alerts: Option<Notifier>,
-    /// An automation's `notify()`.
+    /// A hook's `notify()`.
     notice_alerts: Option<Notifier>,
     window_title: WindowTitle,
 }

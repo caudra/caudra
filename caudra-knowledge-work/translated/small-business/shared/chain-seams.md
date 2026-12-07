@@ -53,7 +53,7 @@ bottom.
 Nine skills offer to make something recurring. `/knowledge-work:small-business-report-pack` confirms it out
 loud: *"Saved. This runs the first Monday of each month."*
 
-Nothing runs. **Saving a definition schedules nothing.** Only an automation
+Nothing runs. **Saving a definition schedules nothing.** Only a hook or an app
 runs a skill on a schedule (`knowledge-work/caudra/schedules.md`), and saving
 the word "weekly" into a report definition stores a string — it does not wake
 anything up on a Monday.
@@ -68,8 +68,8 @@ it.
 **The rule.** Never tell an owner a schedule is set unless something was
 actually scheduled.
 
-- **Where automations are available** (`knowledge-work/caudra/schedules.md`),
-  arm one, and confirm with what it will do and when: *"Set. Monday 7am, and it
+- **Where hooks or apps are available** (`knowledge-work/caudra/schedules.md`),
+  set one up, and confirm with what it will do and when: *"Set. Monday 7am, and it
   will land in this chat while Caudra has it open."*
 - **Where they are not**, say so plainly and offer the honest substitute — a
   recurring calendar block that reminds them to run it, which takes one line and

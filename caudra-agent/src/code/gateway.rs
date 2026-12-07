@@ -22,6 +22,7 @@ use futures_lite::future;
 use serde_json::{Map, Value};
 
 use super::MODULE_DOCS;
+use super::apps;
 use super::args::{bind, text};
 use super::board::BoardModule;
 use super::decide::DecisionsModule;
@@ -33,7 +34,7 @@ use super::module::{
     AbsentModule, CallFailure, DurablePlan, HostCallPlan, HostModule, MODULE_INTERFACE, MemberDoc,
     ModuleDoc, Prepared, ToolCallPlan,
 };
-use super::names::{HELP, MCP_MODULE, MESSAGING_MODULE, renamed};
+use super::names::{APPS_MODULE, HELP, MCP_MODULE, MESSAGING_MODULE, renamed};
 use super::output::{
     CALL_SOURCE, CodeCall, CodeCallStatus, CodeOutcome, CodeOutput, CodeProgressEvent,
     HostedResult, written_call,
@@ -71,7 +72,7 @@ pub const DECISIONS_ROW: &str = "decisions";
 
 const EXCERPT_MARKER: &str = "\n[cut: the rest of this result was not kept]";
 const CAUTION_FIELD: &str = "caution";
-const BLOCKED_IN_PLAN: &str = "plan mode allows only calls that change nothing, such as the MCP tools a recognised server marks read-only. To vouch for this server or tool, mark it `read_only` in your global permissions.toml and approve it in /permissions";
+pub(super) const BLOCKED_IN_PLAN: &str = "plan mode allows only calls that change nothing, such as the MCP tools a recognised server marks read-only. To vouch for this server or tool, mark it `read_only` in your global permissions.toml and approve it in /permissions";
 const UNFINISHED: &str = "did not finish: the run stopped first";
 const UNKNOWN_NAME: &str = "Cannot find name '";
 const NO_PROPERTY: &str = "Property '";
@@ -283,6 +284,11 @@ async fn modules(ctx: &ToolContext) -> Option<Vec<Arc<dyn HostModule>>> {
         .position(|module| module.doc().namespace == MESSAGING_MODULE)
         .map_or(0, |index| index + 1);
     modules.insert(after_messaging, mcp);
+    let taken = modules
+        .iter()
+        .flat_map(|module| module.namespaces())
+        .collect();
+    modules.push(apps::module(ctx, taken).await);
     Some(modules)
 }
 
@@ -301,7 +307,7 @@ pub(crate) fn builtin_modules(ctx: &ToolContext) -> Vec<Arc<dyn HostModule>> {
         Arc::new(ToolModule::pdf(ctx)),
         Arc::new(ToolModule::docs(ctx)),
         Arc::new(ToolModule::host(ctx)),
-        Arc::new(ToolModule::automation(ctx)),
+        super::hooks::module(ctx),
         Arc::new(ToolModule::browser(ctx)),
     ];
     if ctx.config.builtin_skills.pstack {
@@ -1709,9 +1715,22 @@ fn changes_state(ctx: &ToolContext, tool: &str, input: &Value) -> bool {
 fn guard_name(module: &str, row: &CodeCall) -> String {
     let call = match module {
         MCP_MODULE => row.qualified_name(),
+        APPS_MODULE if row.server != APPS_MODULE => row.qualified_name(),
         _ => row.tool.clone(),
     };
     format!("{module}{GUARD_NAME_SEPARATOR}{call}")
+}
+
+/// Why the session's mode refuses `name`, a call that changes something: plan mode and a
+/// read-only policy do.
+pub(super) fn mode_refusal(ctx: &ToolContext, name: &str) -> Option<ScriptError> {
+    let refuse = |message: String| ScriptError::new(ScriptErrorKind::Permission, message);
+    if ctx.mode.is_planning() {
+        return Some(refuse(BLOCKED_IN_PLAN.to_owned()));
+    }
+    ctx.policy()
+        .is_read_only()
+        .then(|| refuse(format!("{READ_ONLY_TOOL_RESTRICTED}: {name}")))
 }
 
 /// Holds a call to the session's mode and the plugins' tool guards, then asks as its plan says.
@@ -1725,11 +1744,8 @@ async fn authorize(
 ) -> Result<(), ScriptError> {
     let refuse = |message: String| ScriptError::new(ScriptErrorKind::Permission, message);
     let admitted = read_only || permission.vouched_read_only(&ctx.permissions);
-    if ctx.mode.is_planning() && !admitted {
-        return Err(refuse(BLOCKED_IN_PLAN.to_owned()));
-    }
-    if ctx.policy().is_read_only() && !admitted {
-        return Err(refuse(format!("{READ_ONLY_TOOL_RESTRICTED}: {name}")));
+    if !admitted && let Some(refusal) = mode_refusal(ctx, name) {
+        return Err(refusal);
     }
     guard_tool_call(ctx, || guarded, input)
         .await
@@ -1814,7 +1830,6 @@ fn excerpt(output: &mut McpOutput) {
 
 #[cfg(test)]
 mod tests {
-    use caudra_automation::snapshot::ArmOrigin;
     use caudra_config::decisions::{DecisionEndpoint, DecisionProtocol};
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1837,7 +1852,6 @@ mod tests {
     use crate::AgentMode;
     use crate::agent::aside::ASIDE_TOOLS_SPENT;
     use crate::agent::change_recording::fixture::{FakeChanges, Step};
-    use crate::automation::testing::AutomationFixture;
     use crate::code::CodeSession;
     use crate::code::board;
     use crate::code::decide;
@@ -1856,15 +1870,14 @@ mod tests {
     };
     use crate::permissions::testing::RecordingGuard;
     use crate::permissions::{
-        PERMISSION_DENIED_PREFIX, PermissionAnswer, PermissionManager, PermissionMode,
-        PermissionResource, PermissionResourceAccess, PermissionResourceKind, PermissionRisk,
+        PERMISSION_DENIED_PREFIX, PermissionManager, PermissionMode, PermissionResource,
+        PermissionResourceAccess, PermissionResourceKind, PermissionRisk,
     };
     use std::borrow::Cow;
 
     use crate::EventSender;
-    use crate::code::names::{AUTOMATION_MODULE, HOST_MODULE, IMAGE_MODULE};
+    use crate::code::names::{HOST_MODULE, IMAGE_MODULE};
     use crate::code::tool_module::READ_ONLY_UNAVAILABLE;
-    use crate::tools::native::automation::AutomationTool;
     use crate::tools::native::image_generate::ImageGenerate;
     use crate::tools::registry::{
         ExecFuture, HeaderFuture, HeaderResult, ParseError, PermissionScopes, Tool, ToolExecResult,
@@ -1891,10 +1904,6 @@ mod tests {
     const RECORD_ROOT: &str = "/workspace";
     const EXECUTOR: &str = "executor";
     const RESUME: &str = "resume";
-    const AUTOMATION_NAME: &str = "reviewed-script";
-    const AUTOMATION_ARM_SCOPE: &str = "arm:reviewed-script";
-    const AUTOMATION_FIELDS: &str = r#"triggers: [{ kind: "idle" }], args: { count: { type: "int", default_value: 3 } }, network: ["https://example.com"], secrets: ["EXAMPLE_TOKEN"], messaging: { reply: true }"#;
-    const AUTOMATION_PROMPT: &str = "the automation must wait for permission";
 
     #[derive(Debug, PartialEq)]
     enum Verdict {
@@ -3136,11 +3145,6 @@ mod tests {
     const HOSTED_OWNER: &str = "test";
     const ENVIRONMENT_METHOD: &str = "environment";
     const ENVIRONMENT_CALL: &str = "host.environment()";
-    const LIST: &str = "list";
-    const HISTORY: &str = "history";
-    const ARM: &str = "arm";
-    const DISARM: &str = "disarm";
-    const DELETE: &str = "delete";
 
     /// Stands in for the Workcell tool `host.environment()` runs.
     #[derive(Default)]
@@ -3339,170 +3343,6 @@ mod tests {
         guard_name(module, &row)
     }
 
-    #[test_case(PermissionMode::Ask, false, false, true; "ask_approved")]
-    #[test_case(PermissionMode::Ask, false, false, false; "ask_denied")]
-    #[test_case(PermissionMode::Yolo, false, false, true; "yolo_approves")]
-    #[test_case(PermissionMode::Yolo, false, true, false; "yolo_honors_deny")]
-    #[test_case(PermissionMode::Yolo, true, false, false; "plan_refuses")]
-    fn hosted_automation_arm_obeys_permissions(
-        mode: PermissionMode,
-        plan: bool,
-        deny: bool,
-        allowed: bool,
-    ) {
-        smol::block_on(async {
-            let fixture = AutomationFixture::default();
-            let path = fixture.script(
-                &fixture.project_scripts(),
-                AUTOMATION_NAME,
-                AUTOMATION_FIELDS,
-                "",
-            );
-            let runtime = fixture.spawn(&[]).await;
-            let handle = runtime.handle();
-            let config = PermissionsConfig {
-                rules: if deny {
-                    vec![PermissionRule {
-                        tool: ToolKey::native("automation"),
-                        scope: Some("arm:*".into()),
-                        effect: Effect::Deny,
-                    }]
-                } else {
-                    Vec::new()
-                },
-                ..PermissionsConfig::default()
-            };
-            let (_dir, permissions) = permissions(config, mode.clone());
-            let (tx, events) = flume::unbounded();
-            let agent_mode = if plan {
-                AgentMode::Plan(PathBuf::from(PLAN_FILE))
-            } else {
-                AgentMode::Build
-            };
-            let mut ctx = stub_ctx_with_permissions(&agent_mode, Arc::clone(&permissions));
-            ctx.config.features = FeatureFlags::all();
-            ctx.session_id = Some(fixture.session_id().into());
-            ctx.event_tx = EventSender::new(tx, 0);
-            ctx.answers = Some(Arc::default());
-            ctx.registry = Arc::new(ToolRegistry::new());
-            ctx.registry
-                .register_audited(
-                    Arc::new(AutomationTool),
-                    ToolSource::Native {
-                        owner: crate::tools::native::OWNER.into(),
-                        contract: "automation".into(),
-                        trusted: true,
-                    },
-                    ToolEffect::Mutating,
-                )
-                .unwrap();
-            let gateway = Gateway::new(ctx.clone(), vec![Arc::new(ToolModule::automation(&ctx))]);
-            let mut call = smol::spawn(async move {
-                invoke(
-                    &gateway,
-                    ScriptCall {
-                        namespace: Some("automation".into()),
-                        name: "arm".into(),
-                        args: vec![json!(AUTOMATION_NAME)],
-                        kwargs: Map::new(),
-                        timeout: None,
-                        key: None,
-                    },
-                )
-                .await
-            });
-            if mode == PermissionMode::Ask {
-                let request = loop {
-                    let event =
-                        future::race(async { events.recv_async().await.unwrap().event }, async {
-                            panic!("{AUTOMATION_PROMPT}: {:?}", (&mut call).await)
-                        })
-                        .await;
-                    if let AgentEvent::PermissionRequest(request) = event {
-                        break request;
-                    }
-                };
-                assert_eq!(request.scopes, [AUTOMATION_ARM_SCOPE]);
-                let input = &request.input;
-                assert_eq!(input["action"], "arm");
-                assert_eq!(input["name"], AUTOMATION_NAME);
-                assert_eq!(input["scope"], "project");
-                assert_eq!(input["path"], json!(path));
-                assert_eq!(input["args"], json!({"count": 3}));
-                assert_eq!(input["triggers"][0]["kind"], "idle");
-                assert_eq!(
-                    input["trust"],
-                    format!("trusts digest {}", input["digest"].as_str().unwrap())
-                );
-                assert_eq!(
-                    input["capabilities"]["network"],
-                    json!(["https://example.com"])
-                );
-                assert_eq!(input["capabilities"]["secrets"], json!(["EXAMPLE_TOKEN"]));
-                assert_eq!(input["capabilities"]["messaging"]["reply"], true);
-                for field in [
-                    "action",
-                    "name",
-                    "scope",
-                    "path",
-                    "digest",
-                    "trust",
-                    "triggers",
-                    "network",
-                    "secrets",
-                    "messaging",
-                    "args",
-                ] {
-                    assert!(
-                        request.presentation.action.contains(&format!("{field}:")),
-                        "{}",
-                        request.presentation.action
-                    );
-                }
-                assert!(
-                    request
-                        .presentation
-                        .action
-                        .contains(input["trust"].as_str().unwrap())
-                );
-                assert!(
-                    request
-                        .resources
-                        .iter()
-                        .all(|resource| !resource.protected && !resource.requires_prompt)
-                );
-                assert!(
-                    handle
-                        .state()
-                        .find(AUTOMATION_NAME)
-                        .unwrap()
-                        .armed
-                        .is_none()
-                );
-                assert!(permissions.answer(
-                    &request.id,
-                    if allowed {
-                        PermissionAnswer::AllowOnce
-                    } else {
-                        PermissionAnswer::Deny
-                    }
-                ));
-            }
-            let result = call.await;
-            assert_eq!(result.is_ok(), allowed, "{result:?}");
-            let state = handle.state();
-            let automation = state.find(AUTOMATION_NAME).unwrap();
-            assert_eq!(automation.armed, allowed.then_some(ArmOrigin::Manual));
-            assert_eq!(automation.trust.is_trusted(), allowed);
-            assert!(
-                !events
-                    .try_iter()
-                    .any(|event| matches!(event.event, AgentEvent::PermissionRequest(_)))
-            );
-            runtime.shutdown().await;
-        });
-    }
-
     /// The reported bug: a slow tool's row read as a bare module call until the tool answered.
     /// Its row is the tool's own card from the start, and takes the header and effect the tool
     /// introduced itself with before it answers.
@@ -3602,61 +3442,6 @@ mod tests {
             )
             .unwrap();
         registry
-    }
-
-    /// A read-only policy reads automations and refuses to arm, disarm or delete one, even in
-    /// Yolo, leaving the script unarmed and on disk.
-    #[test_case(LIST, None, true ; "list_runs")]
-    #[test_case(HISTORY, None, true ; "history_runs")]
-    #[test_case(ARM, Some(AUTOMATION_NAME), false ; "arm_is_refused")]
-    #[test_case(DISARM, Some(AUTOMATION_NAME), false ; "disarm_is_refused")]
-    #[test_case(DELETE, Some(AUTOMATION_NAME), false ; "delete_is_refused")]
-    fn a_read_only_policy_reaches_only_automation_reads(
-        method: &str,
-        argument: Option<&str>,
-        runs: bool,
-    ) {
-        smol::block_on(async {
-            let fixture = AutomationFixture::default();
-            let path = fixture.script(
-                &fixture.project_scripts(),
-                AUTOMATION_NAME,
-                AUTOMATION_FIELDS,
-                "",
-            );
-            let runtime = fixture.spawn(&[]).await;
-            let (_dir, permissions) =
-                permissions(PermissionsConfig::default(), PermissionMode::Yolo);
-            let mut ctx = stub_ctx_with_permissions(&AgentMode::ReadOnly, permissions);
-            ctx.config.features = FeatureFlags::all();
-            ctx.session_id = Some(fixture.session_id().into());
-            ctx.registry = native_registry(Arc::new(AutomationTool), ToolEffect::Mutating);
-            let gateway = Gateway::new(ctx.clone(), vec![Arc::new(ToolModule::automation(&ctx))]);
-            let reply = invoke(
-                &gateway,
-                ScriptCall {
-                    namespace: Some(AUTOMATION_MODULE.to_owned()),
-                    name: method.to_owned(),
-                    args: argument.into_iter().map(Value::from).collect(),
-                    kwargs: Map::new(),
-                    timeout: None,
-                    key: None,
-                },
-            )
-            .await;
-            assert_eq!(reply.is_ok(), runs, "{reply:?}");
-            if let Err(error) = reply {
-                assert_eq!(error.kind, ScriptErrorKind::Permission);
-                assert!(
-                    error.message.starts_with(READ_ONLY_TOOL_RESTRICTED),
-                    "{error:?}"
-                );
-            }
-            let state = runtime.handle().state();
-            assert!(state.find(AUTOMATION_NAME).unwrap().armed.is_none());
-            assert!(path.exists());
-            runtime.shutdown().await;
-        });
     }
 
     /// Calling a hosted tool directly, at the top level or inside `batch`, names the module call.

@@ -12,6 +12,10 @@ const SESSION_BYTES: usize = 16;
 pub const DEFAULT_LABEL: &str = "script";
 pub const INVALID_LABEL: &str =
     "A sender label needs 1 to 256 bytes of text without control or invisible characters";
+/// How the label of mail an app's handler sends starts, which no script or ingress token takes.
+pub const APP_LABEL_PREFIX: &str = "app:";
+pub const RESERVED_LABEL: &str =
+    "A sender label may not start with `app:`, which marks mail an app sent";
 
 /// Every message under one label shares a session, which groups its direct
 /// messages into one conversation and its arrivals under one rate limit.
@@ -25,8 +29,21 @@ pub(super) fn script_session(label: &str) -> SessionId {
     SessionId::from_bytes(bytes)
 }
 
-/// Validates the name a script sends under, as `--from` spells it.
+/// Validates the name a script or an ingress token sends under, as `--from` spells it. A label
+/// that starts with `app:`, in any case, is an app's and refused.
 pub fn parse_label(label: &str) -> Result<String, String> {
+    let reserved = label
+        .trim_start()
+        .get(..APP_LABEL_PREFIX.len())
+        .is_some_and(|start| start.eq_ignore_ascii_case(APP_LABEL_PREFIX));
+    if reserved {
+        return Err(RESERVED_LABEL.into());
+    }
+    check_label(label)
+}
+
+/// Validates the name any sender from outside every session sends under, an app's among them.
+pub(super) fn check_label(label: &str) -> Result<String, String> {
     if label.is_empty()
         || label.len() > MAX_LABEL_BYTES
         || label
@@ -50,7 +67,7 @@ pub(super) mod tests {
     use tempfile::TempDir;
     use test_case::test_case;
 
-    use super::{INVALID_LABEL, MAX_LABEL_BYTES, parse_label};
+    use super::{INVALID_LABEL, MAX_LABEL_BYTES, RESERVED_LABEL, check_label, parse_label};
     use crate::peers::hub::{
         HubHistory, MailRouter, MemoryMailStore, QUEUED_AT_HUB, RouterOptions, attach_local,
     };
@@ -62,6 +79,7 @@ pub(super) mod tests {
     };
 
     const TEXT: &str = "Nightly build 1042 failed in the parser tests";
+    const APP_LABEL: &str = "app:watch_pr";
     const OTHER_TEXT: &str = "Nightly build 1043 passed";
     const THIRD_TEXT: &str = "Nightly build 1044 is running";
     const TOPIC: &str = "ci.failures";
@@ -359,5 +377,24 @@ pub(super) mod tests {
             parse_label(&"a".repeat(MAX_LABEL_BYTES + 1)).unwrap_err(),
             INVALID_LABEL
         );
+    }
+
+    #[test_case(APP_LABEL ; "an_app_label")]
+    #[test_case("APP:watch_pr" ; "upper_case")]
+    #[test_case(" app:watch_pr" ; "after_a_space")]
+    fn an_app_label_is_reserved_for_apps(label: &str) {
+        assert_eq!(parse_label(label), Err(RESERVED_LABEL.to_owned()));
+        assert_eq!(check_label(label), Ok(label.to_owned()));
+    }
+
+    #[test]
+    fn a_script_cannot_send_as_an_app() {
+        smol::block_on(async {
+            let (_directory, hub, _host) = fixture(&MessagingConfig::default());
+
+            let refused = script(&hub, script_send(APP_LABEL, HANDLE, TEXT)).await;
+
+            assert_eq!(refused.unwrap_err(), RESERVED_LABEL);
+        });
     }
 }

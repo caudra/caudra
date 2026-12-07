@@ -14,11 +14,12 @@ use agent_client_protocol_schema::v1::{
     ForkSessionRequest, ForkSessionResponse, McpServer, Meta, NewSessionRequest, RequestId,
     ResumeSessionResponse, SessionId, SessionInfoUpdate, SessionUpdate,
 };
-use caudra_agent::automation::clock::SystemClock;
 use caudra_agent::headless::{
-    self, AutomationParams, AutopilotParams, HandedSession, InteractiveHandle, InteractiveParams,
+    self, AutopilotParams, HandedSession, HookParams, InteractiveHandle, InteractiveParams,
     PreparedInteractive, TabRuntime,
 };
+use caudra_agent::hooks::clock::SystemClock;
+use caudra_agent::hooks::entry::Frontend;
 use caudra_agent::mcp::elicitor::{ElicitorFactory, QuestionForms};
 use caudra_agent::prompt::ResolvedSlots;
 use caudra_agent::prompt::profile::{BUILTIN_PROFILE_NAME, SystemPromptProfile};
@@ -65,7 +66,7 @@ use crate::restore::{
     Restored, load_history_from, replay, restored, restored_cost, restored_mode, restored_plan,
     restored_usage, stored_bytes, stored_logs, stored_model, stored_spans,
 };
-use crate::server::{Incoming, SharedMcp, TabAutomations, TabMcp, TabParams};
+use crate::server::{Incoming, SharedMcp, TabMcp, TabParams};
 use crate::session::{LiveMode, SessionState, selected_mode_id};
 use crate::translate::META_NAMESPACE;
 use crate::{
@@ -1646,13 +1647,6 @@ fn interactive_params(
     let fast = start.fast && start.model.supports_fast();
     let mode = start.mode.resolver();
     let tab = ctx.tab.as_ref();
-    let TabAutomations {
-        frontend,
-        armings,
-        user_config_dir,
-    } = tab
-        .map(|tab| tab.automation_launch.clone())
-        .unwrap_or_default();
     InteractiveParams {
         model: start.model,
         config: runtime.config.clone(),
@@ -1706,21 +1700,20 @@ fn interactive_params(
         plugin_rules: Arc::clone(&runtime.plugin_rules),
         local_tools,
         mcp_elicitors,
-        automations: runtime
+        hooks: runtime
             .config
             .features
-            .enabled(Feature::Automations)
-            .then(|| AutomationParams {
+            .enabled(Feature::Hooks)
+            .then(|| HookParams {
                 mode: Arc::clone(&mode),
                 fast,
                 config: tab
-                    .and_then(|tab| tab.automations.clone())
-                    .unwrap_or_else(|| runtime.automations.clone()),
+                    .and_then(|tab| tab.hooks.clone())
+                    .unwrap_or_else(|| runtime.hooks.clone()),
                 clock: Arc::new(SystemClock::new()),
-                http: runtime.automation_http.clone(),
-                user_config_dir,
-                frontend,
-                armings,
+                frontend: tab
+                    .and_then(|tab| tab.hook_frontend)
+                    .unwrap_or(Frontend::Sdk),
             }),
         // Engaged only when a client asks; until then the client answers every prompt.
         autopilot: Some(AutopilotParams {

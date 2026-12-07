@@ -98,7 +98,7 @@ unprocessed calls now.
 
 ## Running it on a schedule
 
-An evening scheduled run (an automation, `knowledge-work/caudra/schedules.md`)
+An evening scheduled run (a hook or an app, `knowledge-work/caudra/schedules.md`)
 renders the wrap page and takes only the actions the user set the
 schedule up to take, within the permission rules for its servers' tools; every other call disposition, crm change and reply stays a
 proposal for the human's next turn. When an unattended run left replies

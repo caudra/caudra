@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use caudra_agent::AgentEvent;
-use caudra_agent::automation::clock::{Clock, SystemClock};
+use caudra_agent::hooks::clock::{Clock, SystemClock};
 use caudra_agent::notice::SessionNotice;
 use caudra_agent::notice::credentials::{credential_switch_record, provider_display_name};
 use caudra_config::providers::ProvidersConfig;

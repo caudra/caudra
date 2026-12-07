@@ -1,0 +1,8 @@
+{
+  "tool": "watch",
+  "input": { "repo": "acme/app", "cwd": "/home/alice/app" },
+  "expect": {
+    "result": { "repo": "acme/app", "branch": "main", "cwd": "/home/alice/app" },
+    "state": { "watch": { "repo": "acme/app", "branch": "main", "cwd": "/home/alice/app" } }
+  }
+}

@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use caudra_providers::{
-    AutomationEventOrigin, AutopilotOrigin, ContentBlock, DocumentSource, ImageSource, Message,
+    AutopilotOrigin, ContentBlock, DocumentSource, HookEventOrigin, ImageSource, Message,
     MessageKind, PeerMessageOrigin, ReasoningSource, ResponsesReasoning, Role,
     StandingReminderKind, SteeringOrigin, TaskEventOrigin,
 };
@@ -152,7 +152,8 @@ wire_struct!(
     kind: MessageKind,
     steering: Option<SteeringOrigin>,
     task_event: Option<TaskEventOrigin>,
-    automation_event: Option<AutomationEventOrigin>,
+    #[serde(rename = "automation_event")]
+    hook_event: Option<HookEventOrigin>,
     autopilot_event: Option<AutopilotOrigin>,
     peer_event: Option<PeerMessageOrigin>,
     standing_reminder: Option<StandingReminderKind>,

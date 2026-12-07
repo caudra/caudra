@@ -8,13 +8,10 @@
 //! label. It matches a listing of the bare name or a zone above it, never one of a labelled
 //! address, so labelled addresses reach the issuer through feeds and urlscan.io alone.
 
-use std::{
-    collections::BTreeSet,
-    sync::Arc,
-    time::{Duration, UNIX_EPOCH},
-};
+use std::{collections::BTreeSet, sync::Arc, time::Duration};
 
 use caudra_connect::{api::SuspensionReason, label::Label};
+use jiff::Timestamp;
 use reqwest::header::HeaderValue;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -26,7 +23,7 @@ use url::Url;
 use crate::{
     authority::Authority,
     registry::{AbuseSource, DeviceRecord, Hit, RegistryError},
-    unix_now,
+    rfc3339_seconds, unix_now,
 };
 
 pub const WEB_RISK_BASE: &str = "https://webrisk.googleapis.com/";
@@ -436,10 +433,7 @@ impl AbuseMonitor {
         key: &HeaderValue,
         progress: &UrlscanProgress,
     ) -> Result<Value, MonitorError> {
-        let since =
-            humantime::format_rfc3339_seconds(UNIX_EPOCH + Duration::from_secs(progress.since))
-                .to_string()
-                .replace(':', "\\:");
+        let since = rfc3339_seconds(progress.since).replace(':', "\\:");
         let query = format!(
             "page.domain:*.{} AND date:>{since}",
             self.authority.config().device_zone
@@ -631,8 +625,8 @@ fn web_risk_threats(answer: &Value) -> Vec<&'static str> {
 /// When urlscan.io scanned the page of `result`, in seconds since the epoch.
 fn scan_date(result: &Value) -> Option<u64> {
     let time = result.pointer("/task/time").and_then(Value::as_str)?;
-    let at = humantime::parse_rfc3339_weak(time).ok()?;
-    Some(at.duration_since(UNIX_EPOCH).ok()?.as_secs())
+    let at: Timestamp = time.parse().ok()?;
+    u64::try_from(at.as_second()).ok()
 }
 
 /// The `search_after` parameter that continues a search after the result sorted as `sort`.

@@ -594,7 +594,7 @@ fn commission_mail(
             mode: WireMode::Build,
             permission_mode: PermissionMode::Ask,
             external: false,
-            automation: None,
+            hook: None,
             node: Some(node),
             ingress_token: None,
             external_hold: false,
@@ -1835,8 +1835,8 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    use caudra_automation::event::CommissionOutcome;
     use caudra_config::{InboundPolicy, MessagingConfig};
+    use caudra_hooks::event::CommissionOutcome;
     use caudra_providers::Message;
     use caudra_storage::StateDir;
     use caudra_storage::agents::{

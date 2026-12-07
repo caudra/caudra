@@ -567,7 +567,7 @@ pub(crate) fn runtime_events() -> Vec<(AgentEvent, Value)> {
                 message_id: None,
                 task_event: None,
                 peer_event: None,
-                automation_event: None,
+                hook_event: None,
                 autopilot_event: None,
             },
             json!({"type": "injected", "text": BODY}),
@@ -578,7 +578,7 @@ pub(crate) fn runtime_events() -> Vec<(AgentEvent, Value)> {
                 message_id: Some(FIXTURE_MESSAGE_ID.parse().unwrap()),
                 task_event: None,
                 peer_event: None,
-                automation_event: None,
+                hook_event: None,
                 autopilot_event: None,
             },
             json!({"type": "injected", "text": BODY, "message_id": FIXTURE_MESSAGE_ID}),
@@ -589,7 +589,7 @@ pub(crate) fn runtime_events() -> Vec<(AgentEvent, Value)> {
                 message_id: None,
                 task_event: None,
                 peer_event: Some(screened_peer()),
-                automation_event: None,
+                hook_event: None,
                 autopilot_event: None,
             },
             json!({"type": "injected", "text": BODY, "peer_event": {
@@ -684,7 +684,7 @@ fn oversized_runtime_event_is_readable(_: ()) {
             message_id: None,
             task_event: None,
             peer_event: None,
-            automation_event: None,
+            hook_event: None,
             autopilot_event: None,
         };
         let (outbound, frames) = Outbound::channel();

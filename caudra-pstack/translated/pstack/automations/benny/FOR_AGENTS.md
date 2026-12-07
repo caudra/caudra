@@ -48,7 +48,7 @@ i want two caudra automations that work together in one slack issue channel.
 - models: `<triage, reproduce, code, media review>`
 - status emoji strings: `<seen, reproducing, reproduced, blocked, fixing, failed, pull request opened>`
 - budgets: `<polling, verdict wait, follow-up, repro, rejection, fix>`
-- slack bot token: `BENNY_SLACK_BOT_TOKEN`, with `channels:history` on the source channel
+- slack bot token: `BENNY_SLACK_BOT_TOKEN`, with `channels:history` on the source channel, or `groups:history` when it is private
 
 start from [`configuration.example.yaml`](./templates/configuration.example.yaml) and [`feature-map.example.md`](./skills/reproduce-and-fix-issues/references/feature-map.example.md). copy and fill them under `.caudra/benny/` in the target repository. keep secret values in your environment or the global `.env`.
 
@@ -56,20 +56,15 @@ start from [`configuration.example.yaml`](./templates/configuration.example.yaml
 
 the human enters setup by pointing caudra at this page, `pstack/automations/benny/FOR_AGENTS.md`. do not look for or invoke a benny slash skill.
 
-1. ask which repository will run the automations. setup and the sessions that arm the automations work in that repository.
+1. ask which repository benny works in. setup and the sessions benny opens work in that repository.
 2. treat the pages under `pstack/automations/benny/` as the source pack. never copy them into the target repository.
 3. never overwrite user-owned configuration, feature maps, or routing maps in the target's `.caudra/benny/`. if ownership of an existing file is ambiguous, stop and ask before replacing it.
 4. load `pstack/automations/benny/skills/setup-benny/SKILL.md` with the `skill` tool and follow it.
 
-both automations ship with caudra. with pstack and `experimental.automations` on in my global `caudra.toml`, `/automations` already lists `benny-triage` and `benny-reproduce` as bundled scripts, so there is nothing to write, validate, or trust. a project or user script of the same name replaces the bundled one, so never write one unless i explicitly ask.
+both automations are the `triage` and `reproduce` triggers of pstack's `benny` app, which setup checks out with `apps.checkout("pstack/benny")`, tests, and publishes. they run while `caudra serve` runs with apps on. never write a hook or another app that stands in for either.
 
-when setup is done, tell me to set `BENNY_SLACK_BOT_TOKEN` in my environment or the global `.env` (`~/.config/caudra/.env`) with `channels:history` on the source channel, to forward it to shell commands with `pass = ["BENNY_SLACK_BOT_TOKEN"]` under `[agent.shell_env]` in my global `caudra.toml` or with `/env` when slack goes through `curl`, and to arm them, filled from the configuration:
+before setup tests anything, tell me to set `BENNY_SLACK_BOT_TOKEN` in my environment or the global `.env` (`~/.config/caudra/.env`) with `channels:history` on the source channel, or `groups:history` when it is private, and to add `set = { BENNY_SLACK_BOT_TOKEN = "{env:BENNY_SLACK_BOT_TOKEN}" }` under `[agent.shell_env]` in my global `caudra.toml`, which gives it to the app's triggers and to shell commands.
 
-```text
-/automations arm benny-triage {"channel_id": "C…", "triage_user_id": "U…"}
-/automations arm benny-reproduce {"channel_id": "C…", "triage_user_id": "U…"}
-```
+each automation opens a session whose prompt tells it to load its operational file: `triage` loads `pstack/automations/benny/skills/triage-issue-reports/SKILL.md` and `reproduce` loads `pstack/automations/benny/skills/reproduce-and-fix-issues/SKILL.md`, with the configuration at `.caudra/benny/configuration.yaml` unless i name another path.
 
-each automation's message tells its session to load its operational file: `benny-triage` loads `pstack/automations/benny/skills/triage-issue-reports/SKILL.md` and `benny-reproduce` loads `pstack/automations/benny/skills/reproduce-and-fix-issues/SKILL.md`, with the configuration at the `config_path` arg, `.caudra/benny/configuration.yaml` unless i arm it with another path.
-
-for an existing setup, validate the configuration. i change args by arming again or in the `/automations` inspector. do not create duplicates.
+for an existing setup, validate the configuration. do not create duplicates.

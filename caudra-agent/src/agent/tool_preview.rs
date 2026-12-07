@@ -46,7 +46,7 @@ const PREVIEW_KEYS: &[(&str, &[&str])] = &[
     ("task", &["description"]),
     ("report_to_parent", &["title"]),
     ("skill", &["name"]),
-    ("automation", &["action"]),
+    ("hook", &["action"]),
     ("source_code_context", &["task"]),
     ("source_code_refs", &["symbol"]),
     ("image_generate", &["out"]),

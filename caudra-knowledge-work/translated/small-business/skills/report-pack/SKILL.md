@@ -47,7 +47,7 @@ Publish that briefing as one HTML page per `knowledge-work/caudra/output.md` usi
 
 **Offer the schedule one time, after a run the owner found useful.** Not before — a cadence offered on a pack nobody has seen yet is a subscription pitch.
 
-Ask it plainly: "Want this every Monday morning?" On a yes, save the cadence with the report definition and set up the automation as `knowledge-work/caudra/schedules.md` describes. Confirm it only after it is armed.
+Ask it plainly: "Want this every Monday morning?" On a yes, save the cadence with the report definition and set up the schedule as `knowledge-work/caudra/schedules.md` describes. Confirm it only after it is in place.
 
 Then honor it. Every scheduled run repeats Steps 1 through 3 with no questions, no re-confirmation, and no cadence offer. A scheduled report that asks the owner anything has stopped being scheduled.
 

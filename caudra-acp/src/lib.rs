@@ -63,7 +63,6 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 #[cfg(test)]
 use agent_client_protocol_schema::v1::SessionId;
-use caudra_agent::automation::http::HttpClient;
 use caudra_agent::command::CustomCommand;
 use caudra_agent::peers::PeerHost;
 use caudra_agent::permissions::PluginRuleStore;
@@ -74,7 +73,7 @@ use caudra_agent::session::turn::PromptSlotSource;
 use caudra_agent::tools::ToolRegistry;
 use caudra_agent::{AgentConfig, PermissionsConfig};
 use caudra_config::decisions::DecisionsConfig;
-use caudra_config::{AutomationsConfig, AutopilotConfig, ModelPolicy, SnapshotsConfig};
+use caudra_config::{AutopilotConfig, HooksConfig, ModelPolicy, SnapshotsConfig};
 use caudra_providers::model::Model;
 #[cfg(debug_assertions)]
 use caudra_providers::provider::Provider;
@@ -101,9 +100,7 @@ pub use outbound::ConnectionId;
 pub use owner::{AttachedSession, NativeAttachment, NativeReads, SessionView, StopFence};
 pub use ownership::{NewSession, NewSessionError, OwnerModel};
 pub use policy::{ConnectionPolicy, PolicySource, RemotePolicy};
-pub use server::{
-    AcpHost, ForkRunner, Open, SharedMcp, SharedMcpStart, TabAutomations, TabMcp, TabParams, host,
-};
+pub use server::{AcpHost, ForkRunner, Open, SharedMcp, SharedMcpStart, TabMcp, TabParams, host};
 pub use tabs::{Publication, PublishError, Publisher, TabChannel, TabFuture, TabOpen};
 
 pub struct AcpParams {
@@ -167,13 +164,10 @@ pub struct AcpRuntime {
     pub plugin_rules: Arc<PluginRuleStore>,
     pub registry: Arc<ToolRegistry>,
     pub guard: Option<Box<dyn AcpRuntimeGuard>>,
-    /// The `[automations]` settings of the session's project, used when its features turn
-    /// automations on.
-    pub automations: AutomationsConfig,
+    /// The `[hooks]` settings of the session's project, used when its features turn hooks on.
+    pub hooks: HooksConfig,
     /// The limits every autopilot engagement of the session runs under.
     pub autopilot: AutopilotConfig,
-    /// Sends an automation's `http()`; without one every `http()` fails as unavailable.
-    pub automation_http: Option<Arc<dyn HttpClient>>,
     /// The process's agent messaging, which a local session registers with for the
     /// peer tools and peer wakes.
     pub peer_host: Option<Arc<PeerHost>>,

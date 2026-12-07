@@ -110,7 +110,7 @@ Append the spec to `report-definitions.md` in the project with the date it was c
 
 Tell the owner where the definition was saved. If the file could not be written, say so and return the definition rather than claiming it was saved.
 
-If the owner asked for a cadence, set up the automation as `knowledge-work/caudra/schedules.md` describes. Confirm the cadence only after the automation is armed.
+If the owner asked for a cadence, set up the schedule as `knowledge-work/caudra/schedules.md` describes. Confirm the cadence only after the schedule is in place.
 
 ## After the run
 

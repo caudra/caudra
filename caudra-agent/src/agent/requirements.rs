@@ -569,7 +569,7 @@ mod tests {
             steering: None,
             task_event: None,
             peer_event: None,
-            automation_event: None,
+            hook_event: None,
             autopilot_event: None,
             standing_reminder: None,
             retained_output_refs: Vec::new(),

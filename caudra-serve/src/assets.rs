@@ -37,7 +37,15 @@ const HTTP3_OFFERED: &str = "on";
 const INDEX: &str = "index.html";
 /// Vite names every file here after a hash of its contents.
 const HASHED_DIR: &str = "assets/";
-const SERVER_ROUTES: [&str; 6] = ["/api", "/auth", "/f", "/link", "/mail", "/remote-media"];
+const SERVER_ROUTES: [&str; 7] = [
+    "/api",
+    "/apps",
+    "/auth",
+    "/f",
+    "/link",
+    "/mail",
+    "/remote-media",
+];
 const HASHED: &str = "public, max-age=31536000, immutable";
 const REVALIDATE: &str = "no-cache";
 const READS: &str = "GET, HEAD";
@@ -253,6 +261,15 @@ fn print_asset(relative: &str) -> Option<Asset> {
         content_type: content_type(relative),
         bytes,
     })
+}
+
+/// The bytes of the embedded web UI's file at `relative`, inflated when only its gzip is
+/// embedded.
+pub(crate) fn web_ui_file(relative: &str) -> Option<Bytes> {
+    match WEB_UI.get_file(relative) {
+        Some(file) => Some(Bytes::from_static(file.contents())),
+        None => inflated(WEB_UI.get_file(format!("{relative}{GZIP_SUFFIX}"))?),
+    }
 }
 
 /// What `file` inflates to, from [`INFLATED`].

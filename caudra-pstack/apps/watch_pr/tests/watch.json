@@ -1,0 +1,8 @@
+{
+  "tool": "watch",
+  "input": { "repo": "acme/app", "number": 42, "session": "pr-watch" },
+  "expect": {
+    "result": { "repo": "acme/app", "number": 42, "session": "@pr-watch" },
+    "state": { "pr/acme/app/42": { "repo": "acme/app", "number": 42, "session": "@pr-watch" } }
+  }
+}

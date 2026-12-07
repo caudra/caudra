@@ -1,5 +1,5 @@
 //! The values the slash palette offers for a slot whose source only the app
-//! can read: the session's tasks, runs, automations, and the model's
+//! can read: the session's tasks, runs, hooks, and the model's
 //! thinking levels.
 
 use caudra_docs::Library;
@@ -52,7 +52,7 @@ impl App {
                 values.extend(self.shell_values());
                 values
             }
-            Source::Automations => self.automation_values(),
+            Source::Hooks => self.hook_values(),
             Source::DocsAddresses => docs_addresses(self.docs_modal.library()),
             Source::PeerReviewed
             | Source::PeerTopics
@@ -103,19 +103,19 @@ impl App {
             .collect()
     }
 
-    fn automation_values(&self) -> Vec<SourceValue> {
-        let Some(state) = self.automation_state() else {
+    fn hook_values(&self) -> Vec<SourceValue> {
+        let Some(state) = self.hook_state() else {
             return Vec::new();
         };
         state
-            .automations
+            .hooks
             .iter()
-            .map(|automation| {
-                let armed = match automation.armed {
+            .map(|hook| {
+                let armed = match hook.armed {
                     Some(_) => ARMED,
                     None => DISARMED,
                 };
-                SourceValue::new(&automation.name, armed)
+                SourceValue::new(&hook.name, armed)
             })
             .collect()
     }

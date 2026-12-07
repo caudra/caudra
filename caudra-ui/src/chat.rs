@@ -43,8 +43,8 @@ use caudra_config::{ToolOutputLines, UiConfig};
 use caudra_lua::WinView;
 use caudra_providers::calibration;
 use caudra_providers::{
-    AutomationEventOrigin, HistoryItem, HistoryItemKind, ItemId, MessageId, ReasoningSource,
-    TokenScale, UserOrigin,
+    HistoryItem, HistoryItemKind, HookEventOrigin, ItemId, MessageId, ReasoningSource, TokenScale,
+    UserOrigin,
 };
 use caudra_storage::engine_decisions::{StoredDecisionAnchor, StoredEngineDecision};
 use caudra_storage::usage_ledger::LedgerPurpose;
@@ -433,7 +433,7 @@ impl Chat {
             | AgentEvent::SubagentFinished { .. }
             | AgentEvent::Autopilot(_)
             | AgentEvent::SessionState(_)
-            | AgentEvent::Automation(_) => {}
+            | AgentEvent::Hook(_) => {}
             AgentEvent::Decision(note) => match self.show_decisions {
                 true => self.place_decision(*note),
                 false => self
@@ -1073,8 +1073,8 @@ impl Chat {
     }
 
     /// The firing whose delivery a click at `row` landed on.
-    pub(crate) fn automation_hit_at(&self, row: u16, area: Rect) -> Option<AutomationEventOrigin> {
-        self.messages_panel.automation_hit_at(row, area)
+    pub(crate) fn hook_hit_at(&self, row: u16, area: Rect) -> Option<HookEventOrigin> {
+        self.messages_panel.hook_hit_at(row, area)
     }
 
     pub(crate) fn commission_hit_at(&self, row: u16, area: Rect) -> Option<WatchRequest> {
@@ -2122,12 +2122,11 @@ pub(crate) mod tests {
     const DELIVERY_PREVIEW: &str =
         "First useful line.\nResult truncated; tool_output calm-blue-wren";
     const DELIVERY_UNICODE: &str = "調査の結果は正常です。界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界";
-    const AUTOMATION_NAME: &str = "ci-watch";
-    const AUTOMATION_FIRE_ID: &str = "fire-quiet-otter";
-    const AUTOMATION_SEQ: u32 = 2;
-    const AUTOMATION_TEXT: &str = "The nightly build failed on main.";
-    const AUTOMATION_FRAMED: &str =
-        "<automation name=\"ci-watch\">The nightly build failed on main.</automation>";
+    const HOOK_NAME: &str = "ci-watch";
+    const HOOK_FIRE_ID: &str = "fire-quiet-otter";
+    const HOOK_SEQ: u32 = 2;
+    const HOOK_TEXT: &str = "The nightly build failed on main.";
+    const HOOK_FRAMED: &str = "<hook name=\"ci-watch\">The nightly build failed on main.</hook>";
     const TODO_TEXT: &str = "Verify the task-local todo list";
     const TODO_CALL: &str = "todo-update";
     const BLANK_USER_TEXT: &str = " \t\n";
@@ -3472,7 +3471,7 @@ pub(crate) mod tests {
                     message_id: None,
                     task_event: None,
                     peer_event: None,
-                    automation_event: None,
+                    hook_event: None,
                     autopilot_event: None,
                 },
                 None,
@@ -3508,7 +3507,7 @@ pub(crate) mod tests {
                 message_id: None,
                 task_event: None,
                 peer_event: None,
-                automation_event: None,
+                hook_event: None,
                 autopilot_event: None,
             },
             None,
@@ -3586,7 +3585,7 @@ pub(crate) mod tests {
                 message_id: None,
                 task_event: None,
                 peer_event: Some(origin.clone()),
-                automation_event: None,
+                hook_event: None,
                 autopilot_event: None,
             },
             None,
@@ -3657,7 +3656,7 @@ pub(crate) mod tests {
                 message_id: None,
                 task_event: Some(origin.clone()),
                 peer_event: None,
-                automation_event: None,
+                hook_event: None,
                 autopilot_event: None,
             },
             None,
@@ -3756,7 +3755,7 @@ pub(crate) mod tests {
                 message_id: None,
                 task_event: origin,
                 peer_event: None,
-                automation_event: None,
+                hook_event: None,
                 autopilot_event: None,
             },
             None,
@@ -3782,21 +3781,21 @@ pub(crate) mod tests {
 
     #[test_case(40 ; "narrow")]
     #[test_case(127 ; "wide")]
-    fn automation_delivery_live_and_reloaded_rows_agree_and_name_the_firing(width: u16) {
-        let origin = AutomationEventOrigin {
-            automation: AUTOMATION_NAME.into(),
-            fire_id: AUTOMATION_FIRE_ID.into(),
-            seq: AUTOMATION_SEQ,
+    fn hook_delivery_live_and_reloaded_rows_agree_and_name_the_firing(width: u16) {
+        let origin = HookEventOrigin {
+            hook: HOOK_NAME.into(),
+            fire_id: HOOK_FIRE_ID.into(),
+            seq: HOOK_SEQ,
         };
         let mut live = chat();
         live.show_reminders = false;
         live.handle_event(
             AgentEvent::Injected {
-                text: AUTOMATION_TEXT.into(),
+                text: HOOK_TEXT.into(),
                 message_id: None,
                 task_event: None,
                 peer_event: None,
-                automation_event: Some(origin.clone()),
+                hook_event: Some(origin.clone()),
                 autopilot_event: None,
             },
             None,
@@ -3815,26 +3814,26 @@ pub(crate) mod tests {
             })
             .collect();
         let shown = rows.concat();
-        assert_eq!(shown.matches(AUTOMATION_NAME).count(), 1, "{shown}");
-        assert!(!shown.contains(AUTOMATION_FIRE_ID), "{shown}");
+        assert_eq!(shown.matches(HOOK_NAME).count(), 1, "{shown}");
+        assert!(!shown.contains(HOOK_FIRE_ID), "{shown}");
         let heading = rows
             .iter()
-            .position(|line| line.contains(AUTOMATION_NAME))
+            .position(|line| line.contains(HOOK_NAME))
             .unwrap() as u16;
-        let last_word = AUTOMATION_TEXT.rsplit(' ').next().unwrap();
+        let last_word = HOOK_TEXT.rsplit(' ').next().unwrap();
         let body = rows
             .iter()
             .rposition(|line| line.contains(last_word))
             .unwrap() as u16;
         assert!(body > heading, "{shown}");
         for row in [heading, body] {
-            assert_eq!(live.automation_hit_at(row, area), Some(origin.clone()));
+            assert_eq!(live.hook_hit_at(row, area), Some(origin.clone()));
         }
         assert_eq!(live.task_hit_at(heading, area), None);
 
         let message = Message {
-            display_text: Some(AUTOMATION_TEXT.into()),
-            ..Message::automation_observation(AUTOMATION_FRAMED.into(), origin.clone())
+            display_text: Some(HOOK_TEXT.into()),
+            ..Message::hook_observation(HOOK_FRAMED.into(), origin.clone())
         };
         let encoded = serde_json::to_value(message).unwrap();
         let restored: Message = serde_json::from_value(encoded).unwrap();
@@ -3849,15 +3848,15 @@ pub(crate) mod tests {
         assert_eq!(display.len(), 1);
         assert_eq!(
             display[0].role,
-            DisplayRole::AutomationDelivery(Box::new(origin.clone()))
+            DisplayRole::HookDelivery(Box::new(origin.clone()))
         );
-        assert_eq!(display[0].text, AUTOMATION_TEXT);
+        assert_eq!(display[0].text, HOOK_TEXT);
         live.load_messages(display);
         terminal
             .draw(|frame| live.view(frame, area, false, false))
             .unwrap();
         assert_eq!(terminal.backend().buffer(), &before);
-        assert_eq!(live.automation_hit_at(heading, area), Some(origin));
+        assert_eq!(live.hook_hit_at(heading, area), Some(origin));
     }
 
     /// The exact shape of a fresh session: the environment and the mode are
@@ -4382,7 +4381,7 @@ pub(crate) mod tests {
                 message_id: None,
                 task_event: None,
                 peer_event: None,
-                automation_event: None,
+                hook_event: None,
                 autopilot_event: None,
             },
             None,
@@ -4587,7 +4586,7 @@ pub(crate) mod tests {
                 message_id: None,
                 task_event: None,
                 peer_event: None,
-                automation_event: None,
+                hook_event: None,
                 autopilot_event: Some(autopilot_origin()),
             },
             None,

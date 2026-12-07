@@ -24,7 +24,7 @@ workcell-syntax-runtime = { workspace = true }
 workspace-hack.workspace = true
 
 [dev-dependencies]
-caudra-automation = { workspace = true }
+caudra-apps = { workspace = true }
 tempfile = { workspace = true }
 test-case = { workspace = true }
 

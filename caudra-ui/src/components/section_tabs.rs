@@ -24,13 +24,6 @@ pub(crate) trait SectionTab: Copy + Eq + 'static {
 
     fn label(self) -> &'static str;
 
-    fn index(self) -> usize {
-        Self::ALL
-            .iter()
-            .position(|tab| *tab == self)
-            .unwrap_or_default()
-    }
-
     /// The section a digit key names, counting from one, with `0` for the tenth.
     fn from_digit(digit: char) -> Option<Self> {
         digit_index(digit).and_then(|index| Self::ALL.get(index).copied())
@@ -204,7 +197,8 @@ mod tests {
     fn only_the_hovered_tab_changes_style() {
         let area = Rect::new(0, 0, NAMED_WIDTH, 1);
         let (plain, hits) = tab_strip(Tab::First, None, area);
-        let (second, _) = hits[Tab::Second.index()];
+        let second_index = Tab::ALL.iter().position(|tab| *tab == Tab::Second).unwrap();
+        let (second, _) = hits[second_index];
 
         let (hovered, _) = tab_strip(Tab::First, Some(Position::new(second.x, second.y)), area);
 

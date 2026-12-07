@@ -1,0 +1,30 @@
+{
+  "tool": "configure",
+  "input": { "channel": "C0123456789", "triage_user": "U0123456789", "cwd": "/path/to/repository", "lookback_hours": 48 },
+  "state": {
+    "config": {
+      "channel": "C0123456789",
+      "triage_user": "U0123456789",
+      "cwd": "/path/to/repository",
+      "config_path": ".caudra/benny/configuration.yaml",
+      "lookback_hours": 24,
+      "since": 1767000000
+    },
+    "triage/cursor": "1767220000.000100",
+    "reproduce/threads": [{ "ts": "1767100000.000100", "at": 1767100000, "checked": 1767200000 }]
+  },
+  "expect": {
+    "state": {
+      "config": {
+        "channel": "C0123456789",
+        "triage_user": "U0123456789",
+        "cwd": "/path/to/repository",
+        "config_path": ".caudra/benny/configuration.yaml",
+        "lookback_hours": 48,
+        "since": 1767000000
+      },
+      "triage/cursor": "1767220000.000100",
+      "reproduce/threads": [{ "ts": "1767100000.000100", "at": 1767100000, "checked": 1767200000 }]
+    }
+  }
+}

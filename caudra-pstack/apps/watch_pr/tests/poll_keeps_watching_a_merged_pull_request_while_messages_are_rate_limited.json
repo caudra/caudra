@@ -1,0 +1,25 @@
+{
+  "trigger": "poll",
+  "state": {
+    "pr/acme/app/42": { "repo": "acme/app", "number": 42, "session": "@pr-watch" }
+  },
+  "connections": [
+    {
+      "role": "github",
+      "request": { "method": "GET", "path": "repos/acme/app/pulls/42" },
+      "response": {
+        "json": { "state": "closed", "merged": true }
+      }
+    }
+  ],
+  "messages": [
+    { "status": "rate_limited" }
+  ],
+  "expect": {
+    "result": "acme/app#42: merged, but the message was rate_limited",
+    "notifications": [],
+    "state": {
+      "pr/acme/app/42": { "repo": "acme/app", "number": 42, "session": "@pr-watch" }
+    }
+  }
+}

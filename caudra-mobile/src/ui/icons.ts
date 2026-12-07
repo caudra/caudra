@@ -161,7 +161,7 @@ export const icons = {
   retry: RotateCcwIcon,
   fork: GitForkIcon,
   revert: Undo2Icon,
-  automation: RepeatIcon,
+  hooks: RepeatIcon,
   add: PlusIcon,
   refresh: RefreshCwIcon,
   sendTest: SendIcon,

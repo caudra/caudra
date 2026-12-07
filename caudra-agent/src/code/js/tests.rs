@@ -84,6 +84,8 @@ const SOURCE_CHANGED: &str = "the script changed since this run started";
 const UNAWAITED_CALL: &str = "unawaited";
 const BUSY_CALL: &str = "busy";
 const FIRST_CALL: CallId = CallId(0);
+const BOUND_FIRST: &str = "first";
+const BOUND_SECOND: &str = "second";
 const NO_ARGUMENTS: &str = r#"{"args":[]}"#;
 const BUSY_LOOP: &str = "while (true) {}";
 const NOT_STOPPED: &str = "the cancelled run did not stop";
@@ -1349,6 +1351,23 @@ fn a_call_named_on_a_namespace_is_checked_against_the_start(
         }
         None => assert_eq!((settled, calls.queued.len()), (None, 1)),
     }
+}
+
+/// A binding no namespace holds, as a shadowed app's, is gone once bound otherwise or dropped.
+#[test_case(Some(json!(BOUND_FIRST)), false ; "bound_as_it_was")]
+#[test_case(Some(json!(BOUND_SECOND)), true ; "bound_otherwise")]
+#[test_case(None, true ; "dropped")]
+fn a_binding_outside_the_namespaces_is_checked_against_the_start(now: Option<Value>, gone: bool) {
+    let started = BTreeMap::from([(EXTRA.to_owned(), json!(BOUND_FIRST))]);
+    let bound = now
+        .map(|binding| BTreeMap::from([(EXTRA.to_owned(), binding)]))
+        .unwrap_or_default();
+    assert_eq!(
+        gone_since(&[], &started, &[], &bound),
+        gone.then(|| EXTRA.to_owned())
+            .into_iter()
+            .collect::<Vec<_>>()
+    );
 }
 
 /// A context whose gateway runs snippets on the installed runtime, with `stub` an MCP server.

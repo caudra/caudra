@@ -1,6 +1,5 @@
 pub(crate) mod attach_picker;
 pub(crate) mod audit_log;
-pub(crate) mod automation_inspector;
 pub(crate) mod autopilot_panel;
 pub(crate) mod card_decisions;
 pub(crate) mod changelog_modal;
@@ -27,6 +26,7 @@ pub(crate) mod form;
 pub(crate) mod gauge;
 pub(crate) mod goal_panel;
 pub(crate) mod help_modal;
+pub(crate) mod hooks_modal;
 pub(crate) mod image_viewer;
 pub mod input;
 pub(crate) mod json_text;
@@ -126,7 +126,7 @@ use caudra_providers::copilot_auth::CopilotIdentity;
 use caudra_providers::credentials::Reroute;
 use caudra_providers::model_registry::Binding;
 use caudra_providers::{
-    AutomationEventOrigin, COUNT_SUFFIXES, HistoryItem, ItemId, ModelPurpose, PeerMessageOrigin,
+    COUNT_SUFFIXES, HistoryItem, HookEventOrigin, ItemId, ModelPurpose, PeerMessageOrigin,
     TaskEventOrigin, compact_count,
 };
 use caudra_storage::active_endpoint::EndpointSelection;
@@ -1522,8 +1522,8 @@ impl DisplayMessage {
         Self::new(role, text)
     }
 
-    pub(crate) fn automation(text: String, origin: AutomationEventOrigin) -> Self {
-        Self::new(DisplayRole::AutomationDelivery(Box::new(origin)), text)
+    pub(crate) fn hook(text: String, origin: HookEventOrigin) -> Self {
+        Self::new(DisplayRole::HookDelivery(Box::new(origin)), text)
     }
 
     pub(crate) fn autopilot(text: String) -> Self {
@@ -1560,7 +1560,7 @@ impl DisplayMessage {
     pub(crate) fn injected_row(row: InjectedRow) -> Self {
         match row.origin {
             InjectedOrigin::Peer(origin) => Self::peer(&row.text, origin),
-            InjectedOrigin::Automation(origin) => Self::automation(row.text, origin),
+            InjectedOrigin::Hook(origin) => Self::hook(row.text, origin),
             InjectedOrigin::Autopilot => Self::autopilot(row.text),
             InjectedOrigin::Task(origin) => Self::injected(row.text, Some(origin)),
             InjectedOrigin::Reminder => Self::injected(row.text, None),
@@ -1697,9 +1697,9 @@ pub enum DisplayRole {
     /// something a model or a person said.
     Notice,
     TaskDelivery(Box<TaskEventOrigin>),
-    /// What an automation's firing gave the model. The heading names the
-    /// automation, and a click anywhere on the row opens the firing.
-    AutomationDelivery(Box<AutomationEventOrigin>),
+    /// What a hook's firing gave the model. The heading names the
+    /// hook, and a click anywhere on the row opens the firing.
+    HookDelivery(Box<HookEventOrigin>),
     PeerMessage(Box<PeerMessageOrigin>),
     /// A message the harness wrote into the conversation. Unlike a notice it
     /// has a body worth reading, so it collapses to its heading and opens on a
@@ -1775,7 +1775,7 @@ impl DisplayRole {
             | DisplayRole::Done
             | DisplayRole::Notice
             | DisplayRole::TaskDelivery(_)
-            | DisplayRole::AutomationDelivery(_)
+            | DisplayRole::HookDelivery(_)
             | DisplayRole::PeerMessage(_)
             | DisplayRole::Autopilot
             | DisplayRole::GoalEvaluation(..) => true,

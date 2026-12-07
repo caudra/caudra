@@ -10,8 +10,8 @@ use test_case::test_case;
 use super::{Call, SourceMap, TYPESCRIPT_SNAPSHOT, lock, typescript_image};
 use crate::engine::{Origin, initialized};
 use crate::{
-    Category, Checker, Diagnostic, Error, Image, Limits, Location, Phase, PhaseSink, RunOptions,
-    Runtime, State, Stop,
+    Category, Checker, Diagnostic, Error, Image, Limits, Location, ModuleEmit, Phase, PhaseSink,
+    RunOptions, Runtime, State, Stop,
 };
 
 const API: &str = include_str!("test_api.d.ts");
@@ -524,5 +524,141 @@ fn timing_smoke() {
         "compile {compile:?}; cold load + prepare + first check {cold:?}; \
          restore + check {check:?}; restore + check + strip {check_and_strip:?}; \
          restore + strip {strip:?}; restore + check + strip (lib-heavy snippet) {clean:?}"
+    );
+}
+
+const GREETING_TSX: &str = r#"import { Button } from "@caudra/app-ui";
+import { useState } from "react";
+import type { Props } from "./types.js";
+import { label } from "./label.js";
+export { shout } from "../shout.js";
+export type { Other } from "./other.js";
+
+export default function Greeting({ name }: Props) {
+  const [count, setCount] = useState<number>(0);
+  return <Button onClick={() => setCount(count + 1)}>{label(name)} {count}</Button>;
+}
+"#;
+const LAZY_TSX: &str = "const page = \"./page.js\";\nexport const load = () => import(page);\nexport const known = () => import(\"./known.js\");\n";
+const PRAGMA_TSX: &str =
+    "/** @jsxImportSource preact */\nexport default function App() { return <div />; }\n";
+const JSX_RUNTIME: &str = "react/jsx-runtime";
+const UNCLOSED_ELEMENT: u32 = 17008;
+const TOKEN_EXPECTED: u32 = 1005;
+/// Far past any one module, so only the deadline a test sets stops one.
+const COMPILE_TIME: Duration = Duration::from_secs(60);
+
+/// An import's specifier, when it names one, and its line and column, when the source has it.
+type Specifier<'a> = (Option<&'a str>, Option<(u32, u32)>);
+
+fn transpile(path: &str, source: &str) -> ModuleEmit {
+    CHECKER
+        .transpile_tsx(path, source, COMPILE_TIME, &quiet())
+        .expect("transpile the module")
+}
+
+fn specifiers(emit: &ModuleEmit) -> Vec<Specifier<'_>> {
+    emit.imports
+        .iter()
+        .map(|import| {
+            (
+                import.specifier.as_deref(),
+                import
+                    .location
+                    .as_ref()
+                    .map(|location| (location.line, location.column)),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn tsx_compiles_to_a_module_on_the_automatic_jsx_runtime() {
+    let emit = transpile("ui/index.tsx", GREETING_TSX);
+    assert_eq!(emit.diagnostics, []);
+    assert!(emit.default_export);
+    let javascript = emit.javascript.as_deref().expect("javascript");
+    assert!(
+        javascript.contains(&format!("from \"{JSX_RUNTIME}\"")),
+        "{javascript}"
+    );
+    assert!(!javascript.contains("<Button"), "{javascript}");
+    assert!(!javascript.contains("./types.js"), "{javascript}");
+    assert_eq!(
+        specifiers(&emit),
+        [
+            (Some(JSX_RUNTIME), None),
+            (Some("@caudra/app-ui"), Some((1, 24))),
+            (Some("react"), Some((2, 26))),
+            (Some("./label.js"), Some((4, 23))),
+            (Some("../shout.js"), Some((5, 23))),
+        ]
+    );
+}
+
+#[test]
+fn a_computed_dynamic_import_has_no_specifier() {
+    let emit = transpile("ui/lazy.ts", LAZY_TSX);
+    assert_eq!(emit.diagnostics, []);
+    assert!(!emit.default_export);
+    assert_eq!(
+        specifiers(&emit),
+        [(None, Some((2, 27))), (Some("./known.js"), Some((3, 28)))]
+    );
+}
+
+#[test]
+fn a_jsx_import_source_pragma_is_where_its_runtime_is_loaded() {
+    let emit = transpile("ui/index.tsx", PRAGMA_TSX);
+    assert_eq!(
+        specifiers(&emit),
+        [(Some("preact/jsx-runtime"), Some((1, 1)))]
+    );
+}
+
+#[test_case("ui/broken.tsx", "export default function A() { return <div>; }", UNCLOSED_ELEMENT ; "unclosed_element")]
+#[test_case("ui/plain.ts", "export default () => <div />;", TOKEN_EXPECTED ; "jsx_in_a_ts_file")]
+fn a_syntax_error_stops_the_module_at_its_location(path: &str, source: &str, code: u32) {
+    let emit = transpile(path, source);
+    assert_eq!(emit.javascript, None);
+    let first = emit.diagnostics.first().expect("a diagnostic");
+    assert_eq!(first.category, Category::Error);
+    assert_eq!(first.code, code, "{first}");
+    assert_eq!(
+        first.location.as_ref().map(|location| location.line),
+        Some(1)
+    );
+}
+
+#[test_case("export { Greeting as default } from \"./greeting.js\";" ; "a_re_export")]
+#[test_case("export default class extends Object {}" ; "a_class")]
+#[test_case("const value = 1;\nexport default value;" ; "an_expression")]
+fn every_form_of_default_export_counts(source: &str) {
+    assert!(transpile("ui/index.tsx", source).default_export);
+}
+
+#[test_case("export default interface Props { name: string }" ; "an_interface")]
+#[test_case("type Props = { name: string };\nexport type { Props as default };" ; "a_type_re_export")]
+fn a_default_export_of_a_type_only_is_none(source: &str) {
+    assert!(!transpile("ui/index.tsx", source).default_export);
+}
+
+#[test]
+fn an_import_the_emitted_module_drops_loads_nothing() {
+    let emit = transpile(
+        "ui/index.tsx",
+        "import { type Props } from \"./types.js\";\nexport const name = (props: Props) => props;\n",
+    );
+    assert_eq!(specifiers(&emit), []);
+}
+
+#[test]
+fn a_compile_past_its_deadline_stops() {
+    let error = CHECKER
+        .transpile_tsx("ui/index.tsx", GREETING_TSX, Duration::ZERO, &quiet())
+        .unwrap_err();
+    assert!(
+        matches!(error, Error::CheckerStopped(crate::Termination::WallTime)),
+        "{error:?}"
     );
 }

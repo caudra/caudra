@@ -21,7 +21,7 @@ import {
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react"
 
 import {
-  AUTOMATION_FEATURE,
+  HOOK_FEATURE,
   AUTOPILOT_FEATURE,
   GOAL_FEATURE,
   GOAL_STATE_FEATURE,
@@ -30,11 +30,13 @@ import {
   RETRY_NOW_FEATURE,
   UNREVERT_FEATURE,
   REVERT_AT_FEATURE,
-  automationList,
+  firingLine,
+  firingList,
+  hookState,
   unseenFailures,
   type ActiveGoal,
-  type AutomationEntry,
   type GoalState,
+  type HookFiring,
 } from "@/acp/controls"
 import { DENSITIES, DENSITY_GROUP, DENSITY_LABELS, DENSITY_NOTES, setDensity, useDensity } from "#web/chat/density"
 import { SidePanel, SidePanelBody } from "#web/components/side-panel"
@@ -44,9 +46,12 @@ import { ListCard, RowMenu, type RowAction } from "#web/components/surfaces/list
 import { StatusPill, stateTone } from "#web/components/surfaces/status-pill"
 import {
   ARM_LABEL,
-  AUTOMATIONS_LABEL,
-  AUTOMATIONS_PAUSED_TEXT,
-  AUTOMATIONS_RESUMED_TEXT,
+  HISTORY_LABEL,
+  HOOK_RULE,
+  HOOK_STATES,
+  HOOKS_LABEL,
+  HOOKS_PAUSED_TEXT,
+  HOOKS_RESUMED_TEXT,
   AUTOPILOT_HINT,
   AUTOPILOT_LABEL,
   AUTOPILOT_SETS_GOAL,
@@ -73,14 +78,14 @@ import {
   goalStatus,
   lastCheckText,
   UNDO_REVERT_LABEL,
+  NO_FIRINGS,
+  NO_HOOKS,
 } from "@/controls/model"
 import {
-  AUTOMATION_STATES,
   CLEAR_GOAL_DETAIL,
   CLEAR_GOAL_TITLE,
   CONTROLS_DETAIL,
   GOAL_ACTIONS,
-  NO_AUTOMATIONS,
   setAtText,
 } from "#web/controls/model"
 import type { ControlsSection } from "#web/controls/button"
@@ -96,7 +101,7 @@ import { chatOpenFor, controlsOf, sessionFeatures, useApp } from "@/store"
 
 type Act = (request: () => Promise<string | null>) => void
 
-const SECTION_TITLES: Record<ControlsSection, string> = { automations: AUTOMATIONS_LABEL }
+const SECTION_TITLES: Record<ControlsSection, string> = { hooks: HOOKS_LABEL }
 
 function goalTone(goal: ActiveGoal) {
   if (goal.phase === "stalled") return "error"
@@ -386,53 +391,69 @@ function GoalControls({ sessionId, ready, goal, autopilot, synced }: { sessionId
   )
 }
 
-function AutomationControls({ sessionId, ready }: { sessionId: string; ready: boolean }) {
-  const automationControl = useApp((state) => state.automationControl)
-  const sawFailures = useApp((state) => state.sawAutomationFailures)
-  const unseen = useApp((state) => unseenFailures(controlsOf(state, sessionId).automations))
+function HookControls({ sessionId, ready }: { sessionId: string; ready: boolean }) {
+  const hookControl = useApp((state) => state.hookControl)
+  const sawFailures = useApp((state) => state.sawHookFailures)
+  const unseen = useApp((state) => unseenFailures(controlsOf(state, sessionId).hooks))
+  const entries = useApp((state) => controlsOf(state, sessionId).hooks.entries)
   useEffect(() => {
     if (unseen > 0) sawFailures(sessionId)
   }, [unseen, sawFailures, sessionId])
-  const [entries, setEntries] = useState<AutomationEntry[] | null>(null)
+  const [history, setHistory] = useState<{ name: string; firings: HookFiring[] } | null>(null)
   const { said, pending, run } = useControl()
   const list = useCallback(async () => {
-    setEntries(automationList(await automationControl(sessionId, { action: "list" })))
+    await hookControl(sessionId, { action: "list" })
     return null
-  }, [automationControl, sessionId])
+  }, [hookControl, sessionId])
   useEffect(() => {
     if (ready) void run(list)
   }, [ready, run, list])
-  function act(request: Parameters<typeof automationControl>[1], done: string | null = null) {
+  function act(request: Parameters<typeof hookControl>[1], done: string | null = null) {
     void run(async () => {
-      await automationControl(sessionId, request)
+      await hookControl(sessionId, request)
       await list()
       return done
     })
   }
+  function showHistory(name: string) {
+    void run(async () => {
+      setHistory({ name, firings: firingList(await hookControl(sessionId, { action: "history", name })) })
+      return null
+    })
+  }
   const disabled = !ready || pending
   return (
-    <ControlSection icon={ZapIcon} title={AUTOMATIONS_LABEL} action={
+    <ControlSection icon={ZapIcon} title={HOOKS_LABEL} action={
       Boolean(entries?.length) && (
-        <RowMenu label="Automation actions" actions={[
-          { label: PAUSE_ALL_LABEL, icon: PauseIcon, disabled, onSelect: () => act({ action: "pause" }, AUTOMATIONS_PAUSED_TEXT) },
-          { label: RESUME_ALL_LABEL, icon: PlayIcon, disabled, onSelect: () => act({ action: "resume" }, AUTOMATIONS_RESUMED_TEXT) },
+        <RowMenu label="Hook actions" actions={[
+          { label: PAUSE_ALL_LABEL, icon: PauseIcon, disabled, onSelect: () => act({ action: "pause" }, HOOKS_PAUSED_TEXT) },
+          { label: RESUME_ALL_LABEL, icon: PlayIcon, disabled, onSelect: () => act({ action: "resume" }, HOOKS_RESUMED_TEXT) },
         ]} />
       )
     }>
       <SaidLine said={said} />
-      {entries?.length === 0 && <EmptyState compact>{NO_AUTOMATIONS}</EmptyState>}
+      {entries?.length === 0 && <EmptyState compact>{NO_HOOKS} {HOOK_RULE}</EmptyState>}
       {entries !== null && entries.length > 0 && (
         <ul className="flex flex-col gap-1.5">
-          {entries.map((entry) => (
-            <ListCard key={entry.name} icon={ZapIcon} title={entry.name} data-testid="automation"
-              meta={<span className="min-w-0 break-words">{entry.description}</span>}
-              pills={<StatusPill size="sm" tone={entry.armed === null ? "muted" : "ok"} label={entry.armed === null ? AUTOMATION_STATES.off : AUTOMATION_STATES.armed} />}
+          {entries.map((entry) => {
+            const { kind, reason } = hookState(entry)
+            return (
+            <ListCard key={entry.name} icon={ZapIcon} title={entry.name} data-testid="hook"
+              meta={<span className="min-w-0 break-words">{reason ?? entry.description}</span>}
+              pills={<StatusPill size="sm" tone={HOOK_STATES[kind].tone} label={HOOK_STATES[kind].label} />}
               menu={<RowMenu label={`Actions for ${entry.name}`} actions={[{
                 label: entry.armed === null ? ARM_LABEL : DISARM_LABEL, icon: entry.armed === null ? PowerIcon : PowerOffIcon, disabled,
                 onSelect: () => act({ action: entry.armed === null ? "arm" : "disarm", name: entry.name }),
-              }]} />}
-            />
-          ))}
+              }, { label: HISTORY_LABEL, icon: HistoryIcon, disabled, onSelect: () => showHistory(entry.name) }]} />}
+            >
+              {history?.name === entry.name && (
+                <ul className="flex flex-col gap-0.5 text-xs text-muted-foreground" data-testid="hook-history">
+                  {history.firings.length === 0 ? <li>{NO_FIRINGS}</li> : history.firings.map((firing) => <li key={firing.fire_id}>{firingLine(firing)}</li>)}
+                </ul>
+              )}
+            </ListCard>
+            )
+          })}
         </ul>
       )}
     </ControlSection>
@@ -519,7 +540,7 @@ export default function ControlsPanel({ sessionId, section, close }: { sessionId
             <LiveSwitch sessionId={sessionId} ready={ready} />
           </ControlSection>
         )}
-        {has(AUTOMATION_FEATURE) && <AutomationControls sessionId={sessionId} ready={ready} />}
+        {has(HOOK_FEATURE) && <HookControls sessionId={sessionId} ready={ready} />}
         {has(UNREVERT_FEATURE) && (!has(REVERT_AT_FEATURE) || pendingRevert) && <Unrevert sessionId={sessionId} ready={ready} />}
         <DensityControl sessionId={sessionId} />
       </SidePanelBody>

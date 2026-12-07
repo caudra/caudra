@@ -56,7 +56,7 @@ While [autopilot](/docs/autopilot/) decides a prompt, question, or plan for
 you, the pane reads as `working`. When autopilot leaves one to you, the pane
 reads as `blocked`, with the kind `permission` for a permission prompt and
 `question` for a question or a plan. The end of autopilot stays an explicit
-notification, like automation `notify()`.
+notification, like a hook's `notify()`.
 
 Status messages are fixed, generic text. They contain no prompt or response
 content, tool arguments, or error details. This privacy guarantee applies to
@@ -83,7 +83,7 @@ focus. OSC 9 uses these messages:
 - `Authentication required` when authentication needs attention.
 - `Question requested` for a question prompt.
 - `Plan ready` when a plan is ready.
-- `automation <name>: <text>` when an [automation](/docs/automations/#actions)
+- `hook <name>: <text>` when a [hook](/docs/hooks/#handlers)
   calls `notify()`, with the text cut to 200 characters. The status bar flashes
   it too.
 - `Autopilot needs you: <kind>` when [autopilot](/docs/autopilot/) leaves a
@@ -92,12 +92,12 @@ focus. OSC 9 uses these messages:
 - `Autopilot ended: <reason>` when autopilot ends, such as `goal met` or
   `continuation limit reached`. An end caused by an error reads as `error`.
 
-Automation `notify()` and the end of autopilot remain explicit notifications
+A hook's `notify()` and the end of autopilot remain explicit notifications
 through this route, even when OSC 7501, Herdr, or Orca status is active. They do
 not become pane status updates. With `auto`, they use OSC 9 or BEL as described
 above.
 
-Response previews and automation notices can appear in your operating system's
+Response previews and hook notices can appear in your operating system's
 notification history. Caudra does not include tool arguments, permission scopes,
 question bodies, plan content, autopilot's reasons, or error details. Use `bell`
 for a message-free alert, or use `off` to disable notifications if that text

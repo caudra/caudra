@@ -1,0 +1,103 @@
+{
+  "trigger": "check",
+  "state": {
+    "worktree/app-feature": {
+      "name": "app-feature",
+      "repo": "acme/app",
+      "base": "main",
+      "cwd": "/home/alice/app-feature",
+      "check": "make check",
+      "synced": "aaa111"
+    },
+    "worktree/site": {
+      "name": "site",
+      "repo": "acme/site",
+      "base": "main",
+      "cwd": "/home/alice/site",
+      "check": "make check",
+      "synced": "ccc333"
+    }
+  },
+  "connections": [
+    {
+      "role": "code",
+      "request": {
+        "method": "GET",
+        "path": "repos/acme/app/commits/main"
+      },
+      "response": {
+        "json": {
+          "sha": "bbb222"
+        }
+      }
+    },
+    {
+      "role": "code",
+      "request": {
+        "method": "GET",
+        "path": "repos/acme/site/commits/main"
+      },
+      "response": {
+        "json": {
+          "sha": "ddd444"
+        }
+      }
+    }
+  ],
+  "commissions": [
+    {
+      "error": "unavailable"
+    }
+  ],
+  "expect": {
+    "result": [
+      "test-session-1"
+    ],
+    "effects": [
+      {
+        "kind": "connection",
+        "role": "code",
+        "connection": "code",
+        "method": "GET",
+        "path": "repos/acme/app/commits/main",
+        "status": 200
+      },
+      {
+        "kind": "commission",
+        "cwd": "/home/alice/app-feature",
+        "error": "unavailable"
+      },
+      {
+        "kind": "connection",
+        "role": "code",
+        "connection": "code",
+        "method": "GET",
+        "path": "repos/acme/site/commits/main",
+        "status": 200
+      },
+      {
+        "kind": "commission",
+        "cwd": "/home/alice/site",
+        "session": "test-session-1"
+      }
+    ],
+    "state": {
+      "worktree/app-feature": {
+        "name": "app-feature",
+        "repo": "acme/app",
+        "base": "main",
+        "cwd": "/home/alice/app-feature",
+        "check": "make check",
+        "synced": "aaa111"
+      },
+      "worktree/site": {
+        "name": "site",
+        "repo": "acme/site",
+        "base": "main",
+        "cwd": "/home/alice/site",
+        "check": "make check",
+        "synced": "ddd444"
+      }
+    }
+  }
+}

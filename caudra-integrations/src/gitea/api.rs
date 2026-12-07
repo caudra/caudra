@@ -11,6 +11,7 @@ use super::TOKEN_FIELD;
 use super::wire::{User, VersionReply};
 use crate::IntegrationError;
 use crate::connection::{Connection, Secret};
+use crate::integration::ApiAccess;
 use crate::media::MediaCredential;
 use crate::model::RepoRef;
 use crate::transport::{AUTHORIZATION_HEADER, ApiBase, Method, Request, Response};
@@ -105,6 +106,16 @@ impl<'a> Api<'a> {
             forgejo: ApiBase::parse(&format!("https://{host}/{FORGEJO_ROOT}"))?,
             credential: Secret::new(format!("{TOKEN_SCHEME} {}", token.expose())),
         })
+    }
+
+    pub(super) fn access(self) -> ApiAccess {
+        ApiAccess {
+            root: self.rest,
+            accept: JSON_ACCEPT,
+            headers: &[],
+            credential_header: AUTHORIZATION_HEADER,
+            credential: self.credential,
+        }
     }
 
     pub(super) fn connection(&self) -> &Connection {

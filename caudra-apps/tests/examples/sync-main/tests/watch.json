@@ -1,0 +1,26 @@
+{
+  "tool": "watch",
+  "input": {
+    "name": "app-feature",
+    "repo": "acme/app",
+    "cwd": "/home/alice/app-feature"
+  },
+  "expect": {
+    "result": {
+      "name": "app-feature",
+      "repo": "acme/app",
+      "base": "main",
+      "cwd": "/home/alice/app-feature",
+      "check": "make check"
+    },
+    "state": {
+      "worktree/app-feature": {
+        "name": "app-feature",
+        "repo": "acme/app",
+        "base": "main",
+        "cwd": "/home/alice/app-feature",
+        "check": "make check"
+      }
+    }
+  }
+}

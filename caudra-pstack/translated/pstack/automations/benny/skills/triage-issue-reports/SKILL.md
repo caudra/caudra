@@ -33,9 +33,9 @@ Read and post in Slack with a Slack MCP server's tools when one is enabled, else
 
 Before making a work list or delegating:
 
-1. Read `channel` from the attached report.
+1. Read `channel` from the report your prompt names.
 2. Require it to equal the configured source channel.
-3. Set `SOURCE_THREAD_TS` to the attached report's `ts`, the thread root. The report has no `thread_ts`.
+3. Set `SOURCE_THREAD_TS` to the report's `ts` from your prompt, the thread root. The report has no `thread_ts`.
 4. Require a nonempty `SOURCE_THREAD_TS`.
 5. Store `SOURCE_CHANNEL_ID` and `SOURCE_THREAD_TS` as immutable values.
 6. Read the thread and verify that its root has exactly those coordinates.
@@ -239,4 +239,4 @@ Watch the source thread for the configured follow-up window, then stop.
 - Stay out of human coordination and side chatter.
 - Stop early if someone asks the automation to stop.
 
-Do not extend the window more than once. A new report arrives in a later message from the automation: triage it there, not in this window.
+Do not extend the window more than once. The automation opens a new session for each new report, so leave new reports to those sessions.

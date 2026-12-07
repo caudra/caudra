@@ -1,0 +1,15 @@
+{
+  "tool": "watch",
+  "input": { "repo": "acme/app", "number": 9, "session": "@pr-watch" },
+  "state": {
+    "pr/acme/app/1": { "repo": "acme/app", "number": 1, "session": "@pr-watch" },
+    "pr/acme/app/2": { "repo": "acme/app", "number": 2, "session": "@pr-watch" },
+    "pr/acme/app/3": { "repo": "acme/app", "number": 3, "session": "@pr-watch" },
+    "pr/acme/app/4": { "repo": "acme/app", "number": 4, "session": "@pr-watch" },
+    "pr/acme/app/5": { "repo": "acme/app", "number": 5, "session": "@pr-watch" },
+    "pr/acme/app/6": { "repo": "acme/app", "number": 6, "session": "@pr-watch" },
+    "pr/acme/app/7": { "repo": "acme/app", "number": 7, "session": "@pr-watch" },
+    "pr/acme/app/8": { "repo": "acme/app", "number": 8, "session": "@pr-watch" }
+  },
+  "expect": { "error": "already watching 8 pull requests", "state": { "pr/acme/app/9": null } }
+}

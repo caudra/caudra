@@ -372,7 +372,7 @@ Example: `const { sessions } = await messaging.sessions()`, then `await messagin
             returns: Type::Dict,
             replay_safe: false,
             read_first: true,
-            page: "Asks the agent `target` names for the work `text` describes, as durable mail. Returns `{ commission, receipt }`; `commission.id` names it in later calls. Its outcome arrives as a message, and as a `commission_finished` automation event. After a restart, a request whose answer Caudra had not recorded rejects with code `interrupted` and is never sent again. Check `commissions()` before you ask again.\n\
+            page: "Asks the agent `target` names for the work `text` describes, as durable mail. Returns `{ commission, receipt }`; `commission.id` names it in later calls. Its outcome arrives as a message, and as a `commission_finished` hook event. After a restart, a request whose answer Caudra had not recorded rejects with code `interrupted` and is never sent again. Check `commissions()` before you ask again.\n\
 With `wait: true` the call returns once the commission finishes, as `show_commission` returns it. A resumed run waits on the commission it started. `withTimeout()` bounds only the wait, from the resume on a resumed run, and the commission goes on when it times out or the run stops.",
         },
         MemberDoc {

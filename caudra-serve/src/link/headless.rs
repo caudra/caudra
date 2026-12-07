@@ -680,7 +680,7 @@ impl LinkedProcess {
             }),
             mail: peer_host
                 .filter(PeerHost::messaging)
-                .map(|host| NodeMail::new(host, mail_hub)),
+                .map(|host| NodeMail::new(host, mail_hub, runtime.handle().clone())),
             memory: memory.then(|| NodeMemory::new(state_dir.clone())),
             stop: stop.clone(),
         });

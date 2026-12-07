@@ -1,11 +1,11 @@
 //! The native channel's frames and control RPC as native v1 records them: `wire-v1.json` holds
 //! one sample of every variant of every type the channel carries beside the session's frames,
-//! the automation contracts it carries unchanged among them, and each must read
+//! the hook contracts it carries unchanged among them, and each must read
 //! back as it is written. Until a release ships the native channel, a change updates them in
 //! place. From then on it moves `NATIVE_PROTOCOL_VERSION`.
 
 use caudra_agent::native::frozen::{assert_every_variant, assert_frozen_version, read_back};
-use caudra_automation::request::{AutomationError, AutomationRequest, AutomationResponse};
+use caudra_hooks::request::{HookError, HookRequest, HookResponse};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -14,13 +14,12 @@ use test_case::test_case;
 
 use super::channel::WireChannelFrame;
 use super::rpc::{
-    WireAgentCommand, WireAsideAdmission, WireAsideKind, WireAsideRefusal, WireAutomationSignal,
-    WireAutopilotRequest, WireCancelOutcome, WireChunk, WireControlError, WireDocument,
-    WireGoalAdmission, WireHold, WireInvalid, WireMcpCommand, WireOperation, WireOperationStatus,
-    WireOutcome, WirePermissionAnswer, WireQuery, WireQueryAnswer, WireQueueOutcome,
-    WireQueueRefusal, WireRead, WireReply, WireRequest, WireRestoreMode, WireRestoreOutcome,
-    WireRestoreRefusal, WireRowGrant, WireTaskGuideState, WireTaskOperation, WireTaskSwitched,
-    WireTaskTarget, WireTransition,
+    WireAgentCommand, WireAsideAdmission, WireAsideKind, WireAsideRefusal, WireAutopilotRequest,
+    WireCancelOutcome, WireChunk, WireControlError, WireDocument, WireGoalAdmission, WireHold,
+    WireHookSignal, WireInvalid, WireMcpCommand, WireOperation, WireOperationStatus, WireOutcome,
+    WirePermissionAnswer, WireQuery, WireQueryAnswer, WireQueueOutcome, WireQueueRefusal, WireRead,
+    WireReply, WireRequest, WireRestoreMode, WireRestoreOutcome, WireRestoreRefusal, WireRowGrant,
+    WireTaskGuideState, WireTaskOperation, WireTaskSwitched, WireTaskTarget, WireTransition,
 };
 
 const FROZEN: &str = include_str!("wire-v1.json");
@@ -92,7 +91,7 @@ fn the_frozen_samples_are_this_versions() {
 #[test_case(every_variant::<WireAutopilotRequest>, "WireAutopilotRequest" ; "wire_autopilot_request")]
 #[test_case(every_variant::<WireAgentCommand>, "WireAgentCommand" ; "wire_agent_command")]
 #[test_case(every_variant::<WireMcpCommand>, "WireMcpCommand" ; "wire_mcp_command")]
-#[test_case(every_variant::<WireAutomationSignal>, "WireAutomationSignal" ; "wire_automation_signal")]
+#[test_case(every_variant::<WireHookSignal>, "WireHookSignal" ; "wire_hook_signal")]
 #[test_case(every_variant::<WireQuery>, "WireQuery" ; "wire_query")]
 #[test_case(every_variant::<WireQueryAnswer>, "WireQueryAnswer" ; "wire_query_answer")]
 #[test_case(every_variant::<WireOperationStatus>, "WireOperationStatus" ; "wire_operation_status")]
@@ -111,9 +110,9 @@ fn the_frozen_samples_are_this_versions() {
 #[test_case(every_variant::<WireTaskOperation>, "WireTaskOperation" ; "wire_task_operation")]
 #[test_case(every_variant::<WirePermissionAnswer>, "WirePermissionAnswer" ; "wire_permission_answer")]
 #[test_case(every_variant::<WireRowGrant>, "WireRowGrant" ; "wire_row_grant")]
-#[test_case(every_contract_variant::<AutomationRequest>, "AutomationRequest" ; "automation_request")]
-#[test_case(every_contract_variant::<AutomationResponse>, "AutomationResponse" ; "automation_response")]
-#[test_case(every_contract_variant::<AutomationError>, "AutomationError" ; "automation_error")]
+#[test_case(every_contract_variant::<HookRequest>, "HookRequest" ; "hook_request")]
+#[test_case(every_contract_variant::<HookResponse>, "HookResponse" ; "hook_response")]
+#[test_case(every_contract_variant::<HookError>, "HookError" ; "hook_error")]
 fn every_sample_reads_back_as_frozen(frozen: fn(&str), name: &str) {
     frozen(name);
 }

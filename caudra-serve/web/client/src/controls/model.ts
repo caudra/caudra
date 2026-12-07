@@ -1,8 +1,9 @@
 import type { SessionConfigOption } from "@agentclientprotocol/sdk"
 
-import type { ActiveGoal, GoalState, GoalVerdict, RuntimeState } from "@/acp/controls"
+import type { ActiveGoal, GoalState, GoalVerdict, HookStateKind, RuntimeState } from "@/acp/controls"
 import { EFFORT_OPTION, MODE_OPTION, MODEL_OPTION, PERMISSIONS_OPTION } from "@/acp/wire"
 import type { ModelCatalog } from "@/composer/catalog"
+import type { PillTone } from "@/lib/state-tone"
 import type { RestoreMode } from "@/store/controls"
 
 export type SelectOption = Extract<SessionConfigOption, { type: "select" }>
@@ -27,13 +28,29 @@ export const RESTORE_MODES: Record<RestoreMode, string> = {
 
 export const UNDO_REVERT_LABEL = "Undo the last revert"
 export const SESSION_CONTROLS = "Controls"
-export const AUTOMATIONS_LABEL = "Automations"
+export const HOOKS_LABEL = "Hooks"
 export const ARM_LABEL = "Arm"
 export const DISARM_LABEL = "Disarm"
 export const PAUSE_ALL_LABEL = "Pause all"
 export const RESUME_ALL_LABEL = "Resume all"
-export const AUTOMATIONS_PAUSED_TEXT = "Automations paused."
-export const AUTOMATIONS_RESUMED_TEXT = "Automations resumed."
+export const HOOKS_PAUSED_TEXT = "Hooks paused."
+export const HOOKS_RESUMED_TEXT = "Hooks resumed."
+export const NO_HOOKS = "No hooks."
+export const NO_FIRINGS = "No firings yet."
+export const HISTORY_LABEL = "History"
+export const HOOK_RULE = "A hook belongs to one session and acts only while that session is open. An app runs with no session open, or has a UI or webhook."
+export const HOOK_STATES: Record<HookStateKind, { label: string; tone: PillTone }> = {
+  armed: { label: "Armed", tone: "ok" },
+  paused: { label: "Paused", tone: "warn" },
+  off: { label: "Off", tone: "muted" },
+  expired: { label: "Expired", tone: "muted" },
+  needsApproval: { label: "Needs approval", tone: "warn" },
+  invalid: { label: "Invalid", tone: "error" },
+}
+
+export function needsApprovalText(count: number): string {
+  return `${count} need${count === 1 ? "s" : ""} approval`
+}
 
 export function retryWaitText(retry: NonNullable<RuntimeState["retry"]>): string {
   return `Attempt ${retry.attempt} failed: ${retry.message}. Trying again in ${Math.ceil(retry.delayMs / MS_PER_SECOND)}s.`

@@ -482,9 +482,19 @@ fn configure_native_tools(config: &Config) {
     if agent.builtin_skills.plugin_dev && agent.features.enabled(Feature::LuaPlugins) {
         install_builtin_skill(caudra_lua::docs_render::plugin_dev_skill());
     }
-    if agent.builtin_skills.automation_dev && agent.features.enabled(Feature::Automations) {
-        install_builtin_skill(caudra_agent::automation::skill::automation_dev_skill());
-    }
+    switch_builtin_skill(
+        agent.builtin_skills.hooks && agent.features.enabled(Feature::Hooks),
+        caudra_agent::hooks::skill::hooks_skill(),
+    );
+    switch_builtin_skill(
+        agent.features.enabled(Feature::Apps),
+        caudra_agent::apps::skill::app_dev_skill(),
+    );
+    caudra_agent::apps::configure(
+        config.apps,
+        agent.shell_env.clone(),
+        caudra_workcell::app_transport(),
+    );
     switch_builtin_skill(agent.builtin_skills.docs, docs::skill());
     switch_builtin_skill(
         agent.builtin_skills.typst,
@@ -566,9 +576,6 @@ fn require_requested_features(cli: &Cli) -> Result<(), FeatureDisabled> {
     let features = cli.startup.features;
     if cli.requests_messaging() {
         features.require(Feature::AgentMessaging)?;
-    }
-    if !cli.automations.is_empty() {
-        features.require(Feature::Automations)?;
     }
     match &cli.command {
         Some(Command::Message {
@@ -876,7 +883,8 @@ mod tests {
     use std::sync::Arc;
 
     use caudra_agent::code::drawing::skill::slide_decks_skill;
-    use caudra_agent::tools::native::skill;
+    use caudra_agent::hooks::skill::hooks_skill;
+    use caudra_agent::tools::native::skill::{self, BuiltinSkill};
     use caudra_agent::tools::{ToolFilter, ToolRegistry};
     use caudra_config::{Config, Feature, FeatureDisabled, FeatureFlags, RawConfig};
     use caudra_lua::ProjectInit;
@@ -897,7 +905,6 @@ mod tests {
     const MESSAGING_NAME: &str = "ci-watcher";
     const MESSAGING_TOPIC: &str = "ci.**";
     const MESSAGING_GROUP: &str = "reviewers";
-    const AUTOMATION_ARMING: &str = r#"goal-chain={"goals":["The login tests pass"]}"#;
     const GLOBAL_TOML: &str = "config/caudra.toml";
     const GLOBAL_LUA: &str = "config/init.lua";
     const PROJECT_TOML: &str = "project/.caudra/caudra.toml";
@@ -1084,7 +1091,7 @@ mod tests {
         assert!(notices[0].contains(PROJECT_LUA), "{notices:?}");
     }
 
-    #[test_case("[experimental]\nautomations = true\n"; "experimental_table")]
+    #[test_case("[experimental]\nhooks = true\n"; "experimental_table")]
     #[test_case("[experimental]\n"; "empty_experimental_table")]
     fn a_project_cannot_opt_in(project: &str) {
         let fixture = Fixture::new(FeatureFlags::NONE, &[(PROJECT_TOML, project)]);
@@ -1176,19 +1183,6 @@ mod tests {
         );
     }
 
-    #[test_case(FeatureFlags::NONE, false; "experiment_off")]
-    #[test_case(FeatureFlags::NONE.with(Feature::Automations), true; "experiment_on")]
-    fn automation_flag_requires_the_experiment(features: FeatureFlags, allowed: bool) {
-        let mut cli = Cli::parse_from(["caudra", "--automation", AUTOMATION_ARMING]);
-        cli.startup.features = features;
-        assert_eq!(
-            require_requested_features(&cli)
-                .err()
-                .map(|FeatureDisabled(feature)| feature),
-            (!allowed).then_some(Feature::Automations)
-        );
-    }
-
     #[test_case(FeatureFlags::NONE, &["serve"], false; "serve_experiment_off")]
     #[test_case(FeatureFlags::NONE.with(Feature::Serve), &["serve"], true; "serve_experiment_on")]
     #[test_case(FeatureFlags::NONE, &["serve", "pair"], false; "pair_experiment_off")]
@@ -1219,19 +1213,26 @@ mod tests {
         assert_eq!(permission_mode_seed(&config), expected);
     }
 
-    fn slide_decks_config(on: bool) -> Config {
-        let mut config = RawConfig::default().into_config(false).unwrap();
+    fn switch_slide_decks(config: &mut Config, on: bool) {
         config.agent.builtin_skills.slide_decks = on;
-        config
+    }
+
+    fn switch_hooks(config: &mut Config, on: bool) {
+        config.agent.features = FeatureFlags::NONE.with(Feature::Hooks);
+        config.agent.builtin_skills.hooks = on;
     }
 
     /// A reload that turns the switch off removes the skill an earlier load installed, and one
     /// that turns it back on installs it again.
-    #[test]
-    fn the_slide_decks_switch_installs_and_removes_its_skill() {
+    #[test_case(switch_slide_decks, slide_decks_skill ; "slide_decks")]
+    #[test_case(switch_hooks, hooks_skill ; "hooks")]
+    fn a_skill_switch_installs_and_removes_its_skill(
+        switch: fn(&mut Config, bool),
+        builtin: fn() -> BuiltinSkill,
+    ) {
         let registry = ToolRegistry::new();
         caudra_agent::tools::native::register(&registry, FeatureFlags::all()).unwrap();
-        let name = slide_decks_skill().name;
+        let name = builtin().name;
         let listed = || {
             skill::refresh(&registry);
             skill::inventory(&registry)
@@ -1239,7 +1240,9 @@ mod tests {
                 .any(|entry| entry.name == name)
         };
         let listed_after = [true, false, true].map(|on| {
-            configure_native_tools(&slide_decks_config(on));
+            let mut config = RawConfig::default().into_config(false).unwrap();
+            switch(&mut config, on);
+            configure_native_tools(&config);
             listed()
         });
         assert_eq!(listed_after, [true, false, true]);

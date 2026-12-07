@@ -10,7 +10,7 @@ import { chatTab } from "@/center/model"
 import type { ModelCatalog } from "@/composer/catalog"
 import { joinedDrafts, withoutDraft } from "@/composer/draft"
 import { Refused } from "@/lib/api"
-import { nodeOf, type NodeId } from "@/lib/node"
+import { nodeOf, SELF_NODE, type NodeId } from "@/lib/node"
 import { saveEditors } from "@/media/editors"
 import { ActionLog, actionLogEnabled, exposeActionLog } from "@/lib/action-log"
 import type { RequestId } from "@/chat/types"
@@ -24,6 +24,7 @@ import { scopedRequestId } from "@/chat/machine/asks"
 import type { InstanceTarget } from "@/nodes/routing"
 import { sessionsApi, type SessionsApi } from "@/sessions/api"
 import type { AppState } from "@/store"
+import { appOpener } from "@/store/apps"
 import { createSendGate, type SendGate } from "@/store/send-gate"
 import { DEVICE_TOKEN, SignedOut, UNAUTHORIZED, type Fetch, type TokenStorage } from "@/store/shell"
 
@@ -67,6 +68,8 @@ export interface ChatDeps {
   /** Runs as a prompt that starts or queues a turn goes out, which waits for
    * it at most `BEFORE_PROMPT_WAIT_MS`, as the app follows the session's turn. */
   beforePrompt?: (sessionId: string) => Promise<void>
+  /** Whether the page shows apps' UIs in tabs, which an agent may then open. */
+  appTabs?: boolean
 }
 
 /** The reason a server error carries beside its bare JSON-RPC message, as
@@ -250,12 +253,15 @@ export function createChatRuntime(
   }
 
   const ticket = () => socketTicket(deps)
+  const openApp = appOpener(get)
 
   /** What a channel to `key` hears, as messages tagged with its number. */
   function eventsFor(key: string, channel: number, opening: { features: string[]; models: ModelCatalog | null; open: boolean }, node: NodeId): AcpEvents {
     const over = { key, channel }
     return {
       saveEditors: (paths, link) => saveEditors(node, paths, link),
+      // A linked node's agent runs that node's apps, not the ones this page shows.
+      ...(deps.appTabs && node === SELF_NODE && { openApp }),
       features: (features) => void (opening.features = features),
       models: (models) => (opening.open ? dispatch({ type: "ModelsChanged", ...over, models }) : void (opening.models = models)),
       rewound: (sessionId, messageId) => dispatch({ type: "Rewound", ...over, sessionId, messageId }),

@@ -94,9 +94,9 @@ id_kinds! {
     Generation / GenerationId => "gen",
     /// One shell command execution.
     Execution / ExecutionId => "exec",
-    /// One run of a script: `code` snippets, automations' runs.
+    /// One run of a script: `code` snippets, hooks' runs.
     ScriptRun / ScriptRunId => "run",
-    /// One firing of an automation.
+    /// One firing of a hook.
     Firing / FiringId => "fire",
     /// A question or permission request waiting for an answer.
     Request / RequestId => "req",
@@ -133,6 +133,10 @@ id_kinds! {
     SignIn / SignInId => "sgn",
     /// A shell variable or secret the hub keeps to lend its nodes.
     LentVariable / LentVariableId => "env",
+    /// An installed app: its namespace, state and run ledger.
+    App / AppId => "app",
+    /// One call of an app's tool.
+    AppRun / AppRunId => "aprun",
 }
 
 /// A unique id: time-ordered UUIDv7 bytes that print as `<prefix>_<TypeID>`,

@@ -156,4 +156,4 @@ and I'll do the rest — same output, one extra step for you.
 
 The description is the registration: Caudra lists every skill with its description, so the trigger phrases the owner actually uses go there. `knowledge-work/small-business/smb-router`'s routing table ships with these skills and is not edited. Name in the body any MCP server the skill requires, and have its first step check that server is connected before anything else, falling back as above when it is not.
 
-Then offer a schedule if it recurs: an automation (`knowledge-work/caudra/schedules.md`). Scheduling is what turns "a skill I could run" into "something that happens without me."
+Then offer a schedule if it recurs (`knowledge-work/caudra/schedules.md`). Scheduling is what turns "a skill I could run" into "something that happens without me."

@@ -646,7 +646,7 @@ enum Hold {
     AutomaticRuns,
     Peer,
     Submissions,
-    AutomationDelivery,
+    HookDelivery,
 }
 
 impl Hold {
@@ -663,7 +663,7 @@ impl Hold {
                 app.plan_choice_pending.store(held, Ordering::Relaxed);
                 handles.refuse_submissions(app);
             }
-            Self::AutomationDelivery => handles.allow_automation_delivery(!held),
+            Self::HookDelivery => handles.allow_hook_delivery(!held),
         }
     }
 
@@ -689,7 +689,7 @@ impl Hold {
                         crate::app::queue::MODE_DECISION_PENDING.into(),
                     ))
             }
-            Self::AutomationDelivery => !host.automation_delivery_allowed(),
+            Self::HookDelivery => !host.hook_delivery_allowed(),
         }
     }
 }
@@ -706,7 +706,7 @@ fn holding(kind: Hold, app: &mut App, handles: &AgentHandles, host: &AgentHandle
 #[test_case(Hold::AutomaticRuns ; "automatic_runs")]
 #[test_case(Hold::Peer ; "peer")]
 #[test_case(Hold::Submissions ; "submissions")]
-#[test_case(Hold::AutomationDelivery ; "automation_delivery")]
+#[test_case(Hold::HookDelivery ; "hook_delivery")]
 fn a_remote_tab_holds_its_hosts_session_as_its_tab_does(kind: Hold) {
     let mut app = test_app();
     let config = AgentConfig {

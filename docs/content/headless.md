@@ -144,11 +144,11 @@ If an outcome exceeds the status limit, `result` is omitted, `result_truncated` 
 
 `reports_truncated` marks shortened or omitted report text. Task lists omit result and report details to limit their size. Request `task_status` for details and the retained output reference.
 
-A parent `result` ends that run. The session's background work continues. Keep stdin open to receive automatic continuation after reports and outcomes arrive. Each parent run emits a `system` message with subtype `turn_start`. Its `run_id`, `automatic`, `task_event_ids`, and [`automation_events`](#automation-runs) also appear under `run` in the matching `result`. The result's `background_active` counts active managed tasks. Permission requests can still arrive from children after the parent result.
+A parent `result` ends that run. The session's background work continues. Keep stdin open to receive automatic continuation after reports and outcomes arrive. Each parent run emits a `system` message with subtype `turn_start`. Its `run_id`, `automatic`, `task_event_ids`, and [`hook_events`](#hook-runs) also appear under `run` in the matching `result`. The result's `background_active` counts active managed tasks. Permission requests can still arrive from children after the parent result.
 
 A `user` message that is waiting always starts before an automatic run. Caudra starts an automatic run only while no prompt waits, so a report or message that arrives together with a prompt joins the prompt's run.
 
-The `interrupt` control stops the parent and all session tasks, shell jobs, and restarted `code` runs, and it suppresses late automatic continuations. A new user prompt re-enables them. It also [pauses the session's automations](#pause-and-resume) until the next prompt or `automation_resume`, even on an idle session. `automation_pause` pauses them and lets the run go on. Closing stdin cancels and drains owned work. It does not leave a daemon running. The suppression is saved with the session, so after `--resume <ID>` automatic continuations stay off until the next prompt.
+The `interrupt` control stops the parent and all session tasks, shell jobs, and restarted `code` runs, and it suppresses late automatic continuations. A new user prompt re-enables them. It also [pauses the session's hooks](#pause-and-resume) until the next prompt or `hook_resume`, even on an idle session. `hook_pause` pauses them and lets the run go on. Closing stdin cancels and drains owned work. It does not leave a daemon running. The suppression is saved with the session, so after `--resume <ID>` automatic continuations stay off until the next prompt.
 
 A session reopened with `--resume <ID>` on a turn that a Caudra stop cut off follows `[agent] resume_interrupted`, as the TUI does. Under `auto`, Caudra starts one automatic run that resumes the turn as soon as the session is idle. A prompt that is already waiting runs first and resumes the turn in its own run. A headless session has no one to ask, so `ask` works like `off`, and the next prompt starts a run that is told what was cut off. See [Resuming after a restart](/docs/sessions/#resuming-after-a-restart).
 
@@ -271,173 +271,152 @@ An evaluation's `verdict` is the evaluator's raw answer, `met`, `not_met`, or `i
 
 A session keeps its last 200 goals and 2,000 evaluations. The log is deleted with the session, and a fork starts without one.
 
-### Automations
+### Hooks
 
-Automations are [experimental](/docs/configuration/#experimental-features) and need `experimental.automations`. With it on, a stream-json session runs an automation runtime beside the agent. Its scripts react to session events, such as the session going idle or a schedule coming due, and the messages they queue start runs of their own. The client arms and watches them through controls, and the model can read the same runtime through the [`automation` module](/docs/code/#tools-reached-from-code) of `code`.
+[Hooks](/docs/hooks/) are [experimental](/docs/configuration/#experimental-features) and need `experimental.hooks`. With it on, a stream-json session runs a hook runtime beside the agent. Its hooks act on session events, such as the session going idle or a schedule coming due, and the messages they queue start runs of their own. The client lists, arms, and watches them through controls, and the model reaches the same runtime through the [`hooks` module](/docs/code/#modules) of `code`.
 
 The `init` message says whether the runtime is attached and which controls it answers:
 
 ```json
-{"type":"system","subtype":"init","automations":true,
- "automation_controls":["automation_list","automation_validate","automation_arm","automation_disarm",
-                        "automation_trust","automation_inspect","automation_history","automation_firing",
-                        "automation_dry_run","automation_set_args","automation_set_state",
-                        "automation_clear_state","automation_drop","automation_pause","automation_resume"],...}
+{"type":"system","subtype":"init","hooks":true,
+ "hook_controls":["hook_list","hook_arm","hook_disarm","hook_history","hook_pause","hook_resume"],...}
 ```
 
-When `experimental.automations` is off or the runtime failed to start, `automations` is `false`, `automation_controls` is empty, and every automation control answers with the `unavailable` error, even a malformed one. One-shot `--print` and the [ACP server](/docs/acp/) attach no runtime.
+When `experimental.hooks` is off or the runtime failed to start, `hooks` is `false`, `hook_controls` is empty, and every hook control answers with the `unavailable` error, even a malformed one. One-shot `--print` attaches no runtime.
 
 #### Arming
 
-`--automation` is refused with `--print`, SDK mode included, so the client arms with [`automation_arm`](#automation-controls). As in the TUI, the `automations:` entries of the session's [system prompt profile](/docs/system-prompts/) arm at launch, and so do scripts that declare `arm: "always"`. Bindings are saved with the session. `--resume <ID>` arms them again, and those with an `armed` trigger fire it with reason `resume`.
+Hooks are saved with the session. `--resume <ID>` arms them again, and those with an `armed` event fire it with reason `resume`.
 
-Project scripts live in `.caudra/automations/<name>.ts` and user scripts in `~/.config/caudra/automations/`. A project script arms only after its content digest has been trusted: take `digest` from its `automation_list` entry and pass it to `automation_trust`. Arming an untrusted script answers with `trust_required`, whose `detail` carries the `name`, `digest`, and `path` to trust. A script that changes on disk gets a new digest and must be trusted again.
+An arming from the client follows the session's [permissions](/docs/hooks/#permissions): YOLO, Auto, or an allow rule for `hook:<name>` settles it, and so does an approval the same registration already holds. Where `/hooks` would show a permission prompt, the client gets none, so anything else answers `refused` with a reason that says what is missing. Plan mode and deny rules refuse it too.
 
-An SDK session reports only the `working` and `idle` statuses, so a `needs_input` trigger has nothing to fire on. An SDK session's automations take no [peer messages](#cross-session-messaging) or group work. A script with a `needs_input`, `message_received`, or `work_finished` trigger, or with `meta.messaging` capabilities, is therefore invalid here. `automation_list` lists it with an `availability` of kind `invalid` and a reason such as `meta.triggers[0]: needs_input is unavailable in SDK sessions`. `automation_validate` returns the same reason as its `report`, with `ok` set to `false`, and `automation_arm` answers with the `invalid` error. A saved binding of such a script stays with the session, and the TUI arms it again when it resumes the session.
+An SDK session reports only the `working` and `idle` statuses and takes no [peer messages](#cross-session-messaging), so a hook with a `needs_input`, `message_received`, `work_finished`, or `commission_finished` event is invalid here. `hook_arm` answers with the `invalid` error and a reason such as `meta.triggers[0]: needs_input is unavailable in SDK sessions`.
 
-#### Automation controls
+#### Hook controls
 
-Automation controls use the same `control_request` envelope as task and goal controls, with arguments beside `subtype`:
+Hook controls use the same `control_request` envelope as task and goal controls, with arguments beside `subtype`:
 
 ```json
 {"type":"control_request","request_id":"a1",
- "request":{"subtype":"automation_arm","name":"deploy-watch","args":{"branch":"main"}}}
+ "request":{"subtype":"hook_arm","name":"deploy-watch","args":{"branch":"main"}}}
 ```
 
 | Subtype | Arguments | Effect | Reply `kind` |
 |---------|-----------|--------|--------------|
-| `automation_list` | None | List every script the session sees, including those that cannot load | `automations`: one entry per name |
-| `automation_validate` | `name` | Check the header and the args the body reads, then run the body once per trigger on a sample event, performing nothing | `validation`: `name`, `ok`, and a `report` |
-| `automation_arm` | `name`, `args` (optional object) | Arm it, or arm it again with new args. Without `args`, the stored args or the defaults apply. The binding records `sdk` as its origin | `automation`: its entry |
-| `automation_disarm` | `name` | Disarm it | `automation` |
-| `automation_trust` | `name`, `digest` | Trust a project script at this digest | `automation` |
-| `automation_inspect` | `name`, `session_id` (optional) | Read its binding, state, and newest firings, in this session or in the one `session_id` names | `detail`: `binding`, `state`, and `firings` |
-| `automation_history` | `name`, `fire_id`, `limit` (all optional) | List this session's newest firings, of one automation or all, at most `limit` (default 20, at most 50). With `fire_id`, read that firing of this session | `firings`, or `firing` with `fire_id` |
-| `automation_firing` | `fire_id` | Read a firing of any session, with its event, actions, and state patch | `firing` |
-| `automation_dry_run` | `fire_id` | Run a finished firing of this session again against the script on disk now, performing and storing nothing. See [Dry runs](/docs/automations/#dry-runs) | `dry_run`: `fire_id`, `trace`, `answers`, `limited`, and `state_revision` |
-| `automation_set_args` | `name`, `args` (object) | Replace the args and arm it again | `automation` |
-| `automation_set_state` | `name`, `state` (object), `expected_revision` | Replace the state | `state`: the new `revision` |
-| `automation_clear_state` | `name`, `expected_revision` | Empty the state | `state` |
-| `automation_drop` | `fire_id`, `seq` (optional) | Drop a queued or deferred firing. With `seq`, drop only that message of the firing while it waits for delivery | `ack` |
-| `automation_pause` | None | [Pause](#pause-and-resume) every automation of the session. The run and its tasks continue | `controls`: the pause and the limit counters |
-| `automation_resume` | None | Lift the pause without a prompt | `controls` |
+| `hook_list` | None | List every hook the session registered | `hooks`: one entry per hook |
+| `hook_arm` | `name`, `spec` and `args` (optional objects) | Arm the registered hook again, or register `spec` under `name` and arm it. Without `args`, the stored args or the defaults apply. The arming records `sdk` as its origin | `hook`: its entry |
+| `hook_disarm` | `name` | Disarm it and drop its queued firings and messages | `hook` |
+| `hook_history` | `name`, `fire_id`, `limit` (all optional) | List this session's newest firings, of one hook or all, at most `limit` (default 20, at most 50). With `fire_id`, read that firing with its event, actions, and state patch | `firings`, or `firing` with `fire_id` |
+| `hook_pause` | None | [Pause](#pause-and-resume) every hook of the session. The run and its tasks continue | `controls`: the pause and the limit counters |
+| `hook_resume` | None | Lift the pause without a prompt | `controls` |
 
-An entry carries the script's `availability`, whose `kind` is `armed`, `available`, `needs_trust`, or `invalid` with a `reason`. Its `armed` field holds the origin of the arming, such as `sdk` or `profile`, and is `null` while the automation is not armed. State writes apply only at the revision you read: take `expected_revision` from the `state.revision` that `automation_inspect` returns. A `null` optional argument counts as absent.
+An entry carries the hook's `availability`, whose `kind` is `armed`, `available`, `expired`, `needs_approval` with a `reason`, or `invalid` with a `reason`. Its `armed` field holds the origin of the arming, `sdk` or `manual`, and is `null` while the hook is not armed. A `null` optional argument counts as absent.
 
-A `dry_run` reply carries the replayed `fire_id` and the run as a `trace`, in the shape `automation_firing` returns. The trace's `firing.fire_id` is `dry-run`, and its `firing.digest` is the digest of the script that ran. `answers` holds one entry per row of `trace.actions`: `recorded` for an action recorded instead of performed, `journal` or `stubbed` for an `http()` request answered from the original firing's journal or with the stub, and `cut` when that journaled result was too large to store. `limited` is the automation limit that would have refused a real firing, with its `reason` (`cooldown`, `max_per_hour`, or `backoff`) and `until`, or `null`. `state_revision` is the revision of the state copy that `trace.state_patch` applies to. A dry run needs no trust, so an untrusted edit of a project script runs too.
+A `spec` is the registration in the form the runtime stores: `action` as `{"kind":"prompt","text":...}` or `{"kind":"source","text":...}`, an optional `delivery`, and `meta` with the hook's `name`, `description`, `triggers`, `args`, `limits`, `expires`, and `timezone`.
 
-The runtime runs one dry run at a time. Another `automation_dry_run` waits until the running one ends, and each can take up to 120 seconds, the [wall-time limit](/docs/automations/#limits-and-safety) of a firing. Other controls are answered meanwhile. Closing stdin does not wait for dry runs. When the runtime stops, the running one and those waiting behind it answer `unavailable`, and so does a request that reaches the runtime after it began to stop.
-
-The answer appears in a `control_response` under `response.response.automation`, as a `kind` / `detail` pair:
+The answer appears in a `control_response` under `response.response.hook`, as a `kind` / `detail` pair:
 
 ```json
 {"type":"control_response","response":{"subtype":"success","request_id":"a1",
- "response":{"automation":{"kind":"automation","detail":{"name":"deploy-watch",
+ "response":{"hook":{"kind":"hook","detail":{"name":"deploy-watch",
    "availability":{"kind":"armed"},"armed":"sdk","args":{"branch":"main"},...}}}}}
 ```
 
-A refused request is an `error` response. `error` carries the message and `response.automation_error` the structured cause:
+A refused request is an `error` response. `error` carries the message and `response.hook_error` the structured cause:
 
 ```json
 {"type":"control_response","response":{"subtype":"error","request_id":"a2",
- "error":"unknown automation firing \"3vQBu5nX2kYmR8tL7eHcWd\"",
- "response":{"automation_error":{"kind":"unknown_firing","detail":{"fire_id":"3vQBu5nX2kYmR8tL7eHcWd"}}}}}
+ "error":"unknown hook firing \"3vQBu5nX2kYmR8tL7eHcWd\"",
+ "response":{"hook_error":{"kind":"unknown_firing","detail":{"fire_id":"3vQBu5nX2kYmR8tL7eHcWd"}}}}}
 ```
 
 | Error `kind` | `detail` | Cause |
 |--------------|----------|-------|
 | `unavailable` | None | No runtime serves the session, or it stopped |
-| `unknown_automation` | `name` | No script has this name |
-| `trust_required` | `name`, `digest`, `path` | The project script's digest is not trusted |
-| `invalid` | `name`, `reason` | The script cannot load here, or the request does not fit it |
-| `args` | `name`, `reason` | The args do not fit what the script declares |
-| `state_conflict` | `name`, `current` | The state moved past `expected_revision`. `current` is its revision now |
-| `unknown_firing` | `fire_id` | No firing has this id. `automation_history` looks only in this session, and `automation_dry_run` replays only this session's firings |
-| `not_replayable` | `fire_id`, `reason` | The firing cannot run again: it has not finished, its event was too large to keep or no longer reads as an event, or the current script has no trigger for its event. `reason` says which, as in `it is still queued, deferred or running` |
-| `not_waiting` | `fire_id`, and `seq` when given | The firing or message already ran, was delivered, or was dropped |
+| `unknown_hook` | `name` | The session registered no hook of this name, and the request carried no `spec` |
+| `invalid` | `name`, `reason` | The hook cannot run here, or its spec does not load |
+| `args` | `name`, `reason` | The args do not fit what the hook declares |
+| `refused` | `name`, `reason` | The session's mode or permissions refuse the arming |
+| `unknown_firing` | `fire_id` | This session has no firing with this id |
 | `session_not_saved` | `session_id` | The session has no saved record yet |
-| `storage` | The message | The automation store failed |
-| `internal` | The message | The runtime failed, or `session_id` is not a session id |
+| `storage` | The message | The hook store failed |
+| `internal` | The message | The runtime failed |
 
-A control that lacks a required argument, or carries one of another type, is refused before it reaches the runtime. `error` names the control and the argument, as in `automation_trust requires a string digest`, and no `automation_error` comes with it.
-
-The texts of `unknown_automation` and `trust_required` end with the next step, such as `review the script, then trust this digest`. A client takes it with `automation_list` or `automation_trust`.
+A control that lacks a required argument, or carries one of another type, is refused before it reaches the runtime. `error` names the control and the argument, as in `hook_arm requires a string name`, and no `hook_error` comes with it.
 
 #### Firings and notices
 
-Firings and notices share the ordered stdout stream with agent messages, and those sent before the session ends are written before Caudra exits. Every firing that has ended arrives once, as a `system` message with subtype `automation_fired` and the firing's fields beside it:
+Firings and notices share the ordered stdout stream with agent messages, and those sent before the session ends are written before Caudra exits. Every firing that has ended arrives once, as a `system` message with subtype `hook_fired` and the firing's fields beside it:
 
 ```json
-{"type":"system","subtype":"automation_fired","fire_id":"3vQBu5nX2kYmR8tL7eHcWd",
- "automation":"deploy-watch","trigger":"schedule","trigger_index":0,"status":"completed",
+{"type":"system","subtype":"hook_fired","fire_id":"3vQBu5nX2kYmR8tL7eHcWd",
+ "hook":"deploy-watch","trigger":"schedule","trigger_index":0,"status":"completed",
  "reason":null,"error":null,"queued_at":1790000000000,"started_at":1790000000004,
  "finished_at":1790000000011,"action_count":1,"first_action":"message",...}
 ```
 
 | Field | Meaning |
 |-------|---------|
-| `fire_id`, `automation`, `digest` | The firing, its automation, and the digest of the script version that ran |
-| `trigger`, `trigger_index` | The trigger kind and its position in the script's `meta.triggers` |
+| `fire_id`, `hook`, `digest` | The firing, its hook, and the digest of the registration that ran |
+| `trigger`, `trigger_index` | The event kind and its position in the hook's `on` list |
 | `event_key` | The event key, or `null` for an event without a key |
-| `consumed` | Whether the firing took a peer message for itself. Always `false` here |
-| `status` | `completed`, `skipped`, `released`, `failed`, `rate_limited`, `cancelled`, `paused`, `dropped`, or `interrupted` |
+| `status` | `completed`, `skipped`, `failed`, `rate_limited`, `cancelled`, `paused`, `dropped`, or `interrupted` |
 | `reason` | The reason for an outcome such as a skip or a pause, or `null` |
-| `error` | How it failed or was stopped, with `kind`, `message`, and the script `line` and `column` when known, or `null` |
+| `error` | How it failed or was stopped, with `kind`, `message`, and the handler `line` and `column` when known, or `null` |
 | `repeats` | How many firings this report stands for, counting the quiet skips it absorbed |
 | `attempts` | How often a limit deferred it |
-| `operations` | How many script operations it ran |
 | `state_outcome` | `committed` when its state change was saved, `conflict` when a newer revision took precedence, or `null` without a change |
 | `queued_at`, `deferred_until`, `started_at`, `finished_at` | Unix time in milliseconds. Only `queued_at` is never `null` |
 | `action_count`, `first_action` | How many actions it took, and the kind of the first, such as `message` or `notify`, or `null` |
 | `absorbed` | Present only when the firing replaced an earlier quiet skip. It names that skip's `fire_id`, whose report no longer stands, and `repeats` counts it |
 
-A `system` message with subtype `automation_notice` carries text for the client to show:
+A `system` message with subtype `hook_notice` carries text for the client to show:
 
 ```json
-{"type":"system","subtype":"automation_notice","automation":"deploy-watch",
+{"type":"system","subtype":"hook_notice","hook":"deploy-watch",
  "fire_id":"3vQBu5nX2kYmR8tL7eHcWd","text":"deploy finished"}
 ```
 
-`text` is what a script passed to `notify()`, or why the session refused a goal or an arming. A goal that a script's `set_goal()` requested while another goal is active gets `a goal is active or already queued; pass replace: true to replace it`, and the run starts with the active goal unchanged. `fire_id` names the firing the notice came from. It is absent when an arming at launch or on resume failed, such as the saved binding of a script that is invalid here.
+`text` is what a handler passed to `notify()`, or why the session refused a goal or an arming. A goal that a handler's `set_goal()` requested while another goal is active gets `a goal is active or already queued; pass replace: true to replace it`, and the run starts with the active goal unchanged. `fire_id` names the firing the notice came from. It is absent when an arming on resume failed or a hook stopped because it [needs approval](/docs/hooks/#permissions).
 
-Caudra keeps up to 1,024 automation updates waiting for stdout and drops the oldest past that, so read missed firings back with `automation_history`.
+Caudra keeps up to 1,024 hook updates waiting for stdout and drops the oldest past that, so read missed firings back with `hook_history`.
 
-#### Automation runs
+#### Hook runs
 
-Messages that automations queue start automatic runs, each with its own `turn_start` and `result`. Such a run can start before the first prompt. It then uses the session's current permission mode, thinking level, and fast mode, and later automatic runs keep those settings until a prompt replaces them. Pending task results join that run.
+Messages that hooks queue start automatic runs, each with its own `turn_start` and `result`. Such a run can start before the first prompt. It then uses the session's current permission mode, thinking level, and fast mode, and later automatic runs keep those settings until a prompt replaces them. Pending task results join that run.
 
-A queued `user` message runs before any automation message. A message a script sends with `delivery: "guide"` joins a run already going, but while a prompt is queued it waits and then joins that prompt's run.
+A queued `user` message runs before any hook message. A message with `delivery: "guide"` joins a run already going, but while a prompt is queued it waits and then joins that prompt's run.
 
-`turn_start`, and `run` in the `result`, list the automation messages a run took as `automation_events`, beside `task_event_ids`:
+`turn_start`, and `run` in the `result`, list the hook messages a run took as `hook_events`, beside `task_event_ids`:
 
 ```json
 {"type":"system","subtype":"turn_start","run_id":3,"automatic":true,"task_event_ids":[],
- "automation_events":[{"automation":"deploy-watch","fire_id":"3vQBu5nX2kYmR8tL7eHcWd","seq":0}],...}
+ "hook_events":[{"automation":"deploy-watch","fire_id":"3vQBu5nX2kYmR8tL7eHcWd","seq":0}],...}
 ```
 
-Each entry names the automation, the firing, and the message's `seq` among that firing's actions, the `seq` that `automation_drop` takes. `turn_start` lists the messages the run started with. The `result` adds the `guide` messages that joined it, in order and without duplicates.
+Each entry names the hook under `automation`, the firing, and the message's `seq` among that firing's actions. The key keeps the name `automation` from before hooks replaced automations, because saved transcripts hold it. `turn_start` lists the messages the run started with. The `result` adds the `guide` messages that joined it, in order and without duplicates.
 
-Automation runs are billed like any other run. The [`[automations]`](/docs/configuration/#automations) limits and each script's own limits apply as in the TUI.
+Hook runs are billed like any other run. The [`[hooks]`](/docs/configuration/#hooks) limits and each hook's own limits apply as in the TUI.
 
 #### Pause and resume
 
-The `interrupt` control pauses every automation of the session, even when the session is idle. `automation_pause` sets the same pause and lets the run and its tasks continue. Running firings end as `cancelled`. Events that were waiting, and those that arrive during the pause, end as `paused` firings with the pause's reason, such as `paused by the SDK client`. Messages already queued wait for delivery. A script can set the same pause with `pause_automations()`. If the automations are paused already, the pause keeps its first reason and source.
+The `interrupt` control pauses every hook of the session, even when the session is idle. `hook_pause` sets the same pause and lets the run and its tasks continue. Running firings end as `cancelled`. Events that were waiting, and those that arrive during the pause, end as `paused` firings with the pause's reason, such as `paused by the SDK client`. Messages already queued wait for delivery. If the hooks are paused already, the pause keeps its first reason and source.
 
-The next `user` message lifts the pause, and so does a `goal_set` kickoff, since both are human input. Human input also resets the turn count that `max_unattended_turns` caps and ends the delivery backoff that follows a failed automation run. `automation_resume` lifts the pause without a prompt and leaves that turn count and the delivery backoff as they are. Once the pause lifts, armed automations with an `armed` trigger fire it with reason `unpaused`. Without a pause, `automation_resume` changes nothing.
+The next `user` message lifts the pause, and so does a `goal_set` kickoff, since both are human input. Human input also resets the turn count that `max_unattended_turns` caps and ends the delivery backoff that follows a failed hook run. `hook_resume` lifts the pause without a prompt and leaves that turn count and the delivery backoff as they are. Once the pause lifts, armed hooks with an `armed` event fire it with reason `unpaused`. Without a pause, `hook_resume` changes nothing.
 
 Both controls answer with `controls`. Its `controls.pause` holds the pause with its `reason`, its `source`, and the time `at` it was set, and is absent once the pause lifts:
 
 ```json
 {"type":"control_response","response":{"subtype":"success","request_id":"p1",
- "response":{"automation":{"kind":"controls","detail":{"controls":{
+ "response":{"hook":{"kind":"controls","detail":{"controls":{
    "pause":{"reason":"paused by the SDK client","source":{"kind":"sdk"},"at":1790000000000},
    "turn_window":{"turns":[]},"unattended":{"count":0},"delivery_backoff":{"errors":0,"until":null}},
-   "turns_per_hour":20,"max_unattended_turns":null,"blockers":[]}}}}}
+   "turns_per_hour":6,"max_unattended_turns":3,"blockers":[]}}}}}
 ```
 
-`unattended.count` is the turn count that `max_unattended_turns` caps. `delivery_backoff.errors` counts the automation runs that ended in error since the last successful run or human input. `delivery_backoff.until` is when the next delivery may start. `turn_window.turns` holds the start times of the automation turns in the rolling hour that `turns_per_hour` caps, and `blockers` lists what keeps the session from settling.
+`unattended.count` is the turn count that `max_unattended_turns` caps. `unattended.hook_goal` holds the condition of the last goal a hook set, until that goal ends. When it ends met, the count goes back to 0. `delivery_backoff.errors` counts the hook runs that ended in error since the last successful run or human input. `delivery_backoff.until` is when the next delivery may start. `turn_window.turns` holds the start times of the hook turns in the rolling hour that `turns_per_hour` caps, and `blockers` lists what keeps the session from settling.
 
-Closing stdin never pauses automations. Once it closes, no automation run starts. Automations stop before the rest of the session's work, and firings still running end as `interrupted`. The session is then saved with any pause and its limit counters, and `--resume <ID>` restores both, so a session closed while paused stays paused until the next human input or `automation_resume`.
+Closing stdin never pauses hooks. Once it closes, no hook run starts. Hooks stop before the rest of the session's work, and firings still running end as `interrupted`. The session is then saved with any pause and its limit counters, and `--resume <ID>` restores both, so a session closed while paused stays paused until the next human input or `hook_resume`.
 
 ### Autopilot
 

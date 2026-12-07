@@ -45,6 +45,7 @@ const ROWS = {
   execution_environment: { icon: "CpuIcon", work: "lookup", verbs: inflected("Inspect", "Inspecting", "Inspected") },
   task: { icon: "BotIcon", verbs: inflected("Delegate", "Delegating", "Delegated"), timed: true },
   task_control: { icon: "ActivityIcon" },
+  // Transcripts from releases before hooks hold calls of the retired automation tool.
   automation: { icon: "RepeatIcon" },
   batch: { icon: "LayersIcon", verbs: inflected("Batch", "Batching", "Batched") },
   todo_write: { icon: "ListTodoIcon", verbs: inflected("Update", "Updating", "Updated") },

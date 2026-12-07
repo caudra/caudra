@@ -120,7 +120,7 @@ MCP selectors use `server.tool` names, with the server's configured name and the
 | `files` | `file_read`, `file_write`, `file_edit`, `file_apply_patch`, `file_glob`, `file_grep`, `file_index` |
 | `source_code` | `source_code_context`, `source_code_refs` |
 | `execution` | `shell`, `execution_environment` (`host` in `code`) |
-| `delegation` | `task`, `task_control`, `automation` (`automation` in `code`) |
+| `delegation` | `task`, `task_control` |
 | `support` | `batch`, `question`, `todo_write`, `plan` |
 | `images` | `view_image`, `image_generate` (`image` in `code`) |
 | `messaging` | `list_sessions`, `send_message`, `publish_message`, `read_topic`, `work_assignment`, `commission` (`messaging` in `code`) |

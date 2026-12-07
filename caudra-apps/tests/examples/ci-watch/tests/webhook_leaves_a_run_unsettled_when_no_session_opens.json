@@ -1,0 +1,56 @@
+{
+  "trigger": "run_finished",
+  "event": {
+    "headers": {
+      "x-github-event": "workflow_run"
+    },
+    "body": {
+      "action": "completed",
+      "repository": {
+        "full_name": "acme/app"
+      },
+      "workflow_run": {
+        "id": 43,
+        "conclusion": "failure",
+        "display_title": "Fix flake",
+        "html_url": "https://github.com/acme/app/actions/runs/43",
+        "head_branch": "main"
+      }
+    }
+  },
+  "state": {
+    "watch": {
+      "repo": "acme/app",
+      "branch": "main",
+      "cwd": "/home/alice/app",
+      "handled": [
+        42
+      ]
+    }
+  },
+  "commissions": [
+    {
+      "error": "unavailable"
+    }
+  ],
+  "expect": {
+    "error": "the test fails this commission",
+    "effects": [
+      {
+        "kind": "commission",
+        "cwd": "/home/alice/app",
+        "error": "unavailable"
+      }
+    ],
+    "state": {
+      "watch": {
+        "repo": "acme/app",
+        "branch": "main",
+        "cwd": "/home/alice/app",
+        "handled": [
+          42
+        ]
+      }
+    }
+  }
+}

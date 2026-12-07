@@ -1,0 +1,1 @@
+{ "trigger": "poll", "expect": { "result": "nothing watched", "effects": [] } }

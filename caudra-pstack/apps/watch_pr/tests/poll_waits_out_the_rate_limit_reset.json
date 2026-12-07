@@ -1,0 +1,24 @@
+{
+  "trigger": "poll",
+  "state": {
+    "pr/acme/app/42": { "repo": "acme/app", "number": 42, "session": "@pr-watch", "signature": "draft=false mergeable=blocked checks=2 in_progress=2 reviews=0", "head": "0123456789abcdef0123456789abcdef01234567" }
+  },
+  "connections": [
+    {
+      "role": "github",
+      "request": { "method": "GET", "path": "repos/acme/app/pulls/42" },
+      "response": {
+        "status": 403,
+        "headers": { "x-ratelimit-remaining": "0", "x-ratelimit-reset": "1767225900" },
+        "json": { "message": "API rate limit exceeded" }
+      }
+    }
+  ],
+  "expect": {
+    "result": "acme/app#42: GitHub rate limited the app until 2026-01-01T00:05:00.000Z",
+    "state": {
+      "pr/acme/app/42": { "repo": "acme/app", "number": 42, "session": "@pr-watch", "signature": "draft=false mergeable=blocked checks=2 in_progress=2 reviews=0", "head": "0123456789abcdef0123456789abcdef01234567" },
+      "retry_at": 1767225900000
+    }
+  }
+}

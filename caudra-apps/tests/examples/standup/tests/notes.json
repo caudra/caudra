@@ -1,0 +1,5 @@
+{
+  "tool": "notes",
+  "state": { "notes/2026-01-01": [{ "text": "review the plan", "at": 1767225000000 }] },
+  "expect": { "result": [{ "text": "review the plan", "at": 1767225000000 }] }
+}

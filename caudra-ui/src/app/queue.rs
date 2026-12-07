@@ -21,7 +21,7 @@ use caudra_agent::{
     PromptAdmission, QueueChangeRefusal, QueueDelivery, QueueItemId, SteeringQueueEntry,
     is_run_failure_marker,
 };
-use caudra_automation::event::StartedBy;
+use caudra_hooks::event::StartedBy;
 use caudra_providers::{HistoryItemKind, ImageSource};
 use caudra_storage::id::{ControllerId, SessionId};
 
@@ -2675,7 +2675,7 @@ impl App {
             self.rearm_background();
             self.human_input();
         }
-        self.automation_run_started(started_by);
+        self.hook_run_started(started_by);
         self.goal_deferred = false;
         self.autopilot_checkin_due = false;
         self.state.goal.end_wait();

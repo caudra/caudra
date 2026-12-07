@@ -26,7 +26,6 @@ use notify::{
 };
 use tracing::{debug, warn};
 
-use crate::automation::catalog::AUTOMATIONS_SUBDIR;
 use crate::command::{
     COMMANDS_SUBDIR, GLOBAL_THIRD_PARTY_COMMAND_DIRS, PROJECT_COMMAND_DIRS,
     find_project_ancestor_dirs,
@@ -73,7 +72,6 @@ const GLOBAL_RULES: &[Rule] = &[
     (SKILLS_SUBDIR, &[ConfigSource::Skills]),
     (PROFILE_DIR, &[ConfigSource::PromptProfiles]),
     (COMMANDS_SUBDIR, &[ConfigSource::Commands]),
-    (AUTOMATIONS_SUBDIR, &[ConfigSource::Automations]),
 ];
 /// Under the working directory's `.caudra`, the only project directory these
 /// are read from. Project files refuse `{env:}`, so its `.env` feeds nothing
@@ -85,7 +83,6 @@ const PROJECT_RULES: &[Rule] = &[
     (INIT_LUA_FILE, &[ConfigSource::InitLua]),
     (LUA_MODULES_DIR, &[ConfigSource::InitLua]),
     (ENV.name, &[ConfigSource::ProjectEnv]),
-    (AUTOMATIONS_SUBDIR, &[ConfigSource::Automations]),
 ];
 /// Read under every project ancestor.
 const PROJECT_TIERS: &[Tiers] = &[
@@ -117,7 +114,6 @@ pub enum ConfigSource {
     Skills,
     PromptProfiles,
     Commands,
-    Automations,
     /// `init.lua` and the modules it requires.
     InitLua,
     GlobalEnv,
@@ -129,11 +125,7 @@ impl ConfigSource {
     /// files whose bytes can be compared.
     const fn reads_directories(self) -> bool {
         match self {
-            Self::Skills
-            | Self::PromptProfiles
-            | Self::Commands
-            | Self::Automations
-            | Self::InitLua => true,
+            Self::Skills | Self::PromptProfiles | Self::Commands | Self::InitLua => true,
             Self::Settings
             | Self::Permissions
             | Self::Mcp
@@ -546,7 +538,6 @@ mod tests {
         ConfigSource, ConfigWatcher, Debouncer, LUA_MODULES_DIR, MAX_DELAY, QUIET, VIM_WRITE_PROBE,
         WatchRoots, classify, source_files, watch_targets,
     };
-    use crate::automation::catalog::AUTOMATIONS_SUBDIR;
     use crate::command::{COMMANDS_SUBDIR, GLOBAL_THIRD_PARTY_COMMAND_DIRS, PROJECT_COMMAND_DIRS};
     use crate::decisions::PERMISSION_QUESTION_FILE;
     use crate::prompt::profile::PROFILE_DIR;
@@ -565,7 +556,6 @@ mod tests {
     const SKILL_FILE: &str = "SKILL.md";
     const SKILL_SWAP: &str = ".SKILL.md.swp";
     const COMMAND: &str = "review.md";
-    const SCRIPT: &str = "review.ts";
     const PROFILE: &str = "terse.md";
     const MODULE: &str = "helpers.lua";
     const UNRELATED: &str = "notes.txt";
@@ -597,7 +587,6 @@ mod tests {
         ConfigSource::Mcp,
         ConfigSource::Skills,
         ConfigSource::Commands,
-        ConfigSource::Automations,
         ConfigSource::InitLua,
         ConfigSource::ProjectEnv,
     ];
@@ -678,7 +667,6 @@ mod tests {
     #[test_case(Base::Global, &[SKILLS_SUBDIR, SKILL, SKILL_FILE], &[ConfigSource::Skills]; "global_skill")]
     #[test_case(Base::Global, &[PROFILE_DIR, PROFILE], &[ConfigSource::PromptProfiles]; "global_prompt_profile")]
     #[test_case(Base::Global, &[COMMANDS_SUBDIR, COMMAND], &[ConfigSource::Commands]; "global_command")]
-    #[test_case(Base::Global, &[AUTOMATIONS_SUBDIR, SCRIPT], &[ConfigSource::Automations]; "global_automation")]
     #[test_case(Base::Global, &[SWAP], &[]; "global_swap_file")]
     #[test_case(Base::Global, &[BACKUP], &[]; "global_backup_file")]
     #[test_case(Base::Global, &[VIM_WRITE_PROBE], &[]; "global_vim_write_probe")]
@@ -692,7 +680,6 @@ mod tests {
     #[test_case(Base::Cwd, &[PROJECT_DIR, INIT_LUA_FILE], &[ConfigSource::InitLua]; "project_init_lua")]
     #[test_case(Base::Cwd, &[PROJECT_DIR, LUA_MODULES_DIR, MODULE], &[ConfigSource::InitLua]; "project_lua_module")]
     #[test_case(Base::Cwd, &[PROJECT_DIR, ENV.name], &[ConfigSource::ProjectEnv]; "project_env_feeds_nothing_else")]
-    #[test_case(Base::Cwd, &[PROJECT_DIR, AUTOMATIONS_SUBDIR, SCRIPT], &[ConfigSource::Automations]; "project_automation")]
     #[test_case(Base::Cwd, &[PROJECT_DIR, SKILLS_SUBDIR, SKILL, SKILL_FILE], &[ConfigSource::Skills]; "project_skill")]
     #[test_case(Base::Cwd, &[PROJECT_DIR, COMMANDS_SUBDIR, COMMAND], &[ConfigSource::Commands]; "project_command")]
     #[test_case(Base::Cwd, &[PROJECT_DIR, PROVIDERS.name], &[]; "project_providers_are_not_read")]
@@ -771,7 +758,6 @@ mod tests {
     #[test_case(ConfigSource::Skills; "skills")]
     #[test_case(ConfigSource::PromptProfiles; "prompt_profiles")]
     #[test_case(ConfigSource::Commands; "commands")]
-    #[test_case(ConfigSource::Automations; "automations")]
     #[test_case(ConfigSource::InitLua; "init_lua")]
     fn a_directory_source_lists_no_files(source: ConfigSource) {
         let dir = TempDir::new().unwrap();
@@ -814,11 +800,11 @@ mod tests {
             (cwd.clone(), Some(RecursiveMode::NonRecursive)),
             (cwd.join(PROJECT_DIR), Some(RecursiveMode::NonRecursive)),
             (
-                cwd.join(PROJECT_DIR).join(AUTOMATIONS_SUBDIR),
+                cwd.join(PROJECT_DIR).join(LUA_MODULES_DIR),
                 Some(RecursiveMode::Recursive),
             ),
             (
-                under(&roots, Base::Ancestor, &[PROJECT_DIR, AUTOMATIONS_SUBDIR]),
+                under(&roots, Base::Ancestor, &[PROJECT_DIR, LUA_MODULES_DIR]),
                 None,
             ),
         ];

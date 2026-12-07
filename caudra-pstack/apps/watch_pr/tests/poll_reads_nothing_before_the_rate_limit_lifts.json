@@ -1,0 +1,15 @@
+{
+  "trigger": "poll",
+  "state": {
+    "pr/acme/app/42": { "repo": "acme/app", "number": 42, "session": "@pr-watch", "signature": "draft=false mergeable=blocked checks=2 in_progress=2 reviews=0", "head": "0123456789abcdef0123456789abcdef01234567" },
+    "retry_at": 1767225660000
+  },
+  "expect": {
+    "result": "waiting for GitHub's rate limit until 2026-01-01T00:01:00.000Z",
+    "effects": [],
+    "state": {
+      "pr/acme/app/42": { "repo": "acme/app", "number": 42, "session": "@pr-watch", "signature": "draft=false mergeable=blocked checks=2 in_progress=2 reviews=0", "head": "0123456789abcdef0123456789abcdef01234567" },
+      "retry_at": 1767225660000
+    }
+  }
+}

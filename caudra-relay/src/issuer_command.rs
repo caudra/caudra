@@ -5,17 +5,17 @@
 use std::{
     io::{self, Write},
     path::PathBuf,
-    time::{Duration, UNIX_EPOCH},
+    time::Duration,
 };
 
 use caudra_connect::api::SuspensionReason;
 use caudra_relay::{
     AbuseAction, AcmeAccount, AcmeRevoker, CaRevocation, LETS_ENCRYPT_DIRECTORY, Registry,
-    RelayPins, parse_network, reason_label, reason_named, revoke_queued, unix_now,
+    RelayPins, parse_duration, parse_network, reason_label, reason_named, revoke_queued,
+    rfc3339_seconds, unix_now,
 };
 use clap::{Args, Subcommand, ValueEnum};
 use color_eyre::eyre::{Result, WrapErr, bail};
-use humantime::{format_rfc3339_seconds, parse_duration};
 use tracing::{info, warn};
 
 const REASONS: &str = "phishing, malware, c2, report, cap or other";
@@ -270,8 +270,7 @@ pub async fn abuse(command: AbuseCommand, http: reqwest::Client) -> Result<()> {
             let events = registry.open()?.abuse_events(pending, since).await?;
             let mut out = io::stdout().lock();
             for event in events {
-                let observed =
-                    format_rfc3339_seconds(UNIX_EPOCH + Duration::from_secs(event.observed_at));
+                let observed = rfc3339_seconds(event.observed_at);
                 writeln!(
                     out,
                     "{}\t{observed}\t{}\t{}\t{}\t{}\t{}",

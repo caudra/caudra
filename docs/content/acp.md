@@ -38,7 +38,7 @@ caudra --yolo acp
 caudra --auto acp
 ```
 
-`-m` / `--model` picks the model new sessions open on. `--yolo` and `--auto` set the starting [permission mode](#config-options) and work on either side of `acp`. `--login` signs in as `caudra auth login` does and exits instead of serving. Other flags go before the subcommand, and [`caudra acp`](/docs/cli/#caudra-acp) lists the ones that also work after it. `--automation` and `--autopilot` are refused with `acp`.
+`-m` / `--model` picks the model new sessions open on. `--yolo` and `--auto` set the starting [permission mode](#config-options) and work on either side of `acp`. `--login` signs in as `caudra auth login` does and exits instead of serving. Other flags go before the subcommand, and [`caudra acp`](/docs/cli/#caudra-acp) lists the ones that also work after it. `--autopilot` is refused with `acp`.
 
 ACP uses your normal [provider configuration](/docs/providers/) and permissions.
 
@@ -67,7 +67,7 @@ When no provider is signed in and neither `-m` nor `default_model` names a model
 - **Live tool calls.** Tool progress streams as it happens, including batched calls, with diffs, structured shell output, usage, and spend. See [Turn updates](#turn-updates).
 - **Permissions and questions.** Tool permission prompts and the `question` tool appear in the editor. See [Permissions and questions](#permissions-and-questions).
 - **Subagents and background tasks.** The editor sees what subagents do and which shell commands run in the background, in the most detailed form it supports. It can also send a running subagent guidance and read its transcript. See [Subagents and background tasks](#subagents-and-background-tasks).
-- **Automations and autopilot (experimental).** An editor can arm automations and engage autopilot in the sessions it opens. See [Native session controls](#native-session-controls-experimental).
+- **Hooks and autopilot (experimental).** An editor can arm hooks and engage autopilot in the sessions it opens. See [Native session controls](#native-session-controls-experimental).
 - **Images and context.** Prompts can include images, PDFs, editor-attached text, and links to files in the session's directory. See [Prompts, cancellation, and steering](#prompts-cancellation-and-steering).
 - **MCP servers.** Servers from `mcp.toml` and the stdio and HTTP servers the editor passes. See [Sessions](#sessions).
 
@@ -191,6 +191,10 @@ When `mayMissEdits` is true, new servers always include `unreportedBy`. An empty
 
 A client that shows files in editors sets `clientCapabilities._meta["caudra/editorSaves"]: true` in `initialize`. Before a `drawing` or `sheet` call reads or writes a file, Caudra sends `_caudra/editor/save` with `{sessionId, paths, named, file}` to every connection that set the flag, whether or not it follows the calling session. A hub's connection is asked only while remote control is on and not paused, and only when its roots hold every path. `named` is the path the call names, with no link resolved, and `file` is where it leads. `paths` holds both, and the copy a `sheet` call writes when it writes one. Answer with `{}` once each editor of one of those paths has saved its edits, whether the save succeeded or not. The call waits up to 2 seconds for every connection asked, then goes on. A write still refuses to replace a version of the file that the call did not read.
 
+### App tabs (experimental)
+
+A client that can show an [app's UI](/docs/apps/#app-uis) sets `clientCapabilities._meta["caudra/appsOpen"]: true` in `initialize`. When a `code` snippet calls `apps.open(name)`, Caudra sends the notification `_caudra/apps/open` with `{name}` to each connection attached to the calling session that set the flag. `apps.open` answers how many connections it reached. Caudra sends it only while `experimental.apps` is on, and only for an installed app that has a UI.
+
 ### MCP resources (experimental)
 
 | Method | What it does |
@@ -231,13 +235,13 @@ An ACP host can expose an existing native session through its own controller. Cl
 
 Read `_meta.caudra.features` on the session's new, load, resume, or fork response before offering a control. It lists the controls that session supports, rather than everything the ACP server knows. An unsupported control fails with `invalid_request` rather than succeeding without doing anything. A control can also be refused because the session is busy, its target ended, or its runtime is unavailable.
 
-Sessions that `caudra acp` starts offer some of these controls too. They always offer `autopilot`, `session/revert`, and `session/unrevert`. With `experimental.automations` on, they offer `automation` and run scripts as [SDK sessions](/docs/headless/#automations) do. While autopilot is engaged, the client still gets each permission prompt. When autopilot answers first, the client gets `$/cancel_request` for the prompt and a `_caudra/permission/resolved` with `by: "autopilot"`.
+Sessions that `caudra acp` starts offer some of these controls too. They always offer `autopilot`, `session/revert`, and `session/unrevert`. With `experimental.hooks` on, they offer `hooks` and run [hooks](/docs/hooks/) as [SDK sessions](/docs/headless/#hooks) do. While autopilot is engaged, the client still gets each permission prompt. When autopilot answers first, the client gets `$/cancel_request` for the prompt and a `_caudra/permission/resolved` with `by: "autopilot"`.
 
-Every request below takes `sessionId`. A `?` marks an optional field. Automation, goal, and autopilot actions go inside a `request` object.
+Every request below takes `sessionId`. A `?` marks an optional field. Hook, goal, and autopilot actions go inside a `request` object.
 
 | Method | Other params | Result |
 | --- | --- | --- |
-| `_caudra/automation/control` | `request: {action, ...}` from the automation table below | `{kind, detail?}`, with `kind` such as `automations`, `validation`, `automation`, `detail`, `state`, `firings`, or `controls` |
+| `_caudra/hooks/control` | `request: {action, ...}` from the hook table below | `{kind, detail?}`, with `kind` such as `hooks`, `hook`, `firings`, or `controls` |
 | `_caudra/goal/control` | `request: {action: "set", condition}`, `{action: "clear"}`, or `{action: "setContinuationLimit", limit}` | Set returns `{status: "started", runId}`, `{status: "pending"}`, or `{status: "refused", reason, detail}`. Clear returns `{cleared}`, the condition of the active goal or finished result it removed, or `null` when neither existed. Setting the limit returns `{}` |
 | `_caudra/autopilot/control` | `request: {action: "engage", goal?}` or `{action: "stop"}` | `{engaged, goal}`, where `goal` is a goal-admission result or `null` |
 | `_caudra/session/revert` | `itemId` or [`at`](#revert-at-an-anchor), `mode: "conversation" \| "files" \| "both"` | `{status}`, one of `applied`, `rewound`, `preview`, `unchanged`, or `refused`. A preview is not an applied revert. A refusal is `{status: "refused", reason, detail}`, as [Revert and unrevert](#revert-and-unrevert) describes |
@@ -258,18 +262,15 @@ Every connection attached to a native session gets the same `_caudra/btw/started
 
 The owner runs one side question at a time. An ask while one runs fails with `invalid_request`: `a side question is still being answered`. So when two clients ask at once, only the first question runs, and the TUI keeps nothing of the refused one. Either client can stop the running question with its `runId`, and every client then gets `_caudra/btw/ended` with `outcome: "cancelled"`.
 
-| Automation `request.action` | Other request fields |
+| Hook `request.action` | Other request fields |
 | --- | --- |
 | `list` | None |
-| `validate`, `disarm`, `inspect` | `name` |
-| `arm` | `name`, `args?` |
-| `setArgs` | `name`, `args` |
-| `setState` | `name`, `state`, `expectedRevision` |
-| `clearState` | `name`, `expectedRevision` |
+| `arm` | `name`, `spec?`, `args?` |
+| `disarm` | `name` |
 | `history` | `name?`, `limit?` |
 | `pause`, `resume` | None |
 
-These action objects reject unknown fields. Automation inspection stays within the attached session, arming uses a manual origin, and these controls cannot grant script trust or shut down a runtime. Response `detail` keeps the native snapshot's field names. Automation errors retain their typed error in `error.data.error`.
+These action objects reject unknown fields. `arm` without `spec` arms a hook the session registered, and with one registers it, in the shape the [`hook_arm` control](/docs/headless/#hook-controls) takes. Arming uses a manual origin and follows the session's [permissions](/docs/hooks/#permissions). When the mode and rules leave it to a person and nobody approved the same registration before, the session sends `session/request_permission` with the whole registration in `rawInput` and arms the hook only once it is allowed. Plan mode and a deny rule refuse it without asking. A hook stopped for approval lists with an `availability` of kind `needs_approval` and its `reason`. History stays within the attached session. Response `detail` keeps the native snapshot's field names. Hook errors retain their typed error in `error.data.error`.
 
 A native fork is offered only when the owner can create and retain the child session. It uses the owner's live history rather than a saved copy of the parent. Keep the same `cwd` and pass no new MCP servers or additional directories. The fork response supplies the child's id. Its `_meta.caudra.fork` holds `{draft, warning, loadRequired: true}`, so load the child before prompting. Detaching the parent does not detach the child.
 
@@ -400,7 +401,7 @@ When two commands share a name, `compact` wins, then a skill, then an MCP prompt
 
 To retry `session/prompt` after a disconnect, check for `promptRetry` in the session's `_meta.caudra.features`, then resend with the same `_meta.caudra.messageId` in that session. If the original is queued or running, both requests get its answer. The session keeps its latest 256 answers and returns the original result for those IDs. If only the session history still holds the message, the retry gets `stopReason: "end_turn"` without the original usage. None of these retries runs the prompt again.
 
-Every prompt has an id. Caudra takes it from the request's `_meta.promptId` when that is a string and generates one otherwise. An id longer than 128 bytes is refused with an invalid-params error that names the limit. Every `session/update` the turn sends carries it in `_meta.caudra.promptId`, beside `controller`, the `{id, label}` of the connection that sent the prompt, and `runId`, the run that took the prompt in. The `user_message_chunk` that shows the prompt to other connections carries them too. The prompt response carries `_meta.caudra` with `promptId`, `durationMs`, and `usage`, the turn's token usage in full. A turn Caudra starts on its own, such as the one that reports a finished background task, answers no prompt, and its updates carry no `promptId`. A prompt sent while it runs waits for it to end. Caudra starts a turn of its own for a finished background task, a [message from another session](/docs/headless/#cross-session-messaging), a goal check-in, an automation, or to resume a turn a restart cut off. A prompt or steer that is waiting always starts first.
+Every prompt has an id. Caudra takes it from the request's `_meta.promptId` when that is a string and generates one otherwise. An id longer than 128 bytes is refused with an invalid-params error that names the limit. Every `session/update` the turn sends carries it in `_meta.caudra.promptId`, beside `controller`, the `{id, label}` of the connection that sent the prompt, and `runId`, the run that took the prompt in. The `user_message_chunk` that shows the prompt to other connections carries them too. The prompt response carries `_meta.caudra` with `promptId`, `durationMs`, and `usage`, the turn's token usage in full. A turn Caudra starts on its own, such as the one that reports a finished background task, answers no prompt, and its updates carry no `promptId`. A prompt sent while it runs waits for it to end. Caudra starts a turn of its own for a finished background task, a [message from another session](/docs/headless/#cross-session-messaging), a goal check-in, a hook, or to resume a turn a restart cut off. A prompt or steer that is waiting always starts first.
 
 A `resource_link` block whose `file://` URI names a file in the session's working directory reaches the agent as an [@ mention](/docs/context/#mention-a-file-with) of that file does in the TUI. Caudra reads the file when the prompt is sent and puts its contents in the request ahead of the prompt. A link to a file outside the working directory, or to one that does not exist, fails with `invalid_params` and `a file resource link must name a file in the session's directory: <uri>`. A link to a directory, or with another scheme, reaches the agent as the text `[Resource: <uri>]`. A link to a PDF attaches the file, as a [PDF mention](/docs/context/#mention-a-file-with) does. A linked PDF that would take the prompt past the 16 MiB or page limits below reaches the model as a note, and the turn still starts.
 
@@ -421,7 +422,7 @@ A second prompt to a busy session is refused with `invalid_request` (`-32600`), 
 - A cancel that arrives before the turn starts, or while it is settling, still answers `cancelled`.
 - A prompt sent after `session/cancel`, before the cancelled prompt is answered, waits for that answer and then starts the next turn. Cancelling and prompting again at once is how editors such as Orca steer. Another `session/cancel` answers the waiting prompt `cancelled` too.
 - A `session/cancel` sent while the session is idle never cancels a prompt sent after it.
-- It ends autopilot and pauses the session's automations. They stay paused until a client sends the automation control's `resume` action.
+- It ends autopilot and pauses the session's hooks. They stay paused until a client sends the hook control's `resume` action.
 
 `$/cancel_request` naming a running `session/prompt` does the same as `session/cancel`. Naming a request still queued behind a session that is starting or closing removes it, and it fails with `request_cancelled` (`-32800`). Any other request runs to completion.
 
@@ -565,7 +566,7 @@ The `initialize` answer to an opted-in client also carries `agentCapabilities._m
 | `mcp/resources` | [MCP resources](#mcp-resources-experimental): `_caudra/mcp/resources` and `_caudra/mcp/resource/read` |
 | `changeRequestCompose` | [Change request text](#change-request-text-experimental): `_caudra/changeRequest/compose` |
 | `session/new/model` | An explicit model spec in the new-session request's `_meta.caudra.model` |
-| `automation`, `goal`, `autopilot` | The corresponding [native control](#native-session-controls-experimental) method |
+| `hooks`, `goal`, `autopilot` | The corresponding [native control](#native-session-controls-experimental) method |
 | `goal/state` | `_meta.caudra.goalState` and `_caudra/goal/state`, as [Goal and autopilot state](#goal-and-autopilot-state) describes. Only clients with structured output see it |
 | `session/notices` | `notice` events, as [Session notices](#session-notices) describes. Only clients with structured output see it |
 | `session/revert`, `session/unrevert` | Conversation and file restore controls |
@@ -626,7 +627,7 @@ Handles identify one snapshot. Live snapshots share a bounded cache of 64 entrie
 | Pending tool call | `{type: "tool_pending", id, name}` before its arguments or result are available. |
 | Goal | `type` is `goal_evaluating`, `goal_evaluation`, `goal_finished`, `goal_deferred`, `goal_loop_cap`, `goal_stalled`, `goal_waiting`, `goal_turn_limit`, `goal_skipped`, `goal_evaluation_failed`, or `goal_cleared_after_error`. Fields carry the evaluation, verdict, reason, usage, retry delay, or limit that changed. |
 | Autopilot | `{type: "autopilot", event, ...details}`. `event` is `engaged`, `deciding`, `decided`, `stood_down`, `settled`, `retrying`, `implement_plan`, `caveat`, or `ended`. |
-| Automation | Sent by sessions that `caudra acp` starts, with `runId` `null`. `{type: "automation_fired", ...firing, absorbed?}` when a firing ends, with fields such as `fire_id`, `automation`, `trigger`, `status`, `reason`, and `error`. `absorbed` is the `fire_id` of an earlier skipped firing this one replaces. `{type: "automation_notice", automation, fire_id, text}` carries the text of a script's `notify()` or the reason an arming was refused. `fire_id` is `null` when no firing sent it. |
+| Hook | Sent by sessions that `caudra acp` starts, with `runId` `null`. `{type: "hook_fired", ...firing, absorbed?}` when a firing ends, with fields such as `fire_id`, `hook`, `trigger`, `status`, `reason`, and `error`. `absorbed` is the `fire_id` of an earlier skipped firing this one replaces. `{type: "hook_notice", hook, fire_id, text}` carries the text of a handler's `notify()`, the reason an arming was refused, or why a hook stopped until it is approved again. `fire_id` is `null` when no firing sent it. |
 | Live settings | `{type: "settings_changed", model, thinking?}` or `{type: "model_rerouted", ...reroute}`. |
 | Retry and nudge | `{type: "retry", attempt, message, delay_ms}` or `{type: "nudge", attempt, limit}`. |
 | Automatic input | `{type: "injected", text, task_event?, peer_event?, automation_event?, autopilot_event?}`. |
@@ -704,7 +705,7 @@ Caudra advertises `agentCapabilities._meta.caudra.childWork: true`, and `childSe
 | `_caudra/request/refused` | Notification | `sessionId`, `requestId`, `kind`, `message`. The answer did not settle the request. Reopen the pending card and show the message. The server sends the request again under the same ID. With `kind: "paused"`, keep answer controls disabled until the instance resumes. With `kind: "policy_denied"`, the answer would save a project or global permission rule but the link cap is `ask`. Keep controls enabled so the user can choose Once, Conversation, or Deny instead. Saving a rule requires a link cap of `auto` or `yolo`. Local stdio ACP is unchanged. The native TUI can still answer. |
 | `_caudra/session/delivery` | Notification | `sessionId`, `kind`, `message`. Sent only to clients that advertise `_meta["caudra/structuredOutput"]: 1`. Show `message` as a chat notice. `retrying` reports a background-result save that keeps failing, once per retry episode. `recovered` reports that saving succeeded after a retry notice. `stopFailed` reports that session work failed to stop, with the error as its message. Retry and recovery messages use the TUI's text. These notices are live only and are not replayed on load. |
 | `_caudra/session/unshown` | Notification | `sessionId`. An update of the session's turn was too long for this connection to be sent at all, such as a tool call whose id is longer than a browser takes. Sent at most once per turn. |
-| `_caudra/interruption/ended` | Notification | `sessionId`. What the session opened on cut off is no longer open, because a run started in it. That includes a run Caudra starts without a prompt, such as for an automation, which sends no `_caudra/turn/started`. Sent once to every connection attached to the session, over stdio too. |
+| `_caudra/interruption/ended` | Notification | `sessionId`. What the session opened on cut off is no longer open, because a run started in it. That includes a run Caudra starts without a prompt, such as for a hook, which sends no `_caudra/turn/started`. Sent once to every connection attached to the session, over stdio too. |
 
 The `turn`, `request`, and `session/unshown` notifications matter only when several connections share sessions, as the browser tabs of [`caudra serve`](/docs/serve/#chat) do. `caudra acp` over stdio has one connection, so it never sends them.
 

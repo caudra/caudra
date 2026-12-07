@@ -1,8 +1,8 @@
 use std::{collections::HashSet, fmt, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
 use http::{HeaderMap, HeaderValue, Method};
+use jiff::Timestamp;
 use serde_json::{Map, Value, json};
 use tokio_util::sync::CancellationToken;
 use url::Url;
@@ -20,6 +20,7 @@ use crate::user_agent::WebToolUserAgent;
 use crate::{WebToolDependencies, WebsearchBackend, WebsearchResult};
 
 const ENDPOINT: &str = "https://kagi.com/api/v1/search";
+const DATE_FORMAT: &str = "%Y-%m-%d";
 
 pub(crate) struct KagiProvider {
     api_key: Secret,
@@ -217,10 +218,10 @@ fn lower_body(
             .now()
             .checked_sub(Duration::from_secs(days * 24 * 60 * 60))
             .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-        let timestamp: DateTime<Utc> = time.into();
+        let timestamp = Timestamp::try_from(time).unwrap_or(Timestamp::UNIX_EPOCH);
         filters.insert(
             "after".into(),
-            Value::String(timestamp.format("%Y-%m-%d").to_string()),
+            Value::String(timestamp.strftime(DATE_FORMAT).to_string()),
         );
     }
     if !filters.is_empty() {

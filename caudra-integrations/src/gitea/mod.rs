@@ -22,8 +22,8 @@ use crate::change_requests::{
 };
 use crate::connection::{Connection, CredentialSource, RequestPolicy};
 use crate::integration::{
-    Autolink, AutolinkForm, Capabilities, CredentialField, Descriptor, Integration, ReferenceSigil,
-    TemplateLocations, ViewedFilesMode,
+    ApiAccess, Autolink, AutolinkForm, Capabilities, CredentialField, Descriptor, Integration,
+    ReferenceSigil, TemplateLocations, ViewedFilesMode,
 };
 use crate::issues::IssueTracker;
 use crate::media::Media;
@@ -206,6 +206,10 @@ impl Integration for Forge {
 
     fn request_policy(&self) -> RequestPolicy {
         self.policy.clone()
+    }
+
+    fn authorize(&self, connection: &Connection) -> Result<ApiAccess, IntegrationError> {
+        Ok(Api::new(connection)?.access())
     }
 
     /// Checks the server runs this service's product before it reads the

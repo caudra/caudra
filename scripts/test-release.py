@@ -1228,6 +1228,7 @@ class ReleaseWorkflowTests(unittest.TestCase):
                 "lint",
                 "test",
                 "machete",
+                "advisories",
                 "workcell-native",
                 "build",
                 "web-e2e",

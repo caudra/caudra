@@ -1562,7 +1562,7 @@ mod tests {
                 mode: "build".into(),
                 permission: "ask".into(),
                 external: false,
-                automation: None,
+                hook: None,
                 node: None,
                 token: None,
                 node_label: None,

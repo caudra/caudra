@@ -60,10 +60,10 @@ pub fn assert_every_variant(name: &str, sampled: BTreeSet<String>, variants: &[&
 mod tests {
     use strum::VariantNames;
 
-    use super::super::automations::WireAutomations;
     use super::super::buffer::{WireBufferChange, WireBufferUpdate};
     use super::super::directory::{WireBlockKind, WireDirectory, WirePaneState};
     use super::super::goal::WireGoalSections;
+    use super::super::hooks::WireHooks;
     use super::super::mcp::{WireMcp, WireMcpStatus};
     use super::super::peer::{
         WireMessageChannel, WirePeerAnswer, WirePeerCommand, WirePeerDecision,
@@ -162,8 +162,8 @@ mod tests {
     }
 
     #[test]
-    fn the_automations_read_back_as_frozen() {
-        read_back::<WireAutomations>(FROZEN, "WireAutomations", |_| None);
+    fn the_hooks_read_back_as_frozen() {
+        read_back::<WireHooks>(FROZEN, "WireHooks", |_| None);
     }
 
     #[test]

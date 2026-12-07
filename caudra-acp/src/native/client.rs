@@ -60,7 +60,7 @@ enum Downstream {
     Report(Box<WireTabReportFrame>),
     Goal(Vec<u8>),
     Tasks(Vec<u8>),
-    Automations(Vec<u8>),
+    Hooks(Vec<u8>),
     /// A queue listing, numbered as the channel read it among the others.
     Queue(u64, Vec<u8>),
     Transcript(WireTranscriptRef),
@@ -246,7 +246,7 @@ pub async fn attach(
             | Downstream::Report(_)
             | Downstream::Goal(_)
             | Downstream::Tasks(_)
-            | Downstream::Automations(_)
+            | Downstream::Hooks(_)
             | Downstream::Queue(..)
             | Downstream::Transcript(_)
             | Downstream::Buffer(_)
@@ -316,7 +316,7 @@ pub async fn attach(
         tools_preview,
         background: None,
         runtimes,
-        automation_events: Default::default(),
+        hook_events: Default::default(),
         mcp: Default::default(),
         restored: tab_reports.restored.clone(),
         resources,
@@ -451,8 +451,8 @@ async fn read_frames(
             Ok(Some(WireChannelFrame::Tasks(frame))) => {
                 Downstream::Tasks(frame.get().as_bytes().to_vec())
             }
-            Ok(Some(WireChannelFrame::Automations(frame))) => {
-                Downstream::Automations(frame.get().as_bytes().to_vec())
+            Ok(Some(WireChannelFrame::Hooks(frame))) => {
+                Downstream::Hooks(frame.get().as_bytes().to_vec())
             }
             Ok(Some(WireChannelFrame::Transcript(reference))) => Downstream::Transcript(reference),
             Ok(Some(WireChannelFrame::Buffer(frame))) => {
@@ -525,9 +525,7 @@ async fn follow(
                 .map_err(Into::into),
             Downstream::Goal(frame) => copy.goals(&frame, &reader).await.map_err(Into::into),
             Downstream::Tasks(frame) => copy.tasks(&frame, &reader).await.map_err(Into::into),
-            Downstream::Automations(frame) => {
-                copy.automations(&frame, &reader).await.map_err(Into::into)
-            }
+            Downstream::Hooks(frame) => copy.hooks(&frame, &reader).await.map_err(Into::into),
             Downstream::Queue(number, frame) => copy
                 .queue(number, &frame, &reader)
                 .await

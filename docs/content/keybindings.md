@@ -285,21 +285,9 @@ Some pickers add extra bindings on top of the defaults:
 | Peer Manager | `p` | Open This session: its name, inbound policy, subscriptions, and broadcasts |
 | Peer Manager | `a` | Apply the selected policy, confirming any relaxation |
 | Peer Manager | `Esc` | Cancel confirmation, clear the pattern field, or leave This session; then return to the list and close |
-| Automation Inspector | `Enter` | Open the row under the cursor: a firing's trace, an action's request and result, or a JSON node |
-| Automation Inspector | `Space` | Arm or disarm the selected automation |
-| Automation Inspector | `e` | Edit the selected automation's state or args |
-| Automation Inspector | `Ctrl+S` | Save the state or args being edited |
-| Automation Inspector | `t` | Trust the selected project script at the digest shown |
-| Automation Inspector | `p` | Pause or resume every automation in the session |
-| Automation Inspector | `c` | Clear the selected automation's state, after confirming |
-| Automation Inspector | `x` | Drop the waiting firing or outbox item under the cursor |
-| Automation Inspector | `r` | Dry-run the finished firing under the cursor against the script as it is now |
-| Automation Inspector | `o` | Open the script, at the failing line for a failed firing |
-| Automation Inspector | `y` | Copy the firing under the cursor as markdown |
-| Automation Inspector | `/` | Filter the list by name, description, or a session's title or @name |
-| Automation Inspector | `Tab` / `Shift+Tab` | Next or previous section |
-| Automation Inspector | `1-4` | Jump to a section |
-| Automation Inspector | `Left` / `Right` | Focus the list or the section |
+| Hooks | `Enter` | Show the selected hook's recent firings |
+| Hooks | `d` | Disarm the selected hook, or arm it again |
+| Hooks | `p` | Pause or resume every hook in the session |
 | Decisions | `Tab` / `Shift+Tab` | Next or previous section |
 | Decisions | `1-4` | Jump to a section |
 | Decisions | `Left` / `Right` | Focus the list or the detail |
@@ -367,13 +355,13 @@ Some pickers add extra bindings on top of the defaults:
 Some of these contexts belong to an [experimental feature](/docs/configuration/#experimental-features) and exist only while its switch is on:
 
 - Peer Manager: `agent_messaging`
-- Automation Inspector: `automations`
+- Hooks: `hooks`
 
 ## Context Inheritance
 
 Child contexts inherit their parent's bindings and add their own.
 
-- **Pickers** is the base for: Rewind Picker, Theme Picker, Model Picker, Queue, Commands, Search, File Picker, Stash Picker, Environment, Settings, Session Picker, Session Relocation, Worktree Picker, Peer Manager, Automation Inspector, Decisions, Autopilot Panel, Goal Panel
+- **Pickers** is the base for: Rewind Picker, Theme Picker, Model Picker, Queue, Commands, Search, File Picker, Stash Picker, Environment, Settings, Session Picker, Session Relocation, Worktree Picker, Peer Manager, Hooks, Decisions, Autopilot Panel, Goal Panel
 - **Workbench** is the base for: Workbench Explorer, Workbench Editor, Workbench Source Control, Workbench Search
 
 ## Overriding Keybindings

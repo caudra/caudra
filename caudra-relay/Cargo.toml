@@ -25,10 +25,10 @@ caudra-proxy = { workspace = true }
 clap = { workspace = true, features = ["env"] }
 color-eyre = { workspace = true }
 http = { workspace = true }
-humantime = { workspace = true }
 hyper = { workspace = true, features = ["http1", "server"] }
 hyper-util = { workspace = true, features = ["service", "tokio"] }
 instant-acme = { workspace = true, features = ["time"] }
+jiff = { workspace = true }
 quinn = { workspace = true }
 rcgen = { workspace = true }
 reqwest = { workspace = true }

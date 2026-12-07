@@ -1,0 +1,33 @@
+{
+  "trigger": "poll",
+  "state": {
+    "pr/acme/app/42": { "repo": "acme/app", "number": 42, "session": "@pr-watch" },
+    "pr/acme/app/43": { "repo": "acme/app", "number": 43, "session": "@pr-watch" }
+  },
+  "connections": [
+    {
+      "role": "github",
+      "request": { "method": "GET", "path": "repos/acme/app/pulls/42" },
+      "response": { "json": { "state": "closed", "merged": true } }
+    },
+    {
+      "role": "github",
+      "request": { "method": "GET", "path": "repos/acme/app/pulls/43" },
+      "response": { "status": 404, "json": { "message": "Not Found" } }
+    }
+  ],
+  "expect": {
+    "result": "acme/app#42: merged; acme/app#43: GitHub answered 404",
+    "effects": [
+      { "kind": "connection", "role": "github", "connection": "github", "method": "GET", "path": "repos/acme/app/pulls/42", "status": 200 },
+      { "kind": "message", "target": "@pr-watch", "status": "queued" },
+      { "kind": "notify", "status": "queued" },
+      { "kind": "connection", "role": "github", "connection": "github", "method": "GET", "path": "repos/acme/app/pulls/43", "status": 404 }
+    ],
+    "notifications": [{ "text": "acme/app#42 was merged.", "title": "pull request merged" }],
+    "state": {
+      "pr/acme/app/42": null,
+      "pr/acme/app/43": { "repo": "acme/app", "number": 43, "session": "@pr-watch" }
+    }
+  }
+}

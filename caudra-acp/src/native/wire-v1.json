@@ -12,7 +12,7 @@
     },
     { "goal": { "goal": { "active": null, "result": null, "continuation_limit": 0 }, "autopilot": null } },
     { "tasks": { "revision": 3, "generation": 2, "active": 1, "work": { "running": true, "settling": false, "unavailable": false }, "cards": [ { "kind": "agent", "owner": { "kind": "main" }, "task_id": "quiet-amber-heron", "invocation_id": "first-invocation", "call_id": "c", "root_call_id": "c", "label": "Review", "state": "completed", "background": true, "mode": "build", "generation": 2, "created_at": 1, "updated_at": 2, "result_truncated": false, "reports_truncated": false } ], "resident": [], "shells": [ { "record": { "execution_id": "exec-1", "owner": { "job": { "kind": "main" } }, "call_id": "exec-1", "command": "cargo build", "workdir": "/work/project", "created_at_ms": 1, "state": "running", "started": true }, "output": "live", "history_error": null }, { "record": { "execution_id": "exec-2", "owner": { "job": { "kind": "main" } }, "call_id": "exec-2", "command": "cargo build", "workdir": "/work/project", "created_at_ms": 1, "state": "running", "started": true }, "output": "stored", "history_error": null } ], "shell_jobs": [ "quiet-amber-heron" ] } },
-    { "automations": {"state": null, "events": [{"kind": "notice", "detail": {"automation": "ci-watch", "text": "checked the build"}}]} },
+    { "hooks": {"state": null, "events": [{"kind": "notice", "detail": {"hook": "ci-watch", "text": "checked the build"}}]} },
     { "queue": {"revision": 7, "delivery": "together_next_turn", "entries": [{"id": 3, "message_id": null, "lane": "steer", "controller": null, "summary": "run the tests", "editing": false}, {"id": 4, "message_id": null, "lane": "held", "controller": null, "summary": "then the docs", "editing": true}, {"id": 5, "message_id": null, "lane": "queue", "controller": null, "summary": "plan the release", "editing": false, "mode": "plan", "attachments": {"images": 1, "documents": 0, "commits": 0, "mentions": 2}}]} },
     { "transcript": { "epoch": 2, "rewrite_generation": 1, "length": 14 } },
     { "buffer": { "buffer_id": 1, "revision": 2, "change": { "Append": { "lines": [ { "spans": [ { "text": "hello", "style": "Default" } ] } ] } } } },
@@ -81,7 +81,7 @@
     { "type": "reload_settings" },
     { "type": "commit_selection", "spec": "anthropic/claude", "thinking": "high", "fast": false },
     { "type": "mcp", "command": { "type": "toggle", "server": "docs", "enabled": true } },
-    { "type": "automation_signal", "signal": "pause" },
+    { "type": "hook_signal", "signal": "pause" },
     {
       "type": "client_spend",
       "spend": {
@@ -136,7 +136,7 @@
     { "type": "task", "target": { "task_id": "task-1", "invocation_id": "i", "generation": 2 }, "operation": "kill" },
     { "type": "shell_stop", "execution_id": "exec-1" },
     { "type": "resume_interrupted" },
-    { "type": "automation", "request": { "kind": "arm", "detail": { "name": "watch", "args": {}, "origin": "manual" } } },
+    { "type": "hook", "request": { "kind": "arm", "detail": { "name": "watch", "args": {}, "origin": "manual" } } },
     { "type": "set_private", "private": true },
     { "type": "vacate", "worktree": "/projects/feature" },
     { "type": "hold_transition", "hold": true }
@@ -152,7 +152,7 @@
   "WireHold": [
     { "type": "next_turn", "ready": true },
     { "type": "automatic_runs", "ready": true, "heard": 4 },
-    { "type": "automation_delivery", "ready": false },
+    { "type": "hook_delivery", "ready": false },
     { "type": "peer", "blocked": true, "paused": false },
     { "type": "submissions", "prompt": "a draft", "goal": null },
     { "type": "dispatch", "allowed": true },
@@ -186,7 +186,7 @@
     { "type": "trust_project", "server": "docs" },
     { "type": "reject", "server": "docs" }
   ],
-  "WireAutomationSignal": ["human_input", "pause"],
+  "WireHookSignal": ["human_input", "pause"],
   "WireOutcome": [
     { "type": "done" },
     { "type": "flag", "value": true },
@@ -217,7 +217,7 @@
     { "type": "query", "revision": 2, "answer": { "type": "pending_request", "request": null } },
     { "type": "chunk", "chunk": null },
     { "type": "task", "card": { "kind": "agent", "owner": { "kind": "main" }, "task_id": "task-1", "invocation_id": "i", "call_id": "c", "root_call_id": "c", "label": "build", "state": "running", "background": true, "mode": "build", "generation": 2, "created_at": 0, "updated_at": 0, "result_truncated": false, "reports_truncated": false } },
-    { "type": "automation", "result": { "Err": { "kind": "unknown_automation", "detail": { "name": "watch" } } } },
+    { "type": "hook", "result": { "Err": { "kind": "unknown_hook", "detail": { "name": "watch" } } } },
     { "type": "peer", "result": { "Ok": {"type": "history_version", "version": 12} } },
     { "type": "peer", "result": { "Ok": {"type": "decided", "result": "queued"} } },
     { "type": "peer", "result": { "Err": "The session has no peer registration" } }
@@ -407,50 +407,30 @@
     { "url": "media://brief.pdf", "filename": "brief.pdf", "page_count": 2, "data": "JVBERi0xLjQ=" },
     { "url": "media://notes.pdf", "filename": null, "page_count": 1, "data": null }
   ],
-  "AutomationRequest": [
+  "HookRequest": [
     { "kind": "list" },
-    { "kind": "validate", "detail": { "name": "watch" } },
     { "kind": "arm", "detail": { "name": "watch", "args": {}, "origin": "manual" } },
     { "kind": "disarm", "detail": { "name": "watch" } },
-    { "kind": "delete", "detail": { "name": "watch" } },
-    { "kind": "trust", "detail": { "name": "watch", "digest": "sha256:ab" } },
-    { "kind": "inspect", "detail": { "name": "watch", "session_id": "s-1" } },
-    { "kind": "firing", "detail": { "fire_id": "fire-1" } },
-    { "kind": "action_body", "detail": { "fire_id": "fire-1", "seq": 1 } },
-    { "kind": "set_args", "detail": { "name": "watch", "args": {} } },
-    { "kind": "set_state", "detail": { "name": "watch", "state": {}, "expected_revision": 1 } },
-    { "kind": "clear_state", "detail": { "name": "watch", "expected_revision": 1 } },
-    { "kind": "drop", "detail": { "kind": "firing", "fire_id": "fire-1" } },
     { "kind": "pause", "detail": { "by": { "kind": "user" } } },
     { "kind": "resume" },
-    { "kind": "dry_run", "detail": { "fire_id": "fire-1" } },
-    { "kind": "history", "detail": { "name": "watch", "limit": 5 } },
-    { "kind": "sessions", "detail": { "limit": 5 } }
+    { "kind": "history", "detail": { "name": "watch", "limit": 5 } }
   ],
-  "AutomationResponse": [
-    { "kind": "automations", "detail": [] },
-    { "kind": "validation", "detail": { "name": "watch", "ok": true, "report": "ok" } },
-    { "kind": "automation", "detail": { "name": "watch", "description": "Watches the build.", "scope": "project", "path": "automations/watch.ts", "digest": "sha256:ab", "trust": "approved", "availability": { "kind": "available" }, "armed": null, "args": null, "declared_args": [], "status": { "kind": "idle" }, "last_firing": null, "triggers": [], "limits": null, "limiter": { "acting": [], "failure_streak": 0, "backoff_until": null }, "capabilities": { "network": [], "secrets": [], "messaging": { "reply": false, "send": [], "publish": [] } }, "host_functions": [], "warnings": [], "shadowed": [] } },
-    { "kind": "detail", "detail": { "session_id": "s-1", "name": "watch", "binding": null, "state": null, "firings": [] } },
-    { "kind": "firing", "detail": { "firing": { "fire_id": "fire-1", "automation": "watch", "digest": "sha256:ab", "trigger": "idle", "trigger_index": 0, "event_key": null, "consumed": false, "status": "completed", "reason": null, "error": null, "repeats": 1, "attempts": 0, "polls": 0, "state_outcome": null, "queued_at": 1, "deferred_until": null, "started_at": null, "finished_at": null, "action_count": 0, "first_action": null }, "event": {}, "event_cut": false, "state_patch": null, "patch_cut": false, "actions": [], "error_source": null } },
-    { "kind": "dry_run", "detail": { "fire_id": "fire-1", "trace": { "firing": { "fire_id": "fire-1", "automation": "watch", "digest": "sha256:ab", "trigger": "idle", "trigger_index": 0, "event_key": null, "consumed": false, "status": "completed", "reason": null, "error": null, "repeats": 1, "attempts": 0, "polls": 0, "state_outcome": null, "queued_at": 1, "deferred_until": null, "started_at": null, "finished_at": null, "action_count": 0, "first_action": null }, "event": {}, "event_cut": false, "state_patch": null, "patch_cut": false, "actions": [], "error_source": null }, "answers": [], "limited": null, "state_revision": 0 } },
-    { "kind": "firings", "detail": [{ "fire_id": "fire-1", "automation": "watch", "digest": "sha256:ab", "trigger": "idle", "trigger_index": 0, "event_key": null, "consumed": false, "status": "completed", "reason": null, "error": null, "repeats": 1, "attempts": 0, "polls": 0, "state_outcome": null, "queued_at": 1, "deferred_until": null, "started_at": null, "finished_at": null, "action_count": 0, "first_action": null }] },
-    { "kind": "action_body", "detail": { "fire_id": "fire-1", "seq": 1, "request": {}, "request_cut": false, "result": null, "result_cut": false } },
-    { "kind": "state", "detail": { "revision": 2 } },
-    { "kind": "controls", "detail": { "controls": { "turn_window": { "turns": [] }, "unattended": { "count": 0 }, "delivery_backoff": { "errors": 0, "until": null } }, "turns_per_hour": 20, "max_unattended_turns": null, "blockers": [{ "kind": "busy" }] } },
-    { "kind": "sessions", "detail": [] },
+  "HookResponse": [
+    { "kind": "hooks", "detail": [] },
+    { "kind": "hook", "detail": { "name": "watch", "description": "Watches the build.", "kind": "source", "digest": "sha256:ab", "availability": { "kind": "available" }, "armed": null, "args": null, "declared_args": [], "status": { "kind": "idle" }, "last_firing": null, "triggers": [], "limits": null, "limiter": { "acting": [], "failure_streak": 0, "backoff_until": null }, "host_functions": [], "expires_at": null } },
+    { "kind": "hook", "detail": { "name": "watch", "description": "Watches the build.", "kind": "source", "digest": "sha256:ab", "availability": { "kind": "needs_approval", "reason": "needs approval: armed under yolo" }, "armed": null, "args": null, "declared_args": [], "status": { "kind": "idle" }, "last_firing": null, "triggers": [], "limits": null, "limiter": { "acting": [], "failure_streak": 0, "backoff_until": null }, "host_functions": [], "expires_at": null } },
+    { "kind": "firing", "detail": { "firing": { "fire_id": "fire-1", "hook": "watch", "digest": "sha256:ab", "trigger": "idle", "trigger_index": 0, "event_key": null, "status": "completed", "reason": null, "error": null, "repeats": 1, "attempts": 0, "polls": 0, "state_outcome": null, "queued_at": 1, "deferred_until": null, "started_at": null, "finished_at": null, "action_count": 0, "first_action": null }, "event": {}, "event_cut": false, "state_patch": null, "patch_cut": false, "actions": [], "error_source": null } },
+    { "kind": "firings", "detail": [{ "fire_id": "fire-1", "hook": "watch", "digest": "sha256:ab", "trigger": "idle", "trigger_index": 0, "event_key": null, "status": "completed", "reason": null, "error": null, "repeats": 1, "attempts": 0, "polls": 0, "state_outcome": null, "queued_at": 1, "deferred_until": null, "started_at": null, "finished_at": null, "action_count": 0, "first_action": null }] },
+    { "kind": "controls", "detail": { "controls": { "turn_window": { "turns": [] }, "unattended": { "count": 0 }, "delivery_backoff": { "errors": 0, "until": null } }, "turns_per_hour": 20, "max_unattended_turns": 3, "blockers": [{ "kind": "busy" }] } },
     { "kind": "ack" }
   ],
-  "AutomationError": [
+  "HookError": [
     { "kind": "unavailable" },
-    { "kind": "unknown_automation", "detail": { "name": "watch" } },
-    { "kind": "trust_required", "detail": { "name": "watch", "digest": "sha256:ab", "path": "automations/watch.ts" } },
+    { "kind": "unknown_hook", "detail": { "name": "watch" } },
     { "kind": "invalid", "detail": { "name": "watch", "reason": "no meta" } },
-    { "kind": "delete_refused", "detail": { "name": "watch", "reason": "bundled" } },
     { "kind": "args", "detail": { "name": "watch", "reason": "missing" } },
-    { "kind": "state_conflict", "detail": { "name": "watch", "current": 3 } },
+    { "kind": "refused", "detail": { "name": "watch", "reason": "needs approval" } },
     { "kind": "unknown_firing", "detail": { "fire_id": "fire-1" } },
-    { "kind": "not_replayable", "detail": { "fire_id": "fire-1", "reason": "unfinished" } },
     { "kind": "not_waiting", "detail": { "fire_id": "fire-1", "seq": 1 } },
     { "kind": "session_not_saved", "detail": { "session_id": "s-1" } },
     { "kind": "storage", "detail": "locked" },
