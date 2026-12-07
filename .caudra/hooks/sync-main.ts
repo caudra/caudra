@@ -16,10 +16,28 @@
 //     "limits": { "max_per_hour": 6 }
 // });
 //
+// The schedule fires on the wall clock's quarter hours (:00, :15, :30, :45).
+//
 // Optional args: "base" (default "main"), the local branch to merge; "check"
-// ("make check"), the command that verifies the merge; "brief_over" (5), the
-// number of new commits above which a read-only subagent reads them; and
-// "notice_hours" (12), how long to wait for a safe point before notifying once.
+// ("make check"), the command that verifies the merge; "brief_over" (5, from 0
+// to 10000), the number of new commits above which a read-only subagent reads
+// them; and "notice_hours" (12, from 1 to 168), how long to wait for a safe
+// point before notifying once. An unknown arg or a value out of range disarms
+// the hook with a notification that names it, so /hooks shows why it stopped.
+//
+// An idle session gets a sync request, which starts a turn and expires after an
+// hour, when the hook may ask again. A working session gets only a nudge that
+// joins the running turn and asks the agent to stop at a todo, so the request
+// comes once the session is idle. The hook reads the SYNC-MAIN marker only from
+// the reply to its own requests, and holds a BLOCKED or WAIT reply against the
+// base commit that request named.
+
+const ARGS = ["base", "check", "brief_over", "notice_hours"];
+const HOUR = 3600;
+const REQUEST_EXPIRES = "1h";
+const NUDGE_EXPIRES = "15m";
+const MAX_REQUESTS = 4;
+const PASSING_ERRORS = ["rate_limit", "overloaded", "timeout", "network"];
 
 const {
     base = "main",
@@ -27,6 +45,12 @@ const {
     brief_over = 5,
     notice_hours = 12,
 }: { base?: string; check?: string; brief_over?: number; notice_hours?: number } = args;
+
+const problem = argProblem();
+if (problem !== null) {
+    await notify(`sync-main disarmed: ${problem}. Arm it again with that fixed.`);
+    done(problem);
+}
 
 let comparison: GitComparison | null;
 try {
@@ -45,21 +69,22 @@ if (comparison.operation !== null) skip(`a git ${comparison.operation} is in pro
 
 const baseHead = comparison.base_head;
 const t = now().unix;
-const hour = 3600;
-if (event.trigger === "idle" && state.sync_fire !== undefined && event.started_by.kind === "hook" && event.started_by.fire_id === state.sync_fire) {
-    state.sync_fire = null;
-    if (event.outcome !== "completed" && ["rate_limit", "overloaded", "timeout", "network"].includes(event.error_kind ?? "")) {
+const requests: Record<string, string> = state.requests ?? {};
+if (event.trigger === "idle" && event.started_by.kind === "hook" && requests[event.started_by.fire_id] !== undefined) {
+    const requested = requests[event.started_by.fire_id];
+    state.requests = null;
+    if (event.outcome !== "completed" && PASSING_ERRORS.includes(event.error_kind ?? "")) {
         skip("the sync turn hit a passing error, the next check asks again");
     }
     const reply = event.last_response.trim();
     if (lastLine(reply, "SYNC-MAIN: BLOCKED")) {
-        if (state.blocked === baseHead) skip("blocked on this base commit");
-        state.blocked = baseHead;
-        await notify(`sync-main is blocked on ${base} at ${baseHead}. The transcript says what a person must decide. Arm sync-main again after resolving it.`);
+        if (state.blocked === requested) skip("blocked on this base commit");
+        state.blocked = requested;
+        await notify(`sync-main is blocked on ${base} at ${requested}. The transcript says what a person must decide. Arm sync-main again after resolving it.`);
         return;
     }
-    if (lastLine(reply, "SYNC-MAIN: WAIT") && state.waiting_head !== baseHead) {
-        state.waiting_head = baseHead;
+    if (lastLine(reply, "SYNC-MAIN: WAIT") && state.waiting_head !== requested) {
+        state.waiting_head = requested;
         state.waiting_since = t;
     }
 }
@@ -73,22 +98,34 @@ if (event.trigger === "armed" && event.reason === "manual" && state.blocked !== 
     state.nudged = null;
 }
 if (state.blocked === baseHead) skip("blocked on this base commit");
-if (state.waiting_head === baseHead && state.waited_notice !== baseHead && t - state.waiting_since >= notice_hours * hour) {
+if (state.waiting_head === baseHead && state.waited_notice !== baseHead && t - state.waiting_since >= notice_hours * HOUR) {
     await notify(`sync-main has waited ${notice_hours} hours for a safe point to sync with ${base} at ${baseHead}. Check the session's current work.`);
     state.waited_notice = baseHead;
 }
 
-const policy = syncPolicy();
 if (event.session.status === "idle") {
-    if (state.asked === baseHead && t - state.asked_at < hour) skip("already asked for this base commit within the last hour");
-    await message(`Sync this worktree with ${base}: ${comparison.behind} commits arrived (now ${baseHead}).\n${policy}`);
+    if (state.asked === baseHead && t - state.asked_at < HOUR) skip("already asked for this base commit within the last hour");
+    await message(`Sync this worktree with ${base}: ${comparison.behind} commits arrived (now ${baseHead}).\n${syncPolicy()}`, { expires: REQUEST_EXPIRES });
     state.asked = baseHead;
     state.asked_at = t;
-    state.sync_fire = event.fire_id;
+    state.requests = Object.fromEntries([...Object.entries(requests), [event.fire_id, baseHead]].slice(-MAX_REQUESTS));
 } else {
     if (state.nudged === baseHead) skip("already added a sync todo for this base commit");
-    await message(`${base} gained ${comparison.behind} commits (now ${baseHead}). Add the todo \`Sync with ${base}\` right after your current item, and run it at the next safe point under the sync policy below. Do not stop running work for it.\n${policy}`, { delivery: "guide" });
+    await message(`${base} gained ${comparison.behind} commits (now ${baseHead}). Add the todo \`Sync with ${base}\` as the last item of your list, and do not merge ${base} yourself. When you reach that todo, end your turn: sync-main then asks for the sync with the steps to follow. Do not stop running work for it.`, { delivery: "guide", expires: NUDGE_EXPIRES });
     state.nudged = baseHead;
+}
+
+function argProblem(): string | null {
+    const unknown = Object.keys(args).filter((name) => !ARGS.includes(name));
+    if (unknown.length > 0) return `unknown arg ${unknown.map((name) => `"${name}"`).join(", ")}`;
+    if (base.length === 0) return `"base" is empty`;
+    if (check.length === 0) return `"check" is empty`;
+    return outOfRange("brief_over", brief_over, 0, 10000) ?? outOfRange("notice_hours", notice_hours, 1, 168);
+}
+
+function outOfRange(name: string, value: number, min: number, max: number): string | null {
+    if (Number.isInteger(value) && value >= min && value <= max) return null;
+    return `"${name}" must be a whole number from ${min} to ${max}, not ${value}`;
 }
 
 function lastLine(reply: Untrusted, marker: string): boolean {
