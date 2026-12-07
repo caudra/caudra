@@ -253,6 +253,21 @@ jobs:
       - run: make features-lint
       - run: make standalone-check
 
+  advisories:
+    name: RustSec advisories
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny
+      - run: cargo deny --locked check advisories
+
   workcell-native:
     name: Workcell native features
     needs: changes
@@ -468,7 +483,7 @@ jobs:
   ci-pass:
     name: CI
     if: always()
-    needs: [changes, web-assets, mobile, fmt, fmt-lua, lint, test, machete, workcell-native, build, web-e2e, macos, windows]
+    needs: [changes, web-assets, mobile, fmt, fmt-lua, lint, test, machete, advisories, workcell-native, build, web-e2e, macos, windows]
     runs-on: ubuntu-24.04
     steps:
       - if: >-
