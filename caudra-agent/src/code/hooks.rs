@@ -812,6 +812,9 @@ fn value_error(message: impl Into<String>) -> ScriptError {
 }
 
 #[cfg(test)]
+mod project_hooks;
+
+#[cfg(test)]
 mod tests {
     use std::fs;
     #[cfg(unix)]
@@ -834,6 +837,7 @@ mod tests {
     use serde_json::{Map, Value, json};
     use test_case::test_case;
 
+    use super::project_hooks::{documented_spec, project_hook};
     use super::{
         ACTION_SHAPE, ARG_BOOL, ARG_FLOAT, ARG_INT, ARG_LIST, ARG_SHAPE, ARG_STRING, ARGS_FIELD,
         ARM, Action, DELIVERY_KEY, DISARM, EXPERIMENT_OFF, FILE_EXTENSION, FILE_KEY, FILE_OUTSIDE,
@@ -895,6 +899,8 @@ mod tests {
     const UNKNOWN_HOOK: &str = "never-registered";
     const ARMED_FIELDS: &str = r#"triggers: [{ kind: "armed" }]"#;
     const FIRINGS: usize = 2;
+    const SYNC_MAIN_HOOK: &str = "sync-main";
+    const PSTACK_SYNC_HOOK: &str = "pstack-sync";
 
     /// How the session's permissions settle a `hooks.arm` call.
     #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1189,6 +1195,26 @@ mod tests {
             let (reply, _) = armer.arm(spec, None).await;
 
             assert!(reply.is_ok(), "{reply:?}");
+            runtime.shutdown().await;
+        });
+    }
+
+    /// Each hook under `.caudra/hooks/` arms with the call its header documents.
+    #[test_case(SYNC_MAIN_HOOK; "sync_main")]
+    #[test_case(PSTACK_SYNC_HOOK; "pstack_sync")]
+    fn a_project_hook_arms_as_its_header_documents(name: &str) {
+        let (path, source) = project_hook(name);
+        smol::block_on(async {
+            let fixture = HookFixture::default();
+            let target = fixture.project().join(&path);
+            fs::create_dir_all(target.parent().unwrap()).unwrap();
+            fs::write(&target, &source).unwrap();
+            let runtime = fixture.spawn(&[]).await;
+            let armer = Armer::new(&fixture, AgentMode::Build, PermissionMode::Yolo, None);
+
+            let (reply, _) = armer.arm(documented_spec(&source), None).await;
+
+            assert_eq!(reply.unwrap()[ID], name);
             runtime.shutdown().await;
         });
     }

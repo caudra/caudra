@@ -9,7 +9,7 @@ runs.csv
 /result
 .maki/
 **/.caudra/*
-!/.caudra/automations/
+!/.caudra/hooks/
 !/.caudra/skills/
 external_repos/
 AGENTS.local.md

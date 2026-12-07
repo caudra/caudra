@@ -216,25 +216,40 @@ Caudra bundles four skill packs: pstack in `caudra-pstack/`, from [cursor/plugin
 
 `translated/translations.json` records the upstream hash each translation was made from. After a sync, the script prints a line for each file that needs work: `TRANSLATE` when upstream changed a translated file, `NEW` when it added or changed one with no translation, `ORPHAN` when a translated file went away, and, for pstack, `PORT` when a script with a Rust port in `caudra-pstack/src/scripts/` changed. `cargo test -p caudra-pstack`, `cargo test -p caudra-mattpocock`, `cargo test -p caudra-emil`, and `cargo test -p caudra-knowledge-work` fail while any page still names a foreign term or any translation is stale. The `skillpack-translate` skill in `.caudra/skills/` holds the rules for translating, with a reference page per pack, and `make sync-<pack> ARGS='--mark <path>...'` records a finished translation.
 
-The `pstack-sync` automation in `.caudra/automations/` runs that routine once a day: it merges `main` into its own branch, pulls your cursor/plugins clone, syncs, retranslates with the skill, validates, and fast-forwards your local `main`. To set it up:
+The `pstack-sync` hook in `.caudra/hooks/` runs that routine once a day: it merges `main` into its own branch, pulls your cursor/plugins clone, syncs, retranslates with the skill, validates, and fast-forwards your local `main`. A hook belongs to the session that armed it and acts only while Caudra has that session open. To set it up:
 
-1. In your global `caudra.toml`, set `[experimental] hooks = true` and `[autopilot] max_continuations = 0`.
+1. In your global `caudra.toml`, set `hooks = true` under `[experimental]`, `max_continuations = 0` under `[autopilot]`, and `max_unattended_turns = 12` under `[hooks]`. A run starts five hook turns in a row with no message from you, one goal per step and the landing request, and each retry of a landing that waits on a busy main checkout starts one more.
 2. Create its worktree: `git worktree add ../caudra-pstack-sync -b pstack-sync main`.
-3. In that worktree, start `caudra --autopilot` in Build mode and trust the project's automations in `/automations`.
-4. Arm it with the path of your main checkout and of your cursor/plugins clone: `/automations arm pstack-sync {"main_worktree": "/path/to/caudra", "plugins_checkout": "/path/to/cursor-plugins"}`.
+3. In that worktree, start `caudra --autopilot` in Build mode.
+4. Ask the agent to arm the `pstack-sync` hook from `.caudra/hooks/pstack-sync.ts` with the path of your main checkout and of your cursor/plugins clone. The file's first lines hold the exact `hooks.arm` call, which the agent runs in the `code` tool. The permission prompt shows the whole registration.
 
-Each run writes its report to `target/pstack-sync/<date>.md` in the worktree and notifies you when it lands, or when something needs a person.
+Each run writes its report to `target/pstack-sync/<date>.md` in the worktree and notifies you when it lands, or when something needs a person. `/hooks` shows the hook's next firing and last outcome, and pauses or disarms it. When a step stops, fix what the notification names, then ask the agent to arm `pstack-sync` again, which runs `hooks.arm("pstack-sync")` and retries the step. Resuming the session keeps the hook, but a new session starts without it, so arm it again there.
 
 ## Keeping a worktree current
 
-The experimental `sync-main` automation in `.caudra/automations/` checks local `main` every 15 minutes, when armed, and when the session becomes idle. It spends no model turn while the worktree is current. When `main` moves, it asks an idle session to sync or sends a working session one request to add `Sync with main` after its current todo. The sync policy reads what arrived, adopts work that `main` already implements, merges at a safe point, and runs `make check`. It never pushes or changes the main checkout.
+The experimental `sync-main` hook in `.caudra/hooks/` checks local `main` every 15 minutes, when armed, and when the session becomes idle. It spends no model turn while the worktree is current. When `main` moves, it asks an idle session to sync or sends a working session one request to add `Sync with main` after its current todo. The sync policy reads what arrived, adopts work that `main` already implements, merges at a safe point, and runs `make check`. It never pushes or changes the main checkout.
 
-1. Enable `[experimental] hooks = true` in your global `caudra.toml` and restart Caudra.
-2. If this worktree branched before the script landed, run one manual `git merge main` to get it.
-3. Trust `sync-main` once in `/automations`. That grant carries to sibling worktrees with the same script.
-4. In each worktree session, run `/automations arm sync-main`.
+1. Set `hooks = true` under `[experimental]` in your global `caudra.toml` and restart Caudra.
+2. If this worktree branched before the hook landed, run one manual `git merge main` to get it.
+3. In each worktree session, ask the agent to arm the `sync-main` hook from `.caudra/hooks/sync-main.ts`. The file's first lines hold the exact `hooks.arm` call.
 
-The optional args are `base` (default `"main"`), `check` (`"make check"`), `brief_over` (`5` commits), and `notice_hours` (`12` hours). A blocked sync notifies once per base SHA and waits until the base moves or you arm it again manually. Editing the script, including receiving an edit through a merge, revokes its trust until you approve the new digest.
+The optional args are `base` (default `"main"`), `check` (`"make check"`), `brief_over` (`5` commits), and `notice_hours` (`12` hours). A blocked sync notifies once per base SHA and waits until the base moves or you arm it again. `hooks.arm` reads the file once, so a change to it, including one a merge brings, acts only after you arm the hook again with the full call. `hooks.arm("sync-main")` arms the text it read before. Each new arming asks for approval unless your permission rules settle it. `/hooks` shows, pauses, and disarms the hook, and a new session starts without it.
+
+## An hourly tick
+
+A long autonomous run drifts from its plan. A prompt hook on an hourly schedule sends the session the same check every hour while Caudra has it open. Ask the agent to arm one such as this in the `code` tool, and disarm it in `/hooks` when the run ends:
+
+```js
+await hooks.arm({
+  name: "hourly-tick",
+  description: "Audits the run against its plan every hour",
+  on: [{ kind: "schedule", cron: "0 * * * *", catch_up: "skip" }],
+  action: { prompt: "Re-read the plan and audit the run against it. Fix drift now, judge every running task by what it changed, and report only what changed since the last tick." },
+  limits: { max_turns_per_hour: 1 },
+});
+```
+
+pstack's `poteto-mode` playbooks arm the same kind of tick for their audits.
 
 ## Working on Workcell
 
