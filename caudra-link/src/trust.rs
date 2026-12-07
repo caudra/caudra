@@ -1,3 +1,4 @@
+use caudra_storage::id::{Node, canonical_id};
 use caudra_storage::private_file::{PrivateFile, PrivateFileError};
 use futures::future::{self, BoxFuture, FutureExt};
 use serde::{Deserialize, Serialize};
@@ -11,9 +12,11 @@ use crate::{
 
 /// v2 records which hub manages the node and names that hub's tenure, and
 /// an older build, which would drop each pin's management as it
-/// saved, refuses it.
-pub const HUBS_VERSION: u32 = 2;
+/// saved, refuses it. v3 names hubs by `node_` ids, which an older build
+/// would not match.
+pub const HUBS_VERSION: u32 = 3;
 const PRE_ENROLLMENT_HUBS_VERSION: u32 = 1;
+const PRE_NODE_ID_HUBS_VERSION: u32 = 2;
 const REGISTRY_LIMIT: usize = 1024 * 1024;
 const HUBS_FILE: &str = "link/hubs.json";
 
@@ -238,7 +241,12 @@ impl HubTrust {
             serde_json::from_slice(data).map_err(|_| LinkError::CorruptStore(HUBS_FILE))?;
         match registry.version {
             HUBS_VERSION => {}
-            PRE_ENROLLMENT_HUBS_VERSION => registry.version = HUBS_VERSION,
+            PRE_ENROLLMENT_HUBS_VERSION | PRE_NODE_ID_HUBS_VERSION => {
+                registry.version = HUBS_VERSION;
+                for hub in &mut registry.hubs {
+                    hub.id = canonical_id::<Node>(&hub.id);
+                }
+            }
             version => {
                 return Err(LinkError::StoreVersion {
                     file: HUBS_FILE,
@@ -513,6 +521,10 @@ mod tests {
     const NOW_MS: u64 = 1_000;
     const COMMITTED: &str = "committed";
     const PRE_ENROLLMENT_VERSION: u32 = 1;
+    const PRE_NODE_ID_VERSION: u32 = 2;
+    const VERSION_FIELD: &str = "version";
+    const HUBS_FIELD: &str = "hubs";
+    const ID_FIELD: &str = "id";
     const NEWER_VERSION: u32 = HUBS_VERSION + 1;
 
     fn private_directory() -> TempDir {
@@ -746,6 +758,37 @@ mod tests {
         assert_eq!(
             managements(&trust),
             [Management::Managing, Management::OptedOut]
+        );
+    }
+
+    #[test_case(PRE_ENROLLMENT_VERSION ; "pre_enrollment")]
+    #[test_case(PRE_NODE_ID_VERSION ; "pre_node_id")]
+    fn an_older_file_names_its_hubs_by_node_ids(version: u32) {
+        let directory = private_directory();
+        let trust = HubTrust::open(directory.path()).unwrap();
+        let hub = pin(FIRST, Management::Operational);
+        let path = directory.path().join(HUBS_FILE);
+        trust.remove(UNKNOWN).unwrap();
+        fs::write(
+            &path,
+            serde_json::to_vec(&json!({
+                VERSION_FIELD: version,
+                HUBS_FIELD: [HubPin {
+                    id: hub.identity.fingerprint().to_string(),
+                    ..hub.clone()
+                }],
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        trust.set_management(UNKNOWN, Management::Managing).unwrap();
+
+        let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved[VERSION_FIELD], HUBS_VERSION);
+        assert_eq!(
+            saved[HUBS_FIELD][0][ID_FIELD],
+            hub.identity.node_id().to_string()
         );
     }
 

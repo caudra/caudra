@@ -31,7 +31,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, put};
 use axum::{Extension, Json, Router};
 use caudra_storage::atomic_write_permissions;
-use caudra_storage::id::SessionId;
+use caudra_storage::id::{Node, SessionId, deserialize_canonical};
 use http::StatusCode;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
@@ -75,6 +75,7 @@ pub(crate) enum MarksRefusal {
 /// What one device keeps about one session.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct SessionMarks {
+    #[serde(deserialize_with = "deserialize_canonical::<Node, _>")]
     node: String,
     session: SessionId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -542,6 +543,8 @@ mod tests {
     const DEVICE_ID: &str = "AAAAAAAAAAAAAAAAAAAAAA";
     const OTHER_DEVICE_ID: &str = "AQEBAQEBAQEBAQEBAQEBAQ";
     const WALL_SECONDS: i64 = 1_795_000_000;
+    const LEGACY_NODE: &str = "aLRxlCJBsQD_nG7nv3s6O5meCw9QWEyLt6OaKRAMFo0";
+    const NODE_ID: &str = "node_38phrs88j1p40fz73ewyzqpehv";
     const MUTED: SessionPolicy = SessionPolicy {
         muted: true,
         snoozed_until: None,
@@ -965,6 +968,30 @@ mod tests {
             .unwrap();
 
         assert!(block_on(poll_once(marks.notifications_changed())).is_some());
+    }
+
+    #[test]
+    fn a_look_kept_under_a_legacy_node_id_reads_under_its_node_id() {
+        let dir = TempDir::new().unwrap();
+        let session = SessionId::generate();
+        DeviceSessions::load(dir.path())
+            .look(
+                device(DEVICE_ID),
+                LEGACY_NODE.to_owned(),
+                session,
+                wall(0),
+                |_| true,
+            )
+            .unwrap();
+
+        let kept = DeviceSessions::load(dir.path()).seen(|_| true);
+
+        assert_eq!(
+            kept.iter()
+                .map(|seen| seen.node.as_str())
+                .collect::<Vec<_>>(),
+            [NODE_ID]
+        );
     }
 
     #[test]

@@ -349,6 +349,14 @@ pub fn canonical_id<K: IdKind>(s: &str) -> String {
         .map_or_else(|_| s.to_owned(), |id| id.to_string())
 }
 
+/// Reads a string as [`canonical_id`] spells it, for a stored field that may
+/// hold an id of kind `K` in a legacy form.
+pub fn deserialize_canonical<'de, K: IdKind, D: Deserializer<'de>>(
+    de: D,
+) -> Result<String, D::Error> {
+    Ok(canonical_id::<K>(&String::deserialize(de)?))
+}
+
 /// What a kind of readable id is about, and the bodies its ids may have.
 pub trait SlugKind: 'static {
     const PREFIX: &'static str;
