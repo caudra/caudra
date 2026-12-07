@@ -21,8 +21,11 @@
 //! A commissioned session opens on this server's own ACP host as a page's would, in the
 //! canonical form of a directory under one of the roots the app declares, titled for the app and
 //! the trigger, in Ask mode whatever the default mode, with the handler's prompt as its first user
-//! message. The handler gets the session's id once the prompt went in, never how the session's
-//! work ended. A session that opened and never took its prompt is deleted. At most
+//! message. The handler gets the session's id once the prompt went in. When the session's first
+//! turn ends, the app's `on_commission_finished` runs with how it ended and the text of its last
+//! reply; a commission whose end this server did not see, because it stopped or lost the
+//! session's connection, is recorded as cancelled when the next server starts. A session that
+//! opened and never took its prompt is deleted. At most
 //! [`MAX_WORKING_COMMISSIONS`] commissioned sessions work at once: one counts while its first
 //! turn runs, and stops counting once that turn ends or waits on an answer. One whose connection
 //! was lost counts until the server sees its turn stop.
@@ -50,9 +53,9 @@ use caudra_agent::code::apps::trigger_refusal;
 use caudra_apps::host::StopHandle;
 use caudra_apps::webhook::{Delivery, MAX_BODY_BYTES, has_envelope};
 use caudra_apps::{
-    AppHost, Apps, CommissionFailure, CommissionRequest, ConnectionAnswer, ConnectionCall,
-    FailureKind, Fired, HostFailure, HttpAnswer, MessageRequest, OutboundRequest, Received, Secret,
-    ToolSpec, TriggerPolicy, Unreceived,
+    AppHost, Apps, CommissionFailure, CommissionOutcome, CommissionRequest, ConnectionAnswer,
+    ConnectionCall, FailureKind, Fired, HostFailure, HttpAnswer, MessageRequest, OutboundRequest,
+    Received, Reply, Secret, ToolSpec, TriggerPolicy, Unreceived,
 };
 use caudra_config::load_global_permissions;
 use caudra_storage::StateDir;
@@ -106,6 +109,16 @@ const SET_CONFIG_OPTION: &str = "session/set_config_option";
 const SESSION_RENAME: &str = "_caudra/session/rename";
 const SESSION_PROMPT: &str = "session/prompt";
 const SESSION_DELETE: &str = "session/delete";
+const SESSION_UPDATE: &str = "session/update";
+const UPDATE_KIND: &str = "sessionUpdate";
+const MESSAGE_CHUNK: &str = "agent_message_chunk";
+const TOOL_CALL: &str = "tool_call";
+const CONTENT: &str = "content";
+const CONTENT_TYPE: &str = "type";
+const TEXT: &str = "text";
+const STOP_REASON: &str = "stopReason";
+const END_TURN: &str = "end_turn";
+const CANCELLED: &str = "cancelled";
 const PERMISSIONS_OPTION: &str = "permissions";
 const ASK_MODE: &str = "ask";
 const INITIALIZE_ID: u64 = 1;
@@ -148,6 +161,8 @@ pub(crate) struct Commissioner {
     runtime: Handle,
     working: WorkingCount,
     status: StatusFeed,
+    /// Told once the end of a commissioned session's first turn was recorded to run.
+    ended: Arc<Notify>,
 }
 
 /// One commissioned session still on its first turn.
@@ -205,11 +220,13 @@ impl Commissioner {
             runtime,
             working: Arc::default(),
             status,
+            ended: Arc::default(),
         }
     }
 
     /// Opens the session `request` asks for on behalf of `app`'s `trigger`, and answers its id
-    /// once the prompt went in. Gives up once the request's time is up or `cancel` fires; one
+    /// once the prompt went in, recorded in `apps` so the end of its first turn runs the app's
+    /// `on_commission_finished`. Gives up once the request's time is up or `cancel` fires; one
     /// given up on after `session/new` was sent fails as an unknown outcome. Blocks; never call
     /// it on the runtime.
     fn commission(
@@ -218,6 +235,7 @@ impl Commissioner {
         trigger: &str,
         request: CommissionRequest,
         cancel: &CancelToken,
+        apps: &Arc<Apps>,
     ) -> Result<String, CommissionFailure> {
         let cwd = admitted_cwd(&request.cwd, &request.roots)?;
         let slot = Working::take(&self.working).ok_or_else(|| {
@@ -258,7 +276,10 @@ impl Commissioner {
         let stopped = match opened {
             Ok(session) => {
                 tracing::info!(%app, %trigger, %session, %cwd, ?model, "an app commissioned a session");
-                self.watch_first_turn(client, &session, slot);
+                if let Err(error) = apps.commissioned(app, trigger, &session) {
+                    tracing::warn!(%app, %trigger, %session, %error, "could not record a commissioned session; its end runs no handler");
+                }
+                self.watch_first_turn(client, session.clone(), slot, Arc::clone(apps));
                 return Ok(session);
             }
             Err(stopped) => stopped,
@@ -296,17 +317,40 @@ impl Commissioner {
     }
 
     /// Holds `slot` while the session's first turn runs: until its prompt is answered or the
-    /// host asks the session's clients something. Once the connection is lost, until the status
-    /// feed sees the session do anything but work.
-    fn watch_first_turn(&self, mut client: Client, session: &str, slot: Working) {
+    /// host asks the session's clients something. Once the prompt is answered, records in `apps`
+    /// how the turn ended, with its last reply. Once the connection is lost, holds `slot` until
+    /// the status feed sees the session do anything but work, and records nothing: the
+    /// commission stays open until the next server starts.
+    fn watch_first_turn(
+        &self,
+        mut client: Client,
+        session: String,
+        slot: Working,
+        apps: Arc<Apps>,
+    ) {
         let session_id = session.parse::<SessionId>().ok();
         let status = self.status.clone();
+        let ended = Arc::clone(&self.ended);
         self.runtime.spawn(async move {
             let mut slot = Some(slot);
+            let mut reply = Reply::default();
             loop {
                 match client.frame().await {
-                    Frame::Answer { id, .. } if id == PROMPT_ID => return,
+                    Frame::Answer { id, answer } if id == PROMPT_ID => {
+                        drop(slot);
+                        let outcome = turn_outcome(&answer);
+                        let recorded = task::spawn_blocking(move || {
+                            apps.commission_finished(&session, outcome, Some(&reply), now_ms())
+                                .inspect_err(|error| tracing::warn!(%session, %error, "could not record the end of a commissioned session's first turn"))
+                        })
+                        .await;
+                        if matches!(recorded, Ok(Ok(true))) {
+                            ended.notify_one();
+                        }
+                        return;
+                    }
                     Frame::Asked => drop(slot.take()),
+                    Frame::Update(update) => heard(&mut reply, &update),
                     Frame::Answer { .. } | Frame::Notice => {}
                     Frame::Gone => break,
                 }
@@ -316,6 +360,27 @@ impl Commissioner {
                 drop(slot);
             }
         });
+    }
+}
+
+/// How a turn ended, by the host's answer to its prompt.
+fn turn_outcome(answer: &Result<Value, String>) -> CommissionOutcome {
+    match answer.as_ref().map(|result| result[STOP_REASON].as_str()) {
+        Ok(Some(END_TURN)) => CommissionOutcome::Completed,
+        Ok(Some(CANCELLED)) => CommissionOutcome::Cancelled,
+        Ok(_) | Err(_) => CommissionOutcome::Failed,
+    }
+}
+
+/// Adds a chunk of the agent's text to `reply`, or starts a new reply once the agent calls a
+/// tool, so `reply` ends as the text after the turn's last tool call.
+fn heard(reply: &mut Reply, update: &Value) {
+    match update[UPDATE_KIND].as_str() {
+        Some(MESSAGE_CHUNK) if update[CONTENT][CONTENT_TYPE] == TEXT => {
+            reply.push(update[CONTENT][TEXT].as_str().unwrap_or_default());
+        }
+        Some(TOOL_CALL) => reply.clear(),
+        _ => {}
     }
 }
 
@@ -356,6 +421,8 @@ enum Frame {
         id: u64,
         answer: Result<Value, String>,
     },
+    /// A `session/update` notification's update.
+    Update(Value),
     Notice,
     Gone,
 }
@@ -456,7 +523,7 @@ impl Client {
                     answer,
                 } if answered == id => return Ok(answer),
                 Frame::Gone => return Err(Stopped::Gone),
-                Frame::Answer { .. } | Frame::Asked | Frame::Notice => {}
+                Frame::Answer { .. } | Frame::Asked | Frame::Update(_) | Frame::Notice => {}
             }
         }
     }
@@ -479,6 +546,9 @@ impl Client {
         let asks = !frame["id"].is_null();
         match (frame.get("method").is_some(), frame["id"].as_u64()) {
             (true, _) if asks => Frame::Asked,
+            (true, _) if frame["method"] == SESSION_UPDATE => {
+                Frame::Update(frame["params"]["update"].take())
+            }
             (true, _) => Frame::Notice,
             (false, Some(id)) => Frame::Answer {
                 id,
@@ -505,6 +575,7 @@ fn refusal(error: &Value) -> String {
 /// A trigger handler's host: the web UI's, which opens and messages sessions besides.
 struct TriggerHost<'a> {
     host: AgentAppHost,
+    apps: &'a Arc<Apps>,
     commissioner: &'a Commissioner,
     mail: Option<&'a MailIngress>,
     cancel: CancelToken,
@@ -531,7 +602,7 @@ impl AppHost for TriggerHost<'_> {
 
     fn commission(&self, request: CommissionRequest) -> Result<String, CommissionFailure> {
         self.commissioner
-            .commission(self.app, self.trigger, request, &self.cancel)
+            .commission(self.app, self.trigger, request, &self.cancel, self.apps)
     }
 
     fn message(&self, request: MessageRequest) -> Result<String, HostFailure> {
@@ -640,8 +711,13 @@ impl Triggers {
         }
     }
 
-    /// Passes over the apps until `stop`, which cancels the pass running then and waits for it.
+    /// Records the commissions an earlier server left open as cancelled, then passes over the
+    /// apps until `stop`, which cancels the pass running then and waits for it.
     pub(crate) async fn run(self: Arc<Self>, stop: CancellationToken) {
+        let triggers = Arc::clone(&self);
+        if let Err(error) = task::spawn_blocking(move || triggers.abandon_commissions()).await {
+            tracing::error!(%error, "recording the commissions an earlier server left open did not finish");
+        }
         loop {
             let (cancel_on_stop, cancel) = CancelToken::new();
             let triggers = Arc::clone(&self);
@@ -668,6 +744,26 @@ impl Triggers {
                 () = stop.cancelled() => return,
                 () = tokio::time::sleep(wait) => {}
                 () = self.received.notified() => {}
+                () = self.commissioner.ended.notified() => {}
+            }
+        }
+    }
+
+    /// Records every commission no server saw end as cancelled. Blocks.
+    fn abandon_commissions(&self) {
+        let abandoned = shared(&self.state_dir)
+            .map_err(|error| error.to_string())
+            .and_then(|apps| {
+                apps.abandon_commissions(now_ms())
+                    .map_err(|error| error.to_string())
+            });
+        match abandoned {
+            Ok(0) => {}
+            Ok(abandoned) => {
+                tracing::info!(%abandoned, "recorded the commissions an earlier server left open as cancelled");
+            }
+            Err(error) => {
+                tracing::error!(%error, "could not record the commissions an earlier server left open");
             }
         }
     }
@@ -708,6 +804,7 @@ impl Triggers {
                     Some(connections(&self.state_dir)),
                     cancel.clone(),
                 ),
+                apps: &apps,
                 commissioner: &self.commissioner,
                 mail: self.mail.as_deref(),
                 cancel: cancel.clone(),
@@ -1033,6 +1130,13 @@ mod tests {
     const RECIPIENT: &str = "builder";
     const UNFINISHED_RUN: &str = "the handler's run did not finish";
     const RUN_POLL: Duration = Duration::from_millis(20);
+    const FINISHER: &str = "finisher";
+    const FINISHED_HANDLER: &str = "on_commission_finished";
+    const EARLIER_TEXT: &str = "Reading the tree first.";
+    const REPLY_HEAD: &str = "Hello from ";
+    const REPLY_TAIL: &str = "the worktree.";
+    const UNRECORDED: &str = "the end of the commissioned turn was not recorded";
+    const RAN_ONCE: &str = "the finished handler must run once per commission";
 
     const TELLER_SOURCE: &str = r#"export const meta = {
   name: "teller",
@@ -1098,8 +1202,34 @@ export async function on_hourly(_event: ScheduleEvent, ctx: AppContext) {
 }
 "#;
 
+    const FINISHER_SOURCE: &str = r#"export const meta = {
+  name: "finisher",
+  description: "Opens a session every hour and logs how its first turn ended.",
+  tools: {
+    noop: { description: "Does nothing.", input: { type: "object" }, read_only: true },
+  },
+  triggers: { hourly: { schedule: { cron: "0 * * * *", tz: "UTC" } } },
+  uses: { sessions: { cwd: ["ROOT"] } },
+};
+
+export async function noop(_input: {}, _ctx: AppContext) {}
+
+export async function on_hourly(_event: ScheduleEvent, ctx: AppContext) {
+  await ctx.sessions.commission("Say hello.", { cwd: "ROOT" });
+}
+
+export async function on_commission_finished(event: CommissionFinishedEvent, ctx: AppContext) {
+  ctx.log(`${event.trigger} ${event.outcome} ${event.reply?.text ?? ""}`);
+}
+"#;
+
     fn bundle(source: &str) -> Bundle {
         Bundle::new(vec![(APP_FILE.to_owned(), source.as_bytes().to_vec())]).unwrap()
+    }
+
+    /// Half past the hour after next, so passes close together see the same schedule due.
+    fn mid_hour() -> u64 {
+        (now_ms() / HOUR_MS + 2) * HOUR_MS + HOUR_MS / 2
     }
 
     /// How the fake host takes a session's prompt.
@@ -1109,6 +1239,8 @@ export async function on_hourly(_event: ScheduleEvent, ctx: AppContext) {
         #[default]
         Runs,
         Ends,
+        /// The agent writes, calls a tool, writes its reply, and the turn ends.
+        Replies,
         /// The turn waits on an answer to a permission request.
         Asks,
         /// The connection is lost while the turn runs.
@@ -1136,6 +1268,14 @@ export async function on_hourly(_event: ScheduleEvent, ctx: AppContext) {
         hearing: Receiver<Heard>,
         status: StatusFeed,
         session: SessionId,
+        state: TempDir,
+        apps: Arc<Apps>,
+    }
+
+    impl Fake {
+        fn state_dir(&self) -> StateDir {
+            StateDir::from_path(self.state.path().to_path_buf())
+        }
     }
 
     /// A commissioner whose host follows `script`, and refuses a session on [`UNKNOWN_MODEL`]
@@ -1179,6 +1319,31 @@ export async function on_hourly(_event: ScheduleEvent, ctx: AppContext) {
                                     Turn::Ends => json!({
                                         "jsonrpc": "2.0", "id": id, "result": { "stopReason": "end_turn" },
                                     }),
+                                    Turn::Replies => {
+                                        let updates = [
+                                            json!({ "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": EARLIER_TEXT } }),
+                                            json!({ "sessionUpdate": "tool_call", "toolCallId": "call-1", "title": "read" }),
+                                            json!({ "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": REPLY_HEAD } }),
+                                            json!({ "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": REPLY_TAIL } }),
+                                        ];
+                                        for update in updates {
+                                            let notice = json!({
+                                                "jsonrpc": "2.0",
+                                                "method": "session/update",
+                                                "params": { "sessionId": opened, "update": update },
+                                            });
+                                            if output
+                                                .write_all(format!("{notice}\n").as_bytes())
+                                                .await
+                                                .is_err()
+                                            {
+                                                return;
+                                            }
+                                        }
+                                        json!({
+                                            "jsonrpc": "2.0", "id": id, "result": { "stopReason": "end_turn" },
+                                        })
+                                    }
                                     Turn::Asks => json!({
                                         "jsonrpc": "2.0",
                                         "id": ASK_ID,
@@ -1205,11 +1370,15 @@ export async function on_hourly(_event: ScheduleEvent, ctx: AppContext) {
             runtime.handle().clone(),
             status.clone(),
         );
+        let state = TempDir::new().unwrap();
+        let apps = shared(&StateDir::from_path(state.path().to_path_buf())).unwrap();
         Fake {
             commissioner,
             hearing,
             status,
             session,
+            state,
+            apps,
         }
     }
 
@@ -1233,7 +1402,7 @@ export async function on_hourly(_event: ScheduleEvent, ctx: AppContext) {
 
     fn commission(fake: &Fake, request: CommissionRequest) -> Result<String, CommissionFailure> {
         fake.commissioner
-            .commission(APP, HOURLY, request, &CancelToken::none())
+            .commission(APP, HOURLY, request, &CancelToken::none(), &fake.apps)
     }
 
     /// The next `count` requests the host heard, or a failed test once it hears no more.
@@ -1465,6 +1634,7 @@ export async function on_hourly(_event: ScheduleEvent, ctx: AppContext) {
                         ..request(&cwd, root.path(), None)
                     },
                     &cancel,
+                    &fake.apps,
                 );
                 finished.send(commissioned).unwrap();
             });
@@ -1657,6 +1827,79 @@ export async function on_hourly(_event: ScheduleEvent, ctx: AppContext) {
             .map(|run| run.status)
             .collect();
         assert_eq!(statuses, [RunStatus::Failed]);
+    }
+
+    /// The logs of the app's finished handler's runs, after a pass that runs them.
+    fn finished_logs(triggers: &Triggers, apps: &Apps, at: u64) -> Vec<String> {
+        triggers.pass(at, &CancelToken::none());
+        trigger_runs(apps, FINISHER)
+            .into_iter()
+            .filter(|run| run.tool == FINISHED_HANDLER)
+            .map(|run| {
+                assert_eq!(run.status, RunStatus::Completed, "{:?}", run.outcome);
+                let outcome: Value = serde_json::from_str(&run.outcome.unwrap()).unwrap();
+                outcome["logs"].to_string()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_end_of_a_commissioned_sessions_first_turn_runs_the_apps_handler_with_its_reply() {
+        let runtime = Runtime::new().unwrap();
+        let (root, _) = rooted();
+        let fake = fake(
+            &runtime,
+            Script {
+                turn: Turn::Replies,
+                ..Script::default()
+            },
+        );
+        let source = FINISHER_SOURCE.replace(ROOT_MARK, &root.path().to_string_lossy());
+        fake.apps.publish(&bundle(&source), None, &[]).unwrap();
+        let (state_dir, apps) = (fake.state_dir(), Arc::clone(&fake.apps));
+        let triggers = Triggers::new(state_dir, fake.commissioner, None);
+        let at = mid_hour();
+
+        triggers.pass(at, &CancelToken::none());
+        runtime
+            .block_on(async {
+                time::timeout(HEARING_TIMEOUT, triggers.commissioner.ended.notified()).await
+            })
+            .expect(UNRECORDED);
+        let logs = finished_logs(&triggers, &apps, at);
+
+        let [logs] = &logs[..] else {
+            panic!("{RAN_ONCE}: {logs:?}");
+        };
+        assert!(
+            logs.contains(&format!("{HOURLY} completed {REPLY_HEAD}{REPLY_TAIL}")),
+            "{logs}"
+        );
+        assert!(!logs.contains(EARLIER_TEXT), "{logs}");
+        assert_eq!(finished_logs(&triggers, &apps, at).len(), 1, "{RAN_ONCE}");
+    }
+
+    #[test]
+    fn a_commission_the_last_server_left_open_ends_as_cancelled_when_the_next_starts() {
+        let runtime = Runtime::new().unwrap();
+        let (root, _) = rooted();
+        let fake = fake(&runtime, Script::default());
+        let source = FINISHER_SOURCE.replace(ROOT_MARK, &root.path().to_string_lossy());
+        fake.apps.publish(&bundle(&source), None, &[]).unwrap();
+        fake.apps
+            .commissioned(FINISHER, HOURLY, &fake.session.to_string())
+            .unwrap();
+        let (state_dir, apps) = (fake.state_dir(), Arc::clone(&fake.apps));
+        let triggers = Triggers::new(state_dir, fake.commissioner, None);
+
+        triggers.abandon_commissions();
+        let logs = finished_logs(&triggers, &apps, mid_hour());
+
+        assert!(
+            logs.iter()
+                .any(|logs| logs.contains(&format!("{HOURLY} cancelled"))),
+            "{logs:?}"
+        );
     }
 
     fn triggers_without_apps(runtime: &Runtime) -> (TempDir, Triggers) {

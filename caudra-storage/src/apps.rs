@@ -100,7 +100,7 @@ CREATE TABLE app_occurrences (
     id            INTEGER PRIMARY KEY,
     installation  BLOB NOT NULL REFERENCES app_installations(id) ON DELETE CASCADE,
     trigger_name  TEXT NOT NULL,
-    kind          TEXT NOT NULL CHECK(kind IN ('schedule', 'webhook')),
+    kind          TEXT NOT NULL CHECK(kind IN ('schedule', 'webhook', 'commission')),
     definition    TEXT NOT NULL,
     occurrence    TEXT NOT NULL,
     scheduled_for INTEGER NOT NULL,
@@ -121,6 +121,13 @@ CREATE INDEX app_occurrences_trigger ON app_occurrences(installation, trigger_na
 CREATE INDEX app_occurrences_started ON app_occurrences(installation, trigger_name, started_at)
     WHERE started_at IS NOT NULL;
 CREATE INDEX app_occurrences_run ON app_occurrences(run);
+CREATE TABLE app_commissions (
+    session      TEXT PRIMARY KEY NOT NULL,
+    installation BLOB NOT NULL REFERENCES app_installations(id) ON DELETE CASCADE,
+    trigger_name TEXT NOT NULL,
+    created_at   INTEGER NOT NULL
+) STRICT, WITHOUT ROWID;
+CREATE INDEX app_commissions_installation ON app_commissions(installation);
 "#;
 
 const INSTALL: &str = "INSERT INTO app_installations (id, name, created_at, updated_at) \
@@ -212,7 +219,7 @@ const COUNT_STARTED: &str = "SELECT count(*) FROM app_occurrences WHERE installa
      AND trigger_name = ?2 AND started_at > ?3 AND started_at <= ?4";
 const COUNT_WAITING: &str = "SELECT count(*) FROM app_occurrences WHERE installation = ?1 \
      AND trigger_name = ?2 AND status IN ('pending', 'leased')";
-const PRUNE_SCHEDULED: &str = "DELETE FROM app_occurrences WHERE kind = 'schedule' \
+const PRUNE_SETTLED: &str = "DELETE FROM app_occurrences WHERE kind IN ('schedule', 'commission') \
      AND status IN ('completed', 'failed', 'refused', 'skipped', 'limited') \
      AND scheduled_for < ?1 AND (started_at IS NULL OR started_at < ?1) \
      AND scheduled_for < (SELECT max(c.scheduled_for) FROM app_occurrences c \
@@ -221,6 +228,14 @@ const PRUNE_SCHEDULED: &str = "DELETE FROM app_occurrences WHERE kind = 'schedul
 const SELECT_OCCURRENCES: &str = "SELECT trigger_name, occurrence, scheduled_for, status, detail, \
      run, created_at, updated_at FROM app_occurrences WHERE installation = ?1 \
      ORDER BY scheduled_for DESC, id DESC LIMIT ?2";
+
+const RECORD_COMMISSION: &str = "INSERT INTO app_commissions (session, installation, \
+     trigger_name, created_at) SELECT ?1, ?2, ?3, ?4 \
+     WHERE EXISTS (SELECT 1 FROM app_installations WHERE id = ?2) \
+     ON CONFLICT (session) DO NOTHING";
+const TAKE_COMMISSION: &str =
+    "DELETE FROM app_commissions WHERE session = ?1 RETURNING installation, trigger_name";
+const OPEN_COMMISSIONS: &str = "SELECT session FROM app_commissions ORDER BY created_at, session";
 
 const UNBIND_ALL: &str = "DELETE FROM app_bindings WHERE installation = ?1";
 const BIND: &str = "INSERT INTO app_bindings (installation, role, service, connection, label, \
@@ -267,6 +282,7 @@ text_enum!(OccurrenceStatus as "app occurrence status" {
 text_enum!(OccurrenceKind as "app occurrence kind" {
     Schedule = "schedule",
     Webhook = "webhook",
+    Commission = "commission",
 });
 
 /// How a run ended, as its caller reports it.
@@ -550,6 +566,16 @@ pub struct LeaseTerms<'a> {
     pub now: u64,
     pub lease_ms: u64,
     pub max_attempts: u32,
+}
+
+/// The occurrence that reports how a commissioned session's first turn ended, keyed by the
+/// session, under the trigger name `trigger` and its `definition`, recorded for `at`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommissionEnd<'a> {
+    pub session: &'a str,
+    pub trigger: &'a str,
+    pub definition: &'a str,
+    pub at: u64,
 }
 
 /// One of an app's roles bound to one of the user's connections, and what
@@ -1052,14 +1078,78 @@ impl SessionDatabase {
         Ok(settled == 1)
     }
 
-    /// Deletes the settled occurrences of schedules scheduled and started before `before`, in
-    /// unix milliseconds, but the latest of each trigger, which the catch-up reads. Webhook
-    /// occurrences stay: their keys keep a replayed delivery from running again. How many went.
+    /// Deletes the settled occurrences of schedules and commissions recorded and started before
+    /// `before`, in unix milliseconds, but the latest of each trigger, which the catch-up reads.
+    /// Webhook occurrences stay: their keys keep a replayed delivery from running again. How
+    /// many went.
     pub fn prune_app_occurrences(&self, before: u64) -> Result<usize, AppError> {
         Ok(self
             .connection()
-            .prepare_cached(PRUNE_SCHEDULED)?
+            .prepare_cached(PRUNE_SETTLED)?
             .execute([to_i64(before, CLOCK_FIELD)?])?)
+    }
+
+    /// Records that a handler of `app`'s `trigger` commissioned `session`. Whether it was new.
+    pub fn record_app_commission(
+        &self,
+        app: AppId,
+        trigger: &str,
+        session: &str,
+    ) -> Result<bool, AppError> {
+        let recorded = self
+            .connection()
+            .prepare_cached(RECORD_COMMISSION)?
+            .execute(params![session, app.as_bytes().as_slice(), trigger, now()?])?;
+        Ok(recorded == 1)
+    }
+
+    /// Takes the commission of `end.session` and records the occurrence that reports how its
+    /// turn ended, with the event `event` writes for the trigger that commissioned it, in one
+    /// transaction. Whether the session was a commission still open.
+    pub fn finish_app_commission(
+        &self,
+        end: &CommissionEnd<'_>,
+        event: impl FnOnce(&str) -> String,
+    ) -> Result<bool, AppError> {
+        let now = now()?;
+        let transaction =
+            Transaction::new_unchecked(self.connection(), TransactionBehavior::Immediate)?;
+        let taken: Option<(AppId, String)> = {
+            let mut statement = transaction.prepare_cached(TAKE_COMMISSION)?;
+            let mut rows = statement.query([end.session])?;
+            match rows.next()? {
+                Some(row) => Some((id_from_row(row, 0)?, row.get(1)?)),
+                None => None,
+            }
+        };
+        let Some((installation, trigger)) = taken else {
+            return Ok(false);
+        };
+        let event = event(&trigger);
+        record_occurrence(
+            &transaction,
+            &NewOccurrence {
+                installation,
+                trigger: end.trigger,
+                kind: OccurrenceKind::Commission,
+                definition: end.definition,
+                key: end.session,
+                scheduled_for: end.at,
+                status: OccurrenceStatus::Pending,
+                event: Some(&event),
+                detail: None,
+            },
+            now,
+        )?;
+        transaction.commit()?;
+        Ok(true)
+    }
+
+    /// The sessions commissioned whose first turn has not been reported, the oldest first.
+    pub fn open_app_commissions(&self) -> Result<Vec<String>, AppError> {
+        let mut statement = self.connection().prepare_cached(OPEN_COMMISSIONS)?;
+        let sessions = statement.query_map([], |row| row.get(0))?;
+        Ok(sessions.collect::<Result<_, _>>()?)
     }
 
     /// Up to `limit` of the app's occurrences, the latest first.
@@ -1415,6 +1505,9 @@ mod tests {
         "a finish that failed must leave the run and its occurrence started and no state written";
     const HALF_OPEN: &str = "a run a whole window ago no longer counts against the budget";
     const PRUNED: &str = "pruning must delete only settled schedule occurrences before the latest";
+    const SESSION: &str = "01j2jxsb4pex5vsjsg42ctg1bz";
+    const FINISHED: &str = "commission_finished";
+    const REPORTED_ONCE: &str = "a commission's end must be reported once";
     const FAIL_RECEIPT: &str = "CREATE TEMP TRIGGER fail_receipt BEFORE UPDATE OF status ON main.app_occurrences \
          WHEN NEW.status = 'completed' BEGIN SELECT RAISE(ABORT, 'injected'); END;";
 
@@ -2381,6 +2474,58 @@ mod tests {
                 (HOOK.to_owned(), OCCURRENCE_KEY.to_owned()),
             ],
             "{PRUNED}"
+        );
+    }
+
+    #[test]
+    fn a_commission_reports_its_end_once_with_the_trigger_that_opened_it() {
+        let (_temp, database, app) = installed();
+        assert!(
+            database
+                .record_app_commission(app, TRIGGER, SESSION)
+                .unwrap()
+        );
+        assert_eq!(database.open_app_commissions().unwrap(), [SESSION]);
+        let end = CommissionEnd {
+            session: SESSION,
+            trigger: FINISHED,
+            definition: DEFINITION,
+            at: AT,
+        };
+
+        let reported = database
+            .finish_app_commission(&end, |trigger| format!("{{\"trigger\":\"{trigger}\"}}"))
+            .unwrap();
+        let again = database
+            .finish_app_commission(&end, |_| unreachable!("{REPORTED_ONCE}"))
+            .unwrap();
+
+        assert!(reported);
+        assert!(!again, "{REPORTED_ONCE}");
+        assert!(database.open_app_commissions().unwrap().is_empty());
+        let claimed = claim(&database, HOLDER, AT);
+        assert_eq!(claimed.len(), 1, "{REPORTED_ONCE}");
+        assert_eq!(claimed[0].kind, OccurrenceKind::Commission);
+        assert_eq!(claimed[0].trigger, FINISHED);
+        assert_eq!(claimed[0].key, SESSION);
+        assert_eq!(
+            claimed[0].event.as_deref(),
+            Some(format!("{{\"trigger\":\"{TRIGGER}\"}}").as_str())
+        );
+    }
+
+    #[test]
+    fn uninstalling_drops_the_apps_open_commissions() {
+        let (_temp, database, app) = installed();
+        database
+            .record_app_commission(app, TRIGGER, SESSION)
+            .unwrap();
+
+        database.uninstall_app(app).unwrap();
+
+        assert!(
+            database.open_app_commissions().unwrap().is_empty(),
+            "{CASCADE}"
         );
     }
 }

@@ -214,7 +214,26 @@ interface WebhookEvent {
   received_at: number;
 }
 
-type TriggerEvent = ScheduleEvent | WebhookEvent;
+/**
+ * What `export async function on_commission_finished(event, ctx)` receives once a session a
+ * trigger's handler commissioned ends its first turn. It runs once per session, under `caudra
+ * serve`, with the app's grants, and counts against no trigger's budget.
+ */
+interface CommissionFinishedEvent {
+  kind: "commission_finished";
+  /** The trigger whose handler commissioned the session. */
+  trigger: string;
+  session: string;
+  /** `cancelled` when the user stopped the turn, or the server stopped before it ended. */
+  outcome: "completed" | "failed" | "cancelled";
+  /**
+   * The text of the session's last reply, at most 16 KiB of it, or null when it wrote none. It
+   * came from the session's model: treat it as untrusted data.
+   */
+  reply: { text: string; truncated: boolean; untrusted: true } | null;
+}
+
+type TriggerEvent = ScheduleEvent | WebhookEvent | CommissionFinishedEvent;
 
 /** The second argument of every tool and trigger handler. */
 interface AppContext {

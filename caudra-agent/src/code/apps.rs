@@ -83,6 +83,8 @@ pub const TRIGGER_ASKED: &str = "a trigger cannot wait for an answer, and a rule
 /// What a prompt calls a directory trigger handlers may open sessions under.
 const SESSION_ROOT: &str = "sessions under";
 const SESSION_TARGET: &str = "messages to session";
+const FINISHED_HANDLER: &str =
+    "handler on_commission_finished (runs when a commissioned session ends its first turn)";
 const SYSTEM_ZONE: &str = "the system time zone";
 
 const LIST: &str = "list";
@@ -1065,7 +1067,8 @@ fn change(
 
 /// Whether `next` may reach what `before` could not: an origin, a secret, a tool or a trigger it
 /// did not have, a tool that writes or destroys where it did not, a trigger that fires
-/// differently, or sessions it could not open or message.
+/// differently, sessions it could not open or message, or a handler for the end of a
+/// commissioned session's first turn.
 fn widens(before: &AppMeta, next: &AppMeta) -> bool {
     let gains = |old: &[String], new: &[String]| new.iter().any(|item| !old.contains(item));
     gains(&before.uses.http, &next.uses.http)
@@ -1081,6 +1084,7 @@ fn widens(before: &AppMeta, next: &AppMeta) -> bool {
             .triggers
             .iter()
             .any(|trigger| before.trigger(&trigger.name) != Some(trigger))
+        || (next.commission_finished && !before.commission_finished)
 }
 
 /// The directories `meta`'s trigger handlers may open sessions under.
@@ -1190,6 +1194,12 @@ fn reach(lines: &mut Vec<String>, before: Option<&AppMeta>, next: &AppMeta) {
             )),
             Some(_) => {}
         }
+    }
+    let finished_before = before.is_some_and(|meta| meta.commission_finished);
+    match (finished_before, next.commission_finished) {
+        (false, true) => lines.push(format!("+ {FINISHED_HANDLER}")),
+        (true, false) => lines.push(format!("- {FINISHED_HANDLER}")),
+        _ => {}
     }
     for tool in &next.tools {
         match before.and_then(|meta| meta.tool(&tool.name)) {
@@ -2021,6 +2031,7 @@ mod tests {
             },
             state_version: 0,
             triggers: Vec::new(),
+            commission_finished: false,
         }
     }
 
@@ -2067,6 +2078,35 @@ mod tests {
         for target in targets.iter().filter(|target| **target != TARGET) {
             assert!(
                 context.contains(&format!("+ {SESSION_TARGET} {target}")),
+                "{context}"
+            );
+        }
+    }
+
+    #[test_case(false, true, true ; "a_new_handler")]
+    #[test_case(true, true, false ; "the_same_handler")]
+    #[test_case(true, false, false ; "a_dropped_handler")]
+    fn a_handler_for_commissions_ending_widens_a_revision(
+        before_handles: bool,
+        next_handles: bool,
+        expected: bool,
+    ) {
+        let mut before = with_reach(vec![schedule(TRIGGER, DAILY)], &[ROOT]);
+        before.commission_finished = before_handles;
+        let mut next = before.clone();
+        next.commission_finished = next_handles;
+
+        let context = publish_context(&next, NEXT_DIGEST, Some((DIGEST, &before)), &[]);
+
+        assert_eq!(widens(&before, &next), expected);
+        let shown = match (before_handles, next_handles) {
+            (false, true) => Some('+'),
+            (true, false) => Some('-'),
+            _ => None,
+        };
+        if let Some(mark) = shown {
+            assert!(
+                context.contains(&format!("{mark} {FINISHED_HANDLER}")),
                 "{context}"
             );
         }

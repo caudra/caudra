@@ -8,15 +8,18 @@ use std::time::Duration;
 
 use caudra_apps::host::NO_MESSAGES;
 use caudra_apps::testing::TEST_NOW_MS;
-use caudra_apps::triggers::{BEHIND, LIMITED, REDEFINED, SKIPPED, TRIGGER_GONE, definition};
+use caudra_apps::triggers::{
+    BEHIND, LIMITED, NO_FINISHED_HANDLER, REDEFINED, SKIPPED, TRIGGER_GONE, definition,
+};
 use caudra_apps::webhook::{
     Delivery, HUB_SIGNATURE_HEADER, SIGNATURE_HEADER, TIMESTAMP_HEADER, caudra_signature,
     hub_signature,
 };
 use caudra_apps::{
-    AppHost, AppLimits, Apps, Bundle, Caller, CommissionFailure, CommissionRequest, ErrorKind,
-    FailureKind, Fired, HostFailure, HttpAnswer, InvokeError, MessageRequest, OutboundRequest,
-    Received, Secret, StoreError, ToolSpec, TriggerPolicy, Unreceived,
+    AppHost, AppLimits, Apps, Bundle, COMMISSION_FINISHED, Caller, CommissionFailure,
+    CommissionOutcome, CommissionRequest, ErrorKind, FailureKind, Fired, HostFailure, HttpAnswer,
+    InvokeError, MAX_REPLY_BYTES, MessageRequest, OutboundRequest, Received, Reply, Secret,
+    StoreError, ToolSpec, TriggerPolicy, Unreceived,
 };
 use caudra_storage::StateDir;
 use caudra_storage::apps::{NewOccurrence, OccurrenceKind, OccurrenceStatus, Principal, RunStatus};
@@ -62,6 +65,9 @@ const NOT_BEFORE_ACTIVATION: &str =
 const ROTATED: &str = "a delivery its trigger's old definition admitted must not run";
 const LOST: &str = "an occurrence another holder leased must run nothing and settle nothing";
 const PUBLISH_WAITS: &str = "no publish may land while a run's start reads the active revision";
+const SESSION: &str = "01j2jxsb4pex5vsjsg42ctg1bz";
+const REPLY_TEXT: &str = "Reproduced the crash; the fix is in src/parse.rs.";
+const ONCE: &str = "a commission's end must run its handler once";
 
 const SOURCE: &str = r#"export const meta = {
   name: "ticker",
@@ -70,6 +76,7 @@ const SOURCE: &str = r#"export const meta = {
     count: { description: "Reads the count.", input: { type: "object" }, read_only: true },
     ask: { description: "Tries to open a session from a tool.", input: { type: "object" } },
     tell: { description: "Tries to message a session from a tool.", input: { type: "object" } },
+    finished: { description: "Reads the last finished event.", input: { type: "object" }, read_only: true },
   },
   triggers: {
     hourly: { schedule: { cron: "0 * * * *", tz: "UTC" } },
@@ -91,9 +98,17 @@ export async function tell(_input: {}, ctx: AppContext) {
   return await ctx.sessions.message("@ci-watch", "Look at this.");
 }
 
+export async function finished(_input: {}, ctx: AppContext) {
+  return (await ctx.state.get("finished")) ?? null;
+}
+
 export async function on_hourly(event: ScheduleEvent, ctx: AppContext) {
   await ctx.state.put("count", ((await ctx.state.get<number>("count")) ?? 0) + 1);
   await ctx.state.put("last", event.scheduled_for);
+}
+
+export async function on_commission_finished(event: CommissionFinishedEvent, ctx: AppContext) {
+  await ctx.state.put("finished", event);
 }
 
 export async function on_signed(event: WebhookEvent, ctx: AppContext) {
@@ -198,7 +213,7 @@ impl AppHost for Elsewhere {
 }
 
 struct Fixture {
-    _root: TempDir,
+    root: TempDir,
     database: Arc<Mutex<SessionDatabase>>,
     apps: Apps,
     published_at: u64,
@@ -216,7 +231,7 @@ impl Fixture {
         apps.publish(&bundle(SOURCE), None, &[]).unwrap();
         let published_at = apps.active(APP).unwrap().unwrap().revision.published_at;
         Self {
-            _root: root,
+            root,
             database,
             apps,
             published_at,
@@ -282,6 +297,31 @@ impl Fixture {
 
     fn active(&self) -> String {
         self.apps.active(APP).unwrap().unwrap().revision.digest
+    }
+
+    /// Opens the state directory again, as the next server does.
+    fn restart(&mut self) {
+        let state_dir = StateDir::from_path(self.root.path().to_path_buf());
+        self.database = Arc::new(Mutex::new(SessionDatabase::open(&state_dir).unwrap()));
+        self.apps =
+            Apps::new(&state_dir, Arc::clone(&self.database), AppLimits::default()).unwrap();
+    }
+
+    fn finished(&self) -> Value {
+        self.apps
+            .invoke(
+                APP,
+                "finished",
+                json!({}),
+                &self.active(),
+                Caller {
+                    principal: Principal::Session,
+                    id: None,
+                },
+                &Host::default(),
+            )
+            .unwrap()
+            .result
     }
 }
 
@@ -1006,5 +1046,119 @@ fn a_message_outside_serve_is_refused() {
     assert!(
         matches!(&fired[..], [Err(InvokeError::Failed { error, .. })] if error.message.contains(NO_MESSAGES)),
         "{fired:?}"
+    );
+}
+
+#[test]
+fn a_commissioned_sessions_end_runs_its_handler_once_across_a_restart() {
+    let mut fixture = Fixture::new();
+    let now = fixture.hour_after_publish(1);
+    fixture.apps.commissioned(APP, PUSHED, SESSION).unwrap();
+    let mut reply = Reply::default();
+    reply.push(REPLY_TEXT);
+    assert!(
+        fixture
+            .apps
+            .commission_finished(SESSION, CommissionOutcome::Completed, Some(&reply), now)
+            .unwrap()
+    );
+
+    fixture.restart();
+    let fired = fixture.fire_with(now, &Host::at(now), &policy(CATCH_UP, 0));
+
+    assert!(ran(&fired), "{fired:?}");
+    assert_eq!(
+        fixture.finished(),
+        json!({
+            "kind": COMMISSION_FINISHED,
+            "trigger": PUSHED,
+            "session": SESSION,
+            "outcome": "completed",
+            "reply": { "text": REPLY_TEXT, "truncated": false, "untrusted": true },
+        })
+    );
+    let runs = fixture.apps.runs(APP, None, PAGE).unwrap();
+    let run = runs
+        .iter()
+        .find(|run| run.principal == Principal::Trigger)
+        .unwrap();
+    assert_eq!(run.principal_id.as_deref(), Some(COMMISSION_FINISHED));
+    assert_eq!(run.tool, format!("on_{COMMISSION_FINISHED}"));
+    assert_eq!(run.occurrence.as_deref(), Some(SESSION));
+    assert!(
+        fixture.fire_all(now + HOUR_MS, &Host::default()).is_empty(),
+        "{ONCE}"
+    );
+    assert!(
+        !fixture
+            .apps
+            .commission_finished(SESSION, CommissionOutcome::Failed, None, now)
+            .unwrap(),
+        "{ONCE}"
+    );
+}
+
+#[test]
+fn a_commission_a_stopped_server_left_open_ends_as_cancelled() {
+    let mut fixture = Fixture::new();
+    let now = fixture.hour_after_publish(1);
+    fixture.apps.commissioned(APP, PUSHED, SESSION).unwrap();
+
+    fixture.restart();
+    let abandoned = fixture.apps.abandon_commissions(now).unwrap();
+    let fired = fixture.fire_all(now, &Host::at(now));
+
+    assert_eq!(abandoned, 1);
+    assert!(ran(&fired), "{fired:?}");
+    assert_eq!(fixture.finished()["outcome"], "cancelled");
+    assert_eq!(fixture.finished()["reply"], Value::Null);
+    assert_eq!(fixture.apps.abandon_commissions(now).unwrap(), 0, "{ONCE}");
+}
+
+#[test]
+fn a_commissions_end_without_its_handler_is_skipped() {
+    let fixture = Fixture::new();
+    let now = fixture.hour_after_publish(1);
+    fixture.apps.commissioned(APP, PUSHED, SESSION).unwrap();
+    fixture
+        .apps
+        .publish(&bundle(WITHOUT_TRIGGERS), Some(&fixture.active()), &[])
+        .unwrap();
+    fixture
+        .apps
+        .commission_finished(SESSION, CommissionOutcome::Completed, None, now)
+        .unwrap();
+
+    let fired = fixture.fire_all(now, &Host::at(now));
+
+    assert!(
+        matches!(
+            &fired[..],
+            [Ok(Fired::Settled { status: OccurrenceStatus::Skipped, reason })] if *reason == NO_FINISHED_HANDLER
+        ),
+        "{fired:?}"
+    );
+}
+
+#[test]
+fn a_long_reply_is_cut_at_a_character() {
+    let mut reply = Reply::default();
+    reply.push(&"a".repeat(MAX_REPLY_BYTES - 1));
+    reply.push("é and more");
+    let fixture = Fixture::new();
+    let now = fixture.hour_after_publish(1);
+    fixture.apps.commissioned(APP, PUSHED, SESSION).unwrap();
+    fixture
+        .apps
+        .commission_finished(SESSION, CommissionOutcome::Failed, Some(&reply), now)
+        .unwrap();
+
+    fixture.fire_all(now, &Host::at(now));
+
+    let finished = fixture.finished();
+    assert_eq!(finished["reply"]["truncated"], true);
+    assert_eq!(
+        finished["reply"]["text"].as_str().unwrap().len(),
+        MAX_REPLY_BYTES - 1
     );
 }

@@ -19,7 +19,9 @@
 //! event: a schedule's fires at the test clock, and a webhook's carries the test's
 //! `event.headers` and `event.body`. A handler's `ctx.sessions.commission` answers
 //! `test-session-<n>`, counting from 1, and opens nothing. Its `ctx.sessions.message` answers
-//! `queued`, or what the test's `messages` script, and sends nothing.
+//! `queued`, or what the test's `messages` script, and sends nothing. A test names the trigger
+//! `commission_finished` to run `on_commission_finished` with the test's `event.trigger`,
+//! `event.session`, `event.outcome` and `event.reply` text.
 //!
 //! `expect.error` matches a substring of the call's error; `expect.state` checks the listed
 //! keys, `null` meaning absent. A secret resolves to `test-secret-<NAME>`. Each role is bound to
@@ -44,9 +46,9 @@ use crate::host::{
     ConnectionReply, FailureKind, HostFailure, HttpAnswer, MessageRequest, Method, Operation,
     OutboundRequest, Secret,
 };
-use crate::meta::{AppMeta, ToolSpec, TriggerKind};
+use crate::meta::{AppMeta, COMMISSION_FINISHED, ToolSpec, TriggerKind, commission_tool};
 use crate::state::Memory;
-use crate::triggers::schedule_event;
+use crate::triggers::{CommissionOutcome, Reply, commission_event, schedule_event};
 use crate::webhook::webhook_event;
 
 /// The clock every test runs at: 2026-01-01T00:00:00Z.
@@ -59,6 +61,10 @@ pub const SCRIPTED_MESSAGE_FAILURE: &str = "the test fails this message";
 pub const TEST_MESSAGE_STATUS: &str = "queued";
 const EVENT_HEADERS: &str = "headers";
 const EVENT_BODY: &str = "body";
+const EVENT_TRIGGER: &str = "trigger";
+const EVENT_SESSION: &str = "session";
+const EVENT_OUTCOME: &str = "outcome";
+const EVENT_REPLY: &str = "reply";
 const DEFAULT_STATUS: u16 = 200;
 const MAX_SCHEMA_ERRORS: usize = 8;
 
@@ -219,6 +225,9 @@ impl TestCase {
                 .tool(tool)
                 .map(|tool| (tool.clone(), None))
                 .ok_or_else(|| format!("{UNKNOWN_TOOL} {tool}")),
+            (None, Some(name)) if name == COMMISSION_FINISHED && meta.commission_finished => {
+                Ok((commission_tool(), Some(self.commission_event())))
+            }
             (None, Some(name)) => {
                 let trigger = meta
                     .trigger(name)
@@ -243,6 +252,23 @@ impl TestCase {
             }
             _ => Err(NO_TARGET.to_owned()),
         }
+    }
+
+    /// The `on_commission_finished` event of the test's `event.trigger`, `event.session`,
+    /// `event.outcome` and `event.reply`.
+    fn commission_event(&self) -> Value {
+        let field = |name| self.event[name].as_str().unwrap_or_default();
+        let session = match field(EVENT_SESSION) {
+            "" => format!("{TEST_SESSION_PREFIX}1"),
+            session => session.to_owned(),
+        };
+        let outcome = [CommissionOutcome::Failed, CommissionOutcome::Cancelled]
+            .into_iter()
+            .find(|outcome| outcome.as_str() == field(EVENT_OUTCOME))
+            .unwrap_or(CommissionOutcome::Completed);
+        let mut reply = Reply::default();
+        reply.push(field(EVENT_REPLY));
+        commission_event(field(EVENT_TRIGGER), &session, outcome, Some(&reply))
     }
 }
 

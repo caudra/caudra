@@ -22,6 +22,9 @@ use crate::schedule::{Cron, resolve_timezone};
 pub const META_VARIABLE: &str = "meta";
 /// A trigger's handler is the exported function of its name after this prefix.
 pub const HANDLER_PREFIX: &str = "on_";
+/// The trigger name the end of a commissioned session's first turn runs under; its handler is
+/// `on_commission_finished`, and no declared trigger may take the name.
+pub const COMMISSION_FINISHED: &str = "commission_finished";
 pub const MAX_TRIGGERS: usize = 16;
 pub const MAX_SOURCE_BYTES: usize = 256 * 1024;
 pub const MAX_NAME_BYTES: usize = 32;
@@ -114,6 +117,8 @@ pub const INVALID_TARGET: &str = "must be a session's messaging name such as @ci
 pub const INVALID_ROOT: &str = "must be an absolute path without `.` or `..` components";
 pub const HANDLER_COLLISION: &str =
     "is also the handler of a trigger: rename the tool or the trigger";
+pub const RESERVED_TRIGGER: &str =
+    "is reserved: on_commission_finished handles the end of a commissioned session's first turn";
 
 /// JavaScript's reserved words, and the globals no binding may shadow.
 const RESERVED_WORDS: [&str; 48] = [
@@ -180,6 +185,9 @@ pub struct AppMeta {
     pub state_version: u32,
     /// In the order the header declares them.
     pub triggers: Vec<TriggerSpec>,
+    /// Whether the app exports `on_commission_finished`, which runs once a session one of its
+    /// handlers commissioned ends its first turn.
+    pub commission_finished: bool,
 }
 
 /// Something that runs a handler without a chat, under `caudra serve`.
@@ -233,14 +241,34 @@ impl TriggerSpec {
 
     /// The handler as the engine runs it: a call that may write, with the event as its input.
     pub(crate) fn tool(&self) -> ToolSpec {
-        ToolSpec {
-            name: self.handler(),
-            description: format!("{} trigger {}", self.kind.as_str(), self.name),
-            input: json!({ "type": "object" }),
-            output: None,
-            read_only: false,
-            destructive: false,
-        }
+        handler_tool(
+            self.handler(),
+            format!("{} trigger {}", self.kind.as_str(), self.name),
+        )
+    }
+}
+
+/// The exported function that runs once a commissioned session ends its first turn.
+pub fn commission_handler() -> String {
+    format!("{HANDLER_PREFIX}{COMMISSION_FINISHED}")
+}
+
+/// `on_commission_finished` as the engine runs it.
+pub(crate) fn commission_tool() -> ToolSpec {
+    handler_tool(
+        commission_handler(),
+        "the end of a commissioned session's first turn".to_owned(),
+    )
+}
+
+fn handler_tool(name: String, description: String) -> ToolSpec {
+    ToolSpec {
+        name,
+        description,
+        input: json!({ "type": "object" }),
+        output: None,
+        read_only: false,
+        destructive: false,
     }
 }
 
@@ -361,9 +389,11 @@ impl AppMeta {
     }
 
     fn handles(&self, export: &str) -> bool {
-        self.triggers
-            .iter()
-            .any(|trigger| trigger.handler() == export)
+        export == commission_handler()
+            || self
+                .triggers
+                .iter()
+                .any(|trigger| trigger.handler() == export)
     }
 }
 
@@ -449,8 +479,16 @@ pub fn parse_app(source: &str) -> Result<ParsedApp, MetaError> {
     }
     let header = parse_header(source, META_VARIABLE, &HEADER_SCALARS)?;
     let mut body = header.body(source);
-    let meta = meta_from(header.value)?;
+    let mut meta = meta_from(header.value)?;
     let exports = exports(source, header.export.start)?;
+    let finished = commission_handler();
+    if meta.tool(&finished).is_some() {
+        return Err(invalid(
+            &field(&field(META_VARIABLE, FIELD_TOOLS), &finished),
+            RESERVED_TRIGGER,
+        ));
+    }
+    meta.commission_finished = exports.iter().any(|export| export.name == finished);
     for tool in &meta.tools {
         if !exports.iter().any(|export| export.name == tool.name) {
             return Err(MetaError::MissingExport(tool.name.clone()));
@@ -591,6 +629,7 @@ fn meta_from(header: Value) -> Result<AppMeta, MetaError> {
         uses,
         state_version,
         triggers,
+        commission_finished: false,
     })
 }
 
@@ -605,6 +644,9 @@ fn triggers(path: &str, given: Map<String, Value>) -> Result<Vec<TriggerSpec>, M
             let path = field(path, &name);
             if !is_app_name(&name) || is_reserved(&name) {
                 return Err(invalid(&path, INVALID_TRIGGER));
+            }
+            if name == COMMISSION_FINISHED {
+                return Err(invalid(&path, RESERVED_TRIGGER));
             }
             let raw: RawTrigger =
                 serde_json::from_value(value).map_err(|_| invalid(&path, TRIGGER_SHAPE))?;
@@ -1149,6 +1191,28 @@ mod tests {
         let (path, reason) = reason(source);
         assert_eq!(path, "meta.tools.on_nightly");
         assert_eq!(reason, HANDLER_COLLISION);
+    }
+
+    #[test]
+    fn exporting_on_commission_finished_handles_commissions_ending() {
+        let without = parse_app(&with_tool("")).unwrap().meta;
+        let source = format!(
+            "{}\nexport async function on_commission_finished() {{}}\n",
+            with_tool("")
+        );
+
+        let with = parse_app(&source).unwrap().meta;
+
+        assert!(!without.commission_finished);
+        assert!(with.commission_finished);
+    }
+
+    #[test_case("export const meta = { name: \"notes\", description: \"d\", tools: { on_commission_finished: { description: \"a\", input: { type: \"object\" } } } };\nexport async function on_commission_finished() {}\n", "meta.tools.on_commission_finished" ; "a_tool")]
+    #[test_case("export const meta = { name: \"notes\", description: \"d\", tools: { add: { description: \"a\", input: { type: \"object\" } } }, triggers: { commission_finished: { schedule: { cron: \"@daily\" } } } };\nexport async function add() {}\nexport async function on_commission_finished() {}\n", "meta.triggers.commission_finished" ; "a_trigger")]
+    fn the_commission_handlers_name_is_reserved(source: &str, expected: &str) {
+        let (path, reason) = reason(source);
+        assert_eq!(path, expected);
+        assert_eq!(reason, RESERVED_TRIGGER);
     }
 
     #[test]

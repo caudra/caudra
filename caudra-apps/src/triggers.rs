@@ -17,15 +17,21 @@
 //! active. On the next pass, at most `catch_up` of the occurrences missed since the last one
 //! recorded run, the latest of them; the one before those is recorded as skipped, standing for
 //! every older one.
+//!
+//! A session a handler commissioned is recorded with the trigger whose handler did. When its
+//! first turn ends, the commission is taken and an occurrence keyed by the session recorded in
+//! one transaction, so `on_commission_finished` runs once for it, under the trigger name
+//! [`COMMISSION_FINISHED`] and outside every budget. A commission a stopped server left open is
+//! recorded as cancelled when the next one starts.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
 use caudra_storage::apps::{
-    Admission, AppBinding, AppError, Budget, Claim, ClaimedOccurrence, LeaseTerms, NewOccurrence,
-    OccurrenceKind, OccurrenceStatus, Principal, RunEnd, RunFinish, RunStart, Started,
-    TriggerStart,
+    Admission, AppBinding, AppError, Budget, Claim, ClaimedOccurrence, CommissionEnd, LeaseTerms,
+    NewOccurrence, OccurrenceKind, OccurrenceStatus, Principal, RunEnd, RunFinish, RunStart,
+    Started, TriggerStart,
 };
 use caudra_storage::id::{AppId, AppRunId};
 use jiff::Timestamp;
@@ -37,7 +43,9 @@ use workcell_js_runtime::{canonical_json, sha256_hex};
 use crate::engine::{Call, ErrorKind, Program, ToolError, execute};
 use crate::host::AppHost;
 use crate::invoke::{Apps, Invocation, InvokeError};
-use crate::meta::{AppMeta, ToolSpec, TriggerKind, TriggerSpec, is_app_name};
+use crate::meta::{
+    AppMeta, COMMISSION_FINISHED, ToolSpec, TriggerKind, TriggerSpec, commission_tool, is_app_name,
+};
 use crate::schedule::{Cron, MS_PER_SECOND, resolve_timezone};
 use crate::store::Active;
 use crate::webhook::{self, Delivery, Unverified};
@@ -57,6 +65,58 @@ pub const LIMITED: &str = "the trigger started its most runs in an hour";
 pub const NOT_PUBLISHED: &str = "the app has no active revision";
 pub const TRIGGER_GONE: &str = "the active revision has no such trigger";
 pub const REDEFINED: &str = "the trigger's definition changed after this occurrence was recorded";
+pub const NO_FINISHED_HANDLER: &str = "the active revision exports no on_commission_finished";
+/// The most bytes of a commissioned session's last reply its finished event carries.
+pub const MAX_REPLY_BYTES: usize = 16 * 1024;
+
+/// How a commissioned session's first turn ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommissionOutcome {
+    Completed,
+    Failed,
+    /// Stopped before it ended, by the user or by the server stopping.
+    Cancelled,
+}
+
+impl CommissionOutcome {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+        }
+    }
+}
+
+/// The text of a session's last reply, at most [`MAX_REPLY_BYTES`] of it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Reply {
+    text: String,
+    truncated: bool,
+}
+
+impl Reply {
+    /// Appends a chunk of the reply, past the bound only as far as a whole character fits.
+    pub fn push(&mut self, chunk: &str) {
+        let room = MAX_REPLY_BYTES - self.text.len();
+        if chunk.len() <= room {
+            self.text.push_str(chunk);
+            return;
+        }
+        let end = chunk.floor_char_boundary(room);
+        self.text.push_str(&chunk[..end]);
+        self.truncated = true;
+    }
+
+    /// Starts a new reply, after the session did something other than write text.
+    pub fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.text.is_empty()
+    }
+}
 
 /// How the scheduler bounds what triggers run.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -191,6 +251,31 @@ struct Begun {
 /// What a schedule trigger's handler receives.
 pub(crate) fn schedule_event(trigger: &str, scheduled_for: u64) -> Value {
     json!({ EVENT_KIND: SCHEDULE, "trigger": trigger, "scheduled_for": scheduled_for })
+}
+
+/// What `on_commission_finished` receives: the trigger whose handler commissioned `session`,
+/// how its first turn ended, and the text of its last reply, which came from the session.
+pub(crate) fn commission_event(
+    trigger: &str,
+    session: &str,
+    outcome: CommissionOutcome,
+    reply: Option<&Reply>,
+) -> Value {
+    let reply = reply.filter(|reply| !reply.is_empty()).map(
+        |reply| json!({ "text": reply.text, "truncated": reply.truncated, "untrusted": true }),
+    );
+    json!({
+        EVENT_KIND: COMMISSION_FINISHED,
+        "trigger": trigger,
+        "session": session,
+        "outcome": outcome.as_str(),
+        "reply": reply,
+    })
+}
+
+/// What a commission occurrence holds it to: nothing a revision defines.
+fn commission_definition() -> String {
+    canonical_json(&json!({ EVENT_KIND: OccurrenceKind::Commission.as_str() }))
 }
 
 /// What an occurrence of `trigger` holds it to: its kind, and for a schedule its expression and
@@ -465,6 +550,54 @@ impl Apps {
         Ok(self.database().prune_app_occurrences(before_ms)?)
     }
 
+    /// Records that a handler of `app`'s `trigger` commissioned `session`, so the end of its
+    /// first turn runs the app's `on_commission_finished`. Blocks.
+    pub fn commissioned(&self, app: &str, trigger: &str, session: &str) -> Result<(), InvokeError> {
+        let app = self.installation(app)?.id;
+        self.database()
+            .record_app_commission(app, trigger, session)?;
+        Ok(())
+    }
+
+    /// Records, once, the occurrence that runs `on_commission_finished` for `session`'s first
+    /// turn ending at `now_ms` with `outcome` and `reply`. Whether `session` was a commission
+    /// whose end was not recorded yet. Its run counts against no budget: the run that
+    /// commissioned the session did. Blocks.
+    pub fn commission_finished(
+        &self,
+        session: &str,
+        outcome: CommissionOutcome,
+        reply: Option<&Reply>,
+        now_ms: u64,
+    ) -> Result<bool, InvokeError> {
+        let end = CommissionEnd {
+            session,
+            trigger: COMMISSION_FINISHED,
+            definition: &commission_definition(),
+            at: now_ms,
+        };
+        Ok(self.database().finish_app_commission(&end, |trigger| {
+            commission_event(trigger, session, outcome, reply).to_string()
+        })?)
+    }
+
+    /// Records every commission whose end no server saw, which a server stopping left open, as
+    /// cancelled at `now_ms`. Call it only before this server commissions anything. How many.
+    /// Blocks.
+    pub fn abandon_commissions(&self, now_ms: u64) -> Result<usize, InvokeError> {
+        let open = self.database().open_app_commissions()?;
+        let mut abandoned = 0;
+        for session in open {
+            abandoned += usize::from(self.commission_finished(
+                &session,
+                CommissionOutcome::Cancelled,
+                None,
+                now_ms,
+            )?);
+        }
+        Ok(abandoned)
+    }
+
     /// Runs the handler of an occurrence `holder` leased on the app's active revision, with
     /// exactly the grants its bindings hold, as the trigger. An occurrence whose app or trigger
     /// is gone, or whose trigger is defined otherwise now, settles as skipped instead, and one
@@ -550,12 +683,22 @@ impl Apps {
             return skip(NOT_PUBLISHED);
         };
         let program = self.program(&active.revision)?;
-        let Some(trigger) = program.meta().trigger(&occurrence.trigger) else {
-            return skip(TRIGGER_GONE);
+        let (tool, schedule, runs) = match occurrence.kind {
+            OccurrenceKind::Commission if program.meta().commission_finished => {
+                (commission_tool(), false, u32::MAX)
+            }
+            OccurrenceKind::Commission => return skip(NO_FINISHED_HANDLER),
+            OccurrenceKind::Schedule | OccurrenceKind::Webhook => {
+                let Some(trigger) = program.meta().trigger(&occurrence.trigger) else {
+                    return skip(TRIGGER_GONE);
+                };
+                if definition(trigger) != occurrence.definition {
+                    return skip(REDEFINED);
+                }
+                let schedule = matches!(trigger.kind, TriggerKind::Schedule { .. });
+                (trigger.tool(), schedule, policy.runs_per_hour)
+            }
         };
-        if definition(trigger) != occurrence.definition {
-            return skip(REDEFINED);
-        }
         let installation = self.installation(&occurrence.app)?;
         let state_version = match self.settle_state_version(&installation, &active.revision) {
             Ok(version) => version,
@@ -575,11 +718,10 @@ impl Apps {
             .and_then(|event| serde_json::from_str(event).ok())
             .unwrap_or_else(|| json!({}));
         let now = host.now_ms();
-        if matches!(trigger.kind, TriggerKind::Schedule { .. }) {
+        if schedule {
             event[FIRED_AT] = json!(now);
         }
         let bindings = self.bindings_for(&active.revision, program.meta(), installation.id)?;
-        let tool = trigger.tool();
         let input_digest = sha256_hex(&[canonical_json(&event).as_bytes()]);
         let started = self.database().begin_app_trigger_run(
             RunStart {
@@ -587,13 +729,16 @@ impl Apps {
                 revision: &active.revision.digest,
                 tool: &tool.name,
                 principal: Principal::Trigger,
-                principal_id: Some(&trigger.name),
+                principal_id: Some(&occurrence.trigger),
                 input_digest: Some(&input_digest),
             },
             &TriggerStart {
                 occurrence: occurrence.id,
                 holder,
-                budget: policy.budget(now),
+                budget: Budget {
+                    runs,
+                    ..policy.budget(now)
+                },
                 limited: LIMITED,
             },
         );
