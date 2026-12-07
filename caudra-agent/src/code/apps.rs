@@ -227,7 +227,7 @@ An app whose name a builtin module or an MCP server holds is shadowed: `list()` 
             returns: Type::Dict,
             replay_safe: false,
             read_first: false,
-            page: "Validates the draft and makes it the app's active revision. Each role in `meta.uses.connections` keeps its connection while its service stays the same. A new role gets the only connection of its service, or the one `connections` names when there are several. With no connection of a service, the publish is refused until the user connects one on the web UI's Integrations page. The prompt shows the previous and new revisions, the capability changes, the connection each role uses and the methods it may send, and a diff of `app.ts`. It always appears when the new revision may reach more, including a new role, service, write method, trigger, or changed trigger, or newly turned-on `sessions`. Refused in plan mode, and for a name a builtin module or an MCP server holds. Returns `{name, revision, previous, connections}`.",
+            page: "Validates the draft and makes it the app's active revision. Each role in `meta.uses.connections` keeps its connection while its service stays the same. A new role gets the only connection of its service, or the one `connections` names when there are several. With no connection of a service, the publish is refused until the user connects one on the web UI's Integrations page. The prompt shows the previous and new revisions, the capability changes, the connection each role uses and the methods it may send, and a diff of `app.ts`. Like any write, it follows the permission rules: YOLO and an allow rule naming the app skip it. Refused in plan mode, and for a name a builtin module or an MCP server holds. Returns `{name, revision, previous, connections}`.",
         },
         MemberDoc {
             name: ROLLBACK,
@@ -242,7 +242,7 @@ An app whose name a builtin module or an MCP server holds is shadowed: `list()` 
             returns: Type::Dict,
             replay_safe: false,
             read_first: false,
-            page: "Makes an earlier revision active again after asking, and always asks when it may reach more than the active one. Refused when another revision became active since. Returns `{name, revision, previous}`.",
+            page: "Makes an earlier revision active again after asking, as a publish does. Refused when another revision became active since. Returns `{name, revision, previous}`.",
         },
         MemberDoc {
             name: BIND,
@@ -262,7 +262,7 @@ An app whose name a builtin module or an MCP server holds is shadowed: `list()` 
             returns: Type::Dict,
             replay_safe: false,
             read_first: false,
-            page: "Binds a role of the installed app to another connection of its service, granting the write methods the active revision declares, or binds a messaging name to the session that holds it now, so the app's messages go to that session. Always asks. Returns `{name, role, connection, label, methods}`.",
+            page: "Binds a role of the installed app to another connection of its service, granting the write methods the active revision declares, or binds a messaging name to the session that holds it now, so the app's messages go to that session. Asks as a publish does. Returns `{name, role, connection, label, methods}`.",
         },
         MemberDoc {
             name: LOGS,
@@ -640,7 +640,6 @@ impl AppsModule {
                 &meta.name,
                 PermissionResourceAccess::Read,
                 PermissionRisk::Low,
-                false,
                 format!(
                     "Runs the draft tool `{tool}` of the app `{}` for real, without secrets. {reads}\n{}",
                     meta.name,
@@ -723,8 +722,7 @@ impl AppsModule {
                 format!("{APPS_MODULE}.{PUBLISH}:{name}"),
                 &name,
                 PermissionResourceAccess::Write,
-                PermissionRisk::Medium,
-                widens,
+                change_risk(widens),
                 context,
             );
             let run: CallRun = Box::new(move |_| {
@@ -800,8 +798,7 @@ impl AppsModule {
                 format!("{APPS_MODULE}.{ROLLBACK}:{name}"),
                 &name,
                 PermissionResourceAccess::Write,
-                PermissionRisk::Medium,
-                change.widens,
+                change_risk(change.widens),
                 change.context,
             );
             let bound = change.bindings;
@@ -873,7 +870,6 @@ impl AppsModule {
                 &name,
                 PermissionResourceAccess::Write,
                 PermissionRisk::Medium,
-                true,
                 format!(
                     "Binds the role `{}` of the app `{name}` at revision {} to {bound}",
                     binding.role,
@@ -984,8 +980,8 @@ struct Staged {
     change: Change,
 }
 
-/// What a publish or rollback prompt says, and whether it must ask whatever the rules allow: a
-/// revision that reaches more than the active one always asks.
+/// What a publish or rollback prompt says, and whether the revision reaches more than the
+/// active one, which makes its prompt a medium risk.
 struct Change {
     context: String,
     widens: bool,
@@ -1653,19 +1649,26 @@ fn tool_input(name: &str, call: ScriptCall) -> Result<Value, ScriptError> {
     }
 }
 
-/// Asks as the `code` tool under `scope`, naming the app the call reaches. A call that `always`
-/// asks does so whatever the rules allow.
+/// How risky activating a revision is: one that reaches more than the active one is a medium
+/// risk.
+fn change_risk(widens: bool) -> PermissionRisk {
+    match widens {
+        true => PermissionRisk::Medium,
+        false => PermissionRisk::Low,
+    }
+}
+
+/// Asks as the `code` tool under `scope`, naming the app the call reaches.
 fn code_permission(
     scope: String,
     app: &str,
     access: PermissionResourceAccess,
     risk: PermissionRisk,
-    always: bool,
     context: String,
 ) -> Permission {
     Permission::ask(
         ToolKey::native(CODE_TOOL_NAME),
-        app_intent(scope, app, access, risk, always),
+        app_intent(scope, app, access, risk),
         Some(code_identity()),
     )
     .with_context(context)
@@ -1686,7 +1689,7 @@ fn tool_intent(name: &str, spec: &ToolSpec) -> PermissionIntent {
         true => PermissionRisk::Medium,
         false => PermissionRisk::Low,
     };
-    app_intent(tool_scope(name, &spec.name), name, access, risk, false)
+    app_intent(tool_scope(name, &spec.name), name, access, risk)
 }
 
 /// Why `rules`, the user's global permissions, refuse the web UI calling `spec` of the app
@@ -1759,14 +1762,9 @@ fn app_intent(
     app: &str,
     access: PermissionResourceAccess,
     risk: PermissionRisk,
-    always: bool,
 ) -> PermissionIntent {
-    let scopes = match always {
-        true => PermissionScopes::force_prompt(scope),
-        false => PermissionScopes::single(scope),
-    };
     PermissionIntent::new(
-        scopes,
+        PermissionScopes::single(scope),
         vec![PermissionResource {
             kind: PermissionResourceKind::Custom {
                 name: APP_RESOURCE.to_owned(),
@@ -1774,7 +1772,7 @@ fn app_intent(
             value: app.to_owned(),
             access: Some(access),
             protected: false,
-            requires_prompt: always,
+            requires_prompt: false,
             attributes: BTreeMap::new(),
         }],
         risk,
@@ -2611,7 +2609,6 @@ mod tests {
         const LINKED_SCRATCH: &str = "linked-scratch";
         const DIRECTORY_MODE: u32 = 0o700;
         const NOTE: &str = "ship the release";
-        const ANY_SCOPE: &str = "*";
         const MAX_NOTES: &str = "const MAX_NOTES = 20;";
         const FEWER_NOTES: &str = "const MAX_NOTES = 19;";
         const STATUS_ORIGIN: &str = r#"http: ["https://status.example.com"]"#;
@@ -2686,17 +2683,6 @@ export async function on_pushed(_event: WebhookEvent, ctx: AppContext) {
                 service: service.to_owned(),
                 label: format!("{ALICE} on {id}.example.com"),
                 identity: ALICE.to_owned(),
-            }
-        }
-
-        fn allow_everything() -> PermissionsConfig {
-            PermissionsConfig {
-                rules: vec![PermissionRule {
-                    tool: ToolKey::native(CODE_TOOL_NAME),
-                    scope: Some(ANY_SCOPE.to_owned()),
-                    effect: Effect::Allow,
-                }],
-                ..PermissionsConfig::default()
             }
         }
 
@@ -2966,17 +2952,12 @@ export async function on_pushed(_event: WebhookEvent, ctx: AppContext) {
         }
 
         #[test]
-        fn publishing_more_reach_asks_even_where_a_rule_allows_everything() {
+        fn a_wider_publish_prompt_shows_what_it_gains() {
             smol::block_on(async {
-                let fixture = Fixture::new(allow_everything(), None);
+                let fixture = Fixture::new(PermissionsConfig::default(), None);
                 let (first, asked) = fixture.answering(&fixture.publish()).await;
                 assert_eq!(first.result[NAME_PARAM], APP, "{first:?}");
-                assert_eq!(asked.len(), 1, "a new app always asks");
-
-                fixture.edit(MAX_NOTES, FEWER_NOTES);
-                let (same_reach, asked) = fixture.answering(&fixture.publish()).await;
-                assert_eq!(same_reach.result[NAME_PARAM], APP, "{same_reach:?}");
-                assert!(asked.is_empty(), "{asked:?}");
+                assert_eq!(asked.len(), 1, "{asked:?}");
 
                 fixture.edit(STATUS_ORIGIN, MORE_ORIGINS);
                 let (wider, asked) = fixture.answering(&fixture.publish()).await;
@@ -3093,10 +3074,10 @@ export async function on_pushed(_event: WebhookEvent, ctx: AppContext) {
         #[test_case(r#"write: ["POST"]"#, r#"write: ["POST", "PUT"]"# ; "a_new_write_method")]
         #[test_case(r#"service: "jira""#, r#"service: "github""# ; "a_changed_service")]
         #[test_case(ROLES, r#"tracker: { service: "jira", write: ["POST"] }, code: "github""# ; "a_new_role")]
-        fn a_wider_grant_asks_even_where_a_rule_allows_everything(from: &str, to: &str) {
+        fn a_wider_grant_prompt_shows_the_new_connection(from: &str, to: &str) {
             smol::block_on(async {
                 let fixture = Fixture::with_draft(
-                    allow_everything(),
+                    PermissionsConfig::default(),
                     None,
                     TRIAGE_DRAFT,
                     vec![
@@ -3106,13 +3087,7 @@ export async function on_pushed(_event: WebhookEvent, ctx: AppContext) {
                 );
                 let (first, asked) = fixture.answering(&fixture.publish()).await;
                 assert_eq!(first.result[NAME_PARAM], TRIAGE, "{first:?}");
-                assert_eq!(asked.len(), 1, "a new app always asks");
                 assert!(asked[0].contains(ROLE_LINE), "{}", asked[0]);
-
-                fixture.edit(DESCRIPTION, "oldest first");
-                let (same, asked) = fixture.answering(&fixture.publish()).await;
-                assert_eq!(same.result[NAME_PARAM], TRIAGE, "{same:?}");
-                assert!(asked.is_empty(), "{asked:?}");
 
                 fixture.edit(from, to);
                 let (wider, asked) = fixture.answering(&fixture.publish()).await;
@@ -3123,38 +3098,115 @@ export async function on_pushed(_event: WebhookEvent, ctx: AppContext) {
             });
         }
 
-        #[test]
-        fn binding_a_role_always_asks() {
+        #[derive(Debug, Clone, Copy)]
+        enum Widening {
+            Publish,
+            Rollback,
+            Bind,
+        }
+
+        #[derive(Debug, PartialEq)]
+        enum Settled {
+            Prompts,
+            Silently,
+            Refused,
+        }
+
+        /// Readies a call that activates more reach than the app has under YOLO, and returns
+        /// the snippet that makes it, answering a refusal as its message.
+        async fn widening(fixture: &Fixture, operation: Widening) -> String {
+            let narrow = r#"write: ["POST"]"#;
+            let wide = r#"write: ["POST", "PUT"]"#;
+            let first_jira = format!("{{ connections: {{ {ROLE}: {FIRST_JIRA:?} }} }}");
+            let call = match operation {
+                Widening::Publish => {
+                    fixture.run(&fixture.publish_with(&first_jira)).await;
+                    fixture.edit(narrow, wide);
+                    format!(
+                        "apps.publish({:?}, {first_jira})",
+                        fixture.draft().display()
+                    )
+                }
+                Widening::Rollback => {
+                    fixture.edit(narrow, wide);
+                    let wider = fixture.run(&fixture.publish_with(&first_jira)).await;
+                    fixture.edit(wide, narrow);
+                    fixture.run(&fixture.publish_with(&first_jira)).await;
+                    format!(
+                        "apps.rollback({TRIAGE:?}, {})",
+                        wider.result[REVISION_PARAM]
+                    )
+                }
+                Widening::Bind => {
+                    fixture.run(&fixture.publish_with(&first_jira)).await;
+                    format!("apps.bind({TRIAGE:?}, {ROLE:?}, {SECOND_JIRA:?})")
+                }
+            };
+            format!("try {{ return await {call}; }} catch (error) {{ return String(error); }}")
+        }
+
+        /// A publish, rollback or bind that reaches more follows the permission rules as any
+        /// other write: YOLO and an allow rule naming the app settle it, a deny refuses it, and
+        /// otherwise it asks.
+        #[test_case(Widening::Publish, None, None, Settled::Prompts ; "a_publish_asks")]
+        #[test_case(Widening::Publish, Some(Effect::Allow), None, Settled::Silently ; "an_allow_settles_a_publish")]
+        #[test_case(Widening::Publish, Some(Effect::Deny), None, Settled::Refused ; "a_deny_refuses_a_publish")]
+        #[test_case(Widening::Publish, None, Some(PermissionMode::Yolo), Settled::Silently ; "yolo_settles_a_publish")]
+        #[test_case(Widening::Rollback, None, None, Settled::Prompts ; "a_rollback_asks")]
+        #[test_case(Widening::Rollback, Some(Effect::Allow), None, Settled::Silently ; "an_allow_settles_a_rollback")]
+        #[test_case(Widening::Rollback, Some(Effect::Deny), None, Settled::Refused ; "a_deny_refuses_a_rollback")]
+        #[test_case(Widening::Rollback, None, Some(PermissionMode::Yolo), Settled::Silently ; "yolo_settles_a_rollback")]
+        #[test_case(Widening::Bind, None, None, Settled::Prompts ; "a_bind_asks")]
+        #[test_case(Widening::Bind, Some(Effect::Allow), None, Settled::Silently ; "an_allow_settles_a_bind")]
+        #[test_case(Widening::Bind, Some(Effect::Deny), None, Settled::Refused ; "a_deny_refuses_a_bind")]
+        #[test_case(Widening::Bind, None, Some(PermissionMode::Yolo), Settled::Silently ; "yolo_settles_a_bind")]
+        fn a_widening_change_follows_the_permission_rules(
+            operation: Widening,
+            rule: Option<Effect>,
+            mode: Option<PermissionMode>,
+            expected: Settled,
+        ) {
             smol::block_on(async {
                 let fixture = Fixture::with_draft(
-                    allow_everything(),
-                    None,
+                    PermissionsConfig::default(),
+                    Some(PermissionMode::Yolo),
                     TRIAGE_DRAFT,
                     vec![connection(FIRST_JIRA, JIRA), connection(SECOND_JIRA, JIRA)],
                 );
-                let (first, _) =
-                    fixture
-                        .answering(&fixture.publish_with(&format!(
-                            "{{ connections: {{ {ROLE}: {FIRST_JIRA:?} }} }}"
-                        )))
-                        .await;
-                assert_eq!(first.result[NAME_PARAM], TRIAGE, "{first:?}");
-                let (bound, asked) = fixture
-                    .answering(&format!(
-                        "return await apps.bind({TRIAGE:?}, {ROLE:?}, {SECOND_JIRA:?});"
-                    ))
-                    .await;
-                assert_eq!(bound.result[CONNECTION_PARAM], SECOND_JIRA, "{bound:?}");
-                assert_eq!(asked.len(), 1, "{asked:?}");
-                assert_eq!(fixture.bound(), SECOND_JIRA);
+                let code = widening(&fixture, operation).await;
+                fixture.permissions.set_session_mode(mode);
+                fixture.permissions.set_project_with_config(
+                    fixture.directory.path(),
+                    PermissionsConfig {
+                        rules: rule
+                            .into_iter()
+                            .map(|effect| PermissionRule {
+                                tool: ToolKey::native(CODE_TOOL_NAME),
+                                scope: Some(TRIAGE.to_owned()),
+                                effect,
+                            })
+                            .collect(),
+                        ..PermissionsConfig::default()
+                    },
+                );
+
+                let (output, asked) = fixture.answering(&code).await;
+
+                let settled = match (output.result.is_object(), asked.len()) {
+                    (true, 0) => Settled::Silently,
+                    (true, 1) => Settled::Prompts,
+                    (false, 0) => Settled::Refused,
+                    _ => panic!("{output:?} {asked:?}"),
+                };
+                assert_eq!(settled, expected, "{output:?}");
             });
         }
 
         #[test]
-        fn a_connection_that_now_signs_in_as_another_user_asks_again() {
+        fn a_connection_that_now_signs_in_as_another_user_is_bound_as_that_user() {
             smol::block_on(async {
                 let fixture = Fixture::with_draft(
-                    allow_everything(),
+                    PermissionsConfig::default(),
                     None,
                     TRIAGE_DRAFT,
                     vec![connection(FIRST_JIRA, JIRA)],

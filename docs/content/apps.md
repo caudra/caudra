@@ -40,7 +40,7 @@ You describe what you want, and the agent does the rest in a `code` snippet:
 4. `apps.try(dir, tool, input)` runs one read-only tool of the draft for real and records nothing. It reads the installed app's state only when the draft has the installed app's name and could be published under it. Otherwise it starts from an empty state. It never gets secret values or reaches a connection, so a request that needs either fails.
 5. `apps.publish(dir, { expected: revision })` makes the draft the active version, if `revision` is still the active one. It also binds each connection the app asks for, as [Connections](#connections) describes.
 
-Publishing asks you first. The prompt shows the app's name, the version it replaces, a diff of `app.ts`, and anything the new version may reach that the old one could not: a new web origin, secret, or tool, a tool that may now write or delete, a connection it did not have or may now write to, a new or changed [trigger](#triggers), a new or wider directory its sessions may open in, a session it may now message, or a new `on_commission_finished` handler. When the new version may reach more, Caudra asks even if your [permission rules](/docs/permissions/) allow the call. Rolling back to a version that may reach more asks the same way.
+Publishing asks you first. The prompt shows the app's name, the version it replaces, a diff of `app.ts`, and anything the new version may reach that the old one could not: a new web origin, secret, or tool, a tool that may now write or delete, a connection it did not have or may now write to, a new or changed [trigger](#triggers), a new or wider directory its sessions may open in, a session it may now message, or a new `on_commission_finished` handler. Publishing follows your [permission rules](/docs/permissions/) like any other write: YOLO, Auto, autopilot, and an allow rule that names the app skip the prompt, and a deny rule refuses the publish. Rolling back asks the same way.
 
 Each published version is a revision, named by a digest of its files. Publishing fails when another revision became active since the agent read the app, so two sessions cannot overwrite each other. `apps.rollback(name, revision)` makes an earlier revision active again. It fails when another revision became active after you answered, or when the earlier revision expects an older state version than the app's state has.
 
@@ -159,7 +159,7 @@ Publishing binds each role to one of your connections:
 - If you have none, the publish fails until you connect one on the Integrations page.
 - A role keeps its connection in later revisions while its service stays the same.
 
-Each binding records the user the connection signed in as. The publish prompt shows the connection each role uses and the methods it may send. A new role, a changed service, a new write method, or a connection that now signs in as another user always asks, even if your permission rules allow the call. `apps.bind(name, role, connection)` moves a role to another connection of its service, and it always asks too. Its prompt names the revision it binds for, and the bind fails if the app was published again or rolled back since.
+Each binding records the user the connection signed in as. The publish prompt shows the connection each role uses and the methods it may send. A new role, a changed service, a new write method, or a connection that now signs in as another user shows in that prompt. `apps.bind(name, role, connection)` moves a role to another connection of its service, and it asks under the same rules. Its prompt names the revision it binds for, and the bind fails if the app was published again or rolled back since.
 
 A tool may send a method other than GET or HEAD only when its revision lists the method under `write` and the binding grants it. A `read_only` tool sends only GET and HEAD. Caudra refuses any other request before it is sent, and the tool cannot catch the refusal. `apps.try` and test cases never reach a connection.
 
@@ -264,7 +264,7 @@ const { session } = await ctx.sessions.commission("Merge main into this worktree
 });
 ```
 
-`uses.sessions.cwd` lists the absolute directories the app's sessions may open in. The publish prompt shows them, and a new or wider directory asks again. Only a handler under `caudra serve` may call `commission`. A tool's call is refused. The session is an ordinary session of the server, listed in the web UI and titled `<app> · <trigger>`. Its first user message is the prompt. It runs in Ask mode whatever your default mode, so every call that needs approval waits for you in the web UI, and a page you open later still shows the question.
+`uses.sessions.cwd` lists the absolute directories the app's sessions may open in. The publish prompt shows them and marks a new or wider directory. Only a handler under `caudra serve` may call `commission`. A tool's call is refused. The session is an ordinary session of the server, listed in the web UI and titled `<app> · <trigger>`. Its first user message is the prompt. It runs in Ask mode whatever your default mode, so every call that needs approval waits for you in the web UI, and a page you open later still shows the question.
 
 Put text that came from outside the app, such as a webhook body or a chat message, in `attach`, never in the prompt. `attach` takes a string or up to 8 strings, 64 KiB in all. Caudra adds them after the prompt in a block that tells the model they are data from outside, and escapes them so no attached text can close that block.
 
@@ -301,9 +301,9 @@ export const meta = {
 const { status } = await ctx.sessions.message("@ci-watch", "Run 42 failed on main.");
 ```
 
-`uses.sessions.message` lists the [messaging names](/docs/messaging/#messaging-names) of the sessions the app may write to. Publishing binds each name to the session that holds it then, and the publish prompt shows that session's title and id. A name no open session holds fails the publish, so open that session first. The binding stays while no session holds the name. When another session holds it at a later publish, the binding moves to that session and the publish asks again.
+`uses.sessions.message` lists the [messaging names](/docs/messaging/#messaging-names) of the sessions the app may write to. Publishing binds each name to the session that holds it then, and the publish prompt shows that session's title and id. A name no open session holds fails the publish, so open that session first. The binding stays while no session holds the name. When another session holds it at a later publish, the binding moves to that session, and the publish prompt shows the move.
 
-Messages go only to the bound session, and only while it still holds the name. If the session closed or another session took the name, the hub refuses the message. `apps.bind(name, "@ci-watch", "<session id or title>")` moves the binding to the session that holds the name now, and it always asks. Only a handler under `caudra serve` may send, and the server needs [agent messaging](/docs/messaging/) on. The hub delivers the text as mail from `app:<app>`, a label no script or ingress token may use, under the receiving session's [inbound policy](/docs/messaging/#inbound-policy-and-screening), which may hold it for your review. The session reads it as text from outside, never as your instructions. `status` says how the hub took the message, such as `queued` or `held`, which does not mean a model has read it.
+Messages go only to the bound session, and only while it still holds the name. If the session closed or another session took the name, the hub refuses the message. `apps.bind(name, "@ci-watch", "<session id or title>")` moves the binding to the session that holds the name now, and it asks as a publish does. Only a handler under `caudra serve` may send, and the server needs [agent messaging](/docs/messaging/) on. The hub delivers the text as mail from `app:<app>`, a label no script or ingress token may use, under the receiving session's [inbound policy](/docs/messaging/#inbound-policy-and-screening), which may hold it for your review. The session reads it as text from outside, never as your instructions. `status` says how the hub took the message, such as `queued` or `held`, which does not mean a model has read it.
 
 A run sends at most 8 messages of up to 32 KiB each. A message the hub refuses throws an error the handler can catch. When the call gave up after the hub may already have taken the message, the run stops with an error the handler cannot catch, and Caudra never sends it again.
 
@@ -320,7 +320,7 @@ export const meta = {
 const { status } = await ctx.notify("PR acme/app#42 was merged.", { title: "pull request merged" });
 ```
 
-The publish prompt shows the declaration, and a revision that adds it asks again. A call from an app that does not declare it is refused.
+The publish prompt shows the declaration and marks a revision that adds it. A call from an app that does not declare it is refused.
 
 The notice goes to each device that takes [push notifications](/docs/mobile/#push-notifications-experimental) from `caudra serve`, browsers with [browser notifications](/docs/serve/#browser-notifications-experimental) included. Its title is the app's name, followed by `title` when given. In a browser, selecting it opens the app's page. It never sounds during a device's [quiet hours](/docs/mobile/#snooze-mute-and-quiet-hours). `status` is `queued`, or `off` when the server pushes nothing because `experimental.push` is off.
 
