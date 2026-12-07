@@ -829,8 +829,10 @@ pub fn dispatch(
             url,
             label,
             no_manage,
+            pair_only,
         }) => {
-            return link::run(action, url, label.as_deref(), !no_manage).map(Finish::Exit);
+            let serve = (!pair_only).then_some((&cli, held));
+            return link::run(action, url, label.as_deref(), !no_manage, serve).map(Finish::Exit);
         }
         Some(Command::Connect {
             action,

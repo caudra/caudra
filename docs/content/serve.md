@@ -1285,14 +1285,22 @@ Each kind of caller may ask for a fixed set of things. A browser and the command
 
 ### Run a node
 
-On the machine you want to link, run the `caudra link` command that `caudra serve pair --node` printed, then start the node:
+On the machine you want to link, run the `caudra link` command that `caudra serve pair --node` printed:
 
 ```bash
 caudra link 'https://hub.example/#v=1&id=<id>&secret=<secret>&hub=<key>' --label box
+```
+
+`caudra link <url>` pairs this machine with the server, which is the node's hub, and keeps the hub's keys in `link/hubs.json` in the state directory. `--label` names the hub, and its host and port name it otherwise. It then serves the paired hubs as `caudra node` does, with the directory it runs in as the root. `--pair-only` exits once paired instead, so you can start `caudra node` with options of its own later:
+
+```bash
+caudra link 'https://hub.example/#v=1&id=<id>&secret=<secret>&hub=<key>' --pair-only
 caudra node --root ~/projects
 ```
 
-`caudra link <url>` pairs this machine with the server, which is the node's hub, and keeps the hub's keys in `link/hubs.json` in the state directory. `--label` names the hub, and its host and port name it otherwise. `caudra node` links to every paired hub that has not revoked it, or to each hub a `--hub` names by id or label. `--name` gives the name a hub lists this machine under, and the machine's host name is the default. A hub takes the name on the node's first link, and a **Rename** on the hub wins over it. It prints `Caudra node ready`, a `Linking to` line for each hub, and the directories its hubs may reach, then runs until you stop it. Both commands are experimental and need `serve = true` under [`[experimental]`](/docs/configuration/#experimental-features).
+An invitation pairs one node, once. When the hub refuses one because it expired or another node used it, `caudra link` says so and exits with code 1. On a machine already paired with that hub, it says that the machine needs no invitation and serves the hub all the same.
+
+`caudra node` links to every paired hub that has not revoked it, or to each hub a `--hub` names by id or label. `--name` gives the name a hub lists this machine under, and the machine's host name is the default. A hub takes the name on the node's first link, and a **Rename** on the hub wins over it. It prints `Caudra node ready`, a `Linking to` line for each hub, and the directories its hubs may reach, then runs until you stop it. Both commands are experimental and need `serve = true` under [`[experimental]`](/docs/configuration/#experimental-features).
 
 The node serves each hub its sessions, projects, files, search, terminals, and browser. A hub starts sessions, adds projects, opens terminals, and opens `file:` URLs only under the node's roots. These are the roots of its [link limits](#link-limits). Each `--root` replaces the machine's own roots for that process, and when no roots are set, the directory `caudra node` starts in is the root. The node resolves each path, symlinks included, before it checks it, so neither `..` nor a symlink leads out. DevTools does not open for a hub, since it can read any file. A session that a hub starts or changes runs in at most the limits' `max_permission_mode`, which is `auto` by default. A hub that asks for more gets an error with the reason, and `caudra serve --yolo` on the hub never raises it. With `allow_new_sessions` off, a hub reaches only the sessions the node already runs. A service that the limits leave out answers `403` with `{"error": "This machine does not serve it to hubs: its link limits leave out terminal"}`, naming the service.
 
