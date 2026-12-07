@@ -42,7 +42,7 @@ You describe what you want, and the agent does the rest in a `code` snippet:
 
 Publishing asks you first. The prompt shows the app's name, the version it replaces, a diff of `app.ts`, and anything the new version may reach that the old one could not: a new web origin, secret, or tool, a tool that may now write or delete, a connection it did not have or may now write to, a new or changed [trigger](#triggers), a new or wider directory its sessions may open in, a session it may now message, or a new `on_commission_finished` handler. Publishing follows your [permission rules](/docs/permissions/) like any other write: YOLO, Auto, autopilot, and an allow rule that names the app skip the prompt, and a deny rule refuses the publish. Rolling back asks the same way.
 
-Each published version is a revision, named by a digest of its files. Publishing fails when another revision became active since the agent read the app, so two sessions cannot overwrite each other. `apps.rollback(name, revision)` makes an earlier revision active again. It fails when another revision became active after you answered, or when the earlier revision expects an older state version than the app's state has.
+Each published version is a revision, named by a digest of its files. Publishing fails when another revision became active since the agent read the app, so two sessions cannot overwrite each other. `apps.rollback(name, revision)` makes an earlier revision active again. It fails when another revision became active after you answered, or when the earlier revision expects an older state version than the app's state has. You can also [roll back from the web](#roll-back-from-the-web).
 
 ## Call an app
 
@@ -79,7 +79,7 @@ The builtin pstack skill ships two apps as sources:
 
 An app may have a web UI that `caudra serve` shows in a tab of the [web UI](/docs/serve/). The agent writes it as a React component in `ui/index.tsx`, with other `.ts` and `.tsx` modules beside it under `ui/`. The UI imports only `react`, `react/jsx-runtime`, `@caudra/app-ui` (the components Caudra provides, drawn in the page's theme), and its own modules as `./name.js` or `../name.js`. Publishing compiles each file and refuses a UI that imports anything else.
 
-Open a UI from the **Apps** list in the sidebar, which lists the apps that have one. The agent can open it too. `apps.open(name)` opens a tab in every web page connected to the session, and brings it to the front only in a page that is showing that session. A second `apps.open` of the same app within 5 seconds opens nothing. A session of a [linked node](/docs/serve/#linked-processes-experimental) cannot open tabs. `apps.open` returns the address of the app's own page, `/app/<name>`, while `caudra serve` runs. The tab's buttons reload the UI, show it full screen, and open that page in a new browser tab. When the app is published again, an open tab loads the new revision.
+Open a UI from the **Apps** list in the sidebar, which lists the apps that have one, or from the [Apps page](#the-apps-page). The agent can open it too. `apps.open(name)` opens a tab in every web page connected to the session, and brings it to the front only in a page that is showing that session. A second `apps.open` of the same app within 5 seconds opens nothing. A session of a [linked node](/docs/serve/#linked-processes-experimental) cannot open tabs. `apps.open` returns the address of the app's own page, `/app/<name>`, while `caudra serve` runs. The tab's buttons reload the UI, show it full screen, and open that page in a new browser tab. When the app is published again, an open tab loads the new revision.
 
 The UI runs in a sandboxed frame with an origin of its own. It cannot fetch from the network or read the page's storage, your credentials, or your session, and it reaches the app only by calling the app's tools. It can still navigate its own frame to another address. The tab then stops answering it and offers to reload the UI. Each frame address works once, so a copied address shows nothing. When the frame blocks something the UI tried, such as submitting a form to an address, a network request, or a `confirm` dialog, the tab's error panel says what it blocked.
 
@@ -173,7 +173,7 @@ Caudra hides the token as it hides a secret, as `[secret:connection:<role>]`. Th
 
 ## Triggers
 
-A trigger runs one of the app's handlers without a chat, on a schedule or when a web service sends a webhook. Triggers run only while [`caudra serve`](/docs/serve/) runs with `experimental.apps` on. A session alone never runs them. The server reads `experimental.apps` when it starts, so restart `caudra serve` after you turn it on or off.
+A trigger runs one of the app's handlers without a chat, on a schedule or when a web service sends a webhook. Triggers run only while [`caudra serve`](/docs/serve/) runs with `experimental.apps` on. A session alone never runs them. The server reads `experimental.apps` when it starts, so restart `caudra serve` after you turn it on or off. The [Apps page](#pause-triggers) pauses and resumes each trigger.
 
 The header declares each trigger, and `app.ts` exports its handler as `on_<trigger>`:
 
@@ -243,7 +243,7 @@ curl -X POST http://localhost:4000/apps/webhooks/ci_watch/run_finished \
   --data "$body"
 ```
 
-The server answers `202 Accepted` with `{"occurrence": "<key>"}` once it recorded the delivery. The key is the SHA-256 of what the sender signed, so the same delivery sent again runs once, and its answer adds `"duplicate": true`, even when the trigger has used up its runs for the hour. With the `github` scheme, two deliveries with byte-identical bodies count as one. A body over 256 KiB gets `413 Payload Too Large`. One webhook takes at most 120 deliveries a minute, and the server checks at most 8 at once. Past either limit, a delivery gets `429 Too Many Requests` or `503 Service Unavailable` with `Retry-After`. A delivery that verified but that Caudra could not record gets `503 Service Unavailable`. Every other delivery the server turns away gets the same `404 Not Found`: an unknown app or trigger, a schedule trigger, apps turned off, an unset secret, a missing or wrong signature, a stale timestamp, or the other scheme's headers.
+The server answers `202 Accepted` with `{"occurrence": "<key>"}` once it recorded the delivery. The key is the SHA-256 of what the sender signed, so the same delivery sent again runs once, and its answer adds `"duplicate": true`, even when the trigger has used up its runs for the hour. A delivery to a [paused](#pause-triggers) trigger gets `202 Accepted` with `"paused": true` and never runs. With the `github` scheme, two deliveries with byte-identical bodies count as one. A body over 256 KiB gets `413 Payload Too Large`. One webhook takes at most 120 deliveries a minute, and the server checks at most 8 at once. Past either limit, a delivery gets `429 Too Many Requests` or `503 Service Unavailable` with `Retry-After`. A delivery that verified but that Caudra could not record gets `503 Service Unavailable`. Every other delivery the server turns away gets the same `404 Not Found`: an unknown app or trigger, a schedule trigger, apps turned off, an unset secret, a missing or wrong signature, a stale timestamp, or the other scheme's headers.
 
 The handler's event holds the body, parsed as JSON when it is JSON, the time the server received it, and only these headers: `content-type`, `user-agent`, and the event and delivery headers of GitHub, Gitea, Forgejo, GitLab, and Caudra. No signature covers these headers, so check the body before you act on a header such as `X-GitHub-Event`. Treat the body as untrusted input too. Anyone who holds the secret can send any body, and the handler decides what it may cause.
 
@@ -345,6 +345,66 @@ A call that passes a limit fails with an error that names the limit, and none of
 Caudra records every tool call in the app's run log: the tool, the revision, who called it, the outcome, and the HTTP requests and connection calls it made. Ask the agent to read it with `apps.logs(name)`. A run still marked `started` is either still running or stopped before it finished. Its state writes did not apply, but the HTTP requests it sent may already have changed something upstream. Check the upstream service before you call the tool again.
 
 A trigger's run has `principal: "trigger"`, the trigger's name as `principal_id`, and the key of the occurrence it ran for as `occurrence`. A schedule's key is the time it fell due, and a webhook's is the SHA-256 of what the sender signed.
+
+The **Runs** tab of the [Apps page](#the-apps-page) shows the same log.
+
+## The Apps page
+
+**Apps** in the list of [server pages](/docs/serve/#server-pages) of the web UI opens `/hub/apps`, which lists every app on the server, with or without a UI. **All apps** on [Home](/docs/serve/#home) opens it too. Each app shows its [health](#health), its description, its current or last run, when its next trigger fires, and how many of its triggers are paused. **Open** shows the app's UI in a workspace tab. Click an app to open its own page at `/hub/apps/<name>`. While `experimental.apps` is off, the page says how to turn it on.
+
+An app's page starts with its health, its active revision, and when that revision became active. The buttons below them act on the app:
+
+- **Open UI** shows the UI in a workspace tab, and **Open in new browser tab** opens the app's own page at `/app/<name>`. Only an app with a UI has these two.
+- **Edit in a session** opens a **New session** tab. Its message box starts a request to check the app out and change it. Finish the sentence and send it.
+- **Uninstall** removes the app, as [Uninstall an app](#uninstall-an-app) describes.
+
+The page updates as runs, triggers, and bindings change. Its tabs:
+
+| Tab | What it shows |
+|---|---|
+| **Overview** | Each reason behind the app's health, with what to do about it. The connection each role uses and whether it still works. How much of its state limit the app uses. The run in progress, the last finished run, and how the recent runs ended |
+| **Triggers** | Each trigger with its schedule in words or its webhook address, when it fires next, and when it last fired and how that ended. Its switch [pauses](#pause-triggers) it. **History** lists the trigger's occurrences, newest first, with the reason Caudra skipped, limited, or refused one, and **View run** opens the run |
+| **Runs** | The [run log](#run-log), newest first, 50 runs at a time, with **Load older** for the next 50. The buttons above it filter the loaded runs by status. Click a run to see who called it, how long it took, its revision, its error with the line in `app.ts`, its HTTP requests and connection calls, and its logs |
+| **Tools** | Each tool, marked **Read-only** or **Writes**, and **Destructive** when its header says its effects are hard to undo. **Run** takes an input as JSON, calls the tool, and shows its result. A tool that is not `read_only` asks you first in the same dialog as a call from the app's UI. The run log records the call as one from the web UI |
+| **Revisions** | The revisions Caudra keeps, up to 64, with when each was published and its state version. **Roll back** makes one active again, as [Roll back from the web](#roll-back-from-the-web) describes |
+
+Apps also show on [Home](/docs/serve/#home). An app that needs you joins **Needs you**, and a folded **Apps** section lists every app.
+
+### Health
+
+An app's health is the first state in this list that any of its reasons gives it. Rest the pointer on the health to list every reason. **Overview** lists them with what to do.
+
+| Health | What it means | What to do |
+|---|---|---|
+| **Failing** | The app's newest finished run failed or was refused, or the newest occurrence of a trigger failed or was refused | Open the run to read the error, then ask the agent to fix the app. A failed run stops counting once a later run finishes without failing, and a failed occurrence once the trigger's next occurrence does |
+| **Outcome unknown** | The newest finished run sent a write that may or may not have reached the service. Or a run is still `started` more than a minute past the wall-time limit, because the process that ran it stopped before it recorded the end | Check the service before you run the tool again. Caudra never sends such a write again |
+| **Needs a connection** | A role or a messaging name has no binding for the active revision, or its connection was removed from the [Integrations](/docs/integrations/) page | Connect the service on the Integrations page, then ask the agent to bind the role with `apps.bind` |
+| **Limited** | Within the last hour, Caudra recorded an occurrence of a trigger as limited, because the trigger had used up its [runs for the hour](#schedules) | Wait for the hour to pass, or raise `trigger_runs_per_hour` under `[apps]` |
+| **Paused** | At least one trigger is [paused](#pause-triggers) | Resume it on the **Triggers** tab when you want it to run |
+| **OK** | None of the above | Nothing |
+
+On **Overview**, each role shows its connection as **Connected**, **Removed** when you deleted the connection, or **Bound for another revision** when the active revision declares the role differently. It shows **Unknown** while the server cannot read your saved connections.
+
+### Pause triggers
+
+The switch on a trigger in the **Triggers** tab pauses or resumes it. **Pause all** and **Resume all** act on every trigger of the app. A paused trigger starts no run:
+
+- A paused schedule records nothing. When you resume it, nothing it missed runs. Caudra records the latest missed time as skipped, which stands for every earlier one, and the schedule continues from its next time.
+- Caudra still checks the signature of a webhook delivery to a paused trigger, then records the delivery as skipped. The sender gets `202 Accepted` with `"paused": true`. Caudra keeps the delivery's key, so the same delivery sent again after you resume does not run.
+- When a session that the paused trigger commissioned ends its first turn, `on_commission_finished` does not run for it. Caudra records the end as skipped.
+- An occurrence that was waiting to run when you paused the trigger ends as skipped.
+
+A run that started before the pause runs to its end. A pause lasts across server restarts. It also lasts through a publish or a rollback to a revision that keeps the trigger, and a revision without the trigger drops it. Sessions and the UI can still call the app's tools while its triggers are paused.
+
+### Roll back from the web
+
+**Roll back** on the **Revisions** tab asks you to confirm, then makes that revision active again. The app's state stays as it is. When the revision may reach more than the active one, such as a new web origin, a new write method, or a new connection, a second dialog shows what it gains and the connection each role would use with the methods it may send. Roll back only if you trust the revision with that access. If the app, its bindings, or what the dialog showed changes before you confirm, the page asks again.
+
+A deny rule in your global [permissions](/docs/permissions/) file that refuses rolling the app back from a session refuses it here too. An allow rule does not skip the dialogs. The rollback also fails, and the tab says why, when the revision expects an older state version than the app's state has, when Caudra cannot bind one of its roles to a connection, or when another revision became active since the page read the app.
+
+### Uninstall an app
+
+**Uninstall** asks first, then removes the app for good. Caudra forgets every revision of the app, so you cannot roll back to one. It deletes the app's state, run log, trigger history, and paused triggers, the bindings of its roles and messaging names, and every **Always allow for this app** answer you gave its tools. Your connections on the Integrations page stay, and so do the sessions the app commissioned. If the app was published again or rolled back since the page read it, the uninstall fails and the page reads the app again, so you can check it before you try again. An app the agent publishes later under the same name starts with empty state.
 
 ## Storage
 

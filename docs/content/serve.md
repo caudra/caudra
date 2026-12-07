@@ -233,7 +233,7 @@ The page may load only the server's own scripts, styles, images, and fonts, and 
 
 ### Server pages
 
-**Devices**, **Nodes**, **Server settings**, **Integrations**, **caudra connect**, and **Notifications** in the **Settings** menu, or in the command palette, open the server's pages in place of the workspace. The workspace keeps its tabs, terminals, and drafts behind them. A list of the pages runs down the left side, or across the top on a phone. **Workspace** at the top returns to the session you left, and so does a keyboard shortcut that acts on the workspace. Opening a page moves keyboard focus to its title, and the browser tab names the page and, on a node's pages, the machine. Each page has its own address, so Back, a reload, and a link reopen it:
+**Devices**, **Nodes**, **Server settings**, **Integrations**, **caudra connect**, and **Notifications** in the **Settings** menu, or in the command palette, open the server's pages in place of the workspace. The workspace keeps its tabs, terminals, and drafts behind them. A list of the pages runs down the left side, or across the top on a phone. That list also opens **Apps**, and so does **All apps** on [Home](#home). **Workspace** at the top returns to the session you left, and so does a keyboard shortcut that acts on the workspace. Opening a page moves keyboard focus to its title, and the browser tab names the page and, on a node's pages, the machine. Each page has its own address, so Back, a reload, and a link reopen it:
 
 | Address | Page |
 |---|---|
@@ -248,6 +248,7 @@ The page may load only the server's own scripts, styles, images, and fonts, and 
 | `/hub/mcp` | The server's own MCP servers, which ones it may [lend](#hub-mcp-servers), and the nodes each one is assigned to |
 | `/hub/devices` | The signed-in [devices](#devices) |
 | `/hub/integrations` | The server's [integrations](/docs/integrations/) |
+| `/hub/apps` | The server's [apps](/docs/apps/#the-apps-page) (experimental), their health, and `/hub/apps/<name>` for each app's triggers, runs, tools, and revisions |
 | `/hub/connect` | The [caudra connect](/docs/connect/#set-up) status and setup |
 | `/hub/push` | Whether this browser shows the server's [notifications](#browser-notifications-experimental), and the button that turns them on or off |
 
@@ -319,7 +320,7 @@ Below the heading, Home [starts a session](#chat) in a new tab and stays open. A
 
 These lists follow, each hidden while empty:
 
-- **Needs you** lists the sessions waiting on an approval, a secret, an answer, or a finished plan, or stopped by a failure, the most pressing first.
+- **Needs you** lists the sessions waiting on an approval, a secret, an answer, or a finished plan, or stopped by a failure, the most pressing first. The [apps](/docs/apps/#health) whose health is **Failing**, **Outcome unknown**, **Needs a connection**, or **Limited** follow, with the main reason, whichever row you picked. Click an app to open its page in place of the workspace.
 - **Working** counts the sessions running a turn. Open it to list them, the latest to start first.
 - **Resume** holds the newest of the other sessions.
 - **Recent files** lists the five files this browser opened last in the picked row, newest first. A preview counts once you keep it open. A file deleted from disk leaves the list.
@@ -330,9 +331,10 @@ The rest start folded to one line that sums them up. Click a line to open it, an
 - **Recent sessions** lists the rest of the eight newest sessions, with how long ago the newest changed.
 - **Commit graph** shows the ten newest commits of a single checkout on their lanes. Click one to open it, or **Open graph** for the whole graph.
 - **Board cards** lists the cards still open on the boards of the listed repositories, newest change first. Click one to open it on its board.
+- **Apps** lists every [app](/docs/apps/) on the server, the least healthy first, with its health unless it is **OK**, its last run, and its next trigger. It shows while apps are on and at least one is installed. Click an app to open its UI in a tab, or its page in place of the workspace when it has no UI. **All apps** opens the [Apps page](/docs/apps/#the-apps-page).
 - **Machines** lists each paired machine and whether it is online. It shows once you have paired one. Click one to open its page.
 
-A row opens in a new tab and leaves Home where it is. A row from another machine shows the machine's name. **Needs you** shows three rows and the other lists five, and **Show all** lists the rest. Below 1024 pixels wide, Home shows one column.
+A row opens in a new tab and leaves Home where it is. A row from another machine shows the machine's name. **Needs you** shows three rows and the other lists five. **Show all** lists the rest, except in **Apps**, where **All apps** takes its place. Below 1024 pixels wide, Home shows one column.
 
 ### New files
 
