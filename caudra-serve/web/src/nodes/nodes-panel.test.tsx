@@ -91,8 +91,12 @@ const CONNECT_QR = { size: 21, path: "M2 2h3v1h-3z" }
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
 const mounted: Root[] = []
+/** The clipboard the page has, which {@link keptClipboard} replaces for one test. */
+const CLIPBOARD = Object.getOwnPropertyDescriptor(navigator, "clipboard")
 
 afterEach(() => {
+  if (CLIPBOARD) Object.defineProperty(navigator, "clipboard", CLIPBOARD)
+  else Reflect.deleteProperty(navigator, "clipboard")
   jest.useRealTimers()
   localStorage.clear()
   for (const root of mounted.splice(0)) {
