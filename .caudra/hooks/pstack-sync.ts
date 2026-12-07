@@ -36,12 +36,11 @@
 // disarms the hook with a notification that names it, so /hooks shows why it
 // stopped.
 //
-// A step's goal is set when the session takes its request, which may wait, for
-// example while a hook turn limit holds it. The hook
-// takes the goal for gone only after it saw the goal open. The landing request
-// expires after an hour, when the hook asks again, and the reply to any of its
-// requests counts. After 4 requests in a row without a reply, it stops and
-// tells you.
+// The session sets a step's goal when it takes the hook's request, which can
+// wait, for example while a limit on hook turns holds it back. The hook treats
+// the goal as gone only after it saw the goal open. The landing request expires
+// after an hour, when the hook asks again, and the reply to any of its requests
+// counts. After 4 requests in a row without a reply, it stops and tells you.
 
 type Step = "sync" | "pull" | "translate" | "validate" | "land";
 
