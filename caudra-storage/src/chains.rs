@@ -67,6 +67,9 @@ CREATE INDEX spend_reports_reported ON spend_reports(reported_ms);
 
 pub const MAX_CHAIN_ID_BYTES: usize = 128;
 pub const MAX_TURN_KEY_BYTES: usize = 256;
+/// What follows the node that reported a turn in the hub's key for it:
+/// `<node>/<turn>`.
+pub const TURN_KEY_NODE_SEPARATOR: char = '/';
 pub const MAX_STOP_REASON_BYTES: usize = 1024;
 /// How long a link answers which chain a message belongs to. Longer than
 /// the hub keeps queued mail, so a late reply still finds its cause.

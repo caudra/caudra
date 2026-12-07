@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::auth::{MAX_NAME_BYTES, NameError, validate_name};
 
+pub(crate) use active::ACTIVE as ACTIVE_CREDENTIAL_SELECTIONS;
 pub use active::{
     CredentialSelection, SavedSelection, persist_credential_selection, persist_saved_selection,
     read_credential_selection, read_credential_selections, read_saved_selection,

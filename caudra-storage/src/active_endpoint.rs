@@ -17,8 +17,10 @@ const KEY_GENERATION: StateKey = StateKey {
     name: "endpoints.key_generation",
     class: StateClass::Persistent,
 };
-const HUB_SELECTION_PREFIX: &str = "hub:";
-const HUB_SELECTION_SEPARATOR: char = '/';
+/// How a selection of a credential or endpoint a hub lends is spelled:
+/// `hub:<hub>/<name>`.
+pub(crate) const HUB_SELECTION_PREFIX: &str = "hub:";
+pub(crate) const HUB_SELECTION_SEPARATOR: char = '/';
 
 /// Holds every other process's edit of the named endpoints, their keys and
 /// active rows off until the returned file drops, so an edit checks what it
@@ -105,6 +107,10 @@ impl ActiveEndpoint {
             },
             class,
         }
+    }
+
+    pub(crate) const fn row(&self) -> &'static str {
+        self.key.name
     }
 
     /// The active endpoint and where it comes from. An absent or unreadable

@@ -6,9 +6,11 @@
 use caudra_providers::PeerAudience;
 use caudra_storage::chains::ChainStamp;
 use caudra_storage::mail_ingress::token_principal;
+pub(super) use caudra_storage::messages::SESSION_PRINCIPAL;
 use caudra_storage::messages::{
-    Attempt, Freeze, MessageLog, MessageLogError, NewMessage, PENDING, QueuedWork, RequestEnvelope,
-    RequestError, RequestKey, RequestNamespace, Reserved, STALE_ATTEMPT_MS, check_request_key,
+    Attempt, Freeze, MessageLog, MessageLogError, NewMessage, PENDING, PRINCIPAL_NODE_SEPARATOR,
+    QueuedWork, RequestEnvelope, RequestError, RequestKey, RequestNamespace, Reserved,
+    SCRIPT_PRINCIPAL, STALE_ATTEMPT_MS, check_request_key,
 };
 pub use caudra_storage::messages::{INVALID_REQUEST_KEY, MAX_REQUEST_KEY_BYTES};
 use serde::{Deserialize, Serialize};
@@ -31,9 +33,7 @@ pub const REQUEST_UNREADABLE: &str =
     "The messaging hub could not read what the first request under this retry key recorded";
 const REQUEST_UNDIGESTED: &str = "The messaging hub could not digest this request";
 pub(super) const AGENT_PRINCIPAL: &str = "agent:";
-pub(super) const SESSION_PRINCIPAL: &str = "session:";
 const HOOK_PRINCIPAL: &str = "/hook:";
-const SCRIPT_PRINCIPAL: &str = "script:";
 const REQUEST_FIELD: &str = "mail_requests record";
 const RETRY_WINDOW_MS: u64 = RETRY_WINDOW.as_millis() as u64;
 const _: () = assert!(STALE_ATTEMPT_MS >= 2 * FORWARD_TIMEOUT.as_millis() as u64);
@@ -451,7 +451,7 @@ impl<S: MailStore> RouterState<S> {
         let mut principal = match agent {
             Some(agent) => format!("{AGENT_PRINCIPAL}{agent}"),
             None => format!(
-                "{SESSION_PRINCIPAL}{}:{}",
+                "{SESSION_PRINCIPAL}{}{PRINCIPAL_NODE_SEPARATOR}{}",
                 self.endpoints[&endpoint].node.id, sender.session_id
             ),
         };
@@ -469,7 +469,10 @@ impl ExternalSender {
     pub(super) fn key_principal(&self, label: &str) -> String {
         match &self.token {
             Some(token) => token_principal(token),
-            None => format!("{SCRIPT_PRINCIPAL}{}:{label}", self.node.id),
+            None => format!(
+                "{SCRIPT_PRINCIPAL}{}{PRINCIPAL_NODE_SEPARATOR}{label}",
+                self.node.id
+            ),
         }
     }
 }
