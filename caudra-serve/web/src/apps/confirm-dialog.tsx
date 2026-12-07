@@ -1,6 +1,5 @@
-import { useState } from "react"
-
 import type { ConfirmRequest, Confirmation } from "@/apps/api"
+import { JsonTree } from "#web/chat/tools/bodies/json-tree"
 import {
   AlertDialog,
   AlertDialogContent,
@@ -14,35 +13,7 @@ import { Button } from "#web/components/ui/button"
 export const ALLOW_ONCE = "Allow once"
 export const ALWAYS_ALLOW = "Always allow for this app"
 export const DECLINE = "Decline"
-export const SHOW_ALL = "Show all"
-/** The most characters of a call's input the dialog shows before the user asks for the rest. */
-export const MAX_INPUT_CHARS = 4000
-
-export function cutNotice(total: number): string {
-  return `Showing the first ${MAX_INPUT_CHARS.toLocaleString()} of ${total.toLocaleString()} characters.`
-}
-
-/** The call's input in a bounded viewer, cut at first and said so, whole once the user asks. */
-function InputViewer({ input }: { input: unknown }) {
-  const text = JSON.stringify(input, null, 2) ?? String(input)
-  const [whole, setWhole] = useState(text.length <= MAX_INPUT_CHARS)
-  return (
-    <div className="flex min-h-0 flex-col gap-1 text-sm">
-      <p className="font-medium">Input</p>
-      <pre className="max-h-48 overflow-auto rounded-md bg-muted p-2 font-mono text-xs whitespace-pre-wrap break-all" data-testid="app-confirm-input">
-        {whole ? text : text.slice(0, MAX_INPUT_CHARS)}
-      </pre>
-      {!whole && (
-        <p className="flex items-center gap-2 text-xs text-muted-foreground" data-testid="app-confirm-input-cut">
-          {cutNotice(text.length)}
-          <Button variant="link" size="sm" className="h-auto p-0 text-xs" onClick={() => setWhole(true)}>
-            {SHOW_ALL}
-          </Button>
-        </p>
-      )}
-    </div>
-  )
-}
+export const INPUT = "Input"
 
 /** Asks whether app `app` may run a tool that is not read-only, showing what the server says it would touch.
  * The page draws it, so the app's frame cannot draw over it or answer it. */
@@ -72,7 +43,12 @@ export function ConfirmDialog({ app, request, answer }: { app: string; request: 
             </ul>
           </div>
         )}
-        <InputViewer input={request.input} />
+        <div className="flex min-h-0 flex-col gap-1 text-sm">
+          <p className="font-medium">{INPUT}</p>
+          <div className="max-h-64 overflow-auto rounded-md border" data-testid="app-confirm-input">
+            <JsonTree value={request.input} />
+          </div>
+        </div>
         <AlertDialogFooter>
           <Button variant="outline" onClick={() => answer(null)}>
             {DECLINE}
