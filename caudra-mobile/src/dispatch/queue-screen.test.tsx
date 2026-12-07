@@ -5,8 +5,9 @@ import { StoreContext } from "@/store"
 import QueueScreen from "~/app/queue/[node]/[worktree]"
 import { INVALID_QUEUE_LINK } from "~/dispatch/project-queue"
 import { quietStore } from "~/test/quiet-store"
+import { testNodeId } from "@/test/ids"
 
-const NODE = "r".repeat(43)
+const NODE = testNodeId("node")
 const WORKTREE = "main"
 
 let mockParams: Record<string, string | string[]> = {}

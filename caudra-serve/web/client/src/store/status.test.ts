@@ -2,7 +2,8 @@ import { expect, test } from "bun:test"
 
 import { TEST_PAGE } from "@/test/page"
 import { browserProjectKey, chatTab, HOME_TAB } from "@/center/model"
-import { nodeIdSchema, SELF_NODE } from "@/lib/node"
+import { SELF_NODE } from "@/lib/node"
+import { testNodeId } from "@/test/ids"
 import { NODES_PATH, type LinkedNode, type NodePolicy } from "@/nodes/api"
 import type { Project } from "@/projects/api"
 import {
@@ -43,8 +44,8 @@ const BUSY_REASON = "too many Caudra tabs are open on this server. Close one and
 const TURNS = 50
 const NOT_REACHED = "the store never got there"
 const CUT_SHORT = "network error"
-const NODE = nodeIdSchema.parse("r".repeat(43))
-const UNLISTED = nodeIdSchema.parse("u".repeat(43))
+const NODE = testNodeId("node")
+const UNLISTED = testNodeId("unlisted")
 const LISTED_BY = "instance-1"
 const SEEN = Date.UTC(2026, 9, 30, 12)
 const LINKED: LinkedNode = {

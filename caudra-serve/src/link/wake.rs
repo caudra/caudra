@@ -20,7 +20,7 @@ use tokio::runtime::Handle;
 
 use super::linked::LinkedNode;
 use super::routing::RoutingRefusal;
-use super::{LinkHub, NodeRecord, blocking, node_id, now_ms};
+use super::{LinkHub, NodeRecord, blocking, now_ms};
 use crate::access::{Action, Requester, Resource, Target, authorize};
 use crate::acp_socket::SOCKET_LIMITS;
 use crate::node::{AcpClient, Node};
@@ -93,7 +93,7 @@ impl LinkHub {
         new: bool,
         own: &Arc<dyn Node>,
     ) -> Result<Arc<dyn Node>, WakeRequest> {
-        if node == node_id(self.acceptor.identity()) {
+        if node == self.acceptor.identity().node_id().to_string() {
             return Ok(Arc::clone(own));
         }
         let placed = self
@@ -134,7 +134,7 @@ impl LinkHub {
     /// Whether an agent may be pinned to `node`: this hub's own node, or one
     /// paired with it and not revoked.
     pub(crate) async fn pins_agents_to(&self, node: &str) -> bool {
-        node == node_id(self.acceptor.identity())
+        node == self.acceptor.identity().node_id().to_string()
             || self
                 .paired_record(node)
                 .await
@@ -179,7 +179,7 @@ impl WakeHost for AgentWaker {
 
     fn reaches(&self, node: &str) -> bool {
         self.links.upgrade().is_some_and(|links| {
-            node == node_id(links.acceptor.identity())
+            node == links.acceptor.identity().node_id().to_string()
                 || links
                     .linked()
                     .get(node)

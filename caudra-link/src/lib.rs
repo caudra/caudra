@@ -20,7 +20,7 @@ pub use handshake::{
     Acceptor, CLOSE_DEADLINE, HANDSHAKE_DEADLINE, HubAuthenticator, MAX_HANDSHAKES, MAX_LINKS,
     Mode, Session,
 };
-pub use identity::{NodeIdentity, PublicIdentity, PublicKey};
+pub use identity::{NodeId, NodeIdentity, PublicIdentity, PublicKey};
 pub use invitation::Invitation;
 pub use link::{
     Acting, ChannelKind, ChannelPolicy, Driver, Link, LinkOptions, MAX_DATA_STREAMS, MAX_STREAMS,
@@ -31,7 +31,7 @@ pub use trust::{
     AddressKind, Enrollment, HubAddress, HubPin, HubPins, HubTrust, Management, TrustState,
 };
 
-pub const WIRE_VERSION: u16 = 9;
+pub const WIRE_VERSION: u16 = 10;
 pub const MAX_RECORD: usize = 65_535;
 pub const MAX_PLAINTEXT: usize = 16 * 1024;
 pub const MAX_HANDSHAKE: usize = 4096;

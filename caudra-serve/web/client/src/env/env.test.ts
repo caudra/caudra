@@ -8,12 +8,13 @@ import { envRefusal, hostGroups, setOps } from "@/headless/use-node-env"
 import type { AssignmentsReply, NodeOutcome } from "@/hub-credentials/api"
 import { keptSibling, NEW_ENTRY_REFUSED, outcomeReason, switchedFrom, switchOutcome } from "@/hub-credentials/text"
 import { Refused } from "@/lib/api"
+import { testNodeId } from "@/test/ids"
 
 const STALE = "stale words"
 const NOW = Date.parse("2026-12-07T12:00:00Z")
 const MINUTE_MS = 60_000
-const GPU = "g".repeat(43)
-const NAS = "n".repeat(43)
+const GPU = testNodeId("gpu")
+const NAS = testNodeId("nas")
 
 const entry = (id: string, label: string, extra: Partial<HubEntry> = {}): HubEntry => ({
   id, name: "AWS_PROFILE", label, kind: "variable", masked: true, config_backed: false, holders: [], used_on_hub: false, refusals: [], ...extra,

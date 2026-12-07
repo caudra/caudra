@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test"
 
 import { emptySession, reduce } from "@/chat/reducer"
 import type { ChatEvent, ChatSession } from "@/chat/types"
-import { nodeIdSchema } from "@/lib/node"
+import { testNodeId } from "@/test/ids"
 import type { SheetCell, SheetOutput } from "@/media/schema"
 import { foldChanges, writingTurn, type ChangedCell } from "./changes"
 
@@ -12,7 +12,7 @@ const CWD = "/project"
 const PATH = `${CWD}/budget.xlsx`
 const COPY = `${CWD}/budget (copy).xlsx`
 const OTHER_BOOK = `${CWD}/other.xlsx`
-const OTHER_NODE = nodeIdSchema.parse("n".repeat(43))
+const OTHER_NODE = testNodeId("other_node")
 const [V0, V1, V2, V3] = ["0", "1", "2", "3"].map((digit) => digit.repeat(64))
 const EARLY = 1_000
 const LATE = 2_000

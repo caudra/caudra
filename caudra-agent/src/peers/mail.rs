@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use async_io::Timer;
-use caudra_storage::id::{AgentId, CommissionId, SessionId};
+use caudra_storage::id::{AgentId, CommissionId, Node, SessionId, deserialize_canonical};
 use caudra_storage::mail_journal::EnvelopeDigest;
 use caudra_storage::messages::{
     DeliveryRecord, GroupChange, GroupPolicy, StoredMessage, WorkDetail, WorkFilter, WorkGroup,
@@ -66,6 +66,7 @@ type Table<T> = fn(&Calls) -> &Mutex<HashMap<u64, flume::Sender<T>>>;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SenderNode {
+    #[serde(deserialize_with = "deserialize_canonical::<Node, _>")]
     pub id: String,
     pub label: String,
 }
@@ -78,6 +79,7 @@ pub enum MailFrame {
         host: String,
     },
     Welcome {
+        #[serde(deserialize_with = "deserialize_canonical::<Node, _>")]
         node: String,
         label: String,
     },
@@ -90,6 +92,7 @@ pub enum MailFrame {
     Conflict {
         session: SessionId,
         handle: String,
+        #[serde(deserialize_with = "deserialize_canonical::<Node, _>")]
         holder: String,
     },
     List {
@@ -298,6 +301,7 @@ pub struct RegisteredAgent {
     pub alias: String,
     pub agent: AgentId,
     /// The label of the machine it runs on, or its node id while unlinked.
+    #[serde(deserialize_with = "deserialize_canonical::<Node, _>")]
     pub node: String,
     pub cwd: String,
     /// A session of it is live now.
@@ -1365,8 +1369,8 @@ mod tests {
 
     use super::{
         Calls, CommandAnswer, HUB_LOST, LogChannel, MAIL_VERSION, MAX_MAIL_FRAME, MailCommand,
-        MailError, MailFrame, SettlementOutcome, SettlementToken, TurnSpend, answered, decode,
-        encode, lock, read_frame,
+        MailError, MailFrame, SenderNode, SettlementOutcome, SettlementToken, TurnSpend, answered,
+        decode, encode, lock, read_frame,
     };
     use crate::native::{WirePeerDecision, WirePeerDecisionResult};
     use crate::peers::commission::{
@@ -1386,6 +1390,8 @@ mod tests {
     const HOST: &str = "0123456789abcdef0123456789abcdef";
     const SETTLEMENT_NONCE: &str = "settlement-nonce";
     const SENDER_NAME: &str = "reviewer";
+    const LEGACY_NODE: &str = "aLRxlCJBsQD_nG7nv3s6O5meCw9QWEyLt6OaKRAMFo0";
+    const NODE: &str = "node_38phrs88j1p40fz73ewyzqpehv";
     const TEXT: &str = "The build failed";
     const CHAIN_ID: &str = "chn_0123456789abcdef";
     const HOP: u32 = 3;
@@ -1678,6 +1684,39 @@ mod tests {
             body,
             serde_json::json!({"v": MAIL_VERSION, "type": "list", "id": 3})
         );
+    }
+
+    #[test_case(LEGACY_NODE, NODE; "legacy_id")]
+    #[test_case(NODE, NODE; "node_id")]
+    #[test_case(SENDER_NAME, SENDER_NAME; "label")]
+    fn a_welcome_and_a_conflict_name_their_node_by_its_node_id(sent: &str, read: &str) {
+        let welcome = format!(
+            r#"{{"v":{MAIL_VERSION},"type":"welcome","node":"{sent}","label":"{SENDER_NAME}"}}"#
+        );
+        let conflict = format!(
+            r#"{{"v":{MAIL_VERSION},"type":"conflict","session":"{}","handle":"{SENDER_NAME}","holder":"{sent}"}}"#,
+            SessionId::generate()
+        );
+
+        assert!(
+            matches!(decode(welcome.as_bytes()), Ok(MailFrame::Welcome { node, .. }) if node == read)
+        );
+        assert!(
+            matches!(decode(conflict.as_bytes()), Ok(MailFrame::Conflict { holder, .. }) if holder == read)
+        );
+    }
+
+    /// Mail a node held or the hub queued before the upgrade names its
+    /// sender's machine as mail sent after it does.
+    #[test_case(LEGACY_NODE, NODE; "legacy_id")]
+    #[test_case(NODE, NODE; "node_id")]
+    fn a_stored_sender_names_its_node_by_its_node_id(stored: &str, read: &str) {
+        let sender: SenderNode = serde_json::from_value(serde_json::json!({
+            "id": stored,
+            "label": SENDER_NAME,
+        }))
+        .unwrap();
+        assert_eq!(sender.id, read);
     }
 
     #[test]

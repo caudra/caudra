@@ -4,7 +4,8 @@ import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
 import { emptySession } from "@/chat/reducer"
-import { nodeIdSchema, nodePrefix, SELF_NODE } from "@/lib/node"
+import { nodePrefix, SELF_NODE } from "@/lib/node"
+import { testNodeId } from "@/test/ids"
 import type { LinkedNode } from "@/nodes/api"
 import type { Project, Worktree } from "@/projects/api"
 import { appRouter } from "#web/router"
@@ -15,7 +16,7 @@ import { useWorkbenchClient, useWorktree } from "./use-worktree"
 
 const WORKTREE = "w1"
 const INSTANCE = "i1"
-const NODE = nodeIdSchema.parse("n".repeat(43))
+const NODE = testNodeId("node")
 const SESSION = "ses_01m7xcgkxdexaadrxdjna40jna"
 const MAIN = "/work/app"
 const LINKED = "/work/app.worktrees/login"

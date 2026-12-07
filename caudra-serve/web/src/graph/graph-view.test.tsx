@@ -5,7 +5,7 @@ import { createRoot, type Root } from "react-dom/client"
 
 import { appRouter } from "#web/router"
 import { linkOf, parseGraphLink, EMPTY_GRAPH_STATE } from "@/graph/link"
-import { nodeIdSchema } from "@/lib/node"
+import { testNodeId } from "@/test/ids"
 import { createAppStore, StoreContext, type AppStore } from "@/store"
 import { workbenchClient } from "@/workbench/client"
 import GraphView from "./graph-view"
@@ -18,7 +18,7 @@ const golden: Record<string, unknown> = await Bun.file(new URL("../../client/src
 const SESSION = "s"
 const TAB = "file:tree:people.cgraph"
 const PATH = "people.cgraph"
-const NODE = nodeIdSchema.parse("g".repeat(43))
+const NODE = testNodeId("node")
 const VIEWPORT_PX = 600
 const OFF_STATUS = 409
 const ADA = "o_ada"

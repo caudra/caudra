@@ -2,9 +2,10 @@ import { expect, test } from "bun:test"
 
 import { TEST_PAGE } from "@/test/page"
 import { CENTER_LAYOUT_KEY, CENTER_LAYOUTS_KEY, chatTab, chatTabId, DEFAULT_LAYOUT, HOME, HOME_TAB, focusedSession, groupOrder, tabId, worktreeKey, type CenterTab } from "@/center/model"
-import { SELF_NODE } from "@/lib/node"
+import { nodeIdSchema, nodePrefix, SELF_NODE } from "@/lib/node"
 import type { Project } from "@/projects/api"
 import { createAppStore, terminalTab, type TokenStorage } from "@/store"
+import { CAUDRA_MOUNTS_KEY, LOOSE_WORKTREES_KEY } from "@/store/center"
 import { GROUP_KEY } from "@/store/sessions"
 import type { OpenTarget } from "@/terminal/open"
 import { UNTITLED_KEY } from "@/workbench/untitled"
@@ -177,6 +178,25 @@ test("a Caudra directory a tab shows comes back in the next page, and one nothin
   second.getState().setCaudraMounts(WORKTREE, [])
 
   expect(Object.keys(store(storage).getState().caudraMounts)).toEqual([worktreeKey(plans)])
+})
+
+test("what a page kept under a machine's key fingerprint comes back under its node id", () => {
+  const fingerprint = "aLRxlCJBsQD_nG7nv3s6O5meCw9QWEyLt6OaKRAMFo0"
+  const remote = nodeIdSchema.parse(fingerprint)
+  const loose = { node: remote, worktree: LOOSE }
+  const plans = { node: remote, worktree: PLANS }
+  const sessions = `${nodePrefix(remote)}/worktrees/app/sessions`
+  const legacy = (saved: string) => saved.replaceAll(remote, fingerprint)
+  const storage = memoryStorage()
+  storage.setItem(LOOSE_WORKTREES_KEY, legacy(JSON.stringify({ [worktreeKey(loose)]: { id: LOOSE, root: ROOT, branch: null, node: remote } })))
+  storage.setItem(CAUDRA_MOUNTS_KEY, legacy(JSON.stringify({ [worktreeKey(plans)]: { id: PLANS, root: PLANS_ROOT, kind: "plans", node: remote } })))
+  storage.setItem(GROUP_KEY, legacy(JSON.stringify({ root: ROOT, sessions, node: remote })))
+
+  const page = store(storage).getState()
+
+  expect(page.looseWorktrees[worktreeKey(loose)]).toMatchObject({ id: LOOSE, root: ROOT, node: remote })
+  expect(caudraKind(page, plans)).toBe("plans")
+  expect(page.group).toEqual({ root: ROOT, sessions, node: remote })
 })
 
 test("a preview comes back in the next page, and a kept file or diff is no preview", () => {

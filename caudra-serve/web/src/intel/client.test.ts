@@ -1,11 +1,11 @@
 import { afterEach, expect, test } from "bun:test"
 import { workbenchClient } from "@/workbench/client"
-import { nodeIdSchema } from "@/lib/node"
+import { testNodeId } from "@/test/ids"
 import { INVALID_MESSAGE_CLOSE } from "@/transport/socket"
 import { fileInfo, intelClient } from "./client"
 
 const STATUS = { enabled: false, state: "disabled" } as const
-const NODE = nodeIdSchema.parse("r".repeat(43))
+const NODE = testNodeId("node")
 const TICKET = { ticket: "AAAA" }
 const NOT_AN_EVENT = "not an event"
 const NORMAL_CLOSURE = 1000

@@ -2,7 +2,8 @@ import { expect, mock, test } from "bun:test"
 
 import type { ChatPlacement } from "@/center/model"
 import { textAttachment, type Draft } from "@/composer/draft"
-import { nodeIdSchema, SELF_NODE, type NodeId } from "@/lib/node"
+import { SELF_NODE, type NodeId } from "@/lib/node"
+import { testNodeId } from "@/test/ids"
 import type { LinkedNode } from "@/nodes/api"
 import { START_FAILED, startModels, startSession } from "@/sessions/start"
 import { createAppStore, OFFLINE, type AppState } from "@/store"
@@ -18,7 +19,7 @@ const OTHER_PROMPT = "Update the docs"
 const REFUSED = "The directory is outside the shared roots"
 const CATALOG = { defaultModel: MODEL, models: [] }
 const REMOTE: LinkedNode = {
-  id: nodeIdSchema.parse("r".repeat(43)), label: "Machine", kind: "remote", online: false,
+  id: testNodeId("r"), label: "Machine", kind: "remote", online: false,
   instances: [], sessions: { total: 0, offline: 0 }, scopes: [],
   created_at: null, last_seen: null, revoked_at: null,
 }

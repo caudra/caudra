@@ -160,11 +160,11 @@ const PATH_SEPARATOR: char = '/';
 /// Every call reads them, so async code calls it off the runtime's
 /// workers.
 pub(crate) trait Enrollments: Send + Sync {
-    /// The enrollment under which the hub whose key has the fingerprint
-    /// `hub` manages this node now, `None` when it does not.
+    /// The enrollment under which the hub with the id `hub` manages this
+    /// node now, `None` when it does not.
     fn enrollment(&self, hub: &str) -> Result<Option<Enrollment>, LinkError>;
-    /// The fingerprint of the key of the hub that manages this node now,
-    /// with its enrollment, `None` when no hub does.
+    /// The id of the hub that manages this node now, with its enrollment,
+    /// `None` when no hub does.
     fn managing(&self) -> Result<Option<(String, Enrollment)>, LinkError>;
     /// Runs `commit` while `hub` still manages this node under
     /// `enrollment`, with every write of the pins held off until it
@@ -190,8 +190,8 @@ pub(crate) type Managers = Arc<dyn Enrollments>;
 pub(crate) enum ManageGuard {
     /// The hub's command line or a device, on the hub's own node.
     Own,
-    /// The hub whose key has the fingerprint `hub`, which managed this node
-    /// under `enrollment` when the request came in.
+    /// The hub with the id `hub`, which managed this node under
+    /// `enrollment` when the request came in.
     Hub {
         managers: Managers,
         hub: String,
@@ -385,9 +385,7 @@ async fn managed_only(
 mod tests {
     use std::sync::Arc;
 
-    use caudra_link::{
-        AddressKind, HubPin, HubTrust, Management, NodeIdentity, PublicIdentity, TrustState,
-    };
+    use caudra_link::{AddressKind, HubPin, HubTrust, Management, NodeIdentity, TrustState};
     use http::{Method, StatusCode};
     use serde_json::Value;
     use tempfile::TempDir;
@@ -549,20 +547,16 @@ mod tests {
         let trust = Arc::new(HubTrust::open(&directory.path().canonicalize().unwrap()).unwrap());
         trust.save(managing).unwrap();
         trust.save(other).unwrap();
-        let fingerprint = fingerprint(&managing.identity);
-        let enrollment = Enrollments::enrollment(trust.as_ref(), &fingerprint)
+        let hub = managing.identity.node_id().to_string();
+        let enrollment = Enrollments::enrollment(trust.as_ref(), &hub)
             .unwrap()
             .unwrap();
         let guard = ManageGuard::Hub {
             managers: Arc::clone(&trust) as _,
-            hub: fingerprint,
+            hub,
             enrollment,
         };
         (directory, trust, guard)
-    }
-
-    fn fingerprint(identity: &PublicIdentity) -> String {
-        identity.fingerprint().to_string()
     }
 
     #[test]

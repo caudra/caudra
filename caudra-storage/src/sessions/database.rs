@@ -499,6 +499,8 @@ mod fresh_database;
 mod local_sessions;
 #[path = "media_payloads.rs"]
 mod media_payloads;
+#[path = "node_ids.rs"]
+mod node_ids;
 #[path = "prefixed_ids.rs"]
 mod prefixed_ids;
 #[path = "runtime_pool.rs"]
@@ -578,7 +580,7 @@ const BUCKET_COLUMNS: &str = "bucket_start, provider, credential, model, cwd, pu
     subscription, input_tokens, output_tokens, cache_creation, cache_read, cost, priced_turns, unpriced_turns,
     project, worktree";
 
-const SCHEMA_VERSION: i64 = 72;
+const SCHEMA_VERSION: i64 = 73;
 const APPLICATION_ID: i64 = i32::from_be_bytes(*b"CAUD") as i64;
 /// Pages copied per step of the pre-migration backup. The whole file is copied
 /// under the initialization lock, so this only bounds how long the backup holds
@@ -1559,6 +1561,11 @@ const MIGRATIONS: &[Migration] = &[
         from: 71,
         to: 72,
         sql: crate::apps::ACTIVITY_SCHEMA,
+    },
+    Migration {
+        from: 72,
+        to: node_ids::VERSION,
+        sql: "",
     },
 ];
 
@@ -7432,6 +7439,9 @@ fn migrate_to_current(
                 transaction.execute_batch(sql)?;
             }
         }
+        if step.to == node_ids::VERSION {
+            node_ids::rename_stored(&transaction)?;
+        }
         transaction.pragma_update(None, "user_version", step.to)?;
         MIGRATION.report(MigrationEvent::Phase {
             label: COMMIT_PHASE,
@@ -9300,6 +9310,13 @@ mod tests {
     const LEGACY_AUTOMATION_RUN: &str = "run_legacy-automation";
     const HOOKS_PREVIOUS_SCHEMA: i64 = 70;
     const APP_ACTIVITY_PREVIOUS_SCHEMA: i64 = 71;
+    const NODE_IDS_PREVIOUS_SCHEMA: i64 = 72;
+    const LEGACY_NODE: &str = "aLRxlCJBsQD_nG7nv3s6O5meCw9QWEyLt6OaKRAMFo0";
+    const NODE_ID: &str = "node_38phrs88j1p40fz73ewyzqpehv";
+    const OWN_NODE: &str = "self";
+    const NODE_AGENT: &str = "agt_linked";
+    const NODE_COLLECTION: &str = "notes";
+    const NODE_SELECTIONS_KEY: &str = "accounts.active";
     const INSTALLED_APP: &str = "ticker";
     const PAUSED_TRIGGER: &str = "hourly";
     const APP_KEPT_AT_ZERO: &str =
@@ -17013,6 +17030,75 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
             schema_objects(&migrated),
             schema_objects(&fresh),
             "{MIGRATED_MATCHES_FRESH}"
+        );
+    }
+
+    #[test]
+    fn node_ids_migration_renames_legacy_node_ids_and_keeps_every_other_value() {
+        let (_temp, state) = state_dir();
+        let database = SessionDatabase::open_state(&state).unwrap();
+        let connection = &database.connection;
+        connection
+            .execute(
+                "INSERT INTO agents (agent_id, node, origin_hub, persistent, generated, lifecycle, \
+                 created_ms, seen_ms) VALUES (?1, ?2, ?3, 0, 0, 'active', 0, 0)",
+                params![NODE_AGENT, LEGACY_NODE, LEGACY_NODE],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO memory_sync_members (collection, node) VALUES (?1, ?2), (?1, ?3)",
+                params![NODE_COLLECTION, LEGACY_NODE, OWN_NODE],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO state (scope, key, value, updated_at) \
+                 VALUES (?1, ?2, json_object(?3, ?4, ?5, ?6), 0)",
+                params![
+                    STATE_SCOPE_GLOBAL,
+                    NODE_SELECTIONS_KEY,
+                    LEDGER_PROVIDER,
+                    format!("hub:{LEGACY_NODE}/{LEDGER_CREDENTIAL}"),
+                    OTHER_LEDGER_PROVIDER,
+                    OTHER_LEDGER_CREDENTIAL
+                ],
+            )
+            .unwrap();
+        connection
+            .pragma_update(None, "user_version", NODE_IDS_PREVIOUS_SCHEMA)
+            .unwrap();
+        drop(database);
+
+        let migrated = SessionDatabase::open_state(&state).unwrap();
+        let connection = &migrated.connection;
+
+        let agent: (String, String) = connection
+            .query_row(
+                "SELECT node, origin_hub FROM agents WHERE agent_id = ?1",
+                [NODE_AGENT],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        let members: Vec<String> = connection
+            .prepare("SELECT node FROM memory_sync_members ORDER BY node")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let selections: Value = migrated
+            .state_get(STATE_SCOPE_GLOBAL, NODE_SELECTIONS_KEY)
+            .unwrap()
+            .unwrap();
+        assert_eq!(agent, (NODE_ID.to_owned(), NODE_ID.to_owned()));
+        assert_eq!(members, [NODE_ID, OWN_NODE]);
+        assert_eq!(
+            selections,
+            json!({
+                LEDGER_PROVIDER: format!("hub:{NODE_ID}/{LEDGER_CREDENTIAL}"),
+                OTHER_LEDGER_PROVIDER: OTHER_LEDGER_CREDENTIAL,
+            })
         );
     }
 

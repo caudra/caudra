@@ -5,11 +5,12 @@ import type { DomFallbackReason, Tab, ViewerKind } from "@/browser/schema"
 import { browserProjectKey } from "@/center/model"
 import type { BrowserNews } from "@/events/stream"
 import type { NodeId } from "@/lib/node"
+import { canonicalNodeKey } from "@/lib/node-id"
 import { shared } from "@/lib/share"
 import { scopeHasProject } from "@/store/projects"
 
 const VIEW_KEY = "caudra-browser-view"
-const RECENTS_KEY = "caudra-browser-recent"
+export const RECENTS_KEY = "caudra-browser-recent"
 export const MAX_RECENTS = 8
 /** The addresses worth opening again: a blank page or the browser's own pages are not. */
 const RECORDED = /^(https?|file):/i
@@ -22,7 +23,7 @@ export type RecentPage = z.infer<typeof recentPageSchema>
 function storedRecents(storage: TokenStorage): Record<string, RecentPage[]> {
   try {
     const parsed = recentsSchema.safeParse(JSON.parse(storage.getItem(RECENTS_KEY) ?? "{}"))
-    return parsed.success ? parsed.data : {}
+    return parsed.success ? Object.fromEntries(Object.entries(parsed.data).map(([key, pages]) => [canonicalNodeKey(key), pages])) : {}
   } catch {
     return {}
   }

@@ -9,7 +9,8 @@ import { TooltipProvider } from "#web/components/ui/tooltip"
 import { NO_SUCH_NODE, NodeCredentialsPage, NodeOverviewPage, NodePage, NodeSettingsPage, NodesPage, selectedCount } from "#web/fleet/node-pages"
 import { LOADING_CREDENTIALS, LOADING_SETTINGS, REVOKED_CREDENTIALS, selectAll } from "@/nodes/fleet"
 import { PAGE_SIZE } from "@/lib/pages"
-import { nodeIdSchema, SELF_NODE } from "@/lib/node"
+import { SELF_NODE } from "@/lib/node"
+import { testNodeId } from "@/test/ids"
 import { NODES_PATH, type LinkedNode } from "@/nodes/api"
 import { capabilitiesPath, schemaPath, settingsPath, type SettingField } from "@/settings/api"
 import { USES_REFERENCE } from "@/settings/form"
@@ -24,15 +25,15 @@ const READING_POLL_MS = 1_000
 const MICROTASK_TURNS = 20
 const FIRST_READING = "5h · 88% used"
 const NEW_READING = "5h · 40% used"
-const GPU = nodeIdSchema.parse("g".repeat(43))
-const UNKNOWN = nodeIdSchema.parse("u".repeat(43))
+const GPU = testNodeId("gpu")
+const UNKNOWN = testNodeId("unknown")
 const NODE: LinkedNode = {
   id: GPU, label: "gpu", kind: "remote", online: true, managed: true, no_manage: false, instances: [], sessions: { total: 0, offline: 0 },
   scopes: [], created_at: null, last_seen: null, revoked_at: null,
 }
 
-const NAS: LinkedNode = { ...NODE, id: nodeIdSchema.parse("n".repeat(43)), label: "nas" }
-const REVOKED: LinkedNode = { ...NODE, id: nodeIdSchema.parse("r".repeat(43)), label: "old", online: false, revoked_at: 1 }
+const NAS: LinkedNode = { ...NODE, id: testNodeId("nas"), label: "nas" }
+const REVOKED: LinkedNode = { ...NODE, id: testNodeId("revoked"), label: "old", online: false, revoked_at: 1 }
 const SERVER_ERROR = 500
 const LISTING_FAILED = "listing failed"
 const MANY = 500
@@ -57,7 +58,7 @@ const SETTINGS: Record<string, unknown> = {
   },
 }
 /** `count` paired nodes named in order. */
-const fleet = (count: number) => Array.from({ length: count }, (_, index): LinkedNode => ({ ...NODE, id: nodeIdSchema.parse(index.toString(36).padStart(43, "0")), label: `node ${String(index).padStart(3, "0")}` }))
+const fleet = (count: number) => Array.from({ length: count }, (_, index): LinkedNode => ({ ...NODE, id: testNodeId(String(index)), label: `node ${String(index).padStart(3, "0")}` }))
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
 const mounted: Root[] = []

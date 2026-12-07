@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test"
 
-import { nodeIdSchema, SELF_NODE } from "@/lib/node"
+import { SELF_NODE } from "@/lib/node"
+import { testNodeId } from "@/test/ids"
 import {
   APPS_EVENT,
   BOARD_EVENT,
@@ -22,8 +23,8 @@ import {
 
 const WORKING: SessionStatus = { session: "s1", state: "working", subagents: [], more: 0, holder: "server" }
 const KEEP_ALIVE = ":\n\n"
-const NODE = nodeIdSchema.parse("r".repeat(43))
-const OTHER_NODE = nodeIdSchema.parse("o".repeat(43))
+const NODE = testNodeId("node")
+const OTHER_NODE = testNodeId("other_node")
 const INFO = { version: "0.2.0", pid: 42, started_at: "2026-11-09T00:00:00Z", ephemeral: false }
 const PROJECT = { id: "p1", root: "/work/p1", name: "p1", worktrees: null, sessions: [] }
 const TERMINAL = { id: 1, cwd: "/work/p1", command: null, exited: false }

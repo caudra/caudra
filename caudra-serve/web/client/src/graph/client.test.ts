@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 import { z } from "zod"
-import { nodeIdSchema } from "@/lib/node"
+import { testNodeId } from "@/test/ids"
 import { WorkbenchError, workbenchClient } from "@/workbench/client"
 import { graphClient, graphsOff } from "./client"
 import {
@@ -10,7 +10,7 @@ import {
 
 /** What `graph_replies_match_the_web_fixture` in caudra-serve's workbench tests wrote. */
 const golden: Record<string, unknown> = await Bun.file(new URL("./fixtures/golden.json", import.meta.url)).json()
-const NODE = nodeIdSchema.parse("g".repeat(43))
+const NODE = testNodeId("node")
 const PATH = "people.cgraph"
 const REVISION = "2222222222222222222222222222222222222222"
 const TARGET = { path: PATH, revision: REVISION }

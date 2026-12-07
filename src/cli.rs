@@ -2253,7 +2253,10 @@ mod tests {
     const TRIM_NOT_PARSED: &str = "expected the storage trim subcommand";
     const SNAPSHOTS_NOT_PARSED: &str = "expected the storage snapshots subcommand";
     const MODEL_SPEC: &str = "openai/gpt-5";
-    const NODE_ID: &str = "2jmj7l5rSw0yVb_vlWAYkK_YBwk";
+    const NODE_ID: &str = "node_38phrs88j1p40fz73ewyzqpehv";
+    const LEGACY_NODE_ID: &str = "-AECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8";
+    const LEGACY_NODE_AS_NODE_ID: &str = "node_7r041061050r3gg28a1c60t3gf";
+    const ATTACHED_SESSION: &str = "ses_01m232df0he19brhpvqh0g0vnj";
     const COLLECTION: &str = "team";
     const PROFILE: &str = "work";
     const PROJECT_DIR: &str = "/work/app";
@@ -3305,17 +3308,18 @@ mod tests {
         assert_eq!(cli.prompt.as_deref(), Some("-v is broken"));
     }
 
-    #[test_case("DnQx3vK/ses_01m232df0he19brhpvqh0g0vnj" ; "plain_node")]
-    #[test_case("-DnQx3vK/ses_01m232df0he19brhpvqh0g0vnj" ; "node_with_a_leading_hyphen")]
-    fn attach_takes_any_node_id(address: &str) {
-        let cli = Cli::try_parse_from(["caudra", "--attach", address]).unwrap();
+    #[test_case(NODE_ID, NODE_ID ; "node_id")]
+    #[test_case(LEGACY_NODE_ID, LEGACY_NODE_AS_NODE_ID ; "legacy_node_id_with_a_leading_hyphen")]
+    fn attach_takes_a_node_id_in_either_form(node: &str, attached: &str) {
+        let address = format!("{node}/{ATTACHED_SESSION}");
+        let cli = Cli::try_parse_from(["caudra", "--attach", &address]).unwrap();
 
         assert_eq!(
             cli.attach
                 .iter()
                 .map(ToString::to_string)
                 .collect::<Vec<_>>(),
-            [address]
+            [format!("{attached}/{ATTACHED_SESSION}")]
         );
     }
 

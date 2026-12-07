@@ -1,7 +1,7 @@
 import { afterEach, expect, test } from "bun:test"
 import { act } from "react"
 import type { Project, Worktree } from "@/projects/api"
-import { nodeIdSchema } from "@/lib/node"
+import { testNodeId } from "@/test/ids"
 import { button, cleanup, click, HOST, mount, REPO } from "../testing"
 import type { CheckoutSource } from "@/integrations/schema"
 import { CheckoutRequest } from "./checkout"
@@ -38,7 +38,7 @@ test.each([[], ["origin"], ["origin", "review"]].map(names => ({ names })))("old
 })
 
 test("matching projects prefer the current worktree and retain node identity", () => {
-  const remote = { ...TREE, node: nodeIdSchema.parse("r".repeat(43)), instance: "i-1" }
+  const remote = { ...TREE, node: testNodeId("remote"), instance: "i-1" }
   const projects = [project("first", TREE), project("second", remote)]
   expect(checkoutTarget(projects, REQUEST, remote)?.project.id).toBe("second")
   expect(checkoutTarget(projects, { ...REQUEST, repo: "other/repo" }, TREE)).toBeNull()

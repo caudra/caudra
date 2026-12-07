@@ -3,16 +3,20 @@ import { execFile } from "node:child_process"
 import { readFile } from "node:fs/promises"
 import { promisify } from "node:util"
 
+import { legacyNodeId } from "../client/src/lib/node-id"
 import { REVOKED_CREDENTIALS } from "../client/src/nodes/fleet"
+import { testNodeId } from "../client/src/test/ids"
 import { PHONE_LAYOUT_PX } from "../src/lib/breakpoints"
 import { startSession } from "./actions"
 import { openServerPage } from "./settings"
 
 const exec = promisify(execFile)
 const NODES = "/api/nodes"
-const GPU = "g".repeat(43)
-const NAS = "n".repeat(43)
-const OLD = "o".repeat(43)
+const GPU = testNodeId("gpu")
+const NAS = testNodeId("nas")
+const OLD = testNodeId("old")
+const LEGACY_FINGERPRINT = "aLRxlCJBsQD_nG7nv3s6O5meCw9QWEyLt6OaKRAMFo0"
+const LEGACY_ID = legacyNodeId(LEGACY_FINGERPRINT)
 const path = (page: Page) => new URL(page.url()).pathname
 
 function paired(id: string, label: string) {
@@ -171,6 +175,19 @@ test("a rename left open on one node never reaches another, and a revoked node's
 
   await page.goto(`/nodes/${OLD}/credentials`)
   await expect(main.getByTestId("node-credentials-status")).toHaveText(REVOKED_CREDENTIALS)
+})
+
+test("a node's overview shows its id and copies it, and the node's id in its fingerprint form opens the same node", async ({ page, context }, info) => {
+  test.skip(info.project.name !== "desktop", "one viewport covers the clipboard")
+  await context.grantPermissions(["clipboard-read", "clipboard-write"])
+  await page.route((url) => url.pathname === NODES, (route) => route.fulfill({ json: [paired(LEGACY_ID, "gpu")] }))
+  await signIn(page)
+  await page.goto(`/nodes/${LEGACY_FINGERPRINT}/overview`)
+  const main = page.getByRole("main")
+
+  await expect(main.getByTestId("node-id")).toHaveText(LEGACY_ID)
+  await main.getByTestId("node-id-copy").click()
+  await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe(LEGACY_ID)
 })
 
 test("an edge swipe on a phone leaves a server page as it is", async ({ page, context }) => {

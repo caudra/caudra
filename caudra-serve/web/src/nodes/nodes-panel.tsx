@@ -1,8 +1,9 @@
 import { useState, type FormEvent } from "react"
-import { CircleAlertIcon, CloudOffIcon, InfoIcon, NetworkIcon, OctagonXIcon, PauseIcon, PencilIcon, RotateCcwIcon, ServerIcon, Trash2Icon, UnlinkIcon } from "lucide-react"
+import { CircleAlertIcon, CloudOffIcon, CopyIcon, FingerprintIcon, InfoIcon, NetworkIcon, OctagonXIcon, PauseIcon, PencilIcon, RotateCcwIcon, ServerIcon, Trash2Icon, UnlinkIcon } from "lucide-react"
 
 import { NODE_INCOMPATIBLE, type NodeCredentials } from "@/credentials/fleet"
 import { ConfirmAction, type ConfirmActionProps } from "#web/components/surfaces/confirm-action"
+import { CopyValue } from "#web/components/surfaces/copy-value"
 import { DetailList, DetailRow, DetailSection } from "#web/components/surfaces/details"
 import { EmptyState } from "#web/components/surfaces/empty-state"
 import { ListCard, RowMenu, type RowAction } from "#web/components/surfaces/list-card"
@@ -13,6 +14,7 @@ import { Button } from "#web/components/ui/button"
 import { Checkbox } from "#web/components/ui/checkbox"
 import { Input } from "#web/components/ui/input"
 import { formatTime } from "@/devices/text"
+import { copy } from "#web/lib/clipboard"
 import { SELF_NODE, type NodeId } from "@/lib/node"
 import { pageOf, usePage } from "@/lib/pages"
 import { NO_LINKING, NODE_SCOPES, PROCESS_KINDS, type LinkedNode, type NodeInstance, type NodePolicy, type NodeScope } from "@/nodes/api"
@@ -30,6 +32,10 @@ export const USE_HOST_NAME = "Use host name"
 export { OFFLINE, ONLINE, PAUSED }
 export const REVOKED = "Revoked"
 export const NEEDS_UPDATE = "Needs update"
+export const NODE_ID = "Node ID"
+export const COPY_NODE_ID = "Copy node ID"
+export const HUB_ID = "Hub ID"
+export const COPY_HUB_ID = "Copy hub ID"
 export const REVOKE_DETAIL =
   "For a lost machine or a key that may be compromised. Its links and sockets close, and it can never link again, even with a new invitation. To pair it again later, remove it instead. Its sessions keep running where it runs."
 export const REMOVE_DETAIL =
@@ -260,6 +266,7 @@ function HubCard({ locals, credentials, onOpen, selection }: { locals: LinkedNod
   const name = useApp(hubName)
   const host = useApp((state) => state.info?.host ?? null)
   const renameHub = useApp((state) => state.renameHub)
+  const hubId = useApp((state) => state.info?.node_id)
   const skew = useSkew(locals)
   const { summary, reasons } = quotaOf(credentials, skew)
   const [renaming, setRenaming] = useState(false)
@@ -269,6 +276,7 @@ function HubCard({ locals, credentials, onOpen, selection }: { locals: LinkedNod
   const transports = [...new Set(instances.flatMap(({ route }) => (route ? [TRANSPORTS[route.transport]] : [])))]
   const actions: RowAction[] = [
     { label: "Details…", icon: InfoIcon, onSelect: onOpen, movesFocus: true },
+    ...(hubId ? [{ label: COPY_HUB_ID, icon: CopyIcon, onSelect: () => copy(hubId, HUB_ID), testId: "copy-hub-id" }] : []),
     { label: "Rename", icon: PencilIcon, onSelect: () => setRenaming(true), movesFocus: true, testId: "rename-hub" },
     ...(chosen ? [{ label: USE_HOST_NAME, icon: RotateCcwIcon, onSelect: () => void renameHub(null), testId: "reset-hub-name" }] : []),
   ]
@@ -312,6 +320,7 @@ function NodeCard({ node, credentials, onOpen, selection }: { node: LinkedNode; 
   const [removing, setRemoving] = useState(false)
   const actions: RowAction[] = [
     { label: "Details…", icon: InfoIcon, onSelect: onOpen, movesFocus: true },
+    { label: COPY_NODE_ID, icon: CopyIcon, onSelect: () => copy(node.id, NODE_ID), testId: "copy-node-id" },
     ...(paired(node)
       ? [
           { label: "Rename", icon: PencilIcon, onSelect: () => setRenaming(true), movesFocus: true, testId: "rename-node" },
@@ -416,6 +425,7 @@ export function NodeOverview({ node, onRemoved }: { node: LinkedNode; onRemoved?
           {paired(node) && <ManagementPill node={node} />}
         </div>
         <p className="text-sm text-muted-foreground">{history(node)}</p>
+        <CopyValue icon={FingerprintIcon} value={node.id} what={NODE_ID} label={COPY_NODE_ID} testId="node-id" copyTestId="node-id-copy" />
         {paired(node) && managed !== null && <p className="text-sm text-muted-foreground">{MANAGEMENT_TEXT[managed].detail}</p>}
         {paired(node) && !renaming && (
           <Button size="sm" variant="outline" className="self-start" onClick={() => setRenaming(true)} data-testid="rename-node">
@@ -459,6 +469,7 @@ export function HubOverview() {
   const name = useApp(hubName)
   const host = useApp((state) => state.info?.host ?? null)
   const renameHub = useApp((state) => state.renameHub)
+  const hubId = useApp((state) => state.info?.node_id)
   const locals = useApp(listedNodes).filter((node) => node.kind === "local")
   const [renaming, setRenaming] = useState(false)
   const chosen = host !== null && host !== name
@@ -469,6 +480,7 @@ export function HubOverview() {
           <StatusPill size="sm" label={HUB} />
         </div>
         <p className="text-sm text-muted-foreground">{chosen ? `${HUB_DETAIL} · Host ${host}` : HUB_DETAIL}</p>
+        {hubId && <CopyValue icon={FingerprintIcon} value={hubId} what={HUB_ID} label={COPY_HUB_ID} testId="hub-id" copyTestId="hub-id-copy" />}
         {!renaming && (
           <div className="flex flex-wrap gap-2">
             <Button size="sm" variant="outline" onClick={() => setRenaming(true)} data-testid="rename-hub">

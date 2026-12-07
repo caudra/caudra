@@ -3,7 +3,8 @@ import { act, fireEvent, render, screen } from "@testing-library/react-native"
 import { router } from "expo-router"
 import { createStore } from "zustand"
 
-import { nodeIdSchema, SELF_NODE } from "@/lib/node"
+import { SELF_NODE } from "@/lib/node"
+import { testNodeId } from "@/test/ids"
 import type { LinkedNode } from "@/nodes/api"
 import { StoreContext, terminalKey, THIS_SERVER, type AppState } from "@/store"
 import type { TerminalInfo } from "@/terminal/api"
@@ -12,7 +13,7 @@ import { nativeNotifier } from "~/servers/notifier"
 import { ALL_TERMINALS, NEW_TERMINAL, SWITCH_TERMINAL, SwitchTerminalButton, TerminalTitle } from "~/terminal/switcher"
 import { quietStore } from "~/test/quiet-store"
 
-const NODE = nodeIdSchema.parse("a".repeat(43))
+const NODE = testNodeId("node")
 const REMOTE: LinkedNode = { id: NODE, kind: "remote", label: "Laptop", online: true, created_at: null, last_seen: null, revoked_at: null,
   sessions: { total: 0, offline: 0 }, scopes: [], instances: [{ instance: "first", process_kind: "headless", app_version: "1", pid: 1, linked_at: 0,
     policy: { revision: 1, paused: false, allow_new_sessions: false, roots: ["/work"], max_permission_mode: "ask", services: ["terminal"] },

@@ -180,7 +180,7 @@ impl Session {
                 return Err(LinkError::Authentication);
             }
             let mut pin = HubPin {
-                id: peer.fingerprint().to_string(),
+                id: peer.node_id().to_string(),
                 url: invitation.dial_address().to_string(),
                 url_kind: invitation.kind().clone(),
                 addresses: vec![HubAddress::new(

@@ -54,7 +54,6 @@ use crate::inbox::{
     InboxItem, InboxList, ItemKind, REVIEW_PATH, ReviewReply, STALE_REVIEW, Unlisted,
     WORK_REVIEW_PATH, WorkReviewReply, WorkReviewRequest,
 };
-use crate::link::registry::node_id;
 use crate::link::routing::CONTROL_PAUSED;
 use crate::link::wake::{AMBIGUOUS_HOST, NODE_REVOKED, NODE_STOPPED};
 use crate::link::{LinkStore, LiveNodePolicy, NodeParts, node_path, pair_hub};
@@ -260,7 +259,7 @@ impl AgentMachine {
         let peers = PeerHost::unlinked_in(peers_dir.path().canonicalize().unwrap(), Arc::default())
             .unwrap();
         Self {
-            id: node_id(store.identity().public()),
+            id: store.identity().public().node_id().to_string(),
             state,
             peers_dir,
             peers,
@@ -894,12 +893,12 @@ fn mail_wakes_an_agent_pinned_to_the_hubs_own_node_on_its_own_host() {
         Arc::clone(&host) as Arc<dyn AcpConnector>,
         messaging(Some(own)),
     ));
-    let hub = node_id(
-        LinkStore::open(rig.hub.state_dir.persistent_path())
-            .unwrap()
-            .identity()
-            .public(),
-    );
+    let hub = (LinkStore::open(rig.hub.state_dir.persistent_path())
+        .unwrap()
+        .identity()
+        .public())
+    .node_id()
+    .to_string();
     let agent = create(&rig, Some(ALIAS), None, holding(&cwd));
     let sender = Machine::linked(&rig);
 

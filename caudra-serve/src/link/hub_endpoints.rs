@@ -25,6 +25,7 @@ use caudra_link::control::{
 use caudra_link::identity::Locator;
 use caudra_providers::credentials::hub::key_digest;
 use caudra_storage::StateDir;
+use caudra_storage::id::{Node, canonical_id};
 use http::{HeaderMap, StatusCode};
 use serde::{Deserialize, Serialize};
 
@@ -488,6 +489,7 @@ async fn fleet(State(state): State<Arc<AppState>>) -> Response {
 
 /// `GET /api/nodes/{id}/hub-models`.
 async fn read(State(state): State<Arc<AppState>>, UrlPath(id): UrlPath<String>) -> Response {
+    let id = canonical_id::<Node>(&id);
     let links = match super::api::links(&state) {
         Ok(links) => Arc::clone(links),
         Err(refusal) => return *refusal,
@@ -506,6 +508,7 @@ async fn replace(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    let id = canonical_id::<Node>(&id);
     let links = match super::api::links(&state) {
         Ok(links) => Arc::clone(links),
         Err(refusal) => return *refusal,

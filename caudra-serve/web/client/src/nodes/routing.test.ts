@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 
-import { nodeIdSchema } from "@/lib/node"
+import { testNodeId } from "@/test/ids"
 import type { LinkedNode, NodeInstance } from "@/nodes/api"
 import { AMBIGUOUS_INSTANCE, chooseInstance, instancePath, NEW_SESSIONS_OFF, NO_INSTANCE, OUTSIDE_ROOTS, OUTSIDE_START_ROOTS, SESSION_NOT_SERVED, withinRoot } from "@/nodes/routing"
 
@@ -11,7 +11,7 @@ const FIRST: NodeInstance = {
 }
 const SECOND: NodeInstance = { ...FIRST, instance: "second", pid: 2 }
 const NODE: LinkedNode = {
-  id: nodeIdSchema.parse("r".repeat(43)), label: "Machine", kind: "remote", online: true,
+  id: testNodeId("r"), label: "Machine", kind: "remote", online: true,
   instances: [FIRST, SECOND], sessions: { total: 2, offline: 0 }, scopes: [],
   created_at: null, last_seen: null, revoked_at: null,
 }

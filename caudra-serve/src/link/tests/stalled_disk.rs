@@ -29,7 +29,7 @@ use super::{
 };
 use crate::link::dial::{self, Dialer, Hub, HubEnd, LinkStore};
 use crate::link::linked::HubLink;
-use crate::link::registry::{Grant, node_id};
+use crate::link::registry::Grant;
 use crate::link::{Carries, LINK_PATH, LinkHub, NodeKind, Selection, Trust, hello, now_ms};
 use crate::node::NodeLookup;
 use crate::route::tests::loopback;
@@ -89,7 +89,7 @@ impl Call {
     /// Makes the call on `hub` for `node`, paired already unless the call
     /// pairs it, and checks what it answered once the disk let it go.
     async fn make(self, hub: Arc<LinkHub>, node: PublicIdentity) {
-        let id = node_id(&node);
+        let id = node.node_id().to_string();
         let registry = &hub.pairing.registry;
         match self {
             Self::Pair => {
@@ -209,7 +209,7 @@ impl NodeCall {
     /// already unless the call pairs it, and checks how it ended.
     async fn make(self, dialer: Arc<Dialer>, invitation: Invitation) {
         let hub = Hub::Paired {
-            id: invitation.hub.to_string(),
+            id: invitation.hub_id().to_string(),
             label: HUB_LABEL.to_owned(),
         };
         match self {
@@ -274,7 +274,7 @@ fn a_stalled_disk_never_holds_the_nodes_runtime(call: NodeCall) {
     )
     .unwrap();
     let store = LinkStore::open(node_state.path()).unwrap();
-    let node = node_id(store.identity().public());
+    let node = store.identity().public().node_id().to_string();
     if call != NodeCall::Pair {
         let (paired, accepted) = runtime.block_on(async {
             futures_util::join!(dial::pair(&store, &invitation, HUB_LABEL), async {
@@ -381,7 +381,7 @@ fn a_revoke_while_a_link_is_admitted_refuses_it() {
     let pins = HubTrust::open(&node_state.path().canonicalize().unwrap()).unwrap();
     let runtime = Builder::new_current_thread().enable_all().build().unwrap();
     let link = runtime.block_on(paired_link(&hub, &node, &pins));
-    let id = node_id(node.public());
+    let id = node.public().node_id().to_string();
     let hello = Hello {
         label: SELF_NAMED.parse().ok(),
         ..hello(node.public(), random_id().unwrap(), ProcessKind::Headless)

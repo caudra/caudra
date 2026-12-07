@@ -4,7 +4,8 @@ import { parser as javascript } from "@lezer/javascript"
 import type { CodeCall } from "@/acp/structured"
 import { emptySession, reduce } from "@/chat/reducer"
 import type { ChatEvent, ChatSession } from "@/chat/types"
-import { nodeIdSchema, SELF_NODE } from "@/lib/node"
+import { SELF_NODE } from "@/lib/node"
+import { testNodeId } from "@/test/ids"
 import { saveEditors } from "@/media/editors"
 import { agentDrawing, agentEditing, agentWrites, takenWith, type SheetFile } from "./editing"
 
@@ -19,7 +20,7 @@ const PROMPT = "p"
 const CALL = "code"
 const BATCH = "batch"
 const HASH = "a".repeat(64)
-const OTHER_NODE = nodeIdSchema.parse("n".repeat(43))
+const OTHER_NODE = testNodeId("other_node")
 const SNIPPET = `await sheet.write("${BOOK}", "Q1!A1", \`a,b`
 const DRAWING = "docs/flow.excalidraw"
 const DRAWING_FILE: SheetFile = { path: `${CWD}/${DRAWING}` }

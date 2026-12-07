@@ -25,6 +25,7 @@ use caudra_link::{
 use caudra_providers::credentials::hub::{HubLeases, install_hub_leases};
 use caudra_storage::StateDir;
 use caudra_storage::backups::back_up_link;
+use caudra_storage::id::{Node as NodeKind, canonical_id};
 use caudra_storage::private_file::PrivateFileError;
 use caudra_storage::sessions::PermissionMode;
 use futures_util::StreamExt;
@@ -45,7 +46,7 @@ use super::mail::NodeMail;
 use super::memory::NodeMemory;
 use super::moves::{Moves, Releases};
 use super::policy::LiveNodePolicy;
-use super::registry::{NodeRegistry, node_id};
+use super::registry::NodeRegistry;
 use super::{hello, now_ms};
 use crate::acp_socket::{SOCKET_LIMITS, Sockets};
 use crate::auth::{Auth, Secret};
@@ -223,7 +224,7 @@ pub(super) fn pair_pin(
     label: Option<&str>,
     manage: bool,
 ) -> Result<HubPin, NodeError> {
-    if let Some(pin) = store.pin(&invitation.hub.to_string())?
+    if let Some(pin) = store.pin(&invitation.hub_id().to_string())?
         && pin.revoked_at.is_some()
     {
         return Err(NodeError::RevokedHub(pin.label));
@@ -254,9 +255,9 @@ pub(super) fn pair_pin(
 /// The pin of the hub `invitation` names, when this machine paired with it
 /// and may still link to it.
 fn linkable_pin(store: &LinkStore, invitation: &Invitation) -> Result<Option<HubPin>, NodeError> {
-    Ok(store
-        .pin(&invitation.hub.to_string())?
-        .filter(|pin| pin.authorize(now_ms()).is_ok()))
+    Ok(store.pin(&invitation.hub_id().to_string())?.filter(|pin| {
+        pin.identity.fingerprint() == invitation.hub && pin.authorize(now_ms()).is_ok()
+    }))
 }
 
 /// Pairs this machine with the hub the invitation `url` names, as `caudra
@@ -272,8 +273,8 @@ pub fn pair_unless_paired(store: &LinkStore, url: &str) -> Result<Option<String>
     Ok(Some(format!("Paired with hub {} ({}).", pin.label, pin.id)))
 }
 
-/// This machine's node id, as its hubs list it: the fingerprint of its
-/// link key. Makes no key.
+/// This machine's node id, as its hubs list it, which its link key names.
+/// Makes no key.
 pub fn own_node_id(state_dir: &StateDir) -> Result<String, NodeError> {
     let root = match state_dir.persistent_path().canonicalize() {
         Ok(root) => root,
@@ -281,7 +282,7 @@ pub fn own_node_id(state_dir: &StateDir) -> Result<String, NodeError> {
         Err(error) => return Err(error.into()),
     };
     let identity = NodeIdentity::existing(&root)?.ok_or(NodeError::NoKey)?;
-    Ok(node_id(&identity))
+    Ok(identity.node_id().to_string())
 }
 
 /// Hands management of this machine to hub `name`, or with `None` stops
@@ -453,7 +454,7 @@ fn served_nodes_line(
         match old {
             Some(old) => format!(
                 "{told} On each, run caudra link remove {}, then pair it again with caudra serve pair --node.",
-                old.fingerprint()
+                old.node_id()
             ),
             None => told,
         }
@@ -469,7 +470,8 @@ fn lines(pins: Vec<HubPin>, line: impl Fn(&HubPin) -> String) -> Result<String, 
 
 /// The pin `name` names, by id or else by its one label.
 pub(super) fn named<'a>(pins: &'a [HubPin], name: &str) -> Result<&'a HubPin, NodeError> {
-    if let Some(pin) = pins.iter().find(|pin| pin.id == name) {
+    let id = canonical_id::<NodeKind>(name);
+    if let Some(pin) = pins.iter().find(|pin| pin.id == id) {
         return Ok(pin);
     }
     let mut labelled = pins.iter().filter(|pin| pin.label == name);
@@ -657,7 +659,7 @@ impl LinkedProcess {
             state_dir: state_dir.clone(),
             take_overs: TakeOvers::new(None),
             projects: Arc::clone(&projects),
-            frame_prefix: format!("{FRAMES_PREFIX}{}", node_id(&identity)),
+            frame_prefix: format!("{FRAMES_PREFIX}{}", identity.node_id()),
             policy: Some(policy.clone()),
             diffs: Arc::default(),
             pages: Default::default(),
@@ -707,7 +709,7 @@ impl LinkedProcess {
                 sessions: Arc::clone(&sessions) as _,
                 holder: holder.clone(),
                 projects: Arc::clone(&projects),
-                node_key: node_id(&identity),
+                node_key: identity.node_id(),
                 moves: moves.clone(),
             }),
             mail: peer_host
@@ -1003,7 +1005,7 @@ mod tests {
     fn pin(label: &str) -> HubPin {
         let identity = NodeIdentity::generate().unwrap();
         HubPin {
-            id: identity.public().fingerprint().to_string(),
+            id: identity.public().node_id().to_string(),
             identity: identity.public().clone(),
             label: label.to_owned(),
             url: HUB_URL.to_owned(),

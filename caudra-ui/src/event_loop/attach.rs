@@ -18,7 +18,7 @@ use caudra_agent::session::anchor::HistoryAnchor;
 use caudra_agent::session::control::{
     ControlError, ForkDraft, HostFork, HostImplemented, PlanImplementation,
 };
-use caudra_storage::id::{ItemId, SessionId};
+use caudra_storage::id::{ItemId, Node, SessionId, canonical_id};
 use caudra_storage::sessions::SessionLease;
 use caudra_storage::{EphemeralRoot, StateDir};
 use caudra_terminal_host::status::PaneState;
@@ -84,7 +84,7 @@ impl FromStr for SessionAddress {
             return Err(ATTACH_USAGE);
         }
         Ok(Self {
-            node: node.to_owned(),
+            node: canonical_id::<Node>(node),
             session: session.parse().map_err(|_| ATTACH_USAGE)?,
         })
     }

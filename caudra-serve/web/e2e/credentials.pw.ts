@@ -5,15 +5,16 @@ import { promisify } from "node:util"
 
 import { NODE_INCOMPATIBLE, NODE_OFFLINE, NOT_MANAGED } from "../client/src/credentials/fleet"
 import { NODE_NO_CREDENTIALS } from "../client/src/credentials/usage"
+import { testNodeId } from "../client/src/test/ids"
 import { openSettings } from "./settings"
 
 const exec = promisify(execFile)
 const NODES = "/api/nodes"
-const NODE_CREDENTIALS = /^\/api\/n\/([A-Za-z0-9_-]{43})\/manage\/credentials(\/refresh)?$/
-const GPU = "g".repeat(43)
-const OLD = "o".repeat(43)
-const NAS = "n".repeat(43)
-const WORK = "w".repeat(43)
+const NODE_CREDENTIALS = /^\/api\/n\/(node_[0-9a-z]{26})\/manage\/credentials(\/refresh)?$/
+const GPU = testNodeId("gpu")
+const OLD = testNodeId("old")
+const NAS = testNodeId("nas")
+const WORK = testNodeId("work")
 const ACCEPTED = 202
 const WINDOW_USED = "5h · 40% used"
 const PROVIDERS = {

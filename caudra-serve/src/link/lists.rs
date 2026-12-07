@@ -20,7 +20,6 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 use tokio::time;
 
-use super::registry::node_id;
 use super::{Announced, LinkHub, Selection};
 use crate::access::{Action, Requester, Resource, Target, authorize};
 use crate::auth::{HubCaller, Principal};
@@ -354,7 +353,7 @@ impl LinkHub {
             *request.uri_mut() = path.parse().ok()?;
             request.extensions_mut().insert(Caller {
                 principal: Some(Principal::Hub(HubCaller {
-                    hub: node_id(self.acceptor.identity()),
+                    hub: self.acceptor.identity().node_id().to_string(),
                     on_behalf_of: None,
                 })),
                 same_origin: true,

@@ -11,7 +11,8 @@ use caudra_storage::chains::ChainStamp;
 use caudra_storage::id::AgentId;
 use caudra_storage::messages::{
     DeliveryRecord, Freeze, HistoryChannel, MessageLog, MessageLogError, MessageRecipient,
-    MessageRef, MessageThread, PENDING, WorkFence, WorkFilter, WorkRefusal, Worker,
+    MessageRef, MessageThread, PENDING, PRINCIPAL_NODE_SEPARATOR, WorkFence, WorkFilter,
+    WorkRefusal, Worker,
 };
 use futures_lite::future;
 use serde::{Deserialize, Serialize};
@@ -969,7 +970,9 @@ impl<S: MailStore> RouterState<S> {
                 destination: Destination::durable(subscriber.clone()),
             });
         }
-        let (node, session) = root.strip_prefix(SESSION_PRINCIPAL)?.rsplit_once(':')?;
+        let (node, session) = root
+            .strip_prefix(SESSION_PRINCIPAL)?
+            .rsplit_once(PRINCIPAL_NODE_SEPARATOR)?;
         self.endpoints
             .iter()
             .filter(|(_, endpoint)| endpoint.node.id == node)

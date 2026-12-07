@@ -3,7 +3,8 @@ import { act } from "react"
 
 import { tabId, worktreeKey } from "@/center/model"
 import { maxWidthQuery, SMALL_SCREEN_PX } from "#web/lib/breakpoints"
-import { nodeIdSchema, SELF_NODE } from "@/lib/node"
+import { SELF_NODE } from "@/lib/node"
+import { testNodeId } from "@/test/ids"
 import { publishWorkbench, retractWorkbench, type HostedWorkbench } from "./editors"
 import { documentMedia, FileTabTools, FIND, HEX, PREVIEW, SAVE, SOURCE, SPLIT } from "./file-tab-tools"
 import { rememberTextView } from "./text-view-setting"
@@ -19,7 +20,7 @@ const SVG = "logo.svg"
 const IMAGE = "picture.png"
 const BLOB = "data.bin"
 const SAVED = "saved"
-const NODE = nodeIdSchema.parse("a".repeat(43))
+const NODE = testNodeId("node")
 const INSTANCE = "first-instance"
 const document = (path: string, draft: string): Document => ({ path, snapshot: { kind: "text", contents: SAVED, hash: "h" }, draft, revision: 0, saving: false, issue: null, error: null })
 const binary = (path: string, contentType: string): Document => ({ path, snapshot: { kind: "binary", bytes: 4, contentType, hash: "h" }, draft: "", revision: 0, saving: false, issue: null, error: null })

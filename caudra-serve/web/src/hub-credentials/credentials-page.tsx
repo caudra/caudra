@@ -18,7 +18,7 @@ import { useFleetHubCredentials, useFleetHubModels, useHubOwnCredentials, useHub
 import type { HubSide } from "@/headless/use-hub-assignments"
 import type { FleetHubCredential, FleetHubEndpoint, HubReading, QuotaReading } from "@/hub-credentials/api"
 import { COPILOT_REVOKE_NOTE, ENDPOINT_CLASS_LABELS, HUB_CREDENTIAL_WORDS, HUB_CREDENTIALS, HUB_READER, HUB_READING_STATES, hubModelWords, hubOwnCredentialsFailed, hubOwnModelsFailed, isCopilot, KIND_LABELS, lentTo, NEVER_LENT, NO_READING, providerName, READING_NOW, readingAgeOf, resetsAt, sendsTo, STALE, STALE_DETAIL, unlendableDetail, USED_ON_THIS_HUB } from "@/hub-credentials/text"
-import { SELF_NODE } from "@/lib/node"
+import { SELF_NODE, shortNodeId } from "@/lib/node"
 import type { ModelClass } from "@/models/api"
 import { KEY_LABELS } from "@/models/form"
 import { listedNodes, useApp } from "@/store"
@@ -44,7 +44,7 @@ export function useNodeLabel() {
   useEffect(() => {
     void refresh()
   }, [refresh])
-  return (node: string) => listed.find((shown) => shown.id === node)?.label ?? node.slice(0, 8)
+  return (node: string) => listed.find((shown) => shown.id === node)?.label ?? shortNodeId(node)
 }
 
 /** Opens the Manage nodes dialog, loaded the first time it opens and kept so closing it returns focus here. `onOpened`

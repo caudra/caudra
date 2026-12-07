@@ -1,6 +1,7 @@
 import { afterEach, expect, test } from "bun:test"
 import { act } from "react"
-import { SELF_NODE, nodeIdSchema } from "@/lib/node"
+import { SELF_NODE } from "@/lib/node"
+import { testNodeId } from "@/test/ids"
 import { projectsApi, type Project, type Worktree } from "@/projects/api"
 import { workbenchClient } from "@/workbench/client"
 import { button, cleanup, click, CONNECTION, DESCRIPTOR, HOST, mount, REPO } from "../testing"
@@ -115,7 +116,7 @@ test("clone rows support cancellation and retry without losing the destination",
 
 test("node clients route clone, cancellation, upstream, templates and dirty switch through the selected instance", async () => {
   const calls: { url: URL; init?: RequestInit }[] = []
-  const node = nodeIdSchema.parse("r".repeat(43))
+  const node = testNodeId("node")
   const fetch = async (path: string, init?: RequestInit) => {
     calls.push({ url: new URL(path, "http://localhost"), init })
     if (path.includes("change-request-templates")) return Response.json({ items: [] })
