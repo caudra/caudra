@@ -1,0 +1,2564 @@
+//! Installed apps: each one's namespace, its key-value state and the ledger
+//! of its tool calls. A run is recorded as started before the call does
+//! anything, and its state writes commit in the same transaction that
+//! finishes it, so no state changes without a ledger row that says why. A run
+//! still started is one whose outcome is unknown; nothing retries it. App
+//! source lives outside the database.
+
+use std::fmt;
+use std::str::FromStr;
+
+use rusqlite::types::Value as SqlValue;
+use rusqlite::{
+    Connection, OptionalExtension, Params, Row, Transaction, TransactionBehavior, params,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+
+use crate::auth::now_millis;
+use crate::columns::{UnknownVariant, parse_column, text_enum};
+use crate::id::{AppId, AppRunId};
+use crate::sessions::{SessionDatabase, SessionError, from_i64, id_from_row, to_i64};
+
+const CLOCK_FIELD: &str = "app clock";
+const STATE_VERSION_FIELD: &str = "app_installations.state_version";
+const INSTALLED_AT_FIELD: &str = "app_installations.created_at";
+const INSTALLATION_UPDATED_AT_FIELD: &str = "app_installations.updated_at";
+const STATE_CLOCK_FIELD: &str = "app_installations.state_clock";
+const REVISION_FIELD: &str = "app_state.revision";
+const VALUE_BYTES_FIELD: &str = "app_state.value";
+const KEY_BYTES_FIELD: &str = "app_state.key";
+const USAGE_FIELD: &str = "app_state usage";
+const LIMIT_FIELD: &str = "app_state list limit";
+const PRINCIPAL_FIELD: &str = "app_runs.principal";
+const STATUS_FIELD: &str = "app_runs.status";
+const STARTED_AT_FIELD: &str = "app_runs.started_at";
+const FINISHED_AT_FIELD: &str = "app_runs.finished_at";
+const GRANTED_AT_FIELD: &str = "app_bindings.granted_at";
+const SCHEDULED_FOR_FIELD: &str = "app_occurrences.scheduled_for";
+const OCCURRENCE_STATUS_FIELD: &str = "app_occurrences.status";
+const OCCURRENCE_KIND_FIELD: &str = "app_occurrences.kind";
+/// Why an occurrence whose leases kept expiring before its run started failed.
+pub const LEASES_EXHAUSTED: &str =
+    "the scheduler leased it its maximum number of times without starting its run";
+const CONFLICT_ERROR: &str = "state_conflict";
+const LIMIT_ERROR: &str = "state_limit";
+const STATE_VERSION_ERROR: &str = "state_version";
+
+pub(crate) const TABLES: &str = r#"
+CREATE TABLE app_installations (
+    id            BLOB PRIMARY KEY NOT NULL,
+    name          TEXT NOT NULL UNIQUE,
+    state_version INTEGER NOT NULL DEFAULT 0,
+    state_clock   INTEGER NOT NULL DEFAULT 0,
+    created_at    INTEGER NOT NULL,
+    updated_at    INTEGER NOT NULL
+) STRICT;
+CREATE TABLE app_state (
+    installation BLOB NOT NULL REFERENCES app_installations(id) ON DELETE CASCADE,
+    key          TEXT NOT NULL,
+    value        TEXT NOT NULL CHECK(json_valid(value)),
+    revision     INTEGER NOT NULL,
+    updated_at   INTEGER NOT NULL,
+    PRIMARY KEY (installation, key)
+) STRICT, WITHOUT ROWID;
+CREATE TABLE app_runs (
+    id           BLOB PRIMARY KEY NOT NULL,
+    installation BLOB NOT NULL REFERENCES app_installations(id) ON DELETE CASCADE,
+    revision     TEXT NOT NULL,
+    tool         TEXT NOT NULL,
+    principal    TEXT NOT NULL CHECK(principal IN ('session', 'device', 'command_line', 'trigger')),
+    principal_id TEXT,
+    status       TEXT NOT NULL CHECK(status IN ('started', 'completed', 'failed', 'refused')),
+    input_digest TEXT,
+    effects      TEXT CHECK(json_valid(effects)),
+    outcome      TEXT CHECK(json_valid(outcome)),
+    started_at   INTEGER NOT NULL,
+    finished_at  INTEGER
+) STRICT;
+CREATE INDEX app_runs_installation ON app_runs(installation, started_at, id);
+CREATE TABLE app_bindings (
+    installation    BLOB NOT NULL REFERENCES app_installations(id) ON DELETE CASCADE,
+    role            TEXT NOT NULL,
+    service         TEXT NOT NULL,
+    connection      TEXT NOT NULL,
+    label           TEXT NOT NULL,
+    identity        TEXT NOT NULL,
+    granted_methods TEXT NOT NULL CHECK(json_valid(granted_methods)),
+    revision        TEXT NOT NULL,
+    granted_at      INTEGER NOT NULL,
+    PRIMARY KEY (installation, role)
+) STRICT, WITHOUT ROWID;
+CREATE TABLE app_ui_approvals (
+    installation BLOB NOT NULL REFERENCES app_installations(id) ON DELETE CASCADE,
+    tool         TEXT NOT NULL,
+    fingerprint  TEXT NOT NULL,
+    approved_at  INTEGER NOT NULL,
+    PRIMARY KEY (installation, tool)
+) STRICT, WITHOUT ROWID;
+CREATE TABLE app_occurrences (
+    id            INTEGER PRIMARY KEY,
+    installation  BLOB NOT NULL REFERENCES app_installations(id) ON DELETE CASCADE,
+    trigger_name  TEXT NOT NULL,
+    kind          TEXT NOT NULL CHECK(kind IN ('schedule', 'webhook', 'commission')),
+    definition    TEXT NOT NULL,
+    occurrence    TEXT NOT NULL,
+    scheduled_for INTEGER NOT NULL,
+    status        TEXT NOT NULL CHECK(status IN ('pending', 'leased', 'started', 'completed', 'failed', 'refused', 'skipped', 'limited')),
+    lease_holder  TEXT,
+    lease_expires INTEGER,
+    attempts      INTEGER NOT NULL DEFAULT 0,
+    run           BLOB REFERENCES app_runs(id) ON DELETE SET NULL,
+    event         TEXT CHECK(json_valid(event)),
+    detail        TEXT,
+    started_at    INTEGER,
+    created_at    INTEGER NOT NULL,
+    updated_at    INTEGER NOT NULL,
+    UNIQUE (installation, trigger_name, occurrence)
+) STRICT;
+CREATE INDEX app_occurrences_status ON app_occurrences(status, scheduled_for, id);
+CREATE INDEX app_occurrences_trigger ON app_occurrences(installation, trigger_name, scheduled_for);
+CREATE INDEX app_occurrences_started ON app_occurrences(installation, trigger_name, started_at)
+    WHERE started_at IS NOT NULL;
+CREATE INDEX app_occurrences_run ON app_occurrences(run);
+CREATE TABLE app_commissions (
+    session      TEXT PRIMARY KEY NOT NULL,
+    installation BLOB NOT NULL REFERENCES app_installations(id) ON DELETE CASCADE,
+    trigger_name TEXT NOT NULL,
+    created_at   INTEGER NOT NULL
+) STRICT, WITHOUT ROWID;
+CREATE INDEX app_commissions_installation ON app_commissions(installation);
+"#;
+
+const INSTALL: &str = "INSERT INTO app_installations (id, name, created_at, updated_at) \
+     VALUES (?1, ?2, ?3, ?3) ON CONFLICT (name) DO NOTHING";
+macro_rules! installation_columns {
+    () => {
+        "SELECT id, name, state_version, created_at, updated_at, state_clock FROM app_installations"
+    };
+}
+const SELECT_INSTALLATION: &str = concat!(installation_columns!(), " WHERE name = ?1");
+const SELECT_INSTALLATIONS: &str = concat!(installation_columns!(), " ORDER BY name");
+const UNINSTALL: &str = "DELETE FROM app_installations WHERE id = ?1";
+const RAISE_STATE_VERSION: &str = "UPDATE app_installations SET state_version = ?2, \
+     updated_at = ?3 WHERE id = ?1 AND state_version < ?2";
+const SELECT_STATE_VERSION: &str = "SELECT state_version FROM app_installations WHERE id = ?1";
+
+const STATE_GET: &str =
+    "SELECT value, revision FROM app_state WHERE installation = ?1 AND key = ?2";
+const STATE_ENTRY: &str = "SELECT revision, length(CAST(value AS BLOB)) FROM app_state \
+     WHERE installation = ?1 AND key = ?2";
+const STATE_LIST_FROM: &str = "SELECT key, value, revision FROM app_state \
+     WHERE installation = ?1 AND key >= ?2 AND key < ?3 ORDER BY key LIMIT ?4";
+const STATE_LIST_AFTER: &str = "SELECT key, value, revision FROM app_state \
+     WHERE installation = ?1 AND key > ?2 AND key < ?3 ORDER BY key LIMIT ?4";
+const STATE_USAGE: &str = "SELECT coalesce(sum(length(CAST(key AS BLOB)) \
+     + length(CAST(value AS BLOB))), 0) FROM app_state WHERE installation = ?1";
+const TICK_STATE_CLOCK: &str = "UPDATE app_installations SET state_clock = state_clock + 1 \
+     WHERE id = ?1 RETURNING state_clock";
+const STATE_UPSERT: &str = "INSERT INTO app_state (installation, key, value, revision, updated_at) \
+     VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT (installation, key) DO UPDATE SET \
+     value = excluded.value, revision = excluded.revision, updated_at = excluded.updated_at";
+const STATE_DELETE: &str = "DELETE FROM app_state WHERE installation = ?1 AND key = ?2";
+
+const BEGIN_RUN: &str = "INSERT INTO app_runs (id, installation, revision, tool, principal, \
+     principal_id, status, input_digest, started_at) \
+     SELECT ?1, ?2, ?3, ?4, ?5, ?6, 'started', ?7, ?8 \
+     WHERE EXISTS (SELECT 1 FROM app_installations WHERE id = ?2)";
+const RUN_STATE: &str = "SELECT installation, status FROM app_runs WHERE id = ?1";
+const FINISH_RUN: &str =
+    "UPDATE app_runs SET status = ?2, effects = ?3, outcome = ?4, finished_at = ?5 WHERE id = ?1";
+const SELECT_RUNS: &str = "SELECT r.id, r.installation, r.revision, r.tool, r.principal, \
+     r.principal_id, r.status, r.input_digest, r.effects, r.outcome, r.started_at, r.finished_at, \
+     o.occurrence FROM app_runs r LEFT JOIN app_occurrences o ON o.run = r.id \
+     WHERE r.installation = ?1 AND (?2 IS NULL \
+     OR (r.started_at, r.id) < (SELECT started_at, id FROM app_runs WHERE id = ?2)) \
+     ORDER BY r.started_at DESC, r.id DESC LIMIT ?3";
+const RECEIPT: &str = "UPDATE app_occurrences SET status = ?2, event = NULL, lease_holder = NULL, \
+     lease_expires = NULL, updated_at = ?3 WHERE run = ?1";
+
+const RECORD_OCCURRENCE: &str = "INSERT INTO app_occurrences (installation, trigger_name, kind, \
+     definition, occurrence, scheduled_for, status, event, detail, created_at, updated_at) \
+     SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10 \
+     WHERE EXISTS (SELECT 1 FROM app_installations WHERE id = ?1) \
+     ON CONFLICT (installation, trigger_name, occurrence) DO NOTHING";
+const OCCURRENCE_EXISTS: &str = "SELECT EXISTS (SELECT 1 FROM app_occurrences \
+     WHERE installation = ?1 AND trigger_name = ?2 AND occurrence = ?3)";
+const OCCURRENCE_CURSOR: &str = "SELECT max(scheduled_for) FROM app_occurrences \
+     WHERE installation = ?1 AND trigger_name = ?2 AND kind = 'schedule'";
+macro_rules! claimable {
+    () => {
+        "(o.status = 'pending' OR (o.status = 'leased' AND o.lease_expires <= ?1))"
+    };
+}
+const ANY_CLAIMABLE: &str = concat!(
+    "SELECT EXISTS (SELECT 1 FROM app_occurrences o WHERE ",
+    claimable!(),
+    ")"
+);
+const CLAIMABLE: &str = concat!(
+    "SELECT o.id, o.installation, i.name, o.trigger_name, o.kind, o.definition, o.occurrence, \
+     o.scheduled_for, o.event, o.attempts FROM app_occurrences o \
+     JOIN app_installations i ON i.id = o.installation WHERE ",
+    claimable!(),
+    " ORDER BY o.scheduled_for, o.id LIMIT ?2"
+);
+const LEASE: &str = "UPDATE app_occurrences SET status = 'leased', lease_holder = ?2, \
+     lease_expires = ?3, attempts = attempts + 1, updated_at = ?4 WHERE id = ?1";
+const SETTLE_EXHAUSTED: &str = "UPDATE app_occurrences SET status = ?2, detail = ?3, \
+     event = NULL, lease_holder = NULL, lease_expires = NULL, updated_at = ?4 \
+     WHERE id = ?1 AND status IN ('pending', 'leased')";
+const SETTLE_LEASED: &str = "UPDATE app_occurrences SET status = ?3, detail = ?4, \
+     event = NULL, lease_holder = NULL, lease_expires = NULL, updated_at = ?5 \
+     WHERE id = ?1 AND status = 'leased' AND lease_holder = ?2";
+const HELD_LEASE: &str =
+    "SELECT status, lease_holder, trigger_name FROM app_occurrences WHERE id = ?1";
+const START_OCCURRENCE: &str = "UPDATE app_occurrences SET status = 'started', run = ?2, \
+     started_at = ?3, updated_at = ?4 WHERE id = ?1";
+const COUNT_STARTED: &str = "SELECT count(*) FROM app_occurrences WHERE installation = ?1 \
+     AND trigger_name = ?2 AND started_at > ?3 AND started_at <= ?4";
+const COUNT_WAITING: &str = "SELECT count(*) FROM app_occurrences WHERE installation = ?1 \
+     AND trigger_name = ?2 AND status IN ('pending', 'leased')";
+const PRUNE_SETTLED: &str = "DELETE FROM app_occurrences WHERE kind IN ('schedule', 'commission') \
+     AND status IN ('completed', 'failed', 'refused', 'skipped', 'limited') \
+     AND scheduled_for < ?1 AND (started_at IS NULL OR started_at < ?1) \
+     AND (kind = 'commission' OR scheduled_for < (SELECT max(c.scheduled_for) \
+     FROM app_occurrences c WHERE c.installation = app_occurrences.installation \
+     AND c.trigger_name = app_occurrences.trigger_name AND c.kind = 'schedule'))";
+const SELECT_OCCURRENCES: &str = "SELECT trigger_name, occurrence, scheduled_for, status, detail, \
+     run, created_at, updated_at FROM app_occurrences WHERE installation = ?1 \
+     ORDER BY scheduled_for DESC, id DESC LIMIT ?2";
+
+const RECORD_COMMISSION: &str = "INSERT INTO app_commissions (session, installation, \
+     trigger_name, created_at) SELECT ?1, ?2, ?3, ?4 \
+     WHERE EXISTS (SELECT 1 FROM app_installations WHERE id = ?2) \
+     ON CONFLICT (session) DO NOTHING";
+const TAKE_COMMISSION: &str =
+    "DELETE FROM app_commissions WHERE session = ?1 RETURNING installation, trigger_name";
+const OPEN_COMMISSIONS: &str = "SELECT session FROM app_commissions ORDER BY created_at, session";
+
+const UNBIND_ALL: &str = "DELETE FROM app_bindings WHERE installation = ?1";
+const BIND: &str = "INSERT INTO app_bindings (installation, role, service, connection, label, \
+     identity, granted_methods, revision, granted_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) \
+     ON CONFLICT (installation, role) DO UPDATE SET service = excluded.service, \
+     connection = excluded.connection, label = excluded.label, identity = excluded.identity, \
+     granted_methods = excluded.granted_methods, revision = excluded.revision, \
+     granted_at = excluded.granted_at";
+const SELECT_BINDINGS: &str = "SELECT role, service, connection, label, identity, \
+     granted_methods, revision, granted_at FROM app_bindings WHERE installation = ?1 ORDER BY role";
+const OTHER_REVISION_BOUND: &str =
+    "SELECT revision FROM app_bindings WHERE installation = ?1 AND revision != ?2 LIMIT 1";
+const APPROVE_UI_TOOL: &str = "INSERT INTO app_ui_approvals (installation, tool, fingerprint, \
+     approved_at) VALUES (?1, ?2, ?3, ?4) ON CONFLICT (installation, tool) DO UPDATE SET \
+     fingerprint = excluded.fingerprint, approved_at = excluded.approved_at";
+const SELECT_UI_APPROVAL: &str =
+    "SELECT fingerprint FROM app_ui_approvals WHERE installation = ?1 AND tool = ?2";
+
+text_enum!(Principal as "app run principal" {
+    Session = "session",
+    Device = "device",
+    CommandLine = "command_line",
+    Trigger = "trigger",
+});
+
+text_enum!(RunStatus as "app run status" {
+    Started = "started",
+    Completed = "completed",
+    Failed = "failed",
+    Refused = "refused",
+});
+
+text_enum!(OccurrenceStatus as "app occurrence status" {
+    Pending = "pending",
+    Leased = "leased",
+    Started = "started",
+    Completed = "completed",
+    Failed = "failed",
+    Refused = "refused",
+    Skipped = "skipped",
+    Limited = "limited",
+});
+
+text_enum!(OccurrenceKind as "app occurrence kind" {
+    Schedule = "schedule",
+    Webhook = "webhook",
+    Commission = "commission",
+});
+
+/// How a run ended, as its caller reports it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunEnd {
+    Completed,
+    Failed,
+    Refused,
+}
+
+impl From<RunEnd> for RunStatus {
+    fn from(end: RunEnd) -> Self {
+        match end {
+            RunEnd::Completed => Self::Completed,
+            RunEnd::Failed => Self::Failed,
+            RunEnd::Refused => Self::Refused,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Installation {
+    pub id: AppId,
+    pub name: String,
+    /// The version of the app's state layout, which the app's own migrations
+    /// move forward.
+    pub state_version: u64,
+    /// Unix milliseconds.
+    pub created_at: u64,
+    /// Unix milliseconds.
+    pub updated_at: u64,
+    /// Moves with every state write that commits.
+    pub state_clock: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StateEntry {
+    /// JSON text.
+    pub value: String,
+    /// The installation's state clock when the key was last written. Every
+    /// write and delete of the installation's state advances the clock, so a
+    /// revision is never given twice, even to a key deleted and written again.
+    pub revision: u64,
+}
+
+/// What a state write needs to find before it applies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Expect {
+    Any,
+    Absent,
+    /// The key's entry is at this revision. Revisions grow across the whole
+    /// installation, not per key, so one names a single write of the key.
+    Revision(u64),
+}
+
+impl Expect {
+    fn admits(self, found: Option<u64>) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Absent => found.is_none(),
+            Self::Revision(revision) => found == Some(revision),
+        }
+    }
+}
+
+impl fmt::Display for Expect {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Any => formatter.write_str("any revision"),
+            Self::Absent => formatter.write_str("no entry"),
+            Self::Revision(revision) => write!(formatter, "revision {revision}"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StateWrite {
+    pub key: String,
+    /// JSON text, or `None` to delete the key.
+    pub value: Option<String>,
+    pub expect: Expect,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunStart<'a> {
+    pub installation: AppId,
+    /// The digest of the source revision the call runs.
+    pub revision: &'a str,
+    pub tool: &'a str,
+    pub principal: Principal,
+    /// The session id, device id or trigger name the principal is.
+    pub principal_id: Option<&'a str>,
+    pub input_digest: Option<&'a str>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunFinish {
+    pub status: RunEnd,
+    /// JSON text, already redacted.
+    pub effects: Option<String>,
+    /// JSON text: a summary of the result, or the error.
+    pub outcome: Option<String>,
+    /// Applied in order, whatever the status, unless one is refused.
+    pub writes: Vec<StateWrite>,
+    /// The installation's state version the call ran against. When the
+    /// installation has moved on since, no write applies.
+    pub state_version: u64,
+}
+
+/// Why a run's state writes were refused. The run is finished as failed
+/// with this as its outcome, and none of its writes apply.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum StateRefusal {
+    #[error(
+        "state key {key:?} expected {expected} but found {}",
+        found.map_or(Expect::Absent, Expect::Revision)
+    )]
+    Conflict {
+        key: String,
+        expected: Expect,
+        found: Option<u64>,
+    },
+    #[error(
+        "state would take {would_use} bytes of keys and values, over the app's limit of {limit}"
+    )]
+    OverLimit { would_use: u64, limit: u64 },
+    #[error(
+        "the app's state moved to version {found} while the call ran against version {expected}"
+    )]
+    StateVersion { expected: u64, found: u64 },
+}
+
+impl StateRefusal {
+    fn outcome(&self) -> String {
+        let message = self.to_string();
+        match self {
+            Self::Conflict { key, found, .. } => json!({
+                "error": CONFLICT_ERROR, "message": message, "key": key, "found_revision": found,
+            }),
+            Self::OverLimit { would_use, limit } => json!({
+                "error": LIMIT_ERROR, "message": message, "would_use": would_use, "limit": limit,
+            }),
+            Self::StateVersion { expected, found } => json!({
+                "error": STATE_VERSION_ERROR, "message": message, "expected": expected, "found": found,
+            }),
+        }
+        .to_string()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FinishOutcome {
+    /// Every write applied and the run took the status its caller gave.
+    Applied,
+    /// No write applied and the run finished as failed.
+    Refused(StateRefusal),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunRecord {
+    pub id: AppRunId,
+    pub installation: AppId,
+    pub revision: String,
+    pub tool: String,
+    pub principal: Principal,
+    pub principal_id: Option<String>,
+    pub status: RunStatus,
+    pub input_digest: Option<String>,
+    pub effects: Option<String>,
+    pub outcome: Option<String>,
+    /// Unix milliseconds.
+    pub started_at: u64,
+    /// Unix milliseconds, `None` while the run is started.
+    pub finished_at: Option<u64>,
+    /// The key of the trigger occurrence the run is for.
+    pub occurrence: Option<String>,
+}
+
+/// A trigger occurrence to record: one scheduled instant or one webhook delivery.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewOccurrence<'a> {
+    pub installation: AppId,
+    pub trigger: &'a str,
+    pub kind: OccurrenceKind,
+    /// The fingerprint of the trigger definition that admitted it; a run starts only while
+    /// that definition is still active.
+    pub definition: &'a str,
+    /// Unique per installation and trigger, so an occurrence is recorded once.
+    pub key: &'a str,
+    /// Unix milliseconds.
+    pub scheduled_for: u64,
+    /// `Pending` to run it, `Skipped` to note it without running it.
+    pub status: OccurrenceStatus,
+    /// JSON text the handler receives, kept until the run starts.
+    pub event: Option<&'a str>,
+    pub detail: Option<&'a str>,
+}
+
+/// An occurrence this holder leased to run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClaimedOccurrence {
+    pub id: i64,
+    pub installation: AppId,
+    pub app: String,
+    pub trigger: String,
+    pub kind: OccurrenceKind,
+    pub definition: String,
+    pub key: String,
+    /// Unix milliseconds.
+    pub scheduled_for: u64,
+    /// JSON text.
+    pub event: Option<String>,
+}
+
+/// What one claim leased.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Claim {
+    pub occurrences: Vec<ClaimedOccurrence>,
+    /// The claim read as many rows as it was allowed, failed ones included, so more may wait.
+    pub full: bool,
+}
+
+/// How many runs of one trigger may start in a rolling window that ends at `now`: the
+/// half-open interval `(now - window_ms, now]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Budget {
+    /// Unix milliseconds.
+    pub now: u64,
+    pub window_ms: u64,
+    pub runs: u32,
+}
+
+/// What became of a webhook delivery offered to the ledger.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Admission {
+    Accepted,
+    /// An occurrence of the trigger has the key already.
+    Duplicate,
+    /// The runs started in the window and the occurrences waiting to run fill the budget.
+    Limited,
+}
+
+/// A leased occurrence about to start its run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TriggerStart<'a> {
+    pub occurrence: i64,
+    pub holder: &'a str,
+    pub budget: Budget,
+    /// Why the occurrence settles as limited when the budget is spent.
+    pub limited: &'a str,
+}
+
+/// What starting a leased occurrence came to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Started {
+    Run(AppRunId),
+    /// The trigger started its budget of runs in the window; the occurrence settled as limited.
+    Limited,
+}
+
+/// An occurrence as the ledger lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OccurrenceRecord {
+    pub trigger: String,
+    pub key: String,
+    /// Unix milliseconds.
+    pub scheduled_for: u64,
+    pub status: OccurrenceStatus,
+    pub detail: Option<String>,
+    pub run: Option<AppRunId>,
+    /// Unix milliseconds.
+    pub created_at: u64,
+    pub updated_at: u64,
+}
+
+/// How long a lease holds and how often an occurrence may be leased before it fails.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeaseTerms<'a> {
+    pub holder: &'a str,
+    /// Unix milliseconds.
+    pub now: u64,
+    pub lease_ms: u64,
+    pub max_attempts: u32,
+}
+
+/// The occurrence that reports how a commissioned session's first turn ended, keyed by the
+/// session, under the name of the trigger that commissioned it, so its run counts against that
+/// trigger's budget, with `definition`, recorded for `at`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommissionEnd<'a> {
+    pub session: &'a str,
+    pub definition: &'a str,
+    pub at: u64,
+}
+
+/// One of an app's roles bound to one of the user's connections, and what
+/// the user granted it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppBinding {
+    pub role: String,
+    /// The integration the role names, such as `jira`.
+    pub service: String,
+    /// The connection's id.
+    pub connection: String,
+    /// How the connection is shown, such as its host.
+    pub label: String,
+    /// The user the connection signed in as when the role was bound, empty when the service
+    /// named none.
+    pub identity: String,
+    /// The HTTP methods granted, such as `["GET", "HEAD"]`.
+    pub methods: Vec<String>,
+    /// The revision active when the grant was made.
+    pub revision: String,
+    /// Unix milliseconds; set when the binding is written.
+    pub granted_at: u64,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum AppError {
+    #[error(transparent)]
+    Storage(#[from] SessionError),
+    #[error("an app named {0:?} is already installed")]
+    NameTaken(String),
+    #[error("app {0} is not installed")]
+    NotInstalled(AppId),
+    #[error("app run {0} is not in the ledger")]
+    RunNotFound(AppRunId),
+    #[error("app run {run} already finished as {status}")]
+    AlreadyFinished { run: AppRunId, status: RunStatus },
+    #[error("app binding {role} holds unreadable methods: {reason}")]
+    InvalidBinding { role: String, reason: String },
+    #[error(
+        "the app's roles are bound for revision {bound}, not {expected}: read apps.list() and bind again"
+    )]
+    BoundElsewhere { expected: String, bound: String },
+    #[error("trigger occurrence {0} is no longer leased to this scheduler")]
+    LeaseLost(i64),
+}
+
+impl From<rusqlite::Error> for AppError {
+    fn from(error: rusqlite::Error) -> Self {
+        Self::Storage(error.into())
+    }
+}
+
+impl SessionDatabase {
+    pub fn install_app(&self, name: &str) -> Result<AppId, AppError> {
+        let id = AppId::generate();
+        let inserted = self.connection().prepare_cached(INSTALL)?.execute(params![
+            id.as_bytes().as_slice(),
+            name,
+            now()?
+        ])?;
+        if inserted == 0 {
+            return Err(AppError::NameTaken(name.to_owned()));
+        }
+        Ok(id)
+    }
+
+    pub fn app_installation(&self, name: &str) -> Result<Option<Installation>, AppError> {
+        let mut statement = self.connection().prepare_cached(SELECT_INSTALLATION)?;
+        let mut rows = statement.query([name])?;
+        rows.next()?.map(installation_from_row).transpose()
+    }
+
+    /// Every installed app, by name.
+    pub fn app_installations(&self) -> Result<Vec<Installation>, AppError> {
+        let mut statement = self.connection().prepare_cached(SELECT_INSTALLATIONS)?;
+        let mut rows = statement.query([])?;
+        let mut installations = Vec::new();
+        while let Some(row) = rows.next()? {
+            installations.push(installation_from_row(row)?);
+        }
+        Ok(installations)
+    }
+
+    /// Removes the app with its state and its run ledger.
+    pub fn uninstall_app(&self, app: AppId) -> Result<(), AppError> {
+        let deleted = self
+            .connection()
+            .prepare_cached(UNINSTALL)?
+            .execute([app.as_bytes().as_slice()])?;
+        if deleted == 0 {
+            return Err(AppError::NotInstalled(app));
+        }
+        Ok(())
+    }
+
+    /// Moves the app's state version up to `version` unless it is there
+    /// already, never down, and returns the version it holds after.
+    pub fn raise_app_state_version(&self, app: AppId, version: u64) -> Result<u64, AppError> {
+        self.connection()
+            .prepare_cached(RAISE_STATE_VERSION)?
+            .execute(params![
+                app.as_bytes().as_slice(),
+                to_i64(version, STATE_VERSION_FIELD)?,
+                now()?
+            ])?;
+        state_version(self.connection(), app)
+    }
+
+    pub fn app_state_get(&self, app: AppId, key: &str) -> Result<Option<StateEntry>, AppError> {
+        let mut statement = self.connection().prepare_cached(STATE_GET)?;
+        let mut rows = statement.query(params![app.as_bytes().as_slice(), key])?;
+        rows.next()?
+            .map(|row| state_entry_from_row(row, 0))
+            .transpose()
+    }
+
+    /// Up to `limit` entries whose keys start with `prefix`, taken literally,
+    /// in key order and after the key `after` when one is given.
+    pub fn app_state_list(
+        &self,
+        app: AppId,
+        prefix: &str,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<(String, StateEntry)>, AppError> {
+        let (sql, lower) = match after {
+            Some(after) if after >= prefix => (STATE_LIST_AFTER, after),
+            _ => (STATE_LIST_FROM, prefix),
+        };
+        // SQLite orders every text below every blob.
+        let upper = prefix_successor(prefix).map_or(SqlValue::Blob(Vec::new()), SqlValue::Text);
+        let mut statement = self.connection().prepare_cached(sql)?;
+        let mut rows = statement.query(params![
+            app.as_bytes().as_slice(),
+            lower,
+            upper,
+            to_i64(limit, LIMIT_FIELD)?
+        ])?;
+        let mut entries = Vec::new();
+        while let Some(row) = rows.next()? {
+            entries.push((row.get(0)?, state_entry_from_row(row, 1)?));
+        }
+        Ok(entries)
+    }
+
+    /// The UTF-8 bytes of every key and value the app stores, which its
+    /// limit bounds.
+    pub fn app_state_usage(&self, app: AppId) -> Result<u64, AppError> {
+        Ok(state_usage(self.connection(), app)?)
+    }
+
+    /// Records a call as started, before it does anything.
+    pub fn begin_app_run(&self, start: RunStart<'_>) -> Result<AppRunId, AppError> {
+        begin_run(self.connection(), &start, now()?)
+    }
+
+    /// Applies the run's state writes and finishes it in one transaction. A
+    /// write whose expectation fails, writes that grow the state over
+    /// `limit_bytes`, or a state version moved on since the call started,
+    /// apply nothing and finish the run as failed instead.
+    pub fn finish_app_run(
+        &self,
+        run: AppRunId,
+        finish: RunFinish,
+        limit_bytes: u64,
+    ) -> Result<FinishOutcome, AppError> {
+        let now = now()?;
+        let mut transaction =
+            Transaction::new_unchecked(self.connection(), TransactionBehavior::Immediate)?;
+        let (installation, status) = run_state(&transaction, run)?;
+        if status != RunStatus::Started {
+            return Err(AppError::AlreadyFinished { run, status });
+        }
+        let found = state_version(&transaction, installation)?;
+        let savepoint = transaction.savepoint()?;
+        let refusal = match found == finish.state_version {
+            true => apply_writes(&savepoint, installation, &finish.writes, limit_bytes, now)?,
+            false => Some(StateRefusal::StateVersion {
+                expected: finish.state_version,
+                found,
+            }),
+        };
+        let (status, outcome) = match &refusal {
+            None => {
+                savepoint.commit()?;
+                (RunStatus::from(finish.status), finish.outcome)
+            }
+            Some(refusal) => {
+                // A savepoint that finishes uncommitted rolls back.
+                savepoint.finish()?;
+                (RunStatus::Failed, Some(refusal.outcome()))
+            }
+        };
+        transaction.prepare_cached(FINISH_RUN)?.execute(params![
+            run.as_bytes().as_slice(),
+            status.as_str(),
+            finish.effects,
+            outcome,
+            now
+        ])?;
+        transaction.prepare_cached(RECEIPT)?.execute(params![
+            run.as_bytes().as_slice(),
+            status.as_str(),
+            now
+        ])?;
+        transaction.commit()?;
+        Ok(refusal.map_or(FinishOutcome::Applied, FinishOutcome::Refused))
+    }
+
+    /// Replaces every binding of the app with `bindings`, in one transaction.
+    pub fn set_app_bindings(&self, app: AppId, bindings: &[AppBinding]) -> Result<(), AppError> {
+        let now = now()?;
+        let transaction =
+            Transaction::new_unchecked(self.connection(), TransactionBehavior::Immediate)?;
+        transaction
+            .prepare_cached(UNBIND_ALL)?
+            .execute([app.as_bytes().as_slice()])?;
+        for binding in bindings {
+            bind(&transaction, app, binding, now)?;
+        }
+        transaction.commit()?;
+        Ok(())
+    }
+
+    /// Binds one role, in place of any binding it had, unless a role of the app is bound for
+    /// another revision than `binding`'s: a publish or rollback since rebound them all.
+    pub fn bind_app_role(&self, app: AppId, binding: &AppBinding) -> Result<(), AppError> {
+        let now = now()?;
+        let transaction =
+            Transaction::new_unchecked(self.connection(), TransactionBehavior::Immediate)?;
+        let bound: Option<String> = transaction
+            .prepare_cached(OTHER_REVISION_BOUND)?
+            .query_row(
+                params![app.as_bytes().as_slice(), binding.revision],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(bound) = bound {
+            return Err(AppError::BoundElsewhere {
+                expected: binding.revision.clone(),
+                bound,
+            });
+        }
+        bind(&transaction, app, binding, now)?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    /// The app's bindings, by role.
+    pub fn app_bindings(&self, app: AppId) -> Result<Vec<AppBinding>, AppError> {
+        let mut statement = self.connection().prepare_cached(SELECT_BINDINGS)?;
+        let mut rows = statement.query([app.as_bytes().as_slice()])?;
+        let mut bindings = Vec::new();
+        while let Some(row) = rows.next()? {
+            let role: String = row.get(0)?;
+            let methods: String = row.get(5)?;
+            let methods =
+                serde_json::from_str(&methods).map_err(|error| AppError::InvalidBinding {
+                    role: role.clone(),
+                    reason: error.to_string(),
+                })?;
+            bindings.push(AppBinding {
+                role,
+                service: row.get(1)?,
+                connection: row.get(2)?,
+                label: row.get(3)?,
+                identity: row.get(4)?,
+                methods,
+                revision: row.get(6)?,
+                granted_at: from_i64(row.get(7)?, GRANTED_AT_FIELD)?,
+            });
+        }
+        Ok(bindings)
+    }
+
+    /// Remembers that the user approved the web UI calling `tool` of the app
+    /// as long as the tool and the app's authority match `fingerprint`.
+    pub fn approve_app_ui_tool(
+        &self,
+        app: AppId,
+        tool: &str,
+        fingerprint: &str,
+    ) -> Result<(), AppError> {
+        self.connection()
+            .prepare_cached(APPROVE_UI_TOOL)?
+            .execute(params![
+                app.as_bytes().as_slice(),
+                tool,
+                fingerprint,
+                now()?
+            ])?;
+        Ok(())
+    }
+
+    /// The fingerprint the web UI's calls of `tool` were last approved for.
+    pub fn app_ui_approval(&self, app: AppId, tool: &str) -> Result<Option<String>, AppError> {
+        Ok(self
+            .connection()
+            .prepare_cached(SELECT_UI_APPROVAL)?
+            .query_row(params![app.as_bytes().as_slice(), tool], |row| row.get(0))
+            .optional()?)
+    }
+
+    /// Records an occurrence unless one of its trigger has the same key. Whether it was new.
+    pub fn record_app_occurrence(&self, occurrence: NewOccurrence<'_>) -> Result<bool, AppError> {
+        record_occurrence(self.connection(), &occurrence, now()?)
+    }
+
+    /// Records a webhook delivery to run unless its trigger has an occurrence with the same key,
+    /// which makes it a duplicate whatever the budget, or the trigger's runs started in the
+    /// budget's window and its occurrences still waiting fill the budget. One transaction.
+    pub fn admit_app_delivery(
+        &self,
+        occurrence: NewOccurrence<'_>,
+        budget: &Budget,
+    ) -> Result<Admission, AppError> {
+        let now = now()?;
+        let transaction =
+            Transaction::new_unchecked(self.connection(), TransactionBehavior::Immediate)?;
+        let app = occurrence.installation.as_bytes();
+        let exists: bool = transaction.prepare_cached(OCCURRENCE_EXISTS)?.query_row(
+            params![app.as_slice(), occurrence.trigger, occurrence.key],
+            |row| row.get(0),
+        )?;
+        if exists {
+            return Ok(Admission::Duplicate);
+        }
+        let waiting = count(
+            &transaction,
+            COUNT_WAITING,
+            params![app.as_slice(), occurrence.trigger],
+        )?;
+        let spent = started_in(
+            &transaction,
+            occurrence.installation,
+            occurrence.trigger,
+            budget,
+        )?;
+        if spent.saturating_add(waiting) >= u64::from(budget.runs) {
+            return Ok(Admission::Limited);
+        }
+        let admitted = match record_occurrence(&transaction, &occurrence, now)? {
+            true => Admission::Accepted,
+            false => Admission::Duplicate,
+        };
+        transaction.commit()?;
+        Ok(admitted)
+    }
+
+    /// The latest instant a schedule occurrence of the trigger was recorded for, in unix
+    /// milliseconds.
+    pub fn app_occurrence_cursor(
+        &self,
+        app: AppId,
+        trigger: &str,
+    ) -> Result<Option<u64>, AppError> {
+        let latest: Option<i64> = self
+            .connection()
+            .prepare_cached(OCCURRENCE_CURSOR)?
+            .query_row(params![app.as_bytes().as_slice(), trigger], |row| {
+                row.get(0)
+            })?;
+        Ok(latest
+            .map(|latest| from_i64(latest, SCHEDULED_FOR_FIELD))
+            .transpose()?)
+    }
+
+    /// Leases up to `limit` occurrences waiting to run, the earliest first, to `terms.holder`:
+    /// pending ones and those whose lease expired before their run started. One leased
+    /// `max_attempts` times already fails instead. A started run is never leased again. Only a
+    /// read runs while nothing waits, so an idle claim never takes the write lock.
+    pub fn claim_app_occurrences(
+        &self,
+        terms: &LeaseTerms<'_>,
+        limit: usize,
+    ) -> Result<Claim, AppError> {
+        let now = to_i64(terms.now, CLOCK_FIELD)?;
+        let waiting: bool = self
+            .connection()
+            .prepare_cached(ANY_CLAIMABLE)?
+            .query_row([now], |row| row.get(0))?;
+        if !waiting {
+            return Ok(Claim::default());
+        }
+        let expires = to_i64(terms.now.saturating_add(terms.lease_ms), CLOCK_FIELD)?;
+        let transaction =
+            Transaction::new_unchecked(self.connection(), TransactionBehavior::Immediate)?;
+        let mut claimed = Vec::new();
+        let mut exhausted = Vec::new();
+        {
+            let mut statement = transaction.prepare_cached(CLAIMABLE)?;
+            let mut rows = statement.query(params![now, to_i64(limit, LIMIT_FIELD)?])?;
+            while let Some(row) = rows.next()? {
+                let id: i64 = row.get(0)?;
+                let attempts: i64 = row.get(9)?;
+                if attempts >= i64::from(terms.max_attempts) {
+                    exhausted.push(id);
+                    continue;
+                }
+                claimed.push(ClaimedOccurrence {
+                    id,
+                    installation: id_from_row(row, 1)?,
+                    app: row.get(2)?,
+                    trigger: row.get(3)?,
+                    kind: parse_column(row, 4, OCCURRENCE_KIND_FIELD)?,
+                    definition: row.get(5)?,
+                    key: row.get(6)?,
+                    scheduled_for: from_i64(row.get(7)?, SCHEDULED_FOR_FIELD)?,
+                    event: row.get(8)?,
+                });
+            }
+        }
+        let full = claimed.len() + exhausted.len() >= limit;
+        for id in exhausted {
+            transaction
+                .prepare_cached(SETTLE_EXHAUSTED)?
+                .execute(params![
+                    id,
+                    OccurrenceStatus::Failed.as_str(),
+                    LEASES_EXHAUSTED,
+                    now
+                ])?;
+        }
+        for occurrence in &claimed {
+            transaction.prepare_cached(LEASE)?.execute(params![
+                occurrence.id,
+                terms.holder,
+                expires,
+                now
+            ])?;
+        }
+        transaction.commit()?;
+        Ok(Claim {
+            occurrences: claimed,
+            full,
+        })
+    }
+
+    /// Records a call of a trigger's handler as started, and its leased occurrence as started
+    /// by it at `start.budget.now`, in one transaction: a crash after this leaves both started,
+    /// and neither is ever run again. When the trigger started its budget of runs in the
+    /// window already, the occurrence settles as limited instead and no run starts.
+    pub fn begin_app_trigger_run(
+        &self,
+        run: RunStart<'_>,
+        start: &TriggerStart<'_>,
+    ) -> Result<Started, AppError> {
+        let now = now()?;
+        let transaction =
+            Transaction::new_unchecked(self.connection(), TransactionBehavior::Immediate)?;
+        let held: Option<(String, Option<String>, String)> = transaction
+            .prepare_cached(HELD_LEASE)?
+            .query_row([start.occurrence], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
+            .optional()?;
+        let leased = OccurrenceStatus::Leased.as_str();
+        let Some((_, _, trigger)) =
+            held.filter(|(status, by, _)| status == leased && by.as_deref() == Some(start.holder))
+        else {
+            return Err(AppError::LeaseLost(start.occurrence));
+        };
+        let budget = &start.budget;
+        if started_in(&transaction, run.installation, &trigger, budget)? >= u64::from(budget.runs) {
+            transaction.prepare_cached(SETTLE_LEASED)?.execute(params![
+                start.occurrence,
+                start.holder,
+                OccurrenceStatus::Limited.as_str(),
+                start.limited,
+                now
+            ])?;
+            transaction.commit()?;
+            return Ok(Started::Limited);
+        }
+        let id = begin_run(&transaction, &run, now)?;
+        transaction
+            .prepare_cached(START_OCCURRENCE)?
+            .execute(params![
+                start.occurrence,
+                id.as_bytes().as_slice(),
+                to_i64(budget.now, CLOCK_FIELD)?,
+                now
+            ])?;
+        transaction.commit()?;
+        Ok(Started::Run(id))
+    }
+
+    /// Ends an occurrence `holder` leased and started no run for, as skipped or failed, saying
+    /// why. Whether `holder` still held it.
+    pub fn settle_app_occurrence(
+        &self,
+        occurrence: i64,
+        holder: &str,
+        status: OccurrenceStatus,
+        detail: &str,
+    ) -> Result<bool, AppError> {
+        let settled = self
+            .connection()
+            .prepare_cached(SETTLE_LEASED)?
+            .execute(params![occurrence, holder, status.as_str(), detail, now()?])?;
+        Ok(settled == 1)
+    }
+
+    /// Deletes the settled occurrences of schedules and commissions recorded and started before
+    /// `before`, in unix milliseconds, but the latest schedule occurrence of each trigger, which
+    /// the catch-up reads.
+    /// Webhook occurrences stay: their keys keep a replayed delivery from running again. How
+    /// many went.
+    pub fn prune_app_occurrences(&self, before: u64) -> Result<usize, AppError> {
+        Ok(self
+            .connection()
+            .prepare_cached(PRUNE_SETTLED)?
+            .execute([to_i64(before, CLOCK_FIELD)?])?)
+    }
+
+    /// Records that a handler of `app`'s `trigger` commissioned `session`. Whether it was new.
+    pub fn record_app_commission(
+        &self,
+        app: AppId,
+        trigger: &str,
+        session: &str,
+    ) -> Result<bool, AppError> {
+        let recorded = self
+            .connection()
+            .prepare_cached(RECORD_COMMISSION)?
+            .execute(params![session, app.as_bytes().as_slice(), trigger, now()?])?;
+        Ok(recorded == 1)
+    }
+
+    /// Takes the commission of `end.session` and records the occurrence that reports how its
+    /// turn ended, under the trigger that commissioned it and with the event `event` writes for
+    /// that trigger, in one transaction. Whether the session was a commission still open.
+    pub fn finish_app_commission(
+        &self,
+        end: &CommissionEnd<'_>,
+        event: impl FnOnce(&str) -> String,
+    ) -> Result<bool, AppError> {
+        let now = now()?;
+        let transaction =
+            Transaction::new_unchecked(self.connection(), TransactionBehavior::Immediate)?;
+        let taken: Option<(AppId, String)> = {
+            let mut statement = transaction.prepare_cached(TAKE_COMMISSION)?;
+            let mut rows = statement.query([end.session])?;
+            match rows.next()? {
+                Some(row) => Some((id_from_row(row, 0)?, row.get(1)?)),
+                None => None,
+            }
+        };
+        let Some((installation, trigger)) = taken else {
+            return Ok(false);
+        };
+        let event = event(&trigger);
+        record_occurrence(
+            &transaction,
+            &NewOccurrence {
+                installation,
+                trigger: &trigger,
+                kind: OccurrenceKind::Commission,
+                definition: end.definition,
+                key: end.session,
+                scheduled_for: end.at,
+                status: OccurrenceStatus::Pending,
+                event: Some(&event),
+                detail: None,
+            },
+            now,
+        )?;
+        transaction.commit()?;
+        Ok(true)
+    }
+
+    /// The sessions commissioned whose first turn has not been reported, the oldest first.
+    pub fn open_app_commissions(&self) -> Result<Vec<String>, AppError> {
+        let mut statement = self.connection().prepare_cached(OPEN_COMMISSIONS)?;
+        let sessions = statement.query_map([], |row| row.get(0))?;
+        Ok(sessions.collect::<Result<_, _>>()?)
+    }
+
+    /// Up to `limit` of the app's occurrences, the latest first.
+    pub fn app_occurrences(
+        &self,
+        app: AppId,
+        limit: usize,
+    ) -> Result<Vec<OccurrenceRecord>, AppError> {
+        let mut statement = self.connection().prepare_cached(SELECT_OCCURRENCES)?;
+        let mut rows = statement.query(params![
+            app.as_bytes().as_slice(),
+            to_i64(limit, LIMIT_FIELD)?
+        ])?;
+        let mut occurrences = Vec::new();
+        while let Some(row) = rows.next()? {
+            occurrences.push(OccurrenceRecord {
+                trigger: row.get(0)?,
+                key: row.get(1)?,
+                scheduled_for: from_i64(row.get(2)?, SCHEDULED_FOR_FIELD)?,
+                status: parse_column(row, 3, OCCURRENCE_STATUS_FIELD)?,
+                detail: row.get(4)?,
+                run: row
+                    .get::<_, Option<Vec<u8>>>(5)?
+                    .map(|_| id_from_row(row, 5))
+                    .transpose()?,
+                created_at: from_i64(row.get(6)?, CLOCK_FIELD)?,
+                updated_at: from_i64(row.get(7)?, CLOCK_FIELD)?,
+            });
+        }
+        Ok(occurrences)
+    }
+
+    /// Up to `limit` of the app's runs, newest first, before the run `before`
+    /// when one is given.
+    pub fn app_runs(
+        &self,
+        app: AppId,
+        before: Option<AppRunId>,
+        limit: usize,
+    ) -> Result<Vec<RunRecord>, AppError> {
+        let mut statement = self.connection().prepare_cached(SELECT_RUNS)?;
+        let mut rows = statement.query(params![
+            app.as_bytes().as_slice(),
+            before.as_ref().map(|run| run.as_bytes().as_slice()),
+            to_i64(limit, LIMIT_FIELD)?
+        ])?;
+        let mut runs = Vec::new();
+        while let Some(row) = rows.next()? {
+            runs.push(RunRecord {
+                id: id_from_row(row, 0)?,
+                installation: id_from_row(row, 1)?,
+                revision: row.get(2)?,
+                tool: row.get(3)?,
+                principal: parse_column(row, 4, PRINCIPAL_FIELD)?,
+                principal_id: row.get(5)?,
+                status: parse_column(row, 6, STATUS_FIELD)?,
+                input_digest: row.get(7)?,
+                effects: row.get(8)?,
+                outcome: row.get(9)?,
+                started_at: from_i64(row.get(10)?, STARTED_AT_FIELD)?,
+                finished_at: row
+                    .get::<_, Option<i64>>(11)?
+                    .map(|at| from_i64(at, FINISHED_AT_FIELD))
+                    .transpose()?,
+                occurrence: row.get(12)?,
+            });
+        }
+        Ok(runs)
+    }
+}
+
+fn begin_run(
+    connection: &Connection,
+    start: &RunStart<'_>,
+    now: i64,
+) -> Result<AppRunId, AppError> {
+    let id = AppRunId::generate();
+    let inserted = connection.prepare_cached(BEGIN_RUN)?.execute(params![
+        id.as_bytes().as_slice(),
+        start.installation.as_bytes().as_slice(),
+        start.revision,
+        start.tool,
+        start.principal.as_str(),
+        start.principal_id,
+        start.input_digest,
+        now
+    ])?;
+    if inserted == 0 {
+        return Err(AppError::NotInstalled(start.installation));
+    }
+    Ok(id)
+}
+
+fn record_occurrence(
+    connection: &Connection,
+    occurrence: &NewOccurrence<'_>,
+    now: i64,
+) -> Result<bool, AppError> {
+    let inserted = connection
+        .prepare_cached(RECORD_OCCURRENCE)?
+        .execute(params![
+            occurrence.installation.as_bytes().as_slice(),
+            occurrence.trigger,
+            occurrence.kind.as_str(),
+            occurrence.definition,
+            occurrence.key,
+            to_i64(occurrence.scheduled_for, SCHEDULED_FOR_FIELD)?,
+            occurrence.status.as_str(),
+            occurrence.event,
+            occurrence.detail,
+            now
+        ])?;
+    Ok(inserted == 1)
+}
+
+/// The runs of the trigger started inside the budget's window.
+fn started_in(
+    connection: &Connection,
+    app: AppId,
+    trigger: &str,
+    budget: &Budget,
+) -> Result<u64, AppError> {
+    count(
+        connection,
+        COUNT_STARTED,
+        params![
+            app.as_bytes().as_slice(),
+            trigger,
+            to_i64(budget.now.saturating_sub(budget.window_ms), CLOCK_FIELD)?,
+            to_i64(budget.now, CLOCK_FIELD)?
+        ],
+    )
+}
+
+fn count(connection: &Connection, query: &str, params: impl Params) -> Result<u64, AppError> {
+    let count: i64 = connection
+        .prepare_cached(query)?
+        .query_row(params, |row| row.get(0))?;
+    Ok(from_i64(count, LIMIT_FIELD)?)
+}
+
+fn bind(
+    connection: &Connection,
+    app: AppId,
+    binding: &AppBinding,
+    now: i64,
+) -> Result<(), AppError> {
+    let methods =
+        serde_json::to_string(&binding.methods).map_err(|error| AppError::InvalidBinding {
+            role: binding.role.clone(),
+            reason: error.to_string(),
+        })?;
+    connection.prepare_cached(BIND)?.execute(params![
+        app.as_bytes().as_slice(),
+        binding.role,
+        binding.service,
+        binding.connection,
+        binding.label,
+        binding.identity,
+        methods,
+        binding.revision,
+        now
+    ])?;
+    Ok(())
+}
+
+fn now() -> Result<i64, SessionError> {
+    to_i64(now_millis(), CLOCK_FIELD)
+}
+
+fn installation_from_row(row: &Row<'_>) -> Result<Installation, AppError> {
+    Ok(Installation {
+        id: id_from_row(row, 0)?,
+        name: row.get(1)?,
+        state_version: from_i64(row.get(2)?, STATE_VERSION_FIELD)?,
+        created_at: from_i64(row.get(3)?, INSTALLED_AT_FIELD)?,
+        updated_at: from_i64(row.get(4)?, INSTALLATION_UPDATED_AT_FIELD)?,
+        state_clock: from_i64(row.get(5)?, STATE_CLOCK_FIELD)?,
+    })
+}
+
+fn state_entry_from_row(row: &Row<'_>, first: usize) -> Result<StateEntry, AppError> {
+    Ok(StateEntry {
+        value: row.get(first)?,
+        revision: from_i64(row.get(first + 1)?, REVISION_FIELD)?,
+    })
+}
+
+fn state_usage(connection: &Connection, app: AppId) -> Result<u64, SessionError> {
+    let usage = connection
+        .prepare_cached(STATE_USAGE)?
+        .query_row([app.as_bytes().as_slice()], |row| row.get(0))?;
+    from_i64(usage, USAGE_FIELD)
+}
+
+fn state_version(connection: &Connection, app: AppId) -> Result<u64, AppError> {
+    let version: Option<i64> = connection
+        .prepare_cached(SELECT_STATE_VERSION)?
+        .query_row([app.as_bytes().as_slice()], |row| row.get(0))
+        .optional()?;
+    let version = version.ok_or(AppError::NotInstalled(app))?;
+    Ok(from_i64(version, STATE_VERSION_FIELD)?)
+}
+
+fn run_state(connection: &Connection, run: AppRunId) -> Result<(AppId, RunStatus), AppError> {
+    let mut statement = connection.prepare_cached(RUN_STATE)?;
+    let mut rows = statement.query([run.as_bytes().as_slice()])?;
+    let row = rows.next()?.ok_or(AppError::RunNotFound(run))?;
+    Ok((id_from_row(row, 0)?, parse_column(row, 1, STATUS_FIELD)?))
+}
+
+/// Applies `writes` in order, stopping at the first refusal. The caller rolls
+/// back what applied before it.
+fn apply_writes(
+    connection: &Connection,
+    app: AppId,
+    writes: &[StateWrite],
+    limit_bytes: u64,
+    now: i64,
+) -> Result<Option<StateRefusal>, AppError> {
+    let app_bytes = app.as_bytes().as_slice();
+    let mut entry = connection.prepare_cached(STATE_ENTRY)?;
+    let mut tick = connection.prepare_cached(TICK_STATE_CLOCK)?;
+    let mut upsert = connection.prepare_cached(STATE_UPSERT)?;
+    let mut delete = connection.prepare_cached(STATE_DELETE)?;
+    let mut growth = 0_i64;
+    for write in writes {
+        let current: Option<(i64, i64)> = entry
+            .query_row(params![app_bytes, write.key], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .optional()?;
+        let found = current
+            .map(|(revision, _)| from_i64(revision, REVISION_FIELD))
+            .transpose()?;
+        if !write.expect.admits(found) {
+            return Ok(Some(StateRefusal::Conflict {
+                key: write.key.clone(),
+                expected: write.expect,
+                found,
+            }));
+        }
+        let key_bytes = to_i64(write.key.len(), KEY_BYTES_FIELD)?;
+        let before = current.map_or(0, |(_, value_bytes)| key_bytes + value_bytes);
+        let revision: i64 = tick.query_row([app_bytes], |row| row.get(0))?;
+        let after = match &write.value {
+            Some(value) => {
+                upsert.execute(params![app_bytes, write.key, value, revision, now])?;
+                key_bytes + to_i64(value.len(), VALUE_BYTES_FIELD)?
+            }
+            None => {
+                delete.execute(params![app_bytes, write.key])?;
+                0
+            }
+        };
+        growth += after - before;
+    }
+    if growth > 0 {
+        let would_use = state_usage(connection, app)?;
+        if would_use > limit_bytes {
+            return Ok(Some(StateRefusal::OverLimit {
+                would_use,
+                limit: limit_bytes,
+            }));
+        }
+    }
+    Ok(None)
+}
+
+/// The least string above every string that starts with `prefix`, or `None`
+/// when no string is. UTF-8 orders bytes as it orders code points, so SQLite's
+/// BINARY collation agrees.
+fn prefix_successor(prefix: &str) -> Option<String> {
+    let mut successor = prefix.to_owned();
+    while let Some(last) = successor.pop() {
+        if let Some(next) = (u32::from(last) + 1..=u32::from(char::MAX)).find_map(char::from_u32) {
+            successor.push(next);
+            return Some(successor);
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use tempfile::TempDir;
+    use test_case::test_case;
+
+    use super::*;
+    use crate::StateDir;
+
+    const NAME: &str = "weather";
+    const OTHER_NAME: &str = "notes";
+    const REVISION: &str = "sha256:0123";
+    const OTHER_REVISION: &str = "sha256:4567";
+    const TOOL: &str = "forecast";
+    const FINGERPRINT: &str = "approved-for-one-authority";
+    const OTHER_FINGERPRINT: &str = "approved-for-another-authority";
+    const TRIGGER: &str = "hourly";
+    const INPUT_DIGEST: &str = "sha256:4567";
+    const KEY: &str = "city";
+    const OTHER_KEY: &str = "units";
+    const VALUE: &str = "\"Lisbon\"";
+    const OTHER_VALUE: &str = "\"Porto\"";
+    const EFFECTS: &str = r#"[{"kind":"http","host":"api.example"}]"#;
+    const OUTCOME: &str = r#"{"ok":true}"#;
+    const LIMIT: u64 = 1024;
+    const PAGE: usize = 10;
+    const APPLIED: &str = "a finished run must apply its writes and take its status";
+    const NOTHING_APPLIED: &str = "a refused run must apply none of its writes";
+    const FAILED: &str = "a refused run must finish as failed and say why";
+    const STALE_AFTER_RECREATE: &str =
+        "a writer expecting a revision from before a delete must conflict with the recreated key";
+    const LITERAL_PREFIX: &str = "a prefix must match literally";
+    const CASCADE: &str = "uninstalling must remove the app's state, runs and bindings";
+    const ROLE: &str = "tracker";
+    const OTHER_ROLE: &str = "code";
+    const SERVICE: &str = "jira";
+    const CONNECTION: &str = "conn_01j2jxsb4pex5vsjsg42ctg1bz";
+    const LABEL: &str = "team.atlassian.net";
+    const IDENTITY: &str = "alice";
+    const OTHER_CONNECTION: &str = "conn_01j2jxsb4pex5vsjsg42ctg1c0";
+    const GET: &str = "GET";
+    const POST: &str = "POST";
+    const UNFINISHED: &str = "a run never finished must stay started and change no state";
+    const NEWEST_FIRST: &str = "runs must list newest first, paging before a run";
+    const NEVER_LOWERED: &str = "the state version must rise to a higher one and never fall";
+    const STALE_VERSION: &str =
+        "a run that started before the state version moved must apply nothing and fail";
+    const EVENT: &str = r#"{"scheduled_for":"2026-01-01T00:00:00Z"}"#;
+    const OCCURRENCE_KEY: &str = "2026-01-01T00:00:00Z";
+    const OTHER_OCCURRENCE_KEY: &str = "2026-01-01T01:00:00Z";
+    const HOLDER: &str = "serve-1";
+    const OTHER_HOLDER: &str = "serve-2";
+    const LEASE_MS: u64 = 60_000;
+    const MAX_ATTEMPTS: u32 = 2;
+    const AT: u64 = 1_000_000;
+    const RECORDED_ONCE: &str = "an occurrence must be recorded once per trigger and key";
+    const LEASE_STATE: &str = "a lease must hold until it expires, then free the occurrence";
+    const NEVER_RETRIED: &str = "an occurrence whose run started must never be claimed again";
+    const RECEIPT_ATOMIC: &str = "the occurrence must settle with the run that applied its writes";
+    const DEFINITION: &str = "sha256:definition";
+    const OTHER_TRIGGER: &str = "nightly";
+    const HOOK: &str = "pushed";
+    const PENDING_KEY: &str = "2026-01-01T02:00:00Z";
+    const WINDOW_MS: u64 = 3_600_000;
+    const LIMITED_DETAIL: &str = "the trigger started its runs for the hour";
+    const SKIPPED_DETAIL: &str = "the trigger changed";
+    const LEASE_HELD_BY_OTHER: &str =
+        "a holder whose lease ran out must neither start nor settle the occurrence";
+    const EXHAUSTED_FILL: &str = "a claim whose rows all failed still read a full batch";
+    const HALF_APPLIED: &str =
+        "a finish that failed must leave the run and its occurrence started and no state written";
+    const HALF_OPEN: &str = "a run a whole window ago no longer counts against the budget";
+    const PRUNED: &str = "pruning must delete only settled schedule occurrences before the latest";
+    const SESSION: &str = "01j2jxsb4pex5vsjsg42ctg1bz";
+    const UNDER_ITS_TRIGGER: &str =
+        "a commission's end must run under the trigger that commissioned it, outside its schedule";
+    const REPORTED_ONCE: &str = "a commission's end must be reported once";
+    const FAIL_RECEIPT: &str = "CREATE TEMP TRIGGER fail_receipt BEFORE UPDATE OF status ON main.app_occurrences \
+         WHEN NEW.status = 'completed' BEGIN SELECT RAISE(ABORT, 'injected'); END;";
+
+    fn open(temp: &TempDir) -> SessionDatabase {
+        SessionDatabase::open(&StateDir::from_path(temp.path().to_path_buf())).unwrap()
+    }
+
+    fn installed() -> (TempDir, SessionDatabase, AppId) {
+        let temp = TempDir::new().unwrap();
+        let database = open(&temp);
+        let app = database.install_app(NAME).unwrap();
+        (temp, database, app)
+    }
+
+    fn begin(database: &SessionDatabase, app: AppId) -> AppRunId {
+        database
+            .begin_app_run(RunStart {
+                installation: app,
+                revision: REVISION,
+                tool: TOOL,
+                principal: Principal::Trigger,
+                principal_id: Some(TRIGGER),
+                input_digest: Some(INPUT_DIGEST),
+            })
+            .unwrap()
+    }
+
+    fn put(key: &str, value: &str, expect: Expect) -> StateWrite {
+        StateWrite {
+            key: key.to_owned(),
+            value: Some(value.to_owned()),
+            expect,
+        }
+    }
+
+    fn remove(key: &str) -> StateWrite {
+        StateWrite {
+            key: key.to_owned(),
+            value: None,
+            expect: Expect::Any,
+        }
+    }
+
+    fn completed(writes: Vec<StateWrite>) -> RunFinish {
+        RunFinish {
+            status: RunEnd::Completed,
+            effects: Some(EFFECTS.to_owned()),
+            outcome: Some(OUTCOME.to_owned()),
+            writes,
+            state_version: 0,
+        }
+    }
+
+    fn run(
+        database: &SessionDatabase,
+        app: AppId,
+        limit_bytes: u64,
+        writes: Vec<StateWrite>,
+    ) -> FinishOutcome {
+        let run = begin(database, app);
+        database
+            .finish_app_run(run, completed(writes), limit_bytes)
+            .unwrap()
+    }
+
+    fn entry(value: &str, revision: u64) -> StateEntry {
+        StateEntry {
+            value: value.to_owned(),
+            revision,
+        }
+    }
+
+    fn entry_bytes(key: &str, value: &str) -> u64 {
+        (key.len() + value.len()) as u64
+    }
+
+    #[test]
+    fn installing_a_taken_name_is_refused() {
+        let (_temp, database, app) = installed();
+
+        let error = database.install_app(NAME).unwrap_err();
+
+        assert!(
+            matches!(&error, AppError::NameTaken(name) if name == NAME),
+            "{error}"
+        );
+        let installation = database.app_installation(NAME).unwrap().unwrap();
+        assert_eq!((installation.id, installation.state_version), (app, 0));
+    }
+
+    #[test]
+    fn installations_list_by_name_with_their_state_version() {
+        let (_temp, database, app) = installed();
+        let other = database.install_app(OTHER_NAME).unwrap();
+
+        database.raise_app_state_version(app, 3).unwrap();
+
+        let listed: Vec<_> = database
+            .app_installations()
+            .unwrap()
+            .into_iter()
+            .map(|installation| (installation.id, installation.state_version))
+            .collect();
+        assert_eq!(listed, [(other, 0), (app, 3)]);
+    }
+
+    #[test_case(3, 3 ; "raised")]
+    #[test_case(1, 2 ; "never_lowered")]
+    fn the_state_version_only_moves_up(requested: u64, expected: u64) {
+        let (_temp, database, app) = installed();
+        database.raise_app_state_version(app, 2).unwrap();
+
+        let version = database.raise_app_state_version(app, requested).unwrap();
+
+        assert_eq!(version, expected, "{NEVER_LOWERED}");
+        let installation = database.app_installation(NAME).unwrap().unwrap();
+        assert_eq!(installation.state_version, expected, "{NEVER_LOWERED}");
+    }
+
+    #[test]
+    fn a_run_started_before_a_state_version_bump_applies_nothing() {
+        let (_temp, database, app) = installed();
+        let run = begin(&database, app);
+        database.raise_app_state_version(app, 1).unwrap();
+
+        let outcome = database
+            .finish_app_run(run, completed(vec![put(KEY, VALUE, Expect::Any)]), LIMIT)
+            .unwrap();
+
+        assert_eq!(
+            outcome,
+            FinishOutcome::Refused(StateRefusal::StateVersion {
+                expected: 0,
+                found: 1
+            }),
+            "{STALE_VERSION}"
+        );
+        assert_eq!(
+            database.app_state_get(app, KEY).unwrap(),
+            None,
+            "{STALE_VERSION}"
+        );
+        let newest = database.app_runs(app, None, 1).unwrap().remove(0);
+        assert_eq!(newest.status, RunStatus::Failed, "{STALE_VERSION}");
+    }
+
+    #[test]
+    fn finishing_applies_the_writes_and_the_status_together() {
+        let (_temp, database, app) = installed();
+        run(&database, app, LIMIT, vec![put(KEY, VALUE, Expect::Absent)]);
+
+        let outcome = run(
+            &database,
+            app,
+            LIMIT,
+            vec![
+                put(KEY, OTHER_VALUE, Expect::Revision(1)),
+                put(OTHER_KEY, VALUE, Expect::Any),
+            ],
+        );
+
+        assert_eq!(outcome, FinishOutcome::Applied, "{APPLIED}");
+        assert_eq!(
+            database.app_state_get(app, KEY).unwrap(),
+            Some(entry(OTHER_VALUE, 2)),
+            "{APPLIED}"
+        );
+        assert_eq!(
+            database.app_state_get(app, OTHER_KEY).unwrap(),
+            Some(entry(VALUE, 3)),
+            "{APPLIED}"
+        );
+        let newest = database.app_runs(app, None, 1).unwrap().remove(0);
+        assert_eq!(newest.status, RunStatus::Completed, "{APPLIED}");
+        assert_eq!(newest.effects.as_deref(), Some(EFFECTS));
+        assert_eq!(newest.outcome.as_deref(), Some(OUTCOME));
+        assert!(newest.finished_at.is_some(), "{APPLIED}");
+    }
+
+    #[test_case(Expect::Absent, Some(1) ; "absent_but_present")]
+    #[test_case(Expect::Revision(2), Some(1) ; "stale_revision")]
+    fn a_conflicting_expectation_applies_nothing(expect: Expect, found: Option<u64>) {
+        let (_temp, database, app) = installed();
+        run(&database, app, LIMIT, vec![put(KEY, VALUE, Expect::Absent)]);
+
+        let outcome = run(
+            &database,
+            app,
+            LIMIT,
+            vec![
+                put(OTHER_KEY, VALUE, Expect::Any),
+                put(KEY, OTHER_VALUE, expect),
+            ],
+        );
+
+        let refusal = StateRefusal::Conflict {
+            key: KEY.to_owned(),
+            expected: expect,
+            found,
+        };
+        assert_eq!(outcome, FinishOutcome::Refused(refusal.clone()), "{FAILED}");
+        assert_eq!(
+            database.app_state_get(app, KEY).unwrap(),
+            Some(entry(VALUE, 1)),
+            "{NOTHING_APPLIED}"
+        );
+        assert_eq!(
+            database.app_state_get(app, OTHER_KEY).unwrap(),
+            None,
+            "{NOTHING_APPLIED}"
+        );
+        let newest = database.app_runs(app, None, 1).unwrap().remove(0);
+        assert_eq!(newest.status, RunStatus::Failed, "{FAILED}");
+        assert_eq!(newest.outcome, Some(refusal.outcome()), "{FAILED}");
+        assert_eq!(newest.effects.as_deref(), Some(EFFECTS));
+    }
+
+    #[test]
+    fn a_revision_expected_of_a_missing_key_conflicts() {
+        let (_temp, database, app) = installed();
+
+        let outcome = run(
+            &database,
+            app,
+            LIMIT,
+            vec![put(KEY, VALUE, Expect::Revision(1))],
+        );
+
+        assert_eq!(
+            outcome,
+            FinishOutcome::Refused(StateRefusal::Conflict {
+                key: KEY.to_owned(),
+                expected: Expect::Revision(1),
+                found: None,
+            }),
+            "{FAILED}"
+        );
+    }
+
+    #[test]
+    fn a_recreated_key_never_reuses_a_revision() {
+        let (_temp, database, app) = installed();
+        run(&database, app, LIMIT, vec![put(KEY, VALUE, Expect::Absent)]);
+        let stale = database.app_state_get(app, KEY).unwrap().unwrap().revision;
+        run(&database, app, LIMIT, vec![remove(KEY)]);
+        run(&database, app, LIMIT, vec![put(KEY, VALUE, Expect::Absent)]);
+        let recreated = database.app_state_get(app, KEY).unwrap().unwrap().revision;
+
+        let outcome = run(
+            &database,
+            app,
+            LIMIT,
+            vec![put(KEY, OTHER_VALUE, Expect::Revision(stale))],
+        );
+
+        assert_eq!(
+            outcome,
+            FinishOutcome::Refused(StateRefusal::Conflict {
+                key: KEY.to_owned(),
+                expected: Expect::Revision(stale),
+                found: Some(recreated),
+            }),
+            "{STALE_AFTER_RECREATE}"
+        );
+        assert_eq!(
+            database.app_state_get(app, KEY).unwrap(),
+            Some(entry(VALUE, recreated)),
+            "{NOTHING_APPLIED}"
+        );
+    }
+
+    #[test]
+    fn writes_over_the_limit_apply_nothing() {
+        let (_temp, database, app) = installed();
+        let limit = entry_bytes(KEY, VALUE);
+        run(&database, app, limit, vec![put(KEY, VALUE, Expect::Any)]);
+
+        let outcome = run(
+            &database,
+            app,
+            limit,
+            vec![put(OTHER_KEY, VALUE, Expect::Any)],
+        );
+
+        assert_eq!(
+            outcome,
+            FinishOutcome::Refused(StateRefusal::OverLimit {
+                would_use: limit + entry_bytes(OTHER_KEY, VALUE),
+                limit,
+            }),
+            "{FAILED}"
+        );
+        assert_eq!(
+            database.app_state_usage(app).unwrap(),
+            limit,
+            "{NOTHING_APPLIED}"
+        );
+        assert_eq!(
+            database.app_state_get(app, OTHER_KEY).unwrap(),
+            None,
+            "{NOTHING_APPLIED}"
+        );
+    }
+
+    #[test]
+    fn deleting_reduces_usage_even_over_the_limit() {
+        let (_temp, database, app) = installed();
+        run(
+            &database,
+            app,
+            LIMIT,
+            vec![
+                put(KEY, VALUE, Expect::Any),
+                put(OTHER_KEY, OTHER_VALUE, Expect::Any),
+            ],
+        );
+
+        let outcome = run(&database, app, 0, vec![remove(KEY)]);
+
+        assert_eq!(outcome, FinishOutcome::Applied, "{APPLIED}");
+        assert_eq!(
+            database.app_state_usage(app).unwrap(),
+            entry_bytes(OTHER_KEY, OTHER_VALUE)
+        );
+        assert_eq!(database.app_state_get(app, KEY).unwrap(), None, "{APPLIED}");
+    }
+
+    #[test_case("a%", &["a%1"] ; "percent")]
+    #[test_case("a_", &["a_1"] ; "underscore")]
+    #[test_case("", &["a%1", "a_1", "ab1", "b"] ; "empty")]
+    #[test_case("a", &["a%1", "a_1", "ab1"] ; "plain")]
+    fn listing_by_prefix_matches_literally(prefix: &str, expected: &[&str]) {
+        let (_temp, database, app) = installed();
+        let writes = ["a%1", "a_1", "ab1", "b"]
+            .into_iter()
+            .map(|key| put(key, VALUE, Expect::Any))
+            .collect();
+        run(&database, app, LIMIT, writes);
+
+        let keys: Vec<_> = database
+            .app_state_list(app, prefix, None, PAGE)
+            .unwrap()
+            .into_iter()
+            .map(|(key, _)| key)
+            .collect();
+
+        assert_eq!(keys, expected, "{LITERAL_PREFIX}");
+    }
+
+    #[test]
+    fn listing_pages_after_a_key() {
+        let (_temp, database, app) = installed();
+        let writes = ["k1", "k2", "k3", "l"]
+            .into_iter()
+            .map(|key| put(key, VALUE, Expect::Any))
+            .collect();
+        run(&database, app, LIMIT, writes);
+
+        let page = database.app_state_list(app, "k", Some("k1"), PAGE).unwrap();
+
+        assert_eq!(
+            page,
+            [
+                ("k2".to_owned(), entry(VALUE, 2)),
+                ("k3".to_owned(), entry(VALUE, 3))
+            ]
+        );
+    }
+
+    #[test_case("", None ; "empty")]
+    #[test_case("ab", Some("ac") ; "ascii")]
+    #[test_case("a\u{D7FF}", Some("a\u{E000}") ; "skips_surrogates")]
+    #[test_case("a\u{10FFFF}", Some("b") ; "carries_past_the_last_char")]
+    #[test_case("\u{10FFFF}", None ; "nothing_above")]
+    fn prefix_successor_bounds_every_extension(prefix: &str, expected: Option<&str>) {
+        assert_eq!(prefix_successor(prefix).as_deref(), expected);
+    }
+
+    #[test]
+    fn uninstalling_removes_state_runs_and_bindings() {
+        let (_temp, database, app) = installed();
+        run(&database, app, LIMIT, vec![put(KEY, VALUE, Expect::Any)]);
+        database.bind_app_role(app, &binding(ROLE, &[GET])).unwrap();
+
+        database.uninstall_app(app).unwrap();
+
+        assert_eq!(database.app_installation(NAME).unwrap(), None, "{CASCADE}");
+        assert_eq!(database.app_state_get(app, KEY).unwrap(), None, "{CASCADE}");
+        assert!(
+            database.app_runs(app, None, PAGE).unwrap().is_empty(),
+            "{CASCADE}"
+        );
+        assert!(database.app_bindings(app).unwrap().is_empty(), "{CASCADE}");
+        let error = database.uninstall_app(app).unwrap_err();
+        assert!(
+            matches!(error, AppError::NotInstalled(id) if id == app),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_ui_approval_is_replaced_and_goes_with_the_app() {
+        let (_temp, database, app) = installed();
+        assert_eq!(database.app_ui_approval(app, TOOL).unwrap(), None);
+        database
+            .approve_app_ui_tool(app, TOOL, FINGERPRINT)
+            .unwrap();
+        database
+            .approve_app_ui_tool(app, TOOL, OTHER_FINGERPRINT)
+            .unwrap();
+
+        assert_eq!(
+            database.app_ui_approval(app, TOOL).unwrap().as_deref(),
+            Some(OTHER_FINGERPRINT)
+        );
+        database.uninstall_app(app).unwrap();
+        assert_eq!(
+            database.app_ui_approval(app, TOOL).unwrap(),
+            None,
+            "{CASCADE}"
+        );
+    }
+
+    #[test]
+    fn the_installation_tells_its_state_clock() {
+        let (_temp, database, app) = installed();
+        assert_eq!(
+            database
+                .app_installation(NAME)
+                .unwrap()
+                .unwrap()
+                .state_clock,
+            0
+        );
+        run(&database, app, LIMIT, vec![put(KEY, VALUE, Expect::Any)]);
+
+        assert_eq!(
+            database
+                .app_installation(NAME)
+                .unwrap()
+                .unwrap()
+                .state_clock,
+            1
+        );
+    }
+
+    fn binding(role: &str, methods: &[&str]) -> AppBinding {
+        AppBinding {
+            role: role.to_owned(),
+            service: SERVICE.to_owned(),
+            connection: CONNECTION.to_owned(),
+            label: LABEL.to_owned(),
+            identity: IDENTITY.to_owned(),
+            methods: methods.iter().map(|method| (*method).to_owned()).collect(),
+            revision: REVISION.to_owned(),
+            granted_at: 0,
+        }
+    }
+
+    #[test]
+    fn setting_bindings_replaces_every_earlier_one() {
+        let (_temp, database, app) = installed();
+        database
+            .bind_app_role(app, &binding(OTHER_ROLE, &[GET]))
+            .unwrap();
+
+        database
+            .set_app_bindings(app, &[binding(ROLE, &[GET, POST])])
+            .unwrap();
+
+        let bindings = database.app_bindings(app).unwrap();
+        assert_eq!(bindings.len(), 1);
+        assert_eq!(bindings[0].role, ROLE);
+        assert_eq!(bindings[0].methods, [GET, POST]);
+        assert_eq!(bindings[0].identity, IDENTITY);
+        assert!(bindings[0].granted_at > 0);
+    }
+
+    #[test]
+    fn binding_a_role_for_a_revision_the_app_was_rebound_from_is_refused() {
+        let (_temp, database, app) = installed();
+        database
+            .set_app_bindings(app, &[binding(ROLE, &[GET])])
+            .unwrap();
+        let stale = AppBinding {
+            revision: OTHER_REVISION.to_owned(),
+            connection: OTHER_CONNECTION.to_owned(),
+            ..binding(OTHER_ROLE, &[GET, POST])
+        };
+
+        let error = database.bind_app_role(app, &stale).unwrap_err();
+
+        assert!(
+            matches!(&error, AppError::BoundElsewhere { bound, .. } if bound == REVISION),
+            "{error}"
+        );
+        let bindings = database.app_bindings(app).unwrap();
+        assert_eq!(bindings.len(), 1);
+        assert_eq!(bindings[0].connection, CONNECTION);
+    }
+
+    #[test]
+    fn finishing_twice_is_refused() {
+        let (_temp, database, app) = installed();
+        let run = begin(&database, app);
+        database
+            .finish_app_run(run, completed(Vec::new()), LIMIT)
+            .unwrap();
+
+        let error = database
+            .finish_app_run(run, completed(vec![put(KEY, VALUE, Expect::Any)]), LIMIT)
+            .unwrap_err();
+
+        assert!(
+            matches!(error, AppError::AlreadyFinished { run: id, status: RunStatus::Completed } if id == run),
+            "{error}"
+        );
+        assert_eq!(
+            database.app_state_get(app, KEY).unwrap(),
+            None,
+            "{NOTHING_APPLIED}"
+        );
+    }
+
+    #[test]
+    fn a_run_of_an_app_not_installed_is_refused() {
+        let (_temp, database, app) = installed();
+        database.uninstall_app(app).unwrap();
+
+        let error = database
+            .begin_app_run(RunStart {
+                installation: app,
+                revision: REVISION,
+                tool: TOOL,
+                principal: Principal::Session,
+                principal_id: None,
+                input_digest: None,
+            })
+            .unwrap_err();
+
+        assert!(
+            matches!(error, AppError::NotInstalled(id) if id == app),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_run_never_finished_stays_started_and_changes_nothing() {
+        let (temp, database, app) = installed();
+        run(&database, app, LIMIT, vec![put(KEY, VALUE, Expect::Any)]);
+        let unfinished = begin(&database, app);
+        drop(database);
+
+        let reopened = open(&temp);
+
+        let newest = reopened.app_runs(app, None, 1).unwrap().remove(0);
+        assert_eq!(
+            (newest.id, newest.status),
+            (unfinished, RunStatus::Started),
+            "{UNFINISHED}"
+        );
+        assert_eq!(newest.finished_at, None, "{UNFINISHED}");
+        assert_eq!(newest.principal_id.as_deref(), Some(TRIGGER));
+        assert_eq!(newest.input_digest.as_deref(), Some(INPUT_DIGEST));
+        assert_eq!(
+            reopened.app_state_get(app, KEY).unwrap(),
+            Some(entry(VALUE, 1)),
+            "{UNFINISHED}"
+        );
+    }
+
+    #[test]
+    fn runs_list_newest_first_and_page_before_a_run() {
+        let (_temp, database, app) = installed();
+        let runs: Vec<_> = (0..3).map(|_| begin(&database, app)).collect();
+
+        let newest: Vec<_> = database
+            .app_runs(app, None, 2)
+            .unwrap()
+            .into_iter()
+            .map(|record| record.id)
+            .collect();
+        let older: Vec<_> = database
+            .app_runs(app, Some(runs[1]), PAGE)
+            .unwrap()
+            .into_iter()
+            .map(|record| record.id)
+            .collect();
+
+        assert_eq!(newest, [runs[2], runs[1]], "{NEWEST_FIRST}");
+        assert_eq!(older, [runs[0]], "{NEWEST_FIRST}");
+    }
+
+    fn occurrence(app: AppId, key: &str, scheduled_for: u64) -> NewOccurrence<'_> {
+        NewOccurrence {
+            installation: app,
+            trigger: TRIGGER,
+            kind: OccurrenceKind::Schedule,
+            definition: DEFINITION,
+            key,
+            scheduled_for,
+            status: OccurrenceStatus::Pending,
+            event: Some(EVENT),
+            detail: None,
+        }
+    }
+
+    fn terms(holder: &str, now: u64) -> LeaseTerms<'_> {
+        LeaseTerms {
+            holder,
+            now,
+            lease_ms: LEASE_MS,
+            max_attempts: MAX_ATTEMPTS,
+        }
+    }
+
+    fn start(app: AppId) -> RunStart<'static> {
+        RunStart {
+            installation: app,
+            revision: REVISION,
+            tool: TRIGGER,
+            principal: Principal::Trigger,
+            principal_id: Some(TRIGGER),
+            input_digest: None,
+        }
+    }
+
+    fn budget(now: u64, runs: u32) -> Budget {
+        Budget {
+            now,
+            window_ms: WINDOW_MS,
+            runs,
+        }
+    }
+
+    fn trigger_start(occurrence: i64, holder: &str, now: u64, runs: u32) -> TriggerStart<'_> {
+        TriggerStart {
+            occurrence,
+            holder,
+            budget: budget(now, runs),
+            limited: LIMITED_DETAIL,
+        }
+    }
+
+    fn claim(database: &SessionDatabase, holder: &str, now: u64) -> Vec<ClaimedOccurrence> {
+        database
+            .claim_app_occurrences(&terms(holder, now), PAGE)
+            .unwrap()
+            .occurrences
+    }
+
+    /// Records the occurrence `key` and starts its run at `now`.
+    fn started(database: &SessionDatabase, app: AppId, key: &str, now: u64) -> Started {
+        database
+            .record_app_occurrence(occurrence(app, key, now))
+            .unwrap();
+        let claimed = claim(database, HOLDER, now);
+        database
+            .begin_app_trigger_run(start(app), &trigger_start(claimed[0].id, HOLDER, now, 1))
+            .unwrap()
+    }
+
+    fn status_of(database: &SessionDatabase, app: AppId, key: &str) -> OccurrenceStatus {
+        database
+            .app_occurrences(app, PAGE)
+            .unwrap()
+            .into_iter()
+            .find(|record| record.key == key)
+            .unwrap()
+            .status
+    }
+
+    #[test]
+    fn an_occurrence_is_recorded_once_per_key() {
+        let (_temp, database, app) = installed();
+
+        let first = database
+            .record_app_occurrence(occurrence(app, OCCURRENCE_KEY, AT))
+            .unwrap();
+        let again = database
+            .record_app_occurrence(occurrence(app, OCCURRENCE_KEY, AT))
+            .unwrap();
+
+        assert_eq!((first, again), (true, false), "{RECORDED_ONCE}");
+        assert_eq!(database.app_occurrences(app, PAGE).unwrap().len(), 1);
+        assert_eq!(
+            database.app_occurrence_cursor(app, TRIGGER).unwrap(),
+            Some(AT)
+        );
+    }
+
+    #[test_case(LEASE_MS - 1, 0 ; "held")]
+    #[test_case(LEASE_MS, 1 ; "expired")]
+    fn a_lease_holds_until_it_expires(elapsed: u64, reclaimed: usize) {
+        let (_temp, database, app) = installed();
+        database
+            .record_app_occurrence(occurrence(app, OCCURRENCE_KEY, AT))
+            .unwrap();
+        let claimed = claim(&database, HOLDER, AT);
+        assert_eq!(claimed.len(), 1);
+        assert_eq!(claimed[0].event.as_deref(), Some(EVENT));
+        assert_eq!(claimed[0].definition, DEFINITION);
+
+        let again = claim(&database, OTHER_HOLDER, AT + elapsed);
+
+        assert_eq!(again.len(), reclaimed, "{LEASE_STATE}");
+    }
+
+    #[test]
+    fn a_lease_lost_to_another_holder_starts_no_run_and_settles_nothing() {
+        let (_temp, database, app) = installed();
+        database
+            .record_app_occurrence(occurrence(app, OCCURRENCE_KEY, AT))
+            .unwrap();
+        let claimed = claim(&database, HOLDER, AT);
+        claim(&database, OTHER_HOLDER, AT + LEASE_MS);
+
+        let error = database
+            .begin_app_trigger_run(start(app), &trigger_start(claimed[0].id, HOLDER, AT, 1))
+            .unwrap_err();
+        let settled = database
+            .settle_app_occurrence(
+                claimed[0].id,
+                HOLDER,
+                OccurrenceStatus::Skipped,
+                SKIPPED_DETAIL,
+            )
+            .unwrap();
+
+        assert!(
+            matches!(error, AppError::LeaseLost(id) if id == claimed[0].id),
+            "{error}"
+        );
+        assert!(!settled, "{LEASE_HELD_BY_OTHER}");
+        assert_eq!(
+            status_of(&database, app, OCCURRENCE_KEY),
+            OccurrenceStatus::Leased,
+            "{LEASE_HELD_BY_OTHER}"
+        );
+        assert!(database.app_runs(app, None, PAGE).unwrap().is_empty());
+    }
+
+    #[test]
+    fn an_occurrence_leased_too_often_fails() {
+        let (_temp, database, app) = installed();
+        database
+            .record_app_occurrence(occurrence(app, OCCURRENCE_KEY, AT))
+            .unwrap();
+        for attempt in 0..u64::from(MAX_ATTEMPTS) {
+            assert_eq!(claim(&database, HOLDER, AT + attempt * LEASE_MS).len(), 1);
+        }
+
+        let claimed = database
+            .claim_app_occurrences(&terms(HOLDER, AT + u64::from(MAX_ATTEMPTS) * LEASE_MS), 1)
+            .unwrap();
+
+        assert!(claimed.occurrences.is_empty());
+        assert!(claimed.full, "{EXHAUSTED_FILL}");
+        let record = database.app_occurrences(app, PAGE).unwrap().remove(0);
+        assert_eq!(record.status, OccurrenceStatus::Failed);
+        assert_eq!(record.detail.as_deref(), Some(LEASES_EXHAUSTED));
+    }
+
+    #[test]
+    fn an_occurrence_whose_run_started_is_never_claimed_again() {
+        let (temp, database, app) = installed();
+        let Started::Run(run) = started(&database, app, OCCURRENCE_KEY, AT) else {
+            panic!("the first run must start");
+        };
+        drop(database);
+
+        let reopened = open(&temp);
+        let again = claim(&reopened, OTHER_HOLDER, AT + 10 * LEASE_MS);
+
+        assert!(again.is_empty(), "{NEVER_RETRIED}");
+        assert_eq!(
+            status_of(&reopened, app, OCCURRENCE_KEY),
+            OccurrenceStatus::Started
+        );
+        let newest = reopened.app_runs(app, None, 1).unwrap().remove(0);
+        assert_eq!(
+            (newest.id, newest.status, newest.occurrence.as_deref()),
+            (run, RunStatus::Started, Some(OCCURRENCE_KEY)),
+            "{NEVER_RETRIED}"
+        );
+    }
+
+    #[test_case(Vec::new(), OccurrenceStatus::Completed, Some(entry(VALUE, 1)) ; "applied")]
+    #[test_case(vec![put(OTHER_KEY, OTHER_VALUE, Expect::Revision(9))], OccurrenceStatus::Failed, None ; "refused")]
+    fn the_receipt_commits_with_the_runs_state(
+        extra: Vec<StateWrite>,
+        receipt: OccurrenceStatus,
+        stored: Option<StateEntry>,
+    ) {
+        let (_temp, database, app) = installed();
+        let Started::Run(run) = started(&database, app, OCCURRENCE_KEY, AT) else {
+            panic!("the run must start");
+        };
+        let mut writes = vec![put(KEY, VALUE, Expect::Any)];
+        writes.extend(extra);
+
+        database
+            .finish_app_run(run, completed(writes), LIMIT)
+            .unwrap();
+
+        assert_eq!(
+            status_of(&database, app, OCCURRENCE_KEY),
+            receipt,
+            "{RECEIPT_ATOMIC}"
+        );
+        assert_eq!(
+            database.app_state_get(app, KEY).unwrap(),
+            stored,
+            "{RECEIPT_ATOMIC}"
+        );
+    }
+
+    #[test]
+    fn a_finish_that_fails_before_its_commit_leaves_neither_writes_nor_receipt() {
+        let (temp, database, app) = installed();
+        let Started::Run(run) = started(&database, app, OCCURRENCE_KEY, AT) else {
+            panic!("the run must start");
+        };
+        database.connection().execute_batch(FAIL_RECEIPT).unwrap();
+
+        let finished =
+            database.finish_app_run(run, completed(vec![put(KEY, VALUE, Expect::Any)]), LIMIT);
+        drop(database);
+
+        assert!(finished.is_err());
+        let reopened = open(&temp);
+        assert_eq!(
+            reopened.app_state_get(app, KEY).unwrap(),
+            None,
+            "{HALF_APPLIED}"
+        );
+        assert_eq!(
+            status_of(&reopened, app, OCCURRENCE_KEY),
+            OccurrenceStatus::Started,
+            "{HALF_APPLIED}"
+        );
+        let newest = reopened.app_runs(app, None, 1).unwrap().remove(0);
+        assert_eq!(newest.status, RunStatus::Started, "{HALF_APPLIED}");
+    }
+
+    #[test_case(0 ; "at_once")]
+    #[test_case(WINDOW_MS - 1 ; "just_inside_the_window")]
+    fn a_start_past_the_budget_settles_as_limited(elapsed: u64) {
+        let (_temp, database, app) = installed();
+        started(&database, app, OCCURRENCE_KEY, AT);
+        database
+            .record_app_occurrence(occurrence(app, OTHER_OCCURRENCE_KEY, AT + elapsed))
+            .unwrap();
+        let claimed = claim(&database, HOLDER, AT + elapsed);
+
+        let second = database
+            .begin_app_trigger_run(
+                start(app),
+                &trigger_start(claimed[0].id, HOLDER, AT + elapsed, 1),
+            )
+            .unwrap();
+
+        assert_eq!(second, Started::Limited);
+        assert_eq!(
+            status_of(&database, app, OTHER_OCCURRENCE_KEY),
+            OccurrenceStatus::Limited
+        );
+        let record = database
+            .app_occurrences(app, PAGE)
+            .unwrap()
+            .into_iter()
+            .find(|record| record.key == OTHER_OCCURRENCE_KEY)
+            .unwrap();
+        assert_eq!(record.detail.as_deref(), Some(LIMITED_DETAIL));
+    }
+
+    #[test]
+    fn a_start_a_whole_window_later_runs() {
+        let (_temp, database, app) = installed();
+        started(&database, app, OCCURRENCE_KEY, AT);
+
+        let second = started(&database, app, OTHER_OCCURRENCE_KEY, AT + WINDOW_MS);
+
+        assert!(matches!(second, Started::Run(_)), "{HALF_OPEN}");
+    }
+
+    fn delivery(app: AppId, key: &str) -> NewOccurrence<'_> {
+        NewOccurrence {
+            kind: OccurrenceKind::Webhook,
+            ..occurrence(app, key, AT)
+        }
+    }
+
+    #[test]
+    fn a_duplicate_delivery_is_a_duplicate_even_past_the_budget() {
+        let (_temp, database, app) = installed();
+        let first = database
+            .admit_app_delivery(delivery(app, OCCURRENCE_KEY), &budget(AT, 1))
+            .unwrap();
+
+        let again = database
+            .admit_app_delivery(delivery(app, OCCURRENCE_KEY), &budget(AT, 1))
+            .unwrap();
+        let other = database
+            .admit_app_delivery(delivery(app, OTHER_OCCURRENCE_KEY), &budget(AT, 1))
+            .unwrap();
+
+        assert_eq!(
+            (first, again, other),
+            (
+                Admission::Accepted,
+                Admission::Duplicate,
+                Admission::Limited
+            )
+        );
+        assert_eq!(database.app_occurrences(app, PAGE).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn pruning_keeps_the_latest_schedule_occurrence_and_every_delivery() {
+        let (_temp, database, app) = installed();
+        for (key, at, status) in [
+            (OCCURRENCE_KEY, AT, OccurrenceStatus::Skipped),
+            (OTHER_OCCURRENCE_KEY, AT + 1, OccurrenceStatus::Skipped),
+            (PENDING_KEY, AT + 2, OccurrenceStatus::Pending),
+        ] {
+            database
+                .record_app_occurrence(NewOccurrence {
+                    status,
+                    trigger: OTHER_TRIGGER,
+                    ..occurrence(app, key, at)
+                })
+                .unwrap();
+        }
+        database
+            .record_app_occurrence(NewOccurrence {
+                status: OccurrenceStatus::Skipped,
+                ..occurrence(app, OCCURRENCE_KEY, AT)
+            })
+            .unwrap();
+        database
+            .record_app_occurrence(NewOccurrence {
+                trigger: HOOK,
+                status: OccurrenceStatus::Skipped,
+                ..delivery(app, OCCURRENCE_KEY)
+            })
+            .unwrap();
+
+        let pruned = database.prune_app_occurrences(AT + WINDOW_MS).unwrap();
+
+        assert_eq!(pruned, 2, "{PRUNED}");
+        let mut kept: Vec<(String, String)> = database
+            .app_occurrences(app, PAGE)
+            .unwrap()
+            .into_iter()
+            .map(|record| (record.trigger, record.key))
+            .collect();
+        kept.sort();
+        assert_eq!(
+            kept,
+            [
+                (TRIGGER.to_owned(), OCCURRENCE_KEY.to_owned()),
+                (OTHER_TRIGGER.to_owned(), PENDING_KEY.to_owned()),
+                (HOOK.to_owned(), OCCURRENCE_KEY.to_owned()),
+            ],
+            "{PRUNED}"
+        );
+    }
+
+    #[test]
+    fn a_commission_reports_its_end_once_with_the_trigger_that_opened_it() {
+        let (_temp, database, app) = installed();
+        assert!(
+            database
+                .record_app_commission(app, TRIGGER, SESSION)
+                .unwrap()
+        );
+        assert_eq!(database.open_app_commissions().unwrap(), [SESSION]);
+        let end = CommissionEnd {
+            session: SESSION,
+            definition: DEFINITION,
+            at: AT,
+        };
+
+        let reported = database
+            .finish_app_commission(&end, |trigger| format!("{{\"trigger\":\"{trigger}\"}}"))
+            .unwrap();
+        let again = database
+            .finish_app_commission(&end, |_| unreachable!("{REPORTED_ONCE}"))
+            .unwrap();
+
+        assert!(reported);
+        assert!(!again, "{REPORTED_ONCE}");
+        assert!(database.open_app_commissions().unwrap().is_empty());
+        let claimed = claim(&database, HOLDER, AT);
+        assert_eq!(claimed.len(), 1, "{REPORTED_ONCE}");
+        assert_eq!(claimed[0].kind, OccurrenceKind::Commission);
+        assert_eq!(claimed[0].trigger, TRIGGER, "{UNDER_ITS_TRIGGER}");
+        assert_eq!(claimed[0].key, SESSION);
+        assert_eq!(
+            claimed[0].event.as_deref(),
+            Some(format!("{{\"trigger\":\"{TRIGGER}\"}}").as_str())
+        );
+    }
+
+    #[test]
+    fn a_commissions_end_counts_against_its_trigger_and_leaves_its_schedule_alone() {
+        let (_temp, database, app) = installed();
+        database
+            .record_app_occurrence(occurrence(app, OCCURRENCE_KEY, AT))
+            .unwrap();
+        database
+            .record_app_commission(app, TRIGGER, SESSION)
+            .unwrap();
+        let end = CommissionEnd {
+            session: SESSION,
+            definition: DEFINITION,
+            at: AT + WINDOW_MS,
+        };
+        database
+            .finish_app_commission(&end, |trigger| format!("{{\"trigger\":\"{trigger}\"}}"))
+            .unwrap();
+
+        assert_eq!(
+            database.app_occurrence_cursor(app, TRIGGER).unwrap(),
+            Some(AT),
+            "{UNDER_ITS_TRIGGER}"
+        );
+        let claimed = claim(&database, HOLDER, AT + WINDOW_MS);
+        let finished = claimed
+            .iter()
+            .find(|occurrence| occurrence.kind == OccurrenceKind::Commission)
+            .expect(UNDER_ITS_TRIGGER);
+        assert_eq!(finished.trigger, TRIGGER, "{UNDER_ITS_TRIGGER}");
+    }
+
+    #[test]
+    fn uninstalling_drops_the_apps_open_commissions() {
+        let (_temp, database, app) = installed();
+        database
+            .record_app_commission(app, TRIGGER, SESSION)
+            .unwrap();
+
+        database.uninstall_app(app).unwrap();
+
+        assert!(
+            database.open_app_commissions().unwrap().is_empty(),
+            "{CASCADE}"
+        );
+    }
+}

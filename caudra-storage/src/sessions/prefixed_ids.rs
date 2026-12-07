@@ -1268,6 +1268,8 @@ mod tests {
         connection.execute_batch(&full_schema()).unwrap();
         connection
             .execute_batch(concat!(
+                hooks_downgrade!(),
+                apps_downgrade!(),
                 usage_place_downgrade!(),
                 remote_content_downgrade!(),
                 credential_tables_downgrade!(),

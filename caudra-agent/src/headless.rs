@@ -10,22 +10,22 @@ use std::{io, mem};
 
 use arc_swap::{ArcSwap, ArcSwapOption};
 use async_lock::Mutex;
-use caudra_automation::event::{GoalView, SessionStatus, SessionView, StartedBy, WorkView};
-use caudra_automation::request::{OutboxClaim, ProfileArming};
-use caudra_automation::snapshot::{AutomationEvent, SettleBlocker};
-use caudra_automation::untrusted::Untrusted;
 use caudra_config::decisions::DecisionsConfig;
 use caudra_config::providers::ProvidersConfig;
 use caudra_config::{
-    AutomationsConfig, AutopilotConfig, Feature, FeatureFlags, ModelPolicy, ResumeInterrupted,
+    AutopilotConfig, Feature, FeatureFlags, HooksConfig, ModelPolicy, ResumeInterrupted,
     SnapshotsConfig,
 };
+use caudra_hooks::event::{GoalView, SessionStatus, SessionView, StartedBy, WorkView};
+use caudra_hooks::request::OutboxClaim;
+use caudra_hooks::snapshot::{HookEvent, SettleBlocker};
+use caudra_hooks::untrusted::Untrusted;
 use caudra_providers::model::{Billing, Model};
 use caudra_providers::pricing::settle_session;
 use caudra_providers::provider::{self, Provider};
 use caudra_providers::{
-    AutomationEventOrigin, AutopilotMessageKind, AutopilotOrigin, CacheKey, HistoryItem,
-    HistoryItemKind, HistoryProjectionError, Message, RequestOptions, Timeouts, UserOrigin,
+    AutopilotMessageKind, AutopilotOrigin, CacheKey, HistoryItem, HistoryItemKind,
+    HistoryProjectionError, HookEventOrigin, Message, RequestOptions, Timeouts, UserOrigin,
     active_history_items, resolve_history_head, transcript_history_items,
 };
 #[cfg(debug_assertions)]
@@ -58,14 +58,6 @@ use crate::agent::aside::SessionAsides;
 use crate::agent::cache_warming::{CacheWarmer, WarmerContext, WarmerRef};
 use crate::agent::task_runner::{ModeResolver, TaskHostContext};
 use crate::agent::{self, History, SessionCallIds};
-use crate::automation::catalog::Frontend;
-use crate::automation::clock::{Clock, SystemClock};
-use crate::automation::frontend::{
-    autopilot_view, launch_armings, mode_name, saved_controls, set_claimed_goal,
-};
-use crate::automation::handle::AutomationHandle;
-use crate::automation::http::HttpClient;
-use crate::automation::manager::RuntimeDeps as AutomationDeps;
 use crate::autopilot::{AutopilotHandle, DecisionOutcome, EngagementSpend, autopilot_caveats};
 use crate::background::{BackgroundTasks, BackgroundTransition, SessionWork};
 use crate::cancel::{CancelMap, CancelToken};
@@ -73,6 +65,12 @@ use crate::code::CodeSession;
 use crate::code::resume::{self as interrupted_code, CodeResume};
 use crate::code::versions::{self, FileVersions, SeenFiles};
 use crate::decisions::{DecisionNote, Decisions, resolve_active_decisions};
+use crate::hooks::authorization::HookRules;
+use crate::hooks::clock::{Clock, SystemClock};
+use crate::hooks::entry::Frontend;
+use crate::hooks::frontend::{autopilot_view, mode_name, saved_controls, set_claimed_goal};
+use crate::hooks::handle::HookHandle;
+use crate::hooks::manager::RuntimeDeps as HookDeps;
 use crate::learning::LearnerHandle;
 use crate::mcp::elicitor::ElicitorFactory;
 use crate::mcp::transport::BoxFuture;
@@ -116,7 +114,7 @@ use crate::session::turn::{
 use crate::session::work::drain_work;
 use crate::session::{
     ArmedRun, EnvelopeSender, LiveSettings, NativeSubscription, ObservedSession, RunCancels,
-    SelectedMode, SessionAutomations, SessionGoal, SessionReadResources, SessionResourceSlot,
+    RunningHooks, SelectedMode, SessionGoal, SessionReadResources, SessionResourceSlot,
     SessionRuntimes, SessionSave, SessionSelection, SessionStateChange, WorkStart,
 };
 use crate::session_fork::{
@@ -277,7 +275,7 @@ struct SessionStore {
     seen: SeenFiles,
     /// The runtime serving the session, whose controls every save keeps; `None` leaves the
     /// stored controls as they are.
-    automations: Option<AutomationHandle>,
+    hooks: Option<HookHandle>,
     /// The session's autopilot, whose engagement every save keeps; `None` leaves the stored
     /// engagement as it is.
     autopilot: Option<AutopilotHandle>,
@@ -507,7 +505,7 @@ impl SessionStore {
             created,
             subagent_history,
             persisted_subagent_history,
-            automations: None,
+            hooks: None,
             autopilot: None,
             queue: None,
             client: None,
@@ -547,7 +545,7 @@ impl SessionStore {
     fn submit(&mut self) -> Result<(), SessionError> {
         self.session.updated_at = caudra_storage::now_epoch();
         let meta = &mut self.session.meta;
-        SessionRecord::keep_runtime(meta, &self.goal, self.automations.as_ref());
+        SessionRecord::keep_runtime(meta, &self.goal, self.hooks.as_ref());
         if let Some(autopilot) = &self.autopilot {
             meta.autopilot = autopilot.stored().map(Box::new);
         }
@@ -626,7 +624,7 @@ impl SessionStore {
     }
 
     /// Keeps the record from now on, whatever it holds: its permissions are published against
-    /// the row, or its automations bind to it.
+    /// the row, or its hooks bind to it.
     fn keep_record(&mut self) {
         self.drops_empty = None;
     }
@@ -2055,8 +2053,8 @@ pub struct InteractiveParams {
     /// How the front end asks the user what an MCP server wants to know.
     /// `None` declines every such request, for a front end that cannot ask.
     pub mcp_elicitors: Option<Arc<dyn ElicitorFactory>>,
-    /// `Some` serves the session's automations while `experimental.automations` is on.
-    pub automations: Option<AutomationParams>,
+    /// `Some` serves the session's hooks while `experimental.hooks` is on.
+    pub hooks: Option<HookParams>,
     /// `Some` gives the session an autopilot.
     pub autopilot: Option<AutopilotParams>,
     /// The process's agent messaging, which a local session registers with for the
@@ -2096,23 +2094,17 @@ pub struct AutopilotParams {
     pub fast: bool,
 }
 
-/// What a session's automation runtime needs from its host.
+/// What a session's hook runtime needs from its host.
 #[derive(Clone)]
-pub struct AutomationParams {
-    /// The mode an automation run starts in while no prompt has set the session's mode,
+pub struct HookParams {
+    /// The mode a hook run starts in while no prompt has set the session's mode,
     /// thinking and speed. The session's facts name it too.
     pub mode: ModeResolver,
     pub fast: bool,
-    pub config: AutomationsConfig,
+    pub config: HooksConfig,
     pub clock: Arc<dyn Clock>,
-    /// Performs `http()`; without one every `http()` fails as unavailable.
-    pub http: Option<Arc<dyn HttpClient>>,
-    /// Holds the user's `automations/`; `None` reads the real config directory.
-    pub user_config_dir: Option<PathBuf>,
-    /// Where the session runs, which decides the triggers and capabilities its scripts may use.
+    /// Where the session runs, which decides the triggers and capabilities its hooks may use.
     pub frontend: Frontend,
-    /// What the host's command line arms at launch, beside what the session's profile arms.
-    pub armings: Vec<ProfileArming>,
 }
 
 /// A spawned session split by [`InteractiveHandle::share`].
@@ -2142,13 +2134,13 @@ pub struct InteractiveRun {
     pub run_id: u64,
     pub started: Instant,
     pub automatic: bool,
-    /// What started the run, as the session's automations hear it.
+    /// What started the run, as the session's hooks hear it.
     pub started_by: Option<StartedBy>,
     /// Whether the run closed what the session opened on cut off.
     pub closes_interruption: bool,
     pub task_event_ids: Vec<String>,
-    /// The automation deliveries the run starts with.
-    pub automation_events: Vec<AutomationEventOrigin>,
+    /// The hook deliveries the run starts with.
+    pub hook_events: Vec<HookEventOrigin>,
     /// The mode the run executes in.
     pub mode: AgentMode,
 }
@@ -2703,7 +2695,7 @@ fn work_finishes(
 }
 
 /// Whether `work`, as [`SessionWork::capture`] reads it, keeps the session from settling as
-/// its automations see it. Completions keep it busy while a wake may deliver them, and while
+/// its hooks see it. Completions keep it busy while a wake may deliver them, and while
 /// wakes are suppressed the next run carries them, whoever starts it.
 fn work_unsettles(work: &SessionWork, completions: bool, wakes_deliver: bool) -> bool {
     work.running
@@ -2893,7 +2885,7 @@ impl IdleWatch {
 
 /// The main run whose goal evaluation last deferred behind session work, as
 /// the event stream reports it. Every forwarded event wakes the check-in and
-/// the automations' settle watch, since any of them can be that work settling.
+/// the hooks' settle watch, since any of them can be that work settling.
 #[derive(Default)]
 struct GoalDeferral {
     run_id: StdMutex<Option<u64>>,
@@ -3908,7 +3900,7 @@ fn restored_cost(session: &StoredSession, model: &Model) -> Option<f64> {
     .billed
 }
 
-/// The session as automation events show it. Headless sessions have no `@name`, no groups and
+/// The session as hook events show it. Headless sessions have no `@name`, no groups and
 /// no question tool, so they never wait on input, nor on an item autopilot left to them.
 #[allow(clippy::too_many_arguments)]
 fn session_view(
@@ -3939,7 +3931,7 @@ fn session_view(
     }
 }
 
-/// What serves a session now, such as its automation runtime or its MCP servers. A local cd
+/// What serves a session now, such as its hook runtime or its MCP servers. A local cd
 /// stops it and starts another where the session moved to.
 pub struct Live<T>(Arc<StdMutex<Option<T>>>);
 
@@ -3986,19 +3978,19 @@ impl<T> From<Option<T>> for Live<T> {
 /// directory configures, and the ones its client added.
 pub type McpStart = Arc<dyn Fn(PathBuf) -> BoxFuture<'static, Option<McpHandle>> + Send + Sync>;
 
-/// A session's automation runtime as the SDK serves it: the session's tally, and what its facts
-/// and its automation runs read.
-struct SdkAutomations {
-    shared: Arc<SessionAutomations>,
-    /// The mode an automation run starts in while no prompt has set the session's continuation.
+/// A session's hook runtime as the SDK serves it: the session's tally, and what its facts
+/// and its hook runs read.
+struct SdkHooks {
+    shared: Arc<RunningHooks>,
+    /// The mode a hook run starts in while no prompt has set the session's continuation.
     mode: ModeResolver,
     fast: bool,
     /// The session's autopilot, when its host gave it one.
     autopilot: Option<AutopilotHandle>,
 }
 
-impl SdkAutomations {
-    fn handle(&self) -> &AutomationHandle {
+impl SdkHooks {
+    fn handle(&self) -> &HookHandle {
         self.shared.handle()
     }
 
@@ -4041,7 +4033,7 @@ impl SdkAutomations {
         self.observe(title, goal, vec![SettleBlocker::Busy]);
     }
 
-    /// The mode, thinking and speed of an automation run no prompt has set them for.
+    /// The mode, thinking and speed of a hook run no prompt has set them for.
     fn fallback(&self, thinking: &ThinkingConfig) -> (AgentMode, ThinkingConfig, bool) {
         ((self.mode)(), thinking.clone(), self.fast)
     }
@@ -4056,8 +4048,8 @@ impl SdkAutomations {
         if let Some(requested) = &claim.goal
             && let Some(refusal) = set_claimed_goal(goal, requested, autopilot_owns_goal)
         {
-            self.shared.announce(AutomationEvent::Notice {
-                automation: claim.automation.clone(),
+            self.shared.announce(HookEvent::Notice {
+                hook: claim.hook.clone(),
                 fire_id: Some(claim.fire_id.clone()),
                 text: refusal,
             });
@@ -4099,76 +4091,66 @@ fn session_save(store: &Arc<Mutex<Option<SessionStore>>>, errors: EnvelopeSender
 /// so every subscriber gets it, and wakes the loop for outbox and session news, until the
 /// session's runtimes stop.
 async fn serve_host_events(
-    events: Receiver<AutomationEvent>,
+    events: Receiver<HookEvent>,
     host: flume::WeakSender<Envelope>,
     wake: flume::Sender<()>,
 ) {
     while let Ok(event) = events.recv_async().await {
         match event {
-            AutomationEvent::Outbox(_) | AutomationEvent::Session(_) => {
+            HookEvent::Outbox(_) | HookEvent::Session(_) => {
                 let _ = wake.try_send(());
             }
-            AutomationEvent::Firing { .. } | AutomationEvent::Notice { .. } => {
-                announce_host(&host, AgentEvent::Automation(Box::new(event)));
+            HookEvent::Firing { .. } | HookEvent::Notice { .. } => {
+                announce_host(&host, AgentEvent::Hook(Box::new(event)));
             }
-            AutomationEvent::Automation(_) | AutomationEvent::SaveSession => {}
+            HookEvent::Hook(_) | HookEvent::SaveSession => {}
         }
     }
 }
 
-/// What every automation runtime of a session starts from, whichever directory it serves.
+/// What every hook runtime of a session starts from, whichever directory it serves.
 #[derive(Clone)]
-struct AutomationLaunch {
-    params: AutomationParams,
+struct HookLaunch {
+    params: HookParams,
     features: FeatureFlags,
-    /// The session's profile, whose automations every start arms.
-    profile: Option<Arc<SystemPromptProfile>>,
+    rules: Arc<dyn HookRules>,
 }
 
-impl AutomationLaunch {
-    fn new(automation: AutomationParams, params: &InteractiveParams) -> Self {
+impl HookLaunch {
+    fn new(hook: HookParams, params: &InteractiveParams, rules: Arc<dyn HookRules>) -> Self {
         Self {
-            params: automation,
+            params: hook,
             features: params.config.features,
-            profile: params.system_prompt_profile.clone(),
+            rules,
         }
     }
-
-    /// The launch of the session's first start, which alone takes the host's command-line
-    /// armings: every later start arms only the profile's.
-    fn take_first(&mut self) -> Self {
-        let armings = mem::take(&mut self.params.armings);
-        let mut first = self.clone();
-        first.params.armings = armings;
-        first
-    }
 }
 
-/// A session's automation runtime, ready to start.
-struct PendingAutomations {
-    deps: AutomationDeps,
+/// A session's hook runtime, ready to start.
+struct PendingHooks {
+    deps: HookDeps,
     mode: ModeResolver,
     fast: bool,
 }
 
-impl PendingAutomations {
+impl PendingHooks {
     /// What the runtime starts from: the session as its record has it, working in `cwd`,
     /// having spent `cost`.
     fn new(
-        launch: AutomationLaunch,
+        launch: HookLaunch,
         cwd: PathBuf,
         store: &SessionStore,
         mode_route: &Arc<InteractiveModeRoute>,
         cost: Option<f64>,
         autopilot: Option<&AutopilotHandle>,
     ) -> Self {
-        let AutomationLaunch {
-            params: automation,
+        let HookLaunch {
+            params: hook,
             features,
-            profile,
+            rules,
         } = launch;
         let session_id = store.session.id;
-        let mode = routed_mode(mode_route, automation.mode);
+        let mode = routed_mode(mode_route, hook.mode);
         let facts = session_view(
             session_id,
             &store.session.title,
@@ -4177,43 +4159,40 @@ impl PendingAutomations {
             autopilot,
             cost,
             SessionStatus::Idle,
-            automation.clock.now_ms() / MILLIS_PER_SECOND,
+            hook.clock.now_ms() / MILLIS_PER_SECOND,
         );
-        let deps = AutomationDeps {
+        let deps = HookDeps {
             state_dir: store.dir.clone(),
             session_id,
             cwd,
-            user_config_dir: automation.user_config_dir,
-            bundled: None,
             features,
-            frontend: automation.frontend,
-            config: automation.config,
-            controls: store.session.meta.automations.clone(),
-            launch: launch_armings(profile.as_deref(), automation.armings),
+            frontend: hook.frontend,
+            config: hook.config,
+            controls: store.session.meta.hooks.clone(),
             facts,
-            clock: automation.clock,
-            http: automation.http,
+            clock: hook.clock,
+            rules: Some(rules),
         };
         Self {
             deps,
             mode,
-            fast: automation.fast,
+            fast: hook.fast,
         }
     }
 
     /// Starts the runtime on `work`, and has every save of `store` keep its controls. Holding
     /// `store` keeps a save the runtime asks for until then. One that cannot start leaves the
-    /// session without automations.
+    /// session without hooks.
     async fn start(
         self,
         work: &SessionRuntimes,
         store: &mut SessionStore,
         autopilot: Option<AutopilotHandle>,
-    ) -> Option<SdkAutomations> {
+    ) -> Option<SdkHooks> {
         let Self { deps, mode, fast } = self;
-        let shared = work.start_automations(deps).await?;
-        store.automations = Some(shared.handle().clone());
-        Some(SdkAutomations {
+        let shared = work.start_hooks(deps).await?;
+        store.hooks = Some(shared.handle().clone());
+        Some(SdkHooks {
             shared,
             mode,
             fast,
@@ -5035,18 +5014,18 @@ async fn start_background(
 }
 
 /// Starts what a boundary owes the session when no owner handed it runtimes: the background
-/// tasks that never started, and the automations that start stopped.
+/// tasks that never started, and the hooks that start stopped.
 struct OwedRuntimes {
     background_enabled: bool,
     state_dir: StateDir,
     session_id: SessionId,
     work: SessionRuntimes,
     resources: SessionResourceSlot,
-    automation_launch: Option<AutomationLaunch>,
+    hook_launch: Option<HookLaunch>,
     store: Arc<Mutex<Option<SessionStore>>>,
     mode_route: Arc<InteractiveModeRoute>,
     autopilot: Option<AutopilotHandle>,
-    live_automations: Live<AutomationHandle>,
+    live_hooks: Live<HookHandle>,
     task_guidance: TaskGuidance,
 }
 
@@ -5063,7 +5042,7 @@ impl OwedRuntimes {
         self.work
             .start(WorkStart {
                 background: background.clone(),
-                automations: None,
+                hooks: None,
             })
             .await;
         assembler.base_mut().background = background.clone();
@@ -5074,30 +5053,30 @@ impl OwedRuntimes {
         self.resources.replace(Arc::new(readers));
     }
 
-    /// Restarts at `cwd` the automations that stopped, or that served the directory the
+    /// Restarts at `cwd` the hooks that stopped, or that served the directory the
     /// session left when it `relocated`, with the controls they had.
-    async fn restart_automations(
+    async fn restart_hooks(
         &self,
-        automations: &mut Option<Arc<SdkAutomations>>,
+        hooks: &mut Option<Arc<SdkHooks>>,
         peer: Option<&PeerSession>,
         cwd: PathBuf,
         relocated: bool,
     ) {
         if relocated {
-            self.work.stop_automations().await;
+            self.work.stop_hooks().await;
         }
-        if self.work.automations().is_some() {
+        if self.work.hooks().is_some() {
             return;
         }
-        let Some(previous) = automations.take() else {
+        let Some(previous) = hooks.take() else {
             return;
         };
-        *automations = match (&self.automation_launch, &mut *self.store.lock().await) {
+        *hooks = match (&self.hook_launch, &mut *self.store.lock().await) {
             (Some(launch), Some(store)) => {
                 if previous.handle().is_booted() {
-                    store.session.meta.automations = Some(saved_controls(previous.handle()));
+                    store.session.meta.hooks = Some(saved_controls(previous.handle()));
                 }
-                PendingAutomations::new(
+                PendingHooks::new(
                     launch.clone(),
                     cwd,
                     store,
@@ -5111,14 +5090,11 @@ impl OwedRuntimes {
             }
             _ => None,
         };
-        if let (Some(peer), Some(automations)) = (peer, &*automations) {
-            automations.attach_peer(peer);
+        if let (Some(peer), Some(hooks)) = (peer, &*hooks) {
+            hooks.attach_peer(peer);
         }
-        self.live_automations.replace(
-            automations
-                .as_ref()
-                .map(|automations| automations.handle().clone()),
-        );
+        self.live_hooks
+            .replace(hooks.as_ref().map(|hooks| hooks.handle().clone()));
     }
 }
 
@@ -5273,11 +5249,11 @@ mod tests {
     use crate::session::control::QueueControl;
     use caudra_storage::id::ControllerId;
 
-    use caudra_automation::event::{ArmedReason, EventDetail, GoalVerdict as FinishedVerdict};
-    use caudra_automation::request::GoalClaim;
-    use caudra_automation::snapshot::FiringStatus;
     use caudra_config::ToolKey;
     use caudra_config::decisions::{AutoRestriction, FeatureMode};
+    use caudra_hooks::event::{ArmedReason, EventDetail, GoalVerdict as FinishedVerdict};
+    use caudra_hooks::request::GoalClaim;
+    use caudra_hooks::snapshot::FiringStatus;
     use caudra_providers::{ContentBlock, Role};
     use caudra_providers::{HistoryItemKind, TokenUsage};
     use caudra_storage::autopilot::{AutopilotBudget, AutopilotStopper};
@@ -5298,25 +5274,25 @@ mod tests {
 
     use crate::agent::change_recording::ChangeRecorder;
     use crate::agent::change_recording::fixture::FakeChanges;
-    use crate::automation::clock::FakeClock;
-    use crate::automation::frontend::stop_runtime;
-    use crate::automation::manager::{AutomationRuntime, GOAL_OWNED_BY_AUTOPILOT};
-    use crate::automation::testing::AutomationFixture;
     use crate::autopilot::{ActionName, AutopilotDecision, DecisionKind, StoodDown};
     use crate::decisions::{DecisionFeature, NoteAnchor, NoteOutcome};
     use crate::headless::test_support::{
-        ANSWER, ARM_ALWAYS, ARMED_TRIGGER, CANCEL_PAUSES, CHANGE_PROMPT, CHILD_TASK,
-        COMPACTION_SUMMARY, CONTROLLER_LABEL, COURIER, CWD, ENGAGEMENT_LOGGED, EVENT_WRITE_FAILED,
-        FIRST_ENGAGEMENT, FIRST_RUN, GOAL, GOAL_FINISHED_TRIGGER, GOAL_REASON, GOALS, GREETER,
-        IDLE_CARRIES_RUN, IDLE_TRIGGER, LOG_BODY, MODEL_SPEC, NO_AUTOMATIONS, OTHER_GOAL, PAUSING,
-        PERMISSION_COMMAND, PERMISSION_REQUEST_ID, PERMISSION_TOOL, PLAN_ANNOUNCED, PLAN_FILE,
-        PLAN_TEXT, PLAN_WRITE_CALL, PLANNING_PROMPT, PROMPT, REFUSAL_NOTICED, RETRY_UNREPORTED,
-        STOP_FAILURE_UNREPORTED, STOP_LATCH_IGNORED, TestSession, WATCHER, answered, arm,
+        ANSWER, ARMED_TRIGGER, CANCEL_PAUSES, CHANGE_PROMPT, CHILD_TASK, COMPACTION_SUMMARY,
+        CONTROLLER_LABEL, COURIER, CWD, ENGAGEMENT_LOGGED, EVENT_WRITE_FAILED, FIRST_ENGAGEMENT,
+        FIRST_RUN, GOAL, GOAL_FINISHED_TRIGGER, GOAL_REASON, GOALS, GREETER, IDLE_CARRIES_RUN,
+        IDLE_TRIGGER, LOG_BODY, MODEL_SPEC, NO_HOOKS, OTHER_GOAL, PAUSING, PERMISSION_COMMAND,
+        PERMISSION_REQUEST_ID, PERMISSION_TOOL, PLAN_ANNOUNCED, PLAN_FILE, PLAN_TEXT,
+        PLAN_WRITE_CALL, PLANNING_PROMPT, PROMPT, REFUSAL_NOTICED, RETRY_UNREPORTED,
+        STOP_FAILURE_UNREPORTED, STOP_LATCH_IGNORED, TestSession, WATCHER, answered,
         background_child, barrier, child, displayed, ended, fired_on, firing, load, message_body,
-        notice, pending_permission, permission_manager, prompt, run_turn, served, served_beside,
-        session_id, shutdown_interactive, store_in, stored, text_answer, unoffered_call, within,
-        write_script,
+        notice, pending_permission, permission_manager, prompt, register, run_turn, served,
+        served_beside, session_id, shutdown_interactive, store_in, stored, text_answer,
+        unoffered_call, within,
     };
+    use crate::hooks::clock::FakeClock;
+    use crate::hooks::frontend::stop_runtime;
+    use crate::hooks::manager::{GOAL_OWNED_BY_AUTOPILOT, HookRuntime};
+    use crate::hooks::testing::HookFixture;
     use crate::permissions::{PermissionAnswer, PermissionLifetime, PermissionRequest};
     use crate::prompt::ResolvedSlots;
     use crate::restart::{RestoredInterruption, RestoredWork, StopCause};
@@ -6959,9 +6935,9 @@ mod tests {
 
     const FIRE_ID: &str = "fire-1";
 
-    const AUTOMATION_TITLE: &str = "Ship the release";
+    const HOOK_TITLE: &str = "Ship the release";
 
-    const AUTOMATION_RUN: u64 = 0;
+    const HOOK_RUN: u64 = 0;
 
     /// USD.
     const TURN_COST: f64 = 0.25;
@@ -6983,7 +6959,7 @@ mod tests {
     const REARMS_ON_RESUME: &str = "a binding must re-arm on resume";
 
     /// The store of the fixture's saved session.
-    fn fixture_store(fixture: &AutomationFixture) -> SessionStore {
+    fn fixture_store(fixture: &HookFixture) -> SessionStore {
         SessionStore::open_in(
             fixture.state_dir().clone(),
             fixture.session_id(),
@@ -6997,7 +6973,7 @@ mod tests {
         Envelope {
             event,
             subagent: None,
-            run_id: AUTOMATION_RUN,
+            run_id: HOOK_RUN,
             task: None,
         }
     }
@@ -7067,32 +7043,26 @@ mod tests {
     #[test]
     fn the_session_settles_only_once_the_forwarder_hands_over_the_run_end() {
         smol::block_on(async {
-            let fixture = AutomationFixture::default();
-            write_script(
-                &fixture.user_scripts(),
-                WATCHER,
-                &[IDLE_TRIGGER],
-                &[ARM_ALWAYS],
-                LOG_BODY,
-            );
-            let (work, automations, events, _) = served(&fixture, fixture_store(&fixture)).await;
+            let fixture = HookFixture::default();
+            register(&fixture, WATCHER, &[IDLE_TRIGGER], LOG_BODY);
+            let (work, hooks, events, _) = served(&fixture, fixture_store(&fixture)).await;
+            fixture.arm(hooks.handle(), WATCHER).await;
             let goal = GoalHandle::default();
 
-            automations.run_started(AUTOMATION_RUN, StartedBy::User, AUTOMATION_TITLE, &goal);
-            automations
+            hooks.run_started(HOOK_RUN, StartedBy::User, HOOK_TITLE, &goal);
+            hooks
                 .shared
                 .forwarded(&main_run(answered(TURN_COST)), &goal);
             assert_eq!(
-                automations.shared.blockers(false, Vec::new()),
+                hooks.shared.blockers(false, Vec::new()),
                 [SettleBlocker::Busy],
                 "{UNTIL_RUN_END}"
             );
-            automations.shared.forwarded(&main_run(ended()), &goal);
-            let blockers = automations.shared.blockers(false, Vec::new());
-            automations.observe(AUTOMATION_TITLE, &goal, blockers);
+            hooks.shared.forwarded(&main_run(ended()), &goal);
+            let blockers = hooks.shared.blockers(false, Vec::new());
+            hooks.observe(HOOK_TITLE, &goal, blockers);
             let idle = firing(&events, WATCHER, FiringStatus::Completed).await;
-            let EventDetail::Idle(detail) = fired_on(automations.handle(), &idle.fire_id).await
-            else {
+            let EventDetail::Idle(detail) = fired_on(hooks.handle(), &idle.fire_id).await else {
                 panic!("{IDLE_CARRIES_RUN}");
             };
             work.shutdown(|| ()).await.unwrap();
@@ -7141,22 +7111,17 @@ mod tests {
         autopilot: bool,
     ) {
         smol::block_on(async {
-            let fixture = AutomationFixture::default();
-            write_script(
-                &fixture.user_scripts(),
-                WATCHER,
-                &[GOAL_FINISHED_TRIGGER],
-                &[ARM_ALWAYS],
-                LOG_BODY,
-            );
-            let (work, automations, events, _) = served(&fixture, fixture_store(&fixture)).await;
+            let fixture = HookFixture::default();
+            register(&fixture, WATCHER, &[GOAL_FINISHED_TRIGGER], LOG_BODY);
+            let (work, hooks, events, _) = served(&fixture, fixture_store(&fixture)).await;
+            fixture.arm(hooks.handle(), WATCHER).await;
 
-            automations
+            hooks
                 .shared
                 .forwarded(&main_run(event), &GoalHandle::default());
             let finished = firing(&events, WATCHER, FiringStatus::Completed).await;
             let EventDetail::GoalFinished(detail) =
-                fired_on(automations.handle(), &finished.fire_id).await
+                fired_on(hooks.handle(), &finished.fire_id).await
             else {
                 panic!("{GOAL_REPORTED}");
             };
@@ -7173,15 +7138,15 @@ mod tests {
     #[test]
     fn a_claimed_goal_never_replaces_one_autopilot_owns() {
         smol::block_on(async {
-            let fixture = AutomationFixture::default();
+            let fixture = HookFixture::default();
             let autopilot = AutopilotHandle::default();
             autopilot.engage(true, None);
-            let (work, automations, host, _) =
+            let (work, hooks, host, _) =
                 served_beside(&fixture, fixture_store(&fixture), Some(autopilot)).await;
             let goal = GoalHandle::default();
             goal.set(OTHER_GOAL).unwrap();
             let claim = OutboxClaim {
-                automation: GOALS.into(),
+                hook: GOALS.into(),
                 fire_id: FIRE_ID.into(),
                 seq: 0,
                 text: GOAL.into(),
@@ -7194,7 +7159,7 @@ mod tests {
                 }),
             };
 
-            automations.set_goal(&goal, &claim);
+            hooks.set_goal(&goal, &claim);
             let refused = notice(&host).await;
             work.shutdown(|| ()).await.unwrap();
 
@@ -7214,32 +7179,27 @@ mod tests {
     #[test]
     fn an_error_ending_a_claimed_run_backs_deliveries_off_without_pausing() {
         smol::block_on(async {
-            let fixture = AutomationFixture::default();
-            write_script(
-                &fixture.user_scripts(),
-                COURIER,
-                &[ARMED_TRIGGER],
-                &[ARM_ALWAYS],
-                &message_body(),
-            );
-            let (work, automations, events, _) = served(&fixture, fixture_store(&fixture)).await;
+            let fixture = HookFixture::default();
+            register(&fixture, COURIER, &[ARMED_TRIGGER], &message_body());
+            let (work, hooks, events, _) = served(&fixture, fixture_store(&fixture)).await;
+            fixture.arm(hooks.handle(), COURIER).await;
             firing(&events, COURIER, FiringStatus::Completed).await;
             let goal = GoalHandle::default();
 
-            let claim = automations.shared.claim().await.expect(NO_CLAIM);
-            let started_by = StartedBy::Automation {
-                automation: claim.automation,
+            let claim = hooks.shared.claim().await.expect(NO_CLAIM);
+            let started_by = StartedBy::Hook {
+                hook: claim.hook,
                 fire_id: claim.fire_id,
             };
-            automations.run_started(AUTOMATION_RUN, started_by, AUTOMATION_TITLE, &goal);
-            automations.shared.forwarded(
+            hooks.run_started(HOOK_RUN, started_by, HOOK_TITLE, &goal);
+            hooks.shared.forwarded(
                 &main_run(AgentEvent::Error {
                     message: TURN_FAILURE.into(),
                 }),
                 &goal,
             );
-            barrier(automations.handle()).await;
-            let controls = automations.handle().state().session.controls.clone();
+            barrier(hooks.handle()).await;
+            let controls = hooks.handle().state().session.controls.clone();
             work.shutdown(|| ()).await.unwrap();
 
             assert_eq!(
@@ -7258,23 +7218,17 @@ mod tests {
         drops_empty: Option<StoredMode>,
     ) {
         smol::block_on(async {
-            let fixture = AutomationFixture::default();
-            write_script(
-                &fixture.user_scripts(),
-                GREETER,
-                &[ARMED_TRIGGER],
-                &[],
-                LOG_BODY,
-            );
+            let fixture = HookFixture::default();
+            register(&fixture, GREETER, &[ARMED_TRIGGER], LOG_BODY);
             let unsaved = StoredSession::new(MODEL_SPEC, &fixture.project().to_string_lossy());
             let session = unsaved.id;
             let lease = Arc::new(SessionLease::acquire(fixture.state_dir(), session).unwrap());
             let mut store =
                 SessionStore::from_session(fixture.state_dir().clone(), unsaved, true, lease);
             store.drops_empty = drops_empty;
-            let (work, automations, host, store) = served(&fixture, store).await;
+            let (work, hooks, host, store) = served(&fixture, store).await;
 
-            automations.handle().request(arm(GREETER)).await.unwrap();
+            fixture.arm(hooks.handle(), GREETER).await;
             within(SAVED_FIRST, firing(&host, GREETER, FiringStatus::Completed)).await;
             assert!(
                 StoredSession::load(session, fixture.state_dir()).is_ok(),
@@ -7288,14 +7242,14 @@ mod tests {
             let controls = StoredSession::load(session, fixture.state_dir())
                 .unwrap()
                 .meta
-                .automations;
-            let resumed = AutomationRuntime::spawn(AutomationDeps {
+                .hooks;
+            let resumed = HookRuntime::spawn(HookDeps {
                 frontend: Frontend::Sdk,
                 controls,
-                ..fixture.deps(session, &[])
+                ..fixture.deps(session)
             })
             .await
-            .expect(NO_AUTOMATIONS);
+            .expect(NO_HOOKS);
             let rearmed =
                 firing(&resumed.handle().events(), GREETER, FiringStatus::Completed).await;
             let reason = fired_on(&resumed.handle(), &rearmed.fire_id).await;
@@ -7899,9 +7853,9 @@ mod tests {
     }
 
     /// `(finishing, unsettled)`: whether the work holds a plan prompt, and whether it keeps the
-    /// automations' session from settling. A plan prompt never waits for a runtime that can
+    /// hooks' session from settling. A plan prompt never waits for a runtime that can
     /// never finish or for mail a stop held. A shell still running beside held reports holds a
-    /// plan prompt, while the automations may start the run that carries the reports.
+    /// plan prompt, while the hooks may start the run that carries the reports.
     #[test_case(false, IDLE_WORK, true, false, false => (false, false) ; "nothing")]
     #[test_case(true, IDLE_WORK, true, false, false => (true, true) ; "a_subagent")]
     #[test_case(false, RUNNING, true, false, false => (true, true) ; "a_running_task")]

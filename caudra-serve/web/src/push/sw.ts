@@ -1,5 +1,5 @@
 /// <reference lib="webworker" />
-import { alertTarget, pushTarget } from "@/push/route"
+import { alertOptions, alertTarget, appAlert, pushApp, pushTarget } from "@/push/route"
 import { OPEN_INBOX_MESSAGE, OPEN_INBOX_PAGE } from "#web/push/open-inbox"
 
 declare const self: ServiceWorkerGlobalScope
@@ -22,8 +22,8 @@ self.addEventListener("push", (event) => {
   event.waitUntil((async () => {
     let alert
     try { alert = event.data?.json() } catch { return acknowledgeQuietly() }
-    if (!alertTarget(alert) || (await windows()).some((tab) => tab.focused)) return acknowledgeQuietly()
-    await self.registration.showNotification(alert.title, { body: alert.body, tag: alert.id, data: alert.url })
+    if (!(alertTarget(alert) || appAlert(alert)) || (await windows()).some((tab) => tab.focused)) return acknowledgeQuietly()
+    await self.registration.showNotification(alert.title, alertOptions(alert))
   })())
 })
 
@@ -34,8 +34,7 @@ async function openInbox() {
   tab.postMessage(OPEN_INBOX_MESSAGE)
 }
 
-async function openSession(session: string) {
-  const path = `/sessions/${encodeURIComponent(session)}`
+async function openPage(path: string) {
   const tab = (await windows()).find((client) => new URL(client.url).pathname === path)
   if (tab) await tab.focus()
   else await self.clients.openWindow(path)
@@ -44,7 +43,10 @@ async function openSession(session: string) {
 self.addEventListener("notificationclick", (event) => {
   event.notification.close()
   const data = event.notification.data
-  const target = typeof data === "string" ? pushTarget(data) : null
+  if (typeof data !== "string") return
+  const target = pushTarget(data)
+  const app = pushApp(data)
   if (target?.kind === "inbox") event.waitUntil(openInbox())
-  else if (target) event.waitUntil(openSession(target.route.session))
+  else if (target) event.waitUntil(openPage(`/sessions/${encodeURIComponent(target.route.session)}`))
+  else if (app) event.waitUntil(openPage(`/app/${app}`))
 })

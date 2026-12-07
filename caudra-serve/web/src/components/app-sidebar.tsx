@@ -2,6 +2,7 @@ import { useEffect, type ComponentProps } from "react"
 import { cn } from "cn"
 import { XIcon } from "lucide-react"
 
+import { AppsList } from "#web/apps/apps-list"
 import { Brand } from "#web/components/brand"
 import { Button } from "#web/components/ui/button"
 import { SettingsMenu } from "#web/components/settings-menu"
@@ -93,6 +94,7 @@ export function AppSidebar(props: ComponentProps<typeof Sidebar>) {
         </div>
       </HoverCardsContext.Provider>
       <SidebarFooter className={railed ? "items-center px-0 py-1" : "border-t p-0"}>
+        {!railed && <AppsList />}
         <SettingsMenu iconOnly={railed} />
       </SidebarFooter>
     </Sidebar>

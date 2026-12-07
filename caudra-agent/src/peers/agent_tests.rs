@@ -114,7 +114,7 @@ impl Receiver {
                 mode: WireMode::Build,
                 permission_mode: PermissionMode::Ask,
                 external: false,
-                automation: None,
+                hook: None,
                 node: None,
                 ingress_token: None,
                 external_hold: false,

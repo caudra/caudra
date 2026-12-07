@@ -85,7 +85,7 @@ While you're there, make the dev setup repeatable too: seeded data, test users, 
 
 ## Keep the verification skill honest
 
-Apps change, and feature maps go out of date. Run this at least once a day, ideally from a scheduled automation so nobody has to remember:
+Apps change, and feature maps go out of date. Run this at least once a day, ideally on a schedule so nobody has to remember:
 
 ```text
 /pstack:maintain-verification-skill
@@ -93,7 +93,7 @@ Apps change, and feature maps go out of date. Run this at least once a day, idea
 
 [`/pstack:maintain-verification-skill`](../../skills/maintain-verification-skill/SKILL.md) audits the generated skill: one read-only source reader per feature in parallel, then one live pass that drives every mapped feature. It ends in exactly one of three outcomes. `clean` means full coverage and nothing to ship. `changed` means one PR of proven corrections, confined to the verification skill's own directory. `blocked` names the blocker. It never edits product code. If the live pass catches a product regression, it reports the regression instead of hiding it with a doc edit.
 
-To schedule it, ask the agent to write an automation with the `caudra-automation-dev` skill: user scope, in the `user_dir` that `await automation.list()` reports, triggers `[{ kind: "schedule", at: "09:00" }]`, and a body of `await message("Load pstack/maintain-verification-skill with the skill tool and follow it.");`. It validates it with `await automation.validate("<name>")`, and you arm it in the session that should run it with `/automations arm <name>`. When you no longer need it, `/automations disarm <name>` stops it.
+To schedule it, ask the agent in the session that should run it to arm a prompt hook with the `caudra-hooks` skill: `on: [{ kind: "schedule", cron: "0 9 * * *" }]` and `action: { prompt: "Load pstack/maintain-verification-skill with the skill tool and follow it." }`. A hook acts only while Caudra has its session open, and `/hooks` disarms it when you no longer need it. To run it with no session open, ask for an app instead, with the `caudra-app-dev` skill: under `caudra serve`, its schedule trigger commissions a session that runs the skill.
 
 ## Prove a property with a formal verification skill
 

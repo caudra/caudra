@@ -241,8 +241,10 @@ pub struct MessageSender {
     pub permission: String,
     /// Sent by a script outside every session, which nothing can reply to.
     pub external: bool,
-    /// The automation that sent the message on its session's behalf.
-    pub automation: Option<String>,
+    /// The hook that sent the message on its session's behalf. Peers and hubs of every version
+    /// read it under the name hooks had before.
+    #[serde(rename = "automation")]
+    pub hook: Option<String>,
     /// The machine the hub attests the sender is on, by node id.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node: Option<String>,
@@ -900,7 +902,7 @@ fn insert_message(
             message.text,
             message.reply_to,
             sql_ms(message.created_ms)?,
-            sender.automation,
+            sender.hook,
             sender.node,
             sender.token,
             sender.node_label,
@@ -1088,7 +1090,7 @@ fn stored_message(row: &Row<'_>) -> rusqlite::Result<StoredMessage> {
                 mode: row.get(9)?,
                 permission: row.get(10)?,
                 external: row.get(11)?,
-                automation: row.get(15)?,
+                hook: row.get(15)?,
                 node: row.get(16)?,
                 token: row.get(17)?,
                 node_label: row.get(18)?,
@@ -1156,7 +1158,7 @@ mod tests {
     const TOPIC: &str = "ci.failures";
     const OTHER_TOPIC: &str = "deploy.done";
     const TEXT: &str = "The build failed";
-    const AUTOMATION: &str = "ci-triage";
+    const HOOK: &str = "ci-triage";
     const NODE: &str = "node-laptop";
     const NODE_LABEL: &str = "laptop";
     const INGRESS_TOKEN: &str = "mtk_brisk-calm-otter";
@@ -1198,7 +1200,7 @@ mod tests {
                 mode: "build".into(),
                 permission: "ask".into(),
                 external: false,
-                automation: None,
+                hook: None,
                 node: None,
                 token: None,
                 node_label: None,
@@ -1280,11 +1282,11 @@ mod tests {
     }
 
     #[test_case(None; "session")]
-    #[test_case(Some(AUTOMATION); "automation")]
-    fn history_keeps_the_automation_that_sent_a_message(automation: Option<&str>) {
+    #[test_case(Some(HOOK); "hook")]
+    fn history_keeps_the_hook_that_sent_a_message(hook: Option<&str>) {
         let (_root, _state, mut log) = fixture();
         let mut sent = message("a", topic(TOPIC), ROUTE, SESSION);
-        sent.sender.automation = automation.map(str::to_owned);
+        sent.sender.hook = hook.map(str::to_owned);
         log.record(&sent, &[]).unwrap();
         let history = log.history(&HistoryChannel::All, None, LIMIT).unwrap();
         assert_eq!(history[0].message, sent);

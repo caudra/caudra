@@ -3,11 +3,7 @@
 //! everything outside the markers stays as written.
 
 use std::fmt::{self, Display, Formatter, Write};
-use std::fs;
-use std::path::{Path, PathBuf};
 
-use caudra_agent::automation::catalog::needed_features;
-use caudra_automation::meta::parse_meta;
 use caudra_config::example::{Document, mcp, permissions};
 use caudra_config::files::{self, ConfigFile};
 
@@ -19,34 +15,6 @@ const MARKER_CLOSE: &str = "<!-- /caudra-docgen:";
 const MARKER_END: &str = " -->";
 /// The path of the keys that come before any table header.
 const TOP_LEVEL: &str = "";
-/// Where `caudra-automation` keeps the examples its tests replay, from this
-/// crate's directory.
-const EXAMPLES_DIR: &str = "../caudra-automation/tests/examples";
-const EXAMPLE_EXTENSION: &str = "ts";
-/// Every example in [`EXAMPLES_DIR`], in teaching order: one session first,
-/// then unattended sessions and other services, then a swarm.
-const AUTOMATION_EXAMPLES: [&str; 17] = [
-    "follow-up",
-    "retry-overload",
-    "keep-going",
-    "timebox",
-    "goal-chain",
-    "standup",
-    "spend-guard",
-    "page-me",
-    "goal-webhook",
-    "ci-watch",
-    "join-swarm",
-    "status-beacon",
-    "status-desk",
-    "work-nudge",
-    "task-tracker",
-    "commission-watch",
-    "ci-triage",
-];
-const PATTERN_HEADING: &str = "### ";
-const SENTENCE_END: char = '.';
-const NEEDS_SEPARATOR: &str = " and ";
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum MarkerError {
@@ -80,9 +48,8 @@ pub struct Region {
     source: Source,
 }
 
-/// What a region is generated from.
+/// What a region is generated from: keys of a config file's reference.
 enum Source {
-    /// Keys of a config file's reference.
     Keys {
         file: &'static ConfigFile,
         tables: &'static [RegionTable],
@@ -90,8 +57,6 @@ enum Source {
         /// page does.
         footer: bool,
     },
-    /// The automation examples of these names, in this order.
-    Examples(&'static [&'static str]),
 }
 
 pub const REGIONS: &[Region] = &[
@@ -141,11 +106,6 @@ pub const REGIONS: &[Region] = &[
             footer: true,
         },
     },
-    Region {
-        page: "automations",
-        name: "automation-patterns",
-        source: Source::Examples(&AUTOMATION_EXAMPLES),
-    },
 ];
 
 impl Region {
@@ -156,7 +116,6 @@ impl Region {
                 tables,
                 footer,
             } => keys_region(file, tables, footer),
-            Source::Examples(names) => patterns(names),
         }
     }
 
@@ -237,42 +196,6 @@ pub fn footer(file: &ConfigFile) -> String {
     )
 }
 
-/// The automation examples of `names`, in order, as the tests replay them.
-fn patterns(names: &[&str]) -> String {
-    let mut out = String::new();
-    for name in names {
-        let path = examples_dir().join(name).with_extension(EXAMPLE_EXTENSION);
-        let source =
-            fs::read_to_string(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
-        write_pattern(&mut out, name, &source);
-    }
-    out
-}
-
-fn examples_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join(EXAMPLES_DIR)
-}
-
-/// One example under its name: its description, the experimental switches
-/// it needs besides `automations`, and its source.
-fn write_pattern(out: &mut String, name: &str, source: &str) {
-    let meta = parse_meta(source).unwrap_or_else(|error| panic!("the {name} example: {error}"));
-    writeln!(
-        out,
-        "{PATTERN_HEADING}{name}\n\n{}{SENTENCE_END}\n",
-        meta.description.trim_end_matches(SENTENCE_END)
-    )
-    .unwrap();
-    let needs: Vec<String> = needed_features(&meta)
-        .iter()
-        .map(|feature| format!("`{feature}`"))
-        .collect();
-    if !needs.is_empty() {
-        writeln!(out, "Needs {}{SENTENCE_END}\n", needs.join(NEEDS_SEPARATOR)).unwrap();
-    }
-    writeln!(out, "```ts\n{}\n```\n", source.trim_end()).unwrap();
-}
-
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
@@ -281,10 +204,7 @@ mod tests {
     use caudra_config::files::{self, ConfigFile};
     use test_case::test_case;
 
-    use super::{
-        AUTOMATION_EXAMPLES, EXAMPLE_EXTENSION, MarkerError, PATTERN_HEADING, REGIONS, Region,
-        Source, examples_dir, reference, write_pattern,
-    };
+    use super::{MarkerError, REGIONS, Region, Source, reference};
     use crate::page_path;
 
     const OPEN: &str = "<!-- caudra-docgen:sample -->";
@@ -301,27 +221,6 @@ mod tests {
             footer: true,
         },
     };
-    const SAMPLE_PATTERNS: Region = Region {
-        page: "sample",
-        name: "sample",
-        source: Source::Examples(&[]),
-    };
-    const NUDGE: &str = "nudge";
-    const NUDGE_SOURCE: &str = r#"export const meta = {
-    name: "nudge",
-    description: "Ask for the tests when a turn ends",
-    triggers: [{ kind: "idle" }],
-};
-await message("Run the tests.");"#;
-    const DESK: &str = "desk";
-    const DESK_SOURCE: &str = r#"export const meta = {
-    name: "desk",
-    description: "Pass each message on to the session.",
-    triggers: [{ kind: "message_received", consume: true }],
-};
-await message("A message arrived.", { attach: event.text });
-"#;
-
     #[test]
     fn a_splice_replaces_only_the_text_between_the_markers() {
         let page = format!("{BEFORE}{OPEN}\n{STALE}\n{CLOSE}{AFTER}");
@@ -346,12 +245,10 @@ await message("A message arrived.", { attach: event.text });
         parts: &[&str],
         expected: MarkerError,
     ) {
-        for region in [&SAMPLE, &SAMPLE_PATTERNS] {
-            assert_eq!(
-                region.splice(&parts.concat()).err().as_ref(),
-                Some(&expected)
-            );
-        }
+        assert_eq!(
+            SAMPLE.splice(&parts.concat()).err().as_ref(),
+            Some(&expected)
+        );
     }
 
     #[test]
@@ -368,9 +265,7 @@ await message("A message arrived.", { attach: event.text });
     fn the_regions_of_a_file_list_every_key_of_its_reference() {
         let mut generated: BTreeMap<&str, (&ConfigFile, String)> = BTreeMap::new();
         for region in REGIONS {
-            let Source::Keys { file, .. } = region.source else {
-                continue;
-            };
+            let Source::Keys { file, .. } = region.source;
             generated
                 .entry(file.name)
                 .or_insert_with(|| (file, String::new()))
@@ -385,52 +280,5 @@ await message("A message arrived.", { attach: event.text });
                 }
             }
         }
-    }
-
-    #[test]
-    fn the_automation_examples_are_the_files_of_their_directory() {
-        let mut on_disk: Vec<String> = fs::read_dir(examples_dir())
-            .unwrap()
-            .map(|entry| entry.unwrap().path())
-            .filter(|path| {
-                path.extension()
-                    .is_some_and(|extension| extension == EXAMPLE_EXTENSION)
-            })
-            .filter_map(|path| Some(path.file_stem()?.to_str()?.to_owned()))
-            .collect();
-        on_disk.sort_unstable();
-        let mut listed = AUTOMATION_EXAMPLES.to_vec();
-        listed.sort_unstable();
-        assert_eq!(listed, on_disk);
-    }
-
-    #[test]
-    fn a_pattern_region_shows_its_examples_in_their_order() {
-        for region in REGIONS {
-            let Source::Examples(names) = region.source else {
-                continue;
-            };
-            let generated = region.generate();
-            let headings: Vec<&str> = generated
-                .lines()
-                .filter_map(|line| line.strip_prefix(PATTERN_HEADING))
-                .collect();
-            assert_eq!(headings, names, "{}", region.name);
-        }
-    }
-
-    #[test]
-    fn a_pattern_shows_the_name_description_needs_and_source_of_each_example() {
-        let mut out = String::new();
-        write_pattern(&mut out, NUDGE, NUDGE_SOURCE);
-        write_pattern(&mut out, DESK, DESK_SOURCE);
-        let expected = format!(
-            "### {NUDGE}\n\nAsk for the tests when a turn ends.\n\n```ts\n{NUDGE_SOURCE}\n```\n\n\
-             ### {DESK}\n\nPass each message on to the session.\n\n\
-             Needs `experimental.agent_messaging`.\n\n\
-             ```ts\n{}\n```\n\n",
-            DESK_SOURCE.trim_end()
-        );
-        assert_eq!(out, expected);
     }
 }

@@ -162,6 +162,40 @@ CREATE TABLE workflow_run_events (
     };
 }
 
+/// Undoes schema 71. The automation rows it dropped stay dropped.
+#[cfg(test)]
+macro_rules! hooks_downgrade {
+    () => {
+        concat!(
+            "DROP TABLE hook_actions; DROP TABLE hook_firings; DROP TABLE hook_sources; \
+             DROP TABLE hook_bindings;\n\
+             DELETE FROM script_reports WHERE run_id IN \
+                 (SELECT run_id FROM script_runs WHERE surface = 'hook');\n\
+             DELETE FROM script_calls WHERE run_id IN \
+                 (SELECT run_id FROM script_runs WHERE surface = 'hook');\n\
+             DELETE FROM script_runs WHERE surface = 'hook';\n",
+            crate::script_runs::rebuild_surfaces!(v70, "v71"),
+            crate::automation::tables!(current, current, current),
+            crate::automation::firing_delivery_column!()
+        )
+    };
+}
+
+/// Undoes schema 70.
+#[cfg(test)]
+macro_rules! apps_downgrade {
+    () => {
+        "DROP TABLE app_commissions; DROP TABLE app_occurrences; DROP TABLE app_ui_approvals; \
+         DROP TABLE app_bindings; \
+         DROP TABLE app_runs; \
+         DROP TABLE app_state; \
+         DROP TABLE app_installations;"
+    };
+}
+
+/// Undoes schemas 71 and 70, for tests outside this module.
+#[cfg(test)]
+pub(crate) const APPS_DOWNGRADE: &str = concat!(hooks_downgrade!(), apps_downgrade!());
 /// Undoes schema 69.
 #[cfg(test)]
 macro_rules! usage_place_downgrade {
@@ -317,9 +351,11 @@ macro_rules! workflows_downgrade {
         )
     };
 }
-/// Undoes schemas 69 to 60.
+/// Undoes schemas 71 to 60.
 #[cfg(test)]
 pub(crate) const WORKFLOWS_DOWNGRADE: &str = concat!(
+    hooks_downgrade!(),
+    apps_downgrade!(),
     usage_place_downgrade!(),
     remote_content_downgrade!(),
     credential_tables_downgrade!(),
@@ -407,12 +443,14 @@ macro_rules! tool_call_record_downgrade {
     };
 }
 
-/// Undoes schemas 69 to 52, for the tests here and in the modules below that
+/// Undoes schemas 71 to 52, for the tests here and in the modules below that
 /// start from an older schema.
 #[cfg(test)]
 macro_rules! session_arrangement_downgrade {
     () => {
         concat!(
+            hooks_downgrade!(),
+            apps_downgrade!(),
             usage_place_downgrade!(),
             remote_content_downgrade!(),
             credential_tables_downgrade!(),
@@ -463,13 +501,13 @@ use super::{
     SessionRelocation, SessionRelocationResult, SessionSummary, StoredSubagent,
     StoredSubagentOutcome, StoredSubagentTaskSpec, StoredTokenUsage, StoredToolUsage, next_epoch,
 };
-use crate::automation::{
-    SESSION_AUTOMATION_BYTES, automation_running, automation_totals, relocate_automations,
-    trim_automations,
-};
 use crate::background::{JobOwner, accept_owned_job_event, copy_background_tasks};
 use crate::backups::{database_migration_backup, permission_review_backup};
 use crate::board::bump_linked_board_clocks;
+use crate::hooks::{
+    SESSION_HOOK_BYTES, accept_hook_delivery, hook_delivery_of, hook_running, hook_totals,
+    relocate_hooks, trim_hooks,
+};
 use crate::id::{Id, IdKind, ItemId, MessageId, SessionId};
 use crate::mail_journal::{self, JournalEntry, JournalWrite};
 use crate::media::MediaStore;
@@ -522,7 +560,7 @@ const BUCKET_COLUMNS: &str = "bucket_start, provider, credential, model, cwd, pu
     subscription, input_tokens, output_tokens, cache_creation, cache_read, cost, priced_turns, unpriced_turns,
     project, worktree";
 
-const SCHEMA_VERSION: i64 = 69;
+const SCHEMA_VERSION: i64 = 71;
 const APPLICATION_ID: i64 = i32::from_be_bytes(*b"CAUD") as i64;
 /// Pages copied per step of the pre-migration backup. The whole file is copied
 /// under the initialization lock, so this only bounds how long the backup holds
@@ -675,7 +713,7 @@ const URI_HEX_DIGITS: &[u8; 16] = b"0123456789ABCDEF";
 #[cfg(not(unix))]
 const INVALID_SQLITE_URI_PATH: &str = "SQLite URI paths must be valid UTF-8 on this platform";
 const RELOCATION_PENDING_REVERT: &str = "the source workspace has a pending revert or restore";
-const RELOCATION_AUTOMATION: &str = "stop running automation firings before relocating";
+const RELOCATION_HOOK: &str = "stop running hook firings before relocating";
 /// The character after [`MAIN_SEPARATOR`], so every path below a directory
 /// sorts before `<directory>` followed by this.
 pub(crate) const AFTER_SEPARATOR: char = '0';
@@ -1489,6 +1527,16 @@ const MIGRATIONS: &[Migration] = &[
         to: 69,
         sql: USAGE_PLACE_COLUMNS,
     },
+    Migration {
+        from: 69,
+        to: 70,
+        sql: crate::apps::TABLES,
+    },
+    Migration {
+        from: 70,
+        to: 71,
+        sql: "",
+    },
 ];
 
 /// Schema 67: provider accounts are now credentials. Every table that named one
@@ -1558,7 +1606,7 @@ DROP TABLE workflow_runs;
         "automation_firings_v59",
         "automation_actions_v59"
     ),
-    crate::script_runs::rebuild_runs!(current, "v59")
+    crate::script_runs::rebuild_runs!(v70, "v59")
 );
 
 /// Schema 57's listing index, which schema 66 rebuilds without the workspace
@@ -1901,7 +1949,7 @@ CREATE TABLE pending_archives (
 /// What a fresh database gets: every migration already folded in.
 fn full_schema() -> String {
     format!(
-        "{SCHEMA}{USAGE_LEDGER_TABLE}{PERMISSION_REVISION_SCHEMA}{TOOL_USAGE_TABLES}{JOB_OWNER_CHECKPOINTS_TABLE}{}{}{}{}{}{}{}{}{AUTOMATION_MESSAGING_SCHEMA}{}{}{}{SESSION_PURPOSE_USAGE_TABLE}{}{}{}{}{}{}{}{}{}{}{}{USAGE_NO_COST_ESTIMATE_COLUMNS}{}{}{}{}{}{SESSION_ARRANGEMENT_COLUMNS}{CALL_AND_TURN_RECORDS}{}{}{SESSIONS_LISTING_INDEX}{}{}{TURN_INVOCATIONS}{}{}{}{}{}{LOCAL_SESSIONS_SCHEMA}{}{USAGE_PLACE_COLUMNS}",
+        "{SCHEMA}{USAGE_LEDGER_TABLE}{PERMISSION_REVISION_SCHEMA}{TOOL_USAGE_TABLES}{JOB_OWNER_CHECKPOINTS_TABLE}{}{}{}{}{}{}{}{}{AUTOMATION_MESSAGING_SCHEMA}{}{}{}{SESSION_PURPOSE_USAGE_TABLE}{}{}{}{}{}{}{}{}{}{}{}{USAGE_NO_COST_ESTIMATE_COLUMNS}{}{}{}{}{}{SESSION_ARRANGEMENT_COLUMNS}{CALL_AND_TURN_RECORDS}{}{}{SESSIONS_LISTING_INDEX}{}{}{TURN_INVOCATIONS}{}{}{}{}{}{LOCAL_SESSIONS_SCHEMA}{}{USAGE_PLACE_COLUMNS}{}{}",
         crate::background::TABLES,
         crate::shell_history::TABLES,
         crate::background::ARCHIVE_SCHEMA,
@@ -1938,9 +1986,14 @@ fn full_schema() -> String {
         MAIL_REQUESTS_SCHEMA.concat(),
         crate::script_runs::CALL_STATE_COLUMNS,
         crate::messages::COMMISSION_ANSWER_SCHEMA,
-        crate::remote_content::TABLE
+        crate::remote_content::TABLE,
+        crate::apps::TABLES,
+        HOOKS_SCHEMA.concat()
     )
 }
+
+/// What schema 71 runs: the automation rows go and the hook tables take their place.
+const HOOKS_SCHEMA: [&str; 2] = [crate::hooks::AUTOMATIONS_TO_HOOKS, crate::hooks::TABLES];
 
 /// What schema 58 adds for agent messaging, in order.
 const MESSAGING_SCHEMA: [&str; 10] = [
@@ -2192,9 +2245,9 @@ pub struct SessionStorageStats {
     pub tool_output_count: u64,
     pub subagent_item_count: u64,
     pub logical_bytes: u64,
-    pub automation_firing_count: u64,
-    pub automation_action_count: u64,
-    pub automation_bytes: u64,
+    pub hook_firing_count: u64,
+    pub hook_action_count: u64,
+    pub hook_bytes: u64,
     pub background_invocation_count: u64,
     pub background_bytes: u64,
     /// Saved full tool outputs, with their uncompressed size. The database
@@ -2216,10 +2269,10 @@ pub struct SessionStorageStats {
 pub struct TrimReport {
     pub tool_output_rows: u64,
     pub tool_output_row_bytes: u64,
-    pub automation_firing_rows: u64,
-    pub automation_action_rows: u64,
-    pub automation_source_rows: u64,
-    pub automation_bytes: u64,
+    pub hook_firing_rows: u64,
+    pub hook_action_rows: u64,
+    pub hook_source_rows: u64,
+    pub hook_bytes: u64,
     pub saved_output_rows: u64,
     pub saved_output_bytes: u64,
     pub artifact_bytes: u64,
@@ -2275,6 +2328,7 @@ struct PreparedPayload {
 struct PreparedHistory {
     payload: PreparedPayload,
     task_event: Option<Value>,
+    hook_delivery: Option<(String, u64)>,
 }
 
 /// A synced pre-commit recovery export. The pending name is versioned and
@@ -3324,7 +3378,7 @@ impl SessionDatabase {
         let pending_cleanup_jobs: i64 =
             self.connection
                 .query_row("SELECT count(*) FROM cleanup_jobs", [], |row| row.get(0))?;
-        let automation = automation_totals(&self.connection)?;
+        let hooks = hook_totals(&self.connection)?;
         let (background_invocation_count, background_bytes) = self.connection.query_row(
             "SELECT count(*), coalesce(sum(bytes), 0) + (SELECT coalesce(sum(length(event_id)), 0) FROM background_receipts) + (SELECT coalesce(sum(byte_count + length(CAST(invocation_id AS BLOB)) + length(CAST(task_id AS BLOB))), 0) FROM job_owner_checkpoints) + (SELECT coalesce(sum(byte_count), 0) FROM background_transcripts) FROM background_tasks",
             [],
@@ -3353,9 +3407,9 @@ impl SessionDatabase {
             tool_output_count: from_i64(tool_output_count, "tool output count")?,
             subagent_item_count: from_i64(subagent_item_count, "subagent item count")?,
             logical_bytes: from_i64(logical_bytes, "logical bytes")?,
-            automation_firing_count: automation.firing_count,
-            automation_action_count: automation.action_count,
-            automation_bytes: automation.bytes,
+            hook_firing_count: hooks.firing_count,
+            hook_action_count: hooks.action_count,
+            hook_bytes: hooks.bytes,
             background_invocation_count: from_i64(
                 background_invocation_count,
                 "background invocation count",
@@ -3735,12 +3789,12 @@ impl SessionDatabase {
     }
 
     /// Scalar facts for every session, or for one working directory. Payload
-    /// tables are never joined to plan retention; automation rows contribute
+    /// tables are never joined to plan retention; hook rows contribute
     /// their accounted size only.
     pub fn session_facts(&self, cwd: Option<&str>) -> Result<Vec<SessionFacts>, SessionError> {
         let mut statement = self.connection.prepare(&format!(
             "SELECT id, title, cwd, created_at, updated_at, last_opened_at, pinned, trimmed_at,\
-                    logical_bytes + {SESSION_AUTOMATION_BYTES} \
+                    logical_bytes + {SESSION_HOOK_BYTES} \
                     + {SESSION_SCRIPT_BYTES} + {SESSION_OWNER_CHECKPOINT_BYTES} + {} + {}, \
                     json_extract(metadata, '$.pending_revert') IS NOT NULL \
              FROM sessions WHERE ?1 IS NULL OR cwd = ?1 \
@@ -3812,7 +3866,7 @@ impl SessionDatabase {
             "DELETE FROM tool_outputs WHERE session_id = ?1 AND byte_count > ?2",
             params![id.as_bytes().as_slice(), TRIM_KEEP_OUTPUT_BYTES],
         )?;
-        let automation = trim_automations(&transaction, id)?;
+        let hooks = trim_hooks(&transaction, id)?;
         trim_script_runs(&transaction, id)?;
         let (saved_output_rows, saved_output_bytes) = delete_session_outputs(&transaction, id)?;
         let removed_rows = from_i64_usize(rows, "trimmed tool output rows")?;
@@ -3853,10 +3907,10 @@ impl SessionDatabase {
         Ok(TrimReport {
             tool_output_rows: from_i64(rows, "trimmed tool output rows")?,
             tool_output_row_bytes: from_i64(bytes, "trimmed tool output bytes")?,
-            automation_firing_rows: automation.firing_rows,
-            automation_action_rows: automation.action_rows,
-            automation_source_rows: automation.source_rows,
-            automation_bytes: automation.bytes,
+            hook_firing_rows: hooks.firing_rows,
+            hook_action_rows: hooks.action_rows,
+            hook_source_rows: hooks.source_rows,
+            hook_bytes: hooks.bytes,
             saved_output_rows,
             saved_output_bytes,
             artifact_bytes,
@@ -4714,10 +4768,10 @@ impl SessionDatabase {
                     reason: RELOCATION_PENDING_REVERT,
                 });
             }
-            if automation_running(&transaction, expected.id)? {
+            if hook_running(&transaction, expected.id)? {
                 return Err(SessionError::RelocationBlocked {
                     id: expected.id,
-                    reason: RELOCATION_AUTOMATION,
+                    reason: RELOCATION_HOOK,
                 });
             }
             if crate::background::protects_session(&transaction, expected.id)? {
@@ -4749,7 +4803,7 @@ impl SessionDatabase {
             if changed != 1 {
                 return Err(SessionError::RelocationSelectionChanged);
             }
-            relocate_automations(&transaction, expected.id)?;
+            relocate_hooks(&transaction, expected.id)?;
             sources
                 .entry(&expected.cwd)
                 .or_default()
@@ -6432,6 +6486,7 @@ impl PreparedHistory {
         let message: Value = serde_json::from_str(payload).map_err(StorageError::from)?;
         Ok(Self {
             payload: PreparedPayload::new(payload)?,
+            hook_delivery: hook_delivery_of(&message),
             task_event: message.get("task_event").is_some().then_some(message),
         })
     }
@@ -7347,6 +7402,11 @@ fn migrate_to_current(
         }
         if step.to == 69 {
             usage_place::backfill(&transaction)?;
+        }
+        if step.to == 71 {
+            for sql in HOOKS_SCHEMA {
+                transaction.execute_batch(sql)?;
+            }
         }
         transaction.pragma_update(None, "user_version", step.to)?;
         MIGRATION.report(MigrationEvent::Phase {
@@ -8410,6 +8470,9 @@ fn insert_history(
     if let Some(message) = &history.task_event {
         accept_owned_job_event(transaction, session_id, &JobOwner::Main, message)?;
     }
+    if let Some(delivery) = &history.hook_delivery {
+        accept_hook_delivery(transaction, session_id, delivery)?;
+    }
     transaction.execute(
         "INSERT INTO main_history_items (session_id, ordinal, payload, byte_count) \
          VALUES (?1, ?2, ?3, ?4)",
@@ -9061,16 +9124,16 @@ mod tests {
     use std::sync::{Barrier, mpsc};
 
     use super::*;
-    use crate::automation::{
-        AutomationActionKind, AutomationActionStatus, AutomationArming, AutomationDelivery,
-        AutomationFiringStatus, AutomationOrigin, AutomationScope, AutomationTrigger,
-        INTERRUPTED_BY_RELOCATION, NewAutomationAction, NewAutomationFiring, session_dir,
-    };
+    use crate::automation::session_dir;
     use crate::autopilot::{DECISIONS_TABLE_V24, StoredAutopilotDecision};
     use crate::background::{JobPayload, ShellJobMetadata, TaskEvent, TaskRecord};
     use crate::backups::BACKUPS_DIR;
     use crate::board::{LinkKind, NewCard};
     use crate::history_search::{HistoryQuery, HistoryScope};
+    use crate::hooks::{
+        HookArming, HookFiringStatus, HookOrigin, HookTrigger, INTERRUPTED_BY_RELOCATION,
+        NewHookFiring,
+    };
     use crate::id::{AgentId, Item, RuleId, UUID_VARIANT_BYTE, UUID_VERSION_BYTE};
     use crate::mail_journal::{JournalStatus, MailJournal};
     use crate::memory_journal::{EntryOrigin, JournalChange, MemoryJournal};
@@ -9208,16 +9271,18 @@ mod tests {
     const RELOCATION_FAILURE: &str = "injected relocation failure";
     const RELOCATION_STORE: &str = "source-workspace-key";
     const RELOCATION_FIRING: &str = "relocation-firing";
-    const COMMISSION_FIRING: &str = "commission-firing";
-    const RELOCATION_PROJECT_AUTOMATION: &str = "project-automation";
-    const RELOCATION_USER_AUTOMATION: &str = "user-automation";
-    const RELOCATION_BUNDLED_AUTOMATION: &str = "bundled-automation";
+    const RELOCATION_HOOK_NAME: &str = "relocating-hook";
+    const LEGACY_AUTOMATION: &str = "legacy-automation";
+    const LEGACY_AUTOMATION_RUN: &str = "run_legacy-automation";
+    const HOOKS_PREVIOUS_SCHEMA: i64 = 70;
+    const AUTOMATION_TABLES_DROPPED: &str =
+        "schema 71 must drop the automation tables and their script runs";
     const RELOCATION_DIGEST: &str =
         "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-    const RELOCATION_AUTOMATION_UNCHANGED: &str =
+    const RELOCATION_HOOK_UNCHANGED: &str =
         "a relocation refused for a running firing must change nothing";
-    const RELOCATION_SETTLES_AUTOMATIONS: &str =
-        "a relocation must interrupt waiting firings and disarm only project automations";
+    const RELOCATION_SETTLES_HOOKS: &str =
+        "a relocation must interrupt waiting firings and keep the binding armed";
     const EMPTY_JSON_OBJECT: &str = "{}";
     const LEDGER_PROVIDER: &str = "test/provider";
     const OTHER_LEDGER_PROVIDER: &str = "other/provider";
@@ -9236,6 +9301,8 @@ mod tests {
     const CHILD_TASK: &str = "child-task";
     const OTHER_CHILD_TASK: &str = "other-child-task";
     const WORKTREE_ORIGINS_DOWNGRADE: &str = concat!(
+        hooks_downgrade!(),
+        apps_downgrade!(),
         usage_place_downgrade!(),
         remote_content_downgrade!(),
         credential_tables_downgrade!(),
@@ -9250,6 +9317,8 @@ mod tests {
     );
     const WORKTREE_ORIGINS_PREVIOUS_SCHEMA: i64 = 58;
     const MAIL_REQUESTS_DOWNGRADE: &str = concat!(
+        hooks_downgrade!(),
+        apps_downgrade!(),
         usage_place_downgrade!(),
         remote_content_downgrade!(),
         credential_tables_downgrade!(),
@@ -9259,6 +9328,8 @@ mod tests {
     );
     const MAIL_REQUESTS_PREVIOUS_SCHEMA: i64 = 63;
     const BROWSER_PROFILES_DOWNGRADE: &str = concat!(
+        hooks_downgrade!(),
+        apps_downgrade!(),
         usage_place_downgrade!(),
         remote_content_downgrade!(),
         credential_tables_downgrade!(),
@@ -9269,6 +9340,8 @@ mod tests {
     );
     const BROWSER_PROFILES_PREVIOUS_SCHEMA: i64 = 62;
     const CALL_STATE_DOWNGRADE: &str = concat!(
+        hooks_downgrade!(),
+        apps_downgrade!(),
         usage_place_downgrade!(),
         remote_content_downgrade!(),
         credential_tables_downgrade!(),
@@ -9277,6 +9350,7 @@ mod tests {
     );
     const CALL_STATE_PREVIOUS_SCHEMA: i64 = 64;
     const LOCAL_SESSIONS_PREVIOUS_SCHEMA: i64 = 65;
+    const APPS_PREVIOUS_SCHEMA: i64 = 69;
     const CREDENTIAL_TABLES_PREVIOUS_SCHEMA: i64 = 66;
     const USAGE_PLACE_PREVIOUS_SCHEMA: i64 = 68;
     const USAGE_PLACE_TABLES: [&str; 3] = ["usage_ledger", "tool_ledger", "cache_warm_episodes"];
@@ -9327,6 +9401,8 @@ mod tests {
     const OLD_CALL_KEPT: &str =
         "a call journaled before schema 65 must load as it was, uncharged and not started";
     const MEMORY_DOWNGRADE: &str = concat!(
+        hooks_downgrade!(),
+        apps_downgrade!(),
         usage_place_downgrade!(),
         remote_content_downgrade!(),
         credential_tables_downgrade!(),
@@ -9344,6 +9420,8 @@ mod tests {
         "an entry stored before schema 62 must load with its body and no provenance";
     const OLD_RUN_KEPT: &str = "a run stored before schema 62 must load with empty counts";
     const MESSAGING_DOWNGRADE: &str = concat!(
+        hooks_downgrade!(),
+        apps_downgrade!(),
         usage_place_downgrade!(),
         remote_content_downgrade!(),
         credential_tables_downgrade!(),
@@ -9365,6 +9443,8 @@ mod tests {
     const JOURNAL_CURRENT: &str = "current";
     const JOURNAL_STALE: &str = "stale";
     const BOARD_DOWNGRADE: &str = concat!(
+        hooks_downgrade!(),
+        apps_downgrade!(),
         usage_place_downgrade!(),
         remote_content_downgrade!(),
         credential_tables_downgrade!(),
@@ -9382,6 +9462,8 @@ mod tests {
     );
     const BOARD_PREVIOUS_SCHEMA: i64 = 54;
     const COMMIT_ORIGINS_DOWNGRADE: &str = concat!(
+        hooks_downgrade!(),
+        apps_downgrade!(),
         usage_place_downgrade!(),
         remote_content_downgrade!(),
         credential_tables_downgrade!(),
@@ -9400,6 +9482,8 @@ mod tests {
     );
     const COMMIT_ORIGINS_PREVIOUS_SCHEMA: i64 = 53;
     const TOOL_CALL_RECORD_DOWNGRADE: &str = concat!(
+        hooks_downgrade!(),
+        apps_downgrade!(),
         usage_place_downgrade!(),
         remote_content_downgrade!(),
         credential_tables_downgrade!(),
@@ -9449,20 +9533,17 @@ mod tests {
     const WORKFLOW_VALUES_REFUSED: &str = "schema 60 must refuse every value it dropped";
     const WORKFLOW_ROWS_DROPPED: &str =
         "schema 60 must drop every row this build cannot read and keep the rest";
-    const RHAI_AUTOMATIONS_PREVIOUS_SCHEMA: i64 = 49;
     const SCRIPT_REPORTS_PREVIOUS_SCHEMA: i64 = 50;
     const SCRIPT_REPORTS_DOWNGRADE: &str = concat!(
         session_arrangement_downgrade!(),
         "DROP TABLE script_reports;"
     );
-    const RHAI_AUTOMATION: &str = "rhai-automation";
     const AUTOMATION_TABLES: [&str; 4] = [
         "automation_bindings",
         "automation_sources",
         "automation_firings",
         "automation_actions",
     ];
-    const RHAI_AUTOMATIONS_DROPPED: &str = "schema 50 must drop every Rhai-era automation row";
     const SCRIPT_RUN_STORES_PREVIOUS_SCHEMA: i64 = 47;
     const SCRIPT_RUN_STORE_COLUMNS: [&str; 2] = ["tool_use_id", "end_store"];
     const RUNNING_SCRIPT_RUN: &str = "run_running-before-48";
@@ -9496,12 +9577,6 @@ mod tests {
     }
     const SESSION_SCOPE_DOWNGRADE: &str = session_scope_downgrade!();
     const SESSION_SCOPE_PREVIOUS_SCHEMA: i64 = 44;
-    const SESSION_AUTOMATION: &str = "session-automation";
-    const DONE_ACTION: &str = "done";
-    const MIGRATION_ACTION_SEQ: u64 = 2;
-    const MIGRATION_ACTION_LINE: u32 = 7;
-    const MIGRATION_ACTION_COLUMN: u32 = 3;
-    const MIGRATION_ACTION_EXPIRES: u64 = 1_900_000_000_000;
     macro_rules! shell_host_downgrade {
         () => {
             concat!(
@@ -9569,8 +9644,6 @@ mod tests {
     }
     const BUNDLED_SCOPE_DOWNGRADE: &str = bundled_scope_downgrade!();
     const BUNDLED_SCOPE_PREVIOUS_SCHEMA: i64 = 36;
-    const MIGRATION_KEEPS_BINDINGS: &str =
-        "rebuilding the bindings for the bundled scope must carry every row across unchanged";
     const BACKGROUND_ARCHIVE_DOWNGRADE: &str = "DROP INDEX background_history; DROP INDEX background_task_version; DROP INDEX background_call_owner; DROP INDEX background_sequence; DROP INDEX background_generation; DROP INDEX background_task_history; DROP INDEX background_owner_history; ALTER TABLE background_tasks DROP COLUMN archived; ALTER TABLE background_tasks DROP COLUMN last_sequence;";
     const PURPOSE_USAGE_DOWNGRADE: &str = "DROP TABLE session_purpose_usage;";
     const PURPOSE_USAGE_PREVIOUS_SCHEMA: i64 = 25;
@@ -13278,96 +13351,83 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
 
     #[test_case(false; "waiting")]
     #[test_case(true; "running_blocks")]
-    fn relocation_settles_automations_or_waits_for_a_running_firing(running: bool) {
+    fn relocation_interrupts_waiting_hook_firings_or_waits_for_a_running_one(running: bool) {
         let (_temp, state_dir) = state_dir();
         let mut database = SessionDatabase::open(&state_dir).unwrap();
         let session = TestSession::new(MODEL, CWD);
         database.save(&session, None).unwrap();
-        for (automation, scope) in [
-            (RELOCATION_PROJECT_AUTOMATION, AutomationScope::Project),
-            (RELOCATION_USER_AUTOMATION, AutomationScope::User),
-            (RELOCATION_BUNDLED_AUTOMATION, AutomationScope::Bundled),
-        ] {
-            database
-                .upsert_automation_binding(&AutomationArming {
-                    session_id: session.id,
-                    automation: automation.into(),
-                    scope,
-                    origin: AutomationOrigin::Manual,
-                    armed: true,
-                    args: EMPTY_JSON_OBJECT.into(),
-                    args_digest: None,
-                })
-                .unwrap();
-        }
         database
-            .insert_automation_firing(&NewAutomationFiring {
+            .upsert_hook_binding(&HookArming {
+                session_id: session.id,
+                hook: RELOCATION_HOOK_NAME.into(),
+                digest: RELOCATION_DIGEST.into(),
+                origin: HookOrigin::Manual,
+                armed: true,
+                args: EMPTY_JSON_OBJECT.into(),
+                registration: RELOCATION_DIGEST.into(),
+                authorization: EMPTY_JSON_OBJECT.into(),
+                expires_ms: None,
+            })
+            .unwrap();
+        database
+            .insert_hook_firing(&NewHookFiring {
                 fire_id: RELOCATION_FIRING.into(),
                 session_id: session.id,
-                automation: RELOCATION_PROJECT_AUTOMATION.into(),
+                hook: RELOCATION_HOOK_NAME.into(),
                 digest: RELOCATION_DIGEST.into(),
-                trigger: AutomationTrigger::MessageReceived,
+                registration: RELOCATION_DIGEST.into(),
+                trigger: HookTrigger::MessageReceived,
                 trigger_index: 0,
                 event: EMPTY_JSON_OBJECT.into(),
                 event_key: None,
-                consumed: false,
             })
             .unwrap();
         if running {
-            database.start_automation_firing(RELOCATION_FIRING).unwrap();
+            database.start_hook_firing(RELOCATION_FIRING).unwrap();
         }
         let request = relocation_request(&database, CWD, false);
 
         let result = database.relocate_sessions(&request);
 
         let firing = database
-            .load_automation_firing(RELOCATION_FIRING)
+            .load_hook_firing(RELOCATION_FIRING)
             .unwrap()
             .unwrap()
             .firing
             .summary;
-        let armed = |automation| {
-            database
-                .load_automation_binding(session.id, automation)
-                .unwrap()
-                .unwrap()
-                .armed
-        };
+        let armed = database
+            .load_hook_binding(session.id, RELOCATION_HOOK_NAME)
+            .unwrap()
+            .unwrap()
+            .armed;
         if running {
             assert!(matches!(
                 result,
                 Err(SessionError::RelocationBlocked {
-                    reason: RELOCATION_AUTOMATION,
+                    reason: RELOCATION_HOOK,
                     ..
                 })
             ));
             assert_eq!(
                 database.local_session_locations().unwrap(),
                 request.sessions,
-                "{RELOCATION_AUTOMATION_UNCHANGED}"
+                "{RELOCATION_HOOK_UNCHANGED}"
             );
             assert_eq!(
-                (firing.status, armed(RELOCATION_PROJECT_AUTOMATION)),
-                (AutomationFiringStatus::Running, true),
-                "{RELOCATION_AUTOMATION_UNCHANGED}"
+                (firing.status, armed),
+                (HookFiringStatus::Running, true),
+                "{RELOCATION_HOOK_UNCHANGED}"
             );
         } else {
             assert_eq!(result.unwrap().sessions_moved, 1);
             assert_eq!(
-                (firing.status, firing.reason.as_deref()),
+                (firing.status, firing.reason.as_deref(), armed),
                 (
-                    AutomationFiringStatus::Interrupted,
-                    Some(INTERRUPTED_BY_RELOCATION)
+                    HookFiringStatus::Interrupted,
+                    Some(INTERRUPTED_BY_RELOCATION),
+                    true
                 ),
-                "{RELOCATION_SETTLES_AUTOMATIONS}"
-            );
-            assert!(
-                !armed(RELOCATION_PROJECT_AUTOMATION),
-                "{RELOCATION_SETTLES_AUTOMATIONS}"
-            );
-            assert!(
-                armed(RELOCATION_USER_AUTOMATION) && armed(RELOCATION_BUNDLED_AUTOMATION),
-                "{RELOCATION_SETTLES_AUTOMATIONS}"
+                "{RELOCATION_SETTLES_HOOKS}"
             );
         }
     }
@@ -15173,12 +15233,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         assert_eq!(migrated.stats().unwrap().schema_version, SCHEMA_VERSION);
         let kept: TestSession = migrated.load(session.id).unwrap();
         assert_eq!(kept.id, session.id);
-        assert!(
-            migrated
-                .load_automation_bindings(session.id)
-                .unwrap()
-                .is_empty()
-        );
+        assert!(migrated.load_hook_bindings(session.id).unwrap().is_empty());
         let (_fresh_temp, fresh_state) = state_dir();
         let fresh = SessionDatabase::open_state(&fresh_state).unwrap();
         assert_eq!(
@@ -16215,7 +16270,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
     }
 
     #[test]
-    fn bundled_scope_rebuild_keeps_bindings_and_migrates_to_the_fresh_schema() {
+    fn bundled_scope_rebuild_migrates_to_the_fresh_schema() {
         let (_temp, state) = state_dir();
         let mut database = SessionDatabase::open_state(&state).unwrap();
         let session = TestSession::new(MODEL, CWD);
@@ -16224,32 +16279,10 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
             .connection
             .execute_batch(BUNDLED_SCOPE_DOWNGRADE)
             .unwrap();
-        for (automation, scope) in [
-            (RELOCATION_PROJECT_AUTOMATION, AutomationScope::Project),
-            (RELOCATION_USER_AUTOMATION, AutomationScope::User),
-        ] {
-            database
-                .upsert_automation_binding(&AutomationArming {
-                    session_id: session.id,
-                    automation: automation.into(),
-                    scope,
-                    origin: AutomationOrigin::Manual,
-                    armed: true,
-                    args: EMPTY_JSON_OBJECT.into(),
-                    args_digest: Some(RELOCATION_DIGEST.into()),
-                })
-                .unwrap();
-        }
-        let bindings = database.load_automation_bindings(session.id).unwrap();
         database
             .connection
             .execute_batch(crate::automation::BUNDLED_SCOPE_MIGRATION)
             .unwrap();
-        assert_eq!(
-            database.load_automation_bindings(session.id).unwrap(),
-            bindings,
-            "{MIGRATION_KEEPS_BINDINGS}"
-        );
         database
             .connection
             .pragma_update(None, "user_version", BUNDLED_SCOPE_PREVIOUS_SCHEMA + 1)
@@ -16259,17 +16292,6 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         let migrated = SessionDatabase::open_state(&state).unwrap();
 
         assert_eq!(migrated.stats().unwrap().schema_version, SCHEMA_VERSION);
-        migrated
-            .upsert_automation_binding(&AutomationArming {
-                session_id: session.id,
-                automation: RELOCATION_BUNDLED_AUTOMATION.into(),
-                scope: AutomationScope::Bundled,
-                origin: AutomationOrigin::Manual,
-                armed: true,
-                args: EMPTY_JSON_OBJECT.into(),
-                args_digest: None,
-            })
-            .unwrap();
         let (_fresh_temp, fresh_state) = state_dir();
         let fresh = SessionDatabase::open_state(&fresh_state).unwrap();
         assert_eq!(
@@ -16279,8 +16301,8 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         );
     }
 
-    #[test_case((); "version_44")]
-    fn session_scope_rebuild_preserves_bindings_and_actions(_: ()) {
+    #[test]
+    fn session_scope_rebuild_migrates_to_the_fresh_schema() {
         let (_temp, state) = state_dir();
         let mut database = SessionDatabase::open_state(&state).unwrap();
         let session = TestSession::new(MODEL, CWD);
@@ -16289,90 +16311,10 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
             .connection
             .execute_batch(SESSION_SCOPE_DOWNGRADE)
             .unwrap();
-        let arming = AutomationArming {
-            session_id: session.id,
-            automation: SESSION_AUTOMATION.into(),
-            scope: AutomationScope::Session,
-            origin: AutomationOrigin::Manual,
-            armed: true,
-            args: EMPTY_JSON_OBJECT.into(),
-            args_digest: Some(RELOCATION_DIGEST.into()),
-        };
-        assert!(database.upsert_automation_binding(&arming).is_err());
-        database
-            .upsert_automation_binding(&AutomationArming {
-                scope: AutomationScope::Bundled,
-                ..arming.clone()
-            })
-            .unwrap();
-        database
-            .commit_automation_state(session.id, SESSION_AUTOMATION, 0, EMPTY_JSON_OBJECT)
-            .unwrap();
-        database
-            .insert_automation_firing(&NewAutomationFiring {
-                fire_id: RELOCATION_FIRING.into(),
-                session_id: session.id,
-                automation: SESSION_AUTOMATION.into(),
-                digest: RELOCATION_DIGEST.into(),
-                trigger: AutomationTrigger::Idle,
-                trigger_index: 0,
-                event: EMPTY_JSON_OBJECT.into(),
-                event_key: None,
-                consumed: false,
-            })
-            .unwrap();
-        database.start_automation_firing(RELOCATION_FIRING).unwrap();
-        database
-            .start_automation_action(&NewAutomationAction {
-                fire_id: RELOCATION_FIRING.into(),
-                seq: MIGRATION_ACTION_SEQ,
-                kind: AutomationActionKind::Message,
-                line: Some(MIGRATION_ACTION_LINE),
-                column: Some(MIGRATION_ACTION_COLUMN),
-                request_hash: RELOCATION_DIGEST.into(),
-                request: EMPTY_JSON_OBJECT.into(),
-                status: AutomationActionStatus::Queued,
-                delivery: Some(AutomationDelivery::Next),
-                expires_ms: Some(MIGRATION_ACTION_EXPIRES),
-            })
-            .unwrap();
-        let change_kind = "UPDATE automation_actions SET kind = ?1 WHERE fire_id = ?2";
-        assert!(
-            database
-                .connection
-                .execute(change_kind, params![DONE_ACTION, RELOCATION_FIRING])
-                .is_err()
-        );
-        let bindings = database.load_automation_bindings(session.id).unwrap();
-        let firing = database.load_automation_firing(RELOCATION_FIRING).unwrap();
         database
             .connection
             .execute_batch(crate::automation::SESSION_SCOPE_MIGRATION)
             .unwrap();
-        assert_eq!(
-            database.load_automation_bindings(session.id).unwrap(),
-            bindings
-        );
-        assert_eq!(
-            database.load_automation_firing(RELOCATION_FIRING).unwrap(),
-            firing
-        );
-        database.upsert_automation_binding(&arming).unwrap();
-        assert_eq!(
-            database
-                .load_automation_binding(session.id, SESSION_AUTOMATION)
-                .unwrap()
-                .unwrap()
-                .scope,
-            AutomationScope::Session
-        );
-        assert_eq!(
-            database
-                .connection
-                .execute(change_kind, params![DONE_ACTION, RELOCATION_FIRING])
-                .unwrap(),
-            1
-        );
         let rebuilt_schema = SESSION_SCOPE_PREVIOUS_SCHEMA + 1;
         database
             .connection
@@ -16530,14 +16472,6 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
              VALUES ('run', ?1, 'run', 'run', 'user', 'run', 2, 1, '', '{}', 'build', \
              'paused', 1, '{}', '[]', 0, 0)",
             "INSERT INTO workflow_receipts (session_id, run_id, revision) VALUES (?1, 'run', 0)",
-            "INSERT INTO automation_firings (fire_id, session_id, automation, digest, \
-             trigger_kind, trigger_index, consumed, status, event_cut, queued_ms, event) \
-             VALUES ('finished', ?1, 'a', 'a', 'workflow_finished', 0, 0, 'queued', 0, 0, '{}'), \
-             ('starts', ?1, 'a', 'a', 'idle', 0, 0, 'queued', 0, 0, '{}'), \
-             ('after_run', ?1, 'a', 'a', 'idle', 0, 0, 'queued', 0, 0, \
-             '{\"trigger\":\"idle\",\"started_by\":{\"kind\":\"workflow\"}}'), \
-             ('kept', ?1, 'a', 'a', 'idle', 0, 0, 'queued', 0, 0, \
-             '{\"trigger\":\"idle\",\"started_by\":{\"kind\":\"user\"}}')",
             "INSERT INTO script_runs (run_id, session_id, surface, start, status, created_at, \
              updated_at) VALUES ('workflow', ?1, 'workflow', '{}', 'running', 0, 0), \
              ('code', ?1, 'code', '{}', 'running', 0, 0)",
@@ -16556,13 +16490,6 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
                  started_at) VALUES ('run', 1, 'agent', 'run', '{}', 'started', 0);
                  INSERT INTO workflow_run_events (run_id, seq, at, kind, text) \
                  VALUES ('run', 0, 0, 'log', 'run');
-                 INSERT INTO automation_actions (fire_id, seq, kind, request_hash, request_cut, \
-                 status, started_ms, request) VALUES \
-                 ('finished', 0, 'message', '', 0, 'queued', 0, '{}'), \
-                 ('starts', 0, 'message', '', 0, 'queued', 0, '{}'), \
-                 ('starts', 1, 'start_workflow', '', 0, 'queued', 0, '{}'), \
-                 ('after_run', 0, 'message', '', 0, 'queued', 0, '{}'), \
-                 ('kept', 0, 'message', '', 0, 'queued', 0, '{}');
                  INSERT INTO script_calls (run_id, call_id, name, request, replay_safe) \
                  VALUES ('workflow', 0, 'agent', '{}', 1), ('code', 0, 'agent', '{}', 1);
                  INSERT INTO script_reports (run_id) VALUES ('workflow'), ('code');
@@ -16597,8 +16524,6 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
             "{MIGRATED_MATCHES_FRESH}"
         );
         let remaining = [
-            "SELECT count(*) FROM automation_firings",
-            "SELECT count(*) FROM automation_actions",
             "SELECT count(*) FROM script_runs",
             "SELECT count(*) FROM script_calls",
             "SELECT count(*) FROM script_reports",
@@ -16606,15 +16531,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
             "SELECT count(*) FROM state WHERE key LIKE '%.trust'",
         ]
         .map(|query| count_rows(&migrated.connection, query));
-        assert_eq!(remaining, [1; 7], "{WORKFLOW_ROWS_DROPPED}");
-        assert_eq!(
-            count_rows(
-                &migrated.connection,
-                "SELECT fire_id = 'kept' FROM automation_firings"
-            ),
-            1,
-            "{WORKFLOW_ROWS_DROPPED}"
-        );
+        assert_eq!(remaining, [1; 5], "{WORKFLOW_ROWS_DROPPED}");
     }
 
     #[test_case(false ; "fresh")]
@@ -16637,112 +16554,18 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         let session = TestSession::new(MODEL, CWD);
         database.save(&session, None).unwrap();
         let session_id = session.id.as_bytes();
-        database
+        let error = database
             .connection
             .execute(
-                "INSERT INTO automation_firings (fire_id, session_id, automation, digest, \
-                 trigger_kind, trigger_index, consumed, status, event_cut, queued_ms, event) \
-                 VALUES ('kept', ?1, 'a', 'a', 'idle', 0, 0, 'queued', 0, 0, '{}')",
+                "INSERT INTO script_runs (run_id, session_id, surface, start, status, \
+                 created_at, updated_at) VALUES ('run', ?1, 'workflow', '{}', 'running', 0, 0)",
                 params![session_id.as_slice()],
             )
-            .unwrap();
-        for (insert, value) in [
-            (
-                "INSERT INTO automation_firings (fire_id, session_id, automation, digest, \
-                 trigger_kind, trigger_index, consumed, status, event_cut, queued_ms, event) \
-                 VALUES ('finished', ?1, 'a', 'a', ?2, 0, 0, 'queued', 0, 0, '{}')",
-                "workflow_finished",
-            ),
-            (
-                "INSERT INTO automation_actions (fire_id, seq, kind, request_hash, request_cut, \
-                 status, started_ms, request) \
-                 SELECT 'kept', 0, ?2, '', 0, 'queued', 0, '{}' WHERE ?1 IS NOT NULL",
-                "start_workflow",
-            ),
-            (
-                "INSERT INTO script_runs (run_id, session_id, surface, start, status, \
-                 created_at, updated_at) VALUES ('run', ?1, ?2, '{}', 'running', 0, 0)",
-                "workflow",
-            ),
-        ] {
-            let error = database
-                .connection
-                .execute(insert, params![session_id.as_slice(), value])
-                .unwrap_err();
-            assert!(
-                error.to_string().contains(CHECK_FAILED),
-                "{WORKFLOW_VALUES_REFUSED}: {value}: {error}"
-            );
-        }
-    }
-
-    fn automation_rows(connection: &Connection) -> [u32; 4] {
-        AUTOMATION_TABLES.map(|table| {
-            connection
-                .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
-                    row.get(0)
-                })
-                .unwrap()
-        })
-    }
-
-    #[test]
-    fn rhai_automations_migration_drops_every_automation_row() {
-        let (_temp, state) = state_dir();
-        let mut database = SessionDatabase::open_state(&state).unwrap();
-        let session = TestSession::new(MODEL, CWD);
-        database.save(&session, None).unwrap();
-        for insert in [
-            "INSERT INTO automation_bindings (session_id, automation, scope, origin, armed, \
-             created_ms, updated_ms, args, state, limiter, schedule, work_cursor) \
-             VALUES (?1, ?2, 'user', 'manual', 1, 0, 0, '{}', '{}', '{}', '{}', '{}')",
-            "INSERT INTO automation_sources (session_id, digest, created_ms, source) \
-             VALUES (?1, ?2, 0, 'let meta = #{};')",
-            "INSERT INTO automation_firings (fire_id, session_id, automation, digest, \
-             trigger_kind, trigger_index, consumed, status, event_cut, queued_ms, event) \
-             VALUES (?2, ?1, ?2, ?2, 'idle', 0, 0, 'queued', 0, 0, '{}')",
-        ] {
-            database
-                .connection
-                .execute(
-                    insert,
-                    params![session.id.as_bytes().as_slice(), RHAI_AUTOMATION],
-                )
-                .unwrap();
-        }
-        database
-            .connection
-            .execute(
-                "INSERT INTO automation_actions (fire_id, seq, kind, request_hash, request_cut, \
-                 status, started_ms, request) VALUES (?1, 0, 'message', '', 0, 'queued', 0, '{}')",
-                params![RHAI_AUTOMATION],
-            )
-            .unwrap();
-        database
-            .connection
-            .execute_batch(SESSION_ARRANGEMENT_DOWNGRADE)
-            .unwrap();
-        database
-            .connection
-            .pragma_update(None, "user_version", RHAI_AUTOMATIONS_PREVIOUS_SCHEMA)
-            .unwrap();
-        drop(database);
-
-        let migrated = SessionDatabase::open_state(&state).unwrap();
-
-        assert_eq!(migrated.stats().unwrap().schema_version, SCHEMA_VERSION);
-        let kept: TestSession = migrated.load(session.id).unwrap();
-        assert_eq!(kept.id, session.id);
-        assert_eq!(
-            automation_rows(&migrated.connection),
-            [0; 4],
-            "{RHAI_AUTOMATIONS_DROPPED}"
+            .unwrap_err();
+        assert!(
+            error.to_string().contains(CHECK_FAILED),
+            "{WORKFLOW_VALUES_REFUSED}: {error}"
         );
-        let backup = Connection::open(state.path().join(BACKUPS_DIR).join(format!(
-            "{SESSIONS_DB_FILE}.v{RHAI_AUTOMATIONS_PREVIOUS_SCHEMA}.bak"
-        )))
-        .unwrap();
-        assert_eq!(automation_rows(&backup), [1; 4], "{BACKUP_KEEPS_ORIGIN}");
     }
 
     #[test]
@@ -17133,6 +16956,123 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
     }
 
     #[test]
+    fn apps_migration_adds_the_tables() {
+        let (_temp, state) = state_dir();
+        let database = SessionDatabase::open_state(&state).unwrap();
+        database.connection.execute_batch(APPS_DOWNGRADE).unwrap();
+        database
+            .connection
+            .pragma_update(None, "user_version", APPS_PREVIOUS_SCHEMA)
+            .unwrap();
+        drop(database);
+
+        let migrated = SessionDatabase::open_state(&state).unwrap();
+
+        assert_eq!(migrated.stats().unwrap().schema_version, SCHEMA_VERSION);
+        let (_fresh_temp, fresh_state) = state_dir();
+        let fresh = SessionDatabase::open_state(&fresh_state).unwrap();
+        assert_eq!(
+            schema_objects(&migrated),
+            schema_objects(&fresh),
+            "{MIGRATED_MATCHES_FRESH}"
+        );
+    }
+
+    #[test]
+    fn hooks_migration_drops_every_automation_row_and_matches_the_fresh_schema() {
+        let (_temp, state) = state_dir();
+        let mut database = SessionDatabase::open_state(&state).unwrap();
+        let session = TestSession::new(MODEL, CWD);
+        database.save(&session, None).unwrap();
+        let connection = &database.connection;
+        connection.execute_batch(hooks_downgrade!()).unwrap();
+        let session_id = session.id.as_bytes();
+        connection
+            .execute(
+                "INSERT INTO automation_bindings (session_id, automation, scope, origin, armed, \
+                 args, state, limiter, schedule, work_cursor, created_ms, updated_ms) \
+                 VALUES (?1, ?2, 'session', 'manual', 1, '{}', '{}', '{}', '{}', '{}', 0, 0)",
+                params![session_id.as_slice(), LEGACY_AUTOMATION],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO automation_sources (session_id, digest, created_ms, source) \
+                 VALUES (?1, ?2, 0, '')",
+                params![session_id.as_slice(), RELOCATION_DIGEST],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO automation_firings (fire_id, session_id, automation, digest, \
+                 trigger_kind, trigger_index, consumed, event_cut, event, status, queued_ms) \
+                 VALUES (?1, ?2, ?3, ?4, 'idle', 0, 0, 0, '{}', 'queued', 0)",
+                params![
+                    RELOCATION_FIRING,
+                    session_id.as_slice(),
+                    LEGACY_AUTOMATION,
+                    RELOCATION_DIGEST
+                ],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO automation_actions (fire_id, seq, kind, request_hash, request_cut, \
+                 request, status, started_ms) VALUES (?1, 0, 'message', 'hash', 0, '{}', 'queued', 0)",
+                params![RELOCATION_FIRING],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO script_runs (run_id, session_id, surface, owner, start, status, \
+                 created_at, updated_at) VALUES (?1, ?2, 'automation', ?3, '{}', 'running', 0, 0)",
+                params![
+                    LEGACY_AUTOMATION_RUN,
+                    session_id.as_slice(),
+                    LEGACY_AUTOMATION
+                ],
+            )
+            .unwrap();
+        connection
+            .pragma_update(None, "user_version", HOOKS_PREVIOUS_SCHEMA)
+            .unwrap();
+        drop(database);
+
+        let migrated = SessionDatabase::open_state(&state).unwrap();
+
+        assert_eq!(migrated.stats().unwrap().schema_version, SCHEMA_VERSION);
+        for table in AUTOMATION_TABLES {
+            let exists: bool = migrated
+                .connection
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name = ?1)",
+                    [table],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(!exists, "{AUTOMATION_TABLES_DROPPED}");
+        }
+        let runs: u32 = migrated
+            .connection
+            .query_row("SELECT count(*) FROM script_runs", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(runs, 0, "{AUTOMATION_TABLES_DROPPED}");
+        assert!(migrated.load_hook_bindings(session.id).unwrap().is_empty());
+        let sessions: u32 = migrated
+            .connection
+            .query_row("SELECT count(*) FROM sessions", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(sessions, 1);
+        let (_fresh_temp, fresh_state) = state_dir();
+        let fresh = SessionDatabase::open_state(&fresh_state).unwrap();
+        assert_eq!(
+            schema_objects(&migrated),
+            schema_objects(&fresh),
+            "{MIGRATED_MATCHES_FRESH}"
+        );
+    }
+
+    #[test]
     fn call_state_migration_keeps_journaled_calls_uncharged_and_not_started() {
         let (_temp, state) = state_dir();
         let mut database = SessionDatabase::open_state(&state).unwrap();
@@ -17284,6 +17224,8 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         let connection = &database.connection;
         connection
             .execute_batch(concat!(
+                hooks_downgrade!(),
+                apps_downgrade!(),
                 usage_place_downgrade!(),
                 remote_content_downgrade!(),
                 credential_tables_downgrade!(),
@@ -17676,6 +17618,8 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         database
             .connection
             .execute_batch(concat!(
+                hooks_downgrade!(),
+                apps_downgrade!(),
                 usage_place_downgrade!(),
                 remote_content_downgrade!(),
                 credential_tables_downgrade!(),
@@ -17799,81 +17743,6 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
                 "{BACKUP_KEEPS_ORIGIN}"
             );
         }
-    }
-
-    #[test]
-    fn messaging_migration_keeps_firings_and_actions_and_takes_the_commission_trigger() {
-        let (_temp, state) = state_dir();
-        let mut database = SessionDatabase::open_state(&state).unwrap();
-        let session = TestSession::new(MODEL, CWD);
-        database.save(&session, None).unwrap();
-        database
-            .connection
-            .execute_batch(MESSAGING_DOWNGRADE)
-            .unwrap();
-        let firing = |fire_id: &str, trigger| NewAutomationFiring {
-            fire_id: fire_id.into(),
-            session_id: session.id,
-            automation: SESSION_AUTOMATION.into(),
-            digest: RELOCATION_DIGEST.into(),
-            trigger,
-            trigger_index: 0,
-            event: EMPTY_JSON_OBJECT.into(),
-            event_key: None,
-            consumed: false,
-        };
-        database
-            .insert_automation_firing(&firing(RELOCATION_FIRING, AutomationTrigger::Idle))
-            .unwrap();
-        database.start_automation_firing(RELOCATION_FIRING).unwrap();
-        database
-            .start_automation_action(&NewAutomationAction {
-                fire_id: RELOCATION_FIRING.into(),
-                seq: MIGRATION_ACTION_SEQ,
-                kind: AutomationActionKind::Done,
-                line: Some(MIGRATION_ACTION_LINE),
-                column: Some(MIGRATION_ACTION_COLUMN),
-                request_hash: RELOCATION_DIGEST.into(),
-                request: EMPTY_JSON_OBJECT.into(),
-                status: AutomationActionStatus::Queued,
-                delivery: Some(AutomationDelivery::Next),
-                expires_ms: Some(MIGRATION_ACTION_EXPIRES),
-            })
-            .unwrap();
-        let commission = firing(COMMISSION_FIRING, AutomationTrigger::CommissionFinished);
-        assert!(database.insert_automation_firing(&commission).is_err());
-        let kept = database.load_automation_firing(RELOCATION_FIRING).unwrap();
-        assert!(kept.is_some());
-        let kept_action = database
-            .load_automation_action(RELOCATION_FIRING, MIGRATION_ACTION_SEQ)
-            .unwrap();
-        assert!(kept_action.is_some());
-        database
-            .connection
-            .pragma_update(None, "user_version", MESSAGING_PREVIOUS_SCHEMA)
-            .unwrap();
-        drop(database);
-
-        let migrated = SessionDatabase::open_state(&state).unwrap();
-        assert_eq!(migrated.stats().unwrap().schema_version, SCHEMA_VERSION);
-        assert_eq!(
-            migrated.load_automation_firing(RELOCATION_FIRING).unwrap(),
-            kept
-        );
-        assert_eq!(
-            migrated
-                .load_automation_action(RELOCATION_FIRING, MIGRATION_ACTION_SEQ)
-                .unwrap(),
-            kept_action
-        );
-        migrated.insert_automation_firing(&commission).unwrap();
-        let (_fresh_temp, fresh_state) = state_dir();
-        let fresh = SessionDatabase::open_state(&fresh_state).unwrap();
-        assert_eq!(
-            schema_objects(&migrated),
-            schema_objects(&fresh),
-            "{MIGRATED_MATCHES_FRESH}"
-        );
     }
 
     #[test_case(true; "committed_save")]
@@ -18036,6 +17905,8 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         database
             .connection
             .execute_batch(concat!(
+                hooks_downgrade!(),
+                apps_downgrade!(),
                 usage_place_downgrade!(),
                 remote_content_downgrade!(),
                 credential_tables_downgrade!(),
@@ -18832,6 +18703,8 @@ CREATE TABLE subagent_history_items (
         connection
             .execute_batch(
                 &full_schema()
+                    .replace(&HOOKS_SCHEMA.concat(), "")
+                    .replace(crate::apps::TABLES, "")
                     .replace(USAGE_PLACE_COLUMNS, "")
                     .replace(LOCAL_SESSIONS_SCHEMA, "")
                     .replace(crate::remote_content::TABLE, "")
@@ -18971,6 +18844,8 @@ CREATE TABLE subagents (
         connection
             .execute_batch(
                 &full_schema()
+                    .replace(&HOOKS_SCHEMA.concat(), "")
+                    .replace(crate::apps::TABLES, "")
                     .replace(USAGE_PLACE_COLUMNS, "")
                     .replace(LOCAL_SESSIONS_SCHEMA, "")
                     .replace(crate::remote_content::TABLE, "")
@@ -20016,6 +19891,8 @@ CREATE TABLE subagents (
         database
             .connection
             .execute_batch(concat!(
+                hooks_downgrade!(),
+                apps_downgrade!(),
                 usage_place_downgrade!(),
                 remote_content_downgrade!(),
                 credential_tables_downgrade!()
@@ -20075,7 +19952,11 @@ CREATE TABLE subagents (
         }
         database
             .connection
-            .execute_batch(USAGE_PLACE_DOWNGRADE)
+            .execute_batch(concat!(
+                hooks_downgrade!(),
+                apps_downgrade!(),
+                usage_place_downgrade!()
+            ))
             .unwrap();
         database
             .connection

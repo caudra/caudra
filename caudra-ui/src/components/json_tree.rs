@@ -1,4 +1,4 @@
-//! JSON an inspector shows, such as an automation's event and state, as rows a
+//! JSON an inspector shows, such as a hook's event and state, as rows a
 //! reader can fold. Such a value is often a deep object, and one long
 //! pretty-printed dump buries every row under it, so each container is a row
 //! that can be closed.

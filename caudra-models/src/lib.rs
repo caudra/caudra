@@ -6,8 +6,6 @@ mod audit;
 mod catalog;
 #[cfg(feature = "cli")]
 pub mod cli;
-#[cfg(feature = "cli")]
-mod replay;
 pub mod repo;
 #[cfg(feature = "cli")]
 mod routing;

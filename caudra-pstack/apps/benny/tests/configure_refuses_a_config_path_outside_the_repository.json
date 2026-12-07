@@ -1,0 +1,5 @@
+{
+  "tool": "configure",
+  "input": { "channel": "C0123456789", "triage_user": "U0123456789", "cwd": "/path/to/repository", "config_path": ".caudra/../../secrets.yaml" },
+  "expect": { "error": "leaves the repository" }
+}

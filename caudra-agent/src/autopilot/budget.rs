@@ -20,7 +20,7 @@ const RETRY_DELAY_GROWTH: u32 = 2;
 const SECONDS_PER_MINUTE: u64 = 60;
 
 /// One engagement's use. Times are the monotonic clock's
-/// ([`crate::automation::clock::Clock::monotonic`]), which a wall clock that
+/// ([`crate::hooks::clock::Clock::monotonic`]), which a wall clock that
 /// steps cannot move.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Budget {
@@ -210,7 +210,7 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
-    use crate::automation::clock::{Clock, FakeClock};
+    use crate::hooks::clock::{Clock, FakeClock};
 
     const START_MS: i64 = 1_790_000_000_000;
     const RESTART_GAP: Duration = Duration::from_secs(24 * 60 * 60);

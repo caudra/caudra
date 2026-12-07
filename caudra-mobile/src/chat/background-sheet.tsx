@@ -1,16 +1,21 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode, type RefObject } from "react"
 import { Pressable, Text, View, type ViewInstance } from "react-native"
 
-import { AUTOMATION_FEATURE, automationList, unseenFailures, type AutomationEntry } from "@/acp/controls"
+import { HOOK_FEATURE, firingLine, firingList, hookState, unseenFailures, type HookFiring } from "@/acp/controls"
 import { OPEN_CONVERSATION } from "@/chat/children/words"
 import { OPEN_OUTPUT } from "@/chat/shell-view"
 import type { Subagent } from "@/chat/types"
 import {
   ARM_LABEL,
-  AUTOMATIONS_LABEL,
-  AUTOMATIONS_PAUSED_TEXT,
-  AUTOMATIONS_RESUMED_TEXT,
+  HISTORY_LABEL,
+  HOOK_RULE,
+  HOOK_STATES,
+  HOOKS_LABEL,
+  HOOKS_PAUSED_TEXT,
+  HOOKS_RESUMED_TEXT,
   DISARM_LABEL,
+  NO_FIRINGS,
+  NO_HOOKS,
   PAUSE_ALL_LABEL,
   RESUME_ALL_LABEL,
 } from "@/controls/model"
@@ -42,6 +47,7 @@ import { RemoteCommissions } from "~/inbox/remote-commissions"
 import { Icon, type IconProps } from "~/ui/icon"
 import { IconButton } from "~/ui/icon-button"
 import { icons } from "~/ui/icons"
+import { StatusPill } from "~/ui/status-pill"
 
 const FACT_SEPARATOR = " · "
 const INDENT_DP = 12
@@ -161,67 +167,93 @@ function Tasks({ sessionId, ready, open, focus, scroll }: { sessionId: string; r
   )
 }
 
-/** The session's automations to arm or disarm. Showing them counts the failed firings heard so far as seen. */
-function Automations({ sessionId, ready, reveal }: { sessionId: string; ready: boolean; reveal: Reveal }) {
-  const automationControl = useApp((state) => state.automationControl)
-  const sawFailures = useApp((state) => state.sawAutomationFailures)
-  const unseen = useApp((state) => unseenFailures(controlsOf(state, sessionId).automations))
+/** The session's hooks to arm or disarm, each with its newest firings on request. Showing them
+ * counts the failed firings heard so far as seen. */
+function Hooks({ sessionId, ready, reveal }: { sessionId: string; ready: boolean; reveal: Reveal }) {
+  const hookControl = useApp((state) => state.hookControl)
+  const sawFailures = useApp((state) => state.sawHookFailures)
+  const unseen = useApp((state) => unseenFailures(controlsOf(state, sessionId).hooks))
+  const entries = useApp((state) => controlsOf(state, sessionId).hooks.entries) ?? []
   useEffect(() => {
     if (unseen > 0) sawFailures(sessionId)
   }, [unseen, sawFailures, sessionId])
-  const [entries, setEntries] = useState<AutomationEntry[]>([])
+  const [history, setHistory] = useState<{ name: string; firings: HookFiring[] } | null>(null)
   const { said, pending, run } = useControl()
   const list = useCallback(async () => {
-    setEntries(automationList(await automationControl(sessionId, { action: "list" })))
+    await hookControl(sessionId, { action: "list" })
     return null
-  }, [automationControl, sessionId])
+  }, [hookControl, sessionId])
   useEffect(() => {
     if (ready) void run(list)
   }, [ready, run, list])
-  const act = (request: Parameters<typeof automationControl>[1], done: string | null = null) =>
+  const act = (request: Parameters<typeof hookControl>[1], done: string | null = null) =>
     void run(async () => {
-      await automationControl(sessionId, request)
+      await hookControl(sessionId, request)
       await list()
       return done
     })
+  const showHistory = (name: string) =>
+    void run(async () => {
+      setHistory({ name, firings: firingList(await hookControl(sessionId, { action: "history", name })) })
+      return null
+    })
   const disabled = !ready || pending
   return (
-    <Section title={AUTOMATIONS_LABEL} icon={icons.automation} reveal={reveal}>
+    <Section title={HOOKS_LABEL} icon={icons.hooks} reveal={reveal}>
       <Buttons>
-        <SheetButton testID="automations-pause" label={PAUSE_ALL_LABEL} disabled={disabled} onPress={() => act({ action: "pause" }, AUTOMATIONS_PAUSED_TEXT)} />
-        <SheetButton testID="automations-resume" label={RESUME_ALL_LABEL} disabled={disabled} onPress={() => act({ action: "resume" }, AUTOMATIONS_RESUMED_TEXT)} />
+        <SheetButton testID="hooks-pause" label={PAUSE_ALL_LABEL} disabled={disabled} onPress={() => act({ action: "pause" }, HOOKS_PAUSED_TEXT)} />
+        <SheetButton testID="hooks-resume" label={RESUME_ALL_LABEL} disabled={disabled} onPress={() => act({ action: "resume" }, HOOKS_RESUMED_TEXT)} />
       </Buttons>
       <SaidLine said={said} />
-      {entries.map((entry) => (
-        <View key={entry.name} testID="automation" className="flex-row items-center gap-2 rounded-md border border-border p-3">
-          <View className="min-w-0 flex-1">
-            <Text numberOfLines={1} className="text-sm text-foreground">{entry.name}</Text>
-            <Text numberOfLines={2} className="text-xs text-muted-foreground">{entry.description}</Text>
+      {entries.length === 0 && <Text className="text-xs text-muted-foreground">{NO_HOOKS} {HOOK_RULE}</Text>}
+      {entries.map((entry) => {
+        const { kind, reason } = hookState(entry)
+        return (
+        <View key={entry.name} testID="hook" className="gap-2 rounded-md border border-border p-3">
+          <View className="flex-row items-center gap-2">
+            <View className="min-w-0 flex-1">
+              <Text numberOfLines={1} className="text-sm text-foreground">{entry.name}</Text>
+              <Text numberOfLines={3} className="text-xs text-muted-foreground">{reason ?? entry.description}</Text>
+            </View>
+            <StatusPill testID={`hook-state-${entry.name}`} label={HOOK_STATES[kind].label} tone={HOOK_STATES[kind].tone} />
           </View>
-          {entry.armed === null ? (
-            <SheetButton testID={`automation-arm-${entry.name}`} label={ARM_LABEL} disabled={disabled} onPress={() => act({ action: "arm", name: entry.name })} />
-          ) : (
-            <SheetButton testID={`automation-disarm-${entry.name}`} label={DISARM_LABEL} disabled={disabled} onPress={() => act({ action: "disarm", name: entry.name })} />
+          <Buttons>
+            {entry.armed === null ? (
+              <SheetButton testID={`hook-arm-${entry.name}`} label={ARM_LABEL} disabled={disabled} onPress={() => act({ action: "arm", name: entry.name })} />
+            ) : (
+              <SheetButton testID={`hook-disarm-${entry.name}`} label={DISARM_LABEL} disabled={disabled} onPress={() => act({ action: "disarm", name: entry.name })} />
+            )}
+            <SheetButton testID={`hook-history-${entry.name}`} label={HISTORY_LABEL} disabled={disabled} onPress={() => showHistory(entry.name)} />
+          </Buttons>
+          {history?.name === entry.name && (
+            <View testID={`hook-firings-${entry.name}`} className="gap-0.5">
+              {history.firings.length === 0 ? (
+                <Text className="text-xs text-muted-foreground">{NO_FIRINGS}</Text>
+              ) : (
+                history.firings.map((firing) => <Text key={firing.fire_id} className="text-xs text-muted-foreground">{firingLine(firing)}</Text>)
+              )}
+            </View>
           )}
         </View>
-      ))}
+        )
+      })}
     </Section>
   )
 }
 
-/** The session's work that runs beside the conversation: its tasks and automations.
+/** The session's work that runs beside the conversation: its tasks and hooks.
  * Each part shows only where the session lists its feature. */
 export function BackgroundSheet({ sessionId, at, open, onClose }: { sessionId: string; at?: BackgroundAt; open: (sheet: ChatSheet) => void; onClose: () => void }) {
   const features = useApp((state) => sessionFeatures(state, sessionId))
   const ready = useApp((state) => chatOpenFor(state, sessionId) && state.sessions[sessionId]?.readiness === "ready")
   const scroll = useRef<SheetScroll>(null)
-  const automations = useReveal(scroll, at?.kind === "automations")
+  const hooks = useReveal(scroll, at?.kind === "hooks")
   return (
     <SheetFrame testID="background-sheet" visible onClose={onClose} header={<SheetTitle icon={icons.background}>{TASKS_LABEL}</SheetTitle>}>
       <SheetContent scrollRef={scroll}>
         {features.includes(LIST_FEATURE) && <Tasks sessionId={sessionId} ready={ready} open={open} focus={at?.kind === "task" ? at.taskId : null} scroll={scroll} />}
         <RemoteCommissions sessionId={sessionId} onClose={onClose} />
-        {features.includes(AUTOMATION_FEATURE) && <Automations sessionId={sessionId} ready={ready} reveal={automations} />}
+        {features.includes(HOOK_FEATURE) && <Hooks sessionId={sessionId} ready={ready} reveal={hooks} />}
       </SheetContent>
     </SheetFrame>
   )

@@ -152,7 +152,7 @@ type Download = fn(&PackageId, &PackageDirs) -> Result<(), DownloadError>;
 
 /// What a permission check does when no rule settles it.
 #[derive(Clone, Copy, PartialEq)]
-pub(super) enum WhenUnsettled {
+pub(crate) enum WhenUnsettled {
     Ask,
     Allow,
 }
@@ -612,7 +612,7 @@ fn output_paths(
 }
 
 /// Asks for each path of `kind` with its access, as the file tools ask: a write is a high risk.
-pub(super) fn filesystem_intent(
+pub(crate) fn filesystem_intent(
     kind: PermissionResourceKind,
     accesses: &[(&Path, PermissionResourceAccess)],
     cwd: &Path,
@@ -702,7 +702,7 @@ fn standing(
 /// Asks for `intent` of the tool `tool` while the call runs, as dispatch asks before it runs,
 /// refusing the call when the rules or the user do. With [`WhenUnsettled::Allow`], the user is
 /// asked only when a rule asks about `intent`.
-pub(super) async fn ask(
+pub(crate) async fn ask(
     ctx: &ToolContext,
     tool: &str,
     intent: PermissionIntent,
@@ -728,7 +728,7 @@ pub(super) async fn ask(
     if unsettled == WhenUnsettled::Allow {
         match standing(ctx, tool, &intent, input) {
             UnaskedStanding::Denies(error) => return Err(denied(&error.to_string())),
-            UnaskedStanding::Asks => {}
+            UnaskedStanding::Asks(_) => {}
             UnaskedStanding::Allows | UnaskedStanding::Unsettled => return Ok(()),
         }
     }

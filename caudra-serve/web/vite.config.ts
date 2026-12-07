@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto"
 import { existsSync, readdirSync, readFileSync } from "node:fs"
+import { createRequire } from "node:module"
 import { join, resolve } from "node:path"
 import tailwindcss from "@tailwindcss/vite"
 import babel from "@rolldown/plugin-babel"
@@ -12,6 +13,13 @@ import { ironcalcEditStart } from "./scripts/ironcalc-edit-start.ts"
 import { ENGINE_QUERY, engineFactory, engineId, sharedModule } from "./scripts/ironcalc-engine.ts"
 
 const DEBUG_SERVER = "http://127.0.0.1:22838"
+const require = createRequire(import.meta.url)
+const APP_FRAME_DIR = "app-frame"
+const APP_FRAME_VIRTUAL = "virtual:app-frame"
+/** The app's compiled UI, which the frame document's import map names and the mount imports. */
+const APP_ENTRY = "@caudra/app-entry"
+/** Each bare specifier an app may import, by the frame build's entry that serves it. */
+const APP_FRAME_IMPORTS = { react: "react", "react/jsx-runtime": "jsx-runtime", "react-dom/client": "react-dom-client", "@caudra/app-ui": "app-ui" }
 const PACKAGE_FONTS = resolve(import.meta.dirname, "node_modules/@excalidraw/excalidraw/dist/prod/fonts")
 const LIBERATION_FONTS = resolve(import.meta.dirname, "fonts", LIBERATION_FOLDER)
 const FONT_EXTENSION = ".woff2"
@@ -62,6 +70,79 @@ function standalone(name: string, entry: string, file: string): Plugin {
         }
       })
     }
+  }
+}
+
+/** The modules an app frame's import map names, each built as an entry of its own so one copy of
+ * React serves the app, the kit and the mount. React is CommonJS, so its names are listed. */
+function appFrameEntries(): Plugin {
+  const react = Object.keys(require("react") as object).filter((name) => name !== "default" && !name.startsWith("_"))
+  const sources: Record<string, string> = {
+    react: `import React from "react"; export default React; export const { ${react.join(", ")} } = React`,
+    "jsx-runtime": `export { jsx, jsxs, Fragment } from "react/jsx-runtime"`,
+    "react-dom-client": `export { createRoot, hydrateRoot } from "react-dom/client"`,
+  }
+  return {
+    name: "app-frame-entries",
+    resolveId: (id) => (id.startsWith(APP_FRAME_VIRTUAL) ? `\0${id}` : undefined),
+    load: (id) => (id.startsWith(`\0${APP_FRAME_VIRTUAL}/`) ? sources[id.slice(APP_FRAME_VIRTUAL.length + 2)] : undefined),
+    generateBundle(_, bundle) {
+      const files = Object.values(bundle)
+      const entry = (name: string) => {
+        const chunk = files.find((file) => file.type === "chunk" && file.isEntry && file.name === name)
+        if (!chunk) this.error(`The app frame build emitted no ${name} entry`)
+        return chunk.fileName
+      }
+      const manifest = {
+        imports: Object.fromEntries(Object.entries(APP_FRAME_IMPORTS).map(([specifier, name]) => [specifier, entry(name)])),
+        mount: entry("mount"),
+        styles: files.filter((file) => file.type === "asset" && file.fileName.endsWith(".css")).map((file) => file.fileName),
+        /** Every file serve may hand the frame, shared chunks included. */
+        files: files.map((file) => file.fileName),
+      }
+      if (manifest.styles.length === 0) this.error("The app frame build emitted no stylesheet")
+      const nested = manifest.files.filter((file) => file.includes("/"))
+      if (nested.length > 0) this.error(`The app frame build emitted files outside its folder: ${nested.join(", ")}`)
+      this.emitFile({ type: "asset", fileName: "manifest.json", source: JSON.stringify(manifest, null, 2) })
+    },
+  }
+}
+
+/** The runtime an app's UI runs on in its frame, in `dist/app-frame/` with the `manifest.json` that serve reads. */
+function appFrame(): Plugin {
+  return {
+    name: "app-frame",
+    apply: "build",
+    async closeBundle() {
+      const virtual = (name: string) => `${APP_FRAME_VIRTUAL}/${name}`
+      await build({
+        configFile: false,
+        envDir: false,
+        publicDir: false,
+        logLevel: "warn",
+        resolve: { alias },
+        plugins: [react(), tailwindcss(), appFrameEntries()],
+        build: {
+          outDir: resolve(import.meta.dirname, "dist", APP_FRAME_DIR),
+          emptyOutDir: true,
+          target: "es2022",
+          modulePreload: false,
+          assetsInlineLimit: 0,
+          rolldownOptions: {
+            input: {
+              react: virtual("react"),
+              "jsx-runtime": virtual("jsx-runtime"),
+              "react-dom-client": virtual("react-dom-client"),
+              "app-ui": resolve(import.meta.dirname, "src/app-frame/kit.tsx"),
+              mount: resolve(import.meta.dirname, "src/app-frame/mount.tsx"),
+            },
+            external: [APP_ENTRY],
+            preserveEntrySignatures: "strict",
+            output: { entryFileNames: "[name]-[hash].js", chunkFileNames: "[name]-[hash].js", assetFileNames: "[name]-[hash][extname]" },
+          },
+        },
+      })
+    },
   }
 }
 
@@ -172,7 +253,7 @@ export default defineConfig({
   define: { __CAUDRA_VERSION__: JSON.stringify(workspaceVersion()) },
   plugins: [react(), babel({ presets: [reactCompilerPreset()] }), tailwindcss(), sonnerStyles(), xtermCssomColours(), imageTiles(), { ...excalidrawLockdown({ required: true }), enforce: "pre" }, drawingFonts(), ironcalcEngines(), { ...ironcalcEditStart({ required: true }), enforce: "pre" },
     standalone("CaudraDomFrame", "src/browser/dom-frame/replayer.ts", "dom-frame/replayer.js"),
-    standalone("CaudraNotifications", "src/push/sw.ts", "sw.js"), {
+    standalone("CaudraNotifications", "src/push/sw.ts", "sw.js"), appFrame(), {
     name: "root-service-worker",
     configureServer(server) {
       server.middlewares.use((req, _res, next) => {
@@ -209,6 +290,7 @@ export default defineConfig({
     proxy: {
       "/api": { target: server, ws: true },
       "/auth": { target: server },
+      "/apps/": { target: server },
       "/remote-media/": { target: server },
       "/mail/": { target: server },
       "/f/": { target: server, ws: true },

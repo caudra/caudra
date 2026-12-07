@@ -1062,11 +1062,11 @@ dependencies = [
  "async-lock",
  "caudra-acp",
  "caudra-agent",
- "caudra-automation",
  "caudra-browser",
  "caudra-config",
  "caudra-docs",
  "caudra-files",
+ "caudra-hooks",
  "caudra-lua",
  "caudra-office",
  "caudra-otel",
@@ -1123,8 +1123,8 @@ dependencies = [
  "arc-swap",
  "async-trait",
  "caudra-agent",
- "caudra-automation",
  "caudra-config",
+ "caudra-hooks",
  "caudra-link",
  "caudra-otel",
  "caudra-providers",
@@ -1164,7 +1164,7 @@ dependencies = [
  "base64 0.23.1",
  "bitcode",
  "bitflags 2.13.2",
- "caudra-automation",
+ "caudra-apps",
  "caudra-browser",
  "caudra-config",
  "caudra-decision",
@@ -1174,6 +1174,8 @@ dependencies = [
  "caudra-files",
  "caudra-graph",
  "caudra-graph-index",
+ "caudra-hooks",
+ "caudra-integrations",
  "caudra-knowledge-work",
  "caudra-language",
  "caudra-mattpocock",
@@ -1243,19 +1245,27 @@ dependencies = [
 ]
 
 [[package]]
-name = "caudra-automation"
+name = "caudra-apps"
 version = "0.2.0-preview.17"
 dependencies = [
- "humantime",
+ "caudra-integrations",
+ "caudra-storage",
+ "hmac",
  "jiff 0.2.38",
+ "jsonschema",
  "regex",
+ "rustix",
  "serde",
  "serde_json",
+ "sha2 0.11.1",
  "smol",
+ "tempfile",
  "test-case",
  "thiserror 2.0.21",
  "url",
  "workcell-js-runtime",
+ "workcell-snapshot-store",
+ "workcell-syntax-runtime",
  "workspace-hack",
 ]
 
@@ -1433,7 +1443,6 @@ name = "caudra-docgen"
 version = "0.2.0-preview.17"
 dependencies = [
  "caudra-agent",
- "caudra-automation",
  "caudra-config",
  "caudra-lua",
  "caudra-providers",
@@ -1580,6 +1589,23 @@ dependencies = [
  "test-case",
  "tracing",
  "two-face 0.5.2+bat-0.26.1",
+ "workspace-hack",
+]
+
+[[package]]
+name = "caudra-hooks"
+version = "0.2.0-preview.17"
+dependencies = [
+ "caudra-apps",
+ "humantime",
+ "jiff 0.2.38",
+ "regex",
+ "serde",
+ "serde_json",
+ "smol",
+ "test-case",
+ "thiserror 2.0.21",
+ "workcell-js-runtime",
  "workspace-hack",
 ]
 
@@ -1767,7 +1793,6 @@ name = "caudra-models"
 version = "0.2.0-preview.17"
 dependencies = [
  "base64 0.23.1",
- "caudra-automation",
  "clap",
  "color-eyre",
  "jiff 0.2.38",
@@ -1777,7 +1802,6 @@ dependencies = [
  "serde_json",
  "serde_path_to_error",
  "sha2 0.11.1",
- "smol",
  "tempfile",
  "test-case",
  "thiserror 2.0.21",
@@ -1907,7 +1931,7 @@ dependencies = [
 name = "caudra-pstack"
 version = "0.2.0-preview.17"
 dependencies = [
- "caudra-automation",
+ "caudra-apps",
  "caudra-skillpack",
  "include_dir",
  "jiff 0.2.38",
@@ -1975,6 +1999,7 @@ dependencies = [
  "base64 0.23.1",
  "betlang",
  "caudra-agent",
+ "caudra-apps",
  "caudra-browser",
  "caudra-code-intel",
  "caudra-config",
@@ -2173,13 +2198,13 @@ dependencies = [
  "base64 0.23.1",
  "caudra-acp",
  "caudra-agent",
- "caudra-automation",
  "caudra-config",
  "caudra-decision",
  "caudra-diff",
  "caudra-docs",
  "caudra-grab",
  "caudra-highlight",
+ "caudra-hooks",
  "caudra-lua",
  "caudra-markdown",
  "caudra-otel",
@@ -2258,7 +2283,7 @@ version = "0.2.0-preview.17"
 dependencies = [
  "async-trait",
  "caudra-agent",
- "caudra-automation",
+ "caudra-apps",
  "caudra-code-intel",
  "caudra-config",
  "caudra-decision",
@@ -12957,6 +12982,7 @@ dependencies = [
  "memchr",
  "miniz_oxide 0.8.9",
  "mio",
+ "num",
  "num-bigint",
  "num-integer",
  "num-traits",

@@ -36,7 +36,7 @@ mod tests {
     use super::{forget, remember, remembers};
     use crate::{
         StateDir,
-        sessions::{SessionDatabase, USAGE_PLACE_DOWNGRADE},
+        sessions::{APPS_DOWNGRADE, SessionDatabase, USAGE_PLACE_DOWNGRADE},
     };
 
     const PAGE: &str = "/tree/page.html";
@@ -49,6 +49,7 @@ mod tests {
         let state = StateDir::from_path(temp.path().to_owned());
         let db = SessionDatabase::open_state(&state).unwrap();
         if migrate {
+            db.connection().execute_batch(APPS_DOWNGRADE).unwrap();
             db.connection()
                 .execute_batch(USAGE_PLACE_DOWNGRADE)
                 .unwrap();

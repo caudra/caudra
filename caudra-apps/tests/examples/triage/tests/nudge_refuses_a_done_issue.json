@@ -1,0 +1,14 @@
+{
+  "tool": "nudge",
+  "input": { "key": "PROJ-3", "text": "Any update on this?" },
+  "connections": [
+    {
+      "role": "tracker",
+      "request": { "issue": "PROJ-3" },
+      "response": {
+        "json": { "key": "PROJ-3", "title": "Old work", "url": "https://acme.atlassian.net/browse/PROJ-3", "state": "Done", "done": true, "kind": "Task", "assignee": null, "updated_at": "2025-11-01T10:00:00Z", "labels": [], "body": "", "reporter": null, "created_at": "2025-10-20T10:00:00Z", "comments_list": [] }
+      }
+    }
+  ],
+  "expect": { "error": "PROJ-3 is already Done", "state": { "nudged/PROJ-3": null } }
+}

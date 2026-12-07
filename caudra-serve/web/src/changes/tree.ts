@@ -15,6 +15,7 @@ const TOOL_LABELS: Record<string, readonly [string, string]> = {
   plan: ["plan operation", "plan operations"],
   task_control: ["subagent control call", "subagent control calls"],
   browser: ["browser action", "browser actions"],
+  // Transcripts from releases before hooks hold calls of the retired automation tool.
   automation: ["automation call", "automation calls"],
   image_generate: ["image generation call", "image generation calls"],
   send_message: ["message send", "message sends"],

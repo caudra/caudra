@@ -5,6 +5,8 @@ mod access;
 mod acp_socket;
 mod addresses;
 pub mod agents;
+mod app_triggers;
+mod apps;
 #[cfg(feature = "web-ui")]
 mod assets;
 mod auth;
@@ -123,7 +125,9 @@ use url::{Host, Url};
 #[cfg(windows)]
 use windows_sys::Win32::Networking::WinSock::{SO_EXCLUSIVEADDRUSE, SOL_SOCKET, setsockopt};
 
-use acp_socket::{SocketLimits, Sockets};
+use acp_socket::{SOCKET_LIMITS, SocketLimits, Sockets};
+use app_triggers::{Commissioner, Triggers};
+use apps::AppFrames;
 #[cfg(feature = "web-ui")]
 use assets::{print_assets, web_ui_build};
 use auth::{Auth, Hosts, Principal, Secret};
@@ -150,7 +154,7 @@ use node::{LocalNode, Node, NodeState, Nodes, SELF_FRAME_PREFIX};
 #[cfg(not(feature = "web-ui"))]
 use placeholder::{print_assets, web_ui_build};
 use projects::{Changing, WORKTREE_LIFETIME};
-use push::{Live, LiveNotifier, Notifier, Timing};
+use push::{AppNotices, Live, LiveNotifier, Notifier, Timing};
 use route::{DirectVia, RoutePath};
 use routes::{AppState, ServerInfo};
 use take_over::{Releaser, TakeOvers};
@@ -555,6 +559,8 @@ pub struct Server {
     thread: Option<JoinHandle<Result<(), ServeError>>>,
     #[cfg(test)]
     links: Option<Arc<LinkHub>>,
+    #[cfg(test)]
+    triggers: Option<Arc<Triggers>>,
 }
 
 /// Whom a server answers besides loopback and the addresses it listens on:
@@ -577,6 +583,11 @@ pub struct Access {
     pub memory: bool,
     /// How the server restarts in place, `None` when it cannot.
     pub restarts: Option<Restarts>,
+    /// Serves apps to the web UI: `[experimental] apps` is on.
+    pub apps: bool,
+    /// Where app frames read their runtime, in place of the embedded web UI build.
+    #[cfg(test)]
+    pub(crate) app_frame_runtime: Option<PathBuf>,
     /// Pushes only to a push service on loopback whose certificate one of
     /// these authorities issued.
     #[cfg(test)]
@@ -760,7 +771,14 @@ impl Server {
         let device_sessions = Arc::new(DeviceSessions::load(
             &state_dir.persistent_path().join(SERVE_DIRECTORY),
         ));
-        let (serving, signals, events) = {
+        let apps = access.apps.then(|| {
+            #[cfg(test)]
+            if let Some(runtime) = access.app_frame_runtime.clone() {
+                return Arc::new(AppFrames::with_runtime(state_dir.clone(), runtime));
+            }
+            Arc::new(AppFrames::new(state_dir.clone()))
+        });
+        let (serving, signals, events, notices) = {
             let _context = runtime.enter();
             let events = EventHub::start(
                 status.clone(),
@@ -770,10 +788,12 @@ impl Server {
                 hub_name.subscribe(),
                 Arc::clone(&projects),
                 auth.devices().changes(),
+                apps.clone(),
                 stop.clone(),
             );
             tokio::spawn(Arc::clone(auth.devices()).expire_when_due(Timestamp::now));
-            if let Ok(push) = &push {
+            let notices = push.as_ref().ok().map(|push| {
+                let (notices, waiting) = AppNotices::channel();
                 Notifier {
                     host: Arc::clone(&acp),
                     live: Arc::clone(&live),
@@ -785,14 +805,15 @@ impl Server {
                     links: links.as_ref().ok().cloned(),
                     browsers: projects.browsers(),
                 }
-                .start(stop.clone());
+                .start(waiting, stop.clone());
                 LiveNotifier::new(
                     Arc::clone(&live),
                     Arc::clone(push),
                     Arc::clone(auth.devices()),
                 )
                 .start(stop.clone());
-            }
+                notices
+            });
             let serving = Serving {
                 web: Pool::new(web_listener(TcpListener::from_std(listener)?), limits),
                 #[cfg(unix)]
@@ -804,7 +825,7 @@ impl Server {
                 sockets: Arc::clone(&sockets),
                 stop: stop.clone(),
             };
-            (serving, StopSignals::register()?, events)
+            (serving, StopSignals::register()?, events, notices)
         };
         let changing = projects.changing();
         let browsers = projects.browsers();
@@ -844,7 +865,7 @@ impl Server {
                 .map(|links| Arc::clone(links.hub_credentials())),
         }));
         if let Ok(links) = &links {
-            let sessions = HostedSessions::new(Arc::clone(&acp), status, state_dir.clone());
+            let sessions = HostedSessions::new(Arc::clone(&acp), status.clone(), state_dir.clone());
             links.host_natively(Arc::clone(&own_node), Arc::new(sessions));
             links.wake_agents(Arc::clone(&own_node), runtime.handle().clone());
         }
@@ -859,6 +880,32 @@ impl Server {
         if let Some(mail) = &mail {
             runtime.spawn(Arc::clone(mail).sweep_until(stop.clone()));
         }
+        let triggers = apps.as_ref().map(|_| {
+            let host = Arc::clone(&acp);
+            let commissioner = Commissioner::new(
+                move |input, output, controller| {
+                    host.connect(
+                        input,
+                        output,
+                        SOCKET_LIMITS.max_frame_bytes,
+                        Some(controller),
+                    )
+                    .is_some()
+                },
+                runtime.handle().clone(),
+                status,
+            );
+            let triggers = Arc::new(Triggers::new(
+                state_dir.clone(),
+                commissioner,
+                mail.clone(),
+                notices,
+            ));
+            runtime.spawn(Arc::clone(&triggers).run(stop.clone()));
+            triggers
+        });
+        #[cfg(test)]
+        let triggers_held = triggers.clone();
         let router = routes::router(AppState {
             host: Arc::clone(&acp),
             mail,
@@ -882,6 +929,8 @@ impl Server {
             pairing,
             device_sessions,
             vault_quota,
+            apps,
+            triggers,
         });
         connect.serve(router.clone(), stop.clone(), runtime.handle().clone());
         if let Some(instance) = &serving.claim {
@@ -929,7 +978,15 @@ impl Server {
             thread: Some(thread),
             #[cfg(test)]
             links: links_held,
+            #[cfg(test)]
+            triggers: triggers_held,
         })
+    }
+
+    /// The apps' scheduler, unless apps are off.
+    #[cfg(test)]
+    pub(crate) fn triggers(&self) -> Option<&Arc<Triggers>> {
+        self.triggers.as_ref()
     }
 
     /// The hub that links nodes, unless linking did not start.

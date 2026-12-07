@@ -3,9 +3,11 @@
 //! the connection; a credential only ever goes to the API of the host its
 //! connection names.
 
+pub mod api;
 pub mod cache;
 pub mod change_requests;
 pub mod connection;
+pub mod cutoff;
 mod error;
 #[cfg(debug_assertions)]
 pub mod fixture;

@@ -275,14 +275,6 @@ impl TextEditor {
     }
 
     pub fn view(&mut self, frame: &mut Frame, area: Rect) {
-        self.paint(frame, area, false);
-    }
-
-    pub fn view_json(&mut self, frame: &mut Frame, area: Rect) {
-        self.paint(frame, area, true);
-    }
-
-    fn paint(&mut self, frame: &mut Frame, area: Rect, json: bool) {
         grab_scope!("text_editor", area);
         let height = usize::from(area.height.max(1));
         let full_rows = self.visual_rows_at(area.width);
@@ -322,20 +314,13 @@ impl TextEditor {
         self.scroll = self.scroll.min(rows.len().saturating_sub(height));
 
         let styles = field_styles(input_text_style());
-        let mut syntax_line = None;
-        let mut syntax = Vec::new();
         let painted = rows
             .iter()
             .skip(self.scroll)
             .take(height)
             .map(|row| {
                 let text = self.field.shown_line(row.line);
-                if json && syntax_line != Some(row.line) {
-                    syntax_line = Some(row.line);
-                    syntax = super::json_text::overlays(&text);
-                }
-                let mut overlays = syntax.clone();
-                overlays.extend(self.field.overlays(row.line, &styles, true));
+                let overlays = self.field.overlays(row.line, &styles, true);
                 if body.width == 1 {
                     let index = render::char_index(&text, row.start);
                     if text
@@ -646,38 +631,6 @@ mod tests {
             panic!("copy selection")
         };
         assert_eq!(text, SOURCE);
-    }
-
-    #[test]
-    fn json_view_preserves_scrolling_and_unicode_selection() {
-        use ratatui::{Terminal, backend::TestBackend};
-
-        const JSON: &str = "Heading\n{\n  \"界\": true,\n  \"next\": null\n}\nEnd";
-        let mut editor = editor(JSON);
-        let mut terminal = Terminal::new(TestBackend::new(24, 3)).unwrap();
-        terminal
-            .draw(|frame| editor.view_json(frame, frame.area()))
-            .unwrap();
-        editor.scroll(-2);
-        terminal
-            .draw(|frame| editor.view_json(frame, frame.area()))
-            .unwrap();
-        assert_eq!(editor.scroll, 2);
-        assert_eq!(
-            terminal.backend().buffer()[(3, 0)].fg,
-            crate::theme::current().accent.fg.unwrap()
-        );
-        press(&mut editor, 2, 0);
-        drag(&mut editor, 6, 0);
-        terminal
-            .draw(|frame| editor.view_json(frame, frame.area()))
-            .unwrap();
-        assert!(
-            terminal.backend().buffer()[(3, 0)]
-                .modifier
-                .contains(ratatui::style::Modifier::REVERSED)
-        );
-        assert_eq!(editor.text(), JSON);
     }
 
     fn editor(text: &str) -> TextEditor {

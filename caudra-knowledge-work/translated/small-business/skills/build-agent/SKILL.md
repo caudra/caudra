@@ -76,7 +76,7 @@ If it doesn't match, fix the skill and run it again. Do not ask the owner to acc
 
 Put the trigger phrases the owner actually uses into its description. Caudra lists every skill with its description, and that list is what routes plain-English requests to it; the router's own table (`knowledge-work/small-business/smb-router`) ships with these skills and stays as it is. Tell the owner the words that reach it: "run the carrier reconciliation" works as well as naming it.
 
-If it is a recurring task, offer to schedule it as an automation (`knowledge-work/caudra/schedules.md`). Scheduling is what converts "a skill I could run" into "something that happens without me," which is the outcome they wanted.
+If it is a recurring task, offer to schedule it (`knowledge-work/caudra/schedules.md`). Scheduling is what converts "a skill I could run" into "something that happens without me," which is the outcome they wanted.
 
 ## Step 7 — Share it, with approval
 

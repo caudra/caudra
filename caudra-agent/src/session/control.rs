@@ -7,10 +7,8 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Instant;
 
-use caudra_automation::request::{
-    AutomationError, AutomationRequest, AutomationResponse, SessionSignal,
-};
 use caudra_config::{CacheWarmingMode, PermissionsConfig};
+use caudra_hooks::request::{HookError, HookRequest, HookResponse, SessionSignal};
 use caudra_providers::{Billing, HistoryItem, Message, Model, ThinkingConfig, TokenUsage};
 use caudra_storage::autopilot::{AutopilotStopper, DecisionOutcome};
 use caudra_storage::id::{ControllerId, MessageId, SessionId, SessionRef};
@@ -29,9 +27,9 @@ use crate::agent::aside::{
     AsideQuestion, AsideReply, REFINE_HEADER, REFINE_PROMPT, SUMMARY_HEADER, SUMMARY_PROMPT,
     SuggestForm, catch_up_question,
 };
-use crate::automation::handle::AutomationHandle;
 use crate::background::{BackgroundTasks, MAX_REQUEST_BYTES};
 use crate::headless::{GuideError, RewindError, TitleError};
+use crate::hooks::handle::HookHandle;
 use crate::peers::{PeerAnswer, PeerCommand};
 use crate::permissions::PermissionAnswer;
 use crate::prompt::profile::{PromptProfileCatalog, SystemPromptProfile};
@@ -135,8 +133,8 @@ pub enum UnsupportedControl {
     TaskGuidance,
     #[error("change goal continuation settings")]
     GoalState,
-    #[error("control automations")]
-    Automation,
+    #[error("control hooks")]
+    Hook,
     #[error("cancel a specific run")]
     CancelRun,
     #[error("retry immediately")]
@@ -247,7 +245,7 @@ pub enum ControlError {
     #[error(transparent)]
     Rewind(#[from] RewindError),
     #[error(transparent)]
-    Automation(#[from] AutomationError),
+    Hook(#[from] HookError),
 }
 
 impl ControlError {
@@ -261,13 +259,13 @@ impl ControlError {
     }
 }
 
-impl From<ControlError> for AutomationError {
+impl From<ControlError> for HookError {
     fn from(error: ControlError) -> Self {
         match error {
-            ControlError::Closed | ControlError::Unsupported(UnsupportedControl::Automation) => {
+            ControlError::Closed | ControlError::Unsupported(UnsupportedControl::Hook) => {
                 Self::Unavailable
             }
-            ControlError::Automation(error) => error,
+            ControlError::Hook(error) => error,
             error => Self::Internal(error.to_string()),
         }
     }
@@ -360,21 +358,20 @@ impl TaskControl for BackgroundTasks {
     }
 }
 
-pub type AutomationFuture =
-    Pin<Box<dyn Future<Output = Result<AutomationResponse, AutomationError>> + Send>>;
+pub type HookFuture = Pin<Box<dyn Future<Output = Result<HookResponse, HookError>> + Send>>;
 
-pub trait AutomationControl: Send + Sync {
-    fn automation_control(&self, request: AutomationRequest) -> AutomationFuture;
-    fn automation_signal(&self, signal: SessionSignal);
+pub trait HookControl: Send + Sync {
+    fn hook_control(&self, request: HookRequest) -> HookFuture;
+    fn hook_signal(&self, signal: SessionSignal);
 }
 
-impl AutomationControl for AutomationHandle {
-    fn automation_control(&self, request: AutomationRequest) -> AutomationFuture {
+impl HookControl for HookHandle {
+    fn hook_control(&self, request: HookRequest) -> HookFuture {
         let handle = self.clone();
         Box::pin(async move { handle.request(request).await })
     }
 
-    fn automation_signal(&self, signal: SessionSignal) {
+    fn hook_signal(&self, signal: SessionSignal) {
         self.signal(signal);
     }
 }
@@ -1021,7 +1018,7 @@ pub enum SessionCommand {
         command: PeerCommand,
         reply: ControlReply<Result<PeerAnswer, String>>,
     },
-    AutomationSignal {
+    HookSignal {
         signal: SessionSignal,
         reply: ControlReply<()>,
     },
@@ -1169,9 +1166,9 @@ pub enum SessionRequest {
     ResumeInterrupted {
         reply: ControlReply<()>,
     },
-    Automation {
-        request: AutomationRequest,
-        reply: ControlReply<AutomationResponse>,
+    Hook {
+        request: HookRequest,
+        reply: ControlReply<HookResponse>,
     },
 }
 
@@ -1332,7 +1329,7 @@ impl SessionCommand {
             Self::ReloadSettings { .. } => UnsupportedControl::ReloadSettings,
             Self::Mcp { .. } => UnsupportedControl::Mcp,
             Self::Peer { .. } => UnsupportedControl::Peer,
-            Self::AutomationSignal { .. } => UnsupportedControl::Automation,
+            Self::HookSignal { .. } => UnsupportedControl::Hook,
             Self::Vacate { .. } | Self::HoldForRemoval { .. } => UnsupportedControl::Vacate,
             Self::HoldTransition { .. } => UnsupportedControl::Tasks,
             Self::SaveClientState { .. } => UnsupportedControl::ClientState,
@@ -1370,7 +1367,7 @@ impl SessionCommand {
             | Self::CommitSelection { reply, .. }
             | Self::AdoptSelection { reply }
             | Self::Mcp { reply, .. }
-            | Self::AutomationSignal { reply, .. }
+            | Self::HookSignal { reply, .. }
             | Self::Vacate { reply, .. }
             | Self::HoldTransition { reply, .. }
             | Self::SetPrivate { reply, .. }
@@ -1408,7 +1405,7 @@ impl SessionRequest {
             Self::Task { .. } | Self::ShellStop { .. } | Self::ResumeInterrupted { .. } => {
                 UnsupportedControl::Tasks
             }
-            Self::Automation { .. } => UnsupportedControl::Automation,
+            Self::Hook { .. } => UnsupportedControl::Hook,
         }
     }
 
@@ -1419,12 +1416,12 @@ impl SessionRequest {
             Self::ShellStop { reply, .. } | Self::ResumeInterrupted { reply } => {
                 reply.send(Err(error))
             }
-            Self::Automation { reply, .. } => reply.send(Err(error)),
+            Self::Hook { reply, .. } => reply.send(Err(error)),
         }
     }
 }
 
-pub trait SessionControl: RunControl + TaskControl + AutomationControl {
+pub trait SessionControl: RunControl + TaskControl + HookControl {
     fn capabilities(&self) -> ControlCapabilities;
     fn request(&self, request: SessionRequest) -> Result<(), ControlError>;
     /// Forks the session on the host that runs it in another process, which runs the fork
@@ -1493,23 +1490,23 @@ impl TaskControl for SessionController {
     }
 }
 
-impl AutomationControl for SessionController {
-    fn automation_control(&self, request: AutomationRequest) -> AutomationFuture {
+impl HookControl for SessionController {
+    fn hook_control(&self, request: HookRequest) -> HookFuture {
         let controller = self.clone();
         Box::pin(async move {
             let (reply, response) = ControlReply::channel();
-            controller.request(SessionRequest::Automation { request, reply })?;
+            controller.request(SessionRequest::Hook { request, reply })?;
             response
                 .recv_async()
                 .await
-                .map_err(|_| AutomationError::Unavailable)?
+                .map_err(|_| HookError::Unavailable)?
                 .map_err(Into::into)
         })
     }
 
-    fn automation_signal(&self, signal: SessionSignal) {
+    fn hook_signal(&self, signal: SessionSignal) {
         let _ = self.request(
-            SessionCommand::AutomationSignal {
+            SessionCommand::HookSignal {
                 signal,
                 reply: ControlReply::ignored(),
             }
@@ -1825,8 +1822,8 @@ pub enum ControllerHold {
     NextTurn(bool),
     /// Whether a run nobody prompted may go, as of the run start the controller `heard` of last.
     AutomaticRuns { ready: bool, heard: Option<u64> },
-    /// Whether a `next` automation delivery may take its turn.
-    AutomationDelivery(bool),
+    /// Whether a `next` hook delivery may take its turn.
+    HookDelivery(bool),
     /// Whether the session's peer holds what it is sent, or only starts no turn for it.
     Peer { blocked: bool, paused: bool },
     /// Why the controller refuses a person's prompt or goal now.
@@ -2053,25 +2050,23 @@ pub trait QueueControl: Send + Sync {
 mod tests {
     use std::time::Duration;
 
-    use caudra_automation::request::{
-        AutomationError, AutomationRequest, AutomationResponse, SessionSignal,
-    };
-    use caudra_automation::snapshot::PauseSource;
+    use caudra_hooks::request::{HookError, HookRequest, HookResponse, SessionSignal};
+    use caudra_hooks::snapshot::PauseSource;
     use futures_lite::future;
     use smol::Timer;
     use test_case::test_case;
 
     use super::{
-        AgentCommand, AutomationControl, ControlCapabilities, ControlError, ControlReply,
-        RunControl, RunController, SessionCommand, SessionControl, SessionController,
-        SessionRequest, UnsupportedControl,
+        AgentCommand, ControlCapabilities, ControlError, ControlReply, HookControl, RunControl,
+        RunController, SessionCommand, SessionControl, SessionController, SessionRequest,
+        UnsupportedControl,
     };
 
     const TITLE: &str = "controlled-session";
     const REPLY_DEADLINE: Duration = Duration::from_secs(5);
-    const AUTOMATION_NAME: &str = "controlled-automation";
-    const AUTOMATION_STORAGE_ERROR: &str = "automation storage unavailable";
-    const NO_AUTOMATION_REPLY: &str = "automation control did not reply";
+    const HOOK_NAME: &str = "controlled-hook";
+    const HOOK_STORAGE_ERROR: &str = "hook storage unavailable";
+    const NO_HOOK_REPLY: &str = "hook control did not reply";
 
     #[test_case(false; "unsupported")]
     #[test_case(true; "supported")]
@@ -2119,8 +2114,8 @@ mod tests {
     fn unavailable_runtime_capabilities_keep_their_typed_domain_error() {
         let (controller, requests) = SessionController::channel(ControlCapabilities::default());
         assert_eq!(
-            smol::block_on(controller.automation_control(AutomationRequest::List)),
-            Err(AutomationError::Unavailable)
+            smol::block_on(controller.hook_control(HookRequest::List)),
+            Err(HookError::Unavailable)
         );
         assert!(requests.is_empty());
     }
@@ -2137,29 +2132,25 @@ mod tests {
         ));
     }
 
-    #[test_case(Ok(AutomationResponse::Ack); "success")]
-    #[test_case(Err(AutomationError::Storage(AUTOMATION_STORAGE_ERROR.into())); "typed_failure")]
-    fn automation_control_keeps_signal_order_and_typed_result(
-        expected: Result<AutomationResponse, AutomationError>,
-    ) {
+    #[test_case(Ok(HookResponse::Ack); "success")]
+    #[test_case(Err(HookError::Storage(HOOK_STORAGE_ERROR.into())); "typed_failure")]
+    fn hook_control_keeps_signal_order_and_typed_result(expected: Result<HookResponse, HookError>) {
         let (controller, requests) = SessionController::channel(ControlCapabilities::all());
         let control: &dyn SessionControl = &controller;
-        control.automation_signal(SessionSignal::Pause {
+        control.hook_signal(SessionSignal::Pause {
             by: PauseSource::User,
         });
         let result = smol::block_on(future::race(
             async {
                 let (result, ()) = future::zip(
-                    control.automation_control(AutomationRequest::Disarm {
-                        name: AUTOMATION_NAME.into(),
+                    control.hook_control(HookRequest::Disarm {
+                        name: HOOK_NAME.into(),
                     }),
                     async {
-                        let SessionRequest::Command(SessionCommand::AutomationSignal {
-                            signal,
-                            reply,
-                        }) = requests.recv_async().await.unwrap()
+                        let SessionRequest::Command(SessionCommand::HookSignal { signal, reply }) =
+                            requests.recv_async().await.unwrap()
                         else {
-                            panic!("automation signal changed its kind");
+                            panic!("hook signal changed its kind");
                         };
                         assert_eq!(
                             signal,
@@ -2168,15 +2159,15 @@ mod tests {
                             }
                         );
                         reply.send(Ok(()));
-                        let SessionRequest::Automation { request, reply } =
+                        let SessionRequest::Hook { request, reply } =
                             requests.recv_async().await.unwrap()
                         else {
-                            panic!("automation request changed its kind");
+                            panic!("hook request changed its kind");
                         };
                         assert_eq!(
                             request,
-                            AutomationRequest::Disarm {
-                                name: AUTOMATION_NAME.into()
+                            HookRequest::Disarm {
+                                name: HOOK_NAME.into()
                             }
                         );
                         reply.send(expected.clone().map_err(Into::into));
@@ -2187,21 +2178,21 @@ mod tests {
             },
             async {
                 Timer::after(REPLY_DEADLINE).await;
-                panic!("{NO_AUTOMATION_REPLY}");
+                panic!("{NO_HOOK_REPLY}");
             },
         ));
         assert_eq!(result, expected);
     }
 
     #[test]
-    fn automation_controller_reports_closed_receiver() {
+    fn hook_controller_reports_closed_receiver() {
         let (controller, receiver) = SessionController::channel(ControlCapabilities::all());
         drop(receiver);
         let control: &dyn SessionControl = &controller;
 
         assert_eq!(
-            smol::block_on(control.automation_control(AutomationRequest::List)),
-            Err(AutomationError::Unavailable),
+            smol::block_on(control.hook_control(HookRequest::List)),
+            Err(HookError::Unavailable),
         );
     }
 }

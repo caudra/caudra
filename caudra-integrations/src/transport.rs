@@ -105,6 +105,9 @@ pub struct Request {
     pub cacheable: bool,
     /// Range and revalidation headers a browser sent, passed on as they are.
     pub forwarded: Vec<(&'static str, String)>,
+    /// Headers an app set, already checked. Each replaces `accept`, a header
+    /// in `headers` or the JSON content type of the same name.
+    pub extra: Vec<(String, String)>,
 }
 
 impl Request {
@@ -121,7 +124,15 @@ impl Request {
             max_body: MAX_JSON_BYTES,
             cacheable: true,
             forwarded: Vec::new(),
+            extra: Vec::new(),
         }
+    }
+
+    /// Whether an app set the header `name`.
+    pub fn sets(&self, name: &str) -> bool {
+        self.extra
+            .iter()
+            .any(|(set, _)| set.eq_ignore_ascii_case(name))
     }
 
     /// A request with a JSON body, which is never cached unless `cacheable`
@@ -324,19 +335,25 @@ impl HttpTransport {
         streamed: bool,
     ) -> Result<StreamResponse, TransportError> {
         let client = self.client(proxy_route(&request.url))?;
-        let mut builder = client
-            .request(request.method.http(), request.url.clone())
-            .header(ACCEPT, request.accept);
+        let mut builder = client.request(request.method.http(), request.url.clone());
+        if !request.sets(ACCEPT.as_str()) {
+            builder = builder.header(ACCEPT, request.accept);
+        }
         if streamed {
             builder = builder
                 .header(ACCEPT_ENCODING, IDENTITY)
                 .timeout(STREAM_TIMEOUT);
         }
         for (name, value) in request.headers {
-            builder = builder.header(*name, *value);
+            if !request.sets(name) {
+                builder = builder.header(*name, *value);
+            }
         }
         for (name, value) in &request.forwarded {
             builder = builder.header(*name, value.as_str());
+        }
+        for (name, value) in &request.extra {
+            builder = builder.header(name.as_str(), value.as_str());
         }
         if let Some(authorization) = &request.authorization {
             let mut value = HeaderValue::from_str(authorization.expose()).map_err(|_| {
@@ -349,9 +366,10 @@ impl HttpTransport {
             builder = builder.header(IF_NONE_MATCH, etag.as_str());
         }
         if let Some(body) = &request.body {
-            builder = builder
-                .header(CONTENT_TYPE, JSON_CONTENT_TYPE)
-                .body(body.clone());
+            if !request.sets(CONTENT_TYPE.as_str()) {
+                builder = builder.header(CONTENT_TYPE, JSON_CONTENT_TYPE);
+            }
+            builder = builder.body(body.clone());
         }
         let response = builder
             .send()

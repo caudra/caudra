@@ -54,8 +54,8 @@ use crate::transport::UNLIMITED_LINE_BYTES;
 use crate::{AcpParams, AcpRuntime, AcpRuntimeGuard, AcpRuntimeResolver, locked};
 
 mod agent_open;
-mod automations;
 mod child_sessions;
+mod hooks;
 mod joins;
 mod lifetime;
 mod native;

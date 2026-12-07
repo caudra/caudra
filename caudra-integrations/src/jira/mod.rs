@@ -13,7 +13,8 @@ mod wire;
 use crate::IntegrationError;
 use crate::connection::{Connection, CredentialSource};
 use crate::integration::{
-    Capabilities, CredentialField, Descriptor, Integration, TemplateLocations, ViewedFilesMode,
+    ApiAccess, Capabilities, CredentialField, Descriptor, Integration, TemplateLocations,
+    ViewedFilesMode,
 };
 use crate::issues::IssueTracker;
 use crate::model::Account;
@@ -91,6 +92,10 @@ pub struct Jira;
 impl Integration for Jira {
     fn descriptor(&self) -> &'static Descriptor {
         &DESCRIPTOR
+    }
+
+    fn authorize(&self, connection: &Connection) -> Result<ApiAccess, IntegrationError> {
+        Ok(Api::new(connection)?.access())
     }
 
     fn probe(&self, connection: &Connection) -> Result<Account, IntegrationError> {

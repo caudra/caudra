@@ -130,7 +130,7 @@ to keep [`/pstack:poteto-mode`](./skills/poteto-mode/SKILL.md) on across turns, 
 | [`/pstack:swarm`](./skills/swarm/SKILL.md) | you want N parallel workers across different slices or races, then one aggregated report. |
 | [`/pstack:interrogate`](./skills/interrogate/SKILL.md) | you have a diff and want different models to try to break it, including a strict code-quality lens. |
 | [`/pstack:automate-me`](./skills/automate-me/SKILL.md) | you want your own `-mode` skill, drafted from how you've actually worked. |
-| [`/pstack:make-bot-ui`](./skills/make-bot-ui/SKILL.md) | you want a page or dashboard whose buttons wake this Caudra session through an automation, including Tailscale. |
+| [`/pstack:make-bot-ui`](./skills/make-bot-ui/SKILL.md) | you want a page or dashboard whose buttons wake this Caudra session through a hook, including Tailscale. |
 | [`/pstack:reflect`](./skills/reflect/SKILL.md) | a long task landed and you want the recipe captured as a skill edit. |
 | [`/pstack:correct`](./skills/correct/SKILL.md) | you keep correcting agents for the same mistakes. mines history for mistake classes, fixes each at the highest level that works (architecture, then types, lint, and ci, then tests, with docs last), and keeps a table pairing each rule with what enforces it. |
 | [`/pstack:teach`](./skills/teach/SKILL.md) | you want to actually understand a change or subsystem, not just have it summarized. runs how + why and weaves one plain explanation, built up diagram by diagram. |
@@ -268,9 +268,11 @@ models are configurable too. open `/settings` → pstack and pick a model and th
 
 ## automations
 
-pstack also ships a dormant [benny automation pack](./automations/benny/). benny triages slack issue reports, then reproduces and fixes confirmed bugs with real ui evidence. its files are not registered as commands.
+pstack also ships a [benny automation pack](./automations/benny/). benny triages slack issue reports, then reproduces and fixes confirmed bugs with real ui evidence. its files are not registered as commands.
 
-to set it up, point caudra at [`FOR_AGENTS.md`](./automations/benny/FOR_AGENTS.md). setup writes the `benny-triage` and `benny-reproduce` automations to the target repository's automation directory and keeps user configuration in `.caudra/benny/`. the pack's skills stay pages of the `pstack` skill. benny runs on caudra automations (`experimental.automations`) and polls slack with `BENNY_SLACK_BOT_TOKEN`.
+to set it up, point caudra at [`FOR_AGENTS.md`](./automations/benny/FOR_AGENTS.md). setup keeps user configuration in `.caudra/benny/`, and the pack's skills stay pages of the `pstack` skill. setup installs pstack's `benny` app, whose `triage` and `reproduce` triggers poll slack with `BENNY_SLACK_BOT_TOKEN` while `caudra serve` runs with apps on, and open a session for each report to work.
+
+pstack's `watch_pr` app polls github pull requests for the [babysit playbook](./skills/poteto-mode/playbooks/babysit.md) and messages the session that watches one only when it changes. an agent installs either app with `apps.checkout("pstack/<app>")`, then tests and publishes the draft.
 
 ## license
 

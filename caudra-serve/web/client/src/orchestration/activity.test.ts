@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import { readFileSync } from "node:fs"
 
+import { NO_HOOK_WATCH } from "@/acp/controls"
 import { newConversation } from "@/chat/children/reconcile"
 import { listedChild } from "@/chat/children/session"
 import { toolKey } from "@/chat/draft"
@@ -180,9 +181,9 @@ describe("the subagents a session waits on", () => {
   })
 })
 
-describe("the automations a session runs", () => {
+describe("the hooks a session runs", () => {
   test("armed ones and unseen failed firings show, before any listing too", () => {
-    const watched = { ...state({}), sessionControls: { [SESSION]: { ...NO_CONTROLS, automations: { armed: null, failed: ["fire-1", "fire-2"], seen: 1 } } } }
-    expect(activityOf(watched, SESSION).automations).toEqual({ armed: null, unseenFailures: 1 })
+    const watched = { ...state({}), sessionControls: { [SESSION]: { ...NO_CONTROLS, hooks: { ...NO_HOOK_WATCH, failed: ["fire-1", "fire-2"], seen: 1 } } } }
+    expect(activityOf(watched, SESSION).hooks).toEqual({ armed: null, needsApproval: 0, unseenFailures: 1 })
   })
 })

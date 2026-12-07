@@ -26,7 +26,7 @@ use tracing::warn;
 use crate::agent::{
     ResolvedEvaluator, last_announced, next_goal_revision, standing_notice as restated_notice,
 };
-use crate::automation::clock::{Clock, SystemClock, Wake};
+use crate::hooks::clock::{Clock, SystemClock, Wake};
 use crate::prompt::{AUTOPILOT_ENDED_PROMPT, AUTOPILOT_ENGAGED_PROMPT, AUTOPILOT_MARKER};
 use crate::types::AutopilotEvent;
 use budget::{Budget, ReviewStreak};
@@ -529,7 +529,7 @@ mod tests {
 
     use super::*;
     use crate::AgentEvent;
-    use crate::automation::clock::FakeClock;
+    use crate::hooks::clock::FakeClock;
     use context::tests::idle_chat;
 
     const START_MS: i64 = 1_790_000_000_000;

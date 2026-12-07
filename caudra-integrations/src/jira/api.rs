@@ -9,7 +9,8 @@ use super::wire::Errors;
 use super::{EMAIL_FIELD, TOKEN_FIELD};
 use crate::IntegrationError;
 use crate::connection::{Connection, Secret};
-use crate::transport::{ApiBase, Request};
+use crate::integration::ApiAccess;
+use crate::transport::{AUTHORIZATION_HEADER, ApiBase, Request};
 
 const REST_ROOT: &str = "rest/api/3";
 const ACCEPT: &str = "application/json";
@@ -38,6 +39,16 @@ impl<'a> Api<'a> {
             rest: ApiBase::parse(&format!("https://{}/{REST_ROOT}", connection.host()))?,
             authorization: Secret::new(format!("{BASIC} {}", BASE64.encode(pair))),
         })
+    }
+
+    pub(super) fn access(self) -> ApiAccess {
+        ApiAccess {
+            root: self.rest,
+            accept: ACCEPT,
+            headers: &[],
+            credential_header: AUTHORIZATION_HEADER,
+            credential: self.authorization,
+        }
     }
 
     pub(super) fn get<T: DeserializeOwned>(

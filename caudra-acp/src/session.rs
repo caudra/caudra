@@ -14,6 +14,7 @@ use agent_client_protocol_schema::v1::{
 use caudra_agent::agent::task_runner::ModeResolver;
 use caudra_agent::background::BackgroundTasks;
 use caudra_agent::card::{self, Tense};
+use caudra_agent::code::app_tabs::AppTabHost;
 use caudra_agent::code::render::RenderHost;
 use caudra_agent::headless::{InteractiveHandle, InteractiveRun, Live, billed_cost};
 use caudra_agent::mcp::McpHandle;
@@ -23,7 +24,7 @@ use caudra_agent::permissions::PermissionManager;
 use caudra_agent::session::changes::RevertPending;
 use caudra_agent::session::choice::Reasoning;
 use caudra_agent::session::control::{
-    AutomationControl, CancelOutcome, CancelTarget, PlanChoice, SessionModel, UnsupportedControl,
+    CancelOutcome, CancelTarget, HookControl, PlanChoice, SessionModel, UnsupportedControl,
 };
 use caudra_agent::session::restore_guard::TurnHold;
 use caudra_agent::session::scheduler::{
@@ -45,9 +46,9 @@ use caudra_agent::types::{
 use caudra_agent::{
     AgentInput, AgentMode, Envelope, History, ImageMediaType, ImageSource, McpPromptRef, Message,
 };
-use caudra_automation::request::SessionSignal;
-use caudra_automation::snapshot::{AutomationEvent, PauseSource};
 use caudra_config::ModelPolicy;
+use caudra_hooks::request::SessionSignal;
+use caudra_hooks::snapshot::{HookEvent, PauseSource};
 use caudra_providers::model::Model;
 use caudra_providers::pdf::{MAX_PROMPT_PDF_BASE64, pdf_pages_over_budget, pdfs_too_large};
 use caudra_providers::{
@@ -104,8 +105,8 @@ pub(crate) const LINK_OUTSIDE_TREE: &str =
     "a file resource link must name a file in the session's directory";
 const FILE_SCHEME: &str = "file";
 const EVENT_TYPE: &str = "type";
-pub(crate) const AUTOMATION_FIRED: &str = "automation_fired";
-pub(crate) const AUTOMATION_NOTICE: &str = "automation_notice";
+pub(crate) const HOOK_FIRED: &str = "hook_fired";
+pub(crate) const HOOK_NOTICE: &str = "hook_notice";
 const DELIVERY_METHOD: &str = "_caudra/session/delivery";
 pub(crate) const REVERT_PENDING_METHOD: &str = "_caudra/session/revertPending";
 const DELIVERY_RETRYING: &str = "retrying";
@@ -131,7 +132,7 @@ pub(crate) enum Submission {
     Compact,
 }
 
-/// The session's mode as its client last set it, which automation runs and
+/// The session's mode as its client last set it, which hook runs and
 /// autopilot's check-ins start in until a prompt sets the agent's own.
 #[derive(Clone, Default)]
 pub(crate) struct LiveMode(Arc<Mutex<AgentMode>>);
@@ -536,7 +537,7 @@ impl SessionState {
     /// announced, which answers it `cancelled`. Every other client's wait on.
     /// The event pump answers the running turn's `cancelled` once it drains.
     /// As a stop in the TUI does, it ends autopilot and holds the session's
-    /// automations until the next prompt.
+    /// hooks until the next prompt.
     fn cancel(&self, connection: ConnectionId) {
         self.stop_turn(true, Some(connection), |handle| {
             let _ = handle.stop_work();
@@ -571,7 +572,7 @@ impl SessionState {
         handle.queue.move_past_running();
         stop(handle);
         handle.end_autopilot(AutopilotStopper::Interrupt);
-        handle.automation_signal(SessionSignal::Pause {
+        handle.hook_signal(SessionSignal::Pause {
             by: PauseSource::User,
         });
     }
@@ -804,31 +805,31 @@ fn reply_cancel(outbound: &Outbound, caller: Option<Caller>, outcome: CancelOutc
 
 /// The `_caudra/event` that tells the session's clients a firing once it has ended, or a notice
 /// as its script sent it.
-fn automation_notice(event: &AutomationEvent) -> Option<Value> {
+fn hook_notice(event: &HookEvent) -> Option<Value> {
     match event {
-        AutomationEvent::Firing { firing, absorbed } if !firing.status.is_pending() => {
+        HookEvent::Firing { firing, absorbed } if !firing.status.is_pending() => {
             let mut event = json!(firing);
-            event[EVENT_TYPE] = json!(AUTOMATION_FIRED);
+            event[EVENT_TYPE] = json!(HOOK_FIRED);
             if let Some(absorbed) = absorbed {
                 event[ABSORBED] = json!(absorbed);
             }
             Some(event)
         }
-        AutomationEvent::Notice {
-            automation,
+        HookEvent::Notice {
+            hook,
             fire_id,
             text,
         } => Some(json!({
-            EVENT_TYPE: AUTOMATION_NOTICE,
-            "automation": automation,
+            EVENT_TYPE: HOOK_NOTICE,
+            "hook": hook,
             "fire_id": fire_id,
             "text": text,
         })),
-        AutomationEvent::Firing { .. }
-        | AutomationEvent::Session(_)
-        | AutomationEvent::Automation(_)
-        | AutomationEvent::Outbox(_)
-        | AutomationEvent::SaveSession => None,
+        HookEvent::Firing { .. }
+        | HookEvent::Session(_)
+        | HookEvent::Hook(_)
+        | HookEvent::Outbox(_)
+        | HookEvent::SaveSession => None,
     }
 }
 
@@ -997,12 +998,14 @@ impl EventPump {
             revert_pending,
             goal_watch,
         } = self;
+        let host_session = sid.0.parse().ok();
         let render_outbound = outbound.clone();
-        let _render_host = sid
-            .0
-            .parse()
-            .ok()
+        let _render_host = host_session
             .map(|session| RenderHost::new(session, move || render_outbound.renders_html()));
+        let (apps_outbound, apps_sid) = (outbound.clone(), sid.clone());
+        let _app_tab_host = host_session.map(|session| {
+            AppTabHost::new(session, move |name| apps_outbound.open_app(&apps_sid, name))
+        });
         let mut ends = child.task_ends();
         let watch = |background: &Option<BackgroundTasks>, ends: &Option<TaskEnds>| {
             background.as_ref().map(|background| {
@@ -1287,8 +1290,8 @@ impl EventPump {
                 }
                 event => event,
             };
-            if let AgentEvent::Automation(automation) = &event {
-                if let Some(event) = automation_notice(automation) {
+            if let AgentEvent::Hook(hook) = &event {
+                if let Some(event) = hook_notice(hook) {
                     outbound.notify_ext(
                         structured::EVENT_METHOD,
                         json!({ "sessionId": sid, "runId": null, "event": event }),
@@ -2406,9 +2409,9 @@ mod tests {
         DoneReason, EventSender, History, HistorySnapshot, OpenTurn, StoredSession, SubagentEnd,
         SubagentHistoryStore, SubagentInfo, ToolAccounting, record_tool_call,
     };
-    use caudra_automation::meta::TriggerKind;
-    use caudra_automation::snapshot::{FiringStatus, FiringSummary};
     use caudra_config::FeatureFlags;
+    use caudra_hooks::meta::TriggerKind;
+    use caudra_hooks::snapshot::{FiringStatus, FiringSummary};
     use caudra_link::todos::TodoSummary;
     use caudra_providers::pdf::{AttachedPdfError, PDF_PAGES_OVER_BUDGET, PDFS_TOO_LARGE};
     use caudra_providers::{
@@ -2508,7 +2511,7 @@ mod tests {
     const BACKGROUND_SWAP: &str = "replacement background task completion";
     const SHELL_TIMEOUT_MS: u64 = 5_000;
     const SHELL_MODE: &str = "build";
-    const AUTOMATION: &str = "notifier";
+    const HOOK: &str = "notifier";
     const FIRE_ID: &str = "fire-1";
     const GOAL_CONDITION: &str = "the tests pass";
     const CALLS_SESSION: &str = "calls-session";
@@ -2575,7 +2578,7 @@ mod tests {
     const IN_FORCE_TOLD_ONCE: &str =
         "the pump must tell the server each change of the mode in force once";
     const EACH_ONCE_IN_ORDER: &str =
-        "every subscriber must get each state change and automation event once, in order";
+        "every subscriber must get each state change and hook event once, in order";
 
     fn envelope(event: AgentEvent) -> Envelope {
         Envelope {
@@ -3294,16 +3297,15 @@ mod tests {
         });
     }
 
-    fn completed_firing() -> AutomationEvent {
-        AutomationEvent::Firing {
+    fn completed_firing() -> HookEvent {
+        HookEvent::Firing {
             firing: Box::new(FiringSummary {
                 fire_id: FIRE_ID.into(),
-                automation: AUTOMATION.into(),
+                hook: HOOK.into(),
                 digest: String::new(),
                 trigger: TriggerKind::Armed,
                 trigger_index: 0,
                 event_key: None,
-                consumed: false,
                 status: FiringStatus::Completed,
                 reason: None,
                 error: None,
@@ -3322,12 +3324,12 @@ mod tests {
         }
     }
 
-    /// What a subscriber shows of a state change or an automation event.
+    /// What a subscriber shows of a state change or a hook event.
     fn mirrored(event: &AgentEvent) -> Value {
         match event {
             AgentEvent::SessionState(change) => json!(change),
-            AgentEvent::Automation(event) => json!(event),
-            other => panic!("only state and automation events are published here: {other:?}"),
+            AgentEvent::Hook(event) => json!(event),
+            other => panic!("only state and hook events are published here: {other:?}"),
         }
     }
 
@@ -3339,8 +3341,8 @@ mod tests {
             let (outbound, frames) = Outbound::channel();
             outbound.structured(true);
             let pump = test_pump(events, outbound);
-            let notice = AutomationEvent::Notice {
-                automation: AUTOMATION.into(),
+            let notice = HookEvent::Notice {
+                hook: HOOK.into(),
                 fire_id: Some(FIRE_ID.into()),
                 text: NOTICE.into(),
             };
@@ -3353,12 +3355,12 @@ mod tests {
                     in_force: None,
                 })
                 .into(),
-                AgentEvent::Automation(Box::new(notice.clone())),
+                AgentEvent::Hook(Box::new(notice.clone())),
                 SessionStateChange::PermissionMode {
                     mode: PermissionMode::Yolo,
                 }
                 .into(),
-                AgentEvent::Automation(Box::new(completed_firing())),
+                AgentEvent::Hook(Box::new(completed_firing())),
                 SessionStateChange::Goal {
                     goal: Some(SessionGoal {
                         number: 1,
@@ -3401,11 +3403,11 @@ mod tests {
                     message["params"]["event"].clone()
                 })
                 .collect();
-            let automations = [notice, completed_firing()]
+            let hooks = [notice, completed_firing()]
                 .iter()
-                .map(|event| automation_notice(event).unwrap())
+                .map(|event| hook_notice(event).unwrap())
                 .collect::<Vec<_>>();
-            assert_eq!(told, automations, "{EACH_ONCE_IN_ORDER}");
+            assert_eq!(told, hooks, "{EACH_ONCE_IN_ORDER}");
         });
     }
 
@@ -5374,7 +5376,7 @@ mod tests {
             started_by: None,
             closes_interruption: false,
             task_event_ids: Vec::new(),
-            automation_events: Vec::new(),
+            hook_events: Vec::new(),
             mode: AgentMode::Build,
         }
     }

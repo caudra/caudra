@@ -26,7 +26,7 @@ CRM and pipeline is a common growth ask from owners, and the specific request un
 Four paths. Pick from the message and context.
 
 - **Log** — an email, meeting, or call transcript to record against a deal
-- **Standing** — an automation that sweeps recent activity and logs new activity within the scope the owner approved (`knowledge-work/caudra/schedules.md`)
+- **Standing** — a scheduled run that sweeps recent activity and logs new activity within the scope the owner approved (`knowledge-work/caudra/schedules.md`)
 - **Follow-up** — deals that have gone quiet and need a next step drafted
 - **Hygiene** — an audit for duplicates, stale records, and missing fields
 

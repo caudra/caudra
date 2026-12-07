@@ -5,11 +5,11 @@
 //! `AgentHandles::respawn`. Everything else only reads it.
 
 mod answers;
-pub(crate) mod automation;
 pub(crate) mod autopilot;
 pub(crate) mod background_delivery;
 mod btw;
 mod credentials;
+pub(crate) mod hooks;
 #[cfg(test)]
 pub(crate) use btw::ASKED_FROM_PREFIX;
 mod command_sources;
@@ -102,7 +102,6 @@ use crate::chat::{CANCELLED_TEXT, ChatEventResult, DONE_TEXT, ERROR_TEXT, format
 use crate::clipboard::{ClipboardState, CopyResult};
 use crate::components::attach_picker::{AttachPicker, AttachPickerAction};
 use crate::components::audit_log::PanelTab;
-use crate::components::automation_inspector::{AutomationAction, AutomationInspector};
 use crate::components::autopilot_panel::AutopilotPanel;
 use crate::components::changelog_modal::{
     self, ChangelogAction, ChangelogModal, View as ChangelogView,
@@ -130,6 +129,7 @@ use crate::components::env_modal::EnvModal;
 use crate::components::file_picker::{FilePickerModal, FilePickerModalAction};
 use crate::components::goal_panel::{GoalPanel, NO_GOAL};
 use crate::components::help_modal::HelpModal;
+use crate::components::hooks_modal::HooksModal;
 use crate::components::image_viewer::{ImageViewer, ImageViewerAction};
 use crate::components::input::{
     AdmissionHit, ChordHint, ChordHintHit, InputAction, InputBox, InputState, Submission,
@@ -210,11 +210,14 @@ use caudra_agent::background::{BackgroundTasks, ShellSnapshot, ask_kind};
 use caudra_agent::commits::repo;
 use caudra_agent::context::{ContextKey, ContextSnapshot, ContextStore};
 use caudra_agent::headless::InteractiveRun;
+use caudra_agent::hooks::authorization::is_arming;
 use caudra_agent::learning::LearnerHandle;
 use caudra_agent::mentions;
 use caudra_agent::native::{RemoteTasks, WireDirectory};
 use caudra_agent::notice::session_notice;
-use caudra_agent::permissions::{AutopilotNote, PermissionManager, PermissionPolicyError};
+use caudra_agent::permissions::{
+    AutopilotNote, PermissionManager, PermissionPolicyError, PermissionRequest,
+};
 use caudra_agent::prompt::profile::PromptProfileCatalog;
 use caudra_agent::restart::{ReopenedView, RestoredInterruption};
 use caudra_agent::session::RunCancels;
@@ -234,7 +237,6 @@ use caudra_agent::{
     SharedHistory, SubagentHistorySnapshot, SubagentHistoryStore, SubagentInfo, ToolOutput,
     project_for_inspection, record_tool_call,
 };
-use caudra_automation::event::{StartedBy, TurnOutcome};
 use caudra_config::models::ModelsConfig;
 use caudra_config::providers::ProvidersConfig;
 use caudra_config::{
@@ -242,6 +244,7 @@ use caudra_config::{
     SkillPacks, SnapshotsConfig, UiConfig,
 };
 use caudra_docs::{DocsLibrary, ReleaseNotesSource};
+use caudra_hooks::event::{StartedBy, TurnOutcome};
 use caudra_lua::{
     BuiltinAction, EventHandle, HintReader, HintSnapshot, KeymapReader, LuaCommandReader,
     UntrustedInit, WinView,
@@ -358,7 +361,7 @@ const QUESTION_BLOCKER: &str = "Question requested";
 const SECRET_BLOCKER: &str = "Secret requested";
 const AUTOPILOT_BLOCKER: &str = "Autopilot needs you";
 const AUTOPILOT_ENDED_NOTICE: &str = "Autopilot ended";
-const AUTOMATION_NOTICE_PREFIX: &str = "automation";
+const HOOK_NOTICE_PREFIX: &str = "hook";
 const LOGIN_BLOCKER: &str = "Provider login required";
 const MCP_TRUST_BLOCKER: &str = "MCP trust required";
 const PROJECT_PERMISSION_CONFIG_TRUST_BLOCKER: &str = "Project permission config trust required";
@@ -392,9 +395,9 @@ pub(crate) enum Notification {
     AuthenticationRequired,
     QuestionRequested,
     PlanReady,
-    /// What an automation's `notify()` asked to show.
-    AutomationNotice {
-        automation: String,
+    /// What a hook's `notify()` asked to show.
+    HookNotice {
+        hook: String,
         text: String,
     },
     /// A card autopilot left to the user. Its reason is the delegate's own
@@ -412,7 +415,7 @@ impl Notification {
     pub(crate) fn is_urgent(&self) -> bool {
         !matches!(
             self,
-            Self::TurnComplete { .. } | Self::AutomationNotice { .. } | Self::AutopilotEnded { .. }
+            Self::TurnComplete { .. } | Self::HookNotice { .. } | Self::AutopilotEnded { .. }
         )
     }
 
@@ -428,8 +431,8 @@ impl Notification {
             Self::AuthenticationRequired => AUTH_BLOCKER.into(),
             Self::QuestionRequested => QUESTION_BLOCKER.into(),
             Self::PlanReady => PLAN_BLOCKER.into(),
-            Self::AutomationNotice { automation, text } => {
-                format!("{AUTOMATION_NOTICE_PREFIX} {automation}: {text}")
+            Self::HookNotice { hook, text } => {
+                format!("{HOOK_NOTICE_PREFIX} {hook}: {text}")
             }
             Self::AutopilotNeedsYou { wait } => format!("{AUTOPILOT_BLOCKER}: {}", wait.name()),
             Self::AutopilotEnded { reason } => format!("{AUTOPILOT_ENDED_NOTICE}: {reason}"),
@@ -443,9 +446,9 @@ impl Notification {
     }
 
     /// Cut like a response preview, since both can land in the system's notification history.
-    pub(crate) fn automation_notice(automation: &str, text: &str) -> Self {
-        Self::AutomationNotice {
-            automation: automation.to_owned(),
+    pub(crate) fn hook_notice(hook: &str, text: &str) -> Self {
+        Self::HookNotice {
+            hook: hook.to_owned(),
             text: normalize_preview(text).unwrap_or_default(),
         }
     }
@@ -677,8 +680,8 @@ pub struct App {
     pub(crate) peer_manager: PeerManager,
     /// What the tab tells the session's runtime of whether its peer may take messages and work.
     pub(crate) peer_hold: PeerHold,
-    pub(crate) automation: automation::AutomationLink,
-    pub(super) automation_inspector: AutomationInspector,
+    pub(crate) hook_link: hooks::HookLink,
+    pub(super) hooks_modal: HooksModal,
     /// The docked question form, whichever kind of ask it is.
     pub(super) question_form: QuestionForm,
     /// Deferred questions off the dock, and an ask held behind one.
@@ -1158,8 +1161,8 @@ impl App {
             shell_modal: ShellModal::new(),
             peer_manager: PeerManager::new(),
             peer_hold: PeerHold::default(),
-            automation: automation::AutomationLink::default(),
-            automation_inspector: AutomationInspector::new(),
+            hook_link: hooks::HookLink::default(),
+            hooks_modal: HooksModal::new(),
             question_form: QuestionForm::new(),
             questions: questions::QuestionQueue::default(),
             session_picker: SessionPicker::new(),
@@ -2583,8 +2586,8 @@ impl App {
         }
         // Not `try_picker!`: the wheel scrolls the list or the section,
         // whichever pane it is over.
-        if self.automation_inspector.is_open() {
-            self.automation_inspector.scroll_at(pos, delta);
+        if self.hooks_modal.is_open() {
+            self.hooks_modal.scroll(delta);
             return None;
         }
         // Not `try_picker!`: scrolling the task list previews the task behind
@@ -3324,24 +3327,9 @@ impl App {
             let action = self.memory_inspector.handle_key(key);
             return Some(self.handle_memory_action(action));
         }
-        if self.automation_inspector.is_open() {
-            if self.automation_inspector.text_input_active()
-                && let Some(text) = generated
-            {
-                if !text.is_empty()
-                    && let Some(action) = self.automation_inspector.handle_text(text, false)
-                {
-                    self.handle_automation_action(action);
-                }
-                return Some(vec![]);
-            }
-            guard_repeat!(self.automation_inspector.text_input_active());
-            // The editor hands back only the chord it must not swallow, so
-            // `Ctrl+C` with nothing selected still reaches the app.
-            match self.automation_inspector.handle_key(key) {
-                AutomationAction::Passthrough => return None,
-                action => self.handle_automation_action(action),
-            }
+        if self.hooks_modal.is_open() {
+            let action = self.hooks_modal.handle_key(key);
+            self.handle_hooks_action(action);
             return Some(vec![]);
         }
 
@@ -5060,6 +5048,7 @@ impl App {
                                 self.user_stopped(AutopilotStopper::Interrupt);
                                 self.handle_cancel()
                             } else {
+                                self.pause_hooks();
                                 self.open_rewind_picker()
                             }
                         } else {
@@ -5696,6 +5685,7 @@ impl App {
         }
         if !session_owned
             && envelope.run_id != self.run_id
+            && !arming_prompt(&envelope, &self.permission_prompt)
             && !matches!(
                 envelope.event,
                 AgentEvent::ModelUsage { .. }
@@ -5749,7 +5739,7 @@ impl App {
                 if mem::take(&mut self.goal_replaces_run) {
                     self.rearm_background();
                 }
-                self.automation_run_ended(TurnOutcome::Cancelled, None);
+                self.hook_run_ended(TurnOutcome::Cancelled, None);
             }
             // A snapshot dropped here degrades the tool body to llm_output.
             if let AgentEvent::ToolSnapshot { id, .. }
@@ -5796,21 +5786,21 @@ impl App {
         {
             self.mirror_main_cancel();
         }
-        let automation_run_end = (run_ended && envelope.task.is_none() && self.has_automations())
-            .then(|| automation::run_end(&envelope.event))
+        let hook_run_end = (run_ended && envelope.task.is_none() && self.has_hooks())
+            .then(|| hooks::run_end(&envelope.event))
             .flatten();
         if envelope.subagent.is_none()
             && let AgentEvent::Injected {
-                automation_event,
+                hook_event,
                 peer_event,
                 ..
             } = &envelope.event
         {
-            if let Some(origin) = automation_event {
-                self.automation_injected(origin);
+            if let Some(origin) = hook_event {
+                self.hook_injected(origin);
             }
             if let Some(origin) = peer_event {
-                self.automation_peer_injected(origin);
+                self.hook_peer_injected(origin);
             }
         }
 
@@ -5941,7 +5931,7 @@ impl App {
             self.add_session_spend(tc.cost, tc.billing);
             add_chat_spend(&mut self.chats[chat_idx], tc.cost, tc.billing);
             if main_agent && matches!(tc.purpose, LedgerPurpose::Chat) {
-                self.automation_turn_complete(&tc.message);
+                self.hook_turn_complete(&tc.message);
             }
             self.record_model_usage(Spend {
                 provider: &tc.provider,
@@ -6074,7 +6064,7 @@ impl App {
                 ref result,
                 autopilot_owned,
             } => {
-                self.automation_goal_finished(result, autopilot_owned);
+                self.hook_goal_finished(result, autopilot_owned);
                 let seq = self.goal_verdict_seq.take();
                 self.push_goal_notice(&envelope.event, seq);
                 self.flush_goal_log();
@@ -6091,7 +6081,7 @@ impl App {
             | AgentEvent::GoalStalled {
                 autopilot_owned, ..
             } => {
-                self.automation_goal_stalled(autopilot_owned);
+                self.hook_goal_stalled(autopilot_owned);
                 self.push_goal_notice(&envelope.event, None);
                 return vec![];
             }
@@ -6119,7 +6109,7 @@ impl App {
                 ref message,
                 autopilot_owned,
             } => {
-                self.automation_goal_cleared(condition, message, autopilot_owned);
+                self.hook_goal_cleared(condition, message, autopilot_owned);
                 self.push_goal_notice(&envelope.event, None);
                 self.flush_goal_log();
                 return vec![];
@@ -6320,8 +6310,8 @@ impl App {
             self.refresh_record_index();
             self.autopilot_run_ended();
         }
-        if let Some((outcome, error)) = automation_run_end {
-            self.automation_run_ended(outcome, error);
+        if let Some((outcome, error)) = hook_run_end {
+            self.hook_run_ended(outcome, error);
         }
         if run_ended
             && let Some((chosen_by, seq)) = self.autopilot_implement.take()
@@ -6684,7 +6674,7 @@ impl App {
             "/messages" => vec![Action::PeerMessages(cmd.args)],
             "/topics" => vec![Action::PeerTopics(cmd.args)],
             "/groups" => vec![Action::PeerGroups(cmd.args)],
-            "/automations" => self.execute_automations(&cmd.args),
+            "/hooks" => self.execute_hooks(&cmd.args),
             "/sessions" => match subcommand(&cmd.args) {
                 (word, _) if word.is_empty() => self.sessions_browse(),
                 (word, destination) if word == MOVE_ARG || word == MIGRATE_ARG => {
@@ -7206,7 +7196,7 @@ impl App {
             &self.task_picker,
             &self.shell_modal,
             &self.peer_manager,
-            &self.automation_inspector,
+            &self.hooks_modal,
             &self.question_form,
             &self.session_picker,
             &self.session_relocation_picker,
@@ -7265,7 +7255,7 @@ impl App {
             &mut self.task_picker,
             &mut self.shell_modal,
             &mut self.peer_manager,
-            &mut self.automation_inspector,
+            &mut self.hooks_modal,
             &mut self.question_form,
             &mut self.session_picker,
             &mut self.session_relocation_picker,
@@ -7355,7 +7345,7 @@ impl App {
                 Notification::PermissionRequested { .. }
                 | Notification::AutopilotNeedsYou { .. }
                 | Notification::TurnComplete { .. }
-                | Notification::AutomationNotice { .. }
+                | Notification::HookNotice { .. }
                 | Notification::AutopilotEnded { .. } => return None,
             };
             Some((Some(kind), Cow::Owned(attention.message())))
@@ -7596,7 +7586,7 @@ impl App {
             | self.command_palette.poll_completion()
             | self.commit_popup.tick()
             | self.refresh_session_picker()
-            | self.poll_automations()
+            | self.poll_hooks()
             | self.poll_memory()
             | self.poll_learning()
             | self.learn_transcripts.tick()
@@ -8033,7 +8023,7 @@ impl App {
             Cadence::any(self.chats.iter().map(Chat::cadence)),
             self.which_key.cadence(),
             self.tooltip.cadence(Instant::now()),
-            self.automation_cadence(),
+            self.hook_cadence(),
             self.memory_cadence(),
             self.learning_cadence(),
             Cadence::when(self.shell_env.reply.is_some(), Cadence::PENDING),
@@ -8175,10 +8165,6 @@ impl App {
         }
         try_picker!(self.task_picker);
         try_picker!(self.shell_modal);
-        if let Some(action) = self.automation_inspector.handle_paste(text) {
-            self.handle_automation_action(action);
-            return;
-        }
         try_picker!(self.session_picker);
         try_picker!(self.session_relocation_picker);
         try_picker!(self.worktree_picker);
@@ -8427,4 +8413,22 @@ fn is_streaming_stop_key(key: KeyEvent) -> bool {
 fn is_shift_tab(key: KeyEvent) -> bool {
     key.code == KeyCode::BackTab
         || (key.code == KeyCode::Tab && key.modifiers == KeyModifiers::SHIFT)
+}
+
+/// The prompt of a front end's arming of a hook, which the host raises outside any run and the
+/// main chat shows whatever run is current. A side question's prompts share the run id and reach
+/// the `/btw` window on their own.
+fn arming_prompt(envelope: &Envelope, prompt: &PermissionPrompt) -> bool {
+    let arming = |request: &PermissionRequest| is_arming(&request.tool, &request.scopes);
+    envelope.run_id == HOST_EVENT_RUN_ID
+        && envelope.subagent.is_none()
+        && envelope.task.is_none()
+        && match &envelope.event {
+            AgentEvent::PermissionRequest(request)
+            | AgentEvent::PermissionRequestUpdated(request) => arming(request),
+            AgentEvent::PermissionRequestResolved { request_id, .. } => {
+                prompt.held(request_id).is_some_and(arming)
+            }
+            _ => false,
+        }
 }

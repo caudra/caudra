@@ -1,0 +1,22 @@
+@import "tailwindcss" source(none);
+@import "../theme.css";
+
+@source "./kit.tsx";
+@source "./mount.tsx";
+@source "./classes.txt";
+
+@layer base {
+  * {
+    @apply border-border outline-ring/50;
+  }
+  html {
+    @apply font-sans;
+    color-scheme: light;
+  }
+  html.dark {
+    color-scheme: dark;
+  }
+  body {
+    @apply bg-background text-foreground antialiased;
+  }
+}

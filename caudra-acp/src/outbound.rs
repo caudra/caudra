@@ -77,6 +77,8 @@ pub(crate) const UNSHOWN_METHOD: &str = "_caudra/session/unshown";
 pub(crate) const BOUNDARY_METHOD: &str = "_caudra/session/boundary";
 /// A session started or stopped working on a commission.
 pub(crate) const COMMISSION_SPAN_METHOD: &str = "_caudra/commission/span";
+/// Asks a page to open an app's UI, for the agent's `apps.open`.
+pub(crate) const APPS_OPEN_METHOD: &str = "_caudra/apps/open";
 /// What a load counts against its connection's budget from when it is
 /// admitted until what its conversation holds as stored, or once read, the
 /// conversation itself, is counted instead.
@@ -204,6 +206,8 @@ pub(crate) struct AskCaps {
     /// Whether the connection shows files in editors, and so is asked to save them before an
     /// agent call works on one.
     pub(crate) editor_saves: bool,
+    /// Whether the connection opens an app's UI when the agent's `apps.open` asks.
+    pub(crate) apps_open: bool,
 }
 
 impl AskCaps {
@@ -1362,6 +1366,7 @@ impl Outbound {
             plan_choice: false,
             task_queue: false,
             editor_saves: true,
+            apps_open: true,
         });
         (outbound, frames.queue)
     }
@@ -3221,6 +3226,32 @@ impl Outbound {
             })
     }
 
+    /// Sends `_caudra/apps/open` for app `name`, which session `sid` asked for, to the
+    /// connections attached that open apps' UIs, and answers how many it reached.
+    pub(crate) fn open_app(&self, sid: &SessionId, name: &str) -> usize {
+        let Some(line) = frame(Notification {
+            method: Arc::from(APPS_OPEN_METHOD),
+            params: Some(json!({ "sessionId": sid, "name": name })),
+        }) else {
+            return 0;
+        };
+        let audience = locked(&self.0);
+        let keeps = |_: ConnectionId, member: &Member| {
+            !member.boundary && member.sees(None) && member.asks.apps_open
+        };
+        let unsent = audience.deliver(&line, false, keeps);
+        if audience.closed {
+            return 0;
+        }
+        audience
+            .members
+            .iter()
+            .filter(|&(&connection, member)| {
+                keeps(connection, member) && !unsent.contains(&connection)
+            })
+            .count()
+    }
+
     /// Drops `id` once nothing waits on its answer, so a late one is refused
     /// and no connection that attaches later is asked it.
     pub(crate) fn forget(&self, pending: &PendingState, id: i64) {
@@ -3537,6 +3568,7 @@ mod tests {
     /// As deep as serde parses a value on its own, so a tool call wrapping
     /// it nests past that.
     const DEEP_INPUT_LEVELS: usize = 127;
+    const APP_NAME: &str = "tracker";
     const FORMS: AskCaps = AskCaps {
         form: true,
         url: false,
@@ -3544,6 +3576,7 @@ mod tests {
         plan_choice: false,
         task_queue: false,
         editor_saves: false,
+        apps_open: false,
     };
 
     /// A queue change meant for structured clients reaches no plain one, each revision
@@ -3585,6 +3618,30 @@ mod tests {
         assert_eq!(
             revisions(structured_frames.queue.drain().collect()),
             [json!(1), json!(2), json!(3)]
+        );
+    }
+
+    #[test]
+    fn an_app_opens_only_on_connections_that_open_apps() {
+        let (opener, opener_frames) = Outbound::channel();
+        let (plain, plain_frames) =
+            Outbound::connection(ConnectionId::next(), usize::MAX, usize::MAX);
+        plain.renders(&AskCaps::default());
+        let audience = opener.session();
+        audience.join(&plain);
+        assert_eq!(audience.open_app(&sid(), APP_NAME), 1);
+        let opened: Vec<Value> = opener_frames
+            .drain()
+            .map(|frame| frame.message())
+            .filter(|message| message["method"] == APPS_OPEN_METHOD)
+            .map(|mut message| message["params"].take())
+            .collect();
+        assert_eq!(opened, [json!({ "sessionId": SESSION, "name": APP_NAME })]);
+        assert!(
+            plain_frames
+                .queue
+                .drain()
+                .all(|frame| frame.message()["method"] != APPS_OPEN_METHOD)
         );
     }
 

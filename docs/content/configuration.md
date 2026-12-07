@@ -67,7 +67,7 @@ timeout_secs = 180
 max_file_size_mb = 4
 ```
 
-All fields are optional. A file starts with `version = 11`, and Caudra upgrades one without it, see [Config file versions](#config-file-versions). Typos in field names and values of the wrong type cause an error right away, with the file and line.
+All fields are optional. A file starts with `version = 12`, and Caudra upgrades one without it, see [Config file versions](#config-file-versions). Typos in field names and values of the wrong type cause an error right away, with the file and line.
 
 For every setting in one file, with its type, default, and description, see [Reference configs](/docs/reference-configs/#caudra-toml) or run [`caudra config example`](/docs/cli/#caudra-config).
 
@@ -125,7 +125,6 @@ A tab that works in another directory, such as one a linked hub opened, has its 
 | Skills | At once. |
 | System prompt profiles | From the next turn. |
 | Custom commands | At once. |
-| Automations | Caudra reads them again each time it lists or arms one. |
 | `init.lua` | After `/reload`, which runs it again. A changed script never runs by itself. A changed project script runs only after you [trust it](/docs/plugins/#project-trust) again. |
 | Global `.env` | `{env:NAME}` references follow it at once. `[websearch]` takes up both its references and the backend variables it leaves to the environment, such as `SEARXNG_URL`. Shell commands and other keys read from the environment keep their startup values until a restart. |
 | Files that `{file:PATH}` reads | When the config file that names them reloads. Caudra does not watch them. |
@@ -266,18 +265,19 @@ Some features are experimental and stay off until you turn them on. Each one has
 ```toml
 [experimental]
 serve = true
-automations = true
+hooks = true
 ```
 
 | Key | Default | Turns on |
 |-----|---------|----------|
 | `lua_plugins` | `false` | Every use of Lua: [plugins](/docs/plugins/), the [Lua API](/docs/lua-api/), global and project `init.lua`, and the `caudra-plugin-dev` skill. `--no-plugins` still turns Lua off for one run. |
 | `agent_messaging` | `false` | [Agent messaging](/docs/messaging/): the [`code`](/docs/code/) tool's `messaging` module and the `list_sessions`, `send_message`, `publish_message`, `read_topic`, `work_assignment`, and `commission` tools behind it, `/peers`, `/messages`, `/topics`, `/groups`, `caudra message`, session inboxes, persistent agents, webhooks, consumer groups, and the message history. It needs `serve` too, and every participating process must opt in. |
-| `automations` | `false` | [Automations](/docs/automations/): scripts that act on session events when their conditions hold, within the limits in [`[automations]`](#automations), and the `caudra-automation-dev` skill. Messaging triggers and actions also need `agent_messaging`. |
+| `hooks` | `false` | [Hooks](/docs/hooks/): prompts and handlers a session arms to act on its own events and schedules, within the limits in [`[hooks]`](#hooks), and the [`code`](/docs/code/) tool's `hooks` module. The messaging events also need `agent_messaging`. |
 | `serve` | `false` | The [web server](/docs/serve/): `caudra serve`, `caudra serve pair`, and the web UI. A TUI shares live controls and session status with linked hubs, and hands sessions over only while this is on. |
 | `connect` | `false` | `caudra connect`: reach the web server from anywhere through a relay, set up in [`[connect]`](#connect). Needs `serve` too. |
 | `push` | `false` | Push notifications from the web server to the mobile apps, set up in [`[push]`](#push): a session that asks for permission or an answer, finishes a turn, or fails reaches each phone whose app is not connected. Needs `serve` too. |
 | `graphs` | `false` | The [`code`](/docs/code/) tool's `graph` module and the `graph` tool behind it, which create, query and patch `.cgraph` files of objects, links and sourced claims. |
+| `apps` | `false` | [Apps](/docs/apps/): tools the agent writes in TypeScript, publishes, and calls in later sessions, with state that lasts, within the limits in [`[apps]`](#apps). Turns on the [`code`](/docs/code/) tool's `apps` module and the `caudra-app-dev` skill. |
 
 Each switch is independent, so turning one on never turns on another. A missing file, table, or key leaves a switch off, and an unknown key is an error.
 
@@ -344,7 +344,7 @@ To keep using `init.lua`, set `lua_plugins = true` under `[experimental]`. Its `
 | `typewriter_ms_per_char` | u64 | `4` | - | - | Typewriter effect speed (ms/char) |
 | `mouse_scroll_lines` | u32 | `3` | - | 1 | Lines per mouse wheel scroll |
 | `scroll_card_lines` | u32 | `10` | - | - | Rows of body a shell, code or task card draws. The window follows new output while it sits at the bottom and pauses when scrolled up. Click inside a window to give it the wheel, which passes back to the transcript at either edge, and drag the bar in its last column to move it directly. `0` turns scrolling off, restoring the `ui.tool_output_lines` budget for those tools. A write is never windowed: it is drawn whole at any setting, as the file it created or as the diff of what it replaced |
-| `always_collapsed` | string[] | `["file_read", "file_glob", "file_grep", "file_index", "webfetch", "source_code_context", "source_code_refs", "history.search", "history.read", "history.sessions", "tool_output", "skill", "execution_environment", "list_sessions", "read_topic", "automation", "memory_read", "plan_read", "task_control_read"]` | - | - | Tools whose card never opens on its own: the call stays a single row in every view mode until you click it. A server-qualified name still matches, so `file_read` also covers `mcp_File_read`. A `code` snippet's history calls are named `history.search`, `history.read`, and `history.sessions`, and its `host.environment` call is `execution_environment`. `memory_read`, `plan_read`, and `task_control_read` cover only the calls of `memory`, `plan`, and `task_control` that read, and leave the calls that change something open. The bare tool name covers all of its calls. Set to `[]` to opt out |
+| `always_collapsed` | string[] | `["file_read", "file_glob", "file_grep", "file_index", "webfetch", "source_code_context", "source_code_refs", "history.search", "history.read", "history.sessions", "tool_output", "skill", "execution_environment", "list_sessions", "read_topic", "hooks.list", "hooks.history", "memory_read", "plan_read", "task_control_read"]` | - | - | Tools whose card never opens on its own: the call stays a single row in every view mode until you click it. A server-qualified name still matches, so `file_read` also covers `mcp_File_read`. A `code` snippet's history calls are named `history.search`, `history.read`, and `history.sessions`, its hook reads `hooks.list` and `hooks.history`, and its `host.environment` call is `execution_environment`. `memory_read`, `plan_read`, and `task_control_read` cover only the calls of `memory`, `plan`, and `task_control` that read, and leave the calls that change something open. The bare tool name covers all of its calls. Set to `[]` to opt out |
 | `max_input_lines` | u32 | `20` | - | 1 | Maximum visible input lines |
 | `show_thinking` | bool | `true` | - | - | Show full model reasoning live and persisted. Turn this off to start every reasoning block collapsed behind a Thinking or Thought header that can be clicked to expand |
 | `thinking_lines` | u32 | `10` | - | - | Rows of body an open reasoning block draws. The window follows the reasoning while it streams and pauses when scrolled up, and a footer reports how much sits above and below. Click inside a window to give it the wheel, which passes back to the transcript at either edge, and drag the bar in its last column to move it directly. Click the footer to follow again. A finished block stays on its last rows until you move it. `0` draws every block whole |
@@ -430,7 +430,7 @@ The `bash`, `code`, and `task` entries apply only when `ui.scroll_card_lines` is
 | `read` | 3 | `file_read` |
 | `write` | 7 | `file_write`, `file_edit`, `file_apply_patch`, `image_generate`, `memory`, `plan`, `sheet`, `drawing`, `graph`, `typst`, `pdf`, `docs` |
 | `web` | 3 | `webfetch`, `websearch` |
-| `other` | 3 | `automation`, `batch`, `browser`, `commission`, `execution_environment`, `html_render`, `list_sessions`, `publish_message`, `question`, `read_topic`, `request_secret`, `send_message`, `skill`, `todo_write`, `tool_output`, `view_image`, `work_assignment` |
+| `other` | 3 | `batch`, `browser`, `commission`, `execution_environment`, `html_render`, `list_sessions`, `publish_message`, `question`, `read_topic`, `request_secret`, `send_message`, `skill`, `todo_write`, `tool_output`, `view_image`, `work_assignment` |
 
 ### `agent`
 
@@ -880,15 +880,29 @@ When any request fails, is refused, times out, or is cancelled, or the decision 
 
 Only the permission question set currently supports a user-global file override: `~/.config/caudra/decisions/permission.json`. It must be a regular JSON file no larger than 64 KiB, retain all required question IDs as `noul`, and pass question validation. It is read when a base URL is set and permission advice or Auto screening is enabled. Projects cannot supply this override. Other feature question sets have no file override. While the terminal UI runs, an edit to the file applies at once, and a file that fails to load keeps the questions in use, see [Hot reload](#hot-reload).
 
-### `[automations]`
+### `[hooks]`
 
 | Field | Type | Default | Min | Max | Description |
 |-------|------|---------|-----|-----|-------------|
-| `turns_per_hour` | u32 | `20` | 1 | 600 | Most turns automations may start in one session per rolling hour, shared by all of its automations |
-| `max_unattended_turns` | u32 | unset | 1 | 10000 | Stop automation-started turns after this many since the last human input. Human input resets the count, and unset means no cap |
-| `allow_private_network` | bool | `false` | - | - | Let `http()` in automations reach loopback and private network hosts. Without it, automations reach public hosts only |
+| `turns_per_hour` | u32 | `6` | 1 | 600 | Most turns hooks may start in one session per rolling hour, shared by all of its hooks |
+| `max_unattended_turns` | u32 | `3` | 1 | 10000 | Most turns hook messages may start in a row. Your input resets the count, and so does a goal a hook set when it ends met. Goals hooks set and their continuations do not count |
+| `max_per_hour` | u32 | `12` | 1 | 600 | Most firings of one hook per rolling hour: the default for a hook that sets no `max_per_hour`, and the most one may set |
 
-[Automations](/docs/automations/) are experimental and need `automations = true` under [`[experimental]`](#experimental-features). Only the global `caudra.toml` may hold this table. Caudra rejects a project `.caudra/caudra.toml` that contains it, even an empty one, so a repository cannot raise these limits or let automations reach a private network.
+[Hooks](/docs/hooks/) are experimental and need `hooks = true` under [`[experimental]`](#experimental-features). Only the global `caudra.toml` may hold this table. Caudra rejects a project `.caudra/caudra.toml` that contains it, even an empty one, so a repository cannot raise these limits.
+
+### `[apps]`
+
+| Field | Type | Default | Min | Max | Description |
+|-------|------|---------|-----|-----|-------------|
+| `wall_time_secs` | u32 | `30` | 1 | 600 | Longest one tool call may run, in seconds, its HTTP requests included |
+| `memory_mb` | u32 | `64` | 16 | 1024 | Memory one tool call may use, in MiB |
+| `host_calls` | u32 | `1000` | 1 | 100000 | Most `ctx` calls, such as state reads and HTTP requests, in one tool call |
+| `state_mb` | u32 | `16` | 1 | 1024 | State one app may keep, keys and values together, in MiB. A call that would grow it past this fails and writes nothing |
+| `allow_private_network` | bool | `false` | - | - | Let `ctx.http` in apps reach loopback and private network hosts. Without it, apps reach public hosts only |
+| `trigger_catch_up` | u32 | `1` | 1 | 24 | How many of a schedule's occurrences missed while `caudra serve` was stopped run when it starts, the latest ones. The older ones are logged as skipped |
+| `trigger_runs_per_hour` | u32 | `60` | 1 | 3600 | Most runs of one app trigger in a rolling hour. Further schedule occurrences are logged as limited, and further webhook deliveries get HTTP 429 |
+
+[Apps](/docs/apps/) are experimental and need `apps = true` under [`[experimental]`](#experimental-features). The limits apply to each call of an app's tool. Only the global `caudra.toml` may hold this table. Caudra rejects a project `.caudra/caudra.toml` that contains it, even an empty one, so a repository cannot raise these limits or let apps reach a private network.
 
 ### `[autopilot]`
 
@@ -1058,7 +1072,7 @@ enabled = false
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `plugin_dev` | boolean | `false` | Offer the builtin caudra-plugin-dev skill for writing caudra plugins. Needs `experimental.lua_plugins`. |
-| `automation_dev` | boolean | `true` | Offer the builtin caudra-automation-dev skill for writing automations. Needs `experimental.automations`. |
+| `hooks` | boolean | `true` | Offer the builtin caudra-hooks skill for writing hooks. Needs `experimental.hooks`. |
 | `docs` | boolean | `true` | Offer the builtin caudra-docs skill: this build's user documentation, loaded one page or section at a time. |
 | `typst` | boolean | `true` | Offer the builtin typst skill: Typst syntax, fixes for common errors, and templates for reports, letters, invoices, CVs, slides, papers and math. |
 | `slide_decks` | boolean | `true` | Offer the builtin slide-decks skill: slide decks as Excalidraw drawings, with layouts, speaker notes, steps, checks and exports. |
@@ -1110,8 +1124,8 @@ Each TOML config file starts with a top-level `version`, the version of its form
 
 | File | Version | Without `version` | Newer than this build reads |
 |------|---------|-------------------|-----------------------------|
-| `caudra.toml` | 11 | Read as version 1 | Caudra stops with an error |
-| `permissions.toml` | 3 | Read as version 1 | Fails closed. Tool calls are denied until the file is fixed |
+| `caudra.toml` | 12 | Read as version 1 | Caudra stops with an error |
+| `permissions.toml` | 4 | Read as version 1 | Fails closed. Tool calls are denied until the file is fixed |
 | `mcp.toml` | 2 | Read as version 1 | Servers from that file do not start, and Caudra shows the error |
 | `providers.toml` | 4 | Read as version 1 | Caudra stops with an error |
 | `plugin.toml` | 1 | Read as version 1 | Every permission of that plugin is denied |
@@ -1149,7 +1163,7 @@ reads like this after the upgrade:
 # My settings
 
 # Added by Caudra 0.2.0-preview.12 on 2026-10-20: the format version of this file, which Caudra now requires.
-version = 11
+version = 12
 
 [ui.tool_output_lines]
 # Upgraded by Caudra 0.2.0-preview.12 on 2026-10-20: renamed `ui.tool_output_lines.python_execution` to `code`, because the `code` tool now runs plain computation.

@@ -48,6 +48,6 @@ pub use turn::{
     TurnAssembler, TurnRoute, TurnSession, TurnWiring,
 };
 pub use work::{
-    ClientAutomations, HeldAutomationEvents, ObservedSession, PlanEntry, SaveResponder,
-    SessionAutomations, SessionRuntimes, SessionSave, WeakRuntimes, WorkStart,
+    ClientHooks, HeldHookEvents, ObservedSession, PlanEntry, RunningHooks, SaveResponder,
+    SessionRuntimes, SessionSave, WeakRuntimes, WorkStart,
 };

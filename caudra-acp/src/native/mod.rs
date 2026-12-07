@@ -35,8 +35,8 @@ pub use intents::{
 pub use ledger::{OperationLedger, Settled};
 pub use rpc::{
     OperationId, WireAgentCommand, WireAsideAdmission, WireAsideKind, WireAsideRefusal,
-    WireAutomationSignal, WireAutopilotRequest, WireBeforePrompt, WireCancelOutcome, WireChunk,
-    WireClientSpend, WireControlError, WireConversationMove, WireDraft, WireGoalAdmission,
+    WireAutopilotRequest, WireBeforePrompt, WireCancelOutcome, WireChunk, WireClientSpend,
+    WireControlError, WireConversationMove, WireDraft, WireGoalAdmission, WireHookSignal,
     WireMcpCommand, WireOperation, WireOperationStatus, WireOutcome, WirePrompt, WireQuery,
     WireQueryAnswer, WireQueueOutcome, WireQueueRefusal, WireQueueRemoval, WireRead, WireReply,
     WireRequest, WireRestoreMode, WireRestoreOutcome, WireRestoreRefusal, WireRestoreReport,

@@ -201,6 +201,12 @@ const artifactCall = (version: number) => {
     ? { code: `return ${render}` }
     : { code: `${render}\nwhile (true) {}`, timeoutSec: ARTIFACTS_LIVE_SECONDS }
 }
+export const APPS_PROMPT = "Publish the tally app and open its UI."
+export const APPS_REPLY = "The tally app is open."
+export const APPS_REPUBLISH_PROMPT = "Publish the tally app again."
+export const APPS_REPUBLISH_REPLY = "The tally app has a new revision."
+/** The draft directory of the app the apps spec writes, relative to the session's project. */
+export const APPS_DRAFT = "tally"
 export const SHEET_PROMPT = "Start the budget workbook, then raise the rent."
 export const SHEET_REPLY = "The budget workbook has the new rent."
 export const SHEET_BOOK = "budget.xlsx"
@@ -592,6 +598,14 @@ export const SCENARIOS: Scenario[] = [{
     { tool: { name: "code", arguments: { code: 'return await help("render")' } } },
     ...[1, 2].map((version) => ({ tool: { name: "code", arguments: artifactCall(version) } })),
     { text: ARTIFACTS_REPLY },
+  ] },
+  { prompt: APPS_PROMPT, turns: [
+    { tool: { name: "code", arguments: { code: `const { name } = await apps.publish(${JSON.stringify(APPS_DRAFT)})\nreturn await apps.open(name)` } } },
+    { text: APPS_REPLY },
+  ] },
+  { prompt: APPS_REPUBLISH_PROMPT, turns: [
+    { tool: { name: "code", arguments: { code: `return await apps.publish(${JSON.stringify(APPS_DRAFT)})` } } },
+    { text: APPS_REPUBLISH_REPLY },
   ] },
   { prompt: SHEET_PROMPT, turns: [
     { tool: { name: "code", arguments: { code: `const book = await sheet.create(${JSON.stringify(SHEET_BOOK)}, { sheets: ["Q1"] })\nreturn await sheet.write(book, "Q1!A1", ${JSON.stringify(SHEET_GRID)})` } } },

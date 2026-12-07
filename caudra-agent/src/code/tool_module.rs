@@ -1,5 +1,5 @@
 //! Modules backed by a registered tool: `image`, `render`, `sheet`, `drawing`, `graph`, `typst`,
-//! `pdf`, `docs`, `host`, `automation` and `browser`.
+//! `pdf`, `docs`, `host` and `browser`.
 //! A member call becomes that tool's input, and the gateway runs it through tool dispatch, so the
 //! tool keeps its own permission rules, mode checks, change records, ledger name and card.
 
@@ -9,19 +9,14 @@ use serde_json::{Map, Value, json};
 use super::args::bind;
 use super::module::{HostModule, MemberDoc, ModuleDoc, Prepared, ToolCallPlan};
 use super::names::{
-    AUTOMATION_MODULE, BROWSER_MODULE, DOCS_MODULE, DRAWING_MODULE, GRAPH_MODULE, HOST_MODULE,
-    IMAGE_MODULE, PDF_MODULE, RENDER_MODULE, SHEET_MODULE, TYPST_MODULE,
+    BROWSER_MODULE, DOCS_MODULE, DRAWING_MODULE, GRAPH_MODULE, HOST_MODULE, IMAGE_MODULE,
+    PDF_MODULE, RENDER_MODULE, SHEET_MODULE, TYPST_MODULE,
 };
 use super::output::CodeCall;
 use super::runner::{ScriptCall, ScriptError, ScriptErrorKind};
 use super::types::{Fallback, NamedType, Param, Side, Type};
-use crate::automation::handle::AutomationHandle;
-use crate::tools::native::{
-    automation, browser, docs, drawing, graph, html_render, pdf, sheet, typst,
-};
-use crate::tools::{
-    AUTOMATION_TOOL_NAME, EXECUTION_ENVIRONMENT_TOOL_NAME, IMAGE_GENERATE_TOOL_NAME, ToolContext,
-};
+use crate::tools::native::{browser, docs, drawing, graph, html_render, pdf, sheet, typst};
+use crate::tools::{EXECUTION_ENVIRONMENT_TOOL_NAME, IMAGE_GENERATE_TOOL_NAME, ToolContext};
 use crate::types::ToolOutput;
 
 const ACTION_FIELD: &str = "action";
@@ -33,9 +28,7 @@ const IMAGES_PARAM: &str = "images";
 const ASPECT_RATIO_PARAM: &str = "aspect_ratio";
 const SEED_PARAM: &str = "seed";
 const NAME_PARAM: &str = "name";
-const ARGS_PARAM: &str = "args";
 const LIMIT_PARAM: &str = "limit";
-const FIRE_ID_PARAM: &str = "fire_id";
 const HTML_PARAM: &str = "html";
 const TITLE_PARAM: &str = "title";
 const URL_PARAM: &str = "url";
@@ -125,11 +118,6 @@ const SLIDE_THEME: Param = Param::optional(
     Fallback::Null,
     "`light` when left out.",
 );
-const NAME: Param = Param::required(
-    NAME_PARAM,
-    Type::Str,
-    "The script's name, as `list` reports it.",
-);
 const URL: Param = Param::required(URL_PARAM, Type::Str, "The address to load.");
 const WAIT_FOR: Param = Param::optional(
     WAIT_FOR_PARAM,
@@ -142,12 +130,6 @@ const TAB: Param = Param::optional(
     Type::Str,
     Fallback::Null,
     "A tab id from `status` or `open`, or the active tab when left out.",
-);
-const AUTOMATION_ARGS: Param = Param::optional(
-    ARGS_PARAM,
-    Type::Dict,
-    Fallback::Null,
-    "The script's args, or the stored args or defaults when left out.",
 );
 const GOAL_PARAM: &str = "goal";
 const INPUTS_PARAM: &str = "inputs";
@@ -250,7 +232,6 @@ const MODEL_FIELD: &str = "model";
 const COST_FIELD: &str = "cost";
 const IMAGE_UNAVAILABLE: &str = "image is unavailable: no image backend is signed in (see the Images page of `/model`), or the profile or `disabled_tools` turns off the `images` tool group";
 const HOST_UNAVAILABLE: &str = "host is unavailable: the profile or `disabled_tools` turns off the `execution` tool group, or this session's Workcell does not offer it";
-const AUTOMATION_DISABLED: &str = "automation is unavailable: the profile or `disabled_tools` turns off the `delegation` tool group";
 pub(crate) const READ_ONLY_UNAVAILABLE: &str =
     "is unavailable in read-only mode, because each of its calls changes something";
 
@@ -1995,19 +1976,6 @@ static HOST: ToolBacking = ToolBacking {
     }],
 };
 
-static AUTOMATION: ToolBacking = ToolBacking {
-    doc: &AUTOMATION_DOC,
-    tool: AUTOMATION_TOOL_NAME,
-    methods: &[
-        action("list"),
-        action("validate"),
-        action("history"),
-        action("arm"),
-        action("disarm"),
-        action("delete"),
-    ],
-};
-
 static BROWSER: ToolBacking = ToolBacking {
     doc: &BROWSER_DOC,
     tool: browser::NAME,
@@ -2421,92 +2389,6 @@ Example: `const env = await host.environment()`, then `env.commands.filter((c) =
     }],
 };
 
-pub static AUTOMATION_DOC: ModuleDoc = ModuleDoc {
-    cues: &[
-        "automate",
-        "schedule",
-        "trigger",
-        "remind",
-        "recurring",
-        "idle",
-        "every morning",
-        "every hour",
-    ],
-    namespace: AUTOMATION_MODULE,
-    summary: "`automation`: scripts that run on a schedule or a session event; reminders, recurring jobs, idle triggers, arming, disarming",
-    page: "automation: this session's automations, short TypeScript scripts that react to events such as the session going idle, a goal finishing or a schedule coming due. Load the `caudra-automation-dev` skill before writing or debugging one. For an ad-hoc reminder or follow-up, write to the `session_dir` that `list` reports, validate, then arm. Session scripts need no digest trust and disappear when the session is deleted. A one-shot calls `done(reason)` after acting. Reads never prompt. Arm requires permission unless a rule, YOLO or autopilot approves. Disarm and delete do too, except in session scope, where they need no prompt by default. User deny or ask rules still win. All changes are unavailable in Plan mode. Approval to arm also trusts an untrusted project script's exact reviewed digest. Tell the user what you armed.\n\
-Answers are the runtime's own records as objects.",
-    members: &[
-        MemberDoc {
-            name: "list",
-            params: &[],
-            returns: Type::Dict,
-            replay_safe: true,
-            read_first: false,
-            page: "Returns `{ automations, session_dir, project_dir, user_dir }`. Each automation has its scope (`session`, `project`, `user`, or `bundled`), availability, status, triggers, args and warnings. Files that cannot load include the reason. The directories are the resolved locations for scripts. Bundled scripts ship with Caudra through an enabled provider such as pstack.",
-        },
-        MemberDoc {
-            name: "validate",
-            params: &[NAME],
-            returns: Type::Dict,
-            replay_safe: true,
-            read_first: false,
-            page: "Reads the `meta` header of `name`, type-checks the script, and runs the body once per trigger against a canned event, performing nothing. Returns `{ name, ok, report }`. A type error in `report` gives its line and column, and an armed script must pass the same check.",
-        },
-        MemberDoc {
-            name: "history",
-            params: &[
-                Param::optional(
-                    NAME_PARAM,
-                    Type::Str,
-                    Fallback::Null,
-                    "Keeps only this automation's firings.",
-                ),
-                Param::optional(
-                    FIRE_ID_PARAM,
-                    Type::Str,
-                    Fallback::Null,
-                    "One firing to show in full.",
-                ),
-                Param::optional(
-                    LIMIT_PARAM,
-                    Type::Int,
-                    Fallback::Null,
-                    "Firings to list: 20 when left out, at most 50.",
-                ),
-            ],
-            returns: Type::Any,
-            replay_safe: true,
-            read_first: false,
-            page: "This session's newest firings with their status, only `name`'s when given, at most `limit` (20 by default, at most 50). With `fire_id`, one firing's event and actions, log lines included, with its error and state patch.",
-        },
-        MemberDoc {
-            name: "arm",
-            params: &[NAME, AUTOMATION_ARGS],
-            returns: Type::Dict,
-            replay_safe: false,
-            read_first: false,
-            page: "Arms or re-arms a validated script in this session. Omit args to reuse stored args or defaults. The permission prompt shows its scope, path, digest, triggers, args and capabilities. Approval also trusts an untrusted project script's reviewed digest. A changed script is refused. Returns its automation snapshot.",
-        },
-        MemberDoc {
-            name: "disarm",
-            params: &[NAME],
-            returns: Type::Dict,
-            replay_safe: false,
-            read_first: false,
-            page: "Disarms the automation in this session and drops queued firings and deliveries. Session scope needs no prompt by default, subject to user deny or ask rules. Other scopes require permission approval. Returns its automation snapshot.",
-        },
-        MemberDoc {
-            name: "delete",
-            params: &[NAME],
-            returns: Type::Any,
-            replay_safe: false,
-            read_first: false,
-            page: "Disarms the automation in this session, removes its session, project or user script file, and rescans. Session scope needs no prompt by default, subject to user deny or ask rules. Other scopes require permission approval. Refuses bundled scripts and symlinks. Other open sessions keep their bindings.",
-        },
-    ],
-};
-
 /// A tool-backed module as one run sees it: the tool's availability is taken when the run starts.
 pub struct ToolModule {
     backing: &'static ToolBacking,
@@ -2559,17 +2441,6 @@ impl ToolModule {
 
     pub fn host(ctx: &ToolContext) -> Self {
         Self::of(ctx, &HOST, HOST_UNAVAILABLE, true)
-    }
-
-    pub fn automation(ctx: &ToolContext) -> Self {
-        let runtime = ctx
-            .session_id
-            .as_ref()
-            .is_some_and(|session| AutomationHandle::lookup(session.id()).is_some());
-        match runtime {
-            true => Self::of(ctx, &AUTOMATION, AUTOMATION_DISABLED, true),
-            false => Self::of(ctx, &AUTOMATION, automation::UNAVAILABLE, false),
-        }
     }
 
     pub fn browser(ctx: &ToolContext) -> Self {
@@ -2735,7 +2606,6 @@ mod tests {
     #[test_case(&PDF ; "pdf")]
     #[test_case(&DOCS ; "docs")]
     #[test_case(&HOST ; "host")]
-    #[test_case(&AUTOMATION ; "automation")]
     #[test_case(&BROWSER ; "browser")]
     fn every_documented_member_is_a_tool_call(backing: &ToolBacking) {
         let documented: Vec<&str> = backing.doc.member_names().collect();
@@ -2761,14 +2631,14 @@ mod tests {
     #[test]
     fn a_call_becomes_the_tools_input_with_its_action() {
         let module = ToolModule {
-            backing: &AUTOMATION,
+            backing: &BROWSER,
             unavailable: None,
         };
         let call = ScriptCall {
-            namespace: Some(AUTOMATION_MODULE.to_owned()),
-            name: "arm".to_owned(),
-            args: vec![json!("review")],
-            kwargs: [("args".to_owned(), json!({"count": 3}))]
+            namespace: Some(BROWSER_MODULE.to_owned()),
+            name: "navigate".to_owned(),
+            args: vec![json!("https://example.com")],
+            kwargs: [("tab".to_owned(), json!("tab_docs"))]
                 .into_iter()
                 .collect(),
             timeout: None,
@@ -2776,17 +2646,17 @@ mod tests {
         };
         let ctx = stub_ctx(&AgentMode::Build);
         let Prepared::Tool(plan) = module.prepare(&ctx, call) else {
-            panic!("an automation call runs the automation tool");
+            panic!("a browser call runs the browser tool");
         };
-        assert_eq!(plan.tool, AUTOMATION_TOOL_NAME);
+        assert_eq!(plan.tool, browser::NAME);
         assert_eq!(
             plan.input,
-            json!({"action": "arm", "name": "review", "args": {"count": 3}})
+            json!({"action": "navigate", "url": "https://example.com", "tab": "tab_docs"})
         );
-        assert_eq!(plan.row.called_as, "automation.arm");
+        assert_eq!(plan.row.called_as, "browser.navigate");
         assert_eq!(
             plan.row.input,
-            json!({"name": "review", "args": {"count": 3}})
+            json!({"url": "https://example.com", "tab": "tab_docs"})
         );
     }
 

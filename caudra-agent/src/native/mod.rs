@@ -82,7 +82,6 @@ macro_rules! wire_unit_enum {
     };
 }
 
-mod automations;
 mod buffer;
 mod card;
 mod client;
@@ -92,6 +91,7 @@ mod frame;
 #[cfg(debug_assertions)]
 pub mod frozen;
 mod goal;
+mod hooks;
 mod host;
 mod mcp;
 mod message;
@@ -106,7 +106,6 @@ mod stream;
 mod tasks;
 mod unproject;
 
-pub use automations::{AutomationFeed, CopiedAutomations, WireAutomations, automation_section};
 pub use buffer::{
     BUFFER_CLICK_ACTION, BufferFeed, BufferHost, BufferTap, LinkBuffers, RemoteClick, SentBuffers,
     WireBuffer, WireBufferChange, WireBufferUpdate,
@@ -129,6 +128,7 @@ pub use goal::{
     GoalChanges, GoalReads, GoalWatch, WireAutopilotLimits, WireAutopilotState, WireGoalSections,
     WireGoalState,
 };
+pub use hooks::{CopiedHooks, HookFeed, WireHooks, hook_section};
 pub use host::{
     HostReads, TRANSCRIPT_CHUNK_ITEMS, WireHostSections, WireInterruptedJob, WireModelRoute,
     WirePeerDescriptor, WireRestored, WireStopCause, WireTasks, WireTranscriptChunk,

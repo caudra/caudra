@@ -24,7 +24,7 @@ const LOAD: &str = "load";
 const STDERR_STREAMS: &[&str] = &["warn", "error"];
 const MEMBER_SEPARATOR: char = '.';
 const NOT_JSON: &str = "the call did not arrive as its JSON request";
-pub(super) const GONE: &str =
+pub(crate) const GONE: &str =
     "existed when this run started and is gone or bound elsewhere now, so the call was not made";
 pub(super) const UNSTARTED: &str =
     "was not connected when this run started, so the call was not made";

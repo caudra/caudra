@@ -1979,7 +1979,7 @@ mod tests {
                         message_id: Some(message_id),
                         task_event: None,
                         peer_event: None,
-                        automation_event: None,
+                        hook_event: None,
                         autopilot_event: None,
                     })
                     .unwrap(),

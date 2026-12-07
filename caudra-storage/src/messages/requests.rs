@@ -598,7 +598,7 @@ mod tests {
                 mode: String::new(),
                 permission: String::new(),
                 external: false,
-                automation: None,
+                hook: None,
                 node: None,
                 token: None,
                 node_label: None,

@@ -61,8 +61,10 @@ const OVERFLOW_SUFFIX: &str = "]";
 const BACK_TO_MAIN_LABEL: &str = "[< Main]";
 const TASKS_LABEL: &str = "tasks";
 const SHELLS_LABEL: &str = "shell";
-const AUTOMATIONS_CHIP_LABEL: &str = "auto";
-const AUTOMATION_FAILURES_LABEL: &str = "failed";
+const HOOKS_CHIP_LABEL: &str = "hooks";
+const HOOK_FAILURES_LABEL: &str = "failed";
+const HOOKS_PAUSED_LABEL: &str = "paused";
+const HOOKS_APPROVAL_LABEL: &str = "awaiting approval";
 const AUTOPILOT_CHIP_LABEL: &str = "autopilot";
 const AUTOPILOT_SHORT_LABEL: &str = "[ap]";
 /// Below this many columns the chip drops its name and count for `[ap]`.
@@ -143,8 +145,10 @@ const TIP_TIGHTEST_WINDOW: &str = "its tightest window";
 const TIP_CONFIG_PROBLEMS: &str = "Config failed to load";
 const TIP_TRUST_REVIEW: &str = "Project config is waiting for your trust";
 const TIP_QUESTIONS: &str = "unanswered questions";
-const TIP_AUTOMATIONS_ARMED: &str = "armed";
-const TIP_AUTOMATIONS_FAILED: &str = "failed since you last looked";
+const TIP_HOOKS_ARMED: &str = "armed";
+const TIP_HOOKS_FAILED: &str = "failed since you last looked";
+const TIP_HOOKS_PAUSED: &str = "Paused until you send input or resume them in /hooks";
+const TIP_HOOKS_APPROVAL: &str = "awaiting approval, which arming them again asks for";
 const CLICK_MODE: &str = "Click to switch between plan and build";
 pub(crate) const CLICK_MODEL: &str = "Click to pick a model";
 const CLICK_THINKING: &str = "Click to change it";
@@ -158,7 +162,7 @@ const CLICK_FAST: &str = "Click to turn it off";
 const CLICK_DETAILS: &str = "Click for details";
 const CLICK_CREDENTIAL: &str = "Click to choose another credential";
 const CLICK_TRUST_REVIEW: &str = "Click to review it";
-const CLICK_AUTOMATIONS: &str = "Click to open automations";
+const CLICK_HOOKS: &str = "Click to open hooks";
 const CLICK_LINK: &str = "Click for link status. /link pause refuses remote changes.";
 const CLICK_AUTOPILOT: &str = "Click to open autopilot";
 const CLICK_QUESTIONS: &str = "Click to answer the oldest";
@@ -170,12 +174,46 @@ const CELL_EIGHTHS: u8 = 8;
 const GAUGE_EIGHTHS: u8 = GAUGE_CELLS * CELL_EIGHTHS;
 const GAUGE_TICK: &str = "\u{2502}";
 
-/// What the bar says about the session's automations: how many are armed,
-/// and how many firings failed since the inspector was last opened.
+/// What the bar says about the session's hooks: how many are armed, whether they are paused,
+/// how many stopped until someone approves them again, and how many firings failed since
+/// `/hooks` was last opened.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct AutomationChip {
+pub struct HooksChip {
     pub armed: usize,
+    pub paused: bool,
+    pub needs_approval: usize,
     pub unseen_failures: usize,
+}
+
+impl HooksChip {
+    /// `3`, then `paused`, `1 awaiting approval` and `2 failed` as they apply.
+    fn label(&self) -> String {
+        let mut parts = vec![self.armed.to_string()];
+        if self.paused {
+            parts.push(HOOKS_PAUSED_LABEL.to_owned());
+        }
+        if self.needs_approval > 0 {
+            parts.push(format!("{} {HOOKS_APPROVAL_LABEL}", self.needs_approval));
+        }
+        if self.unseen_failures > 0 {
+            parts.push(format!("{} {HOOK_FAILURES_LABEL}", self.unseen_failures));
+        }
+        format!("[{HOOKS_CHIP_LABEL} · {}]", parts.join(" · "))
+    }
+
+    fn tip(&self) -> String {
+        let mut lines = vec![format!("{} {TIP_HOOKS_ARMED}", self.armed)];
+        if self.paused {
+            lines.push(TIP_HOOKS_PAUSED.to_owned());
+        }
+        if self.needs_approval > 0 {
+            lines.push(format!("{} {TIP_HOOKS_APPROVAL}", self.needs_approval));
+        }
+        if self.unseen_failures > 0 {
+            lines.push(format!("{} {TIP_HOOKS_FAILED}", self.unseen_failures));
+        }
+        lines.join("\n")
+    }
 }
 
 /// What the bar says about an engaged autopilot: the continuations it used
@@ -300,7 +338,7 @@ pub enum StatusBarHitTarget {
     Credential,
     ConfigProblems,
     TrustReview,
-    Automations,
+    Hooks,
     Link,
     Autopilot,
     Questions,
@@ -352,7 +390,7 @@ impl StatusBarHitTarget {
             | Self::Retry => ChatScope::Any,
             Self::Mode
             | Self::Goal
-            | Self::Automations
+            | Self::Hooks
             | Self::Autopilot
             | Self::Credential
             | Self::Fast => ChatScope::MainOnly,
@@ -963,7 +1001,7 @@ pub struct StatusBar {
     branch_update_rx: Option<flume::Receiver<()>>,
     cwd: String,
     marquee: Marquee,
-    automations: AutomationChip,
+    hooks: HooksChip,
     link: Option<LinkStatus>,
     /// The hovered control's tooltip as of the last frame, built from the
     /// context that drew it so the box and the chip never disagree.
@@ -1057,7 +1095,7 @@ impl StatusBar {
             branch_update_rx: spawn_branch_watcher(cwd),
             cwd: cwd.to_owned(),
             marquee: Marquee::default(),
-            automations: AutomationChip::default(),
+            hooks: HooksChip::default(),
             link: None,
             hover_tip: None,
             folded: Vec::new(),
@@ -1083,9 +1121,9 @@ impl StatusBar {
 
     /// Whether the chip changed, so a caller feeding it every tick repaints
     /// only when it did.
-    pub fn set_automations(&mut self, chip: AutomationChip) -> Dirty {
-        let changed = self.automations != chip;
-        self.automations = chip;
+    pub fn set_hooks(&mut self, chip: HooksChip) -> Dirty {
+        let changed = self.hooks != chip;
+        self.hooks = chip;
         Dirty::from(changed)
     }
 
@@ -1111,8 +1149,8 @@ impl StatusBar {
     }
 
     #[cfg(test)]
-    pub fn automations(&self) -> &AutomationChip {
-        &self.automations
+    pub fn hooks(&self) -> &HooksChip {
+        &self.hooks
     }
 
     pub fn refresh_cwd(&mut self, cwd: &str) {
@@ -1234,7 +1272,7 @@ impl StatusBar {
         push_goal(&mut left, ctx);
         push_autopilot(&mut left, ctx, area.width);
         push_activity(&mut left, ctx);
-        push_automations(&mut left, ctx, &self.automations);
+        push_hooks(&mut left, ctx, &self.hooks);
         push_link(&mut left, ctx, self.link.as_ref());
         let pair = model_pair(ctx);
         let floor = floor_fit(None).width(ctx, &SpendText::new(&ctx.stats), pair.as_deref(), None);
@@ -1296,7 +1334,7 @@ impl StatusBar {
         push_goal(&mut activity, ctx);
         push_autopilot(&mut activity, ctx, area.width);
         push_activity(&mut activity, ctx);
-        push_automations(&mut activity, ctx, &self.automations);
+        push_hooks(&mut activity, ctx, &self.hooks);
         push_link(&mut activity, ctx, self.link.as_ref());
         let spend = SpendText::new(&ctx.stats);
         let width = usize::from(area.width);
@@ -1378,7 +1416,7 @@ impl StatusBar {
                 .map(|folded| folded.text.as_str())
                 .collect::<Vec<_>>()
                 .join("\n"),
-            _ => chip_body(target, ctx, &self.automations, &self.cwd_branch)?,
+            _ => chip_body(target, ctx, &self.hooks, &self.cwd_branch)?,
         };
         let opens = match target {
             StatusBarHitTarget::Overflow => self
@@ -1639,26 +1677,23 @@ fn push_activity(strip: &mut Strip<'_>, ctx: &StatusBarContext<'_>) {
     }
 }
 
-/// `[auto · 3]`, red with the failures nobody has looked at yet.
-fn push_automations(strip: &mut Strip<'_>, ctx: &StatusBarContext<'_>, chip: &AutomationChip) {
-    let (label, style) = match chip.unseen_failures {
-        0 if chip.armed == 0 => return,
-        0 => (
-            format!("[{AUTOMATIONS_CHIP_LABEL} · {}]", chip.armed),
-            control_style(ctx, StatusBarHitTarget::Automations),
-        ),
-        failures => (
-            format!(
-                "[{AUTOMATIONS_CHIP_LABEL} · {} · {failures} {AUTOMATION_FAILURES_LABEL}]",
-                chip.armed
-            ),
-            theme::current().error,
-        ),
+/// `[hooks · 3]`, amber while paused or awaiting approval, red with the failures nobody has
+/// looked at yet.
+fn push_hooks(strip: &mut Strip<'_>, ctx: &StatusBarContext<'_>, chip: &HooksChip) {
+    if chip.armed == 0 && chip.needs_approval == 0 && chip.unseen_failures == 0 {
+        return;
+    }
+    let style = if chip.unseen_failures > 0 {
+        theme::current().error
+    } else if chip.paused || chip.needs_approval > 0 {
+        theme::current().tool_warning
+    } else {
+        control_style(ctx, StatusBarHitTarget::Hooks)
     };
     strip.chip(
         ctx,
-        StatusBarHitTarget::Automations,
-        [Span::styled(label, style)],
+        StatusBarHitTarget::Hooks,
+        [Span::styled(chip.label(), style)],
     );
 }
 
@@ -1962,7 +1997,7 @@ fn hoverable(ctx: &StatusBarContext<'_>, target: StatusBarHitTarget) -> bool {
 fn chip_body(
     target: StatusBarHitTarget,
     ctx: &StatusBarContext<'_>,
-    automations: &AutomationChip,
+    hooks: &HooksChip,
     cwd_branch: &str,
 ) -> Option<String> {
     Some(match target {
@@ -2015,13 +2050,7 @@ fn chip_body(
         StatusBarHitTarget::Credential => credential_tip(ctx.credential.as_ref()?),
         StatusBarHitTarget::ConfigProblems => TIP_CONFIG_PROBLEMS.to_owned(),
         StatusBarHitTarget::TrustReview => TIP_TRUST_REVIEW.to_owned(),
-        StatusBarHitTarget::Automations => match automations.unseen_failures {
-            0 => format!("{} {TIP_AUTOMATIONS_ARMED}", automations.armed),
-            failures => format!(
-                "{} {TIP_AUTOMATIONS_ARMED}\n{failures} {TIP_AUTOMATIONS_FAILED}",
-                automations.armed
-            ),
-        },
+        StatusBarHitTarget::Hooks => hooks.tip(),
         StatusBarHitTarget::Autopilot => ctx.autopilot?.summary.clone(),
         StatusBarHitTarget::Questions => format!(
             "{} {TIP_QUESTIONS} ({})",
@@ -2049,7 +2078,7 @@ fn click_tip(target: StatusBarHitTarget) -> Option<&'static str> {
         StatusBarHitTarget::Decisions | StatusBarHitTarget::ConfigProblems => CLICK_DETAILS,
         StatusBarHitTarget::Credential => CLICK_CREDENTIAL,
         StatusBarHitTarget::TrustReview => CLICK_TRUST_REVIEW,
-        StatusBarHitTarget::Automations => CLICK_AUTOMATIONS,
+        StatusBarHitTarget::Hooks => CLICK_HOOKS,
         StatusBarHitTarget::Link => CLICK_LINK,
         StatusBarHitTarget::Autopilot => CLICK_AUTOPILOT,
         StatusBarHitTarget::Questions => CLICK_QUESTIONS,
@@ -3001,7 +3030,7 @@ mod tests {
         background_waiting: bool,
         lagging: bool,
         retry_info: Option<&'a RetryInfo>,
-        automations: AutomationChip,
+        hooks: HooksChip,
         main_chat: bool,
         model_id: &'a str,
         pending_model: Option<&'a str>,
@@ -3035,7 +3064,7 @@ mod tests {
                 background_waiting: false,
                 lagging: false,
                 retry_info: None,
-                automations: AutomationChip::default(),
+                hooks: HooksChip::default(),
                 main_chat: true,
                 model_id: MODEL_ID,
                 pending_model: None,
@@ -3189,7 +3218,7 @@ mod tests {
     fn render_fixture(fixture: Fixture<'_>, rows: u16) -> Drawn {
         let width = fixture.width;
         let mut bar = StatusBar::new(FLASH_TTL, ".");
-        let _ = bar.set_automations(fixture.automations.clone());
+        let _ = bar.set_hooks(fixture.hooks.clone());
         draw_bar(&mut bar, &fixture.into_ctx(), width, rows)
     }
 
@@ -4520,24 +4549,25 @@ mod tests {
         }
     }
 
-    const ARMED_AUTOMATIONS: usize = 3;
+    const ARMED_HOOKS: usize = 3;
     const UNSEEN_FAILURES: usize = 2;
-    const NO_AUTOMATION_CHIP_MSG: &str = "nothing armed and nothing failed draws no chip";
+    const NO_HOOK_CHIP_MSG: &str = "nothing armed and nothing failed draws no chip";
 
     #[test_case(0, 0; "nothing_armed")]
-    #[test_case(ARMED_AUTOMATIONS, 0; "armed_count")]
-    #[test_case(ARMED_AUTOMATIONS, UNSEEN_FAILURES; "failures_turn_it_red")]
+    #[test_case(ARMED_HOOKS, 0; "armed_count")]
+    #[test_case(ARMED_HOOKS, UNSEEN_FAILURES; "failures_turn_it_red")]
     #[test_case(0, UNSEEN_FAILURES; "failures_outlive_disarming")]
-    fn automation_chip_counts_armed_and_turns_red_on_unseen_failures(
+    fn hook_chip_counts_armed_and_turns_red_on_unseen_failures(
         armed: usize,
         unseen_failures: usize,
     ) {
         for rows in [SINGLE_ROW, SPLIT_ROWS] {
             let drawn = render_fixture(
                 Fixture {
-                    automations: AutomationChip {
+                    hooks: HooksChip {
                         armed,
                         unseen_failures,
+                        ..Default::default()
                     },
                     ..Default::default()
                 },
@@ -4546,27 +4576,25 @@ mod tests {
             let hit = drawn
                 .hits
                 .iter()
-                .find(|hit| hit.target == StatusBarHitTarget::Automations)
+                .find(|hit| hit.target == StatusBarHitTarget::Hooks)
                 .copied();
             if armed == 0 && unseen_failures == 0 {
-                assert!(hit.is_none(), "{NO_AUTOMATION_CHIP_MSG}");
-                let prefix = format!("[{AUTOMATIONS_CHIP_LABEL} ·");
+                assert!(hit.is_none(), "{NO_HOOK_CHIP_MSG}");
+                let prefix = format!("[{HOOKS_CHIP_LABEL} ·");
                 assert!(
                     drawn.rows.iter().all(|row| !row.contains(&prefix)),
-                    "{NO_AUTOMATION_CHIP_MSG}"
+                    "{NO_HOOK_CHIP_MSG}"
                 );
                 continue;
             }
             let hit = hit.expect(MISSING_HIT_MSG);
             let (label, colour) = match unseen_failures {
                 0 => (
-                    format!("[{AUTOMATIONS_CHIP_LABEL} · {armed}]"),
+                    format!("[{HOOKS_CHIP_LABEL} · {armed}]"),
                     theme::current().status_notice.fg,
                 ),
                 failures => (
-                    format!(
-                        "[{AUTOMATIONS_CHIP_LABEL} · {armed} · {failures} {AUTOMATION_FAILURES_LABEL}]"
-                    ),
+                    format!("[{HOOKS_CHIP_LABEL} · {armed} · {failures} {HOOK_FAILURES_LABEL}]"),
                     theme::current().error.fg,
                 ),
             };
@@ -4656,15 +4684,46 @@ mod tests {
         assert_eq!(tip.ends_with(CLICK_AUTOPILOT), main_chat);
     }
 
+    #[test_case(1, true, 0, "[hooks · 1 · paused]"; "paused")]
+    #[test_case(0, false, 1, "[hooks · 0 · 1 awaiting approval]"; "awaiting_approval")]
+    fn a_hook_chip_shows_what_holds_its_hooks_in_amber(
+        armed: usize,
+        paused: bool,
+        needs_approval: usize,
+        label: &str,
+    ) {
+        let drawn = render_fixture(
+            Fixture {
+                hooks: HooksChip {
+                    armed,
+                    paused,
+                    needs_approval,
+                    unseen_failures: 0,
+                },
+                ..Default::default()
+            },
+            SINGLE_ROW,
+        );
+        let hit = drawn
+            .hits
+            .iter()
+            .find(|hit| hit.target == StatusBarHitTarget::Hooks)
+            .copied()
+            .expect(MISSING_HIT_MSG);
+        assert_eq!(drawn.glyphs(hit), label);
+        let amber = theme::current().tool_warning.fg;
+        assert!(drawn.styles(hit).iter().all(|style| style.fg == amber));
+    }
+
     #[test]
-    fn an_unchanged_automation_chip_asks_for_no_repaint() {
+    fn an_unchanged_hook_chip_asks_for_no_repaint() {
         let mut bar = StatusBar::new(FLASH_TTL, ".");
-        let chip = AutomationChip {
-            armed: ARMED_AUTOMATIONS,
-            unseen_failures: 0,
+        let chip = HooksChip {
+            armed: ARMED_HOOKS,
+            ..Default::default()
         };
-        assert_eq!(bar.set_automations(chip.clone()), Dirty::YES);
-        assert_eq!(bar.set_automations(chip), Dirty::NO);
+        assert_eq!(bar.set_hooks(chip.clone()), Dirty::YES);
+        assert_eq!(bar.set_hooks(chip), Dirty::NO);
     }
 
     #[test_case(false; "plain")]
@@ -5588,7 +5647,7 @@ mod tests {
         StatusBarHitTarget::Autopilot,
         StatusBarHitTarget::Context,
         StatusBarHitTarget::Usage,
-        StatusBarHitTarget::Automations,
+        StatusBarHitTarget::Hooks,
         StatusBarHitTarget::Retry,
     ];
     const TASK_CONTROLS: [StatusBarHitTarget; 6] = [
@@ -5624,9 +5683,9 @@ mod tests {
             goal: Some(&goal),
             autopilot: Some(&autopilot),
             retry_info: Some(&retry),
-            automations: AutomationChip {
-                armed: ARMED_AUTOMATIONS,
-                unseen_failures: 0,
+            hooks: HooksChip {
+                armed: ARMED_HOOKS,
+                ..Default::default()
             },
             ..Default::default()
         });
@@ -5651,7 +5710,7 @@ mod tests {
         (StatusBarHitTarget::Autopilot, "/autopilot"),
         (StatusBarHitTarget::Context, "/context"),
         (StatusBarHitTarget::Usage, "/usage"),
-        (StatusBarHitTarget::Automations, "/automations"),
+        (StatusBarHitTarget::Hooks, "/hooks"),
         (StatusBarHitTarget::Decisions, "/decisions"),
         (StatusBarHitTarget::TrustReview, "/mcp"),
         (StatusBarHitTarget::TrustReview, "/permissions"),

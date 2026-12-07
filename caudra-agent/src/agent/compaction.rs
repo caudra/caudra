@@ -166,7 +166,7 @@ impl PreparedCompaction {
                     message_id: Some(id),
                     task_event: None,
                     peer_event: None,
-                    automation_event: None,
+                    hook_event: None,
                     autopilot_event: None,
                 })?;
             }
@@ -174,8 +174,8 @@ impl PreparedCompaction {
         if self.had_background || session.had_context(history) {
             session.refresh(history, event_tx, config.background_reminder_turns, true);
         }
-        if let Some(automation) = session.automation {
-            automation.refresh_reminder(history, event_tx, true);
+        if let Some(hook) = session.hook {
+            hook.refresh_reminder(history, event_tx, true);
         }
         Ok(self.spend)
     }
@@ -723,7 +723,7 @@ pub fn append_post_compaction_instructions(
             message_id: history.message_ids().next_back(),
             task_event: None,
             peer_event: None,
-            automation_event: None,
+            hook_event: None,
             autopilot_event: None,
         })?;
     }

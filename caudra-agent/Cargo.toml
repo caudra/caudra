@@ -9,7 +9,8 @@ license.workspace = true
 [dependencies]
 async-trait = { workspace = true }
 caudra-providers = { workspace = true }
-caudra-automation = { workspace = true }
+caudra-apps = { workspace = true }
+caudra-hooks = { workspace = true }
 caudra-browser = { workspace = true }
 caudra-config = { workspace = true }
 caudra-proxy = { workspace = true }
@@ -19,6 +20,7 @@ caudra-engine = { workspace = true }
 caudra-files = { workspace = true }
 caudra-graph = { workspace = true }
 caudra-graph-index = { workspace = true }
+caudra-integrations = { workspace = true }
 caudra-otel = { workspace = true }
 caudra-emil = { workspace = true }
 caudra-knowledge-work = { workspace = true }

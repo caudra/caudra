@@ -12,7 +12,8 @@ use super::queries::Document;
 use super::wire::{GraphQlError, GraphQlReply, ValidationFailure};
 use crate::IntegrationError;
 use crate::connection::{Connection, Host, Secret};
-use crate::transport::{ApiBase, Method, Request, Response, StreamResponse};
+use crate::integration::ApiAccess;
+use crate::transport::{AUTHORIZATION_HEADER, ApiBase, Method, Request, Response, StreamResponse};
 
 const PUBLIC_HOST: &str = "github.com";
 const PUBLIC_REST: &str = "https://api.github.com";
@@ -84,6 +85,16 @@ impl<'a> Api<'a> {
             graphql,
             authorization: Secret::new(format!("{BEARER} {}", token.expose())),
         })
+    }
+
+    pub(super) fn access(self) -> ApiAccess {
+        ApiAccess {
+            root: self.rest,
+            accept: REST_ACCEPT,
+            headers: HEADERS,
+            credential_header: AUTHORIZATION_HEADER,
+            credential: self.authorization,
+        }
     }
 
     pub(super) fn get<T: DeserializeOwned>(

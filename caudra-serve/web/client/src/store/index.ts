@@ -16,6 +16,7 @@ import { settingsClient, type SettingsClient } from "@/settings/api"
 import { BUNDLE_VERSION } from "@/lib/version"
 import { sessionAttention, workingOrder } from "@/sessions/organization"
 import { createActivitySlice, type ActivitySourcesState } from "@/store/activity"
+import { createAppsSlice, type AppsState } from "@/store/apps"
 import { createChatSlice, type ChatDeps, type ChatState } from "@/store/chat"
 import { createBoardSlice, type BoardState } from "@/store/board"
 import { createBrowserSlice, type BrowserState } from "@/store/browser"
@@ -49,6 +50,7 @@ const DEVTOOLS_NAME = "caudra"
 const NO_PAGE = "The store needs the page's location, as no browser gives one"
 
 export * from "@/store/activity"
+export * from "@/store/apps"
 export * from "@/store/chat"
 export * from "@/store/board"
 export * from "@/store/browser"
@@ -81,6 +83,7 @@ export * from "@/store/webhooks"
  * mail waiting on its owner. */
 export type AppState = ShellState &
   ActivitySourcesState &
+  AppsState &
   BoardState &
   BrowserState &
   BtwState &
@@ -157,6 +160,7 @@ export function createAppStore(storeDeps: StoreDeps): AppStore {
     usageClient: usageClient(deps.fetch, deps.storage),
     ...createShellSlice(deps.fetch, deps.storage)(...slice),
     ...createActivitySlice()(...slice),
+    ...createAppsSlice(deps.fetch, deps.storage)(...slice),
     ...createBoardSlice(deps.fetch, deps.storage, notify)(...slice),
     ...createBrowserSlice(deps.storage)(...slice),
     ...createBtwSlice()(...slice),
@@ -197,6 +201,7 @@ export function createAppStore(storeDeps: StoreDeps): AppStore {
       state.followEvents()
       void state.refreshLooked()
       void state.refreshWebhooks()
+      void state.refreshApps()
     }
     if (state.statuses !== previous.statuses || state.known !== previous.known || state.cardLinks !== previous.cardLinks) state.linkSavedLaunches()
     if (state.statuses !== previous.statuses || state.sessions !== previous.sessions) {

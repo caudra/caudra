@@ -37,7 +37,7 @@ web-ui = ["caudra-serve/web-ui"]
 caudra-ui = { workspace = true }
 mimalloc = { workspace = true }
 caudra-agent = { workspace = true }
-caudra-automation = { workspace = true }
+caudra-hooks = { workspace = true }
 caudra-acp = { workspace = true }
 caudra-browser = { workspace = true }
 caudra-config = { workspace = true }
@@ -103,7 +103,7 @@ default-members = ["."]
 members = [
   "caudra-acp",
   "caudra-agent",
-  "caudra-automation",
+  "caudra-apps",
   "caudra-browser",
   "caudra-code-intel",
   "caudra-config",
@@ -120,6 +120,7 @@ members = [
   "caudra-graph-index",
   "caudra-h3",
   "caudra-highlight",
+  "caudra-hooks",
   "caudra-integrations",
   "caudra-knowledge-work",
   "caudra-language",
@@ -193,6 +194,7 @@ syn = { version = "3.0.9", features = ["full"] }
 quote = "1"
 proc-macro2 = "1"
 caudra-agent = { path = "caudra-agent" }
+caudra-apps = { path = "caudra-apps" }
 caudra-acp = { path = "caudra-acp" }
 caudra-browser = { path = "caudra-browser" }
 caudra-code-intel = { path = "caudra-code-intel" }
@@ -207,7 +209,6 @@ caudra-proxy = { path = "caudra-proxy" }
 caudra-pstack = { path = "caudra-pstack" }
 caudra-serve = { path = "caudra-serve" }
 caudra-skillpack = { path = "caudra-skillpack" }
-caudra-automation = { path = "caudra-automation" }
 caudra-storage = { path = "caudra-storage" }
 caudra-terminal-host = { path = "caudra-terminal-host" }
 caudra-terminal-holder = { path = "caudra-terminal-holder" }
@@ -219,6 +220,7 @@ caudra-lua-macro = { path = "caudra-lua-macro" }
 caudra-grab = { path = "caudra-grab" }
 caudra-h3 = { path = "caudra-h3" }
 caudra-highlight = { path = "caudra-highlight" }
+caudra-hooks = { path = "caudra-hooks" }
 caudra-integrations = { path = "caudra-integrations" }
 caudra-knowledge-work = { path = "caudra-knowledge-work" }
 caudra-language = { path = "caudra-language" }

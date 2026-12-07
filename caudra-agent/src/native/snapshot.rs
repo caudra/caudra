@@ -775,7 +775,7 @@ pub(crate) mod tests {
             execution_mode: WireSelectedMode::Build,
             restored: WireRestored { reopened: None },
             tasks: None,
-            automations: None,
+            hooks: None,
             transcript: WireTranscriptRef {
                 epoch: 0,
                 rewrite_generation: 0,

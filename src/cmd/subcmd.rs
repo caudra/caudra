@@ -1969,11 +1969,12 @@ mod auth_tests {
 
     use super::*;
     use caudra_agent::permissions::PermissionManager;
+    use caudra_agent::tools::cli_tool_ctx;
+    use caudra_agent::tools::native::graph::NAME as GRAPH_TOOL_NAME;
     use caudra_agent::tools::profile_policy::{
         PLAN_REQUIRED, PLAN_TOOL_NAME, PROFILE_DISABLED, PROFILE_LOADING,
     };
     use caudra_agent::tools::report::{REASON_CODE_MODULE, REASON_CONFIG};
-    use caudra_agent::tools::{AUTOMATION_TOOL_NAME, cli_tool_ctx};
     use caudra_config::{Effect, Feature, FeatureFlags, PermissionRule, RawConfig};
     use caudra_providers::manifest::ManifestRegistry;
     use caudra_workcell::WorkcellHost;
@@ -2559,13 +2560,10 @@ Title     default       provider/title\n"
     #[test]
     fn a_code_hosted_tool_is_on_without_a_declaration() {
         let registry = ToolRegistry::new();
-        caudra_agent::tools::native::register(
-            &registry,
-            FeatureFlags::NONE.with(Feature::Automations),
-        )
-        .unwrap();
+        caudra_agent::tools::native::register(&registry, FeatureFlags::NONE.with(Feature::Graphs))
+            .unwrap();
         let mut config = RawConfig::default().into_config(false).unwrap();
-        config.agent.features = FeatureFlags::NONE.with(Feature::Automations);
+        config.agent.features = FeatureFlags::NONE.with(Feature::Graphs);
         let model = Model::from_spec(&marked_spec(ModelMarker::Best)).unwrap();
         let filter = ToolFilter::from_config(&config.agent, &model, &[]);
         let policy = ProfileToolPolicy::default();
@@ -2592,10 +2590,7 @@ Title     default       provider/title\n"
             &definitions,
             &policy,
         );
-        let row = rows
-            .iter()
-            .find(|row| row.name == AUTOMATION_TOOL_NAME)
-            .unwrap();
+        let row = rows.iter().find(|row| row.name == GRAPH_TOOL_NAME).unwrap();
 
         assert_eq!(
             (row.state, row.note),
@@ -2607,7 +2602,7 @@ Title     default       provider/title\n"
                 .as_array()
                 .unwrap()
                 .iter()
-                .any(|tool| tool["name"] == AUTOMATION_TOOL_NAME)
+                .any(|tool| tool["name"] == GRAPH_TOOL_NAME)
         );
     }
 }

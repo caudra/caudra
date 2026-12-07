@@ -1,0 +1,11 @@
+{
+  "trigger": "commission_finished",
+  "event": { "trigger": "triage", "session": "test-session-1", "outcome": "completed", "reply": "Posted the verdict." },
+  "state": { "sessions/test-session-1": { "channel": "C0123456789", "ts": "1767221000.000200" } },
+  "expect": {
+    "result": "the triage session for report 1767221000.000200 in C0123456789 ended completed",
+    "effects": [],
+    "notifications": [],
+    "state": { "sessions/test-session-1": null }
+  }
+}

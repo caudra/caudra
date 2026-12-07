@@ -600,14 +600,13 @@ fn two_remote_tabs_each_show_a_work_notice_once_beside_the_hosts_tab() {
 }
 
 /// What `peer` answers each read of its group work and of the live directory, as text.
-fn work_read(peer: &FollowedPeer) -> [String; 5] {
+fn work_read(peer: &FollowedPeer) -> [String; 4] {
     smol::block_on(async {
         [
             format!("{:?}", peer.consumer_groups().await),
             format!("{:?}", peer.owned_work().await),
             format!("{:?}", peer.skipped_work().await),
             format!("{:?}", peer.list_named().await),
-            format!("{:?}", peer.list().await),
         ]
     })
 }

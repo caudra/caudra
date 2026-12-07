@@ -8,14 +8,16 @@ use crate::change_requests::{
     ChangeRequestBranches, ChangeRequestEditing, ChangeRequestReview, ChangeRequestTriage,
     ChangeRequests, ViewedFiles,
 };
-use crate::connection::{Connection, Credential, CredentialSource, Host, RequestPolicy};
+use crate::connection::{Connection, Credential, CredentialSource, Host, RequestPolicy, Secret};
 use crate::issues::IssueTracker;
 use crate::media::Media;
 use crate::model::{Account, MergeMethod, ReferenceKind, UpdateMethod};
 use crate::references::References;
 use crate::repositories::Repositories;
+use crate::transport::ApiBase;
 
 const NO_CLI: &str = "This service has no command-line login to use";
+const NO_API: &str = "This service offers apps no API to send requests to";
 
 /// One field the settings form asks for when the source is a token.
 #[derive(Debug, Serialize)]
@@ -145,10 +147,28 @@ pub struct Descriptor {
     pub capabilities: Capabilities,
 }
 
+/// How a request an app sends through a connection reaches the service: the
+/// root of its REST API, which every path joins, and the credential header
+/// added on this side of the app.
+pub struct ApiAccess {
+    pub root: ApiBase,
+    pub accept: &'static str,
+    pub headers: &'static [(&'static str, &'static str)],
+    pub credential_header: &'static str,
+    /// The header's whole value.
+    pub credential: Secret,
+}
+
 /// A service. Every call is blocking: callers run them off their async
 /// runtime's threads.
 pub trait Integration: Send + Sync {
     fn descriptor(&self) -> &'static Descriptor;
+
+    /// The REST API an app reaches through `connection`, and the credential
+    /// it carries there.
+    fn authorize(&self, _connection: &Connection) -> Result<ApiAccess, IntegrationError> {
+        Err(IntegrationError::Unsupported(NO_API.to_owned()))
+    }
 
     /// How many requests each connection may have in flight, and how long
     /// an answer stays fresh.

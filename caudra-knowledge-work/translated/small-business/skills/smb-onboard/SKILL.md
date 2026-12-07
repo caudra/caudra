@@ -51,7 +51,7 @@ This extends the interview into a diagnostic that assembles the owner's stack, r
 
 **Offer a growth quick-win on day one, not only finance.** Beginners over-index on marketing: growth is the on-ramp, not the graduation gift. If the owner's headaches are customer- or revenue-shaped, the proof-of-value recipe in step 3 should be a growth one — `knowledge-work/small-business/lead-triage` on their inbox, or `knowledge-work/small-business/content-strategy` on a sales export — not automatically a cash snapshot.
 
-**Set the scheduled cadences while you're there.** Weekly check-in stays the default. Where the stack warrants it, also offer the Monday preset of `knowledge-work/small-business/business-pulse` and, for growth-focused owners, `/knowledge-work:small-business-marketing-monday`, each as an automation (`knowledge-work/caudra/schedules.md`). Each cadence is offered once, set only on a yes.
+**Set the scheduled cadences while you're there.** Weekly check-in stays the default. Where the stack warrants it, also offer the Monday preset of `knowledge-work/small-business/business-pulse` and, for growth-focused owners, `/knowledge-work:small-business-marketing-monday`, each on a schedule (`knowledge-work/caudra/schedules.md`). Each cadence is offered once, set only on a yes.
 
 **Server priority includes a storefront category.** For a commerce owner the storefront server is usually the second thing to link after the ledger. Ask which storefront they run and connect that one. For an owner with no store who wants to sell online, say that storefront MCP servers exist and that we can walk through connecting whichever they choose — one sentence, not a pitch for any of them.
 

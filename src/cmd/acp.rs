@@ -30,7 +30,6 @@ use caudra_serve::MailLink;
 use caudra_storage::id::SessionId;
 use caudra_storage::sessions::StoredMode;
 use caudra_storage::{EphemeralRoot, StateDir, hold_instance};
-use caudra_workcell::automation_http_client;
 
 use super::workcell_runtime::WorkcellRuntime;
 use crate::cli::Cli;
@@ -241,9 +240,8 @@ fn runtime_resolver(
                 change_stores: runtime.change_stores(&storage, &change_stores),
                 plugin_rules: plugin_host.plugin_rules(),
                 registry,
-                automations: config.automations,
+                hooks: config.hooks,
                 autopilot: config.autopilot,
-                automation_http: automation_http_client(),
                 peer_host: peer_host.clone(),
                 guard: Some(Box::new(SessionResources {
                     plugin_host: Some(plugin_host),

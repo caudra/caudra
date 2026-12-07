@@ -7,6 +7,7 @@ use serde::Deserialize;
 use serde::de::IntoDeserializer;
 use thiserror::Error;
 use toml::de::{DeTable, Deserializer as TomlDeserializer, Error as TomlError};
+use toml_edit::{Array as TomlArray, Value as TomlValue};
 
 use crate::config_version::{CONFIG_VERSION_KEY, ConfigVersion};
 use crate::experimental::{Feature, FeatureFlags};
@@ -18,7 +19,7 @@ use crate::migration::{self, ArrayRename, ConfigFormat, MigrationError, ReadErro
 use crate::{CODE_TOOL_NAME, PROJECT_DIR, RawConfig};
 
 pub const CONFIG_FILE: &str = "caudra.toml";
-pub const CONFIG_VERSION: u32 = 11;
+pub const CONFIG_VERSION: u32 = 12;
 pub const CONFIG_FORMAT: ConfigFormat = ConfigFormat {
     file: CONFIG_FILE,
     latest: CONFIG_VERSION,
@@ -73,6 +74,11 @@ pub const CONFIG_FORMAT: ConfigFormat = ConfigFormat {
             why: Some(REMOTE_WORKCELL_WHY),
             apply: upgrade_from_10,
         },
+        Step {
+            from: 11,
+            why: Some(HOOKS_WHY),
+            apply: upgrade_from_11,
+        },
     ],
     requires_version: false,
 };
@@ -100,6 +106,15 @@ const AGENT_MESSAGING_WHY: &str =
 const WORKFLOWS_WHY: &str = "workflows are no longer part of Caudra";
 const SANDBOXES_WHY: &str = "managed sandboxes are no longer part of Caudra";
 const REMOTE_WORKCELL_WHY: &str = "direct remote Workcell connections are no longer part of Caudra";
+const HOOKS_WHY: &str = "automations are now hooks, which a session registers for itself";
+const HOOK_LIMITS_WHY: &str = "hooks have no `http()`";
+const HOOKS_KEY: &str = "hooks";
+const AUTOMATIONS_KEY: &str = "automations";
+const AUTOMATION_TOOL: &str = "automation";
+/// The reading calls of the `hooks` module, which fold where the `automation` tool's card did.
+pub(crate) const HOOK_READ_ENTRIES: [&str; 2] = ["hooks.list", "hooks.history"];
+/// Hooks are a `code` module, which no tool list can disable.
+const AUTOMATION_TOOL_RETIRED: [(&str, ArrayRename); 1] = [(AUTOMATION_TOOL, ArrayRename::Retire)];
 const LINK_LIMITS_WHY: &str = "it moved to this machine's link limits, which `caudra link limits` shows and the hub that manages the machine sets";
 /// The tools and read entries that went with them.
 const WORKFLOW_TOOL_ENTRIES: [&str; 2] = ["workflow", "workflow_read"];
@@ -374,13 +389,49 @@ fn upgrade_from_10(upgrade: &mut Upgrade<'_>) -> Result<(), MigrationError> {
     Ok(())
 }
 
+/// Nothing armed carries over, so the experiment is retired rather than renamed, while the turn
+/// limits keep their meaning under `[hooks]`.
+fn upgrade_from_11(upgrade: &mut Upgrade<'_>) -> Result<(), MigrationError> {
+    upgrade.retire_key(&[EXPERIMENTAL_KEY], AUTOMATIONS_KEY);
+    upgrade.rename_key(&["plugins", "skill"], "automation_dev", "hooks")?;
+    upgrade.map_value(&["ui"], "always_collapsed", hook_reads);
+    upgrade.rename_in_array(&["agent"], "disabled_tools", &AUTOMATION_TOOL_RETIRED);
+    upgrade.rename_key(&[], AUTOMATIONS_KEY, HOOKS_KEY)?;
+    upgrade
+        .because(HOOK_LIMITS_WHY)
+        .retire_key(&[HOOKS_KEY], "allow_private_network");
+    Ok(())
+}
+
+/// `entries` with the `automation` tool replaced by the `hooks` module's reading calls.
+fn hook_reads(entries: &TomlValue) -> Option<TomlValue> {
+    let entries = entries.as_array()?;
+    if !entries
+        .iter()
+        .any(|entry| entry.as_str() == Some(AUTOMATION_TOOL))
+    {
+        return None;
+    }
+    let mut kept: Vec<&str> = entries
+        .iter()
+        .filter_map(TomlValue::as_str)
+        .filter(|entry| *entry != AUTOMATION_TOOL)
+        .collect();
+    for read in HOOK_READ_ENTRIES {
+        if !kept.contains(&read) {
+            kept.push(read);
+        }
+    }
+    Some(TomlValue::Array(kept.into_iter().collect::<TomlArray>()))
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
 
     use super::{
-        CONFIG_FILE, CONFIG_FORMAT, ConfigFileError, load_global_config, load_project_config,
-        project_config_path, validate_global, validate_project,
+        CONFIG_FILE, CONFIG_FORMAT, ConfigFileError, HOOK_READ_ENTRIES, load_global_config,
+        load_project_config, project_config_path, validate_global, validate_project,
     };
     use crate::decisions::FeatureMode;
     use crate::experimental::{Feature, FeatureFlags};
@@ -425,8 +476,8 @@ serve = true
     const LEGACY_GLOBAL_UPGRADED: &str = "\
 # My Caudra config
 
-# Upgraded by Caudra 9.9.9 on 2026-10-20: version 1 → 11.
-version = 11
+# Upgraded by Caudra 9.9.9 on 2026-10-20: version 1 → 12.
+version = 12
 
 [ui.tool_output_lines]
 # Upgraded by Caudra 9.9.9 on 2026-10-20: renamed `ui.tool_output_lines.python_execution` to `code`, because the `code` tool now runs plain computation.
@@ -468,7 +519,7 @@ disabled_tools = [\"code_refs\", \"mcp\", \"code\"]
 ";
     const LEGACY_PROJECT_UPGRADED: &str = "\
 # Added by Caudra 9.9.9 on 2026-10-20: the format version of this file, which Caudra now requires.
-version = 11
+version = 12
 
 [agent]
 # Upgraded by Caudra 9.9.9 on 2026-10-20: renamed `code_refs` to `source_code_refs` in `agent.disabled_tools`, because the code-graph tools are now `source_code_context` and `source_code_refs`.
@@ -478,8 +529,8 @@ disabled_tools = [\"source_code_refs\"]
     const SHELL_DURATION_V2: &str = "version = 2\n\n[decisions.features]\nshell_duration = \"enforce\"\n\n[decisions.thresholds]\nshell_duration = 0.8\nshell_endless = 0.9\n";
     const AUTOPILOT_V3: &str = "version = 3\n\n[experimental]\nautopilot = true\nserve = true\n";
     const AUTOPILOT_V3_UPGRADED: &str = "\
-# Upgraded by Caudra 9.9.9 on 2026-10-20: version 3 → 11.
-version = 11
+# Upgraded by Caudra 9.9.9 on 2026-10-20: version 3 → 12.
+version = 12
 
 [experimental]
 # Upgraded by Caudra 9.9.9 on 2026-10-20: retired `experimental.autopilot`, because autopilot is no longer experimental.
@@ -488,8 +539,8 @@ serve = true
 ";
     const EXECUTION_V4: &str = "version = 4\n\n[agent]\ntask_execution = \"sync\"\nshell_execution = \"async\"\nshell_async_threshold_secs = 300\ntodo_reminder = false\n";
     const EXECUTION_V4_UPGRADED: &str = "\
-# Upgraded by Caudra 9.9.9 on 2026-10-20: version 4 → 11.
-version = 11
+# Upgraded by Caudra 9.9.9 on 2026-10-20: version 4 → 12.
+version = 12
 
 [agent]
 # Upgraded by Caudra 9.9.9 on 2026-10-20: retired `agent.task_execution`, because the model now chooses per task whether it runs in the background.
@@ -503,8 +554,8 @@ todo_reminder = false
     const MESSAGING_V6: &str =
         "version = 6\n\n[experimental]\ncross_session_messaging = true\nserve = true\n";
     const MESSAGING_V6_UPGRADED: &str = "\
-# Upgraded by Caudra 9.9.9 on 2026-10-20: version 6 → 11.
-version = 11
+# Upgraded by Caudra 9.9.9 on 2026-10-20: version 6 → 12.
+version = 12
 
 [experimental]
 # Upgraded by Caudra 9.9.9 on 2026-10-20: renamed `experimental.cross_session_messaging` to `agent_messaging`, because messaging now also reaches persistent agents, other machines, and webhooks.
@@ -513,8 +564,8 @@ serve = true
 ";
     const WORKFLOWS_V7: &str = "version = 7\n\n[ui]\nalways_collapsed = [\"file_read\", \"workflow_read\", \"workflow\"]\n\n[agent]\ndisabled_tools = [\"workflow\", \"webfetch\"]\n\n[plugins.skill]\nworkflow_dev = false\ndocs = false\n\n[experimental]\nworkflows = true\nserve = true\n";
     const WORKFLOWS_V7_UPGRADED: &str = "\
-# Upgraded by Caudra 9.9.9 on 2026-10-20: version 7 → 11.
-version = 11
+# Upgraded by Caudra 9.9.9 on 2026-10-20: version 7 → 12.
+version = 12
 
 [ui]
 # Upgraded by Caudra 9.9.9 on 2026-10-20: removed `workflow` and removed `workflow_read` in `ui.always_collapsed`, because workflows are no longer part of Caudra.
@@ -548,8 +599,8 @@ services = [\"workbench\", \"terminal\"]
 mail_hub = \"home\"
 ";
     const LINK_V8_UPGRADED: &str = "\
-# Upgraded by Caudra 9.9.9 on 2026-10-20: version 8 → 11.
-version = 11
+# Upgraded by Caudra 9.9.9 on 2026-10-20: version 8 → 12.
+version = 12
 
 [link]
 auto_local = false
@@ -566,8 +617,8 @@ mail_hub = \"home\"
     const REMOVED_FLAGS_V9: &str =
         "version = 9\n\n[experimental]\nsandboxes = true\nremote_workcell = true\nserve = true\n";
     const REMOVED_FLAGS_V9_UPGRADED: &str = "\
-# Upgraded by Caudra 9.9.9 on 2026-10-20: version 9 → 11.
-version = 11
+# Upgraded by Caudra 9.9.9 on 2026-10-20: version 9 → 12.
+version = 12
 
 [experimental]
 # Upgraded by Caudra 9.9.9 on 2026-10-20: retired `experimental.sandboxes`, because managed sandboxes are no longer part of Caudra.
@@ -576,7 +627,36 @@ version = 11
 # remote_workcell = true
 serve = true
 ";
-    const EVERY_FLAG: &str = "[experimental]\nlua_plugins = true\nagent_messaging = true\nautomations = true\nserve = true\nconnect = true\npush = true\ngraphs = true\n";
+    const AUTOMATIONS_V11: &str = "version = 11\n\n[ui]\nalways_collapsed = [\"automation\"]\n\n[agent]\ndisabled_tools = [\"automation\"]\n\n[plugins.skill]\nautomation_dev = false\n\n[automations]\nturns_per_hour = 4\nallow_private_network = true\n\n[experimental]\nautomations = true\nserve = true\n";
+    const AUTOMATIONS_V11_UPGRADED: &str = "\
+# Upgraded by Caudra 9.9.9 on 2026-10-20: version 11 → 12.
+version = 12
+
+[ui]
+# Upgraded by Caudra 9.9.9 on 2026-10-20: changed `ui.always_collapsed` from [\"automation\"] to [\"hooks.list\", \"hooks.history\"], because automations are now hooks, which a session registers for itself.
+always_collapsed = [\"hooks.list\", \"hooks.history\"]
+
+[agent]
+# Upgraded by Caudra 9.9.9 on 2026-10-20: removed `automation` in `agent.disabled_tools`, because automations are now hooks, which a session registers for itself.
+disabled_tools = []
+
+[plugins.skill]
+# Upgraded by Caudra 9.9.9 on 2026-10-20: renamed `plugins.skill.automation_dev` to `hooks`, because automations are now hooks, which a session registers for itself.
+hooks = false
+
+# Upgraded by Caudra 9.9.9 on 2026-10-20: renamed `automations` to `hooks`, because automations are now hooks, which a session registers for itself.
+[hooks]
+turns_per_hour = 4
+# Upgraded by Caudra 9.9.9 on 2026-10-20: retired `hooks.allow_private_network`, because hooks have no `http()`.
+# allow_private_network = true
+
+[experimental]
+# Upgraded by Caudra 9.9.9 on 2026-10-20: retired `experimental.automations`, because automations are now hooks, which a session registers for itself.
+# automations = true
+serve = true
+";
+    const KEPT_TURNS_PER_HOUR: u32 = 4;
+    const EVERY_FLAG: &str = "[experimental]\nlua_plugins = true\nagent_messaging = true\nhooks = true\nserve = true\nconnect = true\npush = true\ngraphs = true\napps = true\n";
 
     fn write(contents: &str) -> (tempfile::TempDir, std::path::PathBuf) {
         let dir = tempfile::tempdir().unwrap();
@@ -601,14 +681,15 @@ serve = true
     }
 
     #[test_case("", FeatureFlags::NONE; "empty_file")]
-    #[test_case("version = 11\n[experimental]\n", FeatureFlags::NONE; "empty_table")]
+    #[test_case("version = 12\n[experimental]\n", FeatureFlags::NONE; "empty_table")]
     #[test_case("[experimental]\nserve = false\n", FeatureFlags::NONE; "explicit_false")]
     #[test_case("[experimental]\nlua_plugins = true\n", FeatureFlags::NONE.with(Feature::LuaPlugins); "one_flag")]
     #[test_case("[experimental]\nagent_messaging = false\n", FeatureFlags::NONE; "messaging_false")]
     #[test_case("[experimental]\nagent_messaging = true\n", FeatureFlags::NONE.with(Feature::AgentMessaging); "messaging_only")]
     #[test_case("[experimental]\nserve = true\nagent_messaging = false\n", FeatureFlags::NONE.with(Feature::Serve); "messaging_independent_of_serve")]
-    #[test_case("[experimental]\nautomations = false\n", FeatureFlags::NONE; "automations_false")]
-    #[test_case("[experimental]\nautomations = true\n", FeatureFlags::NONE.with(Feature::Automations); "automations_alone_enables_no_messaging")]
+    #[test_case("version = 12\n[experimental]\nhooks = false\n", FeatureFlags::NONE; "hooks_false")]
+    #[test_case("version = 12\n[experimental]\nhooks = true\n", FeatureFlags::NONE.with(Feature::Hooks); "hooks_alone_enables_no_messaging")]
+    #[test_case("version = 11\n[experimental]\nautomations = true\n", FeatureFlags::NONE; "retired_automations")]
     fn global_flags_resolve(contents: &str, expected: FeatureFlags) {
         let (_dir, path) = write(contents);
         assert_eq!(load_global_config(&path).unwrap().features, expected);
@@ -626,7 +707,7 @@ serve = true
     #[test]
     fn settings_share_the_file_with_flags() {
         let (_dir, path) = write(
-            "version = 11\nalways_fast = true\n[experimental]\nserve = true\n[ui]\nscrollbar = false\n",
+            "version = 12\nalways_fast = true\n[experimental]\nserve = true\n[ui]\nscrollbar = false\n",
         );
         let loaded = load_global_config(&path).unwrap();
         assert!(loaded.features.enabled(Feature::Serve));
@@ -653,9 +734,9 @@ serve = true
     }
 
     #[test_case("[experimental]\ngraph = true\n", "unknown field `graph`"; "unknown_flag")]
-    #[test_case("version = 11\n[experimental]\nserve = 1\n", "line 3"; "non_bool_flag")]
-    #[test_case("version = 11\nexperimental = true\n", "line 2"; "flag_table_not_a_table")]
-    #[test_case("version = 11\n[ui]\nsho_thinking = true\n", "line 3"; "unknown_setting_keeps_its_line")]
+    #[test_case("version = 12\n[experimental]\nserve = 1\n", "line 3"; "non_bool_flag")]
+    #[test_case("version = 12\nexperimental = true\n", "line 2"; "flag_table_not_a_table")]
+    #[test_case("version = 12\n[ui]\nsho_thinking = true\n", "line 3"; "unknown_setting_keeps_its_line")]
     fn invalid_global_files_are_refused(contents: &str, expected: &str) {
         let (_dir, path) = write(contents);
         let error = load_global_config(&path).unwrap_err();
@@ -663,7 +744,7 @@ serve = true
         assert!(error.to_string().contains(expected), "{error}");
     }
 
-    #[test_case("version = 12\n", "newer"; "newer_version")]
+    #[test_case("version = 13\n", "newer"; "newer_version")]
     #[test_case("version = 0\n", "version"; "invalid_version")]
     #[test_case("[ui\n", "line 1"; "syntax_error")]
     fn unreadable_formats_are_refused_with_the_path(contents: &str, expected: &str) {
@@ -682,7 +763,7 @@ serve = true
     #[test_case(EVERY_FLAG; "enabled_flags")]
     #[test_case("[experimental]\nagent_messaging = true\n"; "messaging_enabled")]
     #[test_case("[experimental]\nagent_messaging = false\n"; "messaging_disabled")]
-    #[test_case("[experimental]\nautomations = true\n"; "automations_enabled")]
+    #[test_case("[experimental]\nhooks = true\n"; "hooks_enabled")]
     fn project_files_cannot_hold_experiments(contents: &str) {
         let dir = tempfile::tempdir().unwrap();
         let path = project_config_path(dir.path());
@@ -699,7 +780,7 @@ serve = true
         let dir = tempfile::tempdir().unwrap();
         let path = project_config_path(dir.path());
         fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(&path, "version = 11\n[agent]\ntodo_reminder = false\n").unwrap();
+        fs::write(&path, "version = 12\n[agent]\ntodo_reminder = false\n").unwrap();
         assert_eq!(
             load_project_config(&path).unwrap().agent.todo_reminder,
             Some(false)
@@ -733,7 +814,7 @@ serve = true
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(
             &path,
-            format!("version = 11\n[ui]\ntheme = \"{open}{MISSING_THEME}}}\"\n"),
+            format!("version = 12\n[ui]\ntheme = \"{open}{MISSING_THEME}}}\"\n"),
         )
         .unwrap();
         let error = if scope == GLOBAL_SCOPE {
@@ -941,6 +1022,22 @@ serve = true
             load_global_config(&path).unwrap().features,
             FeatureFlags::NONE.with(Feature::Serve)
         );
+    }
+
+    #[test]
+    fn automations_retire_and_their_turn_limits_move_to_hooks() {
+        let (_dir, path) = write(AUTOMATIONS_V11);
+
+        let migrated = migrate(AUTOMATIONS_V11, &CONFIG_FORMAT, &test_stamp()).unwrap();
+        let text = migrated.text.unwrap();
+        let loaded = load_global_config(&path).unwrap();
+        let config = loaded.settings.into_config(false).unwrap();
+
+        assert_eq!(text, AUTOMATIONS_V11_UPGRADED);
+        assert_eq!(validate_global(&path, &text), Ok(()));
+        assert_eq!(loaded.features, FeatureFlags::NONE.with(Feature::Serve));
+        assert_eq!(config.ui.always_collapsed, HOOK_READ_ENTRIES);
+        assert_eq!(config.hooks.turns_per_hour, KEPT_TURNS_PER_HOUR);
     }
 
     #[test]

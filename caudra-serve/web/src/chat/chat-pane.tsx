@@ -32,7 +32,7 @@ import { Input } from "#web/components/ui/input"
 import { closedNotice, REOPEN } from "@/headless/composer"
 import { HeldBanner } from "#web/sessions/held-banner"
 import { RenameSessionDialog } from "#web/sessions/rename-dialog"
-import { ActivityRow, OpenAutomations } from "#web/status/activity-chips"
+import { ActivityRow, OpenHooks } from "#web/status/activity-chips"
 import { StatusStrip } from "#web/status/strip"
 import {
   chatConnectionOf,
@@ -214,7 +214,7 @@ function Session({ session }: { session: ChatSession }) {
     () => <ChatActions sessionId={session.id} node={session.node} cwd={session.cwd} openControls={() => setControls({})} />,
     [session.id, session.node, session.cwd]
   )
-  const openAutomations = useCallback(() => setControls({ section: "automations" }), [])
+  const openHooks = useCallback(() => setControls({ section: "hooks" }), [])
   const parent = useParentSource(session.id)
   const openChild = useApp((state) => state.openChild)
   const child = useApp((state) => openChildOf(state, session.id))
@@ -239,13 +239,13 @@ function Session({ session }: { session: ChatSession }) {
   const sideSeat = seatInChild ? seat : undefined
   const sideActions = covered ? actions : undefined
   const childView = side && (
-    <OpenAutomations value={openAutomations}>
+    <OpenHooks value={openHooks}>
       {child !== null ? (
         <ChildView key={child} sessionId={session.id} subagentId={child} mode={mode} ready={ready} seat={sideSeat} actions={sideActions} />
       ) : (
         shell !== null && <ShellView key={`${shell.lane ?? ""}:${shell.callId}`} sessionId={session.id} shell={shell} mode={mode} ready={ready} seat={sideSeat} actions={sideActions} />
       )}
-    </OpenAutomations>
+    </OpenHooks>
   )
   return (
     <ParentContext value={parent}>
@@ -276,9 +276,9 @@ function Session({ session }: { session: ChatSession }) {
               {!seatInChild && seat}
               <HeldPrompts sessionId={session.id} />
             </div>
-            <OpenAutomations value={openAutomations}>
+            <OpenHooks value={openHooks}>
               <ActivityRow sessionId={session.id} />
-            </OpenAutomations>
+            </OpenHooks>
             <StatusStrip session={session} todoPanel={todoPanel} todos={todos} actions={covered ? undefined : actions} />
             <Composer session={fields} ready={ready} />
           </div>

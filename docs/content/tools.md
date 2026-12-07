@@ -50,7 +50,6 @@ Every tool the model can call is declared in the request upfront. These built-in
 | `pdf` | `await pdf.<action>(...)` |
 | `docs` | `await docs.<action>(...)` |
 | `execution_environment` | `await host.environment()` |
-| `automation` | `await automation.<action>(...)` |
 | `list_sessions` | `await messaging.sessions()` |
 | `send_message` | `await messaging.send(target, text, { reply_to })` |
 | `publish_message` | `await messaging.publish(text, { topic })` |

@@ -1,46 +1,43 @@
 //! What a tab hands the host in place of what the host resolves is what the session opened for
-//! it runs with: change stores, how its automations start, automation and
+//! it runs with: change stores, the frontend its hooks run as, hook and
 //! autopilot limits, the resolver of its directories, the model it runs on, and the plan it
 //! plans in.
 
 use std::fs;
 use std::mem;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use agent_client_protocol_schema::v1::ErrorCode;
 use arc_swap::ArcSwap;
-use caudra_agent::automation::catalog::{Frontend, UNAVAILABLE_IN_SDK};
 use caudra_agent::headless::TabRuntime;
+use caudra_agent::hooks::entry::{Frontend, UNAVAILABLE_IN_SDK};
 use caudra_agent::session::changes::{ChangeServiceFactory, ChangeStores, fetch_index, holder_of};
 use caudra_agent::session::turn::ModelSlot;
 use caudra_agent::{AgentMode, StoredSession};
-use caudra_automation::request::{AutomationRequest, AutomationResponse, ProfileArming};
-use caudra_automation::snapshot::{ArmOrigin, AutomationSnapshot, Availability};
-use caudra_config::{AutomationsConfig, AutopilotConfig, Feature, FeatureFlags, SnapshotsConfig};
+use caudra_config::{AutopilotConfig, Feature, FeatureFlags, HooksConfig, SnapshotsConfig};
+use caudra_hooks::request::{HookError, HookRequest, HookResponse};
+use caudra_hooks::snapshot::ArmOrigin;
+use caudra_hooks::spec::HookSpec;
 use caudra_providers::model::Model;
 use caudra_providers::provider::Provider;
+use caudra_storage::StateDir;
 use caudra_storage::sessions::{PermissionMode, SessionLease};
-use caudra_storage::{StateDir, paths};
 use caudra_workcell::WorkcellHost;
 use serde_json::json;
-use tempfile::TempDir;
 use test_case::test_case;
 
 use super::native::{PROJECT, PROMPT, REPLY, open_tab, queue, texts_until_reply};
 use super::{Host, Reply, isolated, params};
-use crate::server::{CONNECTION_BUDGET_BYTES, Open, TabAutomations, TabParams};
+use crate::server::{CONNECTION_BUDGET_BYTES, Open, TabParams};
 use crate::test_support::{SELECTED_SPEC, TestCredentials};
 use crate::{AcpParams, AcpRuntime, AcpRuntimeResolver, locked};
 
 const TAB_TURNS_PER_HOUR: u32 = 7;
 const TAB_AUTOPILOT_MINUTES: u32 = 11;
 const HOST_REFUSES: &str = "this host opens its tabs' sessions only";
-const UNREAD_AUTOMATIONS: &str = "the tab reads the automations the session started";
-const UNLISTED_SCRIPT: &str = "the session's automations list the script";
-const AUTOMATIONS_DIR: &str = "automations";
+const UNREAD_HOOKS: &str = "the tab reads the hooks the session started";
 const TUI_ONLY_SCRIPT: &str = "on-prompt";
-const TUI_ONLY_FILE: &str = "on-prompt.ts";
 /// A script whose trigger waits on a prompt, which only a TUI shows.
 const TUI_ONLY_SOURCE: &str = r#"export const meta = { name: "on-prompt", description: "Watches the prompts the session shows.", triggers: [{ kind: "needs_input" }] };
 "#;
@@ -169,49 +166,44 @@ fn a_tab_session_records_its_changes_only_while_snapshots_are_on(enabled: bool) 
     });
 }
 
-/// `params` whose sessions have automations switched on.
-fn automating(mut params: AcpParams) -> AcpParams {
+/// `params` whose sessions have hooks switched on.
+fn hooking(mut params: AcpParams) -> AcpParams {
     let resolve = Arc::clone(&params.runtime_resolver);
     params.runtime_resolver = Arc::new(move |cwd| {
         let mut runtime = resolve(cwd)?;
-        runtime.config.features = FeatureFlags::NONE.with(Feature::Automations);
+        runtime.config.features = FeatureFlags::NONE.with(Feature::Hooks);
         Ok(runtime)
     });
     params
 }
 
-/// A session's automations run under the limits its tab hands the host, and the tab reads the
-/// same automations the session started.
+/// A session's hooks run under the limits its tab hands the host, and the tab reads the same
+/// hooks the session started.
 #[test]
-fn a_tab_session_runs_its_automations_under_the_tabs_limits() {
+fn a_tab_session_runs_its_hooks_under_the_tabs_limits() {
     isolated(|| {
         let host = Host::start_with(CONNECTION_BUDGET_BYTES, |models| {
-            automating(params(SELECTED_SPEC, models))
+            hooking(params(SELECTED_SPEC, models))
         });
         let client = host.connect();
         let (cwd, _script) = client.project(PROJECT);
         let tab = TabParams {
-            automations: Some(AutomationsConfig {
+            hooks: Some(HooksConfig {
                 turns_per_hour: TAB_TURNS_PER_HOUR,
-                ..AutomationsConfig::default()
+                ..HooksConfig::default()
             }),
             ..TabParams::default()
         };
 
         let attachment = open_tab(&host, Open::New { cwd }, tab);
-        let controls = smol::block_on(
-            attachment
-                .control
-                .automation_control(AutomationRequest::Resume),
-        );
-        let read = attachment.reads.runtimes.automations();
-        let read_controls = read.map(|automations| {
-            smol::block_on(automations.handle().request(AutomationRequest::Resume))
-        });
+        let controls = smol::block_on(attachment.control.hook_control(HookRequest::Resume));
+        let read = attachment.reads.runtimes.hooks();
+        let read_controls =
+            read.map(|hooks| smol::block_on(hooks.handle().request(HookRequest::Resume)));
         host.shutdown();
 
-        for controls in [controls, read_controls.expect(UNREAD_AUTOMATIONS)] {
-            let Ok(AutomationResponse::Controls(view)) = controls else {
+        for controls in [controls, read_controls.expect(UNREAD_HOOKS)] {
+            let Ok(HookResponse::Controls(view)) = controls else {
                 panic!("{controls:?}");
             };
             assert_eq!(view.turns_per_hour, TAB_TURNS_PER_HOUR);
@@ -219,114 +211,45 @@ fn a_tab_session_runs_its_automations_under_the_tabs_limits() {
     });
 }
 
-/// Writes the script only a TUI serves into `config_dir`'s automations.
-fn tui_only_script(config_dir: &Path) -> PathBuf {
-    let dir = config_dir.join(AUTOMATIONS_DIR);
-    fs::create_dir_all(&dir).unwrap();
-    let path = dir.join(TUI_ONLY_FILE);
-    fs::write(&path, TUI_ONLY_SOURCE).unwrap();
-    path
-}
-
-/// The TUI-only script as the automations of the session opened for `tab` list it.
-fn listed_script(tab: TabParams) -> AutomationSnapshot {
+/// What the session opened for `tab` answers as it arms the script only a TUI serves.
+fn armed_script(tab: TabParams) -> Result<HookResponse, HookError> {
     let host = Host::start_with(CONNECTION_BUDGET_BYTES, |models| {
-        automating(params(SELECTED_SPEC, models))
+        hooking(params(SELECTED_SPEC, models))
     });
     let client = host.connect();
     let (cwd, _script) = client.project(PROJECT);
     let attachment = open_tab(&host, Open::New { cwd }, tab);
-    let automations = attachment
-        .reads
-        .runtimes
-        .automations()
-        .expect(UNREAD_AUTOMATIONS);
-    smol::block_on(automations.handle().booted());
-    let listed = automations
-        .handle()
-        .state()
-        .find(TUI_ONLY_SCRIPT)
-        .cloned()
-        .expect(UNLISTED_SCRIPT);
+    let hooks = attachment.reads.runtimes.hooks().expect(UNREAD_HOOKS);
+    smol::block_on(hooks.handle().booted());
+    let armed = smol::block_on(hooks.handle().request(HookRequest::Arm {
+        name: TUI_ONLY_SCRIPT.to_owned(),
+        spec: Some(Box::new(HookSpec::source(TUI_ONLY_SOURCE))),
+        args: None,
+        origin: ArmOrigin::Manual,
+    }));
     host.shutdown();
-    listed
+    armed
 }
 
-fn refused_in_sdk(availability: &Availability) -> bool {
-    matches!(availability, Availability::Invalid { reason } if reason.ends_with(UNAVAILABLE_IN_SDK))
-}
-
-/// A tab's session loads its scripts from the config directory the tab hands over, and serves
-/// a trigger only a TUI shows when the tab runs as one.
-#[test_case(Frontend::Tui, false; "a_tui_tab")]
-#[test_case(Frontend::Sdk, true; "an_sdk_tab")]
-fn a_tab_session_serves_the_scripts_its_frontend_does(frontend: Frontend, refused: bool) {
+/// A tab's session serves a trigger only a TUI shows when the tab runs as one, and as an ACP
+/// client's when the tab names no frontend.
+#[test_case(Some(Frontend::Tui), false; "a_tui_tab")]
+#[test_case(Some(Frontend::Sdk), true; "an_sdk_tab")]
+#[test_case(None, true; "a_default_tab")]
+fn a_tab_session_serves_the_hooks_its_frontend_does(frontend: Option<Frontend>, refused: bool) {
     isolated(|| {
-        let config = TempDir::new().unwrap();
-        let path = tui_only_script(config.path());
         let tab = TabParams {
-            automation_launch: TabAutomations {
-                frontend,
-                user_config_dir: Some(config.path().to_path_buf()),
-                ..TabAutomations::default()
-            },
+            hook_frontend: frontend,
             ..TabParams::default()
         };
 
-        let listed = listed_script(tab);
+        let armed = armed_script(tab);
 
-        assert_eq!(
-            (listed.path, refused_in_sdk(&listed.availability)),
-            (path, refused),
-            "{:?}",
-            listed.availability
+        let refused_in_sdk = matches!(
+            &armed,
+            Err(HookError::Invalid { reason, .. }) if reason.ends_with(UNAVAILABLE_IN_SDK)
         );
-    });
-}
-
-/// A session opened without a tab's automation launch runs its scripts as an ACP client's:
-/// from the user's own config directory, refusing a trigger only a TUI shows.
-#[test]
-fn a_default_session_refuses_a_script_only_a_tui_serves() {
-    isolated(|| {
-        let path = tui_only_script(&paths::config_dir().unwrap());
-
-        let listed = listed_script(TabParams::default());
-
-        assert_eq!(listed.path, path);
-        assert!(
-            refused_in_sdk(&listed.availability),
-            "{:?}",
-            listed.availability
-        );
-    });
-}
-
-/// A tab's session arms at launch what the tab's command line asked for.
-#[test_case(true; "armed_by_the_tab")]
-#[test_case(false; "left_unarmed")]
-fn a_tab_session_arms_what_its_tab_launched(launched: bool) {
-    isolated(|| {
-        let config = TempDir::new().unwrap();
-        tui_only_script(config.path());
-        let tab = TabParams {
-            automation_launch: TabAutomations {
-                frontend: Frontend::Tui,
-                armings: launched
-                    .then(|| ProfileArming {
-                        name: TUI_ONLY_SCRIPT.to_owned(),
-                        args: None,
-                    })
-                    .into_iter()
-                    .collect(),
-                user_config_dir: Some(config.path().to_path_buf()),
-            },
-            ..TabParams::default()
-        };
-
-        let listed = listed_script(tab);
-
-        assert_eq!(listed.armed, launched.then_some(ArmOrigin::Cli));
+        assert_eq!(refused_in_sdk, refused, "{armed:?}");
     });
 }
 

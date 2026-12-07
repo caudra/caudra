@@ -1,6 +1,7 @@
 import { Fragment, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type KeyboardEvent, type PointerEvent, type ReactNode } from "react"
 import { cn } from "cn"
 import {
+  AppWindowIcon,
   EllipsisIcon,
   FileIcon,
   GitCommitHorizontalIcon,
@@ -256,6 +257,8 @@ export function useTabFace(tab: CenterTab): TabFace {
       return { icon: <GitPullRequestIcon aria-hidden />, label: `${requestSigil}${tab.number}${requestTitle ? ` ${requestTitle}` : ""}`, title: `${tab.host}/${tab.repo}`, place: [tab.repo] }
     case "pull-requests":
       return { icon: <GitPullRequestIcon aria-hidden />, label: requestNoun, title: tab.repo ? `${tab.host}/${tab.repo}` : tab.host ?? ALL_PROJECTS, place: [tab.repo ?? tab.host ?? ALL_PROJECTS] }
+    case "app":
+      return { icon: <AppWindowIcon aria-hidden />, label: tab.app, data: { "data-testid": "app-tab" } }
     case "terminal":
       return {
         icon: <SquareTerminalIcon aria-hidden />,

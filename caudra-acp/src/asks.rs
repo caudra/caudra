@@ -51,6 +51,8 @@ pub(crate) const CLIENT_PLAN_CHOICE: &str = "caudra/planChoice";
 /// The structured client flag that has a session it starts keep the agent's own `question` and
 /// `request_secret` tools, whose questions it answers as `_caudra/question`.
 pub(crate) const CLIENT_NATIVE_QUESTIONS: &str = "caudra/nativeQuestions";
+/// The client `_meta` flag of a page that opens an app's UI when the agent's `apps.open` asks.
+pub(crate) const CLIENT_APPS_OPEN: &str = "caudra/appsOpen";
 /// A client that relied on that convention before the flag existed, so it is
 /// still matched by name.
 pub(crate) const PERMISSION_QUESTION_CLIENT: &str = "openmausbot";
@@ -98,6 +100,8 @@ pub(crate) struct ClientProfile {
     /// Whether the client announced `caudra/editorSaves`: it shows files in editors, which save
     /// when asked before an agent call works on their file.
     pub(crate) editor_saves: bool,
+    /// Whether the client announced `caudra/appsOpen`: it opens an app's UI when asked.
+    pub(crate) apps_open: bool,
 }
 
 /// The session updates ACP lets an agent send only to a client that said it
@@ -117,6 +121,7 @@ impl ClientProfile {
             plan_choice: self.plan_choice,
             task_queue: self.task_queue,
             editor_saves: self.editor_saves,
+            apps_open: self.apps_open,
         }
     }
 
@@ -160,6 +165,7 @@ impl ClientProfile {
             task_queue: structured && flag(CLIENT_TASK_QUEUE),
             native_questions: structured && flag(CLIENT_NATIVE_QUESTIONS),
             editor_saves: flag(CLIENT_EDITOR_SAVES),
+            apps_open: flag(CLIENT_APPS_OPEN),
         }
     }
 
@@ -1601,6 +1607,15 @@ mod tests {
         ClientProfile::from_initialize(&serde_json::from_value(request).unwrap())
             .ask_caps()
             .editor_saves
+    }
+
+    #[test_case(json!({"_meta": {CLIENT_APPS_OPEN: true}}) => true ; "a_client_that_announced_it")]
+    #[test_case(json!({"_meta": {CLIENT_EDITOR_SAVES: true}}) => false ; "a_client_that_never_did")]
+    fn only_a_client_that_announced_it_opens_apps(capabilities: Value) -> bool {
+        let request = json!({"protocolVersion": 1, "clientCapabilities": capabilities});
+        ClientProfile::from_initialize(&serde_json::from_value(request).unwrap())
+            .ask_caps()
+            .apps_open
     }
 
     /// A flagged client's session keeps the agent's own question tools, and its MCP servers

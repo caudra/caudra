@@ -2,7 +2,8 @@
 
 Lists the files changed since the merge base with `TEST_BASE`, else the branch's upstream, else
 `main`, plus uncommitted and untracked files. Each file maps to the workspace package whose manifest
-directory holds it, the deepest one winning. Then nextest runs the tests of those packages and of
+directory holds it, the deepest one winning, or to the package whose tests read it at run time
+when `RUNTIME_READERS` lists its directory. Then nextest runs the tests of those packages and of
 every package that depends on them. A change that can reach every package, or a file no package
 owns, runs the full suite. Arguments go to nextest, and `CARGO` names the Cargo command.
 """
@@ -30,6 +31,9 @@ FULL_RUN_DIRS = (
     "workcell/crates/js-guest/",
     "workcell/crates/syntax-guest/",
 )
+RUNTIME_READERS = {
+    ".caudra/hooks/": "caudra-agent",
+}
 NEXTEST_RUN = ("nextest", "run", "--workspace")
 PREFIX = "make test:"
 
@@ -101,11 +105,19 @@ def owning_package(path: Path, packages: dict[str, Path]) -> str | None:
     return max(owners)[1] if owners else None
 
 
+def runtime_reader(path: str) -> str | None:
+    """The package whose tests read `path` at run time, which no manifest directory shows."""
+    return next(
+        (name for prefix, name in RUNTIME_READERS.items() if path.startswith(prefix)),
+        None,
+    )
+
+
 def owners(top: Path, paths: list[str], packages: dict[str, Path]) -> set[str]:
     """The packages owning `paths`."""
     found = set()
     for path in paths:
-        owner = owning_package(top / path, packages)
+        owner = runtime_reader(path) or owning_package(top / path, packages)
         if owner is None:
             raise FullRun(f"{path} belongs to no workspace package")
         found.add(owner)

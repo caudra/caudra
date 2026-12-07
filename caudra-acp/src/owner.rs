@@ -14,20 +14,20 @@ use caudra_agent::permissions::PermissionManager;
 use caudra_agent::prompt::profile::PromptProfileCatalog;
 use caudra_agent::restart::RestoredInterruption;
 use caudra_agent::session::control::{
-    AgentCommand, AutomationControl, AutomationFuture, ControlCapabilities, ControlError,
-    ControlReply, QueuedMessage, RunControl, SessionCommand, SessionControl, SessionRequest,
-    TaskControl, TaskFuture, TaskGuideReceipt, TaskOperation, TaskTarget,
+    AgentCommand, ControlCapabilities, ControlError, ControlReply, HookControl, HookFuture,
+    QueuedMessage, RunControl, SessionCommand, SessionControl, SessionRequest, TaskControl,
+    TaskFuture, TaskGuideReceipt, TaskOperation, TaskTarget,
 };
 use caudra_agent::session::session_queue::SessionQueue;
 use caudra_agent::session::{
-    HeldAutomationEvents, NativeSubscription, RunCancels, SelectedMode, SessionEvents,
+    HeldHookEvents, NativeSubscription, RunCancels, SelectedMode, SessionEvents,
     SessionResourceSlot, SessionRuntimes, SharedBtwPrompt, ToolsPreviewSource,
 };
 use caudra_agent::session_fork::BeforePrompt;
 use caudra_agent::task_guidance::TaskGuidance;
 use caudra_agent::tools::ToolRegistry;
 use caudra_agent::{AgentConfig, AnswerBroker, CancelMap, GoalHandle};
-use caudra_automation::request::{AutomationError, AutomationRequest, SessionSignal};
+use caudra_hooks::request::{HookError, HookRequest, SessionSignal};
 use caudra_storage::StateDir;
 use caudra_storage::id::{ControllerId, MessageId, SessionRef};
 use caudra_storage::sessions::SessionLease;
@@ -229,11 +229,11 @@ pub struct NativeReads {
     pub btw_prompt: SharedBtwPrompt,
     pub tools_preview: Arc<ToolsPreviewSource>,
     pub background: Option<BackgroundTasks>,
-    /// The session's automation runtime, which the session alone starts.
+    /// The session's hook runtime, which the session alone starts.
     pub runtimes: SessionRuntimes,
-    /// Every automation event since the runtimes started, which a tab that schedules the
+    /// Every hook event since the runtimes started, which a tab that schedules the
     /// session's runs takes once.
-    pub automation_events: HeldAutomationEvents,
+    pub hook_events: HeldHookEvents,
     pub mcp: Live<McpHandle>,
     /// The work the session restored cut off and the calls it closed, which the first reader
     /// takes.
@@ -274,7 +274,7 @@ impl NativeReads {
             tools_preview: Arc::clone(handle.tools_preview()),
             background: handle.background.clone(),
             runtimes: handle.runtimes(),
-            automation_events: handle.automation_feed.clone(),
+            hook_events: handle.hook_feed.clone(),
             mcp: handle.mcp.clone(),
             restored: handle.restored.clone(),
             resources: handle.resources.clone(),
@@ -312,17 +312,17 @@ impl TaskControl for NativeControl {
     }
 }
 
-impl AutomationControl for NativeControl {
-    fn automation_control(&self, request: AutomationRequest) -> AutomationFuture {
+impl HookControl for NativeControl {
+    fn hook_control(&self, request: HookRequest) -> HookFuture {
         match self.session() {
-            Ok(session) => session.automation_control(request),
-            Err(_) => Box::pin(async { Err(AutomationError::Unavailable) }),
+            Ok(session) => session.hook_control(request),
+            Err(_) => Box::pin(async { Err(HookError::Unavailable) }),
         }
     }
 
-    fn automation_signal(&self, signal: SessionSignal) {
+    fn hook_signal(&self, signal: SessionSignal) {
         if let Ok(session) = self.session() {
-            session.automation_signal(signal);
+            session.hook_signal(signal);
         }
     }
 }

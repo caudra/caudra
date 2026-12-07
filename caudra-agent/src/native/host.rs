@@ -4,17 +4,17 @@
 
 use std::path::PathBuf;
 
-use caudra_automation::snapshot::AutomationState;
 use caudra_config::InboundPolicy;
+use caudra_hooks::snapshot::HookState;
 use caudra_providers::HistoryItem;
 use caudra_storage::background::{JobKind, JobOwner};
 use caudra_storage::id::SessionId;
 use caudra_storage::sessions::PermissionMode;
 use serde::{Deserialize, Serialize};
 
-use super::automations::automation_section;
 use super::frame::NativeError;
 use super::goal::{GoalReads, WireAutopilotState, WireGoalSections, WireGoalState};
+use super::hooks::hook_section;
 use super::payload::WireSelectedMode;
 use super::project::Project;
 use super::unproject::FromWire;
@@ -261,8 +261,8 @@ pub struct WireHostSections {
     pub execution_mode: WireSelectedMode,
     pub restored: WireRestored,
     pub tasks: Option<WireTasks>,
-    /// The mirror the session's automation runtime published once it booted.
-    pub automations: Option<AutomationState>,
+    /// The mirror the session's hook runtime published once it booted.
+    pub hooks: Option<HookState>,
     pub transcript: WireTranscriptRef,
     pub goal: WireGoalState,
     pub autopilot: Option<WireAutopilotState>,
@@ -298,7 +298,7 @@ impl HostReads<'_> {
                 .background
                 .as_ref()
                 .map(|background| background.snapshot().project()),
-            automations: runtimes.and_then(automation_section),
+            hooks: runtimes.and_then(hook_section),
             transcript: WireTranscriptRef::of(&resources.history.load()),
             goal,
             autopilot,

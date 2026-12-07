@@ -1,11 +1,8 @@
-//! The bundled pstack, off unless `[plugins.skill] pstack = true`: its `pstack` skill, its
-//! bundled automations, the `/pstack:<skill>` commands, and the `pstack-<agent>` task profiles.
+//! The bundled pstack, off unless `[plugins.skill] pstack = true`: its `pstack` skill, the
+//! `/pstack:<skill>` commands, and the `pstack-<agent>` task profiles.
 
-use caudra_pstack::{
-    Agent, NAME, RoleTable, SKILL_DESCRIPTION, automations, is_principle, library,
-};
+use caudra_pstack::{Agent, NAME, RoleTable, SKILL_DESCRIPTION, is_principle, library};
 
-use crate::automation::bundled::{install_bundled_automations, remove_bundled_automations};
 use crate::command::CustomCommand;
 use crate::prompt::profile::SystemPromptProfile;
 use crate::skill_pack::{self, Pack};
@@ -21,18 +18,10 @@ pub(crate) static PSTACK: Pack = Pack {
     commanded: |skill| !is_principle(skill),
 };
 
-/// Applied at startup and on every settings reload. The skill and automation registries are
-/// process-wide; the commands and profiles follow the config each caller holds.
+/// Applied at startup and on every settings reload. The skill registry is process-wide; the
+/// commands and profiles follow the config each caller holds.
 pub fn install(on: bool) {
     skill_pack::install(&PSTACK, on);
-    install_automations(on);
-}
-
-fn install_automations(on: bool) {
-    match on {
-        true => install_bundled_automations(NAME, automations()),
-        false => remove_bundled_automations(NAME),
-    }
 }
 
 /// One per skill a user runs; the `principle-*` leaves are read from within other skills.
@@ -67,12 +56,7 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
-    use caudra_config::FeatureFlags;
 
-    use crate::automation::bundled::{BundledAutomation, bundled_automations};
-    use crate::automation::catalog::{Catalog, Frontend};
-
-    const SHIPPED_AUTOMATIONS: [&str; 3] = ["benny-reproduce", "benny-triage", "pstack-watch-pr"];
     const POTETO_MODE: &str = "poteto-mode";
     const PRINCIPLE: &str = "principle-";
     const POTETO_PROFILE: &str = "pstack-poteto-agent";
@@ -130,29 +114,6 @@ mod tests {
             .iter()
             .any(|profile| profile.name() == POTETO_PROFILE);
         assert_eq!((poteto_command, poteto_profile), (on, on));
-    }
-
-    #[test]
-    fn the_switch_installs_exactly_the_shipped_automations() {
-        let installed = || -> Vec<BundledAutomation> {
-            bundled_automations()
-                .iter()
-                .filter(|script| script.provider == NAME)
-                .cloned()
-                .collect()
-        };
-
-        install_automations(true);
-        let shipped = installed();
-        let names: Vec<&str> = shipped.iter().map(|script| script.name.as_str()).collect();
-        assert_eq!(names, SHIPPED_AUTOMATIONS);
-        let listed = Catalog::scan_user_only(None, &shipped, FeatureFlags::all(), Frontend::Tui)
-            .to_catalog();
-        assert!(listed.invalid.is_empty(), "{:?}", listed.invalid);
-        assert_eq!(listed.entries.len(), SHIPPED_AUTOMATIONS.len());
-
-        install_automations(false);
-        assert!(installed().is_empty());
     }
 
     #[test]

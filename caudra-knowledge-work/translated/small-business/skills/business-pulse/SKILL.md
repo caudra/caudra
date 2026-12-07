@@ -122,7 +122,7 @@ next step and at most two others nearby:
 
 - If cash or AR flagged red: "who owes me money" runs `/knowledge-work:small-business-invoice-chase`.
 - If growth questions dominate: "is my marketing working" runs `/knowledge-work:small-business-growth-pulse`.
-- To make this recurring: "Monday brief" runs `/knowledge-work:small-business-monday-brief`, every week once it is an automation (`knowledge-work/caudra/schedules.md`).
+- To make this recurring: "Monday brief" runs `/knowledge-work:small-business-monday-brief`, every week once it is scheduled (`knowledge-work/caudra/schedules.md`).
 
 Max three offers. Never repeat an offer the owner declined this session.
 
@@ -154,7 +154,7 @@ The pulse still builds from whatever is connected and degrades gracefully — on
 
 ### Scheduled presets
 
-This skill can run on a schedule as an automation (`knowledge-work/caudra/schedules.md`), and the preset decides the shape:
+This skill can run on a schedule (`knowledge-work/caudra/schedules.md`), and the preset decides the shape:
 
 | Preset | When | Shape |
 |---|---|---|

@@ -1,0 +1,40 @@
+{
+  "trigger": "check",
+  "state": {
+    "worktree/app-feature": {
+      "name": "app-feature",
+      "repo": "acme/app",
+      "base": "main",
+      "cwd": "/home/alice/app-feature",
+      "check": "make check",
+      "synced": "bbb222"
+    }
+  },
+  "connections": [
+    {
+      "role": "code",
+      "request": {
+        "method": "GET",
+        "path": "repos/acme/app/commits/main"
+      },
+      "response": {
+        "json": {
+          "sha": "bbb222"
+        }
+      }
+    }
+  ],
+  "expect": {
+    "result": [],
+    "effects": [
+      {
+        "kind": "connection",
+        "role": "code",
+        "connection": "code",
+        "method": "GET",
+        "path": "repos/acme/app/commits/main",
+        "status": 200
+      }
+    ]
+  }
+}

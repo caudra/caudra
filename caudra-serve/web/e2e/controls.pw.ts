@@ -21,7 +21,7 @@ import { chatAction, clickOutside } from "./menus"
 import { PLAN_MODE, switchMode } from "./settings"
 import { lastTurnMenu, shoot, textsInOrder } from "./timeline"
 import {
-  AUTOMATION_FEATURE,
+  HOOK_FEATURE,
   AUTOPILOT_FEATURE,
   BTW_NEW_THREAD_FEATURE,
   BTW_TASKS_FEATURE,
@@ -146,7 +146,7 @@ test("a server session offers only its own controls, fences Stop to the seen run
     expect(features).toEqual(
       expect.arrayContaining([CANCEL_FEATURE, COMPACT_FEATURE, QUEUE_LANES_FEATURE, AUTOPILOT_FEATURE, GOAL_FEATURE, LIVE_SWITCH_FEATURE, RETRY_NOW_FEATURE, REVERT_FEATURE, UNREVERT_FEATURE, BTW_TASKS_FEATURE, BTW_NEW_THREAD_FEATURE]),
     )
-    expect(features).not.toContain(AUTOMATION_FEATURE)
+    expect(features).not.toContain(HOOK_FEATURE)
     await chatAction(page, "open-controls", phone)
     await expect(page.getByRole("button", { name: AUTOPILOT_LABEL, exact: true })).toHaveAttribute("aria-pressed", "false")
     await expect(page.getByLabel(GOAL_CONDITION_LABEL)).toBeVisible()

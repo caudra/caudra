@@ -125,10 +125,10 @@ pub(crate) fn task_notices(history: &History, from: usize, ids: bool) -> Vec<Pag
                 .iter()
                 .filter_map(|item| injected.restore(item, SHOW_REMINDERS))
                 .next()?;
-            let (task_event, peer_event, automation_event) = match row.origin {
+            let (task_event, peer_event, hook_event) = match row.origin {
                 InjectedOrigin::Task(origin) => (Some(origin), None, None),
                 InjectedOrigin::Peer(origin) => (None, Some(origin), None),
-                InjectedOrigin::Automation(origin) => (None, None, Some(origin)),
+                InjectedOrigin::Hook(origin) => (None, None, Some(origin)),
                 InjectedOrigin::Autopilot | InjectedOrigin::Reminder => (None, None, None),
             };
             let event = structured::event(&AgentEvent::Injected {
@@ -136,7 +136,7 @@ pub(crate) fn task_notices(history: &History, from: usize, ids: bool) -> Vec<Pag
                 message_id: ids.then_some(items[0].group_id),
                 task_event,
                 peer_event,
-                automation_event,
+                hook_event,
                 autopilot_event: None,
             })?;
             let event_id = match ids {
@@ -297,7 +297,7 @@ mod tests {
             message_id: None,
             task_event: None,
             peer_event: None,
-            automation_event: None,
+            hook_event: None,
             autopilot_event: None,
         }
     }

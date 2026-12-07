@@ -16,7 +16,7 @@ use caudra_storage::sessions::PermissionMode;
 
 use super::super::history::{HistoryWriter, MessageHistory};
 use super::super::mail::{Answered, CommandAnswer, LogChannel, LogEntry, MailCommand, SenderNode};
-use super::super::script::{parse_label, script_session};
+use super::super::script::{check_label, parse_label, script_session};
 use super::super::topics::pattern_matches;
 use super::super::{
     Delivery, HANDLE_PREFIX, NOT_RECORDED, PeerInfo, PublishReceipt, Route, Sender, WireMode,
@@ -28,6 +28,7 @@ use super::{MailRouter, MailStore, RouterState, root};
 
 pub const NO_HUB_HISTORY: &str =
     "This hub keeps no message history, so it takes no mail from outside a session";
+pub const NOT_BOUND_HOLDER: &str = "the session the app was bound to no longer holds";
 /// The most messages or work items one command answers with.
 pub const MAX_COMMAND_ROWS: usize = 500;
 
@@ -72,17 +73,23 @@ pub struct ExternalSender {
     pub node: SenderNode,
     /// Held for review even under the recipient's inbound policy `accept`.
     pub hold: bool,
+    /// An app's handler, the only sender whose label may start with
+    /// [`APP_LABEL_PREFIX`](super::super::script::APP_LABEL_PREFIX).
+    pub app: bool,
 }
 
 impl<S: MailStore> MailRouter<S> {
     /// Sends `text` from `sender` to the session holding `alias`, or queues
-    /// it until one does. Only the hub calls this, for its own ingress and
-    /// commands; a node's sends stay on the attested path. Under a retry
-    /// `key` the sender used before, it answers what the first send got.
+    /// it until one does. With `bound`, only the session of that id while it
+    /// holds `alias` gets it, and no queue keeps it. Only the hub calls this,
+    /// for its own ingress and commands; a node's sends stay on the attested
+    /// path. Under a retry `key` the sender used before, it answers what the
+    /// first send got.
     pub async fn admit_external(
         &self,
         sender: &ExternalSender,
         alias: &str,
+        bound: Option<&str>,
         text: &str,
         key: Option<String>,
     ) -> Result<Answered<PublishReceipt>, String> {
@@ -136,6 +143,13 @@ impl<S: MailStore> MailRouter<S> {
         let (holder, frozen) = {
             let mut state = lock(&router.state);
             (state.alias_holder(&handle), state.qualified(&target))
+        };
+        let route = match (bound, &holder) {
+            (None, _) => target.clone(),
+            (Some(bound), Some(peer)) if peer.session_id.to_string() == bound => {
+                peer.target.clone()
+            }
+            (Some(_), _) => return Err(format!("{NOT_BOUND_HOLDER} {}", handle_address(&handle))),
         };
         let destination = Destination {
             target: target.clone(),
@@ -200,7 +214,7 @@ impl<S: MailStore> MailRouter<S> {
             .map_err(|refusal| refusal.reason().to_owned())?;
         let (sender_route, message_id) =
             (delivery.sender.route.target(), delivery.message_id.clone());
-        let admission = lock(&router.state).route(&target, delivery, stamp, now, &router.options);
+        let admission = lock(&router.state).route(&route, delivery, stamp, now, &router.options);
         let sent = Arc::clone(router).settle(admission).await;
         history.history.receipt(
             sender_route,
@@ -281,6 +295,7 @@ impl<S: MailStore> MailRouter<S> {
             token: None,
             node: node.clone(),
             hold: false,
+            app: false,
         };
         let now = (self.0.options.clock)();
         Ok(match command {
@@ -289,7 +304,10 @@ impl<S: MailStore> MailRouter<S> {
                 to,
                 text,
                 key,
-            } => receipt(self.admit_external(&script(from), &to, &text, key).await?),
+            } => receipt(
+                self.admit_external(&script(from), &to, None, &text, key)
+                    .await?,
+            ),
             MailCommand::Publish {
                 from,
                 topic,
@@ -476,7 +494,10 @@ fn external_delivery(
     audience: PeerAudience,
     text: &str,
 ) -> Result<Delivery, String> {
-    let label = parse_label(&sender.label)?;
+    let label = match sender.app {
+        true => check_label(&sender.label)?,
+        false => parse_label(&sender.label)?,
+    };
     Ok(Delivery {
         message_id: message_name()?,
         issued_ms: wall_ms(),
@@ -493,7 +514,7 @@ fn external_delivery(
             mode: WireMode::Build,
             permission_mode: PermissionMode::Ask,
             external: true,
-            automation: None,
+            hook: None,
             node: Some(sender.node.clone()),
             ingress_token: sender.token.map(|token| token.to_string()),
             external_hold: sender.hold,

@@ -17,11 +17,11 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 use tracing::warn;
 
-use super::automations::CopiedAutomations;
 use super::buffer::{BufferHost, CopiedBuffers};
 use super::event::WireEvent;
 use super::frame::{NativeDecoder, NativeError};
 use super::goal::WireGoalSections;
+use super::hooks::CopiedHooks;
 use super::host::{WireHostSections, WireModelRoute, WireTranscriptChunk, WireTranscriptRef};
 use super::mcp::CopiedMcp;
 use super::payload::{WireLarge, WireSelectedMode, WireValueChunk, WireValueRef};
@@ -83,8 +83,8 @@ pub struct CopiedReads {
     pub autopilot: AutopilotHandle,
     /// The host's background tasks and shell commands, `None` while the host runs none.
     pub tasks: Option<RemoteTasks>,
-    /// The host's automations, and the events its runtime announced for the tab.
-    pub automations: CopiedAutomations,
+    /// The host's hooks, and the events its runtime announced for the tab.
+    pub hooks: CopiedHooks,
     /// The host's MCP servers, their prompts and resources, as its link last sent them.
     pub mcp: CopiedMcp,
     /// The host's peer registration, and what became of its group work, as its link sent them.
@@ -356,15 +356,11 @@ impl SessionCopy {
         Ok(())
     }
 
-    /// Takes the host's automations as its link sent them since the last frame, reading a frame
+    /// Takes the host's hooks as its link sent them since the last frame, reading a frame
     /// sent by reference first.
-    pub async fn automations(
-        &self,
-        frame: &[u8],
-        reader: &dyn HeldReader,
-    ) -> Result<(), NativeError> {
+    pub async fn hooks(&self, frame: &[u8], reader: &dyn HeldReader) -> Result<(), NativeError> {
         let frame = serde_json::from_value(resolve(frame, reader).await?)?;
-        self.copied.automations.take(frame);
+        self.copied.hooks.take(frame);
         Ok(())
     }
 
@@ -464,7 +460,7 @@ impl SessionCopy {
         self.shares.execution_mode.store(Arc::new(execution_mode));
         self.events.install(session, self.held);
         self.held = sequence;
-        self.copied.automations.mirror(host.automations.clone());
+        self.copied.hooks.mirror(host.hooks.clone());
         self.mirror_goals(WireGoalSections {
             goal: host.goal.clone(),
             autopilot: host.autopilot.clone(),
@@ -608,7 +604,7 @@ async fn read_transcript_after(
 mod tests {
     use std::time::Duration;
 
-    use caudra_automation::event::StartedBy;
+    use caudra_hooks::event::StartedBy;
     use caudra_providers::{HistoryItem, Message, expand_message};
     use futures_lite::future;
     use test_case::test_case;
@@ -673,7 +669,7 @@ mod tests {
             started_by: Some(StartedBy::User),
             closes_interruption: false,
             task_event_ids: Vec::new(),
-            automation_events: Vec::new(),
+            hook_events: Vec::new(),
             mode: Some(AgentMode::Build.project()),
         };
         if heard {
@@ -941,7 +937,7 @@ mod tests {
                 started_by: None,
                 closes_interruption: false,
                 task_event_ids: Vec::new(),
-                automation_events: Vec::new(),
+                hook_events: Vec::new(),
                 mode: Some(WireSelectedMode::Build),
             }),
         });

@@ -1964,7 +1964,7 @@ mod tests {
     #[test_case("/messages", Feature::AgentMessaging; "messages")]
     #[test_case("/topics", Feature::AgentMessaging; "topics")]
     #[test_case("/groups", Feature::AgentMessaging; "groups")]
-    #[test_case("/automations", Feature::Automations; "automations")]
+    #[test_case("/hooks", Feature::Hooks; "hooks")]
     fn a_command_is_absent_until_its_experiment_is_on(name: &str, feature: Feature) {
         let mut off = synced_with(name, FeatureFlags::all().without(feature));
         assert!(off.rows(false).iter().all(|row| row.name != name));

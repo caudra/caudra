@@ -46,8 +46,11 @@ macro_rules! surfaces {
     (v59) => {
         "'code', 'workflow', 'automation'"
     };
-    (current) => {
+    (v70) => {
         "'code', 'automation'"
+    };
+    (current) => {
+        "'code', 'hook'"
     };
 }
 pub(crate) use surfaces;
@@ -185,14 +188,9 @@ DROP TABLE script_runs_",
 }
 pub(crate) use rebuild_runs;
 
-/// Schema 65: whether a call counts against its run's budget, the handle of a
-/// durable call that started, and the references a settled call's run had
-/// been shown by then beyond its start. The table is rebuilt because its stored
-/// `bytes` must count the handle, and `ALTER TABLE` cannot change a generated
-/// column. A fresh database runs this too, so both read back the same.
-pub(crate) const CALL_STATE_COLUMNS: &str = r#"
-DROP INDEX script_calls_by_seq;
-ALTER TABLE script_calls RENAME TO script_calls_v63;
+macro_rules! call_table {
+    () => {
+        r#"
 CREATE TABLE script_calls (
     run_id      TEXT NOT NULL REFERENCES script_runs(run_id) ON DELETE CASCADE,
     call_id     INTEGER NOT NULL CHECK(call_id >= 0),
@@ -216,10 +214,77 @@ CREATE TABLE script_calls (
         AND (seq IS NULL) = (at_us IS NULL))
 ) STRICT, WITHOUT ROWID;
 CREATE UNIQUE INDEX script_calls_by_seq ON script_calls(run_id, seq) WHERE seq IS NOT NULL;
-INSERT INTO script_calls (run_id, call_id, name, request, replay_safe, seq, ok, result, at_us)
+"#
+    };
+}
+
+/// Schema 65: whether a call counts against its run's budget, the handle of a
+/// durable call that started, and the references a settled call's run had
+/// been shown by then beyond its start. The table is rebuilt because its stored
+/// `bytes` must count the handle, and `ALTER TABLE` cannot change a generated
+/// column. A fresh database runs this too, so both read back the same.
+pub(crate) const CALL_STATE_COLUMNS: &str = concat!(
+    r#"
+DROP INDEX script_calls_by_seq;
+ALTER TABLE script_calls RENAME TO script_calls_v63;
+"#,
+    call_table!(),
+    r#"INSERT INTO script_calls (run_id, call_id, name, request, replay_safe, seq, ok, result, at_us)
 SELECT run_id, call_id, name, request, replay_safe, seq, ok, result, at_us FROM script_calls_v63;
 DROP TABLE script_calls_v63;
-"#;
+"#
+);
+
+/// Moves every run into a fresh `script_runs` whose CHECK allows `$surfaces`, keeping the calls
+/// and reports of schema 65. The children are rebuilt beside it, because renaming the parent
+/// repoints their foreign keys at the old table.
+macro_rules! rebuild_surfaces {
+    ($surfaces:ident, $suffix:literal) => {
+        concat!(
+            "DROP INDEX script_calls_by_seq;\nDROP INDEX script_runs_by_owner;\n",
+            "ALTER TABLE script_reports RENAME TO script_reports_",
+            $suffix,
+            ";\nALTER TABLE script_calls RENAME TO script_calls_",
+            $suffix,
+            ";\nALTER TABLE script_runs RENAME TO script_runs_",
+            $suffix,
+            ";\n",
+            $crate::script_runs::tables!($surfaces),
+            $crate::script_runs::store_columns!(),
+            $crate::script_runs::reports_table!(),
+            "DROP INDEX script_calls_by_seq;\nDROP TABLE script_calls;\n",
+            $crate::script_runs::call_table!(),
+            "
+INSERT INTO script_runs (run_id, session_id, surface, owner, start, status, detail, created_at,
+    updated_at, tool_use_id, end_store)
+SELECT run_id, session_id, surface, owner, start, status, detail, created_at, updated_at,
+    tool_use_id, end_store
+FROM script_runs_",
+            $suffix,
+            ";
+INSERT INTO script_calls (run_id, call_id, name, request, replay_safe, charged, handle, read, seq,
+    ok, result, at_us)
+SELECT run_id, call_id, name, request, replay_safe, charged, handle, read, seq, ok, result, at_us
+FROM script_calls_",
+            $suffix,
+            ";
+INSERT INTO script_reports (run_id, report) SELECT run_id, report FROM script_reports_",
+            $suffix,
+            ";
+DROP TABLE script_reports_",
+            $suffix,
+            ";
+DROP TABLE script_calls_",
+            $suffix,
+            ";
+DROP TABLE script_runs_",
+            $suffix,
+            ";
+"
+        )
+    };
+}
+pub(crate) use {call_table, rebuild_surfaces};
 
 /// Undoes [`STORE_COLUMNS`] for tests that seed a schema before 48.
 #[cfg(test)]
@@ -240,7 +305,7 @@ pub(crate) const SESSION_SCRIPT_BYTES: &str = "coalesce((SELECT sum(bytes \
 text_enum! {
     ScriptSurface as "script surface" {
         Code = "code",
-        Automation = "automation",
+        Hook = "hook",
     }
 }
 
@@ -259,7 +324,7 @@ pub struct ScriptRunStart {
     pub run_id: String,
     pub session_id: SessionId,
     pub surface: ScriptSurface,
-    /// The automation the script runs for, if any.
+    /// The hook the script runs for, if any.
     pub owner: Option<String>,
     /// The runtime's start record as JSON.
     pub start: String,
@@ -772,8 +837,8 @@ mod tests {
     const MODEL: &str = "test/model";
     const RUN_ID: &str = "run-1";
     const OTHER_RUN_ID: &str = "run-2";
-    const OWNER: &str = "automation-1";
-    const OTHER_OWNER: &str = "automation-2";
+    const OWNER: &str = "hook-1";
+    const OTHER_OWNER: &str = "hook-2";
     const OLDEST_SEEDED: &str = "seeded-0";
     const NEXT_SEEDED: &str = "seeded-1";
     const START: &str = r#"{"seed":1}"#;
@@ -1110,7 +1175,7 @@ mod tests {
         );
         assert_eq!(
             database
-                .newest_script_store(session_id, ScriptSurface::Automation, &live)
+                .newest_script_store(session_id, ScriptSurface::Hook, &live)
                 .unwrap(),
             None
         );

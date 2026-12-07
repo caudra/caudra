@@ -35,8 +35,8 @@ use caudra_agent::session::snapshot::SelectedMode;
 use caudra_agent::session_fork::BeforePrompt;
 use caudra_agent::tools::native::plan::PlanTarget;
 use caudra_agent::{CommitRef, McpPromptRef, Mention, PromptAdmission, QueueItemId, TaskCard};
-use caudra_automation::request::{AutomationError, AutomationRequest, AutomationResponse};
 use caudra_config::CacheWarmingMode;
+use caudra_hooks::request::{HookError, HookRequest, HookResponse};
 use caudra_providers::{Billing, DocumentSource, ImageSource, TokenUsage};
 use caudra_storage::autopilot::{AutopilotStopper, DecisionOutcome};
 use caudra_storage::background::BackgroundCursor;
@@ -439,8 +439,8 @@ pub enum WireOperation {
     Mcp {
         command: WireMcpCommand,
     },
-    AutomationSignal {
-        signal: WireAutomationSignal,
+    HookSignal {
+        signal: WireHookSignal,
     },
     ClientSpend {
         spend: WireClientSpend,
@@ -563,9 +563,9 @@ pub enum WireOperation {
     /// Resumes what the session's reopening found cut off and left to a tab's `/continue`,
     /// under the gate a task's kill takes.
     ResumeInterrupted,
-    /// What the automation runtime's public request carries, as an SDK sends it.
-    Automation {
-        request: AutomationRequest,
+    /// What the hook runtime's public request carries, as an SDK sends it.
+    Hook {
+        request: HookRequest,
     },
     /// Hides the session from the host's other clients while `private`, or shows it again, as
     /// the tab that opened it does with its own publication.
@@ -634,7 +634,7 @@ pub enum WireHold {
         ready: bool,
         heard: Option<u64>,
     },
-    AutomationDelivery {
+    HookDelivery {
         ready: bool,
     },
     Peer {
@@ -747,11 +747,11 @@ pub enum WireMcpCommand {
     Reject { server: String },
 }
 
-/// What a person at a controller tells the session's automations.
+/// What a person at a controller tells the session's hooks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[cfg_attr(test, derive(VariantNames), strum(serialize_all = "snake_case"))]
-pub enum WireAutomationSignal {
+pub enum WireHookSignal {
     HumanInput,
     Pause,
 }
@@ -852,9 +852,9 @@ pub enum WireOutcome {
     Task {
         card: Box<TaskCard>,
     },
-    /// The automation runtime's answer, its refusal included, as its public contract says.
-    Automation {
-        result: Result<AutomationResponse, AutomationError>,
+    /// The hook runtime's answer, its refusal included, as its public contract says.
+    Hook {
+        result: Result<HookResponse, HookError>,
     },
     /// What the session's peer registration answered, its refusal included.
     Peer {
@@ -1496,7 +1496,7 @@ impl From<ControlError> for WireControlError {
             | ControlError::Guide(_)
             | ControlError::Rewind(_)
             | ControlError::QueueRefused(_)
-            | ControlError::Automation(_)) => Self::Failed {
+            | ControlError::Hook(_)) => Self::Failed {
                 message: error.to_string(),
             },
         }

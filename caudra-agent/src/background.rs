@@ -6028,7 +6028,7 @@ mod tests {
             let context = BackgroundReminderContext {
                 background: Some(&fixture.tasks),
                 jobs: None,
-                automation: None,
+                hook: None,
             };
             context.refresh(&mut history, &fixture.ctx.event_tx, 0, false);
             assert!(
@@ -6060,7 +6060,7 @@ mod tests {
                 BackgroundReminderContext {
                     background: Some(&fixture.tasks),
                     jobs: None,
-                    automation: None,
+                    hook: None,
                 },
                 None,
             );
@@ -6167,7 +6167,7 @@ mod tests {
             let context = BackgroundReminderContext {
                 background: Some(&fixture.tasks),
                 jobs: None,
-                automation: None,
+                hook: None,
             };
             let mut history = History::default();
             context.refresh(&mut history, &fixture.ctx.event_tx, 1, false);
@@ -8819,7 +8819,7 @@ mod tests {
                 message_id: None,
                 task_event: None,
                 peer_event: None,
-                automation_event: None,
+                hook_event: None,
                 autopilot_event: None,
             };
             assert!(fixture.tasks.owns_event(&envelope));

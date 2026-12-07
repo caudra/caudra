@@ -2,12 +2,12 @@ import { afterEach, expect, jest, test } from "@jest/globals"
 import { act, fireEvent, render, screen } from "@testing-library/react-native"
 import { router } from "expo-router"
 
-import { AUTOMATION_FEATURE, unseenFailures, type AutomationEntry, type ControlResult } from "@/acp/controls"
+import { HOOK_FEATURE, HOOK_FIRINGS, HOOK_NOTICE, HOOKS_LISTED, listedHooks, NO_HOOK_WATCH, unseenFailures, type HookEntry, type ControlResult } from "@/acp/controls"
 import { OPEN_CONVERSATION } from "@/chat/children/words"
 import { OPEN_OUTPUT } from "@/chat/shell-view"
 import type { Subagent, ToolItem } from "@/chat/types"
 import { editTurns } from "@/chat/turns"
-import { ARM_LABEL, AUTOMATIONS_LABEL, AUTOMATIONS_PAUSED_TEXT, DISARM_LABEL, PAUSE_ALL_LABEL } from "@/controls/model"
+import { ARM_LABEL, DISARM_LABEL, HISTORY_LABEL, HOOK_STATES, HOOKS_LABEL, HOOKS_PAUSED_TEXT, PAUSE_ALL_LABEL } from "@/controls/model"
 import { LIST_FEATURE, READ_ONLY_TASKS, stopTaskText, TRANSCRIPT_FEATURE, type Task, type TaskList } from "@/orchestration/model"
 import { controlsOf, StoreContext, type AppState, type AppStore } from "@/store"
 import { BackgroundSheet } from "~/chat/background-sheet"
@@ -27,8 +27,9 @@ const BACKGROUND: Task = { ...AGENT, task_id: "task-9", invocation_id: "invocati
 const LIST: TaskList = { tasks: [AGENT, SHELL] }
 const STOP_REFUSED = "The task already ended."
 const CHILD: Subagent = { id: AGENT.task_id, label: AGENT.label, state: "working", tokens: null, activity: null, error: null }
-const ARMED: AutomationEntry = { name: "nightly", description: "Runs the suite at night", armed: { at: 1 }, status: "idle" }
-const IDLE: AutomationEntry = { ...ARMED, name: "triage", armed: null }
+const ARMED: HookEntry = { name: "nightly", description: "Runs the suite at night", armed: { at: 1 }, status: "idle" }
+const IDLE: HookEntry = { ...ARMED, name: "triage", armed: null }
+const STOPPED = "needs approval: armed under yolo"
 
 afterEach(() => { jest.clearAllMocks() })
 jest.mock("expo-router", () => ({ router: { push: jest.fn() }, useIsFocused: () => true }))
@@ -40,6 +41,18 @@ function storeWith(features: string[], ready = true, list = LIST): AppStore {
   return store
 }
 
+/** The hook control as the store's own: a listing it answers lands in the store, where the sheet
+ * reads it. `answer` names what each request gets back. */
+function hookControlOf(store: AppStore, answer: (request: { action: string }) => ControlResult) {
+  return jest.fn<AppState["hookControl"]>(async (_, request) => {
+    const result = answer(request)
+    if (result.kind === HOOKS_LISTED) store.getState().patchControls(SESSION, (controls) => ({ hooks: listedHooks(controls.hooks, result.detail as HookEntry[]) }))
+    return result
+  })
+}
+
+const listing = (...hooks: HookEntry[]): ControlResult => ({ kind: HOOKS_LISTED, detail: hooks })
+
 async function renderSheet(store: AppStore, at?: BackgroundAt) {
   const open = jest.fn()
   await render(
@@ -50,20 +63,20 @@ async function renderSheet(store: AppStore, at?: BackgroundAt) {
   return open
 }
 
-test("the sheet opens at the task it names, and showing the automations counts their failed firings as seen", async () => {
-  const store = storeWith([LIST_FEATURE, AUTOMATION_FEATURE])
-  store.setState({ automationControl: jest.fn<AppState["automationControl"]>(async (): Promise<ControlResult> => ({ kind: "automations", detail: [ARMED] })) })
-  store.getState().patchControls(SESSION, { automations: { armed: 1, failed: ["fire-1"], seen: 0 } })
+test("the sheet opens at the task it names, and showing the hooks counts their failed firings as seen", async () => {
+  const store = storeWith([LIST_FEATURE, HOOK_FEATURE])
+  store.setState({ hookControl: hookControlOf(store, () => listing(ARMED)) })
+  store.getState().patchControls(SESSION, { hooks: { ...NO_HOOK_WATCH, armed: 1, failed: ["fire-1"], seen: 0 } })
   await renderSheet(store, { kind: "task", taskId: SHELL.task_id })
   await screen.findByText(SHELL.label)
   expect(screen.getAllByTestId("task-row").map((row) => row.props.accessibilityState?.selected)).toEqual([false, true])
-  expect(unseenFailures(controlsOf(store.getState(), SESSION).automations)).toBe(0)
+  expect(unseenFailures(controlsOf(store.getState(), SESSION).hooks)).toBe(0)
 })
 
 test("only the parts the session lists show", async () => {
   await renderSheet(storeWith([LIST_FEATURE]))
   expect(await screen.findByText(AGENT.label)).toBeOnTheScreen()
-  expect(screen.queryByLabelText(AUTOMATIONS_LABEL)).toBeNull()
+  expect(screen.queryByLabelText(HOOKS_LABEL)).toBeNull()
   expect(screen.queryByText(REMOTE_COMMISSIONS)).toBeNull()
 })
 
@@ -150,16 +163,52 @@ test("a session that is not ready lists its tasks without Stop", async () => {
   expect(await screen.findByRole("button", { name: stopTaskText(AGENT, false) })).toBeDisabled()
 })
 
-test("automations arm, disarm and pause from the sheet", async () => {
-  const store = storeWith([AUTOMATION_FEATURE])
-  const automationControl = jest.fn<AppState["automationControl"]>(async (): Promise<ControlResult> => ({ kind: "automations", detail: [ARMED, IDLE] }))
-  store.setState({ automationControl })
+test("hooks arm, disarm and pause from the sheet", async () => {
+  const store = storeWith([HOOK_FEATURE])
+  const hookControl = hookControlOf(store, () => listing(ARMED, IDLE))
+  store.setState({ hookControl })
   await renderSheet(store)
   await fireEvent.press(await screen.findByRole("button", { name: ARM_LABEL }))
-  expect(automationControl).toHaveBeenCalledWith(SESSION, { action: "arm", name: IDLE.name })
+  expect(hookControl).toHaveBeenCalledWith(SESSION, { action: "arm", name: IDLE.name })
   await fireEvent.press(screen.getByRole("button", { name: DISARM_LABEL }))
-  expect(automationControl).toHaveBeenCalledWith(SESSION, { action: "disarm", name: ARMED.name })
+  expect(hookControl).toHaveBeenCalledWith(SESSION, { action: "disarm", name: ARMED.name })
   await fireEvent.press(screen.getByRole("button", { name: PAUSE_ALL_LABEL }))
-  expect(automationControl).toHaveBeenCalledWith(SESSION, { action: "pause" })
-  expect(screen.getByText(AUTOMATIONS_PAUSED_TEXT)).toBeOnTheScreen()
+  expect(hookControl).toHaveBeenCalledWith(SESSION, { action: "pause" })
+  expect(screen.getByText(HOOKS_PAUSED_TEXT)).toBeOnTheScreen()
+})
+
+test("a hook stopped for approval shows that state and why", async () => {
+  const store = storeWith([HOOK_FEATURE])
+  const stopped: HookEntry = { ...IDLE, availability: { kind: "needs_approval", reason: STOPPED } }
+  store.setState({ hookControl: hookControlOf(store, () => listing(stopped)) })
+  await renderSheet(store)
+  expect(await screen.findByText(HOOK_STATES.needsApproval.label)).toBeOnTheScreen()
+  expect(screen.getByText(STOPPED)).toBeOnTheScreen()
+})
+
+test("an open sheet shows a hook the runtime stopped once its notice arrives", async () => {
+  const store = storeWith([HOOK_FEATURE])
+  let stopped = false
+  store.setState({ hookControl: hookControlOf(store, () => listing(stopped ? { ...IDLE, availability: { kind: "needs_approval", reason: STOPPED } } : ARMED)) })
+  await renderSheet(store)
+  expect(await screen.findByText(HOOK_STATES.armed.label)).toBeOnTheScreen()
+
+  stopped = true
+  await act(async () => store.getState().receiveRuntime(SESSION, { type: HOOK_NOTICE, hook: ARMED.name, text: STOPPED }))
+
+  expect(await screen.findByText(HOOK_STATES.needsApproval.label)).toBeOnTheScreen()
+  expect(screen.getByText(STOPPED)).toBeOnTheScreen()
+})
+
+test("History lists a hook's newest firings with their event and outcome", async () => {
+  const store = storeWith([HOOK_FEATURE])
+  const firing = { fire_id: "fire-1", trigger: "goal_finished", status: "completed", reason: null, queued_at: 0, finished_at: 60_000 }
+  const hookControl = hookControlOf(store, (request) => (request.action === "history" ? { kind: HOOK_FIRINGS, detail: [firing] } : listing(ARMED)))
+  store.setState({ hookControl })
+  await renderSheet(store)
+
+  await fireEvent.press(await screen.findByRole("button", { name: HISTORY_LABEL }))
+
+  expect(hookControl).toHaveBeenCalledWith(SESSION, { action: "history", name: ARMED.name })
+  expect(await screen.findByText(/goal finished · completed$/)).toBeOnTheScreen()
 })

@@ -11,7 +11,7 @@ The learner never takes a turn of your conversation, and nothing it reads or wri
 
 Each interactive session (the TUI, the SDK and ACP) runs a learner for its project. It runs when all of these conditions hold:
 
-- At least 10 messages you typed have arrived since the last run, across every session in the project. Messages from automations, autopilot, and other sessions do not count.
+- At least 10 messages you typed have arrived since the last run, across every session in the project. Messages from hooks, autopilot, and other sessions do not count.
 - At least 2 hours have passed since the last run. When the last run had more history than it could read, the next one can start after 10 minutes.
 - The session has been idle for a minute, so the learner does not compete with a turn for rate limits.
 

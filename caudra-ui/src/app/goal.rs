@@ -63,7 +63,7 @@ impl App {
         }
     }
 
-    /// Drains a goal change no event announced, such as one an automation
+    /// Drains a goal change no event announced, such as one a hook
     /// or a resume made.
     pub(super) fn poll_goal_log(&mut self) -> Dirty {
         if !self.state.goal.has_unlogged() {

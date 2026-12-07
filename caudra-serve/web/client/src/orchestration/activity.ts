@@ -68,8 +68,9 @@ export interface Activity {
   agents: Counted<RunningAgent>
   shells: Counted<RunningShell>
   waiting: WaitingChild[]
-  /** Armed automations as the last listing said, null before one, and the failed firings not yet shown. */
-  automations: { armed: number | null; unseenFailures: number }
+  /** Armed hooks as the last listing said, null before one, the hooks it said need approval, and
+   * the failed firings not yet shown. */
+  hooks: { armed: number | null; needsApproval: number; unseenFailures: number }
   /** The event stream tells the counts; false where it holds no word of the session or its holder's link
    * ended, so they are what this page holds. */
   live: boolean
@@ -194,12 +195,12 @@ export function activityOf(state: ActivityState, sessionId: string, listed: Task
   const session = state.sessions[sessionId]
   const agents = runningAgents(session, listed, status)
   const shells = runningShells(session, listed, status)
-  const automations = controlsOf(state, sessionId).automations
+  const hooks = controlsOf(state, sessionId).hooks
   return {
     agents: { count: status === undefined ? agents.length : status.subagents.length + status.more, rows: agents },
     shells: { count: status?.shells ?? shells.length, rows: shells },
     waiting: waitingChildren(session),
-    automations: { armed: automations.armed, unseenFailures: unseenFailures(automations) },
+    hooks: { armed: hooks.armed, needsApproval: hooks.needsApproval, unseenFailures: unseenFailures(hooks) },
     live: status !== undefined && status.offline !== true,
   }
 }

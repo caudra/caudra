@@ -8,7 +8,7 @@ import { controlsOf } from "@/store/controls"
 const NO_REVISION = -1
 
 /** What the session's activity reads besides its events: its task list,
- * shared by every view that shows it, and its automations' armed count. */
+ * shared by every view that shows it, and its hooks' armed count. */
 export interface ActivitySourcesState {
   /** Each session's task list as last read, null where the read failed. */
   taskLists: Record<string, TaskList | null>
@@ -20,28 +20,28 @@ export interface ActivitySourcesState {
   readTaskList: (sessionId: string, again?: boolean) => Promise<void>
   /** Holds `list`, read just now, as the task list of `sessionId`. */
   holdTaskList: (sessionId: string, list: TaskList) => void
-  /** Lists the automations of `sessionId`, which counts the armed ones,
+  /** Lists the hooks of `sessionId`, which counts the armed ones,
    * unless they were listed since its last turn or failed firing. */
-  readAutomations: (sessionId: string) => Promise<void>
+  readHooks: (sessionId: string) => Promise<void>
 }
 
 function revisionOf(state: AppState, sessionId: string): number {
   return state.orchestrationRevision[sessionId] ?? 0
 }
 
-/** What changes once the armed automations may have: a turn ended or a
+/** What changes once the armed hooks may have: a turn ended or a
  * firing failed. Null while a turn runs, which may arm or disarm more. */
-export function automationsKey(state: AppState, sessionId: string): string | null {
+export function hooksKey(state: AppState, sessionId: string): string | null {
   const session = state.sessions[sessionId]
   if (session === undefined || session.turn !== null) return null
-  return `${session.turns.order.length}:${controlsOf(state, sessionId).automations.failed.at(-1) ?? ""}`
+  return `${session.turns.order.length}:${controlsOf(state, sessionId).hooks.failed.at(-1) ?? ""}`
 }
 
 export function createActivitySlice(): StateCreator<AppState, [], [], ActivitySourcesState> {
   return (set, get) => {
     const readAt = new Map<string, number>()
     const reading = new Map<string, Promise<void>>()
-    const automationsReadAt = new Map<string, string>()
+    const hooksReadAt = new Map<string, string>()
     const hold = (sessionId: string, list: TaskList | null, revision: number, error?: string) => {
       if ((readAt.get(sessionId) ?? NO_REVISION) > revision) return
       readAt.set(sessionId, revision)
@@ -71,11 +71,11 @@ export function createActivitySlice(): StateCreator<AppState, [], [], ActivitySo
       taskListErrors: {},
       readTaskList,
       holdTaskList: (sessionId, list) => hold(sessionId, list, revisionOf(get(), sessionId)),
-      readAutomations: async (sessionId) => {
-        const key = automationsKey(get(), sessionId)
-        if (key === null || automationsReadAt.get(sessionId) === key) return
-        automationsReadAt.set(sessionId, key)
-        await get().automationControl(sessionId, { action: "list" }).catch(() => undefined)
+      readHooks: async (sessionId) => {
+        const key = hooksKey(get(), sessionId)
+        if (key === null || hooksReadAt.get(sessionId) === key) return
+        hooksReadAt.set(sessionId, key)
+        await get().hookControl(sessionId, { action: "list" }).catch(() => undefined)
       },
     }
   }

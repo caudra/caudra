@@ -1,8 +1,8 @@
 import { useEffect } from "react"
 
-import { AUTOMATION_FEATURE } from "@/acp/controls"
+import { HOOK_FEATURE } from "@/acp/controls"
 import { useKept } from "@/lib/use-kept"
-import { automationsKey, chatOpenFor, sessionFeatures, useApp, type AppState } from "@/store"
+import { hooksKey, chatOpenFor, sessionFeatures, useApp, type AppState } from "@/store"
 
 import { activityOf, type Activity } from "./activity"
 import { LIST_FEATURE } from "./model"
@@ -14,14 +14,14 @@ function answers(state: AppState, sessionId: string, feature: string): boolean {
 }
 
 /** What `sessionId` runs and waits on, reading its task list again as its
- * tasks change and its automations once each turn settles. */
+ * tasks change and its hooks once each turn settles. */
 export function useActivity(sessionId: string): Activity {
   const lists = useApp((state) => answers(state, sessionId, LIST_FEATURE))
   useTaskList(sessionId, lists)
-  const automations = useApp((state) => (answers(state, sessionId, AUTOMATION_FEATURE) ? automationsKey(state, sessionId) : null))
-  const readAutomations = useApp((state) => state.readAutomations)
+  const hooks = useApp((state) => (answers(state, sessionId, HOOK_FEATURE) ? hooksKey(state, sessionId) : null))
+  const readHooks = useApp((state) => state.readHooks)
   useEffect(() => {
-    if (automations !== null) void readAutomations(sessionId)
-  }, [automations, readAutomations, sessionId])
+    if (hooks !== null) void readHooks(sessionId)
+  }, [hooks, readHooks, sessionId])
   return useApp(useKept((state) => activityOf(state, sessionId, state.taskLists[sessionId] ?? null)))
 }

@@ -5,9 +5,10 @@
 pub mod active_endpoint;
 pub mod agents;
 pub mod anchored;
+pub mod apps;
 pub mod auth;
 #[path = "sessions/automation.rs"]
-pub mod automation;
+mod automation;
 #[path = "sessions/autopilot.rs"]
 pub mod autopilot;
 pub mod background;
@@ -29,7 +30,6 @@ pub mod credentials;
 pub mod decision_log;
 pub mod decisions;
 pub mod deferred;
-pub mod digest_trust;
 pub mod embeddings;
 #[path = "sessions/engine_decisions.rs"]
 pub mod engine_decisions;
@@ -37,6 +37,8 @@ pub mod fault;
 #[path = "sessions/goal_log.rs"]
 pub mod goal_log;
 pub mod history_search;
+#[path = "sessions/hooks.rs"]
+pub mod hooks;
 pub mod id;
 pub mod images;
 pub mod init_lua_trust;

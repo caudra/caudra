@@ -3,6 +3,7 @@
 pub mod agent;
 pub mod answers;
 pub use answers::AnswerBroker;
+pub mod apps;
 pub mod background;
 mod background_reminder;
 pub use background_reminder::BackgroundReminderContext;
@@ -20,8 +21,8 @@ pub mod history;
 pub mod learning;
 pub mod mailbox;
 pub mod mcp;
-pub mod media_diff;
 mod media;
+pub mod media_diff;
 pub use media::load_stored_media;
 pub mod memory;
 pub mod origin_capture;
@@ -92,8 +93,8 @@ pub mod tracked;
 pub use tracked::Tracked;
 pub mod tools;
 pub use tools::ToolFilter;
-pub mod automation;
 pub mod autopilot;
+pub mod hooks;
 pub mod types;
 pub mod worktree;
 pub use stored_session::{

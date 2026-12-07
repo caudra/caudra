@@ -3,7 +3,6 @@ use caudra_highlight::Highlighter;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use serde::de::IgnoredAny;
-use std::ops::Range;
 
 const JSON_TOKEN: &str = "json";
 const MAX_LINE_BYTES: usize = 16 * 1024;
@@ -50,21 +49,6 @@ pub(crate) fn line(value: &str) -> Line<'static> {
 /// a document of any size paints in one linear pass.
 pub(crate) fn themed_line(value: &str) -> Line<'static> {
     line_with_budget(value, usize::MAX, Scalars::Themed)
-}
-
-pub(crate) fn overlays(value: &str) -> Vec<(Range<usize>, Style)> {
-    let end = value.floor_char_boundary(value.len().min(MAX_LINE_BYTES));
-    let mut start = 0;
-    line(&value[..end])
-        .spans
-        .into_iter()
-        .filter_map(|span| {
-            let end = start + span.content.chars().count();
-            let range = start..end;
-            start = end;
-            (span.style != Style::default()).then_some((range, span.style))
-        })
-        .collect()
 }
 
 fn line_with_budget(value: &str, budget: usize, scalars: Scalars) -> Line<'static> {
@@ -146,7 +130,7 @@ fn line_with_budget(value: &str, budget: usize, scalars: Scalars) -> Line<'stati
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_LINE_BYTES, line, overlays, scalar_spans, themed_line};
+    use super::{MAX_LINE_BYTES, line, scalar_spans, themed_line};
     use crate::highlight::refresh_syntax_theme;
     use crate::theme::{self, Theme};
     use ratatui::style::Style;
@@ -261,19 +245,6 @@ mod tests {
         let rendered = line(&value);
         assert_eq!(rendered.to_string(), value);
         assert_eq!(rendered.spans.last().unwrap().style, Style::default());
-    }
-
-    #[test]
-    fn editor_overlays_never_cover_an_unbounded_plain_tail() {
-        let prefix = "{\"large\": \"";
-        let value = format!("{prefix}{}\"}}", "界".repeat(MAX_LINE_BYTES));
-        let painted = overlays(&value);
-        assert!(!painted.is_empty());
-        assert!(painted.iter().all(|(range, _)| range.end <= MAX_LINE_BYTES));
-        assert_eq!(
-            painted,
-            overlays(&value[..value.floor_char_boundary(MAX_LINE_BYTES)])
-        );
     }
 
     #[test]

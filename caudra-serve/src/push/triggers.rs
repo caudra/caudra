@@ -19,6 +19,7 @@ use caudra_terminal_host::status::{BlockKind, PaneState};
 use jiff::Timestamp;
 use serde::Serialize;
 use serde_json::Value;
+use tokio::sync::mpsc::Receiver;
 use tokio::sync::watch;
 use tokio::task;
 use tokio::time;
@@ -26,6 +27,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::ledger::{About, Ledger, Raised, Recipient, Stamp, Wait};
 use super::live::{LIVE_BUDGET_BYTES, wake_at};
+use super::notices::{self, AppNotice};
 use super::quiet::{Collected, Digests, Verdict, verdict};
 use super::reviews::{self, REVIEW_ID, Reviews};
 use super::{Delivery, Live, Message, Registration, Timing, Topic, Urgency, WebPush};
@@ -74,6 +76,7 @@ pub(super) const FINISHED_BODY: &str = "Finished its turn";
 const FAILED_BODY: &str = "Stopped with an error";
 pub(super) const REVIEW_BODY: &str = "Waits for your review";
 pub(super) const BROWSER_BODY: &str = "Waits for you in the browser";
+const APP_BODY: &str = "From an app";
 /// One per device, so a newer digest replaces the one in the shade.
 pub(super) const DIGEST_ID: &str = "digest";
 pub(super) const DIGEST_URL: &str = "/";
@@ -100,6 +103,8 @@ pub(crate) enum Alert {
     Review,
     /// A run in the built-in browser stopped for the user, as for a human check.
     Browser,
+    /// An app's trigger handler tells the user something.
+    App,
 }
 
 impl Alert {
@@ -136,6 +141,7 @@ impl Alert {
             Self::Failed => FAILED_BODY,
             Self::Review => REVIEW_BODY,
             Self::Browser => BROWSER_BODY,
+            Self::App => APP_BODY,
         }
     }
 }
@@ -241,7 +247,7 @@ impl Budget {
             | Alert::Secret
             | Alert::Review
             | Alert::Browser => Self::Ask,
-            Alert::Finished | Alert::Failed => Self::Routine,
+            Alert::Finished | Alert::Failed | Alert::App => Self::Routine,
         }
     }
 
@@ -535,6 +541,8 @@ pub(super) enum Subject {
     },
     /// What waits in the hub's inbox.
     Review,
+    /// One notification of an app, by its key.
+    App(String),
 }
 
 impl Subject {
@@ -558,6 +566,9 @@ impl Subject {
                 verdict(&policy, setting, alert, now)
             }
             Self::Review => Verdict::Send { quiet: false },
+            Self::App(_) => Verdict::Send {
+                quiet: settings.device_policy(device).quiet_until(now).is_some(),
+            },
         }
     }
 }
@@ -610,8 +621,8 @@ impl Drop for PendingDelivery {
 }
 
 impl Notifier {
-    pub(crate) fn start(self, stop: CancellationToken) {
-        tokio::spawn(Arc::new(self).run(stop));
+    pub(crate) fn start(self, notices: Receiver<AppNotice>, stop: CancellationToken) {
+        tokio::spawn(Arc::new(self).run(notices, stop));
     }
 
     /// The server's own sessions alert on every change their host told,
@@ -619,8 +630,8 @@ impl Notifier {
     /// it is now, so they alert on what changed between two wake-ups. A
     /// turn tells it finished once the session rested for [`FINISH_GRACE`]
     /// with no subagent or shell running. The inbox is read once it settles
-    /// after a change.
-    async fn run(self: Arc<Self>, stop: CancellationToken) {
+    /// after a change. Apps' notifications go out as they arrive.
+    async fn run(self: Arc<Self>, mut notices: Receiver<AppNotice>, stop: CancellationToken) {
         let mut linked = self.linked();
         let mut deferred = Deferred::default();
         let mut reviews = Reviews::new(Instant::now());
@@ -629,6 +640,7 @@ impl Notifier {
         let mut tabs = self.browsers.tabs_changes();
         let mut told = Told::new();
         let mut asking = Asking::default();
+        let mut noticed: u64 = 0;
         loop {
             let wake = [
                 deferred.wakes(),
@@ -655,6 +667,10 @@ impl Notifier {
                         let raised = self.raise(session, node(&session), Alert::Browser);
                         self.alert(session, node(&session), Alert::Browser, raised, &mut outbox, &stop);
                     }
+                }
+                Some(notice) = notices.recv() => {
+                    noticed += 1;
+                    self.push_notice(&notice, noticed, &mut outbox, &stop);
                 }
                 () = stop.cancelled() => break,
             }
@@ -832,6 +848,36 @@ impl Notifier {
         );
     }
 
+    /// Pushes the `number`th notification of an app to each device that takes pushes, within
+    /// its rate.
+    fn push_notice(
+        self: &Arc<Self>,
+        notice: &AppNotice,
+        number: u64,
+        outbox: &mut Outbox,
+        stop: &CancellationToken,
+    ) {
+        let key = notice.key(number);
+        let subject = Subject::App(key.clone());
+        let raised = self
+            .push
+            .ledger
+            .book()
+            .raise(&subject, Alert::App, Timestamp::now());
+        let recipients = self.recipients(&subject, Alert::App, outbox, stop);
+        tracing::info!(app = %notice.app, devices = recipients.len(), "pushing an app's notification");
+        let topic = Topic::of(&key);
+        let notice = notice.clone();
+        self.deliver_all(
+            recipients,
+            subject,
+            Alert::App,
+            &raised,
+            move |stamp, quiet| notices::payload(&notice, &key, stamp, quiet),
+            topic,
+        );
+    }
+
     /// Browsers check for a focused tab when they receive the alert.
     fn alert(
         self: &Arc<Self>,
@@ -912,7 +958,7 @@ impl Notifier {
             Subject::Session { node, session } => {
                 self.live.receives_end(device, node, *session, now)
             }
-            Subject::Review => false,
+            Subject::Review | Subject::App(_) => false,
         };
         subscribed
             .into_iter()

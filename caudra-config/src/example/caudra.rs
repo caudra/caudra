@@ -1,3 +1,4 @@
+use crate::apps::{APPS_TABLE, AppsConfig};
 use crate::browser::{BROWSER_TABLE, BrowserConfig};
 use crate::code_intel::{CODE_INTEL_TABLE, CodeIntelConfig};
 use crate::config_file::{CONFIG_FILE, CONFIG_VERSION};
@@ -14,7 +15,7 @@ use crate::shell_env::ShellEnvConfig;
 use crate::steering::{SteeringConfig, SteeringRule, SteeringRulesConfig};
 use crate::websearch::{WEBSEARCH_KEY, WebsearchBackendName, WebsearchConfig};
 use crate::{
-    AgentConfig, AutomationsConfig, AutopilotConfig, ConfigValue, DEFAULT_BUILTINS, LinkConfig,
+    AgentConfig, AutopilotConfig, ConfigValue, DEFAULT_BUILTINS, HooksConfig, LinkConfig,
     MIN_TOOL_OUTPUT_LINES, MessagingConfig, NATIVE_PLUGIN_OPTIONS, ProviderConfig, RetentionConfig,
     ServeConfig, SnapshotsConfig, StorageConfig, TOP_LEVEL_FIELDS, TelemetryConfig,
     ToolOutputLines, UiConfig, WebConfig, WorktreesConfig,
@@ -29,7 +30,7 @@ const USAGE: &str = "To change a setting, copy its line into your caudra.toml un
      [table] header, remove the \"#\", and set your value. A value in angle brackets, such as \
      <string>, marks a setting that has no default.";
 const PROJECT_SCOPE: &str = "A project .caudra/caudra.toml takes the same settings, except \
-     [experimental], [automations], [agent.shell_env], [images], [web], [websearch], [browser], \
+     [experimental], [hooks], [agent.shell_env], [images], [web], [websearch], [browser], \
      [link], [memory], and the ones marked global-only.";
 const SHELL_ENV_ABOUT: &str = "Variables local shell commands receive beyond the fixed \
      allowlist. Only the global caudra.toml may hold this table.";
@@ -57,7 +58,9 @@ const DECISION_FEATURES_ABOUT: &str = "`off` turns a feature off, `shadow` colle
 const THRESHOLDS_ABOUT: &str = "Probabilities between 0 and 1. Flags trigger at or above their \
      threshold, goal prescreening skips at or below its own, and enforcing rerank features \
      prune or demote candidates below the relevance floor.";
-const AUTOMATIONS_ABOUT: &str = "Limits for automations, which need `automations = true` under \
+const HOOKS_ABOUT: &str = "Limits for hooks, which need `hooks = true` under \
+     [experimental]. Only the global caudra.toml may hold this table.";
+const APPS_ABOUT: &str = "Limits on one call of an app's tool, which need `apps = true` under \
      [experimental]. Only the global caudra.toml may hold this table.";
 const WEBSEARCH_ABOUT: &str = "Backends of the websearch tool. Only the global caudra.toml may \
      hold this table and its backend tables, because they hold credentials and decide where \
@@ -196,11 +199,8 @@ fn tables() -> Vec<Table> {
             DecisionThresholds::FIELDS,
         )
         .about(THRESHOLDS_ABOUT),
-        Table::of(
-            Header::Fixed("automations".into()),
-            AutomationsConfig::FIELDS,
-        )
-        .about(AUTOMATIONS_ABOUT),
+        Table::of(Header::Fixed("hooks".into()), HooksConfig::FIELDS).about(HOOKS_ABOUT),
+        Table::of(Header::Fixed(APPS_TABLE.into()), AppsConfig::FIELDS).about(APPS_ABOUT),
         Table::of(Header::Fixed("autopilot".into()), AutopilotConfig::FIELDS)
             .about(AUTOPILOT_ABOUT),
         Table::of(Header::Fixed("web".into()), WebConfig::FIELDS).about(WEB_ABOUT),
@@ -325,7 +325,7 @@ mod tests {
                 &config.storage,
                 &config.telemetry,
                 &config.worktrees,
-                &config.automations,
+                &config.hooks,
                 (&config.web, &config.websearch),
                 &config.decisions,
                 &config.plugins,
@@ -361,7 +361,7 @@ mod tests {
             &config.agent,
             &config.provider,
             &config.storage,
-            &config.automations,
+            &config.hooks,
             &config.web,
             &config.decisions,
         );
@@ -370,7 +370,7 @@ mod tests {
             &defaults.agent,
             &defaults.provider,
             &defaults.storage,
-            &defaults.automations,
+            &defaults.hooks,
             &defaults.web,
             &defaults.decisions,
         );

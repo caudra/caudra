@@ -22,8 +22,8 @@ use crate::context::RequestPrefix;
 use crate::mentions::Mention;
 use crate::tools::profile_policy::PLAN_TOOL_NAME;
 use crate::tools::{
-    AUTOMATION_TOOL_NAME, BATCH_TOOL_NAME, FILE_GLOB_TOOL_NAME, FILE_GREP_TOOL_NAME,
-    FILE_INDEX_TOOL_NAME, FILE_READ_TOOL_NAME, MEMORY_TOOL_NAME, SHELL_TOOL_NAME, SKILL_TOOL_NAME,
+    BATCH_TOOL_NAME, FILE_GLOB_TOOL_NAME, FILE_GREP_TOOL_NAME, FILE_INDEX_TOOL_NAME,
+    FILE_READ_TOOL_NAME, MEMORY_TOOL_NAME, SHELL_TOOL_NAME, SKILL_TOOL_NAME,
     SOURCE_CODE_CONTEXT_TOOL_NAME, SOURCE_CODE_REFS_TOOL_NAME, TASK_CONTROL_TOOL_NAME,
     TOOL_OUTPUT_TOOL_NAME, ToolContext, ToolFilter, VIEW_IMAGE_TOOL_NAME, WEBFETCH_TOOL_NAME,
     WEBSEARCH_TOOL_NAME,
@@ -53,8 +53,8 @@ pub use thread::{AsideThread, ConversationMark, final_answer, message_text};
 
 /// What a side question may call. Each call is also held to calls whose own
 /// effect is a read when it runs, so `shell`, `code`, `task_control`, `memory`
-/// and `plan` reach only their reads. `automation` is never declared: `code`'s
-/// `automation` module calls it. The `host` module's `execution_environment`
+/// and `plan` reach only their reads. `hook` is never declared: `code`'s
+/// `hook` module calls it. The `host` module's `execution_environment`
 /// is not here: its probes can refresh credentials or run sudo policy hooks,
 /// so it is no pure read.
 pub const ASIDE_TOOLS: &[&str] = &[
@@ -75,7 +75,6 @@ pub const ASIDE_TOOLS: &[&str] = &[
     TASK_CONTROL_TOOL_NAME,
     MEMORY_TOOL_NAME,
     PLAN_TOOL_NAME,
-    AUTOMATION_TOOL_NAME,
 ];
 /// Tool calls one side question may make, each call a `code` snippet makes on
 /// the host among them. Past them, its calls are refused with

@@ -553,7 +553,7 @@ impl App {
     }
 
     /// Ends a compaction between runs that something other than the app called off on an error,
-    /// as the tab always saw it end, so its notifications, automations and `TurnError` handlers
+    /// as the tab always saw it end, so its notifications, hooks and `TurnError` handlers
     /// see a failure rather than a stop the user asked for.
     fn settle_cancelled_compaction(&mut self, envelope: &mut Envelope) {
         if !at_top_level(envelope) || envelope.run_id != self.run_id {
@@ -694,7 +694,7 @@ impl App {
             unsent_subagent_messages: unsent_steers,
             thinking: Some(state.thinking.clone().into()),
             fast: state.fast,
-            // `SessionRecord::keep_runtime` fills these four and the automations.
+            // `SessionRecord::keep_runtime` fills these four and the hooks.
             active_goal: None,
             goal_result: None,
             goal_continuation_limit: None,
@@ -710,14 +710,14 @@ impl App {
             peer_controls: peer
                 .map(|peer| peer.controls())
                 .or_else(|| state.session.meta.peer_controls.clone()),
-            automations: state.session.meta.automations.clone(),
+            hooks: state.session.meta.hooks.clone(),
             unrecorded: state.session.meta.unrecorded.clone(),
             record_coverage: state.session.meta.record_coverage.clone(),
             open_run: state.session.meta.open_run.clone(),
             sheet_seen: state.session.meta.sheet_seen.clone(),
             drawing_seen: state.session.meta.drawing_seen.clone(),
         };
-        SessionRecord::keep_runtime(&mut meta, &state.goal, self.automation_handle());
+        SessionRecord::keep_runtime(&mut meta, &state.goal, self.hook_handle());
         if let Some(snapshot) = self.conversation_permissions.published() {
             let snapshot = snapshot.load();
             if let Err(error) = snapshot.apply_to_meta(state.session.id, &mut meta) {

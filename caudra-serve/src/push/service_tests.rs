@@ -57,8 +57,8 @@ use super::triggers::{
 };
 use super::vapid::KEY_DIRECTORY;
 use super::{
-    AES128GCM, Live, LiveNotifier, Notifier, Registration, TOPIC, TTL, Topic, URGENCY,
-    URGENCY_HIGH, URGENCY_NORMAL, WebPush,
+    AES128GCM, AppNotice, AppNotices, Live, LiveNotifier, Notifier, Registration, TOPIC, TTL,
+    Topic, URGENCY, URGENCY_HIGH, URGENCY_NORMAL, WebPush,
 };
 use crate::Access;
 use crate::acp_socket::{SOCKET_LIMITS, Sockets};
@@ -68,7 +68,9 @@ use crate::devices::{DEVICES_PATH, DeviceId, Devices};
 use crate::events::{Activity, StatusFeed};
 use crate::instance::SERVE_DIRECTORY;
 use crate::node::SELF_NODE;
-use crate::notification_policy::{NOTIFICATIONS_PATH, SESSION_NOTIFICATIONS_PATH, SessionPolicy};
+use crate::notification_policy::{
+    DevicePolicy, NOTIFICATIONS_PATH, SESSION_NOTIFICATIONS_PATH, SessionPolicy,
+};
 use crate::test_server::{TestServer, echo, no_status, projects_of};
 use caudra_proxy::tls::crypto_provider;
 
@@ -158,6 +160,12 @@ const RESOLVED_FIELD: &str = "resolved";
 const PAYLOAD_FIELD: &str = "payload";
 const PERMISSION_ALERT: &str = "permission";
 const FAILED_ALERT: &str = "failed";
+const APP_ALERT: &str = "app";
+const NOTICE_APP: &str = "ci";
+const NOTICE_TITLE: &str = "main";
+const NOTICE_HEADLINE: &str = "ci · main";
+const NOTICE_TEXT: &str = "main is green again\nAll 3 checks passed.";
+const NOTICE_URL: &str = "caudra://app/ci";
 const AFTER_QUERY: &str = "after";
 const SECOND_DEVICE_PATH: &str = "/second";
 /// Every change is sent at once, and a turn ends soon after it rests.
@@ -1274,6 +1282,7 @@ struct Rig {
     sockets: Arc<Sockets>,
     settings: Arc<DeviceSessions>,
     live: Arc<Live>,
+    notices: AppNotices,
     runtime: Runtime,
 }
 
@@ -1302,6 +1311,7 @@ impl Rig {
             Timestamp::now,
         ));
         let _context = runtime.enter();
+        let (notices, waiting) = AppNotices::channel();
         Notifier {
             host: echo(),
             live: Arc::clone(&live),
@@ -1313,13 +1323,14 @@ impl Rig {
             links: None,
             browsers: projects_of(&server.state_dir).browsers(),
         }
-        .start(stop.clone());
+        .start(waiting, stop.clone());
         Self {
             push,
             devices: Arc::clone(server.server.auth.devices()),
             sockets,
             settings,
             live,
+            notices,
             runtime,
         }
     }
@@ -1462,6 +1473,49 @@ fn nothing_is_logged_for_a_device_an_alert_skips(skipped: Skipped) {
     assert!(rig.logged(&skipping).is_empty());
     assert_eq!(rig.logged(&reached), [(json!(PERMISSION_ALERT), false)]);
     assert!(service.received.try_recv().is_err());
+    stop.cancel();
+}
+
+#[test_case(false ; "loud")]
+#[test_case(true ; "in_quiet_hours")]
+fn an_apps_notice_reaches_each_device_under_the_apps_name(quiet: bool) {
+    let service = PushService::start(Vec::new());
+    let server = TestServer::start();
+    let feed = no_status();
+    let stop = CancellationToken::new();
+    let rig = Rig::start(&server, &service, &feed, &stop);
+    let (device, subscriber) = subscribed_device(&server, &service.endpoint);
+    if quiet {
+        let policy: DevicePolicy =
+            serde_json::from_value(json!({QUIET_HOURS_FIELD: quiet_hours_around_now()})).unwrap();
+        rig.settings
+            .set_policy(device.clone(), policy, Timestamp::now(), |_| true)
+            .unwrap();
+    }
+
+    rig.notices
+        .send(AppNotice {
+            app: NOTICE_APP.to_owned(),
+            title: Some(NOTICE_TITLE.to_owned()),
+            text: NOTICE_TEXT.to_owned(),
+        })
+        .unwrap();
+
+    let pushed = service.received.recv_timeout(WAIT).expect(NO_PUSH);
+    let urgency = if quiet { URGENCY_NORMAL } else { URGENCY_HIGH };
+    assert_eq!(pushed.headers[URGENCY], urgency);
+    let payload = subscriber.read(&pushed);
+    assert_eq!(
+        [TITLE_FIELD, BODY_FIELD, URL_FIELD, ALERT_FIELD].map(|field| payload[field].clone()),
+        [
+            json!(NOTICE_HEADLINE),
+            json!(NOTICE_TEXT),
+            json!(NOTICE_URL),
+            json!(APP_ALERT)
+        ]
+    );
+    assert_eq!(payload[QUIET_FIELD].as_bool().unwrap_or_default(), quiet);
+    assert_eq!(rig.logged(&device), [(json!(APP_ALERT), false)]);
     stop.cancel();
 }
 

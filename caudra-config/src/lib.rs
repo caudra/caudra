@@ -22,6 +22,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map as JsonMap, Value as JsonValue};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
+use toml_edit::{Array as TomlArray, Item as TomlItem, Value as TomlValue};
 use tracing::warn;
 use url::Url;
 
@@ -36,7 +37,7 @@ use crate::websearch::WebsearchConfig;
 pub const PROJECT_DIR: &str = ".caudra";
 const PERMISSIONS_FILE: &str = "permissions.toml";
 const ENV_FILE: &str = ".env";
-pub const PERMISSIONS_VERSION: u32 = 3;
+pub const PERMISSIONS_VERSION: u32 = 4;
 pub const PERMISSIONS_FORMAT: ConfigFormat = ConfigFormat {
     file: PERMISSIONS_FILE,
     latest: PERMISSIONS_VERSION,
@@ -51,11 +52,27 @@ pub const PERMISSIONS_FORMAT: ConfigFormat = ConfigFormat {
             why: None,
             apply: upgrade_permissions_from_2,
         },
+        Step {
+            from: 3,
+            why: Some(HOOKS_RENAMED),
+            apply: upgrade_permissions_from_3,
+        },
     ],
     requires_version: false,
 };
 const PYTHON_EXECUTION_RENAMED: &str = "the `python_execution` tool is now `code`";
 const BASH_RENAMED: &str = "the `bash` tool is now `shell`";
+const HOOKS_RENAMED: &str = "automations are now hooks, which the `code` tool arms: arming \
+     `<name>` is its scope `hook:<name>`, and listing or disarming one asks nothing";
+const AUTOMATION_TOOL: &str = "automation";
+const ALLOW: &str = "allow";
+const RULE_LISTS: [&str; 3] = [ALLOW, "ask", DENY];
+const AUTOMATION_ARM_SCOPE: &str = "arm:";
+const HOOK_ARM_SCOPE: &str = "hook:";
+const ANY_SCOPE: &str = "*";
+const ANY_HOOK_SCOPE: &str = "hook:*";
+const DEFAULT_KEY: &str = "default";
+const DENY: &str = "deny";
 const SHELL_PERMISSION_TOOLS: &[&str] = &["bash", "shell"];
 const UNSET_DEFAULT: &str = "unset";
 const REQUIRED_DEFAULT: &str = "required";
@@ -88,7 +105,8 @@ const DEFAULT_ALWAYS_COLLAPSED: &[&str] = &[
     "execution_environment",
     "list_sessions",
     "read_topic",
-    "automation",
+    "hooks.list",
+    "hooks.history",
     MEMORY_READ_ENTRY,
     PLAN_READ_ENTRY,
     TASK_CONTROL_READ_ENTRY,
@@ -107,6 +125,7 @@ pub const READ_ENTRIES: &[(&str, &str)] = &[
 static PROJECT_ENV_FALLBACKS: Mutex<Option<HashMap<String, Option<String>>>> = Mutex::new(None);
 static ENV_FILE_KEYS: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 
+pub mod apps;
 pub mod atomic_file;
 pub mod browser;
 pub mod code_intel;
@@ -143,6 +162,7 @@ pub mod toml_document;
 pub mod web;
 pub mod websearch;
 
+pub use apps::{AppsConfig, AppsFileConfig};
 pub use browser::BrowserConfig;
 pub use caudra_proxy::{ProxyEnv, ProxyRoute, client, user_agent};
 pub use code_intel::{CodeIntelConfig, CodeIntelFileConfig, EditFeedback};
@@ -191,7 +211,7 @@ const TASK_SYNC_REQUIRED: &str =
     "this session cannot run background tasks; omit background or set it to false";
 pub const SHELL_SYNC_REQUIRED: &str =
     "this session cannot run background shell commands; omit background or set it to false";
-pub const CODE_REQUIRED: &str = "`code` cannot be disabled: it hosts the `image`, `host`, `automation`, `history`, `mcp` and `decisions` modules; turn off a module's tool group instead (`images`, `execution`, `delegation`)";
+pub const CODE_REQUIRED: &str = "`code` cannot be disabled: it hosts the `image`, `host`, `hooks`, `history`, `mcp` and `decisions` modules; turn off a module's tool group instead (`images`, `execution`, `delegation`)";
 /// Windows that already exclude output need less held back, since the reserve
 /// only has to absorb estimation drift rather than a whole response.
 pub const DEFAULT_INPUT_BUDGET_COMPACTION_BUFFER: CompactionBuffer = CompactionBuffer::Percent(10);
@@ -247,9 +267,9 @@ pub const MIN_STREAM_TIMEOUT_SECS: u64 = 10;
 /// Off by default: writing Caudra plugins is a niche task, and the skill's
 /// entry costs description tokens in every session that never writes one.
 pub const DEFAULT_SKILL_PLUGIN_DEV: bool = false;
-/// On by default: the skill is how the model learns to write an automation,
-/// and it stays out of the catalog until `experimental.automations` is on.
-pub const DEFAULT_SKILL_AUTOMATION_DEV: bool = true;
+/// On by default: the skill is how the model learns to write a hook, and it
+/// stays out of the catalog until `experimental.hooks` is on.
+pub const DEFAULT_SKILL_HOOKS: bool = true;
 /// On by default: questions about Caudra itself are common, the catalog entry
 /// is one line, and the pages load a section at a time only when asked for.
 pub const DEFAULT_SKILL_DOCS: bool = true;
@@ -273,7 +293,7 @@ pub const DEFAULT_SKILL_EMIL: bool = false;
 /// suggestions name a single skill only when a request matches it.
 pub const DEFAULT_SKILL_KNOWLEDGE_WORK: bool = true;
 const SKILL_PLUGIN_DEV_FIELD: &str = "plugin_dev";
-const SKILL_AUTOMATION_DEV_FIELD: &str = "automation_dev";
+const SKILL_HOOKS_FIELD: &str = "hooks";
 const SKILL_DOCS_FIELD: &str = "docs";
 const SKILL_TYPST_FIELD: &str = "typst";
 const SKILL_SLIDE_DECKS_FIELD: &str = "slide_decks";
@@ -283,7 +303,7 @@ const SKILL_EMIL_FIELD: &str = "emil";
 const SKILL_KNOWLEDGE_WORK_FIELD: &str = "knowledge_work";
 const SKILL_FIELDS: [&str; 9] = [
     SKILL_PLUGIN_DEV_FIELD,
-    SKILL_AUTOMATION_DEV_FIELD,
+    SKILL_HOOKS_FIELD,
     SKILL_DOCS_FIELD,
     SKILL_TYPST_FIELD,
     SKILL_SLIDE_DECKS_FIELD,
@@ -301,16 +321,19 @@ pub const MIN_INDEX_MAX_FILE_SIZE_MB: usize = 1;
 /// Workcell briefly holds the input bytes and parser-owned source together,
 /// so this caps those two buffers at 32 MiB before tree allocation.
 pub const MAX_INDEX_MAX_FILE_SIZE_MB: usize = 16;
-const AUTOMATIONS_SECTION: &str = "automations";
+const HOOKS_SECTION: &str = "hooks";
 const TURNS_PER_HOUR_FIELD: &str = "turns_per_hour";
 const MAX_UNATTENDED_TURNS_FIELD: &str = "max_unattended_turns";
-const ALLOW_PRIVATE_NETWORK_FIELD: &str = "allow_private_network";
-pub const DEFAULT_AUTOMATION_TURNS_PER_HOUR: u32 = 20;
-pub const MIN_AUTOMATION_TURNS_PER_HOUR: u32 = 1;
-pub const MAX_AUTOMATION_TURNS_PER_HOUR: u32 = 600;
+const MAX_PER_HOUR_FIELD: &str = "max_per_hour";
+pub const DEFAULT_HOOK_MAX_PER_HOUR: u32 = 12;
+pub const MIN_HOOK_MAX_PER_HOUR: u32 = 1;
+pub const MAX_HOOK_MAX_PER_HOUR: u32 = 600;
+pub const DEFAULT_HOOK_TURNS_PER_HOUR: u32 = 6;
+pub const MIN_HOOK_TURNS_PER_HOUR: u32 = 1;
+pub const MAX_HOOK_TURNS_PER_HOUR: u32 = 600;
 pub const MIN_MAX_UNATTENDED_TURNS: u32 = 1;
 pub const MAX_MAX_UNATTENDED_TURNS: u32 = 10_000;
-pub const DEFAULT_ALLOW_PRIVATE_NETWORK: bool = false;
+pub const DEFAULT_HOOK_MAX_UNATTENDED_TURNS: u32 = 3;
 const AUTOPILOT_SECTION: &str = "autopilot";
 const MAX_CONTINUATIONS_FIELD: &str = "max_continuations";
 const MAX_COST_FIELD: &str = "max_cost";
@@ -380,14 +403,14 @@ pub const SKILL_OPTIONS: &[ConfigField] = &[
         ..ConfigField::SHARED
     },
     ConfigField {
-        name: SKILL_AUTOMATION_DEV_FIELD,
+        name: SKILL_HOOKS_FIELD,
         ty: "boolean",
-        default: ConfigValue::Bool(DEFAULT_SKILL_AUTOMATION_DEV),
+        default: ConfigValue::Bool(DEFAULT_SKILL_HOOKS),
         min: None,
         max: None,
         env: None,
         choices: &[],
-        description: "Offer the builtin caudra-automation-dev skill for writing automations. Needs `experimental.automations`.",
+        description: "Offer the builtin caudra-hooks skill for writing hooks. Needs `experimental.hooks`.",
         ..ConfigField::SHARED
     },
     ConfigField {
@@ -506,7 +529,6 @@ pub const NATIVE_PLUGIN_OPTIONS: &[(&str, &[ConfigField])] = &[
 /// Caudra's own native tools: session-shaped work, orchestration, and the
 /// interactive surfaces. Workcell owns everything protocol-neutral.
 pub const CAUDRA_NATIVE_TOOL_NAMES: &[&str] = &[
-    "automation",
     "batch",
     "browser",
     "code",
@@ -578,7 +600,6 @@ pub const CODE_HOSTED_TOOLS: &[&str] = &[
     "pdf",
     "docs",
     "execution_environment",
-    "automation",
     "list_sessions",
     "send_message",
     "publish_message",
@@ -837,10 +858,10 @@ pub enum ConfigError {
     ProjectPermissionMode(&'static str),
     #[error("invalid project config: {0} is global-only; every project shares one message history")]
     ProjectMessageHistory(&'static str),
-    #[error(
-        "invalid project config: [automations] is global-only; move it to the global caudra.toml"
-    )]
-    ProjectAutomations,
+    #[error("invalid project config: [hooks] is global-only; move it to the global caudra.toml")]
+    ProjectHooks,
+    #[error("invalid project config: [apps] is global-only; move it to the global caudra.toml")]
+    ProjectApps,
     #[error(
         "invalid project config: [autopilot] is global-only; move it to the global caudra.toml"
     )]
@@ -1027,7 +1048,10 @@ pub struct RawConfig {
     pub project_message_history_override: Option<&'static str>,
     #[serde(skip)]
     #[doc(hidden)]
-    pub project_automations_override: bool,
+    pub project_hooks_override: bool,
+    #[serde(skip)]
+    #[doc(hidden)]
+    pub project_apps_override: bool,
     #[serde(skip)]
     #[doc(hidden)]
     pub project_autopilot_override: bool,
@@ -1080,9 +1104,12 @@ pub struct RawConfig {
     /// `Some` for any `[browser]` table, even an empty one, so a project layer
     /// that holds one is refused.
     pub browser: Option<BrowserConfig>,
-    /// `Some` for any `[automations]` table, even an empty one, so a project
+    /// `Some` for any `[hooks]` table, even an empty one, so a project
     /// layer that holds one is refused.
-    pub automations: Option<AutomationsFileConfig>,
+    pub hooks: Option<HooksFileConfig>,
+    /// `Some` for any `[apps]` table, even an empty one, so a project layer
+    /// that holds one is refused.
+    pub apps: Option<AppsFileConfig>,
     /// `Some` for any `[autopilot]` table, even an empty one, so a project
     /// layer that holds one is refused.
     pub autopilot: Option<AutopilotFileConfig>,
@@ -1119,8 +1146,8 @@ impl RawConfig {
             .or(overlay.project_permission_mode_override)
             .or(overlay.always_yolo.map(|_| "always_yolo"))
             .or(overlay.always_auto.map(|_| "always_auto"));
-        self.project_automations_override |=
-            overlay.project_automations_override || overlay.automations.is_some();
+        self.project_hooks_override |= overlay.project_hooks_override || overlay.hooks.is_some();
+        self.project_apps_override |= overlay.project_apps_override || overlay.apps.is_some();
         self.project_autopilot_override |=
             overlay.project_autopilot_override || overlay.autopilot.is_some();
         self.project_web_override |= overlay.project_web_override || overlay.web.is_some();
@@ -1194,7 +1221,8 @@ impl RawConfig {
         self.project_message_history_override = self
             .project_message_history_override
             .or(overlay.project_message_history_override);
-        self.project_automations_override |= overlay.project_automations_override;
+        self.project_hooks_override |= overlay.project_hooks_override;
+        self.project_apps_override |= overlay.project_apps_override;
         self.project_autopilot_override |= overlay.project_autopilot_override;
         self.project_web_override |= overlay.project_web_override;
         self.project_serve_override |= overlay.project_serve_override;
@@ -1211,8 +1239,11 @@ impl RawConfig {
         if let Some(websearch) = overlay.websearch.take() {
             self.websearch.get_or_insert_default().merge(websearch);
         }
-        if let Some(automations) = overlay.automations.take() {
-            self.automations.get_or_insert_default().merge(automations);
+        if let Some(hooks) = overlay.hooks.take() {
+            self.hooks.get_or_insert_default().merge(hooks);
+        }
+        if let Some(apps) = overlay.apps.take() {
+            self.apps.get_or_insert_default().merge(apps);
         }
         if let Some(autopilot) = overlay.autopilot.take() {
             self.autopilot.get_or_insert_default().merge(autopilot);
@@ -1281,8 +1312,11 @@ impl RawConfig {
         if let Some(field) = self.project_message_history_override {
             return Err(ConfigError::ProjectMessageHistory(field));
         }
-        if self.project_automations_override {
-            return Err(ConfigError::ProjectAutomations);
+        if self.project_hooks_override {
+            return Err(ConfigError::ProjectHooks);
+        }
+        if self.project_apps_override {
+            return Err(ConfigError::ProjectApps);
         }
         if self.project_autopilot_override {
             return Err(ConfigError::ProjectAutopilot);
@@ -1362,7 +1396,8 @@ impl RawConfig {
             storage: StorageConfig::from_file(self.storage),
             telemetry: self.telemetry,
             worktrees: self.worktrees,
-            automations: AutomationsConfig::from_file(self.automations.unwrap_or_default()),
+            hooks: HooksConfig::from_file(self.hooks.unwrap_or_default()),
+            apps: AppsConfig::from_file(self.apps.unwrap_or_default()),
             autopilot: AutopilotConfig::from_file(self.autopilot.unwrap_or_default()),
             web: WebConfig::from_file(self.web.unwrap_or_default())?,
             serve: ServeConfig::from_file(self.serve.unwrap_or_default())?,
@@ -1373,7 +1408,8 @@ impl RawConfig {
             plugins: PluginsConfig::from_plugins(self.plugins),
             websearch,
         };
-        config.automations.validate()?;
+        config.hooks.validate()?;
+        config.apps.validate()?;
         config.autopilot.validate()?;
         // Validate merged steering for every loader, without extending legacy field validation.
         config.agent.steering.validate()?;
@@ -1499,8 +1535,7 @@ impl RawConfig {
     fn builtin_skills(&self) -> Result<BuiltinSkills, ConfigError> {
         Ok(BuiltinSkills {
             plugin_dev: self.skill_flag(SKILL_PLUGIN_DEV_FIELD, DEFAULT_SKILL_PLUGIN_DEV)?,
-            automation_dev: self
-                .skill_flag(SKILL_AUTOMATION_DEV_FIELD, DEFAULT_SKILL_AUTOMATION_DEV)?,
+            hooks: self.skill_flag(SKILL_HOOKS_FIELD, DEFAULT_SKILL_HOOKS)?,
             docs: self.skill_flag(SKILL_DOCS_FIELD, DEFAULT_SKILL_DOCS)?,
             typst: self.skill_flag(SKILL_TYPST_FIELD, DEFAULT_SKILL_TYPST)?,
             slide_decks: self.skill_flag(SKILL_SLIDE_DECKS_FIELD, DEFAULT_SKILL_SLIDE_DECKS)?,
@@ -2409,6 +2444,78 @@ fn upgrade_permissions_from_2(_: &mut Upgrade<'_>) -> Result<(), MigrationError>
     Ok(())
 }
 
+/// Moves the `automation` tool's rules to `code`, which arms hooks under `hook:<name>`. Every
+/// rule becomes a hook rule, so none speaks for other `code` calls: `true` covers every hook,
+/// `default = "deny"` denies every hook, and the other scopes, `default` and `read_only` are
+/// dropped. Beside a `[code]` table the hook rules join its lists. The note above each changed
+/// key names what went.
+fn upgrade_permissions_from_3(upgrade: &mut Upgrade<'_>) -> Result<(), MigrationError> {
+    let Some(automation) = upgrade
+        .document()
+        .get(AUTOMATION_TOOL)
+        .and_then(TomlItem::as_table_like)
+    else {
+        return Ok(());
+    };
+    let denies_by_default = automation.get(DEFAULT_KEY).and_then(TomlItem::as_str) == Some(DENY);
+    for list in RULE_LISTS {
+        upgrade.map_value(&[AUTOMATION_TOOL], list, hook_scopes);
+    }
+    if denies_by_default {
+        upgrade.append_to_array(&[AUTOMATION_TOOL], DENY, ANY_HOOK_SCOPE);
+    }
+    upgrade.retire_key(&[AUTOMATION_TOOL], DEFAULT_KEY);
+    upgrade.retire_key(&[AUTOMATION_TOOL], READ_ONLY_KEY);
+    if !upgrade.document().contains_key(CODE_TOOL_NAME) {
+        return upgrade.rename_key(&[], AUTOMATION_TOOL, CODE_TOOL_NAME);
+    }
+    let allows_hooks = upgrade
+        .document()
+        .get(AUTOMATION_TOOL)
+        .and_then(|automation| automation.get(ALLOW))
+        .and_then(TomlItem::as_array)
+        .is_some_and(|scopes| !scopes.is_empty());
+    if allows_hooks {
+        upgrade.map_value(&[CODE_TOOL_NAME], ALLOW, every_scope_as_list);
+    }
+    for list in RULE_LISTS {
+        upgrade.merge_array(&[AUTOMATION_TOOL], list, &[CODE_TOOL_NAME]);
+    }
+    upgrade.retire_table(&[], AUTOMATION_TOOL);
+    Ok(())
+}
+
+/// `allow = true` as the list it stands for, `["*"]`, so hook scopes can join it: an allow of
+/// every `code` call never arms a hook, so `true` does not cover them.
+fn every_scope_as_list(scopes: &TomlValue) -> Option<TomlValue> {
+    match scopes {
+        TomlValue::Boolean(all) if *all.value() => Some(TomlArray::from_iter([ANY_SCOPE]).into()),
+        _ => None,
+    }
+}
+
+/// The hook scopes of an automation rule list: `true` and `*` cover every hook, `arm:<name>`
+/// becomes `hook:<name>`, the rest is dropped, and `false` lists nothing.
+fn hook_scopes(scopes: &TomlValue) -> Option<TomlValue> {
+    let hook_scope = |scope: &str| match scope {
+        ANY_SCOPE => Some(ANY_HOOK_SCOPE.to_owned()),
+        _ => scope
+            .strip_prefix(AUTOMATION_ARM_SCOPE)
+            .map(|name| format!("{HOOK_ARM_SCOPE}{name}")),
+    };
+    let kept: TomlArray = match scopes {
+        TomlValue::Boolean(all) if *all.value() => TomlArray::from_iter([ANY_HOOK_SCOPE]),
+        TomlValue::Boolean(_) => TomlArray::new(),
+        TomlValue::Array(scopes) => scopes
+            .iter()
+            .filter_map(TomlValue::as_str)
+            .filter_map(hook_scope)
+            .collect(),
+        _ => return None,
+    };
+    Some(kept.into())
+}
+
 impl<'de> Deserialize<'de> for PermissionsFileConfig {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let mut table = toml::Table::deserialize(deserializer)?;
@@ -2718,7 +2825,8 @@ pub struct Config {
     pub storage: StorageConfig,
     pub telemetry: TelemetryConfig,
     pub worktrees: WorktreesConfig,
-    pub automations: AutomationsConfig,
+    pub hooks: HooksConfig,
+    pub apps: AppsConfig,
     pub autopilot: AutopilotConfig,
     pub web: WebConfig,
     pub serve: ServeConfig,
@@ -2858,8 +2966,8 @@ pub struct UiConfig {
     #[config(
         ty = "string[]",
         default = "DEFAULT_ALWAYS_COLLAPSED.iter().map(|t| (*t).to_owned()).collect()",
-        default_doc = "[\"file_read\", \"file_glob\", \"file_grep\", \"file_index\", \"webfetch\", \"source_code_context\", \"source_code_refs\", \"history.search\", \"history.read\", \"history.sessions\", \"tool_output\", \"skill\", \"execution_environment\", \"list_sessions\", \"read_topic\", \"automation\", \"memory_read\", \"plan_read\", \"task_control_read\"]",
-        desc = "Tools whose card never opens on its own: the call stays a single row in every view mode until you click it. A server-qualified name still matches, so `file_read` also covers `mcp_File_read`. A `code` snippet's history calls are named `history.search`, `history.read`, and `history.sessions`, and its `host.environment` call is `execution_environment`. `memory_read`, `plan_read`, and `task_control_read` cover only the calls of `memory`, `plan`, and `task_control` that read, and leave the calls that change something open. The bare tool name covers all of its calls. Set to `[]` to opt out"
+        default_doc = "[\"file_read\", \"file_glob\", \"file_grep\", \"file_index\", \"webfetch\", \"source_code_context\", \"source_code_refs\", \"history.search\", \"history.read\", \"history.sessions\", \"tool_output\", \"skill\", \"execution_environment\", \"list_sessions\", \"read_topic\", \"hooks.list\", \"hooks.history\", \"memory_read\", \"plan_read\", \"task_control_read\"]",
+        desc = "Tools whose card never opens on its own: the call stays a single row in every view mode until you click it. A server-qualified name still matches, so `file_read` also covers `mcp_File_read`. A `code` snippet's history calls are named `history.search`, `history.read`, and `history.sessions`, its hook reads `hooks.list` and `hooks.history`, and its `host.environment` call is `execution_environment`. `memory_read`, `plan_read`, and `task_control_read` cover only the calls of `memory`, `plan`, and `task_control` that read, and leave the calls that change something open. The bare tool name covers all of its calls. Set to `[]` to opt out"
     )]
     pub always_collapsed: Vec<String>,
 
@@ -3070,7 +3178,6 @@ impl ToolOutputLines {
         (
             "other",
             &[
-                "automation",
                 "batch",
                 "browser",
                 "commission",
@@ -3620,7 +3727,7 @@ impl AgentConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct BuiltinSkills {
     pub plugin_dev: bool,
-    pub automation_dev: bool,
+    pub hooks: bool,
     pub docs: bool,
     pub typst: bool,
     pub slide_decks: bool,
@@ -3634,7 +3741,7 @@ impl Default for BuiltinSkills {
     fn default() -> Self {
         Self {
             plugin_dev: DEFAULT_SKILL_PLUGIN_DEV,
-            automation_dev: DEFAULT_SKILL_AUTOMATION_DEV,
+            hooks: DEFAULT_SKILL_HOOKS,
             docs: DEFAULT_SKILL_DOCS,
             typst: DEFAULT_SKILL_TYPST,
             slide_decks: DEFAULT_SKILL_SLIDE_DECKS,
@@ -4275,106 +4382,110 @@ impl WorktreesConfig {
 
 #[derive(Deserialize, Default, Debug, Clone)]
 #[serde(default, deny_unknown_fields)]
-pub struct AutomationsFileConfig {
+pub struct HooksFileConfig {
     pub turns_per_hour: Option<u32>,
     pub max_unattended_turns: Option<u32>,
-    pub allow_private_network: Option<bool>,
+    pub max_per_hour: Option<u32>,
 }
 
-impl AutomationsFileConfig {
+impl HooksFileConfig {
     fn merge(&mut self, overlay: Self) {
         merge_option!(
             self,
             overlay,
             turns_per_hour,
             max_unattended_turns,
-            allow_private_network
+            max_per_hour
         );
     }
 }
 
-/// Session-wide limits on automations, set only in the global config so a
-/// repository cannot raise them or open private networks to `http()`.
+/// Session-wide limits on hooks, set only in the global config so a
+/// repository cannot raise them.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AutomationsConfig {
+pub struct HooksConfig {
     pub turns_per_hour: u32,
-    pub max_unattended_turns: Option<u32>,
-    pub allow_private_network: bool,
+    pub max_unattended_turns: u32,
+    /// How often one hook may fire per rolling hour when its spec sets no `max_per_hour`, and
+    /// the most a spec may set.
+    pub max_per_hour: u32,
 }
 
-impl AutomationsConfig {
+impl HooksConfig {
     pub const FIELDS: &[ConfigField] = &[
         ConfigField {
             name: TURNS_PER_HOUR_FIELD,
             ty: "u32",
-            default: ConfigValue::U64(DEFAULT_AUTOMATION_TURNS_PER_HOUR as u64),
-            min: Some(MIN_AUTOMATION_TURNS_PER_HOUR as u64),
-            max: Some(MAX_AUTOMATION_TURNS_PER_HOUR as u64),
+            default: ConfigValue::U64(DEFAULT_HOOK_TURNS_PER_HOUR as u64),
+            min: Some(MIN_HOOK_TURNS_PER_HOUR as u64),
+            max: Some(MAX_HOOK_TURNS_PER_HOUR as u64),
             env: None,
             choices: &[],
-            description: "Most turns automations may start in one session per rolling hour, shared by all of its automations",
+            description: "Most turns hooks may start in one session per rolling hour, shared by all of its hooks",
             ..ConfigField::GLOBAL
         },
         ConfigField {
             name: MAX_UNATTENDED_TURNS_FIELD,
             ty: "u32",
-            default: ConfigValue::Unset,
+            default: ConfigValue::U64(DEFAULT_HOOK_MAX_UNATTENDED_TURNS as u64),
             min: Some(MIN_MAX_UNATTENDED_TURNS as u64),
             max: Some(MAX_MAX_UNATTENDED_TURNS as u64),
             env: None,
             choices: &[],
-            description: "Stop automation-started turns after this many since the last human input. Human input resets the count, and unset means no cap",
+            description: "Most turns hook messages may start in a row. Your input resets the count, and so does a goal a hook set when it ends met. Goals hooks set and their continuations do not count",
             ..ConfigField::GLOBAL
         },
         ConfigField {
-            name: ALLOW_PRIVATE_NETWORK_FIELD,
-            ty: "bool",
-            default: ConfigValue::Bool(DEFAULT_ALLOW_PRIVATE_NETWORK),
-            min: None,
-            max: None,
+            name: MAX_PER_HOUR_FIELD,
+            ty: "u32",
+            default: ConfigValue::U64(DEFAULT_HOOK_MAX_PER_HOUR as u64),
+            min: Some(MIN_HOOK_MAX_PER_HOUR as u64),
+            max: Some(MAX_HOOK_MAX_PER_HOUR as u64),
             env: None,
             choices: &[],
-            description: "Let `http()` in automations reach loopback and private network hosts. Without it, automations reach public hosts only",
+            description: "Most firings of one hook per rolling hour: the default for a hook that sets no `max_per_hour`, and the most one may set",
             ..ConfigField::GLOBAL
         },
     ];
 
     pub fn validate(&self) -> Result<(), ConfigError> {
         check_range(
-            AUTOMATIONS_SECTION,
+            HOOKS_SECTION,
             TURNS_PER_HOUR_FIELD,
             self.turns_per_hour,
-            MIN_AUTOMATION_TURNS_PER_HOUR,
-            MAX_AUTOMATION_TURNS_PER_HOUR,
+            MIN_HOOK_TURNS_PER_HOUR,
+            MAX_HOOK_TURNS_PER_HOUR,
         )?;
-        if let Some(turns) = self.max_unattended_turns {
-            check_range(
-                AUTOMATIONS_SECTION,
-                MAX_UNATTENDED_TURNS_FIELD,
-                turns,
-                MIN_MAX_UNATTENDED_TURNS,
-                MAX_MAX_UNATTENDED_TURNS,
-            )?;
-        }
-        Ok(())
+        check_range(
+            HOOKS_SECTION,
+            MAX_UNATTENDED_TURNS_FIELD,
+            self.max_unattended_turns,
+            MIN_MAX_UNATTENDED_TURNS,
+            MAX_MAX_UNATTENDED_TURNS,
+        )?;
+        check_range(
+            HOOKS_SECTION,
+            MAX_PER_HOUR_FIELD,
+            self.max_per_hour,
+            MIN_HOOK_MAX_PER_HOUR,
+            MAX_HOOK_MAX_PER_HOUR,
+        )
     }
 
-    fn from_file(f: AutomationsFileConfig) -> Self {
+    fn from_file(f: HooksFileConfig) -> Self {
         Self {
-            turns_per_hour: f
-                .turns_per_hour
-                .unwrap_or(DEFAULT_AUTOMATION_TURNS_PER_HOUR),
-            max_unattended_turns: f.max_unattended_turns,
-            allow_private_network: f
-                .allow_private_network
-                .unwrap_or(DEFAULT_ALLOW_PRIVATE_NETWORK),
+            turns_per_hour: f.turns_per_hour.unwrap_or(DEFAULT_HOOK_TURNS_PER_HOUR),
+            max_unattended_turns: f
+                .max_unattended_turns
+                .unwrap_or(DEFAULT_HOOK_MAX_UNATTENDED_TURNS),
+            max_per_hour: f.max_per_hour.unwrap_or(DEFAULT_HOOK_MAX_PER_HOUR),
         }
     }
 }
 
-impl Default for AutomationsConfig {
+impl Default for HooksConfig {
     fn default() -> Self {
-        Self::from_file(AutomationsFileConfig::default())
+        Self::from_file(HooksFileConfig::default())
     }
 }
 
@@ -4570,7 +4681,8 @@ impl Config {
         self.provider.validate()?;
         self.storage.validate()?;
         self.storage.snapshots.validate()?;
-        self.automations.validate()?;
+        self.hooks.validate()?;
+        self.apps.validate()?;
         Ok(())
     }
 }
@@ -5219,6 +5331,12 @@ pub fn load_global_permissions() -> PermissionsConfig {
     load_permissions_scoped(Path::new("."), global_dir().as_deref(), false)
 }
 
+/// The policy the global permissions file in `dir` sets alone, for other crates' tests.
+#[cfg(debug_assertions)]
+pub fn load_global_permissions_from(dir: &Path) -> Result<PermissionsConfig, String> {
+    try_load_permissions_scoped(Path::new("."), Some(dir), false)
+}
+
 fn load_permissions_inner(cwd: &Path, global_dir: Option<&Path>) -> PermissionsConfig {
     load_permissions_scoped(cwd, global_dir, true)
 }
@@ -5380,7 +5498,7 @@ mod tests {
         "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
     const ABC_SOURCE_DIGEST: &str =
         "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
-    const AUTOMATIONS_TABLE: &str = "[automations]";
+    const HOOKS_TABLE: &str = "[hooks]";
     const UNKNOWN_FIELD_ERROR: &str = "unknown field";
     const CUSTOM_TURNS_PER_HOUR: u32 = 30;
     const CUSTOM_UNATTENDED_TURNS: u32 = 50;
@@ -5667,96 +5785,130 @@ mod tests {
         );
     }
 
-    fn automations_layer(options: &str) -> RawConfig {
-        toml::from_str(&format!("{AUTOMATIONS_TABLE}\n{options}")).unwrap()
+    fn hooks_layer(options: &str) -> RawConfig {
+        toml::from_str(&format!("{HOOKS_TABLE}\n{options}")).unwrap()
     }
 
     #[test_case(""; "no_table")]
-    #[test_case(AUTOMATIONS_TABLE; "empty_table")]
-    fn automations_default_to_no_unattended_cap_and_public_hosts(source: &str) {
+    #[test_case(HOOKS_TABLE; "empty_table")]
+    fn hooks_default_to_the_turn_budget_and_the_unattended_cap(source: &str) {
         let raw: RawConfig = toml::from_str(source).unwrap();
-        let automations = raw.into_config(false).unwrap().automations;
         assert_eq!(
-            automations.turns_per_hour,
-            DEFAULT_AUTOMATION_TURNS_PER_HOUR
+            raw.into_config(false).unwrap().hooks,
+            HooksConfig {
+                turns_per_hour: DEFAULT_HOOK_TURNS_PER_HOUR,
+                max_unattended_turns: DEFAULT_HOOK_MAX_UNATTENDED_TURNS,
+                max_per_hour: DEFAULT_HOOK_MAX_PER_HOUR,
+            }
         );
-        assert_eq!(automations.max_unattended_turns, None);
-        assert!(!automations.allow_private_network);
     }
 
-    #[test_case(TURNS_PER_HOUR_FIELD, MIN_AUTOMATION_TURNS_PER_HOUR; "turns_per_hour_minimum")]
-    #[test_case(TURNS_PER_HOUR_FIELD, MAX_AUTOMATION_TURNS_PER_HOUR; "turns_per_hour_maximum")]
+    #[test_case(TURNS_PER_HOUR_FIELD, MIN_HOOK_TURNS_PER_HOUR; "turns_per_hour_minimum")]
+    #[test_case(TURNS_PER_HOUR_FIELD, MAX_HOOK_TURNS_PER_HOUR; "turns_per_hour_maximum")]
     #[test_case(MAX_UNATTENDED_TURNS_FIELD, MIN_MAX_UNATTENDED_TURNS; "unattended_minimum")]
     #[test_case(MAX_UNATTENDED_TURNS_FIELD, MAX_MAX_UNATTENDED_TURNS; "unattended_maximum")]
-    fn automation_limits_accept_their_bounds(field: &str, value: u32) {
-        let config = automations_layer(&format!("{field} = {value}"))
+    #[test_case(MAX_PER_HOUR_FIELD, MIN_HOOK_MAX_PER_HOUR; "max_per_hour_minimum")]
+    #[test_case(MAX_PER_HOUR_FIELD, MAX_HOOK_MAX_PER_HOUR; "max_per_hour_maximum")]
+    fn hook_limits_accept_their_bounds(field: &str, value: u32) {
+        let config = hooks_layer(&format!("{field} = {value}"))
             .into_config(false)
             .unwrap();
         config.validate().unwrap();
-        let resolved = if field == TURNS_PER_HOUR_FIELD {
-            Some(config.automations.turns_per_hour)
-        } else {
-            config.automations.max_unattended_turns
+        let resolved = match field {
+            TURNS_PER_HOUR_FIELD => config.hooks.turns_per_hour,
+            MAX_PER_HOUR_FIELD => config.hooks.max_per_hour,
+            _ => config.hooks.max_unattended_turns,
         };
-        assert_eq!(resolved, Some(value));
+        assert_eq!(resolved, value);
     }
 
-    #[test_case(TURNS_PER_HOUR_FIELD, MIN_AUTOMATION_TURNS_PER_HOUR - 1; "turns_per_hour_below_minimum")]
-    #[test_case(TURNS_PER_HOUR_FIELD, MAX_AUTOMATION_TURNS_PER_HOUR + 1; "turns_per_hour_above_maximum")]
+    #[test_case(TURNS_PER_HOUR_FIELD, MIN_HOOK_TURNS_PER_HOUR - 1; "turns_per_hour_below_minimum")]
+    #[test_case(TURNS_PER_HOUR_FIELD, MAX_HOOK_TURNS_PER_HOUR + 1; "turns_per_hour_above_maximum")]
     #[test_case(MAX_UNATTENDED_TURNS_FIELD, MIN_MAX_UNATTENDED_TURNS - 1; "unattended_below_minimum")]
     #[test_case(MAX_UNATTENDED_TURNS_FIELD, MAX_MAX_UNATTENDED_TURNS + 1; "unattended_above_maximum")]
-    fn automation_limits_out_of_range_are_rejected(field: &str, value: u32) {
-        let error = automations_layer(&format!("{field} = {value}"))
+    #[test_case(MAX_PER_HOUR_FIELD, MIN_HOOK_MAX_PER_HOUR - 1; "max_per_hour_below_minimum")]
+    #[test_case(MAX_PER_HOUR_FIELD, MAX_HOOK_MAX_PER_HOUR + 1; "max_per_hour_above_maximum")]
+    fn hook_limits_out_of_range_are_rejected(field: &str, value: u32) {
+        let error = hooks_layer(&format!("{field} = {value}"))
             .into_config(false)
             .err()
-            .expect("out-of-range automation limit");
+            .expect("out-of-range hook limit");
         assert!(
             matches!(
                 error,
                 ConfigError::OutOfRange { section, field: refused, value: rejected, .. }
-                    if section == AUTOMATIONS_SECTION && refused == field && rejected == value
+                    if section == HOOKS_SECTION && refused == field && rejected == value
             ),
             "{error}"
         );
     }
 
     #[test_case("turn_per_hour = 5", UNKNOWN_FIELD_ERROR; "unknown_field")]
-    #[test_case("allow_private_network = 'yes'", BOOLEAN_EXPECTED_ERROR; "string_switch")]
+    #[test_case("allow_private_network = true", UNKNOWN_FIELD_ERROR; "retired_private_network")]
     #[test_case("turns_per_hour = -1", UNSIGNED_REMINDER_ERROR; "negative_rate")]
-    fn invalid_automations_config_is_rejected(source: &str, expected: &str) {
-        let error = toml::from_str::<RawConfig>(&format!("{AUTOMATIONS_TABLE}\n{source}"))
-            .expect_err("invalid automations option");
+    fn invalid_hooks_config_is_rejected(source: &str, expected: &str) {
+        let error = toml::from_str::<RawConfig>(&format!("{HOOKS_TABLE}\n{source}"))
+            .expect_err("invalid hooks option");
         assert!(error.to_string().contains(expected), "{error}");
     }
 
     #[test_case(""; "empty_table")]
     #[test_case("turns_per_hour = 1"; "lower_rate")]
     #[test_case("max_unattended_turns = 1"; "unattended_cap")]
-    #[test_case("allow_private_network = true"; "private_network")]
-    fn project_layers_cannot_hold_automations(options: &str) {
-        let mut raw = automations_layer("");
-        raw.merge(automations_layer(options));
+    fn project_layers_cannot_hold_hooks(options: &str) {
+        let mut raw = hooks_layer("");
+        raw.merge(hooks_layer(options));
         raw.merge_global(RawConfig::default());
         assert!(matches!(
             raw.into_config(false),
-            Err(ConfigError::ProjectAutomations)
+            Err(ConfigError::ProjectHooks)
+        ));
+    }
+
+    fn apps_layer(options: &str) -> RawConfig {
+        toml::from_str(&format!("[{}]\n{options}", apps::APPS_TABLE)).unwrap()
+    }
+
+    #[test_case(""; "empty_table")]
+    #[test_case("wall_time_secs = 5"; "lower_wall_time")]
+    #[test_case("allow_private_network = true"; "private_network")]
+    fn project_layers_cannot_hold_apps(options: &str) {
+        let mut raw = RawConfig::default();
+        raw.merge(apps_layer(options));
+        assert!(matches!(
+            raw.into_config(false),
+            Err(ConfigError::ProjectApps)
         ));
     }
 
     #[test]
-    fn global_layers_merge_automations_field_by_field() {
-        let mut raw =
-            automations_layer(&format!("{TURNS_PER_HOUR_FIELD} = {CUSTOM_TURNS_PER_HOUR}"));
-        raw.merge_global(automations_layer(&format!(
-            "{MAX_UNATTENDED_TURNS_FIELD} = {CUSTOM_UNATTENDED_TURNS}\n{ALLOW_PRIVATE_NETWORK_FIELD} = true"
+    fn global_layers_merge_apps_field_by_field() {
+        let mut raw = apps_layer("wall_time_secs = 5");
+        raw.merge_global(apps_layer("allow_private_network = true"));
+        raw.merge(RawConfig::default());
+        assert_eq!(
+            raw.into_config(false).unwrap().apps,
+            AppsConfig {
+                wall_time_secs: 5,
+                allow_private_network: true,
+                ..AppsConfig::default()
+            }
+        );
+    }
+
+    #[test]
+    fn global_layers_merge_hooks_field_by_field() {
+        let mut raw = hooks_layer(&format!("{TURNS_PER_HOUR_FIELD} = {CUSTOM_TURNS_PER_HOUR}"));
+        raw.merge_global(hooks_layer(&format!(
+            "{MAX_UNATTENDED_TURNS_FIELD} = {CUSTOM_UNATTENDED_TURNS}"
         )));
         raw.merge(RawConfig::default());
         assert_eq!(
-            raw.into_config(false).unwrap().automations,
-            AutomationsConfig {
+            raw.into_config(false).unwrap().hooks,
+            HooksConfig {
                 turns_per_hour: CUSTOM_TURNS_PER_HOUR,
-                max_unattended_turns: Some(CUSTOM_UNATTENDED_TURNS),
-                allow_private_network: true,
+                max_unattended_turns: CUSTOM_UNATTENDED_TURNS,
+                max_per_hour: DEFAULT_HOOK_MAX_PER_HOUR,
             }
         );
     }
@@ -7298,7 +7450,8 @@ mod tests {
             storage: StorageConfig::default(),
             telemetry: TelemetryConfig::default(),
             worktrees: WorktreesConfig::default(),
-            automations: AutomationsConfig::default(),
+            hooks: HooksConfig::default(),
+            apps: AppsConfig::default(),
             autopilot: AutopilotConfig::default(),
             web: WebConfig::default(),
             serve: ServeConfig::default(),
@@ -7810,7 +7963,7 @@ allow = [\"list_issues\"]
 # Team permissions
 
 # Added by Caudra 9.9.9 on 2026-10-20: the format version of this file, which Caudra now requires.
-version = 3
+version = 4
 
 default = \"prompt\"
 # Upgraded by Caudra 9.9.9 on 2026-10-20: renamed `code_refs` to `source_code_refs`, because the code-graph tools are now `source_code_context` and `source_code_refs`.
@@ -7877,6 +8030,87 @@ allow = [\"list_issues\"]
                 new: "shell".to_owned(),
             })
         );
+    }
+
+    #[test]
+    fn automation_rules_become_hook_rules() {
+        const LEGACY: &str = "version = 3\n\n[automation]\ndefault = \"allow\"\nallow = [\"arm:ci-watch\", \"read\", \"delete:old\"]\ndeny = [\"*\", \"disarm-session:loop\"]\n";
+
+        let text = migration::migrate(LEGACY, &PERMISSIONS_FORMAT, &migration::test_stamp())
+            .unwrap()
+            .text
+            .unwrap();
+        let config: PermissionsFileConfig = toml::from_str(&text).unwrap();
+        let code = &config.tools[CODE_TOOL_NAME];
+        let scopes = |set: &Option<ScopeSet>| match set {
+            Some(ScopeSet::Scopes(scopes)) => scopes.clone(),
+            _ => Vec::new(),
+        };
+
+        assert!(!config.tools.contains_key(AUTOMATION_TOOL), "{text}");
+        assert_eq!(scopes(&code.allow), ["hook:ci-watch"]);
+        assert_eq!(scopes(&code.deny), ["hook:*"]);
+        assert!(text.contains("# default = \"allow\""), "{text}");
+        assert!(
+            text.contains("delete:old"),
+            "the note must name the retired scope: {text}"
+        );
+    }
+
+    fn hook_rules(set: &Option<ScopeSet>) -> Vec<String> {
+        match set {
+            Some(ScopeSet::Scopes(scopes)) => scopes.clone(),
+            Some(ScopeSet::All(all)) => vec![all.to_string()],
+            None => Vec::new(),
+        }
+    }
+
+    #[test_case("allow = true", "allow" ; "allow_everything")]
+    #[test_case("ask = true", "ask" ; "ask_everything")]
+    #[test_case("deny = true", "deny" ; "deny_everything")]
+    #[test_case("default = \"deny\"", "deny" ; "deny_by_default")]
+    #[test_case("default = \"deny\"\ndeny = false", "deny" ; "deny_by_default_beside_no_denies")]
+    fn automation_rules_for_everything_cover_every_hook(rule: &str, list: &str) {
+        let legacy = format!("version = 3\n\n[automation]\n{rule}\n");
+
+        let text = migration::migrate(&legacy, &PERMISSIONS_FORMAT, &migration::test_stamp())
+            .unwrap()
+            .text
+            .unwrap();
+        let config: PermissionsFileConfig = toml::from_str(&text).unwrap();
+        let code = &config.tools[CODE_TOOL_NAME];
+
+        for (name, set) in [
+            ("allow", &code.allow),
+            ("ask", &code.ask),
+            ("deny", &code.deny),
+        ] {
+            let expected = match name == list {
+                true => vec![ANY_HOOK_SCOPE.to_owned()],
+                false => Vec::new(),
+            };
+            assert_eq!(hook_rules(set), expected, "{name}: {text}");
+        }
+        assert!(code.default.is_none(), "{text}");
+    }
+
+    #[test]
+    fn automation_rules_join_the_code_rules_beside_them() {
+        const BOTH: &str = "version = 3\n\n# mine\n[automation]\ndefault = \"deny\"\nallow = [\"arm:x\"]\n\n[code]\nallow = [\"history:*\"]\n";
+
+        let text = migration::migrate(BOTH, &PERMISSIONS_FORMAT, &migration::test_stamp())
+            .unwrap()
+            .text
+            .unwrap();
+        let config: PermissionsFileConfig = toml::from_str(&text).unwrap();
+        let code = &config.tools[CODE_TOOL_NAME];
+
+        assert!(!config.tools.contains_key(AUTOMATION_TOOL), "{text}");
+        assert_eq!(hook_rules(&code.allow), ["history:*", "hook:x"], "{text}");
+        assert_eq!(hook_rules(&code.deny), [ANY_HOOK_SCOPE], "{text}");
+        for retired in ["# [automation]", "# default = \"deny\"", "# mine"] {
+            assert!(text.contains(retired), "{retired}: {text}");
+        }
     }
 
     #[test]
@@ -8846,7 +9080,7 @@ allow = [\"list_issues\"]
 
     #[test_case("", BuiltinSkills::default() ; "defaults")]
     #[test_case("plugin_dev = true", BuiltinSkills { plugin_dev: true, ..BuiltinSkills::default() } ; "plugin_dev_alone")]
-    #[test_case("automation_dev = false", BuiltinSkills { automation_dev: false, ..BuiltinSkills::default() } ; "automation_dev_alone")]
+    #[test_case("hooks = false", BuiltinSkills { hooks: false, ..BuiltinSkills::default() } ; "hooks_alone")]
     #[test_case("docs = false", BuiltinSkills { docs: false, ..BuiltinSkills::default() } ; "docs_alone")]
     #[test_case("typst = false", BuiltinSkills { typst: false, ..BuiltinSkills::default() } ; "typst_alone")]
     #[test_case("slide_decks = false", BuiltinSkills { slide_decks: false, ..BuiltinSkills::default() } ; "slide_decks_alone")]
@@ -8855,8 +9089,8 @@ allow = [\"list_issues\"]
     #[test_case("emil = true", BuiltinSkills { emil: true, ..BuiltinSkills::default() } ; "emil_alone")]
     #[test_case("knowledge_work = false", BuiltinSkills { knowledge_work: false, ..BuiltinSkills::default() } ; "knowledge_work_alone")]
     #[test_case(
-        "plugin_dev = true\nautomation_dev = false\ndocs = false\ntypst = false\nslide_decks = false\npstack = true\nmattpocock = true\nemil = true\nknowledge_work = false",
-        BuiltinSkills { plugin_dev: true, automation_dev: false, docs: false, typst: false, slide_decks: false, pstack: true, mattpocock: true, emil: true, knowledge_work: false } ;
+        "plugin_dev = true\nhooks = false\ndocs = false\ntypst = false\nslide_decks = false\npstack = true\nmattpocock = true\nemil = true\nknowledge_work = false",
+        BuiltinSkills { plugin_dev: true, hooks: false, docs: false, typst: false, slide_decks: false, pstack: true, mattpocock: true, emil: true, knowledge_work: false } ;
         "all"
     )]
     fn skill_flags_are_read_independently(options: &str, expected: BuiltinSkills) {
@@ -8878,15 +9112,14 @@ allow = [\"list_issues\"]
     }
 
     #[test]
-    fn automation_dev_typst_and_slide_decks_skills_are_offered_by_default() {
+    fn typst_and_slide_decks_skills_are_offered_by_default() {
         let config = RawConfig::default().into_config(false).unwrap();
-        assert!(config.agent.builtin_skills.automation_dev);
         assert!(config.agent.builtin_skills.typst);
         assert!(config.agent.builtin_skills.slide_decks);
     }
 
-    #[test_case("automation_dev = \"no\"", "expected a boolean" ; "wrong_type")]
-    #[test_case("automations = false", "unknown option" ; "unknown_field")]
+    #[test_case("docs = \"no\"", "expected a boolean" ; "wrong_type")]
+    #[test_case("automation_dev = false", "unknown option" ; "retired_field")]
     fn skill_config_is_strict(option: &str, expected: &str) {
         let raw: RawConfig = toml::from_str(&format!("[plugins.skill]\n{option}\n")).unwrap();
         let error = raw.into_config(false).err().expect("invalid skill option");

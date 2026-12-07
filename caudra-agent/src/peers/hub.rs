@@ -3184,7 +3184,7 @@ mod tests {
                 mode: WireMode::Build,
                 permission_mode: PermissionMode::Ask,
                 external: false,
-                automation: None,
+                hook: None,
                 node: Some(node(FORGED_NODE)),
                 ingress_token: None,
                 external_hold: false,
@@ -4027,11 +4027,12 @@ mod tests {
             token: Some(token),
             node: node(HUB),
             hold,
+            app: false,
         };
         let router = hub.router.clone();
         let admitted = smol::spawn(async move {
             router
-                .admit_external(&sender, &handle_address(ALIAS), TEXT, None)
+                .admit_external(&sender, &handle_address(ALIAS), None, TEXT, None)
                 .await
         });
         let (id, received) = recipient.delivered();
@@ -4940,6 +4941,7 @@ mod tests {
             token: Some(MailTokenId::generate()),
             node: node(HUB),
             hold,
+            app: false,
         };
         smol::block_on(hub.router.publish_external(&sender, TOPIC, TEXT, None)).unwrap();
         let log = MessageLog::open(
@@ -5489,15 +5491,18 @@ mod tests {
             token: Some(token),
             node: node(HUB),
             hold: false,
+            app: false,
         };
 
-        let receipt =
-            smol::block_on(
-                hub.router
-                    .admit_external(&sender, &handle_address(ALIAS), TEXT, None),
-            )
-            .unwrap()
-            .answer;
+        let receipt = smol::block_on(hub.router.admit_external(
+            &sender,
+            &handle_address(ALIAS),
+            None,
+            TEXT,
+            None,
+        ))
+        .unwrap()
+        .answer;
 
         let recipient = &receipt.recipients[0];
         assert_eq!(

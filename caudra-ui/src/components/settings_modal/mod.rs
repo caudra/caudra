@@ -2526,7 +2526,7 @@ mod tests {
     }
 
     #[test_case(true, SettingsTab::Pstack ; "listed_last_while_pstack_is_on")]
-    #[test_case(false, SettingsTab::Section(SectionId::Automations) ; "hidden_while_pstack_is_off")]
+    #[test_case(false, SettingsTab::Section(SectionId::Hooks) ; "hidden_while_pstack_is_off")]
     fn the_pstack_tab_follows_the_switch(on: bool, last: SettingsTab) {
         let mut fixture = opened("");
         fixture

@@ -10,9 +10,9 @@ use caudra_agent::peers::hub::{
     ExternalSender, MailRouter, REQUEST_CONFLICT, REQUEST_IN_FLIGHT, SqliteMailStore,
 };
 use caudra_agent::peers::mail::SenderNode;
-use caudra_agent::peers::parse_handle_address;
-use caudra_agent::peers::script::parse_label;
+use caudra_agent::peers::script::{APP_LABEL_PREFIX, parse_label};
 use caudra_agent::peers::topics::{parse_topic, pattern_matches};
+use caudra_agent::peers::{STATUS_UNKNOWN, parse_handle_address};
 use caudra_storage::StateDir;
 use caudra_storage::id::MailTokenId;
 use caudra_storage::mail_ingress::{
@@ -169,6 +169,7 @@ impl MailIngress {
             token: Some(token.id),
             node: self.node.clone(),
             hold: token.policy != TokenPolicy::Accept,
+            app: false,
         };
         let reservation = IngressRequest {
             token: token.id,
@@ -192,7 +193,7 @@ impl MailIngress {
                 .await
         } else {
             self.router
-                .admit_external(&sender, destination, &request.text, key)
+                .admit_external(&sender, destination, None, &request.text, key)
                 .await
         };
         let (id, request_id) = (token.id, request.request_id);
@@ -213,6 +214,37 @@ impl MailIngress {
                 .await?;
         }
         outcome
+    }
+}
+
+impl MailIngress {
+    /// Sends `text` from the app `app` to the session `session`, which the app's binding names,
+    /// while it holds the messaging name `target`, as the hub admits ingress mail: never held for
+    /// the sender, so the recipient's inbound policy holds it or lets it in, and read as mail from
+    /// outside the session. Answers how the hub took it, such as `delivered` or `held`, or why it
+    /// refused it, as when another session holds `target` now.
+    pub(crate) async fn admit_from_app(
+        &self,
+        app: &str,
+        target: &str,
+        session: &str,
+        text: &str,
+    ) -> Result<String, String> {
+        let sender = ExternalSender {
+            label: format!("{APP_LABEL_PREFIX}{app}"),
+            token: None,
+            node: self.node.clone(),
+            hold: false,
+            app: true,
+        };
+        let receipt = self
+            .router
+            .admit_external(&sender, target, Some(session), text, None)
+            .await?;
+        Ok(receipt.answer.recipients.first().map_or_else(
+            || STATUS_UNKNOWN.to_owned(),
+            |recipient| recipient.status.clone(),
+        ))
     }
 }
 

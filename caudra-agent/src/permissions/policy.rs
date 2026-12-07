@@ -1,18 +1,24 @@
+use super::enforce::{AutoEligibility, UnaskedStanding};
 use super::pattern_matching::CompiledPattern;
 use super::{
-    NORMALIZED_COMMAND_ATTRIBUTE, PermissionArgumentConstraint, PermissionBroker,
-    PermissionExecutorKind, PermissionLifetime, PermissionManager, PermissionRequest,
-    PermissionResourceAccess, PermissionResourceConstraint, PermissionResourceKind,
-    PermissionResourceSelector, PermissionRuleRecord, PermissionSubject, PolicyRule, ReadRoots,
-    RuleOrigin, SESSION_HISTORY_RESOURCE, SUBTREE_SCOPE_SUFFIX, StructuredPermissionEffect,
-    StructuredPermissionRule, ToolGuard, command_pattern, hex_encode,
+    DECISION_SOURCE_AUTO, DECISION_SOURCE_AUTOPILOT_ONCE, DECISION_SOURCE_RULE,
+    DECISION_SOURCE_YOLO, NORMALIZED_COMMAND_ATTRIBUTE, PermissionArgumentConstraint,
+    PermissionBroker, PermissionExecutorKind, PermissionLifetime, PermissionManager,
+    PermissionRequest, PermissionResourceAccess, PermissionResourceConstraint,
+    PermissionResourceKind, PermissionResourceSelector, PermissionRuleRecord, PermissionSubject,
+    PolicyRule, ReadRoots, RuleOrigin, SESSION_HISTORY_RESOURCE, SUBTREE_SCOPE_SUFFIX,
+    StructuredPermissionEffect, StructuredPermissionRule, ToolGuard, command_pattern, hex_encode,
     normalize_configured_selector,
+};
+use crate::hooks::authorization::{
+    ArmStanding, HookRules, arm_identity, arm_intent, arm_tool, is_arming, registrations_of,
 };
 use crate::tools::native;
 use caudra_config::{
     DefaultEffect, Effect, FILE_WRITE_TOOLS, PermissionReviewCandidate, PermissionRule,
     PermissionsConfig, ToolKey,
 };
+use caudra_hooks::spec::ARM_SCOPE_PREFIX;
 use caudra_storage::StateDir;
 use caudra_storage::permission_config_trust::{
     is_project_trusted as is_permission_config_trusted,
@@ -23,6 +29,8 @@ use caudra_storage::permission_state::PermissionState;
 use caudra_storage::permission_state::mutation::PermissionOwner;
 use caudra_storage::permission_state::validate_command_templates;
 use caudra_storage::sessions::SESSIONS_DB_FILE;
+use futures_lite::future::{self, Boxed};
+use serde_json::Value;
 use sha2::Digest;
 use sha2::Sha256;
 use std::collections::{BTreeMap, HashMap};
@@ -157,9 +165,6 @@ pub(super) fn builtin_rules(read_roots: &ReadRoots) -> Vec<PermissionRule> {
         rules.extend(PROJECT_READ_TOOLS.iter().map(|tool| allow(tool, &root)));
     }
     rules.extend(TRUSTED_UNSCOPED_TOOLS.iter().map(|tool| allow(tool, "*")));
-    rules.push(allow("automation", "read"));
-    rules.push(allow("automation", "delete-session:*"));
-    rules.push(allow("automation", "disarm-session:*"));
     rules
 }
 
@@ -684,6 +689,24 @@ pub(super) fn configured_selector(
     }
 }
 
+/// Whether every resource `rule` names is a hook, such as `hook:*`, `hook:<name>`, or the one
+/// registration a remembered approval keeps by digest. Only such an allow arms a hook without
+/// asking: one that allows every `code` call was written for other calls.
+fn names_hooks(rule: &StructuredPermissionRule) -> bool {
+    !rule.resources.is_empty()
+        && rule
+            .resources
+            .iter()
+            .all(|constraint| match &constraint.selector {
+                PermissionResourceSelector::Exact { value }
+                | PermissionResourceSelector::Prefix { value } => {
+                    value.starts_with(ARM_SCOPE_PREFIX)
+                }
+                PermissionResourceSelector::Digest { .. } => true,
+                _ => false,
+            })
+}
+
 /// Compiles one configured, builtin, or plugin rule into a rule the structured
 /// evaluator can weigh, or `None` when it does not name this request's tool.
 ///
@@ -814,6 +837,7 @@ pub(super) fn configured_constraints(
     if scope.is_none() && protected.is_none() {
         return Ok(Vec::new());
     }
+    let hook_tool = arm_tool();
     let mut kinds: Vec<PermissionResourceKind> = Vec::new();
     for resource in &request.resources {
         if !kinds.contains(&resource.kind) {
@@ -823,9 +847,14 @@ pub(super) fn configured_constraints(
     kinds
         .into_iter()
         .map(|kind| {
-            let mut selector = scope.map_or(PermissionResourceSelector::Any, |scope| {
-                configured_selector(scope, &kind)
-            });
+            let mut selector =
+                scope.map_or(
+                    PermissionResourceSelector::Any,
+                    |scope| match registrations_of(scope).filter(|_| request.tool == hook_tool) {
+                        Some(value) => PermissionResourceSelector::Prefix { value },
+                        None => configured_selector(scope, &kind),
+                    },
+                );
             normalize_configured_selector(
                 &mut selector,
                 &kind,
@@ -863,6 +892,68 @@ pub(super) fn configured_constraints(
         })
         .collect::<Result<Vec<_>, PermissionPolicyError>>()
         .map(|constraints| constraints.into_iter().flatten().flatten().collect())
+}
+
+impl HookRules for PermissionManager {
+    /// Weighs the arming as the tool's gateway would before it prompts. Rules that cannot be
+    /// read deny.
+    fn standing(&self, scope: &str, input: &Value) -> ArmStanding {
+        let intent = arm_intent(scope.to_owned());
+        match self.weigh_unasked(
+            &arm_tool(),
+            &intent.scopes,
+            Some(&intent),
+            input,
+            Some(arm_identity()),
+            false,
+            None,
+        ) {
+            Some(UnaskedStanding::Allows) if self.is_yolo() => {
+                ArmStanding::Allows(DECISION_SOURCE_YOLO)
+            }
+            Some(UnaskedStanding::Allows) => ArmStanding::Allows(DECISION_SOURCE_RULE),
+            Some(UnaskedStanding::Asks(_) | UnaskedStanding::Unsettled) => ArmStanding::Asks,
+            Some(UnaskedStanding::Denies(_)) | None => ArmStanding::Denies,
+        }
+    }
+
+    fn still_settles(&self, by: &str, scope: &str, input: &Value) -> bool {
+        match by {
+            DECISION_SOURCE_AUTO => {
+                let intent = arm_intent(scope.to_owned());
+                self.unasked_policy(
+                    &arm_tool(),
+                    &intent.scopes,
+                    Some(&intent),
+                    input,
+                    Some(arm_identity()),
+                    false,
+                    None,
+                )
+                .and_then(|(policy, _)| policy.ok()?.auto)
+                .is_some_and(|auto| {
+                    matches!(auto, AutoEligibility::Direct | AutoEligibility::NeedsEngine)
+                })
+            }
+            DECISION_SOURCE_AUTOPILOT_ONCE => {
+                self.autopilot().is_some_and(|handle| handle.is_engaged())
+            }
+            _ => false,
+        }
+    }
+
+    fn changed(&self) -> Boxed<()> {
+        let rules = self.broker.changed.listen();
+        let Some(autopilot) = self.autopilot() else {
+            return Box::pin(rules);
+        };
+        let engagement = autopilot.watch();
+        Box::pin(future::or(rules, async move {
+            if engagement.recv_async().await.is_err() {
+                future::pending::<()>().await;
+            }
+        }))
+    }
 }
 
 impl PermissionManager {
@@ -1133,6 +1224,11 @@ impl PermissionManager {
                     )
             });
         }
+        if is_arming(&request.tool, &request.scopes) {
+            rules.retain(|policy| {
+                policy.rule.effect != StructuredPermissionEffect::Allow || names_hooks(&policy.rule)
+            });
+        }
         Ok(rules)
     }
 
@@ -1341,6 +1437,7 @@ mod tests {
     };
 
     use crate::AgentEvent;
+    use crate::hooks::authorization::{arm_identity, arm_intent, arm_tool};
     use crate::permissions::tests::{
         CARGO_TEST_COMMAND, COVERAGE_COMMAND, PERMISSION_RULES_STATE_KEY, PLUGIN_EDIT_PATH,
         SHELL_WORKDIR, allow_rule, allowed_by_default, allows_without_prompt, answer_enforcement,
@@ -1370,6 +1467,14 @@ mod tests {
     use std::path::{MAIN_SEPARATOR_STR, Path, PathBuf};
     use std::sync::Arc;
 
+    use serde_json::Value;
+
+    use crate::hooks::authorization::{ArmStanding, HookRules};
+    use crate::permissions::DECISION_SOURCE_RULE;
+
+    const HOOK_REGISTRATION: &str = "hook:x@first";
+    const ANY_SCOPE: &str = "*";
+    const OTHER_CODE_SCOPE: &str = "history:other";
     const LOCAL_SOURCE_FILE: &str = "permissions.toml";
     const LOCAL_SOURCE_DIR: &str = "loaded";
     const LOCAL_SOURCE_BYTES: &[u8] = b"[shell]\ndeny = ['git push *']\n";
@@ -2017,52 +2122,120 @@ mod tests {
         ));
     }
 
-    #[test_case("read", true; "reads_are_allowed")]
-    #[test_case("delete-session:x", true; "session_delete_is_allowed")]
-    #[test_case("disarm-session:x", true; "session_disarm_is_allowed")]
-    #[test_case("arm-session:x", false; "session_arm_is_not_allowed")]
-    #[test_case("arm:x", false; "arm_asks")]
-    #[test_case("disarm:x", false; "disarm_asks")]
-    #[test_case("delete:x", false; "delete_asks")]
-    fn automation_builtin_allows_reads_and_session_cleanup(scope: &str, allowed: bool) {
-        let manager = mgr_with(PermissionsConfig::default(), PathBuf::from(SHELL_WORKDIR));
-        let request = legacy_request(&manager, ToolKey::native("automation"), &[scope]);
-        assert_eq!(allows_without_prompt(&manager, &request), allowed);
-        assert!(!denied_by_rule(&manager, &request));
-        assert_eq!(manager.default_effect(&request.tool), DefaultEffect::Prompt);
-    }
-
-    #[test_case("arm:x", true; "matching_arm")]
-    #[test_case("disarm:x", false; "other_action")]
-    fn automation_scopes_support_action_rules(scope: &str, allowed: bool) {
+    /// A configured `hook:<name>` or `hook:*` covers every registration of a name, while the
+    /// scope a remembered approval keeps, `hook:<name>@<registration>`, covers that one only.
+    #[test_case("hook:x", "hook:x@first", true; "a_name_rule_covers_a_registration")]
+    #[test_case("hook:x", "hook:x@second", true; "a_name_rule_covers_another_registration")]
+    #[test_case("hook:x", "hook:xy@first", false; "a_name_rule_stops_at_the_name")]
+    #[test_case("hook:x", "hook:other@first", false; "other_hook")]
+    #[test_case("hook:*", "hook:other@first", true; "every_hook")]
+    #[test_case("hook:x@first", "hook:x@first", true; "a_remembered_registration")]
+    #[test_case("hook:x@first", "hook:x@second", false; "a_remembered_registration_covers_no_other")]
+    fn hook_scopes_support_name_rules(rule: &str, scope: &str, allowed: bool) {
         let manager = mgr_with(
             make_config(vec![PermissionRule {
-                tool: ToolKey::native("automation"),
-                scope: Some("arm:*".into()),
+                tool: arm_tool(),
+                scope: Some(rule.into()),
                 effect: Effect::Allow,
             }]),
             PathBuf::from(SHELL_WORKDIR),
         );
-        let request = legacy_request(&manager, ToolKey::native("automation"), &[scope]);
-        assert_eq!(allows_without_prompt(&manager, &request), allowed);
+        let (subject, executor) = arm_identity();
+        let request = PermissionRequest::from_intent_with_identity(
+            String::new(),
+            arm_tool(),
+            &arm_intent(scope.to_owned()),
+            serde_json::Value::Null,
+            &manager.project_cwd(),
+            subject,
+            executor,
+        );
+        let coverage = coverage_with(&manager, &request, false, &[]);
+        assert_eq!(
+            coverage.covered.iter().all(Option::is_some) && !coverage.must_prompt,
+            allowed
+        );
     }
 
-    #[test_case("delete-session:x", Effect::Deny; "delete_deny")]
-    #[test_case("delete-session:x", Effect::Ask; "delete_ask")]
-    #[test_case("disarm-session:x", Effect::Deny; "disarm_deny")]
-    #[test_case("disarm-session:x", Effect::Ask; "disarm_ask")]
-    fn configured_rules_override_session_automation_cleanup(scope: &str, effect: Effect) {
+    /// Arming weighs only the allow rules that name hooks, so a `code` rule written for every
+    /// call prompts, while a deny of any breadth refuses.
+    #[test_case(Effect::Allow, Some("*"), ArmStanding::Asks ; "a_code_allow_for_every_scope_asks")]
+    #[test_case(Effect::Allow, None, ArmStanding::Asks ; "a_code_allow_for_every_call_asks")]
+    #[test_case(Effect::Allow, Some("hook:*"), ArmStanding::Allows(DECISION_SOURCE_RULE) ; "a_hook_allow_arms")]
+    #[test_case(Effect::Deny, Some("*"), ArmStanding::Denies ; "a_code_deny_for_every_scope_refuses")]
+    fn only_hook_rules_arm_without_asking(
+        effect: Effect,
+        scope: Option<&str>,
+        expected: ArmStanding,
+    ) {
         let manager = mgr_with(
             make_config(vec![PermissionRule {
-                tool: ToolKey::native("automation"),
-                scope: Some(scope.into()),
+                tool: arm_tool(),
+                scope: scope.map(str::to_owned),
                 effect,
             }]),
             PathBuf::from(SHELL_WORKDIR),
         );
-        let request = legacy_request(&manager, ToolKey::native("automation"), &[scope]);
-        assert!(!allows_without_prompt(&manager, &request));
-        assert_eq!(denied_by_rule(&manager, &request), effect == Effect::Deny);
+
+        assert_eq!(manager.standing(HOOK_REGISTRATION, &Value::Null), expected);
+    }
+
+    /// A permissions file from before hooks keeps every `[automation]` rule on hooks once
+    /// upgraded, so none of them speaks for another `code` call. Its allows wait for review in
+    /// /permissions like every allow of a tool other than the shell.
+    #[test_case("[automation]\nallow = true\n", ArmStanding::Asks, ArmStanding::Asks ; "allow_everything")]
+    #[test_case("[automation]\nask = true\n", ArmStanding::Asks, ArmStanding::Asks ; "ask_everything")]
+    #[test_case("[automation]\ndeny = true\n", ArmStanding::Denies, ArmStanding::Asks ; "deny_everything")]
+    #[test_case("[automation]\ndefault = \"deny\"\n", ArmStanding::Denies, ArmStanding::Asks ; "deny_by_default")]
+    #[test_case(
+        "[automation]\ndefault = \"deny\"\nallow = [\"arm:other\"]\n\n[code]\nallow = [\"history:*\"]\n",
+        ArmStanding::Denies, ArmStanding::Asks
+        ; "beside_code_rules"
+    )]
+    #[test_case("[automation]\ndefault = \"deny\"\ndeny = false\n", ArmStanding::Denies, ArmStanding::Asks ; "deny_by_default_beside_no_denies")]
+    #[test_case("[automation]\ndeny = [\"arm:x\"]\n\n[code]\nallow = true\n", ArmStanding::Denies, ArmStanding::Asks ; "a_deny_beside_a_code_allow_for_every_call")]
+    fn upgraded_automation_rules_speak_only_for_hooks(
+        rules: &str,
+        arm: ArmStanding,
+        other_call: ArmStanding,
+    ) {
+        let dir = TempDir::new().unwrap();
+        fs::write(
+            dir.path().join(LOCAL_SOURCE_FILE),
+            format!("version = 3\n\n{rules}"),
+        )
+        .unwrap();
+        let config = caudra_config::load_global_permissions_from(dir.path()).unwrap();
+        let manager = mgr_with(config, PathBuf::from(SHELL_WORKDIR));
+
+        assert_eq!(manager.standing(HOOK_REGISTRATION, &Value::Null), arm);
+        assert_eq!(manager.standing(OTHER_CODE_SCOPE, &Value::Null), other_call);
+    }
+
+    /// An upgraded `[automation]` allow joins a `[code]` allow of every call instead of being
+    /// dropped as covered, since that allow never arms a hook.
+    #[test_case("allow = true", "hook:*" ; "allow_everything")]
+    #[test_case("allow = [\"arm:x\"]", "hook:x" ; "allow_one")]
+    fn an_upgraded_hook_allow_survives_a_code_allow_for_every_call(rule: &str, hook_scope: &str) {
+        let dir = TempDir::new().unwrap();
+        fs::write(
+            dir.path().join(LOCAL_SOURCE_FILE),
+            format!("version = 3\n\n[automation]\n{rule}\n\n[code]\nallow = true\n"),
+        )
+        .unwrap();
+        let config = caudra_config::load_global_permissions_from(dir.path()).unwrap();
+        let manager = mgr_with(config, PathBuf::from(SHELL_WORKDIR));
+
+        let reviewed: Vec<Option<String>> = manager
+            .review_candidates()
+            .into_iter()
+            .filter(|candidate| candidate.tool == Some(arm_tool()))
+            .map(|candidate| candidate.scope)
+            .collect();
+        assert_eq!(
+            reviewed,
+            [Some(ANY_SCOPE.to_owned()), Some(hook_scope.to_owned())]
+        );
     }
 
     #[test]

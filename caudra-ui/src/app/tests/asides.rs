@@ -83,7 +83,7 @@ fn clicking_task_delivery_opens_chat_named_by_typed_origin(restored: bool) {
                 message_id: None,
                 task_event: Some(origin),
                 peer_event: None,
-                automation_event: None,
+                hook_event: None,
                 autopilot_event: None,
             },
             None,

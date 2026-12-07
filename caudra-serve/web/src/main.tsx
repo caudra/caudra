@@ -68,6 +68,7 @@ const store = createAppStore({
   beforeSignOut,
   dev: import.meta.env.DEV,
   bundleBuild,
+  appTabs: true,
 })
 store.subscribe((state, previous) => {
   if (state.connection === "signed-out" && previous.connection !== "signed-out") {

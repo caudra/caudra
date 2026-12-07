@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use toml_edit::Item;
 
+use crate::apps::APPS_TABLE;
 use crate::atomic_file::Locking;
 use crate::decisions::{DecisionFeatures, DecisionThresholds, DecisionsConfig};
 use crate::global_file::GlobalFileError;
@@ -21,9 +22,9 @@ use crate::interpolation::is_whole_reference;
 use crate::settings_file::{GlobalSettingsFile, KeyChange, ProjectSettings};
 use crate::websearch::{WEBSEARCH_KEY, WebsearchBackendName, WebsearchConfig};
 use crate::{
-    AgentConfig, AutomationsConfig, AutopilotConfig, ConfigField, FieldScope, MessagingConfig,
-    ProviderConfig, RetentionConfig, SKILL_OPTIONS, SnapshotsConfig, StorageConfig,
-    TOP_LEVEL_FIELDS, UiConfig, WebConfig, WorktreesConfig,
+    AgentConfig, AppsConfig, AutopilotConfig, ConfigField, FieldScope, HooksConfig,
+    MessagingConfig, ProviderConfig, RetentionConfig, SKILL_OPTIONS, SnapshotsConfig,
+    StorageConfig, TOP_LEVEL_FIELDS, UiConfig, WebConfig, WorktreesConfig,
 };
 pub(crate) use field::REDACTED;
 pub use field::{
@@ -49,7 +50,7 @@ pub enum SectionId {
     Storage,
     Worktrees,
     Autopilot,
-    Automations,
+    Hooks,
     Decisions,
 }
 
@@ -248,16 +249,25 @@ const AUTOPILOT: Section = Section {
         summary: "Caps on one autopilot engagement.",
     }],
 };
-const AUTOMATIONS: Section = Section {
-    id: SectionId::Automations,
-    title: "Automations",
-    tables: &[SettingsTable {
-        path: &["automations"],
-        fields: AutomationsConfig::FIELDS,
-        docs: "configuration#automations",
-        title: "Automations",
-        summary: "What automations may start and reach.",
-    }],
+const HOOKS: Section = Section {
+    id: SectionId::Hooks,
+    title: "Hooks",
+    tables: &[
+        SettingsTable {
+            path: &["hooks"],
+            fields: HooksConfig::FIELDS,
+            docs: "configuration#hooks",
+            title: "Hooks",
+            summary: "How many turns hooks may start.",
+        },
+        SettingsTable {
+            path: &[APPS_TABLE],
+            fields: AppsConfig::FIELDS,
+            docs: "configuration#apps",
+            title: "Apps",
+            summary: "How long, how large and how far one call of an app's tool may go.",
+        },
+    ],
 };
 /// Served to a node's settings page only: the terminal tunes decisions on its `/decisions` page.
 const DECISIONS: Section = Section {
@@ -300,7 +310,7 @@ impl SectionId {
         Self::Storage,
         Self::Worktrees,
         Self::Autopilot,
-        Self::Automations,
+        Self::Hooks,
     ];
 
     pub const fn section(self) -> &'static Section {
@@ -314,7 +324,7 @@ impl SectionId {
             Self::Storage => &STORAGE,
             Self::Worktrees => &WORKTREES,
             Self::Autopilot => &AUTOPILOT,
-            Self::Automations => &AUTOMATIONS,
+            Self::Hooks => &HOOKS,
             Self::Websearch => &WEBSEARCH,
             Self::Decisions => &DECISIONS,
         }
@@ -334,7 +344,7 @@ impl SectionId {
         Self::Storage,
         Self::Worktrees,
         Self::Autopilot,
-        Self::Automations,
+        Self::Hooks,
     ];
 }
 

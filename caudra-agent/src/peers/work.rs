@@ -1216,9 +1216,9 @@ pub(crate) mod unix_tests {
     use std::thread;
     use std::time::Duration;
 
-    use caudra_automation::event::WorkOutcome as ReportedOutcome;
     use caudra_config::decisions::FeatureMode;
     use caudra_config::{InboundPolicy, MessagingConfig};
+    use caudra_hooks::event::WorkOutcome as ReportedOutcome;
     use caudra_providers::{PeerAssignment, PeerAudience, PeerScreeningKind};
     use caudra_storage::StateDir;
     use caudra_storage::messages::{
@@ -1266,7 +1266,7 @@ pub(crate) mod unix_tests {
     const LOST: &str = "Lost work";
     const RECOVERY: &str = "lease-recovery";
     const SCRIPT_LABEL: &str = "nightly-ci";
-    const AUTOMATION: &str = "nightly-digest";
+    const HOOK: &str = "nightly-digest";
     const PAGE: usize = 8;
     const SINGLE: usize = 1;
     const SINGLE_BACKLOG: u32 = 1;
@@ -2070,12 +2070,12 @@ pub(crate) mod unix_tests {
                 directory.path()
             };
             let worker = member(&host, cwd, inbound);
-            let automation = SendOrigin::Automation(AUTOMATION.into());
-            publish_as(&publisher, &automation, 0).await.unwrap();
+            let hook = SendOrigin::Hook(HOOK.into());
+            publish_as(&publisher, &hook, 0).await.unwrap();
             assert!(worker.acquire_work().await.unwrap());
             let claim = worker.claim_wake().unwrap();
             let origin = claim.messages()[0].peer_event.clone().unwrap();
-            assert_eq!(origin.automation.as_deref(), Some(AUTOMATION));
+            assert_eq!(origin.automation.as_deref(), Some(HOOK));
         });
     }
 
@@ -2084,7 +2084,7 @@ pub(crate) mod unix_tests {
         smol::block_on(async {
             let (directory, host, publisher) = grouped().await;
             let worker = member(&host, directory.path(), InboundPolicy::Auto);
-            let recorder = observe(&worker, Recorder::taking(AUTOMATION));
+            let recorder = observe(&worker, Recorder::default());
             publish(&publisher).await;
             assert!(worker.acquire_work().await.unwrap());
             assert!(worker.claim_wake().is_some());
@@ -2322,7 +2322,7 @@ pub(crate) mod unix_tests {
                 None,
             )
             .unwrap();
-        let automation = SendOrigin::Automation(AUTOMATION.into());
+        let hook = SendOrigin::Hook(HOOK.into());
         let single_backlog = GroupPolicy {
             max_backlog: SINGLE_BACKLOG,
             ..GroupPolicy::default()
@@ -2330,22 +2330,22 @@ pub(crate) mod unix_tests {
         match full {
             Full::Backlog => {
                 create_group(&publisher, GROUP, single_backlog).await;
-                publish_as(&publisher, &automation, 0).await.unwrap();
-                let failure = publish_as(&publisher, &automation, 1).await.unwrap_err();
+                publish_as(&publisher, &hook, 0).await.unwrap();
+                let failure = publish_as(&publisher, &hook, 1).await.unwrap_err();
                 (failure, WorkRefusal::BacklogFull(GROUP.into()).to_string())
             }
             Full::Outstanding => {
                 create_group(&publisher, GROUP, GroupPolicy::default()).await;
                 fill_outstanding(&publisher).await;
-                let failure = publish_as(&publisher, &automation, 0).await.unwrap_err();
+                let failure = publish_as(&publisher, &hook, 0).await.unwrap_err();
                 (failure, WorkRefusal::OutstandingFull.to_string())
             }
             Full::Fanout => {
                 create_group(&publisher, GROUP, single_backlog).await;
-                publish_as(&publisher, &automation, 0).await.unwrap();
-                publish_as(&publisher, &automation, 1).await.unwrap_err();
+                publish_as(&publisher, &hook, 0).await.unwrap();
+                publish_as(&publisher, &hook, 1).await.unwrap_err();
                 create_group(&publisher, OTHER_GROUP, GroupPolicy::default()).await;
-                let failure = publish_as(&publisher, &automation, 1).await.unwrap_err();
+                let failure = publish_as(&publisher, &hook, 1).await.unwrap_err();
                 (
                     failure,
                     recipient_room(BOTH_GROUPS.len(), SINGLE).unwrap_err(),
@@ -2355,7 +2355,7 @@ pub(crate) mod unix_tests {
                 for group in BOTH_GROUPS {
                     create_group(&publisher, group, GroupPolicy::default()).await;
                 }
-                let failure = publish_as(&publisher, &automation, 0).await.unwrap_err();
+                let failure = publish_as(&publisher, &hook, 0).await.unwrap_err();
                 (
                     failure,
                     recipient_room(BOTH_GROUPS.len(), SINGLE).unwrap_err(),

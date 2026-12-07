@@ -1,0 +1,5 @@
+{
+  "tool": "configure",
+  "input": { "channel": "C0123456789", "triage_user": "U0123456789", "cwd": "/path/to/repository-two" },
+  "expect": { "error": "lies outside meta.uses.sessions.cwd", "state": { "config": null } }
+}

@@ -68,7 +68,7 @@ If the honest answer is that nothing needs to change, say that. A brief that man
 
 ## Step 5 — Offer the cadence, once
 
-Offer to run this weekly. Ask once. On a yes, set up the automation as `knowledge-work/caudra/schedules.md` describes. Confirm the day and time only after it is armed. On a no or no answer, move on and do not ask again in the same run.
+Offer to run this weekly. Ask once. On a yes, set up the schedule as `knowledge-work/caudra/schedules.md` describes. Confirm the day and time only after it is in place. On a no or no answer, move on and do not ask again in the same run.
 
 Each scheduled run compares against the previous one and rolls the baseline forward, because change only means anything against a baseline.
 

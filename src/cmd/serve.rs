@@ -522,6 +522,7 @@ pub fn run(
         push,
         memory: memory_sync,
         restarts: relaunch.as_ref().map(Relaunch::restarts),
+        apps: cli.startup.features.enabled(Feature::Apps),
     };
     let server = instance.serve(
         SocketAddr::new(bind, port),

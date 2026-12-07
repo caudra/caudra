@@ -82,7 +82,7 @@ only reads.
 
 ## Running it on a schedule
 
-Run as an automation (daily or Mon/Wed/Fri). Scheduled runs take only the
+Run on a schedule (daily or Mon/Wed/Fri, `knowledge-work/caudra/schedules.md`). Scheduled runs take only the
 actions the user set the schedule up to take; everything else is the
 digest plus proposed changes, queued for a human turn. Lead with the count of new items since the previous run (when its output is in this conversation or supplied); if
 nothing fired, say so in one line - a quiet digest is the success case.

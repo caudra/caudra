@@ -558,7 +558,7 @@ mod tests {
     use caudra_agent::session::{SelectedMode, SessionSelection};
     use caudra_agent::tools::native::plan::{self, PlanTarget, PlanWriteResult};
     use caudra_agent::{AgentEvent, PromptAdmission, ToolDoneEvent};
-    use caudra_automation::event::StartedBy;
+    use caudra_hooks::event::StartedBy;
     use caudra_providers::model_registry::Binding;
     use caudra_providers::{ImageMediaType, ImageSource, Message};
     use caudra_storage::id::SessionId;

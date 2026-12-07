@@ -35,8 +35,8 @@ use super::judging::{
 use super::run::estimate_message_tokens;
 use super::streaming::stream_silent_with_retry;
 use crate::EventSender;
-use crate::automation::clock::{Clock, SystemClock};
 use crate::cancel::CancelToken;
+use crate::hooks::clock::{Clock, SystemClock};
 
 pub const MAX_GOAL_CHARS: usize = 4_000;
 pub const DEFAULT_GOAL_CONTINUATION_LIMIT: u32 = 16;
@@ -1562,7 +1562,7 @@ mod tests {
     use crate::AgentEvent;
     use crate::agent::goal_progress::{Judgement, MAX_STALLED_TURNS};
     use crate::agent::judging::{TOOL_ERROR_LINE, TOOL_RESULT_LINE, UNNAMED_TOOL};
-    use crate::automation::clock::FakeClock;
+    use crate::hooks::clock::FakeClock;
     use caudra_providers::provider::BoxFuture;
     use caudra_providers::{
         CacheKey, ImageMediaType, ImageSource, ModelInfo, ProviderEvent, Role, StreamResponse,

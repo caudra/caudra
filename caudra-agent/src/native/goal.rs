@@ -254,8 +254,8 @@ mod tests {
 
     use super::*;
     use crate::GoalResult;
-    use crate::automation::clock::FakeClock;
     use crate::autopilot::{ActionName, DecisionKind};
+    use crate::hooks::clock::FakeClock;
 
     const START_MS: i64 = 1_790_000_000_000;
     const CONDITION: &str = "the parser handles every fixture";

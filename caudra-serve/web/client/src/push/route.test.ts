@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test"
 
 import { nodeIdSchema, SELF_NODE } from "@/lib/node"
-import { alertTarget, parsePushRoute, pushTarget, REVIEW_PUSH_ID } from "@/push/route"
+import { alertOptions, alertTarget, appAlert, parsePushRoute, pushApp, pushTarget, REVIEW_PUSH_ID } from "@/push/route"
 
 const LINKED = nodeIdSchema.parse("L".repeat(43))
 
@@ -35,5 +35,31 @@ describe("push routes", () => {
     ["no alert at all", null],
   ])("%s is not shown", (_, alert) => {
     expect(alertTarget(alert)).toBeNull()
+  })
+  test("an app's notification leads to the app's page", () => {
+    const alert = { id: "app:ci_watch:3", title: "ci_watch · main", body: "main is green", url: "caudra://app/ci_watch" }
+    expect(appAlert(alert)).toBe("ci_watch")
+    expect(alertTarget(alert)).toBeNull()
+    expect(pushTarget(alert.url)).toBeNull()
+  })
+  test.each([
+    ["another app's id", { id: "app:other:3", title: "t", body: "b", url: "caudra://app/ci_watch" }],
+    ["a session's id", { id: "session", title: "t", body: "b", url: "caudra://app/ci_watch" }],
+    ["a name no app has", { id: "app:CI:3", title: "t", body: "b", url: "caudra://app/CI" }],
+    ["a path past the app", { id: "app:ci:3", title: "t", body: "b", url: "caudra://app/ci/x" }],
+  ])("an app alert under %s is not shown", (_, alert) => {
+    expect(appAlert(alert)).toBeNull()
+  })
+  test.each(["caudra://app/ci", "caudra-debug://app/ci", "/app/ci"])("%s opens the app's page", (url) => {
+    expect(pushApp(url)).toBe("ci")
+  })
+  test.each([
+    [true, true],
+    [false, false],
+    ["true", false],
+    [undefined, false],
+  ])("an alert marked quiet %p shows silently: %p", (quiet, silent) => {
+    const alert = { id: "app:ci:3", title: "ci", body: "main is green", url: "caudra://app/ci", quiet }
+    expect(alertOptions(alert)).toEqual({ body: alert.body, tag: alert.id, data: alert.url, silent })
   })
 })

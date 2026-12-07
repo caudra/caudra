@@ -1,0 +1,33 @@
+# The utility classes an app's UI may use, besides the kit's components. The frame's stylesheet holds
+# these and nothing else, so a class missing here has no effect. Colours follow the page's light or
+# dark theme. `sm:`, `md:` and `lg:` (640, 768 and 1024 px wide) work only as the Responsive group lists.
+
+# Display
+block inline-block inline flex inline-flex grid hidden contents
+
+# Flex and grid
+flex-row flex-col flex-wrap flex-1 flex-none shrink-0 grow items-start items-center items-end items-stretch items-baseline justify-start justify-center justify-end justify-between self-start self-center self-end grid-cols-1 grid-cols-2 grid-cols-3 grid-cols-4 grid-cols-5 grid-cols-6 grid-cols-[auto_1fr] col-span-2 col-span-3 col-span-full gap-0 gap-0.5 gap-1 gap-1.5 gap-2 gap-3 gap-4 gap-5 gap-6 gap-8 gap-10 gap-12 gap-16 gap-x-2 gap-x-4 gap-y-2 gap-y-4
+
+# Spacing
+p-0 p-0.5 p-1 p-1.5 p-2 p-3 p-4 p-5 p-6 p-8 p-10 p-12 p-16 px-0 px-0.5 px-1 px-1.5 px-2 px-3 px-4 px-5 px-6 px-8 px-10 px-12 px-16 py-0 py-0.5 py-1 py-1.5 py-2 py-3 py-4 py-5 py-6 py-8 py-10 py-12 py-16 pt-0 pt-0.5 pt-1 pt-1.5 pt-2 pt-3 pt-4 pt-5 pt-6 pt-8 pt-10 pt-12 pt-16 pb-0 pb-0.5 pb-1 pb-1.5 pb-2 pb-3 pb-4 pb-5 pb-6 pb-8 pb-10 pb-12 pb-16 m-0 m-1 m-2 m-4 m-6 m-8 mx-0 mx-1 mx-2 mx-4 mx-6 mx-8 my-0 my-1 my-2 my-4 my-6 my-8 mt-0 mt-1 mt-2 mt-4 mt-6 mt-8 mb-0 mb-1 mb-2 mb-4 mb-6 mb-8 mx-auto ml-auto space-y-1 space-y-2 space-y-4
+
+# Size
+w-full w-fit w-auto h-full h-fit min-h-0 min-w-0 min-h-dvh max-w-sm max-w-md max-w-lg max-w-xl max-w-2xl max-w-3xl max-w-4xl max-w-full size-3 size-4 size-5 size-6 size-8 w-8 w-12 w-16 w-24 w-32 w-48 w-64 h-8 h-12 h-16 h-24 h-32 h-48 h-64 max-h-64 max-h-96
+
+# Text
+text-xs text-sm text-base text-lg text-xl text-2xl text-3xl font-normal font-medium font-semibold font-bold font-mono italic underline line-through uppercase capitalize tabular-nums text-left text-center text-right truncate break-words break-all whitespace-nowrap whitespace-pre-wrap leading-none leading-tight leading-snug leading-relaxed tracking-tight tracking-wide line-clamp-1 line-clamp-2 line-clamp-3
+
+# Colour
+text-background text-foreground text-card text-card-foreground text-muted text-muted-foreground text-primary text-primary-foreground text-secondary text-secondary-foreground text-accent text-accent-foreground text-destructive bg-background bg-foreground bg-card bg-muted bg-primary bg-secondary bg-accent bg-destructive bg-muted/50 bg-primary/10 bg-destructive/10 bg-accent/50 bg-transparent text-chart-1 text-chart-2 text-chart-3 text-chart-4 text-chart-5 bg-chart-1 bg-chart-2 bg-chart-3 bg-chart-4 bg-chart-5
+
+# Borders and effects
+border border-0 border-t border-b border-l border-r border-2 border-dashed border-border border-input border-primary border-destructive rounded rounded-sm rounded-md rounded-lg rounded-xl rounded-full divide-y divide-border shadow-sm shadow-md opacity-50 opacity-70 ring-1 ring-border
+
+# Overflow and position
+overflow-auto overflow-hidden overflow-x-auto overflow-y-auto relative absolute sticky top-0 bottom-0 inset-0 z-10 isolate
+
+# Interaction
+cursor-pointer select-none pointer-events-none hover:bg-muted hover:bg-accent hover:text-foreground hover:underline transition-colors animate-spin animate-pulse
+
+# Responsive
+sm:block sm:hidden sm:flex sm:grid sm:flex-row sm:flex-col sm:grid-cols-2 sm:grid-cols-3 sm:grid-cols-4 sm:col-span-2 sm:w-auto sm:w-1/2 sm:w-1/3 sm:p-6 sm:px-6 sm:gap-6 sm:text-base sm:text-lg md:block md:hidden md:flex md:grid md:flex-row md:flex-col md:grid-cols-2 md:grid-cols-3 md:grid-cols-4 md:col-span-2 md:w-auto md:w-1/2 md:w-1/3 md:p-6 md:px-6 md:gap-6 md:text-base md:text-lg lg:block lg:hidden lg:flex lg:grid lg:flex-row lg:flex-col lg:grid-cols-2 lg:grid-cols-3 lg:grid-cols-4 lg:col-span-2 lg:w-auto lg:w-1/2 lg:w-1/3 lg:p-6 lg:px-6 lg:gap-6 lg:text-base lg:text-lg

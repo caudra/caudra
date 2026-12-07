@@ -224,7 +224,7 @@ mod tests {
 
     #[test_case("shell timeout" ; "two terms")]
     #[test_case("permisions" ; "typo")]
-    #[test_case("plugins.skill automation_dev" ; "config key")]
+    #[test_case("plugins.skill hooks" ; "config key")]
     fn model_search_lists_addresses_that_load(query: &str) {
         let library = site::library();
         let report = library.load(&format!("?{query}")).expect("search report");

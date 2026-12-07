@@ -32,6 +32,8 @@ use crate::access::{Action, Requester, Resource, Target, authorize};
 use crate::acp_socket::{self, ACP_PATH, Sockets, TICKET_PATH, TicketReply, offered_ticket};
 use crate::addresses;
 use crate::agents;
+use crate::app_triggers::{self, Triggers};
+use crate::apps::{self, AppFrames};
 #[cfg(feature = "web-ui")]
 use crate::assets::pages;
 use crate::auth::{
@@ -265,6 +267,10 @@ pub(crate) struct AppState {
     pub device_sessions: Arc<DeviceSessions>,
     /// What the hub read itself of the subscriptions it stores.
     pub vault_quota: Arc<VaultQuota>,
+    /// `None` while `[experimental] apps` is off.
+    pub apps: Option<Arc<AppFrames>>,
+    /// `None` while `[experimental] apps` is off.
+    pub triggers: Option<Arc<Triggers>>,
 }
 
 pub(crate) fn router(state: AppState) -> Router {
@@ -306,6 +312,7 @@ pub(crate) fn router(state: AppState) -> Router {
         .merge(notification_policy::routes())
         .merge(addresses::routes())
         .merge(hub_name::routes())
+        .merge(apps::api_routes())
         .merge(command_line)
         .route_layer(middleware::from_fn_with_state(
             Arc::clone(&state),
@@ -343,6 +350,8 @@ pub(crate) fn router(state: AppState) -> Router {
             FRAME_ROUTE,
             any(|state, request| forward(NodeClass::Frame, state, request)),
         )
+        .merge(apps::frame_routes())
+        .merge(app_triggers::webhook_routes())
         .route(link::LINK_PATH, websocket::route(link::upgrade))
         .merge(connect::gather_routes())
         .with_state(Arc::clone(&state))

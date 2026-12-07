@@ -3,7 +3,7 @@ import { lazy, Suspense } from "react"
 const ControlsPanel = lazy(() => import("#web/controls/panel"))
 
 /** A part of the controls that opens in view. */
-export type ControlsSection = "automations"
+export type ControlsSection = "hooks"
 
 /** The session's view settings and the native controls it lists. It is fixed
  * to the page, so it mounts outside the status strip that holds its button. */

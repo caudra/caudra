@@ -2,6 +2,7 @@ import { expect, test } from "bun:test"
 
 import { nodeIdSchema, SELF_NODE } from "@/lib/node"
 import {
+  APPS_EVENT,
   BOARD_EVENT,
   BROWSER_EVENT,
   DEVICES_EVENT,
@@ -84,4 +85,10 @@ test.each([
   ["no node of a node event's shape", NODES_EVENT, [{ node: NODE }]],
 ])("a presence with %s is skipped", (_, name, data) => {
   expect(parseEvents(frame(name, data)).events).toEqual([])
+})
+
+test("an app change is told, and one of another shape is skipped", () => {
+  const change = { app: "tracker", revision: "rev1", state_clock: 3 }
+  const { events } = parseEvents(frame(APPS_EVENT, change) + frame(APPS_EVENT, { app: "tracker" }))
+  expect(events).toEqual([{ kind: APPS_EVENT, change }])
 })

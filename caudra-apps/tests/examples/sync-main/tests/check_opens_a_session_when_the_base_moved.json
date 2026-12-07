@@ -1,0 +1,57 @@
+{
+  "trigger": "check",
+  "state": {
+    "worktree/app-feature": {
+      "name": "app-feature",
+      "repo": "acme/app",
+      "base": "main",
+      "cwd": "/home/alice/app-feature",
+      "check": "make check",
+      "synced": "aaa111"
+    }
+  },
+  "connections": [
+    {
+      "role": "code",
+      "request": {
+        "method": "GET",
+        "path": "repos/acme/app/commits/main"
+      },
+      "response": {
+        "json": {
+          "sha": "bbb222"
+        }
+      }
+    }
+  ],
+  "expect": {
+    "result": [
+      "test-session-1"
+    ],
+    "effects": [
+      {
+        "kind": "connection",
+        "role": "code",
+        "connection": "code",
+        "method": "GET",
+        "path": "repos/acme/app/commits/main",
+        "status": 200
+      },
+      {
+        "kind": "commission",
+        "cwd": "/home/alice/app-feature",
+        "session": "test-session-1"
+      }
+    ],
+    "state": {
+      "worktree/app-feature": {
+        "name": "app-feature",
+        "repo": "acme/app",
+        "base": "main",
+        "cwd": "/home/alice/app-feature",
+        "check": "make check",
+        "synced": "bbb222"
+      }
+    }
+  }
+}

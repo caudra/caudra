@@ -5,7 +5,7 @@ description: "Review pull requests on GitHub, GitLab, Gitea, Forgejo, and Codebe
 
 Integrations connect the [web UI](/docs/serve/#web-ui) to services outside Caudra. With GitHub, GitLab, Gitea, Forgejo, and Codeberg you review and merge pull requests and merge requests in a tab, check them out, and clone and publish repositories. With every service you find issues and hand them to a session.
 
-Integrations are part of the [web server](/docs/serve/), which is experimental. The agent does not use them. It keeps using `gh`, `glab`, its shell, and your [MCP servers](/docs/mcp/).
+Integrations are part of the [web server](/docs/serve/), which is experimental. The agent does not use them directly. It keeps using `gh`, `glab`, its shell, and your [MCP servers](/docs/mcp/). An [app](/docs/apps/#connections) can call a service through one of your connections without seeing its token.
 
 | Service | What you can do |
 | --- | --- |

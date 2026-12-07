@@ -136,7 +136,9 @@ pub fn declarations(names: &Names, servers: &[ServerView]) -> Vec<Declaration> {
         .filter_map(|(namespace, server_name)| {
             let server = by_name.get(server_name)?;
             let text = match server.state {
-                ServerState::Connected => server_declaration(namespace, &names.tools(server)),
+                ServerState::Connected => {
+                    namespace_declaration(namespace, SERVER_INTERFACE, &names.tools(server))
+                }
                 _ => format!("declare const {namespace}: {};\n", Side::Output.unknown()),
             };
             Some(Declaration {
@@ -147,7 +149,12 @@ pub fn declarations(names: &Names, servers: &[ServerView]) -> Vec<Declaration> {
         .collect()
 }
 
-fn server_declaration(namespace: &str, tools: &[(&str, &ToolView)]) -> String {
+/// `namespace` as a constant of type `namespace.interface`, whose methods are `tools`.
+pub fn namespace_declaration(
+    namespace: &str,
+    interface: &str,
+    tools: &[(&str, &ToolView)],
+) -> String {
     let mut methods = String::new();
     let mut inputs = String::new();
     for (method, tool) in tools {
@@ -161,7 +168,7 @@ fn server_declaration(namespace: &str, tools: &[(&str, &ToolView)]) -> String {
         ));
     }
     format!(
-        "declare namespace {namespace} {{\n{TS_INDENT}interface {SERVER_INTERFACE} {{\n{methods}{TS_INDENT}}}\n{inputs}}}\ndeclare const {namespace}: {namespace}.{SERVER_INTERFACE};\n"
+        "declare namespace {namespace} {{\n{TS_INDENT}interface {interface} {{\n{methods}{TS_INDENT}}}\n{inputs}}}\ndeclare const {namespace}: {namespace}.{interface};\n"
     )
 }
 

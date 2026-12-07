@@ -2,13 +2,13 @@
 //! [`AgentEvent`] variant, built by an exhaustive match, so a new event fails
 //! to compile until the wire carries it.
 
-use caudra_automation::snapshot::AutomationEvent;
+use caudra_hooks::snapshot::HookEvent;
 use caudra_providers::credentials::{
     CredentialExhaustion, CredentialSwitch, Reroute, RoutedCredential,
 };
 use caudra_providers::{
-    AutomationEventOrigin, AutopilotOrigin, Billing, DocumentSource, ImageSource,
-    PeerMessageOrigin, TaskEventOrigin, TokenUsage,
+    AutopilotOrigin, Billing, DocumentSource, HookEventOrigin, ImageSource, PeerMessageOrigin,
+    TaskEventOrigin, TokenUsage,
 };
 use caudra_storage::commission_spans::CommissionSpan;
 use caudra_storage::goal_log::GoalEvaluationOutcome;
@@ -285,7 +285,7 @@ pub enum WireEvent {
         thinking: Option<String>,
     },
     SessionState(Box<WireSessionStateChange>),
-    Automation(Box<AutomationEvent>),
+    Hook(Box<HookEvent>),
     ModelRerouted(Box<Reroute>),
     Error {
         message: String,
@@ -317,7 +317,8 @@ pub enum WireEvent {
         message_id: Option<MessageId>,
         task_event: Option<TaskEventOrigin>,
         peer_event: Option<PeerMessageOrigin>,
-        automation_event: Option<AutomationEventOrigin>,
+        #[serde(rename = "automation_event")]
+        hook_event: Option<HookEventOrigin>,
         autopilot_event: Option<AutopilotOrigin>,
     },
     Unrecorded {
@@ -933,7 +934,7 @@ impl Project for AgentEvent {
                 thinking: thinking.clone(),
             },
             Self::SessionState(change) => WireEvent::SessionState(change.project()),
-            Self::Automation(event) => WireEvent::Automation(event.clone()),
+            Self::Hook(event) => WireEvent::Hook(event.clone()),
             Self::ModelRerouted(reroute) => WireEvent::ModelRerouted(reroute.clone()),
             Self::Error { message } => WireEvent::Error {
                 message: message.clone(),
@@ -967,14 +968,14 @@ impl Project for AgentEvent {
                 message_id,
                 task_event,
                 peer_event,
-                automation_event,
+                hook_event,
                 autopilot_event,
             } => WireEvent::Injected {
                 text: text.clone(),
                 message_id: *message_id,
                 task_event: task_event.clone(),
                 peer_event: peer_event.clone(),
-                automation_event: automation_event.clone(),
+                hook_event: hook_event.clone(),
                 autopilot_event: autopilot_event.clone(),
             },
             Self::Unrecorded { gap, notice } => WireEvent::Unrecorded {
@@ -1384,7 +1385,7 @@ impl FromWire for AgentEvent {
                 Self::SettingsChanged { model, thinking }
             }
             WireEvent::SessionState(change) => Self::SessionState(FromWire::from_wire(change)?),
-            WireEvent::Automation(event) => Self::Automation(FromWire::from_wire(event)?),
+            WireEvent::Hook(event) => Self::Hook(FromWire::from_wire(event)?),
             WireEvent::ModelRerouted(reroute) => Self::ModelRerouted(FromWire::from_wire(reroute)?),
             WireEvent::Error { message } => Self::Error { message },
             WireEvent::PermissionRequest(request) => {
@@ -1413,14 +1414,14 @@ impl FromWire for AgentEvent {
                 message_id,
                 task_event,
                 peer_event,
-                automation_event,
+                hook_event,
                 autopilot_event,
             } => Self::Injected {
                 text,
                 message_id,
                 task_event,
                 peer_event,
-                automation_event,
+                hook_event,
                 autopilot_event,
             },
             WireEvent::Unrecorded { gap, notice } => Self::Unrecorded { gap, notice },
@@ -2102,7 +2103,7 @@ pub(crate) mod tests {
             AgentEvent::SessionState(Box::new(SessionStateChange::Title {
                 title: TEXT.to_owned(),
             })),
-            AgentEvent::Automation(Box::new(AutomationEvent::SaveSession)),
+            AgentEvent::Hook(Box::new(HookEvent::SaveSession)),
             AgentEvent::ModelRerouted(Box::new(
                 serde_json::from_value(json!({
                     "from": MODEL, "to": MODEL, "reason": { "reason": "home" }, "cached_tokens": 3,
@@ -2156,7 +2157,7 @@ pub(crate) mod tests {
                 message_id: Some(MessageId::generate()),
                 task_event: None,
                 peer_event: None,
-                automation_event: None,
+                hook_event: None,
                 autopilot_event: None,
             },
             AgentEvent::Unrecorded {

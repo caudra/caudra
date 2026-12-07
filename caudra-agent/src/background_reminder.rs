@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use caudra_providers::{AssistantTextState, HistoryItemKind, Message, StandingReminderKind};
 
-use crate::automation::handle::AutomationHandle;
+use crate::hooks::handle::HookHandle;
 use crate::{
     AgentEvent, EventSender, History,
     background::{BackgroundTasks, JobScope},
@@ -25,7 +25,7 @@ const UNKNOWN: &str =
 pub struct BackgroundReminderContext<'a> {
     pub background: Option<&'a BackgroundTasks>,
     pub jobs: Option<&'a JobScope>,
-    pub automation: Option<&'a AutomationHandle>,
+    pub hook: Option<&'a HookHandle>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -110,8 +110,8 @@ impl BackgroundReminderContext<'_> {
         turns: u32,
         force: bool,
     ) {
-        if !force && let Some(automation) = self.automation {
-            automation.refresh_reminder(history, event_tx, force);
+        if !force && let Some(hook) = self.hook {
+            hook.refresh_reminder(history, event_tx, force);
         }
         if let Some(message) = reminder(history, self.snapshot().as_ref(), turns, force) {
             let text = message.first_text_content().unwrap_or_default().to_owned();
@@ -121,7 +121,7 @@ impl BackgroundReminderContext<'_> {
                 message_id: history.message_ids().next_back(),
                 task_event: None,
                 peer_event: None,
-                automation_event: None,
+                hook_event: None,
                 autopilot_event: None,
             });
         }

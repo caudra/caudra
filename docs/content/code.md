@@ -3,7 +3,7 @@ title: "Code"
 description: "Run JavaScript and TypeScript snippets to compute and access past conversations, MCP servers, images, and the decision engine through modules."
 ---
 
-The model has one tool for running JavaScript and TypeScript, `code`. A snippet computes, reshapes data, and reaches what the session connects it to through [modules](#modules): the [stored history](#search-past-conversations) of your conversations, your [MCP servers](/docs/mcp/#code-mode), [image generation, the host description, and automations](#tools-reached-from-code), and the [decision engine](#decisions-and-reranking). It filters and summarises before anything reaches the model, so a search over hundreds of results can come back as three lines.
+The model has one tool for running JavaScript and TypeScript, `code`. A snippet computes, reshapes data, and reaches what the session connects it to through [modules](#modules): the [stored history](#search-past-conversations) of your conversations, your [MCP servers](/docs/mcp/#code-mode), [image generation and the host description](#tools-reached-from-code), the session's [hooks](/docs/hooks/), and the [decision engine](#decisions-and-reranking). It filters and summarises before anything reaches the model, so a search over hundreds of results can come back as three lines.
 
 ```ts
 const { hits } = await history.search("flaky retry test", { since: "2026-09-01" });
@@ -87,7 +87,8 @@ A module is a namespace of async calls that reach beyond the runtime. `await` ea
 | `graph` | `create`, `find`, `neighbors`, `paths`, `query`, `patch`, `propose`, `review`, and more: [graph documents](#graphs), experimental |
 | `typst` | `check`, `compile`, `preview`, `templates`, `new`: Typst documents compiled to PDF, PNG, or SVG, as [Typst](#typst) describes |
 | `host` | `environment`: the capabilities of the machine that runs commands |
-| `automation` | `list`, `validate`, `history`, `arm`, `disarm`, `delete` |
+| `hooks` | `arm`, `list`, `disarm`, `history`: [hooks](/docs/hooks/) this session runs on its events and schedules, experimental |
+| `apps` | `list`, `checkout`, `validate`, `test`, `try`, `publish`, `rollback`, `logs`, `call`: [apps](/docs/apps/), experimental. Each published app is also a namespace of its own, such as `standup` |
 | `browser` | `open`, `observe`, `perform`, `read`, `run`, and more: the [built-in browser](/docs/serve/#built-in-browser-experimental) |
 | `pstack` | `log`, `check_plan`, `worktree_audit`, `watch_pr`, `orch`, `statechart`: [pstack's scripts](#pstack-scripts), only while the pstack skill is on |
 
@@ -351,7 +352,6 @@ These built-in tools are not offered to the model on their own. The model calls 
 | `await pdf.<action>(...)` | `pdf` |
 | `await docs.<action>(...)` | `docs` |
 | `await host.environment()` | `execution_environment` |
-| `await automation.<action>(...)` | `automation` |
 | `await browser.<action>(...)` | `browser` |
 | `await messaging.sessions()` | `list_sessions` |
 | `await messaging.send(target, text, { reply_to })` | `send_message` |
@@ -360,7 +360,7 @@ These built-in tools are not offered to the model on their own. The model calls 
 | `await messaging.work()`, `messaging.<action>_work(work, ...)` | `work_assignment` |
 | `await messaging.commission(target, text, { key, deadline, wait })`, `messaging.<action>_commission(commission, ...)` | `commission` |
 
-A module call runs its tool exactly as a direct call did. The tool keeps its permission rules, its [tool group](/docs/system-prompts/#tool-groups), plan mode and read-only checks, change records, [usage](/docs/context/#inspect-the-active-window) under its own name, and its card. `host.environment()` describes the machine the session's commands run on. The snippet receives an object: the saved `path` of an image, the host's facts and commands, the automation runtime's records, or the peer tools' answers.
+A module call runs its tool exactly as a direct call did. The tool keeps its permission rules, its [tool group](/docs/system-prompts/#tool-groups), plan mode and read-only checks, change records, [usage](/docs/context/#inspect-the-active-window) under its own name, and its card. `host.environment()` describes the machine the session's commands run on. The snippet receives an object: the saved `path` of an image, the host's facts and commands, or the peer tools' answers.
 
 A direct call of one of these tools, on its own or inside `batch`, fails with the module call to use instead.
 
@@ -423,7 +423,7 @@ return checked.code === 0 ? "plan passes" : checked.stdout;
 | `pstack.orch("--store", dir, ...)` | `orch.ts` | Reads and writes the orchestrate store in the same file format. Every call names its store |
 | `pstack.statechart("from-spec", "Pay.tla")` | `statechart.mjs` | Checks a TLA+ spec with tla-checker in process and draws what the user sees as Mermaid charts, one per bug it finds, into a `Pay-statechart` folder beside the spec. `from-chart` turns an agreed chart into a TLA+ skeleton and checks it, and `compare` diffs two charts. The spec's mapping is a JavaScript module, `Pay.map.mjs`, that runs in a sandbox and cannot import other modules. Charts are `.mmd` only, with no `--png` |
 
-`pstack.watch_pr("--help")`, `pstack.orch("--help")`, and `pstack.statechart("--help")` list every option. A long-running call shows its latest line on the card. A run that reaches its `timeoutSec` stops its calls too, so a `watch_pr` still polling ends with it. To watch a pull request without holding the turn, arm the `pstack-watch-pr` [automation](/docs/automations/) that `pstack/poteto-mode/playbooks/babysit.md` describes.
+`pstack.watch_pr("--help")`, `pstack.orch("--help")`, and `pstack.statechart("--help")` list every option. A long-running call shows its latest line on the card. A run that reaches its `timeoutSec` stops its calls too, so a `watch_pr` still polling ends with it. To watch a pull request without holding the turn, ask the agent to arm a [hook](/docs/hooks/) with a `schedule` event that checks it.
 
 The scripts run on this machine.
 
@@ -440,9 +440,12 @@ Starting a run needs no permission prompt. The `code` tool is allowed by default
 | `history` in the current project | Allowed |
 | `history` in another project, or `scope: "all"` | Asks, as [Privacy and permissions](#privacy-and-permissions) describes |
 | `decisions.decide()`, `decisions.rerank()` | Allowed |
-| `image`, `render`, `sheet`, `drawing`, `typst`, `host`, `automation`, `browser` | Under the rules of the tool the call runs, such as `image_generate`. The prompt shows the call as the snippet made it |
+| `image`, `render`, `sheet`, `drawing`, `typst`, `host`, `browser` | Under the rules of the tool the call runs, such as `image_generate`. The prompt shows the call as the snippet made it |
 | `pstack.log()`, an `orch` command that changes the store, `statechart`'s `from-spec` and `from-chart` | Asks, scoped to `pstack:<script>`, naming the log file, store directory, or the input's folder and the output folder, so file rules and protected paths apply. Plan mode refuses them, because they write files |
 | `pstack.check_plan()`, `pstack.worktree_audit()`, `pstack.watch_pr()`, `statechart`'s help and `compare`, `orch`'s help and read-only commands such as `unit list`, `gate list`, and `frontier show` | Asks, scoped to `pstack:<script>`, naming the file or store a call reads. Plan mode allows them. `worktree_audit` still fetches the base branch |
+| An app's tool, or `apps.call()` | Asks, scoped to `app:<app>.<tool>`, as [app permissions](/docs/apps/#permissions) describe |
+| `apps.try()`, `apps.publish()`, `apps.rollback()` | Asks, scoped to `apps.try:<app>.<tool>`, `apps.publish:<app>`, or `apps.rollback:<app>`. The publish prompt shows the capability changes |
+| `apps.list()`, `apps.checkout()`, `apps.validate()`, `apps.test()`, `apps.logs()` | Allowed. A draft outside the project's read roots is refused |
 | `help()`, `mcp.search()`, `mcp.servers()` | Allowed |
 
 A deny rule for `code` itself blocks every run. `code` cannot be disabled with `disabled_tools` or a profile, because the modules live in it. Turn off a module's [tool group](/docs/system-prompts/#tool-groups) instead.

@@ -314,15 +314,9 @@ const = "MANIFEST_VERSION"
 kind = "config"
 
 [[tracked]]
-name = "automation-language"
-path = "caudra-automation/src/catalog.rs"
-const = "AUTOMATION_LANGUAGE_VERSION"
-kind = "record"
-
-[[tracked]]
-name = "automation-abi"
-path = "caudra-automation/src/catalog.rs"
-const = "AUTOMATION_ABI_VERSION"
+name = "hook-abi"
+path = "caudra-hooks/src/spec.rs"
+const = "HOOK_ABI_VERSION"
 kind = "record"
 
 [[tracked]]

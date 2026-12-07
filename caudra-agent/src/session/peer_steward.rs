@@ -23,8 +23,8 @@ use smol::Task;
 use tracing::warn;
 
 use crate::AgentMode;
-use crate::automation::handle::AutomationHandle;
 use crate::headless::{Live, peer_name};
+use crate::hooks::handle::HookHandle;
 use crate::peers::{PeerAgent, PeerDescriptor, PeerHost, PeerSession, ScreenerSource, SpanSink};
 use crate::permissions::PermissionManager;
 
@@ -245,7 +245,7 @@ pub(crate) struct PeerRegistrar {
     pub(crate) hold: Option<PeerHold>,
     pub(crate) mode: Arc<ArcSwap<AgentMode>>,
     pub(crate) permissions: Arc<PermissionManager>,
-    pub(crate) automations: Live<AutomationHandle>,
+    pub(crate) hooks: Live<HookHandle>,
     /// The persistent agent the session runs as.
     pub(crate) agent: Option<PeerAgent>,
     pub(crate) stop: PeerStop,
@@ -299,9 +299,9 @@ impl PeerRegistrar {
             warn!(%error, session = %session_id, "agent messaging name unavailable");
             notices.push(PeerNotice::Unnamed(error));
         }
-        if let Some(automations) = self.automations.current() {
-            automations.attach_messaging(Some(peer.clone()));
-            peer.set_observer(Some(automations.message_observer()));
+        if let Some(hooks) = self.hooks.current() {
+            hooks.attach_messaging(Some(peer.clone()));
+            peer.set_observer(Some(hooks.message_observer()));
         }
         let steward = PeerSteward::new(
             peer.clone(),
@@ -433,12 +433,12 @@ impl PeerSlot {
             suppressed: live.steward.suppressed(),
             wakes_suppressed: peer.wakes_suppressed(),
         });
-        if let Some(automations) = state
+        if let Some(hooks) = state
             .registrar
             .as_ref()
-            .and_then(|registrar| registrar.automations.current())
+            .and_then(|registrar| registrar.hooks.current())
         {
-            automations.attach_messaging(None);
+            hooks.attach_messaging(None);
         }
         peer.set_observer(None);
         peer.close();

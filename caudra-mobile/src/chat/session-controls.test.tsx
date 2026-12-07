@@ -3,7 +3,7 @@ import { afterEach, expect, jest, test } from "@jest/globals"
 import { act, fireEvent, render, screen } from "@testing-library/react-native"
 
 import { FORK_FEATURE, RETRY_FEATURE, REWIND_FEATURE } from "@/acp/composer"
-import { AUTOMATION_FEATURE, NO_RUNTIME, RETRY_NOW_FEATURE, REVERT_AT_FEATURE, REVERT_FEATURE, UNREVERT_FEATURE } from "@/acp/controls"
+import { HOOK_FEATURE, NO_RUNTIME, RETRY_NOW_FEATURE, REVERT_AT_FEATURE, REVERT_FEATURE, UNREVERT_FEATURE } from "@/acp/controls"
 import { panelTitle } from "@/chat/todos/model"
 import { RETRY_NOW_LABEL, RETRYING_NOW_TEXT, retryWaitText, UNDO_REVERT_LABEL } from "@/controls/model"
 import { FULL_SCREEN } from "@/navigation/full-screen"
@@ -81,8 +81,8 @@ test("each control opens its own sheet, and the prompts list latest first", asyn
   expect(open.mock.calls).toEqual([[{ kind: "todos" }], [{ kind: "background" }], [{ kind: "prompt", key: FIRST.key }]])
 })
 
-test("automations alone still open the background sheet", async () => {
-  await renderSheet(openStore(sessionWith(), [AUTOMATION_FEATURE]))
+test("hooks alone still open the background sheet", async () => {
+  await renderSheet(openStore(sessionWith(), [HOOK_FEATURE]))
   expect(screen.getByRole("button", { name: TASKS_LABEL })).toBeOnTheScreen()
 })
 

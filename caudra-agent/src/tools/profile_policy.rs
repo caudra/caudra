@@ -370,7 +370,7 @@ mod tests {
         );
     }
 
-    #[test_case("automation", false; "automations_off")]
+    #[test_case("graph", false; "graphs_off")]
     #[test_case("shell", true; "shell_without_scope")]
     fn profile_cannot_enable_absent_runtime(name: &'static str, available: bool) {
         let mut ctx = stub_ctx(&AgentMode::Build);

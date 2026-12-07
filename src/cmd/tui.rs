@@ -1505,7 +1505,7 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
             thinking,
             model_policy: Arc::new(stack.config.provider.model_policy.clone()),
             plugin_rules: stack.plugin_host.plugin_rules(),
-            automations: stack.config.automations,
+            hooks: stack.config.hooks,
             autopilot: stack.config.autopilot,
             peer_host,
         });
@@ -1628,7 +1628,6 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
         join_launch_groups(host, session, &cli.groups)?;
     }
     let mut joined_groups = !cli.groups.is_empty();
-    let mut launch_automations = std::mem::take(&mut cli.automations);
     let mut launch_autopilot = std::mem::take(&mut cli.autopilot);
     let mut link_state = linked::LinkState::default();
     let mut attach = std::mem::take(&mut cli.attach);
@@ -1768,7 +1767,6 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
                 startup_warnings: std::mem::take(&mut warnings),
                 untrusted_init_lua: stack.lua_layers.untrusted_project.clone(),
                 joined_groups: std::mem::take(&mut joined_groups),
-                launch_automations: std::mem::take(&mut launch_automations),
                 launch_autopilot: std::mem::take(&mut launch_autopilot),
                 storage: storage.clone(),
                 config: stack.config.agent.clone(),
@@ -1777,7 +1775,7 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
                     ConfigFlags::of(&cli),
                     stack.lua_layers.clone(),
                 ),
-                automations: stack.config.automations.clone(),
+                hooks: stack.config.hooks.clone(),
                 autopilot: stack.config.autopilot.clone(),
                 ui_config: stack.config.ui.clone(),
                 snapshots: stack.config.storage.snapshots,

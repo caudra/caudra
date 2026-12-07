@@ -26,8 +26,9 @@ use crate::autopilot::{
     DelegateAction, DelegateOutcome, DelegateOutput, WireError, mode_label,
 };
 use crate::decisions::{DecisionFeature, NoteAnchor, NoteSink};
+use crate::hooks::authorization::is_arming;
 use crate::tools::native::plan::{self, PlanAccess, PlanTarget};
-use crate::tools::{AUTOMATION_TOOL_NAME, PermissionIntent, PermissionScopes, ToolContext};
+use crate::tools::{PermissionIntent, PermissionScopes, ToolContext};
 use crate::types::Answerer;
 use crate::{AgentEvent, EventSender};
 use caudra_config::{DefaultEffect, FILE_WRITE_TOOLS, ToolKey};
@@ -55,7 +56,6 @@ const TAINTED_RESERVATION: &str = "tainted";
 const MAX_ITEM_INPUT_BYTES: usize = 2 * 1024;
 const ITEM_TOOL_LABEL: &str = "tool:";
 const ITEM_INPUT_LABEL: &str = "input:";
-const ITEM_ACTION_LABEL: &str = "action:";
 const ITEM_RESOURCES_LABEL: &str = "resources:";
 const ITEM_BULLET: &str = "-";
 const ITEM_PROTECTED: &str = "protected";
@@ -196,8 +196,8 @@ impl PermissionError {
 pub enum UnaskedStanding {
     /// The rules, the mode or the default let it run.
     Allows,
-    /// A rule, or the request itself, asks about every call.
-    Asks,
+    /// A rule, or the request itself, asks about every call, for this reason.
+    Asks(PromptReason),
     /// Nothing settles it, so enforcing it would ask.
     Unsettled,
     /// The rules or the default refuse it.
@@ -720,7 +720,7 @@ impl PermissionManager {
     /// How the current rules stand on the request, or `None` when its
     /// intent names no resources.
     #[allow(clippy::too_many_arguments)]
-    fn weigh_unasked(
+    pub(super) fn weigh_unasked(
         &self,
         tool: &ToolKey,
         scopes: &PermissionScopes,
@@ -730,6 +730,43 @@ impl PermissionManager {
         include_builtin_allows: bool,
         action: Option<&str>,
     ) -> Option<UnaskedStanding> {
+        let (policy, force_prompt) = self.unasked_policy(
+            tool,
+            scopes,
+            intent,
+            input,
+            identity,
+            include_builtin_allows,
+            action,
+        )?;
+        Some(match policy {
+            Err(error) => UnaskedStanding::Denies(PermissionError::with_guidance(
+                &tool.to_string(),
+                &scopes.scopes.join("; "),
+                error.to_string(),
+            )),
+            Ok(policy) if policy.automatic => UnaskedStanding::Allows,
+            Ok(policy) if policy.coverage.must_prompt || force_prompt => {
+                UnaskedStanding::Asks(policy.reason)
+            }
+            Ok(_) => UnaskedStanding::Unsettled,
+        })
+    }
+
+    /// The policy [`Self::enforce_with_intent`] would weigh the request under before it
+    /// prompts, with whether the request forces a prompt, or `None` when its intent names no
+    /// resources.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn unasked_policy(
+        &self,
+        tool: &ToolKey,
+        scopes: &PermissionScopes,
+        intent: Option<&PermissionIntent>,
+        input: &Value,
+        identity: Option<(PermissionSubject, PermissionExecutorKind)>,
+        include_builtin_allows: bool,
+        action: Option<&str>,
+    ) -> Option<(Result<CurrentPolicy, PermissionPolicyError>, bool)> {
         let (cwd, revision) = {
             let revision = self
                 .context_revision
@@ -800,18 +837,10 @@ impl PermissionManager {
         if scopes.plan_scoped {
             contain_authority_to_the_plan(&mut request);
         }
-        Some(match self.current_policy(&request, &context) {
-            Err(error) => UnaskedStanding::Denies(PermissionError::with_guidance(
-                &tool.to_string(),
-                &scopes.scopes.join("; "),
-                error.to_string(),
-            )),
-            Ok(policy) if policy.automatic => UnaskedStanding::Allows,
-            Ok(policy) if policy.coverage.must_prompt || context.force_prompt => {
-                UnaskedStanding::Asks
-            }
-            Ok(_) => UnaskedStanding::Unsettled,
-        })
+        Some((
+            self.current_policy(&request, &context),
+            context.force_prompt,
+        ))
     }
 
     pub async fn enforce_active_plan(
@@ -909,6 +938,9 @@ impl PermissionManager {
         let deny = |source, guidance| deny_by(source, guidance, Answerer::User);
         let allowed = |observed: ObservedPatterns<'_>, source: &'static str| {
             observed.keep();
+            if is_arming(tool, &scopes.scopes) {
+                self.record_arm_settlement(request_id, source);
+            }
             caudra_otel::emit::tool_decision(
                 &tool_string,
                 caudra_otel::emit::DECISION_ACCEPT,
@@ -1730,9 +1762,6 @@ fn decision_item(
         request.tool,
         &input[..cut]
     );
-    if request.tool == ToolKey::native(AUTOMATION_TOOL_NAME) {
-        let _ = writeln!(item, "{ITEM_ACTION_LABEL}\n{}", presentation.action);
-    }
     for resource in presentation.resources.iter().take(PROMPT_LOG_MAX_RESOURCES) {
         let _ = write!(
             item,
@@ -1834,6 +1863,7 @@ pub(super) mod tests {
 
     use std::collections::BTreeMap;
 
+    use crate::hooks::authorization::{arm_identity, arm_intent, arm_tool};
     use crate::tools::native;
     use crate::tools::native::plan::{self, PlanAccess, PlanTool};
     use crate::tools::registry::Tool;
@@ -1907,7 +1937,7 @@ pub(super) mod tests {
     const DELEGATE_DENY: &str = r#"{"action":"deny","reason":"outside the task","guidance":"run the narrower test instead"}"#;
     const DELEGATE_ESCALATE: &str = r#"{"action":"escalate","reason":"the user must choose"}"#;
     const DELEGATE_REASON: &str = "the user asked for the build";
-    const AUTOMATION_TRUST: &str = "trusts digest reviewed-digest";
+    const HOOK_SOURCE: &str = "export const meta = { name: \"reviewed-script\" };";
     const ESCALATION_REASON: &str = "the user must choose";
     const HUMAN_ALLOW: &str = "allow";
     const HUMAN_DENIAL: &str = "deny_guidance: run the narrower test instead";
@@ -3204,7 +3234,7 @@ pub(super) mod tests {
     #[test_case("write", "/tmp/file.txt" => true ; "write_in_cwd")]
     #[test_case("write", "/etc/passwd" => false ; "write_outside_cwd")]
     #[test_case("task", "task:research" => true ; "task_allowed")]
-    #[test_case("skill", r#"{"name":"caudra-automation-dev"}"# => true ; "skill_allowed")]
+    #[test_case("skill", r#"{"name":"caudra-hooks"}"# => true ; "skill_allowed")]
     #[test_case("bash", "cargo test" => false ; "bash_prompts")]
     #[test_case("bash", "echo hi" => true ; "literal_echo_allowed")]
     #[test_case("shell", "echo hi" => true ; "literal_echo_allowed_for_shell")]
@@ -4486,40 +4516,31 @@ pub(super) mod tests {
         manager
     }
 
-    #[test_case("arm:reviewed-script"; "arm")]
-    #[test_case("disarm:reviewed-script"; "disarm")]
-    #[test_case("delete:reviewed-script"; "delete")]
-    fn autopilot_can_approve_automation_lifecycle_prompts(scope: &str) {
+    #[test]
+    fn autopilot_can_approve_a_hook_arming() {
         let provider = ScriptedProvider::new(vec![Step::Answer(DELEGATE_ALLOW)]);
         let manager = autopilot_manager(provider.clone());
         let (event_tx, events) = flume::unbounded();
         let event_tx = EventSender::new(event_tx, 0);
         let answers = crate::AnswerBroker::default();
-        smol::block_on(manager.enforce_with_identity(
-            &ToolKey::native("automation"),
-            &PermissionScopes::single(scope.to_owned()),
-            &json!({"args": {"text": "x".repeat(MAX_ITEM_INPUT_BYTES)}, "trust": AUTOMATION_TRUST, "capabilities": {"network": [], "secrets": [], "messaging": {}}}),
+        smol::block_on(manager.enforce_with_intent(
+            &arm_tool(),
+            &arm_intent("hook:reviewed-script".to_owned()),
+            &json!({"action": "arm", "source": HOOK_SOURCE, "args": {"text": "x".repeat(MAX_ITEM_INPUT_BYTES)}}),
             &event_tx,
             Some(&answers),
             CONTROLLED_REQUEST,
             &CancelToken::none(),
             None,
-            Some((
-                PermissionSubject::Native {
-                    owner: crate::tools::native::OWNER.into(),
-                    contract: "automation".into(),
-                },
-                PermissionExecutorKind::Native,
-            )),
-            true,
-            None,
+            Some(arm_identity()),
+            false,
         ))
         .unwrap();
         let [prompt] = provider.prompts().try_into().unwrap();
-        assert!(prompt.contains(AUTOMATION_TRUST), "{prompt}");
-        for capability in ["network", "secrets", "messaging"] {
-            assert!(prompt.contains(&format!("{capability}:")), "{prompt}");
-        }
+        assert!(
+            prompt.contains(&format!("{ITEM_TOOL_LABEL} {}", arm_tool())),
+            "{prompt}"
+        );
         assert!(
             prompt.contains(&format!("{ITEM_RESERVED_LABEL} {ITEM_NOT_RESERVED}")),
             "{prompt}"

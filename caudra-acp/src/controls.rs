@@ -4,9 +4,10 @@ use caudra_agent::session::control::{
     RestoreMode, RestoreOutcome, RestoreRefusal, Restored, SessionCommand, SessionControl,
     SessionRequest,
 };
-use caudra_automation::request::AutomationRequest;
-use caudra_automation::snapshot::{ArmOrigin, PauseSource};
 use caudra_config::ModelPolicy;
+use caudra_hooks::request::HookRequest;
+use caudra_hooks::snapshot::{ArmOrigin, PauseSource};
+use caudra_hooks::spec::HookSpec;
 use caudra_storage::autopilot::AutopilotStopper;
 use caudra_storage::id::ItemId;
 use serde::Deserialize;
@@ -19,7 +20,7 @@ use crate::outbound::Caller;
 use crate::owner::{OwnerFuture, ask, tell};
 use crate::server::Server;
 
-pub(crate) const AUTOMATION_CONTROL: &str = "_caudra/automation/control";
+pub(crate) const HOOK_CONTROL: &str = "_caudra/hooks/control";
 pub(crate) const GOAL_CONTROL: &str = "_caudra/goal/control";
 pub(crate) const AUTOPILOT_CONTROL: &str = "_caudra/autopilot/control";
 pub(crate) const SESSION_REVERT: &str = "_caudra/session/revert";
@@ -46,33 +47,15 @@ struct Request<T> {
     rename_all_fields = "camelCase",
     deny_unknown_fields
 )]
-enum AutomationAction {
+enum HookAction {
     List,
-    Validate {
-        name: String,
-    },
     Arm {
         name: String,
+        spec: Option<Box<HookSpec>>,
         args: Option<Value>,
     },
     Disarm {
         name: String,
-    },
-    Inspect {
-        name: String,
-    },
-    SetArgs {
-        name: String,
-        args: Value,
-    },
-    SetState {
-        name: String,
-        state: Value,
-        expected_revision: u64,
-    },
-    ClearState {
-        name: String,
-        expected_revision: u64,
     },
     History {
         name: Option<String>,
@@ -82,47 +65,26 @@ enum AutomationAction {
     Resume,
 }
 
-impl From<AutomationAction> for AutomationRequest {
-    fn from(action: AutomationAction) -> Self {
+impl From<HookAction> for HookRequest {
+    fn from(action: HookAction) -> Self {
         match action {
-            AutomationAction::List => Self::List,
-            AutomationAction::Validate { name } => Self::Validate { name },
-            AutomationAction::Arm { name, args } => Self::Arm {
+            HookAction::List => Self::List,
+            HookAction::Arm { name, spec, args } => Self::Arm {
                 name,
+                spec,
                 args,
                 origin: ArmOrigin::Manual,
             },
-            AutomationAction::Disarm { name } => Self::Disarm { name },
-            AutomationAction::Inspect { name } => Self::Inspect {
-                name,
-                session_id: None,
-            },
-            AutomationAction::SetArgs { name, args } => Self::SetArgs { name, args },
-            AutomationAction::SetState {
-                name,
-                state,
-                expected_revision,
-            } => Self::SetState {
-                name,
-                state,
-                expected_revision,
-            },
-            AutomationAction::ClearState {
-                name,
-                expected_revision,
-            } => Self::ClearState {
-                name,
-                expected_revision,
-            },
-            AutomationAction::History { name, limit } => Self::History {
+            HookAction::Disarm { name } => Self::Disarm { name },
+            HookAction::History { name, limit } => Self::History {
                 name,
                 fire_id: None,
                 limit,
             },
-            AutomationAction::Pause => Self::Pause {
+            HookAction::Pause => Self::Pause {
                 by: PauseSource::Sdk,
             },
-            AutomationAction::Resume => Self::Resume,
+            HookAction::Resume => Self::Resume,
         }
     }
 }
@@ -208,15 +170,10 @@ fn operation(
     policy: &ModelPolicy,
 ) -> Result<OwnerFuture<Value>, AcpError> {
     Ok(match method {
-        AUTOMATION_CONTROL => {
-            let request = parse_params::<Request<AutomationAction>>(raw)?
-                .request
-                .into();
+        HOOK_CONTROL => {
+            let request = parse_params::<Request<HookAction>>(raw)?.request.into();
             project(
-                ask(control, |reply| SessionRequest::Automation {
-                    request,
-                    reply,
-                }),
+                ask(control, |reply| SessionRequest::Hook { request, reply }),
                 |response| json!(response),
             )
         }
@@ -319,7 +276,7 @@ fn project<T: Send + 'static>(
 ) -> OwnerFuture<Value> {
     Box::pin(async move {
         operation.await.map(value).map_err(|error| match error {
-            ControlError::Automation(error) => internal(&error).data(json!({"error": error})),
+            ControlError::Hook(error) => internal(&error).data(json!({"error": error})),
             error => control_error(error),
         })
     })
@@ -371,18 +328,18 @@ mod tests {
     use caudra_agent::session::control::{
         AutopilotReceipt, ControlCapabilities, SessionController,
     };
-    use caudra_automation::request::{AutomationError, AutomationResponse};
     use caudra_config::ModelPolicy;
+    use caudra_hooks::request::{HookError, HookResponse};
     use caudra_storage::id::ItemId;
     use flume::Receiver;
     use test_case::test_case;
 
     use super::{
-        AUTOMATION_CONTROL, AUTOPILOT_CONTROL, EMPTY_SWITCH, GOAL_CONTROL, LIVE_SWITCH, RETRY_NOW,
+        AUTOPILOT_CONTROL, EMPTY_SWITCH, GOAL_CONTROL, HOOK_CONTROL, LIVE_SWITCH, RETRY_NOW,
         SESSION_REVERT, SESSION_UNREVERT, operation,
     };
     use super::{
-        ArmOrigin, AutomationRequest, AutopilotRequest, ControlError, GoalAdmission, GoalRequest,
+        ArmOrigin, AutopilotRequest, ControlError, GoalAdmission, GoalRequest, HookRequest,
         LiveCommand, QueueRefusal, RestoreMode, RestoreOutcome, RestoreRefusal, Restored,
         SessionCommand, SessionRequest, Value, json,
     };
@@ -398,7 +355,6 @@ mod tests {
     const CONDITION: &str = "the checks pass";
     const BLOCKED: &str = "finish choosing a plan first";
     const EDITED: &str = "a reverted file changed since";
-    const REVISION: u64 = 7;
     const ITEM_ID: &str = "itm_01k8zpx2scfn79y451pb1x9sfp";
     const MESSAGE_ID: &str = "msg_01k8zpx2scfn79y451pb1x9sfp";
     const CALL_ID: &str = "toolu_01";
@@ -443,22 +399,21 @@ mod tests {
         json!(error)["data"].clone()
     }
 
-    #[test_case(json!({"action": "arm", "name": NAME, "args": {"target": TASK}}), AutomationRequest::Arm {name: NAME.into(), args: Some(json!({"target": TASK})), origin: ArmOrigin::Manual}; "arm_as_manual")]
-    #[test_case(json!({"action": "setState", "name": NAME, "state": {}, "expectedRevision": REVISION}), AutomationRequest::SetState {name: NAME.into(), state: json!({}), expected_revision: REVISION}; "revision_fenced_state")]
-    #[test_case(json!({"action": "inspect", "name": NAME}), AutomationRequest::Inspect {name: NAME.into(), session_id: None}; "current_session_only")]
-    fn automation_requests_preserve_owner_authority(action: Value, expected: AutomationRequest) {
-        let (operation, requests) = operate(AUTOMATION_CONTROL, json!({"request": action}));
-        let SessionRequest::Automation { request, reply } = control_request(&requests) else {
-            panic!("expected automation request")
+    #[test_case(json!({"action": "arm", "name": NAME, "args": {"target": TASK}}), HookRequest::Arm {name: NAME.into(), spec: None, args: Some(json!({"target": TASK})), origin: ArmOrigin::Manual}; "arm_as_manual")]
+    #[test_case(json!({"action": "history", "name": NAME, "limit": 5}), HookRequest::History {name: Some(NAME.into()), fire_id: None, limit: Some(5)}; "history_of_one_hook")]
+    fn hook_requests_preserve_owner_authority(action: Value, expected: HookRequest) {
+        let (operation, requests) = operate(HOOK_CONTROL, json!({"request": action}));
+        let SessionRequest::Hook { request, reply } = control_request(&requests) else {
+            panic!("expected hook request")
         };
         assert_eq!(request, expected);
-        reply.send(Ok(AutomationResponse::Ack));
+        reply.send(Ok(HookResponse::Ack));
         assert_eq!(answered(operation).unwrap(), json!({"kind": "ack"}));
     }
 
-    #[test_case(AUTOMATION_CONTROL, json!({"action": "trust", "name": NAME, "digest": SESSION}); "no_automation_trust")]
-    #[test_case(AUTOMATION_CONTROL, json!({"action": "arm", "name": NAME, "origin": "always"}); "no_spoofed_origin")]
-    #[test_case(AUTOMATION_CONTROL, json!({"action": "inspect", "name": NAME, "sessionId": SESSION}); "no_cross_session_inspection")]
+    #[test_case(HOOK_CONTROL, json!({"action": "trust", "name": NAME, "digest": SESSION}); "no_hook_trust")]
+    #[test_case(HOOK_CONTROL, json!({"action": "arm", "name": NAME, "origin": "always"}); "no_spoofed_origin")]
+    #[test_case(HOOK_CONTROL, json!({"action": "inspect", "name": NAME}); "no_inspector")]
     fn internal_controls_are_not_wire_requests(method: &str, action: Value) {
         let (operation, requests) = operate(method, json!({"request": action}));
         assert!(operation.is_err());
@@ -575,17 +530,17 @@ mod tests {
     }
 
     #[test]
-    fn automation_errors_keep_their_typed_detail() {
+    fn hook_errors_keep_their_typed_detail() {
         let (operation, requests) = operate(
-            AUTOMATION_CONTROL,
+            HOOK_CONTROL,
             json!({"request": {"action": "disarm", "name": NAME}}),
         );
-        let SessionRequest::Automation { reply, .. } = control_request(&requests) else {
-            panic!("expected automation request")
+        let SessionRequest::Hook { reply, .. } = control_request(&requests) else {
+            panic!("expected hook request")
         };
-        let error = AutomationError::Unavailable;
+        let error = HookError::Unavailable;
         let expected = json!(error);
-        reply.send(Err(ControlError::Automation(error)));
+        reply.send(Err(ControlError::Hook(error)));
         assert_eq!(refusal(answered(operation).unwrap_err())["error"], expected);
     }
 
@@ -662,7 +617,7 @@ mod tests {
             .unwrap()
             .client = None;
         for method in [
-            AUTOMATION_CONTROL,
+            HOOK_CONTROL,
             GOAL_CONTROL,
             AUTOPILOT_CONTROL,
             SESSION_REVERT,

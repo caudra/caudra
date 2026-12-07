@@ -531,10 +531,10 @@ pub(crate) mod tests {
     use super::*;
     use crate::Envelope;
     use crate::agent::History;
-    use crate::automation::clock::FakeClock;
     use crate::autopilot::wire::{DelegateAction, MAX_DECISION_ATTEMPTS, WireError};
     use crate::autopilot::{ChatSession, MAX_CONCURRENT_DECISIONS};
     use crate::cancel::CancelTrigger;
+    use crate::hooks::clock::FakeClock;
     use crate::types::AutopilotEvent;
 
     const START_MS: i64 = 1_790_000_000_000;
