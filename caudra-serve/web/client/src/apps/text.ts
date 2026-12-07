@@ -1,8 +1,9 @@
-import type { AppHealth, HealthReason, OccurrenceStatus, RunPrincipal, RunStatus } from "@/apps/api"
+import type { AppHealth, AppSummary, HealthReason, OccurrenceStatus, RunPrincipal, RunStatus } from "@/apps/api"
 import type { PillTone } from "@/lib/state-tone"
 
 /** The service a message target's binding names: a session, never a saved connection. */
 export const SESSION_SERVICE = "session"
+export const NO_RUNS = "No runs yet"
 const SECOND_MS = 1000
 const MINUTE_MS = 60 * SECOND_MS
 const HOUR_MS = 60 * MINUTE_MS
@@ -125,6 +126,17 @@ export function relativeTime(at: number, now = Date.now()): string {
   const elapsed = at - now
   const [unit, size] = RELATIVE_UNITS.find(([, size]) => Math.abs(elapsed) >= size) ?? ["second", SECOND_MS]
   return relative.format(Math.trunc(elapsed / size), unit)
+}
+
+/** How `app`'s newest run went and when, such as "Failed 2 hours ago", or since when it runs. */
+export function lastRunText(app: Pick<AppSummary, "running" | "last_run">, now = Date.now()): string {
+  const run = app.running ?? app.last_run
+  if (run === null) return NO_RUNS
+  return `${RUN_STATUS[run.status].label} ${relativeTime(run.finished_at ?? run.started_at, now)}`
+}
+
+export function nextTriggerText(at: number, now = Date.now()): string {
+  return `Next trigger ${relativeTime(at, now)}`
 }
 
 /** How long a run took, such as "340 ms", "4.2 s" or "3 min 5 s". */

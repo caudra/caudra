@@ -13,15 +13,16 @@ function activityKey(change: AppChange | undefined): string {
   return change === undefined ? "" : `${change.revision} ${change.activity_clock ?? ""}`
 }
 
-/** The apps the server runs, listed as the page opens and again as any app's revision or activity moves. */
-export function useAppsListing() {
+/** The apps the server runs, listed as the page opens and again as any app's revision or activity moves, while
+ * `shown`. */
+export function useAppsListing(shown = true) {
   const listing = useApp((state) => state.appsListing)
   const error = useApp((state) => state.appsError)
   const refresh = useApp((state) => state.refreshApps)
   const moved = useApp((state) => Object.entries(state.appChanges).map(([app, change]) => `${app} ${activityKey(change)}`).sort().join("\n"))
   useEffect(() => {
-    void refresh()
-  }, [refresh, moved])
+    if (shown) void refresh()
+  }, [refresh, moved, shown])
   return { listing, error }
 }
 

@@ -1,9 +1,12 @@
 import { expect, test } from "bun:test"
 
-import { durationText, needsIntegrations, reasonText, relativeTime, scheduleText, SESSION_SERVICE } from "@/apps/text"
+import type { RunSummary } from "@/apps/api"
+import { durationText, lastRunText, needsIntegrations, nextTriggerText, NO_RUNS, reasonText, relativeTime, scheduleText, SESSION_SERVICE } from "@/apps/text"
 
 const NOW = 1_700_000_000_000
 const MINUTE_MS = 60_000
+const HOUR_MS = 60 * MINUTE_MS
+const RUN: RunSummary = { run: "aprun_1", tool: "post", status: "completed", principal: "trigger", started_at: NOW - 2 * HOUR_MS, finished_at: null }
 
 test.each([
   ["* * * * *", null, "Every minute"],
@@ -35,6 +38,18 @@ test.each([
   [185_000, "3 min 5 s"],
 ])("%p ms reads %p", (ms, text) => {
   expect(durationText(ms)).toBe(text)
+})
+
+test.each([
+  ["a finished run says how it ended and when", { running: null, last_run: { ...RUN, status: "failed", finished_at: NOW - 2 * HOUR_MS } }, "Failed 2 hours ago"],
+  ["a run still going says when it started", { running: { ...RUN, status: "started", started_at: NOW - 3 * MINUTE_MS }, last_run: { ...RUN, finished_at: NOW - HOUR_MS } }, "Started 3 minutes ago"],
+  ["an app that never ran says so", { running: null, last_run: null }, NO_RUNS],
+] as const)("%s", (_, app, text) => {
+  expect(lastRunText(app, NOW)).toBe(text)
+})
+
+test("the next trigger reads how far off it is", () => {
+  expect(nextTriggerText(NOW + 5 * MINUTE_MS, NOW)).toBe("Next trigger in 5 minutes")
 })
 
 test("a removed connection says what to connect and sends the user to Integrations", () => {
