@@ -126,6 +126,7 @@ use hub_credentials::Pause;
 use hub_credentials::{Assignment, Lending, NodeReading, Refusals};
 use hub_mcp::McpSignIns;
 use lease_work::{InFlight, LeaseWork, LinkWork};
+pub use lent_env::install_hub_choices;
 pub(crate) use lent_env::{LentEnvStore, install_hub_side};
 pub use limits::{LimitDefaults, LimitsChange, change_limits, limit_lines, services_in_force};
 pub(crate) use limits::{NodeLimits, limits_in_force};

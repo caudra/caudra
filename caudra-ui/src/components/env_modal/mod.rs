@@ -3,6 +3,7 @@
 //! Secrets are listed by name only: no row ever holds their value.
 
 mod form;
+mod lent;
 mod local;
 mod rows;
 mod secrets;
@@ -31,6 +32,7 @@ use crate::repaint::Cadence;
 use crate::theme;
 
 use form::{EnvForm, FormKey, FormKind};
+use lent::{LENT_READ_ONLY, LENT_SECTION, lent_rows};
 pub(crate) use local::LocalEnvironment;
 use local::local_rows;
 use rows::{EnvRow, FORWARDED_SECTION, RowAction};
@@ -69,6 +71,8 @@ const COMMAND_KEYS: &[char] = &[
     MOVE_KEY,
     RENEW_KEY,
 ];
+/// The keys that would change the selected row, which a lent row refuses.
+const ROW_EDIT_KEYS: &[char] = &[TOGGLE_KEY, EDIT_KEY, DELETE_KEY, MOVE_KEY, RENEW_KEY];
 const TITLE: &str = " Environment ";
 const COUNT_SEPARATOR: &str = " · ";
 const LOADING: &str = "Loading…";
@@ -377,7 +381,14 @@ impl EnvModal {
             }
             return EnvAction::Consumed;
         }
-        match plain_char(&key) {
+        let character = plain_char(&key);
+        if character.is_some_and(|character| ROW_EDIT_KEYS.contains(&character))
+            && self.selected_lent()
+        {
+            self.message = Some(LENT_READ_ONLY.to_owned());
+            return EnvAction::Consumed;
+        }
+        match character {
             Some(TOGGLE_KEY) => self.picker_key(key::ENTER.to_key_event()),
             Some(ADD_KEY) => self.open_value_form(false),
             Some(EDIT_KEY) => self.open_value_form(true),
@@ -449,7 +460,8 @@ impl EnvModal {
             RowAction::None
             | RowAction::SetEntry
             | RowAction::Pattern(_)
-            | RowAction::Secret(_) => {
+            | RowAction::Secret(_)
+            | RowAction::Lent => {
                 return EnvAction::Consumed;
             }
         };
@@ -470,7 +482,9 @@ impl EnvModal {
                     name: row.name.clone(),
                     scope: *scope,
                 })),
-                RowAction::None | RowAction::Forward | RowAction::Unforward => None,
+                RowAction::None | RowAction::Forward | RowAction::Unforward | RowAction::Lent => {
+                    None
+                }
             });
         let Some(change) = change else {
             self.message = Some(DELETE_HINT.to_owned());
@@ -565,6 +579,12 @@ impl EnvModal {
             self.message = Some(EXPIRED_HINT.to_owned());
         }
         expired
+    }
+
+    fn selected_lent(&self) -> bool {
+        self.picker
+            .selected_item()
+            .is_some_and(|row| row.action == RowAction::Lent)
     }
 
     fn selected_secret(&self) -> Option<(String, SecretScope)> {
@@ -745,7 +765,8 @@ impl EnvModal {
             .local
             .as_ref()
             .map(|local| {
-                let mut rows = secret_rows(&local.secrets);
+                let mut rows = secret_rows(&local.secrets, &local.hub_uses);
+                rows.extend(lent_rows(&local.lent));
                 rows.extend(local_rows(local));
                 rows
             })
@@ -813,7 +834,9 @@ impl EnvModal {
     }
 
     fn counts<'a>(rows: impl Iterator<Item = &'a EnvRow>) -> String {
-        let rows: Vec<&EnvRow> = rows.filter(|row| row.section != SECRETS_SECTION).collect();
+        let rows: Vec<&EnvRow> = rows
+            .filter(|row| row.section != SECRETS_SECTION && row.section != LENT_SECTION)
+            .collect();
         let forwarded = rows
             .iter()
             .filter(|row| row.section == FORWARDED_SECTION || row.action == RowAction::SetEntry)
@@ -835,6 +858,8 @@ impl EnvModal {
             filter_footer
         } else if self.selected_secret().is_some() {
             secret_footer
+        } else if self.selected_lent() {
+            lent_footer
         } else {
             browse_footer
         }
@@ -843,13 +868,11 @@ impl EnvModal {
 
 impl Overlay for EnvModal {
     fn docs_topic(&self) -> Option<DocsTopic> {
-        let on_secrets = self
-            .picker
-            .selected_item()
-            .is_some_and(|row| row.section == SECRETS_SECTION);
-        Some(match on_secrets {
-            true => DocsTopic::Secrets,
-            false => DocsTopic::ShellEnv,
+        let section = self.picker.selected_item().map(|row| row.section);
+        Some(match section {
+            Some(SECRETS_SECTION) => DocsTopic::Secrets,
+            Some(LENT_SECTION) => DocsTopic::HubSecrets,
+            _ => DocsTopic::ShellEnv,
         })
     }
 
@@ -950,6 +973,15 @@ fn secret_footer() -> Vec<Hint> {
     ]
 }
 
+fn lent_footer() -> Vec<Hint> {
+    vec![
+        Hint::char(ADD_LABEL, "set"),
+        Hint::char(SECRET_LABEL, "secret"),
+        Hint::char(FILTER_LABEL, "filter"),
+        Hint::bind(key::ESC, "close"),
+    ]
+}
+
 fn browse_footer() -> Vec<Hint> {
     let mut hints = browse_hints();
     hints.push(Hint::bind(key::ESC, "close"));
@@ -972,12 +1004,13 @@ fn confirm_footer() -> Vec<Hint> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashSet;
-    use std::fs;
+    use std::collections::{BTreeMap, HashSet};
     use std::path::{Path, PathBuf};
     use std::time::{Duration, SystemTime};
+    use std::{fs, iter};
 
-    use caudra_agent::env_report::HostVariable;
+    use caudra_agent::env_report::{HostVariable, HubUse};
+    use caudra_agent::lent_env::{LentEntry, LentKind, LentRow, LentStatus, OwnSource};
     use caudra_config::EnvSource;
     use caudra_config::interpolation::FILE_OPEN;
     use crossterm::event::KeyCode;
@@ -986,7 +1019,11 @@ mod tests {
     use tempfile::TempDir;
     use test_case::test_case;
 
-    use super::local::{NOT_FORWARDABLE_SECTION, PROJECT_NOTE};
+    use super::lent::{
+        ACTIVE_STATE, LEND_ONLY_BADGE, OVERRIDDEN_STATE, REFUSED_STATE, UNAVAILABLE_STATE,
+        VARIABLE_BADGE, lend_only_note,
+    };
+    use super::local::{NOT_FORWARDABLE_SECTION, PROJECT_NOTE, SET_SECTION};
     use super::rows::{BUILT_IN_STATE, MASK};
     use super::secrets::{ALL_SESSIONS_STATE, EXPIRED_STATE, REMEMBERED_BADGE, SESSION_BADGE};
     use super::*;
@@ -1014,6 +1051,10 @@ mod tests {
     const LISTED_TWICE: &str = "a remembered secret is listed once, under Secrets";
     const SESSION_LEFT: Duration = Duration::from_secs(5 * 60 * 60 + 30 * 60);
     const EXPIRES_IN_FIVE_HOURS: &str = "expires in 5h";
+    const LENT_NAME: &str = "AWS_PROFILE";
+    const LENT_ID: &str = "env_prod";
+    const LENT_LABEL: &str = "prod";
+    const REFUSAL: &str = "missing_value";
 
     struct LocalFixture {
         path: PathBuf,
@@ -1042,16 +1083,19 @@ mod tests {
                 .collect(),
             credentials: HashSet::new(),
             secrets: secrets.to_vec(),
+            lent: Vec::new(),
+            hub_uses: BTreeMap::new(),
         })
     }
 
     /// `config` gets the directory the config is written to, where a remembered secret's file
-    /// holds [`SECRET_CANARY`].
+    /// holds [`SECRET_CANARY`]. `hub` adds what the hub lends or chose.
     fn opened(
         config: impl FnOnce(&Path) -> String,
         variables: &[(&str, &str, EnvSource)],
         secrets: &[SecretListing],
         open: impl FnOnce(&mut EnvModal) -> EnvAction,
+        hub: impl FnOnce(&mut LocalEnvironment),
     ) -> LocalFixture {
         let directory = TempDir::new().unwrap();
         let path = directory.path().join(CONFIG_FILE);
@@ -1062,8 +1106,10 @@ mod tests {
             open(&mut modal),
             EnvAction::Request(EnvRequest::LoadLocal)
         ));
+        let mut local = environment(&path, variables, secrets);
+        hub(&mut local);
         modal.receive(EnvReply::Local {
-            environment: Ok(environment(&path, variables, secrets)),
+            environment: Ok(local),
             error: None,
         });
         LocalFixture {
@@ -1074,14 +1120,28 @@ mod tests {
     }
 
     fn local_fixture(config: &str, variables: &[(&str, &str, EnvSource)]) -> LocalFixture {
-        opened(|_| config.to_owned(), variables, &[], |modal| modal.open())
+        opened(
+            |_| config.to_owned(),
+            variables,
+            &[],
+            |modal| modal.open(),
+            |_| {},
+        )
     }
 
     fn secrets_fixture(
         config: impl FnOnce(&Path) -> String,
         secrets: &[SecretListing],
     ) -> LocalFixture {
-        opened(config, &[], secrets, EnvModal::open_secrets)
+        opened(config, &[], secrets, EnvModal::open_secrets, |_| {})
+    }
+
+    fn hub_fixture(
+        config: impl FnOnce(&Path) -> String,
+        secrets: &[SecretListing],
+        hub: impl FnOnce(&mut LocalEnvironment),
+    ) -> LocalFixture {
+        opened(config, &[], secrets, |modal| modal.open(), hub)
     }
 
     fn no_config(_: &Path) -> String {
@@ -1553,5 +1613,155 @@ mod tests {
     fn secrets_without_any_says_how_to_save_one() {
         let fixture = secrets_fixture(no_config, &[]);
         assert!(info(&fixture.modal).contains(NO_SECRETS));
+    }
+
+    fn lent(status: LentStatus) -> LentRow {
+        LentRow {
+            entry: LentEntry {
+                name: LENT_NAME.to_owned(),
+                id: LENT_ID.to_owned(),
+                label: LENT_LABEL.to_owned(),
+                kind: LentKind::Variable,
+            },
+            status,
+        }
+    }
+
+    fn lent_fixture(status: LentStatus) -> LocalFixture {
+        hub_fixture(no_config, &[], |local| local.lent = vec![lent(status)])
+    }
+
+    fn section_row<'a>(modal: &'a EnvModal, section: &str, name: &str) -> &'a EnvRow {
+        rows(modal)
+            .into_iter()
+            .find(|row| row.section == section && row.name == name)
+            .unwrap()
+    }
+
+    fn select_lent(modal: &mut EnvModal) {
+        assert!(
+            modal
+                .picker
+                .select_item_by(|row| row.section == LENT_SECTION)
+        );
+        modal.settle();
+    }
+
+    #[test_case(LentStatus::Active, ACTIVE_STATE ; "active")]
+    #[test_case(LentStatus::Overridden(OwnSource::Set), OVERRIDDEN_STATE ; "overridden")]
+    #[test_case(LentStatus::Unavailable, UNAVAILABLE_STATE ; "unavailable")]
+    #[test_case(LentStatus::Refused(REFUSAL.to_owned()), REFUSED_STATE ; "refused")]
+    fn a_node_lists_each_lent_entry_with_its_label_and_status(status: LentStatus, state: &str) {
+        let mut fixture = lent_fixture(status);
+        let modal = &mut fixture.modal;
+
+        let lent = section_row(modal, LENT_SECTION, LENT_NAME);
+        assert_eq!(lent.detail(), Some(LENT_LABEL));
+        assert_eq!(lent.suffix(), Some(state));
+        assert_eq!(lent.badge(), Some(VARIABLE_BADGE));
+        let screen = render(modal);
+        for shown in [LENT_SECTION, LENT_NAME, LENT_LABEL, state] {
+            assert!(screen.contains(shown), "{shown} missing from {screen}");
+        }
+        select_lent(modal);
+        assert_eq!(modal.docs_topic(), Some(DocsTopic::HubSecrets));
+    }
+
+    #[test]
+    fn a_refused_entry_says_why() {
+        let mut fixture = lent_fixture(LentStatus::Refused(REFUSAL.to_owned()));
+        select_lent(&mut fixture.modal);
+
+        assert!(info(&fixture.modal).contains(REFUSAL));
+    }
+
+    #[test]
+    fn lent_rows_stay_out_of_the_counts() {
+        let fixture = lent_fixture(LentStatus::Active);
+
+        assert_eq!(
+            EnvModal::counts(rows(&fixture.modal).into_iter()),
+            EnvModal::counts(iter::empty())
+        );
+    }
+
+    #[test_case(TOGGLE_KEY ; "toggle")]
+    #[test_case(EDIT_KEY ; "edit")]
+    #[test_case(DELETE_KEY ; "delete")]
+    #[test_case(MOVE_KEY ; "move")]
+    #[test_case(RENEW_KEY ; "renew")]
+    fn a_lent_row_refuses_every_edit(character: char) {
+        let mut fixture = lent_fixture(LentStatus::Active);
+        let modal = &mut fixture.modal;
+        select_lent(modal);
+
+        assert!(matches!(
+            press(modal, KeyCode::Char(character)),
+            EnvAction::Consumed
+        ));
+        assert!(modal.form.is_none() && modal.pending.is_none());
+        assert!(info(modal).contains(LENT_READ_ONLY), "{}", info(modal));
+    }
+
+    #[test]
+    fn a_lent_row_still_lets_a_new_value_be_set() {
+        let mut fixture = lent_fixture(LentStatus::Active);
+        let modal = &mut fixture.modal;
+        select_lent(modal);
+
+        press(modal, KeyCode::Char(ADD_KEY));
+
+        assert!(matches!(modal.form.as_ref().unwrap().kind, FormKind::Value));
+    }
+
+    fn replaced() -> HubUse {
+        let LentRow { entry, .. } = lent(LentStatus::Active);
+        HubUse::Replaced(entry)
+    }
+
+    #[test_case(replaced() ; "replaced")]
+    #[test_case(HubUse::Skipped ; "skipped")]
+    fn a_set_name_the_hub_gives_another_entry_is_lend_only(hub_use: HubUse) {
+        let note = lend_only_note(PLAIN_NAME, &hub_use);
+        let mut fixture = hub_fixture(
+            |_| format!("[agent.shell_env]\nset = {{ {PLAIN_NAME} = \"on\" }}\n"),
+            &[],
+            |local| {
+                local.hub_uses = BTreeMap::from([(PLAIN_NAME.to_owned(), hub_use)]);
+            },
+        );
+        let modal = &mut fixture.modal;
+
+        let set = section_row(modal, SET_SECTION, PLAIN_NAME);
+        assert_eq!(set.badge(), Some(LEND_ONLY_BADGE));
+        assert_eq!(set.note.as_deref(), Some(note.as_str()));
+        assert!(
+            modal
+                .picker
+                .select_item_by(|row| row.section == SET_SECTION)
+        );
+        press(modal, KeyCode::Char(EDIT_KEY));
+        assert!(matches!(modal.form.as_ref().unwrap().kind, FormKind::Value));
+    }
+
+    #[test]
+    fn a_remembered_secret_the_hub_only_lends_is_lend_only() {
+        let fixture = hub_fixture(
+            remembered_config,
+            &[listing(REMEMBERED_SECRET, SecretScope::Remembered, None)],
+            |local| {
+                local.hub_uses = BTreeMap::from([(REMEMBERED_SECRET.to_owned(), HubUse::Skipped)]);
+            },
+        );
+
+        let secret = section_row(&fixture.modal, SECRETS_SECTION, REMEMBERED_SECRET);
+        assert_eq!(secret.badge(), Some(LEND_ONLY_BADGE));
+        assert!(
+            secret
+                .note
+                .as_deref()
+                .unwrap()
+                .starts_with(&lend_only_note(REMEMBERED_SECRET, &HubUse::Skipped))
+        );
     }
 }

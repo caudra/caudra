@@ -371,7 +371,7 @@ WORKCELL_BASH_EXECUTABLE=/usr/bin/bash caudra
 
 ### Forwarding more variables
 
-Run `/env` to see the variables available to Caudra and choose which ones reach shell commands. The same settings live in the global `caudra.toml`:
+Run `/env` to see the variables available to Caudra and choose which ones reach shell commands. With [`caudra serve`](/docs/serve/#node-env-and-secrets), each machine's **Env & secrets** tab in the web UI does the same. The settings live in the global `caudra.toml`:
 
 ```toml
 [agent.shell_env]
@@ -382,6 +382,7 @@ set = { AWS_PROFILE = "readonly", AGENT_TOKEN = "{env:CAUDRA_AGENT_TOKEN}" }
 - `pass` forwards host variables by exact name or by a `NAME_*` prefix. A name that is unset is skipped. A bare `*` is refused, because the host environment holds your provider keys.
 - `set` gives a command a value of its own, so the agent can use a different Docker host or AWS profile from your terminal. `{env:NAME}` reads a value from Caudra's environment or the global `.env`, and `{file:PATH}` reads one from a file. Both keep a secret out of `caudra.toml`. See [Values from files](/docs/configuration/#values-from-files).
 - `set` wins over `pass`, and both win over the variables listed above. `NO_COLOR` and `CLICOLOR` are always set last.
+- A variable a [hub lends](/docs/secrets/#secrets-from-the-hub) wins over the variables listed above. `pass`, `set`, and secrets win over it, so the machine's own value of a name is the one commands get. `/env` lists lent variables under **Lent by hub**, read-only.
 - Names that decide how Bash starts, such as `BASH_ENV`, `ENV`, `IFS`, `PS4`, and `PWD`, are refused, and so is a prefix that would match one.
 - Values for `pass` come from the environment Caudra started with and the global `.env`. A project `.env` never supplies one, so a repository cannot choose the value of a variable you forward. Tools in the repository can still read its `.env` file themselves.
 - Only the global file may hold this table. A project `.caudra/caudra.toml` that holds it fails to load.

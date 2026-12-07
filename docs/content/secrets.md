@@ -54,12 +54,28 @@ Every local session receives it from the next shell command, as it does any [for
 
 A replaced or moved secret applies from the next shell command. When you replace a remembered secret, every session in this Caudra process reads the new file at once. Another running Caudra process reads it the next time it loads its config. Deleting a remembered secret removes the `set` entry first and then the file, so the config never points at a missing file.
 
+With [`caudra serve`](/docs/serve/#node-env-and-secrets), each machine's **Env & secrets** tab in the web UI lists its remembered secrets and the secrets of every session on it, with each one's session and time left. The tab replaces, renews, moves, and deletes them, and **Add secret** saves a new one for all sessions. A value goes to the machine and never comes back to the browser.
+
+## Secrets from the hub
+
+A hub that [manages](/docs/serve/#manage-a-node) other machines can lend them variables and secrets. The hub keeps them as entries, each with a label, a variable name, a kind, and a value or a reference. Several entries may share a name, such as `prod` and `staging` for `AWS_PROFILE`, and each one has its own list of nodes. A node holds at most one entry per name, so giving it another entry of that name switches it. [Hub env and secrets](/docs/serve/#hub-env-and-secrets) says how to manage them.
+
+- The hub's own `[agent.shell_env] set` entries and remembered secrets are entries too, labelled with their name. A `pass` pattern is never lent.
+- The node's own value wins. Its `pass`, `set`, and secrets all take precedence over a lent value of the same name, and its **Env & secrets** tab marks the lent entry as overridden.
+- The node holds a lent value in memory only, never in a file. It drops the value when the link ends, when you take the entry back, or when the hub deletes it. A command already running keeps the value it started with.
+- Shell output hides a lent value as `${NAME}` when its kind is secret, or when it comes from a reference, which the hub reads again each time it lends it. A literal variable shows as written.
+- Lent values reach shell commands and the commands [pstack's scripts](/docs/code/#pstack-scripts) run. A node's `{env:NAME}` references in its MCP or provider config never see them.
+- `execution_environment` lists `NAME (lent by hub: <label>)`, or marks the entry unavailable while the link is down.
+
+In the node's `/env`, **Lent by hub** lists each entry with its label and status: `active`, `overridden`, `unavailable`, or `refused` with the reason. These rows are read-only. On the hub, `/env` marks a `set` entry or remembered secret **lend only** when the hub's own shell commands use another entry of that name, or none. Every Caudra process on the hub's machine follows the hub's choice, whether or not it runs `caudra serve`.
+
 ## Where secrets work
 
 Secrets reach only shell commands that run on this machine.
 
 - [Headless runs](/docs/headless/), such as `caudra -p`, have no card to show, so Caudra refuses the request.
-- Over [ACP](/docs/acp/#permissions-and-questions), a client that supports form elicitation gets a form with the value field marked `caudra/masked` in its `_meta`, and a choice between this session and all sessions. A client that reads the mark masks the field. A client without form elicitation gets a refusal. `/secrets` is available only in the terminal UI.
+- Over [ACP](/docs/acp/#permissions-and-questions), a client that supports form elicitation gets a form with the value field marked `caudra/masked` in its `_meta`, and a choice between this session and all sessions. A client that reads the mark masks the field. A client without form elicitation gets a refusal. ACP has no `/secrets`.
+- In the [web UI](/docs/serve/#chat), the card offers the same choices. For a session on a node the hub manages, it adds **Keep it on the hub**, which saves the value as a hub entry and lends it to that node, as [Hub env and secrets](/docs/serve/#hub-env-and-secrets) describes.
 - [Autopilot](/docs/permissions/#autopilot) never answers the card for you.
 
 ## What this protects

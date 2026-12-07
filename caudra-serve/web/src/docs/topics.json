@@ -42,8 +42,8 @@
   "server-pages": "serve#server-pages",
   "node-mcp": "serve#node-mcp-servers",
   "hub-mcp": "serve#hub-mcp-servers",
-  "node-env": "secrets#manage-secrets",
-  "hub-env": "cli#forwarding-more-variables",
+  "node-env": "serve#node-env-and-secrets",
+  "hub-env": "serve#hub-env-and-secrets",
   "mcp-sign-in": "mcp#sign-in-from-the-web",
   "mcp-project-trust": "mcp#project-server-trust"
 }

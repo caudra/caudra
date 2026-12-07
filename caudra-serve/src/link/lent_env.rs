@@ -37,6 +37,7 @@ use workcell_tool_contract::shell_env::MAX_SET_VALUE_BYTES;
 
 use super::hub_leases::HubLeases;
 use crate::auth::Auth;
+use crate::instance::SERVE_DIRECTORY;
 
 /// The first version of the file.
 pub(crate) const LENT_ENV_VERSION: u32 = 1;
@@ -359,7 +360,24 @@ impl LentEnvStore {
 
     /// The entries and choices as they stand, with the hub's config's.
     pub(crate) fn read(&self) -> Result<LentEnv, LentEnvError> {
-        let stored = decode(self.file.load()?.data.as_deref())?;
+        Ok(self.joined(self.stored()?))
+    }
+
+    /// The hub's choices for its own shell commands. The config is read only
+    /// when the hub made one, as every shell command on this machine asks.
+    fn choices(&self) -> Result<BTreeMap<String, HubChoice>, LentEnvError> {
+        let stored = self.stored()?;
+        if stored.hub_uses.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        Ok(self.joined(stored).choices())
+    }
+
+    fn stored(&self) -> Result<Stored, LentEnvError> {
+        decode(self.file.load()?.data.as_deref())
+    }
+
+    fn joined(&self, stored: Stored) -> LentEnv {
         let mut entries = Vec::new();
         let mut configured = BTreeSet::new();
         let mut pass = Vec::new();
@@ -391,7 +409,7 @@ impl LentEnvStore {
             None => {}
         }
         entries.extend(stored.entries.into_iter().map(Entry::from));
-        Ok(LentEnv {
+        LentEnv {
             revision: stored.revision,
             entries,
             hub_uses: stored.hub_uses,
@@ -399,7 +417,7 @@ impl LentEnvStore {
             configured,
             config: self.config.clone(),
             secrets: self.secrets.clone(),
-        })
+        }
     }
 
     /// Saves what `change` makes of the file while it is still at
@@ -479,8 +497,8 @@ impl LentEnvSource for ProcessLentEnv {
         let Some(store) = store else {
             return BTreeMap::new();
         };
-        match store.read() {
-            Ok(env) => env.choices(),
+        match store.choices() {
+            Ok(choices) => choices,
             Err(error) => {
                 tracing::warn!(%error, "the hub's shell commands use its config's values alone: its lent environment did not load");
                 BTreeMap::new()
@@ -495,6 +513,19 @@ pub(crate) fn install_hub_side(store: Arc<LentEnvStore>) {
     install_lent_env(Arc::new(ProcessLentEnv));
 }
 
+/// Makes the choices of the hub served from `state_dir` reach this process's
+/// shell commands, so every Caudra process on the hub's machine honours them
+/// whether or not it serves the hub.
+pub fn install_hub_choices(state_dir: &StateDir) -> Result<(), LinkError> {
+    let root = state_dir
+        .persistent_path()
+        .canonicalize()
+        .map_err(LinkError::Io)?;
+    let store = LentEnvStore::open(&root.join(SERVE_DIRECTORY), StateDir::from_path(root))?;
+    install_hub_side(Arc::new(store));
+    Ok(())
+}
+
 /// Makes what the managing hub lends reach this process's shell commands.
 pub(crate) fn install_node_side(leases: Arc<HubLeases>) {
     *NODE_SIDE.write().unwrap_or_else(PoisonError::into_inner) = Some(leases);
@@ -503,8 +534,11 @@ pub(crate) fn install_node_side(leases: Arc<HubLeases>) {
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
+    use std::{env, fs};
 
+    use caudra_agent::shell_environment::local_command_environment;
+    use caudra_config::config_file::CONFIG_VERSION;
+    use caudra_config::shell_env::ShellEnvConfig;
     use caudra_link::control::HUB_VARIABLE_DIGEST_CHARS;
     use caudra_storage::id::LentVariableId;
     use jiff::Timestamp;
@@ -515,9 +549,13 @@ mod tests {
     use super::*;
     use crate::auth::Secret;
     use crate::devices::Devices;
-    use crate::instance::SERVE_DIRECTORY;
+    use crate::test_server::{OWN_CONFIG_DONE, OWN_CONFIG_ENV, in_own_config};
 
+    const INSTALLED_TEST: &str =
+        "link::lent_env::tests::a_process_that_serves_no_hub_honours_its_choices";
     const NAME: &str = "DEPLOY_TOKEN";
+    const SKIPPED_NAME: &str = "BUILD_FLAVOR";
+    const CONFIG_VALUE: &str = "config-value";
     const LABEL: &str = "staging";
     const LITERAL: &str = "plain-value";
     const REFERENCE: &str = "{env:CAUDRA_LENT_ENV_TEST_UNSET_VARIABLE}";
@@ -695,6 +733,59 @@ mod tests {
         let choices = store.read().unwrap().choices();
 
         assert!(matches!(choices.get(NAME), Some(HubChoice::Skip)));
+    }
+
+    /// A standalone TUI on the hub's machine opens no link hub, yet its shell
+    /// commands take the hub's choice for a name, or go without the name.
+    #[test]
+    fn a_process_that_serves_no_hub_honours_its_choices() {
+        if env::var_os(OWN_CONFIG_ENV).is_none() {
+            in_own_config(INSTALLED_TEST, &[]);
+            return;
+        }
+        let config_file = global_config_path().unwrap();
+        fs::create_dir_all(config_file.parent().unwrap()).unwrap();
+        fs::write(
+            &config_file,
+            format!(
+                "version = {CONFIG_VERSION}\n[agent.shell_env]\nset = {{ {NAME} = \"{CONFIG_VALUE}\", {SKIPPED_NAME} = \"{CONFIG_VALUE}\" }}\n"
+            ),
+        )
+        .unwrap();
+        let directory = TempDir::new().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let hub = LentEnvStore::open(
+            &root.join(SERVE_DIRECTORY),
+            StateDir::from_path(root.clone()),
+        )
+        .unwrap();
+        let chosen = entry(EntryKind::Variable, Some(LITERAL));
+        add(&hub, chosen.clone(), Some(Some(chosen.id)));
+        hub.save::<LentEnvError>(hub.read().unwrap().revision, |stored| {
+            stored.hub_uses.insert(SKIPPED_NAME.to_owned(), None);
+            Ok(())
+        })
+        .unwrap();
+        let config = ShellEnvConfig {
+            set: BTreeMap::from([
+                (NAME.to_owned(), CONFIG_VALUE.to_owned()),
+                (SKIPPED_NAME.to_owned(), CONFIG_VALUE.to_owned()),
+            ]),
+            ..ShellEnvConfig::default()
+        };
+        let shell_value = |name: &str| {
+            local_command_environment(&config, None)
+                .into_iter()
+                .find(|(variable, _)| variable == name)
+                .map(|(_, value)| value.into_string().unwrap())
+        };
+        assert_eq!(shell_value(NAME).as_deref(), Some(CONFIG_VALUE));
+
+        install_hub_choices(&StateDir::from_path(root)).unwrap();
+
+        assert_eq!(shell_value(NAME).as_deref(), Some(LITERAL));
+        assert_eq!(shell_value(SKIPPED_NAME), None);
+        println!("{OWN_CONFIG_DONE}");
     }
 
     #[test_case("env_../../escape" ; "traversal")]

@@ -245,10 +245,7 @@ impl EnvReport {
         listed: Vec<ListedSessionSecret>,
     ) -> Self {
         let remembered = remembered_names(state_dir, file.set());
-        let hub_use = |name: &str| match hub.choices.get(name)? {
-            HubChoice::Use { entry, .. } => Some(HubUse::Replaced(entry.clone())),
-            HubChoice::Skip => Some(HubUse::Skipped),
-        };
+        let hub_use = |name: &str| HubUse::of(hub, name);
         let set = file
             .set()
             .iter()
@@ -284,15 +281,7 @@ impl EnvReport {
                 forwarding: forwarding(name, variable.source, &patterns),
             })
             .collect();
-        let visible =
-            |name: &str| is_forwardable(name, host.get(name).map(|variable| variable.source));
-        let lent = hub.rows(&OwnValues {
-            patterns: &patterns,
-            set: file.set(),
-            visible: &visible,
-            state_dir: Some(state_dir),
-            secrets,
-        });
+        let lent = hub_rows(file, state_dir, secrets, host, hub);
         Self {
             set,
             pass,
@@ -308,6 +297,40 @@ impl EnvReport {
             lent,
         }
     }
+}
+
+impl HubUse {
+    /// What the hub's own choice does to `name` of its config `set`, if anything.
+    pub fn of(hub: &HubLayer, name: &str) -> Option<Self> {
+        match hub.choices.get(name)? {
+            HubChoice::Use { entry, .. } => Some(Self::Replaced(entry.clone())),
+            HubChoice::Skip => Some(Self::Skipped),
+        }
+    }
+}
+
+/// Every entry `hub` lends, and whether shell commands receive it past what `file`, the `host`
+/// variables it forwards, and `secrets` set themselves.
+pub fn hub_rows(
+    file: &GlobalShellEnvFile,
+    state_dir: &StateDir,
+    secrets: Option<&SessionSecrets>,
+    host: &BTreeMap<String, HostVariable>,
+    hub: &HubLayer,
+) -> Vec<LentRow> {
+    let patterns: Vec<EnvPattern> = file
+        .pass()
+        .iter()
+        .filter_map(|raw| EnvPattern::parse(raw).ok())
+        .collect();
+    let visible = |name: &str| is_forwardable(name, host.get(name).map(|variable| variable.source));
+    hub.rows(&OwnValues {
+        patterns: &patterns,
+        set: file.set(),
+        visible: &visible,
+        state_dir: Some(state_dir),
+        secrets,
+    })
 }
 
 fn session_secret_rows(

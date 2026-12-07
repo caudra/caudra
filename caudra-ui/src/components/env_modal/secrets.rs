@@ -1,10 +1,13 @@
 //! The Secrets section of the Local tab: what the session vault and `[agent.shell_env]` hold by
 //! name, never by value.
 
+use std::collections::BTreeMap;
 use std::time::{Duration, SystemTime};
 
+use caudra_agent::env_report::HubUse;
 use caudra_agent::secrets::{SecretListing, SecretScope};
 
+use super::lent::{LEND_ONLY_BADGE, lend_only_note};
 use super::rows::{EnvRow, MASK, RowAction};
 
 pub(crate) const SECRETS_SECTION: &str = "Secrets";
@@ -12,27 +15,41 @@ pub(super) const SESSION_BADGE: &str = "session";
 pub(super) const REMEMBERED_BADGE: &str = "remembered";
 pub(super) const EXPIRED_STATE: &str = "expired";
 pub(super) const ALL_SESSIONS_STATE: &str = "all sessions";
+const REMEMBERED_KEYS: &str = "e replaces it, m keeps it for this session only, d deletes it.";
 const SECONDS_PER_MINUTE: u64 = 60;
 const MINUTES_PER_HOUR: u64 = 60;
 const HOURS_PER_DAY: u64 = 24;
 /// Under two days, hours say more than a rounded-down day.
 const MIN_DAYS_SHOWN: u64 = 2;
 
-pub(super) fn secret_rows(secrets: &[SecretListing]) -> Vec<EnvRow> {
-    secrets.iter().map(secret_row).collect()
+/// `hub_uses` marks a remembered secret the hub serving from here only lends.
+pub(super) fn secret_rows(
+    secrets: &[SecretListing],
+    hub_uses: &BTreeMap<String, HubUse>,
+) -> Vec<EnvRow> {
+    secrets
+        .iter()
+        .map(|listing| secret_row(listing, hub_uses))
+        .collect()
 }
 
-fn secret_row(listing: &SecretListing) -> EnvRow {
+fn secret_row(listing: &SecretListing, hub_uses: &BTreeMap<String, HubUse>) -> EnvRow {
     let name = &listing.name;
     let row = EnvRow::entry(SECRETS_SECTION, name, MASK.to_owned())
         .action(RowAction::Secret(listing.scope));
     match listing.scope {
-        SecretScope::Remembered => row
-            .badge(REMEMBERED_BADGE)
-            .state(ALL_SESSIONS_STATE)
-            .note(format!(
-                "Every session's shell commands receive it as ${name}. e replaces it, m keeps it for this session only, d deletes it."
-            )),
+        SecretScope::Remembered => match hub_uses.get(name) {
+            Some(hub_use) => row
+                .badge(LEND_ONLY_BADGE)
+                .state(ALL_SESSIONS_STATE)
+                .note(format!("{} {REMEMBERED_KEYS}", lend_only_note(name, hub_use))),
+            None => row
+                .badge(REMEMBERED_BADGE)
+                .state(ALL_SESSIONS_STATE)
+                .note(format!(
+                    "Every session's shell commands receive it as ${name}. {REMEMBERED_KEYS}"
+                )),
+        },
         SecretScope::Session if listing.expired() => row
             .badge(SESSION_BADGE)
             .state(EXPIRED_STATE)

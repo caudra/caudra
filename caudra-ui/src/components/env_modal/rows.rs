@@ -31,6 +31,8 @@ pub(super) enum RowAction {
     Pattern(String),
     /// A secret by name; its value never reaches a row.
     Secret(SecretScope),
+    /// An entry the managing hub lends, which only the hub changes.
+    Lent,
 }
 
 pub(super) struct EnvRow {

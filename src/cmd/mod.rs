@@ -51,6 +51,7 @@ use caudra_config::providers::slugify;
 use caudra_config::{Config, Feature, FeatureDisabled, FeatureFlags, RawConfig};
 use caudra_lua::{PluginHost, ProjectInit, ProjectInitRun, UntrustedInit};
 use caudra_providers::credentials::{parse_credential_overrides, set_process_selection};
+use caudra_serve::install_hub_choices;
 use caudra_storage::credentials::{CredentialSelection, ensure_legacy_auth_migrated};
 use caudra_storage::paths;
 use caudra_storage::sessions::PermissionMode;
@@ -649,10 +650,13 @@ pub fn dispatch(
     }
     report_upgrade_notices(&cli);
     redirect_temp_dir();
-    if let Ok(storage) = StateDir::resolve()
-        && let Some(notice) = ensure_legacy_auth_migrated(&storage)
-    {
-        eprintln!("warning: {notice}");
+    if let Ok(storage) = StateDir::resolve() {
+        if let Some(notice) = ensure_legacy_auth_migrated(&storage) {
+            eprintln!("warning: {notice}");
+        }
+        if let Err(error) = install_hub_choices(&storage) {
+            tracing::warn!(%error, "shell commands ignore the hub's own choice of entry per name");
+        }
     }
     apply_credential_overrides(&cli.credentials)?;
     match cli.command.take() {

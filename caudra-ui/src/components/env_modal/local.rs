@@ -4,9 +4,10 @@
 use std::collections::{BTreeMap, HashSet};
 
 use caudra_agent::env_report::{
-    Forwarding, HostVariable, PassMatches, Unforwardable, forwarding, host_environment,
-    is_forwardable, pass_matches,
+    Forwarding, HostVariable, HubUse, PassMatches, Unforwardable, forwarding, host_environment,
+    hub_rows, is_forwardable, pass_matches,
 };
+use caudra_agent::lent_env::{HubLayer, LentRow};
 use caudra_agent::secrets::scope::remembered_names;
 use caudra_agent::secrets::{SecretListing, SecretScope, SessionSecrets};
 use caudra_config::EnvSource;
@@ -17,6 +18,7 @@ use workcell_tool_contract::shell_env::{EnvPattern, looks_secret};
 
 use crate::components::escape_terminal_controls;
 
+use super::lent::{LEND_ONLY_BADGE, lend_only_note};
 use super::rows::{
     BUILT_IN_NOTE, BUILT_IN_STATE, EnvRow, FORWARDED_SECTION, INVALID_STATE, PASS_STATE,
     PATTERN_SECTION, RowAction, names_state, via, via_note,
@@ -52,10 +54,22 @@ pub(crate) struct LocalEnvironment {
     pub(crate) credentials: HashSet<String>,
     /// The session's own secrets, then the `set` entries that read a remembered secret's file.
     pub(crate) secrets: Vec<SecretListing>,
+    /// What the managing hub lends this machine, by name and never by value.
+    pub(crate) lent: Vec<LentRow>,
+    /// The `set` names the hub serving from here gave another entry, or none.
+    pub(crate) hub_uses: BTreeMap<String, HubUse>,
 }
 
 impl LocalEnvironment {
     pub(crate) fn capture(file: GlobalShellEnvFile, vault: &SessionSecrets) -> Self {
+        let hub = HubLayer::current();
+        let variables = host_environment();
+        let lent = hub_rows(&file, vault.state_dir(), Some(vault), &variables, &hub);
+        let hub_uses = file
+            .set()
+            .keys()
+            .filter_map(|name| Some((name.clone(), HubUse::of(&hub, name)?)))
+            .collect();
         let mut secrets = vault.listing();
         secrets.extend(
             remembered_names(vault.state_dir(), file.set())
@@ -66,7 +80,6 @@ impl LocalEnvironment {
                     expires_at: None,
                 }),
         );
-        let variables = host_environment();
         let credentials = catalog_providers()
             .into_iter()
             .flat_map(|provider| provider.env_keys)
@@ -76,6 +89,8 @@ impl LocalEnvironment {
             variables,
             credentials,
             secrets,
+            lent,
+            hub_uses,
         }
     }
 
@@ -123,7 +138,15 @@ pub(super) fn local_rows(environment: &LocalEnvironment) -> Vec<EnvRow> {
         .set()
         .iter()
         .filter(|(name, _)| environment.secret(name, SecretScope::Remembered).is_none())
-        .map(|(name, value)| set_row(name, value))
+        .map(|(name, value)| {
+            let row = set_row(name, value);
+            match environment.hub_uses.get(name) {
+                Some(hub_use) => row
+                    .badge(LEND_ONLY_BADGE)
+                    .note(lend_only_note(name, hub_use)),
+                None => row,
+            }
+        })
         .collect();
     rows.extend(file.pass().iter().map(|raw| pattern_row(environment, raw)));
     let mut forwarded = Vec::new();
