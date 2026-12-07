@@ -149,10 +149,30 @@ impl OpenHeader {
 }
 
 /// The wire version of a header, read before its fields, which another
-/// version may name differently.
+/// version may name differently, and the request it answers.
 #[derive(Deserialize)]
 struct Versioned {
     v: u16,
+    #[serde(default)]
+    request_id: String,
+}
+
+/// The request a peer's opening of the control channel makes. One of
+/// another wire version is answered too, so the hellos that follow refuse
+/// the link on both sides, each by the version the other names.
+fn control_request(opened: &[u8]) -> Result<String> {
+    let versioned: Versioned = serde_json::from_slice(opened)?;
+    if versioned.v != WIRE_VERSION {
+        return Ok(versioned.request_id);
+    }
+    let header: OpenHeader = serde_json::from_slice(opened)?;
+    if header.kind != ChannelKind::Control.as_str()
+        || header.controller.is_empty()
+        || header.request_id.is_empty()
+    {
+        return Err(LinkError::Protocol("first stream must open control"));
+    }
+    Ok(header.request_id)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -645,22 +665,10 @@ async fn negotiate(
         let mut stream = incoming
             .await
             .map_err(|_| LinkError::Closed(CloseCode::LinkLost))?;
-        let opened = read_bytes(&mut stream, MAX_HANDSHAKE).await?;
-        if serde_json::from_slice::<Versioned>(&opened)?.v != WIRE_VERSION {
-            return Err(LinkError::Closed(CloseCode::VersionMismatch));
-        }
-        let header: OpenHeader = serde_json::from_slice(&opened)?;
-        if header.kind != ChannelKind::Control.as_str()
-            || header.controller.is_empty()
-            || header.request_id.is_empty()
-        {
-            return Err(LinkError::Protocol("first stream must open control"));
-        }
+        let request_id = control_request(&read_bytes(&mut stream, MAX_HANDSHAKE).await?)?;
         write_json(
             &mut stream,
-            &OpenResponse::Opened {
-                request_id: header.request_id,
-            },
+            &OpenResponse::Opened { request_id },
             MAX_HANDSHAKE,
         )
         .await?;
@@ -787,5 +795,28 @@ mod tests {
             ..OpenHeader::new(kind, REQUEST.into(), CONTROLLER.into())
         };
         header.validate(&negotiated).is_ok()
+    }
+
+    /// A peer of the previous wire version, whose hello the link refuses
+    /// next, hears that refusal through this build's hello instead of
+    /// seeing its control channel go unanswered.
+    #[test_case(WIRE_VERSION ; "current")]
+    #[test_case(WIRE_VERSION - 1 ; "previous")]
+    fn the_control_channel_opens_for_a_peer_of_any_version(version: u16) {
+        let mut header = OpenHeader::new(ChannelKind::Control, REQUEST.into(), CONTROLLER.into());
+        header.v = version;
+
+        let request = control_request(&serde_json::to_vec(&header).unwrap()).unwrap();
+
+        assert_eq!(request, REQUEST);
+    }
+
+    #[test]
+    fn the_first_stream_of_this_version_must_open_control() {
+        let header = OpenHeader::new(ChannelKind::Acp, REQUEST.into(), CONTROLLER.into());
+
+        let refused = control_request(&serde_json::to_vec(&header).unwrap());
+
+        assert!(matches!(refused, Err(LinkError::Protocol(_))));
     }
 }
