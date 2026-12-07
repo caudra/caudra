@@ -52,9 +52,9 @@ pub(crate) const KEYS_HEADER: &str = "caudra-changed-keys";
 pub(super) const KEYS_SEPARATOR: &str = ",";
 /// The revision of a global file that does not exist yet.
 const MISSING_REVISION: &str = "none";
-const NO_CONFIG_DIRECTORY: &str =
+pub(super) const NO_CONFIG_DIRECTORY: &str =
     "This node cannot resolve its configuration directory, so it has no global caudra.toml";
-const NO_CONFIG_DIRECTORY_KIND: &str = "no_config_directory";
+pub(super) const NO_CONFIG_DIRECTORY_KIND: &str = "no_config_directory";
 const UNKNOWN_PROJECT: &str = "This node lists no project at that path";
 const UNKNOWN_PROJECT_KIND: &str = "unknown_project";
 const PROJECT_UNREADABLE: &str = "The project's .caudra/caudra.toml does not load";
@@ -491,7 +491,7 @@ fn settings_refusal(error: SettingsError) -> Response {
 
 /// Why the global file was not read or written. A message that could
 /// quote the file is never repeated.
-fn unloaded(error: &GlobalFileError) -> Response {
+pub(super) fn unloaded(error: &GlobalFileError) -> Response {
     match error {
         GlobalFileError::Unparseable { .. } => {
             refused(StatusCode::CONFLICT, &error.to_string(), UNPARSEABLE_KIND)

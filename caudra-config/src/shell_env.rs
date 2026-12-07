@@ -13,6 +13,7 @@ use workcell_tool_contract::shell_env::{
     EnvPattern, EnvPatternError, is_shell_startup_variable, is_valid_variable_name,
 };
 
+use crate::atomic_file::Locking;
 use crate::global_file::{GlobalDocument, GlobalFileError};
 use crate::interpolation::holds_reference;
 use crate::toml_document::set_value;
@@ -203,12 +204,23 @@ impl GlobalShellEnvFile {
     /// Commits `edit` only while the file still holds what [`Self::load`] read, and only when
     /// the result loads as a valid global config.
     pub fn apply(&self, edit: ShellEnvEdit) -> Result<Self, ShellEnvFileError> {
+        self.apply_all([edit], Locking::BestEffort)
+    }
+
+    /// [`Self::apply`] for several edits, which commit together or not at all.
+    pub fn apply_all(
+        &self,
+        edits: impl IntoIterator<Item = ShellEnvEdit>,
+        locking: Locking,
+    ) -> Result<Self, ShellEnvFileError> {
         let mut document = self.file.document.clone();
-        edit_document(&mut document, edit).map_err(|()| ShellEnvFileError::Invalid {
-            path: self.file.path.clone(),
-            message: UNEXPECTED_LAYOUT.into(),
-        })?;
-        self.file.commit(&document).map(Self::read)
+        for edit in edits {
+            edit_document(&mut document, edit).map_err(|()| ShellEnvFileError::Invalid {
+                path: self.file.path.clone(),
+                message: UNEXPECTED_LAYOUT.into(),
+            })?;
+        }
+        self.file.commit_with(&document, locking).map(Self::read)
     }
 
     fn read(file: GlobalDocument) -> Self {
@@ -532,6 +544,38 @@ mod tests {
             "{message}"
         );
         assert_eq!(fs::read_to_string(&path).unwrap(), ORIGINAL);
+    }
+
+    #[test]
+    fn edits_applied_together_commit_all_or_none() {
+        let (_dir, path) = written(ORIGINAL);
+        let loaded = GlobalShellEnvFile::load(&path).unwrap();
+        let set_profile = ShellEnvEdit::SetValue {
+            name: PROFILE_NAME.into(),
+            value: PROFILE_VALUE.into(),
+        };
+
+        let refused = loaded.apply_all(
+            [
+                set_profile.clone(),
+                ShellEnvEdit::SetValue {
+                    name: TOKEN_NAME.into(),
+                    value: UNSET_REFERENCE.into(),
+                },
+            ],
+            Locking::BestEffort,
+        );
+
+        assert!(matches!(refused, Err(ShellEnvFileError::Invalid { .. })));
+        assert_eq!(fs::read_to_string(&path).unwrap(), ORIGINAL);
+        let applied = loaded
+            .apply_all(
+                [set_profile, ShellEnvEdit::AddPass(pattern(DOCKER_HOST))],
+                Locking::BestEffort,
+            )
+            .unwrap();
+        assert_eq!(applied.pass(), [DOCKER_HOST]);
+        assert_eq!(applied.literal(PROFILE_NAME), Some(PROFILE_VALUE));
     }
 
     #[test]
