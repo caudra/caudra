@@ -1,7 +1,10 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use caudra_providers::{DocumentSource, HistoryItem, Message, ReasoningSource, project_messages};
+use caudra_providers::{
+    ContentBlock, DocumentSource, HistoryItem, Message, ReasoningSource, ResponsesReasoning,
+    project_messages,
+};
 use caudra_storage::background::TranscriptWrite;
 use caudra_storage::id::{GenerationId, MessageId};
 use serde::{Deserialize, Serialize};
@@ -53,6 +56,7 @@ impl Snapshot {
                     &message.caudra_reasoning_source,
                     &message.caudra_documents,
                     &message.caudra_tool_documents,
+                    &message.caudra_reasoning,
                 ))?;
                 Ok(Sha256::digest(bytes).into())
             })
@@ -97,6 +101,60 @@ pub struct TranscriptMessage {
     /// items this transcript no longer holds.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub caudra_compaction_summary: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub caudra_reasoning: Vec<HostReasoning>,
+}
+
+/// What a thinking block holds for the host alone, which the provider message
+/// does not serialize. Without `interrupted`, a resumed task would replay a
+/// partial, unsigned block as if it were complete.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct HostReasoning {
+    index: usize,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    interrupted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    duration_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    responses: Option<ResponsesReasoning>,
+}
+
+impl HostReasoning {
+    fn of(message: &Message) -> Vec<Self> {
+        message
+            .content
+            .iter()
+            .enumerate()
+            .filter_map(|(index, block)| match block {
+                ContentBlock::Thinking {
+                    interrupted,
+                    duration_ms,
+                    responses,
+                    ..
+                } if *interrupted || duration_ms.is_some() || responses.is_some() => Some(Self {
+                    index,
+                    interrupted: *interrupted,
+                    duration_ms: *duration_ms,
+                    responses: responses.clone(),
+                }),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn restore(self, message: &mut Message) {
+        if let Some(ContentBlock::Thinking {
+            interrupted,
+            duration_ms,
+            responses,
+            ..
+        }) = message.content.get_mut(self.index)
+        {
+            *interrupted = self.interrupted;
+            *duration_ms = self.duration_ms;
+            *responses = self.responses;
+        }
+    }
 }
 
 pub fn encode(items: &[HistoryItem]) -> Result<Vec<TranscriptMessage>, String> {
@@ -117,6 +175,7 @@ pub fn encode(items: &[HistoryItem]) -> Result<Vec<TranscriptMessage>, String> {
             caudra_documents: message.documents.clone(),
             caudra_tool_documents: message.tool_result_documents.clone(),
             caudra_compaction_summary: message.is_compaction_summary,
+            caudra_reasoning: HostReasoning::of(&message),
             message,
             caudra_identity: Some(MessageIdentity { id, generation }),
         })
@@ -130,6 +189,9 @@ pub fn history(messages: Vec<TranscriptMessage>) -> History {
         message.message.documents = message.caudra_documents;
         message.message.tool_result_documents = message.caudra_tool_documents;
         message.message.is_compaction_summary = message.caudra_compaction_summary;
+        for reasoning in message.caudra_reasoning {
+            reasoning.restore(&mut message.message);
+        }
         match message.caudra_identity {
             Some(identity) => history.push_in(message.message, identity.id),
             None => history.push(message.message),
@@ -153,7 +215,7 @@ pub fn snapshot(messages: &[TranscriptMessage]) -> Option<GenerationId> {
 
 #[cfg(test)]
 mod tests {
-    use caudra_providers::{ContentBlock, Message, Role};
+    use caudra_providers::{ContentBlock, Message, ResponsesReasoning, Role};
     use caudra_storage::id::MessageId;
     use serde_json::json;
     use test_case::test_case;
@@ -161,6 +223,10 @@ mod tests {
     use super::{Snapshot, TranscriptMessage, encode, history, snapshot};
     use crate::History;
 
+    const THOUGHT: &str = "half a thought";
+    const DURATION_MS: u64 = 1_250;
+    const ITEM_ID: &str = "rs_child";
+    const CIPHERTEXT: &str = "sealed";
     const PROMPT: &str = "inspect the child";
     const ANSWER: &str = "checked";
     const CALL: &str = "child-call";
@@ -272,5 +338,44 @@ mod tests {
             history(messages).as_slice()[0].is_compaction_summary,
             summary
         );
+    }
+
+    #[test_case(true ; "interrupted")]
+    #[test_case(false ; "complete")]
+    fn task_transcripts_keep_host_reasoning_fields(interrupted: bool) {
+        let mut source = History::default();
+        source.push(Message {
+            role: Role::Assistant,
+            content: vec![
+                ContentBlock::Text {
+                    text: ANSWER.into(),
+                },
+                ContentBlock::Thinking {
+                    thinking: THOUGHT.into(),
+                    signature: None,
+                    duration_ms: Some(DURATION_MS),
+                    interrupted,
+                    responses: Some(ResponsesReasoning {
+                        item_id: ITEM_ID.into(),
+                        encrypted_content: Some(CIPHERTEXT.into()),
+                    }),
+                },
+            ],
+            ..Message::default()
+        });
+        let saved = serde_json::to_string(&encode(source.active_items()).unwrap()).unwrap();
+
+        let messages: Vec<TranscriptMessage> = serde_json::from_str(&saved).unwrap();
+        let restored = history(messages);
+
+        assert!(matches!(
+            &restored.as_slice()[0].content[1],
+            ContentBlock::Thinking {
+                interrupted: restored_interrupted,
+                duration_ms: Some(DURATION_MS),
+                responses: Some(ResponsesReasoning { item_id, encrypted_content: Some(ciphertext) }),
+                ..
+            } if *restored_interrupted == interrupted && item_id == ITEM_ID && ciphertext == CIPHERTEXT
+        ));
     }
 }
