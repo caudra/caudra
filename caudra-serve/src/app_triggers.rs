@@ -12,10 +12,10 @@
 //! cancels the run in progress; an occurrence it leased and never started is leased again by the
 //! next server.
 //!
-//! `POST /apps/hooks/{app}/{trigger}` takes a delivery without a device credential: the
+//! `POST /apps/webhooks/{app}/{trigger}` takes a delivery without a device credential: the
 //! trigger's secret signs it. Before the body is read, a delivery must carry the headers of a
 //! signing scheme, fit its route's rate, and find one of [`MAX_DELIVERIES`] slots free. A
-//! delivery turned away for any reason of the hook answers the same 404, so the route tells no
+//! delivery turned away for any reason of the webhook answers the same 404, so the route tells no
 //! one which apps and triggers exist; one that verified and could not be recorded answers 503.
 //!
 //! A commissioned session opens on this server's own ACP host as a page's would, in the
@@ -78,7 +78,7 @@ use crate::mail_ingress::MailIngress;
 use crate::push::{AppNotice, AppNotices, NoticesBusy};
 use crate::routes::AppState;
 
-pub(crate) const HOOK_PATH: &str = "/apps/hooks/{app}/{trigger}";
+pub(crate) const WEBHOOK_PATH: &str = "/apps/webhooks/{app}/{trigger}";
 /// The longest a publish or a rollback waits for the scheduler to see it.
 const POLL_INTERVAL: Duration = Duration::from_secs(15);
 /// How many occurrences one pass leases; a full batch starts the next pass at once.
@@ -130,10 +130,10 @@ const MODE_ID: u64 = 3;
 const RENAME_ID: u64 = 4;
 const PROMPT_ID: u64 = 5;
 const DELETE_ID: u64 = 6;
-pub(crate) const NO_HOOK: &str = "no such hook";
+pub(crate) const NO_WEBHOOK: &str = "no such webhook";
 pub(crate) const HOOK_LIMITED: &str =
     "the trigger started its most runs in the last hour; deliver again later";
-pub(crate) const ROUTE_LIMITED: &str = "too many deliveries to this hook; deliver again later";
+pub(crate) const ROUTE_LIMITED: &str = "too many deliveries to this webhook; deliver again later";
 pub(crate) const HOOKS_BUSY: &str = "too many deliveries at once; deliver again later";
 pub(crate) const NO_CWD: &str = "cwd is not an existing directory";
 pub(crate) const OUTSIDE_ROOTS: &str =
@@ -691,7 +691,7 @@ pub(crate) struct Pass {
 /// Why a delivery was turned away before its body was read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Unadmitted {
-    /// It carries no signing scheme's headers, so it is an unknown hook.
+    /// It carries no signing scheme's headers, so it is an unknown webhook.
     Unsigned,
     RouteLimited,
     /// Every delivery slot is taken.
@@ -903,7 +903,7 @@ impl Triggers {
     }
 
     /// Takes a delivery to the route `app`/`trigger` that carries `headers`, at `now`, into one
-    /// of the delivery slots, before its body is read: refused as an unknown hook without the
+    /// of the delivery slots, before its body is read: refused as an unknown webhook without the
     /// headers of a signing scheme, and asked to come back past the route's rate or when no slot
     /// is free.
     fn admit(
@@ -967,14 +967,14 @@ impl Triggers {
 }
 
 /// The route webhook deliveries arrive on, which no device credential opens.
-pub(crate) fn hook_routes() -> Router<Arc<AppState>> {
-    Router::new().route(HOOK_PATH, post(hook))
+pub(crate) fn webhook_routes() -> Router<Arc<AppState>> {
+    Router::new().route(WEBHOOK_PATH, post(webhook))
 }
 
-/// `POST /apps/hooks/{app}/{trigger}`: 202 once the delivery is recorded to run, or was before;
+/// `POST /apps/webhooks/{app}/{trigger}`: 202 once the delivery is recorded to run, or was before;
 /// 429 past the route's rate or the trigger's runs; 503 when no slot is free, or a delivery that
 /// verified could not be recorded; 413 past [`MAX_BODY_BYTES`]; 404 for anything else.
-async fn hook(
+async fn webhook(
     State(state): State<Arc<AppState>>,
     route: Result<RoutePath<(String, String)>, PathRejection>,
     request: Request,
@@ -1051,7 +1051,7 @@ fn header_pairs(headers: &HeaderMap) -> Vec<(String, String)> {
 }
 
 fn unknown_hook() -> Response {
-    (StatusCode::NOT_FOUND, NO_HOOK).into_response()
+    (StatusCode::NOT_FOUND, NO_WEBHOOK).into_response()
 }
 
 /// `status` with `reason`, asking the sender to deliver again a minute later.
@@ -1120,7 +1120,7 @@ mod tests {
 
     use super::{
         ASK_MODE, COMMISSIONS_BUSY, Commissioner, HOOKS_BUSY, INITIALIZE, MAX_DELIVERIES,
-        MAX_WORKING_COMMISSIONS, NO_CWD, NO_HOOK, NOT_OPENED, NOT_PROMPTED, NOT_RECORDED,
+        MAX_WORKING_COMMISSIONS, NO_CWD, NO_WEBHOOK, NOT_OPENED, NOT_PROMPTED, NOT_RECORDED,
         NOTICE_QUEUED, OPEN_TIMED_OUT, OUTSIDE_ROOTS, PERMISSIONS_OPTION, PUSH_OFF,
         ROUTE_DELIVERIES, ROUTE_LIMITED, ROUTE_WINDOW, SESSION_DELETE, SESSION_NEW, SESSION_PROMPT,
         SESSION_RENAME, SET_CONFIG_OPTION, STOPPED, Triggers, UNKNOWN_OPENING, Unadmitted, Working,
@@ -1175,8 +1175,8 @@ mod tests {
     const UNWATCHED: &str = "nothing watched the status of the session whose connection was lost";
     const UNFINISHED: &str = "the commission did not give up";
     const UNPASSED: &str = "the pass did not stop with the server";
-    const SIGNED_PATH: &str = "/apps/hooks/ticker/other";
-    const UNDECODABLE_PATH: &str = "/apps/hooks/%FF/pushed";
+    const SIGNED_PATH: &str = "/apps/webhooks/ticker/other";
+    const UNDECODABLE_PATH: &str = "/apps/webhooks/%FF/pushed";
     const ROUTE: &str = "ticker";
     const OTHER_ROUTE: &str = "other";
     const SOME_SIGNATURE: &str = "sha256=00";
@@ -2198,8 +2198,8 @@ export async function on_commission_finished(event: CommissionFinishedEvent, ctx
         Caudra(&'static str),
         /// With the `caudra` scheme, past the replay window.
         Stale,
-        /// With the `caudra` scheme, for another hook's path.
-        ForAnotherHook,
+        /// With the `caudra` scheme, for another webhook's path.
+        ForAnotherWebhook,
         /// With the `github` scheme.
         Hub(&'static str),
     }
@@ -2234,7 +2234,7 @@ export async function on_commission_finished(event: CommissionFinishedEvent, ctx
             Signing::Unsigned => Vec::new(),
             Signing::Caudra(secret) => caudra(secret, now_seconds, path),
             Signing::Stale => caudra(SECRET_VALUE, stale_seconds, path),
-            Signing::ForAnotherHook => caudra(SECRET_VALUE, now_seconds, SIGNED_PATH),
+            Signing::ForAnotherWebhook => caudra(SECRET_VALUE, now_seconds, SIGNED_PATH),
             Signing::Hub(secret) => vec![(
                 HUB_SIGNATURE_HEADER,
                 hub_signature(secret.as_bytes(), BODY.as_bytes()).unwrap(),
@@ -2263,7 +2263,7 @@ export async function on_commission_finished(event: CommissionFinishedEvent, ctx
             );
         }
         let server = hooked();
-        let path = format!("/apps/hooks/{APP}/{trigger}");
+        let path = format!("/apps/webhooks/{APP}/{trigger}");
 
         let signed_at = SystemTime::now();
         let (first_status, first) = deliver_at(&server, &path, signing, signed_at);
@@ -2279,15 +2279,15 @@ export async function on_commission_finished(event: CommissionFinishedEvent, ctx
         println!("{OWN_CONFIG_DONE}");
     }
 
-    #[test_case("/apps/hooks/nobody/pushed", Signing::Caudra(SECRET_VALUE) ; "unknown_app")]
-    #[test_case("/apps/hooks/ticker/nothing", Signing::Caudra(SECRET_VALUE) ; "unknown_trigger")]
-    #[test_case("/apps/hooks/ticker/hourly", Signing::Caudra(SECRET_VALUE) ; "schedule")]
-    #[test_case("/apps/hooks/ticker/pushed", Signing::Unsigned ; "unsigned")]
-    #[test_case("/apps/hooks/ticker/pushed", Signing::Caudra(OTHER_SECRET) ; "wrong_secret")]
-    #[test_case("/apps/hooks/ticker/pushed", Signing::Stale ; "stale_timestamp")]
-    #[test_case("/apps/hooks/ticker/pushed", Signing::ForAnotherHook ; "signed_for_another_hook")]
-    #[test_case("/apps/hooks/ticker/pushed", Signing::Hub(SECRET_VALUE) ; "github_signature_on_a_caudra_hook")]
-    #[test_case("/apps/hooks/ticker/hub", Signing::Caudra(SECRET_VALUE) ; "caudra_signature_on_a_github_hook")]
+    #[test_case("/apps/webhooks/nobody/pushed", Signing::Caudra(SECRET_VALUE) ; "unknown_app")]
+    #[test_case("/apps/webhooks/ticker/nothing", Signing::Caudra(SECRET_VALUE) ; "unknown_trigger")]
+    #[test_case("/apps/webhooks/ticker/hourly", Signing::Caudra(SECRET_VALUE) ; "schedule")]
+    #[test_case("/apps/webhooks/ticker/pushed", Signing::Unsigned ; "unsigned")]
+    #[test_case("/apps/webhooks/ticker/pushed", Signing::Caudra(OTHER_SECRET) ; "wrong_secret")]
+    #[test_case("/apps/webhooks/ticker/pushed", Signing::Stale ; "stale_timestamp")]
+    #[test_case("/apps/webhooks/ticker/pushed", Signing::ForAnotherWebhook ; "signed_for_another_webhook")]
+    #[test_case("/apps/webhooks/ticker/pushed", Signing::Hub(SECRET_VALUE) ; "github_signature_on_a_caudra_webhook")]
+    #[test_case("/apps/webhooks/ticker/hub", Signing::Caudra(SECRET_VALUE) ; "caudra_signature_on_a_github_webhook")]
     #[test_case(UNDECODABLE_PATH, Signing::Caudra(SECRET_VALUE) ; "undecodable_path")]
     fn every_delivery_turned_away_gets_the_same_404(path: &str, signing: Signing) {
         if env::var_os(OWN_CONFIG_ENV).is_none() {
@@ -2300,7 +2300,7 @@ export async function on_commission_finished(event: CommissionFinishedEvent, ctx
 
         let (status, body) = deliver(&server, path, signing);
 
-        assert_eq!((status, body.as_str()), (StatusCode::NOT_FOUND, NO_HOOK));
+        assert_eq!((status, body.as_str()), (StatusCode::NOT_FOUND, NO_WEBHOOK));
         println!("{OWN_CONFIG_DONE}");
     }
 
@@ -2421,7 +2421,7 @@ export async function on_commission_finished(event: CommissionFinishedEvent, ctx
         apps.publish(&bundle(TELLER_SOURCE), None, &[bound])
             .unwrap();
 
-        let path = format!("/apps/hooks/{TELLER}/{PUSHED}");
+        let path = format!("/apps/webhooks/{TELLER}/{PUSHED}");
         let (delivered, body) = deliver(&server, &path, Signing::Caudra(SECRET_VALUE));
 
         assert_eq!(delivered, StatusCode::ACCEPTED, "{body}");

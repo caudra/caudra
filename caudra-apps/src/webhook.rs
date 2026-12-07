@@ -30,7 +30,7 @@ pub const MAX_BODY_BYTES: usize = 256 * 1024;
 pub const REPLAY_WINDOW_MS: u64 = 5 * 60_000;
 const KEY_PREFIX: &str = "sha256:";
 const SEPARATOR: &[u8] = b".";
-/// What a delivery to no hook is checked against, so a miss costs what a hit does.
+/// What a delivery to no webhook is checked against, so a miss costs what a hit does.
 const MISS_KEY: &[u8] = b"caudra-webhook-miss";
 /// The headers the handler sees; every other one stays with the server.
 const FORWARDED_HEADERS: [&str; 13] = [
@@ -49,7 +49,7 @@ const FORWARDED_HEADERS: [&str; 13] = [
     "x-request-id",
 ];
 
-/// Why a delivery did not verify. The server answers every one as it answers an unknown hook.
+/// Why a delivery did not verify. The server answers every one as it answers an unknown webhook.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum Unverified {
     #[error("the delivery carries no signature header of the trigger's scheme")]
@@ -143,7 +143,7 @@ pub(crate) fn verify(
     Ok(format!("{KEY_PREFIX}{}", sha256_hex(&signed)))
 }
 
-/// Checks a delivery that reached no hook as a hit would be checked, and throws the result away,
+/// Checks a delivery that reached no webhook as a hit would be checked, and throws the result away,
 /// so how long an answer takes tells nothing of which hooks exist.
 pub(crate) fn check_miss(delivery: &Delivery<'_>) {
     if let Some(mac) = mac(MISS_KEY, &[delivery.body]) {
@@ -264,8 +264,8 @@ mod tests {
     const NOW_MS: u64 = 1_767_225_600_000;
     const NOW_S: &str = "1767225600";
     const POST: &str = "POST";
-    const PATH: &str = "/apps/hooks/ci/pushed";
-    const OTHER_PATH: &str = "/apps/hooks/ci/other";
+    const PATH: &str = "/apps/webhooks/ci/pushed";
+    const OTHER_PATH: &str = "/apps/webhooks/ci/other";
     const TRIGGER: &str = "ci";
     const SAME_KEY: &str = "a replay of one signed delivery must have the same occurrence key";
 

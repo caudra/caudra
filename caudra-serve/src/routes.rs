@@ -351,7 +351,7 @@ pub(crate) fn router(state: AppState) -> Router {
             any(|state, request| forward(NodeClass::Frame, state, request)),
         )
         .merge(apps::frame_routes())
-        .merge(app_triggers::hook_routes())
+        .merge(app_triggers::webhook_routes())
         .route(link::LINK_PATH, websocket::route(link::upgrade))
         .merge(connect::gather_routes())
         .with_state(Arc::clone(&state))

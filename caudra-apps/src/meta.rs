@@ -203,7 +203,7 @@ pub struct TriggerSpec {
 pub enum TriggerKind {
     /// A five-field cron expression, read in `tz` or the system zone.
     Schedule { cron: String, tz: Option<String> },
-    /// `POST /apps/hooks/<app>/<trigger>`, signed with the secret named `secret` the way
+    /// `POST /apps/webhooks/<app>/<trigger>`, signed with the secret named `secret` the way
     /// `scheme` signs.
     Webhook {
         secret: String,
@@ -217,7 +217,7 @@ pub enum TriggerKind {
 #[serde(rename_all = "snake_case")]
 pub enum WebhookScheme {
     /// `X-Caudra-Signature-256` over the timestamp, method, path and body, with
-    /// `X-Caudra-Timestamp`: fresh and bound to the hook it was sent to.
+    /// `X-Caudra-Timestamp`: fresh and bound to the webhook it was sent to.
     #[default]
     Caudra,
     /// `X-Hub-Signature-256` over the body alone, as GitHub, Gitea and Forgejo send.

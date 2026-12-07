@@ -50,7 +50,7 @@ const CATCH_UP: u32 = 1;
 const RUNS_PER_HOUR: u32 = 60;
 const SIGNED: &str = "signed";
 const METHOD: &str = "POST";
-const SIGNED_PATH: &str = "/apps/hooks/ticker/signed";
+const SIGNED_PATH: &str = "/apps/webhooks/ticker/signed";
 const MS_PER_SECOND: u64 = 1_000;
 const HOUR_MS: u64 = 3_600_000;
 const PAGE: usize = 100;
@@ -720,7 +720,7 @@ fn deliver(
 ) -> Result<Received, Unreceived> {
     receive(
         fixture,
-        &format!("/apps/hooks/{app}/{trigger}"),
+        &format!("/apps/webhooks/{app}/{trigger}"),
         (app, trigger),
         headers,
         body,
@@ -779,7 +779,7 @@ fn a_replay_is_a_duplicate_even_past_the_budget() {
     let host = Host::default();
     let full = policy(CATCH_UP, 1);
     let other: &[u8] = br#"{"ref":"refs/heads/next"}"#;
-    let pushed = format!("/apps/hooks/{APP}/{PUSHED}");
+    let pushed = format!("/apps/webhooks/{APP}/{PUSHED}");
     let send = |body: &[u8]| {
         receive(
             &fixture,
@@ -816,7 +816,7 @@ fn caudra_signed(secret: &[u8], seconds: u64, path: &str) -> Vec<(String, String
 
 #[test_case(TEST_NOW_MS, SIGNED_PATH, true ; "fresh")]
 #[test_case(TEST_NOW_MS - 10 * 60 * MS_PER_SECOND, SIGNED_PATH, false ; "stale")]
-#[test_case(TEST_NOW_MS, "/apps/hooks/ticker/pushed", false ; "signed_for_another_hook")]
+#[test_case(TEST_NOW_MS, "/apps/webhooks/ticker/pushed", false ; "signed_for_another_hook")]
 fn a_caudra_signature_binds_the_time_and_the_hook(sent_at: u64, signed_for: &str, accepted: bool) {
     let fixture = Fixture::new();
     let host = Host::default();

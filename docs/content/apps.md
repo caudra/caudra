@@ -208,20 +208,20 @@ An occurrence runs only while its trigger is defined as it was when Caudra recor
 
 ### Webhooks
 
-A service delivers a webhook with `POST /apps/hooks/<app>/<trigger>` on the server's address, such as `http://localhost:4000/apps/hooks/ci_watch/run_finished`. The route needs no device credential, because the trigger's secret signs each delivery. The service must reach the server, through [Connect](/docs/connect/) or a host that `allowed_hosts` in [`[serve]`](/docs/serve/#ports-and-addresses) lists.
+A service delivers a webhook with `POST /apps/webhooks/<app>/<trigger>` on the server's address, such as `http://localhost:4000/apps/webhooks/ci_watch/run_finished`. The route needs no device credential, because the trigger's secret signs each delivery. The service must reach the server, through [Connect](/docs/connect/) or a host that `allowed_hosts` in [`[serve]`](/docs/serve/#ports-and-addresses) lists.
 
 The trigger names a secret. Caudra looks up its value in `[agent.shell_env] set` of your global config, then in the environment `caudra serve` started in. A delivery is signed one of two ways:
 
 The trigger's `scheme` says how a delivery is signed, and the trigger takes no other:
 
 - `scheme: "github"`, for GitHub, Gitea, and Forgejo: the sender signs the body and sends `X-Hub-Signature-256: sha256=<hex>`, the HMAC-SHA256 of the body. Set the webhook's secret in the service to the secret's value.
-- `scheme: "caudra"`, the default, for any other sender: it sends its unix time in seconds as `X-Caudra-Timestamp`, and `X-Caudra-Signature-256: sha256=<hex>`, the HMAC-SHA256 of `<timestamp>.<method>.<path>.<body>`, where the method is `POST` and the path is the hook's, such as `/apps/hooks/ci_watch/run_finished`. Caudra refuses a timestamp more than 5 minutes from its own clock, and a signature made for another hook.
+- `scheme: "caudra"`, the default, for any other sender: it sends its unix time in seconds as `X-Caudra-Timestamp`, and `X-Caudra-Signature-256: sha256=<hex>`, the HMAC-SHA256 of `<timestamp>.<method>.<path>.<body>`, where the method is `POST` and the path is the webhook's, such as `/apps/webhooks/ci_watch/run_finished`. Caudra refuses a timestamp more than 5 minutes from its own clock, and a signature made for another webhook.
 
 To send a `caudra` delivery by hand:
 
 ```sh
 body='{"conclusion":"failure"}'
-path=/apps/hooks/ci_watch/run_finished
+path=/apps/webhooks/ci_watch/run_finished
 timestamp=$(date +%s)
 signature=$(printf '%s.POST.%s.%s' "$timestamp" "$path" "$body" | openssl dgst -sha256 -hmac "$CI_WATCH_HOOK" -r | cut -d' ' -f1)
 curl -X POST "http://localhost:4000$path" \
@@ -236,14 +236,14 @@ To send a `github` delivery by hand:
 ```sh
 body='{"action":"completed"}'
 signature=$(printf '%s' "$body" | openssl dgst -sha256 -hmac "$CI_WATCH_HOOK" -r | cut -d' ' -f1)
-curl -X POST http://localhost:4000/apps/hooks/ci_watch/run_finished \
+curl -X POST http://localhost:4000/apps/webhooks/ci_watch/run_finished \
   -H 'Content-Type: application/json' \
   -H 'X-GitHub-Event: workflow_run' \
   -H "X-Hub-Signature-256: sha256=$signature" \
   --data "$body"
 ```
 
-The server answers `202 Accepted` with `{"occurrence": "<key>"}` once it recorded the delivery. The key is the SHA-256 of what the sender signed, so the same delivery sent again runs once, and its answer adds `"duplicate": true`, even when the trigger has used up its runs for the hour. With the `github` scheme, two deliveries with byte-identical bodies count as one. A body over 256 KiB gets `413 Payload Too Large`. One hook takes at most 120 deliveries a minute, and the server checks at most 8 at once. Past either limit, a delivery gets `429 Too Many Requests` or `503 Service Unavailable` with `Retry-After`. A delivery that verified but that Caudra could not record gets `503 Service Unavailable`. Every other delivery the server turns away gets the same `404 Not Found`: an unknown app or trigger, a schedule trigger, apps turned off, an unset secret, a missing or wrong signature, a stale timestamp, or the other scheme's headers.
+The server answers `202 Accepted` with `{"occurrence": "<key>"}` once it recorded the delivery. The key is the SHA-256 of what the sender signed, so the same delivery sent again runs once, and its answer adds `"duplicate": true`, even when the trigger has used up its runs for the hour. With the `github` scheme, two deliveries with byte-identical bodies count as one. A body over 256 KiB gets `413 Payload Too Large`. One webhook takes at most 120 deliveries a minute, and the server checks at most 8 at once. Past either limit, a delivery gets `429 Too Many Requests` or `503 Service Unavailable` with `Retry-After`. A delivery that verified but that Caudra could not record gets `503 Service Unavailable`. Every other delivery the server turns away gets the same `404 Not Found`: an unknown app or trigger, a schedule trigger, apps turned off, an unset secret, a missing or wrong signature, a stale timestamp, or the other scheme's headers.
 
 The handler's event holds the body, parsed as JSON when it is JSON, the time the server received it, and only these headers: `content-type`, `user-agent`, and the event and delivery headers of GitHub, Gitea, Forgejo, GitLab, and Caudra. No signature covers these headers, so check the body before you act on a header such as `X-GitHub-Event`. Treat the body as untrusted input too. Anyone who holds the secret can send any body, and the handler decides what it may cause.
 
