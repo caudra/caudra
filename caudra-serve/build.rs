@@ -42,6 +42,9 @@ const COMPRESSIBLE: [&str; 11] = [
     "xml",
 ];
 const BUN: &str = "bun";
+/// The oldest bun that reads `web/bun.lock`, which bun 1.4 writes as lockfile version 2.
+const MIN_BUN: [u32; 3] = [1, 4, 0];
+const VERSION_FLAG: &str = "--version";
 /// Pins the sources as the only build input, whatever bun's `.env` default.
 const NO_ENV_FILE: &str = "--no-env-file";
 const INSTALL: [&str; 2] = ["install", "--frozen-lockfile"];
@@ -195,6 +198,7 @@ fn prebuilt(web: &Path, dist: PathBuf) -> Result<PathBuf, String> {
 }
 
 fn built(web: &Path) -> Result<PathBuf, String> {
+    check_bun_version()?;
     [INSTALL, BUILD]
         .iter()
         .try_for_each(|args| bun(web, args))?;
@@ -206,6 +210,37 @@ fn built(web: &Path) -> Result<PathBuf, String> {
     fs::write(dist.join(STAMP_FILE), format!("{digest}\n"))
         .map_err(|error| format!("stamping {}: {error}", dist.display()))?;
     Ok(dist)
+}
+
+fn check_bun_version() -> Result<(), String> {
+    let output = match Command::new(BUN).arg(VERSION_FLAG).output() {
+        Ok(output) => output,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Err(NO_BUN.to_owned()),
+        Err(error) => return Err(format!("`{BUN} {VERSION_FLAG}` could not start: {error}")),
+    };
+    let reported = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    let minimum = MIN_BUN.map(|part| part.to_string()).join(".");
+    match parse_version(&reported) {
+        Some(version) if version >= MIN_BUN => Ok(()),
+        Some(_) => Err(format!(
+            "the web UI needs bun {minimum} or newer to read web/bun.lock, and this bun is \
+             {reported}. Run `bun upgrade`, or build without the web UI: `WEB_UI=0` for make, \
+             no `--features web-ui` for cargo"
+        )),
+        None => Err(format!(
+            "`{BUN} {VERSION_FLAG}` printed `{reported}`, not a version; the web UI needs bun \
+             {minimum} or newer"
+        )),
+    }
+}
+
+fn parse_version(reported: &str) -> Option<[u32; 3]> {
+    let mut parts = reported.split(['.', '-', '+']).map(str::parse);
+    Some([
+        parts.next()?.ok()?,
+        parts.next()?.ok()?,
+        parts.next()?.ok()?,
+    ])
 }
 
 fn bun(web: &Path, args: &[&str]) -> Result<(), String> {
