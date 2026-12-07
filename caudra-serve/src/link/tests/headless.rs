@@ -17,7 +17,9 @@ use std::thread;
 
 use caudra_agent::worktree::Backend;
 use caudra_config::LinkService;
-use caudra_link::{AddressKind, HubAddress, HubTrust, NodeIdentity};
+use caudra_link::{
+    AddressKind, HubAddress, HubPin, HubTrust, Invitation, Management, NodeIdentity, TrustState,
+};
 use caudra_storage::StateDir;
 use caudra_storage::id::SessionId;
 use caudra_storage::sessions::{OpenSession, PermissionMode};
@@ -845,6 +847,39 @@ fn an_invitation_pairs_a_node_once_and_again_only_after_a_key_reset() {
     assert_ne!(second, first);
     assert!(rig.node(&first).is_some());
     assert!(rig.node(&second).is_some());
+}
+
+/// A pin under the invitation's hub id, of a key other than the one the
+/// invitation pins, is no pairing with that hub.
+#[test]
+fn a_pin_of_another_key_under_the_hub_id_is_not_already_paired() {
+    let rig = Rig::start();
+    let state = private_dir();
+    let store = LinkStore::open(state.path()).unwrap();
+    let url = rig.invite();
+    let hub_id = Invitation::parse(&url).unwrap().hub_id().to_string();
+    let impostor = HubPin {
+        id: hub_id.clone(),
+        url: url.clone(),
+        url_kind: AddressKind::Direct,
+        addresses: Vec::new(),
+        label: HUB_LABEL.to_owned(),
+        identity: NodeIdentity::generate().unwrap().public().clone(),
+        state: TrustState::Active,
+        created_at: 0,
+        expires_at: None,
+        revoked_at: None,
+        removed_at: None,
+        management: Management::Operational,
+    };
+    HubTrust::open(&state.path().canonicalize().unwrap())
+        .unwrap()
+        .save(&impostor)
+        .unwrap();
+
+    let paired = pair_unless_paired(&store, &url);
+
+    assert!(!matches!(paired, Ok(None)), "{paired:?}");
 }
 
 #[test]

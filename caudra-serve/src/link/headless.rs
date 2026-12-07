@@ -230,7 +230,9 @@ pub fn pair_unless_paired(store: &LinkStore, url: &str) -> Result<Option<String>
     let invitation = Invitation::parse(url)?;
     if store
         .pin(&invitation.hub_id().to_string())?
-        .is_some_and(|pin| pin.authorize(now_ms()).is_ok())
+        .is_some_and(|pin| {
+            pin.identity.fingerprint() == invitation.hub && pin.authorize(now_ms()).is_ok()
+        })
     {
         return Ok(None);
     }
