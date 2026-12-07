@@ -29,6 +29,7 @@ use caudra_storage::permission_state::PermissionState;
 use caudra_storage::permission_state::mutation::PermissionOwner;
 use caudra_storage::permission_state::validate_command_templates;
 use caudra_storage::sessions::SESSIONS_DB_FILE;
+use event_listener::EventListener;
 use serde_json::Value;
 use sha2::Digest;
 use sha2::Sha256;
@@ -922,6 +923,10 @@ impl HookRules for PermissionManager {
             DECISION_SOURCE_AUTOPILOT_ONCE => self.autopilot().is_some(),
             _ => false,
         }
+    }
+
+    fn changed(&self) -> EventListener {
+        self.broker.changed.listen()
     }
 }
 

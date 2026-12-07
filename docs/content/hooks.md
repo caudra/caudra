@@ -77,7 +77,7 @@ allow = ["hook:standup"]
 
 Caudra checks the mode, deny rules, and the pause again before a firing acts and before its message reaches the model. Plan mode or a deny rule added later stops a hook armed earlier from acting.
 
-A hook that permissions armed without asking you, such as under YOLO, needs that approval to keep holding. When the session leaves YOLO, or the rule that allowed it goes away, Caudra disarms the hook before it acts again and tells the model why. It stays listed as **needs approval** in `/hooks`, the status chip, the `# Hooks` reminder, and `hooks.list()`, until the agent arms it again and you approve. A hook you approved yourself keeps acting in the default mode.
+A hook that permissions armed without asking you, such as under YOLO, needs that approval to keep holding. When the session leaves YOLO, or the rule that allowed it goes away, Caudra disarms the hook at once and tells the model why. Returning to YOLO does not arm it again. It stays listed as **needs approval** in `/hooks`, the status chip, the `# Hooks` reminder, and `hooks.list()`, until the agent arms it again and you approve. A hook you approved yourself keeps acting in the default mode.
 
 Because a hook can be armed without a prompt, Caudra always shows what is armed. Before the next model request, a `# Hooks` reminder lists the armed hooks with their events, the hooks that need approval, and what changed since the last reminder, such as a pause, an expiry, or a hook that disarmed itself.
 

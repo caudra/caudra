@@ -168,6 +168,13 @@ struct Armed {
 }
 
 /// A recorded event waiting for its hook.
+/// What woke the serving loop.
+enum Wake {
+    Command(Result<Command, flume::RecvError>),
+    Tick,
+    Rules,
+}
+
 struct Queued {
     summary: FiringSummary,
     event: Event,
@@ -453,29 +460,44 @@ impl Manager {
     }
 
     /// Serves until shutdown. Due timers, schedules and expiries are handled before each
-    /// command, so a request always sees the clock's present.
+    /// command, so a request always sees the clock's present. A change of the permission mode
+    /// or rules stops at once each silently armed hook that nothing settles anymore.
     async fn serve(mut self, inbox: Inbox) {
         let mut ticked_at = self.shared.clock.now_ms();
+        let mut rules_changed = self.rules.as_ref().map(|rules| rules.changed());
         loop {
-            let received = match self.next_wake(ticked_at).await {
-                Some(deadline) => {
-                    let wake = self.shared.clock.sleep_until(deadline);
-                    future::or(async { Some(inbox.recv().await) }, async {
-                        wake.await;
-                        None
-                    })
-                    .await
+            let deadline = self.next_wake(ticked_at).await;
+            let wake = async {
+                match deadline {
+                    Some(deadline) => self.shared.clock.sleep_until(deadline).await,
+                    None => future::pending().await,
                 }
-                None => Some(inbox.recv().await),
+                Wake::Tick
             };
+            let rules_wake = async {
+                match rules_changed.as_mut() {
+                    Some(changed) => changed.await,
+                    None => future::pending().await,
+                }
+                Wake::Rules
+            };
+            let command = async { Wake::Command(inbox.recv().await) };
+            let received = future::or(rules_wake, future::or(command, wake)).await;
             ticked_at = self.shared.clock.now_ms();
             match received {
-                None => self.tick().await,
-                Some(Ok(command)) => {
+                Wake::Tick => self.tick().await,
+                Wake::Rules => {
+                    rules_changed = self.rules.as_ref().map(|rules| rules.changed());
+                    self.tick().await;
+                    if self.stopping.is_none() {
+                        self.recheck_silent().await;
+                    }
+                }
+                Wake::Command(Ok(command)) => {
                     self.tick().await;
                     self.handle(command).await;
                 }
-                Some(Err(_)) => break,
+                Wake::Command(Err(_)) => break,
             }
             if self.stopping.is_some() && self.running.is_empty() {
                 break;
@@ -857,7 +879,10 @@ impl Manager {
 
     async fn signal(&mut self, signal: SessionSignal) {
         match signal {
-            SessionSignal::Facts(facts) => self.facts = *facts,
+            SessionSignal::Facts(facts) => {
+                self.facts = *facts;
+                self.recheck_silent().await;
+            }
             SessionSignal::Saved => self.saved().await,
             SessionSignal::Settled(detail) => self.settled(*detail).await,
             SessionSignal::Busy { blockers } => self.busy(blockers).await,
@@ -2734,6 +2759,23 @@ impl Manager {
         Some(refusal.reason().to_owned())
     }
 
+    /// Stops every hook armed without a person that nothing settles without one anymore, so it
+    /// lists as needing approval before its next event instead of at it.
+    async fn recheck_silent(&mut self) {
+        let unapproved: Vec<(String, String)> = self
+            .armed
+            .iter()
+            .filter(|(_, armed)| armed.authorization.silent.is_some())
+            .filter_map(|(name, _)| match self.acting_refusal(name)? {
+                Refusal::Unapproved(reason) => Some((name.clone(), reason)),
+                Refusal::Refused(_) => None,
+            })
+            .collect();
+        for (name, reason) in unapproved {
+            self.suspend(&name, &reason).await;
+        }
+    }
+
     /// Disarms `name`, armed without a person, once nothing settles it without one: it takes no
     /// action until someone arms it again, which asks.
     async fn suspend(&mut self, name: &str, reason: &str) {
@@ -2970,6 +3012,8 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::thread;
 
+    use event_listener::{Event as Notifier, EventListener};
+
     use caudra_hooks::engine::FiringError;
     use caudra_hooks::event::{
         AutopilotView, CommissionOutcome, GoalFinishedDetail, GoalVerdict, GoalView, SessionStatus,
@@ -3117,6 +3161,8 @@ state.seen = seen;"#;
     const HOLD_CLOSED: &str = "a held firing must report and wait for its release";
     const UNLISTED: &str = "the mirror must list every script of the catalog";
     const UNBOUND: &str = "an armed hook must have a binding with state";
+    const STOPS_AT_ONCE: &str =
+        "a hook armed under Yolo must stop once Yolo ends, before any event";
     const NOT_A_TRACE: &str = "a firing request must answer with its trace";
     const SHUTDOWN_WAITS: &str = "shutdown must wait for the held firing";
     const NO_STORAGE: &str = "a refused runtime must not create its state directory";
@@ -4180,6 +4226,7 @@ state.seen = seen;"#
         standing: Mutex<ArmStanding>,
         weighed: Mutex<Option<Value>>,
         settles: AtomicBool,
+        changed: Notifier,
     }
 
     impl Default for Rules {
@@ -4188,6 +4235,7 @@ state.seen = seen;"#
                 standing: Mutex::new(ArmStanding::Allows(DECISION_SOURCE_YOLO)),
                 weighed: Mutex::default(),
                 settles: AtomicBool::new(false),
+                changed: Notifier::new(),
             }
         }
     }
@@ -4195,6 +4243,7 @@ state.seen = seen;"#
     impl Rules {
         fn set(&self, standing: ArmStanding) {
             *self.standing.lock().unwrap() = standing;
+            self.changed.notify(usize::MAX);
         }
 
         fn deny(&self) {
@@ -4210,6 +4259,10 @@ state.seen = seen;"#
 
         fn still_settles(&self, _: &str) -> bool {
             self.settles.load(Ordering::SeqCst)
+        }
+
+        fn changed(&self) -> EventListener {
+            self.changed.listen()
         }
     }
 
@@ -4633,6 +4686,40 @@ state.seen = seen;"#
                 assert!(live.claim(fixture.gate()).await.is_some(), "{KEEPS_ACTING}");
                 live.stop().await;
             }
+        });
+    }
+
+    #[test]
+    fn leaving_yolo_stops_a_yolo_armed_hook_before_its_next_event() {
+        smol::block_on(async {
+            let fixture = Fixture::new();
+            fixture.script(COURIER, &[IDLE], &[], &message_body());
+            let rules = Arc::new(Rules::default());
+            let live = under(&fixture, &rules).await;
+            tool_arm(
+                &live.handle,
+                fixture.arming(COURIER, None),
+                Some(DECISION_SOURCE_YOLO),
+            )
+            .await
+            .unwrap();
+
+            rules.set(ArmStanding::Asks);
+            let listed = live.handle.request(HookRequest::List).await;
+            rules.set(ArmStanding::Allows(DECISION_SOURCE_YOLO));
+            live.signal(settled());
+            live.barrier().await;
+
+            let needs_approval = Availability::NeedsApproval {
+                reason: format!("{ARMED_UNDER}{DECISION_SOURCE_YOLO}"),
+            };
+            assert!(
+                matches!(&listed, Ok(HookResponse::Hooks(hooks)) if hooks.iter().any(|hook| hook.availability == needs_approval)),
+                "{STOPS_AT_ONCE}: {listed:?}"
+            );
+            assert_eq!(live.snapshot(COURIER).availability, needs_approval);
+            assert!(live.firings(COURIER).is_empty(), "{STOPS_AT_ONCE}");
+            live.stop().await;
         });
     }
 

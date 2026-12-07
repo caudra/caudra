@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 
 use caudra_config::{CODE_TOOL_NAME, ToolKey};
 use caudra_hooks::spec::ARM_SCOPE_PREFIX;
+use event_listener::EventListener;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -40,6 +41,9 @@ pub trait HookRules: Send + Sync {
     /// Whether `by`, which settled an arming without a person and which no rule stands for,
     /// such as Auto mode's screening or autopilot, is still what the session runs under.
     fn still_settles(&self, by: &str) -> bool;
+
+    /// Resolves once the permission mode or a rule may have changed after it was called.
+    fn changed(&self) -> EventListener;
 }
 
 /// One registration as the gateway reviews it, before anyone approved it.
