@@ -98,8 +98,17 @@ export function chooseInstance(node: LinkedNode | undefined, request: InstanceRe
     const reasons = candidates.map(({ instance, reason }) => candidates.length === 1 ? reason : `${PROCESS_LABELS[instance.process_kind]} (PID ${instance.pid}): ${reason}`)
     throw new Error(reasons.join("; ") || NO_INSTANCE)
   }
-  if (admitted.length !== 1) throw new Error(AMBIGUOUS_INSTANCE)
-  return admitted[0]!.instance.instance
+  const chosen = admitted.length === 1 ? admitted[0]!.instance : request.http && !request.newSession ? machineInstance(admitted.map(({ instance }) => instance)) : undefined
+  if (chosen === undefined) throw new Error(AMBIGUOUS_INSTANCE)
+  return chosen.instance
+}
+
+/** Of several processes that admit a request reaching the machine, the one the hub picks too: its headless node, else the one linked longest. */
+function machineInstance(admitted: NodeInstance[]): NodeInstance | undefined {
+  const headless = admitted.filter(({ process_kind }) => process_kind === "headless")
+  const oldest = Math.min(...admitted.map(({ linked_at }) => linked_at))
+  const preferred = headless.length > 0 ? headless : admitted.filter(({ linked_at }) => linked_at === oldest)
+  return preferred.length === 1 ? preferred[0] : undefined
 }
 
 export function selectTarget(state: Pick<AppState, "nodeListing">, node: NodeId, request: InstanceRequest = {}): InstanceTarget {

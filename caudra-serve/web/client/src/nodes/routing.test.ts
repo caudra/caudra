@@ -68,6 +68,19 @@ test("saved sessions exclude TUIs while policy selects the unique admitting host
   expect(chooseInstance({ ...node, instances: [FIRST, { ...headless, policy: { ...headless.policy!, allow_new_sessions: false } }] }, { cwd: ROOT, newSession: true })).toBe(FIRST.instance)
 })
 
+test.each([
+  ["its headless node", [FIRST, { ...SECOND, process_kind: "headless" as const, linked_at: 5 }], SECOND.instance],
+  ["the one linked longest", [{ ...FIRST, linked_at: 5 }, SECOND], SECOND.instance],
+  ["no tie", [FIRST, SECOND], AMBIGUOUS_INSTANCE],
+  ["no pair of headless nodes", [{ ...FIRST, process_kind: "headless" as const }, { ...SECOND, process_kind: "headless" as const, linked_at: 5 }], AMBIGUOUS_INSTANCE],
+])("a request that reaches the machine picks %s", (_name, instances, expected) => {
+  const node = { ...NODE, instances }
+  const choose = () => chooseInstance(node, { cwd: ROOT, http: true })
+  if (expected === AMBIGUOUS_INSTANCE) expect(choose).toThrow(AMBIGUOUS_INSTANCE)
+  else expect(choose()).toBe(expected)
+  expect(() => chooseInstance(node, { cwd: ROOT, http: true, newSession: true })).toThrow(AMBIGUOUS_INSTANCE)
+})
+
 test("instance selectors preserve and replace other query parameters", () => {
   expect(instancePath("/api/acp?node=remote&instance=old", SECOND.instance)).toBe("/api/acp?node=remote&instance=second")
   expect(instancePath("/api/n/remote/projects", FIRST.instance)).toBe("/api/n/remote/projects?instance=first")

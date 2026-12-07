@@ -306,12 +306,15 @@ impl Linked {
 
     /// The one serving process `selection` admits, where a TUI serves only
     /// the sessions it announced and so never one `unannounced` asks for.
+    /// An HTTP request that starts no session reaches the machine rather
+    /// than a process, so of several it admits, the one [`machine_manager`]
+    /// picks serves it.
     fn admitted(
         &self,
         selection: &Selection,
         unannounced: bool,
     ) -> Result<&Attached, RoutingRefusal> {
-        let mut admitted = None;
+        let mut admitted = Vec::new();
         let mut candidates = Vec::new();
         for attached in self.serving() {
             let reason = if unannounced && attached.process_kind == ProcessKind::Tui {
@@ -321,12 +324,20 @@ impl Linked {
             };
             match reason {
                 Some(reason) => candidates.push(InstanceRefusal::new(attached, reason)),
-                None if admitted.is_some() => return Err(RoutingRefusal::AmbiguousInstance),
-                None => admitted = Some(attached),
+                None => admitted.push(attached),
             }
         }
-        if let Some(admitted) = admitted {
-            return Ok(admitted);
+        match admitted.as_slice() {
+            [] => {}
+            [only] => return Ok(only),
+            _ if selection.http && !selection.new_session => {
+                let processes: Vec<(&ProcessKind, u64)> = admitted
+                    .iter()
+                    .map(|attached| (&attached.process_kind, attached.linked_at))
+                    .collect();
+                return machine_manager(&processes, None).map(|index| admitted[index]);
+            }
+            _ => return Err(RoutingRefusal::AmbiguousInstance),
         }
         let refusal = if let Some(service) = selection.service
             && self

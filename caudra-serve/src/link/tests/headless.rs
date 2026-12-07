@@ -1372,6 +1372,14 @@ fn turning_off_a_tui_closes_its_terminal_and_leaves_the_other_instance_online() 
     );
     assert_eq!(opened.status, StatusCode::CREATED, "{}", opened.body);
     let terminal: Value = serde_json::from_str(&opened.body).unwrap();
+    let unselected = rig.send(
+        Method::GET,
+        &format!("{NODES_PREFIX}{id}{TERMINALS_PATH}"),
+        None,
+    );
+    assert_eq!(unselected.status, StatusCode::OK, "{}", unselected.body);
+    let listed: Value = serde_json::from_str(&unselected.body).unwrap();
+    assert_eq!(listed[0][ID_FIELD], terminal[ID_FIELD]);
     let of =
         |template: &str| at(&template.replace(ID_PLACEHOLDER, &terminal[ID_FIELD].to_string()));
     let ticket = rig.send(Method::POST, &of(TERMINAL_TICKET_PATH), None);
