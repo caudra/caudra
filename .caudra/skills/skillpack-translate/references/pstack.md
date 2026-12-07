@@ -2,7 +2,7 @@
 
 pstack (cursor/plugins) is written for Cursor. The crate is `caudra-pstack`, synced with `make sync-pstack ARGS='--source <cursor/plugins checkout>'`. Its overlay keeps upstream's roots: `pstack/...` and `cursor-team-kit/...`, so a path to `--mark` reads `pstack/skills/how/SKILL.md`. The term list is `CURSOR_TERMS` in `caudra-pstack/src/library.rs`.
 
-`caudra-pstack/automations/*.ts` are Caudra's own ports of pstack's automations, served as `pstack/caudra/automations/<file>` and bundled as `/automations` entries while pstack is on, so users arm them without writing a file.
+`caudra-pstack/legacy-automations/*.ts` are Caudra's earlier ports of benny's Slack polling and watch-pr's drive mode. Nothing builds or serves them: they are the reference for porting both to bundled pstack apps, which Caudra does not ship yet.
 
 ## Tools
 
@@ -66,7 +66,7 @@ pstack's scripts are built into Caudra as `pstack` calls in the `code` tool. Eac
 | `scripts/log.sh <logfile> <phase> <decision> <why> <evidence> <result>` | `await pstack.log(logfile, phase, decision, why, evidence, result)` |
 | `node .../check-plan.mjs <plan.md>`, `bun ...` | `await pstack.check_plan("plan.md")`, or `await pstack.check_plan("--plan")` for the session plan (see Plan mode) |
 | `scripts/worktree-audit.sh [-b <ref>] [repo]` | `await pstack.worktree_audit("-b", "origin/main")`. `LAST_CHAT` is the last Caudra session that worked in the worktree. |
-| `scripts/watch-pr/watch-pr <args>` | `await pstack.watch_pr("--pr", "123", "--status-only")`, same flags. A polling run streams its lines to the call's row and ends at the run's `timeoutSec`, at most 3600: raise `timeoutSec` for drive mode, or arm the `pstack-watch-pr` automation for a long wait. |
+| `scripts/watch-pr/watch-pr <args>` | `await pstack.watch_pr("--pr", "123", "--status-only")`, same flags. A polling run streams its lines to the call's row and ends at the run's `timeoutSec`, at most 3600: raise `timeoutSec` for drive mode, or arm a prompt hook on a `schedule` event that asks the session to check again, for a long wait. |
 | `orch <command> <args>` | `await pstack.orch("--store", store, "unit", "add", ...)`. Every call passes `--store`, `init` included. |
 | `node .../statechart.mjs <command> <args>` | `await pstack.statechart("from-spec", "Pay.tla", ...)`, same commands and flags, plus `compare` for `compare-charts.mjs`. It checks with tla-checker, so TLC, Java, and `TLA2TOOLS` go. The mapping stays upstream's `SPEC.map.mjs`, run in a sandbox that refuses `import`; `--png` is gone, and a chart is shown in a ```` ```mermaid ```` block. `from-spec` and `from-chart` write, so plan mode refuses them. |
 | installing bun, node, Java, TLC, or a script's dependencies | drop the step |
@@ -93,9 +93,9 @@ Map first. Remove a step only when Caudra has nothing like it, and then remove i
 | Cursor | Caudra |
 | --- | --- |
 | `/loop until X`, the loop skill | `/goal X`, which the user sets (autopilot answers for them). Within a turn, keep working until X holds. |
-| Cursor Automations, routine wakes, `update_state`, `api2.cursor.sh/automations` webhooks | Caudra automations (`experimental.automations`) with a `schedule` or `message_received` trigger. A script from `pstack/caudra/automations/` is bundled: with pstack on it is already listed in `/automations`, so the page gives the arm line and args and never a write, validate, or trust step, and says a project or user script of the same name overrides it. Any other script is written with the `caudra-automation-dev` skill: the agent writes and validates it; the user trusts and arms it. |
+| Cursor Automations, routine wakes, `update_state`, `api2.cursor.sh/automations` webhooks | A wake of an open session is a hook (`experimental.hooks`): the agent loads `caudra-hooks` with the `skill` tool and arms it with `hooks.arm` in `code`, a `{ prompt }` action with a `schedule` event for a tick and a source handler for a reaction such as `message_received`. Arming asks the user unless their permission rules allow it, and `hooks.disarm("<name>")` ends it. A run with no session open, or a webhook, is an app (`experimental.apps`, the `caudra-app-dev` skill), whose trigger commissions a session under `caudra serve`. Point at the hooks docs (`/docs/hooks/`) and the apps docs (`/docs/apps/`) rather than repeating them. |
 | `SendToUser` secret requests | the user sets the variable in their environment or the global `.env` |
-| a frontier watcher or heartbeat armed through the loop skill | an automation with a `schedule` trigger that messages the session, such as `pstack-watch-pr`; without automations, drain when a report arrives |
+| a frontier watcher or heartbeat armed through the loop skill | a prompt hook with a `schedule` event that wakes the session; without hooks, drain when a report arrives |
 | agents in other chats reporting to an orchestrator | agent messaging (`messaging.send` and `messaging.sessions()` in the `code` tool) when the user has it on; otherwise every worker is a `task` of this session |
 | Cursor cloud agents | worktree tasks, as in Subagent fields |
 | a Cursor restart | a Caudra restart; running tasks end with it, so resume their work from their reports and branches |
@@ -110,4 +110,4 @@ Caudra opens sessions in Plan mode, where only the session plan changes. A step 
 
 ## Benny
 
-benny's pack is not copied into the project. Its skills stay pages, such as `pstack/automations/benny/skills/triage-issue-reports/SKILL.md`. Its Slack trigger is the `benny-triage` and `benny-reproduce` automations (`pstack/caudra/automations/benny-triage.ts`, `pstack/caudra/automations/benny-reproduce.ts`), bundled with pstack and already listed in `/automations` with pstack and `experimental.automations` on, so setup writes, validates, and trusts nothing (a project or user script of the same name overrides one), polling Slack with `BENNY_SLACK_BOT_TOKEN` and armed with `/automations arm benny-triage {"channel_id": "C…", "triage_user_id": "U…"}` and `/automations arm benny-reproduce {"channel_id": "C…", "triage_user_id": "U…"}`. Slack actions (`read_action`, `thread_post_action`, reactions, file downloads) use a Slack MCP server's tools when one is enabled, else the Slack Web API with `curl` and the same token. Every rule about posting only in the report's thread stands.
+benny's pack is not copied into the project. Its skills stay pages, such as `pstack/automations/benny/skills/triage-issue-reports/SKILL.md`. Its Slack trigger, the `benny-triage` and `benny-reproduce` automations, is coming as a bundled pstack app, so the pages set up and validate the configuration, say that nothing polls Slack yet, and never write a hook or app that stands in for one. `BENNY_SLACK_BOT_TOKEN` is set in the environment or the global `.env`. Slack actions (`read_action`, `thread_post_action`, reactions, file downloads) use a Slack MCP server's tools when one is enabled, else the Slack Web API with `curl` and the same token. Every rule about posting only in the report's thread stands.

@@ -137,13 +137,12 @@ It needs `experimental.lua_plugins`. With Lua on, it is still off by default. It
 
 ### pstack
 
-It is off by default. [pstack](https://github.com/cursor/plugins/tree/main/pstack) is Lauren Tan's set of engineering skills for Cursor, bundled under its MIT license with the `deslop`, `control-cli` and `control-ui` skills from Cursor's team kit. It is opinionated about how work is planned, reviewed and shipped, so turn it on only if you want to work that way. `pstack = true` adds five things:
+It is off by default. [pstack](https://github.com/cursor/plugins/tree/main/pstack) is Lauren Tan's set of engineering skills for Cursor, bundled under its MIT license with the `deslop`, `control-cli` and `control-ui` skills from Cursor's team kit. It is opinionated about how work is planned, reviewed and shipped, so turn it on only if you want to work that way. `pstack = true` adds four things:
 
 - The `pstack` skill, one line in the `skill` tool's list however many skills it holds.
 - A `/pstack:<name>` command for each skill you run directly. `/pstack:poteto-mode fix the flaky test` tells the agent to load `pstack/poteto-mode` and follow it for that request. The `principle-*` skills are read from within other skills and have no command.
 - The task profiles `pstack-poteto-agent` and `pstack-comment-sicko`, described in [Built-in task profiles](/docs/system-prompts/#built-in-task-profiles).
 - pstack's scripts as [`pstack` calls in `code`](/docs/code/#pstack-scripts).
-- The sources of the `pstack-watch-pr`, `benny-triage` and `benny-reproduce` automations, as pages under `caudra/automations`. [Hooks](/docs/hooks/) replaced automations, so Caudra does not run them.
 
 The skill uses addresses the way `caudra-docs` does:
 
@@ -154,7 +153,7 @@ The skill uses addresses the way `caudra-docs` does:
 | `pstack/poteto-mode/playbooks/bug-fix.md` | a file inside a skill |
 | `pstack?flaky test` | the 8 best pages that contain every word, ranked like a `caudra-docs` search, each with its address and a snippet |
 
-Upstream wrote the skills for Cursor. Caudra translates the pages to use its tools, paths, models and commands, so the agent follows them as written. Pages that still mention automations predate [hooks](/docs/hooks/). To get the same effect, such as `pstack-watch-pr` telling the session when a pull request's checks or reviews change, ask the agent to arm a hook that does it.
+Upstream wrote the skills for Cursor. Caudra translates the pages to use its tools, paths, models and commands, so the agent follows them as written. A page that waits on something, such as a pull request's checks, has the agent arm a [hook](/docs/hooks/) that wakes the session. benny's Slack polling is coming as a bundled pstack [app](/docs/apps/). Until it ships, benny's setup prepares its configuration, and nothing polls Slack.
 
 #### Model roles
 

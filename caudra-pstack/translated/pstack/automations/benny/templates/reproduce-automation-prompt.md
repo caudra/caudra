@@ -1,6 +1,6 @@
 # Reproduce automation prompt
 
-> Source material for the setup workflow. The `benny-reproduce` automation, the page `pstack/caudra/automations/benny-reproduce.ts`, carries this intent in the message it sends its session, with each newly triaged thread attached. Setup installs that script as written; use this page to check what each firing asks.
+> Source material for the setup workflow. The `benny-reproduce` automation, coming to Caudra as part of a bundled pstack app, carries this intent in the message it sends its session, with each newly triaged thread attached. Use this page to check what each run asks.
 
 Load `pstack/automations/benny/skills/reproduce-and-fix-issues/SKILL.md` with the `skill` tool and follow it for each attached thread.
 

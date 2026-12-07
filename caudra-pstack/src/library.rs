@@ -13,7 +13,6 @@ use crate::roles::{MODEL_ROLES_REF, RoleTable};
 
 static UPSTREAM: Dir<'static> = include_dir!("$CARGO_MANIFEST_DIR/upstream");
 static TRANSLATED: Dir<'static> = include_dir!("$CARGO_MANIFEST_DIR/translated");
-static AUTOMATIONS: Dir<'static> = include_dir!("$CARGO_MANIFEST_DIR/automations");
 static LIBRARY: LazyLock<Library> = LazyLock::new(Library::embedded);
 
 /// The skill's name, and the prefix of every address.
@@ -33,9 +32,6 @@ const START_HERE: &[&str] = &["poteto-mode", "poteto-help"];
 const RETIRED: &[&str] = &["pstack/skills/setup-pstack/SKILL.md"];
 const GUIDE: &str = "docs/guide/README.md";
 const BENNY: &str = "automations/benny/README.md";
-/// Where Caudra's ports of pstack's automations sit among the pages.
-const CAUDRA_AUTOMATIONS_DIR: &str = "caudra/automations";
-const AUTOMATION_EXTENSION: &str = "ts";
 
 /// A `principle-*` leaf, read from within other skills rather than run on its own.
 pub fn is_principle(skill: &Skill) -> bool {
@@ -59,19 +55,6 @@ pub fn library() -> &'static Library {
     &LIBRARY
 }
 
-/// The Caudra automations pstack ships, as `(stem, source)`: listed in `/automations` while pstack
-/// is on, and served as pages under `pstack/caudra/automations`.
-pub fn automations() -> impl Iterator<Item = (&'static str, &'static str)> {
-    AUTOMATIONS
-        .files()
-        .filter(|file| {
-            file.path()
-                .extension()
-                .is_some_and(|extension| extension == AUTOMATION_EXTENSION)
-        })
-        .filter_map(|file| Some((file.path().file_stem()?.to_str()?, file.contents_utf8()?)))
-}
-
 impl Library {
     fn embedded() -> Self {
         let mut pages = BTreeMap::new();
@@ -79,9 +62,6 @@ impl Library {
             for (path, text) in vendored(tree) {
                 pages.insert(page_key(path), text);
             }
-        }
-        for (path, text) in files(&AUTOMATIONS).into_iter().filter_map(text_file) {
-            pages.insert(format!("{CAUDRA_AUTOMATIONS_DIR}/{path}"), text);
         }
         Self::new(pages, Upstream::read(&UPSTREAM))
     }
@@ -172,11 +152,7 @@ impl Library {
             ));
         }
         index.push_str(&format!(
-            "- `{NAME}/{BENNY}`: benny, triage and reproduction of Slack issue reports.\n\
-             - `{NAME}/{CAUDRA_AUTOMATIONS_DIR}`: the source of benny's Slack polling and \
-             watch-pr's drive mode as Caudra automations. They are bundled: with \
-             `experimental.automations` on they are listed in `/automations`, where the user arms \
-             them; a project or user script of the same name overrides one.\n\n{}",
+            "- `{NAME}/{BENNY}`: benny, triage and reproduction of Slack issue reports.\n\n{}",
             roles.render()
         ));
         index
@@ -338,7 +314,6 @@ mod tests {
     #[test_case("/docs/guide", "docs/guide/README.md" ; "directory_readme")]
     #[test_case("/deslop", "skills/deslop/SKILL.md" ; "team_kit_skill")]
     #[test_case("/agents/poteto-agent.md", "agents/poteto-agent.md" ; "agent")]
-    #[test_case("/caudra/automations/pstack-watch-pr.ts", "caudra/automations/pstack-watch-pr.ts" ; "caudra_automation")]
     fn an_address_loads_its_page(address: &str, path: &str) {
         let page = library().load(address, &roles()).unwrap();
         assert!(page.starts_with(&format!("Page `{NAME}/{path}`")), "{page}");
@@ -352,27 +327,6 @@ mod tests {
     }
 
     #[test]
-    fn some_page_says_how_to_arm_each_caudra_automation() {
-        const UNNAMED_MSG: &str = "a translated page must say how to arm every Caudra automation";
-        const ARM_COMMAND: &str = "/automations arm";
-        let stems: Vec<&str> = automations().map(|(stem, _)| stem).collect();
-        assert_eq!(
-            stems.len(),
-            pages()
-                .keys()
-                .filter(|path| path.starts_with(CAUDRA_AUTOMATIONS_DIR))
-                .count()
-        );
-        for stem in stems {
-            let arm = format!("{ARM_COMMAND} {stem}");
-            let named = pages().iter().any(|(page, text)| {
-                !page.starts_with(CAUDRA_AUTOMATIONS_DIR) && text.contains(&arm)
-            });
-            assert!(named, "{UNNAMED_MSG}: {arm}");
-        }
-    }
-
-    #[test]
     fn an_unknown_address_names_the_nearest_pages() {
         let error = library().load("/poteto-mod", &roles()).unwrap_err();
         assert!(
@@ -382,7 +336,6 @@ mod tests {
     }
 
     #[test_case("bugbot triage", "skills/poteto-mode/references/bugbot-triage.md" ; "terms_in_the_path_heading")]
-    #[test_case("lookback_hours", "caudra/automations/benny-reproduce.ts" ; "script_without_headings")]
     fn a_search_lists_the_best_page_first(query: &str, path: &str) {
         let found = library().load(&format!("?{query}"), &roles()).unwrap();
         let first = found.lines().find(|line| line.starts_with(SEARCH_ENTRY));
@@ -497,7 +450,7 @@ mod tests {
     const LICENSE_FILE: &str = "LICENSE";
 
     fn unread(page: &str) -> bool {
-        page.starts_with(CAUDRA_AUTOMATIONS_DIR) || page.ends_with(LICENSE_FILE)
+        page.ends_with(LICENSE_FILE)
     }
 
     #[test]

@@ -93,7 +93,7 @@ Read every output yourself before accepting the verdict. If you disagree with th
 
 ## Build a bot UI with `/pstack:make-bot-ui`
 
-One situational skill is for driving a session from buttons. [`/pstack:make-bot-ui`](../../skills/make-bot-ui/SKILL.md) builds a small page whose buttons wake a Caudra session through an automation with a `message_received` trigger. For example, you could swipe through a review queue and have each swipe ask the agent to act on that item. A server on your machine sends each message with `caudra message`, so the browser never talks to Caudra itself. The skill also covers exposing the page on Tailscale.
+One situational skill is for driving a session from buttons. [`/pstack:make-bot-ui`](../../skills/make-bot-ui/SKILL.md) builds a small page whose buttons wake a Caudra session with agent messages, which a hook with a `message_received` event turns into instructions. For example, you could swipe through a review queue and have each swipe ask the agent to act on that item. A server on your machine sends each message with `caudra message`, so the browser never talks to Caudra itself. The skill also covers exposing the page on Tailscale.
 
 **Pitfall:** don't edit a skill mid-task because it's misbehaving. Fix it in its own PR and keep the task moving. A skill edit that ships tangled into feature work is invisible to review and impossible to evaluate.
 
