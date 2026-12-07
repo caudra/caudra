@@ -5,7 +5,9 @@ import { appendFile, mkdir, readFile, realpath, rm, writeFile } from "node:fs/pr
 import { join } from "node:path"
 import { promisify } from "node:util"
 
+import { SAVE } from "../client/src/chat/ask-words"
 import { STATUS_LABELS } from "../client/src/env/text"
+import { ASK_SECRET, WEB_SECRET_PROMPT, WEB_SECRET_REPLY } from "./model"
 import { openServerPage } from "./settings"
 
 const exec = promisify(execFile)
@@ -15,10 +17,12 @@ const NODE_CONFIG = `version = 7\n[experimental]\nserve = true\n[provider]\ndefa
 const NODE_LOG = "node.log"
 const LINK_TIMEOUT = 30_000
 const LEASE_TIMEOUT = 30_000
+const REPLY_TIMEOUT = 60_000
 const STOP_TIMEOUT = 5_000
 const SECRET_CANARY = "e2e-lent-secret-canary-7731"
 const NODE_SECRET_CANARY = "e2e-node-secret-canary-2290"
 const SESSION_SECRET_CANARY = "e2e-session-secret-canary-5518"
+const KEPT_CANARY = "e2e-kept-on-hub-canary-6083"
 const HOST_NAME = "E2E_HOST_ONLY"
 const HOST_CANARY = "e2e-host-value-canary-4402"
 const SESSION_SECRET = "SESSION_ONLY"
@@ -235,6 +239,30 @@ test("the hub lends two entries of one name to two nodes, switches one, and a no
       await expectLent(page, staging.id, NAME, "staging", "overridden")
     })
 
+    await test.step("a secret card on the node's session keeps the value on the hub, lent to that node", async () => {
+      await page.goto("/")
+      const flow = page.getByTestId("new-session-flow").filter({ visible: true })
+      const chip = flow.getByTestId("place-chip")
+      await expect(chip).toBeVisible()
+      if ((await chip.getAttribute("aria-expanded")) !== "true") await chip.click()
+      await flow.getByRole("combobox", { name: "Machine", exact: true }).selectOption(prod.id)
+      const project = flow.getByRole("combobox", { name: "Project", exact: true })
+      await expect(project.getByRole("option", { name: machines[0]!.root, exact: true })).toBeAttached()
+      await project.selectOption({ label: machines[0]!.root })
+      await flow.getByTestId("use-place").click()
+      await flow.getByTestId("new-session").click()
+      await page.getByTestId("prompt").fill(WEB_SECRET_PROMPT)
+      await page.getByTestId("send").click()
+      const card = page.getByTestId("attention-seat").locator("[data-shown=true]").getByTestId("secret-card")
+      await expect(card).toBeVisible({ timeout: REPLY_TIMEOUT })
+      await card.getByLabel(ASK_SECRET.label).fill(KEPT_CANARY)
+      await card.getByTestId("secret-hub").check()
+      await expect(card.getByTestId("secret-hub-label")).toHaveValue(prodBox)
+      await card.getByRole("button", { name: SAVE, exact: true }).click()
+      await expect(page.getByText(WEB_SECRET_REPLY, { exact: true })).toBeVisible({ timeout: REPLY_TIMEOUT })
+      await expectLent(page, prod.id, ASK_SECRET.name, prodBox, "active")
+    })
+
     await test.step("a node's own secret, and host names without values", async () => {
       await openNodeEnv(page, prod.id)
       await page.getByTestId("env-secret-add").click()
@@ -267,7 +295,7 @@ test("the hub lends two entries of one name to two nodes, switches one, and a no
 
     const bodies = await answered()
     expect(bodies.length).toBeGreaterThan(0)
-    for (const canary of [SECRET_CANARY, NODE_SECRET_CANARY, SESSION_SECRET_CANARY, HOST_CANARY]) {
+    for (const canary of [SECRET_CANARY, NODE_SECRET_CANARY, SESSION_SECRET_CANARY, HOST_CANARY, KEPT_CANARY]) {
       expect(bodies.filter((body) => body.includes(canary)), canary).toEqual([])
     }
   } finally {

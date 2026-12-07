@@ -27,6 +27,16 @@ export const DONE = "Done"
 export const OPEN = "Open"
 export const OTHER = "Other"
 export const KEEP_EVERYWHERE = "Keep it for all sessions"
+export const KEEP_ON_HUB = "Keep it on the hub"
+export const KEEP_ON_HUB_DETAIL = "The hub lends it to this node, which holds it in memory only."
+export const replaceOnHub = (label: string) => `Replace ${label} on the hub`
+export const HUB_LABEL = "Label on the hub"
+export const SAVING = "Saving…"
+/** Says that a replaced entry's new value reaches other nodes too. */
+export const otherHolders = (count: number) =>
+  count === 1 ? "1 other node holds this entry and gets the new value too." : `${count} other nodes hold this entry and get the new value too.`
+/** Why the hub saved a new entry but this node does not hold it. */
+export const notLent = (label: string, why: string) => `The hub saved ${label} but did not lend it to this node: ${why}`
 export const LABEL_SEPARATOR = ", "
 
 export const LATER_HINT = "later"

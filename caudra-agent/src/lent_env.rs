@@ -12,6 +12,7 @@ use std::sync::{Arc, PoisonError, RwLock};
 use caudra_config::shell_env::is_forwarded;
 use caudra_storage::StateDir;
 use caudra_storage::secrets::is_remembered_secret;
+use event_listener::{Event, EventListener};
 use serde::Serialize;
 use workcell_tool_contract::shell_env::EnvPattern;
 
@@ -22,6 +23,7 @@ use crate::secrets::{SecretValue, SessionSecrets, check_name};
 pub const REFUSED_DUPLICATE: &str = "the hub lends two entries under this name";
 
 static SOURCE: RwLock<Option<Arc<dyn LentEnvSource>>> = RwLock::new(None);
+static CHANGED: Event = Event::new();
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -99,6 +101,18 @@ pub trait LentEnvSource: Send + Sync {
 /// Makes `source` what every local shell command of this process reads lent variables from.
 pub fn install_lent_env(source: Arc<dyn LentEnvSource>) {
     *SOURCE.write().unwrap_or_else(PoisonError::into_inner) = Some(source);
+}
+
+/// Wakes every [`lent_changed`] listener: a lease arrived, was refused or dropped, or the list
+/// of entries the hub lends changed.
+pub fn notify_lent_changed() {
+    CHANGED.notify(usize::MAX);
+}
+
+/// Fires at the next [`notify_lent_changed`]. Listen before reading what is lent, so a change
+/// between the read and the wait still wakes it.
+pub fn lent_changed() -> EventListener {
+    CHANGED.listen()
 }
 
 /// Where a shell command's own value of a name comes from, which wins over a lent one.

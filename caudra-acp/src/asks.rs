@@ -336,7 +336,11 @@ fn secret_tool(outbound: Outbound, pending: PendingState) -> LocalToolFn {
             let Ok(Ok(raw)) = response else {
                 return Err(ToolError::new(ToolFailure::Cancelled, secret::CANCELLED));
             };
-            secret::store(secrets, &request.name, secret::SecretReply::decode(&raw))
+            let reply = secret::SecretReply::decode(&raw);
+            ctx.cancel
+                .race(secret::take_reply(secrets, &request.name, reply))
+                .await
+                .map_err(|_| ToolError::new(ToolFailure::Cancelled, secret::CANCELLED))?
                 .map_err(|error| ToolError::new(ToolFailure::InvalidInput, error.to_string()))
         })
     })

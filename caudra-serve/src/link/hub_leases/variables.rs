@@ -9,6 +9,7 @@ use std::collections::HashMap;
 
 use caudra_agent::lent_env::{
     LentEntry, LentKind, LentVariable, LentVariables, Withheld, WithheldVariable,
+    notify_lent_changed,
 };
 use caudra_agent::secrets::{SecretValue, check_name};
 use caudra_link::LinkError;
@@ -144,6 +145,7 @@ impl Leasing {
             }
             variables.held.clear();
             variables.asked.clear();
+            notify_lent_changed();
         }
     }
 
@@ -194,10 +196,12 @@ impl Leasing {
                 kept.asked
                     .retain(|_, asked| takes(&asked.id, &asked.digest));
                 self.variables = Some(kept);
+                notify_lent_changed();
             }
             _ if self.variables_by(hub).is_some() => {
                 tracing::info!(%hub, "dropped the shell variables a hub no longer lends");
                 self.variables = None;
+                notify_lent_changed();
             }
             _ => {}
         }
@@ -217,6 +221,7 @@ impl HubLeases {
             variables.held.retain(|_, held| held.until_ms > now_ms);
             if variables.held.len() != before {
                 tracing::info!(%hub, "dropped hub shell variables whose term ended");
+                notify_lent_changed();
             }
             let due = variables.due(now_ms);
             (
@@ -340,6 +345,7 @@ impl HubLeases {
                 }
             }
         }
+        notify_lent_changed();
         None
     }
 

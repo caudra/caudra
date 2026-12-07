@@ -38,6 +38,7 @@ import {
   sawFailures,
   runIdOf,
   secretReply,
+  hubSecretReply,
   sessionFeatureList,
   taskQueueChangedSchema,
   taskQueueMutationSchema,
@@ -252,6 +253,10 @@ test.each([
   ["tok", true, { request_secret: "all_sessions", value: "tok" }],
 ])("a secret %p kept everywhere %p replies the vault's shape", (value, everywhere, expected) => {
   expect(JSON.parse(secretReply(value, everywhere).reply)).toEqual(expected)
+})
+
+test("a secret kept on the hub replies its entry and no value", () => {
+  expect(JSON.parse(hubSecretReply("env_1").reply)).toEqual({ request_secret: "hub", entry: "env_1" })
 })
 
 test("a declined secret replies the decline", () => {

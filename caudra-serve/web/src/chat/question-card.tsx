@@ -4,6 +4,7 @@ import { useId, useRef, useState, type FormEvent, type KeyboardEvent } from "rea
 import {
   QUESTION_ACCEPTED_REPLY,
   QUESTION_DECLINED_REPLY,
+  hubSecretReply,
   questionReply,
   secretReply,
   type AskedQuestion,
@@ -15,12 +16,18 @@ import {
   BACK,
   DECLINE,
   DONE,
+  HUB_LABEL,
   KEEP_EVERYWHERE,
+  KEEP_ON_HUB,
+  KEEP_ON_HUB_DETAIL,
   LABEL_SEPARATOR,
   NO_ANSWER,
   OPEN,
   OTHER,
+  otherHolders,
+  replaceOnHub,
   SAVE,
+  SAVING,
   SUBMIT,
   nextUnansweredText,
   REVIEW_LABEL,
@@ -48,6 +55,7 @@ import { Button } from "#web/components/ui/button"
 import { Card, CardAction, CardContent, CardHeader, CardTitle } from "#web/components/ui/card"
 import { Input } from "#web/components/ui/input"
 import { dismissAction, laterAction, type Answer, type AskSeat } from "@/headless/asks"
+import { useHubKeep, type HubKeepChoice } from "@/headless/use-hub-keep"
 import { useQuestionDraft } from "@/headless/question-form"
 import { moveKeyboardTo } from "#web/lib/soft-keyboard"
 import { cn } from "#web/lib/utils"
@@ -120,12 +128,45 @@ function QuestionField({
   )
 }
 
+/** The card's third choice: the hub keeps the value and lends it to the session's node. */
+function HubKeepFields({ hub, label, onLabel }: { hub: HubKeepChoice; label: string; onLabel: (label: string) => void }) {
+  if (hub.keep.kind === "replace") {
+    return hub.keep.others > 0 ? (
+      <p className="text-xs text-muted-foreground" data-testid="secret-hub-others">
+        {otherHolders(hub.keep.others)}
+      </p>
+    ) : null
+  }
+  return (
+    <label className="flex flex-col gap-1">
+      {HUB_LABEL}
+      <Input value={label} onChange={(event) => onLabel(event.target.value)} data-testid="secret-hub-label" />
+    </label>
+  )
+}
+
 function SecretCard({ ask, question, answer, seat }: { ask: QuestionAsk; question: AskedQuestion; answer: Answer; seat: AskSeat }) {
+  const hub = useHubKeep(seat.sessionId, question.answer?.kind === "secret" ? question.answer.name : question.header)
   const [value, setValue] = useState("")
   const [everywhere, setEverywhere] = useState(false)
-  const save = (event: FormEvent) => {
+  const [wantsHub, setWantsHub] = useState(false)
+  const [typedLabel, setTypedLabel] = useState<string | null>(null)
+  const [saving, setSaving] = useState(false)
+  const [problem, setProblem] = useState<string | null>(null)
+  const onHub = wantsHub ? hub : null
+  const label = typedLabel ?? hub?.node.label ?? ""
+  const ready = value !== "" && !saving && (onHub === null || onHub.keep.kind === "replace" || label.trim() !== "")
+  const save = async (event: FormEvent) => {
     event.preventDefault()
-    if (!ask.replaced && value !== "") answer(ask.requestId, secretReply(value, everywhere))
+    if (ask.replaced || !ready) return
+    if (onHub === null) return answer(ask.requestId, secretReply(value, everywhere))
+    setSaving(true)
+    setProblem(null)
+    const kept = await onHub.save(value, label.trim())
+    setSaving(false)
+    if ("problem" in kept) return setProblem(kept.problem)
+    setValue("")
+    answer(ask.requestId, hubSecretReply(kept.entry))
   }
   return (
     <Card size="sm" className="attention-card" data-testid="secret-card">
@@ -136,15 +177,32 @@ function SecretCard({ ask, question, answer, seat }: { ask: QuestionAsk; questio
         <CardContent className="flex flex-col gap-2 text-sm">
           <BoundedText text={question.question} className="font-sans whitespace-pre-wrap" />
           <Input type="password" autoComplete="off" aria-label={question.header} value={value} onChange={(event) => setValue(event.target.value)} />
-          <label className="flex items-center gap-2">
-            <input type="checkbox" checked={everywhere} onChange={(event) => setEverywhere(event.target.checked)} />
-            {KEEP_EVERYWHERE}
-          </label>
+          {onHub === null && (
+            <label className="flex items-center gap-2">
+              <input type="checkbox" checked={everywhere} onChange={(event) => setEverywhere(event.target.checked)} />
+              {KEEP_EVERYWHERE}
+            </label>
+          )}
+          {hub !== null && (
+            <label className="flex items-start gap-2">
+              <input type="checkbox" className="mt-1" checked={wantsHub} onChange={(event) => setWantsHub(event.target.checked)} data-testid="secret-hub" />
+              <span>
+                {hub.keep.kind === "replace" ? replaceOnHub(hub.keep.entry.label) : KEEP_ON_HUB}
+                <span className="block text-xs text-muted-foreground">{KEEP_ON_HUB_DETAIL}</span>
+              </span>
+            </label>
+          )}
+          {onHub !== null && <HubKeepFields hub={onHub} label={label} onLabel={setTypedLabel} />}
+          {problem !== null && (
+            <span role="alert" className="text-xs text-destructive" data-testid="secret-hub-problem">
+              {problem}
+            </span>
+          )}
         </CardContent>
         <AskFooter ask={ask} seat={seat} later={null} dismiss={null} note={null}>
           {!ask.replaced && (
-            <Button type="submit" size="sm" disabled={value === ""}>
-              {SAVE}
+            <Button type="submit" size="sm" disabled={!ready}>
+              {saving ? SAVING : SAVE}
             </Button>
           )}
           <Button type="button" size="sm" variant="outline" onClick={() => answer(ask.requestId, secretReply(null, false))}>

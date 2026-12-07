@@ -7,12 +7,16 @@
 
 use std::borrow::Cow;
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use caudra_config::global_config_path;
-use serde::{Deserialize, Serialize};
+use futures_lite::FutureExt;
+use serde::Deserialize;
 use serde_json::{Value, json};
+use smol::Timer;
 use tracing::warn;
 
+use crate::lent_env::{HubLayer, LentEntry, LentVariables, Withheld, lent_changed};
 use crate::secrets::scope::{self, ForeignEntry};
 use crate::secrets::{SecretError, SecretScope, SecretValue, SessionSecrets, check_name};
 use crate::tools::registry::{
@@ -48,6 +52,12 @@ const PLACEHOLDER_FIELD: &str = "placeholder";
 /// Keys the reply the card sends down the answer channel.
 const REPLY_KEY: &str = "request_secret";
 const VALUE_KEY: &str = "value";
+const ENTRY_KEY: &str = "entry";
+const KEEP_SESSION: &str = "session";
+const KEEP_ALL_SESSIONS: &str = "all_sessions";
+const KEEP_ON_HUB: &str = "hub";
+/// How long a reply that kept the value on the hub waits for the hub's lease of it.
+const HUB_LEASE_WAIT: Duration = Duration::from_secs(30);
 
 static NAME_PARAM: ParamSchema = ParamSchema::Primitive {
     kind: ParamKind::String,
@@ -160,48 +170,138 @@ pub enum SecretReply {
         value: SecretValue,
         scope: SecretScope,
     },
+    /// The user saved the value on the managing hub as entry `entry`, lent to this machine, so
+    /// the value arrives by lease and never over the answer channel.
+    Hub {
+        entry: String,
+    },
     Decline,
 }
 
-#[derive(Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum Keep {
-    Session,
-    AllSessions,
-}
-
 #[derive(Deserialize)]
-struct WireReply {
-    #[serde(rename = "request_secret")]
-    keep: Keep,
-    value: String,
+#[serde(tag = "request_secret", rename_all = "snake_case")]
+enum WireReply {
+    Session { value: String },
+    AllSessions { value: String },
+    Hub { entry: String },
 }
 
 impl SecretReply {
     pub fn encode(&self) -> String {
-        let Self::Save { value, scope } = self else {
-            return QUESTION_DECLINED_REPLY.to_owned();
-        };
-        let keep = match scope {
-            SecretScope::Session => Keep::Session,
-            SecretScope::Remembered => Keep::AllSessions,
-        };
-        json!({ REPLY_KEY: keep, VALUE_KEY: value.expose() }).to_string()
+        match self {
+            Self::Save { value, scope } => {
+                let keep = match scope {
+                    SecretScope::Session => KEEP_SESSION,
+                    SecretScope::Remembered => KEEP_ALL_SESSIONS,
+                };
+                json!({ REPLY_KEY: keep, VALUE_KEY: value.expose() }).to_string()
+            }
+            Self::Hub { entry } => json!({ REPLY_KEY: KEEP_ON_HUB, ENTRY_KEY: entry }).to_string(),
+            Self::Decline => QUESTION_DECLINED_REPLY.to_owned(),
+        }
     }
 
     /// Anything but a save, a dismissal included, declines.
     pub fn decode(raw: &str) -> Self {
         match serde_json::from_str::<WireReply>(raw) {
-            Ok(WireReply { keep, value }) => Self::Save {
+            Ok(WireReply::Session { value }) => Self::Save {
                 value: SecretValue::new(value),
-                scope: match keep {
-                    Keep::Session => SecretScope::Session,
-                    Keep::AllSessions => SecretScope::Remembered,
-                },
+                scope: SecretScope::Session,
             },
+            Ok(WireReply::AllSessions { value }) => Self::Save {
+                value: SecretValue::new(value),
+                scope: SecretScope::Remembered,
+            },
+            Ok(WireReply::Hub { entry }) => Self::Hub { entry },
             Err(_) => Self::Decline,
         }
     }
+}
+
+/// Moves the user's reply where it belongs and words what the model reads. A save goes to the
+/// vault through [`store`]; a hub reply waits for the hub's lease of its entry.
+pub async fn take_reply(
+    secrets: &SessionSecrets,
+    name: &str,
+    reply: SecretReply,
+) -> Result<String, SecretError> {
+    let SecretReply::Hub { entry } = reply else {
+        return store(secrets, name, reply);
+    };
+    let lease = await_lease(&entry, HUB_LEASE_WAIT, || HubLayer::current().lent).await;
+    Ok(from_hub(secrets, name, lease))
+}
+
+/// Why a hub reply's entry gives shell commands no value.
+#[derive(Debug, PartialEq, Eq)]
+enum LeaseMiss {
+    Refused(String),
+    /// The entry was neither held nor refused when the wait ended.
+    NotArrived,
+}
+
+/// Waits until `lent` holds entry `entry` or the hub refuses it, waking on each
+/// [`notify_lent_changed`](crate::lent_env::notify_lent_changed), for `wait` at most.
+async fn await_lease(
+    entry: &str,
+    wait: Duration,
+    lent: impl Fn() -> LentVariables,
+) -> Result<LentEntry, LeaseMiss> {
+    let deadline = Instant::now() + wait;
+    loop {
+        let changed = lent_changed();
+        let LentVariables { held, withheld, .. } = lent();
+        if let Some(variable) = held.into_iter().find(|variable| variable.entry.id == entry) {
+            return Ok(variable.entry);
+        }
+        let refusal = withheld
+            .into_iter()
+            .find(|variable| variable.entry.id == entry)
+            .and_then(|variable| match variable.reason {
+                Withheld::Refused(reason) => Some(reason),
+                Withheld::Unavailable => None,
+            });
+        if let Some(reason) = refusal {
+            return Err(LeaseMiss::Refused(reason));
+        }
+        if Instant::now() >= deadline {
+            return Err(LeaseMiss::NotArrived);
+        }
+        changed
+            .or(async {
+                Timer::at(deadline).await;
+            })
+            .await;
+    }
+}
+
+fn from_hub(secrets: &SessionSecrets, name: &str, lease: Result<LentEntry, LeaseMiss>) -> String {
+    match lease {
+        Ok(entry) if entry.name != name => format!(
+            "The hub entry the user chose lends ${}, not ${name}. ${name} is not set.",
+            entry.name
+        ),
+        Ok(_) if secrets.provides(name) => format!(
+            "{} This machine's own secret ${name} still wins over it until the user deletes it.",
+            lent_by_hub(name)
+        ),
+        Ok(_) => lent_by_hub(name),
+        Err(LeaseMiss::Refused(reason)) => {
+            format!("The user saved ${name} on the hub, but the hub refused to lend it: {reason}")
+        }
+        Err(LeaseMiss::NotArrived) => format!(
+            "The user saved ${name} on the hub, but its lease did not reach this machine within {} \
+             seconds. Shell commands receive ${name} once it arrives.",
+            HUB_LEASE_WAIT.as_secs()
+        ),
+    }
+}
+
+fn lent_by_hub(name: &str) -> String {
+    format!(
+        "${name} is saved on the hub and lent to this machine's shell commands. Use it as ${name} \
+         and never print it."
+    )
 }
 
 /// [`settle`] against the global config file, where remembering writes.
@@ -306,7 +406,14 @@ impl ToolInvocation for SecretRequest {
                 return refused(ToolFailure::Cancelled, CANCELLED);
             };
             drop(replies);
-            match store(secrets, &self.name, SecretReply::decode(&raw)) {
+            let taken = ctx
+                .cancel
+                .race(take_reply(secrets, &self.name, SecretReply::decode(&raw)))
+                .await;
+            let Ok(taken) = taken else {
+                return refused(ToolFailure::Cancelled, CANCELLED);
+            };
+            match taken {
                 Ok(text) => ToolExecResult::from(Ok(ToolOutput::Plain(text.into()))),
                 Err(error) => ToolExecResult::failed(ToolFailure::InvalidInput, error.to_string()),
             }
@@ -322,7 +429,7 @@ fn refused(failure: ToolFailure, message: &'static str) -> ToolExecResult {
 mod tests {
     use std::fs;
     use std::path::PathBuf;
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
 
     use caudra_config::PermissionsConfig;
     use caudra_config::config_file::{CONFIG_FILE, CONFIG_VERSION};
@@ -338,6 +445,8 @@ mod tests {
     use crate::AgentEvent;
     use crate::autopilot::{ScriptedProvider, Step, engaged_handle};
     use crate::cancel::CancelToken;
+    use crate::lent_env::tests::{PROD_ID, PROD_LABEL, entry};
+    use crate::lent_env::{LentVariable, WithheldVariable, notify_lent_changed};
     use crate::permissions::PermissionManager;
     use crate::secrets::SecretVaults;
     use crate::secrets::scope::remembered_reference;
@@ -356,6 +465,11 @@ mod tests {
     const PARENT_CALL: &str = "toolu_task";
     const ANSWER_YES: &str = r#"{"action":"answer","reason":"looks fine","answers":[["Yes"]]}"#;
     const LEAKED: &str = "the secret's value must never reach a result, an event or a card";
+    const HUB: &str = "hub";
+    const OTHER_NAME: &str = "GH_TOKEN";
+    const REFUSAL: &str = "not_leasable";
+    /// Long enough that only the change, never the bound, ends a wait.
+    const LONG_WAIT: Duration = Duration::from_secs(3600);
 
     struct Asked {
         _temp: TempDir,
@@ -687,6 +801,105 @@ mod tests {
         };
         assert_eq!(value.expose(), CANARY);
         assert_eq!(scope, expected);
+    }
+
+    #[test]
+    fn a_hub_reply_round_trips_without_a_value() {
+        let encoded = SecretReply::Hub {
+            entry: PROD_ID.to_owned(),
+        }
+        .encode();
+
+        assert_eq!(
+            serde_json::from_str::<Value>(&encoded).unwrap(),
+            json!({ REPLY_KEY: KEEP_ON_HUB, ENTRY_KEY: PROD_ID })
+        );
+        assert!(
+            matches!(SecretReply::decode(&encoded), SecretReply::Hub { entry } if entry == PROD_ID)
+        );
+    }
+
+    fn lent(held: Vec<LentVariable>, withheld: Vec<WithheldVariable>) -> LentVariables {
+        LentVariables {
+            hub: HUB.to_owned(),
+            held,
+            withheld,
+        }
+    }
+
+    fn withheld(reason: Withheld) -> WithheldVariable {
+        WithheldVariable {
+            entry: entry(NAME, PROD_ID, PROD_LABEL),
+            reason,
+        }
+    }
+
+    fn lease_on(name: &str) -> LentVariable {
+        LentVariable {
+            entry: entry(name, PROD_ID, PROD_LABEL),
+            value: SecretValue::new(CANARY.to_owned()),
+        }
+    }
+
+    /// Waits on `before` until the lent layer changes to `after` and says so.
+    fn awaited(before: LentVariables, after: LentVariables) -> Result<LentEntry, LeaseMiss> {
+        let state = Mutex::new(before);
+        let lease = await_lease(PROD_ID, LONG_WAIT, || state.lock().unwrap().clone());
+        let change = async {
+            *state.lock().unwrap() = after;
+            notify_lent_changed();
+        };
+        smol::block_on(future::zip(lease, change)).0
+    }
+
+    #[test_case(lent(Vec::new(), Vec::new()) ; "not_listed_yet")]
+    #[test_case(lent(Vec::new(), vec![withheld(Withheld::Unavailable)]) ; "listed_unavailable")]
+    fn a_hub_reply_settles_when_the_lease_arrives(before: LentVariables) {
+        let lease = awaited(before, lent(vec![lease_on(NAME)], Vec::new()));
+
+        assert_eq!(lease, Ok(entry(NAME, PROD_ID, PROD_LABEL)));
+    }
+
+    #[test]
+    fn a_hub_reply_settles_when_the_hub_refuses_the_entry() {
+        let lease = awaited(
+            lent(Vec::new(), vec![withheld(Withheld::Unavailable)]),
+            lent(
+                Vec::new(),
+                vec![withheld(Withheld::Refused(REFUSAL.to_owned()))],
+            ),
+        );
+
+        assert_eq!(lease, Err(LeaseMiss::Refused(REFUSAL.to_owned())));
+    }
+
+    #[test]
+    fn a_hub_reply_whose_lease_never_comes_gives_up_at_the_bound() {
+        let unavailable = lent(Vec::new(), vec![withheld(Withheld::Unavailable)]);
+
+        let lease = smol::block_on(await_lease(PROD_ID, Duration::ZERO, || unavailable.clone()));
+
+        assert_eq!(lease, Err(LeaseMiss::NotArrived));
+    }
+
+    #[test]
+    fn the_model_reads_the_hub_outcome_by_name_alone() {
+        let asked = Asked::new();
+        let held = Ok(entry(NAME, PROD_ID, PROD_LABEL));
+        let refused = Err(LeaseMiss::Refused(REFUSAL.to_owned()));
+        let other = Ok(entry(OTHER_NAME, PROD_ID, PROD_LABEL));
+
+        assert_eq!(from_hub(asked.secrets(), NAME, held), lent_by_hub(NAME));
+        assert!(from_hub(asked.secrets(), NAME, refused).ends_with(REFUSAL));
+        assert!(from_hub(asked.secrets(), NAME, other).contains(OTHER_NAME));
+        assert!(from_hub(asked.secrets(), NAME, Err(LeaseMiss::NotArrived)).contains(NAME));
+        asked
+            .secrets()
+            .set(NAME, SecretValue::new(FOREIGN.to_owned()))
+            .unwrap();
+        let shadowed = from_hub(asked.secrets(), NAME, Ok(entry(NAME, PROD_ID, PROD_LABEL)));
+        assert!(shadowed.starts_with(&lent_by_hub(NAME)), "{shadowed}");
+        assert!(!shadowed.contains(FOREIGN), "{LEAKED}");
     }
 
     #[test_case(QUESTION_DISMISSED_REPLY ; "a_dismissal")]

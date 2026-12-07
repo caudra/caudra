@@ -168,7 +168,7 @@ const holdingSchema = z.object({
 })
 
 /** What a bulk change did for one node. `code` says why it was refused, and `reason` the code under it. */
-const outcomeSchema = z.object({
+export const outcomeSchema = z.object({
   resource: resourceSchema,
   node: z.string(),
   /** `conflict`: the node holds another entry of the variable's name, named in `held`. */

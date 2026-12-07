@@ -469,6 +469,12 @@ export function secretReply(value: string | null, everySession: boolean): Native
   }
 }
 
+/** The reply to a masked field whose value the hub keeps as entry `entry` and lends to the
+ * node, so the value reaches the node by lease and never in the reply. */
+export function hubSecretReply(entry: string): NativeAnswer {
+  return { reply: JSON.stringify({ [SECRET_REPLY_KEY]: "hub", entry }) }
+}
+
 export const controlResultSchema = z.looseObject({ kind: z.string(), detail: z.unknown().optional() })
 export type ControlResult = z.infer<typeof controlResultSchema>
 

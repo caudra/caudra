@@ -1,5 +1,6 @@
 import { z } from "zod"
 
+import { outcomeSchema, type NodeOutcome } from "@/hub-credentials/api"
 import { signedIn } from "@/lib/api"
 import { nodePrefix, type NodeId } from "@/lib/node"
 import type { Fetch, TokenStorage } from "@/store/shell"
@@ -7,7 +8,7 @@ import type { Fetch, TokenStorage } from "@/store/shell"
 const JSON_TYPE = "application/json"
 const ENV_PATH = "/manage/env"
 export const HUB_ENV_PATH = "/api/hub-env"
-const HUB_ENV_ENTRIES_PATH = `${HUB_ENV_PATH}/entries`
+export const HUB_ENV_ENTRIES_PATH = `${HUB_ENV_PATH}/entries`
 export const HUB_ENV_REVEAL_PATH = `${HUB_ENV_PATH}/reveal`
 /** The operations a node lists for what this page may do with its environment. */
 export const ENV_READ_OPERATION = "env.read"
@@ -17,7 +18,7 @@ export const ENV_REVEAL_OPERATION = "env.reveal"
 export const envPath = (node: NodeId) => `${nodePrefix(node)}${ENV_PATH}`
 export const envRevealPath = (node: NodeId) => `${envPath(node)}/reveal`
 const envSecretsPath = (node: NodeId) => `${envPath(node)}/secrets`
-const hubEntryPath = (id: string) => `${HUB_ENV_ENTRIES_PATH}/${encodeURIComponent(id)}`
+export const hubEntryPath = (id: string) => `${HUB_ENV_ENTRIES_PATH}/${encodeURIComponent(id)}`
 export const hubUsesPath = (name: string) => `${HUB_ENV_PATH}/hub-uses/${encodeURIComponent(name)}`
 
 export const lentKindSchema = z.enum(["variable", "secret"])
@@ -143,6 +144,8 @@ const hubEnvReplySchema = z.object({
 export type HubEnvReply = z.infer<typeof hubEnvReplySchema>
 
 const entryReplySchema = revisionSchema.extend({ entry: hubEntrySchema })
+/** A new entry, with what lending it did for each node `lend_to` named. */
+const createdReplySchema = entryReplySchema.extend({ lent: z.array(outcomeSchema).default([]) })
 
 export interface NewEntry {
   name: string
@@ -150,6 +153,13 @@ export interface NewEntry {
   kind: LentKind
   value: string
   use_on_hub: boolean
+  /** The nodes the hub lends the new entry to at once. */
+  lend_to?: NodeId[]
+}
+
+export interface CreatedEntry {
+  entry: HubEntry
+  lent: NodeOutcome[]
 }
 
 export interface EntryChange {
@@ -171,7 +181,7 @@ export interface EnvClient {
   moveSecret: (node: NodeId, revision: string, name: string, session: string, replace: boolean) => Promise<string>
   renewSecret: (node: NodeId, name: string, session: string) => Promise<string>
   hub: (signal?: AbortSignal) => Promise<HubEnvReply>
-  createEntry: (revision: string, entry: NewEntry) => Promise<HubEntry>
+  createEntry: (revision: string, entry: NewEntry) => Promise<CreatedEntry>
   changeEntry: (revision: string, id: string, change: EntryChange) => Promise<HubEntry>
   removeEntry: (revision: string, id: string) => Promise<void>
   /** A literal variable entry's value, which the hub answers for no other kind. */
@@ -198,7 +208,7 @@ export function envClient(fetch: Fetch, storage: TokenStorage): EnvClient {
     moveSecret: (node, revision, name, session, replace) => written(secrets(node, "/move"), "POST", { name, scope: { session }, replace }, revision),
     renewSecret: (node, name, session) => written(secrets(node, "/renew"), "POST", { name, scope: { session } }),
     hub: async (signal) => hubEnvReplySchema.parse(await (await send(HUB_ENV_PATH, { signal })).json()),
-    createEntry: async (revision, entry) => entryReplySchema.parse(await json(HUB_ENV_ENTRIES_PATH, "POST", entry, revision)).entry,
+    createEntry: async (revision, entry) => createdReplySchema.parse(await json(HUB_ENV_ENTRIES_PATH, "POST", entry, revision)),
     changeEntry: async (revision, id, change) => entryReplySchema.parse(await json(hubEntryPath(id), "PATCH", change, revision)).entry,
     removeEntry: async (revision, id) => { await send(hubEntryPath(id), { method: "DELETE", headers: { "If-Match": `"${revision}"` } }) },
     revealEntry: async (id) => revealedSchema.parse(await json(HUB_ENV_REVEAL_PATH, "POST", { id })).value,
