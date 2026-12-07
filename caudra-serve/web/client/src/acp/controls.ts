@@ -42,9 +42,13 @@ export const REVERT_PENDING = "_caudra/session/revertPending"
 export const revertPendingSchema = z.object({ sessionId: z.string(), pending: z.boolean() })
 /** The `_caudra/event` that tells a firing once it ended. */
 export const HOOK_FIRED = "hook_fired"
+/** The `_caudra/event` a hook's script or the runtime sends, such as when a hook stops. */
+export const HOOK_NOTICE = "hook_notice"
 const FAILED_FIRING = "failed"
 /** The kind of a hook answer that lists them all. */
 export const HOOKS_LISTED = "hooks"
+/** The kind of a hook answer that lists firings. */
+export const HOOK_FIRINGS = "firings"
 export const MAX_FAILED_FIRINGS = 100
 export const revertAnchorSchema = z.union([
   z.strictObject({ messageId: z.string(), role: z.enum(["user", "agent"]) }),
@@ -599,16 +603,19 @@ export function hookList(result: ControlResult): HookEntry[] {
   return []
 }
 
-/** What of the session's hooks wants a look: how many are armed, as
- * the last listing said, and the failed firings heard, by fire id, oldest
- * first, of which the first `seen` were shown. */
+/** What of the session's hooks wants a look: the hooks the last listing
+ * returned, how many of them are armed and how many need approval, and the
+ * failed firings heard, by fire id, oldest first, of which the first `seen`
+ * were shown. */
 export interface HookWatch {
+  entries: readonly HookEntry[] | null
   armed: number | null
+  needsApproval: number
   failed: readonly string[]
   seen: number
 }
 
-export const NO_HOOK_WATCH: HookWatch = { armed: null, failed: [], seen: 0 }
+export const NO_HOOK_WATCH: HookWatch = { entries: null, armed: null, needsApproval: 0, failed: [], seen: 0 }
 
 const failedFiringSchema = z.looseObject({ type: z.literal(HOOK_FIRED), fire_id: z.string(), status: z.literal(FAILED_FIRING) })
 
@@ -624,7 +631,40 @@ export function heardFiring(watch: HookWatch, event: unknown): HookWatch {
 
 export function listedHooks(watch: HookWatch, entries: readonly HookEntry[]): HookWatch {
   const armed = entries.filter((entry) => entry.armed !== null).length
-  return armed === watch.armed ? watch : { ...watch, armed }
+  const needsApproval = entries.filter((entry) => hookState(entry).kind === "needsApproval").length
+  return { ...watch, entries, armed, needsApproval }
+}
+
+const hookChangeSchema = z.looseObject({ type: z.enum([HOOK_FIRED, HOOK_NOTICE]) })
+
+/** Whether the `_caudra/event` `event` says a hook fired or changed, so a listing may be stale. */
+export function hookChanged(event: unknown): boolean {
+  return hookChangeSchema.safeParse(event).success
+}
+
+const firingSchema = z.looseObject({
+  fire_id: z.string(),
+  trigger: z.string(),
+  status: z.string(),
+  queued_at: z.number(),
+  finished_at: z.number().nullable().optional(),
+  reason: z.string().nullable().optional(),
+})
+export type HookFiring = z.infer<typeof firingSchema>
+
+/** The firings a `history` answer lists, newest first. */
+export function firingList(result: ControlResult): HookFiring[] {
+  return result.kind === HOOK_FIRINGS ? z.array(firingSchema).catch([]).parse(result.detail) : []
+}
+
+const FIRING_TIME: Intl.DateTimeFormatOptions = { dateStyle: "short", timeStyle: "short" }
+
+/** A firing as a hook's history lists it: when, which event, and how it ended or where it
+ * stands, with why when the runtime said. */
+export function firingLine(firing: HookFiring): string {
+  const at = new Date(firing.finished_at ?? firing.queued_at).toLocaleString(undefined, FIRING_TIME)
+  const outcome = firing.status.replaceAll("_", " ")
+  return [at, firing.trigger.replaceAll("_", " "), firing.reason ? `${outcome}: ${firing.reason}` : outcome].join(" · ")
 }
 
 export function sawFailures(watch: HookWatch): HookWatch {

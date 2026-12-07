@@ -2,6 +2,7 @@ import { expect, test } from "bun:test"
 
 import {
   HOOK_FIRED,
+  HOOKS_LISTED,
   CANCEL_IDLE_TEXT,
   CANCEL_NOT_ISSUED_TEXT,
   CANCEL_STALE_TEXT,
@@ -30,6 +31,11 @@ import {
   goalText,
   heardFiring,
   listedHooks,
+  hookChanged,
+  firingLine,
+  firingList,
+  HOOK_NOTICE,
+  HOOK_FIRINGS,
   nativeQuestionSchema,
   ownerQueueChangedSchema,
   queueMutationSchema,
@@ -347,4 +353,28 @@ test("a listing counts the armed hooks, and failures count with none armed", () 
 
   expect(watch.armed).toBe(1)
   expect(unseenFailures(heardFiring(listedHooks(watch, []), firing("fire-1")))).toBe(1)
+})
+
+test("a listing keeps its hooks and counts those that need approval", () => {
+  const stopped = { name: "nightly", description: "Runs at night", status: "idle", armed: null, availability: { kind: "needs_approval", reason: "armed under yolo" } }
+  const watch = listedHooks(NO_HOOK_WATCH, [stopped])
+
+  expect(watch.entries).toEqual([stopped])
+  expect(watch.needsApproval).toBe(1)
+  expect(watch.armed).toBe(0)
+})
+
+test.each([
+  [{ type: HOOK_FIRED, fire_id: "fire-1", status: "completed" }, true],
+  [{ type: HOOK_NOTICE, hook: "nightly", text: "needs approval" }, true],
+  [{ type: "goal" }, false],
+])("event %j says hooks changed: %p", (event, changed) => {
+  expect(hookChanged(event)).toBe(changed)
+})
+
+test("a history answer lists firings, each with its event and outcome", () => {
+  const [firing] = firingList({ kind: HOOK_FIRINGS, detail: [{ fire_id: "fire-1", trigger: "goal_finished", status: "cancelled", reason: "paused by the user", queued_at: 0, finished_at: null }] })
+
+  expect(firingLine(firing!)).toEndWith("goal finished · cancelled: paused by the user")
+  expect(firingList({ kind: HOOKS_LISTED, detail: [] })).toEqual([])
 })

@@ -1,18 +1,20 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode, type RefObject } from "react"
 import { Pressable, Text, View, type ViewInstance } from "react-native"
 
-import { HOOK_FEATURE, hookList, hookState, unseenFailures, type HookEntry } from "@/acp/controls"
+import { HOOK_FEATURE, firingLine, firingList, hookState, unseenFailures, type HookFiring } from "@/acp/controls"
 import { OPEN_CONVERSATION } from "@/chat/children/words"
 import { OPEN_OUTPUT } from "@/chat/shell-view"
 import type { Subagent } from "@/chat/types"
 import {
   ARM_LABEL,
+  HISTORY_LABEL,
   HOOK_RULE,
   HOOK_STATES,
   HOOKS_LABEL,
   HOOKS_PAUSED_TEXT,
   HOOKS_RESUMED_TEXT,
   DISARM_LABEL,
+  NO_FIRINGS,
   NO_HOOKS,
   PAUSE_ALL_LABEL,
   RESUME_ALL_LABEL,
@@ -165,18 +167,20 @@ function Tasks({ sessionId, ready, open, focus, scroll }: { sessionId: string; r
   )
 }
 
-/** The session's hooks to arm or disarm. Showing them counts the failed firings heard so far as seen. */
+/** The session's hooks to arm or disarm, each with its newest firings on request. Showing them
+ * counts the failed firings heard so far as seen. */
 function Hooks({ sessionId, ready, reveal }: { sessionId: string; ready: boolean; reveal: Reveal }) {
   const hookControl = useApp((state) => state.hookControl)
   const sawFailures = useApp((state) => state.sawHookFailures)
   const unseen = useApp((state) => unseenFailures(controlsOf(state, sessionId).hooks))
+  const entries = useApp((state) => controlsOf(state, sessionId).hooks.entries) ?? []
   useEffect(() => {
     if (unseen > 0) sawFailures(sessionId)
   }, [unseen, sawFailures, sessionId])
-  const [entries, setEntries] = useState<HookEntry[]>([])
+  const [history, setHistory] = useState<{ name: string; firings: HookFiring[] } | null>(null)
   const { said, pending, run } = useControl()
   const list = useCallback(async () => {
-    setEntries(hookList(await hookControl(sessionId, { action: "list" })))
+    await hookControl(sessionId, { action: "list" })
     return null
   }, [hookControl, sessionId])
   useEffect(() => {
@@ -187,6 +191,11 @@ function Hooks({ sessionId, ready, reveal }: { sessionId: string; ready: boolean
       await hookControl(sessionId, request)
       await list()
       return done
+    })
+  const showHistory = (name: string) =>
+    void run(async () => {
+      setHistory({ name, firings: firingList(await hookControl(sessionId, { action: "history", name })) })
+      return null
     })
   const disabled = !ready || pending
   return (
@@ -200,16 +209,30 @@ function Hooks({ sessionId, ready, reveal }: { sessionId: string; ready: boolean
       {entries.map((entry) => {
         const { kind, reason } = hookState(entry)
         return (
-        <View key={entry.name} testID="hook" className="flex-row items-center gap-2 rounded-md border border-border p-3">
-          <View className="min-w-0 flex-1">
-            <Text numberOfLines={1} className="text-sm text-foreground">{entry.name}</Text>
-            <Text numberOfLines={3} className="text-xs text-muted-foreground">{reason ?? entry.description}</Text>
+        <View key={entry.name} testID="hook" className="gap-2 rounded-md border border-border p-3">
+          <View className="flex-row items-center gap-2">
+            <View className="min-w-0 flex-1">
+              <Text numberOfLines={1} className="text-sm text-foreground">{entry.name}</Text>
+              <Text numberOfLines={3} className="text-xs text-muted-foreground">{reason ?? entry.description}</Text>
+            </View>
+            <StatusPill testID={`hook-state-${entry.name}`} label={HOOK_STATES[kind].label} tone={HOOK_STATES[kind].tone} />
           </View>
-          <StatusPill testID={`hook-state-${entry.name}`} label={HOOK_STATES[kind].label} tone={HOOK_STATES[kind].tone} />
-          {entry.armed === null ? (
-            <SheetButton testID={`hook-arm-${entry.name}`} label={ARM_LABEL} disabled={disabled} onPress={() => act({ action: "arm", name: entry.name })} />
-          ) : (
-            <SheetButton testID={`hook-disarm-${entry.name}`} label={DISARM_LABEL} disabled={disabled} onPress={() => act({ action: "disarm", name: entry.name })} />
+          <Buttons>
+            {entry.armed === null ? (
+              <SheetButton testID={`hook-arm-${entry.name}`} label={ARM_LABEL} disabled={disabled} onPress={() => act({ action: "arm", name: entry.name })} />
+            ) : (
+              <SheetButton testID={`hook-disarm-${entry.name}`} label={DISARM_LABEL} disabled={disabled} onPress={() => act({ action: "disarm", name: entry.name })} />
+            )}
+            <SheetButton testID={`hook-history-${entry.name}`} label={HISTORY_LABEL} disabled={disabled} onPress={() => showHistory(entry.name)} />
+          </Buttons>
+          {history?.name === entry.name && (
+            <View testID={`hook-firings-${entry.name}`} className="gap-0.5">
+              {history.firings.length === 0 ? (
+                <Text className="text-xs text-muted-foreground">{NO_FIRINGS}</Text>
+              ) : (
+                history.firings.map((firing) => <Text key={firing.fire_id} className="text-xs text-muted-foreground">{firingLine(firing)}</Text>)
+              )}
+            </View>
           )}
         </View>
         )

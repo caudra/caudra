@@ -2,7 +2,7 @@ import { Pressable, Text, View } from "react-native"
 
 import { NEEDS_ANSWER } from "@/chat/children/words"
 import { ownerText, shellTitle } from "@/chat/shell-view"
-import { HOOKS_LABEL } from "@/controls/model"
+import { HOOKS_LABEL, needsApprovalText } from "@/controls/model"
 import { type Activity, type RunningAgent, type RunningShell } from "@/orchestration/activity"
 import type { TaskList } from "@/orchestration/model"
 import { useActivity } from "@/orchestration/use-activity"
@@ -67,9 +67,14 @@ export function ActivityChip({ sessionId, open }: { sessionId: string; open: (sh
   const count = running(activity)
   const waiting = activity.waiting.length
   const failed = activity.hooks.unseenFailures
-  if (count === 0 && waiting === 0 && failed === 0 && !activity.hooks.armed) return null
+  const stopped = activity.hooks.needsApproval
+  if (count === 0 && waiting === 0 && failed === 0 && stopped === 0 && !activity.hooks.armed) return null
   const label = count > 0 ? runningText(count) : ACTIVITY
-  const badges = [...(waiting > 0 ? [waitingText(waiting)] : []), ...(failed > 0 ? [failedText(failed)] : [])]
+  const badges = [
+    ...(waiting > 0 ? [waitingText(waiting)] : []),
+    ...(stopped > 0 ? [needsApprovalText(stopped)] : []),
+    ...(failed > 0 ? [failedText(failed)] : []),
+  ]
   return (
     <Pressable
       testID="activity-chip"
@@ -83,6 +88,7 @@ export function ActivityChip({ sessionId, open }: { sessionId: string; open: (sh
       {count > 0 ? <View className="size-2 rounded-full bg-emerald-500" /> : <Icon icon={icons.background} size="sm" className="text-muted-foreground" />}
       <Text className="text-xs font-medium text-foreground">{label}</Text>
       {waiting > 0 && <StatusPill testID="activity-waiting" label={waitingText(waiting)} tone="warn" />}
+      {stopped > 0 && <StatusPill testID="activity-hooks-stopped" label={needsApprovalText(stopped)} tone="warn" />}
       {failed > 0 && <StatusPill testID="activity-failed" label={failedText(failed)} tone="error" />}
     </Pressable>
   )
@@ -138,7 +144,7 @@ export function ActivitySheet({ sessionId, open, onClose }: { sessionId: string;
   const { activity, list } = useSessionActivity(sessionId)
   const { agents, shells, waiting, hooks } = activity
   const armed = hooks.armed ?? 0
-  const showsHooks = armed > 0 || hooks.unseenFailures > 0
+  const showsHooks = armed > 0 || hooks.needsApproval > 0 || hooks.unseenFailures > 0
   const empty = agents.count === 0 && shells.count === 0 && waiting.length === 0 && !showsHooks
   return (
     <BottomSheet testID="activity-sheet" visible onClose={onClose} header={<SheetTitle icon={icons.background}>{ACTIVITY}</SheetTitle>}>
@@ -174,7 +180,12 @@ export function ActivitySheet({ sessionId, open, onClose }: { sessionId: string;
             icon={icons.hooks}
             title={HOOKS_LABEL}
             meta={armed > 0 ? armedText(armed) : undefined}
-            pills={hooks.unseenFailures > 0 && <StatusPill label={failedText(hooks.unseenFailures)} tone="error" />}
+            pills={
+              <>
+                {hooks.needsApproval > 0 && <StatusPill testID="activity-hooks-approval" label={needsApprovalText(hooks.needsApproval)} tone="warn" />}
+                {hooks.unseenFailures > 0 && <StatusPill label={failedText(hooks.unseenFailures)} tone="error" />}
+              </>
+            }
             chevron
             onPress={() => open({ kind: "background", at: { kind: "hooks" } })}
           />

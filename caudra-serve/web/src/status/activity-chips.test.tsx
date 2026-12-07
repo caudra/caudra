@@ -6,7 +6,8 @@ import { listedChild } from "@/chat/children/session"
 import { toolKey } from "@/chat/draft"
 import { emptySession } from "@/chat/reducer"
 import type { Ask, ChatSession, ToolItem } from "@/chat/types"
-import { HOOKS_LABEL } from "@/controls/model"
+import { NO_HOOK_WATCH } from "@/acp/controls"
+import { HOOKS_LABEL, needsApprovalText } from "@/controls/model"
 import type { SessionStatus } from "@/events/stream"
 import type { Task } from "@/orchestration/model"
 import { NO_CONTROLS, StoreContext, type AppStore } from "@/store"
@@ -141,7 +142,7 @@ describe("the activity row", () => {
 
   test("names the armed hooks and failed firings not yet seen, and opens them in the controls", () => {
     const store = seeded({})
-    store.setState({ sessionControls: { [SESSION]: { ...NO_CONTROLS, hooks: { armed: 2, failed: ["fire-1"], seen: 0 } } } })
+    store.setState({ sessionControls: { [SESSION]: { ...NO_CONTROLS, hooks: { ...NO_HOOK_WATCH, armed: 2, failed: ["fire-1"], seen: 0 } } } })
     const openHooks = mock()
     render(store, openHooks)
     const chip = byTestId("activity-chip-hooks")
@@ -150,5 +151,14 @@ describe("the activity row", () => {
 
     act(() => chip.click())
     expect(openHooks).toHaveBeenCalledTimes(1)
+  })
+
+  test("a hook that needs approval keeps the chip up, amber, with none armed", () => {
+    const store = seeded({})
+    store.setState({ sessionControls: { [SESSION]: { ...NO_CONTROLS, hooks: { ...NO_HOOK_WATCH, armed: 0, needsApproval: 1 } } } })
+    render(store, mock())
+    const chip = byTestId("activity-chip-hooks")
+    expect(chip.textContent).toBe(`${HOOKS_LABEL}${needsApprovalText(1)}`)
+    expect(chip.className).toContain("text-amber")
   })
 })

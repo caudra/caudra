@@ -30,12 +30,13 @@ import {
   RETRY_NOW_FEATURE,
   UNREVERT_FEATURE,
   REVERT_AT_FEATURE,
-  hookList,
+  firingLine,
+  firingList,
   hookState,
   unseenFailures,
   type ActiveGoal,
-  type HookEntry,
   type GoalState,
+  type HookFiring,
 } from "@/acp/controls"
 import { DENSITIES, DENSITY_GROUP, DENSITY_LABELS, DENSITY_NOTES, setDensity, useDensity } from "#web/chat/density"
 import { SidePanel, SidePanelBody } from "#web/components/side-panel"
@@ -45,6 +46,7 @@ import { ListCard, RowMenu, type RowAction } from "#web/components/surfaces/list
 import { StatusPill, stateTone } from "#web/components/surfaces/status-pill"
 import {
   ARM_LABEL,
+  HISTORY_LABEL,
   HOOK_RULE,
   HOOK_STATES,
   HOOKS_LABEL,
@@ -76,6 +78,7 @@ import {
   goalStatus,
   lastCheckText,
   UNDO_REVERT_LABEL,
+  NO_FIRINGS,
   NO_HOOKS,
 } from "@/controls/model"
 import {
@@ -392,13 +395,14 @@ function HookControls({ sessionId, ready }: { sessionId: string; ready: boolean 
   const hookControl = useApp((state) => state.hookControl)
   const sawFailures = useApp((state) => state.sawHookFailures)
   const unseen = useApp((state) => unseenFailures(controlsOf(state, sessionId).hooks))
+  const entries = useApp((state) => controlsOf(state, sessionId).hooks.entries)
   useEffect(() => {
     if (unseen > 0) sawFailures(sessionId)
   }, [unseen, sawFailures, sessionId])
-  const [entries, setEntries] = useState<HookEntry[] | null>(null)
+  const [history, setHistory] = useState<{ name: string; firings: HookFiring[] } | null>(null)
   const { said, pending, run } = useControl()
   const list = useCallback(async () => {
-    setEntries(hookList(await hookControl(sessionId, { action: "list" })))
+    await hookControl(sessionId, { action: "list" })
     return null
   }, [hookControl, sessionId])
   useEffect(() => {
@@ -409,6 +413,12 @@ function HookControls({ sessionId, ready }: { sessionId: string; ready: boolean 
       await hookControl(sessionId, request)
       await list()
       return done
+    })
+  }
+  function showHistory(name: string) {
+    void run(async () => {
+      setHistory({ name, firings: firingList(await hookControl(sessionId, { action: "history", name })) })
+      return null
     })
   }
   const disabled = !ready || pending
@@ -434,8 +444,14 @@ function HookControls({ sessionId, ready }: { sessionId: string; ready: boolean 
               menu={<RowMenu label={`Actions for ${entry.name}`} actions={[{
                 label: entry.armed === null ? ARM_LABEL : DISARM_LABEL, icon: entry.armed === null ? PowerIcon : PowerOffIcon, disabled,
                 onSelect: () => act({ action: entry.armed === null ? "arm" : "disarm", name: entry.name }),
-              }]} />}
-            />
+              }, { label: HISTORY_LABEL, icon: HistoryIcon, disabled, onSelect: () => showHistory(entry.name) }]} />}
+            >
+              {history?.name === entry.name && (
+                <ul className="flex flex-col gap-0.5 text-xs text-muted-foreground" data-testid="hook-history">
+                  {history.firings.length === 0 ? <li>{NO_FIRINGS}</li> : history.firings.map((firing) => <li key={firing.fire_id}>{firingLine(firing)}</li>)}
+                </ul>
+              )}
+            </ListCard>
             )
           })}
         </ul>

@@ -9,7 +9,7 @@ import { Sheet, SheetBody, SheetContent, SheetHeader, SheetTitle, SheetTrigger }
 import { usePhoneLayout } from "#web/hooks/use-mobile"
 import { ModeMark } from "#web/orchestration/mode-mark"
 import { OPENS_SHELL, ownerText, SHELL_COMMAND } from "@/chat/shell-view"
-import { HOOKS_LABEL } from "@/controls/model"
+import { HOOKS_LABEL, needsApprovalText } from "@/controls/model"
 import type { Activity, Counted, RunningAgent, RunningShell, WaitingChild } from "@/orchestration/activity"
 import { stateText } from "@/orchestration/model"
 import { useActivity } from "@/orchestration/use-activity"
@@ -46,6 +46,7 @@ const COUNT = "font-medium text-foreground tabular-nums"
 const BADGE = "rounded-full px-1.5 text-[0.6875rem] leading-4 font-medium tabular-nums"
 const WAITING_BADGE = "bg-amber-500/15 text-amber-700 dark:text-amber-400"
 const FAILED_BADGE = "bg-destructive/15 text-destructive"
+const NEEDS_APPROVAL = "text-amber-700 dark:text-amber-400"
 const ROW =
   "flex w-full min-w-0 flex-col gap-0.5 rounded-md px-2 py-1.5 text-start text-sm hover:bg-muted focus-visible:outline-2 focus-visible:outline-ring pointer-coarse:min-h-11"
 const GROUP_TITLE = "px-2 pb-1 text-xs font-medium text-muted-foreground"
@@ -54,8 +55,8 @@ const META = "shrink-0 text-xs text-muted-foreground tabular-nums"
 /** Opens the session's controls at its hooks, where the chat offers them. */
 export const OpenHooks = createContext<(() => void) | null>(null)
 
-function showsHooks({ armed, unseenFailures }: Activity["hooks"]): boolean {
-  return (armed ?? 0) > 0 || unseenFailures > 0
+function showsHooks({ armed, needsApproval, unseenFailures }: Activity["hooks"]): boolean {
+  return (armed ?? 0) > 0 || needsApproval > 0 || unseenFailures > 0
 }
 
 /** Whether `activity` has anything to show. */
@@ -180,10 +181,12 @@ function PopoverChip({ testId, label, children }: { testId: string; label: React
   )
 }
 
-function HooksChip({ armed, failed, open }: { armed: number | null; failed: number; open: () => void }) {
+function HooksChip({ hooks, open }: { hooks: Activity["hooks"]; open: () => void }) {
+  const { armed, needsApproval, unseenFailures: failed } = hooks
   return (
-    <button type="button" className={CHIP} onClick={open} data-testid="activity-chip-hooks">
+    <button type="button" className={cn(CHIP, needsApproval > 0 && NEEDS_APPROVAL)} onClick={open} data-testid="activity-chip-hooks">
       <ChipLabel icon={ZapIcon} label={HOOKS_LABEL} count={armed || null} />
+      {needsApproval > 0 && <Badge className={WAITING_BADGE}>{needsApprovalText(needsApproval)}</Badge>}
       {failed > 0 && <Badge className={FAILED_BADGE}>{failedText(failed)}</Badge>}
     </button>
   )
@@ -218,7 +221,7 @@ function Chips({ sessionId, activity }: { sessionId: string; activity: Activity 
         )
       )}
       {openHooks !== null && showsHooks(hooks) && (
-        <HooksChip armed={hooks.armed} failed={hooks.unseenFailures} open={openHooks} />
+        <HooksChip hooks={hooks} open={openHooks} />
       )}
     </>
   )
@@ -260,6 +263,7 @@ function Groups({ sessionId, activity, done }: { sessionId: string; activity: Ac
             <span className="flex min-w-0 items-center gap-2">
               <ZapIcon aria-hidden className="size-3.5 shrink-0 text-muted-foreground" />
               <span className="min-w-0 flex-1 truncate">{armedText(hooks.armed ?? 0)}</span>
+              {hooks.needsApproval > 0 && <Badge className={WAITING_BADGE}>{needsApprovalText(hooks.needsApproval)}</Badge>}
               {hooks.unseenFailures > 0 && <Badge className={FAILED_BADGE}>{failedText(hooks.unseenFailures)}</Badge>}
             </span>
           </button>

@@ -21,6 +21,7 @@ import {
   applyRuntimeEvent,
   hookList,
   heardFiring,
+  hookChanged,
   listedHooks,
   sawFailures,
   autopilotReceiptSchema,
@@ -503,8 +504,12 @@ export function createControlsSlice(): StateCreator<AppState, [], [], ControlsSt
         })),
       receiveGoalState: (sessionId, state) => patch(sessionId, ({ goalState }) => ({ goalState: laterGoalState(goalState, state) })),
       receiveOwnerQueue: (sessionId, queue) => patch(sessionId, (controls) => newer(controls, queue)),
-      receiveRuntime: (sessionId, event) =>
-        patch(sessionId, (controls) => ({ runtime: applyRuntimeEvent(controls.runtime, event), hooks: heardFiring(controls.hooks, event) })),
+      receiveRuntime: (sessionId, event) => {
+        patch(sessionId, (controls) => ({ runtime: applyRuntimeEvent(controls.runtime, event), hooks: heardFiring(controls.hooks, event) }))
+        if (hookChanged(event) && controlsOf(get(), sessionId).hooks.entries !== null) {
+          void get().hookControl(sessionId, { action: "list" }).catch(() => undefined)
+        }
+      },
       attribute: (sessionId, messageId, label) => {
         const attributions = get().attributions
         if (attributions[sessionId]?.[messageId] === label) return

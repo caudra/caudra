@@ -36,6 +36,8 @@ export const RESUME_ALL_LABEL = "Resume all"
 export const HOOKS_PAUSED_TEXT = "Hooks paused."
 export const HOOKS_RESUMED_TEXT = "Hooks resumed."
 export const NO_HOOKS = "No hooks."
+export const NO_FIRINGS = "No firings yet."
+export const HISTORY_LABEL = "History"
 export const HOOK_RULE = "A hook belongs to one session and acts only while that session is open. An app runs with no session open, or has a UI or webhook."
 export const HOOK_STATES: Record<HookStateKind, { label: string; tone: PillTone }> = {
   armed: { label: "Armed", tone: "ok" },
@@ -44,6 +46,10 @@ export const HOOK_STATES: Record<HookStateKind, { label: string; tone: PillTone 
   expired: { label: "Expired", tone: "muted" },
   needsApproval: { label: "Needs approval", tone: "warn" },
   invalid: { label: "Invalid", tone: "error" },
+}
+
+export function needsApprovalText(count: number): string {
+  return `${count} need${count === 1 ? "s" : ""} approval`
 }
 
 export function retryWaitText(retry: NonNullable<RuntimeState["retry"]>): string {
