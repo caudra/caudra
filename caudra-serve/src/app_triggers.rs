@@ -50,12 +50,13 @@ use caudra_agent::apps::host::AgentAppHost;
 use caudra_agent::apps::{connections, shared, trigger_policy, web_secrets};
 use caudra_agent::cancel::CancelToken;
 use caudra_agent::code::apps::trigger_refusal;
+use caudra_agent::permissions::safe_preview_text;
 use caudra_apps::host::StopHandle;
 use caudra_apps::webhook::{Delivery, MAX_BODY_BYTES, has_envelope};
 use caudra_apps::{
     AppHost, Apps, CommissionFailure, CommissionOutcome, CommissionRequest, ConnectionAnswer,
-    ConnectionCall, FailureKind, Fired, HostFailure, HttpAnswer, MessageRequest, OutboundRequest,
-    Received, Reply, Secret, ToolSpec, TriggerPolicy, Unreceived,
+    ConnectionCall, FailureKind, Fired, HostFailure, HttpAnswer, MessageRequest, NotifyRequest,
+    OutboundRequest, Received, Reply, Secret, ToolSpec, TriggerPolicy, Unreceived,
 };
 use caudra_config::load_global_permissions;
 use caudra_storage::StateDir;
@@ -73,6 +74,7 @@ use tokio_util::sync::CancellationToken;
 use crate::acp_socket::{AcpInput, AcpOutput, SOCKET_LIMITS};
 use crate::events::StatusFeed;
 use crate::mail_ingress::MailIngress;
+use crate::push::{AppNotice, AppNotices, NoticesBusy};
 use crate::routes::AppState;
 
 pub(crate) const HOOK_PATH: &str = "/apps/hooks/{app}/{trigger}";
@@ -150,6 +152,12 @@ pub(crate) const MESSAGE_REFUSED: &str = "the hub did not take the message";
 pub(crate) const UNKNOWN_DELIVERY: &str =
     "the message may have reached the hub before the call gave up";
 const FAILED: &str = "the delivery verified and was not recorded";
+pub(crate) const NOTICE_QUEUED: &str = "queued";
+pub(crate) const PUSH_OFF: &str = "off";
+pub(crate) const UNSHOWABLE_NOTICE: &str =
+    "the notification holds characters a device does not show as text";
+pub(crate) const NOTICES_BUSY: &str = "too many notifications wait to go out; push again later";
+const LINE_BREAK: char = '\n';
 
 /// The commissioned sessions on their first turn, which a [`Working`] counts.
 type WorkingCount = Arc<watch::Sender<usize>>;
@@ -578,6 +586,7 @@ struct TriggerHost<'a> {
     apps: &'a Arc<Apps>,
     commissioner: &'a Commissioner,
     mail: Option<&'a MailIngress>,
+    notices: Option<&'a AppNotices>,
     cancel: CancelToken,
     app: &'a str,
     trigger: &'a str,
@@ -639,6 +648,31 @@ impl AppHost for TriggerHost<'_> {
         }
     }
 
+    fn notify(&self, request: NotifyRequest) -> Result<String, HostFailure> {
+        let Some(notices) = self.notices else {
+            return Ok(PUSH_OFF.to_owned());
+        };
+        let shows = request.title.as_deref().is_none_or(safe_preview_text)
+            && request.text.split(LINE_BREAK).all(safe_preview_text);
+        if !shows {
+            return Err(HostFailure::new(
+                FailureKind::InvalidArgument,
+                UNSHOWABLE_NOTICE,
+            ));
+        }
+        let notice = AppNotice {
+            app: self.app.to_owned(),
+            title: request.title,
+            text: request.text,
+        };
+        notices
+            .send(notice)
+            .map_err(|NoticesBusy| HostFailure::new(FailureKind::Unavailable, NOTICES_BUSY))?;
+        let (app, trigger) = (self.app, self.trigger);
+        tracing::info!(%app, %trigger, "an app's handler pushed a notification");
+        Ok(NOTICE_QUEUED.to_owned())
+    }
+
     fn watch(&self, stop: StopHandle) {
         self.host.watch(stop);
     }
@@ -684,6 +718,8 @@ pub(crate) struct Triggers {
     state_dir: StateDir,
     commissioner: Commissioner,
     mail: Option<Arc<MailIngress>>,
+    /// None when the server pushes nothing.
+    notices: Option<AppNotices>,
     holder: String,
     /// When this server started, unix milliseconds: a schedule missed before it was missed
     /// while no server ran.
@@ -698,11 +734,13 @@ impl Triggers {
         state_dir: StateDir,
         commissioner: Commissioner,
         mail: Option<Arc<MailIngress>>,
+        notices: Option<AppNotices>,
     ) -> Self {
         Self {
             state_dir,
             commissioner,
             mail,
+            notices,
             holder: format!("{HOLDER_PREFIX}{}", process::id()),
             started_at: now_ms(),
             received: Notify::new(),
@@ -807,6 +845,7 @@ impl Triggers {
                 apps: &apps,
                 commissioner: &self.commissioner,
                 mail: self.mail.as_deref(),
+                notices: self.notices.as_ref(),
                 cancel: cancel.clone(),
                 app: &occurrence.app,
                 trigger: &occurrence.trigger,
@@ -1070,12 +1109,13 @@ mod tests {
 
     use super::{
         ASK_MODE, COMMISSIONS_BUSY, Commissioner, HOOKS_BUSY, INITIALIZE, MAX_DELIVERIES,
-        MAX_WORKING_COMMISSIONS, NO_CWD, NO_HOOK, NOT_OPENED, NOT_PROMPTED, OPEN_TIMED_OUT,
-        OUTSIDE_ROOTS, PERMISSIONS_OPTION, ROUTE_DELIVERIES, ROUTE_LIMITED, ROUTE_WINDOW,
-        SESSION_DELETE, SESSION_NEW, SESSION_PROMPT, SESSION_RENAME, SET_CONFIG_OPTION, STOPPED,
-        Triggers, UNKNOWN_OPENING, Unadmitted, Working, now_ms,
+        MAX_WORKING_COMMISSIONS, NO_CWD, NO_HOOK, NOT_OPENED, NOT_PROMPTED, NOTICE_QUEUED,
+        OPEN_TIMED_OUT, OUTSIDE_ROOTS, PERMISSIONS_OPTION, PUSH_OFF, ROUTE_DELIVERIES,
+        ROUTE_LIMITED, ROUTE_WINDOW, SESSION_DELETE, SESSION_NEW, SESSION_PROMPT, SESSION_RENAME,
+        SET_CONFIG_OPTION, STOPPED, Triggers, UNKNOWN_OPENING, Unadmitted, Working, now_ms,
     };
     use crate::events::{Activity, StatusFeed};
+    use crate::push::{AppNotice, AppNotices};
     use crate::test_server::{
         OWN_CONFIG_DONE, OWN_CONFIG_ENV, TestServer, in_own_config, private_dir,
     };
@@ -1137,6 +1177,10 @@ mod tests {
     const REPLY_TAIL: &str = "the worktree.";
     const UNRECORDED: &str = "the end of the commissioned turn was not recorded";
     const RAN_ONCE: &str = "the finished handler must run once per commission";
+    const BELL: &str = "bell";
+    const TEXT_MARK: &str = "TEXT";
+    const BELL_TEXT: &str = "It is on the hour.";
+    const SPOOFING_TEXT: &str = "invoice\u{202e}fdp.exe";
 
     const TELLER_SOURCE: &str = r#"export const meta = {
   name: "teller",
@@ -1152,6 +1196,22 @@ export async function noop(_input: {}, _ctx: AppContext) {}
 
 export async function on_pushed(event: WebhookEvent, ctx: AppContext) {
   return await ctx.sessions.message("@builder", `main moved to ${event.body.ref}`);
+}
+"#;
+
+    const BELL_SOURCE: &str = r#"export const meta = {
+  name: "bell",
+  description: "Rings on the hour.",
+  tools: {
+    noop: { description: "Does nothing.", input: { type: "object" }, read_only: true },
+  },
+  triggers: { hourly: { schedule: { cron: "0 * * * *", tz: "UTC" } } },
+};
+
+export async function noop(_input: {}, _ctx: AppContext) {}
+
+export async function on_hourly(_event: ScheduleEvent, ctx: AppContext) {
+  return await ctx.notify("TEXT", { title: "hourly" });
 }
 "#;
 
@@ -1769,6 +1829,7 @@ export async function on_commission_finished(event: CommissionFinishedEvent, ctx
                 StatusFeed::default(),
             ),
             None,
+            None,
         );
 
         let pass = triggers.pass(now_ms() + 2 * HOUR_MS, &CancelToken::none());
@@ -1782,6 +1843,53 @@ export async function on_commission_finished(event: CommissionFinishedEvent, ctx
             let outcome = runs[0].outcome.as_deref().unwrap_or_default();
             assert!(outcome.contains(reason), "{outcome}");
         }
+        println!("{OWN_CONFIG_DONE}");
+    }
+
+    #[test_case(true, BELL_TEXT, json!({ "kind": "notify", "status": NOTICE_QUEUED }), true ; "pushed")]
+    #[test_case(false, BELL_TEXT, json!({ "kind": "notify", "status": PUSH_OFF }), false ; "push_off")]
+    #[test_case(true, SPOOFING_TEXT, json!({ "kind": "notify", "error": "invalid_argument" }), false ; "unshowable")]
+    fn a_handlers_notification_reaches_the_notifier_under_the_apps_name(
+        pushes: bool,
+        text: &str,
+        effect: Value,
+        heard: bool,
+    ) {
+        if env::var_os(OWN_CONFIG_ENV).is_none() {
+            return in_own_config(thread::current().name().unwrap(), &[]);
+        }
+        let runtime = Runtime::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let state_dir = StateDir::from_path(state.path().to_path_buf());
+        let apps = shared(&state_dir).unwrap();
+        apps.publish(&bundle(&BELL_SOURCE.replace(TEXT_MARK, text)), None, &[])
+            .unwrap();
+        let (notices, mut waiting) = AppNotices::channel();
+        let triggers = Triggers::new(
+            state_dir,
+            Commissioner::new(
+                |_, _, _| false,
+                runtime.handle().clone(),
+                StatusFeed::default(),
+            ),
+            None,
+            pushes.then_some(notices),
+        );
+
+        triggers.pass(now_ms() + 2 * HOUR_MS, &CancelToken::none());
+
+        let runs = trigger_runs(&apps, BELL);
+        let [run] = &runs[..] else {
+            panic!("{RUN_AS_TRIGGER}: {runs:?}");
+        };
+        let effects: Value = serde_json::from_str(run.effects.as_deref().unwrap()).unwrap();
+        assert_eq!(effects, json!([effect]));
+        let expected = heard.then(|| AppNotice {
+            app: BELL.to_owned(),
+            title: Some(HOURLY.to_owned()),
+            text: text.to_owned(),
+        });
+        assert_eq!(waiting.try_recv().ok(), expected);
         println!("{OWN_CONFIG_DONE}");
     }
 
@@ -1806,7 +1914,7 @@ export async function on_commission_finished(event: CommissionFinishedEvent, ctx
                 ..Script::default()
             },
         );
-        let triggers = Triggers::new(state_dir, fake.commissioner, None);
+        let triggers = Triggers::new(state_dir, fake.commissioner, None, None);
         let (stop, cancel) = CancelToken::new();
         let (passed, passing) = mpsc::channel();
 
@@ -1857,7 +1965,7 @@ export async function on_commission_finished(event: CommissionFinishedEvent, ctx
         let source = FINISHER_SOURCE.replace(ROOT_MARK, &root.path().to_string_lossy());
         fake.apps.publish(&bundle(&source), None, &[]).unwrap();
         let (state_dir, apps) = (fake.state_dir(), Arc::clone(&fake.apps));
-        let triggers = Triggers::new(state_dir, fake.commissioner, None);
+        let triggers = Triggers::new(state_dir, fake.commissioner, None, None);
         let at = mid_hour();
 
         triggers.pass(at, &CancelToken::none());
@@ -1890,7 +1998,7 @@ export async function on_commission_finished(event: CommissionFinishedEvent, ctx
             .commissioned(FINISHER, HOURLY, &fake.session.to_string())
             .unwrap();
         let (state_dir, apps) = (fake.state_dir(), Arc::clone(&fake.apps));
-        let triggers = Triggers::new(state_dir, fake.commissioner, None);
+        let triggers = Triggers::new(state_dir, fake.commissioner, None, None);
 
         triggers.abandon_commissions();
         let logs = finished_logs(&triggers, &apps, mid_hour());
@@ -1911,6 +2019,7 @@ export async function on_commission_finished(event: CommissionFinishedEvent, ctx
                 runtime.handle().clone(),
                 StatusFeed::default(),
             ),
+            None,
             None,
         );
         (state, triggers)

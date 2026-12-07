@@ -58,6 +58,13 @@ pub trait AppHost: Send + Sync {
         Err(HostFailure::new(FailureKind::Unavailable, NO_MESSAGES))
     }
 
+    /// Hands `request` to the server's pushes for the user's devices and answers `queued`, or
+    /// `off` when the server pushes nothing. Only `caudra serve` pushes one, for a trigger's
+    /// handler.
+    fn notify(&self, _request: NotifyRequest) -> Result<String, HostFailure> {
+        Err(HostFailure::new(FailureKind::Unavailable, NO_NOTIFICATIONS))
+    }
+
     /// Receives the running call's stop handle; stopping it ends the call as cancelled.
     fn watch(&self, _stop: StopHandle) {}
 }
@@ -89,6 +96,14 @@ pub struct MessageRequest {
     pub timeout: Duration,
 }
 
+/// A notification a trigger's handler pushes to the user's devices. The text is the app's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotifyRequest {
+    /// One line the device shows after the app's name.
+    pub title: Option<String>,
+    pub text: String,
+}
+
 /// A commission that opened no session the handler may use.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommissionFailure {
@@ -111,6 +126,9 @@ pub const NO_SESSIONS: &str = "only caudra serve opens sessions, for trigger han
 
 /// What a host that delivers no messages answers a message.
 pub const NO_MESSAGES: &str = "only caudra serve delivers messages, for trigger handlers";
+
+/// What a host that pushes no notifications answers one.
+pub const NO_NOTIFICATIONS: &str = "only caudra serve pushes notifications, for trigger handlers";
 
 /// A checked call through the connection a role is bound to.
 #[derive(Debug, Clone, PartialEq, Eq)]

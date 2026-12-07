@@ -10,6 +10,7 @@ mod endpoint;
 mod follows;
 mod ledger;
 mod live;
+mod notices;
 mod quiet;
 mod reviews;
 #[cfg(test)]
@@ -56,6 +57,7 @@ pub(crate) use api::{
 pub(crate) use api::{PushOff, routes};
 pub(crate) use follows::Timing;
 pub(crate) use live::{Live, LiveNotifier};
+pub(crate) use notices::{AppNotice, AppNotices, NoticesBusy};
 use triggers::Alert;
 pub(crate) use triggers::Notifier;
 

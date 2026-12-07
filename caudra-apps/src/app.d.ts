@@ -243,6 +243,13 @@ interface AppContext {
   /** The roles in `meta.uses.connections`, each bound to one of the user's connections. */
   connections: Record<string, Connection>;
   sessions: AppSessions;
+  /**
+   * Pushes `text` to the user's devices that take pushes from `caudra serve`, titled with the
+   * app's name and `options.title`. Answers `queued`, or `off` when the server pushes nothing.
+   * A trigger handler's only: a tool's call is refused. At most 3 per run. The text is at most
+   * 1 KiB and the title one line of at most 100 bytes, neither with control characters.
+   */
+  notify(text: string, options?: { title?: string }): Promise<{ status: "queued" | "off" }>;
   log(...parts: unknown[]): void;
   /** Unix milliseconds. */
   now(): number;

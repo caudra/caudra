@@ -154,7 +154,7 @@ use node::{LocalNode, Node, NodeState, Nodes, SELF_FRAME_PREFIX};
 #[cfg(not(feature = "web-ui"))]
 use placeholder::{print_assets, web_ui_build};
 use projects::{Changing, WORKTREE_LIFETIME};
-use push::{Live, LiveNotifier, Notifier, Timing};
+use push::{AppNotices, Live, LiveNotifier, Notifier, Timing};
 use route::{DirectVia, RoutePath};
 use routes::{AppState, ServerInfo};
 use take_over::{Releaser, TakeOvers};
@@ -776,7 +776,7 @@ impl Server {
             }
             Arc::new(AppFrames::new(state_dir.clone()))
         });
-        let (serving, signals, events) = {
+        let (serving, signals, events, notices) = {
             let _context = runtime.enter();
             let events = EventHub::start(
                 status.clone(),
@@ -790,7 +790,8 @@ impl Server {
                 stop.clone(),
             );
             tokio::spawn(Arc::clone(auth.devices()).expire_when_due(Timestamp::now));
-            if let Ok(push) = &push {
+            let notices = push.as_ref().ok().map(|push| {
+                let (notices, waiting) = AppNotices::channel();
                 Notifier {
                     host: Arc::clone(&acp),
                     live: Arc::clone(&live),
@@ -802,14 +803,15 @@ impl Server {
                     links: links.as_ref().ok().cloned(),
                     browsers: projects.browsers(),
                 }
-                .start(stop.clone());
+                .start(waiting, stop.clone());
                 LiveNotifier::new(
                     Arc::clone(&live),
                     Arc::clone(push),
                     Arc::clone(auth.devices()),
                 )
                 .start(stop.clone());
-            }
+                notices
+            });
             let serving = Serving {
                 web: Pool::new(web_listener(TcpListener::from_std(listener)?), limits),
                 #[cfg(unix)]
@@ -821,7 +823,7 @@ impl Server {
                 sockets: Arc::clone(&sockets),
                 stop: stop.clone(),
             };
-            (serving, StopSignals::register()?, events)
+            (serving, StopSignals::register()?, events, notices)
         };
         let changing = projects.changing();
         let browsers = projects.browsers();
@@ -891,7 +893,12 @@ impl Server {
                 runtime.handle().clone(),
                 status,
             );
-            let triggers = Arc::new(Triggers::new(state_dir.clone(), commissioner, mail.clone()));
+            let triggers = Arc::new(Triggers::new(
+                state_dir.clone(),
+                commissioner,
+                mail.clone(),
+                notices,
+            ));
             runtime.spawn(Arc::clone(&triggers).run(stop.clone()));
             triggers
         });

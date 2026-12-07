@@ -19,7 +19,9 @@
 //! event: a schedule's fires at the test clock, and a webhook's carries the test's
 //! `event.headers` and `event.body`. A handler's `ctx.sessions.commission` answers
 //! `test-session-<n>`, counting from 1, and opens nothing. Its `ctx.sessions.message` answers
-//! `queued`, or what the test's `messages` script, and sends nothing. A test names the trigger
+//! `queued`, or what the test's `messages` script, and sends nothing. Its `ctx.notify` answers
+//! `queued` and pushes nothing; `expect.notifications` lists each as `{ text, title? }`. A test
+//! names the trigger
 //! `commission_finished` to run `on_commission_finished` with the test's `event.trigger`,
 //! `event.session`, `event.outcome` and `event.reply` text.
 //!
@@ -33,7 +35,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 use serde::{Deserialize, Deserializer, Serialize};
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use url::Url;
 
 use crate::bindings::stand_ins;
@@ -43,8 +45,8 @@ use crate::engine::{
 };
 use crate::host::{
     AppHost, CommissionFailure, CommissionRequest, ConnectionAnswer, ConnectionCall,
-    ConnectionReply, FailureKind, HostFailure, HttpAnswer, MessageRequest, Method, Operation,
-    OutboundRequest, Secret,
+    ConnectionReply, FailureKind, HostFailure, HttpAnswer, MessageRequest, Method, NotifyRequest,
+    Operation, OutboundRequest, Secret,
 };
 use crate::meta::{AppMeta, COMMISSION_FINISHED, ToolSpec, TriggerKind, commission_tool};
 use crate::state::Memory;
@@ -59,6 +61,10 @@ pub const SCRIPTED_FAILURE: &str = "the test fails this commission";
 pub const SCRIPTED_MESSAGE_FAILURE: &str = "the test fails this message";
 /// How a message the test does not script is taken.
 pub const TEST_MESSAGE_STATUS: &str = "queued";
+/// How the test host takes every notification.
+pub const TEST_NOTIFY_STATUS: &str = "queued";
+const NOTIFICATION_TEXT: &str = "text";
+const NOTIFICATION_TITLE: &str = "title";
 const EVENT_HEADERS: &str = "headers";
 const EVENT_BODY: &str = "body";
 const EVENT_TRIGGER: &str = "trigger";
@@ -188,6 +194,8 @@ pub struct Expectation {
     pub effects: Option<Vec<Value>>,
     /// The listed keys after the call; `null` for absent.
     pub state: Option<Map<String, Value>>,
+    /// Every notification the call pushed, in order, as `{ text, title? }`.
+    pub notifications: Option<Vec<Value>>,
 }
 
 /// How one test went. It passed when `failures` is empty.
@@ -213,6 +221,7 @@ struct ScriptedHost {
     problems: Mutex<Vec<String>>,
     commissions: Mutex<VecDeque<ScriptedCommission>>,
     messages: Mutex<VecDeque<ScriptedMessage>>,
+    notifications: Mutex<Vec<Value>>,
     opened: AtomicU32,
 }
 
@@ -327,6 +336,7 @@ fn run_case(program: &Program, case: TestCase, limits: &AppLimits) -> Vec<String
         problems: Mutex::default(),
         commissions: Mutex::new(case.commissions.into()),
         messages: Mutex::new(case.messages.into()),
+        notifications: Mutex::default(),
         opened: AtomicU32::default(),
     };
     let bindings = stand_ins(&program.meta().uses.connections);
@@ -411,6 +421,19 @@ fn run_case(program: &Program, case: TestCase, limits: &AppLimits) -> Vec<String
             failures.push(mismatch(
                 "effects",
                 &Value::Array(wanted.clone()),
+                &Value::Array(found),
+            ));
+        }
+    }
+    if let Some(wanted) = expect.notifications {
+        let found = host
+            .notifications
+            .into_inner()
+            .unwrap_or_else(PoisonError::into_inner);
+        if wanted != found {
+            failures.push(mismatch(
+                "notifications",
+                &Value::Array(wanted),
                 &Value::Array(found),
             ));
         }
@@ -582,5 +605,17 @@ impl AppHost for ScriptedHost {
             (Some(kind), _) => Err(HostFailure::new(kind, SCRIPTED_MESSAGE_FAILURE)),
             (None, status) => Ok(status.unwrap_or_else(|| TEST_MESSAGE_STATUS.to_owned())),
         }
+    }
+
+    fn notify(&self, request: NotifyRequest) -> Result<String, HostFailure> {
+        let mut pushed = json!({ NOTIFICATION_TEXT: request.text });
+        if let Some(title) = request.title {
+            pushed[NOTIFICATION_TITLE] = title.into();
+        }
+        self.notifications
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(pushed);
+        Ok(TEST_NOTIFY_STATUS.to_owned())
     }
 }

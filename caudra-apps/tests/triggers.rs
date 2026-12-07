@@ -6,7 +6,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use caudra_apps::host::NO_MESSAGES;
+use caudra_apps::host::{NO_MESSAGES, NO_NOTIFICATIONS};
+use caudra_apps::notify::MAX_NOTIFICATIONS;
 use caudra_apps::testing::TEST_NOW_MS;
 use caudra_apps::triggers::{
     BEHIND, LIMITED, NO_FINISHED_HANDLER, REDEFINED, SKIPPED, TRIGGER_GONE, definition,
@@ -18,8 +19,8 @@ use caudra_apps::webhook::{
 use caudra_apps::{
     AppHost, AppLimits, Apps, Bundle, COMMISSION_FINISHED, Caller, CommissionFailure,
     CommissionOutcome, CommissionRequest, ErrorKind, FailureKind, Fired, HostFailure, HttpAnswer,
-    InvokeError, MAX_REPLY_BYTES, MessageRequest, OutboundRequest, Received, Reply, Secret,
-    StoreError, ToolSpec, TriggerPolicy, Unreceived,
+    InvokeError, MAX_REPLY_BYTES, MessageRequest, NotifyRequest, OutboundRequest, Received, Reply,
+    Secret, StoreError, ToolSpec, TriggerPolicy, Unreceived,
 };
 use caudra_storage::StateDir;
 use caudra_storage::apps::{NewOccurrence, OccurrenceKind, OccurrenceStatus, Principal, RunStatus};
@@ -121,6 +122,13 @@ export async function on_pushed(event: WebhookEvent, ctx: AppContext) {
     await ctx.state.put("told", told.status);
     return told;
   }
+  if (event.body.notify) {
+    const pushed: string[] = [];
+    for (let sent = 1; sent <= event.body.notify; sent++) {
+      pushed.push((await ctx.notify(event.body.text, { title: `#${sent}` })).status);
+    }
+    return pushed;
+  }
   await ctx.state.put("pushed", event.body);
   const sessions: { session: string }[] = [];
   for (let opened = 0; opened < (event.body.sessions ?? 0); opened++) {
@@ -146,6 +154,7 @@ export async function count(_input: {}, ctx: AppContext) {
 struct Host {
     commissions: Mutex<Vec<CommissionRequest>>,
     messages: Mutex<Vec<MessageRequest>>,
+    notifications: Mutex<Vec<NotifyRequest>>,
     without_secret: bool,
     now: AtomicU64,
 }
@@ -161,6 +170,7 @@ impl Host {
         Self {
             commissions: Mutex::default(),
             messages: Mutex::default(),
+            notifications: Mutex::default(),
             without_secret: false,
             now: AtomicU64::new(now),
         }
@@ -191,6 +201,11 @@ impl AppHost for Host {
 
     fn message(&self, request: MessageRequest) -> Result<String, HostFailure> {
         lock(&self.messages).push(request);
+        Ok(QUEUED.to_owned())
+    }
+
+    fn notify(&self, request: NotifyRequest) -> Result<String, HostFailure> {
+        lock(&self.notifications).push(request);
         Ok(QUEUED.to_owned())
     }
 }
@@ -943,7 +958,15 @@ fn deliver_message(
     to: &str,
     host: &dyn AppHost,
 ) -> Vec<Result<Fired, InvokeError>> {
-    let body = json!({ "to": to, "text": MESSAGE_TEXT }).to_string();
+    fire_pushed(fixture, json!({ "to": to, "text": MESSAGE_TEXT }), host)
+}
+
+fn fire_pushed(
+    fixture: &Fixture,
+    body: Value,
+    host: &dyn AppHost,
+) -> Vec<Result<Fired, InvokeError>> {
+    let body = body.to_string();
     let receiving = Host::default();
     deliver(
         fixture,
@@ -1045,6 +1068,77 @@ fn a_message_outside_serve_is_refused() {
 
     assert!(
         matches!(&fired[..], [Err(InvokeError::Failed { error, .. })] if error.message.contains(NO_MESSAGES)),
+        "{fired:?}"
+    );
+}
+
+#[test]
+fn a_handler_notifies_the_user_and_its_run_logs_no_text() {
+    let fixture = Fixture::new();
+    let host = Host::default();
+    let notifications = usize::try_from(MAX_NOTIFICATIONS).unwrap();
+
+    let fired = fire_pushed(
+        &fixture,
+        json!({ "notify": MAX_NOTIFICATIONS, "text": MESSAGE_TEXT }),
+        &host,
+    );
+
+    let [Ok(Fired::Ran(invocation))] = &fired[..] else {
+        panic!("the handler must run, got {fired:?}");
+    };
+    assert_eq!(invocation.result, json!(vec![QUEUED; notifications]));
+    let pushed = lock(&host.notifications);
+    assert_eq!(pushed.len(), notifications);
+    assert_eq!(
+        (pushed[0].title.as_deref(), pushed[0].text.as_str()),
+        (Some("#1"), MESSAGE_TEXT)
+    );
+    let run = fixture.apps.runs(APP, None, PAGE).unwrap().remove(0);
+    let effects: Value = serde_json::from_str(run.effects.as_deref().unwrap()).unwrap();
+    assert_eq!(
+        effects,
+        json!(vec![
+            json!({ "kind": "notify", "status": QUEUED });
+            notifications
+        ])
+    );
+    assert!(!run.effects.unwrap().contains(MESSAGE_TEXT));
+}
+
+#[test]
+fn a_notification_past_the_runs_limit_stops_it() {
+    let fixture = Fixture::new();
+    let host = Host::default();
+
+    let fired = fire_pushed(
+        &fixture,
+        json!({ "notify": MAX_NOTIFICATIONS + 1, "text": MESSAGE_TEXT }),
+        &host,
+    );
+
+    assert!(
+        matches!(&fired[..], [Err(InvokeError::Failed { error, .. })] if error.kind == ErrorKind::Limit),
+        "{fired:?}"
+    );
+    assert_eq!(
+        lock(&host.notifications).len(),
+        usize::try_from(MAX_NOTIFICATIONS).unwrap()
+    );
+}
+
+#[test]
+fn a_notification_outside_serve_is_refused() {
+    let fixture = Fixture::new();
+
+    let fired = fire_pushed(
+        &fixture,
+        json!({ "notify": 1, "text": MESSAGE_TEXT }),
+        &Elsewhere,
+    );
+
+    assert!(
+        matches!(&fired[..], [Err(InvokeError::Failed { error, .. })] if error.message.contains(NO_NOTIFICATIONS)),
         "{fired:?}"
     );
 }

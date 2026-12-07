@@ -22,11 +22,13 @@ use workcell_js_runtime::{
 };
 
 use crate::connections;
-use crate::host::{AppHost, CommissionRequest, FailureKind, MessageRequest, Method, Redactor};
+use crate::host::{
+    AppHost, CommissionRequest, FailureKind, MessageRequest, Method, NotifyRequest, Redactor,
+};
 use crate::http::{self, Refusal as HttpRefusal};
 use crate::meta::{AppMeta, MetaError, ToolSpec, Uses, compile_schema, parse_app};
-use crate::sessions;
 use crate::state::{Committed, DEFAULT_LIST_LIMIT, Op, Overlay, STATE_TOO_LARGE, StateError};
+use crate::{notify, sessions};
 
 /// The `ctx` API every app is checked against.
 pub const DECLARATIONS: &str = include_str!("app.d.ts");
@@ -59,6 +61,7 @@ const SYNC_ROLES: &str = "roles";
 const SYNC_CONNECTION: &str = "connection";
 const SYNC_COMMISSION: &str = "commission";
 const SYNC_MESSAGE: &str = "message";
+const SYNC_NOTIFY: &str = "notify";
 
 pub const POLLS_EXCEEDED: &str = "the call used up its compute budget";
 pub const WALL_TIME_EXCEEDED: &str = "the call ran past its wall-time limit";
@@ -150,6 +153,14 @@ pub enum Effect {
         /// `unknown` when the message may have gone out before the call gave up on it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         outcome: Option<Outcome>,
+    },
+    /// A notification a trigger's handler pushed. Never holds its title or text.
+    Notify {
+        /// `queued`, or `off` when the server pushes nothing.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        status: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<FailureKind>,
     },
 }
 
@@ -244,6 +255,7 @@ enum Outbound {
     Connection(connections::Pending),
     Commission(CommissionRequest),
     Message(MessageRequest),
+    Notify(NotifyRequest),
 }
 
 /// What a `ctx` call came to: its reply, a failure the tool may catch, or the end of the call.
@@ -262,6 +274,7 @@ struct Shared {
     handler: bool,
     commissions: u32,
     messages: u32,
+    notifications: u32,
     limits: AppLimits,
     calls: u32,
     logs: Vec<String>,
@@ -499,6 +512,7 @@ pub(crate) fn execute(call: Call<'_>) -> Execution {
         handler,
         commissions: 0,
         messages: 0,
+        notifications: 0,
         limits: limits.clone(),
         calls: 0,
         logs: Vec::new(),
@@ -596,7 +610,7 @@ pub(crate) fn execute(call: Call<'_>) -> Execution {
                     error,
                     outcome,
                 },
-                message @ Effect::Message { .. } => message,
+                unredacted @ (Effect::Message { .. } | Effect::Notify { .. }) => unredacted,
             })
             .collect(),
         logs: shared.logs.iter().map(|line| redactor.text(line)).collect(),
@@ -653,6 +667,7 @@ fn drive(
             }
             Outbound::Commission(request) => sessions::perform(request, host, time_left, redactor),
             Outbound::Message(request) => sessions::deliver(request, host, time_left, redactor),
+            Outbound::Notify(request) => notify::perform(request, host, redactor),
         };
         effects.push(performed.effect);
         if let Some(halt) = performed.halt {
@@ -829,6 +844,13 @@ impl Shared {
                         .map_err(refused)?;
                 self.messages += 1;
                 self.pending.push_back(Outbound::Message(request));
+                Ok(Value::Null)
+            }
+            SYNC_NOTIFY => {
+                let request =
+                    notify::check(take(0), self.handler, self.notifications).map_err(refused)?;
+                self.notifications += 1;
+                self.pending.push_back(Outbound::Notify(request));
                 Ok(Value::Null)
             }
             other => Err(Refusal::Stop(

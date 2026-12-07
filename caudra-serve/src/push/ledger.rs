@@ -70,7 +70,7 @@ impl Wait {
                 Some(Self::Answer)
             }
             Alert::Browser => Some(Self::Browser),
-            Alert::Finished | Alert::Failed => None,
+            Alert::Finished | Alert::Failed | Alert::App => None,
         }
     }
 }

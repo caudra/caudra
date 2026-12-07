@@ -10,6 +10,7 @@ pub mod host;
 mod http;
 pub mod invoke;
 pub mod meta;
+pub mod notify;
 pub mod schedule;
 mod sessions;
 mod state;
@@ -25,8 +26,8 @@ pub use bundle::{Bundle, BundleError};
 pub use engine::{AppLimits, DECLARATIONS, Effect, EngineError, ErrorKind, Program, ToolError};
 pub use host::{
     AppHost, CommissionFailure, CommissionRequest, ConnectionAnswer, ConnectionCall,
-    ConnectionReply, FailureKind, HostFailure, HttpAnswer, MessageRequest, Method, Operation,
-    OutboundRequest, Secret, TRIAL_CONNECTION, TRIAL_SECRET,
+    ConnectionReply, FailureKind, HostFailure, HttpAnswer, MessageRequest, Method, NotifyRequest,
+    Operation, OutboundRequest, Secret, TRIAL_CONNECTION, TRIAL_SECRET,
 };
 pub use invoke::{
     AppClock, Apps, Caller, Installed, Invocation, InvokeError, MAX_RUNS_PAGE, Trial, TrialState,

@@ -11,7 +11,10 @@ export type PushTarget = { kind: "session"; route: PushRoute } | { kind: "inbox"
 
 /** The id of the push that tells something waits in the inbox for review. */
 export const REVIEW_PUSH_ID = "review"
+/** What the id of the push of an app's notification starts with, before the app's name. */
+export const APP_PUSH_ID_PREFIX = "app:"
 const SESSION_PATH = /^\/n\/([^/]+)\/s\/([^/]+)$/
+const APP_PATH = /^\/app\/([a-z][a-z\d_]{0,31})$/
 const INBOX_PATH = "/inbox"
 const SCHEME = /^[a-z][a-z\d+.-]*:\/\//i
 const INVALID_SEGMENT = /[/?#\\\u0000-\u001f]/
@@ -46,4 +49,18 @@ export function alertTarget(alert: unknown): PushTarget | null {
   const target = pushTarget(url)
   if (target?.kind === "inbox") return id === REVIEW_PUSH_ID ? target : null
   return target?.route.session === id ? target : null
+}
+
+/** The app whose page a push's url opens. */
+export function pushApp(value: string): string | null {
+  return APP_PATH.exec(pushPath(value))?.[1] ?? null
+}
+
+/** The app whose notification a push carries, unless it is not one the server sends. */
+export function appAlert(alert: unknown): string | null {
+  if (typeof alert !== "object" || alert === null) return null
+  const { id, title, body, url } = alert as Record<string, unknown>
+  if (typeof id !== "string" || typeof url !== "string" || typeof title !== "string" || typeof body !== "string") return null
+  const app = pushApp(url)
+  return app && id.startsWith(`${APP_PUSH_ID_PREFIX}${app}:`) ? app : null
 }
