@@ -193,7 +193,7 @@ The status bar shows `[hooks · N]` while N hooks are armed. It turns amber whil
 
 Hooks keep their data in `caudra.db` in the [state directory](/docs/configuration/#directory-layout), per session: each registration with its args and state, and each firing with its event, its actions, and its state change. Each hook keeps its newest 100 finished firings.
 
-Resuming a session restores its hooks, their state, their waiting events, and their queued messages. Firings that were running when Caudra stopped end as `interrupted`. Schedules and limit windows keep their marks, so a restart repeats no schedule occurrence. [Moving a session](/docs/sessions/#moving-sessions-to-another-directory) to another directory is refused while a firing runs.
+Resuming a session restores its hooks, their state, their waiting events, and their queued messages. Firings that were running when Caudra stopped end as `interrupted`. Caudra delivers each queued message and goal once, across restarts. A notification shows when the handler calls `notify`, so one sent just before a crash can be lost. Schedules and limit windows keep their marks, so a restart repeats no schedule occurrence. [Moving a session](/docs/sessions/#moving-sessions-to-another-directory) to another directory is refused while a firing runs.
 
 ## Autopilot
 

@@ -80,7 +80,7 @@ These functions act:
 
 - `message(text, { delivery?, expires? })` queues trusted text for the session's model. With `delivery: "settled"`, the default, it starts a turn once the session settles. With `"guide"`, it joins a running turn.
 - `set_goal(condition, { replace?, continuation_limit?, expires? })` sets the session's goal and queues its first turn.
-- `notify(text)` shows a desktop or terminal notification.
+- `notify(text)` shows a desktop or terminal notification at once. Unlike a message, it is not queued, so a crash right after the call can lose it.
 - `log(...parts)` writes a line to the hook's log.
 - `now()` returns the firing's clock in the hook's time zone, with `date`, `weekday`, `hour`, and `minute`.
 - `git_compare(base)` compares the current branch with the local branch `base`: `ahead`, `behind`, `head`, `base_head`, and any merge or rebase in progress. It returns `null` outside a repository.
