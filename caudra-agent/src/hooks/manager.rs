@@ -32,8 +32,8 @@ use caudra_hooks::snapshot::{
 use caudra_hooks::spec::{HookKind, HookSpec};
 use caudra_storage::StateDir;
 use caudra_storage::hooks::{
-    FiringError as StoredFiringError, HookActionEnd, HookFiringEnd, NewHookAction, NewHookFiring,
-    StateCommit,
+    FiringError as StoredFiringError, HookActionEnd, HookDisarm, HookFiringEnd, NewHookAction,
+    NewHookFiring, StateCommit,
 };
 use caudra_storage::id::{FiringId, SessionId};
 use caudra_storage::sessions::StoredHookControls;
@@ -62,7 +62,7 @@ use super::registry;
 use super::reminder::{pause_cause, quoted};
 use super::restore::{self, Restored};
 use super::store::{
-    BindingMarks, Disarm, HookStore, Mirrored, PendingFiring, QueuedDelivery,
+    BindingMarks, HookStore, Mirrored, PendingFiring, QueuedDelivery,
     session_controls,
 };
 use super::work_finished::{self, WorkRoute, WorkWatch};
@@ -685,9 +685,9 @@ impl Manager {
                     let cause = match &error {
                         HookError::Refused { reason, .. } if reason.starts_with(ARMED_UNDER) => {
                             self.unapproved.insert(name.clone(), reason.clone());
-                            Disarm::Unapproved(reason.clone())
+                            HookDisarm::Unapproved(reason.clone())
                         }
-                        _ => Disarm::Request,
+                        _ => HookDisarm::Request,
                     };
                     if let Err(error) = self.shared.store.disarm(name.clone(), cause).await {
                         warn!(
@@ -1277,8 +1277,14 @@ impl Manager {
     }
 
     async fn disarm(&mut self, name: &str, cause: &str) -> Result<HookSnapshot, HookError> {
-        self.unapproved.remove(name);
-        let was_armed = self.take_down(name, Disarm::Request).await?;
+        let stopped = self.unapproved.remove(name).is_some();
+        let was_armed = self.take_down(name, HookDisarm::Request).await?;
+        if stopped && !was_armed {
+            self.shared
+                .store
+                .disarm(name.to_owned(), HookDisarm::Request)
+                .await?;
+        }
         let result = self.publish(name);
         if was_armed && result.is_some() {
             self.shared
@@ -1301,7 +1307,7 @@ impl Manager {
             .cloned()
             .collect();
         for name in due {
-            if let Err(error) = self.take_down(&name, Disarm::Expiry).await {
+            if let Err(error) = self.take_down(&name, HookDisarm::Expiry).await {
                 warn!(session = %self.shared.session_id, hook = name, %error, "expired hook not disarmed");
                 continue;
             }
@@ -1320,8 +1326,8 @@ impl Manager {
 
     /// Stops `name`'s firings and drops what it still has waiting, then disarms its binding,
     /// keeping the expiry when its `cause` is one. Answers whether it was armed.
-    async fn take_down(&mut self, name: &str, cause: Disarm) -> Result<bool, HookError> {
-        let expired = cause == Disarm::Expiry;
+    async fn take_down(&mut self, name: &str, cause: HookDisarm) -> Result<bool, HookError> {
+        let expired = cause == HookDisarm::Expiry;
         let reason = if expired { EXPIRED } else { DISARMED };
         self.parked.retain(|parked| parked.entry.meta.name != name);
         let was_armed = match self.armed.remove(name) {
@@ -2783,7 +2789,7 @@ impl Manager {
             return;
         }
         match self
-            .take_down(name, Disarm::Unapproved(reason.to_owned()))
+            .take_down(name, HookDisarm::Unapproved(reason.to_owned()))
             .await
         {
             Ok(_) => {
@@ -3163,6 +3169,8 @@ state.seen = seen;"#;
     const UNBOUND: &str = "an armed hook must have a binding with state";
     const STOPS_AT_ONCE: &str =
         "a hook armed under Yolo must stop once Yolo ends, before any event";
+    const DISARM_CLEARS_STOP: &str =
+        "disarming a hook that needs approval must clear the stop across a restart";
     const NOT_A_TRACE: &str = "a firing request must answer with its trace";
     const SHUTDOWN_WAITS: &str = "shutdown must wait for the held firing";
     const NO_STORAGE: &str = "a refused runtime must not create its state directory";
@@ -4724,6 +4732,44 @@ state.seen = seen;"#
     }
 
     #[test]
+    fn disarming_a_hook_that_needs_approval_clears_it_for_good() {
+        smol::block_on(async {
+            let fixture = Fixture::new();
+            fixture.script(COURIER, &[IDLE], &[], &message_body());
+            let rules = Arc::new(Rules::default());
+            let live = under(&fixture, &rules).await;
+            tool_arm(
+                &live.handle,
+                fixture.arming(COURIER, None),
+                Some(DECISION_SOURCE_YOLO),
+            )
+            .await
+            .unwrap();
+            rules.set(ArmStanding::Asks);
+
+            let disarmed = live
+                .handle
+                .request(HookRequest::Disarm {
+                    name: COURIER.into(),
+                })
+                .await;
+            live.stop().await;
+            let restored = under(&fixture, &rules).await;
+
+            assert!(
+                matches!(&disarmed, Ok(HookResponse::Hook(hook)) if hook.availability == Availability::Available),
+                "{disarmed:?}"
+            );
+            assert_eq!(
+                restored.snapshot(COURIER).availability,
+                Availability::Available,
+                "{DISARM_CLEARS_STOP}"
+            );
+            restored.stop().await;
+        });
+    }
+
+    #[test]
     fn an_approval_covers_only_the_registration_it_approved() {
         smol::block_on(async {
             let fixture = Fixture::new();
@@ -5675,8 +5721,14 @@ if (event.trigger !== "armed") {{ await message("{MESSAGE}"); }}"#
                 fixture.script(name, &[ARMED], &[], &message_body());
             }
             let live = fixture.spawn(&[COURIER, LATCH]).await;
-            for name in [COURIER, LATCH] {
-                live.firing(name, FiringStatus::Completed).await;
+            let mut completed = HashSet::new();
+            while completed.len() < 2 {
+                if let HookEvent::Firing { firing, .. } =
+                    live.events.recv_async().await.expect(EVENTS_CLOSED)
+                    && firing.status == FiringStatus::Completed
+                {
+                    completed.insert(firing.hook);
+                }
             }
 
             live.signal(SessionSignal::Pause {

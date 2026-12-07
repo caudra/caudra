@@ -101,6 +101,7 @@ CREATE TABLE hook_bindings (
         + length(CAST(registration AS BLOB)) + length(CAST(authorization AS BLOB))
         + length(CAST(args AS BLOB)) + length(CAST(state AS BLOB)) + length(CAST(limiter AS BLOB))
         + length(CAST(schedule AS BLOB)) + length(CAST(work_cursor AS BLOB))
+        + coalesce(length(CAST(stopped AS BLOB)), 0)
     ) STORED,
     args             TEXT NOT NULL CHECK(json_valid(args)),
     authorization    TEXT NOT NULL CHECK(json_valid(authorization)),
@@ -365,13 +366,13 @@ pub struct HookBindingRow {
 }
 
 /// What disarmed a binding.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HookDisarm<'a> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HookDisarm {
     Request,
     /// Its `expires` lifetime ran out.
     Expiry,
     /// It was armed without a person and nothing settles that arming anymore, for this reason.
-    Unapproved(&'a str),
+    Unapproved(String),
 }
 
 /// How a session arms a hook. Arming again replaces these and keeps
@@ -712,7 +713,7 @@ impl SessionDatabase {
         &self,
         session_id: SessionId,
         hook: &str,
-        cause: HookDisarm<'_>,
+        cause: HookDisarm,
     ) -> Result<(), SessionError> {
         let (expired, stopped) = match cause {
             HookDisarm::Request => (false, None),
@@ -2603,9 +2604,9 @@ mod tests {
 
     #[test_case(HookDisarm::Expiry, Some(EXPIRES_MS), None; "by_its_expiry")]
     #[test_case(HookDisarm::Request, None, None; "by_hand")]
-    #[test_case(HookDisarm::Unapproved(STOPPED), None, Some(STOPPED); "for_lost_approval")]
+    #[test_case(HookDisarm::Unapproved(STOPPED.into()), None, Some(STOPPED); "for_lost_approval")]
     fn a_disarm_keeps_only_what_its_cause_reads_back_as(
-        cause: HookDisarm<'_>,
+        cause: HookDisarm,
         kept: Option<u64>,
         stopped: Option<&str>,
     ) {

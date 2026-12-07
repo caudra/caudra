@@ -81,15 +81,6 @@ pub struct BindingRecord {
     pub stopped: Option<String>,
 }
 
-/// What disarms a binding, as [`HookStore::disarm`] stores it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Disarm {
-    Request,
-    Expiry,
-    /// Armed without a person, nothing settles it that way anymore, for this reason.
-    Unapproved(String),
-}
-
 /// Marks to save; `None` keeps the stored one.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BindingMarks {
@@ -270,13 +261,8 @@ impl HookStore {
 
     /// Disarms `name`, keeping its expiry when that is what disarmed it, and why when it lost
     /// its approval.
-    pub async fn disarm(&self, name: String, cause: Disarm) -> Result<(), HookError> {
+    pub async fn disarm(&self, name: String, cause: HookDisarm) -> Result<(), HookError> {
         self.call(move |worker| {
-            let cause = match &cause {
-                Disarm::Request => HookDisarm::Request,
-                Disarm::Expiry => HookDisarm::Expiry,
-                Disarm::Unapproved(reason) => HookDisarm::Unapproved(reason),
-            };
             worker
                 .database
                 .disarm_hook(worker.session_id, &name, cause)
@@ -1191,7 +1177,7 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            store.disarm(NAME.into(), Disarm::Request).await.unwrap();
+            store.disarm(NAME.into(), HookDisarm::Request).await.unwrap();
             let edited = store.load_binding(NAME.into()).await.unwrap().unwrap();
 
             assert_eq!(fresh.binding, binding());
