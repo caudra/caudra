@@ -43,6 +43,10 @@ const TOKEN = "BENNY_SLACK_BOT_TOKEN";
 const HISTORY_URL = "https://slack.com/api/conversations.history";
 const REPLIES_URL = "https://slack.com/api/conversations.replies";
 const PAGE_LIMIT = 100;
+/** The pages of one Slack listing a run reads. */
+const MAX_PAGES = 5;
+const DEFAULT_RETRY_SECONDS = 60;
+const MAX_RETRY_SECONDS = 3600;
 const DEFAULT_CONFIG_PATH = ".caudra/benny/configuration.yaml";
 const DEFAULT_LOOKBACK_HOURS = 24;
 const SECONDS_PER_HOUR = 3600;
@@ -58,6 +62,10 @@ const NOT_CONFIGURED = "not configured: call benny.configure first";
 
 const CONFIG = "config";
 const CURSOR = "triage/cursor";
+/** While a backlog is longer than one run reads, the post triage reads before, oldest first. */
+const BACKLOG = "triage/before";
+/** When Slack allows the next request, unix milliseconds, after it refused one for the rate limit. */
+const RETRY_AT = "slack/retry_at";
 const THREADS = "reproduce/threads";
 const SESSIONS = "sessions/";
 
@@ -129,6 +137,7 @@ export async function configure(input: ConfigureInput, ctx: AppContext) {
   await ctx.state.put(CONFIG, config);
   if (moved) {
     await ctx.state.put(CURSOR, slackTs(now));
+    await ctx.state.delete(BACKLOG);
     await ctx.state.delete(THREADS);
   }
   return config;
@@ -147,16 +156,41 @@ export async function status(_input: {}, ctx: AppContext) {
   };
 }
 
-/** Opens one triage session per new top-level report, oldest first, and moves the cursor past it. */
+/** Slack refused a request for the rate limit and allows the next one at `until`. */
+class RateLimited extends Error {
+  until: number;
+  constructor(until: number) {
+    super(`Slack rate limited the app until ${new Date(until).toISOString()}`);
+    this.until = until;
+  }
+}
+
 export async function on_triage(_event: ScheduleEvent, ctx: AppContext) {
+  return withinRateLimit(ctx, () => triage(ctx));
+}
+
+export async function on_reproduce(event: ScheduleEvent, ctx: AppContext) {
+  return withinRateLimit(ctx, () => reproduce(event, ctx));
+}
+
+/**
+ * Opens one triage session per new top-level report, oldest first, and moves the cursor past it.
+ * When more posts arrived than one run reads, it first reads back toward the cursor over later runs.
+ */
+async function triage(ctx: AppContext): Promise<string> {
   const config = await ctx.state.get<Config>(CONFIG);
   if (config === undefined) return NOT_CONFIGURED;
   const cursor = (await ctx.state.get<string>(CURSOR)) ?? slackTs(config.since);
-  const history = await slack(ctx, HISTORY_URL, { channel: config.channel, oldest: cursor, limit: PAGE_LIMIT });
-  if (history.has_more === true) {
-    ctx.log(`more than ${PAGE_LIMIT} posts arrived since the last poll, and only the newest were read`);
+  const before = await ctx.state.get<string>(BACKLOG);
+  const query: Record<string, string | number> = { channel: config.channel, oldest: cursor, limit: PAGE_LIMIT };
+  if (before !== undefined) query.latest = before;
+  const history = await everyPage(ctx, HISTORY_URL, query);
+  const posts = history.posts.sort((a, b) => Number(a.ts) - Number(b.ts));
+  if (!history.complete) {
+    if (posts.length === 0) throw new Error("Slack said it has more posts but sent none");
+    await ctx.state.put(BACKLOG, posts[0].ts);
+    return `more than ${MAX_PAGES * PAGE_LIMIT} posts since ${cursor}: read back to ${posts[0].ts}, and the next run reads further`;
   }
-  const posts = postsOf(history).sort((a, b) => Number(a.ts) - Number(b.ts));
   let next = cursor;
   let opened = 0;
   for (const post of posts) {
@@ -170,6 +204,8 @@ export async function on_triage(_event: ScheduleEvent, ctx: AppContext) {
     next = post.ts;
   }
   await ctx.state.put(CURSOR, next);
+  const backlogRead = posts.length === 0 || next === posts[posts.length - 1].ts;
+  if (before !== undefined && backlogRead) await ctx.state.delete(BACKLOG);
   return `${opened} new report(s) sent to triage`;
 }
 
@@ -177,15 +213,18 @@ export async function on_triage(_event: ScheduleEvent, ctx: AppContext) {
  * Reads the replies of the recent report threads it checked longest ago, and opens one session per
  * thread the triage identity marked `[benny:bug]` or `[benny:performance]`.
  */
-export async function on_reproduce(event: ScheduleEvent, ctx: AppContext) {
+async function reproduce(event: ScheduleEvent, ctx: AppContext): Promise<string> {
   const config = await ctx.state.get<Config>(CONFIG);
   if (config === undefined) return NOT_CONFIGURED;
   const now = Math.trunc(event.scheduled_for / MS_PER_SECOND);
   const oldest = Math.max(config.since, now - config.lookback_hours * SECONDS_PER_HOUR);
   let tracked = ((await ctx.state.get<Tracked[]>(THREADS)) ?? []).filter((known) => known.at >= oldest);
-  const history = await slack(ctx, HISTORY_URL, { channel: config.channel, oldest: slackTs(oldest), limit: PAGE_LIMIT });
+  const history = await everyPage(ctx, HISTORY_URL, { channel: config.channel, oldest: slackTs(oldest), limit: PAGE_LIMIT });
+  if (!history.complete) {
+    ctx.log(`more than ${MAX_PAGES * PAGE_LIMIT} posts in the lookback, and only the newest were read`);
+  }
   const candidates: Tracked[] = [];
-  for (const post of postsOf(history)) {
+  for (const post of history.posts) {
     if (!isReport(post, config) || typeof post.reply_count !== "number" || post.reply_count <= 0) continue;
     const known = tracked.find((entry) => entry.ts === post.ts);
     if (known?.decided !== undefined) continue;
@@ -193,9 +232,16 @@ export async function on_reproduce(event: ScheduleEvent, ctx: AppContext) {
   }
   candidates.sort((a, b) => a.checked - b.checked);
   let opened = 0;
+  let limited: RateLimited | undefined;
   for (const candidate of candidates.slice(0, MAX_THREADS)) {
     const entry: Tracked = { ts: candidate.ts, at: candidate.at, checked: now };
-    const verdict = await verdictOf(ctx, config, candidate.ts);
+    let verdict: string | undefined;
+    try {
+      verdict = await verdictOf(ctx, config, candidate.ts);
+    } catch (error) {
+      limited = error as RateLimited;
+      break;
+    }
     if (verdict === "other") {
       entry.decided = verdict;
     } else if (verdict !== undefined && opened < MAX_SESSIONS) {
@@ -214,6 +260,7 @@ export async function on_reproduce(event: ScheduleEvent, ctx: AppContext) {
     tracked.length = MAX_TRACKED;
   }
   await ctx.state.put(THREADS, tracked);
+  if (limited !== undefined) throw limited;
   return `${opened} triaged report(s) sent to reproduce`;
 }
 
@@ -243,17 +290,25 @@ function isReport(post: any, config: Config): boolean {
   return topLevel && post.subtype === undefined && post.bot_id === undefined && post.user !== config.triage_user;
 }
 
-/** The verdict marker the triage identity's latest reply in the thread carries. */
+/**
+ * The verdict marker the triage identity's latest reply in the thread carries, or `undefined` while
+ * it has none or the thread could not be read whole. Throws only `RateLimited`.
+ */
 async function verdictOf(ctx: AppContext, config: Config, ts: string): Promise<string | undefined> {
-  let answer: any;
+  let thread: Listing;
   try {
-    answer = await slack(ctx, REPLIES_URL, { channel: config.channel, ts, limit: PAGE_LIMIT });
+    thread = await everyPage(ctx, REPLIES_URL, { channel: config.channel, ts, limit: PAGE_LIMIT });
   } catch (error) {
+    if (error instanceof RateLimited) throw error;
     ctx.log(`could not read thread ${ts}: ${(error as Error).message}`);
     return undefined;
   }
+  if (!thread.complete) {
+    ctx.log(`thread ${ts} has more than ${MAX_PAGES * PAGE_LIMIT} replies, so its verdict stays open`);
+    return undefined;
+  }
   let verdict: string | undefined;
-  for (const reply of postsOf(answer)) {
+  for (const reply of thread.posts) {
     if (reply.user !== config.triage_user || reply.ts === ts || typeof reply.text !== "string") continue;
     verdict = VERDICTS.find((kind) => reply.text.includes(`[benny:${kind}]`)) ?? verdict;
   }
@@ -272,14 +327,57 @@ async function commission(ctx: AppContext, prompt: string, config: Config, model
   }
 }
 
+/** Runs `run` unless Slack's rate limit still holds, and records the limit when Slack refuses a request for it. */
+async function withinRateLimit(ctx: AppContext, run: () => Promise<string>): Promise<string> {
+  const retryAt = await ctx.state.get<number>(RETRY_AT);
+  if (retryAt !== undefined && ctx.now() < retryAt) {
+    return `waiting for Slack's rate limit until ${new Date(retryAt).toISOString()}`;
+  }
+  if (retryAt !== undefined) await ctx.state.delete(RETRY_AT);
+  try {
+    return await run();
+  } catch (error) {
+    if (!(error instanceof RateLimited)) throw error;
+    await ctx.state.put(RETRY_AT, error.until);
+    return error.message;
+  }
+}
+
+/** The posts of a Slack listing, and whether they are all of it. */
+interface Listing {
+  posts: any[];
+  complete: boolean;
+}
+
+/** The posts of up to `MAX_PAGES` pages of a Slack listing, following its `next_cursor`. */
+async function everyPage(ctx: AppContext, url: string, query: Record<string, string | number>): Promise<Listing> {
+  const posts: any[] = [];
+  let cursor: string | undefined;
+  for (let page = 0; page < MAX_PAGES; page += 1) {
+    const answer = await slack(ctx, url, cursor === undefined ? query : { ...query, cursor });
+    posts.push(...postsOf(answer));
+    cursor = answer.response_metadata?.next_cursor;
+    if (answer.has_more !== true || typeof cursor !== "string" || cursor === "") return { posts, complete: true };
+  }
+  return { posts, complete: false };
+}
+
 async function slack(ctx: AppContext, url: string, query: Record<string, string | number>): Promise<any> {
   const response = await ctx.http({ url, query, bearer: TOKEN });
+  if (response.status === 429) throw new RateLimited(retryAt(response, ctx.now()));
   const answer = response.json;
   if (response.status !== 200 || answer?.ok !== true) {
     const code = typeof answer?.error === "string" ? answer.error : "no error code";
     throw new Error(`Slack ${url.slice(url.lastIndexOf("/") + 1)} answered ${response.status}: ${code}`);
   }
   return answer;
+}
+
+/** When Slack's `Retry-After` allows the next request, at most `MAX_RETRY_SECONDS` from `now`. */
+function retryAt(response: HttpResponse, now: number): number {
+  const after = Number(response.headers["retry-after"]);
+  const seconds = after > 0 ? Math.min(after, MAX_RETRY_SECONDS) : DEFAULT_RETRY_SECONDS;
+  return now + seconds * MS_PER_SECOND;
 }
 
 function slackTs(seconds: number): string {

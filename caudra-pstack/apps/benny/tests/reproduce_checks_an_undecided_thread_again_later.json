@@ -23,7 +23,7 @@
         "method": "GET",
         "url": "https://slack.com/api/conversations.replies?channel=C0123456789&limit=100&ts=1767210000.000100"
       },
-      "response": { "status": 429, "json": { "ok": false, "error": "ratelimited" } }
+      "response": { "status": 500, "json": { "ok": false, "error": "internal_error" } }
     }
   ],
   "expect": {

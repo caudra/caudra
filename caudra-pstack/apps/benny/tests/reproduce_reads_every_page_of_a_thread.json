@@ -1,0 +1,63 @@
+{
+  "trigger": "reproduce",
+  "state": {
+    "config": { "channel": "C0123456789", "triage_user": "U0123456789", "cwd": "/path/to/repository", "config_path": ".caudra/benny/configuration.yaml", "lookback_hours": 24, "since": 1767000000 }
+  },
+  "http": [
+    {
+      "request": { "method": "GET", "url": "https://slack.com/api/conversations.history?channel=C0123456789&limit=100&oldest=1767139200.000000" },
+      "response": {
+        "json": {
+          "ok": true,
+          "has_more": false,
+          "messages": [
+            { "ts": "1767210000.000100", "user": "UREPORTER01", "text": "Search hangs", "reply_count": 3 }
+          ]
+        }
+      }
+    },
+    {
+      "request": { "method": "GET", "url": "https://slack.com/api/conversations.replies?channel=C0123456789&limit=100&ts=1767210000.000100" },
+      "response": {
+        "json": {
+          "ok": true,
+          "has_more": true,
+          "messages": [
+            { "ts": "1767210000.000100", "user": "UREPORTER01", "text": "Search hangs" },
+            {
+              "ts": "1767211000.000100",
+              "user": "U0123456789",
+              "text": "[benny:bug]"
+            }
+          ],
+          "response_metadata": { "next_cursor": "bmV4dF90czoxNzY3" }
+        }
+      }
+    },
+    {
+      "request": { "method": "GET", "url": "https://slack.com/api/conversations.replies?channel=C0123456789&cursor=bmV4dF90czoxNzY3&limit=100&ts=1767210000.000100" },
+      "response": {
+        "json": {
+          "ok": true,
+          "has_more": false,
+          "messages": [
+            {
+              "ts": "1767212000.000100",
+              "user": "U0123456789",
+              "text": "Expected behaviour after all. [benny:other]"
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "expect": {
+    "result": "0 triaged report(s) sent to reproduce",
+    "commissions": [],
+    "state": {
+      "reproduce/threads": [
+        { "ts": "1767210000.000100", "at": 1767210000, "checked": 1767225600, "decided": "other" }
+      ]
+    }
+  }
+}

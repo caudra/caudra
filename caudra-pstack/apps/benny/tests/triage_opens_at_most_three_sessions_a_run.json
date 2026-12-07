@@ -20,7 +20,7 @@
       "response": {
         "json": {
           "ok": true,
-          "has_more": true,
+          "has_more": false,
           "messages": [
             { "ts": "1767224000.000400", "user": "UREPORTER04", "text": "four" },
             { "ts": "1767223000.000300", "user": "UREPORTER03", "text": "three" },

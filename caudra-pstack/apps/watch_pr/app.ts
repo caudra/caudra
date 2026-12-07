@@ -51,6 +51,15 @@ const MAX_WATCHED = 8;
 /** The most `ctx.notify` pushes in one run. */
 const MAX_NOTIFICATIONS = 3;
 const PER_PAGE = 100;
+/** The pages of check runs or reviews one poll reads. */
+const MAX_PAGES = 10;
+/** When GitHub allows the next request, unix milliseconds, after it refused one for the rate limit. */
+const RETRY_AT = "retry_at";
+const DEFAULT_RETRY_SECONDS = 60;
+const MAX_RETRY_SECONDS = 3600;
+const MS_PER_SECOND = 1000;
+/** The statuses of a message the hub took. */
+const ACCEPTED = ["delivered", "queued", "held"];
 const SHORT_SHA = 12;
 const SHA_PATTERN = /^[0-9a-f]{40}$/;
 const RUN_STATUSES = ["queued", "in_progress", "waiting", "requested", "pending"];
@@ -100,35 +109,55 @@ export async function watched(_input: {}, ctx: AppContext) {
   return (await ctx.state.list<Watch>(PREFIX)).map((entry) => entry.value);
 }
 
+/** GitHub refused a request for the rate limit and allows the next one at `until`. */
+class RateLimited extends Error {
+  until: number;
+  constructor(until: number) {
+    super(`GitHub rate limited the app until ${new Date(until).toISOString()}`);
+    this.until = until;
+  }
+}
+
 export async function on_poll(_event: ScheduleEvent, ctx: AppContext) {
+  const retryAt = await ctx.state.get<number>(RETRY_AT);
+  if (retryAt !== undefined && ctx.now() < retryAt) {
+    return `waiting for GitHub's rate limit until ${new Date(retryAt).toISOString()}`;
+  }
+  if (retryAt !== undefined) await ctx.state.delete(RETRY_AT);
   const entries = await ctx.state.list<Watch>(PREFIX, { limit: MAX_WATCHED });
   if (entries.length === 0) return "nothing watched";
   const outcomes: string[] = [];
   const pushed = { count: 0 };
   for (const { key, value } of entries) {
     let outcome: string;
+    let limited = false;
     try {
       outcome = await poll(key, value, ctx, pushed);
     } catch (error) {
       outcome = (error as Error).message;
+      if (error instanceof RateLimited) {
+        await ctx.state.put(RETRY_AT, error.until);
+        limited = true;
+      }
     }
     outcomes.push(`${value.repo}#${value.number}: ${outcome}`);
+    if (limited) break;
   }
   return outcomes.join("; ");
 }
 
 /**
  * Reads one pull request and messages its session when it changed since the last poll. A message
- * that fails leaves the state as it was, so the next poll tries again.
+ * the hub did not take leaves the state as it was, so the next poll tries again.
  */
 async function poll(key: string, watched: Watch, ctx: AppContext, pushed: { count: number }): Promise<string> {
   const name = `${watched.repo}#${watched.number}`;
-  const github = ctx.connections.github;
-  const pull = await github.request("GET", `repos/${watched.repo}/pulls/${watched.number}`);
+  const pull = await get(ctx, `repos/${watched.repo}/pulls/${watched.number}`);
   if (pull.status !== 200 || pull.json === undefined) return `GitHub answered ${pull.status}`;
   if (pull.json.merged === true || pull.json.state === "closed") {
     const ended = pull.json.merged === true ? "merged" : "closed";
-    await ctx.sessions.message(watched.session, `Pull request ${name} was ${ended}, so watch_pr stopped watching it.`);
+    const untold = await tell(ctx, watched.session, `Pull request ${name} was ${ended}, so watch_pr stopped watching it.`);
+    if (untold !== undefined) return `${ended}, but ${untold}`;
     await ctx.state.delete(key);
     if (pushed.count < MAX_NOTIFICATIONS) {
       await ctx.notify(`${name} was ${ended}.`, { title: `pull request ${ended}` });
@@ -138,45 +167,80 @@ async function poll(key: string, watched: Watch, ctx: AppContext, pushed: { coun
   }
   const head = pull.json.head?.sha;
   if (typeof head !== "string" || !SHA_PATTERN.test(head)) return "GitHub sent no head commit";
-  const checks = await github.request("GET", `repos/${watched.repo}/commits/${head}/check-runs`, {
-    query: { per_page: PER_PAGE },
-  });
-  if (checks.status !== 200 || checks.json === undefined) return `GitHub answered ${checks.status} for the check runs`;
-  const reviews = await github.request("GET", `repos/${watched.repo}/pulls/${watched.number}/reviews`, {
-    query: { per_page: PER_PAGE },
-  });
-  if (reviews.status !== 200 || !Array.isArray(reviews.json)) return `GitHub answered ${reviews.status} for the reviews`;
+  const runs = await everyPage(ctx, `repos/${watched.repo}/commits/${head}/check-runs`, "check runs", (json) => json?.check_runs);
+  if (typeof runs === "string") return runs;
+  const reviews = await everyPage(ctx, `repos/${watched.repo}/pulls/${watched.number}/reviews`, "reviews", (json) => json);
+  if (typeof reviews === "string") return reviews;
 
-  const signature = describe(pull.json, checks.json, reviews.json);
+  const signature = describe(pull.json, runs, reviews);
   const previous = watched.signature;
   if (previous === signature && watched.head === head) return "unchanged";
   if (previous !== undefined) {
     const [owner, repo] = watched.repo.split("/");
-    await ctx.sessions.message(
+    const untold = await tell(
+      ctx,
       watched.session,
       `Pull request ${name} changed on GitHub: head ${head.slice(0, SHORT_SHA)}, ${signature} (was ${previous}). ` +
         `In the \`code\` tool, run \`await pstack.watch_pr("--owner", "${owner}", "--repo", "${repo}", "--pr", "${watched.number}", "--status-only")\`, ` +
         "then act on its verdict as the drive mode of `pstack/poteto-mode/playbooks/babysit.md` says.",
     );
+    if (untold !== undefined) return `changed, but ${untold}`;
   }
   await ctx.state.put(key, { ...watched, signature, head });
   return previous === undefined ? "first state recorded" : "changed";
 }
 
+/** Sends `text` to the watching session, and says why when the hub did not take it. */
+async function tell(ctx: AppContext, session: string, text: string): Promise<string | undefined> {
+  const { status } = await ctx.sessions.message(session, text);
+  return ACCEPTED.includes(status) ? undefined : `the message was ${status}`;
+}
+
+/** A GET through the GitHub connection that throws `RateLimited` when GitHub refused it for the rate limit. */
+async function get(ctx: AppContext, path: string, query?: Record<string, number>): Promise<HttpResponse> {
+  const response = await ctx.connections.github.request("GET", path, query === undefined ? undefined : { query });
+  const limited =
+    response.status === 429 ||
+    (response.status === 403 && (response.headers["retry-after"] !== undefined || response.headers["x-ratelimit-remaining"] === "0"));
+  if (limited) throw new RateLimited(retryAt(response, ctx.now()));
+  return response;
+}
+
+/** When GitHub's answer allows the next request, at most `MAX_RETRY_SECONDS` from `now`. */
+function retryAt(response: HttpResponse, now: number): number {
+  const latest = now + MAX_RETRY_SECONDS * MS_PER_SECOND;
+  const after = Number(response.headers["retry-after"]);
+  if (after > 0) return Math.min(now + after * MS_PER_SECOND, latest);
+  const reset = Number(response.headers["x-ratelimit-reset"]) * MS_PER_SECOND;
+  if (reset > now) return Math.min(reset, latest);
+  return now + DEFAULT_RETRY_SECONDS * MS_PER_SECOND;
+}
+
+/** Every item of a listing GitHub pages, or why the read stopped. */
+async function everyPage(ctx: AppContext, path: string, what: string, itemsOf: (json: any) => unknown): Promise<any[] | string> {
+  const items: any[] = [];
+  for (let page = 1; page <= MAX_PAGES; page += 1) {
+    const answer = await get(ctx, path, { per_page: PER_PAGE, page });
+    const batch = answer.status === 200 ? itemsOf(answer.json) : undefined;
+    if (!Array.isArray(batch)) return `GitHub answered ${answer.status} for the ${what}`;
+    items.push(...batch);
+    if (batch.length < PER_PAGE) return items;
+  }
+  return `GitHub lists more than ${MAX_PAGES * PER_PAGE} ${what}`;
+}
+
 /** The pull request's state in names this app knows, so no text from GitHub reaches a message. */
-function describe(pull: any, checks: any, reviews: any[]): string {
+function describe(pull: any, runs: any[], reviews: any[]): string {
   const runCounts: Record<string, number> = {};
-  const runs: any[] = Array.isArray(checks.check_runs) ? checks.check_runs : [];
   for (const run of runs) {
     tally(runCounts, run?.status === "completed" ? oneOf(run.conclusion, CONCLUSIONS) : oneOf(run?.status, RUN_STATUSES));
   }
   const reviewCounts: Record<string, number> = {};
   for (const review of reviews) tally(reviewCounts, oneOf(review?.state, REVIEW_STATES));
-  const total = typeof checks.total_count === "number" ? checks.total_count : runs.length;
   return [
     `draft=${pull.draft === true}`,
     `mergeable=${oneOf(pull.mergeable_state, MERGEABLE_STATES)}`,
-    `checks=${total}`,
+    `checks=${runs.length}`,
     ...counted(runCounts),
     `reviews=${reviews.length}`,
     ...counted(reviewCounts),
