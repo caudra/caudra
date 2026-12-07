@@ -20,6 +20,7 @@ use ratatui::layout::{Position, Rect};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
+use unicode_width::UnicodeWidthStr;
 
 use crate::components::docs_link::DocsTopic;
 use crate::components::modal::Modal;
@@ -299,7 +300,8 @@ impl HooksModal {
         grab_scope!("hooks_modal", area);
         let theme = theme::current();
         let now = self.fixed_now.unwrap_or_else(now_ms);
-        let (lines, selected_row) = self.lines(now, &theme);
+        let width = Modal::inner_width(area.width, WIDTH_PERCENT).saturating_sub(H_PAD * 2);
+        let (lines, selected_row) = self.lines(now, width, &theme);
         let total = u16::try_from(lines.len()).unwrap_or(u16::MAX);
         let modal = Modal {
             title: TITLE,
@@ -328,15 +330,14 @@ impl HooksModal {
         popup
     }
 
-    /// Every line the modal draws, and the row of the selected hook.
-    fn lines(&self, now: i64, theme: &Theme) -> (Vec<Line<'static>>, Option<u16>) {
+    /// Every line the modal draws `width` columns wide, and the row of the selected hook.
+    fn lines(&self, now: i64, width: u16, theme: &Theme) -> (Vec<Line<'static>>, Option<u16>) {
         if self.booting {
             return (vec![dim(LOADING, theme)], None);
         }
         let mut lines = vec![session_line(&self.state, now, theme), Line::default()];
         if self.state.hooks.is_empty() {
             lines.push(dim(EMPTY, theme));
-            lines.push(dim(RULE, theme));
         }
         let mut selected_row = None;
         for (index, hook) in self.state.hooks.iter().enumerate() {
@@ -363,6 +364,7 @@ impl HooksModal {
             }
         }
         lines.push(Line::default());
+        lines.extend(word_wrapped(RULE, width).iter().map(|line| dim(line, theme)));
         lines.push(dim(FOOTER, theme));
         (lines, selected_row)
     }
@@ -395,6 +397,22 @@ impl Overlay for HooksModal {
 
 fn now_ms() -> i64 {
     Timestamp::now().as_millisecond()
+}
+
+/// `text` broken at spaces into lines at most `width` columns wide, where its words allow.
+fn word_wrapped(text: &str, width: u16) -> Vec<String> {
+    let width = usize::from(width);
+    let mut lines: Vec<String> = Vec::new();
+    for word in text.split(' ') {
+        match lines.last_mut() {
+            Some(line) if line.width() + 1 + word.width() <= width => {
+                line.push(' ');
+                line.push_str(word);
+            }
+            _ => lines.push(word.to_owned()),
+        }
+    }
+    lines
 }
 
 fn dim(text: &str, theme: &Theme) -> Line<'static> {
@@ -603,6 +621,7 @@ mod tests {
     use super::*;
 
     const NOW: i64 = 1_700_000_000_000;
+    const NARROW: u16 = 40;
     const NAME: &str = "standup";
     const STOPPED: &str = "needs approval: armed under yolo";
 
@@ -645,7 +664,7 @@ mod tests {
             }),
             None,
         );
-        let (lines, _) = modal.lines(NOW, &theme::current());
+        let (lines, _) = modal.lines(NOW, u16::MAX, &theme::current());
         lines
             .iter()
             .map(|line| line.to_string())
@@ -653,7 +672,7 @@ mod tests {
             .join("\n")
     }
 
-    #[test_case(Vec::new(), &[EMPTY, RULE]; "an_empty_list_states_the_rule")]
+    #[test_case(Vec::new(), &[EMPTY]; "an_empty_list_says_how_to_arm_one")]
     #[test_case(
         vec![hook(Availability::NeedsApproval { reason: STOPPED.into() })],
         &["idle, schedule", STOPPED, NEEDS_APPROVAL_HINT];
@@ -664,5 +683,28 @@ mod tests {
         for needle in expected {
             assert!(text.contains(needle), "{needle:?} missing from {text}");
         }
+    }
+
+    #[test_case(Vec::new(); "no_hooks")]
+    #[test_case(vec![hook(Availability::Available)]; "a_hook")]
+    fn the_rule_shows_whole_in_a_narrow_modal(hooks: Vec<HookSnapshot>) {
+        let mut modal = HooksModal::new();
+        modal.open(
+            Arc::new(HookState {
+                hooks,
+                ..HookState::default()
+            }),
+            None,
+        );
+
+        let (lines, _) = modal.lines(NOW, NARROW, &theme::current());
+
+        let rule: Vec<String> = lines
+            .iter()
+            .map(|line| line.to_string())
+            .filter(|line| !line.is_empty() && RULE.contains(line.as_str()))
+            .collect();
+        assert!(rule.iter().all(|line| line.width() <= usize::from(NARROW)));
+        assert_eq!(rule.join(" "), RULE);
     }
 }
