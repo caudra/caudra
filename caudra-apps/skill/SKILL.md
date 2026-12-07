@@ -304,6 +304,8 @@ A tool that is not `read_only` asks the user first, in a dialog that the page dr
 
 The UI runs in a sandboxed frame with an origin of its own. It cannot fetch from the network, use cookies or `localStorage`, read Caudra's storage or credentials, or reach the page around it, so keep data in `ctx.state` and read it through a tool. It can navigate its own frame, but the page then stops answering it until the user reloads the UI, so never navigate away. Uncaught errors appear in an error panel in the app's tab, where the user can reload the UI.
 
+A `<form>` works only when its `onSubmit` handler calls `event.preventDefault()` and then does the work, usually a `window.caudra.call`. The frame refuses to submit a form to a URL, including the default submit to the frame's own address, and the error panel says so. `alert`, `confirm`, and `prompt` do nothing in the frame. `confirm` returns `false`, `prompt` returns `null`, and the error panel names the call. Show messages and questions in the UI instead. The error panel also names a network request or a resource load that the frame's policy blocked.
+
 A call from the UI has no session, so a secret it sends comes from `[agent.shell_env] set` in the user's global config, else from the environment `caudra serve` started in.
 
 ### Components
@@ -312,7 +314,7 @@ A call from the UI has no session, so a secret it sends comes from `[agent.shell
 
 - Layout: `Stack` (a column, `gap` 0 to 8), `Row` (`gap`, `align`, `justify`, `wrap`), `Separator`.
 - Text: `Text` (`variant` `body`, `muted`, `small`, `title`, `heading`, or `code`, and `as` for the element), `Badge` (`variant`), `Label`.
-- Actions and forms: `Button` (`variant` `default`, `secondary`, `outline`, `ghost`, `destructive`, or `link`, and `size`), `Input`, `Textarea`, `Select`, `Checkbox`.
+- Actions and forms: `Button` (`variant` `default`, `secondary`, `outline`, `ghost`, `destructive`, or `link`, and `size`), `Input`, `Textarea`, `Select`, `Checkbox`. `Button` defaults to `type="button"`, so the button that submits a `<form>` needs `type="submit"`.
 - Containers: `Card`, `CardHeader`, `CardTitle`, `CardDescription`, `CardContent`, `CardFooter`, `Alert` (`variant`, `title`).
 - Tables: `Table`, `TableHeader`, `TableBody`, `TableRow`, `TableHead`, `TableCell`.
 - Feedback: `Spinner` (`label`), `ErrorBoundary` (`fallback`, `onError`).

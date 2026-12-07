@@ -748,7 +748,7 @@ fn framed(manifest: &Manifest, files: &str, nonce: &str) -> Response {
     let hash = STANDARD.encode(Sha256::digest(import_map.as_bytes()));
     let policies = [
         format!(
-            "sandbox allow-scripts; default-src 'none'; script-src 'nonce-{nonce}' {files}; style-src {files}; connect-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'"
+            "sandbox allow-scripts allow-forms; default-src 'none'; script-src 'nonce-{nonce}' {files}; style-src {files}; connect-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'"
         ),
         format!("script-src 'sha256-{hash}' {files}"),
     ];
@@ -1068,7 +1068,8 @@ mod tests {
     const SCRIPT_END: &str = "</script>";
     const HASH_SOURCE: &str = "'sha256-";
     const NONCE_SOURCE: &str = "'nonce-";
-    const FRAME_SANDBOX: &str = "sandbox allow-scripts;";
+    const FRAME_SANDBOX: &str = "sandbox allow-scripts allow-forms;";
+    const NO_FORM_ACTION: &str = "form-action 'none'";
     const CONFIRM_REASON: &str = "confirm";
     const REVISION_CHANGED_REASON: &str = "revision_changed";
     const INPUT_KIND_TOLD: &str = "input";
@@ -1350,6 +1351,7 @@ mod tests {
         assert!(confining.starts_with(FRAME_SANDBOX), "{confining}");
         assert!(confining.contains(NONCE_SOURCE), "{confining}");
         assert!(confining.contains("connect-src 'none'"), "{confining}");
+        assert!(confining.contains(NO_FORM_ACTION), "{confining}");
         assert!(confining.contains("frame-ancestors 'self'"), "{confining}");
         let map = import_map(&frame.body);
         let hash = STANDARD.encode(Sha256::digest(map.as_bytes()));

@@ -222,7 +222,7 @@ function AppFrame({ app, summary, shown, reload }: { app: string; summary: AppSu
             ref={element}
             src={url}
             title={app}
-            sandbox="allow-scripts"
+            sandbox="allow-scripts allow-forms"
             referrerPolicy="no-referrer"
             className="min-h-0 w-full flex-1 border-0"
             data-testid="app-frame"
