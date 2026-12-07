@@ -11,7 +11,7 @@ import { browserProjectKey } from "@/center/model"
 import { usePageVisible } from "#web/hooks/use-page-visible"
 import { useQuietState } from "#web/hooks/use-quiet-state"
 import type { NodeId } from "@/lib/node"
-import { useApp, type BrowserFallback } from "@/store"
+import { projectInstance, useApp, type BrowserFallback } from "@/store"
 import { useStore } from "zustand"
 import { createStore, type StoreApi } from "zustand/vanilla"
 import { errorMessage } from "@/lib/error-message"
@@ -95,7 +95,8 @@ export function useBrowserPage(
   onScreenshot: (message: ScreenshotMessage, shown: Tab | null) => void,
   onCreated: (page: string) => void
 ) {
-  const client = useMemo(() => browserFor(project, node), [project, node])
+  const instance = useApp((state) => projectInstance(state, node, project))
+  const client = useMemo(() => browserFor(project, node, instance), [project, node, instance])
   const visible = usePageVisible()
   const [status, setStatus] = useState<BrowserStatus | null>(null)
   const install = useApp((state) => state.browserNews[browserProjectKey(node, project)]?.install ?? null)

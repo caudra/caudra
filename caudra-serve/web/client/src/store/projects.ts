@@ -17,6 +17,12 @@ export function projectsOf(state: Pick<ProjectsState, "projectTree" | "nodeProje
   return node === SELF_NODE ? state.projectTree : (state.nodeProjects[node] ?? null)
 }
 
+/** The instance that listed project `project` on `node`, which serves its
+ * browser: none on the server's own node or while the project is unlisted. */
+export function projectInstance(state: Pick<ProjectsState, "projectTree" | "nodeProjects">, node: NodeId, project: string): string | undefined {
+  return projectsOf(state, node)?.find((listed) => listed.id === project)?.instance
+}
+
 /** Every machine's listed projects, the server's own first. */
 export function everyProject(state: AppState): Project[] {
   return [SELF_NODE, ...remoteMachines(state).map((machine) => machine.id)].flatMap((node) => projectsOf(state, node) ?? [])

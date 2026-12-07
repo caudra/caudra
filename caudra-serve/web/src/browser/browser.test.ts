@@ -8,10 +8,13 @@ import {
   domInputErrorSchema, domTargetSchema, frameHeaderSchema, installProgressSchema, installRequestSchema, portSchema,
   regionHeaderSchema, runStepStatusSchema, serverMessageSchema, setExtensionsSchema, setFilterListsSchema, statusSchema,
 } from "@/browser/schema"
+import { nodeIdSchema } from "@/lib/node"
 
 const PROJECT = "p 1"
 const TAB = "tab_github-pulls"
 const HOST = "caudra.test:4111"
+const LINKED_NODE = nodeIdSchema.parse("r".repeat(43))
+const INSTANCE = "tui 1"
 const JPEG = [0xff, 0xd8, 0xff, 0xd9]
 const HEADER_LENGTH_BYTES = 4
 
@@ -103,6 +106,18 @@ describe("browser client", () => {
       { path: "/api/n/self/browser/p%201/devtools-ticket", body: { tab: TAB } },
     ])
     expect(frontend).toBe(`${golden.devtoolsTicketReply.frontend}?wss=${HOST}${golden.devtoolsTicketReply.socket}`)
+  })
+
+  test("asks the instance that listed the project on a linked machine", async () => {
+    const sent: string[] = []
+    const client = browserClient(PROJECT, async (path) => {
+      sent.push(path)
+      return Response.json(golden.status)
+    }, { protocol: "https:", host: HOST }, LINKED_NODE, INSTANCE)
+
+    await client.status()
+
+    expect(sent).toEqual([`/api/n/${LINKED_NODE}/browser/p%201/status?instance=tui+1`])
   })
 
   test("lists and makes profiles on the node and gives one to the project", async () => {
