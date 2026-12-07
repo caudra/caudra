@@ -809,7 +809,7 @@ impl Dialer {
                     .services
                     .contains(&LinkService::Mail)
             })
-            .and_then(|mail| mail.open(hub, &link, self.hello.instance.to_string()));
+            .map(|mail| mail.open(hub, &link, self.hello.instance.to_string()));
         let syncing = self.memory.as_ref().and_then(|memory| {
             memory.open(hub, &link, self.hello.instance.to_string(), &self.policy)
         });
@@ -888,8 +888,9 @@ impl Dialer {
             let _ = driven.await;
         }
         serving.abort();
-        for task in [mailing, syncing].into_iter().flatten() {
-            task.abort();
+        drop(mailing);
+        if let Some(syncing) = syncing {
+            syncing.abort();
         }
         end
     }

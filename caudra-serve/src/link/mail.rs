@@ -5,7 +5,7 @@
 
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use caudra_agent::peers::PeerHost;
 use caudra_agent::peers::hub::{
@@ -23,6 +23,7 @@ use futures_lite::future;
 use futures_lite::io::{AsyncRead, AsyncWrite, split};
 use futures_util::FutureExt;
 use futures_util::future::BoxFuture;
+use tokio::runtime::Handle;
 use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinHandle;
 
@@ -247,56 +248,129 @@ async fn serve_mail(router: HubRouter, node: SenderNode, channel: Channel, contr
 
 /// A process's way to the hub that holds its machine's mail: the hub
 /// `[link] mail_hub` names, else the server of this machine while it links
-/// there, else the only hub it links to.
+/// there, else the only paired hub it links to. The mail channel moves as
+/// links to those hubs open and end.
 pub(crate) struct NodeMail {
     host: PeerHost,
     named: Option<String>,
-    hub: Mutex<Option<Hub>>,
+    runtime: Handle,
+    routes: Mutex<MailRoutes>,
+}
+
+#[derive(Default)]
+struct MailRoutes {
+    selected: Vec<Hub>,
+    linked: Vec<MailRoute>,
+    carrying: Option<(Hub, JoinHandle<()>)>,
+}
+
+#[derive(Clone)]
+struct MailRoute {
+    hub: Hub,
+    link: Link,
+    controller: String,
+}
+
+/// A link that may carry the mail, from [`NodeMail::open`] until it drops.
+pub(crate) struct MailTurn<'a> {
+    mail: &'a NodeMail,
+    hub: Hub,
+}
+
+impl Drop for MailTurn<'_> {
+    fn drop(&mut self) {
+        let mut routes = self.mail.routes();
+        routes.linked.retain(|route| route.hub != self.hub);
+        self.mail.reroute(&mut routes);
+    }
 }
 
 impl NodeMail {
-    pub(crate) fn new(host: PeerHost, named: Option<String>) -> Self {
+    pub(crate) fn new(host: PeerHost, named: Option<String>, runtime: Handle) -> Self {
         Self {
             host,
             named,
-            hub: Mutex::default(),
+            runtime,
+            routes: Mutex::default(),
         }
     }
 
-    /// Picks the hub of `hubs`, every hub the process links to now, that
-    /// holds its mail, logging which key to set when none fits.
+    /// Takes `hubs`, every hub the process links to now, as those that may
+    /// hold its mail.
     pub(crate) fn choose(&self, hubs: &[Hub]) {
-        let chosen = mail_hub(hubs, self.named.as_deref());
-        if let Err(reason) = &chosen {
-            tracing::warn!(named = ?self.named, reason, "messaging has no hub");
-        }
-        *self.hub.lock().unwrap_or_else(PoisonError::into_inner) = chosen.ok().flatten().cloned();
+        let mut routes = self.routes();
+        routes.selected = hubs.to_vec();
+        self.reroute(&mut routes);
     }
 
-    /// Opens the mail channel over `link`, a link to `hub` just made, when
-    /// `hub` holds this machine's mail. The channel's host sends through it
-    /// until the task ends with it.
-    pub(crate) fn open(
-        &self,
-        hub: &Hub,
-        link: &Link,
-        controller: String,
-    ) -> Option<JoinHandle<()>> {
-        let holds = self
-            .hub
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .as_ref()
-            == Some(hub);
-        holds.then(|| tokio::spawn(link_mail(link.clone(), self.host.clone(), controller)))
+    /// Takes `link`, a link to `hub` just made, as one the mail channel may
+    /// go over until the answered turn drops.
+    pub(crate) fn open(&self, hub: &Hub, link: &Link, controller: String) -> MailTurn<'_> {
+        let mut routes = self.routes();
+        routes.linked.push(MailRoute {
+            hub: hub.clone(),
+            link: link.clone(),
+            controller,
+        });
+        self.reroute(&mut routes);
+        MailTurn {
+            mail: self,
+            hub: hub.clone(),
+        }
+    }
+
+    fn routes(&self) -> MutexGuard<'_, MailRoutes> {
+        self.routes.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Opens the mail channel over the link to the hub that holds the mail
+    /// now, closing the one to any other, and logs which key to set when no
+    /// hub fits.
+    fn reroute(&self, routes: &mut MailRoutes) {
+        let local_linked = routes
+            .linked
+            .iter()
+            .any(|route| !matches!(route.hub, Hub::Paired { .. }));
+        let holder = match mail_hub(&routes.selected, self.named.as_deref(), local_linked) {
+            Ok(holder) => holder,
+            Err(reason) => {
+                tracing::warn!(named = ?self.named, reason, "messaging has no hub");
+                None
+            }
+        };
+        let route =
+            holder.and_then(|holder| routes.linked.iter().find(|route| route.hub == *holder));
+        let carried = routes.carrying.as_ref().map(|(hub, _)| hub);
+        if carried == route.map(|route| &route.hub) {
+            return;
+        }
+        let route = route.cloned();
+        if let Some((_, task)) = routes.carrying.take() {
+            task.abort();
+        }
+        routes.carrying = route.map(
+            |MailRoute {
+                 hub,
+                 link,
+                 controller,
+             }| {
+                tracing::info!(%hub, "messaging sends through this hub");
+                let task = self
+                    .runtime
+                    .spawn(link_mail(link, self.host.clone(), controller));
+                (hub, task)
+            },
+        );
     }
 }
 
 /// The hub of `hubs` that holds the mail, `None` for none at all, or why
-/// none fits.
+/// none fits: the one `named` names, else the server of this machine while
+/// `local_runs` or no paired hub is left, else the only paired hub.
 pub(super) fn mail_hub<'a>(
     hubs: &'a [Hub],
     named: Option<&str>,
+    local_runs: bool,
 ) -> Result<Option<&'a Hub>, &'static str> {
     if let Some(name) = named {
         return hubs
@@ -305,10 +379,15 @@ pub(super) fn mail_hub<'a>(
             .map(Some)
             .ok_or(MAIL_HUB_UNKNOWN);
     }
-    if let Some(local) = hubs.iter().find(|hub| !matches!(hub, Hub::Paired { .. })) {
+    let (paired, local): (Vec<&Hub>, Vec<&Hub>) = hubs
+        .iter()
+        .partition(|hub| matches!(hub, Hub::Paired { .. }));
+    if let Some(local) = local.first()
+        && (local_runs || paired.is_empty())
+    {
         return Ok(Some(local));
     }
-    match hubs {
+    match paired[..] {
         [] => Ok(None),
         [only] => Ok(Some(only)),
         _ => Err(MAIL_HUB_AMBIGUOUS),
@@ -449,21 +528,52 @@ mod tests {
     ) {
         let hubs: Vec<Hub> = hubs.iter().map(|name| paired(name)).collect();
         let expected = expected.map(|hub| hub.map(paired));
-        assert_eq!(mail_hub(&hubs, named).map(|hub| hub.cloned()), expected);
+        assert_eq!(
+            mail_hub(&hubs, named, false).map(|hub| hub.cloned()),
+            expected
+        );
     }
 
     #[test]
     fn a_hub_is_named_by_its_id_too() {
         let hubs = [paired(FIRST), paired(SECOND)];
-        assert_eq!(mail_hub(&hubs, Some(&id_of(SECOND))), Ok(Some(&hubs[1])));
+        assert_eq!(
+            mail_hub(&hubs, Some(&id_of(SECOND)), false),
+            Ok(Some(&hubs[1]))
+        );
     }
 
     #[cfg(unix)]
     #[test]
-    fn the_server_of_this_machine_holds_the_mail_unless_named() {
+    fn the_running_server_of_this_machine_holds_the_mail_unless_named() {
         let local = Hub::Local(LOCAL_SOCKET.into());
         let hubs = [paired(FIRST), local.clone()];
-        assert_eq!(mail_hub(&hubs, None), Ok(Some(&local)));
-        assert_eq!(mail_hub(&hubs, Some(FIRST)), Ok(Some(&hubs[0])));
+        assert_eq!(mail_hub(&hubs, None, true), Ok(Some(&local)));
+        assert_eq!(mail_hub(&hubs, Some(FIRST), true), Ok(Some(&hubs[0])));
+    }
+
+    #[cfg(unix)]
+    #[test_case(&[FIRST], false, Ok(Some(FIRST)); "the_only_paired_hub_while_no_server_runs")]
+    #[test_case(&[FIRST, SECOND], false, Err(MAIL_HUB_AMBIGUOUS); "several_paired_hubs_while_no_server_runs")]
+    #[test_case(&[], false, Ok(Some(LOCAL_SOCKET)); "the_server_to_come_without_paired_hubs")]
+    #[test_case(&[FIRST, SECOND], true, Ok(Some(LOCAL_SOCKET)); "the_running_server_over_several_paired_hubs")]
+    fn the_server_of_this_machine_holds_the_mail_only_while_it_runs(
+        paired_hubs: &[&str],
+        local_runs: bool,
+        expected: Result<Option<&str>, &str>,
+    ) {
+        let local = Hub::Local(LOCAL_SOCKET.into());
+        let mut hubs: Vec<Hub> = paired_hubs.iter().map(|name| paired(name)).collect();
+        hubs.push(local.clone());
+        let expected = expected.map(|hub| {
+            hub.map(|name| match name {
+                LOCAL_SOCKET => local.clone(),
+                name => paired(name),
+            })
+        });
+        assert_eq!(
+            mail_hub(&hubs, None, local_runs).map(|hub| hub.cloned()),
+            expected
+        );
     }
 }

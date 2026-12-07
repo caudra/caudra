@@ -1534,10 +1534,10 @@ version = 12
 # auto_local = true
 
 # The paired hub that holds this machine's experimental agent messaging mail,
-# by id or label. With `auto_local` off and several hubs selected, set this to
-# choose one.
-# Type: string. Default: the local server when `auto_local` is on, otherwise
-# the only selected paired hub.
+# by id or label. With several paired hubs selected and no local server
+# running, set this to choose one.
+# Type: string. Default: the local server while `auto_local` is on and it runs,
+# otherwise the only selected paired hub.
 # mail_hub = <string>
 
 [connect]

@@ -262,7 +262,7 @@ pub fn mail_command(
     }
     let store = Arc::new(LinkStore::open(state_dir.persistent_path()).map_err(NodeError::from)?);
     let hubs = chosen(&store, &link.hubs, false, state_dir)?;
-    let (id, label) = match mail_hub(&hubs, link.mail_hub.as_deref()) {
+    let (id, label) = match mail_hub(&hubs, link.mail_hub.as_deref(), false) {
         Ok(Some(Hub::Paired { id, label })) => (id.clone(), label.clone()),
         Ok(_) => return Err(MailHubError::NoHub),
         Err(reason) => return Err(MailHubError::Unchosen(reason)),
@@ -448,14 +448,16 @@ fn mail_policy(store: &LinkStore) -> LiveNodePolicy {
 }
 
 /// This machine's link key and the hub that holds its mail, as `link`
-/// chooses it: `None` while no hub holds it.
+/// chooses it: `None` while no hub holds it. The server of this machine
+/// holds it only while it runs, or while no paired hub could.
 fn held_by(
     state_dir: &StateDir,
     link: &LinkConfig,
 ) -> Result<Option<(Arc<LinkStore>, Hub)>, MailHubError> {
     let store = LinkStore::open(state_dir.persistent_path()).map_err(NodeError::from)?;
     let hubs = chosen(&store, &link.hubs, link.auto_local, state_dir)?;
-    let hub = mail_hub(&hubs, link.mail_hub.as_deref())
+    let local_runs = link.auto_local && matches!(local_hub(state_dir), Ok(Some(_)));
+    let hub = mail_hub(&hubs, link.mail_hub.as_deref(), local_runs)
         .map_err(MailHubError::Unchosen)?
         .cloned();
     Ok(hub.map(|hub| (Arc::new(store), hub)))
@@ -649,7 +651,8 @@ mod tests {
     #[cfg(unix)]
     #[test_case(&[], false, None, Ok(None); "nothing_paired")]
     #[test_case(&[], true, None, Ok(Some(LOCAL_HUB)); "the_local_server")]
-    #[test_case(&[FIRST_HUB], true, None, Ok(Some(LOCAL_HUB)); "the_local_server_before_a_paired_hub")]
+    #[test_case(&[FIRST_HUB], true, None, Ok(Some(FIRST_HUB)); "a_paired_hub_before_a_local_server_that_does_not_run")]
+    #[test_case(&[FIRST_HUB, SECOND_HUB], true, None, Err(MAIL_HUB_AMBIGUOUS); "several_paired_hubs_and_a_local_server_that_does_not_run")]
     #[test_case(&[FIRST_HUB], false, None, Ok(Some(FIRST_HUB)); "the_only_paired_hub")]
     #[test_case(&[FIRST_HUB, SECOND_HUB], true, Some(SECOND_HUB), Ok(Some(SECOND_HUB)); "the_named_hub")]
     #[test_case(&[FIRST_HUB, SECOND_HUB], false, None, Err(MAIL_HUB_AMBIGUOUS); "several_paired_hubs")]

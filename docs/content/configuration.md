@@ -971,7 +971,7 @@ allowed_origins = ["https://box.tailnet.ts.net"]
 |-------|------|---------|-------------|
 | `hubs` | string[] | `[]` | The hubs paired with `caudra link` that this process links to, each by the id or label `caudra link list` shows. Empty links to every hub not revoked |
 | `auto_local` | bool | `true` | Links `caudra node` and the TUI to a `caudra serve` of the same state on this machine, through that server's socket |
-| `mail_hub` | string | the local server when `auto_local` is on, otherwise the only selected paired hub | The paired hub that holds this machine's experimental agent messaging mail, by id or label. With `auto_local` off and several hubs selected, set this to choose one |
+| `mail_hub` | string | the local server while `auto_local` is on and it runs, otherwise the only selected paired hub | The paired hub that holds this machine's experimental agent messaging mail, by id or label. With several paired hubs selected and no local server running, set this to choose one |
 
 This table chooses the hubs a [linked](/docs/serve/#linked-processes-experimental) process links to. Linking is experimental and needs `serve = true` under [`[experimental]`](#experimental-features). Only the global `caudra.toml` may hold this table. Caudra rejects a project `.caudra/caudra.toml` that contains it, even an empty one. The machine's [link limits](/docs/serve/#link-limits) set what a hub may do here, and the hub that manages the machine changes them.
 
