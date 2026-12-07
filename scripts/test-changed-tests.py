@@ -71,6 +71,12 @@ class RuleTests(unittest.TestCase):
                     f"rdeps({package})",
                 )
 
+    def test_a_project_hook_runs_the_tests_that_read_it(self):
+        self.assertEqual(
+            CHANGED["nextest_filter"](ROOT, [".caudra/hooks/sync-main.ts"], PACKAGES),
+            "rdeps(caudra-agent)",
+        )
+
     def test_path_outside_every_package_runs_the_full_suite(self):
         packages = {name: path for name, path in PACKAGES.items() if path != ROOT}
         with self.assertRaisesRegex(FullRun, UNOWNED):
