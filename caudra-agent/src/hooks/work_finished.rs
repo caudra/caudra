@@ -601,8 +601,10 @@ mod tests {
             let handle = self.handle();
             let mut events = Vec::new();
             for firing in watched(&handle.state()).into_iter().rev() {
-                let request = HookRequest::Firing {
-                    fire_id: firing.fire_id,
+                let request = HookRequest::History {
+                    name: None,
+                    fire_id: Some(firing.fire_id),
+                    limit: None,
                 };
                 let detail = match handle.request(request).await {
                     Ok(HookResponse::Firing(detail)) => detail,

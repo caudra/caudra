@@ -14,7 +14,7 @@ use caudra_hooks::meta::TriggerKind;
 use caudra_hooks::request::HookError;
 use caudra_hooks::snapshot::{
     ActionRow, ActionStatus, ArmOrigin, BindingView, ErrorView, FiringDetail, FiringStatus,
-    FiringSummary, HookDetail, OutboxItem, PauseLatch, PauseSource, SessionControls, StateOutcome,
+    FiringSummary, OutboxItem, PauseLatch, PauseSource, SessionControls, StateOutcome,
     StateView, request_summary,
 };
 use caudra_hooks::spec::HookSpec;
@@ -117,15 +117,6 @@ pub struct QueuedDelivery {
     pub done_reason: Option<String>,
     /// Whether the hook still arms the registration that queued it.
     pub current: bool,
-}
-
-/// Whose firings a trace read may return.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FiringScope {
-    /// This session's only, as the model's `history` reads them.
-    Session,
-    /// Any session's, as the inspector's swarm view reads them.
-    Any,
 }
 
 /// A read-model enum and the storage enum spelled the same, converted by exhaustive matches, so
@@ -472,22 +463,15 @@ impl HookStore {
         .await
     }
 
-    /// One firing's trace, each action summarized from its request. Out of `scope`, a firing
-    /// reads as missing.
-    pub async fn load_firing(
-        &self,
-        fire_id: String,
-        scope: FiringScope,
-    ) -> Result<Option<FiringDetail>, HookError> {
+    /// One of this session's firings with its trace, each action summarized from its request.
+    /// Another session's firing reads as missing.
+    pub async fn load_firing(&self, fire_id: String) -> Result<Option<FiringDetail>, HookError> {
         self.call(move |worker| {
             let Some(detail) = worker
                 .database
                 .load_hook_firing(&fire_id)
                 .map_err(storage)?
-                .filter(|detail| {
-                    scope == FiringScope::Any
-                        || detail.firing.summary.session_id == worker.session_id
-                })
+                .filter(|detail| detail.firing.summary.session_id == worker.session_id)
             else {
                 return Ok(None);
             };
@@ -583,31 +567,16 @@ impl HookStore {
         .await
     }
 
-    /// One hook's binding, state and newest firings, in this session or in the one
-    /// `session_id` names.
-    pub async fn load_detail(
-        &self,
-        session_id: Option<SessionId>,
-        name: String,
-        limit: usize,
-    ) -> Result<HookDetail, HookError> {
+    #[cfg(test)]
+    pub async fn load_state(&self, name: String) -> Result<Option<StateView>, HookError> {
         self.call(move |worker| {
-            let session_id = session_id.unwrap_or(worker.session_id);
-            let binding = worker
+            worker
                 .database
-                .load_hook_binding(session_id, &name)
-                .map_err(storage)?;
-            let firings = worker
-                .database
-                .load_hook_firings(session_id, Some(&name), limit)
-                .map_err(storage)?;
-            Ok(HookDetail {
-                session_id: session_id.to_string(),
-                state: binding.as_ref().map(state_view).transpose()?,
-                binding: binding.map(binding_view).transpose()?,
-                firings: firings.into_iter().map(firing_summary).collect(),
-                name,
-            })
+                .load_hook_binding(worker.session_id, &name)
+                .map_err(storage)?
+                .as_ref()
+                .map(state_view)
+                .transpose()
         })
         .await
     }
@@ -948,7 +917,6 @@ mod tests {
     const RESTORE_KEEPS_ONE_SHOTS: &str =
         "restore must keep a waiting one-shot event with its payload";
     const RESTORE_INTERRUPTS: &str = "restore must interrupt a running firing";
-    const ANY_SCOPE_READS_OTHERS: &str = "a trace of any session must read another's firing";
     const SESSION_SCOPE_STAYS_HOME: &str = "a trace of this session must not read another's firing";
     const CONTROLS_SURVIVE: &str = "the session controls must survive the session meta";
     const SHAPES_AGREE: &str = "a stored part must serialize like its runtime counterpart";
@@ -1307,7 +1275,7 @@ mod tests {
             store.finish_firing(FIRE_ID.into(), failed).await.unwrap();
 
             let detail = store
-                .load_firing(FIRE_ID.into(), FiringScope::Session)
+                .load_firing(FIRE_ID.into())
                 .await
                 .unwrap()
                 .unwrap();
@@ -1357,7 +1325,7 @@ mod tests {
                 .await
                 .unwrap();
             let detail = store
-                .load_firing(FIRE_ID.into(), FiringScope::Session)
+                .load_firing(FIRE_ID.into())
                 .await
                 .unwrap()
                 .unwrap();
@@ -1401,7 +1369,7 @@ mod tests {
             );
             assert!(
                 store
-                    .load_firing(MISSING_FIRE_ID.into(), FiringScope::Any)
+                    .load_firing(MISSING_FIRE_ID.into())
                     .await
                     .unwrap()
                     .is_none()
@@ -1505,7 +1473,7 @@ mod tests {
             let startup = store.interrupt().await.unwrap();
             let pending = store.load_pending().await.unwrap();
             let running = store
-                .load_firing(RUNNING_FIRE_ID.into(), FiringScope::Session)
+                .load_firing(RUNNING_FIRE_ID.into())
                 .await
                 .unwrap()
                 .unwrap();
@@ -1541,7 +1509,7 @@ mod tests {
     }
 
     #[test]
-    fn detail_and_any_scope_traces_read_other_sessions() {
+    fn another_sessions_trace_reads_as_missing() {
         smol::block_on(async {
             let (_temp, state_dir, session_id) = open();
             let mut other = StoredSession::new(MODEL, CWD);
@@ -1556,35 +1524,15 @@ mod tests {
                 .insert_firing(firing(other.id, FIRE_ID, TriggerKind::Armed))
                 .await
                 .unwrap();
-            let detail = store
-                .load_detail(Some(other.id), NAME.into(), LIMIT)
-                .await
-                .unwrap();
-            let own = store.load_detail(None, NAME.into(), LIMIT).await.unwrap();
-            let any_trace = store
-                .load_firing(FIRE_ID.into(), FiringScope::Any)
-                .await
-                .unwrap();
-            let session_trace = store
-                .load_firing(FIRE_ID.into(), FiringScope::Session)
-                .await
-                .unwrap();
+
+            let own_trace = other_store.load_firing(FIRE_ID.into()).await.unwrap();
+            let foreign_trace = store.load_firing(FIRE_ID.into()).await.unwrap();
 
             assert_eq!(
-                any_trace.map(|trace| trace.firing.fire_id),
-                Some(FIRE_ID.to_owned()),
-                "{ANY_SCOPE_READS_OTHERS}"
+                own_trace.map(|trace| trace.firing.fire_id),
+                Some(FIRE_ID.to_owned())
             );
-            assert!(session_trace.is_none(), "{SESSION_SCOPE_STAYS_HOME}");
-
-            assert_eq!(detail.session_id, other.id.to_string());
-            assert_eq!(detail.binding, Some(binding()));
-            assert_eq!(detail.state.map(|state| state.revision), Some(0));
-            assert_eq!(detail.firings.len(), 1);
-            assert_eq!(
-                (own.session_id, own.binding, own.state, own.firings.len()),
-                (session_id.to_string(), None, None, 0)
-            );
+            assert!(foreign_trace.is_none(), "{SESSION_SCOPE_STAYS_HOME}");
             store.shutdown().await;
             other_store.shutdown().await;
         });

@@ -3093,7 +3093,7 @@ mod tests {
         let fire_id = state.recent[0].fire_id.clone();
         let hooks = runtime_hooks(handles).expect(HOOKS_STARTED);
         let Ok(HookResponse::Firing(detail)) =
-            smol::block_on(hooks.handle().request(HookRequest::Firing { fire_id }))
+            smol::block_on(hooks.handle().request(HookRequest::History { name: None, fire_id: Some(fire_id), limit: None }))
         else {
             panic!("{ONE_ACTION}");
         };

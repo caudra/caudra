@@ -6654,8 +6654,10 @@ mod tests {
             (UNATTENDED_TURNS, BACKOFF_ERRORS)
         );
         let unpaused = smol::block_on(reported(&events, FiringStatus::Completed));
-        let trace = smol::block_on(hooks.request(HookRequest::Firing {
-            fire_id: unpaused.fire_id,
+        let trace = smol::block_on(hooks.request(HookRequest::History {
+            name: None,
+            fire_id: Some(unpaused.fire_id),
+            limit: None,
         }));
         smol::block_on(wired.runtime.shutdown());
 

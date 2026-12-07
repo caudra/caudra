@@ -1470,8 +1470,10 @@ pub(super) async fn notice(events: &impl HookFeed) -> (String, Option<String>, S
 }
 
 pub(super) async fn fired_on(handle: &HookHandle, fire_id: &str) -> EventDetail {
-    let trace = HookRequest::Firing {
-        fire_id: fire_id.to_owned(),
+    let trace = HookRequest::History {
+        name: None,
+        fire_id: Some(fire_id.to_owned()),
+        limit: None,
     };
     match handle.request(trace).await {
         Ok(HookResponse::Firing(detail)) => {

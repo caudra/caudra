@@ -23,7 +23,7 @@ use caudra_hooks::host::{
 use caudra_hooks::limits::{ActingMarks, LimitRefusal};
 use caudra_hooks::matcher::{TopicMatcher, first_match};
 use caudra_hooks::meta::{Trigger, TriggerKind};
-use caudra_hooks::request::{DropTarget, HookError, HookRequest, HookResponse, SessionSignal};
+use caudra_hooks::request::{HookError, HookRequest, HookResponse, SessionSignal};
 use caudra_hooks::schedule::{Decision, decide, resolve_timezone};
 use caudra_hooks::snapshot::{
     ActionStatus, ArmOrigin, Availability, BindingView, FiringStatus, FiringSummary, HookEvent,
@@ -62,7 +62,7 @@ use super::registry;
 use super::reminder::{pause_cause, quoted};
 use super::restore::{self, Restored};
 use super::store::{
-    BindingMarks, Disarm, FiringScope, HookStore, Mirrored, PendingFiring, QueuedDelivery,
+    BindingMarks, Disarm, HookStore, Mirrored, PendingFiring, QueuedDelivery,
     session_controls,
 };
 use super::work_finished::{self, WorkRoute, WorkWatch};
@@ -77,12 +77,10 @@ const SCHEDULE_POLL: Duration = Duration::from_secs(60);
 const MILLIS_PER_SECOND: i64 = 1_000;
 const DEFAULT_HISTORY_FIRINGS: usize = 20;
 const MAX_HISTORY_FIRINGS: usize = 50;
-const DETAIL_FIRINGS: usize = 20;
 pub const REPLACED: &str = "a newer event of the same kind replaced it";
 pub const QUEUE_FULL: &str = "the session's hook queue was full";
 pub const DISARMED: &str = "its hook was disarmed";
 pub const EXPIRED: &str = "its hook's expires lifetime ran out";
-pub const DROPPED_BY_HUMAN: &str = "dropped by the user";
 pub const OUTBOX_FULL: &str = "the outbox was full";
 pub const GOAL_ACTIVE: &str =
     "a goal is active or already queued; pass replace: true to replace it";
@@ -92,7 +90,6 @@ pub const PAUSED_BY_USER: &str = "paused by the user";
 pub const PAUSED_BY_SDK: &str = "paused by the SDK client";
 const UNJOURNALED: &str = "the request could not be journaled";
 const NO_THREAD: &str = "the firing's thread could not start";
-const NOT_A_SESSION: &str = "is not a session id";
 pub const NOT_REGISTERED: &str = "the session registered no spec under this name; pass one";
 const SPEC_GONE: &str = "its stored spec is gone";
 pub const SPEC_REPLACED: &str = "its hook was armed again with another spec or other args";
@@ -827,23 +824,6 @@ impl Manager {
             HookRequest::Disarm { name } => {
                 self.disarm(&name, USER_CONTROL).await.map(hook_response)
             }
-            HookRequest::Inspect { name, session_id } => {
-                let session_id = session_id
-                    .map(|id| {
-                        id.parse::<SessionId>()
-                            .map_err(|_| HookError::Internal(format!("{id:?} {NOT_A_SESSION}")))
-                    })
-                    .transpose()?;
-                store
-                    .load_detail(session_id, name, DETAIL_FIRINGS)
-                    .await
-                    .map(|detail| HookResponse::Detail(Box::new(detail)))
-            }
-            HookRequest::Firing { fire_id } => self.firing(fire_id, FiringScope::Any).await,
-            HookRequest::Drop(DropTarget::Firing { fire_id }) => self.drop_firing(fire_id).await,
-            HookRequest::Drop(DropTarget::OutboxItem { fire_id, seq }) => {
-                self.drop_item(fire_id, seq).await
-            }
             HookRequest::Pause { by } => {
                 let reason = pause_reason(&by);
                 self.pause(by, reason).await;
@@ -858,7 +838,7 @@ impl Manager {
                 fire_id,
                 limit,
             } => match fire_id {
-                Some(fire_id) => self.firing(fire_id, FiringScope::Session).await,
+                Some(fire_id) => self.firing(fire_id).await,
                 None => {
                     let limit = limit
                         .unwrap_or(DEFAULT_HISTORY_FIRINGS)
@@ -1363,13 +1343,12 @@ impl Manager {
         self.shared.publish_outbox(&outbox, now);
     }
 
-    /// One firing's trace, its queued deliveries saying why they wait. Out of `scope`, a firing
-    /// is unknown.
-    async fn firing(&self, fire_id: String, scope: FiringScope) -> Result<HookResponse, HookError> {
+    /// One of this session's firings with its trace, its queued deliveries saying why they wait.
+    async fn firing(&self, fire_id: String) -> Result<HookResponse, HookError> {
         let mut detail = self
             .shared
             .store
-            .load_firing(fire_id.clone(), scope)
+            .load_firing(fire_id.clone())
             .await?
             .ok_or(HookError::UnknownFiring { fire_id })?;
         let state = self.shared.state();
@@ -1381,44 +1360,6 @@ impl Manager {
                 .and_then(|item| item.wait);
         }
         Ok(HookResponse::Firing(Box::new(detail)))
-    }
-
-    async fn drop_firing(&mut self, fire_id: String) -> Result<HookResponse, HookError> {
-        let dropped = self.armed.values_mut().find_map(|armed| {
-            let position = armed
-                .queue
-                .iter()
-                .position(|queued| queued.summary.fire_id == fire_id)?;
-            armed.queue.remove(position)
-        });
-        let Some(queued) = dropped else {
-            return Err(HookError::NotWaiting { fire_id, seq: None });
-        };
-        let name = queued.summary.hook.clone();
-        self.end_waiting(
-            queued.summary,
-            FiringStatus::Dropped,
-            Some(DROPPED_BY_HUMAN.to_owned()),
-        )
-        .await;
-        self.publish(&name);
-        Ok(HookResponse::Ack)
-    }
-
-    async fn drop_item(&mut self, fire_id: String, seq: u64) -> Result<HookResponse, HookError> {
-        let now = self.shared.clock.now_ms();
-        let mut outbox = self.shared.outbox.lock().await;
-        let Some(item) = outbox.remove(&fire_id, seq) else {
-            return Err(HookError::NotWaiting {
-                fire_id,
-                seq: Some(seq),
-            });
-        };
-        self.shared
-            .end_deliveries(&[item], ActionStatus::Dropped, Some(DROPPED_BY_HUMAN))
-            .await;
-        self.shared.publish_outbox(&outbox, now);
-        Ok(HookResponse::Ack)
     }
 
     /// Sets the latch unless it holds already, cancels every running firing, and records the
@@ -3176,7 +3117,6 @@ state.seen = seen;"#;
     const HOLD_CLOSED: &str = "a held firing must report and wait for its release";
     const UNLISTED: &str = "the mirror must list every script of the catalog";
     const UNBOUND: &str = "an armed hook must have a binding with state";
-    const NOT_A_DETAIL: &str = "inspect must answer with the hook's detail";
     const NOT_A_TRACE: &str = "a firing request must answer with its trace";
     const SHUTDOWN_WAITS: &str = "shutdown must wait for the held firing";
     const NO_STORAGE: &str = "a refused runtime must not create its state directory";
@@ -3223,7 +3163,6 @@ state.seen = ["late"];"#;
     const PARKED: &str = "an arming must wait for the session record";
     const LEFT_REGISTRY: &str = "a stopped runtime must leave the registry";
     const OWN_HISTORY_ONLY: &str = "history must not read another session's firing";
-    const TRACE_READS_ANY: &str = "a trace must read a firing of any session";
     const TOOL_CARRIED: &str =
         "a needs_input event must carry its tool, and another tool must fire again";
     const SLOT_FREED: &str = "a firing whose host panicked must end and free its slot";
@@ -3497,14 +3436,12 @@ state.seen = ["late"];"#;
         }
 
         async fn state_of(&self, name: &str) -> StateView {
-            let inspect = HookRequest::Inspect {
-                name: name.to_owned(),
-                session_id: None,
-            };
-            match self.handle.request(inspect).await {
-                Ok(HookResponse::Detail(detail)) => detail.state.expect(UNBOUND),
-                other => panic!("{NOT_A_DETAIL}: {other:?}"),
-            }
+            let store = &self.handle.shared().store;
+            store
+                .load_state(name.to_owned())
+                .await
+                .unwrap()
+                .expect(UNBOUND)
         }
 
         async fn actions(&self, fire_id: &str) -> Vec<ActionStatus> {
@@ -3529,8 +3466,10 @@ state.seen = ["late"];"#;
         }
 
         async fn detail(&self, fire_id: &str) -> FiringDetail {
-            let trace = HookRequest::Firing {
-                fire_id: fire_id.to_owned(),
+            let trace = HookRequest::History {
+                name: None,
+                fire_id: Some(fire_id.to_owned()),
+                limit: None,
             };
             match self.handle.request(trace).await {
                 Ok(HookResponse::Firing(detail)) => *detail,
@@ -3967,7 +3906,7 @@ state.seen = seen;"#
     }
 
     #[test]
-    fn history_reads_this_sessions_firings_while_a_trace_reads_any() {
+    fn history_reads_only_this_sessions_firings() {
         smol::block_on(async {
             let fixture = Fixture::new();
             fixture.script(GREETER, &[ARMED], &[], RECORD_BODY);
@@ -3989,13 +3928,9 @@ state.seen = seen;"#
                 fire_id: Some(fire_id.to_owned()),
                 limit: None,
             };
-            let trace = HookRequest::Firing {
-                fire_id: foreign.fire_id.clone(),
-            };
 
             let foreign_history = live.handle.request(history(&foreign.fire_id)).await;
             let own_history = live.handle.request(history(&own.fire_id)).await;
-            let foreign_trace = live.handle.request(trace).await;
 
             assert_eq!(
                 foreign_history,
@@ -4006,10 +3941,6 @@ state.seen = seen;"#
             );
             assert!(
                 matches!(own_history, Ok(HookResponse::Firing(detail)) if detail.firing.fire_id == own.fire_id)
-            );
-            assert!(
-                matches!(foreign_trace, Ok(HookResponse::Firing(detail)) if detail.firing.fire_id == foreign.fire_id),
-                "{TRACE_READS_ANY}"
             );
             live.stop().await;
         });

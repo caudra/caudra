@@ -8,7 +8,7 @@ use serde_json::Value;
 use crate::event::{GoalFinishedDetail, IdleDetail, InputKind, SessionView, TurnOutcome};
 use crate::host::DeliveryMode;
 use crate::snapshot::{
-    ArmOrigin, FiringDetail, FiringSummary, HookDetail, HookSnapshot, PauseSource,
+    ArmOrigin, FiringDetail, FiringSummary, HookSnapshot, PauseSource,
     SessionControlsView, SettleBlocker, WaitReason,
 };
 use crate::spec::HookSpec;
@@ -37,18 +37,6 @@ pub enum HookRequest {
     Disarm {
         name: String,
     },
-    /// One hook's binding, state and newest firings: this session's, or another session's
-    /// when `session_id` names one.
-    Inspect {
-        name: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        session_id: Option<String>,
-    },
-    /// One firing's trace, from any session.
-    Firing {
-        fire_id: String,
-    },
-    Drop(DropTarget),
     Pause {
         by: PauseSource,
     },
@@ -65,26 +53,11 @@ pub enum HookRequest {
     },
 }
 
-/// What a human drops from the queue or the outbox.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum DropTarget {
-    /// A queued or deferred firing.
-    Firing {
-        fire_id: String,
-    },
-    OutboxItem {
-        fire_id: String,
-        seq: u64,
-    },
-}
-
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "detail", rename_all = "snake_case")]
 pub enum HookResponse {
     Hooks(Vec<HookSnapshot>),
     Hook(Box<HookSnapshot>),
-    Detail(Box<HookDetail>),
     Firing(Box<FiringDetail>),
     Firings(Vec<FiringSummary>),
     Controls(Box<SessionControlsView>),
@@ -284,24 +257,12 @@ mod tests {
             serde_json::to_value(HookRequest::Resume).unwrap(),
             json!({"kind": "resume"})
         );
-        let drop = HookRequest::Drop(DropTarget::OutboxItem {
-            fire_id: FIRE_ID.into(),
-            seq: 2,
-        });
-        let json = serde_json::to_value(&drop).unwrap();
-        assert_eq!(
-            json,
-            json!({"kind": "drop", "detail": {"kind": "outbox_item", "fire_id": FIRE_ID, "seq": 2}})
-        );
-        assert_eq!(serde_json::from_value::<HookRequest>(json).unwrap(), drop);
     }
 
     #[test]
     fn optional_request_fields_may_be_omitted() {
         let history: HookRequest =
             serde_json::from_value(json!({"kind": "history", "detail": {}})).unwrap();
-        let inspect: HookRequest =
-            serde_json::from_value(json!({"kind": "inspect", "detail": {"name": NAME}})).unwrap();
 
         assert_eq!(
             history,
@@ -311,13 +272,13 @@ mod tests {
                 limit: None,
             }
         );
-        assert_eq!(
-            inspect,
-            HookRequest::Inspect {
-                name: NAME.into(),
-                session_id: None,
-            }
-        );
+    }
+
+    #[test_case(json!({"kind": "inspect", "detail": {"name": NAME}}) ; "inspect")]
+    #[test_case(json!({"kind": "firing", "detail": {"fire_id": FIRE_ID}}) ; "firing")]
+    #[test_case(json!({"kind": "drop", "detail": {"kind": "firing", "fire_id": FIRE_ID}}) ; "drop")]
+    fn retired_requests_do_not_decode(request: Value) {
+        assert!(serde_json::from_value::<HookRequest>(request).is_err());
     }
 
     #[test]

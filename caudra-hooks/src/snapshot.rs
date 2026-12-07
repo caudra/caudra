@@ -427,17 +427,6 @@ pub struct StateView {
     pub written_at: Option<i64>,
 }
 
-/// One hook of this session or another: its binding, state and newest firings.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct HookDetail {
-    pub session_id: String,
-    pub name: String,
-    /// `None` until the session first arms it.
-    pub binding: Option<BindingView>,
-    pub state: Option<StateView>,
-    pub firings: Vec<FiringSummary>,
-}
-
 /// The mirror a runtime publishes for the frontends.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct HookState {
