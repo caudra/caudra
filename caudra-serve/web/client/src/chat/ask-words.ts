@@ -35,8 +35,12 @@ export const SAVING = "Saving…"
 /** Says that a replaced entry's new value reaches other nodes too. */
 export const otherHolders = (count: number) =>
   count === 1 ? "1 other node holds this entry and gets the new value too." : `${count} other nodes hold this entry and get the new value too.`
-/** Why the hub saved a new entry but this node does not hold it. */
-export const notLent = (label: string, why: string) => `The hub saved ${label} but did not lend it to this node: ${why}`
+/** Says that keeping the secret moves the node off the variable or config entry of its name it holds. */
+export const switchesFrom = (label: string) => `This node holds ${label} for this name. The hub keeps the secret in a new entry and switches the node to it.`
+/** Why the hub kept nothing: the node did not take the new entry. */
+export const notKept = (why: string) => `The hub kept nothing, as this node did not take the secret: ${why}`
+export const HOLDERS_CHANGED = "The nodes that hold this entry changed, so the hub kept nothing. Check the choice again and save."
+export const HUB_GONE = "The hub can no longer keep this secret for this node. Untick it to save the secret on the node."
 export const LABEL_SEPARATOR = ", "
 
 export const LATER_HINT = "later"

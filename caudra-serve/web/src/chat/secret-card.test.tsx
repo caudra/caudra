@@ -2,12 +2,11 @@ import { afterEach, expect, test } from "bun:test"
 import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
-import { hubSecretReply, type AskedQuestion, type NativeAnswer } from "@/acp/controls"
-import { HUB_LABEL, KEEP_ON_HUB, otherHolders, replaceOnHub } from "@/chat/ask-words"
+import { hubSecretReply, secretReply, type AskedQuestion, type NativeAnswer } from "@/acp/controls"
+import { HOLDERS_CHANGED, HUB_GONE, HUB_LABEL, KEEP_ON_HUB, notKept, otherHolders, replaceOnHub, switchesFrom } from "@/chat/ask-words"
 import type { QuestionAsk } from "@/chat/question"
 import { emptySession } from "@/chat/reducer"
-import { HUB_ENV_ENTRIES_PATH, HUB_ENV_PATH, hubEntryPath, type HubEntry, type HubEnvReply } from "@/env/api"
-import { STALE_HUB_ENV } from "@/env/text"
+import { HUB_ENV_KEEP_PATH, HUB_ENV_PATH, type HubEntry, type HubEnvReply } from "@/env/api"
 import { nodeIdSchema, SELF_NODE, type NodeId } from "@/lib/node"
 import { QuestionCard } from "#web/chat/question-card"
 import { LONE_SEAT, SEAT_SESSION } from "#web/test/seat"
@@ -18,24 +17,27 @@ const NAS = nodeIdSchema.parse("n".repeat(43))
 const NAME = "DEPLOY_TOKEN"
 const VALUE = "secret-canary-4711"
 const NEW_ID = "env_new"
-const STALE_STATUS = 412
-const TAKEN_STATUS = 409
+const DIGEST = "digest-1"
+const CONFLICT_STATUS = 409
 const LABEL_TAKEN = "Another entry of this name has this label"
+const HOLDERS_CHANGED_ERROR = "Which nodes hold this entry changed since it was read, so nothing was kept. Read it again"
+const NOT_KEPT_ERROR = "The node was not given the secret, so the hub kept nothing"
+const NODE_REASON = "invalid_value"
 
 const linked = (id: NodeId, label: string, managed: boolean) => ({
   id, label, kind: "remote", online: true, managed, no_manage: false, instances: [], sessions: { total: 1, offline: 0 }, scopes: [], created_at: null, last_seen: null, revoked_at: null,
 })
-const entry = (id: string, label: string, holders: NodeId[]): HubEntry => ({
-  id, name: NAME, label, kind: "secret", masked: true, config_backed: false, holders, used_on_hub: false, refusals: [],
+const entry = (id: string, label: string, holders: NodeId[], extra: Partial<HubEntry> = {}): HubEntry => ({
+  id, name: NAME, label, kind: "secret", masked: true, config_backed: false, holders, used_on_hub: false, refusals: [], ...extra,
 })
 const inventory = (entries: HubEntry[], revision = "4"): HubEnvReply => ({
   revision, names: entries.length === 0 ? [] : [{ name: NAME, entries, skipped_on_hub: false }], pass: [],
 })
+const kept = (id: string) => Response.json({ revision: "5", entry: entry(id, "gpu", [GPU]), digest: DIGEST, lent: [] })
 
 interface Sent {
   path: string
   method: string
-  ifMatch: string | null
   body: Record<string, unknown>
 }
 
@@ -50,6 +52,7 @@ afterEach(() => {
 const settled = () => act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)) })
 const testId = (id: string) => document.querySelector<HTMLElement>(`[data-testid="${id}"]`)
 const card = () => testId("secret-card")!
+const submit = () => card().querySelector<HTMLButtonElement>('button[type="submit"]')!
 
 async function type(input: HTMLInputElement, text: string) {
   const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!
@@ -66,7 +69,7 @@ async function click(element: HTMLElement | null) {
 
 /** Mounts the secret card of a session on `node`, with `nodes` linked, the hub answering its entries with each of
  * `reads` in turn and writes with `answer`. */
-async function mount({ node = GPU, nodes = [linked(GPU, "gpu", true)], reads = [inventory([])], answer = () => Response.json({ revision: "5", entry: entry(NEW_ID, "gpu", [GPU]), lent: [{ resource: { kind: "variable", id: NEW_ID }, node: GPU, outcome: "assigned" }] }) }: {
+async function mount({ node = GPU, nodes = [linked(GPU, "gpu", true)], reads = [inventory([])], answer = () => kept(NEW_ID) }: {
   node?: NodeId
   nodes?: ReturnType<typeof linked>[]
   reads?: HubEnvReply[]
@@ -80,11 +83,11 @@ async function mount({ node = GPU, nodes = [linked(GPU, "gpu", true)], reads = [
       const path = String(requested)
       const method = init?.method ?? "GET"
       if (method === "GET" && path === HUB_ENV_PATH) {
-        sent.push({ path, method, ifMatch: null, body: {} })
+        sent.push({ path, method, body: {} })
         return Response.json(reads[Math.min(read++, reads.length - 1)])
       }
       if (method !== "GET") {
-        const request = { path, method, ifMatch: new Headers(init?.headers).get("If-Match"), body: JSON.parse(String(init?.body)) as Record<string, unknown> }
+        const request = { path, method, body: JSON.parse(String(init?.body)) as Record<string, unknown> }
         sent.push(request)
         return answer(request)
       }
@@ -108,14 +111,15 @@ async function mount({ node = GPU, nodes = [linked(GPU, "gpu", true)], reads = [
     </StoreContext.Provider>,
   ))
   await settled()
-  return { sent, answered }
+  const keeps = () => sent.filter((request) => request.path === HUB_ENV_KEEP_PATH)
+  return { store, sent, keeps, answered }
 }
 
 /** Types the value, ticks the hub choice and saves. */
 async function keepOnHub() {
   await type(card().querySelector<HTMLInputElement>('input[type="password"]')!, VALUE)
   await click(testId("secret-hub"))
-  await click(card().querySelector<HTMLElement>('button[type="submit"]'))
+  await click(submit())
 }
 
 test.each([
@@ -130,14 +134,8 @@ test.each([
   expect(sent).toEqual([])
 })
 
-test("a node holding the hub's own config entry of the name gets no hub choice, as only the hub's config changes it", async () => {
-  await mount({ reads: [inventory([{ ...entry(`remembered:${NAME}`, NAME, [GPU]), config_backed: true }])] })
-
-  expect(testId("secret-hub")).toBeNull()
-})
-
-test("a managed node without an entry of the name keeps it in a new secret entry, labelled with the node's name and lent to it alone", async () => {
-  const { sent, answered } = await mount()
+test("a managed node without an entry of the name keeps it in a new entry, labelled with the node's name, and answers its digest", async () => {
+  const { keeps, answered } = await mount()
   expect(card().textContent).toContain(KEEP_ON_HUB)
 
   await click(testId("secret-hub"))
@@ -146,30 +144,44 @@ test("a managed node without an entry of the name keeps it in a new secret entry
   await click(testId("secret-hub"))
   await keepOnHub()
 
-  const post = sent.find((request) => request.method === "POST")
-  expect(post).toEqual({ path: HUB_ENV_ENTRIES_PATH, method: "POST", ifMatch: '"4"', body: { name: NAME, label: "gpu", kind: "secret", value: VALUE, lend_to: [GPU], use_on_hub: false } })
-  expect(answered).toEqual([hubSecretReply(NEW_ID)])
+  expect(keeps()).toEqual([{ path: HUB_ENV_KEEP_PATH, method: "POST", body: { node: GPU, name: NAME, value: VALUE, label: "gpu" } }])
+  expect(answered).toEqual([hubSecretReply(NEW_ID, DIGEST)])
   expect(JSON.stringify(answered)).not.toContain(VALUE)
 })
 
 test.each([
   [[GPU], null],
   [[GPU, NAS], otherHolders(1)],
-])("a node holding an entry of the name replaces its value, warning when others hold it (%p)", async (holders, warning) => {
+])("a node holding a secret entry of the name replaces its value, warning when others hold it (%p)", async (holders, warning) => {
   const held = entry("env_ci", "ci", holders)
-  const { sent, answered } = await mount({ reads: [inventory([entry("env_other", "other", [NAS]), held])], answer: () => Response.json({ revision: "5", entry: held }) })
+  const { keeps, answered } = await mount({ reads: [inventory([entry("env_other", "other", [NAS]), held])], answer: () => kept(held.id) })
   expect(card().textContent).toContain(replaceOnHub("ci"))
 
   await keepOnHub()
 
   expect(testId("secret-hub-label")).toBeNull()
   expect(testId("secret-hub-others")?.textContent ?? null).toBe(warning)
-  expect(sent.filter((request) => request.method !== "GET")).toEqual([{ path: hubEntryPath(held.id), method: "PATCH", ifMatch: '"4"', body: { value: VALUE } }])
-  expect(answered).toEqual([hubSecretReply(held.id)])
+  expect(keeps().map((request) => request.body)).toEqual([{ node: GPU, name: NAME, value: VALUE, replace: { id: held.id, holders } }])
+  expect(answered).toEqual([hubSecretReply(held.id, DIGEST)])
+})
+
+test.each([
+  ["a variable", entry("env_region", "region", [GPU, NAS], { kind: "variable" })],
+  ["the hub's own config entry", entry(`config:${NAME}`, "config", [GPU], { kind: "variable", config_backed: true })],
+])("a node holding %s of the name switches to a new secret entry, never replacing it", async (_, held) => {
+  const { keeps, answered } = await mount({ reads: [inventory([held])] })
+  expect(card().textContent).toContain(KEEP_ON_HUB)
+  expect(card().textContent).not.toContain(replaceOnHub(held.label))
+
+  await keepOnHub()
+
+  expect(testId("secret-hub-switch")?.textContent).toBe(switchesFrom(held.label))
+  expect(keeps().map((request) => request.body)).toEqual([{ node: GPU, name: NAME, value: VALUE, label: "gpu", replace: { id: held.id, holders: held.holders } }])
+  expect(answered).toEqual([hubSecretReply(NEW_ID, DIGEST)])
 })
 
 test("a refusal from the hub shows on the card and leaves the question open", async () => {
-  const { answered } = await mount({ answer: () => Response.json({ error: LABEL_TAKEN, kind: "label_taken" }, { status: TAKEN_STATUS }) })
+  const { answered } = await mount({ answer: () => Response.json({ error: LABEL_TAKEN, kind: "label_taken" }, { status: CONFLICT_STATUS }) })
 
   await keepOnHub()
 
@@ -177,30 +189,59 @@ test("a refusal from the hub shows on the card and leaves the question open", as
   expect(answered).toEqual([])
 })
 
-test("entries that changed under the card are read again and the save tried once more", async () => {
-  let writes = 0
-  const { sent, answered } = await mount({
-    reads: [inventory([]), inventory([], "6")],
-    answer: () => (writes++ === 0
-      ? Response.json({ error: "stale", kind: "stale" }, { status: STALE_STATUS })
-      : Response.json({ revision: "7", entry: entry(NEW_ID, "gpu", [GPU]), lent: [{ resource: { kind: "variable", id: NEW_ID }, node: GPU, outcome: "assigned" }] })),
+test("holders that changed under the card show the new warning and keep nothing until the user saves again", async () => {
+  const before = entry("env_ci", "ci", [GPU])
+  const after = entry("env_ci", "ci", [GPU, NAS])
+  let tries = 0
+  const { keeps, answered } = await mount({
+    reads: [inventory([before]), inventory([after], "6")],
+    answer: () => (tries++ === 0
+      ? Response.json({ error: HOLDERS_CHANGED_ERROR, kind: "holders_changed", held: after.id, holders: after.holders }, { status: CONFLICT_STATUS })
+      : kept(after.id)),
   })
 
   await keepOnHub()
 
-  expect(sent.filter((request) => request.method === "POST").map((request) => request.ifMatch)).toEqual(['"4"', '"6"'])
-  expect(answered).toEqual([hubSecretReply(NEW_ID)])
+  expect(testId("secret-hub-problem")?.textContent).toBe(HOLDERS_CHANGED)
+  expect(testId("secret-hub-others")?.textContent).toBe(otherHolders(1))
+  expect(keeps()).toHaveLength(1)
+  expect(answered).toEqual([])
+
+  await click(submit())
+
+  expect(keeps().map((request) => request.body.replace)).toEqual([{ id: before.id, holders: [GPU] }, { id: after.id, holders: [GPU, NAS] }])
+  expect(answered).toEqual([hubSecretReply(after.id, DIGEST)])
 })
 
-test("entries that changed into another choice stop the save and say so", async () => {
+test("a node that did not take the new entry says why and keeps the question open", async () => {
   const { answered } = await mount({
-    reads: [inventory([]), inventory([entry("env_ci", "ci", [GPU])], "6")],
-    answer: () => Response.json({ error: "stale", kind: "stale" }, { status: STALE_STATUS }),
+    answer: () => Response.json({
+      error: NOT_KEPT_ERROR, kind: "not_kept", lent: [{ resource: { kind: "variable", id: NEW_ID }, node: GPU, outcome: "refused", code: "node_refused", reason: NODE_REASON }],
+    }, { status: CONFLICT_STATUS }),
   })
 
   await keepOnHub()
 
-  expect(testId("secret-hub-problem")?.textContent).toBe(STALE_HUB_ENV)
-  expect(card().textContent).toContain(replaceOnHub("ci"))
+  expect(testId("secret-hub-problem")?.textContent).toBe(notKept(NODE_REASON))
   expect(answered).toEqual([])
+})
+
+test("a hub choice that became unavailable blocks the save instead of saving on the node, until it is unticked", async () => {
+  const { store, keeps, answered } = await mount()
+  await type(card().querySelector<HTMLInputElement>('input[type="password"]')!, VALUE)
+  await click(testId("secret-hub"))
+
+  await act(async () => store.setState({ nodeListing: { kind: "listed", nodes: [linked(GPU, "gpu", false)] } } as never))
+  await settled()
+
+  expect(testId("secret-hub-gone")?.textContent).toBe(HUB_GONE)
+  expect(submit().disabled).toBe(true)
+  await click(submit())
+  expect(keeps()).toEqual([])
+  expect(answered).toEqual([])
+
+  await click(testId("secret-hub"))
+  expect(testId("secret-hub")).toBeNull()
+  await click(submit())
+  expect(answered).toEqual([secretReply(VALUE, false)])
 })

@@ -6,9 +6,10 @@ import { createRoot, type Root } from "react-dom/client"
 import { TooltipProvider } from "#web/components/ui/tooltip"
 import { HubEnvPage } from "#web/env/hub-page"
 import { switchFrom, switches, usesSibling } from "#web/hub-credentials/manage-nodes"
-import { ENV_READ_OPERATION, ENV_REVEAL_OPERATION, ENV_WRITE_OPERATION, envPath, envRevealPath, HUB_ENV_PATH, HUB_ENV_REVEAL_PATH, hubUsesPath, type EnvReply, type HubEntry, type HubEnvReply } from "@/env/api"
-import { heldConflict, hubEntryWords, MASKED, STALE_ENV } from "@/env/text"
+import { ENV_READ_OPERATION, ENV_REVEAL_OPERATION, ENV_WRITE_OPERATION, envPath, envRevealPath, HUB_ENV_PATH, HUB_ENV_REVEAL_PATH, hubEntryPath, hubUsesPath, type EnvReply, type HubEntry, type HubEnvReply } from "@/env/api"
+import { heldConflict, hubEntryWords, MASKED, STALE_ENV, VALUE_REQUIRED } from "@/env/text"
 import { HUB_ASSIGNMENTS_PATH, type AssignmentsReply } from "@/hub-credentials/api"
+import { keptSibling, NEW_ENTRY_REFUSED, switchedFrom } from "@/hub-credentials/text"
 import { SELF_NODE } from "@/lib/node"
 import { NODES_PATH } from "@/nodes/api"
 import { appRouter } from "#web/router"
@@ -199,6 +200,67 @@ test("a node holding a sibling switches in one save, listed apart in review, and
   const results = [...dialog.querySelectorAll<HTMLElement>('[data-testid="manage-nodes-result"]')]
   expect(results.map((result) => [result.dataset.node, result.dataset.outcome])).toEqual([[GPU, "conflict"], [NAS, "assigned"]])
   expect(results[0]!.textContent).toContain(heldConflict("other"))
+})
+
+test.each([
+  ["takes the sibling off", { outcome: "removed" }, switchedFrom("prod")],
+  ["keeps the sibling when the node refused the new entry", { outcome: "refused", code: "switch_refused", reason: "node_refused" }, keptSibling("prod", NEW_ENTRY_REFUSED)],
+] as const)("a switch's result says what it did with the sibling: it %s", async (_, removal, said) => {
+  await mount((request) => request.path === HUB_ASSIGNMENTS_PATH
+    ? Response.json({
+        ...ASSIGNMENTS,
+        revision: "10",
+        results: [
+          { resource: { kind: "variable", id: STAGING.id }, node: GPU, outcome: removal.outcome === "removed" ? "assigned" : "refused" },
+          { resource: { kind: "variable", id: PROD.id }, node: GPU, ...removal },
+        ],
+      })
+    : null)
+  await click(testId("manage-nodes", row(STAGING.id)))
+  const dialog = testId("manage-nodes-dialog")!
+  await click(dialog.querySelector(`[data-testid="manage-nodes-row"][data-node="${GPU}"] [role="checkbox"]`))
+  await click(testId("manage-nodes-review", dialog))
+  await click(testId("manage-nodes-save", dialog))
+
+  expect([...dialog.querySelectorAll('[data-testid="manage-nodes-switched"]')].map((note) => note.textContent)).toEqual([said])
+})
+
+/** Opens the entry dialog of `id`, ticks Change the value when `value` is given and types it, then saves. */
+async function edit(id: string, value: string | null) {
+  await click(testId("hub-env-edit", row(id)))
+  const form = testId("hub-env-form")!
+  expect(testId("hub-env-value", form)).toBeNull()
+  if (value !== null) {
+    await click(testId("hub-env-change-value", form))
+    const input = testId("hub-env-value", form) as HTMLInputElement
+    expect(input.value).toBe("")
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, value)
+      input.dispatchEvent(new Event("input", { bubbles: true }))
+    })
+  }
+  await click(testId("hub-env-save", form))
+}
+
+test.each([
+  ["sends no value unless the user chose to change it", null, {}],
+  ["may set an empty value", "", { value: "" }],
+  ["sends the new value", "dev", { value: "dev" }],
+])("editing a literal variable %s", async (_, value, body) => {
+  const sent = await mount((request) => (request.method === "PATCH" ? Response.json({ revision: "5", entry: PROD }) : null))
+
+  await edit(PROD.id, value)
+
+  expect(sent.filter((request) => request.method === "PATCH")).toEqual([{ path: hubEntryPath(PROD.id), method: "PATCH", ifMatch: `"${HUB.revision}"`, body }])
+})
+
+test("a secret's new value may not be empty", async () => {
+  const sent = await mount()
+
+  await edit("env_token", "")
+
+  expect(testId("hub-env-form")?.textContent).toContain(VALUE_REQUIRED)
+  expect(sent.filter((request) => request.method === "PATCH")).toEqual([])
 })
 
 test("a variable of the hub's own reveals its literal value, and a stale save says so and reads again", async () => {

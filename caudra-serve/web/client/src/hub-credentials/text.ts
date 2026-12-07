@@ -135,6 +135,27 @@ export function outcomeReason(result: NodeOutcome): string | null {
   return OUTCOME_REFUSALS[code] ?? code
 }
 
+const SWITCH_REFUSED = "switch_refused"
+const NODE_REFUSED = "node_refused"
+export const NEW_ENTRY_REFUSED = "The node refused the new entry."
+const NEW_ENTRY_MISSING = "The node did not get the new entry."
+export const switchedFrom = (sibling: string) => `Switched from ${sibling}.`
+export const keptSibling = (sibling: string, why: string) => `Kept ${sibling}: ${why}`
+
+/** Why a switch left the node holding its old entry, from the code the new entry was refused with. */
+function switchRefusal(code: string | undefined): string {
+  if (code === undefined) return NEW_ENTRY_MISSING
+  return code === NODE_REFUSED ? NEW_ENTRY_REFUSED : OUTCOME_REFUSALS[code] ?? code
+}
+
+/** What a switch did with `sibling`, the entry a node held before: took it off, or kept it and why. Null when the
+ * node did not hold it. */
+export function switchOutcome(sibling: string, removal: NodeOutcome): string | null {
+  if (removal.outcome === "removed") return switchedFrom(sibling)
+  if (removal.outcome !== "refused") return null
+  return keptSibling(sibling, removal.code === SWITCH_REFUSED ? switchRefusal(removal.reason) : outcomeReason(removal) ?? OUTCOME_LABELS.refused)
+}
+
 /** What the hub says of a Copilot token its own GitHub sign-in did not get. */
 const UNLENDABLE_TOKEN = "token_origin"
 const KEPT_BECAUSE: Record<string, string> = {

@@ -255,8 +255,8 @@ test.each([
   expect(JSON.parse(secretReply(value, everywhere).reply)).toEqual(expected)
 })
 
-test("a secret kept on the hub replies its entry and no value", () => {
-  expect(JSON.parse(hubSecretReply("env_1").reply)).toEqual({ request_secret: "hub", entry: "env_1" })
+test("a secret kept on the hub replies its entry and digest and no value", () => {
+  expect(JSON.parse(hubSecretReply("env_1", "d1").reply)).toEqual({ request_secret: "hub", entry: "env_1", digest: "d1" })
 })
 
 test("a declined secret replies the decline", () => {

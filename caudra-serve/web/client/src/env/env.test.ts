@@ -6,7 +6,7 @@ import { changesOf, planOf, rowsOf, switchesOf } from "@/headless/use-hub-assign
 import { entryGroups, inUse, siblingsOf, usesByDefault } from "@/headless/use-hub-env"
 import { envRefusal, hostGroups, setOps } from "@/headless/use-node-env"
 import type { AssignmentsReply, NodeOutcome } from "@/hub-credentials/api"
-import { outcomeReason } from "@/hub-credentials/text"
+import { keptSibling, NEW_ENTRY_REFUSED, outcomeReason, switchedFrom, switchOutcome } from "@/hub-credentials/text"
 import { Refused } from "@/lib/api"
 
 const STALE = "stale words"
@@ -54,7 +54,7 @@ const STAGING_RESOURCE = { kind: "variable", id: STAGING.id } as const
 
 test("a node holding a sibling entry switches to this one, and the save takes the sibling off it with the add", () => {
   const rows = rowsOf(ASSIGNMENTS, STAGING_RESOURCE, () => true, siblingsOf(REPLY.names[1]!, STAGING))
-  expect(rows.map((row) => [row.label, row.held?.label])).toEqual([["gpu", "prod"], ["nas", undefined]])
+  expect(rows.map((row) => [row.label, row.held?.map((sibling) => sibling.label)])).toEqual([["gpu", ["prod"]], ["nas", undefined]])
   const plan = planOf(rows, new Map([[GPU, true], [NAS, true]]))
   expect(switchesOf(plan).map((row) => row.label)).toEqual(["gpu"])
   expect(changesOf(STAGING_RESOURCE, plan)).toEqual([
@@ -66,6 +66,27 @@ test("a node holding a sibling entry switches to this one, and the save takes th
 test("a plain add sends no sibling change", () => {
   const rows = rowsOf(ASSIGNMENTS, STAGING_RESOURCE, () => true, siblingsOf(REPLY.names[1]!, STAGING))
   expect(changesOf(STAGING_RESOURCE, planOf(rows, new Map([[NAS, true]])))).toEqual([{ resource: STAGING_RESOURCE, add: [{ node: NAS }], remove: [] }])
+})
+
+test("a node holding two siblings lists both, and switching takes both off it", () => {
+  const OTHER = entry("env_other", "other")
+  const twice: AssignmentsReply = { ...ASSIGNMENTS, nodes: [{ ...ASSIGNMENTS.nodes[0]!, variables: [PROD.id, OTHER.id] }] }
+  const group = { name: "AWS_PROFILE", entries: [STAGING, PROD, OTHER], skipped_on_hub: false }
+  const rows = rowsOf(twice, STAGING_RESOURCE, () => true, siblingsOf(group, STAGING))
+  expect(rows[0]!.held?.map((sibling) => sibling.label)).toEqual(["prod", "other"])
+  expect(changesOf(STAGING_RESOURCE, planOf(rows, new Map([[GPU, true]])))).toEqual([
+    { resource: STAGING_RESOURCE, add: [{ node: GPU }], remove: [] },
+    { resource: { kind: "variable", id: PROD.id }, add: [], remove: [{ node: GPU }] },
+    { resource: { kind: "variable", id: OTHER.id }, add: [], remove: [{ node: GPU }] },
+  ])
+})
+
+test.each([
+  ["a removed sibling says the node switched", { outcome: "removed" }, switchedFrom("prod")],
+  ["a switch the node refused keeps the sibling", { outcome: "refused", code: "switch_refused", reason: "node_refused" }, keptSibling("prod", NEW_ENTRY_REFUSED)],
+  ["a sibling the node no longer held says nothing", { outcome: "not_assigned" }, null],
+] as const)("%s", (_, outcome, expected) => {
+  expect(switchOutcome("prod", { resource: { kind: "variable", id: PROD.id }, node: GPU, ...outcome })).toBe(expected)
 })
 
 test("a conflict names the entry the node holds instead", () => {

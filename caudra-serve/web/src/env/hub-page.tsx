@@ -55,14 +55,17 @@ import { useNodeEnv } from "@/headless/use-node-env"
 import { SELF_NODE } from "@/lib/node"
 
 const REFRESH = "Refresh"
-const KEEP_VALUE = "Leave empty to keep the value."
+const CHANGE_VALUE = "Change the value"
+const EMPTY_VARIABLE_HINT = `${VALUE_HINT} Leave it empty to set an empty value.`
 
-/** Adds an entry, or changes one's name, label or value. A value is never filled in: an empty one keeps it. */
+/** Adds an entry, or changes one's name, label or value. A value is never filled in, and an edit sends one only once
+ * the user chose to change it. A variable's new value may be empty. */
 function EntryDialog({ hub, editing, onClose }: { hub: HubEnv; editing: HubEntry | null; onClose: () => void }) {
   const id = useId()
   const [label, setLabel] = useState(editing?.label ?? "")
   const [name, setName] = useState(editing?.name ?? "")
   const [kind, setKind] = useState<LentKind>(editing?.kind ?? "variable")
+  const [changesValue, setChangesValue] = useState(editing === null)
   const [value, setValue] = useState(editing?.reference ?? "")
   const [useHere, setUseHere] = useState<boolean | null>(null)
   const [checked, setChecked] = useState(false)
@@ -71,10 +74,11 @@ function EntryDialog({ hub, editing, onClose }: { hub: HubEnv; editing: HubEntry
   const typed = name.trim()
   const current = inUse(hub.reply?.names.find((group) => group.name === typed))
   const usedHere = useHere ?? usesByDefault(hub.reply, typed)
+  const secret = kind === "secret"
   const problems = {
     label: label.trim() === "" ? LABEL_REQUIRED : null,
     name: nameProblem(typed),
-    value: editing === null && value === "" ? VALUE_REQUIRED : null,
+    value: changesValue && value === "" && (editing === null || secret) ? VALUE_REQUIRED : null,
   }
   const shown = (problem: string | null) => (checked ? problem : null)
   const submit = async (event: FormEvent) => {
@@ -87,14 +91,13 @@ function EntryDialog({ hub, editing, onClose }: { hub: HubEnv; editing: HubEntry
       : await hub.change(editing, {
           ...(typed === editing.name ? {} : { name: typed }),
           ...(label.trim() === editing.label ? {} : { label: label.trim() }),
-          ...(value === "" || value === editing.reference ? {} : { value }),
+          ...(changesValue ? { value } : {}),
         })
     setSaving(false)
     if (!outcome.done) return setRefusal(outcome.message)
     setValue("")
     onClose()
   }
-  const secret = kind === "secret"
   return (
     <Dialog open onOpenChange={(open) => { if (!open) onClose() }}>
       <DialogContent className="sm:max-w-md" data-testid="hub-env-form">
@@ -121,9 +124,17 @@ function EntryDialog({ hub, editing, onClose }: { hub: HubEnv; editing: HubEntry
                 </Select>
               </div>
             )}
-            <Field id={`${id}-value`} label={VALUE} hint={editing ? KEEP_VALUE : secret ? SECRET_VALUE_HINT : VALUE_HINT} problem={shown(problems.value)}>
-              <Input id={`${id}-value`} type={secret ? "password" : "text"} autoComplete={secret ? "new-password" : "off"} spellCheck={false} autoCapitalize="none" value={value} onChange={(event) => setValue(event.target.value)} aria-invalid={shown(problems.value) !== null} className="font-mono pointer-coarse:min-h-11" data-testid="hub-env-value" />
-            </Field>
+            {editing !== null && (
+              <div className="flex items-center gap-3">
+                <Checkbox id={`${id}-change-value`} checked={changesValue} onCheckedChange={(next) => setChangesValue(next === true)} data-testid="hub-env-change-value" />
+                <Label htmlFor={`${id}-change-value`}>{CHANGE_VALUE}</Label>
+              </div>
+            )}
+            {changesValue && (
+              <Field id={`${id}-value`} label={VALUE} hint={secret ? SECRET_VALUE_HINT : editing ? EMPTY_VARIABLE_HINT : VALUE_HINT} problem={shown(problems.value)}>
+                <Input id={`${id}-value`} type={secret ? "password" : "text"} autoComplete={secret ? "new-password" : "off"} spellCheck={false} autoCapitalize="none" value={value} onChange={(event) => setValue(event.target.value)} aria-invalid={shown(problems.value) !== null} className="font-mono pointer-coarse:min-h-11" data-testid="hub-env-value" />
+              </Field>
+            )}
             {editing === null && (
               <div className="flex flex-col gap-1">
                 <div className="flex items-center gap-3">

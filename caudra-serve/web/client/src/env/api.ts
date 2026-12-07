@@ -10,6 +10,7 @@ const ENV_PATH = "/manage/env"
 export const HUB_ENV_PATH = "/api/hub-env"
 export const HUB_ENV_ENTRIES_PATH = `${HUB_ENV_PATH}/entries`
 export const HUB_ENV_REVEAL_PATH = `${HUB_ENV_PATH}/reveal`
+export const HUB_ENV_KEEP_PATH = `${HUB_ENV_PATH}/keep`
 /** The operations a node lists for what this page may do with its environment. */
 export const ENV_READ_OPERATION = "env.read"
 export const ENV_WRITE_OPERATION = "env.write"
@@ -146,6 +147,16 @@ export type HubEnvReply = z.infer<typeof hubEnvReplySchema>
 const entryReplySchema = revisionSchema.extend({ entry: hubEntrySchema })
 /** A new entry, with what lending it did for each node `lend_to` named. */
 const createdReplySchema = entryReplySchema.extend({ lent: z.array(outcomeSchema).default([]) })
+/** A kept secret: the entry the node holds it by, and the digest the node holds the value by once it arrives. */
+const keptReplySchema = createdReplySchema.extend({ digest: z.string() })
+export type KeptReply = z.infer<typeof keptReplySchema>
+
+/** Why the hub kept nothing: the node's entry of the name, or its holders, are not what the keep confirmed, or the
+ * node did not take the new entry. */
+export const keepRefusalSchema = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("holders_changed"), held: z.string().nullable(), holders: z.array(z.string()) }),
+  z.object({ kind: z.literal("not_kept"), lent: z.array(outcomeSchema) }),
+])
 
 export interface NewEntry {
   name: string
@@ -168,6 +179,16 @@ export interface EntryChange {
   value?: string
 }
 
+/** A secret a session on `node` asked for, kept on the hub for that node. `replace` names the entry of `name` the
+ * node holds and every holder the user confirmed. `label` names the new entry when the hub creates one. */
+export interface KeptSecret {
+  node: NodeId
+  name: string
+  value: string
+  label?: string
+  replace?: { id: string; holders: string[] }
+}
+
 export interface EnvClient {
   read: (node: NodeId, signal?: AbortSignal) => Promise<EnvReply>
   /** Applies `ops` in one save while the node's environment is still at `revision`, answering the next revision. */
@@ -188,6 +209,9 @@ export interface EnvClient {
   revealEntry: (id: string) => Promise<string>
   /** Makes `entry` the one this hub's own shell commands use for `name`, or none with null. */
   useOnHub: (revision: string, name: string, entry: string | null) => Promise<void>
+  /** Keeps a secret on the hub for a node: over the secret entry of its name the node holds, else in a new entry
+   * the node switches to. */
+  keep: (secret: KeptSecret) => Promise<KeptReply>
 }
 
 export function envClient(fetch: Fetch, storage: TokenStorage): EnvClient {
@@ -213,5 +237,6 @@ export function envClient(fetch: Fetch, storage: TokenStorage): EnvClient {
     removeEntry: async (revision, id) => { await send(hubEntryPath(id), { method: "DELETE", headers: { "If-Match": `"${revision}"` } }) },
     revealEntry: async (id) => revealedSchema.parse(await json(HUB_ENV_REVEAL_PATH, "POST", { id })).value,
     useOnHub: async (revision, name, entry) => { await json(hubUsesPath(name), "PUT", { entry }, revision) },
+    keep: async (secret) => keptReplySchema.parse(await json(HUB_ENV_KEEP_PATH, "POST", secret)),
   }
 }

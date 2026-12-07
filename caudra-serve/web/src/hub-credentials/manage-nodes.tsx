@@ -13,7 +13,7 @@ import { Label } from "#web/components/ui/label"
 import { DialogHelpTitle } from "#web/docs/help-button"
 import { changeable, matching, switchesOf, useManageNodes, type HubOutcome, type HubSide, type ManageStep, type NodeRow, type Plan, type Sibling } from "@/headless/use-hub-assignments"
 import type { HubResource, NodeOutcome } from "@/hub-credentials/api"
-import { nodeRefused, OUTCOME_LABELS, outcomeReason } from "@/hub-credentials/text"
+import { nodeRefused, OUTCOME_LABELS, outcomeReason, switchOutcome } from "@/hub-credentials/text"
 import { OFFLINE, ONLINE } from "@/store"
 
 export const MANAGE_NODES_TITLE = "Manage nodes"
@@ -95,9 +95,11 @@ function rowDetail(row: NodeRow, resource: HubResource, name: string, lendable: 
   if (row.refused !== undefined) return nodeRefused(resource, row.refused)
   if (row.holds) return heldDetail(row, resource)
   if (!lendable) return unlendable ?? NOT_LENDABLE
-  if (row.held !== undefined) return chosen ? switchFrom(row.held.label, name) : usesSibling(row.held.label)
+  if (row.held !== undefined) return chosen ? switchFrom(heldLabels(row), name) : usesSibling(heldLabels(row))
   return chosen && !row.online ? WHEN_ONLINE : null
 }
+
+const heldLabels = (row: NodeRow) => row.held?.map((sibling) => sibling.label).join(", ") ?? ""
 
 /** What this hub's own row says of a change to it, in review and in the results. */
 export interface HubWords {
@@ -150,7 +152,7 @@ export function ManageNodesDialog({ resource, name, lendable, unlendable, sharin
           {flow.reply === null && !flow.failure && <p role="status" className="text-muted-foreground">{LOADING_NODES}</p>}
           {flow.reply !== null && flow.step === "targets" && <Targets flow={flow} resource={resource} name={name} lendable={lendable} unlendable={unlendable} hub={hub} />}
           {flow.step === "review" && <Review flow={flow} hub={hub} name={name} warning={sharingWarning !== undefined && sharersAfter > 1 ? sharingWarning : undefined} />}
-          {flow.step === "results" && <Results results={flow.results} hubResult={flow.hubResult} hub={hub} label={flow.label} />}
+          {flow.step === "results" && <Results results={flow.results} switched={flow.switched} siblings={siblings ?? []} hubResult={flow.hubResult} hub={hub} label={flow.label} />}
           {flow.saveFailure && <Notice tone="danger" role="alert" data-testid="manage-nodes-save-failed">{flow.saveFailure}</Notice>}
           <p role="status" className="sr-only">{flow.saving ? SAVING : ""}</p>
         </DialogBody>
@@ -298,7 +300,7 @@ function Review({ flow, hub, name, warning }: { flow: Flow; hub?: HubRow; name: 
       {hub && flow.hubResult && <HubOutcomeRow outcome={flow.hubResult} hub={hub} testId="manage-nodes-hub-saved" />}
       {hub && hubChange !== null && <h4 className="font-medium" data-testid="manage-nodes-hub-change">{hubChange ? hub.review.on : hub.review.off}</h4>}
       <PlannedNodes title={addsTo(added.length)} rows={added} testId="manage-nodes-adds" />
-      <PlannedNodes title={switches(switched.length)} rows={switched} testId="manage-nodes-switches" detail={(row) => switchFrom(row.held?.label ?? "", name)} />
+      <PlannedNodes title={switches(switched.length)} rows={switched} testId="manage-nodes-switches" detail={(row) => switchFrom(heldLabels(row), name)} />
       <PlannedNodes title={removesFrom(plan.remove.length)} rows={plan.remove} testId="manage-nodes-removes" />
       {flow.changes === 0 && <p className="text-muted-foreground">{NOTHING_TO_SAVE}</p>}
       {warning && <Notice tone="warning" data-testid="manage-nodes-warning"><span className="whitespace-pre-wrap">{warning}</span></Notice>}
@@ -323,8 +325,19 @@ function HubOutcomeRow({ outcome, hub, testId }: { outcome: HubOutcome; hub: Hub
   )
 }
 
-/** What the hub did for itself and for each node, the refused ones alone on request while any were refused. */
-function Results({ results, hubResult, hub, label }: { results: readonly NodeOutcome[]; hubResult: HubOutcome | null; hub?: HubWords; label: (node: string) => string }) {
+/** What the hub did for itself and for each node, with what each switch did with the entry the node held before, the
+ * refused ones alone on request while any were refused. */
+function Results({ results, switched, siblings, hubResult, hub, label }: {
+  results: readonly NodeOutcome[]
+  switched: readonly NodeOutcome[]
+  siblings: readonly Sibling[]
+  hubResult: HubOutcome | null
+  hub?: HubWords
+  label: (node: string) => string
+}) {
+  const siblingLabel = (resource: HubResource) => (resource.kind === "variable" ? siblings.find((other) => other.id === resource.id)?.label ?? resource.id : "")
+  const switchNotes = (node: string) =>
+    switched.filter((removal) => removal.node === node).flatMap((removal) => switchOutcome(siblingLabel(removal.resource), removal) ?? [])
   const [refusedOnly, setRefusedOnly] = useState(false)
   const nodesRefused = results.filter((result) => result.outcome === "refused")
   const hubRefused = hubResult?.refused !== undefined
@@ -359,6 +372,7 @@ function Results({ results, hubResult, hub, label }: { results: readonly NodeOut
                 <StatusPill size="sm" tone={result.outcome === "refused" ? "error" : result.outcome === "conflict" ? "warn" : "ok"} label={OUTCOME_LABELS[result.outcome]} />
               </div>
               {reason && <p className="text-xs text-muted-foreground">{reason}</p>}
+              {switchNotes(result.node).map((note) => <p key={note} className="text-xs text-muted-foreground" data-testid="manage-nodes-switched">{note}</p>)}
               {keptKeyless(result) && result.resource.kind === "mcp" && <p className="text-xs text-muted-foreground" data-testid="manage-nodes-kept-keyless">{ASSIGNED_UNSIGNED}</p>}
               {keptKeyless(result) && result.resource.kind !== "mcp" && (
                 <p className="text-xs text-muted-foreground" data-testid="manage-nodes-kept-keyless">

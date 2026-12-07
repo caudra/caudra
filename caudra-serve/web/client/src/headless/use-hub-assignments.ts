@@ -20,8 +20,9 @@ export interface NodeRow {
   keyless: boolean
   /** The node's own code for refusing this resource, once it refused it. */
   refused?: string
-  /** Another entry of the same variable name the node holds, which giving it this one replaces. */
-  held?: Sibling
+  /** The other entries of the same variable name the node holds, which giving it this one replaces. A node holds at
+   * most one, but a switch takes off every one it lists. */
+  held?: Sibling[]
 }
 
 /** Another of the hub's resources a node holds at most one of alongside this one: an env entry of the same name. */
@@ -76,15 +77,15 @@ function refusalOf(holding: NodeHolding, resource: HubResource) {
   return holding.refused_endpoints?.find((refusal) => refusal.class === resource.class && refusal.name === resource.name)?.code
 }
 
-/** Each paired node of `reply` as a row for `resource`, by label, with the first of `siblings` it holds. */
+/** Each paired node of `reply` as a row for `resource`, by label, with each of `siblings` it holds. */
 export function rowsOf(reply: AssignmentsReply, resource: HubResource, online: (node: string) => boolean, siblings: readonly Sibling[] = []): NodeRow[] {
   return reply.nodes
     .map((holding) => {
       const held = heldBy(holding, resource)
-      const sibling = siblings.find((other) => holding.variables?.includes(other.id))
+      const heldSiblings = siblings.filter((other) => holding.variables?.includes(other.id))
       return {
         id: holding.node, label: holding.label, online: online(holding.node), managed: holding.managed, holds: held !== undefined, keyless: held?.keyless === true, refused: refusalOf(holding, resource),
-        ...(held === undefined && sibling !== undefined ? { held: sibling } : {}),
+        ...(held === undefined && heldSiblings.length > 0 ? { held: heldSiblings } : {}),
       }
     })
     .sort((left, right) => left.label.localeCompare(right.label) || left.id.localeCompare(right.id))
@@ -114,7 +115,7 @@ export const switchesOf = (plan: Plan) => plan.add.filter((row) => row.held !== 
 export function changesOf(resource: HubResource, plan: Plan): AssignmentChange[] {
   const own: AssignmentChange = { resource, add: plan.add.map((row) => ({ node: row.id })), remove: plan.remove.map((row) => ({ node: row.id })) }
   const switched = new Map<string, string[]>()
-  for (const { id, held } of plan.add) if (held !== undefined) switched.set(held.id, [...(switched.get(held.id) ?? []), id])
+  for (const { id, held } of plan.add) for (const sibling of held ?? []) switched.set(sibling.id, [...(switched.get(sibling.id) ?? []), id])
   return [own, ...[...switched].map(([id, nodes]): AssignmentChange => ({ resource: { kind: "variable", id }, add: [], remove: nodes.map((node) => ({ node })) }))]
 }
 
@@ -161,6 +162,7 @@ export function useManageNodes(resource: HubResource, open: boolean, onChanged?:
   const [query, setQuery] = useState("")
   const [step, setStep] = useState<ManageStep>("targets")
   const [results, setResults] = useState<NodeOutcome[]>([])
+  const [switched, setSwitched] = useState<NodeOutcome[]>([])
   const [submitted, setSubmitted] = useState<ReadonlyMap<string, boolean>>(new Map())
   const [saving, setSaving] = useState(false)
   const [saveFailure, setSaveFailure] = useState<string | null>(null)
@@ -179,6 +181,7 @@ export function useManageNodes(resource: HubResource, open: boolean, onChanged?:
     setQuery("")
     setStep("targets")
     setResults([])
+    setSwitched([])
     setSaveFailure(null)
     setMoved(null)
     setHubMoved(false)
@@ -253,7 +256,9 @@ export function useManageNodes(resource: HubResource, open: boolean, onChanged?:
       }
       const answer = await client.changeAssignments(reply.revision, changes)
       setReply(answer)
-      setResults((earlier) => mergedOutcomes(earlier, (answer.results ?? []).filter((result) => answersFor(result, resource))))
+      const answered = answer.results ?? []
+      setResults((earlier) => mergedOutcomes(earlier, answered.filter((result) => answersFor(result, resource))))
+      setSwitched((earlier) => mergedOutcomes(earlier, answered.filter((result) => !answersFor(result, resource))))
       setSubmitted((earlier) => new Map([...earlier, ...delta]))
       setEdits(new Map())
       setMoved(null)
@@ -288,7 +293,7 @@ export function useManageNodes(resource: HubResource, open: boolean, onChanged?:
   const changes = plan.add.length + plan.remove.length + (hubChange === null ? 0 : 1)
 
   return {
-    reply, failure, rows, plan, changes, chosen, label, choose, chooseMatching, query, setQuery, step, setStep, save: () => submit(edits, hubChange), retryFailed, results,
+    reply, failure, rows, plan, changes, chosen, label, choose, chooseMatching, query, setQuery, step, setStep, save: () => submit(edits, hubChange), retryFailed, results, switched,
     failed, hubFailed, saving, saveFailure, moved, hubMoved, hubChosen, hubChange, chooseHub, hubResult,
   }
 }

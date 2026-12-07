@@ -470,9 +470,10 @@ export function secretReply(value: string | null, everySession: boolean): Native
 }
 
 /** The reply to a masked field whose value the hub keeps as entry `entry` and lends to the
- * node, so the value reaches the node by lease and never in the reply. */
-export function hubSecretReply(entry: string): NativeAnswer {
-  return { reply: JSON.stringify({ [SECRET_REPLY_KEY]: "hub", entry }) }
+ * node, so the value reaches the node by lease and never in the reply. `digest` names the
+ * value the hub kept, which the node waits for. */
+export function hubSecretReply(entry: string, digest: string): NativeAnswer {
+  return { reply: JSON.stringify({ [SECRET_REPLY_KEY]: "hub", entry, digest }) }
 }
 
 export const controlResultSchema = z.looseObject({ kind: z.string(), detail: z.unknown().optional() })
