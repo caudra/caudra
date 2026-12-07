@@ -553,7 +553,9 @@ impl Apps {
     }
 
     /// Records that a handler of `app`'s `trigger` commissioned `session`, so the end of its
-    /// first turn runs the app's `on_commission_finished`. Blocks.
+    /// first turn runs the app's `on_commission_finished`, or, should no server see it end, the
+    /// next server's [`Self::abandon_commissions`] does. Record it before the session takes its
+    /// prompt. Blocks.
     pub fn commissioned(&self, app: &str, trigger: &str, session: &str) -> Result<(), InvokeError> {
         let app = self.installation(app)?.id;
         self.database()
