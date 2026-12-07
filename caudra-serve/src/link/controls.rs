@@ -3,7 +3,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use caudra_agent::native::WireDirectory;
-use caudra_link::{AddressKind, Channel, CloseCode, HubAddress, Link, LinkError};
+use caudra_link::{AddressKind, Channel, CloseCode, HubAddress, Invitation, Link, LinkError};
 use caudra_storage::StateDir;
 use caudra_storage::id::SessionId;
 use thiserror::Error;
@@ -407,7 +407,12 @@ impl LinkedControl {
 
     /// Pairs and starts any newly selected hub. Blocks; run off the UI executor.
     pub fn pair(&self, invitation: &str) -> Result<String, NodeError> {
-        let pin = pair_pin(&self.dialer.store, invitation, None, true)?;
+        let pin = pair_pin(
+            &self.dialer.store,
+            &Invitation::parse(invitation)?,
+            None,
+            true,
+        )?;
         let hubs = chosen(
             &self.dialer.store,
             &self.selected,

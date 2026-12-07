@@ -50,6 +50,7 @@ use super::{hello, now_ms};
 use crate::acp_socket::{SOCKET_LIMITS, Sockets};
 use crate::auth::{Auth, Secret};
 use crate::browser::{self, Browsers};
+use crate::console::aligned;
 use crate::devices::Devices;
 use crate::instance::SERVE_DIRECTORY;
 #[cfg(unix)]
@@ -73,8 +74,8 @@ pub const NODE_READY_LINE: &str = "Caudra node ready";
 pub const NO_PAIRED_HUB_LINE: &str = "No hub is paired with this machine. On the hub, run caudra serve pair --node, then run the caudra link command it prints here.";
 const THREAD_NAME: &str = "caudra-node";
 const WORKER_THREADS: usize = 2;
-const LINKING_LINE: &str = "Linking to";
-const ROOTS_LINE: &str = "Hubs reach sessions, files, and terminals under";
+const HUBS_LABEL: &str = "Hubs";
+const REACHES_LABEL: &str = "Reaches";
 const REVOKED_LINE: &str = "revoked this machine, so caudra node no longer dials it";
 const REMOVED_LINE: &str = "removed this machine, so caudra node no longer dials it. A new invitation from it pairs it again";
 const FORGOTTEN_LINE: &str = "was removed with caudra link remove, so its link closed";
@@ -102,6 +103,9 @@ const NOT_MANAGING_LINE: &str =
     "It does not manage this machine. Hand it management with caudra link manage.";
 const NO_MANAGE_LINE: &str = "It may not manage this machine.";
 const NO_MANAGING_HUB_LINE: &str = "No hub manages this machine.";
+pub(crate) const ALREADY_PAIRED_LINE: &str = "This machine is already paired with hub";
+const SPENT_LINE: &str =
+    "The hub refused this invitation because it expired or another node used it.";
 #[cfg(not(unix))]
 const HOST_NAME_VAR: &str = "COMPUTERNAME";
 
@@ -136,9 +140,13 @@ pub enum NodeError {
     )]
     NoKey,
     #[error(
-        "could not pair with the hub at {0}: {1}. If the hub is up, the invitation expired or another node used it. Ask the hub for a new one"
+        "could not pair with the hub at {0}: {1}. Check that the hub runs and that this machine reaches its address"
     )]
     NotPaired(String, LinkError),
+    #[error(
+        "the hub at {0} refused the invitation because it expired or another node used it. For a new one, run caudra serve pair --node on the hub"
+    )]
+    InvitationRefused(String),
     #[error(
         "hub {0} manages this machine and sets its link limits. Change them on the hub, or run caudra link manage --none first"
     )]
@@ -173,52 +181,82 @@ impl NodeError {
 /// `label` or else by its address, and answers what `caudra link` prints.
 /// With `manage`, a hub paired for the first time manages this machine
 /// unless another hub already does, and a hub paired before keeps what it
-/// had. Without it, the hub may not manage it.
+/// had. Without it, the hub may not manage it. A hub this machine may still
+/// link to needs no invitation, so its refusing a spent one says so and
+/// succeeds.
 pub fn pair_hub(
     store: &LinkStore,
     url: &str,
     label: Option<&str>,
     manage: bool,
 ) -> Result<String, NodeError> {
-    let pin = pair_pin(store, url, label, manage)?;
+    let invitation = Invitation::parse(url)?;
+    let pin = match pair_pin(store, &invitation, label, manage) {
+        Ok(pin) => pin,
+        Err(refused @ NodeError::InvitationRefused(_)) => {
+            return match linkable_pin(store, &invitation)? {
+                Some(pin) => Ok(format!(
+                    "{ALREADY_PAIRED_LINE} {}, so it needs no invitation. {SPENT_LINE}",
+                    pin.label
+                )),
+                None => Err(refused),
+            };
+        }
+        Err(error) => return Err(error),
+    };
     let management = match pin.management {
         Management::Managing => MANAGES_LINE,
         Management::Operational => NOT_MANAGING_LINE,
         Management::OptedOut => NO_MANAGE_LINE,
     };
     Ok(format!(
-        "Paired with hub {} ({}). {management} Run caudra node to serve it.",
+        "Paired with hub {} ({}). {management}",
         pin.label, pin.id
     ))
 }
 
+/// Pairs with the hub `invitation` names. A failure of the link itself
+/// names the hub's address.
 pub(super) fn pair_pin(
     store: &LinkStore,
-    url: &str,
+    invitation: &Invitation,
     label: Option<&str>,
     manage: bool,
 ) -> Result<HubPin, NodeError> {
-    let invitation = Invitation::parse(url)?;
     if let Some(pin) = store.pin(&invitation.hub.to_string())?
         && pin.revoked_at.is_some()
     {
         return Err(NodeError::RevokedHub(pin.label));
     }
-    let label = label.map_or_else(|| address(invitation.dial_address()), str::to_owned);
+    let hub_address = address(invitation.dial_address());
+    let label = label.map_or_else(|| hub_address.clone(), str::to_owned);
     let asked = if manage {
         Management::Managing
     } else {
         Management::OptedOut
     };
-    let mut pin = Builder::new_current_thread()
+    let enrolled = Builder::new_current_thread()
         .enable_all()
         .build()?
-        .block_on(dial::enroll(store, &invitation, &label, asked))?;
+        .block_on(dial::enroll(store, invitation, &label, asked));
+    let mut pin = enrolled.map_err(|error| match NodeError::from(error) {
+        NodeError::Link(LinkError::InvitationRefused) => NodeError::InvitationRefused(hub_address),
+        NodeError::Link(error) => NodeError::NotPaired(hub_address, error),
+        error => error,
+    })?;
     if !manage && pin.management != Management::OptedOut {
         store.set_management(&pin.id, Management::OptedOut)?;
         pin.management = Management::OptedOut;
     }
     Ok(pin)
+}
+
+/// The pin of the hub `invitation` names, when this machine paired with it
+/// and may still link to it.
+fn linkable_pin(store: &LinkStore, invitation: &Invitation) -> Result<Option<HubPin>, NodeError> {
+    Ok(store
+        .pin(&invitation.hub.to_string())?
+        .filter(|pin| pin.authorize(now_ms()).is_ok()))
 }
 
 /// Pairs this machine with the hub the invitation `url` names, as `caudra
@@ -227,16 +265,10 @@ pub(super) fn pair_pin(
 /// did not need to.
 pub fn pair_unless_paired(store: &LinkStore, url: &str) -> Result<Option<String>, NodeError> {
     let invitation = Invitation::parse(url)?;
-    if store
-        .pin(&invitation.hub.to_string())?
-        .is_some_and(|pin| pin.authorize(now_ms()).is_ok())
-    {
+    if linkable_pin(store, &invitation)?.is_some() {
         return Ok(None);
     }
-    let pin = pair_pin(store, url, None, true).map_err(|error| match error {
-        NodeError::Link(error) => NodeError::NotPaired(address(invitation.dial_address()), error),
-        error => error,
-    })?;
+    let pin = pair_pin(store, &invitation, None, true)?;
     Ok(Some(format!("Paired with hub {} ({}).", pin.label, pin.id)))
 }
 
@@ -768,26 +800,29 @@ impl HeadlessNode {
         LinkedProcess::start(store, parts, ProcessKind::Headless).map(Self)
     }
 
-    /// What a started node prints: [`NODE_READY_LINE`], each hub it links
-    /// to, and where those hubs may reach.
+    /// What a started node prints: [`NODE_READY_LINE`], then the hubs it
+    /// links to and the directories those hubs reach, aligned.
     pub fn ready_lines(&self) -> String {
-        let mut lines = vec![NODE_READY_LINE.to_owned()];
-        lines.extend(
-            self.0
-                .control
-                .hubs()
-                .iter()
-                .map(|hub| format!("{LINKING_LINE} {hub}")),
-        );
-        let roots: Vec<String> = self
+        let hubs = self
+            .0
+            .control
+            .hubs()
+            .iter()
+            .map(|hub| hub.name().to_owned())
+            .collect();
+        let roots = self
             .0
             .roots
             .paths()
             .iter()
             .map(|root| root.display().to_string())
             .collect();
-        lines.push(format!("{ROOTS_LINE} {}", roots.join(", ")));
-        lines.join("\n")
+        let rows = aligned(&[(HUBS_LABEL, hubs), (REACHES_LABEL, roots)]);
+        [NODE_READY_LINE.to_owned()]
+            .into_iter()
+            .chain(rows)
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 
     /// Blocks until a stop is requested, every hub it paired with revoked

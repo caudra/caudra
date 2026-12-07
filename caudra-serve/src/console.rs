@@ -13,7 +13,7 @@ use crossterm::terminal::{self, Clear, ClearType};
 
 use crate::auth::{PairingId, PairingState};
 use crate::interfaces::PairChoice;
-use crate::{PAIR_HINT, READY_LINE, SIGNED_IN_LINE, pair_lines, qr};
+use crate::{PAIR_HINT, READY_LINE, SIGNED_IN_LINE, qr};
 
 const ESCAPE: char = '\x1b';
 /// The last character of the colour escapes a QR code prints.
@@ -25,6 +25,14 @@ const PAIR_EXPIRED: &str =
     "The links for other devices expired. Run caudra serve pair for fresh ones.";
 const PAIR_CANCELLED: &str = "Signing out every device spent the links for other devices. Run caudra serve pair for fresh ones.";
 const PAIR_ANOTHER: &str = "Run caudra serve pair to sign in another device.";
+pub(crate) const INDENT: &str = "  ";
+const COLUMN_GAP: &str = "  ";
+const LOCAL_LABEL: &str = "Local";
+const OTHER_DEVICES_LINE: &str =
+    "Links for other devices. Each signs in one device, once, within 5 minutes:";
+const QR_CODE_FOR: &str = "QR code for";
+/// What a server on an address beyond loopback warns of.
+pub const PLAIN_HTTP: &str = "Warning: other devices reach this server over plain HTTP, which anyone on the network between them can read and change. Outside a trusted network such as a tailnet, use caudra connect, ssh -L, or a TLS proxy such as tailscale serve.";
 
 static CONSOLE: Mutex<Console> = Mutex::new(Console {
     ready: None,
@@ -105,29 +113,46 @@ impl ReadyScreen {
     pub fn render(&self) -> String {
         let mut lines = vec![READY_LINE.to_owned()];
         let local = &self.local;
-        lines.push(match &local.state {
+        let shown = match &local.state {
             PairingState::Pending => local.url.clone(),
             settled => local_line(settled),
-        });
-        match &self.pair {
-            None => {
-                if self.qr_codes
-                    && local.state == PairingState::Pending
-                    && let Some(code) = qr::terminal(&local.url)
-                {
-                    lines.push(code);
-                }
+        };
+        lines.extend(aligned(&[(LOCAL_LABEL, vec![shown])]));
+        let Some(pair) = &self.pair else {
+            if self.qr_codes
+                && local.state == PairingState::Pending
+                && let Some(code) = qr::terminal(&local.url)
+            {
+                lines.push(code);
             }
-            Some(pair) if pair.state == PairingState::Pending => {
-                lines.push(pair_lines(&pair.links));
-                if self.qr_codes
-                    && let Some(code) = qr::terminal(&pair.links[0].url)
-                {
-                    lines.push(format!("{}:\n{code}\n{PAIR_HINT}", pair.likeliest));
-                }
+            return lines.join("\n");
+        };
+        if pair.state == PairingState::Pending {
+            lines.push(format!("{INDENT}{OTHER_DEVICES_LINE}"));
+            let rows: Vec<_> = pair
+                .links
+                .iter()
+                .map(|link| (link.interface.as_str(), vec![link.url.clone()]))
+                .collect();
+            lines.extend(
+                aligned(&rows)
+                    .into_iter()
+                    .map(|row| format!("{INDENT}{row}")),
+            );
+            if self.qr_codes
+                && let Some(code) = qr::terminal(&pair.links[0].url)
+            {
+                lines.push(format!("{INDENT}{QR_CODE_FOR} {}:\n{code}", pair.likeliest));
             }
-            Some(pair) => lines.push(pair_line(&pair.state)),
+            lines.push(format!("{INDENT}{PAIR_HINT}"));
+        } else {
+            lines.extend(
+                pair_line(&pair.state)
+                    .lines()
+                    .map(|line| format!("{INDENT}{line}")),
+            );
         }
+        lines.push(format!("{INDENT}{PLAIN_HTTP}"));
         lines.join("\n")
     }
 
@@ -264,6 +289,24 @@ pub(crate) fn unpin() {
     console().pinned = None;
 }
 
+/// `rows` as indented lines, each label padded to the widest, and each value
+/// after a label's first on a line of its own, under the first.
+pub(crate) fn aligned(rows: &[(&str, Vec<String>)]) -> Vec<String> {
+    let width = rows
+        .iter()
+        .map(|(label, _)| label.chars().count())
+        .max()
+        .unwrap_or_default();
+    rows.iter()
+        .flat_map(|(label, values)| {
+            values.iter().enumerate().map(move |(index, value)| {
+                let label = if index == 0 { label } else { "" };
+                format!("{INDENT}{label:<width$}{COLUMN_GAP}{value}")
+            })
+        })
+        .collect()
+}
+
 fn write_line(stdout: &mut Stdout, line: impl Display) {
     if let Err(error) = writeln!(stdout, "{line}") {
         tracing::debug!(%error, "terminal output lost");
@@ -321,6 +364,7 @@ mod tests {
 
     const LOCAL_URL: &str = "http://127.0.0.1:22838/#code=local";
     const OTHER_URL: &str = "http://192.168.1.5:22838/#code=other";
+    const TAILNET_URL: &str = "http://100.64.0.2:22838/#code=other";
     const LIKELIEST: &str = "eth0 (192.168.1.5)";
     const LABEL: &str = "Firefox on Android";
     const ADDRESS: &str = "192.168.1.9:51000";
@@ -333,16 +377,51 @@ mod tests {
         assert_eq!(screen_rows(text, columns), rows);
     }
 
+    #[test]
+    fn aligned_rows_put_each_further_value_under_the_first() {
+        let rows = [
+            ("Hubs", vec!["box:443".to_owned(), "laptop:443".to_owned()]),
+            ("Reaches", vec!["/work".to_owned()]),
+        ];
+
+        assert_eq!(
+            aligned(&rows),
+            [
+                "  Hubs     box:443",
+                "           laptop:443",
+                "  Reaches  /work"
+            ]
+        );
+    }
+
     fn pairing(name: &str) -> PairingId {
         PairingId::try_from(format!("{name:A<43}")).unwrap()
     }
 
     fn links() -> Vec<PairChoice> {
-        vec![PairChoice {
-            interface: "eth0".to_owned(),
-            address: "192.168.1.5:22838".to_owned(),
-            url: OTHER_URL.to_owned(),
-        }]
+        vec![
+            PairChoice {
+                interface: "eth0".to_owned(),
+                address: "192.168.1.5:22838".to_owned(),
+                url: OTHER_URL.to_owned(),
+            },
+            PairChoice {
+                interface: "tailscale0".to_owned(),
+                address: "100.64.0.2:22838".to_owned(),
+                url: TAILNET_URL.to_owned(),
+            },
+        ]
+    }
+
+    /// The block a started server prints, its local line and the lines in
+    /// place of the links for other devices given.
+    fn block(local: &str, other_devices: &[&str]) -> String {
+        [READY_LINE.to_owned(), format!("  Local  {local}")]
+            .into_iter()
+            .chain(other_devices.iter().map(|line| format!("  {line}")))
+            .chain([format!("  {PLAIN_HTTP}")])
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 
     fn screen(pair: bool, qr_codes: bool) -> ReadyScreen {
@@ -361,13 +440,28 @@ mod tests {
     }
 
     #[test]
-    fn pending_links_print_as_a_started_server_always_did() {
+    fn pending_links_line_up_under_their_interfaces() {
         let printed = screen(true, false).render();
 
         assert_eq!(
             printed,
-            format!("{READY_LINE}\n{LOCAL_URL}\n{}", pair_lines(&links()))
+            block(
+                LOCAL_URL,
+                &[
+                    OTHER_DEVICES_LINE,
+                    &format!("  eth0        {OTHER_URL}"),
+                    &format!("  tailscale0  {TAILNET_URL}"),
+                    PAIR_HINT,
+                ]
+            )
         );
+    }
+
+    #[test]
+    fn a_loopback_server_prints_its_own_link_alone() {
+        let printed = screen(false, false).render();
+
+        assert_eq!(printed, format!("{READY_LINE}\n  Local  {LOCAL_URL}"));
     }
 
     #[test_case(false ; "loopback_alone")]
@@ -399,24 +493,27 @@ mod tests {
         let told = ready.settle(&pairing("local"), &state);
 
         assert_eq!(told.as_deref(), Some(line.as_str()));
-        assert_eq!(
-            ready.render(),
-            format!("{READY_LINE}\n{line}\n{}", pair_lines(&links()))
+        assert!(
+            ready.render().starts_with(&format!(
+                "{READY_LINE}\n  Local  {line}\n  {OTHER_DEVICES_LINE}"
+            )),
+            "{}",
+            ready.render()
         );
     }
 
-    #[test_case(signed_in(), format!("{}\n{PAIR_ANOTHER}", signed_in_line(LABEL, ADDRESS)) ; "signed_in")]
-    #[test_case(PairingState::Expired, PAIR_EXPIRED.to_owned() ; "expired")]
-    #[test_case(PairingState::Cancelled, PAIR_CANCELLED.to_owned() ; "cancelled")]
+    #[test_case(signed_in(), &[&signed_in_line(LABEL, ADDRESS), PAIR_ANOTHER] ; "signed_in")]
+    #[test_case(PairingState::Expired, &[PAIR_EXPIRED] ; "expired")]
+    #[test_case(PairingState::Cancelled, &[PAIR_CANCELLED] ; "cancelled")]
     fn settled_links_for_other_devices_say_how_and_name_serve_pair(
         state: PairingState,
-        line: String,
+        lines: &[&str],
     ) {
         let mut ready = screen(true, true);
 
         ready.settle(&pairing("pair"), &state);
 
-        assert_eq!(ready.render(), format!("{READY_LINE}\n{LOCAL_URL}\n{line}"));
+        assert_eq!(ready.render(), block(LOCAL_URL, lines));
     }
 
     #[test]

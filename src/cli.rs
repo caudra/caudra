@@ -573,6 +573,10 @@ pub enum Command {
         /// manages this machine unless another hub already does
         #[arg(long, requires = "url")]
         no_manage: bool,
+        /// Exit once paired, instead of serving the paired hubs as caudra
+        /// node does
+        #[arg(long, requires = "url")]
+        pair_only: bool,
     },
     /// Reach this machine's Caudra server from anywhere through a relay, or
     /// show, turn off, or forget that

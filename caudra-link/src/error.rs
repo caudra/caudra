@@ -78,6 +78,10 @@ pub enum LinkError {
     CorruptStore(&'static str),
     #[error("invalid pairing invitation")]
     Invitation,
+    /// The hub closed the link before it answered the invitation, as it
+    /// does, untold, for one it does not hold.
+    #[error("the hub refused the invitation because it expired or another node used it")]
+    InvitationRefused,
     /// The hub answered the dial over HTTP instead of switching to a link.
     #[error("the hub answered HTTP {status} instead of linking: {said}")]
     Refused { status: u16, said: String },
@@ -91,6 +95,7 @@ impl LinkError {
             Self::Oversized => CloseCode::Oversized,
             Self::Authentication
             | Self::Invitation
+            | Self::InvitationRefused
             | Self::Storage(_)
             | Self::UnsupportedStoragePlatform(_) => CloseCode::PolicyDenied,
             _ => CloseCode::ProtocolError,

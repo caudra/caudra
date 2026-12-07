@@ -12,19 +12,23 @@ use color_eyre::eyre::Context;
 use serde_json::json;
 
 use super::mobile::confirm;
-use crate::cli::LinkAction;
+use super::{HeldToExit, node};
+use crate::cli::{Cli, LinkAction};
 
 const RESET_KEY_QUESTION: &str = "Make a new link key?";
+const SERVE_HINT: &str = "Run caudra node to serve it.";
 const NODE_ID_FIELD: &str = "node_id";
 
 /// `caudra link`: pairs with the hub `url` names, managed by it with
-/// `manage` unless another hub manages this machine, or runs `action` on
+/// `manage` unless another hub manages this machine, then with `serve`
+/// serves the paired hubs as `caudra node` does. Otherwise runs `action` on
 /// the hubs this machine paired with, listing them without either.
 pub fn run(
     action: Option<LinkAction>,
     url: Option<String>,
     label: Option<&str>,
     manage: bool,
+    serve: Option<(&Cli, &mut HeldToExit)>,
 ) -> Result<ExitCode> {
     let storage = StateDir::resolve().context("resolve data directory")?;
     if let Some(LinkAction::Whoami { json }) = action {
@@ -68,9 +72,31 @@ pub fn run(
                 change_limits(&store, change)
             }
         }
-        (None, Some(url)) => pair_hub(&store, &url, label, manage),
+        (None, Some(url)) => {
+            let paired = pair_hub(&store, &url, label, manage);
+            drop(store);
+            return pair(paired, serve);
+        }
     };
     Ok(finish(printed))
+}
+
+/// Tells how pairing went, then once paired, serves the paired hubs with
+/// `serve`, or says how to.
+fn pair(
+    paired: Result<String, NodeError>,
+    serve: Option<(&Cli, &mut HeldToExit)>,
+) -> Result<ExitCode> {
+    let paired = match paired {
+        Ok(paired) => paired,
+        Err(error) => return Ok(failed(&error)),
+    };
+    let Some((cli, held)) = serve else {
+        println!("{paired} {SERVE_HINT}");
+        return Ok(ExitCode::SUCCESS);
+    };
+    println!("{paired}");
+    node::run(Vec::new(), Vec::new(), None, None, cli, held)
 }
 
 /// Prints what a link command answered, or why it failed, and exits so.

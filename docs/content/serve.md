@@ -26,7 +26,7 @@ caudra serve
 
 ```text
 Caudra server ready
-http://127.0.0.1:22837/#code=Hk3…
+  Local  http://127.0.0.1:22837/#code=Hk3…
 ```
 
 Open the link within five minutes to sign in. The server runs until you press `Ctrl+C`, close its terminal, send it `SIGTERM` on Linux or macOS, or call [`POST /api/shutdown`](#api). `Ctrl+C` first asks whether to restart it, as [Restarting](#restarting) describes.
@@ -66,7 +66,7 @@ On Linux and macOS, `caudra serve` reaches the running server over the socket. I
 
 A debug build also keeps its own state directory, so a debug server and a release server run side by side. `--port <PORT>` picks another port, and `--port 0` picks any free one. When the port is taken, `caudra serve` exits with an error that names the address. On Linux it also names the program that holds the port when that program runs as your user.
 
-The server listens on `127.0.0.1`. `--bind` takes another IP address: another loopback address such as `::1`, one address of this machine such as its Tailscale address, or `0.0.0.0` or `::` for every address, so that [other devices](#another-device) reach it. `localhost` is refused with a pointer to `127.0.0.1` or `::1`, and other names are refused as invalid IP addresses. The API is plain HTTP, so on an address outside loopback the server prints a warning on stderr, because anyone on the network between a device and the server can read and change what they send each other. Outside a network you trust, such as a tailnet, keep the server on loopback and reach it another way. [`caudra connect`](/docs/connect/) gives it an HTTPS address that works from anywhere. `ssh -L` and TLS proxies such as `tailscale serve` work too.
+The server listens on `127.0.0.1`. `--bind` takes another IP address: another loopback address such as `::1`, one address of this machine such as its Tailscale address, or `0.0.0.0` or `::` for every address, so that [other devices](#another-device) reach it. `localhost` is refused with a pointer to `127.0.0.1` or `::1`, and other names are refused as invalid IP addresses. The API is plain HTTP, so on an address outside loopback the server ends its startup block with a warning, because anyone on the network between a device and the server can read and change what they send each other. Outside a network you trust, such as a tailnet, keep the server on loopback and reach it another way. [`caudra connect`](/docs/connect/) gives it an HTTPS address that works from anywhere. `ssh -L` and TLS proxies such as `tailscale serve` work too.
 
 The server answers requests addressed to `localhost`, a loopback address (`127.0.0.0/8` or `[::1]`), the address it listens on, or a name or address that `allowed_hosts` in the global [`[serve]`](/docs/configuration/#serve) table lists, on any port. On `0.0.0.0` it answers the IPv4 addresses that this machine's network interfaces had when it started, and on `::` their IPv6 addresses too, since it then takes IPv4 connections as well. IPv4 link-local addresses (`169.254.0.0/16`) are among them, but IPv6 link-local ones (`fe80::/10`) are not, because a browser cannot open a link to one. On a system that lets `::` take IPv6 connections only, the server answers and lists only the IPv6 addresses. A request for any other name, such as a website whose name resolves to this machine, or with more than one `Host` header, gets `421 Misdirected Request`. Restart the server after an interface gets a new address. At most 256 connections to the port are open at once, and the socket has 8 of its own. A connection beyond them waits until one ends. A connection lasts at most 10 seconds, except while it creates or removes a [worktree](#projects-and-worktrees), which may hold it open for up to 12 minutes. The server then finishes the request in progress and closes the connection, or drops it one second later. This frees the connection of a client that sends a request slowly or never reads the replies, and a browser opens a new connection when it needs one.
 
@@ -131,14 +131,16 @@ The first interface is the one a phone most likely reaches. Tailscale comes firs
 
 It asks the running server for a sign-in code, as a second `caudra serve` does, and every link carries that code. The code works once, so only the first device that opens one of the links signs in. Run `caudra serve pair` again for the next device. When no server runs, it says so and exits with code 1. When the server listens on loopback only, or has no address another device can reach, it prints the loopback link and, on standard error, why no other device reaches the server and how to restart it on another address.
 
-A server started on an address beyond loopback prints a line for each interface but loopback when it starts, after its own link, so the first other device needs no `caudra serve pair`. Those links carry a code of their own, so signing in on the server's machine with its own link spends none of them. In a terminal, the first interface's QR code follows, with a line that names `caudra serve pair` for another interface's code. A server on loopback only prints its own link's QR code instead:
+A server started on an address beyond loopback prints a line for each interface but loopback when it starts, after its own link, so the first other device needs no `caudra serve pair`. Those links carry a code of their own, so signing in on the server's machine with its own link spends none of them. In a terminal, the first interface's QR code follows. A line then names `caudra serve pair` for another interface's code, and the plain HTTP warning ends the block. A server on loopback only prints its own link's QR code instead:
 
 ```text
 Caudra server ready
-http://127.0.0.1:22837/#code=Hk3…
-Open one of these links on the other device. A link signs in one device, once, within 5 minutes:
-tailscale0: http://100.64.0.2:22837/#code=Vb2…
-eth0: http://192.168.1.20:22837/#code=Vb2…
+  Local  http://127.0.0.1:22837/#code=Hk3…
+  Links for other devices. Each signs in one device, once, within 5 minutes:
+    tailscale0  http://100.64.0.2:22837/#code=Vb2…
+    eth0        http://192.168.1.20:22837/#code=Vb2…
+  Run caudra serve pair for another interface's QR code, or for a new link once a device used one of these.
+  Warning: other devices reach this server over plain HTTP, …
 ```
 
 In a terminal, the server redraws this block when a device signs in with one of its links, or a link expires or **Sign out every device** spends it. The used or expired link and its QR code give way to a line that says who signed in, or that the link expired, and which command prints a new one. Once anything else prints below the block, the server prints that line under it instead. Output to a pipe or a file gets a line only for each sign-in, such as `A browser signed in: Firefox on Android from 192.168.1.30:51000`.
@@ -1285,14 +1287,32 @@ Each kind of caller may ask for a fixed set of things. A browser and the command
 
 ### Run a node
 
-On the machine you want to link, run the `caudra link` command that `caudra serve pair --node` printed, then start the node:
+On the machine you want to link, run the `caudra link` command that `caudra serve pair --node` printed:
 
 ```bash
 caudra link 'https://hub.example/#v=1&id=<id>&secret=<secret>&hub=<key>' --label box
+```
+
+`caudra link <url>` pairs this machine with the server, which is the node's hub, and keeps the hub's keys in `link/hubs.json` in the state directory. `--label` names the hub, and its host and port name it otherwise. It then serves the paired hubs as `caudra node` does, with the directory it runs in as the root. `--pair-only` exits once paired instead, so you can start `caudra node` with options of its own later:
+
+```bash
+caudra link 'https://hub.example/#v=1&id=<id>&secret=<secret>&hub=<key>' --pair-only
 caudra node --root ~/projects
 ```
 
-`caudra link <url>` pairs this machine with the server, which is the node's hub, and keeps the hub's keys in `link/hubs.json` in the state directory. `--label` names the hub, and its host and port name it otherwise. `caudra node` links to every paired hub that has not revoked it, or to each hub a `--hub` names by id or label. `--name` gives the name a hub lists this machine under, and the machine's host name is the default. A hub takes the name on the node's first link, and a **Rename** on the hub wins over it. It prints `Caudra node ready`, a `Linking to` line for each hub, and the directories its hubs may reach, then runs until you stop it. Both commands are experimental and need `serve = true` under [`[experimental]`](/docs/configuration/#experimental-features).
+An invitation pairs one node, once. When the hub refuses one because it expired or another node used it, `caudra link` says so and exits with code 1. On a machine already paired with that hub, it says that the machine needs no invitation and serves the hub all the same.
+
+`caudra node` links to every paired hub that has not revoked it, or to each hub a `--hub` names by id or label. `--name` gives the name a hub lists this machine under, and the machine's host name is the default. A hub takes the name on the node's first link, and a **Rename** on the hub wins over it. It prints `Caudra node ready`, then the hubs it links to and the directories they may reach, and a `Linked to` line each time a link opens. It runs until you stop it:
+
+```text
+Caudra node ready
+  Hubs     box
+           the Caudra server of this machine
+  Reaches  /home/me/projects
+Linked to hub box
+```
+
+Both commands are experimental and need `serve = true` under [`[experimental]`](/docs/configuration/#experimental-features).
 
 The node serves each hub its sessions, projects, files, search, terminals, and browser. A hub starts sessions, adds projects, opens terminals, and opens `file:` URLs only under the node's roots. These are the roots of its [link limits](#link-limits). Each `--root` replaces the machine's own roots for that process, and when no roots are set, the directory `caudra node` starts in is the root. The node resolves each path, symlinks included, before it checks it, so neither `..` nor a symlink leads out. DevTools does not open for a hub, since it can read any file. A session that a hub starts or changes runs in at most the limits' `max_permission_mode`, which is `auto` by default. A hub that asks for more gets an error with the reason, and `caudra serve --yolo` on the hub never raises it. With `allow_new_sessions` off, a hub reaches only the sessions the node already runs. A service that the limits leave out answers `403` with `{"error": "This machine does not serve it to hubs: its link limits leave out terminal"}`, naming the service.
 

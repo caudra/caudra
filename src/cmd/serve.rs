@@ -24,12 +24,12 @@ use caudra_serve::TerminalHolders;
 use caudra_serve::{
     Access, AcpConnector, AcpInput, AcpOutput, AcpStopError, Activity as StatusActivity, Claim,
     Holders, HostClaim, HostSessions, IdleClose, Instance, LOGIN_CODE_LIFETIME, LiveNodePolicy,
-    Messaging, NO_HUB_LINE, NO_SERVER_LINE, NativeJoin, NativeServing, PairChoice, PairingId,
-    PairingState, Projects, READY_LINE, RUNNING_LINE, ReadyScreen, RestartQuestion, Restarts,
-    Running, SIGNED_IN_LINE, STOPPED_LINE, ServeError, Server, SessionVisibility, StatusFeed,
-    VERSION, erase, find_interface, grant_node, invite_node, no_interface_line, no_pair_line,
-    node_lines, pair_lines, pair_screen, pid_line, print_line, remove_node, revoke_node,
-    sessions_may_run, settled_pairing,
+    Messaging, NO_HUB_LINE, NO_SERVER_LINE, NativeJoin, NativeServing, PLAIN_HTTP, PairChoice,
+    PairingId, PairingState, Projects, READY_LINE, RUNNING_LINE, ReadyScreen, RestartQuestion,
+    Restarts, Running, SIGNED_IN_LINE, STOPPED_LINE, ServeError, Server, SessionVisibility,
+    StatusFeed, VERSION, erase, find_interface, grant_node, invite_node, no_interface_line,
+    no_pair_line, node_lines, pair_lines, pair_screen, pid_line, print_line, remove_node,
+    revoke_node, sessions_may_run, settled_pairing,
 };
 use caudra_storage::id::SessionId;
 use caudra_storage::sessions::OpenSession;
@@ -70,7 +70,6 @@ const NOT_RUNNING: &str = "No Caudra server runs. Start one with caudra serve.";
 /// How long `caudra serve restart` waits for the restarted server. A stop
 /// that finishes a worktree change may take longer.
 const RESTART_BUDGET: Duration = Duration::from_secs(60);
-const PLAIN_HTTP: &str = "Warning: other devices reach this server over plain HTTP, which anyone on the network between them can read and change. Outside a network you trust, such as a tailnet, keep the server on loopback and reach it another way. The experimental caudra connect gives it an HTTPS address that works from anywhere. SSH forwarding with ssh -L, or a TLS proxy such as tailscale serve, also works. Once another device has used a link below, sign in the next one with: caudra serve pair";
 
 /// The server's one ACP host, which every browser socket connects to until
 /// the stop takes it. `stopping` is set before the stop takes it, so a
@@ -532,7 +531,7 @@ pub fn run(
         status,
         docs::library,
     )?;
-    if !bind.is_loopback() {
+    if no_startup_link && !bind.is_loopback() {
         eprintln!("{PLAIN_HTTP}");
     }
     let ready = if no_startup_link {

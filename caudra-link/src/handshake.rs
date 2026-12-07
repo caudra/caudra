@@ -166,8 +166,12 @@ impl Session {
                 .build_initiator()?;
             let mut frames = frames;
             frames.send(preamble).await?;
-            send_handshake(&mut frames, &mut noise, &[]).await?;
-            let payload = read_handshake(&mut frames, &mut noise).await?;
+            send_handshake(&mut frames, &mut noise, &[])
+                .await
+                .map_err(refused_invitation)?;
+            let payload = read_handshake(&mut frames, &mut noise)
+                .await
+                .map_err(refused_invitation)?;
             let peer = PublicIdentity::from_payload(&payload, noise.get_remote_static())?;
             if peer.fingerprint() != invitation.hub {
                 return Err(LinkError::Authentication);
@@ -439,6 +443,16 @@ fn told_refusal(verdict: Result<()>) -> Result<Option<CloseCode>> {
         Ok(()) => Ok(None),
         Err(LinkError::Closed(code @ (CloseCode::Revoked | CloseCode::Removed))) => Ok(Some(code)),
         Err(refusal) => Err(refusal),
+    }
+}
+
+/// What a link that ended before the hub's first handshake message means
+/// to a pairing node: the hub refused the invitation, as it closes the link
+/// untold on one it does not hold.
+fn refused_invitation(error: LinkError) -> LinkError {
+    match error {
+        LinkError::Io(_) | LinkError::Closed(CloseCode::LinkLost) => LinkError::InvitationRefused,
+        error => error,
     }
 }
 

@@ -73,7 +73,7 @@ def served_origin(server: subprocess.Popen[str]) -> str:
     if ready != READY_LINE:
         sys.exit(f"caudra serve printed {ready!r}, not {READY_LINE!r}")
     login = lines.get(timeout=LINE_TIMEOUT_SECONDS)
-    origin = ORIGIN.match(login)
+    origin = ORIGIN.search(login)
     if origin is None:
         sys.exit(f"caudra serve printed no sign-in link: {login!r}")
     return origin[0]

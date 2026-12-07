@@ -103,7 +103,7 @@ async function invitation(page: Page): Promise<string> {
 /** Pairs `machine` with the hub through `url` as `caudra link` does, then
  * starts `caudra node` there and waits until it linked. */
 async function linkNode(runtime: { binary: string }, machine: NodeMachine, url: string, label: string): Promise<ChildProcess> {
-  await exec(runtime.binary, ["link", url], { env: machine.env, cwd: machine.root })
+  await exec(runtime.binary, ["link", url, "--pair-only"], { env: machine.env, cwd: machine.root })
   const node = spawn(runtime.binary, ["node", "--root", machine.root, "--name", label], { env: machine.env, cwd: machine.root, stdio: ["ignore", "pipe", "pipe"] })
   node.stderr!.on("data", (chunk) => { void appendFile(join(machine.dir, NODE_LOG), chunk) })
   await printed(node, LINKED)

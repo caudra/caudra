@@ -310,6 +310,12 @@ impl Server {
         self.lines.recv_timeout(LINE_TIMEOUT).expect(NO_LINE)
     }
 
+    /// The sign-in link of the next line, which a started server labels.
+    fn next_link(&self) -> String {
+        let line = self.next_line();
+        line.split_whitespace().last().expect(NO_LINE).to_owned()
+    }
+
     fn signal(&self, signal: libc::c_int) {
         let pid = libc::pid_t::try_from(self.child.id()).expect("pid fits");
         // SAFETY: `pid` is this test's own child, not yet reaped.
@@ -383,7 +389,7 @@ fn second_start_points_at_the_running_server() {
     let home = Home::new();
     let mut server = home.start();
     assert_eq!(server.next_line(), READY_LINE);
-    let login_url = server.next_line();
+    let login_url = server.next_link();
     assert!(
         login_url.starts_with(&format!("{HTTP_SCHEME}{LOOPBACK_ADDRESS}")),
         "{login_url}"
@@ -566,7 +572,7 @@ impl Home {
     fn started(&self, command: Command, token: Option<&str>) -> (Server, Browser) {
         let server = Self::spawn(command, None);
         assert_eq!(server.next_line(), READY_LINE);
-        let login = server.next_line();
+        let login = server.next_link();
         let browser = Browser::signed_in(&login, token);
         (server, browser)
     }
@@ -779,7 +785,7 @@ fn a_terminal_outlives_a_restart_of_its_server(restart: Restart) {
             );
             assert!(stdout.contains(&pid_line(first.child.id())), "{stdout}");
             while first.next_line() != READY_LINE {}
-            let login = first.next_line();
+            let login = first.next_link();
             let browser = Browser::signed_in(&login, Some(&browser.token));
             (first, browser)
         }

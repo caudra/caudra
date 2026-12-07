@@ -439,6 +439,15 @@ impl Hub {
             Self::Local(_) => true,
         }
     }
+
+    /// Its label, or for the server of this machine, what names that.
+    pub(super) fn name(&self) -> &str {
+        match self {
+            Self::Paired { label, .. } => label,
+            #[cfg(unix)]
+            Self::Local(_) => LOCAL_HUB,
+        }
+    }
 }
 
 impl fmt::Display for Hub {
