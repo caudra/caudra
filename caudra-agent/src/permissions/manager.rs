@@ -686,6 +686,7 @@ impl PermissionManager {
             .autopilot
             .write()
             .unwrap_or_else(|error| error.into_inner()) = autopilot;
+        self.broker.changed.notify(usize::MAX);
     }
 
     pub fn set_seed_mode(&self, seed: PermissionMode) {

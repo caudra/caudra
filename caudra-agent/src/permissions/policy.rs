@@ -1,10 +1,10 @@
-use super::enforce::UnaskedStanding;
+use super::enforce::{AutoEligibility, UnaskedStanding};
 use super::pattern_matching::CompiledPattern;
 use super::{
     DECISION_SOURCE_AUTO, DECISION_SOURCE_AUTOPILOT_ONCE, DECISION_SOURCE_RULE,
     DECISION_SOURCE_YOLO, NORMALIZED_COMMAND_ATTRIBUTE, PermissionArgumentConstraint,
     PermissionBroker, PermissionExecutorKind, PermissionLifetime, PermissionManager,
-    PermissionMode, PermissionRequest, PermissionResourceAccess, PermissionResourceConstraint,
+    PermissionRequest, PermissionResourceAccess, PermissionResourceConstraint,
     PermissionResourceKind, PermissionResourceSelector, PermissionRuleRecord, PermissionSubject,
     PolicyRule, ReadRoots, RuleOrigin, SESSION_HISTORY_RESOURCE, SUBTREE_SCOPE_SUFFIX,
     StructuredPermissionEffect, StructuredPermissionRule, ToolGuard, command_pattern, hex_encode,
@@ -29,7 +29,7 @@ use caudra_storage::permission_state::PermissionState;
 use caudra_storage::permission_state::mutation::PermissionOwner;
 use caudra_storage::permission_state::validate_command_templates;
 use caudra_storage::sessions::SESSIONS_DB_FILE;
-use event_listener::EventListener;
+use futures_lite::future::{self, Boxed};
 use serde_json::Value;
 use sha2::Digest;
 use sha2::Sha256;
@@ -917,16 +917,42 @@ impl HookRules for PermissionManager {
         }
     }
 
-    fn still_settles(&self, by: &str) -> bool {
+    fn still_settles(&self, by: &str, scope: &str, input: &Value) -> bool {
         match by {
-            DECISION_SOURCE_AUTO => self.mode() == PermissionMode::Auto,
-            DECISION_SOURCE_AUTOPILOT_ONCE => self.autopilot().is_some(),
+            DECISION_SOURCE_AUTO => {
+                let intent = arm_intent(scope.to_owned());
+                self.unasked_policy(
+                    &arm_tool(),
+                    &intent.scopes,
+                    Some(&intent),
+                    input,
+                    Some(arm_identity()),
+                    false,
+                    None,
+                )
+                .and_then(|(policy, _)| policy.ok()?.auto)
+                .is_some_and(|auto| {
+                    matches!(auto, AutoEligibility::Direct | AutoEligibility::NeedsEngine)
+                })
+            }
+            DECISION_SOURCE_AUTOPILOT_ONCE => {
+                self.autopilot().is_some_and(|handle| handle.is_engaged())
+            }
             _ => false,
         }
     }
 
-    fn changed(&self) -> EventListener {
-        self.broker.changed.listen()
+    fn changed(&self) -> Boxed<()> {
+        let rules = self.broker.changed.listen();
+        let Some(autopilot) = self.autopilot() else {
+            return Box::pin(rules);
+        };
+        let engagement = autopilot.watch();
+        Box::pin(future::or(rules, async move {
+            if engagement.recv_async().await.is_err() {
+                future::pending::<()>().await;
+            }
+        }))
     }
 }
 

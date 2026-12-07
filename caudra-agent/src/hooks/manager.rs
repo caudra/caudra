@@ -1018,7 +1018,9 @@ impl Manager {
                 Some(ArmAuthorization {
                     silent: Some(by), ..
                 }),
-            ) if (resumed && standing == ArmStanding::Denies) || self.still_settles(&by) => {
+            ) if (resumed && standing == ArmStanding::Denies)
+                || self.still_settles(&by, &review.scope(), &review.input) =>
+            {
                 Ok(review.authorized(Some(by)))
             }
             (
@@ -2757,15 +2759,17 @@ impl Manager {
             ArmStanding::Asks => authorization
                 .silent
                 .as_ref()
-                .filter(|by| !self.still_settles(by))
+                .filter(|by| {
+                    !self.still_settles(by, &authorization.scope(name), &authorization.input)
+                })
                 .map(|by| Refusal::Unapproved(format!("{ARMED_UNDER}{by}"))),
         }
     }
 
-    fn still_settles(&self, by: &str) -> bool {
+    fn still_settles(&self, by: &str, scope: &str, input: &Value) -> bool {
         self.rules
             .as_ref()
-            .is_some_and(|rules| rules.still_settles(by))
+            .is_some_and(|rules| rules.still_settles(by, scope, input))
     }
 
     /// [`Self::acting_refusal`], disarming a hook that no longer has the approval it acts on.
@@ -3036,7 +3040,8 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::thread;
 
-    use event_listener::{Event as Notifier, EventListener};
+    use event_listener::Event as Notifier;
+    use futures_lite::future::Boxed;
 
     use caudra_hooks::engine::FiringError;
     use caudra_hooks::event::{
@@ -3057,6 +3062,7 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
+    use crate::autopilot::AutopilotHandle;
     use crate::hooks::authorization::{arm_identity, arm_intent, arm_tool};
     use crate::hooks::clock::{FakeClock, Wake};
     use crate::hooks::entry::UNAVAILABLE_IN_SDK;
@@ -3069,13 +3075,14 @@ mod tests {
     use crate::hooks::testing::{FakeMessaging, FakePeer};
     use crate::peers::{FinishedCommission, ObservedMessage, ObservedSender};
     use crate::permissions::{
-        DECISION_SOURCE_AUTO, DECISION_SOURCE_YOLO, PermissionArgumentConstraint,
-        PermissionLifetime, PermissionManager, PermissionRequest, PermissionRuleRecord,
-        canonical_json_sha256, selected_input_digest,
+        DECISION_SOURCE_AUTO, DECISION_SOURCE_AUTOPILOT_ONCE, DECISION_SOURCE_YOLO,
+        PermissionArgumentConstraint, PermissionLifetime, PermissionManager, PermissionRequest,
+        PermissionRuleRecord, canonical_json_sha256, selected_input_digest,
     };
     use crate::{EventSender, History, StoredSession};
     use caudra_config::{Effect, PermissionRule, PermissionsConfig};
     use caudra_hooks::spec::ARM_SCOPE_PREFIX;
+    use caudra_storage::autopilot::{AutopilotEnd, AutopilotStopper};
     use caudra_storage::id::CommissionId;
 
     const START_MS: i64 = 1_790_000_000_000;
@@ -4370,12 +4377,12 @@ state.seen = seen;"#
             *self.standing.lock().unwrap()
         }
 
-        fn still_settles(&self, _: &str) -> bool {
+        fn still_settles(&self, _: &str, _: &str, _: &Value) -> bool {
             self.settles.load(Ordering::SeqCst)
         }
 
-        fn changed(&self) -> EventListener {
-            self.changed.listen()
+        fn changed(&self) -> Boxed<()> {
+            Box::pin(self.changed.listen())
         }
     }
 
@@ -4832,6 +4839,90 @@ state.seen = seen;"#
             );
             assert_eq!(live.snapshot(COURIER).availability, needs_approval);
             assert!(live.firings(COURIER).is_empty(), "{STOPS_AT_ONCE}");
+            live.stop().await;
+        });
+    }
+
+    #[derive(Debug)]
+    enum PermissionChange {
+        None,
+        DisengageAutopilot,
+        AskRule,
+    }
+
+    /// A hook autopilot or Auto mode armed keeps acting only while a fresh arm of it would still
+    /// settle without a person, and stops as soon as that changes, before its next event.
+    #[test_case(DECISION_SOURCE_AUTOPILOT_ONCE, PermissionChange::DisengageAutopilot, true; "disengaging_autopilot_stops_a_hook_it_armed")]
+    #[test_case(DECISION_SOURCE_AUTOPILOT_ONCE, PermissionChange::None, false; "an_engaged_autopilot_keeps_a_hook_it_armed")]
+    #[test_case(DECISION_SOURCE_AUTO, PermissionChange::AskRule, true; "an_ask_rule_stops_a_hook_auto_mode_armed")]
+    #[test_case(DECISION_SOURCE_AUTO, PermissionChange::None, false; "auto_mode_keeps_a_hook_it_armed")]
+    fn a_silent_arming_lasts_while_a_fresh_arming_would_settle_silently(
+        by: &str,
+        change: PermissionChange,
+        stops: bool,
+    ) {
+        smol::block_on(async {
+            let fixture = Fixture::new();
+            fixture.script(COURIER, &[IDLE], &[], &message_body());
+            let project = fixture.temp.path().join(PROJECT_DIR);
+            let manager = Arc::new(PermissionManager::new_nonpersistent(
+                PermissionsConfig::default(),
+                project.clone(),
+                Arc::default(),
+            ));
+            if by == DECISION_SOURCE_AUTO {
+                manager.toggle_auto();
+            }
+            let autopilot = AutopilotHandle::default();
+            autopilot.engage(false, None);
+            manager.set_autopilot(Some(autopilot.clone()));
+            let deps = RuntimeDeps {
+                rules: Some(Arc::clone(&manager) as Arc<dyn HookRules>),
+                ..fixture.deps()
+            };
+            let live = fixture.spawn_with(deps, &[]).await;
+            tool_arm(&live.handle, fixture.arming(COURIER, None), Some(by))
+                .await
+                .unwrap();
+
+            match change {
+                PermissionChange::None => {}
+                PermissionChange::DisengageAutopilot => {
+                    autopilot.end(AutopilotEnd::Stopped {
+                        by: AutopilotStopper::Command,
+                    });
+                }
+                PermissionChange::AskRule => manager.set_project_with_config(
+                    &project,
+                    PermissionsConfig {
+                        rules: vec![PermissionRule {
+                            tool: arm_tool(),
+                            scope: Some(format!("{ARM_SCOPE_PREFIX}{COURIER}")),
+                            effect: Effect::Ask,
+                        }],
+                        ..PermissionsConfig::default()
+                    },
+                ),
+            }
+            live.barrier().await;
+
+            if stops {
+                let needs_approval = Availability::NeedsApproval {
+                    reason: format!("{ARMED_UNDER}{by}"),
+                };
+                assert_eq!(
+                    live.snapshot(COURIER).availability,
+                    needs_approval,
+                    "{STOPS_AT_ONCE}"
+                );
+                live.signal(settled());
+                live.barrier().await;
+                assert!(live.firings(COURIER).is_empty(), "{STOPS_AT_ONCE}");
+            } else {
+                live.signal(settled());
+                live.firing(COURIER, FiringStatus::Completed).await;
+                assert!(live.claim(fixture.gate()).await.is_some(), "{KEEPS_ACTING}");
+            }
             live.stop().await;
         });
     }

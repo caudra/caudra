@@ -730,6 +730,43 @@ impl PermissionManager {
         include_builtin_allows: bool,
         action: Option<&str>,
     ) -> Option<UnaskedStanding> {
+        let (policy, force_prompt) = self.unasked_policy(
+            tool,
+            scopes,
+            intent,
+            input,
+            identity,
+            include_builtin_allows,
+            action,
+        )?;
+        Some(match policy {
+            Err(error) => UnaskedStanding::Denies(PermissionError::with_guidance(
+                &tool.to_string(),
+                &scopes.scopes.join("; "),
+                error.to_string(),
+            )),
+            Ok(policy) if policy.automatic => UnaskedStanding::Allows,
+            Ok(policy) if policy.coverage.must_prompt || force_prompt => {
+                UnaskedStanding::Asks(policy.reason)
+            }
+            Ok(_) => UnaskedStanding::Unsettled,
+        })
+    }
+
+    /// The policy [`Self::enforce_with_intent`] would weigh the request under before it
+    /// prompts, with whether the request forces a prompt, or `None` when its intent names no
+    /// resources.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn unasked_policy(
+        &self,
+        tool: &ToolKey,
+        scopes: &PermissionScopes,
+        intent: Option<&PermissionIntent>,
+        input: &Value,
+        identity: Option<(PermissionSubject, PermissionExecutorKind)>,
+        include_builtin_allows: bool,
+        action: Option<&str>,
+    ) -> Option<(Result<CurrentPolicy, PermissionPolicyError>, bool)> {
         let (cwd, revision) = {
             let revision = self
                 .context_revision
@@ -800,18 +837,10 @@ impl PermissionManager {
         if scopes.plan_scoped {
             contain_authority_to_the_plan(&mut request);
         }
-        Some(match self.current_policy(&request, &context) {
-            Err(error) => UnaskedStanding::Denies(PermissionError::with_guidance(
-                &tool.to_string(),
-                &scopes.scopes.join("; "),
-                error.to_string(),
-            )),
-            Ok(policy) if policy.automatic => UnaskedStanding::Allows,
-            Ok(policy) if policy.coverage.must_prompt || context.force_prompt => {
-                UnaskedStanding::Asks(policy.reason)
-            }
-            Ok(_) => UnaskedStanding::Unsettled,
-        })
+        Some((
+            self.current_policy(&request, &context),
+            context.force_prompt,
+        ))
     }
 
     pub async fn enforce_active_plan(

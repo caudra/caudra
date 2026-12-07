@@ -147,7 +147,7 @@ allow = ["hook:standup"]
 ```
 
 - In YOLO mode, or with an allow rule that names the hook or `hook:*`, `hooks.arm` arms it without a prompt. An allow rule written for every `code` call, such as `allow = ["*"]`, does not count, and arming still asks.
-- Once the session leaves YOLO, a hook that YOLO armed without a prompt disarms before it acts again. It stays listed in `hooks.list()`, the `# Hooks` reminder and `/hooks` with a reason that starts with "needs approval" until you arm it again and the user approves.
+- A hook armed without a prompt disarms before it acts again once arming it would prompt: the session leaves YOLO or Auto, autopilot disengages, an ask rule now covers it, or its allow rule goes away. It stays listed in `hooks.list()`, the `# Hooks` reminder and `/hooks` with a reason that starts with "needs approval" until you arm it again and the user approves.
 - An approval covers one registration, the one its digest names. A change to any spec field or arg makes a new digest, and arming it asks again.
 - Plan mode, read-only agents, and deny rules refuse `hooks.arm`, and a hook that is already armed stops acting while they hold.
 - `hooks.list()`, `hooks.history()`, and `hooks.disarm()` ask nothing and work in every mode.
