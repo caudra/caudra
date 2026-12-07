@@ -139,6 +139,8 @@ const endpointResourceSchema = z.object({ class: z.enum(MODEL_CLASSES), name: z.
 /** One of the hub's remote MCP servers. `keyless` lends one that signs in with nothing, so a sign-in the hub adds
  * later is lent only once it is given again. */
 const mcpResourceSchema = z.object({ name: z.string(), keyless: z.boolean().optional() })
+/** One of the hub's lendable env entries, by id. A node holds at most one entry of each variable name. */
+const variableResourceSchema = z.object({ id: z.string() })
 
 /** One of the hub's credentials or model endpoints, as a bulk change names it. `keyless` is explicit, so adding a
  * resource never turns a node's keyless assignment into a keyed one. */
@@ -146,6 +148,7 @@ const resourceSchema = z.discriminatedUnion("kind", [
   credentialResourceSchema.extend({ kind: z.literal("credential") }),
   endpointResourceSchema.extend({ kind: z.literal("endpoint") }),
   mcpResourceSchema.extend({ kind: z.literal("mcp") }),
+  variableResourceSchema.extend({ kind: z.literal("variable") }),
 ])
 
 /** One paired node, whether this hub manages it, and what it holds. */
@@ -159,17 +162,22 @@ const holdingSchema = z.object({
   refused: z.array(refusedSchema).optional(),
   refused_endpoints: z.array(refusedEndpointSchema).optional(),
   refused_mcp: z.array(z.object({ name: z.string(), code: z.string() })).optional(),
+  /** The ids of the hub's env entries it holds. */
+  variables: z.array(z.string()).optional(),
+  refused_variables: z.array(z.object({ id: z.string(), code: z.string() })).optional(),
 })
 
 /** What a bulk change did for one node. `code` says why it was refused, and `reason` the code under it. */
 const outcomeSchema = z.object({
   resource: resourceSchema,
   node: z.string(),
-  outcome: z.enum(["assigned", "already_assigned", "removed", "not_assigned", "refused"]),
+  /** `conflict`: the node holds another entry of the variable's name, named in `held`. */
+  outcome: z.enum(["assigned", "already_assigned", "removed", "not_assigned", "refused", "conflict"]),
   /** Whether the node holds it, or held it, without its key, which can differ from what was asked. */
   keyless: z.boolean().optional(),
   code: z.string().optional(),
   reason: z.string().optional(),
+  held: z.object({ id: z.string(), label: z.string() }).optional(),
 })
 
 export const assignmentsReplySchema = z.object({

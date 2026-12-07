@@ -5,8 +5,9 @@ import { AppError } from "#web/components/app-error"
 import { FleetLayout } from "#web/fleet/layout"
 import { ConnectPage, DevicesPage, IntegrationsPage, PushPage } from "#web/fleet/hub-pages"
 import { HubCredentialsPage } from "#web/hub-credentials/credentials-page"
+import { HubEnvPage } from "#web/env/hub-page"
 import { HubMcpPage } from "#web/mcp-servers/hub-page"
-import { NodeCredentialsPage, NodeMcpPage, NodeModelsPage, NodeOverviewPage, NodePage, NodeSettingsPage, NodesPage } from "#web/fleet/node-pages"
+import { NodeCredentialsPage, NodeEnvPage, NodeMcpPage, NodeModelsPage, NodeOverviewPage, NodePage, NodeSettingsPage, NodesPage } from "#web/fleet/node-pages"
 import { NODE_SECTIONS, type NodeSection } from "@/nodes/fleet"
 import { panelSearch, readLayout, saveLayout, type PanelSearch, type PanelSelection } from "#web/lib/layout"
 import { randomId } from "@/lib/random-id"
@@ -52,10 +53,12 @@ const nodeUsageRoute = createRoute({
 const nodeCredentialsRoute = createRoute({ getParentRoute: () => nodeRoute, path: "credentials", component: NodeCredentialsPage })
 const nodeModelsRoute = createRoute({ getParentRoute: () => nodeRoute, path: "models", component: NodeModelsPage })
 const nodeMcpRoute = createRoute({ getParentRoute: () => nodeRoute, path: "mcp", component: NodeMcpPage })
+const nodeEnvRoute = createRoute({ getParentRoute: () => nodeRoute, path: "env", component: NodeEnvPage })
 const nodeSettingsRoute = createRoute({ getParentRoute: () => nodeRoute, path: "settings", component: NodeSettingsPage })
 const nodeSettingsSectionRoute = createRoute({ getParentRoute: () => nodeRoute, path: "settings/$section", component: NodeSettingsPage })
 const hubCredentialsRoute = createRoute({ getParentRoute: () => fleetRoute, path: "/hub/credentials", component: HubCredentialsPage })
 const hubMcpRoute = createRoute({ getParentRoute: () => fleetRoute, path: "/hub/mcp", component: HubMcpPage })
+const hubEnvRoute = createRoute({ getParentRoute: () => fleetRoute, path: "/hub/env", component: HubEnvPage })
 const devicesRoute = createRoute({ getParentRoute: () => fleetRoute, path: "/hub/devices", component: DevicesPage })
 const integrationsRoute = createRoute({ getParentRoute: () => fleetRoute, path: "/hub/integrations", component: IntegrationsPage })
 const connectRoute = createRoute({ getParentRoute: () => fleetRoute, path: "/hub/connect", component: ConnectPage })
@@ -65,9 +68,10 @@ const routeTree = rootRoute.addChildren([
   fleetRoute.addChildren([
     nodesRoute,
     usageRoute,
-    nodeRoute.addChildren([nodeIndexRoute, nodeOverviewRoute, nodeUsageRoute, nodeCredentialsRoute, nodeModelsRoute, nodeMcpRoute, nodeSettingsRoute, nodeSettingsSectionRoute]),
+    nodeRoute.addChildren([nodeIndexRoute, nodeOverviewRoute, nodeUsageRoute, nodeCredentialsRoute, nodeModelsRoute, nodeMcpRoute, nodeEnvRoute, nodeSettingsRoute, nodeSettingsSectionRoute]),
     hubCredentialsRoute,
     hubMcpRoute,
+    hubEnvRoute,
     devicesRoute,
     integrationsRoute,
     connectRoute,

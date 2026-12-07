@@ -11,7 +11,7 @@ import { Dialog, DialogBody, DialogClose, DialogContent, DialogDescription, Dial
 import { Input } from "#web/components/ui/input"
 import { Label } from "#web/components/ui/label"
 import { DialogHelpTitle } from "#web/docs/help-button"
-import { changeable, matching, useManageNodes, type HubOutcome, type HubSide, type ManageStep, type NodeRow, type Plan } from "@/headless/use-hub-assignments"
+import { changeable, matching, switchesOf, useManageNodes, type HubOutcome, type HubSide, type ManageStep, type NodeRow, type Plan, type Sibling } from "@/headless/use-hub-assignments"
 import type { HubResource, NodeOutcome } from "@/hub-credentials/api"
 import { nodeRefused, OUTCOME_LABELS, outcomeReason } from "@/hub-credentials/text"
 import { OFFLINE, ONLINE } from "@/store"
@@ -46,6 +46,9 @@ export const NOTHING_TO_SAVE = "Nothing left to change."
 export const STEP_LABELS: Record<ManageStep, string> = { targets: "Nodes", review: "Review", results: "Results" }
 export const addsTo = (count: number) => `Give it to ${nodes(count)}`
 export const removesFrom = (count: number) => `Take it off ${nodes(count)}`
+export const switches = (count: number) => `Switch ${nodes(count)}`
+export const usesSibling = (sibling: string) => `Uses ${sibling}`
+export const switchFrom = (sibling: string, name: string) => `Switch from ${sibling} to ${name}`
 export const MOVED = "Something changed while you were choosing, so the changes below were not saved. The plan compares your choices with what holds now. Save again to apply it."
 export const THIS_HUB = "This hub"
 export const movedNodes = (labels: readonly string[]) => `Changed since you opened this: ${labels.join(", ")}.`
@@ -63,12 +66,16 @@ export function resultSummary(results: readonly NodeOutcome[]): string {
   return [...counts].map(([label, count]) => `${count} ${label.toLowerCase()}`).join(", ")
 }
 
+/** Whether `resource` is lent without its key. An env entry has none to keep back. */
+const lentKeyless = (resource: HubResource) => "keyless" in resource && resource.keyless === true
+
 /** Whether `result` left the node holding a model without the key the change asked to lend with it. */
 const keptKeyless = (result: NodeOutcome) =>
-  (result.outcome === "assigned" || result.outcome === "already_assigned") && result.keyless === true && result.resource.keyless !== true
+  (result.outcome === "assigned" || result.outcome === "already_assigned") && result.keyless === true && !lentKeyless(result.resource)
 
 /** What a node holds of `resource`, said apart from what this server offers now when the two differ by the key. */
 function heldDetail(row: NodeRow, resource: HubResource): string {
+  if (resource.kind === "variable") return ASSIGNED
   if (resource.kind === "mcp") return row.keyless === (resource.keyless === true) ? ASSIGNED : row.keyless ? ASSIGNED_UNSIGNED : ASSIGNED_SIGNED
   if (row.keyless === (resource.keyless === true)) return row.keyless ? ASSIGNED_KEYLESS : ASSIGNED
   return row.keyless ? `${ASSIGNED_KEYLESS} ${LEND_KEY_ON_MODELS}.` : ASSIGNED_KEYED
@@ -79,15 +86,16 @@ function heldDetail(row: NodeRow, resource: HubResource): string {
 export function signsInAsHub(rows: readonly NodeRow[], plan: Plan, resource: HubResource): number {
   const removed = new Set(plan.remove.map((row) => row.id))
   const kept = rows.filter((row) => row.holds && !row.keyless && !removed.has(row.id)).length
-  return kept + (resource.keyless === true ? 0 : plan.add.length)
+  return kept + (lentKeyless(resource) ? 0 : plan.add.length)
 }
 
 /** Why a row reads as it does, or how a change reaches it. */
-function rowDetail(row: NodeRow, resource: HubResource, lendable: boolean, unlendable: string | undefined, chosen: boolean): string | null {
+function rowDetail(row: NodeRow, resource: HubResource, name: string, lendable: boolean, unlendable: string | undefined, chosen: boolean): string | null {
   if (!row.managed && !row.holds) return NOT_MANAGED
   if (row.refused !== undefined) return nodeRefused(resource, row.refused)
   if (row.holds) return heldDetail(row, resource)
   if (!lendable) return unlendable ?? NOT_LENDABLE
+  if (row.held !== undefined) return chosen ? switchFrom(row.held.label, name) : usesSibling(row.held.label)
   return chosen && !row.online ? WHEN_ONLINE : null
 }
 
@@ -95,6 +103,8 @@ function rowDetail(row: NodeRow, resource: HubResource, lendable: boolean, unlen
 export interface HubWords {
   review: { on: string; off: string }
   result: { on: string; off: string }
+  /** What turning it on replaces, said on the row while it is chosen. */
+  replaces?: string
 }
 
 /** This hub's own row of the dialog, which sets whether its own sessions use the resource. */
@@ -108,13 +118,15 @@ export interface ManagedResource {
   unlendable?: string
   sharingWarning?: string
   hub?: HubRow
+  /** The resources a node holds at most one of alongside this one, which giving it this one switches from. */
+  siblings?: Sibling[]
   onChanged: () => void
 }
 
 /** Which nodes may use one of the hub's credentials or models, changed for many nodes at once: choose the nodes, check
  * the plan, then read what the hub did for each. `onChanged` hears each save. */
-export function ManageNodesDialog({ resource, name, lendable, unlendable, sharingWarning, hub, onChanged, open, onOpenChange, opener }: ManagedResource & { open: boolean; onOpenChange: (open: boolean) => void; opener: RefObject<HTMLButtonElement | null> }) {
-  const flow = useManageNodes(resource, open, onChanged, hub)
+export function ManageNodesDialog({ resource, name, lendable, unlendable, sharingWarning, hub, siblings, onChanged, open, onOpenChange, opener }: ManagedResource & { open: boolean; onOpenChange: (open: boolean) => void; opener: RefObject<HTMLButtonElement | null> }) {
+  const flow = useManageNodes(resource, open, onChanged, hub, siblings)
   const heading = useRef<HTMLHeadingElement>(null)
   useEffect(() => {
     if (open && flow.step !== "targets") heading.current?.focus()
@@ -136,8 +148,8 @@ export function ManageNodesDialog({ resource, name, lendable, unlendable, sharin
           {flow.step !== "targets" && <h3 ref={heading} tabIndex={-1} className="sr-only">{STEP_LABELS[flow.step]}</h3>}
           {flow.failure && <Notice tone="danger" role="alert" data-testid="manage-nodes-failed">{flow.failure}</Notice>}
           {flow.reply === null && !flow.failure && <p role="status" className="text-muted-foreground">{LOADING_NODES}</p>}
-          {flow.reply !== null && flow.step === "targets" && <Targets flow={flow} resource={resource} lendable={lendable} unlendable={unlendable} hub={hub} />}
-          {flow.step === "review" && <Review flow={flow} hub={hub} warning={sharingWarning !== undefined && sharersAfter > 1 ? sharingWarning : undefined} />}
+          {flow.reply !== null && flow.step === "targets" && <Targets flow={flow} resource={resource} name={name} lendable={lendable} unlendable={unlendable} hub={hub} />}
+          {flow.step === "review" && <Review flow={flow} hub={hub} name={name} warning={sharingWarning !== undefined && sharersAfter > 1 ? sharingWarning : undefined} />}
           {flow.step === "results" && <Results results={flow.results} hubResult={flow.hubResult} hub={hub} label={flow.label} />}
           {flow.saveFailure && <Notice tone="danger" role="alert" data-testid="manage-nodes-save-failed">{flow.saveFailure}</Notice>}
           <p role="status" className="sr-only">{flow.saving ? SAVING : ""}</p>
@@ -181,6 +193,7 @@ function HubTarget({ flow, hub, id }: { flow: Flow; hub: HubRow; id: string }) {
       <div className="flex min-w-0 flex-1 flex-col gap-1">
         <Label htmlFor={`${id}-hub`} className="font-medium">{THIS_HUB}</Label>
         {hub.fixed && <p id={`${id}-hub-detail`} className="text-xs text-muted-foreground">{hub.fixed}</p>}
+        {hub.replaces && flow.hubChosen && !hub.on && <p className="text-xs text-muted-foreground" data-testid="manage-nodes-hub-replaces">{hub.replaces}</p>}
       </div>
     </div>
   )
@@ -189,7 +202,7 @@ function HubTarget({ flow, hub, id }: { flow: Flow; hub: HubRow; id: string }) {
 /** This hub's row, when it has one, then the searchable list of paired nodes, each a box that gives or takes the
  * resource. Select all reaches this hub's row too. While no node may gain the resource, only the nodes that still
  * hold it are listed, so each can lose it. */
-function Targets({ flow, resource, lendable, unlendable, hub }: { flow: Flow; resource: HubResource; lendable: boolean; unlendable?: string; hub?: HubRow }) {
+function Targets({ flow, resource, name, lendable, unlendable, hub }: { flow: Flow; resource: HubResource; name: string; lendable: boolean; unlendable?: string; hub?: HubRow }) {
   const id = useId()
   const listed = lendable ? flow.rows : flow.rows.filter((row) => row.holds)
   const shown = matching(listed, flow.query)
@@ -230,7 +243,7 @@ function Targets({ flow, resource, lendable, unlendable, hub }: { flow: Flow; re
       <ul className="flex flex-col divide-y">
         {shown.map((row) => {
           const chosen = flow.chosen(row)
-          const detail = rowDetail(row, resource, lendable, unlendable, chosen)
+          const detail = rowDetail(row, resource, name, lendable, unlendable, chosen)
           return (
             <li key={row.id} className="flex items-start gap-3 py-2.5" data-testid="manage-nodes-row" data-node={row.id}>
               <Checkbox id={`${id}-${row.id}`} checked={chosen} disabled={!changeable(row, lendable)} onCheckedChange={(checked) => flow.choose(row, checked === true)} aria-describedby={detail ? `${id}-${row.id}-detail` : undefined} className="mt-0.5 pointer-coarse:mt-0" />
@@ -249,7 +262,7 @@ function Targets({ flow, resource, lendable, unlendable, hub }: { flow: Flow; re
   )
 }
 
-function PlannedNodes({ title, rows, testId }: { title: string; rows: readonly NodeRow[]; testId: string }) {
+function PlannedNodes({ title, rows, testId, detail }: { title: string; rows: readonly NodeRow[]; testId: string; detail?: (row: NodeRow) => string }) {
   if (rows.length === 0) return null
   return (
     <section aria-label={title} className="flex flex-col gap-1" data-testid={testId}>
@@ -258,7 +271,8 @@ function PlannedNodes({ title, rows, testId }: { title: string; rows: readonly N
         {rows.map((row) => (
           <li key={row.id} className="flex flex-col">
             <span>{row.label}</span>
-            {testId === "manage-nodes-adds" && !row.online && <span className="text-xs text-muted-foreground">{WHEN_ONLINE}</span>}
+            {detail && <span className="text-xs text-muted-foreground">{detail(row)}</span>}
+            {testId !== "manage-nodes-removes" && !row.online && <span className="text-xs text-muted-foreground">{WHEN_ONLINE}</span>}
           </li>
         ))}
       </ul>
@@ -268,8 +282,10 @@ function PlannedNodes({ title, rows, testId }: { title: string; rows: readonly N
 
 /** What saving will change, what changed under it since the list was read, and what an earlier save already did for
  * this hub. */
-function Review({ flow, hub, warning }: { flow: Flow; hub?: HubRow; warning?: string }) {
+function Review({ flow, hub, name, warning }: { flow: Flow; hub?: HubRow; name: string; warning?: string }) {
   const { plan, moved, hubChange } = flow
+  const switched = switchesOf(plan)
+  const added = plan.add.filter((row) => row.held === undefined)
   const changed = moved === null ? [] : [...(flow.hubMoved ? [THIS_HUB] : []), ...moved]
   return (
     <>
@@ -281,7 +297,8 @@ function Review({ flow, hub, warning }: { flow: Flow; hub?: HubRow; warning?: st
       )}
       {hub && flow.hubResult && <HubOutcomeRow outcome={flow.hubResult} hub={hub} testId="manage-nodes-hub-saved" />}
       {hub && hubChange !== null && <h4 className="font-medium" data-testid="manage-nodes-hub-change">{hubChange ? hub.review.on : hub.review.off}</h4>}
-      <PlannedNodes title={addsTo(plan.add.length)} rows={plan.add} testId="manage-nodes-adds" />
+      <PlannedNodes title={addsTo(added.length)} rows={added} testId="manage-nodes-adds" />
+      <PlannedNodes title={switches(switched.length)} rows={switched} testId="manage-nodes-switches" detail={(row) => switchFrom(row.held?.label ?? "", name)} />
       <PlannedNodes title={removesFrom(plan.remove.length)} rows={plan.remove} testId="manage-nodes-removes" />
       {flow.changes === 0 && <p className="text-muted-foreground">{NOTHING_TO_SAVE}</p>}
       {warning && <Notice tone="warning" data-testid="manage-nodes-warning"><span className="whitespace-pre-wrap">{warning}</span></Notice>}
@@ -339,7 +356,7 @@ function Results({ results, hubResult, hub, label }: { results: readonly NodeOut
             <li key={result.node} className="flex flex-col gap-1 py-2.5" data-testid="manage-nodes-result" data-node={result.node} data-outcome={result.outcome}>
               <div className="flex flex-wrap items-center gap-2">
                 <span className="font-medium break-words">{label(result.node)}</span>
-                <StatusPill size="sm" tone={result.outcome === "refused" ? "error" : "ok"} label={OUTCOME_LABELS[result.outcome]} />
+                <StatusPill size="sm" tone={result.outcome === "refused" ? "error" : result.outcome === "conflict" ? "warn" : "ok"} label={OUTCOME_LABELS[result.outcome]} />
               </div>
               {reason && <p className="text-xs text-muted-foreground">{reason}</p>}
               {keptKeyless(result) && result.resource.kind === "mcp" && <p className="text-xs text-muted-foreground" data-testid="manage-nodes-kept-keyless">{ASSIGNED_UNSIGNED}</p>}

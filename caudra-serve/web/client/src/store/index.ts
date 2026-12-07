@@ -5,6 +5,7 @@ import { createStore, type StoreApi } from "zustand/vanilla"
 
 import type { StoredText } from "@/chat/outbox"
 import { SILENT, type Notifier } from "@/lib/notifier"
+import { envClient, type EnvClient } from "@/env/api"
 import { credentialsWriter, fetchCredentials, refreshCredentials, type CredentialsWriter } from "@/credentials/api"
 import type { CredentialsClient } from "@/credentials/fleet"
 import { hubCredentialsClient, type HubCredentialsClient } from "@/hub-credentials/api"
@@ -115,6 +116,7 @@ export type AppState = ShellState &
     modelsClient: ModelsClient
     hubCredentialsClient: HubCredentialsClient
     mcpClient: McpClient
+    envClient: EnvClient
     usageClient: UsageClient
   }
 export type AppStore = StoreApi<AppState>
@@ -154,6 +156,7 @@ export function createAppStore(storeDeps: StoreDeps): AppStore {
     modelsClient: modelsClient(deps.fetch, deps.storage),
     hubCredentialsClient: hubCredentialsClient(deps.fetch, deps.storage),
     mcpClient: mcpClient(deps.fetch, deps.storage),
+    envClient: envClient(deps.fetch, deps.storage),
     usageClient: usageClient(deps.fetch, deps.storage),
     ...createShellSlice(deps.fetch, deps.storage)(...slice),
     ...createActivitySlice()(...slice),
