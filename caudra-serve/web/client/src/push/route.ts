@@ -64,3 +64,8 @@ export function appAlert(alert: unknown): string | null {
   const app = pushApp(url)
   return app && id.startsWith(`${APP_PUSH_ID_PREFIX}${app}:`) ? app : null
 }
+
+/** How a browser shows an alert the server sent: without a sound when the server marked it quiet, as during the device's quiet hours. */
+export function alertOptions(alert: { id: string; body: string; url: string; quiet?: unknown }) {
+  return { body: alert.body, tag: alert.id, data: alert.url, silent: alert.quiet === true }
+}

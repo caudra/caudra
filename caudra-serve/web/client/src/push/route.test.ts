@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test"
 
 import { nodeIdSchema, SELF_NODE } from "@/lib/node"
-import { alertTarget, appAlert, parsePushRoute, pushApp, pushTarget, REVIEW_PUSH_ID } from "@/push/route"
+import { alertOptions, alertTarget, appAlert, parsePushRoute, pushApp, pushTarget, REVIEW_PUSH_ID } from "@/push/route"
 
 const LINKED = nodeIdSchema.parse("L".repeat(43))
 
@@ -52,5 +52,14 @@ describe("push routes", () => {
   })
   test.each(["caudra://app/ci", "caudra-debug://app/ci", "/app/ci"])("%s opens the app's page", (url) => {
     expect(pushApp(url)).toBe("ci")
+  })
+  test.each([
+    [true, true],
+    [false, false],
+    ["true", false],
+    [undefined, false],
+  ])("an alert marked quiet %p shows silently: %p", (quiet, silent) => {
+    const alert = { id: "app:ci:3", title: "ci", body: "main is green", url: "caudra://app/ci", quiet }
+    expect(alertOptions(alert)).toEqual({ body: alert.body, tag: alert.id, data: alert.url, silent })
   })
 })

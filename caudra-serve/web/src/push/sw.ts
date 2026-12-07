@@ -1,5 +1,5 @@
 /// <reference lib="webworker" />
-import { alertTarget, appAlert, pushApp, pushTarget } from "@/push/route"
+import { alertOptions, alertTarget, appAlert, pushApp, pushTarget } from "@/push/route"
 import { OPEN_INBOX_MESSAGE, OPEN_INBOX_PAGE } from "#web/push/open-inbox"
 
 declare const self: ServiceWorkerGlobalScope
@@ -23,7 +23,7 @@ self.addEventListener("push", (event) => {
     let alert
     try { alert = event.data?.json() } catch { return acknowledgeQuietly() }
     if (!(alertTarget(alert) || appAlert(alert)) || (await windows()).some((tab) => tab.focused)) return acknowledgeQuietly()
-    await self.registration.showNotification(alert.title, { body: alert.body, tag: alert.id, data: alert.url })
+    await self.registration.showNotification(alert.title, alertOptions(alert))
   })())
 })
 
