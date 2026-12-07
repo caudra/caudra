@@ -2758,10 +2758,10 @@ mod over_the_socket {
     use tokio::net::UnixStream;
 
     use super::{
-        FRAMES_PREFIX, HEAD_END, ID_FIELD, INSTANCES_FIELD, INVITATIONS_PATH, KIND_FIELD,
-        LABEL_FIELD, LINK_PATH, LINKED_AT_FIELD, LOCAL_KIND, MODEL, NODES_PATH, NODES_PREFIX,
-        OpenLink, PROBED_PATH, PROJECTS_PATH, Probe, Rig, SELF_NODE, SWITCHED, TERMINALS_PATH,
-        TestNode, UNPAIRED_NODE, URL_FIELD, WAIT, eventually, now_ms,
+        FRAMES_PREFIX, GRANTED_LABEL, HEAD_END, ID_FIELD, INSTANCES_FIELD, INVITATIONS_PATH,
+        KIND_FIELD, LABEL_FIELD, LINK_PATH, LINKED_AT_FIELD, LOCAL_KIND, MODEL, NODES_PATH,
+        NODES_PREFIX, OpenLink, PROBED_PATH, PROJECTS_PATH, Probe, Rig, SELF_NODE, SWITCHED,
+        TERMINALS_PATH, TestNode, UNPAIRED_NODE, URL_FIELD, WAIT, eventually, now_ms,
     };
     use crate::access::{Refusal, Scope};
     use crate::browser;
@@ -3196,6 +3196,30 @@ mod over_the_socket {
         });
 
         assert_eq!(refused, [StatusCode::UNPROCESSABLE_ENTITY; 4]);
+    }
+
+    #[test]
+    fn a_node_is_reached_and_changed_by_its_legacy_id() {
+        let rig = Rig::around(TestServer::start_claimed());
+        let node = TestNode::local(Arc::default());
+        let _open = node.pair(&rig.invite()).unwrap();
+        let id = node.id();
+        let legacy = node.identity.public().fingerprint().to_string();
+        rig.until_online(&id, true);
+        let relabel = json!({ LABEL_FIELD: GRANTED_LABEL });
+
+        let reached = rig.send(
+            Method::GET,
+            &format!("{NODES_PREFIX}{legacy}{PROJECTS_PATH}"),
+            None,
+        );
+        let changed = rig.send(Method::PATCH, &node_path(&legacy), Some(relabel));
+
+        assert_eq!(reached.status, StatusCode::OK, "{}", reached.body);
+        assert_eq!(changed.status, StatusCode::OK, "{}", changed.body);
+        let changed: Value = serde_json::from_str(&changed.body).unwrap();
+        assert_eq!(changed[ID_FIELD], id.as_str());
+        assert_eq!(changed[LABEL_FIELD], GRANTED_LABEL);
     }
 
     #[test]

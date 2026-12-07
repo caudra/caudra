@@ -11,6 +11,7 @@ use crate::ServeError;
 use crate::access::Scope;
 use crate::client::Client;
 use crate::instance::{REQUEST_TIMEOUT, Running};
+use crate::node::canonical_node;
 
 /// What `caudra serve pair --node` prints before a command for each address.
 pub const NODE_PAIR_LINE: &str = "Run one of these commands where the Caudra process to link runs. A command links one node, once, within 5 minutes:";
@@ -63,6 +64,7 @@ pub fn node_lines(running: &Running) -> Result<String, ServeError> {
 /// Revokes node `id` on the running server, and answers what `caudra serve
 /// nodes revoke` prints.
 pub fn revoke_node(running: &Running, id: &str) -> Result<String, ServeError> {
+    let id = &canonical_node(id);
     match Client::new()?.revoke_node(&running.record, id, REQUEST_TIMEOUT) {
         Ok(()) => Ok(format!(
             "Revoked node {id}. Its links closed, and it cannot link again."
@@ -77,6 +79,7 @@ pub fn revoke_node(running: &Running, id: &str) -> Result<String, ServeError> {
 /// Removes node `id` on the running server, and answers what `caudra serve
 /// nodes remove` prints.
 pub fn remove_node(running: &Running, id: &str) -> Result<String, ServeError> {
+    let id = &canonical_node(id);
     match Client::new()?.remove_node(&running.record, id, REQUEST_TIMEOUT) {
         Ok(()) => Ok(format!(
             "Removed node {id}. Its links closed. A new invitation pairs it again: caudra serve pair --node"
@@ -94,6 +97,7 @@ pub fn remove_node(running: &Running, id: &str) -> Result<String, ServeError> {
 /// Grants node `id` exactly `scopes` on the running server, and answers
 /// what `caudra serve nodes grant` prints: the node's line as listed.
 pub fn grant_node(running: &Running, id: &str, scopes: &[String]) -> Result<String, ServeError> {
+    let id = &canonical_node(id);
     let scopes = scopes
         .iter()
         .map(|name| {

@@ -56,7 +56,7 @@ use crate::instance::SERVE_DIRECTORY;
 use crate::instance::{SOCKET_DIRECTORY, SOCKET_FILE};
 use crate::manage::credentials::{self, Credentials};
 use crate::manage::mcp::McpSignIns;
-use crate::node::{FRAMES_PREFIX, LocalNode, Node, NodeState};
+use crate::node::{FRAMES_PREFIX, LocalNode, Node, NodeState, canonical_node};
 use crate::projects::Changing;
 use crate::roots::Roots;
 use crate::take_over::TakeOvers;
@@ -437,7 +437,8 @@ fn lines(pins: Vec<HubPin>, line: impl Fn(&HubPin) -> String) -> Result<String, 
 
 /// The pin `name` names, by id or else by its one label.
 pub(super) fn named<'a>(pins: &'a [HubPin], name: &str) -> Result<&'a HubPin, NodeError> {
-    if let Some(pin) = pins.iter().find(|pin| pin.id == name) {
+    let id = canonical_node(name);
+    if let Some(pin) = pins.iter().find(|pin| pin.id == id) {
         return Ok(pin);
     }
     let mut labelled = pins.iter().filter(|pin| pin.label == name);

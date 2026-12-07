@@ -17,6 +17,7 @@ use super::LinkStore;
 use super::headless::{NodeError, named};
 use super::registry::NodeRegistry;
 use crate::instance::SERVE_DIRECTORY;
+use crate::node::canonical_node;
 
 const NOTHING_LINE: &str = "No memory collection is shared from this machine or offered to it.";
 const SHARED_HEADING: &str = "Shared with nodes:";
@@ -118,6 +119,7 @@ pub fn share_collection(
     node: &str,
     member: bool,
 ) -> Result<String, CollectionsError> {
+    let node = &canonical_node(node);
     let collection = Collection::new(collection)?;
     let sync = HubSync::open(state.clone())?;
     if !member {
@@ -135,7 +137,7 @@ pub fn share_collection(
     let paired = NodeRegistry::open(&root.join(SERVE_DIRECTORY))?
         .list()?
         .into_iter()
-        .any(|record| record.id == node && record.revoked_at.is_none());
+        .any(|record| record.id == *node && record.revoked_at.is_none());
     if !paired {
         return Err(CollectionsError::NoSuchNode(node.to_owned()));
     }

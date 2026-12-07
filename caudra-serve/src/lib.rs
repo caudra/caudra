@@ -748,6 +748,7 @@ impl Server {
             web_ui: web_ui_build(),
             host: link::machine_name(),
             name: None,
+            node_id: links.as_ref().ok().map(|links| links.own_id().to_string()),
         };
         let hub_name = HubName::open(&state_dir.persistent_path().join(SERVE_DIRECTORY), info)?;
         let runtime = Builder::new_multi_thread()

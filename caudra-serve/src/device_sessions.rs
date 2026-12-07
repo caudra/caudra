@@ -41,6 +41,7 @@ use crate::ServeError;
 use crate::auth::Principal;
 use crate::devices::{DeviceId, off_workers};
 use crate::lifetime::Lifetime;
+use crate::node::canonical_node;
 use crate::notification_policy::{DevicePolicy, SessionPolicy};
 use crate::routes::AppState;
 
@@ -472,6 +473,7 @@ async fn look(
     Extension(lifetime): Extension<Lifetime>,
     RoutePath((node, session)): RoutePath<(String, String)>,
 ) -> Response {
+    let node = canonical_node(&node);
     let id = match device(principal) {
         Ok(id) => id,
         Err(refusal) => return refusal.into_response(),

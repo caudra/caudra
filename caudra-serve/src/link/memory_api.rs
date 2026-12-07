@@ -18,6 +18,7 @@ use tokio::task;
 use super::LinkHub;
 #[cfg(test)]
 use super::hub_credentials::Pause;
+use crate::node::canonical_node;
 use crate::routes::AppState;
 
 pub(crate) const COLLECTIONS_PATH: &str = "/api/memory/collections";
@@ -174,7 +175,7 @@ async fn share(
     State(state): State<Arc<AppState>>,
     Path((collection, node)): Path<(String, String)>,
 ) -> Result<StatusCode, Refusal> {
-    change(&state, &collection, node, true).await
+    change(&state, &collection, canonical_node(&node), true).await
 }
 
 /// `DELETE /api/memory/collections/{collection}/members/{node}`: stops
@@ -183,7 +184,7 @@ async fn unshare(
     State(state): State<Arc<AppState>>,
     Path((collection, node)): Path<(String, String)>,
 ) -> Result<StatusCode, Refusal> {
-    change(&state, &collection, node, false).await
+    change(&state, &collection, canonical_node(&node), false).await
 }
 
 async fn change(

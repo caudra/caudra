@@ -19,7 +19,7 @@ use caudra_config::LinkService;
 use caudra_link::LinkError;
 use caudra_link::{Acting, CloseCode};
 use caudra_storage::StateDir;
-use caudra_storage::id::SessionId;
+use caudra_storage::id::{NodeId, SessionId};
 use caudra_storage::sessions::{SessionDatabase, SessionError, SessionName};
 use futures_util::FutureExt;
 use futures_util::future::BoxFuture;
@@ -155,6 +155,15 @@ pub(crate) enum NodeLookup {
     Offline,
     Unknown,
     Refused(RoutingRefusal),
+}
+
+/// The node a request's `segment` names, spelled as the hub keeps it: a node
+/// id in its legacy form becomes its `node_` form, and anything else, such as
+/// [`SELF_NODE`] or an id the hub never paired, stays as it came.
+pub(crate) fn canonical_node(segment: &str) -> String {
+    segment
+        .parse::<NodeId>()
+        .map_or_else(|_| segment.to_owned(), |id| id.to_string())
 }
 
 /// The nodes the hub routes to: its own, and those linked to it, or why
@@ -708,7 +717,7 @@ mod tests {
     use tracing::Level;
     use tracing_subscriber::fmt::MakeWriter;
 
-    use super::{Caller, SERVED_FROM_HUB, SessionNames, audit};
+    use super::{Caller, SELF_NODE, SERVED_FROM_HUB, SessionNames, audit, canonical_node};
     use crate::auth::{HubCaller, Principal};
     use crate::sessions::tests::Message;
 
@@ -721,8 +730,19 @@ mod tests {
     const AUDITED_ROUTE: &str = "/audited";
     const HUB: &str = "hub-a";
     const WEBSOCKET: &str = "websocket";
+    const NODE_ID: &str = "node_38phrs88j1p40fz73ewyzqpehv";
+    const LEGACY_NODE_ID: &str = "aLRxlCJBsQD_nG7nv3s6O5meCw9QWEyLt6OaKRAMFo0";
+    const NOT_A_NODE_ID: &str = "studio";
 
     type StoredSession = Session<Message, Value, Value>;
+
+    #[test_case(LEGACY_NODE_ID, NODE_ID ; "legacy_id")]
+    #[test_case(NODE_ID, NODE_ID ; "node_id")]
+    #[test_case(SELF_NODE, SELF_NODE ; "self_node")]
+    #[test_case(NOT_A_NODE_ID, NOT_A_NODE_ID ; "not_an_id")]
+    fn a_node_segment_names_its_node_as_the_hub_keeps_it(segment: &str, expected: &str) {
+        assert_eq!(canonical_node(segment), expected);
+    }
 
     /// What a hub opens or may change shows in the node's log by default,
     /// and what it only reads shows below that.

@@ -35,6 +35,7 @@ use super::hub_credentials::{
 use super::hub_providers::{Exports, REFERENCE_KIND};
 use super::{LinkHub, blocking};
 use crate::auth::Principal;
+use crate::node::canonical_node;
 use crate::precondition::{if_match_counter, refused, with_etag};
 use crate::routes::AppState;
 
@@ -488,6 +489,7 @@ async fn fleet(State(state): State<Arc<AppState>>) -> Response {
 
 /// `GET /api/nodes/{id}/hub-models`.
 async fn read(State(state): State<Arc<AppState>>, UrlPath(id): UrlPath<String>) -> Response {
+    let id = canonical_node(&id);
     let links = match super::api::links(&state) {
         Ok(links) => Arc::clone(links),
         Err(refusal) => return *refusal,
@@ -506,6 +508,7 @@ async fn replace(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    let id = canonical_node(&id);
     let links = match super::api::links(&state) {
         Ok(links) => Arc::clone(links),
         Err(refusal) => return *refusal,

@@ -31,6 +31,7 @@ use super::dial::Hub;
 use super::headless::host_label;
 use super::{LOCAL_LABEL, LinkHub, NodeKind, blocking};
 use crate::access::{Action, Requester, Resource, Target, authorize};
+use crate::node::canonical_node;
 
 /// Frames of one channel whose work runs at once, past which the hub reads
 /// no more of its frames until some of that work ends.
@@ -372,9 +373,12 @@ pub(super) fn mail_hub<'a>(
     local_runs: bool,
 ) -> Result<Option<&'a Hub>, &'static str> {
     if let Some(name) = named {
+        let named_id = canonical_node(name);
         return hubs
             .iter()
-            .find(|hub| matches!(hub, Hub::Paired { id, label } if id == name || label == name))
+            .find(
+                |hub| matches!(hub, Hub::Paired { id, label } if *id == named_id || label == name),
+            )
             .map(Some)
             .ok_or(MAIL_HUB_UNKNOWN);
     }
@@ -503,6 +507,8 @@ mod tests {
     const SECOND: &str = "second";
     const UNKNOWN: &str = "unknown";
     const LOCAL_SOCKET: &str = "socket";
+    const HUB_ID: &str = "node_38phrs88j1p40fz73ewyzqpehv";
+    const LEGACY_HUB_ID: &str = "aLRxlCJBsQD_nG7nv3s6O5meCw9QWEyLt6OaKRAMFo0";
 
     fn id_of(name: &str) -> String {
         format!("{name}-id")
@@ -540,6 +546,19 @@ mod tests {
             mail_hub(&hubs, Some(&id_of(SECOND)), false),
             Ok(Some(&hubs[1]))
         );
+    }
+
+    #[test_case(HUB_ID ; "node_id")]
+    #[test_case(LEGACY_HUB_ID ; "legacy_id")]
+    fn a_hub_is_named_by_its_node_id_in_either_form(named: &str) {
+        let hubs = [
+            paired(FIRST),
+            Hub::Paired {
+                id: HUB_ID.to_owned(),
+                label: SECOND.to_owned(),
+            },
+        ];
+        assert_eq!(mail_hub(&hubs, Some(named), false), Ok(Some(&hubs[1])));
     }
 
     #[cfg(unix)]

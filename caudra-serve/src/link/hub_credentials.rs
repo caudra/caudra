@@ -57,7 +57,7 @@ use super::vault_quota::HubReading;
 use super::{LinkHub, blocking};
 use crate::auth::Principal;
 use crate::manage::credentials::CREDENTIALS_REFRESH_PATH;
-use crate::node::Caller;
+use crate::node::{Caller, canonical_node};
 use crate::precondition::{STALE_KIND, if_match_counter, refused, with_etag};
 use crate::routes::{AppState, post_to_node};
 
@@ -1811,6 +1811,7 @@ impl From<caudra_providers::AgentError> for Failure {
 
 /// `GET /api/nodes/{id}/hub-credentials`.
 async fn read(State(state): State<Arc<AppState>>, UrlPath(id): UrlPath<String>) -> Response {
+    let id = canonical_node(&id);
     let links = match super::api::links(&state) {
         Ok(links) => Arc::clone(links),
         Err(refusal) => return *refusal,
@@ -1828,6 +1829,7 @@ async fn replace(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    let id = canonical_node(&id);
     let links = match super::api::links(&state) {
         Ok(links) => Arc::clone(links),
         Err(refusal) => return *refusal,

@@ -27,6 +27,7 @@ use serde_json::Value;
 use crate::client::Client;
 use crate::link::{MAIL_OFF, local_hub, now_ms};
 use crate::mail_ingress::{MailError, MailIngress, service};
+use crate::node::canonical_node;
 use crate::routes::AppState;
 use crate::{ServeError, ServeRecord};
 
@@ -192,7 +193,9 @@ async fn create(
         parse_handle(alias).map_err(|_| MailError::bad(INVALID_ALIAS))?;
     }
     let hub = mail.node.id.clone();
-    let node = request.node.unwrap_or_else(|| hub.clone());
+    let node = request
+        .node
+        .map_or_else(|| hub.clone(), |node| canonical_node(&node));
     let pinnable = match state.nodes.links() {
         Ok(links) => links.pins_agents_to(&node).await,
         Err(_) => node == hub,

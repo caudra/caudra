@@ -67,6 +67,7 @@ use crate::mail_tokens;
 use crate::manage::{self, settings};
 use crate::node::{
     Caller, FRAME_ROUTES, FRAMES_PREFIX, NODES_PREFIX, Node, NodeLookup, Nodes, SELF_NODE,
+    canonical_node,
 };
 use crate::notification_policy;
 use crate::pairing::{self, DEVICE_INVITATION_PATH, DEVICE_INVITATIONS_PATH};
@@ -200,6 +201,9 @@ pub(crate) struct ServerInfo {
     /// The name the hub goes by, chosen or its host name.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    /// The hub's own node id, while it has a link key.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -757,10 +761,11 @@ pub(crate) async fn reach(
         tracing::debug!(service = ?selection.service, "{NO_CREDENTIAL_REFUSED}");
         return Err(Box::new(auth::unauthorized()));
     };
-    let refusal = match (nodes.lookup(id, selection).await, requester.credentialed()) {
+    let id = canonical_node(id);
+    let refusal = match (nodes.lookup(&id, selection).await, requester.credentialed()) {
         (NodeLookup::Found(node, scopes), _) => {
             let target = Target {
-                id,
+                id: &id,
                 scopes: &scopes,
             };
             return authorize(requester, target, resource, action)
@@ -999,6 +1004,7 @@ mod tests {
 
     const EPHEMERAL_FIELD: &str = "ephemeral";
     const HOST_FIELD: &str = "host";
+    const NODE_ID_FIELD: &str = "node_id";
     const TICKET_FIELD: &str = "ticket";
     const LEAKED_TICKET: &str = "nEvErLoGgEdTiCkEtnEvErLoGgEdTiCkEtnEvErLoG";
     const MEDIA_HASH: &str = "4d1e5c0f9b2a7d3e8c6f0a1b2c3d4e5f60718293a4b5c6d7e8f9011223344556";
@@ -1111,6 +1117,26 @@ mod tests {
 
         let info: serde_json::Value = serde_json::from_str(&reply.body).unwrap();
         assert_eq!(info[HOST_FIELD].as_str(), link::machine_name().as_deref());
+    }
+
+    #[test]
+    fn info_names_the_hub_by_its_node_id() {
+        let server = TestServer::start();
+
+        let reply = server.send(Method::GET, INFO_PATH, |request| {
+            request.bearer_auth(server.server.secret().expose())
+        });
+
+        let info: serde_json::Value = serde_json::from_str(&reply.body).unwrap();
+        let own = link::own_node_id(&server.state_dir).unwrap();
+        assert_eq!(info[NODE_ID_FIELD].as_str(), Some(own.as_str()));
+    }
+
+    #[test]
+    fn info_without_a_link_key_names_no_node_id() {
+        let info = serde_json::to_value(ServerInfo::default()).unwrap();
+
+        assert!(info.get(NODE_ID_FIELD).is_none(), "{info}");
     }
 
     #[test]
