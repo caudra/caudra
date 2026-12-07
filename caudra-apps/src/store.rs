@@ -14,7 +14,7 @@
 //! `<name>/ui/<digest>` names with the compiler ABI it was built under.
 
 use std::collections::BTreeMap;
-use std::fs::File;
+use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::thread;
@@ -214,7 +214,7 @@ impl RevisionStore {
             next.history.drain(..excess);
             next.active.clone_from(&digest);
             Ok((
-                next,
+                Some(next),
                 Published {
                     digest: digest.clone(),
                     previous: found,
@@ -255,13 +255,38 @@ impl RevisionStore {
             active.triggers = activate(&active.triggers, &defined, now_ms());
             let previous = std::mem::replace(&mut active.active, digest.to_owned());
             Ok((
-                active,
+                Some(active),
                 Published {
                     digest: digest.to_owned(),
                     previous: Some(previous),
                 },
             ))
         })
+    }
+
+    /// Forgets the app, its active revision and its history, if the active revision is still
+    /// `expected`, and drops its compiled UIs. The objects stay, as every unreferenced object
+    /// does.
+    pub fn remove(&self, name: &str, expected: &str) -> Result<(), StoreError> {
+        self.update(name, |active| {
+            let found = active.map(|active| active.active);
+            if found.as_deref() != Some(expected) {
+                return Err(StoreError::Conflict {
+                    name: name.to_owned(),
+                    expected: Some(expected.to_owned()),
+                    found,
+                });
+            }
+            Ok((None, ()))
+        })?;
+        let builds = self.root.join(name).join(UI_BUILDS_DIR);
+        match fs::remove_dir_all(&builds) {
+            Err(source) if source.kind() != io::ErrorKind::NotFound => Err(StoreError::Io {
+                path: builds,
+                source,
+            }),
+            _ => Ok(()),
+        }
     }
 
     pub fn active(&self, name: &str) -> Result<Option<Revision>, StoreError> {
@@ -532,21 +557,24 @@ impl RevisionStore {
         decode(name, data.as_deref())
     }
 
-    /// Replaces the active file with what `change` makes of it, retrying when another writer
-    /// holds the lock or replaced the file between the read and the write.
+    /// Replaces the active file with what `change` makes of it, or removes it when `change`
+    /// makes nothing, retrying when another writer holds the lock or replaced the file between
+    /// the read and the write.
     fn update<T, E: From<StoreError>>(
         &self,
         name: &str,
-        change: impl Fn(Option<ActiveFile>) -> Result<(ActiveFile, T), E>,
+        change: impl Fn(Option<ActiveFile>) -> Result<(Option<ActiveFile>, T), E>,
     ) -> Result<T, E> {
         let file = self.active_file(name)?;
         let mut attempts = 0;
         loop {
             let snapshot = file.load().map_err(StoreError::from)?;
             let (next, result) = change(decode(name, snapshot.data.as_deref())?)?;
-            let encoded =
-                serde_json::to_vec(&next).map_err(|_| StoreError::Corrupt(name.to_owned()))?;
-            match file.compare_exchange(&snapshot.revision, Some(&encoded)) {
+            let encoded = next
+                .map(|next| serde_json::to_vec(&next))
+                .transpose()
+                .map_err(|_| StoreError::Corrupt(name.to_owned()))?;
+            match file.compare_exchange(&snapshot.revision, encoded.as_deref()) {
                 Ok(_) => return Ok(result),
                 Err(PrivateFileError::Busy | PrivateFileError::Conflict)
                     if attempts < LOCK_ATTEMPTS =>

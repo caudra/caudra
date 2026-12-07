@@ -32,8 +32,8 @@ use std::time::Duration;
 
 use caudra_storage::apps::{
     Admission, AppBinding, AppError, Budget, Claim, ClaimedOccurrence, CommissionEnd, LeaseTerms,
-    NewOccurrence, OccurrenceKind, OccurrenceStatus, Principal, RunEnd, RunFinish, RunStart,
-    Started, TriggerStart,
+    NewOccurrence, OccurrenceKind, OccurrenceStatus, Principal, Resume, RunEnd, RunFinish,
+    RunStart, Started, TriggerStart,
 };
 use caudra_storage::id::{AppId, AppRunId};
 use jiff::Timestamp;
@@ -44,12 +44,12 @@ use workcell_js_runtime::{canonical_json, sha256_hex};
 
 use crate::engine::{Call, ErrorKind, Program, ToolError, execute};
 use crate::host::AppHost;
-use crate::invoke::{Apps, Invocation, InvokeError};
+use crate::invoke::{Apps, Invocation, InvokeError, trigger_names};
 use crate::meta::{
     AppMeta, COMMISSION_FINISHED, ToolSpec, TriggerKind, TriggerSpec, commission_tool, is_app_name,
 };
 use crate::schedule::{Cron, MS_PER_SECOND, resolve_timezone};
-use crate::store::Active;
+use crate::store::{Active, StoreError};
 use crate::webhook::{self, Delivery, Unverified};
 
 /// How long a holder keeps an occurrence it leased before another may lease it.
@@ -68,6 +68,9 @@ pub const NOT_PUBLISHED: &str = "the app has no active revision";
 pub const TRIGGER_GONE: &str = "the active revision has no such trigger";
 pub const REDEFINED: &str = "the trigger's definition changed after this occurrence was recorded";
 pub const NO_FINISHED_HANDLER: &str = "the active revision exports no on_commission_finished";
+pub const PAUSED: &str = "the trigger was paused";
+pub const MISSED_WHILE_PAUSED: &str =
+    "the trigger was paused when this and any earlier occurrence since its last were due";
 /// The most bytes of a commissioned session's last reply its finished event carries.
 pub const MAX_REPLY_BYTES: usize = 16 * 1024;
 
@@ -174,6 +177,9 @@ pub enum Received {
     /// The trigger started its most runs in the window, counting the occurrences waiting to run;
     /// nothing was recorded, so the sender may deliver again later.
     Limited,
+    /// The trigger is paused: recorded as skipped under this occurrence key, so nothing runs it,
+    /// now or when the trigger resumes.
+    Paused(String),
 }
 
 /// Why a delivery was turned away. The server answers each but [`Unreceived::Failed`] the same
@@ -330,10 +336,10 @@ pub fn trigger_views(meta: &AppMeta, now_ms: u64) -> Vec<TriggerView> {
 }
 
 impl Apps {
-    /// Records the occurrences of every active schedule due at `now_ms` and not recorded yet, and
-    /// answers when the next one falls due. A missed occurrence older than `running_since`, when
-    /// this server started, was missed while no server ran. One app or trigger that cannot be
-    /// recorded is reported beside the others. Blocks.
+    /// Records the occurrences of every active schedule due at `now_ms` and not recorded yet, but
+    /// those of paused triggers, and answers when the next one falls due. A missed occurrence
+    /// older than `running_since`, when this server started, was missed while no server ran. One
+    /// app or trigger that cannot be recorded is reported beside the others. Blocks.
     pub fn record_due(
         &self,
         now_ms: u64,
@@ -366,6 +372,13 @@ impl Apps {
             };
             for scheduled in schedules.iter() {
                 let recorded = scheduled.parsed.clone().and_then(|(cron, tz)| {
+                    let paused = self
+                        .database()
+                        .app_trigger_paused(installation.id, &scheduled.name)
+                        .map_err(|error| error.to_string())?;
+                    if paused {
+                        return Ok(None);
+                    }
                     let after = active.since(&scheduled.name, &scheduled.definition);
                     self.record_schedule(
                         installation.id,
@@ -517,12 +530,14 @@ impl Apps {
                     detail: None,
                 },
                 &policy.budget(delivery.received_at),
+                PAUSED,
             )
             .map_err(InvokeError::from)?;
         Ok(match admission {
             Admission::Accepted => Received::Accepted(key),
             Admission::Duplicate => Received::Duplicate(key),
             Admission::Limited => Received::Limited,
+            Admission::Paused => Received::Paused(key),
         })
     }
 
@@ -578,6 +593,7 @@ impl Apps {
             session,
             definition: &commission_definition(),
             at: now_ms,
+            paused: PAUSED,
         };
         Ok(self.database().finish_app_commission(&end, |trigger| {
             commission_event(trigger, session, outcome, reply).to_string()
@@ -655,6 +671,88 @@ impl Apps {
         });
         self.finish(begun.run, begun.revision, begun.state_version, execution)
             .map(Fired::Ran)
+    }
+
+    /// Pauses the app's `trigger`, or every trigger of its active revision. A paused schedule
+    /// records nothing, and an occurrence of the trigger that would run settles as skipped,
+    /// webhook deliveries and the ends of commissions among them. How many it paused. Blocks.
+    pub fn pause(&self, name: &str, trigger: Option<&str>) -> Result<usize, InvokeError> {
+        let installation = self.installation(name)?;
+        let meta = self.active_meta(name)?;
+        let names = chosen_triggers(&meta, trigger)?;
+        Ok(self
+            .database()
+            .pause_app_triggers(installation.id, &names)?)
+    }
+
+    /// Resumes the app's `trigger`, or every trigger of its active revision, at `now_ms`. A
+    /// schedule catches up on nothing it missed while paused: the latest instant it missed is
+    /// recorded as skipped with the resume, which its next pass counts from. How many it
+    /// resumed. Blocks.
+    pub fn resume(
+        &self,
+        name: &str,
+        trigger: Option<&str>,
+        now_ms: u64,
+    ) -> Result<usize, InvokeError> {
+        let installation = self.installation(name)?;
+        let active = self
+            .store()
+            .activations(name)?
+            .ok_or_else(|| StoreError::NotPublished(name.to_owned()))?;
+        let meta = self.meta(&active.revision)?;
+        let names = chosen_triggers(&meta, trigger)?;
+        let schedules = self.schedules(&active.revision)?;
+        let mut missed = Vec::new();
+        for scheduled in schedules.iter() {
+            let Ok((cron, tz)) = &scheduled.parsed else {
+                continue;
+            };
+            if !names.contains(&scheduled.name.as_str()) {
+                continue;
+            }
+            let since = active.since(&scheduled.name, &scheduled.definition);
+            let cursor = self
+                .database()
+                .app_occurrence_cursor(installation.id, &scheduled.name)?
+                .map_or(since, |cursor| cursor.max(since));
+            if let Some(due) = cron
+                .latest_at_or_before(tz, seconds(now_ms))
+                .map(millis)
+                .filter(|due| *due > cursor)
+            {
+                missed.push((scheduled, occurrence_key(due), due));
+            }
+        }
+        let resumed: Vec<Resume> = names
+            .iter()
+            .map(|trigger| Resume {
+                trigger,
+                missed: missed
+                    .iter()
+                    .find(|(scheduled, _, _)| scheduled.name == *trigger)
+                    .map(|(scheduled, key, due)| NewOccurrence {
+                        installation: installation.id,
+                        trigger,
+                        kind: OccurrenceKind::Schedule,
+                        definition: &scheduled.definition,
+                        key,
+                        scheduled_for: *due,
+                        status: OccurrenceStatus::Skipped,
+                        event: None,
+                        detail: Some(MISSED_WHILE_PAUSED),
+                    }),
+            })
+            .collect();
+        Ok(self
+            .database()
+            .resume_app_triggers(installation.id, &resumed)?)
+    }
+
+    fn active_meta(&self, name: &str) -> Result<Arc<AppMeta>, InvokeError> {
+        self.active(name)?
+            .map(|installed| installed.meta)
+            .ok_or_else(|| StoreError::NotPublished(name.to_owned()).into())
     }
 
     /// Starts the run of `occurrence` on `active`, or settles the occurrence without one.
@@ -740,6 +838,7 @@ impl Apps {
                 holder,
                 budget: policy.budget(now),
                 limited: LIMITED,
+                paused: PAUSED,
             },
         );
         let run = match started {
@@ -748,6 +847,12 @@ impl Apps {
                 return Ok(Opening::Settled(Fired::Settled {
                     status: OccurrenceStatus::Limited,
                     reason: LIMITED,
+                }));
+            }
+            Ok(Started::Paused) => {
+                return Ok(Opening::Settled(Fired::Settled {
+                    status: OccurrenceStatus::Skipped,
+                    reason: PAUSED,
                 }));
             }
             Err(AppError::LeaseLost(_)) => return Ok(Opening::Settled(Fired::LeaseLost)),
@@ -764,6 +869,22 @@ impl Apps {
             bindings,
         })))
     }
+}
+
+/// `trigger` of `meta`, or each of its triggers.
+fn chosen_triggers<'a>(
+    meta: &'a AppMeta,
+    trigger: Option<&str>,
+) -> Result<Vec<&'a str>, InvokeError> {
+    let Some(trigger) = trigger else {
+        return Ok(trigger_names(meta));
+    };
+    meta.trigger(trigger)
+        .map(|spec| vec![spec.name.as_str()])
+        .ok_or_else(|| InvokeError::UnknownTrigger {
+            app: meta.name.clone(),
+            trigger: trigger.to_owned(),
+        })
 }
 
 /// The schedule of `trigger`, parsed, or why it does not parse; `None` for a webhook.

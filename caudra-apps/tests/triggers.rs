@@ -14,7 +14,8 @@ use caudra_apps::sessions::{
 };
 use caudra_apps::testing::TEST_NOW_MS;
 use caudra_apps::triggers::{
-    BEHIND, LIMITED, NO_FINISHED_HANDLER, REDEFINED, SKIPPED, TRIGGER_GONE, definition,
+    BEHIND, LIMITED, MISSED_WHILE_PAUSED, NO_FINISHED_HANDLER, PAUSED, REDEFINED, SKIPPED,
+    TRIGGER_GONE, definition,
 };
 use caudra_apps::webhook::{
     Delivery, HUB_SIGNATURE_HEADER, SIGNATURE_HEADER, TIMESTAMP_HEADER, caudra_signature,
@@ -77,6 +78,11 @@ const PUBLISH_WAITS: &str = "no publish may land while a run's start reads the a
 const SESSION: &str = "01j2jxsb4pex5vsjsg42ctg1bz";
 const REPLY_TEXT: &str = "Reproduced the crash; the fix is in src/parse.rs.";
 const ONCE: &str = "a commission's end must run its handler once";
+const NOTHING_WHILE_PAUSED: &str = "a paused schedule must record nothing";
+const NO_CATCH_UP: &str =
+    "a resumed schedule must record the latest instant it missed as skipped and run none of them";
+const TRIGGER_COUNT: usize = 3;
+const MISSING_TRIGGER: &str = "missing";
 
 const SOURCE: &str = r#"export const meta = {
   name: "ticker",
@@ -282,7 +288,7 @@ impl Fixture {
         let database = lock(&self.database);
         let app = database.app_installation(APP).unwrap().unwrap().id;
         database
-            .app_occurrences(app, PAGE)
+            .app_occurrences(app, None, None, PAGE)
             .unwrap()
             .into_iter()
             .map(|record| (record.trigger, record.status, record.detail))
@@ -1409,5 +1415,107 @@ fn a_long_reply_is_cut_at_a_character() {
     assert_eq!(
         finished["reply"]["text"].as_str().unwrap().len(),
         MAX_REPLY_BYTES - 1
+    );
+}
+
+#[test]
+fn a_resumed_schedule_skips_what_it_missed_while_paused_without_catching_up() {
+    let fixture = Fixture::new();
+    let budget = policy(CATCH_UP, RUNS_PER_HOUR);
+    let resumed_at = fixture.hour_after_publish(3);
+    assert_eq!(fixture.apps.pause(APP, Some(HOURLY)).unwrap(), 1);
+
+    fixture.record_due(resumed_at, &budget);
+    assert!(fixture.occurrences().is_empty(), "{NOTHING_WHILE_PAUSED}");
+    assert_eq!(
+        fixture.apps.resume(APP, Some(HOURLY), resumed_at).unwrap(),
+        1
+    );
+    fixture.record_due(resumed_at, &budget);
+    let missed = fixture.occurrences();
+    fixture.record_due(resumed_at + HOUR_MS, &budget);
+
+    assert_eq!(
+        missed,
+        [(
+            HOURLY.to_owned(),
+            OccurrenceStatus::Skipped,
+            Some(MISSED_WHILE_PAUSED.to_owned())
+        )],
+        "{NO_CATCH_UP}"
+    );
+    assert_eq!(
+        statuses(&fixture.occurrences()),
+        [OccurrenceStatus::Pending, OccurrenceStatus::Skipped]
+    );
+}
+
+#[test]
+fn an_occurrence_recorded_before_its_trigger_paused_is_skipped_unrun() {
+    let fixture = Fixture::new();
+    let now = fixture.hour_after_publish(1);
+    fixture.record_due(now, &policy(CATCH_UP, RUNS_PER_HOUR));
+    fixture.apps.pause(APP, Some(HOURLY)).unwrap();
+
+    let fired = fixture.fire_all(now, &Host::at(now));
+
+    assert!(!ran(&fired), "{fired:?}");
+    assert_eq!(
+        fixture.occurrences(),
+        [(
+            HOURLY.to_owned(),
+            OccurrenceStatus::Skipped,
+            Some(PAUSED.to_owned())
+        )]
+    );
+    assert_eq!(fixture.count(), json!(0));
+}
+
+#[test]
+fn a_delivery_to_a_paused_webhook_is_skipped_and_never_runs() {
+    let fixture = Fixture::new();
+    let host = Host::default();
+    fixture.apps.pause(APP, Some(PUSHED)).unwrap();
+
+    let received = deliver(&fixture, APP, PUSHED, &signed(BODY), BODY, &host).unwrap();
+    fixture.apps.resume(APP, Some(PUSHED), TEST_NOW_MS).unwrap();
+    let fired = fixture.fire_all(TEST_NOW_MS, &host);
+
+    assert!(matches!(received, Received::Paused(_)), "{received:?}");
+    assert!(fired.is_empty(), "{fired:?}");
+    assert_eq!(
+        fixture.occurrences(),
+        [(
+            PUSHED.to_owned(),
+            OccurrenceStatus::Skipped,
+            Some(PAUSED.to_owned())
+        )]
+    );
+}
+
+#[test]
+fn pausing_every_trigger_pauses_each_once() {
+    let fixture = Fixture::new();
+
+    let paused = fixture.apps.pause(APP, None).unwrap();
+    let again = fixture.apps.pause(APP, None).unwrap();
+
+    assert_eq!(paused, TRIGGER_COUNT);
+    assert_eq!(again, 0);
+    assert_eq!(
+        fixture.apps.resume(APP, None, TEST_NOW_MS).unwrap(),
+        TRIGGER_COUNT
+    );
+}
+
+#[test]
+fn pausing_a_trigger_the_app_lacks_is_refused() {
+    let fixture = Fixture::new();
+
+    let refused = fixture.apps.pause(APP, Some(MISSING_TRIGGER));
+
+    assert!(
+        matches!(refused, Err(InvokeError::UnknownTrigger { .. })),
+        "{refused:?}"
     );
 }

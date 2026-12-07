@@ -775,6 +775,46 @@ fn a_rollback_to_an_older_state_version_is_refused() {
     );
 }
 
+#[test]
+fn an_uninstall_forgets_the_app_its_revisions_and_its_state() {
+    let fixture = fixture();
+    fixture
+        .invoke("add", json!({ "amount": 5 }), &Host::default())
+        .unwrap();
+
+    fixture.apps.uninstall(APP, &fixture.active()).unwrap();
+
+    assert!(fixture.apps.active(APP).unwrap().is_none());
+    assert!(
+        lock(&fixture.database)
+            .app_installation(APP)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn an_uninstall_of_a_revision_no_longer_active_is_refused() {
+    let fixture = fixture();
+    let first = fixture.active();
+    fixture
+        .apps
+        .publish(
+            &bundle(&format!("state_version: {NEXT_STATE_VERSION},")),
+            Some(&first),
+            &[],
+        )
+        .unwrap();
+
+    let error = fixture.apps.uninstall(APP, &first).unwrap_err();
+
+    assert!(
+        matches!(error, InvokeError::Store(StoreError::Conflict { .. })),
+        "{error:?}"
+    );
+    assert!(fixture.apps.active(APP).unwrap().is_some());
+}
+
 const RELAY_SOURCE: &str = r#"export const meta = {
   name: "relay",
   description: "Hands a webhook's report to a session.",
@@ -832,7 +872,9 @@ fn a_fixture_test_fails_on_outbound_text_it_does_not_expect() {
     }));
 
     assert!(
-        failures.iter().any(|failure| failure.starts_with("commissions differ")),
+        failures
+            .iter()
+            .any(|failure| failure.starts_with("commissions differ")),
         "{failures:?}"
     );
 }
@@ -845,7 +887,9 @@ fn a_fixture_test_with_an_unknown_outcome_fails() {
     }));
 
     assert!(
-        failures.iter().any(|failure| failure.starts_with(UNKNOWN_OUTCOME)),
+        failures
+            .iter()
+            .any(|failure| failure.starts_with(UNKNOWN_OUTCOME)),
         "{failures:?}"
     );
 }

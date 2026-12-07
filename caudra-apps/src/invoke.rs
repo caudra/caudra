@@ -14,8 +14,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use caudra_storage::StateDir;
 use caudra_storage::apps::{
-    AppBinding, AppError, FinishOutcome, Installation, Principal, RunEnd, RunFinish, RunRecord,
-    RunStart, StateRefusal,
+    AppBinding, AppError, FinishOutcome, Installation, OccurrenceRecord, Principal, RunEnd,
+    RunFinish, RunRecord, RunStart, StateRefusal,
 };
 use caudra_storage::id::{AppId, AppRunId};
 use caudra_storage::sessions::SessionDatabase;
@@ -79,6 +79,8 @@ pub struct AppClock {
     pub name: String,
     pub revision: String,
     pub state_clock: u64,
+    /// Moves as its runs, trigger occurrences, bindings or pauses change.
+    pub activity_clock: u64,
 }
 
 /// What a call of a tool from the web UI runs with, read once so the call uses exactly what the
@@ -134,6 +136,8 @@ pub enum InvokeError {
     NotInstalled(String),
     #[error("app {app} has no tool {tool}")]
     UnknownTool { app: String, tool: String },
+    #[error("app {app} has no trigger {trigger}")]
+    UnknownTrigger { app: String, trigger: String },
     #[error("the input is {bytes} bytes; the limit is {limit}")]
     InputTooLarge { bytes: usize, limit: usize },
     #[error("the input does not match the tool's input schema: {}", .0.join("; "))]
@@ -288,8 +292,9 @@ impl Apps {
             self.admit_state_version(&meta.name, revision)?;
             self.bind_all(installation.id, revision, bindings)
         })?;
-        self.database()
-            .raise_app_state_version(installation.id, meta.state_version.into())?;
+        let database = self.database();
+        database.raise_app_state_version(installation.id, meta.state_version.into())?;
+        database.retain_app_trigger_pauses(installation.id, &trigger_names(meta))?;
         Ok(published)
     }
 
@@ -309,9 +314,21 @@ impl Apps {
             self.bind_all(installation.id, revision, bindings)
         })?;
         let revision = self.store.revision(name, Some(digest))?;
-        self.database()
-            .raise_app_state_version(installation.id, revision.state_version.into())?;
+        let meta = self.meta(&revision)?;
+        let database = self.database();
+        database.raise_app_state_version(installation.id, revision.state_version.into())?;
+        database.retain_app_trigger_pauses(installation.id, &trigger_names(&meta))?;
         Ok(published)
+    }
+
+    /// Removes the app, if its active revision is still `expected`: its revisions first, so
+    /// nothing runs it any more, then its installation with its state, runs, bindings,
+    /// occurrences and pauses. A crash between the two leaves an installation no revision
+    /// names, which nothing lists or runs.
+    pub fn uninstall(&self, name: &str, expected: &str) -> Result<(), InvokeError> {
+        let installation = self.installation(name)?;
+        self.store.remove(name, expected)?;
+        Ok(self.database().uninstall_app(installation.id)?)
     }
 
     /// Replaces every binding of the app with `bindings`, each for `revision`.
@@ -369,6 +386,7 @@ impl Apps {
                     name: installation.name,
                     revision: revision.digest,
                     state_clock: installation.state_clock,
+                    activity_clock: installation.activity_clock,
                 });
             }
         }
@@ -589,19 +607,7 @@ impl Apps {
         app: AppId,
     ) -> Result<Vec<AppBinding>, InvokeError> {
         let mut bindings = self.database().app_bindings(app)?;
-        bindings.retain(|binding| {
-            binding.revision == revision.digest
-                || (binding.service == SESSION_SERVICE
-                    && meta.uses.message_targets().contains(&binding.role))
-                || meta.uses.role(&binding.role).is_some_and(|declared| {
-                    declared.service == binding.service
-                        && declared
-                            .write
-                            .iter()
-                            .map(|method| method.as_str())
-                            .eq(binding.methods.iter().map(String::as_str))
-                })
-        });
+        bindings.retain(|binding| holds(binding, revision, meta));
         Ok(bindings)
     }
 
@@ -659,6 +665,30 @@ impl Apps {
         Ok(self
             .database()
             .app_runs(installation.id, before, limit.min(MAX_RUNS_PAGE))?)
+    }
+
+    /// The app's run `run`, `None` when it has none such.
+    pub fn run_record(&self, name: &str, run: AppRunId) -> Result<Option<RunRecord>, InvokeError> {
+        let installation = self.installation(name)?;
+        Ok(self.database().app_run(installation.id, run)?)
+    }
+
+    /// Up to `limit` of the occurrences of the app's `trigger`, at most [`MAX_RUNS_PAGE`], the
+    /// latest first, before the occurrence `before` when given.
+    pub fn occurrences(
+        &self,
+        name: &str,
+        trigger: &str,
+        before: Option<i64>,
+        limit: usize,
+    ) -> Result<Vec<OccurrenceRecord>, InvokeError> {
+        let installation = self.installation(name)?;
+        Ok(self.database().app_occurrences(
+            installation.id,
+            Some(trigger),
+            before,
+            limit.min(MAX_RUNS_PAGE),
+        )?)
     }
 
     /// The state version a call on `revision` runs against. The database decides: a revision
@@ -825,6 +855,28 @@ fn tool_spec<'a>(meta: &'a AppMeta, tool: &str) -> Result<&'a ToolSpec, InvokeEr
         app: meta.name.clone(),
         tool: tool.to_owned(),
     })
+}
+
+/// Whether `binding` counts for a call on `revision`, as [`Apps::bindings_for`] keeps it.
+pub(crate) fn holds(binding: &AppBinding, revision: &Revision, meta: &AppMeta) -> bool {
+    binding.revision == revision.digest
+        || (binding.service == SESSION_SERVICE
+            && meta.uses.message_targets().contains(&binding.role))
+        || meta.uses.role(&binding.role).is_some_and(|declared| {
+            declared.service == binding.service
+                && declared
+                    .write
+                    .iter()
+                    .map(|method| method.as_str())
+                    .eq(binding.methods.iter().map(String::as_str))
+        })
+}
+
+pub(crate) fn trigger_names(meta: &AppMeta) -> Vec<&str> {
+    meta.triggers
+        .iter()
+        .map(|trigger| trigger.name.as_str())
+        .collect()
 }
 
 fn render(diagnostics: &[Diagnostic]) -> String {

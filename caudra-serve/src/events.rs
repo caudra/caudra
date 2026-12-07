@@ -428,12 +428,13 @@ struct Told {
 }
 
 /// An `apps_changed` event, and one app of an `apps` event. A removed app has neither revision
-/// nor clock.
+/// nor clocks.
 #[derive(Serialize)]
 struct AppsTold<'a> {
     app: &'a str,
     revision: Option<&'a str>,
     state_clock: Option<u64>,
+    activity_clock: Option<u64>,
 }
 
 impl<'a> From<&'a AppClock> for AppsTold<'a> {
@@ -442,6 +443,7 @@ impl<'a> From<&'a AppClock> for AppsTold<'a> {
             app: &clock.name,
             revision: Some(&clock.revision),
             state_clock: Some(clock.state_clock),
+            activity_clock: Some(clock.activity_clock),
         }
     }
 }
@@ -1244,6 +1246,7 @@ fn changes(sent: &Told, current: &Told) -> Vec<(&'static str, String)> {
             app: name,
             revision: None,
             state_clock: None,
+            activity_clock: None,
         });
     let apps = apps.chain(removed).map(|told| (APPS_EVENT, json(&told)));
     sessions
@@ -1508,6 +1511,8 @@ mod tests {
     const STANDUP: &str = "../caudra-apps/tests/examples/standup";
     const APP_NAME: &str = "standup";
     const APP_REVISION: &str = "1234";
+    /// A call's run moves the activity clock once as it begins and once as it ends.
+    const RUN_BEGUN_AND_ENDED: u64 = 2;
     const ADD_NOTE: &str = "add_note";
     const NOTE: &str = "told the stream";
     const OTHER_PROJECT_ID: &str = "project-2";
@@ -2699,6 +2704,7 @@ mod tests {
             name: APP_NAME.to_owned(),
             revision: APP_REVISION.to_owned(),
             state_clock,
+            activity_clock: state_clock,
         };
         Some(Arc::new(BTreeMap::from([(APP_NAME.to_owned(), clock)])))
     }
@@ -2730,12 +2736,12 @@ mod tests {
         let removed: Value = serde_json::from_str(&told[0].1).unwrap();
         assert_eq!(
             removed,
-            json!({ "app": APP_NAME, "revision": null, "state_clock": null })
+            json!({ "app": APP_NAME, "revision": null, "state_clock": null, "activity_clock": null })
         );
     }
 
     #[test_case(None, None ; "apps_off")]
-    #[test_case(app_clocks(1), Some(json!([{ "app": APP_NAME, "revision": APP_REVISION, "state_clock": 1 }])) ; "apps_on")]
+    #[test_case(app_clocks(1), Some(json!([{ "app": APP_NAME, "revision": APP_REVISION, "state_clock": 1, "activity_clock": 1 }])) ; "apps_on")]
     fn a_stream_opens_with_where_each_app_stands_while_apps_are_on(
         apps: Option<Arc<BTreeMap<String, AppClock>>>,
         snapshot: Option<Value>,
@@ -2770,7 +2776,7 @@ mod tests {
 
         assert_eq!(
             events.next_named(&server, APPS_EVENT),
-            json!({ "app": APP_NAME, "revision": revision, "state_clock": 0 })
+            json!({ "app": APP_NAME, "revision": revision, "state_clock": 0, "activity_clock": 0 })
         );
         let host = AgentAppHost::new(SecretSources::default(), None, CancelToken::none());
         let caller = Caller {
@@ -2786,9 +2792,15 @@ mod tests {
             &host,
         )
         .unwrap();
+        let finished = loop {
+            let told = events.next_named(&server, APPS_EVENT);
+            if told["activity_clock"] == RUN_BEGUN_AND_ENDED {
+                break told;
+            }
+        };
         assert_eq!(
-            events.next_named(&server, APPS_EVENT),
-            json!({ "app": APP_NAME, "revision": revision, "state_clock": 1 })
+            finished,
+            json!({ "app": APP_NAME, "revision": revision, "state_clock": 1, "activity_clock": RUN_BEGUN_AND_ENDED })
         );
     }
 
