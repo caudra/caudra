@@ -4,7 +4,7 @@ import { router } from "expo-router"
 import * as SecureStore from "expo-secure-store"
 import { createStore } from "zustand/vanilla"
 
-import { nodeIdSchema } from "@/lib/node"
+import { testNodeId } from "@/test/ids"
 import { lastScreenHref, type LastScreen } from "~/navigation/last-screen"
 import { LAST_SCREEN_KEY, takeLaunchScreen } from "~/navigation/last-screen-store"
 import { LastScreenOpener } from "~/navigation/remember-screen"
@@ -13,7 +13,7 @@ import type { Registry, RegistryState } from "~/servers/registry"
 
 const SERVER = "server-1"
 const OTHER_SERVER = "server-2"
-const NODE = nodeIdSchema.parse("n".repeat(43))
+const NODE = testNodeId("node")
 const CHAT: LastScreen = { server: SERVER, kind: "chat", node: NODE, session: "ses_1" }
 const SHELL: LastScreen = { server: SERVER, kind: "terminal", node: NODE, id: 3 }
 const ROOT = { key: "root" }

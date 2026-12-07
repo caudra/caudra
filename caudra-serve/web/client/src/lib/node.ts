@@ -1,10 +1,11 @@
 import { z } from "zod"
-import { NODE_ID } from "./node-id"
-export { NODE_ID_SOURCE } from "./node-id"
+import { canonicalNodeId, NODE_ID } from "./node-id"
+export { NODE_ID_SOURCE, shortNodeId } from "./node-id"
 
-/** A node's id as a URL holds it: `self`, the server's own, or the 43
- * characters of a linked process's key fingerprint. */
-export const nodeIdSchema = z.string().regex(NODE_ID).brand<"NodeId">()
+/** A node's id as a URL holds it: `self`, the server's own, or a linked
+ * process's `node_` id. A 43-character key fingerprint, the form node ids
+ * once had, parses as the node id it stands for. */
+export const nodeIdSchema = z.string().regex(NODE_ID).transform(canonicalNodeId).brand<"NodeId">()
 /** A node that holds sessions: the server itself, or a process linked to it. */
 export type NodeId = z.infer<typeof nodeIdSchema>
 /** The node the server holds in its own process. */

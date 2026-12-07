@@ -6,7 +6,8 @@ import { createRoot, type Root } from "react-dom/client"
 import { chatTab, DEFAULT_LAYOUT, tabId } from "@/center/model"
 import { SidebarProvider } from "#web/components/ui/sidebar"
 import type { SessionStatus } from "@/events/stream"
-import { nodeIdSchema, SELF_NODE, type NodeId } from "@/lib/node"
+import { SELF_NODE, type NodeId } from "@/lib/node"
+import { testNodeId } from "@/test/ids"
 import type { LinkedNode } from "@/nodes/api"
 import { baseName } from "@/lib/paths"
 import { instancePath } from "@/nodes/routing"
@@ -62,7 +63,7 @@ const OTHER_SESSION = "s2"
 const PANEL = "changes"
 const MACHINE_GROUP = '[data-testid="machine-projects"]'
 const MACHINE_LABEL = "build box"
-const NODE = nodeIdSchema.parse("r".repeat(43))
+const NODE = testNodeId("node")
 const REMOTE_ROOT = "/srv/build"
 const SEEN = Date.UTC(2026, 9, 30, 12)
 const REMOTE_NODE: LinkedNode = {

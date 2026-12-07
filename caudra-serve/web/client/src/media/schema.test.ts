@@ -5,10 +5,10 @@ import frameTicket from "./frame-ticket.json"
 import pageReply from "./page-reply.json"
 import playTickets from "./play-ticket.json"
 import svgFrameTickets from "./svg-frame-ticket.json"
-import { nodeIdSchema } from "@/lib/node"
+import { testNodeId } from "@/test/ids"
 import { documentSchema, downloadTicketSchema, frameTicketSchema, frameTicketUrl, htmlRenderSchema, mediaUrl, pageReplySchema, playTicketSchema, promptMediaSchema, svgFrameTicketSchema } from "./schema"
 
-const LINKED = nodeIdSchema.parse("Ab0_-".repeat(8) + "xyz")
+const LINKED = testNodeId("linked")
 /** Ids no node has: too short, too long, a character outside base64url, and
  * a path segment. */
 const MALFORMED_NODES = ["a".repeat(42), "a".repeat(44), `${"a".repeat(42)}=`, "self/..", ""]

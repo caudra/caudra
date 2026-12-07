@@ -5,11 +5,12 @@ import { promisify } from "node:util"
 
 import { ALL_WORKTREES, MAIN_CHECKOUT, removeFilter, UNKNOWN_CREDENTIAL } from "../client/src/usage/text"
 import { USAGE_OFFLINE } from "../client/src/usage/fleet"
+import { testNodeId } from "../client/src/test/ids"
 import { startSession } from "./actions"
 
 const exec = promisify(execFile)
 const NODES = "/api/nodes"
-const NAS = "n".repeat(43)
+const NAS = testNodeId("nas")
 const HOUR = 3600
 const DAY = 24 * HOUR
 const OPUS = "anthropic/opus"

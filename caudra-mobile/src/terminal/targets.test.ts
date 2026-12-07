@@ -4,8 +4,9 @@ import type { Project, Worktree } from "@/projects/api"
 import type { OpenTarget } from "@/terminal/open"
 
 import { targetPlace } from "./targets"
+import { testNodeId } from "@/test/ids"
 
-const NODE = "n".repeat(43)
+const NODE = testNodeId("node")
 const TARGET: OpenTarget = { worktree: "tree", root: "/repo", branch: "main", loose: false, path: "src/main.rs", line: 4, column: 2 }
 const TREE: Worktree = { id: "tree", root: "/repo", branch: "main", main: true, sessions: [], instance: "second" }
 const PROJECT: Project = { id: "repo", root: "/repo", name: "repo", worktrees: [TREE], sessions: [] }

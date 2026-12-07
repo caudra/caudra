@@ -4,7 +4,7 @@ import { act, fireEvent, render, screen, within } from "@testing-library/react-n
 
 import type { Device } from "@/devices/api"
 import { NOT_SAVED, UNSAVED_SIGN_OUTS } from "@/devices/text"
-import { nodeIdSchema } from "@/lib/node"
+import { testNodeId } from "@/test/ids"
 import { lastRouteLabel, ROUTE_PATHS, routeLabel, routesLabel, TRANSPORTS, type Route } from "@/lib/route"
 import { NO_LINKING, PROCESS_KINDS, type LinkedNode, type NodeInstance } from "@/nodes/api"
 import { OFFLINE, ONLINE, StoreContext, type AppState, type AppStore, type NodeListing, type ServerInfo } from "@/store"
@@ -26,10 +26,10 @@ const INSTANCE: NodeInstance = {
   policy: { revision: 1, paused: false, allow_new_sessions: true, max_permission_mode: "ask", services: [], roots: [] },
 }
 const WORK_LAPTOP: LinkedNode = {
-  id: nodeIdSchema.parse("a".repeat(43)), label: "work-laptop", kind: "remote", online: true, instances: [INSTANCE, { ...INSTANCE, instance: "headless", process_kind: "headless", route: RELAY_QUIC }],
+  id: testNodeId("a"), label: "work-laptop", kind: "remote", online: true, instances: [INSTANCE, { ...INSTANCE, instance: "headless", process_kind: "headless", route: RELAY_QUIC }],
   sessions: { total: 0, offline: 0 }, scopes: [], created_at: 0, last_seen: 0, revoked_at: null,
 }
-const DESKTOP: LinkedNode = { ...WORK_LAPTOP, id: nodeIdSchema.parse("b".repeat(43)), label: "desktop", online: false, instances: [] }
+const DESKTOP: LinkedNode = { ...WORK_LAPTOP, id: testNodeId("desktop"), label: "desktop", online: false, instances: [] }
 const HOST = "dev-box"
 const HUB_NAME = "Studio"
 const INFO: ServerInfo = { version: "1", pid: 1, started_at: SEEN, ephemeral: false, host: HOST, name: HOST }
@@ -187,7 +187,7 @@ test("a renamed hub offers its host name back", async () => {
 })
 
 test("a paired machine can be renamed, and a revoked one cannot", async () => {
-  const revoked = { ...WORK_LAPTOP, id: nodeIdSchema.parse("c".repeat(43)), label: "old-laptop", revoked_at: 1 }
+  const revoked = { ...WORK_LAPTOP, id: testNodeId("revoked"), label: "old-laptop", revoked_at: 1 }
   const store = await show([PHONE], { kind: "listed", nodes: [WORK_LAPTOP, revoked] })
   expect(screen.queryByLabelText(`Rename ${revoked.label}`)).toBeNull()
 

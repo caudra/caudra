@@ -3,7 +3,8 @@ import { createStore } from "zustand/vanilla"
 
 import { browserProjectKey } from "@/center/model"
 import type { BrowserNews } from "@/events/stream"
-import { nodeIdSchema, SELF_NODE } from "@/lib/node"
+import { SELF_NODE } from "@/lib/node"
+import { testNodeId } from "@/test/ids"
 import { createAppStore, type AppState, type TokenStorage } from "@/store"
 import { createBrowserSlice, MAX_RECENTS } from "@/store/browser"
 import { TEST_PAGE } from "@/test/page"
@@ -54,7 +55,7 @@ test("news of a retitled page keeps the install it repeats", () => {
   expect(after!.tabs[0]!.title).toBe("Retitled")
   expect(after!.install).toBe(before!.install)
 })
-const REMOTE = nodeIdSchema.parse("r".repeat(43))
+const REMOTE = testNodeId("remote")
 const HOME = { url: "http://localhost:5173/", title: "App" }
 const DOCS = { url: "http://localhost:3000/docs", title: "Docs" }
 

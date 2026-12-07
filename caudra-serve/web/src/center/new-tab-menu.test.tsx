@@ -10,7 +10,8 @@ import type { ChatSession } from "@/chat/types"
 import { emptySession } from "@/chat/reducer"
 import { TooltipProvider } from "#web/components/ui/tooltip"
 import { EVENTS_PATH } from "@/events/stream"
-import { nodeIdSchema, SELF_NODE, type NodeId } from "@/lib/node"
+import { SELF_NODE, type NodeId } from "@/lib/node"
+import { testNodeId } from "@/test/ids"
 import type { LinkedNode } from "@/nodes/api"
 import { instancePath } from "@/nodes/routing"
 import { projectsPath, type Project } from "@/projects/api"
@@ -24,7 +25,7 @@ const MAIN = "/work/app"
 const LINKED = "/work/app.worktrees/login"
 const NOTES = "/work/notes"
 const REMOTE_ROOT = "/srv/build"
-const NODE = nodeIdSchema.parse("r".repeat(43))
+const NODE = testNodeId("node")
 const INSTANCE = "i-node"
 const SEEN = Date.UTC(2026, 9, 30, 12)
 const OPEN_IN = '[data-testid="open-in"]'
@@ -41,7 +42,7 @@ const APP: Project = {
 }
 const NOT_GIT: Project = { id: "notes", root: NOTES, name: "notes", worktrees: null, sessions: [] }
 const REMOTE: Project = { id: "build", root: REMOTE_ROOT, name: "build", worktrees: null, sessions: [] }
-const LOCAL_NODE = nodeIdSchema.parse("l".repeat(43))
+const LOCAL_NODE = testNodeId("local_node")
 const SESSION = "ses_01m7xcgkxdexaadrxdjna40jna"
 const NO_TERMINALS_NODE: LinkedNode = {
   id: NODE,

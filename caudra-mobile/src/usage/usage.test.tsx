@@ -6,7 +6,8 @@ import { router } from "expo-router"
 import { PROVIDER } from "@/credentials/fixture"
 import { emptySession } from "@/chat/reducer"
 import { Refused } from "@/lib/api"
-import { nodeIdSchema, SELF_NODE } from "@/lib/node"
+import { SELF_NODE } from "@/lib/node"
+import { testNodeId } from "@/test/ids"
 import { StoreContext } from "@/store"
 import UsageScreen from "~/app/usage"
 import { quietStore } from "~/test/quiet-store"
@@ -15,7 +16,7 @@ import { UsageChip, usageLabel } from "~/usage/gauge"
 const SESSION = "chat"
 const NOW = new Date("2026-11-18T13:00:00Z")
 const MINUTE_MS = 60_000
-const LINKED = nodeIdSchema.parse("x".repeat(43))
+const LINKED = testNodeId("linked")
 const mockActive = {}
 
 let mockFocused = true

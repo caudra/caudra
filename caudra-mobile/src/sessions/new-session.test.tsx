@@ -4,7 +4,8 @@ import { router } from "expo-router"
 
 import { EMPTY_DRAFT } from "@/composer/draft"
 import { pasteLabel } from "@/composer/pastes"
-import { SELF_NODE, nodeIdSchema } from "@/lib/node"
+import { SELF_NODE } from "@/lib/node"
+import { testNodeId } from "@/test/ids"
 import type { LinkedNode } from "@/nodes/api"
 import { NO_PROJECTS, type Project, type Worktree } from "@/projects/api"
 import { MADE_BY } from "@/projects/forest"
@@ -32,7 +33,7 @@ const CATALOG = {
   ],
 }
 const CLOSED: LinkedNode = {
-  id: nodeIdSchema.parse("r".repeat(43)), label: "Laptop", kind: "remote", online: true,
+  id: testNodeId("r"), label: "Laptop", kind: "remote", online: true,
   instances: [{
     instance: "first", process_kind: "tui", pid: 1, app_version: "0.2.0", linked_at: 0,
     policy: { revision: 1, paused: false, allow_new_sessions: false, roots: [], max_permission_mode: "ask", services: [] },

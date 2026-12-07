@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test"
 
 import { LINK_END_TEXT, LINK_LOST_CLOSE, LINK_REFUSED_CLOSE, LINK_REMOVED_CLOSE, LINK_VERSION_CLOSE } from "@/lib/link-end"
-import { nodeIdSchema } from "@/lib/node"
+import { testNodeId } from "@/test/ids"
 import { type ModeSetting, SLOW_ABOVE_MS, SLOW_FOR_MS } from "@/terminal/adapt"
 import { HIGH_WATERMARK, LOW_WATERMARK, type Mode, REPLAY_ALL } from "@/terminal/flow"
 import { FIRST_INPUT, inputFrames, MAX_INPUT_BODY, MAX_INPUT_BYTES, MAX_PENDING_INPUT, PENDING_INPUT_TTL_MS } from "@/terminal/inputs"
@@ -650,7 +650,7 @@ test.each([
 
 test("a terminal's socket is addressed through its node", () => {
   const location = { protocol: "https:", host: "hub.test" }
-  const linked = nodeIdSchema.parse("n".repeat(43))
+  const linked = testNodeId("linked")
 
   expect(terminalSocketUrl(location, TERMINAL)).toBe(`wss://hub.test/api/n/self/terminals/${TERMINAL}/connect`)
   expect(terminalSocketUrl(location, TERMINAL, linked)).toBe(`wss://hub.test/api/n/${linked}/terminals/${TERMINAL}/connect`)

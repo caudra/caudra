@@ -2,7 +2,8 @@ import type { SessionUpdate } from "@agentclientprotocol/sdk"
 
 import type { Ask } from "@/chat/types"
 import { emptySession, itemsOf } from "@/chat/reducer"
-import { nodeIdSchema, SELF_NODE, type NodeId } from "@/lib/node"
+import { SELF_NODE, type NodeId } from "@/lib/node"
+import { testNodeId } from "@/test/ids"
 import type { LinkedNode, NodeInstance } from "@/nodes/api"
 import { instanceKey } from "@/nodes/routing"
 import type { SessionStatus } from "@/events/stream"
@@ -17,7 +18,7 @@ export type ChatStep = Step<ChatModel, Msg, World, Effect>
 
 export const { message, model, world, effects } = steps<ChatModel, Msg, World, Effect>()
 
-export const LINKED = nodeIdSchema.parse("L".repeat(43))
+export const LINKED = testNodeId("linked")
 export const INSTANCE = "i-linked"
 export const SECOND_INSTANCE = "i-second"
 export const LINKED_KEY = instanceKey(LINKED, INSTANCE)

@@ -3,7 +3,8 @@ import { expect, test } from "bun:test"
 import type { Board, BoardCard } from "@/board/api"
 import { launchDraft } from "@/board/launch"
 import type { Integrations, Issue, IssueDetail } from "@/integrations/schema"
-import { nodeIdSchema, SELF_NODE } from "@/lib/node"
+import { SELF_NODE } from "@/lib/node"
+import { testNodeId } from "@/test/ids"
 import {
   assignedIssues, CARD_GONE, createHandoffs, handoffSourceSchema, issueDraft, issueSource, queueCards, readHandoff,
   type Handoff, type HandoffReaders, type HandoffRun, type HandoffSource,
@@ -19,7 +20,7 @@ const REPO = "team/app"
 const CONNECTION = "gh-1"
 const ISSUE_URL = "https://github.com/team/app/issues/7"
 const OFFLINE = "Network request failed"
-const REMOTE_NODE = nodeIdSchema.parse("r".repeat(43))
+const REMOTE_NODE = testNodeId("remote_node")
 const SOURCE: HandoffSource = { kind: "card", place: { node: SELF_NODE, worktree: "main" }, card: CARD }
 const ISSUE_SOURCE: HandoffSource = { kind: "issue", place: SOURCE.place, connection: CONNECTION, key: "#7", repo: REPO }
 const SHOWN: Handoff = { title: CARD, text: "Fix it", stamp: "1:todo" }

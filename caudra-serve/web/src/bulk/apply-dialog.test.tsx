@@ -12,16 +12,17 @@ import { CHANGED_ON_NODE, DEFAULT_SWITCHING, DIFFERENT_KEPT, OFFLINE_NOT_ATTEMPT
 import { RECEIPT_KEY, type Receipt } from "@/bulk/outcomes"
 import { PAGE_SIZE } from "@/lib/pages"
 import { selectAll } from "@/nodes/fleet"
-import { nodeIdSchema, nodePrefix, SELF_NODE, type NodeId } from "@/lib/node"
+import { nodePrefix, SELF_NODE, type NodeId } from "@/lib/node"
+import { testNodeId } from "@/test/ids"
 import { NODES_PATH, type LinkedNode } from "@/nodes/api"
 import { capabilitiesPath, schemaPath, settingsPath, type Envelope, type SettingField, type SettingsSchema, type Stored } from "@/settings/api"
 import { APPLIES_LABELS, SECRET_NOT_COPIED } from "@/settings/form"
 import { appRouter } from "#web/router"
 import { createAppStore, StoreContext } from "@/store"
 
-const GPU = nodeIdSchema.parse("g".repeat(43))
-const LAB = nodeIdSchema.parse("l".repeat(43))
-const NAS = nodeIdSchema.parse("n".repeat(43))
+const GPU = testNodeId("gpu")
+const LAB = testNodeId("lab")
+const NAS = testNodeId("nas")
 const KEY = "ui.theme"
 const STALE_STATUS = 412
 const FAILED_STATUS = 500
@@ -51,7 +52,7 @@ const SCHEMA: SettingsSchema = {
 }
 const HUB_SETTINGS = { [KEY]: envelope({ state: "value", value: "light" }), [FONT]: envelope({ state: "value", value: "mono" }), [TOKEN]: envelope({ state: "hidden" }), [AGENT_FIELD.key]: envelope(null) }
 /** `count` online nodes named in order, so the targets list them as made. */
-const fleet = (count: number) => Array.from({ length: count }, (_, index) => linked(nodeIdSchema.parse(index.toString(36).padStart(43, "0")), `node ${String(index).padStart(3, "0")}`, true))
+const fleet = (count: number) => Array.from({ length: count }, (_, index) => linked(testNodeId(String(index)), `node ${String(index).padStart(3, "0")}`, true))
 
 interface Sent {
   node: string

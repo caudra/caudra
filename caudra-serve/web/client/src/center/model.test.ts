@@ -51,7 +51,8 @@ import {
   type Edge,
   type TabId,
 } from "@/center/model"
-import { nodeIdSchema, SELF_NODE } from "@/lib/node"
+import { SELF_NODE } from "@/lib/node"
+import { testNodeId } from "@/test/ids"
 
 const terminal = (id: number): CenterTab => ({ kind: "terminal", id, node: SELF_NODE })
 const T1 = tabId(terminal(1))
@@ -625,7 +626,7 @@ const CHAT_B = tabId(SESSION_B)
 test("a chat tab's id names its session, and a stored one round trips", () => {
   expect(CHAT_A).toBe("chat:a")
   expect(chatTabId("a/b")).toBe("chat:a%2Fb")
-  const layout = placeChat(DEFAULT_LAYOUT, chatTab("a", nodeIdSchema.parse("L".repeat(43)), "i1"), "tab", ids())
+  const layout = placeChat(DEFAULT_LAYOUT, chatTab("a", testNodeId("L"), "i1"), "tab", ids())
   expect(parseLayout(JSON.stringify(layout))).toEqual(layout)
 })
 
@@ -691,7 +692,7 @@ test("binding a new chat whose placeholder is gone places it as a new tab would"
   expect(placeChat(withNewChat(), SESSION_A, { bind: "chat-new:gone" }, ids()).groups.main!.tabs).toEqual([HOME_TAB, CHAT_A, T1])
 })
 
-const LINKED = nodeIdSchema.parse("L".repeat(43))
+const LINKED = testNodeId("L")
 const PROJECT_ROW = { root: "/work/app", sessions: "/api/n/self/projects/app/sessions" }
 const MAIN_ROW = { root: "/work/app", sessions: "/api/n/self/worktrees/main/sessions" }
 

@@ -25,7 +25,7 @@ import { ServicesContext } from "@/chat/transcript"
 import type { ChatItem, ChatSession, Holder, Readiness } from "@/chat/types"
 import type { Draft } from "@/composer/draft"
 import { Refused } from "@/lib/api"
-import { nodeIdSchema } from "@/lib/node"
+import { testNodeId } from "@/test/ids"
 import { COARSE_POINTER } from "#web/lib/soft-keyboard"
 import type { LinkedNode } from "@/nodes/api"
 import {
@@ -490,7 +490,7 @@ describe("a session's composer", () => {
   })
 
   test("a session on a machine that went offline says so, sends nothing, and keeps the draft until it links again", () => {
-    const node = nodeIdSchema.parse("r".repeat(43))
+    const node = testNodeId("node")
     const linked: LinkedNode = {
       id: node,
       label: "build box",

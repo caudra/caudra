@@ -1,10 +1,10 @@
 import { expect, test } from "bun:test"
 
-import { nodeIdSchema } from "@/lib/node"
+import { testNodeId } from "@/test/ids"
 import { addSteps, startOf } from "@/usage/calendar"
 import { loadKey, pickFilter, rangeStart, shownMeasure, shownPayer, usageParams, validateUsageSearch, type UsageSearch } from "@/usage/query"
 
-const GPU = nodeIdSchema.parse("g".repeat(43))
+const GPU = testNodeId("gpu")
 const BERLIN = "Europe/Berlin"
 const HOUR = 3600
 const REPO = "/home/me/repo"

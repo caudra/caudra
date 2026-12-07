@@ -1,13 +1,14 @@
 import { expect, test } from "bun:test"
 
-import { nodeIdSchema, SELF_NODE } from "@/lib/node"
+import { SELF_NODE } from "@/lib/node"
+import { testNodeId } from "@/test/ids"
 import type { NodeInstance } from "@/nodes/api"
 import type { Project } from "@/projects/api"
 import type { TerminalInfo } from "@/terminal/api"
 import { runningShell, shellDirectories } from "./pick"
 
 const CWD = "/home/me/project"
-const OTHER_NODE = nodeIdSchema.parse("A".repeat(43))
+const OTHER_NODE = testNodeId("other_node")
 const SHELL: TerminalInfo = { id: 1, cwd: CWD, command: null, exited: false }
 const WORKTREE = `${CWD}-feature`
 const PROJECT: Project = { id: "project", root: CWD, name: "Project", sessions: [], worktrees: [

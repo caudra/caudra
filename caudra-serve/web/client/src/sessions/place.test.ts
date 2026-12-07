@@ -1,12 +1,13 @@
 import { expect, test } from "bun:test"
 
-import { nodeIdSchema, SELF_NODE } from "@/lib/node"
+import { SELF_NODE } from "@/lib/node"
+import { testNodeId } from "@/test/ids"
 import type { LinkedNode } from "@/nodes/api"
 import type { Project, Worktree } from "@/projects/api"
 import { defaultPlace, latestCheckout, placeOptions } from "@/sessions/place"
 import type { AppState } from "@/store"
 
-const NODE = nodeIdSchema.parse("r".repeat(43))
+const NODE = testNodeId("node")
 const OLD = 1
 const NEW = 2
 const MAIN: Worktree = { id: "main", root: "/work/app", branch: "main", main: true, sessions: [{ id: "a", title: "", cwd: "/work/app", updated_at: OLD }] }

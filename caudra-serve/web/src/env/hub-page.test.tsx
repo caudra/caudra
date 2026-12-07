@@ -11,13 +11,14 @@ import { heldConflict, hubEntryWords, MASKED, STALE_ENV, VALUE_REQUIRED } from "
 import { HUB_ASSIGNMENTS_PATH, type AssignmentsReply } from "@/hub-credentials/api"
 import { keptSibling, NEW_ENTRY_REFUSED, switchedFrom } from "@/hub-credentials/text"
 import { SELF_NODE } from "@/lib/node"
+import { testNodeId } from "@/test/ids"
 import { NODES_PATH } from "@/nodes/api"
 import { appRouter } from "#web/router"
 import { capabilitiesPath } from "@/settings/api"
 import { createAppStore, StoreContext } from "@/store"
 
-const GPU = "g".repeat(43)
-const NAS = "n".repeat(43)
+const GPU = testNodeId("gpu")
+const NAS = testNodeId("nas")
 const PROD_VALUE = "prod-readonly"
 const STALE_STATUS = 412
 const linked = (id: string, label: string) => ({

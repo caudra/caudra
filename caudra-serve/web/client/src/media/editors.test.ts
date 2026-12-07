@@ -3,13 +3,14 @@ import type { AnyMessage } from "@agentclientprotocol/sdk"
 
 import { connectAcp } from "@/acp/connection"
 import { EDITOR_SAVE } from "@/acp/wire"
-import { nodeIdSchema, SELF_NODE } from "@/lib/node"
+import { SELF_NODE } from "@/lib/node"
+import { testNodeId } from "@/test/ids"
 import { linkedFile, openEditor, saveEditors } from "@/media/editors"
 
 const SESSION = "ses_0vkjvr2phecyyz4a0pmkzqbyq8"
 const DRAWING = "/project/plan.excalidraw"
 const OTHER = "/project/other.excalidraw"
-const LINKED = nodeIdSchema.parse("A".repeat(43))
+const LINKED = testNodeId("linked")
 const REFUSED = "the file changed on disk"
 const ALIAS = "/project/link.excalidraw"
 const TARGET = "/project/drawings/plan.excalidraw"

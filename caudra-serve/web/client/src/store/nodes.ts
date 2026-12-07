@@ -1,7 +1,7 @@
 import type { StateCreator } from "zustand/vanilla"
 
 import type { LinkEnd } from "@/lib/link-end"
-import { SELF_NODE, type NodeId } from "@/lib/node"
+import { SELF_NODE, shortNodeId, type NodeId } from "@/lib/node"
 import { LinkingUnavailable, nodesApi, type Invitation, type LinkedNode } from "@/nodes/api"
 import { instanceKey, instancePolicy, NO_INSTANCE, sessionTarget } from "@/nodes/routing"
 import type { NodePresence } from "@/events/stream"
@@ -24,7 +24,6 @@ export interface Machine {
   hub?: true
 }
 
-const SHORT_ID = 8
 const TERMINAL_SERVICE = "terminal"
 const NO_NODES: LinkedNode[] = []
 
@@ -125,7 +124,7 @@ export function newSessionRefusal(node: LinkedNode, instance?: string): string |
 
 /** The node's name as the hub lists it, or the start of its id until listed. */
 export function nodeLabel(state: Pick<NodesState, "nodeListing">, node: NodeId): string {
-  return listedNode(state, node)?.label ?? `${node.slice(0, SHORT_ID)}…`
+  return listedNode(state, node)?.label ?? shortNodeId(node)
 }
 
 /** The name the hub goes by. */

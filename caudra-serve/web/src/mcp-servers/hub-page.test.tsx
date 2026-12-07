@@ -8,6 +8,7 @@ import { MOVED, movedNodes, THIS_HUB } from "#web/hub-credentials/manage-nodes"
 import { HubMcpPage } from "#web/mcp-servers/hub-page"
 import { HUB_ASSIGNMENTS_PATH, type AssignmentsReply } from "@/hub-credentials/api"
 import { SELF_NODE } from "@/lib/node"
+import { testNodeId } from "@/test/ids"
 import { FLEET_MCP_PATH, MCP_AUTH_OPERATION, MCP_READ_OPERATION, MCP_WRITE_OPERATION, mcpPath, serverPath, type FleetMcpServer, type McpReply } from "@/mcp-servers/api"
 import { DEFAULT_TIMEOUT_MS } from "@/mcp-servers/form"
 import { assignedTo, HUB_MCP_WORDS, NODES_ONLY, REFUSED_DETAIL, SHARED_IDENTITY, SIGN_IN_AGAIN, signInOnMachine, THIS_HUB_ITSELF, turnedText, UNLENDABLE_FALLBACK, unlendableText, unresolvedHeaders } from "@/mcp-servers/text"
@@ -16,8 +17,8 @@ import { appRouter } from "#web/router"
 import { capabilitiesPath } from "@/settings/api"
 import { createAppStore, StoreContext } from "@/store"
 
-const GPU = "g".repeat(43)
-const NAS = "n".repeat(43)
+const GPU = testNodeId("gpu")
+const NAS = testNodeId("nas")
 const linked = (id: string, label: string) => ({
   id, label, kind: "remote", online: true, managed: true, no_manage: false, instances: [], sessions: { total: 0, offline: 0 }, scopes: [], created_at: null, last_seen: null, revoked_at: null,
 })

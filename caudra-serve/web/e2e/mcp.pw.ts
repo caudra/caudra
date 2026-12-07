@@ -7,6 +7,7 @@ import { join } from "node:path"
 import { promisify } from "node:util"
 
 import { SELF_NODE } from "../client/src/lib/node"
+import { testNodeId } from "../client/src/test/ids"
 import { authPath, mcpPath, serverPath } from "../client/src/mcp-servers/api"
 import { assignedTo, EDIT, HUB_MCP_WORDS, HUB_REMOVE_DETAIL, NODES_ONLY, REMOVE, SHARED_IDENTITY, SIGN_OUT, SIGNED_IN, STDIO_RUNS_HERE, THIS_HUB_ITSELF, timeoutText, unlendableText } from "../client/src/mcp-servers/text"
 import { loggedSince } from "./actions"
@@ -23,9 +24,9 @@ const ACCESS_CANARY = "e2e-access-canary-9043"
 const CODE = "e2e-code"
 const CLIENT_ID = "e2e-client"
 const REVISION = 3
-const GPU = "g".repeat(43)
-const NAS = "n".repeat(43)
-const LAB = "l".repeat(43)
+const GPU = testNodeId("gpu")
+const NAS = testNodeId("nas")
+const LAB = testNodeId("lab")
 
 interface Runtime { binary: string; env: Record<string, string>; project: string }
 

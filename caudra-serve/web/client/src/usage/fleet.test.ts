@@ -3,7 +3,8 @@ import { ZodError } from "zod"
 
 import { MANAGEMENT_OFF, NO_LONGER_MANAGED, type CredentialsSource } from "@/credentials/fleet"
 import { Refused } from "@/lib/api"
-import { nodeIdSchema, SELF_NODE, type NodeId } from "@/lib/node"
+import { SELF_NODE, type NodeId } from "@/lib/node"
+import { testNodeId } from "@/test/ids"
 import { USAGE_VERSION, type UsageClient, type UsageParams, type UsageReport } from "@/usage/api"
 import { part, report, slice, TOTALS, worktreeSlice } from "@/usage/fixture"
 import {
@@ -23,8 +24,8 @@ import {
 } from "@/usage/fleet"
 
 const HUB = "home"
-const GPU = nodeIdSchema.parse("g".repeat(43))
-const OLD = nodeIdSchema.parse("o".repeat(43))
+const GPU = testNodeId("gpu")
+const OLD = testNodeId("old")
 const DAY = 86_400
 const MONDAY = 1_767_571_200
 const NOT_FOUND = 404
@@ -147,7 +148,7 @@ test("covered spend charts apart from billed spend, never added to it", () => {
 })
 
 test("skipped and failing nodes stay out of the totals, and coverage says why for each", async () => {
-  const sources = [source(SELF_NODE, HUB), source(GPU, "gpu"), source(OLD, "old"), source(nodeIdSchema.parse("l".repeat(43)), "laptop", MANAGEMENT_OFF)]
+  const sources = [source(SELF_NODE, HUB), source(GPU, "gpu"), source(OLD, "old"), source(testNodeId("laptop"), "laptop", MANAGEMENT_OFF)]
   const { usageClient, asked } = client({
     [SELF_NODE]: async () => report({ totals: { ...TOTALS, cost: 1 } }),
     [GPU]: async () => { throw new Refused("offline", OFFLINE) },

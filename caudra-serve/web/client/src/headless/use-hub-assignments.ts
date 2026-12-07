@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "react"
 
 import { Refused } from "@/lib/api"
+import { shortNodeId } from "@/lib/node"
 import type { AssignmentChange, AssignmentsReply, HubResource, NodeHolding, NodeOutcome } from "@/hub-credentials/api"
 import { listedNodes, useApp } from "@/store"
 
@@ -60,7 +61,6 @@ export interface Plan {
   remove: NodeRow[]
 }
 
-const SHORT_ID = 8
 const messageOf = (error: unknown) => (error instanceof Error ? error.message : String(error))
 
 function heldBy(holding: NodeHolding, resource: HubResource) {
@@ -198,7 +198,7 @@ export function useManageNodes(resource: HubResource, open: boolean, onChanged?:
   const rows = reply === null ? [] : rowsOf(reply, resource, online, siblings)
   const plan = planOf(rows, edits)
   const chosen = (row: NodeRow) => edits.get(row.id) ?? row.holds
-  const label = (node: string) => reply?.nodes.find((holding) => holding.node === node)?.label ?? node.slice(0, SHORT_ID)
+  const label = (node: string) => reply?.nodes.find((holding) => holding.node === node)?.label ?? shortNodeId(node)
 
   const choose = (row: NodeRow, on: boolean) => setEdits(edited(edits, row, on))
   const hubChosen = hub !== undefined && (hubEdit ?? hub.on)

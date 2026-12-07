@@ -13,14 +13,15 @@ import { planOf, rowsOf, type NodeRow } from "@/headless/use-hub-assignments"
 import { FLEET_HUB_CREDENTIALS_PATH, FLEET_HUB_MODELS_PATH, HUB_ASSIGNMENTS_PATH, type AssignmentsReply, type FleetHubCredential, type FleetHubEndpoint, type HubResource } from "@/hub-credentials/api"
 import { HUB_CREDENTIAL_WORDS, hubModelWords, nodeRefused, USED_ON_THIS_HUB } from "@/hub-credentials/text"
 import { classPath, modelsPath, type Endpoint, type ModelsReply } from "@/models/api"
-import { nodeIdSchema, SELF_NODE, type NodeId } from "@/lib/node"
+import { SELF_NODE, type NodeId } from "@/lib/node"
+import { testNodeId } from "@/test/ids"
 import { NODES_PATH, type LinkedNode } from "@/nodes/api"
 import { appRouter } from "#web/router"
 import { createAppStore, StoreContext } from "@/store"
 
-const GPU = nodeIdSchema.parse("g".repeat(43))
-const NAS = nodeIdSchema.parse("n".repeat(43))
-const LAB = nodeIdSchema.parse("l".repeat(43))
+const GPU = testNodeId("gpu")
+const NAS = testNodeId("nas")
+const LAB = testNodeId("lab")
 const linked = (id: NodeId, label: string, online: boolean): LinkedNode => ({
   id, label, kind: "remote", online, managed: true, no_manage: false, instances: [], sessions: { total: 0, offline: 0 },
   scopes: [], created_at: null, last_seen: null, revoked_at: null,

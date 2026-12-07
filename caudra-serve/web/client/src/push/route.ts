@@ -1,5 +1,5 @@
 import type { NodeId } from "@/lib/node"
-import { isNodeId } from "@/lib/node-id"
+import { parseNodeId } from "@/lib/node-id"
 
 export interface PushRoute {
   node: NodeId
@@ -25,9 +25,9 @@ export function parsePushRoute(value: string): PushRoute | null {
   const match = SESSION_PATH.exec(pushPath(value))
   if (!match) return null
   try {
-    const node = decodeURIComponent(match[1]!)
+    const node = parseNodeId(decodeURIComponent(match[1]!))
     const session = decodeURIComponent(match[2]!)
-    if (!isNodeId(node) || !session || session === "." || session === ".." || INVALID_SEGMENT.test(session)) return null
+    if (node === null || !session || session === "." || session === ".." || INVALID_SEGMENT.test(session)) return null
     return { node, session }
   } catch {
     return null
