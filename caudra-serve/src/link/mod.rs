@@ -127,7 +127,7 @@ use hub_credentials::{Assignment, Lending, NodeReading, Refusals};
 use hub_mcp::McpSignIns;
 use lease_work::{InFlight, LeaseWork, LinkWork};
 pub use lent_env::install_hub_choices;
-pub(crate) use lent_env::{LentEnvStore, install_hub_side};
+pub(crate) use lent_env::{LentEnvStore, config_id, install_hub_side};
 pub use limits::{LimitDefaults, LimitsChange, change_limits, limit_lines, services_in_force};
 pub(crate) use limits::{NodeLimits, limits_in_force};
 pub(crate) use linked::{HUB_HEADER_PREFIX, PROTOCOL_HEADER};
@@ -487,6 +487,7 @@ impl LinkHub {
             &root.join(SERVE_DIRECTORY),
             StateDir::from_path(root.clone()),
         )?);
+        lent_env.sweep();
         let pairing = Arc::new(Pairing {
             registry: NodeRegistry::open(&root.join(SERVE_DIRECTORY))?,
             invitations: AsyncMutex::default(),

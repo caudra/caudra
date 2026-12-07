@@ -14,28 +14,47 @@ use crate::lent_env::{HubLayer, LentRow, OwnValues};
 use crate::secrets::SessionSecrets;
 use crate::secrets::redact::Redactor;
 
-/// The layers in the order they apply, so a later one wins: the terminal host's pane names, what
-/// the hub lends, `pass`, `set` with the hub's own choices, then the session's secrets.
-pub fn local_shell_overlay(
-    config: &ShellEnvConfig,
-    secrets: Option<&SessionSecrets>,
-) -> Vec<(String, OsString)> {
-    shell_overlay(config, secrets, &HubLayer::current())
+/// One local command's environment and what hides the values it receives, both from a single
+/// read of the hub's layer and the session's secrets, so a change between starting the command
+/// and reading its output never leaves a value it received unhidden.
+pub struct LocalShell {
+    /// The layers in the order they apply, so a later one wins: the terminal host's pane names,
+    /// what the hub lends, `pass`, `set` with the hub's own choices, then the session's secrets.
+    pub overlay: Vec<(String, OsString)>,
+    /// Hides the session's secrets, the remembered ones, and every secret the hub lends or
+    /// chooses, each as `${NAME}`.
+    pub redactor: Redactor,
 }
 
-fn shell_overlay(
-    config: &ShellEnvConfig,
-    secrets: Option<&SessionSecrets>,
-    hub: &HubLayer,
-) -> Vec<(String, OsString)> {
-    PANE_ENVIRONMENT
-        .iter()
-        .filter_map(|&name| std::env::var_os(name).map(|value| (name.to_owned(), value)))
-        .chain(hub.lent_overlay())
-        .chain(forwarded_variables(config))
-        .chain(hub.set_overlay(&config.set))
-        .chain(secrets.into_iter().flat_map(SessionSecrets::overlay))
-        .collect()
+impl LocalShell {
+    pub fn capture(config: &ShellEnvConfig, secrets: Option<&SessionSecrets>) -> Self {
+        Self::of(config, secrets, &HubLayer::current())
+    }
+
+    fn of(config: &ShellEnvConfig, secrets: Option<&SessionSecrets>, hub: &HubLayer) -> Self {
+        let session = secrets.map(SessionSecrets::overlay).unwrap_or_default();
+        let mut redactor = secrets
+            .map(|secrets| secrets.redactor(config))
+            .unwrap_or_default();
+        for (name, value) in &session {
+            redactor.hide_variable(name, &value.to_string_lossy());
+        }
+        hub.hide(&mut redactor);
+        let overlay = PANE_ENVIRONMENT
+            .iter()
+            .filter_map(|&name| std::env::var_os(name).map(|value| (name.to_owned(), value)))
+            .chain(hub.lent_overlay())
+            .chain(forwarded_variables(config))
+            .chain(hub.set_overlay(&config.set))
+            .chain(session)
+            .collect();
+        Self { overlay, redactor }
+    }
+
+    /// The whole environment, for a command started with a cleared environment.
+    pub fn command_environment(&self) -> Vec<(String, OsString)> {
+        command_environment(&self.overlay, |name| std::env::var_os(name))
+    }
 }
 
 /// The whole environment of a local command, for one started with a cleared environment.
@@ -43,19 +62,7 @@ pub fn local_command_environment(
     config: &ShellEnvConfig,
     secrets: Option<&SessionSecrets>,
 ) -> Vec<(String, OsString)> {
-    command_environment(&local_shell_overlay(config, secrets), |name| {
-        std::env::var_os(name)
-    })
-}
-
-/// Hides what a local shell command must not show: the session's secrets, the remembered ones,
-/// and every value the hub lends or chooses, each as `${NAME}`.
-pub fn local_shell_redactor(config: &ShellEnvConfig, secrets: Option<&SessionSecrets>) -> Redactor {
-    let mut redactor = secrets
-        .map(|secrets| secrets.redactor(config))
-        .unwrap_or_default();
-    HubLayer::current().hide(&mut redactor);
-    redactor
+    LocalShell::capture(config, secrets).command_environment()
 }
 
 /// Every entry `hub` lends, and whether this machine's shell commands receive it.
@@ -172,8 +179,8 @@ mod tests {
 
         /// What a command receives under the fixture's name, the last value winning.
         fn received(&self) -> Option<String> {
-            let overlay = shell_overlay(&self.config, Some(&self.secrets), &self.hub);
-            command_environment(&overlay, |name| env::var_os(name))
+            LocalShell::of(&self.config, Some(&self.secrets), &self.hub)
+                .command_environment()
                 .into_iter()
                 .rev()
                 .find(|(name, _)| name == self.name)

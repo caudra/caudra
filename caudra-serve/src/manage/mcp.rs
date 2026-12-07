@@ -695,7 +695,7 @@ async fn tell(state: &NodeState, command: impl Fn() -> McpCommand) -> Reached {
 /// and a hub that lends from it tell each node what it may use now.
 async fn reread(state: &NodeState) -> Reached {
     if let Some(lending) = &state.hub_lending {
-        lending.mcp_servers_changed();
+        lending.lending_changed();
     }
     tell(state, || McpCommand::Reread).await
 }

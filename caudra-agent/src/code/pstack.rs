@@ -18,7 +18,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use caudra_config::ToolKey;
-use caudra_config::shell_env::ShellEnvConfig;
 use caudra_pstack::scripts::statechart::cli::{self as statechart, Touched};
 use caudra_pstack::scripts::{Script, check_plan, orch};
 use caudra_pstack::{Cancelled, Host, NAME, Output};
@@ -39,8 +38,8 @@ use crate::permissions::{
     PermissionExecutorKind, PermissionResource, PermissionResourceAccess, PermissionResourceKind,
     PermissionRisk, PermissionSubject, filesystem_permission_resource,
 };
-use crate::secrets::SessionSecrets;
-use crate::shell_environment::local_command_environment;
+use crate::secrets::redact::Redactor;
+use crate::shell_environment::LocalShell;
 use crate::tools::registry::{PermissionIntent, PermissionScopes};
 use crate::tools::{CODE_TOOL_NAME, ToolContext, ToolLive, native};
 
@@ -160,6 +159,7 @@ fn plan(cwd: PathBuf, call: ScriptCall) -> Result<HostCallPlan, ScriptError> {
                 return Ok(answered(check_session_plan(&ctx)));
             }
             let (_stop_on_drop, cancel) = ctx.cancel.child();
+            let shell = LocalShell::capture(&ctx.config.shell_env, ctx.secrets.as_ref());
             let host = LocalHost {
                 cwd,
                 cancel,
@@ -167,12 +167,13 @@ fn plan(cwd: PathBuf, call: ScriptCall) -> Result<HostCallPlan, ScriptError> {
                 state: StateDir::resolve()
                     .ok()
                     .filter(|state| !state.is_ephemeral()),
-                environment: command_environment(&ctx.config.shell_env, ctx.secrets.as_ref()),
+                environment: prompts_off(shell.command_environment()),
+                redactor: shell.redactor,
                 gh_signed_out: AtomicBool::new(false),
             };
             let output = smol::unblock(move || {
                 let output = script.run(&host, &argv);
-                host.hinted(output)
+                host.shown(output)
             })
             .await;
             Ok(answered(output))
@@ -197,12 +198,8 @@ fn check_session_plan(ctx: &ToolContext) -> Output {
     }
 }
 
-/// What a `shell` command gets, then [`PROMPTS_OFF`].
-fn command_environment(
-    config: &ShellEnvConfig,
-    secrets: Option<&SessionSecrets>,
-) -> Vec<(String, OsString)> {
-    let mut environment = local_command_environment(config, secrets);
+/// `environment`, the one a `shell` command gets, then [`PROMPTS_OFF`].
+fn prompts_off(mut environment: Vec<(String, OsString)>) -> Vec<(String, OsString)> {
     environment.extend(
         PROMPTS_OFF
             .iter()
@@ -358,6 +355,8 @@ struct LocalHost {
     live: Option<flume::Sender<ToolLive>>,
     state: Option<StateDir>,
     environment: Vec<(String, OsString)>,
+    /// Hides each secret `environment` holds in what the commands print.
+    redactor: Redactor,
     /// Whether a `gh` command failed for want of credentials, which the output then explains.
     gh_signed_out: AtomicBool,
 }
@@ -371,7 +370,11 @@ fn gh_signed_out(program: &str, output: &Output) -> bool {
 }
 
 impl LocalHost {
-    fn hinted(&self, mut output: Output) -> Output {
+    /// What the snippet gets of `output`: every secret hidden, and why `gh` failed when it was
+    /// signed out.
+    fn shown(&self, mut output: Output) -> Output {
+        output.stdout = self.redactor.owned(output.stdout);
+        output.stderr = self.redactor.owned(output.stderr);
         if self.gh_signed_out.load(Ordering::Relaxed) {
             if !output.stderr.is_empty() && !output.stderr.ends_with('\n') {
                 output.stderr.push('\n');
@@ -419,7 +422,7 @@ impl Host for LocalHost {
 
     fn progress(&self, line: &str) {
         if let Some(live) = &self.live {
-            let _ = live.try_send(ToolLive::Annotation(line.to_owned()));
+            let _ = live.try_send(ToolLive::Annotation(self.redactor.text(line).into_owned()));
         }
     }
 
@@ -448,15 +451,21 @@ mod tests {
 
     use super::super::gateway::Gateway;
     use super::super::runner::{ScriptHost, ScriptReply};
+    use caudra_config::shell_env::ShellEnvConfig;
+
     use super::process::COMMAND_CANCELLED;
     use super::*;
     use crate::AgentMode;
     use crate::agent::budget::CallAllowance;
     use crate::permissions::{PermissionManager, PermissionMode};
+    use crate::secrets::redact::shown_variable;
+    use crate::shell_environment::local_command_environment;
     use crate::tools::native::tests::tempdir;
     use crate::tools::test_support::stub_ctx_with_permissions;
 
     const PLAN: &str = "plan.md";
+    const SECRET_NAME: &str = "DEPLOY_TOKEN";
+    const SECRET_VALUE: &str = "pstack-secret-canary";
     const WORK: &str = "/work";
     const STORE: &str = "store";
     const ORCH_STORE: &str = "ORCH_STORE";
@@ -600,7 +609,8 @@ mod tests {
             cancel,
             live: None,
             state: None,
-            environment: command_environment(&ShellEnvConfig::default(), None),
+            environment: prompts_off(local_command_environment(&ShellEnvConfig::default(), None)),
+            redactor: Redactor::default(),
             gh_signed_out: AtomicBool::new(false),
         }
     }
@@ -632,6 +642,19 @@ mod tests {
         assert_eq!(output.stdout, value);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_secret_a_command_prints_is_hidden_in_both_streams() {
+        let mut host = local_host(CancelToken::none());
+        host.redactor.hide_variable(SECRET_NAME, SECRET_VALUE);
+        let script = format!("printf {SECRET_VALUE}; printf {SECRET_VALUE} >&2");
+
+        let output = host.shown(host.run(&["sh", "-c", &script], None).unwrap());
+
+        assert_eq!(output.stdout, shown_variable(SECRET_NAME));
+        assert_eq!(output.stderr, shown_variable(SECRET_NAME));
+    }
+
     const GH_LOGIN: &str = "To get started with GitHub CLI, please run:  gh auth login";
 
     #[test_case(GH, 4, GH_LOGIN, true ; "signed_out")]
@@ -650,7 +673,7 @@ mod tests {
             gh_signed_out(program, &Output::failure(code, stderr)),
             Ordering::Relaxed,
         );
-        let output = host.hinted(Output::failure(1, stderr));
+        let output = host.shown(Output::failure(1, stderr));
         assert_eq!(output.stderr.ends_with(GH_SIGNED_OUT_HINT), hinted);
         assert!(output.stderr.starts_with(stderr));
     }

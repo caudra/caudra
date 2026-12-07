@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use caudra_agent::lent_env::{HubLayer, LentStatus, OwnSource, Withheld};
@@ -17,7 +17,7 @@ use caudra_config::shell_env::ShellEnvConfig;
 use caudra_link::Management;
 use caudra_link::control::{
     HUB_VARIABLE_DIGEST_CHARS, HubVariable, HubVariableKind, LeaseGrant, LeaseOutcome,
-    REFUSED_VARIABLE_NAME,
+    REFUSED_VARIABLE_NAME, RefusedVariable,
 };
 use http::header::IF_MATCH;
 use http::{Method, StatusCode};
@@ -26,20 +26,26 @@ use tempfile::TempDir;
 use test_case::test_case;
 
 use super::hub_assignments::{
-    ASSIGNED, REMOVED, assignments, body, change_now, holding, nodes, outcomes,
+    ASSIGNED, REFUSED, REMOVED, assignments, body, change_now, holding, nodes, outcome, outcomes,
 };
 use super::hub_credentials::{etag, hub_id, leases, manage, managed, tell_management};
 use super::{KIND_FIELD, Linked, OpenLink, Rig, TestNode, eventually, now_ms};
+use crate::Access;
 use crate::instance::SERVE_DIRECTORY;
 use crate::link::LinkHub;
-use crate::link::hub_credentials::{LEASE_NOT_LEASABLE, lent_to};
+use crate::link::hub_assignments::{NODE_REFUSED_KIND, SWITCH_REFUSED_KIND};
+use crate::link::hub_credentials::{LEASE_NOT_LEASABLE, Refusals, lent_to};
 use crate::link::hub_env::{
-    CONFLICT_KIND, INVALID_NAME_KIND, NAME_CONFLICT_KIND, RESERVED_NAME_KIND, lend,
+    CONFLICT_KIND, HOLDERS_CHANGED_KIND, INVALID_NAME_KIND, KIND_MISMATCH_KIND, NAME_CONFLICT_KIND,
+    RESERVED_NAME_KIND, lend,
 };
 use crate::link::hub_leases::HubLeases;
 use crate::link::lent_env::install_node_side;
+use crate::manage::env::ENV_PATH;
 use crate::test_logs::capture_logs;
-use crate::test_server::{OWN_CONFIG_DONE, OWN_CONFIG_ENV, Reply, in_own_config};
+use crate::test_server::{
+    OWN_CONFIG_DONE, OWN_CONFIG_ENV, Reply, TestServer, in_own_config, self_path,
+};
 
 const HUB_ENV_PATH: &str = "/api/hub-env";
 const ENTRIES_PATH: &str = "/api/hub-env/entries";
@@ -66,7 +72,11 @@ const SECRET_KIND: &str = "secret";
 const CONFLICT: &str = "conflict";
 const STORE_FILE: &str = "lent-env.json";
 const ASSIGNMENTS_FILE: &str = "hub-credentials.json";
-const CONFIG_ENTRY_PREFIX: &str = "set:";
+const CONFIG_ENTRY_PREFIX: &str = "config:";
+const KEEP_PATH: &str = "/api/hub-env/keep";
+const UNSET_TEST: &str =
+    "link::tests::hub_env::a_config_value_unset_on_the_hub_is_taken_off_its_holders";
+const ELSEWHERE: &str = "another-node";
 const NEVER_HELD: &str = "the node never held the value the hub lent";
 const NEVER_DROPPED: &str = "the node kept the value the hub took off";
 const NEVER_REFUSED: &str = "the hub never heard the node refuse the name";
@@ -182,6 +192,38 @@ fn contains(haystack: &[u8], needle: &str) -> bool {
     haystack
         .windows(needle.len())
         .any(|window| window == needle.as_bytes())
+}
+
+fn serve_directory(rig: &Rig) -> PathBuf {
+    rig.hub.state_dir.persistent_path().join(SERVE_DIRECTORY)
+}
+
+fn keep(rig: &Rig, kept: Value) -> Reply {
+    rig.send(Method::POST, KEEP_PATH, Some(kept))
+}
+
+/// The digest the node holds `name`'s value by now.
+fn held_digest(leases: &HubLeases, name: &str) -> Option<String> {
+    leases
+        .lent_variables()
+        .held
+        .into_iter()
+        .find(|variable| variable.entry.name == name)
+        .map(|variable| variable.digest)
+}
+
+/// Writes the hub's global config, which sets `NAME` to `CONFIG_VALUE`.
+fn configure_hub() -> PathBuf {
+    let config_file = global_config_path().unwrap();
+    fs::create_dir_all(config_file.parent().unwrap()).unwrap();
+    fs::write(
+        &config_file,
+        format!(
+            "version = {CONFIG_VERSION}\n[agent.shell_env]\nset = {{ {NAME} = \"{CONFIG_VALUE}\" }}\n"
+        ),
+    )
+    .unwrap();
+    config_file
 }
 
 /// "prod" and "staging" share one name, and each node holds its own.
@@ -461,15 +503,7 @@ fn the_hub_uses_its_choice_or_skips_the_name() {
         in_own_config(HUB_USES_TEST, &[]);
         return;
     }
-    let config_file = global_config_path().unwrap();
-    fs::create_dir_all(config_file.parent().unwrap()).unwrap();
-    fs::write(
-        &config_file,
-        format!(
-            "version = {CONFIG_VERSION}\n[agent.shell_env]\nset = {{ {NAME} = \"{CONFIG_VALUE}\" }}\n"
-        ),
-    )
-    .unwrap();
+    configure_hub();
     let rig = Rig::start();
     let hub_config = setting(NAME, CONFIG_VALUE);
     let configured = format!("{CONFIG_ENTRY_PREFIX}{NAME}");
@@ -509,7 +543,252 @@ fn the_hub_uses_its_choice_or_skips_the_name() {
         shell_value(&hub_config, NAME).as_deref(),
         Some(CONFIG_VALUE)
     );
+
+    let chosen = write(
+        &rig,
+        Method::PUT,
+        &format!("{HUB_USES_PATH}{NAME}"),
+        json!({ "entry": prod }),
+    );
+    assert_eq!(chosen.status, StatusCode::OK, "{}", chosen.body);
+    let deleted = write(&rig, Method::DELETE, &entry_path(&prod), Value::Null);
+
+    assert_eq!(deleted.status, StatusCode::OK, "{}", deleted.body);
+    assert_eq!(
+        shell_value(&hub_config, NAME).as_deref(),
+        Some(CONFIG_VALUE)
+    );
+    let page = read_env(&rig);
+    assert_eq!(listed(&page, &configured)["used_on_hub"], true);
+    assert_eq!(body(&page)["names"][0]["skipped_on_hub"], false);
     println!("{OWN_CONFIG_DONE}");
+}
+
+/// Unsetting the hub's config value of a name takes its entry off every
+/// node, so a value set under the name later reaches none of them unasked.
+#[test]
+fn a_config_value_unset_on_the_hub_is_taken_off_its_holders() {
+    if env::var_os(OWN_CONFIG_ENV).is_none() {
+        in_own_config(UNSET_TEST, &[]);
+        return;
+    }
+    let config_path = configure_hub();
+    let rig = Rig::around(TestServer::start_with_access(Access {
+        config_path: Some(config_path),
+        ..Access::default()
+    }));
+    let linked = Linked::around(rig, TestNode::local(Arc::default()));
+    manage(&linked.rig, &linked.node, &linked.open);
+    let configured = format!("{CONFIG_ENTRY_PREFIX}{NAME}");
+    let given = change_now(
+        &linked.rig,
+        json!([{ "resource": variable(&configured), "add": nodes(&[&linked.id]) }]),
+    );
+    assert_eq!(
+        holding(&given, &linked.id)["variables"],
+        json!([configured])
+    );
+
+    let own_env = linked.rig.send(Method::GET, &self_path(ENV_PATH), None);
+    let unset = linked
+        .rig
+        .hub
+        .send(Method::PATCH, &self_path(ENV_PATH), |request| {
+            request
+                .bearer_auth(&linked.rig.token)
+                .header(IF_MATCH, etag(&own_env))
+                .json(&json!({ "ops": [{ "op": "unset", "name": NAME }] }))
+        });
+
+    assert_eq!(unset.status, StatusCode::OK, "{}", unset.body);
+    assert_eq!(
+        holding(&assignments(&linked.rig), &linked.id)["variables"],
+        json!([])
+    );
+    println!("{OWN_CONFIG_DONE}");
+}
+
+/// A switch whose new entry the node refused leaves the node the entry it
+/// held, and says why the removal was refused.
+#[test]
+fn a_switch_whose_new_entry_is_refused_leaves_the_old_one() {
+    let linked = managed(TestNode::local(Arc::default()).with_store());
+    let (_, staging) = create(
+        &linked.rig,
+        entry(NAME, STAGING, VARIABLE, STAGING_VALUE, &[]),
+    );
+    let (_, prod) = create(
+        &linked.rig,
+        entry(NAME, PROD, VARIABLE, PROD_VALUE, &[&linked.id]),
+    );
+    let leases = leases(&linked);
+    eventually(NEVER_HELD, || held(&leases, NAME).is_some());
+    links(&linked).hub_credentials.note_refused(
+        &linked.id,
+        Refusals {
+            variables: vec![RefusedVariable {
+                id: staging.clone(),
+                code: REFUSED_VARIABLE_NAME.to_owned(),
+            }],
+            ..Refusals::default()
+        },
+    );
+
+    let switched = change_now(
+        &linked.rig,
+        json!([
+            { "resource": variable(&staging), "add": nodes(&[&linked.id]) },
+            { "resource": variable(&prod), "remove": nodes(&[&linked.id]) },
+        ]),
+    );
+
+    assert_eq!(
+        outcomes(&switched),
+        [
+            outcome(&linked.id, REFUSED, Some(NODE_REFUSED_KIND)),
+            outcome(&linked.id, REFUSED, Some(SWITCH_REFUSED_KIND)),
+        ]
+    );
+    assert_eq!(body(&switched)["results"][1]["reason"], NODE_REFUSED_KIND);
+    assert_eq!(holding(&switched, &linked.id)["variables"], json!([prod]));
+}
+
+/// Keeping a secret for a node that holds a variable of its name switches
+/// the node to a new secret entry, and leaves the variable as it was.
+#[test]
+fn keeping_a_secret_for_a_variable_switches_the_node_to_a_new_secret() {
+    let linked = managed(TestNode::local(Arc::default()).with_store());
+    let (_, prod) = create(
+        &linked.rig,
+        entry(NAME, PROD, VARIABLE, PROD_VALUE, &[&linked.id]),
+    );
+    let leases = leases(&linked);
+    eventually(NEVER_HELD, || {
+        held(&leases, NAME).as_deref() == Some(PROD_VALUE)
+    });
+
+    let kept = keep(
+        &linked.rig,
+        json!({ "node": linked.id, "name": NAME, "value": SECRET, "label": STAGING, "replace": { "id": prod, "holders": [linked.id] } }),
+    );
+
+    assert_eq!(kept.status, StatusCode::OK, "{}", kept.body);
+    let reply = body(&kept);
+    let secret = reply["entry"]["id"].as_str().unwrap().to_owned();
+    assert_ne!(secret, prod);
+    assert_eq!(reply["entry"]["kind"], SECRET_KIND);
+    assert_eq!(
+        reply["lent"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|lent| lent["outcome"].clone())
+            .collect::<Vec<_>>(),
+        [ASSIGNED, REMOVED]
+    );
+    let digest = reply["digest"].as_str().unwrap().to_owned();
+    eventually(NEVER_HELD, || {
+        held(&leases, NAME).as_deref() == Some(SECRET)
+            && held_digest(&leases, NAME).as_deref() == Some(digest.as_str())
+    });
+    let page = read_env(&linked.rig);
+    assert_eq!(listed(&page, &prod)["holders"], json!([]));
+    let revealed = linked
+        .rig
+        .send(Method::POST, REVEAL_PATH, Some(json!({ "id": prod })));
+    assert_eq!(body(&revealed)["value"], PROD_VALUE);
+    let store = fs::read(serve_directory(&linked.rig).join(STORE_FILE)).unwrap();
+    assert!(!contains(&store, SECRET));
+}
+
+/// Keeping a secret the node holds replaces its value for every holder
+/// the keep confirmed, under the same entry.
+#[test]
+fn keeping_a_secret_the_node_holds_replaces_its_value() {
+    let linked = managed(TestNode::local(Arc::default()).with_store());
+    let (_, secret) = create(
+        &linked.rig,
+        entry(NAME, PROD, SECRET_KIND, SECRET, &[&linked.id]),
+    );
+    let leases = leases(&linked);
+    eventually(NEVER_HELD, || {
+        held(&leases, NAME).as_deref() == Some(SECRET)
+    });
+
+    let kept = keep(
+        &linked.rig,
+        json!({ "node": linked.id, "name": NAME, "value": REPLACED_SECRET, "replace": { "id": secret, "holders": [linked.id] } }),
+    );
+
+    assert_eq!(kept.status, StatusCode::OK, "{}", kept.body);
+    let reply = body(&kept);
+    assert_eq!(reply["entry"]["id"], secret);
+    assert_eq!(reply.get("lent"), None);
+    let digest = reply["digest"].as_str().unwrap().to_owned();
+    eventually(NEVER_HELD, || {
+        held(&leases, NAME).as_deref() == Some(REPLACED_SECRET)
+            && held_digest(&leases, NAME).as_deref() == Some(digest.as_str())
+    });
+}
+
+/// A change that takes a variable for a secret is refused, so a value
+/// meant as a secret never lands in a variable anyone may reveal.
+#[test]
+fn a_change_that_takes_a_variable_for_a_secret_is_refused() {
+    let rig = Rig::start();
+    let (_, prod) = create(&rig, entry(NAME, PROD, VARIABLE, PROD_VALUE, &[]));
+
+    let changed = write(
+        &rig,
+        Method::PATCH,
+        &entry_path(&prod),
+        json!({ "value": SECRET, "kind": SECRET_KIND }),
+    );
+
+    assert_eq!(changed.status, StatusCode::CONFLICT, "{}", changed.body);
+    assert_eq!(body(&changed)[KIND_FIELD], KIND_MISMATCH_KIND);
+    let revealed = rig.send(Method::POST, REVEAL_PATH, Some(json!({ "id": prod })));
+    assert_eq!(body(&revealed)["value"], PROD_VALUE);
+}
+
+#[derive(Debug)]
+enum Confirmed {
+    /// A holder the entry no longer has.
+    OtherHolders,
+    /// No entry, while the node holds one.
+    Nothing,
+}
+
+/// A keep that names other holders, or no entry while the node holds one,
+/// keeps nothing and answers the node's entry and its holders now.
+#[test_case(Confirmed::OtherHolders ; "other_holders")]
+#[test_case(Confirmed::Nothing ; "nothing")]
+fn a_keep_whose_holders_changed_keeps_nothing(confirmed: Confirmed) {
+    let linked = managed(TestNode::local(Arc::default()));
+    let (_, secret) = create(
+        &linked.rig,
+        entry(NAME, PROD, SECRET_KIND, SECRET, &[&linked.id]),
+    );
+    let replace = match confirmed {
+        Confirmed::OtherHolders => {
+            json!({ "id": secret, "holders": [linked.id, ELSEWHERE] })
+        }
+        Confirmed::Nothing => Value::Null,
+    };
+    let before = fs::read(serve_directory(&linked.rig).join(STORE_FILE)).unwrap();
+
+    let kept = keep(
+        &linked.rig,
+        json!({ "node": linked.id, "name": NAME, "value": REPLACED_SECRET, "label": STAGING, "replace": replace }),
+    );
+
+    assert_eq!(kept.status, StatusCode::CONFLICT, "{}", kept.body);
+    let reply = body(&kept);
+    assert_eq!(reply[KIND_FIELD], HOLDERS_CHANGED_KIND);
+    assert_eq!(reply["held"], secret);
+    assert_eq!(reply["holders"], json!([linked.id]));
+    let after = fs::read(serve_directory(&linked.rig).join(STORE_FILE)).unwrap();
+    assert_eq!(before, after);
 }
 
 /// A lent secret reaches the node's memory only: never a file of the node,
@@ -531,12 +810,7 @@ fn a_lent_secret_reaches_no_file_log_or_answer() {
         .send(Method::POST, REVEAL_PATH, Some(json!({ "id": secret })));
     let page = read_env(&linked.rig);
     let given = assignments(&linked.rig);
-    let serve = linked
-        .rig
-        .hub
-        .state_dir
-        .persistent_path()
-        .join(SERVE_DIRECTORY);
+    let serve = serve_directory(&linked.rig);
 
     assert_eq!(revealed.status, StatusCode::UNPROCESSABLE_ENTITY);
     for (surface, shown) in [

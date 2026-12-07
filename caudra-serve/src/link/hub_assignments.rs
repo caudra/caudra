@@ -43,6 +43,9 @@ use crate::routes::AppState;
 pub(crate) const HUB_ASSIGNMENTS_PATH: &str = "/api/hub-assignments";
 /// Why a node was not given a resource: it refused it already, as `reason`
 /// says with the node's own code.
+/// Why a switch left a node holding the entry it was to take off: the
+/// entry that was to replace it was refused, by the code under `reason`.
+pub(crate) const SWITCH_REFUSED_KIND: &str = "switch_refused";
 pub(crate) const NODE_REFUSED_KIND: &str = "node_refused";
 const MAX_CHANGES: usize = 64;
 pub(crate) const MAX_TARGETS: usize = 4096;
@@ -371,6 +374,9 @@ struct Known<'a> {
     auth: &'a Auth,
     /// Each variable a change takes off a node, by node and entry id.
     removing: BTreeSet<(String, String)>,
+    /// Each of those another entry of its name replaces on the node in the
+    /// same request, by node and entry id, with the replacing entry's id.
+    switches: BTreeMap<(String, String), String>,
     /// Who asked for the change.
     by: Option<Acting>,
 }
@@ -432,6 +438,16 @@ fn applied(
     request: &ChangeRequest,
 ) -> Result<Vec<NodeOutcome>, Failure> {
     let _turn = links.granting();
+    applied_in_turn(links, principal, expected, request)
+}
+
+/// [`applied`] for a caller that holds the hub's granting turn already.
+fn applied_in_turn(
+    links: &LinkHub,
+    principal: &Principal,
+    expected: Option<u64>,
+    request: &ChangeRequest,
+) -> Result<Vec<NodeOutcome>, Failure> {
     let tenures = tenures(links)?;
     let (exports, endpoints, mcp, env) = if request.adds() {
         (
@@ -486,15 +502,33 @@ pub(super) fn change_variable(
     if add.is_empty() && remove.is_empty() {
         return Ok(Vec::new());
     }
+    let changes = vec![variable_change(id, add, remove)];
+    applied(links, principal, None, &ChangeRequest { changes })
+}
+
+/// Gives the hub's shell variable `id` to `node`, taking `from` off it in
+/// the same change when given, as a switch, for a caller that holds the
+/// hub's granting turn already.
+pub(super) fn give_variable_in_turn(
+    links: &LinkHub,
+    principal: &Principal,
+    id: &str,
+    node: &str,
+    from: Option<&str>,
+) -> Result<Vec<NodeOutcome>, Failure> {
+    let node = [node.to_owned()];
+    let mut changes = vec![variable_change(id, &node, &[])];
+    changes.extend(from.map(|from| variable_change(from, &[], &node)));
+    applied_in_turn(links, principal, None, &ChangeRequest { changes })
+}
+
+fn variable_change(id: &str, add: &[String], remove: &[String]) -> Change {
     let target = |node: &String| Target::Node(node.clone());
-    let request = ChangeRequest {
-        changes: vec![Change {
-            resource: Resource::Variable(VariableAssignment { id: id.to_owned() }),
-            add: add.iter().map(target).collect(),
-            remove: remove.iter().map(target).collect(),
-        }],
-    };
-    applied(links, principal, None, &request)
+    Change {
+        resource: Resource::Variable(VariableAssignment { id: id.to_owned() }),
+        add: add.iter().map(target).collect(),
+        remove: remove.iter().map(target).collect(),
+    }
 }
 
 fn answer(answered: Result<Result<AssignmentsReply, Failure>, LinkError>) -> Response {
@@ -609,6 +643,38 @@ fn known<'a>(
         .flat_map(|change| change.add.iter())
         .map(|Target::Node(node)| node.as_str())
         .collect();
+    let removing: BTreeSet<(String, String)> = changes
+        .iter()
+        .filter_map(|change| match &change.resource {
+            Resource::Variable(variable) => Some((change, &variable.id)),
+            _ => None,
+        })
+        .flat_map(|(change, id)| {
+            change
+                .remove
+                .iter()
+                .map(|Target::Node(node)| (node.clone(), id.clone()))
+        })
+        .collect();
+    let named_as = |id: &str| env.and_then(|env| env.entry(id)).map(|entry| &entry.name);
+    let switches = changes
+        .iter()
+        .filter_map(|change| match &change.resource {
+            Resource::Variable(variable) => Some((change, &variable.id)),
+            _ => None,
+        })
+        .flat_map(|(change, id)| change.add.iter().map(move |Target::Node(node)| (node, id)))
+        .flat_map(|(node, id)| {
+            removing
+                .iter()
+                .filter(move |(removed_from, removed)| {
+                    removed_from == node
+                        && removed != id
+                        && named_as(removed).is_some_and(|name| Some(name) == named_as(id))
+                })
+                .map(move |taken| (taken.clone(), id.clone()))
+        })
+        .collect();
     Ok(Known {
         paired: links
             .pairing
@@ -628,57 +694,77 @@ fn known<'a>(
         mcp,
         env,
         auth: &links.auth,
-        removing: changes
-            .iter()
-            .filter_map(|change| match &change.resource {
-                Resource::Variable(variable) => Some((change, &variable.id)),
-                _ => None,
-            })
-            .flat_map(|(change, id)| {
-                change
-                    .remove
-                    .iter()
-                    .map(|Target::Node(node)| (node.clone(), id.clone()))
-            })
-            .collect(),
+        removing,
+        switches,
         by,
     })
 }
 
 /// Applies `changes` to what each managed node holds, in order, and
-/// answers what each did for each node it named.
+/// answers what each did for each node it named. A switch takes an entry
+/// off a node only once the entry of its name that replaces it was given,
+/// so a refused add leaves the node as it was and refuses the removal too.
 fn apply(changes: &[Change], held: &mut BTreeMap<String, Held>, known: &Known) -> Vec<NodeOutcome> {
     let mut results = Vec::new();
+    let mut added: BTreeMap<(String, String), Result<(), &'static str>> = BTreeMap::new();
+    let mut switching = Vec::new();
     for change in changes {
         let targets = change.add.iter().map(|target| (target, true));
         for (target, adding) in targets.chain(change.remove.iter().map(|target| (target, false))) {
-            let done = if adding {
-                add(&change.resource, target, held, known)
-            } else {
-                remove(&change.resource, target, held, known)
-            };
-            let (outcome, keyless, refusal) = match done {
-                Ok((outcome, keyless)) => (outcome, keyless, None),
-                Err(refusal) if refusal.held.is_some() => (Outcome::Conflict, None, Some(refusal)),
-                Err(refusal) => (Outcome::Refused, None, Some(refusal)),
-            };
             let Target::Node(node) = target;
-            let (code, reason, held) = match refusal {
-                Some(Refusal { code, reason, held }) => (Some(code.to_owned()), reason, held),
-                None => (None, None, None),
+            let replacing = match &change.resource {
+                Resource::Variable(variable) => known
+                    .switches
+                    .get(&(node.clone(), variable.id.clone()))
+                    .cloned(),
+                _ => None,
             };
-            results.push(NodeOutcome {
-                resource: change.resource.clone(),
-                node: node.clone(),
-                outcome,
-                keyless,
-                code,
-                reason,
-                held,
-            });
+            let done = match (adding, replacing) {
+                (true, _) => add(&change.resource, target, held, known),
+                (false, Some(replacing)) => {
+                    switching.push((results.len(), change, target, replacing));
+                    Err(Refusal::of(SWITCH_REFUSED_KIND))
+                }
+                (false, None) => remove(&change.resource, target, held, known),
+            };
+            if let (true, Resource::Variable(variable)) = (adding, &change.resource) {
+                let given = done.as_ref().map(drop).map_err(|refusal| refusal.code);
+                added.insert((node.clone(), variable.id.clone()), given);
+            }
+            results.push(outcome_of(&change.resource, node, done));
         }
     }
+    for (at, change, target, replacing) in switching {
+        let Target::Node(node) = target;
+        let done = match added.get(&(node.clone(), replacing)) {
+            Some(Ok(())) => remove(&change.resource, target, held, known),
+            Some(Err(code)) => Err(Refusal::because(SWITCH_REFUSED_KIND, code)),
+            None => Err(Refusal::of(SWITCH_REFUSED_KIND)),
+        };
+        results[at] = outcome_of(&change.resource, node, done);
+    }
     results
+}
+
+fn outcome_of(resource: &Resource, node: &str, done: Done) -> NodeOutcome {
+    let (outcome, keyless, refusal) = match done {
+        Ok((outcome, keyless)) => (outcome, keyless, None),
+        Err(refusal) if refusal.held.is_some() => (Outcome::Conflict, None, Some(refusal)),
+        Err(refusal) => (Outcome::Refused, None, Some(refusal)),
+    };
+    let (code, reason, held) = match refusal {
+        Some(Refusal { code, reason, held }) => (Some(code.to_owned()), reason, held),
+        None => (None, None, None),
+    };
+    NodeOutcome {
+        resource: resource.clone(),
+        node: node.to_owned(),
+        outcome,
+        keyless,
+        code,
+        reason,
+        held,
+    }
 }
 
 /// What a change did for one node, and whether the node holds the
@@ -717,9 +803,22 @@ fn add(
         });
     }
     resource.give(holding, known.by.as_ref());
+    let switched_off = |held: &String| match resource {
+        Resource::Variable(variable) => known
+            .switches
+            .get(&(node.clone(), held.clone()))
+            .is_some_and(|replacing| *replacing == variable.id),
+        _ => false,
+    };
+    let kept: Vec<String> = holding
+        .variables
+        .iter()
+        .filter(|held| !switched_off(held))
+        .cloned()
+        .collect();
     let variables = known
         .env
-        .map(|env| env.wire(known.auth, &holding.variables))
+        .map(|env| env.wire(known.auth, &kept))
         .unwrap_or_default();
     if holding.mcp.len() > MAX_HUB_MCP_SERVERS
         || !fits(

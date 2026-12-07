@@ -10,15 +10,19 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use caudra_config::global_config_path;
+use caudra_config::shell_env::ShellEnvConfig;
 use futures_lite::FutureExt;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use smol::Timer;
 use tracing::warn;
 
-use crate::lent_env::{HubLayer, LentEntry, LentVariables, Withheld, lent_changed};
+use crate::lent_env::{
+    HubLayer, LentEntry, LentStatus, LentVariables, OwnSource, Withheld, lent_changed,
+};
 use crate::secrets::scope::{self, ForeignEntry};
 use crate::secrets::{SecretError, SecretScope, SecretValue, SessionSecrets, check_name};
+use crate::shell_environment::lent_rows;
 use crate::tools::registry::{
     ExecFuture, HeaderFuture, HeaderResult, ParseError, Tool, ToolExecResult, ToolFailure,
     ToolInvocation,
@@ -53,6 +57,7 @@ const PLACEHOLDER_FIELD: &str = "placeholder";
 const REPLY_KEY: &str = "request_secret";
 const VALUE_KEY: &str = "value";
 const ENTRY_KEY: &str = "entry";
+const DIGEST_KEY: &str = "digest";
 const KEEP_SESSION: &str = "session";
 const KEEP_ALL_SESSIONS: &str = "all_sessions";
 const KEEP_ON_HUB: &str = "hub";
@@ -170,10 +175,12 @@ pub enum SecretReply {
         value: SecretValue,
         scope: SecretScope,
     },
-    /// The user saved the value on the managing hub as entry `entry`, lent to this machine, so
-    /// the value arrives by lease and never over the answer channel.
+    /// The user saved the value on the managing hub as entry `entry`, whose digest is `digest`
+    /// once saved, lent to this machine, so the value arrives by lease and never over the answer
+    /// channel.
     Hub {
         entry: String,
+        digest: String,
     },
     Decline,
 }
@@ -183,7 +190,7 @@ pub enum SecretReply {
 enum WireReply {
     Session { value: String },
     AllSessions { value: String },
-    Hub { entry: String },
+    Hub { entry: String, digest: String },
 }
 
 impl SecretReply {
@@ -196,7 +203,9 @@ impl SecretReply {
                 };
                 json!({ REPLY_KEY: keep, VALUE_KEY: value.expose() }).to_string()
             }
-            Self::Hub { entry } => json!({ REPLY_KEY: KEEP_ON_HUB, ENTRY_KEY: entry }).to_string(),
+            Self::Hub { entry, digest } => {
+                json!({ REPLY_KEY: KEEP_ON_HUB, ENTRY_KEY: entry, DIGEST_KEY: digest }).to_string()
+            }
             Self::Decline => QUESTION_DECLINED_REPLY.to_owned(),
         }
     }
@@ -212,24 +221,35 @@ impl SecretReply {
                 value: SecretValue::new(value),
                 scope: SecretScope::Remembered,
             },
-            Ok(WireReply::Hub { entry }) => Self::Hub { entry },
+            Ok(WireReply::Hub { entry, digest }) => Self::Hub { entry, digest },
             Err(_) => Self::Decline,
         }
     }
 }
 
 /// Moves the user's reply where it belongs and words what the model reads. A save goes to the
-/// vault through [`store`]; a hub reply waits for the hub's lease of its entry.
+/// vault through [`store`]; a hub reply waits for the hub's lease of its entry as saved, and says
+/// when this machine's own value of `name` under `config` wins over it.
 pub async fn take_reply(
     secrets: &SessionSecrets,
+    config: &ShellEnvConfig,
     name: &str,
     reply: SecretReply,
 ) -> Result<String, SecretError> {
-    let SecretReply::Hub { entry } = reply else {
+    let SecretReply::Hub { entry, digest } = reply else {
         return store(secrets, name, reply);
     };
-    let lease = await_lease(&entry, HUB_LEASE_WAIT, || HubLayer::current().lent).await;
-    Ok(from_hub(secrets, name, lease))
+    let lease = await_lease(&entry, &digest, HUB_LEASE_WAIT, || HubLayer::current().lent).await;
+    let own = lease.as_ref().ok().and_then(|held| {
+        lent_rows(config, Some(secrets), &HubLayer::current())
+            .into_iter()
+            .find(|row| row.entry.id == held.id)
+            .and_then(|row| match row.status {
+                LentStatus::Overridden(source) => Some(source),
+                _ => None,
+            })
+    });
+    Ok(from_hub(name, lease, own))
 }
 
 /// Why a hub reply's entry gives shell commands no value.
@@ -240,10 +260,12 @@ enum LeaseMiss {
     NotArrived,
 }
 
-/// Waits until `lent` holds entry `entry` or the hub refuses it, waking on each
-/// [`notify_lent_changed`](crate::lent_env::notify_lent_changed), for `wait` at most.
+/// Waits until `lent` holds entry `entry` at `digest`, the value the user just saved, or the hub
+/// refuses that, waking on each [`notify_lent_changed`](crate::lent_env::notify_lent_changed), for
+/// `wait` at most. A value or refusal of the entry before the save does not count.
 async fn await_lease(
     entry: &str,
+    digest: &str,
     wait: Duration,
     lent: impl Fn() -> LentVariables,
 ) -> Result<LentEntry, LeaseMiss> {
@@ -251,12 +273,15 @@ async fn await_lease(
     loop {
         let changed = lent_changed();
         let LentVariables { held, withheld, .. } = lent();
-        if let Some(variable) = held.into_iter().find(|variable| variable.entry.id == entry) {
+        if let Some(variable) = held
+            .into_iter()
+            .find(|variable| variable.entry.id == entry && variable.digest == digest)
+        {
             return Ok(variable.entry);
         }
         let refusal = withheld
             .into_iter()
-            .find(|variable| variable.entry.id == entry)
+            .find(|variable| variable.entry.id == entry && variable.digest == digest)
             .and_then(|variable| match variable.reason {
                 Withheld::Refused(reason) => Some(reason),
                 Withheld::Unavailable => None,
@@ -275,15 +300,16 @@ async fn await_lease(
     }
 }
 
-fn from_hub(secrets: &SessionSecrets, name: &str, lease: Result<LentEntry, LeaseMiss>) -> String {
+fn from_hub(name: &str, lease: Result<LentEntry, LeaseMiss>, own: Option<OwnSource>) -> String {
     match lease {
         Ok(entry) if entry.name != name => format!(
             "The hub entry the user chose lends ${}, not ${name}. ${name} is not set.",
             entry.name
         ),
-        Ok(_) if secrets.provides(name) => format!(
-            "{} This machine's own secret ${name} still wins over it until the user deletes it.",
-            lent_by_hub(name)
+        Ok(_) if let Some(source) = own => format!(
+            "{} This machine's own {} still wins over it until the user removes it.",
+            lent_by_hub(name),
+            own_words(source, name)
         ),
         Ok(_) => lent_by_hub(name),
         Err(LeaseMiss::Refused(reason)) => {
@@ -294,6 +320,14 @@ fn from_hub(secrets: &SessionSecrets, name: &str, lease: Result<LentEntry, Lease
              seconds. Shell commands receive ${name} once it arrives.",
             HUB_LEASE_WAIT.as_secs()
         ),
+    }
+}
+
+fn own_words(source: OwnSource, name: &str) -> String {
+    match source {
+        OwnSource::Secret => format!("secret ${name}"),
+        OwnSource::Set => format!("[agent.shell_env] set value of ${name}"),
+        OwnSource::Forwarded => format!("${name}, which [agent.shell_env] pass forwards,"),
     }
 }
 
@@ -408,7 +442,12 @@ impl ToolInvocation for SecretRequest {
             drop(replies);
             let taken = ctx
                 .cancel
-                .race(take_reply(secrets, &self.name, SecretReply::decode(&raw)))
+                .race(take_reply(
+                    secrets,
+                    &ctx.config.shell_env,
+                    &self.name,
+                    SecretReply::decode(&raw),
+                ))
                 .await;
             let Ok(taken) = taken else {
                 return refused(ToolFailure::Cancelled, CANCELLED);
@@ -445,7 +484,7 @@ mod tests {
     use crate::AgentEvent;
     use crate::autopilot::{ScriptedProvider, Step, engaged_handle};
     use crate::cancel::CancelToken;
-    use crate::lent_env::tests::{PROD_ID, PROD_LABEL, entry};
+    use crate::lent_env::tests::{PROD_DIGEST, PROD_ID, PROD_LABEL, entry};
     use crate::lent_env::{LentVariable, WithheldVariable, notify_lent_changed};
     use crate::permissions::PermissionManager;
     use crate::secrets::SecretVaults;
@@ -468,6 +507,7 @@ mod tests {
     const HUB: &str = "hub";
     const OTHER_NAME: &str = "GH_TOKEN";
     const REFUSAL: &str = "not_leasable";
+    const REPLACED_DIGEST: &str = "replaced-digest";
     /// Long enough that only the change, never the bound, ends a wait.
     const LONG_WAIT: Duration = Duration::from_secs(3600);
 
@@ -807,16 +847,18 @@ mod tests {
     fn a_hub_reply_round_trips_without_a_value() {
         let encoded = SecretReply::Hub {
             entry: PROD_ID.to_owned(),
+            digest: PROD_DIGEST.to_owned(),
         }
         .encode();
 
         assert_eq!(
             serde_json::from_str::<Value>(&encoded).unwrap(),
-            json!({ REPLY_KEY: KEEP_ON_HUB, ENTRY_KEY: PROD_ID })
+            json!({ REPLY_KEY: KEEP_ON_HUB, ENTRY_KEY: PROD_ID, DIGEST_KEY: PROD_DIGEST })
         );
-        assert!(
-            matches!(SecretReply::decode(&encoded), SecretReply::Hub { entry } if entry == PROD_ID)
-        );
+        assert!(matches!(
+            SecretReply::decode(&encoded),
+            SecretReply::Hub { entry, digest } if entry == PROD_ID && digest == PROD_DIGEST
+        ));
     }
 
     fn lent(held: Vec<LentVariable>, withheld: Vec<WithheldVariable>) -> LentVariables {
@@ -831,6 +873,7 @@ mod tests {
         WithheldVariable {
             entry: entry(NAME, PROD_ID, PROD_LABEL),
             reason,
+            digest: PROD_DIGEST.to_owned(),
         }
     }
 
@@ -838,13 +881,21 @@ mod tests {
         LentVariable {
             entry: entry(name, PROD_ID, PROD_LABEL),
             value: SecretValue::new(CANARY.to_owned()),
+            digest: PROD_DIGEST.to_owned(),
         }
+    }
+
+    fn replaced(mut variable: LentVariable) -> LentVariable {
+        variable.digest = REPLACED_DIGEST.to_owned();
+        variable
     }
 
     /// Waits on `before` until the lent layer changes to `after` and says so.
     fn awaited(before: LentVariables, after: LentVariables) -> Result<LentEntry, LeaseMiss> {
         let state = Mutex::new(before);
-        let lease = await_lease(PROD_ID, LONG_WAIT, || state.lock().unwrap().clone());
+        let lease = await_lease(PROD_ID, PROD_DIGEST, LONG_WAIT, || {
+            state.lock().unwrap().clone()
+        });
         let change = async {
             *state.lock().unwrap() = after;
             notify_lent_changed();
@@ -874,32 +925,70 @@ mod tests {
     }
 
     #[test]
+    fn a_replaced_entry_settles_only_once_its_new_value_arrives() {
+        let state = Mutex::new(lent(vec![lease_on(NAME)], Vec::new()));
+        let replaced_lease = lent(vec![replaced(lease_on(NAME))], Vec::new());
+        let lease = await_lease(PROD_ID, REPLACED_DIGEST, LONG_WAIT, || {
+            state.lock().unwrap().clone()
+        });
+        let change = async {
+            *state.lock().unwrap() = replaced_lease;
+            notify_lent_changed();
+        };
+
+        let (lease, ()) = smol::block_on(future::zip(lease, change));
+
+        assert_eq!(lease, Ok(entry(NAME, PROD_ID, PROD_LABEL)));
+        assert!(
+            smol::block_on(await_lease(
+                PROD_ID,
+                REPLACED_DIGEST,
+                Duration::ZERO,
+                || { lent(vec![lease_on(NAME)], Vec::new()) }
+            ))
+            .is_err()
+        );
+    }
+
+    #[test]
     fn a_hub_reply_whose_lease_never_comes_gives_up_at_the_bound() {
         let unavailable = lent(Vec::new(), vec![withheld(Withheld::Unavailable)]);
 
-        let lease = smol::block_on(await_lease(PROD_ID, Duration::ZERO, || unavailable.clone()));
+        let lease = smol::block_on(await_lease(PROD_ID, PROD_DIGEST, Duration::ZERO, || {
+            unavailable.clone()
+        }));
 
         assert_eq!(lease, Err(LeaseMiss::NotArrived));
     }
 
     #[test]
     fn the_model_reads_the_hub_outcome_by_name_alone() {
-        let asked = Asked::new();
         let held = Ok(entry(NAME, PROD_ID, PROD_LABEL));
         let refused = Err(LeaseMiss::Refused(REFUSAL.to_owned()));
         let other = Ok(entry(OTHER_NAME, PROD_ID, PROD_LABEL));
 
-        assert_eq!(from_hub(asked.secrets(), NAME, held), lent_by_hub(NAME));
-        assert!(from_hub(asked.secrets(), NAME, refused).ends_with(REFUSAL));
-        assert!(from_hub(asked.secrets(), NAME, other).contains(OTHER_NAME));
-        assert!(from_hub(asked.secrets(), NAME, Err(LeaseMiss::NotArrived)).contains(NAME));
-        asked
-            .secrets()
-            .set(NAME, SecretValue::new(FOREIGN.to_owned()))
-            .unwrap();
-        let shadowed = from_hub(asked.secrets(), NAME, Ok(entry(NAME, PROD_ID, PROD_LABEL)));
+        assert_eq!(from_hub(NAME, held, None), lent_by_hub(NAME));
+        assert!(from_hub(NAME, refused, None).ends_with(REFUSAL));
+        assert!(from_hub(NAME, other, None).contains(OTHER_NAME));
+        assert!(from_hub(NAME, Err(LeaseMiss::NotArrived), None).contains(NAME));
+    }
+
+    #[test_case(OwnSource::Secret ; "secret")]
+    #[test_case(OwnSource::Set ; "set")]
+    #[test_case(OwnSource::Forwarded ; "forwarded")]
+    fn the_model_hears_when_the_machines_own_value_wins(source: OwnSource) {
+        let held = Ok(entry(NAME, PROD_ID, PROD_LABEL));
+
+        let shadowed = from_hub(NAME, held, Some(source));
+
         assert!(shadowed.starts_with(&lent_by_hub(NAME)), "{shadowed}");
-        assert!(!shadowed.contains(FOREIGN), "{LEAKED}");
+        assert!(
+            shadowed.ends_with(&format!(
+                "{} still wins over it until the user removes it.",
+                own_words(source, NAME)
+            )),
+            "{shadowed}"
+        );
     }
 
     #[test_case(QUESTION_DISMISSED_REPLY ; "a_dismissal")]

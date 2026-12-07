@@ -14,14 +14,14 @@ use std::sync::{
     Arc, LazyLock, Mutex, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak,
 };
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use std::{fmt, fs, mem};
+use std::{fmt, fs};
 
 use caudra_config::shell_env::{ShellEnvConfig, ShellEnvFileError};
 use caudra_storage::auth::now_millis;
 use caudra_storage::id::SessionId;
 use caudra_storage::secrets::{
     StoredSecret, delete_session_secret, is_remembered_secret, load_remembered_secret,
-    load_session_secrets, save_session_secret, session_secrets_dir,
+    load_session_secrets, save_session_secret, session_secrets_dir, sweep_session_secrets,
 };
 use caudra_storage::{StateDir, StorageError};
 use thiserror::Error;
@@ -219,12 +219,18 @@ impl Vault {
             settled: Mutex::default(),
             remembered: Mutex::default(),
         };
+        if let Err(error) =
+            sweep_session_secrets(&vault.state_dir, vault.session_id, SESSION_SECRET_TTL)
+        {
+            warn!(session = %vault.session_id, %error, "expired session secrets were not deleted");
+        }
         vault.refresh();
         vault
     }
 
-    /// Reads the directory again once it changed, which another process's write does: one
-    /// stat while nothing did. An expired secret stays listed, though loading deletes its file.
+    /// Reads the directory again once it changed, which another process's write or delete does:
+    /// one stat while nothing did. It only reads, so an expired secret stays listed until its
+    /// file goes.
     fn refresh(&self) {
         let directory = session_secrets_dir(&self.state_dir, self.session_id);
         let mut settled = self.settled.lock().unwrap_or_else(PoisonError::into_inner);
@@ -233,28 +239,20 @@ impl Vault {
         }
         let mut entries = self.entries.write().unwrap_or_else(PoisonError::into_inner);
         let modified = modified(&directory);
-        let mut loaded: BTreeMap<String, Entry> =
-            load_session_secrets(&self.state_dir, self.session_id, SESSION_SECRET_TTL)
-                .unwrap_or_else(|error| {
-                    warn!(session = %self.session_id, %error, "session secrets did not load");
-                    BTreeMap::new()
-                })
-                .into_iter()
-                .map(|(name, stored)| {
-                    let entry = Entry {
-                        value: SecretValue(stored.value),
-                        saved_at: stored.saved_at,
-                    };
-                    (name, entry)
-                })
-                .collect();
-        let now = now_millis();
-        for (name, entry) in mem::take(&mut *entries) {
-            if entry.expired(now) {
-                loaded.entry(name).or_insert(entry);
-            }
-        }
-        *entries = loaded;
+        *entries = load_session_secrets(&self.state_dir, self.session_id)
+            .unwrap_or_else(|error| {
+                warn!(session = %self.session_id, %error, "session secrets did not load");
+                BTreeMap::new()
+            })
+            .into_iter()
+            .map(|(name, stored)| {
+                let entry = Entry {
+                    value: SecretValue(stored.value),
+                    saved_at: stored.saved_at,
+                };
+                (name, entry)
+            })
+            .collect();
         *settled = is_settled(modified).then_some(modified);
     }
 }
@@ -465,6 +463,7 @@ mod tests {
     const REMEMBERED_VALUE: &str = "remembered-canary-2342";
     const CONFIGURED_NAME: &str = "PLAIN_SETTING";
     const CONFIGURED_VALUE: &str = "configured-not-secret";
+    const IN_FLIGHT_PARTIAL: &str = "CLOUDFLARE_API_TOKEN.4242-0.partial";
 
     fn state() -> (TempDir, StateDir) {
         let temp = TempDir::new().unwrap();
@@ -736,5 +735,33 @@ mod tests {
             listed,
             [(NAME.to_owned(), true), (OTHER_NAME.to_owned(), false)]
         );
+    }
+
+    #[test]
+    fn an_expired_secret_deleted_on_disk_leaves_the_listing() {
+        let (_temp, state) = state();
+        let session = SessionId::generate();
+        let secrets = SecretVaults::for_session(&state, session);
+        secrets.set(NAME, secret(VALUE)).unwrap();
+        expire(&secrets, NAME);
+
+        delete_session_secret(&state, session, NAME).unwrap();
+
+        assert!(secrets.listing().is_empty());
+    }
+
+    #[test]
+    fn reading_the_directory_again_leaves_another_writers_partial_write() {
+        let (_temp, state) = state();
+        let session = SessionId::generate();
+        let secrets = SecretVaults::for_session(&state, session);
+        secrets.set(NAME, secret(VALUE)).unwrap();
+        let partial = session_secrets_dir(&state, session).join(IN_FLIGHT_PARTIAL);
+        fs::write(&partial, VALUE).unwrap();
+
+        save_session_secret(&state, session, OTHER_NAME, &stored(REPLACED)).unwrap();
+
+        assert_eq!(secrets.listing().len(), 2);
+        assert!(partial.exists());
     }
 }

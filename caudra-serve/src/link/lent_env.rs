@@ -1,11 +1,13 @@
 //! The shell variables and secrets the hub keeps to lend the nodes it
 //! manages, in `serve/lent-env.json`, and the entry the hub's own shell
-//! commands use for each name. A secret's value lives only in its own
-//! owner-only file `serve/lent-env/<id>`, never in the JSON. Each entry of the
-//! hub's own `[agent.shell_env] set` joins the list as it is read, as
-//! `set:<NAME>`, or `remembered:<NAME>` for a remembered secret, and changes
-//! only through the hub's own env API. A name `hub_uses` does not name keeps
-//! the hub's own `set` value.
+//! commands use for each name. A secret's value lives only in an owner-only
+//! file `serve/lent-env/<file>` of its own, never in the JSON. Each value
+//! goes to a new file, which the JSON names once it is saved, so the JSON
+//! never names a missing or half-written file, and the file it named before
+//! goes after. Each entry of the hub's own `[agent.shell_env] set` joins the
+//! list as it is read, as `config:<NAME>` whether a literal, a reference or a
+//! remembered secret, and changes only through the hub's own env API. A name
+//! `hub_uses` does not name keeps the hub's own `set` value.
 //!
 //! A lent variable's digest is the hub's keyed MAC of its name, how a node
 //! shows it, and its literal value or reference text. A secret's covers the
@@ -14,8 +16,13 @@
 //! A remembered secret's covers its value, as its reference never changes.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io::ErrorKind;
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
+use std::time::{Duration, SystemTime};
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -25,7 +32,7 @@ use caudra_agent::lent_env::{
 use caudra_agent::secrets::SecretValue;
 use caudra_agent::secrets::scope::remembered_names;
 use caudra_config::global_config_path;
-use caudra_config::interpolation::{Lookup, expand_str, holds_reference};
+use caudra_config::interpolation::{Lookup, expand_str, holds_reference, is_whole_reference};
 use caudra_config::shell_env::GlobalShellEnvFile;
 use caudra_link::LinkError;
 use caudra_link::control::{HubVariable, HubVariableKind};
@@ -47,8 +54,11 @@ const SECRETS_DIRECTORY: &str = "lent-env";
 const LENT_ENV_LIMIT: usize = 1024 * 1024;
 /// The most entries the hub keeps of its own, besides its config's.
 pub(crate) const MAX_ENTRIES: usize = 256;
-pub(crate) const SET_PREFIX: &str = "set:";
-pub(crate) const REMEMBERED_PREFIX: &str = "remembered:";
+pub(crate) const CONFIG_PREFIX: &str = "config:";
+/// How old a secret file no entry names is before it is taken for one a
+/// save that never finished left, far past the time a save takes.
+const ORPHAN_AGE: Duration = Duration::from_secs(10 * 60);
+const LOCK_SUFFIX: &str = ".lock";
 /// Why the hub lends no value for an entry now: its reference reads
 /// nothing on the hub, its secret file is gone, or its value holds a NUL.
 pub(crate) const UNRESOLVED_KIND: &str = "unresolved";
@@ -81,6 +91,9 @@ pub(crate) struct StoredEntry {
     pub kind: EntryKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub value: Option<String>,
+    /// The file a secret's value lives in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
     /// Unix milliseconds.
     pub updated_at: u64,
 }
@@ -103,8 +116,8 @@ pub(crate) enum Source {
     Literal(String),
     /// An `{env:}` or `{file:}` reference read on the hub for each lease.
     Reference(String),
-    /// One of the hub's own secrets, in its own file.
-    Secret,
+    /// One of the hub's own secrets, in the file it names.
+    Secret(Option<String>),
     /// A remembered secret of the hub's config, by the reference to its file.
     Remembered(String),
 }
@@ -122,12 +135,13 @@ impl Entry {
     pub(crate) fn kind(&self) -> EntryKind {
         match self.source {
             Source::Literal(_) | Source::Reference(_) => EntryKind::Variable,
-            Source::Secret | Source::Remembered(_) => EntryKind::Secret,
+            Source::Secret(_) | Source::Remembered(_) => EntryKind::Secret,
         }
     }
 
     /// How a node shows it: a literal stays readable, and every other value,
-    /// one a reference reads included, is hidden.
+    /// one a reference reads or text with a reference in it included, is
+    /// hidden.
     pub(crate) fn wire_kind(&self) -> HubVariableKind {
         match self.source {
             Source::Literal(_) => HubVariableKind::Variable,
@@ -139,9 +153,11 @@ impl Entry {
         is_config_id(&self.id)
     }
 
+    /// The reference text a whole-reference variable shows, never text
+    /// that mixes a literal part in.
     pub(crate) fn reference(&self) -> Option<&str> {
         match &self.source {
-            Source::Reference(text) => Some(text),
+            Source::Reference(text) if is_whole_reference(text) => Some(text),
             _ => None,
         }
     }
@@ -173,7 +189,7 @@ impl From<StoredEntry> for Entry {
                 Source::Reference(value)
             }
             (EntryKind::Variable, value) => Source::Literal(value.unwrap_or_default()),
-            (EntryKind::Secret, _) => Source::Secret,
+            (EntryKind::Secret, _) => Source::Secret(stored.file),
         };
         Self {
             id: stored.id,
@@ -187,7 +203,13 @@ impl From<StoredEntry> for Entry {
 
 /// Whether `id` names an entry of the hub's own config.
 pub(crate) fn is_config_id(id: &str) -> bool {
-    id.starts_with(SET_PREFIX) || id.starts_with(REMEMBERED_PREFIX)
+    id.starts_with(CONFIG_PREFIX)
+}
+
+/// The id of the hub's own config entry for `name`, one per name whatever
+/// its kind, so a name keeps its holders when it turns into a secret.
+pub(crate) fn config_id(name: &str) -> String {
+    format!("{CONFIG_PREFIX}{name}")
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -234,8 +256,11 @@ impl LentEnv {
                 let config = self.config.as_deref().ok_or(UNRESOLVED_KIND)?;
                 expand_str(text, Lookup::Global(config)).map_err(|_| UNRESOLVED_KIND)?
             }
-            Source::Secret => {
-                let data = secret_file(&self.secrets, &entry.id)
+            Source::Secret(file) => {
+                let data = file
+                    .as_deref()
+                    .ok_or(LentEnvError::Corrupt)
+                    .and_then(|file| secret_file(&self.secrets, file))
                     .and_then(|file| Ok(file.load()?))
                     .ok()
                     .and_then(|snapshot| snapshot.data)
@@ -257,7 +282,10 @@ impl LentEnv {
             Source::Remembered(text) => [text.as_str(), &self.resolve(entry).unwrap_or_default()]
                 .concat()
                 .into_bytes(),
-            Source::Secret => match secret_file(&self.secrets, &entry.id)
+            Source::Secret(file) => match file
+                .as_deref()
+                .ok_or(LentEnvError::Corrupt)
+                .and_then(|file| secret_file(&self.secrets, file))
                 .and_then(|file| Ok(file.load()?))
                 .map(|snapshot| snapshot.revision)
             {
@@ -291,9 +319,11 @@ impl LentEnv {
 
     /// The hub's choice for each name its `hub_uses` names: the value of an
     /// entry of its own, nothing for its config's, and the config's value
-    /// skipped when it names no entry it keeps.
-    pub(crate) fn choices(&self) -> BTreeMap<String, HubChoice> {
+    /// skipped when it names no entry it keeps, with each chosen entry that
+    /// has no value now.
+    pub(crate) fn choices(&self) -> (BTreeMap<String, HubChoice>, BTreeSet<Unresolved>) {
         let mut choices = BTreeMap::new();
+        let mut unresolved = BTreeSet::new();
         for (name, chosen) in &self.hub_uses {
             let entry = chosen
                 .as_deref()
@@ -312,7 +342,11 @@ impl LentEnv {
                         );
                     }
                     Err(code) => {
-                        tracing::warn!(%name, id = %entry.id, code, "the hub's shell commands get no value for a name, as the entry it uses has none now");
+                        unresolved.insert(Unresolved {
+                            name: name.clone(),
+                            id: entry.id.clone(),
+                            code,
+                        });
                         choices.insert(name.clone(), HubChoice::Skip);
                     }
                 },
@@ -322,15 +356,49 @@ impl LentEnv {
                 None => {}
             }
         }
-        choices
+        (choices, unresolved)
     }
 }
 
-/// The file entry `id` keeps its secret in, for an id the hub minted only.
-fn secret_file(secrets: &Path, id: &str) -> Result<PrivateFile, LentEnvError> {
-    let id: LentVariableId = id.parse().map_err(|_| LentEnvError::Corrupt)?;
+/// A name the hub's shell commands get no value for, as the entry it uses
+/// has none now.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Unresolved {
+    name: String,
+    id: String,
+    code: &'static str,
+}
+
+/// What a file held when read, by length, modification time and, where
+/// there is one, inode, which each save by rename moves on. `None` for a
+/// missing file.
+type FileStamp = Option<(u64, SystemTime, u64)>;
+
+fn stamp(path: &Path) -> FileStamp {
+    let metadata = fs::metadata(path).ok()?;
+    #[cfg(unix)]
+    let inode = MetadataExt::ino(&metadata);
+    #[cfg(not(unix))]
+    let inode = 0;
+    Some((metadata.len(), metadata.modified().ok()?, inode))
+}
+
+/// The store and config as the hub's own shell commands last read them,
+/// kept while neither file changed, and the unresolved choices already
+/// warned of.
+#[derive(Default)]
+struct Choosing {
+    stamps: Option<(FileStamp, FileStamp)>,
+    /// `None` while the store makes no choice.
+    env: Option<Arc<LentEnv>>,
+    warned: BTreeSet<Unresolved>,
+}
+
+/// The secret file named `name`, for a name the hub minted only.
+fn secret_file(secrets: &Path, name: &str) -> Result<PrivateFile, LentEnvError> {
+    let name: LentVariableId = name.parse().map_err(|_| LentEnvError::Corrupt)?;
     Ok(PrivateFile::new(
-        secrets.join(id.to_string()),
+        secrets.join(name.to_string()),
         MAX_SET_VALUE_BYTES,
     )?)
 }
@@ -341,6 +409,7 @@ pub(crate) struct LentEnvStore {
     config: Option<PathBuf>,
     state_dir: StateDir,
     writing: Mutex<()>,
+    choosing: Mutex<Choosing>,
 }
 
 impl LentEnvStore {
@@ -351,6 +420,7 @@ impl LentEnvStore {
             config: global_config_path(),
             state_dir,
             writing: Mutex::default(),
+            choosing: Mutex::default(),
         })
     }
 
@@ -363,14 +433,33 @@ impl LentEnvStore {
         Ok(self.joined(self.stored()?))
     }
 
-    /// The hub's choices for its own shell commands. The config is read only
-    /// when the hub made one, as every shell command on this machine asks.
+    /// The hub's choices for its own shell commands, which every shell
+    /// command on this machine asks for: a stat of each file while neither
+    /// changed, the store and config parsed again once one did, and only the
+    /// chosen values read each time. An unresolved choice is warned of once
+    /// until it changes.
     fn choices(&self) -> Result<BTreeMap<String, HubChoice>, LentEnvError> {
-        let stored = self.stored()?;
-        if stored.hub_uses.is_empty() {
+        let store = stamp(self.file.path());
+        if store.is_none() {
             return Ok(BTreeMap::new());
         }
-        Ok(self.joined(stored).choices())
+        let stamps = (store, self.config.as_deref().and_then(stamp));
+        let mut choosing = self.choosing.lock().unwrap_or_else(PoisonError::into_inner);
+        if choosing.stamps != Some(stamps) {
+            let stored = self.stored()?;
+            choosing.env = (!stored.hub_uses.is_empty()).then(|| Arc::new(self.joined(stored)));
+            choosing.stamps = Some(stamps);
+        }
+        let Some(env) = choosing.env.clone() else {
+            choosing.warned.clear();
+            return Ok(BTreeMap::new());
+        };
+        let (choices, unresolved) = env.choices();
+        for missing in unresolved.difference(&choosing.warned) {
+            tracing::warn!(name = %missing.name, id = %missing.id, code = missing.code, "the hub's shell commands get no value for a name, as the entry it uses has none now");
+        }
+        choosing.warned = unresolved;
+        Ok(choices)
     }
 
     fn stored(&self) -> Result<Stored, LentEnvError> {
@@ -386,15 +475,15 @@ impl LentEnvStore {
                 let remembered = remembered_names(&self.state_dir, file.set());
                 for (name, value) in file.set() {
                     configured.insert(name.clone());
-                    let (prefix, source) = if remembered.contains(name) {
-                        (REMEMBERED_PREFIX, Source::Remembered(value.clone()))
+                    let source = if remembered.contains(name) {
+                        Source::Remembered(value.clone())
                     } else if holds_reference(value) {
-                        (SET_PREFIX, Source::Reference(value.clone()))
+                        Source::Reference(value.clone())
                     } else {
-                        (SET_PREFIX, Source::Literal(value.clone()))
+                        Source::Literal(value.clone())
                     };
                     entries.push(Entry {
-                        id: format!("{prefix}{name}"),
+                        id: config_id(name),
                         name: name.clone(),
                         label: name.clone(),
                         source,
@@ -445,17 +534,79 @@ impl LentEnvStore {
         }
     }
 
-    /// Writes `value` as the secret of entry `id`, or deletes it for `None`.
-    pub(crate) fn write_secret(&self, id: &str, value: Option<&str>) -> Result<(), LentEnvError> {
-        let file = secret_file(&self.secrets, id)?;
-        loop {
-            let snapshot = file.load()?;
-            match file.compare_exchange(&snapshot.revision, value.map(str::as_bytes)) {
-                Ok(_) => return Ok(()),
-                Err(PrivateFileError::Conflict) => {}
-                Err(error) => return Err(error.into()),
+    /// Writes `value` to a new secret file, answering its name for an entry
+    /// to name once saved.
+    pub(crate) fn new_secret(&self, value: &str) -> Result<String, LentEnvError> {
+        let name = LentVariableId::generate().to_string();
+        secret_file(&self.secrets, &name)?
+            .compare_exchange(&FileRevision::Missing, Some(value.as_bytes()))?;
+        Ok(name)
+    }
+
+    /// Deletes the secret file `name`, which no saved entry names, warning
+    /// when it stays.
+    pub(crate) fn drop_secret(&self, name: &str) {
+        let deleted = secret_file(&self.secrets, name).and_then(|file| {
+            loop {
+                let snapshot = file.load()?;
+                match file.compare_exchange(&snapshot.revision, None) {
+                    Ok(_) => break Ok(()),
+                    Err(PrivateFileError::Conflict) => {}
+                    Err(error) => break Err(error.into()),
+                }
+            }
+        });
+        match deleted {
+            Ok(()) => remove_lock(&self.secrets, name),
+            Err(error) => {
+                tracing::warn!(%error, file = %name, "a secret file no entry names stays on disk");
             }
         }
+    }
+
+    /// Deletes each secret file no entry names, older than [`ORPHAN_AGE`],
+    /// which a save that never finished left: one younger may be a save
+    /// still on its way.
+    pub(crate) fn sweep(&self) {
+        let named: BTreeSet<String> = match self.stored() {
+            Ok(stored) => stored
+                .entries
+                .into_iter()
+                .filter_map(|entry| entry.file)
+                .collect(),
+            Err(error) => {
+                tracing::warn!(%error, "left the hub's secret files alone: its lent environment did not load");
+                return;
+            }
+        };
+        let Ok(files) = fs::read_dir(&self.secrets) else {
+            return;
+        };
+        for file in files.flatten() {
+            let Some(name) = file.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            let orphaned = name.parse::<LentVariableId>().is_ok()
+                && !named.contains(&name)
+                && file
+                    .metadata()
+                    .and_then(|metadata| metadata.modified())
+                    .is_ok_and(|modified| modified.elapsed().is_ok_and(|age| age >= ORPHAN_AGE));
+            if orphaned {
+                tracing::info!(file = %name, "deleted a secret file no entry names");
+                self.drop_secret(&name);
+            }
+        }
+    }
+}
+
+/// Deletes the lock a secret file's writes took, once the file is gone.
+fn remove_lock(secrets: &Path, name: &str) {
+    let lock = secrets.join(format!("{name}{LOCK_SUFFIX}"));
+    if let Err(error) = fs::remove_file(&lock)
+        && error.kind() != ErrorKind::NotFound
+    {
+        tracing::debug!(%error, file = %name, "a secret file's lock stays on disk");
     }
 }
 
@@ -536,8 +687,9 @@ pub(crate) fn install_node_side(leases: Arc<HubLeases>) {
 mod tests {
     use std::{env, fs};
 
+    use caudra_agent::secrets::scope::{ForeignEntry, save_remembered};
     use caudra_agent::shell_environment::local_command_environment;
-    use caudra_config::config_file::CONFIG_VERSION;
+    use caudra_config::config_file::{CONFIG_FILE, CONFIG_VERSION};
     use caudra_config::shell_env::ShellEnvConfig;
     use caudra_link::control::HUB_VARIABLE_DIGEST_CHARS;
     use caudra_storage::id::LentVariableId;
@@ -559,6 +711,7 @@ mod tests {
     const LABEL: &str = "staging";
     const LITERAL: &str = "plain-value";
     const REFERENCE: &str = "{env:CAUDRA_LENT_ENV_TEST_UNSET_VARIABLE}";
+    const MIXED: &str = "token-canary{env:CAUDRA_LENT_ENV_TEST_UNSET_VARIABLE}";
     const SECRET: &str = "sk-canary-lent-env";
     const OTHER_SECRET: &str = "sk-canary-replaced";
     const NOW_MS: u64 = 1_000;
@@ -585,7 +738,15 @@ mod tests {
             name: NAME.to_owned(),
             kind,
             value: value.map(str::to_owned),
+            file: None,
             updated_at: NOW_MS,
+        }
+    }
+
+    fn secret(store: &LentEnvStore, value: &str) -> StoredEntry {
+        StoredEntry {
+            file: Some(store.new_secret(value).unwrap()),
+            ..entry(EntryKind::Secret, None)
         }
     }
 
@@ -617,8 +778,7 @@ mod tests {
     fn a_secret_lives_only_in_its_own_file() {
         let directory = TempDir::new().unwrap();
         let store = store(&directory);
-        let secret = entry(EntryKind::Secret, None);
-        store.write_secret(&secret.id, Some(SECRET)).unwrap();
+        let secret = secret(&store, SECRET);
         add(&store, secret.clone(), None);
 
         let env = store.read().unwrap();
@@ -636,15 +796,20 @@ mod tests {
         let directory = TempDir::new().unwrap();
         let store = store(&directory);
         let auth = auth(&directory);
-        let secret = entry(EntryKind::Secret, None);
-        store.write_secret(&secret.id, Some(SECRET)).unwrap();
+        let secret = secret(&store, SECRET);
         add(&store, secret.clone(), None);
         let before = {
             let env = store.read().unwrap();
             env.digest(&auth, env.entry(&secret.id).unwrap())
         };
 
-        store.write_secret(&secret.id, Some(OTHER_SECRET)).unwrap();
+        let replaced = store.new_secret(OTHER_SECRET).unwrap();
+        store
+            .save::<LentEnvError>(store.read().unwrap().revision, |stored| {
+                stored.entries[0].file = Some(replaced.clone());
+                Ok(())
+            })
+            .unwrap();
 
         let env = store.read().unwrap();
         let after = env.digest(&auth, env.entry(&secret.id).unwrap());
@@ -702,7 +867,7 @@ mod tests {
         let chosen = entry(EntryKind::Variable, Some(LITERAL));
         add(&store, chosen.clone(), Some(Some(chosen.id.clone())));
 
-        let choices = store.read().unwrap().choices();
+        let (choices, _) = store.read().unwrap().choices();
 
         assert!(matches!(
             choices.get(NAME),
@@ -720,7 +885,7 @@ mod tests {
             Some(Some(LentVariableId::generate().to_string())),
         );
 
-        assert!(store.read().unwrap().choices().is_empty());
+        assert!(store.read().unwrap().choices().0.is_empty());
     }
 
     #[test]
@@ -730,9 +895,10 @@ mod tests {
         let chosen = entry(EntryKind::Variable, Some(REFERENCE));
         add(&store, chosen.clone(), Some(Some(chosen.id.clone())));
 
-        let choices = store.read().unwrap().choices();
+        let (choices, unresolved) = store.read().unwrap().choices();
 
         assert!(matches!(choices.get(NAME), Some(HubChoice::Skip)));
+        assert_eq!(unresolved.len(), 1);
     }
 
     /// A standalone TUI on the hub's machine opens no link hub, yet its shell
@@ -789,10 +955,98 @@ mod tests {
     }
 
     #[test_case("env_../../escape" ; "traversal")]
-    #[test_case("set:NAME" ; "config_entry")]
+    #[test_case("config:NAME" ; "config_entry")]
     fn a_secret_file_is_only_for_an_id_the_hub_minted(id: &str) {
         let directory = TempDir::new().unwrap();
 
         assert!(secret_file(directory.path(), id).is_err());
+    }
+
+    #[test]
+    fn a_reference_with_literal_text_is_masked_as_a_secret() {
+        let mixed = Entry::from(entry(EntryKind::Variable, Some(MIXED)));
+
+        assert_eq!(mixed.reference(), None);
+        assert_eq!(mixed.literal(), None);
+        assert_eq!(mixed.wire_kind(), HubVariableKind::Secret);
+    }
+
+    #[test]
+    fn a_config_entry_keeps_its_id_when_it_turns_into_a_secret() {
+        let directory = TempDir::new().unwrap();
+        let mut store = store(&directory);
+        let config = directory.path().join(CONFIG_FILE);
+        fs::write(
+            &config,
+            format!(
+                "version = {CONFIG_VERSION}\n[agent.shell_env]\nset = {{ {NAME} = \"{CONFIG_VALUE}\" }}\n"
+            ),
+        )
+        .unwrap();
+        store.config = Some(config.clone());
+        let id = config_id(NAME);
+        assert_eq!(
+            store.read().unwrap().entry(&id).unwrap().kind(),
+            EntryKind::Variable
+        );
+
+        save_remembered(
+            &store.state_dir,
+            &config,
+            NAME,
+            &SecretValue::new(SECRET.to_owned()),
+            ForeignEntry::Replace,
+        )
+        .unwrap();
+
+        let env = store.read().unwrap();
+        let remembered = env.entry(&id).unwrap();
+        assert_eq!(remembered.kind(), EntryKind::Secret);
+        assert_eq!(env.resolve(remembered), Ok(SECRET.to_owned()));
+    }
+
+    #[test]
+    fn a_sweep_deletes_only_old_secret_files_no_entry_names() {
+        let directory = TempDir::new().unwrap();
+        let store = store(&directory);
+        let named = secret(&store, SECRET);
+        add(&store, named.clone(), None);
+        let orphan = store.new_secret(OTHER_SECRET).unwrap();
+        let young = store.new_secret(OTHER_SECRET).unwrap();
+        let path = |name: &str| directory.path().join(SECRETS_DIRECTORY).join(name);
+        fs::File::options()
+            .write(true)
+            .open(path(&orphan))
+            .unwrap()
+            .set_modified(SystemTime::now() - ORPHAN_AGE)
+            .unwrap();
+
+        store.sweep();
+
+        assert!(!path(&orphan).exists());
+        assert!(path(&young).exists());
+        assert!(path(named.file.as_deref().unwrap()).exists());
+    }
+
+    #[test]
+    fn the_hubs_choices_follow_each_save() {
+        let directory = TempDir::new().unwrap();
+        let store = store(&directory);
+        assert!(store.choices().unwrap().is_empty());
+        let chosen = entry(EntryKind::Variable, Some(LITERAL));
+        add(&store, chosen.clone(), Some(Some(chosen.id.clone())));
+        assert!(matches!(
+            store.choices().unwrap().get(NAME),
+            Some(HubChoice::Use { .. })
+        ));
+
+        store
+            .save::<LentEnvError>(store.read().unwrap().revision, |stored| {
+                stored.hub_uses.clear();
+                Ok(())
+            })
+            .unwrap();
+
+        assert!(store.choices().unwrap().is_empty());
     }
 }

@@ -6,6 +6,7 @@
 //! link it came over, the entry, or the hub's management of the node.
 
 use std::collections::HashMap;
+use std::time::Duration;
 
 use caudra_agent::lent_env::{
     LentEntry, LentKind, LentVariable, LentVariables, Withheld, WithheldVariable,
@@ -24,6 +25,13 @@ use caudra_storage::auth::now_millis;
 use super::{HubLeases, LEASE_TERM, Leasing, RENEW_BEFORE, millis};
 use crate::link::hub_credentials::{LEASE_BUSY, LEASE_NOT_LEASABLE};
 
+/// How long the node waits to ask again for an entry the hub refused, the
+/// first time and at most, as the hub may lend it once a reference it reads
+/// resolves again or its assignment arrives.
+const FIRST_RETRY: Duration = Duration::from_secs(30);
+const LAST_RETRY: Duration = RENEW_BEFORE;
+const RETRY_DOUBLINGS: u32 = 4;
+
 /// What a hub lends of shell variables and the tenure it told them in,
 /// with each value held and each request still out, all of which go with
 /// it.
@@ -38,7 +46,49 @@ pub(super) struct VariablesFrom {
     asked: HashMap<String, AskedValue>,
     /// Why the node refused, or the hub refused to lend, each entry it
     /// holds no value of for a reason, by entry id.
-    withheld: HashMap<String, String>,
+    withheld: HashMap<String, Withholding>,
+}
+
+/// Why an entry gives no value, and when the node asks for it again: never
+/// for one it refuses itself, which only a new list changes, and after a
+/// backoff for one the hub refused, which may lend it later.
+struct Withholding {
+    code: String,
+    retry: Option<Retry>,
+}
+
+struct Retry {
+    /// Unix milliseconds.
+    at_ms: u64,
+    refusals: u32,
+}
+
+impl Withholding {
+    fn permanent(code: String) -> Self {
+        Self { code, retry: None }
+    }
+
+    /// The hub's refusal `code`, refused `refusals` times running, asked
+    /// for again after a wait that doubles with each, from
+    /// [`FIRST_RETRY`] up to [`LAST_RETRY`].
+    fn refused_by_hub(code: String, refusals: u32, now_ms: u64) -> Self {
+        let wait = millis(FIRST_RETRY)
+            .saturating_mul(1_u64 << refusals.saturating_sub(1).min(RETRY_DOUBLINGS))
+            .min(millis(LAST_RETRY));
+        Self {
+            code,
+            retry: Some(Retry {
+                at_ms: now_ms.saturating_add(wait),
+                refusals,
+            }),
+        }
+    }
+
+    fn due(&self, now_ms: u64) -> bool {
+        self.retry
+            .as_ref()
+            .is_some_and(|retry| retry.at_ms <= now_ms)
+    }
 }
 
 /// A value the hub lent for the digest `digest`, until `until_ms`, in Unix
@@ -66,7 +116,8 @@ impl VariablesFrom {
 
     /// Each entry the node takes that it holds no current value of and
     /// asks for none, with its digest, at `now_ms`: one it never held or
-    /// whose term ends within [`RENEW_BEFORE`], but one the hub refused.
+    /// whose term ends within [`RENEW_BEFORE`], or one the hub refused once
+    /// its wait ended, but never one the node refuses itself.
     fn due(&self, now_ms: u64) -> Vec<(String, String)> {
         let renew_from = now_ms.saturating_add(millis(RENEW_BEFORE));
         self.listed
@@ -76,7 +127,10 @@ impl VariablesFrom {
                     held.digest == variable.digest && held.until_ms > renew_from
                 });
                 !current
-                    && !self.withheld.contains_key(&variable.id)
+                    && self
+                        .withheld
+                        .get(&variable.id)
+                        .is_none_or(|withholding| withholding.due(now_ms))
                     && !self.asked.values().any(|asked| asked.id == variable.id)
             })
             .map(|variable| (variable.id.clone(), variable.digest.clone()))
@@ -106,15 +160,17 @@ impl VariablesFrom {
                 Some(held) => lent.held.push(LentVariable {
                     entry: entry(variable),
                     value: held.value.clone(),
+                    digest: variable.digest.clone(),
                 }),
                 None => lent.withheld.push(WithheldVariable {
                     entry: entry(variable),
                     reason: self
                         .withheld
                         .get(&variable.id)
-                        .map_or(Withheld::Unavailable, |code| {
-                            Withheld::Refused(code.clone())
+                        .map_or(Withheld::Unavailable, |withholding| {
+                            Withheld::Refused(withholding.code.clone())
                         }),
+                    digest: variable.digest.clone(),
                 }),
             }
         }
@@ -170,7 +226,12 @@ impl Leasing {
                 let withheld = refused
                     .iter()
                     .filter(|refusal| listed.iter().any(|variable| variable.id == refusal.id))
-                    .map(|refusal| (refusal.id.clone(), refusal.code.clone()))
+                    .map(|refusal| {
+                        (
+                            refusal.id.clone(),
+                            Withholding::permanent(refusal.code.clone()),
+                        )
+                    })
                     .collect();
                 let mut kept = VariablesFrom {
                     hub: hub.to_owned(),
@@ -327,9 +388,10 @@ impl HubLeases {
             LeaseOutcome::Granted { .. } if current => {
                 tracing::warn!(%hub, variable = %asked.id, "refused a lease of something other than a shell variable's value");
                 variables.held.remove(&asked.id);
-                variables
-                    .withheld
-                    .insert(asked.id, LEASE_NOT_LEASABLE.to_owned());
+                variables.withheld.insert(
+                    asked.id,
+                    Withholding::permanent(LEASE_NOT_LEASABLE.to_owned()),
+                );
             }
             LeaseOutcome::Granted { .. } => {
                 tracing::info!(%hub, variable = %asked.id, "dropped a lease that came after its shell variable was withdrawn");
@@ -341,7 +403,13 @@ impl HubLeases {
                 tracing::info!(%hub, variable = %asked.id, %code, "the hub refused to lend a shell variable");
                 variables.held.remove(&asked.id);
                 if current {
-                    variables.withheld.insert(asked.id, code);
+                    let refusals = variables
+                        .withheld
+                        .get(&asked.id)
+                        .and_then(|withholding| withholding.retry.as_ref())
+                        .map_or(1, |retry| retry.refusals.saturating_add(1));
+                    let withholding = Withholding::refused_by_hub(code, refusals, now_ms);
+                    variables.withheld.insert(asked.id, withholding);
                 }
             }
         }
@@ -491,5 +559,40 @@ mod tests {
             Withheld::Refused(REFUSED_VARIABLE_NAME.to_owned())
         );
         assert_eq!(lent.withheld[1].reason, Withheld::Unavailable);
+    }
+
+    #[test_case(1, FIRST_RETRY ; "first_refusal")]
+    #[test_case(2, FIRST_RETRY * 2 ; "second_refusal")]
+    #[test_case(u32::MAX, LAST_RETRY ; "bounded")]
+    fn an_entry_the_hub_refused_is_asked_for_again_after_its_wait(refusals: u32, wait: Duration) {
+        let mut leasing = Leasing::default();
+        leasing.keep_variables(HUB, Some(&random_id().unwrap()), vec![variable(ID, NAME)]);
+        let variables = leasing.variables.as_mut().unwrap();
+        variables.withheld.insert(
+            ID.to_owned(),
+            Withholding::refused_by_hub(LEASE_NOT_LEASABLE.to_owned(), refusals, NOW_MS),
+        );
+        let retried_at = NOW_MS + millis(wait);
+
+        assert!(variables.due(retried_at - 1).is_empty());
+        assert_eq!(variables.due(retried_at).len(), 1);
+        assert_eq!(
+            variables.lent(retried_at).withheld[0].reason,
+            Withheld::Refused(LEASE_NOT_LEASABLE.to_owned())
+        );
+    }
+
+    #[test]
+    fn an_entry_the_node_refuses_is_never_asked_for_again() {
+        let mut leasing = Leasing::default();
+
+        leasing.keep_variables(
+            HUB,
+            Some(&random_id().unwrap()),
+            vec![variable(ID, RESERVED)],
+        );
+
+        let variables = leasing.variables_by(HUB).unwrap();
+        assert!(variables.due(u64::MAX).is_empty());
     }
 }

@@ -54,7 +54,7 @@ use caudra_agent::permissions::{
     filesystem_permission_resource, prepared_command_binding, shell_permission_scope,
 };
 use caudra_agent::secrets::redact::Redactor;
-use caudra_agent::shell_environment::local_shell_redactor;
+use caudra_agent::shell_environment::LocalShell;
 use caudra_agent::tools::native::browser;
 use caudra_agent::tools::{
     BoxFuture, DEADLINE_EXCEEDED, DescriptionContext, ExecFuture, HeaderFuture, HeaderResult,
@@ -908,7 +908,7 @@ enum PreparedExecution {
     FilePatch(FileToolGroup, PreparedFilePatch),
     Websearch(PreparedWebsearch),
     Webfetch(Box<PreparedWebfetch>),
-    Shell(ShellToolGroup, Box<PreparedShell>),
+    Shell(ShellToolGroup, Box<PreparedShell>, Arc<Redactor>),
     SourceCodeGraph(Arc<SourceCodeGraphToolGroup>),
     Environment(Arc<ExecutionEnvironment>),
     None,
@@ -1191,11 +1191,9 @@ impl WorkcellInvocation {
                 let cwd = project.clone();
                 let input = input.clone();
                 let output_filter = ctx.config.shell_output_filter;
-                let environment = local_shell_environment(
-                    &ctx.config.shell_env,
-                    ctx.secrets.as_ref(),
-                    origin_capture(ctx).as_ref(),
-                );
+                let LocalShell { overlay, redactor } =
+                    LocalShell::capture(&ctx.config.shell_env, ctx.secrets.as_ref());
+                let environment = local_shell_environment(overlay, origin_capture(ctx).as_ref());
                 let (group, shell) = self
                     .host
                     .run(ctx, move |_| async move {
@@ -1214,6 +1212,7 @@ impl WorkcellInvocation {
                 shell_prepared(
                     group,
                     shell,
+                    Arc::new(redactor),
                     &project,
                     &ctx.permissions.read_roots(),
                     self.raw_input.as_ref(),
@@ -1501,7 +1500,7 @@ impl ToolInvocation for WorkcellInvocation {
             .as_ref()
             .map(|prepared| &prepared.execution)
         {
-            Some(PreparedExecution::Shell(_, shell)) => {
+            Some(PreparedExecution::Shell(_, shell, _)) => {
                 let filter = shell.partial_output_filter();
                 Some(Arc::new(move |text: &str| filter.apply(text)))
             }
@@ -1537,7 +1536,7 @@ impl ToolInvocation for WorkcellInvocation {
             .as_ref()
             .map(|prepared| &prepared.execution)
         {
-            Some(PreparedExecution::Shell(_, shell)) => {
+            Some(PreparedExecution::Shell(_, shell, _)) => {
                 shell_record_scope::prepared_shell_record_scope(shell, root)
             }
             _ => Some(RecordScope::Workspace),
@@ -1576,7 +1575,7 @@ impl ToolInvocation for WorkcellInvocation {
             .prepared
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        let Some(PreparedExecution::Shell(_, shell)) =
+        let Some(PreparedExecution::Shell(_, shell, _)) =
             prepared.as_ref().map(|prepared| &prepared.execution)
         else {
             return None;
@@ -1867,8 +1866,7 @@ impl WorkcellInvocation {
                     Err(error) => failed(error),
                 }
             }
-            (Input::Shell(_), PreparedExecution::Shell(group, prepared)) => {
-                let redactor = Arc::new(shell_redactor(ctx));
+            (Input::Shell(_), PreparedExecution::Shell(group, prepared, redactor)) => {
                 let progress = Arc::new(NativeProgressSink::new(ctx, Arc::clone(&redactor)));
                 progress.publish_live_buf(ctx);
                 let printed = Arc::clone(&progress.body);
@@ -2409,9 +2407,11 @@ fn origin_capture(ctx: &ToolContext) -> Option<OriginCapture> {
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn shell_prepared(
     group: ShellToolGroup,
     shell: PreparedShell,
+    redactor: Arc<Redactor>,
     project: &Path,
     read_roots: &ReadRoots,
     raw_input: Option<&Value>,
@@ -2580,7 +2580,7 @@ fn shell_prepared(
             },
         )
         .with_authority(PermissionAuthorityProfile::Shell),
-        execution: PreparedExecution::Shell(group, Box::new(shell)),
+        execution: PreparedExecution::Shell(group, Box::new(shell), redactor),
         // A command's writes are not knowable from its text, so shell neither
         // takes guards nor invalidates the tracker.
         mutation_targets: Vec::new(),
@@ -3030,12 +3030,6 @@ fn take_document(output: &mut WebfetchOutput) -> Option<DocumentSource> {
         stored: None,
         data: Some(Arc::from(data)),
     })
-}
-
-/// Hides the session's secrets, the remembered ones, and what the hub lends, in what a local
-/// shell prints.
-fn shell_redactor(ctx: &ToolContext) -> Redactor {
-    local_shell_redactor(&ctx.config.shell_env, ctx.secrets.as_ref())
 }
 
 fn shell_result(execution: ShellExecution, redactor: &Redactor) -> ToolExecResult {
@@ -4131,7 +4125,7 @@ mod tests {
         assert_eq!(invocation.permission_input(), Some(&input));
         if let Some(timeout) = timeout {
             let prepared = smol::block_on(invocation.take_prepared(&ctx)).unwrap();
-            let PreparedExecution::Shell(_, shell) = prepared.execution else {
+            let PreparedExecution::Shell(_, shell, _) = prepared.execution else {
                 panic!("expected prepared shell");
             };
             assert_eq!(timeout, Duration::from_millis(shell.timeout_ms()));
@@ -9906,6 +9900,7 @@ mod tests {
     const SECRET_NAME: &str = "CAUDRA_TEST_SESSION_SECRET";
     const SECRET_VALUE: &str = "session-canary-4711";
     const SECRET_CONFIGURED: &str = "configured-canary-0815";
+    const SECRET_REPLACED: &str = "replaced-canary-9120";
     const REMEMBERED_NAME: &str = "CAUDRA_TEST_REMEMBERED_SECRET";
     const REMEMBERED_VALUE: &str = "remembered-canary-2342";
     const SECRET_MATCHED: &str = "the session secret won";
@@ -9991,6 +9986,45 @@ mod tests {
         ] {
             assert!(!leaks(text), "{SECRET_LEAKED}: {text}");
         }
+    }
+
+    /// The command runs with the values it was prepared with, so its output hides those even
+    /// once the session's secret changed before it ran.
+    #[test]
+    fn a_secret_replaced_after_preparation_stays_hidden_in_the_output() {
+        let root = TempDir::new().expect("tempdir");
+        let state = TempDir::new().expect("state");
+        let (_host, registry) = host_and_registry(root.path());
+        let ctx = secret_context(
+            root.path(),
+            state.path(),
+            Arc::clone(&registry),
+            CancelToken::none(),
+        );
+        let invocation = registry
+            .get("shell")
+            .expect("registered shell")
+            .tool
+            .parse(&json!({ "command": format!("echo \"${SECRET_NAME}\"") }))
+            .expect("valid shell input");
+        smol::block_on(invocation.preflight(&ctx)).expect("shell preflight");
+        ctx.secrets
+            .as_ref()
+            .expect("session secrets")
+            .set(SECRET_NAME, SecretValue::new(SECRET_REPLACED.to_owned()))
+            .expect("replaced secret");
+
+        let result = smol::block_on(invocation.execute(&ctx));
+
+        let ToolOutput::Shell(output) = result.output.unwrap() else {
+            panic!("expected typed shell output");
+        };
+        assert_eq!(output.stdout.trim(), shown_variable(SECRET_NAME));
+        assert!(
+            !leaks(&output.model_text),
+            "{SECRET_LEAKED}: {}",
+            output.model_text
+        );
     }
 
     #[cfg(target_os = "linux")]

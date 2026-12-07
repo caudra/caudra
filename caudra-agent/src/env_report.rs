@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 
-use caudra_config::interpolation::holds_reference;
+use caudra_config::interpolation::{holds_reference, is_whole_reference};
 use caudra_config::shell_env::GlobalShellEnvFile;
 use caudra_config::{EnvSource, env_source, shell_visible_environment};
 use caudra_storage::StateDir;
@@ -153,6 +153,21 @@ pub fn pass_matches(raw: &str, host: &BTreeMap<String, HostVariable>) -> PassMat
 pub enum SetValue {
     Literal,
     Reference(String),
+    /// Literal text with a reference in it, hidden whole and never revealed, as its text shows
+    /// part of the value.
+    Masked,
+}
+
+impl SetValue {
+    pub fn of(written: &str) -> Self {
+        if is_whole_reference(written) {
+            Self::Reference(written.to_owned())
+        } else if holds_reference(written) {
+            Self::Masked
+        } else {
+            Self::Literal
+        }
+    }
 }
 
 /// What the hub's own choice does to a name of its config `set`.
@@ -252,10 +267,7 @@ impl EnvReport {
             .filter(|(name, _)| !remembered.contains(name))
             .map(|(name, value)| SetRow {
                 name: name.clone(),
-                value: match holds_reference(value) {
-                    true => SetValue::Reference(value.clone()),
-                    false => SetValue::Literal,
-                },
+                value: SetValue::of(value),
                 hub: hub_use(name),
             })
             .collect();
@@ -380,6 +392,7 @@ mod tests {
     const LITERAL: &str = "literal-canary";
     const REFERENCE_NAME: &str = "DOCKER_HOST";
     const REFERENCE: &str = "{env:CAUDRA_TEST_REPORT_DOCKER}";
+    const MIXED_REFERENCE: &str = "literal-canary{env:CAUDRA_TEST_REPORT_DOCKER}";
     const REFERENCE_VARIABLE: &str = "CAUDRA_TEST_REPORT_DOCKER";
     const REMEMBERED_NAME: &str = "GH_TOKEN";
     const REMEMBERED: &str = "remembered-canary";
@@ -446,6 +459,13 @@ mod tests {
             source,
         };
         (name.to_owned(), variable)
+    }
+
+    #[test_case(LITERAL, SetValue::Literal ; "literal")]
+    #[test_case(REFERENCE, SetValue::Reference(REFERENCE.to_owned()) ; "whole_reference")]
+    #[test_case(MIXED_REFERENCE, SetValue::Masked ; "mixed_reference")]
+    fn only_a_whole_reference_shows_its_text(written: &str, shown: SetValue) {
+        assert_eq!(SetValue::of(written), shown);
     }
 
     #[test]

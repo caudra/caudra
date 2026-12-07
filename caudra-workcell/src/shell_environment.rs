@@ -2,11 +2,12 @@
 //! environment tool describes it to the model by name only.
 
 use std::collections::{BTreeSet, HashSet};
+use std::ffi::OsString;
 
 use caudra_agent::lent_env::{HubLayer, LentRow, LentStatus};
 use caudra_agent::origin_capture::OriginCapture;
 use caudra_agent::secrets::SessionSecrets;
-use caudra_agent::shell_environment::{lent_rows, local_shell_overlay};
+use caudra_agent::shell_environment::lent_rows;
 use caudra_config::shell_env::ShellEnvConfig;
 use caudra_config::shell_visible_environment;
 use workcell::shell::ShellEnvironment;
@@ -22,11 +23,9 @@ pub(crate) const BUILT_IN_ONLY: &str =
     "built-in only; the user can forward more with /env or [agent.shell_env]";
 
 pub(crate) fn local_shell_environment(
-    config: &ShellEnvConfig,
-    secrets: Option<&SessionSecrets>,
+    mut overlay: Vec<(String, OsString)>,
     capture: Option<&OriginCapture>,
 ) -> ShellEnvironment {
-    let mut overlay = local_shell_overlay(config, secrets);
     if let Some(capture) = capture {
         capture.extend_overlay(&mut overlay);
     }

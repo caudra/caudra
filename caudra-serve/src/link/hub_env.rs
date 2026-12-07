@@ -31,7 +31,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use workcell_tool_contract::shell_env::MAX_SET_VALUE_BYTES;
 
-use super::hub_assignments::{NodeOutcome, change_variable};
+use super::hub_assignments::{
+    NodeOutcome, Outcome, Resource, change_variable, give_variable_in_turn,
+};
 use super::hub_credentials::{
     Failure, Granted, LEASE_FAILED, LEASE_NOT_ASSIGNED, LEASE_NOT_LEASABLE, LEASE_NOT_MANAGING,
     LEASE_TOO_LARGE, StoreError, managed_in, tenures, unreadable,
@@ -51,6 +53,7 @@ pub(crate) const HUB_ENV_ENTRIES_PATH: &str = "/api/hub-env/entries";
 pub(crate) const HUB_ENV_ENTRY_PATH: &str = "/api/hub-env/entries/{id}";
 pub(crate) const HUB_ENV_REVEAL_PATH: &str = "/api/hub-env/reveal";
 pub(crate) const HUB_ENV_HUB_USES_PATH: &str = "/api/hub-env/hub-uses/{name}";
+pub(crate) const HUB_ENV_KEEP_PATH: &str = "/api/hub-env/keep";
 /// Why a change names no entry the hub keeps.
 pub(crate) const UNKNOWN_VARIABLE_KIND: &str = "unknown_variable";
 pub(crate) const INVALID_NAME_KIND: &str = "invalid_name";
@@ -66,6 +69,9 @@ pub(crate) const CONFIG_BACKED_KIND: &str = "config_backed";
 pub(crate) const TOO_LARGE_KIND: &str = "too_large";
 pub(crate) const EMPTY_VALUE_KIND: &str = "empty_value";
 pub(crate) const TOO_MANY_KIND: &str = "too_many_entries";
+pub(crate) const KIND_MISMATCH_KIND: &str = "kind_mismatch";
+pub(crate) const HOLDERS_CHANGED_KIND: &str = "holders_changed";
+pub(crate) const NOT_KEPT_KIND: &str = "not_kept";
 pub(crate) const SECRET_KIND: &str = "secret";
 pub(crate) const REFERENCE_KIND: &str = "reference";
 /// Why a `pass` row lends nothing: it forwards the hub's own host variables.
@@ -89,7 +95,11 @@ const INVALID_VALUE: &str = "A value cannot hold a NUL character";
 const EMPTY_VALUE: &str = "A secret needs a value";
 const TOO_MANY: &str = "The hub keeps at most 256 entries of its own";
 const UNKNOWN_VARIABLE: &str = "The hub keeps no entry by that id";
+const KIND_MISMATCH: &str = "An entry's kind never changes. Add an entry of the other kind instead";
 const SECRET: &str = "A secret is never shown. Replace it to change it";
+const HOLDERS_CHANGED: &str =
+    "Which nodes hold this entry changed since it was read, so nothing was kept. Read it again";
+const NOT_KEPT: &str = "The node was not given the secret, so the hub kept nothing";
 const REFERENCE: &str =
     "This variable reads an {env:} or {file:} reference, which shows only as its text";
 
@@ -100,6 +110,7 @@ pub(crate) fn routes() -> Router<Arc<AppState>> {
         .route(HUB_ENV_ENTRY_PATH, patch(change).delete(remove))
         .route(HUB_ENV_REVEAL_PATH, post(reveal))
         .route(HUB_ENV_HUB_USES_PATH, put(use_on_hub))
+        .route(HUB_ENV_KEEP_PATH, post(keep))
 }
 
 /// One node's refusal of an entry, by the node's own code.
@@ -214,6 +225,43 @@ struct EntryChange {
     name: Option<String>,
     label: Option<String>,
     value: Option<String>,
+    /// The kind the client takes the entry for, refused unless it is the
+    /// entry's own, so a value meant as a secret never lands in a variable.
+    kind: Option<EntryKind>,
+}
+
+/// A secret a node's session asked for, kept on the hub for that node.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Kept {
+    node: String,
+    name: String,
+    value: String,
+    /// The label of the entry a new secret becomes.
+    label: Option<String>,
+    /// The entry of `name` the node holds, with every holder the user
+    /// confirmed, absent when the node holds none.
+    replace: Option<Replaced>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Replaced {
+    id: String,
+    holders: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[cfg_attr(test, derive(Deserialize))]
+pub(crate) struct KeptReply {
+    pub revision: String,
+    pub entry: ListedEntry,
+    /// The digest the node holds the kept value by once it reaches it.
+    pub digest: String,
+    /// What giving the node a new secret did, with the switch off the
+    /// entry it replaces.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub lent: Vec<NodeOutcome>,
 }
 
 #[derive(Deserialize)]
@@ -231,6 +279,11 @@ struct HubUse {
 enum EnvFailure {
     Refused(StatusCode, &'static str, &'static str),
     NameConflict(Vec<String>),
+    /// The node's entry of the name, or its holders, are not what the
+    /// keep confirmed: the node's entry now, and its holders.
+    HoldersChanged(Option<String>, Vec<String>),
+    /// The node was not given the kept secret, so the hub kept nothing.
+    NotKept(Vec<NodeOutcome>),
     Stale,
     Assignments(Failure),
     Unreadable(String),
@@ -243,6 +296,21 @@ impl IntoResponse for EnvFailure {
             Self::NameConflict(nodes) => (
                 StatusCode::CONFLICT,
                 Json(json!({ "error": NAME_CONFLICT, "kind": NAME_CONFLICT_KIND, "nodes": nodes })),
+            )
+                .into_response(),
+            Self::HoldersChanged(held, holders) => (
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "error": HOLDERS_CHANGED,
+                    "kind": HOLDERS_CHANGED_KIND,
+                    "held": held,
+                    "holders": holders,
+                })),
+            )
+                .into_response(),
+            Self::NotKept(lent) => (
+                StatusCode::CONFLICT,
+                Json(json!({ "error": NOT_KEPT, "kind": NOT_KEPT_KIND, "lent": lent })),
             )
                 .into_response(),
             Self::Stale => refused(StatusCode::PRECONDITION_FAILED, STALE, STALE_KIND),
@@ -344,45 +412,7 @@ async fn create(
         checked_name(&new.name)?;
         checked_label(&new.label)?;
         checked_value(new.kind, &new.value)?;
-        let id = LentVariableId::generate().to_string();
-        let secret = new.kind == EntryKind::Secret;
-        if secret {
-            links.lent_env.write_secret(&id, Some(&new.value))?;
-        }
-        let stored = StoredEntry {
-            id: id.clone(),
-            label: new.label.clone(),
-            name: new.name.clone(),
-            kind: new.kind,
-            value: (!secret).then(|| new.value.clone()),
-            updated_at: now_millis(),
-        };
-        let env = links.lent_env.read()?;
-        let saved = links.lent_env.save(expected, |file: &mut Stored| {
-            if file.entries.len() >= MAX_ENTRIES {
-                return Err(EnvFailure::Refused(
-                    StatusCode::CONFLICT,
-                    TOO_MANY_KIND,
-                    TOO_MANY,
-                ));
-            }
-            label_free(&env, &new.name, &new.label, None)?;
-            file.entries.push(stored.clone());
-            if new.use_on_hub {
-                file.hub_uses.insert(new.name.clone(), Some(id.clone()));
-            }
-            Ok(())
-        });
-        let revision = match saved {
-            Ok(revision) => revision,
-            Err(failure) => {
-                if secret && let Err(error) = links.lent_env.write_secret(&id, None) {
-                    tracing::warn!(%error, %id, "could not delete the secret of an entry that was not saved");
-                }
-                return Err(failure);
-            }
-        };
-        links.hub_credentials.lent_env_changed();
+        let (id, revision) = add_entry(links, expected, &new)?;
         tracing::info!(acting = ?principal.acting(), %id, name = %new.name, use_on_hub = new.use_on_hub, "added a shell variable the hub lends");
         let lent = change_variable(links, &principal, &id, &new.lend_to, &[])?;
         let entry = listed_one(links, &id)?;
@@ -394,6 +424,209 @@ async fn create(
         Ok(with_etag(&reply.revision.clone(), (StatusCode::CREATED, Json(reply))))
     })
     .await
+}
+
+/// Adds `new` to the store read at `expected`, a secret's value in a file
+/// of its own that no entry names until the save, and answers its id and
+/// the store's revision.
+fn add_entry(links: &LinkHub, expected: u64, new: &NewEntry) -> Result<(String, u64), EnvFailure> {
+    let id = LentVariableId::generate().to_string();
+    let file = match new.kind {
+        EntryKind::Secret => Some(links.lent_env.new_secret(&new.value)?),
+        EntryKind::Variable => None,
+    };
+    let stored = StoredEntry {
+        id: id.clone(),
+        label: new.label.clone(),
+        name: new.name.clone(),
+        kind: new.kind,
+        value: file.is_none().then(|| new.value.clone()),
+        file: file.clone(),
+        updated_at: now_millis(),
+    };
+    let env = links.lent_env.read()?;
+    let saved = links.lent_env.save(expected, |stored_file: &mut Stored| {
+        if stored_file.entries.len() >= MAX_ENTRIES {
+            return Err(EnvFailure::Refused(
+                StatusCode::CONFLICT,
+                TOO_MANY_KIND,
+                TOO_MANY,
+            ));
+        }
+        label_free(&env, &new.name, &new.label, None)?;
+        stored_file.entries.push(stored.clone());
+        if new.use_on_hub {
+            stored_file
+                .hub_uses
+                .insert(new.name.clone(), Some(id.clone()));
+        }
+        Ok(())
+    });
+    match saved {
+        Ok(revision) => {
+            links.hub_credentials.lending_changed();
+            Ok((id, revision))
+        }
+        Err(failure) => {
+            if let Some(file) = &file {
+                links.lent_env.drop_secret(file);
+            }
+            Err(failure)
+        }
+    }
+}
+
+/// Replaces the value of the secret entry `id`: the new value in a file of
+/// its own, the store pointed at it, then the old file deleted.
+fn replace_secret(
+    links: &LinkHub,
+    expected: u64,
+    id: &str,
+    value: &str,
+) -> Result<u64, EnvFailure> {
+    let new_file = links.lent_env.new_secret(value)?;
+    let mut old_file = None;
+    let saved = links.lent_env.save(expected, |file: &mut Stored| {
+        let stored = file
+            .entries
+            .iter_mut()
+            .find(|stored| stored.id == id)
+            .ok_or_else(unknown)?;
+        old_file = stored.file.replace(new_file.clone());
+        stored.updated_at = now_millis();
+        Ok::<(), EnvFailure>(())
+    });
+    let revision = match saved {
+        Ok(revision) => revision,
+        Err(failure) => {
+            links.lent_env.drop_secret(&new_file);
+            return Err(failure);
+        }
+    };
+    if let Some(old_file) = &old_file {
+        links.lent_env.drop_secret(old_file);
+    }
+    links.hub_credentials.lending_changed();
+    Ok(revision)
+}
+
+/// `POST /api/hub-env/keep`: keeps a secret a session on `node` asked for
+/// on the hub, for that node. It replaces the value of the secret entry of
+/// the name the node holds, which every holder `replace` confirmed then
+/// gets. A node that holds a variable or a config entry of the name is
+/// switched to a new secret entry instead, as is a node that holds none,
+/// so a secret never lands in a variable. The node's entry of the name and
+/// its holders are checked in the hub's granting turn, and refused with
+/// `holders_changed` once they differ from what `replace` names.
+async fn keep(
+    State(state): State<Arc<AppState>>,
+    Extension(principal): Extension<Principal>,
+    body: Bytes,
+) -> Response {
+    let Ok(kept) = serde_json::from_slice::<Kept>(&body) else {
+        return refused(StatusCode::BAD_REQUEST, INVALID_BODY, INVALID_BODY_KIND);
+    };
+    answered(&state, move |links| {
+        checked_name(&kept.name)?;
+        checked_value(EntryKind::Secret, &kept.value)?;
+        let _turn = links.granting();
+        let env = links.lent_env.read()?;
+        let holders = holders_of(links)?;
+        let held = holders
+            .iter()
+            .filter(|(_, holding)| holding.contains(&kept.node))
+            .filter_map(|(id, _)| env.entry(id))
+            .find(|entry| entry.name == kept.name);
+        let mut holding_now = held
+            .and_then(|entry| holders.get(&entry.id))
+            .cloned()
+            .unwrap_or_default();
+        holding_now.sort();
+        let confirmed = match (&kept.replace, held) {
+            (None, None) => true,
+            (Some(replace), Some(held)) => {
+                let mut named = replace.holders.clone();
+                named.sort();
+                replace.id == held.id && named == holding_now
+            }
+            _ => false,
+        };
+        if !confirmed {
+            let held_id = held.map(|entry| entry.id.clone());
+            return Err(EnvFailure::HoldersChanged(held_id, holding_now));
+        }
+        let in_place = held.filter(|entry| entry.kind() == EntryKind::Secret && !entry.config_backed());
+        let (id, revision, lent) = match in_place {
+            Some(entry) => {
+                let revision = replace_secret(links, env.revision, &entry.id, &kept.value)?;
+                (entry.id.clone(), revision, Vec::new())
+            }
+            None => {
+                let label = kept.label.clone().unwrap_or_default();
+                checked_label(&label)?;
+                let new = NewEntry {
+                    name: kept.name.clone(),
+                    label,
+                    kind: EntryKind::Secret,
+                    value: kept.value.clone(),
+                    lend_to: Vec::new(),
+                    use_on_hub: false,
+                };
+                let (id, revision) = add_entry(links, env.revision, &new)?;
+                let from = held.map(|entry| entry.id.as_str());
+                let lent = give_variable_in_turn(links, &principal, &id, &kept.node, from)?;
+                let given = lent.iter().any(|outcome| {
+                    outcome.outcome == Outcome::Assigned
+                        && matches!(&outcome.resource, Resource::Variable(given) if given.id == id)
+                });
+                if !given {
+                    forget_entry(links, &id);
+                    return Err(EnvFailure::NotKept(lent));
+                }
+                (id, revision, lent)
+            }
+        };
+        tracing::info!(acting = ?principal.acting(), %id, node = %kept.node, name = %kept.name, replaced = lent.is_empty(), "kept a secret on the hub for a node");
+        let env = links.lent_env.read()?;
+        let entry = env.entry(&id).ok_or_else(unknown)?;
+        let reply = KeptReply {
+            revision: revision.to_string(),
+            digest: env.digest(&links.auth, entry),
+            entry: listed_one(links, &id)?,
+            lent,
+        };
+        Ok(with_etag(&reply.revision.clone(), Json(reply)))
+    })
+    .await
+}
+
+/// Removes entry `id`, which no node holds, and its secret's file.
+fn forget_entry(links: &LinkHub, id: &str) {
+    let mut removed_file = None;
+    let forgotten = links
+        .lent_env
+        .read()
+        .map_err(EnvFailure::from)
+        .and_then(|env| {
+            links.lent_env.save(env.revision, |file: &mut Stored| {
+                removed_file = file
+                    .entries
+                    .iter()
+                    .find(|stored| stored.id == id)
+                    .and_then(|stored| stored.file.clone());
+                file.entries.retain(|stored| stored.id != id);
+                Ok::<(), EnvFailure>(())
+            })
+        });
+    match forgotten {
+        Ok(_) => {
+            if let Some(removed_file) = &removed_file {
+                links.lent_env.drop_secret(removed_file);
+            }
+            links.hub_credentials.lending_changed();
+        }
+        Err(_) => tracing::warn!(%id, "kept an entry no node was given, which a delete removes"),
+    }
 }
 
 /// `PATCH /api/hub-env/entries/{id}` with `If-Match`: renames, relabels, or
@@ -424,6 +657,13 @@ async fn change(
         let label = edit.label.clone().unwrap_or_else(|| entry.label.clone());
         checked_name(&name)?;
         checked_label(&label)?;
+        if edit.kind.is_some_and(|kind| kind != entry.kind()) {
+            return Err(EnvFailure::Refused(
+                StatusCode::CONFLICT,
+                KIND_MISMATCH_KIND,
+                KIND_MISMATCH,
+            ));
+        }
         if let Some(value) = &edit.value {
             checked_value(entry.kind(), value)?;
         }
@@ -435,7 +675,12 @@ async fn change(
         }
         let renamed = (name != entry.name).then(|| entry.name.clone());
         let secret = entry.kind() == EntryKind::Secret;
-        let revision = links.lent_env.save(expected, |file: &mut Stored| {
+        let new_file = match edit.value.as_deref().filter(|_| secret) {
+            Some(value) => Some(links.lent_env.new_secret(value)?),
+            None => None,
+        };
+        let mut old_file = None;
+        let saved = links.lent_env.save(expected, |file: &mut Stored| {
             label_free(&env, &name, &label, Some(&id))?;
             let stored = file
                 .entries
@@ -447,6 +692,9 @@ async fn change(
             if let Some(value) = edit.value.as_ref().filter(|_| !secret) {
                 stored.value = Some(value.clone());
             }
+            if let Some(new_file) = &new_file {
+                old_file = stored.file.replace(new_file.clone());
+            }
             stored.updated_at = now_millis();
             if let Some(old) = &renamed
                 && file.hub_uses.get(old) == Some(&Some(id.clone()))
@@ -454,11 +702,20 @@ async fn change(
                 file.hub_uses.remove(old);
             }
             Ok::<(), EnvFailure>(())
-        })?;
-        if let Some(value) = edit.value.as_deref().filter(|_| secret) {
-            links.lent_env.write_secret(&id, Some(value))?;
+        });
+        let revision = match saved {
+            Ok(revision) => revision,
+            Err(failure) => {
+                if let Some(new_file) = &new_file {
+                    links.lent_env.drop_secret(new_file);
+                }
+                return Err(failure);
+            }
+        };
+        if let Some(old_file) = &old_file {
+            links.lent_env.drop_secret(old_file);
         }
-        links.hub_credentials.lent_env_changed();
+        links.hub_credentials.lending_changed();
         tracing::info!(acting = ?principal.acting(), %id, %name, renamed = renamed.is_some(), replaced = edit.value.is_some(), "changed a shell variable the hub lends");
         let reply = EntryReply {
             revision: revision.to_string(),
@@ -488,20 +745,22 @@ async fn remove(
         if entry.config_backed() {
             return Err(config_backed());
         }
-        let secret = entry.kind() == EntryKind::Secret;
+        let mut removed_file = None;
         let revision = links.lent_env.save(expected, |file: &mut Stored| {
+            removed_file = file
+                .entries
+                .iter()
+                .find(|stored| stored.id == id)
+                .and_then(|stored| stored.file.clone());
             file.entries.retain(|stored| stored.id != id);
-            for chosen in file.hub_uses.values_mut() {
-                if chosen.as_deref() == Some(id.as_str()) {
-                    *chosen = None;
-                }
-            }
+            file.hub_uses
+                .retain(|_, chosen| chosen.as_deref() != Some(id.as_str()));
             Ok::<(), EnvFailure>(())
         })?;
-        if secret {
-            links.lent_env.write_secret(&id, None)?;
+        if let Some(removed_file) = &removed_file {
+            links.lent_env.drop_secret(removed_file);
         }
-        links.hub_credentials.lent_env_changed();
+        links.hub_credentials.lending_changed();
         tracing::info!(acting = ?principal.acting(), %id, "removed a shell variable the hub lends");
         let holders = holders_of(links)?.remove(&id).unwrap_or_default();
         let withdrawn = change_variable(links, &principal, &id, &[], &holders)?;
@@ -831,4 +1090,17 @@ fn may_lend(
     }
     let value = env.resolve(found).map_err(|_| LEASE_NOT_LEASABLE)?;
     Ok((tenure, value))
+}
+
+#[cfg(test)]
+mod tests {
+    use test_case::test_case;
+
+    use super::{MAX_ENTRIES, MAX_SET_VALUE_BYTES, TOO_LARGE, TOO_MANY};
+
+    #[test_case(TOO_LARGE, MAX_SET_VALUE_BYTES ; "too_large")]
+    #[test_case(TOO_MANY, MAX_ENTRIES ; "too_many")]
+    fn a_limit_message_names_its_limit(message: &str, limit: usize) {
+        assert!(message.contains(&limit.to_string()), "{message}");
+    }
 }

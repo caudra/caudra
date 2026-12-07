@@ -19,7 +19,13 @@ pub struct Redactor {
 
 impl Redactor {
     pub fn hide(&mut self, secret: &str, shown: &str) {
-        if secret.is_empty() || secret == shown {
+        if secret.is_empty()
+            || secret == shown
+            || self
+                .hidden
+                .iter()
+                .any(|(hidden, replaced)| hidden == secret && replaced == shown)
+        {
             return;
         }
         let at = self

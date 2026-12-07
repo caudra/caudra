@@ -5,7 +5,9 @@
 //! missing file, which would fail the config load.
 
 use std::collections::BTreeMap;
+use std::fs;
 use std::path::Path;
+use std::time::SystemTime;
 
 use caudra_config::interpolation::FILE_OPEN;
 use caudra_config::shell_env::{GlobalShellEnvFile, ShellEnvEdit};
@@ -60,11 +62,22 @@ pub fn remember(
     name: &str,
     foreign: ForeignEntry,
 ) -> Result<(), SecretError> {
+    remember_against(secrets, &GlobalShellEnvFile::load(config)?, name, foreign)
+}
+
+/// [`remember`] against `file` as it was read, so the config changes only while it still holds
+/// what the caller checked.
+pub fn remember_against(
+    secrets: &SessionSecrets,
+    file: &GlobalShellEnvFile,
+    name: &str,
+    foreign: ForeignEntry,
+) -> Result<(), SecretError> {
     check_name(name)?;
     let value = secrets
         .value(name)
         .ok_or_else(|| SecretError::NotFound(name.to_owned()))?;
-    save_remembered(secrets.state_dir(), config, name, &value, foreign)?;
+    save_remembered_against(secrets.state_dir(), file, name, &value, foreign)?;
     secrets.note_remembered(name);
     secrets.remove(name)?;
     Ok(())
@@ -80,26 +93,61 @@ pub fn save_remembered(
     value: &SecretValue,
     foreign: ForeignEntry,
 ) -> Result<(), SecretError> {
+    save_remembered_against(
+        state_dir,
+        &GlobalShellEnvFile::load(config)?,
+        name,
+        value,
+        foreign,
+    )
+}
+
+/// [`save_remembered`] against `file` as it was read: the `set` reference commits only while the
+/// config still holds what the caller checked. When it does not, the file goes again, unless
+/// another writer replaced it or the config now references it.
+pub fn save_remembered_against(
+    state_dir: &StateDir,
+    file: &GlobalShellEnvFile,
+    name: &str,
+    value: &SecretValue,
+    foreign: ForeignEntry,
+) -> Result<(), SecretError> {
     check_name(name)?;
     value.check()?;
     let reference = remembered_reference(state_dir, name)?;
-    let file = GlobalShellEnvFile::load(config)?;
     let current = file.set().get(name);
     let owned = current == Some(&reference);
     if current.is_some() && !owned && foreign == ForeignEntry::Refuse {
         return Err(SecretError::ForeignEntry(name.to_owned()));
     }
     save_remembered_secret(state_dir, name, value.expose())?;
+    let written = modified(state_dir, name);
     if !owned
         && let Err(error) = file.apply(ShellEnvEdit::SetValue {
             name: name.to_owned(),
-            value: reference,
+            value: reference.clone(),
         })
     {
-        delete_remembered_secret(state_dir, name)?;
+        let referenced = GlobalShellEnvFile::load(file.path())
+            .is_ok_and(|now| now.set().get(name) == Some(&reference));
+        let still_ours = !referenced
+            && written.is_some()
+            && modified(state_dir, name) == written
+            && load_remembered_secret(state_dir, name)?.as_deref() == Some(value.expose());
+        if still_ours {
+            delete_remembered_secret(state_dir, name)?;
+        }
         return Err(error.into());
     }
     Ok(())
+}
+
+/// When the remembered file of `name` was last written, `None` without one.
+fn modified(state_dir: &StateDir, name: &str) -> Option<SystemTime> {
+    let path = remembered_path(state_dir, name).ok()?;
+    fs::symlink_metadata(path)
+        .and_then(|metadata| metadata.modified())
+        .ok()
 }
 
 /// Moves the remembered `name` back to this session alone, with a fresh lifetime: the vault gets
@@ -177,7 +225,16 @@ pub fn delete_remembered(
     config: &Path,
     name: &str,
 ) -> Result<(), SecretError> {
-    let file = GlobalShellEnvFile::load(config)?;
+    delete_remembered_against(state_dir, &GlobalShellEnvFile::load(config)?, name)
+}
+
+/// [`delete_remembered`] against `file` as it was read, so the config changes only while it
+/// still holds what the caller checked.
+pub fn delete_remembered_against(
+    state_dir: &StateDir,
+    file: &GlobalShellEnvFile,
+    name: &str,
+) -> Result<(), SecretError> {
     let referenced = is_remembered(state_dir, file.set(), name);
     if referenced {
         file.apply(ShellEnvEdit::RemoveValue(name.to_owned()))?;
@@ -203,6 +260,7 @@ mod tests {
     use crate::secrets::SecretVaults;
 
     const NAME: &str = "CLOUDFLARE_API_TOKEN";
+    const OTHER_NAME: &str = "HCLOUD_TOKEN";
     const VALUE: &str = "secret-canary-4711";
     const REPLACED: &str = "secret-canary-0815";
     const FOREIGN: &str = "configured-elsewhere";
@@ -533,5 +591,58 @@ mod tests {
         assert!(matches!(saved, Err(SecretError::ForeignEntry(name)) if name == NAME));
         assert_eq!(fixture.set_entry().as_deref(), Some(FOREIGN));
         assert!(!is_remembered_secret(fixture.state_dir(), NAME));
+    }
+
+    #[test]
+    fn a_save_against_a_config_changed_since_it_was_read_saves_nothing() {
+        let fixture = Fixture::new(None);
+        let read = GlobalShellEnvFile::load(&fixture.config).unwrap();
+        read.apply(ShellEnvEdit::SetValue {
+            name: OTHER_NAME.to_owned(),
+            value: FOREIGN.to_owned(),
+        })
+        .unwrap();
+
+        let saved = save_remembered_against(
+            fixture.state_dir(),
+            &read,
+            NAME,
+            &SecretValue::new(VALUE.to_owned()),
+            ForeignEntry::Refuse,
+        );
+
+        assert!(saved.is_err());
+        assert_eq!(fixture.set_entry(), None);
+        assert!(!is_remembered_secret(fixture.state_dir(), NAME));
+    }
+
+    #[test]
+    fn a_losing_save_keeps_the_file_the_winners_reference_reads() {
+        let fixture = Fixture::new(None);
+        let read = GlobalShellEnvFile::load(&fixture.config).unwrap();
+        let value = |text: &str| SecretValue::new(text.to_owned());
+        save_remembered(
+            fixture.state_dir(),
+            &fixture.config,
+            NAME,
+            &value(VALUE),
+            ForeignEntry::Refuse,
+        )
+        .unwrap();
+
+        let lost = save_remembered_against(
+            fixture.state_dir(),
+            &read,
+            NAME,
+            &value(REPLACED),
+            ForeignEntry::Refuse,
+        );
+
+        assert!(lost.is_err());
+        assert_eq!(
+            fixture.set_entry(),
+            Some(remembered_reference(fixture.state_dir(), NAME).unwrap())
+        );
+        assert!(fixture.loaded().is_some());
     }
 }

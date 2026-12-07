@@ -47,8 +47,8 @@ path = "caudra-serve/src/link/lent_env.rs"
 const = "LENT_ENV_VERSION"
 # v1 lists the hub's lendable shell variables and secrets by id, label and
 # name, with each literal or reference as written and no secret value, which
-# owner-only files beside it hold, and the entry the hub's own shells use per
-# name.
+# owner-only files beside it hold under the name each entry gives, and the
+# entry the hub's own shells use per name.
 kind = "record"
 
 [[tracked]]

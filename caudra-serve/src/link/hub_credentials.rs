@@ -534,10 +534,11 @@ impl HubCredentialsStore {
             .wrapping_add(self.mcp_generation.load(Ordering::SeqCst))
     }
 
-    /// Moves every node on after the hub's own MCP servers changed, so a
-    /// lease authorized before is checked again before it goes, and wakes
-    /// each link to tell its node what it may use now.
-    pub(crate) fn mcp_servers_changed(&self) {
+    /// Moves every node on after the hub's own MCP servers or the shell
+    /// variables it lends changed, so a lease authorized before is checked
+    /// again before it goes, and wakes each link to tell its node what it
+    /// may use now.
+    pub(crate) fn lending_changed(&self) {
         {
             let _writing = self.writing();
             self.mcp_generation.fetch_add(1, Ordering::SeqCst);
@@ -545,10 +546,29 @@ impl HubCredentialsStore {
         self.changed.send_modify(|_| {});
     }
 
-    /// Moves every node on after the hub's lent shell variables changed,
-    /// as a change to its MCP servers does.
-    pub(crate) fn lent_env_changed(&self) {
-        self.mcp_servers_changed();
+    /// Takes the hub's shell variable `entry` off every node that holds it,
+    /// whatever its tenure, answering those nodes.
+    pub(crate) fn withdraw_variable(&self, entry: &str) -> Result<Vec<String>, StoreError> {
+        let mut withdrawn = Vec::new();
+        let writing = self.writing();
+        let saved = self.save(&writing, |stored| {
+            withdrawn.clear();
+            for (node, given) in &mut stored.nodes {
+                if given.variables.iter().any(|held| held == entry) {
+                    given.variables.retain(|held| held != entry);
+                    withdrawn.push(node.clone());
+                }
+            }
+            (!withdrawn.is_empty()).then_some(())
+        })?;
+        for node in &withdrawn {
+            self.moved_on(node);
+            self.grants().retain(|(holder, granted), _| {
+                holder != node || *granted != Granted::Variable(entry.to_owned())
+            });
+        }
+        self.announce(saved);
+        Ok(withdrawn)
     }
 
     fn moved_on(&self, id: &str) {

@@ -61,9 +61,10 @@ With [`caudra serve`](/docs/serve/#node-env-and-secrets), each machine's **Env &
 A hub that [manages](/docs/serve/#manage-a-node) other machines can lend them variables and secrets. The hub keeps them as entries, each with a label, a variable name, a kind, and a value or a reference. Several entries may share a name, such as `prod` and `staging` for `AWS_PROFILE`, and each one has its own list of nodes. A node holds at most one entry per name, so giving it another entry of that name switches it. [Hub env and secrets](/docs/serve/#hub-env-and-secrets) says how to manage them.
 
 - The hub's own `[agent.shell_env] set` entries and remembered secrets are entries too, labelled with their name. A `pass` pattern is never lent.
+- The hub reads an entry's references, not the node. `{env:NAME}` lends the value `NAME` has in the environment of the hub's `caudra serve`.
 - The node's own value wins. Its `pass`, `set`, and secrets all take precedence over a lent value of the same name, and its **Env & secrets** tab marks the lent entry as overridden.
 - The node holds a lent value in memory only, never in a file. It drops the value when the link ends, when you take the entry back, or when the hub deletes it. A command already running keeps the value it started with.
-- Shell output hides a lent value as `${NAME}` when its kind is secret, or when it comes from a reference, which the hub reads again each time it lends it. A literal variable shows as written.
+- Shell output hides a lent value as `${NAME}` when its kind is secret, or when it comes from a reference, which the hub reads again each time it lends it. A literal variable shows as written. A value that mixes literal text with a reference counts as a secret.
 - Lent values reach shell commands and the commands [pstack's scripts](/docs/code/#pstack-scripts) run. A node's `{env:NAME}` references in its MCP or provider config never see them.
 - `execution_environment` lists `NAME (lent by hub: <label>)`, or marks the entry unavailable while the link is down.
 
@@ -75,7 +76,7 @@ Secrets reach only shell commands that run on this machine.
 
 - [Headless runs](/docs/headless/), such as `caudra -p`, have no card to show, so Caudra refuses the request.
 - Over [ACP](/docs/acp/#permissions-and-questions), a client that supports form elicitation gets a form with the value field marked `caudra/masked` in its `_meta`, and a choice between this session and all sessions. A client that reads the mark masks the field. A client without form elicitation gets a refusal. ACP has no `/secrets`.
-- In the [web UI](/docs/serve/#chat), the card offers the same choices. For a session on a node the hub manages, it adds **Keep it on the hub**, which saves the value as a hub entry and lends it to that node, as [Hub env and secrets](/docs/serve/#hub-env-and-secrets) describes.
+- In the [web UI](/docs/serve/#chat), the card offers the same choices. For a session on a node the hub manages, it adds **Keep it on the hub**, which saves the value as a secret entry on the hub and lends it to that node, as [Hub env and secrets](/docs/serve/#hub-env-and-secrets) describes.
 - [Autopilot](/docs/permissions/#autopilot) never answers the card for you.
 
 ## What this protects

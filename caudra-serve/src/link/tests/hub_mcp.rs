@@ -698,7 +698,7 @@ fn a_server_the_hub_removes_withdraws_a_bound_call_while_its_providers_do_not_lo
 
     write_mcp(HUB_MCP_FILE.get().unwrap(), "");
     let links = lent.linked.rig.hub.server.links().unwrap();
-    links.hub_credentials().mcp_servers_changed();
+    links.hub_credentials().lending_changed();
     lent.until(NEVER_DROPPED, |source| source.is_none());
 
     let called = future::block_on(bound.call(&json!({}), &CallScope::none()));

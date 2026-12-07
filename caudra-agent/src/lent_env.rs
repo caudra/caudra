@@ -43,11 +43,12 @@ pub struct LentEntry {
     pub kind: LentKind,
 }
 
-/// A variable the hub lends now, with its value.
+/// A variable the hub lends now, with its value and the hub's digest of the entry it came from.
 #[derive(Debug, Clone)]
 pub struct LentVariable {
     pub entry: LentEntry,
     pub value: SecretValue,
+    pub digest: String,
 }
 
 /// Why an entry the hub lends gives shell commands nothing.
@@ -63,6 +64,8 @@ pub enum Withheld {
 pub struct WithheldVariable {
     pub entry: LentEntry,
     pub reason: Withheld,
+    /// The hub's digest of the entry as listed when it was withheld.
+    pub digest: String,
 }
 
 /// What the managing hub lends now: the values held, and the entries it lends that give none.
@@ -300,6 +303,7 @@ fn screened(lent: LentVariables) -> LentVariables {
             Some(reason) => screened.withheld.push(WithheldVariable {
                 entry: variable.entry,
                 reason: Withheld::Refused(reason),
+                digest: variable.digest,
             }),
             None => screened.held.push(variable),
         }
@@ -321,6 +325,7 @@ pub(crate) mod tests {
     pub(crate) const PROD_ID: &str = "env_prod";
     const STAGING_ID: &str = "env_staging";
     pub(crate) const PROD_LABEL: &str = "prod";
+    pub(crate) const PROD_DIGEST: &str = "prod-digest";
     const STAGING_LABEL: &str = "staging";
 
     pub(crate) fn entry(name: &str, id: &str, label: &str) -> LentEntry {
@@ -336,6 +341,7 @@ pub(crate) mod tests {
         LentVariable {
             entry: entry(name, PROD_ID, PROD_LABEL),
             value: SecretValue::new(value.to_owned()),
+            digest: PROD_DIGEST.to_owned(),
         }
     }
 
@@ -377,6 +383,7 @@ pub(crate) mod tests {
         let staging = LentVariable {
             entry: entry(NAME, STAGING_ID, STAGING_LABEL),
             value: SecretValue::new(OTHER_VALUE.to_owned()),
+            digest: PROD_DIGEST.to_owned(),
         };
 
         let layer = HubLayer::new(lent(vec![held(NAME, VALUE), staging]), BTreeMap::new());

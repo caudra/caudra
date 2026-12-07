@@ -201,7 +201,7 @@ impl PermissionAuthorityLease for WorkcellAuthorityLease<'_> {
             .ok_or_else(|| unavailable(NO_TEMPLATE))?;
         let input = json!({"command": source.command, "workdir": workdir});
         let (_, prepared) = self.prepare(authority, &input)?;
-        let PreparedExecution::Shell(_, shell) = prepared.execution else {
+        let PreparedExecution::Shell(_, shell, _) = prepared.execution else {
             return Err(unavailable(NO_TEMPLATE));
         };
         let program = shell.bash_program().map_err(|_| unavailable(NO_TEMPLATE))?;
@@ -563,7 +563,7 @@ pub(super) fn local_plan_access(
     execution: Option<&PreparedExecution>,
 ) -> PlanModeAccess {
     match (input, execution) {
-        (Input::Shell(_), Some(PreparedExecution::Shell(_, shell))) => shell_plan_access(shell),
+        (Input::Shell(_), Some(PreparedExecution::Shell(_, shell, _))) => shell_plan_access(shell),
         (Input::Shell(_), _) => PlanModeAccess::Refused,
         (Input::Environment, _) => PlanModeAccess::Prompted,
         _ => PlanModeAccess::Standard,
@@ -604,6 +604,7 @@ async fn prepare_example(
             shell_prepared(
                 groups.shell,
                 shell,
+                Arc::default(),
                 &project,
                 &ReadRoots::project(&project),
                 Some(&raw),

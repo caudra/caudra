@@ -18,7 +18,8 @@ use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
 use caudra_agent::env_report::{EnvReport, Forwarding, HostVariable, forwarding, host_environment};
 use caudra_agent::secrets::scope::{
-    ForeignEntry, delete_remembered, remember, remembered_names, save_remembered,
+    ForeignEntry, delete_remembered_against, remember_against, remembered_names,
+    save_remembered_against,
 };
 use caudra_agent::secrets::{SecretError, SecretValue, SecretVaults};
 use caudra_config::atomic_file::{AtomicFileError, Locking};
@@ -39,6 +40,7 @@ use super::settings::{
     NO_CONFIG_DIRECTORY_KIND, WRITE_FAILED_KIND, etag, unloaded,
 };
 use super::{ManageGuard, ManageRefusal};
+use crate::link::{HubCredentialsStore, config_id};
 use crate::node::NodeState;
 use crate::precondition::{STALE_KIND, if_match, refused, with_etag};
 
@@ -418,12 +420,21 @@ async fn edit(
         .filter_map(Op::audited)
         .map(str::to_owned)
         .collect();
+    let lending = state.hub_lending.clone();
     let response = blocking(move || {
         let file = load_at(&path, &expected)?;
         let edits = checked(&file, &state_dir, ops)?;
+        let unset: Vec<String> = edits
+            .iter()
+            .filter_map(|edit| match edit {
+                ShellEnvEdit::RemoveValue(name) => Some(name.clone()),
+                _ => None,
+            })
+            .collect();
         let committed = guard
             .commit(|| file.apply_all(edits, Locking::Required))
             .map_err(Refusal::from)??;
+        withdraw(lending.as_deref(), &unset);
         Ok(written(&committed))
     })
     .await;
@@ -600,15 +611,36 @@ fn foreign(replace: bool) -> ForeignEntry {
     }
 }
 
-/// Runs `change` for the secret `name` under `guard`, after checking `If-Match` when
-/// `revision_required`, and answers the file's revision then.
+/// Takes the hub's own config entry of each of `names`, gone from its config, off every node it
+/// lent it to, so a value set under the name later never reaches them unasked.
+fn withdraw(lending: Option<&HubCredentialsStore>, names: &[String]) {
+    let Some(lending) = lending else {
+        return;
+    };
+    for name in names {
+        match lending.withdraw_variable(&config_id(name)) {
+            Ok(nodes) if nodes.is_empty() => {}
+            Ok(nodes) => {
+                tracing::info!(%name, nodes = nodes.len(), "took a deleted config variable off the nodes it was lent to");
+                lending.lending_changed();
+            }
+            Err(error) => {
+                tracing::warn!(%name, %error, "a deleted config variable stays assigned to the nodes it was lent to");
+            }
+        }
+    }
+}
+
+/// Runs `change` for the secret `name` under `guard` against the config as checked: at the
+/// `If-Match` revision when `revision_required`, so the change commits only while the config
+/// still holds it, else as it stands. Answers the file's revision then.
 async fn secret_change(
     state: &NodeState,
     guard: ManageGuard,
     headers: &HeaderMap,
     name: &str,
     revision_required: bool,
-    change: impl FnOnce(&Path, &StateDir) -> Result<(), SecretError> + Send + 'static,
+    change: impl FnOnce(&GlobalShellEnvFile, &StateDir) -> Result<(), SecretError> + Send + 'static,
 ) -> Response {
     let expected = match revision_required.then(|| if_match(headers)).transpose() {
         Ok(expected) => expected.map(str::to_owned),
@@ -619,11 +651,12 @@ async fn secret_change(
         Err(refusal) => return refusal.into_response(),
     };
     let response = blocking(move || {
-        if let Some(expected) = &expected {
-            load_at(&path, expected)?;
-        }
+        let file = match &expected {
+            Some(expected) => load_at(&path, expected)?,
+            None => GlobalShellEnvFile::load(&path)?,
+        };
         guard
-            .commit(|| change(&path, &state_dir))
+            .commit(|| change(&file, &state_dir))
             .map_err(Refusal::from)??;
         Ok(written(&GlobalShellEnvFile::load(&path)?))
     })
@@ -655,9 +688,9 @@ async fn save_secret(
         &headers,
         &name,
         remembered,
-        move |path, state_dir| match scope {
+        move |file, state_dir| match scope {
             Scope::Remembered => {
-                save_remembered(state_dir, path, &saving, &value, foreign(replace))
+                save_remembered_against(state_dir, file, &saving, &value, foreign(replace))
             }
             Scope::Session(session) => {
                 let secrets = SecretVaults::for_session(state_dir, session);
@@ -682,14 +715,19 @@ async fn delete_secret(
     };
     let deleting = name.clone();
     let remembered = matches!(scope, Scope::Remembered);
+    let lending = state.hub_lending.clone();
     secret_change(
         &state,
         guard,
         &headers,
         &name,
         remembered,
-        move |path, state_dir| match scope {
-            Scope::Remembered => delete_remembered(state_dir, path, &deleting),
+        move |file, state_dir| match scope {
+            Scope::Remembered => {
+                delete_remembered_against(state_dir, file, &deleting)?;
+                withdraw(lending.as_deref(), &[deleting]);
+                Ok(())
+            }
             Scope::Session(session) => {
                 match SecretVaults::for_session(state_dir, session).remove(&deleting)? {
                     true => Ok(()),
@@ -729,9 +767,9 @@ async fn move_secret(
         &headers,
         &name,
         true,
-        move |path, state_dir| {
+        move |file, state_dir| {
             let secrets = SecretVaults::for_session(state_dir, session);
-            remember(&secrets, path, &moving, foreign(replace))
+            remember_against(&secrets, file, &moving, foreign(replace))
         },
     )
     .await
@@ -770,7 +808,7 @@ mod tests {
     use std::env;
     use std::fs;
 
-    use caudra_agent::secrets::scope::remembered_reference;
+    use caudra_agent::secrets::scope::{remembered_reference, save_remembered};
     use caudra_config::config_file::{CONFIG_FILE, CONFIG_VERSION};
     use caudra_storage::secrets::remembered_path;
     use http::Method;

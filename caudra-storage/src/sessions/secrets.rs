@@ -10,6 +10,7 @@ use std::io::{ErrorKind, Write};
 #[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -26,10 +27,15 @@ use crate::{StateDir, StorageError, durable_rename, sync_parent_dir};
 pub const SESSION_SECRETS_DIR: &str = "secrets";
 pub const REMEMBERED_SECRETS_DIR: &str = "secrets";
 const PARTIAL_SUFFIX: &str = ".partial";
+/// How old a partial write is before a sweep takes it for one a crash left, far past the time any
+/// write of a secret file takes.
+const ABANDONED_PARTIAL_AGE: Duration = Duration::from_secs(10 * 60);
 #[cfg(unix)]
 const SECRETS_DIR_MODE: u32 = 0o700;
 const MAX_SECRET_FILE_BYTES: usize = 64 * 1024;
 const INVALID_NAME: &str = "a secret name holds only ASCII letters, digits and _";
+
+static PARTIAL_WRITES: AtomicU64 = AtomicU64::new(0);
 
 /// One session secret as its file holds it. No `Debug`, so it cannot reach a log.
 #[derive(Serialize, Deserialize)]
@@ -56,46 +62,94 @@ pub fn remembered_path(state_dir: &StateDir, name: &str) -> Result<PathBuf, Stor
     Ok(remembered_secrets_dir(state_dir).join(checked(name)?))
 }
 
-/// The session's secrets saved within `ttl`. Expired files and the partial writes a crash left
-/// behind are deleted. A file that cannot be read is skipped with a warning, never fatal.
+/// The session's secrets as their files hold them, expired ones included, deleting nothing, so
+/// any process may read them while another writes. A file that cannot be read is skipped with a
+/// warning, never fatal.
 pub fn load_session_secrets(
     state_dir: &StateDir,
     session_id: SessionId,
-    ttl: Duration,
 ) -> Result<BTreeMap<String, StoredSecret>, StorageError> {
-    let directory = session_secrets_dir(state_dir, session_id);
-    let entries = match fs::read_dir(&directory) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(BTreeMap::new()),
-        Err(error) => return Err(error.into()),
-    };
-    let oldest = now_millis().saturating_sub(ttl.as_millis().try_into().unwrap_or(u64::MAX));
     let mut secrets = BTreeMap::new();
-    for entry in entries {
-        let path = entry?.path();
-        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
-            continue;
-        };
-        if name.ends_with(PARTIAL_SUFFIX) {
-            remove_if_present(&path)?;
-            continue;
-        }
-        let name = name.to_owned();
-        let stored = match read_secret(&path) {
-            Ok(Some(stored)) => stored,
-            Ok(None) => continue,
+    for (name, path) in secret_files(&session_secrets_dir(state_dir, session_id))? {
+        match read_secret(&path) {
+            Ok(Some(stored)) => {
+                secrets.insert(name, stored);
+            }
+            Ok(None) => {}
             Err(error) => {
                 warn!(session = %session_id, %name, %error, "skipped an unreadable session secret");
-                continue;
             }
-        };
-        if stored.saved_at < oldest {
-            remove_if_present(&path)?;
-            continue;
         }
-        secrets.insert(name, stored);
     }
     Ok(secrets)
+}
+
+/// Deletes the session's secrets saved before `ttl` and the partial writes a crash left behind,
+/// for the session that opens them. A file is deleted only while it still holds an expired
+/// secret when read just before, and a partial write only once older than any write takes, so
+/// another process's save survives.
+pub fn sweep_session_secrets(
+    state_dir: &StateDir,
+    session_id: SessionId,
+    ttl: Duration,
+) -> Result<(), StorageError> {
+    let directory = session_secrets_dir(state_dir, session_id);
+    let oldest = now_millis().saturating_sub(ttl.as_millis().try_into().unwrap_or(u64::MAX));
+    for (_, path) in secret_files(&directory)? {
+        if read_secret(&path)
+            .is_ok_and(|stored| stored.is_some_and(|stored| stored.saved_at < oldest))
+        {
+            remove_if_present(&path)?;
+        }
+    }
+    for path in partial_writes(&directory)? {
+        let abandoned = fs::symlink_metadata(&path)
+            .and_then(|metadata| metadata.modified())
+            .is_ok_and(|modified| {
+                modified
+                    .elapsed()
+                    .is_ok_and(|age| age >= ABANDONED_PARTIAL_AGE)
+            });
+        if abandoned {
+            remove_if_present(&path)?;
+        }
+    }
+    Ok(())
+}
+
+/// The secret files of `directory` by name, partial writes and other names left out.
+fn secret_files(directory: &Path) -> Result<Vec<(String, PathBuf)>, StorageError> {
+    Ok(directory_entries(directory)?
+        .into_iter()
+        .filter_map(|path| {
+            let name = path.file_name()?.to_str()?.to_owned();
+            checked(&name).ok()?;
+            Some((name, path))
+        })
+        .collect())
+}
+
+fn partial_writes(directory: &Path) -> Result<Vec<PathBuf>, StorageError> {
+    Ok(directory_entries(directory)?
+        .into_iter()
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.ends_with(PARTIAL_SUFFIX))
+        })
+        .collect())
+}
+
+fn directory_entries(directory: &Path) -> Result<Vec<PathBuf>, StorageError> {
+    let entries = match fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error.into()),
+    };
+    entries
+        .map(|entry| Ok(entry?.path()))
+        .collect::<Result<_, std::io::Error>>()
+        .map_err(StorageError::from)
 }
 
 /// A session secret by name, never by value.
@@ -227,7 +281,8 @@ fn read_secret(path: &Path) -> Result<Option<StoredSecret>, StorageError> {
         .transpose()
 }
 
-/// Creates `<name>.partial` beside the target without following a link, then renames it over.
+/// Creates a partial write of this writer's own beside the target without following a link, then
+/// renames it over, so writers in other processes never touch each other's.
 pub(crate) fn write_private(
     directory: &Path,
     name: &str,
@@ -235,8 +290,11 @@ pub(crate) fn write_private(
 ) -> Result<(), StorageError> {
     private_directory(directory)?;
     let target = directory.join(name);
-    let partial = directory.join(format!("{name}{PARTIAL_SUFFIX}"));
-    remove_if_present(&partial)?;
+    let writer = PARTIAL_WRITES.fetch_add(1, Ordering::Relaxed);
+    let partial = directory.join(format!(
+        "{name}.{}-{writer}{PARTIAL_SUFFIX}",
+        std::process::id()
+    ));
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -279,6 +337,8 @@ mod tests {
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
+    use std::time::SystemTime;
+
     use tempfile::TempDir;
     use test_case::test_case;
 
@@ -289,6 +349,9 @@ mod tests {
     const REPLACED: &str = "secret-canary-0815";
     const TTL: Duration = Duration::from_secs(60);
     const EXPIRED_AGE_MS: u64 = 120_000;
+    const OTHER_NAME: &str = "HCLOUD_TOKEN";
+    const ABANDONED_WRITER: &str = "4242-0";
+    const IN_FLIGHT_WRITER: &str = "4343-0";
     #[cfg(unix)]
     const FILE_MODE: u32 = 0o600;
     #[cfg(unix)]
@@ -318,7 +381,7 @@ mod tests {
         save_session_secret(&state, id, NAME, &stored(VALUE, now_millis())).unwrap();
         save_session_secret(&state, id, NAME, &stored(REPLACED, now_millis())).unwrap();
 
-        let loaded = load_session_secrets(&state, id, TTL).unwrap();
+        let loaded = load_session_secrets(&state, id).unwrap();
 
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[NAME].value, REPLACED);
@@ -340,31 +403,65 @@ mod tests {
         }
     }
 
+    /// A partial write named as another process's would be.
+    fn partial(directory: &Path, writer: &str, age: Duration) -> PathBuf {
+        let partial = directory.join(format!("{NAME}.{writer}{PARTIAL_SUFFIX}"));
+        fs::write(&partial, VALUE).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&partial)
+            .unwrap()
+            .set_modified(SystemTime::now() - age)
+            .unwrap();
+        partial
+    }
+
     #[test]
-    fn loading_deletes_expired_files_and_partial_writes() {
+    fn loading_deletes_nothing_and_keeps_expired_secrets() {
         let (_temp, state, id) = state();
         let expired = now_millis() - EXPIRED_AGE_MS;
         save_session_secret(&state, id, NAME, &stored(VALUE, expired)).unwrap();
         let directory = session_secrets_dir(&state, id);
-        let partial = directory.join(format!("{NAME}{PARTIAL_SUFFIX}"));
-        fs::write(&partial, VALUE).unwrap();
+        let partial = partial(&directory, ABANDONED_WRITER, ABANDONED_PARTIAL_AGE);
 
-        let loaded = load_session_secrets(&state, id, TTL).unwrap();
+        let loaded = load_session_secrets(&state, id).unwrap();
 
-        assert!(loaded.is_empty());
-        assert_eq!(fs::read_dir(directory).unwrap().count(), 0);
+        assert_eq!(loaded[NAME].saved_at, expired);
+        assert!(partial.exists());
+        assert!(directory.join(NAME).exists());
     }
 
     #[test]
-    fn a_stale_partial_write_does_not_block_the_next_save() {
+    fn a_sweep_deletes_expired_secrets_and_abandoned_partial_writes_only() {
+        let (_temp, state, id) = state();
+        let expired = now_millis() - EXPIRED_AGE_MS;
+        save_session_secret(&state, id, NAME, &stored(VALUE, expired)).unwrap();
+        save_session_secret(&state, id, OTHER_NAME, &stored(VALUE, now_millis())).unwrap();
+        let directory = session_secrets_dir(&state, id);
+        let abandoned = partial(&directory, ABANDONED_WRITER, ABANDONED_PARTIAL_AGE);
+        let in_flight = partial(&directory, IN_FLIGHT_WRITER, Duration::ZERO);
+
+        sweep_session_secrets(&state, id, TTL).unwrap();
+
+        assert!(!directory.join(NAME).exists());
+        assert!(!abandoned.exists());
+        assert!(directory.join(OTHER_NAME).exists());
+        assert!(in_flight.exists());
+    }
+
+    #[test]
+    fn a_leftover_partial_write_does_not_block_the_next_save() {
         let (_temp, state, _id) = state();
         save_remembered_secret(&state, NAME, VALUE).unwrap();
-        let partial = remembered_secrets_dir(&state).join(format!("{NAME}{PARTIAL_SUFFIX}"));
-        fs::write(&partial, VALUE).unwrap();
+        let partial = partial(
+            &remembered_secrets_dir(&state),
+            IN_FLIGHT_WRITER,
+            Duration::ZERO,
+        );
 
         save_remembered_secret(&state, NAME, REPLACED).unwrap();
 
-        assert!(!partial.exists());
+        assert!(partial.exists());
         assert_eq!(
             load_remembered_secret(&state, NAME).unwrap().as_deref(),
             Some(REPLACED)
