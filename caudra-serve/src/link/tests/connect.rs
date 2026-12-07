@@ -280,7 +280,7 @@ fn a_node_paired_through_the_relay_follows_a_rotated_address() {
 fn serving(node: &TestNode, store: LinkStore, stop: CancellationToken) -> Arc<Dialer> {
     let (instance, served_node) = (node.instance.clone(), Arc::clone(&node.node));
     let (sessions, projects) = (Arc::clone(&node.sessions), Arc::clone(&node.projects));
-    let node_key = node.id();
+    let node_key = node.id().parse().unwrap();
     Arc::new(Dialer {
         activity: Default::default(),
         hello: hello(
@@ -304,7 +304,7 @@ fn serving(node: &TestNode, store: LinkStore, stop: CancellationToken) -> Arc<Di
                 kind: ProcessKind::Headless,
             },
             projects: Arc::clone(&projects),
-            node_key: node_key.clone(),
+            node_key,
             moves: Moves {
                 instance: instance.clone(),
                 tenures: Arc::default(),

@@ -675,7 +675,7 @@ impl LinkedProcess {
                 sessions: Arc::clone(&sessions) as _,
                 holder: holder.clone(),
                 projects: Arc::clone(&projects),
-                node_key: identity.node_id().to_string(),
+                node_key: identity.node_id(),
                 moves: moves.clone(),
             }),
             mail: peer_host

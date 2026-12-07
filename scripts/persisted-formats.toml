@@ -100,7 +100,9 @@ const = "WIRE_VERSION"
 # adds the hello's `management` and the `management` message, by which a node
 # tells each hub whether it manages the node. v9 adds the shell variables a
 # hub lends (`hub_lending`'s `variables`, the `shell_variable` lease and its
-# `value` grant), which a node that predates it refuses as unknown.
+# `value` grant), which a node that predates it refuses as unknown. v10 names
+# nodes and hubs by `node_` TypeIDs instead of their key's fingerprint,
+# including the ids the `mail` channel's frames carry, so MAIL_VERSION stays.
 kind = "protocol"
 
 [[tracked]]
@@ -436,6 +438,16 @@ reason = "Old protocol fixture for the version rejection test, compiled only und
 path = "caudra-link/src/conformance.rs"
 const = "PRE_LENT_VARIABLES_WIRE_VERSION"
 reason = "Old protocol fixture for the version rejection test, compiled only under cfg(test)"
+
+[[exempt]]
+path = "caudra-link/src/conformance.rs"
+const = "PRE_NODE_ID_WIRE_VERSION"
+reason = "Old protocol fixture for the version rejection test, compiled only under cfg(test)"
+
+[[exempt]]
+path = "caudra-storage/src/sessions/node_ids.rs"
+const = "VERSION"
+reason = "The caudra.db schema version whose migration step this module runs, tracked as SCHEMA_VERSION"
 
 [[exempt]]
 path = "caudra-serve/src/link/wake.rs"

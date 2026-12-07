@@ -207,7 +207,7 @@ impl NativeLink {
                 kind: ProcessKind::Headless,
             },
             projects: Arc::new(projects_of(&StateDir::from_path(node_root))),
-            node_key: node_key.clone(),
+            node_key: identity.public().node_id(),
             moves: Moves {
                 instance,
                 tenures: Arc::default(),

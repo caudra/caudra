@@ -677,7 +677,7 @@ impl TestNode {
                 kind: ProcessKind::Headless,
             },
             projects: Arc::clone(&self.projects),
-            node_key: self.identity.public().node_id().to_string(),
+            node_key: self.identity.public().node_id(),
             moves: Moves {
                 instance: self.instance.clone(),
                 tenures: Arc::default(),
@@ -2536,7 +2536,7 @@ fn dialer_holding(
 ) -> Arc<Dialer> {
     let instance = random_id().unwrap();
     let projects = Arc::new(projects_of(&StateDir::from_path(state.to_owned())));
-    let node_key = store.identity().public().node_id().to_string();
+    let node_key = store.identity().public().node_id();
     let moves = Moves {
         instance: instance.clone(),
         tenures: Arc::default(),
@@ -2565,7 +2565,7 @@ fn dialer_holding(
                 kind: ProcessKind::Headless,
             },
             projects: Arc::clone(&projects),
-            node_key: node_key.clone(),
+            node_key,
             moves: moves.clone(),
         }),
         mail: None,

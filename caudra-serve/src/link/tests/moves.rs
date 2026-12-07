@@ -137,7 +137,7 @@ impl Sharing {
                 kind: ProcessKind::Tui,
             },
             projects: Arc::new(projects_of(&StateDir::from_path(root.to_owned()))),
-            node_key: identity.public().node_id().to_string(),
+            node_key: identity.public().node_id(),
             moves: Moves {
                 instance,
                 tenures: Arc::default(),
