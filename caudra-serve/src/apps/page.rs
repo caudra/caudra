@@ -12,10 +12,11 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use axum::extract::rejection::{JsonRejection, QueryRejection};
-use axum::extract::{Path, Query, State};
+use axum::extract::{Path, Query, Request, State};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use axum::{Extension, Json, Router};
+use axum::{Json, Router};
 use caudra_agent::apps::connections;
 use caudra_agent::code::apps::{RollbackPlan, plan_rollback, web_rollback_refusal};
 use caudra_agent::code::names::is_reserved;
@@ -27,8 +28,8 @@ use caudra_apps::triggers::definition;
 use caudra_apps::{Apps, Installed, InvokeError, MAX_RUNS_PAGE, TriggerKind, trigger_views};
 use caudra_config::load_global_permissions;
 use caudra_storage::apps::{
-    AppActivity, AppBinding, OccurrenceKind, OccurrenceRecord, OccurrenceStatus,
-    Principal as RunPrincipal, RunRecord, RunStatus,
+    AppActivity, AppBinding, AppError, OccurrenceCursor, OccurrenceKind, OccurrenceRecord,
+    OccurrenceStatus, Principal as RunPrincipal, RunRecord, RunStatus,
 };
 use caudra_storage::id::AppRunId;
 use http::StatusCode;
@@ -45,6 +46,7 @@ use crate::routes::AppState;
 const APP_PATH: &str = "/api/apps/{name}";
 const RUNS_PATH: &str = "/api/apps/{name}/runs";
 const RUN_PATH: &str = "/api/apps/{name}/runs/{run}";
+const DISMISS_PATH: &str = "/api/apps/{name}/runs/{run}/dismiss";
 const OCCURRENCES_PATH: &str = "/api/apps/{name}/triggers/{trigger}/occurrences";
 const PAUSE_PATH: &str = "/api/apps/{name}/triggers/{trigger}/pause";
 const RESUME_PATH: &str = "/api/apps/{name}/triggers/{trigger}/resume";
@@ -57,19 +59,40 @@ pub(crate) const NO_RUN: &str = "The app has no run with this id.\n";
 pub(crate) const NO_TRIGGER: &str = "The app's active revision has no trigger with this name.\n";
 pub(crate) const NO_REVISION: &str = "The app's history has no revision with this digest.\n";
 pub(crate) const ALREADY_ACTIVE: &str = "This revision is the active one already.\n";
+pub(crate) const NO_CURSOR: &str = "The page cursor names no place in the trigger's history.\n";
+pub(crate) const RUN_FINISHED: &str = "The run finished already.\n";
+pub(crate) const RUN_NOT_STALLED: &str =
+    "The run may still be running: it has not passed its wall-time limit.\n";
 
-/// The routes behind `/api`'s credential.
+/// The routes behind `/api`'s credential, which refuse a hub before they read the request.
 pub(super) fn routes() -> Router<Arc<AppState>> {
-    Router::new()
-        .route(APP_PATH, get(detail).delete(uninstall))
-        .route(RUNS_PATH, get(runs))
-        .route(RUN_PATH, get(run))
-        .route(OCCURRENCES_PATH, get(occurrences))
-        .route(PAUSE_PATH, post(pause_one))
-        .route(RESUME_PATH, post(resume_one))
-        .route(PAUSE_ALL_PATH, post(pause_all))
-        .route(RESUME_ALL_PATH, post(resume_all))
-        .route(ROLLBACK_PATH, post(rollback))
+    browsers_only(
+        Router::new()
+            .route(APP_PATH, get(detail).delete(uninstall))
+            .route(RUNS_PATH, get(runs))
+            .route(RUN_PATH, get(run))
+            .route(DISMISS_PATH, post(dismiss))
+            .route(OCCURRENCES_PATH, get(occurrences))
+            .route(PAUSE_PATH, post(pause_one))
+            .route(RESUME_PATH, post(resume_one))
+            .route(PAUSE_ALL_PATH, post(pause_all))
+            .route(RESUME_ALL_PATH, post(resume_all))
+            .route(ROLLBACK_PATH, post(rollback)),
+    )
+}
+
+fn browsers_only<S: Clone + Send + Sync + 'static>(router: Router<S>) -> Router<S> {
+    router.route_layer(middleware::from_fn(refuse_hubs))
+}
+
+async fn refuse_hubs(request: Request, next: Next) -> Response {
+    if matches!(
+        request.extensions().get::<Principal>(),
+        Some(Principal::Hub(_))
+    ) {
+        return (StatusCode::FORBIDDEN, NOT_A_BROWSER).into_response();
+    }
+    next.run(request).await
 }
 
 /// What `GET /api/apps` adds to each app: how it is doing, its newest runs, when a trigger
@@ -80,7 +103,7 @@ pub(super) struct Summary {
     assessment: Assessment,
     /// The newest run that finished.
     last_run: Option<RunSummary>,
-    /// The newest run still started.
+    /// The newest run still started, while within its stall limit.
     running: Option<RunSummary>,
     /// When the soonest schedule that is not paused next fires, unix milliseconds.
     next_fire: Option<u64>,
@@ -239,6 +262,8 @@ enum BindingStatus {
     Connected,
     /// The connection is no longer saved.
     Missing,
+    /// The connection signs in as another user than the one the role was granted for.
+    OtherUser,
     /// The binding was granted for another revision, whose roles differ from the active one's.
     Outdated,
     /// The saved connections could not be read.
@@ -259,7 +284,7 @@ struct RunsPage {
 
 #[derive(Deserialize)]
 struct OccurrencesPage {
-    before: Option<i64>,
+    before: Option<String>,
     limit: Option<usize>,
 }
 
@@ -273,7 +298,8 @@ struct RunsReply {
 #[derive(Serialize)]
 struct OccurrencesReply {
     occurrences: Vec<OccurrenceView>,
-    next: Option<i64>,
+    /// What `before` continues the list from, while the page came back full.
+    next: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -332,16 +358,12 @@ pub(super) fn summary(
     apps: &Apps,
     now: u64,
 ) -> Summary {
-    let assessment = assess(
-        &app.meta,
-        &app.revision,
-        activity,
-        &Context {
-            available,
-            now_ms: now,
-            stalled_after: apps.stalled_after(),
-        },
-    );
+    let context = Context {
+        available,
+        now_ms: now,
+        stalled_after: apps.stalled_after(),
+    };
+    let assessment = assess(&app.meta, &app.revision, activity, &context);
     let next_fire = trigger_views(&app.meta, now)
         .into_iter()
         .filter(|trigger| !activity.paused.contains_key(&trigger.name))
@@ -350,7 +372,11 @@ pub(super) fn summary(
     Summary {
         assessment,
         last_run: activity.finished.as_ref().map(RunSummary::from),
-        running: activity.open.as_ref().map(RunSummary::from),
+        running: activity
+            .open
+            .as_ref()
+            .filter(|run| !context.stalled(run))
+            .map(RunSummary::from),
         next_fire,
         paused_triggers: app
             .meta
@@ -369,25 +395,14 @@ pub(super) fn saved_connections(frames: &AppFrames) -> Option<Vec<Available>> {
         .ok()
 }
 
-/// The apps page's service for a browser or the command line, or the refusal to answer with.
-fn page(state: &AppState, principal: &Principal) -> Result<Arc<AppFrames>, Box<Response>> {
-    if matches!(principal, Principal::Hub(_)) {
-        return Err(Box::new(
-            (StatusCode::FORBIDDEN, NOT_A_BROWSER).into_response(),
-        ));
-    }
-    frames(state).cloned()
-}
-
 /// Runs `work` off the runtime with the page's service, answering the refusal when there is
 /// none.
 async fn with_page(
     state: &AppState,
-    principal: &Principal,
     work: impl FnOnce(&AppFrames, &Apps) -> Response + Send + 'static,
 ) -> Response {
-    let frames = match page(state, principal) {
-        Ok(frames) => frames,
+    let frames = match frames(state) {
+        Ok(frames) => Arc::clone(frames),
         Err(refusal) => return *refusal,
     };
     let apps = match frames.apps() {
@@ -398,12 +413,8 @@ async fn with_page(
 }
 
 /// `GET /api/apps/{name}`: the app's health, triggers, revisions, connections and state.
-async fn detail(
-    State(state): State<Arc<AppState>>,
-    Extension(principal): Extension<Principal>,
-    Path(name): Path<String>,
-) -> Response {
-    with_page(&state, &principal, move |frames, apps| {
+async fn detail(State(state): State<Arc<AppState>>, Path(name): Path<String>) -> Response {
+    with_page(&state, move |frames, apps| {
         answered(detailed(frames, apps, &name).map(|detail| Json(detail).into_response()))
     })
     .await
@@ -504,19 +515,19 @@ fn binding_status(
     if binding.service == SESSION_SERVICE {
         return BindingStatus::Connected;
     }
-    match available {
-        None => BindingStatus::Unknown,
-        Some(saved) if saved.iter().any(|saved| saved.id == binding.connection) => {
-            BindingStatus::Connected
-        }
-        Some(_) => BindingStatus::Missing,
+    let Some(saved) = available else {
+        return BindingStatus::Unknown;
+    };
+    match saved.iter().find(|saved| saved.id == binding.connection) {
+        None => BindingStatus::Missing,
+        Some(saved) if saved.identity != binding.identity => BindingStatus::OtherUser,
+        Some(_) => BindingStatus::Connected,
     }
 }
 
 /// `GET /api/apps/{name}/runs?before=&limit=`: the app's runs, newest first.
 async fn runs(
     State(state): State<Arc<AppState>>,
-    Extension(principal): Extension<Principal>,
     Path(name): Path<String>,
     query: Result<Query<RunsPage>, QueryRejection>,
 ) -> Response {
@@ -534,7 +545,7 @@ async fn runs(
         Err(_) => return (StatusCode::BAD_REQUEST, NO_RUN).into_response(),
     };
     let limit = page_limit(page.limit);
-    with_page(&state, &principal, move |_, apps| {
+    with_page(&state, move |_, apps| {
         answered(apps.runs(&name, before, limit).map(|runs| {
             let next = (runs.len() == limit)
                 .then(|| runs.last().map(|run| run.id.to_string()))
@@ -552,16 +563,33 @@ async fn runs(
 /// `GET /api/apps/{name}/runs/{run}`: one run with its outcome and effects.
 async fn run(
     State(state): State<Arc<AppState>>,
-    Extension(principal): Extension<Principal>,
     Path((name, run)): Path<(String, String)>,
 ) -> Response {
     let Ok(run) = run.parse::<AppRunId>() else {
         return (StatusCode::NOT_FOUND, NO_RUN).into_response();
     };
-    with_page(&state, &principal, move |_, apps| {
+    with_page(&state, move |_, apps| {
         answered(apps.run_record(&name, run).map(|record| match record {
             Some(record) => Json(RunView::from(record)).into_response(),
             None => (StatusCode::NOT_FOUND, NO_RUN).into_response(),
+        }))
+    })
+    .await
+}
+
+/// `POST /api/apps/{name}/runs/{run}/dismiss`: settles a run left started past its stall limit
+/// as failed with its outcome unknown, so it no longer holds the app's health.
+async fn dismiss(
+    State(state): State<Arc<AppState>>,
+    Path((name, run)): Path<(String, String)>,
+) -> Response {
+    let Ok(run) = run.parse::<AppRunId>() else {
+        return (StatusCode::NOT_FOUND, NO_RUN).into_response();
+    };
+    with_page(&state, move |_, apps| {
+        answered(apps.dismiss_run(&name, run, now_ms()).map(|()| {
+            tracing::info!(app = %name, %run, "dismissed an app run left started");
+            StatusCode::NO_CONTENT.into_response()
         }))
     })
     .await
@@ -571,7 +599,6 @@ async fn run(
 /// occurrences, the latest first.
 async fn occurrences(
     State(state): State<Arc<AppState>>,
-    Extension(principal): Extension<Principal>,
     Path((name, trigger)): Path<(String, String)>,
     query: Result<Query<OccurrencesPage>, QueryRejection>,
 ) -> Response {
@@ -579,21 +606,33 @@ async fn occurrences(
         Ok(query) => query,
         Err(rejection) => return (StatusCode::BAD_REQUEST, rejection.body_text()).into_response(),
     };
+    let before = match page
+        .before
+        .as_deref()
+        .map(str::parse::<OccurrenceCursor>)
+        .transpose()
+    {
+        Ok(before) => before,
+        Err(_) => return (StatusCode::BAD_REQUEST, NO_CURSOR).into_response(),
+    };
     let limit = page_limit(page.limit);
-    with_page(&state, &principal, move |_, apps| {
+    with_page(&state, move |_, apps| {
         let listed = apps.active(&name).and_then(|active| {
             let active = active.ok_or_else(|| InvokeError::NotInstalled(name.clone()))?;
             if active.meta.trigger(&trigger).is_none() {
                 return Ok(None);
             }
-            apps.occurrences(&name, &trigger, page.before, limit)
-                .map(Some)
+            apps.occurrences(&name, &trigger, before, limit).map(Some)
         });
         answered(listed.map(|listed| match listed {
             None => (StatusCode::NOT_FOUND, NO_TRIGGER).into_response(),
             Some(occurrences) => {
                 let next = (occurrences.len() == limit)
-                    .then(|| occurrences.last().map(|occurrence| occurrence.id))
+                    .then(|| {
+                        occurrences
+                            .last()
+                            .map(|occurrence| OccurrenceCursor::from(occurrence).to_string())
+                    })
                     .flatten();
                 Json(OccurrencesReply {
                     occurrences: occurrences.into_iter().map(OccurrenceView::from).collect(),
@@ -609,48 +648,32 @@ async fn occurrences(
 /// `POST /api/apps/{name}/triggers/{trigger}/pause`.
 async fn pause_one(
     State(state): State<Arc<AppState>>,
-    Extension(principal): Extension<Principal>,
     Path((name, trigger)): Path<(String, String)>,
 ) -> Response {
-    paused(&state, &principal, name, Some(trigger), true).await
+    paused(&state, name, Some(trigger), true).await
 }
 
 /// `POST /api/apps/{name}/triggers/{trigger}/resume`.
 async fn resume_one(
     State(state): State<Arc<AppState>>,
-    Extension(principal): Extension<Principal>,
     Path((name, trigger)): Path<(String, String)>,
 ) -> Response {
-    paused(&state, &principal, name, Some(trigger), false).await
+    paused(&state, name, Some(trigger), false).await
 }
 
 /// `POST /api/apps/{name}/triggers/pause`: pauses every trigger of the active revision.
-async fn pause_all(
-    State(state): State<Arc<AppState>>,
-    Extension(principal): Extension<Principal>,
-    Path(name): Path<String>,
-) -> Response {
-    paused(&state, &principal, name, None, true).await
+async fn pause_all(State(state): State<Arc<AppState>>, Path(name): Path<String>) -> Response {
+    paused(&state, name, None, true).await
 }
 
 /// `POST /api/apps/{name}/triggers/resume`: resumes every trigger of the active revision.
-async fn resume_all(
-    State(state): State<Arc<AppState>>,
-    Extension(principal): Extension<Principal>,
-    Path(name): Path<String>,
-) -> Response {
-    paused(&state, &principal, name, None, false).await
+async fn resume_all(State(state): State<Arc<AppState>>, Path(name): Path<String>) -> Response {
+    paused(&state, name, None, false).await
 }
 
 /// Pauses or resumes `trigger`, or every trigger, answering how many changed.
-async fn paused(
-    state: &AppState,
-    principal: &Principal,
-    name: String,
-    trigger: Option<String>,
-    pause: bool,
-) -> Response {
-    with_page(state, principal, move |_, apps| {
+async fn paused(state: &AppState, name: String, trigger: Option<String>, pause: bool) -> Response {
+    with_page(state, move |_, apps| {
         let trigger = trigger.as_deref();
         let changed = match pause {
             true => apps
@@ -669,7 +692,6 @@ async fn paused(
 /// the active one is still `expected`. One that reaches more asks first.
 async fn rollback(
     State(state): State<Arc<AppState>>,
-    Extension(principal): Extension<Principal>,
     Path(name): Path<String>,
     body: Result<Json<RollbackRequest>, JsonRejection>,
 ) -> Response {
@@ -677,7 +699,7 @@ async fn rollback(
         Ok(body) => body,
         Err(rejection) => return (StatusCode::BAD_REQUEST, rejection.body_text()).into_response(),
     };
-    with_page(&state, &principal, move |frames, apps| {
+    with_page(&state, move |frames, apps| {
         answered(rolled_back(frames, apps, &name, request))
     })
     .await
@@ -758,7 +780,6 @@ fn confirmation(plan: RollbackPlan, approval: String) -> RollbackRefusal {
 /// `revision`: its revisions, state, runs, occurrences, connections and pauses go with it.
 async fn uninstall(
     State(state): State<Arc<AppState>>,
-    Extension(principal): Extension<Principal>,
     Path(name): Path<String>,
     query: Result<Query<UninstallRequest>, QueryRejection>,
 ) -> Response {
@@ -766,7 +787,7 @@ async fn uninstall(
         Ok(query) => query,
         Err(rejection) => return (StatusCode::BAD_REQUEST, rejection.body_text()).into_response(),
     };
-    with_page(&state, &principal, move |frames, apps| {
+    with_page(&state, move |frames, apps| {
         answered(apps.uninstall(&name, &request.revision).map(|()| {
             frames.forget(&name);
             tracing::info!(
@@ -800,6 +821,15 @@ fn answered(answer: Result<Response, InvokeError>) -> Response {
         Err(InvokeError::Store(StoreError::Conflict { found: None, .. })) => {
             (StatusCode::NOT_FOUND, NO_APP).into_response()
         }
+        Err(InvokeError::Storage(AppError::RunNotFound(_))) => {
+            (StatusCode::NOT_FOUND, NO_RUN).into_response()
+        }
+        Err(InvokeError::Storage(AppError::AlreadyFinished { .. })) => {
+            (StatusCode::CONFLICT, RUN_FINISHED).into_response()
+        }
+        Err(InvokeError::NotStalled { .. }) => {
+            (StatusCode::CONFLICT, RUN_NOT_STALLED).into_response()
+        }
         Err(error) => failed(&error),
     }
 }
@@ -820,6 +850,10 @@ mod tests {
     use std::path::Path;
     use std::sync::Arc;
 
+    use axum::body::Body;
+    use axum::extract::{Path as Captured, Query, Request};
+    use axum::routing::any;
+    use axum::{Json, Router};
     use caudra_agent::apps::host::{AgentAppHost, SecretSources};
     use caudra_agent::cancel::CancelToken;
     use caudra_apps::bundle::APP_SOURCE;
@@ -828,16 +862,23 @@ mod tests {
     use caudra_config::global_config_dir;
     use caudra_storage::apps::{
         AppBinding, Budget, NewOccurrence, OccurrenceKind, OccurrenceStatus,
-        Principal as RunPrincipal,
+        Principal as RunPrincipal, RunStart,
     };
-    use caudra_storage::sessions::SessionDatabase;
+    use caudra_storage::sessions::{SESSIONS_DB_FILE, SessionDatabase};
+    use futures_lite::future;
     use http::{Method, StatusCode};
+    use hyper::service::Service;
+    use hyper_util::service::TowerToHyperService;
     use serde_json::{Value, json};
     use test_case::test_case;
 
-    use super::{ALREADY_ACTIVE, NO_APP, NO_REVISION, NO_RUN, NO_TRIGGER};
+    use super::{
+        ALREADY_ACTIVE, NO_APP, NO_REVISION, NO_RUN, NO_TRIGGER, RUN_FINISHED, RUN_NOT_STALLED,
+    };
     use crate::Access;
+    use crate::app_triggers::now_ms;
     use crate::apps::shared;
+    use crate::auth::{HubCaller, Principal};
     use crate::test_server::{OWN_CONFIG_DONE, OWN_CONFIG_ENV, Reply, TestServer, in_own_config};
 
     const STANDUP: &str = "../caudra-apps/tests/examples/standup";
@@ -880,6 +921,8 @@ export async function on_pushed(_event: WebhookEvent, _ctx: AppContext) {}
     const NOT_A_RUN: &str = "not-a-run";
     const PERMISSIONS_FILE: &str = "permissions.toml";
     const RULES_VERSION: &str = "version = 4\n\n";
+    const LONG_AGO: u64 = 1;
+    const HUB: &str = "hub";
 
     struct Rig {
         server: TestServer,
@@ -1018,7 +1061,7 @@ export async function on_pushed(_event: WebhookEvent, _ctx: AppContext) {}
     }
 
     #[test]
-    fn a_paused_trigger_shows_paused_until_it_resumes() {
+    fn a_paused_trigger_is_a_note_until_it_resumes() {
         let rig = Rig::start();
         rig.publish(&with_triggers());
 
@@ -1036,7 +1079,10 @@ export async function on_pushed(_event: WebhookEvent, _ctx: AppContext) {}
         );
 
         assert_eq!(body(&paused), json!({ "paused": 1 }));
-        assert_eq!(listed["health"], "paused", "{listed}");
+        assert_eq!(
+            listed["health"], "ok",
+            "one of two triggers paused: {listed}"
+        );
         assert_eq!(listed["paused_triggers"], 1);
         assert_eq!(listed["next_fire"], Value::Null);
         assert_eq!(listed["reasons"][0]["kind"], "trigger_paused");
@@ -1062,7 +1108,9 @@ export async function on_pushed(_event: WebhookEvent, _ctx: AppContext) {}
         );
 
         assert_eq!(body(&paused), json!({ "paused": 2 }));
-        assert_eq!(rig.listed()["paused_triggers"], 2);
+        let listed = rig.listed();
+        assert_eq!(listed["paused_triggers"], 2);
+        assert_eq!(listed["health"], "paused", "{listed}");
     }
 
     #[test_case(APP, MISSING, NO_TRIGGER ; "an_unknown_trigger")]
@@ -1141,7 +1189,7 @@ export async function on_pushed(_event: WebhookEvent, _ctx: AppContext) {}
         let path = format!("/api/apps/{APP}/triggers/{PUSHED}/occurrences");
 
         let first = rig.get(&format!("{path}?limit={PAGE_OF_ONE}"));
-        let next = first["next"].as_i64().unwrap();
+        let next = first["next"].as_str().unwrap();
         let second = rig.get(&format!("{path}?limit={PAGE_OF_ONE}&before={next}"));
         let other = rig.send(
             Method::GET,
@@ -1327,5 +1375,137 @@ export async function on_pushed(_event: WebhookEvent, _ctx: AppContext) {}
         assert_eq!(gone.status, StatusCode::NOT_FOUND);
         assert_eq!(gone.body, NO_APP);
         assert_eq!(rig.get(super::super::APPS_PATH)["apps"], json!([]));
+    }
+
+    /// Begins a run of the app as a session would, started `started_at`.
+    fn begin_run(rig: &Rig, started_at: u64) -> String {
+        let database = SessionDatabase::open_state(&rig.server.state_dir).unwrap();
+        let installation = database.app_installation(APP).unwrap().unwrap().id;
+        let run = database
+            .begin_app_run(RunStart {
+                installation,
+                revision: STALE_REVISION,
+                tool: NOTES,
+                principal: RunPrincipal::Session,
+                principal_id: None,
+                input_digest: None,
+            })
+            .unwrap();
+        rusqlite::Connection::open(rig.server.state_dir.path().join(SESSIONS_DB_FILE))
+            .unwrap()
+            .execute(
+                "UPDATE app_runs SET started_at = ?2 WHERE id = ?1",
+                rusqlite::params![
+                    run.as_bytes().as_slice(),
+                    i64::try_from(started_at).unwrap()
+                ],
+            )
+            .unwrap();
+        run.to_string()
+    }
+
+    fn dismiss(rig: &Rig, run: &str) -> Reply {
+        rig.send(
+            Method::POST,
+            &format!("/api/apps/{APP}/runs/{run}/dismiss"),
+            None,
+        )
+    }
+
+    #[test]
+    fn a_run_left_started_past_its_limit_is_unknown_until_dismissed() {
+        let rig = Rig::start();
+        rig.publish(&standup());
+        let run = begin_run(&rig, LONG_AGO);
+        let stalled = rig.listed();
+
+        let dismissed = dismiss(&rig, &run);
+        let again = dismiss(&rig, &run);
+
+        assert_eq!(stalled["health"], "unknown", "{stalled}");
+        assert_eq!(stalled["reasons"][0]["kind"], "run_stalled");
+        assert_eq!(stalled["running"], Value::Null, "{stalled}");
+        assert_eq!(
+            dismissed.status,
+            StatusCode::NO_CONTENT,
+            "{}",
+            dismissed.body
+        );
+        let listed = rig.listed();
+        assert_eq!(listed["health"], "ok", "{listed}");
+        assert_eq!(listed["last_run"]["status"], "failed");
+        let record = rig.get(&format!("/api/apps/{APP}/runs/{run}"));
+        assert_eq!(record["outcome"]["error"]["kind"], "unknown_outcome");
+        assert_eq!(
+            (again.status, again.body.as_str()),
+            (StatusCode::CONFLICT, RUN_FINISHED)
+        );
+    }
+
+    #[test]
+    fn a_run_within_its_limit_is_running_and_not_dismissed() {
+        let rig = Rig::start();
+        rig.publish(&standup());
+        let run = begin_run(&rig, now_ms());
+
+        let refused = dismiss(&rig, &run);
+
+        assert_eq!(
+            (refused.status, refused.body.as_str()),
+            (StatusCode::CONFLICT, RUN_NOT_STALLED)
+        );
+        let listed = rig.listed();
+        assert_eq!(listed["running"]["run"], run.as_str(), "{listed}");
+        assert!(listed["changes_at"].is_u64(), "{listed}");
+    }
+
+    /// A hub is refused before a route reads its path, query or body, so a malformed request
+    /// tells it nothing either.
+    #[test_case(Method::GET, "/api/apps/standup" ; "detail")]
+    #[test_case(Method::DELETE, "/api/apps/standup?revision" ; "uninstall_without_a_revision")]
+    #[test_case(Method::GET, "/api/apps/standup/runs?limit=many" ; "runs_with_a_bad_limit")]
+    #[test_case(Method::GET, "/api/apps/standup/runs/not-a-run" ; "a_run")]
+    #[test_case(Method::POST, "/api/apps/standup/runs/not-a-run/dismiss" ; "dismiss")]
+    #[test_case(Method::GET, "/api/apps/standup/triggers/daily/occurrences?before=x" ; "occurrences_with_a_bad_cursor")]
+    #[test_case(Method::POST, "/api/apps/standup/triggers/daily/pause" ; "pause_one")]
+    #[test_case(Method::POST, "/api/apps/standup/triggers/daily/resume" ; "resume_one")]
+    #[test_case(Method::POST, "/api/apps/standup/triggers/pause" ; "pause_all")]
+    #[test_case(Method::POST, "/api/apps/standup/triggers/resume" ; "resume_all")]
+    #[test_case(Method::POST, "/api/apps/standup/rollback" ; "rollback_without_a_body")]
+    fn a_hub_is_refused_before_the_request_is_read(method: Method, path: &str) {
+        let router = super::browsers_only(page_stand_ins());
+        let request = Request::builder()
+            .method(method)
+            .uri(path)
+            .extension(Principal::Hub(HubCaller {
+                hub: HUB.to_owned(),
+                on_behalf_of: None,
+            }))
+            .body(Body::empty())
+            .unwrap();
+
+        let reply = future::block_on(TowerToHyperService::new(router).call(request)).unwrap();
+
+        assert_eq!(reply.status(), StatusCode::FORBIDDEN);
+    }
+
+    /// Every page route, each reading what its handler reads and answering only once it did.
+    fn page_stand_ins() -> Router {
+        let read =
+            |_: Captured<Vec<String>>, _: Query<Value>, _: Json<Value>| async { StatusCode::OK };
+        [
+            super::APP_PATH,
+            super::RUNS_PATH,
+            super::RUN_PATH,
+            super::DISMISS_PATH,
+            super::OCCURRENCES_PATH,
+            super::PAUSE_PATH,
+            super::RESUME_PATH,
+            super::PAUSE_ALL_PATH,
+            super::RESUME_ALL_PATH,
+            super::ROLLBACK_PATH,
+        ]
+        .into_iter()
+        .fold(Router::new(), |router, path| router.route(path, any(read)))
     }
 }

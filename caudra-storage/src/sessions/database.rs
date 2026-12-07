@@ -188,7 +188,7 @@ macro_rules! app_activity_downgrade {
         "DROP TRIGGER app_runs_begun; DROP TRIGGER app_runs_ended; \
          DROP TRIGGER app_occurrences_recorded; DROP TRIGGER app_occurrences_moved; \
          DROP TRIGGER app_bindings_granted; DROP TRIGGER app_bindings_regranted; \
-         DROP INDEX app_runs_open; DROP TABLE app_trigger_pauses; \
+         DROP INDEX app_runs_open; DROP INDEX app_runs_finished; DROP TABLE app_trigger_pauses; \
          ALTER TABLE app_installations DROP COLUMN activity_clock;\n"
     };
 }
@@ -17022,7 +17022,9 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         let database = SessionDatabase::open_state(&state).unwrap();
         let app = database.install_app(INSTALLED_APP).unwrap();
         let installed = database.app_installation(INSTALLED_APP).unwrap().unwrap();
-        database.pause_app_triggers(app, &[PAUSED_TRIGGER]).unwrap();
+        database
+            .pause_app_triggers(app, &[PAUSED_TRIGGER], PAUSED_TRIGGER)
+            .unwrap();
         database
             .connection
             .execute_batch(app_activity_downgrade!())

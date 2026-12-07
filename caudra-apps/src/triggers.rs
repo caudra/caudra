@@ -439,46 +439,46 @@ impl Apps {
                 _ => break None,
             }
         };
-        if let Some(older) = older {
+        let skipped = older.map(|older| {
             let reason = match older < running_since {
                 true => SKIPPED,
                 false => BEHIND,
             };
-            self.record(
-                app,
-                scheduled,
-                older,
-                OccurrenceStatus::Skipped,
-                Some(reason),
-            )?;
+            (older, OccurrenceStatus::Skipped, Some(reason))
+        });
+        let pending = missed
+            .into_iter()
+            .rev()
+            .map(|due| (due, OccurrenceStatus::Pending, None));
+        let found: Vec<_> = skipped
+            .into_iter()
+            .chain(pending)
+            .map(|(due, status, detail)| {
+                let event = (status == OccurrenceStatus::Pending)
+                    .then(|| schedule_event(&scheduled.name, due).to_string());
+                (due, status, detail, occurrence_key(due), event)
+            })
+            .collect();
+        if found.is_empty() {
+            return Ok(());
         }
-        for due in missed.into_iter().rev() {
-            self.record(app, scheduled, due, OccurrenceStatus::Pending, None)?;
-        }
+        let occurrences: Vec<NewOccurrence> = found
+            .iter()
+            .map(|(due, status, detail, key, event)| NewOccurrence {
+                installation: app,
+                trigger: &scheduled.name,
+                kind: OccurrenceKind::Schedule,
+                definition: &scheduled.definition,
+                key,
+                scheduled_for: *due,
+                status: *status,
+                event: event.as_deref(),
+                detail: *detail,
+            })
+            .collect();
+        self.database()
+            .record_app_schedule(app, &scheduled.name, &occurrences)?;
         Ok(())
-    }
-
-    fn record(
-        &self,
-        app: AppId,
-        scheduled: &Scheduled,
-        scheduled_for: u64,
-        status: OccurrenceStatus,
-        detail: Option<&str>,
-    ) -> Result<bool, InvokeError> {
-        let event = (status == OccurrenceStatus::Pending)
-            .then(|| schedule_event(&scheduled.name, scheduled_for).to_string());
-        Ok(self.database().record_app_occurrence(NewOccurrence {
-            installation: app,
-            trigger: &scheduled.name,
-            kind: OccurrenceKind::Schedule,
-            definition: &scheduled.definition,
-            key: &occurrence_key(scheduled_for),
-            scheduled_for,
-            status,
-            event: event.as_deref(),
-            detail,
-        })?)
     }
 
     /// Verifies a delivery to the webhook trigger `trigger` of the app `name` with the secret
@@ -682,7 +682,7 @@ impl Apps {
         let names = chosen_triggers(&meta, trigger)?;
         Ok(self
             .database()
-            .pause_app_triggers(installation.id, &names)?)
+            .pause_app_triggers(installation.id, &names, PAUSED)?)
     }
 
     /// Resumes the app's `trigger`, or every trigger of its active revision, at `now_ms`. A

@@ -4,12 +4,13 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use caudra_storage::apps::{AppActivity, OccurrenceStatus, RunRecord, RunStatus};
+use caudra_storage::apps::{AppActivity, AppError, OccurrenceStatus, RunRecord, RunStatus};
+use caudra_storage::id::AppRunId;
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::bindings::{Available, SESSION_SERVICE};
-use crate::engine::ErrorKind;
+use crate::engine::{ErrorKind, ToolError};
 use crate::invoke::{Apps, InvokeError, holds};
 use crate::meta::AppMeta;
 use crate::store::Revision;
@@ -21,6 +22,9 @@ pub const LIMITED_WINDOW: Duration = BUDGET_WINDOW;
 /// How long past its wall-time limit a run may stay started before whether it finished is
 /// unknown: the server running it stopped, or its record was never written.
 pub const STALL_GRACE: Duration = Duration::from_secs(60);
+/// Why a run the user dismissed failed, and the occurrence it ran for with it.
+pub const DISMISSED: &str = "Dismissed: whether this run finished is unknown.";
+const DISMISSED_AT: &str = "dismissed_at";
 const OUTCOME_ERROR: &str = "error";
 const ERROR_KIND: &str = "kind";
 const EFFECT_OUTCOME: &str = "outcome";
@@ -28,7 +32,8 @@ const UNKNOWN: &str = "unknown";
 
 /// How an app is doing. The variants are in precedence order: an app is as the first of them
 /// any of its [`Reason`]s gives it, so `Failing` > `Unknown` > `NeedsConnection` > `Limited` >
-/// `Paused` > `Ok`, and `Ok` only without a reason.
+/// `Paused` > `Ok`. A paused trigger gives `Paused` only while every trigger the app declares is
+/// paused; with others running it is a note an `Ok` app may carry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Health {
@@ -41,7 +46,7 @@ pub enum Health {
     NeedsConnection,
     /// A trigger spent its runs within [`LIMITED_WINDOW`].
     Limited,
-    /// A trigger is paused.
+    /// Every trigger it declares is paused.
     Paused,
     Ok,
 }
@@ -83,7 +88,8 @@ pub enum Reason {
         role: String,
         service: String,
     },
-    /// A role is bound to a connection that is no longer saved.
+    /// A role is bound to a connection that is no longer saved, or that signs in as another user
+    /// than the one the role was granted for.
     ConnectionGone {
         role: String,
         service: String,
@@ -118,6 +124,9 @@ impl Reason {
 pub struct Assessment {
     pub health: Health,
     pub reasons: Vec<Reason>,
+    /// When the assessment changes with nothing else happening, unix milliseconds: a run
+    /// passes its stall limit, or a trigger's limited window ends.
+    pub changes_at: Option<u64>,
 }
 
 /// What `assess` reads besides the ledger.
@@ -128,6 +137,17 @@ pub struct Context<'a> {
     pub now_ms: u64,
     /// How long a run may stay started: the wall-time limit and [`STALL_GRACE`].
     pub stalled_after: Duration,
+}
+
+impl Context<'_> {
+    /// Whether `run`, still started, is past its stall limit, so whether it finished is unknown.
+    pub fn stalled(&self, run: &RunRecord) -> bool {
+        self.now_ms.saturating_sub(run.started_at) > self.stall_ms()
+    }
+
+    fn stall_ms(&self) -> u64 {
+        millis(self.stalled_after)
+    }
 }
 
 impl Apps {
@@ -167,10 +187,49 @@ impl Apps {
     pub fn stalled_after(&self) -> Duration {
         self.limits().wall_time + STALL_GRACE
     }
+
+    /// Finishes the app `name`'s run `run`, left started past [`Self::stalled_after`] at
+    /// `now_ms`, as failed with its outcome unknown and dismissed, and the trigger occurrence it
+    /// ran for as failed with it. Nothing retries either, and neither counts against the app's
+    /// health any more. Blocks.
+    pub fn dismiss_run(&self, name: &str, run: AppRunId, now_ms: u64) -> Result<(), InvokeError> {
+        let installation = self.installation(name)?;
+        let record = self
+            .database()
+            .app_run(installation.id, run)?
+            .ok_or(AppError::RunNotFound(run))?;
+        let context = Context {
+            available: None,
+            now_ms,
+            stalled_after: self.stalled_after(),
+        };
+        if record.status == RunStatus::Started && !context.stalled(&record) {
+            return Err(InvokeError::NotStalled { run });
+        }
+        let outcome = json!({
+            OUTCOME_ERROR: ToolError {
+                kind: ErrorKind::UnknownOutcome,
+                message: DISMISSED.to_owned(),
+                line: None,
+                column: None,
+            },
+            DISMISSED_AT: now_ms,
+        });
+        Ok(self.database().dismiss_app_run(
+            installation.id,
+            run,
+            &outcome.to_string(),
+            DISMISSED,
+        )?)
+    }
 }
 
 fn limited_since(now_ms: u64) -> u64 {
-    now_ms.saturating_sub(u64::try_from(LIMITED_WINDOW.as_millis()).unwrap_or(u64::MAX))
+    now_ms.saturating_sub(millis(LIMITED_WINDOW))
+}
+
+fn millis(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
 
 /// How the app whose active revision is `revision`, declaring `meta`, is doing by its `activity`,
@@ -182,7 +241,7 @@ pub fn assess(
     context: &Context,
 ) -> Assessment {
     let mut reasons = Vec::new();
-    if let Some(run) = &activity.finished {
+    if let Some(run) = activity.finished.as_ref().filter(|run| !dismissed(run)) {
         let error = error_kind(run);
         match run.status {
             RunStatus::Failed | RunStatus::Refused if error != Some(ErrorKind::UnknownOutcome) => {
@@ -215,6 +274,7 @@ pub fn assess(
                         occurrence.status,
                         OccurrenceStatus::Failed | OccurrenceStatus::Refused
                     )
+                    && occurrence.detail.as_deref() != Some(DISMISSED)
             })
             .map(|occurrence| Reason::TriggerFailed {
                 trigger: occurrence.trigger.clone(),
@@ -223,17 +283,16 @@ pub fn assess(
                 at: occurrence.updated_at,
             }),
     );
-    let stall = u64::try_from(context.stalled_after.as_millis()).unwrap_or(u64::MAX);
-    if let Some(run) = activity
-        .open
-        .as_ref()
-        .filter(|run| context.now_ms.saturating_sub(run.started_at) > stall)
-    {
-        reasons.push(Reason::RunStalled {
-            run: run.id.to_string(),
-            tool: run.tool.clone(),
-            started_at: run.started_at,
-        });
+    let mut changes_at = None;
+    if let Some(run) = &activity.open {
+        match context.stalled(run) {
+            true => reasons.push(Reason::RunStalled {
+                run: run.id.to_string(),
+                tool: run.tool.clone(),
+                started_at: run.started_at,
+            }),
+            false => changes_at = Some(after(run.started_at, context.stall_ms())),
+        }
     }
     reasons.extend(unbound(meta, revision, activity));
     if let Some(available) = context.available {
@@ -244,7 +303,9 @@ pub fn assess(
                 .filter(|binding| {
                     binding.service != SESSION_SERVICE
                         && holds(binding, revision, meta)
-                        && !available.iter().any(|saved| saved.id == binding.connection)
+                        && !available.iter().any(|saved| {
+                            saved.id == binding.connection && saved.identity == binding.identity
+                        })
                 })
                 .map(|binding| Reason::ConnectionGone {
                     role: binding.role.clone(),
@@ -254,16 +315,19 @@ pub fn assess(
                 }),
         );
     }
-    reasons.extend(
-        activity
-            .limited
-            .iter()
-            .filter(|(trigger, _)| declared(trigger))
-            .map(|(trigger, at)| Reason::TriggerLimited {
-                trigger: trigger.clone(),
-                at: *at,
-            }),
-    );
+    let limited = activity
+        .limited
+        .iter()
+        .filter(|(trigger, _)| declared(trigger));
+    let limited_until = limited
+        .clone()
+        .map(|(_, at)| after(*at, millis(LIMITED_WINDOW)))
+        .min();
+    changes_at = changes_at.into_iter().chain(limited_until).min();
+    reasons.extend(limited.map(|(trigger, at)| Reason::TriggerLimited {
+        trigger: trigger.clone(),
+        at: *at,
+    }));
     reasons.extend(
         activity
             .paused
@@ -275,10 +339,32 @@ pub fn assess(
             }),
     );
     reasons.sort_by_key(Reason::health);
+    let all_paused = !meta.triggers.is_empty()
+        && meta
+            .triggers
+            .iter()
+            .all(|trigger| activity.paused.contains_key(&trigger.name));
     Assessment {
-        health: reasons.first().map_or(Health::Ok, Reason::health),
+        health: reasons
+            .iter()
+            .map(Reason::health)
+            .find(|health| *health != Health::Paused || all_paused)
+            .unwrap_or(Health::Ok),
         reasons,
+        changes_at,
     }
+}
+
+/// The first instant past `span` after `at`, unix milliseconds.
+fn after(at: u64, span: u64) -> u64 {
+    at.saturating_add(span).saturating_add(1)
+}
+
+fn dismissed(run: &RunRecord) -> bool {
+    run.outcome
+        .as_deref()
+        .and_then(|outcome| serde_json::from_str::<Value>(outcome).ok())
+        .is_some_and(|outcome| outcome.get(DISMISSED_AT).is_some())
 }
 
 /// The roles and messaging names of `meta` with no binding that holds for `revision`.
@@ -354,6 +440,7 @@ export async function on_hourly(_event: ScheduleEvent, _ctx: AppContext) {}
     const SERVICE: &str = "jira";
     const CONNECTION: &str = "conn-1";
     const TOOL: &str = "poll";
+    const OTHER_IDENTITY: &str = "bob";
     const NOW: u64 = 10_000_000;
     const STALLED_AFTER_MS: u64 = 90_000;
     const STALLED_AFTER: Duration = Duration::from_millis(STALLED_AFTER_MS);
@@ -558,5 +645,77 @@ export async function on_hourly(_event: ScheduleEvent, _ctx: AppContext) {}
         activity.limited.insert(GONE_TRIGGER.to_owned(), AT);
 
         assert_eq!(assessed(&activity, Some(&saved)).health, Health::Ok);
+    }
+
+    #[test]
+    fn one_paused_trigger_of_two_is_a_note_not_the_health() {
+        let saved = saved();
+        let mut meta = meta();
+        let mut other = meta.triggers[0].clone();
+        other.name = GONE_TRIGGER.to_owned();
+        meta.triggers.push(other);
+        let context = Context {
+            available: Some(&saved),
+            now_ms: NOW,
+            stalled_after: STALLED_AFTER,
+        };
+
+        let assessment = assess(&meta, &revision(), &activity(&[Fact::Paused]), &context);
+
+        assert_eq!(assessment.health, Health::Ok);
+        assert!(
+            matches!(assessment.reasons[..], [Reason::TriggerPaused { .. }]),
+            "{:?}",
+            assessment.reasons
+        );
+    }
+
+    #[test]
+    fn a_dismissed_run_counts_for_nothing() {
+        let saved = saved();
+        let outcome = json!({ OUTCOME_ERROR: { ERROR_KIND: "unknown_outcome" }, DISMISSED_AT: AT });
+        let mut dismissed = occurrence(OccurrenceStatus::Failed);
+        dismissed.detail = Some(DISMISSED.to_owned());
+        let activity = AppActivity {
+            finished: Some(run(RunStatus::Failed, Some(outcome), None)),
+            latest: BTreeMap::from([(TRIGGER.to_owned(), dismissed)]),
+            ..activity(&[])
+        };
+
+        assert_eq!(assessed(&activity, Some(&saved)).health, Health::Ok);
+    }
+
+    #[test]
+    fn a_connection_signing_in_as_another_user_needs_one() {
+        let mut saved = saved();
+        saved[0].identity = OTHER_IDENTITY.to_owned();
+
+        assert_eq!(
+            assessed(&activity(&[]), Some(&saved)).health,
+            Health::NeedsConnection
+        );
+    }
+
+    #[test]
+    fn the_assessment_tells_when_time_alone_changes_it() {
+        let saved = saved();
+        let open = AppActivity {
+            open: Some(RunRecord {
+                started_at: AT,
+                ..run(RunStatus::Started, None, None)
+            }),
+            ..activity(&[])
+        };
+        let limited = activity(&[Fact::Limited]);
+
+        assert_eq!(
+            assessed(&open, Some(&saved)).changes_at,
+            Some(AT + STALLED_AFTER_MS + 1)
+        );
+        assert_eq!(
+            assessed(&limited, Some(&saved)).changes_at,
+            Some(AT + millis(LIMITED_WINDOW) + 1)
+        );
+        assert_eq!(assessed(&activity(&[]), Some(&saved)).changes_at, None);
     }
 }

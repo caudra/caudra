@@ -48,6 +48,10 @@ const CONNECTION_ID: &str = "jira-1";
 const CONNECTION_LABEL: &str = "alice@acme.atlassian.net";
 const CONNECTION_IDENTITY: &str = "alice";
 const NEVER_ACTIVE: &str = "a revision a publish never switched to";
+const STARTS_CLEAN: &str =
+    "a publish after an interrupted uninstall must inherit nothing of the old installation";
+const UNINSTALL_FINISHES: &str =
+    "an uninstall sent again after an interruption must remove what was left";
 const STATE_LIMIT_BYTES: u64 = 100;
 const FILL_BYTES: u64 = 50;
 const RUN_PAGE: usize = 100;
@@ -817,6 +821,48 @@ fn an_uninstall_of_a_revision_no_longer_active_is_refused() {
         "{error:?}"
     );
     assert!(fixture.apps.active(APP).unwrap().is_some());
+}
+
+/// An uninstall a crash stopped after the revisions went and before the installation did.
+fn half_uninstalled(fixture: &Fixture) -> String {
+    fixture
+        .invoke("add", json!({ "amount": 5 }), &Host::default())
+        .unwrap();
+    let revision = fixture.active();
+    fixture.apps.store().remove(APP, &revision).unwrap();
+    revision
+}
+
+#[test]
+fn a_publish_after_an_interrupted_uninstall_starts_clean() {
+    let fixture = fixture();
+    let left = fixture.app();
+    half_uninstalled(&fixture);
+
+    fixture.apps.publish(&fixture.draft(), None, &[]).unwrap();
+
+    assert_ne!(fixture.app(), left, "{STARTS_CLEAN}");
+    assert_eq!(fixture.state(TOTAL), None, "{STARTS_CLEAN}");
+    assert!(
+        fixture.apps.runs(APP, None, RUN_PAGE).unwrap().is_empty(),
+        "{STARTS_CLEAN}"
+    );
+}
+
+#[test]
+fn an_uninstall_sent_again_after_an_interruption_finishes() {
+    let fixture = fixture();
+    let revision = half_uninstalled(&fixture);
+
+    fixture.apps.uninstall(APP, &revision).unwrap();
+
+    assert!(
+        lock(&fixture.database)
+            .app_installation(APP)
+            .unwrap()
+            .is_none(),
+        "{UNINSTALL_FINISHES}"
+    );
 }
 
 const RELAY_SOURCE: &str = r#"export const meta = {

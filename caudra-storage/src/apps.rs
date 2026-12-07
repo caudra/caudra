@@ -41,6 +41,7 @@ const FINISHED_AT_FIELD: &str = "app_runs.finished_at";
 const GRANTED_AT_FIELD: &str = "app_bindings.granted_at";
 const SCHEDULED_FOR_FIELD: &str = "app_occurrences.scheduled_for";
 const OCCURRENCE_STATUS_FIELD: &str = "app_occurrences.status";
+const OCCURRENCE_CURSOR_FIELD: &str = "app occurrence cursor";
 const OCCURRENCE_KIND_FIELD: &str = "app_occurrences.kind";
 /// Why an occurrence whose leases kept expiring before its run started failed.
 pub const LEASES_EXHAUSTED: &str =
@@ -135,10 +136,12 @@ CREATE INDEX app_commissions_installation ON app_commissions(installation);
 "#;
 
 /// What the apps page reads: an activity counter each run, occurrence, binding and pause change
-/// bumps, the paused triggers, and an index over the runs still open.
+/// bumps, the paused triggers, and indexes over the runs still open and the runs by when they
+/// finished.
 pub(crate) const ACTIVITY_SCHEMA: &str = r#"
 ALTER TABLE app_installations ADD COLUMN activity_clock INTEGER NOT NULL DEFAULT 0;
 CREATE INDEX app_runs_open ON app_runs(installation, started_at, id) WHERE status = 'started';
+CREATE INDEX app_runs_finished ON app_runs(installation, finished_at, id) WHERE status != 'started';
 CREATE TABLE app_trigger_pauses (
     installation BLOB NOT NULL REFERENCES app_installations(id) ON DELETE CASCADE,
     trigger_name TEXT NOT NULL,
@@ -183,6 +186,9 @@ macro_rules! installation_columns {
 const SELECT_INSTALLATION: &str = concat!(installation_columns!(), " WHERE name = ?1");
 const SELECT_INSTALLATIONS: &str = concat!(installation_columns!(), " ORDER BY name");
 const UNINSTALL: &str = "DELETE FROM app_installations WHERE id = ?1";
+const UNINSTALL_NAMED: &str = "DELETE FROM app_installations WHERE name = ?1";
+const INSTALL_NEW: &str = "INSERT INTO app_installations (id, name, created_at, updated_at) \
+     VALUES (?1, ?2, ?3, ?3)";
 const RAISE_STATE_VERSION: &str = "UPDATE app_installations SET state_version = ?2, \
      updated_at = ?3 WHERE id = ?1 AND state_version < ?2";
 const SELECT_STATE_VERSION: &str = "SELECT state_version FROM app_installations WHERE id = ?1";
@@ -217,15 +223,23 @@ macro_rules! run_columns {
          r.input_digest, r.effects, r.outcome, r.started_at, r.finished_at, o.occurrence"
     };
 }
+macro_rules! newest_finished {
+    ($column:literal) => {
+        concat!(
+            "(SELECT ",
+            $column,
+            " FROM app_runs WHERE installation = i.id AND status != 'started' \
+             ORDER BY finished_at DESC, id DESC LIMIT 1)"
+        )
+    };
+}
 macro_rules! latest_run {
-    ($status:literal) => {
+    ($($run:tt)+) => {
         concat!(
             run_columns!(),
-            " FROM app_installations i JOIN app_runs r ON r.id = (SELECT id FROM app_runs \
-             WHERE installation = i.id AND ",
-            $status,
-            " ORDER BY started_at DESC, id DESC LIMIT 1) \
-             LEFT JOIN app_occurrences o ON o.run = r.id WHERE ?1 IS NULL OR i.id = ?1"
+            " FROM app_installations i JOIN app_runs r ON r.id = ",
+            $($run)+,
+            " LEFT JOIN app_occurrences o ON o.run = r.id WHERE ?1 IS NULL OR i.id = ?1"
         )
     };
 }
@@ -241,10 +255,17 @@ const SELECT_RUN: &str = concat!(
     " FROM app_runs r LEFT JOIN app_occurrences o ON o.run = r.id \
      WHERE r.installation = ?1 AND r.id = ?2"
 );
+/// The run that finished last, and the newest run still started no earlier than that one
+/// started: a run a later finished run overtook was left started by a server that stopped.
 const LATEST_RUNS: &str = concat!(
-    latest_run!("status != 'started'"),
+    latest_run!(newest_finished!("id")),
     " UNION ALL ",
-    latest_run!("status = 'started'")
+    latest_run!(concat!(
+        "(SELECT id FROM app_runs WHERE installation = i.id AND status = 'started' \
+         AND started_at >= coalesce(",
+        newest_finished!("started_at"),
+        ", 0) ORDER BY started_at DESC, id DESC LIMIT 1)"
+    ))
 );
 const RECEIPT: &str = "UPDATE app_occurrences SET status = ?2, event = NULL, lease_holder = NULL, \
      lease_expires = NULL, updated_at = ?3 WHERE run = ?1";
@@ -291,6 +312,15 @@ const COUNT_STARTED: &str = "SELECT count(*) FROM app_occurrences WHERE installa
      AND trigger_name = ?2 AND started_at > ?3 AND started_at <= ?4";
 const COUNT_WAITING: &str = "SELECT count(*) FROM app_occurrences WHERE installation = ?1 \
      AND trigger_name = ?2 AND status IN ('pending', 'leased')";
+const COUNT_SKIPPED: &str = "SELECT count(*) FROM app_occurrences WHERE installation = ?1 \
+     AND trigger_name = ?2 AND status = 'skipped' AND scheduled_for > ?3 AND scheduled_for <= ?4";
+const SETTLE_WAITING: &str = "UPDATE app_occurrences SET status = 'skipped', detail = ?3, \
+     event = NULL, lease_holder = NULL, lease_expires = NULL, updated_at = ?4 \
+     WHERE installation = ?1 AND trigger_name = ?2 AND status IN ('pending', 'leased')";
+const DISMISS_RUN: &str = "UPDATE app_runs SET status = 'failed', outcome = ?3, finished_at = ?4 \
+     WHERE id = ?1 AND installation = ?2 AND status = 'started'";
+const DISMISS_OCCURRENCE: &str = "UPDATE app_occurrences SET status = 'failed', detail = ?2, \
+     event = NULL, lease_holder = NULL, lease_expires = NULL, updated_at = ?3 WHERE run = ?1";
 const PRUNE_SETTLED: &str = "DELETE FROM app_occurrences WHERE kind IN ('schedule', 'commission') \
      AND status IN ('completed', 'failed', 'refused', 'skipped', 'limited') \
      AND scheduled_for < ?1 AND (started_at IS NULL OR started_at < ?1) \
@@ -306,9 +336,8 @@ macro_rules! occurrence_columns {
 const SELECT_OCCURRENCES: &str = concat!(
     occurrence_columns!(),
     " FROM app_occurrences WHERE installation = ?1 AND (?2 IS NULL OR trigger_name = ?2) \
-     AND (?3 IS NULL OR (scheduled_for, id) < \
-     (SELECT scheduled_for, id FROM app_occurrences WHERE id = ?3)) \
-     ORDER BY scheduled_for DESC, id DESC LIMIT ?4"
+     AND (?3 IS NULL OR (scheduled_for, id) < (?3, ?4)) \
+     ORDER BY scheduled_for DESC, id DESC LIMIT ?5"
 );
 /// SQLite takes the bare columns of a group from the row that holds its `max`.
 const LATEST_OCCURRENCES: &str = concat!(
@@ -678,6 +707,46 @@ pub struct OccurrenceRecord {
     pub updated_at: u64,
 }
 
+/// A place in a trigger's occurrences, newest first: the occurrence's `scheduled_for` and `id`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OccurrenceCursor {
+    pub scheduled_for: u64,
+    pub id: i64,
+}
+
+impl From<&OccurrenceRecord> for OccurrenceCursor {
+    fn from(record: &OccurrenceRecord) -> Self {
+        Self {
+            scheduled_for: record.scheduled_for,
+            id: record.id,
+        }
+    }
+}
+
+impl fmt::Display for OccurrenceCursor {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{}.{}", self.scheduled_for, self.id)
+    }
+}
+
+impl FromStr for OccurrenceCursor {
+    type Err = UnknownVariant;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        text.split_once('.')
+            .and_then(|(scheduled_for, id)| {
+                Some(Self {
+                    scheduled_for: scheduled_for.parse().ok()?,
+                    id: id.parse().ok()?,
+                })
+            })
+            .ok_or_else(|| UnknownVariant {
+                kind: OCCURRENCE_CURSOR_FIELD,
+                value: text.to_owned(),
+            })
+    }
+}
+
 /// What the ledger holds of one app at a glance: what its health and summary read.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AppActivity {
@@ -787,6 +856,25 @@ impl SessionDatabase {
         if inserted == 0 {
             return Err(AppError::NameTaken(name.to_owned()));
         }
+        Ok(id)
+    }
+
+    /// Installs the app `name` afresh, in one transaction with removing any installation of
+    /// the name left behind, with its state, runs, bindings, occurrences and pauses.
+    pub fn reinstall_app(&self, name: &str) -> Result<AppId, AppError> {
+        let id = AppId::generate();
+        let now = now()?;
+        let transaction =
+            Transaction::new_unchecked(self.connection(), TransactionBehavior::Immediate)?;
+        transaction
+            .prepare_cached(UNINSTALL_NAMED)?
+            .execute([name])?;
+        transaction.prepare_cached(INSTALL_NEW)?.execute(params![
+            id.as_bytes().as_slice(),
+            name,
+            now
+        ])?;
+        transaction.commit()?;
         Ok(id)
     }
 
@@ -1016,10 +1104,33 @@ impl SessionDatabase {
         record_occurrence(self.connection(), &occurrence, now()?)
     }
 
+    /// Records the occurrences of the app's `trigger` a pass of its schedule found due, each
+    /// unless one has the same key, in one transaction, unless the trigger is paused. Whether
+    /// it was not.
+    pub fn record_app_schedule(
+        &self,
+        app: AppId,
+        trigger: &str,
+        occurrences: &[NewOccurrence<'_>],
+    ) -> Result<bool, AppError> {
+        let now = now()?;
+        let transaction =
+            Transaction::new_unchecked(self.connection(), TransactionBehavior::Immediate)?;
+        if paused(&transaction, app, trigger)? {
+            return Ok(false);
+        }
+        for occurrence in occurrences {
+            record_occurrence(&transaction, occurrence, now)?;
+        }
+        transaction.commit()?;
+        Ok(true)
+    }
+
     /// Records a webhook delivery to run unless its trigger has an occurrence with the same key,
     /// which makes it a duplicate whatever the budget, the trigger is paused, which records it
-    /// as skipped for `paused_detail`, or the trigger's runs started in the budget's window and
-    /// its occurrences still waiting fill the budget. One transaction.
+    /// as skipped for `paused_detail` while the occurrences skipped in the budget's window leave
+    /// room, or the trigger's runs started in the budget's window and its occurrences still
+    /// waiting fill the budget. One transaction.
     pub fn admit_app_delivery(
         &self,
         occurrence: NewOccurrence<'_>,
@@ -1038,6 +1149,16 @@ impl SessionDatabase {
             return Ok(Admission::Duplicate);
         }
         if paused(&transaction, occurrence.installation, occurrence.trigger)? {
+            let skipped = in_window(
+                &transaction,
+                COUNT_SKIPPED,
+                occurrence.installation,
+                occurrence.trigger,
+                budget,
+            )?;
+            if skipped >= u64::from(budget.runs) {
+                return Ok(Admission::Limited);
+            }
             let skipped = NewOccurrence {
                 status: OccurrenceStatus::Skipped,
                 event: None,
@@ -1307,18 +1428,29 @@ impl SessionDatabase {
         Ok(true)
     }
 
-    /// Pauses each of `triggers` of the app not paused already. How many it paused.
-    pub fn pause_app_triggers(&self, app: AppId, triggers: &[&str]) -> Result<usize, AppError> {
+    /// Pauses each of `triggers` of the app not paused already, and settles the occurrences of
+    /// each still waiting to start a run as skipped for `detail`, in one transaction: a resume
+    /// runs none of them. How many it paused.
+    pub fn pause_app_triggers(
+        &self,
+        app: AppId,
+        triggers: &[&str],
+        detail: &str,
+    ) -> Result<usize, AppError> {
         let now = now()?;
         let transaction =
             Transaction::new_unchecked(self.connection(), TransactionBehavior::Immediate)?;
         let mut paused = 0;
         for trigger in triggers {
+            let app = app.as_bytes();
             paused += transaction.prepare_cached(PAUSE)?.execute(params![
-                app.as_bytes().as_slice(),
+                app.as_slice(),
                 trigger,
                 now
             ])?;
+            transaction
+                .prepare_cached(SETTLE_WAITING)?
+                .execute(params![app.as_slice(), trigger, detail, now])?;
         }
         transaction.commit()?;
         Ok(paused)
@@ -1441,19 +1573,24 @@ impl SessionDatabase {
     }
 
     /// Up to `limit` of the app's occurrences, of `trigger` alone when given, the latest first,
-    /// before the occurrence `before` when given.
+    /// before the place `before` names when given, which holds whether or not its occurrence was
+    /// pruned since.
     pub fn app_occurrences(
         &self,
         app: AppId,
         trigger: Option<&str>,
-        before: Option<i64>,
+        before: Option<OccurrenceCursor>,
         limit: usize,
     ) -> Result<Vec<OccurrenceRecord>, AppError> {
         let mut statement = self.connection().prepare_cached(SELECT_OCCURRENCES)?;
+        let scheduled_for = before
+            .map(|cursor| to_i64(cursor.scheduled_for, SCHEDULED_FOR_FIELD))
+            .transpose()?;
         let mut rows = statement.query(params![
             app.as_bytes().as_slice(),
             trigger,
-            before,
+            scheduled_for,
+            before.map(|cursor| cursor.id),
             to_i64(limit, LIMIT_FIELD)?
         ])?;
         let mut occurrences = Vec::new();
@@ -1461,6 +1598,39 @@ impl SessionDatabase {
             occurrences.push(occurrence_from_row(row)?);
         }
         Ok(occurrences)
+    }
+
+    /// Finishes the app's run `run`, still started, as failed with `outcome`, and the trigger
+    /// occurrence it ran for as failed for `detail`, in one transaction. Nothing retries either.
+    pub fn dismiss_app_run(
+        &self,
+        app: AppId,
+        run: AppRunId,
+        outcome: &str,
+        detail: &str,
+    ) -> Result<(), AppError> {
+        let now = now()?;
+        let transaction =
+            Transaction::new_unchecked(self.connection(), TransactionBehavior::Immediate)?;
+        let dismissed = transaction.prepare_cached(DISMISS_RUN)?.execute(params![
+            run.as_bytes().as_slice(),
+            app.as_bytes().as_slice(),
+            outcome,
+            now
+        ])?;
+        if dismissed == 0 {
+            return Err(match run_state(&transaction, run)? {
+                (installation, status) if installation == app => {
+                    AppError::AlreadyFinished { run, status }
+                }
+                _ => AppError::RunNotFound(run),
+            });
+        }
+        transaction
+            .prepare_cached(DISMISS_OCCURRENCE)?
+            .execute(params![run.as_bytes().as_slice(), detail, now])?;
+        transaction.commit()?;
+        Ok(())
     }
 
     /// The app's run `run`, `None` when the app has none such.
@@ -1624,9 +1794,21 @@ fn started_in(
     trigger: &str,
     budget: &Budget,
 ) -> Result<u64, AppError> {
+    in_window(connection, COUNT_STARTED, app, trigger, budget)
+}
+
+/// What `query` counts of the trigger's occurrences between its third and fourth parameters,
+/// the budget's window.
+fn in_window(
+    connection: &Connection,
+    query: &str,
+    app: AppId,
+    trigger: &str,
+    budget: &Budget,
+) -> Result<u64, AppError> {
     count(
         connection,
-        COUNT_STARTED,
+        query,
         params![
             app.as_bytes().as_slice(),
             trigger,
@@ -1864,6 +2046,18 @@ mod tests {
     const REPORTED_ONCE: &str = "a commission's end must be reported once";
     const PAUSED_DETAIL: &str = "the trigger was paused";
     const PAUSE_SKIPS: &str = "an occurrence of a paused trigger must settle as skipped, saying so";
+    const PAUSE_SETTLES: &str =
+        "a pause must settle what waits to run and record nothing new, so a resume runs none of it";
+    const PAUSED_BUDGETED: &str =
+        "deliveries skipped while paused must count against the trigger's budget";
+    const LAST_FINISHED: &str = "the newest finished run must be the one that finished last";
+    const OVERTAKEN: &str =
+        "a run left started that a later finished run overtook must not be open";
+    const CURSOR_HOLDS: &str = "a page must continue from its cursor after its occurrence went";
+    const FRESH_INSTALL: &str = "installing afresh must leave nothing of an earlier installation";
+    const DISMISSED_DETAIL: &str = "dismissed";
+    const DISMISSED: &str =
+        "a dismissed run must fail with its outcome, settle its occurrence, and dismiss once";
     const RESUMED_ONCE: &str = "a resume must lift the pause once and record its missed occurrence";
     const PAUSES_FOLLOW_TRIGGERS: &str = "a publish must keep only the pauses of triggers it keeps";
     const ACTIVITY_GLANCE: &str =
@@ -2964,10 +3158,12 @@ mod tests {
     fn a_paused_trigger_settles_its_leased_occurrence_as_skipped() {
         let (_temp, database, app) = installed();
         database
+            .pause_app_triggers(app, &[TRIGGER], PAUSED_DETAIL)
+            .unwrap();
+        database
             .record_app_occurrence(occurrence(app, OCCURRENCE_KEY, AT))
             .unwrap();
         let claimed = claim(&database, HOLDER, AT);
-        database.pause_app_triggers(app, &[TRIGGER]).unwrap();
 
         let started = database
             .begin_app_trigger_run(start(app), &trigger_start(claimed[0].id, HOLDER, AT, 1))
@@ -2984,9 +3180,108 @@ mod tests {
     }
 
     #[test]
+    fn a_pause_settles_what_waits_so_a_resume_runs_none_of_it() {
+        let (_temp, database, app) = installed();
+        database
+            .record_app_occurrence(occurrence(app, OCCURRENCE_KEY, AT))
+            .unwrap();
+        let claimed = claim(&database, HOLDER, AT);
+        database
+            .record_app_occurrence(occurrence(app, OTHER_OCCURRENCE_KEY, AT + 1))
+            .unwrap();
+        database
+            .pause_app_triggers(app, &[TRIGGER], PAUSED_DETAIL)
+            .unwrap();
+        database
+            .resume_app_triggers(
+                app,
+                &[Resume {
+                    trigger: TRIGGER,
+                    missed: None,
+                }],
+            )
+            .unwrap();
+
+        let started = database
+            .begin_app_trigger_run(start(app), &trigger_start(claimed[0].id, HOLDER, AT, 1));
+
+        assert!(
+            matches!(started, Err(AppError::LeaseLost(_))),
+            "{PAUSE_SETTLES}"
+        );
+        assert!(
+            claim(&database, HOLDER, AT + LEASE_MS).is_empty(),
+            "{PAUSE_SETTLES}"
+        );
+        for key in [OCCURRENCE_KEY, OTHER_OCCURRENCE_KEY] {
+            let record = record_of(&database, app, key);
+            assert_eq!(
+                (record.status, record.detail.as_deref()),
+                (OccurrenceStatus::Skipped, Some(PAUSED_DETAIL)),
+                "{PAUSE_SETTLES}"
+            );
+        }
+        assert!(database.app_runs(app, None, PAGE).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_schedule_pass_records_nothing_while_its_trigger_is_paused() {
+        let (_temp, database, app) = installed();
+        database
+            .pause_app_triggers(app, &[TRIGGER], PAUSED_DETAIL)
+            .unwrap();
+
+        let recorded = database
+            .record_app_schedule(app, TRIGGER, &[occurrence(app, OCCURRENCE_KEY, AT)])
+            .unwrap();
+
+        assert!(!recorded, "{PAUSE_SETTLES}");
+        assert!(
+            database
+                .app_occurrences(app, None, None, PAGE)
+                .unwrap()
+                .is_empty(),
+            "{PAUSE_SETTLES}"
+        );
+    }
+
+    #[test]
+    fn deliveries_to_a_paused_trigger_stop_recording_past_the_budget() {
+        let (_temp, database, app) = installed();
+        database
+            .pause_app_triggers(app, &[TRIGGER], PAUSED_DETAIL)
+            .unwrap();
+
+        let admitted: Vec<Admission> = [OCCURRENCE_KEY, OTHER_OCCURRENCE_KEY]
+            .into_iter()
+            .map(|key| {
+                database
+                    .admit_app_delivery(delivery(app, key), &budget(AT, 1), PAUSED_DETAIL)
+                    .unwrap()
+            })
+            .collect();
+
+        assert_eq!(
+            admitted,
+            [Admission::Paused, Admission::Limited],
+            "{PAUSED_BUDGETED}"
+        );
+        assert_eq!(
+            database
+                .app_occurrences(app, None, None, PAGE)
+                .unwrap()
+                .len(),
+            1,
+            "{PAUSED_BUDGETED}"
+        );
+    }
+
+    #[test]
     fn a_delivery_to_a_paused_trigger_is_recorded_as_skipped_once() {
         let (_temp, database, app) = installed();
-        database.pause_app_triggers(app, &[TRIGGER]).unwrap();
+        database
+            .pause_app_triggers(app, &[TRIGGER], PAUSED_DETAIL)
+            .unwrap();
 
         let first = database
             .admit_app_delivery(delivery(app, OCCURRENCE_KEY), &budget(AT, 1), PAUSED_DETAIL)
@@ -3011,7 +3306,9 @@ mod tests {
         database
             .record_app_commission(app, TRIGGER, SESSION)
             .unwrap();
-        database.pause_app_triggers(app, &[TRIGGER]).unwrap();
+        database
+            .pause_app_triggers(app, &[TRIGGER], PAUSED_DETAIL)
+            .unwrap();
         let end = CommissionEnd {
             session: SESSION,
             definition: DEFINITION,
@@ -3036,8 +3333,18 @@ mod tests {
     #[test]
     fn a_resume_lifts_the_pause_once_and_records_what_it_missed() {
         let (_temp, database, app) = installed();
-        assert_eq!(database.pause_app_triggers(app, &[TRIGGER]).unwrap(), 1);
-        assert_eq!(database.pause_app_triggers(app, &[TRIGGER]).unwrap(), 0);
+        assert_eq!(
+            database
+                .pause_app_triggers(app, &[TRIGGER], PAUSED_DETAIL)
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            database
+                .pause_app_triggers(app, &[TRIGGER], PAUSED_DETAIL)
+                .unwrap(),
+            0
+        );
         let missed = NewOccurrence {
             status: OccurrenceStatus::Skipped,
             event: None,
@@ -3073,7 +3380,7 @@ mod tests {
     fn retaining_pauses_drops_those_of_triggers_gone() {
         let (_temp, database, app) = installed();
         database
-            .pause_app_triggers(app, &[TRIGGER, OTHER_TRIGGER])
+            .pause_app_triggers(app, &[TRIGGER, OTHER_TRIGGER], PAUSED_DETAIL)
             .unwrap();
 
         let dropped = database.retain_app_trigger_pauses(app, &[TRIGGER]).unwrap();
@@ -3093,6 +3400,9 @@ mod tests {
             .unwrap();
         let open = begin(&database, app);
         database
+            .pause_app_triggers(app, &[TRIGGER], PAUSED_DETAIL)
+            .unwrap();
+        database
             .record_app_occurrence(NewOccurrence {
                 status: OccurrenceStatus::Skipped,
                 ..occurrence(app, OCCURRENCE_KEY, AT)
@@ -3108,7 +3418,6 @@ mod tests {
                 ..occurrence(app, OCCURRENCE_KEY, AT)
             })
             .unwrap();
-        database.pause_app_triggers(app, &[TRIGGER]).unwrap();
         database
             .set_app_bindings(app, &[binding(ROLE, &[GET])])
             .unwrap();
@@ -3176,7 +3485,9 @@ mod tests {
             .set_app_bindings(app, &[binding(ROLE, &[GET])])
             .unwrap();
         moved(&database, "a role was bound");
-        database.pause_app_triggers(app, &[TRIGGER]).unwrap();
+        database
+            .pause_app_triggers(app, &[TRIGGER], PAUSED_DETAIL)
+            .unwrap();
         moved(&database, "a trigger was paused");
         database
             .resume_app_triggers(
@@ -3215,8 +3526,13 @@ mod tests {
         let first = database
             .app_occurrences(app, Some(TRIGGER), None, 2)
             .unwrap();
+        let cursor = OccurrenceCursor::from(&first[1]);
+        database
+            .connection()
+            .execute("DELETE FROM app_occurrences WHERE id = ?1", [cursor.id])
+            .unwrap();
         let rest = database
-            .app_occurrences(app, Some(TRIGGER), Some(first[1].id), PAGE)
+            .app_occurrences(app, Some(TRIGGER), Some(cursor), PAGE)
             .unwrap();
 
         assert_eq!(
@@ -3224,19 +3540,154 @@ mod tests {
             [PENDING_KEY, OTHER_OCCURRENCE_KEY],
             "{OCCURRENCES_PAGED}"
         );
-        assert_eq!(keys(rest), [OCCURRENCE_KEY], "{OCCURRENCES_PAGED}");
+        assert_eq!(keys(rest), [OCCURRENCE_KEY], "{CURSOR_HOLDS}");
+        assert_eq!(
+            cursor.to_string().parse::<OccurrenceCursor>(),
+            Ok(cursor),
+            "{CURSOR_HOLDS}"
+        );
     }
 
     #[test]
     fn uninstalling_drops_the_apps_pauses() {
         let (_temp, database, app) = installed();
-        database.pause_app_triggers(app, &[TRIGGER]).unwrap();
+        database
+            .pause_app_triggers(app, &[TRIGGER], PAUSED_DETAIL)
+            .unwrap();
 
         database.uninstall_app(app).unwrap();
 
         assert!(
             database.app_activity(None, 0).unwrap().is_empty(),
             "{CASCADE}"
+        );
+    }
+
+    fn timed(database: &SessionDatabase, run: AppRunId, started_at: u64, finished_at: Option<u64>) {
+        database
+            .connection()
+            .execute(
+                "UPDATE app_runs SET started_at = ?2, finished_at = ?3 WHERE id = ?1",
+                params![
+                    run.as_bytes().as_slice(),
+                    to_i64(started_at, STARTED_AT_FIELD).unwrap(),
+                    finished_at.map(|at| to_i64(at, FINISHED_AT_FIELD).unwrap())
+                ],
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn the_newest_finished_run_is_the_one_that_finished_last() {
+        let (_temp, database, app) = installed();
+        let long = begin(&database, app);
+        let short = begin(&database, app);
+        for run in [short, long] {
+            database
+                .finish_app_run(run, completed(Vec::new()), LIMIT)
+                .unwrap();
+        }
+        timed(&database, long, AT, Some(AT + 2));
+        timed(&database, short, AT + 1, Some(AT + 1));
+
+        let finished = activity(&database, app).finished.map(|run| run.id);
+
+        assert_eq!(finished, Some(long), "{LAST_FINISHED}");
+    }
+
+    #[test]
+    fn a_run_left_started_before_a_finished_one_is_not_open() {
+        let (_temp, database, app) = installed();
+        let crashed = begin(&database, app);
+        let later = begin(&database, app);
+        database
+            .finish_app_run(later, completed(Vec::new()), LIMIT)
+            .unwrap();
+        timed(&database, crashed, AT, None);
+        timed(&database, later, AT + 1, Some(AT + 2));
+
+        let glance = activity(&database, app);
+
+        assert_eq!(glance.open, None, "{OVERTAKEN}");
+        assert_eq!(
+            glance.finished.map(|run| run.id),
+            Some(later),
+            "{OVERTAKEN}"
+        );
+    }
+
+    #[test]
+    fn installing_afresh_drops_what_an_earlier_installation_left() {
+        let (_temp, database, app) = installed();
+        run(&database, app, LIMIT, vec![put(KEY, VALUE, Expect::Any)]);
+        begin(&database, app);
+        database
+            .set_app_bindings(app, &[binding(ROLE, &[GET])])
+            .unwrap();
+        database
+            .pause_app_triggers(app, &[TRIGGER], PAUSED_DETAIL)
+            .unwrap();
+        database.raise_app_state_version(app, 2).unwrap();
+
+        let fresh = database.reinstall_app(NAME).unwrap();
+
+        let installation = database.app_installation(NAME).unwrap().unwrap();
+        assert_ne!(fresh, app, "{FRESH_INSTALL}");
+        assert_eq!(
+            (installation.id, installation.state_version),
+            (fresh, 0),
+            "{FRESH_INSTALL}"
+        );
+        assert_eq!(
+            database.app_state_get(fresh, KEY).unwrap(),
+            None,
+            "{FRESH_INSTALL}"
+        );
+        assert!(
+            database.app_activity(None, 0).unwrap().is_empty(),
+            "{FRESH_INSTALL}"
+        );
+    }
+
+    #[test]
+    fn a_dismissed_run_fails_once_and_settles_its_occurrence() {
+        let (_temp, database, app) = installed();
+        database
+            .record_app_occurrence(occurrence(app, OCCURRENCE_KEY, AT))
+            .unwrap();
+        let claimed = claim(&database, HOLDER, AT);
+        let Started::Run(run) = database
+            .begin_app_trigger_run(start(app), &trigger_start(claimed[0].id, HOLDER, AT, 1))
+            .unwrap()
+        else {
+            panic!("{DISMISSED}");
+        };
+
+        database
+            .dismiss_app_run(app, run, OUTCOME, DISMISSED_DETAIL)
+            .unwrap();
+        let again = database.dismiss_app_run(app, run, OUTCOME, DISMISSED_DETAIL);
+
+        let record = database.app_run(app, run).unwrap().unwrap();
+        assert_eq!(
+            (record.status, record.outcome.as_deref()),
+            (RunStatus::Failed, Some(OUTCOME)),
+            "{DISMISSED}"
+        );
+        assert!(record.finished_at.is_some(), "{DISMISSED}");
+        let settled = record_of(&database, app, OCCURRENCE_KEY);
+        assert_eq!(
+            (settled.status, settled.detail.as_deref()),
+            (OccurrenceStatus::Failed, Some(DISMISSED_DETAIL)),
+            "{DISMISSED}"
+        );
+        assert!(
+            matches!(again, Err(AppError::AlreadyFinished { .. })),
+            "{DISMISSED}"
+        );
+        assert!(
+            claim(&database, HOLDER, AT + LEASE_MS).is_empty(),
+            "{DISMISSED}"
         );
     }
 }

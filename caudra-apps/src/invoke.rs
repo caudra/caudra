@@ -9,13 +9,14 @@
 //! Input that fails the schema is refused before the run starts, so it leaves no ledger row:
 //! nothing ran.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use caudra_storage::StateDir;
 use caudra_storage::apps::{
-    AppBinding, AppError, FinishOutcome, Installation, OccurrenceRecord, Principal, RunEnd,
-    RunFinish, RunRecord, RunStart, StateRefusal,
+    AppBinding, AppError, FinishOutcome, Installation, OccurrenceCursor, OccurrenceRecord,
+    Principal, RunEnd, RunFinish, RunRecord, RunStart, StateRefusal,
 };
 use caudra_storage::id::{AppId, AppRunId};
 use caudra_storage::sessions::SessionDatabase;
@@ -152,6 +153,8 @@ pub enum InvokeError {
         expected: String,
         active: String,
     },
+    #[error("run {run} may still be running: it has not passed its wall-time limit")]
+    NotStalled { run: AppRunId },
     #[error("only a read_only tool may be tried, and {0} is not one")]
     NotReadOnly(String),
     #[error("run {run} failed: {error}")]
@@ -272,7 +275,9 @@ impl Apps {
     /// says. The bindings and the compiled UI are written, for the new revision, before the
     /// active revision changes: a crash between the two leaves the old revision active, and it
     /// keeps only the bindings it would grant the same way. A revision may move the app's state
-    /// version forward but never back. What is published is exactly what was validated. Blocks.
+    /// version forward but never back. What is published is exactly what was validated. The
+    /// first publish of a name installs it afresh while holding the active file, dropping what
+    /// an uninstall a crash interrupted left of an earlier installation. Blocks.
     pub fn publish(
         &self,
         bundle: &Bundle,
@@ -287,14 +292,23 @@ impl Apps {
             self.store
                 .save_ui_build(&meta.name, &bundle.digest(), &ui::abi()?, &report.ui)?;
         }
-        let installation = self.install(&meta.name)?;
+        let installed = Cell::new(None);
         let published = self.store.publish(bundle, expected, |revision| {
+            let installation = match expected {
+                None => self.database().reinstall_app(&meta.name)?,
+                Some(_) => self.install(&meta.name)?.id,
+            };
             self.admit_state_version(&meta.name, revision)?;
-            self.bind_all(installation.id, revision, bindings)
+            self.bind_all(installation, revision, bindings)?;
+            installed.set(Some(installation));
+            Ok::<_, InvokeError>(())
         })?;
+        let installation = installed
+            .get()
+            .ok_or_else(|| InvokeError::NotInstalled(meta.name.clone()))?;
         let database = self.database();
-        database.raise_app_state_version(installation.id, meta.state_version.into())?;
-        database.retain_app_trigger_pauses(installation.id, &trigger_names(meta))?;
+        database.raise_app_state_version(installation, meta.state_version.into())?;
+        database.retain_app_trigger_pauses(installation, &trigger_names(meta))?;
         Ok(published)
     }
 
@@ -322,13 +336,20 @@ impl Apps {
     }
 
     /// Removes the app, if its active revision is still `expected`: its revisions first, so
-    /// nothing runs it any more, then its installation with its state, runs, bindings,
-    /// occurrences and pauses. A crash between the two leaves an installation no revision
-    /// names, which nothing lists or runs.
+    /// nothing runs it any more, then the installation read before, with its state, runs,
+    /// bindings, occurrences and pauses. A crash between the two leaves an installation no
+    /// revision names, which nothing lists or runs, the next publish of the name replaces, and
+    /// an uninstall sent again removes. An installation a publish made since stays.
     pub fn uninstall(&self, name: &str, expected: &str) -> Result<(), InvokeError> {
         let installation = self.installation(name)?;
-        self.store.remove(name, expected)?;
-        Ok(self.database().uninstall_app(installation.id)?)
+        match self.store.remove(name, expected) {
+            Err(StoreError::Conflict { found: None, .. }) | Ok(()) => {}
+            Err(error) => return Err(error.into()),
+        }
+        match self.database().uninstall_app(installation.id) {
+            Ok(()) | Err(AppError::NotInstalled(_)) => Ok(()),
+            Err(error) => Err(error.into()),
+        }
     }
 
     /// Replaces every binding of the app with `bindings`, each for `revision`.
@@ -674,12 +695,12 @@ impl Apps {
     }
 
     /// Up to `limit` of the occurrences of the app's `trigger`, at most [`MAX_RUNS_PAGE`], the
-    /// latest first, before the occurrence `before` when given.
+    /// latest first, before the place `before` names when given.
     pub fn occurrences(
         &self,
         name: &str,
         trigger: &str,
-        before: Option<i64>,
+        before: Option<OccurrenceCursor>,
         limit: usize,
     ) -> Result<Vec<OccurrenceRecord>, InvokeError> {
         let installation = self.installation(name)?;
