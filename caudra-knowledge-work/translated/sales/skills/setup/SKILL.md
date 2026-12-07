@@ -163,7 +163,7 @@ conversations, schedule:
    `/knowledge-work:sales-daily-briefing`,
    `/knowledge-work:sales-crm-hygiene-check`,
    `/knowledge-work:sales-end-of-day` and
-   `/knowledge-work:sales-weekly-wrap` on a schedule as automations
+   `/knowledge-work:sales-weekly-wrap` on a schedule as hooks or apps
    (`knowledge-work/caudra/schedules.md`; scheduled runs take the actions
    the user sets them up to take, within the permission rules, and show
    everything else as proposals).

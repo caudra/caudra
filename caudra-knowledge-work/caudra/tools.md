@@ -41,4 +41,4 @@ Link only to a web address a tool returned for that item, or to its ID in that t
 
 ## Runs nobody watches
 
-A run an automation starts on a schedule (`knowledge-work/caudra/schedules.md`) has no one to ask. It takes only the actions the user set the schedule up to take, within what the permission rules allow. Everything else it finds becomes a proposal in its output.
+A run that a hook or an app starts on a schedule (`knowledge-work/caudra/schedules.md`) has no one to ask. It takes only the actions the user set the schedule up to take, within what the permission rules allow. Everything else it finds becomes a proposal in its output.

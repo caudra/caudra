@@ -81,7 +81,7 @@ Max three offers. Never repeat an offer the owner declined this session.
 
 ## Cadence
 
-Offer a weekly automation once, after a brief the owner found useful (`knowledge-work/caudra/schedules.md`). Confirm what it will do: produce the brief at 7am Monday, save it, and DM the owner. Confirm the schedule only after it is armed.
+Offer a weekly schedule once, after a brief the owner found useful (`knowledge-work/caudra/schedules.md`). Confirm what it will do: produce the brief at 7am Monday, save it, and DM the owner. Confirm the schedule only after it is in place.
 
 ## What not to do
 

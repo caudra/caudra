@@ -92,7 +92,7 @@ asks; drafts until then.
 
 ## Scheduled intake runs
 
-A scheduled sweep of the unrouted queue (an automation,
+A scheduled sweep of the unrouted queue (a hook or an app,
 `knowledge-work/caudra/schedules.md`) renders the routing-card board
 and takes only the actions the user set the schedule up to take, within
 the permission rules for its servers' tools; everything else queues for the human

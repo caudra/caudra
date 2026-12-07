@@ -220,7 +220,7 @@ Nothing about the forecast logic changes. These are additional legs into the sam
 
 ### Running on a schedule
 
-A monthly automation can give the owner a cash heads-up before the month turns.
+A monthly schedule can give the owner a cash heads-up before the month turns.
 
 Offer it once, after a forecast the owner found useful:
 
@@ -229,7 +229,7 @@ Want this monthly, a few days before month end? That's when it's most useful,
 and it's the same forecast you just got.
 ```
 
-Set up the automation as `knowledge-work/caudra/schedules.md` describes.
+Set up the schedule as `knowledge-work/caudra/schedules.md` describes.
 
 **QuickBooks summary fields lie.** Read `../../shared/quickbooks-report-traps.md` before quoting any total from a QuickBooks summary object: the AP aging summary nets vendor credits into its buckets and can show a negative overdue figure, and the P&L summary can report expenses as zero against real rows. Total the rows, or use the detail call.
 

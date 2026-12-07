@@ -12,7 +12,7 @@ Loading `knowledge-work/<area>` returns the area's index, which the crate builds
 
 - `tools.md`: the user's tools are MCP servers reached from the `code` tool; checking what is connected; permissions and refusals; working from files; adding a server; links; runs nobody watches.
 - `output.md`: what a skill hands back: an HTML page (`render.html` or an `.html` file), a workbook (`sheet`), a document, the short reply, and the next step.
-- `schedules.md`: a scheduled run is an automation.
+- `schedules.md`: a scheduled run is a hook while its session is open, or an app with no session open.
 - `scripts.md`: running a skill's bundled scripts from the scratch directory.
 
 A translation points at these pages instead of repeating them.
@@ -56,7 +56,7 @@ No upstream skill sets `disable-model-invocation`. Twelve set `user-invocable: f
 | a prompt button, "offer a follow-on skill" | the command the user sends, or a `question` whose answer loads the skill |
 | local settings, `<area>.local.md`, "configured in local settings" | a `memory` note such as `brand-voice.md`, written when the user agrees; a playbook or policy file the user keeps in the project or names by its path |
 | project instructions, "suggest adding it to the project instructions" | the project's `AGENTS.md` when the user keeps one; for a fact a later run needs, offer to save it with the `memory` tool, and save it when the user agrees |
-| a scheduled task, "put it on a schedule", "scheduled or unattended runs" | an automation (`knowledge-work/caudra/schedules.md`). The rules for runs nobody watches stay as upstream writes them. |
+| a scheduled task, "put it on a schedule", "scheduled or unattended runs" | a schedule, a hook or an app (`knowledge-work/caudra/schedules.md`). The rules for runs nobody watches stay as upstream writes them. |
 | `CLAUDE.md` and `memory/` (productivity), "Cowork session memory", "check memory for `## Business context`" | the `memory` tool (see Changes of method) |
 | "the Claude org's tool settings", "an admin enables the connector in Claude" | the server's own sign-in, and the org admin's consent in that product (Google Workspace, Microsoft Entra) |
 | writing a new skill (small-business `build-agent`) | load `caudra-docs/skills` with the `skill` tool; a project skill goes in `.caudra/skills/<name>/SKILL.md`, a personal one in `~/.config/caudra/skills/<name>/SKILL.md` |

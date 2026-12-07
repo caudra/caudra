@@ -121,7 +121,7 @@ The log is what makes "nothing falls through the cracks" true rather than aspira
 
 ## Step 8 — Report what happened
 
-If running on a schedule (an automation, `knowledge-work/caudra/schedules.md`), produce a short digest: how many came in, how they sorted, what is drafted and waiting for approval, what the owner approved and what went out since the last digest, and the median time from inquiry to draft ready. Format in `reference/response_patterns.md`.
+If running on a schedule (`knowledge-work/caudra/schedules.md`), produce a short digest: how many came in, how they sorted, what is drafted and waiting for approval, what the owner approved and what went out since the last digest, and the median time from inquiry to draft ready. Format in `reference/response_patterns.md`.
 
 Two numbers prove this skill works: the median time from inquiry to a draft the owner could approve, and how long the oldest draft has waited. Lead with both.
 
@@ -133,7 +133,7 @@ Two numbers prove this skill works: the median time from inquiry to a draft the 
 
 ## Scheduled chain mode
 
-The scheduled speed-to-lead chain runs this skill into `knowledge-work/small-business/outreach-composer` and `knowledge-work/small-business/crm-autopilot`. It IS this skill running on a schedule, an automation that sends `/knowledge-work:small-business-speed-to-lead` when it comes due — the names collide because they are the same thing, so the chain lives here rather than in a separate skill.
+The scheduled speed-to-lead chain runs this skill into `knowledge-work/small-business/outreach-composer` and `knowledge-work/small-business/crm-autopilot`. It IS this skill running on a schedule, a hook or an app that sends `/knowledge-work:small-business-speed-to-lead` when it comes due — the names collide because they are the same thing, so the chain lives here rather than in a separate skill.
 
 When running scheduled, extend the loop two links:
 
