@@ -1532,6 +1532,7 @@ fn bound_value(bound: &[AppBinding]) -> Value {
                     "service": binding.service,
                     "connection": binding.connection,
                     "label": binding.label,
+                    "identity": binding.identity,
                     "methods": binding.methods,
                 }),
             )
@@ -2185,6 +2186,32 @@ mod tests {
     const MCP_SERVER: &str = "github";
     const SHADOWED_APP: &str = "github";
     const BUILTIN_APP: &str = "history";
+
+    #[test]
+    fn a_rollback_approval_names_who_each_connection_signed_in_as() {
+        let plan = |identity: &str| RollbackPlan {
+            target: Revision {
+                digest: DIGEST.to_owned(),
+                tree: DIGEST.to_owned(),
+                published_at: 0,
+                state_version: 0,
+            },
+            active: NEXT_DIGEST.to_owned(),
+            context: String::new(),
+            widens: true,
+            bindings: vec![AppBinding {
+                role: TOOL.to_owned(),
+                service: MCP_SERVER.to_owned(),
+                connection: TARGET.to_owned(),
+                label: ORIGIN.to_owned(),
+                identity: identity.to_owned(),
+                methods: Vec::new(),
+                revision: DIGEST.to_owned(),
+                granted_at: 0,
+            }],
+        };
+        assert_ne!(plan(TARGET).approval(APP), plan(OTHER_TARGET).approval(APP));
+    }
 
     fn spec(name: &str, read_only: bool) -> ToolSpec {
         ToolSpec {
