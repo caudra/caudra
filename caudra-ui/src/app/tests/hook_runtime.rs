@@ -66,6 +66,10 @@ const EVENT_WAIT: Duration = Duration::from_secs(30);
 const BOOT_HELD: &str = "the runtime's boot must reach the hold";
 const BOOTING_SHOWN: &str = "/hooks opened during the boot must say it is loading";
 const BOOTED_LISTED: &str = "/hooks must list the hooks once the runtime booted";
+const HOURLY: &str = "hourly";
+const HOURLY_TRIGGER: &str = r#"triggers: [{ kind: "schedule", cron: "0 * * * *" }]"#;
+const HOUR: Duration = Duration::from_secs(3600);
+const IDLE_ESC_ESC_PAUSES: &str = "Esc Esc in an idle session must keep its scheduled hook from acting";
 
 /// A runtime of an app's session in the app's state directory, with a fixture's specs and
 /// clock, linked the way `AgentHandles::start_hooks` links it.
@@ -274,7 +278,7 @@ fn ready_plan_during_a_run(app: &mut App) {
 #[test_case(press_esc_twice_during_a_run, Some(PauseSource::User) ; "esc_esc_during_a_run")]
 #[test_case(press_ctrl_c_during_a_run, Some(PauseSource::User) ; "ctrl_c_during_a_run")]
 #[test_case(cancel_the_question, Some(PauseSource::User) ; "question_cancel")]
-#[test_case(cancel_app, None ; "esc_esc_while_idle")]
+#[test_case(cancel_app, Some(PauseSource::User) ; "esc_esc_while_idle")]
 fn stopping_the_run_pauses_every_hook_of_the_session(
     stop: fn(&mut App),
     expected: Option<PauseSource>,
@@ -286,6 +290,36 @@ fn stopping_the_run_pauses_every_hook_of_the_session(
 
     let pause = linked.state().session.controls.pause.clone();
     assert_eq!(pause.map(|latch| latch.source), expected);
+    linked.stop();
+}
+
+#[test]
+fn esc_esc_in_an_idle_session_keeps_a_scheduled_hook_from_acting() {
+    let mut app = test_app();
+    building(&mut app);
+    let fixture = HookFixture::default();
+    fixture.script(
+        HOURLY,
+        HOURLY_TRIGGER,
+        &format!(r#"await message("{COURIER_MESSAGE}");"#),
+    );
+    let linked = LinkedHooks::new(&mut app, fixture, &[HOURLY]);
+
+    app.update(Msg::Key(KeyEvent::from(KeyCode::Esc)));
+    app.update(Msg::Key(KeyEvent::from(KeyCode::Esc)));
+    linked.sync();
+    linked.fixture.clock().advance(HOUR);
+    let state = linked.state();
+
+    assert!(
+        state
+            .recent
+            .iter()
+            .all(|firing| firing.status == FiringStatus::Paused),
+        "{IDLE_ESC_ESC_PAUSES}: {:?}",
+        state.recent
+    );
+    assert!(state.outbox.is_empty(), "{IDLE_ESC_ESC_PAUSES}");
     linked.stop();
 }
 

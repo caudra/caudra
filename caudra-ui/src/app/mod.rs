@@ -5045,6 +5045,7 @@ impl App {
                                 self.user_stopped(AutopilotStopper::Interrupt);
                                 self.handle_cancel()
                             } else {
+                                self.pause_hooks();
                                 self.open_rewind_picker()
                             }
                         } else {
